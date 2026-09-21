@@ -89,6 +89,7 @@ func NewSandboxFromSandboxSet(sbs *agentsv1alpha1.SandboxSet, refTemplate *agent
 	if spec.Template == nil && refTemplate != nil {
 		sbx.Annotations[agentsv1alpha1.AnnotationSandboxTemplate] = refTemplate.Name
 	}
+	sbx.Labels[agentsv1alpha1.LabelManagedBy] = agentsv1alpha1.ManagedBySandboxSetController
 	if sbx.Spec.Template != nil {
 		delete(sbx.Spec.Template.Annotations, agentsv1alpha1.AnnotationSandboxTemplate)
 		if sbx.Spec.Template.Labels == nil {

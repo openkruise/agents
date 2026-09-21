@@ -610,6 +610,7 @@ func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandb
 	// A clone is delivered straight to its caller, so the cloning control plane owns
 	// the new instance and exposes its operation metrics.
 	labels[v1alpha1.LabelSandboxSource] = ControlPlaneSourceOrDefault(opts.ControlPlaneSource)
+	labels[v1alpha1.LabelManagedBy] = v1alpha1.ManagedBySandboxManager
 	sbx.SetLabels(labels)
 
 	annotations := sbx.GetAnnotations()
