@@ -51,6 +51,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
+	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 	"github.com/openkruise/agents/pkg/utils/logs"
@@ -401,13 +402,34 @@ func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opt
 	return err
 }
 
+// PropagatedClaimLabels returns the claim labels that are copied onto a claimed
+// Sandbox and its pod template. Keys under a reserved prefix
+// (annotationutils.BlackListPrefix) are dropped, so a claim cannot overwrite a
+// label the controller owns, such as the sandbox-pool label. The external
+// webhook trigger is kept: it is the one reserved label a claim may set, and
+// validateClaimReservedKeys only accepts "true" for it.
+func PropagatedClaimLabels(labels map[string]string) map[string]string {
+	filtered := annotationutils.FilterBlackListed(labels)
+	if value, ok := labels[v1alpha1.AnnotationExternalSandboxWebhook]; ok {
+		if filtered == nil {
+			filtered = make(map[string]string)
+		}
+		filtered[v1alpha1.AnnotationExternalSandboxWebhook] = value
+	}
+	return filtered
+}
+
 // mergedExternalWebhookMetadata returns the metadata that modifyPickedSandbox
 // will leave on the claimed sandbox: candidate metadata with claim overrides.
 func mergedExternalWebhookMetadata(sbx *v1alpha1.Sandbox, claim *v1alpha1.SandboxClaim) (map[string]string, map[string]string) {
 	if sbx == nil {
 		return nil, nil
 	}
-	if claim == nil || (len(claim.Spec.Annotations) == 0 && len(claim.Spec.Labels) == 0) {
+	var claimLabels map[string]string
+	if claim != nil {
+		claimLabels = PropagatedClaimLabels(claim.Spec.Labels)
+	}
+	if claim == nil || (len(claim.Spec.Annotations) == 0 && len(claimLabels) == 0) {
 		return sbx.Annotations, sbx.Labels
 	}
 	annotations := sbx.Annotations
@@ -421,12 +443,12 @@ func mergedExternalWebhookMetadata(sbx *v1alpha1.Sandbox, claim *v1alpha1.Sandbo
 		}
 	}
 	labels := sbx.Labels
-	if len(sbx.Labels) > 0 || len(claim.Spec.Labels) > 0 {
-		labels = make(map[string]string, len(sbx.Labels)+len(claim.Spec.Labels))
+	if len(sbx.Labels) > 0 || len(claimLabels) > 0 {
+		labels = make(map[string]string, len(sbx.Labels)+len(claimLabels))
 		for k, v := range sbx.Labels {
 			labels[k] = v
 		}
-		for k, v := range claim.Spec.Labels {
+		for k, v := range claimLabels {
 			labels[k] = v
 		}
 	}

@@ -383,3 +383,52 @@ func TestRunClaimPostProcesses_ExternalWebhookGate(t *testing.T) {
 		assert.Zero(t, hits.Load(), "runtime init /init must not be called before approval")
 	})
 }
+
+func TestPropagatedClaimLabels(t *testing.T) {
+	tests := []struct {
+		name   string
+		labels map[string]string
+		want   map[string]string
+	}{
+		{name: "no labels", labels: nil, want: nil},
+		{
+			name: "reserved keys are dropped and user keys kept",
+			labels: map[string]string{
+				"team":                           "blue",
+				v1alpha1.LabelSandboxPool:        "other-pool",
+				v1alpha1.LabelSandboxClaimName:   "not-this-claim",
+				v1alpha1.E2BPrefix + "something": "x",
+			},
+			want: map[string]string{"team": "blue"},
+		},
+		{
+			name: "the external webhook trigger is kept",
+			labels: map[string]string{
+				v1alpha1.LabelSandboxPool:                 "other-pool",
+				v1alpha1.AnnotationExternalSandboxWebhook: "true",
+			},
+			want: map[string]string{v1alpha1.AnnotationExternalSandboxWebhook: "true"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, PropagatedClaimLabels(tt.labels))
+		})
+	}
+}
+
+func TestMergedExternalWebhookMetadataUsesPropagatedClaimLabels(t *testing.T) {
+	sbx := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+		Labels: map[string]string{v1alpha1.LabelSandboxPool: "real-pool"},
+	}}
+	claim := &v1alpha1.SandboxClaim{Spec: v1alpha1.SandboxClaimSpec{
+		Labels: map[string]string{
+			v1alpha1.LabelSandboxPool:                 "other-pool",
+			v1alpha1.AnnotationExternalSandboxWebhook: "true",
+		},
+	}}
+
+	annotations, labels := mergedExternalWebhookMetadata(sbx, claim)
+	assert.Equal(t, "real-pool", labels[v1alpha1.LabelSandboxPool], "a claim label the controller owns is not applied")
+	assert.True(t, externalhook.Enabled(annotations, labels), "the claim's trigger still arms the gate")
+}

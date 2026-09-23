@@ -468,6 +468,13 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 	// BuildStorageAuthAnnotation hook (populated later, captured by reference).
 	var storageAuthKey, storageAuthValue string
 
+	// Claim labels with internal reserved prefixes are filtered out, except the
+	// external webhook trigger. Otherwise a claim could overwrite a label the
+	// controller owns, such as the sandbox-pool label, and since the key is also
+	// recorded as claim-supplied, resetSandboxForPool would delete it when the
+	// sandbox is recycled.
+	userLabels := claimengine.PropagatedClaimLabels(claim.Spec.Labels)
+
 	opts := claimengine.Options{
 		Namespace:   claim.Namespace,
 		User:        string(claim.UID), // Use UID to ensure uniqueness across claim recreations
@@ -476,13 +483,13 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 		ProbeUpdatesEnabled: utilfeature.DefaultFeatureGate.Enabled(features.AutoPauseControllerGate) &&
 			utilfeature.DefaultFeatureGate.Enabled(features.KruiseIntegrationGate),
 		Modifier: func(sbx claimengine.Handle) error {
-			return applyClaimMetadata(sbx, claim, &storageAuthKey, &storageAuthValue)
+			return applyClaimMetadata(sbx, claim, userLabels, &storageAuthKey, &storageAuthValue)
 		},
 		AutoPausePolicy:         claim.Spec.AutoPausePolicy,
 		Probes:                  claim.Spec.Probes,
 		ReserveFailedSandboxFor: reserveFailedSandboxFor,
 		CreateOnNoStock:         claim.Spec.CreateOnNoStock,
-		UserMetadataKeys:        claimengine.BuildUserMetadataKeys(claim.Spec.Labels, claim.Spec.Annotations),
+		UserMetadataKeys:        claimengine.BuildUserMetadataKeys(userLabels, claim.Spec.Annotations),
 		Claim:                   claim,
 		// A SandboxClaim is handled by agent-sandbox-controller alone, so it owns the
 		// operation metrics of every instance claimed here.
@@ -529,8 +536,9 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 // applyClaimMetadata propagates the claim's annotations, labels, and timeouts
 // onto a claimed sandbox handle. storageAuthKey/Value are read through pointers
 // at modifier time: the BuildStorageAuthAnnotation hook populates them after
-// the options (and this closure) are constructed.
-func applyClaimMetadata(sbx claimengine.Handle, claim *agentsv1alpha1.SandboxClaim, storageAuthKey, storageAuthValue *string) error {
+// the options (and this closure) are constructed. userLabels are the claim's
+// labels with reserved-prefix keys already filtered out.
+func applyClaimMetadata(sbx claimengine.Handle, claim *agentsv1alpha1.SandboxClaim, userLabels map[string]string, storageAuthKey, storageAuthValue *string) error {
 	// propagate annotations to sandbox
 	if len(claim.Spec.Annotations) > 0 {
 		annotations := sbx.GetAnnotations()
@@ -560,7 +568,7 @@ func applyClaimMetadata(sbx claimengine.Handle, claim *agentsv1alpha1.SandboxCla
 	}
 	labels[agentsv1alpha1.LabelSandboxClaimName] = claim.Name
 
-	for k, v := range claim.Spec.Labels {
+	for k, v := range userLabels {
 		labels[k] = v
 	}
 	sbx.SetLabels(labels)
@@ -571,7 +579,7 @@ func applyClaimMetadata(sbx claimengine.Handle, claim *agentsv1alpha1.SandboxCla
 		labels = make(map[string]string)
 	}
 
-	for k, v := range claim.Spec.Labels {
+	for k, v := range userLabels {
 		labels[k] = v
 	}
 	sbx.SetPodLabels(labels)
