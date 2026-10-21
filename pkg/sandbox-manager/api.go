@@ -307,11 +307,14 @@ func (m *SandboxManager) getSandbox(ctx context.Context, user string, expectedSt
 
 // ListSandboxesOptions specifies the lookup scope, filters, and pagination.
 type ListSandboxesOptions struct {
-	Scope     infra.SelectSandboxesOptions
-	Limit     int // A non-positive limit returns all matching items without a next token.
-	NextToken string
-	States    []string // Empty means no state filter.
-	Metadata  map[string]string
+	Scope        infra.SelectSandboxesOptions
+	Limit        int // A non-positive limit returns all matching items without a next token.
+	NextToken    string
+	Descending   bool
+	States       []string // Empty means no state filter.
+	Metadata     map[string]string
+	Template     string
+	StartedAfter *time.Time // Inclusive.
 }
 
 func (m *SandboxManager) ListSandboxes(ctx context.Context, opts ListSandboxesOptions) ([]infra.SandboxInfo, string, error) {
@@ -322,25 +325,41 @@ func (m *SandboxManager) ListSandboxes(ctx context.Context, opts ListSandboxesOp
 		}
 		return nil, "", managererrors.WrapError(managererrors.ErrorNotFound, err, "failed to list sandboxes: %v", err)
 	}
-	p := pagination.Paginator[infra.Sandbox]{
+	type listItem struct {
+		sandbox infra.Sandbox
+		key     string
+	}
+	const timeKeyLayout = "2006-01-02T15:04:05.000000000Z"
+	candidates := make([]listItem, 0, len(sandboxes))
+	for _, sbx := range sandboxes {
+		state, _ := sbx.GetState()
+		if len(opts.States) != 0 && !slices.Contains(opts.States, state) {
+			continue
+		}
+		if !sbx.MatchesMetadata(opts.Metadata) {
+			continue
+		}
+		claimedAt, err := time.Parse(time.RFC3339Nano, sbx.ClaimTimeKey())
+		if err != nil || claimedAt.IsZero() || (opts.StartedAfter != nil && claimedAt.Before(*opts.StartedAfter)) {
+			continue
+		}
+		if opts.Template != "" && sbx.Describe().Template != opts.Template {
+			continue
+		}
+		candidates = append(candidates, listItem{sandbox: sbx, key: claimedAt.UTC().Format(timeKeyLayout)})
+	}
+	p := pagination.Paginator[listItem]{
 		Limit:        opts.Limit,
 		NextToken:    opts.NextToken,
-		GetKey:       infra.Sandbox.ClaimTimeKey,
-		GetUniqueKey: infra.Sandbox.GetSandboxID,
-		Filter: func(sbx infra.Sandbox) bool {
-			if len(opts.States) != 0 {
-				state, _ := sbx.GetState()
-				if !slices.Contains(opts.States, state) {
-					return false
-				}
-			}
-			return sbx.MatchesMetadata(opts.Metadata)
-		},
+		Descending:   opts.Descending,
+		GetKey:       func(item listItem) string { return item.key },
+		GetUniqueKey: func(item listItem) string { return item.sandbox.GetSandboxID() },
+		Filter:       func(listItem) bool { return true },
 	}
-	items, nextToken := p.Apply(sandboxes)
+	items, nextToken := p.Apply(candidates)
 	page := make([]infra.SandboxInfo, len(items))
 	for i, item := range items {
-		page[i] = item.Describe()
+		page[i] = item.sandbox.Describe()
 	}
 	return page, nextToken, nil
 }
