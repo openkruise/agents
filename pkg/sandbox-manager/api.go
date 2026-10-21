@@ -307,11 +307,14 @@ func (m *SandboxManager) getSandbox(ctx context.Context, user string, expectedSt
 
 // ListSandboxesOptions specifies the lookup scope, filters, and pagination.
 type ListSandboxesOptions struct {
-	Scope     infra.SelectSandboxesOptions
-	Limit     int // A non-positive limit returns all matching items without a next token.
-	NextToken string
-	States    []string // Empty means no state filter.
-	Metadata  map[string]string
+	Template     string
+	StartedAfter time.Time
+	Descending   bool
+	Scope        infra.SelectSandboxesOptions
+	Limit        int // A non-positive limit returns all matching items without a next token.
+	NextToken    string
+	States       []string // Empty means no state filter.
+	Metadata     map[string]string
 }
 
 func (m *SandboxManager) ListSandboxes(ctx context.Context, opts ListSandboxesOptions) ([]infra.SandboxInfo, string, error) {
@@ -325,12 +328,22 @@ func (m *SandboxManager) ListSandboxes(ctx context.Context, opts ListSandboxesOp
 	p := pagination.Paginator[infra.Sandbox]{
 		Limit:        opts.Limit,
 		NextToken:    opts.NextToken,
+		Descending:   opts.Descending,
 		GetKey:       infra.Sandbox.ClaimTimeKey,
 		GetUniqueKey: infra.Sandbox.GetSandboxID,
 		Filter: func(sbx infra.Sandbox) bool {
 			if len(opts.States) != 0 {
 				state, _ := sbx.GetState()
 				if !slices.Contains(opts.States, state) {
+					return false
+				}
+			}
+			if opts.Template != "" || !opts.StartedAfter.IsZero() {
+				info := sbx.Describe()
+				if opts.Template != "" && info.Template != opts.Template {
+					return false
+				}
+				if !opts.StartedAfter.IsZero() && (info.ClaimTime.IsZero() || info.ClaimTime.Before(opts.StartedAfter)) {
 					return false
 				}
 			}
