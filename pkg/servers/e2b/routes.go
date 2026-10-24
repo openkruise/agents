@@ -92,6 +92,7 @@ func (sc *Controller) registerRoutes() {
 		registerE2BRoute(sc, http.MethodGet, "/api-keys", sc.ListAPIKeys, sc.CheckBusinessReady, sc.CheckApiKey)
 		registerE2BRoute(sc, http.MethodPost, "/api-keys", sc.CreateAPIKey, sc.CheckBusinessReady, sc.CheckApiKey, sc.CheckCreateAPIKeyPermission)
 		registerE2BRoute(sc, http.MethodDelete, "/api-keys/{apiKeyID}", sc.DeleteAPIKey, sc.CheckBusinessReady, sc.CheckApiKey, sc.CheckDeleteAPIKeyPermission)
+		registerE2BRoute(sc, http.MethodPatch, "/api-keys/{apiKeyID}", sc.UpdateAPIKey, sc.CheckBusinessReady, sc.CheckApiKey, sc.CheckDeleteAPIKeyPermission)
 	}
 }
 
@@ -337,7 +338,7 @@ func (sc *Controller) CheckDeleteAPIKeyPermission(ctx context.Context, r *http.R
 	if userTeam.Name != targetTeam.Name && userTeam.Name != models.AdminTeamName {
 		return ctx, &web.ApiError{
 			Code:    http.StatusForbidden,
-			Message: "You are not allowed to delete this API key",
+			Message: "You are not allowed to modify this API key",
 		}
 	}
 	return context.WithValue(ctx, targetAPIKeyContextKey, key), nil

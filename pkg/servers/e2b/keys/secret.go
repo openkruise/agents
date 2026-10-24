@@ -140,8 +140,8 @@ type secretKeyStorage struct {
 	Client client.Client
 	// APIReader serves reads that a stale cache would break: bootstrap and
 	// Reload confirmation before the shared cache starts, admin-key drift
-	// checks, CreateKey/DeleteKey read-modify-write, and the ListLimited quota
-	// scan. Do not route them through the cached Client.
+	// checks, CreateKey/DeleteKey/RenameKey read-modify-write, and the ListLimited
+	// quota scan. Do not route them through the cached Client.
 	APIReader client.Reader
 	Cache     ctrlcache.Cache
 
@@ -652,6 +652,38 @@ func (k *secretKeyStorage) DeleteKey(ctx context.Context, key *models.CreatedTea
 		return err
 	}
 	return nil
+}
+
+// RenameKey rewrites only the name. It keeps quota as raw JSON, so a quota
+// that does not decode is preserved instead of dropped.
+func (k *secretKeyStorage) RenameKey(ctx context.Context, key *models.CreatedTeamAPIKey, name string) error {
+	if key.ID == AdminKeyID {
+		return ErrAdminKeyNotRenamable
+	}
+	id := key.ID.String()
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		secret := &corev1.Secret{}
+		if err := k.APIReader.Get(ctx, client.ObjectKey{Namespace: k.Namespace, Name: KeySecretName}, secret); err != nil {
+			return err
+		}
+		raw, ok := secret.Data[id]
+		if !ok {
+			return ErrAPIKeyNotFound
+		}
+		var stored storedAPIKey
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			return fmt.Errorf("failed to unmarshal api-key: %w", err)
+		}
+		stored.Name = name
+		marshaled, err := json.Marshal(stored)
+		if err != nil {
+			return fmt.Errorf("failed to marshal api-key: %w", err)
+		}
+		base := secret.DeepCopy()
+		secret.Data[id] = marshaled
+		// Without the lock, this patch would restore a key deleted after the read.
+		return k.Client.Patch(ctx, secret, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+	})
 }
 
 func (k *secretKeyStorage) ListByOwnerTeam(_ context.Context, owner *models.CreatedTeamAPIKey) ([]*models.TeamAPIKey, error) {
