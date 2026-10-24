@@ -1320,6 +1320,7 @@ func TestSecretKeyStorage_RenameKey(t *testing.T) {
 	tests := []struct {
 		name        string
 		key         *models.CreatedTeamAPIKey
+		data        []byte
 		patchErr    error
 		expectErrIs error
 		expectError string
@@ -1339,6 +1340,12 @@ func TestSecretKeyStorage_RenameKey(t *testing.T) {
 			expectErrIs: ErrAdminKeyNotRenamable,
 		},
 		{
+			name:        "corrupt stored entry returns error",
+			key:         &models.CreatedTeamAPIKey{ID: id},
+			data:        []byte("{"),
+			expectError: "failed to unmarshal api-key",
+		},
+		{
 			name:        "patch failure is returned",
 			key:         &models.CreatedTeamAPIKey{ID: id},
 			patchErr:    errors.New("patch failed"),
@@ -1348,7 +1355,11 @@ func TestSecretKeyStorage_RenameKey(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			storage, c := newSecretStorageForTest(t, map[string][]byte{id.String(): stored})
+			data := stored
+			if tt.data != nil {
+				data = tt.data
+			}
+			storage, c := newSecretStorageForTest(t, map[string][]byte{id.String(): data})
 			if tt.patchErr != nil {
 				hookClient := &patchHookClient{
 					Client: c,
@@ -1373,6 +1384,27 @@ func TestSecretKeyStorage_RenameKey(t *testing.T) {
 			assert.JSONEq(t, string(want), string(getSecretForTest(t, c).Data[id.String()]))
 		})
 	}
+}
+
+func TestSecretKeyStorage_RenameKeyDoesNotRestoreDeletedKey(t *testing.T) {
+	id := uuid.New()
+	raw, err := json.Marshal(storedAPIKey{ID: id, Key: "raw-key", Name: "old"})
+	require.NoError(t, err)
+	// The second entry keeps Data non-empty after the delete.
+	base, c := newSecretStorageForTest(t, map[string][]byte{id.String(): raw, "other": []byte("{}")})
+	key := &models.CreatedTeamAPIKey{ID: id}
+	deleted := false
+	hookClient := &patchHookClient{Client: c, patchHook: func(ctx context.Context, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
+		if deleted {
+			return nil
+		}
+		deleted = true
+		return base.DeleteKey(ctx, key)
+	}}
+	storage := NewSecretKeyStorage(hookClient, hookClient, nil, "default", "admin-key").(*secretKeyStorage)
+
+	require.ErrorIs(t, storage.RenameKey(t.Context(), key, "new"), ErrAPIKeyNotFound)
+	assert.NotContains(t, getSecretForTest(t, c).Data, id.String())
 }
 
 func TestSecretKeyStorage_ListNilUsers(t *testing.T) {
