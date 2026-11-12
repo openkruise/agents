@@ -597,7 +597,7 @@ func TestListTemplatesUsesCacheProvider(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.Code)
 	require.Len(t, resp.Body, 1)
 	assert.Equal(t, "spy-template", resp.Body[0].TemplateID)
-	assert.Equal(t, 1, resp.Body[0].CPUCount)
+	assert.Equal(t, 2, resp.Body[0].CPUCount)
 	assert.Equal(t, 512, resp.Body[0].MemoryMB)
 	assert.Equal(t, 2048, resp.Body[0].DiskSizeMB)
 	assert.Equal(t, "deleting", resp.Body[0].BuildStatus)
@@ -688,6 +688,24 @@ func TestGetTemplate(t *testing.T) {
 				assert.NotEmpty(t, build.Status)
 				assert.True(t, build.CPUCount >= 0)
 				assert.True(t, build.MemoryMB >= 0)
+			},
+		},
+		{
+			name: "fractional cpu rounds up to a whole core",
+			setupPool: func(t *testing.T, controller *Controller, fc ctrlclient.Client) func() {
+				return CreateSandboxPool(t, controller, "test-tmpl-half-cpu", 0, CreateSandboxPoolOptions{
+					Namespace:  "team-a",
+					CPURequest: "500m",
+					Memory:     "1Gi",
+				})
+			},
+			templateID:   "test-tmpl-half-cpu",
+			user:         user,
+			expectStatus: http.StatusOK,
+			validateFunc: func(t *testing.T, template *models.Template) {
+				require.Len(t, template.Builds, 1)
+				assert.Equal(t, 1, template.Builds[0].CPUCount)
+				assert.Equal(t, 1024, template.Builds[0].MemoryMB)
 			},
 		},
 		{
