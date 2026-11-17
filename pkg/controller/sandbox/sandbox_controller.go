@@ -1016,8 +1016,8 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 			return newStatus, true
 		}
 
-		// If a pod template change requires a recreate upgrade, transition to Upgrading first;
-		// otherwise, if the sandbox is paused, transition to Paused.
+		// If a pod template change requires the upgrade lifecycle, transition to Upgrading
+		// first; otherwise, if the sandbox is paused, transition to Paused.
 		// To prevent loss of state information, the state immediately before Paused must currently be Running.
 		// Note: upgrade detection takes priority over spec.paused for all sandboxes. A user
 		// pausing a running sandbox with a pending template change will see it upgrade first
@@ -1028,7 +1028,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 			box.Spec.UpgradePolicy.PatchVersion != box.Status.InstalledPatchVersion
 		if requiresInstall ||
 			(newStatus.UpdateRevision != box.Status.UpdateRevision &&
-				core.RequiresPodReplacementUpgrade(box)) {
+				(core.RequiresPodReplacementUpgrade(box) || core.RequiresInplaceUpgrade(box))) {
 			if requiresInstall {
 				logger.Info("Detected installer upgrade trigger",
 					"patchVersion", box.Spec.UpgradePolicy.PatchVersion,

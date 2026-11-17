@@ -88,6 +88,11 @@ const (
 	// This preserves the writable layer of containers whose image is unchanged.
 	SandboxUpdateOpsStrategyCheckpointRestore SandboxUpdateOpsStrategyType = "CheckpointRestore"
 
+	// SandboxUpdateOpsStrategyInplaceUpdate means sandboxes will be updated in place
+	// without recreating the pod. Only container images, resources, and pod template
+	// metadata (labels/annotations) may be changed by the patch.
+	SandboxUpdateOpsStrategyInplaceUpdate SandboxUpdateOpsStrategyType = "InplaceUpdate"
+
 	// SandboxUpdateOpsStrategyInstallerUpdate means sandboxes will be updated by
 	// injecting an ephemeral installer container into the running Pod. The installer
 	// writes new content into the target container's filesystem through /proc/1/root,
@@ -101,8 +106,8 @@ const (
 type SandboxUpdateOpsStrategy struct {
 	// Type specifies the update strategy type.
 	// When empty, defaults to Recreate.
-	// Supported values: Recreate, CheckpointRestore, InstallerUpdate.
-	// +kubebuilder:validation:Enum=Recreate;CheckpointRestore;InstallerUpdate
+	// Supported values: Recreate, CheckpointRestore, InplaceUpdate, InstallerUpdate.
+	// +kubebuilder:validation:Enum=Recreate;CheckpointRestore;InplaceUpdate;InstallerUpdate
 	// +optional
 	Type SandboxUpdateOpsStrategyType `json:"type,omitempty"`
 

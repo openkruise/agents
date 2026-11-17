@@ -722,10 +722,11 @@ spec:
                     description: |-
                       Type specifies the update strategy type.
                       When empty, defaults to Recreate.
-                      Supported values: Recreate, CheckpointRestore, InstallerUpdate.
+                      Supported values: Recreate, CheckpointRestore, InplaceUpdate, InstallerUpdate.
                     enum:
                     - Recreate
                     - CheckpointRestore
+                    - InplaceUpdate
                     - InstallerUpdate
                     type: string
                 type: object
