@@ -250,6 +250,7 @@ const (
 	sandboxStateReasonResourceDeleted     = "ResourceDeleted"
 	sandboxStateReasonShutdownTimeReached = "ShutdownTimeReached"
 	sandboxStateReasonResourcePending     = "ResourcePending"
+	sandboxStateReasonResourceRecovering  = "ResourceRecovering"
 	sandboxStateReasonResourceSucceeded   = "ResourceSucceeded"
 	sandboxStateReasonResourceFailed      = "ResourceFailed"
 	sandboxStateReasonResourceTerminating = "ResourceTerminating"
@@ -275,6 +276,9 @@ func GetSandboxState(sbx *agentsv1alpha1.Sandbox) (state string, reason string) 
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxPending {
 		return sandboxstate.Creating, sandboxStateReasonResourcePending
+	}
+	if sbx.Status.Phase == agentsv1alpha1.SandboxRecovering {
+		return sandboxstate.Recovering, sandboxStateReasonResourceRecovering
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxSucceeded {
 		return sandboxstate.Dead, sandboxStateReasonResourceSucceeded
@@ -375,6 +379,8 @@ func IsSandboxPausable(sbx *agentsv1alpha1.Sandbox) (bool, string) {
 	switch sbx.Status.Phase {
 	case agentsv1alpha1.SandboxPaused:
 		return true, "SandboxIsPaused"
+	case agentsv1alpha1.SandboxRecovering:
+		return true, "SandboxIsRecovering"
 	case agentsv1alpha1.SandboxRunning:
 		if IsSandboxReady(sbx) {
 			return true, "SandboxIsRunningAndReady"

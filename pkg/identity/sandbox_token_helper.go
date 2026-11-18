@@ -271,10 +271,10 @@ func ProcessSandboxToken(ctx context.Context, c client.Client, sbx *agentsv1alph
 //
 // MergeFrom is lazy: it only reads the base object to compute the diff at Patch
 // time, so cloning `updated` alone keeps the caller's object untouched until the
-// patch succeeds. On success the annotation is mirrored back onto the caller's
-// sandbox in place, so callers holding the same pointer observe the new value
-// without an extra apiserver read; on failure the caller's object is left
-// unchanged so the caller can decide how to recover.
+// patch succeeds. The resource-version guard prevents advancing the caller past
+// a concurrent lifecycle change. On success the annotation and resulting version
+// are mirrored back so a subsequent guarded status write can use this mutation's
+// version. On failure the caller's object is left unchanged.
 func recordTokenRefreshStatus(ctx context.Context, c client.Client, sbx *agentsv1alpha1.Sandbox, tokenResp *TokenResponse) error {
 	raw, err := EncodeTokenRefreshStatus(BuildTokenRefreshStatus(tokenResp))
 	if err != nil {
@@ -285,12 +285,13 @@ func recordTokenRefreshStatus(ctx context.Context, c client.Client, sbx *agentsv
 		updated.Annotations = make(map[string]string, 1)
 	}
 	updated.Annotations[AgentKeyTokenRefreshStatus] = raw
-	if err := c.Patch(ctx, updated, client.MergeFrom(sbx)); err != nil {
+	if err := c.Patch(ctx, updated, client.MergeFromWithOptions(sbx, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("failed to patch token refresh status annotation: %w", err)
 	}
 	if sbx.Annotations == nil {
 		sbx.Annotations = make(map[string]string, 1)
 	}
 	sbx.Annotations[AgentKeyTokenRefreshStatus] = raw
+	sbx.ResourceVersion = updated.ResourceVersion
 	return nil
 }

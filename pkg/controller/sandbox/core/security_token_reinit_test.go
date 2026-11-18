@@ -23,11 +23,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
@@ -137,6 +139,7 @@ func TestReinitSecurityToken(t *testing.T) {
 
 			sch := newReinitScheme(t)
 			c := fakeclient.NewClientBuilder().WithScheme(sch).WithObjects(box.DeepCopy()).Build()
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), sbxForInit))
 
 			err := reinitSecurityToken(context.Background(), c, sbxForInit)
 
@@ -164,10 +167,12 @@ func TestInitializeInvokesSecurityTokenReinit(t *testing.T) {
 	const expiration = "2030-01-01T00:00:00Z"
 
 	tests := []struct {
-		name        string
-		issueErr    error
-		expectError string
-		expectIssue int
+		name              string
+		issueErr          error
+		expectError       string
+		expectIssue       int
+		pauseBeforeRecord bool
+		pauseAfterInit    bool
 	}{
 		{
 			name:        "reinit success is propagated as nil",
@@ -178,6 +183,17 @@ func TestInitializeInvokesSecurityTokenReinit(t *testing.T) {
 			issueErr:    fmt.Errorf("issuer down"),
 			expectError: "failed to issue security token",
 			expectIssue: 1,
+		},
+		{
+			name:              "pause during initialization rejects stale token metadata",
+			pauseBeforeRecord: true,
+			expectError:       "failed to record security token refresh status",
+			expectIssue:       1,
+		},
+		{
+			name:           "pause after initialization rejects recovery completion",
+			pauseAfterInit: true,
+			expectIssue:    1,
 		},
 	}
 
@@ -200,8 +216,21 @@ func TestInitializeInvokesSecurityTokenReinit(t *testing.T) {
 					Namespace:   "default",
 					Annotations: map[string]string{identity.AnnotationAgentName: "my-agent"},
 				},
+				Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRecovering},
 			}
-			c := fakeclient.NewClientBuilder().WithScheme(sch).WithObjects(box.DeepCopy()).Build()
+			c := fakeclient.NewClientBuilder().WithScheme(sch).WithStatusSubresource(box).WithObjects(box.DeepCopy()).WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if tt.pauseBeforeRecord {
+						concurrent := &agentsv1alpha1.Sandbox{}
+						require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), concurrent))
+						concurrent.Spec.Paused = true
+						require.NoError(t, c.Update(ctx, concurrent))
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), box))
+			originalVersion := box.ResourceVersion
 
 			err := Initialize(context.Background(), box, &agentsv1alpha1.SandboxStatus{}, c, c, storages.NewStorageProvider())
 
@@ -209,8 +238,36 @@ func TestInitializeInvokesSecurityTokenReinit(t *testing.T) {
 			if tt.expectError != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.expectError)
+				assert.Equal(t, originalVersion, box.ResourceVersion)
+				if tt.pauseBeforeRecord {
+					assert.True(t, apierrors.IsConflict(err))
+				}
 			} else {
-				assert.NoError(t, err)
+				require.NoError(t, err)
+				got := &agentsv1alpha1.Sandbox{}
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), got))
+				assert.NotEqual(t, originalVersion, box.ResourceVersion)
+				assert.Equal(t, got.ResourceVersion, box.ResourceVersion)
+				if tt.pauseAfterInit {
+					got.Spec.Paused = true
+					require.NoError(t, c.Update(t.Context(), got))
+				}
+				// Recovery commits its status against the initialized object's version.
+				updated := box.DeepCopy()
+				updated.Status.Phase = agentsv1alpha1.SandboxRunning
+				err = c.Status().Patch(t.Context(), updated, client.MergeFromWithOptions(box, client.MergeFromWithOptimisticLock{}))
+				if tt.pauseAfterInit {
+					assert.True(t, apierrors.IsConflict(err))
+				} else {
+					require.NoError(t, err)
+				}
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), got))
+				if tt.pauseAfterInit {
+					assert.True(t, got.Spec.Paused)
+					assert.Equal(t, agentsv1alpha1.SandboxRecovering, got.Status.Phase)
+				} else {
+					assert.Equal(t, agentsv1alpha1.SandboxRunning, got.Status.Phase)
+				}
 			}
 		})
 	}

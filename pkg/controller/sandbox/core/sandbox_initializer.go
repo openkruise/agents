@@ -131,6 +131,10 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 	if err := reinitSecurityToken(ctx, client, sbxForInit, rtOpts...); err != nil {
 		return err
 	}
+	// Token refresh persists metadata with an optimistic lock. Carry its version
+	// into the recovery status write, including when a later CSI mount fails.
+	// This must not skip concurrent pause/delete/spec updates.
+	box.ResourceVersion = sbxForInit.ResourceVersion
 
 	// Re-mount CSI storage (concurrent)
 	csiMountConfigRequests, err := utilruntime.GetCsiMountExtensionRequest(box)

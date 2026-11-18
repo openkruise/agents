@@ -314,6 +314,7 @@ func TestManagedSandboxStates(t *testing.T) {
 		sandboxstate.Running,
 		sandboxstate.Paused,
 		sandboxstate.Provisioning,
+		sandboxstate.Recovering,
 	}, managedSandboxStates)
 }
 

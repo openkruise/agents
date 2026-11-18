@@ -81,11 +81,12 @@ func TestProcessSandboxToken(t *testing.T) {
 	const expiration = "2030-01-01T00:00:00Z"
 
 	tests := []struct {
-		name         string
-		agentName    string // sets the agent-name annotation to mimic an opted-in sandbox
-		issueErr     error
-		propagateErr error
-		patchFails   bool
+		name              string
+		agentName         string // sets the agent-name annotation to mimic an opted-in sandbox
+		issueErr          error
+		propagateErr      error
+		patchFails        bool
+		pauseBeforeRecord bool
 		// rtOpts is the transport the caller resolved for the sandbox; it must
 		// reach the propagator unchanged.
 		rtOpts          []agentsruntime.Option
@@ -137,6 +138,14 @@ func TestProcessSandboxToken(t *testing.T) {
 			expectIssue:     1,
 			expectPropagate: 1,
 		},
+		{
+			name:              "concurrent pause rejects stale token metadata",
+			agentName:         "my-agent",
+			pauseBeforeRecord: true,
+			expectError:       "failed to record security token refresh status",
+			expectIssue:       1,
+			expectPropagate:   1,
+		},
 	}
 
 	for _, tt := range tests {
@@ -164,17 +173,23 @@ func TestProcessSandboxToken(t *testing.T) {
 
 			sch := newProcessScheme(t)
 			builder := fakeclient.NewClientBuilder().WithScheme(sch).WithObjects(sbx.DeepCopy())
-			if tt.patchFails {
+			if tt.patchFails || tt.pauseBeforeRecord {
 				builder = builder.WithInterceptorFuncs(interceptor.Funcs{
 					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-						if _, ok := obj.(*agentsv1alpha1.Sandbox); ok {
+						if tt.patchFails {
 							return apierrors.NewInternalError(fmt.Errorf("boom"))
 						}
+						concurrent := &agentsv1alpha1.Sandbox{}
+						require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), concurrent))
+						concurrent.Spec.Paused = true
+						require.NoError(t, c.Update(ctx, concurrent))
 						return c.Patch(ctx, obj, patch, opts...)
 					},
 				})
 			}
 			c := builder.Build()
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(sbx), sbx))
+			originalVersion := sbx.ResourceVersion
 
 			cost, err := ProcessSandboxToken(context.Background(), c, sbx, tt.rtOpts...)
 
@@ -202,6 +217,16 @@ func TestProcessSandboxToken(t *testing.T) {
 			require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(sbx), got))
 			_, persisted := got.GetAnnotations()[AgentKeyTokenRefreshStatus]
 			assert.Equal(t, tt.expectAnnotated, persisted, "unexpected persisted annotation presence")
+			if tt.expectAnnotated {
+				assert.NotEqual(t, originalVersion, sbx.ResourceVersion)
+				assert.Equal(t, got.ResourceVersion, sbx.ResourceVersion)
+			} else {
+				assert.Equal(t, originalVersion, sbx.ResourceVersion)
+			}
+			if tt.pauseBeforeRecord {
+				assert.True(t, apierrors.IsConflict(err))
+				assert.True(t, got.Spec.Paused)
+			}
 		})
 	}
 }

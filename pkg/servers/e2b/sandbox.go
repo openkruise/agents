@@ -42,16 +42,17 @@ var (
 	// Pause applies its own phase and readiness checks after lookup.
 	claimedSandboxStates = []string{
 		sandboxstate.Running, sandboxstate.Paused,
-		sandboxstate.Provisioning, sandboxstate.Expired, sandboxstate.Dead,
+		sandboxstate.Provisioning, sandboxstate.Recovering, sandboxstate.Expired, sandboxstate.Dead,
 	}
 	// List and Describe include provisioning instances.
 	managedSandboxStates = []string{
 		sandboxstate.Running, sandboxstate.Paused,
-		sandboxstate.Provisioning,
+		sandboxstate.Provisioning, sandboxstate.Recovering,
 	}
 	liveSandboxStates = []string{sandboxstate.Running, sandboxstate.Paused}
-	// Owners can also kill an expired instance while it awaits reclamation.
-	deletableSandboxStates = append([]string{sandboxstate.Expired}, managedSandboxStates...)
+	// Owners can also kill expired or terminal instances awaiting reclamation.
+	// Reserved failed instances remain protected by getSandboxOfUser.
+	deletableSandboxStates = append([]string{sandboxstate.Expired, sandboxstate.Dead}, managedSandboxStates...)
 )
 
 func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, expectedStates []string) (infra.Sandbox, *web.ApiError) {

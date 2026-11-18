@@ -80,6 +80,10 @@ type SandboxSetSpec struct {
 	// +optional
 	PauseStrategy *PauseStrategy `json:"pauseStrategy,omitempty"`
 
+	// RecoveryPolicy is copied to pool Sandboxes and included in their revision.
+	// +optional
+	RecoveryPolicy *SandboxRecoveryPolicy `json:"recoveryPolicy,omitempty"`
+
 	// PersistentContents indicates resume pod with persistent content, Enum: ip, memory, filesystem
 	// +listType=atomic
 	PersistentContents []string `json:"persistentContents,omitempty"`
