@@ -150,7 +150,8 @@ type SandboxTimeoutOffsets struct {
 // carries only the neutral initialization inputs; the read/refresh policy
 // before a runtime retry stays with the executing process.
 type InitRuntimeOptions struct {
-	EnvVars map[string]string
+	EnvVars  map[string]string
+	SkipInit bool
 }
 
 // InplaceUpdateOptions overrides the OpenKruise template image or resources.

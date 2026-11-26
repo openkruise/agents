@@ -190,7 +190,9 @@ func (i *Infra) claimSandbox(ctx context.Context, request createOptions) (*Sandb
 	defer cancel()
 
 	// All attempts share the claim deadline and creation budget.
-	log.V(logs.DebugLogLevel).Info("starting claim", "namespace", opts.Namespace, "template", opts.Template)
+	log.V(logs.DebugLogLevel).Info("claim sandbox options", "namespace", opts.Namespace, "template", opts.Template,
+		"claimTimeout", opts.ClaimTimeout, "waitReadyTimeout", opts.WaitReadyTimeout, "candidateCounts", opts.CandidateCounts,
+		"initRequested", opts.InitRuntime != nil, "skipInit", opts.InitRuntime != nil && opts.InitRuntime.SkipInit)
 	backoff := createRetryBackoff()
 	for round := 1; round <= CreateMaxRetrySteps; round++ {
 		if err = claimCtx.Err(); err != nil {

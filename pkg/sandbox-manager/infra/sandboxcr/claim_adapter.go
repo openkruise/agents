@@ -54,6 +54,7 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.CreateSandboxOption
 		initRuntime = &config.InitRuntimeOptions{
 			EnvVars:     maps.Clone(opts.InitRuntime.EnvVars),
 			AccessToken: opts.AccessToken,
+			SkipInit:    opts.InitRuntime.SkipInit,
 		}
 	}
 	// Only extension labels propagate to Pods. E2B metadata stays on the Sandbox.

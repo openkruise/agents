@@ -181,7 +181,7 @@ func setAgentRuntimeContainer(ctx context.Context, podSpec *corev1.PodSpec, conf
 		return
 	}
 	mainContainer := &podSpec.Containers[0]
-	setMainContainerConfigWhenInjectRuntimeSidecar(ctx, mainContainer, config)
+	setMainContainerConfigWhenInjectRuntimeSidecar(ctx, mainContainer, withoutExistingMainContainerEntries(mainContainer, config))
 
 	for _, volume := range config.Volumes {
 		if !findVolumeByName(podSpec.Volumes, volume.Name) {
