@@ -39,15 +39,18 @@ import (
 //
 // Compatibility: keep the explicit revision field set identical in both paths.
 // Adding fields to Sandbox, SandboxSet or SandboxTemplate must not implicitly
-// extend this input (including defaulted fields such as StartupMode). Reusing a
-// full materialization helper here would change existing hashes and could roll
-// the unclaimed pool on a controller upgrade without a user template change.
-// Any intentional hash input change requires an explicit compatibility strategy
-// and regression coverage; do not simply update the compatibility test baseline.
+// extend this input. Immediate (including the unset default) keeps its historical
+// hash; opting into Deferred must change the revision because the Pod is wrapped
+// differently. Reusing a full materialization helper here would change existing
+// hashes and could roll the unclaimed pool without a user template change.
 //
 // WARNING: the returned spec shares slice fields with sbs.Spec; callers must
 // not mutate VolumeClaimTemplates, PersistentContents, Runtimes or Probes.
 func (r *Reconciler) buildSandboxTemplateSpec(ctx context.Context, sbs *agentsv1alpha1.SandboxSet) (*agentsv1alpha1.SandboxTemplateSpec, error) {
+	var startupMode agentsv1alpha1.StartupMode
+	if sbs.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred {
+		startupMode = agentsv1alpha1.StartupModeDeferred
+	}
 	if sbs.Spec.Template == nil && sbs.Spec.TemplateRef != nil {
 		tpl := &agentsv1alpha1.SandboxTemplate{}
 		if err := r.Get(ctx, client.ObjectKey{
@@ -68,6 +71,7 @@ func (r *Reconciler) buildSandboxTemplateSpec(ctx context.Context, sbs *agentsv1
 			VolumeClaimTemplates: sbs.Spec.VolumeClaimTemplates,
 			PersistentContents:   sbs.Spec.PersistentContents,
 			Runtimes:             sbs.Spec.Runtimes,
+			StartupMode:          startupMode,
 			PauseStrategy:        sbs.Spec.PauseStrategy,
 			Probes:               sbs.Spec.Probes,
 			AutoPausePolicy:      sbs.Spec.AutoPausePolicy,
@@ -84,6 +88,7 @@ func (r *Reconciler) buildSandboxTemplateSpec(ctx context.Context, sbs *agentsv1
 		VolumeClaimTemplates: sbs.Spec.VolumeClaimTemplates,
 		PersistentContents:   sbs.Spec.PersistentContents,
 		Runtimes:             sbs.Spec.Runtimes,
+		StartupMode:          startupMode,
 		PauseStrategy:        sbs.Spec.PauseStrategy,
 		Probes:               sbs.Spec.Probes,
 		AutoPausePolicy:      sbs.Spec.AutoPausePolicy,

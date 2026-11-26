@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -208,6 +209,82 @@ func TestPVCIndexExtractors(t *testing.T) {
 			for i := range got {
 				if got[i] != tt.wantValues[i] {
 					t.Errorf("Extract()[%d] = %q, want %q", i, got[i], tt.wantValues[i])
+				}
+			}
+		})
+	}
+}
+
+func TestIndexSandboxPool_Keys(t *testing.T) {
+	var sandboxPool func(client.Object) []string
+	for _, idx := range GetIndexFuncs() {
+		if idx.FieldName == IndexSandboxPool {
+			sandboxPool = idx.Extract
+			break
+		}
+	}
+	if sandboxPool == nil {
+		t.Fatal("sandboxPool index not registered")
+	}
+
+	sbsRef := metav1.OwnerReference{
+		APIVersion: agentsv1alpha1.SandboxSetControllerKind.GroupVersion().String(),
+		Kind:       agentsv1alpha1.SandboxSetControllerKind.Kind,
+		Controller: ptr.To(true),
+	}
+	newSandbox := func(labels map[string]string) *agentsv1alpha1.Sandbox {
+		return &agentsv1alpha1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "sbx",
+				Namespace:       "default",
+				Labels:          labels,
+				OwnerReferences: []metav1.OwnerReference{sbsRef},
+			},
+			Status: agentsv1alpha1.SandboxStatus{
+				Phase:      agentsv1alpha1.SandboxRunning,
+				Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}},
+			},
+		}
+	}
+
+	tests := []struct {
+		name   string
+		labels map[string]string
+		want   []string
+	}{
+		{
+			name: "templateRef pool indexes by pool name instead of referenced template",
+			labels: map[string]string{
+				agentsv1alpha1.LabelSandboxPool:     "pool-a",
+				agentsv1alpha1.LabelSandboxTemplate: "shared-template",
+			},
+			want: []string{"pool-a"},
+		},
+		{
+			name:   "sandbox without pool label falls back to template label",
+			labels: map[string]string{agentsv1alpha1.LabelSandboxTemplate: "shared-template"},
+			want:   []string{"shared-template"},
+		},
+		{
+			name:   "sandbox without template label still indexes by pool name",
+			labels: map[string]string{agentsv1alpha1.LabelSandboxPool: "pool-b"},
+			want:   []string{"pool-b"},
+		},
+		{
+			name:   "sandbox without pool identity is not indexed",
+			labels: map[string]string{},
+			want:   nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := sandboxPool(newSandbox(tt.labels))
+			if len(got) != len(tt.want) {
+				t.Fatalf("extract = %v, want %v", got, tt.want)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Errorf("extract = %v, want %v", got, tt.want)
 				}
 			}
 		})

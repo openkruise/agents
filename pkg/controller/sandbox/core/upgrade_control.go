@@ -428,6 +428,9 @@ func (r *UpgradeControl) handleResuming(ctx context.Context, args EnsureFuncArgs
 		if err := r.initializer.Initialize(ctx, box, newStatus); err != nil {
 			return err
 		}
+		if runtimeInitializationPending(newStatus) {
+			return nil
+		}
 	}
 	// ResumeSucceed advances installer upgrades directly; replacement upgrades wait for a template patch.
 	logger.Info("Sandbox resumed successfully, advancing upgrade lifecycle")
@@ -557,6 +560,9 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 	// Step 4: Perform post-recreate-upgrade initialization (re-init runtime, re-mount CSI).
 	if err := r.initializer.Initialize(ctx, box, newStatus); err != nil {
 		return false, err
+	}
+	if runtimeInitializationPending(newStatus) {
+		return false, nil
 	}
 
 	return true, nil
