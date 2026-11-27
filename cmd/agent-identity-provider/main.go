@@ -25,6 +25,7 @@ limitations under the License.
 package main
 
 import (
+	"errors"
 	"flag"
 	"os"
 
@@ -65,6 +66,16 @@ func main() {
 		"Absolute HTTPS URL this issuer is reachable at. Becomes the iss claim.")
 	flag.StringVar(&issuerCfg.SigningKeyFile, "signing-key-file", "",
 		"PEM private key to sign tokens with. Empty disables token issuance.")
+	flag.Func("retained-signing-key-file",
+		"PEM key published in the JWKS without signing, for a rotation overlap: a private key or just "+
+			"its public half. Repeat the flag to retain more than one.",
+		func(path string) error {
+			if path == "" {
+				return errors.New("a retained signing key file must not be empty")
+			}
+			issuerCfg.RetainedSigningKeyFiles = append(issuerCfg.RetainedSigningKeyFiles, path)
+			return nil
+		})
 	flag.StringVar(&issuerCfg.TLSCertFile, "tls-cert-file", "",
 		"Certificate serving the discovery and JWKS endpoints. Required with --signing-key-file.")
 	flag.StringVar(&issuerCfg.TLSKeyFile, "tls-key-file", "",

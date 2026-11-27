@@ -37,6 +37,10 @@ spec:
             # and must not be served over plaintext.
             # - --issuer-url=https://agent-identity-provider.sandbox-system.svc:8443
             # - --signing-key-file=/etc/agent-identity/signing/tls.key
+            # During a rotation, keys that are published without signing. See
+            # the signing key guide for the three stages; repeat the flag to
+            # retain more than one.
+            # - --retained-signing-key-file=/etc/agent-identity/signing/previous.pub
             # - --tls-cert-file=/etc/agent-identity/serving/tls.crt
             # - --tls-key-file=/etc/agent-identity/serving/tls.key
             # Credential storage is opt-in in the same way. The directory holds

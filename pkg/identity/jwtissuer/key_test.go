@@ -28,6 +28,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -150,6 +152,14 @@ func TestLoadSigningKeyFromFile(t *testing.T) {
 	_, err = LoadSigningKeyFromFile(filepath.Join(dir, "absent.key"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "read signing key")
+
+	retained, err := LoadVerificationKeyFromFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, signing.KeyID, retained.KeyID)
+
+	_, err = LoadVerificationKeyFromFile(filepath.Join(dir, "absent.key"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read retained key")
 }
 
 func mustPKCS8PEM(t *testing.T, key crypto.Signer) []byte {
@@ -208,4 +218,143 @@ func TestRejectsUndersizedRSAKey(t *testing.T) {
 			assert.Contains(t, err.Error(), "at least 2048")
 		})
 	}
+}
+
+// TestLoadVerificationKey covers what can be retained. The property that
+// matters most is the kid: a retained key has to publish exactly the kid the
+// tokens it signed carry, whichever half of it the operator kept, or those
+// tokens stop verifying the moment their key steps down.
+func TestLoadVerificationKey(t *testing.T) {
+	ecKey := mustECDSAKey(t, elliptic.P256())
+	rsaKey := mustRSAKey(t)
+	edKey := mustEd25519Key(t)
+	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		pem  []byte
+		// signer is the key whose kid the retained key must publish.
+		signer  crypto.Signer
+		wantErr string
+	}{
+		{name: "the public half of an ECDSA key", pem: mustPublicKeyPEM(t, ecKey.Public()), signer: ecKey},
+		{name: "the public half of an RSA key", pem: mustPublicKeyPEM(t, rsaKey.Public()), signer: rsaKey},
+		{name: "the public half of an Ed25519 key", pem: mustPublicKeyPEM(t, edKey.Public()), signer: edKey},
+		{name: "a PKCS#8 private key", pem: mustPKCS8PEM(t, ecKey), signer: ecKey},
+		{name: "a SEC1 private key", pem: mustSEC1PEM(t, ecKey), signer: ecKey},
+		{name: "a PKCS#1 private key", pem: mustPKCS1PEM(t, rsaKey), signer: rsaKey},
+		{
+			// The same floor a signing key gets. A retained key verifies
+			// tokens, so a weak one is as much a hole as a weak signer.
+			name:    "an undersized RSA public key",
+			pem:     mustPublicKeyPEM(t, weakRSA.Public()),
+			wantErr: "at least 2048",
+		},
+		{name: "no PEM at all", pem: []byte("not a key"), wantErr: "no PEM block"},
+		{
+			name:    "a public key block that does not parse",
+			pem:     pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("garbage")}),
+			wantErr: "parse retained public key",
+		},
+		{
+			name:    "a private key block that does not parse",
+			pem:     pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("garbage")}),
+			wantErr: "parse signing key",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			retained, err := LoadVerificationKey(tt.pem)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+
+			signing, err := LoadSigningKey(mustPKCS8PEM(t, tt.signer))
+			require.NoError(t, err)
+			assert.Equal(t, signing.KeyID, retained.KeyID, "a retained key must publish the kid its tokens carry")
+			assert.Equal(t, tt.signer.Public(), retained.PublicKey)
+		})
+	}
+}
+
+// TestRetainedKeysKeepTheirTokensVerifiable walks the guide's three-stage
+// rotation at the issuer: the next key is published before it signs, the
+// previous one stays published once it stops, and dropping it is what finally
+// invalidates its tokens.
+func TestRetainedKeysKeepTheirTokensVerifiable(t *testing.T) {
+	previous, err := LoadSigningKey(mustPKCS8PEM(t, mustECDSAKey(t, elliptic.P256())))
+	require.NoError(t, err)
+	nextSigner := mustECDSAKey(t, elliptic.P256())
+	next, err := LoadSigningKey(mustPKCS8PEM(t, nextSigner))
+	require.NoError(t, err)
+	// Retained as its public half only, as the guide suggests once a key stops
+	// signing.
+	previousPublic, err := LoadVerificationKey(mustPublicKeyPEM(t, previous.PrivateKey.Public()))
+	require.NoError(t, err)
+	nextPublic, err := LoadVerificationKey(mustPKCS8PEM(t, nextSigner))
+	require.NoError(t, err)
+
+	verifies := func(t *testing.T, issuer *Issuer, rawJWT string) bool {
+		t.Helper()
+		keySet, err := issuer.PublicKeySet()
+		require.NoError(t, err)
+		parsed, err := jwt.ParseSigned(rawJWT, []jose.SignatureAlgorithm{jose.ES256})
+		require.NoError(t, err)
+		var claims jwt.Claims
+		return parsed.Claims(&keySet, &claims) == nil
+	}
+	publishedKeyIDs := func(t *testing.T, issuer *Issuer) []string {
+		t.Helper()
+		keySet, err := issuer.PublicKeySet()
+		require.NoError(t, err)
+		ids := make([]string, 0, len(keySet.Keys))
+		for _, key := range keySet.Keys {
+			ids = append(ids, key.KeyID)
+		}
+		return ids
+	}
+
+	// Stage 1: the next key is published while the previous one still signs.
+	stage1, err := New("https://issuer.example", previous, WithRetainedKeys(nextPublic))
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{previous.KeyID, next.KeyID}, publishedKeyIDs(t, stage1))
+	issuedBefore, _, err := stage1.IssueTrafficAccessToken("sub", testBinding(), 0)
+	require.NoError(t, err)
+	// ExchangePrincipalToken checks an agent token with VerifyAgentToken, so a
+	// rotation has to keep that path working too, not only external verifiers.
+	agentBefore, _, err := stage1.IssueAgentToken(AgentBinding{
+		Namespace: "team-a", AgentIdentityName: "checkout-agent", SandboxUID: "sbx-1",
+	}, 0)
+	require.NoError(t, err)
+
+	// Stage 2: signing switches, and a token issued before the switch still
+	// verifies against the key set now served.
+	stage2, err := New("https://issuer.example", next, WithRetainedKeys(previousPublic))
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{previous.KeyID, next.KeyID}, publishedKeyIDs(t, stage2))
+	assert.True(t, verifies(t, stage2, issuedBefore), "a token from before the switch stopped verifying")
+	_, err = stage2.VerifyAgentToken(agentBefore)
+	assert.NoError(t, err, "an agent token from before the switch is refused by the exchange")
+	issuedAfter, _, err := stage2.IssueTrafficAccessToken("sub", testBinding(), 0)
+	require.NoError(t, err)
+	assert.True(t, verifies(t, stage2, issuedAfter))
+
+	// Stage 3: dropping the previous key invalidates what it signed, and only
+	// that.
+	stage3, err := New("https://issuer.example", next)
+	require.NoError(t, err)
+	assert.False(t, verifies(t, stage3, issuedBefore), "a dropped key still verifies its tokens")
+	_, err = stage3.VerifyAgentToken(agentBefore)
+	assert.Error(t, err, "an agent token signed by a dropped key is still accepted")
+	assert.True(t, verifies(t, stage3, issuedAfter))
+
+	// Retaining the key that signs is a misconfiguration, not a no-op.
+	_, err = New("https://issuer.example", next, WithRetainedKeys(nextPublic))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "duplicate key ID")
 }

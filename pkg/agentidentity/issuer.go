@@ -54,6 +54,13 @@ type IssuerConfig struct {
 	// projected as a volume. Empty disables issuance entirely.
 	SigningKeyFile string
 
+	// RetainedSigningKeyFiles are keys published in the JWKS beside the
+	// signing key without signing anything, each a PEM private key or just its
+	// public half. They are what makes a rotation overlap: the next key is
+	// published before it signs, and the previous one stays published until the
+	// tokens it signed have expired.
+	RetainedSigningKeyFiles []string
+
 	// TLSCertFile and TLSKeyFile serve the discovery and JWKS endpoints.
 	// Required whenever SigningKeyFile is set.
 	TLSCertFile string
@@ -104,7 +111,21 @@ func AddIssuer(mgr ctrl.Manager, cfg IssuerConfig) (*jwtissuer.Issuer, error) {
 		return nil, fmt.Errorf("load signing key: %w", err)
 	}
 
-	var opts []jwtissuer.Option
+	retained := make([]jwtissuer.VerificationKey, 0, len(cfg.RetainedSigningKeyFiles))
+	retainedIDs := make([]string, 0, len(cfg.RetainedSigningKeyFiles))
+	for _, path := range cfg.RetainedSigningKeyFiles {
+		key, err := jwtissuer.LoadVerificationKeyFromFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("load retained signing key %s: %w", path, err)
+		}
+		retained = append(retained, key)
+		retainedIDs = append(retainedIDs, key.KeyID)
+	}
+
+	// New refuses a retained key whose kid repeats another, the signing key's
+	// included, so a rotation that forgot to change --signing-key-file, or
+	// named a key twice, fails here rather than publishing a confusing set.
+	opts := []jwtissuer.Option{jwtissuer.WithRetainedKeys(retained...)}
 	if cfg.UserInfoKeyring != nil {
 		opts = append(opts, jwtissuer.WithUserInfoKeyring(cfg.UserInfoKeyring))
 	}
@@ -179,7 +200,8 @@ func AddIssuer(mgr ctrl.Manager, cfg IssuerConfig) (*jwtissuer.Issuer, error) {
 	}
 
 	klog.InfoS("Token issuance is enabled", "issuerURL", cfg.IssuerURL,
-		"keyID", signingKey.KeyID, "bindAddress", cfg.BindAddress, "exchangePrincipalToken", exchange != nil)
+		"keyID", signingKey.KeyID, "retainedKeyIDs", retainedIDs, "bindAddress", cfg.BindAddress,
+		"exchangePrincipalToken", exchange != nil)
 	return issuer, nil
 }
 

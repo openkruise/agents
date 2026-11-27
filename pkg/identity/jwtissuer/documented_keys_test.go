@@ -31,6 +31,47 @@ import (
 	"github.com/go-jose/go-jose/v4/jwt"
 )
 
+// documentedKeyCommands are the key generation commands the signing key guide
+// gives an operator, each verbatim minus its output path.
+var documentedKeyCommands = []struct {
+	name string
+	// args is the command verbatim from the guide, minus the output path.
+	args    []string
+	wantAlg jose.SignatureAlgorithm
+	// needsEd25519 marks the one command that is not portable. LibreSSL,
+	// which macOS ships as /usr/bin/openssl, cannot generate Ed25519 keys,
+	// so the command fails there for a reason that says nothing about this
+	// loader.
+	needsEd25519 bool
+}{
+	{
+		name:    "the recommended P-256 key",
+		args:    []string{"ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out"},
+		wantAlg: jose.ES256,
+	},
+	{
+		name:    "the P-384 alternative",
+		args:    []string{"ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out"},
+		wantAlg: jose.ES384,
+	},
+	{
+		name:    "the P-521 alternative",
+		args:    []string{"ecparam", "-name", "secp521r1", "-genkey", "-noout", "-out"},
+		wantAlg: jose.ES512,
+	},
+	{
+		name:         "the ed25519 alternative",
+		args:         []string{"genpkey", "-algorithm", "ed25519", "-out"},
+		wantAlg:      jose.EdDSA,
+		needsEd25519: true,
+	},
+	{
+		name:    "the RSA 3072 alternative",
+		args:    []string{"genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out"},
+		wantAlg: jose.RS256,
+	},
+}
+
 // TestDocumentedKeyCommandsProduceUsableKeys runs each openssl invocation the
 // signing key guide gives an operator, then drives the real loader and issuer
 // with whatever came out and verifies a token against the published key set.
@@ -43,44 +84,7 @@ func TestDocumentedKeyCommandsProduceUsableKeys(t *testing.T) {
 		t.Skip("openssl is not on PATH")
 	}
 
-	cases := []struct {
-		name string
-		// args is the command verbatim from the guide, minus the output path.
-		args    []string
-		wantAlg jose.SignatureAlgorithm
-		// needsEd25519 marks the one command that is not portable. LibreSSL,
-		// which macOS ships as /usr/bin/openssl, cannot generate Ed25519 keys,
-		// so the command fails there for a reason that says nothing about this
-		// loader.
-		needsEd25519 bool
-	}{
-		{
-			name:    "the recommended P-256 key",
-			args:    []string{"ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out"},
-			wantAlg: jose.ES256,
-		},
-		{
-			name:    "the P-384 alternative",
-			args:    []string{"ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out"},
-			wantAlg: jose.ES384,
-		},
-		{
-			name:    "the P-521 alternative",
-			args:    []string{"ecparam", "-name", "secp521r1", "-genkey", "-noout", "-out"},
-			wantAlg: jose.ES512,
-		},
-		{
-			name:         "the ed25519 alternative",
-			args:         []string{"genpkey", "-algorithm", "ed25519", "-out"},
-			wantAlg:      jose.EdDSA,
-			needsEd25519: true,
-		},
-		{
-			name:    "the RSA 3072 alternative",
-			args:    []string{"genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out"},
-			wantAlg: jose.RS256,
-		},
-	}
+	cases := documentedKeyCommands
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -382,4 +386,94 @@ func opensslGeneratesEd25519(t *testing.T) bool {
 func opensslUsesLibreSSL() bool {
 	output, err := exec.Command("openssl", "version").Output()
 	return err == nil && strings.Contains(string(output), "LibreSSL")
+}
+
+// TestDocumentedRotationKeepsOldTokensVerifiable follows the guide's rotation
+// with its own commands: a key generated as it says, retained as the public
+// half its openssl pkey command exports, still verifies the tokens it signed
+// after another key has taken over, and stops once it is dropped. The command
+// is only worth documenting if the provider derives the same kid from its
+// output as from the private key, since that kid is what the tokens carry.
+func TestDocumentedRotationKeepsOldTokensVerifiable(t *testing.T) {
+	if _, err := exec.LookPath("openssl"); err != nil {
+		t.Skip("openssl is not on PATH")
+	}
+
+	for _, tc := range documentedKeyCommands {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.needsEd25519 && !opensslGeneratesEd25519(t) {
+				t.Skip("the openssl on PATH cannot generate Ed25519 keys; the guide targets OpenSSL 3.x")
+			}
+			dir := t.TempDir()
+			oldKey := filepath.Join(dir, "old-signing.key")
+			oldPublic := filepath.Join(dir, "old-signing.pub")
+			newKey := filepath.Join(dir, "new-signing.key")
+			for _, args := range [][]string{
+				append(append([]string{}, tc.args...), oldKey),
+				append(append([]string{}, tc.args...), newKey),
+				// Verbatim from Step 4.
+				{"pkey", "-in", oldKey, "-pubout", "-out", oldPublic},
+			} {
+				if output, err := exec.Command("openssl", args...).CombinedOutput(); err != nil {
+					t.Fatalf("openssl %v failed: %v\n%s", args, err, output)
+				}
+			}
+
+			previous, err := LoadSigningKeyFromFile(oldKey)
+			if err != nil {
+				t.Fatalf("load the old key: %v", err)
+			}
+			next, err := LoadSigningKeyFromFile(newKey)
+			if err != nil {
+				t.Fatalf("load the new key: %v", err)
+			}
+			retained, err := LoadVerificationKeyFromFile(oldPublic)
+			if err != nil {
+				t.Fatalf("the provider rejected the public key the guide tells an operator to export: %v", err)
+			}
+			if retained.KeyID != previous.KeyID {
+				t.Fatalf("the exported public key derives kid %q, but its tokens carry %q", retained.KeyID, previous.KeyID)
+			}
+
+			before, err := New("https://identity.example.com", previous)
+			if err != nil {
+				t.Fatalf("New before the switch: %v", err)
+			}
+			raw, _, err := before.IssueAgentToken(AgentBinding{
+				Namespace: "default", AgentIdentityName: "checkout-agent",
+				SandboxUID: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+			}, time.Minute)
+			if err != nil {
+				t.Fatalf("IssueAgentToken: %v", err)
+			}
+
+			verifiesUnder := func(issuer *Issuer) bool {
+				keySet, err := issuer.PublicKeySet()
+				if err != nil {
+					t.Fatalf("PublicKeySet: %v", err)
+				}
+				parsed, err := jwt.ParseSigned(raw, []jose.SignatureAlgorithm{tc.wantAlg})
+				if err != nil {
+					t.Fatalf("parse the token: %v", err)
+				}
+				var claims jwt.Claims
+				return parsed.Claims(&keySet, &claims) == nil
+			}
+
+			after, err := New("https://identity.example.com", next, WithRetainedKeys(retained))
+			if err != nil {
+				t.Fatalf("New after the switch: %v", err)
+			}
+			if !verifiesUnder(after) {
+				t.Error("a token signed before the switch no longer verifies while its key is retained")
+			}
+			dropped, err := New("https://identity.example.com", next)
+			if err != nil {
+				t.Fatalf("New after dropping the old key: %v", err)
+			}
+			if verifiesUnder(dropped) {
+				t.Error("a token still verifies after its key was dropped")
+			}
+		})
+	}
 }
