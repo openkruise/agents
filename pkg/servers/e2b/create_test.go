@@ -613,6 +613,8 @@ func TestParseCreateSandboxRequest(t *testing.T) {
 
 	for _, key := range []string{
 		v1alpha1.E2BPrefix + "custom-key", v1alpha1.LabelSandboxClaimMethod,
+		v1alpha1.SandboxPrefix + "custom-key",
+		models.E2BLabelPrefix + v1alpha1.SandboxPrefix + "custom-key",
 		v1alpha1.AnnotationStorageAuth, v1alpha1.AnnotationTokenRefreshStatus,
 		models.E2BLabelPrefix + v1alpha1.AnnotationStorageAuth,
 		models.E2BLabelPrefix + v1alpha1.AnnotationTokenRefreshStatus,
