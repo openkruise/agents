@@ -142,26 +142,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, fmt.Errorf("list SessionService members: %w", err)
 	}
 	status, active := calculateStatus(parent, snapshot.Items)
-	if message := unsupported(parent); message != "" {
-		setCondition(status, parent, "Supported", false, "Unsupported", message)
-		return ctrl.Result{}, r.updateStatus(ctx, parent, status)
-	}
-	revision, unsupportedMessage, err := r.ensureRevision(ctx, parent)
-	if err != nil {
-		if apierrors.IsAlreadyExists(err) || apierrors.IsNotFound(err) {
-			return ctrl.Result{RequeueAfter: observationDelay}, nil
-		}
-		return ctrl.Result{}, err
-	}
-	if unsupportedMessage != "" {
-		setCondition(status, parent, "Supported", false, "Unsupported", unsupportedMessage)
-		return ctrl.Result{}, r.updateStatus(ctx, parent, status)
-	}
-	if status.CurrentRevision == "" && len(active) == 0 {
-		status.CurrentRevision = revision
-	}
-	status.UpdateRevision = revision
-	setCondition(status, parent, "Supported", true, "Supported", "Fixed-replica template provisioning is supported")
 	// Expiry is independent of migration, including for Moving records.
 	expired, nextExpiry, bindingErr := r.expireBindings(ctx, parent, snapshot.Items, time.Now())
 	changed, moving := false, false
@@ -179,6 +159,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		return ctrl.Result{RequeueAfter: observationDelay}, errors.Join(bindingErr, r.updateStatus(ctx, parent, status))
 	}
+	revision, err := r.ensureRevision(ctx, parent)
+	if err != nil {
+		return ctrl.Result{}, errors.Join(bindingErr, err, r.updateStatus(ctx, parent, status))
+	}
+	if status.CurrentRevision == "" && len(active) == 0 {
+		status.CurrentRevision = revision
+	}
+	status.UpdateRevision = revision
 	if err := r.reconcileMembers(ctx, parent, revision, snapshot.Items, active, status, skipDelete); err != nil {
 		if apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
 			log.Info("member write requires fresh cached judgment", "error", err)
@@ -236,22 +224,6 @@ func (r *Reconciler) scaleUp(ctx context.Context, parent *agents.SessionService,
 		logf.FromContext(ctx).Info("created SessionService member", "sandbox", sbx.Name, "sandboxUID", sbx.UID, "revision", revision)
 	}
 	return nil
-}
-
-func unsupported(parent *agents.SessionService) string {
-	template := &parent.Spec.SandboxTemplateSpec
-	if template.Template == nil {
-		return "template is required"
-	}
-	if parent.Spec.SessionPolicy.PauseAfterIdle != "" || parent.Spec.SessionPolicy.ExpireAfterIdle != "" {
-		return "Idle pause and expiry are not implemented"
-	}
-	if value := parent.Spec.SessionPolicy.ExpireAfterCreation; value != "" {
-		if duration, err := time.ParseDuration(value); err != nil || duration <= 0 {
-			return "Session creation lifetime must be a positive duration"
-		}
-	}
-	return ""
 }
 
 func owned(parent *agents.SessionService, obj metav1.Object) bool {
@@ -357,15 +329,15 @@ func provisionRevisionName(parent *agents.SessionService, data []byte) string {
 	return revisionPrefix(parent) + fmt.Sprintf("%x", hash[:6])
 }
 
-func (r *Reconciler) ensureRevision(ctx context.Context, parent *agents.SessionService) (string, string, error) {
+func (r *Reconciler) ensureRevision(ctx context.Context, parent *agents.SessionService) (string, error) {
 	data, err := json.Marshal(parent.Spec.SandboxTemplateSpec)
 	if err != nil {
-		return "", "", fmt.Errorf("encode SessionService creation input: %w", err)
+		return "", fmt.Errorf("encode SessionService creation input: %w", err)
 	}
 	name := provisionRevisionName(parent, data)
 	var revisions appsv1.ControllerRevisionList
 	if err := r.List(ctx, &revisions, client.InNamespace(parent.Namespace), client.MatchingFields{revisionUIDIndex: string(parent.UID)}); err != nil {
-		return "", "", fmt.Errorf("list SessionService revisions: %w", err)
+		return "", fmt.Errorf("list SessionService revisions: %w", err)
 	}
 	found := false
 	nextRevision := int64(1)
@@ -373,7 +345,7 @@ func (r *Reconciler) ensureRevision(ctx context.Context, parent *agents.SessionS
 		revision := &revisions.Items[i]
 		if !owned(parent, revision) {
 			if revision.Name == name {
-				return "", "Revision name is occupied by different ownership", nil
+				return "", fmt.Errorf("ControllerRevision %s is owned by a different object", name)
 			}
 			continue
 		}
@@ -382,13 +354,13 @@ func (r *Reconciler) ensureRevision(ctx context.Context, parent *agents.SessionS
 		}
 		if revision.Name == name {
 			if !bytes.Equal(revision.Data.Raw, data) {
-				return "", "Revision name is occupied by different content", nil
+				return "", fmt.Errorf("ControllerRevision %s contains different creation input", name)
 			}
 			found = true
 		}
 	}
 	if found {
-		return name, "", nil
+		return name, nil
 	}
 	revision := &appsv1.ControllerRevision{
 		ObjectMeta: metav1.ObjectMeta{
@@ -404,17 +376,17 @@ func (r *Reconciler) ensureRevision(ctx context.Context, parent *agents.SessionS
 	}
 	if err := r.Create(ctx, revision); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
-			return "", "", fmt.Errorf("create SessionService revision: %w", err)
+			return "", fmt.Errorf("create SessionService revision: %w", err)
 		}
 		var existing appsv1.ControllerRevision
 		if err := r.Get(ctx, client.ObjectKeyFromObject(revision), &existing); err != nil {
-			return "", "", err
+			return "", err
 		}
 		if !owned(parent, &existing) || !bytes.Equal(existing.Data.Raw, data) {
-			return "", "Revision name is occupied by different ownership or content", nil
+			return "", fmt.Errorf("ControllerRevision %s has conflicting ownership or creation input", name)
 		}
 	}
-	return name, "", nil
+	return name, nil
 }
 
 func setCondition(status *agents.SessionServiceStatus, parent *agents.SessionService, kind string, value bool, reason, message string) {
@@ -474,8 +446,7 @@ func (r *Reconciler) reconcileMembers(ctx context.Context, parent *agents.Sessio
 	desired := desiredReplicas(parent)
 	surge, err := utils.SessionServiceMaxSurge(parent)
 	if err != nil {
-		setCondition(status, parent, "Supported", false, "Unsupported", err.Error())
-		return nil
+		return fmt.Errorf("resolve SessionService maxSurge: %w", err)
 	}
 	members := observeMemberRevisions(parent, revision, snapshot, active, status.Replicas)
 	updatedCount := len(members.updated)

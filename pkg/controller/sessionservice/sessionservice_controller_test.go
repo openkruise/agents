@@ -361,47 +361,6 @@ func TestInitialRevisionAndTemplateCopy(t *testing.T) {
 	}
 }
 
-func TestUnsupportedMakesNoMemberChanges(t *testing.T) {
-	for _, tt := range []struct {
-		name   string
-		mutate func(*agents.SessionService)
-	}{
-		{name: "SessionService idle policy", mutate: func(p *agents.SessionService) { p.Spec.SessionPolicy.PauseAfterIdle = "1m" }},
-		{name: "missing Pod template", mutate: func(p *agents.SessionService) { p.Spec.Template = nil }},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			parent := serving(0)
-			parent.Spec.SandboxTemplateSpec = *populatedTemplate()
-			tt.mutate(parent)
-			sbx := member(parent, "member")
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, sbx).Build()
-			reconcile(t, NewReconciler(c), parent)
-			var got agents.SessionService
-			if err := c.Get(context.Background(), client.ObjectKeyFromObject(parent), &got); err != nil {
-				t.Fatal(err)
-			}
-			condition := meta.FindStatusCondition(got.Status.Conditions, "Supported")
-			if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "Unsupported" {
-				t.Fatalf("unsupported not explicit: %+v", got.Status)
-			}
-			var members agents.SandboxList
-			if err := c.List(context.Background(), &members); err != nil {
-				t.Fatal(err)
-			}
-			if len(members.Items) != 1 || !reflect.DeepEqual(members.Items[0], *sbx) {
-				t.Fatalf("unsupported changed members: %+v", members.Items)
-			}
-			var revisions appsv1.ControllerRevisionList
-			if err := c.List(context.Background(), &revisions); err != nil {
-				t.Fatal(err)
-			}
-			if len(revisions.Items) != 0 {
-				t.Fatalf("unsupported wrote %d revisions", len(revisions.Items))
-			}
-		})
-	}
-}
-
 func TestCreateExpectationsSurviveCacheDelayAndParentReplacement(t *testing.T) {
 	parent := serving(2)
 	s := testScheme(t)
@@ -583,9 +542,9 @@ func TestRevisionCollisionsAndSupportedTemplateMutation(t *testing.T) {
 			s := testScheme(t)
 			c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, sbx).Build()
 			r := NewReconciler(c)
-			name, unsupported, err := r.ensureRevision(context.Background(), parent)
-			if err != nil || unsupported != "" {
-				t.Fatalf("initial Revision: %q %v", unsupported, err)
+			name, err := r.ensureRevision(context.Background(), parent)
+			if err != nil {
+				t.Fatalf("initial Revision: %v", err)
 			}
 			var revision appsv1.ControllerRevision
 			if err := c.Get(context.Background(), client.ObjectKey{Namespace: parent.Namespace, Name: name}, &revision); err != nil {
@@ -607,22 +566,87 @@ func TestRevisionCollisionsAndSupportedTemplateMutation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			reconcile(t, r, parent)
-			if err := c.Get(context.Background(), client.ObjectKeyFromObject(parent), parent); err != nil {
-				t.Fatal(err)
-			}
-			condition := meta.FindStatusCondition(parent.Status.Conditions, "Supported")
-			if tt.name != "wrong Revision owner" && tt.name != "wrong Revision content" {
-				if condition == nil || condition.Status != metav1.ConditionTrue {
-					t.Fatalf("supported mutation rejected: %+v", parent.Status)
+			_, reconcileErr := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+			conflict := tt.name == "wrong Revision owner" || tt.name == "wrong Revision content"
+			if conflict {
+				if reconcileErr == nil {
+					t.Fatal("Revision conflict did not return a runtime error")
+				}
+				if err := c.Get(context.Background(), client.ObjectKeyFromObject(sbx), &agents.Sandbox{}); err != nil {
+					t.Fatalf("Revision conflict deleted member: %v", err)
 				}
 				return
 			}
-			if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "Unsupported" {
-				t.Fatalf("unsafe Revision accepted: %+v", parent.Status)
+			if reconcileErr != nil {
+				t.Fatal(reconcileErr)
 			}
-			if err := c.Get(context.Background(), client.ObjectKeyFromObject(sbx), &agents.Sandbox{}); err != nil {
-				t.Fatalf("unsupported Revision deleted member: %v", err)
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(parent), parent); err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(parent.Spec.SandboxTemplateSpec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parent.Status.UpdateRevision != provisionRevisionName(parent, data) {
+				t.Fatalf("template mutation did not select its Revision: %+v", parent.Status)
+			}
+		})
+	}
+}
+
+func TestRevisionConflictDoesNotBlockBindingMaintenance(t *testing.T) {
+	for _, mode := range []string{"expiry", "migration"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := serving(1)
+			source := member(parent, "source")
+			const id = "000000000000000session"
+			createdAt := time.Now().UTC().Format(time.RFC3339)
+			record := sessionbinding.Record{CreatedAt: createdAt}
+			objects := []client.Object{parent, source}
+			if mode == "expiry" {
+				parent.Spec.SessionPolicy.Affinity = "Strict"
+				parent.Spec.SessionPolicy.ExpireAfterCreation = time.Hour.String()
+				record.CreatedAt = time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+			} else {
+				target := member(parent, "target")
+				target.Status.Phase = agents.SandboxRunning
+				target.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
+				target.Status.PodInfo.PodIP = "10.0.0.2"
+				record.Phase = sessionbinding.Moving
+				record.TargetSandboxUID = string(target.UID)
+				objects = append(objects, target)
+			}
+			var err error
+			source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: record})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				WithStatusSubresource(parent).WithObjects(objects...).Build()
+			r := NewReconciler(c)
+			name, err := r.ensureRevision(t.Context(), parent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var revision appsv1.ControllerRevision
+			if err := c.Get(t.Context(), client.ObjectKey{Namespace: parent.Namespace, Name: name}, &revision); err != nil {
+				t.Fatal(err)
+			}
+			revision.OwnerReferences[0].UID = "other-service"
+			if err := c.Update(t.Context(), &revision); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)}); err == nil {
+				t.Fatal("expected Revision ownership conflict")
+			}
+			var current agents.Sandbox
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), &current); err != nil {
+				t.Fatal(err)
+			}
+			records, err := sessionbinding.Decode(current.Annotations)
+			if err != nil || len(records) != 0 {
+				t.Fatalf("Revision conflict blocked %s cleanup: records=%v err=%v", mode, records, err)
 			}
 		})
 	}
@@ -1296,7 +1320,9 @@ func TestRollingRejectsInvalidSurge(t *testing.T) {
 		parent := serving(1)
 		parent.Spec.UpdateStrategy.MaxSurge = &value
 		c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
-		reconcile(t, NewReconciler(c), parent)
+		if _, err := NewReconciler(c).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)}); err == nil {
+			t.Fatalf("invalid surge did not return an error: %v", value)
+		}
 		var members agents.SandboxList
 		if err := c.List(context.Background(), &members); err != nil {
 			t.Fatal(err)
@@ -1471,9 +1497,9 @@ func TestRollingReplicaReductionBlocksNewCreates(t *testing.T) {
 		parent.Spec.UpdateStrategy.MaxSurge = &surge
 		c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
 		r := NewReconciler(c)
-		revision, unsupported, err := r.ensureRevision(t.Context(), parent)
-		if err != nil || unsupported != "" {
-			t.Fatalf("revision: %s %v", unsupported, err)
+		revision, err := r.ensureRevision(t.Context(), parent)
+		if err != nil {
+			t.Fatalf("revision: %v", err)
 		}
 		for _, name := range []string{"a-old", "b-old", "y-target", "z-target"} {
 			sbx := member(parent, name)
@@ -1735,21 +1761,15 @@ func TestRollingRollbackReusesRevisionSnapshot(t *testing.T) {
 
 func TestInitialStatusUpdateIncludesRequiredCounts(t *testing.T) {
 	for _, tt := range []struct {
-		name        string
-		unsupported bool
-		legacy      metav1.ConditionStatus
+		name   string
+		legacy metav1.ConditionStatus
 	}{
-		{name: "supported"},
-		{name: "unsupported", unsupported: true},
+		{name: "initial"},
 		{name: "legacy blocked", legacy: metav1.ConditionTrue},
 		{name: "legacy not blocked", legacy: metav1.ConditionFalse},
-		{name: "unsupported with legacy condition", unsupported: true, legacy: metav1.ConditionTrue},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			parent := serving(0)
-			if tt.unsupported {
-				parent.Spec.SandboxTemplateSpec.BuildOptions = &agents.SandboxTemplateBuildOptions{}
-			}
 			other := metav1.Condition{Type: "External", Status: metav1.ConditionTrue, Reason: "Unchanged", LastTransitionTime: metav1.NewTime(time.Now().UTC().Truncate(time.Second))}
 			parent.Status.Conditions = []metav1.Condition{other}
 			if tt.legacy != "" {

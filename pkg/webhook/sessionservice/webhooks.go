@@ -109,6 +109,7 @@ func (h *ValidatingHandler) Handle(_ context.Context, req admission.Request) adm
 	if _, err := utils.SessionServiceMaxSurge(obj); err != nil {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "updateStrategy", "maxSurge"), obj.Spec.UpdateStrategy.MaxSurge, err.Error()))
 	}
+	validatePolicy := true
 	if req.Operation == admissionv1.Update {
 		old := &agents.SessionService{}
 		if err := h.Decoder.DecodeRaw(req.OldObject, old); err != nil {
@@ -117,6 +118,11 @@ func (h *ValidatingHandler) Handle(_ context.Context, req admission.Request) adm
 		if old.Spec.Backend != obj.Spec.Backend {
 			errs = append(errs, field.Forbidden(field.NewPath("spec", "backend"), "field is immutable"))
 		}
+		// Do not block finalizer updates for legacy objects with unsupported policies.
+		validatePolicy = !reflect.DeepEqual(old.Spec, obj.Spec)
+	}
+	if validatePolicy {
+		errs = append(errs, validateSessionPolicy(&obj.Spec.SessionPolicy)...)
 	}
 	if obj.Spec.Template != nil {
 		template := obj.Spec.Template.DeepCopy()
