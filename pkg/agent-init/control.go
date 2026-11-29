@@ -42,7 +42,7 @@ type command struct {
 
 func allowedAction(action string) bool {
 	switch action {
-	case "status", "start", "stop", "restart", "init":
+	case actionStatus, actionStart, actionStop, actionRestart, actionInit:
 		return true
 	}
 	return false
@@ -54,7 +54,7 @@ func Control(ctx context.Context, socket, action string, init *InitRequest) (Sta
 	if !allowedAction(action) {
 		return Status{}, errors.New("unsupported control action")
 	}
-	if (action == "init") != (init != nil) {
+	if (action == actionInit) != (init != nil) {
 		return Status{}, errors.New("init payload/action mismatch")
 	}
 	if socket == "" {
@@ -66,7 +66,7 @@ func Control(ctx context.Context, socket, action string, init *InitRequest) (Sta
 		if err != nil {
 			return Status{}, err
 		}
-		body, err = json.Marshal(validated)
+		body, err = json.Marshal(validated) // #nosec G117 -- Authenticated init payload, never logged.
 		if err != nil {
 			return Status{}, errors.New("encode init request")
 		}
@@ -80,7 +80,7 @@ func Control(ctx context.Context, socket, action string, init *InitRequest) (Sta
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: controlTimeout, CheckRedirect: noRedirect}
 	method := http.MethodPost
-	if action == "status" {
+	if action == actionStatus {
 		method = http.MethodGet
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://unix/"+action, bytes.NewReader(body))
@@ -122,7 +122,7 @@ func (l controlListener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		uid, err := peerUID(conn)
-		if err == nil && uid == uint32(os.Geteuid()) {
+		if err == nil && int64(uid) == int64(os.Geteuid()) {
 			return conn, nil
 		}
 		if err := conn.Close(); err != nil {
@@ -168,7 +168,7 @@ func controlHandler(commands chan<- command, done <-chan struct{}) http.Handler 
 			return
 		}
 		method := http.MethodPost
-		if action == "status" {
+		if action == actionStatus {
 			method = http.MethodGet
 		}
 		if r.Method != method {
@@ -177,7 +177,7 @@ func controlHandler(commands chan<- command, done <-chan struct{}) http.Handler 
 		}
 		cmd := command{ctx: r.Context(), action: action, reply: make(chan reply, 1)}
 		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
-		if action == "init" {
+		if action == actionInit {
 			var init InitRequest
 			decoder := json.NewDecoder(r.Body)
 			decoder.DisallowUnknownFields()
@@ -232,6 +232,7 @@ func controlHandler(commands chan<- command, done <-chan struct{}) http.Handler 
 func backendInit(ctx context.Context, cfg Config, init InitRequest) error {
 	// Lifecycle identity and revision are local control metadata, not part of
 	// envd/helper's existing wire format.
+	// #nosec G117 -- Backend init requires its token in the bounded, unlogged wire payload.
 	body, err := json.Marshal(struct {
 		EnvVars     map[string]string `json:"envVars"`
 		AccessToken string            `json:"accessToken,omitempty"`

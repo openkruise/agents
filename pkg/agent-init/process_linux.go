@@ -100,7 +100,12 @@ func reapChildren(children []*child, now time.Time) ([]int, bool, error) {
 	if os.Getpid() != 1 || deferOrphans {
 		return pids, false, nil
 	}
+	orphans, remaining, err := reapOrphans(registered)
+	return append(pids, orphans...), remaining, err
+}
 
+func reapOrphans(registered map[int]struct{}) ([]int, bool, error) {
+	var pids []int
 	// Go can spawn children on any OS thread, not just the thread-group leader.
 	tasks, err := os.ReadDir("/proc/self/task")
 	if err != nil {
@@ -110,7 +115,7 @@ func reapChildren(children []*child, now time.Time) ([]int, bool, error) {
 	remaining := false
 	for _, task := range tasks {
 		path := filepath.Join("/proc/self/task", task.Name(), "children")
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(path) // #nosec G304 -- Fixed procfs base and kernel-supplied task names.
 		if os.IsNotExist(err) {
 			// Its children may have moved to an already scanned thread.
 			remaining = true

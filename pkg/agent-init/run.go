@@ -237,9 +237,9 @@ func (s *supervisor) handle(cmd command) {
 		return
 	}
 	switch cmd.action {
-	case "status":
+	case actionStatus:
 		s.respond(cmd, nil)
-	case "start":
+	case actionStart:
 		if s.business != nil && !s.business.deadline.IsZero() {
 			s.respond(cmd, errors.New("stop in progress"))
 			return
@@ -248,12 +248,12 @@ func (s *supervisor) handle(cmd command) {
 		s.businessAt = time.Time{}
 		err := s.startBusiness()
 		s.respond(cmd, err)
-	case "stop", "restart":
-		if cmd.action == "restart" && s.business != nil && !s.business.deadline.IsZero() {
+	case actionStop, actionRestart:
+		if cmd.action == actionRestart && s.business != nil && !s.business.deadline.IsZero() {
 			s.respond(cmd, errors.New("stop in progress"))
 			return
 		}
-		s.desired = cmd.action == "restart"
+		s.desired = cmd.action == actionRestart
 		s.businessAt = time.Time{}
 		if err := s.stopChild(s.business, time.Now()); err != nil {
 			s.respond(cmd, err)
@@ -268,7 +268,7 @@ func (s *supervisor) handle(cmd command) {
 		} else {
 			s.stopWaiters = append(s.stopWaiters, cmd)
 		}
-	case "init":
+	case actionInit:
 		init := *cmd.init
 		if s.current != nil {
 			if init.LifecycleID != s.current.LifecycleID || init.Revision < s.current.Revision ||
@@ -375,7 +375,8 @@ func (s *supervisor) startBusiness() error {
 }
 
 func (s *supervisor) spawn(argv, env []string) (*child, error) {
-	path, err := executable(argv[0], s.cwd, env)
+	// Init variables affect children, never the saved executable's lookup path.
+	path, err := executable(argv[0], s.cwd, s.env)
 	if err != nil {
 		return nil, err
 	}
@@ -512,7 +513,7 @@ func (s *supervisor) reconcile(now time.Time) {
 	if s.business == nil || s.business.deadline.IsZero() {
 		for _, cmd := range s.stopWaiters {
 			err := startErr
-			if cmd.action == "restart" && !s.desired {
+			if cmd.action == actionRestart && !s.desired {
 				err = errors.New("restart canceled")
 			}
 			s.respond(cmd, err)

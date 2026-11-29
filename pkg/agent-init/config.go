@@ -29,6 +29,12 @@ import (
 )
 
 const (
+	actionStatus  = "status"
+	actionStart   = "start"
+	actionStop    = "stop"
+	actionRestart = "restart"
+	actionInit    = "init"
+
 	PayloadEnv     = "AGENT_INIT_PAYLOAD"
 	DefaultSocket  = "/tmp/agent-init.sock"
 	maxBody        = 1 << 20

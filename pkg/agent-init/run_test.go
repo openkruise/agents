@@ -51,6 +51,8 @@ func TestValidation(t *testing.T) {
 		{"negative grace", Config{Backend: []string{"/bin/true"}, StopTimeout: -1}, []string{"/bin/true"}, true},
 		{"negative backoff", Config{Backend: []string{"/bin/true"}, RestartBackoff: -1}, []string{"/bin/true"}, true},
 		{"relative socket", Config{Backend: []string{"/bin/true"}, SocketPath: "socket"}, []string{"/bin/true"}, true},
+		{"relative backend socket", Config{Backend: []string{"/bin/true"}, BackendSocket: "socket"}, []string{"/bin/true"}, true},
+		{"explicit endpoints", Config{Backend: []string{"/bin/true"}, BackendURL: "http://localhost:49983", BackendSocket: "/tmp/helper.sock"}, []string{"/bin/true"}, false},
 		{"URL credentials", Config{Backend: []string{"/bin/true"}, BackendURL: "http://secret@localhost"}, []string{"/bin/true"}, true},
 		{"URL query", Config{Backend: []string{"/bin/true"}, BackendURL: "http://localhost/?token=secret"}, []string{"/bin/true"}, true},
 	} {
@@ -562,6 +564,223 @@ func TestControlValidation(t *testing.T) {
 	}{{"exec", nil}, {"init", nil}, {"stop", &InitRequest{LifecycleID: "l"}}} {
 		if _, err := Control(context.Background(), f.socket, tc.action, tc.req); err == nil {
 			t.Fatal("invalid client action accepted")
+		}
+	}
+}
+
+func TestSupervisorControlTransitions(t *testing.T) {
+	for _, name := range []string{"canceled", "stopping-start", "stopping-restart", "empty-restart", "pending-init", "superseded-init", "failed-init", "stale-init", "failed-backend-retry"} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+			defer server.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := &supervisor{cfg: Config{WaitForInit: true, BackendURL: server.URL, RestartBackoff: time.Millisecond}, cwd: t.TempDir(), env: os.Environ(), epoch: 1, serial: 1, ctx: ctx, results: make(chan initResult, 1)}
+			p, err := s.spawn([]string{"/bin/sleep", "60"}, s.env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := p.process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+					t.Error(err)
+				}
+				if _, err := p.process.Wait(); err != nil {
+					t.Error(err)
+				}
+			}()
+			s.backend = p
+			cmd := command{ctx: ctx, action: actionStart, reply: make(chan reply, 1)}
+			switch name {
+			case "canceled":
+				cancel()
+				s.handle(cmd)
+				if !errors.Is((<-cmd.reply).err, context.Canceled) {
+					t.Fatal("canceled command was accepted")
+				}
+			case "stopping-start", "stopping-restart":
+				s.business = p
+				p.deadline = time.Now().Add(time.Hour)
+				if name == "stopping-restart" {
+					cmd.action = actionRestart
+				}
+				s.handle(cmd)
+				result := <-cmd.reply
+				if result.err == nil || result.status.State != "stopping" {
+					t.Fatal("accepted control during stop")
+				}
+			case "empty-restart":
+				cmd.action = actionRestart
+				s.handle(cmd)
+				if result := <-cmd.reply; result.err != nil || result.status.State != "waiting-for-init" {
+					t.Fatal("empty restart escaped init gate")
+				}
+			case "pending-init", "superseded-init":
+				init := &InitRequest{LifecycleID: "life", Revision: 1}
+				s.current = init
+				_, pendingCancel := context.WithCancel(ctx)
+				s.initCancel = pendingCancel
+				cmd.action, cmd.init = actionInit, init
+				if name == "superseded-init" {
+					prior := command{ctx: ctx, reply: make(chan reply, 1)}
+					s.initWaiters = append(s.initWaiters, prior)
+					cmd.init = &InitRequest{LifecycleID: "life", Revision: 2}
+					s.handle(cmd)
+					if (<-prior.reply).err == nil {
+						t.Fatal("superseded init waiter was successful")
+					}
+				} else {
+					s.handle(cmd)
+					if len(s.initWaiters) != 1 {
+						t.Fatal("duplicate init did not join pending request")
+					}
+					pendingCancel()
+					s.initCancel = nil
+					s.beginInit()
+				}
+				select {
+				case result := <-s.results:
+					s.completeInit(result)
+				case <-time.After(time.Second):
+					t.Fatal("init completion did not arrive")
+				}
+				if result := <-cmd.reply; result.err != nil || !result.status.Initialized {
+					t.Fatal("pending init did not complete")
+				}
+			case "failed-init":
+				s.initWaiters = append(s.initWaiters, cmd)
+				s.completeInit(initResult{epoch: 1, serial: 1, err: errors.New("backend unavailable")})
+				if (<-cmd.reply).err == nil || s.initAt.IsZero() || s.gate {
+					t.Fatal("failed init opened the gate or was not retried")
+				}
+			case "stale-init":
+				s.completeInit(initResult{epoch: 2, serial: 1})
+				if s.gate {
+					t.Fatal("stale backend completion opened the gate")
+				}
+			case "failed-backend-retry":
+				s.backend = nil
+				s.cfg.Backend = []string{"missing-command"}
+				s.backendAt = time.Now().Add(-time.Second)
+				s.stopWaiters = append(s.stopWaiters, command{ctx: ctx, action: actionRestart, reply: cmd.reply})
+				s.reconcile(time.Now())
+				if s.backendRestarts != 1 || s.backendAt.IsZero() || (<-cmd.reply).err == nil {
+					t.Fatal("backend exec failure lost retry or canceled restart acknowledgement")
+				}
+			}
+		})
+	}
+}
+
+func TestExecutableLookup(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "tool"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "not-executable"), []byte("text"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want string
+		bad  bool
+	}{
+		{"./tool", nil, filepath.Join(dir, "tool"), false},
+		{"/bin/true", nil, "/bin/true", false},
+		{"tool", []string{"PATH=/missing", "PATH=" + dir}, filepath.Join(dir, "tool"), false},
+		{"tool", []string{"PATH=."}, filepath.Join(dir, "tool"), false},
+		{"tool", nil, "", true},
+		{"not-executable", []string{"PATH=" + dir}, "", true},
+		{"missing", []string{"PATH=" + dir}, "", true},
+		{"tool", []string{"PATH=" + filepath.Join(dir, "not-executable")}, "", true},
+	} {
+		t.Run(tc.name+fmt.Sprint(tc.env), func(t *testing.T) {
+			got, err := executable(tc.name, dir, tc.env)
+			if (err != nil) != tc.bad || got != tc.want {
+				t.Fatalf("lookup = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestSpawnIgnoresInitPATH(t *testing.T) {
+	dir := t.TempDir()
+	trusted, injected := filepath.Join(dir, "trusted"), filepath.Join(dir, "injected")
+	for _, path := range []string{trusted, injected} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(trusted, "business"), []byte("#!/bin/sh\nprintf '%s' \"$PATH\" > \"$1\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(injected, "business"), []byte("#!/bin/sh\nprintf 'hijacked' > \"$1\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s := supervisor{cwd: dir, env: []string{"PATH=" + trusted}}
+	output := filepath.Join(dir, "result")
+	p, err := s.spawn([]string{"business", output}, []string{"PATH=" + injected})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := p.process.Wait()
+	if err != nil || !state.Success() {
+		t.Fatalf("child exit: %v, %v", state, err)
+	}
+	data, err := os.ReadFile(output)
+	if err != nil || string(data) != injected {
+		t.Fatal("init PATH selected a replacement executable or failed to reach the child")
+	}
+}
+
+func TestRunFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cfg      Config
+		canceled bool
+	}{
+		{name: "invalid argv"},
+		{name: "canceled", cfg: Config{Backend: []string{"/bin/true"}}, canceled: true},
+		{name: "backend exec", cfg: Config{Backend: []string{"/does-not-exist"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, err := os.MkdirTemp("/tmp", "agent-init-failure-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := os.RemoveAll(dir); err != nil {
+					t.Error(err)
+				}
+			}()
+			tc.cfg.SocketPath = filepath.Join(dir, "control.sock")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			if err := Run(ctx, tc.cfg, []string{"/bin/true"}); err == nil {
+				t.Fatal("Run unexpectedly succeeded")
+			}
+			if _, err := os.Lstat(tc.cfg.SocketPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("failure left a control socket")
+			}
+		})
+	}
+}
+
+func TestBackoffCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		base    time.Duration
+		attempt int
+		want    time.Duration
+	}{
+		{time.Second, 1, time.Second},
+		{3 * time.Second, 2, 5 * time.Second},
+		{10 * time.Second, 1, 5 * time.Second},
+	} {
+		if got := backoff(tc.base, tc.attempt); got != tc.want {
+			t.Fatalf("backoff = %s, want %s", got, tc.want)
 		}
 	}
 }
