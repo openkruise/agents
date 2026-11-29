@@ -140,9 +140,9 @@ func (f *sessionServiceFilter) servingAndContinue(ctx context.Context, header ap
 	}
 	// SessionService domains currently allow unauthenticated access to owned members.
 	// The member runtime credential remains separate from domain authentication.
-	prepare, ok := f.prepareSessionServiceRuntime(header, result.Route, port)
-	if !ok {
-		f.sendError(serving.ErrSessionManagerUnavailable)
+	prepare, rejection := f.prepareSessionServiceRuntime(header, result.Route, port)
+	if rejection != nil {
+		f.sendError(rejection)
 		return
 	}
 	f.completeWithContinue(result.Route, port, func() {
@@ -176,17 +176,17 @@ func (f *sessionServiceFilter) EncodeHeaders(header api.ResponseHeaderMap, endSt
 
 // prepareSessionServiceRuntime supplies only agent-runtime's separate static credential.
 // Business ports retain the caller's headers and never receive a runtime secret.
-func (f *sessionServiceFilter) prepareSessionServiceRuntime(header api.RequestHeaderMap, route sandboxroute.Route, port int) (func(), bool) {
+func (f *sessionServiceFilter) prepareSessionServiceRuntime(header api.RequestHeaderMap, route sandboxroute.Route, port int) (func(), *serving.Error) {
 	if port != utils.RuntimePort {
-		return nil, true
+		return nil, nil
 	}
 	routes := registry.GetRegistry()
 	if !routes.Ready() {
-		return nil, false
+		return nil, serving.ErrSessionManagerUnavailable
 	}
 	cached, ok := routes.Get(route.ID)
 	if !ok || cached.ID != route.ID || cached.UID != route.UID || cached.Namespace != route.Namespace || cached.Name != route.Name {
-		return nil, false
+		return nil, serving.ErrBoundSandboxUnavailable
 	}
 	// The completion helper invokes this only after claiming the completion,
 	// while holding the same destruction guard as the upstream metadata writes.
@@ -198,7 +198,7 @@ func (f *sessionServiceFilter) prepareSessionServiceRuntime(header api.RequestHe
 			// do not forward an unrelated caller token as a runtime credential.
 			header.Del(accessTokenHeader)
 		}
-	}, true
+	}, nil
 }
 
 func (f *sessionServiceFilter) applyUpstreamOverrides(route sandboxroute.Route, sandboxPort int) {

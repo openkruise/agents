@@ -63,14 +63,18 @@ var (
 	// Resolve does not create one; the caller must explicitly request a new Session.
 	ErrSessionNotFound = &Error{http.StatusNotFound, "SessionNotFound"}
 
+	// ErrNoHealthySandbox means no member is currently ready to receive traffic.
+	// This includes an empty pool and differs from healthy members at capacity.
+	ErrNoHealthySandbox = &Error{http.StatusBadGateway, "NoHealthySandbox"}
+
 	// ErrSessionCapacityExhausted means no available member can accept a new
 	// binding within the session limit and annotation budgets. Retry with backoff.
 	ErrSessionCapacityExhausted = &Error{http.StatusServiceUnavailable, "SessionCapacityExhausted"}
 
-	// ErrBoundSandboxUnavailable means a bound member is unavailable and this
-	// request cannot migrate it: Strict affinity, pause/resume, or an unavailable
-	// newly allocated target. Wait for recovery; Strict does not rebind.
-	ErrBoundSandboxUnavailable = &Error{http.StatusServiceUnavailable, "BoundSandboxUnavailable"}
+	// ErrBoundSandboxUnavailable means the bound member cannot receive traffic,
+	// or its runtime route is missing or no longer matches the admitted identity.
+	// Both affinity policies retain the binding and wait for recovery.
+	ErrBoundSandboxUnavailable = &Error{http.StatusBadGateway, "BoundSandboxUnavailable"}
 
 	// ErrSessionBindingConflict means multiple Active bindings exist without a
 	// Moving binding. Retry with the same ID while Controller repair converges.
@@ -83,7 +87,7 @@ var (
 	// ErrSessionManagerUnavailable is the fallback for registry/cache/service
 	// readiness, parent deletion, backend errors, unconfirmed creation, allocation
 	// timeout/cancellation, policy change after mutation, invalid returned IP,
-	// runtime-route lookup failure, ID generation failure, and internal panics.
+	// ID generation failure, and internal panics.
 	// Allocation is local; the historical name does not imply a Manager RPC.
 	// Retry with backoff, but do not assume an unknown binding write failed.
 	ErrSessionManagerUnavailable = &Error{http.StatusServiceUnavailable, "SessionManagerUnavailable"}

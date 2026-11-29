@@ -49,6 +49,7 @@ func TestLocalSessionServiceAdmissionAndAllocation(t *testing.T) {
 		changePortAfterWrite                         bool
 		canceled, entropyFailure                     bool
 		noMembers, duplicateBindings                 bool
+		notReady                                     bool
 		wantReason                                   string
 	}{
 		{name: "canceled", canceled: true, port: 8080, status: 503},
@@ -65,7 +66,8 @@ func TestLocalSessionServiceAdmissionAndAllocation(t *testing.T) {
 		{name: "success", port: 8080, wantBinding: true},
 		{name: "cache unavailable", port: 8080, status: 503, unavailable: true},
 		{name: "identity missing", port: 8080, status: 404, missing: true},
-		{name: "no visible members", port: 8080, status: 503, noMembers: true},
+		{name: "no visible members", port: 8080, status: 502, noMembers: true, wantReason: "NoHealthySandbox"},
+		{name: "bound member not ready", sessionID: "Ab_9012345678901234567", seed: true, port: 8080, status: 502, notReady: true, wantBinding: true, wantReason: "BoundSandboxUnavailable"},
 		{name: "parent deleting", port: 8080, status: 503, deleting: true},
 		{name: "parent deleting with existing session", sessionID: "Ab_9012345678901234567", seed: true, port: 8080, status: 503, deleting: true, wantBinding: true},
 		{name: "port removed after admission", port: 8080, status: 403, changePort: true},
@@ -85,6 +87,9 @@ func TestLocalSessionServiceAdmissionAndAllocation(t *testing.T) {
 			}
 			if tt.invalidRoute {
 				box.Status.PodInfo.PodIP = "not-an-IP"
+			}
+			if tt.notReady {
+				box.Status.Conditions = nil
 			}
 			t.Cleanup(func() { expectations.ResourceVersionExpectationDelete(box) })
 			objects := []client.Object{}
@@ -303,8 +308,9 @@ func TestAllocationErrorMapping(t *testing.T) {
 		{name: "missing session", err: session.ErrSessionNotFound, status: 404, reason: "SessionNotFound"},
 		{name: "invalid session", err: session.ErrInvalidSession, status: 400, reason: "InvalidSessionID"},
 		{name: "capacity", err: &session.Error{Reason: "SessionCapacityExhausted"}, status: 503, reason: "SessionCapacityExhausted"},
+		{name: "no healthy sandbox", err: &session.Error{Reason: "NoHealthySandbox"}, status: 502, reason: "NoHealthySandbox"},
 		{name: "binding conflict", err: &session.Error{Reason: "SessionBindingConflict", Cause: session.ErrSessionServiceDataAmbiguous}, status: 503, reason: "SessionBindingConflict"},
-		{name: "bound unavailable", err: &session.Error{Reason: "BoundSandboxUnavailable"}, status: 503, reason: "BoundSandboxUnavailable"},
+		{name: "bound unavailable", err: &session.Error{Reason: "BoundSandboxUnavailable"}, status: 502, reason: "BoundSandboxUnavailable"},
 		{name: "migration timeout", err: &session.Error{Reason: "SessionRebinding", Cause: context.DeadlineExceeded}, status: 503, reason: "SessionRebinding"},
 		{name: "allocation timeout", err: &session.Error{Reason: "SessionAllocationUnavailable", Cause: context.DeadlineExceeded}, status: 503, reason: "SessionManagerUnavailable"},
 		{name: "canceled", err: &session.Error{Reason: "SessionAllocationUnavailable", Cause: context.Canceled}, status: 503, reason: "SessionManagerUnavailable"},
