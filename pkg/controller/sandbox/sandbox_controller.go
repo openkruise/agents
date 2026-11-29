@@ -377,7 +377,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 
 	// if sandbox phase = Failed, Success
 	if isSandboxCompletedPhase(box.Status.Phase) {
-		return ctrl.Result{}, nil
+		return r.handleCompletedSandboxShutdown(ctx, box, metav1.Now())
 	}
 
 	// add hash annotation for in-place update detection
@@ -1270,11 +1270,31 @@ func (r *SandboxReconciler) handleShutdownTimeout(ctx context.Context, box *agen
 		return false, nil
 	}
 
-	klog.FromContext(ctx).Info("sandbox shutdown time reached, deleting", "sandbox", klog.KObj(box), "shutdownTime", box.Spec.ShutdownTime)
+	return true, r.deleteExpiredSandbox(ctx, box)
+}
+
+// handleCompletedSandboxShutdown enforces ShutdownTime for a sandbox in a
+// terminal phase (Succeeded or Failed). Nothing else reconciles such a sandbox,
+// yet it and its terminated Pod remain, and the Pod deletion webhook rejects
+// Pod GC while the Sandbox exists, so skipping ShutdownTime here would leak both
+// forever. A terminal sandbox never pauses, so the paused-retention deferral in
+// handleShutdownTimeout does not apply.
+func (r *SandboxReconciler) handleCompletedSandboxShutdown(ctx context.Context, box *agentsv1alpha1.Sandbox, now metav1.Time) (ctrl.Result, error) {
+	if box.Spec.ShutdownTime == nil {
+		return ctrl.Result{}, nil
+	}
+	if delta := box.Spec.ShutdownTime.Sub(now.Time); delta > 0 {
+		return ctrl.Result{RequeueAfter: delta}, nil
+	}
+	return ctrl.Result{}, r.deleteExpiredSandbox(ctx, box)
+}
+
+func (r *SandboxReconciler) deleteExpiredSandbox(ctx context.Context, box *agentsv1alpha1.Sandbox) error {
+	klog.FromContext(ctx).Info("sandbox shutdown time reached, deleting", "sandbox", klog.KObj(box), "shutdownTime", box.Spec.ShutdownTime, "phase", string(box.Status.Phase))
 	delCtx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerDeleteSandbox)
 	err := r.Delete(delCtx, box)
 	tracing.EndSpan(delCtx, span, err)
-	return true, err
+	return err
 }
 
 // calcTimeoutRequeue returns the nearest requeue duration based on pending
