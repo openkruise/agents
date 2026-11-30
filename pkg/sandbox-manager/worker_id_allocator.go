@@ -42,8 +42,8 @@ const (
 func (m *SandboxManager) allocateWorkerID(ctx context.Context, prefix string) (uint32, error) {
 	return allocateLeaseWorkerID(
 		ctx,
-		m.processKube.Client,
-		m.processKube.APIReader,
+		m.systemKube.Client,
+		m.systemKube.APIReader,
 		m.systemNamespace,
 		uuid.NewString(),
 		prefix,

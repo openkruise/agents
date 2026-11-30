@@ -140,7 +140,7 @@ func TestSandboxManagerRunFailsWhenWorkerAllocationFails(t *testing.T) {
 	})
 	manager := &SandboxManager{
 		infra:           recordingInfra{},
-		processKube:     ProcessKubernetes{Client: fc, APIReader: failingReader},
+		systemKube:      SystemKubernetes{Client: fc, APIReader: failingReader},
 		systemNamespace: "sandbox-system",
 		enableShortID:   true,
 		shortIDPrefix:   "prod-",
@@ -192,13 +192,13 @@ func TestSandboxManagerRunStartupOrder(t *testing.T) {
 			recorded := &staticPeers{events: &events, startErr: assert.AnError}
 			proxyServer := proxy.NewServer(config.SandboxManagerOptions{DisableEnvoyExtProc: true})
 			t.Cleanup(func() { proxyServer.Stop(context.Background()) })
-			kube, err := newProcessCluster(&rest.Config{Host: "https://127.0.0.1:1"}, "system")
+			kube, err := newSystemCluster(&rest.Config{Host: "https://127.0.0.1:1"}, "system")
 			require.NoError(t, err)
-			processExited := make(chan struct{})
+			systemExited := make(chan struct{})
 			manager := &SandboxManager{
 				infra: recordingInfra{events: &events},
-				processCluster: processClusterWithStart{Cluster: kube, start: func(ctx context.Context) error {
-					defer close(processExited)
+				systemCluster: systemClusterWithStart{Cluster: kube, start: func(ctx context.Context) error {
+					defer close(systemExited)
 					return kube.Start(ctx)
 				}},
 				proxy:              proxyServer,
@@ -218,7 +218,7 @@ func TestSandboxManagerRunStartupOrder(t *testing.T) {
 			}
 			require.Eventually(t, func() bool {
 				select {
-				case <-processExited:
+				case <-systemExited:
 					return true
 				default:
 					return false
@@ -449,15 +449,15 @@ func TestSandboxManagerBuilder_WithCustomInfra(t *testing.T) {
 	assert.True(t, customBuilderCalled, "custom builder function should be called")
 	assert.NotNil(t, manager)
 	assert.NotNil(t, manager.infra)
-	assert.Empty(t, manager.ProcessKubernetes())
+	assert.Empty(t, manager.SystemKubernetes())
 }
 
-func TestSandboxManagerBuilderShortIDRequiresProcessKubernetes(t *testing.T) {
+func TestSandboxManagerBuilderShortIDRequiresSystemKubernetes(t *testing.T) {
 	opts := config.SandboxManagerOptions{EnableShortSandboxID: true}
 	_, err := NewSandboxManagerBuilder(opts).
 		WithCustomInfra(withTestInfra(t, opts)).
 		Build()
-	require.ErrorContains(t, err, "short sandbox ID requires a process Kubernetes client and API reader")
+	require.ErrorContains(t, err, "short sandbox ID requires a system Kubernetes client and API reader")
 }
 
 func TestSandboxManagerBuilder_WithMemberlistPeers(t *testing.T) {

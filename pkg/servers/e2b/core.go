@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -177,7 +178,7 @@ func (sc *Controller) Init(ctx context.Context) error {
 	sc.storageRegistry = storages.NewStorageProvider()
 	sc.registerRoutes()
 
-	if err := sc.initKeyStorage(sandboxManager.ProcessKubernetes()); err != nil {
+	if err := sc.initKeyStorage(sandboxManager.SystemKubernetes()); err != nil {
 		return err
 	}
 
@@ -238,7 +239,7 @@ func (sc *Controller) awaitConfiguration(ctx context.Context) error {
 	}
 }
 
-func (sc *Controller) initKeyStorage(kube sandboxmanager.ProcessKubernetes) error {
+func (sc *Controller) initKeyStorage(kube sandboxmanager.SystemKubernetes) error {
 	if sc.keyCfg == nil {
 		return nil
 	}
@@ -251,7 +252,7 @@ func (sc *Controller) initKeyStorage(kube sandboxmanager.ProcessKubernetes) erro
 		return err
 	}
 	if kube.Client == nil {
-		return errors.New("team namespace validation requires a process Kubernetes client")
+		return errors.New("team namespace validation requires a system Kubernetes client")
 	}
 	sc.keys = storage
 	sc.teamNamespaceReader = kube.Client
@@ -341,7 +342,7 @@ func (sc *Controller) startComponents(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := sc.manager.Run(ctx); err != nil {
+	if err := sc.manager.Run(ctx, sc.systemCacheObjects()...); err != nil {
 		return fmt.Errorf("sandbox manager failed to start: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -356,6 +357,17 @@ func (sc *Controller) startComponents(ctx context.Context) error {
 		sc.keys.Run()
 	}
 	return ctx.Err()
+}
+
+func (sc *Controller) systemCacheObjects() []client.Object {
+	if sc.keyCfg == nil {
+		return nil
+	}
+	objects := []client.Object{&corev1.Namespace{}}
+	if sc.keyCfg.Mode != keys.StorageModeMySQL {
+		objects = append(objects, &corev1.Secret{})
+	}
+	return objects
 }
 
 func (sc *Controller) businessReady() bool {

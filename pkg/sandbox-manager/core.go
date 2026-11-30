@@ -117,8 +117,8 @@ func (b *SandboxManagerBuilder) WithSandboxInfra() *SandboxManagerBuilder {
 			return nil, err
 		}
 		// Sandbox Infra starts the shared controller manager through Cache.Run.
-		b.instance.processKube = processKubernetesFromCluster(mgr)
-		b.instance.processCluster = nil
+		b.instance.systemKube = systemKubernetesFromCluster(mgr)
+		b.instance.systemCluster = nil
 		return sandboxcr.NewInfraBuilder(b.opts).
 			WithCache(cache).
 			WithRouteReader(b.instance.proxy).
@@ -230,15 +230,15 @@ func (b *SandboxManagerBuilder) Build() (*SandboxManager, error) {
 	b.instance.routeSource = routeSource
 
 	if !b.useSandboxInfra && b.opts.RestConfig != nil {
-		processCluster, err := newProcessCluster(b.opts.RestConfig, b.opts.SystemNamespace)
+		systemCluster, err := newSystemCluster(b.opts.RestConfig, b.opts.SystemNamespace)
 		if err != nil {
-			return nil, errors.NewError(errors.ErrorInternal, "failed to build process Kubernetes dependencies: %v", err)
+			return nil, errors.NewError(errors.ErrorInternal, "failed to build system Kubernetes dependencies: %v", err)
 		}
-		b.instance.processKube = processKubernetesFromCluster(processCluster)
-		b.instance.processCluster = processCluster
+		b.instance.systemKube = systemKubernetesFromCluster(systemCluster)
+		b.instance.systemCluster = systemCluster
 	}
-	if b.instance.enableShortID && (b.instance.processKube.Client == nil || b.instance.processKube.APIReader == nil) {
-		return nil, errors.NewError(errors.ErrorInternal, "short sandbox ID requires a process Kubernetes client and API reader")
+	if b.instance.enableShortID && (b.instance.systemKube.Client == nil || b.instance.systemKube.APIReader == nil) {
+		return nil, errors.NewError(errors.ErrorInternal, "short sandbox ID requires a system Kubernetes client and API reader")
 	}
 
 	// Build peers from RestConfig, not from the sandbox cache or Infra.
@@ -291,9 +291,9 @@ type SandboxManager struct {
 	proxy             *proxy.Server
 	transportsStarted bool
 
-	processKube    ProcessKubernetes
-	processCluster cluster.Cluster // Owned by Manager when using a custom Infra.
-	processCancel  context.CancelFunc
+	systemKube    SystemKubernetes
+	systemCluster cluster.Cluster // Owned by Manager when using a custom Infra.
+	systemCancel  context.CancelFunc
 
 	routeSource infra.SandboxRouteSource
 
@@ -437,7 +437,9 @@ func (m *SandboxManager) CleanupQuota(ctx context.Context, user string) error {
 	return m.quota.Cleanup(ctx, user)
 }
 
-func (m *SandboxManager) Run(ctx context.Context) (startupErr error) {
+// Run starts the manager. systemCacheObjects are the resource types that must
+// sync before startup completes when the manager owns a separate system cache.
+func (m *SandboxManager) Run(ctx context.Context, systemCacheObjects ...client.Object) (startupErr error) {
 	log := klog.FromContext(ctx)
 
 	if m.routeSource != nil {
@@ -446,12 +448,12 @@ func (m *SandboxManager) Run(ctx context.Context) (startupErr error) {
 		}
 	}
 
-	if m.processCluster != nil {
-		cancel, err := startProcessCluster(ctx, m.processCluster)
+	if m.systemCluster != nil {
+		cancel, err := startSystemCluster(ctx, m.systemCluster, systemCacheObjects...)
 		if err != nil {
 			return err
 		}
-		m.processCancel = cancel
+		m.systemCancel = cancel
 		defer func() {
 			if startupErr != nil {
 				cancel()
@@ -580,8 +582,8 @@ func (m *SandboxManager) Stop(ctx context.Context) {
 	}
 	m.proxy.Stop(ctx)
 	m.infra.Stop(ctx)
-	if m.processCancel != nil {
-		m.processCancel()
+	if m.systemCancel != nil {
+		m.systemCancel()
 	}
 	if m.peersManager != nil {
 		if err := m.peersManager.Stop(ctx); err != nil {

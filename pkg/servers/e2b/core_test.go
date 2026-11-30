@@ -158,7 +158,7 @@ func TestConfigurationStartsBeforeInitWait(t *testing.T) {
 				if tt.authentication {
 					sc.keyCfg = &keys.Config{Mode: keys.StorageModeSecret, Namespace: "ns"}
 				}
-				require.NoError(t, sc.initKeyStorage(sandboxmanager.ProcessKubernetes{Client: fc, APIReader: reader, Cache: processCache.GetCache()}))
+				require.NoError(t, sc.initKeyStorage(sandboxmanager.SystemKubernetes{Client: fc, APIReader: reader, Cache: processCache.GetCache()}))
 				done := make(chan error, 1)
 				go func() { done <- sc.initializeConfiguration(ctx) }()
 				<-started
@@ -189,20 +189,31 @@ func TestConfigurationStartsBeforeInitWait(t *testing.T) {
 	}
 }
 
-func TestInitKeyStorageValidatesProcessDependencies(t *testing.T) {
+func TestInitKeyStorageValidatesSystemDependencies(t *testing.T) {
 	for _, tt := range []struct {
-		name string
-		cfg  *keys.Config
-		kube sandboxmanager.ProcessKubernetes
-		want string
+		name        string
+		cfg         *keys.Config
+		kube        sandboxmanager.SystemKubernetes
+		want        string
+		wantObjects []ctrlclient.Object
 	}{
 		{name: "authentication disabled"},
-		{name: "Secret storage requires Kubernetes dependencies", cfg: &keys.Config{}, want: "secret key storage requires"},
-		{name: "MySQL requires team namespace reader", cfg: &keys.Config{Mode: keys.StorageModeMySQL}, want: "team namespace validation requires"},
-		{name: "MySQL accepts cached team reads without Secret dependencies", cfg: &keys.Config{Mode: keys.StorageModeMySQL}, kube: sandboxmanager.ProcessKubernetes{Client: fake.NewClientBuilder().Build()}},
+		{
+			name: "Secret storage requires Kubernetes dependencies", cfg: &keys.Config{},
+			want: "secret key storage requires", wantObjects: []ctrlclient.Object{&corev1.Namespace{}, &corev1.Secret{}},
+		},
+		{
+			name: "MySQL requires team namespace reader", cfg: &keys.Config{Mode: keys.StorageModeMySQL},
+			want: "team namespace validation requires", wantObjects: []ctrlclient.Object{&corev1.Namespace{}},
+		},
+		{
+			name: "MySQL accepts cached team reads without Secret dependencies", cfg: &keys.Config{Mode: keys.StorageModeMySQL},
+			kube: sandboxmanager.SystemKubernetes{Client: fake.NewClientBuilder().Build()}, wantObjects: []ctrlclient.Object{&corev1.Namespace{}},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			sc := &Controller{keyCfg: tt.cfg}
+			assert.Equal(t, tt.wantObjects, sc.systemCacheObjects())
 			err := sc.initKeyStorage(tt.kube)
 			if tt.want != "" {
 				require.ErrorContains(t, err, tt.want)
@@ -427,7 +438,7 @@ func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer) (*
 	controller.storageRegistry = storages.NewStorageProvider()
 	controller.registerRoutes()
 
-	require.NoError(t, controller.initKeyStorage(sandboxmanager.ProcessKubernetes{
+	require.NoError(t, controller.initKeyStorage(sandboxmanager.SystemKubernetes{
 		Client: fc, APIReader: fc, Cache: cache.GetCache(),
 	}))
 	_, err = controller.keys.Reload(t.Context(), map[string]string{configreload.AdminKey: InitKey})
