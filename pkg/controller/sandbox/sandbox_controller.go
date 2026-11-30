@@ -1292,9 +1292,9 @@ func (r *SandboxReconciler) handleCompletedSandboxShutdown(ctx context.Context, 
 func (r *SandboxReconciler) deleteExpiredSandbox(ctx context.Context, box *agentsv1alpha1.Sandbox) error {
 	klog.FromContext(ctx).Info("sandbox shutdown time reached, deleting", "sandbox", klog.KObj(box), "shutdownTime", box.Spec.ShutdownTime, "phase", string(box.Status.Phase))
 	delCtx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerDeleteSandbox)
-	err := r.Delete(delCtx, box)
-	tracing.EndSpan(delCtx, span, err)
-	return err
+	delErr := r.Delete(delCtx, box)
+	tracing.EndSpan(delCtx, span, client.IgnoreNotFound(delErr))
+	return client.IgnoreNotFound(delErr)
 }
 
 // calcTimeoutRequeue returns the nearest requeue duration based on pending
