@@ -349,7 +349,7 @@ func (sc *Controller) validateTeamNamespace(ctx context.Context, teamName string
 		}
 	}
 	namespace := &corev1.Namespace{}
-	if err := sc.cache.GetClient().Get(ctx, client.ObjectKey{Name: teamName}, namespace); err != nil {
+	if err := sc.teamNamespaceReader.Get(ctx, client.ObjectKey{Name: teamName}, namespace); err != nil {
 		if apierrors.IsNotFound(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) {
 			return &web.ApiError{
 				Code:    http.StatusBadRequest,

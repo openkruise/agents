@@ -127,16 +127,19 @@ func TestConfigurationStartsBeforeInitWait(t *testing.T) {
 				defer cancel()
 				started, provide := make(chan struct{}), make(chan struct{})
 				var reads atomic.Int32
-				fc := fake.NewClientBuilder().WithObjects(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: keys.KeySecretName}, Data: map[string][]byte{}}).
-					WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+				secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: keys.KeySecretName}, Data: map[string][]byte{}}
+				processCache, fc, err := cachetest.NewTestCache(t, secret)
+				require.NoError(t, err)
+				reader := interceptor.NewClient(fc.(ctrlclient.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
 						// The first Reload reads once for persistence and once for
 						// observation. A later outage must not restart bootstrap.
 						if reads.Add(1) > 2 {
 							return apierrors.NewServiceUnavailable("temporary outage after accepted reload")
 						}
 						return c.Get(ctx, key, obj, opts...)
-					}}).Build()
-				storage := keys.NewSecretKeyStorage(fc, fc, nil, "ns", "")
+					},
+				})
 				manager := &sandboxmanager.SandboxManager{}
 				require.NoError(t, manager.ConfigureQuota(ctx, config.QuotaOptions{}, nil))
 				sc := &Controller{manager: manager, configSource: func(ctx context.Context, d *configreload.Dispatcher) error {
@@ -153,8 +156,9 @@ func TestConfigurationStartsBeforeInitWait(t *testing.T) {
 					return ctx.Err()
 				}}
 				if tt.authentication {
-					sc.keys = storage
+					sc.keyCfg = &keys.Config{Mode: keys.StorageModeSecret, Namespace: "ns"}
 				}
+				require.NoError(t, sc.initKeyStorage(sandboxmanager.ProcessKubernetes{Client: fc, APIReader: reader, Cache: processCache.GetCache()}))
 				done := make(chan error, 1)
 				go func() { done <- sc.initializeConfiguration(ctx) }()
 				<-started
@@ -171,7 +175,7 @@ func TestConfigurationStartsBeforeInitWait(t *testing.T) {
 					close(provide)
 					require.NoError(t, <-done)
 					if tt.authentication {
-						_, ok := storage.LoadByKey(ctx, InitKey)
+						_, ok := sc.keys.LoadByKey(ctx, InitKey)
 						require.True(t, ok)
 						require.EqualValues(t, 2, reads.Load())
 					} else {
@@ -181,6 +185,33 @@ func TestConfigurationStartsBeforeInitWait(t *testing.T) {
 				cancel()
 				<-sc.configDone
 			})
+		})
+	}
+}
+
+func TestInitKeyStorageValidatesProcessDependencies(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		cfg  *keys.Config
+		kube sandboxmanager.ProcessKubernetes
+		want string
+	}{
+		{name: "authentication disabled"},
+		{name: "Secret storage requires Kubernetes dependencies", cfg: &keys.Config{}, want: "secret key storage requires"},
+		{name: "MySQL requires team namespace reader", cfg: &keys.Config{Mode: keys.StorageModeMySQL}, want: "team namespace validation requires"},
+		{name: "MySQL accepts cached team reads without Secret dependencies", cfg: &keys.Config{Mode: keys.StorageModeMySQL}, kube: sandboxmanager.ProcessKubernetes{Client: fake.NewClientBuilder().Build()}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sc := &Controller{keyCfg: tt.cfg}
+			err := sc.initKeyStorage(tt.kube)
+			if tt.want != "" {
+				require.ErrorContains(t, err, tt.want)
+				require.Nil(t, sc.keys)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.cfg != nil, sc.keys != nil)
+			assert.Equal(t, tt.kube.Client, sc.teamNamespaceReader)
 		})
 	}
 }
@@ -344,8 +375,6 @@ func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer) (*
 			Mode:      keys.StorageModeSecret,
 			Namespace: namespace,
 			AdminKey:  InitKey,
-			Client:    fc,
-			APIReader: fc,
 		},
 		Manager: ctrlMgrOpts,
 	})
@@ -398,7 +427,9 @@ func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer) (*
 	controller.storageRegistry = storages.NewStorageProvider()
 	controller.registerRoutes()
 
-	require.NoError(t, controller.initKeyStorage(t.Context()))
+	require.NoError(t, controller.initKeyStorage(sandboxmanager.ProcessKubernetes{
+		Client: fc, APIReader: fc, Cache: cache.GetCache(),
+	}))
 	_, err = controller.keys.Reload(t.Context(), map[string]string{configreload.AdminKey: InitKey})
 	require.NoError(t, err)
 

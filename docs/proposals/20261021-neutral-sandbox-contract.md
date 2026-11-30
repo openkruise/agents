@@ -30,3 +30,18 @@ even when it is still running and ready. Such a request cannot extend
 the instance's retention. Traffic forwarding requires a running
 instance with an address. The existing route refresh protocol retains its
 deletion markers.
+
+## Process Kubernetes dependencies
+
+Sandbox-manager assembles API-key storage, team namespace validation and short
+ID Lease allocation separately from the Sandbox backend. With sandboxcr,
+these consumers and the backend share one controller-runtime manager. The
+Sandbox cache still owns its startup and shutdown. A custom Sandbox backend
+can run alongside a separate process cache scoped to the system namespace and
+cluster-scoped resources. This cache can start without the Sandbox CRDs.
+
+API-key Secret bootstrap uses the process API reader before the cache starts.
+Once the key storage starts, reload confirmation uses the process cache.
+Team validation uses a cached Namespace read for either authentication
+storage mode. The Manager's primary election keeps its own Kubernetes client.
+Worker ID allocation retains its live Lease reads and writes.

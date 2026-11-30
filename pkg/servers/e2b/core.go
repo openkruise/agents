@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/cache"
@@ -61,16 +62,17 @@ type Controller struct {
 	peerSecurity     peersecurity.Inputs
 
 	// fields
-	mux             *http.ServeMux
-	server          *http.Server
-	metricsServer   *http.Server
-	cache           cache.Provider
-	storageRegistry storages.VolumeMountProviderRegistry
-	adapter         *adapters.E2BAdapter
-	manager         *sandboxmanager.SandboxManager
-	keys            keys.KeyStorage
-	configSource    func(context.Context, *configreload.Dispatcher) error
-	configCancel    context.CancelFunc
+	mux                 *http.ServeMux
+	server              *http.Server
+	metricsServer       *http.Server
+	cache               cache.Provider
+	storageRegistry     storages.VolumeMountProviderRegistry
+	teamNamespaceReader client.Reader
+	adapter             *adapters.E2BAdapter
+	manager             *sandboxmanager.SandboxManager
+	keys                keys.KeyStorage
+	configSource        func(context.Context, *configreload.Dispatcher) error
+	configCancel        context.CancelFunc
 	// configDone closes when the configuration observer goroutine returns. It
 	// bounds the Init wait and lets shutdown confirm the observer exited.
 	configDone <-chan struct{}
@@ -175,7 +177,7 @@ func (sc *Controller) Init(ctx context.Context) error {
 	sc.storageRegistry = storages.NewStorageProvider()
 	sc.registerRoutes()
 
-	if err := sc.initKeyStorage(ctx); err != nil {
+	if err := sc.initKeyStorage(sandboxManager.ProcessKubernetes()); err != nil {
 		return err
 	}
 
@@ -236,19 +238,23 @@ func (sc *Controller) awaitConfiguration(ctx context.Context) error {
 	}
 }
 
-func (sc *Controller) initKeyStorage(ctx context.Context) error {
-	// Initialize key storage if key config is provided
-	if sc.keyCfg != nil {
-		var err error
-		if sc.cache != nil {
-			sc.keyCfg.Client = sc.cache.GetClient()
-			sc.keyCfg.APIReader = sc.cache.GetAPIReader()
-			sc.keyCfg.Cache = sc.cache.GetCache()
-		}
-		if sc.keys, err = keys.NewKeyStorage(*sc.keyCfg); err != nil {
-			return err
-		}
+func (sc *Controller) initKeyStorage(kube sandboxmanager.ProcessKubernetes) error {
+	if sc.keyCfg == nil {
+		return nil
 	}
+	cfg := *sc.keyCfg
+	cfg.Client = kube.Client
+	cfg.APIReader = kube.APIReader
+	cfg.Cache = kube.Cache
+	storage, err := keys.NewKeyStorage(cfg)
+	if err != nil {
+		return err
+	}
+	if kube.Client == nil {
+		return errors.New("team namespace validation requires a process Kubernetes client")
+	}
+	sc.keys = storage
+	sc.teamNamespaceReader = kube.Client
 	return nil
 }
 

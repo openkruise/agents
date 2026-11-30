@@ -40,14 +40,10 @@ const (
 )
 
 func (m *SandboxManager) allocateWorkerID(ctx context.Context, prefix string) (uint32, error) {
-	provider := m.infra.GetCache()
-	if provider == nil {
-		return 0, fmt.Errorf("sandbox ID worker allocator is not configured")
-	}
 	return allocateLeaseWorkerID(
 		ctx,
-		provider.GetClient(),
-		provider.GetAPIReader(),
+		m.processKube.Client,
+		m.processKube.APIReader,
 		m.systemNamespace,
 		uuid.NewString(),
 		prefix,
