@@ -214,12 +214,22 @@ func TestManagedTemplateAdmission(t *testing.T) {
 		{name: "valid COPY is accepted", object: submitted, allowed: true, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.PersistentContents = []string{api.PersistentContentFilesystem}
 			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
-			v.Spec.BuildOptions = &api.SandboxTemplateBuildOptions{Steps: []api.TemplateBuildStep{{Copy: &api.TemplateBuildCopy{Src: "app", Dest: "/app", FilesHash: "hash"}}}}
+			v.Spec.BuildOptions = &api.SandboxTemplateBuildOptions{Steps: []api.TemplateBuildStep{{Copy: &api.TemplateBuildCopy{Src: "app", Dest: "/app", FilesHash: strings.Repeat("a", 64)}}}}
 		}},
 		{name: "copy hash is required", object: submitted, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.PersistentContents = []string{api.PersistentContentFilesystem}
 			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
 			v.Spec.BuildOptions = &api.SandboxTemplateBuildOptions{Steps: []api.TemplateBuildStep{{Copy: &api.TemplateBuildCopy{Src: "app.py", Dest: "/app/app.py"}}}}
+		}},
+		{name: "copy hash must be a digest", object: submitted, mutate: func(v *api.SandboxTemplate) {
+			v.Spec.PersistentContents = []string{api.PersistentContentFilesystem}
+			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
+			v.Spec.BuildOptions = &api.SandboxTemplateBuildOptions{Steps: []api.TemplateBuildStep{{Copy: &api.TemplateBuildCopy{Src: "app.py", Dest: "/app/app.py", FilesHash: "short"}}}}
+		}},
+		{name: "copy hash must be lowercase", object: submitted, mutate: func(v *api.SandboxTemplate) {
+			v.Spec.PersistentContents = []string{api.PersistentContentFilesystem}
+			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
+			v.Spec.BuildOptions = &api.SandboxTemplateBuildOptions{Steps: []api.TemplateBuildStep{{Copy: &api.TemplateBuildCopy{Src: "app.py", Dest: "/app/app.py", FilesHash: strings.Repeat("A", 64)}}}}
 		}},
 		{name: "valid command build accepted", object: submitted, allowed: true, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.PersistentContents = []string{api.PersistentContentFilesystem, api.PersistentContentMemory}

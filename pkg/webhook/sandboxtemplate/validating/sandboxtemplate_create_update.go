@@ -117,10 +117,8 @@ func validateManagedUpdate(old, obj *agentsv1alpha1.SandboxTemplate) field.Error
 	}
 	var errs field.ErrorList
 	// Only the template-name label, Spec, and status.artifacts are frozen.
-	// Metadata stays mutable on complete and deleting templates: the
-	// cleanup flow patches the template-cleanup annotation and finalizer
-	// on selected Versions, and tag assignment patches the template-tags
-	// annotation on Ready builds.
+	// Metadata stays mutable on complete and deleting templates: tag
+	// assignment patches the template-tags annotation on Ready builds.
 	complete := sandboxtemplate.IsSubmitted(old)
 	if !equality.Semantic.DeepEqual(old.Spec, obj.Spec) {
 		switch {
@@ -227,10 +225,27 @@ func validateBuildOptions(spec agentsv1alpha1.SandboxTemplateSpec) field.ErrorLi
 			}
 			if copy.FilesHash == "" {
 				errs = append(errs, field.Required(stepPath.Child("copy", "filesHash"), "filesHash is required"))
+			} else if !isLowercaseHexDigest(copy.FilesHash) {
+				errs = append(errs, field.Invalid(stepPath.Child("copy", "filesHash"), copy.FilesHash, "must be a 64-character lowercase hex digest"))
 			}
 		}
 	}
 	return errs
+}
+
+// isLowercaseHexDigest reports whether value is the 64-character lowercase
+// hex digest the build executor requires of an archive key, so malformed
+// input is rejected at admission instead of failing the immutable build.
+func isLowercaseHexDigest(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, c := range value {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func validateSandboxTemplateMetadata(metadata metav1.ObjectMeta, fldPath *field.Path) field.ErrorList {

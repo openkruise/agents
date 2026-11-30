@@ -122,6 +122,10 @@ func TestVersionPhases(t *testing.T) {
 			v.Spec.BuildOptions = &api.SandboxTemplateBuildOptions{}
 			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
 		}},
+		{name: "capture without buildOptions waits", phase: api.SandboxTemplatePhaseBuilding, mutate: func(v *api.SandboxTemplate) {
+			v.Spec.Template.Spec.Containers[0].Image = "test/image"
+			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
+		}},
 		{name: "unmanaged template untouched", mutate: func(v *api.SandboxTemplate) { v.Labels = nil }},
 		{name: "empty logical name blocks processing", mutate: func(v *api.SandboxTemplate) { v.Labels[api.LabelTemplateName] = "" }},
 		{name: "unrelated label does not manage template", mutate: func(v *api.SandboxTemplate) { v.Labels = map[string]string{"editor": "metadata"} }},

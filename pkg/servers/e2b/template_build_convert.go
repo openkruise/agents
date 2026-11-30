@@ -105,11 +105,11 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 		}
 	}
 
-	if converted.BuildOptions.StartCommand, apiErr = convertLifecycleCommand("startCmd", req.StartCmd, cursor); apiErr != nil {
-		return nil, apiErr
+	if req.StartCmd != nil {
+		return nil, badRequest("startCmd is not supported")
 	}
-	if converted.BuildOptions.ReadyCommand, apiErr = convertLifecycleCommand("readyCmd", req.ReadyCmd, cursor); apiErr != nil {
-		return nil, apiErr
+	if req.ReadyCmd != nil {
+		return nil, badRequest("readyCmd is not supported")
 	}
 	return converted, nil
 }
@@ -125,17 +125,6 @@ func convertBuildBase(fromImage, fromTemplate *string) (string, *web.ApiError) {
 		return "", badRequest("fromImage is required")
 	}
 	return *fromImage, nil
-}
-
-func convertLifecycleCommand(field string, command *string, cursor *buildCursor) (*agentsv1alpha1.TemplateBuildCommand, *web.ApiError) {
-	if command == nil {
-		return nil, nil
-	}
-	if strings.TrimSpace(*command) == "" {
-		return nil, badRequest("%s must not be empty", field)
-	}
-	folded := cursor.command(*command, cursor.user)
-	return &folded, nil
 }
 
 func (c *buildCursor) command(command, user string) agentsv1alpha1.TemplateBuildCommand {

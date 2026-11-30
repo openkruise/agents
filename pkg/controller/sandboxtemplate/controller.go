@@ -25,6 +25,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -54,6 +55,10 @@ const (
 type Options struct {
 	Timeout          time.Duration
 	RuntimeTLSBundle *runtimeclient.TLSBundle
+	// LeaderElectionDisabled mirrors the Manager's --leader-elect flag.
+	// Build workers still start, but a disabled election means every
+	// replica races builds and the registration logs that warning.
+	LeaderElectionDisabled bool
 }
 
 type Reconciler struct {
@@ -68,6 +73,7 @@ type Reconciler struct {
 
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxtemplates,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxtemplates/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxtemplates/finalizers,verbs=update
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=checkpoints,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxsets,verbs=get;list;watch
@@ -76,6 +82,9 @@ type Reconciler struct {
 func Add(m manager.Manager, options Options) error {
 	if !discovery.DiscoverGVK(api.SandboxTemplateControllerKind) {
 		return nil
+	}
+	if options.LeaderElectionDisabled {
+		klog.Warning("sandbox-template build workers run on every replica while leader election is disabled; concurrent replicas may fail each other's builds")
 	}
 	if options.Timeout <= 0 {
 		options.Timeout = DefaultBuildTimeout
@@ -130,7 +139,7 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{}, nil
 	}
-	if options := v.Spec.BuildOptions; options != nil && (len(options.Steps) > 0 || v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable) {
+	if (v.Spec.BuildOptions != nil && len(v.Spec.BuildOptions.Steps) > 0) || (v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable) {
 		return r.reconcileExecution(ctx, v)
 	}
 	return requeueAfter(retryInterval, r.setPhase(ctx, v, api.SandboxTemplatePhaseReady))

@@ -553,7 +553,11 @@ func (r *Reconciler) execute(ctx context.Context, session *executionSession, ver
 	if _, err := runtimeclient.InitRuntime(ctx, box, runtimeconfig.InitRuntimeOptions{AccessToken: token}, refresh, rtOpts...); err != nil {
 		return err
 	}
-	for index, step := range version.Spec.BuildOptions.Steps {
+	var steps []api.TemplateBuildStep
+	if version.Spec.BuildOptions != nil {
+		steps = version.Spec.BuildOptions.Steps
+	}
+	for index, step := range steps {
 		box, err = refresh(ctx)
 		if err != nil {
 			return err

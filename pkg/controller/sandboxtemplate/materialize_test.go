@@ -177,6 +177,7 @@ func TestBuildCOPYFilesystem(t *testing.T) {
 		{name: "file rename", source: "tree/file"},
 		{name: "directory merge", source: "tree"},
 		{name: "symlink", source: "tree/link"},
+		{name: "glob source copies the prefix directory", source: "tree/*.py"},
 		{name: "zero mode", source: "tree/file", mode: ptr.To(int32(0))},
 		{name: "missing source", source: "missing"},
 	} {
@@ -187,7 +188,7 @@ func TestBuildCOPYFilesystem(t *testing.T) {
 			require.NoError(t, err)
 			compressed := gzip.NewWriter(file)
 			writer := tar.NewWriter(compressed)
-			for _, header := range []tar.Header{{Name: "tree", Typeflag: tar.TypeDir, Mode: 0755}, {Name: "tree/file", Mode: 0644, Size: 7}, {Name: "tree/link", Typeflag: tar.TypeSymlink, Linkname: "file", Mode: 0777}} {
+			for _, header := range []tar.Header{{Name: "tree", Typeflag: tar.TypeDir, Mode: 0755}, {Name: "tree/file", Mode: 0644, Size: 7}, {Name: "tree/app.py", Mode: 0644, Size: 7}, {Name: "tree/link", Typeflag: tar.TypeSymlink, Linkname: "file", Mode: 0777}} {
 				require.NoError(t, writer.WriteHeader(&header))
 				if header.Size > 0 {
 					_, err := writer.Write([]byte("content"))
@@ -221,6 +222,14 @@ func TestBuildCOPYFilesystem(t *testing.T) {
 				data, err = os.ReadFile(filepath.Join(destination, "file"))
 				require.NoError(t, err)
 				require.Equal(t, "content", string(data))
+			case "glob source copies the prefix directory":
+				// A glob COPY materializes the prefix directory: the
+				// uploaded archive carries the already-selected members.
+				for _, name := range []string{"app.py", "file"} {
+					data, err := os.ReadFile(filepath.Join(destination, name))
+					require.NoError(t, err)
+					require.Equal(t, "content", string(data))
+				}
 			case "symlink":
 				target, err := os.Readlink(destination)
 				require.NoError(t, err)

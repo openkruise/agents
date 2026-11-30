@@ -30,7 +30,8 @@ import (
 
 // Captured from e2b Python SDK 2.56.0 Template.to_json(). It pins the actual
 // SDK wire shape: context setters are separate steps, list-form RUN commands
-// are joined with &&, skip_cache sets step force, and start/ready are strings.
+// are joined with &&, and skip_cache sets step force. start/ready commands
+// are rejected at the boundary, matching the admission contract.
 const sdk256ImageRecipe = `{
   "steps": [
     {"type":"WORKDIR","args":["/app"],"force":false},
@@ -40,9 +41,7 @@ const sdk256ImageRecipe = `{
     {"type":"RUN","args":["echo forced"],"force":true}
   ],
   "force": false,
-  "fromImage": "python:3.12-slim",
-  "startCmd": "python server.py",
-  "readyCmd": "curl -f localhost:8080/health"
+  "fromImage": "python:3.12-slim"
 }`
 
 // Captured from e2b Python SDK 2.56.0 after calling skip_cache before
@@ -87,18 +86,6 @@ func TestConvertBuildRecipeSDK256WireFixture(t *testing.T) {
 							Env:     map[string]string{"MODE": "build", "PORT": "8080"},
 						},
 					),
-					StartCommand: &agentsv1alpha1.TemplateBuildCommand{
-						Command: "python server.py",
-						User:    "root",
-						Cwd:     "/app",
-						Env:     map[string]string{"MODE": "build", "PORT": "8080"},
-					},
-					ReadyCommand: &agentsv1alpha1.TemplateBuildCommand{
-						Command: "curl -f localhost:8080/health",
-						User:    "root",
-						Cwd:     "/app",
-						Env:     map[string]string{"MODE": "build", "PORT": "8080"},
-					},
 				},
 			},
 			check: func(t *testing.T, request models.TemplateBuildStartV2) {
@@ -210,7 +197,7 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			},
 		},
 		{
-			name: "context after the last RUN shapes start and ready",
+			name: "context after the last RUN does not reshape earlier steps",
 			request: models.TemplateBuildStartV2{
 				FromImage: strPtr("example/runtime@sha256:abc"),
 				Steps: []models.TemplateStep{
@@ -219,19 +206,11 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 					{Type: "USER", Args: []string{"agent"}},
 					{Type: "ENV", Args: []string{"PORT", "8080"}},
 				},
-				StartCmd: strPtr("python server.py"),
-				ReadyCmd: strPtr("curl -f localhost:8080/health"),
 			},
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
 				BuildOptions: agentsv1alpha1.SandboxTemplateBuildOptions{
 					Steps: expectedBuildSteps(agentsv1alpha1.TemplateBuildCommand{Command: "prepare"}),
-					StartCommand: &agentsv1alpha1.TemplateBuildCommand{
-						Command: "python server.py", User: "agent", Cwd: "/srv", Env: map[string]string{"PORT": "8080"},
-					},
-					ReadyCommand: &agentsv1alpha1.TemplateBuildCommand{
-						Command: "curl -f localhost:8080/health", User: "agent", Cwd: "/srv", Env: map[string]string{"PORT": "8080"},
-					},
 				},
 			},
 		},
@@ -254,16 +233,12 @@ func TestConvertBuildRecipeCopiesCommandEnvironment(t *testing.T) {
 			runStep("first"),
 			runStep("second"),
 		},
-		StartCmd: strPtr("start"),
-		ReadyCmd: strPtr("ready"),
 	}
 	converted, apiErr := convertBuildRecipe(request)
 	require.Nil(t, apiErr)
 
 	converted.BuildOptions.Steps[0].Command.Env["MODE"] = "changed"
 	assert.Equal(t, "build", converted.BuildOptions.Steps[1].Command.Env["MODE"])
-	assert.Equal(t, "build", converted.BuildOptions.StartCommand.Env["MODE"])
-	assert.Equal(t, "build", converted.BuildOptions.ReadyCommand.Env["MODE"])
 }
 
 func TestConvertBuildRecipeRejects(t *testing.T) {
@@ -386,18 +361,18 @@ func TestConvertBuildRecipeRejects(t *testing.T) {
 			wantMessage: "user must not be empty",
 		},
 		{
-			name: "empty startCmd is rejected",
+			name: "startCmd is not supported",
 			request: valid(func(r *models.TemplateBuildStartV2) {
-				r.StartCmd = strPtr(" ")
+				r.StartCmd = strPtr("python server.py")
 			}),
-			wantMessage: "startCmd must not be empty",
+			wantMessage: "startCmd is not supported",
 		},
 		{
-			name: "empty readyCmd is rejected",
+			name: "readyCmd is not supported",
 			request: valid(func(r *models.TemplateBuildStartV2) {
-				r.ReadyCmd = strPtr("")
+				r.ReadyCmd = strPtr("curl -f localhost:8080/health")
 			}),
-			wantMessage: "readyCmd must not be empty",
+			wantMessage: "readyCmd is not supported",
 		},
 	}
 
