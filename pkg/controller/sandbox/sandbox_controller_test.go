@@ -2251,6 +2251,83 @@ func TestSandboxReconciler_ShutdownTime(t *testing.T) {
 	}
 }
 
+func TestSandboxReconciler_CompletedSandboxShutdownTime(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	tests := []struct {
+		name          string
+		phase         agentsv1alpha1.SandboxPhase
+		shutdownAfter *time.Duration
+		expectDeleted bool
+		expectRequeue bool
+	}{
+		{name: "succeeded without shutdown time is kept", phase: agentsv1alpha1.SandboxSucceeded},
+		{name: "succeeded with expired shutdown time is deleted", phase: agentsv1alpha1.SandboxSucceeded, shutdownAfter: ptr.To(-time.Hour), expectDeleted: true},
+		{name: "failed with expired shutdown time is deleted", phase: agentsv1alpha1.SandboxFailed, shutdownAfter: ptr.To(-time.Hour), expectDeleted: true},
+		{name: "succeeded with future shutdown time requeues", phase: agentsv1alpha1.SandboxSucceeded, shutdownAfter: ptr.To(10 * time.Minute), expectRequeue: true},
+		{name: "failed with future shutdown time requeues", phase: agentsv1alpha1.SandboxFailed, shutdownAfter: ptr.To(10 * time.Minute), expectRequeue: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "completed-sandbox",
+					Namespace:  "default",
+					Finalizers: []string{core.SandboxFinalizer},
+				},
+				Spec: agentsv1alpha1.SandboxSpec{
+					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+						Template: &corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "test-container", Image: "nginx:latest"}},
+							},
+						},
+					},
+				},
+				Status: agentsv1alpha1.SandboxStatus{Phase: tt.phase},
+			}
+			if tt.shutdownAfter != nil {
+				box.Spec.ShutdownTime = ptr.To(metav1.NewTime(time.Now().Add(*tt.shutdownAfter)))
+			}
+			fakeRecorder := record.NewFakeRecorder(100)
+			cli := fake.NewClientBuilder().WithScheme(scheme).
+				WithIndex(&agentsv1alpha1.Checkpoint{}, fieldindex.IndexNameForCheckpointSandboxName, fieldindex.CheckpointSandboxNameIndexFunc).
+				WithStatusSubresource(&agentsv1alpha1.Sandbox{}).WithObjects(box).Build()
+			rl := core.NewRateLimiter()
+			reconciler := &SandboxReconciler{
+				Client: cli,
+				Scheme: scheme,
+				controls: core.NewSandboxControl(core.SandboxControlArgs{
+					Client:      cli,
+					Recorder:    fakeRecorder,
+					RateLimiter: rl,
+					PodControl:  core.NewPodControl(cli, fakeRecorder, core.GeneratePodFromSandbox),
+				}),
+				checkpointControl: core.NewCheckpointControl(cli, fakeRecorder),
+				rateLimiter:       rl,
+			}
+
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
+			result, err := reconciler.Reconcile(context.Background(), req)
+			require.NoError(t, err)
+			if tt.expectRequeue {
+				assert.Greater(t, result.RequeueAfter, time.Duration(0))
+				assert.LessOrEqual(t, result.RequeueAfter, *tt.shutdownAfter)
+			} else {
+				assert.Zero(t, result.RequeueAfter)
+			}
+
+			updated := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, cli.Get(context.Background(), req.NamespacedName, updated))
+			assert.Equal(t, tt.expectDeleted, !updated.DeletionTimestamp.IsZero())
+			assert.Equal(t, tt.phase, updated.Status.Phase)
+		})
+	}
+}
+
 func TestSandboxReconciler_CheckTimers(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
