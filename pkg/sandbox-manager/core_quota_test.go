@@ -396,16 +396,26 @@ func TestManagerConfigureQuotaRedisConfiguredRegistersHandlerAndFailsOpen(t *tes
 	require.NoError(t, err)
 }
 
-func TestManagerConfigureQuotaRedisConfiguredRequiresCache(t *testing.T) {
-	mgr := &SandboxManager{}
-	err := mgr.ConfigureQuota(context.Background(), config.QuotaOptions{
-		RedisAddr:         "127.0.0.1:1",
-		OperationTimeout:  time.Millisecond,
-		AntiDriftInterval: time.Minute,
-		AntiDriftGrace:    time.Minute,
-	}, &quotaInitSubjectLister{})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "cache is not available")
+func TestManagerConfigureQuotaRedisConfiguredRequiresQuotaSource(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		backend infra.Infrastructure
+	}{
+		{name: "without infra"},
+		{name: "with a cache-less sandboxcr infra", backend: &sandboxcr.Infra{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mgr := &SandboxManager{infra: tt.backend}
+			err := mgr.ConfigureQuota(context.Background(), config.QuotaOptions{
+				RedisAddr:         "127.0.0.1:1",
+				OperationTimeout:  time.Millisecond,
+				AntiDriftInterval: time.Minute,
+				AntiDriftGrace:    time.Minute,
+			}, &quotaInitSubjectLister{})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "quota sandbox source is not available")
+		})
+	}
 }
 
 func TestManagerConfigureQuotaRedisConfiguredRegistrationErrorDoesNotLeavePartialState(t *testing.T) {

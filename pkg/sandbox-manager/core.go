@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/cluster"
 
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/configreload"
@@ -65,13 +66,14 @@ type GetInfraBuilderFunc func() (infra.Builder, error)
 type GetPeersFunc func() (peers.Peers, error)
 
 type SandboxManagerBuilder struct {
-	instance       *SandboxManager
-	opts           config.SandboxManagerOptions
-	buildInfraFunc GetInfraBuilderFunc
-	getPeersFunc   GetPeersFunc
-	requestAdapter proxy.RequestAdapter
-	peerSecurity   peersecurity.Inputs
-	peerReader     client.Reader
+	instance        *SandboxManager
+	opts            config.SandboxManagerOptions
+	buildInfraFunc  GetInfraBuilderFunc
+	useSandboxInfra bool
+	getPeersFunc    GetPeersFunc
+	requestAdapter  proxy.RequestAdapter
+	peerSecurity    peersecurity.Inputs
+	peerReader      client.Reader
 	// runtimeTLSBundle is the client TLS bundle for reaching TLS-capable
 	// agent-runtimes. It is carried on the builder rather than on
 	// config.SandboxManagerOptions (which the cache layer imports) and handed to
@@ -100,6 +102,7 @@ func NewSandboxManagerBuilder(opts config.SandboxManagerOptions) *SandboxManager
 }
 
 func (b *SandboxManagerBuilder) WithSandboxInfra() *SandboxManagerBuilder {
+	b.useSandboxInfra = true
 	b.buildInfraFunc = func() (infra.Builder, error) {
 		mgr, health, err := infracache.NewControllerManagerWithHealth(b.opts.RestConfig, infracache.CacheScope{
 			SandboxNamespace:     b.opts.SandboxNamespace,
@@ -113,6 +116,9 @@ func (b *SandboxManagerBuilder) WithSandboxInfra() *SandboxManagerBuilder {
 		if err != nil {
 			return nil, err
 		}
+		// Sandbox Infra starts the shared controller manager through Cache.Run.
+		b.instance.systemKube = systemKubernetesFromCluster(mgr)
+		b.instance.systemCluster = nil
 		return sandboxcr.NewInfraBuilder(b.opts).
 			WithCache(cache).
 			WithRouteReader(b.instance.proxy).
@@ -132,6 +138,7 @@ func (b *SandboxManagerBuilder) WithRuntimeTLSBundle(bundle *runtime.TLSBundle) 
 }
 
 func (b *SandboxManagerBuilder) WithCustomInfra(builderFunc GetInfraBuilderFunc) *SandboxManagerBuilder {
+	b.useSandboxInfra = false
 	b.buildInfraFunc = builderFunc
 	return b
 }
@@ -222,6 +229,18 @@ func (b *SandboxManagerBuilder) Build() (*SandboxManager, error) {
 	}
 	b.instance.routeSource = routeSource
 
+	if !b.useSandboxInfra && b.opts.RestConfig != nil {
+		systemCluster, err := newSystemCluster(b.opts.RestConfig, b.opts.SystemNamespace)
+		if err != nil {
+			return nil, errors.NewError(errors.ErrorInternal, "failed to build system Kubernetes dependencies: %v", err)
+		}
+		b.instance.systemKube = systemKubernetesFromCluster(systemCluster)
+		b.instance.systemCluster = systemCluster
+	}
+	if b.instance.enableShortID && (b.instance.systemKube.Client == nil || b.instance.systemKube.APIReader == nil) {
+		return nil, errors.NewError(errors.ErrorInternal, "short sandbox ID requires a system Kubernetes client and API reader")
+	}
+
 	// Build peers from RestConfig, not from the sandbox cache or Infra.
 	if b.getPeersFunc != nil {
 		peersManager, err := b.getPeersFunc()
@@ -272,6 +291,10 @@ type SandboxManager struct {
 	proxy             *proxy.Server
 	transportsStarted bool
 
+	systemKube    SystemKubernetes
+	systemCluster cluster.Cluster // Owned by Manager when using a custom Infra.
+	systemCancel  context.CancelFunc
+
 	routeSource infra.SandboxRouteSource
 
 	systemNamespace   string
@@ -307,11 +330,12 @@ func (m *SandboxManager) ConfigureQuota(ctx context.Context, opts config.QuotaOp
 		log.Info("api-key quota Redis is not configured; limited keys are accepted but unenforced")
 		return nil
 	}
-	if m.infra == nil || m.infra.GetCache() == nil {
-		return fmt.Errorf("api-key quota Redis is configured but cache is not available")
-	}
 	provider, ok := m.infra.(infra.QuotaSandboxSourceProvider)
 	if !ok {
+		return fmt.Errorf("api-key quota Redis is configured but quota sandbox source is not available")
+	}
+	source := provider.GetQuotaSandboxSource()
+	if source == nil {
 		return fmt.Errorf("api-key quota Redis is configured but quota sandbox source is not available")
 	}
 
@@ -336,7 +360,6 @@ func (m *SandboxManager) ConfigureQuota(ctx context.Context, opts config.QuotaOp
 	hotBackend := quota.NewBreakerBackend(redisBackend, opts.BreakerN, opts.BreakerD)
 	// Request admission and anti-drift events share this breaker so Redis release
 	// failures trip request-path fail-open behavior instead of drifting silently.
-	source := provider.GetQuotaSandboxSource()
 	driver := quota.NewAntiDriftDriver(quota.AntiDriftConfig{
 		Interval: opts.AntiDriftInterval,
 		Grace:    opts.AntiDriftGrace,
@@ -414,13 +437,28 @@ func (m *SandboxManager) CleanupQuota(ctx context.Context, user string) error {
 	return m.quota.Cleanup(ctx, user)
 }
 
-func (m *SandboxManager) Run(ctx context.Context) error {
+// Run starts the manager. systemCacheObjects are the resource types that must
+// sync before startup completes when the manager owns a separate system cache.
+func (m *SandboxManager) Run(ctx context.Context, systemCacheObjects ...client.Object) (startupErr error) {
 	log := klog.FromContext(ctx)
 
 	if m.routeSource != nil {
 		if err := m.routeSource.Subscribe(ctx, m.handleSandboxRouteEvent); err != nil {
 			return fmt.Errorf("subscribe manager route feeder: %w", err)
 		}
+	}
+
+	if m.systemCluster != nil {
+		cancel, err := startSystemCluster(ctx, m.systemCluster, systemCacheObjects...)
+		if err != nil {
+			return err
+		}
+		m.systemCancel = cancel
+		defer func() {
+			if startupErr != nil {
+				cancel()
+			}
+		}()
 	}
 
 	if m.elector != nil {
@@ -544,6 +582,9 @@ func (m *SandboxManager) Stop(ctx context.Context) {
 	}
 	m.proxy.Stop(ctx)
 	m.infra.Stop(ctx)
+	if m.systemCancel != nil {
+		m.systemCancel()
+	}
 	if m.peersManager != nil {
 		if err := m.peersManager.Stop(ctx); err != nil {
 			log.Error(err, "failed to stop peers manager")

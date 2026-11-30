@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -79,11 +80,10 @@ type failingSandboxRouteSource struct {
 	err error
 }
 
-// recordingInfra is an Infrastructure whose Run succeeds immediately, records
-// "infra" into events when set, and serves cache as its cache provider.
+// recordingInfra is an Infrastructure whose Run succeeds immediately and records
+// "infra" into events when set.
 type recordingInfra struct {
 	infra.Infrastructure
-	cache  infracache.Provider
 	events *[]string
 }
 
@@ -92,19 +92,6 @@ func (i recordingInfra) Run(context.Context) error {
 		*i.events = append(*i.events, "infra")
 	}
 	return nil
-}
-
-func (i recordingInfra) GetCache() infracache.Provider {
-	return i.cache
-}
-
-type workerAllocationFailureCache struct {
-	infracache.Provider
-	reader ctrlclient.Reader
-}
-
-func (c workerAllocationFailureCache) GetAPIReader() ctrlclient.Reader {
-	return c.reader
 }
 
 func (s failingSandboxRouteSource) Subscribe(
@@ -145,27 +132,22 @@ func withTestInfra(t *testing.T, opts config.SandboxManagerOptions) func() (infr
 }
 
 func TestSandboxManagerRunFailsWhenWorkerAllocationFails(t *testing.T) {
-	cache, fc, err := cachetest.NewTestCache(t)
-	require.NoError(t, err)
-	watchClient, ok := fc.(ctrlclient.WithWatch)
-	require.True(t, ok)
-	failingReader := interceptor.NewClient(watchClient, interceptor.Funcs{
+	fc := newWorkerAllocatorTestClient(t)
+	failingReader := interceptor.NewClient(fc, interceptor.Funcs{
 		Get: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectKey, ctrlclient.Object, ...ctrlclient.GetOption) error {
 			return assert.AnError
 		},
 	})
 	manager := &SandboxManager{
-		infra: recordingInfra{cache: workerAllocationFailureCache{
-			Provider: cache,
-			reader:   failingReader,
-		}},
+		infra:           recordingInfra{},
+		systemKube:      SystemKubernetes{Client: fc, APIReader: failingReader},
 		systemNamespace: "sandbox-system",
 		enableShortID:   true,
 		shortIDPrefix:   "prod-",
 		primary:         &primaryState{},
 	}
 
-	err = manager.Run(t.Context())
+	err := manager.Run(t.Context())
 	require.Error(t, err)
 	assert.ErrorIs(t, err, assert.AnError)
 	assert.Nil(t, manager.generateSandboxID)
@@ -174,6 +156,7 @@ func TestSandboxManagerRunFailsWhenWorkerAllocationFails(t *testing.T) {
 // TestSandboxManagerRunStartupOrder pins infra -> proxy -> peers: the peer
 // route listener must be serving before memberlist can advertise this
 // replica, and a proxy bind failure must stop startup before peers start.
+// Either failure must also release the owned process cluster.
 // The proxy binds the fixed route-refresh port; `make test` runs packages
 // serially so this cannot collide with the proxy and e2b package tests.
 func TestSandboxManagerRunStartupOrder(t *testing.T) {
@@ -209,8 +192,15 @@ func TestSandboxManagerRunStartupOrder(t *testing.T) {
 			recorded := &staticPeers{events: &events, startErr: assert.AnError}
 			proxyServer := proxy.NewServer(config.SandboxManagerOptions{DisableEnvoyExtProc: true})
 			t.Cleanup(func() { proxyServer.Stop(context.Background()) })
+			kube, err := newSystemCluster(&rest.Config{Host: "https://127.0.0.1:1"}, "system")
+			require.NoError(t, err)
+			systemExited := make(chan struct{})
 			manager := &SandboxManager{
-				infra:              recordingInfra{events: &events},
+				infra: recordingInfra{events: &events},
+				systemCluster: systemClusterWithStart{Cluster: kube, start: func(ctx context.Context) error {
+					defer close(systemExited)
+					return kube.Start(ctx)
+				}},
 				proxy:              proxyServer,
 				peersManager:       recorded,
 				primary:            &primaryState{},
@@ -218,7 +208,7 @@ func TestSandboxManagerRunStartupOrder(t *testing.T) {
 				memberlistBindPort: 9000,
 			}
 
-			err := manager.Run(t.Context())
+			err = manager.Run(t.Context())
 			require.Error(t, err)
 			assert.ErrorContains(t, err, tt.wantErr)
 			assert.Equal(t, tt.wantEvents, events)
@@ -226,6 +216,14 @@ func TestSandboxManagerRunStartupOrder(t *testing.T) {
 			if tt.wantBindAddress != "" {
 				assert.Equal(t, 9000, recorded.bindPort)
 			}
+			require.Eventually(t, func() bool {
+				select {
+				case <-systemExited:
+					return true
+				default:
+					return false
+				}
+			}, time.Second, time.Millisecond, "process cluster must exit with the failed startup")
 		})
 	}
 }
@@ -451,6 +449,15 @@ func TestSandboxManagerBuilder_WithCustomInfra(t *testing.T) {
 	assert.True(t, customBuilderCalled, "custom builder function should be called")
 	assert.NotNil(t, manager)
 	assert.NotNil(t, manager.infra)
+	assert.Empty(t, manager.SystemKubernetes())
+}
+
+func TestSandboxManagerBuilderShortIDRequiresSystemKubernetes(t *testing.T) {
+	opts := config.SandboxManagerOptions{EnableShortSandboxID: true}
+	_, err := NewSandboxManagerBuilder(opts).
+		WithCustomInfra(withTestInfra(t, opts)).
+		Build()
+	require.ErrorContains(t, err, "short sandbox ID requires a system Kubernetes client and API reader")
 }
 
 func TestSandboxManagerBuilder_WithMemberlistPeers(t *testing.T) {

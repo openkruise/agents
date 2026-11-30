@@ -36,7 +36,6 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/configreload"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
@@ -652,26 +651,13 @@ func TestValidateTeamNamespace(t *testing.T) {
 				return c.Get(ctx, key, obj, opts...)
 			},
 		})
-		origCache := controller.cache
-		controller.cache = &namespaceLookupFailingCache{Provider: origCache, client: failing}
-		t.Cleanup(func() { controller.cache = origCache })
+		controller.teamNamespaceReader = failing
 
 		apiErr := controller.validateTeamNamespace(t.Context(), "team-a")
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
 		assert.Contains(t, apiErr.Message, "Failed to validate")
 	})
-}
-
-// namespaceLookupFailingCache overrides the client a Provider hands out so
-// namespace lookups can fail with non-NotFound errors.
-type namespaceLookupFailingCache struct {
-	infracache.Provider
-	client ctrlclient.Client
-}
-
-func (c *namespaceLookupFailingCache) GetClient() ctrlclient.Client {
-	return c.client
 }
 
 func TestCheckApiKey_VolumeOwnership(t *testing.T) {

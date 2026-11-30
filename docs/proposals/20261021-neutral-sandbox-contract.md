@@ -30,3 +30,27 @@ even when it is still running and ready. Such a request cannot extend
 the instance's retention. Traffic forwarding requires a running
 instance with an address. The existing route refresh protocol retains its
 deletion markers.
+
+## System Kubernetes dependencies
+
+Sandbox-manager assembles API-key storage, team namespace validation and short
+ID Lease allocation in `SystemKubernetes`. The Sandbox backend owns access to
+its resources, such as Sandbox CRs and Pods for sandboxcr. With sandboxcr, the
+system dependencies and the backend share one controller-runtime manager,
+whose lifecycle is owned by the Sandbox cache. A custom backend can own its
+own client and cache. When sandbox-manager is configured with Kubernetes, it
+starts a separate system cache for the system namespace and cluster-scoped
+resources. This cache can start without the Sandbox CRDs.
+
+API-key Secret bootstrap uses the system API reader before the cache starts.
+Once the key storage starts, reload confirmation uses the system cache.
+Team validation uses a cached Namespace read for either authentication
+storage mode. The Manager's primary election keeps its own Kubernetes client.
+Worker ID allocation retains its live Lease reads and writes.
+
+The separate cache has 30 seconds to register and initially sync the required
+informers before startup continues. With authentication enabled, it syncs
+Namespaces and, in Secret storage mode, Secrets in the system
+namespace. A startup failure is returned to the caller. An unexpected cache
+exit after the startup check terminates the process, as for the shared
+controller manager.

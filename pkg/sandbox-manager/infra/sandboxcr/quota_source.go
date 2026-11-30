@@ -29,6 +29,9 @@ import (
 )
 
 func (i *Infra) GetQuotaSandboxSource() infra.QuotaSandboxSource {
+	if i.Cache == nil {
+		return nil
+	}
 	return i
 }
 
