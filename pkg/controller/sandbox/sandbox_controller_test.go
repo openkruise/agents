@@ -7743,3 +7743,26 @@ func TestSandboxReconcilerDoesNotRunPrePauseForCompletedPause(t *testing.T) {
 	assert.Zero(t, calls)
 	assert.Nil(t, utils.GetSandboxCondition(&latest.Status, string(agentsv1alpha1.SandboxConditionPrePauseHook)))
 }
+
+// A sandbox that another actor already removed must not turn the shutdown
+// reconcile into an error: the desired state (object gone) is already met.
+func TestDeleteExpiredSandboxIgnoresNotFound(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "already-gone", Namespace: "default"},
+		Spec: agentsv1alpha1.SandboxSpec{
+			ShutdownTime: &metav1.Time{Time: time.Now().Add(-time.Minute)},
+		},
+	}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
+			return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxes"}, obj.GetName())
+		},
+	}).Build()
+	r := &SandboxReconciler{Client: cli, Scheme: scheme}
+
+	require.NoError(t, r.deleteExpiredSandbox(context.Background(), box))
+}
