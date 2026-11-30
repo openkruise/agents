@@ -101,3 +101,25 @@ resolution and certificates.
 
 If you are going to contribute a feature with a new API or need significant effort, please submit a proposal
 in [./docs/proposals/](./docs/proposals) first.
+
+## Community Membership
+
+As you keep contributing to OpenKruise Agents, you can grow your role in the OpenKruise community, from
+Member to Reviewer, Approver, and Maintainer. Each role has its own requirements and responsibilities, such
+as sponsorship from existing reviewers/approvers/maintainers and a history of contributions and reviews.
+See [community-membership.md](https://github.com/openkruise/community/blob/master/community-membership.md)
+for the full definitions and the joining process.
+
+In short:
+
+- **Member**: make multiple contributions to the project, get sponsored by 2 reviewers, and open an issue
+  against the [openkruise/community](https://github.com/openkruise/community) repository.
+- **Reviewer**: be an active member with a history of reviewing PRs, get sponsored by an approver, then open
+  an issue and a PR to add yourself to the `reviewers` list of the [OWNERS](./OWNERS) file.
+- **Approver**: be an experienced reviewer, get sponsored by 2 maintainers, then open an issue and a PR to
+  add yourself to the `approvers` list of the [OWNERS](./OWNERS) file.
+- **Maintainer**: get sponsored by 3 maintainers and open a PR against the
+  [openkruise/community](https://github.com/openkruise/community) repository to update the MAINTAINERS file.
+
+We welcome everyone to participate in code contributions, reviews, issues, and community discussions, and
+to advance along this path.
