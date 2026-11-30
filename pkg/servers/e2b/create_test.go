@@ -2087,3 +2087,240 @@ func TestCleanUpSandboxAfterFailure(t *testing.T) {
 	err = fc.Get(t.Context(), ctrlclient.ObjectKey{Name: "test-sandbox-cleanup", Namespace: "sandbox-system"}, sbx)
 	assert.True(t, apierrors.IsNotFound(err))
 }
+
+func TestParseCreateSandboxRequest_MemoryMB(t *testing.T) {
+	ctrl := &Controller{maxTimeout: 3600}
+	tests := []struct {
+		name       string
+		body       string
+		wantMB     *int
+		wantSubstr string
+	}{
+		{
+			name:   "omitted",
+			body:   `{"templateID":"t1"}`,
+			wantMB: nil,
+		},
+		{
+			name:   "minimum 128 MiB",
+			body:   `{"templateID":"t1","memoryMB":128}`,
+			wantMB: ptr.To(128),
+		},
+		{
+			name:   "valid memoryMB with cpu extensions",
+			body:   `{"templateID":"t1","memoryMB":512,"metadata":{"` + models.ExtensionKeyClaimWithCPURequest + `":"2","` + models.ExtensionKeyClaimWithCPULimit + `":"2"}}`,
+			wantMB: ptr.To(512),
+		},
+		{
+			name:       "zero rejected",
+			body:       `{"templateID":"t1","memoryMB":0}`,
+			wantSubstr: "memoryMB must be between",
+		},
+		{
+			name:       "negative rejected",
+			body:       `{"templateID":"t1","memoryMB":-128}`,
+			wantSubstr: "memoryMB must be between",
+		},
+		{
+			name:       "below minimum rejected",
+			body:       `{"templateID":"t1","memoryMB":64}`,
+			wantSubstr: "memoryMB must be between",
+		},
+		{
+			name:       "conflicts with memory-request extension",
+			body:       `{"templateID":"t1","memoryMB":512,"metadata":{"` + models.ExtensionKeyClaimWithMemoryRequest + `":"256Mi"}}`,
+			wantSubstr: "cannot be combined",
+		},
+		{
+			name:       "conflicts with memory-limit extension",
+			body:       `{"templateID":"t1","memoryMB":512,"metadata":{"` + models.ExtensionKeyClaimWithMemoryLimit + `":"256Mi"}}`,
+			wantSubstr: "cannot be combined",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v2/sandboxes", strings.NewReader(tt.body))
+			got, apiErr := ctrl.parseCreateSandboxRequest(req)
+			if tt.wantSubstr != "" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tt.wantSubstr)
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Equal(t, tt.wantMB, got.MemoryMB)
+		})
+	}
+}
+
+func TestCreateSandbox_MemoryMB(t *testing.T) {
+	tests := []struct {
+		name          string
+		poolCPU       string
+		poolMemory    string
+		memoryMB      *int
+		extraMetadata map[string]string
+		wantCode      int
+		wantMemoryMB  int64
+		wantCPUCount  int64
+		wantErrSubstr string
+	}{
+		{
+			name:         "omitted keeps template memory",
+			poolCPU:      "1",
+			poolMemory:   "256Mi",
+			wantCode:     http.StatusCreated,
+			wantMemoryMB: 256,
+			wantCPUCount: 1,
+		},
+		{
+			name:         "matching template memory succeeds without resize",
+			poolCPU:      "1",
+			poolMemory:   "256Mi",
+			memoryMB:     ptr.To(256),
+			wantCode:     http.StatusCreated,
+			wantMemoryMB: 256,
+			wantCPUCount: 1,
+		},
+		{
+			name:          "upscale on fixed-size template returns 400",
+			poolCPU:       "1",
+			poolMemory:    "256Mi",
+			memoryMB:      ptr.To(512),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "fixed-size",
+		},
+		{
+			name:       "matching template memory coexists with cpu metadata extensions",
+			poolCPU:    "1",
+			poolMemory: "256Mi",
+			memoryMB:   ptr.To(256),
+			extraMetadata: map[string]string{
+				models.ExtensionKeyClaimWithCPURequest: "2",
+				models.ExtensionKeyClaimWithCPULimit:   "2",
+			},
+			wantCode:     http.StatusCreated,
+			wantMemoryMB: 256,
+			wantCPUCount: 2,
+		},
+		{
+			name:          "downscale below template memory returns 400",
+			poolCPU:       "1",
+			poolMemory:    "256Mi",
+			memoryMB:      ptr.To(128),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "fixed-size",
+		},
+		{
+			name:          "non-matching memoryMB above template returns 400",
+			poolCPU:       "1",
+			poolMemory:    "256Mi",
+			memoryMB:      ptr.To(300),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "fixed-size",
+		},
+		{
+			name:          "template without memory resource returns 400",
+			poolCPU:       "1",
+			poolMemory:    "",
+			memoryMB:      ptr.To(256),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "has no memory resource configured",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, client, teardown := Setup(t)
+			defer teardown()
+			user := adminTestUser()
+
+			tmplName := "memory-mb-tmpl"
+			cleanup := CreateSandboxPool(t, controller, tmplName, 1, CreateSandboxPoolOptions{
+				CPURequest: tt.poolCPU,
+				Memory:     tt.poolMemory,
+			})
+			defer cleanup()
+
+			meta := map[string]string{
+				models.ExtensionKeySkipInitRuntime: v1alpha1.True,
+			}
+			for k, v := range tt.extraMetadata {
+				meta[k] = v
+			}
+
+			resp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+				TemplateID: tmplName,
+				MemoryMB:   tt.memoryMB,
+				Metadata:   meta,
+			}, nil, user))
+
+			if tt.wantErrSubstr != "" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tt.wantCode, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tt.wantErrSubstr)
+				assert.Zero(t, resp.Code)
+				return
+			}
+
+			require.Nil(t, apiErr)
+			require.Equal(t, tt.wantCode, resp.Code)
+			require.NotNil(t, resp.Body)
+			assert.Equal(t, tt.wantMemoryMB, resp.Body.MemoryMB)
+			assert.Equal(t, tt.wantCPUCount, resp.Body.CPUCount)
+
+			claimed := GetSandbox(t, resp.Body.SandboxID, client)
+			resources := claimed.Spec.Template.Spec.Containers[0].Resources
+			expectedMem := resource.MustParse(fmt.Sprintf("%dMi", tt.wantMemoryMB))
+			assert.Equal(t, expectedMem, resources.Requests[corev1.ResourceMemory])
+			assert.Equal(t, expectedMem, resources.Limits[corev1.ResourceMemory])
+		})
+	}
+}
+
+func TestCreateSandbox_MemoryMBRejectsOldPoolSize(t *testing.T) {
+	controller, client, teardown := Setup(t)
+	defer teardown()
+	const name = "old-memory-pool"
+	cleanup := CreateSandboxPool(t, controller, name, 1, CreateSandboxPoolOptions{CPURequest: "1", Memory: "256Mi"})
+	defer cleanup()
+
+	template := &v1alpha1.SandboxSet{}
+	require.NoError(t, client.Get(t.Context(), types.NamespacedName{Namespace: Namespace, Name: name}, template))
+	resources := &template.Spec.Template.Spec.Containers[0].Resources
+	resources.Requests[corev1.ResourceMemory] = resource.MustParse("512Mi")
+	resources.Limits[corev1.ResourceMemory] = resource.MustParse("512Mi")
+	require.NoError(t, client.Update(t.Context(), template))
+	require.Eventually(t, func() bool {
+		observed, err := controller.manager.GetTemplate(t.Context(), Namespace, name)
+		return err == nil && observed.MemoryMB == 512
+	}, 5*time.Second, 20*time.Millisecond, "template cache should observe the updated memory size")
+
+	resp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+		TemplateID: name,
+		MemoryMB:   ptr.To(512),
+		Metadata:   map[string]string{models.ExtensionKeySkipInitRuntime: v1alpha1.True},
+	}, nil, adminTestUser()))
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+	assert.Contains(t, apiErr.Message, "pooled sandbox memoryMB (256) does not match requested memoryMB (512)")
+	assert.Zero(t, resp.Code)
+
+	pooled := &v1alpha1.Sandbox{}
+	require.NoError(t, client.Get(t.Context(), types.NamespacedName{Namespace: Namespace, Name: name + "-0"}, pooled))
+	assert.Equal(t, "false", pooled.Labels[v1alpha1.LabelSandboxIsClaimed])
+}
+
+func TestCreateSandboxWithClone_MemoryMBRejected(t *testing.T) {
+	ctrl := &Controller{}
+	request := models.NewSandboxRequest{
+		TemplateID: "test-checkpoint",
+		MemoryMB:   ptr.To(512),
+	}
+	user := &models.CreatedTeamAPIKey{ID: uuid.New(), Name: "test-user"}
+
+	_, apiErr := ctrl.createSandboxWithClone(context.Background(), request, user, "")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+	assert.Contains(t, apiErr.Message, "memoryMB is not supported for clone")
+}
