@@ -50,6 +50,17 @@ spec:
           spec:
             description: spec defines the desired state of SandboxTemplate.
             properties:
+              artifactsAcceleration:
+                description: |-
+                  ArtifactsAcceleration requests best-effort pre-warming of the build
+                  artifacts: a captured template restores without an image pull, so the
+                  accelerated payload is the artifact, not an image.
+                properties:
+                  enable:
+                    description: Enable turns best-effort artifacts acceleration on
+                      for the Build.
+                    type: boolean
+                type: object
               autoPausePolicy:
                 description: |-
                   AutoPausePolicy defines the pause/resume decision rules for sandboxes
@@ -380,14 +391,6 @@ spec:
                 properties:
                   enable:
                     description: Enable turns artifact capture on for the Build.
-                    type: boolean
-                type: object
-              imageAcceleration:
-                description: ImageAcceleration requests best-effort image pre-warming.
-                properties:
-                  enable:
-                    description: Enable turns best-effort image acceleration on for
-                      the Build.
                     type: boolean
                 type: object
               lifecycle:

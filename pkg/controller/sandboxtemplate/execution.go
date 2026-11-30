@@ -103,24 +103,16 @@ func (r *Reconciler) reconcileExecution(ctx context.Context, version *api.Sandbo
 	if condition != nil && condition.Reason == buildReasonProvisioned {
 		return r.reconcileCapture(ctx, version)
 	}
-	if r.hasWorker(version.UID) {
-		return ctrl.Result{RequeueAfter: r.buildRequeueAfter(version)}, nil
-	}
-	if condition != nil {
-		if !time.Now().Before(r.buildDeadline(condition)) {
-			return requeueAfter(retryInterval, r.failRunningBuild(ctx, version, buildReasonTimeout, "The total build execution budget expired."))
-		}
-		// A started build without a live worker means the worker was lost to a
-		// leader change or a process restart; steps are not replayed.
-		return requeueAfter(retryInterval, r.failRunningBuild(ctx, version, buildReasonInterrupted, "The build execution worker was lost; steps will not be replayed."))
+	if condition != nil && !time.Now().Before(r.buildDeadline(condition)) {
+		return ctrl.Result{}, r.failRunningBuild(ctx, version, buildReasonTimeout, "The total build execution budget expired.")
 	}
 	if buildContainer(version.Spec.Template) == nil {
-		return requeueAfter(retryInterval, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInvalidDefinition, "The business runtime container is missing."))
+		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInvalidDefinition, "The business runtime container is missing.")
 	}
-	if !r.startWorker(version) {
-		return requeueAfter(retryInterval, r.setPhase(ctx, version, api.SandboxTemplatePhaseBuilding))
-	}
-	return ctrl.Result{RequeueAfter: r.buildRequeueAfter(version)}, nil
+	// The reconcile worker runs the build synchronously; the queue serializes
+	// reconciles per Version key, and the first Running write refuses a
+	// replayed start, so a restart fails the build as Interrupted.
+	return ctrl.Result{}, r.runExecution(ctx, version)
 }
 
 func (r *Reconciler) buildDeadline(started *metav1.Condition) time.Time {
@@ -129,17 +121,6 @@ func (r *Reconciler) buildDeadline(started *metav1.Condition) time.Time {
 		budget = DefaultBuildTimeout
 	}
 	return started.LastTransitionTime.Add(budget)
-}
-
-func (r *Reconciler) buildRequeueAfter(version *api.SandboxTemplate) time.Duration {
-	if condition := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition); condition != nil {
-		if remaining := time.Until(r.buildDeadline(condition)); remaining <= 0 {
-			return retryInterval
-		} else if remaining < buildWorkerPollInterval {
-			return remaining
-		}
-	}
-	return buildWorkerPollInterval
 }
 
 func (r *Reconciler) failRunningBuild(ctx context.Context, version *api.SandboxTemplate, reason, message string) error {
@@ -628,11 +609,11 @@ func buildCheckpointKey(version *api.SandboxTemplate) client.ObjectKey {
 func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
 	started := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
 	if started == nil {
-		return requeueAfter(retryInterval, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInterrupted, "Build execution progress is missing."))
+		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInterrupted, "Build execution progress is missing.")
 	}
 	deadline := r.buildDeadline(started)
 	if !time.Now().Before(deadline) {
-		return requeueAfter(retryInterval, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonTimeout, "The total build and capture budget expired."))
+		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonTimeout, "The total build and capture budget expired.")
 	}
 	captureCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -645,18 +626,18 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	}
 	definition := buildContainer(version.Spec.Template)
 	if definition == nil {
-		return requeueAfter(retryInterval, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureConflict, "The business runtime definition is missing."))
+		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureConflict, "The business runtime definition is missing.")
 	}
 	session := &executionSession{namespace: version.Namespace, versionName: version.Name, versionUID: version.UID, sandboxUID: identity.SandboxUID, podUID: identity.PodUID, containerID: identity.ContainerID}
 	box, err := r.readExecutionSandbox(captureCtx, session)
 	if err != nil {
 		if errors.Is(err, errExecutionInterrupted) || apierrors.IsNotFound(err) {
-			return requeueAfter(retryInterval, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInterrupted, "The provisioned Sandbox was lost before capture."))
+			return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInterrupted, "The provisioned Sandbox was lost before capture.")
 		}
 		return ctrl.Result{}, err
 	}
 	if buildContainer(box.Spec.Template) == nil {
-		return requeueAfter(retryInterval, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureConflict, "The provisioned business runtime is missing."))
+		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureConflict, "The provisioned business runtime is missing.")
 	}
 	revisionData, err := json.Marshal(*box.Spec.Template)
 	if err != nil {
@@ -665,15 +646,17 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	box, ready, err := r.executionSnapshot(captureCtx, session, definition.Image, utils.HashData(revisionData))
 	if err != nil {
 		if errors.Is(err, errExecutionInterrupted) {
-			return requeueAfter(retryInterval, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInterrupted, "The execution Pod or container was replaced before capture."))
+			return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInterrupted, "The execution Pod or container was replaced before capture.")
 		}
 		return ctrl.Result{}, err
 	}
 	if !ready {
-		return ctrl.Result{RequeueAfter: retryInterval}, nil
+		// Sandbox and Checkpoint status changes requeue the reconcile; the
+		// budget deadline is the only scheduled wake.
+		return ctrl.Result{RequeueAfter: time.Until(deadline)}, nil
 	}
 	if version.Spec.Checkpoint == nil || !version.Spec.Checkpoint.Enable {
-		return requeueAfter(retryInterval, r.executionStatus(ctx, version, api.SandboxTemplatePhaseReady, metav1.ConditionTrue, buildReasonProvisioned, "All declared build work completed."))
+		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseReady, metav1.ConditionTrue, buildReasonProvisioned, "All declared build work completed.")
 	}
 	key := buildCheckpointKey(version)
 	expected := &api.Checkpoint{
@@ -696,17 +679,19 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 		}
 	}
 	if !ownedByVersion(checkpoint, version) || checkpoint.DeletionTimestamp != nil || !equality.Semantic.DeepEqual(checkpoint.Spec, expected.Spec) || checkpoint.Annotations[api.AnnotationInitRuntimeRequest] != expected.Annotations[api.AnnotationInitRuntimeRequest] {
-		return requeueAfter(retryInterval, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureConflict, "The capture resource identity or scope changed."))
+		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureConflict, "The capture resource identity or scope changed.")
 	}
 	if checkpoint.Status.ObservedGeneration != checkpoint.Generation {
-		return ctrl.Result{RequeueAfter: retryInterval}, nil
+		// Checkpoint status changes requeue the reconcile; the budget
+		// deadline is the only scheduled wake.
+		return ctrl.Result{RequeueAfter: time.Until(deadline)}, nil
 	}
 	switch checkpoint.Status.Phase {
 	case api.CheckpointFailed:
-		return requeueAfter(retryInterval, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureFailed, "The backend could not capture build artifacts."))
+		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureFailed, "The backend could not capture build artifacts.")
 	case api.CheckpointSucceeded:
 		if checkpoint.Status.CheckpointId == "" {
-			return requeueAfter(retryInterval, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureFailed, "The completed checkpoint has no backend identity."))
+			return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureFailed, "The completed checkpoint has no backend identity.")
 		}
 		before := version.DeepCopy()
 		version.Status.Artifacts = []api.SandboxTemplateArtifact{{Type: api.SandboxTemplateArtifactCheckpoint, Name: checkpoint.Name, Value: checkpoint.Status.CheckpointId}}
@@ -716,8 +701,8 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 		if err := r.Status().Patch(captureCtx, version, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: retryInterval}, nil
+		return ctrl.Result{}, nil
 	default:
-		return ctrl.Result{RequeueAfter: retryInterval}, nil
+		return ctrl.Result{RequeueAfter: time.Until(deadline)}, nil
 	}
 }

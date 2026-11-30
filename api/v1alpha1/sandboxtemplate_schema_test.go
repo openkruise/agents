@@ -99,7 +99,7 @@ func TestSandboxTemplateCRDSchema(t *testing.T) {
 			t.Errorf("spec.buildOptions.%s is missing", name)
 		}
 	}
-	for _, name := range []string{"checkpoint", "imageAcceleration"} {
+	for _, name := range []string{"checkpoint", "artifactsAcceleration"} {
 		if _, ok := spec.Properties[name]; !ok {
 			t.Errorf("spec.%s is missing", name)
 		}

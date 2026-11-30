@@ -196,7 +196,7 @@ Community E2B SDK
        |
        v
  Independent SandboxTemplate controller
-   UID-bound worker -> image convergence -> serial provisioning
+   one reconcile per Version -> image convergence -> serial provisioning
        |
        v
  Version-owned Checkpoint (accepted workload remains in Version)
@@ -211,7 +211,7 @@ Community E2B SDK
 | Manager | Backend-neutral reservation, submission, catalog, and delivery orchestration; existing quota and delivery policy. |
 | Infra | Kubernetes-backed Sandbox and Template capabilities: informer reads, conditional writes, runtime initialization, and existing claim/clone operations. |
 | sandbox-gateway | Verifies the Build upload capability and streams PUT archives to the unmodified runtime's POST multipart endpoint. |
-| SandboxTemplate controller | The independent build lifecycle: execution workers, capture, status, and cleanup. It must not import Manager or API packages. |
+| SandboxTemplate controller | The independent build lifecycle: execution, capture, status, and cleanup. It must not import Manager or API packages. |
 | Sandbox controller | Pod creation, runtime injection, in-place updates, and normal Sandbox lifecycle. |
 | Checkpoint provider | Captures and restores the declared business-container contents through the Checkpoint resource contract. |
 
@@ -285,19 +285,19 @@ type SandboxTemplateSpec struct {
 }
 
 type SandboxTemplateBuildOptions struct {
-    FromTemplate      string
-    Steps             []TemplateBuildStep
-    StartCommand      *TemplateBuildCommand
-    ReadyCommand      *TemplateBuildCommand
-    Checkpoint        *CheckpointStrategy
-    ImageAcceleration *ImageAccelerationStrategy
+    FromTemplate         string
+    Steps                []TemplateBuildStep
+    StartCommand         *TemplateBuildCommand
+    ReadyCommand         *TemplateBuildCommand
+    Checkpoint           *CheckpointStrategy
+    ArtifactsAcceleration *ArtifactsAccelerationStrategy
 }
 
 type CheckpointStrategy struct {
     Enable bool
 }
 
-type ImageAccelerationStrategy struct {
+type ArtifactsAccelerationStrategy struct {
     Enable bool
 }
 
@@ -348,7 +348,7 @@ type SandboxTemplateArtifact struct {
    and `"0000"` becomes 0.
 4. Deferred fields remain in the model but authorize nothing. Build
    admission rejects `fromTemplate`, start, and ready requests.
-5. `Checkpoint` and `ImageAcceleration` use strategy structs with an
+5. `Checkpoint` and `ArtifactsAcceleration` use strategy structs with an
    `enable` field. Future options (for example capture scope or provider
    hints) extend the structs without another type change.
 6. `Backend` defaults to `k8s` and is immutable. `LabelTemplateName` must
@@ -457,7 +457,7 @@ of this state lives on the Version itself; nothing is kept elsewhere.
 | Building | Accepted work is executing, or capture is pending. |
 | Ready | Every declared operation completed, and the required artifact and the accepted Version definition were verified. |
 | Failed | Terminal. A confirmed nonzero exit, a timeout, identity loss, an unknown in-flight execution result, or supersession by a newer same-name reservation. Commands are never replayed. The Version remains an immutable failure record after owned-resource cleanup, including when it has no submitted image. |
-| Cleanup marked | Not a new phase. The Kubernetes deletion timestamp marks the Version: owned resources are released by ownerReference garbage collection while the controller stops the local worker. Blocking of uploads, submissions, queries, and consumption for that Version is protocol-layer behavior; the label never gates the group. |
+| Cleanup marked | Not a new phase. The Kubernetes deletion timestamp marks the Version: owned resources are released by ownerReference garbage collection while any in-flight execution stops at its next step boundary. Blocking of uploads, submissions, queries, and consumption for that Version is protocol-layer behavior; the label never gates the group. |
 
 1. A failed reservation returns an error; no successful Build response is
    returned. Every reservation creates a fresh B. Requests are not
@@ -724,32 +724,34 @@ when a replica dies, and what is allowed to be retried.
 ### Worker and Interruption Contract
 
 1. **Who runs the work.** Version reconciliation runs on every controller
-   replica. Build execution is a leader-election Runnable: workers start
-   only on the elected leader, one per Version UID, bound to its process
-   lifecycle. Multi-replica deployments must keep the Manager's
-   `--leader-elect` enabled, or concurrent workers would fail each
-   other's builds; the controller logs a startup warning when the flag
-   is disabled and still starts its workers. Reconcile never waits for a
-   RUN command to finish.
-2. **Authorization before side effects.** The worker must win the
+   replica; build execution runs inside the reconcile, on the
+   controller's reconcile workers. The work queue serializes reconciles
+   per Version key, so one build executes at a time per Version, and
+   `--sandboxtemplate-workers` (default 10) bounds how many builds
+   progress at once. Multi-replica deployments must keep the Manager's
+   `--leader-elect` enabled, or concurrent replicas would fail each
+   other's builds; the binary logs a startup warning when the flag is
+   disabled.
+2. **Authorization before side effects.** The reconcile must win the
    UID/resource-version compare-and-swap that first writes
    `BuildReady=False` with reason `Running` — before any remote workload
    side effect. The first-write guard also refuses a replayed start from
    a stale cache view or after a restart. Execution authorization is
    never reset for command replay.
-3. **Interruption.** A process restart or a leadership change cancels
-   local work without writing a terminal result. The next reconcile sees
-   a started build with no live worker, marks it Failed with reason
-   `Interrupted`, and never replays RUN commands. A known Provisioned
-   result proceeds to capture against its recorded identities.
-4. **Scheduling.** Reconcile requeues a build with a live worker at a
-   fixed poll interval bounded by the total build deadline; Version and
-   owned-resource changes wake reconciliation earlier.
+3. **Interruption.** A process restart or a leadership change cancels the
+   reconcile context without writing a terminal result. The next
+   reconcile refuses the replayed start and marks the build Failed with
+   reason `Interrupted`; RUN commands are never replayed. A known
+   Provisioned result proceeds to capture against its recorded identities.
+4. **Scheduling.** Sandbox and Checkpoint status changes requeue the
+   reconcile; the build budget deadline is the only scheduled wake. A
+   reconcile holds its worker for the build it runs.
 5. **Cancellation.** Target Version deletion, expiry, or replacement,
-   and process shutdown cancel local work.
-   Per-Version deletion gates stop subsequent remote commands. Normal
-   Sandbox/Pod deletion terminates in-flight guest execution. Deleting or
-   expiring one Version never cancels sibling workers or cleans their
+   and process shutdown cancel the in-flight execution. The next step
+   boundary re-reads the Version and refuses a deleting or replaced one,
+   so deletion gates stop subsequent remote commands. Normal Sandbox/Pod
+   deletion terminates in-flight guest execution. Deleting or expiring
+   one Version never cancels sibling executions or cleans their
    resources.
 6. **The budget.** The total execution-and-capture budget uses
    `--template-build-timeout`, default 30 minutes. It covers image
@@ -863,7 +865,7 @@ serving dishes from it.
 ### Checkpoint Publication
 
 1. Capture creates a deterministic Version-owned Checkpoint named
-   `{B}-checkpoint`, with Sandbox and Pod B, business container `runtime`,
+   `{B}-checkpoint`, with Sandbox and Pod B, business container `business`,
    `keepRunning: true`, and the declared persistent contents. Its
    controller OwnerReference targets the Version UID with
    `BlockOwnerDeletion: true`. The Checkpoint does not inherit
@@ -927,8 +929,8 @@ status:
 
 ## Cleanup
 
-Cleanup removes one Version's kitchen — its worker, its Build Sandbox,
-its Checkpoint — without touching sibling Versions. Deletion of a whole
+Cleanup removes one Version's kitchen — its Build Sandbox, its
+Checkpoint — without touching sibling Versions. Deletion of a whole
 name is a batch of per-Version cleanups over a snapshot of the group.
 
 1. For each Version selected for deletion, the Kubernetes deletion
@@ -948,9 +950,9 @@ name is a batch of per-Version cleanups over a snapshot of the group.
    recovery templates, and Sandboxes still using the artifact. If
    references remain, the request rolls back its own markers and returns
    409 without deleting any selected Version.
-4. Cleanup cancels the target Version's local worker and waits for it to
-   stop, using per-Version deletion gates for remote execution. It
-   requests deletion of the owned Build Sandbox, Checkpoint, and any
+4. Cleanup relies on the step-boundary deletion gates to stop a remote
+   execution already in flight. It requests deletion of the owned Build
+   Sandbox, Checkpoint, and any
    existing owned recovery records. OwnerReferences and each target's
    UID/resource-version preconditions govern deletion; historical
    Sandbox UID values in the execution-identity annotation never block
@@ -1007,7 +1009,7 @@ unchanged.
 | Component | Configuration or prerequisite |
 | --- | --- |
 | sandbox-manager | `--template-build-placeholder-image` accepts a platform image reference, as a tag or a digest. Reservation stores the configured reference without tag resolution. Manager RBAC grants `sandboxtemplates/finalizers` update so Build Sandboxes can carry a blocking Version owner reference. |
-| agent-sandbox-controller | Build Version reconciliation runs on every replica; execution workers start only on the elected leader, so multi-replica deployments must keep the Manager's `--leader-elect` enabled. |
+| agent-sandbox-controller | Build Versions reconcile on every replica and run builds inline on the controller's reconcile workers (`--sandboxtemplate-workers`, default 10); multi-replica deployments must keep the Manager's `--leader-elect` enabled. |
 | agent-sandbox-controller | `--template-build-timeout`, default 30m. Draft expiry starts at Version creation; execution and capture share a separate budget starting at the first `BuildReady=False`, reason `Running` transition. |
 | Runtime clients | Configure client TLS material when the deployed runtime advertises TLS. |
 | sandbox-gateway | Load the Build-upload filter and keep its signed-route verification and streaming transformation. |
@@ -1036,8 +1038,8 @@ APIReader List and no new unapproved APIReader Get path is added.
    compatible build flow. A protocol-only controller must never mark
    unexecuted provisioning Ready.
 4. After a restart or a leader change, an in-flight build with an
-   unknown execution result fails rather than replaying: the reconcile
-   loop sees a started build with no live worker. A known
+   unknown execution result fails rather than replaying: the replayed
+   start is refused by the first Running write. A known
    provisioned result may continue idempotent Checkpoint-resource
    reconciliation against its recorded identities.
 5. Rollback never reinterprets a public B as a UID and never reuses a
@@ -1094,13 +1096,13 @@ images are approved before the actual-environment run.
 
 ### Worker lifecycle
 
-- Nonblocking reconcile on every replica; execution Runnable behind
-  leader election.
+- Reconcile on every replica; builds run inline on the reconcile
+  workers, one reconcile per Version key, bounded by
+  `--sandboxtemplate-workers`.
 - CAS of the first Running condition before remote side effects.
-- One worker per Version UID; serial RUN.
+- One build per Version key at a time; serial RUN.
 - Shutdown and target-Version deletion cancellation without sibling
-  cancellation.
-- Capture of a known Provisioned result while the worker exits.
+  cancellation; deletion gates the next step boundary.
 - Unknown-result failure and no replay.
 
 ### Image convergence

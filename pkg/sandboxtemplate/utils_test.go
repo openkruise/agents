@@ -31,7 +31,7 @@ func TestTemplateDefinitionState(t *testing.T) {
 	ready := &api.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{Generation: 2},
 		Spec: api.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "runtime", Image: "test/image"}},
+			Containers: []corev1.Container{{Name: "business", Image: "test/image"}},
 		}}},
 		Status: api.SandboxTemplateStatus{Phase: api.SandboxTemplatePhaseReady, ObservedGeneration: 2},
 	}

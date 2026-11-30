@@ -372,6 +372,9 @@ func main() {
 	}
 
 	shutdownTimeout := 30 * time.Second
+	if !enableLeaderElection {
+		klog.Warning("sandbox-template builds run on the controller's reconcile workers; without leader election every replica starts its own controller and concurrent replicas may fail each other's builds")
+	}
 	mgr, err := ctrl.NewManager(config, ctrl.Options{
 		GracefulShutdownTimeout: &shutdownTimeout,
 		Scheme:                  scheme,
@@ -423,7 +426,7 @@ func main() {
 
 	ctx, cancelRun := context.WithCancel(ctrl.SetupSignalHandler())
 	defer cancelRun()
-	deps := controller.Deps{MetricsCleanup: metricsGC, RuntimeTLSBundle: runtimeTLSBundle, TemplateBuildTimeout: templateBuildTimeout, TemplateBuildLeaderElectionDisabled: !enableLeaderElection}
+	deps := controller.Deps{MetricsCleanup: metricsGC, RuntimeTLSBundle: runtimeTLSBundle, TemplateBuildTimeout: templateBuildTimeout}
 	var peerManager *peers.MemberlistPeers
 	var peerOutbound *refresh.PeerOutbound
 	if utilfeature.DefaultFeatureGate.Enabled(features.SandboxRouteSyncGate) && peerSelector != "" {

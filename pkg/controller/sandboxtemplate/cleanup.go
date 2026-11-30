@@ -31,13 +31,10 @@ import (
 )
 
 // reconcileBuildCleanup releases the temporary resources a finished build
-// leaves behind: the worker, the build Sandbox, and — for failed builds —
-// the captured Checkpoints. The SandboxTemplate itself is retained as the
-// build record; deleting it relies on ownerReference garbage collection.
+// leaves behind: the build Sandbox and — for failed builds — the captured
+// Checkpoints. The SandboxTemplate itself is retained as the build record;
+// deleting it relies on ownerReference garbage collection.
 func (r *Reconciler) reconcileBuildCleanup(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
-	if r.stopVersionWorker(client.ObjectKeyFromObject(version)) {
-		return ctrl.Result{RequeueAfter: retryInterval}, nil
-	}
 	box := &api.Sandbox{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(version), box); err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -49,7 +46,8 @@ func (r *Reconciler) reconcileBuildCleanup(ctx context.Context, version *api.San
 			return ctrl.Result{}, err
 		}
 		if pending {
-			return ctrl.Result{RequeueAfter: retryInterval}, nil
+			// Deletion events requeue the reconcile.
+			return ctrl.Result{}, nil
 		}
 	} else {
 		// A foreign Sandbox occupying the build name must not wedge the
@@ -68,7 +66,7 @@ func (r *Reconciler) reconcileBuildCleanup(ctx context.Context, version *api.San
 				return ctrl.Result{}, err
 			}
 			if pending {
-				return ctrl.Result{RequeueAfter: retryInterval}, nil
+				return ctrl.Result{}, nil
 			}
 		}
 	}

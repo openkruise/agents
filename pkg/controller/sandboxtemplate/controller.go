@@ -18,16 +18,14 @@ package sandboxtemplate
 
 import (
 	"context"
-	"sync"
+	"flag"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -52,23 +50,22 @@ const (
 	buildReasonCaptureFailed     = "CaptureFailed"
 )
 
+func init() {
+	flag.IntVar(&concurrentReconciles, "sandboxtemplate-workers", concurrentReconciles, "Max concurrent reconcile workers for the SandboxTemplate build controller.")
+}
+
+// concurrentReconciles bounds the builds that progress at once: one reconcile
+// per Version key runs a build synchronously, so this is the build fan-out.
+var concurrentReconciles = 10
+
 type Options struct {
 	Timeout          time.Duration
 	RuntimeTLSBundle *runtimeclient.TLSBundle
-	// LeaderElectionDisabled mirrors the Manager's --leader-elect flag.
-	// Build workers still start, but a disabled election means every
-	// replica races builds and the registration logs that warning.
-	LeaderElectionDisabled bool
 }
 
 type Reconciler struct {
 	client.Client
 	Options Options
-
-	workerMu  sync.Mutex
-	workerWG  sync.WaitGroup
-	workerCtx context.Context
-	workers   map[types.UID]*buildWorker
 }
 
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxtemplates,verbs=get;list;watch;patch;delete
@@ -83,37 +80,28 @@ func Add(m manager.Manager, options Options) error {
 	if !discovery.DiscoverGVK(api.SandboxTemplateControllerKind) {
 		return nil
 	}
-	if options.LeaderElectionDisabled {
-		klog.Warning("sandbox-template build workers run on every replica while leader election is disabled; concurrent replicas may fail each other's builds")
-	}
 	if options.Timeout <= 0 {
 		options.Timeout = DefaultBuildTimeout
 	}
 	r := &Reconciler{Client: m.GetClient(), Options: options}
-	if err := m.Add(r); err != nil {
-		return err
-	}
 	return ctrl.NewControllerManagedBy(m).Named("sandbox-template-version").For(&api.SandboxTemplate{}).
 		Owns(&api.Sandbox{}).Owns(&api.Checkpoint{}).
+		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentReconciles}).
 		Complete(reconcile.Func(r.ReconcileVersion))
 }
 
 func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	v := &api.SandboxTemplate{}
 	if err := r.Get(ctx, req.NamespacedName, v); err != nil {
-		if apierrors.IsNotFound(err) {
-			r.stopVersionWorker(req.NamespacedName)
-		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !template.IsBuildVersion(v) {
-		r.stopVersionWorker(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 	// Owned build resources are released by ownerReference garbage collection
-	// once the Version goes away; only the in-process worker needs a stop.
+	// once the Version goes away; a mid-build deletion is noticed at the next
+	// step boundary, where the execution re-read refuses a deleting Version.
 	if v.DeletionTimestamp != nil {
-		r.stopVersionWorker(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 	// A terminal result at the observed generation is immutable; checking
@@ -127,22 +115,14 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 		if remaining > 0 {
 			return requeueAfter(remaining, r.setPhase(ctx, v, api.SandboxTemplatePhasePending))
 		}
-		if r.stopVersionWorker(req.NamespacedName) {
-			return ctrl.Result{RequeueAfter: retryInterval}, nil
-		}
-		pending, err := r.requestDeletion(ctx, v, metav1.DeletePropagationForeground)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if pending {
-			return ctrl.Result{RequeueAfter: retryInterval}, nil
-		}
-		return ctrl.Result{}, nil
+		// Deletion events requeue the reconcile while the request is pending.
+		_, err := r.requestDeletion(ctx, v, metav1.DeletePropagationForeground)
+		return ctrl.Result{}, err
 	}
 	if (v.Spec.BuildOptions != nil && len(v.Spec.BuildOptions.Steps) > 0) || (v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable) {
 		return r.reconcileExecution(ctx, v)
 	}
-	return requeueAfter(retryInterval, r.setPhase(ctx, v, api.SandboxTemplatePhaseReady))
+	return ctrl.Result{}, r.setPhase(ctx, v, api.SandboxTemplatePhaseReady)
 }
 
 func (r *Reconciler) setPhase(ctx context.Context, v *api.SandboxTemplate, phase api.SandboxTemplateBuildPhase) error {

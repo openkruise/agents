@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -45,7 +46,7 @@ func modelFixtures() *api.SandboxTemplate {
 	version := &api.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{Name: "st-abcdefghijklmnopqrst", Namespace: "default", UID: "version-uid", Generation: 1, CreationTimestamp: metav1.Now(), Labels: map[string]string{api.LabelTemplateName: "python-agent"}},
 		Spec: api.SandboxTemplateSpec{Backend: api.SandboxTemplateBackendKubernetes, Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "runtime", Resources: corev1.ResourceRequirements{Requests: resources.DeepCopy(), Limits: resources.DeepCopy()}}},
+			Containers: []corev1.Container{{Name: "business", Resources: corev1.ResourceRequirements{Requests: resources.DeepCopy(), Limits: resources.DeepCopy()}}},
 		}}, Runtimes: []api.RuntimeConfig{{Name: "agent-runtime"}}},
 	}
 	return version
@@ -89,12 +90,13 @@ func TestParseExecutionIdentity(t *testing.T) {
 
 func TestVersionPhases(t *testing.T) {
 	for _, tt := range []struct {
-		name    string
-		mutate  func(*api.SandboxTemplate)
-		phase   api.SandboxTemplateBuildPhase
-		age     time.Duration
-		timeout time.Duration
-		expired bool
+		name      string
+		mutate    func(*api.SandboxTemplate)
+		phase     api.SandboxTemplateBuildPhase
+		age       time.Duration
+		timeout   time.Duration
+		expired   bool
+		condition string
 	}{
 		{name: "Draft waits", phase: api.SandboxTemplatePhasePending},
 		{name: "Draft default timeout waits", age: 20 * time.Minute, phase: api.SandboxTemplatePhasePending},
@@ -112,17 +114,17 @@ func TestVersionPhases(t *testing.T) {
 		{name: "static definition Ready", phase: api.SandboxTemplatePhaseReady, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers[0].Image = "test/image"
 		}},
-		{name: "commands never fake Ready", phase: api.SandboxTemplatePhaseBuilding, mutate: func(v *api.SandboxTemplate) {
+		{name: "commands never fake Ready", phase: api.SandboxTemplatePhaseFailed, condition: buildReasonTimeout, timeout: 200 * time.Millisecond, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers[0].Image = "test/image"
 			v.Spec.BuildOptions = &api.SandboxTemplateBuildOptions{Steps: []api.TemplateBuildStep{{Command: &api.TemplateBuildCommand{Command: "echo build"}}}}
 			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
 		}},
-		{name: "capture without steps waits", phase: api.SandboxTemplatePhaseBuilding, mutate: func(v *api.SandboxTemplate) {
+		{name: "capture without steps enters execution", phase: api.SandboxTemplatePhaseFailed, condition: buildReasonTimeout, timeout: 200 * time.Millisecond, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers[0].Image = "test/image"
 			v.Spec.BuildOptions = &api.SandboxTemplateBuildOptions{}
 			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
 		}},
-		{name: "capture without buildOptions waits", phase: api.SandboxTemplatePhaseBuilding, mutate: func(v *api.SandboxTemplate) {
+		{name: "capture without buildOptions enters execution", phase: api.SandboxTemplatePhaseFailed, condition: buildReasonTimeout, timeout: 200 * time.Millisecond, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers[0].Image = "test/image"
 			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
 		}},
@@ -151,7 +153,13 @@ func TestVersionPhases(t *testing.T) {
 			}
 			require.NoError(t, getErr)
 			require.Equal(t, tt.phase, current.Status.Phase)
-			require.Empty(t, current.Status.Conditions)
+			if tt.condition == "" {
+				require.Empty(t, current.Status.Conditions)
+			} else {
+				condition := meta.FindStatusCondition(current.Status.Conditions, buildReadyCondition)
+				require.NotNil(t, condition)
+				require.Equal(t, tt.condition, condition.Reason)
+			}
 			if tt.phase == api.SandboxTemplatePhasePending {
 				require.Greater(t, result.RequeueAfter, time.Duration(0))
 				require.LessOrEqual(t, result.RequeueAfter, r.Options.Timeout)
@@ -275,12 +283,8 @@ func TestDeletingVersionIgnoresRestoredSandboxReferences(t *testing.T) {
 	consumer := &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "consumer", Namespace: version.Namespace, UID: "consumer-uid", Annotations: map[string]string{api.AnnotationRestoreFrom: "backend-artifact"}}}
 	r := modelReconciler(t, version, consumer)
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	r.workers = map[types.UID]*buildWorker{version.UID: {key: req.NamespacedName, cancel: cancel}}
 	_, err := r.ReconcileVersion(t.Context(), req)
 	require.NoError(t, err)
-	require.ErrorIs(t, ctx.Err(), context.Canceled)
 	// A delivered sandbox is a snapshot, not a live reference: deleting the
 	// Version never blocks on or touches it; owned resources are released by
 	// ownerReference garbage collection.
@@ -307,18 +311,6 @@ func TestRequestDeletionBoundaries(t *testing.T) {
 }
 
 func TestBuildCleanupBoundaries(t *testing.T) {
-	t.Run("running worker defers cleanup", func(t *testing.T) {
-		r, version, _, _ := executionFixture(t)
-		version.Status = api.SandboxTemplateStatus{Phase: api.SandboxTemplatePhaseReady, ObservedGeneration: version.Generation}
-		require.NoError(t, r.Status().Update(t.Context(), version))
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		r.workers = map[types.UID]*buildWorker{version.UID: {key: client.ObjectKeyFromObject(version), cancel: cancel}}
-		result, err := r.reconcileBuildCleanup(t.Context(), version)
-		require.NoError(t, err)
-		require.Equal(t, retryInterval, result.RequeueAfter)
-		require.ErrorIs(t, ctx.Err(), context.Canceled)
-	})
 	t.Run("Sandbox read failure", func(t *testing.T) {
 		r, version, _, _ := executionFixture(t)
 		version.Status = api.SandboxTemplateStatus{Phase: api.SandboxTemplatePhaseReady, ObservedGeneration: version.Generation}
@@ -354,22 +346,6 @@ func TestBuildCleanupBoundaries(t *testing.T) {
 		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(foreign), current))
 		require.Nil(t, current.DeletionTimestamp)
 	})
-}
-
-func TestDraftExpiryStopsWorkerBeforeDeletion(t *testing.T) {
-	version := modelFixtures()
-	version.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
-	r := modelReconciler(t, version)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	r.workers = map[types.UID]*buildWorker{version.UID: {key: client.ObjectKeyFromObject(version), cancel: cancel}}
-	result, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)})
-	require.NoError(t, err)
-	require.Equal(t, retryInterval, result.RequeueAfter)
-	require.ErrorIs(t, ctx.Err(), context.Canceled)
-	current := &api.SandboxTemplate{}
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
-	require.Nil(t, current.DeletionTimestamp)
 }
 
 func TestSetPhaseIsIdempotent(t *testing.T) {

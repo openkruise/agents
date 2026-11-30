@@ -46,10 +46,6 @@ type Deps struct {
 	// SyncRouteWithPeers is an optional route publishing callback; nil disables active sync.
 	SyncRouteWithPeers   func(context.Context, sandboxroute.Route) error
 	TemplateBuildTimeout time.Duration
-	// TemplateBuildLeaderElectionDisabled mirrors the Manager's
-	// --leader-elect flag so the build controller can warn when workers
-	// will race across replicas.
-	TemplateBuildLeaderElectionDisabled bool
 }
 
 func SetupWithManager(m manager.Manager, deps Deps) error {
@@ -78,7 +74,7 @@ func SetupWithManager(m manager.Manager, deps Deps) error {
 	if err := sessionservice.Add(m); err != nil {
 		return err
 	}
-	if err := sandboxtemplate.Add(m, sandboxtemplate.Options{Timeout: deps.TemplateBuildTimeout, RuntimeTLSBundle: deps.RuntimeTLSBundle, LeaderElectionDisabled: deps.TemplateBuildLeaderElectionDisabled}); err != nil {
+	if err := sandboxtemplate.Add(m, sandboxtemplate.Options{Timeout: deps.TemplateBuildTimeout, RuntimeTLSBundle: deps.RuntimeTLSBundle}); err != nil {
 		return err
 	}
 	return nil

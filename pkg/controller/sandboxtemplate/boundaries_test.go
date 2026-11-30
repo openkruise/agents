@@ -28,7 +28,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -227,20 +226,7 @@ func TestBuildCleanupRetainsPublishedArtifacts(t *testing.T) {
 				siblingBox.OwnerReferences[0].Name, siblingBox.OwnerReferences[0].UID = sibling.Name, sibling.UID
 				require.NoError(t, r.Create(t.Context(), sibling))
 				require.NoError(t, r.Create(t.Context(), siblingBox))
-				workerCtx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				siblingCtx, siblingCancel := context.WithCancel(t.Context())
-				defer siblingCancel()
-				r.workers = map[types.UID]*buildWorker{
-					version.UID: {key: client.ObjectKeyFromObject(version), cancel: cancel},
-					sibling.UID: {key: client.ObjectKeyFromObject(sibling), cancel: siblingCancel},
-				}
-				_, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)})
-				require.NoError(t, err)
-				require.ErrorIs(t, workerCtx.Err(), context.Canceled)
-				require.NoError(t, siblingCtx.Err())
-				delete(r.workers, version.UID) // the stopped worker has drained
-				for i := 0; i < 4; i++ {
+				for i := 0; i < 3; i++ {
 					_, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)})
 					require.NoError(t, err)
 				}
@@ -294,26 +280,15 @@ func TestBuildCleanupRetainsPublishedArtifacts(t *testing.T) {
 	}
 }
 
-func TestMissingVersionRequestStopsOnlyTargetWorker(t *testing.T) {
+func TestMissingVersionRequestIsIgnored(t *testing.T) {
 	version := modelFixtures()
 	r := modelReconciler(t, version)
-	require.True(t, r.NeedLeaderElection())
 	current := &api.SandboxTemplate{}
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 	require.NoError(t, r.Delete(t.Context(), current))
-	targetCtx, cancelTarget := context.WithCancel(t.Context())
-	defer cancelTarget()
-	siblingCtx, cancelSibling := context.WithCancel(t.Context())
-	defer cancelSibling()
-	r.workers = map[types.UID]*buildWorker{
-		version.UID:   {key: client.ObjectKeyFromObject(version), cancel: cancelTarget},
-		"sibling-uid": {key: client.ObjectKey{Namespace: version.Namespace, Name: "sibling"}, cancel: cancelSibling},
-	}
 	result, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)})
 	require.NoError(t, err)
 	require.Equal(t, ctrl.Result{}, result)
-	require.ErrorIs(t, targetCtx.Err(), context.Canceled)
-	require.NoError(t, siblingCtx.Err())
 }
 
 func TestExecutionIdentityBinding(t *testing.T) {

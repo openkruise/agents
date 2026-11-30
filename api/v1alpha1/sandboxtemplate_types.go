@@ -64,9 +64,11 @@ type SandboxTemplateSpec struct {
 	// +optional
 	Checkpoint *CheckpointStrategy `json:"checkpoint,omitempty"`
 
-	// ImageAcceleration requests best-effort image pre-warming.
+	// ArtifactsAcceleration requests best-effort pre-warming of the build
+	// artifacts: a captured template restores without an image pull, so the
+	// accelerated payload is the artifact, not an image.
 	// +optional
-	ImageAcceleration *ImageAccelerationStrategy `json:"imageAcceleration,omitempty"`
+	ArtifactsAcceleration *ArtifactsAccelerationStrategy `json:"artifactsAcceleration,omitempty"`
 
 	// Runtimes - Runtime configuration for sandbox object
 	// +optional
@@ -140,11 +142,11 @@ type CheckpointStrategy struct {
 	Enable bool `json:"enable,omitempty"`
 }
 
-// ImageAccelerationStrategy configures best-effort image acceleration.
-// Future options such as provider hints extend it without another type
-// change.
-type ImageAccelerationStrategy struct {
-	// Enable turns best-effort image acceleration on for the Build.
+// ArtifactsAccelerationStrategy configures best-effort acceleration of the
+// build artifacts. Future options such as provider hints extend it without
+// another type change.
+type ArtifactsAccelerationStrategy struct {
+	// Enable turns best-effort artifacts acceleration on for the Build.
 	// +optional
 	Enable bool `json:"enable,omitempty"`
 }
