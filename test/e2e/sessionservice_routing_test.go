@@ -200,6 +200,23 @@ exec nginx -g 'daemon off;'
 		Fail("response did not identify the Pod owned by the bound Sandbox")
 		return agents.Sandbox{}, corev1.Pod{}
 	}
+	assertRetainedBinding := func(g Gomega, sessionID string, expectedSandbox agents.Sandbox, expectedRecord sessionbinding.Record) {
+		var list agents.SandboxList
+		g.Expect(k8sClient.List(ctx, &list, client.InNamespace(service.Namespace), client.MatchingLabels{sessionbinding.SessionServiceUIDLabel: string(service.UID)})).To(Succeed())
+		found := 0
+		for _, box := range list.Items {
+			records, err := sessionbinding.Decode(box.Annotations)
+			g.Expect(err).NotTo(HaveOccurred())
+			record, ok := records[sessionID]
+			if !ok {
+				continue
+			}
+			found++
+			g.Expect(box.UID).To(Equal(expectedSandbox.UID))
+			g.Expect(record).To(Equal(expectedRecord))
+		}
+		g.Expect(found).To(Equal(1))
+	}
 	setReady := func(pod corev1.Pod, box agents.Sandbox, ready bool) {
 		command := []string{"rm", "-f", "/tmp/routing-ready"}
 		if ready {
@@ -279,7 +296,7 @@ exec nginx -g 'daemon off;'
 		}
 	})
 
-	It("completes BestEffort migration in the same HTTP request", func() {
+	It("keeps BestEffort bindings while unavailable and reuses them after recovery", func() {
 		start("BestEffort")
 		initial, uid := allocate(headerClient)
 		sid := initial.Header.Get(sessionHeader)
@@ -287,15 +304,24 @@ exec nginx -g 'daemon off;'
 		before, err := sessionbinding.Decode(old.Annotations)
 		Expect(err).NotTo(HaveOccurred())
 		setReady(pod, old, false)
-		response, newUID := request(headerClient, sid)
-		Expect(response.StatusCode).To(Equal(http.StatusOK), "the single migration request must succeed without client retry")
-		Expect(response.Header.Get(sessionHeader)).To(Equal(sid))
-		Expect(newUID).NotTo(Equal(uid))
-		current, _ := boundPod(sid, newUID)
-		Expect(current.UID).NotTo(Equal(old.UID))
-		after, err := sessionbinding.Decode(current.Annotations)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(after[sid].CreatedAt).To(Equal(before[sid].CreatedAt))
+		Eventually(func(g Gomega) {
+			response, body := request(headerClient, sid)
+			g.Expect(response.StatusCode).To(Equal(http.StatusBadGateway))
+			g.Expect(body).To(Equal("BoundSandboxUnavailable"))
+		}, 15*time.Second, time.Second).Should(Succeed())
+		Consistently(func(g Gomega) {
+			assertRetainedBinding(g, sid, old, before[sid])
+		}, 3*time.Second, 200*time.Millisecond).Should(Succeed())
+		setReady(pod, old, true)
+		Eventually(func(g Gomega) {
+			response, body := request(headerClient, sid)
+			g.Expect(response.StatusCode).To(Equal(http.StatusOK))
+			g.Expect(response.Header.Get(sessionHeader)).To(Equal(sid))
+			g.Expect(body).To(Equal(uid))
+		}, 15*time.Second, time.Second).Should(Succeed())
+		Eventually(func(g Gomega) {
+			assertRetainedBinding(g, sid, old, before[sid])
+		}, time.Minute, time.Second).Should(Succeed())
 	})
 
 	It("keeps Strict bindings while unavailable and reuses them after recovery", func() {
@@ -303,19 +329,26 @@ exec nginx -g 'daemon off;'
 		initial, uid := allocate(headerClient)
 		sid := initial.Header.Get(sessionHeader)
 		old, pod := boundPod(sid, uid)
+		before, err := sessionbinding.Decode(old.Annotations)
+		Expect(err).NotTo(HaveOccurred())
 		setReady(pod, old, false)
-		response, body := request(headerClient, sid)
-		Expect(response.StatusCode).To(Equal(http.StatusServiceUnavailable))
-		Expect(body).To(Equal("BoundSandboxUnavailable"))
-		Consistently(func() string {
-			current, _ := boundPod(sid, uid)
-			return string(current.UID)
-		}, 3*time.Second, 200*time.Millisecond).Should(Equal(string(old.UID)))
+		Eventually(func(g Gomega) {
+			response, body := request(headerClient, sid)
+			g.Expect(response.StatusCode).To(Equal(http.StatusBadGateway))
+			g.Expect(body).To(Equal("BoundSandboxUnavailable"))
+		}, 15*time.Second, time.Second).Should(Succeed())
+		Consistently(func(g Gomega) {
+			assertRetainedBinding(g, sid, old, before[sid])
+		}, 3*time.Second, 200*time.Millisecond).Should(Succeed())
 		setReady(pod, old, true)
-		response, body = request(headerClient, sid)
-		Expect(response.StatusCode).To(Equal(http.StatusOK))
-		Expect(response.Header.Get(sessionHeader)).To(Equal(sid))
-		Expect(body).To(Equal(uid))
-		boundPod(sid, body)
+		Eventually(func(g Gomega) {
+			response, body := request(headerClient, sid)
+			g.Expect(response.StatusCode).To(Equal(http.StatusOK))
+			g.Expect(response.Header.Get(sessionHeader)).To(Equal(sid))
+			g.Expect(body).To(Equal(uid))
+		}, 15*time.Second, time.Second).Should(Succeed())
+		Eventually(func(g Gomega) {
+			assertRetainedBinding(g, sid, old, before[sid])
+		}, time.Minute, time.Second).Should(Succeed())
 	})
 })

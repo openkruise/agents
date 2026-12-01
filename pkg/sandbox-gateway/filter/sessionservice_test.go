@@ -446,6 +446,7 @@ func TestSessionServiceFactoryWaitsForControllerRebinding(t *testing.T) {
 		SandboxTemplateSpec: agents.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "example:latest"}}}}},
 	}}
 	source := &agents.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "source", UID: "source-uid", Labels: map[string]string{sessionbinding.SessionServiceUIDLabel: string(parent.UID)}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, agents.GroupVersion.WithKind("SessionService"))}}, Status: agents.SandboxStatus{Phase: agents.SandboxRunning, PodInfo: agents.PodInfo{PodIP: "10.0.0.1"}}}
+	source.Finalizers = []string{sessionbinding.SessionRetentionFinalizer}
 	record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving}
 	var err error
 	source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{sid: record})

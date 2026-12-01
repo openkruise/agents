@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -56,7 +57,12 @@ import (
 
 var controllerKind = agents.GroupVersion.WithKind("SessionService")
 
-const observationDelay = time.Second
+const (
+	fastObservationDelay = 100 * time.Millisecond
+	slowObservationDelay = time.Second
+	strictAffinity       = "Strict"
+	bestEffortAffinity   = "BestEffort"
+)
 
 const revisionUIDIndex = "sessionServiceUID"
 
@@ -141,44 +147,89 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.List(ctx, &snapshot, client.InNamespace(parent.Namespace), client.MatchingLabels{sessionbinding.SessionServiceUIDLabel: string(parent.UID)}, client.UnsafeDisableDeepCopy); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list SessionService members: %w", err)
 	}
-	status, active := calculateStatus(parent, snapshot.Items)
-	// Expiry is independent of migration, including for Moving records.
-	expired, nextExpiry, bindingErr := r.expireBindings(ctx, parent, snapshot.Items, time.Now())
-	changed, moving := false, false
-	if !expired && bindingErr == nil {
-		// Expiry writes require a new binding observation, but do not block capacity.
-		changed, moving, bindingErr = r.reconcileRebindings(ctx, parent, snapshot.Items)
+	// Successful writes advance this private view without mutating the informer cache.
+	members := snapshot.DeepCopy().Items
+
+	r.observeExpectations(ctx, parent, members)
+
+	// Release expired bindings before making migration and capacity decisions.
+	nextExpiry, err := r.expireBindings(ctx, parent, members, time.Now())
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-	skipDelete, bindingErr := bindingWriteResults(bindingErr)
-	r.observeExpectations(ctx, parent, snapshot.Items)
+
+	status, active := calculateStatus(parent, members)
+
+	membersUpdated, deletionsPending, err := r.reconcileMemberFinalizers(ctx, parent, members, status)
+	if err != nil {
+		return ctrl.Result{}, errors.Join(err, r.updateStatus(ctx, parent, status))
+	}
+	if membersUpdated {
+		return ctrl.Result{RequeueAfter: fastObservationDelay}, r.updateStatus(ctx, parent, status)
+	}
+
+	duplicatesPending, err := r.reconcileDuplicateBindings(ctx, parent, members)
+	if err != nil {
+		return ctrl.Result{}, errors.Join(err, r.updateStatus(ctx, parent, status))
+	}
+	if duplicatesPending {
+		return ctrl.Result{RequeueAfter: fastObservationDelay}, r.updateStatus(ctx, parent, status)
+	}
+
+	changed, moving := false, false
+	if parent.Spec.SessionPolicy.Affinity == bestEffortAffinity {
+		membersUpdated, err = r.markDeletingMemberSessionsMoving(ctx, parent, members)
+		if err != nil {
+			return ctrl.Result{}, errors.Join(err, r.updateStatus(ctx, parent, status))
+		}
+		if membersUpdated {
+			return ctrl.Result{RequeueAfter: fastObservationDelay}, r.updateStatus(ctx, parent, status)
+		}
+		changed, moving, err = r.reconcileRebindings(ctx, parent, members)
+		if err != nil {
+			return ctrl.Result{}, errors.Join(err, r.updateStatus(ctx, parent, status))
+		}
+	}
+
 	if satisfied, elapsed, _ := r.Expectations.SatisfiedExpectations(expectationKey(parent)); !satisfied {
 		if elapsed >= expectations.ExpectationTimeout {
 			// Release observation waits, not replay old writes. The next reconcile
 			// decides from its cached snapshot and the latest desired Revision.
 			r.Expectations.DeleteExpectations(expectationKey(parent))
 		}
-		return ctrl.Result{RequeueAfter: observationDelay}, errors.Join(bindingErr, r.updateStatus(ctx, parent, status))
+		return ctrl.Result{RequeueAfter: fastObservationDelay}, r.updateStatus(ctx, parent, status)
 	}
+
+	// Set status.CurrentRevision and status.UpdateRevision.
 	revision, err := r.ensureRevision(ctx, parent)
 	if err != nil {
-		return ctrl.Result{}, errors.Join(bindingErr, err, r.updateStatus(ctx, parent, status))
+		return ctrl.Result{}, errors.Join(err, r.updateStatus(ctx, parent, status))
 	}
 	if status.CurrentRevision == "" && len(active) == 0 {
 		status.CurrentRevision = revision
 	}
 	status.UpdateRevision = revision
-	if err := r.reconcileMembers(ctx, parent, revision, snapshot.Items, active, status, skipDelete); err != nil {
-		if apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
-			log.Info("member write requires fresh cached judgment", "error", err)
-			return ctrl.Result{RequeueAfter: observationDelay}, errors.Join(bindingErr, r.updateStatus(ctx, parent, status))
-		}
-		return ctrl.Result{}, errors.Join(bindingErr, err)
+
+	scaleDownPending, err := r.reconcileMembers(ctx, parent, revision, members, active, status)
+	if err != nil {
+		return ctrl.Result{}, errors.Join(err, r.updateStatus(ctx, parent, status))
+	}
+	pending := deletionsPending || moving || scaleDownPending
+	if !pending {
+		meta.RemoveStatusCondition(&status.Conditions, "ScaleDownBlocked")
 	}
 
-	if err := errors.Join(bindingErr, r.updateStatus(ctx, parent, status)); err != nil {
+	if err := r.updateStatus(ctx, parent, status); err != nil {
 		return ctrl.Result{}, err
 	}
-	if (expired || changed || moving) && (nextExpiry == 0 || nextExpiry > observationDelay) {
+	var observationDelay time.Duration
+	if changed {
+		// Successful writes need a fresh informer snapshot to continue promptly.
+		observationDelay = fastObservationDelay
+	} else if pending {
+		observationDelay = slowObservationDelay
+	}
+	if observationDelay > 0 && (nextExpiry == 0 || observationDelay < nextExpiry) {
 		nextExpiry = observationDelay
 	}
 	return ctrl.Result{RequeueAfter: nextExpiry}, nil
@@ -203,7 +254,6 @@ func calculateStatus(parent *agents.SessionService, snapshot []agents.Sandbox) (
 			status.ReadyReplicas++
 		}
 	}
-	meta.RemoveStatusCondition(&status.Conditions, "ScaleDownBlocked")
 	return status, active
 }
 
@@ -246,11 +296,6 @@ func effectiveMember(parent *agents.SessionService, sbx *agents.Sandbox) bool {
 		return false
 	}
 	return true
-}
-
-func hasNoBindings(sbx *agents.Sandbox) bool {
-	bindings, err := sessionbinding.Decode(sbx.Annotations)
-	return err == nil && len(bindings) == 0
 }
 
 func expectationKey(parent *agents.SessionService) string {
@@ -306,6 +351,7 @@ func newMember(parent *agents.SessionService, revision string) *agents.Sandbox {
 			Namespace:       parent.Namespace,
 			Labels:          maps.Clone(template.Labels),
 			Annotations:     annotations,
+			Finalizers:      []string{sessionbinding.SessionRetentionFinalizer},
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, controllerKind)},
 		},
 		Spec: agents.SandboxSpec{
@@ -394,13 +440,14 @@ func setCondition(status *agents.SessionServiceStatus, parent *agents.SessionSer
 	if value {
 		condition = metav1.ConditionTrue
 	}
-	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+	next := metav1.Condition{
 		Type:               kind,
 		Status:             condition,
 		ObservedGeneration: parent.Generation,
 		Reason:             reason,
 		Message:            message,
-	})
+	}
+	meta.SetStatusCondition(&status.Conditions, next)
 }
 
 func (r *Reconciler) updateStatus(ctx context.Context, parent *agents.SessionService, status *agents.SessionServiceStatus) error {
@@ -426,8 +473,9 @@ func readyMember(sbx *agents.Sandbox) bool {
 	return sbx.Status.Phase == agents.SandboxRunning && meta.IsStatusConditionTrue(sbx.Status.Conditions, string(agents.SandboxConditionReady))
 }
 
-// deleteMember conditionally deletes a member without inspecting session bindings.
-// Callers enforce replica and rollout Ready budgets. Pod grace/preStop remain normal.
+// deleteMember starts deletion from the exact observed member. The retention
+// finalizer retains its binding records until reconciliation migrates or
+// expires every Session record. The workload can terminate independently.
 func (r *Reconciler) deleteMember(ctx context.Context, parent *agents.SessionService, sbx *agents.Sandbox) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -442,16 +490,16 @@ func (r *Reconciler) deleteMember(ctx context.Context, parent *agents.SessionSer
 	return nil
 }
 
-func (r *Reconciler) reconcileMembers(ctx context.Context, parent *agents.SessionService, revision string, snapshot []agents.Sandbox, active []*agents.Sandbox, status *agents.SessionServiceStatus, skipDelete map[types.UID]struct{}) error {
+func (r *Reconciler) reconcileMembers(ctx context.Context, parent *agents.SessionService, revision string, snapshot []agents.Sandbox, active []*agents.Sandbox, status *agents.SessionServiceStatus) (pending bool, err error) {
 	desired := desiredReplicas(parent)
 	surge, err := utils.SessionServiceMaxSurge(parent)
 	if err != nil {
-		return fmt.Errorf("resolve SessionService maxSurge: %w", err)
+		return false, fmt.Errorf("resolve SessionService maxSurge: %w", err)
 	}
 	members := observeMemberRevisions(parent, revision, snapshot, active, status.Replicas)
 	updatedCount := len(members.updated)
 	if updatedCount > math.MaxInt32 {
-		return fmt.Errorf("updated member count exceeds supported replica range")
+		return false, fmt.Errorf("updated member count exceeds supported replica range")
 	}
 	updated := int32(updatedCount)
 	rolling := len(members.old) > 0 || (status.CurrentRevision != "" && status.CurrentRevision != revision)
@@ -459,7 +507,7 @@ func (r *Reconciler) reconcileMembers(ctx context.Context, parent *agents.Sessio
 
 	if desired == 0 && members.total == 0 {
 		status.CurrentRevision = revision
-		return nil
+		return false, nil
 	}
 
 	// Ordinary refill counts effective members. During a rollout, terminating CRs
@@ -470,16 +518,16 @@ func (r *Reconciler) reconcileMembers(ctx context.Context, parent *agents.Sessio
 	}
 	if desired > 0 && updated == desired && members.updatedReady == desired && occupied == desired {
 		status.CurrentRevision = revision
-		return nil
+		return false, nil
 	}
 	space := capacityLimit - int64(occupied)
 	// Create first when capacity allows; never create and delete in one reconcile.
 	// Expectations and subsequent member observations gate the next decision.
 	if updated < desired && space > 0 {
-		return r.scaleUp(ctx, parent, revision, min(desired-updated, int32(min(space, 16))))
+		return false, r.scaleUp(ctx, parent, revision, min(desired-updated, int32(min(space, 16))))
 	}
 
-	return r.scaleDown(ctx, parent, revision, members, desired, space, status, skipDelete)
+	return r.scaleDown(ctx, parent, revision, members, desired, space, status)
 }
 
 // memberRevisions summarizes the same observation used for capacity decisions.
@@ -511,14 +559,14 @@ func observeMemberRevisions(parent *agents.SessionService, revision string, snap
 	return members
 }
 
-// reconcileMemberDeletions applies one deletion policy to shrink and rollout.
-// Bindings do not protect members. Unready members are preferred, then obsolete
-// revisions, with one shared budget preventing deletion below desired Ready capacity.
+// scaleDown applies one deletion policy to shrink and rollout. Empty members
+// are deleted first; protected bound members remain after DELETE until their
+// retention work completes. Replica and Ready budgets are rechecked each time.
 // Reconcile reaches this function only when it cannot first create target members.
-func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionService, revision string, members memberRevisions, desired int32, space int64, status *agents.SessionServiceStatus, skipDelete map[types.UID]struct{}) error {
+func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionService, revision string, members memberRevisions, desired int32, space int64, status *agents.SessionServiceStatus) (pending bool, err error) {
 	remaining := int64(status.Replicas) - int64(desired)
 	if remaining <= 0 {
-		return nil
+		return false, nil
 	}
 	updated := int64(len(members.updated))
 	if updated < int64(desired) {
@@ -531,11 +579,13 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 	candidates := make([]*agents.Sandbox, 0, len(members.old)+len(members.updated))
 	candidates = append(candidates, members.old...)
 	candidates = append(candidates, members.updated...)
-	// Bindings are a preference, not a retention policy. Decode each candidate
-	// once from the same snapshot used by conditional deletion.
+	// Decode each candidate once from the snapshot used by conditional deletion.
 	emptyBindings := make(map[*agents.Sandbox]bool, len(candidates))
+	validBindings := make(map[*agents.Sandbox]bool, len(candidates))
 	for _, sbx := range candidates {
-		emptyBindings[sbx] = hasNoBindings(sbx)
+		records, err := sessionbinding.Decode(sbx.Annotations)
+		validBindings[sbx] = err == nil
+		emptyBindings[sbx] = err == nil && len(records) == 0
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		a, b := candidates[i], candidates[j]
@@ -557,9 +607,6 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 		if remaining <= 0 {
 			break
 		}
-		if _, unknown := skipDelete[sbx.UID]; unknown {
-			continue
-		}
 		ready := readyMember(sbx)
 		isUpdated := sbx.Labels[sessionbinding.SessionServiceRevisionLabel] == revision
 		// Preserve desired target members unless an unready one must be removed
@@ -570,6 +617,11 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 		if ready && readyBudget <= 0 {
 			continue
 		}
+		if !validBindings[sbx] {
+			pending = true
+			setCondition(status, parent, "ScaleDownBlocked", true, "InvalidSessionBindings", fmt.Sprintf("Sandbox %s has invalid Session bindings; deletion is blocked", sbx.Name))
+			continue
+		}
 		if err := r.deleteMember(ctx, parent, sbx); err != nil {
 			deleteErr = errors.Join(deleteErr, err)
 			if apierrors.IsConflict(err) {
@@ -577,7 +629,7 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 				continue
 			}
 			if !apierrors.IsNotFound(err) {
-				return err
+				return pending, deleteErr
 			}
 		}
 		remaining--
@@ -591,23 +643,22 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 			overCapacity--
 		}
 	}
-	return deleteErr
+	return pending, deleteErr
 }
 
-// expireBindings cleans each owned member from one decision snapshot. It does not
-// interpret migration phases: late migration writes retain an expired createdAt
-// and remain unroutable until a later cleanup observes them.
-func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox, now time.Time) (changed bool, next time.Duration, err error) {
+// expireBindings cleans each owned member and returns the next future expiry.
+// The caller supplies a private snapshot, advanced with successful API responses.
+func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox, now time.Time) (next time.Duration, err error) {
 	lifetime := parent.Spec.SessionPolicy.ExpireAfterCreation
 	if lifetime == "" {
-		return false, 0, nil
+		return 0, nil
 	}
 	for i := range snapshot {
 		if ctx.Err() != nil {
-			return changed, next, errors.Join(err, ctx.Err())
+			return next, errors.Join(err, ctx.Err())
 		}
 		box := &snapshot[i]
-		if !owned(parent, box) || !box.DeletionTimestamp.IsZero() {
+		if !owned(parent, box) {
 			continue
 		}
 		records, decodeErr := sessionbinding.Decode(box.Annotations)
@@ -619,7 +670,7 @@ func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionS
 		for id, record := range records {
 			deadline, expiryErr := sessionbinding.ExpiresAt(record, lifetime)
 			if expiryErr != nil {
-				return changed, next, errors.Join(err, expiryErr)
+				return next, errors.Join(err, expiryErr)
 			}
 			if !now.Before(deadline) {
 				delete(remaining, id)
@@ -632,24 +683,20 @@ func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionS
 		if len(remaining) == len(records) {
 			continue
 		}
-		// Success or conflict requires another observation, never an RV-only replay.
-		if next == 0 || next > observationDelay {
-			next = observationDelay
-		}
-		if _, patchErr := r.patchBindings(ctx, box, remaining); patchErr != nil {
-			if !apierrors.IsConflict(patchErr) && !apierrors.IsNotFound(patchErr) {
-				err = errors.Join(err, patchErr)
-			}
+		updated, patchErr := r.patchBindings(ctx, box, remaining)
+		if patchErr != nil {
+			err = errors.Join(err, patchErr)
 			continue
 		}
-		changed = true
+		*box = *updated
 	}
-	return changed, next, err
+	return next, err
 }
 
 // reconcileRebindings makes the source Moving record a durable migration journal.
-// Gateway only requests a move. The elected controller persists its target before
-// writing that target, then removes the source only after confirming the target.
+// Deleting BestEffort members and existing Moving records use the same journal.
+// The elected controller persists its target before writing that target, then
+// removes the source only after confirming the target.
 // Each source advances its tasks as far as successful API responses allow;
 // leader handoff resumes from CRs, not local state. UID/RV patches make retries
 // conditional and idempotent, but are not a cross-object transaction or fencing
@@ -658,13 +705,6 @@ func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionS
 // late writes are repaired on subsequent observations.
 func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox) (changed, pending bool, err error) {
 	bindings, sources := collectBindingMigrations(ctx, parent, snapshot)
-	repaired, duplicates, repairErr := r.reconcileDuplicateBindings(ctx, parent, bindings)
-	if duplicates {
-		// Repair may have changed members, or hit an unresolved conditional write.
-		// Migration needs a fresh binding observation. Capacity management still
-		// uses snapshot UID/RV conditions and excludes unknown binding writes.
-		return repaired, true, repairErr
-	}
 	if len(sources) == 0 {
 		return false, false, nil
 	}
@@ -688,7 +728,7 @@ func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.Ses
 			taskChanged, taskErr := r.reconcileSourceBindings(ctx, parent, original, bindings)
 			mu.Lock()
 			changed = changed || taskChanged
-			if taskErr != nil && !apierrors.IsConflict(taskErr) {
+			if taskErr != nil {
 				err = errors.Join(err, taskErr)
 			}
 			mu.Unlock()
@@ -701,7 +741,8 @@ func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.Ses
 // reconcileDuplicateBindings also repairs late target writes after the Moving
 // source is gone. Prefer effective members, then Ready members, then the lowest
 // UID. Even when every copy is unavailable, retain one binding without migrating.
-func (r *Reconciler) reconcileDuplicateBindings(ctx context.Context, parent *agents.SessionService, observed map[*agents.Sandbox]sessionbinding.Bindings) (changed, pending bool, err error) {
+func (r *Reconciler) reconcileDuplicateBindings(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox) (pending bool, err error) {
+	observed, _ := collectBindingMigrations(ctx, parent, snapshot)
 	active := make(map[string][]*agents.Sandbox)
 	view := make(map[*agents.Sandbox]sessionbinding.Bindings, len(observed))
 	for box, records := range observed {
@@ -720,11 +761,17 @@ func (r *Reconciler) reconcileDuplicateBindings(ctx context.Context, parent *age
 		}
 	}
 	if len(ids) == 0 {
-		return false, false, nil
+		return false, nil
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
 		members := active[id]
+		if parent.Spec.SessionPolicy.Affinity == strictAffinity && slices.ContainsFunc(members, func(box *agents.Sandbox) bool {
+			return !box.DeletionTimestamp.IsZero() && hasSessionRetention(box)
+		}) {
+			// Strict deletion keeps its binding until expiry or invalidation.
+			continue
+		}
 		sort.Slice(members, func(i, j int) bool {
 			iEffective, jEffective := effectiveMember(parent, members[i]), effectiveMember(parent, members[j])
 			if iEffective != jEffective {
@@ -739,10 +786,8 @@ func (r *Reconciler) reconcileDuplicateBindings(ctx context.Context, parent *age
 		winner := members[0]
 		wasEffective, wasReady := effectiveMember(parent, winner), readyMember(winner)
 		pending = true
-		patched, patchErr := r.patchBindingView(ctx, view, winner, view[winner])
-		changed = changed || patched
-		if patchErr != nil {
-			return changed, true, patchErr
+		if _, err := r.patchBindingView(ctx, view, winner, view[winner]); err != nil {
+			return true, err
 		}
 		// If confirmation exposes a lower priority, reselect from a fresh snapshot.
 		if wasEffective && !effectiveMember(parent, winner) || wasReady && !readyMember(winner) {
@@ -751,14 +796,12 @@ func (r *Reconciler) reconcileDuplicateBindings(ctx context.Context, parent *age
 		for _, loser := range members[1:] {
 			remaining := maps.Clone(view[loser])
 			delete(remaining, id)
-			patched, patchErr := r.patchBindingView(ctx, view, loser, remaining)
-			changed = changed || patched
-			if patchErr != nil {
-				return changed, true, patchErr
+			if _, err := r.patchBindingView(ctx, view, loser, remaining); err != nil {
+				return true, err
 			}
 		}
 	}
-	return changed, pending, nil
+	return pending, nil
 }
 
 func collectBindingMigrations(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox) (map[*agents.Sandbox]sessionbinding.Bindings, []*agents.Sandbox) {
@@ -884,7 +927,7 @@ func (m *bindingMigration) ensureTargetRecorded(ctx context.Context) error {
 			if !effectiveMember(m.parent, box) {
 				continue
 			}
-			if other.Phase != "" || active != nil {
+			if active != nil {
 				return fmt.Errorf("SessionBindingConflict: session %s has conflicting bindings", m.id)
 			}
 			active = box
@@ -958,6 +1001,7 @@ func (m *bindingMigration) ensureTargetActive(ctx context.Context) (bool, error)
 	if _, exists := m.bindings[m.target][m.id]; exists {
 		// Confirm the observed target against the API with the same UID/RV before
 		// removing its source, regardless of the target's current readiness.
+		// A durable Active binding completes migration even if traffic is unavailable.
 		// No APIReader or uncached business Get is used.
 		if err := m.patchAndObserve(ctx, m.target, m.bindings[m.target]); err != nil {
 			return false, err
@@ -1041,50 +1085,7 @@ func (r *Reconciler) patchBindings(ctx context.Context, box *agents.Sandbox, rec
 	}
 	updated := box.DeepCopy()
 	if err := r.Patch(ctx, updated, client.RawPatch(types.MergePatchType, raw)); err != nil {
-		patchErr := fmt.Errorf("patch member %s bindings: %w", box.Name, err)
-		if apierrors.IsConflict(err) || apierrors.IsNotFound(err) || apierrors.IsTooManyRequests(err) ||
-			apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) {
-			return nil, patchErr
-		}
-		return nil, &unknownBindingWrite{uid: box.UID, cause: patchErr}
+		return nil, fmt.Errorf("patch member %s bindings: %w", box.Name, err)
 	}
 	return updated, nil
-}
-
-// unknownBindingWrite carries only the member whose PATCH outcome is uncertain.
-// It is returned through independent workers, never stored across reconciles.
-type unknownBindingWrite struct {
-	uid   types.UID
-	cause error
-}
-
-func (e *unknownBindingWrite) Error() string { return e.cause.Error() }
-func (e *unknownBindingWrite) Unwrap() error { return e.cause }
-
-// bindingWriteResults collects unknown member UIDs and retains independent
-// failures. A conflict in one worker must not hide another worker's error.
-func bindingWriteResults(err error) (map[types.UID]struct{}, error) {
-	members := make(map[types.UID]struct{})
-	var failures error
-	var collect func(error)
-	collect = func(err error) {
-		if err == nil {
-			return
-		}
-		if joined, ok := err.(interface{ Unwrap() []error }); ok {
-			for _, nested := range joined.Unwrap() {
-				collect(nested)
-			}
-			return
-		}
-		var unknown *unknownBindingWrite
-		if errors.As(err, &unknown) {
-			members[unknown.uid] = struct{}{}
-		}
-		if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
-			failures = errors.Join(failures, err)
-		}
-	}
-	collect(err)
-	return members, failures
 }

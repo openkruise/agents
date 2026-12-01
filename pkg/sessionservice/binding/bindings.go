@@ -36,6 +36,9 @@ const (
 	MaxRecords                  = 512
 	MaxBindingBytes             = 128 * 1024
 	MaxAnnotationBytes          = 256 * 1024
+
+	// SessionRetentionFinalizer retains a member until its Session bindings are cleared.
+	SessionRetentionFinalizer = "agents.kruise.io/session-service-session-retention"
 )
 
 var sessionID = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)

@@ -47,6 +47,7 @@ import (
 	"github.com/openkruise/agents/pkg/pausedretention"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
+	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
@@ -692,6 +693,17 @@ func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.Ens
 			klog.FromContext(ctx).Error(err, "failed to sync terminating Sandbox route", "sandbox", klog.KObj(box))
 		}
 	}
+	// Session retention protects binding records without delaying runtime cleanup.
+	if controllerutil.ContainsFinalizer(box, sessionbinding.SessionRetentionFinalizer) {
+		released, err := r.releaseOrphanedSessionRetention(ctx, box)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if released {
+			// Reobserve the finalizer change before using this member again.
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+	}
 	recordTerminatingEvent := pod != nil && pod.DeletionTimestamp.IsZero()
 	if err := r.getControl(pod).EnsureSandboxTerminated(ctx, args); err != nil {
 		return ctrl.Result{}, err
@@ -700,6 +712,34 @@ func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.Ens
 		r.recordSandboxTerminatingEvent(box)
 	}
 	return ctrl.Result{}, nil
+}
+
+// releaseOrphanedSessionRetention lets GC delete members when their service is
+// deleting or gone, including creations the service never observed.
+func (r *SandboxReconciler) releaseOrphanedSessionRetention(ctx context.Context, box *agentsv1alpha1.Sandbox) (released bool, err error) {
+	if owner := metav1.GetControllerOf(box); owner != nil {
+		if owner.Kind != "SessionService" || owner.APIVersion != agentsv1alpha1.GroupVersion.String() {
+			return false, nil
+		}
+		var parent agentsv1alpha1.SessionService
+		err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: owner.Name}, &parent)
+		if err != nil && !errors.IsNotFound(err) {
+			return false, fmt.Errorf("get SessionService for retained Sandbox %s: %w", box.Name, err)
+		}
+		if err == nil && parent.UID == owner.UID && parent.DeletionTimestamp.IsZero() {
+			return false, nil
+		}
+	}
+	updated := box.DeepCopy()
+	controllerutil.RemoveFinalizer(updated, sessionbinding.SessionRetentionFinalizer)
+	if updated.Annotations == nil {
+		updated.Annotations = map[string]string{}
+	}
+	updated.Annotations[sessionbinding.BindingsAnnotation] = "{}"
+	if err := r.Patch(ctx, updated, client.MergeFromWithOptions(box, client.MergeFromWithOptimisticLock{})); err != nil {
+		return false, fmt.Errorf("release orphaned Sandbox %s session retention: %w", box.Name, err)
+	}
+	return true, nil
 }
 
 func isSandboxCompletedPhase(phase agentsv1alpha1.SandboxPhase) bool {
