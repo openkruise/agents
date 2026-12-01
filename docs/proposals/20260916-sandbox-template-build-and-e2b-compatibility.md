@@ -107,8 +107,9 @@ Every term below is used many times. Each has exactly one meaning here.
 2. Every build is one Version. Its random `metadata.name` is the public
    buildID B: `st-` plus 20 lowercase alphanumeric characters. The E2B
    templateID is T. Kubernetes UIDs stay internal.
-3. One reservation creates one fresh Version B carrying label T, plus one
-   Version-owned placeholder Build Sandbox. Concurrent reservations for
+3. One reservation creates one fresh Version B carrying label T. The build
+   controller materializes its Version-owned placeholder Build Sandbox.
+   Concurrent reservations for
    the same namespace and T succeed as independent Versions. The newest
    reservation supersedes the name's unsubmitted Builds.
 4. A reservation may declare free-form tags; `name:tag` addresses them
@@ -186,7 +187,7 @@ Community E2B SDK
  Manager: reservation / submission / catalog / delivery orchestration
        |
        v
- Infra: Version storage / Build Sandbox creation / delivery
+ Infra: Version storage / delivery
        |
        v
  Namespace + template-name label T groups independent Versions
@@ -196,13 +197,47 @@ Community E2B SDK
        |
        v
  Independent SandboxTemplate controller
-   one reconcile per Version -> image convergence -> serial provisioning
+   Build Sandbox materialization -> one reconcile per Version -> image convergence -> serial provisioning
        |
        v
  Version-owned Checkpoint (accepted workload remains in Version)
        |
        v
  Version status: Ready + verified artifact
+```
+
+The same flow over time, with the actual protocol responses. The reservation
+returns as soon as the Draft Version is stored; the Build Sandbox is
+materialized by the build controller, and the upload probe is the first
+place that waits for it.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SDK as E2B SDK
+    participant M as sandbox-manager
+    participant K as kube-apiserver
+    participant C as build controller
+
+    SDK->>M: POST /v3/templates (name T, cpuCount, memoryMB)
+    M->>K: create Draft Version B (label T, resource envelope)
+    M-->>SDK: templateID T, buildID B, tags [default]
+    Note over C: Draft B events enqueue
+    C->>K: materialize Build Sandbox B (same name, ownerRef to B, placeholder image, /blobs emptyDir)
+    SDK->>M: GET /templates/{T}/files/{filesHash}
+    loop until Sandbox B is Ready
+        M->>K: get Sandbox B / Pod B
+    end
+    M-->>SDK: present false, signed upload URL (bound to Sandbox UID, Pod UID, path, expiry)
+    SDK->>SDK: PUT the archive to the signed URL
+    Note over M: the gateway verifies the grant and streams POST multipart to the runtime, landing at /blobs/{filesHash}.tar.gz
+    SDK->>M: POST /v2/templates/{T}/builds/{B} (fromImage, steps)
+    M->>K: complete Draft B in place (image, folded steps)
+    M-->>SDK: accepted
+    C->>C: reconcile B, in-place image swap, each step exactly once, capture Checkpoint
+    C->>K: Version B status Ready with verified artifact
+    SDK->>M: GET build status
+    M-->>SDK: waiting / building / ready
 ```
 
 | Component | Responsibility |
@@ -427,7 +462,7 @@ of this state lives on the Version itself; nothing is kept elsewhere.
 | Version name and Spec | The buildID, the reserved CPU/memory envelope, and the runtime declarations. |
 | Version `LabelTemplateName` label | The immutable T, used with the namespace for grouping and for recognizing managed Versions. |
 | Version `e2b.agents.kruise.io/template-tags` annotation | The tags this Build holds, as a JSON object mapping each free-form tag to its assignment time. Written at reservation; lives outside the frozen Spec. |
-| Build Sandbox Spec | The configured placeholder image reference, without tag resolution. |
+| Build Sandbox Spec | Derived by the build controller from the Version envelope and the configured placeholder image reference, without tag resolution. |
 | Version `e2b.agents.kruise.io/template-execution-identity` annotation | Only this Build's Sandbox UID, Pod UID, and container ID. The Version UID comes from its metadata. |
 
 - **Draft vs. submitted.** A Version with no container image is a Draft. A
@@ -1009,6 +1044,7 @@ unchanged.
 | Component | Configuration or prerequisite |
 | --- | --- |
 | sandbox-manager | `--template-build-placeholder-image` accepts a platform image reference, as a tag or a digest. Reservation stores the configured reference without tag resolution. Manager RBAC grants `sandboxtemplates/finalizers` update so Build Sandboxes can carry a blocking Version owner reference. |
+| agent-sandbox-controller | `--sandboxtemplate-placeholder-image` accepts a platform image reference, as a tag or a digest. The build controller materializes each Draft's placeholder Build Sandbox before upload; an empty value leaves materialization to the manager-side creation. |
 | agent-sandbox-controller | Build Versions reconcile on every replica and run builds inline on the controller's reconcile workers (`--sandboxtemplate-workers`, default 10); multi-replica deployments must keep the Manager's `--leader-elect` enabled. |
 | agent-sandbox-controller | `--template-build-timeout`, default 30m. Draft expiry starts at Version creation; execution and capture share a separate budget starting at the first `BuildReady=False`, reason `Running` transition. |
 | Runtime clients | Configure client TLS material when the deployed runtime advertises TLS. |

@@ -236,6 +236,7 @@ func buildTerminal(version *api.SandboxTemplate) bool {
 }
 
 func (r *Reconciler) bindExecutionSandbox(ctx context.Context, session *executionSession) error {
+	materialized := false
 	return wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
 		version := &api.SandboxTemplate{}
 		if err := r.Get(ctx, client.ObjectKey{Namespace: session.namespace, Name: session.versionName}, version); err != nil {
@@ -253,10 +254,20 @@ func (r *Reconciler) bindExecutionSandbox(ctx context.Context, session *executio
 		}
 		box := &api.Sandbox{}
 		if err := r.Get(ctx, client.ObjectKey{Namespace: session.namespace, Name: session.versionName}, box); err != nil {
-			if apierrors.IsNotFound(err) && identity.PodUID == "" {
-				return false, nil
-			}
 			if apierrors.IsNotFound(err) {
+				// A sandbox missing before any recorded identity never held
+				// build state, so materializing it once is safe. A recorded
+				// identity means the sandbox died mid-build or mid-upload,
+				// and it is never recreated.
+				if identity.PodUID == "" {
+					if !materialized {
+						materialized = true
+						if err := r.ensureBuildSandbox(ctx, version); err != nil {
+							return false, err
+						}
+					}
+					return false, nil
+				}
 				return false, errors.Join(errExecutionInterrupted, err)
 			}
 			return false, err

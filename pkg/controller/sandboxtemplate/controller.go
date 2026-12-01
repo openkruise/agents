@@ -71,7 +71,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxtemplates,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxtemplates/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxtemplates/finalizers,verbs=update
-// +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes,verbs=get;list;watch;update;patch;delete
+// +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=checkpoints,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxsets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
@@ -82,6 +82,9 @@ func Add(m manager.Manager, options Options) error {
 	}
 	if options.Timeout <= 0 {
 		options.Timeout = DefaultBuildTimeout
+	}
+	if err := validateBuildSandboxImage(buildSandboxImage); err != nil {
+		return err
 	}
 	r := &Reconciler{Client: m.GetClient(), Options: options}
 	return ctrl.NewControllerManagedBy(m).Named("sandbox-template-version").For(&api.SandboxTemplate{}).
@@ -111,6 +114,11 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 		return r.reconcileBuildCleanup(ctx, v)
 	}
 	if !template.IsSubmitted(v) {
+		// Materialize the Build Sandbox before the client uploads the build
+		// context: the upload address points at this same-named sandbox.
+		if err := r.ensureBuildSandbox(ctx, v); err != nil {
+			return ctrl.Result{}, err
+		}
 		remaining := time.Until(v.CreationTimestamp.Add(r.Options.Timeout))
 		if remaining > 0 {
 			return requeueAfter(remaining, r.setPhase(ctx, v, api.SandboxTemplatePhasePending))
