@@ -20,7 +20,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	stderrors "errors"
 	"flag"
 	"fmt"
 	"reflect"
@@ -72,7 +71,6 @@ func init() {
 			"so a stopping csi-sidecar can unmount stale volumes during prestop/SIGTERM. Empty disables the behavior.")
 	flag.StringVar(&csiResetSignalFileName, "csi-reset-signal-file", csiResetSignalFileName,
 		"Name of the reset signal file written into --csi-reset-signal-dir before recycle.")
-	flag.StringVar(&checkpointPrepareImage, "checkpoint-prepare-image", checkpointPrepareImage, "Image used by scheduler-only checkpoint preparation Pods.")
 	flag.StringVar(&checkpointIDAnnotationKey, "checkpoint-id-annotation-key", checkpointIDAnnotationKey,
 		"Annotation key for the checkpoint ID used to restore the pod's writable layer during CheckpointRestore upgrade. "+
 			"If empty, no checkpoint ID annotation is set on pods.")
@@ -88,7 +86,6 @@ var (
 	csiResetSignalDir           = ""
 	csiResetSignalFileName      = "reset"
 	checkpointIDAnnotationKey   = ""
-	checkpointPrepareImage      = "registry.k8s.io/pause:3.10"
 )
 
 const (
@@ -174,7 +171,6 @@ func Add(mgr manager.Manager, metricsCleanup Enqueuer, runtimeTLSBundle *runtime
 	checkpointControl := core.NewCheckpointControl(cli, recorder)
 	podControl := core.NewPodControl(cli, recorder, core.GeneratePodFromSandbox)
 	podControl.SetCheckpointIDAnnotationKey(checkpointIDAnnotationKey)
-	podControl.SetCheckpointPrepareImage(checkpointPrepareImage)
 	// The runtime client TLS material is the single switch for runtime HTTPS:
 	// it both enables the client side (below) and lets new pods advertise the
 	// capability, so a stamped sandbox is always one this controller can reach.
@@ -204,6 +200,9 @@ func Add(mgr manager.Manager, metricsCleanup Enqueuer, runtimeTLSBundle *runtime
 		lifecycleHooks: lifecycleHooks,
 		metricsCleanup: metricsCleanup,
 		recorder:       recorder,
+		// Only a controller that writes the checkpoint ID annotation restores
+		// shared checkpoints, so only it can have marked one in use.
+		releaseCheckpointsInUse: checkpointIDAnnotationKey != "",
 
 		syncRouteWithPeers: syncRouteWithPeers,
 	}).SetupWithManager(mgr)
@@ -225,14 +224,16 @@ type SandboxReconciler struct {
 	metricsCleanup    Enqueuer
 	recorder          record.EventRecorder
 	messageRegexCache compiledMessageRegexCache
+	// releaseCheckpointsInUse enables releasing the shared checkpoints a
+	// sandbox's pod was restored from once that pod is gone.
+	releaseCheckpointsInUse bool
 
 	syncRouteWithPeers func(context.Context, sandboxroute.Route) error
 }
 
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxtemplates,verbs=get;list;watch
-// +kubebuilder:rbac:groups=agents.kruise.io,resources=checkpoints,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups=agents.kruise.io,resources=checkpoints/finalizers,verbs=update
+// +kubebuilder:rbac:groups=agents.kruise.io,resources=checkpoints,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=trafficpolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes/finalizers,verbs=update
@@ -266,6 +267,12 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 			core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
 			forgetSandboxCreationResult(req.Namespace, req.Name)
 			r.metricsCleanup.Enqueue(req.NamespacedName.Namespace, req.NamespacedName.Name)
+			// A resumed sandbox has no finalizer, so the checkpoint its pod
+			// was restored from may still be marked in use when the sandbox
+			// is gone. The pod's deletion event brings its name back here.
+			if pod == nil && r.releaseCheckpointsInUse {
+				return reconcile.Result{}, r.checkpointControl.ReleaseCheckpointsInUse(ctx, req.Namespace, req.Name)
+			}
 		}
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
@@ -359,6 +366,16 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// direct defer tracing.EndSpan(ctx, reconcileSpan, err) would evaluate err
 	// while still nil and record every failed Reconcile as successful.
 	defer func() { tracing.EndSpan(ctx, reconcileSpan, err) }()
+
+	// Both expectations are satisfied here, so a missing pod is really gone
+	// rather than not yet observed, and no pod can still use the checkpoints
+	// it was restored from.
+	if pod == nil && r.releaseCheckpointsInUse {
+		if err := r.checkpointControl.ReleaseCheckpointsInUse(ctx, box.Namespace, box.Name); err != nil {
+			klog.FromContext(ctx).Error(err, "failed to release checkpoints in use", "sandbox", klog.KObj(box))
+			return reconcile.Result{}, err
+		}
+	}
 
 	// Process VolumeClaimTemplates for persistent data recovery during sleep/wake operations
 	if err := r.ensureVolumeClaimTemplates(ctx, box); err != nil {
@@ -471,10 +488,6 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	default:
 		klog.FromContext(ctx).Info("sandbox status phase is invalid", "sandbox", klog.KObj(box), "phase", box.Status.Phase)
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
-	}
-	if stderrors.Is(err, core.CheckpointPreparationPending) {
-		err = nil
-		requeueAfter = earlierRequeue(requeueAfter, checkpointWaitRequeueInterval)
 	}
 	if err != nil {
 		if retErr := r.updateSandboxStatus(ctx, *newStatus, box); retErr != nil {

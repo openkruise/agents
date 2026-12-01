@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -8018,4 +8019,98 @@ func TestDeleteExpiredSandboxIgnoresNotFound(t *testing.T) {
 	r := &SandboxReconciler{Client: cli, Scheme: scheme}
 
 	require.NoError(t, r.deleteExpiredSandbox(context.Background(), box))
+}
+
+// TestReconcile_ReleasesCheckpointsInUse pins when the Sandbox controller
+// releases the shared checkpoints a pod was restored from: only once the pod
+// is really gone, which a pending pod creation does not prove, and only when
+// the controller restores shared checkpoints at all.
+func TestReconcile_ReleasesCheckpointsInUse(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = agentsv1alpha1.AddToScheme(scheme)
+
+	const name, namespace = "in-use-sandbox", "default"
+	newSandbox := func() *agentsv1alpha1.Sandbox {
+		return &agentsv1alpha1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: "in-use-sandbox-uid"},
+			Spec: agentsv1alpha1.SandboxSpec{
+				EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+					Template: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test", Image: "nginx"}}},
+					},
+				},
+			},
+		}
+	}
+	newCheckpoint := func() *agentsv1alpha1.Checkpoint {
+		return &agentsv1alpha1.Checkpoint{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       name + "-cp",
+				Namespace:  namespace,
+				Finalizers: []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointInUseFinalizer},
+			},
+			Spec: agentsv1alpha1.CheckpointSpec{SandboxName: ptr.To(name)},
+		}
+	}
+
+	tests := []struct {
+		name           string
+		sandboxMissing bool
+		podExists      bool
+		pendingCreate  bool
+		disabled       bool
+		wantInUse      bool
+	}{
+		{name: "sandbox gone without a pod releases", sandboxMissing: true},
+		{name: "sandbox without a pod releases"},
+		{name: "sandbox gone while its pod still exists keeps the mark", sandboxMissing: true, podExists: true, wantInUse: true},
+		{name: "pending pod creation keeps the mark", pendingCreate: true, wantInUse: true},
+		{name: "controller not restoring shared checkpoints keeps the mark", sandboxMissing: true, disabled: true, wantInUse: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			objs := []client.Object{newCheckpoint()}
+			if !tt.sandboxMissing {
+				objs = append(objs, newSandbox())
+			}
+			if tt.podExists {
+				objs = append(objs, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}})
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&agentsv1alpha1.Sandbox{}).
+				WithIndex(&agentsv1alpha1.Checkpoint{}, fieldindex.IndexNameForCheckpointSandboxName, fieldindex.CheckpointSandboxNameIndexFunc).
+				WithObjects(objs...).Build()
+			fakeRecorder := record.NewFakeRecorder(100)
+			rl := core.NewRateLimiter()
+			reconciler := &SandboxReconciler{
+				Client: fakeClient,
+				Scheme: scheme,
+				controls: core.NewSandboxControl(core.SandboxControlArgs{
+					Client:      fakeClient,
+					Recorder:    fakeRecorder,
+					RateLimiter: rl,
+					PodControl:  core.NewPodControl(fakeClient, fakeRecorder, core.GeneratePodFromSandbox),
+				}),
+				checkpointControl:       core.NewCheckpointControl(fakeClient, fakeRecorder),
+				rateLimiter:             rl,
+				metricsCleanup:          &fakeEnqueuer{},
+				releaseCheckpointsInUse: !tt.disabled,
+			}
+			key := utils.GetControllerKey(newSandbox())
+			core.ScaleExpectation.DeleteExpectations(key)
+			t.Cleanup(func() { core.ScaleExpectation.DeleteExpectations(key) })
+			if tt.pendingCreate {
+				core.ScaleExpectation.ExpectScale(key, expectations.Create, name)
+			}
+
+			_, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: namespace, Name: name}})
+			require.NoError(t, err)
+
+			got := &agentsv1alpha1.Checkpoint{}
+			require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: name + "-cp"}, got))
+			assert.Contains(t, got.Finalizers, agentsv1alpha1.CheckpointFinalizer)
+			assert.Equal(t, tt.wantInUse, slices.Contains(got.Finalizers, agentsv1alpha1.CheckpointInUseFinalizer))
+		})
+	}
 }

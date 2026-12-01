@@ -17,7 +17,6 @@ COPY ../proto proto/
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o checkpoint-agent ./cmd/checkpoint-agent/
 
 FROM alpine:3.20
-RUN apk add --no-cache ca-certificates
 WORKDIR /
 COPY --from=builder /workspace/checkpoint-agent .
 # Runs as root on purpose: the agent talks to the CRI socket and owns a

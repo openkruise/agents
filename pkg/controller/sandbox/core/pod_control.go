@@ -72,7 +72,6 @@ type CreatePodArgs struct {
 	NewStatus        *agentsv1alpha1.SandboxStatus
 	PodTemplateDelta *runtime.RawExtension
 	CheckpointID     string
-	RemoteCheckpoint *agentsv1alpha1.Checkpoint
 	// AdvertiseRuntimeTLS opts this pod creation into the runtime HTTPS
 	// capability stamp (see stampRuntimeTLSAnnotation). Call sites that create
 	// a pod from the current template (first creation, recreate upgrade) set
@@ -95,6 +94,11 @@ type CreatePodArgs struct {
 	// checkpoint being restored is node-local, whose artifacts only exist on
 	// the node that wrote them.
 	RestoreNodeName string
+	// SharedCheckpoint is the checkpoint being restored when its artifacts
+	// live on shared storage. The pod is restricted to the checkpoint nodes,
+	// which mount that storage, and the checkpoint is marked in use before
+	// the pod is created so its artifacts outlive the Checkpoint CR.
+	SharedCheckpoint *agentsv1alpha1.Checkpoint
 }
 
 // PodControl manages Pod creation for sandbox controllers.
@@ -104,7 +108,6 @@ type PodControl struct {
 	generatePod               PodGenerateFunc
 	probeManager              *PodProbeManager
 	checkpointIDAnnotationKey string
-	prepareImage              string
 	// advertiseRuntimeTLS is the cluster-level switch for the runtime HTTPS
 	// capability stamp (see SetAdvertiseRuntimeTLS).
 	advertiseRuntimeTLS bool
@@ -117,7 +120,6 @@ func NewPodControl(cli client.Client, recorder record.EventRecorder, genFn PodGe
 		recorder:     recorder,
 		generatePod:  genFn,
 		probeManager: NewPodProbeManager(cli, recorder),
-		prepareImage: "registry.k8s.io/pause:3.10",
 	}
 }
 
@@ -195,7 +197,40 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		return nil, err
 	}
 
-	// Apply the checkpoint ID and node constraints after the delta so it cannot override them.
+	// Set checkpoint ID annotation for CheckpointRestore upgrade.
+	// The checkpoint controller uses this to restore the pod's writable layer.
+	// Only set the annotation when a custom key is configured via the controller flag.
+	if args.CheckpointID != "" && c.checkpointIDAnnotationKey != "" {
+		if pod.Annotations == nil {
+			pod.Annotations = map[string]string{}
+		}
+		pod.Annotations[c.checkpointIDAnnotationKey] = args.CheckpointID
+	}
+
+	// A node-local checkpoint can only be restored where its artifacts live,
+	// so the pod is pinned to that node before creation.
+	if args.RestoreNodeName != "" {
+		pinPodToNode(pod, args.RestoreNodeName)
+	}
+
+	// A shared checkpoint can be restored on any node that mounts the shared
+	// storage, which is what the checkpoint node label asserts. Restoring
+	// relies on the checkpoint ID annotation, so a controller started without
+	// its key is refused instead of silently cold-starting the pod.
+	if args.SharedCheckpoint != nil {
+		if c.checkpointIDAnnotationKey == "" {
+			err := fmt.Errorf("restoring shared checkpoint %s requires --checkpoint-id-annotation-key", args.SharedCheckpoint.Name)
+			klog.FromContext(ctx).Error(err, "refusing to create pod", "sandbox", klog.KObj(box))
+			c.recorder.Event(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxReadyReasonPodCreateFailed, err.Error())
+			return nil, err
+		}
+		requirePodNodeAffinity(pod, corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{{
+			Key:      agentsv1alpha1.CheckpointNodeLabel,
+			Operator: corev1.NodeSelectorOpIn,
+			Values:   []string{"true"},
+		}}})
+	}
+
 	// Apply checkpoint pod template delta if present (resume path).
 	// The delta is best-effort: a malformed or otherwise unappliable delta must
 	// not block pod creation. Surface the failure via log + Warning event and
@@ -203,9 +238,6 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 	if args.PodTemplateDelta != nil {
 		klog.V(5).InfoS("Pod spec before checkpoint delta", "sandbox", klog.KObj(box), "pod", utils.DumpJson(pod), "delta", string(args.PodTemplateDelta.Raw))
 		if applyErr := checkpointutils.ApplyPodTemplateDelta(pod, *args.PodTemplateDelta); applyErr != nil {
-			if args.RemoteCheckpoint != nil {
-				return nil, fmt.Errorf("apply OSS checkpoint delta: %w", applyErr)
-			}
 			klog.FromContext(ctx).Error(applyErr, "failed to apply pod template delta from checkpoint, continuing without delta", "sandbox", klog.KObj(box))
 			c.recorder.Event(box, corev1.EventTypeWarning, "CheckpointApplyFailed",
 				fmt.Sprintf("Failed to apply checkpoint delta, continuing without it: %v", applyErr))
@@ -214,38 +246,22 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		}
 	}
 
-	if args.CheckpointID != "" && c.checkpointIDAnnotationKey != "" {
-		if pod.Annotations == nil {
-			pod.Annotations = map[string]string{}
-		}
-		pod.Annotations[c.checkpointIDAnnotationKey] = args.CheckpointID
-	}
-	delete(pod.Labels, agentsv1alpha1.CheckpointPrepareLabel)
-	delete(pod.Annotations, agentsv1alpha1.CheckpointPrepareSandboxAnnotation)
-	delete(pod.Annotations, agentsv1alpha1.CheckpointPrepareReadyAnnotation)
-	if args.RemoteCheckpoint != nil {
-		if args.CheckpointID == "" || args.CheckpointID != args.RemoteCheckpoint.Status.CheckpointId {
-			return nil, fmt.Errorf("OSS restore checkpoint ID mismatch")
-		}
-		if c.checkpointIDAnnotationKey == "" {
-			return nil, fmt.Errorf("OSS restore requires --checkpoint-id-annotation-key")
-		}
-		node, err := c.prepareRemoteCheckpoint(ctx, args.Box, pod, args.RemoteCheckpoint)
-		if err != nil {
-			return nil, err
-		}
-		args.RestoreNodeName = node
-	}
-	if args.RestoreNodeName != "" {
-		pinPodToNode(pod, args.RestoreNodeName)
-	}
-
 	// Stamp the runtime HTTPS capability onto the sandbox before the pod is
 	// created: if the stamp fails the pod is not created and the whole creation
 	// is retried, so a live pod always implies a sandbox that already
 	// advertises its capabilities.
 	if args.AdvertiseRuntimeTLS && c.advertiseRuntimeTLS {
 		if err := c.stampRuntimeTLSAnnotation(ctx, box); err != nil {
+			return nil, err
+		}
+	}
+
+	// Mark the shared checkpoint in use last, right before the pod exists:
+	// any earlier failure would leave the mark without a pod to justify it
+	// until the next reconcile releases it.
+	if args.SharedCheckpoint != nil {
+		if err := markCheckpointInUse(ctx, c.Client, args.SharedCheckpoint); err != nil {
+			klog.FromContext(ctx).Error(err, "failed to mark checkpoint in use", "sandbox", klog.KObj(box))
 			return nil, err
 		}
 	}
@@ -298,11 +314,18 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 // only reject. The requirement is ANDed into every existing term because
 // node selector terms are ORed against each other.
 func pinPodToNode(pod *corev1.Pod, nodeName string) {
-	req := corev1.NodeSelectorRequirement{
+	requirePodNodeAffinity(pod, corev1.NodeSelectorTerm{MatchFields: []corev1.NodeSelectorRequirement{{
 		Key:      "metadata.name",
 		Operator: corev1.NodeSelectorOpIn,
 		Values:   []string{nodeName},
-	}
+	}}})
+}
+
+// requirePodNodeAffinity ANDs the requirements of term into the pod's
+// required node affinity. Node selector terms are ORed against each other, so
+// the requirements are appended to every existing term rather than added as a
+// new one.
+func requirePodNodeAffinity(pod *corev1.Pod, term corev1.NodeSelectorTerm) {
 	if pod.Spec.Affinity == nil {
 		pod.Spec.Affinity = &corev1.Affinity{}
 	}
@@ -313,13 +336,14 @@ func pinPodToNode(pod *corev1.Pod, nodeName string) {
 	if nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil ||
 		len(nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms) == 0 {
 		nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = &corev1.NodeSelector{
-			NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{req}}},
+			NodeSelectorTerms: []corev1.NodeSelectorTerm{term},
 		}
 		return
 	}
 	terms := nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
 	for i := range terms {
-		terms[i].MatchFields = append(terms[i].MatchFields, req)
+		terms[i].MatchExpressions = append(terms[i].MatchExpressions, term.MatchExpressions...)
+		terms[i].MatchFields = append(terms[i].MatchFields, term.MatchFields...)
 	}
 }
 

@@ -25,10 +25,18 @@ const (
 	// CheckpointFinalizer is checkpoint finalizer
 	CheckpointFinalizer = "agents.kruise.io/checkpoint"
 
-	// Only the controller and node agent write preparation Pod references and readiness markers.
-	CheckpointPrepareLabel             = "agents.kruise.io/checkpoint-prepare"
-	CheckpointPrepareSandboxAnnotation = "agents.kruise.io/checkpoint-prepare-sandbox"
-	CheckpointPrepareReadyAnnotation   = "agents.kruise.io/checkpoint-prepare-ready"
+	// CheckpointInUseFinalizer is held by the Sandbox controller on a
+	// shared-storage checkpoint while a Pod restored from it may still read
+	// its artifacts. A restored VM keeps the memory file mapped for its whole
+	// lifetime, and on a network filesystem a file removed by another node is
+	// not kept alive by that mapping, so the node agent must not remove the
+	// artifacts until this finalizer is gone.
+	CheckpointInUseFinalizer = "agents.kruise.io/checkpoint-in-use"
+
+	// CheckpointNodeLabel marks the nodes that run the checkpoint agent. In
+	// shared storage mode it also asserts that the node mounts the shared
+	// checkpoint root, so a restore Pod is only scheduled onto such nodes.
+	CheckpointNodeLabel = "agents.kruise.io/checkpoint"
 
 	CheckpointPersistentContentPodInfo    = "podInfo"
 	CheckpointPersistentContentMemory     = "memory"
@@ -178,11 +186,6 @@ type CheckpointStatus struct {
 	// +kubebuilder:validation:Optional
 	CheckpointLocation *CheckpointSource `json:"checkpointLocation,omitempty"`
 
-	// RemoteDestination pins the remote destination selected during capture.
-	// Restore is not allowed until publication completes.
-	// +optional
-	RemoteDestination *RemoteCheckpointSource `json:"remoteDestination,omitempty"`
-
 	// CompletionTime is checkpoint completed time, and phase is Succeeded or Failed.
 	// +kubebuilder:validation:Optional
 	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
@@ -243,12 +246,6 @@ type RemoteCheckpointSource struct {
 	// Path is the artifact path relative to Endpoint.
 	// +kubebuilder:validation:MinLength=1
 	Path string `json:"path"`
-
-	// SHA256 is the OSS artifact manifest digest pinned by trusted Checkpoint status.
-	// It is optional for non-OSS backends and required for OSS restores.
-	// +optional
-	// +kubebuilder:validation:Pattern="^[a-f0-9]{64}$"
-	SHA256 string `json:"sha256,omitempty"`
 }
 
 // LocalCheckpointSource locates checkpoint artifacts on a node's local disk.
