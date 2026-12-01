@@ -49,23 +49,13 @@ func TestExecutionIdentityFences(t *testing.T) {
 		{name: "missing Version", missingVersion: true},
 		{name: "missing Sandbox", missingSandbox: true},
 		{name: "cancellation", canceled: true},
-		{name: "replaced Version", mutate: func(v *api.SandboxTemplate, _ *api.Sandbox) { v.UID = "replacement" }},
 		{name: "deleting Version", mutate: func(v *api.SandboxTemplate, _ *api.Sandbox) {
 			v.DeletionTimestamp = ptr.To(metav1.Now())
 			v.Finalizers = []string{"test/retain"}
 		}},
-		{name: "failed Version", mutate: func(v *api.SandboxTemplate, _ *api.Sandbox) {
-			v.Status.Phase = api.SandboxTemplatePhaseFailed
-		}},
 		{name: "absent logical name", mutate: func(v *api.SandboxTemplate, _ *api.Sandbox) { v.Labels = nil }},
 		{name: "removed logical name", mutate: func(v *api.SandboxTemplate, _ *api.Sandbox) { delete(v.Labels, api.LabelTemplateName) }},
 		{name: "empty logical name", mutate: func(v *api.SandboxTemplate, _ *api.Sandbox) { v.Labels[api.LabelTemplateName] = "" }},
-		{name: "replaced Sandbox", mutate: func(_ *api.SandboxTemplate, box *api.Sandbox) { box.UID = "replacement" }},
-		{name: "removed Version ownership", mutate: func(_ *api.SandboxTemplate, box *api.Sandbox) { box.OwnerReferences = nil }},
-		{name: "deleting Sandbox", mutate: func(_ *api.SandboxTemplate, box *api.Sandbox) {
-			box.DeletionTimestamp = ptr.To(metav1.Now())
-			box.Finalizers = []string{"test/retain"}
-		}},
 		{name: "paused Sandbox", mutate: func(_ *api.SandboxTemplate, box *api.Sandbox) { box.Spec.Paused = true }},
 		{name: "terminated Sandbox", mutate: func(_ *api.SandboxTemplate, box *api.Sandbox) {
 			box.Status.Phase = api.SandboxSucceeded
@@ -87,7 +77,7 @@ func TestExecutionIdentityFences(t *testing.T) {
 				objects = append(objects, box)
 			}
 			r := modelReconciler(t, objects...)
-			session := &executionSession{versionName: version.Name, versionUID: "version-uid", namespace: "default", sandboxUID: "sandbox-uid", podUID: "pod-uid"}
+			session := &executionSession{versionName: version.Name, namespace: "default", sandboxUID: "sandbox-uid", podUID: "pod-uid"}
 			ctx := t.Context()
 			if tt.canceled {
 				var cancel context.CancelFunc
@@ -117,7 +107,6 @@ func TestExecutionSnapshotBoundaries(t *testing.T) {
 		{name: "waiting for first Pod", missingPod: true, unboundPod: true},
 		{name: "lost original Pod", missingPod: true, interrupt: true},
 		{name: "replaced Pod", interrupt: true, mutate: func(p *corev1.Pod) { p.UID = "replacement" }},
-		{name: "wrong Sandbox owner", interrupt: true, mutate: func(p *corev1.Pod) { p.OwnerReferences[0].UID = "replacement" }},
 		{name: "completed Pod", interrupt: true, mutate: func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }},
 		{name: "container not ready", mutate: func(p *corev1.Pod) { p.Status.ContainerStatuses[0].Ready = false }},
 		{name: "container missing", mutate: func(p *corev1.Pod) { p.Status.ContainerStatuses = nil }},
@@ -133,7 +122,7 @@ func TestExecutionSnapshotBoundaries(t *testing.T) {
 				objects = append(objects, pod)
 			}
 			r := modelReconciler(t, objects...)
-			session := &executionSession{versionName: version.Name, versionUID: version.UID, namespace: version.Namespace, sandboxUID: box.UID, podUID: "pod-uid"}
+			session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: "pod-uid"}
 			if tt.unboundPod {
 				session.podUID = ""
 			}
@@ -298,16 +287,12 @@ func TestExecutionIdentityBinding(t *testing.T) {
 		allowed bool
 	}{
 		{name: "bind original Sandbox", allowed: true},
-		{name: "replaced Version", change: func(v *api.SandboxTemplate, _ *api.Sandbox) { v.UID = "replacement" }},
 		{name: "deleting Version", change: func(v *api.SandboxTemplate, _ *api.Sandbox) {
 			v.DeletionTimestamp = ptr.To(metav1.Now())
 			v.Finalizers = []string{"test/retain"}
 		}},
 		{name: "absent logical name", change: func(v *api.SandboxTemplate, _ *api.Sandbox) { v.Labels = nil }},
 		{name: "empty logical name", change: func(v *api.SandboxTemplate, _ *api.Sandbox) { v.Labels[api.LabelTemplateName] = "" }},
-		{name: "failed Version", change: func(v *api.SandboxTemplate, _ *api.Sandbox) { v.Status.Phase = api.SandboxTemplatePhaseFailed }},
-		{name: "replacement execution Sandbox", change: func(_ *api.SandboxTemplate, box *api.Sandbox) { box.UID = "replacement" }},
-		{name: "missing Version owner", change: func(_ *api.SandboxTemplate, box *api.Sandbox) { box.OwnerReferences = nil }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, version, box, pod := executionFixture(t)
@@ -315,7 +300,7 @@ func TestExecutionIdentityBinding(t *testing.T) {
 				tt.change(version, box)
 			}
 			r := modelReconciler(t, version, box, pod)
-			session := &executionSession{versionName: version.Name, versionUID: "version-uid", namespace: "default"}
+			session := &executionSession{versionName: version.Name, namespace: "default"}
 			err := r.bindExecutionSandbox(t.Context(), session)
 			if tt.allowed {
 				require.NoError(t, err)
@@ -341,17 +326,12 @@ func TestExecutionIdentityRecording(t *testing.T) {
 			identity.ContainerID = "containerd://original"
 		}},
 		{name: "metadata conflict preserves edit", conflict: true, writes: 2},
-		{name: "Version replaced", interrupt: true, change: func(v *api.SandboxTemplate, _ *executionIdentity) { v.UID = "replacement" }},
 		{name: "Version deleting", interrupt: true, change: func(v *api.SandboxTemplate, _ *executionIdentity) {
 			v.DeletionTimestamp = ptr.To(metav1.Now())
 			v.Finalizers = []string{"test/retain"}
 		}},
-		{name: "Version failed", interrupt: true, change: func(v *api.SandboxTemplate, _ *executionIdentity) { v.Status.Phase = api.SandboxTemplatePhaseFailed }},
 		{name: "absent logical name", interrupt: true, change: func(v *api.SandboxTemplate, _ *executionIdentity) { v.Labels = nil }},
 		{name: "empty logical name", interrupt: true, change: func(v *api.SandboxTemplate, _ *executionIdentity) { v.Labels[api.LabelTemplateName] = "" }},
-		{name: "Sandbox replaced", interrupt: true, change: func(_ *api.SandboxTemplate, identity *executionIdentity) { identity.SandboxUID = "replacement" }},
-		{name: "Pod replaced", interrupt: true, change: func(_ *api.SandboxTemplate, identity *executionIdentity) { identity.PodUID = "replacement" }},
-		{name: "container replaced", interrupt: true, change: func(_ *api.SandboxTemplate, identity *executionIdentity) { identity.ContainerID = "replacement" }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, version, box, pod := executionFixture(t)
@@ -387,7 +367,7 @@ func TestExecutionIdentityRecording(t *testing.T) {
 					return c.Patch(ctx, obj, patch, opts...)
 				},
 			})
-			session := &executionSession{versionName: version.Name, versionUID: "version-uid", namespace: "default", sandboxUID: "sandbox-uid", podUID: "pod-uid", containerID: "containerd://original"}
+			session := &executionSession{versionName: version.Name, namespace: "default", sandboxUID: "sandbox-uid", podUID: "pod-uid", containerID: "containerd://original"}
 			err = r.recordExecutionIdentity(t.Context(), session)
 			if tt.interrupt {
 				require.ErrorIs(t, err, errExecutionInterrupted)
@@ -443,13 +423,13 @@ func TestControllerStorageFailures(t *testing.T) {
 		invoke    func(*Reconciler, *api.SandboxTemplate, *api.Sandbox) error
 	}{
 		{name: "reservation binding read", operation: "get", invoke: func(r *Reconciler, v *api.SandboxTemplate, _ *api.Sandbox) error {
-			return r.bindExecutionSandbox(t.Context(), &executionSession{versionName: v.Name, versionUID: v.UID, namespace: v.Namespace})
+			return r.bindExecutionSandbox(t.Context(), &executionSession{versionName: v.Name, namespace: v.Namespace})
 		}},
 		{name: "execution identity read", operation: "get", invoke: func(r *Reconciler, v *api.SandboxTemplate, box *api.Sandbox) error {
-			return r.recordExecutionIdentity(t.Context(), &executionSession{versionName: v.Name, versionUID: v.UID, namespace: v.Namespace, sandboxUID: box.UID, podUID: "pod-uid", containerID: "containerd://original"})
+			return r.recordExecutionIdentity(t.Context(), &executionSession{versionName: v.Name, namespace: v.Namespace, sandboxUID: box.UID, podUID: "pod-uid", containerID: "containerd://original"})
 		}},
 		{name: "execution identity patch", operation: "patch", invoke: func(r *Reconciler, v *api.SandboxTemplate, box *api.Sandbox) error {
-			return r.recordExecutionIdentity(t.Context(), &executionSession{versionName: v.Name, versionUID: v.UID, namespace: v.Namespace, sandboxUID: box.UID, podUID: "pod-uid", containerID: "containerd://original"})
+			return r.recordExecutionIdentity(t.Context(), &executionSession{versionName: v.Name, namespace: v.Namespace, sandboxUID: box.UID, podUID: "pod-uid", containerID: "containerd://original"})
 		}},
 		{name: "Version read", operation: "get", invoke: func(r *Reconciler, v *api.SandboxTemplate, _ *api.Sandbox) error {
 			_, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(v)})

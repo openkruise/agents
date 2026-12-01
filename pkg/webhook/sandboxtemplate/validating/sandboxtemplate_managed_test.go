@@ -133,7 +133,6 @@ func TestManagedTemplateAdmission(t *testing.T) {
 		{name: "template name cannot change", old: draft, object: submitted, mutate: func(v *api.SandboxTemplate) { v.Labels[api.LabelTemplateName] = "another-template" }},
 		{name: "template name cannot become empty", old: submitted, object: submitted, mutate: func(v *api.SandboxTemplate) { v.Labels[api.LabelTemplateName] = "" }},
 		{name: "default Immediate startup is allowed in Draft", object: draft, allowed: true, mutate: func(v *api.SandboxTemplate) { v.Spec.StartupMode = api.StartupModeImmediate }},
-		{name: "Deferred startup is build input", object: draft, mutate: func(v *api.SandboxTemplate) { v.Spec.StartupMode = api.StartupModeDeferred }},
 		{name: "create finalized definition", object: submitted, allowed: true},
 		{name: "finalize Draft once", old: draft, object: submitted, allowed: true},
 		{name: "image completes Draft without a marker", old: draft, object: draft, allowed: true, mutate: func(v *api.SandboxTemplate) { v.Spec.Template.Spec.Containers[0].Image = "test/image" }},

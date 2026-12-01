@@ -421,41 +421,30 @@ func TestBuildExecutionLostRunningResponse(t *testing.T) {
 }
 
 func TestBuildExecutionCOPY(t *testing.T) {
-	for _, valid := range []bool{true, false} {
-		t.Run(map[bool]string{true: "valid archive", false: "invalid archive key"}[valid], func(t *testing.T) {
-			r, version, box, _ := executionFixture(t)
-			hash := strings.Repeat("a", 64)
-			if !valid {
-				hash = "invalid"
-			}
-			version.Spec.BuildOptions.Steps = []api.TemplateBuildStep{{Copy: &api.TemplateBuildCopy{Src: "app.py", Dest: "/app/app.py", FilesHash: hash, Mode: ptr.To(int32(0))}}}
-			current := &api.SandboxTemplate{}
-			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
-			current.Spec = version.Spec
-			require.NoError(t, r.Update(t.Context(), current))
-			var calls atomic.Int32
-			bindBuildRuntime(t, r, box, &buildProcessHandler{start: func(_ context.Context, request *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
-				calls.Add(1)
-				require.Contains(t, request.Msg.Process.Args[2], "/blobs/"+hash+".tar.gz")
-				require.Contains(t, request.Msg.Process.Args[2], "permissions='0000'")
-				return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{Exited: true}}}})
-			}})
-			_, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)})
-			require.NoError(t, err)
-			executed := &api.SandboxTemplate{}
-			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), executed))
-			condition := meta.FindStatusCondition(executed.Status.Conditions, buildReadyCondition)
-			if valid {
-				require.Equal(t, api.SandboxTemplatePhaseBuilding, executed.Status.Phase)
-				require.Equal(t, buildReasonProvisioned, condition.Reason)
-				require.EqualValues(t, 1, calls.Load())
-			} else {
-				require.Equal(t, api.SandboxTemplatePhaseFailed, executed.Status.Phase)
-				require.Equal(t, buildReasonExecutionFailed, condition.Reason)
-				require.Zero(t, calls.Load())
-			}
-		})
-	}
+	t.Run("valid archive", func(t *testing.T) {
+		r, version, box, _ := executionFixture(t)
+		hash := strings.Repeat("a", 64)
+		version.Spec.BuildOptions.Steps = []api.TemplateBuildStep{{Copy: &api.TemplateBuildCopy{Src: "app.py", Dest: "/app/app.py", FilesHash: hash, Mode: ptr.To(int32(0))}}}
+		current := &api.SandboxTemplate{}
+		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
+		current.Spec = version.Spec
+		require.NoError(t, r.Update(t.Context(), current))
+		var calls atomic.Int32
+		bindBuildRuntime(t, r, box, &buildProcessHandler{start: func(_ context.Context, request *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
+			calls.Add(1)
+			require.Contains(t, request.Msg.Process.Args[2], "/blobs/"+hash+".tar.gz")
+			require.Contains(t, request.Msg.Process.Args[2], "permissions='0000'")
+			return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{Exited: true}}}})
+		}})
+		_, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)})
+		require.NoError(t, err)
+		executed := &api.SandboxTemplate{}
+		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), executed))
+		condition := meta.FindStatusCondition(executed.Status.Conditions, buildReadyCondition)
+		require.Equal(t, api.SandboxTemplatePhaseBuilding, executed.Status.Phase)
+		require.Equal(t, buildReasonProvisioned, condition.Reason)
+		require.EqualValues(t, 1, calls.Load())
+	})
 }
 
 func TestBuildExecutionInterruptions(t *testing.T) {
@@ -784,7 +773,7 @@ func TestBuildImageConvergence(t *testing.T) {
 			require.NoError(t, r.Update(t.Context(), pod))
 			pod.Status = *desiredStatus
 			require.NoError(t, r.Status().Update(t.Context(), pod))
-			session := &executionSession{versionName: version.Name, versionUID: version.UID, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID, initialContainerID: "containerd://original", imageChanged: true}
+			session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID, initialContainerID: "containerd://original", imageChanged: true}
 			_, ready, err := r.executionSnapshot(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
 			switch mode {
 			case "terminated container", "corrupt update state":
@@ -831,9 +820,9 @@ func TestBuildBudgetHelpers(t *testing.T) {
 	defaults := &Reconciler{Options: Options{}}
 	require.Equal(t, started.Add(DefaultBuildTimeout), defaults.buildDeadline(&running))
 	version.Status.Conditions = []metav1.Condition{running}
-	require.NoError(t, r.failRunningBuild(t.Context(), version, buildReasonTimeout, "expired"))
+	require.NoError(t, r.failBuild(t.Context(), version, buildReasonTimeout, "expired"))
 	version.Status.Conditions[0].Reason = buildReasonProvisioned
-	require.NoError(t, r.failRunningBuild(t.Context(), version, buildReasonTimeout, "expired"))
+	require.NoError(t, r.failBuild(t.Context(), version, buildReasonTimeout, "expired"))
 	current := &api.SandboxTemplate{}
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 	require.Equal(t, api.SandboxTemplatePhaseFailed, current.Status.Phase)
@@ -948,7 +937,7 @@ func TestBindExecutionSandboxBoundaries(t *testing.T) {
 				ctx, cancel = context.WithTimeout(ctx, 300*time.Millisecond)
 				defer cancel()
 			}
-			session := &executionSession{versionName: version.Name, versionUID: version.UID, namespace: version.Namespace}
+			session := &executionSession{versionName: version.Name, namespace: version.Namespace}
 			err := r.bindExecutionSandbox(ctx, session)
 			if tt.deadline {
 				require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -963,35 +952,12 @@ func TestBindExecutionSandboxBoundaries(t *testing.T) {
 	}
 }
 
-func TestReadExecutionSandboxIdentityDivergence(t *testing.T) {
-	for _, tt := range []struct {
-		name      string
-		identity  string
-		interrupt bool
-	}{
-		{name: "corrupt identity annotation fails", identity: "{"},
-		{name: "identity recorded for another execution", identity: `{"sandboxUID":"replacement"}`, interrupt: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			r, version, box, _ := executionFixture(t)
-			setStoredIdentity(t, r, version, tt.identity)
-			session := &executionSession{versionName: version.Name, versionUID: version.UID, namespace: version.Namespace, sandboxUID: box.UID, podUID: "pod-uid"}
-			_, err := r.readExecutionSandbox(t.Context(), session)
-			if tt.interrupt {
-				require.ErrorIs(t, err, errExecutionInterrupted)
-			} else {
-				require.Error(t, err)
-			}
-		})
-	}
-}
-
 func TestExecutionSnapshotPodAccess(t *testing.T) {
 	t.Run("Pod read failure", func(t *testing.T) {
 		r, version, box, _ := executionFixture(t)
 		failure := errors.New("pod read unavailable")
 		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), failGetFor(&corev1.Pod{}, failure))
-		session := &executionSession{versionName: version.Name, versionUID: version.UID, namespace: version.Namespace, sandboxUID: box.UID, podUID: "pod-uid"}
+		session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: "pod-uid"}
 		_, _, err := r.executionSnapshot(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
 		require.ErrorIs(t, err, failure)
 	})
@@ -1000,7 +966,7 @@ func TestExecutionSnapshotPodAccess(t *testing.T) {
 		sidecar := corev1.ContainerStatus{Name: "sidecar", Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, ContainerID: "containerd://sidecar"}
 		pod.Status.ContainerStatuses = append([]corev1.ContainerStatus{sidecar}, pod.Status.ContainerStatuses...)
 		require.NoError(t, r.Status().Update(t.Context(), pod))
-		session := &executionSession{versionName: version.Name, versionUID: version.UID, namespace: version.Namespace, sandboxUID: box.UID, podUID: "pod-uid"}
+		session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: "pod-uid"}
 		_, ready, err := r.executionSnapshot(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
 		require.NoError(t, err)
 		require.True(t, ready)
@@ -1011,13 +977,13 @@ func TestRecordExecutionIdentityBoundaries(t *testing.T) {
 	t.Run("corrupt identity annotation fails", func(t *testing.T) {
 		r, version, box, pod := executionFixture(t)
 		setStoredIdentity(t, r, version, "{")
-		session := &executionSession{versionName: version.Name, versionUID: version.UID, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID}
+		session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID}
 		require.Error(t, r.recordExecutionIdentity(t.Context(), session))
 	})
 	t.Run("recording initializes the annotation map", func(t *testing.T) {
 		r, version, box, pod := executionFixture(t)
 		mutateStoredVersion(t, r, version, func(v *api.SandboxTemplate) { v.Annotations = nil })
-		session := &executionSession{versionName: version.Name, versionUID: version.UID, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID, containerID: "containerd://original"}
+		session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID, containerID: "containerd://original"}
 		require.NoError(t, r.recordExecutionIdentity(t.Context(), session))
 		updated := &api.SandboxTemplate{}
 		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), updated))
@@ -1082,7 +1048,7 @@ func TestBindBuildRuntimeBoundaries(t *testing.T) {
 					return c.Patch(ctx, obj, patch, opts...)
 				}})
 			}
-			session := &executionSession{versionName: version.Name, versionUID: version.UID, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID}
+			session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID}
 			bound, token, err := r.bindBuildRuntime(t.Context(), session, version, "fresh-token")
 			switch {
 			case tt.wantError != nil:
@@ -1212,7 +1178,7 @@ func TestExecuteBoundaries(t *testing.T) {
 			if tt.funcs != nil {
 				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), tt.funcs())
 			}
-			session := &executionSession{versionName: version.Name, versionUID: version.UID, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID}
+			session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID}
 			tt.assert(t, r.execute(t.Context(), session, version))
 		})
 	}

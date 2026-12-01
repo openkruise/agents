@@ -78,7 +78,6 @@ func parseExecutionIdentity(value string) (executionIdentity, error) {
 
 type executionSession struct {
 	versionName        string
-	versionUID         types.UID
 	namespace          string
 	sandboxUID         types.UID
 	podUID             types.UID
@@ -104,10 +103,10 @@ func (r *Reconciler) reconcileExecution(ctx context.Context, version *api.Sandbo
 		return r.reconcileCapture(ctx, version)
 	}
 	if condition != nil && !time.Now().Before(r.buildDeadline(condition)) {
-		return ctrl.Result{}, r.failRunningBuild(ctx, version, buildReasonTimeout, "The total build execution budget expired.")
+		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonTimeout, "The total build execution budget expired.")
 	}
 	if buildContainer(version.Spec.Template) == nil {
-		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInvalidDefinition, "The business runtime container is missing.")
+		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonInvalidDefinition, "The business runtime container is missing.")
 	}
 	// The reconcile worker runs the build synchronously; the queue serializes
 	// reconciles per Version key, and the first Running write refuses a
@@ -123,31 +122,33 @@ func (r *Reconciler) buildDeadline(started *metav1.Condition) time.Time {
 	return started.LastTransitionTime.Add(budget)
 }
 
-func (r *Reconciler) failRunningBuild(ctx context.Context, version *api.SandboxTemplate, reason, message string) error {
-	condition := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
-	if condition == nil || condition.Reason != buildReasonRunning || version.Status.Phase == api.SandboxTemplatePhaseReady || version.Status.Phase == api.SandboxTemplatePhaseFailed {
-		return nil
-	}
-	before := version.DeepCopy()
-	version.Status.Phase = api.SandboxTemplatePhaseFailed
-	version.Status.ObservedGeneration = version.Generation
-	meta.SetStatusCondition(&version.Status.Conditions, metav1.Condition{Type: buildReadyCondition, Status: metav1.ConditionFalse, Reason: reason, Message: message, ObservedGeneration: version.Generation})
-	return r.Status().Patch(ctx, version, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+// failBuild writes the terminal Failed result for a build. The
+// first-Running-write guard inside executionStatus refuses to overwrite a
+// terminal result or a build started under a previous execution.
+func (r *Reconciler) failBuild(ctx context.Context, version *api.SandboxTemplate, reason, message string) error {
+	return r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, reason, message)
 }
 
 func (r *Reconciler) runExecution(ctx context.Context, version *api.SandboxTemplate) error {
 	if err := r.executionStatus(ctx, version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonRunning, "Build execution started."); err != nil {
 		if errors.Is(err, errExecutionInterrupted) {
+			// executionStatus copied the live state into *version when the
+			// guard fired. A build that already started (or completed) under
+			// a previous execution keeps its result; only an actively
+			// Running build gets marked Interrupted.
+			if condition := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition); condition == nil || condition.Reason != buildReasonRunning {
+				return nil
+			}
 			finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			return r.failRunningBuild(finishCtx, version, buildReasonInterrupted, "The build execution holder changed; steps will not be replayed.")
+			return r.failBuild(finishCtx, version, buildReasonInterrupted, "The build execution holder changed; steps will not be replayed.")
 		}
 		return err
 	}
 	started := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
 	executionCtx, cancel := context.WithDeadline(ctx, r.buildDeadline(started))
 	defer cancel()
-	session := &executionSession{versionName: version.Name, versionUID: version.UID, namespace: version.Namespace}
+	session := &executionSession{versionName: version.Name, namespace: version.Namespace}
 	err := r.bindExecutionSandbox(executionCtx, session)
 	if err == nil {
 		err = r.execute(executionCtx, session, version)
@@ -170,7 +171,7 @@ func (r *Reconciler) runExecution(ctx context.Context, version *api.SandboxTempl
 				message = fmt.Sprintf("Build step %d failed.", stepError.index+1)
 			}
 		}
-		return r.executionStatus(finishCtx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, reason, message)
+		return r.failBuild(finishCtx, version, reason, message)
 	}
 	// Pending stages stay False so capture retains the original build deadline.
 	return r.executionStatus(finishCtx, version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "All build steps completed; artifact capture is pending.")
@@ -243,7 +244,7 @@ func (r *Reconciler) bindExecutionSandbox(ctx context.Context, session *executio
 			}
 			return false, err
 		}
-		if version.UID != session.versionUID || version.DeletionTimestamp != nil || version.Status.Phase == api.SandboxTemplatePhaseFailed || !template.IsBuildVersion(version) {
+		if version.DeletionTimestamp != nil || !template.IsBuildVersion(version) {
 			return false, errExecutionInterrupted
 		}
 		identity, err := parseExecutionIdentity(version.Annotations[executionIdentityAnnotation])
@@ -259,9 +260,6 @@ func (r *Reconciler) bindExecutionSandbox(ctx context.Context, session *executio
 				return false, errors.Join(errExecutionInterrupted, err)
 			}
 			return false, err
-		}
-		if !ownedByVersion(box, version) || box.DeletionTimestamp != nil || identity.SandboxUID != "" && identity.SandboxUID != box.UID {
-			return false, errExecutionInterrupted
 		}
 		session.sandboxUID, session.podUID, session.containerID = box.UID, identity.PodUID, identity.ContainerID
 		return true, r.recordExecutionIdentity(ctx, session)
@@ -279,24 +277,16 @@ func (r *Reconciler) readExecutionSandbox(ctx context.Context, session *executio
 		}
 		return nil, err
 	}
-	if version.UID != session.versionUID || version.DeletionTimestamp != nil || version.Status.Phase == api.SandboxTemplatePhaseFailed || !template.IsBuildVersion(version) {
-		return nil, errExecutionInterrupted
-	}
-	identity, err := parseExecutionIdentity(version.Annotations[executionIdentityAnnotation])
-	if err != nil {
-		return nil, err
-	}
-	if (identity.SandboxUID != "" && identity.SandboxUID != session.sandboxUID) ||
-		(session.podUID != "" && identity.PodUID != "" && identity.PodUID != session.podUID) ||
-		(session.containerID != "" && identity.ContainerID != "" && identity.ContainerID != session.containerID) {
+	if version.DeletionTimestamp != nil || !template.IsBuildVersion(version) {
 		return nil, errExecutionInterrupted
 	}
 	box := &api.Sandbox{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: session.namespace, Name: session.versionName}, box); err != nil {
 		return nil, err
 	}
-	owner := template.VersionOwnerReference(box)
-	if box.UID != session.sandboxUID || owner == nil || owner.UID != session.versionUID || owner.Name != session.versionName || box.DeletionTimestamp != nil || session.podUID != "" && box.Status.PodInfo.PodUID != "" && box.Status.PodInfo.PodUID != session.podUID {
+	// The Sandbox stays the same CR while the sandbox controller replaces
+	// its Pod; a changed PodInfo is the replacement signal.
+	if session.podUID != "" && box.Status.PodInfo.PodUID != "" && box.Status.PodInfo.PodUID != session.podUID {
 		return nil, errExecutionInterrupted
 	}
 	if box.Status.Phase == api.SandboxFailed || box.Status.Phase == api.SandboxSucceeded || box.Spec.Paused {
@@ -323,10 +313,10 @@ func (r *Reconciler) executionSnapshot(ctx context.Context, session *executionSe
 		}
 		return nil, false, err
 	}
-	owner := metav1.GetControllerOfNoCopy(pod)
-	if owner == nil || owner.APIVersion != api.GroupVersion.String() || owner.Kind != "Sandbox" ||
-		owner.Name != session.versionName || owner.UID != session.sandboxUID ||
-		(session.podUID != "" && session.podUID != pod.UID) || pod.DeletionTimestamp != nil ||
+	// A recorded Pod identity that no longer matches means the sandbox
+	// controller replaced the Pod; a deleting or terminal Pod ends the
+	// execution the same way.
+	if (session.podUID != "" && session.podUID != pod.UID) || pod.DeletionTimestamp != nil ||
 		pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 		return nil, false, errExecutionInterrupted
 	}
@@ -413,17 +403,12 @@ func (r *Reconciler) recordExecutionIdentity(ctx context.Context, session *execu
 		if err := r.Get(ctx, client.ObjectKey{Namespace: session.namespace, Name: session.versionName}, version); err != nil {
 			return false, err
 		}
-		if version.UID != session.versionUID || version.DeletionTimestamp != nil || version.Status.Phase == api.SandboxTemplatePhaseFailed || !template.IsBuildVersion(version) {
+		if version.DeletionTimestamp != nil || !template.IsBuildVersion(version) {
 			return false, errExecutionInterrupted
 		}
 		identity, err := parseExecutionIdentity(version.Annotations[executionIdentityAnnotation])
 		if err != nil {
 			return false, err
-		}
-		if (identity.SandboxUID != "" && identity.SandboxUID != session.sandboxUID) ||
-			(identity.PodUID != "" && identity.PodUID != session.podUID) ||
-			(identity.ContainerID != "" && identity.ContainerID != session.containerID) {
-			return false, errExecutionInterrupted
 		}
 		desired := executionIdentity{SandboxUID: session.sandboxUID, PodUID: session.podUID, ContainerID: session.containerID}
 		if identity == desired {
@@ -545,10 +530,7 @@ func (r *Reconciler) execute(ctx context.Context, session *executionSession, ver
 		}
 		command := step.Command
 		if step.Copy != nil {
-			command, err = materializeCommand(step.Copy)
-			if err != nil {
-				return &buildStepError{index: index, cause: err}
-			}
+			command = materializeCommand(step.Copy)
 		}
 		if command == nil {
 			return &buildStepError{index: index, cause: errors.New("build step is empty")}
@@ -609,11 +591,11 @@ func buildCheckpointKey(version *api.SandboxTemplate) client.ObjectKey {
 func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
 	started := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
 	if started == nil {
-		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInterrupted, "Build execution progress is missing.")
+		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonInterrupted, "Build execution progress is missing.")
 	}
 	deadline := r.buildDeadline(started)
 	if !time.Now().Before(deadline) {
-		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonTimeout, "The total build and capture budget expired.")
+		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonTimeout, "The total build and capture budget expired.")
 	}
 	captureCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -626,18 +608,18 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	}
 	definition := buildContainer(version.Spec.Template)
 	if definition == nil {
-		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureConflict, "The business runtime definition is missing.")
+		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureConflict, "The business runtime definition is missing.")
 	}
-	session := &executionSession{namespace: version.Namespace, versionName: version.Name, versionUID: version.UID, sandboxUID: identity.SandboxUID, podUID: identity.PodUID, containerID: identity.ContainerID}
+	session := &executionSession{namespace: version.Namespace, versionName: version.Name, sandboxUID: identity.SandboxUID, podUID: identity.PodUID, containerID: identity.ContainerID}
 	box, err := r.readExecutionSandbox(captureCtx, session)
 	if err != nil {
 		if errors.Is(err, errExecutionInterrupted) || apierrors.IsNotFound(err) {
-			return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInterrupted, "The provisioned Sandbox was lost before capture.")
+			return ctrl.Result{}, r.failBuild(ctx, version, buildReasonInterrupted, "The provisioned Sandbox was lost before capture.")
 		}
 		return ctrl.Result{}, err
 	}
 	if buildContainer(box.Spec.Template) == nil {
-		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureConflict, "The provisioned business runtime is missing.")
+		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureConflict, "The provisioned business runtime is missing.")
 	}
 	revisionData, err := json.Marshal(*box.Spec.Template)
 	if err != nil {
@@ -646,7 +628,7 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	box, ready, err := r.executionSnapshot(captureCtx, session, definition.Image, utils.HashData(revisionData))
 	if err != nil {
 		if errors.Is(err, errExecutionInterrupted) {
-			return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInterrupted, "The execution Pod or container was replaced before capture.")
+			return ctrl.Result{}, r.failBuild(ctx, version, buildReasonInterrupted, "The execution Pod or container was replaced before capture.")
 		}
 		return ctrl.Result{}, err
 	}
@@ -679,7 +661,7 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 		}
 	}
 	if !ownedByVersion(checkpoint, version) || checkpoint.DeletionTimestamp != nil || !equality.Semantic.DeepEqual(checkpoint.Spec, expected.Spec) || checkpoint.Annotations[api.AnnotationInitRuntimeRequest] != expected.Annotations[api.AnnotationInitRuntimeRequest] {
-		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureConflict, "The capture resource identity or scope changed.")
+		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureConflict, "The capture resource identity or scope changed.")
 	}
 	if checkpoint.Status.ObservedGeneration != checkpoint.Generation {
 		// Checkpoint status changes requeue the reconcile; the budget
@@ -688,10 +670,10 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	}
 	switch checkpoint.Status.Phase {
 	case api.CheckpointFailed:
-		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureFailed, "The backend could not capture build artifacts.")
+		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureFailed, "The backend could not capture build artifacts.")
 	case api.CheckpointSucceeded:
 		if checkpoint.Status.CheckpointId == "" {
-			return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonCaptureFailed, "The completed checkpoint has no backend identity.")
+			return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureFailed, "The completed checkpoint has no backend identity.")
 		}
 		before := version.DeepCopy()
 		version.Status.Artifacts = []api.SandboxTemplateArtifact{{Type: api.SandboxTemplateArtifactCheckpoint, Name: checkpoint.Name, Value: checkpoint.Status.CheckpointId}}

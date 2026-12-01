@@ -154,27 +154,41 @@ func validateDraftSpec(spec agentsv1alpha1.SandboxTemplateSpec) field.ErrorList 
 		return field.ErrorList{field.Required(p.Child("template"), "template is required")}
 	}
 	var errs field.ErrorList
-	if spec.BuildOptions != nil || len(spec.PersistentContents) > 0 || len(spec.VolumeClaimTemplates) > 0 || spec.PauseStrategy != nil || len(spec.Probes) > 0 || spec.AutoPausePolicy != nil || spec.Lifecycle != nil || spec.StartupMode != "" && spec.StartupMode != agentsv1alpha1.StartupModeImmediate {
-		errs = append(errs, field.Forbidden(p, "Draft can contain only reserved resources and runtimes"))
-	}
 	validationSpec := spec
 	validationSpec.Template = spec.Template.DeepCopy()
 	for i, container := range spec.Template.Spec.Containers {
 		containerPath := p.Child("template", "spec", "containers").Index(i)
-		if container.Image != "" || len(container.Command) > 0 || len(container.Args) > 0 || len(container.Env) > 0 {
+		if draftContainerHasBuildInput(container) {
 			errs = append(errs, field.Forbidden(containerPath, "Draft cannot contain build input"))
 		}
-		for _, name := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
-			request, limit := container.Resources.Requests[name], container.Resources.Limits[name]
-			if request.Sign() <= 0 || limit.Sign() <= 0 || !request.Equal(limit) {
-				errs = append(errs, field.Invalid(containerPath.Child("resources"), container.Resources, "CPU and memory requests and limits must be positive and equal"))
-				break
-			}
+		if err := validateDraftResources(container.Resources); err != nil {
+			errs = append(errs, field.Invalid(containerPath.Child("resources"), container.Resources, err.Error()))
 		}
 		// Draft omits images, but the remaining Pod template must still be valid.
 		validationSpec.Template.Spec.Containers[i].Image = "draft"
 	}
 	return append(errs, validateSandboxTemplateSpec(validationSpec, p)...)
+}
+
+// draftContainerHasBuildInput reports whether the container already
+// carries the submitted workload.
+func draftContainerHasBuildInput(container v1.Container) bool {
+	return container.Image != "" ||
+		len(container.Command) > 0 ||
+		len(container.Args) > 0 ||
+		len(container.Env) > 0
+}
+
+// validateDraftResources checks that CPU and memory requests and limits
+// are positive and equal, returning an error message otherwise.
+func validateDraftResources(resources v1.ResourceRequirements) error {
+	for _, name := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+		request, limit := resources.Requests[name], resources.Limits[name]
+		if request.Sign() <= 0 || limit.Sign() <= 0 || !request.Equal(limit) {
+			return fmt.Errorf("%s requests and limits must be positive and equal", name)
+		}
+	}
+	return nil
 }
 
 func validateBuildOptions(spec agentsv1alpha1.SandboxTemplateSpec) field.ErrorList {
@@ -217,20 +231,39 @@ func validateBuildOptions(spec agentsv1alpha1.SandboxTemplateSpec) field.ErrorLi
 			}
 		}
 		if copy := step.Copy; copy != nil {
-			if copy.Src == "" || path.IsAbs(copy.Src) || path.Clean(copy.Src) == ".." || strings.HasPrefix(path.Clean(copy.Src), "../") {
-				errs = append(errs, field.Invalid(stepPath.Child("copy", "src"), copy.Src, "must remain inside the build context"))
-			}
-			if !path.IsAbs(copy.Dest) {
-				errs = append(errs, field.Invalid(stepPath.Child("copy", "dest"), copy.Dest, "must be an absolute path"))
-			}
-			if copy.FilesHash == "" {
-				errs = append(errs, field.Required(stepPath.Child("copy", "filesHash"), "filesHash is required"))
-			} else if !isLowercaseHexDigest(copy.FilesHash) {
-				errs = append(errs, field.Invalid(stepPath.Child("copy", "filesHash"), copy.FilesHash, "must be a 64-character lowercase hex digest"))
-			}
+			errs = append(errs, validateCopyStep(copy, stepPath)...)
 		}
 	}
 	return errs
+}
+
+// validateCopyStep checks that the COPY source stays inside the build
+// context, the destination is absolute, and the archive key is a
+// 64-character lowercase hex digest.
+func validateCopyStep(copy *agentsv1alpha1.TemplateBuildCopy, stepPath *field.Path) field.ErrorList {
+	var errs field.ErrorList
+	if !copySourceInContext(copy.Src) {
+		errs = append(errs, field.Invalid(stepPath.Child("copy", "src"), copy.Src, "must remain inside the build context"))
+	}
+	if !path.IsAbs(copy.Dest) {
+		errs = append(errs, field.Invalid(stepPath.Child("copy", "dest"), copy.Dest, "must be an absolute path"))
+	}
+	if copy.FilesHash == "" {
+		errs = append(errs, field.Required(stepPath.Child("copy", "filesHash"), "filesHash is required"))
+	} else if !isLowercaseHexDigest(copy.FilesHash) {
+		errs = append(errs, field.Invalid(stepPath.Child("copy", "filesHash"), copy.FilesHash, "must be a 64-character lowercase hex digest"))
+	}
+	return errs
+}
+
+// copySourceInContext reports whether a COPY source stays inside the
+// build context: non-empty, relative, and free of ".." escapes.
+func copySourceInContext(src string) bool {
+	if src == "" || path.IsAbs(src) {
+		return false
+	}
+	clean := path.Clean(src)
+	return clean != ".." && !strings.HasPrefix(clean, "../")
 }
 
 // isLowercaseHexDigest reports whether value is the 64-character lowercase

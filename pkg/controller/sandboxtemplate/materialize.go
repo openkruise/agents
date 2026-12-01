@@ -35,28 +35,10 @@ func shellQuote(value string) string {
 // materializeCommand turns one COPY step into the command that runs the
 // embedded copy script: five named, shell-quoted assignments (archive,
 // targetPath, sourcePrefix, owner, permissions) followed by the static
-// script body. User input never enters the script text itself.
-func materializeCommand(copy *api.TemplateBuildCopy) (*api.TemplateBuildCommand, error) {
-	if len(copy.FilesHash) != 64 || copy.Src == "" || path.IsAbs(copy.Src) || path.Clean(copy.Src) == ".." || strings.HasPrefix(path.Clean(copy.Src), "../") || !path.IsAbs(copy.Dest) {
-		return nil, fmt.Errorf("invalid COPY paths or archive key")
-	}
-	for _, c := range copy.FilesHash {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return nil, fmt.Errorf("invalid COPY archive key")
-		}
-	}
-	prefix := copy.Src
-	segments := strings.Split(copy.Src, "/")
-	for index, segment := range segments {
-		if strings.ContainsAny(segment, "*?[") {
-			prefix = strings.Join(segments[:index], "/")
-			break
-		}
-	}
-	sourcePrefix := ""
-	if clean := path.Clean(prefix); clean != "." {
-		sourcePrefix = "/" + clean
-	}
+// script body. User input never enters the script text itself; the
+// webhook (failurePolicy: Fail) validates the COPY request before the
+// spec freezes, so this layer trusts the accepted definition.
+func materializeCommand(copy *api.TemplateBuildCopy) *api.TemplateBuildCommand {
 	owner := copy.User
 	if owner == "" {
 		owner = buildRootUser
@@ -67,8 +49,26 @@ func materializeCommand(copy *api.TemplateBuildCopy) (*api.TemplateBuildCommand,
 	}
 	command := "archive=" + shellQuote("/blobs/"+copy.FilesHash+".tar.gz") + "\n" +
 		"targetPath=" + shellQuote(copy.Dest) + "\n" +
-		"sourcePrefix=" + shellQuote(sourcePrefix) + "\n" +
+		"sourcePrefix=" + shellQuote(globPrefix(copy.Src)) + "\n" +
 		"owner=" + shellQuote(owner) + "\n" +
 		"permissions=" + shellQuote(permissions) + "\n" + copyScript
-	return &api.TemplateBuildCommand{Command: command, User: buildRootUser, Cwd: "/"}, nil
+	return &api.TemplateBuildCommand{Command: command, User: buildRootUser, Cwd: "/"}
+}
+
+// globPrefix returns the source path prefix before the first glob segment:
+// the script materializes the entire prefix directory because the uploaded
+// archive already carries the selected members. A literal path is its own
+// prefix.
+func globPrefix(src string) string {
+	segments := strings.Split(src, "/")
+	for index, segment := range segments {
+		if strings.ContainsAny(segment, "*?[") {
+			src = strings.Join(segments[:index], "/")
+			break
+		}
+	}
+	if clean := path.Clean(src); clean != "." {
+		return "/" + clean
+	}
+	return ""
 }
