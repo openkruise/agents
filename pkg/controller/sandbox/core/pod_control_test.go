@@ -20,12 +20,14 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -287,6 +289,213 @@ func TestCreatePodCheckpointAnnotation(t *testing.T) {
 				for k := range pod.Annotations {
 					assert.NotContains(t, k, "checkpoint", "unexpected checkpoint annotation: %s", k)
 				}
+			}
+		})
+	}
+}
+
+func TestCreatePodOSSPreparation(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+	for _, tt := range []struct {
+		name                                                                            string
+		existing, ready, noNode, cordoned, failed, wrongOwner, noKey, badDelta, wrongID bool
+		createErr, deleteErr                                                            bool
+		deleting, revokeBeforeDelete, goneBeforeDelete, replacedBeforeDelete            bool
+		wantErr                                                                         string
+		wantPod, wantPrepare                                                            bool
+	}{
+		{name: "首次恢复只创建准备 Pod", wantErr: "waiting for checkpoint preparation", wantPrepare: true},
+		{name: "下载未完成不能创建恢复 Pod", existing: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
+		{name: "校验完成后固定到下载节点", existing: true, ready: true, wantPod: true},
+		{name: "删除中的准备 Pod 不消费", existing: true, ready: true, deleting: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
+		{name: "旧 ready 已撤销不放行", existing: true, ready: true, revokeBeforeDelete: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
+		{name: "旧 ready 对应 Pod 已删除不放行", existing: true, ready: true, goneBeforeDelete: true, wantErr: "waiting for checkpoint preparation"},
+		{name: "旧 ready 不能删除同名重建 Pod", existing: true, ready: true, replacedBeforeDelete: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
+		{name: "下载节点已消失重新选择", existing: true, ready: true, noNode: true, wantErr: "waiting for checkpoint preparation"},
+		{name: "下载节点已 cordon 重新选择", existing: true, ready: true, cordoned: true, wantErr: "waiting for checkpoint preparation"},
+		{name: "准备 Pod 失败重新选择", existing: true, failed: true, wantErr: "waiting for checkpoint preparation"},
+		{name: "拒绝错误 owner", existing: true, wrongOwner: true, wantErr: "ownership mismatch", wantPrepare: true},
+		{name: "缺少恢复注解配置时关闭", noKey: true, wantErr: "checkpoint-id-annotation-key"},
+		{name: "损坏 delta 时关闭", badDelta: true, wantErr: "apply OSS checkpoint delta"},
+		{name: "错误 checkpoint ID 时关闭", wrongID: true, wantErr: "ID mismatch"},
+		{name: "准备 Pod 创建失败可重试", createErr: true, wantErr: "create denied"},
+		{name: "准备 Pod 删除失败不放行", existing: true, ready: true, deleteErr: true, wantErr: "delete denied", wantPrepare: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			box := newCheckpointTestSandbox()
+			t.Cleanup(func() { ScaleExpectation.DeleteExpectations(GetControllerKey(box)) })
+			cp := newCheckpointTestCP("remote-checkpoint", box, agentsv1alpha1.CheckpointSucceeded)
+			cp.UID = "checkpoint-uid"
+			cp.Status.CheckpointId = "cp-checkpoint-uid"
+			cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{Type: agentsv1alpha1.CheckpointSourceTypeRemote, Remote: &agentsv1alpha1.RemoteCheckpointSource{Endpoint: "oss://test-bucket", Path: "default/cp-checkpoint-uid", SHA256: strings.Repeat("a", 64)}}
+			desired, err := simplePodGenFunc(ctx, PodGenerateArgs{Box: box})
+			require.NoError(t, err)
+			prepare := buildPreparationPod(box, desired, cp, "pause:test")
+			prepare.UID = "prepare-uid"
+			prepare.Spec.NodeName = "node-b"
+			if tt.ready {
+				prepare.Annotations[agentsv1alpha1.CheckpointPrepareReadyAnnotation] = "prepare-uid:node-b:" + cp.Status.CheckpointLocation.Remote.SHA256
+			}
+			if tt.wrongOwner {
+				prepare.OwnerReferences[0].UID = "wrong"
+			}
+			if tt.failed {
+				prepare.Status.Phase = corev1.PodFailed
+			}
+			if tt.deleting {
+				prepare.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
+				prepare.Finalizers = []string{"test.example/hold"}
+			}
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box, cp)
+			if tt.existing {
+				builder = builder.WithObjects(prepare)
+			}
+			if !tt.noNode {
+				builder = builder.WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Spec: corev1.NodeSpec{Unschedulable: tt.cordoned}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}})
+			}
+			deleteCalls := 0
+			builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if tt.createErr {
+						return fmt.Errorf("create denied")
+					}
+					return cli.Create(ctx, obj, opts...)
+				},
+				Delete: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deleteCalls++
+					if tt.deleteErr {
+						return fmt.Errorf("delete denied")
+					}
+					if tt.ready && !tt.noNode && !tt.cordoned {
+						options := (&client.DeleteOptions{}).ApplyOptions(opts)
+						require.NotNil(t, options.Preconditions)
+						require.NotNil(t, options.Preconditions.UID)
+						require.NotNil(t, options.Preconditions.ResourceVersion)
+						assert.Equal(t, obj.GetUID(), *options.Preconditions.UID)
+						assert.Equal(t, obj.GetResourceVersion(), *options.Preconditions.ResourceVersion)
+					}
+					if tt.revokeBeforeDelete {
+						current := &corev1.Pod{}
+						require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(obj), current))
+						delete(current.Annotations, agentsv1alpha1.CheckpointPrepareReadyAnnotation)
+						require.NoError(t, cli.Update(ctx, current))
+					}
+					if tt.goneBeforeDelete || tt.replacedBeforeDelete {
+						require.NoError(t, cli.Delete(ctx, obj))
+						if tt.replacedBeforeDelete {
+							replacement := prepare.DeepCopy()
+							replacement.UID = "new-prepare-uid"
+							replacement.ResourceVersion = ""
+							delete(replacement.Annotations, agentsv1alpha1.CheckpointPrepareReadyAnnotation)
+							require.NoError(t, cli.Create(ctx, replacement))
+						}
+					}
+					return cli.Delete(ctx, obj, opts...)
+				},
+			})
+			cli := builder.Build()
+			control := NewPodControl(cli, record.NewFakeRecorder(10), simplePodGenFunc)
+			if !tt.noKey {
+				control.SetCheckpointIDAnnotationKey("runtime.example/checkpoint")
+			}
+			args := CreatePodArgs{Box: box, NewStatus: &agentsv1alpha1.SandboxStatus{}, CheckpointID: cp.Status.CheckpointId, RemoteCheckpoint: cp}
+			if tt.badDelta {
+				args.PodTemplateDelta = &runtime.RawExtension{Raw: []byte(`{"spec":`)}
+			}
+			if tt.wrongID {
+				args.CheckpointID = "wrong"
+			}
+			pod, err := control.CreatePod(ctx, args)
+			if tt.deleting {
+				assert.Zero(t, deleteCalls)
+			}
+			if tt.revokeBeforeDelete || tt.goneBeforeDelete || tt.replacedBeforeDelete {
+				assert.Equal(t, 1, deleteCalls)
+			}
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Nil(t, pod)
+			} else {
+				require.NoError(t, err)
+			}
+			got := &corev1.Pod{}
+			err = cli.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: box.Name}, got)
+			if tt.wantPod {
+				require.NoError(t, err)
+				assert.Empty(t, got.Spec.NodeName)
+				assert.Equal(t, cp.Status.CheckpointId, got.Annotations["runtime.example/checkpoint"])
+				require.NotNil(t, got.Spec.Affinity)
+				for _, term := range got.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+					assert.Contains(t, term.MatchFields, corev1.NodeSelectorRequirement{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{"node-b"}})
+				}
+			} else {
+				assert.True(t, apierrors.IsNotFound(err), "恢复门禁未放行不能创建业务 Pod")
+			}
+			err = cli.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: preparationPodName(cp)}, got)
+			if tt.wantPrepare {
+				require.NoError(t, err)
+				assert.Empty(t, got.Annotations["runtime.example/checkpoint"])
+				if tt.revokeBeforeDelete || tt.replacedBeforeDelete {
+					assert.Empty(t, got.Annotations[agentsv1alpha1.CheckpointPrepareReadyAnnotation])
+				}
+				if tt.replacedBeforeDelete {
+					assert.Equal(t, types.UID("new-prepare-uid"), got.UID)
+				}
+			} else {
+				assert.True(t, apierrors.IsNotFound(err))
+			}
+		})
+	}
+}
+
+func TestBuildPreparationPod(t *testing.T) {
+	for _, terms := range []int{0, 2} {
+		t.Run(fmt.Sprintf("affinity-terms=%d", terms), func(t *testing.T) {
+			box := newCheckpointTestSandbox()
+			cp := newCheckpointTestCP("remote", box, agentsv1alpha1.CheckpointSucceeded)
+			cp.UID = "cp-uid"
+			desired, err := simplePodGenFunc(context.Background(), PodGenerateArgs{Box: box})
+			require.NoError(t, err)
+			desired.Labels = map[string]string{"app": "sandbox"}
+			desired.Annotations = map[string]string{"runtime.example/checkpoint": "cp-uid"}
+			desired.Spec.RuntimeClassName = new(string)
+			*desired.Spec.RuntimeClassName = "kata"
+			desired.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "example/gate"}}
+			desired.Spec.Volumes = []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}}
+			desired.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+			desired.Spec.Containers[0].Command = []string{"business"}
+			desired.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "SECRET", Value: "value"}}
+			desired.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "data", MountPath: "/data"}}
+			desired.Spec.InitContainers = []corev1.Container{{Name: "init", Image: "business-init", Command: []string{"business-init"}}}
+			if terms > 0 {
+				desired.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"a"}}}}, {MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"b"}}}}}}}}
+			}
+			before := desired.DeepCopy()
+			pod := buildPreparationPod(box, desired, cp, "pause:test")
+			assert.Equal(t, before, desired, "不能修改最终恢复模板")
+			assert.Equal(t, desired.Spec.RuntimeClassName, pod.Spec.RuntimeClassName)
+			assert.Equal(t, desired.Spec.Volumes, pod.Spec.Volumes)
+			assert.Equal(t, desired.Spec.SchedulingGates, pod.Spec.SchedulingGates)
+			assert.Equal(t, desired.Spec.Containers[0].Resources, pod.Spec.Containers[0].Resources)
+			assert.Equal(t, "sandbox", pod.Labels["app"])
+			assert.Empty(t, pod.Annotations["runtime.example/checkpoint"])
+			assert.Equal(t, "pause:test", pod.Spec.Containers[0].Image)
+			assert.Empty(t, pod.Spec.Containers[0].Command)
+			assert.Empty(t, pod.Spec.Containers[0].Env)
+			assert.Empty(t, pod.Spec.Containers[0].VolumeMounts)
+			assert.Equal(t, "pause:test", pod.Spec.InitContainers[0].Image)
+			assert.Empty(t, pod.Spec.InitContainers[0].Command)
+			require.Len(t, pod.Spec.ReadinessGates, 1)
+			assert.Equal(t, corev1.PodConditionType(agentsv1alpha1.CheckpointPrepareLabel), pod.Spec.ReadinessGates[0].ConditionType)
+			require.NotNil(t, pod.Spec.AutomountServiceAccountToken)
+			assert.False(t, *pod.Spec.AutomountServiceAccountToken)
+			selector := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+			require.Len(t, selector.NodeSelectorTerms, max(terms, 1))
+			for _, term := range selector.NodeSelectorTerms {
+				assert.Contains(t, term.MatchExpressions, corev1.NodeSelectorRequirement{Key: "agents.kruise.io/checkpoint", Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}})
 			}
 		})
 	}

@@ -75,6 +75,13 @@ func main() {
 			"implements the CRI CheckpointPod RPC.")
 	flag.DurationVar(&opts.CheckpointTimeout, "checkpoint-timeout", checkpointagent.DefaultCheckpointTimeout,
 		"Bounds a single CheckpointPod RPC.")
+	flag.StringVar(&opts.OSS.Endpoint, "oss-endpoint", "", "OSS HTTPS endpoint; empty disables remote checkpoint storage.")
+	flag.StringVar(&opts.OSS.Region, "oss-region", "", "OSS region, for example cn-hangzhou.")
+	flag.StringVar(&opts.OSS.Bucket, "oss-bucket", "", "Private OSS bucket for checkpoint artifacts.")
+	flag.StringVar(&opts.OSS.Prefix, "oss-prefix", "", "Object prefix; use a distinct prefix per cluster.")
+	flag.StringVar(&opts.OSS.CredentialsFile, "oss-credentials-file", "", "Mounted JSON credentials file, read on every transfer; otherwise use ALIBABA_CLOUD_ACCESS_KEY_ID/SECRET and SECURITY_TOKEN.")
+	flag.DurationVar(&opts.OSS.TransferTimeout, "oss-transfer-timeout", checkpointagent.DefaultTransferTimeout, "Timeout for one checkpoint upload or download attempt.")
+	flag.Int64Var(&opts.OSS.MaxCheckpointBytes, "oss-max-checkpoint-bytes", checkpointagent.DefaultMaxCheckpointBytes, "Maximum logical checkpoint size accepted by OSS storage.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to, or 0 to disable it.")

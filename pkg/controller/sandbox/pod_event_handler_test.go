@@ -29,9 +29,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	_ "github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 )
 
@@ -1545,6 +1547,50 @@ func newNonAgentPod(name, namespace string) *corev1.Pod {
 			Namespace: namespace,
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+}
+
+func TestSandboxPodEventHandler_Preparation(t *testing.T) {
+	for _, kind := range []string{"create", "update", "delete", "invalid-owner"} {
+		t.Run(kind, func(t *testing.T) {
+			pod := newNonAgentPod("checkpoint-prepare-cp-uid", "default")
+			pod.Labels = map[string]string{agentsv1alpha1.CheckpointPrepareLabel: "cp-uid"}
+			pod.Annotations = map[string]string{agentsv1alpha1.CheckpointPrepareSandboxAnnotation: "sandbox"}
+			pod.OwnerReferences = []metav1.OwnerReference{{Kind: "Checkpoint", UID: "cp-uid"}}
+			if kind == "invalid-owner" {
+				pod.OwnerReferences[0].UID = "wrong"
+			}
+			key := types.NamespacedName{Namespace: "default", Name: "sandbox"}
+			t.Cleanup(func() { core.ScaleExpectation.DeleteExpectations(key.String()) })
+			op := expectations.Create
+			if kind == "delete" {
+				op = expectations.Delete
+			}
+			core.ScaleExpectation.ExpectScale(key.String(), op, pod.Name)
+			q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+			defer q.ShutDown()
+			handler := &SandboxPodEventHandler{}
+			switch kind {
+			case "update":
+				handler.Update(context.Background(), event.TypedUpdateEvent[client.Object]{ObjectOld: pod.DeepCopy(), ObjectNew: pod}, q)
+			case "delete":
+				handler.Delete(context.Background(), event.TypedDeleteEvent[client.Object]{Object: pod}, q)
+			default:
+				handler.Create(context.Background(), event.TypedCreateEvent[client.Object]{Object: pod}, q)
+			}
+			if kind == "invalid-owner" {
+				assert.Zero(t, q.Len())
+				return
+			}
+			assert.Equal(t, 1, q.Len())
+			if q.Len() > 0 {
+				item, _ := q.Get()
+				assert.Equal(t, key, item.NamespacedName)
+				q.Done(item)
+			}
+			satisfied, _, _ := core.ScaleExpectation.SatisfiedExpectations(key.String())
+			assert.True(t, satisfied, "准备 Pod 事件必须结算 Sandbox 的 expectation")
+		})
 	}
 }
 

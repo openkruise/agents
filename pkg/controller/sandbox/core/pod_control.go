@@ -72,6 +72,7 @@ type CreatePodArgs struct {
 	NewStatus        *agentsv1alpha1.SandboxStatus
 	PodTemplateDelta *runtime.RawExtension
 	CheckpointID     string
+	RemoteCheckpoint *agentsv1alpha1.Checkpoint
 	// AdvertiseRuntimeTLS opts this pod creation into the runtime HTTPS
 	// capability stamp (see stampRuntimeTLSAnnotation). Call sites that create
 	// a pod from the current template (first creation, recreate upgrade) set
@@ -103,6 +104,7 @@ type PodControl struct {
 	generatePod               PodGenerateFunc
 	probeManager              *PodProbeManager
 	checkpointIDAnnotationKey string
+	prepareImage              string
 	// advertiseRuntimeTLS is the cluster-level switch for the runtime HTTPS
 	// capability stamp (see SetAdvertiseRuntimeTLS).
 	advertiseRuntimeTLS bool
@@ -115,6 +117,7 @@ func NewPodControl(cli client.Client, recorder record.EventRecorder, genFn PodGe
 		recorder:     recorder,
 		generatePod:  genFn,
 		probeManager: NewPodProbeManager(cli, recorder),
+		prepareImage: "registry.k8s.io/pause:3.10",
 	}
 }
 
@@ -192,22 +195,7 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		return nil, err
 	}
 
-	// Set checkpoint ID annotation for CheckpointRestore upgrade.
-	// The checkpoint controller uses this to restore the pod's writable layer.
-	// Only set the annotation when a custom key is configured via the controller flag.
-	if args.CheckpointID != "" && c.checkpointIDAnnotationKey != "" {
-		if pod.Annotations == nil {
-			pod.Annotations = map[string]string{}
-		}
-		pod.Annotations[c.checkpointIDAnnotationKey] = args.CheckpointID
-	}
-
-	// A node-local checkpoint can only be restored where its artifacts live,
-	// so the pod is pinned to that node before creation.
-	if args.RestoreNodeName != "" {
-		pinPodToNode(pod, args.RestoreNodeName)
-	}
-
+	// checkpoint ID 和节点约束在 delta 应用后写入，不能被 delta 覆盖。
 	// Apply checkpoint pod template delta if present (resume path).
 	// The delta is best-effort: a malformed or otherwise unappliable delta must
 	// not block pod creation. Surface the failure via log + Warning event and
@@ -215,12 +203,41 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 	if args.PodTemplateDelta != nil {
 		klog.V(5).InfoS("Pod spec before checkpoint delta", "sandbox", klog.KObj(box), "pod", utils.DumpJson(pod), "delta", string(args.PodTemplateDelta.Raw))
 		if applyErr := checkpointutils.ApplyPodTemplateDelta(pod, *args.PodTemplateDelta); applyErr != nil {
+			if args.RemoteCheckpoint != nil {
+				return nil, fmt.Errorf("apply OSS checkpoint delta: %w", applyErr)
+			}
 			klog.FromContext(ctx).Error(applyErr, "failed to apply pod template delta from checkpoint, continuing without delta", "sandbox", klog.KObj(box))
 			c.recorder.Event(box, corev1.EventTypeWarning, "CheckpointApplyFailed",
 				fmt.Sprintf("Failed to apply checkpoint delta, continuing without it: %v", applyErr))
 		} else {
 			klog.V(5).InfoS("Pod spec after checkpoint delta", "sandbox", klog.KObj(box), "pod", utils.DumpJson(pod))
 		}
+	}
+
+	if args.CheckpointID != "" && c.checkpointIDAnnotationKey != "" {
+		if pod.Annotations == nil {
+			pod.Annotations = map[string]string{}
+		}
+		pod.Annotations[c.checkpointIDAnnotationKey] = args.CheckpointID
+	}
+	delete(pod.Labels, agentsv1alpha1.CheckpointPrepareLabel)
+	delete(pod.Annotations, agentsv1alpha1.CheckpointPrepareSandboxAnnotation)
+	delete(pod.Annotations, agentsv1alpha1.CheckpointPrepareReadyAnnotation)
+	if args.RemoteCheckpoint != nil {
+		if args.CheckpointID == "" || args.CheckpointID != args.RemoteCheckpoint.Status.CheckpointId {
+			return nil, fmt.Errorf("OSS restore checkpoint ID mismatch")
+		}
+		if c.checkpointIDAnnotationKey == "" {
+			return nil, fmt.Errorf("OSS restore requires --checkpoint-id-annotation-key")
+		}
+		node, err := c.prepareRemoteCheckpoint(ctx, args.Box, pod, args.RemoteCheckpoint)
+		if err != nil {
+			return nil, err
+		}
+		args.RestoreNodeName = node
+	}
+	if args.RestoreNodeName != "" {
+		pinPodToNode(pod, args.RestoreNodeName)
 	}
 
 	// Stamp the runtime HTTPS capability onto the sandbox before the pod is
