@@ -303,9 +303,6 @@ func defaultSyncStatusFromPod(
 }
 
 func (r *commonControl) EnsureSandboxPaused(ctx context.Context, args EnsureFuncArgs) error {
-	if err := r.podControl.cleanupPreparationPods(ctx, args.Box); err != nil {
-		return err
-	}
 	// Hibernate persists the sandbox state into a Checkpoint before the pod is
 	// deleted; every other strategy deletes the pod right away. The checkpoint
 	// is executed out of band by the node checkpoint agent, so a cluster
@@ -338,7 +335,8 @@ func (r *commonControl) EnsureSandboxResumed(ctx context.Context, args EnsureFun
 // recorded at pause time: the pod template delta restores the spec drift, the
 // checkpoint ID tells the runtime what to restore from, and a node-local
 // checkpoint additionally pins the pod back to the node holding its
-// artifacts. Paused-condition and finalizer cleanup happen in the
+// artifacts, while a shared one restricts it to the nodes mounting the shared
+// storage. Paused-condition and finalizer cleanup happen in the
 // controller's finalizeResumePhase once Resumed=True.
 func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) error {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
@@ -353,13 +351,10 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 		createArgs := CreatePodArgs{Box: box, NewStatus: newStatus, IsResume: true}
 		if box.Spec.PauseStrategy != nil && box.Spec.PauseStrategy.Type == agentsv1alpha1.PauseStrategyHibernate {
 			resume := r.checkpointControl.GetCheckpointResumeData(ctx, box)
-			if resume.Err != nil {
-				return resume.Err
-			}
-			createArgs.RemoteCheckpoint = resume.RemoteCheckpoint
 			createArgs.PodTemplateDelta = resume.PodTemplateDelta
 			createArgs.CheckpointID = resume.CheckpointID
 			createArgs.RestoreNodeName = resume.RestoreNodeName
+			createArgs.SharedCheckpoint = resume.SharedCheckpoint
 		}
 		_, err := r.podControl.CreatePod(ctx, createArgs)
 		return err
@@ -440,9 +435,6 @@ func (r *commonControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureFu
 }
 
 func (r *commonControl) EnsureSandboxTerminated(ctx context.Context, args EnsureFuncArgs) error {
-	if err := r.podControl.cleanupPreparationPods(ctx, args.Box); err != nil {
-		return err
-	}
 	pod, box, _ := args.Pod, args.Box, args.NewStatus
 	var err error
 	if pod == nil {

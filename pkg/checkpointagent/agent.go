@@ -15,9 +15,17 @@ limitations under the License.
 */
 
 // Package checkpointagent implements the node-local executor of the Checkpoint
-// API. Each node instance captures artifacts locally through CRI CheckpointPod.
-// When OSS is configured, the agent uploads them and downloads them in full on
-// the restore node. The runtime always reads only the local directory.
+// API. One instance runs per node and only ever touches Checkpoints whose
+// target Pod is on that node: it dumps the Pod through the CRI CheckpointPod
+// RPC into a directory on the node's own disk and records that directory in
+// the Checkpoint status as a Local checkpoint source. The artifacts stay on
+// the node, so the Sandbox controller pins the restored Pod back to it.
+//
+// In shared storage mode the checkpoint root is a network filesystem mounted
+// at the same path on every checkpoint node. The dump still runs on the node
+// of the target Pod, but a successful Checkpoint is published as a Remote
+// checkpoint source, so the restored Pod may land on any checkpoint node and
+// any agent sharing the storage may reclaim the artifacts.
 package checkpointagent
 
 import (
@@ -71,17 +79,18 @@ type Options struct {
 	RuntimeClasses []string
 	// CheckpointTimeout bounds a single CheckpointPod RPC.
 	CheckpointTimeout time.Duration
-	// An empty OSS configuration preserves node-local checkpoint behavior.
-	OSS OSSOptions
+	// SharedStorage, when set, declares CheckpointRoot a shared filesystem
+	// mounted by every checkpoint node, and identifies that storage as the
+	// Endpoint of the Remote checkpoint sources this agent publishes. Agents
+	// sharing one storage must use the same value and the same root.
+	SharedStorage string
 }
 
 // Reconciler executes Checkpoints for the Pods of a single node.
 type Reconciler struct {
 	client.Client
-	runtime    runtimeService
-	opts       Options
-	store      *ossStore
-	artifactMu sync.Mutex
+	runtime runtimeService
+	opts    Options
 	// dumps remembers, by Checkpoint UID, the outcome of every dump this
 	// process ran until the Checkpoint is observed terminal or deleting. The
 	// terminal status update races the next reconcile: an event delivered
@@ -115,25 +124,10 @@ func Add(mgr ctrl.Manager, opts Options) error {
 	if err := mgr.Add(closeOnStop{conn}); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(opts.CheckpointRoot, 0o700); err != nil {
-		return fmt.Errorf("failed to create checkpoint root %q: %w", opts.CheckpointRoot, err)
-	}
-	store, err := newOSSStore(opts.OSS)
-	if err != nil {
+	if err := ensureCheckpointRoot(opts); err != nil {
 		return err
 	}
-	r := &Reconciler{Client: mgr.GetClient(), runtime: svc, opts: opts, store: store}
-	if store != nil {
-		if err := cleanupArtifactTemps(opts.CheckpointRoot); err != nil {
-			return err
-		}
-		if err := mgr.Add(&artifactSweeper{reconciler: r}); err != nil {
-			return err
-		}
-		if err := ctrl.NewControllerManagedBy(mgr).Named("checkpoint-prefetch-agent").For(&corev1.Pod{}).Complete(&prefetchReconciler{agent: r}); err != nil {
-			return err
-		}
-	}
+	r := &Reconciler{Client: mgr.GetClient(), runtime: svc, opts: opts}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("node-checkpoint-agent").
 		For(&agentsv1alpha1.Checkpoint{}).
@@ -210,9 +204,6 @@ func (r *Reconciler) claimCheckpoint(ctx context.Context, cp *agentsv1alpha1.Che
 		Type:  agentsv1alpha1.CheckpointSourceTypeLocal,
 		Local: &agentsv1alpha1.LocalCheckpointSource{NodeName: r.opts.NodeName, Path: path},
 	}
-	if r.store != nil {
-		cp.Status.RemoteDestination = r.store.location(cp)
-	}
 	cp.Status.Message = fmt.Sprintf("Checkpointing pod %s on node %s", pod.Name, r.opts.NodeName)
 	cp.Status.ObservedGeneration = cp.Generation
 	if err := r.Status().Update(ctx, cp); err != nil {
@@ -229,14 +220,6 @@ func (r *Reconciler) claimCheckpoint(ctx context.Context, cp *agentsv1alpha1.Che
 // process: a Checkpoint that is still Creating after its dump completed is a
 // stale read or a lost status update, so only the outcome is recorded again.
 func (r *Reconciler) executeCheckpoint(ctx context.Context, cp *agentsv1alpha1.Checkpoint) error {
-	if cp.Status.RemoteDestination != nil {
-		if r.store == nil {
-			return fmt.Errorf("checkpoint requires OSS but this agent has no OSS configuration")
-		}
-		if err := r.store.validateLocation(cp, cp.Status.RemoteDestination); err != nil {
-			return err
-		}
-	}
 	log := logf.FromContext(ctx)
 	if v, ok := r.dumps.Load(cp.UID); ok {
 		return r.recordDumpOutcome(ctx, cp, v.(dumpOutcome))
@@ -253,33 +236,17 @@ func (r *Reconciler) executeCheckpoint(ctx context.Context, cp *agentsv1alpha1.C
 	}
 	cp = patched.(*agentsv1alpha1.Checkpoint)
 
-	path, err := r.checkpointPath(cp.Status.CheckpointId)
-	if err != nil {
-		return r.markFailed(ctx, cp, err)
-	}
-	if cp.Status.RemoteDestination != nil {
-		receipt, err := readArtifactReceipt(path)
-		if err != nil {
-			return err
-		}
-		if receipt != nil {
-			if receipt.UID != string(cp.UID) {
-				return fmt.Errorf("checkpoint receipt UID mismatch")
-			}
-			if !receipt.Captured {
-				return r.markFailed(ctx, cp, fmt.Errorf("agent restarted during CheckpointPod; refusing to dump the same checkpoint again"))
-			}
-			cp.Status.PodTemplateDelta = receipt.Delta
-			r.dumps.Store(cp.UID, dumpOutcome{})
-			return r.finishCheckpoint(ctx, cp, nil)
-		}
-	}
 	pod, err := r.resolvePod(ctx, cp)
 	if err != nil {
 		return err
 	}
 	if pod == nil {
 		return r.markFailed(ctx, cp, fmt.Errorf("target pod is gone from node %s before the checkpoint started", r.opts.NodeName))
+	}
+
+	path, err := r.checkpointPath(cp.Status.CheckpointId)
+	if err != nil {
+		return r.markFailed(ctx, cp, err)
 	}
 	if err := resetDir(path); err != nil {
 		return r.markFailed(ctx, cp, err)
@@ -294,23 +261,6 @@ func (r *Reconciler) executeCheckpoint(ctx context.Context, cp *agentsv1alpha1.C
 		return r.markFailed(ctx, cp, err)
 	}
 
-	if cp.Status.RemoteDestination != nil {
-		receipt := receiptFor(cp)
-		box, err := r.resolveSandbox(ctx, cp)
-		if err != nil {
-			return err
-		}
-		if box != nil {
-			delta, err := checkpointutils.BuildPodTemplateDelta(pod, box)
-			if err != nil {
-				return fmt.Errorf("capture checkpoint pod delta: %w", err)
-			}
-			receipt.Delta = delta
-		}
-		if err := writeArtifactReceipt(path, receipt); err != nil {
-			return err
-		}
-	}
 	log.Info("checkpointing pod", "checkpoint", klogName(cp), "pod", pod.Name,
 		"podSandboxID", sandboxID, "containers", len(containerIDs), "path", path)
 	rpcCtx, cancel := context.WithTimeout(ctx, r.opts.CheckpointTimeout)
@@ -333,7 +283,7 @@ func (r *Reconciler) executeCheckpoint(ctx context.Context, cp *agentsv1alpha1.C
 	}
 
 	r.dumps.Store(cp.UID, dumpOutcome{})
-	return r.finishCheckpoint(ctx, cp, pod)
+	return r.markSucceeded(ctx, cp, pod)
 }
 
 // recordDumpOutcome records the outcome of a dump this process already ran.
@@ -347,46 +297,46 @@ func (r *Reconciler) recordDumpOutcome(ctx context.Context, cp *agentsv1alpha1.C
 	if err != nil {
 		return err
 	}
-	return r.finishCheckpoint(ctx, cp, pod)
+	return r.markSucceeded(ctx, cp, pod)
 }
 
 // reconcileDeleting removes the artifacts this node owns and releases the
 // finalizer. A Checkpoint whose location points at another node is left
 // alone — that node's agent holds the same finalizer and owns the cleanup.
+// A Checkpoint on the shared storage of this agent is reclaimed by whichever
+// sharing agent gets there first, but only once the Sandbox controller has
+// released it: a Pod restored from it maps the memory file for the whole life
+// of its VM, and on a network filesystem a file removed by another node does
+// not survive through that mapping.
 func (r *Reconciler) reconcileDeleting(ctx context.Context, cp *agentsv1alpha1.Checkpoint) error {
-	r.artifactMu.Lock()
-	defer r.artifactMu.Unlock()
 	if !controllerutil.ContainsFinalizer(cp, agentsv1alpha1.CheckpointFinalizer) {
 		return nil
 	}
-	if cp.Status.RemoteDestination != nil && r.store == nil {
-		return fmt.Errorf("OSS configuration is required to clean up this checkpoint")
-	}
-	// A finalizer without a location can only come from this agent crashing
-	// between taking the finalizer and its first write, so there is nothing
-	// on disk and the finalizer is still ours to release.
-	remote := cp.Status.CheckpointLocation != nil && cp.Status.CheckpointLocation.Type == agentsv1alpha1.CheckpointSourceTypeRemote
-	if cp.Status.CheckpointLocation != nil && !r.ownsCheckpoint(cp) && !(remote && r.store != nil) {
+	artifactID := cp.Status.CheckpointId
+	switch {
+	case r.isSharedCheckpoint(cp):
+		if controllerutil.ContainsFinalizer(cp, agentsv1alpha1.CheckpointInUseFinalizer) {
+			// Releasing the in-use finalizer is an update event, which
+			// brings the Checkpoint back here.
+			logf.FromContext(ctx).V(4).Info("shared checkpoint is still in use, keeping its artifacts", "checkpoint", klogName(cp))
+			return nil
+		}
+		artifactID = cp.Status.CheckpointLocation.Remote.Path
+	case cp.Status.CheckpointLocation != nil && !r.ownsCheckpoint(cp):
+		// A finalizer without a location can only come from this agent
+		// crashing between taking the finalizer and its first write, so
+		// there is nothing on disk and the finalizer is still ours to
+		// release.
 		return nil
 	}
-	if r.store != nil && (remote || cp.Status.RemoteDestination != nil) && cp.Status.CheckpointId != "" {
-		if cp.Status.RemoteDestination != nil {
-			if err := r.store.validateLocation(cp, cp.Status.RemoteDestination); err != nil {
-				return err
-			}
-		}
-		if err := r.store.remove(ctx, cp); err != nil {
-			return fmt.Errorf("remove OSS checkpoint: %w", err)
-		}
-	}
-	if cp.Status.CheckpointId != "" {
-		path, err := r.checkpointPath(cp.Status.CheckpointId)
+	if artifactID != "" {
+		path, err := r.checkpointPath(artifactID)
 		if err != nil {
 			// An unusable path cannot be reclaimed by retrying, and holding
 			// the finalizer would strand the Checkpoint object. Surface it and
 			// release.
 			logf.FromContext(ctx).Error(err, "skipping checkpoint artifact cleanup", "checkpoint", klogName(cp))
-		} else if err := removeArtifacts(path); err != nil {
+		} else if err := os.RemoveAll(path); err != nil {
 			return fmt.Errorf("failed to remove checkpoint directory %q: %w", path, err)
 		}
 	}
@@ -421,6 +371,18 @@ func (r *Reconciler) markSucceeded(ctx context.Context, cp *agentsv1alpha1.Check
 	} else {
 		cp.Status.PodTemplateDelta = delta
 	}
+	// The dump was written under the shared root, so publish it as Remote:
+	// the restore is no longer bound to this node, and neither is the
+	// cleanup. A pod-info-only Checkpoint has no location to publish.
+	if r.opts.SharedStorage != "" && r.ownsCheckpoint(cp) {
+		cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{
+			Type: agentsv1alpha1.CheckpointSourceTypeRemote,
+			Remote: &agentsv1alpha1.RemoteCheckpointSource{
+				Endpoint: r.opts.SharedStorage,
+				Path:     cp.Status.CheckpointId,
+			},
+		}
+	}
 	cp.Status.Phase = agentsv1alpha1.CheckpointSucceeded
 	cp.Status.Message = ""
 	cp.Status.CompletionTime = ptrTime(metav1.Now())
@@ -454,6 +416,37 @@ func (r *Reconciler) ownsCheckpoint(cp *agentsv1alpha1.Checkpoint) bool {
 	loc := cp.Status.CheckpointLocation
 	return loc != nil && loc.Type == agentsv1alpha1.CheckpointSourceTypeLocal &&
 		loc.Local != nil && loc.Local.NodeName == r.opts.NodeName
+}
+
+// isSharedCheckpoint reports whether the Checkpoint's artifacts live on the
+// shared storage this agent mounts.
+func (r *Reconciler) isSharedCheckpoint(cp *agentsv1alpha1.Checkpoint) bool {
+	loc := cp.Status.CheckpointLocation
+	return r.opts.SharedStorage != "" && loc != nil &&
+		loc.Type == agentsv1alpha1.CheckpointSourceTypeRemote &&
+		loc.Remote != nil && loc.Remote.Endpoint == r.opts.SharedStorage
+}
+
+// ensureCheckpointRoot prepares the checkpoint root. A node-local root is
+// created on demand. A shared root must already exist: it is the mount point
+// of the shared storage (or a directory inside it), and creating it would
+// turn a missing mount into a local directory that silently collects dumps
+// no other node can restore.
+func ensureCheckpointRoot(opts Options) error {
+	if opts.SharedStorage == "" {
+		if err := os.MkdirAll(opts.CheckpointRoot, 0o700); err != nil {
+			return fmt.Errorf("failed to create checkpoint root %q: %w", opts.CheckpointRoot, err)
+		}
+		return nil
+	}
+	info, err := os.Stat(opts.CheckpointRoot)
+	if err != nil {
+		return fmt.Errorf("shared checkpoint root %q is not available: %w", opts.CheckpointRoot, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("shared checkpoint root %q is not a directory", opts.CheckpointRoot)
+	}
+	return nil
 }
 
 // resolvePod returns the target Pod of the Checkpoint, or nil when it is not

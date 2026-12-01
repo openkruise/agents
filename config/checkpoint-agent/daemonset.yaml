@@ -26,7 +26,9 @@ spec:
       tolerations:
         - operator: Exists
       # Restrict the agent to the nodes whose runtime implements the CRI
-      # CheckpointPod RPC. Adjust the key to match the cluster's labelling.
+      # CheckpointPod RPC. In shared storage mode the Sandbox controller also
+      # pins pods restored from a shared checkpoint to nodes carrying this
+      # label, so only label nodes that have the shared filesystem mounted.
       nodeSelector:
         agents.kruise.io/checkpoint: "true"
       containers:
@@ -40,6 +42,12 @@ spec:
             # empty would make every Pod on the node eligible.
             - --runtime-classes=kata-checkpoint
             - --checkpoint-timeout=10m
+            # Shared storage mode: uncomment when --checkpoint-root is a shared
+            # filesystem (e.g. NAS) mounted at the same path on every labelled
+            # node. The value identifies that filesystem and must be the same
+            # on all of them. The controller must then run with
+            # --checkpoint-id-annotation-key set.
+            # - --shared-storage=nas-1
           env:
             - name: NODE_NAME
               valueFrom:
@@ -82,7 +90,10 @@ spec:
             type: Socket
         # The mount path must equal the host path: the agent hands this
         # directory to the runtime over the CRI, and the runtime resolves it in
-        # the host's mount namespace.
+        # the host's mount namespace. In shared storage mode use
+        # `type: Directory` instead so the root is never created on the local
+        # disk; the shared filesystem must be mounted on the host before the
+        # agent starts.
         - name: checkpoint-root
           hostPath:
             path: /var/lib/kruise-agents/checkpoints

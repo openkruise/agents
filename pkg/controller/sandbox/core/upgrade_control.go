@@ -425,10 +425,6 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 		// checkpoint controller can restore the pod's writable layer.
 		if isCheckpointRestore {
 			resume := r.checkpointControl.GetCheckpointResumeData(ctx, box)
-			if resume.Err != nil {
-				return false, resume.Err
-			}
-			createArgs.RemoteCheckpoint = resume.RemoteCheckpoint
 			if resume.CheckpointID == "" {
 				// Should never happen: the checkpoint succeeded before the
 				// upgrade reached this step, so it must carry an ID. Block
@@ -442,6 +438,7 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 			// A node-local checkpoint is only readable on the node that wrote
 			// it, so the upgraded pod has to be scheduled back there.
 			createArgs.RestoreNodeName = resume.RestoreNodeName
+			createArgs.SharedCheckpoint = resume.SharedCheckpoint
 		}
 		newPod, err := r.podControl.CreatePod(ctx, createArgs)
 		if err != nil {

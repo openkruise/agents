@@ -20,14 +20,12 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -289,213 +287,6 @@ func TestCreatePodCheckpointAnnotation(t *testing.T) {
 				for k := range pod.Annotations {
 					assert.NotContains(t, k, "checkpoint", "unexpected checkpoint annotation: %s", k)
 				}
-			}
-		})
-	}
-}
-
-func TestCreatePodOSSPreparation(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, clientgoscheme.AddToScheme(scheme))
-	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
-	for _, tt := range []struct {
-		name                                                                            string
-		existing, ready, noNode, cordoned, failed, wrongOwner, noKey, badDelta, wrongID bool
-		createErr, deleteErr                                                            bool
-		deleting, revokeBeforeDelete, goneBeforeDelete, replacedBeforeDelete            bool
-		wantErr                                                                         string
-		wantPod, wantPrepare                                                            bool
-	}{
-		{name: "initial restore creates only a preparation Pod", wantErr: "waiting for checkpoint preparation", wantPrepare: true},
-		{name: "incomplete download blocks restore Pod creation", existing: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
-		{name: "verified artifacts pin restore to the download node", existing: true, ready: true, wantPod: true},
-		{name: "do not consume a deleting preparation Pod", existing: true, ready: true, deleting: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
-		{name: "revoked readiness blocks restore", existing: true, ready: true, revokeBeforeDelete: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
-		{name: "deleted preparation Pod invalidates stale readiness", existing: true, ready: true, goneBeforeDelete: true, wantErr: "waiting for checkpoint preparation"},
-		{name: "stale readiness must not delete a same-name replacement", existing: true, ready: true, replacedBeforeDelete: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
-		{name: "reselect after the download node disappears", existing: true, ready: true, noNode: true, wantErr: "waiting for checkpoint preparation"},
-		{name: "reselect after the download node is cordoned", existing: true, ready: true, cordoned: true, wantErr: "waiting for checkpoint preparation"},
-		{name: "reselect after preparation Pod failure", existing: true, failed: true, wantErr: "waiting for checkpoint preparation"},
-		{name: "reject mismatched ownership", existing: true, wrongOwner: true, wantErr: "ownership mismatch", wantPrepare: true},
-		{name: "fail closed without restore annotation configuration", noKey: true, wantErr: "checkpoint-id-annotation-key"},
-		{name: "fail closed on a malformed delta", badDelta: true, wantErr: "apply OSS checkpoint delta"},
-		{name: "fail closed on a mismatched checkpoint ID", wrongID: true, wantErr: "ID mismatch"},
-		{name: "preparation Pod creation failure is retryable", createErr: true, wantErr: "create denied"},
-		{name: "preparation Pod deletion failure blocks restore", existing: true, ready: true, deleteErr: true, wantErr: "delete denied", wantPrepare: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			box := newCheckpointTestSandbox()
-			t.Cleanup(func() { ScaleExpectation.DeleteExpectations(GetControllerKey(box)) })
-			cp := newCheckpointTestCP("remote-checkpoint", box, agentsv1alpha1.CheckpointSucceeded)
-			cp.UID = "checkpoint-uid"
-			cp.Status.CheckpointId = "cp-checkpoint-uid"
-			cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{Type: agentsv1alpha1.CheckpointSourceTypeRemote, Remote: &agentsv1alpha1.RemoteCheckpointSource{Endpoint: "oss://test-bucket", Path: "default/cp-checkpoint-uid", SHA256: strings.Repeat("a", 64)}}
-			desired, err := simplePodGenFunc(ctx, PodGenerateArgs{Box: box})
-			require.NoError(t, err)
-			prepare := buildPreparationPod(box, desired, cp, "pause:test")
-			prepare.UID = "prepare-uid"
-			prepare.Spec.NodeName = "node-b"
-			if tt.ready {
-				prepare.Annotations[agentsv1alpha1.CheckpointPrepareReadyAnnotation] = "prepare-uid:node-b:" + cp.Status.CheckpointLocation.Remote.SHA256
-			}
-			if tt.wrongOwner {
-				prepare.OwnerReferences[0].UID = "wrong"
-			}
-			if tt.failed {
-				prepare.Status.Phase = corev1.PodFailed
-			}
-			if tt.deleting {
-				prepare.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
-				prepare.Finalizers = []string{"test.example/hold"}
-			}
-			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box, cp)
-			if tt.existing {
-				builder = builder.WithObjects(prepare)
-			}
-			if !tt.noNode {
-				builder = builder.WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Spec: corev1.NodeSpec{Unschedulable: tt.cordoned}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}})
-			}
-			deleteCalls := 0
-			builder = builder.WithInterceptorFuncs(interceptor.Funcs{
-				Create: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					if tt.createErr {
-						return fmt.Errorf("create denied")
-					}
-					return cli.Create(ctx, obj, opts...)
-				},
-				Delete: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-					deleteCalls++
-					if tt.deleteErr {
-						return fmt.Errorf("delete denied")
-					}
-					if tt.ready && !tt.noNode && !tt.cordoned {
-						options := (&client.DeleteOptions{}).ApplyOptions(opts)
-						require.NotNil(t, options.Preconditions)
-						require.NotNil(t, options.Preconditions.UID)
-						require.NotNil(t, options.Preconditions.ResourceVersion)
-						assert.Equal(t, obj.GetUID(), *options.Preconditions.UID)
-						assert.Equal(t, obj.GetResourceVersion(), *options.Preconditions.ResourceVersion)
-					}
-					if tt.revokeBeforeDelete {
-						current := &corev1.Pod{}
-						require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(obj), current))
-						delete(current.Annotations, agentsv1alpha1.CheckpointPrepareReadyAnnotation)
-						require.NoError(t, cli.Update(ctx, current))
-					}
-					if tt.goneBeforeDelete || tt.replacedBeforeDelete {
-						require.NoError(t, cli.Delete(ctx, obj))
-						if tt.replacedBeforeDelete {
-							replacement := prepare.DeepCopy()
-							replacement.UID = "new-prepare-uid"
-							replacement.ResourceVersion = ""
-							delete(replacement.Annotations, agentsv1alpha1.CheckpointPrepareReadyAnnotation)
-							require.NoError(t, cli.Create(ctx, replacement))
-						}
-					}
-					return cli.Delete(ctx, obj, opts...)
-				},
-			})
-			cli := builder.Build()
-			control := NewPodControl(cli, record.NewFakeRecorder(10), simplePodGenFunc)
-			if !tt.noKey {
-				control.SetCheckpointIDAnnotationKey("runtime.example/checkpoint")
-			}
-			args := CreatePodArgs{Box: box, NewStatus: &agentsv1alpha1.SandboxStatus{}, CheckpointID: cp.Status.CheckpointId, RemoteCheckpoint: cp}
-			if tt.badDelta {
-				args.PodTemplateDelta = &runtime.RawExtension{Raw: []byte(`{"spec":`)}
-			}
-			if tt.wrongID {
-				args.CheckpointID = "wrong"
-			}
-			pod, err := control.CreatePod(ctx, args)
-			if tt.deleting {
-				assert.Zero(t, deleteCalls)
-			}
-			if tt.revokeBeforeDelete || tt.goneBeforeDelete || tt.replacedBeforeDelete {
-				assert.Equal(t, 1, deleteCalls)
-			}
-			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
-				assert.Nil(t, pod)
-			} else {
-				require.NoError(t, err)
-			}
-			got := &corev1.Pod{}
-			err = cli.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: box.Name}, got)
-			if tt.wantPod {
-				require.NoError(t, err)
-				assert.Empty(t, got.Spec.NodeName)
-				assert.Equal(t, cp.Status.CheckpointId, got.Annotations["runtime.example/checkpoint"])
-				require.NotNil(t, got.Spec.Affinity)
-				for _, term := range got.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
-					assert.Contains(t, term.MatchFields, corev1.NodeSelectorRequirement{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{"node-b"}})
-				}
-			} else {
-				assert.True(t, apierrors.IsNotFound(err), "the workload Pod must not be created before the restore gate opens")
-			}
-			err = cli.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: preparationPodName(cp)}, got)
-			if tt.wantPrepare {
-				require.NoError(t, err)
-				assert.Empty(t, got.Annotations["runtime.example/checkpoint"])
-				if tt.revokeBeforeDelete || tt.replacedBeforeDelete {
-					assert.Empty(t, got.Annotations[agentsv1alpha1.CheckpointPrepareReadyAnnotation])
-				}
-				if tt.replacedBeforeDelete {
-					assert.Equal(t, types.UID("new-prepare-uid"), got.UID)
-				}
-			} else {
-				assert.True(t, apierrors.IsNotFound(err))
-			}
-		})
-	}
-}
-
-func TestBuildPreparationPod(t *testing.T) {
-	for _, terms := range []int{0, 2} {
-		t.Run(fmt.Sprintf("affinity-terms=%d", terms), func(t *testing.T) {
-			box := newCheckpointTestSandbox()
-			cp := newCheckpointTestCP("remote", box, agentsv1alpha1.CheckpointSucceeded)
-			cp.UID = "cp-uid"
-			desired, err := simplePodGenFunc(context.Background(), PodGenerateArgs{Box: box})
-			require.NoError(t, err)
-			desired.Labels = map[string]string{"app": "sandbox"}
-			desired.Annotations = map[string]string{"runtime.example/checkpoint": "cp-uid"}
-			desired.Spec.RuntimeClassName = new(string)
-			*desired.Spec.RuntimeClassName = "kata"
-			desired.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "example/gate"}}
-			desired.Spec.Volumes = []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}}
-			desired.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
-			desired.Spec.Containers[0].Command = []string{"business"}
-			desired.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "SECRET", Value: "value"}}
-			desired.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "data", MountPath: "/data"}}
-			desired.Spec.InitContainers = []corev1.Container{{Name: "init", Image: "business-init", Command: []string{"business-init"}}}
-			if terms > 0 {
-				desired.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"a"}}}}, {MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"b"}}}}}}}}
-			}
-			before := desired.DeepCopy()
-			pod := buildPreparationPod(box, desired, cp, "pause:test")
-			assert.Equal(t, before, desired, "the final restore template must remain unchanged")
-			assert.Equal(t, desired.Spec.RuntimeClassName, pod.Spec.RuntimeClassName)
-			assert.Equal(t, desired.Spec.Volumes, pod.Spec.Volumes)
-			assert.Equal(t, desired.Spec.SchedulingGates, pod.Spec.SchedulingGates)
-			assert.Equal(t, desired.Spec.Containers[0].Resources, pod.Spec.Containers[0].Resources)
-			assert.Equal(t, "sandbox", pod.Labels["app"])
-			assert.Empty(t, pod.Annotations["runtime.example/checkpoint"])
-			assert.Equal(t, "pause:test", pod.Spec.Containers[0].Image)
-			assert.Empty(t, pod.Spec.Containers[0].Command)
-			assert.Empty(t, pod.Spec.Containers[0].Env)
-			assert.Empty(t, pod.Spec.Containers[0].VolumeMounts)
-			assert.Equal(t, "pause:test", pod.Spec.InitContainers[0].Image)
-			assert.Empty(t, pod.Spec.InitContainers[0].Command)
-			require.Len(t, pod.Spec.ReadinessGates, 1)
-			assert.Equal(t, corev1.PodConditionType(agentsv1alpha1.CheckpointPrepareLabel), pod.Spec.ReadinessGates[0].ConditionType)
-			require.NotNil(t, pod.Spec.AutomountServiceAccountToken)
-			assert.False(t, *pod.Spec.AutomountServiceAccountToken)
-			selector := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
-			require.Len(t, selector.NodeSelectorTerms, max(terms, 1))
-			for _, term := range selector.NodeSelectorTerms {
-				assert.Contains(t, term.MatchExpressions, corev1.NodeSelectorRequirement{Key: "agents.kruise.io/checkpoint", Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}})
 			}
 		})
 	}
@@ -970,6 +761,144 @@ func TestCreatePodPinsRestoreNode(t *testing.T) {
 			if tt.affinity != nil && tt.affinity.NodeAffinity != nil &&
 				len(tt.affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution) > 0 {
 				assert.Equal(t, preferred, pod.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+			}
+		})
+	}
+}
+
+// TestCreatePodRestoresSharedCheckpoint verifies the pod creation for a
+// checkpoint on shared storage: the pod is restricted to the checkpoint nodes
+// in every required term, the checkpoint is marked in use before the pod
+// exists, and any failure on the way leaves neither a pod nor a mark behind.
+func TestCreatePodRestoresSharedCheckpoint(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = agentsv1alpha1.AddToScheme(scheme)
+
+	const annotationKey = "example.com/checkpoint-id"
+	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", UID: "sandbox-uid"}}
+	newCheckpoint := func() *agentsv1alpha1.Checkpoint {
+		return &agentsv1alpha1.Checkpoint{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "test-sandbox-cp",
+				Namespace:  "default",
+				Finalizers: []string{agentsv1alpha1.CheckpointFinalizer},
+			},
+			Status: agentsv1alpha1.CheckpointStatus{
+				Phase:        agentsv1alpha1.CheckpointSucceeded,
+				CheckpointId: "cp-id",
+				CheckpointLocation: &agentsv1alpha1.CheckpointSource{
+					Type:   agentsv1alpha1.CheckpointSourceTypeRemote,
+					Remote: &agentsv1alpha1.RemoteCheckpointSource{Endpoint: "nas-1", Path: "cp-id"},
+				},
+			},
+		}
+	}
+	checkpointNodeRequirement := corev1.NodeSelectorRequirement{
+		Key:      agentsv1alpha1.CheckpointNodeLabel,
+		Operator: corev1.NodeSelectorOpIn,
+		Values:   []string{"true"},
+	}
+	zoneTerm := func(zone string) corev1.NodeSelectorTerm {
+		return corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{{
+			Key:      "topology.kubernetes.io/zone",
+			Operator: corev1.NodeSelectorOpIn,
+			Values:   []string{zone},
+		}}}
+	}
+
+	tests := []struct {
+		name          string
+		annotationKey string
+		affinity      *corev1.Affinity
+		// staleCheckpoint hands CreatePod a copy older than the stored one.
+		staleCheckpoint bool
+		wantErr         bool
+		wantTerms       int
+	}{
+		{
+			name:          "pod without affinity is restricted to the checkpoint nodes",
+			annotationKey: annotationKey,
+			wantTerms:     1,
+		},
+		{
+			name:          "every existing required term is narrowed",
+			annotationKey: annotationKey,
+			affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{zoneTerm("zone-a"), zoneTerm("zone-b")},
+				},
+			}},
+			wantTerms: 2,
+		},
+		{
+			// Without the annotation the runtime would cold-start the pod
+			// and silently lose the checkpointed state.
+			name:    "controller without the checkpoint id annotation key refuses",
+			wantErr: true,
+		},
+		{
+			name:            "stale checkpoint fails the creation",
+			annotationKey:   annotationKey,
+			staleCheckpoint: true,
+			wantErr:         true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stored := newCheckpoint()
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).Build()
+			generate := func(ctx context.Context, args PodGenerateArgs) (*corev1.Pod, error) {
+				pod, err := simplePodGenFunc(ctx, args)
+				if err != nil {
+					return nil, err
+				}
+				pod.Spec.Affinity = tt.affinity.DeepCopy()
+				return pod, nil
+			}
+			podControl := NewPodControl(fc, record.NewFakeRecorder(10), generate)
+			podControl.SetCheckpointIDAnnotationKey(tt.annotationKey)
+
+			cp := &agentsv1alpha1.Checkpoint{}
+			require.NoError(t, fc.Get(context.TODO(), client.ObjectKeyFromObject(stored), cp))
+			if tt.staleCheckpoint {
+				cp.ResourceVersion = "1"
+			}
+
+			pod, err := podControl.CreatePod(context.TODO(), CreatePodArgs{
+				Box:              box.DeepCopy(),
+				NewStatus:        &agentsv1alpha1.SandboxStatus{},
+				IsResume:         true,
+				CheckpointID:     "cp-id",
+				SharedCheckpoint: cp,
+			})
+
+			got := &agentsv1alpha1.Checkpoint{}
+			require.NoError(t, fc.Get(context.TODO(), client.ObjectKeyFromObject(stored), got))
+			created := &corev1.Pod{}
+			getPodErr := fc.Get(context.TODO(), client.ObjectKeyFromObject(box), created)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Nil(t, pod)
+				assert.True(t, apierrors.IsNotFound(getPodErr), "no pod must be created, get error = %v", getPodErr)
+				assert.Equal(t, []string{agentsv1alpha1.CheckpointFinalizer}, got.Finalizers)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, getPodErr)
+			assert.Equal(t, []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointInUseFinalizer}, got.Finalizers)
+			assert.Equal(t, "cp-id", created.Annotations[annotationKey])
+			// Any checkpoint node may host the pod, so it is not pinned.
+			assert.Empty(t, created.Spec.NodeName)
+			require.NotNil(t, created.Spec.Affinity)
+			require.NotNil(t, created.Spec.Affinity.NodeAffinity)
+			selector := created.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+			require.NotNil(t, selector)
+			require.Len(t, selector.NodeSelectorTerms, tt.wantTerms)
+			for i, term := range selector.NodeSelectorTerms {
+				assert.Contains(t, term.MatchExpressions, checkpointNodeRequirement, "term %d must be narrowed to the checkpoint nodes", i)
+				assert.Empty(t, term.MatchFields, "term %d must not pin a node", i)
 			}
 		})
 	}

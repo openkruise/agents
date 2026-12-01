@@ -66,23 +66,13 @@ rules:
   - agents.kruise.io
   resources:
   - checkpoints
-  - sandboxtemplates
   verbs:
   - create
   - delete
   - get
   - list
+  - patch
   - watch
-- apiGroups:
-  - agents.kruise.io
-  resources:
-  - checkpoints/finalizers
-  - commits/finalizers
-  - sandboxes/finalizers
-  - sandboxsets/finalizers
-  - sessionservices/finalizers
-  verbs:
-  - update
 - apiGroups:
   - agents.kruise.io
   resources:
@@ -99,6 +89,15 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - agents.kruise.io
+  resources:
+  - commits/finalizers
+  - sandboxes/finalizers
+  - sandboxsets/finalizers
+  - sessionservices/finalizers
+  verbs:
+  - update
 - apiGroups:
   - agents.kruise.io
   resources:
@@ -123,6 +122,16 @@ rules:
   - get
   - list
   - patch
+  - watch
+- apiGroups:
+  - agents.kruise.io
+  resources:
+  - sandboxtemplates
+  verbs:
+  - create
+  - delete
+  - get
+  - list
   - watch
 - apiGroups:
   - agents.kruise.io

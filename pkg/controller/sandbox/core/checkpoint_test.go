@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
@@ -780,8 +781,9 @@ func TestGetCheckpointResumeData(t *testing.T) {
 		expectNil    bool
 		expectID     string
 		expectNode   string
-		expectErr    string
-		expectRemote bool
+		// expectShared is the name of the checkpoint expected to be reported
+		// as shared.
+		expectShared string
 	}{
 		{
 			name:      "no checkpoints - returns nil delta and empty ID",
@@ -877,8 +879,9 @@ func TestGetCheckpointResumeData(t *testing.T) {
 		},
 		{
 			// A remote checkpoint has no node constraint, so the resume path
-			// must not pin the pod anywhere.
-			name: "remote checkpoint - reports no node",
+			// must not pin the pod anywhere; it reports the checkpoint itself
+			// so the pod creation can mark it in use.
+			name: "remote checkpoint - reports the shared checkpoint and no node",
 			existingCPs: []client.Object{
 				func() *agentsv1alpha1.Checkpoint {
 					cp := newUpgradeCheckpointTestCP("test-sandbox-remote", newCheckpointTestSandbox(), agentsv1alpha1.CheckpointSucceeded)
@@ -890,51 +893,17 @@ func TestGetCheckpointResumeData(t *testing.T) {
 					return cp
 				}(),
 			},
-			expectNil: true,
-			expectID:  "cp-id-remote",
-		},
-		{
-			name: "OSS checkpoint uploading - blocks resume",
-			existingCPs: []client.Object{func() *agentsv1alpha1.Checkpoint {
-				cp := upgradeCPWithID()
-				cp.Status.Phase = agentsv1alpha1.CheckpointCreating
-				cp.Status.RemoteDestination = &agentsv1alpha1.RemoteCheckpointSource{Endpoint: "oss://test-bucket", Path: "checkpoints/default/cp-id-123"}
-				cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{Type: agentsv1alpha1.CheckpointSourceTypeLocal, Local: &agentsv1alpha1.LocalCheckpointSource{NodeName: "node-1", Path: "/checkpoints/cp-id-123"}}
-				return cp
-			}()},
-			expectNil: true,
-			expectErr: "not published",
-		},
-		{
-			name: "OSS checkpoint published - requires prefetch, no source node pin",
-			existingCPs: []client.Object{func() *agentsv1alpha1.Checkpoint {
-				cp := upgradeCPWithID()
-				cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{Type: agentsv1alpha1.CheckpointSourceTypeRemote, Remote: &agentsv1alpha1.RemoteCheckpointSource{Endpoint: "oss://test-bucket", Path: "checkpoints/default/cp-id-123", SHA256: strings.Repeat("a", 64)}}
-				return cp
-			}()},
 			expectNil:    true,
-			expectID:     "cp-id-123",
-			expectRemote: true,
+			expectID:     "cp-id-remote",
+			expectShared: "test-sandbox-remote",
 		},
 		{
-			name: "OSS remote location before success - blocks resume",
-			existingCPs: []client.Object{func() *agentsv1alpha1.Checkpoint {
-				cp := upgradeCPWithID()
-				cp.Status.Phase = agentsv1alpha1.CheckpointCreating
-				cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{Type: agentsv1alpha1.CheckpointSourceTypeRemote, Remote: &agentsv1alpha1.RemoteCheckpointSource{Endpoint: "oss://test-bucket"}}
-				return cp
-			}()},
-			expectNil: true,
-			expectErr: "not ready",
-		},
-		{
-			name: "list error - blocks resume",
+			name: "list error - returns nil delta and empty ID",
 			interceptors: interceptor.Funcs{List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
 				return fmt.Errorf("list error")
 			}},
 			expectNil: true,
 			expectID:  "",
-			expectErr: "list error",
 		},
 	}
 
@@ -964,14 +933,10 @@ func TestGetCheckpointResumeData(t *testing.T) {
 			}
 			assert.Equal(t, tt.expectID, resume.CheckpointID)
 			assert.Equal(t, tt.expectNode, resume.RestoreNodeName)
-			if tt.expectErr != "" {
-				assert.ErrorContains(t, resume.Err, tt.expectErr)
-			} else {
-				assert.NoError(t, resume.Err)
-			}
-			assert.Equal(t, tt.expectRemote, resume.RemoteCheckpoint != nil)
-			if resume.RemoteCheckpoint != nil {
-				assert.Equal(t, resume.CheckpointID, resume.RemoteCheckpoint.Status.CheckpointId)
+			if tt.expectShared == "" {
+				assert.Nil(t, resume.SharedCheckpoint)
+			} else if assert.NotNil(t, resume.SharedCheckpoint) {
+				assert.Equal(t, tt.expectShared, resume.SharedCheckpoint.Name)
 			}
 		})
 	}
@@ -1491,4 +1456,185 @@ func TestCleanupCheckpoints_DeleteErrorSettlesExpectation(t *testing.T) {
 
 	satisfied, _, unmet := ScaleExpectation.SatisfiedExpectations(key)
 	assert.True(t, satisfied, "expectation must be settled after a failed delete, unmet: %v", unmet)
+}
+
+// newSharedCheckpointTestCP returns a succeeded checkpoint of box on shared
+// storage, holding the node agent's finalizer plus the given ones.
+func newSharedCheckpointTestCP(name string, box *agentsv1alpha1.Sandbox, finalizers ...string) *agentsv1alpha1.Checkpoint {
+	cp := newUpgradeCheckpointTestCP(name, box, agentsv1alpha1.CheckpointSucceeded)
+	cp.Spec.SandboxName = &box.Name
+	cp.Finalizers = append([]string{agentsv1alpha1.CheckpointFinalizer}, finalizers...)
+	cp.Status.CheckpointId = name
+	cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{
+		Type:   agentsv1alpha1.CheckpointSourceTypeRemote,
+		Remote: &agentsv1alpha1.RemoteCheckpointSource{Endpoint: "nas-1", Path: name},
+	}
+	return cp
+}
+
+func newSharedCheckpointTestClient(funcs interceptor.Funcs, objs ...client.Object) client.Client {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = agentsv1alpha1.AddToScheme(scheme)
+	return fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&agentsv1alpha1.Checkpoint{}, fieldindex.IndexNameForCheckpointSandboxName, fieldindex.CheckpointSandboxNameIndexFunc).
+		WithObjects(objs...).
+		WithInterceptorFuncs(funcs).
+		Build()
+}
+
+// TestMarkCheckpointInUse pins that the in-use mark never drops the node
+// agent's finalizer and never trusts a stale copy, including one that already
+// carries the mark: the release preceding the pod creation may have removed it
+// without the cache having caught up.
+func TestMarkCheckpointInUse(t *testing.T) {
+	box := newCheckpointTestSandbox()
+	tests := []struct {
+		name string
+		// stored is the checkpoint on the server; cached is the copy the
+		// controller works from.
+		stored, cached *agentsv1alpha1.Checkpoint
+		wantErr        bool
+		wantFinalizers []string
+	}{
+		{
+			name:           "adds the mark next to the agent finalizer",
+			stored:         newSharedCheckpointTestCP("cp-1", box),
+			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointInUseFinalizer},
+		},
+		{
+			name:           "already marked checkpoint stays marked",
+			stored:         newSharedCheckpointTestCP("cp-1", box, agentsv1alpha1.CheckpointInUseFinalizer),
+			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointInUseFinalizer},
+		},
+		{
+			name:           "stale copy carrying the mark is a conflict",
+			stored:         newSharedCheckpointTestCP("cp-1", box),
+			cached:         newSharedCheckpointTestCP("cp-1", box, agentsv1alpha1.CheckpointInUseFinalizer),
+			wantErr:        true,
+			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer},
+		},
+		{
+			name:           "stale copy without the mark is a conflict",
+			stored:         newSharedCheckpointTestCP("cp-1", box),
+			cached:         newSharedCheckpointTestCP("cp-1", box),
+			wantErr:        true,
+			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cli := newSharedCheckpointTestClient(interceptor.Funcs{}, tt.stored)
+			current := &agentsv1alpha1.Checkpoint{}
+			if err := cli.Get(context.TODO(), client.ObjectKeyFromObject(tt.stored), current); err != nil {
+				t.Fatalf("failed to get checkpoint: %v", err)
+			}
+			cp := current
+			if tt.cached != nil {
+				cp = tt.cached
+				cp.ResourceVersion = "1"
+			}
+
+			err := markCheckpointInUse(context.TODO(), cli, cp)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("markCheckpointInUse() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				assert.True(t, errors.IsConflict(err), "expected a conflict, got %v", err)
+			}
+			got := &agentsv1alpha1.Checkpoint{}
+			if err := cli.Get(context.TODO(), client.ObjectKeyFromObject(tt.stored), got); err != nil {
+				t.Fatalf("failed to get checkpoint: %v", err)
+			}
+			assert.Equal(t, tt.wantFinalizers, got.Finalizers)
+		})
+	}
+}
+
+func TestReleaseCheckpointsInUse(t *testing.T) {
+	box := newCheckpointTestSandbox()
+	other := newCheckpointTestSandbox()
+	other.Name, other.UID = "other-sandbox", "other-uid"
+
+	// deleting is a checkpoint the resume already deleted, which the in-use
+	// mark keeps around until the restored pod is gone.
+	deleting := newSharedCheckpointTestCP("cp-deleting", box, agentsv1alpha1.CheckpointInUseFinalizer)
+	deleting.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
+
+	tests := []struct {
+		name  string
+		objs  []client.Object
+		funcs interceptor.Funcs
+		// wantInUse lists the checkpoints that must still carry the mark.
+		wantInUse []string
+		wantErr   bool
+	}{
+		{
+			name: "releases every marked checkpoint of the sandbox, deleting ones included",
+			objs: []client.Object{
+				newSharedCheckpointTestCP("cp-live", box, agentsv1alpha1.CheckpointInUseFinalizer),
+				deleting,
+				newSharedCheckpointTestCP("cp-unmarked", box),
+			},
+		},
+		{
+			name: "leaves the checkpoints of other sandboxes alone",
+			objs: []client.Object{
+				newSharedCheckpointTestCP("cp-other", other, agentsv1alpha1.CheckpointInUseFinalizer),
+			},
+			wantInUse: []string{"cp-other"},
+		},
+		{
+			name: "checkpoint gone before the release is not an error",
+			objs: []client.Object{newSharedCheckpointTestCP("cp-live", box, agentsv1alpha1.CheckpointInUseFinalizer)},
+			funcs: interceptor.Funcs{Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+				return errors.NewNotFound(schema.GroupResource{Group: "agents.kruise.io", Resource: "checkpoints"}, obj.GetName())
+			}},
+			wantInUse: []string{"cp-live"},
+		},
+		{
+			name: "patch error is returned",
+			objs: []client.Object{newSharedCheckpointTestCP("cp-live", box, agentsv1alpha1.CheckpointInUseFinalizer)},
+			funcs: interceptor.Funcs{Patch: func(_ context.Context, _ client.WithWatch, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
+				return fmt.Errorf("patch forbidden")
+			}},
+			wantInUse: []string{"cp-live"},
+			wantErr:   true,
+		},
+		{
+			name: "list error is returned",
+			funcs: interceptor.Funcs{List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+				return fmt.Errorf("list error")
+			}},
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cli := newSharedCheckpointTestClient(tt.funcs, tt.objs...)
+			ctrl := NewCheckpointControl(cli, record.NewFakeRecorder(10))
+
+			err := ctrl.ReleaseCheckpointsInUse(context.TODO(), box.Namespace, box.Name)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ReleaseCheckpointsInUse() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.funcs.List != nil {
+				return
+			}
+			for _, o := range tt.objs {
+				got := &agentsv1alpha1.Checkpoint{}
+				if err := cli.Get(context.TODO(), client.ObjectKeyFromObject(o), got); err != nil {
+					t.Fatalf("failed to get checkpoint %s: %v", o.GetName(), err)
+				}
+				// The agent's finalizer is what reclaims the artifacts, so
+				// the release must never take it along.
+				assert.Contains(t, got.Finalizers, agentsv1alpha1.CheckpointFinalizer, "checkpoint %s", o.GetName())
+				wantInUse := false
+				for _, name := range tt.wantInUse {
+					wantInUse = wantInUse || name == o.GetName()
+				}
+				assert.Equal(t, wantInUse, controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointInUseFinalizer), "checkpoint %s in use", o.GetName())
+			}
+		})
+	}
 }

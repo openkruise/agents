@@ -22,7 +22,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -43,9 +42,6 @@ import (
 type SandboxPodEventHandler struct{}
 
 func (e *SandboxPodEventHandler) Create(_ context.Context, evt event.TypedCreateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	if handlePreparationPodEvent(evt.Object, w, true, false) {
-		return
-	}
 	if !isAgentPod(evt.Object) {
 		return
 	}
@@ -53,9 +49,6 @@ func (e *SandboxPodEventHandler) Create(_ context.Context, evt event.TypedCreate
 }
 
 func (e *SandboxPodEventHandler) Update(_ context.Context, evt event.TypedUpdateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	if handlePreparationPodEvent(evt.ObjectNew, w, true, !evt.ObjectNew.GetDeletionTimestamp().IsZero()) {
-		return
-	}
 	if !isAgentPod(evt.ObjectNew) {
 		return
 	}
@@ -70,36 +63,11 @@ func (e *SandboxPodEventHandler) Update(_ context.Context, evt event.TypedUpdate
 }
 
 func (e *SandboxPodEventHandler) Delete(_ context.Context, evt event.TypedDeleteEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	if handlePreparationPodEvent(evt.Object, w, false, true) {
-		return
-	}
 	if !isAgentPod(evt.Object) {
 		return
 	}
 	core.ScaleExpectation.ObserveScale(utils.GetControllerKey(evt.Object), expectations.Delete, evt.Object.GetName())
 	w.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(evt.Object)})
-}
-
-// A preparation Pod is not the Sandbox Pod; map its events back to the Sandbox name.
-func handlePreparationPodEvent(obj client.Object, w workqueue.TypedRateLimitingInterface[reconcile.Request], created, deleted bool) bool {
-	uid := obj.GetLabels()[agentsv1alpha1.CheckpointPrepareLabel]
-	if uid == "" {
-		return false
-	}
-	name := obj.GetAnnotations()[agentsv1alpha1.CheckpointPrepareSandboxAnnotation]
-	owners := obj.GetOwnerReferences()
-	if name == "" || len(owners) != 1 || owners[0].Kind != "Checkpoint" || string(owners[0].UID) != uid {
-		return true
-	}
-	key := types.NamespacedName{Namespace: obj.GetNamespace(), Name: name}
-	if created {
-		core.ScaleExpectation.ObserveScale(key.String(), expectations.Create, obj.GetName())
-	}
-	if deleted {
-		core.ScaleExpectation.ObserveScale(key.String(), expectations.Delete, obj.GetName())
-	}
-	w.Add(reconcile.Request{NamespacedName: key})
-	return true
 }
 
 // isAgentPod excludes non-sandbox pods that share the label-filtered Pod cache.

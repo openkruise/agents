@@ -22,13 +22,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sync/atomic"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -38,7 +36,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -64,7 +61,6 @@ type fakeRuntime struct {
 	listSandboxErr    error
 	listContainersErr error
 	checkpointErr     error
-	checkpointWrite   func(string) error
 
 	sandboxReqs    []*runtimeapi.ListPodSandboxRequest
 	containerReqs  []*runtimeapi.ListContainersRequest
@@ -91,11 +87,6 @@ func (f *fakeRuntime) CheckpointPod(_ context.Context, in *runtimeapi.Checkpoint
 	f.checkpointReqs = append(f.checkpointReqs, in)
 	if f.checkpointErr != nil {
 		return nil, f.checkpointErr
-	}
-	if f.checkpointWrite != nil {
-		if err := f.checkpointWrite(in.OutputPath); err != nil {
-			return nil, err
-		}
 	}
 	return &runtimeapi.CheckpointPodResponse{}, nil
 }
@@ -660,324 +651,6 @@ func TestReconcileDeletingWithoutFinalizer(t *testing.T) {
 	}
 }
 
-func TestOSSCheckpointLifecycle(t *testing.T) {
-	for _, tt := range []struct {
-		name                                                      string
-		retry, restart, missingPod, captured, uncertain, wrongUID bool
-		wantCalls                                                 int
-		wantPhase                                                 agentsv1alpha1.CheckpointPhase
-		wantErr                                                   bool
-	}{
-		{name: "publish only after upload succeeds", wantCalls: 1, wantPhase: agentsv1alpha1.CheckpointSucceeded},
-		{name: "upload retries never repeat the dump", retry: true, wantCalls: 1, wantPhase: agentsv1alpha1.CheckpointSucceeded},
-		{name: "finish upload after restart even if the source Pod is deleted", retry: true, restart: true, missingPod: true, wantCalls: 1, wantPhase: agentsv1alpha1.CheckpointSucceeded},
-		{name: "resume from a successful capture receipt", captured: true, missingPod: true, wantPhase: agentsv1alpha1.CheckpointSucceeded},
-		{name: "uncertain RPC outcome prevents another dump", uncertain: true, wantPhase: agentsv1alpha1.CheckpointFailed},
-		{name: "reject a receipt with a mismatched UID", captured: true, wrongUID: true, wantPhase: agentsv1alpha1.CheckpointCreating, wantErr: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			var failPut atomic.Bool
-			store, _ := newTestOSSObjects(t, &failPut)
-			root := t.TempDir()
-			cp := newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)
-			pod := newAgentTestPod()
-			cli := fake.NewClientBuilder().WithScheme(agentTestScheme(t)).WithObjects(cp, pod, newAgentTestSandbox()).WithStatusSubresource(&agentsv1alpha1.Checkpoint{}).Build()
-			fr := readyRuntime()
-			fr.checkpointWrite = func(output string) error { return os.WriteFile(filepath.Join(output, "memory"), []byte("vm!"), 0o600) }
-			opts := Options{NodeName: testNodeName, CheckpointRoot: root, CheckpointTimeout: DefaultCheckpointTimeout}
-			r := &Reconciler{Client: cli, runtime: fr, opts: opts, store: store}
-			key := types.NamespacedName{Namespace: cp.Namespace, Name: cp.Name}
-			req := ctrl.Request{NamespacedName: key}
-			_, err := r.Reconcile(ctx, req)
-			require.NoError(t, err)
-			require.NoError(t, cli.Get(ctx, key, cp))
-			require.Equal(t, agentsv1alpha1.CheckpointCreating, cp.Status.Phase)
-			assert.Equal(t, store.location(cp), cp.Status.RemoteDestination)
-			assert.Equal(t, agentsv1alpha1.CheckpointSourceTypeLocal, cp.Status.CheckpointLocation.Type)
-			assert.Empty(t, fr.checkpointReqs)
-			artifactRoot := filepath.Join(root, cp.Status.CheckpointId)
-			if tt.captured || tt.uncertain {
-				require.NoError(t, os.Mkdir(artifactRoot, 0o700))
-				require.NoError(t, fr.checkpointWrite(artifactRoot))
-				receipt := receiptFor(cp)
-				receipt.Captured = tt.captured
-				receipt.Delta.Raw = []byte(`{"metadata":{"annotations":{"captured":"true"}}}`)
-				if tt.wrongUID {
-					receipt.UID = "wrong"
-				}
-				require.NoError(t, writeArtifactReceipt(artifactRoot, receipt))
-			}
-			if tt.retry {
-				failPut.Store(true)
-				_, err := r.Reconcile(ctx, req)
-				require.ErrorContains(t, err, "capture retained for retry")
-				require.NoError(t, cli.Get(ctx, key, cp))
-				assert.Equal(t, agentsv1alpha1.CheckpointCreating, cp.Status.Phase)
-				assert.Equal(t, agentsv1alpha1.CheckpointSourceTypeLocal, cp.Status.CheckpointLocation.Type)
-				receipt, err := readArtifactReceipt(artifactRoot)
-				require.NoError(t, err)
-				require.NotNil(t, receipt)
-				assert.True(t, receipt.Captured)
-				assert.Nil(t, receipt.Remote)
-				require.NoError(t, cli.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, pod))
-				pod.Spec.Containers[1].Image = "changed-after-capture"
-				require.NoError(t, cli.Update(ctx, pod))
-				if tt.restart {
-					r = &Reconciler{Client: cli, runtime: fr, opts: opts, store: store}
-				}
-				failPut.Store(false)
-			}
-			if tt.missingPod {
-				require.NoError(t, cli.Delete(ctx, pod))
-			}
-			_, err = r.Reconcile(ctx, req)
-			if tt.wantErr {
-				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
-			}
-			require.NoError(t, cli.Get(ctx, key, cp))
-			assert.Equal(t, tt.wantPhase, cp.Status.Phase)
-			assert.Len(t, fr.checkpointReqs, tt.wantCalls)
-			data, err := os.ReadFile(filepath.Join(artifactRoot, "memory"))
-			require.NoError(t, err)
-			assert.Equal(t, []byte("vm!"), data)
-			if tt.wantPhase == agentsv1alpha1.CheckpointSucceeded {
-				require.Equal(t, agentsv1alpha1.CheckpointSourceTypeRemote, cp.Status.CheckpointLocation.Type)
-				require.Len(t, cp.Status.CheckpointLocation.Remote.SHA256, 64)
-				receipt, err := readArtifactReceipt(artifactRoot)
-				require.NoError(t, err)
-				assert.JSONEq(t, string(receipt.Delta.Raw), string(cp.Status.PodTemplateDelta.Raw))
-				assert.Equal(t, receipt.Remote, cp.Status.CheckpointLocation.Remote)
-				_, err = r.Reconcile(ctx, req)
-				require.NoError(t, err)
-				assert.Len(t, fr.checkpointReqs, tt.wantCalls)
-			} else if tt.uncertain {
-				assert.Contains(t, cp.Status.Message, "refusing to dump")
-			}
-		})
-	}
-}
-
-func TestOSSPrefetch(t *testing.T) {
-	for _, tt := range []struct {
-		name                                                      string
-		wrongOwner, wrongRuntime, foreign, corruptRemote          bool
-		rebuild, failDownload, denyRevoke, staleUnready, consumed bool
-		cancel                                                    bool
-	}{
-		{name: "cross-node download and cache reuse"},
-		{name: "failed ready-cache rebuild blocks restore", rebuild: true, failDownload: true},
-		{name: "successful cache repair restores readiness", rebuild: true},
-		{name: "failed readiness revocation preserves the cache", rebuild: true, denyRevoke: true},
-		{name: "unobserved readiness prevents cache rebuild", rebuild: true, staleUnready: true},
-		{name: "consumed readiness prevents cache rebuild", rebuild: true, consumed: true},
-		{name: "cancelled verification preserves the complete cache", cancel: true},
-		{name: "corrupt artifacts block restore", corruptRemote: true},
-		{name: "wrong owner blocks restore", wrongOwner: true},
-		{name: "wrong runtime blocks restore", wrongRuntime: true},
-		{name: "ignore preparations on other nodes", foreign: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			store, objects := newTestOSSObjects(t, nil)
-			cp := newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)
-			cp.Status.Phase = agentsv1alpha1.CheckpointSucceeded
-			cp.Status.CheckpointId = checkpointIDFor(cp)
-			source := t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(source, "memory"), []byte("vm!"), 0o600))
-			loc, err := store.upload(ctx, cp, source)
-			require.NoError(t, err)
-			cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{Type: agentsv1alpha1.CheckpointSourceTypeRemote, Remote: loc}
-			pod := newAgentTestPod()
-			pod.Name = "prepare"
-			pod.Spec.NodeName = testOtherNode
-			pod.Labels = map[string]string{agentsv1alpha1.CheckpointPrepareLabel: string(cp.UID)}
-			pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(cp, agentsv1alpha1.CheckpointControllerKind)}
-			if tt.wrongOwner {
-				pod.OwnerReferences[0].Kind = "Sandbox"
-			}
-			if tt.wrongRuntime {
-				pod.Spec.RuntimeClassName = ptr.To("runc")
-			}
-			if tt.foreign {
-				pod.Spec.NodeName = testNodeName
-			}
-			if tt.corruptRemote {
-				objects.Store(loc.Path+"/memory", []byte("bad"))
-			}
-			key := client.ObjectKeyFromObject(pod)
-			var cachedPod *corev1.Pod
-			denyPatch := false
-			cli := fake.NewClientBuilder().WithScheme(agentTestScheme(t)).WithObjects(cp, pod).
-				WithInterceptorFuncs(interceptor.Funcs{
-					Get: func(ctx context.Context, cli client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-						if got, ok := obj.(*corev1.Pod); ok && k == key && cachedPod != nil {
-							cachedPod.DeepCopyInto(got)
-							return nil
-						}
-						return cli.Get(ctx, k, obj, opts...)
-					},
-					Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-						if denyPatch {
-							return errors.New("patch denied")
-						}
-						return cli.Patch(ctx, obj, patch, opts...)
-					},
-				}).Build()
-			require.NoError(t, cli.Get(ctx, key, pod))
-			initial := pod.DeepCopy()
-			r := &Reconciler{Client: cli, store: store, opts: Options{NodeName: testOtherNode, CheckpointRoot: t.TempDir(), RuntimeClasses: []string{testRuntimeCls}}}
-			prefetch := &prefetchReconciler{agent: r}
-			_, err = prefetch.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-			if tt.wrongOwner || tt.wrongRuntime || tt.corruptRemote {
-				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
-			}
-			require.NoError(t, cli.Get(ctx, key, pod))
-			root := filepath.Join(r.opts.CheckpointRoot, cp.Status.CheckpointId)
-			filename := filepath.Join(root, "memory")
-			if tt.wrongOwner || tt.wrongRuntime || tt.corruptRemote || tt.foreign {
-				assert.Empty(t, pod.Annotations[agentsv1alpha1.CheckpointPrepareReadyAnnotation])
-				_, err := os.Stat(root)
-				assert.ErrorIs(t, err, os.ErrNotExist)
-				return
-			}
-			ready := string(pod.UID) + ":" + testOtherNode + ":" + loc.SHA256
-			require.Equal(t, ready, pod.Annotations[agentsv1alpha1.CheckpointPrepareReadyAnnotation])
-			if tt.rebuild {
-				require.NoError(t, os.WriteFile(filename, []byte("bad"), 0o600))
-				if tt.failDownload {
-					objects.Store(loc.Path+"/memory", []byte("bad"))
-				}
-				denyPatch = tt.denyRevoke
-				if tt.staleUnready {
-					cachedPod = initial
-				}
-				if tt.consumed {
-					cachedPod = pod.DeepCopy()
-					require.NoError(t, cli.Delete(ctx, pod))
-				}
-				_, err = prefetch.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-				cachedPod = nil
-				if tt.denyRevoke || tt.staleUnready || tt.consumed {
-					require.ErrorContains(t, err, "revoke checkpoint preparation readiness")
-					data, err := os.ReadFile(filename)
-					require.NoError(t, err, "failed revocation or consumed readiness must not delete the artifact directory")
-					assert.Equal(t, []byte("bad"), data)
-					return
-				}
-				if tt.failDownload {
-					require.Error(t, err)
-					require.NoError(t, cli.Get(ctx, key, pod))
-					assert.Empty(t, pod.Annotations[agentsv1alpha1.CheckpointPrepareReadyAnnotation], "failed cache rebuild must not retain stale readiness")
-					_, statErr := os.Stat(root)
-					assert.ErrorIs(t, statErr, os.ErrNotExist)
-					objects.Store(loc.Path+"/memory", []byte("vm!"))
-					_, err = prefetch.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-				}
-				require.NoError(t, err)
-			} else if tt.cancel {
-				cancelled, cancel := context.WithCancel(ctx)
-				cancel()
-				_, err = prefetch.Reconcile(cancelled, ctrl.Request{NamespacedName: key})
-				require.ErrorIs(t, err, context.Canceled)
-			} else {
-				objects.Range(func(key, _ any) bool { objects.Delete(key); return true })
-				_, err = prefetch.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-				require.NoError(t, err, "a complete cache must not depend on the source node or OSS remaining available")
-			}
-			require.NoError(t, cli.Get(ctx, key, pod))
-			assert.Equal(t, ready, pod.Annotations[agentsv1alpha1.CheckpointPrepareReadyAnnotation])
-			data, err := os.ReadFile(filename)
-			require.NoError(t, err)
-			assert.Equal(t, []byte("vm!"), data)
-		})
-	}
-}
-
-func TestOSSArtifactSweeper(t *testing.T) {
-	for _, scenario := range []string{"retain active cache", "reclaim cache for a deleted UID", "reclaim cache after same-name recreation"} {
-		t.Run(scenario, func(t *testing.T) {
-			cp := newAgentTestCheckpoint()
-			root := t.TempDir()
-			artifactRoot := filepath.Join(root, checkpointIDFor(cp))
-			require.NoError(t, os.Mkdir(artifactRoot, 0o700))
-			require.NoError(t, writeArtifactReceipt(artifactRoot, receiptFor(cp)))
-			builder := fake.NewClientBuilder().WithScheme(agentTestScheme(t))
-			if scenario != "reclaim cache for a deleted UID" {
-				if scenario == "reclaim cache after same-name recreation" {
-					cp.UID = "new-uid"
-				}
-				builder = builder.WithObjects(cp)
-			}
-			sweeper := &artifactSweeper{reconciler: &Reconciler{Client: builder.Build(), opts: Options{CheckpointRoot: root}}}
-			require.NoError(t, sweeper.sweep(context.Background()))
-			_, err := os.Stat(artifactRoot)
-			if scenario == "retain active cache" {
-				require.NoError(t, err)
-			} else {
-				assert.ErrorIs(t, err, os.ErrNotExist)
-			}
-		})
-	}
-}
-
-func TestOSSCheckpointDeletion(t *testing.T) {
-	for _, scenario := range []string{"remote deletion does not depend on the source node", "retain finalizer without configuration", "retain finalizer for a mismatched storage domain", "enabling OSS preserves existing Local checkpoints"} {
-		t.Run(scenario, func(t *testing.T) {
-			ctx := context.Background()
-			store, objects := newTestOSSObjects(t, nil)
-			cp := newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)
-			cp.Status.CheckpointId = checkpointIDFor(cp)
-			cp.Status.Phase = agentsv1alpha1.CheckpointSucceeded
-			cp.Finalizers = []string{agentsv1alpha1.CheckpointFinalizer}
-			cp.DeletionTimestamp = ptr.To(metav1.Now())
-			loc := store.location(cp)
-			cp.Status.RemoteDestination = loc.DeepCopy()
-			cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{Type: agentsv1alpha1.CheckpointSourceTypeRemote, Remote: loc}
-			objects.Store(loc.Path+"/memory", []byte("vm!"))
-			if scenario == "retain finalizer without configuration" {
-				store = nil
-			}
-			if scenario == "retain finalizer for a mismatched storage domain" {
-				cp.Status.CheckpointLocation.Remote.Endpoint = "oss://another-bucket"
-			}
-			if scenario == "enabling OSS preserves existing Local checkpoints" {
-				cp.Status.RemoteDestination = nil
-				cp.Status.CheckpointLocation = localSource(testOtherNode, "/checkpoints/"+cp.Status.CheckpointId)
-			}
-			cli := fake.NewClientBuilder().WithScheme(agentTestScheme(t)).WithObjects(cp).WithStatusSubresource(&agentsv1alpha1.Checkpoint{}).Build()
-			r := &Reconciler{Client: cli, store: store, opts: Options{NodeName: testOtherNode, CheckpointRoot: t.TempDir()}}
-			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cp)})
-			if scenario == "retain finalizer without configuration" || scenario == "retain finalizer for a mismatched storage domain" {
-				require.Error(t, err)
-				require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(cp), cp))
-				assert.Contains(t, cp.Finalizers, agentsv1alpha1.CheckpointFinalizer)
-				return
-			}
-			require.NoError(t, err)
-			assert.Error(t, cli.Get(ctx, client.ObjectKeyFromObject(cp), &agentsv1alpha1.Checkpoint{}))
-			_, exists := objects.Load(store.location(cp).Path + "/memory")
-			assert.Equal(t, scenario == "enabling OSS preserves existing Local checkpoints", exists)
-		})
-	}
-}
-
-func TestCleanupArtifactTemps(t *testing.T) {
-	root := t.TempDir()
-	for _, name := range []string{".download-old", ".receipt-old", "cp-active"} {
-		require.NoError(t, os.Mkdir(filepath.Join(root, name), 0o700))
-	}
-	require.NoError(t, cleanupArtifactTemps(root))
-	entries, err := os.ReadDir(root)
-	require.NoError(t, err)
-	require.Len(t, entries, 1)
-	assert.Equal(t, "cp-active", entries[0].Name())
-}
-
 // TestCheckpointPodRequest asserts the CRI calls a dump issues: the pod
 // sandbox is looked up by Pod UID, and CheckpointPod receives exactly the
 // requested containers plus the directory published in the status.
@@ -1133,5 +806,223 @@ func TestAddRejectsMissingNodeName(t *testing.T) {
 	// precondition that needs no node is exercised here.
 	if err := Add(nil, Options{}); err == nil {
 		t.Error("expected Add to reject an empty node name")
+	}
+}
+
+const testSharedStorage = "nas-1"
+
+// remoteSource is the status location a sharing agent publishes once a dump
+// on the shared storage succeeds.
+func remoteSource(endpoint, path string) *agentsv1alpha1.CheckpointSource {
+	return &agentsv1alpha1.CheckpointSource{
+		Type:   agentsv1alpha1.CheckpointSourceTypeRemote,
+		Remote: &agentsv1alpha1.RemoteCheckpointSource{Endpoint: endpoint, Path: path},
+	}
+}
+
+func TestReconcileSharedStorage(t *testing.T) {
+	scheme := agentTestScheme(t)
+
+	// deleting returns a succeeded checkpoint on the given location that the
+	// Sandbox controller has deleted.
+	deleting := func(loc *agentsv1alpha1.CheckpointSource, finalizers ...string) *agentsv1alpha1.Checkpoint {
+		cp := newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)
+		cp.Finalizers = append([]string{agentsv1alpha1.CheckpointFinalizer}, finalizers...)
+		cp.Status.Phase = agentsv1alpha1.CheckpointSucceeded
+		cp.Status.CheckpointId = testCheckpointA
+		cp.Status.CheckpointLocation = loc
+		cp.DeletionTimestamp = ptr.To(metav1.Now())
+		return cp
+	}
+
+	tests := []struct {
+		name string
+		cp   *agentsv1alpha1.Checkpoint
+		// sharedStorage is the agent's --shared-storage; empty runs it in
+		// node-local mode.
+		sharedStorage string
+		seedDir       bool
+
+		wantPhase     agentsv1alpha1.CheckpointPhase
+		wantLocation  *agentsv1alpha1.CheckpointSource
+		wantFinalizer bool
+		wantInUse     bool
+		wantDirExists bool
+		wantGone      bool
+	}{
+		{
+			name: "successful dump is published as a remote location",
+			cp: func() *agentsv1alpha1.Checkpoint {
+				cp := newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)
+				cp.Finalizers = []string{agentsv1alpha1.CheckpointFinalizer}
+				cp.Status.Phase = agentsv1alpha1.CheckpointCreating
+				cp.Status.CheckpointId = testCheckpointA
+				cp.Status.CheckpointLocation = localSource(testNodeName, filepath.Join("/does-not-matter", testCheckpointA))
+				return cp
+			}(),
+			sharedStorage: testSharedStorage,
+			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
+			wantLocation:  remoteSource(testSharedStorage, testCheckpointA),
+			wantFinalizer: true,
+			wantDirExists: true,
+		},
+		{
+			name:          "pod-info-only checkpoint publishes no location",
+			cp:            newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentPodInfo),
+			sharedStorage: testSharedStorage,
+			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
+		},
+		{
+			name:          "shared checkpoint in use keeps its artifacts",
+			cp:            deleting(remoteSource(testSharedStorage, testCheckpointA), agentsv1alpha1.CheckpointInUseFinalizer),
+			sharedStorage: testSharedStorage,
+			seedDir:       true,
+			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
+			wantLocation:  remoteSource(testSharedStorage, testCheckpointA),
+			wantFinalizer: true,
+			wantInUse:     true,
+			wantDirExists: true,
+		},
+		{
+			// The dump ran on another node, which any sharing agent can
+			// clean up after.
+			name:          "released shared checkpoint is reclaimed by any sharing agent",
+			cp:            deleting(remoteSource(testSharedStorage, testCheckpointA)),
+			sharedStorage: testSharedStorage,
+			seedDir:       true,
+			wantGone:      true,
+		},
+		{
+			name:          "checkpoint on another shared storage is left alone",
+			cp:            deleting(remoteSource("nas-2", testCheckpointA)),
+			sharedStorage: testSharedStorage,
+			seedDir:       true,
+			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
+			wantLocation:  remoteSource("nas-2", testCheckpointA),
+			wantFinalizer: true,
+			wantDirExists: true,
+		},
+		{
+			name:          "node-local agent leaves a shared checkpoint alone",
+			cp:            deleting(remoteSource(testSharedStorage, testCheckpointA)),
+			seedDir:       true,
+			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
+			wantLocation:  remoteSource(testSharedStorage, testCheckpointA),
+			wantFinalizer: true,
+			wantDirExists: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			if tt.seedDir {
+				if err := os.MkdirAll(filepath.Join(root, testCheckpointA), 0o700); err != nil {
+					t.Fatalf("failed to seed checkpoint directory: %v", err)
+				}
+			}
+			fc := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(tt.cp, newAgentTestSandbox(), newAgentTestPod()).
+				WithStatusSubresource(&agentsv1alpha1.Checkpoint{}).Build()
+			r := &Reconciler{
+				Client:  fc,
+				runtime: readyRuntime(),
+				opts: Options{
+					NodeName:          testNodeName,
+					CheckpointRoot:    root,
+					RuntimeClasses:    []string{testRuntimeCls},
+					CheckpointTimeout: DefaultCheckpointTimeout,
+					SharedStorage:     tt.sharedStorage,
+				},
+			}
+
+			key := types.NamespacedName{Namespace: tt.cp.Namespace, Name: tt.cp.Name}
+			if _, err := r.Reconcile(context.TODO(), ctrl.Request{NamespacedName: key}); err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+
+			got := &agentsv1alpha1.Checkpoint{}
+			getErr := fc.Get(context.TODO(), key, got)
+			if tt.wantGone {
+				if getErr == nil {
+					t.Errorf("expected checkpoint to be collected, finalizers = %v", got.Finalizers)
+				}
+			} else {
+				if getErr != nil {
+					t.Fatalf("failed to get checkpoint: %v", getErr)
+				}
+				if got.Status.Phase != tt.wantPhase {
+					t.Errorf("phase = %q, want %q (message %q)", got.Status.Phase, tt.wantPhase, got.Status.Message)
+				}
+				if !equality.Semantic.DeepEqual(got.Status.CheckpointLocation, tt.wantLocation) {
+					t.Errorf("checkpointLocation = %+v, want %+v", got.Status.CheckpointLocation, tt.wantLocation)
+				}
+				if has := controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointFinalizer); has != tt.wantFinalizer {
+					t.Errorf("has finalizer = %v, want %v", has, tt.wantFinalizer)
+				}
+				if has := controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointInUseFinalizer); has != tt.wantInUse {
+					t.Errorf("has in-use finalizer = %v, want %v", has, tt.wantInUse)
+				}
+			}
+			if _, statErr := os.Stat(filepath.Join(root, testCheckpointA)); (statErr == nil) != tt.wantDirExists {
+				t.Errorf("checkpoint directory exists = %v, want %v", statErr == nil, tt.wantDirExists)
+			}
+		})
+	}
+}
+
+func TestEnsureCheckpointRoot(t *testing.T) {
+	tests := []struct {
+		name          string
+		sharedStorage string
+		// prepare returns the checkpoint root under the given temp dir.
+		prepare       func(t *testing.T, dir string) string
+		wantErr       bool
+		wantDirExists bool
+	}{
+		{
+			name:          "node-local root is created on demand",
+			prepare:       func(_ *testing.T, dir string) string { return filepath.Join(dir, "a", "b") },
+			wantDirExists: true,
+		},
+		{
+			name:          "shared root that exists is used as is",
+			sharedStorage: testSharedStorage,
+			prepare:       func(_ *testing.T, dir string) string { return dir },
+			wantDirExists: true,
+		},
+		{
+			// A missing mount must not turn into a local directory.
+			name:          "missing shared root is rejected, not created",
+			sharedStorage: testSharedStorage,
+			prepare:       func(_ *testing.T, dir string) string { return filepath.Join(dir, "missing") },
+			wantErr:       true,
+		},
+		{
+			name:          "shared root that is a file is rejected",
+			sharedStorage: testSharedStorage,
+			prepare: func(t *testing.T, dir string) string {
+				path := filepath.Join(dir, "file")
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatalf("failed to seed the checkpoint root: %v", err)
+				}
+				return path
+			},
+			wantErr:       true,
+			wantDirExists: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := tt.prepare(t, t.TempDir())
+			err := ensureCheckpointRoot(Options{CheckpointRoot: root, SharedStorage: tt.sharedStorage})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ensureCheckpointRoot() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			info, statErr := os.Stat(root)
+			if isDir := statErr == nil && info.IsDir(); isDir != tt.wantDirExists {
+				t.Errorf("checkpoint root is a directory = %v, want %v", isDir, tt.wantDirExists)
+			}
+		})
 	}
 }

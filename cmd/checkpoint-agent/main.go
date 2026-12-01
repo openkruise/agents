@@ -67,21 +67,19 @@ func main() {
 	flag.StringVar(&opts.CRIEndpoint, "cri-endpoint", "unix:///run/containerd/containerd.sock",
 		"The unix socket of the node's container runtime.")
 	flag.StringVar(&opts.CheckpointRoot, "checkpoint-root", checkpointagent.DefaultCheckpointRoot,
-		"The node-local directory the agent writes checkpoint artifacts into. It must be the same "+
+		"The directory the agent writes checkpoint artifacts into. It must be the same "+
 			"path inside the container and on the host, because the path is handed to the runtime.")
+	flag.StringVar(&opts.SharedStorage, "shared-storage", "",
+		"Identifies the shared filesystem mounted at --checkpoint-root on every checkpoint node "+
+			"(for example the NAS export). When set, the root must already exist, and succeeded "+
+			"checkpoints are published as Remote checkpoints restorable on any checkpoint node. "+
+			"Empty keeps checkpoints on the node's local disk.")
 	flag.StringVar(&runtimeClasses, "runtime-classes", "",
 		"Comma-separated list of RuntimeClass names whose Pods may be checkpointed. "+
 			"Empty allows every Pod on the node, which is only safe when every runtime on the node "+
 			"implements the CRI CheckpointPod RPC.")
 	flag.DurationVar(&opts.CheckpointTimeout, "checkpoint-timeout", checkpointagent.DefaultCheckpointTimeout,
 		"Bounds a single CheckpointPod RPC.")
-	flag.StringVar(&opts.OSS.Endpoint, "oss-endpoint", "", "OSS HTTPS endpoint; empty disables remote checkpoint storage.")
-	flag.StringVar(&opts.OSS.Region, "oss-region", "", "OSS region, for example cn-hangzhou.")
-	flag.StringVar(&opts.OSS.Bucket, "oss-bucket", "", "Private OSS bucket for checkpoint artifacts.")
-	flag.StringVar(&opts.OSS.Prefix, "oss-prefix", "", "Object prefix; use a distinct prefix per cluster.")
-	flag.StringVar(&opts.OSS.CredentialsFile, "oss-credentials-file", "", "Mounted JSON credentials file, read on every transfer; otherwise use ALIBABA_CLOUD_ACCESS_KEY_ID/SECRET and SECURITY_TOKEN.")
-	flag.DurationVar(&opts.OSS.TransferTimeout, "oss-transfer-timeout", checkpointagent.DefaultTransferTimeout, "Timeout for one checkpoint upload or download attempt.")
-	flag.Int64Var(&opts.OSS.MaxCheckpointBytes, "oss-max-checkpoint-bytes", checkpointagent.DefaultMaxCheckpointBytes, "Maximum logical checkpoint size accepted by OSS storage.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to, or 0 to disable it.")
@@ -145,7 +143,7 @@ func main() {
 	setupLog.Info("starting node checkpoint agent",
 		"node", opts.NodeName, "criEndpoint", opts.CRIEndpoint,
 		"checkpointRoot", opts.CheckpointRoot, "runtimeClasses", opts.RuntimeClasses,
-		"checkpointTimeout", opts.CheckpointTimeout.String())
+		"checkpointTimeout", opts.CheckpointTimeout.String(), "sharedStorage", opts.SharedStorage)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)

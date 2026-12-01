@@ -19,9 +19,7 @@ A Sandbox that pauses today loses everything the agent had in memory: the pod is
 deleted and the next resume starts a fresh process tree. This proposal keeps
 that state by dumping the paused pod to the local disk of the node it ran on,
 and by scheduling the resumed pod back to the same node so the dump can be read
-again. Optional OSS storage lets the agent copy complete artifacts to another
-restore node; containerd/Kata still reads only the local directory identified by
-the checkpoint ID.
+again.
 
 The dump itself is performed by the container runtime through the Kubernetes
 v1.37 CRI `CheckpointPod` RPC. The Sandbox controller stays declarative: it
@@ -56,15 +54,14 @@ for now.
 - Make the node that holds the artifacts an explicit part of the Checkpoint
   status, so the resume path can honour it.
 - Pin the resumed pod back to that node through the scheduler, not around it.
-- Preserve node-local behavior when OSS is not configured, and retain existing
-  non-OSS Remote backends.
-- Support cross-node prefetch when OSS is configured, creating the restore Pod
-  only after local artifacts are fully verified and published.
+- Leave the existing `Stop` pause strategy and the remote checkpoint source
+  untouched.
 
 ## Non-Goals
 
-- On-demand remote reads, lazy memory loading, and VM artifact format conversion;
-  this stage downloads all artifacts before restoring.
+- Copying artifacts off the node that wrote them. Restoring on another node is
+  only possible when the artifact root itself is shared, see
+  [Shared Storage Mode](#shared-storage-mode).
 - The containerd annotation adapter and the Kata `RestoreSandbox` work that
   consume the restore annotation.
 - Checkpointing a pod with more than one checkpointable container, or a pod
@@ -179,8 +176,7 @@ running, instead of dumping a subset.
 
 The checkpoint ID is used as a single path element under the configured root and
 is rejected if it is not, which keeps a malformed status field from escaping the
-root. The CRI response carries no digest. In OSS mode, the agent computes file
-and manifest digests.
+root. The response carries no digest, so none is recorded.
 
 The agent mounts the CRI socket and the artifact root from the host. The root
 must be mounted at the same path inside the container as on the host, because
@@ -220,146 +216,100 @@ events, whereas a direct node binding hands the kubelet a pod it can only
 reject. The requirement is ANDed into every existing node selector term, since
 terms are ORed against each other; preferred terms are left untouched.
 
-## OSS Storage and Cross-Node Restore
+## Shared Storage Mode
 
-### Configuration and Trust Boundaries
+A node-local dump can only be restored where it was written. When the artifact
+root is a shared filesystem (e.g. NAS) mounted at the same path on every
+checkpoint node, the same agent and the same pause flow produce a dump any of
+those nodes can restore, without an upload step or a separate storage client.
 
-Configure checkpoint-agent at startup with the following flags. Without OSS
-configuration, the agent remains in Local mode:
+The mode is enabled per agent with `--shared-storage=<id>`. The value
+identifies the shared filesystem and must be identical on every node mounting
+it. With the flag set the agent refuses to start unless `--checkpoint-root`
+already exists: the root is the mount point, and creating it would turn a
+missing mount into a local directory that collects dumps nobody else can read.
+Mounting the filesystem is a node provisioning step and is not done by the
+agent.
 
-```text
---oss-endpoint=https://oss-cn-hangzhou-internal.aliyuncs.com
---oss-region=cn-hangzhou
---oss-bucket=<private-bucket>
---oss-prefix=<cluster-unique-prefix>
---oss-credentials-file=/etc/checkpoint-oss/credentials.json
---oss-transfer-timeout=20m
---oss-max-checkpoint-bytes=68719476736
+**Publishing.** The claim and the dump are unchanged: the agent on the pod's
+node publishes a `Local` location, so the work still has exactly one owner
+while the dump runs. On success the owner rewrites the location as `Remote`:
+
+```yaml
+status:
+  phase: Succeeded
+  checkpointId: cp-7f3a1c2e-...
+  checkpointLocation:
+    type: Remote
+    remote:
+      endpoint: nas-1          # the --shared-storage value
+      path: cp-7f3a1c2e-...    # relative to --checkpoint-root
 ```
 
-The credentials file is JSON containing `accessKeyId`, `accessKeySecret`, and an
-optional `securityToken`. It is reread for each transfer, supporting AK/STS
-rotation through a mounted Secret. Without a file, the agent uses
-`ALIBABA_CLOUD_ACCESS_KEY_ID`, `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, and
-`ALIBABA_CLOUD_SECURITY_TOKEN`. This stage does not call STS or integrate RRSA
-automatically. Never write credentials into Checkpoints, Pod annotations, or logs.
+A failed dump never becomes `Remote`; its directory is reclaimed by the owner
+as before.
 
-Source and restore nodes in the same storage domain must use the same
-Bucket/Prefix and checkpoint-root. Endpoint must be an HTTPS origin. Downloads
-accept only the configured `oss://<bucket>` and
-`<prefix>/<namespace>/cp-<Checkpoint UID>`, never arbitrary user-supplied URLs.
-The Bucket must be private, with server-side encryption, access auditing, and
-an appropriate retention policy. Minimum RAM permissions include
-PutObject/GetObject/DeleteObject and ListObjects for the target prefix, plus
-InitiateMultipartUpload/UploadPart/CompleteMultipartUpload/AbortMultipartUpload.
-Configure a Bucket lifecycle rule to clean up incomplete multipart uploads left
-by unexpected process exits.
+**Restoring.** `GetCheckpointResumeData` reports a `Remote` checkpoint as
+shared instead of reporting a node. Pod creation then:
 
-Checkpoint status, preparation Pod ownership/readiness annotations, and
-checkpoint-root are trusted control-plane state and require restricted write
-access. SHA256 verifies integrity; it does not authenticate arbitrary tenant
-input. Agent RBAC adds Pods `patch` to publish preparation readiness, but still
-does not grant permission to create workload Pods.
+1. Fails if `--checkpoint-id-annotation-key` is not set, because the pod would
+   cold start while the checkpoint is held for nothing.
+2. ANDs `agents.kruise.io/checkpoint In [true]` into every required node
+   selector term, so the pod only lands on a node that runs the agent and,
+   by the deployment contract, mounts the shared filesystem.
+3. Adds the `agents.kruise.io/checkpoint-in-use` finalizer to the checkpoint
+   before creating the pod.
 
-### Capture and Publication
+**The in-use finalizer.** A Kata VM restored from a dump maps the guest memory
+file for its whole life. On a network filesystem a file unlinked from another
+node does not survive through that mapping, so the artifacts must outlive the
+pod restored from them, not just the Checkpoint object. The finalizer carries
+that lifetime:
 
-1. The agent still claims the source node through a Local location and pins
-   `status.remoteDestination` at the same time.
-2. Before the RPC, persist the Pod delta and a disk receipt outside the artifact
-   directory. After success, persist the Captured result.
-3. Upload files individually, using multipart for files of at least 32 MiB.
-   Publish `.agent-manifest.json` last.
-4. The manifest records the Checkpoint UID, file/directory paths, lengths,
-   permissions, and per-file SHA256 digests. `RemoteCheckpointSource.sha256`
-   pins the manifest digest. Reject path traversal, symlinks, and special files.
-5. Switch the location to Remote and mark Succeeded only after all uploads
-   complete; only then may the source Pod be deleted. Upload failures retain
-   the Captured receipt and Creating status, so retries never repeat
-   CheckpointPod. If the RPC outcome is uncertain after restart, record Failed
-   and refuse to overwrite artifacts for the same checkpoint.
+- It is added with an optimistic-lock patch, even when the cached checkpoint
+  already shows it. The release described below precedes every pod creation
+  in the same reconcile, so the cache may still show a finalizer that has just
+  been removed; the resource version is the only reliable signal, and a
+  conflict simply retries the reconcile.
+- It is released by the Sandbox controller whenever the Sandbox has no pod and
+  no pending pod expectations, including after the Sandbox itself is gone. The
+  release lists the Sandbox's checkpoints through the sandbox-name index, so a
+  checkpoint already being deleted is released as well.
+- While it is held, the agents leave the artifacts and the
+  `agents.kruise.io/checkpoint` finalizer alone. Once it is gone, whichever
+  agent sharing the same `--shared-storage` value sees the deletion first
+  removes the directory and drops the finalizer. Agents with another value, or
+  without the flag, ignore the checkpoint.
+- A deleting Checkpoint can stay around for as long as its restored pod runs.
+  The Sandbox controller therefore settles a checkpoint delete expectation as
+  soon as the deletion starts, rather than when the object disappears.
 
-Regular files are uploaded as complete logical bytes, without sparse encoding
-or compression. The default 64 GiB limit applies to total logical size, not
-physical disk usage. Each manifest is limited to 4 MiB and 10,000 entries.
+The release only runs on a controller started with
+`--checkpoint-id-annotation-key`, since only such a controller can have marked a
+checkpoint in use. Removing that flag while restored pods exist leaks their
+in-use finalizers, and the checkpoints have to be released by hand.
 
-### Restore Preparation
-
-1. The controller reads a Succeeded OSS checkpoint and builds a preparation Pod
-   from the final Pod spec. It preserves resources, volumes, RuntimeClass,
-   affinity, scheduling gates, and node constraints, but replaces every
-   container with a pause image. It carries no restore annotation, runs no
-   workload commands, and never becomes a normal ready Service endpoint.
-2. The scheduler selects a compatible node labeled
-   `agents.kruise.io/checkpoint=true`. The node agent downloads to a private
-   temporary directory, verifies manifest/file digests and lengths, and
-   atomically publishes with Rename after Sync. The runtime cannot see an
-   incomplete directory during download. All-zero blocks are written as holes
-   to preserve sparse disk allocation.
-3. The agent publishes readiness as `preparePodUID:nodeName:manifestSHA256`.
-   The controller verifies ownership and that the node is Ready and not
-   cordoned, then consumes readiness using UID/resourceVersion deletion
-   preconditions. Before rebuilding the cache, the agent must revoke stale
-   readiness with optimistic locking. Revocation and consumption are mutually
-   exclusive: stale informer data cannot allow restore, and the cache cannot
-   be rebuilt for a consumed or deleting preparation Pod.
-4. The controller creates the actual restore Pod with the checkpoint ID
-   annotation and required affinity for the target node. It still passes
-   through the scheduler. Preparation failure never falls back to a cold start.
-
-Normal Hibernate resume, resume after an upgrade while paused, and
-CheckpointRestore recreate upgrades share this gate. OSS restores require
-`--checkpoint-id-annotation-key`; the controller's `--checkpoint-prepare-image`
-can override the preparation image.
-
-The two scheduling passes do not provide an atomic resource handoff. Resource
-contention or node failure after handoff leaves the restore Pod Pending, never
-on a node that has not downloaded the artifacts. This stage does not migrate an
-already-created restore Pod automatically. Preparation Pods live for at most
-20 minutes and are recreated after failure; the transfer timeout should match
-this lifecycle.
-
-Deployments must exclude preparation Pods from injection webhooks and avoid
-exposing them through Services with `publishNotReadyAddresses`. Deployments
-remain responsible for CPU/VMM/runtime versions, RuntimeClass, and volume
-portability. Copying a directory does not make hostPath, local PVCs, or
-heterogeneous VMs portable.
-
-### Reclamation and Validation
-
-Any agent in the same storage domain can delete remote objects and release the
-finalizer of a published Remote checkpoint, without requiring the source node
-to remain online. Local receipt scans reclaim caches only when the corresponding
-Checkpoint UID no longer exists; active checkpoints are not evicted by TTL.
-Startup cleans up download/receipt temporary directories left by the previous
-process. A Local checkpoint whose upload has not completed still belongs to the
-source node. Permanent source-node loss requires manual handling of its
-finalizer and partial remote artifacts. Unpublished artifacts must never be
-treated as a restorable checkpoint.
-
-Unit tests use the real OSS SDK with a local HTTPS server to verify protocols,
-checksums, and retries. They do not establish real OSS permissions or VM
-restorability. Before deployment, validate on two compatible nodes: pause after
-successful upload, download and restore when the source node is unavailable,
-preserve guest process and file state, and create no restore Pod on failure.
+**Known issue.** Kata currently writes its restore working directory,
+`.kata-restore`, next to the dump, so it ends up on the shared filesystem. This
+is left to a follow-up Kata change that moves it to node-local storage.
 
 ## Risks and Mitigations
 
-**Local-mode artifacts are tied to one node.** If that node never returns, the
+**The artifacts are tied to one node.** If that node never returns, the
 restored pod stays `Pending` indefinitely and the state is unrecoverable. This
 is inherent to node-local storage and is the main reason the union is
-extensible: a remote or PVC-backed source removes the constraint without
-changing the Checkpoint contract. Operators who cannot accept it should keep
-using `Stop`.
+extensible: the shared storage mode removes the constraint without changing
+the Checkpoint contract. Operators who can use neither should keep using
+`Stop`.
 
-**Local mode has no cross-node reclamation.** Artifacts are reclaimed
+**No artifact garbage collection across node loss.** Artifacts are reclaimed
 through the Checkpoint finalizer, which requires the owning agent to run. A
 Checkpoint whose node is permanently gone keeps its finalizer, and the disk
 space is only reclaimed when the node is. Cleaning this up needs a node-liveness
 signal the agent does not currently have.
 
-**Local mode has no dump integrity check.** `CheckpointPodResponse` is empty.
-In OSS mode, the agent verifies the manifest and per-file SHA256 digests, but
-does not verify whether the VM artifacts are semantically restorable.
+**No dump integrity check.** `CheckpointPodResponse` is empty, so there is no
+digest to record or verify. A corrupted dump is only discovered at restore time.
 
 **Agent cache footprint.** The pod cache is node-scoped, but the Checkpoint and
 Sandbox caches are cluster-wide, so every agent holds every Checkpoint and
@@ -415,6 +365,13 @@ whose runtime implements `CheckpointPod`, deploy the DaemonSet from
 controller once a runtime can consume the annotation. A Sandbox only uses any of
 it by selecting `PauseStrategy: Hibernate`.
 
+The shared storage mode additionally requires mounting the shared filesystem on
+every labelled node, setting `--shared-storage` on the agent, switching the
+artifact root's `hostPath` type to `Directory`, and granting the controller
+`patch` on Checkpoints for the in-use finalizer. Turning the mode off again
+leaves the existing `Remote` checkpoints of that filesystem without an agent to
+reclaim them, so they should be deleted while the mode is still on.
+
 ## Test Plan
 
 Unit tests cover the agent reconcile table — claim, dump, terminal recording,
@@ -427,6 +384,12 @@ Controller-side tests cover the pause strategy dispatch, the node name reported
 by `GetCheckpointResumeData` for a local versus a remote location, and the node
 pinning applied at pod creation, including the merge into pre-existing affinity
 terms and the absence of `spec.NodeName`.
+
+The shared storage mode adds agent tests for the `Remote` publication, the
+in-use guard on deletion, the endpoint match, and the shared root check, and
+controller tests for the in-use mark and release (including the stale-cache
+conflict), the node label requirement at pod creation, the release points in
+the Sandbox reconcile, and the early settling of the delete expectation.
 
 End-to-end validation requires a runtime that implements `CheckpointPod` and is
 therefore out of scope for CI.
