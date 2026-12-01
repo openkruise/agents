@@ -195,7 +195,7 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		return nil, err
 	}
 
-	// checkpoint ID 和节点约束在 delta 应用后写入，不能被 delta 覆盖。
+	// Apply the checkpoint ID and node constraints after the delta so it cannot override them.
 	// Apply checkpoint pod template delta if present (resume path).
 	// The delta is best-effort: a malformed or otherwise unappliable delta must
 	// not block pod creation. Surface the failure via log + Warning event and

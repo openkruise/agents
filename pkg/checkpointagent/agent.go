@@ -15,8 +15,9 @@ limitations under the License.
 */
 
 // Package checkpointagent implements the node-local executor of the Checkpoint
-// API。每个节点实例通过 CRI CheckpointPod 在本地捕获产物；配置 OSS 时
-// 由 agent 上传并在恢复节点完整下载，runtime 始终只读取本地目录。
+// API. Each node instance captures artifacts locally through CRI CheckpointPod.
+// When OSS is configured, the agent uploads them and downloads them in full on
+// the restore node. The runtime always reads only the local directory.
 package checkpointagent
 
 import (
@@ -70,7 +71,7 @@ type Options struct {
 	RuntimeClasses []string
 	// CheckpointTimeout bounds a single CheckpointPod RPC.
 	CheckpointTimeout time.Duration
-	// OSS 配置为空时不改变节点本地 checkpoint 的行为。
+	// An empty OSS configuration preserves node-local checkpoint behavior.
 	OSS OSSOptions
 }
 

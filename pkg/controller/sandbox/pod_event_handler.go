@@ -80,7 +80,7 @@ func (e *SandboxPodEventHandler) Delete(_ context.Context, evt event.TypedDelete
 	w.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(evt.Object)})
 }
 
-// 准备 Pod 不等于 Sandbox Pod，事件必须映射回 Sandbox 名称。
+// A preparation Pod is not the Sandbox Pod; map its events back to the Sandbox name.
 func handlePreparationPodEvent(obj client.Object, w workqueue.TypedRateLimitingInterface[reconcile.Request], created, deleted bool) bool {
 	uid := obj.GetLabels()[agentsv1alpha1.CheckpointPrepareLabel]
 	if uid == "" {

@@ -51,7 +51,7 @@ func newTestOSSStore(t *testing.T, handler http.HandlerFunc) *ossStore {
 	return store
 }
 
-// 使用真实 SDK 和 HTTPS，服务端只模拟本测试需要的 OSS 对象协议。
+// Use the real SDK over HTTPS; the server simulates only the OSS object protocol needed by these tests.
 func newTestOSSObjects(t *testing.T, failPut *atomic.Bool) (*ossStore, *sync.Map) {
 	t.Helper()
 	objects := &sync.Map{}
@@ -108,9 +108,9 @@ func TestOSSCredentialsReload(t *testing.T) {
 		name, contents, wantID string
 		wantErr                bool
 	}{
-		{"轮换文件", `{"accessKeyId":"rotated-id","accessKeySecret":"rotated-secret"}`, "rotated-id", false},
-		{"缺字段不混用环境变量", `{"accessKeyId":"rotated-id"}`, "", true},
-		{"损坏 JSON", `{`, "", true},
+		{"rotated credentials file", `{"accessKeyId":"rotated-id","accessKeySecret":"rotated-secret"}`, "rotated-id", false},
+		{"missing fields must not fall back to environment variables", `{"accessKeyId":"rotated-id"}`, "", true},
+		{"malformed JSON", `{`, "", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(store.opts.CredentialsFile, []byte(tt.contents), 0o600))
@@ -121,7 +121,7 @@ func TestOSSCredentialsReload(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantID, bucket.Client.Config.AccessKeyID)
-			assert.Empty(t, bucket.Client.Config.SecurityToken, "轮换后不能沿用旧 STS token")
+			assert.Empty(t, bucket.Client.Config.SecurityToken, "rotation must not retain the previous STS token")
 		})
 	}
 }
@@ -322,7 +322,7 @@ func TestOSSTransfer(t *testing.T) {
 				assert.ErrorIs(t, statErr, os.ErrNotExist)
 				entries, readErr := os.ReadDir(filepath.Dir(destination))
 				require.NoError(t, readErr)
-				assert.Empty(t, entries, "失败的下载不能遗留临时目录或发布目录")
+				assert.Empty(t, entries, "failed downloads must not leave temporary or published directories")
 				return
 			}
 			require.NoError(t, err)

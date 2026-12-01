@@ -224,9 +224,9 @@ type CheckpointResumeData struct {
 	// artifacts exist on that single node. The restored pod has to land back
 	// there, so the pod creation pins it to this node.
 	RestoreNodeName string
-	// OSS 快照在创建恢复 Pod 前需要节点预取。
+	// OSS checkpoints require node-local prefetch before creating the restore Pod.
 	RemoteCheckpoint *agentsv1alpha1.Checkpoint
-	// 查询失败不能降级为不带 checkpoint 的冷启动。
+	// A lookup failure must not fall back to a cold start without a checkpoint.
 	Err error
 }
 

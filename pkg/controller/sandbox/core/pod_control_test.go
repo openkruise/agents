@@ -306,22 +306,22 @@ func TestCreatePodOSSPreparation(t *testing.T) {
 		wantErr                                                                         string
 		wantPod, wantPrepare                                                            bool
 	}{
-		{name: "首次恢复只创建准备 Pod", wantErr: "waiting for checkpoint preparation", wantPrepare: true},
-		{name: "下载未完成不能创建恢复 Pod", existing: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
-		{name: "校验完成后固定到下载节点", existing: true, ready: true, wantPod: true},
-		{name: "删除中的准备 Pod 不消费", existing: true, ready: true, deleting: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
-		{name: "旧 ready 已撤销不放行", existing: true, ready: true, revokeBeforeDelete: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
-		{name: "旧 ready 对应 Pod 已删除不放行", existing: true, ready: true, goneBeforeDelete: true, wantErr: "waiting for checkpoint preparation"},
-		{name: "旧 ready 不能删除同名重建 Pod", existing: true, ready: true, replacedBeforeDelete: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
-		{name: "下载节点已消失重新选择", existing: true, ready: true, noNode: true, wantErr: "waiting for checkpoint preparation"},
-		{name: "下载节点已 cordon 重新选择", existing: true, ready: true, cordoned: true, wantErr: "waiting for checkpoint preparation"},
-		{name: "准备 Pod 失败重新选择", existing: true, failed: true, wantErr: "waiting for checkpoint preparation"},
-		{name: "拒绝错误 owner", existing: true, wrongOwner: true, wantErr: "ownership mismatch", wantPrepare: true},
-		{name: "缺少恢复注解配置时关闭", noKey: true, wantErr: "checkpoint-id-annotation-key"},
-		{name: "损坏 delta 时关闭", badDelta: true, wantErr: "apply OSS checkpoint delta"},
-		{name: "错误 checkpoint ID 时关闭", wrongID: true, wantErr: "ID mismatch"},
-		{name: "准备 Pod 创建失败可重试", createErr: true, wantErr: "create denied"},
-		{name: "准备 Pod 删除失败不放行", existing: true, ready: true, deleteErr: true, wantErr: "delete denied", wantPrepare: true},
+		{name: "initial restore creates only a preparation Pod", wantErr: "waiting for checkpoint preparation", wantPrepare: true},
+		{name: "incomplete download blocks restore Pod creation", existing: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
+		{name: "verified artifacts pin restore to the download node", existing: true, ready: true, wantPod: true},
+		{name: "do not consume a deleting preparation Pod", existing: true, ready: true, deleting: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
+		{name: "revoked readiness blocks restore", existing: true, ready: true, revokeBeforeDelete: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
+		{name: "deleted preparation Pod invalidates stale readiness", existing: true, ready: true, goneBeforeDelete: true, wantErr: "waiting for checkpoint preparation"},
+		{name: "stale readiness must not delete a same-name replacement", existing: true, ready: true, replacedBeforeDelete: true, wantErr: "waiting for checkpoint preparation", wantPrepare: true},
+		{name: "reselect after the download node disappears", existing: true, ready: true, noNode: true, wantErr: "waiting for checkpoint preparation"},
+		{name: "reselect after the download node is cordoned", existing: true, ready: true, cordoned: true, wantErr: "waiting for checkpoint preparation"},
+		{name: "reselect after preparation Pod failure", existing: true, failed: true, wantErr: "waiting for checkpoint preparation"},
+		{name: "reject mismatched ownership", existing: true, wrongOwner: true, wantErr: "ownership mismatch", wantPrepare: true},
+		{name: "fail closed without restore annotation configuration", noKey: true, wantErr: "checkpoint-id-annotation-key"},
+		{name: "fail closed on a malformed delta", badDelta: true, wantErr: "apply OSS checkpoint delta"},
+		{name: "fail closed on a mismatched checkpoint ID", wrongID: true, wantErr: "ID mismatch"},
+		{name: "preparation Pod creation failure is retryable", createErr: true, wantErr: "create denied"},
+		{name: "preparation Pod deletion failure blocks restore", existing: true, ready: true, deleteErr: true, wantErr: "delete denied", wantPrepare: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -432,7 +432,7 @@ func TestCreatePodOSSPreparation(t *testing.T) {
 					assert.Contains(t, term.MatchFields, corev1.NodeSelectorRequirement{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{"node-b"}})
 				}
 			} else {
-				assert.True(t, apierrors.IsNotFound(err), "恢复门禁未放行不能创建业务 Pod")
+				assert.True(t, apierrors.IsNotFound(err), "the workload Pod must not be created before the restore gate opens")
 			}
 			err = cli.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: preparationPodName(cp)}, got)
 			if tt.wantPrepare {
@@ -475,7 +475,7 @@ func TestBuildPreparationPod(t *testing.T) {
 			}
 			before := desired.DeepCopy()
 			pod := buildPreparationPod(box, desired, cp, "pause:test")
-			assert.Equal(t, before, desired, "不能修改最终恢复模板")
+			assert.Equal(t, before, desired, "the final restore template must remain unchanged")
 			assert.Equal(t, desired.Spec.RuntimeClassName, pod.Spec.RuntimeClassName)
 			assert.Equal(t, desired.Spec.Volumes, pod.Spec.Volumes)
 			assert.Equal(t, desired.Spec.SchedulingGates, pod.Spec.SchedulingGates)

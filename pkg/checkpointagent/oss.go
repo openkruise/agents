@@ -46,8 +46,8 @@ const (
 	DefaultMaxCheckpointBytes = int64(64 << 30)
 )
 
-// OSSOptions 留空 Bucket 时保持原有本地存储行为。
-// Endpoint、Bucket、Prefix 属于部署配置，不能从 Pod 或 Checkpoint 注解取得。
+// OSSOptions preserves local storage behavior when Bucket is empty.
+// Endpoint, Bucket, and Prefix are deployment settings, never Pod or Checkpoint annotations.
 type OSSOptions struct {
 	Endpoint           string
 	Region             string
@@ -60,7 +60,7 @@ type OSSOptions struct {
 
 type ossStore struct {
 	opts OSSOptions
-	// 允许传入带专用 CA 的客户端；为空时使用 SDK 的默认 HTTPS 校验。
+	// A custom client may supply a private CA; nil uses the SDK's default HTTPS verification.
 	httpClient *http.Client
 }
 
@@ -108,7 +108,7 @@ func newOSSStore(opts OSSOptions) (*ossStore, error) {
 	return &ossStore{opts: opts}, nil
 }
 
-// 每次传输重新读取挂载的凭证文件，支持 AK/STS 轮换，无需重启 agent。
+// Reload the mounted credentials for each transfer to support AK/STS rotation without restarting the agent.
 func (s *ossStore) bucket() (*oss.Bucket, error) {
 	creds := struct {
 		ID     string `json:"accessKeyId"`
@@ -254,7 +254,7 @@ func (s *ossStore) upload(ctx context.Context, cp *agentsv1alpha1.Checkpoint, ro
 			return nil, fmt.Errorf("upload checkpoint artifact %q: %w", file.Path, err)
 		}
 	}
-	// 清单最后发布；只有所有对象成功后才能将 Checkpoint 标记为 Succeeded。
+	// Publish the manifest last; the Checkpoint can succeed only after every object is uploaded.
 	if err := bucket.PutObject(path.Join(loc.Path, ossManifestName), bytes.NewReader(data), oss.WithContext(ctx)); err != nil {
 		return nil, fmt.Errorf("publish checkpoint manifest: %w", err)
 	}
@@ -354,7 +354,7 @@ func (s *ossStore) download(ctx context.Context, cp *agentsv1alpha1.Checkpoint, 
 			return fmt.Errorf("restore artifact %q: %w", file.Path, err)
 		}
 	}
-	// 私有临时目录中不允许符号链接；目录权限在写完子文件后设置。
+	// The private temporary directory disallows symlinks; set directory permissions after writing children.
 	for i := len(manifest.Files) - 1; i >= 0; i-- {
 		file := manifest.Files[i]
 		if file.Directory {
@@ -416,7 +416,7 @@ func writeArtifact(ctx context.Context, filename string, body io.Reader, file ar
 	defer func() { err = errors.Join(err, f.Close()) }()
 	h := sha256.New()
 	reader := io.TeeReader(io.LimitReader(contextReader{ctx, body}, file.Size+1), h)
-	// 全零块通过 Seek 落盘，避免原始稀疏镜像下载后占满本地磁盘。
+	// Seek over all-zero blocks to preserve sparse images without exhausting local disk space.
 	buffer := make([]byte, 1<<20)
 	zeros := make([]byte, len(buffer))
 	var written int64

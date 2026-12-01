@@ -105,7 +105,8 @@ func removeArtifacts(root string) error {
 	return errors.Join(os.RemoveAll(root), os.RemoveAll(root+receiptSuffix))
 }
 
-// 捕获和上传分离：磁盘回执先固定成功结果，上传重试不能重新调用 CheckpointPod。
+// Separate capture from upload: persist the capture result in a disk receipt
+// before uploading, so upload retries never call CheckpointPod again.
 func (r *Reconciler) finishCheckpoint(ctx context.Context, cp *agentsv1alpha1.Checkpoint, pod *corev1.Pod) error {
 	if cp.Status.RemoteDestination == nil {
 		return r.markSucceeded(ctx, cp, pod)
@@ -147,11 +148,11 @@ func (r *Reconciler) finishCheckpoint(ctx context.Context, cp *agentsv1alpha1.Ch
 		return err
 	}
 	cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{Type: agentsv1alpha1.CheckpointSourceTypeRemote, Remote: receipt.Remote}
-	// 回执中的 delta 不能被重试时已变动的源 Pod 覆盖。
+	// Do not overwrite the recorded delta with source Pod changes made after capture.
 	return r.markSucceeded(ctx, cp, nil)
 }
 
-// 独立的普通准备 Pod 由 scheduler 分配节点；下载期间不创建恢复 Pod。
+// The scheduler assigns a separate preparation Pod; no restore Pod is created during download.
 type prefetchReconciler struct{ agent *Reconciler }
 
 func (p *prefetchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -214,8 +215,10 @@ func (p *prefetchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 	if !valid {
-		// 先用乐观锁撤销旧凭据，与 controller 消费同一 resourceVersion 的删除互斥。
-		// 即使缓存中没有 ready 也必须写入，避免 informer 尚未观察到上次发布。
+		// Revoke old readiness with optimistic locking, excluding a concurrent
+		// controller delete that consumes the same resourceVersion.
+		// Write even if readiness is absent from the cache: the informer may not
+		// have observed the previous publication yet.
 		original := pod.DeepCopy()
 		delete(pod.Annotations, agentsv1alpha1.CheckpointPrepareReadyAnnotation)
 		if err := r.Patch(ctx, pod, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
@@ -227,7 +230,7 @@ func (p *prefetchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if err := ctx.Err(); err != nil {
 			return ctrl.Result{}, err
 		}
-		// 先写所有权回执，重启后仍能回收未完成的下载。
+		// Record ownership before downloading so incomplete downloads remain reclaimable after restart.
 		if err := removeArtifacts(root); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -258,9 +261,11 @@ func (p *prefetchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	return ctrl.Result{}, nil
 }
 
-// 扫描磁盘回执而非全量列出 CR；远端删除不依赖原节点仍然在线。
-// 回收只发生在 Checkpoint UID 已不存在时，活跃快照及恢复期间不按时间淘汰。
-// 只在 controller 启动前清理上次进程留下的临时目录，避免与当前传输竞争。
+// Scan disk receipts instead of listing all CRs; remote deletion does not require
+// the original node to remain online. Reclaim only when the Checkpoint UID no
+// longer exists, never by age while a checkpoint or restore is active.
+// Clean temporary directories from the previous process only before controllers
+// start, to avoid racing with active transfers.
 func cleanupArtifactTemps(root string) error {
 	entries, err := os.ReadDir(root)
 	if err != nil {
