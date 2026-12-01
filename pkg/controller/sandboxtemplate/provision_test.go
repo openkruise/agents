@@ -17,6 +17,8 @@ limitations under the License.
 package sandboxtemplate
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -24,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -183,4 +186,30 @@ func TestValidateBuildSandboxImage(t *testing.T) {
 	require.NoError(t, validateBuildSandboxImage(testPlaceholderImage))
 	require.NoError(t, validateBuildSandboxImage("registry.example.com/app/pause@sha256:"+strings.Repeat("a", 64)))
 	require.Error(t, validateBuildSandboxImage("UPPERCASE::invalid"))
+}
+
+func TestBuildSandboxCreateFailureEmitsEvent(t *testing.T) {
+	withPlaceholderImage(t)
+	version := modelFixtures()
+	r := modelReconciler(t, version)
+	recorder := record.NewFakeRecorder(4)
+	r.Recorder = recorder
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if _, ok := obj.(*api.Sandbox); ok {
+			return errors.New("quota exceeded")
+		}
+		return c.Create(ctx, obj, opts...)
+	}})
+	err := r.ensureBuildSandbox(t.Context(), version)
+	require.ErrorContains(t, err, "create build sandbox")
+	require.ErrorContains(t, err, "quota exceeded")
+	select {
+	case event := <-recorder.Events:
+		require.Contains(t, event, "Warning")
+		require.Contains(t, event, eventCreateBuildSandboxFailed)
+		require.Contains(t, event, "Failed to create the build sandbox")
+		require.Contains(t, event, "quota exceeded")
+	default:
+		t.Fatal("expected a creation-failure event on the Version")
+	}
 }

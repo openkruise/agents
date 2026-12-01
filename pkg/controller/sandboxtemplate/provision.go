@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
 )
@@ -36,6 +37,10 @@ import (
 // runs before submission. An empty value leaves materialization to the
 // manager-side creation of the build sandbox.
 var buildSandboxImage string
+
+// eventCreateBuildSandboxFailed is the Warning event reason for a failed
+// build-sandbox materialization.
+const eventCreateBuildSandboxFailed = "CreateBuildSandboxFailed"
 
 func init() {
 	flag.StringVar(&buildSandboxImage, "sandboxtemplate-placeholder-image", buildSandboxImage,
@@ -77,9 +82,17 @@ func (r *Reconciler) ensureBuildSandbox(ctx context.Context, version *api.Sandbo
 	} else if !apierrors.IsNotFound(err) {
 		return err
 	}
-	if err := r.Create(ctx, buildSandboxFor(version)); err != nil && !apierrors.IsAlreadyExists(err) {
+	if err := r.Create(ctx, buildSandboxFor(version)); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return nil
+		}
+		// The reconciler retries with backoff and the client's first symptom
+		// is an upload-probe timeout, so the event carries the cause onto
+		// the object for kubectl describe.
+		r.Recorder.Eventf(version, corev1.EventTypeWarning, eventCreateBuildSandboxFailed, "Failed to create the build sandbox: %s", err)
 		return fmt.Errorf("create build sandbox: %w", err)
 	}
+	logf.FromContext(ctx).Info("build sandbox created", "sandbox", client.ObjectKeyFromObject(version))
 	return nil
 }
 

@@ -86,6 +86,7 @@ func (r *Reconciler) requestDeletion(ctx context.Context, obj client.Object, pro
 		return true, nil
 	}
 	uid, rv := obj.GetUID(), obj.GetResourceVersion()
+	// ResourceVersion fences concurrent submission; UID fences replacement.
 	preconditions := client.Preconditions{UID: &uid}
 	if rv != "" {
 		preconditions.ResourceVersion = &rv
@@ -97,5 +98,6 @@ func (r *Reconciler) requestDeletion(ctx context.Context, obj client.Object, pro
 	if err != nil {
 		return false, fmt.Errorf("delete %T %s/%s: %w", obj, obj.GetNamespace(), obj.GetName(), err)
 	}
+	logf.FromContext(ctx).Info("build resource deletion requested", "resource", client.ObjectKeyFromObject(obj), "kind", fmt.Sprintf("%T", obj), "propagation", propagation)
 	return true, nil
 }

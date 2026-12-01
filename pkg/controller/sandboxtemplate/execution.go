@@ -37,6 +37,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
 	template "github.com/openkruise/agents/pkg/sandboxtemplate"
@@ -126,7 +127,8 @@ func (r *Reconciler) buildDeadline(started *metav1.Condition) time.Time {
 // first-Running-write guard inside executionStatus refuses to overwrite a
 // terminal result or a build started under a previous execution.
 func (r *Reconciler) failBuild(ctx context.Context, version *api.SandboxTemplate, reason, message string) error {
-	return r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, reason, message)
+	err := r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, reason, message)
+	return errors.Join(fmt.Errorf("build failed (%s): %s", reason, message), err)
 }
 
 func (r *Reconciler) runExecution(ctx context.Context, version *api.SandboxTemplate) error {
@@ -141,7 +143,7 @@ func (r *Reconciler) runExecution(ctx context.Context, version *api.SandboxTempl
 			}
 			finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			return r.failBuild(finishCtx, version, buildReasonInterrupted, "The build execution holder changed; steps will not be replayed.")
+			return errors.Join(err, r.failBuild(finishCtx, version, buildReasonInterrupted, "The build execution holder changed; steps will not be replayed."))
 		}
 		return err
 	}
@@ -153,9 +155,10 @@ func (r *Reconciler) runExecution(ctx context.Context, version *api.SandboxTempl
 	if err == nil {
 		err = r.execute(executionCtx, session, version)
 	}
-	if executionCtx.Err() != nil {
-		err = executionCtx.Err()
+	if ctxErr := executionCtx.Err(); ctxErr != nil {
+		err = errors.Join(err, ctxErr)
 	}
+	// Persist the terminal outcome even after execution cancellation.
 	finishCtx, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer finishCancel()
 	if err != nil {
@@ -171,7 +174,7 @@ func (r *Reconciler) runExecution(ctx context.Context, version *api.SandboxTempl
 				message = fmt.Sprintf("Build step %d failed.", stepError.index+1)
 			}
 		}
-		return r.failBuild(finishCtx, version, reason, message)
+		return errors.Join(err, r.failBuild(finishCtx, version, reason, message))
 	}
 	// Pending stages stay False so capture retains the original build deadline.
 	return r.executionStatus(finishCtx, version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "All build steps completed; artifact capture is pending.")
@@ -189,7 +192,8 @@ func (r *Reconciler) runExecution(ctx context.Context, version *api.SandboxTempl
 // reports it back as done, except Running, which means the build already
 // started under a previous execution and fails as Interrupted.
 func (r *Reconciler) executionStatus(ctx context.Context, version *api.SandboxTemplate, phase api.SandboxTemplateBuildPhase, status metav1.ConditionStatus, reason, message string) error {
-	return wait.ExponentialBackoffWithContext(ctx, retry.DefaultBackoff, func(ctx context.Context) (bool, error) {
+	var lastConflict error
+	err := wait.ExponentialBackoffWithContext(ctx, retry.DefaultBackoff, func(ctx context.Context) (bool, error) {
 		current := &api.SandboxTemplate{}
 		if err := r.Get(ctx, client.ObjectKeyFromObject(version), current); err != nil {
 			return false, err
@@ -219,13 +223,19 @@ func (r *Reconciler) executionStatus(ctx context.Context, version *api.SandboxTe
 		meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: buildReadyCondition, Status: status, Reason: reason, Message: message, ObservedGeneration: current.Generation})
 		if err := r.Status().Patch(ctx, current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			if apierrors.IsConflict(err) {
+				lastConflict = err
 				return false, nil
 			}
 			return false, err
 		}
 		*version = *current
+		logf.FromContext(ctx).Info("build phase changed", "phase", phase, "reason", reason)
 		return true, nil
 	})
+	if err != nil {
+		return fmt.Errorf("publish build condition %s: %w", reason, errors.Join(err, lastConflict))
+	}
+	return nil
 }
 
 // buildTerminal reports whether the Version reached Ready or Failed at the
@@ -253,27 +263,23 @@ func (r *Reconciler) bindExecutionSandbox(ctx context.Context, session *executio
 			return false, err
 		}
 		box := &api.Sandbox{}
-		if err := r.Get(ctx, client.ObjectKey{Namespace: session.namespace, Name: session.versionName}, box); err != nil {
-			if apierrors.IsNotFound(err) {
-				// A sandbox missing before any recorded identity never held
-				// build state, so materializing it once is safe. A recorded
-				// identity means the sandbox died mid-build or mid-upload,
-				// and it is never recreated.
-				if identity.PodUID == "" {
-					if !materialized {
-						materialized = true
-						if err := r.ensureBuildSandbox(ctx, version); err != nil {
-							return false, err
-						}
-					}
-					return false, nil
-				}
-				return false, errors.Join(errExecutionInterrupted, err)
-			}
-			return false, err
+		err = r.Get(ctx, client.ObjectKey{Namespace: session.namespace, Name: session.versionName}, box)
+		if err == nil {
+			session.sandboxUID, session.podUID, session.containerID = box.UID, identity.PodUID, identity.ContainerID
+			return true, r.recordExecutionIdentity(ctx, session)
 		}
-		session.sandboxUID, session.podUID, session.containerID = box.UID, identity.PodUID, identity.ContainerID
-		return true, r.recordExecutionIdentity(ctx, session)
+		if !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("read build sandbox before binding: %w", err)
+		}
+		// A recorded Pod means recreating the Sandbox would lose existing build state.
+		if identity.PodUID != "" {
+			return false, errors.Join(errExecutionInterrupted, err)
+		}
+		if materialized {
+			return false, nil
+		}
+		materialized = true
+		return false, r.ensureBuildSandbox(ctx, version)
 	})
 }
 
@@ -378,7 +384,7 @@ func executionContainerReady(ctx context.Context, session *executionSession, pod
 		}
 		state, err := inplaceupdate.GetPodInPlaceUpdateState(pod)
 		if err != nil {
-			return false, errExecutionInterrupted
+			return false, fmt.Errorf("decode execution pod in-place update state: %w", errors.Join(errExecutionInterrupted, err))
 		}
 		if session.imageChanged && (container.ContainerID == session.initialContainerID || state == nil || !state.UpdateImages) {
 			return false, nil
@@ -409,7 +415,8 @@ func (r *Reconciler) waitExecutionSandbox(ctx context.Context, session *executio
 }
 
 func (r *Reconciler) recordExecutionIdentity(ctx context.Context, session *executionSession) error {
-	return wait.ExponentialBackoffWithContext(ctx, retry.DefaultBackoff, func(ctx context.Context) (bool, error) {
+	var lastConflict error
+	err := wait.ExponentialBackoffWithContext(ctx, retry.DefaultBackoff, func(ctx context.Context) (bool, error) {
 		version := &api.SandboxTemplate{}
 		if err := r.Get(ctx, client.ObjectKey{Namespace: session.namespace, Name: session.versionName}, version); err != nil {
 			return false, err
@@ -436,12 +443,18 @@ func (r *Reconciler) recordExecutionIdentity(ctx context.Context, session *execu
 		version.Annotations[executionIdentityAnnotation] = string(data)
 		if err := r.Patch(ctx, version, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			if apierrors.IsConflict(err) {
+				lastConflict = err
 				return false, nil
 			}
 			return false, err
 		}
+		logf.FromContext(ctx).Info("build execution identity recorded", "podUID", session.podUID, "containerID", session.containerID)
 		return true, nil
 	})
+	if err != nil {
+		return fmt.Errorf("record build execution identity: %w", errors.Join(err, lastConflict))
+	}
+	return nil
 }
 
 // bindBuildRuntime persists the runtime access token and the submitted
@@ -450,6 +463,7 @@ func (r *Reconciler) recordExecutionIdentity(ctx context.Context, session *execu
 // token.
 func (r *Reconciler) bindBuildRuntime(ctx context.Context, session *executionSession, version *api.SandboxTemplate, token string) (*api.Sandbox, string, error) {
 	var box *api.Sandbox
+	var lastConflict error
 	err := wait.ExponentialBackoffWithContext(ctx, retry.DefaultBackoff, func(ctx context.Context) (bool, error) {
 		current, err := r.readExecutionSandbox(ctx, session)
 		if err != nil {
@@ -477,23 +491,27 @@ func (r *Reconciler) bindBuildRuntime(ctx context.Context, session *executionSes
 		current.Spec.PersistentContents = append([]string(nil), version.Spec.PersistentContents...)
 		if err := r.Patch(ctx, current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			if apierrors.IsConflict(err) {
+				lastConflict = err
 				return false, nil
 			}
 			return false, err
 		}
 		box = current
+		logf.FromContext(ctx).Info("build runtime bound", "sandbox", client.ObjectKeyFromObject(current), "image", definition.Image, "imageChanged", session.imageChanged)
 		return true, nil
 	})
 	if err != nil {
-		return nil, token, err
+		return nil, token, fmt.Errorf("bind build runtime: %w", errors.Join(err, lastConflict))
 	}
 	return box, token, nil
 }
 
 func (r *Reconciler) execute(ctx context.Context, session *executionSession, version *api.SandboxTemplate) error {
+	logger := logf.FromContext(ctx).WithValues("sandbox", client.ObjectKey{Namespace: session.namespace, Name: session.versionName})
+	logger.Info("waiting for build sandbox readiness", "stage", "placeholder")
 	box, err := r.waitExecutionSandbox(ctx, session, "", "")
 	if err != nil {
-		return err
+		return fmt.Errorf("wait for placeholder sandbox readiness: %w", err)
 	}
 	if err := r.recordExecutionIdentity(ctx, session); err != nil {
 		return err
@@ -506,29 +524,27 @@ func (r *Reconciler) execute(ctx context.Context, session *executionSession, ver
 	image := buildContainer(box.Spec.Template).Image
 	revisionData, err := json.Marshal(*box.Spec.Template)
 	if err != nil {
-		return err
+		return fmt.Errorf("compute build runtime revision: %w", err)
 	}
 	revision := utils.HashData(revisionData)
+	logger.Info("waiting for build sandbox readiness", "stage", "submittedImage", "revision", revision)
 	box, err = r.waitExecutionSandbox(ctx, session, image, revision)
 	if err != nil {
-		return err
+		return fmt.Errorf("wait for submitted image revision: %w", err)
 	}
 	if err := r.recordExecutionIdentity(ctx, session); err != nil {
 		return err
 	}
+	logger.Info("build sandbox provisioned", "podUID", session.podUID, "containerID", session.containerID)
 	rtOpts, err := runtimeclient.TransportOptionsFor(box, r.Options.RuntimeTLSBundle)
 	if err != nil {
-		return err
+		return fmt.Errorf("configure build runtime transport: %w", err)
 	}
 	refresh := func(ctx context.Context) (*api.Sandbox, error) {
-		current, err := r.waitExecutionSandbox(ctx, session, image, revision)
-		if err != nil {
-			return nil, err
-		}
-		return current, nil
+		return r.waitExecutionSandbox(ctx, session, image, revision)
 	}
 	if _, err := runtimeclient.InitRuntime(ctx, box, runtimeconfig.InitRuntimeOptions{AccessToken: token}, refresh, rtOpts...); err != nil {
-		return err
+		return fmt.Errorf("initialize build runtime: %w", err)
 	}
 	var steps []api.TemplateBuildStep
 	if version.Spec.BuildOptions != nil {
@@ -537,11 +553,11 @@ func (r *Reconciler) execute(ctx context.Context, session *executionSession, ver
 	for index, step := range steps {
 		box, err = refresh(ctx)
 		if err != nil {
-			return err
+			return fmt.Errorf("refresh sandbox before build step %d: %w", index+1, err)
 		}
-		command := step.Command
+		command, stepType := step.Command, "RUN"
 		if step.Copy != nil {
-			command = materializeCommand(step.Copy)
+			command, stepType = materializeCommand(step.Copy), "COPY"
 		}
 		if command == nil {
 			return &buildStepError{index: index, cause: errors.New("build step is empty")}
@@ -557,27 +573,38 @@ func (r *Reconciler) execute(ctx context.Context, session *executionSession, ver
 		if command.Cwd != "" {
 			config.Cwd = ptr.To(command.Cwd)
 		}
+		logger.Info("build step started", "step", index+1, "type", stepType, "remaining", remaining)
+		started := time.Now()
 		result, err := runtimeclient.RunCommandWithRuntime(ctx, runtimeclient.RunCmdFuncArgs{Sbx: box, ProcessConfig: config, Timeout: remaining, ProcessTimeout: remaining, AuthUser: user, OutputOptions: runtimeclient.ProcessOutputOptions{MaxBytes: 8192, SuppressResultLog: true}}, rtOpts...)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		// Terminal process errors can also be present in the RPC error.
 		if result.Error != nil || result.Exited && result.ExitCode != 0 {
-			return &buildStepError{index: index, cause: errors.New("build command did not exit successfully")}
+			cause := err
+			if result.Exited && result.ExitCode != 0 {
+				cause = errors.Join(fmt.Errorf("process exited with exit code %d", result.ExitCode), cause)
+			}
+			return errors.Join(&buildStepError{index: index, cause: cause}, ctx.Err())
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("execute build step %d: %w", index+1, errors.Join(ctxErr, err))
 		}
 		if err != nil {
+			// A transport failure can follow execution, so command completion is unknown.
 			switch connect.CodeOf(err) {
 			case connect.CodeCanceled, connect.CodeDeadlineExceeded, connect.CodeUnavailable, connect.CodeInternal, connect.CodeDataLoss, connect.CodeUnknown:
-				return errors.Join(errExecutionInterrupted, err)
+				return fmt.Errorf("execute build step %d: %w", index+1, errors.Join(errExecutionInterrupted, err))
 			}
 			return &buildStepError{index: index, cause: err}
 		}
 		if !result.Exited {
-			return errExecutionInterrupted
+			return fmt.Errorf("%w: build step %d ended without a terminal process event", errExecutionInterrupted, index+1)
 		}
+		logger.Info("build step completed", "step", index+1, "type", stepType, "exitCode", result.ExitCode, "cost", time.Since(started))
 	}
 	_, err = refresh(ctx)
-	return err
+	if err != nil {
+		return fmt.Errorf("verify build sandbox after execution: %w", err)
+	}
+	return nil
 }
 
 type buildStepError struct {
@@ -585,7 +612,9 @@ type buildStepError struct {
 	cause error
 }
 
-func (e *buildStepError) Error() string { return fmt.Sprintf("build step %d failed", e.index+1) }
+func (e *buildStepError) Error() string {
+	return fmt.Sprintf("build step %d failed: %v", e.index+1, e.cause)
+}
 func (e *buildStepError) Unwrap() error { return e.cause }
 
 // buildCheckpointKey is the deterministic key of the Version's capture
@@ -625,7 +654,7 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	box, err := r.readExecutionSandbox(captureCtx, session)
 	if err != nil {
 		if errors.Is(err, errExecutionInterrupted) || apierrors.IsNotFound(err) {
-			return ctrl.Result{}, r.failBuild(ctx, version, buildReasonInterrupted, "The provisioned Sandbox was lost before capture.")
+			return ctrl.Result{}, errors.Join(err, r.failBuild(ctx, version, buildReasonInterrupted, "The provisioned Sandbox was lost before capture."))
 		}
 		return ctrl.Result{}, err
 	}
@@ -639,7 +668,7 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	box, ready, err := r.executionSnapshot(captureCtx, session, definition.Image, utils.HashData(revisionData))
 	if err != nil {
 		if errors.Is(err, errExecutionInterrupted) {
-			return ctrl.Result{}, r.failBuild(ctx, version, buildReasonInterrupted, "The execution Pod or container was replaced before capture.")
+			return ctrl.Result{}, errors.Join(err, r.failBuild(ctx, version, buildReasonInterrupted, "The execution Pod or container was replaced before capture."))
 		}
 		return ctrl.Result{}, err
 	}
@@ -649,7 +678,11 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 		return ctrl.Result{RequeueAfter: time.Until(deadline)}, nil
 	}
 	if version.Spec.Checkpoint == nil || !version.Spec.Checkpoint.Enable {
-		return ctrl.Result{}, r.executionStatus(ctx, version, api.SandboxTemplatePhaseReady, metav1.ConditionTrue, buildReasonProvisioned, "All declared build work completed.")
+		if err := r.executionStatus(ctx, version, api.SandboxTemplatePhaseReady, metav1.ConditionTrue, buildReasonProvisioned, "All declared build work completed."); err != nil {
+			return ctrl.Result{}, err
+		}
+		logf.FromContext(ctx).Info("build ready", "captureEnabled", false)
+		return ctrl.Result{}, nil
 	}
 	key := buildCheckpointKey(version)
 	expected := &api.Checkpoint{
@@ -668,8 +701,9 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 			if apierrors.IsAlreadyExists(err) {
 				return ctrl.Result{RequeueAfter: retryInterval}, nil
 			}
-			return ctrl.Result{}, err
+			return ctrl.Result{}, fmt.Errorf("create build checkpoint: %w", err)
 		}
+		logf.FromContext(ctx).Info("build checkpoint created", "checkpoint", key)
 	}
 	if !ownedByVersion(checkpoint, version) || checkpoint.DeletionTimestamp != nil || !equality.Semantic.DeepEqual(checkpoint.Spec, expected.Spec) || checkpoint.Annotations[api.AnnotationInitRuntimeRequest] != expected.Annotations[api.AnnotationInitRuntimeRequest] {
 		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureConflict, "The capture resource identity or scope changed.")
@@ -681,7 +715,8 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	}
 	switch checkpoint.Status.Phase {
 	case api.CheckpointFailed:
-		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureFailed, "The backend could not capture build artifacts.")
+		captureErr := fmt.Errorf("checkpoint %s failed: %s", key, checkpoint.Status.Message)
+		return ctrl.Result{}, errors.Join(captureErr, r.failBuild(ctx, version, buildReasonCaptureFailed, "The backend could not capture build artifacts."))
 	case api.CheckpointSucceeded:
 		if checkpoint.Status.CheckpointId == "" {
 			return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureFailed, "The completed checkpoint has no backend identity.")
@@ -692,8 +727,9 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 		version.Status.ObservedGeneration = version.Generation
 		meta.SetStatusCondition(&version.Status.Conditions, metav1.Condition{Type: buildReadyCondition, Status: metav1.ConditionTrue, Reason: buildReasonCaptured, Message: "Build execution and artifact capture completed.", ObservedGeneration: version.Generation})
 		if err := r.Status().Patch(captureCtx, version, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-			return ctrl.Result{}, err
+			return ctrl.Result{}, fmt.Errorf("publish captured build result: %w", err)
 		}
+		logf.FromContext(ctx).Info("build ready", "checkpoint", key, "captureEnabled", true)
 		return ctrl.Result{}, nil
 	default:
 		return ctrl.Result{RequeueAfter: time.Until(deadline)}, nil

@@ -209,7 +209,9 @@ Community E2B SDK
 The same flow over time, with the actual protocol responses. The reservation
 returns as soon as the Draft Version is stored; the Build Sandbox is
 materialized by the build controller, and the upload probe is the first
-place that waits for it.
+place that waits for it. A failed materialization retries with backoff and
+surfaces as a Warning event on the Version, so `kubectl describe` shows the
+cause while the client's own symptom is an upload-probe timeout.
 
 ```mermaid
 sequenceDiagram

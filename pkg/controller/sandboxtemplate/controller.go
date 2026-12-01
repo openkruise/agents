@@ -19,13 +19,16 @@ package sandboxtemplate
 import (
 	"context"
 	"flag"
+	"fmt"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -66,6 +69,10 @@ type Options struct {
 type Reconciler struct {
 	client.Client
 	Options Options
+	// Recorder reports build-sandbox materialization failures on the
+	// Version, where kubectl describe shows them; reconcile errors alone
+	// only reach the controller log.
+	Recorder record.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxtemplates,verbs=get;list;watch;patch;delete
@@ -86,7 +93,7 @@ func Add(m manager.Manager, options Options) error {
 	if err := validateBuildSandboxImage(buildSandboxImage); err != nil {
 		return err
 	}
-	r := &Reconciler{Client: m.GetClient(), Options: options}
+	r := &Reconciler{Client: m.GetClient(), Options: options, Recorder: m.GetEventRecorderFor("sandbox-template-version")}
 	return ctrl.NewControllerManagedBy(m).Named("sandbox-template-version").For(&api.SandboxTemplate{}).
 		Owns(&api.Sandbox{}).Owns(&api.Checkpoint{}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentReconciles}).
@@ -101,6 +108,7 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 	if !template.IsBuildVersion(v) {
 		return ctrl.Result{}, nil
 	}
+	ctx = logf.IntoContext(ctx, logf.FromContext(ctx).WithValues("version", client.ObjectKeyFromObject(v), "templateName", v.Labels[api.LabelTemplateName]))
 	// Owned build resources are released by ownerReference garbage collection
 	// once the Version goes away; a mid-build deletion is noticed at the next
 	// step boundary, where the execution re-read refuses a deleting Version.
@@ -140,7 +148,11 @@ func (r *Reconciler) setPhase(ctx context.Context, v *api.SandboxTemplate, phase
 	if equality.Semantic.DeepEqual(before.Status, v.Status) {
 		return nil
 	}
-	return r.Status().Patch(ctx, v, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+	if err := r.Status().Patch(ctx, v, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("publish template phase %s: %w", phase, err)
+	}
+	logf.FromContext(ctx).Info("template phase changed", "phase", phase)
+	return nil
 }
 
 // requeueAfter returns the waiting result for normal waiting and drops the

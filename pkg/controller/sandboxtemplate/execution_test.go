@@ -24,11 +24,13 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -41,6 +43,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
@@ -166,6 +169,14 @@ func failUpdateFor(proto client.Object, failure error) interceptor.Funcs {
 
 func TestBuildExecutionStepsCaptureAndCleanup(t *testing.T) {
 	r, version, box, _ := executionFixture(t)
+	var logMu sync.Mutex
+	var entries []string
+	ctx := logf.IntoContext(t.Context(), funcr.NewJSON(func(entry string) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		entries = append(entries, entry)
+	}, funcr.Options{Verbosity: 10}))
+	version.Spec.BuildOptions.Steps[0].Command.Env["PRIVATE_BUILD_VALUE"] = "private-build-env"
 	version.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
 	require.NoError(t, r.Update(t.Context(), version))
 	started, release := make(chan struct{}), make(chan struct{})
@@ -185,11 +196,19 @@ func TestBuildExecutionStepsCaptureAndCleanup(t *testing.T) {
 		} else {
 			require.Equal(t, []string{"-l", "-c", "second"}, request.Msg.Process.Args)
 		}
+		for _, output := range []*process.ProcessEvent_DataEvent{
+			{Output: &process.ProcessEvent_DataEvent_Stdout{Stdout: []byte("private-build-stdout")}},
+			{Output: &process.ProcessEvent_DataEvent_Stderr{Stderr: []byte("private-build-stderr")}},
+		} {
+			if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Data{Data: output}}}); err != nil {
+				return err
+			}
+		}
 		return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{Exited: true}}}})
 	}})
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)}
 	returned := make(chan error, 1)
-	go func() { _, err := r.ReconcileVersion(t.Context(), req); returned <- err }()
+	go func() { _, err := r.ReconcileVersion(ctx, req); returned <- err }()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
@@ -227,7 +246,7 @@ func TestBuildExecutionStepsCaptureAndCleanup(t *testing.T) {
 	require.Equal(t, metav1.ConditionFalse, condition.Status)
 	require.True(t, buildStarted.Time.Equal(condition.LastTransitionTime.Time))
 	require.EqualValues(t, 2, calls.Load())
-	_, err := r.ReconcileVersion(t.Context(), req)
+	_, err := r.ReconcileVersion(ctx, req)
 	require.NoError(t, err)
 	checkpoint := &api.Checkpoint{}
 	key := client.ObjectKey{Namespace: version.Namespace, Name: version.Name + "-checkpoint"}
@@ -244,7 +263,7 @@ func TestBuildExecutionStepsCaptureAndCleanup(t *testing.T) {
 	require.NotEmpty(t, checkpoint.Annotations[api.AnnotationInitRuntimeRequest])
 	checkpoint.Status = api.CheckpointStatus{Phase: api.CheckpointSucceeded, CheckpointId: "backend-snapshot", ObservedGeneration: checkpoint.Generation}
 	require.NoError(t, r.Status().Update(t.Context(), checkpoint))
-	_, err = r.ReconcileVersion(t.Context(), req)
+	_, err = r.ReconcileVersion(ctx, req)
 	require.NoError(t, err)
 	ready := &api.SandboxTemplate{}
 	require.NoError(t, r.Get(t.Context(), req.NamespacedName, ready))
@@ -258,6 +277,31 @@ func TestBuildExecutionStepsCaptureAndCleanup(t *testing.T) {
 	require.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(box), &api.Sandbox{})))
 	require.NoError(t, r.Get(t.Context(), key, &api.Checkpoint{}))
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), &api.SandboxTemplate{}))
+	var initData map[string]any
+	require.NoError(t, json.Unmarshal([]byte(checkpoint.Annotations[api.AnnotationInitRuntimeRequest]), &initData))
+	logMu.Lock()
+	logged := append([]string(nil), entries...)
+	logMu.Unlock()
+	events := map[string][]map[string]any{}
+	for _, line := range logged {
+		for _, secret := range []string{"private-build-env", "private-build-stdout", "private-build-stderr", initData["accessToken"].(string)} {
+			require.NotContains(t, line, secret)
+		}
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &entry))
+		message, _ := entry["msg"].(string)
+		events[message] = append(events[message], entry)
+	}
+	require.Len(t, events["build step started"], 2)
+	require.Len(t, events["build step completed"], 2)
+	for index, event := range events["build step completed"] {
+		require.Equal(t, float64(index+1), event["step"])
+		require.Equal(t, float64(0), event["exitCode"])
+		require.Contains(t, event, "cost")
+	}
+	require.Len(t, events["build checkpoint created"], 1)
+	require.Contains(t, events["build checkpoint created"][0], "checkpoint")
+	require.Len(t, events["build ready"], 1)
 }
 
 func TestSameLogicalNameVersionsExecuteIndependently(t *testing.T) {
@@ -412,7 +456,7 @@ func TestBuildExecutionLostRunningResponse(t *testing.T) {
 	require.Zero(t, calls.Load())
 	// The retry reconcile refuses to replay the started build.
 	_, err = r.ReconcileVersion(t.Context(), req)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, errExecutionInterrupted)
 	current := &api.SandboxTemplate{}
 	require.NoError(t, r.Get(t.Context(), req.NamespacedName, current))
 	require.Equal(t, api.SandboxTemplatePhaseFailed, current.Status.Phase)
@@ -531,11 +575,31 @@ func TestBuildExecutionInterruptions(t *testing.T) {
 					close(release)
 				}
 			}
+			var executionErr error
 			select {
-			case err := <-returned:
-				require.NoError(t, err)
+			case executionErr = <-returned:
+				require.Error(t, executionErr)
 			case <-time.After(3 * time.Second):
 				t.Fatal("execution did not finish")
+			}
+			switch mode {
+			case "leadership lost":
+				require.ErrorIs(t, executionErr, context.Canceled)
+			case "transport unknown":
+				require.ErrorContains(t, executionErr, "unknown stream outcome")
+			case "transport invalid argument":
+				require.ErrorContains(t, executionErr, "rejected build command")
+			case "budget expired":
+				require.ErrorContains(t, executionErr, buildReasonTimeout)
+			}
+			if strings.HasPrefix(mode, "nonzero") {
+				require.ErrorContains(t, executionErr, "exit code 23")
+				if mode == "nonzero with process error" {
+					require.ErrorContains(t, executionErr, "exit status 23")
+				}
+				if mode == "nonzero then stream error" {
+					require.ErrorContains(t, executionErr, "stream ended after command exit")
+				}
 			}
 			reason := buildReasonInterrupted
 			if strings.HasPrefix(mode, "nonzero") {
@@ -635,6 +699,9 @@ func TestExecutionStatusRetriesMetadataConflict(t *testing.T) {
 			condition := meta.FindStatusCondition(current.Status.Conditions, buildReadyCondition)
 			if tt.wantError != nil {
 				require.Nil(t, condition)
+				if !tt.cancel {
+					require.True(t, apierrors.IsConflict(err), "%v", err)
+				}
 			} else {
 				require.NotNil(t, condition)
 				require.Equal(t, buildReasonProvisioned, condition.Reason)
@@ -660,7 +727,7 @@ func TestBuildExecutionRestartDoesNotReplay(t *testing.T) {
 	}})
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)}
 	_, err := r.ReconcileVersion(t.Context(), req)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, errExecutionInterrupted)
 	current := &api.SandboxTemplate{}
 	require.NoError(t, r.Get(t.Context(), req.NamespacedName, current))
 	require.Equal(t, api.SandboxTemplatePhaseFailed, current.Status.Phase)
@@ -727,15 +794,13 @@ func TestBuildCaptureBoundaries(t *testing.T) {
 				require.True(t, started.Time.Equal(meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition).LastTransitionTime.Time))
 			}
 			_, err = r.reconcileCapture(t.Context(), version)
-			require.NoError(t, err)
 			current := &api.SandboxTemplate{}
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 			if mode == "pending" {
+				require.NoError(t, err)
 				require.NotEqual(t, api.SandboxTemplatePhaseReady, current.Status.Phase)
-			} else if mode == "worker exiting" {
-				require.Equal(t, api.SandboxTemplatePhaseReady, current.Status.Phase)
-				require.Equal(t, metav1.ConditionTrue, meta.FindStatusCondition(current.Status.Conditions, buildReadyCondition).Status)
 			} else {
+				require.Error(t, err)
 				require.Equal(t, api.SandboxTemplatePhaseFailed, current.Status.Phase)
 				require.Empty(t, current.Status.Artifacts)
 			}
@@ -778,6 +843,10 @@ func TestBuildImageConvergence(t *testing.T) {
 			switch mode {
 			case "terminated container", "corrupt update state":
 				require.ErrorIs(t, err, errExecutionInterrupted)
+				if mode == "corrupt update state" {
+					var syntaxError *json.SyntaxError
+					require.ErrorAs(t, err, &syntaxError)
+				}
 			default:
 				require.NoError(t, err)
 				require.Equal(t, mode == "changed image", ready)
@@ -820,21 +889,26 @@ func TestBuildBudgetHelpers(t *testing.T) {
 	defaults := &Reconciler{Options: Options{}}
 	require.Equal(t, started.Add(DefaultBuildTimeout), defaults.buildDeadline(&running))
 	version.Status.Conditions = []metav1.Condition{running}
-	require.NoError(t, r.failBuild(t.Context(), version, buildReasonTimeout, "expired"))
+	require.ErrorContains(t, r.failBuild(t.Context(), version, buildReasonTimeout, "expired"), buildReasonTimeout)
 	version.Status.Conditions[0].Reason = buildReasonProvisioned
-	require.NoError(t, r.failBuild(t.Context(), version, buildReasonTimeout, "expired"))
+	require.ErrorContains(t, r.failBuild(t.Context(), version, buildReasonTimeout, "expired"), buildReasonTimeout)
 	current := &api.SandboxTemplate{}
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 	require.Equal(t, api.SandboxTemplatePhaseFailed, current.Status.Phase)
 }
 
 func TestRunExecutionBoundaries(t *testing.T) {
+	bindFailure := errors.New("build sandbox read unavailable")
+	statusFailure := errors.New("failed status write unavailable")
+	var cancelExecution context.CancelFunc
 	for _, tt := range []struct {
-		name    string
-		runtime bool
-		mutate  func(*testing.T, *Reconciler, *api.SandboxTemplate, *api.Sandbox, *corev1.Pod)
-		phase   api.SandboxTemplateBuildPhase
-		reason  string
+		name             string
+		mutate           func(*testing.T, *Reconciler, *api.SandboxTemplate, *api.Sandbox, *corev1.Pod)
+		phase            api.SandboxTemplateBuildPhase
+		reason           string
+		wantError        error
+		wantStatusError  error
+		wantContextError error
 	}{
 		{
 			name: "a previously started build is not replayed",
@@ -842,8 +916,9 @@ func TestRunExecutionBoundaries(t *testing.T) {
 				version.Status = api.SandboxTemplateStatus{Phase: api.SandboxTemplatePhaseBuilding, ObservedGeneration: version.Generation, Conditions: []metav1.Condition{{Type: buildReadyCondition, Status: metav1.ConditionFalse, Reason: buildReasonRunning, LastTransitionTime: metav1.Now()}}}
 				require.NoError(t, r.Status().Update(t.Context(), version))
 			},
-			phase:  api.SandboxTemplatePhaseFailed,
-			reason: buildReasonInterrupted,
+			phase:     api.SandboxTemplatePhaseFailed,
+			reason:    buildReasonInterrupted,
+			wantError: errExecutionInterrupted,
 		},
 		{
 			name: "budget expires before the Sandbox binds",
@@ -856,23 +931,64 @@ func TestRunExecutionBoundaries(t *testing.T) {
 				require.NoError(t, r.Delete(t.Context(), box))
 				require.NoError(t, r.Delete(t.Context(), pod))
 			},
-			phase:  api.SandboxTemplatePhaseFailed,
-			reason: buildReasonTimeout,
+			phase:     api.SandboxTemplatePhaseFailed,
+			reason:    buildReasonTimeout,
+			wantError: context.DeadlineExceeded,
+		},
+		{
+			name: "execution error survives failed status publication",
+			mutate: func(_ *testing.T, r *Reconciler, _ *api.SandboxTemplate, _ *api.Sandbox, _ *corev1.Pod) {
+				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*api.Sandbox); ok {
+							return bindFailure
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+					SubResourcePatch: func(ctx context.Context, c client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						if current, ok := obj.(*api.SandboxTemplate); ok && current.Status.Phase == api.SandboxTemplatePhaseFailed {
+							return statusFailure
+						}
+						return c.SubResource(name).Patch(ctx, obj, patch, opts...)
+					},
+				})
+			},
+			phase:           api.SandboxTemplatePhaseBuilding,
+			reason:          buildReasonRunning,
+			wantError:       bindFailure,
+			wantStatusError: statusFailure,
+		},
+		{
+			name: "cancellation preserves the sandbox read failure",
+			mutate: func(_ *testing.T, r *Reconciler, _ *api.SandboxTemplate, _ *api.Sandbox, _ *corev1.Pod) {
+				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*api.Sandbox); ok {
+						cancelExecution()
+						return bindFailure
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}})
+			},
+			phase:            api.SandboxTemplatePhaseFailed,
+			reason:           buildReasonInterrupted,
+			wantError:        bindFailure,
+			wantContextError: context.Canceled,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r, version, box, pod := executionFixture(t)
-			handler := &buildProcessHandler{start: func(_ context.Context, _ *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
-				return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{Exited: true}}}})
-			}}
-			if tt.runtime {
-				bindBuildRuntime(t, r, box, handler)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cancelExecution = cancel
+			tt.mutate(t, r, version, box, pod)
+			err := r.runExecution(ctx, version)
+			require.ErrorIs(t, err, tt.wantError)
+			if tt.wantStatusError != nil {
+				require.ErrorIs(t, err, tt.wantStatusError)
 			}
-			if tt.mutate != nil {
-				tt.mutate(t, r, version, box, pod)
+			if tt.wantContextError != nil {
+				require.ErrorIs(t, err, tt.wantContextError)
 			}
-			err := r.runExecution(t.Context(), version)
-			require.NoError(t, err)
 			current := &api.SandboxTemplate{}
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 			require.Equal(t, tt.phase, current.Status.Phase)
@@ -1026,6 +1142,7 @@ func TestBindBuildRuntimeBoundaries(t *testing.T) {
 			wantToken: "existing-runtime-token",
 		},
 		{name: "metadata conflict retries", mode: "conflict"},
+		{name: "metadata conflict exhaustion preserves cause", mode: "conflicts exhausted", wantError: wait.ErrWaitTimeout},
 		{name: "patch failure", mode: "patch failure"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1035,13 +1152,13 @@ func TestBindBuildRuntimeBoundaries(t *testing.T) {
 			}
 			failure := errors.New("runtime patch unavailable")
 			var attempts atomic.Int32
-			if tt.mode == "conflict" || tt.mode == "patch failure" {
+			if tt.mode == "conflict" || tt.mode == "conflicts exhausted" || tt.mode == "patch failure" {
 				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 					if _, ok := obj.(*api.Sandbox); ok {
 						if tt.mode == "patch failure" {
 							return failure
 						}
-						if attempts.Add(1) == 1 {
+						if attempts.Add(1) == 1 || tt.mode == "conflicts exhausted" {
 							return apierrors.NewConflict(schema.GroupResource{Group: api.GroupVersion.Group, Resource: "sandboxes"}, obj.GetName(), errors.New("edited"))
 						}
 					}
@@ -1054,6 +1171,10 @@ func TestBindBuildRuntimeBoundaries(t *testing.T) {
 			case tt.wantError != nil:
 				require.ErrorIs(t, err, tt.wantError)
 				require.Nil(t, bound)
+				if tt.mode == "conflicts exhausted" {
+					require.True(t, apierrors.IsConflict(err), "%v", err)
+					require.ErrorContains(t, err, "edited")
+				}
 			case tt.notFound:
 				require.True(t, apierrors.IsNotFound(err), "%v", err)
 				require.Nil(t, bound)
@@ -1148,7 +1269,8 @@ func TestExecuteBoundaries(t *testing.T) {
 				t.Helper()
 				var stepError *buildStepError
 				require.ErrorAs(t, err, &stepError)
-				require.Equal(t, "build step 1 failed", err.Error())
+				require.ErrorContains(t, err, "build step 1 failed")
+				require.ErrorContains(t, err, "build step is empty")
 			},
 		},
 	} {
@@ -1188,7 +1310,7 @@ func TestBuildCaptureFailurePaths(t *testing.T) {
 	failed := func(reason string) func(*testing.T, ctrl.Result, error, *api.SandboxTemplate) {
 		return func(t *testing.T, _ ctrl.Result, err error, current *api.SandboxTemplate) {
 			t.Helper()
-			require.NoError(t, err)
+			require.ErrorContains(t, err, reason)
 			require.Equal(t, api.SandboxTemplatePhaseFailed, current.Status.Phase)
 			require.Equal(t, reason, meta.FindStatusCondition(current.Status.Conditions, buildReadyCondition).Reason)
 		}
@@ -1309,6 +1431,20 @@ func TestBuildCaptureFailurePaths(t *testing.T) {
 				},
 			},
 			assert: phaseStays(api.SandboxTemplatePhaseBuilding),
+		},
+		{
+			name: "checkpoint backend failure reaches the caller",
+			prepare: func(t *testing.T, r *Reconciler, checkpoint *api.Checkpoint) {
+				checkpoint.Status = api.CheckpointStatus{Phase: api.CheckpointFailed, Message: "snapshot store denied capture", ObservedGeneration: checkpoint.Generation}
+				require.NoError(t, r.Status().Update(t.Context(), checkpoint))
+			},
+			assert: func(t *testing.T, result ctrl.Result, err error, current *api.SandboxTemplate) {
+				t.Helper()
+				failed(buildReasonCaptureFailed)(t, result, err, current)
+				require.ErrorContains(t, err, current.Name+"-checkpoint")
+				require.ErrorContains(t, err, "snapshot store denied capture")
+				require.NotContains(t, meta.FindStatusCondition(current.Status.Conditions, buildReadyCondition).Message, "snapshot store denied capture")
+			},
 		},
 		{
 			name: "status publication fails",

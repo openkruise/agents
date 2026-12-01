@@ -32,7 +32,7 @@ func IsBuildVersion(v *api.SandboxTemplate) bool {
 	return v != nil && v.Labels[api.LabelTemplateName] != ""
 }
 
-// IsSubmitted reports whether the business-container image has been set.
+// IsSubmitted reports whether any regular container has an image.
 // Submission writes exactly that image, so it is the marker between a
 // reserved Draft and a submitted definition. Init containers are injected
 // by the runtime and infra layers and may exist on an unsubmitted Draft,

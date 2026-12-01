@@ -28,6 +28,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -318,14 +320,16 @@ func TestExecutionIdentityRecording(t *testing.T) {
 		name      string
 		change    func(*api.SandboxTemplate, *executionIdentity)
 		interrupt bool
-		conflict  bool
+		conflicts int
+		wantError error
 		writes    int
 	}{
 		{name: "record execution container", writes: 1},
 		{name: "unchanged identity skips patch", change: func(_ *api.SandboxTemplate, identity *executionIdentity) {
 			identity.ContainerID = "containerd://original"
 		}},
-		{name: "metadata conflict preserves edit", conflict: true, writes: 2},
+		{name: "metadata conflict preserves edit", conflicts: 1, writes: 2},
+		{name: "metadata conflict exhaustion preserves cause", conflicts: retry.DefaultBackoff.Steps, wantError: wait.ErrWaitTimeout, writes: retry.DefaultBackoff.Steps},
 		{name: "Version deleting", interrupt: true, change: func(v *api.SandboxTemplate, _ *executionIdentity) {
 			v.DeletionTimestamp = ptr.To(metav1.Now())
 			v.Finalizers = []string{"test/retain"}
@@ -351,9 +355,9 @@ func TestExecutionIdentityRecording(t *testing.T) {
 					if err := c.Get(ctx, key, obj, opts...); err != nil {
 						return err
 					}
-					if current, ok := obj.(*api.SandboxTemplate); ok && tt.conflict {
+					if current, ok := obj.(*api.SandboxTemplate); ok && tt.conflicts > 0 {
 						reads++
-						if reads == 1 {
+						if reads <= tt.conflicts {
 							edited := current.DeepCopy()
 							edited.Labels["editor"] = "winner"
 							return c.Update(ctx, edited)
@@ -371,6 +375,9 @@ func TestExecutionIdentityRecording(t *testing.T) {
 			err = r.recordExecutionIdentity(t.Context(), session)
 			if tt.interrupt {
 				require.ErrorIs(t, err, errExecutionInterrupted)
+			} else if tt.wantError != nil {
+				require.ErrorIs(t, err, tt.wantError)
+				require.True(t, apierrors.IsConflict(err), "%v", err)
 			} else {
 				require.NoError(t, err)
 				current := &api.SandboxTemplate{}
@@ -378,7 +385,7 @@ func TestExecutionIdentityRecording(t *testing.T) {
 				recorded, err := parseExecutionIdentity(current.Annotations[executionIdentityAnnotation])
 				require.NoError(t, err)
 				require.Equal(t, executionIdentity{SandboxUID: "sandbox-uid", PodUID: "pod-uid", ContainerID: "containerd://original"}, recorded)
-				if tt.conflict {
+				if tt.conflicts > 0 {
 					require.Equal(t, "winner", current.Labels["editor"])
 				}
 			}
@@ -393,7 +400,8 @@ func TestExecutionIdentityRecording(t *testing.T) {
 
 func TestBuildStepErrorMessage(t *testing.T) {
 	err := &buildStepError{index: 1, cause: context.Canceled}
-	require.Equal(t, "build step 2 failed", err.Error())
+	require.ErrorContains(t, err, "build step 2 failed")
+	require.ErrorContains(t, err, "context canceled")
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -407,7 +415,7 @@ func TestExecutionRequiresBusinessContainer(t *testing.T) {
 				version.Spec.Template.Spec.Containers[0].Name = "other"
 			}
 			_, err := r.reconcileExecution(t.Context(), version)
-			require.NoError(t, err)
+			require.ErrorContains(t, err, buildReasonInvalidDefinition)
 			current := &api.SandboxTemplate{}
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 			require.Equal(t, api.SandboxTemplatePhaseFailed, current.Status.Phase)
@@ -475,8 +483,6 @@ func TestControllerStorageFailures(t *testing.T) {
 				funcs.Get = func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 					return failure
 				}
-			case "list":
-				funcs.List = func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return failure }
 			case "delete":
 				funcs.Delete = func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error { return failure }
 			case "patch":
@@ -501,12 +507,13 @@ func TestCaptureWaitsForProgressAndBudget(t *testing.T) {
 			}
 			require.NoError(t, r.Status().Update(t.Context(), version))
 			_, err := r.reconcileCapture(t.Context(), version)
-			require.NoError(t, err)
 			current := &api.SandboxTemplate{}
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 			if progress {
+				require.NoError(t, err)
 				require.NotEqual(t, api.SandboxTemplatePhaseReady, current.Status.Phase)
 			} else {
+				require.ErrorContains(t, err, buildReasonInterrupted)
 				require.Equal(t, buildReasonInterrupted, meta.FindStatusCondition(current.Status.Conditions, buildReadyCondition).Reason)
 			}
 		})

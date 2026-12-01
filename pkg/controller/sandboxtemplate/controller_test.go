@@ -144,7 +144,11 @@ func TestVersionPhases(t *testing.T) {
 				r.Options.Timeout = tt.timeout
 			}
 			result, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)})
-			require.NoError(t, err)
+			if tt.condition != "" {
+				require.ErrorContains(t, err, tt.condition)
+			} else {
+				require.NoError(t, err)
+			}
 			current := &api.SandboxTemplate{}
 			getErr := r.Get(t.Context(), client.ObjectKeyFromObject(version), current)
 			if tt.expired {
