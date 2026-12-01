@@ -120,8 +120,8 @@ spec:
                         type: string
                       sha256:
                         description: |-
-                          SHA256 是 OSS 文件清单的摘要，由受信任的 Checkpoint status 固定。
-                          非 OSS 后端无需填写；OSS 恢复必须提供。
+                          SHA256 is the OSS artifact manifest digest pinned by trusted Checkpoint status.
+                          It is optional for non-OSS backends and required for OSS restores.
                         pattern: ^[a-f0-9]{64}$
                         type: string
                     required:
@@ -227,7 +227,9 @@ spec:
                   the running Pod at pause time and the base Pod generated from sandbox.spec.template
                 x-kubernetes-preserve-unknown-fields: true
               remoteDestination:
-                description: RemoteDestination 固定捕获阶段选择的远端目标；发布完成前不能恢复。
+                description: |-
+                  RemoteDestination pins the remote destination selected during capture.
+                  Restore is not allowed until publication completes.
                 properties:
                   endpoint:
                     description: Endpoint identifies the remote storage root.
@@ -239,8 +241,8 @@ spec:
                     type: string
                   sha256:
                     description: |-
-                      SHA256 是 OSS 文件清单的摘要，由受信任的 Checkpoint status 固定。
-                      非 OSS 后端无需填写；OSS 恢复必须提供。
+                      SHA256 is the OSS artifact manifest digest pinned by trusted Checkpoint status.
+                      It is optional for non-OSS backends and required for OSS restores.
                     pattern: ^[a-f0-9]{64}$
                     type: string
                 required:

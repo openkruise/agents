@@ -668,12 +668,12 @@ func TestOSSCheckpointLifecycle(t *testing.T) {
 		wantPhase                                                 agentsv1alpha1.CheckpointPhase
 		wantErr                                                   bool
 	}{
-		{name: "上传成功后才发布", wantCalls: 1, wantPhase: agentsv1alpha1.CheckpointSucceeded},
-		{name: "上传失败重试不重复 dump", retry: true, wantCalls: 1, wantPhase: agentsv1alpha1.CheckpointSucceeded},
-		{name: "重启且源 Pod 已删除仍可完成上传", retry: true, restart: true, missingPod: true, wantCalls: 1, wantPhase: agentsv1alpha1.CheckpointSucceeded},
-		{name: "从成功捕获回执恢复", captured: true, missingPod: true, wantPhase: agentsv1alpha1.CheckpointSucceeded},
-		{name: "不确定 RPC 结果禁止重复 dump", uncertain: true, wantPhase: agentsv1alpha1.CheckpointFailed},
-		{name: "错误 UID 回执禁止覆盖", captured: true, wrongUID: true, wantPhase: agentsv1alpha1.CheckpointCreating, wantErr: true},
+		{name: "publish only after upload succeeds", wantCalls: 1, wantPhase: agentsv1alpha1.CheckpointSucceeded},
+		{name: "upload retries never repeat the dump", retry: true, wantCalls: 1, wantPhase: agentsv1alpha1.CheckpointSucceeded},
+		{name: "finish upload after restart even if the source Pod is deleted", retry: true, restart: true, missingPod: true, wantCalls: 1, wantPhase: agentsv1alpha1.CheckpointSucceeded},
+		{name: "resume from a successful capture receipt", captured: true, missingPod: true, wantPhase: agentsv1alpha1.CheckpointSucceeded},
+		{name: "uncertain RPC outcome prevents another dump", uncertain: true, wantPhase: agentsv1alpha1.CheckpointFailed},
+		{name: "reject a receipt with a mismatched UID", captured: true, wrongUID: true, wantPhase: agentsv1alpha1.CheckpointCreating, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -767,17 +767,17 @@ func TestOSSPrefetch(t *testing.T) {
 		rebuild, failDownload, denyRevoke, staleUnready, consumed bool
 		cancel                                                    bool
 	}{
-		{name: "跨节点下载及缓存复用"},
-		{name: "已就绪缓存重建失败不放行", rebuild: true, failDownload: true},
-		{name: "缓存修复成功后重新放行", rebuild: true},
-		{name: "撤销就绪失败保留缓存", rebuild: true, denyRevoke: true},
-		{name: "informer 未观察到 ready 禁止重建", rebuild: true, staleUnready: true},
-		{name: "controller 先消费就绪禁止重建", rebuild: true, consumed: true},
-		{name: "取消校验保留完整缓存", cancel: true},
-		{name: "损坏对象不放行", corruptRemote: true},
-		{name: "错误 owner 不放行", wrongOwner: true},
-		{name: "错误 runtime 不放行", wrongRuntime: true},
-		{name: "其他节点不处理", foreign: true},
+		{name: "cross-node download and cache reuse"},
+		{name: "failed ready-cache rebuild blocks restore", rebuild: true, failDownload: true},
+		{name: "successful cache repair restores readiness", rebuild: true},
+		{name: "failed readiness revocation preserves the cache", rebuild: true, denyRevoke: true},
+		{name: "unobserved readiness prevents cache rebuild", rebuild: true, staleUnready: true},
+		{name: "consumed readiness prevents cache rebuild", rebuild: true, consumed: true},
+		{name: "cancelled verification preserves the complete cache", cancel: true},
+		{name: "corrupt artifacts block restore", corruptRemote: true},
+		{name: "wrong owner blocks restore", wrongOwner: true},
+		{name: "wrong runtime blocks restore", wrongRuntime: true},
+		{name: "ignore preparations on other nodes", foreign: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -865,14 +865,14 @@ func TestOSSPrefetch(t *testing.T) {
 				if tt.denyRevoke || tt.staleUnready || tt.consumed {
 					require.ErrorContains(t, err, "revoke checkpoint preparation readiness")
 					data, err := os.ReadFile(filename)
-					require.NoError(t, err, "撤销失败或已消费的就绪凭据不能触发目录删除")
+					require.NoError(t, err, "failed revocation or consumed readiness must not delete the artifact directory")
 					assert.Equal(t, []byte("bad"), data)
 					return
 				}
 				if tt.failDownload {
 					require.Error(t, err)
 					require.NoError(t, cli.Get(ctx, key, pod))
-					assert.Empty(t, pod.Annotations[agentsv1alpha1.CheckpointPrepareReadyAnnotation], "缓存重建失败不能保留旧凭据")
+					assert.Empty(t, pod.Annotations[agentsv1alpha1.CheckpointPrepareReadyAnnotation], "failed cache rebuild must not retain stale readiness")
 					_, statErr := os.Stat(root)
 					assert.ErrorIs(t, statErr, os.ErrNotExist)
 					objects.Store(loc.Path+"/memory", []byte("vm!"))
@@ -887,7 +887,7 @@ func TestOSSPrefetch(t *testing.T) {
 			} else {
 				objects.Range(func(key, _ any) bool { objects.Delete(key); return true })
 				_, err = prefetch.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-				require.NoError(t, err, "完整缓存不能依赖源节点或 OSS 仍可用")
+				require.NoError(t, err, "a complete cache must not depend on the source node or OSS remaining available")
 			}
 			require.NoError(t, cli.Get(ctx, key, pod))
 			assert.Equal(t, ready, pod.Annotations[agentsv1alpha1.CheckpointPrepareReadyAnnotation])
@@ -899,7 +899,7 @@ func TestOSSPrefetch(t *testing.T) {
 }
 
 func TestOSSArtifactSweeper(t *testing.T) {
-	for _, scenario := range []string{"保留活跃缓存", "回收已删除 UID", "回收同名重建缓存"} {
+	for _, scenario := range []string{"retain active cache", "reclaim cache for a deleted UID", "reclaim cache after same-name recreation"} {
 		t.Run(scenario, func(t *testing.T) {
 			cp := newAgentTestCheckpoint()
 			root := t.TempDir()
@@ -907,8 +907,8 @@ func TestOSSArtifactSweeper(t *testing.T) {
 			require.NoError(t, os.Mkdir(artifactRoot, 0o700))
 			require.NoError(t, writeArtifactReceipt(artifactRoot, receiptFor(cp)))
 			builder := fake.NewClientBuilder().WithScheme(agentTestScheme(t))
-			if scenario != "回收已删除 UID" {
-				if scenario == "回收同名重建缓存" {
+			if scenario != "reclaim cache for a deleted UID" {
+				if scenario == "reclaim cache after same-name recreation" {
 					cp.UID = "new-uid"
 				}
 				builder = builder.WithObjects(cp)
@@ -916,7 +916,7 @@ func TestOSSArtifactSweeper(t *testing.T) {
 			sweeper := &artifactSweeper{reconciler: &Reconciler{Client: builder.Build(), opts: Options{CheckpointRoot: root}}}
 			require.NoError(t, sweeper.sweep(context.Background()))
 			_, err := os.Stat(artifactRoot)
-			if scenario == "保留活跃缓存" {
+			if scenario == "retain active cache" {
 				require.NoError(t, err)
 			} else {
 				assert.ErrorIs(t, err, os.ErrNotExist)
@@ -926,7 +926,7 @@ func TestOSSArtifactSweeper(t *testing.T) {
 }
 
 func TestOSSCheckpointDeletion(t *testing.T) {
-	for _, scenario := range []string{"远端删除不依赖源节点", "无配置时保留 finalizer", "存储域不匹配时保留 finalizer", "启用 OSS 不改变旧 Local checkpoint"} {
+	for _, scenario := range []string{"remote deletion does not depend on the source node", "retain finalizer without configuration", "retain finalizer for a mismatched storage domain", "enabling OSS preserves existing Local checkpoints"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			store, objects := newTestOSSObjects(t, nil)
@@ -939,20 +939,20 @@ func TestOSSCheckpointDeletion(t *testing.T) {
 			cp.Status.RemoteDestination = loc.DeepCopy()
 			cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{Type: agentsv1alpha1.CheckpointSourceTypeRemote, Remote: loc}
 			objects.Store(loc.Path+"/memory", []byte("vm!"))
-			if scenario == "无配置时保留 finalizer" {
+			if scenario == "retain finalizer without configuration" {
 				store = nil
 			}
-			if scenario == "存储域不匹配时保留 finalizer" {
+			if scenario == "retain finalizer for a mismatched storage domain" {
 				cp.Status.CheckpointLocation.Remote.Endpoint = "oss://another-bucket"
 			}
-			if scenario == "启用 OSS 不改变旧 Local checkpoint" {
+			if scenario == "enabling OSS preserves existing Local checkpoints" {
 				cp.Status.RemoteDestination = nil
 				cp.Status.CheckpointLocation = localSource(testOtherNode, "/checkpoints/"+cp.Status.CheckpointId)
 			}
 			cli := fake.NewClientBuilder().WithScheme(agentTestScheme(t)).WithObjects(cp).WithStatusSubresource(&agentsv1alpha1.Checkpoint{}).Build()
 			r := &Reconciler{Client: cli, store: store, opts: Options{NodeName: testOtherNode, CheckpointRoot: t.TempDir()}}
 			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cp)})
-			if scenario == "无配置时保留 finalizer" || scenario == "存储域不匹配时保留 finalizer" {
+			if scenario == "retain finalizer without configuration" || scenario == "retain finalizer for a mismatched storage domain" {
 				require.Error(t, err)
 				require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(cp), cp))
 				assert.Contains(t, cp.Finalizers, agentsv1alpha1.CheckpointFinalizer)
@@ -961,7 +961,7 @@ func TestOSSCheckpointDeletion(t *testing.T) {
 			require.NoError(t, err)
 			assert.Error(t, cli.Get(ctx, client.ObjectKeyFromObject(cp), &agentsv1alpha1.Checkpoint{}))
 			_, exists := objects.Load(store.location(cp).Path + "/memory")
-			assert.Equal(t, scenario == "启用 OSS 不改变旧 Local checkpoint", exists)
+			assert.Equal(t, scenario == "enabling OSS preserves existing Local checkpoints", exists)
 		})
 	}
 }

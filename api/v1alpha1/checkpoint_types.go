@@ -25,7 +25,7 @@ const (
 	// CheckpointFinalizer is checkpoint finalizer
 	CheckpointFinalizer = "agents.kruise.io/checkpoint"
 
-	// 准备 Pod 的引用和就绪标记仅由控制器和节点 agent 写入。
+	// Only the controller and node agent write preparation Pod references and readiness markers.
 	CheckpointPrepareLabel             = "agents.kruise.io/checkpoint-prepare"
 	CheckpointPrepareSandboxAnnotation = "agents.kruise.io/checkpoint-prepare-sandbox"
 	CheckpointPrepareReadyAnnotation   = "agents.kruise.io/checkpoint-prepare-ready"
@@ -178,7 +178,8 @@ type CheckpointStatus struct {
 	// +kubebuilder:validation:Optional
 	CheckpointLocation *CheckpointSource `json:"checkpointLocation,omitempty"`
 
-	// RemoteDestination 固定捕获阶段选择的远端目标；发布完成前不能恢复。
+	// RemoteDestination pins the remote destination selected during capture.
+	// Restore is not allowed until publication completes.
 	// +optional
 	RemoteDestination *RemoteCheckpointSource `json:"remoteDestination,omitempty"`
 
@@ -243,8 +244,8 @@ type RemoteCheckpointSource struct {
 	// +kubebuilder:validation:MinLength=1
 	Path string `json:"path"`
 
-	// SHA256 是 OSS 文件清单的摘要，由受信任的 Checkpoint status 固定。
-	// 非 OSS 后端无需填写；OSS 恢复必须提供。
+	// SHA256 is the OSS artifact manifest digest pinned by trusted Checkpoint status.
+	// It is optional for non-OSS backends and required for OSS restores.
 	// +optional
 	// +kubebuilder:validation:Pattern="^[a-f0-9]{64}$"
 	SHA256 string `json:"sha256,omitempty"`

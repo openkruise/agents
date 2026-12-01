@@ -33,7 +33,7 @@ import (
 	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
-// 等待预取属于正常编排，顶层控制器以短轮询继续推进。
+// Waiting for prefetch is normal orchestration; the controller continues with short polling.
 var CheckpointPreparationPending = errors.New("waiting for checkpoint preparation")
 
 func (c *PodControl) SetCheckpointPrepareImage(image string) {
@@ -111,8 +111,9 @@ func (c *PodControl) prepareRemoteCheckpoint(ctx context.Context, box *agentsv1a
 	if prepare.Annotations[agentsv1alpha1.CheckpointPrepareReadyAnnotation] != expected {
 		return "", CheckpointPreparationPending
 	}
-	// 仅成功删除带同一 resourceVersion 的准备 Pod 才算消费就绪凭据。
-	// agent 撤销 ready 后，informer 中的旧凭据不能放行，也不能删除新一轮准备 Pod。
+	// Consume readiness only after successfully deleting the preparation Pod
+	// with the same resourceVersion. Once the agent revokes readiness, stale
+	// informer data must neither allow restore nor delete a replacement Pod.
 	ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Delete, prepare.Name)
 	if err := c.Delete(ctx, prepare, client.Preconditions{UID: &prepare.UID, ResourceVersion: &prepare.ResourceVersion}); err != nil {
 		ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Delete, prepare.Name)
@@ -121,8 +122,9 @@ func (c *PodControl) prepareRemoteCheckpoint(ctx context.Context, box *agentsv1a
 		}
 		return "", err
 	}
-	// 释放准备 Pod 的预留资源后，真正的恢复 Pod 再次经过 scheduler。
-	// 交接期间有资源竞争时只会 Pending，绝不换到未下载产物的节点。
+	// Release the preparation Pod's resources, then schedule the actual restore
+	// Pod. Resource contention during handoff leaves it Pending, never on a
+	// node that has not downloaded the artifacts.
 	return prepare.Spec.NodeName, nil
 }
 
@@ -134,7 +136,7 @@ func buildPreparationPod(box *agentsv1alpha1.Sandbox, desired *corev1.Pod, cp *a
 		Annotations:     map[string]string{agentsv1alpha1.CheckpointPrepareSandboxAnnotation: box.Name},
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cp, agentsv1alpha1.CheckpointControllerKind)},
 	}
-	// 保留调度使用的标签、资源、亲和性、RuntimeClass 和卷约束。
+	// Preserve scheduling labels, resources, affinity, RuntimeClass, and volume constraints.
 	for k, v := range desired.Labels {
 		pod.Labels[k] = v
 	}
@@ -142,7 +144,7 @@ func buildPreparationPod(box *agentsv1alpha1.Sandbox, desired *corev1.Pod, cp *a
 	pod.Labels[agentsv1alpha1.CheckpointPrepareLabel] = string(cp.UID)
 	pod.Labels[agentsv1alpha1.CheckpointLabelSandboxUID] = string(box.UID)
 	pod.Spec.NodeName = ""
-	// 准备 Pod 保留用户的调度门禁，但永不进入 Service 的普通就绪端点。
+	// Preserve user scheduling gates, but never expose the preparation Pod as a ready Service endpoint.
 	pod.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: corev1.PodConditionType(agentsv1alpha1.CheckpointPrepareLabel)}}
 	pod.Spec.AutomountServiceAccountToken = ptr.To(false)
 	pod.Spec.TerminationGracePeriodSeconds = ptr.To(int64(0))
@@ -158,7 +160,7 @@ func buildPreparationPod(box *agentsv1alpha1.Sandbox, desired *corev1.Pod, cp *a
 	if pod.Spec.NodeSelector == nil {
 		pod.Spec.NodeSelector = map[string]string{}
 	}
-	// 不覆盖用户的节点筛选条件；添加要求到每个 OR term。
+	// Preserve user node selectors by adding the requirement to every OR term.
 	if pod.Spec.Affinity == nil {
 		pod.Spec.Affinity = &corev1.Affinity{}
 	}

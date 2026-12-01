@@ -1589,7 +1589,7 @@ func TestSandboxPodEventHandler_Preparation(t *testing.T) {
 				q.Done(item)
 			}
 			satisfied, _, _ := core.ScaleExpectation.SatisfiedExpectations(key.String())
-			assert.True(t, satisfied, "准备 Pod 事件必须结算 Sandbox 的 expectation")
+			assert.True(t, satisfied, "preparation Pod events must satisfy the Sandbox expectation")
 		})
 	}
 }
