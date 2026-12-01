@@ -25,6 +25,11 @@ const (
 	// CheckpointFinalizer is checkpoint finalizer
 	CheckpointFinalizer = "agents.kruise.io/checkpoint"
 
+	// 准备 Pod 的引用和就绪标记仅由控制器和节点 agent 写入。
+	CheckpointPrepareLabel             = "agents.kruise.io/checkpoint-prepare"
+	CheckpointPrepareSandboxAnnotation = "agents.kruise.io/checkpoint-prepare-sandbox"
+	CheckpointPrepareReadyAnnotation   = "agents.kruise.io/checkpoint-prepare-ready"
+
 	CheckpointPersistentContentPodInfo    = "podInfo"
 	CheckpointPersistentContentMemory     = "memory"
 	CheckpointPersistentContentFilesystem = "filesystem"
@@ -173,6 +178,10 @@ type CheckpointStatus struct {
 	// +kubebuilder:validation:Optional
 	CheckpointLocation *CheckpointSource `json:"checkpointLocation,omitempty"`
 
+	// RemoteDestination 固定捕获阶段选择的远端目标；发布完成前不能恢复。
+	// +optional
+	RemoteDestination *RemoteCheckpointSource `json:"remoteDestination,omitempty"`
+
 	// CompletionTime is checkpoint completed time, and phase is Succeeded or Failed.
 	// +kubebuilder:validation:Optional
 	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
@@ -233,6 +242,12 @@ type RemoteCheckpointSource struct {
 	// Path is the artifact path relative to Endpoint.
 	// +kubebuilder:validation:MinLength=1
 	Path string `json:"path"`
+
+	// SHA256 是 OSS 文件清单的摘要，由受信任的 Checkpoint status 固定。
+	// 非 OSS 后端无需填写；OSS 恢复必须提供。
+	// +optional
+	// +kubebuilder:validation:Pattern="^[a-f0-9]{64}$"
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 // LocalCheckpointSource locates checkpoint artifacts on a node's local disk.

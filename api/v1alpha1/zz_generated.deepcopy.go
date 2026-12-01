@@ -452,6 +452,11 @@ func (in *CheckpointStatus) DeepCopyInto(out *CheckpointStatus) {
 		*out = new(CheckpointSource)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.RemoteDestination != nil {
+		in, out := &in.RemoteDestination, &out.RemoteDestination
+		*out = new(RemoteCheckpointSource)
+		**out = **in
+	}
 	if in.CompletionTime != nil {
 		in, out := &in.CompletionTime, &out.CompletionTime
 		*out = (*in).DeepCopy()

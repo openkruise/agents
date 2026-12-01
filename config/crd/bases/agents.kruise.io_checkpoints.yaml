@@ -118,6 +118,12 @@ spec:
                         description: Path is the artifact path relative to Endpoint.
                         minLength: 1
                         type: string
+                      sha256:
+                        description: |-
+                          SHA256 是 OSS 文件清单的摘要，由受信任的 Checkpoint status 固定。
+                          非 OSS 后端无需填写；OSS 恢复必须提供。
+                        pattern: ^[a-f0-9]{64}$
+                        type: string
                     required:
                     - endpoint
                     - path
@@ -220,6 +226,27 @@ spec:
                   PodTemplateDelta stores a Strategic Merge Patch that captures the delta between
                   the running Pod at pause time and the base Pod generated from sandbox.spec.template
                 x-kubernetes-preserve-unknown-fields: true
+              remoteDestination:
+                description: RemoteDestination 固定捕获阶段选择的远端目标；发布完成前不能恢复。
+                properties:
+                  endpoint:
+                    description: Endpoint identifies the remote storage root.
+                    minLength: 1
+                    type: string
+                  path:
+                    description: Path is the artifact path relative to Endpoint.
+                    minLength: 1
+                    type: string
+                  sha256:
+                    description: |-
+                      SHA256 是 OSS 文件清单的摘要，由受信任的 Checkpoint status 固定。
+                      非 OSS 后端无需填写；OSS 恢复必须提供。
+                    pattern: ^[a-f0-9]{64}$
+                    type: string
+                required:
+                - endpoint
+                - path
+                type: object
             type: object
         required:
         - spec

@@ -425,6 +425,10 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 		// checkpoint controller can restore the pod's writable layer.
 		if isCheckpointRestore {
 			resume := r.checkpointControl.GetCheckpointResumeData(ctx, box)
+			if resume.Err != nil {
+				return false, resume.Err
+			}
+			createArgs.RemoteCheckpoint = resume.RemoteCheckpoint
 			if resume.CheckpointID == "" {
 				// Should never happen: the checkpoint succeeded before the
 				// upgrade reached this step, so it must carry an ID. Block

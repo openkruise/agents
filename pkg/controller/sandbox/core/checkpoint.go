@@ -224,6 +224,10 @@ type CheckpointResumeData struct {
 	// artifacts exist on that single node. The restored pod has to land back
 	// there, so the pod creation pins it to this node.
 	RestoreNodeName string
+	// OSS 快照在创建恢复 Pod 前需要节点预取。
+	RemoteCheckpoint *agentsv1alpha1.Checkpoint
+	// 查询失败不能降级为不带 checkpoint 的冷启动。
+	Err error
 }
 
 // GetCheckpointResumeData retrieves the resume data from the sandbox's
@@ -244,9 +248,12 @@ func (c *CheckpointControl) GetCheckpointResumeData(ctx context.Context, box *ag
 	cpList, cpErr := listCheckpointsForSandbox(ctx, c.Client, box, "")
 	if cpErr != nil {
 		klog.FromContext(ctx).Error(cpErr, "Failed to list checkpoints for resume", "sandbox", klog.KObj(box))
-		return CheckpointResumeData{}
+		return CheckpointResumeData{Err: cpErr}
 	}
 	for i := range cpList {
+		if cpList[i].Status.RemoteDestination != nil && cpList[i].Status.Phase != agentsv1alpha1.CheckpointSucceeded {
+			return CheckpointResumeData{Err: fmt.Errorf("OSS checkpoint %s is not published", cpList[i].Name)}
+		}
 		hasDelta := len(cpList[i].Status.PodTemplateDelta.Raw) > 0
 		hasID := cpList[i].Status.CheckpointId != ""
 		if hasDelta || hasID {
@@ -257,6 +264,12 @@ func (c *CheckpointControl) GetCheckpointResumeData(ctx context.Context, box *ag
 			if loc := cpList[i].Status.CheckpointLocation; loc != nil &&
 				loc.Type == agentsv1alpha1.CheckpointSourceTypeLocal && loc.Local != nil {
 				data.RestoreNodeName = loc.Local.NodeName
+			}
+			if loc := cpList[i].Status.CheckpointLocation; loc != nil && loc.Remote != nil && strings.HasPrefix(loc.Remote.Endpoint, "oss://") {
+				if cpList[i].Status.Phase != agentsv1alpha1.CheckpointSucceeded {
+					return CheckpointResumeData{Err: fmt.Errorf("OSS checkpoint %s is not ready", cpList[i].Name)}
+				}
+				data.RemoteCheckpoint = cpList[i].DeepCopy()
 			}
 			return data
 		}

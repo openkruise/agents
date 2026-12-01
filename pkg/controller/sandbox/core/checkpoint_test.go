@@ -780,6 +780,8 @@ func TestGetCheckpointResumeData(t *testing.T) {
 		expectNil    bool
 		expectID     string
 		expectNode   string
+		expectErr    string
+		expectRemote bool
 	}{
 		{
 			name:      "no checkpoints - returns nil delta and empty ID",
@@ -892,12 +894,47 @@ func TestGetCheckpointResumeData(t *testing.T) {
 			expectID:  "cp-id-remote",
 		},
 		{
-			name: "list error - returns nil delta and empty ID",
+			name: "OSS checkpoint uploading - blocks resume",
+			existingCPs: []client.Object{func() *agentsv1alpha1.Checkpoint {
+				cp := upgradeCPWithID()
+				cp.Status.Phase = agentsv1alpha1.CheckpointCreating
+				cp.Status.RemoteDestination = &agentsv1alpha1.RemoteCheckpointSource{Endpoint: "oss://test-bucket", Path: "checkpoints/default/cp-id-123"}
+				cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{Type: agentsv1alpha1.CheckpointSourceTypeLocal, Local: &agentsv1alpha1.LocalCheckpointSource{NodeName: "node-1", Path: "/checkpoints/cp-id-123"}}
+				return cp
+			}()},
+			expectNil: true,
+			expectErr: "not published",
+		},
+		{
+			name: "OSS checkpoint published - requires prefetch, no source node pin",
+			existingCPs: []client.Object{func() *agentsv1alpha1.Checkpoint {
+				cp := upgradeCPWithID()
+				cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{Type: agentsv1alpha1.CheckpointSourceTypeRemote, Remote: &agentsv1alpha1.RemoteCheckpointSource{Endpoint: "oss://test-bucket", Path: "checkpoints/default/cp-id-123", SHA256: strings.Repeat("a", 64)}}
+				return cp
+			}()},
+			expectNil:    true,
+			expectID:     "cp-id-123",
+			expectRemote: true,
+		},
+		{
+			name: "OSS remote location before success - blocks resume",
+			existingCPs: []client.Object{func() *agentsv1alpha1.Checkpoint {
+				cp := upgradeCPWithID()
+				cp.Status.Phase = agentsv1alpha1.CheckpointCreating
+				cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{Type: agentsv1alpha1.CheckpointSourceTypeRemote, Remote: &agentsv1alpha1.RemoteCheckpointSource{Endpoint: "oss://test-bucket"}}
+				return cp
+			}()},
+			expectNil: true,
+			expectErr: "not ready",
+		},
+		{
+			name: "list error - blocks resume",
 			interceptors: interceptor.Funcs{List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
 				return fmt.Errorf("list error")
 			}},
 			expectNil: true,
 			expectID:  "",
+			expectErr: "list error",
 		},
 	}
 
@@ -927,6 +964,15 @@ func TestGetCheckpointResumeData(t *testing.T) {
 			}
 			assert.Equal(t, tt.expectID, resume.CheckpointID)
 			assert.Equal(t, tt.expectNode, resume.RestoreNodeName)
+			if tt.expectErr != "" {
+				assert.ErrorContains(t, resume.Err, tt.expectErr)
+			} else {
+				assert.NoError(t, resume.Err)
+			}
+			assert.Equal(t, tt.expectRemote, resume.RemoteCheckpoint != nil)
+			if resume.RemoteCheckpoint != nil {
+				assert.Equal(t, resume.CheckpointID, resume.RemoteCheckpoint.Status.CheckpointId)
+			}
 		})
 	}
 }
