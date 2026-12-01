@@ -42,7 +42,7 @@ func init() {
 		"Placeholder image for controller-materialized template Build Sandboxes, by tag or digest; empty leaves materialization to the manager-side creation")
 }
 
-// validateBuildSandboxImage rejects an unparseable image reference at
+// validateBuildSandboxImage rejects an unparsable image reference at
 // controller setup instead of failing every materialized Build Sandbox at
 // image pull time.
 func validateBuildSandboxImage(image string) error {
