@@ -22,7 +22,12 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
 // SandboxEventHandler watches Sandbox CRs. Create and Update enqueue the
@@ -52,4 +57,33 @@ func (e *SandboxEventHandler) Delete(_ context.Context, evt event.TypedDeleteEve
 }
 
 func (e *SandboxEventHandler) Generic(context.Context, event.TypedGenericEvent[client.Object], workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+// sessionServiceDeletionHandler wakes retained members whose Pods may already
+// be gone, leaving no member event to observe their service's deletion.
+func (r *SandboxReconciler) sessionServiceDeletionHandler() handler.EventHandler {
+	return handler.Funcs{
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero() {
+				r.enqueueSessionServiceMembers(ctx, e.ObjectNew, q)
+			}
+		},
+		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			r.enqueueSessionServiceMembers(ctx, e.Object, q)
+		},
+	}
+}
+
+func (r *SandboxReconciler) enqueueSessionServiceMembers(ctx context.Context, parent client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	var members agentsv1alpha1.SandboxList
+	if err := r.List(ctx, &members, client.InNamespace(parent.GetNamespace()), client.MatchingFields{
+		fieldindex.IndexNameForOwnerRefUID: string(parent.GetUID()),
+	}); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to list SessionService members", "sessionService", client.ObjectKeyFromObject(parent))
+		return
+	}
+	// Include terminating members: GC does not restart their finalization.
+	for i := range members.Items {
+		q.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&members.Items[i])})
+	}
 }

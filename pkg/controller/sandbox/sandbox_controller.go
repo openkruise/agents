@@ -1147,14 +1147,17 @@ func updateStatusIfPodCompleted(pod *corev1.Pod, newStatus *agentsv1alpha1.Sandb
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *SandboxReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentReconciles}).
 		For(&agentsv1alpha1.Sandbox{}).
 		Named("sandbox-controller").
 		Watches(&agentsv1alpha1.Sandbox{}, &SandboxEventHandler{}).
 		Watches(&corev1.Pod{}, &SandboxPodEventHandler{}).
-		Watches(&agentsv1alpha1.Checkpoint{}, &CheckpointEventHandler{}).
-		Complete(r)
+		Watches(&agentsv1alpha1.Checkpoint{}, &CheckpointEventHandler{})
+	if discovery.DiscoverGVK(agentsv1alpha1.GroupVersion.WithKind("SessionService")) {
+		b = b.Watches(&agentsv1alpha1.SessionService{}, r.sessionServiceDeletionHandler())
+	}
+	return b.Complete(r)
 }
 
 // ensureVolumeClaimTemplates creates and ensures PVCs exist for persistent data recovery during sleep/wake operations
