@@ -187,17 +187,7 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	created := sbx
 	defer func() {
 		clearFailedSandbox(ctx, created, err, opts.ReserveFailedSandboxFor, opts.Admission, opts.LockString)
-		// A post-create retry under an already-published legacy ID either
-		// collides with the reserved failed instance or recreates the name and
-		// reuses the public ID for a new instance, so the failure must be
-		// terminal. Flatten instead of wrapping: the outer loop classifies via
-		// errors.As, and a RetriableError left in the chain would re-enable the
-		// retry. The full detail stays in the message and the step-level logs.
-		legacyExactName := opts.Name != "" && created.GetLabels()[sandboxid.LabelKey] == ""
-		var retriable claim.RetriableError
-		if legacyExactName && errors.As(err, &retriable) {
-			err = errors.New(err.Error())
-		}
+		err = cloneErrorAfterCreate(err, opts.Name, created)
 	}()
 
 	// Step 4: wait for sandbox ready
@@ -285,6 +275,17 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 
 	cloned = sbx
 	return
+}
+
+func cloneErrorAfterCreate(err error, name string, created *Sandbox) error {
+	// Retrying an exact name after creation can collide with the retained
+	// instance or reuse its legacy ID for a new instance. Keep the failure
+	// message and remove the retry marker so the outer loop stops.
+	var retriable claim.RetriableError
+	if name != "" && created.GetLabels()[sandboxid.LabelKey] == "" && errors.As(err, &retriable) {
+		return errors.New(err.Error())
+	}
+	return err
 }
 
 // findCheckpointAndTemplateById gets checkpoint and template from cache, fallback to API server if not found
