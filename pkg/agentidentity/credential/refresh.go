@@ -44,7 +44,9 @@ var ErrReauthorizationRequired = errors.New("credential: delegation needs reauth
 const (
 	// refreshMargin is how far ahead of expiry an access token is replaced. A
 	// token handed to an agent should still be good for the call it was asked
-	// for, so one about to lapse is refreshed rather than returned.
+	// for, so one about to lapse is refreshed rather than returned. A token
+	// whose whole lifetime is shorter than twice this gets half its lifetime
+	// instead; see needsRefresh.
 	refreshMargin = 5 * time.Minute
 
 	// refreshTimeout bounds one refresh: the token endpoint round trip and the
@@ -105,7 +107,7 @@ func NewRefresher(reader client.Reader, store delegation.DelegationStore) *Refre
 }
 
 // Token returns the delegation at key with an access token that stays usable
-// for at least refreshMargin, refreshing it first if it would not.
+// for at least the refresh margin, refreshing it first if it would not.
 //
 // This is section 6.5. A token that is still good is returned as stored. One
 // near expiry is refreshed in a single flight per delegation and written back
@@ -353,11 +355,17 @@ func (r *Refresher) readPast(ctx context.Context, key delegation.DelegationKey,
 	}
 }
 
-// needsRefresh reports whether record's access token would lapse within
-// refreshMargin, or is missing outright.
+// needsRefresh reports whether record's access token would lapse within the
+// refresh margin, or is missing outright.
 //
 // A zero expiry means the provider gave the token no lifetime, which is how
 // GitHub OAuth App tokens arrive, so it never needs refreshing.
+//
+// The margin is refreshMargin, capped at half the token's lifetime, measured
+// from when the record was last written to when the token expires. A provider
+// issuing tokens that live no longer than refreshMargin, as Keycloak does by
+// default, would otherwise have every token due the moment it was refreshed,
+// and every call would go to its token endpoint.
 func needsRefresh(record *delegation.Delegation) bool {
 	if record.AccessToken == "" {
 		return true
@@ -365,7 +373,11 @@ func needsRefresh(record *delegation.Delegation) bool {
 	if record.AccessTokenExpiresAt.IsZero() {
 		return false
 	}
-	return !time.Now().Add(refreshMargin).Before(record.AccessTokenExpiresAt)
+	margin := refreshMargin
+	if lifetime := record.AccessTokenExpiresAt.Sub(record.UpdatedAt); lifetime > 0 && lifetime/2 < margin {
+		margin = lifetime / 2
+	}
+	return !time.Now().Add(margin).Before(record.AccessTokenExpiresAt)
 }
 
 // grantedScopes reads the scope a token response reports, or nil when it

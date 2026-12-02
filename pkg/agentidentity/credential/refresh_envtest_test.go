@@ -230,11 +230,14 @@ func TestTokenAcrossReplicasAgainstARealAPIServer(t *testing.T) {
 		due := seeded.Version
 		if round > 1 {
 			// Make it due again without touching its tokens, which is what
-			// time passing does.
+			// time passing does: the token was issued hours ago and now has
+			// a minute left. Moving the expiry alone would also make the
+			// token look a minute long, and a token that short is not due yet.
 			record, err := inspect.Get(ctx, testKey)
 			if err != nil {
 				t.Fatalf("round %d: read delegation: %v", round, err)
 			}
+			record.UpdatedAt = time.Now().Add(-8 * time.Hour)
 			record.AccessTokenExpiresAt = time.Now().Add(time.Minute)
 			if err := inspect.Put(ctx, record); err != nil {
 				t.Fatalf("round %d: make the delegation due: %v", round, err)

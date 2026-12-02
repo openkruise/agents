@@ -281,6 +281,31 @@ func TestToken(t *testing.T) {
 			wantUntouched: true,
 		},
 		{
+			// Keycloak's default lifetime is five minutes, no longer than
+			// refreshMargin itself, so the margin has to shrink with it.
+			name: "a short-lived token just issued is not refreshed again",
+			seed: func() *delegation.Delegation {
+				d := activeDelegation(4*time.Minute, oldRefresh)
+				d.UpdatedAt = time.Now()
+				return d
+			}(),
+			wantReturned:  oldAccess,
+			wantUntouched: true,
+		},
+		{
+			name: "a short-lived token past half its lifetime is refreshed",
+			seed: func() *delegation.Delegation {
+				d := activeDelegation(time.Minute, oldRefresh)
+				d.UpdatedAt = time.Now().Add(-3 * time.Minute)
+				return d
+			}(),
+			respond:      refreshedWith(nil),
+			wantCalls:    1,
+			wantReturned: newAccess,
+			wantStored: &delegation.Delegation{State: delegation.DelegationActive, AccessToken: newAccess,
+				RefreshToken: newRefresh, Scopes: []string{"gist", "repo"}, AccessTokenExpiresAt: inEightHours},
+		},
+		{
 			name:         "a token inside the margin is refreshed and stored",
 			seed:         activeDelegation(time.Minute, oldRefresh),
 			respond:      refreshedWith(nil),
@@ -872,6 +897,28 @@ func TestReadPastStopsWithItsContext(t *testing.T) {
 	defer cancel()
 	if _, err := f.refresher.readPast(ctx, testKey, seeded.Version); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error: got %v, want the deadline", err)
+	}
+}
+
+// TestTokenDoesNotRefreshAShortLivedTokenItJustRefreshed is the case the margin
+// cap exists for: a provider issuing five-minute tokens, as Keycloak does by
+// default. With a fixed five-minute margin the token it just stored would be
+// due again at once, and every call would go back to the token endpoint.
+func TestTokenDoesNotRefreshAShortLivedTokenItJustRefreshed(t *testing.T) {
+	f := newRefreshFixture(t, fixtureConfig{respond: refreshedWith(map[string]any{"expires_in": 300})})
+	f.seed(t, activeDelegation(-time.Minute, oldRefresh))
+
+	for i := range 3 {
+		got, err := f.refresher.Token(context.Background(), testKey)
+		if err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+		if got.AccessToken != newAccess {
+			t.Errorf("call %d got %q, want %q", i, got.AccessToken, newAccess)
+		}
+	}
+	if calls := f.calls.Load(); calls != 1 {
+		t.Errorf("token endpoint calls: got %d, want 1", calls)
 	}
 }
 
