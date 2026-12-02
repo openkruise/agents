@@ -301,9 +301,12 @@ The claimed-Sandbox cache indexes exactly one resolved ID per Sandbox. When a la
 observed, the entry moves from the legacy key to the short key rather than retaining both. Zero
 matches remain not-found; multiple matches fail closed with a descriptive ambiguity error.
 
-At the manager boundary, all underlying lookup failures retain the existing not-found error
-category and include the underlying lookup error in the public message. Duplicate-ID ambiguity
-does not create a new transport status.
+At the manager boundary, a definitive miss retains the existing not-found error category and
+includes the underlying lookup error in the public message. Detected duplicate-ID ambiguity is
+a backend identity fault instead: the manager returns an internal fault that preserves its cause
+and chooses no candidate, and the API boundary maps it to 500. Detection adds no global conflict
+scan or recovery; the shared-state follow-up owns source validation and general duplicate-ID
+protection.
 
 ### Atomic identity replacement
 

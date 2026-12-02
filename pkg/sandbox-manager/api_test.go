@@ -909,10 +909,10 @@ func TestSandboxManager_GetSandbox(t *testing.T) {
 			absentMessage:     "duplicate reserved",
 		},
 		{
-			name:              "Get duplicate-labeled pod should return opaque 404 with duplicate reason",
+			name:              "Get duplicate-labeled pod reports backend identity fault",
 			sandboxID:         "dup-short-id",
 			expectError:       true,
-			expectedErrorCode: errors.ErrorNotFound,
+			expectedErrorCode: errors.ErrorInternal,
 			expectedState:     "",
 			expectMessage:     "duplicate reserved sandbox-id labels are unsupported",
 			expectCause:       infracache.ErrSandboxIDAmbiguous,

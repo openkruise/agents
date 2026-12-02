@@ -311,12 +311,13 @@ func TestInfra_GetClaimedSandboxWithOptions_NamespaceScoped(t *testing.T) {
 
 func TestInfra_GetSandbox_InitialCacheRead(t *testing.T) {
 	cacheUnavailable := errors.New("cache unavailable")
+	ambiguousID := fmt.Errorf("initial lookup: %w", infracache.ErrSandboxIDAmbiguous)
 	tests := []struct {
-		name        string
-		sandbox     *v1alpha1.Sandbox
-		cacheErr    error
-		expectErr   error
-		expectCalls int64
+		name         string
+		sandbox      *v1alpha1.Sandbox
+		cacheErr     error
+		expectErrors []error
+		expectCalls  int64
 	}{
 		{
 			name:        "cache hit reads once",
@@ -324,10 +325,17 @@ func TestInfra_GetSandbox_InitialCacheRead(t *testing.T) {
 			expectCalls: 1,
 		},
 		{
-			name:        "cache miss without route returns not found",
-			cacheErr:    fmt.Errorf("initial lookup: %w", infracache.ErrSandboxNotFound),
-			expectErr:   infra.ErrSandboxNotFound,
-			expectCalls: 1,
+			name:         "cache miss without route returns not found",
+			cacheErr:     fmt.Errorf("initial lookup: %w", infracache.ErrSandboxNotFound),
+			expectErrors: []error{infra.ErrSandboxNotFound},
+			expectCalls:  1,
+		},
+		{
+			name:         "ambiguous ID fails even if a retry would find one sandbox",
+			sandbox:      makeClaimedSandbox("team-a", "cache-hit", "10.0.0.10"),
+			cacheErr:     ambiguousID,
+			expectErrors: []error{infra.ErrSandboxIDAmbiguous, ambiguousID},
+			expectCalls:  1,
 		},
 		{
 			name:        "transient non-not-found cache error retries",
@@ -336,10 +344,10 @@ func TestInfra_GetSandbox_InitialCacheRead(t *testing.T) {
 			expectCalls: 2,
 		},
 		{
-			name:        "transient error followed by definitive miss returns not found",
-			cacheErr:    cacheUnavailable,
-			expectErr:   infra.ErrSandboxNotFound,
-			expectCalls: 2,
+			name:         "transient error followed by definitive miss returns not found",
+			cacheErr:     cacheUnavailable,
+			expectErrors: []error{infra.ErrSandboxNotFound},
+			expectCalls:  2,
 		},
 	}
 
@@ -355,8 +363,10 @@ func TestInfra_GetSandbox_InitialCacheRead(t *testing.T) {
 				SandboxID: "team-a--cache-hit",
 			})
 
-			if tt.expectErr != nil {
-				require.ErrorIs(t, err, tt.expectErr)
+			if len(tt.expectErrors) > 0 {
+				for _, wantErr := range tt.expectErrors {
+					assert.ErrorIs(t, err, wantErr)
+				}
 				assert.Nil(t, got)
 			} else {
 				require.NoError(t, err)

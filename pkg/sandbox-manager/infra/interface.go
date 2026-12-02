@@ -214,8 +214,9 @@ type RouteReader interface {
 var ErrSandboxNotFound = errors.New("sandbox not found")
 
 // ErrSandboxIDAmbiguous reports that more than one claimed sandbox matches an
-// ID. API layers may hide the conflicting objects behind a not-found response,
-// but must not classify the lookup as an infrastructure outage.
+// ID. This is a backend identity fault: callers must reject the conflicting
+// candidates rather than treating them as absent or choosing one. Implementations
+// preserve their underlying cause when wrapping this sentinel.
 var ErrSandboxIDAmbiguous = errors.New("sandbox ID is ambiguous")
 
 type Infrastructure interface {

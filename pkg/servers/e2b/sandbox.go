@@ -89,7 +89,7 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 }
 
 // getSandboxErrorCode maps a manager GetSandbox failure to the E2B HTTP
-// boundary. Only an inconclusive lookup becomes 500; every other classified
+// boundary. Inconclusive reads and detected ID conflicts become 500; other classified
 // failure stays 404 on purpose:
 //   - ErrorNotAllowed: another team owns the sandbox, so its existence must not
 //     leak through a distinguishable status.

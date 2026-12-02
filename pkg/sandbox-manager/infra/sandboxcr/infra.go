@@ -494,16 +494,17 @@ func (i *Infra) readClaimedSandbox(ctx context.Context, opts infra.GetSandboxOpt
 	return nil
 }
 
-// lookupSandbox reads the informer cache once. A real miss returns immediately
-// unless an existing route says cache propagation may still be in progress.
+// lookupSandbox reads the informer cache once. A confirmed ID conflict fails
+// immediately. A real miss returns immediately unless an existing route says
+// cache propagation may still be in progress.
 // Other initial cache errors get one delayed retry through pollClaimedSandbox.
 // A retained route keeps polling until the cache observes the Sandbox or the
 // caller's context ends.
 func (i *Infra) lookupSandbox(ctx context.Context, opts infra.GetSandboxOptions) (claimedSandboxLookup, error) {
 	var lookup claimedSandboxLookup
 	err := i.readClaimedSandbox(ctx, opts, &lookup)
-	if err == nil {
-		return lookup, nil
+	if err == nil || errors.Is(err, cache.ErrSandboxIDAmbiguous) {
+		return lookup, err
 	}
 	if errors.Is(err, cache.ErrSandboxNotFound) && !lookup.observeRoute(i.Routes, opts.SandboxID) {
 		return lookup, err

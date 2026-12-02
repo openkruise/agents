@@ -18,6 +18,7 @@ package e2b
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -2886,4 +2887,68 @@ func TestDeleteSandboxFailurePropagatesResourceContext(t *testing.T) {
 	require.NotNil(t, apiErr)
 	assert.Contains(t, apiErr.Message, "Failed to delete sandbox")
 	assert.Contains(t, apiErr.Message, "sandboxResource=", "the authorized failure must expose the resource coordinates")
+}
+
+func TestSandboxLookupIdentityFault(t *testing.T) {
+	for _, scenario := range []struct {
+		name         string
+		otherOwner   bool
+		duplicate    bool
+		lookupStatus int
+		deleteStatus int
+	}{
+		// Ordinary misses and accepted-delete quota release are covered by
+		// TestDeleteSandbox and TestDeleteSandbox_ReleasesQuotaAfterAcceptedDelete;
+		// these cases lock the lookup-failure mappings the identity-fault contract
+		// must retain (ownership hiding) or newly introduce (conflict -> 500).
+		{name: "ownership hidden", otherOwner: true, lookupStatus: http.StatusNotFound, deleteStatus: http.StatusNoContent},
+		{name: "detected identity conflict", duplicate: true, lookupStatus: http.StatusInternalServerError, deleteStatus: http.StatusInternalServerError},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			quotaManager := &fakeQuotaManager{}
+			controller, fc, teardown := SetupWithQuota(t, quotaManager)
+			defer teardown()
+			user := &models.CreatedTeamAPIKey{ID: uuid.New(), Key: InitKey, Name: "admin", Team: models.AdminTeam(), QuotaSpec: quotaSpecForAPIKeyTest(2)}
+			owner := user.ID.String()
+			if scenario.otherOwner {
+				owner = "another-owner"
+			}
+			sandboxID := "default--lookup-first"
+			candidates := []*v1alpha1.Sandbox{CreateClaimedSandboxCR(t, controller, "default", "lookup-first", "template", owner, map[string]string{v1alpha1.AnnotationLock: "lookup-first-lock"})}
+			if scenario.duplicate {
+				candidates = append(candidates, CreateClaimedSandboxCR(t, controller, "default", "lookup-second", "template", owner, map[string]string{v1alpha1.AnnotationLock: "lookup-second-lock"}))
+				require.NotEqual(t, candidates[0].UID, candidates[1].UID)
+				sandboxID = "conflicting-public-id"
+				for _, candidate := range candidates {
+					candidate.Labels[v1alpha1.LabelSandboxID] = sandboxID
+					require.NoError(t, fc.Update(t.Context(), candidate))
+				}
+				require.Eventually(t, func() bool {
+					_, err := controller.cache.GetClaimedSandbox(t.Context(), cache.GetClaimedSandboxOptions{Namespace: "default", SandboxID: sandboxID})
+					return errors.Is(err, cache.ErrSandboxIDAmbiguous)
+				}, time.Second, 10*time.Millisecond)
+			}
+			request := NewRequest(t, nil, nil, map[string]string{"sandboxID": sandboxID}, user)
+			view, lookupError := controller.getSandboxOfUser(request.Context(), sandboxID, liveSandboxStates)
+			require.Nil(t, view)
+			require.NotNil(t, lookupError)
+			assert.Equal(t, scenario.lookupStatus, lookupError.Code)
+			response, deleteError := controller.DeleteSandbox(request)
+			if scenario.deleteStatus == http.StatusInternalServerError {
+				require.NotNil(t, deleteError)
+				assert.Equal(t, scenario.deleteStatus, deleteError.Code)
+				assert.Contains(t, deleteError.Message, "conflicting identities")
+			} else {
+				require.Nil(t, deleteError)
+				assert.Equal(t, scenario.deleteStatus, response.Code)
+			}
+			assert.Equal(t, int64(0), quotaManager.releaseCalls.Load())
+			for _, candidate := range candidates {
+				persisted := &v1alpha1.Sandbox{}
+				require.NoError(t, fc.Get(t.Context(), ctrlclient.ObjectKeyFromObject(candidate), persisted))
+				assert.Equal(t, candidate.UID, persisted.UID)
+				assert.Nil(t, persisted.DeletionTimestamp)
+			}
+		})
+	}
 }
