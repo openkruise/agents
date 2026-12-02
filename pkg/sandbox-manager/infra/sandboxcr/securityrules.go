@@ -27,7 +27,7 @@ import (
 	"strings"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/utils/network"
 )
 
 // Inline security-rules limits. They bound the agents.kruise.io/security-rules
@@ -73,7 +73,7 @@ func parseInlineSecurityRules(raw string) ([]agentsv1alpha1.SecurityRule, error)
 	if len(rules) == 0 {
 		return nil, fmt.Errorf("metadata %q must contain at least one security rule", agentsv1alpha1.MetadataKeySecurityRules)
 	}
-	return rules, validateInlineSecurityRules("security-rules", rules)
+	return rules, nil
 }
 
 // securityRuleNameForDomain derives a deterministic rule name from a domain.
@@ -190,7 +190,7 @@ func validateRuleMatch(path string, match *agentsv1alpha1.RuleMatch) error {
 	}
 	for k := range match.Headers {
 		h := &match.Headers[k]
-		if len(h.Name) > 256 || !claim.ValidHeaderName(h.Name) {
+		if len(h.Name) > 256 || !network.ValidHeaderName(h.Name) {
 			return fmt.Errorf("%s.headers[%d]: header name %q is invalid", path, k, h.Name)
 		}
 		if h.Value == "" {
@@ -296,7 +296,7 @@ func validateHeaderManipulation(path string, hm *agentsv1alpha1.HeaderManipulati
 	seen := make(map[string]string, len(hm.Set)+len(hm.Remove))
 	for k := range hm.Set {
 		hv := &hm.Set[k]
-		if err := claim.ValidateHeaderAssignment(hv.Name, hv.Value); err != nil {
+		if err := network.ValidateHeaderAssignment(hv.Name, hv.Value); err != nil {
 			return fmt.Errorf("%s.set[%d]: %v", path, k, err)
 		}
 		// HeaderValue.Name is lowercase-only in the CRD schema; the user
@@ -314,7 +314,7 @@ func validateHeaderManipulation(path string, hm *agentsv1alpha1.HeaderManipulati
 		seen[hv.Name] = "set"
 	}
 	for k, name := range hm.Remove {
-		if !claim.ValidHeaderName(name) {
+		if !network.ValidHeaderName(name) {
 			return fmt.Errorf("%s.remove[%d]: header name %q is invalid", path, k, name)
 		}
 		if name != strings.ToLower(name) {

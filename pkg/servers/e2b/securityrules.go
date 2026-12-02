@@ -21,15 +21,14 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
+	"github.com/openkruise/agents/pkg/utils/network"
 )
 
 const (
 	maxHeaderRuleDomains       = 64
 	maxHeadersPerDomain        = 16
 	securityProfileMetadataKey = "e2b.agents.kruise.io/security-profile"
-	legacyNetworkRulesConflict = "network.rules and a native security profile cannot be combined in this mode. Enable --e2b-network-annotation and create a new sandbox to use both."
 )
 
 // rejectUnsupportedNetworkFeatures fails requests that carry the upstream
@@ -112,7 +111,7 @@ func translateDomainTransforms(domain string, domainRules []models.SandboxNetwor
 		}
 		inThisMap := make(map[string]string, len(rule.Transform.Headers))
 		for name, value := range rule.Transform.Headers {
-			if err := claim.ValidateHeaderAssignment(name, value); err != nil {
+			if err := network.ValidateHeaderAssignment(name, value); err != nil {
 				return nil, fmt.Errorf("network.rules[%q][%d].transform.headers: %v", domain, i, err)
 			}
 			lower := strings.ToLower(name)

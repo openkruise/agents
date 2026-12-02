@@ -18,6 +18,7 @@ package e2b
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -204,66 +205,88 @@ func TestResolveSecurityRules_NoInput(t *testing.T) {
 	assert.Empty(t, got)
 }
 
-// TestParseCreateSandboxRequest_SecurityRules covers the create API boundary:
-// the reserved metadata key is consumed (so the blacklist check passes), the
-// normalized policy lands on the request, and both inputs together yield 400 in legacy mode.
-func TestParseCreateSandboxRequest_SecurityRules(t *testing.T) {
-	controller, _, teardown := Setup(t)
+// TestCreateSandbox_SecurityRules verifies both public inputs and their conflict before lookup.
+func TestCreateSandbox_SecurityRules(t *testing.T) {
+	controller, client, teardown := Setup(t)
 	defer teardown()
 	user := adminTestUser()
+	const template = "test-inline-rules"
+	defer CreateSandboxPool(t, controller, template, 4)()
 
-	t.Run("metadata entry produces normalized value", func(t *testing.T) {
-		req := NewRequest(t, nil, models.NewSandboxRequest{
-			TemplateID: "t",
+	t.Run("metadata supplies native rules", func(t *testing.T) {
+		created, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+			TemplateID: template,
 			Metadata: map[string]string{
-				models.ExtensionKeySecurityRules: validInlineRulesJSON,
+				models.ExtensionKeySecurityRules:   validInlineRulesJSON,
+				models.ExtensionKeySkipInitRuntime: agentsv1alpha1.True,
 			},
-		}, nil, user)
-		parsed, apiErr := controller.parseCreateSandboxRequest(req)
+		}, nil, user))
 		require.Nil(t, apiErr)
-		assert.JSONEq(t, validInlineRulesJSON, parsed.openKruiseNetwork.SecurityRules)
-		_, stillPresent := parsed.Metadata[models.ExtensionKeySecurityRules]
-		assert.False(t, stillPresent, "reserved metadata key must be consumed before the blacklist check")
+		sbx := GetSandbox(t, created.Body.SandboxID, client)
+		assert.JSONEq(t, validInlineRulesJSON, sbx.Annotations[agentsv1alpha1.AnnotationSecurityRules])
+		assert.NotContains(t, sbx.Annotations, models.ExtensionKeySecurityRules)
 	})
 
-	t.Run("network entry produces normalized value", func(t *testing.T) {
-		req := NewRequest(t, nil, models.NewSandboxRequest{
-			TemplateID: "t",
-			Network: &models.SandboxNetworkConfig{
-				AllowOut: []string{"api.example.com"},
-				Rules: map[string][]models.SandboxNetworkRule{
-					"api.example.com": {{Transform: &models.SandboxNetworkTransform{
-						Headers: map[string]string{"X-E2E-Trace": "abc"},
-					}}},
+	for _, tt := range []struct {
+		name     string
+		allowOut []string
+	}{
+		{"listed transform domain", []string{"api.example.com"}},
+		{"open egress", nil},
+		{"unlisted transform domain", []string{"api.other.com"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			created, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+				TemplateID: template,
+				Metadata:   map[string]string{models.ExtensionKeySkipInitRuntime: agentsv1alpha1.True},
+				Network: &models.SandboxNetworkConfig{
+					AllowOut: tt.allowOut,
+					Rules: map[string][]models.SandboxNetworkRule{
+						"api.example.com": {{Transform: &models.SandboxNetworkTransform{Headers: map[string]string{"X-E2E-Trace": "abc"}}}},
+					},
 				},
-			},
-		}, nil, user)
-		parsed, apiErr := controller.parseCreateSandboxRequest(req)
-		require.Nil(t, apiErr)
-		rules := parsed.networkPolicy.HeaderRules
-		require.Len(t, rules, 1)
-		assert.Contains(t, rules, "api.example.com")
-	})
+			}, nil, user))
+			require.Nil(t, apiErr)
+			sbx := GetSandbox(t, created.Body.SandboxID, client)
+			var rules []map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal([]byte(sbx.Annotations[agentsv1alpha1.AnnotationSecurityRules]), &rules))
+			require.Len(t, rules, 1)
+			assert.JSONEq(t, `[{"domains":["api.example.com"]}]`, string(rules[0]["match"]))
+			assert.JSONEq(t, `{"headerManipulation":{"set":[{"name":"x-e2e-trace","value":"abc"}]}}`, string(rules[0]["actions"]))
+		})
+	}
 
-	t.Run("both entries rejected with 400", func(t *testing.T) {
-		defer CreateSandboxPool(t, controller, "t", 1)()
-		req := NewRequest(t, nil, models.NewSandboxRequest{
-			TemplateID: "t",
-			Metadata: map[string]string{
-				models.ExtensionKeySecurityRules: validInlineRulesJSON,
-			},
-			Network: &models.SandboxNetworkConfig{
-				Rules: map[string][]models.SandboxNetworkRule{
-					"api.example.com": {{Transform: &models.SandboxNetworkTransform{
-						Headers: map[string]string{"X-A": "1"},
-					}}},
-				},
-			},
-		}, nil, user)
-		_, apiErr := controller.CreateSandbox(req)
+	for _, tt := range []struct {
+		name       string
+		inline     string
+		transforms []models.SandboxNetworkRule
+	}{
+		{"inline and headers", validInlineRulesJSON, []models.SandboxNetworkRule{{Transform: &models.SandboxNetworkTransform{Headers: map[string]string{"X-A": "1"}}}}},
+		{"inline and an empty transform", validInlineRulesJSON, []models.SandboxNetworkRule{{}}},
+		{"conflict precedes native rule validation", `[{}]`, []models.SandboxNetworkRule{{}}},
+		{"conflict precedes header validation", validInlineRulesJSON, []models.SandboxNetworkRule{{Transform: &models.SandboxNetworkTransform{Headers: map[string]string{"Host": "example.com"}}}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+				TemplateID: "missing-template",
+				Metadata:   map[string]string{models.ExtensionKeySecurityRules: tt.inline},
+				Network:    &models.SandboxNetworkConfig{Rules: map[string][]models.SandboxNetworkRule{"api.example.com": tt.transforms}},
+			}, nil, user))
+			require.NotNil(t, apiErr)
+			require.Equal(t, 400, apiErr.Code)
+			require.Equal(t, fmt.Sprintf("metadata key %q and network.rules are mutually exclusive: use exactly one entry for inline security rules", models.ExtensionKeySecurityRules), apiErr.Message)
+		})
+	}
+
+	t.Run("invalid timeout precedes the source conflict", func(t *testing.T) {
+		_, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+			Timeout: -1, TemplateID: "missing-template",
+			Metadata: map[string]string{models.ExtensionKeySecurityRules: validInlineRulesJSON},
+			Network:  &models.SandboxNetworkConfig{Rules: map[string][]models.SandboxNetworkRule{"api.example.com": {{}}}},
+		}, nil, user))
 		require.NotNil(t, apiErr)
-		assert.Equal(t, 400, apiErr.Code)
-		assert.Contains(t, apiErr.Message, "mutually exclusive")
+		require.Equal(t, 400, apiErr.Code)
+		require.Contains(t, apiErr.Message, "timeout should between")
 	})
 
 	t.Run("unsupported egressProxy shape rejected with 400", func(t *testing.T) {
@@ -281,15 +304,16 @@ func TestParseCreateSandboxRequest_SecurityRules(t *testing.T) {
 
 	t.Run("empty metadata value rejected with 400", func(t *testing.T) {
 		req := NewRequest(t, nil, models.NewSandboxRequest{
-			TemplateID: "t",
+			TemplateID: "missing-template",
+			Timeout:    -1,
 			Metadata: map[string]string{
 				models.ExtensionKeySecurityRules: "",
 			},
 		}, nil, user)
-		_, apiErr := controller.parseCreateSandboxRequest(req)
+		_, apiErr := controller.CreateSandbox(req)
 		require.NotNil(t, apiErr)
 		assert.Equal(t, 400, apiErr.Code)
-		assert.Contains(t, apiErr.Message, "must not be empty")
+		assert.Equal(t, fmt.Sprintf("Bad extension param: metadata key %q must not be empty: provide a security-rules JSON array or omit the key", models.ExtensionKeySecurityRules), apiErr.Message)
 	})
 
 	t.Run("empty metadata value plus network rules fails at parse with 400", func(t *testing.T) {
@@ -323,43 +347,6 @@ func TestParseCreateSandboxRequest_SecurityRules(t *testing.T) {
 		require.NotNil(t, apiErr)
 		assert.Equal(t, 400, apiErr.Code)
 		assert.Contains(t, apiErr.Message, "exactly one security-rules JSON array value")
-	})
-
-	t.Run("open-egress transform without allowOut accepted", func(t *testing.T) {
-		req := NewRequest(t, nil, models.NewSandboxRequest{
-			TemplateID: "t",
-			Network: &models.SandboxNetworkConfig{
-				Rules: map[string][]models.SandboxNetworkRule{
-					"api.example.com": {{Transform: &models.SandboxNetworkTransform{
-						Headers: map[string]string{"X-E2E-Trace": "abc"},
-					}}},
-				},
-			},
-		}, nil, user)
-		parsed, apiErr := controller.parseCreateSandboxRequest(req)
-		require.Nil(t, apiErr)
-		rules := parsed.networkPolicy.HeaderRules
-		require.Len(t, rules, 1)
-		assert.Contains(t, rules, "api.example.com")
-	})
-
-	t.Run("transform domain absent from allowOut accepted", func(t *testing.T) {
-		req := NewRequest(t, nil, models.NewSandboxRequest{
-			TemplateID: "t",
-			Network: &models.SandboxNetworkConfig{
-				AllowOut: []string{"api.other.com"},
-				Rules: map[string][]models.SandboxNetworkRule{
-					"api.example.com": {{Transform: &models.SandboxNetworkTransform{
-						Headers: map[string]string{"X-E2E-Trace": "abc"},
-					}}},
-				},
-			},
-		}, nil, user)
-		parsed, apiErr := controller.parseCreateSandboxRequest(req)
-		require.Nil(t, apiErr)
-		rules := parsed.networkPolicy.HeaderRules
-		require.Len(t, rules, 1)
-		assert.Contains(t, rules, "api.example.com")
 	})
 
 	t.Run("case-insensitive duplicate set names rejected with 400", func(t *testing.T) {

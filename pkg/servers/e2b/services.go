@@ -52,7 +52,7 @@ func (sc *Controller) DescribeSandbox(r *http.Request) (web.ApiResponse[*models.
 
 	if netConfig, netErr := sc.manager.SelectNetworkPolicy(r.Context(), sbx); netErr != nil {
 		log.Error(netErr, "failed to query network config", "id", id)
-	} else if netConfig != nil {
+	} else if netConfig != nil && (len(netConfig.AllowOut) > 0 || len(netConfig.DenyOut) > 0) {
 		sandbox.Network = &models.SandboxNetworkConfig{AllowOut: netConfig.AllowOut, DenyOut: netConfig.DenyOut}
 	}
 

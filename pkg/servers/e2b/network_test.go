@@ -31,6 +31,8 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
+	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
+	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 )
 
@@ -463,6 +465,93 @@ func TestUpdateSandboxNetwork_Success(t *testing.T) {
 			}
 		})
 	}
+}
+
+type commonPolicyBackend struct {
+	infra.Infrastructure
+	sandbox *commonPolicySandbox
+}
+
+func (b commonPolicyBackend) Build() infra.Infrastructure { return b }
+
+func (b commonPolicyBackend) ClaimSandbox(ctx context.Context, opts infra.ClaimSandboxOptions) (infra.Sandbox, infra.ClaimMetrics, error) {
+	sbx, metrics, err := b.Infrastructure.ClaimSandbox(ctx, opts)
+	if err != nil {
+		return nil, metrics, err
+	}
+	b.sandbox.Sandbox = sbx
+	return b.sandbox, metrics, nil
+}
+
+func (b commonPolicyBackend) GetSandbox(context.Context, infra.GetSandboxOptions) (infra.Sandbox, error) {
+	return b.sandbox, nil
+}
+
+type commonPolicySandbox struct {
+	infra.Sandbox
+	policy infra.SandboxNetworkConfig
+}
+
+func (s *commonPolicySandbox) SelectNetworkPolicy(context.Context) (*infra.SandboxNetworkConfig, error) {
+	return &s.policy, nil
+}
+
+func (s *commonPolicySandbox) CreateNetworkPolicy(ctx context.Context, policy infra.SandboxNetworkConfig) error {
+	return s.UpdateNetworkPolicy(ctx, policy)
+}
+
+func (s *commonPolicySandbox) UpdateNetworkPolicy(_ context.Context, policy infra.SandboxNetworkConfig) error {
+	s.policy = policy
+	return nil
+}
+
+func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
+	fixture, _, teardown := Setup(t)
+	defer teardown()
+	const template = "test-common-policy"
+	defer CreateSandboxPool(t, fixture, template, 1)()
+	user := adminTestUser()
+	backend := commonPolicyBackend{Infrastructure: fixture.manager.GetInfra(), sandbox: &commonPolicySandbox{}}
+	manager, err := sandboxmanager.NewSandboxManagerBuilder(fixture.mgrOpts).
+		WithCustomInfra(func() (infra.Builder, error) { return backend, nil }).Build()
+	require.NoError(t, err)
+	ctrl := &Controller{manager: manager, domain: fixture.domain, maxTimeout: fixture.maxTimeout}
+
+	created, apiErr := ctrl.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+		TemplateID: template, AllowInternetAccess: ptr.To(false),
+		Metadata: map[string]string{models.ExtensionKeySkipInitRuntime: agentsv1alpha1.True},
+		Network:  &models.SandboxNetworkConfig{AllowOut: []string{"example.com"}, DenyOut: []string{"10.0.0.0/8"}},
+	}, nil, user))
+	require.Nil(t, apiErr)
+	require.Equal(t, infra.SandboxNetworkConfig{
+		AllowOut: []string{"example.com"}, DenyOut: []string{"10.0.0.0/8"}, AllowInternetAccess: ptr.To(false),
+	}, backend.sandbox.policy)
+	params := map[string]string{"sandboxID": created.Body.SandboxID}
+
+	_, apiErr = ctrl.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{"rules":{"example.com":[{"transform":{"headers":{"X-Test":"value"}}}]}}`), params, user))
+	require.Nil(t, apiErr)
+	require.Equal(t, map[string]map[string]string{"example.com": {"x-test": "value"}}, backend.sandbox.policy.HeaderRules)
+	described, apiErr := ctrl.DescribeSandbox(NewRequest(t, nil, nil, params, user))
+	require.Nil(t, apiErr)
+	require.Nil(t, described.Body.Network)
+
+	_, apiErr = ctrl.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{"allowOut":["example.com"]}`), params, user))
+	require.Nil(t, apiErr)
+	require.Nil(t, backend.sandbox.policy.HeaderRules)
+	described, apiErr = ctrl.DescribeSandbox(NewRequest(t, nil, nil, params, user))
+	require.Nil(t, apiErr)
+	require.Equal(t, &models.SandboxNetworkConfig{AllowOut: []string{"example.com"}}, described.Body.Network)
+
+	_, apiErr = ctrl.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{"rules":{}}`), params, user))
+	require.Nil(t, apiErr)
+	require.Equal(t, map[string]map[string]string{}, backend.sandbox.policy.HeaderRules)
+
+	_, apiErr = ctrl.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+		TemplateID: "missing-template", Metadata: map[string]string{securityProfileMetadataKey: "{}"},
+	}, nil, user))
+	require.NotNil(t, apiErr)
+	require.Equal(t, http.StatusBadRequest, apiErr.Code)
+	require.Contains(t, apiErr.Message, "OpenKruise network extensions are not supported")
 }
 
 func TestE2BNetworkAnnotationLifecycle(t *testing.T) {

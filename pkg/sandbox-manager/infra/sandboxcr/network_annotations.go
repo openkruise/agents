@@ -94,11 +94,23 @@ func encodeInlineRules(rules []agentsv1alpha1.SecurityRule) (string, error) {
 	if len(rules) == 0 {
 		return "", nil
 	}
+	if err := validateInlineSecurityRules("security-rules", rules); err != nil {
+		return "", err
+	}
 	raw, err := json.Marshal(rules)
 	if len(raw) > maxSecurityRulesBytes {
-		return "", managererrors.NewError(managererrors.ErrorBadRequest, "security-rules: serialized rules exceed the maximum of %d bytes", maxSecurityRulesBytes)
+		return "", fmt.Errorf("security-rules: serialized rules exceed the maximum of %d bytes", maxSecurityRulesBytes)
 	}
 	return string(raw), err
+}
+
+// ValidateNetworkPolicy checks the encoded header rule budget before sandbox lookup.
+func (*Infra) ValidateNetworkPolicy(policy infra.SandboxNetworkConfig) error {
+	if len(policy.HeaderRules) == 0 {
+		return nil
+	}
+	_, err := encodeHeaderRules(policy.HeaderRules)
+	return err
 }
 
 // encodeHeaderRules retains the legacy rule names, ordering and serialized size limit.
@@ -116,24 +128,26 @@ func encodeHeaderRules(headers map[string]map[string]string) (string, error) {
 			Actions: agentsv1alpha1.SecurityRuleActions{HeaderManipulation: &agentsv1alpha1.HeaderManipulationAction{Set: set}},
 		})
 	}
-	if err := validateInlineSecurityRules("security-rules", rules); err != nil {
-		return "", managererrors.WrapError(managererrors.ErrorBadRequest, err, "%s", err)
-	}
 	return encodeInlineRules(rules)
 }
 
-// withNetworkPolicy prepares policy data before the claim or clone is written.
-func (i *Infra) withNetworkPolicy(modifier func(claim.Handle) error, policy *infra.SandboxNetworkConfig, native claim.OpenKruiseNetworkOptions) (func(claim.Handle) error, error) {
-	if policy == nil {
-		if native == (claim.OpenKruiseNetworkOptions{}) {
-			return modifier, nil
-		}
-		policy = &infra.SandboxNetworkConfig{}
+// PrepareNetworkPolicy uses the configured mode for a newly delivered sandbox.
+func (i *Infra) PrepareNetworkPolicy(policy infra.SandboxNetworkConfig) (func(claim.Handle), error) {
+	return (openKruiseNetwork{annotations: i.networkPolicyAnnotations}).PrepareNetworkPolicy(policy)
+}
+
+func (native openKruiseNetwork) PrepareNetworkPolicy(policy infra.SandboxNetworkConfig) (func(claim.Handle), error) {
+	if !native.annotations && len(policy.HeaderRules) > 0 && native.profile != "" {
+		return nil, errLegacyNetworkHeadersWithProfile
+	}
+	// The E2B header rule budget also applies in annotation mode.
+	rulesJSON, err := encodeHeaderRules(policy.HeaderRules)
+	if err != nil {
+		return nil, err
 	}
 	var networkJSON string
-	rulesJSON := native.SecurityRules
-	if i.networkPolicyAnnotations {
-		annotation, err := buildNetworkPolicyAnnotation(*policy)
+	if native.annotations {
+		annotation, err := buildNetworkPolicyAnnotation(policy)
 		if err != nil {
 			return nil, err
 		}
@@ -142,39 +156,30 @@ func (i *Infra) withNetworkPolicy(modifier func(claim.Handle) error, policy *inf
 			return nil, fmt.Errorf("encode sandbox network policy: %w", err)
 		}
 		networkJSON = string(raw)
-	} else if policy.HeaderRules != nil {
-		if rulesJSON != "" {
-			return nil, managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrNetworkHeadersWithInlineRules, "%s", infra.ErrNetworkHeadersWithInlineRules)
-		}
-		if len(policy.HeaderRules) > 0 && native.SecurityProfile != "" {
-			return nil, managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrNetworkHeadersWithInlineProfile, "%s", infra.ErrNetworkHeadersWithInlineProfile)
-		}
-		var err error
-		rulesJSON, err = encodeHeaderRules(policy.HeaderRules)
+		rulesJSON = ""
+	}
+	if native.rules != nil {
+		rulesJSON, err = encodeInlineRules(native.rules)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	allowInternet := agentsv1alpha1.True
-	if !i.networkPolicyAnnotations && policy.AllowInternetAccess != nil && !*policy.AllowInternetAccess {
+	if !native.annotations && policy.AllowInternetAccess != nil && !*policy.AllowInternetAccess {
 		allowInternet = agentsv1alpha1.False
 	}
-	return func(sbx claim.Handle) error {
-		if modifier != nil {
-			if err := modifier(sbx); err != nil {
-				return err
-			}
-		}
+	policyAnnotations := map[string]string{
+		agentsv1alpha1.AnnotationE2BNetwork:      networkJSON,
+		agentsv1alpha1.AnnotationSecurityRules:   rulesJSON,
+		agentsv1alpha1.AnnotationSecurityProfile: native.profile,
+	}
+	return func(sbx claim.Handle) {
 		annotations := sbx.GetAnnotations()
 		if annotations == nil {
 			annotations = make(map[string]string)
 		}
-		for key, value := range map[string]string{
-			agentsv1alpha1.AnnotationE2BNetwork:      networkJSON,
-			agentsv1alpha1.AnnotationSecurityRules:   rulesJSON,
-			agentsv1alpha1.AnnotationSecurityProfile: native.SecurityProfile,
-		} {
+		for key, value := range policyAnnotations {
 			if value == "" {
 				delete(annotations, key)
 			} else {
@@ -190,7 +195,6 @@ func (i *Infra) withNetworkPolicy(modifier func(claim.Handle) error, policy *inf
 		labels[agentsv1alpha1.LabelAllowInternetAccess] = allowInternet
 		sbx.SetLabels(labels)
 		claim.MergePodLabels(sbx, map[string]string{agentsv1alpha1.LabelAllowInternetAccess: allowInternet})
-		return nil
 	}, nil
 }
 

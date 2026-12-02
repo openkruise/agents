@@ -39,6 +39,9 @@ import (
 // TrafficPolicy priorities are evaluated in ascending order.
 const e2bPerSandboxTrafficPolicyPriority int32 = 100
 
+var errLegacyNetworkHeadersWithProfile = managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrNetworkHeadersWithInlineProfile,
+	"network.rules and a native security profile cannot be combined in this mode. Enable --e2b-network-annotation and create a new sandbox to use both.")
+
 // sandboxOwnerRef returns an OwnerReference that points to the given Sandbox CR.
 // Setting this on TrafficPolicy CRs ensures they are garbage-collected
 // when the owning Sandbox is deleted (including timeout-driven deletion by the controller).
@@ -213,11 +216,11 @@ func (s *Sandbox) UpdateNetworkPolicy(ctx context.Context, netConfig infra.Sandb
 	}
 	if netConfig.HeaderRules != nil {
 		if len(netConfig.HeaderRules) > 0 && annotations[agentsv1alpha1.AnnotationSecurityProfile] != "" {
-			return managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrNetworkHeadersWithInlineProfile, "%s", infra.ErrNetworkHeadersWithInlineProfile)
+			return errLegacyNetworkHeadersWithProfile
 		}
 		rulesJSON, err := encodeHeaderRules(netConfig.HeaderRules)
 		if err != nil {
-			return err
+			return managererrors.WrapError(managererrors.ErrorBadRequest, err, "%s", err)
 		}
 		// Persist the new header rules before widening destination access.
 		if err := s.updateSecurityRules(ctx, rulesJSON); err != nil {

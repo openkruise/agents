@@ -101,8 +101,7 @@ type SandboxNetworkConfig struct {
 	// MaskRequestHost mirrors the upstream E2B top-level field. It is not
 	// supported and must be absent.
 	MaskRequestHost *string `json:"maskRequestHost,omitempty"`
-	// Rules maps target domains to E2B header transforms. The server writes
-	// them to e2b-network in annotation mode and to security-rules by default.
+	// Rules maps destination domains to outbound request header transforms.
 	Rules map[string][]SandboxNetworkRule `json:"rules,omitempty"`
 }
 

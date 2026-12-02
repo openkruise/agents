@@ -14,28 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package claim
+package network
 
 import (
 	"fmt"
 	"regexp"
 	"strings"
 )
-
-// NetworkPolicy describes outbound access and request header assignments by domain.
-type NetworkPolicy struct {
-	AllowOut            []string
-	DenyOut             []string
-	AllowInternetAccess *bool
-	// On update, nil preserves assignments and an empty map clears them.
-	HeaderRules map[string]map[string]string
-}
-
-// OpenKruiseNetworkOptions carries validated, backend-specific delivery options.
-type OpenKruiseNetworkOptions struct {
-	SecurityRules   string
-	SecurityProfile string
-}
 
 const maxHeaderValueLength = 2048
 

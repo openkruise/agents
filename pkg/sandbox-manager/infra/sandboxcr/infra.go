@@ -152,10 +152,6 @@ func (i *Infra) ClaimSandbox(ctx context.Context, opts infra.ClaimSandboxOptions
 		// than escaping unclassified and being re-wrapped as Internal upstream.
 		return nil, metrics, buildClaimError(err, nil, nil)
 	}
-	opts.Modifier, err = i.withNetworkPolicy(opts.Modifier, opts.NetworkPolicy, opts.OpenKruiseNetwork)
-	if err != nil {
-		return nil, metrics, err
-	}
 	// Overwrite with the Infra-owned runtime TLS bundle so claim
 	// post-processing can resolve the per-sandbox transport; the field is
 	// Infra-owned, see ClaimSandboxOptions.RuntimeTLSBundle.
@@ -262,10 +258,6 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	opts, err := ValidateAndInitCloneOptions(opts)
 	if err != nil {
 		log.Error(err, "invalid clone options")
-		return nil, metrics, err
-	}
-	opts.Modifier, err = i.withNetworkPolicy(opts.Modifier, opts.NetworkPolicy, opts.OpenKruiseNetwork)
-	if err != nil {
 		return nil, metrics, err
 	}
 	log.V(logs.DebugLogLevel).Info("clone sandbox options", "options", opts)

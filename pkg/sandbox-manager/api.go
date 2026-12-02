@@ -43,17 +43,18 @@ import (
 	"github.com/openkruise/agents/pkg/utils/pagination"
 )
 
-// ClaimSandboxOptions wraps infra-level claim options with an optional quota spec.
-// The manager builds the admission internally from Quota and the infra User field.
+// ClaimSandboxOptions includes the quota and network policy for the delivered sandbox.
 type ClaimSandboxOptions struct {
-	Infra infra.ClaimSandboxOptions
-	Quota *quotaspec.QuotaSpec
+	Infra   infra.ClaimSandboxOptions
+	Quota   *quotaspec.QuotaSpec
+	Network *NetworkDelivery
 }
 
-// CloneSandboxOptions wraps infra-level clone options with an optional quota spec.
+// CloneSandboxOptions includes the quota and network policy for the delivered clone.
 type CloneSandboxOptions struct {
-	Infra infra.CloneSandboxOptions
-	Quota *quotaspec.QuotaSpec
+	Infra   infra.CloneSandboxOptions
+	Quota   *quotaspec.QuotaSpec
+	Network *NetworkDelivery
 }
 
 // DeleteSandboxOptions carries the sandbox, user identity, and optional quota spec
@@ -136,7 +137,7 @@ func (m *SandboxManager) ClaimSandbox(ctx context.Context, opts ClaimSandboxOpti
 	log := klog.FromContext(ctx)
 	infraOpts := opts.Infra
 	infraOpts.Admission = m.quotaAdmission(infraOpts.User, opts.Quota)
-	infraOpts.Modifier = withSandboxIDAssignment(infraOpts.Modifier, m.enableShortID, m.shortIDPrefix, m.generateSandboxID)
+	infraOpts.Modifier = m.deliveryModifier(infraOpts.Modifier, opts.Network)
 	infraOpts.TrafficAccessTokenValidity = m.trafficTokenOptions.RequestedValidity
 	// sandbox-manager handles every instance it claims, so it owns their metrics.
 	infraOpts.ControlPlaneSource = v1alpha1.SandboxSourceE2B
@@ -167,7 +168,7 @@ func (m *SandboxManager) ClaimSandbox(ctx context.Context, opts ClaimSandboxOpti
 		return nil, preserveTypedError(err, "failed to claim sandbox")
 	}
 
-	if err := m.installNetworkPolicy(ctx, DeleteSandboxOptions{Sandbox: sandbox, User: infraOpts.User, Quota: opts.Quota}, infraOpts.NetworkPolicy); err != nil {
+	if err := m.installNetworkPolicy(ctx, DeleteSandboxOptions{Sandbox: sandbox, User: infraOpts.User, Quota: opts.Quota}, opts.Network); err != nil {
 		incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
 		return sandbox, err
 	}
@@ -197,7 +198,7 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 	log := klog.FromContext(ctx)
 	infraOpts := opts.Infra
 	infraOpts.Admission = m.quotaAdmission(infraOpts.User, opts.Quota)
-	infraOpts.Modifier = withSandboxIDAssignment(infraOpts.Modifier, m.enableShortID, m.shortIDPrefix, m.generateSandboxID)
+	infraOpts.Modifier = m.deliveryModifier(infraOpts.Modifier, opts.Network)
 	infraOpts.TrafficAccessTokenValidity = m.trafficTokenOptions.RequestedValidity
 	// sandbox-manager handles every instance it clones, so it owns their metrics.
 	infraOpts.ControlPlaneSource = v1alpha1.SandboxSourceE2B
@@ -210,7 +211,7 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 		return nil, preserveTypedError(err, "failed to clone sandbox")
 	}
 
-	if err := m.installNetworkPolicy(ctx, DeleteSandboxOptions{Sandbox: sandbox, User: infraOpts.User, Quota: opts.Quota}, infraOpts.NetworkPolicy); err != nil {
+	if err := m.installNetworkPolicy(ctx, DeleteSandboxOptions{Sandbox: sandbox, User: infraOpts.User, Quota: opts.Quota}, opts.Network); err != nil {
 		sandboxCloneTotal.WithLabelValues(infraOpts.Namespace, metricResultFailure).Inc()
 		return sandbox, err
 	}
@@ -229,22 +230,74 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 	return sandbox, nil
 }
 
-// PrepareNetworkPolicy lets the selected backend check its encoding limits and resolve native options.
-func (m *SandboxManager) PrepareNetworkPolicy(policy infra.SandboxNetworkConfig, profile, rules *string) (claim.OpenKruiseNetworkOptions, error) {
-	if backend, ok := m.infra.(infra.NetworkPolicyPreparer); ok {
-		return backend.PrepareNetworkPolicy(policy, profile, rules)
-	}
-	if profile != nil || rules != nil {
-		return claim.OpenKruiseNetworkOptions{}, managererrors.NewError(managererrors.ErrorBadRequest, "OpenKruise network extensions are not supported by this backend")
-	}
-	return claim.OpenKruiseNetworkOptions{}, nil
+type networkPolicyValidator interface {
+	ValidateNetworkPolicy(policy infra.SandboxNetworkConfig) error
 }
 
-func (m *SandboxManager) installNetworkPolicy(ctx context.Context, opts DeleteSandboxOptions, policy *infra.SandboxNetworkConfig) error {
-	if policy == nil {
+type openKruiseNetworkParser interface {
+	ParseOpenKruiseNetwork(profile, rules *string, hasHeaderRules bool) (infra.NetworkPolicyPreparer, error)
+}
+
+// ValidateNetworkPolicy checks any additional limits imposed by the selected backend.
+func (m *SandboxManager) ValidateNetworkPolicy(policy infra.SandboxNetworkConfig) error {
+	if backend, ok := m.infra.(networkPolicyValidator); ok {
+		return backend.ValidateNetworkPolicy(policy)
+	}
+	return nil
+}
+
+// ParseOpenKruiseNetwork resolves an explicitly requested native extension.
+func (m *SandboxManager) ParseOpenKruiseNetwork(profile, rules *string, hasHeaderRules bool) (infra.NetworkPolicyPreparer, error) {
+	if backend, ok := m.infra.(openKruiseNetworkParser); ok {
+		return backend.ParseOpenKruiseNetwork(profile, rules, hasHeaderRules)
+	}
+	return nil, managererrors.NewError(managererrors.ErrorBadRequest, "OpenKruise network extensions are not supported by this backend")
+}
+
+// NetworkDelivery holds the requested policy and any mutation needed before persistence.
+type NetworkDelivery struct {
+	policy infra.SandboxNetworkConfig
+	apply  func(claim.Handle)
+}
+
+// PrepareNetworkDelivery validates the policy before the caller looks up a template or checkpoint.
+func (m *SandboxManager) PrepareNetworkDelivery(policy infra.SandboxNetworkConfig, native infra.NetworkPolicyPreparer) (*NetworkDelivery, error) {
+	delivery := &NetworkDelivery{policy: policy}
+	preparer := native
+	if preparer == nil {
+		preparer, _ = m.infra.(infra.NetworkPolicyPreparer)
+	}
+	if preparer != nil {
+		apply, err := preparer.PrepareNetworkPolicy(policy)
+		if err != nil {
+			return nil, err
+		}
+		delivery.apply = apply
+	} else if err := m.ValidateNetworkPolicy(policy); err != nil {
+		return nil, err
+	}
+	return delivery, nil
+}
+
+func (m *SandboxManager) deliveryModifier(modifier func(claim.Handle) error, network *NetworkDelivery) func(claim.Handle) error {
+	assignID := withSandboxIDAssignment(modifier, m.enableShortID, m.shortIDPrefix, m.generateSandboxID)
+	if network == nil || network.apply == nil {
+		return assignID
+	}
+	return func(sbx claim.Handle) error {
+		if err := assignID(sbx); err != nil {
+			return err
+		}
+		network.apply(sbx)
 		return nil
 	}
-	if err := opts.Sandbox.CreateNetworkPolicy(ctx, *policy); err != nil {
+}
+
+func (m *SandboxManager) installNetworkPolicy(ctx context.Context, opts DeleteSandboxOptions, delivery *NetworkDelivery) error {
+	if delivery == nil {
+		return nil
+	}
+	if err := opts.Sandbox.CreateNetworkPolicy(ctx, delivery.policy); err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		cleanupErr := m.DeleteSandbox(cleanupCtx, opts)

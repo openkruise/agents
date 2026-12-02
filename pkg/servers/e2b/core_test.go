@@ -111,6 +111,23 @@ func TestConfigurationSourceIsRequired(t *testing.T) {
 	require.Nil(t, sc.configDone)
 }
 
+func TestControllerInitUsesConfiguredManagerBuilder(t *testing.T) {
+	built := false
+	builder := sandboxmanager.NewSandboxManagerBuilder(config.SandboxManagerOptions{}).
+		WithCustomInfra(func() (infra.Builder, error) {
+			built = true
+			return nil, errors.New("selected backend unavailable")
+		})
+	sc := NewController(ControllerOptions{
+		ManagerBuilder: builder,
+		ConfigSource: func(ctx context.Context, d *configreload.Dispatcher) error {
+			return configreload.RunStatic(ctx, d, nil)
+		},
+	})
+	require.False(t, built)
+	require.ErrorContains(t, sc.Init(t.Context()), "selected backend unavailable")
+}
+
 func TestConfigurationStartsBeforeInitWait(t *testing.T) {
 	for _, tt := range []struct {
 		cancelBeforeConfig bool
@@ -245,9 +262,7 @@ func TestConfigurationSourceExitsBeforeInitialization(t *testing.T) {
 	}
 }
 
-// TestNewController pins the ControllerOptions -> Controller mapping so a field
-// cannot be silently dropped by the constructor, and so the manager options
-// reach the sandbox-manager builder verbatim.
+// TestNewController pins the ControllerOptions -> Controller mapping.
 func TestNewController(t *testing.T) {
 	keyCfg := &keys.Config{Mode: keys.StorageModeSecret, Namespace: "sandbox-system"}
 	bundle := &utilruntime.TLSBundle{CABundle: []byte("pem")}
@@ -271,13 +286,13 @@ func TestNewController(t *testing.T) {
 		{
 			name: "fully populated options",
 			opts: ControllerOptions{
-				Domain:                  "example.com",
-				Port:                    8080,
-				MaxTimeout:              3600,
-				KeyConfig:               keyCfg,
-				Manager:                 mgrOpts,
-				UseAgentioNetworkPolicy: true,
-				RuntimeTLSBundle:        bundle,
+				Domain:           "example.com",
+				Port:             8080,
+				MaxTimeout:       3600,
+				KeyConfig:        keyCfg,
+				Manager:          mgrOpts,
+				ManagerBuilder:   sandboxmanager.NewSandboxManagerBuilder(mgrOpts),
+				RuntimeTLSBundle: bundle,
 			},
 		},
 		{
@@ -308,10 +323,8 @@ func TestNewController(t *testing.T) {
 			assert.Equal(t, tt.opts.Domain, sc.domain)
 			assert.Equal(t, tt.opts.MaxTimeout, sc.maxTimeout)
 			assert.Equal(t, tt.opts.KeyConfig, sc.keyCfg)
-			assert.Equal(t, tt.opts.UseAgentioNetworkPolicy, sc.useAgentioNetworkPolicy)
+			assert.Same(t, tt.opts.ManagerBuilder, sc.managerBuilder)
 			assert.Equal(t, tt.opts.RuntimeTLSBundle, sc.runtimeTLSBundle)
-			// The manager options are handed to the sandbox-manager builder
-			// unchanged, so they must survive the constructor verbatim.
 			assert.Equal(t, tt.opts.Manager, sc.mgrOpts)
 
 			// Port is not retained as a field; it only shapes the server address.

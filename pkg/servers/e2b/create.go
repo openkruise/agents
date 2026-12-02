@@ -19,6 +19,7 @@ package e2b
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -52,8 +53,7 @@ const noServerTimeout = 100 * 365 * 24 * time.Hour
 
 type createSandboxRequest struct {
 	models.NewSandboxRequest
-	networkPolicy     infra.SandboxNetworkConfig
-	openKruiseNetwork claim.OpenKruiseNetworkOptions
+	network *sandboxmanager.NetworkDelivery
 }
 
 // mapInfraErrorToApiError converts an infra-layer error to an ApiError with the
@@ -164,8 +164,6 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request create
 		User:              user.ID.String(),
 		ClaimTimeout:      resolveServerTimeout(request.Extensions.TimeoutSeconds),
 		MemoryPersistence: request.AutoPauseMemory,
-		NetworkPolicy:     &request.networkPolicy,
-		OpenKruiseNetwork: request.openKruiseNetwork,
 		AccessToken:       config.NewDefaultAccessToken(),
 		Modifier: func(sbx claim.Handle) error {
 			sc.basicSandboxCreateModifier(ctx, sbx, request.NewSandboxRequest)
@@ -220,8 +218,9 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request create
 	}
 
 	opts := sandboxmanager.ClaimSandboxOptions{
-		Infra: infraOpts,
-		Quota: user.QuotaSpec.DeepCopy(),
+		Infra:   infraOpts,
+		Quota:   user.QuotaSpec.DeepCopy(),
+		Network: request.network,
 	}
 
 	sbx, err := sc.manager.ClaimSandbox(ctx, opts)
@@ -259,8 +258,6 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request create
 		CheckPointID:      request.TemplateID,
 		CloneTimeout:      resolveServerTimeout(request.Extensions.TimeoutSeconds),
 		MemoryPersistence: request.AutoPauseMemory,
-		NetworkPolicy:     &request.networkPolicy,
-		OpenKruiseNetwork: request.openKruiseNetwork,
 		Modifier: func(sbx claim.Handle) error {
 			sc.basicSandboxCreateModifier(ctx, sbx, request.NewSandboxRequest)
 			sc.injectStorageAuthAnnotation(sbx, storageAuthKey, storageAuthValue)
@@ -310,8 +307,9 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request create
 	}
 
 	opts := sandboxmanager.CloneSandboxOptions{
-		Infra: infraOpts,
-		Quota: user.QuotaSpec.DeepCopy(),
+		Infra:   infraOpts,
+		Quota:   user.QuotaSpec.DeepCopy(),
+		Network: request.network,
 	}
 
 	sbx, err := sc.manager.CloneSandbox(ctx, opts)
@@ -362,6 +360,20 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (createSandboxR
 
 	profile := takeMetadataValue(request.Metadata, securityProfileMetadataKey)
 	rules := takeMetadataValue(request.Metadata, models.ExtensionKeySecurityRules)
+	var native infra.NetworkPolicyPreparer
+	var nativeErr error
+	if profile != nil || rules != nil {
+		hasHeaderRules := request.Network != nil && len(request.Network.Rules) > 0
+		native, nativeErr = sc.manager.ParseOpenKruiseNetwork(profile, rules, hasHeaderRules)
+		// Malformed metadata is an extension error. Report a source conflict
+		// after timeout and destination checks, before translating headers.
+		if nativeErr != nil && !errors.Is(nativeErr, infra.ErrNetworkHeadersWithInlineRules) {
+			if rules != nil && profile == nil && managererrors.GetErrCode(nativeErr) == managererrors.ErrorUnknown {
+				return request, badRequest("Bad extension param: %s", nativeErr)
+			}
+			return request, badRequest("%s", nativeErr)
+		}
+	}
 
 	for k := range request.Metadata {
 		if errLists := validation.IsQualifiedName(k); len(errLists) > 0 {
@@ -390,6 +402,7 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (createSandboxR
 		}
 	}
 
+	policy := infra.SandboxNetworkConfig{AllowInternetAccess: request.AllowInternetAccess}
 	if network := request.Network; network != nil {
 		if err := rejectUnsupportedNetworkFeatures(network.EgressProxy, network.MaskRequestHost); err != nil {
 			return request, badRequest("%s", err)
@@ -397,10 +410,13 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (createSandboxR
 		if err := validateNetworkDestinations(network.AllowOut, network.DenyOut); err != nil {
 			return request, badRequest("%s", err)
 		}
-		request.networkPolicy.AllowOut = network.AllowOut
-		request.networkPolicy.DenyOut = network.DenyOut
+		policy.AllowOut = network.AllowOut
+		policy.DenyOut = network.DenyOut
 	}
 
+	if nativeErr != nil {
+		return request, networkPolicyBadRequest(nativeErr)
+	}
 	headerRules, err := resolveSecurityRules(&request.NewSandboxRequest)
 	if err != nil {
 		return request, &web.ApiError{
@@ -408,14 +424,13 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (createSandboxR
 			Message: err.Error(),
 		}
 	}
-	request.networkPolicy.AllowInternetAccess = request.AllowInternetAccess
-	request.networkPolicy.HeaderRules = headerRules
-	if len(headerRules) > 0 || profile != nil || rules != nil {
-		native, err := sc.manager.PrepareNetworkPolicy(request.networkPolicy, profile, rules)
-		if err != nil {
-			return request, badRequest("%s", err)
+	policy.HeaderRules = headerRules
+	request.network, err = sc.manager.PrepareNetworkDelivery(policy, native)
+	if err != nil {
+		if apiErr := networkPolicyBadRequest(err); apiErr != nil {
+			return request, apiErr
 		}
-		request.openKruiseNetwork = native
+		return request, badRequest("%s", err)
 	}
 	return request, nil
 }
