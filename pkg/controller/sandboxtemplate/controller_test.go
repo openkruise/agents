@@ -114,18 +114,23 @@ func TestVersionPhases(t *testing.T) {
 		{name: "static definition Ready", phase: api.SandboxTemplatePhaseReady, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers[0].Image = "test/image"
 		}},
-		{name: "commands never fake Ready", phase: api.SandboxTemplatePhaseFailed, condition: buildReasonTimeout, timeout: 200 * time.Millisecond, mutate: func(v *api.SandboxTemplate) {
+		{name: "commands never fake Ready", phase: api.SandboxTemplatePhaseFailed, condition: buildReasonTimeout, timeout: 200 * time.Millisecond, age: time.Second, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers[0].Image = "test/image"
 			v.Spec.BuildOptions = &api.SandboxTemplateBuildOptions{Steps: []api.TemplateBuildStep{{Command: &api.TemplateBuildCommand{Command: "echo build"}}}}
 			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
 		}},
-		{name: "capture without steps enters execution", phase: api.SandboxTemplatePhaseFailed, condition: buildReasonTimeout, timeout: 200 * time.Millisecond, mutate: func(v *api.SandboxTemplate) {
+		{name: "capture without steps enters execution", phase: api.SandboxTemplatePhaseFailed, condition: buildReasonTimeout, timeout: 200 * time.Millisecond, age: time.Second, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers[0].Image = "test/image"
 			v.Spec.BuildOptions = &api.SandboxTemplateBuildOptions{}
 			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
 		}},
-		{name: "capture without buildOptions enters execution", phase: api.SandboxTemplatePhaseFailed, condition: buildReasonTimeout, timeout: 200 * time.Millisecond, mutate: func(v *api.SandboxTemplate) {
+		{name: "capture without buildOptions enters execution", phase: api.SandboxTemplatePhaseFailed, condition: buildReasonTimeout, timeout: 200 * time.Millisecond, age: time.Second, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers[0].Image = "test/image"
+			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
+		}},
+		{name: "gate requeues a fresh build without a sandbox", phase: "", condition: "", timeout: time.Minute, mutate: func(v *api.SandboxTemplate) {
+			v.Spec.Template.Spec.Containers[0].Image = "test/image"
+			v.Spec.BuildOptions = &api.SandboxTemplateBuildOptions{Steps: []api.TemplateBuildStep{{Command: &api.TemplateBuildCommand{Command: "echo build"}}}}
 			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
 		}},
 		{name: "unmanaged template untouched", mutate: func(v *api.SandboxTemplate) { v.Labels = nil }},

@@ -211,7 +211,9 @@ returns as soon as the Draft Version is stored; the Build Sandbox is
 materialized by the build controller, and the upload probe is the first
 place that waits for it. A failed materialization retries with backoff and
 surfaces as a Warning event on the Version, so `kubectl describe` shows the
-cause while the client's own symptom is an upload-probe timeout.
+cause while the client's own symptom is an upload-probe timeout. Binding
+the submitted image surfaces as a Normal event, so the in-place transition
+window is visible on the Version too.
 
 ```mermaid
 sequenceDiagram
@@ -776,24 +778,40 @@ when a replica dies, and what is allowed to be retried.
    side effect. The first-write guard also refuses a replayed start from
    a stale cache view or after a restart. Execution authorization is
    never reset for command replay.
-3. **Interruption.** A process restart or a leadership change cancels the
+3. **Reentrant pre-execution waits.** Before the first `Running` write,
+   sandbox binding, business-image binding, and image convergence are
+   reentrant: each reconcile re-derives them from the durable execution
+   identity annotation and the live Sandbox and Pod, and returns without
+   holding the worker when they are unmet. Owned Sandbox events requeue
+   the reconcile on the fast path, and a single scheduled wake at the
+   Version-lifetime deadline (`--template-build-timeout` from
+   `metadata.creationTimestamp`) fires the gate timeout if no event ever
+   arrives — a sandbox that does not converge in time fails with reason
+   `Timeout`. The transition evidence is durable: a terminated container
+   is the old one being replaced only while a pending in-place update
+   still records its image; any other terminated container is the
+   workload dying. The execution budget still starts at the first
+   `Running` write, so only real execution consumes it.
+4. **Interruption.** A process restart or a leadership change cancels the
    reconcile context without writing a terminal result. The next
    reconcile refuses the replayed start and marks the build Failed with
    reason `Interrupted`; RUN commands are never replayed. A known
    Provisioned result proceeds to capture against its recorded identities.
-4. **Scheduling.** Sandbox and Checkpoint status changes requeue the
+5. **Scheduling.** Sandbox and Checkpoint status changes requeue the
    reconcile; the build budget deadline is the only scheduled wake. A
    reconcile holds its worker for the build it runs.
-5. **Cancellation.** Target Version deletion, expiry, or replacement,
+6. **Cancellation.** Target Version deletion, expiry, or replacement,
    and process shutdown cancel the in-flight execution. The next step
    boundary re-reads the Version and refuses a deleting or replaced one,
    so deletion gates stop subsequent remote commands. Normal Sandbox/Pod
    deletion terminates in-flight guest execution. Deleting or expiring
    one Version never cancels sibling executions or cleans their
    resources.
-6. **The budget.** The total execution-and-capture budget uses
-   `--template-build-timeout`, default 30 minutes. It covers image
-   readiness, runtime initialization, commands, and capture. Renewal,
+7. **The budget.** The total execution-and-capture budget uses
+   `--template-build-timeout`, default 30 minutes. It covers
+   runtime initialization, commands, and capture; the reentrant
+   pre-execution waits are bounded by the Version lifetime instead.
+   Renewal,
    restart, or requeue never refreshes it. Its start is separate from the
    Draft creation-based expiry deadline.
 7. **Retries.** Only idempotent identity, resource, and status operations

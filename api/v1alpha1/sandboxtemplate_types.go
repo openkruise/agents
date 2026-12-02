@@ -212,7 +212,8 @@ const (
 	// started.
 	SandboxTemplatePhasePending SandboxTemplateBuildPhase = "Pending"
 	// SandboxTemplatePhaseInitializing means the Build Sandbox is
-	// materialized and the Draft is waiting for upload and submission.
+	// materialized; the build is waiting for upload and submission or for
+	// the submitted image to converge.
 	SandboxTemplatePhaseInitializing SandboxTemplateBuildPhase = "Initializing"
 	// SandboxTemplatePhaseBuilding means build execution is in progress.
 	SandboxTemplatePhaseBuilding SandboxTemplateBuildPhase = "Building"

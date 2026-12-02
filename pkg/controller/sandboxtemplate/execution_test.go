@@ -38,6 +38,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -822,7 +823,11 @@ func TestBuildImageConvergence(t *testing.T) {
 				oldImageID = "sha256:" + strings.Repeat("b", 64)
 			case "terminated container", "terminated original container":
 				status.State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}
-				if mode == "terminated original container" {
+				if mode == "terminated container" {
+					// The replacement already ran the new image before dying.
+					status.ContainerID = "containerd://replacement"
+					status.ImageID = "sha256:" + strings.Repeat("c", 64)
+				} else {
 					status.ContainerID = "containerd://original"
 				}
 			}
@@ -838,7 +843,7 @@ func TestBuildImageConvergence(t *testing.T) {
 			require.NoError(t, r.Update(t.Context(), pod))
 			pod.Status = *desiredStatus
 			require.NoError(t, r.Status().Update(t.Context(), pod))
-			session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID, initialContainerID: "containerd://original", imageChanged: true}
+			session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID}
 			_, ready, err := r.executionSnapshot(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
 			switch mode {
 			case "terminated container", "corrupt update state":
@@ -853,6 +858,63 @@ func TestBuildImageConvergence(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecutionGate(t *testing.T) {
+	t.Run("converged sandbox is ready and records the container identity", func(t *testing.T) {
+		r, version, _, pod := executionFixture(t)
+		ready, err := r.executionReady(t.Context(), version)
+		require.NoError(t, err)
+		require.True(t, ready)
+		current := &api.SandboxTemplate{}
+		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
+		identity, err := parseExecutionIdentity(current.Annotations[executionIdentityAnnotation])
+		require.NoError(t, err)
+		require.Equal(t, pod.Status.ContainerStatuses[0].ContainerID, identity.ContainerID)
+	})
+	t.Run("placeholder sandbox gets the image bound and waits", func(t *testing.T) {
+		r, version, box, _ := executionFixture(t)
+		recorder := record.NewFakeRecorder(4)
+		r.Recorder = recorder
+		mutateStoredBox(t, r, box, func(b *api.Sandbox) {
+			b.Spec.Template.Spec.Containers[0].Image = "test/pause:1"
+		})
+		ready, err := r.executionReady(t.Context(), version)
+		require.NoError(t, err)
+		require.False(t, ready)
+		current := &api.Sandbox{}
+		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(box), current))
+		require.Equal(t, version.Spec.Template.Spec.Containers[0].Image, current.Spec.Template.Spec.Containers[0].Image)
+		select {
+		case event := <-recorder.Events:
+			require.Contains(t, event, "Normal")
+			require.Contains(t, event, eventBuildImageUpgrading)
+			require.Contains(t, event, "Applying the submitted image")
+		default:
+			t.Fatal("expected an image-upgrading event on the Version")
+		}
+	})
+	t.Run("terminated old container mid transition waits", func(t *testing.T) {
+		r, version, _, pod := executionFixture(t)
+		state, err := json.Marshal(inplaceupdate.InPlaceUpdateState{UpdateImages: true, LastContainerStatuses: map[string]inplaceupdate.InPlaceUpdateContainerStatus{"business": {ImageID: pod.Status.ContainerStatuses[0].ImageID}}})
+		require.NoError(t, err)
+		pod.Annotations = map[string]string{inplaceupdate.PodAnnotationInPlaceUpdateStateKey: string(state)}
+		desired := pod.Status.DeepCopy()
+		pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}
+		require.NoError(t, r.Update(t.Context(), pod))
+		pod.Status = *desired
+		require.NoError(t, r.Status().Update(t.Context(), pod))
+		ready, err := r.executionReady(t.Context(), version)
+		require.NoError(t, err)
+		require.False(t, ready)
+	})
+	t.Run("missing sandbox with recorded identity interrupts", func(t *testing.T) {
+		r, version, box, _ := executionFixture(t)
+		require.NoError(t, r.Delete(t.Context(), box))
+		ready, err := r.executionReady(t.Context(), version)
+		require.ErrorIs(t, err, errExecutionInterrupted)
+		require.False(t, ready)
+	})
 }
 
 func TestExecutionStatusRunningGuards(t *testing.T) {
