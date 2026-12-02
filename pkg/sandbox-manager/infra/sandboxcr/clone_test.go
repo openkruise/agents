@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -50,6 +52,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	"github.com/openkruise/agents/pkg/utils/runtime"
@@ -812,7 +815,7 @@ func TestFindCheckpointAndTemplateById_NamespaceScoped(t *testing.T) {
 		Namespace:          "team-b",
 		CheckPointID:       "shared-checkpoint-id",
 		SkipWaitCheckpoint: true,
-	}, cache, infra.CloneMetrics{})
+	}, cache, CloneAttemptMetrics{})
 	require.NoError(t, err)
 	assert.Equal(t, "team-b", cp.Namespace)
 	assert.Equal(t, "cp-b", cp.Name)
@@ -1170,7 +1173,6 @@ func TestInfraCloneSandbox_ModifierErrorStopsBeforeCreate(t *testing.T) {
 	assert.Equal(t, 1, modifierCalls)
 	assert.Zero(t, admissionCalls)
 	assert.Zero(t, createCalls)
-	assert.Zero(t, metrics.Retries)
 	assert.Empty(t, metrics.CreationResults, "a rejected Modifier produces no new instance")
 }
 
@@ -1361,6 +1363,123 @@ func TestCloneSandbox_AmbiguousCreateFailureRetainsAdmissionAndStopsRetry(t *tes
 	assert.Equal(t, 1, quota.liveCount())
 	assert.ElementsMatch(t, []string{acquires[0]}, quota.heldLockStrings())
 	assert.Equal(t, 1, createCalls, "ambiguous create failure must not retry with a second CR create")
+}
+
+func TestCloneSandbox_RetryAfterCreateUsesPublicIdentity(t *testing.T) {
+	setFastCreateRetryForTest(t)
+
+	const checkpointID = "clone-retry-identity"
+	const exactName = "exact-clone"
+	const downstreamDetail = "private-runtime-diagnostic"
+	tests := []struct {
+		name       string
+		exact      bool
+		shortID    bool
+		reserveFor time.Duration
+		wantRetry  bool
+		runtimeErr bool
+	}{
+		{name: "legacy exact name keeps the failed instance", exact: true, reserveFor: consts.ReserveFailedSandboxForever},
+		{name: "legacy exact name still stops after deleting the failed instance", exact: true},
+		{name: "short ID retries the exact name with a new ID", exact: true, shortID: true, wantRetry: true},
+		{name: "legacy generated name retries with a new name", wantRetry: true},
+		{name: "legacy exact name reports runtime failure with downstream detail", exact: true, reserveFor: consts.ReserveFailedSandboxForever, runtimeErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testInfra, fc := NewTestInfra(t)
+			createCloneTestCheckpoint(t, fc, testInfra.Cache, checkpointID)
+			var runtimeURL string
+			if tt.runtimeErr {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodPost || r.URL.Path != "/init" {
+						http.NotFound(w, r)
+						return
+					}
+					http.Error(w, downstreamDetail, http.StatusUnprocessableEntity)
+				}))
+				t.Cleanup(server.Close)
+				runtimeURL = server.URL
+				checkpoint := &v1alpha1.Checkpoint{}
+				require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: checkpointID}, checkpoint))
+				checkpoint.Annotations = map[string]string{v1alpha1.AnnotationInitRuntimeRequest: `{"accessToken":"checkpoint-token"}`}
+				require.NoError(t, fc.Update(t.Context(), checkpoint))
+				require.Eventually(t, func() bool {
+					observed, err := testInfra.Cache.GetCheckpoint(t.Context(), infracache.GetCheckpointOptions{CheckpointID: checkpointID})
+					return err == nil && observed.Annotations[v1alpha1.AnnotationInitRuntimeRequest] != ""
+				}, time.Second, 10*time.Millisecond)
+			}
+			opts := infra.CloneSandboxOptions{
+				User:                    "test-user",
+				CheckPointID:            checkpointID,
+				WaitReadyTimeout:        100 * time.Millisecond,
+				CloneTimeout:            3 * time.Second,
+				ReserveFailedSandboxFor: ptr.To(tt.reserveFor),
+			}
+			if tt.exact {
+				opts.Name = exactName
+			} else {
+				opts.GenerateName = "generated-clone-"
+			}
+			if tt.shortID {
+				nextID := 0
+				opts.Modifier = func(sbx claim.Handle) error {
+					nextID++
+					labels := sbx.GetLabels()
+					labels[v1alpha1.LabelSandboxID] = fmt.Sprintf("short-%d", nextID)
+					sbx.SetLabels(labels)
+					return nil
+				}
+			}
+
+			origCreate := DefaultCreateSandbox
+			t.Cleanup(func() { DefaultCreateSandbox = origCreate })
+			var attempts []string
+			DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, c client.Client) (*v1alpha1.Sandbox, error) {
+				if sbx.Name == "" {
+					// The fake client does not generate a different suffix per attempt.
+					sbx.Name = fmt.Sprintf("%s%d", sbx.GenerateName, len(attempts)+1)
+				}
+				sbx.UID = types.UID(uuid.NewString())
+				if tt.runtimeErr {
+					sbx.Annotations[v1alpha1.AnnotationRuntimeURL] = runtimeURL
+				}
+				attempts = append(attempts, sandboxid.Resolve(sbx))
+				created, err := origCreate(ctx, sbx, c)
+				if err == nil && (len(attempts) > 1 || tt.runtimeErr) {
+					markSandboxReadyForTest(t, ctx, c, created, "1.2.3.4")
+				}
+				return created, err
+			}
+
+			cloned, _, err := testInfra.CloneSandbox(t.Context(), opts)
+			if tt.wantRetry {
+				require.NoError(t, err)
+				require.Len(t, attempts, 2)
+				assert.NotEqual(t, attempts[0], attempts[1])
+				assert.Equal(t, attempts[1], cloned.GetSandboxID())
+				return
+			}
+
+			if tt.runtimeErr {
+				require.ErrorContains(t, err, "failed to init runtime")
+				assert.Contains(t, err.Error(), downstreamDetail, "terminal error keeps the original failure detail")
+			} else {
+				require.ErrorContains(t, err, "failed to wait for sandbox ready")
+			}
+			assert.Equal(t, managererrors.ErrorInternal, managererrors.GetErrCode(err))
+			assert.Nil(t, cloned)
+			assert.Equal(t, []string{"default--" + exactName}, attempts)
+			persisted := &v1alpha1.Sandbox{}
+			getErr := fc.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: exactName}, persisted)
+			if tt.reserveFor == consts.ReserveFailedSandboxForever {
+				require.NoError(t, getErr)
+				assert.Equal(t, v1alpha1.True, persisted.Labels[v1alpha1.LabelSandboxReservedFailed])
+			} else {
+				assert.True(t, apierrors.IsNotFound(getErr), "failed clone should be deleted: %v", getErr)
+			}
+		})
+	}
 }
 
 func TestCloneSandbox_CleansFailedCreatedSandbox(t *testing.T) {
@@ -1568,7 +1687,7 @@ func TestCloneSandbox(t *testing.T) {
 		sbxOverride           sbxOverride
 		checkpointAnnotations map[string]string
 		preProcess            func(t *testing.T, cache infracache.Provider, c client.Client)
-		postCheck             func(t *testing.T, sbx infra.Sandbox, metrics infra.CloneMetrics)
+		postCheck             func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics)
 		expectError           string
 		expectTerminal        bool
 		expectInterrupted     bool
@@ -1589,7 +1708,7 @@ func TestCloneSandbox(t *testing.T) {
 				RunCommandImmediately: true,
 			},
 			sbxOverride: sbxOverride{Name: "test-sandbox-clone-1"},
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics infra.CloneMetrics) {
+			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
 				assert.NotNil(t, sbx)
 				assert.Equal(t, user, sbx.GetAnnotations()[v1alpha1.AnnotationOwner])
 				assert.Equal(t, checkpointID, sbx.GetLabels()[v1alpha1.LabelSandboxTemplate])
@@ -1624,7 +1743,7 @@ func TestCloneSandbox(t *testing.T) {
 				RunCommandImmediately: true,
 			},
 			sbxOverride: sbxOverride{Name: "test-sandbox-clone-2"},
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics infra.CloneMetrics) {
+			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
 				assert.Equal(t, "custom-value", sbx.GetAnnotations()["custom-annotation"])
 				assert.Equal(t, user, sbx.GetAnnotations()[v1alpha1.AnnotationOwner])
 			},
@@ -1652,7 +1771,7 @@ func TestCloneSandbox(t *testing.T) {
 				InitErrCode:           0,
 			},
 			sbxOverride: sbxOverride{Name: "test-sandbox-clone-3"},
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics infra.CloneMetrics) {
+			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
 				assert.NotNil(t, sbx)
 				assert.GreaterOrEqual(t, metrics.InitRuntime, time.Duration(0))
 				// The fork must not reuse the source token from the checkpoint.
@@ -1857,7 +1976,7 @@ func TestCloneSandbox(t *testing.T) {
 			// The rotated token minted at prepare time is installed by /init and
 			// already stamped on the clone, so no access-token override is needed.
 			sbxOverride: sbxOverride{Name: "test-sandbox-csi-mount-1"},
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics infra.CloneMetrics) {
+			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
 				assert.NotNil(t, sbx)
 				assert.Greater(t, metrics.InitRuntime, time.Duration(0), "InitRuntime metric should be greater than 0")
 				assert.Greater(t, metrics.CSIMount, time.Duration(0), "CSIMount metric should be greater than 0")
@@ -1950,7 +2069,7 @@ func TestCloneSandbox(t *testing.T) {
 			checkpointAnnotations: map[string]string{
 				"some-other-annotation": "value",
 			},
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics infra.CloneMetrics) {
+			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
 				assert.NotNil(t, sbx)
 				// No CSI mount should have happened
 				assert.Equal(t, time.Duration(0), metrics.CSIMount)
@@ -2104,11 +2223,11 @@ func TestCloneSandbox_WithRateLimiter(t *testing.T) {
 	assert.Nil(t, sbx, "sandbox should be nil when rate limited")
 	assert.Error(t, err, "should return error when rate limited")
 	assert.Contains(t, err.Error(), "rate:", "error should indicate rate limit")
-	assert.Greater(t, metrics.Wait, time.Duration(0), "wait metric should include limiter wait cost")
-	// Limiter runs after GetTemplate, so Total covers both stages and is at
-	// least Wait. This mirrors ClaimSandbox where the limiter is gated after
-	// the pick/lock stage.
-	assert.GreaterOrEqual(t, metrics.Total, metrics.Wait, "total should include at least limiter wait cost")
+	// The limiter wait happens before the create stage, so the total clone
+	// cost covers it. This mirrors ClaimSandbox where the limiter is gated
+	// after the pick/lock stage.
+	assert.Greater(t, metrics.Total, time.Duration(0), "total should include limiter wait cost")
+	assert.Empty(t, metrics.CreationResults)
 }
 
 func TestCloneSandbox_ContextCanceled(t *testing.T) {
@@ -3106,7 +3225,7 @@ func TestCloneSandbox_SecurityToken(t *testing.T) {
 		mockProvider *mockIdentityProvider
 		addAgentName bool
 		expectError  string
-		postCheck    func(t *testing.T, sbx infra.Sandbox, metrics infra.CloneMetrics)
+		postCheck    func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics)
 	}{
 		{
 			name: "issue security token success and propagate",
@@ -3119,7 +3238,7 @@ func TestCloneSandbox_SecurityToken(t *testing.T) {
 				},
 			},
 			addAgentName: true,
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics infra.CloneMetrics) {
+			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
 				annotations := sbx.GetAnnotations()
 				// SecurityToken metrics should be recorded
 				assert.Greater(t, metrics.SecurityToken, time.Duration(0))
@@ -3170,7 +3289,7 @@ func TestCloneSandbox_SecurityToken(t *testing.T) {
 				},
 			},
 			addAgentName: false,
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics infra.CloneMetrics) {
+			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
 				annotations := sbx.GetAnnotations()
 				assert.Empty(t, annotations[identity.AgentKeyTokenRefreshStatus],
 					"TokenRefreshStatus annotation must NOT be written when the provider branch is skipped")

@@ -197,7 +197,7 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 	sandbox, cloneMetrics, err := m.infra.CloneSandbox(ctx, infraOpts)
 	recordSandboxCreations(cloneMetrics.CreationResults)
 	if err != nil {
-		log.Error(err, "failed to clone sandbox", "metrics", cloneMetrics)
+		log.Error(err, "failed to clone sandbox", "totalCost", cloneMetrics.Total)
 		sandboxCloneTotal.WithLabelValues(infraOpts.Namespace, metricResultFailure).Inc()
 		return nil, preserveTypedError(err, "failed to clone sandbox")
 	}
@@ -207,7 +207,7 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 	sandboxCloneTotal.WithLabelValues(sandbox.GetNamespace(), metricResultSuccess).Inc()
 
 	state, reason := sandbox.GetState()
-	log.Info("sandbox cloned", "sandbox", klog.KObj(sandbox), "metrics", cloneMetrics.String(), "state", state, "reason", reason)
+	log.Info("sandbox cloned", "sandbox", klog.KObj(sandbox), "totalCost", cloneMetrics.Total, "state", state, "reason", reason)
 
 	// Sync route without refresh since sandbox was just claimed and state is already up-to-date
 	if err = m.syncRoute(ctx, sandbox, false); err != nil {

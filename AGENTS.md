@@ -13,6 +13,7 @@ This file contains repository-wide rules.
 
 ### Sandbox-manager Runtime Contract
 
+- Give sandbox-manager clients as much detail as possible about underlying errors.
 - Sandbox recycle cannot occur in any cluster running sandbox-manager. All
   sandbox-manager API, Manager, Infra, cache, quota, and token flows treat
   recycle as nonexistent; do not add recycle-specific handling or compatibility.
