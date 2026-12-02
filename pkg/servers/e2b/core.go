@@ -56,7 +56,8 @@ type Controller struct {
 	// mgrOpts is handed to the sandbox-manager builder unchanged. It also carries
 	// the system namespace the API handlers fall back to, so it is the single
 	// place a manager-level knob has to be threaded through.
-	mgrOpts config.SandboxManagerOptions
+	mgrOpts                 config.SandboxManagerOptions
+	useAgentioNetworkPolicy bool
 	// runtimeTLSBundle is the client TLS bundle for reaching TLS-capable
 	// agent-runtimes; nil disables runtime TLS for this manager, so every
 	// sandbox is served over the legacy plaintext paths.
@@ -108,6 +109,8 @@ type ControllerOptions struct {
 
 	// Manager is passed to the sandbox-manager builder unchanged.
 	Manager config.SandboxManagerOptions
+	// UseAgentioNetworkPolicy selects Agentio for E2B network policy on new sandboxes.
+	UseAgentioNetworkPolicy bool
 	// RuntimeTLSBundle is the client TLS bundle used to reach TLS-capable
 	// agent-runtimes during claim and clone post-processing. Nil keeps every
 	// runtime call on the legacy plaintext paths.
@@ -124,17 +127,18 @@ type ControllerOptions struct {
 // NewController creates a new E2B Controller from opts.
 func NewController(opts ControllerOptions) *Controller {
 	sc := &Controller{
-		mux:               http.NewServeMux(),
-		domain:            opts.Domain,
-		adapter:           adapters.DefaultAdapterFactory(opts.Port, opts.Manager.BindAddress),
-		maxTimeout:        opts.MaxTimeout,
-		keyCfg:            opts.KeyConfig,
-		enableVolumeAPI:   opts.EnableVolumeAPI,
-		mgrOpts:           opts.Manager,
-		runtimeTLSBundle:  opts.RuntimeTLSBundle,
-		peerSecurity:      opts.PeerSecurity,
-		configSource:      opts.ConfigSource,
-		readyBeforeConfig: opts.ReadyBeforeConfig,
+		mux:                     http.NewServeMux(),
+		domain:                  opts.Domain,
+		adapter:                 adapters.DefaultAdapterFactory(opts.Port, opts.Manager.BindAddress),
+		maxTimeout:              opts.MaxTimeout,
+		keyCfg:                  opts.KeyConfig,
+		enableVolumeAPI:         opts.EnableVolumeAPI,
+		mgrOpts:                 opts.Manager,
+		useAgentioNetworkPolicy: opts.UseAgentioNetworkPolicy,
+		runtimeTLSBundle:        opts.RuntimeTLSBundle,
+		peerSecurity:            opts.PeerSecurity,
+		configSource:            opts.ConfigSource,
+		readyBeforeConfig:       opts.ReadyBeforeConfig,
 	}
 
 	sc.server = &http.Server{
@@ -166,7 +170,7 @@ func (sc *Controller) Init(ctx context.Context) error {
 	log.Info("init controller")
 
 	sandboxManager, err := sandboxmanager.NewSandboxManagerBuilder(sc.mgrOpts).
-		WithSandboxInfra().
+		WithSandboxInfra(sc.useAgentioNetworkPolicy).
 		WithMemberlistPeers().
 		WithPeerSecurity(sc.peerSecurity).
 		WithRequestAdapter(sc.adapter).

@@ -65,6 +65,12 @@ const (
 	// the calling workload's verified identity.
 	AnnotationSecurityRules = InternalPrefix + "security-rules"
 
+	// AnnotationSecurityProfile carries the inline egress SecurityProfile for one Sandbox.
+	AnnotationSecurityProfile = InternalPrefix + "security-profile"
+
+	// AnnotationE2BNetwork carries the E2B outbound network policy for one Sandbox.
+	AnnotationE2BNetwork = InternalPrefix + "e2b-network"
+
 	// AnnotationTemplateBuildState tracks the persisted state of the two-phase
 	// E2B Template Build protocol. Sandbox-manager is its sole writer.
 	AnnotationTemplateBuildState = InternalPrefix + "build-state"

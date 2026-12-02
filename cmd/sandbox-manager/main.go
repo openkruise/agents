@@ -109,6 +109,7 @@ func main() {
 	var e2bEnableVolumeAPI bool
 	var domain string
 	var e2bMaxTimeout int
+	var e2bNetworkAnnotation bool
 	var enableShortSandboxID bool
 	var enableDeprecatedResponseMetrics bool
 	var shortSandboxIDPrefix string
@@ -164,6 +165,8 @@ func main() {
 			"the HTTP Host header (api. prefix stripped for native paths; host "+
 			"preserved for /kruise/* customized paths).")
 	pflag.IntVar(&e2bMaxTimeout, "e2b-max-timeout", models.DefaultMaxTimeout, "E2B maximum timeout in seconds")
+	pflag.BoolVar(&e2bNetworkAnnotation, "e2b-network-annotation", false,
+		"Persist network policies for new E2B sandboxes as annotations. Requires Agentio Sandbox policy discovery and outbound traffic through the Agentio egress gateway.")
 	pflag.BoolVar(&enableShortSandboxID, "enable-short-sandbox-id", false, "Assign short IDs to successfully claimed or cloned Sandboxes")
 	pflag.BoolVar(&enableDeprecatedResponseMetrics, "enable-deprecated-response-metrics", true,
 		"Deprecated: keep recording and exposing sandbox_claim_creation_responses and the legacy "+
@@ -259,6 +262,10 @@ func main() {
 	// klog.SetLogger does not fulfill controller-runtime's global root logger;
 	// without this, its internal logs (cache controllers, informers) are dropped.
 	ctrllog.SetLogger(logger)
+	if e2bNetworkAnnotation {
+		klog.InfoS("E2B network annotation mode enabled. Missing Agentio Sandbox policy discovery or egress gateway routing can leave Sandbox egress unrestricted",
+			"flag", "--e2b-network-annotation")
+	}
 
 	// Start pprof server if enabled
 	if enablePprof {
@@ -469,10 +476,11 @@ func main() {
 			EnableDeprecatedResponseMetrics: enableDeprecatedResponseMetrics,
 			EnableVolumeAPI:                 e2bEnableVolumeAPI,
 		},
-		RuntimeTLSBundle:  runtimeTLSBundle,
-		PeerSecurity:      peerSecurity,
-		ConfigSource:      configSource,
-		ReadyBeforeConfig: readyBeforeConfig && secretConfigRef != "",
+		UseAgentioNetworkPolicy: e2bNetworkAnnotation,
+		RuntimeTLSBundle:        runtimeTLSBundle,
+		PeerSecurity:            peerSecurity,
+		ConfigSource:            configSource,
+		ReadyBeforeConfig:       readyBeforeConfig && secretConfigRef != "",
 	})
 
 	// Start HTTP Server

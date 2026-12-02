@@ -18,12 +18,14 @@ package e2b
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"k8s.io/klog/v2"
 
+	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
@@ -33,6 +35,19 @@ import (
 // maxNetworkEntriesPerList caps entries per allowOut/denyOut list to prevent
 // oversized TrafficPolicy CRs from exhausting apiserver resources.
 const maxNetworkEntriesPerList = 100
+
+func networkPolicyBadRequest(err error) *web.ApiError {
+	switch {
+	case errors.Is(err, infra.ErrNetworkHeadersWithInlineRules):
+		return badRequest("metadata key %q and network.rules are mutually exclusive: use exactly one entry for inline security rules", models.ExtensionKeySecurityRules)
+	case errors.Is(err, infra.ErrNetworkHeadersWithInlineProfile):
+		return badRequest(legacyNetworkRulesConflict)
+	case managererrors.GetErrCode(err) == managererrors.ErrorBadRequest:
+		return badRequest("%s", err.Error())
+	default:
+		return nil
+	}
+}
 
 // validateAllowOut checks that allowOut entries are valid CIDR, IP, or FQDN.
 // Wildcard domains are not supported.
@@ -64,37 +79,11 @@ func validateDenyOut(denyOut []string) error {
 	return nil
 }
 
-// validateAndBuildNetworkConfig is the single entry point for validating raw
-// network parameters and producing a normalized SandboxNetworkConfig ready for CR creation.
-func validateAndBuildNetworkConfig(netConfig *models.SandboxNetworkConfig) (*models.SandboxNetworkConfig, error) {
-	if netConfig == nil {
-		return nil, nil
+func validateNetworkDestinations(allowOut, denyOut []string) error {
+	if err := validateAllowOut(allowOut); err != nil {
+		return err
 	}
-
-	// Reject unsupported upstream top-level fields before the empty-config
-	// early return: an egressProxy-only request must 400, not silently
-	// become "no network config".
-	if err := rejectUnsupportedNetworkFeatures(netConfig.EgressProxy, netConfig.MaskRequestHost); err != nil {
-		return nil, err
-	}
-
-	// Step 1: Return nil if no network rules are needed. Rules carries L7
-	// security rules and is handled separately, so its presence keeps the config.
-	if len(netConfig.AllowOut) == 0 && len(netConfig.DenyOut) == 0 && len(netConfig.Rules) == 0 {
-		return nil, nil
-	}
-
-	// Step 1: Validate allowOut — entries must be CIDR, IP, or FQDN
-	if err := validateAllowOut(netConfig.AllowOut); err != nil {
-		return nil, err
-	}
-
-	// Step 2: Validate denyOut — domains are not supported in deny lists
-	if err := validateDenyOut(netConfig.DenyOut); err != nil {
-		return nil, err
-	}
-
-	return netConfig, nil
+	return validateDenyOut(denyOut)
 }
 
 // UpdateSandboxNetwork replaces the sandbox's network rules with the new configuration.
@@ -111,23 +100,14 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 		}
 	}
 
-	// Validate and build the network config in one step, before resolving
-	// the L7 replacement, so the L4 lists are checked first.
-	netConfig, err := validateAndBuildNetworkConfig(&models.SandboxNetworkConfig{
-		AllowOut: req.AllowOut,
-		DenyOut:  req.DenyOut,
-	})
-	if err != nil {
-		return web.ApiResponse[struct{}]{}, &web.ApiError{
-			Code:    http.StatusBadRequest,
-			Message: err.Error(),
-		}
+	if err := validateNetworkDestinations(req.AllowOut, req.DenyOut); err != nil {
+		return web.ApiResponse[struct{}]{}, badRequest("%s", err)
 	}
 
 	// Resolve the L7 rule replacement before touching any resource so a
 	// validation failure returns 400 with nothing written. Nil rules keep
 	// the existing chain; an explicit empty object clears it.
-	rulesJSON, rulesPresent, err := resolveSecurityRulesUpdate(&req)
+	headerRules, err := resolveSecurityRulesUpdate(&req)
 	if err != nil {
 		return web.ApiResponse[struct{}]{}, &web.ApiError{
 			Code:    http.StatusBadRequest,
@@ -135,42 +115,37 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 		}
 	}
 
+	policy := infra.SandboxNetworkConfig{
+		AllowOut:            req.AllowOut,
+		DenyOut:             req.DenyOut,
+		AllowInternetAccess: req.AllowInternetAccess,
+		HeaderRules:         headerRules,
+	}
+	if len(headerRules) > 0 {
+		if _, err := sc.manager.PrepareNetworkPolicy(policy, nil, nil); err != nil {
+			return web.ApiResponse[struct{}]{}, badRequest("%s", err)
+		}
+	}
 	sbx, apiErr := sc.getSandboxOfUser(ctx, sandboxID, liveSandboxStates)
 	if apiErr != nil {
 		return web.ApiResponse[struct{}]{}, apiErr
 	}
 
-	// Replace the rule chain before widening L4: a sandbox must never reach
-	// a newly allowed target without its new rules already persisted. The
-	// data plane converges on both writes independently, exactly as at
-	// creation.
-	if rulesPresent {
-		if err := sbx.UpdateSecurityRules(ctx, rulesJSON); err != nil {
-			log.Error(err, "failed to update security rules")
-			return web.ApiResponse[struct{}]{}, withSandboxResourceContext(&web.ApiError{
-				Code:    http.StatusInternalServerError,
-				Message: fmt.Sprintf("Failed to update security rules: %v", err),
-			}, sbx)
+	if err := sc.manager.UpdateNetworkPolicy(ctx, sbx, policy); err != nil {
+		if apiErr := networkPolicyBadRequest(err); apiErr != nil {
+			return web.ApiResponse[struct{}]{}, withSandboxResourceContext(apiErr, sbx)
 		}
-	}
-
-	var cfg infra.SandboxNetworkConfig
-	if netConfig != nil {
-		cfg = infra.SandboxNetworkConfig{
-			AllowOut: netConfig.AllowOut,
-			DenyOut:  netConfig.DenyOut,
+		log.Error(err, "failed to update sandbox network policy")
+		message := "Failed to update sandbox network configuration"
+		var policyErr *managererrors.Error
+		if errors.As(err, &policyErr) && policyErr.Code == managererrors.ErrorInternal {
+			message = policyErr.Message
 		}
-	}
-	if err := sbx.UpdateNetworkPolicy(ctx, cfg); err != nil {
-		log.Error(err, "failed to reconcile network CRs")
 		return web.ApiResponse[struct{}]{}, withSandboxResourceContext(&web.ApiError{
 			Code:    http.StatusInternalServerError,
-			Message: fmt.Sprintf("Failed to update network: %v", err),
+			Message: message,
 		}, sbx)
 	}
 
-	log.Info("sandbox network updated", "sandboxID", sandboxID)
-	return web.ApiResponse[struct{}]{
-		Code: http.StatusNoContent,
-	}, nil
+	return web.ApiResponse[struct{}]{Code: http.StatusNoContent}, nil
 }

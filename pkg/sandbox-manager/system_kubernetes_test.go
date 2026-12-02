@@ -108,7 +108,7 @@ func TestSandboxManagerBuilderSystemKubernetesSharesSandboxControllerManager(t *
 	require.NoError(t, err)
 	require.NotNil(t, custom.systemCluster)
 
-	manager, err := builder.WithSandboxInfra().Build()
+	manager, err := builder.WithSandboxInfra(false).Build()
 	require.NoError(t, err)
 	backendCache := manager.GetInfra().GetCache()
 	system := manager.SystemKubernetes()

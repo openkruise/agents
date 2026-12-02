@@ -18,6 +18,7 @@ package e2b
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -230,187 +231,40 @@ func TestValidateAllowOut(t *testing.T) {
 	}
 }
 
-func TestValidateAndBuildNetworkConfig_DenyOutDomainError(t *testing.T) {
-	// Validation is centralized in validateAndBuildNetworkConfig.
-	_, err := validateAndBuildNetworkConfig(&models.SandboxNetworkConfig{
-		DenyOut: []string{"example.com"},
-	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "domains are not supported in denyOut")
-}
-
-func TestValidateAndBuildNetworkConfig(t *testing.T) {
+func TestValidateNetworkDestinations(t *testing.T) {
 	tests := []struct {
-		name        string
-		network     *models.SandboxNetworkConfig
-		wantNil     bool
-		wantAllow   []string
-		wantDeny    []string
-		expectError string
+		name      string
+		allowOut  []string
+		denyOut   []string
+		wantError string
 	}{
 		{
-			name:        "nil network: returns nil",
-			network:     nil,
-			wantNil:     true,
-			expectError: "",
+			name:     "valid allowOut and denyOut",
+			allowOut: []string{"192.0.2.10", "api.example.com"},
+			denyOut:  []string{"10.0.0.0/8", "2001:db8::/32"},
 		},
 		{
-			name: "network with allowOut: returns as-is",
-			network: &models.SandboxNetworkConfig{
-				AllowOut: []string{"10.0.0.0/8"},
-			},
-			wantNil:     false,
-			wantAllow:   []string{"10.0.0.0/8"},
-			wantDeny:    nil,
-			expectError: "",
+			name:      "invalid allowOut is reported first",
+			allowOut:  []string{"*.example.com"},
+			denyOut:   []string{"example.com"},
+			wantError: "wildcard domains are not supported",
 		},
 		{
-			name: "network with denyOut: returns as-is",
-			network: &models.SandboxNetworkConfig{
-				DenyOut: []string{"10.0.0.0/8"},
-			},
-			wantNil:     false,
-			wantAllow:   nil,
-			wantDeny:    []string{"10.0.0.0/8"},
-			expectError: "",
-		},
-		{
-			name: "domain in denyOut rejected",
-			network: &models.SandboxNetworkConfig{
-				DenyOut: []string{"example.com"},
-			},
-			wantNil:     true,
-			expectError: "domains are not supported in denyOut",
-		},
-		{
-			name: "wildcard domain in denyOut rejected",
-			network: &models.SandboxNetworkConfig{
-				DenyOut: []string{"*.evil.com"},
-			},
-			wantNil:     true,
-			expectError: "domains are not supported in denyOut",
-		},
-		{
-			name: "empty allowOut and denyOut: returns nil",
-			network: &models.SandboxNetworkConfig{
-				AllowOut: []string{},
-				DenyOut:  []string{},
-			},
-			wantNil:     true,
-			expectError: "",
-		},
-		{
-			name: "mixed allowOut (bare IP + domain) and mixed denyOut (CIDR + bare IP): valid",
-			network: &models.SandboxNetworkConfig{
-				AllowOut: []string{"1.2.3.4", "api.example.com"},
-				DenyOut:  []string{"10.0.0.0/8", "8.8.8.8"},
-			},
-			wantNil:     false,
-			wantAllow:   []string{"1.2.3.4", "api.example.com"},
-			wantDeny:    []string{"10.0.0.0/8", "8.8.8.8"},
-			expectError: "",
-		},
-		{
-			name: "wildcard domain in allowOut rejected",
-			network: &models.SandboxNetworkConfig{
-				AllowOut: []string{"192.168.1.0/24", "*.openai.com"},
-				DenyOut:  []string{"172.16.0.0/12", "1.1.1.1"},
-			},
-			wantNil:     true,
-			expectError: "wildcard domains are not supported",
-		},
-		{
-			name: "mixed allowOut (CIDR + domain) and mixed denyOut (CIDR + bare IP): valid",
-			network: &models.SandboxNetworkConfig{
-				AllowOut: []string{"192.168.1.0/24", "api.openai.com"},
-				DenyOut:  []string{"172.16.0.0/12", "1.1.1.1"},
-			},
-			wantNil:     false,
-			wantAllow:   []string{"192.168.1.0/24", "api.openai.com"},
-			wantDeny:    []string{"172.16.0.0/12", "1.1.1.1"},
-			expectError: "",
-		},
-		{
-			name: "mixed allowOut (IP + domain) and denyOut with domain: rejected",
-			network: &models.SandboxNetworkConfig{
-				AllowOut: []string{"1.2.3.4", "api.example.com"},
-				DenyOut:  []string{"10.0.0.0/8", "evil.com"},
-			},
-			wantNil:     true,
-			expectError: "domains are not supported in denyOut",
-		},
-		{
-			name: "invalid allowOut entry rejected",
-			network: &models.SandboxNetworkConfig{
-				AllowOut: []string{">>>invalid"},
-			},
-			wantNil:     true,
-			expectError: "invalid allowOut entry",
-		},
-		{
-			name: "single label in allowOut rejected",
-			network: &models.SandboxNetworkConfig{
-				AllowOut: []string{"localhost"},
-			},
-			wantNil:     true,
-			expectError: "invalid allowOut entry",
-		},
-		{
-			name: "invalid allowOut mixed with valid CIDR rejected",
-			network: &models.SandboxNetworkConfig{
-				AllowOut: []string{"10.0.0.0/8", ">>>bad"},
-				DenyOut:  []string{"8.8.8.8"},
-			},
-			wantNil:     true,
-			expectError: "invalid allowOut entry",
-		},
-		{
-			name: "allowOut exceeds max entries",
-			network: &models.SandboxNetworkConfig{
-				AllowOut: generateCIDREntries(maxNetworkEntriesPerList + 1),
-			},
-			wantNil:     true,
-			expectError: "allowOut list exceeds maximum",
-		},
-		{
-			name: "denyOut exceeds max entries",
-			network: &models.SandboxNetworkConfig{
-				DenyOut: generateCIDREntries(maxNetworkEntriesPerList + 1),
-			},
-			wantNil:     true,
-			expectError: "denyOut list exceeds maximum",
-		},
-		{
-			name: "rules-only network config is kept, not nilled",
-			network: &models.SandboxNetworkConfig{
-				Rules: map[string][]models.SandboxNetworkRule{
-					"api.example.com": {{Transform: &models.SandboxNetworkTransform{
-						Headers: map[string]string{"X-A": "1"},
-					}}},
-				},
-			},
-			wantNil:     false,
-			expectError: "",
+			name:      "invalid denyOut",
+			allowOut:  []string{"api.example.com"},
+			denyOut:   []string{"example.com"},
+			wantError: "domains are not supported in denyOut",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := validateAndBuildNetworkConfig(tt.network)
-			if tt.expectError != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.expectError)
-				assert.Nil(t, got)
+			err := validateNetworkDestinations(tt.allowOut, tt.denyOut)
+			if tt.wantError != "" {
+				require.ErrorContains(t, err, tt.wantError)
 				return
 			}
 			require.NoError(t, err)
-			if tt.wantNil {
-				assert.Nil(t, got)
-				return
-			}
-			require.NotNil(t, got)
-			assert.Equal(t, tt.wantAllow, got.AllowOut)
-			assert.Equal(t, tt.wantDeny, got.DenyOut)
 		})
 	}
 }
@@ -444,11 +298,23 @@ func TestUpdateSandboxNetwork_ValidationError(t *testing.T) {
 	defer teardown()
 	user := adminTestUser()
 
+	headers := make(map[string]string)
+	for i := 0; i < 16; i++ {
+		headers[fmt.Sprintf("x-header-%d", i)] = strings.Repeat("v", 2048)
+	}
+
 	tests := []struct {
 		name        string
 		req         models.SandboxNetworkUpdateConfig
 		expectError string
 	}{
+		{
+			name: "serialized header rules exceed the backend limit",
+			req: models.SandboxNetworkUpdateConfig{Rules: map[string][]models.SandboxNetworkRule{
+				"example.com": {{Transform: &models.SandboxNetworkTransform{Headers: headers}}},
+			}},
+			expectError: "serialized rules exceed",
+		},
 		{
 			name: "wildcard domain in allowOut rejected",
 			req: models.SandboxNetworkUpdateConfig{
@@ -534,12 +400,13 @@ func TestUpdateSandboxNetwork_Success(t *testing.T) {
 	}, nil, user))
 	require.Nil(t, err)
 	sandboxID := createResp.Body.SandboxID
+	params := map[string]string{"sandboxID": sandboxID}
 
 	tests := []struct {
 		name       string
 		req        models.SandboxNetworkUpdateConfig
 		expectCode int
-		expectTP   bool // whether a TrafficPolicy CR should exist after the update
+		network    *models.SandboxNetworkConfig
 	}{
 		{
 			name: "update with allowOut and denyOut creates TP",
@@ -548,7 +415,7 @@ func TestUpdateSandboxNetwork_Success(t *testing.T) {
 				DenyOut:  []string{"10.0.0.0/8"},
 			},
 			expectCode: http.StatusNoContent,
-			expectTP:   true,
+			network:    &models.SandboxNetworkConfig{AllowOut: []string{"1.2.3.4/32"}, DenyOut: []string{"10.0.0.0/8"}},
 		},
 		{
 			name: "update with allowInternetAccess false does not create TP",
@@ -556,7 +423,6 @@ func TestUpdateSandboxNetwork_Success(t *testing.T) {
 				AllowInternetAccess: ptr.To(false),
 			},
 			expectCode: http.StatusNoContent,
-			expectTP:   false,
 		},
 		{
 			name: "update with FQDN in allowOut creates TP",
@@ -564,23 +430,23 @@ func TestUpdateSandboxNetwork_Success(t *testing.T) {
 				AllowOut: []string{"api.example.com"},
 			},
 			expectCode: http.StatusNoContent,
-			expectTP:   true,
+			network:    &models.SandboxNetworkConfig{AllowOut: []string{"api.example.com"}},
 		},
 		{
 			name:       "update with empty config clears TP",
 			req:        models.SandboxNetworkUpdateConfig{},
 			expectCode: http.StatusNoContent,
-			expectTP:   false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resp, apiErr := controller.UpdateSandboxNetwork(NewRequest(t, nil, tt.req, map[string]string{
-				"sandboxID": sandboxID,
-			}, user))
+			resp, apiErr := controller.UpdateSandboxNetwork(NewRequest(t, nil, tt.req, params, user))
 			require.Nil(t, apiErr)
 			assert.Equal(t, tt.expectCode, resp.Code)
+			described, apiErr := controller.DescribeSandbox(NewRequest(t, nil, nil, params, user))
+			require.Nil(t, apiErr)
+			assert.Equal(t, tt.network, described.Body.Network)
 
 			// Verify TrafficPolicy CR state matches expectations.
 			fc := getTestCRClient(controller)
@@ -590,11 +456,222 @@ func TestUpdateSandboxNetwork_Success(t *testing.T) {
 				ctrlclient.MatchingFields{cache.IndexTrafficPolicySandboxID: sandboxID},
 			)
 			require.NoError(t, listErr)
-			if tt.expectTP {
+			if tt.network != nil {
 				assert.Len(t, tpList.Items, 1, "expected one TrafficPolicy CR")
 			} else {
 				assert.Empty(t, tpList.Items, "expected no TrafficPolicy CRs")
 			}
+		})
+	}
+}
+
+func TestE2BNetworkAnnotationLifecycle(t *testing.T) {
+	controller, c, teardown := setupWithQuota(t, nil, true)
+	defer teardown()
+	templateName := "test-annotated-network"
+	defer CreateSandboxPool(t, controller, templateName, 2)()
+	user := adminTestUser()
+	setHeader := []models.SandboxNetworkRule{{Transform: &models.SandboxNetworkTransform{
+		Headers: map[string]string{"X-Test": "initial"},
+	}}}
+
+	created, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+		TemplateID: templateName,
+		Metadata: map[string]string{
+			models.ExtensionKeySkipInitRuntime: agentsv1alpha1.True,
+			models.ExtensionKeySecurityRules:   validInlineRulesJSON,
+		},
+		Network: &models.SandboxNetworkConfig{
+			AllowOut:    []string{"192.0.2.10"},
+			EgressProxy: json.RawMessage("null"),
+			Rules:       map[string][]models.SandboxNetworkRule{"API.Example.COM": setHeader},
+		},
+	}, nil, user))
+	require.Nil(t, apiErr)
+	require.Equal(t, http.StatusCreated, created.Code)
+	id := created.Body.SandboxID
+	params := map[string]string{"sandboxID": id}
+
+	sandbox := GetSandbox(t, id, c)
+	initial := sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork]
+	require.JSONEq(t, `{"network":{"allowOut":["192.0.2.10"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}}}`, initial)
+	legacyRules := sandbox.Annotations[agentsv1alpha1.AnnotationSecurityRules]
+	require.JSONEq(t, validInlineRulesJSON, legacyRules)
+
+	for _, tt := range []struct {
+		wantError string
+		config    models.SandboxNetworkConfig
+	}{
+		{"invalid transform domain", models.SandboxNetworkConfig{
+			Rules: map[string][]models.SandboxNetworkRule{"bad_domain.example": setHeader},
+		}},
+		{"duplicate transform domain", models.SandboxNetworkConfig{
+			Rules: map[string][]models.SandboxNetworkRule{"api.example.com": setHeader, "api.example.com.": setHeader},
+		}},
+		{"network.allowOut: invalid IP, CIDR, or domain", models.SandboxNetworkConfig{AllowOut: []string{"::ffff:192.0.2.10"}}},
+		{"network.denyOut: invalid IP or CIDR", models.SandboxNetworkConfig{DenyOut: []string{"::ffff:192.0.2.0/120"}}},
+	} {
+		t.Run(tt.wantError, func(t *testing.T) {
+			_, createErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+				TemplateID: templateName, Network: &tt.config,
+				Metadata: map[string]string{models.ExtensionKeySkipInitRuntime: agentsv1alpha1.True},
+			}, nil, user))
+			require.NotNil(t, createErr)
+			require.Equal(t, http.StatusBadRequest, createErr.Code)
+			require.Contains(t, createErr.Message, tt.wantError)
+
+			_, updateErr := controller.UpdateSandboxNetwork(NewRequest(t, nil, models.SandboxNetworkUpdateConfig{
+				AllowOut: tt.config.AllowOut,
+				DenyOut:  tt.config.DenyOut,
+				Rules:    tt.config.Rules,
+			}, params, user))
+			require.NotNil(t, updateErr)
+			require.Equal(t, http.StatusBadRequest, updateErr.Code)
+			require.Contains(t, updateErr.Message, tt.wantError)
+			require.Equal(t, initial, GetSandbox(t, id, c).Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+		})
+	}
+
+	updated, apiErr := controller.UpdateSandboxNetwork(NewRequest(t, nil, models.SandboxNetworkUpdateConfig{
+		AllowOut: []string{"192.0.2.11", "api.example.com"},
+		DenyOut:  []string{"10.0.0.0/8", "2001:db8::/32"},
+	}, params, user))
+	require.Nil(t, apiErr)
+	require.Equal(t, http.StatusNoContent, updated.Code)
+
+	sandbox = GetSandbox(t, id, c)
+	require.JSONEq(t, `{"network":{"allowOut":["192.0.2.11","api.example.com"],"denyOut":["10.0.0.0/8","2001:db8::/32"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}}}`, sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+	described, apiErr := controller.DescribeSandbox(NewRequest(t, nil, nil, params, user))
+	require.Nil(t, apiErr)
+	require.Equal(t, &models.SandboxNetworkConfig{
+		AllowOut: []string{"192.0.2.11", "api.example.com"}, DenyOut: []string{"10.0.0.0/8", "2001:db8::/32"},
+	}, described.Body.Network)
+
+	for _, allowInternetAccess := range []bool{true, false} {
+		_, apiErr := controller.UpdateSandboxNetwork(NewRequest(t, nil, models.SandboxNetworkUpdateConfig{
+			AllowInternetAccess: ptr.To(allowInternetAccess),
+			AllowOut:            []string{"192.0.2.11"},
+		}, params, user))
+		require.Nil(t, apiErr)
+		sandbox := GetSandbox(t, id, c)
+		require.JSONEq(t, fmt.Sprintf(`{"allowInternetAccess":%t,"network":{"allowOut":["192.0.2.11"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}}}`, allowInternetAccess), sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+	}
+
+	_, apiErr = controller.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{"rules":{}}`), params, user))
+	require.Nil(t, apiErr)
+	sandbox = GetSandbox(t, id, c)
+	require.JSONEq(t, `{"network":{}}`, sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+	require.Equal(t, legacyRules, sandbox.Annotations[agentsv1alpha1.AnnotationSecurityRules])
+	described, apiErr = controller.DescribeSandbox(NewRequest(t, nil, nil, params, user))
+	require.Nil(t, apiErr)
+	require.Nil(t, described.Body.Network)
+
+	policies := &agentsv1alpha1.TrafficPolicyList{}
+	require.NoError(t, getTestCRClient(controller).List(t.Context(), policies,
+		ctrlclient.InNamespace(Namespace), ctrlclient.MatchingFields{cache.IndexTrafficPolicySandboxID: id}))
+	require.Empty(t, policies.Items)
+
+	t.Run("malformed stored annotation", func(t *testing.T) {
+		patch := ctrlclient.MergeFrom(sandbox.DeepCopy())
+		sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork] = "{"
+		require.NoError(t, c.Patch(t.Context(), sandbox, patch))
+
+		described, apiErr := controller.DescribeSandbox(NewRequest(t, nil, nil, params, user))
+		require.Nil(t, apiErr)
+		require.Equal(t, id, described.Body.SandboxID)
+		require.Nil(t, described.Body.Network)
+
+		_, apiErr = controller.UpdateSandboxNetwork(NewRequest(t, nil, models.SandboxNetworkUpdateConfig{
+			AllowOut: []string{"192.0.2.12"},
+		}, params, user))
+		require.NotNil(t, apiErr)
+		require.Equal(t, http.StatusInternalServerError, apiErr.Code)
+		require.Equal(t, "{", GetSandbox(t, id, c).Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+	})
+}
+
+func TestE2BSecurityProfileNetwork(t *testing.T) {
+	const profile = `{
+		"inputs":[{"name":"settings","inline":{"team":"platform"}}],
+		"rules":[{"name":"tag-api","match":[{"domains":["api.example.com"]}],"actions":{
+			"headerManipulation":{"set":[{"name":"x-native","value":"platform"}]}
+		}}],
+		"tcpRules":[{"name":"deny-ssh","match":[{"ports":[22]}],"action":"Deny"}]
+	}`
+	for _, networkAnnotation := range []bool{false, true} {
+		t.Run(fmt.Sprintf("networkAnnotation=%t", networkAnnotation), func(t *testing.T) {
+			controller, c, teardown := setupWithQuota(t, nil, networkAnnotation)
+			defer teardown()
+			templateName := "test-security-profile"
+			defer CreateSandboxPool(t, controller, templateName, 2)()
+			user := adminTestUser()
+
+			network := &models.SandboxNetworkConfig{AllowOut: []string{"api.example.com"}, DenyOut: []string{"10.0.0.0/8"}}
+			network.Rules = map[string][]models.SandboxNetworkRule{
+				"api.example.com": {{Transform: &models.SandboxNetworkTransform{Headers: map[string]string{"X-Test": "initial"}}}},
+			}
+			request := models.NewSandboxRequest{
+				TemplateID:          templateName,
+				AllowInternetAccess: ptr.To(false),
+				Network:             network,
+				Metadata: map[string]string{
+					models.ExtensionKeySkipInitRuntime: agentsv1alpha1.True,
+					securityProfileMetadataKey:         profile,
+				},
+			}
+			if !networkAnnotation {
+				_, apiErr := controller.CreateSandbox(NewRequest(t, nil, request, nil, user))
+				require.NotNil(t, apiErr)
+				require.Equal(t, http.StatusBadRequest, apiErr.Code)
+				require.Contains(t, apiErr.Message, "--e2b-network-annotation")
+				network.Rules = nil
+			}
+			created, apiErr := controller.CreateSandbox(NewRequest(t, nil, request, nil, user))
+			require.Nil(t, apiErr)
+			id := created.Body.SandboxID
+			params := map[string]string{"sandboxID": id}
+			sandbox := GetSandbox(t, id, c)
+			storedProfile := sandbox.Annotations[agentsv1alpha1.AnnotationSecurityProfile]
+			require.JSONEq(t, profile, storedProfile)
+			require.NotContains(t, sandbox.Annotations, securityProfileMetadataKey)
+			require.NotContains(t, sandbox.Annotations, agentsv1alpha1.AnnotationSecurityRules)
+			policies := &agentsv1alpha1.TrafficPolicyList{}
+			require.NoError(t, getTestCRClient(controller).List(t.Context(), policies,
+				ctrlclient.InNamespace(Namespace), ctrlclient.MatchingFields{cache.IndexTrafficPolicySandboxID: id}))
+			if networkAnnotation {
+				require.Empty(t, policies.Items)
+				require.Equal(t, agentsv1alpha1.True, sandbox.Labels[agentsv1alpha1.LabelAllowInternetAccess])
+				require.JSONEq(t, `{"allowInternetAccess":false,"network":{"allowOut":["api.example.com"],"denyOut":["10.0.0.0/8"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}}}`, sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+			} else {
+				require.Len(t, policies.Items, 1)
+				require.Equal(t, agentsv1alpha1.False, sandbox.Labels[agentsv1alpha1.LabelAllowInternetAccess])
+				require.NotContains(t, sandbox.Annotations, agentsv1alpha1.AnnotationE2BNetwork)
+			}
+
+			update := json.RawMessage(`{"allowOut":["192.0.2.0/24"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"updated"}}}]}}`)
+			resp, apiErr := controller.UpdateSandboxNetwork(NewRequest(t, nil, update, params, user))
+			if networkAnnotation {
+				require.Nil(t, apiErr)
+				require.Equal(t, http.StatusNoContent, resp.Code)
+				require.JSONEq(t, `{"network":{"allowOut":["192.0.2.0/24"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"updated"}}}]}}}`, GetSandbox(t, id, c).Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+			} else {
+				require.NotNil(t, apiErr)
+				require.Equal(t, http.StatusBadRequest, apiErr.Code)
+				require.Contains(t, apiErr.Message, "--e2b-network-annotation")
+				described, apiErr := controller.DescribeSandbox(NewRequest(t, nil, nil, params, user))
+				require.Nil(t, apiErr)
+				require.Equal(t, network, described.Body.Network)
+			}
+
+			resp, apiErr = controller.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{"allowOut":["192.0.2.0/24"],"rules":{}}`), params, user))
+			require.Nil(t, apiErr)
+			require.Equal(t, http.StatusNoContent, resp.Code)
+			sandbox = GetSandbox(t, id, c)
+			require.Equal(t, storedProfile, sandbox.Annotations[agentsv1alpha1.AnnotationSecurityProfile])
+			require.NotContains(t, sandbox.Annotations, agentsv1alpha1.AnnotationSecurityRules)
+			described, apiErr := controller.DescribeSandbox(NewRequest(t, nil, nil, params, user))
+			require.Nil(t, apiErr)
+			require.Equal(t, &models.SandboxNetworkConfig{AllowOut: []string{"192.0.2.0/24"}}, described.Body.Network)
 		})
 	}
 }

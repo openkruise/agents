@@ -189,10 +189,17 @@ type VolumeInfo struct {
 	VolumeID string `json:"volumeID,omitempty"`
 }
 
-type SandboxNetworkConfig struct {
-	AllowOut []string
-	DenyOut  []string
+type SandboxNetworkConfig = claim.NetworkPolicy
+
+// NetworkPolicyPreparer validates backend-specific limits and parses optional native extensions before lookup.
+type NetworkPolicyPreparer interface {
+	PrepareNetworkPolicy(policy SandboxNetworkConfig, profile, rules *string) (claim.OpenKruiseNetworkOptions, error)
 }
+
+var (
+	ErrNetworkHeadersWithInlineRules   = errors.New("network header rules conflict with inline security rules")
+	ErrNetworkHeadersWithInlineProfile = errors.New("network header rules conflict with an inline security profile")
+)
 
 type Builder interface {
 	Build() Infrastructure
@@ -305,13 +312,12 @@ type Sandbox interface {
 	InplaceRefresh(ctx context.Context, deepcopy bool) error           // Update the Sandbox resource object to the latest
 	CSIMount(ctx context.Context, driver string, request string) error // request is string config for csi.NodePublishVolumeRequest
 	CreateCheckpoint(ctx context.Context, opts CreateCheckpointOptions) (string, error)
-	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error // Create TrafficPolicy CR for the sandbox
-	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error // Update (replace) existing TrafficPolicy CR with new config
-	SelectNetworkPolicy(ctx context.Context) (*SandboxNetworkConfig, error)      // Query current TrafficPolicy CR and return the effective config
-	// UpdateSecurityRules replaces the sandbox's normalized inline
-	// security-rules annotation with rulesJSON; an empty value removes the
-	// annotation. The write is conflict-retried.
-	UpdateSecurityRules(ctx context.Context, rulesJSON string) error
+	// CreateNetworkPolicy completes network policy installation for a new sandbox.
+	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
+	// UpdateNetworkPolicy replaces destination lists and updates header rules when supplied.
+	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
+	// SelectNetworkPolicy returns the sandbox's current outbound destinations.
+	SelectNetworkPolicy(ctx context.Context) (*SandboxNetworkConfig, error)
 }
 
 type CheckpointInfo struct {

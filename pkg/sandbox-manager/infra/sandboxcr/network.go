@@ -18,6 +18,7 @@ package sandboxcr
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -29,6 +30,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
+	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/utils/network"
 )
@@ -166,8 +168,12 @@ func buildTrafficPolicy(allowOutCIDRs, allowOutDomains, denyOut []string, namesp
 	}
 }
 
-// CreateNetworkPolicy creates a TrafficPolicy CR for the sandbox.
+// CreateNetworkPolicy installs the policy for a sandbox using the legacy backend.
+// Annotation-backed policies are already persisted when the sandbox is delivered.
 func (s *Sandbox) CreateNetworkPolicy(ctx context.Context, netConfig infra.SandboxNetworkConfig) error {
+	if _, annotated := s.GetAnnotations()[agentsv1alpha1.AnnotationE2BNetwork]; annotated {
+		return nil
+	}
 	if len(netConfig.AllowOut) == 0 && len(netConfig.DenyOut) == 0 {
 		return nil
 	}
@@ -199,8 +205,32 @@ func (s *Sandbox) CreateNetworkPolicy(ctx context.Context, netConfig infra.Sandb
 	return nil
 }
 
-// UpdateNetworkPolicy updates the TrafficPolicy CR for the sandbox.
+// UpdateNetworkPolicy uses the backend recorded on the sandbox at delivery.
 func (s *Sandbox) UpdateNetworkPolicy(ctx context.Context, netConfig infra.SandboxNetworkConfig) error {
+	annotations := s.GetAnnotations()
+	if _, annotated := annotations[agentsv1alpha1.AnnotationE2BNetwork]; annotated {
+		return s.updateNetworkPolicyAnnotation(ctx, netConfig)
+	}
+	if netConfig.HeaderRules != nil {
+		if len(netConfig.HeaderRules) > 0 && annotations[agentsv1alpha1.AnnotationSecurityProfile] != "" {
+			return managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrNetworkHeadersWithInlineProfile, "%s", infra.ErrNetworkHeadersWithInlineProfile)
+		}
+		rulesJSON, err := encodeHeaderRules(netConfig.HeaderRules)
+		if err != nil {
+			return err
+		}
+		// Persist the new header rules before widening destination access.
+		if err := s.updateSecurityRules(ctx, rulesJSON); err != nil {
+			return managererrors.WrapError(managererrors.ErrorInternal, err, "Failed to update security rules: %v", err)
+		}
+	}
+	if err := s.updateTrafficPolicy(ctx, netConfig); err != nil {
+		return managererrors.WrapError(managererrors.ErrorInternal, err, "Failed to update network: %v", err)
+	}
+	return nil
+}
+
+func (s *Sandbox) updateTrafficPolicy(ctx context.Context, netConfig infra.SandboxNetworkConfig) error {
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(s))
 	k8sClient := s.Cache.GetClient()
 	sandboxID := s.GetSandboxID()
@@ -275,27 +305,12 @@ func (s *Sandbox) UpdateNetworkPolicy(ctx context.Context, netConfig infra.Sandb
 	return nil
 }
 
-// UpdateSecurityRules replaces the sandbox's normalized inline security-rules
+// updateSecurityRules replaces the sandbox's normalized inline security-rules
 // annotation. An empty value removes the annotation. The write goes through
 // retryUpdate so a concurrent controller write cannot drop it.
-func (s *Sandbox) UpdateSecurityRules(ctx context.Context, rulesJSON string) error {
-	_, err := s.retryUpdate(ctx, func(sbx *agentsv1alpha1.Sandbox) (bool, error) {
-		current, exists := sbx.Annotations[agentsv1alpha1.AnnotationSecurityRules]
-		if rulesJSON == "" {
-			if !exists {
-				return false, nil
-			}
-			delete(sbx.Annotations, agentsv1alpha1.AnnotationSecurityRules)
-			return true, nil
-		}
-		if current == rulesJSON {
-			return false, nil
-		}
-		if sbx.Annotations == nil {
-			sbx.Annotations = map[string]string{}
-		}
-		sbx.Annotations[agentsv1alpha1.AnnotationSecurityRules] = rulesJSON
-		return true, nil
+func (s *Sandbox) updateSecurityRules(ctx context.Context, rulesJSON string) error {
+	err := s.updateAnnotationValue(ctx, agentsv1alpha1.AnnotationSecurityRules, func(string) (string, error) {
+		return rulesJSON, nil
 	})
 	if err != nil {
 		return fmt.Errorf("failed to update security-rules annotation: %w", err)
@@ -303,10 +318,42 @@ func (s *Sandbox) UpdateSecurityRules(ctx context.Context, rulesJSON string) err
 	return nil
 }
 
-// SelectNetworkPolicy queries the existing TrafficPolicy CR and returns the
-// all network configuration. Both CIDR and FQDN entries are read back
-// from the single TrafficPolicy CR.
+// updateAnnotationValue reapplies edit to the latest value on a conflict.
+func (s *Sandbox) updateAnnotationValue(ctx context.Context, key string, edit func(current string) (string, error)) error {
+	_, err := s.retryUpdate(ctx, func(sbx *agentsv1alpha1.Sandbox) (bool, error) {
+		current, exists := sbx.Annotations[key]
+		next, err := edit(current)
+		if err != nil {
+			return false, err
+		}
+		if next == "" {
+			delete(sbx.Annotations, key)
+			return exists, nil
+		}
+		if next == current {
+			return false, nil
+		}
+		if sbx.Annotations == nil {
+			sbx.Annotations = make(map[string]string)
+		}
+		sbx.Annotations[key] = next
+		return true, nil
+	})
+	return err
+}
+
+// SelectNetworkPolicy reads outbound destinations from the sandbox's recorded backend.
 func (s *Sandbox) SelectNetworkPolicy(ctx context.Context) (*infra.SandboxNetworkConfig, error) {
+	if raw, annotated := s.GetAnnotations()[agentsv1alpha1.AnnotationE2BNetwork]; annotated {
+		var policy networkPolicyAnnotation
+		if err := json.Unmarshal([]byte(raw), &policy); err != nil {
+			return nil, fmt.Errorf("decode sandbox network policy: %w", err)
+		}
+		if len(policy.Network.AllowOut) == 0 && len(policy.Network.DenyOut) == 0 {
+			return nil, nil
+		}
+		return &infra.SandboxNetworkConfig{AllowOut: policy.Network.AllowOut, DenyOut: policy.Network.DenyOut}, nil
+	}
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(s))
 	k8sClient := s.Cache.GetClient()
 	sandboxID := s.GetSandboxID()

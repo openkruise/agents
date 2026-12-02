@@ -423,7 +423,7 @@ func TestSandboxManagerBuilderValidatesShortIDPrefixBeforeInfra(t *testing.T) {
 
 func TestSandboxManagerBuilder_WithSandboxInfra(t *testing.T) {
 	builder := NewSandboxManagerBuilder(config.SandboxManagerOptions{}).
-		WithSandboxInfra()
+		WithSandboxInfra(false)
 
 	assert.NotNil(t, builder.buildInfraFunc, "buildInfraFunc should be set")
 
@@ -701,7 +701,7 @@ func TestSandboxManagerBuilder_Chaining(t *testing.T) {
 
 	builder := NewSandboxManagerBuilder(opts)
 
-	assert.Same(t, builder, builder.WithSandboxInfra())
+	assert.Same(t, builder, builder.WithSandboxInfra(false))
 	assert.Same(t, builder, builder.WithCustomInfra(withTestInfra(t, opts)))
 	assert.Same(t, builder, builder.WithMemberlistPeers())
 	assert.Same(t, builder, builder.WithRequestAdapter(adapters.NewE2BAdapter(0, "")))
