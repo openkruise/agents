@@ -2260,6 +2260,8 @@ func TestSandboxReconciler_CompletedSandboxShutdownTime(t *testing.T) {
 		name          string
 		phase         agentsv1alpha1.SandboxPhase
 		shutdownAfter *time.Duration
+		pauseAfter    *time.Duration
+		annotations   map[string]string
 		expectDeleted bool
 		expectRequeue bool
 	}{
@@ -2268,6 +2270,29 @@ func TestSandboxReconciler_CompletedSandboxShutdownTime(t *testing.T) {
 		{name: "failed with expired shutdown time is deleted", phase: agentsv1alpha1.SandboxFailed, shutdownAfter: ptr.To(-time.Hour), expectDeleted: true},
 		{name: "succeeded with future shutdown time requeues", phase: agentsv1alpha1.SandboxSucceeded, shutdownAfter: ptr.To(10 * time.Minute), expectRequeue: true},
 		{name: "failed with future shutdown time requeues", phase: agentsv1alpha1.SandboxFailed, shutdownAfter: ptr.To(10 * time.Minute), expectRequeue: true},
+		{
+			// A terminal sandbox never pauses, so the paused-retention deferral of
+			// the active path cannot apply: a Failed sandbox whose PauseTime is
+			// already due still goes straight to deletion.
+			name:          "failed with retention annotation and due pause time is deleted",
+			phase:         agentsv1alpha1.SandboxFailed,
+			shutdownAfter: ptr.To(-time.Hour),
+			pauseAfter:    ptr.To(-time.Minute),
+			annotations: map[string]string{
+				agentsv1alpha1.AnnotationReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
+			},
+			expectDeleted: true,
+		},
+		{
+			name:          "succeeded with retention annotation and due pause time is deleted",
+			phase:         agentsv1alpha1.SandboxSucceeded,
+			shutdownAfter: ptr.To(-time.Hour),
+			pauseAfter:    ptr.To(-time.Minute),
+			annotations: map[string]string{
+				agentsv1alpha1.AnnotationReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
+			},
+			expectDeleted: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -2292,6 +2317,10 @@ func TestSandboxReconciler_CompletedSandboxShutdownTime(t *testing.T) {
 			if tt.shutdownAfter != nil {
 				box.Spec.ShutdownTime = ptr.To(metav1.NewTime(time.Now().Add(*tt.shutdownAfter)))
 			}
+			if tt.pauseAfter != nil {
+				box.Spec.PauseTime = ptr.To(metav1.NewTime(time.Now().Add(*tt.pauseAfter)))
+			}
+			box.Annotations = tt.annotations
 			fakeRecorder := record.NewFakeRecorder(100)
 			cli := fake.NewClientBuilder().WithScheme(scheme).
 				WithIndex(&agentsv1alpha1.Checkpoint{}, fieldindex.IndexNameForCheckpointSandboxName, fieldindex.CheckpointSandboxNameIndexFunc).
@@ -2326,6 +2355,180 @@ func TestSandboxReconciler_CompletedSandboxShutdownTime(t *testing.T) {
 			assert.Equal(t, tt.phase, updated.Status.Phase)
 		})
 	}
+}
+
+// TestSandboxReconciler_CompletedSandboxShutdownBoundary pins the boundaries of
+// the terminal-phase shutdown path that a full Reconcile cannot reach
+// deterministically, because Reconcile reads its own clock: a deadline that has
+// arrived exactly (delta == 0) must delete, and the paused-retention deferral of
+// the active path must not apply to a terminal sandbox whose PauseTime is due.
+func TestSandboxReconciler_CompletedSandboxShutdownBoundary(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	now := metav1.NewTime(time.Date(2026, 6, 17, 9, 0, 0, 0, time.UTC))
+	exact := metav1.NewTime(now.Time)
+	past := metav1.NewTime(now.Add(-time.Second))
+	future := metav1.NewTime(now.Add(time.Second))
+
+	tests := []struct {
+		name          string
+		phase         agentsv1alpha1.SandboxPhase
+		shutdownTime  *metav1.Time
+		pauseTime     *metav1.Time
+		annotations   map[string]string
+		expectDeleted bool
+		expectRequeue time.Duration
+	}{
+		{
+			name:          "succeeded with shutdown time exactly now is deleted",
+			phase:         agentsv1alpha1.SandboxSucceeded,
+			shutdownTime:  &exact,
+			expectDeleted: true,
+		},
+		{
+			name:          "failed with shutdown time exactly now is deleted",
+			phase:         agentsv1alpha1.SandboxFailed,
+			shutdownTime:  &exact,
+			expectDeleted: true,
+		},
+		{
+			// delta == 0 is a deadline that has arrived, not one still pending, and
+			// the retention deferral cannot protect a pause on a terminal sandbox.
+			name:         "failed with retention annotation and due pause time at exactly now is deleted",
+			phase:        agentsv1alpha1.SandboxFailed,
+			shutdownTime: &exact,
+			pauseTime:    &exact,
+			annotations: map[string]string{
+				agentsv1alpha1.AnnotationReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
+			},
+			expectDeleted: true,
+		},
+		{
+			name:          "succeeded with shutdown time just past is deleted",
+			phase:         agentsv1alpha1.SandboxSucceeded,
+			shutdownTime:  &past,
+			expectDeleted: true,
+		},
+		{
+			name:          "failed with shutdown time one second ahead requeues until the deadline",
+			phase:         agentsv1alpha1.SandboxFailed,
+			shutdownTime:  &future,
+			expectRequeue: time.Second,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sandboxDeletes := 0
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*agentsv1alpha1.Sandbox); ok {
+						sandboxDeletes++
+					}
+					return nil
+				},
+			}).Build()
+			reconciler := &SandboxReconciler{Client: cli}
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "completed-boundary-sandbox",
+					Namespace:   "default",
+					Annotations: tt.annotations,
+				},
+				Spec: agentsv1alpha1.SandboxSpec{
+					ShutdownTime: tt.shutdownTime,
+					PauseTime:    tt.pauseTime,
+				},
+				Status: agentsv1alpha1.SandboxStatus{Phase: tt.phase},
+			}
+
+			result, err := reconciler.handleCompletedSandboxShutdown(context.Background(), box, now)
+			require.NoError(t, err)
+			if tt.expectDeleted {
+				assert.Equal(t, 1, sandboxDeletes, "expected the expired terminal sandbox to be deleted once")
+			} else {
+				assert.Zero(t, sandboxDeletes, "expected no delete before the deadline")
+			}
+			if tt.expectRequeue > 0 {
+				assert.Equal(t, tt.expectRequeue, result.RequeueAfter)
+			} else {
+				assert.Zero(t, result.RequeueAfter)
+			}
+		})
+	}
+}
+
+// TestSandboxReconciler_CompletedSandboxShutdownSkipsTerminatingSandbox pins the
+// branch order in Reconcile: a terminal sandbox whose deletion already started is
+// handed to the terminating flow, which removes the finalizer and lets the object
+// go, instead of issuing a second Delete for a deadline it has already passed.
+func TestSandboxReconciler_CompletedSandboxShutdownSkipsTerminatingSandbox(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	deletionTime := metav1.NewTime(time.Now().Add(-time.Minute))
+	expired := metav1.NewTime(time.Now().Add(-time.Hour))
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "completed-terminating-sandbox",
+			Namespace:         "default",
+			Finalizers:        []string{core.SandboxFinalizer},
+			DeletionTimestamp: &deletionTime,
+		},
+		Spec: agentsv1alpha1.SandboxSpec{
+			ShutdownTime: &expired,
+			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+				Template: &corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "test-container", Image: "nginx:latest"}},
+					},
+				},
+			},
+		},
+		Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxSucceeded},
+	}
+
+	sandboxDeletes := 0
+	fakeRecorder := record.NewFakeRecorder(100)
+	cli := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&agentsv1alpha1.Checkpoint{}, fieldindex.IndexNameForCheckpointSandboxName, fieldindex.CheckpointSandboxNameIndexFunc).
+		WithStatusSubresource(&agentsv1alpha1.Sandbox{}).
+		WithObjects(box).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if _, ok := obj.(*agentsv1alpha1.Sandbox); ok {
+					sandboxDeletes++
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).
+		Build()
+	rl := core.NewRateLimiter()
+	reconciler := &SandboxReconciler{
+		Client: cli,
+		Scheme: scheme,
+		controls: core.NewSandboxControl(core.SandboxControlArgs{
+			Client:      cli,
+			Recorder:    fakeRecorder,
+			RateLimiter: rl,
+			PodControl:  core.NewPodControl(cli, fakeRecorder, core.GeneratePodFromSandbox),
+		}),
+		checkpointControl: core.NewCheckpointControl(cli, fakeRecorder),
+		rateLimiter:       rl,
+	}
+
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
+	result, err := reconciler.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	assert.Zero(t, result.RequeueAfter)
+	assert.Zero(t, sandboxDeletes, "a terminal sandbox whose deletion already started must not be deleted again")
+
+	updated := &agentsv1alpha1.Sandbox{}
+	err = cli.Get(context.Background(), req.NamespacedName, updated)
+	assert.True(t, apierrors.IsNotFound(err), "expected the terminating flow to remove the finalizer and let the object go, got err=%v", err)
 }
 
 func TestSandboxReconciler_CheckTimers(t *testing.T) {
