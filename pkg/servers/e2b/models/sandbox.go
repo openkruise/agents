@@ -88,11 +88,6 @@ type NewSandboxRequest struct {
 	Network             *SandboxNetworkConfig   `json:"network,omitempty"`
 
 	Extensions NewSandboxRequestExtension `json:"-"`
-
-	// SecurityRulesJSON is the normalized agents.kruise.io/security-rules
-	// annotation value produced by the server from either input entry. It is
-	// never decoded from the request body.
-	SecurityRulesJSON string `json:"-"`
 }
 
 type SandboxNetworkConfig struct {
@@ -106,10 +101,8 @@ type SandboxNetworkConfig struct {
 	// MaskRequestHost mirrors the upstream E2B top-level field. It is not
 	// supported and must be absent.
 	MaskRequestHost *string `json:"maskRequestHost,omitempty"`
-	// Rules maps a target domain to its egress rules. It is the native E2B
-	// network.rules field; header transforms are normalized into the
-	// agents.kruise.io/security-rules annotation. L4 allowOut/denyOut keep
-	// their existing TrafficPolicy behavior.
+	// Rules maps target domains to E2B header transforms. The server writes
+	// them to e2b-network in annotation mode and to security-rules by default.
 	Rules map[string][]SandboxNetworkRule `json:"rules,omitempty"`
 }
 
@@ -165,12 +158,6 @@ type NewSandboxRequestExtension struct {
 	Labels                       map[string]string
 	Name                         string
 	GenerateName                 string
-	// SecurityRules holds the parsed value of the reserved
-	// e2b.agents.kruise.io/security-rules metadata key. Parsing happens at
-	// extension-parse time; validation and normalization happen in the e2b
-	// server layer before the sandbox is created. A successful parse yields
-	// at least one rule, so a non-empty slice means the key was sent.
-	SecurityRules []v1alpha1.SecurityRule
 }
 
 type InplaceUpdateExtension struct {

@@ -69,6 +69,11 @@ func NewInfraBuilder(opts config.SandboxManagerOptions) *InfraBuilder {
 	}
 }
 
+func (b *InfraBuilder) WithNetworkPolicyAnnotations(enabled bool) *InfraBuilder {
+	b.instance.networkPolicyAnnotations = enabled
+	return b
+}
+
 func (b *InfraBuilder) WithCache(cache cache.Provider) *InfraBuilder {
 	b.instance.Cache = cache
 	return b
@@ -105,6 +110,8 @@ type Infra struct {
 	// agent-runtimes; nil disables runtime TLS for this manager, so every
 	// sandbox is served over the legacy plaintext paths.
 	RuntimeTLSBundle *runtime.TLSBundle
+
+	networkPolicyAnnotations bool
 
 	// For claiming sandbox
 	pickCache        sync.Map
@@ -144,6 +151,10 @@ func (i *Infra) ClaimSandbox(ctx context.Context, opts infra.ClaimSandboxOptions
 		// validation BadRequest) keeps its code for HTTP status mapping rather
 		// than escaping unclassified and being re-wrapped as Internal upstream.
 		return nil, metrics, buildClaimError(err, nil, nil)
+	}
+	opts.Modifier, err = i.withNetworkPolicy(opts.Modifier, opts.NetworkPolicy, opts.OpenKruiseNetwork)
+	if err != nil {
+		return nil, metrics, err
 	}
 	// Overwrite with the Infra-owned runtime TLS bundle so claim
 	// post-processing can resolve the per-sandbox transport; the field is
@@ -251,6 +262,10 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	opts, err := ValidateAndInitCloneOptions(opts)
 	if err != nil {
 		log.Error(err, "invalid clone options")
+		return nil, metrics, err
+	}
+	opts.Modifier, err = i.withNetworkPolicy(opts.Modifier, opts.NetworkPolicy, opts.OpenKruiseNetwork)
+	if err != nil {
 		return nil, metrics, err
 	}
 	log.V(logs.DebugLogLevel).Info("clone sandbox options", "options", opts)

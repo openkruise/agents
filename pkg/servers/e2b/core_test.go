@@ -89,11 +89,11 @@ func CreateSandboxWithStatus(t *testing.T, c ctrlclient.Client, sbx *agentsv1alp
 }
 
 func Setup(t *testing.T) (*Controller, ctrlclient.Client, func()) {
-	return setupWithQuota(t, nil)
+	return setupWithQuota(t, nil, false)
 }
 
 func SetupWithQuota(t *testing.T, enforcer sandboxmanager.QuotaEnforcer) (*Controller, ctrlclient.Client, func()) {
-	return setupWithQuota(t, enforcer)
+	return setupWithQuota(t, enforcer, false)
 }
 
 func refreshKeyStorageForTest(t *testing.T, controller *Controller) {
@@ -271,12 +271,13 @@ func TestNewController(t *testing.T) {
 		{
 			name: "fully populated options",
 			opts: ControllerOptions{
-				Domain:           "example.com",
-				Port:             8080,
-				MaxTimeout:       3600,
-				KeyConfig:        keyCfg,
-				Manager:          mgrOpts,
-				RuntimeTLSBundle: bundle,
+				Domain:                  "example.com",
+				Port:                    8080,
+				MaxTimeout:              3600,
+				KeyConfig:               keyCfg,
+				Manager:                 mgrOpts,
+				UseAgentioNetworkPolicy: true,
+				RuntimeTLSBundle:        bundle,
 			},
 		},
 		{
@@ -307,6 +308,7 @@ func TestNewController(t *testing.T) {
 			assert.Equal(t, tt.opts.Domain, sc.domain)
 			assert.Equal(t, tt.opts.MaxTimeout, sc.maxTimeout)
 			assert.Equal(t, tt.opts.KeyConfig, sc.keyCfg)
+			assert.Equal(t, tt.opts.UseAgentioNetworkPolicy, sc.useAgentioNetworkPolicy)
 			assert.Equal(t, tt.opts.RuntimeTLSBundle, sc.runtimeTLSBundle)
 			// The manager options are handed to the sandbox-manager builder
 			// unchanged, so they must survive the constructor verbatim.
@@ -358,10 +360,10 @@ func TestNewController(t *testing.T) {
 }
 
 func SetupWithMinResumeTimeout(t *testing.T, _ int) (*Controller, ctrlclient.Client, func()) {
-	return setupWithQuota(t, nil)
+	return setupWithQuota(t, nil, false)
 }
 
-func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer) (*Controller, ctrlclient.Client, func()) {
+func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer, networkPolicyAnnotations bool) (*Controller, ctrlclient.Client, func()) {
 	testutils.InitLogOutput()
 	namespace := "sandbox-system"
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -414,24 +416,19 @@ func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer) (*
 	require.NoError(t, fc.Create(t.Context(), secret))
 
 	proxyServer := proxy.NewServer(opts)
-	infraInstance := sandboxcr.NewInfraBuilder(opts).
-		WithCache(cache).
-		WithAPIReader(fc).
-		WithRouteReader(proxyServer).
-		Build()
-	require.NoError(t, infraInstance.Run(t.Context()))
-
 	sandboxManager, err := sandboxmanager.NewSandboxManagerBuilder(opts).
 		WithRequestAdapter(controller.adapter).
 		WithQuotaEnforcer(quotaEnforcer).
 		WithCustomInfra(func() (infra.Builder, error) {
 			return sandboxcr.NewInfraBuilder(opts).
+				WithNetworkPolicyAnnotations(networkPolicyAnnotations).
 				WithCache(cache).
 				WithAPIReader(fc).
 				WithRouteReader(proxyServer), nil
 		}).
 		Build()
 	require.NoError(t, err)
+	require.NoError(t, sandboxManager.GetInfra().Run(t.Context()))
 
 	controller.cache = cache
 	controller.manager = sandboxManager

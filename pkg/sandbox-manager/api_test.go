@@ -2486,6 +2486,41 @@ func (f *fakeManagerQuota) Cleanup(_ context.Context, _ string) error {
 	return nil
 }
 
+func TestOpenKruiseNetworkExtensionRequiresBackendSupport(t *testing.T) {
+	mgr := &SandboxManager{infra: struct{ infra.Infrastructure }{}}
+	policy := infra.SandboxNetworkConfig{HeaderRules: map[string]map[string]string{"example.com": {"x-header": "v"}}}
+	_, err := mgr.PrepareNetworkPolicy(policy, nil, nil)
+	require.NoError(t, err)
+	_, err = mgr.PrepareNetworkPolicy(policy, ptr.To("{}"), nil)
+	require.Equal(t, errors.ErrorBadRequest, errors.GetErrCode(err))
+}
+
+type failedNetworkPolicySandbox struct{ infra.Sandbox }
+
+func (failedNetworkPolicySandbox) CreateNetworkPolicy(context.Context, infra.SandboxNetworkConfig) error {
+	return fmt.Errorf("policy write failed")
+}
+
+func TestNetworkPolicyFailureDeletesSandboxAndReleasesQuota(t *testing.T) {
+	mgr, client := setupTestManager(t)
+	q := &fakeManagerQuota{}
+	mgr.quota = q
+	sbx := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "policy-failure",
+		Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: "owner", agentsv1alpha1.AnnotationLock: "reserved"},
+	}}
+	require.NoError(t, client.Create(t.Context(), sbx))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := mgr.installNetworkPolicy(ctx, DeleteSandboxOptions{
+		Sandbox: failedNetworkPolicySandbox{sandboxcr.AsSandbox(sbx, mgr.infra.GetCache())}, User: "owner",
+		Quota: &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{{Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeRunning, Limit: 1}}},
+	}, &infra.SandboxNetworkConfig{})
+	require.ErrorContains(t, err, "policy write failed; clean up sandbox: true")
+	require.True(t, apierrors.IsNotFound(client.Get(t.Context(), ctrlclient.ObjectKeyFromObject(sbx), sbx)))
+	require.Equal(t, quota.ReleaseRequest{User: "owner", LockString: "reserved"}, q.lastRelease)
+}
+
 func TestSandboxManagerQuotaAdmission(t *testing.T) {
 	limitedSpec := &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{{Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeRunning, Limit: 1}}}
 	tests := []struct {

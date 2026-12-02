@@ -32,6 +32,7 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
@@ -122,7 +123,8 @@ func preserveTypedError(err error, contextMsg string) error {
 	return managererrors.NewError(managererrors.ErrorInternal, "%s: %v", contextMsg, err)
 }
 
-// ClaimSandbox attempts to lock a Pod and assign it to the current caller.
+// ClaimSandbox assigns a sandbox to the caller. If network policy installation fails,
+// it also returns the affected sandbox for error reporting after cleanup.
 //
 // sandboxClaimTotal records one final result per call; lock_type identifies the last acquisition path.
 // sandboxClaimCreationResponses is its deprecated request-result alias, not an instance-creation count.
@@ -165,6 +167,11 @@ func (m *SandboxManager) ClaimSandbox(ctx context.Context, opts ClaimSandboxOpti
 		return nil, preserveTypedError(err, "failed to claim sandbox")
 	}
 
+	if err := m.installNetworkPolicy(ctx, DeleteSandboxOptions{Sandbox: sandbox, User: infraOpts.User, Quota: opts.Quota}, infraOpts.NetworkPolicy); err != nil {
+		incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
+		return sandbox, err
+	}
+
 	// Success: Record metrics
 	incClaimRequestResult(sandbox.GetNamespace(), metricResultSuccess)
 
@@ -181,6 +188,7 @@ func (m *SandboxManager) ClaimSandbox(ctx context.Context, opts ClaimSandboxOpti
 	return sandbox, nil
 }
 
+// CloneSandbox returns the affected sandbox with the error on a post-clone policy failure.
 func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (sandbox infra.Sandbox, err error) {
 	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanManagerCloneSandbox)
 	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
@@ -202,6 +210,11 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 		return nil, preserveTypedError(err, "failed to clone sandbox")
 	}
 
+	if err := m.installNetworkPolicy(ctx, DeleteSandboxOptions{Sandbox: sandbox, User: infraOpts.User, Quota: opts.Quota}, infraOpts.NetworkPolicy); err != nil {
+		sandboxCloneTotal.WithLabelValues(infraOpts.Namespace, metricResultFailure).Inc()
+		return sandbox, err
+	}
+
 	// Clone-specific metrics
 	sandboxCloneDuration.WithLabelValues(sandbox.GetNamespace()).Observe(cloneMetrics.Total.Seconds())
 	sandboxCloneTotal.WithLabelValues(sandbox.GetNamespace(), metricResultSuccess).Inc()
@@ -214,6 +227,43 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 		log.Error(err, "failed to sync route with peers after claim")
 	}
 	return sandbox, nil
+}
+
+// PrepareNetworkPolicy lets the selected backend check its encoding limits and resolve native options.
+func (m *SandboxManager) PrepareNetworkPolicy(policy infra.SandboxNetworkConfig, profile, rules *string) (claim.OpenKruiseNetworkOptions, error) {
+	if backend, ok := m.infra.(infra.NetworkPolicyPreparer); ok {
+		return backend.PrepareNetworkPolicy(policy, profile, rules)
+	}
+	if profile != nil || rules != nil {
+		return claim.OpenKruiseNetworkOptions{}, managererrors.NewError(managererrors.ErrorBadRequest, "OpenKruise network extensions are not supported by this backend")
+	}
+	return claim.OpenKruiseNetworkOptions{}, nil
+}
+
+func (m *SandboxManager) installNetworkPolicy(ctx context.Context, opts DeleteSandboxOptions, policy *infra.SandboxNetworkConfig) error {
+	if policy == nil {
+		return nil
+	}
+	if err := opts.Sandbox.CreateNetworkPolicy(ctx, *policy); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		cleanupErr := m.DeleteSandbox(cleanupCtx, opts)
+		if cleanupErr != nil {
+			klog.FromContext(ctx).Error(cleanupErr, "failed to delete sandbox after network policy installation failed", "sandboxID", opts.Sandbox.GetSandboxID())
+		}
+		return managererrors.NewError(managererrors.ErrorInternal, "failed to create network policy: %v; clean up sandbox: %v", err, cleanupErr == nil)
+	}
+	return nil
+}
+
+// UpdateNetworkPolicy applies the request to the sandbox authorized by GetSandbox.
+func (m *SandboxManager) UpdateNetworkPolicy(ctx context.Context, sandbox infra.Sandbox, policy infra.SandboxNetworkConfig) error {
+	return sandbox.UpdateNetworkPolicy(ctx, policy)
+}
+
+// SelectNetworkPolicy reads destinations from the sandbox authorized by GetSandbox.
+func (m *SandboxManager) SelectNetworkPolicy(ctx context.Context, sandbox infra.Sandbox) (*infra.SandboxNetworkConfig, error) {
+	return sandbox.SelectNetworkPolicy(ctx)
 }
 
 // GetSandbox returns a sandbox owned by user and optionally filters it by state.
