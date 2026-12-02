@@ -32,8 +32,7 @@ import (
 	"github.com/openkruise/agents/pkg/utils/network"
 )
 
-// maxNetworkEntriesPerList caps entries per allowOut/denyOut list to prevent
-// oversized TrafficPolicy CRs from exhausting apiserver resources.
+// maxNetworkEntriesPerList is the limit for each E2B allowOut and denyOut list.
 const maxNetworkEntriesPerList = 100
 
 func networkPolicyBadRequest(err error) *web.ApiError {
@@ -41,7 +40,11 @@ func networkPolicyBadRequest(err error) *web.ApiError {
 	case errors.Is(err, infra.ErrNetworkHeadersWithInlineRules):
 		return badRequest("metadata key %q and network.rules are mutually exclusive: use exactly one entry for inline security rules", models.ExtensionKeySecurityRules)
 	case errors.Is(err, infra.ErrNetworkHeadersWithInlineProfile):
-		return badRequest(legacyNetworkRulesConflict)
+		var policyErr *managererrors.Error
+		if errors.As(err, &policyErr) {
+			return badRequest("%s", policyErr.Message)
+		}
+		return badRequest("%s", infra.ErrNetworkHeadersWithInlineProfile)
 	case managererrors.GetErrCode(err) == managererrors.ErrorBadRequest:
 		return badRequest("%s", err.Error())
 	default:
@@ -121,10 +124,8 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 		AllowInternetAccess: req.AllowInternetAccess,
 		HeaderRules:         headerRules,
 	}
-	if len(headerRules) > 0 {
-		if _, err := sc.manager.PrepareNetworkPolicy(policy, nil, nil); err != nil {
-			return web.ApiResponse[struct{}]{}, badRequest("%s", err)
-		}
+	if err := sc.manager.ValidateNetworkPolicy(policy); err != nil {
+		return web.ApiResponse[struct{}]{}, badRequest("%s", err)
 	}
 	sbx, apiErr := sc.getSandboxOfUser(ctx, sandboxID, liveSandboxStates)
 	if apiErr != nil {

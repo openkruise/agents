@@ -259,6 +259,9 @@ func TestParseInlineSecurityRules_JSON(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rules, err := parseInlineSecurityRules(tt.raw)
+			if err == nil {
+				_, err = encodeInlineRules(rules)
+			}
 			if tt.expectError == "" {
 				require.NoError(t, err)
 				assert.NotEmpty(t, rules)
@@ -292,6 +295,7 @@ func TestParseInlineSecurityRules_BlockStatusCodeDefaulted(t *testing.T) {
 	rules, err := parseInlineSecurityRules(`[{"name":"b","match":[{"domains":["a.example.com"]}],"actions":{"block":{}}}]`)
 	require.NoError(t, err)
 	require.Len(t, rules, 1)
-	require.NotNil(t, rules[0].Actions.Block)
-	assert.Equal(t, int32(403), rules[0].Actions.Block.StatusCode)
+	encoded, err := encodeInlineRules(rules)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"name":"b","match":[{"domains":["a.example.com"]}],"actions":{"block":{"statusCode":403}}}]`, encoded)
 }

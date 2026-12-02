@@ -151,9 +151,7 @@ type Options struct {
 	LockString string            `json:"lockString"`
 	Admission  *SandboxAdmission `json:"-"`
 	// Set Modifier to modify the Sandbox before it is updated. Returning an error aborts persistence.
-	Modifier          func(sandbox Handle) error `json:"-"`
-	NetworkPolicy     *NetworkPolicy             `json:"-"`
-	OpenKruiseNetwork OpenKruiseNetworkOptions   `json:"-"`
+	Modifier func(sandbox Handle) error `json:"-"`
 	// AutoPausePolicy replaces the complete auto-pause policy of the claimed
 	// sandbox. A nil value keeps the policy the picked sandbox already carries.
 	AutoPausePolicy *v1alpha1.AutoPausePolicy `json:"-"`

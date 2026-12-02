@@ -1,7 +1,7 @@
 ---
 title: E2B network and inline SecurityProfile annotations for sandboxes
 creation-date: 2026-11-21
-last-updated: 2026-11-24
+last-updated: 2026-12-02
 status: provisional
 ---
 
@@ -14,9 +14,9 @@ By default, sandbox-manager uses a per-Sandbox `TrafficPolicy` for `allowOut` an
 With `--e2b-network-annotation=true`, sandbox-manager stores those settings in the `agents.kruise.io/e2b-network` annotation when claiming a Sandbox from a pool or cloning one from a snapshot.
 An explicit native SecurityProfile uses `agents.kruise.io/security-profile` with either flag setting.
 Agentio enforces E2B network policy when Sandbox policy discovery is enabled and outbound traffic is routed through its egress gateway.
-The E2B API passes outbound destinations, internet access and per-domain header assignments to SandboxManager. OpenKruise-specific extensions are separate from this policy.
-SandboxManager installs the policy during claim or clone and deletes the sandbox if installation fails. It routes later reads and updates to the authorized sandbox.
-The `sandboxcr` backend validates native extensions, applies the configured storage mode during delivery and uses the sandbox's recorded mode for subsequent reads and updates.
+The sandbox-manager entrypoint selects the backend. The E2B API passes outbound destinations, internet access and per-domain header assignments to SandboxManager.
+A create request that supplies native rules or a profile asks the selected backend to parse that extension. The `sandboxcr` backend validates the combination with the common policy before template or checkpoint lookup. It prepares one modifier that applies the annotations and labels in the same write as the pool claim or checkpoint clone.
+SandboxManager passes the common policy to the delivered sandbox and deletes it if policy installation fails. Later reads and updates use the authorized sandbox. The `sandboxcr` backend selects the storage mode for those operations from the sandbox's recorded mode.
 
 For example, a client sends this body to `POST /sandboxes`.
 
@@ -132,7 +132,7 @@ sandbox = Sandbox.create(
 )
 ```
 
-Sandbox Manager validates the value and writes the `agents.kruise.io/security-profile` annotation on the delivered Sandbox.
+The `sandboxcr` backend validates the value and writes the `agents.kruise.io/security-profile` annotation on the delivered Sandbox.
 Supply the profile in each create request, including pool claims and checkpoint clones.
 The Sandbox controller clears the per-Sandbox policy annotations when it returns a recycled Sandbox to the pool.
 HTTP rules support `block`, which defaults to status 403, and `headerManipulation` to set or remove request headers.

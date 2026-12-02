@@ -46,6 +46,7 @@ import (
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/cache"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
+	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
@@ -776,9 +777,11 @@ func TestCreateSandboxWithClone_Naming(t *testing.T) {
 	})
 }
 
-func TestParseCreateSandboxRequest_SecurityProfile(t *testing.T) {
-	ctrl, _, teardown := Setup(t)
+func TestCreateSandbox_SecurityProfile(t *testing.T) {
+	ctrl, client, teardown := Setup(t)
 	defer teardown()
+	const template = "test-native-profile"
+	defer CreateSandboxPool(t, ctrl, template, 8)()
 	const validProfile = `{"tcpRules":[{"name":"deny-ssh","match":[{"cidrs":["10.23.0.0/16"],"ports":[22]}],"action":"Deny"}]}`
 	const legacyRule = `{"name":"block","match":[{"domains":["api.example.com"]}],"actions":{"block":{"statusCode":403}}}`
 	const legacyRules = "[" + legacyRule + "]"
@@ -844,20 +847,21 @@ func TestParseCreateSandboxRequest_SecurityProfile(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			metadata := map[string]string{securityProfileMetadataKey: tt.profile}
+			metadata := map[string]string{securityProfileMetadataKey: tt.profile, models.ExtensionKeySkipInitRuntime: agentsv1alpha1.True}
 			if tt.legacy != "" {
 				metadata[models.ExtensionKeySecurityRules] = tt.legacy
 			}
-			request, apiErr := ctrl.parseCreateSandboxRequest(NewRequest(t, nil, models.NewSandboxRequest{
-				Metadata: metadata, Network: tt.network, AllowInternetAccess: tt.internet,
-			}, nil, nil))
+			created, apiErr := ctrl.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+				TemplateID: template, Metadata: metadata, Network: tt.network, AllowInternetAccess: tt.internet,
+			}, nil, adminTestUser()))
 			if tt.wantMessage == "" {
 				require.Nil(t, apiErr)
 				wantProfile := tt.profile
 				if tt.wantProfile != "" {
 					wantProfile = tt.wantProfile
 				}
-				require.JSONEq(t, wantProfile, request.openKruiseNetwork.SecurityProfile)
+				sandbox := GetSandbox(t, created.Body.SandboxID, client)
+				require.JSONEq(t, wantProfile, sandbox.Annotations[agentsv1alpha1.AnnotationSecurityProfile])
 				return
 			}
 			require.NotNil(t, apiErr)
@@ -868,7 +872,8 @@ func TestParseCreateSandboxRequest_SecurityProfile(t *testing.T) {
 }
 
 func TestParseCreateSandboxRequest(t *testing.T) {
-	ctrl := &Controller{maxTimeout: 3600}
+	ctrl, _, teardown := Setup(t)
+	defer teardown()
 
 	for _, tt := range []struct {
 		name string
@@ -1498,11 +1503,30 @@ func TestBasicSandboxCreateModifier(t *testing.T) {
 }
 
 func TestMapInfraErrorToApiError(t *testing.T) {
+	profileConflict := infra.ErrNetworkHeadersWithInlineProfile
 	tests := []struct {
-		name         string
-		err          error
-		expectedCode int
+		name            string
+		err             error
+		expectedCode    int
+		expectedMessage string
 	}{
+		{
+			name:         "bare profile conflict maps to 400",
+			err:          profileConflict,
+			expectedCode: http.StatusBadRequest,
+		},
+		{
+			name:            "wrapped profile conflict returns the public message",
+			err:             fmt.Errorf("updating backend policy: %w", profileConflict),
+			expectedCode:    http.StatusBadRequest,
+			expectedMessage: profileConflict.Error(),
+		},
+		{
+			name:            "profile conflict with backend guidance",
+			err:             managererrors.WrapError(managererrors.ErrorBadRequest, profileConflict, "choose one policy"),
+			expectedCode:    http.StatusBadRequest,
+			expectedMessage: "choose one policy",
+		},
 		{
 			name:         "ErrorBadRequest maps to 400",
 			err:          managererrors.NewError(managererrors.ErrorBadRequest, "quota exceeded"),
@@ -1538,7 +1562,10 @@ func TestMapInfraErrorToApiError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			apiErr := mapInfraErrorToApiError(tt.err)
 			assert.Equal(t, tt.expectedCode, apiErr.Code)
-			assert.Contains(t, apiErr.Message, tt.err.Error())
+			if tt.expectedMessage == "" {
+				tt.expectedMessage = tt.err.Error()
+			}
+			assert.Equal(t, tt.expectedMessage, apiErr.Message)
 		})
 	}
 }

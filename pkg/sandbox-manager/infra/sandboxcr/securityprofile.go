@@ -26,7 +26,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
 
@@ -37,35 +36,36 @@ type inlineSecurityProfile struct {
 	Audit    []agentsv1alpha1.AuditAction          `json:"audit,omitempty"`
 }
 
-// PrepareNetworkPolicy validates native extensions and the historical encoded rule budget before lookup.
-func (*Infra) PrepareNetworkPolicy(policy infra.SandboxNetworkConfig, profile, rules *string) (claim.OpenKruiseNetworkOptions, error) {
-	var opts claim.OpenKruiseNetworkOptions
+type openKruiseNetwork struct {
+	annotations bool
+	profile     string
+	rules       []agentsv1alpha1.SecurityRule
+}
+
+// ParseOpenKruiseNetwork decodes the reserved metadata before general request validation.
+func (i *Infra) ParseOpenKruiseNetwork(profile, rules *string, hasHeaderRules bool) (infra.NetworkPolicyPreparer, error) {
+	native := openKruiseNetwork{annotations: i.networkPolicyAnnotations}
 	if rules != nil {
 		parsed, err := parseInlineSecurityRules(*rules)
 		if err != nil {
-			return opts, err
+			return nil, err
 		}
-		opts.SecurityRules, err = encodeInlineRules(parsed)
-		if err != nil {
-			return opts, err
+		if !native.annotations && hasHeaderRules && profile == nil {
+			return nil, infra.ErrNetworkHeadersWithInlineRules
 		}
+		native.rules = parsed
 	}
 	if profile != nil {
 		if rules != nil {
-			return opts, fmt.Errorf("metadata keys %q and %q are mutually exclusive", agentsv1alpha1.E2BPrefix+"security-profile", agentsv1alpha1.MetadataKeySecurityRules)
+			return nil, fmt.Errorf("metadata keys %q and %q are mutually exclusive", agentsv1alpha1.E2BPrefix+"security-profile", agentsv1alpha1.MetadataKeySecurityRules)
 		}
 		value, err := parseInlineSecurityProfile(*profile)
 		if err != nil {
-			return opts, fmt.Errorf("metadata %q: %w", agentsv1alpha1.E2BPrefix+"security-profile", err)
+			return nil, fmt.Errorf("metadata %q: %w", agentsv1alpha1.E2BPrefix+"security-profile", err)
 		}
-		opts.SecurityProfile = value
+		native.profile = value
 	}
-	if len(policy.HeaderRules) > 0 {
-		if _, err := encodeHeaderRules(policy.HeaderRules); err != nil {
-			return opts, err
-		}
-	}
-	return opts, nil
+	return native, nil
 }
 
 func parseInlineSecurityProfile(raw string) (string, error) {

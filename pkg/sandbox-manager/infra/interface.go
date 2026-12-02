@@ -189,11 +189,18 @@ type VolumeInfo struct {
 	VolumeID string `json:"volumeID,omitempty"`
 }
 
-type SandboxNetworkConfig = claim.NetworkPolicy
+// SandboxNetworkConfig describes outbound access and request header assignments by domain.
+type SandboxNetworkConfig struct {
+	AllowOut            []string
+	DenyOut             []string
+	AllowInternetAccess *bool
+	// On update, nil preserves assignments and an empty map clears them.
+	HeaderRules map[string]map[string]string
+}
 
-// NetworkPolicyPreparer validates backend-specific limits and parses optional native extensions before lookup.
+// NetworkPolicyPreparer prepares mutations that must be persisted with a new sandbox.
 type NetworkPolicyPreparer interface {
-	PrepareNetworkPolicy(policy SandboxNetworkConfig, profile, rules *string) (claim.OpenKruiseNetworkOptions, error)
+	PrepareNetworkPolicy(policy SandboxNetworkConfig) (func(claim.Handle), error)
 }
 
 var (

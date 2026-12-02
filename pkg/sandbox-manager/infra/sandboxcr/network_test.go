@@ -36,7 +36,6 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/stretchr/testify/assert"
@@ -520,7 +519,8 @@ func TestPrepareNetworkPolicy(t *testing.T) {
 	tests := []struct {
 		name         string
 		annotations  bool
-		native       claim.OpenKruiseNetworkOptions
+		profile      *string
+		rules        *string
 		policy       infra.SandboxNetworkConfig
 		wantPolicy   map[string]string
 		wantInternet string
@@ -531,7 +531,7 @@ func TestPrepareNetworkPolicy(t *testing.T) {
 			policy: infra.SandboxNetworkConfig{
 				AllowInternetAccess: ptr.To(false),
 			},
-			native: claim.OpenKruiseNetworkOptions{SecurityProfile: `{"tcpRules":[{"name":"current","match":[{"ports":[443]}],"action":"Deny"}]}`},
+			profile: ptr.To(`{"tcpRules":[{"name":"current","match":[{"ports":[443]}],"action":"Deny"}]}`),
 			wantPolicy: map[string]string{
 				agentsv1alpha1.AnnotationSecurityProfile: `{"tcpRules":[{"name":"current","match":[{"ports":[443]}],"action":"Deny"}]}`,
 				agentsv1alpha1.AnnotationE2BNetwork:      `{"allowInternetAccess":false,"network":{}}`,
@@ -543,11 +543,17 @@ func TestPrepareNetworkPolicy(t *testing.T) {
 			policy: infra.SandboxNetworkConfig{
 				AllowInternetAccess: ptr.To(false),
 			},
-			native: claim.OpenKruiseNetworkOptions{SecurityRules: `[{"name":"current","match":[{"domains":["api.example.com"]}],"actions":{"block":{"statusCode":403}}}]`},
+			rules: ptr.To(`[{"name":"current","match":[{"domains":["api.example.com"]}],"actions":{"block":{"statusCode":403}}}]`),
 			wantPolicy: map[string]string{
 				agentsv1alpha1.AnnotationSecurityRules: `[{"name":"current","match":[{"domains":["api.example.com"]}],"actions":{"block":{"statusCode":403}}}]`,
 			},
 			wantInternet: agentsv1alpha1.False,
+		},
+		{
+			name:         "annotation mode stamps an empty policy and clears previous rules",
+			annotations:  true,
+			wantPolicy:   map[string]string{agentsv1alpha1.AnnotationE2BNetwork: `{"network":{}}`},
+			wantInternet: agentsv1alpha1.True,
 		},
 		{
 			name:         "delivery without policy clears the old annotations",
@@ -557,7 +563,13 @@ func TestPrepareNetworkPolicy(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := &Infra{networkPolicyAnnotations: tt.annotations}
-			modifier, err := backend.withNetworkPolicy(nil, &tt.policy, tt.native)
+			var preparer infra.NetworkPolicyPreparer = backend
+			if tt.profile != nil || tt.rules != nil {
+				native, err := backend.ParseOpenKruiseNetwork(tt.profile, tt.rules, len(tt.policy.HeaderRules) > 0)
+				require.NoError(t, err)
+				preparer = native
+			}
+			modifier, err := preparer.PrepareNetworkPolicy(tt.policy)
 			require.NoError(t, err)
 			sbx := AsSandbox(createTestSandboxWithDefaults("network-policy", "default"), nil)
 			sbx.Spec.Template = &corev1.PodTemplateSpec{}
@@ -567,7 +579,7 @@ func TestPrepareNetworkPolicy(t *testing.T) {
 				agentsv1alpha1.AnnotationSecurityRules:   previousRules,
 				"example.com/keep":                       "value",
 			}
-			require.NoError(t, modifier(sbx))
+			modifier(sbx)
 			for _, key := range []string{agentsv1alpha1.AnnotationE2BNetwork, agentsv1alpha1.AnnotationSecurityRules, agentsv1alpha1.AnnotationSecurityProfile} {
 				if want, found := tt.wantPolicy[key]; found {
 					assert.JSONEq(t, want, sbx.Annotations[key])

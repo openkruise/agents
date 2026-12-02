@@ -40,6 +40,7 @@ import (
 	agentsclient "github.com/openkruise/agents/client"
 	"github.com/openkruise/agents/pkg/configreload"
 	"github.com/openkruise/agents/pkg/peersecurity"
+	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	"github.com/openkruise/agents/pkg/sandbox-manager/clients"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
@@ -450,37 +451,38 @@ func main() {
 		klog.Fatalf("startup hook failed: %v", err)
 	}
 
+	managerOpts := config.SandboxManagerOptions{
+		SystemNamespace:                 sysNs,
+		PeerSelector:                    peerSelector,
+		BindAddress:                     bindAddress,
+		SandboxNamespace:                sandboxNamespace,
+		SandboxLabelSelector:            sandboxLabelSelector,
+		MaxClaimWorkers:                 maxClaimWorkers,
+		MaxCreateQPS:                    maxCreateQPS,
+		ExtProcMaxConcurrency:           extProcMaxConcurrency,
+		DisableEnvoyExtProc:             disableEnvoyExtProc,
+		MemberlistBindPort:              memberlistBindPort,
+		EnableShortSandboxID:            enableShortSandboxID,
+		ShortSandboxIDPrefix:            shortSandboxIDPrefix,
+		RestConfig:                      clientConfig,
+		Quota:                           quotaOpts,
+		TrafficAccessToken:              trafficTokenOpts,
+		EnableDeprecatedResponseMetrics: enableDeprecatedResponseMetrics,
+		EnableVolumeAPI:                 e2bEnableVolumeAPI,
+	}
 	sandboxController := e2b.NewController(e2b.ControllerOptions{
-		Domain:          domain,
-		Port:            port,
-		MetricsPort:     metricsPort,
-		MaxTimeout:      e2bMaxTimeout,
-		KeyConfig:       keyCfg,
-		EnableVolumeAPI: e2bEnableVolumeAPI,
-		Manager: config.SandboxManagerOptions{
-			SystemNamespace:                 sysNs,
-			PeerSelector:                    peerSelector,
-			BindAddress:                     bindAddress,
-			SandboxNamespace:                sandboxNamespace,
-			SandboxLabelSelector:            sandboxLabelSelector,
-			MaxClaimWorkers:                 maxClaimWorkers,
-			MaxCreateQPS:                    maxCreateQPS,
-			ExtProcMaxConcurrency:           extProcMaxConcurrency,
-			DisableEnvoyExtProc:             disableEnvoyExtProc,
-			MemberlistBindPort:              memberlistBindPort,
-			EnableShortSandboxID:            enableShortSandboxID,
-			ShortSandboxIDPrefix:            shortSandboxIDPrefix,
-			RestConfig:                      clientConfig,
-			Quota:                           quotaOpts,
-			TrafficAccessToken:              trafficTokenOpts,
-			EnableDeprecatedResponseMetrics: enableDeprecatedResponseMetrics,
-			EnableVolumeAPI:                 e2bEnableVolumeAPI,
-		},
-		UseAgentioNetworkPolicy: e2bNetworkAnnotation,
-		RuntimeTLSBundle:        runtimeTLSBundle,
-		PeerSecurity:            peerSecurity,
-		ConfigSource:            configSource,
-		ReadyBeforeConfig:       readyBeforeConfig && secretConfigRef != "",
+		Domain:            domain,
+		Port:              port,
+		MetricsPort:       metricsPort,
+		MaxTimeout:        e2bMaxTimeout,
+		KeyConfig:         keyCfg,
+		EnableVolumeAPI:   e2bEnableVolumeAPI,
+		Manager:           managerOpts,
+		ManagerBuilder:    sandboxmanager.NewSandboxManagerBuilder(managerOpts).WithSandboxInfra(e2bNetworkAnnotation),
+		RuntimeTLSBundle:  runtimeTLSBundle,
+		PeerSecurity:      peerSecurity,
+		ConfigSource:      configSource,
+		ReadyBeforeConfig: readyBeforeConfig && secretConfigRef != "",
 	})
 
 	// Start HTTP Server

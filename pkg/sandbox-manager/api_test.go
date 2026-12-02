@@ -2336,9 +2336,19 @@ func (f *fakeManagerQuota) Cleanup(_ context.Context, _ string) error {
 func TestOpenKruiseNetworkExtensionRequiresBackendSupport(t *testing.T) {
 	mgr := &SandboxManager{infra: struct{ infra.Infrastructure }{}}
 	policy := infra.SandboxNetworkConfig{HeaderRules: map[string]map[string]string{"example.com": {"x-header": "v"}}}
-	_, err := mgr.PrepareNetworkPolicy(policy, nil, nil)
+	_, err := mgr.PrepareNetworkDelivery(policy, nil)
 	require.NoError(t, err)
-	_, err = mgr.PrepareNetworkPolicy(policy, ptr.To("{}"), nil)
+
+	// A backend can validate ordinary policies without accepting native extensions.
+	mgr.infra = struct {
+		infra.Infrastructure
+		networkPolicyValidator
+	}{networkPolicyValidator: &sandboxcr.Infra{}}
+	policy.HeaderRules["example.com"]["host"] = "other.example.com"
+	require.ErrorContains(t, mgr.ValidateNetworkPolicy(policy), "Host cannot be modified")
+	_, err = mgr.PrepareNetworkDelivery(policy, nil)
+	require.ErrorContains(t, err, "Host cannot be modified")
+	_, err = mgr.ParseOpenKruiseNetwork(ptr.To("{}"), nil, false)
 	require.Equal(t, errors.ErrorBadRequest, errors.GetErrCode(err))
 }
 
@@ -2362,7 +2372,7 @@ func TestNetworkPolicyFailureDeletesSandboxAndReleasesQuota(t *testing.T) {
 	err := mgr.installNetworkPolicy(ctx, DeleteSandboxOptions{
 		Sandbox: failedNetworkPolicySandbox{sandboxcr.AsSandbox(sbx, mgr.infra.GetCache())}, User: "owner",
 		Quota: &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{{Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeRunning, Limit: 1}}},
-	}, &infra.SandboxNetworkConfig{})
+	}, &NetworkDelivery{})
 	require.ErrorContains(t, err, "policy write failed; clean up sandbox: true")
 	require.True(t, apierrors.IsNotFound(client.Get(t.Context(), ctrlclient.ObjectKeyFromObject(sbx), sbx)))
 	require.Equal(t, quota.ReleaseRequest{User: "owner", LockString: "reserved"}, q.lastRelease)
