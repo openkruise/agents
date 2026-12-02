@@ -812,12 +812,7 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 		return ctrl.Result{}, nil
 	}
 	key := buildCheckpointKey(version)
-	expected := &api.Checkpoint{
-		ObjectMeta: metav1.ObjectMeta{Namespace: version.Namespace, Name: key.Name, Labels: maps.Clone(version.Labels), Annotations: map[string]string{api.AnnotationInitRuntimeRequest: box.Annotations[api.AnnotationInitRuntimeRequest]},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "SandboxTemplate", Name: version.Name, UID: version.UID, Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true)}}},
-		Spec: api.CheckpointSpec{SandboxName: ptr.To(box.Name), PodName: ptr.To(box.Name), Containers: []string{buildContainerName}, KeepRunning: ptr.To(true), PersistentContents: slices.Clone(version.Spec.PersistentContents)},
-	}
-	delete(expected.Labels, api.LabelTemplateName)
+	expected := buildCheckpoint(version, box, key)
 	checkpoint := &api.Checkpoint{}
 	if err := r.Get(captureCtx, key, checkpoint); err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -862,5 +857,39 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	default:
 		logf.FromContext(ctx).Info("waiting for checkpoint capture", "checkpoint", key, "phase", checkpoint.Status.Phase)
 		return ctrl.Result{RequeueAfter: time.Until(deadline)}, nil
+	}
+}
+
+// buildCheckpoint derives the capture Checkpoint the Version owns: the
+// same-named resource carries the runtime init request and the declared
+// persistent scope, and drops the template-name label the Checkpoint does
+// not select on.
+func buildCheckpoint(version *api.SandboxTemplate, box *api.Sandbox, key client.ObjectKey) *api.Checkpoint {
+	labels := maps.Clone(version.Labels)
+	delete(labels, api.LabelTemplateName)
+	return &api.Checkpoint{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: version.Namespace,
+			Name:      key.Name,
+			Labels:    labels,
+			Annotations: map[string]string{
+				api.AnnotationInitRuntimeRequest: box.Annotations[api.AnnotationInitRuntimeRequest],
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion:         api.GroupVersion.String(),
+				Kind:               "SandboxTemplate",
+				Name:               version.Name,
+				UID:                version.UID,
+				Controller:         ptr.To(true),
+				BlockOwnerDeletion: ptr.To(true),
+			}},
+		},
+		Spec: api.CheckpointSpec{
+			SandboxName:        ptr.To(box.Name),
+			PodName:            ptr.To(box.Name),
+			Containers:         []string{buildContainerName},
+			KeepRunning:        ptr.To(true),
+			PersistentContents: slices.Clone(version.Spec.PersistentContents),
+		},
 	}
 }
