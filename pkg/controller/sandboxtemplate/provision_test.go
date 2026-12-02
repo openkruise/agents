@@ -54,19 +54,20 @@ func TestEnsureBuildSandbox(t *testing.T) {
 		objects   func(*api.SandboxTemplate) []client.Object
 		intercept func(*Reconciler, *api.SandboxTemplate)
 		want      int
+		present   bool
 	}{
-		{name: "materializes the sandbox", image: testPlaceholderImage, want: 1},
-		{name: "empty image leaves materialization to the manager", want: 0},
+		{name: "materializes the sandbox", image: testPlaceholderImage, want: 1, present: true},
+		{name: "empty image leaves materialization to the manager", present: false},
 		{name: "no business container skips materialization", image: testPlaceholderImage, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers = nil
 		}},
-		{name: "existing sandbox is left alone", image: testPlaceholderImage, want: 1, objects: func(v *api.SandboxTemplate) []client.Object {
+		{name: "existing sandbox is left alone", image: testPlaceholderImage, want: 1, present: true, objects: func(v *api.SandboxTemplate) []client.Object {
 			return []client.Object{existingBox(v)}
 		}},
-		{name: "recorded identity is never recreated", image: testPlaceholderImage, mutate: func(v *api.SandboxTemplate) {
+		{name: "recorded identity is never recreated", image: testPlaceholderImage, present: false, mutate: func(v *api.SandboxTemplate) {
 			v.Annotations = map[string]string{executionIdentityAnnotation: `{"sandboxUID":"box-1","podUID":"pod-1"}`}
 		}},
-		{name: "AlreadyExists from a cache race is tolerated", image: testPlaceholderImage, want: 1, objects: func(v *api.SandboxTemplate) []client.Object {
+		{name: "AlreadyExists from a cache race is tolerated", image: testPlaceholderImage, want: 1, present: true, objects: func(v *api.SandboxTemplate) []client.Object {
 			return []client.Object{existingBox(v)}
 		}, intercept: func(r *Reconciler, v *api.SandboxTemplate) {
 			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), failGetFor(&api.Sandbox{}, apierrors.NewNotFound(api.GroupVersion.WithResource("sandboxes").GroupResource(), v.Name)))
@@ -89,7 +90,9 @@ func TestEnsureBuildSandbox(t *testing.T) {
 			if tt.image == "" {
 				buildSandboxImage = ""
 			}
-			require.NoError(t, r.ensureBuildSandbox(t.Context(), version))
+			present, err := r.ensureBuildSandbox(t.Context(), version)
+			require.NoError(t, err)
+			require.Equal(t, tt.present, present)
 			created := &api.SandboxList{}
 			require.NoError(t, r.List(t.Context(), created))
 			require.Len(t, created.Items, tt.want)
@@ -105,7 +108,9 @@ func TestBuildSandboxEnvelope(t *testing.T) {
 	withPlaceholderImage(t)
 	version := modelFixtures()
 	r := modelReconciler(t, version)
-	require.NoError(t, r.ensureBuildSandbox(t.Context(), version))
+	present, err := r.ensureBuildSandbox(t.Context(), version)
+	require.NoError(t, err)
+	require.True(t, present)
 	box := &api.Sandbox{}
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), box))
 	require.Equal(t, version.Namespace, box.Namespace)
@@ -139,7 +144,7 @@ func TestDraftReconcileMaterializesSandbox(t *testing.T) {
 	require.NoError(t, err)
 	current := &api.SandboxTemplate{}
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
-	require.Equal(t, api.SandboxTemplatePhasePending, current.Status.Phase)
+	require.Equal(t, api.SandboxTemplatePhaseInitializing, current.Status.Phase)
 	created := &api.SandboxList{}
 	require.NoError(t, r.List(t.Context(), created))
 	require.Len(t, created.Items, 1)
@@ -150,6 +155,19 @@ func TestDraftReconcileMaterializesSandbox(t *testing.T) {
 	require.NoError(t, r.List(t.Context(), again))
 	require.Len(t, again.Items, 1)
 	require.Equal(t, created.Items[0].UID, again.Items[0].UID)
+}
+
+func TestDraftPhaseReflectsManagerCreatedSandbox(t *testing.T) {
+	// Empty controller flag, manager-side creation: the phase still reports
+	// the materialized sandbox as Initializing.
+	version := modelFixtures()
+	box := &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: version.Name, Namespace: version.Namespace, UID: "box-uid"}}
+	r := modelReconciler(t, version, box)
+	_, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)})
+	require.NoError(t, err)
+	current := &api.SandboxTemplate{}
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
+	require.Equal(t, api.SandboxTemplatePhaseInitializing, current.Status.Phase)
 }
 
 func TestBindSelfHealsMissingSandbox(t *testing.T) {
@@ -200,7 +218,8 @@ func TestBuildSandboxCreateFailureEmitsEvent(t *testing.T) {
 		}
 		return c.Create(ctx, obj, opts...)
 	}})
-	err := r.ensureBuildSandbox(t.Context(), version)
+	present, err := r.ensureBuildSandbox(t.Context(), version)
+	require.False(t, present)
 	require.ErrorContains(t, err, "create build sandbox")
 	require.ErrorContains(t, err, "quota exceeded")
 	select {

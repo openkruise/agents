@@ -60,40 +60,38 @@ func validateBuildSandboxImage(image string) error {
 	return nil
 }
 
-// ensureBuildSandbox materializes the same-named Build Sandbox the upload
-// and execution paths address by name. A Version with a recorded execution
-// identity never gets its sandbox recreated: the identity means build
-// state — uploaded files, step progress — lives in that sandbox, and a
-// fresh sandbox would silently drop it.
-func (r *Reconciler) ensureBuildSandbox(ctx context.Context, version *api.SandboxTemplate) error {
-	if buildSandboxImage == "" || buildContainer(version.Spec.Template) == nil {
-		return nil
-	}
+// ensureBuildSandbox reports whether the same-named Build Sandbox the upload
+// and execution paths address by name is present, materializing it when it
+// is missing. A Version with a recorded execution identity never gets its
+// sandbox recreated: the identity means build state — uploaded files, step
+// progress — lives in that sandbox, and a fresh sandbox would silently drop
+// it.
+func (r *Reconciler) ensureBuildSandbox(ctx context.Context, version *api.SandboxTemplate) (bool, error) {
 	identity, err := parseExecutionIdentity(version.Annotations[executionIdentityAnnotation])
 	if err != nil {
-		return err
-	}
-	if identity.PodUID != "" {
-		return nil
+		return false, err
 	}
 	box := &api.Sandbox{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(version), box); err == nil {
-		return nil
+		return true, nil
 	} else if !apierrors.IsNotFound(err) {
-		return err
+		return false, err
+	}
+	if identity.PodUID != "" || buildSandboxImage == "" || buildContainer(version.Spec.Template) == nil {
+		return false, nil
 	}
 	if err := r.Create(ctx, buildSandboxFor(version)); err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			return nil
+			return true, nil
 		}
 		// The reconciler retries with backoff and the client's first symptom
 		// is an upload-probe timeout, so the event carries the cause onto
 		// the object for kubectl describe.
 		r.Recorder.Eventf(version, corev1.EventTypeWarning, eventCreateBuildSandboxFailed, "Failed to create the build sandbox: %s", err)
-		return fmt.Errorf("create build sandbox: %w", err)
+		return false, fmt.Errorf("create build sandbox: %w", err)
 	}
 	logf.FromContext(ctx).Info("build sandbox created", "sandbox", client.ObjectKeyFromObject(version))
-	return nil
+	return true, nil
 }
 
 // buildSandboxFor derives the Build Sandbox from the Version: the business

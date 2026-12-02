@@ -207,9 +207,13 @@ type TemplateBuildCommand struct {
 type SandboxTemplateBuildPhase string
 
 const (
-	// SandboxTemplatePhasePending means the build input is accepted and build
-	// execution has not started.
+	// SandboxTemplatePhasePending means the build input is accepted, the
+	// Build Sandbox is not materialized yet, and build execution has not
+	// started.
 	SandboxTemplatePhasePending SandboxTemplateBuildPhase = "Pending"
+	// SandboxTemplatePhaseInitializing means the Build Sandbox is
+	// materialized and the Draft is waiting for upload and submission.
+	SandboxTemplatePhaseInitializing SandboxTemplateBuildPhase = "Initializing"
 	// SandboxTemplatePhaseBuilding means build execution is in progress.
 	SandboxTemplatePhaseBuilding SandboxTemplateBuildPhase = "Building"
 	// SandboxTemplatePhaseReady means all declared work is complete and the
@@ -246,7 +250,7 @@ type SandboxTemplateStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
 	// Phase is the overall Template Build lifecycle phase.
-	// +kubebuilder:validation:Enum=Pending;Building;Ready;Failed
+	// +kubebuilder:validation:Enum=Pending;Initializing;Building;Ready;Failed
 	// +optional
 	Phase SandboxTemplateBuildPhase `json:"phase,omitempty"`
 

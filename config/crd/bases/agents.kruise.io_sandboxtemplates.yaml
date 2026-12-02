@@ -899,6 +899,7 @@ spec:
                 description: Phase is the overall Template Build lifecycle phase.
                 enum:
                 - Pending
+                - Initializing
                 - Building
                 - Ready
                 - Failed

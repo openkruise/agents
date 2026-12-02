@@ -124,15 +124,20 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 	if !template.IsSubmitted(v) {
 		// Materialize the Build Sandbox before the client uploads the build
 		// context: the upload address points at this same-named sandbox.
-		if err := r.ensureBuildSandbox(ctx, v); err != nil {
+		sandboxPresent, err := r.ensureBuildSandbox(ctx, v)
+		if err != nil {
 			return ctrl.Result{}, err
+		}
+		phase := api.SandboxTemplatePhasePending
+		if sandboxPresent {
+			phase = api.SandboxTemplatePhaseInitializing
 		}
 		remaining := time.Until(v.CreationTimestamp.Add(r.Options.Timeout))
 		if remaining > 0 {
-			return requeueAfter(remaining, r.setPhase(ctx, v, api.SandboxTemplatePhasePending))
+			return requeueAfter(remaining, r.setPhase(ctx, v, phase))
 		}
 		// Deletion events requeue the reconcile while the request is pending.
-		_, err := r.requestDeletion(ctx, v, metav1.DeletePropagationForeground)
+		_, err = r.requestDeletion(ctx, v, metav1.DeletePropagationForeground)
 		return ctrl.Result{}, err
 	}
 	if (v.Spec.BuildOptions != nil && len(v.Spec.BuildOptions.Steps) > 0) || (v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable) {

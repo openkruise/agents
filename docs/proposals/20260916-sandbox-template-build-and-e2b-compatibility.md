@@ -490,7 +490,8 @@ of this state lives on the Version itself; nothing is kept elsewhere.
 | State | Plain meaning |
 | --- | --- |
 | Unsubmitted Draft | Positive and equal CPU/memory requests and limits, reserved runtimes, no business image, immutable label set. While nonterminal, expires after `--template-build-timeout` counted from `metadata.creationTimestamp`, 30 minutes by default. Expiry cleans only this Version and its owned resources, and keeps sibling Versions. Failed Drafts follow terminal cleanup and retention instead. |
-| Pending | No execution has started. Draft and submitted are told apart by the business image, never by this phase. |
+| Pending | The Build Sandbox is not materialized yet and no execution has started. Draft and submitted are told apart by the business image, never by this phase. |
+| Initializing | The build controller observed the same-named Build Sandbox, whatever side created it. The Draft is waiting for upload and submission. |
 | Building | Accepted work is executing, or capture is pending. |
 | Ready | Every declared operation completed, and the required artifact and the accepted Version definition were verified. |
 | Failed | Terminal. A confirmed nonzero exit, a timeout, identity loss, an unknown in-flight execution result, or supersession by a newer same-name reservation. Commands are never replayed. The Version remains an immutable failure record after owned-resource cleanup, including when it has no submitted image. |

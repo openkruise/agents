@@ -279,7 +279,8 @@ func (r *Reconciler) bindExecutionSandbox(ctx context.Context, session *executio
 			return false, nil
 		}
 		materialized = true
-		return false, r.ensureBuildSandbox(ctx, version)
+		_, err = r.ensureBuildSandbox(ctx, version)
+		return false, err
 	})
 }
 
