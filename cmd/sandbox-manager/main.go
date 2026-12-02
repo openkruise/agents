@@ -34,6 +34,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	agentsclient "github.com/openkruise/agents/client"
@@ -247,11 +248,15 @@ func main() {
 	pflag.CommandLine.AddGoFlagSet(flag.CommandLine)
 	pflag.Parse()
 
-	klog.SetLogger(zap.New(
+	logger := zap.New(
 		zap.UseFlagOptions(&opts),
 		zap.RawZapOpts(zapRaw.AddCaller()),
 		zap.StacktraceLevel(zapcore.DPanicLevel),
-	))
+	)
+	klog.SetLogger(logger)
+	// klog.SetLogger does not fulfill controller-runtime's global root logger;
+	// without this, its internal logs (cache controllers, informers) are dropped.
+	ctrllog.SetLogger(logger)
 
 	// Start pprof server if enabled
 	if enablePprof {
