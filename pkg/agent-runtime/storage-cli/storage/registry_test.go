@@ -34,7 +34,7 @@ type fakeProvider struct {
 func (f *fakeProvider) Driver() string                                 { return f.driver }
 func (f *fakeProvider) SubDir() string                                 { return f.subDir }
 func (f *fakeProvider) Validate(_ *csi.NodePublishVolumeRequest) error { return nil }
-func (f *fakeProvider) Mount(_ context.Context, _ *csi.NodePublishVolumeRequest, _ bool) error {
+func (f *fakeProvider) Mount(_ context.Context, _ *csi.NodePublishVolumeRequest) error {
 	return nil
 }
 func (f *fakeProvider) Unmount(_ context.Context, _ *csi.NodePublishVolumeRequest) error {
