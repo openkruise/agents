@@ -101,6 +101,59 @@ func parsePrivateKeyDER(der []byte) (any, error) {
 	return nil, fmt.Errorf("not a PKCS#8, PKCS#1 or SEC1 private key")
 }
 
+// LoadVerificationKey reads a retained key: one that is published for
+// verifiers but no longer signs.
+//
+// It accepts the public half alone, as a PKIX "PUBLIC KEY" block, or any
+// private key LoadSigningKey reads, from which only the public half is kept.
+// Accepting the public half is what lets an operator destroy a retired private
+// key the moment it stops signing, while its tokens are still in circulation:
+// verifying them never needed it. The kid is derived exactly as LoadSigningKey
+// derives it, so a key retained after a rotation publishes the same kid its
+// tokens carry.
+func LoadVerificationKey(pemData []byte) (VerificationKey, error) {
+	block, _ := pem.Decode(pemData)
+	if block == nil {
+		return VerificationKey{}, fmt.Errorf("no PEM block found in retained key")
+	}
+
+	var publicKey crypto.PublicKey
+	if block.Type == "PUBLIC KEY" {
+		parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+		if err != nil {
+			return VerificationKey{}, fmt.Errorf("parse retained public key: %w", err)
+		}
+		publicKey = parsed
+	} else {
+		signer, err := ParsePrivateKeyPEM(pemData)
+		if err != nil {
+			return VerificationKey{}, err
+		}
+		publicKey = signer.Public()
+	}
+
+	// The same refusal a signing key gets, at load time rather than when New
+	// validates the issuer, so the error names the file that caused it.
+	if _, err := signatureAlgorithmFor(publicKey); err != nil {
+		return VerificationKey{}, fmt.Errorf("retained key: %w", err)
+	}
+	keyID, err := ThumbprintKeyID(publicKey)
+	if err != nil {
+		return VerificationKey{}, err
+	}
+	return VerificationKey{KeyID: keyID, PublicKey: publicKey}, nil
+}
+
+// LoadVerificationKeyFromFile is LoadVerificationKey over a file on disk, for
+// the same mounted-Secret case as LoadSigningKeyFromFile.
+func LoadVerificationKeyFromFile(path string) (VerificationKey, error) {
+	pemData, err := os.ReadFile(path) // #nosec G304 -- operator-configured key mount path
+	if err != nil {
+		return VerificationKey{}, fmt.Errorf("read retained key: %w", err)
+	}
+	return LoadVerificationKey(pemData)
+}
+
 // ThumbprintKeyID returns the RFC 7638 JWK thumbprint of a public key, base64url
 // encoded. It is a pure function of the key, which gives two useful properties:
 // replicas sharing one Secret publish one kid, and rotating to new key material

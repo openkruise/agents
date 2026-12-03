@@ -114,19 +114,32 @@ refetch it on seeing an unknown `kid`, and tokens signed by the old key stay val
 expire. Replacing the key in one step therefore rejects traffic that was perfectly valid when it was
 issued.
 
-Rotate in three stages:
+Rotate in three stages. `--signing-key-file` names the key that signs, and
+`--retained-signing-key-file`, which can be repeated, names keys that are published without
+signing:
 
-1. **Publish the new key alongside the old one.** Generate it, add it to the Secret, and configure
-   it as retained. Both keys now appear in the JWKS; the old one still signs.
-2. **Switch signing to the new key**, keeping the old one retained. New tokens carry the new `kid`.
-   Tokens already in circulation still verify, because their key is still published.
-3. **Drop the old key** once every token signed by it has expired. Wait at least one token lifetime
-   after stage 2 before doing this.
+1. **Publish the new key alongside the old one.** Generate it, add it to the Secret, and pass it as
+   `--retained-signing-key-file`. Both keys now appear in the JWKS; the old one still signs.
+2. **Switch signing to the new key.** Point `--signing-key-file` at it and pass the old one as
+   `--retained-signing-key-file` instead. New tokens carry the new `kid`. Tokens already in
+   circulation still verify, because their key is still published.
+3. **Drop the old key** once every token signed by it has expired, by removing it from
+   `--retained-signing-key-file`. Wait at least one token lifetime after stage 2 before doing this.
+
+A retained key only verifies, so from stage 2 onwards the old private key is no longer needed.
+Retain its public half instead and destroy the private key, which leaves nothing behind that could
+mint another token under the old `kid`:
+
+```bash
+openssl pkey -in old-signing.key -pubout -out old-signing.pub
+```
+
+The provider reads a public key in this form, or any private key it accepts for signing, and derives
+the same `kid` from either.
 
 Shortening stage 3 is the lever for an emergency. Dropping a key immediately invalidates every
-outstanding token signed by it, which is the only way to revoke tokens in bulk: the tokens carry no
-`jti` and the provider maintains no revocation list, so a leaked token is otherwise valid until it
-expires.
+outstanding token signed by it, which is the only way to revoke tokens in bulk: the provider
+maintains no revocation list, so a leaked token is otherwise valid until it expires.
 
 That trade-off is deliberate. A revocation list would mean a lookup on every verification, which is
 the cost a signed token exists to avoid. Keep token lifetimes short instead.
@@ -160,5 +173,6 @@ accept either one wherever it expects the other. Those two claims are what keeps
 | Provider refuses to start, complaining about the key | Unsupported key type, an unsupported ECDSA curve, or an RSA key below 2048 bits |
 | Provider refuses to start, complaining about the issuer URL | The issuer URL must be an absolute `https://` URL |
 | Verifier rejects tokens after a rotation | The old key was dropped before its tokens expired; re-add it as retained |
+| Provider refuses to start with a duplicate key ID | A retained key is the signing key itself, or is named twice; point `--signing-key-file` at the new key |
 | Verifier rejects every token with an issuer mismatch | The configured issuer URL is not how callers actually reach the provider |
 | `nbf` rejections on some replicas | Clock skew between the provider and the verifier beyond the verifier's tolerance |

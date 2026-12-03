@@ -170,6 +170,30 @@ func TestAddIssuer(t *testing.T) {
 			wantErr: "load signing key",
 		},
 		{
+			name: "a missing retained key file is refused",
+			cfg: IssuerConfig{
+				IssuerURL:               "https://issuer.test",
+				SigningKeyFile:          signingKey,
+				RetainedSigningKeyFiles: []string{filepath.Join(t.TempDir(), "absent.key")},
+				TLSCertFile:             certFile,
+				TLSKeyFile:              keyFile,
+			},
+			wantErr: "load retained signing key",
+		},
+		{
+			// A rotation that moved the key into the retained list without
+			// pointing --signing-key-file at the new one.
+			name: "retaining the signing key itself is refused",
+			cfg: IssuerConfig{
+				IssuerURL:               "https://issuer.test",
+				SigningKeyFile:          signingKey,
+				RetainedSigningKeyFiles: []string{signingKey},
+				TLSCertFile:             certFile,
+				TLSKeyFile:              keyFile,
+			},
+			wantErr: "duplicate key ID",
+		},
+		{
 			name: "a missing certificate fails startup rather than every handshake",
 			cfg: IssuerConfig{
 				IssuerURL:      "https://issuer.test",
@@ -306,6 +330,60 @@ func TestAddIssuerWiresTheUserInfoKeyring(t *testing.T) {
 		Agent: jwtissuer.AgentBinding{Namespace: "team-a", AgentIdentityName: "checkout-agent", SandboxUID: "sbx-1"},
 	}, 0); err != nil {
 		t.Errorf("IssuePrincipalToken with a configured keyring: %v", err)
+	}
+}
+
+// TestAddIssuerPublishesRetainedKeys covers what --retained-signing-key-file
+// is for: the retained key, given as its public half alone, appears in the
+// JWKS beside the signing key, so tokens it signed before a rotation keep
+// verifying.
+func TestAddIssuerPublishesRetainedKeys(t *testing.T) {
+	signingKey := writeSigningKey(t)
+	certFile, keyFile := writeServingPair(t)
+
+	previous, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate the previous key: %v", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(previous.Public())
+	if err != nil {
+		t.Fatalf("marshal the previous public key: %v", err)
+	}
+	retainedFile := filepath.Join(t.TempDir(), "previous.pub")
+	if err := os.WriteFile(retainedFile, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write the retained key: %v", err)
+	}
+	previousID, err := jwtissuer.ThumbprintKeyID(previous.Public())
+	if err != nil {
+		t.Fatalf("derive the previous kid: %v", err)
+	}
+	active, err := jwtissuer.LoadSigningKeyFromFile(signingKey)
+	if err != nil {
+		t.Fatalf("load the signing key: %v", err)
+	}
+
+	issuer, err := AddIssuer(newTestManager(t), IssuerConfig{
+		IssuerURL:               "https://issuer.test",
+		SigningKeyFile:          signingKey,
+		RetainedSigningKeyFiles: []string{retainedFile},
+		TLSCertFile:             certFile,
+		TLSKeyFile:              keyFile,
+		BindAddress:             "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("AddIssuer: %v", err)
+	}
+	keySet, err := issuer.PublicKeySet()
+	if err != nil {
+		t.Fatalf("PublicKeySet: %v", err)
+	}
+	published := map[string]bool{}
+	for _, key := range keySet.Keys {
+		published[key.KeyID] = true
+	}
+	if len(keySet.Keys) != 2 || !published[active.KeyID] || !published[previousID] {
+		t.Errorf("published kids %v, want the signing key %q and the retained key %q",
+			published, active.KeyID, previousID)
 	}
 }
 
