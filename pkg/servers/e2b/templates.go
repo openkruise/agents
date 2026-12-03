@@ -19,6 +19,9 @@ package e2b
 import (
 	"fmt"
 	"net/http"
+	"slices"
+	"strconv"
+	"strings"
 
 	"k8s.io/klog/v2"
 
@@ -61,6 +64,42 @@ func (sc *Controller) ListTemplates(r *http.Request) (web.ApiResponse[[]*models.
 		Code: http.StatusOK,
 		Body: e2bTemplates,
 	}, nil
+}
+
+// ListTemplatesV2 serves GET /v2/templates: the ListTemplates projection,
+// sorted by templateID and paged by limit/nextToken. The token is the last
+// templateID of the previous page; teamID is ignored (team = namespace).
+func (sc *Controller) ListTemplatesV2(r *http.Request) (web.ApiResponse[[]*models.TemplateInfo], *web.ApiError) {
+	limit := models.MaxListLimit
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < models.MinListLimit || n > models.MaxListLimit {
+			return web.ApiResponse[[]*models.TemplateInfo]{}, &web.ApiError{
+				Code:    http.StatusBadRequest,
+				Message: fmt.Sprintf("Invalid limit: %v, must be between %d and %d", v, models.MinListLimit, models.MaxListLimit),
+			}
+		}
+		limit = n
+	}
+	resp, apiErr := sc.ListTemplates(r)
+	if apiErr != nil {
+		return resp, apiErr
+	}
+	templates := resp.Body
+	slices.SortFunc(templates, func(a, b *models.TemplateInfo) int { return strings.Compare(a.TemplateID, b.TemplateID) })
+	if token := r.URL.Query().Get("nextToken"); token != "" {
+		start, _ := slices.BinarySearchFunc(templates, token, func(t *models.TemplateInfo, k string) int { return strings.Compare(t.TemplateID, k) })
+		for start < len(templates) && templates[start].TemplateID == token {
+			start++
+		}
+		templates = templates[start:]
+	}
+	if len(templates) > limit {
+		templates = templates[:limit]
+		resp.Headers = map[string]string{"X-Next-Token": templates[limit-1].TemplateID}
+	}
+	resp.Body = templates
+	return resp, nil
 }
 
 // GetTemplate returns a specific template by ID
