@@ -438,6 +438,13 @@ func GeneratePodFromSandbox(ctx context.Context, args PodGenerateArgs) (*corev1.
 		klog.FromContext(ctx).Error(err, "failed to inject pod template with csi sidecar or runtime sidecar", "sandbox", klog.KObj(args.Box))
 		return nil, err
 	}
+	// Size the Kata guest VM from the sandbox resources once every container
+	// (app + injected sidecars) is present, so static sandbox resource management
+	// does not boot an undersized VM that OOMs the workload.
+	if err := injectKataVMResourceAnnotations(ctx, args.Client, pod); err != nil {
+		klog.FromContext(ctx).Error(err, "failed to size Kata VM from sandbox resources", "sandbox", klog.KObj(args.Box))
+		return nil, err
+	}
 	return pod, nil
 }
 

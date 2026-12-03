@@ -32,6 +32,7 @@ import (
 	"github.com/spf13/pflag"
 	gozap "go.uber.org/zap"
 	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/selection"
@@ -373,6 +374,14 @@ func main() {
 	mgr, err := ctrl.NewManager(config, ctrl.Options{
 		GracefulShutdownTimeout: &shutdownTimeout,
 		Scheme:                  scheme,
+		// RuntimeClass is read directly (never cached) to resolve the Kata handler
+		// when sizing the guest VM. A direct read needs only "get" and avoids a
+		// cluster-wide RuntimeClass informer for an infrequent, small lookup.
+		Client: ctrlclient.Options{
+			Cache: &ctrlclient.CacheOptions{
+				DisableFor: []ctrlclient.Object{&nodev1.RuntimeClass{}},
+			},
+		},
 		Metrics:                 metricsServerOptions,
 		WebhookServer:           webhookServer,
 		HealthProbeBindAddress:  probeAddr,
