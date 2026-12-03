@@ -124,17 +124,21 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 		AllowInternetAccess: req.AllowInternetAccess,
 		HeaderRules:         headerRules,
 	}
-	if err := sc.manager.ValidateNetworkPolicy(policy); err != nil {
-		return web.ApiResponse[struct{}]{}, badRequest("%s", err)
+	user := GetUserFromContext(ctx)
+	if user == nil {
+		return web.ApiResponse[struct{}]{}, &web.ApiError{Message: "User not found"}
 	}
-	sbx, apiErr := sc.getSandboxOfUser(ctx, sandboxID, liveSandboxStates)
-	if apiErr != nil {
-		return web.ApiResponse[struct{}]{}, apiErr
-	}
-
-	if err := sc.manager.UpdateNetworkPolicy(ctx, sbx, policy); err != nil {
-		if apiErr := networkPolicyBadRequest(err); apiErr != nil {
-			return web.ApiResponse[struct{}]{}, withSandboxResourceContext(apiErr, sbx)
+	lookup := infra.GetSandboxOptions{SandboxID: sandboxID, Namespace: sc.getNamespaceOfUser(user)}
+	if err := sc.manager.UpdateNetworkPolicy(ctx, user.ID.String(), lookup, policy); err != nil {
+		var failure *managererrors.NetworkPolicyError
+		if !errors.As(err, &failure) {
+			return web.ApiResponse[struct{}]{}, sandboxLookupAPIError(sandboxID, err)
+		}
+		if failure.Resource == nil {
+			return web.ApiResponse[struct{}]{}, badRequest("%s", failure.Err)
+		}
+		if apiErr := networkPolicyBadRequest(failure.Err); apiErr != nil {
+			return web.ApiResponse[struct{}]{}, withSandboxResourceName(apiErr, *failure.Resource)
 		}
 		log.Error(err, "failed to update sandbox network policy")
 		message := "Failed to update sandbox network configuration"
@@ -142,10 +146,10 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 		if errors.As(err, &policyErr) && policyErr.Code == managererrors.ErrorInternal {
 			message = policyErr.Message
 		}
-		return web.ApiResponse[struct{}]{}, withSandboxResourceContext(&web.ApiError{
+		return web.ApiResponse[struct{}]{}, withSandboxResourceName(&web.ApiError{
 			Code:    http.StatusInternalServerError,
 			Message: message,
-		}, sbx)
+		}, *failure.Resource)
 	}
 
 	return web.ApiResponse[struct{}]{Code: http.StatusNoContent}, nil

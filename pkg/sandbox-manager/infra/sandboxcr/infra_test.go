@@ -850,7 +850,7 @@ func TestInfra_CloneSandbox(t *testing.T) {
 		CheckPointID:     checkpointID,
 		WaitReadyTimeout: 30 * time.Second,
 	}
-	sbx, metrics, err := infraInstance.CloneSandbox(ctx, opts)
+	sbx, metrics, err := infraInstance.CloneSandbox(ctx, opts, nil)
 
 	// Verify results
 	require.NoError(t, err)
@@ -910,7 +910,7 @@ func TestInfra_CloneSandboxRetriesWaitReadyFailure(t *testing.T) {
 		CloneTimeout:            5 * time.Second,
 		ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever),
 	}
-	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
+	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts, nil)
 	require.NoError(t, err)
 	require.NotNil(t, sbx)
 	assert.Equal(t, 2, attempts)
@@ -968,7 +968,7 @@ func TestInfra_CloneSandboxDoesNotRetryCreateFailure(t *testing.T) {
 				CloneTimeout:            8 * time.Second,
 				ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever),
 			}
-			sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
+			sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts, nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.expectError)
 			assert.Nil(t, sbx)
@@ -1041,7 +1041,7 @@ func TestInfra_CloneSandboxDoesNotRetryCSIMountFailure(t *testing.T) {
 			},
 		},
 	}
-	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
+	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts, nil)
 	require.Error(t, err)
 	assert.Nil(t, sbx)
 	assert.Contains(t, err.Error(), "failed to perform csi mount")
@@ -1057,7 +1057,7 @@ func TestInfra_CloneSandboxTinyTimeoutStillAttempts(t *testing.T) {
 		CheckPointID:       "missing-checkpoint",
 		SkipWaitCheckpoint: true,
 		CloneTimeout:       RetryInterval / 2,
-	})
+	}, nil)
 
 	assert.Nil(t, sbx)
 	require.Error(t, err)

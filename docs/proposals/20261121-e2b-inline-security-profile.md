@@ -1,7 +1,7 @@
 ---
 title: E2B network and inline SecurityProfile annotations for sandboxes
 creation-date: 2026-11-21
-last-updated: 2026-12-02
+last-updated: 2026-12-03
 status: provisional
 ---
 
@@ -15,8 +15,8 @@ With `--e2b-network-annotation=true`, sandbox-manager stores those settings in t
 An explicit native SecurityProfile uses `agents.kruise.io/security-profile` with either flag setting.
 Agentio enforces E2B network policy when Sandbox policy discovery is enabled and outbound traffic is routed through its egress gateway.
 The sandbox-manager entrypoint selects the backend. The E2B API passes outbound destinations, internet access and per-domain header assignments to SandboxManager.
-A create request that supplies native rules or a profile asks the selected backend to parse that extension. The `sandboxcr` backend validates the combination with the common policy before template or checkpoint lookup. It prepares one modifier that applies the annotations and labels in the same write as the pool claim or checkpoint clone.
-SandboxManager passes the common policy to the delivered sandbox and deletes it if policy installation fails. Later reads and updates use the authorized sandbox. The `sandboxcr` backend selects the storage mode for those operations from the sandbox's recorded mode.
+A create request that supplies native rules or a profile asks the selected backend to parse that extension. SandboxManager passes the common policy and optional OpenKruise values to the backend. The `sandboxcr` backend validates them before template or checkpoint lookup and applies the annotations and labels in the same write as the pool claim or checkpoint clone.
+SandboxManager deletes the delivered sandbox if policy installation fails. On update, it looks up the sandbox in the caller's scope, verifies ownership and state, and applies the policy on that same sandbox. The `sandboxcr` backend selects storage for reads and updates from the sandbox's recorded mode.
 
 For example, a client sends this body to `POST /sandboxes`.
 

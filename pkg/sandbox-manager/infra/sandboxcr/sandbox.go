@@ -468,6 +468,10 @@ func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) (err err
 	return nil
 }
 
+func (s *Sandbox) GetResourceName() string { return s.Namespace + "/" + s.Name }
+
+func (s *Sandbox) IsReservedFailed() bool { return utils.IsReservedFailedSandbox(s.Labels) }
+
 func (s *Sandbox) GetState() (string, string) {
 	return utils.GetSandboxState(s.Sandbox)
 }

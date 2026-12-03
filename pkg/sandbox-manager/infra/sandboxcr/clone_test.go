@@ -888,7 +888,7 @@ func TestCloneSandboxMemoryPersistenceIsPersistedPerCreate(t *testing.T) {
 		CloneTimeout:      time.Second,
 		WaitReadyTimeout:  time.Second,
 		MemoryPersistence: ptr.To(false),
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, cloned)
 
@@ -1082,7 +1082,7 @@ func TestCloneSandbox_AdmissionReceivesPreparedResource(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			sbx, _, err := testInfra.CloneSandbox(t.Context(), opts)
+			sbx, _, err := testInfra.CloneSandbox(t.Context(), opts, nil)
 			require.Error(t, err)
 			assert.Nil(t, sbx)
 			assert.Contains(t, err.Error(), "sandbox create rejected")
@@ -1124,7 +1124,7 @@ func TestCloneSandbox_AdmissionQuotaExceededIsTerminalBeforeCreate(t *testing.T)
 	})
 	require.NoError(t, err)
 
-	sbx, _, err := testInfra.CloneSandbox(t.Context(), opts)
+	sbx, _, err := testInfra.CloneSandbox(t.Context(), opts, nil)
 	require.Error(t, err)
 	assert.Nil(t, sbx)
 	assert.Equal(t, managererrors.ErrorQuotaExceeded, managererrors.GetErrCode(err))
@@ -1165,7 +1165,7 @@ func TestInfraCloneSandbox_ModifierErrorStopsBeforeCreate(t *testing.T) {
 				return nil
 			},
 		},
-	})
+	}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), expectError)
 	assert.ErrorIs(t, err, modifierErr)
@@ -1238,7 +1238,7 @@ func TestCloneSandbox_ReleasesQuotaAfterKilledFailedCloneAllowsRetryWithFreshLoc
 			})
 			require.NoError(t, err)
 
-			sbx, metrics, err := testInfra.CloneSandbox(t.Context(), opts)
+			sbx, metrics, err := testInfra.CloneSandbox(t.Context(), opts, nil)
 			require.NoError(t, err)
 			require.NotNil(t, sbx)
 			assert.Equal(t, "clone-quota-release-2", sbx.GetName())
@@ -1298,7 +1298,7 @@ func TestCloneSandbox_ForeverReserveRetainsQuotaOnWaitReadyFailure(t *testing.T)
 	})
 	require.NoError(t, err)
 
-	sbx, _, err := testInfra.CloneSandbox(t.Context(), opts)
+	sbx, _, err := testInfra.CloneSandbox(t.Context(), opts, nil)
 	require.Error(t, err)
 	assert.Nil(t, sbx)
 	assert.Equal(t, managererrors.ErrorQuotaExceeded, managererrors.GetErrCode(err))
@@ -1351,7 +1351,7 @@ func TestCloneSandbox_AmbiguousCreateFailureRetainsAdmissionAndStopsRetry(t *tes
 	})
 	require.NoError(t, err)
 
-	sbx, metrics, err := testInfra.CloneSandbox(t.Context(), opts)
+	sbx, metrics, err := testInfra.CloneSandbox(t.Context(), opts, nil)
 	require.Error(t, err)
 	assert.Nil(t, sbx)
 	assert.Empty(t, metrics.CreationResults, "ambiguous Create responses have no attributable instance outcome")
@@ -1452,7 +1452,7 @@ func TestCloneSandbox_RetryAfterCreateUsesPublicIdentity(t *testing.T) {
 				return created, err
 			}
 
-			cloned, _, err := testInfra.CloneSandbox(t.Context(), opts)
+			cloned, _, err := testInfra.CloneSandbox(t.Context(), opts, nil)
 			if tt.wantRetry {
 				require.NoError(t, err)
 				require.Len(t, attempts, 2)
@@ -2226,7 +2226,7 @@ func TestCloneSandbox_WithRateLimiter(t *testing.T) {
 		WaitReadyTimeout: 30 * time.Second,
 	}
 
-	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
+	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts, nil)
 
 	assert.Nil(t, sbx, "sandbox should be nil when rate limited")
 	assert.Error(t, err, "should return error when rate limited")
@@ -3218,7 +3218,7 @@ func TestCloneSandboxAdmissionUsesPersistedLockString(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	sbx, _, err := testInfra.CloneSandbox(t.Context(), opts)
+	sbx, _, err := testInfra.CloneSandbox(t.Context(), opts, nil)
 	require.NoError(t, err)
 	require.NotNil(t, sbx)
 	require.NotEmpty(t, acquired)

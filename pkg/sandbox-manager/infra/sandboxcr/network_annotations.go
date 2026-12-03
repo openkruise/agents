@@ -131,14 +131,25 @@ func encodeHeaderRules(headers map[string]map[string]string) (string, error) {
 	return encodeInlineRules(rules)
 }
 
-// PrepareNetworkPolicy uses the configured mode for a newly delivered sandbox.
-func (i *Infra) PrepareNetworkPolicy(policy infra.SandboxNetworkConfig) (func(claim.Handle), error) {
-	return (openKruiseNetwork{annotations: i.networkPolicyAnnotations}).PrepareNetworkPolicy(policy)
+// ValidateNetworkDelivery checks the create policy before template or checkpoint lookup.
+func (i *Infra) ValidateNetworkDelivery(network infra.NetworkDelivery) error {
+	_, err := i.networkAnnotations(network)
+	return err
 }
 
-func (native openKruiseNetwork) PrepareNetworkPolicy(policy infra.SandboxNetworkConfig) (func(claim.Handle), error) {
-	if !native.annotations && len(policy.HeaderRules) > 0 && native.profile != "" {
-		return nil, errLegacyNetworkHeadersWithProfile
+func (i *Infra) networkAnnotations(network infra.NetworkDelivery) (map[string]string, error) {
+	policy := network.Policy
+	var profile string
+	var rules []agentsv1alpha1.SecurityRule
+	var err error
+	if network.OpenKruise != nil {
+		profile, rules, err = i.parseOpenKruiseNetwork(*network.OpenKruise, len(policy.HeaderRules) > 0)
+		if err != nil {
+			return nil, err
+		}
+		if !i.networkPolicyAnnotations && len(policy.HeaderRules) > 0 && profile != "" {
+			return nil, errLegacyNetworkHeadersWithProfile
+		}
 	}
 	// The E2B header rule budget also applies in annotation mode.
 	rulesJSON, err := encodeHeaderRules(policy.HeaderRules)
@@ -146,7 +157,7 @@ func (native openKruiseNetwork) PrepareNetworkPolicy(policy infra.SandboxNetwork
 		return nil, err
 	}
 	var networkJSON string
-	if native.annotations {
+	if i.networkPolicyAnnotations {
 		annotation, err := buildNetworkPolicyAnnotation(policy)
 		if err != nil {
 			return nil, err
@@ -158,23 +169,39 @@ func (native openKruiseNetwork) PrepareNetworkPolicy(policy infra.SandboxNetwork
 		networkJSON = string(raw)
 		rulesJSON = ""
 	}
-	if native.rules != nil {
-		rulesJSON, err = encodeInlineRules(native.rules)
+	if rules != nil {
+		rulesJSON, err = encodeInlineRules(rules)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	allowInternet := agentsv1alpha1.True
-	if !native.annotations && policy.AllowInternetAccess != nil && !*policy.AllowInternetAccess {
-		allowInternet = agentsv1alpha1.False
-	}
-	policyAnnotations := map[string]string{
+	return map[string]string{
 		agentsv1alpha1.AnnotationE2BNetwork:      networkJSON,
 		agentsv1alpha1.AnnotationSecurityRules:   rulesJSON,
-		agentsv1alpha1.AnnotationSecurityProfile: native.profile,
+		agentsv1alpha1.AnnotationSecurityProfile: profile,
+	}, nil
+}
+
+// withNetworkPolicy applies the policy in the claim or clone's existing persistence step.
+func (i *Infra) withNetworkPolicy(modifier func(claim.Handle) error, network *infra.NetworkDelivery) (func(claim.Handle) error, error) {
+	if network == nil {
+		return modifier, nil
 	}
-	return func(sbx claim.Handle) {
+	policyAnnotations, err := i.networkAnnotations(*network)
+	if err != nil {
+		return nil, err
+	}
+	allowInternet := agentsv1alpha1.True
+	if !i.networkPolicyAnnotations && network.Policy.AllowInternetAccess != nil && !*network.Policy.AllowInternetAccess {
+		allowInternet = agentsv1alpha1.False
+	}
+	return func(sbx claim.Handle) error {
+		if modifier != nil {
+			if err := modifier(sbx); err != nil {
+				return err
+			}
+		}
 		annotations := sbx.GetAnnotations()
 		if annotations == nil {
 			annotations = make(map[string]string)
@@ -195,6 +222,7 @@ func (native openKruiseNetwork) PrepareNetworkPolicy(policy infra.SandboxNetwork
 		labels[agentsv1alpha1.LabelAllowInternetAccess] = allowInternet
 		sbx.SetLabels(labels)
 		claim.MergePodLabels(sbx, map[string]string{agentsv1alpha1.LabelAllowInternetAccess: allowInternet})
+		return nil
 	}, nil
 }
 

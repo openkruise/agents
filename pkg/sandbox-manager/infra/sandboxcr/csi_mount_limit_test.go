@@ -162,7 +162,7 @@ func TestCloneSandbox_CSIMountLimit(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			sbx, _, err := testInfra.CloneSandbox(t.Context(), opts)
+			sbx, _, err := testInfra.CloneSandbox(t.Context(), opts, nil)
 			require.Error(t, err)
 			assert.Nil(t, sbx)
 			if tt.wantCreate {
