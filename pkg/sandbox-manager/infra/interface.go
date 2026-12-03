@@ -199,9 +199,16 @@ type SandboxNetworkConfig struct {
 	HeaderRules map[string]map[string]string
 }
 
-// NetworkPolicyPreparer prepares mutations that must be persisted with a new sandbox.
-type NetworkPolicyPreparer interface {
-	PrepareNetworkPolicy(policy SandboxNetworkConfig) (func(claim.Handle), error)
+// OpenKruiseNetworkOptions carries native profile or rule JSON for an explicit extension.
+type OpenKruiseNetworkOptions struct {
+	SecurityProfile *string
+	SecurityRules   *string
+}
+
+// NetworkDelivery is the network configuration supplied when claiming or cloning a sandbox.
+type NetworkDelivery struct {
+	Policy     SandboxNetworkConfig
+	OpenKruise *OpenKruiseNetworkOptions
 }
 
 var (
@@ -253,8 +260,8 @@ type Infrastructure interface {
 	// GetTemplate reports ErrorNotFound only when the backend determines the template is absent.
 	GetTemplate(ctx context.Context, namespace, name string) (TemplateInfo, error)
 	SelectSucceededCheckpoints(ctx context.Context, opts SelectSucceededCheckpointsOptions) ([]CheckpointInfo, error)
-	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions) (Sandbox, ClaimMetrics, error)
-	CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (Sandbox, CloneMetrics, error)
+	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions, network *NetworkDelivery) (Sandbox, ClaimMetrics, error)
+	CloneSandbox(ctx context.Context, opts CloneSandboxOptions, network *NetworkDelivery) (Sandbox, CloneMetrics, error)
 	DeleteCheckpoint(ctx context.Context, opts DeleteCheckpointOptions) error
 	CreateVolume(ctx context.Context, opts CreateVolumeOptions) (*VolumeInfo, error)
 	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]*VolumeInfo, error)
@@ -269,9 +276,13 @@ type Sandbox interface {
 	GetIP() string
 	// GetState returns a pkg/sandboxstate value and a backend diagnostic reason.
 	GetState() (string, string)
+	// IsReservedFailed reports whether this sandbox is retained for diagnosis after a failure.
+	IsReservedFailed() bool
 	// GetSandboxID returns the label-aware public Sandbox ID: the short ID from
 	// the sandbox-id label when assigned, otherwise the legacy namespace--name form.
 	GetSandboxID() string
+	// GetResourceName returns the backend identifier used in authorized error diagnostics.
+	GetResourceName() string
 	// GetRoute projects this sandbox into its gateway route; it is a pure
 	// delegate to sandboxroute.RouteFromSandbox.
 	GetRoute() (sandboxroute.Route, error)

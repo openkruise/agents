@@ -53,7 +53,7 @@ const noServerTimeout = 100 * 365 * 24 * time.Hour
 
 type createSandboxRequest struct {
 	models.NewSandboxRequest
-	network *sandboxmanager.NetworkDelivery
+	network *infra.NetworkDelivery
 }
 
 // mapInfraErrorToApiError converts an infra-layer error to an ApiError with the
@@ -360,11 +360,12 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (createSandboxR
 
 	profile := takeMetadataValue(request.Metadata, securityProfileMetadataKey)
 	rules := takeMetadataValue(request.Metadata, models.ExtensionKeySecurityRules)
-	var native infra.NetworkPolicyPreparer
+	var native *infra.OpenKruiseNetworkOptions
 	var nativeErr error
 	if profile != nil || rules != nil {
 		hasHeaderRules := request.Network != nil && len(request.Network.Rules) > 0
-		native, nativeErr = sc.manager.ParseOpenKruiseNetwork(profile, rules, hasHeaderRules)
+		native = &infra.OpenKruiseNetworkOptions{SecurityProfile: profile, SecurityRules: rules}
+		nativeErr = sc.manager.ValidateOpenKruiseNetwork(*native, hasHeaderRules)
 		// Malformed metadata is an extension error. Report a source conflict
 		// after timeout and destination checks, before translating headers.
 		if nativeErr != nil && !errors.Is(nativeErr, infra.ErrNetworkHeadersWithInlineRules) {
@@ -425,8 +426,8 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (createSandboxR
 		}
 	}
 	policy.HeaderRules = headerRules
-	request.network, err = sc.manager.PrepareNetworkDelivery(policy, native)
-	if err != nil {
+	request.network = &infra.NetworkDelivery{Policy: policy, OpenKruise: native}
+	if err := sc.manager.ValidateNetworkDelivery(*request.network); err != nil {
 		if apiErr := networkPolicyBadRequest(err); apiErr != nil {
 			return request, apiErr
 		}

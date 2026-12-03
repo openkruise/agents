@@ -367,21 +367,36 @@ func TestUpdateSandboxNetwork_ValidationError(t *testing.T) {
 	}
 }
 
-// TestUpdateSandboxNetwork_SandboxNotFound verifies that updating the network
-// of a non-existent sandbox returns an error.
-func TestUpdateSandboxNetwork_SandboxNotFound(t *testing.T) {
-	controller, _, teardown := Setup(t)
+func TestUpdateSandboxNetwork_SandboxNotVisible(t *testing.T) {
+	controller, client, teardown := Setup(t)
 	defer teardown()
 	user := adminTestUser()
 
-	resp, apiErr := controller.UpdateSandboxNetwork(NewRequest(t, nil, models.SandboxNetworkUpdateConfig{
-		AllowOut: []string{"1.2.3.4"},
-	}, map[string]string{
-		"sandboxID": "non-existent--sandbox",
-	}, user))
-	require.NotNil(t, apiErr)
-	assert.Contains(t, apiErr.Message, "Cannot get sandbox")
-	_ = resp
+	const original = `{"network":{"allowOut":["192.0.2.1"]}}`
+	annotations := map[string]string{agentsv1alpha1.AnnotationE2BNetwork: original}
+	other := CreateClaimedSandboxCR(t, controller, Namespace, "other-owner", "template", "another-owner", annotations)
+	reserved := CreateClaimedSandboxCR(t, controller, Namespace, "reserved", "template", user.ID.String(), annotations)
+	reserved.Labels[agentsv1alpha1.LabelSandboxReservedFailed] = agentsv1alpha1.True
+	require.NoError(t, client.Update(t.Context(), reserved))
+	failed := CreateClaimedSandboxCR(t, controller, Namespace, "failed", "template", user.ID.String(), annotations)
+	failed.Status.Phase = agentsv1alpha1.SandboxFailed
+	require.NoError(t, client.Status().Update(t.Context(), failed))
+
+	for _, name := range []string{"missing", other.Name, reserved.Name, failed.Name} {
+		t.Run(name, func(t *testing.T) {
+			id := Namespace + "--" + name
+			_, apiErr := controller.UpdateSandboxNetwork(NewRequest(t, nil, models.SandboxNetworkUpdateConfig{
+				AllowOut: []string{"192.0.2.2"},
+			}, map[string]string{"sandboxID": id}, user))
+			require.NotNil(t, apiErr)
+			require.Equal(t, http.StatusNotFound, apiErr.Code)
+			require.Contains(t, apiErr.Message, "Cannot get sandbox")
+			require.NotContains(t, apiErr.Message, "sandboxResource=")
+			if name != "missing" {
+				require.Equal(t, original, GetSandbox(t, id, client).Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+			}
+		})
+	}
 }
 
 // TestUpdateSandboxNetwork_Success verifies successful network updates,
@@ -469,13 +484,16 @@ func TestUpdateSandboxNetwork_Success(t *testing.T) {
 
 type commonPolicyBackend struct {
 	infra.Infrastructure
-	sandbox *commonPolicySandbox
+	sandbox  *commonPolicySandbox
+	delivery *infra.NetworkDelivery
+	lookups  []infra.GetSandboxOptions
 }
 
-func (b commonPolicyBackend) Build() infra.Infrastructure { return b }
+func (b *commonPolicyBackend) Build() infra.Infrastructure { return b }
 
-func (b commonPolicyBackend) ClaimSandbox(ctx context.Context, opts infra.ClaimSandboxOptions) (infra.Sandbox, infra.ClaimMetrics, error) {
-	sbx, metrics, err := b.Infrastructure.ClaimSandbox(ctx, opts)
+func (b *commonPolicyBackend) ClaimSandbox(ctx context.Context, opts infra.ClaimSandboxOptions, network *infra.NetworkDelivery) (infra.Sandbox, infra.ClaimMetrics, error) {
+	b.delivery = network
+	sbx, metrics, err := b.Infrastructure.ClaimSandbox(ctx, opts, nil)
 	if err != nil {
 		return nil, metrics, err
 	}
@@ -483,14 +501,19 @@ func (b commonPolicyBackend) ClaimSandbox(ctx context.Context, opts infra.ClaimS
 	return b.sandbox, metrics, nil
 }
 
-func (b commonPolicyBackend) GetSandbox(context.Context, infra.GetSandboxOptions) (infra.Sandbox, error) {
+func (b *commonPolicyBackend) GetSandbox(_ context.Context, opts infra.GetSandboxOptions) (infra.Sandbox, error) {
+	b.lookups = append(b.lookups, opts)
 	return b.sandbox, nil
 }
 
 type commonPolicySandbox struct {
 	infra.Sandbox
-	policy infra.SandboxNetworkConfig
+	policy       infra.SandboxNetworkConfig
+	resourceName string
+	writeErr     error
 }
+
+func (s *commonPolicySandbox) GetResourceName() string { return s.resourceName }
 
 func (s *commonPolicySandbox) SelectNetworkPolicy(context.Context) (*infra.SandboxNetworkConfig, error) {
 	return &s.policy, nil
@@ -501,6 +524,9 @@ func (s *commonPolicySandbox) CreateNetworkPolicy(ctx context.Context, policy in
 }
 
 func (s *commonPolicySandbox) UpdateNetworkPolicy(_ context.Context, policy infra.SandboxNetworkConfig) error {
+	if s.writeErr != nil {
+		return s.writeErr
+	}
 	s.policy = policy
 	return nil
 }
@@ -511,7 +537,7 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	const template = "test-common-policy"
 	defer CreateSandboxPool(t, fixture, template, 1)()
 	user := adminTestUser()
-	backend := commonPolicyBackend{Infrastructure: fixture.manager.GetInfra(), sandbox: &commonPolicySandbox{}}
+	backend := &commonPolicyBackend{Infrastructure: fixture.manager.GetInfra(), sandbox: &commonPolicySandbox{}}
 	manager, err := sandboxmanager.NewSandboxManagerBuilder(fixture.mgrOpts).
 		WithCustomInfra(func() (infra.Builder, error) { return backend, nil }).Build()
 	require.NoError(t, err)
@@ -526,11 +552,13 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	require.Equal(t, infra.SandboxNetworkConfig{
 		AllowOut: []string{"example.com"}, DenyOut: []string{"10.0.0.0/8"}, AllowInternetAccess: ptr.To(false),
 	}, backend.sandbox.policy)
+	require.Equal(t, &infra.NetworkDelivery{Policy: backend.sandbox.policy}, backend.delivery)
 	params := map[string]string{"sandboxID": created.Body.SandboxID}
 
 	_, apiErr = ctrl.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{"rules":{"example.com":[{"transform":{"headers":{"X-Test":"value"}}}]}}`), params, user))
 	require.Nil(t, apiErr)
 	require.Equal(t, map[string]map[string]string{"example.com": {"x-test": "value"}}, backend.sandbox.policy.HeaderRules)
+	require.Equal(t, []infra.GetSandboxOptions{{SandboxID: created.Body.SandboxID}}, backend.lookups)
 	described, apiErr := ctrl.DescribeSandbox(NewRequest(t, nil, nil, params, user))
 	require.Nil(t, apiErr)
 	require.Nil(t, described.Body.Network)
@@ -545,6 +573,12 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	_, apiErr = ctrl.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{"rules":{}}`), params, user))
 	require.Nil(t, apiErr)
 	require.Equal(t, map[string]map[string]string{}, backend.sandbox.policy.HeaderRules)
+
+	backend.sandbox.writeErr = fmt.Errorf("policy store unavailable")
+	_, apiErr = ctrl.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{}`), params, user))
+	require.NotNil(t, apiErr)
+	require.Equal(t, http.StatusInternalServerError, apiErr.Code)
+	require.NotContains(t, apiErr.Message, "sandboxResource=")
 
 	_, apiErr = ctrl.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
 		TemplateID: "missing-template", Metadata: map[string]string{securityProfileMetadataKey: "{}"},
@@ -675,6 +709,7 @@ func TestE2BNetworkAnnotationLifecycle(t *testing.T) {
 		}, params, user))
 		require.NotNil(t, apiErr)
 		require.Equal(t, http.StatusInternalServerError, apiErr.Code)
+		require.Contains(t, apiErr.Message, "sandboxResource="+sandbox.Namespace+"/"+sandbox.Name)
 		require.Equal(t, "{", GetSandbox(t, id, c).Annotations[agentsv1alpha1.AnnotationE2BNetwork])
 	})
 }

@@ -563,13 +563,11 @@ func TestPrepareNetworkPolicy(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := &Infra{networkPolicyAnnotations: tt.annotations}
-			var preparer infra.NetworkPolicyPreparer = backend
+			network := infra.NetworkDelivery{Policy: tt.policy}
 			if tt.profile != nil || tt.rules != nil {
-				native, err := backend.ParseOpenKruiseNetwork(tt.profile, tt.rules, len(tt.policy.HeaderRules) > 0)
-				require.NoError(t, err)
-				preparer = native
+				network.OpenKruise = &infra.OpenKruiseNetworkOptions{SecurityProfile: tt.profile, SecurityRules: tt.rules}
 			}
-			modifier, err := preparer.PrepareNetworkPolicy(tt.policy)
+			modifier, err := backend.withNetworkPolicy(nil, &network)
 			require.NoError(t, err)
 			sbx := AsSandbox(createTestSandboxWithDefaults("network-policy", "default"), nil)
 			sbx.Spec.Template = &corev1.PodTemplateSpec{}
@@ -579,7 +577,7 @@ func TestPrepareNetworkPolicy(t *testing.T) {
 				agentsv1alpha1.AnnotationSecurityRules:   previousRules,
 				"example.com/keep":                       "value",
 			}
-			modifier(sbx)
+			require.NoError(t, modifier(sbx))
 			for _, key := range []string{agentsv1alpha1.AnnotationE2BNetwork, agentsv1alpha1.AnnotationSecurityRules, agentsv1alpha1.AnnotationSecurityProfile} {
 				if want, found := tt.wantPolicy[key]; found {
 					assert.JSONEq(t, want, sbx.Annotations[key])

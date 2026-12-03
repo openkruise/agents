@@ -36,36 +36,34 @@ type inlineSecurityProfile struct {
 	Audit    []agentsv1alpha1.AuditAction          `json:"audit,omitempty"`
 }
 
-type openKruiseNetwork struct {
-	annotations bool
-	profile     string
-	rules       []agentsv1alpha1.SecurityRule
+// ValidateOpenKruiseNetwork checks extension syntax before general request validation.
+func (i *Infra) ValidateOpenKruiseNetwork(native infra.OpenKruiseNetworkOptions, hasHeaderRules bool) error {
+	_, _, err := i.parseOpenKruiseNetwork(native, hasHeaderRules)
+	return err
 }
 
-// ParseOpenKruiseNetwork decodes the reserved metadata before general request validation.
-func (i *Infra) ParseOpenKruiseNetwork(profile, rules *string, hasHeaderRules bool) (infra.NetworkPolicyPreparer, error) {
-	native := openKruiseNetwork{annotations: i.networkPolicyAnnotations}
-	if rules != nil {
-		parsed, err := parseInlineSecurityRules(*rules)
+func (i *Infra) parseOpenKruiseNetwork(native infra.OpenKruiseNetworkOptions, hasHeaderRules bool) (string, []agentsv1alpha1.SecurityRule, error) {
+	if native.SecurityRules != nil {
+		rules, err := parseInlineSecurityRules(*native.SecurityRules)
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
-		if !native.annotations && hasHeaderRules && profile == nil {
-			return nil, infra.ErrNetworkHeadersWithInlineRules
+		if native.SecurityProfile != nil {
+			return "", nil, fmt.Errorf("metadata keys %q and %q are mutually exclusive", agentsv1alpha1.E2BPrefix+"security-profile", agentsv1alpha1.MetadataKeySecurityRules)
 		}
-		native.rules = parsed
+		if !i.networkPolicyAnnotations && hasHeaderRules {
+			return "", nil, infra.ErrNetworkHeadersWithInlineRules
+		}
+		return "", rules, nil
 	}
-	if profile != nil {
-		if rules != nil {
-			return nil, fmt.Errorf("metadata keys %q and %q are mutually exclusive", agentsv1alpha1.E2BPrefix+"security-profile", agentsv1alpha1.MetadataKeySecurityRules)
-		}
-		value, err := parseInlineSecurityProfile(*profile)
+	if native.SecurityProfile != nil {
+		profile, err := parseInlineSecurityProfile(*native.SecurityProfile)
 		if err != nil {
-			return nil, fmt.Errorf("metadata %q: %w", agentsv1alpha1.E2BPrefix+"security-profile", err)
+			return "", nil, fmt.Errorf("metadata %q: %w", agentsv1alpha1.E2BPrefix+"security-profile", err)
 		}
-		native.profile = value
+		return profile, nil, nil
 	}
-	return native, nil
+	return "", nil, nil
 }
 
 func parseInlineSecurityProfile(raw string) (string, error) {

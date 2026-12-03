@@ -134,7 +134,7 @@ func TestCloneSandbox_ResolvesTransportAfterWaitReady(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			cloned, _, err := testInfra.CloneSandbox(t.Context(), opts)
+			cloned, _, err := testInfra.CloneSandbox(t.Context(), opts, nil)
 
 			if tt.wantErrPart != "" {
 				require.Error(t, err, "resolution must run after the refresh and reject the unusable stamp")

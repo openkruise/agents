@@ -851,7 +851,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 			if tt.claimCtx != nil {
 				claimCtx = tt.claimCtx(t.Context())
 			}
-			sbx, metrics, err := testInfra.ClaimSandbox(claimCtx, tt.options)
+			sbx, metrics, err := testInfra.ClaimSandbox(claimCtx, tt.options, nil)
 			if err == nil && tt.options.CreateOnNoStock && tt.available == 0 {
 				require.Equal(t, []infra.SandboxCreationResult{{UID: string(sbx.GetUID()), Namespace: sbx.GetNamespace(), Ready: true}}, metrics.CreationResults)
 			} else {
@@ -1740,7 +1740,7 @@ func TestInfraClaimSandboxReturnsErrorWhenLockContextCanceled(t *testing.T) {
 				Template:        existTemplate,
 				CreateOnNoStock: true,
 				ClaimTimeout:    100 * time.Millisecond,
-			})
+			}, nil)
 
 			require.Nil(t, got)
 			require.Error(t, err)
@@ -2091,7 +2091,7 @@ func TestInfraClaimSandbox_ModifierErrorDoesNotRetryCreate(t *testing.T) {
 				return nil
 			},
 		},
-	})
+	}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), expectError)
 	assert.ErrorIs(t, err, modifierErr)
@@ -2432,7 +2432,7 @@ func TestClaimSandbox_WaitReadyError(t *testing.T) {
 					ClaimTimeout:            time.Minute,
 					WaitReadyTimeout:        20 * time.Millisecond,
 					ReserveFailedSandboxFor: ptr.To(time.Duration(0)),
-				})
+				}, nil)
 				require.Error(t, err)
 				assert.Nil(t, claimed)
 				assert.Positive(t, metrics.WaitReady)
@@ -2574,7 +2574,7 @@ func TestClaimSandbox_CreateOnNoStockWaitReadyFailure(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			claimed, metrics, err := testInfra.ClaimSandbox(t.Context(), opts)
+			claimed, metrics, err := testInfra.ClaimSandbox(t.Context(), opts, nil)
 			var wantResults []infra.SandboxCreationResult
 			if tt.failedFirst {
 				wantResults = append(wantResults, infra.SandboxCreationResult{UID: createdUIDs[0], Namespace: "default"})
@@ -2659,7 +2659,7 @@ func TestClaimSandbox_CreateOnNoStockAmbiguousCreateFailureRetainsAdmissionAndSt
 	})
 	require.NoError(t, err)
 
-	claimed, metrics, err := testInfra.ClaimSandbox(t.Context(), opts)
+	claimed, metrics, err := testInfra.ClaimSandbox(t.Context(), opts, nil)
 	require.Error(t, err)
 	assert.Empty(t, metrics.CreationResults, "unknown Create responses must not imply instance startup failure")
 	assert.Nil(t, claimed)
@@ -2757,7 +2757,7 @@ func TestClaimSandboxMemoryPersistenceIsPersistedPerCreate(t *testing.T) {
 		MemoryPersistence: ptr.To(false),
 		WaitReadyTimeout:  time.Second,
 		ClaimTimeout:      time.Second,
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, claimed)
 
@@ -2795,7 +2795,7 @@ func TestInfraClaimSandboxAggregatesPickSandboxFailuresInError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			testInfra, _ := NewTestInfra(t)
-			_, metrics, err := testInfra.ClaimSandbox(t.Context(), tt.options)
+			_, metrics, err := testInfra.ClaimSandbox(t.Context(), tt.options, nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.expectError)
 			assert.Len(t, metrics.PickSandboxFailures, 1)
@@ -2828,7 +2828,7 @@ func TestInfraClaimSandboxContextCancelInterruptsBackoff(t *testing.T) {
 		User:         "test-user",
 		Template:     "test-template",
 		ClaimTimeout: 100 * time.Millisecond,
-	})
+	}, nil)
 	elapsed := time.Since(start)
 
 	require.Error(t, err)
@@ -2952,7 +2952,7 @@ func TestInfra_ClaimSandboxWithNamespace(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			testInfra, fc := NewTestInfra(t)
 			tt.setup(t, fc)
-			sbx, _, err := testInfra.ClaimSandbox(t.Context(), tt.options)
+			sbx, _, err := testInfra.ClaimSandbox(t.Context(), tt.options, nil)
 			require.NoError(t, err)
 			tt.postCheck(t, sbx)
 		})
@@ -3106,7 +3106,7 @@ func TestPickAnAvailableSandbox_PrefersMatchingRevision(t *testing.T) {
 			opts, err = claim.ValidateAndInitClaimOptions(opts)
 			require.NoError(t, err)
 
-			sbx, _, claimErr := testInfra.ClaimSandbox(t.Context(), opts)
+			sbx, _, claimErr := testInfra.ClaimSandbox(t.Context(), opts, nil)
 			require.NoError(t, claimErr)
 			require.NotNil(t, sbx)
 

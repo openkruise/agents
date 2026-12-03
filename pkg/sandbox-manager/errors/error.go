@@ -63,6 +63,16 @@ func (t *Error) Unwrap() error {
 	return t.cause
 }
 
+// NetworkPolicyError identifies a policy validation or write failure. Resource is
+// nil for validation and points to the authorized sandbox's diagnostic name on write.
+type NetworkPolicyError struct {
+	Err      error
+	Resource *string
+}
+
+func (e *NetworkPolicyError) Error() string { return e.Err.Error() }
+func (e *NetworkPolicyError) Unwrap() error { return e.Err }
+
 func GetErrCode(err error) ErrorCode {
 	var innerErr = &Error{}
 	ok := errors.As(err, &innerErr)
