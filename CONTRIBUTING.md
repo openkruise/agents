@@ -1,5 +1,22 @@
 # Contributing to OpenKruise Agents
 
+## AI Code Review Policy
+
+Every pull request (PR), including documentation and configuration changes, must undergo a local AI code review
+using the repository-provided [code-reviewer skill](.agents/skills/code-reviewer/SKILL.md) before submission.
+The review session must be separate from the development session.
+Load this skill in your coding assistant and review the complete PR diff against its target branch, not just
+uncommitted changes. Re-run the review after follow-up changes so the final PR is covered.
+
+All **Critical Issues** and **Warnings** must be resolved before submission and merge. Resolve each finding by
+fixing the code or adding a code comment explaining why the existing implementation is correct and no code change
+is needed. Dismissing a finding without a fix or an explanatory code comment does not count as resolution.
+
+AI review supplements, but never replaces, human review. Every PR author must personally read and understand all
+code changes in their PR, including AI-generated code, and is responsible for the code's correctness, security,
+maintainability, and overall quality. A passing AI review does not transfer that responsibility to the AI or to
+maintainers.
+
 ## Developing Environment
 
 As a contributor, if you want to make any contribution to OpenKruise Agents, we should reach an agreement on the
