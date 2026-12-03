@@ -31,6 +31,13 @@ the instance's retention. Traffic forwarding requires a running
 instance with an address. The existing route refresh protocol retains its
 deletion markers.
 
+A trusted lookup that detects conflicting instances under one public ID fails
+as a backend identity fault, preserving its cause and returning no candidate.
+Manager propagates an internal fault and the API maps it to 500; ordinary misses
+and ownership hiding retain their existing mappings. This does not add global
+conflict scanning or recovery. The follow-up shared-state implementation owns
+source validation, ordering, delete fences and general duplicate-ID protection.
+
 ## System Kubernetes dependencies
 
 Sandbox-manager assembles API-key storage, team namespace validation and short
