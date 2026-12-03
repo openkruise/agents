@@ -1996,6 +1996,38 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 		},
 	}
 
+	for _, operation := range []string{"claim", "clone"} {
+		t.Run(operation+" forwards explicit authorization and propagates merge failure", func(t *testing.T) {
+			origBuild, origMerge := csiutils.BuildStorageAuthAnnotation, csiutils.MergeStorageAuthAnnotation
+			t.Cleanup(func() {
+				csiutils.BuildStorageAuthAnnotation, csiutils.MergeStorageAuthAnnotation = origBuild, origMerge
+			})
+			buildCalls, mergeCalls := 0, 0
+			csiutils.BuildStorageAuthAnnotation = func(context.Context, ctrlclient.Client, []v1alpha1.CSIMountConfig) (string, string, error) {
+				buildCalls++
+				return "test-authorization", "generated", nil
+			}
+			csiutils.MergeStorageAuthAnnotation = func(explicit, generated string) (string, error) {
+				mergeCalls++
+				require.Equal(t, "explicit", explicit)
+				require.Equal(t, "generated", generated)
+				return "", fmt.Errorf("authorization merge failed")
+			}
+			request := baseRequest
+			request.Metadata = map[string]string{"test-authorization": "explicit"}
+			create := controller.createSandboxWithClone
+			if operation == "claim" {
+				create = controller.createSandboxWithClaim
+			}
+			_, apiErr := create(t.Context(), request, user, "")
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+			assert.Contains(t, apiErr.Message, "authorization merge failed")
+			assert.Equal(t, 1, buildCalls)
+			assert.Equal(t, 1, mergeCalls)
+		})
+	}
+
 	t.Run("hook returns error yields 500", func(t *testing.T) {
 		origHook := csiutils.BuildStorageAuthAnnotation
 		csiutils.BuildStorageAuthAnnotation = func(ctx context.Context, client ctrlclient.Client, mounts []v1alpha1.CSIMountConfig) (string, string, error) {
