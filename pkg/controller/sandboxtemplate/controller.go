@@ -141,7 +141,7 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 	if (v.Spec.BuildOptions != nil && len(v.Spec.BuildOptions.Steps) > 0) || (v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable) {
-		return r.reconcileExecution(ctx, v)
+		return r.reconcileBuild(ctx, v)
 	}
 	return ctrl.Result{}, r.setPhase(ctx, v, api.SandboxTemplatePhaseReady)
 }

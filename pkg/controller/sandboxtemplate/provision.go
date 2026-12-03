@@ -77,7 +77,7 @@ func (r *Reconciler) ensureBuildSandbox(ctx context.Context, version *api.Sandbo
 	} else if !apierrors.IsNotFound(err) {
 		return false, err
 	}
-	if identity.PodUID != "" || buildSandboxImage == "" || buildContainer(version.Spec.Template) == nil {
+	if identity.PodUID != "" || buildSandboxImage == "" || businessContainer(version.Spec.Template) == nil {
 		return false, nil
 	}
 	if err := r.Create(ctx, buildSandboxFor(version)); err != nil {
@@ -102,7 +102,7 @@ func (r *Reconciler) ensureBuildSandbox(ctx context.Context, version *api.Sandbo
 func buildSandboxFor(version *api.SandboxTemplate) *api.Sandbox {
 	labels := maps.Clone(version.Labels)
 	delete(labels, api.LabelTemplateName)
-	container := *buildContainer(version.Spec.Template).DeepCopy()
+	container := *businessContainer(version.Spec.Template).DeepCopy()
 	container.Image = buildSandboxImage
 	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: "blobs", MountPath: "/blobs"})
 	return &api.Sandbox{

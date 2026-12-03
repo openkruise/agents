@@ -128,7 +128,7 @@ func TestExecutionSnapshotBoundaries(t *testing.T) {
 			if tt.unboundPod {
 				session.podUID = ""
 			}
-			_, ready, err := r.executionSnapshot(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
+			_, ready, err := r.probeExecutionSandbox(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
 			require.False(t, ready)
 			if tt.interrupt {
 				require.ErrorIs(t, err, errExecutionInterrupted)
@@ -159,7 +159,7 @@ func TestExecutionStatusIdentityAndTerminalStates(t *testing.T) {
 			expected := version.DeepCopy()
 			tt.mutate(version)
 			r := modelReconciler(t, version)
-			err := r.executionStatus(t.Context(), expected, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "known result")
+			err := r.publishBuildCondition(t.Context(), expected, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "known result")
 			if tt.interrupt {
 				require.ErrorIs(t, err, errExecutionInterrupted)
 			} else {
@@ -414,7 +414,7 @@ func TestExecutionRequiresBusinessContainer(t *testing.T) {
 			} else {
 				version.Spec.Template.Spec.Containers[0].Name = "other"
 			}
-			_, err := r.reconcileExecution(t.Context(), version)
+			_, err := r.reconcileBuild(t.Context(), version)
 			require.ErrorContains(t, err, buildReasonInvalidDefinition)
 			current := &api.SandboxTemplate{}
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
@@ -444,7 +444,7 @@ func TestControllerStorageFailures(t *testing.T) {
 			return err
 		}},
 		{name: "execution result read", operation: "get", invoke: func(r *Reconciler, v *api.SandboxTemplate, _ *api.Sandbox) error {
-			return r.executionStatus(t.Context(), v, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "result")
+			return r.publishBuildCondition(t.Context(), v, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "result")
 		}},
 		{name: "capture read", operation: "get", invoke: func(r *Reconciler, v *api.SandboxTemplate, _ *api.Sandbox) error {
 			_, err := r.reconcileCapture(t.Context(), v)

@@ -158,7 +158,7 @@ func validateDraftSpec(spec agentsv1alpha1.SandboxTemplateSpec) field.ErrorList 
 	validationSpec.Template = spec.Template.DeepCopy()
 	for i, container := range spec.Template.Spec.Containers {
 		containerPath := p.Child("template", "spec", "containers").Index(i)
-		if draftContainerHasBuildInput(container) {
+		if containerHasWorkload(container) {
 			errs = append(errs, field.Forbidden(containerPath, "Draft cannot contain build input"))
 		}
 		if err := validateDraftResources(container.Resources); err != nil {
@@ -170,9 +170,9 @@ func validateDraftSpec(spec agentsv1alpha1.SandboxTemplateSpec) field.ErrorList 
 	return append(errs, validateSandboxTemplateSpec(validationSpec, p)...)
 }
 
-// draftContainerHasBuildInput reports whether the container already
+// containerHasWorkload reports whether the container already
 // carries the submitted workload.
-func draftContainerHasBuildInput(container v1.Container) bool {
+func containerHasWorkload(container v1.Container) bool {
 	return container.Image != "" ||
 		len(container.Command) > 0 ||
 		len(container.Args) > 0 ||

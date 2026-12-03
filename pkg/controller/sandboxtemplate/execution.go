@@ -90,7 +90,7 @@ type executionSession struct {
 	containerID string
 }
 
-func buildContainer(template *corev1.PodTemplateSpec) *corev1.Container {
+func businessContainer(template *corev1.PodTemplateSpec) *corev1.Container {
 	if template != nil {
 		for i := range template.Spec.Containers {
 			if template.Spec.Containers[i].Name == buildContainerName {
@@ -101,7 +101,7 @@ func buildContainer(template *corev1.PodTemplateSpec) *corev1.Container {
 	return nil
 }
 
-func (r *Reconciler) reconcileExecution(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
+func (r *Reconciler) reconcileBuild(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
 	condition := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
 	if condition != nil && condition.Reason == buildReasonProvisioned {
 		return r.reconcileCapture(ctx, version)
@@ -109,7 +109,7 @@ func (r *Reconciler) reconcileExecution(ctx context.Context, version *api.Sandbo
 	if condition != nil && !time.Now().Before(r.buildDeadline(condition)) {
 		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonTimeout, "The total build execution budget expired.")
 	}
-	if buildContainer(version.Spec.Template) == nil {
+	if businessContainer(version.Spec.Template) == nil {
 		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonInvalidDefinition, "The business runtime container is missing.")
 	}
 	// The pre-execution waits — sandbox binding, image binding, and image
@@ -134,7 +134,7 @@ func (r *Reconciler) reconcileExecution(ctx context.Context, version *api.Sandbo
 	// The reconcile worker runs the build synchronously; the queue serializes
 	// reconciles per Version key, and the first Running write refuses a
 	// replayed start, so a restart fails the build as Interrupted.
-	return ctrl.Result{}, r.runExecution(ctx, version)
+	return ctrl.Result{}, r.runBuild(ctx, version)
 }
 
 func (r *Reconciler) buildDeadline(started *metav1.Condition) time.Time {
@@ -146,10 +146,10 @@ func (r *Reconciler) buildDeadline(started *metav1.Condition) time.Time {
 }
 
 // failBuild writes the terminal Failed result for a build. The
-// first-Running-write guard inside executionStatus refuses to overwrite a
+// first-Running-write guard inside publishBuildCondition refuses to overwrite a
 // terminal result or a build started under a previous execution.
 func (r *Reconciler) failBuild(ctx context.Context, version *api.SandboxTemplate, reason, message string) error {
-	err := r.executionStatus(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, reason, message)
+	err := r.publishBuildCondition(ctx, version, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, reason, message)
 	return errors.Join(fmt.Errorf("build failed (%s): %s", reason, message), err)
 }
 
@@ -174,7 +174,7 @@ func buildFailure(err error) (reason, message string) {
 // complete and the execution container identity recorded. The check is
 // reentrant — every reconcile rebuilds the session from the durable
 // identity annotation, so the wait releases the worker instead of holding
-// it. The reads inside runExecution stay as backstops for state that
+// it. The reads inside runBuild stay as backstops for state that
 // regresses between this check and the execution.
 func (r *Reconciler) executionReady(ctx context.Context, version *api.SandboxTemplate) (bool, error) {
 	identity, err := parseExecutionIdentity(version.Annotations[executionIdentityAnnotation])
@@ -211,7 +211,7 @@ func (r *Reconciler) executionReady(ctx context.Context, version *api.SandboxTem
 		return false, errExecutionInterrupted
 	}
 	session.sandboxUID = box.UID
-	container, definition := buildContainer(box.Spec.Template), buildContainer(version.Spec.Template)
+	container, definition := businessContainer(box.Spec.Template), businessContainer(version.Spec.Template)
 	if container == nil || definition == nil {
 		return false, errExecutionInterrupted
 	}
@@ -228,7 +228,7 @@ func (r *Reconciler) executionReady(ctx context.Context, version *api.SandboxTem
 		return false, fmt.Errorf("compute build runtime revision: %w", err)
 	}
 	revision := utils.HashData(revisionData)
-	_, ready, err := r.executionSnapshot(ctx, session, definition.Image, revision)
+	_, ready, err := r.probeExecutionSandbox(ctx, session, definition.Image, revision)
 	if err == nil && !ready {
 		// The revision and generation gap names the in-place update the
 		// sandbox controller has not propagated yet.
@@ -247,10 +247,10 @@ func (r *Reconciler) executionReady(ctx context.Context, version *api.SandboxTem
 	return true, nil
 }
 
-func (r *Reconciler) runExecution(ctx context.Context, version *api.SandboxTemplate) error {
-	if err := r.executionStatus(ctx, version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonRunning, "Build execution started."); err != nil {
+func (r *Reconciler) runBuild(ctx context.Context, version *api.SandboxTemplate) error {
+	if err := r.publishBuildCondition(ctx, version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonRunning, "Build execution started."); err != nil {
 		if errors.Is(err, errExecutionInterrupted) {
-			// executionStatus copied the live state into *version when the
+			// publishBuildCondition copied the live state into *version when the
 			// guard fired. A build that already started (or completed) under
 			// a previous execution keeps its result; only an actively
 			// Running build gets marked Interrupted.
@@ -282,10 +282,10 @@ func (r *Reconciler) runExecution(ctx context.Context, version *api.SandboxTempl
 		return errors.Join(err, r.failBuild(finishCtx, version, reason, message))
 	}
 	// Pending stages stay False so capture retains the original build deadline.
-	return r.executionStatus(finishCtx, version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "All build steps completed; artifact capture is pending.")
+	return r.publishBuildCondition(finishCtx, version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "All build steps completed; artifact capture is pending.")
 }
 
-// executionStatus publishes one step of the build condition protocol and
+// publishBuildCondition publishes one step of the build condition protocol and
 // retries on conflict:
 //
 //	Pending -- Running (first write only) --> Building
@@ -296,7 +296,7 @@ func (r *Reconciler) runExecution(ctx context.Context, version *api.SandboxTempl
 // A terminal phase at the observed generation is immutable: another write
 // reports it back as done, except Running, which means the build already
 // started under a previous execution and fails as Interrupted.
-func (r *Reconciler) executionStatus(ctx context.Context, version *api.SandboxTemplate, phase api.SandboxTemplateBuildPhase, status metav1.ConditionStatus, reason, message string) error {
+func (r *Reconciler) publishBuildCondition(ctx context.Context, version *api.SandboxTemplate, phase api.SandboxTemplateBuildPhase, status metav1.ConditionStatus, reason, message string) error {
 	var lastConflict error
 	err := wait.ExponentialBackoffWithContext(ctx, retry.DefaultBackoff, func(ctx context.Context) (bool, error) {
 		current := &api.SandboxTemplate{}
@@ -418,10 +418,10 @@ func (r *Reconciler) readExecutionSandbox(ctx context.Context, session *executio
 	return box, nil
 }
 
-// executionSnapshot reports the provisioned Sandbox once its business
+// probeExecutionSandbox reports the provisioned Sandbox once its business
 // container runs the expected image revision; executionContainerReady
 // defines when that readiness is reached.
-func (r *Reconciler) executionSnapshot(ctx context.Context, session *executionSession, image, revision string) (*api.Sandbox, bool, error) {
+func (r *Reconciler) probeExecutionSandbox(ctx context.Context, session *executionSession, image, revision string) (*api.Sandbox, bool, error) {
 	box, err := r.readExecutionSandbox(ctx, session)
 	if err != nil {
 		return nil, false, err
@@ -528,10 +528,10 @@ func revisionConverged(pod *corev1.Pod, box *api.Sandbox, container *corev1.Cont
 		box.Status.ObservedGeneration >= box.Generation && box.Status.UpdateRevision == revision
 }
 
-func (r *Reconciler) waitExecutionSandbox(ctx context.Context, session *executionSession, image, revision string) (*api.Sandbox, error) {
+func (r *Reconciler) waitExecutionSandboxReady(ctx context.Context, session *executionSession, image, revision string) (*api.Sandbox, error) {
 	var box *api.Sandbox
 	err := wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
-		current, ready, err := r.executionSnapshot(ctx, session, image, revision)
+		current, ready, err := r.probeExecutionSandbox(ctx, session, image, revision)
 		if ready {
 			box = current
 		}
@@ -595,7 +595,7 @@ func (r *Reconciler) bindBuildRuntime(ctx context.Context, session *executionSes
 		if err != nil {
 			return false, err
 		}
-		container, definition := buildContainer(current.Spec.Template), buildContainer(version.Spec.Template)
+		container, definition := businessContainer(current.Spec.Template), businessContainer(version.Spec.Template)
 		if container == nil || definition == nil {
 			return false, errExecutionInterrupted
 		}
@@ -634,7 +634,7 @@ func (r *Reconciler) bindBuildRuntime(ctx context.Context, session *executionSes
 func (r *Reconciler) execute(ctx context.Context, session *executionSession, version *api.SandboxTemplate) error {
 	logger := logf.FromContext(ctx).WithValues("sandbox", client.ObjectKey{Namespace: session.namespace, Name: session.versionName})
 	logger.Info("waiting for build sandbox readiness", "stage", "placeholder")
-	box, err := r.waitExecutionSandbox(ctx, session, "", "")
+	box, err := r.waitExecutionSandboxReady(ctx, session, "", "")
 	if err != nil {
 		return fmt.Errorf("wait for placeholder sandbox readiness: %w", err)
 	}
@@ -646,14 +646,14 @@ func (r *Reconciler) execute(ctx context.Context, session *executionSession, ver
 	if err != nil {
 		return err
 	}
-	image := buildContainer(box.Spec.Template).Image
+	image := businessContainer(box.Spec.Template).Image
 	revisionData, err := json.Marshal(*box.Spec.Template)
 	if err != nil {
 		return fmt.Errorf("compute build runtime revision: %w", err)
 	}
 	revision := utils.HashData(revisionData)
 	logger.Info("waiting for build sandbox readiness", "stage", "submittedImage", "revision", revision)
-	box, err = r.waitExecutionSandbox(ctx, session, image, revision)
+	box, err = r.waitExecutionSandboxReady(ctx, session, image, revision)
 	if err != nil {
 		return fmt.Errorf("wait for submitted image revision: %w", err)
 	}
@@ -666,7 +666,7 @@ func (r *Reconciler) execute(ctx context.Context, session *executionSession, ver
 		return fmt.Errorf("configure build runtime transport: %w", err)
 	}
 	refresh := func(ctx context.Context) (*api.Sandbox, error) {
-		return r.waitExecutionSandbox(ctx, session, image, revision)
+		return r.waitExecutionSandboxReady(ctx, session, image, revision)
 	}
 	if _, err := runtimeclient.InitRuntime(ctx, box, runtimeconfig.InitRuntimeOptions{AccessToken: token}, refresh, rtOpts...); err != nil {
 		return fmt.Errorf("initialize build runtime: %w", err)
@@ -772,7 +772,7 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 		logf.FromContext(ctx).Info("waiting for recorded build execution identity")
 		return ctrl.Result{RequeueAfter: retryInterval}, nil
 	}
-	definition := buildContainer(version.Spec.Template)
+	definition := businessContainer(version.Spec.Template)
 	if definition == nil {
 		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureConflict, "The business runtime definition is missing.")
 	}
@@ -784,14 +784,14 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 		}
 		return ctrl.Result{}, err
 	}
-	if buildContainer(box.Spec.Template) == nil {
+	if businessContainer(box.Spec.Template) == nil {
 		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureConflict, "The provisioned business runtime is missing.")
 	}
 	revisionData, err := json.Marshal(*box.Spec.Template)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	box, ready, err := r.executionSnapshot(captureCtx, session, definition.Image, utils.HashData(revisionData))
+	box, ready, err := r.probeExecutionSandbox(captureCtx, session, definition.Image, utils.HashData(revisionData))
 	if err != nil {
 		if errors.Is(err, errExecutionInterrupted) {
 			return ctrl.Result{}, errors.Join(err, r.failBuild(ctx, version, buildReasonInterrupted, "The execution Pod or container was replaced before capture."))
@@ -805,7 +805,7 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 		return ctrl.Result{RequeueAfter: time.Until(deadline)}, nil
 	}
 	if version.Spec.Checkpoint == nil || !version.Spec.Checkpoint.Enable {
-		if err := r.executionStatus(ctx, version, api.SandboxTemplatePhaseReady, metav1.ConditionTrue, buildReasonProvisioned, "All declared build work completed."); err != nil {
+		if err := r.publishBuildCondition(ctx, version, api.SandboxTemplatePhaseReady, metav1.ConditionTrue, buildReasonProvisioned, "All declared build work completed."); err != nil {
 			return ctrl.Result{}, err
 		}
 		logf.FromContext(ctx).Info("build ready", "captureEnabled", false)

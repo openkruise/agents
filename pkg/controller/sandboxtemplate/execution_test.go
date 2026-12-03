@@ -639,7 +639,7 @@ func TestExecutionStatusPreservesKnownResult(t *testing.T) {
 	// A stale execution view cannot restart the build or overwrite the
 	// published result: the first Running write refuses the replay, and the
 	// known Provisioned result stays untouched.
-	_, err := r.reconcileExecution(t.Context(), stale)
+	_, err := r.reconcileBuild(t.Context(), stale)
 	require.NoError(t, err)
 	current := &api.SandboxTemplate{}
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
@@ -648,7 +648,7 @@ func TestExecutionStatusPreservesKnownResult(t *testing.T) {
 	terminal := api.SandboxTemplateStatus{Phase: api.SandboxTemplatePhaseFailed, ObservedGeneration: current.Generation, Conditions: []metav1.Condition{{Type: buildReadyCondition, Status: metav1.ConditionFalse, Reason: buildReasonInterrupted, ObservedGeneration: current.Generation, LastTransitionTime: metav1.NewTime(time.Now().Truncate(time.Second))}}}
 	current.Status = terminal
 	require.NoError(t, r.Status().Update(t.Context(), current))
-	require.NoError(t, r.executionStatus(t.Context(), stale, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInterrupted, "late failure"))
+	require.NoError(t, r.publishBuildCondition(t.Context(), stale, api.SandboxTemplatePhaseFailed, metav1.ConditionFalse, buildReasonInterrupted, "late failure"))
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 	require.Equal(t, terminal, current.Status)
 }
@@ -687,7 +687,7 @@ func TestExecutionStatusRetriesMetadataConflict(t *testing.T) {
 				}
 				return nil
 			}})
-			err := r.executionStatus(ctx, version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "known result")
+			err := r.publishBuildCondition(ctx, version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "known result")
 			if tt.wantError != nil {
 				require.ErrorIs(t, err, tt.wantError)
 			} else {
@@ -760,7 +760,7 @@ func TestBuildCaptureBoundaries(t *testing.T) {
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(box), currentBox))
 			currentBox.Annotations = map[string]string{api.AnnotationInitRuntimeRequest: `{"accessToken":"test-runtime-token"}`}
 			require.NoError(t, r.Update(t.Context(), currentBox))
-			_, err = r.reconcileExecution(t.Context(), version)
+			_, err = r.reconcileBuild(t.Context(), version)
 			require.NoError(t, err)
 			key := client.ObjectKey{Namespace: version.Namespace, Name: version.Name + "-checkpoint"}
 			checkpoint := &api.Checkpoint{}
@@ -791,7 +791,7 @@ func TestBuildCaptureBoundaries(t *testing.T) {
 				condition := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
 				condition.Reason, condition.LastTransitionTime = buildReasonRunning, started
 				require.NoError(t, r.Status().Update(t.Context(), version))
-				require.NoError(t, r.executionStatus(t.Context(), version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "known result"))
+				require.NoError(t, r.publishBuildCondition(t.Context(), version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "known result"))
 				require.True(t, started.Time.Equal(meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition).LastTransitionTime.Time))
 			}
 			_, err = r.reconcileCapture(t.Context(), version)
@@ -844,7 +844,7 @@ func TestBuildImageConvergence(t *testing.T) {
 			pod.Status = *desiredStatus
 			require.NoError(t, r.Status().Update(t.Context(), pod))
 			session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID}
-			_, ready, err := r.executionSnapshot(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
+			_, ready, err := r.probeExecutionSandbox(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
 			switch mode {
 			case "terminated container", "corrupt update state":
 				require.ErrorIs(t, err, errExecutionInterrupted)
@@ -937,7 +937,7 @@ func TestExecutionStatusRunningGuards(t *testing.T) {
 			version := modelFixtures()
 			tt.mutate(version)
 			r := modelReconciler(t, version)
-			err := r.executionStatus(t.Context(), version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonRunning, "start")
+			err := r.publishBuildCondition(t.Context(), version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonRunning, "start")
 			require.ErrorIs(t, err, errExecutionInterrupted)
 		})
 	}
@@ -1043,7 +1043,7 @@ func TestRunExecutionBoundaries(t *testing.T) {
 			defer cancel()
 			cancelExecution = cancel
 			tt.mutate(t, r, version, box, pod)
-			err := r.runExecution(ctx, version)
+			err := r.runBuild(ctx, version)
 			require.ErrorIs(t, err, tt.wantError)
 			if tt.wantStatusError != nil {
 				require.ErrorIs(t, err, tt.wantStatusError)
@@ -1136,7 +1136,7 @@ func TestExecutionSnapshotPodAccess(t *testing.T) {
 		failure := errors.New("pod read unavailable")
 		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), failGetFor(&corev1.Pod{}, failure))
 		session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: "pod-uid"}
-		_, _, err := r.executionSnapshot(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
+		_, _, err := r.probeExecutionSandbox(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
 		require.ErrorIs(t, err, failure)
 	})
 	t.Run("unrelated container statuses are skipped", func(t *testing.T) {
@@ -1145,7 +1145,7 @@ func TestExecutionSnapshotPodAccess(t *testing.T) {
 		pod.Status.ContainerStatuses = append([]corev1.ContainerStatus{sidecar}, pod.Status.ContainerStatuses...)
 		require.NoError(t, r.Status().Update(t.Context(), pod))
 		session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: "pod-uid"}
-		_, ready, err := r.executionSnapshot(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
+		_, ready, err := r.probeExecutionSandbox(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
 		require.NoError(t, err)
 		require.True(t, ready)
 	})
