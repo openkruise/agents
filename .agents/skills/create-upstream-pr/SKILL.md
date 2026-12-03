@@ -157,7 +157,16 @@ Do not proceed to creation until the user confirms.
 
 ### Step 7: Create the PR
 
-Once confirmed, create the PR using the `--body-file` pattern for safety:
+Before creating the PR, enforce the AI Code Review Policy in `CONTRIBUTING.md`:
+
+- Verify that a session separate from development used `.agents/skills/code-review/SKILL.md` to review the
+  final PR head against its target branch. Record the reviewed commit SHA.
+- Verify that all Critical Issues and Warnings are resolved through fixes or explanatory code comments.
+- Compare the reviewed SHA with `git rev-parse HEAD`. Stop if review evidence is missing, findings remain
+  unresolved, or the head has changed. Re-run the separate-session review after follow-up changes.
+
+User approval of the title and body does not replace this review.
+Once the user confirms and these checks pass, create the PR using the `--body-file` pattern for safety:
 
 ```bash
 cat > /tmp/pr-body.md << 'PR_EOF'

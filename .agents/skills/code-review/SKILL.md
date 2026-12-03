@@ -18,7 +18,7 @@ OpenKruise Agents is a CNCF subproject managing AI agent sandbox workloads on Ku
 
 ## Workflow
 
-1. Run `git diff` to see recent changes
+1. Run `git diff <base>...<head>` to see the complete PR diff
 2. Identify modified files and focus review scope
 3. Check code against project conventions
 4. Verify error handling and logging patterns

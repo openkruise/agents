@@ -14,6 +14,10 @@ anti-drift repair.
 - Repair runs only while the local Manager is primary, cancels on primary loss,
   and converges accounting to observed truth; it must not drain real sandboxes
   merely because usage exceeds a configured limit.
+- Enforce `running` quota limits on create, not resume. Resume may raise usage
+  above the limit. Reconciliation must record actual usage without draining
+  existing sandboxes; further creates remain blocked until usage falls below
+  the limit.
 - Keep quota spec parsing and validation storage-neutral. When changing
   dimensions, scopes, unlimited semantics, or runtime entry shape, update the
   implementation and tests together.
