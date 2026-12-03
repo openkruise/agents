@@ -3,7 +3,7 @@
 ## AI Code Review Policy
 
 Every pull request (PR), including documentation and configuration changes, must undergo a local AI code review
-using the repository-provided [code-reviewer skill](.agents/skills/code-reviewer/SKILL.md) before submission.
+using the repository-provided [code-review skill](.agents/skills/code-review/SKILL.md) before submission.
 The review session must be separate from the development session.
 Load this skill in your coding assistant and review the complete PR diff against its target branch, not just
 uncommitted changes. Re-run the review after follow-up changes so the final PR is covered.

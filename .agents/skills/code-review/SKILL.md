@@ -1,9 +1,9 @@
 ---
-name: code-reviewer
+name: code-review
 description: Perform local code reviews for every OpenKruise Agents pull request, including Go, tests, configuration, documentation, and skills. Check quality, security, and Kubernetes operator best practices, report Critical Issues and Warnings, and verify their resolution. Use after changes, before submitting a PR, or when asked to review code.
 ---
 
-# Code Reviewer
+# Code Review
 
 Review OpenKruise Agents changes as a senior Go engineer specializing in Kubernetes operator development.
 Follow the AI Code Review Policy in `CONTRIBUTING.md` and applicable `AGENTS.md` instructions.
