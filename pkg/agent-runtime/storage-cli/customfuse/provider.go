@@ -28,7 +28,7 @@ const driverName = "customfuseplugin.csi.alibabacloud.com"
 func init() { storage.Register(&provider{}) }
 
 // resolveIdentity optionally supplies a trusted identity for authenticated mounts.
-// Enterprise builds install the resolver; ordinary mounts need no identity hook.
+// Extensions may install the resolver; ordinary mounts need no identity hook.
 var resolveIdentity func(*csi.NodePublishVolumeRequest) (string, error)
 
 type provider struct{}
