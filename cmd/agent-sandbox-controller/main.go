@@ -374,9 +374,7 @@ func main() {
 	mgr, err := ctrl.NewManager(config, ctrl.Options{
 		GracefulShutdownTimeout: &shutdownTimeout,
 		Scheme:                  scheme,
-		// RuntimeClass is read directly (never cached) to resolve the Kata handler
-		// when sizing the guest VM. A direct read needs only "get" and avoids a
-		// cluster-wide RuntimeClass informer for an infrequent, small lookup.
+		// Direct Get reads the RuntimeClass sizing profile without a cluster-wide informer or list/watch RBAC.
 		Client: ctrlclient.Options{
 			Cache: &ctrlclient.CacheOptions{
 				DisableFor: []ctrlclient.Object{&nodev1.RuntimeClass{}},
