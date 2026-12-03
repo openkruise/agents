@@ -2938,6 +2938,7 @@ func TestSandboxLookupIdentityFault(t *testing.T) {
 				require.NotNil(t, deleteError)
 				assert.Equal(t, scenario.deleteStatus, deleteError.Code)
 				assert.Contains(t, deleteError.Message, "conflicting identities")
+				assert.NotContains(t, deleteError.Message, "reserved sandbox-id labels")
 			} else {
 				require.Nil(t, deleteError)
 				assert.Equal(t, scenario.deleteStatus, response.Code)

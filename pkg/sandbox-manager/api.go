@@ -239,7 +239,7 @@ func (m *SandboxManager) GetSandbox(ctx context.Context, user string, expectedSt
 		}
 		if errors.Is(err, infra.ErrSandboxIDAmbiguous) {
 			log.Error(err, "sandbox ID is ambiguous")
-			return nil, managererrors.WrapError(managererrors.ErrorInternal, err, "sandbox %s has conflicting identities: %v", opts.SandboxID, err)
+			return nil, managererrors.WrapError(managererrors.ErrorInternal, err, "sandbox %s has conflicting identities", opts.SandboxID)
 		}
 		log.Error(err, "failed to get sandbox from cache")
 		return nil, managererrors.NewError(managererrors.ErrorInternal, "failed to get sandbox %s: %v", opts.SandboxID, err)

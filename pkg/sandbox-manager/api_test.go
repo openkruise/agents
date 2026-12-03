@@ -914,7 +914,8 @@ func TestSandboxManager_GetSandbox(t *testing.T) {
 			expectError:       true,
 			expectedErrorCode: errors.ErrorInternal,
 			expectedState:     "",
-			expectMessage:     "duplicate reserved sandbox-id labels are unsupported",
+			expectMessage:     "conflicting identities",
+			absentMessage:     "duplicate reserved",
 			expectCause:       infracache.ErrSandboxIDAmbiguous,
 		},
 	}
