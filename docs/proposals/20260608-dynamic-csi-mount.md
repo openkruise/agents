@@ -884,3 +884,27 @@ Design notes:
 - [x] 2026-06-08: First draft based on internal production practice.
 - [ ] TODO: Upstream Issue + Proposal PR.
 - [ ] TODO: Community review and alpha landing.
+
+
+## Custom FUSE runtime extension
+
+The `csi-customfuse` runtime uses its own injection template, allowing a user
+mount client to coexist with the `csi` runtime. Injection orders `agent-runtime`,
+`csi`, then `csi-customfuse` independently of declaration order. The custom
+runtime reuses the CSI volume and workload-mount handling, and rejects duplicate
+container names rather than silently omitting part of the user template.
+It remains a separate injection template when built-in runtimes use AIO.
+
+The storage CLI registers `customfuseplugin.csi.alibabacloud.com` as a provider.
+Its parameters are opaque: it does not require object-storage fields such as
+`url` or `source`. The deployment must supply a compatible CSI Node service and
+make its socket visible to the caller at
+`/var/run/csi/sockets/customfuseplugin.csi.alibabacloud.com/csi.sock`.
+Container-name validation does not detect overlapping drivers or socket owners.
+
+An optional request-authorization merge hook receives explicit request metadata
+alongside generated metadata, consistently for E2B Claim/Clone and SandboxClaim.
+Without an installed hook, existing generated-metadata behavior is unchanged.
+Provider-specific authorization formats, identity resolution, and precedence
+policies remain outside the community implementation. This extension does not
+change checkpoint authorization inheritance or merge user containers into AIO.
