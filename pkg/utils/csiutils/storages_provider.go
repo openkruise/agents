@@ -179,7 +179,7 @@ var NodePublishVolumeEnricher func(ctx context.Context, mountRequest v1alpha1.CS
 var BuildStorageAuthAnnotation func(ctx context.Context, client ctrlclient.Client, mounts []v1alpha1.CSIMountConfig) (annotationKey string, annotationValue string, err error)
 
 // MergeStorageAuthAnnotation optionally combines request-supplied metadata with
-// generated metadata. Internal implementations own the format and precedence;
+// generated metadata. Hook implementations own the format and precedence;
 // nil preserves the community behavior of using the generated value.
 var MergeStorageAuthAnnotation func(explicit, generated string) (string, error)
 
