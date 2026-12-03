@@ -3522,6 +3522,7 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 				},
 				Spec: agentsv1alpha1.SandboxClaimSpec{
 					TemplateName: "test-template",
+					Annotations:  map[string]string{"security.agents.kruise.io/storage-auth": `[{"credentialProviderName":"custom"}]`},
 					DynamicVolumesMount: []agentsv1alpha1.CSIMountConfig{
 						{
 							PvName:     "test-pv-nas",
@@ -3533,6 +3534,12 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 				},
 			},
 			setup: func(t *testing.T) {
+				originalMerge := csiutils.MergeStorageAuthAnnotation
+				csiutils.MergeStorageAuthAnnotation = func(explicit, generated string) (string, error) {
+					require.JSONEq(t, `[{"credentialProviderName":"custom"}]`, explicit)
+					return generated[:len(generated)-1] + `,{"credentialProviderName":"custom"}]`, nil
+				}
+				t.Cleanup(func() { csiutils.MergeStorageAuthAnnotation = originalMerge })
 				// Register the BuildStorageAuthAnnotation hook to simulate enterprise deployment
 				csiutils.BuildStorageAuthAnnotation = func(_ context.Context, _ client.Client, mounts []agentsv1alpha1.CSIMountConfig) (string, string, error) {
 					type storageAuthItem struct {
@@ -3593,7 +3600,8 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 				var items []map[string]interface{}
 				err := json.Unmarshal([]byte(storageAuthVal), &items)
 				require.NoError(t, err, "storage-auth should be valid JSON")
-				assert.Len(t, items, 1, "Expected 1 storage auth item")
+				require.Len(t, items, 2)
+				assert.Equal(t, "custom", items[1]["credentialProviderName"])
 				assert.Equal(t, "my-cred-provider", items[0]["credentialProviderName"], "credentialProviderName mismatch")
 				attrs, ok := items[0]["attributes"].(map[string]interface{})
 				require.True(t, ok, "attributes should be a map")

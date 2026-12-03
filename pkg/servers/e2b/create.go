@@ -199,7 +199,9 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 
 	if csiMount != nil && csiutils.BuildStorageAuthAnnotation != nil {
 		var authErr error
-		storageAuthKey, storageAuthValue, authErr = csiutils.BuildStorageAuthAnnotation(ctx, sc.cache.GetClient(), request.Extensions.CSIMount.MountConfigs)
+		// Include explicit request authorization so generated mount metadata can be
+		// merged with it instead of overwriting independently configured providers.
+		storageAuthKey, storageAuthValue, authErr = csiutils.BuildRequestStorageAuthAnnotation(ctx, sc.cache.GetClient(), request.Extensions.CSIMount.MountConfigs, request.Metadata)
 		if authErr != nil {
 			log.Error(authErr, "failed to build storage auth annotation")
 			return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
@@ -293,7 +295,9 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 
 	if csiMount != nil && csiutils.BuildStorageAuthAnnotation != nil {
 		var authErr error
-		storageAuthKey, storageAuthValue, authErr = csiutils.BuildStorageAuthAnnotation(ctx, sc.cache.GetClient(), request.Extensions.CSIMount.MountConfigs)
+		// Include explicit request authorization so generated mount metadata can be
+		// merged with it instead of overwriting independently configured providers.
+		storageAuthKey, storageAuthValue, authErr = csiutils.BuildRequestStorageAuthAnnotation(ctx, sc.cache.GetClient(), request.Extensions.CSIMount.MountConfigs, request.Metadata)
 		if authErr != nil {
 			log.Error(authErr, "failed to build storage auth annotation")
 			return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
