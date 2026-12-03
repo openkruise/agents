@@ -516,6 +516,9 @@ fi
 if [[ "${PEER_MTLS_E2E:-}" != "true" ]]; then
     pytest_args+=(--ignore="$TEST_DIR/test_peer_mtls.py")
 fi
+if [[ "${VOLUME_E2E:-}" != "true" ]]; then
+    pytest_args+=(--ignore="$TEST_DIR/test_volumes.py")
+fi
 if [[ "$AUTH_DISABLED" == "true" ]]; then pytest_args+=(--ignore="$TEST_DIR/test_apikey.py"); fi
 
 # CI-only: write JUnit XML for the CI system to parse, and surface each

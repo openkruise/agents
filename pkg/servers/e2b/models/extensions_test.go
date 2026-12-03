@@ -1791,12 +1791,32 @@ func TestNewVolumeRequest_ParseExtensions(t *testing.T) {
 			expectWaitSec: 0,
 		},
 		{
-			name: "missing size header",
+			name: "missing size header leaves zero for the storage class default",
 			setupHeaders: func(h http.Header) {
 				h.Set(ExtensionHeaderVolumeStorageClass, "standard")
 				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
 			},
-			expectError: "invalid storage size",
+			expectSize: "0",
+			expectSC:   "standard",
+			expectAM:   "ReadWriteOnce",
+		},
+		{
+			name: "zero size rejected",
+			setupHeaders: func(h http.Header) {
+				h.Set(ExtensionHeaderVolumeSize, "0")
+				h.Set(ExtensionHeaderVolumeStorageClass, "standard")
+				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
+			},
+			expectError: "positive value",
+		},
+		{
+			name: "negative size rejected",
+			setupHeaders: func(h http.Header) {
+				h.Set(ExtensionHeaderVolumeSize, "-1Gi")
+				h.Set(ExtensionHeaderVolumeStorageClass, "standard")
+				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
+			},
+			expectError: "positive value",
 		},
 		{
 			name: "invalid size format",

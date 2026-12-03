@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"time"
 
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -243,8 +244,17 @@ type Infrastructure interface {
 	DeleteCheckpoint(ctx context.Context, opts DeleteCheckpointOptions) error
 	CreateVolume(ctx context.Context, opts CreateVolumeOptions) (*VolumeInfo, error)
 	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]*VolumeInfo, error)
+	// GetVolume resolves a volume by its ID in the given namespace. UserID is
+	// the caller: a volume owned by someone else yields a nil result with no
+	// error and the denial is logged; an unowned volume is accessible to any
+	// caller. A missing volume (including a PV without a bound PVC in the
+	// namespace) is reported as an ErrorNotFound domain error.
 	GetVolume(ctx context.Context, opts GetVolumeOptions) (*VolumeInfo, error)
 	DeleteVolume(ctx context.Context, opts DeleteVolumeOptions) error
+	// GetStorageClass reads a cluster StorageClass by name through the cache.
+	GetStorageClass(ctx context.Context, name string) (*storagev1.StorageClass, error)
+	// ListStorageClasses lists cluster StorageClasses through the cache.
+	ListStorageClasses(ctx context.Context) (*storagev1.StorageClassList, error)
 }
 
 type Sandbox interface {

@@ -1,0 +1,143 @@
+name: E2E for E2B Volume API
+
+on:
+  push:
+    branches:
+      - master
+      - release-*
+  pull_request:
+    paths:
+      - 'pkg/servers/e2b/volume*.go'
+      - 'pkg/servers/e2b/routes*.go'
+      - 'pkg/servers/e2b/models/volume.go'
+      - 'pkg/servers/e2b/models/extensions*.go'
+      - 'pkg/sandbox-manager/api*.go'
+      - 'pkg/sandbox-manager/infra/interface.go'
+      - 'pkg/sandbox-manager/infra/sandboxcr/volume*.go'
+      - 'test/e2b/test_volumes.py'
+      - 'test/e2b/assets/volume-storageclass.yaml'
+      - 'hack/setup-volume-e2e.sh'
+      - 'hack/run-e2b-e2e-test.sh'
+      - '.github/workflows/e2e-e2b-volume.yaml'
+  workflow_dispatch: { }
+
+# Declare default permissions as read only.
+permissions: read-all
+
+env:
+  GO_VERSION: '1.26'
+  KIND_VERSION: 'v0.22.0'
+  KIND_IMAGE: 'kindest/node:v1.32.0'
+  KIND_CLUSTER_NAME: 'ci-testing'
+  CONTROLLER_IMG: agent-sandbox-controller:latest
+  MANAGER_IMG: sandbox-manager:latest
+  GATEWAY_IMG: sandbox-gateway:latest
+
+jobs:
+  volume-api:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Setup Go
+        # zizmor: ignore[cache-poisoning] -- E2E validation only; no release artifacts are published.
+        uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Setup Kind Cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          node_image: ${{ env.KIND_IMAGE }}
+          cluster_name: ${{ env.KIND_CLUSTER_NAME }}
+          config: ./test/kind-conf.yaml
+          version: ${{ env.KIND_VERSION }}
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: false
+
+      # Retry transient GitHub runner resource failures (OOM / disk pressure) during image builds.
+      - name: Build images
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          timeout_minutes: 45
+          max_attempts: 3
+          retry_wait_seconds: 60
+          retry_on: error
+          shell: bash
+          on_retry_command: |
+            echo "Build images failed; pruning Docker state before retry..."
+            docker builder prune -af || true
+            docker system prune -f || true
+            df -h || true
+          command: |
+            make docker-build-manager
+            make docker-build-controller
+            make docker-build-sandbox-gateway
+            kind load docker-image --name=${KIND_CLUSTER_NAME} ${CONTROLLER_IMG} || { echo >&2 "error loading image: ${CONTROLLER_IMG}"; exit 1; }
+            docker rmi ${CONTROLLER_IMG}
+            kind load docker-image --name=${KIND_CLUSTER_NAME} ${MANAGER_IMG} || { echo >&2 "error loading image: ${MANAGER_IMG}"; exit 1; }
+            docker rmi ${MANAGER_IMG}
+            kind load docker-image --name=${KIND_CLUSTER_NAME} ${GATEWAY_IMG} || { echo >&2 "error loading image: ${GATEWAY_IMG}"; exit 1; }
+            docker rmi ${GATEWAY_IMG}
+
+      - name: Install csi-driver-host-path
+        run: bash hack/setup-volume-e2e.sh
+
+      - name: Install Kruise Agents with volume API enabled
+        run: |
+          {
+            echo ""
+            echo "# Enable the E2B volume API for test/e2b/test_volumes.py"
+            echo "- op: add"
+            echo "  path: /spec/template/spec/containers/0/args/-"
+            echo "  value: --e2b-enable-volume-api"
+          } >> config/sandbox-manager/configuration_patch.yaml
+          echo "deployment patch:"
+          cat config/sandbox-manager/configuration_patch.yaml
+          make deploy-agent-sandbox-controller
+          kubectl rollout status deployment/sandbox-controller-manager -n sandbox-system --timeout=5m
+          make deploy-sandbox-manager
+          make deploy-sandbox-gateway
+
+      - name: Run Volume E2E Tests
+        run: |
+          export KUBECONFIG=/home/runner/.kube/config
+          export E2B_DOMAIN=localhost
+          export E2B_API_KEY=some-api-key
+          export VOLUME_E2E=true
+          bash hack/run-e2b-e2e-test.sh \
+            --test-file test/e2b/test_volumes.py \
+            -m volume_api \
+            --manifests "test/e2b/assets/volume-storageclass.yaml" \
+            --pytest-extra-args "-s -x"
+
+      - name: Volume diagnostics
+        if: failure()
+        run: |
+          echo "=== PVCs and PVs ==="
+          kubectl get pvc,pv -A -o wide || true
+          echo "=== sandbox-system pods ==="
+          kubectl get pods -n sandbox-system -o wide || true
+          echo "=== hostpath driver pods ==="
+          kubectl get pods -n default -o wide || true
+          echo "=== sandbox-manager logs ==="
+          kubectl logs -n sandbox-system -l component=sandbox-manager --tail 2000 || true
+
+      - name: Upload volume E2E artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: volume-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test/e2b/reports/
+          if-no-files-found: warn

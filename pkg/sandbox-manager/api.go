@@ -25,13 +25,11 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
-	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/cache"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
@@ -318,24 +316,14 @@ func (m *SandboxManager) HasCheckpoint(ctx context.Context, opts infra.HasCheckp
 	return m.infra.HasCheckpoint(ctx, opts)
 }
 
-// GetOwnerOfVolume returns the owner (UserID) of the volume identified by volumeID (PV Name)
-// in the given namespace. Returns ("", false) if the volume is not found.
-func (m *SandboxManager) GetOwnerOfVolume(ctx context.Context, namespace, volumeID string) (string, bool) {
-	log := klog.FromContext(ctx)
-	pvcList := &corev1.PersistentVolumeClaimList{}
-	err := m.infra.GetCache().GetClient().List(ctx, pvcList,
-		client.InNamespace(namespace),
-		client.MatchingFields{cache.IndexVolumeName: volumeID},
-	)
-	if err != nil {
-		log.Error(err, "failed to list PVCs for volume ownership check", "namespace", namespace, "volumeID", volumeID)
-		return "", false
-	}
-	if len(pvcList.Items) == 0 {
-		log.Info("no PVC found for volume ownership check", "namespace", namespace, "volumeID", volumeID)
-		return "", false
-	}
-	return pvcList.Items[0].GetAnnotations()[v1alpha1.AnnotationOwner], true
+// GetStorageClass reads a cluster StorageClass by name through Infra.
+func (m *SandboxManager) GetStorageClass(ctx context.Context, name string) (*storagev1.StorageClass, error) {
+	return m.infra.GetStorageClass(ctx, name)
+}
+
+// ListStorageClasses lists cluster StorageClasses through Infra.
+func (m *SandboxManager) ListStorageClasses(ctx context.Context) (*storagev1.StorageClassList, error) {
+	return m.infra.ListStorageClasses(ctx)
 }
 
 // syncRoute syncs the sandbox route with peers.

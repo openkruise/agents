@@ -1,0 +1,29 @@
+# StorageClasses for the volume API E2E suite (test/e2b/test_volumes.py).
+# Immediate binding is required: the volume API rejects WaitForFirstConsumer
+# classes because volumes must bind without a consuming pod.
+# The default-storage-class annotation marks e2e-hostpath as the class used
+# when the storage-class header is omitted (test_volume_create_default_storage_class).
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: e2e-hostpath
+  annotations:
+    e2b.agents.kruise.io/default-storage-class: "true"
+provisioner: hostpath.csi.k8s.io
+volumeBindingMode: Immediate
+reclaimPolicy: Delete
+allowVolumeExpansion: false
+---
+# Carries the default-volume annotations exercised by
+# test_volume_create_storage_class_defaults.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: e2e-hostpath-defaults
+  annotations:
+    e2b.agents.kruise.io/default-volume-size: 2Gi
+    e2b.agents.kruise.io/default-volume-access-mode: ReadOnlyMany
+provisioner: hostpath.csi.k8s.io
+volumeBindingMode: Immediate
+reclaimPolicy: Delete
+allowVolumeExpansion: false

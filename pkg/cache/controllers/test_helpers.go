@@ -73,9 +73,10 @@ func (*stubCtrlCache) IndexField(_ context.Context, _ client.Object, _ string, _
 // informer that will never sync.
 func (*stubCtrlCache) WaitForCacheSync(_ context.Context) bool { return true }
 
-// GetInformer returns a nil informer and no error. cache.Run pre-warms the Pod
-// informer through it, but there is no real informer to sync in tests and the
-// caller discards the returned informer, checking only the error.
+// GetInformer returns a nil informer and no error. cache.Run pre-warms the Pod,
+// PersistentVolume and StorageClass informers through it, but there is no real
+// informer to sync in tests and the caller discards the returned informer,
+// checking only the error.
 func (*stubCtrlCache) GetInformer(_ context.Context, _ client.Object, _ ...ctrlcache.InformerGetOption) (ctrlcache.Informer, error) {
 	return nil, nil
 }

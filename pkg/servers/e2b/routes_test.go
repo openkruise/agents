@@ -19,6 +19,7 @@ package e2b
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -125,6 +126,40 @@ func (s *lookupKeyStorage) ListTeams(context.Context, *models.CreatedTeamAPIKey)
 
 func (s *lookupKeyStorage) FindTeamByName(context.Context, string) (*models.Team, bool, error) {
 	return nil, false, nil
+}
+
+func TestVolumeAPIRouteGating(t *testing.T) {
+	routes := []struct{ method, path string }{
+		{http.MethodPost, "/volumes"},
+		{http.MethodGet, "/volumes"},
+		{http.MethodGet, "/volumes/pv-test"},
+		{http.MethodDelete, "/volumes/pv-test"},
+		{http.MethodPost, "/volumes/connect"},
+		{http.MethodGet, adapters.CustomPrefix + "/api/volumes"},
+		{http.MethodPost, adapters.CustomPrefix + "/api/volumes/connect"},
+	}
+	for _, enable := range []bool{false, true} {
+		controller := NewController(ControllerOptions{
+			ReadyBeforeConfig: true,
+			KeyConfig:         &keys.Config{},
+			EnableVolumeAPI:   enable,
+		})
+		controller.registerRoutes()
+		for _, rt := range routes {
+			t.Run(fmt.Sprintf("enable=%v %s %s", enable, rt.method, rt.path), func(t *testing.T) {
+				req := httptest.NewRequest(rt.method, rt.path, nil)
+				w := httptest.NewRecorder()
+				controller.mux.ServeHTTP(w, req)
+				if enable {
+					// Registered routes reject with 503 before authentication
+					// while business admission is closed.
+					require.Equal(t, http.StatusServiceUnavailable, w.Code)
+				} else {
+					require.Equal(t, http.StatusNotFound, w.Code)
+				}
+			})
+		}
+	}
 }
 
 func TestConnectRouteTraceOperation(t *testing.T) {
@@ -697,10 +732,9 @@ func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "another-team"},
 	}))
 
-	// Create PVCs in each user's namespace.
-	// getNamespaceOfUser returns "" for admin (→ sandbox-system) and team.Name for others.
-	// The volumeID in the URL path maps to the PVC's VolumeName (PV name),
-	// which is indexed by cache.IndexVolumeName.
+	// Create PVCs in each user's namespace. Ownership resolves through the PVC
+	// volume-name index to the bound PVC's owner annotation; the volumeID in the
+	// URL path is the PV name.
 
 	// PVC owned by regular user in regular-team namespace
 	pvcOwnedByRegular := &corev1.PersistentVolumeClaim{
@@ -737,6 +771,44 @@ func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 		},
 	}
 	require.NoError(t, fc.Create(t.Context(), pvcOwnedByAdmin))
+
+	// A same-named PVC recreated after the original was deleted is the current
+	// binder of the PV and resolves through the volume-name index.
+	pvcRecreated := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pvc-recreated",
+			Namespace: "regular-team",
+			UID:       "uid-new",
+			Annotations: map[string]string{
+				v1alpha1.AnnotationOwner: regularUser.ID.String(),
+			},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-recreated-uid"},
+	}
+	require.NoError(t, fc.Create(t.Context(), pvcRecreated))
+
+	pvWithClaim := func(name, namespace, pvcName string) *corev1.PersistentVolume {
+		return &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: corev1.PersistentVolumeSpec{
+				ClaimRef: &corev1.ObjectReference{Namespace: namespace, Name: pvcName},
+			},
+		}
+	}
+	for _, pv := range []*corev1.PersistentVolume{
+		pvWithClaim("pv-regular-vol", "regular-team", "pvc-regular-user"),
+		pvWithClaim("pv-admin-vol", "sandbox-system", "pvc-admin-user"),
+		pvWithClaim("pv-stale-claim", "regular-team", "pvc-gone"),
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-recreated-uid"},
+			Spec: corev1.PersistentVolumeSpec{
+				ClaimRef: &corev1.ObjectReference{Namespace: "regular-team", Name: "pvc-recreated", UID: "uid-old"},
+			},
+		},
+		{ObjectMeta: metav1.ObjectMeta{Name: "pv-unclaimed"}},
+	} {
+		require.NoError(t, fc.Create(t.Context(), pv))
+	}
 
 	tests := []struct {
 		name         string
@@ -783,6 +855,28 @@ func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 			expectedMsg:  "Volume not found: pv-regular-vol",
 		},
 		{
+			name:         "unclaimed PV is not a volume",
+			apiKeyHeader: anotherUser.Key,
+			volumeID:     "pv-unclaimed",
+			expectError:  true,
+			expectedCode: http.StatusNotFound,
+			expectedMsg:  "Volume not found: pv-unclaimed",
+		},
+		{
+			name:         "PV whose claimed PVC is gone is not a volume",
+			apiKeyHeader: regularUser.Key,
+			volumeID:     "pv-stale-claim",
+			expectError:  true,
+			expectedCode: http.StatusNotFound,
+			expectedMsg:  "Volume not found: pv-stale-claim",
+		},
+		{
+			name:         "recreated PVC bound to the same PV resolves for its owner",
+			apiKeyHeader: regularUser.Key,
+			volumeID:     "pv-recreated-uid",
+			expectError:  false,
+		},
+		{
 			name:         "volume not found",
 			apiKeyHeader: InitKey,
 			volumeID:     "non-existent-volume",
@@ -826,11 +920,10 @@ func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 		})
 	}
 
-	// Mirror of the sandbox-side auth-disabled case: AnonymousUser is AdminKeyID and admin
-	// resolves to the empty namespace, so getNamespaceOfUser falls back to SystemNamespace
-	// (sandbox-system), where the AdminKeyID-owned volume lives. Dropping the former
-	// AnonymousUser.ID exemption therefore cannot regress the auth-disabled volume path.
-	// A dedicated Controller with keys=nil isolates this from the running server.
+	// Mirror of the sandbox-side auth-disabled case: AnonymousUser is AdminKeyID and
+	// pv-admin-vol resolves through the volume-name index to the AdminKeyID-owned PVC, so
+	// dropping the former AnonymousUser.ID exemption cannot regress the auth-disabled
+	// volume path. A dedicated Controller with keys=nil isolates this from the running server.
 	t.Run("auth disabled caller can access AdminKeyID-owned volume", func(t *testing.T) {
 		anonController := &Controller{manager: controller.manager, mgrOpts: controller.mgrOpts}
 
