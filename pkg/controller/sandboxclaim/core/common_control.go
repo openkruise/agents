@@ -458,7 +458,7 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 	}
 	if len(claim.Spec.DynamicVolumesMount) > 0 {
 		var err error
-		opts.CSIMount, storageAuthKey, storageAuthValue, err = c.buildCSIMountOptions(ctx, claim.Spec.DynamicVolumesMount)
+		opts.CSIMount, storageAuthKey, storageAuthValue, err = c.buildCSIMountOptions(ctx, claim.Spec.DynamicVolumesMount, claim.Spec.Annotations)
 		if err != nil {
 			return opts, err
 		}
@@ -524,7 +524,7 @@ func (c *commonControl) applyInitRuntimeOptions(ctx context.Context, opts *claim
 
 // buildCSIMountOptions generates CSI mount options and storage-auth annotation
 // metadata from the given mount configurations.
-func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agentsv1alpha1.CSIMountConfig) (*runtimeconfig.CSIMountOptions, string, string, error) {
+func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agentsv1alpha1.CSIMountConfig, annotations map[string]string) (*runtimeconfig.CSIMountOptions, string, string, error) {
 	logger := logf.FromContext(ctx)
 	csiMountOptions := make([]runtimeconfig.MountConfig, 0, len(mounts))
 	csiClient := csiutils.NewCSIMountHandler(c.cache.GetClient(), c.cache.GetAPIReader(), c.storageRegistry, utils.DefaultSandboxDeployNamespace)
@@ -559,7 +559,7 @@ func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agent
 	// storage authentication is enabled.
 	var storageAuthKey, storageAuthValue string
 	if csiutils.BuildStorageAuthAnnotation != nil {
-		storageAuthKey, storageAuthValue, err = csiutils.BuildStorageAuthAnnotation(ctx, c.cache.GetClient(), mounts)
+		storageAuthKey, storageAuthValue, err = csiutils.BuildRequestStorageAuthAnnotation(ctx, c.cache.GetClient(), mounts, annotations)
 		if err != nil {
 			logger.Error(err, "failed to build storage auth annotation")
 			return nil, "", "", fmt.Errorf("failed to build storage auth annotation: %v", err)

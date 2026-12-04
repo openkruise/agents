@@ -18,6 +18,7 @@ package sidecarutils
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"reflect"
@@ -2295,6 +2296,182 @@ func TestDoSidecarInjection_CAInjection(t *testing.T) {
 			}
 			if hasEnv != tt.expectCAInjected {
 				t.Errorf("main container %s env present: got %v, want %v", caEnvName, hasEnv, tt.expectCAInjected)
+			}
+		})
+	}
+}
+
+func TestInjectCsiCustomFuseRuntime(t *testing.T) {
+	csiCustomfuseConfig := `{
+		"mainContainer": {
+			"name": "",
+			"volumeMounts": [{"name": "mount-root", "mountPath": "/run/csi/mount-root", "mountPropagation": "HostToContainer"}]
+		},
+		"csiSidecar": [
+			{"name": "csi-customfuse-agent-sidecar", "image": "csi-customfuse-agent:v1", "args": ["--socket=/run/cnfs/customfuse-mounter.sock"], "restartPolicy": "Always", "securityContext": {"privileged": true}, "volumeMounts": [{"name": "mount-root", "mountPath": "/run/csi/mount-root", "mountPropagation": "Bidirectional"}]}
+		],
+		"volume": [{"name": "mount-root", "emptyDir": {}}]
+	}`
+
+	csiConfig := `{
+		"mainContainer": {
+			"name": "",
+			"volumeMounts": [{"name": "mount-root", "mountPath": "/run/csi/mount-root", "mountPropagation": "HostToContainer"}]
+		},
+		"csiSidecar": [
+			{"name": "csi-sidecar", "image": "csi-plugin:v1", "args": ["--driver=nas,oss,customfuse"]},
+			{"name": "csi-agent-sidecar", "image": "csi-agent:v1", "args": ["--socket=/run/cnfs/alinas-mounter.sock"]}
+		],
+		"volume": [{"name": "mount-root", "emptyDir": {}}]
+	}`
+
+	csiCustomfuseConfigWithCsiSidecar := `{
+		"mainContainer": {"name": "", "volumeMounts": [{"name": "mount-root", "mountPath": "/run/csi/mount-root", "mountPropagation": "HostToContainer"}]},
+		"csiSidecar": [
+			{"name": "csi-sidecar", "image": "customfuse-csi:v1", "args": ["--driver=customfuse"], "restartPolicy": "Always"},
+			{"name": "csi-customfuse-agent-sidecar", "image": "csi-customfuse-agent:v1", "args": ["--socket=/run/cnfs/customfuse-mounter.sock"], "restartPolicy": "Always", "securityContext": {"privileged": true}, "volumeMounts": [{"name": "mount-root", "mountPath": "/run/csi/mount-root", "mountPropagation": "Bidirectional"}]}
+		],
+		"volume": [{"name": "mount-root", "emptyDir": {}}]
+	}`
+
+	tests := []struct {
+		name                 string
+		runtimes             []agentsv1alpha1.RuntimeConfig
+		injectionConfigData  map[string]string
+		userConfigData       map[string]string
+		expectError          bool
+		errorContains        string
+		expectInitContainers []string
+	}{
+		{
+			name: "only csi-customfuse, self-contained config",
+			runtimes: []agentsv1alpha1.RuntimeConfig{
+				{Name: agentsv1alpha1.RuntimeConfigForInjectCsiCustomFuse},
+				{Name: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime},
+			},
+			injectionConfigData: map[string]string{
+				KEY_RUNTIME_INJECTION_CONFIG: `{"mainContainer":{"name":"","volumeMounts":[]},"csiSidecar":[{"name":"agent-runtime","image":"runtime:v1"}],"volume":[]}`,
+			},
+			userConfigData: map[string]string{
+				KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: csiCustomfuseConfigWithCsiSidecar,
+			},
+			expectError:          false,
+			expectInitContainers: []string{"agent-runtime", "csi-sidecar", "csi-customfuse-agent-sidecar"},
+		},
+		{
+			name: "csi + csi-customfuse, no name overlap",
+			runtimes: []agentsv1alpha1.RuntimeConfig{
+				{Name: agentsv1alpha1.RuntimeConfigForInjectCsiMount},
+				{Name: agentsv1alpha1.RuntimeConfigForInjectCsiCustomFuse},
+				{Name: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime},
+			},
+			injectionConfigData: map[string]string{
+				KEY_CSI_INJECTION_CONFIG:     csiConfig,
+				KEY_RUNTIME_INJECTION_CONFIG: `{"mainContainer":{"name":"","volumeMounts":[]},"csiSidecar":[{"name":"agent-runtime","image":"runtime:v1"}],"volume":[]}`,
+			},
+			userConfigData: map[string]string{
+				KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: csiCustomfuseConfig,
+			},
+			expectError:          false,
+			expectInitContainers: []string{"agent-runtime", "csi-sidecar", "csi-agent-sidecar", "csi-customfuse-agent-sidecar"},
+		},
+		{
+			name: "csi + csi-customfuse, csi-customfuse config includes csi-sidecar → error",
+			runtimes: []agentsv1alpha1.RuntimeConfig{
+				{Name: agentsv1alpha1.RuntimeConfigForInjectCsiMount},
+				{Name: agentsv1alpha1.RuntimeConfigForInjectCsiCustomFuse},
+				{Name: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime},
+			},
+			injectionConfigData: map[string]string{
+				KEY_CSI_INJECTION_CONFIG:     csiConfig,
+				KEY_RUNTIME_INJECTION_CONFIG: `{"mainContainer":{"name":"","volumeMounts":[]},"csiSidecar":[{"name":"agent-runtime","image":"runtime:v1"}],"volume":[]}`,
+			},
+			userConfigData: map[string]string{
+				KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: csiCustomfuseConfigWithCsiSidecar,
+			},
+			expectError:   true,
+			errorContains: "conflicts",
+		},
+		{
+			name: "only csi-customfuse, no user config → error",
+			runtimes: []agentsv1alpha1.RuntimeConfig{
+				{Name: agentsv1alpha1.RuntimeConfigForInjectCsiCustomFuse},
+			},
+			injectionConfigData: map[string]string{},
+			userConfigData:      nil,
+			expectError:         true,
+			errorContains:       "not found",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sandbox := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
+				Spec: agentsv1alpha1.SandboxSpec{
+					Runtimes: tt.runtimes,
+				},
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "main", Image: "app:v1"},
+					},
+				},
+			}
+
+			mergedConfig := make(map[string]string)
+			maps.Copy(mergedConfig, tt.injectionConfigData)
+			if tt.userConfigData != nil {
+				maps.Copy(mergedConfig, tt.userConfigData)
+			}
+
+			_, err := injectRuntimeSidecars(context.Background(), sandbox, pod, mergedConfig, nil)
+			if tt.expectError {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tt.errorContains)
+				}
+				if !strings.Contains(err.Error(), tt.errorContains) {
+					t.Fatalf("expected error containing %q, got %q", tt.errorContains, err.Error())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			actualNames := make([]string, 0, len(pod.Spec.InitContainers))
+			for _, ic := range pod.Spec.InitContainers {
+				actualNames = append(actualNames, ic.Name)
+			}
+			if !reflect.DeepEqual(actualNames, tt.expectInitContainers) {
+				t.Errorf("init containers: got %v, want %v", actualNames, tt.expectInitContainers)
+			}
+
+			// Both runtimes must share one volume and one workload mount path.
+			if len(pod.Spec.Volumes) != 1 || pod.Spec.Volumes[0].Name != "mount-root" {
+				t.Fatalf("expected one shared mount-root volume, got %v", pod.Spec.Volumes)
+			}
+			mounts := pod.Spec.Containers[0].VolumeMounts
+			if len(mounts) != 1 || mounts[0].Name != "mount-root" || mounts[0].MountPath != "/run/csi/mount-root" {
+				t.Fatalf("unexpected workload mounts: %v", mounts)
+			}
+			if mounts[0].MountPropagation == nil || *mounts[0].MountPropagation != corev1.MountPropagationHostToContainer {
+				t.Errorf("workload mount must receive propagated mounts: %v", mounts[0])
+			}
+			var config SidecarInjectConfig
+			if err := json.Unmarshal([]byte(tt.userConfigData[KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG]), &config); err != nil {
+				t.Fatal(err)
+			}
+			// Preserve the custom client's command, privileges, restart policy,
+			// and mount propagation rather than checking container names alone.
+			for _, expected := range config.Sidecars {
+				for _, actual := range pod.Spec.InitContainers {
+					if actual.Name == expected.Name && !reflect.DeepEqual(actual, expected) {
+						t.Errorf("sidecar %s changed during injection: got %+v, want %+v", expected.Name, actual, expected)
+					}
+				}
 			}
 		})
 	}

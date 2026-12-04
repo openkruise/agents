@@ -32,6 +32,7 @@ import (
 	"github.com/golang/protobuf/proto"
 
 	"github.com/openkruise/agents/pkg/agent-runtime/mountpath"
+	_ "github.com/openkruise/agents/pkg/agent-runtime/storage-cli/customfuse"
 	"github.com/openkruise/agents/pkg/agent-runtime/storage-cli/link"
 	"github.com/openkruise/agents/pkg/agent-runtime/storage-cli/mountfinder"
 	"github.com/openkruise/agents/pkg/agent-runtime/storage-cli/storage"
