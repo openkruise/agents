@@ -18,6 +18,7 @@ package sandboxcr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -304,6 +306,15 @@ func TestCreateSelectNetworkPolicy_RoundTrip(t *testing.T) {
 			expectDenyOut:  []string{"8.8.4.4/32"},
 		},
 		{
+			name: "legacy policy preserves IPv4-mapped IPv6 destinations",
+			network: infra.SandboxNetworkConfig{
+				AllowOut: []string{"::ffff:192.0.2.10"},
+				DenyOut:  []string{"::ffff:192.0.2.0/120"},
+			},
+			expectAllowOut: []string{"::ffff:192.0.2.10/128"},
+			expectDenyOut:  []string{"::ffff:192.0.2.0/120"},
+		},
+		{
 			name: "FQDN only round-trip preserves domains",
 			network: infra.SandboxNetworkConfig{
 				AllowOut: []string{"api.example.com"},
@@ -366,7 +377,9 @@ func TestCreateSelectNetworkPolicy_RoundTrip(t *testing.T) {
 // (replace semantics) also preserves denyOut in whitelist mode and FQDN entries.
 func TestUpdateSelectNetworkPolicy_RoundTrip(t *testing.T) {
 	infraInstance, fc := NewTestInfra(t)
+	infraInstance.networkPolicyAnnotations = true
 
+	// This existing sandbox still uses TrafficPolicy after the default changes.
 	sbx := createTestSandbox("network-update-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
 	CreateSandboxWithStatus(t, fc, sbx)
 
@@ -455,13 +468,11 @@ func TestUpdateSelectNetworkPolicy_RoundTrip(t *testing.T) {
 	assert.Nil(t, result, "after clearing all rules, SelectNetworkPolicy should return nil")
 }
 
-// TestUpdateSecurityRules verifies the annotation replacement contract: a
-// non-empty value is written, the same value is a no-op, and an empty value
-// removes the annotation.
-func TestUpdateSecurityRules(t *testing.T) {
+func TestUpdateSelectNetworkPolicy_ExistingAnnotation(t *testing.T) {
 	infraInstance, fc := NewTestInfra(t)
-
-	sbx := createTestSandbox("security-rules-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
+	sbx := createTestSandbox("existing-network-annotation", "test-user", agentsv1alpha1.SandboxRunning, true)
+	// The current default is legacy, but this sandbox was delivered in annotation mode.
+	sbx.Annotations[agentsv1alpha1.AnnotationE2BNetwork] = `{"network":{"allowOut":["192.0.2.10"]}}`
 	CreateSandboxWithStatus(t, fc, sbx)
 
 	var sandbox infra.Sandbox
@@ -471,6 +482,134 @@ func TestUpdateSecurityRules(t *testing.T) {
 			SandboxID: sandboxid.Resolve(sbx),
 			Namespace: sbx.Namespace,
 		})
+		return err == nil
+	}, time.Second, 10*time.Millisecond)
+
+	network, err := sandbox.SelectNetworkPolicy(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, &infra.SandboxNetworkConfig{AllowOut: []string{"192.0.2.10"}}, network)
+
+	policy := infra.SandboxNetworkConfig{DenyOut: []string{"198.51.100.0/24"}}
+	require.NoError(t, sandbox.UpdateNetworkPolicy(t.Context(), policy))
+	network, err = sandbox.SelectNetworkPolicy(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, &policy, network)
+
+	var policies agentsv1alpha1.TrafficPolicyList
+	require.NoError(t, fc.List(t.Context(), &policies, ctrlclient.InNamespace(sbx.Namespace)))
+	require.Empty(t, policies.Items)
+}
+
+func TestEncodeNetworkHeaderRules(t *testing.T) {
+	encoded, err := encodeHeaderRules(map[string]map[string]string{
+		"b.example.com": {"x-b": "2", "x-a": "1"},
+		"a.example.com": {"x-e2e-trace": "abc"},
+	})
+	require.NoError(t, err)
+	require.JSONEq(t, `[
+		{"name":"e2b-rules-a.example.com-7653e495","match":[{"domains":["a.example.com"]}],"actions":{"headerManipulation":{"set":[{"name":"x-e2e-trace","value":"abc"}]}}},
+		{"name":"e2b-rules-b.example.com-cd59d56f","match":[{"domains":["b.example.com"]}],"actions":{"headerManipulation":{"set":[{"name":"x-a","value":"1"},{"name":"x-b","value":"2"}]}}}
+	]`, encoded)
+}
+
+func TestPrepareNetworkPolicy(t *testing.T) {
+	const previousProfile = `{"tcpRules":[{"name":"previous","match":[{"ports":[80]}],"action":"Deny"}]}`
+	const previousNetwork = `{"network":{"allowOut":["192.0.2.10"]}}`
+	const previousRules = `[{"name":"previous","match":[{"domains":["api.example.com"]}],"actions":{"block":{"statusCode":403}}}]`
+	tests := []struct {
+		name         string
+		annotations  bool
+		profile      *string
+		rules        *string
+		policy       infra.SandboxNetworkConfig
+		wantPolicy   map[string]string
+		wantInternet string
+	}{
+		{
+			name:        "annotation policy replaces pooled policy",
+			annotations: true,
+			policy: infra.SandboxNetworkConfig{
+				AllowInternetAccess: ptr.To(false),
+			},
+			profile: ptr.To(`{"tcpRules":[{"name":"current","match":[{"ports":[443]}],"action":"Deny"}]}`),
+			wantPolicy: map[string]string{
+				agentsv1alpha1.AnnotationSecurityProfile: `{"tcpRules":[{"name":"current","match":[{"ports":[443]}],"action":"Deny"}]}`,
+				agentsv1alpha1.AnnotationE2BNetwork:      `{"allowInternetAccess":false,"network":{}}`,
+			},
+			wantInternet: agentsv1alpha1.True,
+		},
+		{
+			name: "legacy policy replaces pooled policy",
+			policy: infra.SandboxNetworkConfig{
+				AllowInternetAccess: ptr.To(false),
+			},
+			rules: ptr.To(`[{"name":"current","match":[{"domains":["api.example.com"]}],"actions":{"block":{"statusCode":403}}}]`),
+			wantPolicy: map[string]string{
+				agentsv1alpha1.AnnotationSecurityRules: `[{"name":"current","match":[{"domains":["api.example.com"]}],"actions":{"block":{"statusCode":403}}}]`,
+			},
+			wantInternet: agentsv1alpha1.False,
+		},
+		{
+			name:         "annotation mode stamps an empty policy and clears previous rules",
+			annotations:  true,
+			wantPolicy:   map[string]string{agentsv1alpha1.AnnotationE2BNetwork: `{"network":{}}`},
+			wantInternet: agentsv1alpha1.True,
+		},
+		{
+			name:         "delivery without policy clears the old annotations",
+			wantInternet: agentsv1alpha1.True,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := &Infra{networkPolicyAnnotations: tt.annotations}
+			network := infra.NetworkDelivery{Policy: tt.policy}
+			if tt.profile != nil || tt.rules != nil {
+				network.OpenKruise = &infra.OpenKruiseNetworkOptions{SecurityProfile: tt.profile, SecurityRules: tt.rules}
+			}
+			modifier, err := backend.withNetworkPolicy(nil, &network)
+			require.NoError(t, err)
+			sbx := AsSandbox(createTestSandboxWithDefaults("network-policy", "default"), nil)
+			sbx.Spec.Template = &corev1.PodTemplateSpec{}
+			sbx.Annotations = map[string]string{
+				agentsv1alpha1.AnnotationSecurityProfile: previousProfile,
+				agentsv1alpha1.AnnotationE2BNetwork:      previousNetwork,
+				agentsv1alpha1.AnnotationSecurityRules:   previousRules,
+				"example.com/keep":                       "value",
+			}
+			require.NoError(t, modifier(sbx))
+			for _, key := range []string{agentsv1alpha1.AnnotationE2BNetwork, agentsv1alpha1.AnnotationSecurityRules, agentsv1alpha1.AnnotationSecurityProfile} {
+				if want, found := tt.wantPolicy[key]; found {
+					assert.JSONEq(t, want, sbx.Annotations[key])
+				} else {
+					assert.NotContains(t, sbx.Annotations, key)
+				}
+			}
+			assert.Equal(t, "value", sbx.Annotations["example.com/keep"])
+			assert.Equal(t, tt.wantInternet, sbx.Labels[agentsv1alpha1.LabelAllowInternetAccess])
+			assert.Equal(t, tt.wantInternet, sbx.GetPodLabels()[agentsv1alpha1.LabelAllowInternetAccess])
+		})
+	}
+}
+
+// TestUpdateSecurityRules verifies the annotation replacement contract: a
+// non-empty value is written, the same value is a no-op, and an empty value
+// removes the annotation.
+func TestUpdateSecurityRules(t *testing.T) {
+	infraInstance, fc := NewTestInfra(t)
+
+	sbx := createTestSandbox("security-rules-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
+	CreateSandboxWithStatus(t, fc, sbx)
+
+	var sandbox *Sandbox
+	require.Eventually(t, func() bool {
+		found, err := infraInstance.GetSandbox(t.Context(), infra.GetSandboxOptions{
+			SandboxID: sandboxid.Resolve(sbx),
+			Namespace: sbx.Namespace,
+		})
+		if err == nil {
+			sandbox = found.(*Sandbox)
+		}
 		return err == nil
 	}, time.Second, 10*time.Millisecond)
 
@@ -484,23 +623,102 @@ func TestUpdateSecurityRules(t *testing.T) {
 	const rulesA = `[{"name":"a"}]`
 	const rulesB = `[{"name":"b"}]`
 
-	require.NoError(t, sandbox.UpdateSecurityRules(t.Context(), rulesA))
+	require.NoError(t, sandbox.updateSecurityRules(t.Context(), rulesA))
 	v, ok := readAnnotation()
 	require.True(t, ok)
 	assert.Equal(t, rulesA, v)
 
 	// Replacement overwrites.
-	require.NoError(t, sandbox.UpdateSecurityRules(t.Context(), rulesB))
+	require.NoError(t, sandbox.updateSecurityRules(t.Context(), rulesB))
 	v, _ = readAnnotation()
 	assert.Equal(t, rulesB, v)
 
 	// Empty value removes the annotation.
-	require.NoError(t, sandbox.UpdateSecurityRules(t.Context(), ""))
+	require.NoError(t, sandbox.updateSecurityRules(t.Context(), ""))
 	_, ok = readAnnotation()
 	assert.False(t, ok, "empty value must remove the annotation")
 
 	// Removing again is a no-op, not an error.
-	require.NoError(t, sandbox.UpdateSecurityRules(t.Context(), ""))
+	require.NoError(t, sandbox.updateSecurityRules(t.Context(), ""))
+}
+
+func TestUpdateAnnotationValue(t *testing.T) {
+	const annotation = agentsv1alpha1.AnnotationE2BNetwork
+	const otherAnnotation = "example.com/other"
+	editErr := errors.New("edit failed")
+	tests := []struct {
+		name        string
+		edit        func(string) (string, error)
+		conflict    bool
+		wantErr     error
+		wantSeen    []string
+		wantUpdates int
+		wantValue   string
+		wantOther   string
+	}{
+		{
+			name:      "edit error skips write",
+			edit:      func(string) (string, error) { return "discarded", editErr },
+			wantErr:   editErr,
+			wantSeen:  []string{"initial"},
+			wantValue: "initial",
+			wantOther: "before",
+		},
+		{
+			name:      "unchanged value skips write",
+			edit:      func(current string) (string, error) { return current, nil },
+			wantSeen:  []string{"initial"},
+			wantValue: "initial",
+			wantOther: "before",
+		},
+		{
+			name:        "conflict reapplies edit to latest value",
+			edit:        func(current string) (string, error) { return current + "-edited", nil },
+			conflict:    true,
+			wantSeen:    []string{"initial", "concurrent"},
+			wantUpdates: 2,
+			wantValue:   "concurrent-edited",
+			wantOther:   "concurrent",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sbx := createTestSandboxWithDefaults("network-annotation", "default")
+			sbx.ResourceVersion = "1"
+			sbx.Annotations = map[string]string{
+				annotation:      "initial",
+				otherAnnotation: "before",
+			}
+			key := ctrlclient.ObjectKeyFromObject(sbx)
+			updates := 0
+			testCache, fc := newRetryUpdateTestCache(t, sbx, sbx.DeepCopy(), func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.UpdateOption) error {
+				updates++
+				if tt.conflict && updates == 1 {
+					var latest agentsv1alpha1.Sandbox
+					require.NoError(t, c.Get(ctx, key, &latest))
+					latest.Annotations[annotation] = "concurrent"
+					latest.Annotations[otherAnnotation] = "concurrent"
+					require.NoError(t, c.Update(ctx, &latest))
+				}
+				return c.Update(ctx, obj, opts...)
+			})
+
+			sandbox := AsSandbox(sbx.DeepCopy(), testCache)
+			var seen []string
+			err := sandbox.updateAnnotationValue(t.Context(), annotation, func(current string) (string, error) {
+				seen = append(seen, current)
+				return tt.edit(current)
+			})
+			require.ErrorIs(t, err, tt.wantErr)
+			assert.Equal(t, tt.wantSeen, seen)
+			assert.Equal(t, tt.wantUpdates, updates)
+
+			var stored agentsv1alpha1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), key, &stored))
+			assert.Equal(t, tt.wantValue, stored.Annotations[annotation])
+			assert.Equal(t, tt.wantOther, stored.Annotations[otherAnnotation])
+		})
+	}
 }
 
 // TestUpdateNetworkPolicy_CreateWhenNoExisting verifies that UpdateNetworkPolicy

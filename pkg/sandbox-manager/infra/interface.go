@@ -190,10 +190,31 @@ type VolumeInfo struct {
 	VolumeID string `json:"volumeID,omitempty"`
 }
 
+// SandboxNetworkConfig describes outbound access and request header assignments by domain.
 type SandboxNetworkConfig struct {
-	AllowOut []string
-	DenyOut  []string
+	AllowOut            []string
+	DenyOut             []string
+	AllowInternetAccess *bool
+	// On update, nil preserves assignments and an empty map clears them.
+	HeaderRules map[string]map[string]string
 }
+
+// OpenKruiseNetworkOptions carries native profile or rule JSON for an explicit extension.
+type OpenKruiseNetworkOptions struct {
+	SecurityProfile *string
+	SecurityRules   *string
+}
+
+// NetworkDelivery is the network configuration supplied when claiming or cloning a sandbox.
+type NetworkDelivery struct {
+	Policy     SandboxNetworkConfig
+	OpenKruise *OpenKruiseNetworkOptions
+}
+
+var (
+	ErrNetworkHeadersWithInlineRules   = errors.New("network header rules conflict with inline security rules")
+	ErrNetworkHeadersWithInlineProfile = errors.New("network header rules conflict with an inline security profile")
+)
 
 type Builder interface {
 	Build() Infrastructure
@@ -239,8 +260,8 @@ type Infrastructure interface {
 	// GetTemplate reports ErrorNotFound only when the backend determines the template is absent.
 	GetTemplate(ctx context.Context, namespace, name string) (TemplateInfo, error)
 	SelectSucceededCheckpoints(ctx context.Context, opts SelectSucceededCheckpointsOptions) ([]CheckpointInfo, error)
-	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions) (Sandbox, ClaimMetrics, error)
-	CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (Sandbox, CloneMetrics, error)
+	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions, network *NetworkDelivery) (Sandbox, ClaimMetrics, error)
+	CloneSandbox(ctx context.Context, opts CloneSandboxOptions, network *NetworkDelivery) (Sandbox, CloneMetrics, error)
 	DeleteCheckpoint(ctx context.Context, opts DeleteCheckpointOptions) error
 	CreateVolume(ctx context.Context, opts CreateVolumeOptions) (*VolumeInfo, error)
 	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]*VolumeInfo, error)
@@ -255,9 +276,13 @@ type Sandbox interface {
 	GetIP() string
 	// GetState returns a pkg/sandboxstate value and a backend diagnostic reason.
 	GetState() (string, string)
+	// IsReservedFailed reports whether this sandbox is retained for diagnosis after a failure.
+	IsReservedFailed() bool
 	// GetSandboxID returns the label-aware public Sandbox ID: the short ID from
 	// the sandbox-id label when assigned, otherwise the legacy namespace--name form.
 	GetSandboxID() string
+	// GetResourceName returns the backend identifier used in authorized error diagnostics.
+	GetResourceName() string
 	// GetRoute projects this sandbox into its gateway route; it is a pure
 	// delegate to sandboxroute.RouteFromSandbox.
 	GetRoute() (sandboxroute.Route, error)
@@ -298,13 +323,12 @@ type Sandbox interface {
 	Request(ctx context.Context, method, path string, port int, body io.Reader) (*http.Response, error) // Make a request to the Sandbox
 	CSIMount(ctx context.Context, driver string, request string) error                                  // request is string config for csi.NodePublishVolumeRequest
 	CreateCheckpoint(ctx context.Context, opts CreateCheckpointOptions) (string, error)
-	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error // Create TrafficPolicy CR for the sandbox
-	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error // Update (replace) existing TrafficPolicy CR with new config
-	SelectNetworkPolicy(ctx context.Context) (*SandboxNetworkConfig, error)      // Query current TrafficPolicy CR and return the effective config
-	// UpdateSecurityRules replaces the sandbox's normalized inline
-	// security-rules annotation with rulesJSON; an empty value removes the
-	// annotation. The write is conflict-retried.
-	UpdateSecurityRules(ctx context.Context, rulesJSON string) error
+	// CreateNetworkPolicy completes network policy installation for a new sandbox.
+	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
+	// UpdateNetworkPolicy replaces destination lists and updates header rules when supplied.
+	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
+	// SelectNetworkPolicy returns the sandbox's current outbound destinations.
+	SelectNetworkPolicy(ctx context.Context) (*SandboxNetworkConfig, error)
 }
 
 type CheckpointInfo struct {

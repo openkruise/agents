@@ -101,7 +101,7 @@ func NewSandboxManagerBuilder(opts config.SandboxManagerOptions) *SandboxManager
 	}
 }
 
-func (b *SandboxManagerBuilder) WithSandboxInfra() *SandboxManagerBuilder {
+func (b *SandboxManagerBuilder) WithSandboxInfra(networkPolicyAnnotations bool) *SandboxManagerBuilder {
 	b.useSandboxInfra = true
 	b.buildInfraFunc = func() (infra.Builder, error) {
 		mgr, health, err := infracache.NewControllerManagerWithHealth(b.opts.RestConfig, infracache.CacheScope{
@@ -120,6 +120,7 @@ func (b *SandboxManagerBuilder) WithSandboxInfra() *SandboxManagerBuilder {
 		b.instance.systemKube = systemKubernetesFromCluster(mgr)
 		b.instance.systemCluster = nil
 		return sandboxcr.NewInfraBuilder(b.opts).
+			WithNetworkPolicyAnnotations(networkPolicyAnnotations).
 			WithCache(cache).
 			WithRouteReader(b.instance.proxy).
 			WithAPIReader(mgr.GetAPIReader()).

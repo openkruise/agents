@@ -52,10 +52,8 @@ type Controller struct {
 	domain     string
 	keyCfg     *keys.Config
 
-	// mgrOpts is handed to the sandbox-manager builder unchanged. It also carries
-	// the system namespace the API handlers fall back to, so it is the single
-	// place a manager-level knob has to be threaded through.
-	mgrOpts config.SandboxManagerOptions
+	mgrOpts        config.SandboxManagerOptions
+	managerBuilder *sandboxmanager.SandboxManagerBuilder
 	// runtimeTLSBundle is the client TLS bundle for reaching TLS-capable
 	// agent-runtimes; nil disables runtime TLS for this manager, so every
 	// sandbox is served over the legacy plaintext paths.
@@ -103,8 +101,10 @@ type ControllerOptions struct {
 	// KeyConfig configures API key storage. Nil disables E2B authentication.
 	KeyConfig *keys.Config
 
-	// Manager is passed to the sandbox-manager builder unchanged.
+	// Manager supplies the bind address, default namespace and quota settings used by the API.
 	Manager config.SandboxManagerOptions
+	// ManagerBuilder must have its sandbox backend selected before Init.
+	ManagerBuilder *sandboxmanager.SandboxManagerBuilder
 	// RuntimeTLSBundle is the client TLS bundle used to reach TLS-capable
 	// agent-runtimes during claim and clone post-processing. Nil keeps every
 	// runtime call on the legacy plaintext paths.
@@ -127,6 +127,7 @@ func NewController(opts ControllerOptions) *Controller {
 		maxTimeout:        opts.MaxTimeout,
 		keyCfg:            opts.KeyConfig,
 		mgrOpts:           opts.Manager,
+		managerBuilder:    opts.ManagerBuilder,
 		runtimeTLSBundle:  opts.RuntimeTLSBundle,
 		peerSecurity:      opts.PeerSecurity,
 		configSource:      opts.ConfigSource,
@@ -158,11 +159,13 @@ func (sc *Controller) Init(ctx context.Context) error {
 	if sc.configSource == nil {
 		return errors.New("ConfigSource is required")
 	}
+	if sc.managerBuilder == nil {
+		return errors.New("ManagerBuilder is required")
+	}
 	log := klog.FromContext(ctx)
 	log.Info("init controller")
 
-	sandboxManager, err := sandboxmanager.NewSandboxManagerBuilder(sc.mgrOpts).
-		WithSandboxInfra().
+	sandboxManager, err := sc.managerBuilder.
 		WithMemberlistPeers().
 		WithPeerSecurity(sc.peerSecurity).
 		WithRequestAdapter(sc.adapter).

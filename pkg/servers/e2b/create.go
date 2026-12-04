@@ -19,6 +19,7 @@ package e2b
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -34,7 +35,6 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
-	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
 	"github.com/openkruise/agents/pkg/utils"
@@ -51,9 +51,17 @@ import (
 // request and stays well within time.Duration's int64 range (max ~292 years).
 const noServerTimeout = 100 * 365 * 24 * time.Hour
 
+type createSandboxRequest struct {
+	models.NewSandboxRequest
+	network *infra.NetworkDelivery
+}
+
 // mapInfraErrorToApiError converts an infra-layer error to an ApiError with the
 // appropriate HTTP status code based on managererrors.ErrorCode.
 func mapInfraErrorToApiError(err error) *web.ApiError {
+	if apiErr := networkPolicyBadRequest(err); apiErr != nil {
+		return apiErr
+	}
 	// The create API maps validation/lookups to 400, quota misses to 403, and
 	// everything else to 500.
 	switch managererrors.GetErrCode(err) {
@@ -99,7 +107,7 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 		return web.ApiResponse[*models.Sandbox]{}, apiErr
 	}
 	namespace := sc.getNamespaceOfUser(user)
-	log.Info("create sandbox request received", "request", request)
+	log.Info("create sandbox request received", "templateID", request.TemplateID, "namespace", namespace)
 	hasTemplate, err := sc.manager.HasTemplate(ctx, infra.HasTemplateOptions{
 		Namespace: namespace,
 		Name:      request.TemplateID,
@@ -136,7 +144,7 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	}
 }
 
-func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models.NewSandboxRequest, user *models.CreatedTeamAPIKey, domain string) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
+func (sc *Controller) createSandboxWithClaim(ctx context.Context, request createSandboxRequest, user *models.CreatedTeamAPIKey, domain string) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
 	if request.Extensions.Name != "" || request.Extensions.GenerateName != "" {
 		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
 			Code:    http.StatusBadRequest,
@@ -158,8 +166,8 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 		MemoryPersistence: request.AutoPauseMemory,
 		AccessToken:       config.NewDefaultAccessToken(),
 		Modifier: func(sbx claim.Handle) error {
-			sc.basicSandboxCreateModifier(ctx, sbx, request)
-			sc.csiMountOptionsConfigRecord(ctx, sbx, request)
+			sc.basicSandboxCreateModifier(ctx, sbx, request.NewSandboxRequest)
+			sc.csiMountOptionsConfigRecord(ctx, sbx, request.NewSandboxRequest)
 			sc.injectStorageAuthAnnotation(sbx, storageAuthKey, storageAuthValue)
 			return nil
 		},
@@ -188,7 +196,7 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 
 	infraOpts.WaitReadyTimeout = resolveServerTimeout(request.Extensions.WaitReadySeconds)
 
-	csiMount, err := sc.buildCSIMountOptions(ctx, request)
+	csiMount, err := sc.buildCSIMountOptions(ctx, request.NewSandboxRequest)
 	if err != nil {
 		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
 			Code:    http.StatusBadRequest,
@@ -210,23 +218,18 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 	}
 
 	opts := sandboxmanager.ClaimSandboxOptions{
-		Infra: infraOpts,
-		Quota: user.QuotaSpec.DeepCopy(),
+		Infra:   infraOpts,
+		Quota:   user.QuotaSpec.DeepCopy(),
+		Network: request.network,
 	}
 
 	sbx, err := sc.manager.ClaimSandbox(ctx, opts)
 	if err != nil {
 		log.Error(err, "sandbox creation failed")
-		return web.ApiResponse[*models.Sandbox]{}, mapInfraErrorToApiError(err)
+		return web.ApiResponse[*models.Sandbox]{}, withSandboxResourceContext(mapInfraErrorToApiError(err), sbx)
 	}
 	log.Info("sandbox created", "id", sbx.GetSandboxID(), "sbx", klog.KObj(sbx),
 		"resourceVersion", sbx.GetResourceVersion(), "totalCost", time.Since(claimStart))
-
-	// Create network CRs (TrafficPolicy) if network config is provided.
-	// Network policy creation failure must fail the sandbox creation and killed the sandbox.
-	if apiErr := sc.createNetworkPolicyForSandbox(ctx, sbx, user, request, log); apiErr != nil {
-		return web.ApiResponse[*models.Sandbox]{}, apiErr
-	}
 
 	return web.ApiResponse[*models.Sandbox]{
 		Code: http.StatusCreated,
@@ -234,7 +237,7 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 	}, nil
 }
 
-func (sc *Controller) createSandboxWithClone(ctx context.Context, request models.NewSandboxRequest, user *models.CreatedTeamAPIKey, domain string) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
+func (sc *Controller) createSandboxWithClone(ctx context.Context, request createSandboxRequest, user *models.CreatedTeamAPIKey, domain string) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
 	log := klog.FromContext(ctx)
 	start := time.Now()
 
@@ -256,7 +259,7 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 		CloneTimeout:      resolveServerTimeout(request.Extensions.TimeoutSeconds),
 		MemoryPersistence: request.AutoPauseMemory,
 		Modifier: func(sbx claim.Handle) error {
-			sc.basicSandboxCreateModifier(ctx, sbx, request)
+			sc.basicSandboxCreateModifier(ctx, sbx, request.NewSandboxRequest)
 			sc.injectStorageAuthAnnotation(sbx, storageAuthKey, storageAuthValue)
 			return nil
 		},
@@ -266,7 +269,7 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 	}
 	infraOpts.WaitReadyTimeout = resolveServerTimeout(request.Extensions.WaitReadySeconds)
 
-	csiMount, err := sc.buildCSIMountOptions(ctx, request)
+	csiMount, err := sc.buildCSIMountOptions(ctx, request.NewSandboxRequest)
 	if err != nil {
 		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
 			Code:    http.StatusBadRequest,
@@ -304,23 +307,18 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 	}
 
 	opts := sandboxmanager.CloneSandboxOptions{
-		Infra: infraOpts,
-		Quota: user.QuotaSpec.DeepCopy(),
+		Infra:   infraOpts,
+		Quota:   user.QuotaSpec.DeepCopy(),
+		Network: request.network,
 	}
 
 	sbx, err := sc.manager.CloneSandbox(ctx, opts)
 	if err != nil {
 		log.Error(err, "sandbox clone failed")
-		return web.ApiResponse[*models.Sandbox]{}, mapInfraErrorToApiError(err)
+		return web.ApiResponse[*models.Sandbox]{}, withSandboxResourceContext(mapInfraErrorToApiError(err), sbx)
 	}
 	log.Info("sandbox cloned", "id", sbx.GetSandboxID(), "sbx", klog.KObj(sbx),
 		"resourceVersion", sbx.GetResourceVersion(), "totalCost", time.Since(start))
-
-	// Create network CRs (TrafficPolicy) if network config is provided.
-	// Network policy creation failure must fail the sandbox creation and killed the sandbox.
-	if apiErr := sc.createNetworkPolicyForSandbox(ctx, sbx, user, request, log); apiErr != nil {
-		return web.ApiResponse[*models.Sandbox]{}, apiErr
-	}
 
 	return web.ApiResponse[*models.Sandbox]{
 		Code: http.StatusCreated,
@@ -328,9 +326,9 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 	}, nil
 }
 
-func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSandboxRequest, *web.ApiError) {
-	var request models.NewSandboxRequest
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (createSandboxRequest, *web.ApiError) {
+	var request createSandboxRequest
+	if err := json.NewDecoder(r.Body).Decode(&request.NewSandboxRequest); err != nil {
 		return request, &web.ApiError{
 			Code:    http.StatusBadRequest,
 			Message: err.Error(),
@@ -357,6 +355,24 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 		return request, &web.ApiError{
 			Code:    http.StatusBadRequest,
 			Message: fmt.Sprintf("Bad extension param: %s", err.Error()),
+		}
+	}
+
+	profile := takeMetadataValue(request.Metadata, securityProfileMetadataKey)
+	rules := takeMetadataValue(request.Metadata, models.ExtensionKeySecurityRules)
+	var native *infra.OpenKruiseNetworkOptions
+	var nativeErr error
+	if profile != nil || rules != nil {
+		hasHeaderRules := request.Network != nil && len(request.Network.Rules) > 0
+		native = &infra.OpenKruiseNetworkOptions{SecurityProfile: profile, SecurityRules: rules}
+		nativeErr = sc.manager.ValidateOpenKruiseNetwork(*native, hasHeaderRules)
+		// Malformed metadata is an extension error. Report a source conflict
+		// after timeout and destination checks, before translating headers.
+		if nativeErr != nil && !errors.Is(nativeErr, infra.ErrNetworkHeadersWithInlineRules) {
+			if rules != nil && profile == nil && managererrors.GetErrCode(nativeErr) == managererrors.ErrorUnknown {
+				return request, badRequest("Bad extension param: %s", nativeErr)
+			}
+			return request, badRequest("%s", nativeErr)
 		}
 	}
 
@@ -387,33 +403,52 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 		}
 	}
 
-	// Validate and build network config.
-	networkConfig, err := validateAndBuildNetworkConfig(request.Network)
+	policy := infra.SandboxNetworkConfig{AllowInternetAccess: request.AllowInternetAccess}
+	if network := request.Network; network != nil {
+		if err := rejectUnsupportedNetworkFeatures(network.EgressProxy, network.MaskRequestHost); err != nil {
+			return request, badRequest("%s", err)
+		}
+		if err := validateNetworkDestinations(network.AllowOut, network.DenyOut); err != nil {
+			return request, badRequest("%s", err)
+		}
+		policy.AllowOut = network.AllowOut
+		policy.DenyOut = network.DenyOut
+	}
+
+	if nativeErr != nil {
+		return request, networkPolicyBadRequest(nativeErr)
+	}
+	headerRules, err := resolveSecurityRules(&request.NewSandboxRequest)
 	if err != nil {
 		return request, &web.ApiError{
 			Code:    http.StatusBadRequest,
 			Message: err.Error(),
 		}
 	}
-	request.Network = networkConfig
-
-	// Resolve security rules from either the native network.rules input or the
-	// e2b.agents.kruise.io/security-rules metadata JSON. The two inputs are
-	// mutually exclusive and normalize to one annotation value.
-	securityRulesJSON, err := resolveSecurityRules(&request)
-	if err != nil {
-		return request, &web.ApiError{
-			Code:    http.StatusBadRequest,
-			Message: err.Error(),
+	policy.HeaderRules = headerRules
+	request.network = &infra.NetworkDelivery{Policy: policy, OpenKruise: native}
+	if err := sc.manager.ValidateNetworkDelivery(*request.network); err != nil {
+		if apiErr := networkPolicyBadRequest(err); apiErr != nil {
+			return request, apiErr
 		}
+		return request, badRequest("%s", err)
 	}
-	request.SecurityRulesJSON = securityRulesJSON
-
 	return request, nil
+}
+
+// takeMetadataValue distinguishes an absent extension from an explicitly empty one.
+func takeMetadataValue(metadata map[string]string, key string) *string {
+	value, found := metadata[key]
+	if !found {
+		return nil
+	}
+	delete(metadata, key)
+	return &value
 }
 
 func (sc *Controller) basicSandboxCreateModifier(ctx context.Context, sbx claim.Handle, request models.NewSandboxRequest) {
 	log := klog.FromContext(ctx)
+	annotations := sbx.GetAnnotations()
 	// E2B-managed sandboxes persist paused-retention preference so later timeout
 	// writes and controller auto-pause use the same policy. never-timeout keeps
 	// deadline fields empty; the annotation is only policy state.
@@ -427,19 +462,12 @@ func (sc *Controller) basicSandboxCreateModifier(ctx context.Context, sbx claim.
 	log.Info("timeout options calculated", "options", timeoutOptions)
 
 	// propagate annotations to sandbox
-	annotations := sbx.GetAnnotations()
 	if annotations == nil {
 		annotations = make(map[string]string)
 	}
 	annotations[agentsv1alpha1.AnnotationReservePausedSandboxDuration] = request.Extensions.ReservePausedSandboxDuration
 	for k, v := range request.Metadata {
 		annotations[k] = v
-	}
-	if request.SecurityRulesJSON != "" {
-		annotations[agentsv1alpha1.AnnotationSecurityRules] = request.SecurityRulesJSON
-	} else {
-		// This delivery's security rules come only from the request.
-		delete(annotations, agentsv1alpha1.AnnotationSecurityRules)
 	}
 	if request.Extensions.ReturnPodIP {
 		annotations[models.ExtensionKeyReturnPodIP] = agentsv1alpha1.True
@@ -469,28 +497,13 @@ func (sc *Controller) basicSandboxCreateModifier(ctx context.Context, sbx claim.
 		labels[k] = v
 	}
 
-	// Inject allow-internet-access label. Default is "true"; when network config
-	// is provided and allowInternetAccess is explicitly false, set to "false".
-	// GlobalTrafficPolicy selects pods by this label to enforce egress rules.
-	allowInternetAccess := agentsv1alpha1.True
-	if request.AllowInternetAccess != nil && !*request.AllowInternetAccess {
-		allowInternetAccess = agentsv1alpha1.False
-	}
-	labels[agentsv1alpha1.LabelAllowInternetAccess] = allowInternetAccess
 	sbx.SetLabels(labels)
-
-	podLabels := make(map[string]string)
-	for k, v := range request.Extensions.Labels {
-		podLabels[k] = v
-	}
-	// Propagate allow-internet-access label to the pod as well.
-	podLabels[agentsv1alpha1.LabelAllowInternetAccess] = allowInternetAccess
 
 	// Propagate request labels to the pod template metadata. This ensures the
 	// sandbox hash includes the labels, and the controller patches the pod metadata
 	// directly for metadata-only changes (no image/resources) without setting the
 	// InplaceUpdate condition.
-	claim.MergePodLabels(sbx, podLabels)
+	claim.MergePodLabels(sbx, request.Extensions.Labels)
 }
 
 func (sc *Controller) csiMountOptionsConfigRecord(ctx context.Context, sbx claim.Handle, request models.NewSandboxRequest) {
@@ -551,62 +564,4 @@ func (sc *Controller) injectStorageAuthAnnotation(sbx claim.Handle, key, value s
 	}
 	annotations[key] = value
 	sbx.SetAnnotations(annotations)
-}
-
-// createNetworkPolicyForSandbox creates the TrafficPolicy CR for the sandbox
-// based on the request network config. On failure, the sandbox is killed to
-// prevent it from running without network policies, and an ApiError is returned.
-// Returns nil if no network config is provided or creation succeeds.
-func (sc *Controller) createNetworkPolicyForSandbox(ctx context.Context, sbx infra.Sandbox, user *models.CreatedTeamAPIKey, request models.NewSandboxRequest, log klog.Logger) *web.ApiError {
-	if request.Network == nil {
-		return nil
-	}
-	if netErr := sbx.CreateNetworkPolicy(ctx, infra.SandboxNetworkConfig{
-		AllowOut: request.Network.AllowOut,
-		DenyOut:  request.Network.DenyOut,
-	}); netErr != nil {
-		log.Error(netErr, "failed to create network policy, sandbox creation failed",
-			"sandboxID", sbx.GetSandboxID())
-		killed := sc.cleanUpSandboxAfterFailure(ctx, sbx, user, log)
-		return withSandboxResourceContext(&web.ApiError{
-			Code:    http.StatusInternalServerError,
-			Message: fmt.Sprintf("failed to create network policy: %v; clean up sandbox: %v", netErr, killed),
-		}, sbx)
-	}
-	return nil
-}
-
-// cleanUpSandboxAfterFailure attempts to delete a sandbox when a post-creation step
-// (e.g., network policy creation) fails, preventing orphaned sandboxes from
-// running without the intended security configuration. A fresh context with a
-// timeout is used when the original request context is already canceled.
-// It orchestrates cleanup through SandboxManager to release quota and remove proxy routes.
-func (sc *Controller) cleanUpSandboxAfterFailure(ctx context.Context, sbx infra.Sandbox, user *models.CreatedTeamAPIKey, log klog.Logger) bool {
-	cleanupCtx := ctx
-	if ctx.Err() != nil {
-		var cancel context.CancelFunc
-		cleanupCtx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-	}
-
-	var quotaSpec *quotaspec.QuotaSpec
-	if user != nil && user.QuotaSpec != nil {
-		quotaSpec = user.QuotaSpec.DeepCopy()
-	}
-	userID := ""
-	if user != nil {
-		userID = user.ID.String()
-	}
-
-	if err := sc.manager.DeleteSandbox(cleanupCtx, sandboxmanager.DeleteSandboxOptions{
-		Sandbox: sbx,
-		User:    userID,
-		Quota:   quotaSpec,
-	}); err != nil {
-		log.Error(err, "failed to delete sandbox after post-creation failure",
-			"sandboxID", sbx.GetSandboxID())
-		return false
-	}
-	log.Info("sandbox deleted after post-creation failure", "sandboxID", sbx.GetSandboxID())
-	return true
 }

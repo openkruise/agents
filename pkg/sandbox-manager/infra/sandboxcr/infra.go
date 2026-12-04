@@ -69,6 +69,11 @@ func NewInfraBuilder(opts config.SandboxManagerOptions) *InfraBuilder {
 	}
 }
 
+func (b *InfraBuilder) WithNetworkPolicyAnnotations(enabled bool) *InfraBuilder {
+	b.instance.networkPolicyAnnotations = enabled
+	return b
+}
+
 func (b *InfraBuilder) WithCache(cache cache.Provider) *InfraBuilder {
 	b.instance.Cache = cache
 	return b
@@ -106,6 +111,8 @@ type Infra struct {
 	// sandbox is served over the legacy plaintext paths.
 	RuntimeTLSBundle *runtime.TLSBundle
 
+	networkPolicyAnnotations bool
+
 	// For claiming sandbox
 	pickCache        sync.Map
 	claimLockChannel chan struct{}
@@ -133,7 +140,7 @@ func createRetryBackoff() wait.Backoff {
 	}
 }
 
-func (i *Infra) ClaimSandbox(ctx context.Context, opts infra.ClaimSandboxOptions) (infra.Sandbox, infra.ClaimMetrics, error) {
+func (i *Infra) ClaimSandbox(ctx context.Context, opts infra.ClaimSandboxOptions, network *infra.NetworkDelivery) (infra.Sandbox, infra.ClaimMetrics, error) {
 	log := klog.FromContext(ctx)
 	metrics := infra.ClaimMetrics{}
 
@@ -149,6 +156,10 @@ func (i *Infra) ClaimSandbox(ctx context.Context, opts infra.ClaimSandboxOptions
 	// post-processing can resolve the per-sandbox transport; the field is
 	// Infra-owned, see ClaimSandboxOptions.RuntimeTLSBundle.
 	opts.RuntimeTLSBundle = i.RuntimeTLSBundle
+	opts.Modifier, err = i.withNetworkPolicy(opts.Modifier, network)
+	if err != nil {
+		return nil, metrics, err
+	}
 
 	claimCtx, cancel := context.WithTimeout(ctx, opts.ClaimTimeout)
 	defer cancel()
@@ -245,7 +256,7 @@ func buildClaimError(err error, lastError error, failures []infra.PickSandboxFai
 	return managererrors.WrapError(managererrors.ErrorInternal, err, "%s", base)
 }
 
-func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions) (infra.Sandbox, infra.CloneMetrics, error) {
+func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, network *infra.NetworkDelivery) (infra.Sandbox, infra.CloneMetrics, error) {
 	log := klog.FromContext(ctx)
 	metrics := infra.CloneMetrics{}
 	opts, err := ValidateAndInitCloneOptions(opts)
@@ -264,6 +275,10 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	attemptOpts.CreateLimiter = i.createLimiter
 	// Overwrite with the Infra-owned runtime TLS bundle, mirroring the claim path.
 	attemptOpts.RuntimeTLSBundle = i.RuntimeTLSBundle
+	attemptOpts.Modifier, err = i.withNetworkPolicy(opts.Modifier, network)
+	if err != nil {
+		return nil, metrics, err
+	}
 
 	metrics.Retries = -1 // starts from 0
 	var clonedSandbox infra.Sandbox

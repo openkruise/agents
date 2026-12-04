@@ -40,6 +40,7 @@ import (
 	agentsclient "github.com/openkruise/agents/client"
 	"github.com/openkruise/agents/pkg/configreload"
 	"github.com/openkruise/agents/pkg/peersecurity"
+	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	"github.com/openkruise/agents/pkg/sandbox-manager/clients"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
@@ -108,6 +109,7 @@ func main() {
 	var e2bEnableAuth bool
 	var domain string
 	var e2bMaxTimeout int
+	var e2bNetworkAnnotation bool
 	var enableShortSandboxID bool
 	var enableDeprecatedResponseMetrics bool
 	var shortSandboxIDPrefix string
@@ -162,6 +164,8 @@ func main() {
 			"the HTTP Host header (api. prefix stripped for native paths; host "+
 			"preserved for /kruise/* customized paths).")
 	pflag.IntVar(&e2bMaxTimeout, "e2b-max-timeout", models.DefaultMaxTimeout, "E2B maximum timeout in seconds")
+	pflag.BoolVar(&e2bNetworkAnnotation, "e2b-network-annotation", false,
+		"Persist network policies for new E2B sandboxes as annotations. Requires Agentio Sandbox policy discovery and outbound traffic through the Agentio egress gateway.")
 	pflag.BoolVar(&enableShortSandboxID, "enable-short-sandbox-id", false, "Assign short IDs to successfully claimed or cloned Sandboxes")
 	pflag.BoolVar(&enableDeprecatedResponseMetrics, "enable-deprecated-response-metrics", true,
 		"Deprecated: keep recording and exposing sandbox_claim_creation_responses and the legacy "+
@@ -257,6 +261,10 @@ func main() {
 	// klog.SetLogger does not fulfill controller-runtime's global root logger;
 	// without this, its internal logs (cache controllers, informers) are dropped.
 	ctrllog.SetLogger(logger)
+	if e2bNetworkAnnotation {
+		klog.InfoS("E2B network annotation mode enabled. Missing Agentio Sandbox policy discovery or egress gateway routing can leave Sandbox egress unrestricted",
+			"flag", "--e2b-network-annotation")
+	}
 
 	// Start pprof server if enabled
 	if enablePprof {
@@ -441,30 +449,32 @@ func main() {
 		klog.Fatalf("startup hook failed: %v", err)
 	}
 
+	managerOpts := config.SandboxManagerOptions{
+		SystemNamespace:                 sysNs,
+		PeerSelector:                    peerSelector,
+		BindAddress:                     bindAddress,
+		SandboxNamespace:                sandboxNamespace,
+		SandboxLabelSelector:            sandboxLabelSelector,
+		MaxClaimWorkers:                 maxClaimWorkers,
+		MaxCreateQPS:                    maxCreateQPS,
+		ExtProcMaxConcurrency:           extProcMaxConcurrency,
+		DisableEnvoyExtProc:             disableEnvoyExtProc,
+		MemberlistBindPort:              memberlistBindPort,
+		EnableShortSandboxID:            enableShortSandboxID,
+		ShortSandboxIDPrefix:            shortSandboxIDPrefix,
+		RestConfig:                      clientConfig,
+		Quota:                           quotaOpts,
+		TrafficAccessToken:              trafficTokenOpts,
+		EnableDeprecatedResponseMetrics: enableDeprecatedResponseMetrics,
+	}
 	sandboxController := e2b.NewController(e2b.ControllerOptions{
-		Domain:      domain,
-		Port:        port,
-		MetricsPort: metricsPort,
-		MaxTimeout:  e2bMaxTimeout,
-		KeyConfig:   keyCfg,
-		Manager: config.SandboxManagerOptions{
-			SystemNamespace:                 sysNs,
-			PeerSelector:                    peerSelector,
-			BindAddress:                     bindAddress,
-			SandboxNamespace:                sandboxNamespace,
-			SandboxLabelSelector:            sandboxLabelSelector,
-			MaxClaimWorkers:                 maxClaimWorkers,
-			MaxCreateQPS:                    maxCreateQPS,
-			ExtProcMaxConcurrency:           extProcMaxConcurrency,
-			DisableEnvoyExtProc:             disableEnvoyExtProc,
-			MemberlistBindPort:              memberlistBindPort,
-			EnableShortSandboxID:            enableShortSandboxID,
-			ShortSandboxIDPrefix:            shortSandboxIDPrefix,
-			RestConfig:                      clientConfig,
-			Quota:                           quotaOpts,
-			TrafficAccessToken:              trafficTokenOpts,
-			EnableDeprecatedResponseMetrics: enableDeprecatedResponseMetrics,
-		},
+		Domain:            domain,
+		Port:              port,
+		MetricsPort:       metricsPort,
+		MaxTimeout:        e2bMaxTimeout,
+		KeyConfig:         keyCfg,
+		Manager:           managerOpts,
+		ManagerBuilder:    sandboxmanager.NewSandboxManagerBuilder(managerOpts).WithSandboxInfra(e2bNetworkAnnotation),
 		RuntimeTLSBundle:  runtimeTLSBundle,
 		PeerSecurity:      peerSecurity,
 		ConfigSource:      configSource,

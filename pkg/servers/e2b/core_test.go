@@ -89,11 +89,11 @@ func CreateSandboxWithStatus(t *testing.T, c ctrlclient.Client, sbx *agentsv1alp
 }
 
 func Setup(t *testing.T) (*Controller, ctrlclient.Client, func()) {
-	return setupWithQuota(t, nil)
+	return setupWithQuota(t, nil, false)
 }
 
 func SetupWithQuota(t *testing.T, enforcer sandboxmanager.QuotaEnforcer) (*Controller, ctrlclient.Client, func()) {
-	return setupWithQuota(t, enforcer)
+	return setupWithQuota(t, enforcer, false)
 }
 
 func refreshKeyStorageForTest(t *testing.T, controller *Controller) {
@@ -109,6 +109,23 @@ func TestConfigurationSourceIsRequired(t *testing.T) {
 	require.ErrorContains(t, sc.Init(t.Context()), "ConfigSource is required")
 	require.Nil(t, sc.manager)
 	require.Nil(t, sc.configDone)
+}
+
+func TestControllerInitUsesConfiguredManagerBuilder(t *testing.T) {
+	built := false
+	builder := sandboxmanager.NewSandboxManagerBuilder(config.SandboxManagerOptions{}).
+		WithCustomInfra(func() (infra.Builder, error) {
+			built = true
+			return nil, errors.New("selected backend unavailable")
+		})
+	sc := NewController(ControllerOptions{
+		ManagerBuilder: builder,
+		ConfigSource: func(ctx context.Context, d *configreload.Dispatcher) error {
+			return configreload.RunStatic(ctx, d, nil)
+		},
+	})
+	require.False(t, built)
+	require.ErrorContains(t, sc.Init(t.Context()), "selected backend unavailable")
 }
 
 func TestConfigurationStartsBeforeInitWait(t *testing.T) {
@@ -245,9 +262,7 @@ func TestConfigurationSourceExitsBeforeInitialization(t *testing.T) {
 	}
 }
 
-// TestNewController pins the ControllerOptions -> Controller mapping so a field
-// cannot be silently dropped by the constructor, and so the manager options
-// reach the sandbox-manager builder verbatim.
+// TestNewController pins the ControllerOptions -> Controller mapping.
 func TestNewController(t *testing.T) {
 	keyCfg := &keys.Config{Mode: keys.StorageModeSecret, Namespace: "sandbox-system"}
 	bundle := &utilruntime.TLSBundle{CABundle: []byte("pem")}
@@ -276,6 +291,7 @@ func TestNewController(t *testing.T) {
 				MaxTimeout:       3600,
 				KeyConfig:        keyCfg,
 				Manager:          mgrOpts,
+				ManagerBuilder:   sandboxmanager.NewSandboxManagerBuilder(mgrOpts),
 				RuntimeTLSBundle: bundle,
 			},
 		},
@@ -307,9 +323,8 @@ func TestNewController(t *testing.T) {
 			assert.Equal(t, tt.opts.Domain, sc.domain)
 			assert.Equal(t, tt.opts.MaxTimeout, sc.maxTimeout)
 			assert.Equal(t, tt.opts.KeyConfig, sc.keyCfg)
+			assert.Same(t, tt.opts.ManagerBuilder, sc.managerBuilder)
 			assert.Equal(t, tt.opts.RuntimeTLSBundle, sc.runtimeTLSBundle)
-			// The manager options are handed to the sandbox-manager builder
-			// unchanged, so they must survive the constructor verbatim.
 			assert.Equal(t, tt.opts.Manager, sc.mgrOpts)
 
 			// Port is not retained as a field; it only shapes the server address.
@@ -358,10 +373,10 @@ func TestNewController(t *testing.T) {
 }
 
 func SetupWithMinResumeTimeout(t *testing.T, _ int) (*Controller, ctrlclient.Client, func()) {
-	return setupWithQuota(t, nil)
+	return setupWithQuota(t, nil, false)
 }
 
-func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer) (*Controller, ctrlclient.Client, func()) {
+func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer, networkPolicyAnnotations bool) (*Controller, ctrlclient.Client, func()) {
 	testutils.InitLogOutput()
 	namespace := "sandbox-system"
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -414,24 +429,19 @@ func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer) (*
 	require.NoError(t, fc.Create(t.Context(), secret))
 
 	proxyServer := proxy.NewServer(opts)
-	infraInstance := sandboxcr.NewInfraBuilder(opts).
-		WithCache(cache).
-		WithAPIReader(fc).
-		WithRouteReader(proxyServer).
-		Build()
-	require.NoError(t, infraInstance.Run(t.Context()))
-
 	sandboxManager, err := sandboxmanager.NewSandboxManagerBuilder(opts).
 		WithRequestAdapter(controller.adapter).
 		WithQuotaEnforcer(quotaEnforcer).
 		WithCustomInfra(func() (infra.Builder, error) {
 			return sandboxcr.NewInfraBuilder(opts).
+				WithNetworkPolicyAnnotations(networkPolicyAnnotations).
 				WithCache(cache).
 				WithAPIReader(fc).
 				WithRouteReader(proxyServer), nil
 		}).
 		Build()
 	require.NoError(t, err)
+	require.NoError(t, sandboxManager.GetInfra().Run(t.Context()))
 
 	controller.cache = cache
 	controller.manager = sandboxManager
