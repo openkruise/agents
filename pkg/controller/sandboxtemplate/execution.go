@@ -490,7 +490,10 @@ func executionContainerReady(ctx context.Context, session *executionSession, pod
 	if session.containerID != "" && container.ContainerID != "" && session.containerID != container.ContainerID {
 		return false, errExecutionInterrupted
 	}
-	if !container.Ready || container.State.Running == nil || container.ContainerID == "" || !utils.IsSandboxReady(box) || box.Status.PodInfo.PodUID != pod.UID || box.Status.PodInfo.PodIP == "" {
+	// A Ready container is running with its ID, and the sandbox's Ready
+	// condition is synced in the same status write that records the pod
+	// info, so these three checks subsume the raw field guards.
+	if !container.Ready || !utils.IsSandboxReady(box) || box.Status.PodInfo.PodUID != pod.UID {
 		return false, nil
 	}
 	if image != "" {
@@ -839,7 +842,12 @@ func (r *Reconciler) runCapture(ctx context.Context, version *api.SandboxTemplat
 		}
 		logf.FromContext(ctx).Info("build checkpoint created", "checkpoint", key)
 	}
-	if !ownedByVersion(checkpoint, version) || checkpoint.DeletionTimestamp != nil || !equality.Semantic.DeepEqual(checkpoint.Spec, expected.Spec) || checkpoint.Annotations[api.AnnotationInitRuntimeRequest] != expected.Annotations[api.AnnotationInitRuntimeRequest] {
+	// A deleting Checkpoint is not a conflict: once it is gone the next
+	// reconcile recreates it and capture retries within the budget.
+	if checkpoint.DeletionTimestamp != nil {
+		return ctrl.Result{RequeueAfter: retryInterval}, nil
+	}
+	if !ownedByVersion(checkpoint, version) || !equality.Semantic.DeepEqual(checkpoint.Spec, expected.Spec) || checkpoint.Annotations[api.AnnotationInitRuntimeRequest] != expected.Annotations[api.AnnotationInitRuntimeRequest] {
 		return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonCaptureConflict, "The capture resource identity or scope changed.")
 	}
 	if checkpoint.Status.ObservedGeneration != checkpoint.Generation {

@@ -1514,6 +1514,20 @@ func TestBuildCaptureFailurePaths(t *testing.T) {
 			assert: phaseStays(api.SandboxTemplatePhaseBuilding),
 		},
 		{
+			name: "deleting checkpoint retries instead of conflicting",
+			prepare: func(t *testing.T, r *Reconciler, checkpoint *api.Checkpoint) {
+				checkpoint.Finalizers = []string{"test/retain"}
+				require.NoError(t, r.Update(t.Context(), checkpoint))
+				require.NoError(t, r.Delete(t.Context(), checkpoint))
+			},
+			assert: func(t *testing.T, result ctrl.Result, err error, current *api.SandboxTemplate) {
+				t.Helper()
+				require.NoError(t, err)
+				require.Equal(t, retryInterval, result.RequeueAfter)
+				require.Equal(t, api.SandboxTemplatePhaseBuilding, current.Status.Phase)
+			},
+		},
+		{
 			name:   "snapshot read failure",
 			funcs:  failGetFor(&corev1.Pod{}, errors.New("pod read unavailable")),
 			assert: errContains("pod read unavailable"),
