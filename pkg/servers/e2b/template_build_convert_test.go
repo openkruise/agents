@@ -30,7 +30,8 @@ import (
 
 // Captured from e2b Python SDK 2.56.0 Template.to_json(). It pins the actual
 // SDK wire shape: context setters are separate steps, list-form RUN commands
-// are joined with &&, skip_cache sets step force, and start/ready are strings.
+// are joined with &&, and skip_cache sets step force. start/ready commands
+// are rejected at the boundary, matching the admission contract.
 const sdk256ImageRecipe = `{
   "steps": [
     {"type":"WORKDIR","args":["/app"],"force":false},
@@ -40,17 +41,7 @@ const sdk256ImageRecipe = `{
     {"type":"RUN","args":["echo forced"],"force":true}
   ],
   "force": false,
-  "fromImage": "python:3.12-slim",
-  "startCmd": "python server.py",
-  "readyCmd": "curl -f localhost:8080/health"
-}`
-
-// Captured from e2b Python SDK 2.56.0 Template.to_json() for
-// Template().from_template("python-base").run_cmd("echo derived").
-const sdk256FromTemplateRecipe = `{
-  "steps": [{"type":"RUN","args":["echo derived"],"force":false}],
-  "force": false,
-  "fromTemplate": "python-base"
+  "fromImage": "python:3.12-slim"
 }`
 
 // Captured from e2b Python SDK 2.56.0 after calling skip_cache before
@@ -95,34 +86,12 @@ func TestConvertBuildRecipeSDK256WireFixture(t *testing.T) {
 							Env:     map[string]string{"MODE": "build", "PORT": "8080"},
 						},
 					),
-					StartCommand: &agentsv1alpha1.TemplateBuildCommand{
-						Command: "python server.py",
-						User:    "root",
-						Cwd:     "/app",
-						Env:     map[string]string{"MODE": "build", "PORT": "8080"},
-					},
-					ReadyCommand: &agentsv1alpha1.TemplateBuildCommand{
-						Command: "curl -f localhost:8080/health",
-						User:    "root",
-						Cwd:     "/app",
-						Env:     map[string]string{"MODE": "build", "PORT": "8080"},
-					},
 				},
 			},
 			check: func(t *testing.T, request models.TemplateBuildStartV2) {
 				require.Len(t, request.Steps, 5)
 				assert.False(t, request.Steps[3].Force)
 				assert.True(t, request.Steps[4].Force)
-			},
-		},
-		{
-			name:    "from template recipe",
-			fixture: sdk256FromTemplateRecipe,
-			expected: &convertedBuild{
-				BuildOptions: agentsv1alpha1.SandboxTemplateBuildOptions{
-					FromTemplate: "python-base",
-					Steps:        expectedBuildSteps(agentsv1alpha1.TemplateBuildCommand{Command: "echo derived"}),
-				},
 			},
 		},
 		{
@@ -228,28 +197,20 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			},
 		},
 		{
-			name: "context after the last RUN shapes start and ready",
+			name: "context after the last RUN does not reshape earlier steps",
 			request: models.TemplateBuildStartV2{
-				FromTemplate: strPtr("base"),
+				FromImage: strPtr("example/runtime@sha256:abc"),
 				Steps: []models.TemplateStep{
 					runStep("prepare"),
 					{Type: "WORKDIR", Args: []string{"/srv"}},
 					{Type: "USER", Args: []string{"agent"}},
 					{Type: "ENV", Args: []string{"PORT", "8080"}},
 				},
-				StartCmd: strPtr("python server.py"),
-				ReadyCmd: strPtr("curl -f localhost:8080/health"),
 			},
 			expected: &convertedBuild{
+				Image: "example/runtime@sha256:abc",
 				BuildOptions: agentsv1alpha1.SandboxTemplateBuildOptions{
-					FromTemplate: "base",
-					Steps:        expectedBuildSteps(agentsv1alpha1.TemplateBuildCommand{Command: "prepare"}),
-					StartCommand: &agentsv1alpha1.TemplateBuildCommand{
-						Command: "python server.py", User: "agent", Cwd: "/srv", Env: map[string]string{"PORT": "8080"},
-					},
-					ReadyCommand: &agentsv1alpha1.TemplateBuildCommand{
-						Command: "curl -f localhost:8080/health", User: "agent", Cwd: "/srv", Env: map[string]string{"PORT": "8080"},
-					},
+					Steps: expectedBuildSteps(agentsv1alpha1.TemplateBuildCommand{Command: "prepare"}),
 				},
 			},
 		},
@@ -272,16 +233,12 @@ func TestConvertBuildRecipeCopiesCommandEnvironment(t *testing.T) {
 			runStep("first"),
 			runStep("second"),
 		},
-		StartCmd: strPtr("start"),
-		ReadyCmd: strPtr("ready"),
 	}
 	converted, apiErr := convertBuildRecipe(request)
 	require.Nil(t, apiErr)
 
 	converted.BuildOptions.Steps[0].Command.Env["MODE"] = "changed"
 	assert.Equal(t, "build", converted.BuildOptions.Steps[1].Command.Env["MODE"])
-	assert.Equal(t, "build", converted.BuildOptions.StartCommand.Env["MODE"])
-	assert.Equal(t, "build", converted.BuildOptions.ReadyCommand.Env["MODE"])
 }
 
 func TestConvertBuildRecipeRejects(t *testing.T) {
@@ -300,9 +257,9 @@ func TestConvertBuildRecipeRejects(t *testing.T) {
 		wantMessage string
 	}{
 		{
-			name:        "a build base is required",
+			name:        "fromImage is required",
 			request:     models.TemplateBuildStartV2{},
-			wantMessage: "exactly one of fromImage or fromTemplate",
+			wantMessage: "fromImage is required",
 		},
 		{
 			name:        "fromImage must not be empty",
@@ -310,16 +267,14 @@ func TestConvertBuildRecipeRejects(t *testing.T) {
 			wantMessage: "fromImage must not be empty",
 		},
 		{
-			name:        "fromTemplate must not be empty",
-			request:     models.TemplateBuildStartV2{FromTemplate: strPtr("")},
-			wantMessage: "fromTemplate must not be empty",
+			name:        "fromTemplate is not supported",
+			request:     models.TemplateBuildStartV2{FromTemplate: strPtr("python-base")},
+			wantMessage: "fromTemplate is not supported",
 		},
 		{
-			name: "fromImage and fromTemplate are mutually exclusive",
-			request: valid(func(r *models.TemplateBuildStartV2) {
-				r.FromTemplate = strPtr("base")
-			}),
-			wantMessage: "mutually exclusive",
+			name:        "empty fromTemplate is not supported",
+			request:     models.TemplateBuildStartV2{FromTemplate: strPtr("")},
+			wantMessage: "fromTemplate is not supported",
 		},
 		{
 			name: "fromImageRegistry is rejected",
@@ -406,18 +361,18 @@ func TestConvertBuildRecipeRejects(t *testing.T) {
 			wantMessage: "user must not be empty",
 		},
 		{
-			name: "empty startCmd is rejected",
+			name: "startCmd is not supported",
 			request: valid(func(r *models.TemplateBuildStartV2) {
-				r.StartCmd = strPtr(" ")
+				r.StartCmd = strPtr("python server.py")
 			}),
-			wantMessage: "startCmd must not be empty",
+			wantMessage: "startCmd is not supported",
 		},
 		{
-			name: "empty readyCmd is rejected",
+			name: "readyCmd is not supported",
 			request: valid(func(r *models.TemplateBuildStartV2) {
-				r.ReadyCmd = strPtr("")
+				r.ReadyCmd = strPtr("curl -f localhost:8080/health")
 			}),
-			wantMessage: "readyCmd must not be empty",
+			wantMessage: "readyCmd is not supported",
 		},
 	}
 
