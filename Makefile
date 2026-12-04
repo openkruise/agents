@@ -299,6 +299,14 @@ test:
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) -p path)" go test -race -p 1 ./pkg/... -coverpkg=./pkg/... -coverprofile raw-cover.out
 	grep -v "pkg/client" raw-cover.out > cover.out
 
+# Keep API schema and real admission checks separate from pkg coverage.
+# Resolve assets in the shell so setup failures cannot silently skip admission.
+.PHONY: test-api
+test-api: envtest
+	@envtest_assets="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) -p path)" && \
+		test -n "$$envtest_assets" && \
+		KUBEBUILDER_ASSETS="$$envtest_assets" go test -race ./api/v1alpha1 -count=1
+
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
 $(KUSTOMIZE): $(LOCALBIN)
