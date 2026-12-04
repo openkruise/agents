@@ -244,6 +244,8 @@ func mapAllocationError(err error) *Error {
 	var domain *session.Error
 	if errors.As(err, &domain) {
 		switch domain.Reason {
+		case ErrNoHealthySandbox.Reason:
+			return ErrNoHealthySandbox
 		case ErrSessionCapacityExhausted.Reason:
 			return ErrSessionCapacityExhausted
 		case ErrBoundSandboxUnavailable.Reason:

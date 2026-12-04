@@ -97,12 +97,39 @@ func TestSessionServiceSchema(t *testing.T) {
 		t.Fatalf("missing defaults: %v", spec)
 	}
 	for _, tt := range []struct {
-		name    string
-		mutate  func(map[string]interface{})
-		update  bool
-		invalid bool
+		name      string
+		oldMutate func(map[string]interface{})
+		mutate    func(map[string]interface{})
+		update    bool
+		invalid   bool
 	}{
 		{name: "valid", mutate: func(map[string]interface{}) {}},
+		{name: "Strict affinity on create", mutate: func(s map[string]interface{}) {
+			s["sessionPolicy"].(map[string]interface{})["affinity"] = "Strict"
+		}},
+		{name: "BestEffort to Strict rejected", update: true, invalid: true, mutate: func(s map[string]interface{}) {
+			s["sessionPolicy"].(map[string]interface{})["affinity"] = "Strict"
+		}},
+		{name: "Strict to BestEffort rejected", update: true, invalid: true,
+			oldMutate: func(s map[string]interface{}) { s["sessionPolicy"].(map[string]interface{})["affinity"] = "Strict" },
+			mutate:    func(s map[string]interface{}) { s["sessionPolicy"].(map[string]interface{})["affinity"] = "BestEffort" }},
+		{name: "Strict affinity removal rejected", update: true, invalid: true,
+			oldMutate: func(s map[string]interface{}) { s["sessionPolicy"].(map[string]interface{})["affinity"] = "Strict" },
+			mutate:    func(s map[string]interface{}) { delete(s["sessionPolicy"].(map[string]interface{}), "affinity") }},
+		{name: "Strict policy removal rejected", update: true, invalid: true,
+			oldMutate: func(s map[string]interface{}) { s["sessionPolicy"].(map[string]interface{})["affinity"] = "Strict" },
+			mutate:    func(s map[string]interface{}) { delete(s, "sessionPolicy") }},
+		{name: "BestEffort policy omission keeps default", update: true, mutate: func(s map[string]interface{}) { delete(s, "sessionPolicy") }},
+		{name: "Strict affinity unchanged", update: true,
+			oldMutate: func(s map[string]interface{}) { s["sessionPolicy"].(map[string]interface{})["affinity"] = "Strict" },
+			mutate:    func(s map[string]interface{}) { s["replicas"] = int64(2) }},
+		{name: "lower session capacity allowed", update: true,
+			oldMutate: func(s map[string]interface{}) {
+				s["sessionPolicy"].(map[string]interface{})["maxSessionsPerSandbox"] = int64(512)
+			},
+			mutate: func(s map[string]interface{}) {
+				s["sessionPolicy"].(map[string]interface{})["maxSessionsPerSandbox"] = int64(100)
+			}},
 		{name: "checked-in sample", mutate: func(s map[string]interface{}) {
 			clear(s)
 			maps.Copy(s, sample["spec"].(map[string]interface{}))
@@ -190,21 +217,25 @@ func TestSessionServiceSchema(t *testing.T) {
 		{name: "negative percentage surge", invalid: true, mutate: func(s map[string]interface{}) { s["updateStrategy"].(map[string]interface{})["maxSurge"] = "-1%" }},
 		{name: "fractional percentage surge", invalid: true, mutate: func(s map[string]interface{}) { s["updateStrategy"].(map[string]interface{})["maxSurge"] = "0.5%" }},
 		{name: "string integer surge", invalid: true, mutate: func(s map[string]interface{}) { s["updateStrategy"].(map[string]interface{})["maxSurge"] = "1" }},
-		{name: "scale policy ports mutable", update: true, mutate: func(s map[string]interface{}) {
+		{name: "scale and ports mutable", update: true, mutate: func(s map[string]interface{}) {
 			s["replicas"] = int64(3)
 			s["ports"] = []interface{}{int64(8081)}
-			s["sessionPolicy"].(map[string]interface{})["affinity"] = "Strict"
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			obj := runtime.DeepCopyJSON(base)
+			previous := runtime.DeepCopyJSON(base)
+			if tt.oldMutate != nil {
+				tt.oldMutate(previous["spec"].(map[string]interface{}))
+			}
+			obj := runtime.DeepCopyJSON(previous)
 			tt.mutate(obj["spec"].(map[string]interface{}))
+			defaulting.Default(obj, structural)
 			pruning.Prune(obj, structural, true)
 			errs := validation.ValidateCustomResource(field.NewPath(""), obj, openapi)
 			errs = append(errs, listtype.ValidateListSetsAndMaps(field.NewPath(""), structural, obj)...)
 			var old interface{}
 			if tt.update {
-				old = base
+				old = previous
 			}
 			celErrs, _ := celValidator.Validate(context.Background(), field.NewPath(""), structural, obj, old, celconfig.RuntimeCELCostBudget)
 			encoded, err := json.Marshal(map[string]interface{}{"apiVersion": agents.GroupVersion.String(), "kind": "SessionServiceList", "items": []interface{}{obj}})

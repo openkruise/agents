@@ -30,6 +30,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -47,7 +49,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	agents "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sessionservice/allocator"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
+	"github.com/openkruise/agents/pkg/sessionservice/kubernetes"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
@@ -81,7 +85,8 @@ func serving(replicas int32) *agents.SessionService {
 				},
 			},
 			},
-			Ports: []int32{8080},
+			Ports:         []int32{8080},
+			SessionPolicy: agents.SessionServiceSessionPolicy{Affinity: bestEffortAffinity},
 		},
 	}
 }
@@ -102,6 +107,7 @@ func member(parent *agents.SessionService, name string) *agents.Sandbox {
 				sessionbinding.SessionServiceRevisionLabel: provisionRevisionName(parent, data),
 			},
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, controllerKind)},
+			Finalizers:      []string{sessionbinding.SessionRetentionFinalizer},
 		},
 	}
 }
@@ -180,46 +186,65 @@ func TestEffectiveMembers(t *testing.T) {
 
 func TestScaleDownBindingPolicy(t *testing.T) {
 	for _, tt := range []struct {
-		name string
-		raw  *string
+		name, raw string
+		valid     bool
 	}{
-		{name: "absent"}, {name: "empty", raw: ptr("{}")},
-		{name: "bound", raw: ptr(`{"000000000000000000000s":{"createdAt":"2026-11-03T10:00:00Z"}}`)},
-		{name: "malformed", raw: ptr(`{`)},
-		{name: "invalid activity", raw: ptr(`{"000000000000000000000s":{"createdAt":"invalid"}}`)},
+		{name: "absent", valid: true}, {name: "empty", raw: "{}", valid: true},
+		{name: "bound", raw: `{"000000000000000000000s":{"createdAt":"2026-11-03T10:00:00Z"}}`, valid: true},
+		{name: "malformed", raw: `{`},
+		{name: "invalid activity", raw: `{"000000000000000000000s":{"createdAt":"invalid"}}`},
 	} {
 		for _, affinity := range []string{"BestEffort", "Strict"} {
 			t.Run(fmt.Sprintf("%s/%s", tt.name, affinity), func(t *testing.T) {
 				parent := serving(0)
 				parent.Spec.SessionPolicy.Affinity = affinity
+				transition := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+				if !tt.valid {
+					parent.Status.Conditions = []metav1.Condition{{Type: "ScaleDownBlocked", Status: metav1.ConditionTrue, Reason: "InvalidSessionBindings", LastTransitionTime: transition}}
+				}
 				sbx := member(parent, "member")
-				if tt.raw != nil {
-					sbx.Annotations = map[string]string{sessionbinding.BindingsAnnotation: *tt.raw}
+				if tt.raw != "" {
+					sbx.Annotations = map[string]string{sessionbinding.BindingsAnnotation: tt.raw}
+				}
+				second := member(parent, "second")
+				if tt.raw != "" {
+					second.Annotations = map[string]string{sessionbinding.BindingsAnnotation: strings.ReplaceAll(tt.raw, "000000000000000000000s", "000000000000000000000t")}
 				}
 				deleted := 0
-				c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, sbx).WithInterceptorFuncs(interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, sbx, second).WithInterceptorFuncs(interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					deleted++
 					del := &client.DeleteOptions{}
 					del.ApplyOptions(opts)
-					if del.Preconditions == nil || del.Preconditions.UID == nil || *del.Preconditions.UID != sbx.UID || del.Preconditions.ResourceVersion == nil || *del.Preconditions.ResourceVersion != sbx.ResourceVersion {
+					if del.Preconditions == nil || del.Preconditions.UID == nil || *del.Preconditions.UID != obj.GetUID() || del.Preconditions.ResourceVersion == nil || *del.Preconditions.ResourceVersion != obj.GetResourceVersion() {
 						t.Fatalf("missing snapshot preconditions: %+v", del.Preconditions)
 					}
 					return c.Delete(ctx, obj, opts...)
 				}}).Build()
-				reconcile(t, NewReconciler(c), parent)
-				if deleted != 1 {
-					t.Fatalf("deleted=%d, want 1 regardless of bindings and affinity", deleted)
+				result := reconcile(t, NewReconciler(c), parent)
+				wantDeleted := 0
+				if tt.valid {
+					wantDeleted = 2
 				}
-				var actual agents.Sandbox
-				if err := c.Get(t.Context(), client.ObjectKeyFromObject(sbx), &actual); !apierrors.IsNotFound(err) {
-					t.Fatalf("expected member deleted, err=%v", err)
+				if deleted != wantDeleted {
+					t.Fatalf("deleted=%d, want %d", deleted, wantDeleted)
+				}
+				for _, box := range []*agents.Sandbox{sbx, second} {
+					var actual agents.Sandbox
+					err := c.Get(t.Context(), client.ObjectKeyFromObject(box), &actual)
+					if err != nil || (tt.valid && actual.DeletionTimestamp.IsZero()) || !hasSessionRetention(&actual) {
+						t.Fatalf("member retention mismatch, valid=%v sandbox=%+v err=%v", tt.valid, actual, err)
+					}
 				}
 				var got agents.SessionService
 				if err := c.Get(t.Context(), client.ObjectKeyFromObject(parent), &got); err != nil {
 					t.Fatal(err)
 				}
-				if meta.IsStatusConditionTrue(got.Status.Conditions, "ScaleDownBlocked") {
-					t.Fatalf("bindings unexpectedly blocked deletion: %+v", got.Status.Conditions)
+				if meta.IsStatusConditionTrue(got.Status.Conditions, "ScaleDownBlocked") != !tt.valid {
+					t.Fatalf("unexpected deletion condition: %+v", got.Status.Conditions)
+				}
+				if !tt.valid {
+					require.Equal(t, slowObservationDelay, result.RequeueAfter, "invalid bindings must report pending work")
+					require.Equal(t, transition, meta.FindStatusCondition(got.Status.Conditions, "ScaleDownBlocked").LastTransitionTime)
 				}
 			})
 		}
@@ -247,15 +272,16 @@ func TestConflictRejudgesFreshSnapshot(t *testing.T) {
 		return apierrors.NewConflict(agents.Resource("sandboxes"), obj.GetName(), fmt.Errorf("binding won"))
 	}}).Build()
 	r := NewReconciler(c)
-	if result := reconcile(t, r, parent); result.RequeueAfter <= 0 || result.RequeueAfter > time.Second*10 {
-		t.Fatalf("unbounded or missing conflict requeue: %v", result)
-	}
+	result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+	require.True(t, apierrors.IsConflict(err), "conflicts must reach the work queue: %v", err)
+	require.Equal(t, ctrl.Result{}, result)
 	reconcile(t, r, parent)
 	if attempts != 2 {
-		t.Fatalf("delete did not retry from the fresh snapshot: %d", attempts)
+		t.Fatalf("fresh binding must be protected by finalizer before DELETE retry: %d", attempts)
 	}
-	if err := c.Get(t.Context(), client.ObjectKeyFromObject(sbx), &agents.Sandbox{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("fresh binding unexpectedly blocked deletion: %v", err)
+	var retained agents.Sandbox
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(sbx), &retained); err != nil || retained.DeletionTimestamp.IsZero() || !hasSessionRetention(&retained) {
+		t.Fatalf("fresh binding was not protected after deletion started: member=%+v err=%v", retained, err)
 	}
 }
 
@@ -356,47 +382,6 @@ func TestInitialRevisionAndTemplateCopy(t *testing.T) {
 			tt.mutate(newMember(parent, initial))
 			if !reflect.DeepEqual(before, &parent.Spec.SandboxTemplateSpec) {
 				t.Fatal("member mutation changed SessionService creation input")
-			}
-		})
-	}
-}
-
-func TestUnsupportedMakesNoMemberChanges(t *testing.T) {
-	for _, tt := range []struct {
-		name   string
-		mutate func(*agents.SessionService)
-	}{
-		{name: "SessionService idle policy", mutate: func(p *agents.SessionService) { p.Spec.SessionPolicy.PauseAfterIdle = "1m" }},
-		{name: "missing Pod template", mutate: func(p *agents.SessionService) { p.Spec.Template = nil }},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			parent := serving(0)
-			parent.Spec.SandboxTemplateSpec = *populatedTemplate()
-			tt.mutate(parent)
-			sbx := member(parent, "member")
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, sbx).Build()
-			reconcile(t, NewReconciler(c), parent)
-			var got agents.SessionService
-			if err := c.Get(context.Background(), client.ObjectKeyFromObject(parent), &got); err != nil {
-				t.Fatal(err)
-			}
-			condition := meta.FindStatusCondition(got.Status.Conditions, "Supported")
-			if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "Unsupported" {
-				t.Fatalf("unsupported not explicit: %+v", got.Status)
-			}
-			var members agents.SandboxList
-			if err := c.List(context.Background(), &members); err != nil {
-				t.Fatal(err)
-			}
-			if len(members.Items) != 1 || !reflect.DeepEqual(members.Items[0], *sbx) {
-				t.Fatalf("unsupported changed members: %+v", members.Items)
-			}
-			var revisions appsv1.ControllerRevisionList
-			if err := c.List(context.Background(), &revisions); err != nil {
-				t.Fatal(err)
-			}
-			if len(revisions.Items) != 0 {
-				t.Fatalf("unsupported wrote %d revisions", len(revisions.Items))
 			}
 		})
 	}
@@ -527,8 +512,9 @@ func TestMemberOwnershipAndScaleDownOrdering(t *testing.T) {
 		},
 	}).Build()
 	reconcile(t, NewReconciler(c), parent)
-	if err := c.Get(context.Background(), client.ObjectKeyFromObject(first), &agents.Sandbox{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("first eligible member by name retained: %v", err)
+	var deleting agents.Sandbox
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(first), &deleting); err != nil || deleting.DeletionTimestamp.IsZero() {
+		t.Fatalf("first eligible member by name did not enter protected deletion: %+v %v", deleting, err)
 	}
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(second), &agents.Sandbox{}); err != nil {
 		t.Fatalf("later member by name deleted: %v", err)
@@ -583,9 +569,9 @@ func TestRevisionCollisionsAndSupportedTemplateMutation(t *testing.T) {
 			s := testScheme(t)
 			c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, sbx).Build()
 			r := NewReconciler(c)
-			name, unsupported, err := r.ensureRevision(context.Background(), parent)
-			if err != nil || unsupported != "" {
-				t.Fatalf("initial Revision: %q %v", unsupported, err)
+			name, err := r.ensureRevision(context.Background(), parent)
+			if err != nil {
+				t.Fatalf("initial Revision: %v", err)
 			}
 			var revision appsv1.ControllerRevision
 			if err := c.Get(context.Background(), client.ObjectKey{Namespace: parent.Namespace, Name: name}, &revision); err != nil {
@@ -607,22 +593,87 @@ func TestRevisionCollisionsAndSupportedTemplateMutation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			reconcile(t, r, parent)
-			if err := c.Get(context.Background(), client.ObjectKeyFromObject(parent), parent); err != nil {
-				t.Fatal(err)
-			}
-			condition := meta.FindStatusCondition(parent.Status.Conditions, "Supported")
-			if tt.name != "wrong Revision owner" && tt.name != "wrong Revision content" {
-				if condition == nil || condition.Status != metav1.ConditionTrue {
-					t.Fatalf("supported mutation rejected: %+v", parent.Status)
+			_, reconcileErr := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+			conflict := tt.name == "wrong Revision owner" || tt.name == "wrong Revision content"
+			if conflict {
+				if reconcileErr == nil {
+					t.Fatal("Revision conflict did not return a runtime error")
+				}
+				if err := c.Get(context.Background(), client.ObjectKeyFromObject(sbx), &agents.Sandbox{}); err != nil {
+					t.Fatalf("Revision conflict deleted member: %v", err)
 				}
 				return
 			}
-			if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "Unsupported" {
-				t.Fatalf("unsafe Revision accepted: %+v", parent.Status)
+			if reconcileErr != nil {
+				t.Fatal(reconcileErr)
 			}
-			if err := c.Get(context.Background(), client.ObjectKeyFromObject(sbx), &agents.Sandbox{}); err != nil {
-				t.Fatalf("unsupported Revision deleted member: %v", err)
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(parent), parent); err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(parent.Spec.SandboxTemplateSpec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parent.Status.UpdateRevision != provisionRevisionName(parent, data) {
+				t.Fatalf("template mutation did not select its Revision: %+v", parent.Status)
+			}
+		})
+	}
+}
+
+func TestRevisionConflictDoesNotBlockBindingMaintenance(t *testing.T) {
+	for _, mode := range []string{"expiry", "migration"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := serving(1)
+			source := member(parent, "source")
+			const id = "000000000000000session"
+			createdAt := time.Now().UTC().Format(time.RFC3339)
+			record := sessionbinding.Record{CreatedAt: createdAt}
+			objects := []client.Object{parent, source}
+			if mode == "expiry" {
+				parent.Spec.SessionPolicy.Affinity = "Strict"
+				parent.Spec.SessionPolicy.ExpireAfterCreation = time.Hour.String()
+				record.CreatedAt = time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+			} else {
+				target := member(parent, "target")
+				target.Status.Phase = agents.SandboxRunning
+				target.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
+				target.Status.PodInfo.PodIP = "10.0.0.2"
+				record.Phase = sessionbinding.Moving
+				record.TargetSandboxUID = string(target.UID)
+				objects = append(objects, target)
+			}
+			var err error
+			source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: record})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				WithStatusSubresource(parent).WithObjects(objects...).Build()
+			r := NewReconciler(c)
+			name, err := r.ensureRevision(t.Context(), parent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var revision appsv1.ControllerRevision
+			if err := c.Get(t.Context(), client.ObjectKey{Namespace: parent.Namespace, Name: name}, &revision); err != nil {
+				t.Fatal(err)
+			}
+			revision.OwnerReferences[0].UID = "other-service"
+			if err := c.Update(t.Context(), &revision); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)}); err == nil {
+				t.Fatal("expected Revision ownership conflict")
+			}
+			var current agents.Sandbox
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), &current); err != nil {
+				t.Fatal(err)
+			}
+			records, err := sessionbinding.Decode(current.Annotations)
+			if err != nil || len(records) != 0 {
+				t.Fatalf("Revision conflict blocked %s cleanup: records=%v err=%v", mode, records, err)
 			}
 		})
 	}
@@ -791,17 +842,24 @@ func TestLostCreateResponseConvergesWithoutNameReplay(t *testing.T) {
 				for i := range members.Items {
 					// Give each member a distinct Session; duplicate repair is tested separately.
 					members.Items[i].Annotations[sessionbinding.BindingsAnnotation] = strings.ReplaceAll(bindings, "000000000000000000000s", fmt.Sprintf("%022d", i))
+					readyRetentionMember(&members.Items[i])
 					if err := c.Update(t.Context(), &members.Items[i]); err != nil {
 						t.Fatal(err)
 					}
 				}
-				reconcile(t, r, parent)
+				for range 6 {
+					reconcile(t, r, parent)
+				}
 				if err := c.List(t.Context(), &members); err != nil {
 					t.Fatal(err)
 				}
 
-				if len(members.Items) != 1 {
-					t.Fatalf("surplus did not converge regardless of bindings: %d", len(members.Items))
+				want := 1
+				if bindings == "invalid" {
+					want = 2
+				}
+				if len(members.Items) != want {
+					t.Fatalf("surplus retention mismatch: got %d, want %d", len(members.Items), want)
 				}
 				if err := c.Get(t.Context(), client.ObjectKeyFromObject(parent), parent); err != nil {
 					t.Fatal(err)
@@ -842,6 +900,10 @@ func TestExpiredCreateWaitUsesLatestDesiredState(t *testing.T) {
 				t.Fatal(err)
 			}
 			original := members.Items[0]
+			original.Finalizers = nil
+			if err := store.Update(t.Context(), &original); err != nil {
+				t.Fatal(err)
+			}
 			if err := store.Delete(t.Context(), &original); err != nil {
 				t.Fatal(err)
 			}
@@ -986,6 +1048,14 @@ func TestDeleteExpectationReplacementWaitsForTimeout(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, old, other).Build()
 	r := NewReconciler(c)
 	reconcile(t, r, parent)
+	var deleting agents.Sandbox
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(old), &deleting); err != nil {
+		t.Fatal(err)
+	}
+	deleting.Finalizers = nil
+	if err := c.Update(t.Context(), &deleting); err != nil {
+		t.Fatal(err)
+	}
 	replacement := member(parent, "a")
 	replacement.UID = "new-member-uid"
 	replacement.ResourceVersion = ""
@@ -1007,7 +1077,7 @@ func TestDeleteExpectationReplacementWaitsForTimeout(t *testing.T) {
 	if len(pending) != 1 || !pending.Has(other.Name) {
 		t.Fatalf("expected a deletion wait for the unbound member from the fresh snapshot, got %v", pending)
 	}
-	if result := reconcile(t, r, parent); result.RequeueAfter != 0 {
+	if result := reconcile(t, r, parent); result.RequeueAfter != fastObservationDelay {
 		t.Fatalf("new deletion must be observed without another timeout: %+v", result)
 	}
 	if ok, _, _ := r.Expectations.SatisfiedExpectations(expectationKey(parent)); !ok {
@@ -1054,7 +1124,8 @@ func TestDeleteExpectationTimeoutRejudgesCachedSnapshot(t *testing.T) {
 	r := NewReconciler(c)
 	reconcile(t, r, parent)
 	reconcile(t, r, parent)
-	reconcile(t, r, parent)
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+	require.True(t, apierrors.IsConflict(err), "stale conditional deletion must return its conflict: %v", err)
 	if deletes != 2 {
 		t.Fatalf("expired delete did not rejudge and retry the cached snapshot: %d", deletes)
 	}
@@ -1118,14 +1189,24 @@ func TestSessionServiceMembersUseGarbageCollection(t *testing.T) {
 		t.Run(affinity, func(t *testing.T) {
 			parent := serving(1)
 			parent.Spec.SessionPolicy.Affinity = affinity
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
+			createdWithRetention := false
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if box, ok := obj.(*agents.Sandbox); ok {
+					createdWithRetention = hasSessionRetention(box)
+				}
+				return c.Create(ctx, obj, opts...)
+			}}).Build()
 			reconcile(t, NewReconciler(c), parent)
+			if !createdWithRetention {
+				t.Fatal("Create request omitted the Session retention finalizer")
+			}
 			var current agents.SessionService
 			if err := c.Get(t.Context(), client.ObjectKeyFromObject(parent), &current); err != nil {
 				t.Fatal(err)
 			}
 			if len(current.Finalizers) != 0 {
-				t.Fatalf("SessionService deletion depends on cleanup finalizers: %v", current.Finalizers)
+				t.Fatalf("SessionService unexpectedly added finalizers: %v", current.Finalizers)
 			}
 			var members agents.SandboxList
 			if err := c.List(t.Context(), &members); err != nil {
@@ -1139,8 +1220,8 @@ func TestSessionServiceMembersUseGarbageCollection(t *testing.T) {
 			if owner == nil || owner.UID != parent.UID || owner.Kind != "SessionService" || owner.APIVersion != agents.GroupVersion.String() {
 				t.Fatalf("member lacks SessionService GC ownership: %+v", owner)
 			}
-			if len(box.Finalizers) != 0 {
-				t.Fatalf("member deletion depends on Session retention: %v", box.Finalizers)
+			if !hasSessionRetention(box) {
+				t.Fatalf("member lacks Session retention: %v", box.Finalizers)
 			}
 		})
 	}
@@ -1163,20 +1244,16 @@ func TestDeletingSessionServiceLeavesMembersToGarbageCollector(t *testing.T) {
 			return nil
 		},
 	}).Build()
-	r := NewReconciler(c)
-	r.Expectations.ExpectScale(expectationKey(parent), expectations.Create, "pending")
-	if result := reconcile(t, r, parent); result.RequeueAfter != 0 || result.Requeue {
-		t.Fatalf("controller waits for GC: %+v", result)
-	}
-	if ok, _, _ := r.Expectations.SatisfiedExpectations(expectationKey(parent)); !ok {
-		t.Fatal("deleting SessionService kept creation expectations")
+	result := reconcile(t, NewReconciler(c), parent)
+	if result.Requeue || result.RequeueAfter != 0 {
+		t.Fatalf("deleting SessionService did not delegate to garbage collection: %+v", result)
 	}
 	var current agents.Sandbox
 	if err := c.Get(t.Context(), client.ObjectKeyFromObject(box), &current); err != nil {
 		t.Fatal(err)
 	}
-	if !current.DeletionTimestamp.IsZero() || current.Annotations[sessionbinding.BindingsAnnotation] != box.Annotations[sessionbinding.BindingsAnnotation] {
-		t.Fatal("controller changed a member while GC owns deletion")
+	if !current.DeletionTimestamp.IsZero() || current.Annotations[sessionbinding.BindingsAnnotation] != box.Annotations[sessionbinding.BindingsAnnotation] || !hasSessionRetention(&current) {
+		t.Fatal("controller modified a member instead of delegating deletion to garbage collection")
 	}
 }
 
@@ -1194,7 +1271,8 @@ func rollingFixture(t *testing.T, count int32) (*agents.SessionService, client.C
 		sbx := &members.Items[i]
 		sbx.Status.Phase = agents.SandboxRunning
 		sbx.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
-		sbx.Annotations[sessionbinding.BindingsAnnotation] = `{"000000000000000000000s":{"createdAt":"2026-11-14T00:00:00Z"}}`
+		// Session retention behavior has dedicated coverage; this fixture isolates
+		// replica, revision and Ready budgets using empty members.
 		if err := c.Update(context.Background(), sbx); err != nil {
 			t.Fatal(err)
 		}
@@ -1236,7 +1314,9 @@ func TestRollingReplacementRequiresReady(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			reconcileRolling(t, r, parent)
+			for range 4 {
+				reconcileRolling(t, r, parent)
+			}
 			err := c.Get(context.Background(), client.ObjectKeyFromObject(&old[0]), &agents.Sandbox{})
 			if phase == agents.SandboxRunning {
 				if !apierrors.IsNotFound(err) {
@@ -1296,7 +1376,9 @@ func TestRollingRejectsInvalidSurge(t *testing.T) {
 		parent := serving(1)
 		parent.Spec.UpdateStrategy.MaxSurge = &value
 		c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
-		reconcile(t, NewReconciler(c), parent)
+		if _, err := NewReconciler(c).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)}); err == nil {
+			t.Fatalf("invalid surge did not return an error: %v", value)
+		}
 		var members agents.SandboxList
 		if err := c.List(context.Background(), &members); err != nil {
 			t.Fatal(err)
@@ -1332,13 +1414,6 @@ func TestRollingChurnAndSurgeSlots(t *testing.T) {
 			}
 			if surge == nil {
 				t.Fatal("no surge")
-			}
-			if mode == "obsolete pending" {
-				// Obsolete unavailable members must not retain a surge slot due to bindings.
-				surge.Annotations[sessionbinding.BindingsAnnotation] = "{"
-				if err := c.Update(context.Background(), surge); err != nil {
-					t.Fatal(err)
-				}
 			}
 			switch mode {
 			case "terminating":
@@ -1398,7 +1473,7 @@ func TestRollingChurnAndSurgeSlots(t *testing.T) {
 				t.Fatal("completed before terminating old disappeared")
 			}
 			if mode == "replicas reduced" && len(members.Items) != 0 {
-				t.Fatalf("bound zero-scale did not converge: members=%d status=%+v", len(members.Items), parent.Status)
+				t.Fatalf("empty zero-scale did not converge: members=%d status=%+v", len(members.Items), parent.Status)
 			}
 		})
 	}
@@ -1423,6 +1498,7 @@ func TestRollingUnknownCreateUsesLatestSnapshot(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected create failure")
 	}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(parent), parent))
 	parent.Spec.SandboxTemplateSpec.Template.Annotations = map[string]string{"latest": "new"}
 	parent.Spec.SandboxTemplateSpec.Template.Spec.Containers[0].Image = "app:v2"
 	if err := c.Update(context.Background(), parent); err != nil {
@@ -1471,9 +1547,9 @@ func TestRollingReplicaReductionBlocksNewCreates(t *testing.T) {
 		parent.Spec.UpdateStrategy.MaxSurge = &surge
 		c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
 		r := NewReconciler(c)
-		revision, unsupported, err := r.ensureRevision(t.Context(), parent)
-		if err != nil || unsupported != "" {
-			t.Fatalf("revision: %s %v", unsupported, err)
+		revision, err := r.ensureRevision(t.Context(), parent)
+		if err != nil {
+			t.Fatalf("revision: %v", err)
 		}
 		for _, name := range []string{"a-old", "b-old", "y-target", "z-target"} {
 			sbx := member(parent, name)
@@ -1490,7 +1566,9 @@ func TestRollingReplicaReductionBlocksNewCreates(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		reconcileRolling(t, r, parent)
+		for range 4 {
+			reconcileRolling(t, r, parent)
+		}
 		var members agents.SandboxList
 		if err := c.List(t.Context(), &members); err != nil {
 			t.Fatal(err)
@@ -1600,20 +1678,32 @@ func TestRollingReplicaReductionBlocksNewCreates(t *testing.T) {
 					continue
 				}
 				sbx.Status.Phase = agents.SandboxRunning
+				sbx.Status.PodInfo.PodIP = "10.0.0.2"
 				sbx.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
-				sbx.Annotations[sessionbinding.BindingsAnnotation] = strings.ReplaceAll(tt.bindings, "000000000000000000000s", fmt.Sprintf("%022d", i))
 				if err := c.Update(context.Background(), sbx); err != nil {
 					t.Fatal(err)
 				}
 			}
-			// This reconciliation deletes both A members, before the next snapshot can
-			// advance CurrentRevision. Reduce replicas at exactly that observation cut.
-			reconcileRolling(t, r, parent)
-			if err := c.List(context.Background(), &members); err != nil {
-				t.Fatal(err)
+			// Stop after the old members have completed protected deletion but
+			// before the next observation advances CurrentRevision.
+			for range 12 {
+				reconcileRolling(t, r, parent)
+				if err := c.List(context.Background(), &members); err != nil {
+					t.Fatal(err)
+				}
+				if len(members.Items) == 2 {
+					break
+				}
 			}
 			if len(members.Items) != 2 || parent.Status.CurrentRevision != initial || parent.Status.UpdateRevision == initial {
 				t.Fatalf("did not establish pre-completion cut: members=%d status=%+v", len(members.Items), parent.Status)
+			}
+			for i := range members.Items {
+				sbx := &members.Items[i]
+				sbx.Annotations[sessionbinding.BindingsAnnotation] = strings.ReplaceAll(tt.bindings, "000000000000000000000s", fmt.Sprintf("%022d", i))
+				if err := c.Update(context.Background(), sbx); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tt.oldPresent {
 				for i := range members.Items {
@@ -1627,6 +1717,7 @@ func TestRollingReplicaReductionBlocksNewCreates(t *testing.T) {
 				restored := old[0].DeepCopy()
 				restored.Name = memberPrefix(parent) + "-old"
 				restored.ResourceVersion = ""
+				restored.Status.PodInfo.PodIP = "10.0.0.3"
 				restored.Annotations[sessionbinding.BindingsAnnotation] = "{}"
 				if err := c.Create(context.Background(), restored); err != nil {
 					t.Fatal(err)
@@ -1639,7 +1730,7 @@ func TestRollingReplicaReductionBlocksNewCreates(t *testing.T) {
 			if err := c.Update(context.Background(), parent); err != nil {
 				t.Fatal(err)
 			}
-			for range 3 {
+			for range 5 {
 				reconcileRolling(t, r, parent)
 			}
 			if err := c.List(context.Background(), &members); err != nil {
@@ -1649,15 +1740,17 @@ func TestRollingReplicaReductionBlocksNewCreates(t *testing.T) {
 			want := 1
 			if tt.oldPresent {
 				want = 2
+			} else if tt.bindings == "{" {
+				want = 2
 			}
 			if len(members.Items) != want {
-				t.Fatalf("surplus must shrink regardless of bindings: members=%d status=%+v", len(members.Items), parent.Status)
+				t.Fatalf("surplus shrink must respect bindings: members=%d status=%+v", len(members.Items), parent.Status)
 			}
 			if tt.oldPresent {
 				if err := c.Get(context.Background(), client.ObjectKeyFromObject(&old[0]), &agents.Sandbox{}); err != nil {
 					t.Fatalf("pending targets authorized deleting Ready old: %v", err)
 				}
-			} else if parent.Status.CurrentRevision != parent.Status.UpdateRevision {
+			} else if tt.bindings != "{" && parent.Status.CurrentRevision != parent.Status.UpdateRevision {
 				t.Fatalf("Ready target revision did not converge: %+v", parent.Status)
 			}
 
@@ -1683,6 +1776,7 @@ func TestRollingRejectedCreateUsesCorrectedTemplate(t *testing.T) {
 			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)}); err == nil {
 				t.Fatal("expected explicit create rejection")
 			}
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(parent), parent))
 			parent.Spec.SandboxTemplateSpec.Template.Spec.Containers[0].Image = "app:corrected"
 			if err := c.Update(context.Background(), parent); err != nil {
 				t.Fatal(err)
@@ -1735,21 +1829,15 @@ func TestRollingRollbackReusesRevisionSnapshot(t *testing.T) {
 
 func TestInitialStatusUpdateIncludesRequiredCounts(t *testing.T) {
 	for _, tt := range []struct {
-		name        string
-		unsupported bool
-		legacy      metav1.ConditionStatus
+		name   string
+		legacy metav1.ConditionStatus
 	}{
-		{name: "supported"},
-		{name: "unsupported", unsupported: true},
+		{name: "initial"},
 		{name: "legacy blocked", legacy: metav1.ConditionTrue},
 		{name: "legacy not blocked", legacy: metav1.ConditionFalse},
-		{name: "unsupported with legacy condition", unsupported: true, legacy: metav1.ConditionTrue},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			parent := serving(0)
-			if tt.unsupported {
-				parent.Spec.SandboxTemplateSpec.BuildOptions = &agents.SandboxTemplateBuildOptions{}
-			}
 			other := metav1.Condition{Type: "External", Status: metav1.ConditionTrue, Reason: "Unchanged", LastTransitionTime: metav1.NewTime(time.Now().UTC().Truncate(time.Second))}
 			parent.Status.Conditions = []metav1.Condition{other}
 			if tt.legacy != "" {
@@ -1941,12 +2029,13 @@ func TestDeletionPrefersEmptyBindingsWithinBudgets(t *testing.T) {
 		name, annotation       string
 		emptyReady, boundReady bool
 		emptyUpdated           bool
+		wantPending            bool
 		want                   string
 	}{
 		{name: "bound before empty by name", annotation: `{"000000000000000000000s":{"createdAt":"2026-11-03T10:00:00Z"}}`, emptyReady: true, boundReady: true, want: "z-empty"},
 		{name: "malformed is not empty", annotation: `{`, emptyReady: true, boundReady: true, want: "z-empty"},
-		{name: "ready budget overrides preference", annotation: `{`, emptyReady: true, boundReady: false, want: "a-bound"},
-		{name: "target revision protected", annotation: `{`, emptyReady: true, boundReady: true, emptyUpdated: true, want: "a-bound"},
+		{name: "ready budget cannot authorize corrupt deletion", annotation: `{`, emptyReady: true, boundReady: false, wantPending: true},
+		{name: "target revision protected", annotation: `{`, emptyReady: true, boundReady: true, emptyUpdated: true, wantPending: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			parent := serving(1)
@@ -1970,16 +2059,17 @@ func TestDeletionPrefersEmptyBindingsWithinBudgets(t *testing.T) {
 				members.old = []*agents.Sandbox{bound}
 				members.updated = []*agents.Sandbox{empty}
 			}
-			err := r.scaleDown(t.Context(), parent, "new-revision", members, 1, 0, status, nil)
+			pending, err := r.scaleDown(t.Context(), parent, "new-revision", members, 1, 0, status)
 			if err != nil {
 				t.Fatal(err)
 			}
+			require.Equal(t, tt.wantPending, pending)
 			for _, sbx := range []*agents.Sandbox{bound, empty} {
 				var actual agents.Sandbox
 				err := c.Get(t.Context(), client.ObjectKeyFromObject(sbx), &actual)
 				if sbx.Name == tt.want {
-					if !apierrors.IsNotFound(err) {
-						t.Fatalf("expected %s deleted, err=%v", sbx.Name, err)
+					if err != nil || actual.DeletionTimestamp.IsZero() || !hasSessionRetention(&actual) {
+						t.Fatalf("expected %s to enter protected deletion, sandbox=%+v err=%v", sbx.Name, actual, err)
 					}
 				} else if err != nil {
 					t.Fatalf("kept member missing: %v", err)
@@ -2030,7 +2120,7 @@ func TestMemberWritesRelyOnWatchReconciliation(t *testing.T) {
 	if satisfied, _, _ := r.Expectations.SatisfiedExpectations(expectationKey(parent)); satisfied {
 		t.Fatal("creation did not register expectation")
 	}
-	if result := reconcile(t, r, parent); result.RequeueAfter != observationDelay {
+	if result := reconcile(t, r, parent); result.RequeueAfter != fastObservationDelay {
 		t.Fatalf("pending expectation lost initial wait: %+v", result)
 	}
 	hide = false
@@ -2232,7 +2322,7 @@ func TestRebindingTargetFailure(t *testing.T) {
 				objects = append(objects, target)
 			}
 			if mode == "already bound starts deleting" {
-				target.Finalizers = []string{"test/retain"}
+				target.Finalizers = append(target.Finalizers, "test/retain")
 			}
 			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
 				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -2273,7 +2363,9 @@ func TestRebindingTargetFailure(t *testing.T) {
 			if !pending {
 				t.Fatal("lost migration task")
 			}
-			if err != nil {
+			if mode == "stale available" {
+				require.True(t, apierrors.IsConflict(err), "stale target must return a conflict: %v", err)
+			} else if err != nil {
 				t.Fatal(err)
 			}
 			var current agents.Sandbox
@@ -2363,7 +2455,7 @@ func TestRebindingBatchProgress(t *testing.T) {
 			if !changed || !pending {
 				t.Fatalf("lost batch progress: changed=%v pending=%v err=%v", changed, pending, err)
 			}
-			if (err != nil) != (mode == "error") {
+			if (err != nil) != (mode != "success") {
 				t.Fatalf("unexpected batch error: %v", err)
 			}
 			for i := 0; i < 2; i++ {
@@ -2389,17 +2481,21 @@ func TestRebindingBatchProgress(t *testing.T) {
 
 func TestExpireBindings(t *testing.T) {
 	now := time.Date(2026, 11, 19, 1, 0, 0, 0, time.UTC)
-	for _, mode := range []string{"disabled", "before deadline", "at deadline", "moving", "foreign", "conflict", "canceled"} {
+	for _, mode := range []string{"disabled", "before deadline", "near deadline", "at deadline", "moving", "foreign", "conflict", "canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			parent := serving(1)
 			parent.Spec.SessionPolicy.ExpireAfterCreation = "1h"
 			box := member(parent, "source")
 			record := sessionbinding.Record{CreatedAt: "2026-11-19T00:00:00Z"}
+			decisionTime := now
 			if mode == "disabled" {
 				parent.Spec.SessionPolicy.ExpireAfterCreation = ""
 			}
 			if mode == "before deadline" {
 				record.CreatedAt = "2026-11-19T00:30:00Z"
+			}
+			if mode == "near deadline" {
+				decisionTime = now.Add(-time.Millisecond)
 			}
 			if mode == "moving" {
 				record.Phase = sessionbinding.Moving
@@ -2418,6 +2514,7 @@ func TestExpireBindings(t *testing.T) {
 			if err := c.List(t.Context(), &snapshot); err != nil {
 				t.Fatal(err)
 			}
+			original := snapshot.DeepCopy()
 			if mode == "conflict" {
 				current := box.DeepCopy()
 				current.Annotations["example.com/concurrent"] = "preserved"
@@ -2430,14 +2527,17 @@ func TestExpireBindings(t *testing.T) {
 			if mode == "canceled" {
 				cancel()
 			}
-			changed, next, err := NewReconciler(c).expireBindings(ctx, parent, snapshot.Items, now)
+			next, err := NewReconciler(c).expireBindings(ctx, parent, snapshot.Items, decisionTime)
 			if mode == "canceled" {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("expected cancellation: %v", err)
 				}
+				require.Equal(t, original.Items, snapshot.Items)
 				return
 			}
-			if err != nil {
+			if mode == "conflict" {
+				require.True(t, apierrors.IsConflict(err), "expiry conflict must reach the caller: %v", err)
+			} else if err != nil {
 				t.Fatal(err)
 			}
 			var current agents.Sandbox
@@ -2449,13 +2549,22 @@ func TestExpireBindings(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantRemoved := mode == "at deadline" || mode == "moving"
-			if changed != wantRemoved || (len(records) == 0) != wantRemoved {
-				t.Fatalf("changed=%v records=%v", changed, records)
+			if (len(records) == 0) != wantRemoved {
+				t.Fatalf("records=%v wantRemoved=%v", records, wantRemoved)
+			}
+			if wantRemoved {
+				require.Equal(t, current, snapshot.Items[0], "advance the snapshot with the full Patch response")
+				require.NotEqual(t, original.Items[0].ResourceVersion, snapshot.Items[0].ResourceVersion)
+			} else {
+				require.Equal(t, original.Items, snapshot.Items, "unsuccessful or unnecessary writes must not change the snapshot")
 			}
 			if mode == "before deadline" && next != 30*time.Minute {
 				t.Fatalf("next=%v", next)
 			}
-			if mode == "conflict" && (next != observationDelay || current.Annotations["example.com/concurrent"] != "preserved") {
+			if mode == "near deadline" {
+				require.Equal(t, time.Millisecond, next, "expiry must keep an earlier deadline")
+			}
+			if mode == "conflict" && (next != 0 || current.Annotations["example.com/concurrent"] != "preserved") {
 				t.Fatalf("stale snapshot was replayed: %+v next=%v", current.Annotations, next)
 			}
 		})
@@ -2501,9 +2610,15 @@ func TestRebindingSkipsInvalidMemberBindings(t *testing.T) {
 			if err := c.List(t.Context(), &list); err != nil {
 				t.Fatal(err)
 			}
-			changed, pending, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, list.Items)
-			if err != nil || !changed || !pending {
-				t.Fatalf("healthy bindings blocked: %v/%v %v", changed, pending, err)
+			r := NewReconciler(c)
+			var pending bool
+			if mode == "duplicate repair" {
+				pending, err = r.reconcileDuplicateBindings(t.Context(), parent, list.Items)
+			} else {
+				_, pending, err = r.reconcileRebindings(t.Context(), parent, list.Items)
+			}
+			if err != nil || !pending {
+				t.Fatalf("healthy bindings blocked: pending=%v err=%v", pending, err)
 			}
 			for _, box := range []*agents.Sandbox{source, target, broken} {
 				var current agents.Sandbox
@@ -2525,8 +2640,8 @@ func TestRebindingSkipsInvalidMemberBindings(t *testing.T) {
 	}
 }
 
-func TestBindingMaintenanceDoesNotBlockMemberDeletion(t *testing.T) {
-	for _, mode := range []string{"rebinding success", "unknown source", "unknown target", "unknown committed target", "rejected source", "corrupt source", "expiry success", "expiry unknown", "rollout success", "rollout unknown target"} {
+func TestBindingMaintenanceAndMemberDeletion(t *testing.T) {
+	for _, mode := range []string{"rebinding success", "unknown source", "unknown target", "unknown committed target", "rejected source", "conflicting source", "missing source", "mark failure", "corrupt source", "expiry success", "expiry unknown", "rollout success", "rollout unknown target"} {
 		t.Run(mode, func(t *testing.T) {
 			parent := serving(0)
 			source, target, spare := member(parent, "a-source"), member(parent, "b-target"), member(parent, "z-spare")
@@ -2535,6 +2650,12 @@ func TestBindingMaintenanceDoesNotBlockMemberDeletion(t *testing.T) {
 			target.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
 			const id = "000000000000000session"
 			record := sessionbinding.Record{CreatedAt: time.Now().UTC().Format(time.RFC3339), Phase: sessionbinding.Moving, TargetSandboxUID: string(target.UID)}
+			if mode == "mark failure" {
+				now := metav1.Now()
+				source.DeletionTimestamp = &now
+				record.Phase = ""
+				record.TargetSandboxUID = ""
+			}
 			if strings.HasPrefix(mode, "expiry") {
 				parent.Spec.SessionPolicy.ExpireAfterCreation = "1h"
 				record.CreatedAt = time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
@@ -2574,6 +2695,16 @@ func TestBindingMaintenanceDoesNotBlockMemberDeletion(t *testing.T) {
 					if inject && mode == "rejected source" && obj.GetName() == source.Name {
 						return apierrors.NewForbidden(agents.Resource("sandboxes"), obj.GetName(), errors.New("denied"))
 					}
+					if inject && obj.GetName() == source.Name {
+						switch mode {
+						case "conflicting source":
+							return apierrors.NewConflict(agents.Resource("sandboxes"), obj.GetName(), errors.New("concurrent write"))
+						case "missing source":
+							return apierrors.NewNotFound(agents.Resource("sandboxes"), obj.GetName())
+						case "mark failure":
+							return lostResponse
+						}
+					}
 					return c.Patch(ctx, obj, patch, opts...)
 				},
 				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
@@ -2601,19 +2732,27 @@ func TestBindingMaintenanceDoesNotBlockMemberDeletion(t *testing.T) {
 			}).Build()
 			r := NewReconciler(c)
 			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
-			wantErr := unknownName != "" || mode == "rejected source"
+			bindingFailed := unknownName != "" || mode == "rejected source" || mode == "conflicting source" || mode == "missing source" || mode == "mark failure"
+			// Successful migration changes the RV used by later conditional deletions.
+			wantErr := bindingFailed || mode == "rebinding success"
 			if (err != nil) != wantErr {
 				t.Fatalf("reconcile error=%v, wantError=%v", err, wantErr)
 			}
 			if unknownName != "" && !errors.Is(err, lostResponse) {
 				t.Fatalf("lost binding error: %v", err)
 			}
-			if err := c.Get(t.Context(), client.ObjectKeyFromObject(spare), &agents.Sandbox{}); !apierrors.IsNotFound(err) {
-				t.Fatalf("independent member deletion blocked: %v, attempts=%v", err, deletes)
+			var deletingSpare agents.Sandbox
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(spare), &deletingSpare))
+			if bindingFailed {
+				require.Empty(t, deletes, "stage errors stop reconciliation before member deletion")
+				require.True(t, deletingSpare.DeletionTimestamp.IsZero())
+			} else {
+				require.False(t, deletingSpare.DeletionTimestamp.IsZero(), "independent member deletion did not start: attempts=%v", deletes)
 			}
 			if mode == "rejected source" || mode == "corrupt source" {
-				if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), &agents.Sandbox{}); !apierrors.IsNotFound(err) {
-					t.Fatalf("definitively rejected/corrupt binding incorrectly protected member: %v", err)
+				var deletingSource agents.Sandbox
+				if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), &deletingSource); err != nil || !hasSessionRetention(&deletingSource) {
+					t.Fatalf("deleting source lost its binding protection: %v", err)
 				}
 			}
 			if unknownName != "" {
@@ -2625,18 +2764,33 @@ func TestBindingMaintenanceDoesNotBlockMemberDeletion(t *testing.T) {
 					return
 				}
 				inject = false
+				// A surviving Session may block zero-scale indefinitely. Explicitly
+				// invalidate it to verify reconciliation resumes after the error.
+				var retained agents.SandboxList
+				if err := c.List(t.Context(), &retained); err != nil {
+					t.Fatal(err)
+				}
+				for i := range retained.Items {
+					if retained.Items[i].Annotations == nil {
+						retained.Items[i].Annotations = map[string]string{}
+					}
+					retained.Items[i].Annotations[sessionbinding.BindingsAnnotation] = "{}"
+					if err := c.Update(t.Context(), &retained.Items[i]); err != nil {
+						t.Fatal(err)
+					}
+				}
 				for round := 0; round < 3; round++ {
 					reconcile(t, r, parent)
 				}
 				if err := c.Get(t.Context(), key, &agents.Sandbox{}); !apierrors.IsNotFound(err) {
-					t.Fatalf("unknown-member exclusion leaked into future reconciles: %v", err)
+					t.Fatalf("member retained after recovery: %v", err)
 				}
 			}
 		})
 	}
 }
 
-func TestUnknownBindingMembersStillCountForCapacity(t *testing.T) {
+func TestBindingErrorsStopCapacityChangesAndPreserveStatus(t *testing.T) {
 	for _, desired := range []int32{0, 5} {
 		t.Run(fmt.Sprint(desired), func(t *testing.T) {
 			parent := serving(desired)
@@ -2682,10 +2836,7 @@ func TestUnknownBindingMembersStillCountForCapacity(t *testing.T) {
 			if err := c.List(t.Context(), &list); err != nil {
 				t.Fatal(err)
 			}
-			want := int(desired)
-			if desired == 0 {
-				want = 2 // Only the two unknown members are retained.
-			}
+			want := 4 // Stage errors must prevent both scale-up and scale-down.
 			if len(list.Items) != want {
 				t.Fatalf("member count=%d want=%d", len(list.Items), want)
 			}
@@ -2700,24 +2851,7 @@ func TestUnknownBindingMembersStillCountForCapacity(t *testing.T) {
 	}
 }
 
-func TestBindingWriteResultsPreserveIndependentErrors(t *testing.T) {
-	for _, firstObservation := range []bool{false, true} {
-		t.Run(fmt.Sprint(firstObservation), func(t *testing.T) {
-			missing := apierrors.NewNotFound(agents.Resource("sandboxes"), "source-a")
-			forbidden := apierrors.NewForbidden(agents.Resource("sandboxes"), "source-b", errors.New("denied"))
-			failures := []error{forbidden, missing}
-			if firstObservation {
-				slices.Reverse(failures)
-			}
-			unknown, err := bindingWriteResults(errors.Join(failures...))
-			if len(unknown) != 0 || !errors.Is(err, forbidden) || errors.Is(err, missing) {
-				t.Fatalf("unknown=%v remaining error=%v", unknown, err)
-			}
-		})
-	}
-}
-
-func TestExpiryStageInvalidatesMemberSnapshot(t *testing.T) {
+func TestExpiryStageUpdatesMemberSnapshot(t *testing.T) {
 	parent := serving(0)
 	parent.Spec.SessionPolicy.ExpireAfterCreation = "1h"
 	box := member(parent, "source")
@@ -2727,17 +2861,61 @@ func TestExpiryStageInvalidatesMemberSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, box).Build()
-	result := reconcile(t, NewReconciler(c), parent)
-	if result.RequeueAfter != observationDelay {
-		t.Fatalf("missing observation requeue: %v", result)
-	}
+	reconcile(t, NewReconciler(c), parent)
 	var current agents.Sandbox
 	if err := c.Get(t.Context(), client.ObjectKeyFromObject(box), &current); err != nil {
-		t.Fatalf("scaled from pre-cleanup snapshot: %v", err)
+		t.Fatal(err)
 	}
+	require.False(t, current.DeletionTimestamp.IsZero(), "use the updated resourceVersion to scale down in the same reconciliation")
 	records, err := sessionbinding.Decode(current.Annotations)
 	if err != nil || len(records) != 0 {
 		t.Fatalf("expired Moving binding retained: %v %v", records, err)
+	}
+}
+
+func TestExpiryFreesMigrationCapacityWithoutChangingCache(t *testing.T) {
+	parent := serving(2)
+	parent.Spec.SessionPolicy.ExpireAfterCreation = "1h"
+	limit := int32(1)
+	parent.Spec.SessionPolicy.MaxSessionsPerSandbox = &limit
+	source, target := member(parent, "source"), member(parent, "target")
+	readyRetentionMember(source)
+	readyRetentionMember(target)
+	const id = "000000000000000session"
+	now := time.Now().UTC()
+	record := sessionbinding.Record{CreatedAt: now.Format(time.RFC3339), Phase: sessionbinding.Moving, TargetSandboxUID: string(target.UID)}
+	var err error
+	source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: record})
+	require.NoError(t, err)
+	target.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{
+		"000000000000000expired": {CreatedAt: now.Add(-2 * time.Hour).Format(time.RFC3339)},
+	})
+	require.NoError(t, err)
+	// Simulate an informer list sharing objects and remaining stale after writes.
+	cached := agents.SandboxList{Items: []agents.Sandbox{*source, *target}}
+	original := cached.DeepCopy()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+		WithStatusSubresource(parent).WithObjects(parent, source, target).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if members, ok := list.(*agents.SandboxList); ok {
+				*members = cached
+				return nil
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+	reconcile(t, NewReconciler(c), parent)
+	require.Equal(t, original, &cached, "successful writes must not mutate informer objects")
+	for _, box := range []*agents.Sandbox{source, target} {
+		var current agents.Sandbox
+		require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), &current))
+		records, err := sessionbinding.Decode(current.Annotations)
+		require.NoError(t, err)
+		if box == source {
+			require.Empty(t, records, "migration must finish in the same reconciliation as expiry")
+		} else {
+			require.Equal(t, sessionbinding.Bindings{id: {CreatedAt: record.CreatedAt}}, records)
+		}
 	}
 }
 
@@ -2802,9 +2980,9 @@ func TestExpiryIndependentMembers(t *testing.T) {
 			if err := c.List(t.Context(), &snapshot); err != nil {
 				t.Fatal(err)
 			}
-			changed, _, err := NewReconciler(c).expireBindings(t.Context(), parent, snapshot.Items, time.Date(2026, 11, 19, 1, 0, 0, 0, time.UTC))
-			if !changed || (err != nil) != (failure == "patch error") {
-				t.Fatalf("changed=%v err=%v", changed, err)
+			_, err := NewReconciler(c).expireBindings(t.Context(), parent, snapshot.Items, time.Date(2026, 11, 19, 1, 0, 0, 0, time.UTC))
+			if (err != nil) != (failure == "patch error" || failure == "conflict") {
+				t.Fatalf("unexpected expiry error: %v", err)
 			}
 			for _, box := range []*agents.Sandbox{failed, healthy} {
 				var current agents.Sandbox
@@ -2827,19 +3005,54 @@ func TestExpiryIndependentMembers(t *testing.T) {
 }
 
 func TestExpirySchedulesDeadline(t *testing.T) {
-	parent := serving(1)
-	parent.Spec.SessionPolicy.ExpireAfterCreation = "1h"
-	box := member(parent, "source")
-	box.Status.Phase = agents.SandboxRunning
-	var err error
-	box.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{"000000000000000session": {CreatedAt: time.Now().UTC().Format(time.RFC3339)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, box).Build()
-	result := reconcile(t, NewReconciler(c), parent)
-	if result.RequeueAfter <= 59*time.Minute || result.RequeueAfter > time.Hour {
-		t.Fatalf("expiry not scheduled: %v", result)
+	for _, mode := range []string{"future only", "cleanup with future", "blocked migration with future", "conflict", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := serving(1)
+			parent.Spec.SessionPolicy.ExpireAfterCreation = "1h"
+			box := member(parent, "source")
+			box.Status.Phase = agents.SandboxRunning
+			now := time.Now().UTC()
+			records := sessionbinding.Bindings{"000000000000000session": {CreatedAt: now.Format(time.RFC3339)}}
+			if mode == "blocked migration with future" {
+				record := records["000000000000000session"]
+				record.Phase = sessionbinding.Moving
+				records["000000000000000session"] = record
+			} else if mode != "future only" {
+				records["000000000000000expired"] = sessionbinding.Record{CreatedAt: now.Add(-2 * time.Hour).Format(time.RFC3339)}
+			}
+			var err error
+			box.Annotations, err = sessionbinding.Encode(nil, records)
+			require.NoError(t, err)
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				WithStatusSubresource(parent).WithObjects(parent, box).WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, member := obj.(*agents.Sandbox); member {
+						if mode == "conflict" {
+							return apierrors.NewConflict(agents.Resource("sandboxes"), box.Name, errors.New("concurrent write"))
+						}
+						if mode == "missing" {
+							return apierrors.NewNotFound(agents.Resource("sandboxes"), box.Name)
+						}
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+			result, err := NewReconciler(c).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+			if mode == "conflict" || mode == "missing" {
+				require.Error(t, err, "expiry failures must reach controller-runtime for retry")
+				require.True(t, apierrors.IsConflict(err) || apierrors.IsNotFound(err))
+				require.Zero(t, result.RequeueAfter)
+				return
+			}
+			require.NoError(t, err)
+			if mode == "blocked migration with future" {
+				require.Equal(t, slowObservationDelay, result.RequeueAfter, "blocked migration must retry before the next expiry")
+				return
+			}
+			if result.RequeueAfter <= 59*time.Minute || result.RequeueAfter > time.Hour {
+				t.Fatalf("expiry deadline shortened: %v", result)
+			}
+		})
 	}
 }
 
@@ -2945,7 +3158,7 @@ func TestRebindingSingleReconcile(t *testing.T) {
 				t.Fatal(err)
 			}
 			changed, pending, err := NewReconciler(c).reconcileRebindings(ctx, parent, list.Items)
-			if !pending || changed != (mode != "canceled") || (err != nil) != (mode == "partial error" || mode == "canceled") {
+			if !pending || changed != (mode != "canceled") || (err != nil) != (mode == "partial error" || mode == "canceled" || mode == "shared target") {
 				t.Fatalf("changed=%v pending=%v err=%v", changed, pending, err)
 			}
 			if err := c.List(t.Context(), &list); err != nil {
@@ -3099,14 +3312,9 @@ func TestRebindingRepairsLateActiveWrite(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			changed, pending, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, list.Items)
+			pending, err := NewReconciler(c).reconcileDuplicateBindings(t.Context(), parent, list.Items)
 			if !pending || (err != nil) != (mode == "lost cleanup response" || mode == "stale loser" || mode == "stale winner") {
-				t.Fatalf("changed=%v pending=%v err=%v", changed, pending, err)
-			}
-			if mode == "late write" || mode == "lost cleanup response" {
-				if !changed {
-					t.Fatal("repair lost progress")
-				}
+				t.Fatalf("pending=%v err=%v", pending, err)
 			}
 			var current agents.Sandbox
 			if err := c.Get(t.Context(), client.ObjectKeyFromObject(winner), &current); err != nil {
@@ -3174,8 +3382,8 @@ func TestRebindingRetargetLateWriteAfterSourceCleanup(t *testing.T) {
 	if err := c.List(t.Context(), &list); err != nil {
 		t.Fatal(err)
 	}
-	if changed, pending, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, list.Items); err != nil || !changed || !pending {
-		t.Fatalf("repair=%v/%v %v", changed, pending, err)
+	if pending, err := NewReconciler(c).reconcileDuplicateBindings(t.Context(), parent, list.Items); err != nil || !pending {
+		t.Fatalf("repair pending=%v err=%v", pending, err)
 	}
 	for _, box := range []*agents.Sandbox{source, oldTarget, newTarget} {
 		if err := c.Get(t.Context(), client.ObjectKeyFromObject(box), &current); err != nil {
@@ -3195,16 +3403,26 @@ func TestRebindingRetargetLateWriteAfterSourceCleanup(t *testing.T) {
 	}
 }
 
-func TestRebindingIneffectiveDuplicatesKeepOneBinding(t *testing.T) {
-	for _, affinity := range []string{"BestEffort", "Strict"} {
-		t.Run(affinity, func(t *testing.T) {
+func TestReconcileDuplicateBindingsByAffinity(t *testing.T) {
+	for _, tc := range []struct {
+		affinity string
+		phase    agents.SandboxPhase
+	}{
+		{bestEffortAffinity, agents.SandboxFailed},
+		{strictAffinity, agents.SandboxFailed},
+		{bestEffortAffinity, agents.SandboxRunning},
+		{strictAffinity, agents.SandboxRunning},
+	} {
+		t.Run(tc.affinity+"/"+string(tc.phase), func(t *testing.T) {
 			parent := serving(2)
-			parent.Spec.SessionPolicy.Affinity = affinity
 			const id = "000000000000000session"
 			boxes := []*agents.Sandbox{member(parent, "a-old"), member(parent, "b-old")}
-			var objects []client.Object
+			objects := []client.Object{parent}
 			for _, box := range boxes {
-				box.Status.Phase = agents.SandboxFailed
+				box.Status.Phase = tc.phase
+				if tc.phase == agents.SandboxRunning {
+					readyRetentionMember(box)
+				}
 				var err error
 				box.Annotations, err = sessionbinding.Encode(map[string]string{"example.com/keep": "yes"}, sessionbinding.Bindings{id: {CreatedAt: "2026-11-18T10:00:00Z"}})
 				if err != nil {
@@ -3212,16 +3430,14 @@ func TestRebindingIneffectiveDuplicatesKeepOneBinding(t *testing.T) {
 				}
 				objects = append(objects, box)
 			}
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build()
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				WithStatusSubresource(parent).WithObjects(objects...).Build()
+			// BestEffort can leave late Active copies before switching to Strict.
+			parent.Spec.SessionPolicy.Affinity = tc.affinity
+			require.NoError(t, c.Update(t.Context(), parent))
+			r := NewReconciler(c)
 			for round := 0; round < 2; round++ {
-				var list agents.SandboxList
-				if err := c.List(t.Context(), &list); err != nil {
-					t.Fatal(err)
-				}
-				changed, pending, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, list.Items)
-				if err != nil || changed != (round == 0) || pending != (round == 0) {
-					t.Fatalf("repair=%v/%v %v", changed, pending, err)
-				}
+				reconcile(t, r, parent)
 			}
 			for i, box := range boxes {
 				var current agents.Sandbox
@@ -3235,6 +3451,14 @@ func TestRebindingIneffectiveDuplicatesKeepOneBinding(t *testing.T) {
 				if i == 0 && records[id].Phase != "" {
 					t.Fatal("duplicate repair must not initiate migration")
 				}
+			}
+			if tc.phase == agents.SandboxRunning {
+				store := kubernetes.NewStore(c, func() bool { return true })
+				admitted, err := store.GetSessionService(t.Context(), parent.Namespace, parent.Name)
+				require.NoError(t, err)
+				route, err := allocator.New(store).Resolve(t.Context(), admitted, id)
+				require.NoError(t, err, "duplicate repair must restore routing under either affinity")
+				require.Equal(t, boxes[0].Name, route.Name)
 			}
 		})
 	}
@@ -3262,8 +3486,8 @@ func TestRebindingDuplicateSessionsShareMembers(t *testing.T) {
 	if err := c.List(t.Context(), &list); err != nil {
 		t.Fatal(err)
 	}
-	if changed, pending, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, list.Items); err != nil || !changed || !pending {
-		t.Fatalf("repair=%v/%v %v", changed, pending, err)
+	if pending, err := NewReconciler(c).reconcileDuplicateBindings(t.Context(), parent, list.Items); err != nil || !pending {
+		t.Fatalf("repair pending=%v err=%v", pending, err)
 	}
 	var current agents.Sandbox
 	if err := c.Get(t.Context(), client.ObjectKeyFromObject(loser), &current); err != nil {
@@ -3316,7 +3540,7 @@ func TestRebindingMultipleMovingSourcesConverge(t *testing.T) {
 				if err := c.List(t.Context(), &snapshot); err != nil {
 					t.Fatal(err)
 				}
-				if _, _, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, snapshot.Items); err != nil {
+				if _, _, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, snapshot.Items); err != nil && !apierrors.IsConflict(err) {
 					t.Fatal(err)
 				}
 				if round == 0 && mode != "late active" {
@@ -3387,7 +3611,15 @@ func TestRebindingCleanupResult(t *testing.T) {
 					}
 					targetWritten = true
 					if mode == "source gone" {
-						return c.Delete(ctx, source)
+						var current agents.Sandbox
+						if err := c.Get(ctx, client.ObjectKeyFromObject(source), &current); err != nil {
+							return err
+						}
+						current.Finalizers = nil
+						if err := c.Update(ctx, &current); err != nil {
+							return err
+						}
+						return c.Delete(ctx, &current)
 					}
 					return nil
 				}

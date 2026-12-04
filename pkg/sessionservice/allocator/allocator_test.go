@@ -18,7 +18,6 @@ package allocator
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -29,7 +28,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -128,7 +126,9 @@ func TestSessionServiceAllocationLeastSessionsAndAffinity(t *testing.T) {
 	}{
 		{name: "least sessions", ready: true, want: "second"},
 		{name: "strict reuses despite lower capacity", affinity: "Strict", ready: true, bound: true, want: "first"},
-		{name: "best effort unavailable requests move", ready: false, bound: true, reason: "SessionRebinding"},
+		{name: "best effort unavailable retains", ready: false, bound: true, reason: "BoundSandboxUnavailable"},
+		{name: "best effort new not ready skips to healthy", ready: false, busyAlternative: true, want: "second"},
+		{name: "best effort new not ready has no healthy target", ready: false, noAlternative: true, reason: "NoHealthySandbox"},
 		{name: "strict unavailable retains", affinity: "Strict", ready: false, bound: true, reason: "BoundSandboxUnavailable"},
 		{name: "paused retains", ready: false, bound: true, phase: "Paused", reason: "BoundSandboxUnavailable"},
 		{name: "resuming retains", ready: false, bound: true, phase: "Resuming", reason: "BoundSandboxUnavailable"},
@@ -140,10 +140,10 @@ func TestSessionServiceAllocationLeastSessionsAndAffinity(t *testing.T) {
 		{name: "strict new expired skips to healthy", affinity: "Strict", ready: true, expired: true, busyAlternative: true, want: "second", projectedState: sandboxstate.Expired},
 		{name: "best effort existing spec paused retains", ready: true, paused: true, bound: true, reason: "BoundSandboxUnavailable", projectedState: sandboxstate.Paused},
 		{name: "strict existing spec paused retains", affinity: "Strict", ready: true, paused: true, bound: true, reason: "BoundSandboxUnavailable", projectedState: sandboxstate.Paused},
-		{name: "best effort existing expired requests move", ready: true, expired: true, bound: true, reason: "SessionRebinding", projectedState: sandboxstate.Expired},
+		{name: "best effort existing expired retains", ready: true, expired: true, bound: true, reason: "BoundSandboxUnavailable", projectedState: sandboxstate.Expired},
 		{name: "strict existing expired retains", affinity: "Strict", ready: true, expired: true, bound: true, reason: "BoundSandboxUnavailable", projectedState: sandboxstate.Expired},
-		{name: "best effort new paused no running capacity", ready: true, paused: true, noAlternative: true, reason: "SessionCapacityExhausted", projectedState: sandboxstate.Paused},
-		{name: "strict new expired no running capacity", affinity: "Strict", ready: true, expired: true, noAlternative: true, reason: "SessionCapacityExhausted", projectedState: sandboxstate.Expired},
+		{name: "best effort new paused has no healthy target", ready: true, paused: true, noAlternative: true, reason: "NoHealthySandbox", projectedState: sandboxstate.Paused},
+		{name: "strict new expired has no healthy target", affinity: "Strict", ready: true, expired: true, noAlternative: true, reason: "NoHealthySandbox", projectedState: sandboxstate.Expired},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			first := allocationBox("first", "a", "00000000000000000other")
@@ -221,10 +221,7 @@ func TestSessionServiceAllocationLeastSessionsAndAffinity(t *testing.T) {
 				if bound != tt.bound {
 					t.Fatal("failed allocation changed the existing binding")
 				}
-				if tt.reason == "SessionRebinding" {
-					require.Equal(t, sessionbinding.Moving, remaining["000000000000000session"].Phase)
-					require.Equal(t, records["000000000000000session"].CreatedAt, remaining["000000000000000session"].CreatedAt)
-				} else if bound && !reflect.DeepEqual(remaining["000000000000000session"], records["000000000000000session"]) {
+				if bound && !reflect.DeepEqual(remaining["000000000000000session"], records["000000000000000session"]) {
 					t.Fatal("retained binding lost its state or activity")
 				}
 				return
@@ -245,14 +242,18 @@ func TestSessionServiceAllocationLeastSessionsAndAffinity(t *testing.T) {
 func TestSessionServiceAllocationTieAndCapacity(t *testing.T) {
 	one := int32(1)
 	for _, tt := range []struct {
-		name   string
-		limit  *int32
-		full   bool
-		uid    string
-		reason string
+		name                                           string
+		limit                                          *int32
+		full                                           bool
+		firstUnavailable, secondUnavailable, noMembers bool
+		uid                                            string
+		reason                                         string
 	}{
 		{name: "uid tie", uid: "serving-uid"},
 		{name: "capacity", limit: &one, full: true, uid: "serving-uid", reason: "SessionCapacityExhausted"},
+		{name: "unavailable members are not capacity", uid: "serving-uid", firstUnavailable: true, secondUnavailable: true, reason: "NoHealthySandbox"},
+		{name: "healthy full member and unavailable free member", limit: &one, full: true, uid: "serving-uid", firstUnavailable: true, reason: "SessionCapacityExhausted"},
+		{name: "no members", uid: "serving-uid", noMembers: true, reason: "NoHealthySandbox"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			b := allocationBox("second", "b")
@@ -261,7 +262,18 @@ func TestSessionServiceAllocationTieAndCapacity(t *testing.T) {
 				b = allocationBox("second", "b", "000000000000000000000b")
 				a = allocationBox("first", "a", "000000000000000000000a")
 			}
-			m, c, _ := allocationFixture(t, "Strict", tt.limit, interceptor.Funcs{}, b, a)
+			if tt.firstUnavailable {
+				a.Status.Conditions = nil
+				a.Annotations[sessionbinding.BindingsAnnotation] = "{}"
+			}
+			if tt.secondUnavailable {
+				b.Status.Conditions = nil
+			}
+			boxes := []*agents.Sandbox{b, a}
+			if tt.noMembers {
+				boxes = nil
+			}
+			m, c, _ := allocationFixture(t, "Strict", tt.limit, interceptor.Funcs{}, boxes...)
 
 			r, e := createForTest(t.Context(), m, "0000000000000000000new", tt.uid)
 			if tt.reason != "" {
@@ -319,64 +331,70 @@ func TestSessionServiceAllocationCanceledWait(t *testing.T) {
 	}
 }
 
-func TestSessionServiceBestEffortMarksMoving(t *testing.T) {
-	for _, outcome := range []string{"success", "unknown committed", "unknown uncommitted", "rejected"} {
-		t.Run(outcome, func(t *testing.T) {
-			const sid = "000000000000000session"
-			old := allocationBox("old", "a", sid, "00000000000000000other")
-			old.Status.Conditions = nil
-			original, err := sessionbinding.Decode(old.Annotations)
-			require.NoError(t, err)
-			var patches []string
-			a, c, _ := allocationFixture(t, "BestEffort", nil, interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-				patches = append(patches, obj.GetName())
-				raw, err := patch.Data(obj)
-				require.NoError(t, err)
-				var proposed struct {
-					Metadata metav1.ObjectMeta `json:"metadata"`
-				}
-				require.NoError(t, json.Unmarshal(raw, &proposed))
-				require.Equal(t, old.UID, proposed.Metadata.UID)
-				require.Equal(t, obj.GetResourceVersion(), proposed.Metadata.ResourceVersion)
-				records, err := sessionbinding.Decode(proposed.Metadata.Annotations)
-				require.NoError(t, err)
-				expected := original[sid]
-				expected.Phase = sessionbinding.Moving
-				require.Equal(t, sessionbinding.Bindings{sid: expected, "00000000000000000other": original["00000000000000000other"]}, records)
-				if outcome == "rejected" {
-					return apierrors.NewForbidden(agents.Resource("sandboxes"), obj.GetName(), errors.New("denied"))
-				}
-				if outcome != "unknown uncommitted" {
-					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
-						return err
+func TestSessionServiceUnavailableRetainsBinding(t *testing.T) {
+	for _, affinity := range []string{"BestEffort", "Strict"} {
+		for _, tc := range []struct {
+			name     string
+			phase    agents.SandboxPhase
+			ready    bool
+			noIP     bool
+			deleting bool
+		}{
+			{name: "not ready", phase: agents.SandboxRunning},
+			{name: "pending", phase: agents.SandboxPending},
+			{name: "failed", phase: agents.SandboxFailed},
+			{name: "succeeded", phase: agents.SandboxSucceeded},
+			{name: "terminating", phase: agents.SandboxTerminating},
+			{name: "deleting", phase: agents.SandboxRunning, ready: true, deleting: true},
+			{name: "missing IP", phase: agents.SandboxRunning, ready: true, noIP: true},
+		} {
+			for _, create := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/create=%t", affinity, tc.name, create), func(t *testing.T) {
+					const sid = "000000000000000session"
+					old := allocationBox("old", "a", sid, "00000000000000000other")
+					old.Status.Phase = tc.phase
+					if !tc.ready {
+						old.Status.Conditions = nil
 					}
-				}
-				if strings.HasPrefix(outcome, "unknown") {
-					return context.DeadlineExceeded
-				}
-				return nil
-			}}, old, allocationBox("new", "b"))
-			ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
-			defer cancel()
-			route, err := resolveForTest(ctx, a, sid, "serving-uid")
-			requireSessionError(t, err, context.DeadlineExceeded, "SessionRebinding")
-			require.Empty(t, route)
-			require.NotEmpty(t, patches)
-			for _, name := range patches {
-				require.Equal(t, "old", name)
+					if tc.noIP {
+						old.Status.PodInfo.PodIP = ""
+					}
+					if tc.deleting {
+						timestamp := metav1.Now()
+						old.DeletionTimestamp = &timestamp
+						old.Finalizers = []string{"test/retain"}
+					}
+					patches := 0
+					a, c, _ := allocationFixture(t, affinity, nil, interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						patches++
+						return c.Patch(ctx, obj, patch, opts...)
+					}}, old, allocationBox("new", "b"))
+					original := readAllocationBindings(t, c, "old")
+					operation := resolveForTest
+					if create {
+						operation = createForTest
+					}
+					route, err := operation(t.Context(), a, sid, "serving-uid")
+					requireSessionError(t, err, nil, "BoundSandboxUnavailable")
+					require.Empty(t, route)
+					require.Zero(t, patches)
+					require.Equal(t, original, readAllocationBindings(t, c, "old"))
+					require.Empty(t, readAllocationBindings(t, c, "new"))
+					if tc.name == "not ready" {
+						// Recovery reuses the original binding, including createdAt.
+						var recovered agents.Sandbox
+						require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(old), &recovered))
+						recovered.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
+						require.NoError(t, c.Update(t.Context(), &recovered))
+						route, err = operation(t.Context(), a, sid, "serving-uid")
+						require.NoError(t, err)
+						require.Equal(t, "old", route.Name)
+						require.Zero(t, patches)
+						require.Equal(t, original, readAllocationBindings(t, c, "old"))
+					}
+				})
 			}
-			// A committed Moving is observed and stops writes. An uncommitted
-			// unknown result may retry the same source from a fresh snapshot.
-			if outcome == "success" || outcome == "unknown committed" {
-				require.Len(t, patches, 1)
-			}
-			records := readAllocationBindings(t, c, "old")
-			require.Contains(t, records, sid)
-			require.Contains(t, records, "00000000000000000other")
-			moving := outcome == "success" || outcome == "unknown committed"
-			require.Equal(t, moving, records[sid].Phase == sessionbinding.Moving)
-			require.Empty(t, readAllocationBindings(t, c, "new"))
-		})
+		}
 	}
 }
 
@@ -998,9 +1016,8 @@ func TestSessionServiceAllocationDuplicateBindingsRejected(t *testing.T) {
 	}
 }
 
-// Two Gateway processes may compete to request the same migration, but neither
-// may unlink the source or create a replacement binding.
-func TestSessionServiceBestEffortRebindAcrossAllocators(t *testing.T) {
+// Independent Gateway processes must retain an unavailable source without writes.
+func TestSessionServiceUnavailableAcrossAllocators(t *testing.T) {
 	const sid = "000000000000000session"
 	old := allocationBox("old", "a", sid)
 	old.Status.Conditions = nil
@@ -1021,12 +1038,10 @@ func TestSessionServiceBestEffortRebindAcrossAllocators(t *testing.T) {
 		go func() { _, err := resolveForTest(ctx, a, sid, "serving-uid"); results <- err }()
 	}
 	for range 2 {
-		requireSessionError(t, <-results, context.DeadlineExceeded, "SessionRebinding")
+		requireSessionError(t, <-results, nil, "BoundSandboxUnavailable")
 	}
-	for _, name := range patches {
-		require.Equal(t, "old", name)
-	}
-	require.Equal(t, sessionbinding.Moving, readAllocationBindings(t, writer, "old")[sid].Phase)
+	require.Empty(t, patches)
+	require.Empty(t, readAllocationBindings(t, writer, "old")[sid].Phase)
 	require.Empty(t, readAllocationBindings(t, writer, "new"))
 	require.Empty(t, readAllocationBindings(t, writer, "third"))
 }

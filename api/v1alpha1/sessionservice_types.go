@@ -61,6 +61,7 @@ type SessionServiceSessionPolicy struct {
 	// creates a new Session identity and binding.
 	// +kubebuilder:default=BestEffort
 	// +kubebuilder:validation:Enum=BestEffort;Strict
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="affinity is immutable"
 	// +optional
 	Affinity string `json:"affinity,omitempty"`
 

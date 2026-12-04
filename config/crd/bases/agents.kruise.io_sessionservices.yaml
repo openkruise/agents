@@ -812,6 +812,9 @@ spec:
                     - BestEffort
                     - Strict
                     type: string
+                    x-kubernetes-validations:
+                    - message: affinity is immutable
+                      rule: self == oldSelf
                   expireAfterCreation:
                     description: |-
                       ExpireAfterCreation removes Session bindings after their fixed lifetime.
