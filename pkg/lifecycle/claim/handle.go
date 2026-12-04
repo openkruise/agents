@@ -31,6 +31,7 @@ import (
 // lifecycle surface.
 type Handle interface {
 	metav1.Object
+	GetResource() SandboxResource
 	GetPodLabels() map[string]string
 	SetPodLabels(map[string]string)
 	GetPodAnnotations() map[string]string

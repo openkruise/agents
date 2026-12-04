@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"time"
 
@@ -176,15 +177,20 @@ func (sc *Controller) ResumeSandbox(r *http.Request) (web.ApiResponse[struct{}],
 	ctx := r.Context()
 	log := klog.FromContext(ctx).WithValues("sandboxID", id)
 
-	request, apiErr := ParseSetTimeoutRequest(r, sc.maxTimeout)
+	request, apiErr := parseResumeSandboxRequest(r, sc.maxTimeout)
 	if apiErr != nil {
-		apiErr.Code = http.StatusInternalServerError // E2B returns 500
 		return web.ApiResponse[struct{}]{}, apiErr
 	}
 
 	sbx, apiErr := sc.getSandboxOfUser(ctx, id, liveSandboxStates)
 	if apiErr != nil {
 		return web.ApiResponse[struct{}]{}, apiErr
+	}
+	if err := validateResumeResources(sbx.GetResource(), request.MemoryMB, nil); err != nil {
+		return web.ApiResponse[struct{}]{}, withSandboxResourceContext(&web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: err.Error(),
+		}, sbx)
 	}
 	autoPause, currentEndAt := ParseTimeout(sbx)
 	state, _ := sbx.GetState()
@@ -267,12 +273,15 @@ func (sc *Controller) buildResumeOpts(ctx context.Context, sbx infra.Sandbox, au
 }
 
 // ConnectSandbox serves POST /sandboxes/{sandboxID}/connect. timeout is required.
+// It decodes only models.SetTimeoutRequest (via connectSandboxBody) for
+// backward compatibility: v2-only fields such as memoryMB/cpuCount are
+// unknown fields here and are ignored whatever their JSON type.
 func (sc *Controller) ConnectSandbox(r *http.Request) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
 	request, apiErr := parseConnectSandboxRequest(r, sc.maxTimeout)
 	if apiErr != nil {
 		return web.ApiResponse[*models.Sandbox]{}, apiErr
 	}
-	return sc.connectSandbox(r, request)
+	return sc.connectSandbox(r, models.ConnectSandboxRequest{TimeoutSeconds: request.TimeoutSeconds})
 }
 
 // ConnectSandboxV2 serves POST /v2/sandboxes/{sandboxID}/connect. e2b SDK 2.51.0
@@ -285,7 +294,7 @@ func (sc *Controller) ConnectSandboxV2(r *http.Request) (web.ApiResponse[*models
 	return sc.connectSandbox(r, request)
 }
 
-func (sc *Controller) connectSandbox(r *http.Request, request models.SetTimeoutRequest) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
+func (sc *Controller) connectSandbox(r *http.Request, request models.ConnectSandboxRequest) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
 	id := r.PathValue("sandboxID")
 	ctx := r.Context()
 	log := klog.FromContext(ctx).WithValues("sandboxID", id)
@@ -318,6 +327,12 @@ func (sc *Controller) connectSandbox(r *http.Request, request models.SetTimeoutR
 	// placeholder timeout for timed sandboxes.
 	statusCode := http.StatusOK
 	if paused {
+		if err := validateResumeResources(sbx.GetResource(), request.MemoryMB, request.CPUCount); err != nil {
+			return web.ApiResponse[*models.Sandbox]{}, withSandboxResourceContext(&web.ApiError{
+				Code:    http.StatusBadRequest,
+				Message: err.Error(),
+			}, sbx)
+		}
 		log.Info("sandbox is paused, will resume it", "reason", pauseResumeReason)
 		resumeOpts := sc.buildResumeOpts(ctx, sbx, autoPause, time.Now(), effectiveTimeout, !currentEndAt.IsZero())
 		if err := sc.manager.ResumeSandbox(ctx, sbx, resumeOpts); err != nil {
@@ -352,12 +367,112 @@ func (sc *Controller) connectSandbox(r *http.Request, request models.SetTimeoutR
 	}, nil
 }
 
-// connectSandboxBody is the JSON shape shared by ConnectSandbox and ConnectSandboxV2.
-// The two parsers apply different timeout rules to it.
+func validateMemoryMBRange(memoryMB *int) error {
+	if memoryMB == nil {
+		return nil
+	}
+	if *memoryMB < models.MinMemoryMB || *memoryMB > math.MaxInt32 {
+		return fmt.Errorf("memoryMB must be between %d and %d", models.MinMemoryMB, math.MaxInt32)
+	}
+	return nil
+}
+
+func validateCPUCountRange(cpuCount *int) error {
+	if cpuCount == nil {
+		return nil
+	}
+	if *cpuCount < models.MinCPUCount || *cpuCount > math.MaxInt32 {
+		return fmt.Errorf("cpuCount must be between %d and %d", models.MinCPUCount, math.MaxInt32)
+	}
+	return nil
+}
+
+// parseResumeSandboxRequest reads POST /sandboxes/{sandboxID}/resume.
+// Timeout and decode errors keep the historical 500 status code on this
+// deprecated endpoint, while invalid memoryMB values return 400.
+func parseResumeSandboxRequest(r *http.Request, maxTimeout int) (models.ResumeSandboxRequest, *web.ApiError) {
+	var request models.ResumeSandboxRequest
+	reader := r.Body
+	if reader == nil {
+		reader = http.NoBody
+	}
+	if err := json.NewDecoder(reader).Decode(&request); err != nil {
+		var typeError *json.UnmarshalTypeError
+		if errors.As(err, &typeError) && typeError.Field == "memoryMB" {
+			return request, &web.ApiError{Code: http.StatusBadRequest, Message: "memoryMB must be an integer"}
+		}
+		return request, &web.ApiError{
+			Code:    http.StatusInternalServerError,
+			Message: err.Error(),
+		}
+	}
+	if request.TimeoutSeconds <= 0 || request.TimeoutSeconds > maxTimeout {
+		return request, &web.ApiError{
+			Code:    http.StatusInternalServerError,
+			Message: fmt.Sprintf("timeout should between 0 and %d", maxTimeout),
+		}
+	}
+	if err := validateMemoryMBRange(request.MemoryMB); err != nil {
+		return request, &web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: err.Error(),
+		}
+	}
+	return request, nil
+}
+
+// validateResumeResources checks requested memoryMB and cpuCount against the
+// sandbox's current footprint. Resizing resources on resume is not supported yet,
+// so only values matching the sandbox's current size are accepted; any other
+// value returns an error mapped to HTTP 400.
+func validateResumeResources(res infra.SandboxResource, memoryMB, cpuCount *int) error {
+	if memoryMB == nil && cpuCount == nil {
+		return nil
+	}
+	currentCPU, currentMemoryMB, _ := e2bResource(res)
+	if memoryMB != nil {
+		requested := int64(*memoryMB)
+		if currentMemoryMB <= 0 {
+			return fmt.Errorf("sandbox has no memory resource configured; cannot apply memoryMB %d on resume", requested)
+		}
+		if requested < currentMemoryMB {
+			return fmt.Errorf("memoryMB %d must be at least the paused sandbox's memoryMB (%d)", requested, currentMemoryMB)
+		}
+		if requested != currentMemoryMB {
+			if (requested-currentMemoryMB)%models.MemoryStepMB != 0 {
+				return fmt.Errorf("memoryMB %d must be in steps of %d MiB above the sandbox's memoryMB (%d)", requested, models.MemoryStepMB, currentMemoryMB)
+			}
+			return fmt.Errorf("resizing memoryMB from %d to %d on resume is not supported", currentMemoryMB, requested)
+		}
+	}
+	if cpuCount != nil {
+		requested := int64(*cpuCount)
+		if currentCPU <= 0 {
+			return fmt.Errorf("sandbox has no whole-core CPU resource configured; cannot apply cpuCount %d on resume", requested)
+		}
+		if requested != currentCPU {
+			return fmt.Errorf("resizing cpuCount from %d to %d on resume is not supported", currentCPU, requested)
+		}
+	}
+	return nil
+}
+
+// connectSandboxBody is the JSON shape for legacy v1 ConnectSandbox. It
+// decodes only timeout (models.SetTimeoutRequest semantics) so unknown
+// fields — including v2-only memoryMB/cpuCount of any JSON type — are
+// ignored, preserving v1 backward compatibility.
 // known-limit: memory is ignored; selecting a restore mode per connect would
 // require backend resume support beyond the creation-time persistence policy.
 type connectSandboxBody struct {
 	Timeout *int `json:"timeout"`
+}
+
+// connectSandboxV2Body is the JSON shape for ConnectSandboxV2 only. Typed
+// memoryMB/cpuCount decoding and validation live strictly on this path.
+type connectSandboxV2Body struct {
+	Timeout  *int `json:"timeout"`
+	MemoryMB *int `json:"memoryMB"`
+	CPUCount *int `json:"cpuCount"`
 }
 
 func readConnectSandboxBody(r *http.Request) (connectSandboxBody, error) {
@@ -370,10 +485,20 @@ func readConnectSandboxBody(r *http.Request) (connectSandboxBody, error) {
 	return body, err
 }
 
+func readConnectSandboxV2Body(r *http.Request) (connectSandboxV2Body, error) {
+	var body connectSandboxV2Body
+	reader := r.Body
+	if reader == nil {
+		reader = http.NoBody
+	}
+	err := json.NewDecoder(reader).Decode(&body)
+	return body, err
+}
+
 // parseConnectSandboxRequest reads POST /sandboxes/{sandboxID}/connect.
 // timeout is required. A body that fails to decode is caller input and returns
 // 400, including an empty body. A non-positive value keeps the historical
-// "between 0" error.
+// "between 0" error. Only models.SetTimeoutRequest is decoded.
 func parseConnectSandboxRequest(r *http.Request, maxTimeout int) (models.SetTimeoutRequest, *web.ApiError) {
 	body, err := readConnectSandboxBody(r)
 	if err != nil {
@@ -393,12 +518,12 @@ func parseConnectSandboxRequest(r *http.Request, maxTimeout int) (models.SetTime
 
 // parseConnectSandboxV2Request reads POST /v2/sandboxes/{sandboxID}/connect.
 // An omitted body or timeout uses the 300-second API default. The documented minimum is 1.
-func parseConnectSandboxV2Request(r *http.Request, maxTimeout int) (models.SetTimeoutRequest, *web.ApiError) {
-	body, err := readConnectSandboxBody(r)
+func parseConnectSandboxV2Request(r *http.Request, maxTimeout int) (models.ConnectSandboxRequest, *web.ApiError) {
+	body, err := readConnectSandboxV2Body(r)
 	if err != nil && !errors.Is(err, io.EOF) {
 		// A non-empty body that fails to decode is caller input. An empty body
 		// is io.EOF and falls through to the default timeout below.
-		return models.SetTimeoutRequest{}, &web.ApiError{
+		return models.ConnectSandboxRequest{}, &web.ApiError{
 			Code:    http.StatusBadRequest,
 			Message: err.Error(),
 		}
@@ -408,12 +533,28 @@ func parseConnectSandboxV2Request(r *http.Request, maxTimeout int) (models.SetTi
 		timeoutSeconds = *body.Timeout
 	}
 	if timeoutSeconds <= 0 || timeoutSeconds > maxTimeout {
-		return models.SetTimeoutRequest{}, &web.ApiError{
+		return models.ConnectSandboxRequest{}, &web.ApiError{
 			Code:    http.StatusBadRequest,
 			Message: fmt.Sprintf("timeout should between 1 and %d", maxTimeout),
 		}
 	}
-	return models.SetTimeoutRequest{TimeoutSeconds: timeoutSeconds}, nil
+	if err := validateMemoryMBRange(body.MemoryMB); err != nil {
+		return models.ConnectSandboxRequest{}, &web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: err.Error(),
+		}
+	}
+	if err := validateCPUCountRange(body.CPUCount); err != nil {
+		return models.ConnectSandboxRequest{}, &web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: err.Error(),
+		}
+	}
+	return models.ConnectSandboxRequest{
+		TimeoutSeconds: timeoutSeconds,
+		MemoryMB:       body.MemoryMB,
+		CPUCount:       body.CPUCount,
+	}, nil
 }
 
 // updateConnectTimeout writes the post-Resume / running-sandbox timeout under
