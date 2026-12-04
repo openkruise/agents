@@ -50,7 +50,7 @@ git -C "$CHARTS_REPO" switch -c "sync/agents-config-$(date +%F)" origin/master
 Run the checker before changing charts:
 
 ```bash
-python3 .qoder/skills/sync-charts/scripts/chart_drift.py \
+python3 .agents/skills/sync-charts/scripts/chart_drift.py \
   --charts-repo "$CHARTS_REPO" --aspect crd
 ```
 
@@ -71,9 +71,9 @@ If a future resource in `config/crd/kustomization.yaml` has no chart mapping, th
 Once every kustomization resource is mapped, copy and recheck with:
 
 ```bash
-python3 .qoder/skills/sync-charts/scripts/chart_drift.py \
+python3 .agents/skills/sync-charts/scripts/chart_drift.py \
   --charts-repo "$CHARTS_REPO" --aspect crd --apply-crds
-python3 .qoder/skills/sync-charts/scripts/chart_drift.py \
+python3 .agents/skills/sync-charts/scripts/chart_drift.py \
   --charts-repo "$CHARTS_REPO" --aspect crd
 ```
 
@@ -82,16 +82,16 @@ python3 .qoder/skills/sync-charts/scripts/chart_drift.py \
 Run the read-only manifests checker. There is no apply mode for manifests; chart templates are always edited by hand:
 
 ```bash
-python3 .qoder/skills/sync-charts/scripts/chart_drift.py \
+python3 .agents/skills/sync-charts/scripts/chart_drift.py \
   --charts-repo "$CHARTS_REPO" --aspect manifests --component all
 ```
 
 Narrow the scope with `--component controller|manager|gateway` or with `--kinds`, a comma-separated subset of `Service,ConfigMap,Ingress,Secret`:
 
 ```bash
-python3 .qoder/skills/sync-charts/scripts/chart_drift.py \
+python3 .agents/skills/sync-charts/scripts/chart_drift.py \
   --charts-repo "$CHARTS_REPO" --aspect manifests --component gateway
-python3 .qoder/skills/sync-charts/scripts/chart_drift.py \
+python3 .agents/skills/sync-charts/scripts/chart_drift.py \
   --charts-repo "$CHARTS_REPO" --aspect manifests --kinds Service,ConfigMap
 ```
 
