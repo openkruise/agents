@@ -74,6 +74,7 @@ type SandboxAutoResumeConfig struct {
 type NewSandboxRequest struct {
 	TemplateID string `json:"templateID"`
 	Timeout    int    `json:"timeout,omitempty"`
+	CPUCount   *int64 `json:"cpuCount,omitempty"`
 	AutoPause  bool   `json:"autoPause,omitempty"`
 	// AutoPauseMemory is the wire field for lifecycle.onTimeout.keepMemory.
 	// An omitted value inherits the template's memory persistence policy.
