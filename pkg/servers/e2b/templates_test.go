@@ -18,9 +18,11 @@ package e2b
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -761,6 +763,71 @@ func TestGetTemplate(t *testing.T) {
 					tt.validateFunc(t, resp.Body)
 				}
 			}
+		})
+	}
+}
+
+// TestListTemplatesV2Route reproduces #1236: E2B SDK >= 2.64 Template.list()
+// calls GET /v2/templates, which is not registered and returns 404.
+func TestListTemplatesV2Route(t *testing.T) {
+	controller, _, teardown := Setup(t)
+	defer teardown()
+	cleanup := CreateSandboxPool(t, controller, "test-pool-v2", 1, CreateSandboxPoolOptions{Namespace: "team-a"})
+	defer cleanup()
+
+	for _, path := range []string{"/templates", "/v2/templates?limit=10"} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set(models.HeaderApiKey, InitKey)
+			rec := httptest.NewRecorder()
+			controller.mux.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		})
+	}
+}
+
+func TestListTemplatesV2Paging(t *testing.T) {
+	controller, _, teardown := Setup(t)
+	defer teardown()
+	for _, name := range []string{"tpl-c", "tpl-a", "tpl-b"} {
+		cleanup := CreateSandboxPool(t, controller, name, 1, CreateSandboxPoolOptions{Namespace: "team-a"})
+		defer cleanup()
+	}
+
+	tests := []struct {
+		name     string
+		query    string
+		code     int
+		wantIDs  []string
+		wantNext string
+	}{
+		{name: "default limit returns all", query: "", code: http.StatusOK, wantIDs: []string{"tpl-a", "tpl-b", "tpl-c"}},
+		{name: "first page", query: "?limit=2", code: http.StatusOK, wantIDs: []string{"tpl-a", "tpl-b"}, wantNext: "tpl-b"},
+		{name: "second page", query: "?limit=2&nextToken=tpl-b", code: http.StatusOK, wantIDs: []string{"tpl-c"}},
+		{name: "exact page has no token", query: "?limit=3", code: http.StatusOK, wantIDs: []string{"tpl-a", "tpl-b", "tpl-c"}},
+		{name: "token past end", query: "?nextToken=tpl-z", code: http.StatusOK, wantIDs: []string{}},
+		{name: "limit zero", query: "?limit=0", code: http.StatusBadRequest},
+		{name: "limit too large", query: "?limit=101", code: http.StatusBadRequest},
+		{name: "limit not a number", query: "?limit=x", code: http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v2/templates"+tt.query, nil)
+			req.Header.Set(models.HeaderApiKey, InitKey)
+			rec := httptest.NewRecorder()
+			controller.mux.ServeHTTP(rec, req)
+			require.Equal(t, tt.code, rec.Code, rec.Body.String())
+			if tt.code != http.StatusOK {
+				return
+			}
+			var got []models.TemplateInfo
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+			ids := []string{}
+			for _, tpl := range got {
+				ids = append(ids, tpl.TemplateID)
+			}
+			assert.Equal(t, tt.wantIDs, ids)
+			assert.Equal(t, tt.wantNext, rec.Header().Get("X-Next-Token"))
 		})
 	}
 }
