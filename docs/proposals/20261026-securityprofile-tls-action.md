@@ -4,7 +4,7 @@ authors:
   - "@Kuromesi"
 reviewers: []
 creation-date: 2026-10-26
-last-updated: 2026-10-26
+last-updated: 2026-12-03
 status: provisional
 ---
 
@@ -69,21 +69,89 @@ Invisible service names cannot be inferred from this policy.
 
 TLS rules cannot combine TLS with block, bypass true, tokenTransformation,
 mcpToolPolicy, headerManipulation, httpCallout, other HTTP execution actions,
-or rule-level audit. `bypass: false` is equivalent to omission. Profile-level
+or non-empty rule-level audit. `bypass: false` and an empty rule audit list
+are equivalent to omission. Profile-level
 audit applies only to HTTP rules. Unsupported TLS match fields are invalid,
 even when explicitly supplied as empty lists.
 
-**Admission limitation in this delivery:** cross-field CEL validation is
-intentionally deferred. The CRD enforces the required action, action enum,
-required non-empty domains list, and existing port constraints, but does not
-reject mixed TLS/HTTP actions or HTTP-only match fields on TLS rules. Existing
-rule and match lists remain unbounded. A consumer must reject an invalid
-profile as a whole rather than silently ignore unsupported fields. Admission
-enforcement of these cross-field constraints is follow-up work.
+**Admission scope:** this delivery removes the Proxy/TLS mutual exclusion.
+TLS action conflicts, including Deny+Proxy and Passthrough+Proxy with HTTP
+actions or non-empty rule audit, remain consumer validation. Existing
+Proxy/Block and Proxy/enabled-Bypass admission checks are preserved.
+Proxy URLs accept only HTTP and HTTPS; SOCKS5 is no longer part of the API.
+Neither rules nor match gains a size limit,
+and no validating webhook is introduced.
+
+The TLS restriction to domains and original ports remains a consumer compiler
+validation requirement. CRD admission does not reject HTTP match fields on TLS
+rules, including explicit empty HTTP lists. Iterating over both unbounded
+lists to enforce this restriction exceeded the real APIserver's static CEL
+cost budget; those checks are excluded from this scoped delivery. TLS-only
+action conflicts likewise remain at the consumer validation boundary.
+Consumers must reject an invalid profile as a whole rather than silently
+ignore unsupported fields. Passing CRD installation and the scoped admission
+tests must not be described as complete validation of all TLS constraints or
+as proof of data-plane enforcement.
 
 E2B Sandbox inline rules retain their existing action allowlist (block and
 headerManipulation); this change does not make TLS actions available through
 that entry point.
+
+### Passthrough through a forward proxy
+
+TLS and Proxy remain sibling actions. Only `tls.action: Passthrough` may be
+combined with Proxy, and this combination accepts only HTTP/HTTPS proxy URLs.
+No `tls.proxy` field is introduced.
+
+```yaml
+rules:
+  - name: direct-exception
+    match:
+      - domains: [direct.example.com]
+        ports: [443]
+    actions:
+      tls:
+        action: Passthrough
+  - name: proxy-fallback
+    match:
+      - domains: ['*']
+        ports: [443]
+    actions:
+      tls:
+        action: Passthrough
+      proxy:
+        url: https://proxy.example.com:8443
+```
+
+The explicit TLS action selects a connection-level CONNECT tunnel to the origin
+domain and original destination port. Client TLS remains encrypted end to end;
+HTTP headers, bodies, and MCP cannot be inspected or modified. Matching uses
+visible SNI and original ports only. First-match selection also allows a direct
+Passthrough exception before a wildcard proxy fallback. Each selected TLS
+connection has one route; HTTP authorities inside one encrypted connection
+cannot select separate routes.
+
+Proxy without TLS retains request-level semantics: HTTPS origins first undergo
+gateway TLS termination and HTTP inspection. The first executed Proxy wins
+without ending HTTP evaluation; later denial still prevents forwarding.
+Both proxy-only and Passthrough+Proxy rules accept only HTTP/HTTPS endpoints.
+This removes the previously declared SOCKS5 scheme; configurations using it
+must switch to an HTTP/HTTPS forward proxy before adopting the updated API.
+
+Proxy URLs identify forward-proxy endpoints, with an explicit port in 1–65535
+and a DNS, IPv4, or bracketed IPv6 host. Existing URL restrictions are unchanged:
+no userinfo, business path, query, or fragment; a root slash is allowed. HTTP(S)
+proxy authorization is never sent or forwarded. The proxy resolves the origin
+domain. The gateway resolves the proxy domain only to connect to the proxy;
+selection and pinning of its actual IP belong to the data plane, never a
+temporary DNS result persisted in this API. Existing independent authorization
+must still apply. Proxy failure must not fall back to a direct connection.
+
+Proxy TLS and client-to-origin TLS are independent. The proxy URL scheme
+determines `require_tls`, regardless of port: `https://proxy:80` requires verified
+TLS to the proxy; `http://proxy:443` does not. No provider authentication, proxy
+mTLS, raw TCP proxying, HTTP direct action, or
+internal HTTP/TLS/TCP distribution-proto refactor is included.
 
 ## Connection selection: proposal A
 

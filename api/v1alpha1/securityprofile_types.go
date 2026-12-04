@@ -737,7 +737,8 @@ type TLSAction struct {
 }
 
 // SecurityRuleActions defines the actions executed by one matching rule.
-// TLS marks an explicit connection rule, mutually exclusive with HTTP actions
+// TLS marks an explicit connection rule; Passthrough may select Proxy.
+// All TLS actions are mutually exclusive with HTTP inspection or mutation actions
 // and rule-level Audit. Bypass false is equivalent to omission.
 // The following execution order applies only to HTTP rules.
 // Actions run in this order: Bypass, Block, MCPToolPolicy,
@@ -747,7 +748,6 @@ type TLSAction struct {
 // Bypass, Block, and a denying MCPToolPolicy stop the remaining actions and
 // rules. Non-terminal actions continue to the next configured action. Every
 // matching rule executes its own actions.
-// +kubebuilder:validation:XValidation:rule="!has(self.proxy) || !has(self.tls)",message="proxy cannot be combined with tls"
 // +kubebuilder:validation:XValidation:rule="!has(self.proxy) || !has(self.block)",message="proxy cannot be combined with block"
 // +kubebuilder:validation:XValidation:rule="!has(self.proxy) || !has(self.bypass) || !self.bypass",message="proxy cannot be combined with enabled bypass"
 type SecurityRuleActions struct {
@@ -796,11 +796,15 @@ type SecurityRuleActions struct {
 	//       failStrategy: Block
 	// +optional
 	HTTPCallout *HTTPCalloutAction `json:"httpCallout,omitempty"`
-	// Proxy selects an unauthenticated upstream proxy for normal HTTP/HTTPS
-	// requests. The first executed Proxy wins without terminating evaluation;
+	// Proxy alone selects an unauthenticated upstream proxy for HTTP/HTTPS
+	// requests. HTTPS origins require gateway TLS termination before HTTP
+	// inspection. The first executed Proxy wins without terminating evaluation;
 	// later denials still prevent forwarding. If none executes, existing
 	// forwarding and security semantics apply. Explicit client proxy requests,
 	// client CONNECT tunnels, and Sandbox inline rules are not supported.
+	// With explicit TLS Passthrough, Proxy instead selects a connection-level
+	// HTTP/HTTPS CONNECT tunnel to the origin, carrying client TLS unchanged.
+	// HTTP, body, and MCP inspection or modification are unavailable in this mode.
 	// +optional
 	Proxy *ProxyAction `json:"proxy,omitempty"`
 	// Audit lists rule-specific audit actions. A non-empty list replaces the
@@ -814,19 +818,24 @@ type SecurityRuleActions struct {
 
 // ProxyAction selects an upstream proxy after authorizing the real target.
 // Proxy failures must not fall back to a direct connection. The proxy resolves
-// target domains; HTTP(S) proxy authorization is never sent or forwarded, and
-// SOCKS5 uses only no-auth. HTTPS targets require gateway TLS termination.
+// target domains; HTTP(S) proxy authorization is never sent or forwarded.
+// The gateway resolves a proxy domain only to connect
+// to the proxy; pinning the actual proxy IP is a data-plane runtime concern,
+// not user configuration. Proxy TLS and client-to-origin TLS are independent.
 type ProxyAction struct {
-	// URL is an absolute http, https, or socks5 proxy URL with an explicit
+	// URL is an absolute HTTP or HTTPS forward-proxy URL with an explicit
 	// port (1-65535). Hosts may be DNS names, IPv4, or bracketed IPv6.
 	// Userinfo, business paths, queries, and fragments are forbidden; a root
 	// slash is accepted. HTTPS proxies require certificate verification.
+	// The scheme, never the port, determines whether the proxy requires TLS
+	// (require_tls in consumers); http://proxy:443 is plaintext to the proxy,
+	// while https://proxy:80 requires TLS to the proxy.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=2048
 	// The IPv6 alternatives cover eight groups, compressed groups, and an
 	// IPv4 tail (two groups). A pattern avoids per-rule CEL URL parsing costs
 	// in profiles whose existing rule list is unbounded.
-	// +kubebuilder:validation:Pattern=`^(?i:http|https|socks5)://([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.?|\[(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|::|:(:[0-9a-fA-F]{1,4}){1,7}|([0-9a-fA-F]{1,4}:){1,6}(:[0-9a-fA-F]{1,4}){1}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){5}|([0-9a-fA-F]{1,4}:){1}(:[0-9a-fA-F]{1,4}){6}|(([0-9a-fA-F]{1,4}:){6}|::([0-9a-fA-F]{1,4}:){0,5}|([0-9a-fA-F]{1,4}:){1}:([0-9a-fA-F]{1,4}:){0,4}|([0-9a-fA-F]{1,4}:){2}:([0-9a-fA-F]{1,4}:){0,3}|([0-9a-fA-F]{1,4}:){3}:([0-9a-fA-F]{1,4}:){0,2}|([0-9a-fA-F]{1,4}:){4}:([0-9a-fA-F]{1,4}:){0,1}|([0-9a-fA-F]{1,4}:){5}:([0-9a-fA-F]{1,4}:){0,0})(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})\]):0*([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])/?$`
+	// +kubebuilder:validation:Pattern=`^(?i:http|https)://([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.?|\[(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|::|:(:[0-9a-fA-F]{1,4}){1,7}|([0-9a-fA-F]{1,4}:){1,6}(:[0-9a-fA-F]{1,4}){1}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){5}|([0-9a-fA-F]{1,4}:){1}(:[0-9a-fA-F]{1,4}){6}|(([0-9a-fA-F]{1,4}:){6}|::([0-9a-fA-F]{1,4}:){0,5}|([0-9a-fA-F]{1,4}:){1}:([0-9a-fA-F]{1,4}:){0,4}|([0-9a-fA-F]{1,4}:){2}:([0-9a-fA-F]{1,4}:){0,3}|([0-9a-fA-F]{1,4}:){3}:([0-9a-fA-F]{1,4}:){0,2}|([0-9a-fA-F]{1,4}:){4}:([0-9a-fA-F]{1,4}:){0,1}|([0-9a-fA-F]{1,4}:){5}:([0-9a-fA-F]{1,4}:){0,0})(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})\]):0*([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])/?$`
 	URL string `json:"url"`
 }
 
@@ -881,6 +890,8 @@ type HeaderValue struct {
 // request. Mutations from earlier rules are preserved by Bypass and discarded
 // by Block. A wildcard match does not prevent later, more specific rules from
 // matching.
+// Consumers validate the TLS match-field restriction; the CRD does not enforce
+// it across the unbounded rule and match lists.
 type SecurityRule struct {
 	// Name uniquely identifies the rule within the profile. Used in
 	// metrics and events.

@@ -113,6 +113,8 @@ jobs:
           path: ~/go/pkg/mod
           key: ${{ runner.os }}-go-${{ github.ref }}-${{ hashFiles('**/go.sum') }}
           restore-keys: ${{ runner.os }}-go-${{ github.ref }}-
+      - name: Run API Schema and Admission Tests
+        run: make test-api
       - name: Run Unit Tests
         run: |
           make test
