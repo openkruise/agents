@@ -141,3 +141,27 @@ type TemplateAliasResponse struct {
 	TemplateID string `json:"templateID"`
 	Public     bool   `json:"public"`
 }
+
+// TemplateV2 is the template detail returned by GET /v2/templates/{templateID}.
+// DefaultBuild stays absent until the default build is ready.
+type TemplateV2 struct {
+	TemplateID    string     `json:"templateID"`
+	Names         []string   `json:"names"`
+	Public        bool       `json:"public"`
+	CreatedAt     time.Time  `json:"createdAt"`
+	UpdatedAt     time.Time  `json:"updatedAt"`
+	CreatedBy     *TeamUser  `json:"createdBy"`
+	LastSpawnedAt *time.Time `json:"lastSpawnedAt"`
+	SpawnCount    int64      `json:"spawnCount"`
+	BuildCount    int        `json:"buildCount"`
+	IsDefault     bool       `json:"isDefault"`
+	BuildStatus   string     `json:"buildStatus"`
+	DefaultBuild  *Build     `json:"defaultBuild,omitempty"`
+}
+
+// TemplateBuildWithTags is one entry of GET /templates/{templateID}/builds. The
+// embedded Build flattens into the same JSON object, as the spec allOf requires.
+type TemplateBuildWithTags struct {
+	Build
+	Tags []string `json:"tags"`
+}

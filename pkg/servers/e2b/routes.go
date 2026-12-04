@@ -67,6 +67,8 @@ func (sc *Controller) registerRoutes() {
 	RegisterE2BRoute(sc.mux, http.MethodGet, "/templates", sc.ListTemplates, sc.CheckBusinessReady, sc.CheckApiKey)
 	RegisterE2BRoute(sc.mux, http.MethodGet, "/templates/{templateID}", sc.GetTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
 	RegisterE2BRoute(sc.mux, http.MethodDelete, "/templates/{templateID}", sc.DeleteTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
+	RegisterE2BRoute(sc.mux, http.MethodGet, "/v2/templates/{templateID}", sc.GetTemplateV2, sc.CheckBusinessReady, sc.CheckApiKey)
+	RegisterE2BRoute(sc.mux, http.MethodGet, "/templates/{templateID}/builds", sc.ListTemplateBuilds, sc.CheckBusinessReady, sc.CheckApiKey)
 	RegisterE2BRoute(sc.mux, http.MethodGet, "/browser/{sandboxID}/json/version", sc.BrowserUse, sc.CheckBusinessReady, sc.CheckApiKey)
 
 	// Volume management endpoints
