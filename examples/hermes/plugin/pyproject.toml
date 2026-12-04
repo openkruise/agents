@@ -1,0 +1,17 @@
+[project]
+name = "hermes-openkruise-agent-sandbox"
+version = "0.1.0"
+description = "Hermes Agent terminal backend for OpenKruise Agents"
+requires-python = ">=3.11"
+dependencies = [
+    "e2b==2.50.0",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+# Hermes loads this directory as a namespaced package; the modules stay flat.
+# Without an explicit list setuptools auto-discovery refuses the flat layout.
+[tool.setuptools]
+py-modules = ["env", "provider", "process_handle"]

@@ -1,0 +1,33 @@
+name: openkruise-agent-sandbox
+label: OpenKruise Agents Sandbox
+kind: backend
+version: 0.1.0
+description: >
+  OpenKruise Agents terminal backend for Hermes Agent: the terminal, file and code
+  tools run inside a sandbox claimed from a pre-warmed SandboxSet, while Hermes'
+  memory, sessions and model credentials stay on the host. Idle teardown pauses the
+  sandbox instead of destroying it, so the workspace and sandbox identity resume on
+  the next command. Select it with `terminal.backend: openkruise_agent_sandbox`; the
+  pool comes from `terminal.oka_sandbox_template`.
+author: OpenKruise Agents Authors
+license: Apache-2.0
+homepage: https://github.com/openkruise/agents/tree/master/examples/hermes/plugin
+requires_hermes: ">=0.22.3"
+requires_env:
+  - name: E2B_API_KEY
+    description: "E2B-compatible API key for your sandbox-manager. A team-scoped key is recommended over an admin key."
+    url: "https://openkruise.io/kruiseagents/user-manuals/api-keys-and-teams"
+    secret: true
+  - name: E2B_DOMAIN
+    description: "Domain of your sandbox-manager endpoint, without the api. prefix."
+provides_tools: []
+provides_hooks: []
+config_keys:
+  - terminal.oka_sandbox_template
+  - terminal.oka_sandbox_user
+  - terminal.oka_sandbox_ttl
+  - terminal.oka_sandbox_never_timeout
+python_dependencies:
+  # 2.50.0 is the last release whose create/connect still call the v1 API;
+  # 2.51.0 switched them to v2.
+  - "e2b==2.50.0"
