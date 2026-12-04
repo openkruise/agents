@@ -12,6 +12,9 @@ metadata:
     component: agent-identity-provider
     app.kubernetes.io/name: agent-identity-provider
 rules:
+  - apiGroups: ["agents.kruise.io"]
+    resources: ["sandboxes"]
+    verbs: ["get", "list", "watch"]
   # The AgentIdentity controller reads identities and the configs they
   # reference, and writes only the identity's status.
   - apiGroups: ["security.agents.kruise.io"]
@@ -37,12 +40,14 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch"]
-  # ExchangePrincipalToken authorizes through authorization.Authorizer, which
-  # lists AgentRoleBindings in the caller's namespace and gets the AgentRoles
-  # they name. Read-only: nothing here writes either kind.
+  # Authorization reads role and binding specs; the reporting controllers
+  # write only the status subresources.
   - apiGroups: ["security.agents.kruise.io"]
     resources: ["agentroles", "agentrolebindings"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["security.agents.kruise.io"]
+    resources: ["agentroles/status", "agentrolebindings/status"]
+    verbs: ["patch"]
   # Discovery decides whether the AgentIdentity CRD is installed before the
   # controller registers itself.
   - apiGroups: ["apiextensions.k8s.io"]
@@ -66,6 +71,37 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: agent-identity-provider
+subjects:
+  - kind: ServiceAccount
+    name: agent-identity-provider
+    namespace: sandbox-system
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agent-identity-credentials
+---
+# Only encrypted OAuth records belong in this namespace. Do not put root
+# encryption keys or workload Secrets here.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-identity-credential-writer
+  namespace: agent-identity-credentials
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-identity-credential-writer
+  namespace: agent-identity-credentials
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agent-identity-credential-writer
 subjects:
   - kind: ServiceAccount
     name: agent-identity-provider

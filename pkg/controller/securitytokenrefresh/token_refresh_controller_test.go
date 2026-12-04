@@ -164,11 +164,11 @@ func TestReconcile(t *testing.T) {
 
 	cases := []tc{
 		{
-			name:                      "not yet due, requeue near refreshAt",
-			status:                    `{"accessTokenExpiration":"` + expireFar + `"}`,
-			claimed:                   true,
-			refresher:                 &fakeRefresher{},
-			expectErr:                 "",
+			name:      "not yet due, requeue near refreshAt",
+			status:    `{"accessTokenExpiration":"` + expireFar + `"}`,
+			claimed:   true,
+			refresher: &fakeRefresher{},
+			expectErr: "",
 			// expire=now+1h, leadTime=30m → refreshAt=now+30m, requeue ≈ 30m.
 			expectRequeueMin:          29 * time.Minute,
 			expectRequeueMax:          31 * time.Minute,
@@ -500,10 +500,10 @@ func TestJitteredRefreshLeadTime(t *testing.T) {
 		wantMax time.Duration
 	}{
 		{
-			name: "ratio == 0 returns raw lead time",
-			rand: func() float64 { return 0.5 },
+			name:  "ratio == 0 returns raw lead time",
+			rand:  func() float64 { return 0.5 },
 			ratio: 0,
-			want: 10 * time.Minute,
+			want:  10 * time.Minute,
 		},
 		{
 			name:  "rand == 0.5 cancels delta",
@@ -885,8 +885,7 @@ func TestAdd_FeatureGateDisabled(t *testing.T) {
 	})
 
 	mgr := &fakeManager{t: t}
-	err := Add(mgr, nil)
+	err := Add(mgr, nil, false)
 	assert.NoError(t, err, "Add must return nil when the feature gate is disabled")
 	assert.False(t, called, "setup hooks must not run when the feature gate is disabled")
 }
-

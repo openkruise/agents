@@ -18,6 +18,8 @@ package agentidentity
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -30,6 +32,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,11 +44,13 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	testrequire "github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -56,6 +61,9 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
+	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	agenttoken "github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 	"github.com/openkruise/agents/pkg/identity/oidc"
 )
@@ -70,7 +78,9 @@ type chain struct {
 	keyID     string
 	// trusting accepts the fixture's self-signed certificate. Nothing in
 	// production has one, which is why discovery needs a client injected here.
-	trusting *http.Client
+	trusting        *http.Client
+	controlPlaneURL string
+	clientCert      func(*testing.T, string) tls.Certificate
 }
 
 // TestIdentityChainAgainstARealAPIServer exercises everything phase 1 has
@@ -252,6 +262,9 @@ func TestIdentityChainAgainstARealAPIServer(t *testing.T) {
 		if ready.Status.Conditions[0].Reason != reasonValidated {
 			t.Errorf("reason is %q, want %q", ready.Status.Conditions[0].Reason, reasonValidated)
 		}
+		t.Run("control_plane_issuance", func(t *testing.T) {
+			checkControlPlaneIssuance(t, ctx, c, namespace, ready.Name)
+		})
 	})
 
 	t.Run("deleting the config takes the identity back out of Ready", func(t *testing.T) {
@@ -430,6 +443,100 @@ func TestIdentityChainAgainstARealAPIServer(t *testing.T) {
 	})
 }
 
+func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, namespace, agent string) {
+	t.Helper()
+	makeSandbox := func(name string, paused bool) *agentsv1alpha1.Sandbox {
+		sandbox := &agentsv1alpha1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, Annotations: map[string]string{agenttoken.AnnotationAgentName: agent}},
+			Spec:       agentsv1alpha1.SandboxSpec{Paused: paused},
+		}
+		testrequire.NoError(t, c.client.Create(ctx, sandbox))
+		return sandbox
+	}
+	first, second, paused := makeSandbox("original", false), makeSandbox("clone", false), makeSandbox("paused", true)
+	testrequire.NotEqual(t, first.UID, second.UID)
+
+	mtlsClient := func(cert tls.Certificate) *http.Client {
+		transport := c.trusting.Transport.(*http.Transport).Clone()
+		transport.TLSClientConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &cert, nil
+		}
+		t.Cleanup(transport.CloseIdleConnections)
+		return &http.Client{Transport: transport, Timeout: c.trusting.Timeout}
+	}
+	post := func(ctx context.Context, hc *http.Client, origin string, sandbox *agentsv1alpha1.Sandbox, uid types.UID) (*http.Response, error) {
+		t.Helper()
+		body, err := json.Marshal(identityapi.IssueAgentTokenRequest{
+			Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(uid),
+		})
+		testrequire.NoError(t, err)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+identityapi.IssueAgentTokenPath, strings.NewReader(string(body)))
+		testrequire.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		return hc.Do(req)
+	}
+	check := func(resp *http.Response, status int) {
+		t.Helper()
+		testrequire.NoError(t, resp.Body.Close())
+		testrequire.Equal(t, status, resp.StatusCode)
+	}
+	poll := func(hc *http.Client, sandbox *agentsv1alpha1.Sandbox, status int, issued *identityapi.IssueAgentTokenResponse) {
+		t.Helper()
+		testrequire.NoError(t, wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+			resp, err := post(ctx, hc, c.controlPlaneURL, sandbox, sandbox.UID)
+			if err != nil {
+				return false, err
+			}
+			defer func() { testrequire.NoError(t, resp.Body.Close()) }()
+			if resp.StatusCode == http.StatusServiceUnavailable {
+				return false, nil
+			}
+			testrequire.Equal(t, status, resp.StatusCode)
+			if issued != nil {
+				testrequire.NoError(t, json.NewDecoder(resp.Body).Decode(issued))
+				testrequire.NotEmpty(t, issued.RequestID)
+				testrequire.Equal(t, resp.Header.Get("X-Request-ID"), issued.RequestID)
+			}
+			return true, nil
+		}))
+	}
+	manager := mtlsClient(c.clientCert(t, controlPlaneURI+"sandbox-manager"))
+	controller := mtlsClient(c.clientCert(t, controlPlaneURI+"agent-sandbox-controller"))
+	for _, pair := range []struct {
+		client  *http.Client
+		sandbox *agentsv1alpha1.Sandbox
+	}{{manager, first}, {controller, second}} {
+		var issued identityapi.IssueAgentTokenResponse
+		poll(pair.client, pair.sandbox, http.StatusOK, &issued)
+		claims, err := c.issuer.VerifyAgentToken(string(issued.AgentToken))
+		testrequire.NoError(t, err)
+		testrequire.Equal(t, namespace, claims.Namespace)
+		testrequire.Equal(t, agent, claims.AgentIdentityName)
+		testrequire.Equal(t, string(pair.sandbox.UID), claims.SandboxUID)
+	}
+
+	resp, err := post(ctx, c.trusting, c.controlPlaneURL, first, first.UID)
+	testrequire.Error(t, err)
+	testrequire.Nil(t, resp)
+	_, untrustedCert := localClientCA(t)
+	resp, err = post(ctx, mtlsClient(untrustedCert(t, controlPlaneURI+"sandbox-manager")), c.controlPlaneURL, first, first.UID)
+	testrequire.Error(t, err)
+	testrequire.Nil(t, resp)
+	resp, err = post(ctx, mtlsClient(c.clientCert(t, controlPlaneURI+"other")), c.controlPlaneURL, first, first.UID)
+	testrequire.NoError(t, err)
+	check(resp, http.StatusForbidden)
+	resp, err = post(ctx, manager, c.controlPlaneURL, second, first.UID)
+	testrequire.NoError(t, err)
+	check(resp, http.StatusPreconditionFailed)
+	poll(manager, paused, http.StatusPreconditionFailed, nil)
+	resp, err = post(ctx, c.trusting, c.issuerURL, first, first.UID)
+	testrequire.NoError(t, err)
+	check(resp, http.StatusNotFound)
+	resp, err = manager.Get(c.controlPlaneURL + jwtissuer.DiscoveryPath)
+	testrequire.NoError(t, err)
+	check(resp, http.StatusNotFound)
+}
+
 // startChain boots the API server, installs the CRDs, and starts a manager
 // running the issuer and both controllers against it.
 func startChain(t *testing.T, ctx context.Context) *chain {
@@ -448,6 +555,7 @@ func startChain(t *testing.T, ctx context.Context) *chain {
 	if err := securityv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatalf("register the security scheme: %v", err)
 	}
+	testrequire.NoError(t, agentsv1alpha1.AddToScheme(scheme))
 
 	env := &envtest.Environment{
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
@@ -469,6 +577,10 @@ func startChain(t *testing.T, ctx context.Context) *chain {
 	// chosen before the manager starts.
 	port := freePort(t)
 	issuerURL := fmt.Sprintf("https://127.0.0.1:%d", port)
+	controlAddress := net.JoinHostPort("127.0.0.1", fmt.Sprint(freePort(t)))
+	caPEM, issueClientCert := localClientCA(t)
+	caFile := filepath.Join(dir, "client-ca.crt")
+	testrequire.NoError(t, os.WriteFile(caFile, caPEM, 0o600))
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:  scheme,
@@ -483,11 +595,15 @@ func startChain(t *testing.T, ctx context.Context) *chain {
 	}
 
 	issuer, err := AddIssuer(mgr, IssuerConfig{
-		IssuerURL:      issuerURL,
-		SigningKeyFile: signingKeyFile,
-		TLSCertFile:    certFile,
-		TLSKeyFile:     keyFile,
-		BindAddress:    fmt.Sprintf("127.0.0.1:%d", port),
+		IssuerURL:                issuerURL,
+		SigningKeyFile:           signingKeyFile,
+		TLSCertFile:              certFile,
+		TLSKeyFile:               keyFile,
+		BindAddress:              fmt.Sprintf("127.0.0.1:%d", port),
+		ControlPlaneBindAddress:  controlAddress,
+		ControlPlaneTLSCertFile:  certFile,
+		ControlPlaneTLSKeyFile:   keyFile,
+		ControlPlaneClientCAFile: caFile,
 	})
 	if err != nil {
 		t.Fatalf("add the issuer: %v", err)
@@ -546,6 +662,7 @@ func startChain(t *testing.T, ctx context.Context) *chain {
 
 	fixture := &chain{
 		client: c, issuer: issuer, issuerURL: issuerURL, keyID: keyID, trusting: trusting,
+		controlPlaneURL: "https://" + controlAddress, clientCert: issueClientCert,
 	}
 	waitForEndpoint(t, fixture, issuerURL+jwtissuer.DiscoveryPath)
 	return fixture
@@ -705,6 +822,37 @@ func writeLocalServingCertificate(t *testing.T, dir string) (certFile, keyFile s
 		t.Fatalf("write the serving key: %v", err)
 	}
 	return certFile, keyFile, certPEM
+}
+
+func localClientCA(t *testing.T) ([]byte, func(*testing.T, string) tls.Certificate) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	testrequire.NoError(t, err)
+	now := time.Now()
+	ca := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "identity-client-ca"},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &key.PublicKey, key)
+	testrequire.NoError(t, err)
+	var serial int64 = 1
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), func(t *testing.T, identity string) tls.Certificate {
+		t.Helper()
+		serial++
+		uri, err := url.Parse(identity)
+		testrequire.NoError(t, err)
+		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		testrequire.NoError(t, err)
+		leaf := &x509.Certificate{
+			SerialNumber: big.NewInt(serial), NotBefore: ca.NotBefore, NotAfter: ca.NotAfter,
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			URIs: []*url.URL{uri},
+		}
+		leafDER, err := x509.CreateCertificate(rand.Reader, leaf, ca, &leafKey.PublicKey, key)
+		testrequire.NoError(t, err)
+		return tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}
+	}
 }
 
 func trustingClient(certPEM []byte) *http.Client {

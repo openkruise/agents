@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -83,6 +82,7 @@ type Refresher struct {
 	store        delegation.DelegationStore
 	httpClient   *http.Client
 	refusalGrace time.Duration
+	githubOnly   bool
 	flights      singleflight.Group
 }
 
@@ -104,6 +104,13 @@ func NewRefresher(reader client.Reader, store delegation.DelegationStore) *Refre
 		},
 		refusalGrace: defaultRefusalGrace,
 	}
+}
+
+// NewGitHubRefresher restricts refreshes to the GitHub client that obtained the grant.
+func NewGitHubRefresher(reader client.Reader, store delegation.DelegationStore, outbound *http.Client) *Refresher {
+	r := NewRefresher(reader, store)
+	r.githubOnly, r.httpClient = true, outbound
+	return r
 }
 
 // Token returns the delegation at key with an access token that stays usable
@@ -142,7 +149,15 @@ func (r *Refresher) Token(ctx context.Context, key delegation.DelegationKey) (*d
 	results := r.flights.DoChan(delegation.DelegationSecretName(key), func() (any, error) {
 		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
 		defer cancel()
-		return r.refresh(flightCtx, key)
+		refreshed, err := r.refresh(flightCtx, key)
+		if err != nil {
+			result := "failed"
+			if errors.Is(err, ErrReauthorizationRequired) {
+				result = "reauthorization_required"
+			}
+			log.FromContext(flightCtx).Info("Delegation refresh", delegationLogValues(key, "result", result)...)
+		}
+		return refreshed, err
 	})
 	select {
 	case <-ctx.Done():
@@ -184,6 +199,12 @@ func (r *Refresher) refresh(ctx context.Context, key delegation.DelegationKey) (
 	if err != nil {
 		return nil, err
 	}
+	if r.githubOnly {
+		uid, fingerprint, _, err := provider.GitHubConfig()
+		if err != nil || uid != record.ProviderUID || fingerprint != record.ProviderConfig {
+			return nil, ErrReauthorizationRequired
+		}
+	}
 	token, err := provider.refresh(context.WithValue(ctx, oauth2.HTTPClient, r.httpClient), record.RefreshToken)
 	if err != nil {
 		var rejected *oauth2.RetrieveError
@@ -206,6 +227,7 @@ func (r *Refresher) refresh(ctx context.Context, key delegation.DelegationKey) (
 	// Zero when the response has no expires_in, which means the token does not
 	// expire, the same reading needsRefresh gives it.
 	refreshed.AccessTokenExpiresAt = token.Expiry
+	refreshed.TokenType = token.Type()
 	if scopes := grantedScopes(token); len(scopes) > 0 {
 		refreshed.Scopes = scopes
 	}
@@ -214,8 +236,8 @@ func (r *Refresher) refresh(ctx context.Context, key delegation.DelegationKey) (
 	if err != nil {
 		return nil, err
 	}
-	log.FromContext(ctx).V(4).Info("Refreshed a delegation's access token",
-		delegationLogValues(key, "expiresAt", stored.AccessTokenExpiresAt)...)
+	log.FromContext(ctx).Info("Delegation refresh",
+		delegationLogValues(key, "result", "ready", "expiresAt", stored.AccessTokenExpiresAt)...)
 	return stored, nil
 }
 
@@ -247,6 +269,9 @@ func (r *Refresher) storeRefreshed(ctx context.Context,
 	if current.State == delegation.DelegationActive && !needsRefresh(current) {
 		return current, nil
 	}
+	if r.githubOnly {
+		return nil, delegation.ErrConflict
+	}
 	refreshed.Version = current.Version
 	if err := r.store.Put(ctx, refreshed); err != nil {
 		return nil, err
@@ -271,8 +296,8 @@ func (r *Refresher) requireReauthorization(ctx context.Context, record *delegati
 	marked.UpdatedAt = time.Now()
 	err := r.store.Put(ctx, &marked)
 	if err == nil {
-		log.FromContext(ctx).Info("Delegation needs reauthorization",
-			delegationLogValues(record.Key, "reason", reason)...)
+		log.FromContext(ctx).Info("Delegation invalidation",
+			delegationLogValues(record.Key, "result", "credentials_cleared", "reason", reason)...)
 		return nil, ErrReauthorizationRequired
 	}
 	if !errors.Is(err, delegation.ErrConflict) {
@@ -396,17 +421,20 @@ func grantedScopes(token *oauth2.Token) []string {
 	return slices.Compact(scopes)
 }
 
-// describeRejection summarizes a token endpoint's refusal by its status and
-// error code alone. RetrieveError's own message includes the response body,
-// which is not ours to vouch for: some providers echo the request back, and
-// the request carried the refresh token and the client secret.
+// describeRejection uses a canonical status and known OAuth error codes only.
+// The response body, reason phrase and arbitrary error strings are untrusted.
 func describeRejection(rejected *oauth2.RetrieveError) string {
 	description := "the provider refused the request"
 	if rejected.Response != nil {
-		description = "the provider answered " + rejected.Response.Status
+		status := rejected.Response.StatusCode
+		description = fmt.Sprintf("the provider answered %d", status)
+		if text := http.StatusText(status); text != "" {
+			description += " " + text
+		}
 	}
-	if rejected.ErrorCode != "" {
-		description += " with error " + strconv.Quote(rejected.ErrorCode)
+	switch rejected.ErrorCode {
+	case "invalid_request", "invalid_client", "unauthorized_client", "unsupported_grant_type", "invalid_scope", "server_error", "temporarily_unavailable":
+		description += fmt.Sprintf(" with error %q", rejected.ErrorCode)
 	}
 	return description
 }

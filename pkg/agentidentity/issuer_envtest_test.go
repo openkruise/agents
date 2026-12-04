@@ -35,20 +35,211 @@ import (
 	"github.com/go-jose/go-jose/v4/jwt"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/wait"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
+	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/identity/delegation"
+	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 )
+
+func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("set KUBEBUILDER_ASSETS to the local envtest binaries")
+	}
+	ctrl.SetLogger(klog.Background())
+	env := &envtest.Environment{Scheme: scheme, CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true}
+	cfg, err := env.Start()
+	require(t, err)
+	t.Cleanup(func() { stopEnvironment(t, env) })
+	writer, err := client.New(cfg, client.Options{Scheme: scheme})
+	require(t, err)
+	ctx := t.Context()
+	for _, namespace := range []string{testNamespace, "credential-storage"} {
+		require(t, writer.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
+	}
+	old := credentialProvider("https://issuer.example")
+	require(t, writer.Create(ctx, old))
+	oldUID := string(old.UID)
+	require(t, writer.Delete(ctx, old))
+	current := credentialProvider("https://issuer.example")
+	require(t, writer.Create(ctx, current))
+	keys := userInfoKeyringForTest(t)
+	records, err := delegation.NewSecretDelegationStore(writer, keys, "credential-storage")
+	require(t, err)
+	sessions, err := delegation.NewSecretSessionStore(writer, keys, "credential-storage")
+	require(t, err)
+	record := &delegation.Delegation{
+		Key:         delegation.DelegationKey{Namespace: testNamespace, UserIssuer: "https://idp.example", UserSubject: "old-user", AgentIdentity: "agent", CredentialProvider: old.Name},
+		ProviderUID: oldUID,
+	}
+	require(t, records.Put(ctx, record))
+	live := *record
+	live.Key.UserSubject, live.ProviderUID, live.Version = "new-user", string(current.UID), ""
+	require(t, records.Put(ctx, &live))
+	pending := &delegation.Session{Key: delegation.SessionKey{Namespace: testNamespace, StateDigest: "old-state"}, CredentialProvider: old.Name, ProviderUID: oldUID, ExpiresAt: time.Now().Add(time.Hour)}
+	require(t, sessions.Create(ctx, pending))
+	liveSession := *pending
+	liveSession.Key.StateDigest, liveSession.ProviderUID, liveSession.Version = "new-state", string(current.UID), ""
+	require(t, sessions.Create(ctx, &liveSession))
+
+	dir := t.TempDir()
+	signing, _ := writeLocalSigningKey(t, dir)
+	cert, key, _ := writeLocalServingCertificate(t, dir)
+	secretFile, browserFile := filepath.Join(dir, "client-secret"), filepath.Join(dir, "browser.json")
+	require(t, os.WriteFile(secretFile, []byte("fixture-secret"), 0600))
+	browserConfig, err := json.Marshal([]browserClientConfig{{Issuer: "https://idp.example", ClientID: "browser-client", ClientSecretFile: secretFile}})
+	require(t, err)
+	require(t, os.WriteFile(browserFile, browserConfig, 0600))
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: ctrlmetrics.Options{BindAddress: "0"},
+		NewClient: func(config *rest.Config, options client.Options) (client.Client, error) {
+			c, err := client.NewWithWatch(config, options)
+			if err != nil {
+				return nil, err
+			}
+			return interceptor.NewClient(c, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				// The record informer is ahead of the Provider informer.
+				if _, ok := obj.(*securityv1alpha1.CredentialProvider); ok {
+					return apierrors.NewNotFound(schema.GroupResource{Group: securityv1alpha1.GroupVersion.Group, Resource: "credentialproviders"}, key.Name)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			}}), nil
+		},
+	})
+	require(t, err)
+	port := freePort(t)
+	_, err = AddIssuer(mgr, IssuerConfig{IssuerURL: fmt.Sprintf("https://127.0.0.1:%d", port), SigningKeyFile: signing, TLSCertFile: cert, TLSKeyFile: key,
+		BindAddress: fmt.Sprintf("127.0.0.1:%d", port), UserInfoKeyring: keys, CredentialKeyring: keys, CredentialStorageNamespace: "credential-storage", BrowserOIDCConfigFile: browserFile})
+	require(t, err)
+	managerCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(managerCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("manager did not stop")
+		}
+	})
+	require(t, wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		_, recordErr := records.Get(ctx, record.Key)
+		_, sessionErr := sessions.Get(ctx, pending.Key)
+		return errors.Is(recordErr, delegation.ErrNotFound) && errors.Is(sessionErr, delegation.ErrNotFound), nil
+	}))
+	if _, err := records.Get(ctx, live.Key); err != nil {
+		t.Fatalf("cleanup deleted the same-name Provider's new delegation: %v", err)
+	}
+	if _, err := sessions.Get(ctx, liveSession.Key); err != nil {
+		t.Fatalf("cleanup deleted the same-name Provider's new session: %v", err)
+	}
+}
+
+func TestRoleReadinessFollowsDependencyWatches(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS is not set")
+	}
+	ctrl.SetLogger(klog.Background())
+	env := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true, Scheme: scheme,
+	}
+	cfg, err := env.Start()
+	require(t, err)
+	t.Cleanup(func() { stopEnvironment(t, env) })
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	require(t, err)
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme: scheme, Metrics: ctrlmetrics.Options{BindAddress: "0"},
+		Controller: ctrlconfig.Controller{SkipNameValidation: ptr.To(true)},
+	})
+	require(t, err)
+	require(t, AddRoleReadiness(mgr))
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("manager stopped: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("manager did not stop")
+		}
+	})
+	require(t, c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNamespace}}))
+	role := agentRole("app-role", agentRoleRule(securityv1alpha1.ActionExchangePrincipalToken, "*"))
+	binding := agentRoleBinding("app-binding", role.Name, "app-identity")
+	id := identity("app-identity", 1, "idp")
+	require(t, c.Create(ctx, binding))
+	wantBinding := func(status metav1.ConditionStatus, reason string) {
+		t.Helper()
+		err := wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+			current := &securityv1alpha1.AgentRoleBinding{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(binding), current); err != nil {
+				return false, err
+			}
+			cond := apiMeta.FindStatusCondition(current.Status.Conditions, securityv1alpha1.ConditionReady)
+			return current.Status.ObservedGeneration == current.Generation && cond != nil &&
+				cond.ObservedGeneration == current.Generation && cond.Status == status && cond.Reason == reason, nil
+		})
+		if err != nil {
+			t.Fatalf("waiting for binding Ready=%s (%s): %v", status, reason, err)
+		}
+	}
+	wantBinding(metav1.ConditionFalse, "RoleNotFound")
+	require(t, c.Create(ctx, role))
+	wantBinding(metav1.ConditionFalse, "IdentityNotFound")
+	require(t, c.Create(ctx, id))
+	wantBinding(metav1.ConditionFalse, "IdentityNotReady")
+	id.Status.ObservedGeneration = id.Generation
+	apiMeta.SetStatusCondition(&id.Status.Conditions, metav1.Condition{
+		Type: securityv1alpha1.ConditionReady, Status: metav1.ConditionTrue, ObservedGeneration: id.Generation,
+		Reason: "Validated", Message: "Test identity is Ready",
+	})
+	require(t, c.Status().Update(ctx, id))
+	wantBinding(metav1.ConditionTrue, "Validated")
+
+	// A role edit produces status for its new generation without changing the binding spec.
+	require(t, c.Get(ctx, client.ObjectKeyFromObject(role), role))
+	role.Spec.Rules[0].Resources = []string{"AgentIdentity/" + id.Name}
+	require(t, c.Update(ctx, role))
+	require(t, wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+		current := &securityv1alpha1.AgentRole{}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(role), current); err != nil {
+			return false, err
+		}
+		cond := apiMeta.FindStatusCondition(current.Status.Conditions, securityv1alpha1.ConditionReady)
+		return current.Generation == role.Generation && current.Status.ObservedGeneration == role.Generation &&
+			cond != nil && cond.ObservedGeneration == role.Generation && cond.Status == metav1.ConditionTrue, nil
+	}))
+	wantBinding(metav1.ConditionTrue, "Validated")
+	require(t, c.Delete(ctx, id))
+	wantBinding(metav1.ConditionFalse, "IdentityNotFound")
+	require(t, c.Delete(ctx, role))
+	wantBinding(metav1.ConditionFalse, "RoleNotFound")
+}
 
 // TestEndpointsServeOnANonLeader is the reason unconditionalRunnable exists.
 //
@@ -77,6 +268,9 @@ func TestEndpointsServeOnANonLeader(t *testing.T) {
 	}
 	if err := securityv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatalf("register the security scheme: %v", err)
+	}
+	if err := agentsv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("register the sandbox scheme: %v", err)
 	}
 
 	env := &envtest.Environment{
@@ -221,6 +415,9 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 	if err := securityv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatalf("register the security scheme: %v", err)
 	}
+	if err := agentsv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("register the sandbox scheme: %v", err)
+	}
 
 	env := &envtest.Environment{
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
@@ -251,14 +448,14 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build manager: %v", err)
 	}
-	issuer, err := AddIssuer(mgr, IssuerConfig{
+	issuer, err := addIssuer(mgr, IssuerConfig{
 		IssuerURL:       issuerURL,
 		SigningKeyFile:  signingKeyFile,
 		TLSCertFile:     certFile,
 		TLSKeyFile:      keyFile,
 		BindAddress:     fmt.Sprintf("127.0.0.1:%d", port),
 		UserInfoKeyring: userInfoKeyringForTest(t),
-	})
+	}, localJWKSCache())
 	if err != nil {
 		t.Fatalf("add the issuer: %v", err)
 	}
@@ -284,6 +481,18 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 
 	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNamespace}}); err != nil {
 		t.Fatalf("create namespace: %v", err)
+	}
+	sandbox := exchangeTestSandbox()
+	sandbox.UID = ""
+	sandbox.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "agent", Image: "agent:latest"}},
+	}}
+	if err := c.Create(ctx, sandbox); err != nil {
+		t.Fatalf("create sandbox: %v", err)
+	}
+	sandbox.Status.Phase = agentsv1alpha1.SandboxRunning
+	if err := c.Status().Update(ctx, sandbox); err != nil {
+		t.Fatalf("mark the sandbox running: %v", err)
 	}
 	identityObj := readyIdentity(exchangeTestIdentity, "idp")
 	identityStatus := identityObj.Status
@@ -317,12 +526,12 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 		IssuedAt: jwt.NewNumericDate(now), NotBefore: jwt.NewNumericDate(now), Expiry: jwt.NewNumericDate(now.Add(time.Hour)),
 	})
 	rawAgentToken, _, err := issuer.IssueAgentToken(jwtissuer.AgentBinding{
-		Namespace: testNamespace, AgentIdentityName: exchangeTestIdentity, SandboxUID: exchangeTestSandboxUID,
+		Namespace: testNamespace, AgentIdentityName: exchangeTestIdentity, SandboxUID: string(sandbox.UID),
 	}, 0)
 	if err != nil {
 		t.Fatalf("issue agent token: %v", err)
 	}
-	body, err := json.Marshal(exchangePrincipalTokenRequestBody{IDToken: rawIDToken})
+	body, err := json.Marshal(identityapi.ExchangePrincipalTokenRequest{IDToken: identityapi.Sensitive(rawIDToken)})
 	if err != nil {
 		t.Fatalf("marshal request body: %v", err)
 	}
@@ -371,6 +580,11 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 		t.Fatalf("delete the binding: %v", err)
 	}
 	awaitExchangeStatus(http.StatusForbidden)
+
+	if err := c.Delete(ctx, sandbox); err != nil {
+		t.Fatalf("delete the sandbox: %v", err)
+	}
+	awaitExchangeStatus(http.StatusUnauthorized)
 }
 
 // leaderGatedRunnable signals when it starts and needs the lease to do so.

@@ -19,6 +19,10 @@ package agentidentity
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,6 +74,15 @@ func TestAuthConfigReconcile(t *testing.T) {
 
 	emptyURL := unresolvedConfig("empty-url", "")
 
+	var localRequests atomic.Int32
+	local := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		localRequests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(local.Close)
+	publicDiscovery, err := authConfigDiscovery("")
+	require(t, err)
+
 	deleting := unresolvedConfig("deleting", discoveryURL)
 	now := metav1.Now()
 	deleting.DeletionTimestamp = &now
@@ -101,6 +114,14 @@ func TestAuthConfigReconcile(t *testing.T) {
 			name:        "an unreachable issuer is reported and retried",
 			config:      unresolvedConfig("keycloak", discoveryURL),
 			discover:    failingDiscovery(errors.New("connection refused")),
+			wantStatus:  metav1.ConditionFalse,
+			wantReason:  reasonDiscoveryFailed,
+			wantRequeue: discoveryRetryBackoff,
+		},
+		{
+			name:        "public discovery cannot reach loopback",
+			config:      unresolvedConfig("local", local.URL+oidc.WellKnownPath),
+			discover:    publicDiscovery,
 			wantStatus:  metav1.ConditionFalse,
 			wantReason:  reasonDiscoveryFailed,
 			wantRequeue: discoveryRetryBackoff,
@@ -170,6 +191,9 @@ func TestAuthConfigReconcile(t *testing.T) {
 			}
 			if condition.Message == "" {
 				t.Error("condition carries no message")
+			}
+			if tt.config.Name == "local" && (!strings.Contains(condition.Message, "no allowed address") || localRequests.Load() != 0) {
+				t.Error("discovery did not reject the loopback destination before connecting")
 			}
 			if condition.ObservedGeneration != tt.config.Generation {
 				t.Errorf("condition observedGeneration: got %d, want %d",
@@ -304,7 +328,7 @@ func TestAgentIdentityBecomesReadyOnceItsConfigResolves(t *testing.T) {
 }
 
 func TestAddAuthConfigWithoutCRD(t *testing.T) {
-	if err := AddAuthConfig(newTestManager(t)); err != nil {
+	if err := AddAuthConfig(newTestManager(t), ""); err != nil {
 		t.Fatalf("AddAuthConfig with the CRD absent: %v", err)
 	}
 }

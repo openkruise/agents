@@ -153,8 +153,8 @@ func runSetupHooks(mgr manager.Manager) error {
 // Add registers the security-token-refresh controller. runtimeTLSBundle is the
 // client TLS bundle used to deliver a refreshed token to TLS-capable sandboxes;
 // nil means runtime TLS is not configured for this process.
-func Add(mgr manager.Manager, runtimeTLSBundle *utilruntime.TLSBundle) error {
-	if !utilfeature.DefaultFeatureGate.Enabled(features.SecurityIdentityProviderGate) ||
+func Add(mgr manager.Manager, runtimeTLSBundle *utilruntime.TLSBundle, agentTokenIssuerConfigured bool) error {
+	if (!agentTokenIssuerConfigured && !utilfeature.DefaultFeatureGate.Enabled(features.SecurityIdentityProviderGate)) ||
 		!discovery.DiscoverGVK(securityTokenRefreshControllerKind) {
 		return nil
 	}

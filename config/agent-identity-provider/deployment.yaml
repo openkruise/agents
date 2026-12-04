@@ -32,10 +32,9 @@ spec:
             - --leader-elect=true
             - --zap-log-level=info
             # Token issuance is opt-in. Without --signing-key-file the process
-            # runs the AgentIdentity controller alone. Supplying a key requires
-            # TLS as well, because the JWKS decides which keys verifiers trust
-            # and must not be served over plaintext.
-            # - --issuer-url=https://agent-identity-provider.sandbox-system.svc:8443
+            # runs only the readiness controllers. The issuer URL must match
+            # the serving certificate and reach the public HTTPS listener.
+            # - --issuer-url=https://identity.example.com
             # - --signing-key-file=/etc/agent-identity/signing/tls.key
             # During a rotation, keys that are published without signing. See
             # the signing key guide for the three stages; repeat the flag to
@@ -43,18 +42,19 @@ spec:
             # - --retained-signing-key-file=/etc/agent-identity/signing/previous.pub
             # - --tls-cert-file=/etc/agent-identity/serving/tls.crt
             # - --tls-key-file=/etc/agent-identity/serving/tls.key
-            # Credential storage is opt-in in the same way. The directory holds
-            # one file per key ID beside an "active" file naming which of them
-            # seals new records, so a rotation can be staged.
-            #
-            # These keys must not come from a Secret this process reads through
-            # the API. Session and delegation records live in Secrets in
-            # sandbox-system, and a root key held in a Secret there would be
-            # reachable by the same RBAC grant that reaches the ciphertext it
-            # protects. How the files arrive is a deployment decision: a
-            # projected volume, a secret driver and a KMS sidecar all present a
-            # directory of files.
+            # Use a separate server certificate with the control-plane Service
+            # DNS name and a dedicated CA for the two control-plane client certs.
+            # - --controlplane-bind-address=:9444
+            # - --controlplane-tls-cert-file=/etc/agent-identity/control-plane/tls.crt
+            # - --controlplane-tls-key-file=/etc/agent-identity/control-plane/tls.key
+            # - --controlplane-client-ca-file=/etc/agent-identity/control-plane/client-ca.crt
+            # GitHub delegation needs isolated key files and a browser client
+            # configuration for each trusted Keycloak issuer. Configure the
+            # browser redirect as https://identity.example.com/oauth2/browser-callback.
+            # Each keyring has an "active" file beside one file per key ID.
+            # - --credential-storage-namespace=agent-identity-credentials
             # - --encryption-key-dir=/etc/agent-identity/encryption
+            # - --browser-oidc-config-file=/etc/agent-identity/browser/clients.json
             # ExchangePrincipalToken is opt-in on a key set of its own, laid
             # out the same way. It seals the user's identity inside every
             # principal token so that only this process can read it back, which
@@ -73,6 +73,12 @@ spec:
           #   - name: userinfo-keys
           #     mountPath: /etc/agent-identity/userinfo
           #     readOnly: true
+          #   - name: issuer-control-plane
+          #     mountPath: /etc/agent-identity/control-plane
+          #     readOnly: true
+          #   - name: browser-oidc
+          #     mountPath: /etc/agent-identity/browser
+          #     readOnly: true
           ports:
             - containerPort: 8080
               name: metrics
@@ -80,6 +86,8 @@ spec:
               name: health
             - containerPort: 8443
               name: issuer
+            - containerPort: 9444
+              name: issuer-mtls
           livenessProbe:
             httpGet:
               path: /healthz
@@ -107,23 +115,42 @@ spec:
               drop:
                 - ALL
       # volumes:
+      #   # Provision these external SecretProviderClasses out of band and do
+      #   # not sync their contents to Kubernetes Secrets.
       #   - name: signing-key
-      #     secret:
-      #       secretName: agent-identity-signing-key
+      #     csi:
+      #       driver: secrets-store.csi.k8s.io
+      #       readOnly: true
+      #       volumeAttributes:
+      #         secretProviderClass: identity-signing-key
       #   - name: serving-cert
-      #     secret:
-      #       secretName: agent-identity-serving-cert
+      #     csi:
+      #       driver: secrets-store.csi.k8s.io
+      #       readOnly: true
+      #       volumeAttributes:
+      #         secretProviderClass: identity-public-serving
+      #   - name: issuer-control-plane
+      #     csi:
+      #       driver: secrets-store.csi.k8s.io
+      #       readOnly: true
+      #       volumeAttributes:
+      #         secretProviderClass: identity-control-plane-serving
       #   - name: encryption-keys
-      #     # Source deliberately left unspecified. This Deployment runs in
-      #     # sandbox-system, which is also where session and delegation
-      #     # records are stored, so a Secret here would put the root key
-      #     # behind the same RBAC grant as the ciphertext it protects and
-      #     # encrypting under it would protect nothing.
-      #     #
-      #     # Use a source whose read access is separable from Secrets in this
-      #     # namespace: a CSI secret driver, a KMS-backed projection, or a
-      #     # Secret in a namespace only this ServiceAccount can read.
+      #     csi:
+      #       driver: secrets-store.csi.k8s.io
+      #       readOnly: true
+      #       volumeAttributes:
+      #         secretProviderClass: identity-credential-keys
       #   - name: userinfo-keys
-      #     secret:
-      #       secretName: agent-identity-userinfo-keys
+      #     csi:
+      #       driver: secrets-store.csi.k8s.io
+      #       readOnly: true
+      #       volumeAttributes:
+      #         secretProviderClass: identity-userinfo-keys
+      #   - name: browser-oidc
+      #     csi:
+      #       driver: secrets-store.csi.k8s.io
+      #       readOnly: true
+      #       volumeAttributes:
+      #         secretProviderClass: identity-browser-oidc
       terminationGracePeriodSeconds: 10

@@ -18,9 +18,12 @@ package agentidentity
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"reflect"
+	"strings"
 	"time"
 
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
@@ -91,14 +94,62 @@ type AuthConfigReconciler struct {
 // Like the AgentIdentity controller, this is a no-op when the CRD is not
 // installed, so a cluster that has not opted into the identity path does not
 // run it.
-func AddAuthConfig(mgr ctrl.Manager) error {
+func AddAuthConfig(mgr ctrl.Manager, browserOIDCConfigFile string) error {
 	if !discovery.DiscoverGVK(authConfigKind) {
 		return nil
 	}
+	discoverOIDC, err := authConfigDiscovery(browserOIDCConfigFile)
+	if err != nil {
+		return err
+	}
 	return (&AuthConfigReconciler{
 		Client:   mgr.GetClient(),
-		discover: oidc.Discover,
+		discover: discoverOIDC,
 	}).SetupWithManager(mgr)
+}
+
+func authConfigDiscovery(browserOIDCConfigFile string) (func(context.Context, string, oidc.Options) (oidc.Discovered, error), error) {
+	type discoveryPolicy struct {
+		issuer, address string
+		client          *http.Client
+	}
+	trusted := map[string]discoveryPolicy{}
+	if browserOIDCConfigFile != "" {
+		configs, err := readBrowserClientConfigs(browserOIDCConfigFile)
+		if err != nil {
+			return nil, err
+		}
+		for _, cfg := range configs {
+			outbound, address, err := cfg.outbound()
+			if err != nil {
+				return nil, err
+			}
+			url := cfg.discoveryURL()
+			if _, exists := trusted[url]; exists {
+				return nil, errors.New("duplicate browser OIDC discovery URL")
+			}
+			trusted[url] = discoveryPolicy{issuer: cfg.Issuer, address: address, client: outbound}
+		}
+	}
+	public := oauthOutbound(nil, nil)
+	return func(ctx context.Context, discoveryURL string, opts oidc.Options) (oidc.Discovered, error) {
+		policy, allowed := trusted[strings.TrimSuffix(discoveryURL, "/")]
+		if !allowed {
+			return oidc.DiscoverWithClient(ctx, public, discoveryURL, opts)
+		}
+		resolved, err := oidc.DiscoverWithClient(ctx, policy.client, discoveryURL, opts)
+		if err != nil {
+			return oidc.Discovered{}, err
+		}
+		if resolved.Issuer != policy.issuer {
+			return oidc.Discovered{}, oidc.ErrIssuerMismatch
+		}
+		jwks, err := parseOAuthURL(resolved.JWKSURI)
+		if err != nil || oauthAddress(jwks) != policy.address {
+			return oidc.Discovered{}, errors.New("configured OIDC issuer advertises a JWKS URI outside its HTTPS origin")
+		}
+		return resolved, nil
+	}, nil
 }
 
 func (r *AuthConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {

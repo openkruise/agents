@@ -38,6 +38,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
+	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 )
 
 const testNamespace = "team-a"
@@ -47,6 +48,7 @@ var scheme = func() *runtime.Scheme {
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(securityv1alpha1.AddToScheme(s))
+	utilruntime.Must(agentsv1alpha1.AddToScheme(s))
 	return s
 }()
 
@@ -571,8 +573,11 @@ func readyConditionOf(t *testing.T, r *Reconciler, key types.NamespacedName) *me
 // the default discovery-backed mapper cannot do without an apiserver.
 func newTestManager(t *testing.T) ctrl.Manager {
 	t.Helper()
-	mapper := apiMeta.NewDefaultRESTMapper([]schema.GroupVersion{securityv1alpha1.GroupVersion})
-	mapper.Add(securityv1alpha1.GroupVersion.WithKind("AgentRoleBinding"), apiMeta.RESTScopeNamespace)
+	mapper := apiMeta.NewDefaultRESTMapper([]schema.GroupVersion{securityv1alpha1.GroupVersion, agentsv1alpha1.GroupVersion})
+	for _, kind := range []string{"AgentAuthenticationConfig", "AgentIdentity", "AgentRole", "AgentRoleBinding", "CredentialProvider"} {
+		mapper.Add(securityv1alpha1.GroupVersion.WithKind(kind), apiMeta.RESTScopeNamespace)
+	}
+	mapper.Add(agentsv1alpha1.GroupVersion.WithKind("Sandbox"), apiMeta.RESTScopeNamespace)
 	return newTestManagerWithMapper(t, mapper)
 }
 

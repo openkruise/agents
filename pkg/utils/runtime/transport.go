@@ -150,6 +150,7 @@ func newPinnedTransport(dialIP string, port int, tlsCfg *tls.Config) *http.Trans
 	target := net.JoinHostPort(dialIP, strconv.Itoa(port))
 	return &http.Transport{
 		TLSClientConfig:   tlsCfg,
+		ForceAttemptHTTP2: true,
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			// Ignore the address derived from the request URL host and dial the

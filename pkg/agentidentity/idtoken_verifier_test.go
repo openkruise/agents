@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
+	"github.com/openkruise/agents/pkg/identity/oidc"
 )
 
 // startJWKSServer serves a real JWKS document over HTTP, standing in for an
@@ -188,7 +189,19 @@ func TestVerifyIDToken(t *testing.T) {
 		wantClass   error
 		expectError string
 		wantSubject string
+		publicOnly  bool
 	}{
+		{
+			name:     "public policy refuses local JWKS",
+			identity: identity("checkout-agent", 1, "idp"),
+			configs:  configAt(strings.Replace(jwksServer.URL, "http://", "https://", 1)),
+			rawIDToken: func() string {
+				return signIDToken(t, idpKey, "idp-key-1", validClaims())
+			},
+			publicOnly:  true,
+			wantClass:   errIdentityProviderUnavailable,
+			expectError: "no allowed address",
+		},
 		{
 			name:     "valid",
 			identity: identity("checkout-agent", 1, "idp"),
@@ -435,8 +448,12 @@ func TestVerifyIDToken(t *testing.T) {
 			}
 			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 
-			verified, err := verifyIDToken(context.Background(), fc, newJWKSCache(), testNamespace,
-				tt.identity, tt.rawIDToken())
+			keys := localJWKSCache()
+			if tt.publicOnly {
+				keys = newJWKSCache()
+			}
+			verified, err := verifyIDToken(context.Background(), fc, keys, testNamespace,
+				tt.identity, tt.rawIDToken(), nil)
 			if tt.expectError != "" {
 				if err == nil {
 					t.Fatalf("expected an error containing %q, got none", tt.expectError)
@@ -459,6 +476,16 @@ func TestVerifyIDToken(t *testing.T) {
 				t.Errorf("subject: got %q, want %q", verified.Subject, tt.wantSubject)
 			}
 		})
+	}
+}
+
+func localJWKSCache() *jwksCache {
+	return &jwksCache{
+		httpClient: &http.Client{
+			Timeout:       oidc.DefaultHTTPTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		entries: make(map[string]jwksEntry),
 	}
 }
 
@@ -603,7 +630,7 @@ func TestJWKSCache(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			endpoint := newJWKSEndpoint(t, first)
-			cache := newJWKSCache()
+			cache := localJWKSCache()
 			for i, step := range tt.steps {
 				if step.before != nil {
 					step.before(cache, endpoint, endpoint.server.URL)
@@ -645,7 +672,7 @@ func TestJWKSCacheRefusesRedirects(t *testing.T) {
 	}))
 	t.Cleanup(redirector.Close)
 
-	_, err := newJWKSCache().keyFor(context.Background(), redirector.URL,
+	_, err := localJWKSCache().keyFor(context.Background(), redirector.URL,
 		jose.Header{KeyID: "key-1", Algorithm: string(jose.ES256)})
 	if !errors.Is(err, errIdentityProviderUnavailable) {
 		t.Fatalf("error: got %v, want the redirect refused as unavailable", err)
@@ -660,7 +687,7 @@ func TestJWKSCacheRefusesRedirects(t *testing.T) {
 func TestJWKSCacheSharesOneFetch(t *testing.T) {
 	endpoint := newJWKSEndpoint(t, publicJWKFor("key-1", mustIDTokenKey(t).Public()))
 	endpoint.delay = 100 * time.Millisecond
-	cache := newJWKSCache()
+	cache := localJWKSCache()
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
@@ -693,7 +720,7 @@ func TestJWKSCacheStopsWaitingWithItsCaller(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	_, err := newJWKSCache().keyFor(ctx, endpoint.server.URL, jose.Header{KeyID: "key-1", Algorithm: string(jose.ES256)})
+	_, err := localJWKSCache().keyFor(ctx, endpoint.server.URL, jose.Header{KeyID: "key-1", Algorithm: string(jose.ES256)})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error: got %v, want the caller's deadline", err)
 	}
@@ -702,7 +729,7 @@ func TestJWKSCacheStopsWaitingWithItsCaller(t *testing.T) {
 func TestVerifyIDTokenRejectsUnparsableInput(t *testing.T) {
 	fc := fake.NewClientBuilder().WithScheme(scheme).Build()
 	_, err := verifyIDToken(context.Background(), fc, newJWKSCache(), testNamespace,
-		identity("checkout-agent", 1, "idp"), "not-a-jwt")
+		identity("checkout-agent", 1, "idp"), "not-a-jwt", nil)
 	if !errors.Is(err, errIDTokenRejected) {
 		t.Fatalf("error: got %v, want it classed as rejected", err)
 	}

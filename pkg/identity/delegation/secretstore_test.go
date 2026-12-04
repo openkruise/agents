@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -32,12 +33,16 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/wait"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/openkruise/agents/pkg/identity/aead"
+	"github.com/openkruise/agents/pkg/identity/authzcode"
 )
 
 const storeNamespace = "sandbox-system"
@@ -167,6 +172,417 @@ func TestSessionRoundTrip(t *testing.T) {
 	}
 	if !got.ExpiresAt.Equal(session.ExpiresAt) {
 		t.Errorf("expiresAt is %s, want %s", got.ExpiresAt, session.ExpiresAt)
+	}
+}
+
+func pendingCandidate(at time.Time, suffix string) Session {
+	s := testSession(at)
+	s.AgentIdentityUID, s.ProviderUID, s.ProviderConfig, s.PrincipalID = "agent-uid", "provider-uid", "config", "principal"
+	s.Key.StateDigest = string(authzcode.State("github-" + suffix).Digest())
+	s.LaunchDigest = string(authzcode.State("launch-" + suffix).Digest())
+	s.LaunchURL = "https://agents.example.com/oauth2/start?launch=launch-" + suffix
+	s.AuthorizationURL = "https://github.com/login/oauth/authorize?state=github-" + suffix
+	return *s
+}
+
+func TestPendingSlotBrowserBinding(t *testing.T) {
+	store, _, c := newStores(t)
+	other, err := NewSecretSessionStore(c, testKeyring(t), storeNamespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	now := time.Now()
+	first := pendingCandidate(now, "first")
+	first.Scopes = []string{"read:user", "repo:status", "read:user"}
+	got, err := store.AcquirePending(ctx, first, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := pendingCandidate(now, "other")
+	pending.Scopes = []string{"repo:status", "read:user"}
+	reused, err := other.AcquirePending(ctx, pending, now)
+	if err != nil || reused.Key != got.Key || reused.LaunchURL != first.LaunchURL {
+		t.Fatalf("a second replica did not reuse the same slot: %v", err)
+	}
+	found, err := other.FindPendingByLaunch(ctx, "launch-first", now)
+	if err != nil || found.Key != got.Key {
+		t.Fatalf("launch lookup failed: %v", err)
+	}
+	bound, err := other.BindBrowser(ctx, found.Key, found.Version, "browser-proof", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, version string
+		proof         authzcode.State
+	}{
+		{"missing proof", bound.Version, ""},
+		{"different browser", bound.Version, "different-browser"},
+		{"stale version", found.Version, "browser-proof"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := store.BeginBoundExchange(ctx, bound.Key, tc.version, tc.proof, now); !errors.Is(err, ErrNotPending) {
+				t.Fatalf("BeginBoundExchange returned %v, want ErrNotPending", err)
+			}
+		})
+	}
+	if _, err := store.BindBrowser(ctx, bound.Key, bound.Version, "different-browser", now); !errors.Is(err, ErrNotPending) {
+		t.Fatalf("a second browser changed the binding: %v", err)
+	}
+	key, err := store.ResolveStateDigest(ctx, got.Key.StateDigest)
+	if err != nil || key != got.Key {
+		t.Fatalf("state lookup failed: %v", err)
+	}
+	if _, err := store.BeginExchange(ctx, key, now); !errors.Is(err, ErrNotPending) {
+		t.Fatalf("unbound exchange was accepted: %v", err)
+	}
+	claimed, err := store.BeginBoundExchange(ctx, key, bound.Version, "browser-proof", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.BeginBoundExchange(ctx, key, bound.Version, "browser-proof", now); !errors.Is(err, ErrNotPending) {
+		t.Fatalf("replayed exchange returned %v, want ErrNotPending", err)
+	}
+	inFlight, err := other.AcquirePending(ctx, pending, now)
+	if err != nil || inFlight.Status != StatusExchanging {
+		t.Fatalf("in-flight authorization was not reused: %v", err)
+	}
+	next := pendingCandidate(first.ExpiresAt, "replacement")
+	next.Scopes = pending.Scopes
+	replaced, err := other.AcquirePending(ctx, next, first.ExpiresAt)
+	if err != nil || replaced.Key.Slot != key.Slot || replaced.Key.StateDigest == key.StateDigest {
+		t.Fatalf("expired attempt was not replaced in the same slot: %v", err)
+	}
+	if _, err := store.Get(ctx, key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old state reached the replacement: %v", err)
+	}
+	if err := store.Finish(ctx, claimed, StatusFailed); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old callback could finish the replacement: %v", err)
+	}
+	if _, err := store.FindPendingByLaunch(ctx, "launch-first", first.ExpiresAt); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old launch reached the replacement: %v", err)
+	}
+}
+
+func TestSweepOrphanedProviders(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		orphan   bool
+		checkErr error
+		uid      string
+		want     int
+	}{
+		{"deleted provider", true, nil, "old-provider", 2},
+		{"current provider", false, nil, "current-provider", 0},
+		{"confirmation unavailable", false, errors.New("unavailable"), "old-provider", 0},
+		{"unbound legacy record", true, nil, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					// The fake client does not allocate API server UIDs.
+					obj.SetUID("fixture-uid")
+					return cl.Create(ctx, obj, opts...)
+				},
+			}).Build()
+			sessions, err := NewSecretSessionStore(c, testKeyring(t), storeNamespace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records, err := NewSecretDelegationStore(c, testKeyring(t), storeNamespace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			session := testSession(time.Now())
+			session.CredentialProvider = strings.Repeat("a", 70)
+			session.ProviderUID = tc.uid
+			if err := sessions.Create(ctx, session); err != nil {
+				t.Fatal(err)
+			}
+			record := testDelegation(time.Now())
+			record.Key.CredentialProvider = session.CredentialProvider
+			record.ProviderUID = tc.uid
+			if err := records.Put(ctx, record); err != nil {
+				t.Fatal(err)
+			}
+			checks := 0
+			check := func(ctx context.Context, namespace, name, uid string) (bool, error) {
+				checks++
+				if namespace != "team-a" || name != session.CredentialProvider || uid != tc.uid {
+					t.Error("cleanup lost the exact namespace, provider name or UID")
+				}
+				return tc.orphan, tc.checkErr
+			}
+			one, err := sessions.SweepOrphanedProviders(ctx, check)
+			if !errors.Is(err, tc.checkErr) {
+				t.Fatalf("session sweep: %v", err)
+			}
+			two, err := records.SweepOrphanedProviders(ctx, check)
+			if !errors.Is(err, tc.checkErr) {
+				t.Fatalf("delegation sweep: %v", err)
+			}
+			if one+two != tc.want {
+				t.Fatalf("removed %d records, want %d", one+two, tc.want)
+			}
+			if tc.uid == "" && checks != 0 {
+				t.Error("unbound records must not trigger authority reads")
+			}
+			_, sessionErr := sessions.Get(ctx, session.Key)
+			_, recordErr := records.Get(ctx, record.Key)
+			if tc.want == 2 {
+				if !errors.Is(sessionErr, ErrNotFound) || !errors.Is(recordErr, ErrNotFound) {
+					t.Error("orphan records survived cleanup")
+				}
+			} else if sessionErr != nil || recordErr != nil {
+				t.Error("cleanup removed records without authoritative confirmation")
+			}
+		})
+	}
+}
+
+func TestProviderSweepPreservesConcurrentWrites(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("set KUBEBUILDER_ASSETS to the local envtest binaries")
+	}
+	scheme := testScheme(t)
+	env := &envtest.Environment{Scheme: scheme}
+	config, err := env.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	writer, err := client.New(config, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: storeNamespace}}); err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := NewSecretSessionStore(writer, testKeyring(t), storeNamespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := NewSecretDelegationStore(writer, testKeyring(t), storeNamespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"login session", "pending slot", "delegation"} {
+		for _, replacement := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/recreate=%t", kind, replacement), func(t *testing.T) {
+				now := time.Now()
+				candidate := pendingCandidate(now, "cleanup")
+				candidate.ProviderUID = "old-provider"
+				if kind == "pending slot" {
+					created, err := sessions.AcquirePending(ctx, candidate, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					candidate = *created
+				} else if kind == "login session" {
+					if err := sessions.Create(ctx, &candidate); err != nil {
+						t.Fatal(err)
+					}
+				}
+				record := testDelegation(now)
+				record.ProviderUID = "old-provider"
+				if kind == "delegation" {
+					if err := records.Put(ctx, record); err != nil {
+						t.Fatal(err)
+					}
+				}
+				check := func(ctx context.Context, namespace, name, uid string) (bool, error) {
+					if namespace != "team-a" || name != "github" || uid != "old-provider" {
+						t.Error("incorrect orphan identity")
+					}
+					if replacement {
+						secretName := SessionSecretName(candidate.Key)
+						if kind == "delegation" {
+							secretName = DelegationSecretName(record.Key)
+						}
+						secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: storeNamespace, Name: secretName}}
+						if err := writer.Delete(ctx, secret); err != nil {
+							return false, err
+						}
+						candidate.ProviderUID, record.ProviderUID, record.Version = "new-provider", "new-provider", ""
+						if kind == "delegation" {
+							return true, records.Put(ctx, record)
+						}
+						if kind == "pending slot" {
+							_, err := sessions.AcquirePending(ctx, candidate, now)
+							return true, err
+						}
+						return true, sessions.Create(ctx, &candidate)
+					}
+					if kind == "delegation" {
+						record.UpdatedAt = now.Add(time.Second)
+						return true, records.Put(ctx, record)
+					}
+					if kind == "pending slot" {
+						_, err := sessions.BindBrowser(ctx, candidate.Key, candidate.Version, "proof", now)
+						return true, err
+					}
+					_, err := sessions.BeginExchange(ctx, candidate.Key, now)
+					return true, err
+				}
+				var removed int
+				if kind == "delegation" {
+					removed, err = records.SweepOrphanedProviders(ctx, check)
+				} else {
+					removed, err = sessions.SweepOrphanedProviders(ctx, check)
+				}
+				if err != nil || removed != 0 {
+					t.Fatalf("stale sweep removed a concurrently written record: count=%d error=%v", removed, err)
+				}
+				wantUID := "old-provider"
+				if replacement {
+					wantUID = "new-provider"
+				}
+				if kind == "delegation" {
+					got, err := records.Get(ctx, record.Key)
+					if err != nil || got.ProviderUID != wantUID {
+						t.Fatal("delegation replacement did not survive")
+					}
+				} else {
+					got, err := sessions.Get(ctx, candidate.Key)
+					if err != nil || got.ProviderUID != wantUID {
+						t.Fatal("session replacement did not survive")
+					}
+				}
+				gone := func(context.Context, string, string, string) (bool, error) { return true, nil }
+				if kind == "delegation" {
+					removed, err = records.SweepOrphanedProviders(ctx, gone)
+				} else {
+					removed, err = sessions.SweepOrphanedProviders(ctx, gone)
+				}
+				if err != nil || removed != 1 {
+					t.Fatalf("current sweep: count=%d error=%v", removed, err)
+				}
+			})
+		}
+	}
+}
+
+func TestPendingSlotCASAcrossInformerReplicas(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("set KUBEBUILDER_ASSETS to the local envtest binaries")
+	}
+	scheme := testScheme(t)
+	env := &envtest.Environment{Scheme: scheme}
+	config, err := env.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	writer, err := client.New(config, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: storeNamespace}}); err != nil {
+		t.Fatal(err)
+	}
+	keys := testKeyring(t)
+	newReplica := func() *SecretSessionStore {
+		t.Helper()
+		reader, err := cache.New(config, cache.Options{Scheme: scheme, DefaultNamespaces: map[string]cache.Config{storeNamespace: {}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reader.GetInformer(ctx, &corev1.Secret{}, cache.BlockUntilSynced(false)); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- reader.Start(ctx) }()
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("secret informer did not stop")
+			}
+		})
+		if !reader.WaitForCacheSync(ctx) {
+			t.Fatal("secret informer did not sync")
+		}
+		c, err := client.New(config, client.Options{Scheme: scheme, Cache: &client.CacheOptions{Reader: reader}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := NewSecretSessionStore(c, keys, storeNamespace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	first, second := newReplica(), newReplica()
+	type result struct {
+		session *Session
+		err     error
+	}
+	race := func(f func(*SecretSessionStore, int) (*Session, error)) (result, result) {
+		start := make(chan struct{})
+		outcomes := make(chan result, 2)
+		for i, store := range []*SecretSessionStore{first, second} {
+			go func() {
+				<-start
+				session, err := f(store, i)
+				outcomes <- result{session, err}
+			}()
+		}
+		close(start)
+		return <-outcomes, <-outcomes
+	}
+	now := time.Now()
+	one, two := race(func(replica *SecretSessionStore, i int) (*Session, error) {
+		return replica.AcquirePending(ctx, pendingCandidate(now, fmt.Sprint(i)), now)
+	})
+	if one.err != nil || two.err != nil || one.session.Key != two.session.Key || one.session.LaunchURL != two.session.LaunchURL {
+		t.Fatalf("replicas must return the same pending link; errors: %v, %v", one.err, two.err)
+	}
+	awaitVersion := func(replica *SecretSessionStore, want *Session) {
+		t.Helper()
+		if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+			pending, err := replica.Get(ctx, want.Key)
+			if errors.Is(err, ErrNotFound) {
+				return false, nil
+			}
+			return err == nil && pending.Version == want.Version, err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	awaitVersion(first, one.session)
+	const proof authzcode.State = "bound-browser"
+	bound, err := first.BindBrowser(ctx, one.session.Key, one.session.Version, proof, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitVersion(first, bound)
+	awaitVersion(second, bound)
+	one, two = race(func(replica *SecretSessionStore, _ int) (*Session, error) {
+		return replica.BeginBoundExchange(ctx, bound.Key, bound.Version, proof, now)
+	})
+	if one.err != nil {
+		one, two = two, one
+	}
+	if one.err != nil || one.session.Status != StatusExchanging || !errors.Is(two.err, ErrNotPending) {
+		t.Fatalf("exactly one replica must claim the exchange; errors: %v, %v", one.err, two.err)
 	}
 }
 
@@ -937,30 +1353,15 @@ func TestSessionExpired(t *testing.T) {
 	}
 }
 
-// TestTheIssuerIsNormalisedInTheKey covers the one piece of folding the key
-// does, and the limits of it.
-//
-// Stability is the reason: a delegation is stored against the derived name, so
-// the same provider written with and without a trailing slash must not produce
-// two records, or a user loses access to an authorization they already granted.
-// Everything else is left alone, because folding too much merges two users
-// while folding too little only makes one user authorize again.
-func TestTheIssuerIsNormalisedInTheKey(t *testing.T) {
+func TestDelegationUsesExactIssuer(t *testing.T) {
 	base := testDelegationKey()
 
-	t.Run("a trailing slash on the issuer is folded", func(t *testing.T) {
-		slashed := base
-		slashed.UserIssuer = base.UserIssuer + "/"
-		if DelegationSecretName(slashed) != DelegationSecretName(base) {
-			t.Error("the same issuer with a trailing slash produced a different record")
-		}
-	})
-
-	t.Run("nothing else is folded", func(t *testing.T) {
+	t.Run("issuer and subject variants have distinct keys", func(t *testing.T) {
 		cases := []struct {
 			name   string
 			mutate func(k *DelegationKey)
 		}{
+			{"trailing slash", func(k *DelegationKey) { k.UserIssuer += "/" }},
 			{"host case", func(k *DelegationKey) { k.UserIssuer = "https://IDP.example.com" }},
 			{"scheme case", func(k *DelegationKey) { k.UserIssuer = "HTTPS://idp.example.com" }},
 			{"explicit default port", func(k *DelegationKey) { k.UserIssuer = "https://idp.example.com:443" }},
@@ -977,10 +1378,7 @@ func TestTheIssuerIsNormalisedInTheKey(t *testing.T) {
 		}
 	})
 
-	t.Run("the seal is bound to the normalised issuer too", func(t *testing.T) {
-		// Otherwise a record written under one spelling would fail to open
-		// when looked up by the other, which is the same loss by a different
-		// route.
+	t.Run("a different issuer cannot read an existing delegation", func(t *testing.T) {
 		_, delegations, _ := newStores(t)
 		ctx := context.Background()
 
@@ -990,8 +1388,16 @@ func TestTheIssuerIsNormalisedInTheKey(t *testing.T) {
 		}
 		slashed := base
 		slashed.UserIssuer = base.UserIssuer + "/"
-		if _, err := delegations.Get(ctx, slashed); err != nil {
-			t.Errorf("the record did not open under the slashed spelling: %v", err)
+		if _, err := delegations.Get(ctx, slashed); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Get under a different issuer returned %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("old folded addresses are not reused", func(t *testing.T) {
+		old := delegationNamePrefix + digestOf(base.Namespace, strings.TrimRight(base.UserIssuer, "/"),
+			base.UserSubject, base.AgentIdentity, base.CredentialProvider)
+		if DelegationSecretName(base) == old {
+			t.Fatal("exact issuer reused the legacy delegation address")
 		}
 	})
 }

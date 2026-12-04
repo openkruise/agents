@@ -98,7 +98,7 @@ type verifiedIDToken struct {
 // Every failure wraps one of errIDTokenRejected, errAuthConfigNotReady or
 // errIdentityProviderUnavailable, or is an internal error.
 func verifyIDToken(ctx context.Context, reader client.Reader, keys *jwksCache, namespace string,
-	identity *securityv1alpha1.AgentIdentity, rawIDToken string) (verifiedIDToken, error) {
+	identity *securityv1alpha1.AgentIdentity, rawIDToken string, browser map[string]*browserClient) (verifiedIDToken, error) {
 	token, err := jwt.ParseSigned(rawIDToken, oidc.SignatureAlgorithms)
 	if err != nil {
 		return verifiedIDToken{}, fmt.Errorf("%w: parse ID token: %w", errIDTokenRejected, err)
@@ -113,6 +113,9 @@ func verifyIDToken(ctx context.Context, reader client.Reader, keys *jwksCache, n
 		return verifiedIDToken{}, err
 	}
 
+	if approved := browser[config.Status.Issuer]; approved != nil {
+		keys = approved.keys
+	}
 	key, err := keys.keyFor(ctx, config.Status.JWKSURI, token.Headers[0])
 	if err != nil {
 		return verifiedIDToken{}, err
@@ -218,7 +221,7 @@ func authConfigForIssuer(ctx context.Context, reader client.Reader, namespace st
 // about whether the current spec - the one this request is about to trust -
 // is usable.
 func isAuthConfigReady(config *securityv1alpha1.AgentAuthenticationConfig) bool {
-	if config.Status.ObservedGeneration != config.Generation {
+	if !config.DeletionTimestamp.IsZero() || config.Status.ObservedGeneration != config.Generation {
 		return false
 	}
 	ready := apiMeta.FindStatusCondition(config.Status.Conditions, securityv1alpha1.ConditionReady)
@@ -233,10 +236,8 @@ func isAuthConfigReady(config *securityv1alpha1.AgentAuthenticationConfig) bool 
 // fail them all. The sets are loaded and validated by oidc.LoadKeySet, the
 // same policy the gateway's verifier applies.
 //
-// Status.JWKSURI is only ever written from a discovery document that
-// oidc.Discover validated as absolute HTTPS, so the URI is not re-validated
-// here. The system trust store applies: these are ordinary IdPs with publicly
-// trusted certificates.
+// The controller resolves the URI from discovery; the outbound transport
+// independently enforces HTTPS and the allowed address policy at fetch time.
 type jwksCache struct {
 	httpClient *http.Client
 	flights    singleflight.Group
@@ -252,17 +253,8 @@ type jwksEntry struct {
 
 func newJWKSCache() *jwksCache {
 	return &jwksCache{
-		httpClient: &http.Client{
-			Timeout: oidc.DefaultHTTPTimeout,
-			// An HTTPS JWKS URI says nothing about where a redirect leads,
-			// including back to plaintext, where anyone on the path could
-			// substitute the keys. oidc.NewVerifier refuses them for the same
-			// reason.
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		entries: map[string]jwksEntry{},
+		httpClient: oauthOutbound(nil, nil),
+		entries:    map[string]jwksEntry{},
 	}
 }
 

@@ -21,7 +21,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/go-jose/go-jose/v4/jwt"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,6 +31,7 @@ import (
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	"github.com/openkruise/agents/pkg/agentidentity/authorization"
+	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 	"github.com/openkruise/agents/pkg/identity/oidc"
 )
@@ -50,34 +50,12 @@ import (
 // issuer is ever deployed behind such a prefix, this path would need the same
 // treatment; it is not given it here because nothing in this phase deploys
 // one.
-const ExchangePrincipalTokenPath = "/oauth2/exchange-principal-token" // #nosec G101 -- a URL path, not a credential
+const ExchangePrincipalTokenPath = identityapi.ExchangePrincipalTokenPath
 
 // maxExchangeRequestBodySize bounds the request body ExchangePrincipalToken
 // will read. The body carries exactly one ID Token; even a large one is a few
 // KiB of base64, so this is generous headroom rather than a tight fit.
 const maxExchangeRequestBodySize = 16 << 10 // 16 KiB
-
-// exchangePrincipalTokenRequestBody is the JSON request body: the ID Token
-// alone, per §7.3. The Agent Token travels in the Authorization header, not
-// here, so a caller cannot smuggle a different agent identity past the one
-// actually verified.
-type exchangePrincipalTokenRequestBody struct {
-	IDToken string `json:"id_token"`
-}
-
-// exchangePrincipalTokenResponseBody is the JSON response body on success.
-type exchangePrincipalTokenResponseBody struct {
-	PrincipalToken string    `json:"principal_token"`
-	ExpiresAt      time.Time `json:"expires_at"`
-}
-
-// errorResponseBody is the JSON response body on failure. The message is
-// always one of a small set of fixed, non-sensitive strings: see
-// exchangePrincipalTokenHandler.ServeHTTP, which never passes an internal
-// error's own text into it. Internal detail goes to the server log only.
-type errorResponseBody struct {
-	Error string `json:"error"`
-}
 
 // exchangePrincipalTokenHandler implements the ExchangePrincipalToken HTTP
 // endpoint.
@@ -91,7 +69,8 @@ type exchangePrincipalTokenHandler struct {
 	// per request, since nothing about it is request-scoped.
 	authorizer *authorization.Authorizer
 	// keys caches the JWKS of each issuer an ID token is verified against.
-	keys *jwksCache
+	keys    *jwksCache
+	browser map[string]*browserClient
 }
 
 // newExchangePrincipalTokenHandler builds the handler. issuer must be
@@ -138,6 +117,7 @@ func newExchangePrincipalTokenHandler(reader client.Reader, issuer *jwtissuer.Is
 // proposal's §9 requirement never to write tokens to logs and never to return
 // internal detail to the caller.
 func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	requestID := setRequestID(w)
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -145,7 +125,7 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 	}
 	ctx := r.Context()
 
-	rawAgentToken, err := bearerToken(r.Header.Get("Authorization"))
+	rawAgentToken, err := requestBearerToken(r)
 	if err != nil {
 		klog.V(4).InfoS("ExchangePrincipalToken rejected: missing or malformed Authorization header")
 		writeError(w, http.StatusUnauthorized, "missing or malformed bearer token")
@@ -154,26 +134,35 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 
 	agentClaims, err := h.issuer.VerifyAgentToken(rawAgentToken)
 	if err != nil {
-		klog.V(4).InfoS("ExchangePrincipalToken rejected: agent token did not verify", "err", err)
+		klog.V(4).InfoS("ExchangePrincipalToken rejected: agent token did not verify", "requestID", requestID)
 		writeError(w, http.StatusUnauthorized, "invalid agent token")
 		return
 	}
 	namespace, agentIdentityName, sandboxUID := agentClaims.Namespace, agentClaims.AgentIdentityName, agentClaims.SandboxUID
+	binding := jwtissuer.AgentBinding{Namespace: namespace, AgentIdentityName: agentIdentityName, SandboxUID: sandboxUID}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxExchangeRequestBodySize)
-	var body exchangePrincipalTokenRequestBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	var body identityapi.ExchangePrincipalTokenRequest
+	if err := decodeJSONRequest(w, r, maxExchangeRequestBodySize, map[string]any{"id_token": &body.IDToken}); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeError(w, http.StatusBadRequest, "request body too large")
 			return
 		}
-		klog.V(4).InfoS("ExchangePrincipalToken rejected: malformed request body", "err", err)
 		writeError(w, http.StatusBadRequest, "malformed request body")
 		return
 	}
 	if body.IDToken == "" {
 		writeError(w, http.StatusBadRequest, "id_token is required")
+		return
+	}
+
+	if _, err := validateActiveWorkload(ctx, h.reader, binding); err != nil {
+		if errors.Is(err, errInactiveWorkload) {
+			writeError(w, http.StatusUnauthorized, "sandbox identity is no longer active")
+		} else {
+			klog.ErrorS(err, "ExchangePrincipalToken: could not read workload", "requestID", requestID)
+			writeError(w, http.StatusInternalServerError, "internal error")
+		}
 		return
 	}
 
@@ -212,26 +201,22 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 	}
 	if !decision.Allowed {
 		klog.InfoS("ExchangePrincipalToken denied", "namespace", namespace,
-			"agentIdentity", agentIdentityName, "sandboxUID", sandboxUID, "reason", decision.Reason)
+			"agentIdentity", agentIdentityName, "sandboxUID", sandboxUID, "reason", decision.Reason, "requestID", requestID)
 		writeError(w, http.StatusForbidden, "not permitted")
 		return
 	}
 
-	verifiedID, err := verifyIDToken(ctx, h.reader, h.keys, namespace, identity, body.IDToken)
+	verifiedID, err := verifyIDToken(ctx, h.reader, h.keys, namespace, identity, string(body.IDToken), h.browser)
 	if err != nil {
 		writeIDTokenFailure(w, err, namespace, agentIdentityName)
 		return
 	}
 
 	principalToken, expiresAt, err := h.issuer.IssuePrincipalToken(jwtissuer.PrincipalBinding{
-		IDToken: body.IDToken,
+		IDToken: string(body.IDToken),
 		Issuer:  verifiedID.Issuer,
 		Subject: verifiedID.Subject,
-		Agent: jwtissuer.AgentBinding{
-			Namespace:         namespace,
-			AgentIdentityName: agentIdentityName,
-			SandboxUID:        sandboxUID,
-		},
+		Agent:   binding,
 	}, 0)
 	if err != nil {
 		klog.ErrorS(err, "ExchangePrincipalToken: issue principal token failed",
@@ -249,10 +234,11 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 	}
 	klog.InfoS("ExchangePrincipalToken issued a principal token",
 		"namespace", namespace, "agentIdentity", agentIdentityName, "sandboxUID", sandboxUID,
-		"jti", tokenID, "userIssuer", verifiedID.Issuer, "expiresAt", expiresAt)
-	writeJSONResponse(w, http.StatusOK, exchangePrincipalTokenResponseBody{
-		PrincipalToken: principalToken,
-		ExpiresAt:      expiresAt,
+		"jti", tokenID, "userIssuer", verifiedID.Issuer, "expiresAt", expiresAt, "requestID", requestID)
+	writeJSONResponse(w, http.StatusOK, identityapi.ExchangePrincipalTokenResponse{
+		PrincipalToken: identityapi.Sensitive(principalToken),
+		ExpiresAt:      expiresAt.UTC(),
+		RequestID:      requestID,
 	})
 }
 
@@ -261,7 +247,7 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 // Ready=True is not enough, since a status write can lag the generation it
 // claims to describe.
 func isAgentIdentityReady(identity *securityv1alpha1.AgentIdentity) bool {
-	if identity.Status.ObservedGeneration != identity.Generation {
+	if !identity.DeletionTimestamp.IsZero() || identity.Status.ObservedGeneration != identity.Generation {
 		return false
 	}
 	ready := apiMeta.FindStatusCondition(identity.Status.Conditions, securityv1alpha1.ConditionReady)
@@ -275,15 +261,15 @@ func writeIDTokenFailure(w http.ResponseWriter, err error, namespace, agentIdent
 	switch {
 	case errors.Is(err, errIDTokenRejected):
 		klog.V(4).InfoS("ExchangePrincipalToken rejected: ID token did not verify",
-			"namespace", namespace, "agentIdentity", agentIdentityName, "err", err)
+			"namespace", namespace, "agentIdentity", agentIdentityName, "requestID", w.Header().Get("X-Request-ID"))
 		writeError(w, http.StatusUnauthorized, "invalid ID token")
 	case errors.Is(err, errAuthConfigNotReady):
 		klog.InfoS("ExchangePrincipalToken rejected: the ID token's authentication config is not ready",
-			"namespace", namespace, "agentIdentity", agentIdentityName, "err", err)
+			"namespace", namespace, "agentIdentity", agentIdentityName, "requestID", w.Header().Get("X-Request-ID"))
 		writeError(w, http.StatusPreconditionFailed, "authentication config is not ready")
 	case errors.Is(err, errIdentityProviderUnavailable):
-		klog.ErrorS(err, "ExchangePrincipalToken: the ID token's issuer is unavailable",
-			"namespace", namespace, "agentIdentity", agentIdentityName)
+		klog.InfoS("ExchangePrincipalToken: the ID token's issuer is unavailable",
+			"namespace", namespace, "agentIdentity", agentIdentityName, "requestID", w.Header().Get("X-Request-ID"))
 		writeError(w, http.StatusServiceUnavailable, "identity provider unavailable")
 	default:
 		klog.ErrorS(err, "ExchangePrincipalToken: verify ID token failed",
@@ -324,7 +310,10 @@ func bearerToken(header string) (string, error) {
 
 // writeError writes a fixed, non-sensitive error message as the JSON body.
 func writeError(w http.ResponseWriter, status int, message string) {
-	writeJSONResponse(w, status, errorResponseBody{Error: message})
+	requestID := w.Header().Get("X-Request-ID")
+	reason := strings.ReplaceAll(strings.ToLower(message), " ", "_")
+	klog.V(2).InfoS("Identity request rejected", "requestID", requestID, "status", status, "reason", reason)
+	writeJSONResponse(w, status, identityapi.ErrorResponse{Error: message, Reason: reason, RequestID: requestID})
 }
 
 // writeJSONResponse writes body as the JSON response, after the status line

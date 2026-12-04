@@ -103,14 +103,15 @@ var (
 
 // SessionKey addresses one authorization round trip.
 //
-// Section 6.4 stores only the digest of the state and looks a session up by it,
-// so the digest is the key. The raw state never reaches storage, which is what
-// stops a reader of the store completing a flow they merely observed.
+// A callback looks a session up by the digest of its state. Stable sessions
+// also carry the address of the pending slot they occupy.
 type SessionKey struct {
 	// Namespace the session belongs to.
 	Namespace string
 	// StateDigest is the stored form of the state the provider echoes back.
 	StateDigest string
+	// Slot addresses an encrypted record independently of the current state.
+	Slot string
 }
 
 // Session is the in-flight half of a delegation.
@@ -145,6 +146,16 @@ type Session struct {
 	UserSubject string
 
 	CredentialProvider string
+	AgentIdentityUID   string
+	ProviderUID        string
+	ProviderConfig     string
+	PrincipalID        string `json:"-"`
+	AuthorizationURL   string `json:"-"`
+	LaunchURL          string `json:"-"`
+	LaunchDigest       string `json:"-"`
+	BrowserDigest      string `json:"-"`
+	LoginNonce         string `json:"-"`
+	ParentLaunch       string `json:"-"`
 
 	// Scopes requested for this round trip. A delegation may not end up with
 	// more than these.
@@ -231,6 +242,10 @@ type Delegation struct {
 	// ExternalAccountID identifies the user at the provider. Sealed because it
 	// is a user identifier, and section 8.2 lists it alongside the tokens.
 	ExternalAccountID string `json:"-"`
+	AgentIdentityUID  string
+	ProviderUID       string
+	ProviderConfig    string
+	TokenType         string
 
 	// Scopes actually granted, which may be narrower than those requested.
 	Scopes []string

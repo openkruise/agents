@@ -25,6 +25,7 @@ package credential
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 
@@ -59,8 +60,13 @@ var (
 // name only which provider it is. Without them fmt's %v would walk the
 // unexported fields and print the secret anyway.
 type Provider struct {
-	key    client.ObjectKey
-	config oauth2.Config
+	key         client.ObjectKey
+	config      oauth2.Config
+	uid         string
+	fingerprint string
+	issuer      string
+	callbackURL string
+	scopes      []string
 }
 
 // String identifies the provider without its client.
@@ -122,8 +128,12 @@ func LoadProvider(ctx context.Context, reader client.Reader, key client.ObjectKe
 			ErrProviderNotReady, secretKey, selector.Key)
 	}
 
-	return &Provider{
-		key: key,
+	p := &Provider{
+		key:         key,
+		uid:         string(provider.UID),
+		fingerprint: fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%q/%d/%q/%q", provider.UID, provider.Generation, secret.UID, secret.ResourceVersion))),
+		issuer:      spec.Discovery.Issuer,
+		callbackURL: provider.Status.CallbackURL,
 		config: oauth2.Config{
 			ClientID:     spec.Client.ClientID,
 			ClientSecret: string(clientSecret),
@@ -139,7 +149,11 @@ func LoadProvider(ctx context.Context, reader client.Reader, key client.ObjectKe
 				AuthStyle: oauth2.AuthStyleInParams,
 			},
 		},
-	}, nil
+	}
+	if spec.UserFederation != nil && spec.GrantType == "userFederation" {
+		p.scopes = spec.UserFederation.DefaultScopes
+	}
+	return p, nil
 }
 
 // readyForGeneration reports whether the controller has judged the provider

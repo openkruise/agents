@@ -153,6 +153,11 @@ func WithTLS(m TLSBundle) Option {
 	}
 }
 
+// WithRequiredTLS refuses plaintext and redirects for sensitive runtime calls.
+func WithRequiredTLS() Option {
+	return func(rc *runtimeClient) { rc.requireTLS = true }
+}
+
 // WithAuthority overrides the TLS authority (SNI + certificate-verification
 // hostname and Host header) used in TLS mode. It defaults to RuntimeServerSNI,
 // which is covered by the runtime server certificate's wildcard SAN. An empty
@@ -210,6 +215,7 @@ type runtimeClient struct {
 	// tlsConfigErr captures a construction failure so call() can surface it as a
 	// permanent error instead of retrying.
 	tlsEnabled      bool
+	requireTLS      bool
 	tlsBundle       *TLSBundle
 	authority       string
 	tlsPort         int
@@ -286,6 +292,9 @@ func (r *runtimeClient) Process() ProcessAPI {
 // connection goes to the sandbox Pod IP. The transport is rebuilt per call
 // because a refresh may change the Pod IP between attempts.
 func (r *runtimeClient) resolveTransport(sbx *agentsv1alpha1.Sandbox, plainClient *http.Client) (string, *http.Client, error) {
+	if r.requireTLS && !r.tlsEnabled {
+		return "", nil, fmt.Errorf("this runtime operation requires TLS")
+	}
 	// A TLS-config construction failure is permanent: report it before spending
 	// an attempt on a client that cannot handshake.
 	if r.tlsEnabled && r.tlsConfigErr != nil {
@@ -298,6 +307,9 @@ func (r *runtimeClient) resolveTransport(sbx *agentsv1alpha1.Sandbox, plainClien
 	client := plainClient
 	if dialIP := r.dialIPFor(sbx); dialIP != "" {
 		client = &http.Client{Transport: newPinnedTransport(dialIP, r.tlsPort, r.tlsClientConfig.Clone())}
+		if r.requireTLS {
+			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		}
 	}
 	return base, client, nil
 }

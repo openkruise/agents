@@ -17,7 +17,7 @@ The initial scope covers Keycloak user login, Agent Tokens, Principal Tokens, an
 
 - Use Kubernetes custom resource definitions (CRDs) to declare trusted OpenID Connect (OIDC) issuers, Agent identities, role-based access control (RBAC), and OAuth providers.
 - Issue a short-lived Agent Token for each Sandbox.
-- Exchange a user ID Token and an Agent Token for a short-lived Principal Token.
+- Exchange a user ID Token and an Agent Token for a lifetime-bounded Principal Token (72 hours by default).
 - Use the Principal Token to retrieve or establish the user's GitHub OAuth delegation.
 - Support token refresh, delegation invalidation, encrypted storage, and multi-replica consistency.
 - Preserve extensibility across OAuth providers and storage backends.
@@ -92,8 +92,14 @@ Browser               Agent App                 Keycloak             identity pr
    |                       |                         |                         |                      |
 11.|<-- URL / UI event ----|                         |                         |                      |
    |                       |                         |                         |                      |
-12.|--------------------------------------------------------------------------------------------->|
-   |                      Open AuthorizationURL; sign in to GitHub and authorize                   |
+12.|-- Open /oauth2/start ----------------------------------------------------->|                      |
+   |<-- Redirect for Keycloak browser confirmation ---------------------------|                      |
+   |-- Confirm browser identity ------------------->|                         |                      |
+   |<-- Redirect to /oauth2/browser-callback --------|                         |                      |
+   |-- OIDC code, state and login cookie ------------------------------------->|                      |
+   |<-- GitHub redirect with a new browser-binding cookie --------------------|                      |
+   |--------------------------------------------------------------------------------------------->|
+   |                                 Sign in to GitHub and authorize                              |
    |                       |                         |                         |                      |
 13.|<================================ GitHub returns HTTP 302 ======================================|
    | Location: https://identity.example.com/oauth2/callback?code=...&state=...                      |
@@ -106,7 +112,7 @@ Browser               Agent App                 Keycloak             identity pr
    |                       |                         |                         |                      |
 16.|<----------------------- HTTP 200: Authorization complete; close page -----|                      |
    |                       |                         |                         |                      |
-17.|                       |---------------- Retry token RPC ---------------->|                      |
+17.|                       |---------------- Retry resource request ---------------->|                      |
    |                       |<--------------- TokenReady -----------------------|                      |
 ```
 
@@ -118,7 +124,7 @@ The GitHub redirect and browser callback are separate HTTP actions. GitHub retur
 |---|---|---|---|
 | Keycloak ID Token | Keycloak | Agent application, identity provider | Proves the end-user identity |
 | Agent Token | identity provider | Sandbox Agent | Proves the Agent or Sandbox workload identity |
-| Principal Token | identity provider | credential provider | Proves a short-lived user-to-Agent delegation |
+| Principal Token | identity provider | credential provider | Proves a user-to-Agent delegation bounded by its own expiry (72 hours by default) |
 | GitHub Authorization Code | GitHub | credential provider callback | Exchanged once for GitHub tokens |
 | GitHub Access Token | GitHub | Agent tool | Calls the GitHub API |
 | GitHub Refresh Token | GitHub, optional | credential provider | Refreshes the GitHub Access Token |
@@ -140,9 +146,9 @@ The original `issuer`, `subject`, username, and email never appear in cleartext 
 
 The Credential API must still read the latest AgentRoleBinding for every request; historical authorization cannot be embedded permanently in a token.
 
-A Principal Token may live longer than the ID Token it was exchanged from, on the order of three days. The ID Token must be valid and unexpired at the moment of exchange, and the encrypted `userinfo` is a snapshot of that authentication rather than an extension of it: once issued, the Principal Token's own expiry governs, and the ID Token's expiry no longer does. This must not be read as prolonging the ID Token.
+A Principal Token lasts 72 hours by default and may outlive the ID Token it was exchanged from. The ID Token must be valid and unexpired at the moment of exchange, and the encrypted `userinfo` is a snapshot of that authentication rather than an extension of it: once issued, the Principal Token's own expiry governs, and the ID Token's expiry no longer does. This must not be read as prolonging the ID Token.
 
-A longer lifetime needs a revocation story. When a user is disabled at the IdP, an already-issued Principal Token does not stop working on its own. A deployment must either revoke by `jti`, or accept a bounded delay before the change takes effect and state what that bound is. Every credential request independently rechecks the Sandbox, Agent permissions, and the user delegation, so a revoked delegation or a deleted binding still fails closed immediately; it is the user's authentication at the IdP, not their authorization here, that a long-lived token can outlive.
+Disabling a user at the IdP does not revoke an already-issued Principal Token by `jti`. The resource endpoint enforces the token's own expiry; other JWT verification may allow up to one minute of clock skew. Each credential request rechecks the Sandbox, current Agent permissions, and delegation. Changes to cluster authorization take effect once the serving replica's informer observes them. The service cannot revoke a GitHub token that it has already returned.
 
 Agent Tokens and Principal Tokens use asymmetric signatures, `kid`, and JSON Web Key Sets (JWKS). They may share a rotating key set, but `token_type` and distinct audiences must prevent interchangeability.
 
@@ -247,7 +253,7 @@ spec:
 
 ### 5.5 AgentRoleBinding
 
-`agentRoleRef` and `agentIdentityRef` reference an AgentRole and AgentIdentity in the same namespace. Both references are immutable after creation. Each binding targets one AgentIdentity. Create multiple bindings when the same AgentIdentity needs multiple roles; their Allow rules are combined. After a binding is deleted, new requests immediately use the updated authorization state.
+`agentRoleRef` and `agentIdentityRef` reference an AgentRole and AgentIdentity in the same namespace. Both references are immutable after creation. Each binding targets one AgentIdentity. Create multiple bindings when the same AgentIdentity needs multiple roles; their Allow rules are combined. After a binding is deleted, new requests stop using it once the serving replica's informer observes the change. Role and Binding status reports dependency readiness and does not grant permissions.
 
 ```yaml
 apiVersion: security.agents.kruise.io/v1alpha1
@@ -308,8 +314,8 @@ spec:
 Admission validates structure, reference types, URLs, actions and resources, and OAuth2 field combinations. It does not perform network calls. The controller verifies dependency availability, loads Secrets, and updates Provider readiness.
 
 - Deleting an AuthenticationConfig, Role, or AgentIdentity does not cascade to referring resources. Those resources transition to `Ready=False`.
-- Deleting a RoleBinding immediately stops granting permissions to new requests.
-- Deleting a CredentialProvider invalidates sessions and removes local delegations and caches.
+- Deleting a RoleBinding stops granting permissions to new requests once observed by the serving replica.
+- Deleting a CredentialProvider makes existing sessions and delegations unusable once observed. Recreating a Provider with the same name does not restore the old grant: each record is bound to the original Provider UID. A leader-only maintenance task reclaims orphaned records at startup, after observed deletion, and every minute. It lists only through the informer-backed client, confirms suspected orphans with a bounded, name-specific authoritative `Get`, and deletes with both Secret UID and `resourceVersion` preconditions. Normal requests do not bypass the cache. Unbound legacy records without ownership metadata are not guessed or deleted; abandoned sessions still expire normally.
 - Deleting the Secret makes the Provider unavailable.
 
 ## 6. Protocol flows
@@ -348,15 +354,15 @@ TokenReady
   → Access Token, token type, expiration time, and granted scopes
 
 AuthorizationRequired
-  → Authorization URL, expiration time, and reason
+  → Authorization URL and expiration time
 ```
 
 `AuthorizationRequired` is a normal business result, not an authentication error. The SDK returns it to the Agent application. The application opens the authorization page and starts background retries. The SDK does not open a browser.
 
 Background retries must:
 
-- Call the same RPC with the same user context.
-- Reuse an unexpired Pending Session only for the same Principal, AgentIdentity, Provider, and scope set.
+- Call only the resource endpoint with the original Principal Token, user session, Provider, and scopes. Do not exchange a replacement Principal while waiting.
+- Reuse an unexpired pending slot only for the same namespace, exact user issuer and subject, Principal `jti`, AgentIdentity, Sandbox UID, Provider, and normalized scope set.
 - Use backoff with jitter.
 - Stop at the earlier of the response `expires_at` and the request context deadline.
 - Stop on `TokenReady`, cancellation, authorization timeout, or a non-retryable error.
@@ -367,15 +373,14 @@ Background retries must:
 A session stores at least:
 
 ```text
-state hash
-PKCE verifier
-namespace
-AgentIdentity
-Sandbox name + immutable Sandbox UID
-userIssuer + userSubject
-CredentialProvider
-requested scopes
-redirect URI
+state and launch digests, encrypted authorization and launch URLs
+PKCE verifier and browser proof digest
+namespace and Principal jti
+AgentIdentity name and UID
+Sandbox name and UID
+exact userIssuer and userSubject
+CredentialProvider name, UID and configuration fingerprint
+requested scopes and redirect URI
 created-at / expires-at
 status / version
 ```
@@ -386,20 +391,21 @@ A platform-level GitHub OAuth App uses one fixed callback:
 https://identity.example.com/oauth2/callback
 ```
 
-The session holds the user identity rather than a Principal ID, because the delegation it completes into is keyed by that identity. The values come from the Principal Token presented when the session was created, not from the callback.
+The pending slot binds a single Principal issuance; the standing delegation uses the exact user issuer and subject instead of that issuance's `jti`. Both come from the verified Principal Token, never from callback parameters.
 
-The `state` value must have high entropy, a short lifetime, and single-use semantics. The server stores only its digest and uses the digest to find the session. Namespace, Principal, AgentIdentity, Sandbox UID, and Provider values must be restored from the session rather than accepted from callback query parameters.
+The public authorization link opens `/oauth2/start`. The identity service uses its own Keycloak client and validates the returned code, state, nonce, PKCE, and login cookie at `/oauth2/browser-callback`. Its verified `iss` and `sub` must exactly match the original user; the Agent login client and the browser confirmation client must receive comparable subjects from Keycloak. It then binds the pending slot to a new browser proof before redirecting to GitHub. The GitHub callback requires its own high-entropy, short-lived state and its own Secure, HttpOnly, SameSite=Lax cookie. The server indexes state by digest; reusable URLs containing sensitive values are stored only in the encrypted payload.
 
 Callback state machine:
 
 ```text
 Pending
-  --Validate and consume state--> Exchanging
+  --Confirm OIDC user and bind browser--> Pending (bound)
+  --Validate GitHub state and cookie, then claim with CAS--> Exchanging
   --Code exchange and encrypted persistence succeed--> Completed
-  --User denial, expiration, or exchange failure--> Failed
+  --User denial or exchange failure--> Failed
 ```
 
-Only `Pending` can transition to `Exchanging`. A replay must not call the GitHub token endpoint again. Before completion, the service must also confirm that the Sandbox and AgentIdentity remain valid and recheck `GetResourceOAuth2Token` permission against the latest AgentRoleBinding.
+Only an unexpired, browser-bound `Pending` session can transition to `Exchanging`. A replay must not call the GitHub token endpoint again. Before exchange and again before persisting credentials, the service rechecks workload, Agent permissions, Provider identity and configuration, scopes, and expiry.
 
 On success, the callback returns a short `200 OK` result page that states, "Authorization complete. This page can be closed." The page must not contain tokens, the Authorization Code, the original `state`, or internal errors. It does not accept a client-provided redirect destination and does not redirect to or notify the Agent application.
 
@@ -410,102 +416,44 @@ Every delegation read checks the state, scopes, and Access Token expiration:
 - If the token is valid, return `TokenReady`.
 - If the token is near expiration and a Refresh Token exists, perform a singleflight refresh and update it atomically.
 - If no Refresh Token exists or the OAuth provider returns `invalid_grant`, mark the delegation as requiring reauthorization and return a new `AuthorizationRequired` result.
-- If GitHub reports that authorization is invalid, remove the local delegation and require the user to authorize again.
+- Probe GitHub's fixed `/user` endpoint to check the account and granted scopes. Cache successful probes for at most 60 seconds. A `401` clears the stored token with CAS and requires reauthorization; `403`, `429`, and transport failures do not clear it.
 
 ## 7. Service API contract
 
-The initial release uses Protocol Buffers and ConnectRPC. The OAuth callback is a separate HTTP GET endpoint. Every RPC returns a `request_id`, and time fields use `google.protobuf.Timestamp`.
+The token endpoints use HTTPS with `Content-Type: application/json`. Responses carry `request_id` and `X-Request-ID`; timestamps use UTC RFC 3339. The public listener serves discovery, JWKS, the two Agent token APIs, and the browser endpoints. The control-plane listener serves only `IssueAgentToken`.
 
 ### 7.1 Sensitive fields
 
-The project defines a common protobuf FieldOptions extension:
-
-```proto
-package security;
-
-import "google/protobuf/descriptor.proto";
-
-extend google.protobuf.FieldOptions {
-  bool sensitive = 51001;
-}
-```
-
-Fields containing tokens, Authorization Codes, complete `state` values, PKCE verifiers, and Client Secrets must be annotated with `(security.sensitive) = true`. The logging interceptor redacts fields based on their descriptors. Continuous integration (CI) tests ensure that newly added sensitive fields are annotated.
+Go wire models wrap token and authorization URL fields in `identityapi.Sensitive` to redact formatted and structured logs. JSON intentionally carries the actual value on the wire: never log request or response bodies, bearer headers, cookies, callback query strings, or redirect locations. Responses containing credentials or authorization links are not cacheable.
 
 ### 7.2 IssueAgentToken
 
-This RPC is available only to trusted control-plane callers. They authenticate with mutual TLS (mTLS), a Kubernetes ServiceAccount JSON Web Token (JWT), or an equivalent service identity. Sandbox information in the request body is not a trust source.
+`POST /oauth2/issue-agent-token` requires a certificate signed by the dedicated control-plane client CA and exactly one URI SAN: `spiffe://agents.kruise.io/control-plane/sandbox-manager` or `spiffe://agents.kruise.io/control-plane/agent-sandbox-controller`. The endpoint does not accept a ServiceAccount bearer token.
 
-```proto
-message IssueAgentTokenRequest {
-  string namespace = 1;
-  string sandbox_name = 2;
-  string sandbox_uid = 3;
-}
+Request: `namespace`, `sandbox_name`, `sandbox_uid`.
 
-message IssueAgentTokenResponse {
-  string agent_token = 1 [(security.sensitive) = true];
-  google.protobuf.Timestamp expires_at = 2;
-  string request_id = 3;
-}
-```
+Response: `agent_token`, `expires_at`, `request_id`.
 
-The server reads the Sandbox from the Kubernetes API or a trusted cache, validates its UID, namespace, and AgentIdentity, and determines token lifetime from server-side policy.
+The server verifies the UID against the informer-observed Sandbox and derives the AgentIdentity from its opt-in annotation. The default Agent Token lifetime is one hour. The control plane delivers the token through the TLS runtime API to `/var/opt/sandbox/agent-token` and records expiry only after a successful atomic replacement. This replacement does not by itself establish that a checkpoint or restored memory contains no previously issued credential.
 
 ### 7.3 ExchangePrincipalToken
 
-The Agent Token is sent in `Authorization: Bearer <agent-token>`, and the user ID Token is included in the request body. The caller cannot override the Agent or Sandbox identity.
+`POST /oauth2/exchange-principal-token` takes `Authorization: Bearer <agent-token>` and a JSON `id_token` field. The caller cannot override the Agent or Sandbox identity.
 
-```proto
-message ExchangePrincipalTokenRequest {
-  string id_token = 1 [(security.sensitive) = true];
-}
-
-message ExchangePrincipalTokenResponse {
-  string principal_token = 1 [(security.sensitive) = true];
-  google.protobuf.Timestamp expires_at = 2;
-  string request_id = 3;
-}
-```
+Response: `principal_token`, `expires_at`, `request_id`.
 
 The server sets the Principal Token `aud` claim to `credential-provider`; callers cannot override it.
 
 ### 7.4 GetResourceOAuth2Token
 
-This RPC accepts only a Principal Token:
+`POST /oauth2/get-resource-oauth2-token` accepts only `Authorization: Bearer <principal-token>`. The JSON body contains `credential_provider_name` and optional `requested_scopes` (an array of strings).
 
-```http
-Authorization: Bearer <principal-token>
-```
+A successful response contains `request_id` and exactly one of:
 
-```proto
-message GetResourceOAuth2TokenRequest {
-  string credential_provider_name = 1;
-  repeated string requested_scopes = 2;
-}
+- `ready`: `access_token`, `token_type`, `expires_at` (or `null` if GitHub supplied no expiry), and `granted_scopes`.
+- `authorization_required`: `authorization_url` on the identity service's public origin and `expires_at`.
 
-message GetResourceOAuth2TokenResponse {
-  oneof result {
-    OAuth2TokenReady ready = 1;
-    OAuth2AuthorizationRequired authorization_required = 2;
-  }
-  string request_id = 3;
-}
-
-message OAuth2TokenReady {
-  string access_token = 1 [(security.sensitive) = true];
-  string token_type = 2;
-  google.protobuf.Timestamp expires_at = 3;
-  repeated string granted_scopes = 4;
-}
-
-message OAuth2AuthorizationRequired {
-  string authorization_url = 1 [(security.sensitive) = true];
-  google.protobuf.Timestamp expires_at = 2;
-}
-```
-
-When `requested_scopes` is omitted, the Provider's `defaultScopes` apply. Explicit scopes must be a subset.
+If `requested_scopes` is omitted, the Provider's `defaultScopes` apply. Explicit scopes must be a subset, and the service will not return a token whose grants exceed the request.
 
 ### 7.5 OAuth callback
 
@@ -514,21 +462,22 @@ GET /oauth2/callback?code=...&state=...
 GET /oauth2/callback?error=...&error_description=...&state=...
 ```
 
-The callback restores the session from `state`, performs a single-use state transition, exchanges the code, and persists the encrypted result. It does not accept namespace, Provider, Principal, Agent, or Sandbox query parameters.
+GitHub's callback requires the browser-binding cookie established by `/oauth2/start` and `/oauth2/browser-callback`. It restores the session using `state`, claims it with CAS, exchanges the code, and persists the encrypted result. It does not accept namespace, Provider, Principal, Agent, or Sandbox query parameters.
 
 ### 7.6 Error semantics
 
-| Connect code | Typical reason | Handling |
+Token endpoint errors return a non-sensitive `error`, a machine-readable `reason`, and `request_id`. Use the HTTP status to classify retries.
+
+| HTTP status | Typical cause | Handling |
 |---|---|---|
-| `invalid_argument` | `INVALID_SCOPE` | Correct the request; do not retry |
-| `unauthenticated` | `TOKEN_MISSING`, `TOKEN_EXPIRED`, `TOKEN_INVALID` | Obtain valid identity credentials and retry at most once |
-| `permission_denied` | `AGENT_ACTION_DENIED` | Do not retry |
-| `not_found` | `AGENT_IDENTITY_NOT_FOUND`, `PROVIDER_NOT_FOUND` | Do not retry |
-| `failed_precondition` | `PROVIDER_NOT_READY`, `SANDBOX_INACTIVE` | Wait for configuration recovery |
-| `aborted` | `SESSION_ALREADY_CONSUMED`, `CONCURRENT_REFRESH` | Back off only for explicitly retryable cases |
-| `resource_exhausted` | `RATE_LIMITED` | Back off according to server guidance |
-| `unavailable` | `OIDC_UNAVAILABLE`, `OAUTH_PROVIDER_UNAVAILABLE`, `STORE_UNAVAILABLE` | Use bounded backoff |
-| `internal` | `INTERNAL_ERROR` | Do not expose internal details |
+| `400` | Invalid JSON or disallowed scopes | Correct the request |
+| `401` | Missing or invalid bearer; identity no longer active | Ordinary resource calls may exchange again once; while waiting, stop |
+| `403` | Caller or Agent is not permitted | Do not retry automatically |
+| `404` | AgentIdentity or Provider not found | Check configuration |
+| `405` | Wrong method | Use the allowed method |
+| `412` | Dependency not ready or Sandbox fails an issuance precondition | Check readiness and configuration |
+| `503` | Unavailable dependency or concurrent state change | Use bounded backoff where appropriate |
+| `500` | Internal error | Use the request ID for diagnosis |
 
 `authorization_required` is a typed result, not an error code.
 
@@ -552,7 +501,7 @@ The key deliberately excludes the token's own identifier, the token strings, and
 
 Different Sandboxes representing the same AgentIdentity therefore reuse one delegation, while a different Agent, a different user, or the same subject from a different issuer each resolve to their own record. The issuer is part of the key because a subject is only unique within the issuer that assigned it.
 
-Granted scopes are stored in the delegation record and checked on every request rather than being part of the key, so a request for narrower scopes reuses the record instead of creating a second one.
+Granted scopes are stored in the delegation record and checked on every request rather than being part of the key. A narrower request does not create a second standing record, and cannot receive an existing token with broader grants.
 
 This is a logical key. It is not a proposal to expose raw user identifiers in Secret names or labels: an implementation derives a stable opaque name from these parts, and the parts must be length-prefixed before they are combined so that two different keys cannot collide into one record.
 
@@ -562,9 +511,9 @@ Every read is still authorized against the current Principal Token and the lates
 
 The initial implementation persists OAuth sessions and user delegations in Kubernetes Secrets:
 
-- Sessions and delegations use separate Secrets with stable types and labels.
+- Sessions and delegations use separate Secrets with stable types and labels. Non-sensitive ownership annotations retain the exact Provider namespace, name, and immutable UID for cleanup, including names too long for a label. Browser login records retain the pending attempt's Provider UID.
 - Tokens, PKCE verifiers, and external account identifiers are encrypted with authenticated encryption with associated data (AEAD) before storage.
-- A dedicated identity provider Secret supplies the root encryption key and is not mounted into Sandboxes.
+- Distinct credential and Principal userinfo keyrings are loaded from protected files. Their keys must not be stored with the encrypted credential Secrets or mounted into Sandboxes.
 - Ciphertext records include `key_id`, nonce, algorithm, and schema version.
 - `resourceVersion` and compare-and-swap (CAS) operations handle races among callbacks, refreshes, and invalidations.
 - RBAC grants access to these Secrets only to the identity provider ServiceAccount.
@@ -574,11 +523,10 @@ Large-scale deployments may provide a database or Vault Store adapter but must p
 
 ### 8.3 Cache
 
-- Informer events invalidate the RBAC cache, which also uses a short time to live (TTL).
-- Delegation cache keys include namespace, Principal, AgentIdentity, Provider, and scope.
-- Persistent Store versions provide multi-replica consistency. Local singleflight is only an optimization.
-- Refresh Tokens are not stored in ordinary caches.
-- Delegation invalidation commits the persistent state before clearing caches.
+- Authorization reads current informer state on each request; informer propagation is not a linearizable revocation guarantee.
+- The in-process GitHub probe cache holds only a token digest, account and scope results, and an expiry. A cache hit does not authorize a workload or Provider. Each replica clears this short-lived cache when it observes Provider deletion or UID replacement; a probe already in flight cannot repopulate the cleared cache.
+- Persistent Store versions protect writes across replicas. Local singleflight only coalesces refresh requests within one replica.
+- Refresh Tokens are never returned to the Agent.
 
 ## 9. Authorization and security requirements
 
@@ -592,8 +540,8 @@ The implementation must satisfy these security requirements:
 4. In the initial release, allow Client Secrets to reference only Kubernetes Secrets in the same namespace.
 5. Never write tokens, codes, complete `state` values, verifiers, or Client Secrets to logs, status, or events.
 6. Never return Refresh Tokens to Sandboxes.
-7. Isolate delegations by namespace, Principal, and AgentIdentity, and require exact CredentialProvider authorization.
-8. Obtain OIDC endpoints from trusted managed configuration and OAuth endpoints from the user-defined `CredentialProvider.spec.oauth2.discovery` configuration. Enforce HTTPS, address validation, egress restrictions, and response size limits.
+7. Isolate delegations by namespace, exact user issuer and subject recovered from `userinfo`, and AgentIdentity; require exact CredentialProvider authorization. Neither per-token `sub` nor `jti` is the standing delegation key.
+8. Obtain OIDC endpoints from trusted configuration. Agent ID Token discovery and JWKS, browser OIDC, and GitHub requests enforce HTTPS, destination validation, egress restrictions, and response size limits. A private Keycloak deployment requires its exact issuer and explicit `privateCIDRs` in the operator-managed `--browser-oidc-config-file`; its discovery and JWKS endpoints use the issuer's HTTPS host and port. The initial GitHub integration requires the fixed GitHub OAuth and API endpoints.
 9. Use atomic state transitions and concurrency control for token storage updates.
 10. Generate audit records without sensitive values for all issuance, exchange, authorization, refresh, and invalidation operations.
 
@@ -607,11 +555,13 @@ Suggested modules:
 - authorization: AgentRole and AgentRoleBinding evaluation.
 - credential: Provider registry, user-defined OAuth endpoint configuration, OAuth sessions, callbacks, and delegations.
 - storage: Session and Delegation interfaces plus the default Kubernetes Secret adapter.
-- SDK: Connect client, Token Source, Principal Token cache, and typed results.
+- Go SDK: HTTPS JSON client, file Token Source, session-scoped Principal Token cache, and typed results.
+
+The shared SDK client receives the current application session through context. Its bounded Principal cache and singleflight exchanges are isolated by session, ID Token digest, and Agent Token digest. On logout, `ClearUserSession` removes only that session's entries and detaches its in-flight exchanges; old results cannot refill the cleared cache or overwrite a newer entry, and other sessions are unaffected. The application must stop using the logged-out session: an already-started call may complete, and clearing local state does not revoke issued JWTs. Authorization waits use only the original Principal and stop when it is unavailable; they never exchange a replacement.
 
 Reconcilers use informer-backed clients to read CRDs and Secrets, resolve dependencies, update status, and refresh caches. Admission webhooks do not perform network calls. OIDC Discovery, JWKS, and Provider initialization use timeouts, backoff, jitter, and idempotent operations.
 
-The repository already contains an `IdentityProvider` abstraction, Sandbox token issuance and propagation entry points, token types, and lifecycle integration points. It does not yet implement a complete user-delegated OAuth API. The existing `TokenKindIDToken` maps to the Sandbox Agent Token. `TokenKindAccessToken` still represents a Sandbox Gateway Access Token and must not map to a GitHub token.
+The identity path extends the repository's `IdentityProvider` abstraction and Sandbox token issuance, propagation, and lifecycle integration points. The existing `TokenKindIDToken` maps to the Sandbox Agent Token. `TokenKindAccessToken` still represents a Sandbox Gateway Access Token and must not map to a GitHub token.
 
 ## 11. Release scope and implementation order
 
@@ -637,12 +587,13 @@ Tests cover at least:
 - `IssueAgentToken → ExchangePrincipalToken → GetResourceOAuth2Token`.
 - Initial authorization, Pending Session reuse, background retries, user denial, expiration, and callback replay.
 - Token isolation under concurrent access by multiple users, AgentIdentities, and namespaces; one AgentIdentity must not reuse another AgentIdentity's delegation.
+- SDK logout isolation: clearing one session does not discard another user's in-flight Principal; later calls cannot join an old exchange, old results cannot refill the cleared cache, and authorization waits stop without another exchange.
 - Token refresh, `invalid_grant`, delegation invalidation, and CAS races.
 - Redaction of Secret ciphertext, logs, status, events, and RPC error details.
 - Claim, Clone, Resume, token refresh, and runtime reconstruction.
 - Unchanged behavior for existing Sandboxes that do not enable identity features.
 
-For acceptance, the user only completes Keycloak login and the initial GitHub authorization. The Agent must automatically receive `TokenReady` in the background and resume the original tool call. Deleting a Binding, Provider, AgentIdentity, or Sandbox, or detecting an invalid GitHub authorization, must cause new requests to fail closed.
+For acceptance, the user only completes Keycloak login and the initial GitHub authorization. The Agent must automatically receive `TokenReady` in the background and resume the original tool call. Deleting a Binding, Provider, AgentIdentity, or Sandbox must stop new access once the serving replica observes the change. On detection of invalid GitHub authorization, the service must not return the invalid token. Validate runtime file permissions and checkpoint or restore behavior with the target envd and snapshot implementation before enabling identity-enabled checkpoint workloads.
 
 ## 13. Related design
 

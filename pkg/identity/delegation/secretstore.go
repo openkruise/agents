@@ -31,9 +31,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/pkg/identity/aead"
+	"github.com/openkruise/agents/pkg/identity/authzcode"
 )
 
 // Secret types, so the two kinds of record are distinguishable at a glance and
@@ -71,12 +73,9 @@ const (
 	// through safeLabelValue: nothing this store is ever handed can be too
 	// long for a label value in the first place.
 	LabelSessionNamespace = "identity.agents.kruise.io/session-namespace"
-	// LabelStateDigest is the session's own StateDigest, through
-	// safeLabelValue for the same reason every other label here is: a caller
-	// is not required to hand this store an authzcode.StateDigest specifically,
-	// only a string, and nothing stops a future caller from passing something
-	// longer.
-	LabelStateDigest = "identity.agents.kruise.io/state-digest"
+	// LabelStateDigest indexes the session by a label-safe hash of its digest.
+	LabelStateDigest  = "identity.agents.kruise.io/state-digest"
+	launchDigestLabel = "identity.agents.kruise.io/launch-digest"
 )
 
 // payloadKey is the single Secret data key holding the sealed record.
@@ -91,6 +90,7 @@ const payloadKey = "payload"
 // record recognisable.
 const (
 	sessionNamePrefix    = "oauth-session-"
+	pendingNamePrefix    = "oauth-pending-"
 	delegationNamePrefix = "user-delegation-"
 )
 
@@ -175,10 +175,24 @@ var (
 // sensitive, only the material inside the payload is.
 const expiresAtAnnotation = "identity.agents.kruise.io/expires-at"
 
+const (
+	providerNamespaceAnnotation = "identity.agents.kruise.io/provider-namespace"
+	providerNameAnnotation      = "identity.agents.kruise.io/provider-name"
+	providerUIDAnnotation       = "identity.agents.kruise.io/provider-uid"
+)
+
+func providerAnnotations(namespace, name, uid string) map[string]string {
+	return map[string]string{
+		providerNamespaceAnnotation: namespace,
+		providerNameAnnotation:      name,
+		providerUIDAnnotation:       uid,
+	}
+}
+
 // sessionPayload is the sealed part of a session. Outside it, a session
 // Secret carries only its name, the labels above (record kind, agent
 // identity, credential provider, and the namespace and state digest
-// ResolveStateDigest looks it up by), and the ExpiresAt annotation.
+// ResolveStateDigest looks it up by), and the expiry and Provider ownership annotations.
 type sessionPayload struct {
 	Verifier           string    `json:"verifier"`
 	AgentIdentity      string    `json:"agentIdentity"`
@@ -192,6 +206,17 @@ type sessionPayload struct {
 	CreatedAt          time.Time `json:"createdAt"`
 	ExpiresAt          time.Time `json:"expiresAt"`
 	Status             string    `json:"status"`
+	StateDigest        string    `json:"stateDigest,omitempty"`
+	AgentIdentityUID   string    `json:"agentIdentityUid,omitempty"`
+	ProviderUID        string    `json:"providerUid,omitempty"`
+	ProviderConfig     string    `json:"providerConfig,omitempty"`
+	PrincipalID        string    `json:"principalId,omitempty"`
+	AuthorizationURL   string    `json:"authorizationUrl,omitempty"`
+	LaunchURL          string    `json:"launchUrl,omitempty"`
+	LaunchDigest       string    `json:"launchDigest,omitempty"`
+	BrowserDigest      string    `json:"browserDigest,omitempty"`
+	LoginNonce         string    `json:"loginNonce,omitempty"`
+	ParentLaunch       string    `json:"parentLaunch,omitempty"`
 }
 
 // delegationPayload is the sealed part of a delegation.
@@ -199,6 +224,10 @@ type delegationPayload struct {
 	AccessToken          string    `json:"accessToken"`
 	RefreshToken         string    `json:"refreshToken"`
 	ExternalAccountID    string    `json:"externalAccountId"`
+	AgentIdentityUID     string    `json:"agentIdentityUid,omitempty"`
+	ProviderUID          string    `json:"providerUid,omitempty"`
+	ProviderConfig       string    `json:"providerConfig,omitempty"`
+	TokenType            string    `json:"tokenType,omitempty"`
 	Scopes               []string  `json:"scopes"`
 	AccessTokenExpiresAt time.Time `json:"accessTokenExpiresAt"`
 	State                string    `json:"state"`
@@ -213,6 +242,9 @@ type delegationPayload struct {
 // are: concatenation would let two different addresses collide, and a
 // collision here means one session overwriting another.
 func SessionSecretName(key SessionKey) string {
+	if key.Slot != "" {
+		return pendingNamePrefix + key.Slot
+	}
 	return sessionNamePrefix + digestOf(key.Namespace, key.StateDigest)
 }
 
@@ -223,30 +255,12 @@ func SessionSecretName(key SessionKey) string {
 // AgentIdentity: two agents acting for the same user would share one
 // authorization.
 //
-// The issuer is normalized first, so the same provider written with and without
-// a trailing slash resolves to one delegation rather than two. Nothing else is
-// folded: case, percent-encoding and default ports are left as the provider
-// sent them, because treating two spellings as equal is how a check like this
-// gets bypassed, and the asymmetry decides it. Folding too much merges two
-// users; folding too little only makes one user authorize again.
-//
-// Raw user identifiers never appear in the name. The digest is what is stored,
-// which is what section 8.1 means by this being a logical key.
+// Use the exact issuer. Change the digest domain so old delegations whose
+// address folded distinct issuer strings cannot be reused by either issuer.
 func DelegationSecretName(key DelegationKey) string {
 	return delegationNamePrefix + digestOf(
-		key.Namespace, normalizeIssuer(key.UserIssuer), key.UserSubject,
+		"exact-issuer-v2", key.Namespace, key.UserIssuer, key.UserSubject,
 		key.AgentIdentity, key.CredentialProvider)
-}
-
-// normalizeIssuer removes a trailing slash from an issuer identifier and
-// changes nothing else.
-//
-// The reason is stability rather than tidiness: a delegation is stored against
-// the derived value, so if the same provider is seen once as
-// https://idp.example/realms/agents and once with a trailing slash, the user
-// loses access to a delegation they already granted.
-func normalizeIssuer(issuer string) string {
-	return strings.TrimSuffix(issuer, "/")
 }
 
 // digestOf hashes length-prefixed parts into an unpadded base64url string.
@@ -318,6 +332,9 @@ func safeLabelValue(name string) string {
 // session Secret copied to another namespace, or relabelled for another state,
 // fails to open rather than decrypting into a session that looks legitimate.
 func sessionContext(key SessionKey) []string {
+	if key.Slot != "" {
+		return []string{"pending-session-v2", key.Namespace, SessionSecretName(key)}
+	}
 	return []string{"session", key.Namespace, key.StateDigest}
 }
 
@@ -337,11 +354,8 @@ func delegationContext(secretName string) []string {
 	return []string{"delegation", secretName}
 }
 
-func (s *SecretSessionStore) Create(ctx context.Context, session *Session) error {
-	if err := validateSessionKey(session.Key); err != nil {
-		return err
-	}
-	payload := sessionPayload{
+func sessionToPayload(session *Session) sessionPayload {
+	return sessionPayload{
 		Verifier:           session.Verifier,
 		AgentIdentity:      session.AgentIdentity,
 		SandboxName:        session.SandboxName,
@@ -355,36 +369,69 @@ func (s *SecretSessionStore) Create(ctx context.Context, session *Session) error
 		ExpiresAt:          session.ExpiresAt,
 		// A session is always created Pending whatever the caller set, because
 		// creating one already Exchanging would skip the single-use check.
-		Status: string(StatusPending),
+		Status:           string(StatusPending),
+		StateDigest:      session.Key.StateDigest,
+		AgentIdentityUID: session.AgentIdentityUID,
+		ProviderUID:      session.ProviderUID,
+		ProviderConfig:   session.ProviderConfig,
+		PrincipalID:      session.PrincipalID,
+		AuthorizationURL: session.AuthorizationURL,
+		LaunchURL:        session.LaunchURL,
+		LaunchDigest:     session.LaunchDigest,
+		BrowserDigest:    session.BrowserDigest,
+		LoginNonce:       session.LoginNonce,
+		ParentLaunch:     session.ParentLaunch,
 	}
-	sealed, err := s.seal(payload, sessionContext(session.Key)...)
+}
+
+func (s *SecretSessionStore) Create(ctx context.Context, session *Session) error {
+	if err := validateSessionKey(session.Key); err != nil {
+		return err
+	}
+	if session.Key.Slot != "" {
+		return fmt.Errorf("delegation: use AcquirePending for a stable slot")
+	}
+	return s.writeSession(ctx, session, "", "")
+}
+
+func (s *SecretSessionStore) writeSession(ctx context.Context, session *Session, version string, uid types.UID) error {
+	sealed, err := s.seal(sessionToPayload(session), sessionContext(session.Key)...)
 	if err != nil {
 		return err
 	}
 
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      SessionSecretName(session.Key),
-			Namespace: s.namespace,
+			Name:            SessionSecretName(session.Key),
+			Namespace:       s.namespace,
+			ResourceVersion: version,
+			UID:             uid,
 			Labels: map[string]string{
 				LabelRecordKind:         sessionRecordKind,
 				LabelAgentIdentity:      safeLabelValue(session.AgentIdentity),
 				LabelCredentialProvider: safeLabelValue(session.CredentialProvider),
 				LabelSessionNamespace:   session.Key.Namespace,
-				LabelStateDigest:        safeLabelValue(session.Key.StateDigest),
+				LabelStateDigest:        opaqueDigestLabel(session.Key.StateDigest),
 			},
-			Annotations: map[string]string{
-				expiresAtAnnotation: session.ExpiresAt.UTC().Format(time.RFC3339),
-			},
+			Annotations: providerAnnotations(session.Key.Namespace, session.CredentialProvider, session.ProviderUID),
 		},
 		Type: SessionSecretType,
 		Data: map[string][]byte{payloadKey: sealed},
 	}
-	if err := s.client.Create(ctx, secret); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("%w: a session already exists for this state", ErrConflict)
+	secret.Annotations[expiresAtAnnotation] = session.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	if session.Key.Slot != "" {
+		secret.Labels[launchDigestLabel] = opaqueDigestLabel(session.LaunchDigest)
+	}
+	if version == "" {
+		err = s.client.Create(ctx, secret)
+	} else {
+		err = s.client.Update(ctx, secret)
+	}
+	if err != nil {
+		if apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err) || apierrors.IsNotFound(err) && version != "" {
+			return ErrConflict
 		}
-		return fmt.Errorf("delegation: create session: %w", err)
+		return fmt.Errorf("delegation: persist session: %w", err)
 	}
 	session.Status = StatusPending
 	session.Version = secret.ResourceVersion
@@ -409,7 +456,7 @@ func (s *SecretSessionStore) ResolveStateDigest(ctx context.Context, digest stri
 	var candidates corev1.SecretList
 	if err := s.client.List(ctx, &candidates, client.InNamespace(s.namespace), client.MatchingLabels{
 		LabelRecordKind:  sessionRecordKind,
-		LabelStateDigest: safeLabelValue(digest),
+		LabelStateDigest: opaqueDigestLabel(digest),
 	}); err != nil {
 		return SessionKey{}, fmt.Errorf("delegation: list sessions by state digest: %w", err)
 	}
@@ -419,15 +466,20 @@ func (s *SecretSessionStore) ResolveStateDigest(ctx context.Context, digest stri
 		return SessionKey{}, ErrNotFound
 	case 1:
 		namespace := candidates.Items[0].Labels[LabelSessionNamespace]
-		return SessionKey{Namespace: namespace, StateDigest: digest}, nil
+		name := candidates.Items[0].Name
+		key := SessionKey{Namespace: namespace, StateDigest: digest}
+		if slot, ok := strings.CutPrefix(name, pendingNamePrefix); ok {
+			if slot == "" {
+				return SessionKey{}, ErrNotFound
+			}
+			key.Slot = slot
+		}
+		if name != SessionSecretName(key) {
+			return SessionKey{}, ErrNotFound
+		}
+		return key, nil
 	default:
-		// Two sessions sharing a digest within this one store namespace means
-		// either two different digests collided under safeLabelValue's own
-		// truncation, or - far less likely, given NewState's 256 bits of
-		// entropy - the states themselves collided. Neither is something
-		// picking one of them resolves correctly, so this is reported rather
-		// than guessed at.
-		return SessionKey{}, fmt.Errorf("delegation: %d sessions share state digest %q", len(candidates.Items), digest)
+		return SessionKey{}, fmt.Errorf("delegation: expected one session for state digest, got %d", len(candidates.Items))
 	}
 }
 
@@ -443,6 +495,13 @@ func (s *SecretSessionStore) Get(ctx context.Context, key SessionKey) (*Session,
 }
 
 func (s *SecretSessionStore) BeginExchange(ctx context.Context, key SessionKey, now time.Time) (*Session, error) {
+	if key.Slot != "" {
+		return nil, ErrNotPending
+	}
+	return s.beginExchange(ctx, key, now, "", "")
+}
+
+func (s *SecretSessionStore) beginExchange(ctx context.Context, key SessionKey, now time.Time, version, browserProof string) (*Session, error) {
 	if err := validateSessionKey(key); err != nil {
 		return nil, err
 	}
@@ -459,6 +518,9 @@ func (s *SecretSessionStore) BeginExchange(ctx context.Context, key SessionKey, 
 	if SessionStatus(payload.Status) != StatusPending {
 		return nil, ErrNotPending
 	}
+	if key.Slot != "" && (secret.ResourceVersion != version || !authzcode.StateDigest(payload.BrowserDigest).Matches(authzcode.State(browserProof))) {
+		return nil, ErrNotPending
+	}
 
 	payload.Status = string(StatusExchanging)
 	sealed, err := s.seal(payload, sessionContext(key)...)
@@ -472,7 +534,7 @@ func (s *SecretSessionStore) BeginExchange(ctx context.Context, key SessionKey, 
 	// one and rejects the other with a conflict. This is the single-use
 	// guarantee, and it is the API server enforcing it rather than this code.
 	if err := s.client.Update(ctx, secret); err != nil {
-		if apierrors.IsConflict(err) {
+		if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
 			// Another callback claimed it between the read and the write. From
 			// the caller's side that is indistinguishable from finding it
 			// already claimed, and must stay that way.
@@ -529,7 +591,7 @@ func (s *SecretSessionStore) Finish(ctx context.Context, session *Session, statu
 	// The delete is conditioned on the version the caller holds, so it is the
 	// same compare-and-swap the terminal write used to be: a caller whose copy
 	// has moved on gets ErrConflict and removes nothing.
-	if err := s.client.Delete(ctx, secret, client.Preconditions{ResourceVersion: &session.Version}); err != nil {
+	if err := s.client.Delete(ctx, secret, client.Preconditions{UID: &secret.UID, ResourceVersion: &session.Version}); err != nil {
 		if apierrors.IsConflict(err) {
 			return ErrConflict
 		}
@@ -553,7 +615,19 @@ func (s *SecretSessionStore) Delete(ctx context.Context, key SessionKey) error {
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: SessionSecretName(key), Namespace: s.namespace},
 	}
-	if err := client.IgnoreNotFound(s.client.Delete(ctx, secret)); err != nil {
+	var opts []client.DeleteOption
+	if key.Slot != "" {
+		var err error
+		secret, _, err = s.readSession(ctx, key)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		opts = append(opts, client.Preconditions{UID: &secret.UID, ResourceVersion: &secret.ResourceVersion})
+	}
+	if err := client.IgnoreNotFound(s.client.Delete(ctx, secret, opts...)); err != nil {
 		return fmt.Errorf("delegation: delete session: %w", err)
 	}
 	return nil
@@ -597,7 +671,10 @@ func (s *SecretSessionStore) SweepExpiredSessions(ctx context.Context, now time.
 		if now.Before(expiresAt) {
 			continue
 		}
-		if err := client.IgnoreNotFound(s.client.Delete(ctx, secret)); err != nil {
+		if err := s.client.Delete(ctx, secret, client.Preconditions{UID: &secret.UID, ResourceVersion: &secret.ResourceVersion}); err != nil {
+			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+				continue
+			}
 			return deleted, fmt.Errorf("delegation: delete expired session %s: %w", secret.Name, err)
 		}
 		deleted++
@@ -619,10 +696,16 @@ func (s *SecretSessionStore) readSession(ctx context.Context, key SessionKey) (*
 	if err := s.open(secret.Data[payloadKey], &payload, sessionContext(key)...); err != nil {
 		return nil, sessionPayload{}, err
 	}
+	if key.Slot != "" && key.StateDigest != "" && payload.StateDigest != key.StateDigest {
+		return nil, sessionPayload{}, ErrNotFound
+	}
 	return secret, payload, nil
 }
 
 func sessionFrom(key SessionKey, version string, payload sessionPayload) *Session {
+	if key.Slot != "" {
+		key.StateDigest = payload.StateDigest
+	}
 	return &Session{
 		Key:                key,
 		Verifier:           payload.Verifier,
@@ -634,6 +717,16 @@ func sessionFrom(key SessionKey, version string, payload sessionPayload) *Sessio
 		CredentialProvider: payload.CredentialProvider,
 		Scopes:             payload.Scopes,
 		RedirectURI:        payload.RedirectURI,
+		AgentIdentityUID:   payload.AgentIdentityUID,
+		ProviderUID:        payload.ProviderUID,
+		ProviderConfig:     payload.ProviderConfig,
+		PrincipalID:        payload.PrincipalID,
+		AuthorizationURL:   payload.AuthorizationURL,
+		LaunchURL:          payload.LaunchURL,
+		LaunchDigest:       payload.LaunchDigest,
+		BrowserDigest:      payload.BrowserDigest,
+		LoginNonce:         payload.LoginNonce,
+		ParentLaunch:       payload.ParentLaunch,
 		CreatedAt:          payload.CreatedAt,
 		ExpiresAt:          payload.ExpiresAt,
 		Status:             SessionStatus(payload.Status),
@@ -663,6 +756,10 @@ func (s *SecretDelegationStore) Get(ctx context.Context, key DelegationKey) (*De
 		AccessToken:          payload.AccessToken,
 		RefreshToken:         payload.RefreshToken,
 		ExternalAccountID:    payload.ExternalAccountID,
+		AgentIdentityUID:     payload.AgentIdentityUID,
+		ProviderUID:          payload.ProviderUID,
+		ProviderConfig:       payload.ProviderConfig,
+		TokenType:            payload.TokenType,
 		Scopes:               payload.Scopes,
 		AccessTokenExpiresAt: payload.AccessTokenExpiresAt,
 		State:                DelegationState(payload.State),
@@ -679,6 +776,10 @@ func (s *SecretDelegationStore) Put(ctx context.Context, record *Delegation) err
 		AccessToken:          record.AccessToken,
 		RefreshToken:         record.RefreshToken,
 		ExternalAccountID:    record.ExternalAccountID,
+		AgentIdentityUID:     record.AgentIdentityUID,
+		ProviderUID:          record.ProviderUID,
+		ProviderConfig:       record.ProviderConfig,
+		TokenType:            record.TokenType,
 		Scopes:               record.Scopes,
 		AccessTokenExpiresAt: record.AccessTokenExpiresAt,
 		State:                string(record.State),
@@ -691,8 +792,9 @@ func (s *SecretDelegationStore) Put(ctx context.Context, record *Delegation) err
 
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      DelegationSecretName(record.Key),
-			Namespace: s.namespace,
+			Name:        DelegationSecretName(record.Key),
+			Namespace:   s.namespace,
+			Annotations: providerAnnotations(record.Key.Namespace, record.Key.CredentialProvider, record.ProviderUID),
 			Labels: map[string]string{
 				LabelRecordKind:         delegationRecordKind,
 				LabelAgentIdentity:      safeLabelValue(record.Key.AgentIdentity),
@@ -800,6 +902,56 @@ func (s *SecretDelegationStore) Delete(ctx context.Context, key DelegationKey) e
 		return fmt.Errorf("delegation: delete delegation: %w", err)
 	}
 	return nil
+}
+
+// SweepOrphanedProviders 仅在调用方确认原 Provider UID 不存在后清理记录。
+// 归属注解不含用户或 Token 数据；缺少归属信息的旧记录不会按哈希猜测后删除。
+func (s *SecretSessionStore) SweepOrphanedProviders(ctx context.Context, orphaned func(context.Context, string, string, string) (bool, error)) (int, error) {
+	return s.sweepOrphanedProviders(ctx, sessionRecordKind, SessionSecretType, orphaned)
+}
+
+// SweepOrphanedProviders 使用相同的 UID 和版本前置条件清理委托。
+func (s *SecretDelegationStore) SweepOrphanedProviders(ctx context.Context, orphaned func(context.Context, string, string, string) (bool, error)) (int, error) {
+	return s.sweepOrphanedProviders(ctx, delegationRecordKind, DelegationSecretType, orphaned)
+}
+
+func (s *secretStore) sweepOrphanedProviders(ctx context.Context, kind string, secretType corev1.SecretType, orphaned func(context.Context, string, string, string) (bool, error)) (int, error) {
+	if orphaned == nil {
+		return 0, errors.New("delegation: an ownership confirmation is required")
+	}
+	var records corev1.SecretList
+	if err := s.client.List(ctx, &records, client.InNamespace(s.namespace), client.MatchingLabels{LabelRecordKind: kind}); err != nil {
+		return 0, fmt.Errorf("delegation: list provider records: %w", err)
+	}
+	deleted := 0
+	var errs []error
+	for i := range records.Items {
+		if err := ctx.Err(); err != nil {
+			return deleted, errors.Join(append(errs, err)...)
+		}
+		secret := &records.Items[i]
+		namespace, name, uid := secret.Annotations[providerNamespaceAnnotation], secret.Annotations[providerNameAnnotation], secret.Annotations[providerUIDAnnotation]
+		if secret.Type != secretType || namespace == "" || name == "" || uid == "" || secret.UID == "" || secret.ResourceVersion == "" {
+			continue
+		}
+		gone, err := orphaned(ctx, namespace, name, uid)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("delegation: confirm record owner: %w", err))
+			continue
+		}
+		if !gone {
+			continue
+		}
+		if err := s.client.Delete(ctx, secret, client.Preconditions{UID: &secret.UID, ResourceVersion: &secret.ResourceVersion}); err != nil {
+			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("delegation: delete orphan record: %w", err))
+			continue
+		}
+		deleted++
+	}
+	return deleted, errors.Join(errs...)
 }
 
 func (s *secretStore) seal(payload any, context ...string) ([]byte, error) {

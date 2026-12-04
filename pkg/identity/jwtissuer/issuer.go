@@ -420,62 +420,13 @@ var agentTokenSignatureAlgorithms = []jose.SignatureAlgorithm{
 // issuer and the only intended verifier of an agent token, per
 // AgentTokenAudience, so no network fetch is involved.
 func (i *Issuer) VerifyAgentToken(rawJWT string) (*AgentTokenClaims, error) {
-	if rawJWT == "" {
-		return nil, fmt.Errorf("agent token must not be empty")
-	}
-	if len(rawJWT) > maxAgentTokenSize {
-		return nil, fmt.Errorf("agent token exceeds maximum size of %d bytes", maxAgentTokenSize)
-	}
-
-	keySet, err := i.PublicKeySet()
-	if err != nil {
-		return nil, fmt.Errorf("build key set: %w", err)
-	}
-
-	token, err := jwt.ParseSigned(rawJWT, agentTokenSignatureAlgorithms)
-	if err != nil {
-		return nil, fmt.Errorf("parse agent token: %w", err)
-	}
-	header := token.Headers[0]
-	if header.KeyID == "" {
-		return nil, fmt.Errorf("agent token header must contain a kid")
-	}
-	key, ok := publicKeyByID(keySet, header.KeyID)
-	if !ok {
-		return nil, fmt.Errorf("agent token references unknown kid %q", header.KeyID)
-	}
-	if key.Algorithm != "" && key.Algorithm != header.Algorithm {
-		return nil, fmt.Errorf("agent token algorithm %q does not match key algorithm %q",
-			header.Algorithm, key.Algorithm)
-	}
-
 	claims := &AgentTokenClaims{}
-	if err := token.Claims(key.Key, claims); err != nil {
-		return nil, fmt.Errorf("verify agent token signature and decode claims: %w", err)
+	if err := i.verifyOwnToken(rawJWT, AgentTokenType, claims); err != nil {
+		return nil, err
 	}
-
-	if claims.Expiry == nil {
-		return nil, fmt.Errorf("agent token is missing exp claim")
+	if err := i.validateOwnClaims(claims.Claims, AgentTokenType, AgentTokenAudience); err != nil {
+		return nil, err
 	}
-	if claims.IssuedAt == nil {
-		return nil, fmt.Errorf("agent token is missing iat claim")
-	}
-	if claims.NotBefore == nil {
-		return nil, fmt.Errorf("agent token is missing nbf claim")
-	}
-	if claims.Issuer != i.issuerURL {
-		return nil, fmt.Errorf("agent token issuer %q does not match expected issuer %q",
-			claims.Issuer, i.issuerURL)
-	}
-	if !audienceContains(claims.Audience, AgentTokenAudience) {
-		return nil, fmt.Errorf("agent token audience %v does not contain %q",
-			claims.Audience, AgentTokenAudience)
-	}
-	if err := claims.Claims.ValidateWithLeeway(
-		jwt.Expected{Issuer: i.issuerURL, Time: i.now()}, agentTokenClockSkew); err != nil {
-		return nil, fmt.Errorf("validate agent token claims: %w", err)
-	}
-
 	if claims.TokenType != AgentTokenType {
 		return nil, fmt.Errorf("agent token token_type is %q, want %q", claims.TokenType, AgentTokenType)
 	}
@@ -488,8 +439,63 @@ func (i *Issuer) VerifyAgentToken(rawJWT string) (*AgentTokenClaims, error) {
 	if claims.SandboxUID == "" {
 		return nil, fmt.Errorf("agent token is missing sandbox_uid")
 	}
-
 	return claims, nil
+}
+
+func (i *Issuer) verifyOwnToken(rawJWT, kind string, claims any) error {
+	if rawJWT == "" {
+		return fmt.Errorf("%s token must not be empty", kind)
+	}
+	if len(rawJWT) > maxAgentTokenSize {
+		return fmt.Errorf("%s token exceeds maximum size of %d bytes", kind, maxAgentTokenSize)
+	}
+
+	keySet, err := i.PublicKeySet()
+	if err != nil {
+		return fmt.Errorf("build key set: %w", err)
+	}
+	token, err := jwt.ParseSigned(rawJWT, agentTokenSignatureAlgorithms)
+	if err != nil {
+		return fmt.Errorf("parse %s token: %w", kind, err)
+	}
+	header := token.Headers[0]
+	if header.KeyID == "" {
+		return fmt.Errorf("%s token header must contain a kid", kind)
+	}
+	key, ok := publicKeyByID(keySet, header.KeyID)
+	if !ok {
+		return fmt.Errorf("%s token references unknown kid", kind)
+	}
+	if key.Algorithm != header.Algorithm {
+		return fmt.Errorf("%s token algorithm does not match key algorithm", kind)
+	}
+	if err := token.Claims(key.Key, claims); err != nil {
+		return fmt.Errorf("verify %s token signature and decode claims: %w", kind, err)
+	}
+	return nil
+}
+
+func (i *Issuer) validateOwnClaims(claims jwt.Claims, kind, audience string) error {
+	if claims.Expiry == nil {
+		return fmt.Errorf("%s token is missing exp claim", kind)
+	}
+	if claims.IssuedAt == nil {
+		return fmt.Errorf("%s token is missing iat claim", kind)
+	}
+	if claims.NotBefore == nil {
+		return fmt.Errorf("%s token is missing nbf claim", kind)
+	}
+	if claims.Issuer != i.issuerURL {
+		return fmt.Errorf("%s token issuer does not match expected issuer", kind)
+	}
+	if !audienceContains(claims.Audience, audience) {
+		return fmt.Errorf("%s token audience does not contain %q", kind, audience)
+	}
+	if err := claims.ValidateWithLeeway(
+		jwt.Expected{Issuer: i.issuerURL, Time: i.now()}, agentTokenClockSkew); err != nil {
+		return fmt.Errorf("validate %s token claims: %w", kind, err)
+	}
+	return nil
 }
 
 // publicKeyByID finds a key in a key set by its kid.
@@ -665,6 +671,55 @@ func (i *Issuer) IssuePrincipalToken(binding PrincipalBinding,
 		return "", time.Time{}, fmt.Errorf("sign principal token: %w", err)
 	}
 	return rawJWT, expiry, nil
+}
+
+// VerifiedPrincipal carries only the identity needed to authorize a credential request.
+type VerifiedPrincipal struct {
+	ID          string
+	ExpiresAt   time.Time
+	UserIssuer  string
+	UserSubject string
+	Agent       AgentBinding
+}
+
+// VerifyPrincipalToken verifies the envelope before opening its userinfo claim.
+// It does not reauthenticate the ID token: that happened before issuance.
+func (i *Issuer) VerifyPrincipalToken(rawJWT string) (*VerifiedPrincipal, error) {
+	var claims principalTokenClaims
+	if err := i.verifyOwnToken(rawJWT, PrincipalTokenType, &claims); err != nil {
+		return nil, err
+	}
+	if err := i.validateOwnClaims(claims.Claims, PrincipalTokenType, PrincipalTokenAudience); err != nil {
+		return nil, err
+	}
+	if claims.TokenType != PrincipalTokenType || len(claims.Audience) != 1 ||
+		!isTokenIdentifier(claims.ID) || !isTokenIdentifier(claims.Subject) ||
+		!claims.Expiry.Time().After(claims.IssuedAt.Time()) || claims.Expiry.Time().Before(claims.NotBefore.Time()) {
+		return nil, fmt.Errorf("invalid principal token claims")
+	}
+	actor := claims.Actor
+	if actor.Namespace == "" || actor.AgentIdentityName == "" || actor.SandboxUID == "" ||
+		actor.Subject != fmt.Sprintf("agent:%s:%s", actor.Namespace, actor.AgentIdentityName) {
+		return nil, fmt.Errorf("invalid principal token workload binding")
+	}
+	issuer, subject, idToken, err := OpenUserInfo(i.userInfoKeys, claims.UserInfo, claims.ID)
+	if err != nil {
+		return nil, err
+	}
+	if issuer == "" || subject == "" || checkIDTokenMatchesBinding(PrincipalBinding{
+		IDToken: idToken, Issuer: issuer, Subject: subject,
+	}) != nil {
+		return nil, fmt.Errorf("invalid principal token user binding")
+	}
+	return &VerifiedPrincipal{
+		ID: claims.ID, ExpiresAt: claims.Expiry.Time(), UserIssuer: issuer, UserSubject: subject,
+		Agent: AgentBinding{Namespace: actor.Namespace, AgentIdentityName: actor.AgentIdentityName, SandboxUID: actor.SandboxUID},
+	}, nil
+}
+
+func isTokenIdentifier(id string) bool {
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(id)
+	return err == nil && len(decoded) == 16
 }
 
 // principalTokenClaims carries the user the token speaks for and the agent

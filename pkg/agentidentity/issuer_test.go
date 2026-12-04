@@ -42,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
+	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/identity/aead"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 )
@@ -247,7 +248,9 @@ func TestAddIssuer(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var mgr ctrl.Manager
 			if tt.withoutBindingCRD {
-				mgr = newTestManagerWithMapper(t, apiMeta.NewDefaultRESTMapper(nil))
+				mapper := apiMeta.NewDefaultRESTMapper(nil)
+				mapper.Add(agentsv1alpha1.GroupVersion.WithKind("Sandbox"), apiMeta.RESTScopeNamespace)
+				mgr = newTestManagerWithMapper(t, mapper)
 			} else {
 				mgr = newTestManager(t)
 			}
@@ -599,22 +602,38 @@ func TestAddIssuerFailsOnAnOccupiedPort(t *testing.T) {
 	defer func() { _ = occupied.Close() }()
 
 	certFile, keyFile := writeServingPair(t)
-	issuer, err := AddIssuer(newTestManager(t), IssuerConfig{
+	cfg := IssuerConfig{
 		IssuerURL:      "https://issuer.test",
 		SigningKeyFile: writeSigningKey(t),
 		TLSCertFile:    certFile,
 		TLSKeyFile:     keyFile,
 		BindAddress:    occupied.Addr().String(),
+	}
+	checkOccupied := func(t *testing.T, cfg IssuerConfig) {
+		t.Helper()
+		issuer, err := AddIssuer(newTestManager(t), cfg)
+		if err == nil || !strings.Contains(err.Error(), "listen for issuer endpoints") {
+			t.Fatalf("expected a listen failure on the occupied port, got %v", err)
+		}
+		if issuer != nil {
+			t.Fatal("a failed AddIssuer must not return an issuer")
+		}
+	}
+	t.Run("public only", func(t *testing.T) { checkOccupied(t, cfg) })
+	t.Run("with control plane", func(t *testing.T) {
+		unoccupied, err := net.Listen("tcp", "127.0.0.1:0")
+		require(t, err)
+		cfg.ControlPlaneBindAddress = unoccupied.Addr().String()
+		require(t, unoccupied.Close())
+		cfg.ControlPlaneTLSCertFile, cfg.ControlPlaneTLSKeyFile = certFile, keyFile
+		cfg.ControlPlaneClientCAFile = certFile
+		checkOccupied(t, cfg)
+		rebound, err := net.Listen("tcp", cfg.ControlPlaneBindAddress)
+		if err != nil {
+			t.Fatalf("startup failure did not free the control plane port: %v", err)
+		}
+		require(t, rebound.Close())
 	})
-	if err == nil {
-		t.Fatal("expected an occupied port to fail startup")
-	}
-	if !strings.Contains(err.Error(), "listen for issuer endpoints") {
-		t.Errorf("error: got %q, want it to mention the listen failure", err)
-	}
-	if issuer != nil {
-		t.Error("a failed AddIssuer must not return an issuer")
-	}
 }
 
 // TestIssuerRunnablesRunOnEveryReplica covers the leader-election behaviour of

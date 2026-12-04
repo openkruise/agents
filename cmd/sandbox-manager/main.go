@@ -39,6 +39,8 @@ import (
 
 	agentsclient "github.com/openkruise/agents/client"
 	"github.com/openkruise/agents/pkg/configreload"
+	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/identity/issuerclient"
 	"github.com/openkruise/agents/pkg/peersecurity"
 	"github.com/openkruise/agents/pkg/sandbox-manager/clients"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
@@ -244,6 +246,8 @@ func main() {
 	// tracing.Config.BindFlags; pulled into pflag by AddGoFlagSet below)
 	var tracingCfg tracing.Config
 	tracingCfg.BindFlags(flag.CommandLine)
+	var tokenIssuerCfg issuerclient.Config
+	tokenIssuerCfg.BindFlags(flag.CommandLine)
 
 	opts := zap.Options{
 		Development: false,
@@ -424,6 +428,14 @@ func main() {
 		klog.InfoS("runtime client TLS disabled, using the legacy plaintext runtime paths")
 	}
 
+	tokenIssuer, err := issuerclient.New(tokenIssuerCfg)
+	if err != nil {
+		klog.Fatalf("Failed to configure agent token issuer: %v", err)
+	}
+	if tokenIssuer != nil && runtimeTLSBundle == nil {
+		klog.Fatalf("Agent token delivery requires --runtime-client-cert-secret")
+	}
+
 	var keyCfg *keys.Config
 	if e2bEnableAuth {
 		// Keep key storage enabled even with an empty admin key: a nil keyCfg
@@ -448,6 +460,7 @@ func main() {
 	if err := startupHook(hookCtx, clientConfig); err != nil {
 		klog.Fatalf("startup hook failed: %v", err)
 	}
+	identity.RegisterAgentTokenIssuer(tokenIssuer)
 
 	sandboxController := e2b.NewController(e2b.ControllerOptions{
 		Domain:          domain,
