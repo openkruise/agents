@@ -243,7 +243,7 @@ func TestBuildCleanupRetainsPublishedArtifacts(t *testing.T) {
 				}})
 			}
 			for i := 0; i < 3; i++ {
-				_, err := r.reconcileBuildCleanup(t.Context(), version)
+				_, err := r.cleanupBuild(t.Context(), version)
 				if tt.replaceDuringDelete {
 					require.True(t, apierrors.IsConflict(err), "%v", err)
 					break
@@ -449,11 +449,11 @@ func TestControllerStorageFailures(t *testing.T) {
 			return r.publishBuildCondition(t.Context(), v, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "result")
 		}},
 		{name: "capture read", operation: "get", invoke: func(r *Reconciler, v *api.SandboxTemplate, _ *api.Sandbox) error {
-			_, err := r.reconcileCapture(t.Context(), v)
+			_, err := r.runCapture(t.Context(), v)
 			return err
 		}},
 		{name: "cleanup Sandbox read", operation: "get", invoke: func(r *Reconciler, v *api.SandboxTemplate, _ *api.Sandbox) error {
-			_, err := r.reconcileBuildCleanup(t.Context(), v)
+			_, err := r.cleanupBuild(t.Context(), v)
 			return err
 		}},
 		{name: "draft expiry deletion", operation: "delete", invoke: func(r *Reconciler, v *api.SandboxTemplate, _ *api.Sandbox) error {
@@ -461,7 +461,7 @@ func TestControllerStorageFailures(t *testing.T) {
 			return err
 		}},
 		{name: "checkpoint creation", operation: "create", invoke: func(r *Reconciler, v *api.SandboxTemplate, _ *api.Sandbox) error {
-			_, err := r.reconcileCapture(t.Context(), v)
+			_, err := r.runCapture(t.Context(), v)
 			return err
 		}},
 	} {
@@ -508,7 +508,7 @@ func TestCaptureWaitsForProgressAndBudget(t *testing.T) {
 				version.Status.Conditions = []metav1.Condition{{Type: buildReadyCondition, Status: metav1.ConditionFalse, Reason: buildReasonProvisioned, LastTransitionTime: metav1.Now()}}
 			}
 			require.NoError(t, r.Status().Update(t.Context(), version))
-			_, err := r.reconcileCapture(t.Context(), version)
+			_, err := r.runCapture(t.Context(), version)
 			current := &api.SandboxTemplate{}
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 			if progress {

@@ -114,11 +114,12 @@ func Add(m manager.Manager, options Options) error {
 // managedVersionEvents keeps only the SandboxTemplate changes the build
 // controller acts on out of the watch. Versions are identified by the
 // template-name label, and an Update enqueues only when the spec
-// (generation), status, deletion, or that label changed: metadata-only
-// edits — tags, other labels, the recorded execution identity, finalizers —
-// leave the queue alone. The controller never reads them, and the
-// self-written identity record continues within the reconcile that made
-// it; crash recovery rides the informer's initial List instead.
+// (generation), deletion, or that label changed. The controller is the
+// only status writer and every phase transition continues synchronously
+// within the reconcile that made it, so its own status writes never wake
+// it; metadata-only edits — tags, other labels, the recorded execution
+// identity, finalizers — leave the queue alone, and crash recovery rides
+// the informer's initial List instead.
 func managedVersionEvents() predicate.Funcs {
 	managed := func(obj client.Object) bool {
 		return template.IsBuildVersion(obj.(*api.SandboxTemplate))
@@ -133,7 +134,6 @@ func managedVersionEvents() predicate.Funcs {
 				return false
 			}
 			return old.Generation != current.Generation ||
-				!equality.Semantic.DeepEqual(old.Status, current.Status) ||
 				old.DeletionTimestamp == nil && current.DeletionTimestamp != nil ||
 				old.Labels[api.LabelTemplateName] != current.Labels[api.LabelTemplateName]
 		},
@@ -222,7 +222,7 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 	// before the Draft branch keeps a superseded Failed Draft from being
 	// flipped back to Pending and re-waiting its expiry.
 	if buildTerminal(v) {
-		return r.reconcileBuildCleanup(ctx, v)
+		return r.cleanupBuild(ctx, v)
 	}
 	if !template.IsSubmitted(v) {
 		// Materialize the Build Sandbox before the client uploads the build
@@ -247,7 +247,12 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 	if (v.Spec.BuildOptions != nil && len(v.Spec.BuildOptions.Steps) > 0) || (v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable) {
 		return r.reconcileBuild(ctx, v)
 	}
-	return ctrl.Result{}, r.setPhase(ctx, v, api.SandboxTemplatePhaseReady)
+	if err := r.setPhase(ctx, v, api.SandboxTemplatePhaseReady); err != nil {
+		return ctrl.Result{}, err
+	}
+	// The static Ready write releases the build sandbox materialized during
+	// the Draft phase; the terminal dispatch re-enters this cleanup.
+	return r.cleanupBuild(ctx, v)
 }
 
 func (r *Reconciler) setPhase(ctx context.Context, v *api.SandboxTemplate, phase api.SandboxTemplateBuildPhase) error {

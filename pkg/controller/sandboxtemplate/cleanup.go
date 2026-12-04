@@ -30,11 +30,13 @@ import (
 	template "github.com/openkruise/agents/pkg/sandboxtemplate"
 )
 
-// reconcileBuildCleanup releases the temporary resources a finished build
-// leaves behind: the build Sandbox and — for failed builds — the captured
+// cleanupBuild releases the temporary resources a finished build leaves
+// behind: the build Sandbox and — for failed builds — the captured
 // Checkpoints. The SandboxTemplate itself is retained as the build record;
-// deleting it relies on ownerReference garbage collection.
-func (r *Reconciler) reconcileBuildCleanup(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
+// deleting it relies on ownerReference garbage collection. It is chained
+// after a terminal Ready write and entered through the terminal dispatch
+// for failed builds and re-entries.
+func (r *Reconciler) cleanupBuild(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
 	box := &api.Sandbox{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(version), box); err != nil {
 		if !apierrors.IsNotFound(err) {

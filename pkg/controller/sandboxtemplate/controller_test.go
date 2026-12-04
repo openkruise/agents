@@ -90,6 +90,21 @@ func TestParseExecutionIdentity(t *testing.T) {
 	}
 }
 
+func TestStaticReadyReleasesBuildSandbox(t *testing.T) {
+	version := modelFixtures()
+	version.Spec.Template.Spec.Containers[0].Image = "test/image"
+	box := &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: version.Name, Namespace: version.Namespace, UID: "box-uid", OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "SandboxTemplate", Name: version.Name, UID: version.UID, Controller: ptr.To(true)}}}}
+	r := modelReconciler(t, version, box)
+	_, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)})
+	require.NoError(t, err)
+	current := &api.SandboxTemplate{}
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
+	require.Equal(t, api.SandboxTemplatePhaseReady, current.Status.Phase)
+	// The Ready write chains the cleanup of the sandbox materialized
+	// during the Draft phase into the same reconcile.
+	require.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(box), &api.Sandbox{})))
+}
+
 func TestVersionPhases(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -336,7 +351,7 @@ func TestBuildCleanupBoundaries(t *testing.T) {
 		require.NoError(t, r.Status().Update(t.Context(), version))
 		failure := errors.New("sandbox read unavailable")
 		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), failGetFor(&api.Sandbox{}, failure))
-		_, err := r.reconcileBuildCleanup(t.Context(), version)
+		_, err := r.cleanupBuild(t.Context(), version)
 		require.ErrorIs(t, err, failure)
 	})
 	t.Run("Checkpoint read failure", func(t *testing.T) {
@@ -346,7 +361,7 @@ func TestBuildCleanupBoundaries(t *testing.T) {
 		require.NoError(t, r.Delete(t.Context(), box))
 		failure := errors.New("checkpoint read unavailable")
 		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), failGetFor(&api.Checkpoint{}, failure))
-		_, err := r.reconcileBuildCleanup(t.Context(), version)
+		_, err := r.cleanupBuild(t.Context(), version)
 		require.ErrorIs(t, err, failure)
 	})
 	t.Run("foreign Checkpoint at the deterministic key is skipped", func(t *testing.T) {
@@ -359,7 +374,7 @@ func TestBuildCleanupBoundaries(t *testing.T) {
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "SandboxTemplate", Name: version.Name, UID: "replacement-version-uid", Controller: ptr.To(true)}},
 		}}
 		require.NoError(t, r.Create(t.Context(), foreign))
-		_, err := r.reconcileBuildCleanup(t.Context(), version)
+		_, err := r.cleanupBuild(t.Context(), version)
 		require.NoError(t, err)
 		current := &api.Checkpoint{}
 		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(foreign), current))
@@ -412,9 +427,9 @@ func TestManagedVersionEvents(t *testing.T) {
 		{name: "deleting an unmanaged template does not enqueue", kind: "delete", mutate: unmanaged},
 		{name: "generic events on a build version enqueue", kind: "generic", want: true},
 		{name: "submission enqueues through the spec", kind: "update", mutate: submitted, want: true},
-		{name: "phase transitions enqueue through the status", kind: "update", mutate: func(v *api.SandboxTemplate) {
+		{name: "self-written status changes do not enqueue", kind: "update", mutate: func(v *api.SandboxTemplate) {
 			v.Status.Phase = api.SandboxTemplatePhaseInitializing
-		}, want: true},
+		}},
 		{name: "deletion timestamp appearance enqueues", kind: "update", mutate: func(v *api.SandboxTemplate) {
 			v.DeletionTimestamp = ptr.To(metav1.Now())
 		}, want: true},

@@ -257,10 +257,13 @@ func TestBuildExecutionStepsCaptureAndCleanup(t *testing.T) {
 	require.Equal(t, metav1.ConditionFalse, condition.Status)
 	require.True(t, buildStarted.Time.Equal(condition.LastTransitionTime.Time))
 	require.EqualValues(t, 2, calls.Load())
+	// The build reconcile chained straight into capture: the Checkpoint
+	// exists before any further reconcile runs.
+	key := client.ObjectKey{Namespace: version.Namespace, Name: version.Name + "-checkpoint"}
+	require.NoError(t, r.Get(t.Context(), key, &api.Checkpoint{}))
 	_, err := r.ReconcileVersion(ctx, req)
 	require.NoError(t, err)
 	checkpoint := &api.Checkpoint{}
-	key := client.ObjectKey{Namespace: version.Namespace, Name: version.Name + "-checkpoint"}
 	require.NoError(t, r.Get(t.Context(), key, checkpoint))
 	require.Equal(t, []string{"business"}, checkpoint.Spec.Containers)
 	require.NotContains(t, checkpoint.Labels, api.LabelTemplateName)
@@ -291,6 +294,9 @@ func TestBuildExecutionStepsCaptureAndCleanup(t *testing.T) {
 	default:
 		t.Fatal("expected a captured-build event on the Version")
 	}
+	// The terminal Ready write chained the build sandbox cleanup into the
+	// same reconcile; the following reconcile only re-checks idempotently.
+	require.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(box), &api.Sandbox{})))
 	_, err = r.ReconcileVersion(t.Context(), req)
 	require.NoError(t, err)
 	require.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(box), &api.Sandbox{})))
@@ -816,7 +822,7 @@ func TestBuildCaptureBoundaries(t *testing.T) {
 				require.NoError(t, r.publishBuildCondition(t.Context(), version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "known result"))
 				require.True(t, started.Time.Equal(meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition).LastTransitionTime.Time))
 			}
-			_, err = r.reconcileCapture(t.Context(), version)
+			_, err = r.runCapture(t.Context(), version)
 			current := &api.SandboxTemplate{}
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 			if mode == "pending" {
@@ -1095,7 +1101,7 @@ func TestRunExecutionBoundaries(t *testing.T) {
 			defer cancel()
 			cancelExecution = cancel
 			tt.mutate(t, r, version, box, pod)
-			err = r.runBuild(ctx, version, session, bound)
+			_, err = r.runBuild(ctx, version, session, bound)
 			require.ErrorIs(t, err, tt.wantError)
 			if tt.wantStatusError != nil {
 				require.ErrorIs(t, err, tt.wantStatusError)
@@ -1431,11 +1437,11 @@ func TestBuildCaptureFailurePaths(t *testing.T) {
 			require.Equal(t, phase, current.Status.Phase)
 		}
 	}
-	// prepare runs a first reconcileCapture that creates the checkpoint and
+	// prepare runs a first runCapture that creates the checkpoint and
 	// leaves it in a state that the second call must observe.
 	prepare := func(t *testing.T, r *Reconciler, version *api.SandboxTemplate, persist func(*testing.T, *Reconciler, *api.Checkpoint)) {
 		t.Helper()
-		_, err := r.reconcileCapture(t.Context(), version)
+		_, err := r.runCapture(t.Context(), version)
 		require.NoError(t, err)
 		checkpoint := &api.Checkpoint{}
 		require.NoError(t, r.Get(t.Context(), client.ObjectKey{Namespace: version.Namespace, Name: version.Name + "-checkpoint"}, checkpoint))
@@ -1587,7 +1593,7 @@ func TestBuildCaptureFailurePaths(t *testing.T) {
 			if tt.prepare != nil {
 				prepare(t, r, version, tt.prepare)
 			}
-			result, err := r.reconcileCapture(t.Context(), version)
+			result, err := r.runCapture(t.Context(), version)
 			current := &api.SandboxTemplate{}
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 			tt.assert(t, result, err, current)

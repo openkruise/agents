@@ -104,7 +104,7 @@ func businessContainer(template *corev1.PodTemplateSpec) *corev1.Container {
 func (r *Reconciler) reconcileBuild(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
 	condition := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
 	if condition != nil && condition.Reason == buildReasonProvisioned {
-		return r.reconcileCapture(ctx, version)
+		return r.runCapture(ctx, version)
 	}
 	if condition != nil && !time.Now().Before(r.buildDeadline(condition)) {
 		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonTimeout, "The total build execution budget expired.")
@@ -144,7 +144,7 @@ func (r *Reconciler) reconcileBuild(ctx context.Context, version *api.SandboxTem
 	// The reconcile worker runs the build synchronously; the queue serializes
 	// reconciles per Version key, and the first Running write refuses a
 	// replayed start, so a restart fails the build as Interrupted.
-	return ctrl.Result{}, r.runBuild(ctx, version, session, box)
+	return r.runBuild(ctx, version, session, box)
 }
 
 func (r *Reconciler) buildDeadline(started *metav1.Condition) time.Time {
@@ -285,7 +285,7 @@ func (r *Reconciler) executionReady(ctx context.Context, version *api.SandboxTem
 	return session, current, nil
 }
 
-func (r *Reconciler) runBuild(ctx context.Context, version *api.SandboxTemplate, session *executionSession, box *api.Sandbox) error {
+func (r *Reconciler) runBuild(ctx context.Context, version *api.SandboxTemplate, session *executionSession, box *api.Sandbox) (ctrl.Result, error) {
 	if err := r.publishBuildCondition(ctx, version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonRunning, "Build execution started."); err != nil {
 		if errors.Is(err, errExecutionInterrupted) {
 			// publishBuildCondition copied the live state into *version when the
@@ -293,13 +293,13 @@ func (r *Reconciler) runBuild(ctx context.Context, version *api.SandboxTemplate,
 			// a previous execution keeps its result; only an actively
 			// Running build gets marked Interrupted.
 			if condition := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition); condition == nil || condition.Reason != buildReasonRunning {
-				return nil
+				return ctrl.Result{}, nil
 			}
 			finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			return errors.Join(err, r.failBuild(finishCtx, version, buildReasonInterrupted, "The build execution holder changed; steps will not be replayed."))
+			return ctrl.Result{}, errors.Join(err, r.failBuild(finishCtx, version, buildReasonInterrupted, "The build execution holder changed; steps will not be replayed."))
 		}
-		return err
+		return ctrl.Result{}, err
 	}
 	started := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
 	executionCtx, cancel := context.WithDeadline(ctx, r.buildDeadline(started))
@@ -313,10 +313,16 @@ func (r *Reconciler) runBuild(ctx context.Context, version *api.SandboxTemplate,
 	defer finishCancel()
 	if err != nil {
 		reason, message := buildFailure(err)
-		return errors.Join(err, r.failBuild(finishCtx, version, reason, message))
+		return ctrl.Result{}, errors.Join(err, r.failBuild(finishCtx, version, reason, message))
 	}
 	// Pending stages stay False so capture retains the original build deadline.
-	return r.publishBuildCondition(finishCtx, version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "All build steps completed; artifact capture is pending.")
+	if err := r.publishBuildCondition(finishCtx, version, api.SandboxTemplatePhaseBuilding, metav1.ConditionFalse, buildReasonProvisioned, "All build steps completed; artifact capture is pending."); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Capture continues in the reconcile that finished the build; the
+	// Provisioned dispatch re-enters it after a restart between the write
+	// and this call.
+	return r.runCapture(ctx, version)
 }
 
 // publishBuildCondition publishes one step of the build condition protocol and
@@ -744,17 +750,18 @@ func (e *buildStepError) Error() string {
 func (e *buildStepError) Unwrap() error { return e.cause }
 
 // buildCheckpointKey is the deterministic key of the Version's capture
-// Checkpoint: reconcileCapture creates it and the failed-build cleanup
-// removes it.
+// Checkpoint: runCapture creates it and the failed-build cleanup removes it.
 func buildCheckpointKey(version *api.SandboxTemplate) client.ObjectKey {
 	return client.ObjectKey{Namespace: version.Namespace, Name: version.Name + "-checkpoint"}
 }
 
-// reconcileCapture runs the artifact-capture tail of the build: it verifies
-// the execution identity, snapshots the provisioned Sandbox, and either
-// marks the Version Ready directly or creates and tracks the Version-owned
-// Checkpoint that publishes the artifact.
-func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
+// runCapture runs the artifact-capture tail of the build: it verifies the
+// execution identity, snapshots the provisioned Sandbox, and either marks
+// the Version Ready directly or creates and tracks the Version-owned
+// Checkpoint that publishes the artifact. It is chained after the build
+// in the reconcile that finished it; the Provisioned dispatch re-enters
+// it after a restart or requeue.
+func (r *Reconciler) runCapture(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
 	// Terminal writes outlive a canceled reconcile, mirroring runBuild's
 	// finish context.
 	finishCtx, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -814,7 +821,7 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 			return ctrl.Result{}, err
 		}
 		logf.FromContext(ctx).Info("build ready", "captureEnabled", false)
-		return ctrl.Result{}, nil
+		return r.cleanupBuild(ctx, version)
 	}
 	key := buildCheckpointKey(version)
 	expected := buildCheckpoint(version, box, key)
@@ -859,7 +866,7 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 		}
 		r.recordBuildResultEvent(version, api.SandboxTemplatePhaseReady, buildReasonCaptured, "Build execution and artifact capture completed.")
 		logf.FromContext(ctx).Info("build ready", "checkpoint", key, "captureEnabled", true)
-		return ctrl.Result{}, nil
+		return r.cleanupBuild(ctx, version)
 	default:
 		logf.FromContext(ctx).Info("waiting for checkpoint capture", "checkpoint", key, "phase", checkpoint.Status.Phase)
 		return ctrl.Result{RequeueAfter: time.Until(deadline)}, nil
