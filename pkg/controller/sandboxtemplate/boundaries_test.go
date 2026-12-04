@@ -302,14 +302,15 @@ func TestExecutionIdentityBinding(t *testing.T) {
 				tt.change(version, box)
 			}
 			r := modelReconciler(t, version, box, pod)
-			session := &executionSession{versionName: version.Name, namespace: "default"}
-			err := r.bindExecutionSandbox(t.Context(), session)
+			session, _, err := r.executionReady(t.Context(), version)
 			if tt.allowed {
 				require.NoError(t, err)
+				require.NotNil(t, session)
 				require.EqualValues(t, "sandbox-uid", session.sandboxUID)
 				require.EqualValues(t, "pod-uid", session.podUID)
 			} else {
 				require.Error(t, err)
+				require.Nil(t, session)
 			}
 		})
 	}
@@ -430,8 +431,9 @@ func TestControllerStorageFailures(t *testing.T) {
 		operation string
 		invoke    func(*Reconciler, *api.SandboxTemplate, *api.Sandbox) error
 	}{
-		{name: "reservation binding read", operation: "get", invoke: func(r *Reconciler, v *api.SandboxTemplate, _ *api.Sandbox) error {
-			return r.bindExecutionSandbox(t.Context(), &executionSession{versionName: v.Name, namespace: v.Namespace})
+		{name: "gate sandbox read", operation: "get", invoke: func(r *Reconciler, v *api.SandboxTemplate, _ *api.Sandbox) error {
+			_, _, err := r.executionReady(t.Context(), v)
+			return err
 		}},
 		{name: "execution identity read", operation: "get", invoke: func(r *Reconciler, v *api.SandboxTemplate, box *api.Sandbox) error {
 			return r.recordExecutionIdentity(t.Context(), &executionSession{versionName: v.Name, namespace: v.Namespace, sandboxUID: box.UID, podUID: "pod-uid", containerID: "containerd://original"})

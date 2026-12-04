@@ -170,35 +170,6 @@ func TestDraftPhaseReflectsManagerCreatedSandbox(t *testing.T) {
 	require.Equal(t, api.SandboxTemplatePhaseInitializing, current.Status.Phase)
 }
 
-func TestBindSelfHealsMissingSandbox(t *testing.T) {
-	withPlaceholderImage(t)
-	version := modelFixtures()
-	version.Spec.Template.Spec.Containers[0].Image = "test/image"
-	r := modelReconciler(t, version)
-	session := &executionSession{versionName: version.Name, namespace: version.Namespace}
-	require.NoError(t, r.bindExecutionSandbox(t.Context(), session))
-	box := &api.Sandbox{}
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), box))
-	require.Equal(t, box.UID, session.sandboxUID)
-	current := &api.SandboxTemplate{}
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
-	identity, err := parseExecutionIdentity(current.Annotations[executionIdentityAnnotation])
-	require.NoError(t, err)
-	require.Equal(t, executionIdentity{SandboxUID: box.UID}, identity)
-}
-
-func TestBindNeverRecreatesRecordedSandbox(t *testing.T) {
-	withPlaceholderImage(t)
-	version := modelFixtures()
-	version.Spec.Template.Spec.Containers[0].Image = "test/image"
-	version.Annotations = map[string]string{executionIdentityAnnotation: `{"sandboxUID":"box-1","podUID":"pod-1"}`}
-	r := modelReconciler(t, version)
-	session := &executionSession{versionName: version.Name, namespace: version.Namespace}
-	err := r.bindExecutionSandbox(t.Context(), session)
-	require.ErrorIs(t, err, errExecutionInterrupted)
-	require.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(version), &api.Sandbox{})))
-}
-
 func TestValidateBuildSandboxImage(t *testing.T) {
 	require.NoError(t, validateBuildSandboxImage(""))
 	require.NoError(t, validateBuildSandboxImage(testPlaceholderImage))

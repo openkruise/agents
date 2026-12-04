@@ -46,6 +46,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
+
 	api "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
@@ -77,6 +79,11 @@ func executionFixture(t *testing.T) (*Reconciler, *api.SandboxTemplate, *api.San
 		Spec:       api.SandboxSpec{EmbeddedSandboxTemplate: api.EmbeddedSandboxTemplate{Template: version.Spec.Template.DeepCopy()}, Runtimes: version.Spec.Runtimes, PersistentContents: version.Spec.PersistentContents},
 		Status:     api.SandboxStatus{Phase: api.SandboxRunning, ObservedGeneration: 1, PodInfo: api.PodInfo{PodIP: "127.0.0.1", PodUID: "pod-uid"}, Conditions: []metav1.Condition{{Type: string(api.SandboxConditionReady), Status: metav1.ConditionTrue}}},
 	}
+	// The gate's image binding wrote the runtime annotations before the
+	// sandbox converged; a converged fixture carries them.
+	initData, err := json.Marshal(runtimeconfig.InitRuntimeOptions{AccessToken: "test-token"})
+	require.NoError(t, err)
+	box.Annotations = map[string]string{api.AnnotationRuntimeAccessToken: "test-token", api.AnnotationInitRuntimeRequest: string(initData)}
 	data, err := json.Marshal(*box.Spec.Template)
 	require.NoError(t, err)
 	box.Status.UpdateRevision = utils.HashData(data)
@@ -101,7 +108,10 @@ func bindBuildRuntime(t *testing.T, r *Reconciler, box *api.Sandbox, handler *bu
 	t.Cleanup(server.Close)
 	current := &api.Sandbox{}
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(box), current))
-	current.Annotations = map[string]string{api.AnnotationRuntimeURL: server.URL}
+	if current.Annotations == nil {
+		current.Annotations = map[string]string{}
+	}
+	current.Annotations[api.AnnotationRuntimeURL] = server.URL
 	require.NoError(t, r.Update(t.Context(), current))
 }
 
@@ -863,9 +873,9 @@ func TestBuildImageConvergence(t *testing.T) {
 func TestExecutionGate(t *testing.T) {
 	t.Run("converged sandbox is ready and records the container identity", func(t *testing.T) {
 		r, version, _, pod := executionFixture(t)
-		ready, err := r.executionReady(t.Context(), version)
+		session, _, err := r.executionReady(t.Context(), version)
 		require.NoError(t, err)
-		require.True(t, ready)
+		require.NotNil(t, session)
 		current := &api.SandboxTemplate{}
 		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 		identity, err := parseExecutionIdentity(current.Annotations[executionIdentityAnnotation])
@@ -879,9 +889,9 @@ func TestExecutionGate(t *testing.T) {
 		mutateStoredBox(t, r, box, func(b *api.Sandbox) {
 			b.Spec.Template.Spec.Containers[0].Image = "test/pause:1"
 		})
-		ready, err := r.executionReady(t.Context(), version)
+		session, _, err := r.executionReady(t.Context(), version)
 		require.NoError(t, err)
-		require.False(t, ready)
+		require.Nil(t, session)
 		current := &api.Sandbox{}
 		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(box), current))
 		require.Equal(t, version.Spec.Template.Spec.Containers[0].Image, current.Spec.Template.Spec.Containers[0].Image)
@@ -904,16 +914,31 @@ func TestExecutionGate(t *testing.T) {
 		require.NoError(t, r.Update(t.Context(), pod))
 		pod.Status = *desired
 		require.NoError(t, r.Status().Update(t.Context(), pod))
-		ready, err := r.executionReady(t.Context(), version)
+		session, _, err := r.executionReady(t.Context(), version)
 		require.NoError(t, err)
-		require.False(t, ready)
+		require.Nil(t, session)
 	})
 	t.Run("missing sandbox with recorded identity interrupts", func(t *testing.T) {
 		r, version, box, _ := executionFixture(t)
 		require.NoError(t, r.Delete(t.Context(), box))
-		ready, err := r.executionReady(t.Context(), version)
+		session, _, err := r.executionReady(t.Context(), version)
 		require.ErrorIs(t, err, errExecutionInterrupted)
-		require.False(t, ready)
+		require.Nil(t, session)
+	})
+	t.Run("missing sandbox without recorded identity self-heals and waits", func(t *testing.T) {
+		withPlaceholderImage(t)
+		r, version, box, _ := executionFixture(t)
+		mutateStoredVersion(t, r, version, func(v *api.SandboxTemplate) {
+			delete(v.Annotations, executionIdentityAnnotation)
+		})
+		delete(version.Annotations, executionIdentityAnnotation)
+		require.NoError(t, r.Delete(t.Context(), box))
+		session, _, err := r.executionReady(t.Context(), version)
+		require.NoError(t, err)
+		require.Nil(t, session)
+		created := &api.Sandbox{}
+		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(box), created))
+		require.Equal(t, testPlaceholderImage, created.Spec.Template.Spec.Containers[0].Image)
 	})
 }
 
@@ -1039,11 +1064,17 @@ func TestRunExecutionBoundaries(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r, version, box, pod := executionFixture(t)
+			session, bound, err := r.executionReady(t.Context(), version)
+			require.NoError(t, err)
+			require.NotNil(t, session)
+			// The gate's identity record may have written the Version; refresh
+			// the local object the mutations build on.
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), version))
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			cancelExecution = cancel
 			tt.mutate(t, r, version, box, pod)
-			err := r.runBuild(ctx, version)
+			err = r.runBuild(ctx, version, session, bound)
 			require.ErrorIs(t, err, tt.wantError)
 			if tt.wantStatusError != nil {
 				require.ErrorIs(t, err, tt.wantStatusError)
@@ -1059,13 +1090,13 @@ func TestRunExecutionBoundaries(t *testing.T) {
 	}
 }
 
-func TestBindExecutionSandboxBoundaries(t *testing.T) {
+func TestExecutionGateBoundaries(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
 		mutate    func(*testing.T, *Reconciler, *api.SandboxTemplate, *api.Sandbox)
 		funcs     interceptor.Funcs
 		wantError error
-		deadline  bool
+		waiting   bool
 	}{
 		{
 			name: "missing Version interrupts",
@@ -1078,15 +1109,17 @@ func TestBindExecutionSandboxBoundaries(t *testing.T) {
 			name: "corrupt identity annotation fails",
 			mutate: func(t *testing.T, r *Reconciler, version *api.SandboxTemplate, _ *api.Sandbox) {
 				setStoredIdentity(t, r, version, "{")
+				version.Annotations[executionIdentityAnnotation] = "{"
 			},
 		},
 		{
-			name: "Sandbox not yet created keeps waiting",
+			name: "Sandbox not yet created returns waiting",
 			mutate: func(t *testing.T, r *Reconciler, version *api.SandboxTemplate, box *api.Sandbox) {
 				setStoredIdentity(t, r, version, "")
+				version.Annotations[executionIdentityAnnotation] = ""
 				require.NoError(t, r.Delete(t.Context(), box))
 			},
-			deadline: true,
+			waiting: true,
 		},
 		{
 			name: "bound Pod identity is lost",
@@ -1109,16 +1142,10 @@ func TestBindExecutionSandboxBoundaries(t *testing.T) {
 			if tt.funcs.Get != nil {
 				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), tt.funcs)
 			}
-			ctx := t.Context()
-			if tt.deadline {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, 300*time.Millisecond)
-				defer cancel()
-			}
-			session := &executionSession{versionName: version.Name, namespace: version.Namespace}
-			err := r.bindExecutionSandbox(ctx, session)
-			if tt.deadline {
-				require.ErrorIs(t, err, context.DeadlineExceeded)
+			session, _, err := r.executionReady(t.Context(), version)
+			if tt.waiting {
+				require.NoError(t, err)
+				require.Nil(t, session)
 				return
 			}
 			if tt.wantError != nil {
@@ -1282,13 +1309,6 @@ func TestExecuteBoundaries(t *testing.T) {
 			},
 		},
 		{
-			name: "runtime container missing after binding",
-			mutate: func(t *testing.T, r *Reconciler, _ *api.SandboxTemplate, box *api.Sandbox, _ *corev1.Pod) {
-				mutateStoredBox(t, r, box, func(b *api.Sandbox) { b.Spec.Template = nil })
-			},
-			assert: interrupted,
-		},
-		{
 			name: "Pod replaced after binding",
 			funcs: func() interceptor.Funcs {
 				var reads atomic.Int32
@@ -1363,7 +1383,7 @@ func TestExecuteBoundaries(t *testing.T) {
 				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), tt.funcs())
 			}
 			session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID}
-			tt.assert(t, r.execute(t.Context(), session, version))
+			tt.assert(t, r.execute(t.Context(), session, version, box))
 		})
 	}
 }
