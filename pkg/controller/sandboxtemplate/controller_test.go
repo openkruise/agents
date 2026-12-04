@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -59,7 +60,7 @@ func modelReconciler(t *testing.T, objects ...client.Object) *Reconciler {
 	require.NoError(t, api.AddToScheme(s))
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(objects...).
 		WithStatusSubresource(&api.SandboxTemplate{}, &api.Sandbox{}, &corev1.Pod{}, &api.Checkpoint{}).Build()
-	return &Reconciler{Client: c, Options: Options{Timeout: time.Minute}}
+	return &Reconciler{Client: c, Options: Options{Timeout: time.Minute}, Recorder: record.NewFakeRecorder(64)}
 }
 
 func TestParseExecutionIdentity(t *testing.T) {
@@ -158,6 +159,14 @@ func TestVersionPhases(t *testing.T) {
 			getErr := r.Get(t.Context(), client.ObjectKeyFromObject(version), current)
 			if tt.expired {
 				require.True(t, apierrors.IsNotFound(getErr), "%v", getErr)
+				select {
+				case event := <-r.Recorder.(*record.FakeRecorder).Events:
+					require.Contains(t, event, "Normal")
+					require.Contains(t, event, eventDraftExpired)
+					require.Contains(t, event, "not submitted within the Version lifetime")
+				default:
+					t.Fatal("expected a draft-expired event on the Version")
+				}
 				return
 			}
 			require.NoError(t, getErr)

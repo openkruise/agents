@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
@@ -51,6 +52,10 @@ const (
 	buildReasonInvalidDefinition = "InvalidDefinition"
 	buildReasonCaptureConflict   = "CaptureConflict"
 	buildReasonCaptureFailed     = "CaptureFailed"
+
+	// eventDraftExpired is the Normal event reason when an unsubmitted Draft
+	// reaches the Version lifetime and is deleted.
+	eventDraftExpired = "DraftExpired"
 )
 
 func init() {
@@ -136,6 +141,7 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 		if remaining > 0 {
 			return requeueAfter(remaining, r.setPhase(ctx, v, phase))
 		}
+		r.Recorder.Eventf(v, corev1.EventTypeNormal, eventDraftExpired, "The draft was not submitted within the Version lifetime and is being deleted.")
 		// Deletion events requeue the reconcile while the request is pending.
 		_, err = r.requestDeletion(ctx, v, metav1.DeletePropagationForeground)
 		return ctrl.Result{}, err

@@ -213,7 +213,10 @@ place that waits for it. A failed materialization retries with backoff and
 surfaces as a Warning event on the Version, so `kubectl describe` shows the
 cause while the client's own symptom is an upload-probe timeout. Binding
 the submitted image surfaces as a Normal event, so the in-place transition
-window is visible on the Version too.
+window is visible on the Version too. Terminal results mirror onto events
+the same way: Failed as a Warning, Ready as a Normal, and an unsubmitted
+Draft that reaches the Version lifetime emits a Normal `DraftExpired` event
+with the deletion.
 
 ```mermaid
 sequenceDiagram
@@ -827,7 +830,9 @@ when a replica dies, and what is allowed to be retried.
    step. A missing terminal event or an uncertain transport result is
    Interrupted. A confirmed nonzero exit or terminal process error is
    ExecutionFailed, even when the process error is also returned through
-   the RPC error value.
+   the RPC error value; the condition message names the failing step and
+   its exit code, and the step's captured output tail lands in the
+   controller log.
 
 `BuildReady` is the only build-progress condition. Draft and static
 definitions use Phase and ObservedGeneration and never create it. Its
@@ -940,7 +945,9 @@ serving dishes from it.
 4. Ready requires the original execution Pod and container, matching
    capture scope and initialization metadata, the accepted Version, the
    current observed generation, Checkpoint Succeeded, and a nonempty
-   backend ID. A failed or invalid capture is terminally Failed.
+   backend ID. A failed or invalid capture is terminally Failed; a failed
+   capture's condition message carries the backend's failure message,
+   bounded to keep the SDK-exposed condition readable.
 
 ```yaml
 status:

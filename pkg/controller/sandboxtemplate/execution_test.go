@@ -283,6 +283,14 @@ func TestBuildExecutionStepsCaptureAndCleanup(t *testing.T) {
 	require.Equal(t, metav1.ConditionTrue, meta.FindStatusCondition(ready.Status.Conditions, buildReadyCondition).Status)
 	require.Equal(t, []api.SandboxTemplateArtifact{{Type: "checkpoint", Name: key.Name, Value: "backend-snapshot"}}, ready.Status.Artifacts)
 	require.Equal(t, "metadata", ready.Labels["editor"])
+	select {
+	case event := <-r.Recorder.(*record.FakeRecorder).Events:
+		require.Contains(t, event, "Normal")
+		require.Contains(t, event, buildReasonCaptured)
+		require.Contains(t, event, "artifact capture completed")
+	default:
+		t.Fatal("expected a captured-build event on the Version")
+	}
 	_, err = r.ReconcileVersion(t.Context(), req)
 	require.NoError(t, err)
 	require.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(box), &api.Sandbox{})))
@@ -626,7 +634,11 @@ func TestBuildExecutionInterruptions(t *testing.T) {
 			require.Equal(t, api.SandboxTemplatePhaseFailed, current.Status.Phase)
 			require.Equal(t, reason, condition.Reason)
 			if reason == buildReasonExecutionFailed {
-				require.Equal(t, "Build step 1 failed.", condition.Message)
+				if strings.HasPrefix(mode, "nonzero") {
+					require.Equal(t, "Build step 1 failed with exit code 23.", condition.Message)
+				} else {
+					require.Equal(t, "Build step 1 failed.", condition.Message)
+				}
 			}
 			before := calls.Load()
 			_, err := r.ReconcileVersion(t.Context(), req)
@@ -982,6 +994,15 @@ func TestBuildBudgetHelpers(t *testing.T) {
 	current := &api.SandboxTemplate{}
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 	require.Equal(t, api.SandboxTemplatePhaseFailed, current.Status.Phase)
+	// Terminal immutability keeps the replayed failure from emitting again.
+	select {
+	case event := <-r.Recorder.(*record.FakeRecorder).Events:
+		require.Contains(t, event, "Warning")
+		require.Contains(t, event, buildReasonTimeout)
+		require.Contains(t, event, "expired")
+	default:
+		t.Fatal("expected a failed-build event on the Version")
+	}
 }
 
 func TestRunExecutionBoundaries(t *testing.T) {
@@ -1383,7 +1404,7 @@ func TestExecuteBoundaries(t *testing.T) {
 				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), tt.funcs())
 			}
 			session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID}
-			tt.assert(t, r.execute(t.Context(), session, version, box))
+			tt.assert(t, r.executeSteps(t.Context(), session, version, box))
 		})
 	}
 }
@@ -1525,7 +1546,7 @@ func TestBuildCaptureFailurePaths(t *testing.T) {
 				failed(buildReasonCaptureFailed)(t, result, err, current)
 				require.ErrorContains(t, err, current.Name+"-checkpoint")
 				require.ErrorContains(t, err, "snapshot store denied capture")
-				require.NotContains(t, meta.FindStatusCondition(current.Status.Conditions, buildReadyCondition).Message, "snapshot store denied capture")
+				require.Contains(t, meta.FindStatusCondition(current.Status.Conditions, buildReadyCondition).Message, "snapshot store denied capture")
 			},
 		},
 		{

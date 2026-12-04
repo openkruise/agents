@@ -174,9 +174,27 @@ func buildFailure(err error) (reason, message string) {
 	}
 	var stepError *buildStepError
 	if errors.As(err, &stepError) {
-		return buildReasonExecutionFailed, fmt.Sprintf("Build step %d failed.", stepError.index+1)
+		message := fmt.Sprintf("Build step %d failed.", stepError.index+1)
+		if stepError.exitCode != 0 {
+			message = fmt.Sprintf("Build step %d failed with exit code %d.", stepError.index+1, stepError.exitCode)
+		}
+		return buildReasonExecutionFailed, message
 	}
 	return buildReasonExecutionFailed, "A build operation failed."
+}
+
+// captureFailureMessage surfaces the backend's capture failure on the
+// condition, bounded so a runaway backend message cannot bloat the message
+// the SDK exposes.
+func captureFailureMessage(backend string) string {
+	const bound = 256
+	if backend == "" {
+		return "The backend could not capture build artifacts."
+	}
+	if runes := []rune(backend); len(runes) > bound {
+		backend = string(runes[:bound])
+	}
+	return fmt.Sprintf("The backend could not capture build artifacts: %s.", backend)
 }
 
 // buildRevision hashes the Sandbox's embedded template into the revision
@@ -286,7 +304,7 @@ func (r *Reconciler) runBuild(ctx context.Context, version *api.SandboxTemplate,
 	started := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
 	executionCtx, cancel := context.WithDeadline(ctx, r.buildDeadline(started))
 	defer cancel()
-	err := r.execute(executionCtx, session, version, box)
+	err := r.executeSteps(executionCtx, session, version, box)
 	if ctxErr := executionCtx.Err(); ctxErr != nil {
 		err = errors.Join(err, ctxErr)
 	}
@@ -351,12 +369,25 @@ func (r *Reconciler) publishBuildCondition(ctx context.Context, version *api.San
 		}
 		*version = *current
 		logf.FromContext(ctx).Info("build phase changed", "phase", phase, "reason", reason)
+		r.recordBuildResultEvent(current, phase, reason, message)
 		return true, nil
 	})
 	if err != nil {
 		return fmt.Errorf("publish build condition %s: %w", reason, errors.Join(err, lastConflict))
 	}
 	return nil
+}
+
+// recordBuildResultEvent mirrors the terminal build result onto the Version
+// as an event, so kubectl describe surfaces the outcome without decoding
+// conditions. Nonterminal phase changes stay condition-only.
+func (r *Reconciler) recordBuildResultEvent(version *api.SandboxTemplate, phase api.SandboxTemplateBuildPhase, reason, message string) {
+	switch phase {
+	case api.SandboxTemplatePhaseFailed:
+		r.Recorder.Eventf(version, corev1.EventTypeWarning, reason, "%s", message)
+	case api.SandboxTemplatePhaseReady:
+		r.Recorder.Eventf(version, corev1.EventTypeNormal, reason, "%s", message)
+	}
 }
 
 // buildTerminal reports whether the Version reached Ready or Failed at the
@@ -605,7 +636,7 @@ func (r *Reconciler) bindBuildRuntime(ctx context.Context, session *executionSes
 	return box, token, nil
 }
 
-func (r *Reconciler) execute(ctx context.Context, session *executionSession, version *api.SandboxTemplate, box *api.Sandbox) error {
+func (r *Reconciler) executeSteps(ctx context.Context, session *executionSession, version *api.SandboxTemplate, box *api.Sandbox) error {
 	logger := logf.FromContext(ctx).WithValues("sandbox", client.ObjectKey{Namespace: session.namespace, Name: session.versionName})
 	image := businessContainer(box.Spec.Template).Image
 	revision, err := buildRevision(box)
@@ -620,6 +651,7 @@ func (r *Reconciler) execute(ctx context.Context, session *executionSession, ver
 	refresh := func(ctx context.Context) (*api.Sandbox, error) {
 		return r.waitExecutionSandboxReady(ctx, session, image, revision)
 	}
+	logger.Info("build runtime initializing")
 	if _, err := runtimeclient.InitRuntime(ctx, box, runtimeconfig.InitRuntimeOptions{AccessToken: utils.GetAccessToken(box)}, refresh, rtOpts...); err != nil {
 		return fmt.Errorf("initialize build runtime: %w", err)
 	}
@@ -652,14 +684,30 @@ func (r *Reconciler) execute(ctx context.Context, session *executionSession, ver
 		}
 		logger.Info("build step started", "step", index+1, "type", stepType, "remaining", remaining)
 		started := time.Now()
-		result, err := runtimeclient.RunCommandWithRuntime(ctx, runtimeclient.RunCmdFuncArgs{Sbx: box, ProcessConfig: config, Timeout: remaining, ProcessTimeout: remaining, AuthUser: user, OutputOptions: runtimeclient.ProcessOutputOptions{MaxBytes: 8192, SuppressResultLog: true}}, rtOpts...)
+		args := runtimeclient.RunCmdFuncArgs{
+			Sbx:            box,
+			ProcessConfig:  config,
+			Timeout:        remaining,
+			ProcessTimeout: remaining,
+			AuthUser:       user,
+			OutputOptions:  runtimeclient.ProcessOutputOptions{MaxBytes: 8192, SuppressResultLog: true},
+		}
+		result, err := runtimeclient.RunCommandWithRuntime(ctx, args, rtOpts...)
 		// Terminal process errors can also be present in the RPC error.
 		if result.Error != nil || result.Exited && result.ExitCode != 0 {
 			cause := err
 			if result.Exited && result.ExitCode != 0 {
 				cause = errors.Join(fmt.Errorf("process exited with exit code %d", result.ExitCode), cause)
 			}
-			return errors.Join(&buildStepError{index: index, cause: cause}, ctx.Err())
+			// The output tail lands in the log, not an event: the event line
+			// is size-capped, while the 8192-byte output bound already caps
+			// what is retained here.
+			logger.Info("build step failed", "step", index+1, "exitCode", result.ExitCode, "stdout", result.Stdout, "stderr", result.Stderr)
+			step := &buildStepError{index: index, cause: cause}
+			if result.Exited {
+				step.exitCode = result.ExitCode
+			}
+			return errors.Join(step, ctx.Err())
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("execute build step %d: %w", index+1, errors.Join(ctxErr, err))
@@ -685,8 +733,9 @@ func (r *Reconciler) execute(ctx context.Context, session *executionSession, ver
 }
 
 type buildStepError struct {
-	index int
-	cause error
+	index    int
+	exitCode int32
+	cause    error
 }
 
 func (e *buildStepError) Error() string {
@@ -706,13 +755,17 @@ func buildCheckpointKey(version *api.SandboxTemplate) client.ObjectKey {
 // marks the Version Ready directly or creates and tracks the Version-owned
 // Checkpoint that publishes the artifact.
 func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
+	// Terminal writes outlive a canceled reconcile, mirroring runBuild's
+	// finish context.
+	finishCtx, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer finishCancel()
 	started := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
 	if started == nil {
-		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonInterrupted, "Build execution progress is missing.")
+		return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonInterrupted, "Build execution progress is missing.")
 	}
 	deadline := r.buildDeadline(started)
 	if !time.Now().Before(deadline) {
-		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonTimeout, "The total build and capture budget expired.")
+		return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonTimeout, "The total build and capture budget expired.")
 	}
 	captureCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -726,18 +779,18 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	}
 	definition := businessContainer(version.Spec.Template)
 	if definition == nil {
-		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureConflict, "The business runtime definition is missing.")
+		return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonCaptureConflict, "The business runtime definition is missing.")
 	}
 	session := &executionSession{namespace: version.Namespace, versionName: version.Name, sandboxUID: identity.SandboxUID, podUID: identity.PodUID, containerID: identity.ContainerID}
 	box, err := r.readExecutionSandbox(captureCtx, session)
 	if err != nil {
 		if errors.Is(err, errExecutionInterrupted) || apierrors.IsNotFound(err) {
-			return ctrl.Result{}, errors.Join(err, r.failBuild(ctx, version, buildReasonInterrupted, "The provisioned Sandbox was lost before capture."))
+			return ctrl.Result{}, errors.Join(err, r.failBuild(finishCtx, version, buildReasonInterrupted, "The provisioned Sandbox was lost before capture."))
 		}
 		return ctrl.Result{}, err
 	}
 	if businessContainer(box.Spec.Template) == nil {
-		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureConflict, "The provisioned business runtime is missing.")
+		return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonCaptureConflict, "The provisioned business runtime is missing.")
 	}
 	revision, err := buildRevision(box)
 	if err != nil {
@@ -746,7 +799,7 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	box, ready, err := r.probeExecutionSandbox(captureCtx, session, definition.Image, revision)
 	if err != nil {
 		if errors.Is(err, errExecutionInterrupted) {
-			return ctrl.Result{}, errors.Join(err, r.failBuild(ctx, version, buildReasonInterrupted, "The execution Pod or container was replaced before capture."))
+			return ctrl.Result{}, errors.Join(err, r.failBuild(finishCtx, version, buildReasonInterrupted, "The execution Pod or container was replaced before capture."))
 		}
 		return ctrl.Result{}, err
 	}
@@ -757,7 +810,7 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 		return ctrl.Result{RequeueAfter: time.Until(deadline)}, nil
 	}
 	if version.Spec.Checkpoint == nil || !version.Spec.Checkpoint.Enable {
-		if err := r.publishBuildCondition(ctx, version, api.SandboxTemplatePhaseReady, metav1.ConditionTrue, buildReasonProvisioned, "All declared build work completed."); err != nil {
+		if err := r.publishBuildCondition(finishCtx, version, api.SandboxTemplatePhaseReady, metav1.ConditionTrue, buildReasonProvisioned, "All declared build work completed."); err != nil {
 			return ctrl.Result{}, err
 		}
 		logf.FromContext(ctx).Info("build ready", "captureEnabled", false)
@@ -780,7 +833,7 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 		logf.FromContext(ctx).Info("build checkpoint created", "checkpoint", key)
 	}
 	if !ownedByVersion(checkpoint, version) || checkpoint.DeletionTimestamp != nil || !equality.Semantic.DeepEqual(checkpoint.Spec, expected.Spec) || checkpoint.Annotations[api.AnnotationInitRuntimeRequest] != expected.Annotations[api.AnnotationInitRuntimeRequest] {
-		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureConflict, "The capture resource identity or scope changed.")
+		return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonCaptureConflict, "The capture resource identity or scope changed.")
 	}
 	if checkpoint.Status.ObservedGeneration != checkpoint.Generation {
 		// Checkpoint status changes requeue the reconcile; the budget
@@ -791,19 +844,20 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	switch checkpoint.Status.Phase {
 	case api.CheckpointFailed:
 		captureErr := fmt.Errorf("checkpoint %s failed: %s", key, checkpoint.Status.Message)
-		return ctrl.Result{}, errors.Join(captureErr, r.failBuild(ctx, version, buildReasonCaptureFailed, "The backend could not capture build artifacts."))
+		return ctrl.Result{}, errors.Join(captureErr, r.failBuild(finishCtx, version, buildReasonCaptureFailed, captureFailureMessage(checkpoint.Status.Message)))
 	case api.CheckpointSucceeded:
 		if checkpoint.Status.CheckpointId == "" {
-			return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureFailed, "The completed checkpoint has no backend identity.")
+			return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonCaptureFailed, "The completed checkpoint has no backend identity.")
 		}
 		before := version.DeepCopy()
 		version.Status.Artifacts = []api.SandboxTemplateArtifact{{Type: api.SandboxTemplateArtifactCheckpoint, Name: checkpoint.Name, Value: checkpoint.Status.CheckpointId}}
 		version.Status.Phase = api.SandboxTemplatePhaseReady
 		version.Status.ObservedGeneration = version.Generation
 		meta.SetStatusCondition(&version.Status.Conditions, metav1.Condition{Type: buildReadyCondition, Status: metav1.ConditionTrue, Reason: buildReasonCaptured, Message: "Build execution and artifact capture completed.", ObservedGeneration: version.Generation})
-		if err := r.Status().Patch(captureCtx, version, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		if err := r.Status().Patch(finishCtx, version, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			return ctrl.Result{}, fmt.Errorf("publish captured build result: %w", err)
 		}
+		r.recordBuildResultEvent(version, api.SandboxTemplatePhaseReady, buildReasonCaptured, "Build execution and artifact capture completed.")
 		logf.FromContext(ctx).Info("build ready", "checkpoint", key, "captureEnabled", true)
 		return ctrl.Result{}, nil
 	default:
