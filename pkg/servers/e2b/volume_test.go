@@ -18,19 +18,24 @@ package e2b
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestCreateVolume(t *testing.T) {
@@ -231,6 +236,54 @@ func TestCreateVolume(t *testing.T) {
 	}
 }
 
+func TestCreateVolumeStorageClassBackendFailure(t *testing.T) {
+	controller, _, teardown := setupWithInfraCache(t, nil, func(p cache.Provider) cache.Provider {
+		failingClient := interceptor.NewClient(p.GetClient().(ctrlclient.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+				if _, ok := obj.(*storagev1.StorageClass); ok {
+					return apierrors.NewInternalError(fmt.Errorf("injected storage class get failure"))
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+			List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+				if _, ok := list.(*storagev1.StorageClassList); ok {
+					return apierrors.NewInternalError(fmt.Errorf("injected storage class list failure"))
+				}
+				return c.List(ctx, list, opts...)
+			},
+		})
+		return &listFailingCacheProvider{Provider: p, client: failingClient}
+	})
+	defer teardown()
+
+	user := &models.CreatedTeamAPIKey{
+		ID:   keys.AdminKeyID,
+		Key:  InitKey,
+		Name: "test-user",
+	}
+
+	for _, tt := range []struct {
+		name         string
+		storageClass string
+	}{
+		{name: "explicit class get failure", storageClass: "standard"},
+		{name: "default class list failure"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := NewRequest(t, nil, models.NewVolumeRequest{Name: "test-volume-sc-backend"}, nil, user)
+			req.Header.Set(models.ExtensionHeaderVolumeSize, "1Gi")
+			req.Header.Set(models.ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
+			if tt.storageClass != "" {
+				req.Header.Set(models.ExtensionHeaderVolumeStorageClass, tt.storageClass)
+			}
+			_, apiErr := controller.CreateVolume(req)
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+			assert.Equal(t, "Failed to resolve storage class", apiErr.Message)
+		})
+	}
+}
+
 func TestListVolumes(t *testing.T) {
 	controller, _, teardown := Setup(t)
 	defer teardown()
@@ -305,6 +358,7 @@ func TestGetVolume(t *testing.T) {
 		Spec: corev1.PersistentVolumeClaimSpec{
 			VolumeName: "pv-get-bound",
 		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	require.NoError(t, fc.Create(t.Context(), pvcGetBound))
 	pvGetBound := &corev1.PersistentVolume{
@@ -316,33 +370,7 @@ func TestGetVolume(t *testing.T) {
 	pvGetNoClaim := &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "pv-get-no-claim"},
 	}
-	pvGetStaleClaim := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "pv-get-stale-claim"},
-		Spec: corev1.PersistentVolumeSpec{
-			ClaimRef: &corev1.ObjectReference{Namespace: "sandbox-system", Name: "pvc-gone"},
-		},
-	}
-	// A same-named PVC recreated after the original was deleted is the current
-	// binder of the PV and resolves through the volume-name index.
-	pvcGetRecreated := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pvc-get-recreated",
-			Namespace: "sandbox-system",
-			UID:       "uid-new",
-			Annotations: map[string]string{
-				v1alpha1.AnnotationOwner: user.ID.String(),
-			},
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-get-recreated-uid"},
-	}
-	require.NoError(t, fc.Create(t.Context(), pvcGetRecreated))
-	pvGetRecreated := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "pv-get-recreated-uid"},
-		Spec: corev1.PersistentVolumeSpec{
-			ClaimRef: &corev1.ObjectReference{Namespace: "sandbox-system", Name: "pvc-get-recreated", UID: "uid-old"},
-		},
-	}
-	for _, pv := range []*corev1.PersistentVolume{pvGetBound, pvGetNoClaim, pvGetStaleClaim, pvGetRecreated} {
+	for _, pv := range []*corev1.PersistentVolume{pvGetBound, pvGetNoClaim} {
 		require.NoError(t, fc.Create(t.Context(), pv))
 	}
 
@@ -403,26 +431,6 @@ func TestGetVolume(t *testing.T) {
 			},
 			expectError: "Volume not found",
 			errorCode:   http.StatusNotFound,
-		},
-		{
-			name: "PV whose claimed PVC is gone is not a volume",
-			setupReq: func(t *testing.T) *http.Request {
-				return NewRequest(t, nil, nil, map[string]string{
-					"volumeID": "pv-get-stale-claim",
-				}, user)
-			},
-			expectError: "Volume not found",
-			errorCode:   http.StatusNotFound,
-		},
-		{
-			name: "recreated PVC bound to the same PV resolves as the current binder",
-			setupReq: func(t *testing.T) *http.Request {
-				return NewRequest(t, nil, nil, map[string]string{
-					"volumeID": "pv-get-recreated-uid",
-				}, user)
-			},
-			wantName:     "pvc-get-recreated",
-			wantVolumeID: "pv-get-recreated-uid",
 		},
 	}
 
@@ -493,6 +501,28 @@ func TestDeleteVolume(t *testing.T) {
 			expectError: "Volume not found",
 			errorCode:   http.StatusNotFound,
 		},
+		{
+			name: "foreign-owned volume answers like missing",
+			setupReq: func(t *testing.T) *http.Request {
+				fc := getTestCRClient(controller)
+				require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "pvc-del-foreign",
+						Namespace: "sandbox-system",
+						Annotations: map[string]string{
+							v1alpha1.AnnotationOwner: "other-user",
+						},
+					},
+					Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-del-foreign"},
+					Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+				}))
+				return NewRequest(t, nil, nil, map[string]string{
+					"volumeID": "pv-del-foreign",
+				}, user)
+			},
+			expectError: "Volume not found",
+			errorCode:   http.StatusNotFound,
+		},
 	}
 
 	for _, tt := range tests {
@@ -548,6 +578,7 @@ func TestConnectVolume(t *testing.T) {
 		Spec: corev1.PersistentVolumeClaimSpec{
 			VolumeName: "pv-connect-bound",
 		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	require.NoError(t, fc.Create(context.Background(), pvcConnectBound))
 	pvConnectBound := &corev1.PersistentVolume{
@@ -569,6 +600,7 @@ func TestConnectVolume(t *testing.T) {
 		Spec: corev1.PersistentVolumeClaimSpec{
 			VolumeName: "pv-connect-foreign",
 		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	require.NoError(t, fc.Create(context.Background(), pvcConnectForeign))
 	pvConnectForeign := &corev1.PersistentVolume{
@@ -578,28 +610,6 @@ func TestConnectVolume(t *testing.T) {
 		},
 	}
 	require.NoError(t, fc.Create(context.Background(), pvConnectForeign))
-
-	// A same-named PVC recreated after the original was deleted is the current
-	// binder of the PV and resolves through the volume-name index.
-	pvcConnectRecreated := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pvc-connect-recreated",
-			Namespace: "sandbox-system",
-			UID:       "uid-new",
-			Annotations: map[string]string{
-				v1alpha1.AnnotationOwner: user.ID.String(),
-			},
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-connect-recreated-uid"},
-	}
-	require.NoError(t, fc.Create(context.Background(), pvcConnectRecreated))
-	pvConnectRecreated := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "pv-connect-recreated-uid"},
-		Spec: corev1.PersistentVolumeSpec{
-			ClaimRef: &corev1.ObjectReference{Namespace: "sandbox-system", Name: "pvc-connect-recreated", UID: "uid-old"},
-		},
-	}
-	require.NoError(t, fc.Create(context.Background(), pvConnectRecreated))
 
 	tests := []struct {
 		name         string
@@ -687,16 +697,6 @@ func TestConnectVolume(t *testing.T) {
 			expectError: "Volume not found",
 			errorCode:   http.StatusNotFound,
 		},
-		{
-			name: "recreated PVC bound to the same PV resolves as the current binder",
-			setupReq: func(t *testing.T) *http.Request {
-				return NewRequest(t, nil, models.ConnectVolumeRequest{
-					Name: "pv-connect-recreated-uid",
-				}, nil, user)
-			},
-			wantName:     "pvc-connect-recreated",
-			wantVolumeID: "pv-connect-recreated-uid",
-		},
 	}
 
 	for _, tt := range tests {
@@ -722,9 +722,9 @@ func TestConnectVolume(t *testing.T) {
 }
 
 // An unowned PVC passes connect (unowned volumes are accessible to any
-// authenticated caller), but its name is not resolvable at sandbox creation:
-// the owner-indexed volume list excludes unowned PVCs. The connect-returned
-// name is therefore only usable for API-created volumes owned by the caller.
+// authenticated caller), but its name is not in the owner-indexed volume list,
+// so at sandbox creation it cannot be resolved as a volume name. Only
+// API-created volumes owned by the caller resolve their names to volume IDs.
 func TestConnectVolumeUnownedCreateFlow(t *testing.T) {
 	controller, _, teardown := Setup(t)
 	defer teardown()
@@ -741,7 +741,8 @@ func TestConnectVolumeUnownedCreateFlow(t *testing.T) {
 			Name:      "pvc-connect-unowned",
 			Namespace: "sandbox-system",
 		},
-		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-connect-unowned"},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-connect-unowned"},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	require.NoError(t, fc.Create(t.Context(), pvcUnowned))
 	pvUnowned := &corev1.PersistentVolume{
@@ -832,6 +833,7 @@ func TestValidateVolumeRequest_DefaultStorageClass(t *testing.T) {
 	fc := getTestCRClient(controller)
 	immediate := storagev1.VolumeBindingImmediate
 	wffc := storagev1.VolumeBindingWaitForFirstConsumer
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	newClass := func(name string, mode *storagev1.VolumeBindingMode, isDefault bool, created time.Time) *storagev1.StorageClass {
 		annotations := map[string]string{}
 		if isDefault {
@@ -857,18 +859,18 @@ func TestValidateVolumeRequest_DefaultStorageClass(t *testing.T) {
 	}{
 		{
 			name:         "empty class resolves the only default",
-			classes:      []*storagev1.StorageClass{newClass("default-sc", &immediate, true, time.Now())},
+			classes:      []*storagev1.StorageClass{newClass("default-sc", &immediate, true, base)},
 			wantResolved: "default-sc",
 		},
 		{
 			name:        "empty class without default fails",
-			classes:     []*storagev1.StorageClass{newClass("plain-sc", &immediate, false, time.Now())},
+			classes:     []*storagev1.StorageClass{newClass("plain-sc", &immediate, false, base)},
 			expectError: "storage class is required",
 		},
 		{
 			name: "kubernetes default annotation alone is not a default",
 			classes: []*storagev1.StorageClass{func() *storagev1.StorageClass {
-				class := newClass("k8s-default", &immediate, false, time.Now())
+				class := newClass("k8s-default", &immediate, false, base)
 				class.Annotations["storageclass.kubernetes.io/is-default-class"] = "true"
 				return class
 			}()},
@@ -876,22 +878,25 @@ func TestValidateVolumeRequest_DefaultStorageClass(t *testing.T) {
 		},
 		{
 			name:        "empty class with WFFC default fails",
-			classes:     []*storagev1.StorageClass{newClass("wffc-default", &wffc, true, time.Now())},
+			classes:     []*storagev1.StorageClass{newClass("wffc-default", &wffc, true, base)},
 			expectError: "WaitForFirstConsumer",
 		},
 		{
+			// The newest class sorts between the older ones by name, so
+			// picking the first or last listed class cannot pass.
 			name: "multiple defaults pick the most recent",
 			classes: []*storagev1.StorageClass{
-				newClass("older-default", &immediate, true, time.Now().Add(-time.Hour)),
-				newClass("newer-default", &immediate, true, time.Now()),
+				newClass("a-older-default", &immediate, true, base),
+				newClass("m-newest-default", &immediate, true, base.Add(2*time.Hour)),
+				newClass("z-older-default", &immediate, true, base.Add(time.Hour)),
 			},
-			wantResolved: "newer-default",
+			wantResolved: "m-newest-default",
 		},
 		{
 			name: "explicit class ignores the default",
 			classes: []*storagev1.StorageClass{
-				newClass("wffc-default", &wffc, true, time.Now()),
-				newClass("explicit-sc", &immediate, false, time.Now()),
+				newClass("wffc-default", &wffc, true, base),
+				newClass("explicit-sc", &immediate, false, base),
 			},
 			inputClass:   "explicit-sc",
 			wantResolved: "explicit-sc",

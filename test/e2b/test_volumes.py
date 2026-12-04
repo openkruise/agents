@@ -53,6 +53,10 @@ def _unique_name():
     return f"e2e-vol-{uuid.uuid4().hex[:8]}"
 
 
+def _strict_volume_e2e():
+    return os.environ.get("VOLUME_E2E", "").lower() == "true"
+
+
 def _headers(config, api_key=None, size="1Gi", storage_class=STORAGE_CLASS,
              access_mode="ReadWriteOnce", wait_seconds="120"):
     headers = {
@@ -171,7 +175,7 @@ def require_volume_api(config):
     """Skip when the flag or the hostpath driver is absent, but fail in the
     dedicated volume workflow (VOLUME_E2E=true): there a disabled API or a
     missing StorageClass means a broken setup, not an optional feature."""
-    strict = os.environ.get("VOLUME_E2E", "").lower() == "true"
+    strict = _strict_volume_e2e()
 
     def absent(msg):
         if strict:
@@ -182,9 +186,23 @@ def require_volume_api(config):
     if resp.status_code == 404:
         absent("volume API disabled: deploy sandbox-manager with --e2b-enable-volume-api")
     assert resp.status_code == 200, f"GET /volumes returned {resp.status_code}: {resp.text}"
-    if _get_json("storageclass", STORAGE_CLASS) is None:
+    hostpath = _get_json("storageclass", STORAGE_CLASS)
+    if hostpath is None:
         absent(f"StorageClass {STORAGE_CLASS} missing: run hack/setup-volume-e2e.sh "
                "and apply test/e2b/assets/volume-storageclass.yaml")
+    defaults_sc = _get_json("storageclass", DEFAULTS_STORAGE_CLASS)
+    if defaults_sc is None:
+        absent(f"StorageClass {DEFAULTS_STORAGE_CLASS} missing: apply "
+               "test/e2b/assets/volume-storageclass.yaml")
+    if strict:
+        # Pin the declared fixture values so the default-class and annotation
+        # tests exercise known state instead of whatever the cluster has.
+        assert hostpath["metadata"].get("annotations", {}).get(
+            "e2b.agents.kruise.io/default-storage-class") == "true"
+        assert hostpath.get("volumeBindingMode") == "Immediate"
+        annotations = defaults_sc["metadata"].get("annotations", {})
+        assert annotations.get("e2b.agents.kruise.io/default-volume-size") == "2Gi"
+        assert annotations.get("e2b.agents.kruise.io/default-volume-access-mode") == "ReadOnlyMany"
 
 
 @pytest.fixture
@@ -335,6 +353,9 @@ def test_volume_create_default_storage_class(config, volume_cleanup):
 
     resp = _create_volume(config, name, storage_class=None)
     if not defaults:
+        if _strict_volume_e2e():
+            pytest.fail("VOLUME_E2E requires the default-marked StorageClass "
+                        "from test/e2b/assets/volume-storageclass.yaml")
         assert resp.status_code == 400, resp.text
         assert "no default StorageClass" in resp.json()["message"]
         assert _get_pvc(name) is None
@@ -342,10 +363,14 @@ def test_volume_create_default_storage_class(config, volume_cleanup):
     # The most recently created marked class wins.
     newest = max(defaults, key=lambda sc: sc["metadata"]["creationTimestamp"])
     if newest.get("volumeBindingMode") == "WaitForFirstConsumer":
+        if _strict_volume_e2e():
+            pytest.fail("VOLUME_E2E default StorageClass must use Immediate binding")
         assert resp.status_code == 400, resp.text
         assert "WaitForFirstConsumer" in resp.json()["message"]
         assert _get_pvc(name) is None
         return
+    if _strict_volume_e2e():
+        assert newest["metadata"]["name"] == STORAGE_CLASS
 
     assert resp.status_code == 201, resp.text
     pvc = _get_pvc(name)
@@ -360,8 +385,11 @@ def test_volume_create_storage_class_defaults(config, volume_cleanup):
     """Omitted size/access-mode headers fall back to StorageClass annotations."""
     sc = _get_json("storageclass", DEFAULTS_STORAGE_CLASS)
     if sc is None:
-        pytest.skip(f"StorageClass {DEFAULTS_STORAGE_CLASS} missing: apply "
-                    "test/e2b/assets/volume-storageclass.yaml")
+        msg = (f"StorageClass {DEFAULTS_STORAGE_CLASS} missing: apply "
+               "test/e2b/assets/volume-storageclass.yaml")
+        if _strict_volume_e2e():
+            pytest.fail(msg)
+        pytest.skip(msg)
     annotations = sc["metadata"].get("annotations", {})
     want_size = annotations["e2b.agents.kruise.io/default-volume-size"]
     want_mode = annotations["e2b.agents.kruise.io/default-volume-access-mode"]

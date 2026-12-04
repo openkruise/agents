@@ -149,7 +149,8 @@ func (i *Infra) ListVolumes(ctx context.Context, opts infra.ListVolumesOptions) 
 // getVolumePVC resolves the PVC bound to the PV named volumeID within the
 // caller's namespace through the PVC volume-name index. Volumes are
 // PVC-created; a PV without a bound PVC in the namespace is not a volume and
-// yields an ErrorNotFound domain error.
+// yields an ErrorNotFound domain error. Multiple bound PVCs naming the same PV
+// are ambiguous and yield an error instead of an order-dependent pick.
 func (i *Infra) getVolumePVC(ctx context.Context, namespace, volumeID string) (*corev1.PersistentVolumeClaim, error) {
 	pvcList := &corev1.PersistentVolumeClaimList{}
 	if err := i.Cache.GetClient().List(ctx, pvcList,
@@ -160,6 +161,9 @@ func (i *Infra) getVolumePVC(ctx context.Context, namespace, volumeID string) (*
 	}
 	if len(pvcList.Items) == 0 {
 		return nil, managererrors.NewError(managererrors.ErrorNotFound, "volume not found: %s", volumeID)
+	}
+	if len(pvcList.Items) > 1 {
+		return nil, managererrors.NewError(managererrors.ErrorInternal, "volume %s is claimed by multiple bound PVCs; binding is ambiguous", volumeID)
 	}
 	return &pvcList.Items[0], nil
 }
@@ -193,7 +197,9 @@ func (i *Infra) GetVolume(ctx context.Context, opts infra.GetVolumeOptions) (*in
 
 // DeleteVolume deletes a volume by volumeID (PV Name), resolving the PVC
 // through the same volume-name index lookup as GetVolume within the caller's
-// namespace.
+// namespace. Ownership is re-checked on the resolved PVC and the delete carries
+// UID/resourceVersion preconditions, so a claim replaced or re-owned after the
+// caller's authorization snapshot is never deleted.
 func (i *Infra) DeleteVolume(ctx context.Context, opts infra.DeleteVolumeOptions) error {
 	log := klog.FromContext(ctx)
 	log.V(logs.DebugLogLevel).Info("delete volume", "volumeID", opts.VolumeID, "namespace", opts.Namespace, "userId", opts.UserID)
@@ -206,8 +212,17 @@ func (i *Infra) DeleteVolume(ctx context.Context, opts infra.DeleteVolumeOptions
 		return err
 	}
 
-	// Delete the PVC, ignore NotFound error to handle race conditions
-	if err := client.IgnoreNotFound(i.Cache.GetClient().Delete(ctx, pvc)); err != nil {
+	if owner := pvc.GetAnnotations()[agentsv1alpha1.AnnotationOwner]; owner != "" && owner != opts.UserID {
+		log.Info("volume delete denied: owner mismatch", "volumeID", opts.VolumeID, "namespace", opts.Namespace, "owner", owner, "user", opts.UserID)
+		return managererrors.NewError(managererrors.ErrorNotAllowed, "volume %s is owned by another user", opts.VolumeID)
+	}
+
+	// Delete the resolved PVC with preconditions so a replacement or concurrent
+	// update since the lookup aborts the delete; ignore NotFound for races where
+	// the PVC is already gone.
+	uid, resourceVersion := pvc.UID, pvc.ResourceVersion
+	err = i.Cache.GetClient().Delete(ctx, pvc, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion})
+	if client.IgnoreNotFound(err) != nil {
 		log.Error(err, "Failed to delete PVC", "name", pvc.Name, "namespace", opts.Namespace)
 		return fmt.Errorf("failed to delete PVC: %w", err)
 	}

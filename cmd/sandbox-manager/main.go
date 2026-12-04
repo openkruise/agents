@@ -462,6 +462,7 @@ func main() {
 			Quota:                           quotaOpts,
 			TrafficAccessToken:              trafficTokenOpts,
 			EnableDeprecatedResponseMetrics: enableDeprecatedResponseMetrics,
+			EnableVolumeAPI:                 e2bEnableVolumeAPI,
 		},
 		RuntimeTLSBundle:  runtimeTLSBundle,
 		PeerSecurity:      peerSecurity,

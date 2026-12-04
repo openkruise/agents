@@ -136,8 +136,17 @@ type Cache struct {
 	controllers   *controllers.CacheControllerHandlers
 	health        *InformerHealth
 
+	volumeInformers bool
+
 	sandboxEventRegistrationMu sync.RWMutex
 	sandboxEventRegistrations  map[SandboxEventHandlerRegistration]struct{}
+}
+
+// WithVolumeInformers enables eager PV and StorageClass informer startup for
+// the volume API; without it those informers stay lazy.
+func (c *Cache) WithVolumeInformers() *Cache {
+	c.volumeInformers = true
+	return c
 }
 
 // BuildCacheConfig creates the informer filter configuration for the cache.
@@ -330,8 +339,12 @@ func (c *Cache) Run(ctx context.Context) error {
 		// gate — so that read blocks on a full list-and-sync, and a missing
 		// RBAC grant would surface only then instead of as a startup failure.
 		// Pods feed TrafficPolicy reconcile; PVs and StorageClasses feed the
-		// volume API.
-		for _, obj := range []ctrlclient.Object{&corev1.Pod{}, &corev1.PersistentVolume{}, &storagev1.StorageClass{}} {
+		// volume API and are only pre-warmed when it is enabled.
+		prewarm := []ctrlclient.Object{&corev1.Pod{}}
+		if c.volumeInformers {
+			prewarm = append(prewarm, &corev1.PersistentVolume{}, &storagev1.StorageClass{})
+		}
+		for _, obj := range prewarm {
 			if _, err := cache.GetInformer(ctx, obj); err != nil {
 				cancel()
 				return fmt.Errorf("failed to start %T informer: %w", obj, err)

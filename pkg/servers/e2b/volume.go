@@ -19,6 +19,7 @@ package e2b
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -60,6 +61,13 @@ func (sc *Controller) CreateVolume(r *http.Request) (web.ApiResponse[*models.Vol
 	// Parse request body and headers
 	req, parseErr := sc.parseCreateVolumeRequest(ctx, r)
 	if parseErr != nil {
+		if errors.Is(parseErr, errStorageClassBackend) {
+			log.Error(parseErr, "Failed to resolve storage class")
+			return web.ApiResponse[*models.Volume]{}, &web.ApiError{
+				Code:    http.StatusInternalServerError,
+				Message: "Failed to resolve storage class",
+			}
+		}
 		return web.ApiResponse[*models.Volume]{}, &web.ApiError{
 			Code:    http.StatusBadRequest,
 			Message: parseErr.Error(),
@@ -161,6 +169,10 @@ func validateAccessMode(accessMode string) error {
 	}
 }
 
+// errStorageClassBackend marks storage-class resolution failures caused by
+// backend reads, which must surface as 500 rather than 400.
+var errStorageClassBackend = errors.New("storage class backend failure")
+
 // getStorageClass resolves the effective storage class: an empty name resolves
 // the cluster's default class, otherwise the named class is read through the
 // manager. Validation of the resolved class belongs to validateVolumeRequest.
@@ -174,7 +186,7 @@ func (sc *Controller) getStorageClass(ctx context.Context, storageClassName stri
 		if apierrors.IsNotFound(err) {
 			return nil, fmt.Errorf("storage class %q not found", storageClassName)
 		}
-		return nil, fmt.Errorf("failed to get storage class %q: %w", storageClassName, err)
+		return nil, fmt.Errorf("%w: failed to get storage class %q: %w", errStorageClassBackend, storageClassName, err)
 	}
 	return class, nil
 }
@@ -205,7 +217,7 @@ func applyStorageClassDefaults(request *models.NewVolumeRequest, class *storagev
 func (sc *Controller) defaultStorageClass(ctx context.Context) (*storagev1.StorageClass, error) {
 	list, err := sc.manager.ListStorageClasses(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list storage classes: %w", err)
+		return nil, fmt.Errorf("%w: failed to list storage classes: %w", errStorageClassBackend, err)
 	}
 	var latest *storagev1.StorageClass
 	for i := range list.Items {
@@ -418,7 +430,10 @@ func (sc *Controller) DeleteVolume(r *http.Request) (web.ApiResponse[struct{}], 
 
 	if err := sc.manager.DeleteVolume(ctx, namespace, volumeID, user.ID.String()); err != nil {
 		log.Error(err, "Failed to delete volume", "volumeID", volumeID, "namespace", namespace)
-		if managererrors.GetErrCode(err) == managererrors.ErrorNotFound {
+		switch managererrors.GetErrCode(err) {
+		case managererrors.ErrorNotFound, managererrors.ErrorNotAllowed:
+			// Foreign-owned volumes answer like missing ones so deletion
+			// cannot probe other users' volumes.
 			return web.ApiResponse[struct{}]{}, &web.ApiError{
 				Code:    http.StatusNotFound,
 				Message: "Volume not found",

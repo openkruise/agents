@@ -868,17 +868,74 @@ func TestParseCreateSandboxRequest(t *testing.T) {
 				{"name":"pv-oss-002","path":"/models"}
 			]
 		}`
-		req := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(body))
-		got, apiErr := ctrl.parseCreateSandboxRequest(req)
-		require.Nil(t, apiErr)
-		require.Len(t, got.VolumeMounts, 2)
-		assert.Equal(t, "pv-nas-001", got.VolumeMounts[0].Name)
-		assert.Equal(t, "/data", got.VolumeMounts[0].Path)
-		assert.Equal(t, "pv-oss-002", got.VolumeMounts[1].Name)
-		assert.Equal(t, "/models", got.VolumeMounts[1].Path)
-		// CSI mount configs are merged later by mergeVolumeMounts, which
-		// resolves volume names to volume IDs.
-		assert.Empty(t, got.Extensions.CSIMount.MountConfigs)
+		for _, enableVolumeAPI := range []bool{false, true} {
+			ctrl := &Controller{maxTimeout: 3600, enableVolumeAPI: enableVolumeAPI}
+			req := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(body))
+			got, apiErr := ctrl.parseCreateSandboxRequest(req)
+			require.Nil(t, apiErr)
+			require.Len(t, got.VolumeMounts, 2)
+			assert.Equal(t, "pv-nas-001", got.VolumeMounts[0].Name)
+			assert.Equal(t, "/data", got.VolumeMounts[0].Path)
+			assert.Equal(t, "pv-oss-002", got.VolumeMounts[1].Name)
+			assert.Equal(t, "/models", got.VolumeMounts[1].Path)
+			if enableVolumeAPI {
+				// CSI mount configs are merged later by mergeVolumeMounts, which
+				// resolves volume names to volume IDs.
+				assert.Empty(t, got.Extensions.CSIMount.MountConfigs)
+			} else {
+				// Legacy contract: names pass through verbatim as PV names.
+				assert.Equal(t, []agentsv1alpha1.CSIMountConfig{
+					{PvName: "pv-nas-001", MountPath: "/data"},
+					{PvName: "pv-oss-002", MountPath: "/models"},
+				}, got.Extensions.CSIMount.MountConfigs)
+			}
+		}
+	})
+
+	t.Run("legacy volumeMounts overwritten by metadata CSI configs", func(t *testing.T) {
+		ctrl := &Controller{maxTimeout: 3600}
+		for _, tt := range []struct {
+			name        string
+			body        string
+			wantConfigs []agentsv1alpha1.CSIMountConfig
+		}{
+			{
+				name: "multi-mount metadata replaces volumeMounts wholesale",
+				body: `{
+					"templateID":"t1",
+					"metadata":{"` + models.ExtensionKeyClaimWithCSIMount_MountConfig + `":` + fmt.Sprintf("%q", `[{"pvName":"metadata-pv","mountPath":"/data","subPath":"sub"}]`) + `},
+					"volumeMounts":[
+						{"name":"pv-nas-001","path":"/other"}
+					]
+				}`,
+				wantConfigs: []agentsv1alpha1.CSIMountConfig{
+					{PvName: "metadata-pv", MountPath: "/data", SubPath: "sub"},
+				},
+			},
+			{
+				name: "single-mount metadata replaces volumeMounts wholesale",
+				body: `{
+					"templateID":"t1",
+					"metadata":{
+						"` + models.ExtensionKeyClaimWithCSIMount_VolumeName + `":"metadata-pv",
+						"` + models.ExtensionKeyClaimWithCSIMount_MountPoint + `":"/data"
+					},
+					"volumeMounts":[
+						{"name":"pv-nas-001","path":"/other"}
+					]
+				}`,
+				wantConfigs: []agentsv1alpha1.CSIMountConfig{
+					{PvName: "metadata-pv", MountPath: "/data"},
+				},
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(tt.body))
+				got, apiErr := ctrl.parseCreateSandboxRequest(req)
+				require.Nil(t, apiErr)
+				assert.Equal(t, tt.wantConfigs, got.Extensions.CSIMount.MountConfigs)
+			})
+		}
 	})
 
 	t.Run("autoResume parsed from JSON body", func(t *testing.T) {
@@ -959,6 +1016,9 @@ func TestParseCreateSandboxRequest(t *testing.T) {
 func TestMergeVolumeMounts(t *testing.T) {
 	controller, _, teardown := Setup(t)
 	defer teardown()
+	// The merge only runs in CreateSandbox when the volume API is enabled;
+	// parse must leave volumeMounts unconverted for it.
+	controller.enableVolumeAPI = true
 
 	user := &models.CreatedTeamAPIKey{
 		ID:   keys.AdminKeyID,
@@ -978,7 +1038,8 @@ func TestMergeVolumeMounts(t *testing.T) {
 					v1alpha1.AnnotationOwner: user.ID.String(),
 				},
 			},
-			Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-data-001"},
+			Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-data-001"},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 		},
 		{
 			ObjectMeta: metav1.ObjectMeta{
@@ -988,7 +1049,8 @@ func TestMergeVolumeMounts(t *testing.T) {
 					v1alpha1.AnnotationOwner: user.ID.String(),
 				},
 			},
-			Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-models-002"},
+			Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-models-002"},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 		},
 	} {
 		require.NoError(t, fc.Create(t.Context(), pvc))
@@ -997,7 +1059,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 	require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "pv-unclaimed"},
 	}))
-	// A PVC that has not bound a PV yet must not resolve either.
+	// A PVC that has not bound a PV yet is not a volume and must not resolve.
 	require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pending-volume",
@@ -1006,6 +1068,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 				v1alpha1.AnnotationOwner: user.ID.String(),
 			},
 		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
 	}))
 
 	tests := []struct {
@@ -1092,7 +1155,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 			},
 		},
 		{
-			name: "PV without PVC is not resolvable",
+			name: "PV without PVC is not resolvable as a volume name",
 			body: `{
 				"templateID":"t1",
 				"volumeMounts":[
@@ -1114,18 +1177,18 @@ func TestMergeVolumeMounts(t *testing.T) {
 			errorCode:   http.StatusBadRequest,
 		},
 		{
-			name: "unbound PVC rejected",
+			name: "unbound PVC name rejected",
 			body: `{
 				"templateID":"t1",
 				"volumeMounts":[
 					{"name":"pending-volume","path":"/data"}
 				]
 			}`,
-			expectError: `volume "pending-volume" is not bound to a PV`,
+			expectError: `volume "pending-volume" not found`,
 			errorCode:   http.StatusBadRequest,
 		},
 		{
-			name: "metadata without pvName borrowing an unbound volume rejected",
+			name: "metadata without pvName cannot borrow an unbound volume",
 			body: `{
 				"templateID":"t1",
 				"metadata":{"` + models.ExtensionKeyClaimWithCSIMount_MountConfig + `":` + fmt.Sprintf("%q", `[{"mountPath":"/data"}]`) + `},
@@ -1133,7 +1196,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 					{"name":"pending-volume","path":"/data"}
 				]
 			}`,
-			expectError: `volume "pending-volume" is not bound to a PV`,
+			expectError: `volume "pending-volume" not found`,
 			errorCode:   http.StatusBadRequest,
 		},
 		{

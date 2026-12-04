@@ -20,6 +20,8 @@ import (
 	"context"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -123,6 +125,92 @@ func TestAddIndexesToCache(t *testing.T) {
 func TestAddIndexesToCache_NilCache(t *testing.T) {
 	if err := AddIndexesToCache(nil, false); err != nil {
 		t.Errorf("AddIndexesToCache(nil) error = %v, want nil", err)
+	}
+}
+
+func TestPVCIndexExtractors(t *testing.T) {
+	extract := func(field string, obj client.Object) []string {
+		for _, idx := range GetIndexFuncs() {
+			if _, ok := idx.Obj.(*corev1.PersistentVolumeClaim); ok && idx.FieldName == field {
+				return idx.Extract(obj)
+			}
+		}
+		t.Fatalf("no PVC index for field %q", field)
+		return nil
+	}
+	pvc := func(phase corev1.PersistentVolumeClaimPhase, owner, volumeName string) *corev1.PersistentVolumeClaim {
+		p := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "vol", Namespace: "sandbox-system"},
+			Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: volumeName},
+			Status:     corev1.PersistentVolumeClaimStatus{Phase: phase},
+		}
+		if owner != "" {
+			p.Annotations = map[string]string{agentsv1alpha1.AnnotationOwner: owner}
+		}
+		return p
+	}
+
+	tests := []struct {
+		name       string
+		field      string
+		obj        client.Object
+		wantValues []string
+	}{
+		{
+			name:       "bound PVC with owner is user-indexed",
+			field:      IndexUser,
+			obj:        pvc(corev1.ClaimBound, "user-1", "pv-1"),
+			wantValues: []string{"user-1"},
+		},
+		{
+			name:  "pending PVC with owner is not user-indexed",
+			field: IndexUser,
+			obj:   pvc(corev1.ClaimPending, "user-1", "pv-1"),
+		},
+		{
+			name:  "bound PVC without owner is not user-indexed",
+			field: IndexUser,
+			obj:   pvc(corev1.ClaimBound, "", "pv-1"),
+		},
+		{
+			name:       "bound PVC with volume name is volume-name-indexed",
+			field:      IndexVolumeName,
+			obj:        pvc(corev1.ClaimBound, "user-1", "pv-1"),
+			wantValues: []string{"pv-1"},
+		},
+		{
+			name:  "pending PVC with volume name is not volume-name-indexed",
+			field: IndexVolumeName,
+			obj:   pvc(corev1.ClaimPending, "user-1", "pv-1"),
+		},
+		{
+			name:  "bound PVC without volume name is not volume-name-indexed",
+			field: IndexVolumeName,
+			obj:   pvc(corev1.ClaimBound, "user-1", ""),
+		},
+		{
+			name:  "lost PVC is not indexed",
+			field: IndexVolumeName,
+			obj:   pvc(corev1.ClaimLost, "user-1", "pv-1"),
+		},
+		{
+			name:  "non-PVC object is not indexed",
+			field: IndexUser,
+			obj:   &agentsv1alpha1.Sandbox{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := extract(tt.field, tt.obj)
+			if len(got) != len(tt.wantValues) {
+				t.Fatalf("Extract() = %v, want %v", got, tt.wantValues)
+			}
+			for i := range got {
+				if got[i] != tt.wantValues[i] {
+					t.Errorf("Extract()[%d] = %q, want %q", i, got[i], tt.wantValues[i])
+				}
+			}
+		})
 	}
 }
 

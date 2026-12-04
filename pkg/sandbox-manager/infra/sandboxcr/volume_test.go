@@ -25,12 +25,15 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
+	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
 
@@ -202,6 +205,9 @@ func TestGetVolume(t *testing.T) {
 		Spec: corev1.PersistentVolumeClaimSpec{
 			VolumeName: "pv-cross-ns",
 		},
+		Status: corev1.PersistentVolumeClaimStatus{
+			Phase: corev1.ClaimBound,
+		},
 	}
 	pvcBound := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -232,7 +238,8 @@ func TestGetVolume(t *testing.T) {
 				agentsv1alpha1.AnnotationOwner: "other-user",
 			},
 		},
-		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-foreign"},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-foreign"},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	pvRecreatedUID := &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "pv-recreated-uid"},
@@ -246,7 +253,8 @@ func TestGetVolume(t *testing.T) {
 			Namespace: "sandbox-system",
 			UID:       "uid-new",
 		},
-		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-recreated-uid"},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-recreated-uid"},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	pvReboundName := &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "pv-rebound-name"},
@@ -259,19 +267,37 @@ func TestGetVolume(t *testing.T) {
 			Name:      "pvc-rebound",
 			Namespace: "sandbox-system",
 		},
-		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-other"},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-other"},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
-	for _, obj := range []client.Object{pvNoClaim, pvBound, pvStaleClaim, pvCrossNS, pvcBound, pvcForeign, pvcCrossNS, pvRecreatedUID, pvcRecreated, pvReboundName, pvcRebound} {
+	pvcAmbiguous1 := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pvc-ambiguous-1",
+			Namespace: "sandbox-system",
+		},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-ambiguous"},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	pvcAmbiguous2 := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pvc-ambiguous-2",
+			Namespace: "sandbox-system",
+		},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-ambiguous"},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	for _, obj := range []client.Object{pvNoClaim, pvBound, pvStaleClaim, pvCrossNS, pvcBound, pvcForeign, pvcCrossNS, pvRecreatedUID, pvcRecreated, pvReboundName, pvcRebound, pvcAmbiguous1, pvcAmbiguous2} {
 		require.NoError(t, fakeClient.Create(context.Background(), obj))
 	}
 
 	tests := []struct {
-		name         string
-		volumeID     string
-		userID       string
-		wantName     string
-		wantNotFound bool
-		wantDenied   bool
+		name          string
+		volumeID      string
+		userID        string
+		wantName      string
+		wantNotFound  bool
+		wantDenied    bool
+		wantAmbiguous bool
 	}{
 		{
 			name:         "volume not found",
@@ -321,6 +347,12 @@ func TestGetVolume(t *testing.T) {
 			userID:       "user-1",
 			wantNotFound: true,
 		},
+		{
+			name:          "multiple bound PVCs for one PV is ambiguous",
+			volumeID:      "pv-ambiguous",
+			userID:        "user-1",
+			wantAmbiguous: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -331,6 +363,11 @@ func TestGetVolume(t *testing.T) {
 				UserID:    tt.userID,
 			}
 			info, err := i.GetVolume(context.Background(), opts)
+			if tt.wantAmbiguous {
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), "ambiguous")
+				return
+			}
 			if tt.wantNotFound {
 				assert.Error(t, err)
 				assert.Contains(t, err.Error(), "volume not found")
@@ -365,7 +402,7 @@ func TestDeleteVolume(t *testing.T) {
 		assert.Contains(t, err.Error(), "volume not found")
 	})
 
-	t.Run("volume deleted regardless of ownership", func(t *testing.T) {
+	t.Run("foreign-owned volume delete denied", func(t *testing.T) {
 		pvc := &corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "pvc-del-other",
@@ -383,6 +420,7 @@ func TestDeleteVolume(t *testing.T) {
 					},
 				},
 			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 		}
 		require.NoError(t, fakeClient.Create(context.Background(), pvc))
 		require.NoError(t, fakeClient.Create(context.Background(), &corev1.PersistentVolume{
@@ -398,7 +436,11 @@ func TestDeleteVolume(t *testing.T) {
 			UserID:    "user-1",
 		}
 		err := i.DeleteVolume(context.Background(), opts)
-		assert.NoError(t, err)
+		assert.Error(t, err)
+		assert.Equal(t, managererrors.ErrorNotAllowed, managererrors.GetErrCode(err))
+		assert.Contains(t, err.Error(), "owned by another user")
+		got := &corev1.PersistentVolumeClaim{}
+		require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pvc), got))
 	})
 
 	t.Run("volume deleted successfully by owner", func(t *testing.T) {
@@ -419,6 +461,7 @@ func TestDeleteVolume(t *testing.T) {
 					},
 				},
 			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 		}
 		require.NoError(t, fakeClient.Create(context.Background(), pvc))
 		require.NoError(t, fakeClient.Create(context.Background(), &corev1.PersistentVolume{
@@ -437,7 +480,7 @@ func TestDeleteVolume(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	t.Run("volume deleted with empty UserID skips ownership check", func(t *testing.T) {
+	t.Run("empty UserID cannot delete an owned volume", func(t *testing.T) {
 		pvc := &corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "pvc-del-no-user",
@@ -455,6 +498,7 @@ func TestDeleteVolume(t *testing.T) {
 					},
 				},
 			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 		}
 		require.NoError(t, fakeClient.Create(context.Background(), pvc))
 		require.NoError(t, fakeClient.Create(context.Background(), &corev1.PersistentVolume{
@@ -470,7 +514,86 @@ func TestDeleteVolume(t *testing.T) {
 			UserID:    "",
 		}
 		err := i.DeleteVolume(context.Background(), opts)
-		assert.NoError(t, err)
+		assert.Error(t, err)
+		assert.Equal(t, managererrors.ErrorNotAllowed, managererrors.GetErrCode(err))
+		got := &corev1.PersistentVolumeClaim{}
+		require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pvc), got))
+	})
+
+	t.Run("unowned volume deletable by any caller", func(t *testing.T) {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pvc-del-unowned",
+				Namespace: "sandbox-system",
+			},
+			Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-del-unowned"},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		require.NoError(t, fakeClient.Create(context.Background(), pvc))
+
+		opts := infra.DeleteVolumeOptions{
+			Namespace: "sandbox-system",
+			VolumeID:  "pv-del-unowned",
+			UserID:    "user-1",
+		}
+		require.NoError(t, i.DeleteVolume(context.Background(), opts))
+		got := &corev1.PersistentVolumeClaim{}
+		err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pvc), got)
+		assert.True(t, apierrors.IsNotFound(err))
+	})
+
+	t.Run("replaced claim survives delete", func(t *testing.T) {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pvc-del-replaced",
+				Namespace: "sandbox-system",
+				UID:       "uid-old",
+				Annotations: map[string]string{
+					agentsv1alpha1.AnnotationOwner: "user-1",
+				},
+			},
+			Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-del-replaced"},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		require.NoError(t, fakeClient.Create(context.Background(), pvc))
+
+		// Replace the PVC between the lookup and the delete so the stale
+		// delete must abort. The fake client only enforces ResourceVersion
+		// preconditions, so bump the replacement's RV with an update to make
+		// the stale delete conflict.
+		replacingClient := interceptor.NewClient(fakeClient.(client.WithWatch), interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == "pvc-del-replaced" {
+					replacement := pvc.DeepCopy()
+					replacement.UID = "uid-new"
+					replacement.ResourceVersion = ""
+					if err := c.Delete(ctx, obj); err != nil {
+						return err
+					}
+					if err := c.Create(ctx, replacement); err != nil {
+						return err
+					}
+					replacement.Labels = map[string]string{"replaced": "true"}
+					if err := c.Update(ctx, replacement); err != nil {
+						return err
+					}
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		})
+		racyInfra := &Infra{Cache: &apiReaderOverrideCache{Provider: c, client: replacingClient}}
+
+		opts := infra.DeleteVolumeOptions{
+			Namespace: "sandbox-system",
+			VolumeID:  "pv-del-replaced",
+			UserID:    "user-1",
+		}
+		err := racyInfra.DeleteVolume(context.Background(), opts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to delete PVC")
+		got := &corev1.PersistentVolumeClaim{}
+		require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pvc), got))
+		assert.Equal(t, "uid-new", string(got.UID))
 	})
 }
 
@@ -498,6 +621,7 @@ func TestListVolumes(t *testing.T) {
 					},
 				},
 			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 		}
 		pvc2 := &corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{
@@ -516,6 +640,7 @@ func TestListVolumes(t *testing.T) {
 					},
 				},
 			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 		}
 		pvc3 := &corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{
@@ -534,10 +659,26 @@ func TestListVolumes(t *testing.T) {
 					},
 				},
 			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		// A pending PVC owned by the same user must not be listed.
+		pvcPending := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vol-pending",
+				Namespace: "sandbox-system",
+				Annotations: map[string]string{
+					agentsv1alpha1.AnnotationOwner: "user-1",
+				},
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				VolumeName: "pv-pending",
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
 		}
 		require.NoError(t, fakeClient.Create(context.Background(), pvc1))
 		require.NoError(t, fakeClient.Create(context.Background(), pvc2))
 		require.NoError(t, fakeClient.Create(context.Background(), pvc3))
+		require.NoError(t, fakeClient.Create(context.Background(), pvcPending))
 
 		opts := infra.ListVolumesOptions{
 			Namespace: "sandbox-system",

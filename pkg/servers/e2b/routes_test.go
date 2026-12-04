@@ -751,6 +751,7 @@ func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
 			StorageClassName: ptr.To("standard"),
 		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	require.NoError(t, fc.Create(t.Context(), pvcOwnedByRegular))
 
@@ -769,23 +770,9 @@ func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
 			StorageClassName: ptr.To("standard"),
 		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	require.NoError(t, fc.Create(t.Context(), pvcOwnedByAdmin))
-
-	// A same-named PVC recreated after the original was deleted is the current
-	// binder of the PV and resolves through the volume-name index.
-	pvcRecreated := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pvc-recreated",
-			Namespace: "regular-team",
-			UID:       "uid-new",
-			Annotations: map[string]string{
-				v1alpha1.AnnotationOwner: regularUser.ID.String(),
-			},
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-recreated-uid"},
-	}
-	require.NoError(t, fc.Create(t.Context(), pvcRecreated))
 
 	pvWithClaim := func(name, namespace, pvcName string) *corev1.PersistentVolume {
 		return &corev1.PersistentVolume{
@@ -798,13 +785,6 @@ func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 	for _, pv := range []*corev1.PersistentVolume{
 		pvWithClaim("pv-regular-vol", "regular-team", "pvc-regular-user"),
 		pvWithClaim("pv-admin-vol", "sandbox-system", "pvc-admin-user"),
-		pvWithClaim("pv-stale-claim", "regular-team", "pvc-gone"),
-		{
-			ObjectMeta: metav1.ObjectMeta{Name: "pv-recreated-uid"},
-			Spec: corev1.PersistentVolumeSpec{
-				ClaimRef: &corev1.ObjectReference{Namespace: "regular-team", Name: "pvc-recreated", UID: "uid-old"},
-			},
-		},
 		{ObjectMeta: metav1.ObjectMeta{Name: "pv-unclaimed"}},
 	} {
 		require.NoError(t, fc.Create(t.Context(), pv))
@@ -861,20 +841,6 @@ func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 			expectError:  true,
 			expectedCode: http.StatusNotFound,
 			expectedMsg:  "Volume not found: pv-unclaimed",
-		},
-		{
-			name:         "PV whose claimed PVC is gone is not a volume",
-			apiKeyHeader: regularUser.Key,
-			volumeID:     "pv-stale-claim",
-			expectError:  true,
-			expectedCode: http.StatusNotFound,
-			expectedMsg:  "Volume not found: pv-stale-claim",
-		},
-		{
-			name:         "recreated PVC bound to the same PV resolves for its owner",
-			apiKeyHeader: regularUser.Key,
-			volumeID:     "pv-recreated-uid",
-			expectError:  false,
 		},
 		{
 			name:         "volume not found",

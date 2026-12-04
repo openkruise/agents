@@ -71,7 +71,9 @@ omitted, the request resolves the default StorageClass marked with the
 marked classes the most recently created wins. The Kubernetes
 `storageclass.kubernetes.io/is-default-class` annotation is deliberately not
 consulted, so the volume default is independent of the cluster's PVC
-defaulting. No marked class fails the request with `400`. The resolved class
+defaulting. No marked class fails the request with `400`. A failed
+StorageClass read (Get or List backend error) is a server-side failure and
+maps to `500`, not `400`. The resolved class
 is written back into the request and subject to the same
 WaitForFirstConsumer rejection as an explicit class.
 
@@ -87,7 +89,9 @@ class, including one resolved through the default-storage-class annotation.
 ### Get by PV name
 
 All volume operations only consider PVC-created volumes: a PV without a
-bound PVC is not a volume. `GET /volumes/{volumeID}` lists
+bound PVC is not a volume. Both PVC field indexes (owner and volume name)
+only contain claims whose `status.phase` is `Bound`, so a pending claim is
+neither listed nor resolvable. `GET /volumes/{volumeID}` lists
 PersistentVolumeClaims in the caller's namespace through the informer-backed
 `volumeName` index (`spec.volumeName` equal to the volumeID). The returned
 `volumeID` is the PV name and the returned `name` is the PVC name. A volumeID
@@ -95,7 +99,9 @@ with no bound PVC in the caller's namespace returns `404`, whether the PV is
 missing, unbound, or its PVC lives in another namespace. The PVC's
 `spec.volumeName` is the authoritative binding, so a same-named PVC recreated
 after the original was deleted resolves as the current binder of the PV; no
-PV claimRef inspection is involved.
+PV claimRef inspection is involved. If more than one bound PVC in the
+caller's namespace claims the same PV, the binding is ambiguous and the
+lookup fails with an internal error rather than picking an arbitrary claim.
 
 Ownership is enforced inside Infra's `GetVolume`, which takes the caller's
 user ID with the lookup: after resolving the PVC through the volume-name
@@ -106,7 +112,11 @@ considered unowned and accessible to any authenticated caller.
 
 `DELETE /volumes/{volumeID}` resolves the PVC through the same helper and
 deletes it, so get, connect, ownership, and delete all agree on which
-object a volumeID refers to.
+object a volumeID refers to. The resolved PVC's owner is re-checked at
+delete time (a foreign owner is denied and answered with the same `404` as
+a missing volume), and the delete carries UID and resourceVersion
+preconditions so a claim replaced or updated since the lookup aborts the
+delete instead of removing someone else's replacement.
 
 ### Volume connect
 
@@ -136,11 +146,15 @@ extension (a JSON array of `CSIMountConfig`). Previously the metadata
 overwrote the converted `volumeMounts` wholesale.
 
 `volumeMounts[].name` is the volume **name**, while CSI mount configs
-require the volume **ID** (the underlying PV name). The merge resolves each
+require the volume **ID** (the underlying PV name). The merge runs only
+when `--e2b-enable-volume-api` is enabled; with the flag disabled,
+`volumeMounts` keep the legacy contract of passing `name` through verbatim
+as a PV name, and metadata CSI configs still overwrite the converted
+`volumeMounts` wholesale. When enabled, the merge resolves each
 referenced volume name to its volume ID through the caller's PVC-created
-volume list; only volumes whose PVC is already bound to a PV resolve. An
-unbound PVC fails the request with `400` ("not bound to a PV"), and an
-unknown name fails with `400` ("not found"). The merged contract is:
+volume list, which only contains `Bound` PVCs. An unknown name — including
+a PVC that is not yet bound — fails the request with `400` ("not found").
+The merged contract is:
 
 1. Metadata extensions are parsed first into CSI mount configs.
 2. A metadata config without `pvName` borrows the resolved volume ID of the
@@ -176,22 +190,32 @@ with `404` before any deletion.
 
 ## Compatibility
 
-The flag defaults to `false`, preserving the current disabled behavior.
-Enabling it restores previously shipped endpoint paths. The merge change
-only affects requests that supply both inputs; single-input requests behave
-as before. `GET` and `DELETE /volumes/{volumeID}` resolve the PVC by the
+The flag defaults to `false`, preserving the current disabled behavior
+end to end: `volumeMounts` names still pass through verbatim as PV names
+and metadata CSI configs still overwrite them wholesale. Enabling it
+restores previously shipped endpoint paths and switches `volumeMounts` to
+volume-name resolution: requests that supply both inputs get the merge
+semantics above, and `volumeMounts`-only requests must reference the
+caller's own bound volumes — a raw PV name that is not one of them is
+rejected with `400`. Callers that mount pre-provisioned PVs by name should
+keep using the metadata extension, which is unchanged in both modes.
+`GET` and `DELETE /volumes/{volumeID}` resolve the PVC by the
 volume-name index scoped to the caller's namespace; both require a bound
 PVC, so a PV without a matching PVC returns `404` on both. `GET /volumes`
-(list) keeps the PVC owner-index lookup.
+(list) keeps the PVC owner-index lookup. The shared cache pre-warms the PV
+and StorageClass informers at startup only when the flag is enabled, so
+disabled deployments keep their existing informer set and RBAC surface.
 
 ## Test Plan
 
 - Unit tests for `ConnectVolume` (auth, body/name validation, not-found,
   success) and route gating on both prefixes.
 - Table tests for storage-class resolution: an empty header resolves the
-  default class (most recent when several are default), a missing or
-  WaitForFirstConsumer default fails with `400`, and an explicit class
-  bypasses the default.
+  default class (most recent when several are default, with the newest
+  class sorting between older ones by name), a missing or
+  WaitForFirstConsumer default fails with `400`, an explicit class
+  bypasses the default, and injected Get/List backend failures fail with
+  `500`.
 - Table tests for storage-class default annotations: omitted size and access
   mode are filled from the annotations, explicit headers win, invalid or
   non-positive annotation values fail with `400`, and omitted fields without
@@ -201,11 +225,21 @@ PVC, so a PV without a matching PVC returns `404` on both. `GET /volumes`
   metadata config without `pvName` borrows the resolved volume ID on the
   same path, and unknown names, PVs without a PVC, unbound PVCs, and a
   metadata config without `pvName` and no matching mount return `400`.
+  With the flag disabled, parse tests assert the legacy verbatim PV-name
+  pass-through and the wholesale metadata overwrite.
 - Table tests for the index-based get with owner enforcement: owned volume
   resolves for its owner, foreign-owned volume yields a nil result without
   error, PVC outside the caller's namespace, PV without a bound PVC,
-  recreated same-named PVC resolving as the current binder, missing volume,
-  and unowned-PVC access through the API-key middleware.
+  recreated same-named PVC resolving as the current binder, multiple bound
+  PVCs for one PV failing as ambiguous, missing volume, and unowned-PVC
+  access through the API-key middleware.
+- Delete tests: owner delete succeeds, foreign-owned and empty-user deletes
+  are denied and leave the PVC intact, unowned PVCs are deletable by any
+  caller, and a claim replaced between lookup and delete survives the
+  precondition-guarded delete.
+- Cache startup tests assert the pre-warmed informer set per flag mode:
+  Pod only when the volume API is disabled, Pod plus PV and StorageClass
+  when enabled.
 - E2E suite `test/e2b/test_volumes.py` (workflow `e2e-e2b-volume.yaml`,
   kind + csi-driver-host-path, manager deployed with
   `--e2b-enable-volume-api`): create/list/get/connect/delete lifecycle with
@@ -214,5 +248,8 @@ PVC, so a PV without a matching PVC returns `404` on both. `GET /volumes`
   unowned-PVC connect, cross-user `404` isolation, and flag gating by
   toggling the deployment argument at runtime. Under `VOLUME_E2E=true` a
   disabled API or a missing hostpath StorageClass fails the suite instead of
-  skipping, so the dedicated workflow cannot pass green with the feature
-  absent. No sandbox is created and no volume is mounted.
+  skipping, the declared fixture classes are pinned to their manifest values
+  (default marker, Immediate binding, `2Gi` / `ReadOnlyMany` annotations),
+  and the default-class and annotation tests must exercise their success
+  paths, so the dedicated workflow cannot pass green with the feature
+  absent or degraded. No sandbox is created and no volume is mounted.

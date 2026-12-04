@@ -35,6 +35,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
+	"github.com/openkruise/agents/pkg/cache/controllers"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/utils"
 )
@@ -1322,13 +1323,43 @@ func TestCache_GetCache_ReturnsManagerCache(t *testing.T) {
 }
 
 // TestCache_Run_PreWarmsUnwatchedInformers covers the Run startup path: it forces
-// the Pod, PersistentVolume and StorageClass informers to exist via GetInformer
-// before WaitForCacheSync, so they are part of the startup sync gate rather than
-// created lazily on the first read. The mock manager's cache stubs both calls as
-// no-ops, so Run must succeed.
+// the Pod informer (and, with the volume API enabled, the PersistentVolume and
+// StorageClass informers) to exist via GetInformer before WaitForCacheSync, so
+// they are part of the startup sync gate rather than created lazily on the first
+// read. The mock manager records the requested informer types.
 func TestCache_Run_PreWarmsUnwatchedInformers(t *testing.T) {
-	c, _, err := cachetest.NewTestCache(t)
-	require.NoError(t, err)
+	for _, tt := range []struct {
+		name            string
+		volumeInformers bool
+		wantObjects     []ctrlclient.Object
+	}{
+		{
+			name:        "volume API disabled pre-warms only Pod",
+			wantObjects: []ctrlclient.Object{&corev1.Pod{}},
+		},
+		{
+			name:            "volume API enabled pre-warms Pod, PV and StorageClass",
+			volumeInformers: true,
+			wantObjects:     []ctrlclient.Object{&corev1.Pod{}, &corev1.PersistentVolume{}, &storagev1.StorageClass{}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mgrBuilder, err := controllers.NewMockManagerBuilder(t)
+			require.NoError(t, err)
+			mgr := mgrBuilder.Build()
+			c, err := cache.NewCacheWithHealth(mgr, cache.NewInformerHealth(), false)
+			require.NoError(t, err)
+			if tt.volumeInformers {
+				c.WithVolumeInformers()
+			}
 
-	require.NoError(t, c.Run(t.Context()))
+			require.NoError(t, c.Run(t.Context()))
+
+			requests := mgr.InformerRequests()
+			require.Len(t, requests, len(tt.wantObjects))
+			for i, want := range tt.wantObjects {
+				assert.IsType(t, want, requests[i])
+			}
+		})
+	}
 }
