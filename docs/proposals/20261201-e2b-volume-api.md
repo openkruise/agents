@@ -146,14 +146,12 @@ extension (a JSON array of `CSIMountConfig`). Previously the metadata
 overwrote the converted `volumeMounts` wholesale.
 
 `volumeMounts[].name` is the volume **name**, while CSI mount configs
-require the volume **ID** (the underlying PV name). The merge runs only
-when `--e2b-enable-volume-api` is enabled; with the flag disabled,
-`volumeMounts` keep the legacy contract of passing `name` through verbatim
-as a PV name, and metadata CSI configs still overwrite the converted
-`volumeMounts` wholesale. When enabled, the merge resolves each
+require the volume **ID** (the underlying PV name). The merge resolves each
 referenced volume name to its volume ID through the caller's PVC-created
 volume list, which only contains `Bound` PVCs. An unknown name — including
 a PVC that is not yet bound — fails the request with `400` ("not found").
+The resolution is unconditional: it applies whether or not
+`--e2b-enable-volume-api` is enabled (see Compatibility).
 The merged contract is:
 
 1. Metadata extensions are parsed first into CSI mount configs.
@@ -190,21 +188,29 @@ with `404` before any deletion.
 
 ## Compatibility
 
-The flag defaults to `false`, preserving the current disabled behavior
-end to end: `volumeMounts` names still pass through verbatim as PV names
-and metadata CSI configs still overwrite them wholesale. Enabling it
-restores previously shipped endpoint paths and switches `volumeMounts` to
-volume-name resolution: requests that supply both inputs get the merge
-semantics above, and `volumeMounts`-only requests must reference the
-caller's own bound volumes — a raw PV name that is not one of them is
-rejected with `400`. Callers that mount pre-provisioned PVs by name should
-keep using the metadata extension, which is unchanged in both modes.
+The flag gates only the `/volumes` routes and the PV/StorageClass informer
+pre-warm. It defaults to `false`, so deployments that do not opt in expose
+no volume endpoints and keep their existing informer set and RBAC surface.
+
+**Breaking change on the create path.** `volumeMounts[].name` previously
+passed through verbatim as a PV name, letting callers mount any
+pre-provisioned PV directly. It now always means the volume name (the
+bound PVC name) and is resolved through the caller's own bound volumes,
+regardless of the flag. A raw PV name that is not one of the caller's bound
+volumes is rejected with `400`, and a name that is both a PV name and a PVC
+name bound to a different PV now mounts the PVC's bound PV. This aligns
+`volumeMounts` with the upstream E2B volume-name semantics; there is no
+legacy pass-through mode.
+
+**Migration.** Callers that mount pre-provisioned PVs by name should move
+those mounts to the `e2b.agents.kruise.io/csi-volume-config` metadata
+extension, which still accepts raw `pvName` values unchanged. Requests that
+supply both inputs get the merge semantics above.
+
 `GET` and `DELETE /volumes/{volumeID}` resolve the PVC by the
 volume-name index scoped to the caller's namespace; both require a bound
 PVC, so a PV without a matching PVC returns `404` on both. `GET /volumes`
-(list) keeps the PVC owner-index lookup. The shared cache pre-warms the PV
-and StorageClass informers at startup only when the flag is enabled, so
-disabled deployments keep their existing informer set and RBAC surface.
+(list) keeps the PVC owner-index lookup.
 
 ## Test Plan
 
@@ -225,8 +231,7 @@ disabled deployments keep their existing informer set and RBAC surface.
   metadata config without `pvName` borrows the resolved volume ID on the
   same path, and unknown names, PVs without a PVC, unbound PVCs, and a
   metadata config without `pvName` and no matching mount return `400`.
-  With the flag disabled, parse tests assert the legacy verbatim PV-name
-  pass-through and the wholesale metadata overwrite.
+  A parse test asserts that `volumeMounts` reach the merge unconverted.
 - Table tests for the index-based get with owner enforcement: owned volume
   resolves for its owner, foreign-owned volume yields a nil result without
   error, PVC outside the caller's namespace, PV without a bound PVC,

@@ -868,74 +868,18 @@ func TestParseCreateSandboxRequest(t *testing.T) {
 				{"name":"pv-oss-002","path":"/models"}
 			]
 		}`
-		for _, enableVolumeAPI := range []bool{false, true} {
-			ctrl := &Controller{maxTimeout: 3600, enableVolumeAPI: enableVolumeAPI}
-			req := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(body))
-			got, apiErr := ctrl.parseCreateSandboxRequest(req)
-			require.Nil(t, apiErr)
-			require.Len(t, got.VolumeMounts, 2)
-			assert.Equal(t, "pv-nas-001", got.VolumeMounts[0].Name)
-			assert.Equal(t, "/data", got.VolumeMounts[0].Path)
-			assert.Equal(t, "pv-oss-002", got.VolumeMounts[1].Name)
-			assert.Equal(t, "/models", got.VolumeMounts[1].Path)
-			if enableVolumeAPI {
-				// CSI mount configs are merged later by mergeVolumeMounts, which
-				// resolves volume names to volume IDs.
-				assert.Empty(t, got.Extensions.CSIMount.MountConfigs)
-			} else {
-				// Legacy contract: names pass through verbatim as PV names.
-				assert.Equal(t, []agentsv1alpha1.CSIMountConfig{
-					{PvName: "pv-nas-001", MountPath: "/data"},
-					{PvName: "pv-oss-002", MountPath: "/models"},
-				}, got.Extensions.CSIMount.MountConfigs)
-			}
-		}
-	})
-
-	t.Run("legacy volumeMounts overwritten by metadata CSI configs", func(t *testing.T) {
 		ctrl := &Controller{maxTimeout: 3600}
-		for _, tt := range []struct {
-			name        string
-			body        string
-			wantConfigs []agentsv1alpha1.CSIMountConfig
-		}{
-			{
-				name: "multi-mount metadata replaces volumeMounts wholesale",
-				body: `{
-					"templateID":"t1",
-					"metadata":{"` + models.ExtensionKeyClaimWithCSIMount_MountConfig + `":` + fmt.Sprintf("%q", `[{"pvName":"metadata-pv","mountPath":"/data","subPath":"sub"}]`) + `},
-					"volumeMounts":[
-						{"name":"pv-nas-001","path":"/other"}
-					]
-				}`,
-				wantConfigs: []agentsv1alpha1.CSIMountConfig{
-					{PvName: "metadata-pv", MountPath: "/data", SubPath: "sub"},
-				},
-			},
-			{
-				name: "single-mount metadata replaces volumeMounts wholesale",
-				body: `{
-					"templateID":"t1",
-					"metadata":{
-						"` + models.ExtensionKeyClaimWithCSIMount_VolumeName + `":"metadata-pv",
-						"` + models.ExtensionKeyClaimWithCSIMount_MountPoint + `":"/data"
-					},
-					"volumeMounts":[
-						{"name":"pv-nas-001","path":"/other"}
-					]
-				}`,
-				wantConfigs: []agentsv1alpha1.CSIMountConfig{
-					{PvName: "metadata-pv", MountPath: "/data"},
-				},
-			},
-		} {
-			t.Run(tt.name, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(tt.body))
-				got, apiErr := ctrl.parseCreateSandboxRequest(req)
-				require.Nil(t, apiErr)
-				assert.Equal(t, tt.wantConfigs, got.Extensions.CSIMount.MountConfigs)
-			})
-		}
+		req := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(body))
+		got, apiErr := ctrl.parseCreateSandboxRequest(req)
+		require.Nil(t, apiErr)
+		require.Len(t, got.VolumeMounts, 2)
+		assert.Equal(t, "pv-nas-001", got.VolumeMounts[0].Name)
+		assert.Equal(t, "/data", got.VolumeMounts[0].Path)
+		assert.Equal(t, "pv-oss-002", got.VolumeMounts[1].Name)
+		assert.Equal(t, "/models", got.VolumeMounts[1].Path)
+		// CSI mount configs are merged later by mergeVolumeMounts, which
+		// resolves volume names to volume IDs.
+		assert.Empty(t, got.Extensions.CSIMount.MountConfigs)
 	})
 
 	t.Run("autoResume parsed from JSON body", func(t *testing.T) {
@@ -1016,9 +960,6 @@ func TestParseCreateSandboxRequest(t *testing.T) {
 func TestMergeVolumeMounts(t *testing.T) {
 	controller, _, teardown := Setup(t)
 	defer teardown()
-	// The merge only runs in CreateSandbox when the volume API is enabled;
-	// parse must leave volumeMounts unconverted for it.
-	controller.enableVolumeAPI = true
 
 	user := &models.CreatedTeamAPIKey{
 		ID:   keys.AdminKeyID,

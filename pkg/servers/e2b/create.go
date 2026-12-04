@@ -94,10 +94,8 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	if parseErr != nil {
 		return web.ApiResponse[*models.Sandbox]{}, parseErr
 	}
-	if sc.enableVolumeAPI {
-		if mergeErr := sc.mergeVolumeMounts(ctx, &request, user); mergeErr != nil {
-			return web.ApiResponse[*models.Sandbox]{}, mergeErr
-		}
+	if mergeErr := sc.mergeVolumeMounts(ctx, &request, user); mergeErr != nil {
+		return web.ApiResponse[*models.Sandbox]{}, mergeErr
 	}
 	domain, apiErr := sc.resolveSandboxDomain(r)
 	if apiErr != nil {
@@ -349,17 +347,6 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 				Message: err.Error(),
 			}
 		}
-		if !sc.enableVolumeAPI {
-			// Legacy contract: volumeMounts names are PV names passed through
-			// verbatim; metadata CSI configs parsed below still overwrite them
-			// wholesale, exactly as before the volume API existed.
-			for _, vm := range request.VolumeMounts {
-				request.Extensions.CSIMount.MountConfigs = append(request.Extensions.CSIMount.MountConfigs, agentsv1alpha1.CSIMountConfig{
-					PvName:    vm.Name,
-					MountPath: vm.Path,
-				})
-			}
-		}
 	}
 
 	if err := request.ParseExtensions(); err != nil {
@@ -526,9 +513,7 @@ func (sc *Controller) csiMountOptionsConfigRecord(ctx context.Context, sbx claim
 // mergeVolumeMounts resolves each volumeMount's volume name to its volume ID
 // (the underlying PV name) through the user's PVC-created volumes and merges
 // the mounts into the CSI mount configs parsed from metadata. A name that is
-// not one of the caller's bound volumes is rejected with 400. It only runs
-// when the volume API is enabled; with the API disabled volumeMounts keep the
-// legacy verbatim PV-name pass-through in parseCreateSandboxRequest.
+// not one of the caller's bound volumes is rejected with 400.
 // On identical mountPath the metadata config wins (it may carry subPath /
 // readOnly); a metadata config without pvName borrows the resolved volume ID
 // of the volumeMount on the same path and is rejected when no such volumeMount
