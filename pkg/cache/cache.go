@@ -26,6 +26,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -135,8 +136,17 @@ type Cache struct {
 	controllers   *controllers.CacheControllerHandlers
 	health        *InformerHealth
 
+	volumeInformers bool
+
 	sandboxEventRegistrationMu sync.RWMutex
 	sandboxEventRegistrations  map[SandboxEventHandlerRegistration]struct{}
+}
+
+// WithVolumeInformers enables eager PV and StorageClass informer startup for
+// the volume API; without it those informers stay lazy.
+func (c *Cache) WithVolumeInformers() *Cache {
+	c.volumeInformers = true
+	return c
 }
 
 // BuildCacheConfig creates the informer filter configuration for the cache.
@@ -157,7 +167,7 @@ type Cache struct {
 //
 // C — Cluster-scoped resources (no namespace filtering):
 //
-//	PersistentVolume
+//	PersistentVolume, StorageClass
 //
 // D — Sandbox pods (sandbox namespace + created-by selector):
 //
@@ -212,6 +222,7 @@ func BuildCacheConfig(scope CacheScope) (map[ctrlclient.Object]ctrlcache.ByObjec
 
 	// Cluster-scoped resources
 	byObject[&corev1.PersistentVolume{}] = ctrlcache.ByObject{}
+	byObject[&storagev1.StorageClass{}] = ctrlcache.ByObject{}
 
 	// Namespace-scoped resources (sandbox namespace)
 	byObject[&corev1.PersistentVolumeClaim{}] = customObjConfig
@@ -323,14 +334,21 @@ func (c *Cache) Run(ctx context.Context) error {
 	}()
 	cache := c.mgr.GetCache()
 	if cache != nil {
-		// Force the Pod informer to start eagerly. No controller watches Pods, so
-		// left alone it is created lazily on the first pod read — after this sync
-		// gate — meaning the first TrafficPolicy reconcile would block on a full
-		// pod list-and-sync, and a missing pods RBAC grant would surface only then
-		// instead of as a startup failure.
-		if _, err := cache.GetInformer(ctx, &corev1.Pod{}); err != nil {
-			cancel()
-			return fmt.Errorf("failed to start pod informer: %w", err)
+		// Force informers with no watching controller to start eagerly. Left
+		// alone they are created lazily on the first read — after this sync
+		// gate — so that read blocks on a full list-and-sync, and a missing
+		// RBAC grant would surface only then instead of as a startup failure.
+		// Pods feed TrafficPolicy reconcile; PVs and StorageClasses feed the
+		// volume API and are only pre-warmed when it is enabled.
+		prewarm := []ctrlclient.Object{&corev1.Pod{}}
+		if c.volumeInformers {
+			prewarm = append(prewarm, &corev1.PersistentVolume{}, &storagev1.StorageClass{})
+		}
+		for _, obj := range prewarm {
+			if _, err := cache.GetInformer(ctx, obj); err != nil {
+				cancel()
+				return fmt.Errorf("failed to start %T informer: %w", obj, err)
+			}
 		}
 		if !cache.WaitForCacheSync(ctx) {
 			cancel()

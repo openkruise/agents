@@ -275,6 +275,7 @@ func TestNewController(t *testing.T) {
 				Port:             8080,
 				MaxTimeout:       3600,
 				KeyConfig:        keyCfg,
+				EnableVolumeAPI:  true,
 				Manager:          mgrOpts,
 				RuntimeTLSBundle: bundle,
 			},
@@ -307,6 +308,7 @@ func TestNewController(t *testing.T) {
 			assert.Equal(t, tt.opts.Domain, sc.domain)
 			assert.Equal(t, tt.opts.MaxTimeout, sc.maxTimeout)
 			assert.Equal(t, tt.opts.KeyConfig, sc.keyCfg)
+			assert.Equal(t, tt.opts.EnableVolumeAPI, sc.enableVolumeAPI)
 			assert.Equal(t, tt.opts.RuntimeTLSBundle, sc.runtimeTLSBundle)
 			// The manager options are handed to the sandbox-manager builder
 			// unchanged, so they must survive the constructor verbatim.
@@ -362,6 +364,13 @@ func SetupWithMinResumeTimeout(t *testing.T, _ int) (*Controller, ctrlclient.Cli
 }
 
 func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer) (*Controller, ctrlclient.Client, func()) {
+	return setupWithInfraCache(t, quotaEnforcer, nil)
+}
+
+// setupWithInfraCache is setupWithQuota with an optional wrapper applied to the
+// cache.Provider handed to Infra, so tests can inject client failures on Infra
+// reads without affecting key storage or the controller's own cache.
+func setupWithInfraCache(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer, wrapInfraCache func(infracache.Provider) infracache.Provider) (*Controller, ctrlclient.Client, func()) {
 	testutils.InitLogOutput()
 	namespace := "sandbox-system"
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -374,6 +383,10 @@ func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer) (*
 	})
 	cache, fc, cacheErr := cachetest.NewTestCache(t)
 	require.NoError(t, cacheErr)
+	infraCache := infracache.Provider(cache)
+	if wrapInfraCache != nil {
+		infraCache = wrapInfraCache(cache)
+	}
 	// The controller gets its own copy so the peer selector it advertises does not
 	// leak into the proxy/infra built from opts below.
 	ctrlMgrOpts := opts
@@ -415,7 +428,7 @@ func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer) (*
 
 	proxyServer := proxy.NewServer(opts)
 	infraInstance := sandboxcr.NewInfraBuilder(opts).
-		WithCache(cache).
+		WithCache(infraCache).
 		WithAPIReader(fc).
 		WithRouteReader(proxyServer).
 		Build()
@@ -426,7 +439,7 @@ func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer) (*
 		WithQuotaEnforcer(quotaEnforcer).
 		WithCustomInfra(func() (infra.Builder, error) {
 			return sandboxcr.NewInfraBuilder(opts).
-				WithCache(cache).
+				WithCache(infraCache).
 				WithAPIReader(fc).
 				WithRouteReader(proxyServer), nil
 		}).

@@ -116,6 +116,9 @@ func (b *SandboxManagerBuilder) WithSandboxInfra() *SandboxManagerBuilder {
 		if err != nil {
 			return nil, err
 		}
+		if b.opts.EnableVolumeAPI {
+			cache.WithVolumeInformers()
+		}
 		// Sandbox Infra starts the shared controller manager through Cache.Run.
 		b.instance.systemKube = systemKubernetesFromCluster(mgr)
 		b.instance.systemCluster = nil

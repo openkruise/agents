@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
@@ -145,63 +146,106 @@ func (i *Infra) ListVolumes(ctx context.Context, opts infra.ListVolumesOptions) 
 	return volumes, nil
 }
 
-// GetVolume retrieves a volume by volumeID (PV Name)
+// getVolumePVC resolves the PVC bound to the PV named volumeID within the
+// caller's namespace through the PVC volume-name index. Volumes are
+// PVC-created; a PV without a bound PVC in the namespace is not a volume and
+// yields an ErrorNotFound domain error. Multiple bound PVCs naming the same PV
+// are ambiguous and yield an error instead of an order-dependent pick.
+func (i *Infra) getVolumePVC(ctx context.Context, namespace, volumeID string) (*corev1.PersistentVolumeClaim, error) {
+	pvcList := &corev1.PersistentVolumeClaimList{}
+	if err := i.Cache.GetClient().List(ctx, pvcList,
+		client.InNamespace(namespace),
+		client.MatchingFields{cache.IndexVolumeName: volumeID},
+	); err != nil {
+		return nil, fmt.Errorf("failed to list PVCs by volume name %s: %w", volumeID, err)
+	}
+	if len(pvcList.Items) == 0 {
+		return nil, managererrors.NewError(managererrors.ErrorNotFound, "volume not found: %s", volumeID)
+	}
+	if len(pvcList.Items) > 1 {
+		return nil, managererrors.NewError(managererrors.ErrorInternal, "volume %s is claimed by multiple bound PVCs; binding is ambiguous", volumeID)
+	}
+	return &pvcList.Items[0], nil
+}
+
+// GetVolume retrieves a volume by volumeID (PV Name) through the PVC
+// volume-name index in the caller's namespace. The volume name is the PVC
+// name. opts.UserID is the caller: a volume owned by someone else yields a
+// nil result with no error, indistinguishable from missing to the caller,
+// and the denial is logged. A PVC without an owner annotation is unowned and
+// accessible to any caller.
 func (i *Infra) GetVolume(ctx context.Context, opts infra.GetVolumeOptions) (*infra.VolumeInfo, error) {
 	log := klog.FromContext(ctx)
 	log.V(logs.DebugLogLevel).Info("get volume", "volumeID", opts.VolumeID, "namespace", opts.Namespace, "userId", opts.UserID)
 
-	// Find PVC by VolumeName (PV Name) using index
-	pvcList := &corev1.PersistentVolumeClaimList{}
-	err := i.Cache.GetClient().List(ctx, pvcList,
-		client.InNamespace(opts.Namespace),
-		client.MatchingFields{cache.IndexVolumeName: opts.VolumeID},
-	)
+	pvc, err := i.getVolumePVC(ctx, opts.Namespace, opts.VolumeID)
 	if err != nil {
-		log.Error(err, "Failed to list PVCs", "namespace", opts.Namespace)
-		return nil, fmt.Errorf("failed to list PVCs: %w", err)
+		if managererrors.GetErrCode(err) != managererrors.ErrorNotFound {
+			log.Error(err, "Failed to get volume", "volumeID", opts.VolumeID)
+		}
+		return nil, err
 	}
-
-	// No PVC found bound to this PV
-	if len(pvcList.Items) == 0 {
-		return nil, managererrors.NewError(managererrors.ErrorNotFound, "volume not found: %s", opts.VolumeID)
+	if owner := pvc.GetAnnotations()[agentsv1alpha1.AnnotationOwner]; owner != "" && owner != opts.UserID {
+		log.Info("volume access denied: owner mismatch", "volumeID", opts.VolumeID, "namespace", opts.Namespace, "owner", owner, "user", opts.UserID)
+		return nil, nil
 	}
-
-	pvc := &pvcList.Items[0]
-	volumeInfo := &infra.VolumeInfo{
+	return &infra.VolumeInfo{
 		Name:     pvc.Name,
 		VolumeID: pvc.Spec.VolumeName,
-	}
-	return volumeInfo, nil
+	}, nil
 }
 
-// DeleteVolume deletes a volume by volumeID (PV Name)
+// DeleteVolume deletes a volume by volumeID (PV Name), resolving the PVC
+// through the same volume-name index lookup as GetVolume within the caller's
+// namespace. Ownership is re-checked on the resolved PVC and the delete carries
+// UID/resourceVersion preconditions, so a claim replaced or re-owned after the
+// caller's authorization snapshot is never deleted.
 func (i *Infra) DeleteVolume(ctx context.Context, opts infra.DeleteVolumeOptions) error {
 	log := klog.FromContext(ctx)
 	log.V(logs.DebugLogLevel).Info("delete volume", "volumeID", opts.VolumeID, "namespace", opts.Namespace, "userId", opts.UserID)
 
-	// Find PVC by VolumeName (PV Name) using index
-	pvcList := &corev1.PersistentVolumeClaimList{}
-	err := i.Cache.GetClient().List(ctx, pvcList,
-		client.InNamespace(opts.Namespace),
-		client.MatchingFields{cache.IndexVolumeName: opts.VolumeID},
-	)
+	pvc, err := i.getVolumePVC(ctx, opts.Namespace, opts.VolumeID)
 	if err != nil {
-		log.Error(err, "Failed to list PVCs", "namespace", opts.Namespace)
-		return fmt.Errorf("failed to list PVCs: %w", err)
+		if managererrors.GetErrCode(err) != managererrors.ErrorNotFound {
+			log.Error(err, "Failed to resolve volume for deletion", "volumeID", opts.VolumeID, "namespace", opts.Namespace)
+		}
+		return err
 	}
 
-	// Return error if no PVC found
-	if len(pvcList.Items) == 0 {
-		return managererrors.NewError(managererrors.ErrorNotFound, "volume not found: %s", opts.VolumeID)
+	if owner := pvc.GetAnnotations()[agentsv1alpha1.AnnotationOwner]; owner != "" && owner != opts.UserID {
+		log.Info("volume delete denied: owner mismatch", "volumeID", opts.VolumeID, "namespace", opts.Namespace, "owner", owner, "user", opts.UserID)
+		return managererrors.NewError(managererrors.ErrorNotAllowed, "volume %s is owned by another user", opts.VolumeID)
 	}
 
-	pvc := &pvcList.Items[0]
-	// Delete the PVC, ignore NotFound error to handle race conditions
-	if err := client.IgnoreNotFound(i.Cache.GetClient().Delete(ctx, pvc)); err != nil {
+	// Delete the resolved PVC with preconditions so a replacement or concurrent
+	// update since the lookup aborts the delete; ignore NotFound for races where
+	// the PVC is already gone.
+	uid, resourceVersion := pvc.UID, pvc.ResourceVersion
+	err = i.Cache.GetClient().Delete(ctx, pvc, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion})
+	if client.IgnoreNotFound(err) != nil {
 		log.Error(err, "Failed to delete PVC", "name", pvc.Name, "namespace", opts.Namespace)
 		return fmt.Errorf("failed to delete PVC: %w", err)
 	}
 
 	log.Info("Volume deleted", "name", pvc.Name, "namespace", opts.Namespace, "volumeID", opts.VolumeID)
 	return nil
+}
+
+// GetStorageClass reads a cluster StorageClass by name through the informer
+// cache. Kubernetes API errors are returned unwrapped for caller classification.
+func (i *Infra) GetStorageClass(ctx context.Context, name string) (*storagev1.StorageClass, error) {
+	class := &storagev1.StorageClass{}
+	if err := i.Cache.GetClient().Get(ctx, client.ObjectKey{Name: name}, class); err != nil {
+		return nil, err
+	}
+	return class, nil
+}
+
+// ListStorageClasses lists cluster StorageClasses through the informer cache.
+func (i *Infra) ListStorageClasses(ctx context.Context) (*storagev1.StorageClassList, error) {
+	list := &storagev1.StorageClassList{}
+	if err := i.Cache.GetClient().List(ctx, list); err != nil {
+		return nil, err
+	}
+	return list, nil
 }
