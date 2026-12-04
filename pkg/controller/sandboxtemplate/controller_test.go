@@ -455,3 +455,115 @@ func TestManagedVersionEvents(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedSandboxEvents(t *testing.T) {
+	sandbox := func(mutate ...func(*api.Sandbox)) *api.Sandbox {
+		box := &api.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "st-abcdefghijklmnopqrst", Generation: 1},
+			Status: api.SandboxStatus{
+				Phase:              api.SandboxRunning,
+				PodInfo:            api.PodInfo{PodIP: "10.0.0.1", PodUID: "pod-uid"},
+				UpdateRevision:     "rev-1",
+				ObservedGeneration: 1,
+				Conditions:         []metav1.Condition{{Type: string(api.SandboxConditionReady), Status: metav1.ConditionTrue}},
+			},
+		}
+		for _, m := range mutate {
+			if m != nil {
+				m(box)
+			}
+		}
+		return box
+	}
+	pred := managedSandboxEvents()
+	for _, tt := range []struct {
+		name   string
+		mutate func(*api.Sandbox)
+		want   bool
+	}{
+		{name: "spec change enqueues", mutate: func(b *api.Sandbox) { b.Generation++ }, want: true},
+		{name: "deletion timestamp enqueues", mutate: func(b *api.Sandbox) { b.DeletionTimestamp = ptr.To(metav1.Now()) }, want: true},
+		{name: "runtime annotations enqueues", mutate: func(b *api.Sandbox) {
+			b.Annotations = map[string]string{api.AnnotationRuntimeURL: "http://127.0.0.1:19999"}
+		}, want: true},
+		{name: "phase change enqueues", mutate: func(b *api.Sandbox) { b.Status.Phase = api.SandboxFailed }, want: true},
+		{name: "pod info change enqueues", mutate: func(b *api.Sandbox) { b.Status.PodInfo.PodUID = "replacement-uid" }, want: true},
+		{name: "update revision enqueues", mutate: func(b *api.Sandbox) { b.Status.UpdateRevision = "rev-2" }, want: true},
+		{name: "observed generation enqueues", mutate: func(b *api.Sandbox) { b.Status.ObservedGeneration = 2 }, want: true},
+		{name: "ready condition flip enqueues", mutate: func(b *api.Sandbox) {
+			b.Status.Conditions[0].Status = metav1.ConditionFalse
+		}, want: true},
+		{name: "ready condition removal enqueues", mutate: func(b *api.Sandbox) { b.Status.Conditions = nil }, want: true},
+		{name: "inplace update completion enqueues", mutate: func(b *api.Sandbox) {
+			b.Status.Conditions = append(b.Status.Conditions, metav1.Condition{Type: string(api.SandboxConditionInplaceUpdate), Status: metav1.ConditionTrue})
+		}, want: true},
+		{name: "message-only edits do not enqueue", mutate: func(b *api.Sandbox) { b.Status.Message = "progressing" }},
+		{name: "node fields do not enqueue", mutate: func(b *api.Sandbox) {
+			b.Status.NodeName, b.Status.SandboxIp = "node-1", "10.0.0.2"
+		}},
+		{name: "ready condition reason edits do not enqueue", mutate: func(b *api.Sandbox) {
+			b.Status.Conditions[0].Reason, b.Status.Conditions[0].Message = "StartupFailed", "waiting"
+		}},
+		{name: "unrelated conditions do not enqueue", mutate: func(b *api.Sandbox) {
+			b.Status.Conditions = append(b.Status.Conditions, metav1.Condition{Type: "Unrelated", Status: metav1.ConditionTrue})
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, pred.Update(event.UpdateEvent{ObjectOld: sandbox(), ObjectNew: sandbox(tt.mutate)}))
+		})
+	}
+	// Non-update events pass through; the owner handler gates admission.
+	require.True(t, pred.Create(event.CreateEvent{Object: sandbox()}))
+	require.True(t, pred.Delete(event.DeleteEvent{Object: sandbox()}))
+}
+
+func TestManagedCheckpointEvents(t *testing.T) {
+	checkpoint := func(mutate ...func(*api.Checkpoint)) *api.Checkpoint {
+		cp := &api.Checkpoint{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "st-abcdefghijklmnopqrst-checkpoint", Generation: 1},
+			Status:     api.CheckpointStatus{Phase: api.CheckpointCreating, ObservedGeneration: 1},
+		}
+		for _, m := range mutate {
+			if m != nil {
+				m(cp)
+			}
+		}
+		return cp
+	}
+	pred := managedCheckpointEvents()
+	for _, tt := range []struct {
+		name   string
+		mutate func(*api.Checkpoint)
+		want   bool
+	}{
+		{name: "spec change enqueues", mutate: func(c *api.Checkpoint) { c.Generation++ }, want: true},
+		{name: "deletion timestamp enqueues", mutate: func(c *api.Checkpoint) { c.DeletionTimestamp = ptr.To(metav1.Now()) }, want: true},
+		{name: "init annotations enqueues", mutate: func(c *api.Checkpoint) {
+			c.Annotations = map[string]string{api.AnnotationInitRuntimeRequest: `{"accessToken":"token"}`}
+		}, want: true},
+		{name: "phase completion enqueues", mutate: func(c *api.Checkpoint) { c.Status.Phase = api.CheckpointSucceeded }, want: true},
+		{name: "phase failure enqueues", mutate: func(c *api.Checkpoint) { c.Status.Phase = api.CheckpointFailed }, want: true},
+		{name: "failure message enqueues", mutate: func(c *api.Checkpoint) { c.Status.Message = "capture denied" }, want: true},
+		{name: "backend ID enqueues", mutate: func(c *api.Checkpoint) { c.Status.CheckpointId = "backend-id" }, want: true},
+		{name: "observed generation enqueues", mutate: func(c *api.Checkpoint) { c.Status.ObservedGeneration = 2 }, want: true},
+		{name: "artifact location does not enqueue", mutate: func(c *api.Checkpoint) {
+			c.Status.CheckpointLocation = &api.CheckpointSource{Type: api.CheckpointSourceType("Remote")}
+		}},
+		{name: "completion time does not enqueue", mutate: func(c *api.Checkpoint) {
+			c.Status.CompletionTime = ptr.To(metav1.Now())
+		}},
+		{name: "pod template delta does not enqueue", mutate: func(c *api.Checkpoint) {
+			c.Status.PodTemplateDelta = runtime.RawExtension{Raw: []byte(`{}`)}
+		}},
+		{name: "conditions do not enqueue", mutate: func(c *api.Checkpoint) {
+			c.Status.Conditions = []metav1.Condition{{Type: "Progressing", Status: metav1.ConditionTrue}}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, pred.Update(event.UpdateEvent{ObjectOld: checkpoint(), ObjectNew: checkpoint(tt.mutate)}))
+		})
+	}
+	// Non-update events pass through; the owner handler gates admission.
+	require.True(t, pred.Create(event.CreateEvent{Object: checkpoint()}))
+	require.True(t, pred.Delete(event.DeleteEvent{Object: checkpoint()}))
+}

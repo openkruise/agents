@@ -806,11 +806,17 @@ when a replica dies, and what is allowed to be retried.
    Provisioned result proceeds to capture against its recorded identities.
 5. **Scheduling.** Sandbox and Checkpoint status changes requeue the
    reconcile; the build budget deadline is the only scheduled wake. A
-   reconcile holds its worker for the build it runs. Version watch events
-   are filtered at enqueue: only build Versions enqueue, and an Update
+   reconcile holds its worker for the build it runs. Watch events are
+   filtered at enqueue: only build Versions enqueue, a Version Update
    enqueues only when the spec, status, deletion, or template-name label
-   changed, so metadata-only edits (tags, the recorded execution
-   identity) never wake the controller.
+   changed, a Sandbox Update enqueues only when the fields the readiness
+   gate consumes changed (spec, deletion, runtime annotations, phase,
+   pod info, revisions, and the Ready and InplaceUpdate conditions
+   compared by status), and a Checkpoint Update enqueues only when the
+   capture result changed (spec, deletion, initialization annotations,
+   phase, message, backend ID, observed generation) — so metadata-only
+   edits, Sandbox message and node-field churn, and restore-only
+   Checkpoint writes never wake the controller.
 6. **Cancellation.** Target Version deletion, expiry, or replacement,
    and process shutdown cancel the in-flight execution. The next step
    boundary re-reads the Version and refuses a deleting or replaced one,

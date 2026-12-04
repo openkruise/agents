@@ -24,6 +24,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -104,7 +105,8 @@ func Add(m manager.Manager, options Options) error {
 	r := &Reconciler{Client: m.GetClient(), Options: options, Recorder: m.GetEventRecorderFor("sandbox-template-version")}
 	return ctrl.NewControllerManagedBy(m).Named("sandbox-template-version").
 		For(&api.SandboxTemplate{}, builder.WithPredicates(managedVersionEvents())).
-		Owns(&api.Sandbox{}).Owns(&api.Checkpoint{}).
+		Owns(&api.Sandbox{}, builder.WithPredicates(managedSandboxEvents())).
+		Owns(&api.Checkpoint{}, builder.WithPredicates(managedCheckpointEvents())).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentReconciles}).
 		Complete(reconcile.Func(r.ReconcileVersion))
 }
@@ -134,6 +136,69 @@ func managedVersionEvents() predicate.Funcs {
 				!equality.Semantic.DeepEqual(old.Status, current.Status) ||
 				old.DeletionTimestamp == nil && current.DeletionTimestamp != nil ||
 				old.Labels[api.LabelTemplateName] != current.Labels[api.LabelTemplateName]
+		},
+	}
+}
+
+// managedSandboxEvents keeps only the Sandbox changes the build controller
+// acts on out of the watch: the spec (generation), deletion, the
+// annotations carrying the runtime endpoint and tokens, and the status
+// fields the readiness gate derives from — phase, pod info, revisions, and
+// the Ready and InplaceUpdate conditions compared by Status only. The
+// InplaceUpdate condition stays as a wake although the gate reads
+// completion from the Pod: it is the owning controller's completion write
+// and the last event of an image transition. Create, Delete, and Generic
+// events pass through; the owner handler already gates admission.
+func managedSandboxEvents() predicate.Funcs {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			old, current := e.ObjectOld.(*api.Sandbox), e.ObjectNew.(*api.Sandbox)
+			if old.Generation != current.Generation ||
+				old.DeletionTimestamp == nil && current.DeletionTimestamp != nil ||
+				!equality.Semantic.DeepEqual(old.Annotations, current.Annotations) {
+				return true
+			}
+			if old.Status.Phase != current.Status.Phase ||
+				old.Status.UpdateRevision != current.Status.UpdateRevision ||
+				old.Status.ObservedGeneration != current.Status.ObservedGeneration ||
+				!equality.Semantic.DeepEqual(old.Status.PodInfo, current.Status.PodInfo) {
+				return true
+			}
+			return !sameConditionStatus(old.Status.Conditions, current.Status.Conditions, string(api.SandboxConditionReady)) ||
+				!sameConditionStatus(old.Status.Conditions, current.Status.Conditions, string(api.SandboxConditionInplaceUpdate))
+		},
+	}
+}
+
+// sameConditionStatus compares one condition's presence and Status across
+// two condition lists; Reason and Message changes alone never wake the
+// controller.
+func sameConditionStatus(old, current []metav1.Condition, conditionType string) bool {
+	oldCondition, currentCondition := meta.FindStatusCondition(old, conditionType), meta.FindStatusCondition(current, conditionType)
+	if oldCondition == nil || currentCondition == nil {
+		return oldCondition == nil && currentCondition == nil
+	}
+	return oldCondition.Status == currentCondition.Status
+}
+
+// managedCheckpointEvents keeps only the Checkpoint changes the build
+// controller acts on out of the watch: the spec (generation), deletion,
+// the initialization annotations, and the status fields capture derives
+// its result from — phase, message, backend ID, and the observed
+// generation. Location, pod-template delta, and completion-time writes
+// are restore-path data consumed by other controllers and never wake
+// this one.
+func managedCheckpointEvents() predicate.Funcs {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			old, current := e.ObjectOld.(*api.Checkpoint), e.ObjectNew.(*api.Checkpoint)
+			return old.Generation != current.Generation ||
+				old.DeletionTimestamp == nil && current.DeletionTimestamp != nil ||
+				!equality.Semantic.DeepEqual(old.Annotations, current.Annotations) ||
+				old.Status.ObservedGeneration != current.Status.ObservedGeneration ||
+				old.Status.Phase != current.Status.Phase ||
+				old.Status.Message != current.Status.Message ||
+				old.Status.CheckpointId != current.Status.CheckpointId
 		},
 	}
 }
