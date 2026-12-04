@@ -787,11 +787,15 @@ when a replica dies, and what is allowed to be retried.
    Version-lifetime deadline (`--template-build-timeout` from
    `metadata.creationTimestamp`) fires the gate timeout if no event ever
    arrives — a sandbox that does not converge in time fails with reason
-   `Timeout`. The transition evidence is durable: a terminated container
-   is the old one being replaced only while a pending in-place update
-   still records its image; any other terminated container is the
-   workload dying. The execution budget still starts at the first
-   `Running` write, so only real execution consumes it.
+   `Timeout`. Transient gate errors, such as a failed self-heal create or
+   a failed read, return as reconcile errors and retry with backoff under
+   the same Version-lifetime bound; only confirmed failures — identity
+   loss, a terminal sandbox, a missing business container — write the
+   terminal Failed result. The transition evidence is durable: a
+   terminated container is the old one being replaced only while a
+   pending in-place update still records its image; any other terminated
+   container is the workload dying. The execution budget still starts at
+   the first `Running` write, so only real execution consumes it.
 4. **Interruption.** A process restart or a leadership change cancels the
    reconcile context without writing a terminal result. The next
    reconcile refuses the replayed start and marks the build Failed with

@@ -119,13 +119,23 @@ func (r *Reconciler) reconcileBuild(ctx context.Context, version *api.SandboxTem
 	// The Version lifetime bounds them.
 	session, box, err := r.executionReady(ctx, version)
 	if err != nil {
+		// Confirmed failures write the terminal result; transient errors —
+		// a failed self-heal create, a failed read — retry with backoff,
+		// bounded by the same Version lifetime as the waiting gate.
+		if !errors.Is(err, errExecutionInterrupted) {
+			remaining := time.Until(version.CreationTimestamp.Add(r.Options.Timeout))
+			if remaining > 0 {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{}, r.failBuild(ctx, version, buildReasonTimeout, "The build sandbox was not provisioned and converged within the Version lifetime.")
+		}
 		reason, message := buildFailure(err)
 		return ctrl.Result{}, r.failBuild(ctx, version, reason, message)
 	}
 	if session == nil {
 		remaining := time.Until(version.CreationTimestamp.Add(r.Options.Timeout))
 		if remaining <= 0 {
-			return ctrl.Result{}, r.failBuild(ctx, version, buildReasonTimeout, "The build sandbox did not converge on the submitted image in time.")
+			return ctrl.Result{}, r.failBuild(ctx, version, buildReasonTimeout, "The build sandbox was not provisioned and converged within the Version lifetime.")
 		}
 		// Owned Sandbox events drive the wait; this single scheduled wake is
 		// the only timer, firing the gate timeout if no event ever arrives.
@@ -167,6 +177,16 @@ func buildFailure(err error) (reason, message string) {
 		return buildReasonExecutionFailed, fmt.Sprintf("Build step %d failed.", stepError.index+1)
 	}
 	return buildReasonExecutionFailed, "A build operation failed."
+}
+
+// buildRevision hashes the Sandbox's embedded template into the revision
+// the readiness gate, the execution, and the capture all compare against.
+func buildRevision(box *api.Sandbox) (string, error) {
+	revisionData, err := json.Marshal(*box.Spec.Template)
+	if err != nil {
+		return "", fmt.Errorf("compute build runtime revision: %w", err)
+	}
+	return utils.HashData(revisionData), nil
 }
 
 // executionReady is the reentrant readiness gate: it reports whether the
@@ -224,11 +244,10 @@ func (r *Reconciler) executionReady(ctx context.Context, version *api.SandboxTem
 		_, _, err = r.bindBuildRuntime(ctx, session, version, runtimeconfig.NewDefaultAccessToken())
 		return nil, nil, err
 	}
-	revisionData, err := json.Marshal(*box.Spec.Template)
+	revision, err := buildRevision(box)
 	if err != nil {
-		return nil, nil, fmt.Errorf("compute build runtime revision: %w", err)
+		return nil, nil, err
 	}
-	revision := utils.HashData(revisionData)
 	current, ready, err := r.probeExecutionSandbox(ctx, session, definition.Image, revision)
 	if err == nil && !ready {
 		// The revision and generation gap names the in-place update the
@@ -471,11 +490,8 @@ func terminatedOldContainer(pod *corev1.Pod, container *corev1.ContainerStatus) 
 // revisionConverged reports whether the pod and the Sandbox carry the
 // requested image revision: the spec runs the image, the pod template hash
 // and the Sandbox update revision match it, and the Sandbox has observed
-// its current generation. An empty image has nothing to converge.
+// its current generation. The caller only asks once an image is set.
 func revisionConverged(pod *corev1.Pod, box *api.Sandbox, container *corev1.ContainerStatus, image, revision string) bool {
-	if image == "" {
-		return true
-	}
 	found := false
 	for _, spec := range pod.Spec.Containers {
 		if spec.Name == container.Name && spec.Image == image {
@@ -592,11 +608,10 @@ func (r *Reconciler) bindBuildRuntime(ctx context.Context, session *executionSes
 func (r *Reconciler) execute(ctx context.Context, session *executionSession, version *api.SandboxTemplate, box *api.Sandbox) error {
 	logger := logf.FromContext(ctx).WithValues("sandbox", client.ObjectKey{Namespace: session.namespace, Name: session.versionName})
 	image := businessContainer(box.Spec.Template).Image
-	revisionData, err := json.Marshal(*box.Spec.Template)
+	revision, err := buildRevision(box)
 	if err != nil {
-		return fmt.Errorf("compute build runtime revision: %w", err)
+		return err
 	}
-	revision := utils.HashData(revisionData)
 	logger.Info("build sandbox provisioned", "podUID", session.podUID, "containerID", session.containerID)
 	rtOpts, err := runtimeclient.TransportOptionsFor(box, r.Options.RuntimeTLSBundle)
 	if err != nil {
@@ -724,11 +739,11 @@ func (r *Reconciler) reconcileCapture(ctx context.Context, version *api.SandboxT
 	if businessContainer(box.Spec.Template) == nil {
 		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonCaptureConflict, "The provisioned business runtime is missing.")
 	}
-	revisionData, err := json.Marshal(*box.Spec.Template)
+	revision, err := buildRevision(box)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	box, ready, err := r.probeExecutionSandbox(captureCtx, session, definition.Image, utils.HashData(revisionData))
+	box, ready, err := r.probeExecutionSandbox(captureCtx, session, definition.Image, revision)
 	if err != nil {
 		if errors.Is(err, errExecutionInterrupted) {
 			return ctrl.Result{}, errors.Join(err, r.failBuild(ctx, version, buildReasonInterrupted, "The execution Pod or container was replaced before capture."))
