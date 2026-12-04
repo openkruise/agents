@@ -626,6 +626,7 @@ func TestCreateSandboxWithClone_InplaceUpdateRejected(t *testing.T) {
 	tests := []struct {
 		name        string
 		inplace     models.InplaceUpdateExtension
+		cpuCount    *int64
 		expectError string
 	}{
 		{
@@ -646,6 +647,11 @@ func TestCreateSandboxWithClone_InplaceUpdateRejected(t *testing.T) {
 			},
 			expectError: "InplaceUpdate is not supported for clone",
 		},
+		{
+			name:        "cpuCount rejected",
+			cpuCount:    ptr.To(int64(2)),
+			expectError: "cpuCount is not supported for clone",
+		},
 	}
 
 	for _, tt := range tests {
@@ -653,6 +659,7 @@ func TestCreateSandboxWithClone_InplaceUpdateRejected(t *testing.T) {
 			ctrl := &Controller{}
 			request := models.NewSandboxRequest{
 				TemplateID: "test-checkpoint",
+				CPUCount:   tt.cpuCount,
 				Extensions: models.NewSandboxRequestExtension{
 					InplaceUpdate: tt.inplace,
 				},
@@ -1479,6 +1486,185 @@ func TestCreateSandbox_InvalidResourceOverrideReturns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, apiErr.Code)
 	assert.Contains(t, apiErr.Message, "downscale")
 	assert.Zero(t, resp.Code)
+}
+
+func TestParseCreateSandboxRequestCPUCount(t *testing.T) {
+	ctrl := &Controller{maxTimeout: 3600}
+	tests := []struct {
+		name       string
+		body       string
+		wantCount  *int64
+		wantSubstr string
+	}{
+		{
+			name:      "omitted",
+			body:      `{"templateID":"t1"}`,
+			wantCount: nil,
+		},
+		{
+			name:      "valid count",
+			body:      `{"templateID":"t1","cpuCount":4}`,
+			wantCount: ptr.To(int64(4)),
+		},
+		{
+			name:      "coexists with memory extensions",
+			body:      `{"templateID":"t1","cpuCount":2,"metadata":{"` + models.ExtensionKeyClaimWithMemoryRequest + `":"512Mi"}}`,
+			wantCount: ptr.To(int64(2)),
+		},
+		{
+			name:       "zero rejected",
+			body:       `{"templateID":"t1","cpuCount":0}`,
+			wantSubstr: "cpuCount must be between",
+		},
+		{
+			name:       "negative rejected",
+			body:       `{"templateID":"t1","cpuCount":-1}`,
+			wantSubstr: "cpuCount must be between",
+		},
+		{
+			name:       "above int32 rejected",
+			body:       `{"templateID":"t1","cpuCount":2147483648}`,
+			wantSubstr: "cpuCount must be between",
+		},
+		{
+			name:       "fractional count rejected",
+			body:       `{"templateID":"t1","cpuCount":1.5}`,
+			wantSubstr: "cpuCount",
+		},
+		{
+			name:       "conflicts with cpu-request extension",
+			body:       `{"templateID":"t1","cpuCount":2,"metadata":{"` + models.ExtensionKeyClaimWithCPURequest + `":"2"}}`,
+			wantSubstr: "cannot be combined",
+		},
+		{
+			name:       "conflicts with cpu-limit extension",
+			body:       `{"templateID":"t1","cpuCount":2,"metadata":{"` + models.ExtensionKeyClaimWithCPULimit + `":"2"}}`,
+			wantSubstr: "cannot be combined",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v2/sandboxes", strings.NewReader(tt.body))
+			got, apiErr := ctrl.parseCreateSandboxRequest(req)
+			if tt.wantSubstr != "" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tt.wantSubstr)
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Equal(t, tt.wantCount, got.CPUCount)
+		})
+	}
+}
+
+func TestCreateSandbox_CPUCount(t *testing.T) {
+	tests := []struct {
+		name          string
+		poolCPU       string
+		cpuCount      *int64
+		extraMetadata map[string]string
+		wantCode      int
+		wantCPUCount  int64
+		wantErrSubstr string
+	}{
+		{
+			name:         "omitted keeps template cpu",
+			poolCPU:      "2",
+			wantCode:     http.StatusCreated,
+			wantCPUCount: 2,
+		},
+		{
+			name:         "matching template cpu succeeds without resize",
+			poolCPU:      "2",
+			cpuCount:     ptr.To(int64(2)),
+			wantCode:     http.StatusCreated,
+			wantCPUCount: 2,
+		},
+		{
+			name:          "upscale on fixed-size template returns 400",
+			poolCPU:       "2",
+			cpuCount:      ptr.To(int64(4)),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "fixed-size",
+		},
+		{
+			name:          "downscale on fixed-size template returns 400",
+			poolCPU:       "2",
+			cpuCount:      ptr.To(int64(1)),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "fixed-size",
+		},
+		{
+			name:          "sub-core template cannot express a whole-core count",
+			poolCPU:       "500m",
+			cpuCount:      ptr.To(int64(1)),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "fixed-size",
+		},
+		{
+			name:          "template without cpu resource returns 400",
+			poolCPU:       "",
+			cpuCount:      ptr.To(int64(1)),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "has no CPU resource configured",
+		},
+		{
+			name:     "matching template cpu coexists with memory extensions",
+			poolCPU:  "2",
+			cpuCount: ptr.To(int64(2)),
+			extraMetadata: map[string]string{
+				models.ExtensionKeyClaimWithMemoryRequest: "512Mi",
+				models.ExtensionKeyClaimWithMemoryLimit:   "512Mi",
+			},
+			wantCode:     http.StatusCreated,
+			wantCPUCount: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, client, teardown := Setup(t)
+			defer teardown()
+
+			tmplName := "cpu-count-tmpl"
+			cleanup := CreateSandboxPool(t, controller, tmplName, 1, CreateSandboxPoolOptions{
+				CPURequest: tt.poolCPU,
+				Memory:     "256Mi",
+			})
+			defer cleanup()
+
+			meta := map[string]string{models.ExtensionKeySkipInitRuntime: v1alpha1.True}
+			for k, v := range tt.extraMetadata {
+				meta[k] = v
+			}
+
+			resp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+				TemplateID: tmplName,
+				CPUCount:   tt.cpuCount,
+				Metadata:   meta,
+			}, nil, adminTestUser()))
+
+			if tt.wantErrSubstr != "" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tt.wantCode, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tt.wantErrSubstr)
+				assert.Zero(t, resp.Code)
+				return
+			}
+
+			require.Nil(t, apiErr)
+			require.Equal(t, tt.wantCode, resp.Code)
+			require.NotNil(t, resp.Body)
+			assert.Equal(t, tt.wantCPUCount, resp.Body.CPUCount)
+
+			claimed := GetSandbox(t, resp.Body.SandboxID, client)
+			resources := claimed.Spec.Template.Spec.Containers[0].Resources
+			expectedCPU := resource.MustParse(tt.poolCPU)
+			assert.Equal(t, expectedCPU, resources.Requests[corev1.ResourceCPU])
+			assert.Equal(t, expectedCPU, resources.Limits[corev1.ResourceCPU])
+		})
+	}
 }
 
 func quotaLimitedUser(limits []quotaspec.QuotaLimit) *models.CreatedTeamAPIKey {

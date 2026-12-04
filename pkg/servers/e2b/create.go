@@ -20,10 +20,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 
@@ -146,6 +148,10 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 	log := klog.FromContext(ctx)
 	claimStart := time.Now()
 
+	if apiErr := sc.validateCreateCPUCountAgainstTemplate(ctx, sc.getNamespaceOfUser(user), request); apiErr != nil {
+		return web.ApiResponse[*models.Sandbox]{}, apiErr
+	}
+
 	// storageAuthAnnotation holds the annotation key-value pair built by the
 	// BuildStorageAuthAnnotation hook (populated later, captured by reference).
 	var storageAuthKey, storageAuthValue string
@@ -238,6 +244,12 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 	log := klog.FromContext(ctx)
 	start := time.Now()
 
+	if request.CPUCount != nil {
+		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: "cpuCount is not supported for clone",
+		}
+	}
 	if request.Extensions.InplaceUpdate.Image != "" || request.Extensions.InplaceUpdate.Resources != nil {
 		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
 			Code:    http.StatusBadRequest,
@@ -360,6 +372,13 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 		}
 	}
 
+	if err := validateCreateCPUCount(request); err != nil {
+		return request, &web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: err.Error(),
+		}
+	}
+
 	for k := range request.Metadata {
 		if errLists := validation.IsQualifiedName(k); len(errLists) > 0 {
 			return request, &web.ApiError{
@@ -410,6 +429,61 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 	request.SecurityRulesJSON = securityRulesJSON
 
 	return request, nil
+}
+
+// validateCreateCPUCount checks the E2B cpuCount field against the schema range
+// (integer, minimum 1) and against the cpu-request/cpu-limit metadata
+// extensions, which target the same container fields and would otherwise
+// compete with it.
+func validateCreateCPUCount(request models.NewSandboxRequest) error {
+	if request.CPUCount == nil {
+		return nil
+	}
+	if *request.CPUCount < 1 || *request.CPUCount > math.MaxInt32 {
+		return fmt.Errorf("cpuCount must be between 1 and %d", math.MaxInt32)
+	}
+	if res := request.Extensions.InplaceUpdate.Resources; res != nil {
+		_, hasReq := res.Requests[corev1.ResourceCPU]
+		_, hasLim := res.Limits[corev1.ResourceCPU]
+		if hasReq || hasLim {
+			return fmt.Errorf("cpuCount cannot be combined with %s or %s",
+				models.ExtensionKeyClaimWithCPURequest, models.ExtensionKeyClaimWithCPULimit)
+		}
+	}
+	return nil
+}
+
+// validateCreateCPUCountAgainstTemplate validates request.CPUCount against the
+// template's configured CPU. SandboxSet templates do not advertise maxCpuCount,
+// so they are fixed-size: only a cpuCount equal to the template's own CPU count
+// is accepted, and any other value — smaller or larger — is rejected with HTTP
+// 400 instead of being silently dropped. The comparison uses milli-CPU so it
+// stays independent of how whole-core counts are rounded for display, and it
+// accepts the template's CPU as configured rather than rewriting requests and
+// limits, which would split an asymmetric request/limit pair and change the
+// pod QoS class.
+func (sc *Controller) validateCreateCPUCountAgainstTemplate(ctx context.Context, namespace string, request models.NewSandboxRequest) *web.ApiError {
+	if request.CPUCount == nil {
+		return nil
+	}
+	tmpl, err := sc.manager.GetTemplate(ctx, namespace, request.TemplateID)
+	if err != nil {
+		return mapInfraErrorToApiError(err)
+	}
+	if tmpl.CPUMilli <= 0 {
+		return &web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: fmt.Sprintf("template %s has no CPU resource configured; cannot apply cpuCount %d", request.TemplateID, *request.CPUCount),
+		}
+	}
+	if *request.CPUCount*1000 != tmpl.CPUMilli {
+		return &web.ApiError{
+			Code: http.StatusBadRequest,
+			Message: fmt.Sprintf("cpuCount %d does not match template %s CPU (%dm): template is fixed-size (no maxCpuCount) and CPU resizing is not supported",
+				*request.CPUCount, request.TemplateID, tmpl.CPUMilli),
+		}
+	}
+	return nil
 }
 
 func (sc *Controller) basicSandboxCreateModifier(ctx context.Context, sbx claim.Handle, request models.NewSandboxRequest) {
