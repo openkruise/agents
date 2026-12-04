@@ -860,11 +860,7 @@ func TestInfra_CloneSandbox(t *testing.T) {
 	assert.Equal(t, "true", sbx.GetLabels()[v1alpha1.LabelSandboxIsClaimed])
 	assert.NotEmpty(t, sbx.GetAnnotations()[v1alpha1.AnnotationClaimTime])
 
-	// Verify metrics are recorded
-	assert.GreaterOrEqual(t, metrics.GetTemplate, time.Duration(0))
-	assert.GreaterOrEqual(t, metrics.CreateSandbox, time.Duration(0))
-	assert.GreaterOrEqual(t, metrics.WaitReady, time.Duration(0))
-	assert.GreaterOrEqual(t, metrics.Total, time.Duration(0))
+	assert.Greater(t, metrics.Total, time.Duration(0))
 }
 
 func TestInfra_CloneSandboxRetriesWaitReadyFailure(t *testing.T) {
@@ -918,7 +914,7 @@ func TestInfra_CloneSandboxRetriesWaitReadyFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, sbx)
 	assert.Equal(t, 2, attempts)
-	assertCloneMetricsTotalConsistent(t, metrics)
+	assert.Greater(t, metrics.Total, time.Duration(0))
 
 	got := &v1alpha1.Sandbox{}
 	err = fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: firstSandboxName}, got)
@@ -977,16 +973,10 @@ func TestInfra_CloneSandboxDoesNotRetryCreateFailure(t *testing.T) {
 			assert.Contains(t, err.Error(), tt.expectError)
 			assert.Nil(t, sbx)
 			assert.Equal(t, 1, attempts)
-			assert.Zero(t, metrics.Retries)
-			assertCloneMetricsTotalConsistent(t, metrics)
+			assert.Greater(t, metrics.Total, time.Duration(0))
+			assert.Empty(t, metrics.CreationResults)
 		})
 	}
-}
-
-func assertCloneMetricsTotalConsistent(t *testing.T, metrics infra.CloneMetrics) {
-	t.Helper()
-	expectedTotal := metrics.Wait + metrics.GetTemplate + metrics.CreateSandbox + metrics.WaitReady + metrics.InitRuntime + metrics.SecurityToken + metrics.TrafficToken + metrics.CSIMount
-	assert.Equal(t, expectedTotal, metrics.Total)
 }
 
 func TestInfra_CloneSandboxDoesNotRetryCSIMountFailure(t *testing.T) {
@@ -1056,8 +1046,7 @@ func TestInfra_CloneSandboxDoesNotRetryCSIMountFailure(t *testing.T) {
 	assert.Nil(t, sbx)
 	assert.Contains(t, err.Error(), "failed to perform csi mount")
 	assert.Equal(t, 1, attempts)
-	assert.Greater(t, metrics.CSIMount, time.Duration(0))
-	assertCloneMetricsTotalConsistent(t, metrics)
+	assert.Greater(t, metrics.Total, time.Duration(0))
 }
 
 func TestInfra_CloneSandboxTinyTimeoutStillAttempts(t *testing.T) {

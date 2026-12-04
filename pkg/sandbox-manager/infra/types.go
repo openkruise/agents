@@ -17,8 +17,6 @@ limitations under the License.
 package infra
 
 import (
-	"fmt"
-	"strings"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -110,50 +108,9 @@ type CreateCheckpointOptions struct {
 	WaitSuccessTimeout time.Duration `json:"waitSuccessTimeout"`
 }
 
-func sanitizeErrorMessage(err error) string {
-	if err == nil {
-		return ""
-	}
-	replacer := strings.NewReplacer("\n", " ", "\r", " ", "\t", " ")
-	return replacer.Replace(err.Error())
-}
-
+// CloneMetrics returns observed creation outcomes, including attempts that
+// failed after creation, and the total request duration.
 type CloneMetrics struct {
 	CreationResults []SandboxCreationResult
-	Retries         int
-	Wait            time.Duration
-	GetTemplate     time.Duration
-	CreateSandbox   time.Duration
-	WaitReady       time.Duration
-	InitRuntime     time.Duration
-	SecurityToken   time.Duration
-	TrafficToken    time.Duration
-	CSIMount        time.Duration
 	Total           time.Duration
-	LastError       error
-}
-
-func (m *CloneMetrics) String() string {
-	var lastErrStr string
-	if m.LastError != nil {
-		lastErrStr = sanitizeErrorMessage(m.LastError)
-	}
-	return fmt.Sprintf("CloneMetrics{Retries: %d, Wait: %v, GetTemplate: %v, CreateSandbox: %v, WaitReady: %v, InitRuntime: %v, SecurityToken: %v, TrafficToken: %v, CSIMount: %v, Total: %v, LastError: %v}",
-		m.Retries, m.Wait, m.GetTemplate, m.CreateSandbox, m.WaitReady, m.InitRuntime, m.SecurityToken, m.TrafficToken, m.CSIMount, m.Total, lastErrStr)
-}
-
-// Merge accumulates per-attempt durations from src into m. Retries and
-// LastError are maintained by the outer retry loop, not derived from per-attempt
-// metrics, so they are intentionally not summed here.
-func (m *CloneMetrics) Merge(src CloneMetrics) {
-	m.CreationResults = append(m.CreationResults, src.CreationResults...)
-	m.Wait += src.Wait
-	m.GetTemplate += src.GetTemplate
-	m.CreateSandbox += src.CreateSandbox
-	m.WaitReady += src.WaitReady
-	m.InitRuntime += src.InitRuntime
-	m.SecurityToken += src.SecurityToken
-	m.TrafficToken += src.TrafficToken
-	m.CSIMount += src.CSIMount
-	m.Total += src.Total
 }
