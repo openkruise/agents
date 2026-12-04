@@ -229,13 +229,13 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	// as the re-init handshake.
 	if identity.IsIDTokenRequested(sbx.Sandbox) {
 		metrics.SecurityToken, err = identity.ProcessSandboxToken(ctx, cache.GetClient(), sbx.Sandbox, rtOpts...)
+		metrics.Total += metrics.SecurityToken
 		if err != nil {
 			if !wait.Interrupted(err) {
 				err = claim.RetriableError{Message: fmt.Sprintf("security token processing failed: %s", err)}
 			}
 			return
 		}
-		metrics.Total += metrics.SecurityToken
 	}
 
 	// Step 7: issue traffic access token

@@ -57,9 +57,9 @@ func (m *CloneAttemptMetrics) Merge(src CloneAttemptMetrics) {
 	m.CreationResults = append(m.CreationResults, src.CreationResults...)
 }
 
-// Neutral converts the attempt metrics into the neutral clone result. The
+// Summary converts the attempt metrics into the neutral clone result. The
 // per-stage timing breakdown stays implementation-local.
-func (m CloneAttemptMetrics) Neutral() infra.CloneMetrics {
+func (m CloneAttemptMetrics) Summary() infra.CloneMetrics {
 	return infra.CloneMetrics{
 		Total:           m.Total,
 		CreationResults: m.CreationResults,

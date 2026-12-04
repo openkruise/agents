@@ -2170,6 +2170,7 @@ func TestCloneSandbox(t *testing.T) {
 
 			// Call CloneSandbox
 			sbx, metrics, err := CloneSandbox(ctx, tt.opts, cache)
+			assertCloneAttemptTotalConsistent(t, metrics)
 			if tt.expectError == "" || tt.readyBeforeFailure {
 				require.Len(t, metrics.CreationResults, 1, "delivery failure after Ready preserves creation success")
 				assert.True(t, metrics.CreationResults[0].Ready)
@@ -2202,6 +2203,13 @@ func TestCloneSandbox(t *testing.T) {
 	}
 }
 
+func assertCloneAttemptTotalConsistent(t *testing.T, metrics CloneAttemptMetrics) {
+	t.Helper()
+	stageTotal := metrics.Wait + metrics.GetTemplate + metrics.CreateSandbox + metrics.WaitReady +
+		metrics.InitRuntime + metrics.SecurityToken + metrics.TrafficToken + metrics.CSIMount
+	assert.Equal(t, stageTotal, metrics.Total)
+}
+
 func TestCloneSandbox_WithRateLimiter(t *testing.T) {
 	utestutils.InitLogOutput()
 
@@ -2228,6 +2236,16 @@ func TestCloneSandbox_WithRateLimiter(t *testing.T) {
 	// after the pick/lock stage.
 	assert.Greater(t, metrics.Total, time.Duration(0), "total should include limiter wait cost")
 	assert.Empty(t, metrics.CreationResults)
+
+	t.Run("attempt timings", func(t *testing.T) {
+		attemptOpts := opts
+		attemptOpts.CreateLimiter = infraInstance.createLimiter
+		_, metrics, err := CloneSandbox(t.Context(), attemptOpts, infraInstance.Cache)
+		require.ErrorContains(t, err, "rate:")
+		assert.Greater(t, metrics.Wait, time.Duration(0))
+		assert.GreaterOrEqual(t, metrics.Total, metrics.Wait)
+		assertCloneAttemptTotalConsistent(t, metrics)
+	})
 }
 
 func TestCloneSandbox_ContextCanceled(t *testing.T) {
@@ -3402,6 +3420,7 @@ func TestCloneSandbox_SecurityToken(t *testing.T) {
 			defer cancel()
 
 			sbx, metrics, cloneErr := CloneSandbox(ctx, opts, cache)
+			assertCloneAttemptTotalConsistent(t, metrics)
 
 			if tt.expectError != "" {
 				require.Error(t, cloneErr)
@@ -3519,6 +3538,7 @@ func TestCloneSandbox_TrafficAccessToken(t *testing.T) {
 				ReserveFailedSandboxFor:    ptr.To(consts.ReserveFailedSandboxNever),
 				TrafficAccessTokenValidity: tokenValidity,
 			}, cache)
+			assertCloneAttemptTotalConsistent(t, metrics)
 
 			if tt.expectError != "" {
 				require.Error(t, cloneErr)

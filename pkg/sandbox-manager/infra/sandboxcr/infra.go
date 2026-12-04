@@ -251,7 +251,7 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	opts, err := ValidateAndInitCloneOptions(opts)
 	if err != nil {
 		log.Error(err, "invalid clone options")
-		return nil, metrics.Neutral(), err
+		return nil, metrics.Summary(), err
 	}
 	log.V(logs.DebugLogLevel).Info("clone sandbox options", "options", opts)
 
@@ -296,10 +296,10 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 			finalErr = lastErr
 		}
 		log.Error(finalErr, "failed to clone sandbox", "metrics", metrics.String())
-		return nil, metrics.Neutral(), buildCloneError(finalErr)
+		return nil, metrics.Summary(), buildCloneError(finalErr)
 	}
 	log.Info("sandbox cloned", "sandbox", klog.KObj(clonedSandbox), "metrics", metrics.String())
-	return clonedSandbox, metrics.Neutral(), nil
+	return clonedSandbox, metrics.Summary(), nil
 }
 
 // buildCloneError keeps an already-classified manager error (so its
