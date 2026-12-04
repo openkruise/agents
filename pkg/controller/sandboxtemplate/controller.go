@@ -27,10 +27,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
@@ -99,10 +102,40 @@ func Add(m manager.Manager, options Options) error {
 		return err
 	}
 	r := &Reconciler{Client: m.GetClient(), Options: options, Recorder: m.GetEventRecorderFor("sandbox-template-version")}
-	return ctrl.NewControllerManagedBy(m).Named("sandbox-template-version").For(&api.SandboxTemplate{}).
+	return ctrl.NewControllerManagedBy(m).Named("sandbox-template-version").
+		For(&api.SandboxTemplate{}, builder.WithPredicates(managedVersionEvents())).
 		Owns(&api.Sandbox{}).Owns(&api.Checkpoint{}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentReconciles}).
 		Complete(reconcile.Func(r.ReconcileVersion))
+}
+
+// managedVersionEvents keeps only the SandboxTemplate changes the build
+// controller acts on out of the watch. Versions are identified by the
+// template-name label, and an Update enqueues only when the spec
+// (generation), status, deletion, or that label changed: metadata-only
+// edits — tags, other labels, the recorded execution identity, finalizers —
+// leave the queue alone. The controller never reads them, and the
+// self-written identity record continues within the reconcile that made
+// it; crash recovery rides the informer's initial List instead.
+func managedVersionEvents() predicate.Funcs {
+	managed := func(obj client.Object) bool {
+		return template.IsBuildVersion(obj.(*api.SandboxTemplate))
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return managed(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return managed(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return managed(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			old, current := e.ObjectOld.(*api.SandboxTemplate), e.ObjectNew.(*api.SandboxTemplate)
+			if !template.IsBuildVersion(old) && !template.IsBuildVersion(current) {
+				return false
+			}
+			return old.Generation != current.Generation ||
+				!equality.Semantic.DeepEqual(old.Status, current.Status) ||
+				old.DeletionTimestamp == nil && current.DeletionTimestamp != nil ||
+				old.Labels[api.LabelTemplateName] != current.Labels[api.LabelTemplateName]
+		},
+	}
 }
 
 func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {

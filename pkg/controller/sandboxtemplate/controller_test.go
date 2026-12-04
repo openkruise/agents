@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
 )
@@ -380,4 +381,77 @@ func TestSetPhaseIsIdempotent(t *testing.T) {
 	second := &api.SandboxTemplate{}
 	require.NoError(t, r.Get(t.Context(), req.NamespacedName, second))
 	require.Equal(t, first.ResourceVersion, second.ResourceVersion)
+}
+
+func TestManagedVersionEvents(t *testing.T) {
+	version := func(mutate ...func(*api.SandboxTemplate)) *api.SandboxTemplate {
+		v := modelFixtures()
+		for _, m := range mutate {
+			if m != nil {
+				m(v)
+			}
+		}
+		return v
+	}
+	unmanaged := func(v *api.SandboxTemplate) { v.Labels = nil }
+	submitted := func(v *api.SandboxTemplate) {
+		v.Spec.Template.Spec.Containers[0].Image = "test/image"
+		v.Generation++
+	}
+	pred := managedVersionEvents()
+	for _, tt := range []struct {
+		name   string
+		kind   string                     // create, update, delete, generic
+		mutate func(*api.SandboxTemplate) // applied to the new object
+		old    func(*api.SandboxTemplate) // nil keeps the managed baseline
+		want   bool
+	}{
+		{name: "creating a build version enqueues", kind: "create", want: true},
+		{name: "creating an unmanaged template does not enqueue", kind: "create", mutate: unmanaged},
+		{name: "deleting a build version enqueues", kind: "delete", want: true},
+		{name: "deleting an unmanaged template does not enqueue", kind: "delete", mutate: unmanaged},
+		{name: "generic events on a build version enqueue", kind: "generic", want: true},
+		{name: "submission enqueues through the spec", kind: "update", mutate: submitted, want: true},
+		{name: "phase transitions enqueue through the status", kind: "update", mutate: func(v *api.SandboxTemplate) {
+			v.Status.Phase = api.SandboxTemplatePhaseInitializing
+		}, want: true},
+		{name: "deletion timestamp appearance enqueues", kind: "update", mutate: func(v *api.SandboxTemplate) {
+			v.DeletionTimestamp = ptr.To(metav1.Now())
+		}, want: true},
+		{name: "removing the template-name label enqueues", kind: "update", mutate: unmanaged, want: true},
+		{name: "adding the template-name label enqueues", kind: "update", old: unmanaged, want: true},
+		{name: "tag and editor label edits do not enqueue", kind: "update", mutate: func(v *api.SandboxTemplate) {
+			v.Labels["editor"] = "metadata"
+		}},
+		{name: "the recorded execution identity does not enqueue", kind: "update", mutate: func(v *api.SandboxTemplate) {
+			v.Annotations = map[string]string{executionIdentityAnnotation: `{"sandboxUID":"box-1","podUID":"pod-1"}`}
+		}},
+		{name: "finalizer churn does not enqueue", kind: "update", mutate: func(v *api.SandboxTemplate) {
+			v.Finalizers = []string{"test/retain"}
+		}},
+		{name: "unmanaged spec edits do not enqueue", kind: "update", mutate: func(v *api.SandboxTemplate) {
+			unmanaged(v)
+			submitted(v)
+		}, old: unmanaged},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			newVersion := version(tt.mutate)
+			oldVersion := version()
+			if tt.old != nil {
+				tt.old(oldVersion)
+			}
+			var got bool
+			switch tt.kind {
+			case "create":
+				got = pred.Create(event.CreateEvent{Object: newVersion})
+			case "delete":
+				got = pred.Delete(event.DeleteEvent{Object: newVersion})
+			case "generic":
+				got = pred.Generic(event.GenericEvent{Object: newVersion})
+			default:
+				got = pred.Update(event.UpdateEvent{ObjectOld: oldVersion, ObjectNew: newVersion})
+			}
+			require.Equal(t, tt.want, got)
+		})
+	}
 }
