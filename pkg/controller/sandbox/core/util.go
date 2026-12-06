@@ -83,9 +83,24 @@ func GetControllerKey(obj client.Object) string {
 	return types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}.String()
 }
 
+// defaultStopPauseGracePeriodSeconds is the grace period of the pause Pod
+// deletion when spec.pauseStrategy.stopStrategy.gracePeriodSeconds is unset.
+const defaultStopPauseGracePeriodSeconds int64 = 5
+
+// stopPauseGracePeriodSeconds returns the grace period for deleting the Pod of
+// a pausing Sandbox. It reads the Sandbox's own spec: pool-created Sandboxes
+// carry the value their SandboxSet had when they were created.
+func stopPauseGracePeriodSeconds(box *agentsv1alpha1.Sandbox) int64 {
+	if ps := box.Spec.PauseStrategy; ps != nil && ps.StopStrategy != nil && ps.StopStrategy.GracePeriodSeconds != nil {
+		return *ps.StopStrategy.GracePeriodSeconds
+	}
+	return defaultStopPauseGracePeriodSeconds
+}
+
 // ensureStopPaused handles the Stop pause strategy: directly delete the pod.
 // It marks the pause complete when the pod is gone, waits while the pod is
-// terminating, or deletes the pod using cli.
+// terminating, or deletes the pod using cli with the grace period from
+// stopPauseGracePeriodSeconds.
 // successReason is set on the Paused condition when deletion is complete.
 func ensureStopPaused(
 	ctx context.Context,
@@ -120,13 +135,15 @@ func ensureStopPaused(
 		klog.FromContext(ctx).Info("Sandbox wait pod paused", "sandbox", klog.KObj(box))
 		return nil
 	}
-	// Delete the pod
-	err := client.IgnoreNotFound(cli.Delete(ctx, pod, &client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))}))
+	// Delete the pod. The grace period is fixed by this first delete: the
+	// branch above only waits once the Pod is terminating.
+	gracePeriodSeconds := stopPauseGracePeriodSeconds(box)
+	err := client.IgnoreNotFound(cli.Delete(ctx, pod, &client.DeleteOptions{GracePeriodSeconds: ptr.To(gracePeriodSeconds)}))
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "Delete pod failed", "sandbox", klog.KObj(box))
 		return err
 	}
-	klog.FromContext(ctx).Info("Delete pod success", "sandbox", klog.KObj(box))
+	klog.FromContext(ctx).Info("Delete pod success", "sandbox", klog.KObj(box), "gracePeriodSeconds", gracePeriodSeconds)
 	return nil
 }
 

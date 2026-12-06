@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -1650,6 +1651,11 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 						Name:      "test-sandbox",
 						Namespace: "default",
 					},
+					Spec: agentsv1alpha1.SandboxSpec{
+						PauseStrategy: &agentsv1alpha1.PauseStrategy{
+							StopStrategy: &agentsv1alpha1.StopStrategy{GracePeriodSeconds: ptr.To(int64(30))},
+						},
+					},
 				},
 				NewStatus: &agentsv1alpha1.SandboxStatus{},
 			},
@@ -1668,7 +1674,18 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 				objects = append(objects, tt.args.Pod)
 			}
 
-			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+			var podDeletes []*client.DeleteOptions
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						if _, ok := obj.(*corev1.Pod); ok {
+							deleteOpts := &client.DeleteOptions{}
+							deleteOpts.ApplyOptions(opts)
+							podDeletes = append(podDeletes, deleteOpts)
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}).Build()
 			control := &commonControl{
 				Client:               fc,
 				recorder:             record.NewFakeRecorder(10),
@@ -1689,6 +1706,13 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 				err := fc.Get(context.TODO(), types.NamespacedName{Name: tt.args.Pod.Name, Namespace: tt.args.Pod.Namespace}, pod)
 				if err == nil && pod.DeletionTimestamp.IsZero() {
 					t.Errorf("Expected pod to be deleted, but it still exists")
+				}
+				// Termination keeps the Pod's own grace period; the pause
+				// grace period in spec.pauseStrategy does not apply.
+				if len(podDeletes) != 1 {
+					t.Errorf("Pod delete calls = %d, want 1", len(podDeletes))
+				} else if got := podDeletes[0].GracePeriodSeconds; got != nil {
+					t.Errorf("Pod delete GracePeriodSeconds = %d, want nil", *got)
 				}
 			}
 		})
