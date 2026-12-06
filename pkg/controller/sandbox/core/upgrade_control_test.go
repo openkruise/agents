@@ -2511,6 +2511,7 @@ func TestPerformInstallerUpgrade(t *testing.T) {
 		expectECName       string
 		expectReason       string
 		expectMsgContain   string
+		expectEventContain string
 	}{
 		{
 			name:           "first injection creates the ephemeral container",
@@ -2759,6 +2760,37 @@ func TestPerformInstallerUpgrade(t *testing.T) {
 			expectMsgContain: "shareProcessNamespace",
 		},
 		{
+			name: "reserved installer env prefix fails before injection",
+			installer: &agentsv1alpha1.InstallerSpec{
+				Image: "installer:1.4.0",
+				Env:   []corev1.EnvVar{{Name: "SANDBOX_INSTALLER_CUSTOM", Value: "x"}},
+			},
+			pod:              newInstallerRunningPod(),
+			expectReason:     agentsv1alpha1.SandboxUpgradingReasonInstallingFailed,
+			expectMsgContain: "reserved for the controller",
+		},
+		{
+			name: "privileged installer fails before injection",
+			installer: &agentsv1alpha1.InstallerSpec{
+				Image:           "installer:1.4.0",
+				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
+			},
+			pod:              newInstallerRunningPod(),
+			expectReason:     agentsv1alpha1.SandboxUpgradingReasonInstallingFailed,
+			expectMsgContain: "privileged installer containers are not allowed",
+		},
+		{
+			name: "operator env without the reserved prefix is injected",
+			installer: &agentsv1alpha1.InstallerSpec{
+				Image: "installer:1.4.0",
+				Env:   []corev1.EnvVar{{Name: "INSTALLER_MODE", Value: "fast"}},
+			},
+			pod:           newInstallerRunningPod(),
+			expectTarget:  "sandbox",
+			expectPatches: 1,
+			expectReason:  agentsv1alpha1.SandboxUpgradingReasonInstalling,
+		},
+		{
 			name:      "pod not running waits",
 			installer: defaultInstaller(),
 			pod: func() *corev1.Pod {
@@ -2894,12 +2926,13 @@ func TestPerformInstallerUpgrade(t *testing.T) {
 			expectReason:   agentsv1alpha1.SandboxUpgradingReasonInstalling,
 		},
 		{
-			name:           "transient injection error stays retryable",
-			pod:            newInstallerRunningPod(),
-			injectionError: apierrors.NewInternalError(fmt.Errorf("temporary API failure")),
-			expectErr:      true,
-			expectPatches:  1,
-			expectReason:   agentsv1alpha1.SandboxUpgradingReasonInstalling,
+			name:               "transient injection error stays retryable",
+			pod:                newInstallerRunningPod(),
+			injectionError:     apierrors.NewInternalError(fmt.Errorf("temporary API failure")),
+			expectErr:          true,
+			expectPatches:      1,
+			expectReason:       agentsv1alpha1.SandboxUpgradingReasonInstalling,
+			expectEventContain: "will retry",
 		},
 		{
 			name:             "forbidden injection fails permanently",
@@ -3052,6 +3085,16 @@ func TestPerformInstallerUpgrade(t *testing.T) {
 			}
 			if tt.expectMsgContain != "" {
 				assert.Contains(t, upgradeCond.Message, tt.expectMsgContain)
+			}
+			if tt.expectEventContain != "" {
+				events := control.recorder.(*record.FakeRecorder).Events
+				found := false
+				for len(events) > 0 {
+					if strings.Contains(<-events, tt.expectEventContain) {
+						found = true
+					}
+				}
+				assert.True(t, found, "expected an event containing %q", tt.expectEventContain)
 			}
 			assert.Equal(t, lastTransition, upgradeCond.LastTransitionTime)
 			if tt.expectErr {

@@ -748,6 +748,29 @@ func TestClassifySandbox_InstallerUpdate(t *testing.T) {
 		},
 	}
 
+	// orphanedInstallerAttempt builds a sandbox whose ops was deleted
+	// mid-install: no ownership label, the unfinished installer policy and
+	// UpgradingPatchVersion preserved, and the attempt at the given reason.
+	orphanedInstallerAttempt := func(reason, version string) *agentsv1alpha1.Sandbox {
+		return &agentsv1alpha1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{}},
+			Spec: agentsv1alpha1.SandboxSpec{UpgradePolicy: &agentsv1alpha1.SandboxUpgradePolicy{
+				Type:         agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate,
+				PatchVersion: version,
+				Installer:    &agentsv1alpha1.InstallerSpec{Image: "installer:" + version},
+			}},
+			Status: agentsv1alpha1.SandboxStatus{
+				Phase:                 agentsv1alpha1.SandboxUpgrading,
+				UpgradingPatchVersion: version,
+				Conditions: []metav1.Condition{{
+					Type:   string(agentsv1alpha1.SandboxConditionUpgrading),
+					Status: metav1.ConditionFalse,
+					Reason: reason,
+				}},
+			},
+		}
+	}
+
 	tests := []struct {
 		name     string
 		sandbox  *agentsv1alpha1.Sandbox
@@ -792,6 +815,49 @@ func TestClassifySandbox_InstallerUpdate(t *testing.T) {
 					InstalledPatchVersion: patchVersion,
 				},
 			},
+			expected: sandboxCandidate,
+		},
+		{
+			name:     "no ops label, orphaned Installing attempt for another version -> updating",
+			sandbox:  orphanedInstallerAttempt(agentsv1alpha1.SandboxUpgradingReasonInstalling, "0.9.0"),
+			expected: sandboxUpdating,
+		},
+		{
+			name:     "no ops label, orphaned PreUpgrade attempt for another version -> updating",
+			sandbox:  orphanedInstallerAttempt(agentsv1alpha1.SandboxUpgradingReasonPreUpgrade, "0.9.0"),
+			expected: sandboxUpdating,
+		},
+		{
+			name:     "no ops label, orphaned PostUpgrade attempt for another version -> updating",
+			sandbox:  orphanedInstallerAttempt(agentsv1alpha1.SandboxUpgradingReasonPostUpgrade, "0.9.0"),
+			expected: sandboxUpdating,
+		},
+		{
+			name:     "no ops label, orphaned InstallingFailed attempt for another version -> candidate",
+			sandbox:  orphanedInstallerAttempt(agentsv1alpha1.SandboxUpgradingReasonInstallingFailed, "0.9.0"),
+			expected: sandboxCandidate,
+		},
+		{
+			name: "no ops label, orphaned attempt already succeeded -> candidate",
+			sandbox: func() *agentsv1alpha1.Sandbox {
+				sbx := orphanedInstallerAttempt(agentsv1alpha1.SandboxUpgradingReasonSucceeded, "0.9.0")
+				sbx.Status.Conditions[0].Status = metav1.ConditionTrue
+				return sbx
+			}(),
+			expected: sandboxCandidate,
+		},
+		{
+			name:     "no ops label, orphaned Installing attempt for the same version -> candidate",
+			sandbox:  orphanedInstallerAttempt(agentsv1alpha1.SandboxUpgradingReasonInstalling, patchVersion),
+			expected: sandboxCandidate,
+		},
+		{
+			name: "no ops label, non-installer policy mid-upgrade -> candidate",
+			sandbox: func() *agentsv1alpha1.Sandbox {
+				sbx := orphanedInstallerAttempt(agentsv1alpha1.SandboxUpgradingReasonPreUpgrade, "0.9.0")
+				sbx.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate}
+				return sbx
+			}(),
 			expected: sandboxCandidate,
 		},
 		{

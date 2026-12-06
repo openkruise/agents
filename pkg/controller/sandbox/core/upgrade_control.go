@@ -596,9 +596,34 @@ func InstallerUpgradeDeadline(box *agentsv1alpha1.Sandbox, status *agentsv1alpha
 // container's filesystem through the PID-1 magic symlink.
 const installerTargetRootEnv = "/proc/1/root"
 
+// installerEnvPrefix is reserved for the controller-injected installer
+// contract; operator-supplied env names must not use it.
+const installerEnvPrefix = "SANDBOX_INSTALLER_"
+
+// Environment variable names of the installer contract.
 // installerPatchVersionEnv marks an ephemeral container as an injected
 // installer and records the payload version it carries.
-const installerPatchVersionEnv = "SANDBOX_INSTALLER_PATCH_VERSION"
+const (
+	installerTargetRootEnvName      = installerEnvPrefix + "TARGET_ROOT"
+	installerTargetContainerEnvName = installerEnvPrefix + "TARGET_CONTAINER"
+	installerPatchVersionEnv        = installerEnvPrefix + "PATCH_VERSION"
+	sandboxNameEnvName              = "SANDBOX_NAME"
+	sandboxNamespaceEnvName         = "SANDBOX_NAMESPACE"
+	sandboxUIDEnvName               = "SANDBOX_UID"
+)
+
+// installerDefaultCapability lets the installer read /proc/1/root of the
+// target container.
+const installerDefaultCapability corev1.Capability = "SYS_PTRACE"
+
+// Kubelet waiting reasons for a failed image pull. They mirror the error
+// values in k8s.io/kubernetes/pkg/kubelet/images (ErrImagePullBackOff,
+// ErrImagePull), which is not imported because it would pull the kubelet
+// dependency tree into the controller.
+const (
+	waitingReasonImagePullBackOff = "ImagePullBackOff"
+	waitingReasonErrImagePull     = "ErrImagePull"
+)
 
 // installerContainerName derives the base ephemeral container name from the
 // patch version. The name is deterministic so that a retry from a stale
@@ -670,15 +695,19 @@ func nextInstallerContainerName(pod *corev1.Pod, patchVersion string) (string, s
 	return name, ""
 }
 
-// performInstallerUpgrade drives the Installing step of an InstallerUpdate
-// upgrade. It guards the Pod (missing, terminating, PID-namespace ownership),
-// then observes an already-injected installer and evaluates its termination;
-// only when injecting does it resolve the target container. Injection goes
-// through the pods/ephemeralcontainers subresource at most once per patch
-// version. It returns done=true when the installer exited successfully and the
-// upgrade may proceed to PostUpgrade.
-func (r *UpgradeControl) performInstallerUpgrade(ctx context.Context, args EnsureFuncArgs, upgradeCond *metav1.Condition) (bool, error) {
-	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
+// checkInstallerPreconditions validates the static installer configuration
+// and Pod guards that must hold before an installer can be observed or
+// injected. Every failure is terminal for this patch version: it records
+// InstallingFailed and returns false so the caller stops without retrying.
+// The env and securityContext rules mirror the SandboxUpdateOps webhook,
+// which direct updates to Sandbox.spec.upgradePolicy.installer bypass.
+func (r *UpgradeControl) checkInstallerPreconditions(
+	ctx context.Context,
+	box *agentsv1alpha1.Sandbox,
+	pod *corev1.Pod,
+	upgradeCond *metav1.Condition,
+	newStatus *agentsv1alpha1.SandboxStatus,
+) bool {
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
 	policy := box.Spec.UpgradePolicy
 	if policy == nil || policy.Installer == nil {
@@ -687,9 +716,20 @@ func (r *UpgradeControl) performInstallerUpgrade(ctx context.Context, args Ensur
 		err := fmt.Errorf("installer upgrade policy is missing the installer configuration")
 		logger.Error(err, "Installer upgrade blocked")
 		r.setInstallingFailed(upgradeCond, newStatus, box, err.Error())
-		return false, nil
+		return false
 	}
 	installer := policy.Installer
+	for _, env := range installer.Env {
+		if strings.HasPrefix(env.Name, installerEnvPrefix) {
+			r.setInstallingFailed(upgradeCond, newStatus, box, fmt.Sprintf(
+				"env names with the %s prefix are reserved for the controller (env %q)", installerEnvPrefix, env.Name))
+			return false
+		}
+	}
+	if installer.SecurityContext != nil && ptr.Deref(installer.SecurityContext.Privileged, false) {
+		r.setInstallingFailed(upgradeCond, newStatus, box, "privileged installer containers are not allowed")
+		return false
+	}
 
 	// The Upgrading phase has no pod-nil terminal detection upstream, so a
 	// Pod deleted mid-install (eviction, node failure) reaches this point
@@ -698,7 +738,7 @@ func (r *UpgradeControl) performInstallerUpgrade(ctx context.Context, args Ensur
 	if pod == nil {
 		r.setInstallingFailed(upgradeCond, newStatus, box,
 			"sandbox pod not found during install; the writable layer is gone")
-		return false, nil
+		return false
 	}
 
 	// A terminating Pod is still Running during graceful shutdown, but its
@@ -708,7 +748,7 @@ func (r *UpgradeControl) performInstallerUpgrade(ctx context.Context, args Ensur
 	if !pod.DeletionTimestamp.IsZero() {
 		r.setInstallingFailed(upgradeCond, newStatus, box,
 			"sandbox pod is terminating; the install cannot complete")
-		return false, nil
+		return false
 	}
 
 	// The target container must own its PID namespace. Under
@@ -720,13 +760,32 @@ func (r *UpgradeControl) performInstallerUpgrade(ctx context.Context, args Ensur
 	if pod.Spec.ShareProcessNamespace != nil && *pod.Spec.ShareProcessNamespace {
 		r.setInstallingFailed(upgradeCond, newStatus, box,
 			"pod sets shareProcessNamespace: true, so PID 1 is not the target container and /proc/1/root names the wrong rootfs")
-		return false, nil
+		return false
 	}
 	if pod.Spec.HostPID {
 		r.setInstallingFailed(upgradeCond, newStatus, box,
 			"pod sets hostPID: true, so PID 1 is not the target container and /proc/1/root names the wrong rootfs")
+		return false
+	}
+	return true
+}
+
+// performInstallerUpgrade drives the Installing step of an InstallerUpdate
+// upgrade. It first checks the installer preconditions (configuration, Pod
+// presence, PID-namespace ownership), then observes an already-injected
+// installer and evaluates its termination; only when injecting does it
+// resolve the target container. Injection goes through the
+// pods/ephemeralcontainers subresource at most once per patch version. It
+// returns done=true when the installer exited successfully and the upgrade
+// may proceed to PostUpgrade.
+func (r *UpgradeControl) performInstallerUpgrade(ctx context.Context, args EnsureFuncArgs, upgradeCond *metav1.Condition) (bool, error) {
+	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
+	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
+	if !r.checkInstallerPreconditions(ctx, box, pod, upgradeCond, newStatus) {
 		return false, nil
 	}
+	policy := box.Spec.UpgradePolicy
+	installer := policy.Installer
 
 	// Observe an existing installer before any template or target lookup: an
 	// unavailable TemplateRef must not mask an installer that already exited,
@@ -812,6 +871,8 @@ func (r *UpgradeControl) performInstallerUpgrade(ctx context.Context, args Ensur
 				"failed to inject installer container %s: %v", ecName, err))
 			return false, nil
 		}
+		r.recordUpgradeEvent(box, corev1.EventTypeWarning, EventUpgradeInstallingFailed,
+			"Failed to inject installer container %s, will retry: %v", ecName, err)
 		return false, err
 	}
 	logger.Info("Injected installer ephemeral container", "image", installer.Image)
@@ -850,7 +911,7 @@ func (r *UpgradeControl) evaluateInstallerStatus(
 	if ecStatus == nil || ecStatus.State.Waiting != nil {
 		if ecStatus != nil {
 			switch ecStatus.State.Waiting.Reason {
-			case "ImagePullBackOff", "ErrImagePull":
+			case waitingReasonImagePullBackOff, waitingReasonErrImagePull:
 				// The kubelet retries the pull on its own backoff; bounded by
 				// the same timeout deadline.
 				logger.Info("Installer image pull in progress", "reason", ecStatus.State.Waiting.Reason)
@@ -936,12 +997,12 @@ func buildInstallerEphemeralContainer(
 	box *agentsv1alpha1.Sandbox,
 ) corev1.EphemeralContainer {
 	env := []corev1.EnvVar{
-		{Name: "SANDBOX_INSTALLER_TARGET_ROOT", Value: installerTargetRootEnv},
-		{Name: "SANDBOX_INSTALLER_TARGET_CONTAINER", Value: target.Name},
+		{Name: installerTargetRootEnvName, Value: installerTargetRootEnv},
+		{Name: installerTargetContainerEnvName, Value: target.Name},
 		{Name: installerPatchVersionEnv, Value: patchVersion},
-		{Name: "SANDBOX_NAME", Value: box.Name},
-		{Name: "SANDBOX_NAMESPACE", Value: box.Namespace},
-		{Name: "SANDBOX_UID", Value: string(box.UID)},
+		{Name: sandboxNameEnvName, Value: box.Name},
+		{Name: sandboxNamespaceEnvName, Value: box.Namespace},
+		{Name: sandboxUIDEnvName, Value: string(box.UID)},
 	}
 	env = append(env, installer.Env...)
 
@@ -952,7 +1013,7 @@ func buildInstallerEphemeralContainer(
 	if securityContext == nil {
 		securityContext = &corev1.SecurityContext{
 			Capabilities: &corev1.Capabilities{
-				Add: []corev1.Capability{"SYS_PTRACE"},
+				Add: []corev1.Capability{installerDefaultCapability},
 			},
 		}
 		if target.SecurityContext != nil && target.SecurityContext.RunAsUser != nil {

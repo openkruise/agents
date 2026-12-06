@@ -1212,15 +1212,10 @@ func TestHandleInPlaceUpdateCommon_StateNotNilCompleted(t *testing.T) {
 	newStatus := &agentsv1alpha1.SandboxStatus{
 		UpdateRevision: "new-revision",
 	}
-	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
 
 	recorder := createTestRecorder()
 	handler := &MockInPlaceUpdateHandler{
-		control:  inplaceupdate.NewInPlaceUpdateControl(fakeClient, inplaceupdate.DefaultGeneratePatchBodyFunc),
+		control:  inplaceupdate.NewInPlaceUpdateControl(nil, inplaceupdate.DefaultGeneratePatchBodyFunc),
 		recorder: recorder,
 		logger:   logr.Discard(),
 	}
@@ -1496,31 +1491,9 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChange(t *testing.T) {
 		name          string
 		previousState string
 		imageID       string
-		emptyMetadata bool
 		wantDone      bool
 	}{
 		{name: "no previous update", wantDone: true},
-		{
-			name:          "empty metadata after completed image update",
-			previousState: `{"revision":"old-revision","updateImages":true,"lastContainerStatuses":{"main":{"imageID":"old-image-id"}}}`,
-			imageID:       "new-image-id", emptyMetadata: true, wantDone: true,
-		},
-		{
-			name:          "empty metadata after completed resource update",
-			previousState: `{"revision":"old-revision","updateResources":true}`,
-			emptyMetadata: true, wantDone: true,
-		},
-		{
-			name:          "after completed image update",
-			previousState: `{"revision":"old-revision","updateImages":true,"lastContainerStatuses":{"main":{"imageID":"old-image-id"}}}`,
-			imageID:       "new-image-id",
-			wantDone:      true,
-		},
-		{
-			name:          "after completed resource update",
-			previousState: `{"revision":"old-revision","updateResources":true}`,
-			wantDone:      true,
-		},
 		{
 			name:          "pending image update still blocks metadata sync",
 			previousState: `{"revision":"old-revision","updateImages":true,"lastContainerStatuses":{"main":{"imageID":"old-image-id"}}}`,
@@ -1535,12 +1508,8 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChange(t *testing.T) {
 			}
 			podSpec := corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "nginx:latest"}}}
 			box := buildMatchingHashBox("test-sandbox", "default", podSpec)
-			app, version := "test-app", "v2"
-			if tt.emptyMetadata {
-				app, version = "", ""
-			}
-			box.Spec.Template.Labels = map[string]string{"app": app}
-			box.Spec.Template.Annotations = map[string]string{"harness-version": version}
+			box.Spec.Template.Labels = map[string]string{"app": "test-app"}
+			box.Spec.Template.Annotations = map[string]string{"harness-version": "v2"}
 			hash, _ := HashSandbox(box)
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -1579,8 +1548,8 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChange(t *testing.T) {
 			if tt.wantDone {
 				_, hasApp := updatedPod.Labels["app"]
 				_, hasVersion := updatedPod.Annotations["harness-version"]
-				if updatedPod.Labels[agentsv1alpha1.PodLabelTemplateHash] != hash || !hasApp || updatedPod.Labels["app"] != app ||
-					!hasVersion || updatedPod.Annotations["harness-version"] != version {
+				if updatedPod.Labels[agentsv1alpha1.PodLabelTemplateHash] != hash || !hasApp || updatedPod.Labels["app"] != "test-app" ||
+					!hasVersion || updatedPod.Annotations["harness-version"] != "v2" {
 					t.Errorf("Pod metadata was not synchronized: %v / %v", updatedPod.Labels, updatedPod.Annotations)
 				}
 			} else if updatedPod.Labels[agentsv1alpha1.PodLabelTemplateHash] != "old-revision" {

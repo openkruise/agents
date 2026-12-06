@@ -429,6 +429,25 @@ func (r *Reconciler) classifySandbox(ctx context.Context, sbx *agentsv1alpha1.Sa
 				return sandboxNoNeedUpdate
 			}
 		}
+		// An orphaned installer attempt (its ops was deleted mid-install)
+		// owns the sandbox until it reaches a terminal state. Overwriting
+		// the policy mid-attempt would skip the new version's PreUpgrade,
+		// inherit the old install deadline, and risk two installers writing
+		// the target filesystem concurrently.
+		if sbx.Status.Phase == agentsv1alpha1.SandboxUpgrading &&
+			sbx.Spec.UpgradePolicy != nil &&
+			sbx.Spec.UpgradePolicy.Type == agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate &&
+			sbx.Status.UpgradingPatchVersion != ops.Spec.UpdateStrategy.PatchVersion {
+			cond := findCondition(sbx.Status.Conditions, string(agentsv1alpha1.SandboxConditionUpgrading))
+			if cond != nil && cond.Status == metav1.ConditionFalse &&
+				(cond.Reason == agentsv1alpha1.SandboxUpgradingReasonPreUpgrade ||
+					cond.Reason == agentsv1alpha1.SandboxUpgradingReasonInstalling ||
+					cond.Reason == agentsv1alpha1.SandboxUpgradingReasonPostUpgrade) {
+				logger.Info("Installer attempt for another patch version is in progress, waiting for it to finish",
+					"upgradingPatchVersion", sbx.Status.UpgradingPatchVersion)
+				return sandboxUpdating
+			}
+		}
 		return sandboxCandidate
 	}
 
