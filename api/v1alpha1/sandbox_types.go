@@ -214,7 +214,8 @@ type SandboxUpgradePolicy struct {
 type PauseStrategyType string
 
 const (
-	// PauseStrategyStop deletes the Pod immediately.
+	// PauseStrategyStop deletes the Pod without preserving state first;
+	// stopStrategy sets the grace period of that deletion.
 	// Only PVC-backed data survives; rootfs and in-memory state are lost.
 	PauseStrategyStop PauseStrategyType = "Stop"
 	// PauseStrategyHibernate preserves sandbox state (e.g., rootfs and memory,
@@ -241,6 +242,12 @@ type PauseStrategy struct {
 	// Only effective when Type is Hibernate.
 	// +optional
 	HibernateStrategy *HibernateStrategy `json:"hibernateStrategy,omitempty"`
+
+	// StopStrategy configures how the Pod is stopped when it is deleted to
+	// pause the sandbox. Every pause ends with that deletion, so it applies
+	// regardless of Type.
+	// +optional
+	StopStrategy *StopStrategy `json:"stopStrategy,omitempty"`
 }
 
 // HibernateStrategy configures the storage medium for hibernate state.
@@ -248,6 +255,23 @@ type HibernateStrategy struct {
 	// Type selects the storage medium for hibernate state.
 	// +optional
 	Type HibernateStrategyType `json:"type,omitempty"`
+}
+
+// StopStrategy configures how the Pod is stopped when it is deleted to pause
+// the sandbox.
+type StopStrategy struct {
+	// GracePeriodSeconds is the grace period of the Pod deletion that pauses
+	// the sandbox. The kubelet runs preStop hooks, then sends SIGTERM, and kills
+	// the containers when the period expires. Must be between 1 and 600 when
+	// set. If unset, 5 seconds is used.
+	// Deleting the Sandbox is not affected: it uses the Pod's
+	// spec.terminationGracePeriodSeconds. The pause completes only after the
+	// Pod is gone, so a pause can take up to the PrePause hook time plus this
+	// period.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=600
+	// +optional
+	GracePeriodSeconds *int64 `json:"gracePeriodSeconds,omitempty"`
 }
 
 // SandboxLifecycle defines lifecycle hooks for sandbox.

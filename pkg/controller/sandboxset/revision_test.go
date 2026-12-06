@@ -377,6 +377,22 @@ func TestComputeRevisionHash(t *testing.T) {
 			expectEqual: false,
 		},
 		{
+			name: "stopStrategy grace period change produces different hash",
+			specA: &v1alpha1.SandboxTemplateSpec{
+				Template: samplePodTemplate("img:v1", nil),
+				PauseStrategy: &v1alpha1.PauseStrategy{
+					StopStrategy: &v1alpha1.StopStrategy{GracePeriodSeconds: ptr.To(int64(30))},
+				},
+			},
+			specB: &v1alpha1.SandboxTemplateSpec{
+				Template: samplePodTemplate("img:v1", nil),
+				PauseStrategy: &v1alpha1.PauseStrategy{
+					StopStrategy: &v1alpha1.StopStrategy{GracePeriodSeconds: ptr.To(int64(60))},
+				},
+			},
+			expectEqual: false,
+		},
+		{
 			name: "probes change produces different hash",
 			specA: &v1alpha1.SandboxTemplateSpec{
 				Template: samplePodTemplate("img:v1", nil),
@@ -482,6 +498,76 @@ func TestComputeRevisionHash_InlineAndTemplateRefConsistency(t *testing.T) {
 
 	assert.Equal(t, hashInline, hashRef,
 		"inline and templateRef describing the same content must produce identical hash")
+}
+
+// TestComputeRevisionHashWithoutStopStrategy pins revision hashes captured
+// before pauseStrategy.stopStrategy existed. A SandboxSet that does not set the
+// field must keep its hash, or upgrading the controller would roll every
+// existing pool; setting the field must change the hash in both template modes.
+func TestComputeRevisionHashWithoutStopStrategy(t *testing.T) {
+	tests := []struct {
+		name          string
+		pauseStrategy *v1alpha1.PauseStrategy
+		wantHash      string
+	}{
+		{name: "no pauseStrategy", wantHash: "6769f464b5"},
+		{name: "empty pauseStrategy", pauseStrategy: &v1alpha1.PauseStrategy{}, wantHash: "fb5fb78cb"},
+		{
+			name:          "Stop pauseStrategy",
+			pauseStrategy: &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyStop},
+			wantHash:      "67477c77fd",
+		},
+	}
+	// The fixture is local so that edits to shared helpers cannot move the
+	// pinned hashes.
+	pinnedTemplate := func() *corev1.PodTemplateSpec {
+		return &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "img:v1"}}}}
+	}
+	sbt := &v1alpha1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "tpl-pinned", Namespace: "default"},
+		Spec:       v1alpha1.SandboxTemplateSpec{Template: pinnedTemplate()},
+	}
+	r := newRevisionTestReconciler(sbt)
+	modes := []struct {
+		name     string
+		embedded v1alpha1.EmbeddedSandboxTemplate
+	}{
+		{name: "inline", embedded: v1alpha1.EmbeddedSandboxTemplate{Template: pinnedTemplate()}},
+		{name: "templateRef", embedded: v1alpha1.EmbeddedSandboxTemplate{TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-pinned"}}},
+	}
+
+	for _, tt := range tests {
+		for _, mode := range modes {
+			t.Run(tt.name+"/"+mode.name, func(t *testing.T) {
+				sbs := &v1alpha1.SandboxSet{
+					ObjectMeta: metav1.ObjectMeta{Name: "sbs", Namespace: "default"},
+					Spec: v1alpha1.SandboxSetSpec{
+						Replicas:                1,
+						PauseStrategy:           tt.pauseStrategy.DeepCopy(),
+						EmbeddedSandboxTemplate: *mode.embedded.DeepCopy(),
+					},
+				}
+				spec, err := r.buildSandboxTemplateSpec(context.Background(), sbs)
+				require.NoError(t, err)
+				hash, err := computeRevisionHash(spec)
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantHash, hash,
+					"a spec without stopStrategy must keep its revision hash; fix the code, not the pinned value")
+
+				withStop := sbs.DeepCopy()
+				if withStop.Spec.PauseStrategy == nil {
+					withStop.Spec.PauseStrategy = &v1alpha1.PauseStrategy{}
+				}
+				withStop.Spec.PauseStrategy.StopStrategy = &v1alpha1.StopStrategy{GracePeriodSeconds: ptr.To(int64(30))}
+				stopSpec, err := r.buildSandboxTemplateSpec(context.Background(), withStop)
+				require.NoError(t, err)
+				stopHash, err := computeRevisionHash(stopSpec)
+				require.NoError(t, err)
+				assert.NotEqual(t, tt.wantHash, stopHash,
+					"setting stopStrategy must change the revision hash")
+			})
+		}
+	}
 }
 
 // TestComputeLegacyRevisionHash verifies the backward-compatible legacy hash
