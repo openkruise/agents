@@ -1029,7 +1029,7 @@ there is no template change to apply. The `Paused` branch at line 170 still sets
 `AnnotationUpgradeResumeTrigger`, but now alongside the full policy rather than
 instead of it — there is no phase-2 template patch to wait for.
 
-**`sandboxupdateops_controller.go` — `classifySandbox` (line 381).** Three
+**`sandboxupdateops_controller.go` — `classifySandbox` (line 381).** Four
 adjustments, all guarded on the strategy being `InstallerUpdate`:
 
 - Line 398 and line 456 call `isSandboxTemplateMatchPatch`, which short-circuits
@@ -1043,6 +1043,24 @@ adjustments, all guarded on the strategy being `InstallerUpdate`:
   patch. `InstallerUpdate` has no phase 2, so this branch must be skipped; such a
   sandbox is simply `sandboxUpdating`.
 - Line 436-441 gains `InstallingFailed` in the terminal-failure set.
+- **Takeover only at terminal boundaries.** In the fresh-candidate branch (no
+  ownership label, or the previous ops is no longer active), a sandbox whose
+  installer attempt for a *different* patch version is still in progress
+  (`Upgrading` phase, `PreUpgrade`/`Installing`/`PostUpgrade` reason) classifies
+  as `sandboxUpdating`, not `sandboxCandidate`. This covers the orphaned
+  attempt left behind when an ops is deleted mid-install: `handleDeletion`
+  preserves the unfinished policy and the sandbox controller keeps driving it,
+  so a new ops must not overwrite the policy mid-attempt — that would skip the
+  new version's `PreUpgrade`, inherit the old install deadline, and could
+  inject a second installer while the first is still writing the target
+  filesystem. The orphaned attempt is bounded by `timeoutSeconds`; once it
+  succeeds or fails terminally, a later reconcile takes over through the normal
+  candidate path (the sandbox controller's existing reset block handles the
+  terminal-failure case). The skipped sandbox occupies `maxUnavailable` quota,
+  and `syncSandboxUpgradeState` is a no-op for it because its label does not
+  match the ops. Direct edits to `Sandbox.spec.upgradePolicy` bypass this
+  classification; guarding that path belongs to the community's ongoing
+  ops-conflict mechanism.
 
 **`syncSandboxUpgradeState` (line 505)** is unchanged: it already clears
 `spec.upgradePolicy` for succeeded sandboxes and manages the
@@ -1096,14 +1114,20 @@ transition directly to `PreUpgrade`; the abandonment check keys off
 **New `Installing` step.** A `performInstallerUpgrade` function replaces
 `Checkpointing` + `UpgradePod` and does seven things:
 
-1. **Guard PID namespace ownership.** Alongside the missing- and
-   terminating-Pod guards, before any observation or lookup: if the Pod spec sets
-   `shareProcessNamespace` or `hostPID`, set `InstallingFailed` with an explanatory
-   message. PID 1 would then be `pause` or the node's init, so `/proc/1/root` names
-   the wrong rootfs and the installer's own `-ef` guard cannot detect it — see
+1. **Check preconditions.** A single `checkInstallerPreconditions` function
+   validates the static installer configuration and Pod guards before any
+   observation or lookup; every failure sets `InstallingFailed` and stops
+   without retrying. It rejects a missing installer configuration, reserved
+   `SANDBOX_INSTALLER_*` env names and `privileged: true` — mirroring the
+   SandboxUpdateOps webhook rules, which direct updates to
+   `Sandbox.spec.upgradePolicy.installer` bypass — and the missing- and
+   terminating-Pod guards. It also guards PID namespace ownership: if the Pod
+   spec sets `shareProcessNamespace` or `hostPID`, PID 1 would be `pause` or
+   the node's init, so `/proc/1/root` names the wrong rootfs and the
+   installer's own `-ef` guard cannot detect it — see
    [PID 1 in the target container](#pid-1-in-the-target-container). Like the target
-   name resolution in step 3, this is a controller-side check rather than an
-   admission check, because the selector may match sandboxes that do not exist yet.
+   name resolution in step 3, the Pod-side checks are controller-side rather than
+   admission checks, because the selector may match sandboxes that do not exist yet.
    Both fields are immutable on a running Pod, so the check is a static spec
    guard with no API reads: it can run before observation without masking an
    installer that already exited, and the controller could never have injected
@@ -1152,7 +1176,9 @@ transition directly to `PreUpgrade`; the abandonment check keys off
    and the `resourceVersion` precondition rejects a write computed from a stale
    informer cache. A `Conflict` means the Pod
    changed underneath us: requeue and retry the whole step, recomputing from the
-   fresh Pod rather than injecting twice. This is one injection per
+   fresh Pod rather than injecting twice. A transient injection error emits a
+   warning event and stays retryable; `Forbidden`/`Invalid` responses are
+   terminal `InstallingFailed`. This is one injection per
    `patchVersion`; there is no second attempt.
 6. **Wait and evaluate** `pod.Status.EphemeralContainerStatuses` for the injected
    name. Every outcome below is terminal for this `patchVersion` — the controller
@@ -1230,6 +1256,9 @@ In `pkg/webhook/sandboxupdateops/validating/sandboxupdateops_validate.go`:
   nothing in the repository restricts it today, and `--allow-privileged` defaults to
   `true` (`cmd/agent-sandbox-controller/main.go:127`), so the upstream validation
   the webhook borrows permits privileged containers.
+  The controller's `checkInstallerPreconditions` mirrors both rules at install
+  time, because direct updates to `Sandbox.spec.upgradePolicy.installer` bypass
+  the webhook; a violation there is a terminal `InstallingFailed`.
   **`CAP_SYS_ADMIN` is deliberately not rejected.** It is strictly worse than what
   the design needs, and the controller never adds it by default — the only
   capability it injects is `SYS_PTRACE`. But an explicit
@@ -1597,7 +1626,11 @@ existing tables per the repository's test rules):
   `Candidate`); an empty `spec.patch` still yields candidates; a labelled
   `Running` sandbox with no `Upgrading` condition classifies as `Updating`, not
   `ResumeSucceed`; `InstallingFailed` classifies as `Failed` and consumes budget;
-  `maxUnavailable` and `spec.paused` gating unchanged.
+  `maxUnavailable` and `spec.paused` gating unchanged. An orphaned installer
+  attempt for another patch version (ops deleted mid-install) classifies as
+  `Updating` while `PreUpgrade`/`Installing`/`PostUpgrade` is in progress, and
+  as `Candidate` once the attempt is terminal (failed or succeeded), for the
+  same patch version, or under a non-installer policy.
 
 **Unit — `pkg/controller/sandbox/core/upgrade_control_test.go`:**
 
@@ -1610,7 +1643,11 @@ existing tables per the repository's test rules):
   image, command, env including all `SANDBOX_INSTALLER_*` values,
   `TargetContainerName`, default `SYS_PTRACE`); operator `securityContext`
   overrides the default; subresource `Conflict` → error without a second
-  injection.
+  injection; a transient injection error emits a warning event and stays
+  retryable. Precondition rejections are terminal without injection: reserved
+  `SANDBOX_INSTALLER_*` env names and `privileged: true` (mirroring the webhook
+  for direct `Sandbox.spec` updates), while operator env outside the reserved
+  prefix is injected normally.
 - Status evaluation: exit 0 → `InstalledPatchVersion` set and advance to
   `PostUpgrade`; exit 125 → `InstallingFailed` with the namespace-targeting
   message; exit 126 → `InstallingFailed` with the absolute-path message; exit 1 →
@@ -1937,6 +1974,33 @@ individually.
       cannot mask a completed install the way a failing `TemplateRef` lookup
       could; the controller never injects into such a Pod, so no legitimate
       installer outcome is lost by failing first.
+- [ ] 12/06/2026: Applied the 12/04 review suggestions. Extracted the static
+      installer checks into `checkInstallerPreconditions`, which now also
+      rejects reserved `SANDBOX_INSTALLER_*` env names and `privileged: true`
+      at install time, mirroring the webhook rules that direct
+      `Sandbox.spec.upgradePolicy.installer` updates bypass; each failure is a
+      terminal `InstallingFailed` without retry. A transient injection error
+      now emits a warning event before requeueing. The installer contract env
+      names, the `SANDBOX_INSTALLER_` prefix, the default `SYS_PTRACE`
+      capability and the kubelet image-pull waiting reasons are named
+      constants; the waiting reasons mirror `k8s.io/kubernetes/pkg/kubelet/images`
+      error values rather than importing that package, which would pull the
+      kubelet dependency tree into the controller. Removed the
+      completed-in-place-update metadata continuation from
+      `common_inplace_update_handler.go`, leaving that scenario out of scope
+      until the Sandbox in-place update PR merges; the first-update
+      metadata-only fast path is unchanged.
+- [ ] 12/06/2026: Closed the patch-version takeover gap for ops-driven
+      upgrades. `classifySandbox` now classifies an orphaned in-progress
+      installer attempt for a different patch version as `sandboxUpdating`
+      instead of `sandboxCandidate`, so a new ops cannot overwrite the policy
+      mid-attempt (which skipped the new version's `PreUpgrade`, inherited the
+      old install deadline, and risked two installers writing the target
+      filesystem concurrently). Takeover happens only at terminal boundaries:
+      success re-enters through the normal trigger, terminal failure through
+      the existing reset block. Direct `Sandbox.spec.upgradePolicy` edits
+      remain out of scope, owned by the community's ongoing ops-conflict
+      mechanism.
 - [ ] Verify the prefix-redirect pattern end-to-end against a real OpenClaw and a
       real Hermes Agent sandbox, including whether lifecycle scripts and native
       builds survive the libc-family match requirement, and whether
