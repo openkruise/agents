@@ -103,8 +103,9 @@ func (r *Reconciler) calculateScalingLimited(
 }
 
 // countStartupBlocked returns the observed sandboxes that occupy the startup
-// budget: those whose Ready condition reports a definitive startup failure,
-// and those still stuck in Creating/ResourcePending past sbxMaxPendingTimeout. It
+// budget: those whose Ready condition reports a startup failure (including
+// the recoverable Unschedulable reason), and those still stuck in
+// Creating/ResourcePending past sbxMaxPendingTimeout. It
 // also reports the earliest future deadline among still-pending sandboxes so
 // the caller can requeue at the right time. This drives the ScalingLimited
 // condition; the scale-up delta additionally charges dirty creates, which

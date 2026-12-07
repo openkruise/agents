@@ -70,9 +70,10 @@ func classifyStartupFailure(pod *corev1.Pod) (reason, message string, failed boo
 		return "", "", false
 	}
 
-	// PodScheduled=False with Reason=Unschedulable is treated as a definitive
-	// startup failure. The scheduler keeps retrying, so if capacity or
-	// tolerations change the condition flips back to True and the caller's
+	// PodScheduled=False with Reason=Unschedulable is classified as a startup
+	// failure so its reason and message are surfaced on the Ready condition,
+	// but it is not definitive: the scheduler keeps retrying, so if capacity
+	// or tolerations change the condition flips back to True and the caller's
 	// recovery path clears the reason. Other PodScheduled reasons (e.g.
 	// SchedulerError) are transient scheduler-internal errors and are left
 	// to the ResourcePending timeout.

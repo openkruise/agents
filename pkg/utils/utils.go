@@ -75,14 +75,23 @@ func GetSandboxCondition(status *agentsv1alpha1.SandboxStatus, condType string) 
 }
 
 // IsSandboxStartupFailureReason reports whether a Sandbox Ready condition
-// reason represents a definitive startup failure. Callers that gate on
-// startup failures (e.g. the SandboxSet startup budget and the cache
-// wait-ready task) share this single reason set.
+// reason represents a startup failure, definitive or potentially transient.
+// The SandboxSet startup budget counts these against its availability
+// calculation.
 func IsSandboxStartupFailureReason(reason string) bool {
+	return IsSandboxDefinitiveStartupFailureReason(reason) ||
+		reason == agentsv1alpha1.SandboxReadyReasonUnschedulable
+}
+
+// IsSandboxDefinitiveStartupFailureReason reports whether a Sandbox Ready
+// condition reason represents a startup failure the sandbox cannot recover
+// from in place. An Unschedulable reason is excluded: the scheduler keeps
+// retrying the same pod, so it can clear on its own (e.g. once an unbound PVC
+// binds) and waits should observe recovery instead of aborting.
+func IsSandboxDefinitiveStartupFailureReason(reason string) bool {
 	switch reason {
 	case agentsv1alpha1.SandboxReadyReasonStartContainerFailed,
-		agentsv1alpha1.SandboxReadyReasonPodCreateFailed,
-		agentsv1alpha1.SandboxReadyReasonUnschedulable:
+		agentsv1alpha1.SandboxReadyReasonPodCreateFailed:
 		return true
 	default:
 		return false

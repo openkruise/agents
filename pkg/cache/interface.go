@@ -81,8 +81,11 @@ type Provider interface {
 	NewSandboxResumeTask(ctx context.Context, sbx *agentsv1alpha1.Sandbox) (*cacheutils.WaitTask[*agentsv1alpha1.Sandbox], error)
 
 	// NewSandboxWaitReadyTask builds an immutable wait task for post-claim
-	// readiness (Generation observed + Ready condition not StartContainerFailed
-	// + not InplaceUpdating + Running + PodIP set).
+	// readiness (Generation observed + Running + PodIP set, not
+	// InplaceUpdating). It fails fast only on definitive startup failures
+	// (Ready reason StartContainerFailed or PodCreateFailed); an
+	// Unschedulable pod keeps waiting until the timeout because the
+	// scheduler may still place it.
 	NewSandboxWaitReadyTask(ctx context.Context, sbx *agentsv1alpha1.Sandbox) *cacheutils.WaitTask[*agentsv1alpha1.Sandbox]
 
 	// NewCheckpointTask builds an immutable wait task for a Checkpoint that
