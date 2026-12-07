@@ -767,15 +767,15 @@ func TestGetTemplate(t *testing.T) {
 	}
 }
 
-// TestListTemplatesV2Route reproduces #1236: E2B SDK >= 2.64 Template.list()
-// calls GET /v2/templates, which is not registered and returns 404.
+// TestListTemplatesV2Route covers #1236: E2B SDK >= 2.64 Template.list()
+// calls GET /v2/templates, on the native and the customized path.
 func TestListTemplatesV2Route(t *testing.T) {
 	controller, _, teardown := Setup(t)
 	defer teardown()
 	cleanup := CreateSandboxPool(t, controller, "test-pool-v2", 1, CreateSandboxPoolOptions{Namespace: "team-a"})
 	defer cleanup()
 
-	for _, path := range []string{"/templates", "/v2/templates?limit=10"} {
+	for _, path := range []string{"/v2/templates?limit=10", adapters.CustomPrefix + "/api/v2/templates?limit=10"} {
 		t.Run(path, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			req.Header.Set(models.HeaderApiKey, InitKey)
@@ -828,6 +828,46 @@ func TestListTemplatesV2Paging(t *testing.T) {
 			}
 			assert.Equal(t, tt.wantIDs, ids)
 			assert.Equal(t, tt.wantNext, rec.Header().Get("X-Next-Token"))
+		})
+	}
+}
+
+// An admin lists templates from all namespaces, so one templateID can appear
+// more than once. Paging must not drop a duplicate at a page boundary.
+func TestListTemplatesV2PagingDuplicateIDs(t *testing.T) {
+	controller, _, teardown := Setup(t)
+	defer teardown()
+	for _, p := range []struct{ name, ns string }{{"aaa", "team-a"}, {"dup", "team-a"}, {"dup", "team-b"}, {"zzz", "team-a"}} {
+		cleanup := CreateSandboxPool(t, controller, p.name, 1, CreateSandboxPoolOptions{Namespace: p.ns})
+		defer cleanup()
+	}
+
+	// limit 2 ends a page inside the dup run; limit 1 starts a page with it.
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			var all []string
+			token := ""
+			for page := 0; page < 10; page++ {
+				path := fmt.Sprintf("/v2/templates?limit=%d", limit)
+				if token != "" {
+					path += "&nextToken=" + token
+				}
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.Header.Set(models.HeaderApiKey, InitKey)
+				rec := httptest.NewRecorder()
+				controller.mux.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				var got []models.TemplateInfo
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+				require.NotEmpty(t, got)
+				for _, tpl := range got {
+					all = append(all, tpl.TemplateID)
+				}
+				if token = rec.Header().Get("X-Next-Token"); token == "" {
+					break
+				}
+			}
+			assert.Equal(t, []string{"aaa", "dup", "dup", "zzz"}, all)
 		})
 	}
 }

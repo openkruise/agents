@@ -95,8 +95,25 @@ func (sc *Controller) ListTemplatesV2(r *http.Request) (web.ApiResponse[[]*model
 		templates = templates[start:]
 	}
 	if len(templates) > limit {
-		templates = templates[:limit]
-		resp.Headers = map[string]string{"X-Next-Token": templates[limit-1].TemplateID}
+		// An admin lists all namespaces, so one templateID can appear more than
+		// once. The token skips every item with its ID, so a page must not end
+		// inside a run of equal IDs: end it before the run, or, if the run starts
+		// the page, after the run (that page is then longer than limit).
+		end := limit
+		for end > 0 && templates[end-1].TemplateID == templates[end].TemplateID {
+			end--
+		}
+		if end == 0 {
+			end = limit
+			for end < len(templates) && templates[end].TemplateID == templates[0].TemplateID {
+				end++
+			}
+		}
+		more := end < len(templates)
+		templates = templates[:end]
+		if more {
+			resp.Headers = map[string]string{"X-Next-Token": templates[end-1].TemplateID}
+		}
 	}
 	resp.Body = templates
 	return resp, nil
