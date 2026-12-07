@@ -293,6 +293,63 @@ in-use finalizers, and the checkpoints have to be released by hand.
 `.kata-restore`, next to the dump, so it ends up on the shared filesystem. This
 is left to a follow-up Kata change that moves it to node-local storage.
 
+## Opt-in Kata Resource Overrides
+
+Automatic resource overrides are disabled unless the cluster administrator sets
+`agents.kruise.io/kata-vm-sizing: runtime-rs-dragonball` on the selected
+`RuntimeClass`. The handler name is not used to infer the runtime implementation.
+A custom handler can opt in through the same annotation:
+
+```yaml
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: kata-checkpoint
+  annotations:
+    agents.kruise.io/kata-vm-sizing: runtime-rs-dragonball
+handler: kata-dragonball
+```
+
+This is the only supported profile. It declares a runtime-rs Dragonball
+configuration whose operator has enabled and validated the two native Kata
+hypervisor overrides, `io.katacontainers.config.hypervisor.default_memory` and
+`io.katacontainers.config.hypervisor.default_vcpus`. containerd must forward them,
+and Kata's `enable_annotations` must permit them. The profile does not change
+runtime configuration, enable checkpoint support, or verify the node binaries.
+Go-Kata and other runtime/hypervisor combinations must use explicit native
+annotations instead of this profile.
+
+After controller-side sidecar injection, the controller sums regular-container
+memory and CPU limits, falling back to requests per resource when a limit is
+absent. Memory is rounded up to MiB and CPU to whole cores. A non-zero generated
+memory override is at least 64 MiB, the Dragonball annotation minimum in Kata
+source revision `747cfab88db5af62579a23951ed82b23c8e916ec`; zero or absent resources
+do not produce an override. Init containers and sidecars injected later by
+admission webhooks are not counted.
+
+Each explicit native annotation wins, including an empty or below-minimum value;
+the runtime remains responsible for validating user-supplied values. If both keys
+are explicit, the controller bypasses automatic sizing and the RuntimeClass
+lookup entirely. Otherwise, an absent or empty profile disables automatic
+sizing, an unknown non-empty profile fails Pod generation, and RuntimeClass read
+errors other than NotFound are returned for reconciliation to retry. NotFound
+leaves the overrides untouched; the Pod still needs a valid RuntimeClass.
+
+These are configuration overrides, not a guarantee of the final guest size or
+freedom from OOM. In the referenced runtime-rs source, static sandbox resource
+management can replace these defaults with CRI workload sizing plus runtime
+overhead. Validate the deployed runtime's sizing behavior, including cases with
+and without CRI sizing metadata, before opting in. Explicitly size workloads with
+additional guest overhead or resources not covered by the regular-container sum.
+Changing resources while paused and changing the RuntimeClass profile between
+checkpoint and restore are outside the identical-configuration guarantee.
+
+The NAS mounter example must establish the host mount before the checkpoint-agent
+starts. A later rebind also requires checking that the agent sees the same mount;
+its default `None` mount propagation does not follow new host mounts. Neither
+matching device numbers nor a Ready Pod proves NAS I/O health. Pod Ready is also
+distinct from the Sandbox controller's initialization/Ready state.
+
 ## Risks and Mitigations
 
 **The artifacts are tied to one node.** If that node never returns, the

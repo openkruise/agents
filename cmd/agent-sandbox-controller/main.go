@@ -32,6 +32,7 @@ import (
 	"github.com/spf13/pflag"
 	gozap "go.uber.org/zap"
 	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/selection"
@@ -373,6 +374,12 @@ func main() {
 	mgr, err := ctrl.NewManager(config, ctrl.Options{
 		GracefulShutdownTimeout: &shutdownTimeout,
 		Scheme:                  scheme,
+		// Direct Get reads the RuntimeClass sizing profile without a cluster-wide informer or list/watch RBAC.
+		Client: ctrlclient.Options{
+			Cache: &ctrlclient.CacheOptions{
+				DisableFor: []ctrlclient.Object{&nodev1.RuntimeClass{}},
+			},
+		},
 		Metrics:                 metricsServerOptions,
 		WebhookServer:           webhookServer,
 		HealthProbeBindAddress:  probeAddr,
