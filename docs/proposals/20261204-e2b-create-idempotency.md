@@ -11,307 +11,350 @@ status: provisional
 
 ## Summary
 
-OpenKruise Agents lets E2B clients create an isolated Sandbox by claiming one
-from a template or cloning one from a checkpoint. If a client loses the
-response after the server starts creating the Sandbox, the client must retry
-before it knows what happened. Without a deduplication contract, that retry can
-start another creation and consume additional resources.
+OpenKruise Agents runs each sandbox as an isolated Kubernetes workload. Its
+E2B-compatible API lets a team, identified by an API key, create a sandbox by
+claiming one from a template pool or by cloning a checkpoint, a saved snapshot
+of an earlier sandbox. Creation is synchronous. The service checks quota,
+allocates and starts the instance, initializes its runtime, issues credentials,
+performs requested storage mounts, and applies the requested egress policy. The
+caller receives the new sandbox only after those steps finish.
 
-This proposal lets a client use the optional `Idempotency-Key` header to
-identify one logical creation. While the key is retained, at most one request
-can start a synchronous claim or clone. A matching retry can recover the
-delivered Sandbox even when it reaches a different sandbox-manager replica or
-arrives after a manager restart. Requests without a key keep the same creation
-and delivery flow, including the new delivery boundary described below.
+A client can lose that response. The connection may drop, a client-side timeout
+may fire, or the client process may exit. The client then cannot tell whether
+the sandbox exists. The E2B SDKs let the caller attach an optional
+`Idempotency-Key` header so a retry can recover the outcome instead of starting
+a second sandbox. Without server support, every retry starts another sandbox
+and consumes additional resources.
 
-The proposal covers both template claims and checkpoint clones on the native
-E2B create routes and their Kruise aliases. Every successful new delivery
-records that completion on the Sandbox itself, so idempotent retries, List,
-Describe and Connect share one definition of when an instance is delivered.
+This proposal defines idempotent creation for this control plane. While a key is
+retained, by default for 24 hours, one synchronous creation round may start for
+it, even when retries reach different sandbox-manager replicas. A successful
+round records delivery on the sandbox itself. Retries, List, Describe and
+Connect use that record to distinguish an instance that is still being prepared
+from one the caller can use. Requests that omit the key keep the existing
+creation flow, including the new delivery boundary.
 
-## Proposal
+The design spends one additional metadata write on each successful delivery.
+Because this write is the main new cost, a later section explains why the
+guarantees require it and why the alternatives are weaker or more expensive.
 
-### Scope and entry points
+## Background: the roles that participate
 
-`POST /v2/sandboxes` and `POST /sandboxes`, together with their `/kruise/api`
-aliases, share one key space per team. The header must carry exactly one value
-of 1 to 255 lowercase ASCII letters, digits or hyphens. An empty, repeated or
-malformed value returns 400. The feature is available to ordinary teams. The
-API rejects keyed creation for administrators, for legacy credentials treated
-as administrators, and for the anonymous caller used when authentication is
-disabled, with 403. The canonical team name, which is also the namespace
-identity, forms the `group` of the key.
+Three roles matter. The E2B API service authenticates callers, validates
+protocol input, and maps outcomes into E2B responses. The sandbox manager
+performs the creation work: quota checks, picking a pooled instance or creating
+a clone, waiting for readiness, initializing the runtime, issuing credentials,
+and mounting storage. Once the prerequisite described below is in place, it also
+creates the requested network policy. The Sandbox controller reconciles the
+Kubernetes workload and reports its lifecycle state. Several manager replicas
+serve create traffic, so a retry can arrive at a replica that did not handle the
+first request.
 
-The E2B API keeps its existing readiness check and authentication order. It
-parses the header, resolves the caller and the canonical team name, and maps
-the manager's result to the protocol response. Requests that omit the header
-use the same delivery flow without deduplication.
+A team's name is also the namespace that isolates its resources. The creation
+parameters include the source, a template or a checkpoint, along with resource
+overrides, environment, metadata, storage mounts, network rules and other
+extensions. Some response values, such as the sandbox ID, are produced by the
+server and appear only in the response.
 
-### Reserve one round with a Kubernetes Lease
+## Matching a retry to its original request
 
-Managers that serve create traffic share one Kubernetes cluster and a dedicated
-namespace. Each `(group, key)` maps to one built-in `coordination.k8s.io/v1`
-Lease. The name is the full SHA-256 digest of an unambiguous encoding of the
-pair. Annotations hold the group and key text, the original caller's API key
-ID, a digest of the creation parameters, and the retention duration in force
-when the round started. `metadata.uid` identifies the round, and
-`metadata.creationTimestamp` records when the round started. The Lease uses a
-dedicated name prefix and purpose label, and the added delete permission is
-limited to that namespace. Operational reads in that namespace can verify the
-stored text; API responses and API or proxy logs redact idempotency records.
+All create routes share one key space per team. This includes the versioned and
+unversioned E2B create routes and their Kruise-aliased variants. The header is
+optional. When present, it must follow the upstream syntax: one value of 1 to
+255 lowercase letters, digits or hyphens. An empty, repeated or malformed value
+is rejected before any creation work starts.
 
-A manager first reads the informer cache. A matching, valid cached record is
-used for lookup. On a miss, an expired record or a different stored text, the
-manager attempts one same-name Create. Only the request that confirms the
-Create may start a creation. An uncertain write result returns a server error,
-and a Lease that was in fact written keeps its normal retention. This grants
-lookup and reclamation to later requests but never creation rights.
+Ordinary teams may use the header. Administrator identities, legacy credentials
+that are treated as administrators, and the anonymous caller used when
+authentication is disabled receive a 403. Calls without the header continue
+through the ordinary creation flow.
 
-When Create returns `AlreadyExists`, the manager reads the current Lease by
-name through the API reader. A read failure, a reclaimed object or missing
-fields returns a plain 503. A current object that has expired and awaits
-reclamation returns a retryable 503. Only a confirmed current object whose
-stored group or key text differs returns the collision-specific 503 with
-`Should-Retry: false`; that request has not started a creation and may use
-another key, while the original Lease keeps protecting its request. Assuming
-a uniform digest distribution, 10,000 simultaneously retained pairs give any
-two pairs a full SHA-256 name collision probability of about
-4.3 × 10⁻⁷⁰. The external documentation states this estimate and the recovery
-procedure.
+A retry is matched in two steps. The manager first checks that the caller's API
+key identity matches the identity that started the round. A different key in the
+same team receives a 403 and cannot learn the original parameters, the sandbox
+or its tokens. The manager then compares a digest, a fingerprint, of the
+parameters that the create endpoint recognizes and that affect creation,
+including the source and creation extensions.
 
-A matching record is checked first against the original API key ID, then
-against the parameter digest. The digest covers the parameters that the create
-endpoint recognizes and that affect creation, including source and creation
-extensions. Route aliases, field order in equivalent JSON, tracing metadata
-and values generated by the server for this request count as the same request.
-After the check, the manager looks up the result of the current round. A retry
-still works when the template or checkpoint used by the first attempt has been
-removed afterwards.
+Equivalent requests must match. Route aliases, field order in equivalent JSON,
+tracing metadata, and values generated by the server for this request are
+normalized before the comparison, so they do not turn a retry into a different
+request. A genuine parameter change receives 409 with the error code
+`idempotency_request_mismatch` and `Should-Retry: false`. A matching retry can
+still find the round's result when the template or checkpoint used by the first
+attempt has been removed afterwards.
 
-### Complete the delivery before reporting success
+## Reserving exactly one round
 
-When the manager starts a new delivery, it computes a pending-delivery deadline
-for that delivery. The deadline also respects caller cancellation and a shorter
-explicit create timeout. The existing bind or create write marks the instance
-as pending and stores the deadline; a keyed delivery also stores the current
-Lease UID. Every new Claim and Clone uses this boundary, including requests
-without a key. Sandboxes delivered before this change keep the existing
-recognition rules. The Sandbox Controller lifecycle state continues to decide
-whether the instance is currently healthy.
+The manager reserves a key by creating one small coordination record in a
+dedicated Kubernetes namespace. The record is a Kubernetes Lease, a lightweight
+cluster object that supports atomic creation and shared visibility, so no new
+database is needed. Its name is the full SHA-256 digest of an unambiguous
+encoding of the team and key, so independent managers derive the same name
+without coordination, and the stored team and key text verify that the record
+belongs to this request. The record also stores the original caller's key
+identity, the parameter digest, the round's identity, its creation time, and the
+retention that applied when the round started. The added permission to delete
+these records is limited to that namespace. Operational reads can inspect the
+stored text; API responses and API or proxy logs redact key material.
 
-Each round keeps the existing allocation, quota admission, internal retry and
-failure-cleanup behavior. Only a Sandbox that finally delivers writes a
-completion record. After every required step succeeds, `sandboxcr` appends one
-identity-checked write on the same Sandbox that flips pending to delivered and
-preserves the Lease UID. The write must match the same Sandbox UID and the
-pending state of this delivery, and the object must not be under deletion. The
-first request can return 201 only after the completion write is confirmed. A
-failed internal attempt A lacks the completion record even if it became ready
-or was retained for diagnostics; once attempt B delivers, a retry with the same
-key rebuilds the result from B.
+A manager first consults its cache. A matching, valid cached record serves the
+lookup. On a miss, an expired record, or a different stored text, the manager
+attempts one atomic create. Only a request that confirms the create may start a
+creation. An uncertain write result returns a server error, and a record that
+was in fact written keeps its normal retention; it grants lookup and later
+reclamation, never creation rights.
 
-Request-required network policy resources are part of the manager's success
-boundary. The current E2B path creates a `TrafficPolicy` after the manager
-returns and cleans up the Sandbox on failure. Moving that orchestration into
-the manager is a prerequisite delivery that enables the completion marker and
-the visibility rules below. The completion record is written only after the
-policy resource is created; the gateway and network control plane still
-converge traffic through their own mechanisms.
+When the create finds that a record already exists, the manager reads the
+current record directly to decide what happened. A read failure, a record that
+was already reclaimed, or missing fields returns a service error. A record that
+has expired and awaits reclamation returns a retryable service error. Only a
+confirmed current record whose stored team or key text differs returns the
+collision-specific 503 with `Should-Retry: false`. That request has not started a
+creation and may use another key, while the original record keeps protecting its
+round. A matching current record proceeds to the identity and parameter checks
+above. With a uniformly distributed hash, ten thousand simultaneously retained
+pairs give any two pairs a collision probability of about 4.3 × 10⁻⁷⁰. The
+external documentation states this estimate and the recovery procedure.
 
-The completion write also lets other replicas decide which Sandbox was
-delivered after a restart or a lost first response. When traffic
-authentication is enabled, a retry must additionally obtain a Gateway JWT
-under the existing issuance conditions before it can return a complete 201.
-After the marker is committed, the two HTTP responses are sent independently,
-so the client can receive the retry's 201 before the first response. Both
-successful responses follow the completed creation steps and point to the same
-instance.
+The round's identity is distinct from the identities of later rounds, so in
+normal operation a later round for the same key cannot return an earlier
+sandbox, even after the earlier record is gone. The early-deletion cache window
+described under Known limitations is the exception.
 
-E2B uses the completion marker as the delivery gate for List, Describe and
-Connect of new Sandboxes. Pending instances are filtered from List. Describe
-and Connect treat them like other currently invisible instances, and Connect
-does not modify their timeout. Only a delivered instance that is actually
-Running appears as `running` in List. This removes the previous window in
-which a Provisioning instance was presented as `running`, and the window in
-which runtime initialization or mounts were still in progress after the
-instance became visible. Connections are still decided by the instance's
-current lifecycle, route and authentication. Existing Delete and internal
-cleanup paths can match pending resources.
+## When a sandbox counts as delivered
 
-### Retry outcomes
+When the manager starts a round, it computes a pending-delivery deadline for
+that round. The default is 30 minutes. The deadline also respects caller
+cancellation and a shorter explicit create timeout. The existing write that
+binds or creates the sandbox marks the instance as pending and records the
+deadline. A keyed round also records the round's identity. Every new claim and
+clone uses this boundary, including requests without a key. Instances delivered
+before this change keep the existing recognition rules, and the Sandbox
+controller's lifecycle state continues to decide whether an instance is healthy.
 
-| Observed fact | Result for the caller |
-| --- | --- |
-| Another API key ID in the same team matches | 403; the original request parameters, instance and tokens remain protected. |
-| The original caller uses different parameters | 409, `idempotency_request_mismatch`, `Should-Retry: false`. |
-| A delivered Sandbox for this round is returnable | 201, rebuilt from the current information. Read the envd token through the existing path; issue a JWT under the existing rules when traffic authentication is enabled. |
-| Creation is known to be in progress, or readiness is still being confirmed | 409, `idempotency_in_progress`, `Should-Retry: true`. |
-| No deliverable result for this round, including an associated Sandbox that was deleted | Below 75 seconds since the Lease was created, the in-progress 409 above. At or after 75 seconds with an unknown result, 422, `idempotency_outcome_unknown`, `Should-Retry: false`. A later valid delivered result can still return 201. |
-| The query backend is temporarily unavailable | 503; the reservation stays in effect. |
+The round keeps the existing allocation, quota checks, internal retry and
+failure-cleanup behavior. Only an instance that finally delivers carries a
+completion mark. After every required step succeeds, the manager appends one
+conditional metadata write on that sandbox: it flips the pending mark to
+delivered and keeps the round identity. The write must match the same sandbox
+identity and the pending state of this round, and the instance must not be under
+deletion. The first request can return success only after this write is
+confirmed.
 
-The 75-second threshold only explains an unknown result on retry. Whether no
-instance is found or the instance is confirmed deleted, a retry with the same
-key during retention only queries that round's outcome; it does not authorize
-a new creation. The first request still returns its actual business result.
+Request-required network policy resources are part of that success boundary.
+Before this change, the E2B layer created the policy after the manager returned
+and cleaned up the sandbox if creation failed. This proposal moves that
+orchestration into the manager as a prerequisite delivery: the completion mark
+and the visibility rules below are enabled only after that move. The completion
+mark is written only after the policy resource is created. The gateway and the
+network control plane continue to converge traffic through their own
+mechanisms.
+
+The completion mark distinguishes a failed internal attempt from the attempt
+that delivered. A failed attempt A lacks the mark even if it became ready or was
+retained for diagnostics. When attempt B delivers, a retry with the same key
+rebuilds the result from B. The mark also lets any replica, including one that
+started after a restart, decide which instance was delivered when the first
+response was lost.
+
+When traffic authentication is enabled, a retry must additionally obtain a
+signed token for the sandbox gateway under the existing issuance conditions
+before it can return a complete success response. After the completion mark is
+committed, the original response and the retry response are sent independently,
+so the client can receive the retry's success response before the first
+response. Both successful responses follow the completed creation steps and
+refer to the same instance.
+
+E2B uses the completion mark as the delivery gate for new sandboxes. List hides
+pending instances. Describe and Connect treat them like other currently
+invisible instances, and Connect does not modify their timeout. Only a delivered
+instance that is actually running appears as `running` in List. This removes the
+previous window in which a provisioning instance was presented as `running`, and
+the window in which runtime initialization or mounts were still in progress
+after the instance became visible. Connections are still decided by the
+instance's current lifecycle, route and authentication. Existing Delete and
+internal cleanup paths can match pending resources.
+
 When the completion write fails or its commit result is unknown, the first
 request returns a server error and a keyed creation keeps its reservation. If
-the write was in fact committed, another replica that observes it can return
-201.
+the write was in fact committed, another replica that observes it can return a
+success response.
 
-### Expiry and reclamation
+## What a retry receives
+
+| Situation | Result for the caller |
+| --- | --- |
+| Another API key identity in the same team matches | 403; the original parameters, instance and tokens remain protected. |
+| The original caller uses different parameters | 409, `idempotency_request_mismatch`, `Should-Retry: false`. |
+| A delivered sandbox for this round can be returned | Success, rebuilt from the sandbox's current information. The runtime access token is read through the existing path, and a gateway token is issued under the existing rules when traffic authentication is enabled. |
+| Creation is known to be in progress, or readiness is still being confirmed | 409, `idempotency_in_progress`, `Should-Retry: true`. |
+| No deliverable result for this round, including an associated sandbox that was deleted | Below 75 seconds since the round started, the in-progress 409 above. At or after 75 seconds with an unknown result, 422, `idempotency_outcome_unknown`, `Should-Retry: false`. A later valid delivered result can still return success. |
+| The query backend is temporarily unavailable | 503; the reservation stays in effect. |
+
+The 75-second mark only explains an unknown outcome on retry; it is not a new
+request deadline. Whether no instance is found or the instance is confirmed
+deleted, a retry with the same key during retention only queries that round's
+outcome. It does not authorize a new creation. The first request still returns
+its actual business result.
+
+## Expiry and reclamation
 
 The manager reuses the existing primary-replica election to run reclamation
-loops, and stops starting reclamation after it loses primary status. The Config
-Secret hot-reloads the Lease retention and the pending-delivery deadline. Each
-object is judged by the value recorded when it was created; a hot update
-applies to new rounds and new deliveries only. During a configuration change,
-one object always follows its own recorded deadline.
+loops and stops starting reclamation after it loses primary status. Operators
+can change the retention and the pending-delivery deadline through configuration
+without restarting the manager. Each object is judged by the value recorded when
+it was created; a change applies to new rounds and new deliveries only.
 
-- **Lease retention defaults to 24 hours.** A retry uses the original expiry.
-  Every replica decides expiry from the cached creation time and retained
-  duration. After expiry, the primary waits for a buffer that covers normal
-  clock skew between replicas, then deletes the Lease with UID and
-  `resourceVersion` preconditions. Between logical expiry and physical deletion,
-  if the API server confirms that the old Lease still exists, the request
-  returns a retryable 503. After physical deletion, only a request that
-  confirms a new same-name Create may start a new round. Capacity pressure is
-  handled by cluster capacity planning; automatic reclamation follows natural
-  expiry.
-- **The pending-delivery deadline defaults to 30 minutes.** It starts when the
-  manager begins the current creation and is shared by all internal attempts.
-  After the deadline, an unfinished original request is handled as a create
-  timeout. The primary reclaims instances of the same UID that are still
-  pending, deletes them with UID and `resourceVersion` preconditions, and
-  follows the existing Sandbox route and quota cleanup semantics. When the
-  completion marker races with deletion, only an operation valid for the
-  current object takes effect. Paths that retain a failed instance for
-  diagnostics keep their existing convention. The pending deadline also
-  covers instances left behind by a process exit, including requests that
-  specify `neverTimeout`. Delivered instances follow their own lifecycle.
-- **Emergency key deletion.** Operations compute the Lease name from the
-  canonical group and key, verify both stored texts in the annotations, and
-  delete with the UID and `resourceVersion` they read as preconditions. After
-  a manual early deletion, a replica with a lagging cache can still return the
-  previous round's delivered result for a short time. This path grants lookup
-  permission only. The natural-expiry defense relies on the deployment's clock
-  skew staying within the deletion buffer. The actual occurrence rate has not
-  been measured. Reclaiming the Lease ends that round's protection; the
-  Sandbox's delivery and deletion are decided by its own lifecycle.
+The reservation record is retained for 24 hours by default. A retry uses the
+original expiry, and retries do not extend it. Every replica decides expiry from
+the cached creation time and the recorded retention. After expiry, the primary
+waits for a buffer that covers normal clock skew between replicas, then deletes
+the record using the identity and version it observed. Between logical expiry
+and physical deletion, if the API server confirms that the old record still
+exists, the request returns a retryable service error. After physical deletion,
+only a request that confirms a new record creation may start a new round.
+Capacity pressure is handled by cluster capacity planning; automatic reclamation
+follows natural expiry.
 
-### The cost and benefit of the delivery-completion write
+The pending-delivery deadline is 30 minutes by default. It starts when the
+manager begins the current creation and is shared by all internal attempts.
+After the deadline, an unfinished original request is handled as a create
+timeout. The primary reclaims instances of the same round that are still
+pending, deletes them using the identity and version they were observed with,
+and follows the existing sandbox route and quota cleanup semantics. When the
+completion mark races with deletion, only an operation that is valid for the
+current object takes effect. Paths that retain a failed instance for diagnostics
+keep their existing convention. The pending deadline also covers instances left
+behind by a process exit, including requests that specify `neverTimeout`.
+Delivered instances follow their own lifecycle.
 
-A successful new delivery now performs one extra PATCH on the Sandbox it just
-created. The write flips an internal annotation from pending to delivered and
-stores the round identity. It does not add an API field, a new object type or a
-new user-visible contract. It happens once per successful delivery, before the
-first 201, and never on a retry.
+## The cost and benefit of the delivery-completion write
 
-#### Why an existing signal cannot replace it
+Under this proposal, a successful new delivery performs one extra metadata write
+on the sandbox it just created. The write flips an internal mark from pending to
+delivered and keeps the round identity. The mark adds no API field, no new
+object type, and no new user-visible contract. It happens once per successful
+delivery, before the first success response, and never on a retry.
 
-- **The Ready condition is not a delivery signal.** The claim and clone flows
-  wait for the Sandbox readiness gate, then still run runtime initialization,
-  security-token propagation, envd access-token issuance and CSI mounts; the
-  request's TrafficPolicy is created afterwards today and moves into the
-  manager as part of this proposal. Treating Ready as delivery would let a
-  retry return, and List or Connect expose, an instance that cannot yet serve
-  the caller. An earlier revision of this design exposed that window; review
-  rejected it as unsafe.
-- **Annotations written at bind or create time record intent, not completion.**
-  A failed attempt A also carries those annotations and may even be Ready. The
-  pending-to-delivered flip is the only durable, instance-scoped fact that
-  separates A from the attempt B that actually delivered. Without it, a retry
-  cannot decide whether it sees the delivered instance or a failed attempt, and
-  may send the caller into a duplicate creation while B is still finishing.
-- **The Lease cannot carry the delivery result.** A Lease is keyed by
-  `(group, key)`, not by Sandbox, and keyless requests have no Lease at all.
-  Serving List, Describe and Connect from Leases would require a per-instance
-  join, and Lease retention (24 hours by default) is unrelated to the
-  Sandbox's lifetime, which can be longer. Moving the completion write to the
-  Lease would not remove a write; it would replace one Sandbox PATCH with one
-  Lease update while losing the per-instance and keyless coverage.
-- **A dedicated record resource costs more.** An earlier draft used one record
-  object per reservation. It needs at least a create and a delete per round,
-  plus a new lifecycle and garbage collection, and still needs the instance
-  association. The on-Sandbox annotation reuses the object that already
-  receives controller hash and status writes and adds no object type.
+### Why an existing signal cannot replace it
 
-#### Cost
+The Ready condition is not a delivery signal. The claim and clone flows wait for
+the sandbox readiness gate, then still initialize the runtime, propagate the
+security token, issue the runtime access token, perform storage mounts, and,
+once the prerequisite move is in place, create the requested network policy.
+Treating readiness as delivery would let a retry return, and List or Connect
+expose, an instance that cannot yet serve the caller. The pending-to-delivered
+flip closes that window.
 
-- One Sandbox PATCH, that is one API-server round trip, per successful new
-  delivery. Failed attempts write no completion record. Retries perform cache
-  reads only.
-- Using the source-scenario write estimate in the design: a keyed cold start or
-  clone goes from 9 to 10 writes per delivery (11.1% more), and a keyed warm
-  claim from 11 to 12 (9.1% more). A keyless delivery adds the same one write,
-  with two fewer Lease writes in its denominator. The counts include the
-  Sandbox Controller, Pod reclamation and Lease lifecycle writes.
-- The added write volume scales with successful creations, not with retry or
-  request volume. It is the same order as the Pod creation and the existing
-  Sandbox hash and status writes that already accompany a delivery. The
-  percentages are estimates from the source scenario, not benchmarks.
-- The added latency is one conditional API-server write before the first
-  success response. It is bounded by the existing create timeout and pending
-  deadline, and it is small relative to wait-ready, runtime initialization and
-  mounts.
+Annotations written when the sandbox is bound or created record intent, not
+completion. A failed attempt A also carries them and may even be ready. The
+pending-to-delivered flip is the only durable, instance-scoped fact that
+separates A from the attempt B that actually delivered. Without it, a retry
+cannot decide whether it sees the delivered instance or a failed attempt, and
+may return an instance that never completed delivery.
 
-#### Benefit
+The reservation record cannot carry the result either. It is keyed by team and
+key, not by sandbox, and requests without a key have no such record. Serving
+List, Describe and Connect from reservation records would require a per-instance
+join, and the record's 24-hour retention is unrelated to a sandbox's lifetime,
+which can be longer. Moving the completion write to the reservation record would
+not remove a write; it would replace one sandbox metadata write with one record
+update while losing the per-instance and keyless coverage.
 
-1. **Correct idempotent retry.** The marker distinguishes failed attempt A
-   from delivered attempt B, so a retry returns B and never starts a second
-   creation while B is delivering.
+A dedicated completion object needs at least a create and a delete per round,
+plus a new lifecycle and garbage collection, and still needs the instance
+association. The mark on the sandbox reuses the object that already receives
+controller hash and status writes and adds no object type.
+
+### Cost
+
+One sandbox metadata write, that is one API-server round trip, per successful
+new delivery. Failed attempts write no completion mark. A retry performs no
+completion write; it reads the reservation and the delivered sandbox's current
+state.
+
+Using the source-scenario write estimate in the design: a keyed cold start or
+clone goes from 9 to 10 writes per delivery, 11.1% more, and a keyed warm claim
+from 11 to 12, 9.1% more. A keyless delivery adds the same one write; because it
+has no reservation record, its denominator excludes the record's create and
+delete. The counts include the Sandbox controller, Pod reclamation and the
+reservation record's lifecycle writes. The percentages are estimates from that
+scenario, not benchmarks.
+
+The added write volume scales with successful creations, not with retry or
+request volume. It is the same order as the Pod creation and the existing
+sandbox hash and status writes that already accompany a delivery. The added
+latency is one conditional write before the first success response. It is
+bounded by the existing create timeout and pending deadline. Its contribution
+relative to readiness, runtime initialization and mounts has not been measured.
+
+### Benefit
+
+1. **Correct idempotent retry.** The reservation keeps one round at a time while
+   the key is retained. The mark lets a retry of that round identify the
+   delivered instance B instead of a failed attempt A, so the caller recovers B
+   rather than an instance that never completed delivery.
 2. **Truthful management plane.** List hides pending instances, Describe and
    Connect follow the existing invisible-instance rules, and only a delivered,
-   Running instance appears as `running`. Initializing or mounting instances
-   are no longer presented as usable.
+   running instance appears as `running`. Instances that are initializing or
+   mounting are no longer presented as usable.
 3. **Recovery across replicas and restarts.** Any replica can decide from the
-   instance itself which Sandbox was delivered, even when the first response
-   was lost or the manager restarted.
+   instance itself which sandbox was delivered, even when the first response was
+   lost or the manager restarted.
 4. **One boundary for every create path.** Claims, clones, keyed and keyless
    requests share the same delivery definition, including request-required
-   network policy resources once their orchestration moves into the manager.
-5. **Failure containment.** The completion write is conditional on the same
-   UID, the pending state and an object not under deletion. A failed or
+   network policy resources.
+5. **Failure containment.** The write is conditional on the same instance
+   identity, the pending state and an object not under deletion. A failed or
    unknown write returns a server error to the first request and keeps the
    reservation; no instance is advertised as delivered early.
 
-#### Considered alternatives
+### Alternatives considered
 
-- **Return on Ready without a marker.** Cheapest in writes, but returns and
-  lists instances that cannot serve the caller, and cannot separate A from B.
-- **Keep a bind-time marker only.** No new write, but the marker is also
-  present on failed attempts, so retry correctness and truthful visibility
-  remain unsolved.
-- **Store completion on the Lease.** Same write count, but no keyless coverage
-  and a per-instance join for List, Describe and Connect.
-- **Dedicated record object.** More writes (create and delete) and a new
-  lifecycle for the same guarantee.
+- **Return on readiness without a mark.** Cheapest in writes, but returns and
+  lists instances that cannot serve the caller, and cannot separate a failed
+  attempt from a delivered one.
+- **Keep a bind-time mark only.** No new write, but the mark is also present on
+  failed attempts, so retry correctness and truthful visibility remain unsolved.
+- **Store completion on the reservation record.** The same write count, but no
+  keyless coverage and a per-instance join for List, Describe and Connect.
 
-One bounded PATCH per successful creation buys a single, durable,
+One bounded metadata write per successful creation buys a single, durable,
 instance-scoped delivery boundary shared by retry, List, Describe and Connect.
 The alternatives either keep weaker guarantees or cost more writes or objects.
 
-### Compatibility with the E2B contract
+## Compatibility with the E2B contract
 
 The upstream E2B contract asks for replay of the original response status and
 body, including errors, and for a retry to re-execute the request after a
 failure explicitly classified as safe to retry. This proposal derives the retry
-response from the delivered Sandbox's current state and does not replay the
+response from the delivered sandbox's current state and does not replay the
 original response; a retry can return a successful response after the original
-caller received an error. The three error codes
-`idempotency_request_mismatch`, `idempotency_in_progress` and
-`idempotency_outcome_unknown`, and the `Should-Retry` semantics, follow the
-upstream contract. Issue #1129 permits staged support for the remaining
-differences.
+caller received an error.
+
+The three error codes `idempotency_request_mismatch`,
+`idempotency_in_progress` and `idempotency_outcome_unknown`, together with the
+`Should-Retry` semantics, follow the upstream contract. The replay behavior and
+the safe-retry re-execution are the remaining differences from that contract.
 
 ## Upgrade considerations
 
 The protection applies across replicas once every sandbox manager that serves
-create traffic recognizes the header and writes the completion marker. During a
-rolling upgrade, instances created before the change follow the existing
-recognition rules; every new delivery starts pending, so an instance without a
-marker is a legacy instance, not a new delivery whose completion was lost.
-Clients that omit the header continue to use the existing creation flow. Lease
-retention and the pending-delivery deadline are hot-reloadable configuration.
+create traffic recognizes the header and writes the completion mark. During a
+rolling upgrade, instances delivered before the change keep the existing
+recognition rules, and clients that omit the header continue to use the existing
+creation flow. The retention and pending-delivery settings are reloadable
+without restarting the manager.
+
+## Known limitations
+
+An operator can end a key's protection early by deleting its reservation record
+after verifying the stored team and key text and using the identity and version
+they observed as preconditions. A replica whose cache lags behind that deletion
+can briefly return the previous round's delivered result. The natural-expiry
+defense also depends on the deployment's clock skew staying within the deletion
+buffer. The actual occurrence rate of the mismatch window has not been measured.
 
 ## References
 
