@@ -1,0 +1,97 @@
+# Example: mount a shared NAS filesystem at the checkpoint root on every
+# checkpoint node, fulfilling the shared-storage mounting contract described in
+# docs/proposals/20261028-node-local-pod-checkpoint-restore.md ("Mounting the
+# filesystem is a node provisioning step and is not done by the agent").
+#
+# The checkpoint-agent DaemonSet mounts the host path /var/lib/kruise-agents/checkpoints
+# (its --checkpoint-root). This mounter bind-mounts a NAS PVC onto that host path so
+# containerd (a host process) sees the shared filesystem, which is what lets a dump
+# written on one node be restored on another.
+#
+# Ordering contract: the bind mount must exist BEFORE the checkpoint-agent starts.
+# The agent's checkpoint-root volumeMount uses the default propagation (None), so a
+# mount created after the agent started is not visible inside the agent container.
+# Apply this example first, then deploy the agent; if the agent is already running,
+# restart it after the mount is in place (or set mountPropagation: HostToContainer
+# on its checkpoint-root volumeMount).
+#
+# Prerequisites:
+#   - A NAS (RWX) PVC named "checkpoint-nas" in this namespace, provisioned by the
+#     NAS CSI driver. Create it before applying this DaemonSet.
+#   - Nodes labelled agents.kruise.io/checkpoint=true (the same label the restored
+#     pod is constrained to).
+#   - The checkpoint-agent started with --shared-storage=<id>, identical on every node.
+#   - In shared-storage mode the agent's checkpoint-root hostPath type is Directory
+#     (see the proposal), so the directory must already be mounted when it starts.
+#
+# Any privileged image providing mount/umount/stat/mountpoint (busybox or util-linux)
+# works; alpine is used here for size. privileged + Bidirectional mount propagation
+# are what let the bind mount land in the host's mount namespace.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: checkpoint-nas-mounter
+  namespace: default
+  labels:
+    app: checkpoint-nas-mounter
+spec:
+  selector:
+    matchLabels:
+      app: checkpoint-nas-mounter
+  template:
+    metadata:
+      labels:
+        app: checkpoint-nas-mounter
+    spec:
+      nodeSelector:
+        agents.kruise.io/checkpoint: "true"
+      tolerations:
+      - operator: Exists
+      hostPID: true
+      terminationGracePeriodSeconds: 5
+      containers:
+      - name: mounter
+        image: alpine:3.20
+        imagePullPolicy: IfNotPresent
+        command:
+        - sh
+        - -c
+        - |
+          set -e
+          mkdir -p /host/var/lib/kruise-agents/checkpoints
+          # Self-heal by device number, not just mountpoint: a stale NAS mount can
+          # leave the path a mountpoint yet bound to the wrong filesystem. Rebind
+          # whenever the checkpoint root and the NAS PVC differ. Re-read the NAS
+          # device each cycle so a remounted PVC is picked up.
+          while true; do
+            NAS_DEV=$(stat -c %d /mnt/nas)
+            CP_DEV=$(stat -c %d /host/var/lib/kruise-agents/checkpoints 2>/dev/null || echo none)
+            if [ "$CP_DEV" != "$NAS_DEV" ]; then
+              umount /host/var/lib/kruise-agents/checkpoints 2>/dev/null || true
+              # Only bind when the path is no longer a mountpoint, so a failed
+              # umount cannot stack another mount on top.
+              if ! mountpoint -q /host/var/lib/kruise-agents/checkpoints; then
+                if mount --bind /mnt/nas /host/var/lib/kruise-agents/checkpoints; then
+                  echo "bound NAS dev=$NAS_DEV at $(date -u +%H:%M:%S)"
+                fi
+              fi
+            fi
+            sleep 15
+          done
+        securityContext:
+          privileged: true
+        volumeMounts:
+        - name: nas
+          mountPath: /mnt/nas
+          mountPropagation: Bidirectional
+        - name: host-root
+          mountPath: /host
+          mountPropagation: Bidirectional
+      volumes:
+      - name: nas
+        persistentVolumeClaim:
+          claimName: checkpoint-nas
+      - name: host-root
+        hostPath:
+          path: /
+          type: Directory
