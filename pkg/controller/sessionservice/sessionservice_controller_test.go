@@ -714,7 +714,7 @@ func TestDeleteExpectationTimeoutRejudgesCachedSnapshot(t *testing.T) {
 }
 
 func TestExpectationBookkeepingCleanup(t *testing.T) {
-	for _, operation := range []string{"deleted", "delete-event", "recreated"} {
+	for _, operation := range []string{"deleted", "deleting", "delete-event", "recreated"} {
 		t.Run(operation, func(t *testing.T) {
 			parent := serving(0)
 			sbx := member(parent, "old")
@@ -724,6 +724,7 @@ func TestExpectationBookkeepingCleanup(t *testing.T) {
 			reconcile(t, r, parent)
 			oldKey := expectationKey(parent)
 			r.Expectations.ExpectScale(oldKey, expectations.Create, "unobserved")
+			r.Expectations.ExpectScale(oldKey, drainAction, "unobserved-member-uid")
 			if operation == "recreated" {
 				if err := c.Get(context.Background(), client.ObjectKeyFromObject(parent), parent); err != nil {
 					t.Fatal(err)
@@ -739,6 +740,9 @@ func TestExpectationBookkeepingCleanup(t *testing.T) {
 					t.Fatal(err)
 				}
 				parent.Finalizers = nil
+				if operation == "deleting" {
+					parent.Finalizers = []string{"test/hold"}
+				}
 				if err := c.Update(context.Background(), parent); err != nil {
 					t.Fatal(err)
 				}
@@ -1373,7 +1377,11 @@ func TestDuplicateRepairDoesNotBlockEmptyDrainDeletion(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).
 		WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
 		WithStatusSubresource(parent).WithObjects(parent, empty, winner, duplicate).Build()
-	require.Equal(t, fastObservationDelay, reconcile(t, NewReconciler(c), parent).RequeueAfter)
+	r := NewReconciler(c)
+	// An unrelated drain is not yet visible, so replica decisions must wait.
+	r.Expectations.ExpectScale(expectationKey(parent), drainAction, string(winner.UID))
+	require.Equal(t, fastObservationDelay, reconcile(t, r, parent).RequeueAfter)
+	require.True(t, r.Expectations.GetExpectations(expectationKey(parent))[drainAction].Has(string(winner.UID)), "pending drain observation must not block the Session stage")
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(empty), empty))
 	require.False(t, empty.DeletionTimestamp.IsZero(), "pending duplicate observation must not block an independent empty drain")
 	for _, box := range []*agents.Sandbox{winner, duplicate} {

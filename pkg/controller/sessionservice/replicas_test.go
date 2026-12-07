@@ -573,8 +573,138 @@ func TestScaleDownDoesNotReuseDrainingReadyBudget(t *testing.T) {
 				return nil
 			},
 		}).Build()
-	_, err := NewReconciler(c).scaleDown(t.Context(), "new-revision", members, 2, 0)
+	_, err := NewReconciler(c).scaleDown(t.Context(), parent, "new-revision", members, 2, 0)
 	require.NoError(t, err)
+}
+
+func TestRollingDrainWaitsForInformerObservation(t *testing.T) {
+	for _, reordered := range []bool{false, true} {
+		for _, observed := range []string{"draining", "deleting", "absent", "recreated", "transferred"} {
+			t.Run(fmt.Sprintf("reordered=%t/%s", reordered, observed), func(t *testing.T) {
+				parent := serving(2)
+				a, b, replacement := member(parent, "a-old"), member(parent, "b-old"), member(parent, "replacement")
+				for _, box := range []*agents.Sandbox{a, b, replacement} {
+					readyRetentionMember(box)
+				}
+				a.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
+				b.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
+				var patches []string
+				c := fake.NewClientBuilder().WithScheme(testScheme(t)).
+					WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+					WithObjects(parent, a, b, replacement).
+					WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						patches = append(patches, obj.GetName())
+						return c.Patch(ctx, obj, patch, opts...)
+					}}).Build()
+				r := NewReconciler(c)
+				var cached agents.SandboxList
+				require.NoError(t, c.List(t.Context(), &cached))
+				first := cached.DeepCopy()
+				_, err := r.reconcileReplicas(t.Context(), parent, first.Items, calculateStatus(parent, first.Items))
+				require.NoError(t, err)
+				require.Equal(t, []string{a.Name}, patches)
+				require.Empty(t, cached.Items[0].Annotations[sessionbinding.StateAnnotation], "successful writes advance only the private view")
+
+				stale := cached.DeepCopy()
+				if reordered {
+					// A stale binding change puts B ahead of A in the empty-binding preference.
+					stale.Items[0].Annotations = map[string]string{sessionbinding.BindingsAnnotation: `{"000000000000000000000s":{"createdAt":"2026-11-18T10:00:00Z"}}`}
+				}
+				for _, expired := range []bool{false, true} {
+					if expired {
+						immediateExpectationTimeout(t)
+					}
+					next := stale.DeepCopy()
+					after, err := r.reconcileReplicas(t.Context(), parent, next.Items, calculateStatus(parent, next.Items))
+					require.NoError(t, err)
+					require.Equal(t, fastObservationDelay, after)
+					require.Equal(t, []string{a.Name}, patches, "an unobserved drain must not reuse its Ready budget, even after timeout")
+				}
+				require.True(t, r.Expectations.GetExpectations(expectationKey(parent))[drainAction].Has(string(a.UID)))
+
+				fresh := cached.DeepCopy()
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(a), &fresh.Items[0]))
+				switch observed {
+				case "deleting":
+					now := metav1.Now()
+					fresh.Items[0].DeletionTimestamp = &now
+					delete(fresh.Items[0].Annotations, sessionbinding.StateAnnotation)
+				case "absent":
+					fresh.Items = fresh.Items[1:]
+				case "recreated":
+					fresh.Items[0].UID = "replacement-uid"
+					delete(fresh.Items[0].Annotations, sessionbinding.StateAnnotation)
+				case "transferred":
+					fresh.Items[0].OwnerReferences[0].UID = "another-parent"
+					delete(fresh.Items[0].Annotations, sessionbinding.StateAnnotation)
+				}
+				r.observeExpectations(t.Context(), parent, fresh.Items)
+				require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[drainAction], "only a matching informer observation releases retirement intent")
+				members := observeMemberRevisions(parent, replacement.Labels[sessionbinding.SessionServiceRevisionLabel], fresh.Items)
+				wantOccupied := int32(2)
+				if observed == "draining" || observed == "recreated" {
+					wantOccupied = 3
+				}
+				require.Equal(t, wantOccupied, members.occupied, "observing draining alone must not release update capacity")
+				if observed == "draining" {
+					_, err := r.reconcileReplicas(t.Context(), parent, fresh.Items, calculateStatus(parent, fresh.Items))
+					require.NoError(t, err)
+					require.Equal(t, []string{a.Name}, patches, "an observed draining source still occupies its update slot")
+				}
+			})
+		}
+	}
+}
+
+func TestDrainExpectationsProtectOtherObservationWaits(t *testing.T) {
+	for _, action := range []expectations.ScaleAction{expectations.Create, expectations.Delete} {
+		t.Run(string(action), func(t *testing.T) {
+			immediateExpectationTimeout(t)
+			parent := serving(0)
+			box := member(parent, "awaiting-drain")
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(parent, box).Build()
+			r := NewReconciler(c)
+			key := expectationKey(parent)
+			name := box.Name
+			if action == expectations.Create {
+				name = "unobserved-create"
+			}
+			r.Expectations.ExpectScale(key, drainAction, string(box.UID))
+			r.Expectations.ExpectScale(key, action, name)
+			_, err := r.reconcileReplicas(t.Context(), parent, nil, parent.Status.DeepCopy())
+			require.NoError(t, err)
+			require.True(t, r.Expectations.GetExpectations(key)[drainAction].Has(string(box.UID)))
+			require.True(t, r.Expectations.GetExpectations(key)[action].Has(name), "an unobserved drain must protect coexisting observation waits from timeout cleanup")
+			box.Annotations = map[string]string{sessionbinding.StateAnnotation: stateDraining}
+			r.observeExpectations(t.Context(), parent, []agents.Sandbox{*box})
+			require.Empty(t, r.Expectations.GetExpectations(key)[drainAction])
+			require.True(t, r.Expectations.GetExpectations(key)[action].Has(name))
+			_, err = r.reconcileReplicas(t.Context(), parent, nil, parent.Status.DeepCopy())
+			require.NoError(t, err)
+			satisfied, _, _ := r.Expectations.SatisfiedExpectations(key)
+			require.True(t, satisfied, "normal create/delete timeout cleanup resumes after drain observation")
+		})
+	}
+}
+
+func TestScaleDownConflictStopsRetiringOtherCandidates(t *testing.T) {
+	parent := serving(1)
+	a, b := member(parent, "a"), member(parent, "b")
+	readyRetentionMember(a)
+	readyRetentionMember(b)
+	var patched []string
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(a, b).
+		WithInterceptorFuncs(interceptor.Funcs{Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+			patched = append(patched, obj.GetName())
+			return apierrors.NewConflict(agents.Resource("sandboxes"), obj.GetName(), fmt.Errorf("stale Ready budget"))
+		}}).Build()
+	r := NewReconciler(c)
+	members := memberRevisions{old: []*agents.Sandbox{a, b}, ready: 2, occupied: 2}
+	changed, err := r.scaleDown(t.Context(), parent, "new-revision", members, 1, 0)
+	require.True(t, apierrors.IsConflict(err))
+	require.False(t, changed)
+	require.Equal(t, []string{a.Name}, patched, "a conflict invalidates this round's Ready budget")
+	require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[drainAction], "failed writes must not leave drain expectations")
 }
 
 func TestRollingRejectsInvalidSurge(t *testing.T) {
@@ -1178,7 +1308,7 @@ func TestDeletionPrefersEmptyBindingsWithinBudgets(t *testing.T) {
 				members.updated = []*agents.Sandbox{empty}
 				members.updatedReady = 1
 			}
-			pending, err := r.scaleDown(t.Context(), "new-revision", members, 1, 0)
+			pending, err := r.scaleDown(t.Context(), parent, "new-revision", members, 1, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

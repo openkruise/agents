@@ -51,6 +51,8 @@ const (
 	bestEffortAffinity   = "BestEffort"
 )
 
+const drainAction expectations.ScaleAction = "drain"
+
 const revisionUIDIndex = "sessionServiceUID"
 
 // Add registers the SessionService controller when its API is available.
@@ -184,9 +186,19 @@ func expectationKey(parent *agents.SessionService) string {
 func (r *Reconciler) observeExpectations(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox) {
 	key := expectationKey(parent)
 	seen := map[string]*agents.Sandbox{}
+	unseenDrains := r.Expectations.GetExpectations(key)[drainAction]
 	for i := range snapshot {
-		seen[snapshot[i].Name] = &snapshot[i]
-		r.Expectations.ObserveScale(key, expectations.Create, snapshot[i].Name)
+		box := &snapshot[i]
+		seen[box.Name] = box
+		r.Expectations.ObserveScale(key, expectations.Create, box.Name)
+		uid := string(box.UID)
+		if isRetiring(box) || !owned(parent, box) {
+			r.Expectations.ObserveScale(key, drainAction, uid)
+		}
+		unseenDrains.Delete(uid)
+	}
+	for uid := range unseenDrains {
+		r.Expectations.ObserveScale(key, drainAction, uid)
 	}
 	for name := range r.Expectations.GetExpectations(key)[expectations.Delete] {
 		if sbx := seen[name]; sbx == nil || !sbx.DeletionTimestamp.IsZero() || !owned(parent, sbx) {

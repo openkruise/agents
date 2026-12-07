@@ -48,7 +48,9 @@ import (
 // migrates bindings or deletes a member; the Session stage completes retirement.
 func (r *Reconciler) reconcileReplicas(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox, status *agents.SessionServiceStatus) (time.Duration, error) {
 	if satisfied, elapsed, _ := r.Expectations.SatisfiedExpectations(expectationKey(parent)); !satisfied {
-		if elapsed >= expectations.ExpectationTimeout {
+		// A successful drain consumes its budget until the cache observes it;
+		// a timeout must not allow the same Ready replacement to retire twice.
+		if elapsed >= expectations.ExpectationTimeout && r.Expectations.GetExpectations(expectationKey(parent))[drainAction].Len() == 0 {
 			// Rejudge from a fresh observation instead of replaying old writes.
 			r.Expectations.DeleteExpectations(expectationKey(parent))
 		}
@@ -82,7 +84,7 @@ func (r *Reconciler) reconcileReplicas(ctx context.Context, parent *agents.Sessi
 		return 0, r.scaleUp(ctx, parent, revision, min(int64(desired)-updated, space, 16))
 	}
 
-	changed, err := r.scaleDown(ctx, revision, members, desired, space)
+	changed, err := r.scaleDown(ctx, parent, revision, members, desired, space)
 	if changed {
 		return fastObservationDelay, err
 	}
@@ -319,7 +321,7 @@ func memberPrefix(parent *agents.SessionService) string {
 // scaleDown marks excess members draining within replica and Ready budgets.
 // Rollouts and ordinary scale-down use the same intent-only protocol.
 // Reconcile reaches this function only when it cannot first create target members.
-func (r *Reconciler) scaleDown(ctx context.Context, updateRevision string, members memberRevisions, desired int32, availableSlots int64) (changed bool, err error) {
+func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionService, updateRevision string, members memberRevisions, desired int32, availableSlots int64) (changed bool, err error) {
 	// Calculate this reconcile's removal limit and availability budgets.
 	scaleDownCount := int64(len(members.old)+len(members.updated)) - int64(desired)
 	if scaleDownCount <= 0 {
@@ -373,13 +375,12 @@ func (r *Reconciler) scaleDown(ctx context.Context, updateRevision string, membe
 		memberErr := r.startDrain(ctx, sbx)
 		if memberErr != nil {
 			err = errors.Join(err, memberErr)
-			if apierrors.IsConflict(memberErr) {
-				// This member needs a fresh observation; independent candidates do not.
-				continue
-			}
+			// A conflict invalidates the shared snapshot and retirement budget.
 			if !apierrors.IsNotFound(memberErr) {
 				return changed, err
 			}
+		} else {
+			r.Expectations.ExpectScale(expectationKey(parent), drainAction, string(sbx.UID))
 		}
 		changed = true
 		scaleDownCount--
