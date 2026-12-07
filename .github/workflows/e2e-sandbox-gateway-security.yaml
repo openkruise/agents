@@ -2,13 +2,30 @@ name: E2E for sandbox-gateway security
 
 on:
   push:
+    # Release branches keep post-merge coverage; schedules fire only from master.
     branches:
-      - master
       - release-*
-  pull_request: { }
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'examples/**'
+  schedule:
+    # Nightly at 04:30 UTC, staggered after the E2B-latest suite (02:00).
+    - cron: '30 4 * * *'
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'examples/**'
   workflow_dispatch: { }
 
 permissions: read-all
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  # Cancel superseded PR runs; non-PR runs get a per-commit group so they always run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   GO_VERSION: '1.26'
@@ -26,7 +43,11 @@ env:
 
 jobs:
   sandbox-gateway-security:
+    # Per-PR runs are opt-in via the test/e2e-full label, which also overrides
+    # draft status; nightly and manual runs always execute.
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'test/e2e-full')
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -62,7 +83,7 @@ jobs:
           submodules: true
       - name: Setup Go
         # zizmor: ignore[cache-poisoning] -- E2E validation only; no release artifacts are published.
-        uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
       - name: Setup Kind Cluster

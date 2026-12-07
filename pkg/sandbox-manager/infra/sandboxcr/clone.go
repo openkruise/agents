@@ -96,7 +96,7 @@ func ValidateAndInitCheckpointOptions(opts infra.CreateCheckpointOptions) infra.
 	return opts
 }
 
-func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider) (cloned infra.Sandbox, metrics infra.CloneMetrics, err error) {
+func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider) (cloned infra.Sandbox, metrics CloneAttemptMetrics, err error) {
 	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanInfraCloneSandbox,
 		attribute.String(tracing.AttrCloneCheckpointID, opts.CheckPointID),
 	)
@@ -187,6 +187,7 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	created := sbx
 	defer func() {
 		clearFailedSandbox(ctx, created, err, opts.ReserveFailedSandboxFor, opts.Admission, opts.LockString)
+		err = cloneErrorAfterCreate(err, opts.Name, created)
 	}()
 
 	// Step 4: wait for sandbox ready
@@ -228,13 +229,13 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	// as the re-init handshake.
 	if identity.IsIDTokenRequested(sbx.Sandbox) {
 		metrics.SecurityToken, err = identity.ProcessSandboxToken(ctx, cache.GetClient(), sbx.Sandbox, rtOpts...)
+		metrics.Total += metrics.SecurityToken
 		if err != nil {
 			if !wait.Interrupted(err) {
 				err = claim.RetriableError{Message: fmt.Sprintf("security token processing failed: %s", err)}
 			}
 			return
 		}
-		metrics.Total += metrics.SecurityToken
 	}
 
 	// Step 7: issue traffic access token
@@ -276,8 +277,19 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	return
 }
 
+func cloneErrorAfterCreate(err error, name string, created *Sandbox) error {
+	// Retrying an exact name after creation can collide with the retained
+	// instance or reuse its legacy ID for a new instance. Keep the failure
+	// message and remove the retry marker so the outer loop stops.
+	var retriable claim.RetriableError
+	if name != "" && created.GetLabels()[sandboxid.LabelKey] == "" && errors.As(err, &retriable) {
+		return errors.New(err.Error())
+	}
+	return err
+}
+
 // findCheckpointAndTemplateById gets checkpoint and template from cache, fallback to API server if not found
-func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider, metrics infra.CloneMetrics) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, infra.CloneMetrics, error) {
+func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider, metrics CloneAttemptMetrics) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, CloneAttemptMetrics, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "1.findCheckpointAndTemplate")
 	start := time.Now()
 
@@ -353,7 +365,7 @@ func findCheckpointForDelete(ctx context.Context, cache infracache.Provider, nam
 // newSandboxFromSandboxSet, so claim and clone share one rate-limit choke
 // point; the gating style differs (blocking Wait here vs non-blocking Allow
 // there) and callers should not assume identical back-pressure semantics.
-func waitCloneCreateLimiter(ctx context.Context, opts infra.CloneSandboxOptions, metrics infra.CloneMetrics) (infra.CloneMetrics, error) {
+func waitCloneCreateLimiter(ctx context.Context, opts infra.CloneSandboxOptions, metrics CloneAttemptMetrics) (CloneAttemptMetrics, error) {
 	if opts.CreateLimiter == nil {
 		return metrics, nil
 	}
@@ -431,7 +443,7 @@ func prepareSandboxFromCheckpoint(ctx context.Context, opts infra.CloneSandboxOp
 	return sbx, initRuntimeOpts, nil
 }
 
-func createPreparedSandbox(ctx context.Context, opts infra.CloneSandboxOptions, sbx *Sandbox, cache infracache.Provider, metrics infra.CloneMetrics) (*Sandbox, infra.CloneMetrics, error) {
+func createPreparedSandbox(ctx context.Context, opts infra.CloneSandboxOptions, sbx *Sandbox, cache infracache.Provider, metrics CloneAttemptMetrics) (*Sandbox, CloneAttemptMetrics, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "3.createSandboxFromCheckpoint")
 	start := time.Now()
 	log.Info("creating new sandbox from checkpoint")
@@ -449,7 +461,7 @@ func createPreparedSandbox(ctx context.Context, opts infra.CloneSandboxOptions, 
 }
 
 // cloneWaitSandboxReady waits for the sandbox to be ready
-func cloneWaitSandboxReady(ctx context.Context, sbx *Sandbox, opts infra.CloneSandboxOptions, cache infracache.Provider, metrics infra.CloneMetrics) (infra.CloneMetrics, error) {
+func cloneWaitSandboxReady(ctx context.Context, sbx *Sandbox, opts infra.CloneSandboxOptions, cache infracache.Provider, metrics CloneAttemptMetrics) (CloneAttemptMetrics, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "4.waitSandboxReady")
 	var err error
 	var creation *infra.SandboxCreationResult
@@ -468,7 +480,7 @@ func cloneWaitSandboxReady(ctx context.Context, sbx *Sandbox, opts infra.CloneSa
 }
 
 // cloneReInitRuntime re-initializes the runtime if needed
-func cloneReInitRuntime(ctx context.Context, sbx *Sandbox, opts infra.CloneSandboxOptions, initRuntimeOpts *config.InitRuntimeOptions, metrics infra.CloneMetrics, rtOpts ...runtime.Option) (infra.CloneMetrics, error) {
+func cloneReInitRuntime(ctx context.Context, sbx *Sandbox, opts infra.CloneSandboxOptions, initRuntimeOpts *config.InitRuntimeOptions, metrics CloneAttemptMetrics, rtOpts ...runtime.Option) (CloneAttemptMetrics, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "5.reInitRuntime")
 	if initRuntimeOpts == nil {
 		return metrics, nil
