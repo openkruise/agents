@@ -13,9 +13,15 @@ on:
 # Declare default permissions as read only.
 permissions: read-all
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  # Cancel superseded PR runs; push/dispatch runs get a per-commit group so they always run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   license_check:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     name: Check for unapproved licenses
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

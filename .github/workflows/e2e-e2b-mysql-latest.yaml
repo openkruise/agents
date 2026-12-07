@@ -2,14 +2,31 @@ name: E2E for E2B SDK - latest (MySQL Key Storage)
 
 on:
   push:
+    # Release branches keep post-merge coverage; schedules fire only from master.
     branches:
-      - master
       - release-*
-  pull_request: { }
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'examples/**'
+  schedule:
+    # Nightly at 04:00 UTC, staggered after the E2B-latest suite (02:00).
+    - cron: '0 4 * * *'
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'examples/**'
   workflow_dispatch: { }
 
 # Declare default permissions as read only.
 permissions: read-all
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  # Cancel superseded PR runs; non-PR runs get a per-commit group so they always run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 
 env:
@@ -29,7 +46,11 @@ env:
 
 jobs:
   sandbox:
+    # Per-PR runs are opt-in via the test/e2e-full label, which also overrides
+    # draft status; nightly and manual runs always execute.
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'test/e2e-full')
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
