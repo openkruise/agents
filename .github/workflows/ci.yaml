@@ -55,7 +55,7 @@ jobs:
           submodules: true
       - name: Setup Go
         # zizmor: ignore[cache-poisoning] -- Validation-only CI; PR caches are merge-ref scoped.
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
       - name: Cache Go Dependencies
@@ -103,7 +103,7 @@ jobs:
         run: git fetch --prune --unshallow
       - name: Setup Go
         # zizmor: ignore[cache-poisoning] -- Validation-only CI; PR caches are merge-ref scoped.
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
       - name: Cache Go Dependencies
