@@ -1980,7 +1980,7 @@ individually.
       at install time, mirroring the webhook rules that direct
       `Sandbox.spec.upgradePolicy.installer` updates bypass; each failure is a
       terminal `InstallingFailed` without retry. A transient injection error
-      now emits a warning event before requeueing. The installer contract env
+      now emits a warning event before requeuing. The installer contract env
       names, the `SANDBOX_INSTALLER_` prefix, the default `SYS_PTRACE`
       capability and the kubelet image-pull waiting reasons are named
       constants; the waiting reasons mirror `k8s.io/kubernetes/pkg/kubelet/images`
