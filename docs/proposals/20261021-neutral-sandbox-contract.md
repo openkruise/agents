@@ -38,6 +38,20 @@ and ownership hiding retain their existing mappings. This does not add global
 conflict scanning or recovery. The follow-up shared-state implementation owns
 source validation, ordering, delete fences and general duplicate-ID protection.
 
+## Traffic token refresh
+
+The Manager authorizes the refresh and passes the original Sandbox handle to
+Infra. OpenKruise repeats the scoped public ID lookup before and after calling
+the issuer. Each observation must match the authorized instance's namespace,
+name, UID and public ID and pass the Manager's owner, lifecycle and traffic JWT
+checks.
+
+The post-issuance observation and validation have a two-second deadline. The
+refresh also fails if the caller's issuance context ends or the token expires
+during that check. An ambiguous public ID found during either check follows the
+lookup fault mapping above. Concurrent refreshes share an issuance when they
+carry the same namespace scope, public ID and user.
+
 ## System Kubernetes dependencies
 
 Sandbox-manager assembles API-key storage, team namespace validation and short

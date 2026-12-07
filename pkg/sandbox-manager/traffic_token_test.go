@@ -200,6 +200,54 @@ func TestSandboxManagerRefreshTrafficAccessToken(t *testing.T) {
 	}
 }
 
+type trafficTokenInfraBeforeIssue struct {
+	infra.Infrastructure
+	beforeIssue func(context.Context) error
+}
+
+func (i trafficTokenInfraBeforeIssue) IssueTrafficAccessToken(ctx context.Context, opts infra.IssueTrafficAccessTokenOptions) (infra.TrafficAccessToken, error) {
+	if err := i.beforeIssue(ctx); err != nil {
+		return infra.TrafficAccessToken{}, err
+	}
+	return i.Infrastructure.IssueTrafficAccessToken(ctx, opts)
+}
+
+func TestSandboxManagerRefreshTrafficAccessTokenRejectsReplacementBeforeIssue(t *testing.T) {
+	manager, client := setupTestManager(t, config.SandboxManagerOptions{})
+	manager.trafficTokenOptions = identity.TokenOptions{RequestedValidity: time.Hour}
+	manager.trafficTokenSingleflight = newTrafficTokenSingleflight()
+	sandbox := getSandboxForApiTest("replaced-before-issue")
+	sandbox.UID = "original-uid"
+	sandbox.Annotations[identity.AnnotationEnableJwtAuth] = v1alpha1.True
+	sandbox.Status.Conditions = []metav1.Condition{{Type: string(v1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}
+	CreateSandboxWithStatus(t, client, sandbox)
+	replacement := sandbox.DeepCopy()
+	replacement.UID = "replacement-uid"
+	replacement.ResourceVersion = ""
+	require.NotEqual(t, sandbox.UID, replacement.UID)
+	require.Equal(t, sandboxid.Resolve(sandbox), sandboxid.Resolve(replacement))
+
+	manager.infra = trafficTokenInfraBeforeIssue{Infrastructure: manager.infra, beforeIssue: func(ctx context.Context) error {
+		if err := client.Delete(ctx, sandbox); err != nil {
+			return err
+		}
+		if err := client.Create(ctx, replacement); err != nil {
+			return err
+		}
+		replacement.Status = sandbox.Status
+		return client.Status().Update(ctx, replacement)
+	}}
+	provider := &trafficTokenTestProvider{}
+	identity.RegisterProvider(provider)
+	t.Cleanup(func() { identity.RegisterProvider(identity.NewDefaultIdentityProvider()) })
+
+	result, err := manager.RefreshTrafficAccessToken(t.Context(), RefreshTrafficAccessTokenOptions{SandboxID: sandboxid.Resolve(sandbox), User: testUser})
+	require.ErrorContains(t, err, "changed during traffic access token issuance")
+	assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
+	assert.Empty(t, result)
+	assert.Zero(t, provider.calls.Load())
+}
+
 func TestSandboxManagerRefreshTrafficAccessTokenDoesNotReuseCompletedToken(t *testing.T) {
 	manager, client := setupTestManager(t, config.SandboxManagerOptions{})
 	manager.trafficTokenOptions = identity.TokenOptions{RequestedValidity: time.Hour}
@@ -521,31 +569,43 @@ func TestSandboxManagerTrafficAccessTokenSingleflightIsPerSandbox(t *testing.T) 
 
 func TestTrafficTokenSingleflight(t *testing.T) {
 	singleflight := newTrafficTokenSingleflight()
-	flight, leader := singleflight.acquire("sandbox-a")
+	key := trafficTokenFlightKey{namespace: "default", sandboxID: "sandbox-a", user: "owner"}
+	flight, leader := singleflight.acquire(key)
 	assert.True(t, leader)
-	joined, leader := singleflight.acquire("sandbox-a")
+	joined, leader := singleflight.acquire(key)
 	assert.False(t, leader)
 	assert.Same(t, flight, joined)
-	singleflight.complete("sandbox-a", flight, infra.TrafficAccessToken{Token: "token"}, nil)
+	otherNamespace := key
+	otherNamespace.namespace = "another"
+	otherUser := key
+	otherUser.user = "another-owner"
+	otherSandbox := key
+	otherSandbox.sandboxID = "sandbox-b"
+	for _, other := range []trafficTokenFlightKey{otherNamespace, otherUser, otherSandbox} {
+		separate, leader := singleflight.acquire(other)
+		require.True(t, leader)
+		singleflight.complete(other, separate, infra.TrafficAccessToken{}, nil)
+	}
+	singleflight.complete(key, flight, infra.TrafficAccessToken{Token: "token"}, nil)
 	assert.Equal(t, "token", joined.result.Token)
 	assert.Empty(t, singleflight.flights)
 
-	next, leader := singleflight.acquire("sandbox-a")
+	next, leader := singleflight.acquire(key)
 	assert.True(t, leader)
 	assert.NotSame(t, flight, next, "a completed result must not be reused")
-	singleflight.complete("sandbox-a", next, infra.TrafficAccessToken{Token: "next-token"}, nil)
+	singleflight.complete(key, next, infra.TrafficAccessToken{Token: "next-token"}, nil)
 
-	failed, leader := singleflight.acquire("sandbox-failed")
+	failed, leader := singleflight.acquire(key)
 	assert.True(t, leader)
-	failedFollower, leader := singleflight.acquire("sandbox-failed")
+	failedFollower, leader := singleflight.acquire(key)
 	assert.False(t, leader)
 	rootErr := errors.New("issuer unavailable")
-	singleflight.complete("sandbox-failed", failed, infra.TrafficAccessToken{}, rootErr)
+	singleflight.complete(key, failed, infra.TrafficAccessToken{}, rootErr)
 	<-failedFollower.done
 	assert.ErrorIs(t, failedFollower.err, rootErr)
 	assert.Empty(t, singleflight.flights)
-	retry, leader := singleflight.acquire("sandbox-failed")
+	retry, leader := singleflight.acquire(key)
 	assert.True(t, leader)
 	assert.NotSame(t, failed, retry)
-	singleflight.complete("sandbox-failed", retry, infra.TrafficAccessToken{Token: "retry-token"}, nil)
+	singleflight.complete(key, retry, infra.TrafficAccessToken{Token: "retry-token"}, nil)
 }

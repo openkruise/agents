@@ -23,10 +23,11 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/klog/v2"
+
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxstate"
-	"k8s.io/klog/v2"
 )
 
 // defaultTrafficTokenIssueTimeout bounds detached provider calls and leaves
@@ -74,18 +75,17 @@ func (m *SandboxManager) issueTrafficAccessToken(ctx context.Context, opts Refre
 		return infra.TrafficAccessToken{}, managererrors.NewError(managererrors.ErrorInternal, "traffic access token singleflight is not configured")
 	}
 
-	flightKey := string(sandbox.GetUID())
-	if flightKey == "" {
-		flightKey = opts.SandboxID
-	}
-	flight, leader := m.trafficTokenSingleflight.acquire(flightKey)
+	// Share issuance for the same public Sandbox ID within the caller's
+	// authorization scope.
+	key := trafficTokenFlightKey{namespace: opts.Namespace, sandboxID: opts.SandboxID, user: opts.User}
+	flight, leader := m.trafficTokenSingleflight.acquire(key)
 	if leader {
 		// The result is shared with every waiter, so one HTTP client's
 		// cancellation must not abort issuance for other callers. The independent
 		// timeout carried by the lifecycle keeps the detached provider call bounded.
 		issueCtx, finishIssue, ok := m.trafficTokenIssues.begin(ctx)
 		if !ok {
-			m.trafficTokenSingleflight.complete(flightKey, flight, infra.TrafficAccessToken{}, managererrors.NewError(managererrors.ErrorUnavailable, "sandbox manager is stopping"))
+			m.trafficTokenSingleflight.complete(key, flight, infra.TrafficAccessToken{}, managererrors.NewError(managererrors.ErrorUnavailable, "sandbox manager is stopping"))
 		} else {
 			var finishTask func()
 			if opts.RegisterTask != nil {
@@ -103,7 +103,7 @@ func (m *SandboxManager) issueTrafficAccessToken(ctx context.Context, opts Refre
 						result = infra.TrafficAccessToken{}
 						issueErr = managererrors.NewError(managererrors.ErrorInternal, "failed to issue traffic access token")
 					}
-					m.trafficTokenSingleflight.complete(flightKey, flight, result, issueErr)
+					m.trafficTokenSingleflight.complete(key, flight, result, issueErr)
 					finishIssue()
 					if panicked {
 						klog.FromContext(issueCtx).Error(errTrafficTokenIssuerPanic, "panic issuing traffic access token",
@@ -113,17 +113,21 @@ func (m *SandboxManager) issueTrafficAccessToken(ctx context.Context, opts Refre
 				}()
 
 				result, issueErr = m.infra.IssueTrafficAccessToken(issueCtx, infra.IssueTrafficAccessTokenOptions{
-					Namespace:    opts.Namespace,
-					SandboxID:    opts.SandboxID,
-					TokenOptions: m.trafficTokenOptions,
-					Validate: func(sandbox infra.Sandbox) error {
-						return validateTrafficTokenSandbox(sandbox, opts.User)
+					Sandbox:           sandbox,
+					Namespace:         opts.Namespace,
+					RequestedValidity: m.trafficTokenOptions.RequestedValidity,
+					Validate: func(observed infra.Sandbox) error {
+						return validateTrafficTokenSandbox(observed, opts.User)
 					},
 				})
 				if issueErr != nil && managererrors.GetErrCode(issueErr) == managererrors.ErrorUnknown {
-					if errors.Is(issueErr, infra.ErrSandboxNotFound) {
+					switch {
+					case errors.Is(issueErr, infra.ErrSandboxNotFound):
 						issueErr = managererrors.NewError(managererrors.ErrorNotFound, "sandbox %s not found", opts.SandboxID)
-					} else {
+					case errors.Is(issueErr, infra.ErrSandboxIDAmbiguous):
+						klog.FromContext(issueCtx).Error(issueErr, "sandbox ID is ambiguous", "sandboxID", opts.SandboxID)
+						issueErr = managererrors.WrapError(managererrors.ErrorInternal, issueErr, "sandbox %s has conflicting identities", opts.SandboxID)
+					default:
 						issueErr = managererrors.WrapError(managererrors.ErrorUnavailable, issueErr, "failed to issue traffic access token: %v", issueErr)
 					}
 				}
@@ -290,16 +294,26 @@ type trafficTokenFlight struct {
 	err    error
 }
 
+// trafficTokenFlightKey is the coalescing identity of an issuance: the
+// namespace scope, the public Sandbox ID and the caller. It is separate from
+// RefreshTrafficAccessTokenOptions so a request-only field added there cannot
+// change which issuances share a result.
+type trafficTokenFlightKey struct {
+	namespace string
+	sandboxID string
+	user      string
+}
+
 type trafficTokenSingleflight struct {
 	mu      sync.Mutex
-	flights map[string]*trafficTokenFlight
+	flights map[trafficTokenFlightKey]*trafficTokenFlight
 }
 
 func newTrafficTokenSingleflight() *trafficTokenSingleflight {
-	return &trafficTokenSingleflight{flights: make(map[string]*trafficTokenFlight)}
+	return &trafficTokenSingleflight{flights: make(map[trafficTokenFlightKey]*trafficTokenFlight)}
 }
 
-func (s *trafficTokenSingleflight) acquire(key string) (flight *trafficTokenFlight, leader bool) {
+func (s *trafficTokenSingleflight) acquire(key trafficTokenFlightKey) (flight *trafficTokenFlight, leader bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if flight := s.flights[key]; flight != nil {
@@ -310,7 +324,7 @@ func (s *trafficTokenSingleflight) acquire(key string) (flight *trafficTokenFlig
 	return flight, true
 }
 
-func (s *trafficTokenSingleflight) complete(key string, flight *trafficTokenFlight, result infra.TrafficAccessToken, err error) {
+func (s *trafficTokenSingleflight) complete(key trafficTokenFlightKey, flight *trafficTokenFlight, result infra.TrafficAccessToken, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	flight.result = result
