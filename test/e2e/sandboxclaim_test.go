@@ -38,11 +38,11 @@ import (
 
 // apiServerMinorVersion returns the minor version of the Kubernetes API
 // server, or 0 when it cannot be determined. It gates assertions whose
-// behavior diverges at 1.33: since then the PodResizeValidator admission
+// behavior diverges at 1.36: since then the PodResizeValidator admission
 // plugin rejects an infeasible pods/resize patch synchronously, so the
-// requested resources never land in the pod spec, whereas on <= 1.32 the
-// direct patch is accepted and the kubelet reports the resize as Infeasible
-// from pod status.
+// requested resources never land in the pod spec, whereas on <= 1.35 the
+// resize API accepts the request and the kubelet reports the resize as
+// Infeasible from pod status.
 var apiServerMinorVersion = func() func() int {
 	var minor int
 	var initialized bool
@@ -833,7 +833,7 @@ var _ = Describe("SandboxClaim", func() {
 			}, time.Minute, 2*time.Second).Should(BeTrue())
 		})
 
-		It("should still claim sandbox when CPU resize is infeasible but image update succeeds", func() {
+		It("should still claim sandbox when CPU resize is infeasible", func() {
 			const targetImage = "nginx:stable-alpine3.20"
 			By("Creating a SandboxClaim with valid image and infeasible CPU resize target")
 			sandboxClaim = &agentsv1alpha1.SandboxClaim{
@@ -888,7 +888,7 @@ var _ = Describe("SandboxClaim", func() {
 				return ""
 			}, time.Minute*4, time.Second).Should(ContainSubstring("infeasible"))
 
-			By("Verifying image update target is reflected in pod spec")
+			By("Verifying pod spec reflects the resize API behavior for an infeasible request")
 			Eventually(func() bool {
 				pod := &corev1.Pod{}
 				if err := k8sClient.Get(ctx, types.NamespacedName{
@@ -897,19 +897,20 @@ var _ = Describe("SandboxClaim", func() {
 				}, pod); err != nil || len(pod.Spec.Containers) == 0 {
 					return false
 				}
-				if pod.Spec.Containers[0].Image != targetImage {
-					return false
-				}
 				req := pod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]
-				if apiServerMinorVersion() >= 33 {
-					// From K8s 1.33 the PodResizeValidator admission plugin rejects
-					// the infeasible resize synchronously, so the pod spec keeps the
-					// pool's original CPU request.
-					return req.MilliValue() == int64(250)
+				if apiServerMinorVersion() >= 36 {
+					// From K8s 1.36 the PodResizeValidator admission plugin rejects
+					// the infeasible resize synchronously and the resize failure
+					// blocks the whole in-place update: the pod keeps the pool's
+					// original image and CPU request.
+					return pod.Spec.Containers[0].Image == "nginx:stable-alpine3.23" &&
+						req.MilliValue() == int64(250)
 				}
-				// On K8s <= 1.32 the direct patch is accepted and the pod spec
-				// shows the requested (infeasible) CPU.
-				return req.MilliValue() == int64(999000)
+				// On K8s <= 1.35 the resize API accepts the request and the image
+				// update proceeds; the kubelet reports the resize as Infeasible
+				// in pod status, so the pod spec shows the requested CPU.
+				return pod.Spec.Containers[0].Image == targetImage &&
+					req.MilliValue() == int64(999000)
 			}, time.Minute*4, time.Second).Should(BeTrue())
 		})
 
@@ -964,8 +965,8 @@ var _ = Describe("SandboxClaim", func() {
 				Namespace: namespace,
 			}, pod)).To(Succeed())
 			cpuReq := pod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]
-			if apiServerMinorVersion() >= 33 {
-				// From K8s 1.33 the PodResizeValidator admission plugin rejects
+			if apiServerMinorVersion() >= 36 {
+				// From K8s 1.36 the PodResizeValidator admission plugin rejects
 				// the infeasible resize synchronously, so the requested CPU never
 				// reaches the pod spec and it keeps the pool's original value.
 				Expect(cpuReq.MilliValue()).To(Equal(int64(250)),

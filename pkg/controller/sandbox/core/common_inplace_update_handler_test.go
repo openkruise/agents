@@ -666,10 +666,10 @@ func TestHandleInPlaceUpdateCommon_UnsupportedResizeReason(t *testing.T) {
 	}
 }
 
-// On K8s >= 1.33 the PodResizeValidator admission plugin rejects an infeasible
+// On K8s >= 1.36 the PodResizeValidator admission plugin rejects an infeasible
 // resize synchronously on the pods/resize subresource. The handler must treat
-// the resulting ResizeInfeasibleError as terminal (condition Failed, no retry)
-// while the image/metadata patch applied by control.Update still lands.
+// the resulting ResizeInfeasibleError as terminal (condition Failed, no retry);
+// control.Update blocks the image/metadata patch, so the pod keeps its old spec.
 func TestHandleInPlaceUpdateCommon_ResizeAdmissionRejectionFailFast(t *testing.T) {
 	ctx := context.Background()
 
@@ -763,13 +763,13 @@ func TestHandleInPlaceUpdateCommon_ResizeAdmissionRejectionFailFast(t *testing.T
 		t.Errorf("Expected infeasible resize message, got %q", cond.Message)
 	}
 
-	// The image update is independent of resources and must still be applied.
+	// The resize failure blocks the whole in-place update: the image stays old.
 	updated := &corev1.Pod{}
 	if err := wrapped.Get(ctx, types.NamespacedName{Name: "test-pod", Namespace: "default"}, updated); err != nil {
 		t.Fatalf("get updated pod: %v", err)
 	}
-	if updated.Spec.Containers[0].Image != "nginx:new" {
-		t.Errorf("Expected image update to proceed, got %q", updated.Spec.Containers[0].Image)
+	if updated.Spec.Containers[0].Image != "nginx:old" {
+		t.Errorf("Expected image update to be blocked, got %q", updated.Spec.Containers[0].Image)
 	}
 	// The synchronously rejected resize never lands in the pod spec.
 	if cpu := updated.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]; cpu.MilliValue() != 250 {

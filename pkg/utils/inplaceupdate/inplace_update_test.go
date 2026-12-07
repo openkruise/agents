@@ -825,11 +825,11 @@ func TestIsResizeAdmissionRejection(t *testing.T) {
 	}
 }
 
-// On K8s >= 1.33 the PodResizeValidator admission plugin synchronously rejects
+// On K8s >= 1.36 the PodResizeValidator admission plugin synchronously rejects
 // an infeasible resize on the pods/resize subresource, and the API server only
 // accepts resource changes through that subresource, so the rejection is
 // terminal. Update must return a ResizeInfeasibleError (so callers fail fast)
-// while still applying the independent metadata/image patch.
+// and block the whole in-place update: no image/metadata patch is applied.
 func TestInPlaceUpdateControl_Update_ResizeSubresourceInfeasible(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -872,7 +872,7 @@ func TestInPlaceUpdateControl_Update_ResizeSubresourceInfeasible(t *testing.T) {
 							Spec: corev1.PodSpec{
 								Containers: []corev1.Container{{
 									Name:  "c",
-									Image: "img:1",
+									Image: "img:2",
 									Resources: corev1.ResourceRequirements{
 										Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("750m")},
 									},
@@ -921,15 +921,15 @@ func TestInPlaceUpdateControl_Update_ResizeSubresourceInfeasible(t *testing.T) {
 			if infeasibleErr.Unwrap() == nil {
 				t.Fatalf("expected wrapped error to be non-nil")
 			}
-			if !progressed {
-				t.Fatalf("expected progressed=true: the metadata patch must still be applied")
+			if progressed {
+				t.Fatalf("expected progressed=false: the resize failure must block the image/metadata patch")
 			}
 			if subCalls != 1 {
 				t.Fatalf("expected exactly one resize subresource call, got %d", subCalls)
 			}
-			// No direct-patch fallback: the metadata patch is the only Patch call.
-			if patchCalls != 1 {
-				t.Fatalf("expected exactly one direct Patch call (metadata only), got %d", patchCalls)
+			// The resize failure blocks the whole update: no direct patch at all.
+			if patchCalls != 0 {
+				t.Fatalf("expected no direct Patch call, got %d", patchCalls)
 			}
 			if ctrl.useDirectResourcePatch.Load() {
 				t.Fatalf("useDirectResourcePatch must stay false after an infeasible-resize rejection")
@@ -945,9 +945,12 @@ func TestInPlaceUpdateControl_Update_ResizeSubresourceInfeasible(t *testing.T) {
 			if cpuReq.MilliValue() != 100 {
 				t.Fatalf("expected cpu request to stay 100m, got %dm", cpuReq.MilliValue())
 			}
-			// The metadata patch (template hash) was applied so the update is finalized.
-			if updated.Labels[agentsv1alpha1.PodLabelTemplateHash] != "rev" {
-				t.Fatalf("expected template hash label %q, got %q", "rev", updated.Labels[agentsv1alpha1.PodLabelTemplateHash])
+			// The image/metadata patch is blocked by the resize failure.
+			if updated.Spec.Containers[0].Image != "img:1" {
+				t.Fatalf("expected image to stay img:1, got %q", updated.Spec.Containers[0].Image)
+			}
+			if hash := updated.Labels[agentsv1alpha1.PodLabelTemplateHash]; hash != "" {
+				t.Fatalf("expected no template hash label, got %q", hash)
 			}
 			// No resize was issued, so no in-place update state may claim one is pending.
 			if _, ok := updated.Annotations[PodAnnotationInPlaceUpdateStateKey]; ok {

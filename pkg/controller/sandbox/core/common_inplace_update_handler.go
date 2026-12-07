@@ -243,10 +243,10 @@ func handleInPlaceUpdateCommon(
 		// which typically means InPlacePodVerticalScaling is not enabled, so we
 		// need treat this as terminal.
 		// ResizeInfeasibleError is returned when the API server synchronously
-		// rejected the resize as infeasible (K8s >= 1.33 PodResizeValidator
-		// admission); retrying the same rejected request can never succeed, and
-		// control.Update already applied the image/metadata patch before
-		// returning, so this is terminal as well.
+		// rejected the resize as infeasible (K8s >= 1.36 PodResizeValidator
+		// admission); retrying the same rejected request can never succeed.
+		// control.Update blocks the image/metadata patch on this error, so the
+		// pod keeps its consistent old spec; this is terminal as well.
 		var infeasibleErr *inplaceupdate.ResizeInfeasibleError
 		if errors.As(err, &resizeErr) || errors.As(err, &infeasibleErr) {
 			return true, nil
