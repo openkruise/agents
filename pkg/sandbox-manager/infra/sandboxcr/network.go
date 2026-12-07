@@ -321,9 +321,13 @@ func (s *Sandbox) updateSecurityRules(ctx context.Context, rulesJSON string) err
 	return nil
 }
 
-// updateAnnotationValue reapplies edit to the latest value on a conflict.
+// updateAnnotationValue reapplies edit to the latest version of the same sandbox on conflict.
 func (s *Sandbox) updateAnnotationValue(ctx context.Context, key string, edit func(current string) (string, error)) error {
+	expectedUID := s.UID
 	_, err := s.retryUpdate(ctx, func(sbx *agentsv1alpha1.Sandbox) (bool, error) {
+		if sbx.UID != expectedUID {
+			return false, infra.ErrSandboxNotFound
+		}
 		current, exists := sbx.Annotations[key]
 		next, err := edit(current)
 		if err != nil {

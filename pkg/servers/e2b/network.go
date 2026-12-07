@@ -126,7 +126,7 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 	}
 	user := GetUserFromContext(ctx)
 	if user == nil {
-		return web.ApiResponse[struct{}]{}, &web.ApiError{Message: "User not found"}
+		return web.ApiResponse[struct{}]{}, &web.ApiError{Message: userNotFoundMessage}
 	}
 	lookup := infra.GetSandboxOptions{SandboxID: sandboxID, Namespace: sc.getNamespaceOfUser(user)}
 	if err := sc.manager.UpdateNetworkPolicy(ctx, user.ID.String(), lookup, policy); err != nil {

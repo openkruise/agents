@@ -36,6 +36,8 @@ import (
 	"github.com/openkruise/agents/pkg/servers/web"
 )
 
+const userNotFoundMessage = "User not found"
+
 var (
 	browserWebSocketReplacer = regexp.MustCompile(`^wss?://[^/]+`)
 	// Pause applies its own phase and readiness checks after lookup.
@@ -60,7 +62,7 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 	if user == nil {
 		log.Error(nil, "user not found")
 		return nil, &web.ApiError{
-			Message: "User not found",
+			Message: userNotFoundMessage,
 		}
 	}
 	sbx, err := sc.manager.GetVisibleSandbox(ctx, user.ID.String(), expectedStates, infra.GetSandboxOptions{

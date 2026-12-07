@@ -646,10 +646,12 @@ func TestUpdateAnnotationValue(t *testing.T) {
 	const annotation = agentsv1alpha1.AnnotationE2BNetwork
 	const otherAnnotation = "example.com/other"
 	editErr := errors.New("edit failed")
+	appendSuffix := func(current string) (string, error) { return current + "-edited", nil }
 	tests := []struct {
 		name        string
 		edit        func(string) (string, error)
 		conflict    bool
+		replaced    bool
 		wantErr     error
 		wantSeen    []string
 		wantUpdates int
@@ -673,29 +675,59 @@ func TestUpdateAnnotationValue(t *testing.T) {
 		},
 		{
 			name:        "conflict reapplies edit to latest value",
-			edit:        func(current string) (string, error) { return current + "-edited", nil },
+			edit:        appendSuffix,
 			conflict:    true,
 			wantSeen:    []string{"initial", "concurrent"},
 			wantUpdates: 2,
 			wantValue:   "concurrent-edited",
 			wantOther:   "concurrent",
 		},
+		{
+			name:      "replacement on first read skips edit and write",
+			edit:      appendSuffix,
+			replaced:  true,
+			wantErr:   infra.ErrSandboxNotFound,
+			wantValue: "initial",
+			wantOther: "before",
+		},
+		{
+			name:        "conflict retry skips edit and write on replacement",
+			edit:        appendSuffix,
+			conflict:    true,
+			replaced:    true,
+			wantErr:     infra.ErrSandboxNotFound,
+			wantSeen:    []string{"initial"},
+			wantUpdates: 1,
+			wantValue:   "concurrent",
+			wantOther:   "concurrent",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sbx := createTestSandboxWithDefaults("network-annotation", "default")
+			sbx.UID = "original"
 			sbx.ResourceVersion = "1"
 			sbx.Annotations = map[string]string{
 				annotation:      "initial",
 				otherAnnotation: "before",
 			}
+			authorized := sbx.DeepCopy()
+			if tt.replaced && !tt.conflict {
+				sbx.UID = "replacement"
+			}
 			key := ctrlclient.ObjectKeyFromObject(sbx)
 			updates := 0
-			testCache, fc := newRetryUpdateTestCache(t, sbx, sbx.DeepCopy(), func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.UpdateOption) error {
+			testCache, fc := newRetryUpdateTestCache(t, sbx, authorized, func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.UpdateOption) error {
 				updates++
 				if tt.conflict && updates == 1 {
 					var latest agentsv1alpha1.Sandbox
 					require.NoError(t, c.Get(ctx, key, &latest))
+					if tt.replaced {
+						require.NoError(t, c.Delete(ctx, &latest))
+						latest.UID = "replacement"
+						latest.ResourceVersion = ""
+						require.NoError(t, c.Create(ctx, &latest))
+					}
 					latest.Annotations[annotation] = "concurrent"
 					latest.Annotations[otherAnnotation] = "concurrent"
 					require.NoError(t, c.Update(ctx, &latest))
@@ -703,7 +735,7 @@ func TestUpdateAnnotationValue(t *testing.T) {
 				return c.Update(ctx, obj, opts...)
 			})
 
-			sandbox := AsSandbox(sbx.DeepCopy(), testCache)
+			sandbox := AsSandbox(authorized, testCache)
 			var seen []string
 			err := sandbox.updateAnnotationValue(t.Context(), annotation, func(current string) (string, error) {
 				seen = append(seen, current)
