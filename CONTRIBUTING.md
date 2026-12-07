@@ -116,11 +116,11 @@ resolution and certificates.
 
 ### E2E tests in CI
 
-Every non-draft PR runs the CI checks (spell check, lint, unit tests), the Kubernetes E2E suites
-(1.32 / 1.37 / upgrade, Kruise integration, tracing, okactl), and the baseline E2B gateway leg of
-[E2E for E2B SDK - latest](.github/workflows/e2e-e2b-latest.yaml). Documentation-only changes
-(`docs/**`, `**/*.md`, `examples/**`) skip the E2E workflows, and draft PRs skip them until marked
-ready for review. Pushing a new commit cancels the PR's superseded runs.
+Every PR runs the CI checks (spell check, lint, unit tests). Non-draft PRs additionally run the
+Kubernetes E2E suites (1.32 / 1.37 / upgrade, Kruise integration, tracing, okactl) and the baseline
+E2B gateway leg of [E2E for E2B SDK - latest](.github/workflows/e2e-e2b-latest.yaml).
+Documentation-only changes (`docs/**`, `**/*.md`, `examples/**`) skip the E2E workflows, and draft
+PRs skip them until marked ready for review. Pushing a new commit cancels the PR's superseded runs.
 
 The remaining suites are tiered to keep PR feedback fast. To run them on your PR, add the
 **`test/e2e-full`** label:
@@ -129,11 +129,14 @@ The remaining suites are tiered to keep PR feedback fast. To run them on your PR
   [SDK v2.10.0 / e2b v2.51.0](.github/workflows/e2e-e2b-2.51.0.yaml) compatibility suites
 - [E2B SDK with MySQL key storage](.github/workflows/e2e-e2b-mysql-latest.yaml)
 - [sandbox-gateway security](.github/workflows/e2e-sandbox-gateway-security.yaml)
-  (UUID auth, JWT auth, runtime mTLS)
+  (UUID auth, JWT auth with and without UUID baseline, runtime mTLS)
 
 Adding the label triggers these suites immediately, and they keep running on subsequent pushes
 while the label is present. The label is an explicit opt-in, so it also runs on draft PRs.
 Recommended for changes touching the E2B API layer, key storage, quota, or the sandbox gateway.
+The label does not expand the E2B-latest PR leg, which always runs only the baseline gateway leg
+on PRs; to run its full matrix against your branch before merging, use **Run workflow** on that
+workflow's Actions page.
 
 The four tiered suites also run nightly on master (03:00-04:30 UTC, staggered) and on pushes to
 `release-*` branches; the full E2B-latest matrix (auth disabled, quota fault profiles, peer mTLS)
