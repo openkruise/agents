@@ -5,21 +5,10 @@ on:
     # Daily at 02:00 UTC (10:00 Beijing). Scheduled runs only fire from the
     # default branch, so this cron must be present on master to take effect.
     - cron: '0 2 * * *'
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'examples/**'
   workflow_dispatch: { }
 
 # Declare default permissions as read only.
 permissions: read-all
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  # Cancel superseded PR runs; scheduled/dispatch runs get a per-commit group so they always run.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 
 env:
@@ -37,7 +26,6 @@ env:
 
 jobs:
   sandbox:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -46,18 +34,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PRs run only the baseline gateway leg; nightly and manual runs execute
-        # the full matrix. Keep the baseline leg identical in both JSON literals.
-        # (matrix context is not available in job-level if, and include is
-        # processed after exclude, so the leg set must be selected here.)
-        include: >-
-          ${{ fromJSON(github.event_name == 'pull_request' &&
-          '[{"name":"with sandbox-gateway","with_gateway":true,"e2b_enable_auth":true,"quota_profile":"redis","secret_config":true}]' ||
-          '[{"name":"with sandbox-gateway","with_gateway":true,"e2b_enable_auth":true,"quota_profile":"redis","secret_config":true},
-          {"name":"with sandbox-gateway, sandbox-manager auth disabled","with_gateway":true,"e2b_enable_auth":false,"quota_profile":"none"},
-          {"name":"quota redis fault","with_gateway":false,"e2b_enable_auth":true,"quota_profile":"redis-fault"},
-          {"name":"quota no redis","with_gateway":false,"e2b_enable_auth":true,"quota_profile":"no-redis"},
-          {"name":"with sandbox-gateway, peer mTLS","with_gateway":true,"e2b_enable_auth":true,"quota_profile":"none","peer_mtls":true}]') }}
+        include:
+          - name: with sandbox-gateway
+            with_gateway: true
+            e2b_enable_auth: true
+            quota_profile: redis
+            secret_config: true
+          - name: with sandbox-gateway, sandbox-manager auth disabled
+            with_gateway: true
+            e2b_enable_auth: false
+            quota_profile: none
+          - name: quota redis fault
+            with_gateway: false
+            e2b_enable_auth: true
+            quota_profile: redis-fault
+          - name: quota no redis
+            with_gateway: false
+            e2b_enable_auth: true
+            quota_profile: no-redis
+          - name: with sandbox-gateway, peer mTLS
+            with_gateway: true
+            e2b_enable_auth: true
+            quota_profile: none
+            peer_mtls: true
     name: sandbox (${{ matrix.name }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
