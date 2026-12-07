@@ -90,6 +90,15 @@ type CreatePodArgs struct {
 	// annotations would make VK skip the pod or try to recover a deleted
 	// instance, so those paths use the normal creation flow.
 	IsResume bool
+	// RestoreNodeName pins the pod to a single node. It is set when the
+	// checkpoint being restored is node-local, whose artifacts only exist on
+	// the node that wrote them.
+	RestoreNodeName string
+	// SharedCheckpoint is the checkpoint being restored when its artifacts
+	// live on shared storage. The pod is restricted to the checkpoint nodes,
+	// which mount that storage, and the checkpoint is marked in use before
+	// the pod is created so its artifacts outlive the Checkpoint CR.
+	SharedCheckpoint *agentsv1alpha1.Checkpoint
 }
 
 // PodControl manages Pod creation for sandbox controllers.
@@ -198,6 +207,30 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		pod.Annotations[c.checkpointIDAnnotationKey] = args.CheckpointID
 	}
 
+	// A node-local checkpoint can only be restored where its artifacts live,
+	// so the pod is pinned to that node before creation.
+	if args.RestoreNodeName != "" {
+		pinPodToNode(pod, args.RestoreNodeName)
+	}
+
+	// A shared checkpoint can be restored on any node that mounts the shared
+	// storage, which is what the checkpoint node label asserts. Restoring
+	// relies on the checkpoint ID annotation, so a controller started without
+	// its key is refused instead of silently cold-starting the pod.
+	if args.SharedCheckpoint != nil {
+		if c.checkpointIDAnnotationKey == "" {
+			err := fmt.Errorf("restoring shared checkpoint %s requires --checkpoint-id-annotation-key", args.SharedCheckpoint.Name)
+			klog.FromContext(ctx).Error(err, "refusing to create pod", "sandbox", klog.KObj(box))
+			c.recorder.Event(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxReadyReasonPodCreateFailed, err.Error())
+			return nil, err
+		}
+		requirePodNodeAffinity(pod, corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{{
+			Key:      agentsv1alpha1.CheckpointNodeLabel,
+			Operator: corev1.NodeSelectorOpIn,
+			Values:   []string{"true"},
+		}}})
+	}
+
 	// Apply checkpoint pod template delta if present (resume path).
 	// The delta is best-effort: a malformed or otherwise unappliable delta must
 	// not block pod creation. Surface the failure via log + Warning event and
@@ -219,6 +252,16 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 	// advertises its capabilities.
 	if args.AdvertiseRuntimeTLS && c.advertiseRuntimeTLS {
 		if err := c.stampRuntimeTLSAnnotation(ctx, box); err != nil {
+			return nil, err
+		}
+	}
+
+	// Mark the shared checkpoint in use last, right before the pod exists:
+	// any earlier failure would leave the mark without a pod to justify it
+	// until the next reconcile releases it.
+	if args.SharedCheckpoint != nil {
+		if err := markCheckpointInUse(ctx, c.Client, args.SharedCheckpoint); err != nil {
+			klog.FromContext(ctx).Error(err, "failed to mark checkpoint in use", "sandbox", klog.KObj(box))
 			return nil, err
 		}
 	}
@@ -261,6 +304,47 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 	}
 	klog.FromContext(ctx).Info("Create pod success", kvs...)
 	return pod, nil
+}
+
+// pinPodToNode constrains the pod to nodeName with a required node affinity
+// term on metadata.name. Affinity is used instead of spec.NodeName so the pod
+// still goes through the scheduler: a node that cannot host it (cordoned,
+// drained, out of resources) leaves the pod Pending with the usual scheduling
+// events, whereas a direct node binding would hand the kubelet a pod it can
+// only reject. The requirement is ANDed into every existing term because
+// node selector terms are ORed against each other.
+func pinPodToNode(pod *corev1.Pod, nodeName string) {
+	requirePodNodeAffinity(pod, corev1.NodeSelectorTerm{MatchFields: []corev1.NodeSelectorRequirement{{
+		Key:      "metadata.name",
+		Operator: corev1.NodeSelectorOpIn,
+		Values:   []string{nodeName},
+	}}})
+}
+
+// requirePodNodeAffinity ANDs the requirements of term into the pod's
+// required node affinity. Node selector terms are ORed against each other, so
+// the requirements are appended to every existing term rather than added as a
+// new one.
+func requirePodNodeAffinity(pod *corev1.Pod, term corev1.NodeSelectorTerm) {
+	if pod.Spec.Affinity == nil {
+		pod.Spec.Affinity = &corev1.Affinity{}
+	}
+	if pod.Spec.Affinity.NodeAffinity == nil {
+		pod.Spec.Affinity.NodeAffinity = &corev1.NodeAffinity{}
+	}
+	nodeAffinity := pod.Spec.Affinity.NodeAffinity
+	if nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil ||
+		len(nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms) == 0 {
+		nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = &corev1.NodeSelector{
+			NodeSelectorTerms: []corev1.NodeSelectorTerm{term},
+		}
+		return
+	}
+	terms := nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	for i := range terms {
+		terms[i].MatchExpressions = append(terms[i].MatchExpressions, term.MatchExpressions...)
+		terms[i].MatchFields = append(terms[i].MatchFields, term.MatchFields...)
+	}
 }
 
 // stampRuntimeTLSAnnotation advertises the runtime HTTPS capability by
@@ -352,6 +436,11 @@ func GeneratePodFromSandbox(ctx context.Context, args PodGenerateArgs) (*corev1.
 		ResumeProfile:          args.RuntimeInjectionProfile,
 	}); err != nil {
 		klog.FromContext(ctx).Error(err, "failed to inject pod template with csi sidecar or runtime sidecar", "sandbox", klog.KObj(args.Box))
+		return nil, err
+	}
+	// Compute opt-in resource overrides after injecting sidecars so their resources are included.
+	if err := injectKataVMResourceAnnotations(ctx, args.Client, pod); err != nil {
+		klog.FromContext(ctx).Error(err, "failed to size Kata VM from sandbox resources", "sandbox", klog.KObj(args.Box))
 		return nil, err
 	}
 	return pod, nil
