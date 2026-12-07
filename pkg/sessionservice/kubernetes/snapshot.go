@@ -70,7 +70,7 @@ func (s *Store) snapshot(ctx context.Context, serving session.SessionService) (s
 				ready = c.Status == metav1.ConditionTrue
 			}
 		}
-		snapshot.Members = append(snapshot.Members, session.SessionServiceMember{UID: string(box.UID), Version: box.ResourceVersion, Phase: string(box.Status.Phase), Ready: ready, Deleting: !box.DeletionTimestamp.IsZero(), Route: route, Bindings: bindings})
+		snapshot.Members = append(snapshot.Members, session.SessionServiceMember{UID: string(box.UID), Version: box.ResourceVersion, Phase: string(box.Status.Phase), Ready: ready, Deleting: !box.DeletionTimestamp.IsZero(), Draining: box.Annotations[sessionbinding.StateAnnotation] != "", Route: route, Bindings: bindings})
 		boxes = append(boxes, box)
 	}
 	return snapshot, boxes, nil

@@ -1,0 +1,1273 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package sessionservice
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	agents "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sessionservice/allocator"
+	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
+	"github.com/openkruise/agents/pkg/sessionservice/kubernetes"
+)
+
+// The normal path completes without waiting for another informer observation.
+func TestRebindingCompletesInSingleReconcile(t *testing.T) {
+	for _, mode := range []string{"normal", "terminating source"} {
+		t.Run(mode, func(t *testing.T) {
+			const sid = "000000000000000session"
+			parent := serving(2)
+			parent.Spec.SessionPolicy.Affinity = "BestEffort"
+			source, target := member(parent, "source"), member(parent, "target")
+			if mode == "terminating source" {
+				now := metav1.Now()
+				source.DeletionTimestamp = &now
+				source.Finalizers = []string{"test/retain"}
+			}
+			record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving}
+			var err error
+			source.Annotations, err = sessionbinding.Encode(map[string]string{"example.com/keep": "yes"}, sessionbinding.Bindings{sid: record, "00000000000000000other": {CreatedAt: "2026-11-18T09:00:00Z"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			target.Status.Phase = agents.SandboxRunning
+			target.Status.PodInfo.PodIP = "10.0.0.2"
+			target.Status.Conditions = []metav1.Condition{{Type: string(agents.SandboxConditionReady), Status: metav1.ConditionTrue}}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(parent, source, target).Build()
+			var list agents.SandboxList
+			if err := c.List(t.Context(), &list); err != nil {
+				t.Fatal(err)
+			}
+			changed, pending, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, list.Items)
+			if err != nil || !changed || !pending {
+				t.Fatalf("changed=%t pending=%t err=%v", changed, pending, err)
+			}
+			var current agents.Sandbox
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), &current); err != nil {
+				t.Fatal(err)
+			}
+			records, err := sessionbinding.Decode(current.Annotations)
+			if err != nil || len(records) != 1 || records["00000000000000000other"].CreatedAt != "2026-11-18T09:00:00Z" || current.Annotations["example.com/keep"] != "yes" {
+				t.Fatalf("source=%+v err=%v", current.Annotations, err)
+			}
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(target), &current); err != nil {
+				t.Fatal(err)
+			}
+			records, err = sessionbinding.Decode(current.Annotations)
+			if err != nil || records[sid].Phase != "" || records[sid].CreatedAt != record.CreatedAt {
+				t.Fatalf("target=%+v err=%v", records, err)
+			}
+		})
+	}
+}
+
+func TestRebindingUnknownWriteRecovery(t *testing.T) {
+	for _, loseAt := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("lost patch %d", loseAt), func(t *testing.T) {
+			const sid = "000000000000000session"
+			parent := serving(2)
+			source, target := member(parent, "source"), member(parent, "target")
+			record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving}
+			var err error
+			source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{sid: record})
+			if err != nil {
+				t.Fatal(err)
+			}
+			target.Status.Phase = agents.SandboxRunning
+			target.Status.PodInfo.PodIP = "10.0.0.2"
+			target.Status.Conditions = []metav1.Condition{{Type: string(agents.SandboxConditionReady), Status: metav1.ConditionTrue}}
+			patches := 0
+			lost := false
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(parent, source, target).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				patches++
+				if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+					return err
+				}
+				if patches == loseAt {
+					lost = true
+					return context.DeadlineExceeded
+				}
+				return nil
+			}}).Build()
+			for range 8 {
+				var list agents.SandboxList
+				if err := c.List(t.Context(), &list); err != nil {
+					t.Fatal(err)
+				}
+				_, _, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, list.Items)
+				if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal(err)
+				}
+			}
+			if !lost {
+				t.Fatal("write result loss was not injected")
+			}
+			var current agents.Sandbox
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), &current); err != nil {
+				t.Fatal(err)
+			}
+			records, err := sessionbinding.Decode(current.Annotations)
+			if err != nil || len(records) != 0 {
+				t.Fatalf("source=%+v %v", records, err)
+			}
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(target), &current); err != nil {
+				t.Fatal(err)
+			}
+			records, err = sessionbinding.Decode(current.Annotations)
+			if err != nil || records[sid].CreatedAt != record.CreatedAt || records[sid].Phase != "" {
+				t.Fatalf("target=%+v %v", records, err)
+			}
+		})
+	}
+}
+
+func TestRebindingTargetFailure(t *testing.T) {
+	for _, mode := range []string{"full", "storage full", "stale full", "stale available", "parent limit lowered", "missing", "recreated", "foreign target", "unready", "paused", "expired", "already bound full", "already bound unready", "already bound paused", "already bound deleting", "already bound starts deleting", "already bound terminal", "draining", "already bound deleting no alternative", "deleting", "unrelated duplicate", "no alternative", "preferred available"} {
+		t.Run(mode, func(t *testing.T) {
+			const sid = "000000000000000session"
+			parent := serving(3)
+			limit := int32(1)
+			parent.Spec.SessionPolicy.MaxSessionsPerSandbox = &limit
+			source, target, next := member(parent, "source"), member(parent, "target"), member(parent, "next")
+			for _, box := range []*agents.Sandbox{target, next} {
+				box.Status.Phase = agents.SandboxRunning
+				box.Status.PodInfo.PodIP = "10.0.0.2"
+				box.Status.Conditions = []metav1.Condition{{Type: string(agents.SandboxConditionReady), Status: metav1.ConditionTrue}}
+			}
+			record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving, TargetSandboxUID: string(target.UID)}
+			if mode == "recreated" {
+				target.UID = "replacement-uid"
+			}
+			if mode == "foreign target" {
+				target.OwnerReferences[0].UID = "another-parent"
+			}
+			if mode == "paused" {
+				target.Spec.Paused = true
+			}
+			if mode == "expired" {
+				timestamp := metav1.NewTime(time.Now().Add(-time.Hour))
+				target.Spec.ShutdownTime = &timestamp
+			}
+			if mode == "storage full" {
+				limit = 2
+			}
+			var err error
+			source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{sid: record})
+			if err != nil {
+				t.Fatal(err)
+			}
+			targetRecords := sessionbinding.Bindings{"00000000000000000other": {CreatedAt: record.CreatedAt}}
+			if strings.HasPrefix(mode, "already bound") {
+				targetRecords = sessionbinding.Bindings{sid: {CreatedAt: record.CreatedAt}}
+			}
+			if mode == "unready" || mode == "already bound unready" {
+				target.Status.Conditions = nil
+			}
+			if mode == "already bound paused" {
+				target.Spec.Paused = true
+			}
+			if mode == "already bound terminal" {
+				target.Status.Phase = agents.SandboxFailed
+			}
+			if mode == "already bound deleting" || mode == "already bound deleting no alternative" || mode == "deleting" {
+				timestamp := metav1.Now()
+				target.DeletionTimestamp = &timestamp
+				target.Finalizers = []string{"test/retain"}
+			}
+			if mode == "unready" || mode == "stale available" || mode == "preferred available" || mode == "deleting" || mode == "draining" {
+				targetRecords = sessionbinding.Bindings{}
+			}
+			target.Annotations, err = sessionbinding.Encode(nil, targetRecords)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "draining" {
+				target.Annotations[sessionbinding.StateAnnotation] = stateDraining
+			}
+			if mode == "storage full" {
+				size := 0
+				for key, value := range target.Annotations {
+					size += len(key) + len(value)
+				}
+				const paddingKey = "example.com/padding"
+				target.Annotations[paddingKey] = strings.Repeat("x", sessionbinding.MaxAnnotationBytes-size-len(paddingKey)-40)
+			}
+			if mode == "unrelated duplicate" {
+				next.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{sid: {CreatedAt: record.CreatedAt}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "no alternative" || mode == "already bound deleting no alternative" {
+				next.Status.Conditions = nil
+			}
+			objects := []client.Object{parent, source, next}
+			if mode != "missing" {
+				objects = append(objects, target)
+			}
+			if mode == "already bound starts deleting" {
+				target.Finalizers = append(target.Finalizers, "test/retain")
+			}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					if mode == "already bound starts deleting" && obj.GetName() == target.Name {
+						if err := c.Delete(ctx, obj); err != nil {
+							return err
+						}
+						return c.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+					}
+					return nil
+				},
+			}).Build()
+			var list agents.SandboxList
+			if err := c.List(t.Context(), &list); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "stale full" || mode == "stale available" {
+				var current agents.Sandbox
+				if err := c.Get(t.Context(), client.ObjectKeyFromObject(target), &current); err != nil {
+					t.Fatal(err)
+				}
+				records := sessionbinding.Bindings{}
+				if mode == "stale available" {
+					records[sid] = sessionbinding.Record{CreatedAt: record.CreatedAt}
+				}
+				current.Annotations, err = sessionbinding.Encode(nil, records)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Update(t.Context(), &current); err != nil {
+					t.Fatal(err)
+				}
+			}
+			changed, pending, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, list.Items)
+			if !pending {
+				t.Fatal("lost migration task")
+			}
+			if mode == "stale available" {
+				require.True(t, apierrors.IsConflict(err), "stale target must return a conflict: %v", err)
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			var current agents.Sandbox
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), &current); err != nil {
+				t.Fatal(err)
+			}
+			records, err := sessionbinding.Decode(current.Annotations)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "stale available", "already bound starts deleting":
+				if !changed || records[sid] != record {
+					t.Fatalf("conflicting write changed migration target: %+v", records)
+				}
+			case "no alternative", "already bound deleting no alternative":
+				if changed || records[sid] != record {
+					t.Fatalf("no alternative lost hint: %+v", records)
+				}
+			default:
+				if !changed || len(records) != 0 {
+					t.Fatalf("source not cleaned after recovery: %+v", records)
+				}
+				chosen := next
+				if strings.HasPrefix(mode, "already bound") && mode != "already bound deleting" && mode != "already bound terminal" || mode == "preferred available" {
+					chosen = target
+				}
+				if err := c.Get(t.Context(), client.ObjectKeyFromObject(chosen), &current); err != nil {
+					t.Fatal(err)
+				}
+				active, err := sessionbinding.Decode(current.Annotations)
+				if err != nil || active[sid].CreatedAt != record.CreatedAt || active[sid].Phase != "" {
+					t.Fatalf("recovery target=%+v err=%v", active, err)
+				}
+				if mode == "deleting" || mode == "draining" {
+					if err := c.Get(t.Context(), client.ObjectKeyFromObject(target), &current); err != nil {
+						t.Fatal(err)
+					}
+					records, err := sessionbinding.Decode(current.Annotations)
+					if err != nil || len(records) != 0 {
+						t.Fatalf("retiring target accepted binding: %+v err=%v", records, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRebindingBatchProgress(t *testing.T) {
+	for _, mode := range []string{"success", "conflict", "error"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := serving(4)
+			var objects []client.Object
+			for i := 0; i < 2; i++ {
+				source := member(parent, fmt.Sprintf("source-%d", i))
+				target := member(parent, fmt.Sprintf("target-%d", i))
+				// Distinct sessions avoid a duplicate binding across independent tasks.
+				id := fmt.Sprintf("%021d%d", 0, i)
+				record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving, TargetSandboxUID: string(target.UID)}
+				var err error
+				source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: record})
+				if err != nil {
+					t.Fatal(err)
+				}
+				target.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: {CreatedAt: record.CreatedAt}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				objects = append(objects, source, target)
+			}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if obj.GetName() == "source-0" {
+					if mode == "conflict" {
+						return apierrors.NewConflict(agents.GroupVersion.WithResource("sandboxs").GroupResource(), obj.GetName(), errors.New("concurrent write"))
+					}
+					if mode == "error" {
+						return errors.New("patch failed")
+					}
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			}}).Build()
+			var snapshot agents.SandboxList
+			if err := c.List(t.Context(), &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			changed, pending, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, snapshot.Items)
+			if !changed || !pending {
+				t.Fatalf("lost batch progress: changed=%v pending=%v err=%v", changed, pending, err)
+			}
+			if (err != nil) != (mode != "success") {
+				t.Fatalf("unexpected batch error: %v", err)
+			}
+			for i := 0; i < 2; i++ {
+				var source agents.Sandbox
+				if err := c.Get(t.Context(), client.ObjectKey{Namespace: parent.Namespace, Name: fmt.Sprintf("source-%d", i)}, &source); err != nil {
+					t.Fatal(err)
+				}
+				records, err := sessionbinding.Decode(source.Annotations)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := 0
+				if i == 0 && mode != "success" {
+					want = 1
+				}
+				if len(records) != want {
+					t.Fatalf("source %d: got %d bindings, want %d", i, len(records), want)
+				}
+			}
+		})
+	}
+}
+
+func TestRebindingSkipsInvalidMemberBindings(t *testing.T) {
+	for _, mode := range []string{"migration", "duplicate repair"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := serving(3)
+			const id = "000000000000000session"
+			source, target, broken := member(parent, "source"), member(parent, "target"), member(parent, "broken")
+			for _, box := range []*agents.Sandbox{target, broken} {
+				box.Status.Phase = agents.SandboxRunning
+				box.Status.PodInfo.PodIP = "10.0.0.2"
+				box.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
+			}
+			record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z"}
+			if mode == "migration" {
+				record.Phase, record.TargetSandboxUID = sessionbinding.Moving, string(target.UID)
+			} else {
+				var err error
+				target.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: record})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var err error
+			source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: record})
+			if err != nil {
+				t.Fatal(err)
+			}
+			broken.Annotations = map[string]string{sessionbinding.BindingsAnnotation: "invalid"}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source, target, broken).WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if obj.GetName() == broken.Name {
+						t.Fatal("corrupt binding member was used as a target or overwritten")
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+			var list agents.SandboxList
+			if err := c.List(t.Context(), &list); err != nil {
+				t.Fatal(err)
+			}
+			r := NewReconciler(c)
+			var pending bool
+			if mode == "duplicate repair" {
+				pending, err = r.reconcileDuplicateBindings(t.Context(), parent, list.Items)
+			} else {
+				_, pending, err = r.reconcileRebindings(t.Context(), parent, list.Items)
+			}
+			if err != nil || !pending {
+				t.Fatalf("healthy bindings blocked: pending=%v err=%v", pending, err)
+			}
+			for _, box := range []*agents.Sandbox{source, target, broken} {
+				var current agents.Sandbox
+				if err := c.Get(t.Context(), client.ObjectKeyFromObject(box), &current); err != nil {
+					t.Fatal(err)
+				}
+				if box == broken {
+					if current.Annotations[sessionbinding.BindingsAnnotation] != "invalid" {
+						t.Fatal("corrupt annotation was reset")
+					}
+					continue
+				}
+				records, err := sessionbinding.Decode(current.Annotations)
+				if err != nil || (box == target && (records[id].Phase != "" || records[id].CreatedAt != record.CreatedAt)) || box == source && len(records) != 0 {
+					t.Fatalf("%s bindings=%v err=%v", box.Name, records, err)
+				}
+			}
+		})
+	}
+}
+
+func TestExpiredMigrationDoesNotAdvance(t *testing.T) {
+	parent := serving(2)
+	parent.Spec.SessionPolicy.ExpireAfterCreation = "1h"
+	source, target := member(parent, "source"), member(parent, "target")
+	target.Status.Phase = agents.SandboxRunning
+	target.Status.PodInfo.PodIP = "10.0.0.2"
+	target.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
+	var err error
+	source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{"000000000000000session": {CreatedAt: time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339), Phase: sessionbinding.Moving, TargetSandboxUID: string(target.UID)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(parent, source, target).Build()
+	var snapshot agents.SandboxList
+	if err := c.List(t.Context(), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	changed, _, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, snapshot.Items)
+	if err != nil || changed {
+		t.Fatalf("expired migration advanced: changed=%v err=%v", changed, err)
+	}
+	var current agents.Sandbox
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(target), &current); err != nil {
+		t.Fatal(err)
+	}
+	records, err := sessionbinding.Decode(current.Annotations)
+	if err != nil || len(records) != 0 {
+		t.Fatalf("expired target written: %v %v", records, err)
+	}
+}
+
+func TestRebindingSingleReconcile(t *testing.T) {
+	for _, mode := range []string{"same source", "same source shared target", "shared target", "independent sources", "partial error", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := serving(4)
+			limit := int32(1)
+			if mode == "same source shared target" {
+				limit = 2
+			}
+			parent.Spec.SessionPolicy.MaxSessionsPerSandbox = &limit
+			var objects []client.Object
+			var sources []*agents.Sandbox
+			for i := 0; i < 2; i++ {
+				source := member(parent, fmt.Sprintf("source-%d", i))
+				if strings.HasPrefix(mode, "same source") && i == 1 {
+					source = sources[0]
+				}
+				records, err := sessionbinding.Decode(source.Annotations)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if records == nil {
+					records = sessionbinding.Bindings{}
+				}
+				record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving}
+				if mode == "independent sources" {
+					record.TargetSandboxUID = fmt.Sprintf("target-%d-uid", i)
+				}
+				records[fmt.Sprintf("%022d", i)] = record
+				source.Annotations, err = sessionbinding.Encode(source.Annotations, records)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.HasPrefix(mode, "same source") || i == 0 {
+					sources = append(sources, source)
+				}
+				target := member(parent, fmt.Sprintf("target-%d", i))
+				target.Status.Phase = agents.SandboxRunning
+				target.Status.PodInfo.PodIP = "10.0.0.2"
+				target.Status.Conditions = []metav1.Condition{{Type: string(agents.SandboxConditionReady), Status: metav1.ConditionTrue}}
+				if (mode != "shared target" && mode != "same source shared target") || i == 0 {
+					objects = append(objects, target)
+				}
+			}
+			for _, source := range sources {
+				objects = append(objects, source)
+			}
+			entered := make(chan struct{}, 2)
+			release := make(chan struct{})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if mode == "canceled" {
+				cancel()
+			}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if strings.HasPrefix(obj.GetName(), "target-") && mode == "partial error" {
+					return errors.New("target write rejected")
+				}
+				if strings.HasPrefix(obj.GetName(), "source-") && (mode == "shared target" || mode == "independent sources") {
+					records, err := sessionbinding.Decode(obj.(*agents.Sandbox).Annotations)
+					if err != nil {
+						return err
+					}
+					for _, record := range records {
+						if record.TargetSandboxUID == "" || mode == "independent sources" {
+							entered <- struct{}{}
+							select {
+							case <-release:
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+							break
+						}
+					}
+				}
+				if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+					return err
+				}
+				// Model admission changing more than the RV in the successful response.
+				if strings.HasPrefix(mode, "same source") && strings.HasPrefix(obj.GetName(), "source-") {
+					obj.SetAnnotations(maps.Clone(obj.GetAnnotations()))
+					obj.GetAnnotations()["example.com/admitted"] = "retained"
+					return c.Update(ctx, obj)
+				}
+				return nil
+			}}).Build()
+			if mode == "shared target" || mode == "independent sources" {
+				go func() {
+					for range 2 {
+						select {
+						case <-entered:
+						case <-ctx.Done():
+							return
+						}
+					}
+					close(release)
+				}()
+			}
+			var list agents.SandboxList
+			if err := c.List(t.Context(), &list); err != nil {
+				t.Fatal(err)
+			}
+			changed, pending, err := NewReconciler(c).reconcileRebindings(ctx, parent, list.Items)
+			if !pending || changed != (mode != "canceled") || (err != nil) != (mode == "partial error" || mode == "canceled" || mode == "shared target") {
+				t.Fatalf("changed=%v pending=%v err=%v", changed, pending, err)
+			}
+			if err := c.List(t.Context(), &list); err != nil {
+				t.Fatal(err)
+			}
+			active, moving := 0, 0
+			for _, box := range list.Items {
+				if strings.HasPrefix(mode, "same source") && strings.HasPrefix(box.Name, "source-") && box.Annotations["example.com/admitted"] != "retained" {
+					t.Fatal("lost complete patch response")
+				}
+				records, err := sessionbinding.Decode(box.Annotations)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, record := range records {
+					if record.Phase == sessionbinding.Moving {
+						moving++
+					} else {
+						active++
+					}
+				}
+			}
+			wantActive, wantMoving := 2, 0
+			if mode == "shared target" {
+				wantActive, wantMoving = 1, 1
+			}
+			if mode == "partial error" || mode == "canceled" {
+				wantActive, wantMoving = 0, 2
+			}
+			if active != wantActive || moving != wantMoving {
+				t.Fatalf("active=%d moving=%d, want %d/%d", active, moving, wantActive, wantMoving)
+			}
+		})
+	}
+}
+
+func TestRebindingConcurrencyBoundAndCancellation(t *testing.T) {
+	parent := serving(24)
+	var objects []client.Object
+	for i := range 12 {
+		source, target := member(parent, fmt.Sprintf("source-%d", i)), member(parent, fmt.Sprintf("target-%d", i))
+		id := fmt.Sprintf("%022d", i)
+		var err error
+		source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: {CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving, TargetSandboxUID: string(target.UID)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		target.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: {CreatedAt: "2026-11-18T10:00:00Z"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		objects = append(objects, source, target)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var mu sync.Mutex
+	active, peak, calls := 0, 0, 0
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+		mu.Lock()
+		active++
+		calls++
+		if active > peak {
+			peak = active
+		}
+		if active == 10 {
+			cancel()
+		}
+		mu.Unlock()
+		<-ctx.Done()
+		mu.Lock()
+		active--
+		mu.Unlock()
+		return ctx.Err()
+	}}).Build()
+	var list agents.SandboxList
+	if err := c.List(t.Context(), &list); err != nil {
+		t.Fatal(err)
+	}
+	changed, pending, err := NewReconciler(c).reconcileRebindings(ctx, parent, list.Items)
+	if changed || !pending || !errors.Is(err, context.Canceled) || peak != 10 || calls != 10 || active != 0 {
+		t.Fatalf("changed=%v pending=%v err=%v peak=%d calls=%d active=%d", changed, pending, err, peak, calls, active)
+	}
+}
+
+func TestRebindingRepairsLateActiveWrite(t *testing.T) {
+	for _, mode := range []string{"late write", "reverse snapshot", "stale loser", "stale winner", "lost cleanup response", "deleting lower UID", "terminal lower UID", "unready lower UID", "winner deleting in response"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := serving(3)
+			const id = "000000000000000session"
+			winner, loser := member(parent, "a-winner"), member(parent, "z-loser")
+			for i, box := range []*agents.Sandbox{winner, loser} {
+				var err error
+				box.Annotations, err = sessionbinding.Encode(map[string]string{"example.com/keep": "yes"}, sessionbinding.Bindings{id: {CreatedAt: "2026-11-18T10:00:00Z"}, fmt.Sprintf("%022d", i+1): {CreatedAt: "2026-11-18T10:00:00Z"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if strings.HasSuffix(mode, "lower UID") {
+				loser.Status.Phase = agents.SandboxRunning
+				loser.Status.PodInfo.PodIP = "10.0.0.2"
+				loser.Status.Conditions = []metav1.Condition{{Type: string(agents.SandboxConditionReady), Status: metav1.ConditionTrue}}
+				switch mode {
+				case "deleting lower UID":
+					now := metav1.Now()
+					winner.DeletionTimestamp = &now
+					winner.Finalizers = []string{"test/retain"}
+				case "terminal lower UID":
+					winner.Status.Phase = agents.SandboxFailed
+				}
+				winner, loser = loser, winner
+			}
+			if mode == "winner deleting in response" {
+				winner.Finalizers = []string{"test/retain"}
+			}
+			// The source has already been cleaned. A late old-target write now
+			// leaves two Active copies, so repair cannot depend on Moving records.
+			lost := false
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(winner, loser).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+					return err
+				}
+				if mode == "winner deleting in response" && obj.GetName() == winner.Name {
+					if err := c.Delete(ctx, obj); err != nil {
+						return err
+					}
+					return c.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+				}
+				if mode == "lost cleanup response" && obj.GetName() == loser.Name && !lost {
+					lost = true
+					return context.DeadlineExceeded
+				}
+				return nil
+			}}).Build()
+			var list agents.SandboxList
+			if err := c.List(t.Context(), &list); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "reverse snapshot" {
+				slices.Reverse(list.Items)
+			}
+			if mode == "stale loser" || mode == "stale winner" {
+				box := loser.DeepCopy()
+				if mode == "stale winner" {
+					box = winner.DeepCopy()
+				}
+				if err := c.Get(t.Context(), client.ObjectKeyFromObject(box), box); err != nil {
+					t.Fatal(err)
+				}
+				box.Annotations["example.com/concurrent"] = "keep"
+				if err := c.Update(t.Context(), box); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pending, err := NewReconciler(c).reconcileDuplicateBindings(t.Context(), parent, list.Items)
+			if !pending || (err != nil) != (mode == "lost cleanup response" || mode == "stale loser" || mode == "stale winner") {
+				t.Fatalf("pending=%v err=%v", pending, err)
+			}
+			var current agents.Sandbox
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(winner), &current); err != nil {
+				t.Fatal(err)
+			}
+			records, err := sessionbinding.Decode(current.Annotations)
+			if err != nil || len(records) != 2 {
+				t.Fatalf("winner changed: %v %v", records, err)
+			}
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(loser), &current); err != nil {
+				t.Fatal(err)
+			}
+			records, err = sessionbinding.Decode(current.Annotations)
+			if err != nil || current.Annotations["example.com/keep"] != "yes" {
+				t.Fatal("loser unrelated state lost")
+			}
+			_, exists := records[id]
+			if exists != (mode == "stale loser" || mode == "stale winner" || mode == "winner deleting in response") {
+				t.Fatalf("loser=%v", records)
+			}
+		})
+	}
+}
+
+func TestRebindingRetargetLateWriteAfterSourceCleanup(t *testing.T) {
+	parent := serving(3)
+	const id = "000000000000000session"
+	source, oldTarget, newTarget := member(parent, "source"), member(parent, "a-old"), member(parent, "z-new")
+	record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving, TargetSandboxUID: string(oldTarget.UID)}
+	var err error
+	source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: record})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newTarget.Status.Phase = agents.SandboxRunning
+	newTarget.Status.PodInfo.PodIP = "10.0.0.2"
+	newTarget.Status.Conditions = []metav1.Condition{{Type: string(agents.SandboxConditionReady), Status: metav1.ConditionTrue}}
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source, oldTarget, newTarget).Build()
+	var list agents.SandboxList
+	if err := c.List(t.Context(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if changed, pending, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, list.Items); err != nil || !changed || !pending {
+		t.Fatalf("migration=%v/%v %v", changed, pending, err)
+	}
+	var current agents.Sandbox
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), &current); err != nil {
+		t.Fatal(err)
+	}
+	records, err := sessionbinding.Decode(current.Annotations)
+	if err != nil || len(records) != 0 {
+		t.Fatalf("source not cleaned before late write: %v %v", records, err)
+	}
+	// A delayed write from an earlier decision appears only after source cleanup.
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(oldTarget), &current); err != nil {
+		t.Fatal(err)
+	}
+	current.Annotations, err = sessionbinding.Encode(current.Annotations, sessionbinding.Bindings{id: {CreatedAt: record.CreatedAt}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Update(t.Context(), &current); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.List(t.Context(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := NewReconciler(c).reconcileDuplicateBindings(t.Context(), parent, list.Items); err != nil || !pending {
+		t.Fatalf("repair pending=%v err=%v", pending, err)
+	}
+	for _, box := range []*agents.Sandbox{source, oldTarget, newTarget} {
+		if err := c.Get(t.Context(), client.ObjectKeyFromObject(box), &current); err != nil {
+			t.Fatal(err)
+		}
+		records, err := sessionbinding.Decode(current.Annotations)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 0
+		if box == newTarget {
+			want = 1
+		}
+		if len(records) != want {
+			t.Fatalf("%s bindings=%v", box.Name, records)
+		}
+	}
+}
+
+func TestReconcileDuplicateBindingsByAffinity(t *testing.T) {
+	for _, tc := range []struct {
+		affinity string
+		phase    agents.SandboxPhase
+	}{
+		{bestEffortAffinity, agents.SandboxFailed},
+		{strictAffinity, agents.SandboxFailed},
+		{bestEffortAffinity, agents.SandboxRunning},
+		{strictAffinity, agents.SandboxRunning},
+	} {
+		t.Run(tc.affinity+"/"+string(tc.phase), func(t *testing.T) {
+			parent := serving(2)
+			const id = "000000000000000session"
+			boxes := []*agents.Sandbox{member(parent, "a-old"), member(parent, "b-old")}
+			objects := []client.Object{parent}
+			for _, box := range boxes {
+				box.Status.Phase = tc.phase
+				if tc.phase == agents.SandboxRunning {
+					readyRetentionMember(box)
+				}
+				var err error
+				box.Annotations, err = sessionbinding.Encode(map[string]string{"example.com/keep": "yes"}, sessionbinding.Bindings{id: {CreatedAt: "2026-11-18T10:00:00Z"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				objects = append(objects, box)
+			}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				WithStatusSubresource(parent).WithObjects(objects...).Build()
+			// BestEffort can leave late Active copies before switching to Strict.
+			parent.Spec.SessionPolicy.Affinity = tc.affinity
+			require.NoError(t, c.Update(t.Context(), parent))
+			r := NewReconciler(c)
+			for round := 0; round < 2; round++ {
+				reconcile(t, r, parent)
+			}
+			for i, box := range boxes {
+				var current agents.Sandbox
+				if err := c.Get(t.Context(), client.ObjectKeyFromObject(box), &current); err != nil {
+					t.Fatal(err)
+				}
+				records, err := sessionbinding.Decode(current.Annotations)
+				if err != nil || len(records) != 1-i || current.Annotations["example.com/keep"] != "yes" {
+					t.Fatalf("%s bindings=%v err=%v", box.Name, records, err)
+				}
+				if i == 0 && records[id].Phase != "" {
+					t.Fatal("duplicate repair must not initiate migration")
+				}
+			}
+			if tc.phase == agents.SandboxRunning {
+				store := kubernetes.NewStore(c, func() bool { return true })
+				admitted, err := store.GetSessionService(t.Context(), parent.Namespace, parent.Name)
+				require.NoError(t, err)
+				route, err := allocator.New(store).Resolve(t.Context(), admitted, id)
+				require.NoError(t, err, "duplicate repair must restore routing under either affinity")
+				require.Equal(t, boxes[0].Name, route.Name)
+			}
+		})
+	}
+}
+
+func TestRebindingDuplicateSessionsShareMembers(t *testing.T) {
+	for _, duplicates := range []bool{true, false} {
+		name := "duplicates"
+		if !duplicates {
+			name = "no duplicates"
+		}
+		t.Run(name, func(t *testing.T) {
+			parent := serving(3)
+			winner, loser, unrelated := member(parent, "a-winner"), member(parent, "z-loser"), member(parent, "unrelated")
+			const first = "0000000000000000000001"
+			const second = "0000000000000000000002"
+			const unique = "0000000000000000000003"
+			record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z"}
+			var err error
+			winner.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{first: record, second: record})
+			require.NoError(t, err)
+			loserRecords := sessionbinding.Bindings{unique: record}
+			if duplicates {
+				loserRecords[first], loserRecords[second] = record, record
+			}
+			loser.Annotations, err = sessionbinding.Encode(map[string]string{"example.com/keep": "yes"}, loserRecords)
+			require.NoError(t, err)
+			unrelated.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{"0000000000000000000004": record})
+			require.NoError(t, err)
+			patches := map[string]int{}
+			lastVersion := map[string]string{winner.Name: winner.ResourceVersion, loser.Name: loser.ResourceVersion}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(winner, loser, unrelated).
+				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					require.True(t, duplicates, "a legal snapshot without duplicates must perform no writes")
+					require.NotEqual(t, unrelated.Name, obj.GetName(), "unique-only members must not participate in repair")
+					data, err := patch.Data(obj)
+					require.NoError(t, err)
+					var payload struct {
+						Metadata struct {
+							ResourceVersion string `json:"resourceVersion"`
+						} `json:"metadata"`
+					}
+					require.NoError(t, json.Unmarshal(data, &payload))
+					require.Equal(t, lastVersion[obj.GetName()], payload.Metadata.ResourceVersion, "sessions sharing a member must reuse the latest confirmed RV")
+					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					lastVersion[obj.GetName()] = obj.GetResourceVersion()
+					patches[obj.GetName()]++
+					return nil
+				}}).Build()
+			var snapshot agents.SandboxList
+			require.NoError(t, c.List(t.Context(), &snapshot))
+			before := snapshot.DeepCopy()
+			pending, err := NewReconciler(c).reconcileDuplicateBindings(t.Context(), parent, snapshot.Items)
+			require.NoError(t, err)
+			require.Equal(t, duplicates, pending)
+			require.Equal(t, before, &snapshot, "repair must never mutate the outer read-only member snapshot")
+			if duplicates {
+				require.Equal(t, map[string]int{winner.Name: 2, loser.Name: 2}, patches, "both duplicate sessions must reuse each participant's private view")
+			} else {
+				require.Empty(t, patches)
+			}
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(loser), loser))
+			remaining, err := sessionbinding.Decode(loser.Annotations)
+			require.NoError(t, err)
+			require.Equal(t, sessionbinding.Bindings{unique: record}, remaining)
+			require.Equal(t, "yes", loser.Annotations["example.com/keep"])
+		})
+	}
+}
+
+func TestRebindingMultipleMovingSourcesConverge(t *testing.T) {
+	for _, mode := range []string{"different hints", "missing hints", "no alternative", "late active"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := serving(4)
+			const id = "000000000000000session"
+			a, b, target := member(parent, "a-source"), member(parent, "b-source"), member(parent, "target")
+			for i, source := range []*agents.Sandbox{a, b} {
+				// Both journals are otherwise eligible members: neither may be
+				// selected as a destination or overwritten by the other source.
+				source.Status.Phase = agents.SandboxRunning
+				source.Status.PodInfo.PodIP = "10.0.0.3"
+				source.Status.Conditions = []metav1.Condition{{Type: string(agents.SandboxConditionReady), Status: metav1.ConditionTrue}}
+				record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving}
+				if mode == "different hints" {
+					record.TargetSandboxUID = []string{string(b.UID), "missing-target"}[i]
+				}
+				var err error
+				source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: record})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			target.Status.Phase = agents.SandboxRunning
+			target.Status.PodInfo.PodIP = "10.0.0.2"
+			target.Status.Conditions = []metav1.Condition{{Type: string(agents.SandboxConditionReady), Status: metav1.ConditionTrue}}
+			if mode == "no alternative" {
+				target.Status.Conditions = nil
+			}
+			if mode == "late active" {
+				var err error
+				target.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: {CreatedAt: "2026-11-18T10:00:00Z"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(a, b, target).Build()
+			for round := range 5 {
+				var snapshot agents.SandboxList
+				if err := c.List(t.Context(), &snapshot); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, snapshot.Items); err != nil && !apierrors.IsConflict(err) {
+					t.Fatal(err)
+				}
+				if round == 0 && mode != "late active" {
+					var current agents.Sandbox
+					if err := c.Get(t.Context(), client.ObjectKeyFromObject(b), &current); err != nil {
+						t.Fatal(err)
+					}
+					records, err := sessionbinding.Decode(current.Annotations)
+					if err != nil || records[id].Phase != sessionbinding.Moving {
+						t.Fatalf("noncanonical journal overwritten: %v %v", records, err)
+					}
+				}
+			}
+			var snapshot agents.SandboxList
+			if err := c.List(t.Context(), &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			active, moving := 0, 0
+			for _, box := range snapshot.Items {
+				records, err := sessionbinding.Decode(box.Annotations)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if record, ok := records[id]; ok {
+					if record.Phase == "" {
+						active++
+					} else {
+						moving++
+					}
+				}
+			}
+			wantActive, wantMoving := 1, 0
+			if mode == "no alternative" {
+				wantActive, wantMoving = 0, 2
+			}
+			if active != wantActive || moving != wantMoving {
+				t.Fatalf("active=%d moving=%d, want %d/%d", active, moving, wantActive, wantMoving)
+			}
+		})
+	}
+}
+
+func TestRebindingCleanupResult(t *testing.T) {
+	for _, mode := range []string{"source gone", "cleanup conflict", "cleanup unknown", "target not found"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := serving(2)
+			source, target := member(parent, "source"), member(parent, "target")
+			const first = "0000000000000000000001"
+			const second = "0000000000000000000002"
+			record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving}
+			var err error
+			source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{first: record, second: record})
+			if err != nil {
+				t.Fatal(err)
+			}
+			target.Status.Phase = agents.SandboxRunning
+			target.Status.PodInfo.PodIP = "10.0.0.2"
+			target.Status.Conditions = []metav1.Condition{{Type: string(agents.SandboxConditionReady), Status: metav1.ConditionTrue}}
+			targetWritten, targetCalls := false, 0
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source, target).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if obj.GetName() == target.Name {
+					targetCalls++
+					if mode == "target not found" {
+						return apierrors.NewNotFound(agents.GroupVersion.WithResource("sandboxes").GroupResource(), target.Name)
+					}
+					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					targetWritten = true
+					if mode == "source gone" {
+						var current agents.Sandbox
+						if err := c.Get(ctx, client.ObjectKeyFromObject(source), &current); err != nil {
+							return err
+						}
+						current.Finalizers = nil
+						if err := c.Update(ctx, &current); err != nil {
+							return err
+						}
+						return c.Delete(ctx, &current)
+					}
+					return nil
+				}
+				if targetWritten {
+					if mode == "cleanup conflict" {
+						return apierrors.NewConflict(agents.GroupVersion.WithResource("sandboxes").GroupResource(), source.Name, errors.New("concurrent write"))
+					}
+					if mode == "cleanup unknown" {
+						return context.DeadlineExceeded
+					}
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			}}).Build()
+			var snapshot agents.SandboxList
+			if err := c.List(t.Context(), &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			bindings, sources := collectBindingMigrations(t.Context(), parent, snapshot.Items)
+			if len(sources) != 1 {
+				t.Fatalf("sources=%v", sources)
+			}
+			changed, err := NewReconciler(c).reconcileSourceBindings(t.Context(), parent, sources[0], bindings)
+			if !changed || targetCalls != 1 {
+				t.Fatalf("changed=%v target calls=%d err=%v", changed, targetCalls, err)
+			}
+			var current agents.Sandbox
+			if getErr := c.Get(t.Context(), client.ObjectKeyFromObject(target), &current); getErr != nil {
+				t.Fatal(getErr)
+			}
+			records, decodeErr := sessionbinding.Decode(current.Annotations)
+			if decodeErr != nil {
+				t.Fatal(decodeErr)
+			}
+			if mode == "target not found" {
+				if len(records) != 0 {
+					t.Fatalf("failed target unexpectedly bound: %v", records)
+				}
+			} else if len(records) != 1 || records[first].CreatedAt != record.CreatedAt || records[first].Phase != "" {
+				t.Fatalf("confirmed target binding lost or extra session processed: %v", records)
+			}
+			switch mode {
+			case "source gone":
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "cleanup conflict":
+				if !apierrors.IsConflict(err) {
+					t.Fatalf("lost conflict: %v", err)
+				}
+			case "cleanup unknown":
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("lost unknown outcome: %v", err)
+				}
+			case "target not found":
+				if !apierrors.IsNotFound(err) {
+					t.Fatalf("target failure hidden: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestBindingPatchProgress(t *testing.T) {
+	for _, mode := range []string{"success", "rejected", "invalid response"} {
+		t.Run(mode, func(t *testing.T) {
+			source := member(serving(1), "source")
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source).WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if mode == "rejected" {
+						return apierrors.NewConflict(agents.Resource("sandboxes"), obj.GetName(), errors.New("stale snapshot"))
+					}
+					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					if mode == "invalid response" {
+						obj.SetAnnotations(map[string]string{sessionbinding.BindingsAnnotation: "invalid"})
+					}
+					return nil
+				},
+			}).Build()
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), source); err != nil {
+				t.Fatal(err)
+			}
+			records := sessionbinding.Bindings{"000000000000000session": {CreatedAt: "2026-11-18T10:00:00Z"}}
+			migration := bindingMigration{reconciler: NewReconciler(c), source: source, bindings: map[*agents.Sandbox]sessionbinding.Bindings{source: {}}}
+			err := migration.patchAndObserve(t.Context(), source, records)
+			wantPatched := mode != "rejected"
+			if (err != nil) != (mode != "success") || migration.changed != wantPatched || migration.sourceConfirmed != wantPatched {
+				t.Fatalf("changed=%t confirmed=%t err=%v", migration.changed, migration.sourceConfirmed, err)
+			}
+			if mode == "success" && !reflect.DeepEqual(migration.bindings[source], records) {
+				t.Fatalf("view=%v", migration.bindings[source])
+			}
+		})
+	}
+}
+
+func TestConfirmedTargetCompletesMigrationAfterBecomingNotReady(t *testing.T) {
+	parent := serving(1)
+	source, target := member(parent, "source"), member(parent, "target")
+	readyRetentionMember(source)
+	readyRetentionMember(target)
+	const id = "000000000000000000000s"
+	const createdAt = "2026-11-18T10:00:00Z"
+	var err error
+	source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: {
+		CreatedAt: createdAt, Phase: sessionbinding.Moving, TargetSandboxUID: string(target.UID),
+	}})
+	require.NoError(t, err)
+	target.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: {CreatedAt: createdAt}})
+	require.NoError(t, err)
+	now := metav1.Now()
+	source.DeletionTimestamp = &now
+	target.Status.Conditions = nil
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+		WithStatusSubresource(parent).WithObjects(parent, source, target).Build()
+
+	for range 3 {
+		reconcile(t, NewReconciler(c), parent)
+	}
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), &agents.Sandbox{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("confirmed NotReady target did not release source: %v", err)
+	}
+}
+
+func TestDeletingMemberUnknownTargetWriteRetainsFinalizer(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		name := "unknown write without commit"
+		if committed {
+			name = "committed response lost"
+		}
+		t.Run(name, func(t *testing.T) {
+			parent := serving(1)
+			source, target := member(parent, "source"), member(parent, "target")
+			readyRetentionMember(target)
+			now := metav1.Now()
+			source.DeletionTimestamp = &now
+			const id = "000000000000000000000s"
+			record := sessionbinding.Record{CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+			var err error
+			source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: record})
+			require.NoError(t, err)
+			base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				WithStatusSubresource(parent).WithObjects(parent, source, target).Build()
+			unknown := true
+			c := interceptor.NewClient(base, interceptor.Funcs{Patch: func(ctx context.Context, underlying client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if unknown && obj.GetName() == target.Name {
+					if committed {
+						if err := underlying.Patch(ctx, obj, patch, opts...); err != nil {
+							return err
+						}
+					}
+					return context.DeadlineExceeded
+				}
+				return underlying.Patch(ctx, obj, patch, opts...)
+			}})
+			r := NewReconciler(c)
+			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			var retained agents.Sandbox
+			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(source), &retained))
+			records, err := sessionbinding.Decode(retained.Annotations)
+			require.NoError(t, err)
+			require.Equal(t, sessionbinding.Moving, records[id].Phase)
+			require.True(t, hasSessionRetention(&retained))
+			unknown = false
+			r = NewReconciler(c)
+			for range 4 {
+				reconcile(t, r, parent)
+			}
+			require.True(t, apierrors.IsNotFound(base.Get(t.Context(), client.ObjectKeyFromObject(source), &agents.Sandbox{})))
+			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(target), target))
+			records, err = sessionbinding.Decode(target.Annotations)
+			require.NoError(t, err)
+			require.Equal(t, record, records[id])
+		})
+	}
+}

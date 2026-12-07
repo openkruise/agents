@@ -52,10 +52,10 @@ type SessionService struct {
 // SessionServiceMember is one complete, versioned binding observation. Backend metadata
 // and encoding remain private.
 type SessionServiceMember struct {
-	UID, Version, Phase string
-	Route               sandboxroute.Route
-	Ready, Deleting     bool
-	Bindings            sessionbinding.Bindings
+	UID, Version, Phase       string
+	Route                     sandboxroute.Route
+	Ready, Deleting, Draining bool
+	Bindings                  sessionbinding.Bindings
 }
 
 // SessionServiceSnapshot collects cached observations, not an atomic read of the parent

@@ -118,6 +118,7 @@ func TestSessionServiceAllocationLeastSessionsAndAffinity(t *testing.T) {
 	for _, tt := range []struct {
 		name, affinity, phase                           string
 		paused, expired, busyAlternative, noAlternative bool
+		draining                                        bool
 		projectedState                                  string
 		ready                                           bool
 		bound                                           bool
@@ -126,6 +127,11 @@ func TestSessionServiceAllocationLeastSessionsAndAffinity(t *testing.T) {
 	}{
 		{name: "least sessions", ready: true, want: "second"},
 		{name: "strict reuses despite lower capacity", affinity: "Strict", ready: true, bound: true, want: "first"},
+		{name: "strict draining reuses existing", affinity: "Strict", ready: true, draining: true, bound: true, want: "first"},
+		{name: "best effort draining reuses existing active binding", ready: true, draining: true, bound: true, want: "first"},
+		{name: "draining skips new allocation", ready: true, draining: true, busyAlternative: true, want: "second"},
+		{name: "all draining rejects new allocation", ready: true, draining: true, noAlternative: true, reason: "NoHealthySandbox"},
+		{name: "draining not ready retains existing", ready: false, draining: true, bound: true, reason: "BoundSandboxUnavailable"},
 		{name: "best effort unavailable retains", ready: false, bound: true, reason: "BoundSandboxUnavailable"},
 		{name: "best effort new not ready skips to healthy", ready: false, busyAlternative: true, want: "second"},
 		{name: "best effort new not ready has no healthy target", ready: false, noAlternative: true, reason: "NoHealthySandbox"},
@@ -157,6 +163,9 @@ func TestSessionServiceAllocationLeastSessionsAndAffinity(t *testing.T) {
 				first.Status.Phase = agents.SandboxPhase(tt.phase)
 			}
 			first.Spec.Paused = tt.paused
+			if tt.draining {
+				first.Annotations[sessionbinding.StateAnnotation] = "draining"
+			}
 			if tt.expired {
 				shutdown := metav1.NewTime(time.Now().Add(-time.Hour))
 				first.Spec.ShutdownTime = &shutdown

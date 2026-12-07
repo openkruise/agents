@@ -32,6 +32,7 @@ const (
 	SessionServiceUIDLabel      = "agents.kruise.io/session-service-uid"
 	SessionServiceRevisionLabel = "agents.kruise.io/session-service-revision"
 	BindingsAnnotation          = "agents.kruise.io/session-bindings"
+	StateAnnotation             = "agents.kruise.io/session-service-state"
 	Moving                      = "Moving"
 	MaxRecords                  = 512
 	MaxBindingBytes             = 128 * 1024

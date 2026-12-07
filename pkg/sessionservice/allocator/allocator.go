@@ -351,7 +351,7 @@ func selectAllocationMember(snapshot session.SessionServiceSnapshot, storageFull
 		limit = sessionbinding.MaxRecords
 	}
 	for _, member := range snapshot.Members {
-		if !servingMemberAvailable(member) {
+		if member.Draining || !servingMemberAvailable(member) {
 			continue
 		}
 		hasHealthyMember = true
