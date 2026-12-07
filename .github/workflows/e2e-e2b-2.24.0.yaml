@@ -1,16 +1,11 @@
 name: E2E for E2B SDK - sdk v2.7.0 with e2b v2.24.0
 
 on:
-  push:
-    branches:
-      - master
-      - release-*
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'examples/**'
+  schedule:
+    # Nightly at 03:00 UTC, staggered after the E2B-latest suite (02:00).
+    - cron: '0 3 * * *'
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
@@ -22,7 +17,7 @@ permissions: read-all
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  # Cancel superseded PR runs; push/dispatch runs get a per-commit group so they always run.
+  # Cancel superseded PR runs; scheduled/dispatch runs get a per-commit group so they always run.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 
@@ -41,7 +36,8 @@ env:
 
 jobs:
   sandbox:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # Per-PR runs are opt-in via the test/e2e-full label; nightly and manual runs always execute.
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'test/e2e-full')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
