@@ -5,8 +5,16 @@ on:
     branches:
       - master
       - release-*
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'examples/**'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'examples/**'
   workflow_dispatch: {}
 
 # Declare default permissions as read only.
