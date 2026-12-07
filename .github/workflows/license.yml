@@ -14,8 +14,8 @@ on:
 permissions: read-all
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # Cancel superseded PR runs; push runs on master/release branches run to completion.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  # Cancel superseded PR runs; push/dispatch runs get a per-commit group so they always run.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
