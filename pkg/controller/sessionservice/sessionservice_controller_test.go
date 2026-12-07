@@ -312,9 +312,17 @@ func TestRevisionConflictDoesNotBlockBindingMaintenance(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)}); err == nil {
-				t.Fatal("expected Revision ownership conflict")
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+			if mode == "migration" {
+				require.NoError(t, err, "successful binding writes must retain their scheduled observation")
+				require.Positive(t, result.RequeueAfter)
+				require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
+			} else {
+				require.ErrorContains(t, err, "owned", "without a timer the ownership conflict remains an error")
+				require.Zero(t, result.RequeueAfter)
 			}
+			_, revisionErr := r.ensureRevision(t.Context(), parent)
+			require.ErrorContains(t, revisionErr, "owned")
 			var current agents.Sandbox
 			if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), &current); err != nil {
 				t.Fatal(err)
@@ -1195,15 +1203,29 @@ func TestBindingMaintenanceAndMemberDeletion(t *testing.T) {
 				},
 			}).Build()
 			r := NewReconciler(c)
-			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
 			bindingFailed := unknownName != "" || mode == "rejected source" || mode == "conflicting source" || mode == "missing source" || mode == "mark failure"
 			// Successful migration changes the RV used by later conditional deletions.
 			wantErr := bindingFailed || mode == "rebinding success"
-			if (err != nil) != wantErr {
-				t.Fatalf("reconcile error=%v, wantError=%v", err, wantErr)
+			if wantErr && result.RequeueAfter == 0 {
+				require.Error(t, err, "errors without an effective timer must reach controller-runtime")
+			} else {
+				require.NoError(t, err)
+				if wantErr {
+					require.Positive(t, result.RequeueAfter)
+					require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
+				}
 			}
-			if unknownName != "" && !errors.Is(err, lostResponse) {
-				t.Fatalf("lost binding error: %v", err)
+			if unknownName != "" {
+				if err != nil {
+					require.ErrorIs(t, err, lostResponse)
+				} else {
+					var currentParent agents.SessionService
+					require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(parent), &currentParent))
+					blocked := meta.FindStatusCondition(currentParent.Status.Conditions, "DrainBlocked")
+					require.NotNil(t, blocked)
+					require.Contains(t, blocked.Message, lostResponse.Error(), "scheduled retry must preserve the original Session failure in status")
+				}
 			}
 			var deletingSpare agents.Sandbox
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(spare), &deletingSpare))
@@ -1287,12 +1309,10 @@ func TestBindingErrorsDoNotBlockCapacityChangesAndPreserveStatus(t *testing.T) {
 					return c.Delete(ctx, obj, opts...)
 				},
 			}).Build()
-			_, err := NewReconciler(c).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
-			for _, cause := range lost {
-				if !errors.Is(err, cause) {
-					t.Fatalf("independent worker error lost: %v", err)
-				}
-			}
+			result, err := NewReconciler(c).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+			require.NoError(t, err)
+			require.Positive(t, result.RequeueAfter)
+			require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
 			var list agents.SandboxList
 			if err := c.List(t.Context(), &list); err != nil {
 				t.Fatal(err)
@@ -1308,6 +1328,11 @@ func TestBindingErrorsDoNotBlockCapacityChangesAndPreserveStatus(t *testing.T) {
 			if err := c.Get(t.Context(), client.ObjectKeyFromObject(parent), &current); err != nil {
 				t.Fatal(err)
 			}
+			blocked := meta.FindStatusCondition(current.Status.Conditions, "DrainBlocked")
+			require.NotNil(t, blocked)
+			for _, cause := range lost {
+				require.Contains(t, blocked.Message, cause.Error(), "independent worker failures must remain visible during scheduled retries")
+			}
 			if current.Status.Replicas != 4 {
 				t.Fatalf("unknown members were excluded from observed capacity: %+v", current.Status)
 			}
@@ -1319,6 +1344,88 @@ func readyRetentionMember(box *agents.Sandbox) {
 	box.Status.Phase = agents.SandboxRunning
 	box.Status.PodInfo.PodIP = "10.0.0.2"
 	box.Status.Conditions = []metav1.Condition{{Type: string(agents.SandboxConditionReady), Status: metav1.ConditionTrue}}
+}
+
+func TestScheduledSessionErrorsRespectCancellation(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled=%t", canceled), func(t *testing.T) {
+			parent := serving(1)
+			parent.Spec.SessionPolicy.Affinity = strictAffinity
+			parent.Spec.SessionPolicy.ExpireAfterCreation = "1h"
+			source := member(parent, "source")
+			now := time.Now().UTC()
+			var err error
+			source.Annotations, err = sessionbinding.Encode(map[string]string{sessionbinding.StateAnnotation: stateDraining}, sessionbinding.Bindings{
+				"000000000000000expired": {CreatedAt: now.Add(-2 * time.Hour).Format(time.RFC3339)},
+				"0000000000000000future": {CreatedAt: now.Format(time.RFC3339)},
+			})
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).
+				WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				WithStatusSubresource(parent).WithObjects(parent, source).
+				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if obj.GetName() == source.Name {
+						if canceled {
+							cancel()
+						}
+						return context.DeadlineExceeded
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				}}).Build()
+			result, err := NewReconciler(c).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+			if canceled {
+				require.ErrorIs(t, err, context.Canceled, "cancellation must remain an error even when an expiry timer exists")
+			} else {
+				require.NoError(t, err, "scheduled retry must remain effective despite a member-local API error")
+				require.Positive(t, result.RequeueAfter)
+				require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
+			}
+		})
+	}
+}
+
+func TestMalformedMemberDoesNotDiscardStrictExpirySchedule(t *testing.T) {
+	parent := serving(1)
+	parent.Spec.SessionPolicy.Affinity = strictAffinity
+	parent.Spec.SessionPolicy.ExpireAfterCreation = "2m"
+	broken, expiring := member(parent, "a-malformed"), member(parent, "b-expiring")
+	broken.Annotations = map[string]string{sessionbinding.StateAnnotation: stateDraining, sessionbinding.BindingsAnnotation: "{"}
+	const id = "000000000000000000000s"
+	var err error
+	expiring.Annotations, err = sessionbinding.Encode(map[string]string{sessionbinding.StateAnnotation: stateDraining}, sessionbinding.Bindings{id: {
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}})
+	require.NoError(t, err)
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).
+		WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+		WithStatusSubresource(parent).WithObjects(parent, broken, expiring).Build()
+	r := NewReconciler(c)
+	for range 2 {
+		result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+		// controller-runtime ignores RequeueAfter when err != nil; preserve an effective bounded timer.
+		require.NoError(t, err, "a persistent malformed member must not discard another member's expiry timer")
+		require.Positive(t, result.RequeueAfter)
+		require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
+	}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(parent), parent))
+	blocked := meta.FindStatusCondition(parent.Status.Conditions, "DrainBlocked")
+	require.NotNil(t, blocked)
+	require.Contains(t, blocked.Message, broken.Name)
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(expiring), expiring))
+	expiring.Annotations, err = sessionbinding.Encode(expiring.Annotations, sessionbinding.Bindings{id: {
+		CreatedAt: time.Now().Add(-3 * time.Minute).UTC().Format(time.RFC3339),
+	}})
+	require.NoError(t, err)
+	require.NoError(t, c.Update(t.Context(), expiring))
+	for range 2 {
+		reconcile(t, r, parent)
+	}
+	require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(expiring), &agents.Sandbox{})))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(broken), broken))
+	require.Equal(t, "{", broken.Annotations[sessionbinding.BindingsAnnotation])
+	require.True(t, hasSessionRetention(broken), "malformed bindings remain protected while independent expiry progresses")
 }
 
 func TestInvalidDrainDoesNotBlockReplicaRefill(t *testing.T) {

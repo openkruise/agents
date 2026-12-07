@@ -33,6 +33,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1191,30 +1192,38 @@ func TestBindingPatchProgress(t *testing.T) {
 }
 
 func TestConfirmedTargetCompletesMigrationAfterBecomingNotReady(t *testing.T) {
-	parent := serving(1)
-	source, target := member(parent, "source"), member(parent, "target")
-	readyRetentionMember(source)
-	readyRetentionMember(target)
-	const id = "000000000000000000000s"
-	const createdAt = "2026-11-18T10:00:00Z"
-	var err error
-	source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: {
-		CreatedAt: createdAt, Phase: sessionbinding.Moving, TargetSandboxUID: string(target.UID),
-	}})
-	require.NoError(t, err)
-	target.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: {CreatedAt: createdAt}})
-	require.NoError(t, err)
-	now := metav1.Now()
-	source.DeletionTimestamp = &now
-	target.Status.Conditions = nil
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
-		WithStatusSubresource(parent).WithObjects(parent, source, target).Build()
+	for _, state := range []string{"deleting", "draining"} {
+		t.Run(state, func(t *testing.T) {
+			parent := serving(1)
+			source, target := member(parent, "source"), member(parent, "target")
+			readyRetentionMember(source)
+			readyRetentionMember(target)
+			const id = "000000000000000000000s"
+			const createdAt = "2026-11-18T10:00:00Z"
+			var err error
+			source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: {
+				CreatedAt: createdAt, Phase: sessionbinding.Moving, TargetSandboxUID: string(target.UID),
+			}})
+			require.NoError(t, err)
+			target.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: {CreatedAt: createdAt}})
+			require.NoError(t, err)
+			if state == "deleting" {
+				now := metav1.Now()
+				source.DeletionTimestamp = &now
+			} else {
+				source.Annotations[sessionbinding.StateAnnotation] = stateDraining
+			}
+			target.Status.Conditions = nil
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				WithStatusSubresource(parent).WithObjects(parent, source, target).Build()
 
-	for range 3 {
-		reconcile(t, NewReconciler(c), parent)
-	}
-	if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), &agents.Sandbox{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("confirmed NotReady target did not release source: %v", err)
+			for range 3 {
+				reconcile(t, NewReconciler(c), parent)
+			}
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(source), &agents.Sandbox{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("confirmed NotReady target did not release source: %v", err)
+			}
+		})
 	}
 }
 
@@ -1250,8 +1259,14 @@ func TestDeletingMemberUnknownTargetWriteRetainsFinalizer(t *testing.T) {
 				return underlying.Patch(ctx, obj, patch, opts...)
 			}})
 			r := NewReconciler(c)
-			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
-			require.ErrorIs(t, err, context.DeadlineExceeded)
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+			require.NoError(t, err)
+			require.Positive(t, result.RequeueAfter)
+			require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
+			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(parent), parent))
+			blocked := meta.FindStatusCondition(parent.Status.Conditions, "DrainBlocked")
+			require.NotNil(t, blocked)
+			require.Contains(t, blocked.Message, context.DeadlineExceeded.Error())
 			var retained agents.Sandbox
 			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(source), &retained))
 			records, err := sessionbinding.Decode(retained.Annotations)

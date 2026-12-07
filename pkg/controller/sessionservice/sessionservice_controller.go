@@ -51,7 +51,10 @@ const (
 	bestEffortAffinity   = "BestEffort"
 )
 
-const drainAction expectations.ScaleAction = "drain"
+const (
+	drainAction      expectations.ScaleAction = "drain"
+	retryDrainAction expectations.ScaleAction = "retry-drain"
+)
 
 const revisionUIDIndex = "sessionServiceUID"
 
@@ -153,8 +156,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	sessionAfter, sessionErr := r.reconcileSessions(ctx, parent, members, status)
 	// Session failures are member-local: always allow independent capacity recovery.
 	replicaAfter, replicaErr := r.reconcileReplicas(ctx, parent, members, status)
-	return ctrl.Result{RequeueAfter: minRequeueAfter(sessionAfter, replicaAfter)},
-		errors.Join(sessionErr, replicaErr, r.updateStatus(ctx, parent, status))
+	after := minRequeueAfter(sessionAfter, replicaAfter)
+	err := errors.Join(sessionErr, replicaErr, r.updateStatus(ctx, parent, status))
+	if err != nil && after > 0 && ctx.Err() == nil {
+		// controller-runtime ignores RequeueAfter when an error is returned.
+		// Keep Session deadlines while retrying failed independent work promptly.
+		log.Error(err, "SessionService reconciliation will retry on schedule")
+		return ctrl.Result{RequeueAfter: min(after, slowObservationDelay)}, nil
+	}
+	return ctrl.Result{RequeueAfter: after}, err
 }
 
 // minRequeueAfter preserves exact expiry deadlines alongside observation retries.
@@ -186,19 +196,23 @@ func expectationKey(parent *agents.SessionService) string {
 func (r *Reconciler) observeExpectations(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox) {
 	key := expectationKey(parent)
 	seen := map[string]*agents.Sandbox{}
-	unseenDrains := r.Expectations.GetExpectations(key)[drainAction]
+	unseenDrains := r.Expectations.GetExpectations(key)
 	for i := range snapshot {
 		box := &snapshot[i]
 		seen[box.Name] = box
 		r.Expectations.ObserveScale(key, expectations.Create, box.Name)
 		uid := string(box.UID)
-		if isRetiring(box) || !owned(parent, box) {
-			r.Expectations.ObserveScale(key, drainAction, uid)
+		for _, action := range []expectations.ScaleAction{drainAction, retryDrainAction} {
+			if isRetiring(box) || !owned(parent, box) {
+				r.Expectations.ObserveScale(key, action, uid)
+			}
+			unseenDrains[action].Delete(uid)
 		}
-		unseenDrains.Delete(uid)
 	}
-	for uid := range unseenDrains {
-		r.Expectations.ObserveScale(key, drainAction, uid)
+	for _, action := range []expectations.ScaleAction{drainAction, retryDrainAction} {
+		for uid := range unseenDrains[action] {
+			r.Expectations.ObserveScale(key, action, uid)
+		}
 	}
 	for name := range r.Expectations.GetExpectations(key)[expectations.Delete] {
 		if sbx := seen[name]; sbx == nil || !sbx.DeletionTimestamp.IsZero() || !owned(parent, sbx) {

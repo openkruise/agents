@@ -47,10 +47,14 @@ import (
 // reconcileReplicas owns revisions, creation and retirement intent. It never
 // migrates bindings or deletes a member; the Session stage completes retirement.
 func (r *Reconciler) reconcileReplicas(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox, status *agents.SessionServiceStatus) (time.Duration, error) {
+	if err := r.retryDrains(ctx, parent, snapshot); err != nil {
+		return fastObservationDelay, err
+	}
 	if satisfied, elapsed, _ := r.Expectations.SatisfiedExpectations(expectationKey(parent)); !satisfied {
 		// A successful drain consumes its budget until the cache observes it;
 		// a timeout must not allow the same Ready replacement to retire twice.
-		if elapsed >= expectations.ExpectationTimeout && r.Expectations.GetExpectations(expectationKey(parent))[drainAction].Len() == 0 {
+		pending := r.Expectations.GetExpectations(expectationKey(parent))
+		if elapsed >= expectations.ExpectationTimeout && pending[drainAction].Len() == 0 && pending[retryDrainAction].Len() == 0 {
 			// Rejudge from a fresh observation instead of replaying old writes.
 			r.Expectations.DeleteExpectations(expectationKey(parent))
 		}
@@ -89,6 +93,32 @@ func (r *Reconciler) reconcileReplicas(ctx context.Context, parent *agents.Sessi
 		return fastObservationDelay, err
 	}
 	return 0, err
+}
+
+// retryDrains resolves unknown PATCH results before choosing another retiree.
+// Retrying only the original UID cannot spend its Ready budget on a second member.
+func (r *Reconciler) retryDrains(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox) error {
+	key := expectationKey(parent)
+	pending := r.Expectations.GetExpectations(key)[retryDrainAction]
+	for i := range snapshot {
+		box := &snapshot[i]
+		uid := string(box.UID)
+		if !pending.Has(uid) {
+			continue
+		}
+		if err := r.startDrain(ctx, box); err != nil {
+			if apierrors.IsNotFound(err) {
+				r.Expectations.ObserveScale(key, retryDrainAction, uid)
+				r.Expectations.ExpectScale(key, drainAction, uid)
+			}
+			// A stale-RV conflict may confirm an earlier commit. Keep the barrier
+			// until an informer observation resolves the original member's state.
+			return err
+		}
+		r.Expectations.ObserveScale(key, retryDrainAction, uid)
+		r.Expectations.ExpectScale(key, drainAction, uid)
+	}
+	return nil
 }
 
 func (r *Reconciler) ensureRevision(ctx context.Context, parent *agents.SessionService) (string, error) {
@@ -375,6 +405,12 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 		memberErr := r.startDrain(ctx, sbx)
 		if memberErr != nil {
 			err = errors.Join(err, memberErr)
+			if apierrors.IsNotFound(memberErr) {
+				// Its cached Ready count also remains stale until absence is observed.
+				r.Expectations.ExpectScale(expectationKey(parent), drainAction, string(sbx.UID))
+			} else if !drainWriteRejected(memberErr) {
+				r.Expectations.ExpectScale(expectationKey(parent), retryDrainAction, string(sbx.UID))
+			}
 			// A conflict invalidates the shared snapshot and retirement budget.
 			if !apierrors.IsNotFound(memberErr) {
 				return changed, err
@@ -395,6 +431,13 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 		}
 	}
 	return changed, err
+}
+
+// Only an explicit API rejection proves that the drain write did not commit.
+func drainWriteRejected(err error) bool {
+	return apierrors.IsConflict(err) || apierrors.IsNotFound(err) ||
+		apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) ||
+		apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsTooManyRequests(err)
 }
 
 // sortScaleDownCandidates prefers empty bindings, then NotReady members, then

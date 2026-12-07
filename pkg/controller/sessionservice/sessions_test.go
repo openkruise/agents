@@ -341,10 +341,18 @@ func TestExpirySchedulesDeadline(t *testing.T) {
 			}).Build()
 			result, err := NewReconciler(c).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
 			if mode == "conflict" || mode == "missing" {
-				require.Error(t, err, "expiry failures must reach controller-runtime for retry")
-				require.True(t, apierrors.IsConflict(err) || apierrors.IsNotFound(err))
-				require.Greater(t, result.RequeueAfter, 59*time.Minute)
-				require.LessOrEqual(t, result.RequeueAfter, time.Hour)
+				require.NoError(t, err, "expiry failures must retain an effective scheduled retry")
+				require.Positive(t, result.RequeueAfter)
+				require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(parent), parent))
+				blocked := meta.FindStatusCondition(parent.Status.Conditions, "DrainBlocked")
+				require.NotNil(t, blocked)
+				require.Contains(t, blocked.Message, box.Name)
+				if mode == "conflict" {
+					require.Contains(t, blocked.Message, "concurrent write")
+				} else {
+					require.Contains(t, blocked.Message, "not found")
+				}
 				return
 			}
 			require.NoError(t, err)
@@ -705,7 +713,7 @@ func TestMemberFinalizerErrorDoesNotBlockReplicaIntentAndRetries(t *testing.T) {
 			r := NewReconciler(c)
 			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
 			if mode == "concurrent binding" {
-				require.True(t, apierrors.IsConflict(err), "concurrent binding must prevent finalizer release: %v", err)
+				require.NoError(t, err, "a scheduled finalizer retry must remain effective")
 				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(failed), failed))
 				records, err := sessionbinding.Decode(failed.Annotations)
 				require.NoError(t, err)
@@ -717,7 +725,7 @@ func TestMemberFinalizerErrorDoesNotBlockReplicaIntentAndRetries(t *testing.T) {
 			} else if mode == "missing" {
 				require.NoError(t, err, "already-missing members need no retention retry")
 			} else {
-				require.ErrorIs(t, err, writeErr)
+				require.NoError(t, err, "independent state writes require an effective observation timer")
 			}
 			require.Equal(t, fastObservationDelay, result.RequeueAfter, "successful independent state writes still need observation")
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(live), live))
@@ -725,6 +733,14 @@ func TestMemberFinalizerErrorDoesNotBlockReplicaIntentAndRetries(t *testing.T) {
 			require.Equal(t, stateDraining, live.Annotations[sessionbinding.StateAnnotation], "finalizer failure must not block independent retirement intent")
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(parent), parent))
 			require.Equal(t, int32(1), parent.Status.Replicas, "status must still be updated")
+			if mode != "missing" {
+				blocked := meta.FindStatusCondition(parent.Status.Conditions, "DrainBlocked")
+				require.NotNil(t, blocked)
+				require.Contains(t, blocked.Message, failed.Name)
+				if mode != "concurrent binding" {
+					require.Contains(t, blocked.Message, writeErr.Error())
+				}
+			}
 			if mode == "partial success" {
 				err := c.Get(t.Context(), client.ObjectKey{Namespace: parent.Namespace, Name: "a-completed"}, &agents.Sandbox{})
 				require.True(t, apierrors.IsNotFound(err), "successful finalizer releases must be preserved")

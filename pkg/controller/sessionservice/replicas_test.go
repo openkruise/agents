@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -656,6 +657,148 @@ func TestRollingDrainWaitsForInformerObservation(t *testing.T) {
 	}
 }
 
+func TestRollingDrainUnknownWritePreservesReadyBudget(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
+			parent := serving(2)
+			a, b, replacement := member(parent, "a-old"), member(parent, "b-old"), member(parent, "replacement")
+			for _, box := range []*agents.Sandbox{a, b, replacement} {
+				readyRetentionMember(box)
+			}
+			a.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
+			b.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
+			unknown := true
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).
+				WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				WithObjects(parent, a, b, replacement).
+				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if unknown && obj.GetName() == a.Name {
+						unknown = false
+						if committed {
+							require.NoError(t, c.Patch(ctx, obj, patch, opts...))
+						}
+						return context.DeadlineExceeded
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				}}).Build()
+			r := NewReconciler(c)
+			var cached agents.SandboxList
+			require.NoError(t, c.List(t.Context(), &cached))
+			first := cached.DeepCopy()
+			_, err := r.reconcileReplicas(t.Context(), parent, first.Items, calculateStatus(parent, first.Items))
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.True(t, r.Expectations.GetExpectations(expectationKey(parent))[retryDrainAction].Has(string(a.UID)), "an uncertain write must retain the original member UID")
+			immediateExpectationTimeout(t)
+			// The next stale observation would put B first, even if A's write committed.
+			stale := cached.DeepCopy()
+			stale.Items[0].Annotations = map[string]string{sessionbinding.BindingsAnnotation: `{"000000000000000000000s":{"createdAt":"2026-11-18T10:00:00Z"}}`}
+			for range 2 {
+				next := stale.DeepCopy()
+				_, err := r.reconcileReplicas(t.Context(), parent, next.Items, calculateStatus(parent, next.Items))
+				if err != nil {
+					require.True(t, apierrors.IsConflict(err) || errors.Is(err, context.DeadlineExceeded), "retrying uncertain A must preserve the original write outcome: %v", err)
+				}
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(b), b))
+				require.Empty(t, b.Annotations[sessionbinding.StateAnnotation], "an uncertain drain must not authorize retiring B from the same Ready budget")
+			}
+			// Fresh observations must resolve either outcome without a permanent barrier.
+			for range 3 {
+				var fresh agents.SandboxList
+				require.NoError(t, c.List(t.Context(), &fresh))
+				r.observeExpectations(t.Context(), parent, fresh.Items)
+				_, err := r.reconcileReplicas(t.Context(), parent, fresh.Items, calculateStatus(parent, fresh.Items))
+				require.NoError(t, err)
+			}
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(a), a))
+			require.Equal(t, stateDraining, a.Annotations[sessionbinding.StateAnnotation], "an uncommitted timeout must remain safely retryable")
+			require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[drainAction], "an observed drain must release its uncertainty barrier")
+			require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[retryDrainAction])
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(b), b))
+			require.Empty(t, b.Annotations[sessionbinding.StateAnnotation])
+		})
+	}
+}
+
+func TestRollingDrainNotFoundWaitsForObservedAbsence(t *testing.T) {
+	for _, reordered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reordered=%t", reordered), func(t *testing.T) {
+			parent := serving(2)
+			a, b, replacement := member(parent, "a-old"), member(parent, "b-old"), member(parent, "replacement")
+			for _, box := range []*agents.Sandbox{a, b, replacement} {
+				readyRetentionMember(box)
+			}
+			a.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
+			b.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
+			// A is absent from storage but still contributes Ready in the stale cache.
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).
+				WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				WithObjects(parent, b, replacement).Build()
+			r := NewReconciler(c)
+			cached := &agents.SandboxList{Items: []agents.Sandbox{*a, *b, *replacement}}
+			first := cached.DeepCopy()
+			_, err := r.reconcileReplicas(t.Context(), parent, first.Items, calculateStatus(parent, first.Items))
+			require.True(t, apierrors.IsNotFound(err))
+			stale := cached.DeepCopy()
+			if reordered {
+				stale.Items[0].Annotations = map[string]string{sessionbinding.BindingsAnnotation: `{"000000000000000000000s":{"createdAt":"2026-11-18T10:00:00Z"}}`}
+			}
+			_, err = r.reconcileReplicas(t.Context(), parent, stale.Items, calculateStatus(parent, stale.Items))
+			if err != nil {
+				require.True(t, apierrors.IsNotFound(err))
+			}
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(b), b))
+			require.Empty(t, b.Annotations[sessionbinding.StateAnnotation], "unobserved absence cannot authorize retiring B")
+			var fresh agents.SandboxList
+			require.NoError(t, c.List(t.Context(), &fresh))
+			r.observeExpectations(t.Context(), parent, fresh.Items)
+			require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[drainAction])
+			_, err = r.reconcileReplicas(t.Context(), parent, fresh.Items, calculateStatus(parent, fresh.Items))
+			require.NoError(t, err)
+			require.NoError(t, c.List(t.Context(), &fresh))
+			require.Len(t, fresh.Items, 3, "observed absence releases capacity for a Ready replacement")
+		})
+	}
+}
+
+func TestDrainDefinitiveRejectionDoesNotPinOtherCandidates(t *testing.T) {
+	for _, rejected := range []error{
+		apierrors.NewForbidden(agents.Resource("sandboxes"), "a-old", fmt.Errorf("denied")),
+		apierrors.NewInvalid(agents.GroupVersion.WithKind("Sandbox").GroupKind(), "a-old", nil),
+	} {
+		t.Run(rejected.Error(), func(t *testing.T) {
+			parent := serving(2)
+			a, b, replacement := member(parent, "a-old"), member(parent, "b-old"), member(parent, "replacement")
+			for _, box := range []*agents.Sandbox{a, b, replacement} {
+				readyRetentionMember(box)
+			}
+			a.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
+			b.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).
+				WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				WithObjects(parent, a, b, replacement).
+				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if obj.GetName() == a.Name {
+						return rejected
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				}}).Build()
+			r := NewReconciler(c)
+			var cached agents.SandboxList
+			require.NoError(t, c.List(t.Context(), &cached))
+			first := cached.DeepCopy()
+			_, err := r.reconcileReplicas(t.Context(), parent, first.Items, calculateStatus(parent, first.Items))
+			require.ErrorIs(t, err, rejected)
+			cached.Items[0].Annotations = map[string]string{sessionbinding.BindingsAnnotation: `{"000000000000000000000s":{"createdAt":"2026-11-18T10:00:00Z"}}`}
+			_, err = r.reconcileReplicas(t.Context(), parent, cached.Items, calculateStatus(parent, cached.Items))
+			require.NoError(t, err, "a definitive rejection must not leave an uncertainty barrier")
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(a), a))
+			require.Empty(t, a.Annotations[sessionbinding.StateAnnotation])
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(b), b))
+			require.Equal(t, stateDraining, b.Annotations[sessionbinding.StateAnnotation])
+		})
+	}
+}
+
 func TestDrainExpectationsProtectOtherObservationWaits(t *testing.T) {
 	for _, action := range []expectations.ScaleAction{expectations.Create, expectations.Delete} {
 		t.Run(string(action), func(t *testing.T) {
@@ -705,6 +848,7 @@ func TestScaleDownConflictStopsRetiringOtherCandidates(t *testing.T) {
 	require.False(t, changed)
 	require.Equal(t, []string{a.Name}, patched, "a conflict invalidates this round's Ready budget")
 	require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[drainAction], "failed writes must not leave drain expectations")
+	require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[retryDrainAction], "a conflict is a definitive rejection")
 }
 
 func TestRollingRejectsInvalidSurge(t *testing.T) {
