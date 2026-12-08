@@ -17,6 +17,7 @@ limitations under the License.
 package e2b
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -125,6 +126,13 @@ type browserHandShake struct {
 	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
 }
 
+// The runtime runs user-controlled code; bound the handshake time and body
+// size so one sandbox cannot hold a manager goroutine or exhaust its memory.
+const (
+	browserVersionTimeout   = 10 * time.Second
+	browserVersionBodyLimit = 64 << 10
+)
+
 // BrowserUse is a cdp entry for browser_use to create a session
 // Usage:
 //
@@ -169,7 +177,9 @@ func (sc *Controller) BrowserUse(r *http.Request) (web.ApiResponse[*browserHandS
 			Message: fmt.Sprintf("Failed to proxy request to sandbox port %d: %v", cdpPort, err),
 		}, sbx)
 	}
-	request, err := http.NewRequestWithContext(r.Context(), http.MethodGet, endpoint+"/json/version", nil) // #nosec G704 -- target uses the authorized Sandbox IP and validated CDP port
+	ctx, cancel := context.WithTimeout(r.Context(), browserVersionTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/json/version", nil) // #nosec G704 -- target uses the authorized Sandbox IP and validated CDP port
 	if err != nil {
 		return web.ApiResponse[*browserHandShake]{}, withSandboxResourceContext(&web.ApiError{
 			Message: fmt.Sprintf("Failed to create browser version request: %v", err),
@@ -186,7 +196,7 @@ func (sc *Controller) BrowserUse(r *http.Request) (web.ApiResponse[*browserHandS
 			klog.FromContext(r.Context()).Error(err, "Failed to close browser version response body")
 		}
 	}()
-	body, err := io.ReadAll(response.Body)
+	body, err := io.ReadAll(io.LimitReader(response.Body, browserVersionBodyLimit))
 	if err != nil {
 		return web.ApiResponse[*browserHandShake]{}, withSandboxResourceContext(&web.ApiError{
 			Message: fmt.Sprintf("Failed to read browser version response: %v", err),

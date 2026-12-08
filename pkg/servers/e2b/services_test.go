@@ -2902,12 +2902,16 @@ func TestBrowserUse(t *testing.T) {
 			{name: "invalid JSON", status: http.StatusOK, body: strings.NewReader(invalidBody), wantError: "Failed to decode browser version response (code: 200): invalid character"},
 			{name: "non-success invalid JSON", status: http.StatusNotFound, body: strings.NewReader(invalidBody), wantError: "Failed to decode browser version response (code: 404): invalid character"},
 			{name: "missing fields", status: http.StatusOK, body: strings.NewReader(`{}`)},
+			{name: "body at size limit", status: http.StatusOK, body: strings.NewReader(strings.Repeat(" ", browserVersionBodyLimit-2) + "{}")},
+			{name: "oversized body", status: http.StatusOK, body: strings.NewReader(strings.Repeat(" ", browserVersionBodyLimit) + "{}"), wantError: "Failed to decode browser version response (code: 200)"},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				closed := false
 				http.DefaultTransport = browserRoundTripper(func(request *http.Request) (*http.Response, error) {
 					assert.Equal(t, http.MethodGet, request.Method)
 					assert.Nil(t, request.Body)
+					_, hasDeadline := request.Context().Deadline()
+					assert.True(t, hasDeadline, "runtime request must be time-bounded")
 					if tt.requestError != nil {
 						return nil, tt.requestError
 					}
