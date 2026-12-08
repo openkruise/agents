@@ -15,13 +15,14 @@ limitations under the License.
 */
 
 // Package sandboxstate is the single source of the neutral lifecycle state
-// vocabulary. The controller, manager, proxy and gateway closures consume these
-// literals directly, so the values cannot drift between them; the CRD API
-// package no longer redeclares them.
+// vocabulary and of the diagnostic reasons that travel with a state. The
+// controller, manager, proxy and gateway closures consume these literals
+// directly, so the values cannot drift between them; the CRD API package no
+// longer redeclares them.
 package sandboxstate
 
 // The neutral state vocabulary fixes only the literal values; interpreting them
-// and producing diagnostic reasons stay with the backend.
+// stays with the backend.
 const (
 	// Creating is an instance still being provisioned from scratch.
 	Creating = "creating"
@@ -39,4 +40,37 @@ const (
 	// Dead is a terminal observation (deleted, succeeded, failed or
 	// terminating) that does not serve.
 	Dead = "dead"
+)
+
+// The diagnostic reasons name the branch or the timer that produced an
+// observation. They travel with the state into logs and API conflict messages,
+// so every producer declares them here instead of inline.
+const (
+	// State reasons identify the branch that mapped an observation to a state.
+	ReasonResourceDeleted                    = "ResourceDeleted"
+	ReasonResourcePending                    = "ResourcePending"
+	ReasonResourceSucceeded                  = "ResourceSucceeded"
+	ReasonResourceFailed                     = "ResourceFailed"
+	ReasonResourceTerminating                = "ResourceTerminating"
+	ReasonResourceControlledBySbsAndReady    = "ResourceControlledBySbsAndReady"
+	ReasonResourceControlledBySbsButNotReady = "ResourceControlledBySbsButNotReady"
+	ReasonRunningResourceClaimedAndPaused    = "RunningResourceClaimedAndPaused"
+	ReasonRunningResourceClaimedAndReady     = "RunningResourceClaimedAndReady"
+	ReasonRunningResourceClaimedButNotReady  = "RunningResourceClaimedButNotReady"
+	ReasonNotRunningResourceClaimed          = "NotRunningResourceClaimed"
+
+	// Deadline reasons identify the timer that expired.
+	ReasonShutdownTimeReached    = "ShutdownTimeReached"
+	ReasonPausedRetentionExpired = "PausedRetentionExpired"
+
+	// Pause and resume reasons identify the condition that rules a transition out.
+	ReasonSandboxIsTerminating        = "SandboxIsTerminating"
+	ReasonSandboxStateNotAllowed      = "SandboxStateNotAllowed"
+	ReasonSandboxIsPaused             = "SandboxIsPaused"
+	ReasonSandboxIsPausing            = "SandboxIsPausing"
+	ReasonSandboxIsResuming           = "SandboxIsResuming"
+	ReasonSandboxIsRunning            = "SandboxIsRunning"
+	ReasonSandboxIsRunningAndReady    = "SandboxIsRunningAndReady"
+	ReasonSandboxIsRunningButNotReady = "SandboxIsRunningButNotReady"
+	ReasonSandboxPhaseNotAllowed      = "SandboxPhaseNotAllowed"
 )
