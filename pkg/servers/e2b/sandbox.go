@@ -142,6 +142,23 @@ func (sc *Controller) convertToE2BSandbox(info infra.SandboxInfo, credentials in
 	}
 	_, endAt := ParseTimeout(info)
 	sandbox.EndAt = endAt.Format(time.RFC3339)
+	lifecycle := info.Lifecycle
+	if lifecycle.Timed {
+		if onTimeout, ok := e2bOnTimeout(lifecycle.TimeoutAction); ok {
+			sandbox.Lifecycle = &models.SandboxLifecycle{OnTimeout: onTimeout, AutoResume: lifecycle.WakeOnIngressTraffic}
+		}
+	}
+	if lifecycle.PauseRetention > 0 {
+		seconds := int64(lifecycle.PauseRetention / time.Second)
+		if lifecycle.PauseRetention%time.Second != 0 {
+			seconds++
+		}
+		sandbox.PausedRetentionSeconds = &seconds
+	}
+	if !lifecycle.ExpiresAt.IsZero() {
+		expiresAt := lifecycle.ExpiresAt.UTC()
+		sandbox.ExpiresAt = &expiresAt
+	}
 	sandbox.CPUCount, sandbox.MemoryMB, sandbox.DiskSizeMB = e2bResource(info.Resource)
 	return sandbox
 }
@@ -154,6 +171,19 @@ func e2bSandboxState(state string) string {
 		return models.SandboxStatePaused
 	}
 	return models.SandboxStateRunning
+}
+
+// e2bOnTimeout maps a backend runtime timeout action onto the E2B
+// lifecycle.onTimeout value. It reports false when the E2B schema cannot
+// express the action, so a backend value never reaches a response unchanged.
+func e2bOnTimeout(action string) (string, bool) {
+	switch action {
+	case agentsv1alpha1.RuntimeTimeoutActionKill:
+		return models.SandboxOnTimeoutKill, true
+	case agentsv1alpha1.RuntimeTimeoutActionPause:
+		return models.SandboxOnTimeoutPause, true
+	}
+	return "", false
 }
 
 // e2bResource renders a footprint as E2B display numbers. The limits-win /

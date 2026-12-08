@@ -62,6 +62,13 @@ const (
 	// only speaks plain HTTP. Clients combine it with locally loaded TLS
 	// material to decide whether to reach the runtime over HTTPS.
 	AnnotationRuntimeTLSPort = InternalPrefix + "runtime-tls-port"
+	// AnnotationRuntimeTimeoutPolicy stores "none" or "<action>:<duration>"
+	// for a delivered Sandbox. Timed policies use a positive whole-second Go
+	// duration, for example "pause:5m0s". Legacy deliveries omit the annotation.
+	AnnotationRuntimeTimeoutPolicy = InternalPrefix + "runtime-timeout-policy"
+	// AnnotationPauseExpiresAt overrides the current completed pause's deletion
+	// deadline after renewal. Its RFC3339 timestamp preserves subsecond precision.
+	AnnotationPauseExpiresAt = InternalPrefix + "pause-expires-at"
 	// AnnotationReservePausedSandboxDuration stores the internal paused-retention policy parsed by pkg/pausedretention.
 	AnnotationReservePausedSandboxDuration = InternalPrefix + "reserve-paused-sandbox-duration"
 
@@ -101,6 +108,14 @@ const (
 	// SandboxHashImmutablePart represents the key of sandbox hash than exclude immutable part of sandbox
 	// e.g. metadata, image and resources
 	SandboxHashImmutablePart = "sandbox.agents.kruise.io/hash-immutable-part"
+)
+
+// Values of AnnotationRuntimeTimeoutPolicy. Timed actions include a duration
+// when stored, whereas none is stored verbatim.
+const (
+	RuntimeTimeoutActionKill  = "kill"
+	RuntimeTimeoutActionPause = "pause"
+	RuntimeTimeoutActionNone  = "none"
 )
 
 // Values of AnnotationTemplateBuildState.
@@ -148,6 +163,12 @@ const (
 // patches the template and removes this annotation to trigger the actual
 // pod replacement.
 const AnnotationUpgradeResumeTrigger = InternalPrefix + "upgrade-resume-trigger"
+
+// IsUpgradeResumeTriggered reports whether a two-phase upgrade has asked the
+// sandbox to resume before its template is patched.
+func IsUpgradeResumeTriggered(annotations map[string]string) bool {
+	return annotations[AnnotationUpgradeResumeTrigger] == True
+}
 
 // AnnotationPodProbe carries the Sandbox's probe definitions in the format of the
 // PodProbeMarker Serverless protocol. The sandbox controller writes it when the

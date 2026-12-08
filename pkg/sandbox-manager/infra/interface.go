@@ -86,6 +86,19 @@ type ResumeOptions struct {
 	Timeout *timeout.Options
 }
 
+// LifecycleObservation reports the effective paused retention known to the backend.
+type LifecycleObservation struct {
+	PauseRetention time.Duration // Zero indicates no known finite paused retention.
+	ExpiresAt      time.Time     // Zero indicates no known paused expiry.
+	Timed          bool
+	// TimeoutAction is the stored runtime timeout action, "kill" or "pause".
+	// Empty means the backend holds no valid timed policy.
+	TimeoutAction string
+	// WakeOnIngressTraffic reports whether the wake-on-ingress-traffic resume
+	// rule is set. It does not cover the probe-driven resume rules.
+	WakeOnIngressTraffic bool
+}
+
 type HasTemplateOptions struct {
 	Namespace string
 	Name      string
