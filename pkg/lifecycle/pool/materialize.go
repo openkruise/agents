@@ -70,7 +70,7 @@ func NewSandboxFromSandboxSet(sbs *agentsv1alpha1.SandboxSet, refTemplate *agent
 			PersistentContents: spec.PersistentContents,
 			Runtimes:           spec.Runtimes,
 			PauseStrategy:      spec.PauseStrategy,
-			RecoveryPolicy:     spec.RecoveryPolicy,
+			RestartPolicy:      spec.RestartPolicy,
 			Probes:             spec.Probes,
 			AutoPausePolicy:    spec.AutoPausePolicy,
 			Lifecycle:          spec.Lifecycle,

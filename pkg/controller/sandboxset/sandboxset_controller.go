@@ -518,6 +518,13 @@ func (r *Reconciler) groupAllSandboxes(ctx context.Context, sbs *agentsv1alpha1.
 		switch state {
 		case sandboxstate.Creating:
 			groups.Creating = append(groups.Creating, sbx)
+		case sandboxstate.Recovering:
+			if utils.IsControlledBySandboxSet(sbx) {
+				groups.Creating = append(groups.Creating, sbx)
+			} else {
+				// Recovery preserves the claimed instance and its pool slot.
+				groups.Used = append(groups.Used, sbx)
+			}
 		case sandboxstate.Available:
 			groups.Available = append(groups.Available, sbx)
 		case sandboxstate.Running,

@@ -109,6 +109,7 @@ func member(parent *agents.SessionService, name string) *agents.Sandbox {
 func populatedTemplate() *agents.SandboxTemplateSpec {
 	template := serving(0).Spec.SandboxTemplateSpec.DeepCopy()
 	template.StartupMode = agents.StartupModeDeferred
+	template.RestartPolicy = agents.SandboxRestartPolicyAlways
 	template.Backend = "k8s"
 	template.Template.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "data", MountPath: "/data"}}
 	template.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{
@@ -285,6 +286,9 @@ func TestInitialRevisionAndTemplateCopy(t *testing.T) {
 			t.Fatalf("bad member: %+v", sbx)
 		}
 		template := parent.Spec.SandboxTemplateSpec
+		if sbx.Spec.RestartPolicy != template.RestartPolicy {
+			t.Fatalf("restart policy not copied: %s", sbx.Spec.RestartPolicy)
+		}
 		if !reflect.DeepEqual(sbx.Spec.VolumeClaimTemplates, template.VolumeClaimTemplates) || !reflect.DeepEqual(sbx.Spec.Probes, template.Probes) || !reflect.DeepEqual(sbx.Spec.AutoPausePolicy, template.AutoPausePolicy) || !reflect.DeepEqual(sbx.Spec.Lifecycle, template.Lifecycle) {
 			t.Fatalf("creation fields not copied: %+v", sbx.Spec)
 		}
@@ -532,6 +536,38 @@ func TestMemberOwnershipAndScaleDownOrdering(t *testing.T) {
 	}
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(second), &agents.Sandbox{}); err != nil {
 		t.Fatalf("later member by name deleted: %v", err)
+	}
+}
+
+func TestRestartPolicyRevisionCompatibility(t *testing.T) {
+	parent := serving(0)
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).
+		WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).Build()
+	r := NewReconciler(c)
+	names := make(map[agents.SandboxRestartPolicy]string)
+	for _, policy := range []agents.SandboxRestartPolicy{"", agents.SandboxRestartPolicyNever, agents.SandboxRestartPolicyAlways} {
+		parent.Spec.RestartPolicy = policy
+		name, unsupported, err := r.ensureRevision(t.Context(), parent)
+		if err != nil || unsupported != "" {
+			t.Fatalf("policy %q: %q %v", policy, unsupported, err)
+		}
+		names[policy] = name
+		if parent.Spec.RestartPolicy != policy {
+			t.Fatal("revision normalization mutated the parent")
+		}
+	}
+	if names[""] != names[agents.SandboxRestartPolicyNever] {
+		t.Fatal("default Never replaced the preexisting revision")
+	}
+	if names[agents.SandboxRestartPolicyNever] == names[agents.SandboxRestartPolicyAlways] {
+		t.Fatal("Always must create a new revision")
+	}
+	var revisions appsv1.ControllerRevisionList
+	if err := c.List(t.Context(), &revisions); err != nil {
+		t.Fatal(err)
+	}
+	if len(revisions.Items) != 2 {
+		t.Fatalf("expected only the original and Always revisions, got %d", len(revisions.Items))
 	}
 }
 

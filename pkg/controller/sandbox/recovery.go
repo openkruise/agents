@@ -18,7 +18,6 @@ package sandbox
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,42 +27,45 @@ import (
 	"github.com/openkruise/agents/pkg/utils"
 )
 
-// beginEvictionRecovery writes intent without performing any Pod lifecycle action.
-// Already Failed Sandboxes stay terminal; policy changes cannot resurrect them.
-func beginEvictionRecovery(args core.EnsureFuncArgs) bool {
-	box, pod, status := args.Box, args.Pod, args.NewStatus
-	if !core.RecoveryEnabled(box) || !core.IsEvictedPod(pod) ||
-		box.Status.Phase != agentsv1alpha1.SandboxRunning ||
-		utils.IsControlledBySandboxSet(box) {
+func shouldRestartPod(args core.EnsureFuncArgs) bool {
+	box := args.Box
+	if !core.RecoveryEnabled(box) || box.Spec.Paused || !core.IsTerminalPod(args.Pod) {
 		return false
 	}
-	// Preserve the supported recycle path's priority over terminal Pod handling.
-	// It must dispose of a released instance instead of recovering its old claim.
+	if box.Spec.PauseTime != nil && !box.Spec.PauseTime.After(time.Now()) {
+		return false
+	}
+	// Explicit recycle and upgrade operations keep ownership of their Pod lifecycle.
 	if isRecycleTriggered(box) && !hasPVCVolumes(box) {
 		return false
 	}
+	switch box.Status.Phase {
+	case agentsv1alpha1.SandboxRecovering, agentsv1alpha1.SandboxRecycling,
+		agentsv1alpha1.SandboxUpgrading, agentsv1alpha1.SandboxTerminating:
+		return false
+	}
+	return metav1.IsControlledBy(args.Pod, box) && args.Pod.UID != ""
+}
+
+// beginPodRestart persists intent before deletion, including before the first
+// successful startup. An existing terminal Sandbox can explicitly opt into Always.
+func (r *SandboxReconciler) beginPodRestart(args core.EnsureFuncArgs) bool {
+	if !shouldRestartPod(args) {
+		return false
+	}
+	status := args.NewStatus
+	if status.Recovery == nil {
+		status.Recovery = &agentsv1alpha1.SandboxRecoveryStatus{}
+	}
 	recovery := status.Recovery
-	hash, err := core.RecoveryTemplateHash(box)
-	if err != nil || recovery == nil || recovery.PodUID != pod.UID || pod.UID == "" ||
-		!metav1.IsControlledBy(pod, box) || hash != recovery.TemplateHash || pod.Spec.NodeName == "" {
-		status.Phase = agentsv1alpha1.SandboxFailed
-		status.Message = "Eviction recovery requires an unchanged template and a recorded healthy Pod/volume baseline"
-		core.SetRecoveryNotReady(status, "RecoveryBaselineMissing", status.Message)
-		return true
-	}
-	if !box.Spec.Paused && recovery.Attempts >= core.RecoveryPolicy(box).MaxAttempts {
-		status.Phase = agentsv1alpha1.SandboxFailed
-		status.Message = "Eviction recovery attempt budget exhausted"
-		core.SetRecoveryNotReady(status, "RecoveryFailed", status.Message)
-		return true
-	}
 	now := metav1.Now()
-	recovery.StartedAt = &now
-	recovery.HealthySince, recovery.RetryAfter = nil, nil
-	recovery.ReplacementPodUID = ""
-	recovery.NodeName = pod.Spec.NodeName
-	status.Phase, status.Message = agentsv1alpha1.SandboxRecovering, "Pod was evicted"
+	recovery.StartedAt, recovery.PodUID = &now, args.Pod.UID
+	recovery.HealthySince, recovery.RetryAfter, recovery.ReplacementPodUID = nil, nil, ""
+	recovery.AttemptReserved = false
+	status.Phase, status.Message = agentsv1alpha1.SandboxRecovering, "Replacing a terminal Pod"
 	core.SetRecoveryNotReady(status, "Recovering", status.Message)
+	// A cold replacement must not inherit an unfinished resume hook.
+	r.lifecycleHooks.ClearActivePostResume(args.Box, status)
 	utils.SetSandboxCondition(status, metav1.Condition{
 		Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
 		Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, LastTransitionTime: now,
@@ -71,55 +73,79 @@ func beginEvictionRecovery(args core.EnsureFuncArgs) bool {
 	return true
 }
 
-// recordRecoveryBaseline runs before publishing Ready. A missing/replaced PVC
-// cannot be silently recreated by ensureVolumeClaimTemplates on later reconciles.
+// prepareRecoveryStorage commits PVC identities before the first Pod is created.
+// Once a baseline write has been attempted, missing storage is never reprovisioned.
+func (r *SandboxReconciler) prepareRecoveryStorage(ctx context.Context, args core.EnsureFuncArgs) (time.Duration, bool, error) {
+	box, status := args.Box, args.NewStatus
+	if !core.RecoveryEnabled(box) || box.Spec.Paused || box.Status.Phase == agentsv1alpha1.SandboxRecovering ||
+		(status.Recovery != nil && status.Recovery.VolumesRecorded) {
+		return 0, false, nil
+	}
+	if status.Recovery == nil {
+		if args.Pod == nil && (box.Status.Phase == "" || box.Status.Phase == agentsv1alpha1.SandboxPending) {
+			if err := r.ensureVolumeClaimTemplates(ctx, box); err != nil {
+				return 0, true, err
+			}
+		}
+		status.Recovery = &agentsv1alpha1.SandboxRecoveryStatus{}
+	}
+	if retry := status.Recovery.RetryAfter; retry != nil && retry.After(time.Now()) {
+		return time.Until(retry.Time), true, nil
+	}
+	volumes, err := core.RecoveryVolumes(ctx, r.Client, box)
+	if err != nil {
+		return core.RecoveryError(status, err), true, nil
+	}
+	status.Recovery.Volumes, status.Recovery.VolumesRecorded = volumes, true
+	status.Recovery.RetryAfter = nil
+	utils.RemoveSandboxCondition(status, string(agentsv1alpha1.SandboxConditionRestartBlocked))
+	if args.Pod != nil {
+		status.Recovery.PodUID = args.Pod.UID
+	}
+	return time.Second, true, nil
+}
+
+// recordRecoveryBaseline observes binding changes and sustained health before
+// publishing Ready. It never changes a previously recorded PVC or PV identity.
 func (r *SandboxReconciler) recordRecoveryBaseline(ctx context.Context, args core.EnsureFuncArgs) (time.Duration, error) {
 	box, pod, status := args.Box, args.Pod, args.NewStatus
 	if !core.RecoveryEnabled(box) || status.Phase != agentsv1alpha1.SandboxRunning || pod == nil {
 		return 0, nil
 	}
-	ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
-	if ready == nil || ready.Status != metav1.ConditionTrue {
-		if status.Recovery != nil {
-			status.Recovery.HealthySince = nil
-		}
-		return 0, nil
-	}
-	if !metav1.IsControlledBy(pod, box) || pod.UID == "" {
-		return 0, fmt.Errorf("cannot record recovery baseline for a Pod not owned by this Sandbox")
-	}
-	hash, err := core.RecoveryTemplateHash(box)
-	if err != nil {
-		return 0, err
-	}
-	volumes, err := core.RecoveryVolumes(ctx, r.Client, box)
-	if err != nil {
-		return 0, err
-	}
-	images, err := core.RecoveryImages(pod)
-	if err != nil {
-		return 0, err
-	}
 	if status.Recovery == nil {
 		status.Recovery = &agentsv1alpha1.SandboxRecoveryStatus{}
 	}
 	recovery := status.Recovery
+	ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+	if ready == nil || ready.Status != metav1.ConditionTrue {
+		recovery.HealthySince = nil
+		return 0, nil
+	}
+	if retry := recovery.RetryAfter; retry != nil && retry.After(time.Now()) {
+		core.SetRecoveryNotReady(status, "RestartRetrying", status.Message)
+		return time.Until(retry.Time), nil
+	}
+	volumes, err := core.RecoveryVolumes(ctx, r.Client, box)
+	if err != nil {
+		recovery.HealthySince = nil
+		return core.RecoveryError(status, err), nil
+	}
+	utils.RemoveSandboxCondition(status, string(agentsv1alpha1.SandboxConditionRestartBlocked))
+	recovery.Volumes, recovery.VolumesRecorded, recovery.RetryAfter = volumes, true, nil
 	if recovery.PodUID != pod.UID {
 		recovery.HealthySince = nil
 	}
-	recovery.PodUID, recovery.NodeName, recovery.TemplateHash = pod.UID, pod.Spec.NodeName, hash
-	recovery.Volumes = volumes
-	recovery.Images = images
+	recovery.PodUID = pod.UID
 	if recovery.HealthySince == nil {
 		now := metav1.Now()
 		recovery.HealthySince = &now
 	}
-	if recovery.Attempts == 0 {
+	if recovery.RetryCount == 0 {
 		return 0, nil
 	}
-	wait := time.Until(recovery.HealthySince.Add(time.Duration(core.RecoveryPolicy(box).HealthyResetSeconds) * time.Second))
+	wait := time.Until(recovery.HealthySince.Add(core.RecoveryHealthyReset))
 	if wait <= 0 {
-		recovery.Attempts = 0
+		recovery.RetryCount = 0
 		return 0, nil
 	}
 	return wait, nil

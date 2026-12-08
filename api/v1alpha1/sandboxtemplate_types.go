@@ -82,9 +82,11 @@ type SandboxTemplateSpec struct {
 	// +optional
 	PauseStrategy *PauseStrategy `json:"pauseStrategy,omitempty"`
 
-	// RecoveryPolicy records the pool recovery policy in the template revision.
+	// RestartPolicy records the pool restart policy in the template revision.
+	// +kubebuilder:validation:Enum=Never;Always
+	// +kubebuilder:default=Never
 	// +optional
-	RecoveryPolicy *SandboxRecoveryPolicy `json:"recoveryPolicy,omitempty"`
+	RestartPolicy SandboxRestartPolicy `json:"restartPolicy,omitempty"`
 
 	// Probes defines the named probes that sandboxes created from this template
 	// run while they are Running. It is only informational when a SandboxSet uses

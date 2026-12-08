@@ -309,7 +309,7 @@ func (sc *Controller) connectSandbox(r *http.Request, request models.SetTimeoutR
 	if state, _ := sbx.GetState(); state == sandboxstate.Recovering {
 		return web.ApiResponse[*models.Sandbox]{}, withSandboxResourceContext(&web.ApiError{
 			Code:    http.StatusServiceUnavailable,
-			Message: "Sandbox is recovering after eviction; retry connecting when recovery completes",
+			Message: "Sandbox is restarting its Pod; retry connecting when recovery completes",
 		}, sbx)
 	}
 	// `state` is the pre-connect observation: the extend-only guard at

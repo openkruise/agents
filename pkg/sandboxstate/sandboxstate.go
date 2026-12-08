@@ -29,7 +29,7 @@ const (
 	Available = "available"
 	// Provisioning is a claimed instance that is not ready to serve yet.
 	Provisioning = "provisioning"
-	// Recovering is a claimed instance replacing an evicted Pod before serving again.
+	// Recovering is an instance replacing a terminal Pod before serving again.
 	Recovering = "recovering"
 	// Running is a claimed instance that is ready and serving.
 	Running = "running"

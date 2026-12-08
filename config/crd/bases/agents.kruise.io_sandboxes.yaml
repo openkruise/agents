@@ -656,51 +656,15 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
-              recoveryPolicy:
-                description: RecoveryPolicy opts into cold recovery after Pod eviction.
-                  Omission disables recovery.
-                properties:
-                  backoffSeconds:
-                    default: 30
-                    description: BackoffSeconds is the minimum delay before each replacement
-                      attempt.
-                    format: int32
-                    maximum: 3600
-                    minimum: 1
-                    type: integer
-                  healthyResetSeconds:
-                    default: 600
-                    description: HealthyResetSeconds is the continuous Ready interval
-                      required to reset attempts.
-                    format: int32
-                    maximum: 86400
-                    minimum: 60
-                    type: integer
-                  maxAttempts:
-                    default: 3
-                    description: MaxAttempts limits replacement Pods before a sustained
-                      healthy interval.
-                    format: int32
-                    maximum: 10
-                    minimum: 1
-                    type: integer
-                  timeoutSeconds:
-                    default: 600
-                    description: TimeoutSeconds bounds one recovery, including deletion,
-                      scheduling and initialization.
-                    format: int32
-                    maximum: 86400
-                    minimum: 30
-                    type: integer
-                  type:
-                    default: Never
-                    description: Type selects the trigger. Only Failed Pods with reason
-                      Evicted are recoverable.
-                    enum:
-                    - Never
-                    - OnEvicted
-                    type: string
-                type: object
+              restartPolicy:
+                default: Never
+                description: |-
+                  RestartPolicy controls replacement of terminal Pods while the Sandbox is intended to run.
+                  This is independent of the Pod's container restartPolicy. Replacement is a cold restart.
+                enum:
+                - Never
+                - Always
+                type: string
               runtimes:
                 description: Runtimes - Runtime configuration for sandbox object
                 items:
@@ -882,32 +846,25 @@ spec:
                     type: string
                 type: object
               recovery:
-                description: Recovery records the healthy Pod/volume baseline and
-                  durable recovery progress.
+                description: Recovery records original volume identities and durable
+                  Pod restart progress.
                 properties:
+                  attemptReserved:
+                    description: AttemptReserved is committed before a replacement
+                      create; API retries reuse it.
+                    type: boolean
                   attempts:
                     description: Attempts counts reserved replacement generations,
                       not API or initialization retries.
-                    format: int32
+                    format: int64
                     type: integer
                   healthySince:
                     description: HealthySince starts the continuous Ready interval
-                      used to reset attempts.
+                      used to reset retry backoff.
                     format: date-time
                     type: string
-                  images:
-                    additionalProperties:
-                      type: string
-                    description: |-
-                      Images pins container and init-container images to their observed digests.
-                      Keys are containers/<name> or initContainers/<name>.
-                    type: object
-                    x-kubernetes-map-type: granular
-                  nodeName:
-                    description: NodeName is the node on which the evicted Pod ran.
-                    type: string
                   podUID:
-                    description: PodUID identifies the last healthy Pod, or the evicted
+                    description: PodUID identifies the observed Pod, or the terminal
                       Pod being replaced.
                     type: string
                   replacementPodUID:
@@ -915,21 +872,24 @@ spec:
                       must be initialized.
                     type: string
                   retryAfter:
-                    description: RetryAfter delays creation after an attempt has been
-                      durably reserved.
+                    description: RetryAfter persists the next creation or initialization
+                      retry time.
                     format: date-time
                     type: string
+                  retryCount:
+                    description: RetryCount selects the capped exponential backoff;
+                      it is not an attempt budget.
+                    format: int32
+                    type: integer
                   startedAt:
-                    description: StartedAt bounds the current recovery episode.
+                    description: StartedAt records the start of this restart episode;
+                      there is no total timeout.
                     format: date-time
-                    type: string
-                  templateHash:
-                    description: TemplateHash binds recovery to the recorded Pod construction
-                      inputs.
                     type: string
                   volumes:
-                    description: Volumes identifies the original PVC/PV bindings.
-                      Recovery never provisions replacements.
+                    description: |-
+                      Volumes identifies the original PVCs and, once bound, their PVs.
+                      Restart never provisions replacements for these identities.
                     items:
                       description: SandboxRecoveryVolume pins a PVC and its bound
                         PV to their Kubernetes identities.
@@ -943,6 +903,8 @@ spec:
                             intent and helps make sure that UIDs and names do not get conflated.
                           type: string
                         volumeName:
+                          description: VolumeName and VolumeUID are pinned after binding,
+                            allowing WaitForFirstConsumer PVCs.
                           type: string
                         volumeUID:
                           description: |-
@@ -953,17 +915,15 @@ spec:
                       required:
                       - name
                       - uid
-                      - volumeName
-                      - volumeUID
                       type: object
                     type: array
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
-                required:
-                - nodeName
-                - podUID
-                - templateHash
+                  volumesRecorded:
+                    description: VolumesRecorded distinguishes an empty volume baseline
+                      from one not yet recorded.
+                    type: boolean
                 type: object
               recycledCount:
                 description: RecycledCount records the number of times this sandbox

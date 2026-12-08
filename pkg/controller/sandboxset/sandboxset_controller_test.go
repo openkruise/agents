@@ -253,6 +253,57 @@ func CheckEvent(t *testing.T, eventRecorder *record.FakeRecorder, tp, evt string
 	}
 }
 
+func TestReconcile_RecoveryPreservesPoolCapacity(t *testing.T) {
+	for _, claimed := range []bool{false, true} {
+		t.Run(strconv.FormatBool(claimed), func(t *testing.T) {
+			c := NewClient()
+			sbs := getSandboxSet(2)
+			if claimed {
+				sbs.Spec.Replicas = 1
+			}
+			r := &Reconciler{Client: c, Scheme: testScheme, Recorder: record.NewFakeRecorder(20),
+				Codec: serializer.NewCodecFactory(testScheme).LegacyCodec(v1alpha1.SchemeGroupVersion)}
+			t.Cleanup(func() {
+				scaleUpExpectation.DeleteExpectations(GetControllerKey(sbs))
+				scaleDownExpectation.DeleteExpectations(GetControllerKey(sbs))
+			})
+			spec, err := r.buildSandboxTemplateSpec(t.Context(), sbs)
+			require.NoError(t, err)
+			hash, err := computeRevisionHash(spec)
+			require.NoError(t, err)
+			sbx := getBaseSandbox(0, "recovering-", hash)
+			require.NoError(t, ctrl.SetControllerReference(sbs, sbx, testScheme))
+			if claimed {
+				sbx.OwnerReferences[0].Controller = nil
+				sbx.Labels[v1alpha1.LabelSandboxIsClaimed] = v1alpha1.True
+			}
+			sbx.Status.Phase = v1alpha1.SandboxRecovering
+			require.NoError(t, c.Create(t.Context(), sbs))
+			CreateSandboxWithStatus(t, c, sbx)
+			groups, err := r.groupAllSandboxes(t.Context(), sbs)
+			require.NoError(t, err)
+			if claimed {
+				// Claiming removes the controller reference, so the pool's owner
+				// index excludes this delivery from all management groups.
+				require.Empty(t, groups.Used)
+				require.Empty(t, groups.Creating)
+			} else {
+				require.Len(t, groups.Creating, 1)
+				require.Empty(t, groups.Used)
+			}
+			require.Empty(t, groups.Available)
+			require.Empty(t, groups.Dead)
+			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sbs)})
+			require.NoError(t, err)
+			var list v1alpha1.SandboxList
+			require.NoError(t, c.List(t.Context(), &list))
+			assert.Len(t, list.Items, 2, "scale-up must continue while retaining the recovering member")
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(sbx), sbx))
+			assert.Equal(t, v1alpha1.SandboxRecovering, sbx.Status.Phase)
+		})
+	}
+}
+
 func TestReconcile_TemplatePreparationFailuresEmitWarning(t *testing.T) {
 	utestutils.InitLogOutput()
 	tests := []struct {

@@ -370,8 +370,8 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		return result, termErr
 	}
 
-	// Completed Sandboxes never recover or pause, but still honor ShutdownTime.
-	if isSandboxCompletedPhase(box.Status.Phase) {
+	// Never preserves terminal behavior. Always may restart an owned terminal Pod.
+	if isSandboxCompletedPhase(box.Status.Phase) && !shouldRestartPod(args) {
 		core.SetRecoveryNotReady(newStatus, "SandboxCompleted", newStatus.Message)
 		if err := r.updateSandboxStatus(ctx, *newStatus, box); err != nil {
 			return ctrl.Result{}, err
@@ -381,7 +381,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 
 	// Recovery observes shutdown/pause intent before any storage provisioning.
 	if core.RecoveryEnabled(box) || box.Status.Phase == agentsv1alpha1.SandboxRecovering {
-		if (box.Status.Phase == agentsv1alpha1.SandboxRecovering || core.IsEvictedPod(pod)) &&
+		if (box.Status.Phase == agentsv1alpha1.SandboxRecovering || core.IsTerminalPod(pod)) &&
 			box.Spec.ShutdownTime != nil && !box.Spec.ShutdownTime.After(time.Now()) {
 			return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, box, &client.DeleteOptions{
 				Preconditions: &metav1.Preconditions{UID: &box.UID},
@@ -390,14 +390,19 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		if result, done, timerErr := r.checkTimers(ctx, box, metav1.Now()); done {
 			return result, timerErr
 		}
-		if beginEvictionRecovery(args) {
+		if r.beginPodRestart(args) {
 			return ctrl.Result{RequeueAfter: time.Second}, r.updateSandboxStatus(ctx, *newStatus, box)
 		}
 	}
 
-	// Initial provisioning is allowed before the first healthy baseline only.
-	// Recovery validates pinned PVC/PV identities before using existing storage.
-	if box.Status.Recovery == nil && (!core.RecoveryEnabled(box) || box.Status.Phase == "" || box.Status.Phase == agentsv1alpha1.SandboxPending) {
+	if requeue, done, storageErr := r.prepareRecoveryStorage(ctx, args); done {
+		if storageErr != nil {
+			return ctrl.Result{}, storageErr
+		}
+		return ctrl.Result{RequeueAfter: requeue}, r.updateSandboxStatus(ctx, *newStatus, box)
+	}
+	// A recorded restart baseline must never be repaired with newly provisioned storage.
+	if box.Status.Recovery == nil && !core.RecoveryEnabled(box) {
 		if err := r.ensureVolumeClaimTemplates(ctx, box); err != nil {
 			return reconcile.Result{}, err
 		}

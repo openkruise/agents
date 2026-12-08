@@ -72,6 +72,34 @@ func sampleAutoPausePolicy(probe, messageRegex string) *v1alpha1.AutoPausePolicy
 	}
 }
 
+func TestRestartPolicyRevisionCompatibility(t *testing.T) {
+	for _, useRef := range []bool{false, true} {
+		t.Run(map[bool]string{false: "inline", true: "templateRef"}[useRef], func(t *testing.T) {
+			sbs := getSandboxSet(1)
+			tpl := &v1alpha1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: sbs.Namespace},
+				Spec:       v1alpha1.SandboxTemplateSpec{Template: samplePodTemplate("test:v1", nil)},
+			}
+			if useRef {
+				sbs.Spec.Template = nil
+				sbs.Spec.TemplateRef = &v1alpha1.SandboxTemplateRef{Name: tpl.Name}
+			}
+			r := newRevisionTestReconciler(tpl)
+			hashes := make(map[v1alpha1.SandboxRestartPolicy]string)
+			for _, policy := range []v1alpha1.SandboxRestartPolicy{"", v1alpha1.SandboxRestartPolicyNever, v1alpha1.SandboxRestartPolicyAlways} {
+				sbs.Spec.RestartPolicy = policy
+				spec, err := r.buildSandboxTemplateSpec(t.Context(), sbs)
+				require.NoError(t, err)
+				hashes[policy], err = computeRevisionHash(spec)
+				require.NoError(t, err)
+				assert.Equal(t, policy, spec.RestartPolicy, "hashing must not mutate the effective template")
+			}
+			assert.Equal(t, hashes[v1alpha1.SandboxRestartPolicy("")], hashes[v1alpha1.SandboxRestartPolicyNever])
+			assert.NotEqual(t, hashes[v1alpha1.SandboxRestartPolicyNever], hashes[v1alpha1.SandboxRestartPolicyAlways])
+		})
+	}
+}
+
 func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -170,15 +198,14 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
 						Template: samplePodTemplate("img:v1", nil),
 					},
-					PauseStrategy:  &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyHibernate},
-					RecoveryPolicy: &v1alpha1.SandboxRecoveryPolicy{Type: "OnEvicted", MaxAttempts: 2},
+					PauseStrategy: &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyHibernate},
+					RestartPolicy: v1alpha1.SandboxRestartPolicyAlways,
 				},
 			},
 			verify: func(t *testing.T, spec *v1alpha1.SandboxTemplateSpec) {
 				require.NotNil(t, spec.PauseStrategy)
 				assert.Equal(t, v1alpha1.PauseStrategyHibernate, spec.PauseStrategy.Type)
-				require.NotNil(t, spec.RecoveryPolicy)
-				assert.EqualValues(t, 2, spec.RecoveryPolicy.MaxAttempts)
+				assert.Equal(t, v1alpha1.SandboxRestartPolicyAlways, spec.RestartPolicy)
 			},
 		},
 		{
@@ -189,8 +216,8 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
 						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-ps"},
 					},
-					PauseStrategy:  &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyStop},
-					RecoveryPolicy: &v1alpha1.SandboxRecoveryPolicy{Type: "OnEvicted", MaxAttempts: 3},
+					PauseStrategy: &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyStop},
+					RestartPolicy: v1alpha1.SandboxRestartPolicyAlways,
 				},
 			},
 			objects: []client.Object{
@@ -204,8 +231,7 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			verify: func(t *testing.T, spec *v1alpha1.SandboxTemplateSpec) {
 				require.NotNil(t, spec.PauseStrategy)
 				assert.Equal(t, v1alpha1.PauseStrategyStop, spec.PauseStrategy.Type)
-				require.NotNil(t, spec.RecoveryPolicy)
-				assert.EqualValues(t, 3, spec.RecoveryPolicy.MaxAttempts)
+				assert.Equal(t, v1alpha1.SandboxRestartPolicyAlways, spec.RestartPolicy)
 			},
 		},
 		{

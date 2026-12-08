@@ -39,26 +39,20 @@ import (
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 )
 
-const recoveryTestDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-
 func recoveryTestSandbox(t *testing.T) *agentsv1alpha1.Sandbox {
 	t.Helper()
+	now := metav1.Now()
 	box := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{Name: "recover", Namespace: "default", UID: "sandbox-uid"},
 		Spec: agentsv1alpha1.SandboxSpec{
-			PauseStrategy:  &agentsv1alpha1.PauseStrategy{Type: agentsv1alpha1.PauseStrategyStop},
-			RecoveryPolicy: &agentsv1alpha1.SandboxRecoveryPolicy{Type: "OnEvicted", BackoffSeconds: 1},
+			RestartPolicy: agentsv1alpha1.SandboxRestartPolicyAlways,
 			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{Template: &corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "test:v1"}}},
 			}},
 		},
-		Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRecovering},
+		Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRecovering,
+			Recovery: &agentsv1alpha1.SandboxRecoveryStatus{PodUID: "old-pod", StartedAt: &now, VolumesRecorded: true}},
 	}
-	hash, err := RecoveryTemplateHash(box)
-	require.NoError(t, err)
-	now := metav1.Now()
-	box.Status.Recovery = &agentsv1alpha1.SandboxRecoveryStatus{PodUID: "old-pod", NodeName: "node", TemplateHash: hash, StartedAt: &now}
-	box.Status.Recovery.Images = map[string]string{"containers/main": "docker.io/library/test@" + recoveryTestDigest}
 	t.Cleanup(func() { ScaleExpectation.DeleteExpectations(GetControllerKey(box)) })
 	return box
 }
@@ -67,134 +61,156 @@ func recoveryTestPod(box *agentsv1alpha1.Sandbox, replacement bool) *corev1.Pod 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: box.Name, Namespace: box.Namespace, UID: "old-pod",
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}},
-		Spec:   corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main", Image: "test:v1"}}},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "test:v1"}}},
 		Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"},
 	}
 	if replacement {
 		pod.UID = "new-pod"
 		pod.Annotations = map[string]string{recoveryAttemptAnnotation: recoveryAttemptID(&box.Status)}
 		pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.2",
-			ContainerStatuses: []corev1.ContainerStatus{{Name: "main", ImageID: "docker.io/library/test@" + recoveryTestDigest}},
-			Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
 	}
 	return pod
 }
 
+func reserveRecoveryAttempt(box *agentsv1alpha1.Sandbox) {
+	past := metav1.NewTime(time.Now().Add(-time.Minute))
+	box.Status.Recovery.Attempts, box.Status.Recovery.AttemptReserved = 1, true
+	box.Status.Recovery.RetryAfter = &past
+}
+
+func TestRecoveryDisabledDuringInitialization(t *testing.T) {
+	for _, gateDisabled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "Never", true: "gate disabled"}[gateDisabled], func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SandboxRestartPolicyGate, !gateDisabled)
+			box := recoveryTestSandbox(t)
+			if !gateDisabled {
+				box.Spec.RestartPolicy = agentsv1alpha1.SandboxRestartPolicyNever
+			}
+			pod := recoveryTestPod(box, true)
+			box.Status.Recovery.ReplacementPodUID = pod.UID
+			utils.SetSandboxCondition(&box.Status, metav1.Condition{
+				Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
+				Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, LastTransitionTime: metav1.Now(),
+			})
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+			initializer := &mockSandboxInitializer{err: fmt.Errorf("runtime unavailable")}
+			control := &commonControl{Client: cli, initializer: initializer, syncStatusFromPod: defaultCommonSyncStatusFromPod}
+			status := box.Status.DeepCopy()
+			args := EnsureFuncArgs{Pod: pod, Box: box, NewStatus: status}
+			_, err := control.EnsureSandboxRecovered(t.Context(), args)
+			require.NoError(t, err)
+			assert.Equal(t, agentsv1alpha1.SandboxRecovering, status.Phase)
+			assert.Empty(t, status.PodInfo.PodIP)
+			assert.False(t, utils.IsSandboxReady(&agentsv1alpha1.Sandbox{Status: *status}))
+			require.NotNil(t, status.Recovery.RetryAfter)
+			assert.Equal(t, 1, initializer.called)
+			box.Status = *status.DeepCopy()
+			_, err = control.EnsureSandboxRecovered(t.Context(), args)
+			require.NoError(t, err)
+			assert.Equal(t, 1, initializer.called, "disabled policy still respects initialization backoff")
+			past := metav1.NewTime(time.Now().Add(-time.Second))
+			status.Recovery.RetryAfter = &past
+			initializer.err = nil
+			_, err = control.EnsureSandboxRecovered(t.Context(), args)
+			require.NoError(t, err)
+			assert.Equal(t, 2, initializer.called)
+			assert.Equal(t, agentsv1alpha1.SandboxRunning, status.Phase)
+			assert.True(t, utils.IsSandboxReady(&agentsv1alpha1.Sandbox{Status: *status}))
+			assert.Equal(t, pod.Status.PodIP, status.PodInfo.PodIP)
+		})
+	}
+}
+
 func TestEnsureSandboxRecovered(t *testing.T) {
 	tests := []struct {
-		name         string
-		mutate       func(*agentsv1alpha1.Sandbox, **corev1.Pod, *corev1.Node)
-		gateDisabled bool
-		initError    bool
-		wantPhase    agentsv1alpha1.SandboxPhase
-		wantCreate   bool
-		wantDelete   bool
-		wantInit     int
+		name                                                                                 string
+		mutate                                                                               func(*agentsv1alpha1.Sandbox, **corev1.Pod)
+		gateDisabled, initError, createError, wantCreate, wantDelete, wantBlocked, wantRetry bool
+		wantPhase                                                                            agentsv1alpha1.SandboxPhase
+		wantInit                                                                             int
 	}{
 		{name: "delete evicted source with UID precondition", wantDelete: true},
-		{name: "wait for actual deletion", mutate: func(_ *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) {
+		{name: "delete ordinary startup failure", wantDelete: true, mutate: func(_ *agentsv1alpha1.Sandbox, p **corev1.Pod) { (*p).Status.Reason = "Error" }},
+		{name: "delete successfully completed source", wantDelete: true, mutate: func(_ *agentsv1alpha1.Sandbox, p **corev1.Pod) { (*p).Status.Phase = corev1.PodSucceeded }},
+		{name: "wait for actual deletion", mutate: func(_ *agentsv1alpha1.Sandbox, p **corev1.Pod) {
 			now := metav1.Now()
 			(*p).DeletionTimestamp = &now
-			(*p).Finalizers = []string{"test/finalizer"}
+			(*p).Finalizers = []string{"test/hold"}
 		}},
-		{name: "reserve attempt without creating", mutate: func(_ *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) { *p = nil }},
-		{name: "create reserved attempt", wantCreate: true, mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) {
-			*p = nil
-			b.Status.Recovery.Attempts = 1
-			past := metav1.NewTime(time.Now().Add(-time.Minute))
-			b.Status.Recovery.RetryAfter = &past
+		{name: "record initial storage before deletion", mutate: func(b *agentsv1alpha1.Sandbox, _ **corev1.Pod) { b.Status.Recovery.VolumesRecorded = false }},
+		{name: "missing inline template retries without panic", wantRetry: true, mutate: func(b *agentsv1alpha1.Sandbox, _ **corev1.Pod) { b.Spec.Template = nil }},
+		{name: "unavailable template reference retries", wantRetry: true, mutate: func(b *agentsv1alpha1.Sandbox, _ **corev1.Pod) {
+			b.Spec.Template = nil
+			b.Spec.TemplateRef = &agentsv1alpha1.SandboxTemplateRef{Name: "missing"}
 		}},
-		{name: "wait through backoff", mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) {
+		{name: "reserve attempt without creating", wantRetry: true, mutate: func(_ *agentsv1alpha1.Sandbox, p **corev1.Pod) { *p = nil }},
+		{name: "create reserved attempt without source node dependency", wantCreate: true, mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) { *p = nil; reserveRecoveryAttempt(b) }},
+		{name: "create failure backs off same reservation", createError: true, wantRetry: true, mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) { *p = nil; reserveRecoveryAttempt(b) }},
+		{name: "restart reload respects persisted backoff", mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) {
 			*p = nil
-			b.Status.Recovery.Attempts = 1
+			reserveRecoveryAttempt(b)
 			future := metav1.NewTime(time.Now().Add(time.Minute))
 			b.Status.Recovery.RetryAfter = &future
 		}},
-		{name: "wait for pressure to clear", mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, n *corev1.Node) {
-			*p = nil
-			b.Status.Recovery.Attempts = 1
-			past := metav1.NewTime(time.Now().Add(-time.Minute))
-			b.Status.Recovery.RetryAfter = &past
-			n.Status.Conditions = append(n.Status.Conditions, corev1.NodeCondition{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionTrue})
-		}},
-		{name: "record replacement UID before initialization", mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) { *p = recoveryTestPod(b, true) }},
-		{name: "publish only after new runtime initialization", wantPhase: agentsv1alpha1.SandboxRunning, wantInit: 1,
-			mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) {
-				*p = recoveryTestPod(b, true)
-				b.Status.Recovery.ReplacementPodUID = (*p).UID
-			}},
-		{name: "initializer failure retains identity but withdraws endpoint", wantInit: 1, initError: true,
-			mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) {
-				*p = recoveryTestPod(b, true)
-				b.Status.Recovery.ReplacementPodUID = (*p).UID
-			}},
-		{name: "repeated eviction preserves budget and deadline", mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) {
+		{name: "record replacement UID before initialization", mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) { *p = recoveryTestPod(b, true) }},
+		{name: "publish only after initialization", wantPhase: agentsv1alpha1.SandboxRunning, wantInit: 1, mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) {
 			*p = recoveryTestPod(b, true)
 			b.Status.Recovery.ReplacementPodUID = (*p).UID
-			(*p).Status.Phase = corev1.PodFailed
-			(*p).Status.Reason = "Evicted"
 		}},
-		{name: "ordinary replacement failure is terminal", wantPhase: agentsv1alpha1.SandboxFailed,
-			mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) {
-				*p = recoveryTestPod(b, true)
-				b.Status.Recovery.ReplacementPodUID = (*p).UID
-				(*p).Status.Phase = corev1.PodFailed
-			}},
-		{name: "unknown Pod cannot be adopted", wantPhase: agentsv1alpha1.SandboxFailed,
-			mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) {
-				*p = recoveryTestPod(b, true)
-				(*p).Annotations = nil
-			}},
-		{name: "foreign owner cannot be deleted", wantPhase: agentsv1alpha1.SandboxFailed,
-			mutate: func(_ *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) {
-				(*p).OwnerReferences[0].UID = "other-sandbox"
-			}},
-		{name: "missing replacement is not another eviction", wantPhase: agentsv1alpha1.SandboxFailed,
-			mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) {
-				*p = nil
-				b.Status.Recovery.ReplacementPodUID = "lost-pod"
-			}},
-		{name: "budget exhausted", wantPhase: agentsv1alpha1.SandboxFailed,
-			mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) {
-				*p = nil
-				b.Status.Recovery.Attempts = 3
-			}},
-		{name: "deadline exhausted", wantPhase: agentsv1alpha1.SandboxFailed,
-			mutate: func(b *agentsv1alpha1.Sandbox, _ **corev1.Pod, _ *corev1.Node) {
-				past := metav1.NewTime(time.Now().Add(-time.Hour))
-				b.Status.Recovery.StartedAt = &past
-			}},
-		{name: "template changes do not upgrade during recovery", wantPhase: agentsv1alpha1.SandboxFailed,
-			mutate: func(b *agentsv1alpha1.Sandbox, _ **corev1.Pod, _ *corev1.Node) {
-				b.Spec.Template.Spec.Containers[0].Image = "test:v2"
-			}},
-		{name: "admission cannot silently change recovered image", wantPhase: agentsv1alpha1.SandboxFailed,
-			mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) {
-				*p = recoveryTestPod(b, true)
-				b.Status.Recovery.ReplacementPodUID = (*p).UID
-				(*p).Status.ContainerStatuses[0].ImageID = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-			}},
+		{name: "initialization failure retries without endpoint", wantInit: 1, initError: true, wantRetry: true, mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) {
+			*p = recoveryTestPod(b, true)
+			b.Status.Recovery.ReplacementPodUID = (*p).UID
+		}},
+		{name: "failed replacement records next source", mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) {
+			*p = recoveryTestPod(b, true)
+			(*p).Status.Phase = corev1.PodFailed
+			b.Status.Recovery.ReplacementPodUID = (*p).UID
+		}},
+		{name: "successful replacement records next source", mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) {
+			*p = recoveryTestPod(b, true)
+			(*p).Status.Phase = corev1.PodSucceeded
+		}},
+		{name: "unknown replacement blocks", wantBlocked: true, mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) { *p = recoveryTestPod(b, true); (*p).Annotations = nil }},
+		{name: "foreign owner cannot be deleted", wantBlocked: true, mutate: func(_ *agentsv1alpha1.Sandbox, p **corev1.Pod) { (*p).OwnerReferences[0].UID = "other" }},
+		{name: "missing replacement allows another attempt", mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) {
+			*p = nil
+			b.Status.Recovery.ReplacementPodUID = "lost"
+		}},
+		{name: "no replacement attempt budget", wantRetry: true, mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) { *p = nil; b.Status.Recovery.Attempts = 1000 }},
+		{name: "no recovery deadline", wantDelete: true, mutate: func(b *agentsv1alpha1.Sandbox, _ **corev1.Pod) {
+			past := metav1.NewTime(time.Now().Add(-24 * time.Hour))
+			b.Status.Recovery.StartedAt = &past
+		}},
 		{name: "feature disabled", gateDisabled: true, wantPhase: agentsv1alpha1.SandboxFailed},
-		{name: "pause deletes source first", wantDelete: true,
-			mutate: func(b *agentsv1alpha1.Sandbox, _ **corev1.Pod, _ *corev1.Node) { b.Spec.Paused = true }},
-		{name: "pause completes without recreating", wantPhase: agentsv1alpha1.SandboxPaused,
-			mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod, _ *corev1.Node) { b.Spec.Paused = true; *p = nil }},
+		{name: "feature disabled does not create", gateDisabled: true, wantPhase: agentsv1alpha1.SandboxFailed, mutate: func(_ *agentsv1alpha1.Sandbox, p **corev1.Pod) { *p = nil }},
+		{name: "Never disables replacement", wantPhase: agentsv1alpha1.SandboxFailed, mutate: func(b *agentsv1alpha1.Sandbox, _ **corev1.Pod) {
+			b.Spec.RestartPolicy = agentsv1alpha1.SandboxRestartPolicyNever
+		}},
+		{name: "pause deletes terminal source", wantDelete: true, mutate: func(b *agentsv1alpha1.Sandbox, _ **corev1.Pod) { b.Spec.Paused = true }},
+		{name: "pause completes without recreating", wantPhase: agentsv1alpha1.SandboxPaused, mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) { b.Spec.Paused = true; *p = nil }},
+		{name: "live replacement uses regular pause handler", wantPhase: agentsv1alpha1.SandboxPaused, mutate: func(b *agentsv1alpha1.Sandbox, p **corev1.Pod) { b.Spec.Paused = true; *p = recoveryTestPod(b, true) }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SandboxEvictionRecoveryGate, !tt.gateDisabled)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SandboxRestartPolicyGate, !tt.gateDisabled)
 			box := recoveryTestSandbox(t)
 			pod := recoveryTestPod(box, false)
-			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
 			if tt.mutate != nil {
-				tt.mutate(box, &pod, node)
+				tt.mutate(box, &pod)
 			}
-			objects := []client.Object{node}
+			var objects []client.Object
 			if pod != nil {
 				objects = append(objects, pod)
 			}
 			deletes := 0
 			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if tt.createError {
+						return fmt.Errorf("apiserver unavailable")
+					}
+					return c.Create(ctx, obj, opts...)
+				},
 				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					options := &client.DeleteOptions{}
 					options.ApplyOptions(opts)
@@ -210,16 +226,11 @@ func TestEnsureSandboxRecovered(t *testing.T) {
 			if tt.initError {
 				initializer.err = fmt.Errorf("runtime unavailable")
 			}
-			recorder := record.NewFakeRecorder(20)
-			control := &commonControl{Client: cli, podControl: NewPodControl(cli, recorder, GeneratePodFromSandbox), initializer: initializer, syncStatusFromPod: defaultCommonSyncStatusFromPod}
+			control := &commonControl{Client: cli, podControl: NewPodControl(cli, record.NewFakeRecorder(20), GeneratePodFromSandbox), initializer: initializer, syncStatusFromPod: defaultCommonSyncStatusFromPod}
 			status := box.Status.DeepCopy()
 			status.PodInfo.PodIP, status.SandboxIp = "10.0.0.1", "10.0.0.1"
 			_, err := control.EnsureSandboxRecovered(t.Context(), EnsureFuncArgs{Pod: pod, Box: box, NewStatus: status})
-			if tt.initError {
-				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
-			}
+			require.NoError(t, err)
 			wantPhase := tt.wantPhase
 			if wantPhase == "" {
 				wantPhase = agentsv1alpha1.SandboxRecovering
@@ -235,17 +246,25 @@ func TestEnsureSandboxRecovered(t *testing.T) {
 				assert.Empty(t, status.SandboxIp)
 				assert.False(t, utils.IsSandboxReady(&agentsv1alpha1.Sandbox{Status: *status}))
 			}
+			blocked := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionRestartBlocked))
+			assert.Equal(t, tt.wantBlocked, blocked != nil && blocked.Status == metav1.ConditionTrue)
+			if tt.wantRetry {
+				require.NotNil(t, status.Recovery.RetryAfter)
+				assert.True(t, status.Recovery.RetryAfter.After(time.Now()))
+			}
 			if tt.wantCreate {
 				created := &corev1.Pod{}
 				require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(box), created))
 				assert.Equal(t, recoveryAttemptID(status), created.Annotations[recoveryAttemptAnnotation])
-				// Replaying the same persisted reservation against a delayed cache
-				// sees AlreadyExists without consuming another generation.
+				// Replaying a persisted reservation against a delayed cache must not consume another generation.
 				_, err = control.EnsureSandboxRecovered(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status})
 				require.NoError(t, err)
 				assert.EqualValues(t, 1, status.Recovery.Attempts)
 			} else if pod == nil {
 				assert.True(t, apierrors.IsNotFound(cli.Get(t.Context(), client.ObjectKeyFromObject(box), &corev1.Pod{})))
+			}
+			if tt.createError {
+				assert.EqualValues(t, 1, status.Recovery.Attempts)
 			}
 		})
 	}
@@ -253,10 +272,9 @@ func TestEnsureSandboxRecovered(t *testing.T) {
 
 func TestRecoveryVolumes(t *testing.T) {
 	tests := []struct {
-		name      string
-		mutate    func(*corev1.PersistentVolumeClaim, *corev1.PersistentVolume)
-		missing   bool
-		wantError bool
+		name                                string
+		mutate                              func(*corev1.PersistentVolumeClaim, *corev1.PersistentVolume)
+		missing, wantError, unboundBaseline bool
 	}{
 		{name: "original binding"},
 		{name: "missing original PVC", missing: true, wantError: true},
@@ -266,9 +284,15 @@ func TestRecoveryVolumes(t *testing.T) {
 		}},
 		{name: "same name replacement PV", wantError: true, mutate: func(_ *corev1.PersistentVolumeClaim, v *corev1.PersistentVolume) { v.UID = "replacement" }},
 		{name: "wrong PVC owner", wantError: true, mutate: func(p *corev1.PersistentVolumeClaim, _ *corev1.PersistentVolume) { p.OwnerReferences[0].UID = "other" }},
-		{name: "PVC not bound", wantError: true, mutate: func(p *corev1.PersistentVolumeClaim, _ *corev1.PersistentVolume) {
+		{name: "binding observed before phase update", mutate: func(p *corev1.PersistentVolumeClaim, _ *corev1.PersistentVolume) {
 			p.Status.Phase = corev1.ClaimPending
 		}},
+		{name: "WaitForFirstConsumer before binding", unboundBaseline: true, mutate: func(p *corev1.PersistentVolumeClaim, _ *corev1.PersistentVolume) {
+			p.Spec.VolumeName = ""
+			p.Status.Phase = corev1.ClaimPending
+		}},
+		{name: "WaitForFirstConsumer binding pins PV", unboundBaseline: true},
+		{name: "previously bound PVC loses binding", wantError: true, mutate: func(p *corev1.PersistentVolumeClaim, _ *corev1.PersistentVolume) { p.Spec.VolumeName = "" }},
 		{name: "PV rebound", wantError: true, mutate: func(_ *corev1.PersistentVolumeClaim, v *corev1.PersistentVolume) { v.Spec.ClaimRef.UID = "other" }},
 		{name: "PVC deleting", wantError: true, mutate: func(p *corev1.PersistentVolumeClaim, _ *corev1.PersistentVolume) {
 			now := metav1.Now()
@@ -281,6 +305,9 @@ func TestRecoveryVolumes(t *testing.T) {
 			box := recoveryTestSandbox(t)
 			box.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}}
 			box.Status.Recovery.Volumes = []agentsv1alpha1.SandboxRecoveryVolume{{Name: "data-recover", UID: "pvc-uid", VolumeName: "pv", VolumeUID: "pv-uid"}}
+			if tt.unboundBaseline {
+				box.Status.Recovery.Volumes[0].VolumeName, box.Status.Recovery.Volumes[0].VolumeUID = "", ""
+			}
 			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data-recover", Namespace: box.Namespace, UID: "pvc-uid", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}}, Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv"}, Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound}}
 			pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv", UID: "pv-uid"}, Spec: corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{Name: pvc.Name, Namespace: pvc.Namespace, UID: pvc.UID}}}
 			if tt.mutate != nil {
@@ -294,13 +321,30 @@ func TestRecoveryVolumes(t *testing.T) {
 			volumes, err := RecoveryVolumes(t.Context(), cli, box)
 			if tt.wantError {
 				require.Error(t, err)
+				RecoveryError(&box.Status, err)
+				condition := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionRestartBlocked))
+				require.NotNil(t, condition)
+				assert.Equal(t, metav1.ConditionTrue, condition.Status)
+				assert.Equal(t, agentsv1alpha1.SandboxRecovering, box.Status.Phase)
 			} else {
 				require.NoError(t, err)
-				assert.Equal(t, box.Status.Recovery.Volumes, volumes)
-			}
-			if tt.missing {
-				assert.True(t, apierrors.IsNotFound(cli.Get(t.Context(), client.ObjectKeyFromObject(pvc), &corev1.PersistentVolumeClaim{})))
+				require.Len(t, volumes, 1)
+				assert.Equal(t, pvc.UID, volumes[0].UID)
+				assert.Equal(t, pvc.Spec.VolumeName, volumes[0].VolumeName)
 			}
 		})
 	}
+}
+
+func TestRecoveryBackoffPersistsAndCaps(t *testing.T) {
+	status := recoveryTestSandbox(t).Status
+	for i := 0; i < 20; i++ {
+		delay := RetryRecovery(&status, "retryable failure")
+		assert.Equal(t, min(10*time.Second*time.Duration(1<<min(i, 5)), 5*time.Minute), delay)
+		require.NotNil(t, status.Recovery.RetryAfter)
+		assert.Equal(t, agentsv1alpha1.SandboxRecovering, status.Phase)
+		// A fresh reconciliation resumes from the persisted status rather than process memory.
+		status = *status.DeepCopy()
+	}
+	assert.EqualValues(t, 6, status.Recovery.RetryCount)
 }
