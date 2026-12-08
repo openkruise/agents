@@ -1,0 +1,17 @@
+# JSON Merge Patch for virtual-node clusters using the Alibaba Cloud Agent
+# Sandbox (Container Edition) compute class. Apply only where the selected
+# virtual-kubelet nodes allocate one dedicated microVM guest kernel per Pod.
+spec:
+  template:
+    metadata:
+      labels:
+        alibabacloud.com/compute-class: agent-sandbox
+        alibabacloud.com/compute-qos: default
+    spec:
+      runtimeClassName: null
+      nodeSelector:
+        type: virtual-kubelet
+      tolerations:
+        - key: virtual-kubelet.io/provider
+          operator: Exists
+          effect: NoSchedule

@@ -1,0 +1,32 @@
+# Optional: requires an SLS project, stdout collector and AliyunLogConfig CRD.
+apiVersion: log.alibabacloud.com/v1alpha1
+kind: AliyunLogConfig
+metadata:
+  name: tetragon-audit
+  namespace: kube-system
+spec:
+  logstore: tetragon-audit
+  shardCount: 2
+  lifeCycle: 30
+  productCode: k8s-stdout
+  logtailConfig:
+    inputType: plugin
+    configName: tetragon-audit
+    inputDetail:
+      plugin:
+        inputs:
+          - type: service_docker_stdout
+            detail:
+              Stdout: true
+              Stderr: false
+              IncludeK8sLabel:
+                app.kubernetes.io/name: tetragon
+              K8sContainerRegex: export-stdout
+              K8sNamespaceRegex: ^oka-tetragon-test$
+        processors:
+          - type: processor_json
+            detail:
+              SourceKey: content
+              KeepSource: false
+              ExpandDepth: 3
+              ExpandConnector: "."
