@@ -1,0 +1,111 @@
+# Audit-only TracingPolicies for an OKA sandbox.
+# Mounted into the Tetragon sidecar at /etc/tetragon/tetragon.tp.d/.
+# Loaded from a directory (not the TracingPolicy CRD) because the sidecar runs
+# with --enable-k8s-api=false; no tetragon-operator or RBAC is required.
+# Trade-off: editing this ConfigMap does not hot-reload Tetragon. Restart the pod.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tetragon-policies
+data:
+  10-network-audit.yaml: |
+    apiVersion: cilium.io/v1alpha1
+    kind: TracingPolicy
+    metadata:
+      name: network-audit
+    spec:
+      kprobes:
+        - call: "tcp_connect"
+          syscall: false
+          args:
+            - index: 0
+              type: "sock"
+          selectors:
+            - matchBinaries:
+                - operator: "NotIn"
+                  values: ["/usr/sbin/ipset", "/pause", "/bin/sleep", "/usr/bin/df", "/sbin/modprobe"]
+              matchActions:
+                - action: Post
+        - call: "tcp_close"
+          syscall: false
+          args:
+            - index: 0
+              type: "sock"
+          selectors:
+            - matchBinaries:
+                - operator: "NotIn"
+                  values: ["/usr/sbin/ipset", "/pause", "/bin/sleep", "/usr/bin/df", "/sbin/modprobe"]
+              matchActions:
+                - action: Post
+
+  20-file-audit.yaml: |
+    apiVersion: cilium.io/v1alpha1
+    kind: TracingPolicy
+    metadata:
+      name: file-audit
+    spec:
+      kprobes:
+        # Write/append permission checks. Mask 2=MAY_WRITE, 8=MAY_APPEND.
+        # Filter at the hook to avoid logging every read permission check.
+        - call: "security_file_permission"
+          syscall: false
+          return: true
+          args:
+            - index: 0
+              type: "file"
+            - index: 1
+              type: "int"
+          returnArg:
+            index: 0
+            type: "int"
+          selectors:
+            - matchArgs:
+                - index: 0
+                  operator: "Prefix"
+                  values: ["/etc/", "/var/opt/oka-test/", "/root/.ssh/"]
+                - index: 1
+                  operator: "Mask"
+                  values: ["2", "8"]
+              matchActions:
+                - action: Post
+        # unlink only. Does not cover rmdir, rename-over, or truncate.
+        - call: "security_inode_unlink"
+          syscall: false
+          args:
+            - index: 0
+              type: "nop"
+            - index: 1
+              type: "dentry"
+          selectors:
+            - matchBinaries:
+                - operator: "NotIn"
+                  values: ["/usr/sbin/ipset", "/pause", "/usr/bin/df"]
+              matchActions:
+                - action: Post
+
+  30-syscall-audit.yaml: |
+    apiVersion: cilium.io/v1alpha1
+    kind: TracingPolicy
+    metadata:
+      name: syscall-audit
+    spec:
+      kprobes:
+        # These symbols are for x86_64 guests. Check the guest ABI before porting.
+        - call: "__x64_sys_setuid"
+          syscall: true
+          args:
+            - index: 0
+              type: "int"
+          selectors:
+            - matchActions:
+                - action: Post
+        - call: "__x64_sys_ptrace"
+          syscall: true
+          args:
+            - index: 0
+              type: "int"
+            - index: 1
+              type: "int"
+          selectors:
+            - matchActions:
+                - action: Post

@@ -1,0 +1,57 @@
+# Optional enforcement TracingPolicy — validate audit policies first.
+#
+# Demonstrates Tetragon's two in-kernel enforcement actions side by side:
+# 1. Sigkill on security_bprm_check terminates matching binaries via
+#    bpf_send_signal(SIGKILL) before the new program runs in userspace.
+# 2. Override (argError: -1 / -EPERM) on security_inode_unlink uses BPF
+#    fmod_ret trampolines (Linux 5.7+ x86_64 / 6.0+ arm64 with BTF and
+#    fmodret: true) to deny the unlink synchronously in-kernel so the target
+#    file stays intact. On guests where fmodret is false, replace Override with
+#    Sigkill (note: Sigkill on unlink terminates the caller asynchronously and
+#    does not prevent the kernel from completing the unlink).
+#
+# Both rules match path strings, not binary hashes or full inode identity:
+# renaming an executable, hardlinking outside the prefix, or using rename/truncate
+# can bypass a single hook. Treat these rules as defense-in-depth inside a VM
+# boundary, not a substitute for VM isolation.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tetragon-policies-enforce
+data:
+  40-enforce-destructive.yaml: |
+    apiVersion: cilium.io/v1alpha1
+    kind: TracingPolicy
+    metadata:
+      name: enforce-destructive
+    spec:
+      kprobes:
+        - call: "security_bprm_check"
+          syscall: false
+          args:
+            - index: 0
+              type: "linux_binprm"
+          selectors:
+            - matchArgs:
+                - index: 0
+                  operator: "Postfix"
+                  values: ["/shred", "/mkfs", "/mkfs.ext4", "/wipefs", "/fdisk", "/parted", "/insmod", "/rmmod"]
+              matchActions:
+                - action: Sigkill
+        # Narrow, test-scoped protected prefix. Widening this to /etc/, /bin/, or
+        # /usr/bin/ will break legitimate package management and shell tooling.
+        - call: "security_inode_unlink"
+          syscall: false
+          args:
+            - index: 0
+              type: "nop"
+            - index: 1
+              type: "dentry"
+          selectors:
+            - matchArgs:
+                - index: 1
+                  operator: "Prefix"
+                  values: ["/var/opt/oka-protected/"]
+              matchActions:
+                - action: Override
+                  argError: -1
