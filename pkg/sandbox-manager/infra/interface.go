@@ -19,8 +19,6 @@ package infra
 import (
 	"context"
 	"errors"
-	"io"
-	"net/http"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -293,10 +291,9 @@ type Sandbox interface {
 	SaveTimeoutWithPolicy(ctx context.Context, opts SaveTimeoutOptions, policy timeout.UpdatePolicy) (TimeoutUpdateResult, error)
 	GetTimeout() timeout.Options
 	GetClaimTime() (time.Time, error)
-	Kill(ctx context.Context) error                                                                     // Delete the Sandbox resource
-	InplaceRefresh(ctx context.Context, deepcopy bool) error                                            // Update the Sandbox resource object to the latest
-	Request(ctx context.Context, method, path string, port int, body io.Reader) (*http.Response, error) // Make a request to the Sandbox
-	CSIMount(ctx context.Context, driver string, request string) error                                  // request is string config for csi.NodePublishVolumeRequest
+	Kill(ctx context.Context) error                                    // Delete the Sandbox resource
+	InplaceRefresh(ctx context.Context, deepcopy bool) error           // Update the Sandbox resource object to the latest
+	CSIMount(ctx context.Context, driver string, request string) error // request is string config for csi.NodePublishVolumeRequest
 	CreateCheckpoint(ctx context.Context, opts CreateCheckpointOptions) (string, error)
 	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error // Create TrafficPolicy CR for the sandbox
 	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error // Update (replace) existing TrafficPolicy CR with new config

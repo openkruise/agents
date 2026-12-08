@@ -17,9 +17,11 @@ limitations under the License.
 package e2b
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"time"
@@ -27,6 +29,7 @@ import (
 	"k8s.io/klog/v2"
 
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
+	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
 	"github.com/openkruise/agents/pkg/utils"
@@ -123,6 +126,13 @@ type browserHandShake struct {
 	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
 }
 
+// The runtime runs user-controlled code; bound the handshake time and body
+// size so one sandbox cannot hold a manager goroutine or exhaust its memory.
+const (
+	browserVersionTimeout   = 10 * time.Second
+	browserVersionBodyLimit = 64 << 10
+)
+
 // BrowserUse is a cdp entry for browser_use to create a session
 // Usage:
 //
@@ -144,23 +154,58 @@ func (sc *Controller) BrowserUse(r *http.Request) (web.ApiResponse[*browserHandS
 	if apiErr != nil {
 		return web.ApiResponse[*browserHandShake]{}, apiErr
 	}
-	resp, err := sbx.Request(r.Context(), r.Method, "/json/version", cdpPort, r.Body)
+	// The public GET route also matches HEAD. Preserve the established HEAD
+	// behavior: after the same parameter, identity, ownership and domain checks
+	// it remains a 500 with no response body instead of becoming a new way to
+	// read the version successfully.
+	if r.Method == http.MethodHead {
+		return web.ApiResponse[*browserHandShake]{}, withSandboxResourceContext(&web.ApiError{
+			Code:    http.StatusInternalServerError,
+			Message: fmt.Sprintf("Failed to read browser version from sandbox port %d", cdpPort),
+		}, sbx)
+	}
+	// Only a ready, running instance may be connected; a paused one passes the
+	// live lookup but is rejected here.
+	if state, _ := sbx.GetState(); state != sandboxstate.Running {
+		return web.ApiResponse[*browserHandShake]{}, withSandboxResourceContext(&web.ApiError{
+			Message: fmt.Sprintf("Failed to proxy request to sandbox port %d: sandbox is not running", cdpPort),
+		}, sbx)
+	}
+	endpoint, err := connectionAddress(sbx.GetIP(), cdpPort)
 	if err != nil {
 		return web.ApiResponse[*browserHandShake]{}, withSandboxResourceContext(&web.ApiError{
 			Message: fmt.Sprintf("Failed to proxy request to sandbox port %d: %v", cdpPort, err),
 		}, sbx)
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	ctx, cancel := context.WithTimeout(r.Context(), browserVersionTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/json/version", nil) // #nosec G704 -- target uses the authorized Sandbox IP and validated CDP port
 	if err != nil {
 		return web.ApiResponse[*browserHandShake]{}, withSandboxResourceContext(&web.ApiError{
-			Message: fmt.Sprintf("Failed to read response body: %v", err),
+			Message: fmt.Sprintf("Failed to create browser version request: %v", err),
+		}, sbx)
+	}
+	response, err := http.DefaultClient.Do(request) // #nosec G704 -- URL uses the verified sandbox's IP and validated port
+	if err != nil {
+		return web.ApiResponse[*browserHandShake]{}, withSandboxResourceContext(&web.ApiError{
+			Message: fmt.Sprintf("Failed to proxy request to sandbox port %d: %v", cdpPort, err),
+		}, sbx)
+	}
+	defer func() {
+		if err := response.Body.Close(); err != nil {
+			klog.FromContext(r.Context()).Error(err, "Failed to close browser version response body")
+		}
+	}()
+	body, err := io.ReadAll(io.LimitReader(response.Body, browserVersionBodyLimit))
+	if err != nil {
+		return web.ApiResponse[*browserHandShake]{}, withSandboxResourceContext(&web.ApiError{
+			Message: fmt.Sprintf("Failed to read browser version response: %v", err),
 		}, sbx)
 	}
 	var h browserHandShake
-	if err = json.Unmarshal(body, &h); err != nil {
+	if err := json.Unmarshal(body, &h); err != nil {
 		return web.ApiResponse[*browserHandShake]{}, withSandboxResourceContext(&web.ApiError{
-			Message: fmt.Sprintf("Failed to unmarshal response body: %v", err),
+			Message: fmt.Sprintf("Failed to decode browser version response (code: %d): %v", response.StatusCode, err),
 		}, sbx)
 	}
 	h.WebSocketDebuggerURL = browserWebSocketReplacer.ReplaceAllString(
@@ -168,9 +213,21 @@ func (sc *Controller) BrowserUse(r *http.Request) (web.ApiResponse[*browserHandS
 		fmt.Sprintf("wss://%s", sc.adapter.GetSandboxAddress(domain, r.URL.Path, sbx.GetSandboxID(), int32(cdpPort))), // #nosec G115 -- port range
 	)
 	return web.ApiResponse[*browserHandShake]{
-		Code: resp.StatusCode,
+		Code: response.StatusCode,
 		Body: &h,
 	}, nil
+}
+
+// connectionAddress builds the local CDP endpoint from the runtime IP.
+func connectionAddress(ipValue string, port int) (string, error) {
+	ip := net.ParseIP(ipValue)
+	if ip == nil {
+		return "", fmt.Errorf("sandbox has no valid connection IP")
+	}
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid sandbox connection port")
+	}
+	return "http://" + net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
 }
 
 func parseCDPPort(r *http.Request) (int, *web.ApiError) {
