@@ -25,7 +25,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -151,6 +150,324 @@ func TestRebindingUnknownWriteRecovery(t *testing.T) {
 			records, err = sessionbinding.Decode(current.Annotations)
 			if err != nil || records[sid].CreatedAt != record.CreatedAt || records[sid].Phase != "" {
 				t.Fatalf("target=%+v %v", records, err)
+			}
+		})
+	}
+}
+
+func TestRebindingBatches(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		sessions      int
+		targets       int
+		limit         int32
+		prefill       int
+		budgetSide    string
+		wantBatches   []int
+		wantRemaining int
+		wantLoads     []int
+	}{
+		{name: "tail", sessions: 10, targets: 1, limit: 512, wantBatches: []int{10}},
+		{name: "64", sessions: 64, targets: 1, limit: 512, wantBatches: []int{64}},
+		{name: "65", sessions: 65, targets: 1, limit: 512, wantBatches: []int{64, 1}},
+		{name: "128", sessions: 128, targets: 1, limit: 512, wantBatches: []int{64, 64}},
+		{name: "512", sessions: 512, targets: 1, limit: 512, wantBatches: []int{64, 64, 64, 64, 64, 64, 64, 64}},
+		{name: "partial capacity", sessions: 65, targets: 1, limit: 40, wantBatches: []int{40}, wantRemaining: 25},
+		{name: "one free slot", sessions: 65, targets: 1, limit: 65, prefill: 64, wantBatches: []int{1}, wantRemaining: 64},
+		{name: "rebalance between batches", sessions: 129, targets: 2, limit: 512, wantBatches: []int{64, 64, 1}, wantLoads: []int{65, 64}},
+		{name: "source journal byte budget", sessions: 2, targets: 1, limit: 512, budgetSide: "source", wantBatches: []int{1, 1}},
+		{name: "target byte budget", sessions: 10, targets: 1, limit: 512, budgetSide: "target", wantBatches: []int{1}, wantRemaining: 9},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := serving(int32(tc.targets + 1))
+			parent.Spec.SessionPolicy.MaxSessionsPerSandbox = &tc.limit
+			source := member(parent, "source")
+			const createdAt = "2026-11-18T10:00:00Z"
+			records := sessionbinding.Bindings{}
+			for i := range tc.sessions {
+				records[fmt.Sprintf("%022d", i)] = sessionbinding.Record{CreatedAt: createdAt, Phase: sessionbinding.Moving}
+			}
+			var err error
+			source.Annotations, err = sessionbinding.Encode(nil, records)
+			require.NoError(t, err)
+			objects := []client.Object{source}
+			loads := map[string]int{}
+			for i := range tc.targets {
+				target := member(parent, fmt.Sprintf("target-%d", i))
+				readyRetentionMember(target)
+				records := sessionbinding.Bindings{}
+				for j := range tc.prefill {
+					records[fmt.Sprintf("x%021d", j)] = sessionbinding.Record{CreatedAt: createdAt}
+				}
+				target.Annotations, err = sessionbinding.Encode(nil, records)
+				require.NoError(t, err)
+				objects = append(objects, target)
+				loads[target.Name] = tc.prefill
+			}
+			if tc.budgetSide != "" {
+				box := source
+				record := sessionbinding.Record{CreatedAt: createdAt, Phase: sessionbinding.Moving, TargetSandboxUID: string(objects[1].GetUID())}
+				if tc.budgetSide == "target" {
+					box = objects[1].(*agents.Sandbox)
+					record = sessionbinding.Record{CreatedAt: createdAt}
+				}
+				trial, err := sessionbinding.Decode(box.Annotations)
+				require.NoError(t, err)
+				trial[fmt.Sprintf("%022d", 0)] = record
+				annotations, err := sessionbinding.Encode(nil, trial)
+				require.NoError(t, err)
+				const paddingKey = "example.com/padding"
+				padding := sessionbinding.MaxAnnotationBytes - len(paddingKey)
+				for key, value := range annotations {
+					padding -= len(key) + len(value)
+				}
+				box.Annotations[paddingKey] = strings.Repeat("x", padding)
+			}
+			var batches []int
+			patches := 0
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).
+				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					patches++
+					if obj.GetName() != source.Name {
+						records, err := sessionbinding.Decode(obj.GetAnnotations())
+						require.NoError(t, err)
+						batches = append(batches, len(records)-loads[obj.GetName()])
+						loads[obj.GetName()] = len(records)
+					}
+					return nil
+				}}).Build()
+			var snapshot agents.SandboxList
+			require.NoError(t, c.List(t.Context(), &snapshot))
+			before := snapshot.DeepCopy()
+			changed, pending, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, snapshot.Items)
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.True(t, pending)
+			require.Equal(t, before, &snapshot, "migration must not mutate the caller's snapshot")
+			require.Equal(t, tc.wantBatches, batches)
+			require.Equal(t, 3*len(tc.wantBatches), patches, "each batch needs one source intent, target write and source cleanup")
+			require.NoError(t, c.List(t.Context(), &snapshot))
+			owners := map[string]string{}
+			for _, box := range snapshot.Items {
+				records, err := sessionbinding.Decode(box.Annotations)
+				require.NoError(t, err)
+				if box.Name == source.Name {
+					require.Len(t, records, tc.wantRemaining)
+				}
+				for id, record := range records {
+					require.NotContains(t, owners, id, "successful batches must leave one binding per session")
+					owners[id] = box.Name
+					require.Equal(t, createdAt, record.CreatedAt)
+					if box.Name == source.Name {
+						require.Equal(t, sessionbinding.Moving, record.Phase)
+					} else {
+						require.Empty(t, record.Phase)
+					}
+				}
+			}
+			require.Len(t, owners, tc.sessions+tc.prefill*tc.targets)
+			for i, want := range tc.wantLoads {
+				require.Equal(t, want, loads[fmt.Sprintf("target-%d", i)])
+			}
+		})
+	}
+}
+
+func TestRebindingSourcesShareTargetView(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		wantTarget    int
+		wantRemaining [2]int
+		wantCalls     int
+	}{
+		{name: "shared target", wantTarget: 128, wantCalls: 2},
+		{name: "capacity exhausted", wantTarget: 100, wantRemaining: [2]int{0, 28}, wantCalls: 2},
+		{name: "external allocation conflict", wantTarget: 1, wantRemaining: [2]int{64, 64}, wantCalls: 1},
+		{name: "unknown committed", wantTarget: 64, wantRemaining: [2]int{64, 64}, wantCalls: 1},
+		{name: "unknown uncommitted", wantRemaining: [2]int{64, 64}, wantCalls: 1},
+		{name: "cleanup conflict", wantTarget: 128, wantRemaining: [2]int{64, 0}, wantCalls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := serving(5)
+			limit := int32(256)
+			if tc.name == "capacity exhausted" {
+				limit = 100
+			}
+			parent.Spec.SessionPolicy.MaxSessionsPerSandbox = &limit
+			target, independent := member(parent, "target"), member(parent, "independent")
+			readyRetentionMember(target)
+			readyRetentionMember(independent)
+			sources := []*agents.Sandbox{member(parent, "a-source"), member(parent, "b-source"), member(parent, "z-source")}
+			const createdAt = "2026-11-18T10:00:00Z"
+			objects := []client.Object{target}
+			if tc.name == "capacity exhausted" {
+				sources = sources[:2]
+			} else {
+				objects = append(objects, independent)
+			}
+			for i, source := range sources {
+				destination, count := target, 64
+				if i == 2 {
+					destination, count = independent, 1
+				}
+				records := sessionbinding.Bindings{}
+				for j := range count {
+					records[fmt.Sprintf("%022d", i*1000+j)] = sessionbinding.Record{CreatedAt: createdAt, Phase: sessionbinding.Moving, TargetSandboxUID: string(destination.UID)}
+				}
+				var err error
+				source.Annotations, err = sessionbinding.Encode(nil, records)
+				require.NoError(t, err)
+				objects = append(objects, source)
+			}
+			injected, targetWritten, calls := false, false, 0
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).
+				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if obj.GetName() == target.Name {
+						calls++
+						if !injected {
+							switch tc.name {
+							case "external allocation conflict":
+								injected = true
+								var current agents.Sandbox
+								require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(target), &current))
+								var err error
+								current.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{
+									"0000000000000000009999": {CreatedAt: createdAt},
+								})
+								require.NoError(t, err)
+								require.NoError(t, c.Update(ctx, &current))
+							case "unknown committed", "unknown uncommitted":
+								injected = true
+								if tc.name == "unknown committed" {
+									require.NoError(t, c.Patch(ctx, obj, patch, opts...))
+								}
+								return context.DeadlineExceeded
+							}
+						}
+					}
+					if tc.name == "cleanup conflict" && !injected && targetWritten && obj.GetName() == sources[0].Name {
+						injected = true
+						return apierrors.NewConflict(agents.Resource("sandboxes"), obj.GetName(), errors.New("concurrent source write"))
+					}
+					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					targetWritten = targetWritten || obj.GetName() == target.Name
+					return nil
+				}}).Build()
+			var snapshot agents.SandboxList
+			require.NoError(t, c.List(t.Context(), &snapshot))
+			changed, pending, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, snapshot.Items)
+			switch tc.name {
+			case "external allocation conflict", "cleanup conflict":
+				require.True(t, apierrors.IsConflict(err), "expected conflict, got %v", err)
+			case "unknown committed", "unknown uncommitted":
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			default:
+				require.NoError(t, err)
+			}
+			require.True(t, changed)
+			require.True(t, pending)
+			require.Equal(t, tc.wantCalls, calls, "a failed target snapshot must not be written by another source")
+			for i, source := range sources {
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(source), source))
+				records, err := sessionbinding.Decode(source.Annotations)
+				require.NoError(t, err)
+				want := 0
+				if i < 2 {
+					want = tc.wantRemaining[i]
+				}
+				require.Len(t, records, want, "source %s", source.Name)
+			}
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(target), target))
+			records, decodeErr := sessionbinding.Decode(target.Annotations)
+			require.NoError(t, decodeErr)
+			require.Len(t, records, tc.wantTarget)
+			if tc.name != "capacity exhausted" {
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(independent), independent))
+				records, decodeErr = sessionbinding.Decode(independent.Annotations)
+				require.NoError(t, decodeErr)
+				require.Len(t, records, 1, "an unrelated source must complete despite another member's error")
+			}
+
+			// A fresh observation resumes uncertain batches at their recorded targets.
+			require.NoError(t, c.List(t.Context(), &snapshot))
+			_, _, err = NewReconciler(c).reconcileRebindings(t.Context(), parent, snapshot.Items)
+			require.NoError(t, err)
+			for i, source := range sources[:2] {
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(source), source))
+				records, err := sessionbinding.Decode(source.Annotations)
+				require.NoError(t, err)
+				want := 0
+				if tc.name == "capacity exhausted" && i == 1 {
+					want = 28
+				}
+				require.Len(t, records, want)
+			}
+		})
+	}
+}
+
+func TestRebindingTargetOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		bindings    [2]int
+		wantTargets []string
+	}{
+		{name: "more free slots first", bindings: [2]int{2, 0}, wantTargets: []string{"b"}},
+		{name: "equal free slots ordered by UID", bindings: [2]int{0, 0}, wantTargets: []string{"a"}},
+		{name: "retain source when targets fill", bindings: [2]int{3, 2}, wantTargets: []string{"b", "source"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := serving(3)
+			limit := int32(3)
+			parent.Spec.SessionPolicy.MaxSessionsPerSandbox = &limit
+			source := member(parent, "source")
+			targets := []*agents.Sandbox{member(parent, "a"), member(parent, "b")}
+			const createdAt = "2026-11-18T10:00:00Z"
+			records := sessionbinding.Bindings{}
+			for i := range tc.wantTargets {
+				records[fmt.Sprintf("%022d", i)] = sessionbinding.Record{CreatedAt: createdAt, Phase: sessionbinding.Moving}
+			}
+			var err error
+			source.Annotations, err = sessionbinding.Encode(nil, records)
+			require.NoError(t, err)
+			for i, target := range targets {
+				readyRetentionMember(target)
+				records := sessionbinding.Bindings{}
+				for j := range tc.bindings[i] {
+					records[fmt.Sprintf("%s%021d", target.Name, j)] = sessionbinding.Record{CreatedAt: createdAt}
+				}
+				target.Annotations, err = sessionbinding.Encode(nil, records)
+				require.NoError(t, err)
+			}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source, targets[0], targets[1]).Build()
+			var snapshot agents.SandboxList
+			require.NoError(t, c.List(t.Context(), &snapshot))
+			changed, _, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, snapshot.Items)
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.NoError(t, c.List(t.Context(), &snapshot))
+			for i, wantTarget := range tc.wantTargets {
+				id := fmt.Sprintf("%022d", i)
+				var owners []string
+				for _, box := range snapshot.Items {
+					records, err := sessionbinding.Decode(box.Annotations)
+					require.NoError(t, err)
+					if record, exists := records[id]; exists {
+						owners = append(owners, box.Name)
+						require.Equal(t, createdAt, record.CreatedAt)
+						wantPhase := ""
+						if wantTarget == source.Name {
+							wantPhase = sessionbinding.Moving
+						}
+						require.Equal(t, wantPhase, record.Phase)
+					}
+				}
+				require.Equal(t, []string{wantTarget}, owners, "session %s must have exactly one expected owner", id)
 			}
 		})
 	}
@@ -503,7 +820,7 @@ func TestRebindingSingleReconcile(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			parent := serving(4)
 			limit := int32(1)
-			if mode == "same source shared target" {
+			if mode == "same source shared target" || mode == "shared target" {
 				limit = 2
 			}
 			parent.Spec.SessionPolicy.MaxSessionsPerSandbox = &limit
@@ -544,8 +861,6 @@ func TestRebindingSingleReconcile(t *testing.T) {
 			for _, source := range sources {
 				objects = append(objects, source)
 			}
-			entered := make(chan struct{}, 2)
-			release := make(chan struct{})
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			if mode == "canceled" {
@@ -555,23 +870,7 @@ func TestRebindingSingleReconcile(t *testing.T) {
 				if strings.HasPrefix(obj.GetName(), "target-") && mode == "partial error" {
 					return errors.New("target write rejected")
 				}
-				if strings.HasPrefix(obj.GetName(), "source-") && (mode == "shared target" || mode == "independent sources") {
-					records, err := sessionbinding.Decode(obj.(*agents.Sandbox).Annotations)
-					if err != nil {
-						return err
-					}
-					for _, record := range records {
-						if record.TargetSandboxUID == "" || mode == "independent sources" {
-							entered <- struct{}{}
-							select {
-							case <-release:
-							case <-ctx.Done():
-								return ctx.Err()
-							}
-							break
-						}
-					}
-				}
+
 				if err := c.Patch(ctx, obj, patch, opts...); err != nil {
 					return err
 				}
@@ -583,24 +882,13 @@ func TestRebindingSingleReconcile(t *testing.T) {
 				}
 				return nil
 			}}).Build()
-			if mode == "shared target" || mode == "independent sources" {
-				go func() {
-					for range 2 {
-						select {
-						case <-entered:
-						case <-ctx.Done():
-							return
-						}
-					}
-					close(release)
-				}()
-			}
+
 			var list agents.SandboxList
 			if err := c.List(t.Context(), &list); err != nil {
 				t.Fatal(err)
 			}
 			changed, pending, err := NewReconciler(c).reconcileRebindings(ctx, parent, list.Items)
-			if !pending || changed != (mode != "canceled") || (err != nil) != (mode == "partial error" || mode == "canceled" || mode == "shared target") {
+			if !pending || changed != (mode != "canceled") || (err != nil) != (mode == "partial error" || mode == "canceled") {
 				t.Fatalf("changed=%v pending=%v err=%v", changed, pending, err)
 			}
 			if err := c.List(t.Context(), &list); err != nil {
@@ -624,9 +912,6 @@ func TestRebindingSingleReconcile(t *testing.T) {
 				}
 			}
 			wantActive, wantMoving := 2, 0
-			if mode == "shared target" {
-				wantActive, wantMoving = 1, 1
-			}
 			if mode == "partial error" || mode == "canceled" {
 				wantActive, wantMoving = 0, 2
 			}
@@ -637,52 +922,46 @@ func TestRebindingSingleReconcile(t *testing.T) {
 	}
 }
 
-func TestRebindingConcurrencyBoundAndCancellation(t *testing.T) {
-	parent := serving(24)
-	var objects []client.Object
-	for i := range 12 {
-		source, target := member(parent, fmt.Sprintf("source-%d", i)), member(parent, fmt.Sprintf("target-%d", i))
-		id := fmt.Sprintf("%022d", i)
-		var err error
-		source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: {CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving, TargetSandboxUID: string(target.UID)}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		target.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: {CreatedAt: "2026-11-18T10:00:00Z"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		objects = append(objects, source, target)
+func TestRebindingCancellationStopsFurtherBatches(t *testing.T) {
+	parent := serving(2)
+	source, target := member(parent, "source"), member(parent, "target")
+	readyRetentionMember(target)
+	records := sessionbinding.Bindings{}
+	for i := range 129 {
+		records[fmt.Sprintf("%022d", i)] = sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving}
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	var err error
+	source.Annotations, err = sessionbinding.Encode(nil, records)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	var mu sync.Mutex
-	active, peak, calls := 0, 0, 0
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-		mu.Lock()
-		active++
-		calls++
-		if active > peak {
-			peak = active
-		}
-		if active == 10 {
-			cancel()
-		}
-		mu.Unlock()
-		<-ctx.Done()
-		mu.Lock()
-		active--
-		mu.Unlock()
-		return ctx.Err()
-	}}).Build()
-	var list agents.SandboxList
-	if err := c.List(t.Context(), &list); err != nil {
-		t.Fatal(err)
-	}
-	changed, pending, err := NewReconciler(c).reconcileRebindings(ctx, parent, list.Items)
-	if changed || !pending || !errors.Is(err, context.Canceled) || peak != 10 || calls != 10 || active != 0 {
-		t.Fatalf("changed=%v pending=%v err=%v peak=%d calls=%d active=%d", changed, pending, err, peak, calls, active)
-	}
+	targetWrites := 0
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source, target).
+		WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+				return err
+			}
+			if obj.GetName() == target.Name {
+				targetWrites++
+				cancel()
+			}
+			return nil
+		}}).Build()
+	var snapshot agents.SandboxList
+	require.NoError(t, c.List(t.Context(), &snapshot))
+	changed, pending, err := NewReconciler(c).reconcileRebindings(ctx, parent, snapshot.Items)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, changed)
+	require.True(t, pending)
+	require.Equal(t, 1, targetWrites)
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(source), source))
+	records, err = sessionbinding.Decode(source.Annotations)
+	require.NoError(t, err)
+	require.Len(t, records, 129, "cancellation must retain every source record")
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(target), target))
+	records, err = sessionbinding.Decode(target.Annotations)
+	require.NoError(t, err)
+	require.Len(t, records, 64, "only the first batch may reach the target")
 }
 
 func TestRebindingRepairsLateActiveWrite(t *testing.T) {
@@ -1023,7 +1302,7 @@ func TestRebindingMultipleMovingSourcesConverge(t *testing.T) {
 						t.Fatal(err)
 					}
 					records, err := sessionbinding.Decode(current.Annotations)
-					if err != nil || records[id].Phase != sessionbinding.Moving {
+					if record, exists := records[id]; err != nil || exists && record.Phase != sessionbinding.Moving {
 						t.Fatalf("noncanonical journal overwritten: %v %v", records, err)
 					}
 				}
@@ -1115,7 +1394,7 @@ func TestRebindingCleanupResult(t *testing.T) {
 			if len(sources) != 1 {
 				t.Fatalf("sources=%v", sources)
 			}
-			changed, err := NewReconciler(c).reconcileSourceBindings(t.Context(), parent, sources[0], bindings)
+			changed, err := NewReconciler(c).reconcileSourceBindings(t.Context(), parent, sources[0], bindings, make(map[*agents.Sandbox]bool))
 			if !changed || targetCalls != 1 {
 				t.Fatalf("changed=%v target calls=%d err=%v", changed, targetCalls, err)
 			}
@@ -1131,8 +1410,10 @@ func TestRebindingCleanupResult(t *testing.T) {
 				if len(records) != 0 {
 					t.Fatalf("failed target unexpectedly bound: %v", records)
 				}
-			} else if len(records) != 1 || records[first].CreatedAt != record.CreatedAt || records[first].Phase != "" {
-				t.Fatalf("confirmed target binding lost or extra session processed: %v", records)
+			} else {
+				require.Equal(t, sessionbinding.Bindings{
+					first: {CreatedAt: record.CreatedAt}, second: {CreatedAt: record.CreatedAt},
+				}, records, "the whole confirmed batch must remain on the target")
 			}
 			switch mode {
 			case "source gone":
@@ -1178,14 +1459,17 @@ func TestBindingPatchProgress(t *testing.T) {
 				t.Fatal(err)
 			}
 			records := sessionbinding.Bindings{"000000000000000session": {CreatedAt: "2026-11-18T10:00:00Z"}}
-			migration := bindingMigration{reconciler: NewReconciler(c), source: source, bindings: map[*agents.Sandbox]sessionbinding.Bindings{source: {}}}
+			migration := bindingMigration{reconciler: NewReconciler(c), source: source, bindings: map[*agents.Sandbox]sessionbinding.Bindings{source: {}}, staleMembers: make(map[*agents.Sandbox]bool)}
 			err := migration.patchAndObserve(t.Context(), source, records)
 			wantPatched := mode != "rejected"
-			if (err != nil) != (mode != "success") || migration.changed != wantPatched || migration.sourceConfirmed != wantPatched {
-				t.Fatalf("changed=%t confirmed=%t err=%v", migration.changed, migration.sourceConfirmed, err)
+			if (err != nil) != (mode != "success") || migration.changed != wantPatched || migration.staleMembers[source] != (mode != "success") {
+				t.Fatalf("changed=%t stale=%t err=%v", migration.changed, migration.staleMembers[source], err)
 			}
 			if mode == "success" && !reflect.DeepEqual(migration.bindings[source], records) {
 				t.Fatalf("view=%v", migration.bindings[source])
+			}
+			if mode == "invalid response" {
+				require.Equal(t, sessionbinding.Bindings{}, migration.bindings[source], "invalid responses must preserve the last decoded binding view")
 			}
 		})
 	}

@@ -23,7 +23,6 @@ import (
 	"maps"
 	"slices"
 	"sort"
-	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -249,31 +248,29 @@ func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.Ses
 	if len(sources) == 0 {
 		return false, false, nil
 	}
-	// Each source owns a private view. Successful API responses advance that view;
-	// concurrent workers sharing a target instead conflict on its captured RV.
-	const concurrency = 10
-	workers := make(chan struct{}, concurrency)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
+	// One private view per service serializes migration writes to shared targets.
+	// Successful responses advance capacity and RV before the next source plans.
+	view := make(map[*agents.Sandbox]sessionbinding.Bindings, len(bindings))
+	copies := make(map[*agents.Sandbox]*agents.Sandbox, len(bindings))
+	for box, records := range bindings {
+		copy := box.DeepCopy()
+		copies[box] = copy
+		view[copy] = records
+	}
+	sort.Slice(sources, func(i, j int) bool { return sources[i].UID < sources[j].UID })
+	staleMembers := make(map[*agents.Sandbox]bool)
 	for _, original := range sources {
-		select {
-		case workers <- struct{}{}:
-		case <-ctx.Done():
-			wg.Wait()
+		if ctx.Err() != nil {
 			return changed, true, errors.Join(err, ctx.Err())
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { <-workers }()
-			taskChanged, taskErr := r.reconcileSourceBindings(ctx, parent, original, bindings)
-			mu.Lock()
-			changed = changed || taskChanged
-			err = errors.Join(err, taskErr)
-			mu.Unlock()
-		}()
+		source := copies[original]
+		if staleMembers[source] {
+			continue
+		}
+		taskChanged, taskErr := r.reconcileSourceBindings(ctx, parent, source, view, staleMembers)
+		changed = changed || taskChanged
+		err = errors.Join(err, taskErr)
 	}
-	wg.Wait()
 	return changed, true, err
 }
 
@@ -401,97 +398,120 @@ func collectBindingMigrations(ctx context.Context, parent *agents.SessionService
 	return bindings, sources
 }
 
-// reconcileSourceBindings advances sessions in order using a private member view.
-func (r *Reconciler) reconcileSourceBindings(ctx context.Context, parent *agents.SessionService, original *agents.Sandbox, bindings map[*agents.Sandbox]sessionbinding.Bindings) (changed bool, err error) {
-	view := make(map[*agents.Sandbox]sessionbinding.Bindings, len(bindings))
-	var source *agents.Sandbox
-	for box, records := range bindings {
-		copy := box.DeepCopy()
-		view[copy] = maps.Clone(records)
-		if box == original {
-			source = copy
-		}
-	}
-	ids := make([]string, 0, len(view[source]))
-	for id, record := range view[source] {
+const migrationBatchSize = 64
+
+// reconcileSourceBindings drains batches using the service's shared private view.
+func (r *Reconciler) reconcileSourceBindings(ctx context.Context, parent *agents.SessionService, source *agents.Sandbox, bindings map[*agents.Sandbox]sessionbinding.Bindings, staleMembers map[*agents.Sandbox]bool) (changed bool, err error) {
+	ids := make([]string, 0, len(bindings[source]))
+	for id, record := range bindings[source] {
 		if record.Phase == sessionbinding.Moving {
 			ids = append(ids, id)
 		}
 	}
 	sort.Strings(ids)
-	for _, id := range ids {
+	for len(ids) > 0 {
 		migration := bindingMigration{
 			reconciler: r, parent: parent, source: source,
-			id: id, record: view[source][id], bindings: view,
+			bindings: bindings, staleMembers: staleMembers,
+		}
+		if err := migration.planBatch(ctx, ids); err != nil {
+			return changed, err
+		}
+		if len(migration.records) == 0 {
+			return changed, nil
 		}
 		taskErr := migration.reconcile(ctx)
 		changed = changed || migration.changed
-		// A failed decision needs a new informer snapshot for this source.
-		// Independent source workers continue, including on RV conflicts.
-		if taskErr != nil {
+		// Failed writes require a new observation. Other sources can still use
+		// independent members, but never a member whose write outcome is stale.
+		if taskErr != nil || migration.sourceGone {
 			return changed, taskErr
 		}
-		if migration.sourceGone {
-			// Remaining sessions cannot be recovered from a deleted source.
-			return changed, nil
-		}
+		ids = slices.DeleteFunc(ids, func(id string) bool {
+			_, processed := migration.records[id]
+			return processed
+		})
 	}
 	return changed, nil
 }
 
-// bindingMigration owns one session's progress within its source worker's view.
+// bindingMigration advances one source -> target batch through the durable journal.
 type bindingMigration struct {
-	reconciler      *Reconciler
-	parent          *agents.SessionService
-	source, target  *agents.Sandbox
-	id              string
-	record          sessionbinding.Record
-	bindings        map[*agents.Sandbox]sessionbinding.Bindings
-	changed         bool
-	sourceConfirmed bool
-	sourceGone      bool
+	reconciler     *Reconciler
+	parent         *agents.SessionService
+	source, target *agents.Sandbox
+	records        sessionbinding.Bindings
+	bindings       map[*agents.Sandbox]sessionbinding.Bindings
+	staleMembers   map[*agents.Sandbox]bool
+	changed        bool
+	sourceGone     bool
 }
 
-func (m *bindingMigration) reconcile(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
+func (m *bindingMigration) planBatch(ctx context.Context, ids []string) error {
+	m.records = make(sessionbinding.Bindings)
+	sourceRecords := maps.Clone(m.bindings[m.source])
+	var targetRecords sessionbinding.Bindings
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		record := m.bindings[m.source][id]
+		deadline, err := sessionbinding.ExpiresAt(record, m.parent.Spec.SessionPolicy.ExpireAfterCreation)
+		if err != nil {
+			return err
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			continue
+		}
+		target, err := m.selectTarget(id, record)
+		if err != nil {
+			return err
+		}
+		if target == nil || m.target != nil && target != m.target {
+			continue
+		}
+		if m.target == nil {
+			m.target = target
+			targetRecords = maps.Clone(m.bindings[target])
+		}
+		_, alreadyActive := targetRecords[id]
+		if !alreadyActive && !m.canAcceptBinding(target, targetRecords, id, record) {
+			continue
+		}
+		intent := record
+		intent.TargetSandboxUID = string(target.UID)
+		sourceRecords[id] = intent
+		if _, err := sessionbinding.Encode(m.source.Annotations, sourceRecords); err != nil {
+			if len(m.records) != 0 {
+				break // Commit the smaller batch before extending its journal.
+			}
+			return fmt.Errorf("record migration target on member %s: %w", m.source.Name, err)
+		}
+		if !alreadyActive {
+			targetRecords[id] = sessionbinding.Record{CreatedAt: record.CreatedAt}
+		}
+		m.records[id] = record
+		if len(m.records) == migrationBatchSize {
+			break
+		}
 	}
-	deadline, err := sessionbinding.ExpiresAt(m.record, m.parent.Spec.SessionPolicy.ExpireAfterCreation)
-	if err != nil {
-		return err
-	}
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
-		return nil
-	}
-	if err := m.ensureTargetRecorded(ctx); err != nil {
-		return err
-	}
-	// No eligible destination is visible; retain the current hint and wait.
-	if m.target == nil {
-		return nil
-	}
-	active, err := m.ensureTargetActive(ctx)
-	if err != nil || !active {
-		return err
-	}
-	return m.cleanupSource(ctx)
+	return nil
 }
 
-func (m *bindingMigration) ensureTargetRecorded(ctx context.Context) error {
+func (m *bindingMigration) selectTarget(id string, record sessionbinding.Record) (*agents.Sandbox, error) {
 	var preferred, active *agents.Sandbox
 	canonical := m.source
 	for box, records := range m.bindings {
 		if box == m.source {
 			continue
 		}
-		if string(box.UID) == m.record.TargetSandboxUID {
+		if string(box.UID) == record.TargetSandboxUID {
 			preferred = box
 		}
-		if other, exists := records[m.id]; exists {
+		if other, exists := records[id]; exists {
 			if other.Phase == sessionbinding.Moving {
-				// Duplicate Active copies can independently become Moving through
-				// partial Gateway observations. Only the lowest-UID source advances
-				// while no Active destination exists; retain the other journals.
+				// Only the lowest-UID journal creates a target when duplicate
+				// Moving copies exist. An Active copy lets every source finish.
 				if box.UID < canonical.UID {
 					canonical = box
 				}
@@ -501,73 +521,69 @@ func (m *bindingMigration) ensureTargetRecorded(ctx context.Context) error {
 				continue
 			}
 			if active != nil {
-				return fmt.Errorf("SessionBindingConflict: session %s has conflicting bindings", m.id)
+				return nil, fmt.Errorf("SessionBindingConflict: session %s has conflicting bindings", id)
 			}
 			active = box
 		}
 	}
-	if active == nil && canonical != m.source {
-		return nil
-	}
 	if active != nil {
-		// Adopt an observed Active copy before creating another, even if a
-		// previous target hint points elsewhere or this member is no longer Ready.
-		m.target = active
-	} else if preferred != nil && m.canAcceptBinding(preferred) {
-		m.target = preferred
-	} else {
-		var candidates []*agents.Sandbox
-		for box := range m.bindings {
-			if box != m.source && m.canAcceptBinding(box) {
-				candidates = append(candidates, box)
-			}
+		// Adopt durable Active copies even after NotReady. A failed confirmation
+		// must wait for observation instead of creating another destination.
+		if m.staleMembers[active] {
+			return nil, nil
 		}
-		sort.Slice(candidates, func(i, j int) bool {
-			if len(m.bindings[candidates[i]]) != len(m.bindings[candidates[j]]) {
-				return len(m.bindings[candidates[i]]) < len(m.bindings[candidates[j]])
-			}
-			return candidates[i].UID < candidates[j].UID
-		})
-		if len(candidates) == 0 {
-			return nil
+		return active, nil
+	}
+	if canonical != m.source || preferred != nil && m.staleMembers[preferred] {
+		return nil, nil
+	}
+	if preferred != nil && m.canAcceptBinding(preferred, m.bindings[preferred], id, record) {
+		return preferred, nil
+	}
+	var candidates []*agents.Sandbox
+	for box, records := range m.bindings {
+		if box != m.source && m.canAcceptBinding(box, records, id, record) {
+			candidates = append(candidates, box)
 		}
-		m.target = candidates[0]
 	}
-	if string(m.target.UID) == m.record.TargetSandboxUID {
-		return nil
+	sortMigrationTargets(candidates, m.bindings)
+	if len(candidates) == 0 {
+		return nil, nil
 	}
-	// This is a recovery preference, not an exclusive reservation. A late old
-	// target write can temporarily duplicate Active bindings; repair converges it.
-	m.record.TargetSandboxUID = string(m.target.UID)
+	return candidates[0], nil
+}
+
+func (m *bindingMigration) reconcile(ctx context.Context) error {
+	if err := m.ensureTargetRecorded(ctx); err != nil {
+		return err
+	}
+	active, err := m.ensureTargetActive(ctx)
+	if err != nil || !active {
+		return err
+	}
+	return m.cleanupSource(ctx)
+}
+
+func (m *bindingMigration) ensureTargetRecorded(ctx context.Context) error {
 	next := maps.Clone(m.bindings[m.source])
-	next[m.id] = m.record
+	for id, record := range m.records {
+		record.TargetSandboxUID = string(m.target.UID)
+		next[id] = record
+	}
+	// Persist the whole batch before any target write. Even unchanged hints
+	// require source UID/RV confirmation after restart or leader handoff.
 	return m.patchAndObserve(ctx, m.source, next)
 }
 
 func (m *bindingMigration) ensureTargetActive(ctx context.Context) (bool, error) {
-	// Selection already checked this private target snapshot. The UID/RV PATCH
-	// confirms it against concurrent changes before source cleanup.
-	if _, exists := m.bindings[m.target][m.id]; exists {
-		// Confirm the observed target against the API with the same UID/RV before
-		// removing its source, regardless of the target's current readiness.
-		// A durable Active binding completes migration even if traffic is unavailable.
-		// No APIReader or uncached business Get is used.
-		if err := m.patchAndObserve(ctx, m.target, m.bindings[m.target]); err != nil {
-			return false, err
-		}
-		return effectiveMember(m.parent, m.target), nil
-	}
 	next := maps.Clone(m.bindings[m.target])
-	next[m.id] = sessionbinding.Record{CreatedAt: m.record.CreatedAt}
-	// Resume the persisted destination after restart or leader handoff.
-	// Success changes the target RV, rejecting older writes to that snapshot.
-	// Conflict may mean a previous write succeeded; observe again rather than
-	// selecting another target. Unknown outcomes likewise retain the intent.
-	if !m.sourceConfirmed {
-		if err := m.patchAndObserve(ctx, m.source, m.bindings[m.source]); err != nil {
-			return false, err
+	for id, record := range m.records {
+		if _, exists := next[id]; !exists {
+			next[id] = sessionbinding.Record{CreatedAt: record.CreatedAt}
 		}
 	}
+	// One UID/RV PATCH confirms all Active records in the batch. Unknown write
+	// outcomes retain the source and target hints until a fresh observation.
 	if err := m.patchAndObserve(ctx, m.target, next); err != nil {
 		return false, err
 	}
@@ -576,47 +592,57 @@ func (m *bindingMigration) ensureTargetActive(ctx context.Context) (bool, error)
 
 func (m *bindingMigration) cleanupSource(ctx context.Context) error {
 	remaining := maps.Clone(m.bindings[m.source])
-	delete(remaining, m.id)
+	for id := range m.records {
+		delete(remaining, id)
+	}
 	err := m.patchAndObserve(ctx, m.source, remaining)
 	if apierrors.IsNotFound(err) {
-		// The target is already confirmed Active. A vanished source needs no
-		// further cleanup, and its worker must not process stale source records.
+		// All targets are confirmed Active. Stop using a vanished source journal.
 		m.sourceGone = true
 		return nil
 	}
 	return err
 }
 
-func (m *bindingMigration) canAcceptBinding(box *agents.Sandbox) bool {
+func (m *bindingMigration) canAcceptBinding(box *agents.Sandbox, records sessionbinding.Bindings, id string, record sessionbinding.Record) bool {
 	// A Moving copy is another source journal, never a destination to overwrite.
-	if _, exists := m.bindings[box][m.id]; exists {
+	if _, exists := records[id]; exists {
 		return false
 	}
-	if !bindingTargetReady(m.parent, box) {
+	if m.staleMembers[box] || !bindingTargetReady(m.parent, box) {
 		return false
 	}
 	limit := sessionbinding.MaxRecords
 	if m.parent.Spec.SessionPolicy.MaxSessionsPerSandbox != nil {
 		limit = int(*m.parent.Spec.SessionPolicy.MaxSessionsPerSandbox)
 	}
-	// Capacity is checked locally, not by the API server. Rejection does not
-	// prove an earlier write failed; a later observation may reuse its binding.
-	if len(m.bindings[box]) >= limit {
+	if len(records) >= limit {
 		return false
 	}
-	next := maps.Clone(m.bindings[box])
-	next[m.id] = sessionbinding.Record{CreatedAt: m.record.CreatedAt}
+	next := maps.Clone(records)
+	next[id] = sessionbinding.Record{CreatedAt: record.CreatedAt}
 	_, err := sessionbinding.Encode(box.Annotations, next)
 	return err == nil
 }
 
-// patchAndObserve advances only this worker's private view from the complete API
-// response. Partial success remains progress even if a later migration stage fails.
+// sortMigrationTargets prefers more free slots, then the lowest UID for ties.
+// All targets share the service's session limit, so fewer bindings means more free slots.
+func sortMigrationTargets(candidates []*agents.Sandbox, bindings map[*agents.Sandbox]sessionbinding.Bindings) {
+	sort.Slice(candidates, func(i, j int) bool {
+		if len(bindings[candidates[i]]) != len(bindings[candidates[j]]) {
+			return len(bindings[candidates[i]]) < len(bindings[candidates[j]])
+		}
+		return candidates[i].UID < candidates[j].UID
+	})
+}
+
+// patchAndObserve shares successful responses and invalidates failed snapshots
+// across sources. Retain observed records so unknown writes cannot hide journals.
 func (m *bindingMigration) patchAndObserve(ctx context.Context, box *agents.Sandbox, records sessionbinding.Bindings) error {
 	patched, err := m.reconciler.patchBindingView(ctx, m.bindings, box, records)
 	m.changed = m.changed || patched
-	if patched && box == m.source {
-		m.sourceConfirmed = true
+	if err != nil {
+		m.staleMembers[box] = true
 	}
 	return err
 }
@@ -629,7 +655,10 @@ func (r *Reconciler) patchBindingView(ctx context.Context, view map[*agents.Sand
 		return false, err
 	}
 	*box = *updated
-	view[box], err = sessionbinding.Decode(box.Annotations)
+	decoded, err := sessionbinding.Decode(box.Annotations)
+	if err == nil {
+		view[box] = decoded
+	}
 	return true, err
 }
 
