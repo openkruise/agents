@@ -261,8 +261,8 @@ PVC, so a PV without a matching PVC returns `404` on both. `GET /volumes`
   `--e2b-enable-volume-api`): create/list/get/connect/delete lifecycle with
   PVC/PV state assertions, create-validation `400`s, default-storage-class
   resolution, storage-class annotation defaults, not-found semantics,
-  unowned-PVC connect, cross-user `404` isolation, and flag gating by
-  toggling the deployment argument at runtime. Under `VOLUME_E2E=true` a
+  unowned-PVC connect with delete denial, cross-user `404` isolation, and
+  flag gating by toggling the deployment argument at runtime. Under `VOLUME_E2E=true` a
   disabled API or a missing hostpath StorageClass fails the suite instead of
   skipping, the declared fixture classes are pinned to their manifest values
   (default marker, Immediate binding, `2Gi` / `ReadOnlyMany` annotations),

@@ -445,7 +445,8 @@ def test_volume_not_found_semantics(config):
 
 
 def test_volume_unowned_pvc_connect(config, volume_cleanup):
-    """A pre-existing PVC without an owner annotation is connectable by anyone."""
+    """A pre-existing PVC without an owner annotation is connectable by anyone
+    but not deletable through the API (deletion requires an explicit owner)."""
     name = _unique_name()
     volume_cleanup(name)
     manifest = {
@@ -475,10 +476,11 @@ def test_volume_unowned_pvc_connect(config, volume_cleanup):
     assert resp.status_code == 200
     assert all(v["name"] != name for v in resp.json())
 
+    # An unowned claim answers like missing on delete and stays intact; the
+    # kubectl cleanup fixture removes it (Delete reclaim policy drops the PV).
     resp = _delete_volume(config, volume_id)
-    assert resp.status_code == 204, resp.text
-    _wait_gone(_get_pvc, name)
-    _wait_gone(_get_pv, volume_id)
+    assert resp.status_code == 404, resp.text
+    assert _get_pvc(name) is not None, "denied delete must leave the PVC intact"
 
 
 def test_volume_cross_user_isolation(config, volume_cleanup):
