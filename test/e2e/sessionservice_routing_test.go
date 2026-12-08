@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -32,8 +33,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -73,6 +76,7 @@ var _ = Describe("SessionService Gateway routing", Label("sessionservice-routing
 			labels["test.agents.kruise.io/run-id"] = runID
 		}
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "sessionservice-routing-", Labels: labels}}
+		Expect(k8sClient.Create(ctx, ns.DeepCopy(), client.DryRunAll)).To(Succeed())
 		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
 		namespace := ns.Name
 		DeferCleanup(func() {
@@ -95,10 +99,10 @@ var _ = Describe("SessionService Gateway routing", Label("sessionservice-routing
 					AutomountServiceAccountToken: ptr.To(false),
 					Containers: []corev1.Container{{
 						Name: "main", Image: image,
-						Env: []corev1.EnvVar{{Name: "POD_UID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}}},
+						Env: []corev1.EnvVar{{Name: "TEMPLATE_VERSION", Value: "v1"}, {Name: "POD_UID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}}},
 						Command: []string{"sh", "-ec", `
 printf 'server { listen 8080; location / { if (!-f /tmp/routing-ready) { return 503; } return 200 "%s\\n"; } }\n' "$POD_UID" > /etc/nginx/conf.d/default.conf
-touch /tmp/routing-ready
+if [ "$TEMPLATE_VERSION" = v1 ]; then touch /tmp/routing-ready; fi
 exec nginx -g 'daemon off;'
 `},
 						ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"test", "-f", "/tmp/routing-ready"}}}, PeriodSeconds: 1, FailureThreshold: 1},
@@ -167,8 +171,8 @@ exec nginx -g 'daemon off;'
 		return response, strings.TrimSpace(string(body))
 	}
 	allocate := func(c *http.Client) (*http.Response, string) {
-		// Only initial admission tolerates Gateway informer startup delay. The
-		// migration request below is issued exactly once, without this retry loop.
+		// New allocations tolerate Gateway informer startup delay. Existing
+		// Session assertions below check ownership separately from HTTP routing.
 		var response *http.Response
 		var body string
 		Eventually(func() int {
@@ -296,59 +300,263 @@ exec nginx -g 'daemon off;'
 		}
 	})
 
-	It("keeps BestEffort bindings while unavailable and reuses them after recovery", func() {
-		start("BestEffort")
+	DescribeTable("does not migrate a session when its Sandbox is NotReady", func(affinity string) {
+		start(affinity)
 		initial, uid := allocate(headerClient)
 		sid := initial.Header.Get(sessionHeader)
 		old, pod := boundPod(sid, uid)
 		before, err := sessionbinding.Decode(old.Annotations)
 		Expect(err).NotTo(HaveOccurred())
-		setReady(pod, old, false)
-		Eventually(func(g Gomega) {
-			response, body := request(headerClient, sid)
-			g.Expect(response.StatusCode).To(Equal(http.StatusBadGateway))
-			g.Expect(body).To(Equal("BoundSandboxUnavailable"))
-		}, 15*time.Second, time.Second).Should(Succeed())
-		Consistently(func(g Gomega) {
-			assertRetainedBinding(g, sid, old, before[sid])
-		}, 3*time.Second, 200*time.Millisecond).Should(Succeed())
-		setReady(pod, old, true)
-		Eventually(func(g Gomega) {
-			response, body := request(headerClient, sid)
-			g.Expect(response.StatusCode).To(Equal(http.StatusOK))
-			g.Expect(response.Header.Get(sessionHeader)).To(Equal(sid))
-			g.Expect(body).To(Equal(uid))
-		}, 15*time.Second, time.Second).Should(Succeed())
-		Eventually(func(g Gomega) {
-			assertRetainedBinding(g, sid, old, before[sid])
-		}, time.Minute, time.Second).Should(Succeed())
-	})
 
-	It("keeps Strict bindings while unavailable and reuses them after recovery", func() {
-		start("Strict")
-		initial, uid := allocate(headerClient)
-		sid := initial.Header.Get(sessionHeader)
-		old, pod := boundPod(sid, uid)
-		before, err := sessionbinding.Decode(old.Annotations)
-		Expect(err).NotTo(HaveOccurred())
+		By("making the bound Pod unavailable without deleting its Sandbox")
 		setReady(pod, old, false)
 		Eventually(func(g Gomega) {
 			response, body := request(headerClient, sid)
 			g.Expect(response.StatusCode).To(Equal(http.StatusBadGateway))
 			g.Expect(body).To(Equal("BoundSandboxUnavailable"))
 		}, 15*time.Second, time.Second).Should(Succeed())
+
+		By("allocating new Sessions only to the other Ready member")
+		other, otherUID := allocate(headerClient)
+		Expect(otherUID).NotTo(Equal(uid))
+		otherBox, _ := boundPod(other.Header.Get(sessionHeader), otherUID)
+		Expect(otherBox.UID).NotTo(Equal(old.UID))
 		Consistently(func(g Gomega) {
 			assertRetainedBinding(g, sid, old, before[sid])
-		}, 3*time.Second, 200*time.Millisecond).Should(Succeed())
+			var current agents.Sandbox
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&old), &current)).To(Succeed())
+			g.Expect(current.DeletionTimestamp).To(BeNil())
+			g.Expect(current.Annotations[sessionbinding.StateAnnotation]).To(BeEmpty())
+			g.Expect(meta.IsStatusConditionTrue(current.Status.Conditions, string(agents.SandboxConditionReady))).To(BeFalse())
+		}, 5*time.Second, 500*time.Millisecond).Should(Succeed())
+
+		By("reusing the original binding and Pod after readiness recovers")
 		setReady(pod, old, true)
 		Eventually(func(g Gomega) {
 			response, body := request(headerClient, sid)
 			g.Expect(response.StatusCode).To(Equal(http.StatusOK))
 			g.Expect(response.Header.Get(sessionHeader)).To(Equal(sid))
 			g.Expect(body).To(Equal(uid))
-		}, 15*time.Second, time.Second).Should(Succeed())
-		Eventually(func(g Gomega) {
 			assertRetainedBinding(g, sid, old, before[sid])
+		}, 15*time.Second, time.Second).Should(Succeed())
+	}, Entry("BestEffort", "BestEffort"), Entry("Strict", "Strict"))
+
+	DescribeTable("drains sessions before replacing members during a rolling upgrade", func(affinity string) {
+		service.Spec.SessionPolicy.MaxSessionsPerSandbox = ptr.To[int32](2)
+		service.Spec.UpdateStrategy.MaxSurge = ptr.To(intstr.FromInt(1))
+		start(affinity)
+		originalMembers := members()
+		original := map[string]sessionbinding.Record{}
+		for range 4 {
+			response, uid := allocate(headerClient)
+			sid := response.Header.Get(sessionHeader)
+			box, _ := boundPod(sid, uid)
+			records, err := sessionbinding.Decode(box.Annotations)
+			Expect(err).NotTo(HaveOccurred())
+			original[sid] = records[sid]
+		}
+		for _, box := range members() {
+			records, err := sessionbinding.Decode(box.Annotations)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(records).To(HaveLen(2))
+		}
+
+		retained := maps.Clone(original)
+		patchService := func(change func(*agents.SessionService)) {
+			Eventually(func() error {
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(service), service); err != nil {
+					return err
+				}
+				before := service.DeepCopy()
+				change(service)
+				return k8sClient.Patch(ctx, service, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+			}, time.Minute, time.Second).Should(Succeed())
+		}
+		waitForReplacement := func() (agents.Sandbox, corev1.Pod) {
+			var replacement agents.Sandbox
+			var replacementPod corev1.Pod
+			Eventually(func(g Gomega) {
+				var pods corev1.PodList
+				g.Expect(k8sClient.List(ctx, &pods, client.InNamespace(service.Namespace))).To(Succeed())
+				for _, box := range members() {
+					if box.Spec.Template.Spec.Containers[0].Env[0].Value != "v2" || meta.IsStatusConditionTrue(box.Status.Conditions, string(agents.SandboxConditionReady)) {
+						continue
+					}
+					for _, pod := range pods.Items {
+						if !metav1.IsControlledBy(&pod, &box) {
+							continue
+						}
+						for _, container := range pod.Status.ContainerStatuses {
+							if container.Name == "main" && container.State.Running != nil {
+								replacement, replacementPod = box, pod
+								return
+							}
+						}
+					}
+				}
+				g.Expect(false).To(BeTrue(), "waiting for the replacement main container to run behind its readiness gate")
+			}, 5*time.Minute, time.Second).Should(Succeed())
+			return replacement, replacementPod
+		}
+
+		By("publishing v2 with a closed readiness gate and insufficient migration capacity")
+		patchService(func(current *agents.SessionService) {
+			current.Spec.Template.Spec.Containers[0].Env[0].Value = "v2"
+			current.Spec.SessionPolicy.MaxSessionsPerSandbox = ptr.To[int32](1)
+		})
+		replacement, replacementPod := waitForReplacement()
+		Consistently(func(g Gomega) {
+			g.Expect(members()).To(HaveLen(3))
+			for _, old := range originalMembers {
+				var current agents.Sandbox
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&old), &current)).To(Succeed())
+				g.Expect(current.UID).To(Equal(old.UID))
+				g.Expect(current.DeletionTimestamp).To(BeNil())
+				g.Expect(current.Annotations[sessionbinding.StateAnnotation]).To(BeEmpty())
+				g.Expect(meta.IsStatusConditionTrue(current.Status.Conditions, string(agents.SandboxConditionReady))).To(BeTrue())
+				records, err := sessionbinding.Decode(current.Annotations)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(records).To(HaveLen(2))
+				for sid, record := range records {
+					g.Expect(record).To(Equal(original[sid]))
+				}
+			}
+		}, 5*time.Second, 500*time.Millisecond).Should(Succeed())
+
+		for round := range 2 {
+			By(fmt.Sprintf("making replacement %d Ready", round+1))
+			setReady(replacementPod, replacement, true)
+			if affinity == "BestEffort" && round == 1 {
+				break // The final move may finish before the next API read.
+			}
+			var source agents.Sandbox
+			Eventually(func(g Gomega) {
+				draining := 0
+				for _, box := range members() {
+					if box.Annotations[sessionbinding.StateAnnotation] == "draining" {
+						source = box
+						draining++
+					}
+				}
+				g.Expect(draining).To(Equal(1))
+				if affinity == "BestEffort" {
+					records, err := sessionbinding.Decode(source.Annotations)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(records).To(HaveLen(1))
+					for _, record := range records {
+						g.Expect(record.Phase).To(Equal(sessionbinding.Moving))
+					}
+				}
+			}, time.Minute, 200*time.Millisecond).Should(Succeed())
+
+			// One Ready replacement must not authorize two retirements. Hold the
+			// first BestEffort move by capacity; Strict waits for explicit release.
+			Consistently(func(g Gomega) {
+				boxes := members()
+				g.Expect(boxes).To(HaveLen(3))
+				accepting := 0
+				for _, box := range boxes {
+					if box.DeletionTimestamp == nil && box.Annotations[sessionbinding.StateAnnotation] != "draining" && meta.IsStatusConditionTrue(box.Status.Conditions, string(agents.SandboxConditionReady)) {
+						accepting++
+					}
+				}
+				g.Expect(accepting).To(Equal(2), "a draining Ready member must not authorize another retirement")
+				var current agents.Sandbox
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&source), &current)).To(Succeed())
+				g.Expect(current.UID).To(Equal(source.UID))
+				g.Expect(current.DeletionTimestamp).To(BeNil())
+				g.Expect(current.Finalizers).To(ContainElement(sessionbinding.SessionRetentionFinalizer))
+				records, err := sessionbinding.Decode(current.Annotations)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(records).NotTo(BeEmpty())
+				for sid, record := range records {
+					g.Expect(record.CreatedAt).To(Equal(retained[sid].CreatedAt))
+					if affinity == "Strict" {
+						g.Expect(record).To(Equal(retained[sid]))
+					} else {
+						g.Expect(record.Phase).To(Equal(sessionbinding.Moving))
+					}
+				}
+			}, 5*time.Second, 500*time.Millisecond).Should(Succeed())
+			if affinity == "Strict" {
+				if round == 0 {
+					By("excluding the draining member from new allocations even with free capacity")
+					patchService(func(current *agents.SessionService) {
+						current.Spec.SessionPolicy.MaxSessionsPerSandbox = ptr.To[int32](4)
+					})
+					for range 4 {
+						response, uid := allocate(headerClient)
+						sid := response.Header.Get(sessionHeader)
+						box, _ := boundPod(sid, uid)
+						Expect(box.UID).NotTo(Equal(source.UID))
+						records, err := sessionbinding.Decode(box.Annotations)
+						Expect(err).NotTo(HaveOccurred())
+						retained[sid] = records[sid]
+					}
+				}
+				By("routing retained Sessions to the original Pod before explicit release")
+				records, err := sessionbinding.Decode(source.Annotations)
+				Expect(err).NotTo(HaveOccurred())
+				for sid := range records {
+					response, uid := request(headerClient, sid)
+					Expect(response.StatusCode).To(Equal(http.StatusOK))
+					box, _ := boundPod(sid, uid)
+					Expect(box.UID).To(Equal(source.UID))
+				}
+				Eventually(func() error {
+					var current agents.Sandbox
+					if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&source), &current); err != nil {
+						return err
+					}
+					before := current.DeepCopy()
+					current.Annotations[sessionbinding.BindingsAnnotation] = "{}"
+					return k8sClient.Patch(ctx, &current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+				}, time.Minute, time.Second).Should(Succeed())
+			} else if round == 0 {
+				By("restoring target capacity so migration can finish automatically")
+				patchService(func(current *agents.SessionService) {
+					current.Spec.SessionPolicy.MaxSessionsPerSandbox = ptr.To[int32](2)
+				})
+			}
+			Eventually(func(g Gomega) {
+				var current agents.Sandbox
+				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&source), &current)
+				g.Expect(client.IgnoreNotFound(err)).To(Succeed())
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			}, time.Minute, time.Second).Should(Succeed())
+			if round == 0 {
+				replacement, replacementPod = waitForReplacement()
+			}
+		}
+
+		By("checking converged revisions, unique bindings and real v2 Pod routing")
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(service), service)).To(Succeed())
+			g.Expect(service.Status.ObservedGeneration).To(Equal(service.Generation))
+			g.Expect(service.Status.CurrentRevision).To(Equal(service.Status.UpdateRevision))
+			g.Expect(service.Status.ReadyReplicas).To(Equal(int32(2)))
+			g.Expect(members()).To(HaveLen(2))
+			for _, box := range members() {
+				g.Expect(box.DeletionTimestamp).To(BeNil())
+				g.Expect(box.Annotations[sessionbinding.StateAnnotation]).To(BeEmpty())
+				g.Expect(box.Labels[sessionbinding.SessionServiceRevisionLabel]).To(Equal(service.Status.UpdateRevision))
+				g.Expect(box.Spec.Template.Spec.Containers[0].Env[0].Value).To(Equal("v2"))
+				g.Expect(meta.IsStatusConditionTrue(box.Status.Conditions, string(agents.SandboxConditionReady))).To(BeTrue())
+			}
 		}, time.Minute, time.Second).Should(Succeed())
-	})
+		for sid, record := range original {
+			Eventually(func(g Gomega) {
+				response, uid := request(headerClient, sid)
+				if affinity == "Strict" {
+					g.Expect(response.StatusCode).To(Equal(http.StatusNotFound))
+					g.Expect(uid).To(Equal("SessionNotFound"))
+					return
+				}
+				g.Expect(response.StatusCode).To(Equal(http.StatusOK))
+				g.Expect(response.Header.Get(sessionHeader)).To(Equal(sid))
+				box, _ := boundPod(sid, uid)
+				assertRetainedBinding(g, sid, box, record)
+			}, 15*time.Second, time.Second).Should(Succeed())
+		}
+	}, Entry("BestEffort", "BestEffort"), Entry("Strict", "Strict"))
 })
