@@ -108,15 +108,18 @@ user ID with the lookup: after resolving the PVC through the volume-name
 index, a PVC owned by someone else yields a nil result with no error and the
 denial is logged; the API layer maps that to `404`, identical to a missing
 volume, preventing enumeration. A PVC without an owner annotation is
-considered unowned and accessible to any authenticated caller.
+considered unowned and readable/connectable by any authenticated caller;
+deletion is stricter (see below).
 
 `DELETE /volumes/{volumeID}` resolves the PVC through the same helper and
 deletes it, so get, connect, ownership, and delete all agree on which
-object a volumeID refers to. The resolved PVC's owner is re-checked at
-delete time (a foreign owner is denied and answered with the same `404` as
-a missing volume), and the delete carries UID and resourceVersion
-preconditions so a claim replaced or updated since the lookup aborts the
-delete instead of removing someone else's replacement.
+object a volumeID refers to. Deletion requires an explicit owner match on
+the resolved PVC: a foreign or absent owner is denied and answered with
+the same `404` as a missing volume, so pre-existing unowned claims cannot
+be removed through the API (with a `Delete` reclaim policy that would
+destroy the backing volume and its data). The delete carries UID and
+resourceVersion preconditions so a claim replaced or updated since the
+lookup aborts the delete instead of removing someone else's replacement.
 
 ### Volume connect
 
@@ -137,6 +140,14 @@ pass connect but their names are not resolvable at creation, because the
 owner-indexed volume list excludes them. Mounting goes through the existing
 CSI mount path. `connect` does not inspect the PV phase; whether the volume
 can actually be mounted is decided by the CSI mount flow at sandbox creation.
+
+Known limitation of the existing CSI mount path: it fabricates the CSI
+volume ID from the PV name plus a random suffix instead of sending
+`spec.csi.volumeHandle`, so lookup-driven drivers (e.g. csi-driver-host-path)
+cannot resolve dynamically provisioned volumes. Attribute-driven drivers
+(NAS/OSS/NFS) mount from volume attributes and are unaffected. A TODO in the
+mount provider tracks switching to the volume handle per driver; this
+proposal does not change that behavior.
 
 ### volumeMounts and csi-volume-config merge
 
@@ -238,10 +249,10 @@ PVC, so a PV without a matching PVC returns `404` on both. `GET /volumes`
   recreated same-named PVC resolving as the current binder, multiple bound
   PVCs for one PV failing as ambiguous, missing volume, and unowned-PVC
   access through the API-key middleware.
-- Delete tests: owner delete succeeds, foreign-owned and empty-user deletes
-  are denied and leave the PVC intact, unowned PVCs are deletable by any
-  caller, and a claim replaced between lookup and delete survives the
-  precondition-guarded delete.
+- Delete tests: owner delete succeeds; foreign-owned, empty-user, and
+  unowned deletes are denied and leave the PVC intact; and a claim
+  replaced between lookup and delete survives the precondition-guarded
+  delete.
 - Cache startup tests assert the pre-warmed informer set per flag mode:
   Pod only when the volume API is disabled, Pod plus PV and StorageClass
   when enabled.

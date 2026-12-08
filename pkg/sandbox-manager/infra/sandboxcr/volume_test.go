@@ -25,7 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -438,7 +437,7 @@ func TestDeleteVolume(t *testing.T) {
 		err := i.DeleteVolume(context.Background(), opts)
 		assert.Error(t, err)
 		assert.Equal(t, managererrors.ErrorNotAllowed, managererrors.GetErrCode(err))
-		assert.Contains(t, err.Error(), "owned by another user")
+		assert.Contains(t, err.Error(), "not owned by the caller")
 		got := &corev1.PersistentVolumeClaim{}
 		require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pvc), got))
 	})
@@ -520,7 +519,7 @@ func TestDeleteVolume(t *testing.T) {
 		require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pvc), got))
 	})
 
-	t.Run("unowned volume deletable by any caller", func(t *testing.T) {
+	t.Run("unowned volume delete denied", func(t *testing.T) {
 		pvc := &corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "pvc-del-unowned",
@@ -536,10 +535,11 @@ func TestDeleteVolume(t *testing.T) {
 			VolumeID:  "pv-del-unowned",
 			UserID:    "user-1",
 		}
-		require.NoError(t, i.DeleteVolume(context.Background(), opts))
+		err := i.DeleteVolume(context.Background(), opts)
+		require.Error(t, err)
+		assert.Equal(t, managererrors.ErrorNotAllowed, managererrors.GetErrCode(err))
 		got := &corev1.PersistentVolumeClaim{}
-		err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pvc), got)
-		assert.True(t, apierrors.IsNotFound(err))
+		require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pvc), got))
 	})
 
 	t.Run("replaced claim survives delete", func(t *testing.T) {

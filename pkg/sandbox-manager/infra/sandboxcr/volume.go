@@ -197,7 +197,8 @@ func (i *Infra) GetVolume(ctx context.Context, opts infra.GetVolumeOptions) (*in
 
 // DeleteVolume deletes a volume by volumeID (PV Name), resolving the PVC
 // through the same volume-name index lookup as GetVolume within the caller's
-// namespace. Ownership is re-checked on the resolved PVC and the delete carries
+// namespace. Deletion requires an explicit owner match on the resolved PVC —
+// an unowned claim is not deletable through the API — and carries
 // UID/resourceVersion preconditions, so a claim replaced or re-owned after the
 // caller's authorization snapshot is never deleted.
 func (i *Infra) DeleteVolume(ctx context.Context, opts infra.DeleteVolumeOptions) error {
@@ -212,9 +213,11 @@ func (i *Infra) DeleteVolume(ctx context.Context, opts infra.DeleteVolumeOptions
 		return err
 	}
 
-	if owner := pvc.GetAnnotations()[agentsv1alpha1.AnnotationOwner]; owner != "" && owner != opts.UserID {
+	// An explicit owner is required: deleting a pre-existing unowned PVC could
+	// destroy the backing volume and its data under a Delete reclaim policy.
+	if owner := pvc.GetAnnotations()[agentsv1alpha1.AnnotationOwner]; owner == "" || owner != opts.UserID {
 		log.Info("volume delete denied: owner mismatch", "volumeID", opts.VolumeID, "namespace", opts.Namespace, "owner", owner, "user", opts.UserID)
-		return managererrors.NewError(managererrors.ErrorNotAllowed, "volume %s is owned by another user", opts.VolumeID)
+		return managererrors.NewError(managererrors.ErrorNotAllowed, "volume %s is not owned by the caller", opts.VolumeID)
 	}
 
 	// Delete the resolved PVC with preconditions so a replacement or concurrent

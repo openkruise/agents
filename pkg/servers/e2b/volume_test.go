@@ -523,6 +523,25 @@ func TestDeleteVolume(t *testing.T) {
 			expectError: "Volume not found",
 			errorCode:   http.StatusNotFound,
 		},
+		{
+			name: "unowned volume answers like missing",
+			setupReq: func(t *testing.T) *http.Request {
+				fc := getTestCRClient(controller)
+				require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "pvc-del-unowned",
+						Namespace: "sandbox-system",
+					},
+					Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-del-unowned"},
+					Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+				}))
+				return NewRequest(t, nil, nil, map[string]string{
+					"volumeID": "pv-del-unowned",
+				}, user)
+			},
+			expectError: "Volume not found",
+			errorCode:   http.StatusNotFound,
+		},
 	}
 
 	for _, tt := range tests {
