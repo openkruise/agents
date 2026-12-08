@@ -397,20 +397,36 @@ func TestSandboxClaimExpiredTotal(t *testing.T) {
 		claimName   string
 		ttl         time.Duration
 		expectError string
+		// alreadyDeleted leaves the claim out of the API server so that Delete
+		// returns NotFound, as it does when the informer cache lags behind a
+		// deletion by another actor.
+		alreadyDeleted bool
+		expectedCount  float64
 	}{
 		{
-			name:        "TTL expired claim deletion increments counter",
-			namespace:   "default",
-			claimName:   "expired-claim-1",
-			ttl:         5 * time.Second,
-			expectError: "",
+			name:          "TTL expired claim deletion increments counter",
+			namespace:     "default",
+			claimName:     "expired-claim-1",
+			ttl:           5 * time.Second,
+			expectError:   "",
+			expectedCount: 1,
 		},
 		{
-			name:        "TTL expired claim in different namespace",
-			namespace:   "production",
-			claimName:   "expired-claim-2",
-			ttl:         3 * time.Second,
-			expectError: "",
+			name:          "TTL expired claim in different namespace",
+			namespace:     "production",
+			claimName:     "expired-claim-2",
+			ttl:           3 * time.Second,
+			expectError:   "",
+			expectedCount: 1,
+		},
+		{
+			name:           "TTL expired claim already deleted by another actor",
+			namespace:      "default",
+			claimName:      "expired-claim-3",
+			ttl:            5 * time.Second,
+			expectError:    "",
+			alreadyDeleted: true,
+			expectedCount:  0,
 		},
 	}
 
@@ -430,11 +446,13 @@ func TestSandboxClaimExpiredTotal(t *testing.T) {
 				},
 			}
 
-			fakeClient := fake.NewClientBuilder().
+			builder := fake.NewClientBuilder().
 				WithScheme(scheme).
-				WithObjects(claim).
-				WithStatusSubresource(&agentsv1alpha1.SandboxClaim{}).
-				Build()
+				WithStatusSubresource(&agentsv1alpha1.SandboxClaim{})
+			if !tt.alreadyDeleted {
+				builder = builder.WithObjects(claim)
+			}
+			fakeClient := builder.Build()
 
 			fakeRecorder := record.NewFakeRecorder(10)
 			control := NewCommonControl(fakeClient, fakeRecorder, nil, nil)
@@ -459,9 +477,9 @@ func TestSandboxClaimExpiredTotal(t *testing.T) {
 				assert.NoError(t, err)
 			}
 
-			// Verify expired counter incremented
+			// Verify the expired counter only counts deletions performed by TTL cleanup
 			val := testutil.ToFloat64(sandboxClaimExpiredTotal.WithLabelValues(tt.namespace))
-			assert.Equal(t, float64(1), val, "sandboxclaim_expired_total should be 1 after TTL deletion")
+			assert.Equal(t, tt.expectedCount, val, "unexpected sandboxclaim_expired_total after TTL cleanup")
 		})
 	}
 }
