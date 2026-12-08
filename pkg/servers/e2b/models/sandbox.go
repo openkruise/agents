@@ -54,10 +54,25 @@ type Sandbox struct {
 	Metadata                     map[string]string     `json:"metadata"`
 	State                        string                `json:"state"`
 	Network                      *SandboxNetworkConfig `json:"network,omitempty"`
+	Lifecycle                    *SandboxLifecycle     `json:"lifecycle,omitempty"`
 	// E2B SDKs require both keys even when retention is not reported yet.
 	PausedRetentionSeconds *int64     `json:"pausedRetentionSeconds"`
 	ExpiresAt              *time.Time `json:"expiresAt"`
 }
+
+type SandboxLifecycle struct {
+	OnTimeout  string `json:"onTimeout"`
+	AutoResume bool   `json:"autoResume"`
+}
+
+// Values of SandboxLifecycle.OnTimeout. The E2B schema enumerates only kill
+// and pause; do not add or change values here unless the E2B schema itself
+// changes. Internal timeout actions must be mapped onto these values (see
+// e2bOnTimeout) or kept out of responses entirely.
+const (
+	SandboxOnTimeoutKill  = "kill"
+	SandboxOnTimeoutPause = "pause"
+)
 
 // TrafficAccessToken is returned by the Kruise traffic-token refresh endpoint.
 type TrafficAccessToken struct {

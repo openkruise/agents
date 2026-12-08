@@ -1,0 +1,17 @@
+# E2B paused retention readback and controller deadlines
+
+[Issue #1299](https://github.com/openkruise/agents/issues/1299) tracks SDK support for paused retention. The E2B OpenAPI schema requires the nullable fields `pausedRetentionSeconds` and `expiresAt` on sandbox details and list entries. Python SDKs generated from that schema expect both keys even when a sandbox has no retention.
+
+The existing detail and list routes return both keys. The Sandbox CR backend reports the configured finite retention and the confirmed expiry independently. The API rounds a fractional legacy retention duration up to whole seconds and returns the stored shutdown deadline at its original precision. The default `forever` sentinel produces two nulls. An explicitly configured duration of 100 years is finite.
+
+For legacy sandboxes the backend uses the persisted absolute shutdown deadline after pause completion. When the duration is unknown, a known shutdown deadline can still be returned. Running sandboxes and transitions have no paused expiry. Existing timers and the `endAt` mapping continue to govern their original behavior. Legacy data does not provide the full delivery policy needed for a `lifecycle` response.
+
+The Sandbox controller conditions deadline-based deletion on the object's UID and resource version. If another write extends the deadline first, the stale delete conflicts and controller-runtime retries reconciliation against a fresh observation. Active and terminal deadline paths share this protection. A retry can still delete an object whose deadline remains expired. This establishes the deletion-side guard that both retention updates and Gateway traffic renewal will rely on.
+
+The controller and read paths also recognize the new delivery policy stored in `agents.kruise.io/runtime-timeout-policy`. For a completed pause, the controller uses the `Paused=True` transition time plus the configured retention, or the explicit `agents.kruise.io/pause-expires-at` for that pause. An earlier independent shutdown deadline still applies. The detail response exposes the runtime action when the stored policy is complete and maps the effective paused expiry at its original precision.
+
+For managed sandboxes, an elapsed `PauseTime` does not interrupt a resume. While the phase is `Paused` or `Resuming`, the controller checks the independent shutdown deadline but waits until `Running` to apply the pause timer. A slow resume can exceed `PauseTime`, and the Pod may pause immediately after resume succeeds. A resume that remains pending is not bounded by paused retention; an independent shutdown deadline still applies when configured. Legacy timer behavior is unchanged.
+
+When the controller starts a pause, it clears the previous running timer and any old pause expiry in the same versioned write. Resume completion removes the earlier `Paused` condition, so the next pause gets its own completion time and retention deadline. Probe and timer writes are checked against an independent shutdown deadline at the decision point; a pause decided at or after that deadline defers to deletion.
+
+This is the Controller-first rollout step. The Manager continues to deliver the legacy format. Automated tests seed new-format state to exercise the controller and HTTP read paths. Activating new-format delivery also requires the remaining wake, upgrade and Manager write paths. [Work item overview](https://github.com/openkruise/agents/issues/1299)
