@@ -19,6 +19,7 @@ package inplaceupdate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync/atomic"
 
@@ -50,6 +51,25 @@ func (e *ResizeNotSupportedError) Error() string {
 }
 
 func (e *ResizeNotSupportedError) Unwrap() error {
+	return e.Err
+}
+
+// ResizeInfeasibleError indicates the API server synchronously rejected the
+// resize request itself as infeasible: on K8s >= 1.36 the PodResizeValidator
+// admission plugin rejects a pods/resize patch whose requests exceed the
+// node's allocatable (or whose node cannot resize at all) with a Forbidden
+// error, before the kubelet is ever involved. The resize can never be applied
+// and must not be retried; callers should treat it as terminal. It blocks the
+// whole in-place update: no image/metadata patch is applied.
+type ResizeInfeasibleError struct {
+	Err error
+}
+
+func (e *ResizeInfeasibleError) Error() string {
+	return fmt.Sprintf("in-place pod resize infeasible: %v", e.Err)
+}
+
+func (e *ResizeInfeasibleError) Unwrap() error {
 	return e.Err
 }
 
@@ -469,6 +489,11 @@ func (c *InPlaceUpdateControl) Update(ctx context.Context, opts InPlaceUpdateOpt
 	//
 	// Therefore we MUST perform resize first: only after resources are successfully adjusted
 	// do we apply the metadata/image patch to finalize the upgrade.
+	// A resize failure blocks the whole in-place update, including terminal
+	// rejections such as an infeasible resize (ResizeInfeasibleError): the
+	// error is returned before any image/metadata patch so the pod keeps its
+	// consistent old spec, and callers fail fast on the terminal error instead
+	// of retrying the rejected resize forever.
 
 	// Step 1: perform resize (resource adjustment)
 	resizeContainers := c.buildResizeContainers(InPlaceUpdateOptions{
@@ -521,6 +546,37 @@ func (c *InPlaceUpdateControl) Update(ctx context.Context, opts InPlaceUpdateOpt
 	return true, nil
 }
 
+// Causes attached by the PodResizeValidator admission plugin (K8s >= 1.36) to
+// Forbidden errors that terminally reject a pod resize: NodeCapacity when the
+// resize exceeds the node's allocatable, UnsupportedPlatform when the node
+// cannot do in-place resize at all.
+const (
+	resizeCauseNodeCapacity        metav1.CauseType = "NodeCapacity"
+	resizeCauseUnsupportedPlatform metav1.CauseType = "UnsupportedPlatform"
+)
+
+// isResizeAdmissionRejection reports whether err is a synchronous terminal
+// rejection of an infeasible resize by the PodResizeValidator admission plugin
+// (K8s >= 1.36): a Forbidden error carrying a NodeCapacity or
+// UnsupportedPlatform status cause. Transient Forbidden rejections from the
+// same plugin, e.g. "not yet ready to handle request" while its node informer
+// is still syncing, carry no such cause and must be retried by the caller.
+func isResizeAdmissionRejection(err error) bool {
+	var statusErr *apierrors.StatusError
+	if !errors.As(err, &statusErr) || statusErr.ErrStatus.Reason != metav1.StatusReasonForbidden {
+		return false
+	}
+	if statusErr.ErrStatus.Details == nil {
+		return false
+	}
+	for _, cause := range statusErr.ErrStatus.Details.Causes {
+		if cause.Type == resizeCauseNodeCapacity || cause.Type == resizeCauseUnsupportedPlatform {
+			return true
+		}
+	}
+	return false
+}
+
 // resizeContainers applies a resource resize to the pod. It patches the pods/resize subresource
 // on K8s >= 1.33 (see https://kubernetes.io/blog/2025/05/16/kubernetes-v1-33-in-place-pod-resize-beta/),
 // and falls back to a direct strategic merge patch on older versions (K8s 1.27-1.32).
@@ -533,14 +589,25 @@ func (c *InPlaceUpdateControl) resizeContainers(ctx context.Context, logger klog
 			logger.Info("inplace update pod resize succeeded via resize subresource patch (K8s >= 1.33)")
 			return nil
 		}
-		if !apierrors.IsNotFound(err) {
+		switch {
+		case apierrors.IsNotFound(err):
+			// The pods/resize subresource was introduced in K8s 1.33. On K8s 1.27-1.32,
+			// in-place pod vertical scaling is done by directly patching spec.containers[].resources.
+			logger.Info("resize subresource not found, switching to direct resource patch (K8s < 1.33)")
+			c.useDirectResourcePatch.Store(true)
+		case isResizeAdmissionRejection(err):
+			// K8s >= 1.36: the PodResizeValidator admission plugin rejects an infeasible
+			// resize synchronously, before the kubelet is involved, so no infeasibility
+			// signal is ever written to the pod status and returning the raw error would
+			// make the reconcile retry forever. The direct spec patch is not a fallback
+			// here: from K8s 1.33 the API server only accepts resource changes through
+			// the subresource, so the rejection is terminal.
+			logger.Error(err, "inplace update pod resize rejected as infeasible via resize subresource patch")
+			return &ResizeInfeasibleError{Err: err}
+		default:
 			logger.Error(err, "inplace update pod resize failed via resize subresource patch")
 			return err
 		}
-		// The pods/resize subresource was introduced in K8s 1.33. On K8s 1.27-1.32,
-		// in-place pod vertical scaling is done by directly patching spec.containers[].resources.
-		logger.Info("resize subresource not found, switching to direct resource patch (K8s < 1.33)")
-		c.useDirectResourcePatch.Store(true)
 	}
 	return c.patchPodResources(ctx, logger, pod, resizeContainers)
 }
