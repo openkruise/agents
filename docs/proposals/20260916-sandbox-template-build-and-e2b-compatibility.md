@@ -87,7 +87,7 @@ Every term below is used many times. Each has exactly one meaning here.
 | **buildID**, **B** | The random name of one build: `st-` followed by 20 lowercase letters and digits, for example `st-abcdefghijklmnopqrst`. |
 | **Version** | One `SandboxTemplate` custom resource. It stores one build: the definition and the result. Its `metadata.name` is B. |
 | **Build Sandbox** | The private work sandbox of one Version. Uploads land here and steps run here. Users never see it in their sandbox lists. |
-| **Draft** | A reserved Version that has not been submitted yet. Drafts expire after the build timeout, 30 minutes by default. |
+| **Draft** | A reserved Version that has not been submitted yet. Nonterminal Drafts expire after the build timeout, 30 minutes by default; failed Drafts are retained as failure records. |
 | **Superseded** | Marked failed because a newer reservation of the same name arrived. Only unsubmitted Builds can be superseded. The newest unsubmitted Build is the active one. |
 | **Steps** | The build instructions: `RUN`, `COPY`, `ENV`, `USER`, `WORKDIR`. |
 | **Checkpoint** | A saved copy of the Build Sandbox's filesystem, taken after the steps finish. |
@@ -97,7 +97,6 @@ Every term below is used many times. Each has exactly one meaning here.
 | **Group** | All Versions in one namespace that carry the same template-name label. There is no group object; the label is the group. |
 | **Tag** | A movable pointer to one Build, addressed as `name:tag`. It resolves to the latest-created Ready holder. `default` is the reserved tag meaning "no tag". |
 | **ImageAccelerationBuilder** | A cluster-scoped resource that asks a provider to accelerate one image. Best-effort and asynchronous; it never blocks Ready. |
-| **Lease** | A small Kubernetes object that records which controller replica currently runs a build. If the holder stops renewing for three minutes, another replica may take over — only to fail the build, never to rerun it. |
 
 ## Summary
 
@@ -108,8 +107,9 @@ Every term below is used many times. Each has exactly one meaning here.
 2. Every build is one Version. Its random `metadata.name` is the public
    buildID B: `st-` plus 20 lowercase alphanumeric characters. The E2B
    templateID is T. Kubernetes UIDs stay internal.
-3. One reservation creates one fresh Version B carrying label T, plus one
-   Version-owned placeholder Build Sandbox. Concurrent reservations for
+3. One reservation creates one fresh Version B carrying label T. The build
+   controller materializes its Version-owned placeholder Build Sandbox.
+   Concurrent reservations for
    the same namespace and T succeed as independent Versions. The newest
    reservation supersedes the name's unsubmitted Builds.
 4. A reservation may declare free-form tags; `name:tag` addresses them
@@ -187,7 +187,7 @@ Community E2B SDK
  Manager: reservation / submission / catalog / delivery orchestration
        |
        v
- Infra: Version storage / Build Sandbox creation / delivery
+ Infra: Version storage / delivery
        |
        v
  Namespace + template-name label T groups independent Versions
@@ -197,7 +197,7 @@ Community E2B SDK
        |
        v
  Independent SandboxTemplate controller
-   UID-bound worker -> image convergence -> serial provisioning
+   Build Sandbox materialization -> one reconcile per Version -> image convergence -> serial provisioning
        |
        v
  Version-owned Checkpoint (accepted workload remains in Version)
@@ -206,13 +206,54 @@ Community E2B SDK
  Version status: Ready + verified artifact
 ```
 
+The same flow over time, with the actual protocol responses. The reservation
+returns as soon as the Draft Version is stored; the Build Sandbox is
+materialized by the build controller, and the upload probe is the first
+place that waits for it. A failed materialization retries with backoff and
+surfaces as a Warning event on the Version, so `kubectl describe` shows the
+cause while the client's own symptom is an upload-probe timeout. Binding
+the submitted image surfaces as a Normal event, so the in-place transition
+window is visible on the Version too. Terminal results mirror onto events
+the same way: Failed as a Warning, Ready as a Normal, and an unsubmitted
+Draft that reaches the Version lifetime emits a Normal `DraftExpired` event
+with the deletion.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SDK as E2B SDK
+    participant M as sandbox-manager
+    participant K as kube-apiserver
+    participant C as build controller
+
+    SDK->>M: POST /v3/templates (name T, cpuCount, memoryMB)
+    M->>K: create Draft Version B (label T, resource envelope)
+    M-->>SDK: templateID T, buildID B, tags [default]
+    Note over C: Draft B events enqueue
+    C->>K: materialize Build Sandbox B (same name, ownerRef to B, placeholder image, /blobs emptyDir)
+    SDK->>M: GET /templates/{T}/files/{filesHash}
+    loop until Sandbox B is Ready
+        M->>K: get Sandbox B / Pod B
+    end
+    M-->>SDK: present false, signed upload URL (bound to Sandbox UID, Pod UID, path, expiry)
+    SDK->>SDK: PUT the archive to the signed URL
+    Note over M: the gateway verifies the grant and streams POST multipart to the runtime, landing at /blobs/{filesHash}.tar.gz
+    SDK->>M: POST /v2/templates/{T}/builds/{B} (fromImage, steps)
+    M->>K: complete Draft B in place (image, folded steps)
+    M-->>SDK: accepted
+    C->>C: reconcile B, in-place image swap, each step exactly once, capture Checkpoint
+    C->>K: Version B status Ready with verified artifact
+    SDK->>M: GET build status
+    M-->>SDK: waiting / building / ready
+```
+
 | Component | Responsibility |
 | --- | --- |
 | E2B API | Authentication, namespace derivation, HTTP models and errors, request validation, DSL folding, signed-upload URL formatting. |
 | Manager | Backend-neutral reservation, submission, catalog, and delivery orchestration; existing quota and delivery policy. |
 | Infra | Kubernetes-backed Sandbox and Template capabilities: informer reads, conditional writes, runtime initialization, and existing claim/clone operations. |
 | sandbox-gateway | Verifies the Build upload capability and streams PUT archives to the unmodified runtime's POST multipart endpoint. |
-| SandboxTemplate controller | The independent build lifecycle: execution workers, capture, status, and cleanup. It must not import Manager or API packages. |
+| SandboxTemplate controller | The independent build lifecycle: execution, capture, status, and cleanup. It must not import Manager or API packages. |
 | Sandbox controller | Pod creation, runtime injection, in-place updates, and normal Sandbox lifecycle. |
 | Checkpoint provider | Captures and restores the declared business-container contents through the Checkpoint resource contract. |
 
@@ -286,19 +327,19 @@ type SandboxTemplateSpec struct {
 }
 
 type SandboxTemplateBuildOptions struct {
-    FromTemplate      string
-    Steps             []TemplateBuildStep
-    StartCommand      *TemplateBuildCommand
-    ReadyCommand      *TemplateBuildCommand
-    Checkpoint        *CheckpointStrategy
-    ImageAcceleration *ImageAccelerationStrategy
+    FromTemplate         string
+    Steps                []TemplateBuildStep
+    StartCommand         *TemplateBuildCommand
+    ReadyCommand         *TemplateBuildCommand
+    Checkpoint           *CheckpointStrategy
+    ArtifactsAcceleration *ArtifactsAccelerationStrategy
 }
 
 type CheckpointStrategy struct {
     Enable bool
 }
 
-type ImageAccelerationStrategy struct {
+type ArtifactsAccelerationStrategy struct {
     Enable bool
 }
 
@@ -349,7 +390,7 @@ type SandboxTemplateArtifact struct {
    and `"0000"` becomes 0.
 4. Deferred fields remain in the model but authorize nothing. Build
    admission rejects `fromTemplate`, start, and ready requests.
-5. `Checkpoint` and `ImageAcceleration` use strategy structs with an
+5. `Checkpoint` and `ArtifactsAcceleration` use strategy structs with an
    `enable` field. Future options (for example capture scope or provider
    hints) extend the structs without another type change.
 6. `Backend` defaults to `k8s` and is immutable. `LabelTemplateName` must
@@ -428,10 +469,8 @@ of this state lives on the Version itself; nothing is kept elsewhere.
 | Version name and Spec | The buildID, the reserved CPU/memory envelope, and the runtime declarations. |
 | Version `LabelTemplateName` label | The immutable T, used with the namespace for grouping and for recognizing managed Versions. |
 | Version `e2b.agents.kruise.io/template-tags` annotation | The tags this Build holds, as a JSON object mapping each free-form tag to its assignment time. Written at reservation; lives outside the frozen Spec. |
-| Build Sandbox Spec | The configured placeholder image reference, without tag resolution. |
+| Build Sandbox Spec | Derived by the build controller from the Version envelope and the configured placeholder image reference, without tag resolution. |
 | Version `e2b.agents.kruise.io/template-execution-identity` annotation | Only this Build's Sandbox UID, Pod UID, and container ID. The Version UID comes from its metadata. |
-| Build execution Lease | Version-owned execution holder identity and renewal time, with a three-minute validity window. |
-| Version `e2b.agents.kruise.io/template-cleanup` annotation and finalizer | The nonempty cleanup operation ID gates that Version and scopes rollback. The finalizer retains it until its worker and owned-resource cleanup converge. |
 
 - **Draft vs. submitted.** A Version with no container image is a Draft. A
   Version with an image has been submitted, and its Pod template must pass
@@ -448,19 +487,20 @@ of this state lives on the Version itself; nothing is kept elsewhere.
 - **Who owns the annotations.** The owning use cases and the controller.
   They are not public protocol parameters. Conditional writes fence
   informer views before resource creation, submission, execution,
-  consumption, and deletion. Execution identities and cleanup intent live
-  on each Version, never in a shared name record.
+  consumption, and deletion. Execution identities live on each Version,
+  never in a shared name record.
 
 ### Draft and Build States
 
 | State | Plain meaning |
 | --- | --- |
-| Unsubmitted Draft | Positive and equal CPU/memory requests and limits, reserved runtimes, no business image, immutable label set. Expires after `--template-build-timeout` counted from `metadata.creationTimestamp`, 30 minutes by default. Expiry cleans only this Version and its owned resources, and keeps sibling Versions. |
-| Pending | No execution has started. Draft and submitted are told apart by the business image, never by this phase. |
+| Unsubmitted Draft | Positive and equal CPU/memory requests and limits, reserved runtimes, no business image, immutable label set. While nonterminal, expires after `--template-build-timeout` counted from `metadata.creationTimestamp`, 30 minutes by default. Expiry cleans only this Version and its owned resources, and keeps sibling Versions. Failed Drafts follow terminal cleanup and retention instead. |
+| Pending | The Build Sandbox is not materialized yet and no execution has started. Draft and submitted are told apart by the business image, never by this phase. |
+| Initializing | The build controller observed the same-named Build Sandbox, whatever side created it. The Draft is waiting for upload and submission. |
 | Building | Accepted work is executing, or capture is pending. |
 | Ready | Every declared operation completed, and the required artifact and the accepted Version definition were verified. |
-| Failed | Terminal. A confirmed nonzero exit, a timeout, identity loss, an unknown in-flight execution result, or supersession by a newer same-name reservation. Commands are never replayed. |
-| Cleanup marked | Not a new phase. While the finalizer cleanup runs, new uploads, submissions, queries, and consumption are blocked for this Version only. The label never gates the group. |
+| Failed | Terminal. A confirmed nonzero exit, a timeout, identity loss, an unknown in-flight execution result, or supersession by a newer same-name reservation. Commands are never replayed. The Version remains an immutable failure record after owned-resource cleanup, including when it has no submitted image. |
+| Cleanup marked | Not a new phase. The Kubernetes deletion timestamp marks the Version: owned resources are released by ownerReference garbage collection while any in-flight execution stops at its next step boundary. Blocking of uploads, submissions, queries, and consumption for that Version is protocol-layer behavior; the label never gates the group. |
 
 1. A failed reservation returns an error; no successful Build response is
    returned. Every reservation creates a fresh B. Requests are not
@@ -726,44 +766,75 @@ when a replica dies, and what is allowed to be retried.
 
 ### Worker and Interruption Contract
 
-1. **Who runs the work.** Version reconciliation and the execution
-   Runnable run on every controller replica. Each worker is keyed by
-   Version UID and bound to its process lifecycle. Reconcile never waits
-   for a RUN command to finish.
-2. **The Lease.** Replicas acquire a native `coordination.k8s.io/v1`
-   Lease named `template-build-{UID}`, where UID is the Version UID,
-   through conditional creation or update. The Lease carries a controller
-   OwnerReference to that Version with `BlockOwnerDeletion: true`. The
-   holder identity is a UUID generated at each controller process startup.
-3. **Authorization before side effects.** The Lease holder must also win
-   the UID/resource-version compare-and-swap that first writes
+1. **Who runs the work.** Version reconciliation runs on every controller
+   replica; build execution runs inside the reconcile, on the
+   controller's reconcile workers. The work queue serializes reconciles
+   per Version key, so one build executes at a time per Version, and
+   `--sandboxtemplate-workers` (default 10) bounds how many builds
+   progress at once. Multi-replica deployments must keep the Manager's
+   `--leader-elect` enabled, or concurrent replicas would fail each
+   other's builds; the binary logs a startup warning when the flag is
+   disabled.
+2. **Authorization before side effects.** The reconcile must win the
+   UID/resource-version compare-and-swap that first writes
    `BuildReady=False` with reason `Running` — before any remote workload
-   side effect. Execution authorization is never reset for command
-   replay.
-4. **Renewal.** The holder renews once per minute. Three minutes without
-   successful renewal expires ownership, tolerating two missed renewals.
-   Read or renewal errors alone do not prove that another holder is lost.
-5. **Scheduling.** Local workers and observing replicas schedule their
-   next check at the earlier of Lease expiry and the total build deadline;
-   they do not poll every two seconds. Version and owned-resource changes
-   wake reconciliation earlier. Acquisition conflicts keep short retries.
-6. **Takeover after failure.** Taking over an expired or missing Lease
-   for an already-started build with an unknown execution result grants
-   only failure and cleanup authority: mark Interrupted, never replay RUN.
-   A known Provisioned result proceeds to capture even while its local
-   worker is exiting.
-7. **Cancellation.** Target Version deletion, expiry, or replacement,
-   Lease ownership loss, and process shutdown cancel local work.
-   Per-Version deletion gates stop subsequent remote commands. Normal
-   Sandbox/Pod deletion terminates in-flight guest execution. Deleting or
-   expiring one Version never cancels sibling workers or cleans their
+   side effect. The first-write guard also refuses a replayed start from
+   a stale cache view or after a restart. Execution authorization is
+   never reset for command replay.
+3. **Reentrant pre-execution waits.** Before the first `Running` write,
+   sandbox binding, business-image binding, and image convergence are
+   reentrant: each reconcile re-derives them from the durable execution
+   identity annotation and the live Sandbox and Pod, and returns without
+   holding the worker when they are unmet. Owned Sandbox events requeue
+   the reconcile on the fast path, and a single scheduled wake at the
+   Version-lifetime deadline (`--template-build-timeout` from
+   `metadata.creationTimestamp`) fires the gate timeout if no event ever
+   arrives — a sandbox that does not converge in time fails with reason
+   `Timeout`. Transient gate errors, such as a failed self-heal create or
+   a failed read, return as reconcile errors and retry with backoff under
+   the same Version-lifetime bound; only confirmed failures — identity
+   loss, a terminal sandbox, a missing business container — write the
+   terminal Failed result. The transition evidence is durable: a
+   terminated container is the old one being replaced only while a
+   pending in-place update still records its image; any other terminated
+   container is the workload dying. The execution budget still starts at
+   the first `Running` write, so only real execution consumes it.
+4. **Interruption.** A process restart or a leadership change cancels the
+   reconcile context without writing a terminal result. The next
+   reconcile refuses the replayed start and marks the build Failed with
+   reason `Interrupted`; RUN commands are never replayed. A known
+   Provisioned result proceeds to capture against its recorded identities.
+5. **Scheduling.** Sandbox and Checkpoint status changes requeue the
+   reconcile; the build budget deadline is the only scheduled wake. A
+   reconcile holds its worker for the build it runs, and internal phase
+   transitions continue synchronously within the reconcile that wrote
+   them: the finished build chains straight into capture, a terminal
+   Ready chains into cleanup, and the condition dispatch re-enters both
+   after a restart or requeue. Watch events are filtered at enqueue:
+   only build Versions enqueue, and a Version Update enqueues only when
+   the spec, deletion, or template-name label changed — the controller
+   is the only status writer, so its own status writes never wake it. A
+   Sandbox Update enqueues only when the fields the readiness gate
+   consumes changed (spec, deletion, runtime annotations, phase, pod
+   info, revisions, and the Ready and InplaceUpdate conditions compared
+   by status), and a Checkpoint Update enqueues only when the capture
+   result changed (spec, deletion, initialization annotations, phase,
+   message, backend ID, observed generation).
+6. **Cancellation.** Target Version deletion, expiry, or replacement,
+   and process shutdown cancel the in-flight execution. The next step
+   boundary re-reads the Version and refuses a deleting or replaced one,
+   so deletion gates stop subsequent remote commands. Normal Sandbox/Pod
+   deletion terminates in-flight guest execution. Deleting or expiring
+   one Version never cancels sibling executions or cleans their
    resources.
-8. **The budget.** The total execution-and-capture budget uses
-   `--template-build-timeout`, default 30 minutes. It covers image
-   readiness, runtime initialization, commands, and capture. Renewal,
+7. **The budget.** The total execution-and-capture budget uses
+   `--template-build-timeout`, default 30 minutes. It covers
+   runtime initialization, commands, and capture; the reentrant
+   pre-execution waits are bounded by the Version lifetime instead.
+   Renewal,
    restart, or requeue never refreshes it. Its start is separate from the
    Draft creation-based expiry deadline.
-9. **Retries.** Only idempotent identity, resource, and status operations
+7. **Retries.** Only idempotent identity, resource, and status operations
    retry on optimistic conflicts, using client-go's DefaultBackoff with
    jitter through context-aware waits; cancellation stops retries. Result
    publication reloads the same Version UID and generation, so metadata
@@ -772,7 +843,9 @@ when a replica dies, and what is allowed to be retried.
    step. A missing terminal event or an uncertain transport result is
    Interrupted. A confirmed nonzero exit or terminal process error is
    ExecutionFailed, even when the process error is also returned through
-   the RPC error value.
+   the RPC error value; the condition message names the failing step and
+   its exit code, and the step's captured output tail lands in the
+   controller log.
 
 `BuildReady` is the only build-progress condition. Draft and static
 definitions use Phase and ObservedGeneration and never create it. Its
@@ -870,7 +943,7 @@ serving dishes from it.
 ### Checkpoint Publication
 
 1. Capture creates a deterministic Version-owned Checkpoint named
-   `{B}-checkpoint`, with Sandbox and Pod B, business container `runtime`,
+   `{B}-checkpoint`, with Sandbox and Pod B, business container `business`,
    `keepRunning: true`, and the declared persistent contents. Its
    controller OwnerReference targets the Version UID with
    `BlockOwnerDeletion: true`. The Checkpoint does not inherit
@@ -885,7 +958,9 @@ serving dishes from it.
 4. Ready requires the original execution Pod and container, matching
    capture scope and initialization metadata, the accepted Version, the
    current observed generation, Checkpoint Succeeded, and a nonempty
-   backend ID. A failed or invalid capture is terminally Failed.
+   backend ID. A failed or invalid capture is terminally Failed; a failed
+   capture's condition message carries the backend's failure message,
+   bounded to keep the SDK-exposed condition readable.
 
 ```yaml
 status:
@@ -934,39 +1009,35 @@ status:
 
 ## Cleanup
 
-Cleanup removes one Version's kitchen — its worker, its Lease, its Build
-Sandbox, its Checkpoint — without touching sibling Versions. Deletion of
-a whole name is a batch of per-Version cleanups over a snapshot of the
-group.
+Cleanup removes one Version's kitchen — its Build Sandbox, its
+Checkpoint — without touching sibling Versions. Deletion of a whole
+name is a batch of per-Version cleanups over a snapshot of the group.
 
-1. For each Version selected for deletion, cleanup intent is recorded and
-   the finalizer retained before any destructive work. DELETE acceptance
-   does not mean all Kubernetes resources are already gone.
+1. For each Version selected for deletion, the Kubernetes deletion
+   timestamp is the marker before any destructive work. DELETE
+   acceptance does not mean all Kubernetes resources are already gone.
 2. Cleanup intent blocks new uploads, submissions, queries, and
-   consumption for that Version only, never the whole group. Draft expiry
-   first requests Version deletion with UID/resource-version
-   preconditions; the finalizer keeps the Version until owned-resource
-   cleanup completes. If submission wins the conflict, resources remain
-   untouched. If expiry wins, the deletion timestamp prevents
-   finalization. Only the target Version and its children are cleaned;
-   sibling Versions are retained.
+   consumption for that Version only, never the whole group. Draft
+   expiry first requests Version deletion with UID/resource-version
+   preconditions; owned resources are then released by ownerReference
+   garbage collection. If submission wins the conflict, resources remain
+   untouched. If expiry wins, the deletion timestamp prevents reuse.
+   Only the target Version and its children are cleaned; sibling
+   Versions are retained.
 3. DELETE T first selects the existing Version UID set and marks every
    selected Version before checking references. References include
    external SandboxSets targeting Versions or existing Checkpoint-owned
    recovery templates, and Sandboxes still using the artifact. If
    references remain, the request rolls back its own markers and returns
    409 without deleting any selected Version.
-4. Cleanup cancels the target Version's local worker and waits for it to
-   stop, using per-Version deletion gates for remote execution. It
-   requests deletion of the owned execution Lease, Build Sandbox,
-   Checkpoint, and any existing owned recovery records. OwnerReferences
-   and each target's UID/resource-version preconditions govern deletion;
-   historical Sandbox UID values in the execution-identity annotation
-   never block cleanup. Finalizer release follows a confirmed foreground
-   DELETE, then an optimistic patch removes only the business cleanup
-   finalizer while keeping the garbage collector's finalizer. Foreground
-   cascade, not an empty informer List, provides the remaining deletion
-   barrier.
+4. Cleanup relies on the step-boundary deletion gates to stop a remote
+   execution already in flight. It requests deletion of the owned Build
+   Sandbox, Checkpoint, and any
+   existing owned recovery records. OwnerReferences and each target's
+   UID/resource-version preconditions govern deletion; historical
+   Sandbox UID values in the execution-identity annotation never block
+   cleanup. OwnerReference garbage collection, not an empty informer
+   List, provides the remaining deletion barrier.
 5. Successful builds release their temporary Build Sandbox and keep the
    Ready Version and Checkpoint. Failed builds release the execution
    Sandbox and unreferenced partial captures and keep their failure
@@ -974,9 +1045,9 @@ group.
 6. Execution identities and deletion intent stay on their owning Version
    through cleanup retries. A missing Version is never recreated, and a
    missing cached Sandbox is never replaced under the old Build handle.
-   Bypassed finalizers and orphaned resources are not repaired from
-   historical records. When the group's Version set becomes empty, no
-   independent name binding remains.
+   Orphaned resources are not repaired from historical records. When
+   the group's Version set becomes empty, no independent name binding
+   remains.
 7. Normal route discovery observes execution-sandbox deletion. Issued
    upload grants have bounded validity and cannot authorize a replacement
    Pod or Sandbox. No separate upload-revocation callback exists.
@@ -1018,16 +1089,19 @@ unchanged.
 | Component | Configuration or prerequisite |
 | --- | --- |
 | sandbox-manager | `--template-build-placeholder-image` accepts a platform image reference, as a tag or a digest. Reservation stores the configured reference without tag resolution. Manager RBAC grants `sandboxtemplates/finalizers` update so Build Sandboxes can carry a blocking Version owner reference. |
-| agent-sandbox-controller | Build Version reconciliation and execution workers run on every replica. Other controllers keep the Manager's `--leader-elect` behavior. |
+| agent-sandbox-controller | `--sandboxtemplate-placeholder-image` accepts a platform image reference, as a tag or a digest. The build controller materializes each Draft's placeholder Build Sandbox before upload; an empty value leaves materialization to the manager-side creation. |
+| agent-sandbox-controller | Build Versions reconcile on every replica and run builds inline on the controller's reconcile workers (`--sandboxtemplate-workers`, default 10); multi-replica deployments must keep the Manager's `--leader-elect` enabled. |
 | agent-sandbox-controller | `--template-build-timeout`, default 30m. Draft expiry starts at Version creation; execution and capture share a separate budget starting at the first `BuildReady=False`, reason `Running` transition. |
 | Runtime clients | Configure client TLS material when the deployed runtime advertises TLS. |
 | sandbox-gateway | Load the Build-upload filter and keep its signed-route verification and streaming transformation. |
 | Runtime | Existing agent-runtime injection, envd initialization, process service, and multipart file upload. No envd fork is required. |
 | Checkpoint provider | A working filesystem capture/restore implementation for E2B builds. Independent memory Checkpoints keep their existing backend requirements. A missing backend cannot produce a Ready build. |
 
-The controller needs informer-backed Template/Sandbox/Pod/Checkpoint/Lease
-reads, conditional Lease, Version, and Sandbox writes, Version status
-writes, and owned-resource create/delete permissions. Source RBAC markers
+The controller needs informer-backed Template/Sandbox/Pod/Checkpoint
+reads, conditional Version and Sandbox writes, Version status
+writes, `sandboxtemplates/finalizers` update so owned resources can carry
+blocking Version owner references, and owned-resource create/delete
+permissions. Source RBAC markers
 and generated RBAC must match these resources and operations. No
 APIReader List and no new unapproved APIReader Get path is added.
 
@@ -1043,12 +1117,10 @@ APIReader List and no new unapproved APIReader Get path is added.
    compatibility branch is introduced.
 3. Deploy Manager, gateway, runtime configuration, and controller as one
    compatible build flow. A protocol-only controller must never mark
-   unexecuted provisioning Ready. Register Version finalizer defaulting
-   for label-identified Versions only together with its cleanup
-   controller; creation must retain that cleanup finalizer.
-4. After a restart, an active execution Lease is observed, not mistaken
-   for a local worker. Once ownership expires, an in-flight build with an
-   unknown execution result fails rather than replaying. A known
+   unexecuted provisioning Ready.
+4. After a restart or a leader change, an in-flight build with an
+   unknown execution result fails rather than replaying: the replayed
+   start is refused by the first Running write. A known
    provisioned result may continue idempotent Checkpoint-resource
    reconciliation against its recorded identities.
 5. Rollback never reinterprets a public B as a UID and never reuses a
@@ -1105,14 +1177,13 @@ images are approved before the actual-environment run.
 
 ### Worker lifecycle
 
-- Nonblocking all-replica reconcile and Runnable.
-- Version-owned Lease with a process-UUID holder.
+- Reconcile on every replica; builds run inline on the reconcile
+  workers, one reconcile per Version key, bounded by
+  `--sandboxtemplate-workers`.
 - CAS of the first Running condition before remote side effects.
-- One worker per Version UID; minute renewal and three-minute ownership
-  loss; serial RUN.
+- One build per Version key at a time; serial RUN.
 - Shutdown and target-Version deletion cancellation without sibling
-  cancellation.
-- Capture of a known Provisioned result while the worker exits.
+  cancellation; deletion gates the next step boundary.
 - Unknown-result failure and no replay.
 
 ### Image convergence
@@ -1135,7 +1206,7 @@ images are approved before the actual-environment run.
 - Version integrity; initialization metadata; original execution
   container.
 - Failed capture; missing backend ID.
-- Checkpoint/Lease blocking owner references.
+- Checkpoint blocking owner references.
 - BuildReady reason/status transitions.
 - Stable first-Running LastTransitionTime budget, separate from the
   Draft creation-based expiry.
@@ -1148,14 +1219,12 @@ images are approved before the actual-environment run.
   different completion order.
 - `st-` build IDs and build-derived `sbx-` instance names.
 - Fresh delivery environment and token.
-- Per-Version Ready/deletion gates and UID/resource-version/finalizer
-  safety.
+- Per-Version Ready/deletion gates and UID/resource-version safety.
 - Submission-versus-Draft-expiry conflicts.
 - Reference blocking, including existing recovery records.
 - Cleanup by owner and target identity rather than historical
   SandboxUID.
-- Confirmed foreground DELETE before optimistic business-finalizer
-  release, retaining the GC finalizer.
+- Confirmed foreground DELETE with UID/resource-version preconditions.
 - Empty informer List not proving deletion.
 - Retained artifacts and temporary-Sandbox cleanup.
 
