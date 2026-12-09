@@ -429,7 +429,7 @@ func (r *Reconciler) reconcileSourceBindings(ctx context.Context, parent *agents
 	return changed, nil
 }
 
-// bindingMigration advances one source -> target batch through the durable journal.
+// bindingMigration journals all records that fit from one source to one target.
 type bindingMigration struct {
 	reconciler     *Reconciler
 	parent         *agents.SessionService
@@ -485,9 +485,6 @@ func (m *bindingMigration) planBatch(ctx context.Context, ids []string) error {
 			targetRecords[id] = sessionbinding.Record{CreatedAt: record.CreatedAt}
 		}
 		m.records[id] = record
-		if len(m.records) == migrationBatchSize {
-			break
-		}
 	}
 	return nil
 }

@@ -166,14 +166,11 @@ func TestRebindingBatches(t *testing.T) {
 		wantRemaining int
 		wantLoads     []int
 	}{
-		{name: "tail", sessions: 10, targets: 1, limit: 512, wantBatches: []int{10}},
-		{name: "64", sessions: 64, targets: 1, limit: 512, wantBatches: []int{64}},
-		{name: "65", sessions: 65, targets: 1, limit: 512, wantBatches: []int{64, 1}},
-		{name: "128", sessions: 128, targets: 1, limit: 512, wantBatches: []int{64, 64}},
-		{name: "512", sessions: 512, targets: 1, limit: 512, wantBatches: []int{64, 64, 64, 64, 64, 64, 64, 64}},
-		{name: "partial capacity", sessions: 65, targets: 1, limit: 40, wantBatches: []int{40}, wantRemaining: 25},
+		{name: "single target", sessions: 512, targets: 1, limit: 512, wantBatches: []int{512}},
+		{name: "one target can take all", sessions: 129, targets: 2, limit: 512, wantBatches: []int{129}, wantLoads: []int{129, 0}},
+		{name: "spill to next occupied target", sessions: 95, targets: 2, limit: 100, prefill: 25, wantBatches: []int{75, 20}, wantLoads: []int{100, 45}},
+		{name: "insufficient combined capacity", sessions: 85, targets: 2, limit: 100, prefill: 60, wantBatches: []int{40, 40}, wantRemaining: 5, wantLoads: []int{100, 100}},
 		{name: "one free slot", sessions: 65, targets: 1, limit: 65, prefill: 64, wantBatches: []int{1}, wantRemaining: 64},
-		{name: "rebalance between batches", sessions: 129, targets: 2, limit: 512, wantBatches: []int{64, 64, 1}, wantLoads: []int{65, 64}},
 		{name: "source journal byte budget", sessions: 2, targets: 1, limit: 512, budgetSide: "source", wantBatches: []int{1, 1}},
 		{name: "target byte budget", sessions: 10, targets: 1, limit: 512, budgetSide: "target", wantBatches: []int{1}, wantRemaining: 9},
 	} {
@@ -196,7 +193,7 @@ func TestRebindingBatches(t *testing.T) {
 				readyRetentionMember(target)
 				records := sessionbinding.Bindings{}
 				for j := range tc.prefill {
-					records[fmt.Sprintf("x%021d", j)] = sessionbinding.Record{CreatedAt: createdAt}
+					records[fmt.Sprintf("x%010d%011d", i, j)] = sessionbinding.Record{CreatedAt: createdAt}
 				}
 				target.Annotations, err = sessionbinding.Encode(nil, records)
 				require.NoError(t, err)
@@ -922,9 +919,13 @@ func TestRebindingSingleReconcile(t *testing.T) {
 }
 
 func TestRebindingCancellationStopsFurtherBatches(t *testing.T) {
-	parent := serving(2)
-	source, target := member(parent, "source"), member(parent, "target")
+	parent := serving(3)
+	limit := int32(80)
+	parent.Spec.SessionPolicy.MaxSessionsPerSandbox = &limit
+	source, target := member(parent, "source"), member(parent, "target-0")
+	second := member(parent, "target-1")
 	readyRetentionMember(target)
+	readyRetentionMember(second)
 	records := sessionbinding.Bindings{}
 	for i := range 129 {
 		records[fmt.Sprintf("%022d", i)] = sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving}
@@ -935,12 +936,12 @@ func TestRebindingCancellationStopsFurtherBatches(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	targetWrites := 0
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source, target).
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source, target, second).
 		WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 			if err := c.Patch(ctx, obj, patch, opts...); err != nil {
 				return err
 			}
-			if obj.GetName() == target.Name {
+			if obj.GetName() != source.Name {
 				targetWrites++
 				cancel()
 			}
@@ -960,7 +961,11 @@ func TestRebindingCancellationStopsFurtherBatches(t *testing.T) {
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(target), target))
 	records, err = sessionbinding.Decode(target.Annotations)
 	require.NoError(t, err)
-	require.Len(t, records, 64, "only the first batch may reach the target")
+	require.Len(t, records, int(limit), "only the first batch may reach the target")
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(second), second))
+	records, err = sessionbinding.Decode(second.Annotations)
+	require.NoError(t, err)
+	require.Empty(t, records)
 }
 
 func TestRebindingRepairsLateActiveWrite(t *testing.T) {

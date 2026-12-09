@@ -49,7 +49,6 @@ const (
 	fastObservationDelay     = 100 * time.Millisecond
 	writeObservationBackstop = 30 * time.Second
 	maxErrorBackoff          = 30 * time.Second
-	migrationBatchSize       = 64
 	stateDraining            = "draining"
 	strictAffinity           = "Strict"
 	bestEffortAffinity       = "BestEffort"
