@@ -854,7 +854,11 @@ func TestSandboxManager_GetSandbox(t *testing.T) {
 	dupSbxB.Name = "dup-pod-b"
 	dupSbxB.Labels[agentsv1alpha1.LabelSandboxID] = "dup-short-id"
 
-	sandboxes := []*agentsv1alpha1.Sandbox{runningSbx, pausedSbx, availableSbx, failedSbx, dupSbxA, dupSbxB}
+	reservedFailedSbx := failedSbx.DeepCopy()
+	reservedFailedSbx.Name = "reserved-failed-pod"
+	reservedFailedSbx.Labels[agentsv1alpha1.LabelSandboxReservedFailed] = agentsv1alpha1.True
+
+	sandboxes := []*agentsv1alpha1.Sandbox{runningSbx, pausedSbx, availableSbx, failedSbx, reservedFailedSbx, dupSbxA, dupSbxB}
 	now := metav1.Now()
 	for _, sbx := range sandboxes {
 		sbx.CreationTimestamp = now
@@ -894,10 +898,17 @@ func TestSandboxManager_GetSandbox(t *testing.T) {
 			expectedState:     "",
 		},
 		{
-			name:              "Get failed pod should return error",
+			name:              "Get failed pod should return conflict",
 			sandboxID:         "default--failed-pod",
 			expectError:       true,
-			expectedErrorCode: errors.ErrorBadRequest,
+			expectedErrorCode: errors.ErrorConflict,
+			expectedState:     "",
+		},
+		{
+			name:              "Get reserved failed pod should return not found",
+			sandboxID:         "default--reserved-failed-pod",
+			expectError:       true,
+			expectedErrorCode: errors.ErrorNotFound,
 			expectedState:     "",
 		},
 		{

@@ -147,6 +147,23 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 			expectID: "short-id",
 		},
 		{
+			name:        "retained failure with running status projects dead state",
+			sandbox:     newSandbox(map[string]string{agentsv1alpha1.LabelSandboxReservedFailed: agentsv1alpha1.True}, nil),
+			expectID:    "ns--name",
+			expectState: sandboxstate.Dead,
+			expectIP:    "10.0.0.1",
+		},
+		{
+			name: "retained failure without IP projects dead state",
+			sandbox: func() *agentsv1alpha1.Sandbox {
+				sandbox := newSandbox(map[string]string{agentsv1alpha1.LabelSandboxReservedFailed: agentsv1alpha1.True}, nil)
+				sandbox.Status.PodInfo.PodIP = ""
+				return sandbox
+			}(),
+			expectID:    "ns--name",
+			expectState: sandboxstate.Dead,
+		},
+		{
 			name: "runtime token wins over legacy envd token",
 			sandbox: newSandbox(nil, map[string]string{
 				agentsv1alpha1.AnnotationRuntimeAccessToken: "runtime-token",
@@ -278,6 +295,7 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 			}
 			assert.Equal(t, expectIP, route.IP)
 			assert.Equal(t, expectState, route.State)
+			assert.Equal(t, expectState == sandboxstate.Running && expectIP != "", route.CanRouteTraffic())
 			assert.Equal(t, "owner", route.Owner)
 			assert.Equal(t, tt.expectToken, route.AccessToken)
 			assert.Equal(t, tt.expectAuth, route.RequireTrafficAuth)

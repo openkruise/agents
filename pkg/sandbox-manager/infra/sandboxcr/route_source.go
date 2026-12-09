@@ -28,6 +28,7 @@ import (
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxroute"
+	"github.com/openkruise/agents/pkg/utils"
 )
 
 type sandboxRouteSource struct {
@@ -80,6 +81,17 @@ func (s *sandboxRouteSource) handleObjectEvent(
 			"discarding unexpected sandbox route informer object",
 			"type", fmt.Sprintf("%T", obj),
 		)
+		return
+	}
+	if utils.IsReservedFailedSandbox(sandbox.Labels) {
+		// A retained failure sandbox must not stay routable, so emit an
+		// authoritative deletion that removes a route published before the
+		// retention label and fences older observations.
+		handler(ctx, infra.SandboxRouteEvent{Delete: &sandboxroute.Route{
+			Namespace:       sandbox.Namespace,
+			Name:            sandbox.Name,
+			ResourceVersion: sandbox.ResourceVersion,
+		}})
 		return
 	}
 	handler(ctx, infra.SandboxRouteEvent{Sandbox: AsSandbox(sandbox, s.cache)})
