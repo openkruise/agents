@@ -22,6 +22,9 @@ import (
 	"strings"
 )
 
+// MaxHeaderNameLength is the CRD limit for outbound HTTP header rules.
+const MaxHeaderNameLength = 256
+
 const maxHeaderValueLength = 2048
 
 var headerNameSyntaxPattern = regexp.MustCompile(`^[A-Za-z0-9!#$%&'*+\-.^_|~]+$`)
@@ -33,6 +36,9 @@ func ValidHeaderName(name string) bool { return headerNameSyntaxPattern.MatchStr
 func ValidateHeaderAssignment(name, value string) error {
 	if !ValidHeaderName(name) {
 		return fmt.Errorf("header name %q is invalid", name)
+	}
+	if len(name) > MaxHeaderNameLength {
+		return fmt.Errorf("header name exceeds %d characters", MaxHeaderNameLength)
 	}
 	if strings.EqualFold(name, "host") {
 		return fmt.Errorf("Host cannot be modified")
