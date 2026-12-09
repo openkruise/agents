@@ -36,6 +36,7 @@ type Template struct {
 
 // TemplateInfo represents simplified template information for list response
 type TemplateInfo struct {
+	Namespace     string     `json:"-"`
 	TemplateID    string     `json:"templateID"`
 	BuildID       string     `json:"buildID"`
 	CPUCount      int        `json:"cpuCount"`
@@ -52,6 +53,34 @@ type TemplateInfo struct {
 	BuildCount    int        `json:"buildCount"`
 	EnvdVersion   string     `json:"envdVersion"`
 	BuildStatus   string     `json:"buildStatus"`
+}
+
+// TemplateV2 separates the default deliverable Build from the latest build status.
+type TemplateV2 struct {
+	TemplateID    string           `json:"templateID"`
+	Names         []string         `json:"names"`
+	Public        bool             `json:"public"`
+	CreatedAt     time.Time        `json:"createdAt"`
+	UpdatedAt     time.Time        `json:"updatedAt"`
+	CreatedBy     *TeamUser        `json:"createdBy"`
+	LastSpawnedAt *time.Time       `json:"lastSpawnedAt"`
+	SpawnCount    int64            `json:"spawnCount"`
+	BuildCount    int              `json:"buildCount"`
+	IsDefault     bool             `json:"isDefault"`
+	BuildStatus   string           `json:"buildStatus"`
+	DefaultBuild  *TemplateBuildV2 `json:"defaultBuild,omitempty"`
+}
+
+type TemplateBuildV2 struct {
+	BuildID     string     `json:"buildID"`
+	Status      string     `json:"status"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	UpdatedAt   time.Time  `json:"updatedAt"`
+	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
+	CPUCount    int        `json:"cpuCount"`
+	MemoryMB    int        `json:"memoryMB"`
+	DiskSizeMB  int        `json:"diskSizeMB"`
+	EnvdVersion string     `json:"envdVersion,omitempty"`
 }
 
 // Build represents a build of a template
@@ -93,9 +122,11 @@ type TemplateRequestResponseV3 struct {
 
 // TemplateStep is one instruction serialized by the E2B Template DSL.
 type TemplateStep struct {
-	Type  string   `json:"type"`
-	Args  []string `json:"args,omitempty"`
-	Force bool     `json:"force,omitempty"`
+	Type        string   `json:"type"`
+	Args        []string `json:"args,omitempty"`
+	Force       bool     `json:"force,omitempty"`
+	ForceUpload bool     `json:"forceUpload,omitempty"`
+	FilesHash   string   `json:"filesHash,omitempty"`
 }
 
 // TemplateBuildStartV2 is the E2B v2 build-submission request. FromImage and
@@ -134,6 +165,12 @@ type TemplateBuildFailReason struct {
 	Message    string                  `json:"message"`
 	Step       string                  `json:"step,omitempty"`
 	LogEntries []TemplateBuildLogEntry `json:"logEntries,omitempty"`
+}
+
+type TemplateBuildFileUpload struct {
+	Present bool              `json:"present"`
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 // TemplateAliasResponse answers the existence query used by Template.exists.

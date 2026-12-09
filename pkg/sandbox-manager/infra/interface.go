@@ -271,6 +271,23 @@ type Infrastructure interface {
 	SelectSucceededCheckpoints(ctx context.Context, opts SelectSucceededCheckpointsOptions) ([]CheckpointInfo, error)
 	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions) (Sandbox, ClaimMetrics, error)
 	CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (Sandbox, CloneMetrics, error)
+	CreateTemplateBuild(ctx context.Context, opts CreateTemplateBuildOptions) (TemplateBuild, error)
+	// SupersedeTemplateBuilds requests the deletion of active Drafts created
+	// strictly before KeepBuildID under the same template name; the
+	// ownerReference garbage collection releases their build sandboxes.
+	SupersedeTemplateBuilds(ctx context.Context, opts SupersedeTemplateBuildsOptions) error
+	GetTemplateBuild(ctx context.Context, opts GetTemplateBuildOptions) (TemplateBuild, error)
+	SubmitTemplateBuild(ctx context.Context, opts SubmitTemplateBuildOptions) (TemplateBuild, error)
+	// ResolveTemplateBuild returns the Ready Build selected by name or pinned by
+	// ID; nil means no such Build, and a not-found error means none is Ready.
+	ResolveTemplateBuild(ctx context.Context, opts ResolveTemplateBuildOptions) (*TemplateBuild, error)
+	// PrepareBuildSandboxForUpload selects the template name's active Draft, waits for
+	// its placeholder sandbox, binds its execution identity, and prepares its runtime token.
+	PrepareBuildSandboxForUpload(ctx context.Context, namespace, name, token string) (Sandbox, error)
+	// ListTemplateBuilds enumerates Build Versions, optionally restricted to a logical template name.
+	ListTemplateBuilds(ctx context.Context, namespace, name string) ([]TemplateBuild, error)
+	// DeleteTemplateBuild requests deletion of the selected Build UID.
+	DeleteTemplateBuild(ctx context.Context, build TemplateBuild) error
 	DeleteCheckpoint(ctx context.Context, opts DeleteCheckpointOptions) error
 	CreateVolume(ctx context.Context, opts CreateVolumeOptions) (*VolumeInfo, error)
 	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]*VolumeInfo, error)
