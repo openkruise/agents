@@ -55,7 +55,12 @@ type networkHeaderTransform struct {
 
 func buildNetworkPolicyAnnotation(policy infra.SandboxNetworkConfig) (networkPolicyAnnotation, error) {
 	for _, destination := range policy.AllowOut {
-		if !network.IsFQDN(destination) && !network.IsWildcardFQDN(destination) && !isValidTCPDestination(destination) {
+		// Agentio applies the DNS length limit to the suffix of wildcard domains.
+		domain := strings.TrimPrefix(destination, "*.")
+		if len(domain) <= validation.DNS1123SubdomainMaxLength && network.IsFQDN(domain) {
+			continue
+		}
+		if !isValidTCPDestination(destination) {
 			return networkPolicyAnnotation{}, managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrInvalidNetworkAllowOut, "invalid IP, CIDR, or domain %q", destination)
 		}
 	}

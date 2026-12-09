@@ -674,6 +674,8 @@ func TestE2BNetworkAnnotationLifecycle(t *testing.T) {
 	setHeader := []models.SandboxNetworkRule{{Transform: &models.SandboxNetworkTransform{
 		Headers: map[string]string{"X-Test": "initial"},
 	}}}
+	maxLengthDomain := strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 61)
+	overlongDomain := maxLengthDomain + "b"
 
 	created, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
 		TemplateID: templateName,
@@ -682,7 +684,7 @@ func TestE2BNetworkAnnotationLifecycle(t *testing.T) {
 			models.ExtensionKeySecurityRules:   validInlineRulesJSON,
 		},
 		Network: &models.SandboxNetworkConfig{
-			AllowOut:    []string{"192.0.2.10", "*.example.com"},
+			AllowOut:    []string{"192.0.2.10", "*.example.com", maxLengthDomain, "*." + maxLengthDomain},
 			EgressProxy: json.RawMessage("null"),
 			Rules:       map[string][]models.SandboxNetworkRule{"API.Example.COM": setHeader},
 		},
@@ -694,7 +696,10 @@ func TestE2BNetworkAnnotationLifecycle(t *testing.T) {
 
 	sandbox := GetSandbox(t, id, c)
 	initial := sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork]
-	require.JSONEq(t, `{"network":{"allowOut":["192.0.2.10","*.example.com"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}}}`, initial)
+	require.JSONEq(t, fmt.Sprintf(`{"network":{
+		"allowOut":["192.0.2.10","*.example.com",%q,%q],
+		"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}
+	}}`, maxLengthDomain, "*."+maxLengthDomain), initial)
 	legacyRules := sandbox.Annotations[agentsv1alpha1.AnnotationSecurityRules]
 	require.JSONEq(t, validInlineRulesJSON, legacyRules)
 
@@ -709,6 +714,8 @@ func TestE2BNetworkAnnotationLifecycle(t *testing.T) {
 			Rules: map[string][]models.SandboxNetworkRule{"api.example.com": setHeader, "api.example.com.": setHeader},
 		}},
 		{"network.allowOut: invalid IP, CIDR, or domain", models.SandboxNetworkConfig{AllowOut: []string{"::ffff:192.0.2.10"}}},
+		{"network.allowOut: invalid IP, CIDR, or domain", models.SandboxNetworkConfig{AllowOut: []string{overlongDomain}}},
+		{"network.allowOut: invalid IP, CIDR, or domain", models.SandboxNetworkConfig{AllowOut: []string{"*." + overlongDomain}}},
 		{"network.denyOut: invalid IP or CIDR", models.SandboxNetworkConfig{DenyOut: []string{"::ffff:192.0.2.0/120"}}},
 	} {
 		t.Run(tt.wantError, func(t *testing.T) {
