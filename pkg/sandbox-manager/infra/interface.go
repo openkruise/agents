@@ -232,11 +232,17 @@ type TemplateBuildProvider interface {
 	CreateTemplateBuild(ctx context.Context, opts CreateTemplateBuildOptions) error
 	GetTemplateBuild(ctx context.Context, opts GetTemplateBuildOptions) (TemplateBuild, error)
 	SubmitTemplateBuild(ctx context.Context, opts SubmitTemplateBuildOptions) error
-	// ResolveTemplateBuild selects by exact ID first, then by logical name.
+	// ResolveTemplateBuild selects a Ready Build by name, tag or exact Build ID.
 	// A missing ID and name return nil. An existing but unavailable selection returns an error.
-	ResolveTemplateBuild(ctx context.Context, namespace, source string) (*TemplateBuild, error)
-	// ListTemplateCatalog summarizes visible groups, optionally restricted to a logical name.
+	ResolveTemplateBuild(ctx context.Context, namespace, source, tag string) (*TemplateBuild, error)
+	// ListTemplateCatalog summarizes visible groups. A named lookup includes its Build history.
 	ListTemplateCatalog(ctx context.Context, namespace, name string) ([]TemplateEntry, error)
+	// AssignTemplateBuildTags refreshes each requested tag's assignment time,
+	// including when the target previously held that tag.
+	AssignTemplateBuildTags(ctx context.Context, build TemplateBuild, tags []string) error
+	// RemoveTemplateBuildTags deletes the named tags from every non-deleting
+	// Build of the template name.
+	RemoveTemplateBuildTags(ctx context.Context, namespace, name string, tags []string) error
 	// PrepareBuildSandboxForUpload returns the active Draft's verified route,
 	// including the runtime token that authorizes uploads.
 	PrepareBuildSandboxForUpload(ctx context.Context, namespace, name string) (*sandboxroute.Route, error)

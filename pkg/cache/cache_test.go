@@ -887,17 +887,33 @@ func TestCache_ListSandboxesInPool(t *testing.T) {
 		},
 	}
 
-	c, _, err := cachetest.NewTestCache(t, sbx)
+	warm := sbx.DeepCopy()
+	warm.Name = "build-stock"
+	warm.Labels[agentsv1alpha1.LabelSandboxTemplate] = "st-11111111111111111111"
+	warm.Labels[agentsv1alpha1.LabelTemplateHash] = "rev1"
+	warm.Annotations = map[string]string{agentsv1alpha1.AnnotationTemplateName: "tmpl-a"}
+	other := warm.DeepCopy()
+	other.Namespace = "other"
+	c, _, err := cachetest.NewTestCache(t, sbx, warm, other)
 	require.NoError(t, err)
 
-	list, err := c.ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{Pool: "tmpl-a"})
-	require.NoError(t, err)
-	assert.Len(t, list, 1)
-	assert.Equal(t, "pool-sbx-1", list[0].Name)
-
-	list, err = c.ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{Pool: "tmpl-nonexistent"})
-	require.NoError(t, err)
-	assert.Len(t, list, 0)
+	for key, want := range map[string]string{
+		"tmpl-a": sbx.Name,
+		warm.Labels[agentsv1alpha1.LabelSandboxTemplate]: warm.Name,
+		cache.BuildPoolKey("tmpl-a", "rev1"):             warm.Name,
+		cache.BuildPoolKey("tmpl-a", "rev2"):             "",
+		cache.BuildPoolKey("tmpl-b", "rev1"):             "",
+		"tmpl-nonexistent":                               "",
+	} {
+		list, err := c.ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{Namespace: sbx.Namespace, Pool: key})
+		require.NoError(t, err)
+		if want == "" {
+			assert.Empty(t, list, key)
+			continue
+		}
+		require.Len(t, list, 1, key)
+		assert.Equal(t, want, list[0].Name, key)
+	}
 }
 
 func TestCache_ListSandboxesInPoolWithOptions_NamespaceScoped(t *testing.T) {

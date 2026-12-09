@@ -18,23 +18,34 @@ limitations under the License.
 package templatebuild
 
 import (
+	"errors"
 	"path"
 	"regexp"
-	"strconv"
 	"strings"
+	"time"
+
+	"github.com/google/uuid"
 )
 
-// IDPrefix starts every generated template Build ID.
-const IDPrefix = "st-"
+// ValidID identifies UUIDs reserved for build references.
+func ValidID(id string) bool {
+	return uuid.Validate(id) == nil
+}
 
-// IDSuffixLength is the length of the random portion of a Build ID.
-const IDSuffixLength = 20
+var namePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9_]*[a-z0-9])?$`)
 
-var idPattern = regexp.MustCompile("^" + IDPrefix + "[a-z0-9]{" + strconv.Itoa(IDSuffixLength) + "}$")
+// ValidateName checks the template name stored as a label value.
+// Kubernetes resource names such as the Build ID have their own validation.
+func ValidateName(name string) error {
+	if len(name) > 63 || !namePattern.MatchString(name) {
+		return errors.New("template name must be 1-63 lowercase letters or digits with optional internal hyphens or underscores")
+	}
+	return nil
+}
 
-// ValidID reports whether the value has the generated Build ID format.
-func ValidID(value string) bool {
-	return idPattern.MatchString(value)
+// Newer breaks ties between Build creation or tag assignment times by Build ID.
+func Newer(at time.Time, id string, current time.Time, currentID string) bool {
+	return at.After(current) || at.Equal(current) && id > currentID
 }
 
 // State describes progress. A Ready Build may still be ineligible for delivery.

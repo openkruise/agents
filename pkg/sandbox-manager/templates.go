@@ -19,10 +19,12 @@ package sandbox_manager
 import (
 	"context"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
 	"github.com/distribution/reference"
+	"github.com/google/uuid"
 	"k8s.io/klog/v2"
 
 	"github.com/openkruise/agents/pkg/lifecycle"
@@ -30,7 +32,6 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/tracing"
-	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/logs"
 )
 
@@ -46,24 +47,22 @@ func (m *SandboxManager) CreateTemplateBuild(ctx context.Context, opts infra.Cre
 	if opts.CPUCount <= 0 || opts.MemoryMB <= 0 || opts.MemoryMB > math.MaxInt64/(1024*1024) {
 		return "", managererrors.NewError(managererrors.ErrorBadRequest, "template build CPU and memory must be positive")
 	}
-	opts.BuildSandboxID = ""
-	if m.enableShortID {
-		if m.generateSandboxID == nil {
-			return "", managererrors.NewError(managererrors.ErrorUnavailable, "short sandbox ID generator is not initialized")
-		}
-		id, err := m.generateSandboxID()
+	opts.BuildID = uuid.NewString()
+	// The worker's upload route uses a short ID when enabled. Otherwise reuse
+	// the Build UUID because a namespace-qualified name can exceed the DNS limit.
+	opts.BuildSandboxID = opts.BuildID
+	if generateID := m.identityGenerator(); generateID != nil {
+		id, err := generateID()
 		if err != nil {
 			return "", managererrors.WrapError(managererrors.ErrorUnavailable, err, "generate build sandbox ID")
 		}
-		opts.BuildSandboxID = m.shortIDPrefix + id
+		opts.BuildSandboxID = id
 	}
-	opts.BuildID = templatebuild.IDPrefix + utils.RandStringN(templatebuild.IDSuffixLength)
 	if err := provider.CreateTemplateBuild(ctx, opts); err != nil {
 		return "", err
 	}
-	// TODO: Have the SandboxTemplate controller reclaim superseded Drafts
-	// before their normal expiry. Reservation only creates the new Build.
-	klog.FromContext(ctx).Info("template build reserved", "namespace", opts.Namespace, "template", opts.Name, "buildID", opts.BuildID)
+	klog.FromContext(ctx).Info("template build reserved", "namespace", opts.Namespace, "template", opts.Name,
+		"buildID", opts.BuildID, "tagCount", len(opts.Tags))
 	return opts.BuildID, nil
 }
 
@@ -131,16 +130,16 @@ func TemplateFromBuild(build infra.TemplateBuild) infra.TemplateInfo {
 	}
 }
 
-// ResolveTemplateBuild pins a Build ID or selects the latest-created Ready Build of a template name.
+// ResolveTemplateBuild pins a Build or selects the latest Ready Build by creation or tag assignment time.
 // A nil result without an error lets the caller fall back to a legacy source.
-func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, ref string) (*infra.TemplateBuild, error) {
+func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, ref, tag string) (*infra.TemplateBuild, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
-	return provider.ResolveTemplateBuild(ctx, namespace, ref)
+	return provider.ResolveTemplateBuild(ctx, namespace, ref, tag)
 }
 
 // ListTemplateCatalog includes groups that have not yet produced a Ready Build.
@@ -154,14 +153,46 @@ func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace stri
 	return provider.ListTemplateCatalog(ctx, namespace, "")
 }
 
-// GetCatalogEntry summarizes the visible Builds of a template, including unready Builds.
+// GetCatalogEntry returns a template and its visible history from one observation.
 func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, namespace, name string) (*infra.TemplateEntry, error) {
+	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
+	defer cancel()
+	entry, err := m.templateHistory(ctx, namespace, name)
+	if err != nil || entry == nil {
+		return nil, err
+	}
+	if _, err := m.checkTemplateNameConflict(ctx, poolNamespace, name); err != nil {
+		return nil, err
+	}
+	return entry, nil
+}
+
+// ReadyTemplateHistory returns only the selected Build for a tagged or pinned lookup.
+func (m *SandboxManager) ReadyTemplateHistory(ctx context.Context, namespace, name, tag string) (*infra.TemplateEntry, error) {
+	if tag != "" || templatebuild.ValidID(name) {
+		build, err := m.ResolveTemplateBuild(ctx, namespace, name, tag)
+		if err != nil || build == nil {
+			return nil, err
+		}
+		return &infra.TemplateEntry{
+			Build: *build, LatestBuild: *build, CreatedAt: build.CreatedAt,
+			BuildCount: 1, Builds: []infra.TemplateBuild{*build},
+		}, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
+	defer cancel()
+	entry, err := m.templateHistory(ctx, namespace, name)
+	if entry != nil && !entry.Build.Deliverable {
+		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build", name)
+	}
+	return entry, err
+}
+
+func (m *SandboxManager) templateHistory(ctx context.Context, namespace, name string) (*infra.TemplateEntry, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
-	defer cancel()
 	if namespace == "" || name == "" {
 		return nil, managererrors.NewError(managererrors.ErrorBadRequest, "template history requires a namespace and name")
 	}
@@ -169,41 +200,28 @@ func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, nam
 	if err != nil || len(entries) == 0 {
 		return nil, err
 	}
-	if _, err := m.checkTemplateNameConflict(ctx, poolNamespace, name); err != nil {
-		return nil, err
-	}
 	return &entries[0], nil
 }
 
 // selectCatalogBuilds scopes ordinary names to their group. Build-shaped names
 // need a namespace snapshot so even a deleting exact ID shadows the group.
-func selectCatalogBuilds(ctx context.Context, provider infra.TemplateBuildProvider, namespace, id string, includeDeleting bool) ([]infra.TemplateBuild, error) {
+func selectCatalogBuilds(ctx context.Context, provider infra.TemplateBuildProvider, namespace, id string) ([]infra.TemplateBuild, error) {
 	if id == "" {
 		return nil, nil
 	}
-	name := id
-	if templatebuild.ValidID(id) {
-		name = ""
+	if !templatebuild.ValidID(id) {
+		return provider.ListTemplateBuilds(ctx, namespace, id)
 	}
-	builds, err := provider.ListTemplateBuilds(ctx, namespace, name)
+	builds, err := provider.ListTemplateBuilds(ctx, namespace, "")
 	if err != nil {
 		return nil, err
 	}
-	var selected []infra.TemplateBuild
 	for i := range builds {
-		build := &builds[i]
-		visible := includeDeleting || !build.Deleting
-		if name == "" && build.BuildID == id {
-			if !visible {
-				return nil, nil
-			}
+		if builds[i].BuildID == id {
 			return builds[i : i+1], nil
 		}
-		if visible && build.Name == id {
-			selected = append(selected, *build)
-		}
 	}
-	return selected, nil
+	return slices.DeleteFunc(builds, func(build infra.TemplateBuild) bool { return build.Name != id }), nil
 }
 
 func (m *SandboxManager) TemplateExists(ctx context.Context, namespace, id string) (bool, error) {
@@ -213,8 +231,11 @@ func (m *SandboxManager) TemplateExists(ctx context.Context, namespace, id strin
 	}
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
-	builds, err := selectCatalogBuilds(ctx, provider, namespace, id, false)
-	return len(builds) > 0, err
+	builds, err := selectCatalogBuilds(ctx, provider, namespace, id)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(builds, func(build infra.TemplateBuild) bool { return !build.Deleting }), nil
 }
 
 // DeleteCatalogTemplate deletes a fixed request-time set of Build revisions. A later failure
@@ -229,7 +250,7 @@ func (m *SandboxManager) DeleteCatalogTemplate(ctx context.Context, poolNamespac
 	}
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
-	selected, err := selectCatalogBuilds(ctx, provider, namespace, id, true)
+	selected, err := selectCatalogBuilds(ctx, provider, namespace, id)
 	if err != nil || len(selected) == 0 {
 		return false, err
 	}
@@ -237,8 +258,12 @@ func (m *SandboxManager) DeleteCatalogTemplate(ctx context.Context, poolNamespac
 		return conflict, err
 	}
 	sort.Slice(selected, func(a, b int) bool { return selected[a].BuildID < selected[b].BuildID })
-	for _, build := range selected {
+	for processed, build := range selected {
 		if err := provider.DeleteTemplateBuild(ctx, build); err != nil {
+			if processed > 0 {
+				klog.FromContext(ctx).Error(err, "template cleanup stopped after partial progress", "namespace", namespace,
+					"template", build.Name, "selected", len(selected), "processed", processed, "failedBuildID", build.BuildID)
+			}
 			return true, err
 		}
 	}

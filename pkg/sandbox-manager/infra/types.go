@@ -43,6 +43,8 @@ type TemplateBuild struct {
 	// nil while the Build is unfinished or no transition is recorded.
 	FinishedAt *time.Time
 	Resources  []sandboxresource.ResourceUnit
+	// Tags maps each explicit tag to the time it was assigned to this Build.
+	Tags map[string]time.Time
 }
 
 type OpenKruiseTemplateBuildOptions struct {
@@ -56,6 +58,7 @@ type CreateTemplateBuildOptions struct {
 	BuildID    string
 	CPUCount   int64
 	MemoryMB   int64
+	Tags       []string
 	OpenKruise OpenKruiseTemplateBuildOptions
 	// BuildSandboxID identifies the temporary worker when short IDs are enabled.
 	BuildSandboxID string
@@ -86,6 +89,8 @@ type TemplateEntry struct {
 	LatestBuild TemplateBuild
 	CreatedAt   time.Time
 	BuildCount  int
+	// Builds contains the visible history for a single-name lookup.
+	Builds []TemplateBuild
 }
 
 // TemplateInfo describes a template without exposing the backend workload.
