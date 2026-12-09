@@ -559,15 +559,15 @@ func TestListSandboxes_Pagination(t *testing.T) {
 		},
 		{
 			name:  "start with raw key nextToken",
-			query: map[string]string{"limit": "2", "order": "asc", "nextToken": "2024-01-01T00:00:01.100000000Z"},
+			query: map[string]string{"limit": "2", "order": "asc", "nextToken": "2024-01-01T00:00:01.1Z"},
 			pages: []pageExpectation{
 				{count: 2, hasNextToken: true, startedAtIdxs: []int{2, 3}},
 			},
 		},
 		{
-			name: "start with existing stable cursor",
-			query: map[string]string{"limit": "2", "order": "asc", "nextToken": base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(
-				`{"key":"2024-01-01T00:00:01.100000000Z","id":%q}`, createdSandboxIDs[1],
+			name: "resume an ascending legacy stable cursor without order",
+			query: map[string]string{"limit": "2", "nextToken": base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(
+				`{"key":"2024-01-01T00:00:01.1Z","id":%q}`, createdSandboxIDs[1],
 			)))},
 			pages: []pageExpectation{
 				{count: 2, hasNextToken: true, startedAtIdxs: []int{2, 3}},
@@ -690,6 +690,7 @@ func TestListSandboxes_PaginationDuplicateClaimTime(t *testing.T) {
 		limit        int
 		claimTime    string
 		useShortIDs  bool
+		resumeLegacy bool
 	}{
 		{
 			name:         "same claim time across page boundary",
@@ -703,6 +704,13 @@ func TestListSandboxes_PaginationDuplicateClaimTime(t *testing.T) {
 			limit:        2,
 			claimTime:    "2024-01-01T00:00:01Z",
 			useShortIDs:  true,
+		},
+		{
+			name:         "legacy cursor resumes within the same second",
+			sandboxCount: 5,
+			limit:        2,
+			claimTime:    "2024-01-01T00:00:01Z",
+			resumeLegacy: true,
 		},
 	}
 
@@ -808,6 +816,12 @@ func TestListSandboxes_PaginationDuplicateClaimTime(t *testing.T) {
 			}()
 
 			var nextToken string
+			if tt.resumeLegacy {
+				nextToken = base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(
+					`{"key":%q,"id":%q}`, tt.claimTime, expectedSandboxIDs[0],
+				)))
+				expectedSandboxIDs = expectedSandboxIDs[1:]
+			}
 			var gotSandboxIDs []string
 			for page := 0; page < 10; page++ {
 				query := map[string]string{"limit": fmt.Sprintf("%d", tt.limit)}
@@ -1020,6 +1034,21 @@ func TestListSnapshots(t *testing.T) {
 				{count: 1, hasNextToken: false},
 			},
 			expectedTotal: 5,
+		},
+		{
+			name: "legacy cursor resumes within the same second",
+			setup: func() func() {
+				createCheckpoint("cp-legacy-page-0", adminUser.ID.String(), "sandbox-0", "legacy-page-0", "2024-02-02T00:00:01Z")
+				createCheckpoint("cp-legacy-page-1", adminUser.ID.String(), "sandbox-1", "legacy-page-1", "2024-02-02T00:00:01Z")
+				createCheckpoint("cp-legacy-page-2", adminUser.ID.String(), "sandbox-2", "legacy-page-2", "2024-02-02T00:00:02Z")
+				return deleteCheckpoints("cp-legacy-page-0", "cp-legacy-page-1", "cp-legacy-page-2")
+			},
+			user: adminUser,
+			query: map[string]string{"limit": "2", "nextToken": base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(
+				`{"key":"2024-02-02T00:00:01Z","id":%q}`, Namespace+"/cp-legacy-page-0",
+			)))},
+			pages:       []pageExpectation{{count: 2}},
+			expectedIDs: []string{"legacy-page-1", "legacy-page-2"},
 		},
 		{
 			name: "pagination chain with duplicate creation timestamps and checkpoint ids",
@@ -1473,7 +1502,8 @@ func TestParseListSandboxesReservedParams(t *testing.T) {
 		{name: "ascending cursor keeps its direction when order is omitted", target: "/v2/sandboxes?nextToken=" + base64.RawURLEncoding.EncodeToString([]byte(`{"key":"2","id":"b","descending":false}`)), wantOrder: "asc"},
 		{name: "ascending cursor with explicit descending order", target: "/v2/sandboxes?order=desc&nextToken=" + base64.RawURLEncoding.EncodeToString([]byte(`{"key":"2","id":"b","descending":false}`)), wantMessage: "Invalid nextToken: cursor was issued for a different sort order"},
 		{name: "descending cursor with explicit ascending order", target: "/v2/sandboxes?order=asc&nextToken=" + base64.RawURLEncoding.EncodeToString([]byte(`{"key":"2","id":"b","descending":true}`)), wantMessage: "Invalid nextToken: cursor was issued for a different sort order"},
-		{name: "directionless cursor defaults to descending order", target: "/v2/sandboxes?nextToken=" + base64.RawURLEncoding.EncodeToString([]byte(`{"key":"2","id":"b"}`)), wantOrder: "desc"},
+		{name: "legacy cursor defaults to ascending order", target: "/v2/sandboxes?nextToken=" + base64.RawURLEncoding.EncodeToString([]byte(`{"key":"2024-01-01T00:00:01Z","id":"b"}`)), wantOrder: "asc"},
+		{name: "legacy cursor with explicit descending order", target: "/v2/sandboxes?order=desc&nextToken=" + base64.RawURLEncoding.EncodeToString([]byte(`{"key":"2024-01-01T00:00:01Z","id":"b"}`)), wantMessage: "Invalid nextToken: cursor was issued for a different sort order"},
 		{name: "duplicate startedAfter", target: "/v2/sandboxes?startedAfter=2024-01-01T00:00:00Z&startedAfter=2024-01-02T00:00:00Z", wantMessage: "Invalid startedAfter: must be a single RFC3339 timestamp"},
 		{name: "duplicate nextToken", target: "/v2/sandboxes?nextToken=abc&nextToken=def", wantMessage: "Invalid nextToken: must be a single non-empty value"},
 		{name: "empty nextToken", target: "/v2/sandboxes?nextToken=", wantMessage: "Invalid nextToken: must be a single non-empty value"},
