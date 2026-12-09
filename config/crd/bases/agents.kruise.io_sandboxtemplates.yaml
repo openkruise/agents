@@ -555,13 +555,50 @@ spec:
                           state.
                         type: string
                     type: object
+                  reclaimStrategy:
+                    description: |-
+                      ReclaimStrategy tunes how a warm Pod is acquired from the pool on resume.
+                      Only effective when Type is Reclaim.
+                    properties:
+                      createOnNoStock:
+                        default: true
+                        description: |-
+                          CreateOnNoStock falls back to creating a fresh Pod when the pool holds no
+                          usable candidate within ReclaimTimeout. When false the resume keeps
+                          waiting and reports ReclaimNoStock.
+                        type: boolean
+                      poolName:
+                        description: |-
+                          PoolName overrides the SandboxSet pool the donor Pod is picked from.
+                          Defaults to the sandbox-pool label carried by the Sandbox.
+                        type: string
+                      reclaimTimeout:
+                        default: 30s
+                        description: |-
+                          ReclaimTimeout bounds how long a single resume waits for a usable
+                          candidate before the CreateOnNoStock fallback applies.
+                        type: string
+                      requireSameRevision:
+                        default: false
+                        description: |-
+                          RequireSameRevision restricts candidates to Pods whose pod-template-hash
+                          equals status.updateRevision. When false any warm Pod of the pool is
+                          eligible and a mismatch is reported as drift instead of a rejection.
+                        type: boolean
+                    type: object
                   type:
                     description: Type selects the pause mechanism.
                     enum:
                     - Stop
                     - Hibernate
+                    - Reclaim
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: hibernateStrategy is only valid with type=Hibernate
+                  rule: self.type != 'Reclaim' || !has(self.hibernateStrategy)
+                - message: reclaimStrategy is only valid with type=Reclaim
+                  rule: '!has(self.reclaimStrategy) || self.type == ''Reclaim'''
               persistentContents:
                 description: 'PersistentContents indicates resume pod with persistent
                   content, Enum: ip, memory, filesystem'
