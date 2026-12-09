@@ -66,13 +66,13 @@ func NewBreakerBackend(inner Backend, n int, d time.Duration) *BreakerBackend {
 }
 
 func (b *BreakerBackend) Acquire(ctx context.Context, p AcquireParams) (err error) {
-	return b.call("acquire", func() error {
+	return b.call(ctx, "acquire", func() error {
 		return b.inner.Acquire(ctx, p)
 	})
 }
 
 func (b *BreakerBackend) Release(ctx context.Context, user, lockString string) error {
-	return b.call("release", func() error {
+	return b.call(ctx, "release", func() error {
 		return b.inner.Release(ctx, user, lockString)
 	})
 }
@@ -87,8 +87,12 @@ func (b *BreakerBackend) Cleanup(ctx context.Context, user string) error {
 	return breakerError(b.inner.Cleanup(ctx, user))
 }
 
-func (b *BreakerBackend) call(op string, fn func() error) (err error) {
-	if err = b.beforeCall(); err != nil {
+func (b *BreakerBackend) call(ctx context.Context, op string, fn func() error) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	probe, err := b.beforeCall()
+	if err != nil {
 		return err
 	}
 	defer func() {
@@ -97,6 +101,17 @@ func (b *BreakerBackend) call(op string, fn func() error) (err error) {
 			b.afterCall(fmt.Errorf("%w: panic in quota backend %s", ErrBackendUnavailable, op))
 			panic(recovered)
 		}
+		if err != nil && ctx.Err() != nil {
+			// Caller cancellation says nothing about backend health. Only the
+			// probe itself may release its slot so another caller can try.
+			if probe {
+				b.mu.Lock()
+				b.halfOpen = false
+				b.mu.Unlock()
+			}
+			err = ctx.Err()
+			return
+		}
 		b.afterCall(err)
 		err = breakerError(err)
 	}()
@@ -104,25 +119,26 @@ func (b *BreakerBackend) call(op string, fn func() error) (err error) {
 	return err
 }
 
-func (b *BreakerBackend) beforeCall() error {
+func (b *BreakerBackend) beforeCall() (bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if b.now().Before(b.openedUntil) {
 		// breaker is open, fail fast
-		return ErrBackendUnavailable
+		return false, ErrBackendUnavailable
 	}
 	if !b.openedUntil.IsZero() {
 		// 1. breaker is open but may be about to close
 		if b.halfOpen {
 			// 3. the probe acquire failed, breaker stays open
-			return ErrBackendUnavailable
+			return false, ErrBackendUnavailable
 		}
 		// 2.1. allow only one probe acquire to check recovery
 		b.halfOpen = true
 		breakerStateTotal.WithLabelValues("half_open").Inc()
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 func (b *BreakerBackend) afterCall(err error) {
