@@ -240,12 +240,22 @@ func (c *commonControl) EnsureClaimCompleted(ctx context.Context, args ClaimArgs
 		if elapsed >= ttl {
 			log.Info("TTL expired, deleting SandboxClaim", "ttl", ttl, "elapsed", elapsed)
 			c.recorder.Event(claim, "Normal", "SandboxClaimTTLDelete", fmt.Sprintf("Deleting SandboxClaim after TTL of %v", ttl))
-			if err := c.Delete(ctx, claim); err != nil {
+			// The claim comes from the informer cache. If the user deleted it and
+			// created a new claim with the same name, a delete by name alone would
+			// remove the new claim, so delete only the claim with this UID.
+			uid := claim.UID
+			if err := c.Delete(ctx, claim, client.Preconditions{UID: &uid}); err != nil {
 				// The informer cache can lag behind a deletion by the user or another
 				// actor. The claim is already gone, so TTL cleanup has nothing left to
 				// do and must not count the deletion as a TTL expiration.
 				if apierrors.IsNotFound(err) {
 					log.Info("SandboxClaim already deleted, skipping TTL deletion")
+					return NoRequeue(), nil
+				}
+				// A UID conflict means the expired claim is gone and a new claim now
+				// has its name. Leave the new claim alone.
+				if apierrors.IsConflict(err) {
+					log.Info("SandboxClaim was replaced by a new claim with the same name, skipping TTL deletion")
 					return NoRequeue(), nil
 				}
 				log.Error(err, "failed to delete SandboxClaim")

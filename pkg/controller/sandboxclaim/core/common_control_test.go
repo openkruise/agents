@@ -19,13 +19,16 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -34,6 +37,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
@@ -1245,6 +1249,99 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 				assert.GreaterOrEqual(t, strategy.After, tt.expectedRequeueMin, "Requeue After too short")
 				assert.LessOrEqual(t, strategy.After, 10*time.Second, "Requeue After too long")
 			}
+		})
+	}
+}
+
+func TestCommonControl_EnsureClaimCompleted_TTLDeletesOnlyTheExpiredClaim(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = agentsv1alpha1.AddToScheme(scheme)
+
+	pastTime := metav1.NewTime(time.Now().Add(-10 * time.Second))
+
+	tests := []struct {
+		name string
+		// storedUID is the UID of the claim the API server holds under the
+		// expired claim's name.
+		storedUID     types.UID
+		expectDeleted bool
+		expectedCount float64
+	}{
+		{
+			name:          "expired claim is still stored",
+			storedUID:     "expired-uid",
+			expectDeleted: true,
+			expectedCount: 1,
+		},
+		{
+			name:          "expired claim was replaced by a new claim with the same name",
+			storedUID:     "new-uid",
+			expectDeleted: false,
+			expectedCount: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sandboxClaimExpiredTotal.Reset()
+
+			// The cached claim, as the reconciler sees it when the TTL fires.
+			cached := &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-claim",
+					Namespace: "default",
+					UID:       "expired-uid",
+				},
+				Spec: agentsv1alpha1.SandboxClaimSpec{
+					TemplateName:      "test-template",
+					TTLAfterCompleted: &metav1.Duration{Duration: 5 * time.Second},
+				},
+			}
+			stored := cached.DeepCopy()
+			stored.UID = tt.storedUID
+
+			// Delete like the API server: by name, unless a UID precondition
+			// names a different object.
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(stored).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						options := &client.DeleteOptions{}
+						options.ApplyOptions(opts)
+						current := &agentsv1alpha1.SandboxClaim{}
+						if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+							return err
+						}
+						if options.Preconditions != nil && options.Preconditions.UID != nil && *options.Preconditions.UID != current.UID {
+							return apierrors.NewConflict(agentsv1alpha1.Resource("sandboxclaims"), obj.GetName(), errors.New("UID precondition failed"))
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}).
+				Build()
+
+			control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), nil, nil)
+			strategy, err := control.EnsureClaimCompleted(context.Background(), ClaimArgs{
+				Claim: cached,
+				NewStatus: &agentsv1alpha1.SandboxClaimStatus{
+					Phase:          agentsv1alpha1.SandboxClaimPhaseCompleted,
+					CompletionTime: &pastTime,
+				},
+			})
+
+			require.NoError(t, err)
+			assert.Equal(t, NoRequeue(), strategy)
+
+			got := &agentsv1alpha1.SandboxClaim{}
+			err = fakeClient.Get(context.Background(), client.ObjectKeyFromObject(stored), got)
+			if tt.expectDeleted {
+				assert.True(t, apierrors.IsNotFound(err), "expected the expired claim to be deleted, got %v", err)
+			} else {
+				require.NoError(t, err, "the new claim with the same name must not be deleted")
+				assert.Equal(t, tt.storedUID, got.UID)
+			}
+			assert.Equal(t, tt.expectedCount, testutil.ToFloat64(sandboxClaimExpiredTotal.WithLabelValues("default")))
 		})
 	}
 }
