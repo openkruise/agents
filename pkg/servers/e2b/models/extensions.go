@@ -95,6 +95,15 @@ const (
 	ExtensionHeaderReservePausedSandboxDuration = ExtensionHeaderPrefix + "reserve-paused-sandbox-duration"
 )
 
+// StorageClass annotations: the default marker selects the class used when
+// the storage-class header is omitted; the size and access-mode defaults fill
+// the corresponding omitted headers. Explicit header values always win.
+const (
+	AnnotationDefaultStorageClass     = v1alpha1.E2BPrefix + "default-storage-class"
+	AnnotationVolumeDefaultSize       = v1alpha1.E2BPrefix + "default-volume-size"
+	AnnotationVolumeDefaultAccessMode = v1alpha1.E2BPrefix + "default-volume-access-mode"
+)
+
 const sandboxGenerateNameValidationSuffix = "abcde"
 
 // Extensions for NewSandboxRequest
@@ -507,14 +516,18 @@ func (s *NewSnapshotRequest) ParseExtensions(headers http.Header) error {
 
 // ParseExtensions parses volume-related headers into Extensions.
 func (r *NewVolumeRequest) ParseExtensions(headers http.Header) error {
-	// Size
-	size := headers.Get(ExtensionHeaderVolumeSize)
-	// Parse storage size string into resource.Quantity
-	storageSize, err := resource.ParseQuantity(size)
-	if err != nil {
-		return fmt.Errorf("invalid storage size %q", size)
+	// Size: an absent header leaves the zero quantity so the storage class
+	// default can apply; an explicit value must be positive.
+	if size := headers.Get(ExtensionHeaderVolumeSize); size != "" {
+		storageSize, err := resource.ParseQuantity(size)
+		if err != nil {
+			return fmt.Errorf("invalid storage size %q", size)
+		}
+		if storageSize.IsZero() || storageSize.Cmp(resource.Quantity{}) < 0 {
+			return fmt.Errorf("invalid storage size: must be a positive value")
+		}
+		r.Extensions.StorageSize = storageSize
 	}
-	r.Extensions.StorageSize = storageSize
 
 	// StorageClass
 	r.Extensions.StorageClass = headers.Get(ExtensionHeaderVolumeStorageClass)

@@ -1,0 +1,97 @@
+name: E2E-1.35
+
+on:
+  push:
+    branches:
+      - master
+      - release-*
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'examples/**'
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'examples/**'
+  workflow_dispatch: {}
+
+# Declare default permissions as read only.
+permissions: read-all
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  # Cancel superseded PR runs; push/dispatch runs get a per-commit group so they always run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Common versions
+  GO_VERSION: '1.26'
+  KIND_VERSION: 'v0.33.0'
+  # Cover the 1.33-1.35 resize behavior window: the pods/resize subresource
+  # exists, but the API server still accepts an infeasible resize and the
+  # kubelet reports it as Infeasible in pod status afterwards. Synchronous
+  # admission rejection (PodResizeValidator) only lands in 1.36, so the
+  # 1.32/1.37 jobs alone miss this path.
+  KIND_IMAGE: 'kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0'
+  KIND_CLUSTER_NAME: 'ci-testing'
+
+jobs:
+  sandbox:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Setup Go
+        # zizmor: ignore[cache-poisoning] -- E2E validation only; no release artifacts are published.
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Setup Kind Cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          node_image: ${{ env.KIND_IMAGE }}
+          cluster_name: ${{ env.KIND_CLUSTER_NAME }}
+          config: ./test/kind-conf.yaml
+          version: ${{ env.KIND_VERSION }}
+      - name: Build image
+        run: |
+          export IMAGE="agent-sandbox-controller:latest"
+          docker build -f dockerfiles/agent-sandbox-controller.Dockerfile  --pull --no-cache . -t $IMAGE
+          kind load docker-image --name=${KIND_CLUSTER_NAME} $IMAGE || { echo >&2 "kind not installed or error loading image: $IMAGE"; exit 1; }
+          # Build and load commit-job image for Commit E2E tests
+          export COMMIT_JOB_IMAGE="commit-job:latest"
+          docker build -f dockerfiles/commit-job.Dockerfile . -t $COMMIT_JOB_IMAGE
+          kind load docker-image --name=${KIND_CLUSTER_NAME} $COMMIT_JOB_IMAGE || { echo >&2 "kind not installed or error loading image: $COMMIT_JOB_IMAGE"; exit 1; }
+          # Build and load agent-runtime so the reuse E2E can exercise the real
+          # agent-runtime files API, which the controller uses to write the CSI
+          # reset signal before returning a sandbox to the pool.
+          make docker-build-runtime
+          kind load docker-image --name=${KIND_CLUSTER_NAME} agent-runtime:latest || { echo >&2 "kind not installed or error loading image: agent-runtime:latest"; exit 1; }
+      - name: Install Kruise Agents
+        run: |
+          CONTROLLER_IMG=agent-sandbox-controller:latest make deploy-agent-sandbox-controller
+          # Enable SandboxPauseCheckpoint feature gate only for this E2E workflow
+          # so the pause/resume tests exercise the Checkpoint CR code path.
+          # Enable the CSI reset-signal write path so the reuse E2E can verify
+          # the controller writes the signal through the agent-runtime files API.
+          kubectl -n sandbox-system patch deployment sandbox-controller-manager \
+            --type=json \
+            -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--feature-gates=SandboxPauseCheckpoint=true,Commit=true"},{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--csi-reset-signal-dir=/tmp"},{"op":"add","path":"/spec/template/spec/containers/0/env/-","value":{"name":"AGENT_JOB_IMAGE","value":"commit-job:latest"}}]'
+          # Wait for the rolling update triggered by the patch to complete before
+          # running wait-agent-sandbox-controller.sh, which only checks pod readiness
+          # and can falsely pass by seeing the OLD (pre-patch) pod.
+          kubectl -n sandbox-system rollout status deployment/sandbox-controller-manager --timeout=120s
+          bash hack/wait-agent-sandbox-controller.sh
+      - name: Setup TLS Registry
+        run: |
+          KIND_CLUSTER=${{ env.KIND_CLUSTER_NAME }} bash hack/setup-local-registry.sh
+      - name: Run E2E Tests
+        run: |
+          export KUBECONFIG=/home/runner/.kube/config
+          hack/run-agents-e2e-test.sh --print-info --skip 'Sandbox Upgrade Lifecycle|SandboxUpdateOps E2E|okactl CLI'

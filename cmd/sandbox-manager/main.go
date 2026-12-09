@@ -106,6 +106,7 @@ func main() {
 	var metricsPort int
 	var e2bAdminKey string
 	var e2bEnableAuth bool
+	var e2bEnableVolumeAPI bool
 	var domain string
 	var e2bMaxTimeout int
 	var enableShortSandboxID bool
@@ -157,6 +158,7 @@ func main() {
 		"Port for GET /metrics and GET /health; 0 or the same value as --port serves both on the control API listener")
 	pflag.StringVar(&e2bAdminKey, "e2b-admin-key", "", "E2B admin API key. Empty skips creating and rotating the canonical admin key; --e2b-enable-auth still controls authentication")
 	pflag.BoolVar(&e2bEnableAuth, "e2b-enable-auth", true, "Enable E2B authentication")
+	pflag.BoolVar(&e2bEnableVolumeAPI, "e2b-enable-volume-api", false, "Enable the E2B volume management API endpoints (/volumes)")
 	pflag.StringVar(&domain, "e2b-domain", "",
 		"Static E2B domain. When empty, the domain is resolved per-request from "+
 			"the HTTP Host header (api. prefix stripped for native paths; host "+
@@ -442,11 +444,12 @@ func main() {
 	}
 
 	sandboxController := e2b.NewController(e2b.ControllerOptions{
-		Domain:      domain,
-		Port:        port,
-		MetricsPort: metricsPort,
-		MaxTimeout:  e2bMaxTimeout,
-		KeyConfig:   keyCfg,
+		Domain:          domain,
+		Port:            port,
+		MetricsPort:     metricsPort,
+		MaxTimeout:      e2bMaxTimeout,
+		KeyConfig:       keyCfg,
+		EnableVolumeAPI: e2bEnableVolumeAPI,
 		Manager: config.SandboxManagerOptions{
 			SystemNamespace:                 sysNs,
 			PeerSelector:                    peerSelector,
@@ -464,6 +467,7 @@ func main() {
 			Quota:                           quotaOpts,
 			TrafficAccessToken:              trafficTokenOpts,
 			EnableDeprecatedResponseMetrics: enableDeprecatedResponseMetrics,
+			EnableVolumeAPI:                 e2bEnableVolumeAPI,
 		},
 		RuntimeTLSBundle:  runtimeTLSBundle,
 		PeerSecurity:      peerSecurity,

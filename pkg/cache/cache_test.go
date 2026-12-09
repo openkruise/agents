@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
@@ -34,6 +35,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
+	"github.com/openkruise/agents/pkg/cache/controllers"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/utils"
 )
@@ -1051,6 +1053,7 @@ func countTypesByCategory(byObject map[ctrlclient.Object]ctrlcache.ByObject) (cu
 	}
 	clusterScopedTypes := []reflect.Type{
 		reflect.TypeOf(&corev1.PersistentVolume{}),
+		reflect.TypeOf(&storagev1.StorageClass{}),
 	}
 
 	for key := range byObject {
@@ -1085,18 +1088,18 @@ func TestBuildCacheConfig(t *testing.T) {
 		wantErrMsg      string
 		wantCustom      int    // expected count of custom resource types (Sandbox, SandboxSet, Checkpoint, SandboxTemplate)
 		wantSystem      int    // expected count of system namespace resource types (Secret, ConfigMap)
-		wantPV          int    // expected count of cluster-scoped resource types (PersistentVolume)
+		wantPV          int    // expected count of cluster-scoped resource types (PersistentVolume, StorageClass)
 		wantCustomNs    string // expected namespace for custom resources (empty means no filter)
 		wantCustomLabel string // expected label selector string (empty means no filter)
 		wantSystemNs    string // expected namespace for system resources (empty means no entry)
 	}{
 		{
-			name:            "empty options - only custom resources and PersistentVolume",
+			name:            "empty options - only custom resources and cluster-scoped resources",
 			opts:            cache.CacheScope{},
 			wantErr:         false,
 			wantCustom:      5, // Sandbox, SandboxSet, Checkpoint, SandboxTemplate, TrafficPolicy
 			wantSystem:      0,
-			wantPV:          1,
+			wantPV:          2,
 			wantCustomNs:    "",
 			wantCustomLabel: "",
 			wantSystemNs:    "",
@@ -1109,7 +1112,7 @@ func TestBuildCacheConfig(t *testing.T) {
 			wantErr:         false,
 			wantCustom:      5,
 			wantSystem:      0,
-			wantPV:          1,
+			wantPV:          2,
 			wantCustomNs:    "team-a",
 			wantCustomLabel: "",
 			wantSystemNs:    "",
@@ -1122,7 +1125,7 @@ func TestBuildCacheConfig(t *testing.T) {
 			wantErr:         false,
 			wantCustom:      5,
 			wantSystem:      0,
-			wantPV:          1,
+			wantPV:          2,
 			wantCustomNs:    "",
 			wantCustomLabel: "env=prod",
 			wantSystemNs:    "",
@@ -1142,7 +1145,7 @@ func TestBuildCacheConfig(t *testing.T) {
 			wantErr:         false,
 			wantCustom:      5,
 			wantSystem:      0,
-			wantPV:          1,
+			wantPV:          2,
 			wantCustomNs:    "team-a",
 			wantCustomLabel: "env=prod",
 			wantSystemNs:    "",
@@ -1155,7 +1158,7 @@ func TestBuildCacheConfig(t *testing.T) {
 			wantErr:         false,
 			wantCustom:      5,
 			wantSystem:      2, // Secret + ConfigMap
-			wantPV:          1,
+			wantPV:          2,
 			wantCustomNs:    "",
 			wantCustomLabel: "",
 			wantSystemNs:    "sandbox-system",
@@ -1169,7 +1172,7 @@ func TestBuildCacheConfig(t *testing.T) {
 			wantErr:         false,
 			wantCustom:      5,
 			wantSystem:      2,
-			wantPV:          1,
+			wantPV:          2,
 			wantCustomNs:    "team-a",
 			wantCustomLabel: "",
 			wantSystemNs:    "sandbox-system",
@@ -1184,7 +1187,7 @@ func TestBuildCacheConfig(t *testing.T) {
 			wantErr:         false,
 			wantCustom:      5,
 			wantSystem:      2,
-			wantPV:          1,
+			wantPV:          2,
 			wantCustomNs:    "team-a",
 			wantCustomLabel: "env=prod",
 			wantSystemNs:    "sandbox-system",
@@ -1195,7 +1198,7 @@ func TestBuildCacheConfig(t *testing.T) {
 			wantErr:         false,
 			wantCustom:      5,
 			wantSystem:      0,
-			wantPV:          1,
+			wantPV:          2,
 			wantCustomLabel: "app=myapp", // Partial match - selector is normalized internally
 			wantCustomNs:    "",
 			wantSystemNs:    "",
@@ -1279,13 +1282,15 @@ func TestBuildCacheConfig(t *testing.T) {
 				assert.False(t, cmOk, "ConfigMap should not be in byObject when no SystemNamespace")
 			}
 
-			// Verify cluster-scoped resource (PersistentVolume) - always present
-			pvCfg, pvOk := getConfigByType(byObject, &corev1.PersistentVolume{})
-			require.True(t, pvOk, "PersistentVolume should always be in byObject")
-			// PersistentVolume is cluster-scoped, should have no namespace filter
-			assert.Nil(t, pvCfg.Namespaces, "PersistentVolume should have no namespace filter")
-			assert.Nil(t, pvCfg.Label, "PersistentVolume should have no label filter")
-			assert.Nil(t, pvCfg.UnsafeDisableDeepCopy, "UnsafeDisableDeepCopy should be nil for PersistentVolume (handled by DefaultUnsafeDisableDeepCopy)")
+			// Verify cluster-scoped resources (PersistentVolume, StorageClass) - always present
+			for _, obj := range []ctrlclient.Object{&corev1.PersistentVolume{}, &storagev1.StorageClass{}} {
+				cfg, ok := getConfigByType(byObject, obj)
+				require.True(t, ok, "%T should always be in byObject", obj)
+				// Cluster-scoped resources should have no namespace or label filter
+				assert.Nil(t, cfg.Namespaces, "%T should have no namespace filter", obj)
+				assert.Nil(t, cfg.Label, "%T should have no label filter", obj)
+				assert.Nil(t, cfg.UnsafeDisableDeepCopy, "UnsafeDisableDeepCopy should be nil for %T (handled by DefaultUnsafeDisableDeepCopy)", obj)
+			}
 
 			// Verify Pod is always present, restricted to sandbox-generated pods.
 			podCfg, podOk := getConfigByType(byObject, &corev1.Pod{})
@@ -1317,13 +1322,44 @@ func TestCache_GetCache_ReturnsManagerCache(t *testing.T) {
 		"GetCache must return the underlying manager's cache")
 }
 
-// TestCache_Run_PreWarmsPodInformer covers the Run startup path: it forces the
-// Pod informer to exist via GetInformer before WaitForCacheSync, so the informer
-// is part of the startup sync gate rather than created lazily on the first pod
-// read. The mock manager's cache stubs both calls as no-ops, so Run must succeed.
-func TestCache_Run_PreWarmsPodInformer(t *testing.T) {
-	c, _, err := cachetest.NewTestCache(t)
-	require.NoError(t, err)
+// TestCache_Run_PreWarmsUnwatchedInformers covers the Run startup path: it forces
+// the Pod informer (and, with the volume API enabled, the PersistentVolume and
+// StorageClass informers) to exist via GetInformer before WaitForCacheSync, so
+// they are part of the startup sync gate rather than created lazily on the first
+// read. The mock manager records the requested informer types.
+func TestCache_Run_PreWarmsUnwatchedInformers(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		volumeInformers bool
+		wantObjects     []ctrlclient.Object
+	}{
+		{
+			name:        "volume API disabled pre-warms only Pod",
+			wantObjects: []ctrlclient.Object{&corev1.Pod{}},
+		},
+		{
+			name:            "volume API enabled pre-warms Pod, PV and StorageClass",
+			volumeInformers: true,
+			wantObjects:     []ctrlclient.Object{&corev1.Pod{}, &corev1.PersistentVolume{}, &storagev1.StorageClass{}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mgrBuilder, err := controllers.NewMockManagerBuilder(t)
+			require.NoError(t, err)
+			mgr := mgrBuilder.Build()
+			c, err := cache.NewCacheWithHealth(mgr, cache.NewInformerHealth(), false)
+			require.NoError(t, err)
+			if tt.volumeInformers {
+				c.WithVolumeInformers()
+			}
 
-	require.NoError(t, c.Run(t.Context()))
+			require.NoError(t, c.Run(t.Context()))
+
+			requests := mgr.InformerRequests()
+			require.Len(t, requests, len(tt.wantObjects))
+			for i, want := range tt.wantObjects {
+				assert.IsType(t, want, requests[i])
+			}
+		})
+	}
 }

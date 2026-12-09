@@ -76,6 +76,16 @@ func TestResolveSecurityRules_InlineJSON(t *testing.T) {
 			expectError: "only block and headerManipulation are allowed",
 		},
 		{
+			name:        "proxy rejected",
+			raw:         `[{"name":"r1","match":[{"domains":["a.example.com"]}],"actions":{"proxy":{"url":"http://proxy:80"}}}]`,
+			expectError: "only block and headerManipulation are allowed",
+		},
+		{
+			name:        "passthrough proxy rejected",
+			raw:         `[{"name":"r1","match":[{"domains":["a.example.com"],"ports":[443]}],"actions":{"tls":{"action":"Passthrough"},"proxy":{"url":"https://proxy:8443"}}}]`,
+			expectError: "only block and headerManipulation are allowed",
+		},
+		{
 			name:        "bypass rejected",
 			raw:         `[{"name":"r1","match":[{"domains":["a.example.com"]}],"actions":{"bypass":true,"headerManipulation":{"set":[{"name":"X-A","value":"1"}]}}}]`,
 			expectError: "bypass is not allowed",

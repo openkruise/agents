@@ -21,6 +21,11 @@ spec:
         component: sandbox-manager
         app.kubernetes.io/name: sandbox-manager
     spec:
+      # E2E shutdown budget. Size it for preStop (if any), the expected time
+      # for requests and detached tasks to finish, 1s of idleness, and cleanup.
+      # Allow at least 211s for 120s of work and the full 90s cleanup budget
+      # without preStop. The drain itself has no fixed time limit.
+      terminationGracePeriodSeconds: 150
       serviceAccountName: sandbox-manager
       containers:
         - name: controller
@@ -62,15 +67,17 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 3
           readinessProbe:
-            tcpSocket:
-              port: 7789
+            httpGet:
+              path: /health
+              port: 8080
             initialDelaySeconds: 10
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 3
           startupProbe:
-            tcpSocket:
-              port: 7789
+            httpGet:
+              path: /health
+              port: 8080
             initialDelaySeconds: 10
             periodSeconds: 10
             failureThreshold: 30

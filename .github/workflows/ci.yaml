@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  # Cancel superseded PR runs; push/dispatch runs get a per-commit group so they always run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # Common versions
   GO_VERSION: '1.26'
@@ -28,6 +33,7 @@ jobs:
   typos-check:
     name: Spell Check with Typos
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Checkout Actions Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,6 +46,7 @@ jobs:
 
   golangci-lint:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       # Job-level permissions replace workflow defaults; omitted scopes become none.
       contents: read
@@ -55,7 +62,7 @@ jobs:
           submodules: true
       - name: Setup Go
         # zizmor: ignore[cache-poisoning] -- Validation-only CI; PR caches are merge-ref scoped.
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
       - name: Cache Go Dependencies
@@ -94,6 +101,7 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,7 +111,7 @@ jobs:
         run: git fetch --prune --unshallow
       - name: Setup Go
         # zizmor: ignore[cache-poisoning] -- Validation-only CI; PR caches are merge-ref scoped.
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
       - name: Cache Go Dependencies
@@ -113,6 +121,8 @@ jobs:
           path: ~/go/pkg/mod
           key: ${{ runner.os }}-go-${{ github.ref }}-${{ hashFiles('**/go.sum') }}
           restore-keys: ${{ runner.os }}-go-${{ github.ref }}-
+      - name: Run API Schema and Admission Tests
+        run: make test-api
       - name: Run Unit Tests
         run: |
           make test

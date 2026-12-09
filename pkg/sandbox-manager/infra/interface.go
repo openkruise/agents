@@ -19,10 +19,9 @@ package infra
 import (
 	"context"
 	"errors"
-	"io"
-	"net/http"
 	"time"
 
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -244,8 +243,17 @@ type Infrastructure interface {
 	DeleteCheckpoint(ctx context.Context, opts DeleteCheckpointOptions) error
 	CreateVolume(ctx context.Context, opts CreateVolumeOptions) (*VolumeInfo, error)
 	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]*VolumeInfo, error)
+	// GetVolume resolves a volume by its ID in the given namespace. UserID is
+	// the caller: a volume owned by someone else yields a nil result with no
+	// error and the denial is logged; an unowned volume is accessible to any
+	// caller. A missing volume (including a PV without a bound PVC in the
+	// namespace) is reported as an ErrorNotFound domain error.
 	GetVolume(ctx context.Context, opts GetVolumeOptions) (*VolumeInfo, error)
 	DeleteVolume(ctx context.Context, opts DeleteVolumeOptions) error
+	// GetStorageClass reads a cluster StorageClass by name through the cache.
+	GetStorageClass(ctx context.Context, name string) (*storagev1.StorageClass, error)
+	// ListStorageClasses lists cluster StorageClasses through the cache.
+	ListStorageClasses(ctx context.Context) (*storagev1.StorageClassList, error)
 }
 
 type Sandbox interface {
@@ -293,10 +301,9 @@ type Sandbox interface {
 	SaveTimeoutWithPolicy(ctx context.Context, opts SaveTimeoutOptions, policy timeout.UpdatePolicy) (TimeoutUpdateResult, error)
 	GetTimeout() timeout.Options
 	GetClaimTime() (time.Time, error)
-	Kill(ctx context.Context) error                                                                     // Delete the Sandbox resource
-	InplaceRefresh(ctx context.Context, deepcopy bool) error                                            // Update the Sandbox resource object to the latest
-	Request(ctx context.Context, method, path string, port int, body io.Reader) (*http.Response, error) // Make a request to the Sandbox
-	CSIMount(ctx context.Context, driver string, request string) error                                  // request is string config for csi.NodePublishVolumeRequest
+	Kill(ctx context.Context) error                                    // Delete the Sandbox resource
+	InplaceRefresh(ctx context.Context, deepcopy bool) error           // Update the Sandbox resource object to the latest
+	CSIMount(ctx context.Context, driver string, request string) error // request is string config for csi.NodePublishVolumeRequest
 	CreateCheckpoint(ctx context.Context, opts CreateCheckpointOptions) (string, error)
 	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error // Create TrafficPolicy CR for the sandbox
 	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error // Update (replace) existing TrafficPolicy CR with new config

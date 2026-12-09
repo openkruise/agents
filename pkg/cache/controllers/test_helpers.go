@@ -60,6 +60,7 @@ import (
 // the desired loud-failure behavior for paths the tests should not reach.
 type stubCtrlCache struct {
 	ctrlcache.Cache // embedded nil interface
+	owner           *MockManager
 }
 
 // IndexField is a no-op; cache.AddIndexesToCache forwards the field config
@@ -73,10 +74,14 @@ func (*stubCtrlCache) IndexField(_ context.Context, _ client.Object, _ string, _
 // informer that will never sync.
 func (*stubCtrlCache) WaitForCacheSync(_ context.Context) bool { return true }
 
-// GetInformer returns a nil informer and no error. cache.Run pre-warms the Pod
-// informer through it, but there is no real informer to sync in tests and the
-// caller discards the returned informer, checking only the error.
-func (*stubCtrlCache) GetInformer(_ context.Context, _ client.Object, _ ...ctrlcache.InformerGetOption) (ctrlcache.Informer, error) {
+// GetInformer records the requested object on the owning MockManager and
+// returns a nil informer and no error. cache.Run pre-warms informers through
+// it, but there is no real informer to sync in tests and the caller discards
+// the returned informer, checking only the error.
+func (s *stubCtrlCache) GetInformer(_ context.Context, obj client.Object, _ ...ctrlcache.InformerGetOption) (ctrlcache.Informer, error) {
+	if s.owner != nil {
+		s.owner.recordInformerRequest(obj)
+	}
 	return nil, nil
 }
 
@@ -105,6 +110,9 @@ type MockManager struct {
 	waitReconcilers   map[reflect.Type]reconcile.Reconciler
 	waitMu            sync.RWMutex
 	waitReconcileKeys map[reflect.Type][]ctrl.Request
+
+	informerMu       sync.Mutex
+	informerRequests []client.Object
 }
 
 type MockManagerBuilder struct {
@@ -171,7 +179,7 @@ func (b *MockManagerBuilder) Build() *MockManager {
 
 func (m *MockManager) GetHTTPClient() *http.Client          { return nil }
 func (m *MockManager) GetConfig() *rest.Config              { return nil }
-func (m *MockManager) GetCache() ctrlcache.Cache            { return &stubCtrlCache{} }
+func (m *MockManager) GetCache() ctrlcache.Cache            { return &stubCtrlCache{owner: m} }
 func (m *MockManager) GetScheme() *runtime.Scheme           { return m.scheme }
 func (m *MockManager) GetClient() client.Client             { return m.client }
 func (m *MockManager) GetAPIReader() client.Reader          { return m.apiReader }
@@ -305,6 +313,20 @@ func (m *MockManager) addCallsCount() int {
 
 func (m *MockManager) StartCallsCount() int {
 	return int(m.startCount.Load())
+}
+
+func (m *MockManager) recordInformerRequest(obj client.Object) {
+	m.informerMu.Lock()
+	defer m.informerMu.Unlock()
+	m.informerRequests = append(m.informerRequests, obj)
+}
+
+// InformerRequests returns the objects passed to GetCache().GetInformer so
+// tests can assert which informers were pre-warmed.
+func (m *MockManager) InformerRequests() []client.Object {
+	m.informerMu.Lock()
+	defer m.informerMu.Unlock()
+	return append([]client.Object(nil), m.informerRequests...)
 }
 
 var _ ctrl.Manager = (*MockManager)(nil)

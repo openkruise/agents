@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
@@ -48,50 +49,56 @@ func (sc *Controller) registerRoutes() {
 	// Sandbox management endpoints.
 	// e2b SDK 2.51.0 creates through POST /v2/sandboxes. The v1 handler already
 	// applies the API default timeout when the field is omitted and ignores secure.
-	RegisterE2BRoute(sc.mux, http.MethodPost, "/sandboxes", sc.CreateSandbox, traceOperation(traceOpCreate), sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodPost, "/v2/sandboxes", sc.CreateSandbox, traceOperation(traceOpCreate), sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodGet, "/v2/sandboxes", sc.ListSandboxes, sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodGet, "/sandboxes/{sandboxID}", sc.DescribeSandbox, sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodDelete, "/sandboxes/{sandboxID}", sc.DeleteSandbox, traceOperation(traceOpKill), sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodPut, "/sandboxes/{sandboxID}/network", sc.UpdateSandboxNetwork, sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodPost, "/sandboxes/{sandboxID}/pause", sc.PauseSandbox, traceOperation(traceOpPause), sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodPost, "/sandboxes/{sandboxID}/resume", sc.ResumeSandbox, traceOperation(traceOpResume), sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPost, "/sandboxes", sc.CreateSandbox, traceOperation(traceOpCreate), sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPost, "/v2/sandboxes", sc.CreateSandbox, traceOperation(traceOpCreate), sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/v2/sandboxes", sc.ListSandboxes, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/sandboxes/{sandboxID}", sc.DescribeSandbox, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodDelete, "/sandboxes/{sandboxID}", sc.DeleteSandbox, traceOperation(traceOpKill), sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPut, "/sandboxes/{sandboxID}/network", sc.UpdateSandboxNetwork, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPost, "/sandboxes/{sandboxID}/pause", sc.PauseSandbox, traceOperation(traceOpPause), sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPost, "/sandboxes/{sandboxID}/resume", sc.ResumeSandbox, traceOperation(traceOpResume), sc.CheckBusinessReady, sc.CheckApiKey)
 	// e2b SDK 2.51.0 connects through POST /v2/sandboxes/{sandboxID}/connect.
 	// ConnectSandboxV2 accepts an omitted body and applies the 300-second default.
-	RegisterE2BRoute(sc.mux, http.MethodPost, "/sandboxes/{sandboxID}/connect", sc.ConnectSandbox, traceOperation(traceOpResume), sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodPost, "/v2/sandboxes/{sandboxID}/connect", sc.ConnectSandboxV2, traceOperation(traceOpResume), sc.CheckBusinessReady, sc.CheckApiKey)
-	web.RegisterRoute(sc.mux, http.MethodPost, adapters.CustomPrefix+"/api/sandboxes/{sandboxID}/traffic-access-token", sc.RefreshTrafficAccessToken, sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodPost, "/sandboxes/{sandboxID}/timeout", sc.SetSandboxTimeout, sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodPost, "/sandboxes/{sandboxID}/snapshots", sc.CreateSnapshot, sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodGet, "/snapshots", sc.ListSnapshots, sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodGet, "/templates", sc.ListTemplates, sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodGet, "/v2/templates", sc.ListTemplatesV2, sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodGet, "/templates/{templateID}", sc.GetTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodDelete, "/templates/{templateID}", sc.DeleteTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
-	RegisterE2BRoute(sc.mux, http.MethodGet, "/browser/{sandboxID}/json/version", sc.BrowserUse, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPost, "/sandboxes/{sandboxID}/connect", sc.ConnectSandbox, traceOperation(traceOpResume), sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPost, "/v2/sandboxes/{sandboxID}/connect", sc.ConnectSandboxV2, traceOperation(traceOpResume), sc.CheckBusinessReady, sc.CheckApiKey)
+	web.RegisterRoute(sc.handleBusiness, http.MethodPost, adapters.CustomPrefix+"/api/sandboxes/{sandboxID}/traffic-access-token", sc.RefreshTrafficAccessToken, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPost, "/sandboxes/{sandboxID}/timeout", sc.SetSandboxTimeout, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPost, "/sandboxes/{sandboxID}/snapshots", sc.CreateSnapshot, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/snapshots", sc.ListSnapshots, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/templates", sc.ListTemplates, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/v2/templates", sc.ListTemplatesV2, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/templates/{templateID}", sc.GetTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodDelete, "/templates/{templateID}", sc.DeleteTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/browser/{sandboxID}/json/version", sc.BrowserUse, sc.CheckBusinessReady, sc.CheckApiKey)
 
-	// Volume management endpoints
-	// Temporarily disabled.
-	// RegisterE2BRoute(sc.mux, http.MethodPost, "/volumes", sc.CreateVolume, sc.CheckApiKey)
-	// RegisterE2BRoute(sc.mux, http.MethodGet, "/volumes", sc.ListVolumes, sc.CheckApiKey)
-	// RegisterE2BRoute(sc.mux, http.MethodGet, "/volumes/{volumeID}", sc.GetVolume, sc.CheckApiKey)
-	// RegisterE2BRoute(sc.mux, http.MethodDelete, "/volumes/{volumeID}", sc.DeleteVolume, sc.CheckApiKey)
+	// Volume management endpoints, opt-in via --e2b-enable-volume-api.
+	if sc.enableVolumeAPI {
+		registerE2BRoute(sc, http.MethodPost, "/volumes", sc.CreateVolume, sc.CheckBusinessReady, sc.CheckApiKey)
+		registerE2BRoute(sc, http.MethodGet, "/volumes", sc.ListVolumes, sc.CheckBusinessReady, sc.CheckApiKey)
+		registerE2BRoute(sc, http.MethodGet, "/volumes/{volumeID}", sc.GetVolume, sc.CheckBusinessReady, sc.CheckApiKey)
+		registerE2BRoute(sc, http.MethodDelete, "/volumes/{volumeID}", sc.DeleteVolume, sc.CheckBusinessReady, sc.CheckApiKey)
+		registerE2BRoute(sc, http.MethodPost, "/volumes/connect", sc.ConnectVolume, sc.CheckBusinessReady, sc.CheckApiKey)
+	}
 
 	// API Keys management endpoints
 	if sc.keyCfg != nil {
-		RegisterE2BRoute(sc.mux, http.MethodGet, "/teams", sc.ListTeams, sc.CheckBusinessReady, sc.CheckApiKey)
-		RegisterE2BRoute(sc.mux, http.MethodGet, "/api-keys/compatible", sc.GetCompatibleAPIKey, sc.CheckBusinessReady, sc.CheckApiKey)
-		RegisterE2BRoute(sc.mux, http.MethodGet, "/api-keys", sc.ListAPIKeys, sc.CheckBusinessReady, sc.CheckApiKey)
-		RegisterE2BRoute(sc.mux, http.MethodPost, "/api-keys", sc.CreateAPIKey, sc.CheckBusinessReady, sc.CheckApiKey, sc.CheckCreateAPIKeyPermission)
-		RegisterE2BRoute(sc.mux, http.MethodDelete, "/api-keys/{apiKeyID}", sc.DeleteAPIKey, sc.CheckBusinessReady, sc.CheckApiKey, sc.CheckDeleteAPIKeyPermission)
+		registerE2BRoute(sc, http.MethodGet, "/teams", sc.ListTeams, sc.CheckBusinessReady, sc.CheckApiKey)
+		registerE2BRoute(sc, http.MethodGet, "/api-keys/compatible", sc.GetCompatibleAPIKey, sc.CheckBusinessReady, sc.CheckApiKey)
+		registerE2BRoute(sc, http.MethodGet, "/api-keys", sc.ListAPIKeys, sc.CheckBusinessReady, sc.CheckApiKey)
+		registerE2BRoute(sc, http.MethodPost, "/api-keys", sc.CreateAPIKey, sc.CheckBusinessReady, sc.CheckApiKey, sc.CheckCreateAPIKeyPermission)
+		registerE2BRoute(sc, http.MethodDelete, "/api-keys/{apiKeyID}", sc.DeleteAPIKey, sc.CheckBusinessReady, sc.CheckApiKey, sc.CheckDeleteAPIKeyPermission)
 	}
 }
 
-func RegisterE2BRoute[T any](mux *http.ServeMux, method, path string, handler web.Handler[T], middlewares ...web.MiddleWare) {
+func (sc *Controller) handleBusiness(pattern string, handler http.Handler) {
+	sc.mux.Handle(pattern, sc.activity.wrap(handler))
+}
+
+func registerE2BRoute[T any](sc *Controller, method, path string, handler web.Handler[T], middlewares ...web.MiddleWare) {
 	// Native E2B API
-	web.RegisterRoute(mux, method, path, handler, middlewares...)
+	web.RegisterRoute(sc.handleBusiness, method, path, handler, middlewares...)
 	// Customized E2B API
-	web.RegisterRoute(mux, method, adapters.CustomPrefix+"/api"+path, handler, middlewares...)
+	web.RegisterRoute(sc.handleBusiness, method, adapters.CustomPrefix+"/api"+path, handler, middlewares...)
 }
 
 // CheckBusinessReady rejects requests before authentication, including in auth-disabled mode.
@@ -204,18 +211,17 @@ func (sc *Controller) CheckApiKey(ctx context.Context, r *http.Request) (context
 		if namespace == "" {
 			namespace = sc.mgrOpts.SystemNamespace
 		}
-		owner, ok := sc.manager.GetOwnerOfVolume(ctx, namespace, volumeID)
-		if !ok {
-			middleWareLog.V(logs.DebugLogLevel).Info("failed to get owner of volume")
-			return ctx, &web.ApiError{
-				Code:    http.StatusNotFound,
-				Message: fmt.Sprintf("Volume not found: %s", volumeID),
+		// GetVolume enforces the ownership rule: a missing volume yields an
+		// ErrorNotFound, and a foreign-owned volume yields a nil result with
+		// the denial logged by Infra. Both map to the same not-found response
+		// so authenticated callers cannot probe which volume IDs exist.
+		volume, err := sc.manager.GetVolume(ctx, namespace, volumeID, user.ID.String())
+		if err != nil || volume == nil {
+			if err != nil && managererrors.GetErrCode(err) != managererrors.ErrorNotFound {
+				middleWareLog.Error(err, "failed to get volume")
+			} else if err == nil {
+				middleWareLog.V(logs.DebugLogLevel).Info("volume not accessible")
 			}
-		}
-		// Same anti-enumeration rule as the sandbox check above: ownership mismatch is
-		// indistinguishable from a missing volume.
-		if owner != user.ID.String() {
-			middleWareLog.Info("volume owner mismatch", "owner", owner, "user", user.ID.String())
 			return ctx, &web.ApiError{
 				Code:    http.StatusNotFound,
 				Message: fmt.Sprintf("Volume not found: %s", volumeID),

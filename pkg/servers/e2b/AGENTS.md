@@ -9,10 +9,7 @@ behavior and delegates protocol-independent use cases to Manager.
   validation, inspect the relevant section of the upstream
   [E2B OpenAPI specification](https://github.com/e2b-dev/E2B/blob/main/spec/openapi.yml).
 - Keep native and customized endpoint paths behaviorally equivalent.
-- Preserve established public error categories and status mappings. Backend
-  details remain Manager concerns and must not leak into API responses.
-- Preserve the established Sandbox lookup contract: lookup failures remain
-  not-found responses and retain their diagnostic message.
+- Preserve established public error categories and status mappings.
 
 ## Authentication And Authorization
 

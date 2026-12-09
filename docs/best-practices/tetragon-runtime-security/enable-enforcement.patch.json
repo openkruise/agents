@@ -1,0 +1,25 @@
+[
+  {
+    "op": "test",
+    "path": "/spec/template/spec/initContainers/0/name",
+    "value": "tetragon"
+  },
+  {
+    "op": "add",
+    "path": "/spec/template/spec/volumes/-",
+    "value": {
+      "name": "tetragon-policies-enforce",
+      "configMap": { "name": "tetragon-policies-enforce" }
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/template/spec/initContainers/0/volumeMounts/-",
+    "value": {
+      "name": "tetragon-policies-enforce",
+      "mountPath": "/etc/tetragon/tetragon.tp.d/40-enforce-destructive.yaml",
+      "subPath": "40-enforce-destructive.yaml",
+      "readOnly": true
+    }
+  }
+]

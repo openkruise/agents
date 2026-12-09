@@ -1,5 +1,22 @@
 # Contributing to OpenKruise Agents
 
+## AI Code Review Policy
+
+Every pull request (PR), including documentation and configuration changes, must undergo a local AI code review
+using the repository-provided [code-review skill](.agents/skills/code-review/SKILL.md) before submission.
+The review session must be separate from the development session.
+Load this skill in your coding assistant and review the complete PR diff against its target branch, not just
+uncommitted changes. Re-run the review after follow-up changes so the final PR is covered.
+
+All **Critical Issues** and **Warnings** must be resolved before submission and merge. Resolve each finding by
+fixing the code or adding a code comment explaining why the existing implementation is correct and no code change
+is needed. Dismissing a finding without a fix or an explanatory code comment does not count as resolution.
+
+AI review supplements, but never replaces, human review. Every PR author must personally read and understand all
+code changes in their PR, including AI-generated code, and is responsible for the code's correctness, security,
+maintainability, and overall quality. A passing AI review does not transfer that responsibility to the AI or to
+maintainers.
+
 ## Developing Environment
 
 As a contributor, if you want to make any contribution to OpenKruise Agents, we should reach an agreement on the
@@ -96,6 +113,33 @@ resolution and certificates.
        with Sandbox.create(template="code-interpreter") as sbx:
            sbx.run_code("print('hello world')")
        ```
+
+### E2E tests in CI
+
+Every PR runs the CI checks (spell check, lint, unit tests). Non-draft PRs additionally run the
+Kubernetes E2E suites (1.32 / 1.37 / upgrade, Kruise integration, tracing, okactl) and the
+[E2B SDK v2.10.0 / e2b v2.51.0](.github/workflows/e2e-e2b-2.51.0.yaml) compatibility suite.
+Documentation-only changes (`docs/**`, `**/*.md`, `examples/**`) skip the E2E workflows, and draft
+PRs skip them until marked ready for review. Pushing a new commit cancels the PR's superseded runs.
+
+The remaining suites are tiered to keep PR feedback fast. To run them on your PR, add the
+**`test/e2e-full`** label:
+
+- [E2B SDK v2.7.0 / e2b v2.24.0](.github/workflows/e2e-e2b-2.24.0.yaml) compatibility suite
+- [E2B SDK with MySQL key storage](.github/workflows/e2e-e2b-mysql-latest.yaml)
+- [sandbox-gateway security](.github/workflows/e2e-sandbox-gateway-security.yaml)
+  (UUID auth, JWT auth with and without UUID baseline, runtime mTLS)
+
+Adding the label triggers these suites immediately, and they keep running on subsequent pushes
+while the label is present. The label is an explicit opt-in, so it also runs on draft PRs.
+Recommended for changes touching the E2B API layer, key storage, quota, or the sandbox gateway.
+
+The three tiered suites also run nightly on master (03:00-04:30 UTC, staggered) and on pushes to
+`release-*` branches. The [E2B-latest suite](.github/workflows/e2e-e2b-latest.yaml) (baseline
+gateway, auth disabled, quota fault profiles, peer mTLS) runs nightly at 02:00 UTC only; to run
+its full matrix against your branch before merging, use **Run workflow** on that workflow's
+Actions page. Any suite can be run on demand from the Actions tab via
+**Run workflow** (`workflow_dispatch`).
 
 ## Proposals
 

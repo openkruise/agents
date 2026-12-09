@@ -54,10 +54,14 @@ func TestSandboxManagerBuilderSystemKubernetesSharesSandboxControllerManager(t *
 	}
 	gv := agentsv1alpha1.GroupVersion
 	agentsVersion := metav1.GroupVersionForDiscovery{GroupVersion: gv.String(), Version: gv.Version}
+	storageVersion := metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}
 	discovery := map[string]any{
 		"/api": &metav1.APIVersions{Versions: []string{"v1"}},
 		"/apis": &metav1.APIGroupList{
-			Groups: []metav1.APIGroup{{Name: gv.Group, Versions: []metav1.GroupVersionForDiscovery{agentsVersion}, PreferredVersion: agentsVersion}},
+			Groups: []metav1.APIGroup{
+				{Name: gv.Group, Versions: []metav1.GroupVersionForDiscovery{agentsVersion}, PreferredVersion: agentsVersion},
+				{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{storageVersion}, PreferredVersion: storageVersion},
+			},
 		},
 		"/api/v1": &metav1.APIResourceList{
 			GroupVersion: "v1",
@@ -76,6 +80,12 @@ func TestSandboxManagerBuilderSystemKubernetesSharesSandboxControllerManager(t *
 				{Name: "sandboxes", Kind: "Sandbox", Namespaced: true},
 				{Name: "sandboxsets", Kind: "SandboxSet", Namespaced: true},
 				{Name: "sandboxtemplates", Kind: "SandboxTemplate", Namespaced: true},
+			},
+		},
+		"/apis/storage.k8s.io/v1": &metav1.APIResourceList{
+			GroupVersion: "storage.k8s.io/v1",
+			APIResources: []metav1.APIResource{
+				{Name: "storageclasses", Kind: "StorageClass"},
 			},
 		},
 	}

@@ -18,11 +18,21 @@ package sandboxtemplate
 
 import api "github.com/openkruise/agents/api/v1alpha1"
 
+// BuildContainerName names the business container that a template Build
+// provisions and captures. The E2B protocol carries no container name, so
+// the manager stamps the generated pod template with this fixed name, and
+// the controller and Checkpoint spec share it as their contract.
+const BuildContainerName = "business"
+
+// ExecutionIdentityAnnotation stores the execution identity of the build
+// worker on the Version, in the E2B key domain.
+const ExecutionIdentityAnnotation = api.E2BPrefix + "template-execution-identity"
+
 func IsBuildVersion(v *api.SandboxTemplate) bool {
 	return v != nil && v.Labels[api.LabelTemplateName] != ""
 }
 
-// IsSubmitted reports whether the business-container image has been set.
+// IsSubmitted reports whether any regular container has an image.
 // Submission writes exactly that image, so it is the marker between a
 // reserved Draft and a submitted definition. Init containers are injected
 // by the runtime and infra layers and may exist on an unsubmitted Draft,

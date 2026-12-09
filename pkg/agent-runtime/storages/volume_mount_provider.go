@@ -56,6 +56,11 @@ func (p *MountProvider) GenerateCSINodePublishVolumeRequest(
 		volumeCapability.AccessMode.Mode = csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY
 	}
 	csiReq := &csi.NodePublishVolumeRequest{
+		// TODO: send Spec.CSI.VolumeHandle (the provisioning ID) instead of this
+		// fabricated ID — lookup-driven drivers such as csi-driver-host-path
+		// resolve volumes by that ID and reject the fabricated one. The unique
+		// suffix keeps retry publishes distinct for drivers without
+		// NodePublishVolume idempotency, so the switch must be per-driver.
 		VolumeId:         fmt.Sprintf("%v-%s", persistentVolumeObj.Name, generateRandomString(6)),
 		TargetPath:       containerMountTarget, // mount target path in container
 		VolumeCapability: volumeCapability,

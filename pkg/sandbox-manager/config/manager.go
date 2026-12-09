@@ -78,6 +78,9 @@ type SandboxManagerOptions struct {
 	// EnableDeprecatedResponseMetrics controls recording and exposure of legacy
 	// claim/pause/resume/delete *_responses aliases; canonical _total counters are unaffected.
 	EnableDeprecatedResponseMetrics bool
+	// EnableVolumeAPI also gates the PV and StorageClass informer prewarm in
+	// the shared cache, not just the E2B volume endpoints.
+	EnableVolumeAPI bool
 }
 
 func InitOptions(opts SandboxManagerOptions) SandboxManagerOptions {

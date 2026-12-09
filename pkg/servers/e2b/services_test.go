@@ -23,6 +23,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -55,7 +56,6 @@ import (
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
-	"github.com/openkruise/agents/pkg/utils/proxyutils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 	testutils "github.com/openkruise/agents/test/utils"
@@ -2704,6 +2704,45 @@ func (t *trackedReadCloser) Close() error {
 	return nil
 }
 
+type browserRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f browserRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+type failingBrowserReader struct{}
+
+func (failingBrowserReader) Read([]byte) (int, error) {
+	return 0, errors.New("browser response read failed")
+}
+
+func TestConnectionAddress(t *testing.T) {
+	for _, tt := range []struct {
+		name, ip string
+		port     int
+		want     string
+	}{
+		{name: "IPv4", ip: "192.0.2.1", port: 9222, want: "http://192.0.2.1:9222"},
+		{name: "IPv6", ip: "2001:db8::1", port: 9333, want: "http://[2001:db8::1]:9333"},
+		{name: "missing IP", port: 9222},
+		{name: "hostname is not IP", ip: "example.com", port: 9222},
+		{name: "URL is not IP", ip: "http://192.0.2.1", port: 9222},
+		{name: "zero port", ip: "192.0.2.1"},
+		{name: "invalid port", ip: "192.0.2.1", port: 65536},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			address, err := connectionAddress(tt.ip, tt.port)
+			if tt.want == "" {
+				require.Error(t, err)
+				assert.Empty(t, address)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, address)
+		})
+	}
+}
+
 func TestBrowserUse(t *testing.T) {
 	controller, _, teardown := Setup(t)
 	defer teardown()
@@ -2727,9 +2766,9 @@ func TestBrowserUse(t *testing.T) {
 	sandboxID := createResp.Body.SandboxID
 	expectedBody := `{"Browser":"Chrome","Protocol-Version":"1.3","User-Agent":"Test","V8-Version":"12.0","WebKit-Version":"537.36","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/abc"}`
 
-	origRequest := proxyutils.DefaultRequestFunc
+	originalTransport := http.DefaultTransport
 	t.Cleanup(func() {
-		proxyutils.DefaultRequestFunc = origRequest
+		http.DefaultTransport = originalTransport
 	})
 
 	t.Run("CDP port", func(t *testing.T) {
@@ -2749,9 +2788,12 @@ func TestBrowserUse(t *testing.T) {
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
 				bodyClosed := false
-				proxyutils.DefaultRequestFunc = func(ctx context.Context, sbx *v1alpha1.Sandbox, method, path string, port int, body io.Reader) (*http.Response, error) {
-					assert.Equal(t, "/json/version", path)
-					assert.Equal(t, tt.expectedPort, port)
+				http.DefaultTransport = browserRoundTripper(func(request *http.Request) (*http.Response, error) {
+					assert.Equal(t, http.MethodGet, request.Method)
+					assert.Nil(t, request.Body)
+					assert.Equal(t, "/json/version", request.URL.Path)
+					assert.Equal(t, fmt.Sprint(tt.expectedPort), request.URL.Port())
+					assert.Equal(t, "1.2.3.4", request.URL.Hostname())
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Body: &trackedReadCloser{
@@ -2759,7 +2801,7 @@ func TestBrowserUse(t *testing.T) {
 							closed: &bodyClosed,
 						},
 					}, nil
-				}
+				})
 
 				req := NewRequest(t, tt.query, nil, map[string]string{"sandboxID": sandboxID}, user)
 				resp, apiErr := controller.BrowserUse(req)
@@ -2775,6 +2817,10 @@ func TestBrowserUse(t *testing.T) {
 				assert.True(t, bodyClosed, "response body should be closed by BrowserUse")
 				assert.Equal(t, http.StatusOK, resp.Code)
 				assert.Equal(t, "Chrome", resp.Body.Browser)
+				assert.Equal(t, "1.3", resp.Body.ProtocolVersion)
+				assert.Equal(t, "Test", resp.Body.UserAgent)
+				assert.Equal(t, "12.0", resp.Body.V8Version)
+				assert.Equal(t, "537.36", resp.Body.WebKitVersion)
 				assert.Contains(t, resp.Body.WebSocketDebuggerURL,
 					fmt.Sprintf("wss://%d-%s.%s", tt.expectedPort, sandboxID, controller.domain))
 			})
@@ -2798,13 +2844,13 @@ func TestBrowserUse(t *testing.T) {
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
 				upstreamCalled := false
-				proxyutils.DefaultRequestFunc = func(ctx context.Context, sbx *v1alpha1.Sandbox, method, path string, port int, body io.Reader) (*http.Response, error) {
+				http.DefaultTransport = browserRoundTripper(func(request *http.Request) (*http.Response, error) {
 					upstreamCalled = true
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Body:       io.NopCloser(strings.NewReader(expectedBody)),
 					}, nil
-				}
+				})
 
 				req := NewRequest(t, nil, nil, map[string]string{"sandboxID": sandboxID}, user)
 				req.Host = tt.host
@@ -2824,6 +2870,199 @@ func TestBrowserUse(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("valid non-success response preserves status", func(t *testing.T) {
+		http.DefaultTransport = browserRoundTripper(func(request *http.Request) (*http.Response, error) {
+			assert.Equal(t, http.MethodGet, request.Method)
+			assert.Nil(t, request.Body)
+			assert.Equal(t, "/json/version", request.URL.Path)
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Body:       io.NopCloser(strings.NewReader(expectedBody)),
+			}, nil
+		})
+		req := NewRequest(t, nil, nil, map[string]string{"sandboxID": sandboxID}, user)
+		resp, apiErr := controller.BrowserUse(req)
+		require.Nil(t, apiErr)
+		require.NotNil(t, resp.Body)
+		assert.Equal(t, http.StatusNotFound, resp.Code)
+	})
+
+	t.Run("response handling", func(t *testing.T) {
+		const invalidBody = "not-json"
+		for _, tt := range []struct {
+			name         string
+			status       int
+			body         io.Reader
+			requestError error
+			wantError    string
+		}{
+			{name: "request failure", requestError: errors.New("runtime unavailable"), wantError: "Failed to proxy request"},
+			{name: "read failure", status: http.StatusOK, body: failingBrowserReader{}, wantError: "Failed to read browser version response"},
+			{name: "invalid JSON", status: http.StatusOK, body: strings.NewReader(invalidBody), wantError: "Failed to decode browser version response (code: 200): invalid character"},
+			{name: "non-success invalid JSON", status: http.StatusNotFound, body: strings.NewReader(invalidBody), wantError: "Failed to decode browser version response (code: 404): invalid character"},
+			{name: "missing fields", status: http.StatusOK, body: strings.NewReader(`{}`)},
+			{name: "body at size limit", status: http.StatusOK, body: strings.NewReader(strings.Repeat(" ", browserVersionBodyLimit-2) + "{}")},
+			{name: "oversized body", status: http.StatusOK, body: strings.NewReader(strings.Repeat(" ", browserVersionBodyLimit) + "{}"), wantError: "Failed to decode browser version response (code: 200)"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				closed := false
+				http.DefaultTransport = browserRoundTripper(func(request *http.Request) (*http.Response, error) {
+					assert.Equal(t, http.MethodGet, request.Method)
+					assert.Nil(t, request.Body)
+					_, hasDeadline := request.Context().Deadline()
+					assert.True(t, hasDeadline, "runtime request must be time-bounded")
+					if tt.requestError != nil {
+						return nil, tt.requestError
+					}
+					return &http.Response{StatusCode: tt.status, Body: &trackedReadCloser{Reader: tt.body, closed: &closed}}, nil
+				})
+				req := NewRequest(t, nil, nil, map[string]string{"sandboxID": sandboxID}, user)
+				req.Body = io.NopCloser(strings.NewReader("inbound body must not reach runtime"))
+				resp, apiErr := controller.BrowserUse(req)
+				assert.Equal(t, tt.requestError == nil, closed)
+				if tt.wantError != "" {
+					require.NotNil(t, apiErr)
+					assert.Contains(t, apiErr.Message, tt.wantError)
+					assert.NotContains(t, apiErr.Message, invalidBody)
+					assert.Contains(t, apiErr.Message, "sandboxResource=")
+					assert.Nil(t, resp.Body)
+					return
+				}
+				require.Nil(t, apiErr)
+				assert.Equal(t, &browserHandShake{}, resp.Body)
+			})
+		}
+	})
+
+	t.Run("authorization rejects before transport", func(t *testing.T) {
+		for _, caller := range []struct {
+			name string
+			user *models.CreatedTeamAPIKey
+		}{
+			{name: "missing caller"},
+			{name: "wrong owner", user: &models.CreatedTeamAPIKey{ID: uuid.New()}},
+			{name: "wrong namespace", user: &models.CreatedTeamAPIKey{ID: user.ID, Team: &models.Team{Name: "other-team"}}},
+		} {
+			t.Run(caller.name, func(t *testing.T) {
+				http.DefaultTransport = browserRoundTripper(func(*http.Request) (*http.Response, error) {
+					t.Fatal("unauthorized lookup must not issue a runtime request")
+					return nil, errors.New("unexpected request")
+				})
+				_, apiErr := controller.BrowserUse(NewRequest(t, nil, nil, map[string]string{"sandboxID": sandboxID}, caller.user))
+				require.NotNil(t, apiErr)
+				assert.NotContains(t, apiErr.Message, "sandboxResource=")
+			})
+		}
+	})
+
+	t.Run("native customized and trailing slash routes", func(t *testing.T) {
+		var called atomic.Bool
+		http.DefaultTransport = browserRoundTripper(func(*http.Request) (*http.Response, error) {
+			called.Store(true)
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(expectedBody))}, nil
+		})
+		server := httptest.NewServer(controller.mux)
+		defer server.Close()
+		client := &http.Client{Transport: originalTransport}
+		for _, prefix := range []string{"", "/kruise/api"} {
+			for _, suffix := range []string{"", "/"} {
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					t.Run(method+prefix+suffix, func(t *testing.T) {
+						called.Store(false)
+						req, err := http.NewRequestWithContext(t.Context(), method, server.URL+prefix+"/browser/"+sandboxID+"/json/version"+suffix, nil)
+						require.NoError(t, err)
+						req.Header.Set(models.HeaderApiKey, InitKey)
+						resp, err := client.Do(req)
+						require.NoError(t, err)
+						defer resp.Body.Close()
+						body, err := io.ReadAll(resp.Body)
+						require.NoError(t, err)
+						if method == http.MethodHead {
+							assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+							assert.Empty(t, body)
+							assert.False(t, called.Load())
+						} else {
+							assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+							assert.Contains(t, string(body), `"Browser":"Chrome"`)
+							assert.True(t, called.Load())
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("HEAD keeps the established error response", func(t *testing.T) {
+		upstreamCalled := false
+		http.DefaultTransport = browserRoundTripper(func(*http.Request) (*http.Response, error) {
+			upstreamCalled = true
+			return nil, errors.New("unexpected upstream call")
+		})
+		req := NewRequest(t, nil, nil, map[string]string{"sandboxID": sandboxID}, user)
+		req.Method = http.MethodHead
+		resp, apiErr := controller.BrowserUse(req)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+		assert.False(t, upstreamCalled)
+		assert.Nil(t, resp.Body)
+	})
+}
+
+func TestBrowserUseConnectionAdmission(t *testing.T) {
+	// Admission looks the sandbox up among running and paused observations and
+	// then admits only running. A sandbox whose pause was already requested
+	// counts as paused, and a claimed one that is not ready yet is provisioning,
+	// so neither is admitted.
+	for _, tt := range []struct {
+		name, ip                      string
+		phase                         v1alpha1.SandboxPhase
+		paused, notReady, wantRequest bool
+	}{
+		{name: "IPv6 runtime", ip: "2001:db8::1", phase: v1alpha1.SandboxRunning, wantRequest: true},
+		{name: "claimed but not ready", ip: "192.0.2.1", phase: v1alpha1.SandboxRunning, notReady: true},
+		{name: "pause requested", ip: "192.0.2.1", phase: v1alpha1.SandboxRunning, paused: true},
+		{name: "paused runtime", ip: "192.0.2.1", phase: v1alpha1.SandboxPaused, paused: true},
+		{name: "resuming runtime", ip: "192.0.2.1", phase: v1alpha1.SandboxResuming},
+		{name: "missing IP", phase: v1alpha1.SandboxRunning},
+		{name: "invalid IP", ip: "example.com", phase: v1alpha1.SandboxRunning},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, fc, teardown := Setup(t)
+			defer teardown()
+			user := &models.CreatedTeamAPIKey{ID: keys.AdminKeyID}
+			obj := CreateClaimedSandboxCR(t, controller, "default", "connection-admission", "template", user.ID.String(), nil)
+			obj.Spec.Paused = tt.paused
+			require.NoError(t, fc.Update(t.Context(), obj))
+			obj.Status.Phase = tt.phase
+			obj.Status.PodInfo.PodIP = tt.ip
+			if tt.notReady {
+				obj.Status.Conditions = []metav1.Condition{{
+					Type:               string(v1alpha1.SandboxConditionReady),
+					Status:             metav1.ConditionFalse,
+					Reason:             "NotReady",
+					LastTransitionTime: metav1.Now(),
+				}}
+			}
+			require.NoError(t, fc.Status().Update(t.Context(), obj))
+			originalTransport := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = originalTransport })
+			called := false
+			http.DefaultTransport = browserRoundTripper(func(request *http.Request) (*http.Response, error) {
+				called = true
+				assert.Equal(t, tt.ip, request.URL.Hostname())
+				assert.Equal(t, "9222", request.URL.Port())
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			})
+			_, apiErr := controller.BrowserUse(NewRequest(t, nil, nil, map[string]string{"sandboxID": "default--connection-admission"}, user))
+			assert.Equal(t, tt.wantRequest, called)
+			if tt.wantRequest {
+				require.Nil(t, apiErr)
+			} else {
+				require.NotNil(t, apiErr)
+			}
+		})
+	}
 }
 
 func TestCreateSandbox_EmptyHostDoesNotClaim(t *testing.T) {

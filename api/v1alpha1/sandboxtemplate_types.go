@@ -60,6 +60,16 @@ type SandboxTemplateSpec struct {
 	// +listType=atomic
 	PersistentContents []string `json:"persistentContents,omitempty"`
 
+	// Checkpoint captures the completed build as a restorable artifact.
+	// +optional
+	Checkpoint *CheckpointStrategy `json:"checkpoint,omitempty"`
+
+	// ArtifactsAcceleration requests best-effort pre-warming of the build
+	// artifacts: a captured template restores without an image pull, so the
+	// accelerated payload is the artifact, not an image.
+	// +optional
+	ArtifactsAcceleration *ArtifactsAccelerationStrategy `json:"artifactsAcceleration,omitempty"`
+
 	// Runtimes - Runtime configuration for sandbox object
 	// +optional
 	// +listType=atomic
@@ -110,10 +120,6 @@ type SandboxTemplateSpec struct {
 // SandboxTemplateBuildOptions is the immutable declarative input of one
 // Template Build.
 type SandboxTemplateBuildOptions struct {
-	// FromTemplate names an existing logical Template used as the build base.
-	// +optional
-	FromTemplate string `json:"fromTemplate,omitempty"`
-
 	// Steps is the ordered provisioning sequence.
 	// +listType=atomic
 	// +optional
@@ -126,14 +132,6 @@ type SandboxTemplateBuildOptions struct {
 	// ReadyCommand checks business process readiness before capture.
 	// +optional
 	ReadyCommand *TemplateBuildCommand `json:"readyCommand,omitempty"`
-
-	// Checkpoint captures the completed build as a restorable artifact.
-	// +optional
-	Checkpoint *CheckpointStrategy `json:"checkpoint,omitempty"`
-
-	// ImageAcceleration requests best-effort image pre-warming.
-	// +optional
-	ImageAcceleration *ImageAccelerationStrategy `json:"imageAcceleration,omitempty"`
 }
 
 // CheckpointStrategy configures artifact capture. Future options such as
@@ -144,11 +142,11 @@ type CheckpointStrategy struct {
 	Enable bool `json:"enable,omitempty"`
 }
 
-// ImageAccelerationStrategy configures best-effort image acceleration.
-// Future options such as provider hints extend it without another type
-// change.
-type ImageAccelerationStrategy struct {
-	// Enable turns best-effort image acceleration on for the Build.
+// ArtifactsAccelerationStrategy configures best-effort acceleration of the
+// build artifacts. Future options such as provider hints extend it without
+// another type change.
+type ArtifactsAccelerationStrategy struct {
+	// Enable turns best-effort artifacts acceleration on for the Build.
 	// +optional
 	Enable bool `json:"enable,omitempty"`
 }
@@ -209,9 +207,14 @@ type TemplateBuildCommand struct {
 type SandboxTemplateBuildPhase string
 
 const (
-	// SandboxTemplatePhasePending means the build input is accepted and build
-	// execution has not started.
+	// SandboxTemplatePhasePending means the build input is accepted, the
+	// Build Sandbox is not materialized yet, and build execution has not
+	// started.
 	SandboxTemplatePhasePending SandboxTemplateBuildPhase = "Pending"
+	// SandboxTemplatePhaseInitializing means the Build Sandbox is
+	// materialized; the build is waiting for upload and submission or for
+	// the submitted image to converge.
+	SandboxTemplatePhaseInitializing SandboxTemplateBuildPhase = "Initializing"
 	// SandboxTemplatePhaseBuilding means build execution is in progress.
 	SandboxTemplatePhaseBuilding SandboxTemplateBuildPhase = "Building"
 	// SandboxTemplatePhaseReady means all declared work is complete and the
@@ -248,7 +251,7 @@ type SandboxTemplateStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
 	// Phase is the overall Template Build lifecycle phase.
-	// +kubebuilder:validation:Enum=Pending;Building;Ready;Failed
+	// +kubebuilder:validation:Enum=Pending;Initializing;Building;Ready;Failed
 	// +optional
 	Phase SandboxTemplateBuildPhase `json:"phase,omitempty"`
 
@@ -264,6 +267,12 @@ type SandboxTemplateStatus struct {
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
+
+// SandboxTemplateConditionBuildReady reports Build execution and capture progress.
+const SandboxTemplateConditionBuildReady = "BuildReady"
+
+// SandboxTemplateArtifactCheckpoint references a Checkpoint whose status checkpoint ID restores the artifact.
+const SandboxTemplateArtifactCheckpoint = "checkpoint"
 
 // +genclient
 // +kubebuilder:object:root=true

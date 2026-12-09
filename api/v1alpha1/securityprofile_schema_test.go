@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 
 	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
@@ -33,7 +34,13 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-func TestSecurityProfileProxySchema(t *testing.T) {
+// proxySchemaCase is shared by local schema evaluation and real admission.
+type proxySchemaCase struct {
+	name, actions, match string
+	wantError            bool
+}
+
+func securityProfileProxyCases() []proxySchemaCase {
 	tests := []struct {
 		name, actions string
 		wantError     bool
@@ -41,12 +48,14 @@ func TestSecurityProfileProxySchema(t *testing.T) {
 		{"omitted", `{}`, false},
 		{"http", `{"proxy":{"url":"http://proxy.example:80"}}`, false},
 		{"https root", `{"proxy":{"url":"https://proxy.example:443/"}}`, false},
-		{"socks IPv4", `{"proxy":{"url":"socks5://127.0.0.1:1080"}}`, false},
+		{"socks IPv4 rejected", `{"proxy":{"url":"socks5://127.0.0.1:1080"}}`, true},
+		{"socks domain rejected", `{"proxy":{"url":"SoCkS5://proxy.example:1080"}}`, true},
 		{"IPv6", `{"proxy":{"url":"http://[2001:db8::1]:65535"}}`, false},
 		{"bypass false", `{"proxy":{"url":"http://proxy:80"},"bypass":false}`, false},
 		{"header", `{"proxy":{"url":"http://proxy:80"},"headerManipulation":{"set":[{"name":"x-test","value":"yes"}]}}`, false},
 		{"uppercase and trailing dot", `{"proxy":{"url":"HTTPS://Proxy.Example.:443"}}`, false},
-		{"mapped IPv6", `{"proxy":{"url":"socks5://[::ffff:192.0.2.1]:1080"}}`, false},
+		{"mapped IPv6", `{"proxy":{"url":"http://[::ffff:192.0.2.1]:1080"}}`, false},
+		{"socks mapped IPv6 rejected", `{"proxy":{"url":"socks5://[::ffff:192.0.2.1]:1080"}}`, true},
 		{"leading zero port", `{"proxy":{"url":"http://proxy:00080"}}`, false},
 		{"IPv6 loopback", `{"proxy":{"url":"http://[::1]:80"}}`, false},
 		{"IPv6 unspecified", `{"proxy":{"url":"http://[::]:80"}}`, false},
@@ -80,10 +89,68 @@ func TestSecurityProfileProxySchema(t *testing.T) {
 		{"space", `{"proxy":{"url":"http://proxy name:80"}}`, true},
 		{"block", `{"proxy":{"url":"http://proxy:80"},"block":{}}`, true},
 		{"bypass", `{"proxy":{"url":"http://proxy:80"},"bypass":true}`, true},
-		{"tls", `{"proxy":{"url":"http://proxy:80"},"tls":{"action":"Passthrough"}}`, true},
+		{"tls", `{"proxy":{"url":"http://proxy:80"},"tls":{"action":"Passthrough"}}`, false},
 		{"existing block", `{"block":{}}`, false},
 		{"existing tls", `{"tls":{"action":"Deny"}}`, false},
 	}
+	var cases []proxySchemaCase
+	for _, tt := range tests {
+		cases = append(cases, proxySchemaCase{tt.name, tt.actions, `[{"domains":["example.com"]}]`, tt.wantError})
+	}
+	add := func(name, actions, match string, wantError bool) {
+		cases = append(cases, proxySchemaCase{name, actions, match, wantError})
+	}
+	for _, proxy := range []string{"", `,"proxy":{"url":"http://proxy:443"}`, `,"proxy":{"url":"HTTPS://[::1]:80/"}`} {
+		for _, action := range []string{"Passthrough", "Deny"} {
+			base := `{"tls":{"action":"` + action + `"}` + proxy
+			name := action + proxy
+			add(name, base+`}`, `[{"domains":["*.example.com","*"],"ports":[1,443,65535]}]`, false)
+			add(name+" empty audit and bypass false", base+`,"bypass":false,"audit":[]}`, `[{"domains":["*"]},{"domains":["a"],"ports":[]}]`, false)
+			for _, extra := range []string{
+				`"bypass":true`, `"block":{}`, `"headerManipulation":{}`,
+				`"mcpToolPolicy":{"defaultAction":"deny","rules":[{"method":"tools/call","action":"allow"}]}`,
+				`"httpCallout":{"provider":{"name":"scanner"},"request":{}}`,
+				`"tokenTransformation":{"credentialRef":{"secret":{"name":"token"}},"apiKey":{}}`,
+				`"audit":[{"name":"log","webhook":{"url":"https://audit.example"}}]`,
+			} {
+				// TLS action conflicts remain consumer validation. Only the
+				// existing Proxy conflicts with Block and enabled Bypass apply.
+				wantError := proxy != "" && (extra == `"bypass":true` || extra == `"block":{}`)
+				add(name+extra, base+`,`+extra+`}`, `[{"domains":["a"]}]`, wantError)
+				if proxy == "" && action == "Passthrough" {
+					// Each HTTP action is independently valid.
+					add("HTTP "+extra, `{`+extra+`}`, `[{"domains":["a"]}]`, false)
+				}
+			}
+			for _, matchField := range []string{
+				`"paths":[{"type":"Prefix","value":"/"}]`, `"methods":["GET"]`,
+				`"schemes":["https"]`, `"headers":[{"name":"x-test","value":"yes"}]`,
+				`"queryParams":[{"name":"q","value":"yes"}]`,
+			} {
+				for _, empty := range []bool{false, true} {
+					field := matchField
+					if empty {
+						field = strings.SplitN(field, ":", 2)[0] + ":[]"
+					}
+					// Cross-match TLS restrictions remain consumer validation;
+					// pin that admission boundary without adding list limits.
+					add(name+" deferred match check "+field, base+`}`, `[{"domains":["a"]},{"domains":["b"],`+field+`}]`, false)
+				}
+			}
+			for _, match := range []string{`[]`, `[{}]`, `[{"domains":[]}]`, `[{"domains":["a"],"ports":[0]}]`, `[{"domains":["a"],"ports":[65536]}]`} {
+				add(name+match, base+`}`, match, true)
+			}
+		}
+	}
+	add("tls SOCKS5 rejected", `{"tls":{"action":"Passthrough"},"proxy":{"url":"SoCkS5://proxy:1080"}}`, `[{"domains":["a"]}]`, true)
+	for _, url := range []string{"http://proxy:0", "https://proxy:65536", "https://proxy", "https://user:pass@proxy:443", "https://proxy:443/path", "http://proxy:80?query", "http://proxy:80#fragment", "http://[:::1]:80"} {
+		add("tls invalid URL "+url, `{"tls":{"action":"Passthrough"},"proxy":{"url":"`+url+`"}}`, `[{"domains":["a"]}]`, true)
+	}
+	add("HTTP proxy with HTTP matches", `{"proxy":{"url":"http://proxy:80"}}`, `[{"domains":["a"],"paths":[{"type":"Prefix","value":"/"}],"methods":["GET"],"schemes":["https"],"headers":[{"name":"x-test","value":"yes"}],"queryParams":[{"name":"q","value":"yes"}]}]`, false)
+	return cases
+}
+
+func TestSecurityProfileProxySchema(t *testing.T) {
 	for _, kind := range []string{"securityprofiles", "globalsecurityprofiles"} {
 		t.Run(kind, func(t *testing.T) {
 			data, err := os.ReadFile("../../config/crd/bases/agents.kruise.io_" + kind + ".yaml")
@@ -115,13 +182,22 @@ func TestSecurityProfileProxySchema(t *testing.T) {
 			if celValidator == nil {
 				t.Fatal("missing CEL validator")
 			}
-			for _, tt := range tests {
+			for _, tt := range securityProfileProxyCases() {
 				t.Run(tt.name, func(t *testing.T) {
 					var actions interface{}
 					if err := json.Unmarshal([]byte(tt.actions), &actions); err != nil {
 						t.Fatal(err)
 					}
-					obj := map[string]interface{}{"spec": map[string]interface{}{"selector": map[string]interface{}{}, "rules": []interface{}{map[string]interface{}{"name": "test", "match": []interface{}{map[string]interface{}{"domains": []interface{}{"example.com"}}}, "actions": actions}}}}
+					var match interface{}
+					if err := json.Unmarshal([]byte(tt.match), &match); err != nil {
+						t.Fatal(err)
+					}
+					obj := map[string]interface{}{"spec": map[string]interface{}{
+						"selector": map[string]interface{}{},
+						"rules":    []interface{}{map[string]interface{}{"name": "test", "match": match, "actions": actions}},
+						// Profile-level HTTP audit must not invalidate TLS rules.
+						"audit": []interface{}{map[string]interface{}{"name": "log", "webhook": map[string]interface{}{"url": "https://audit.example"}}},
+					}}
 					errs := validation.ValidateCustomResource(field.NewPath(""), obj, validator)
 					celErrs, _ := celValidator.Validate(context.Background(), field.NewPath(""), structural, obj, nil, celconfig.RuntimeCELCostBudget)
 					errs = append(errs, celErrs...)

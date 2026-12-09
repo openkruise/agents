@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"golang.org/x/time/rate"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
@@ -240,6 +241,13 @@ func (c *commonControl) EnsureClaimCompleted(ctx context.Context, args ClaimArgs
 			log.Info("TTL expired, deleting SandboxClaim", "ttl", ttl, "elapsed", elapsed)
 			c.recorder.Event(claim, "Normal", "SandboxClaimTTLDelete", fmt.Sprintf("Deleting SandboxClaim after TTL of %v", ttl))
 			if err := c.Delete(ctx, claim); err != nil {
+				// The informer cache can lag behind a deletion by the user or another
+				// actor. The claim is already gone, so TTL cleanup has nothing left to
+				// do and must not count the deletion as a TTL expiration.
+				if apierrors.IsNotFound(err) {
+					log.Info("SandboxClaim already deleted, skipping TTL deletion")
+					return NoRequeue(), nil
+				}
 				log.Error(err, "failed to delete SandboxClaim")
 				// Return error to trigger exponential backoff retry
 				return NoRequeue(), err

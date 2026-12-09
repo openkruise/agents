@@ -19,8 +19,6 @@ package sandboxcr
 import (
 	"context"
 	"errors"
-	"io"
-	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,7 +49,6 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/utils"
-	"github.com/openkruise/agents/pkg/utils/proxyutils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 	testutils "github.com/openkruise/agents/test/utils"
@@ -1188,35 +1185,6 @@ func TestSandbox_SetImageAndGetImage(t *testing.T) {
 		})
 		assert.Equal(t, "", s.GetImage())
 	})
-}
-
-func TestSandbox_Request(t *testing.T) {
-	orig := proxyutils.DefaultRequestFunc
-	t.Cleanup(func() {
-		proxyutils.DefaultRequestFunc = orig
-	})
-
-	proxyutils.DefaultRequestFunc = func(ctx context.Context, sbx *v1alpha1.Sandbox, method, path string, port int, body io.Reader) (*http.Response, error) {
-		assert.Equal(t, "GET", method)
-		assert.Equal(t, "/healthz", path)
-		assert.Equal(t, 8080, port)
-		assert.Equal(t, "default", sbx.Namespace)
-		assert.Equal(t, "test-sandbox", sbx.Name)
-		return &http.Response{StatusCode: http.StatusOK}, nil
-	}
-
-	s := &Sandbox{
-		Sandbox: &v1alpha1.Sandbox{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: "default",
-				Name:      "test-sandbox",
-			},
-		},
-	}
-	resp, err := s.Request(context.Background(), "GET", "/healthz", 8080, nil)
-	assert.NoError(t, err)
-	assert.NotNil(t, resp)
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
 func TestSandbox_SetTimeout(t *testing.T) {

@@ -1,0 +1,118 @@
+# Audit one sandbox per guest kernel. Replace the invalid RuntimeClass placeholder
+# with the name of a verified VM-backed class before applying. Do not remove it
+# on a shared-kernel cluster: the privileged sensor attaches to the whole kernel.
+apiVersion: agents.kruise.io/v1alpha1
+kind: SandboxSet
+metadata:
+  name: oka-tetragon-audit
+spec:
+  replicas: 1
+  runtimes:
+    - name: agent-runtime
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tetragon
+    spec:
+      runtimeClassName: REPLACE_WITH_GUEST_RUNTIME
+      automountServiceAccountToken: false
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 1
+      initContainers:
+        # Native sidecar (Kubernetes 1.29+): the workload containers start only
+        # after the startup probe reports every mounted policy as enabled, so the
+        # sensor observes the exec of each workload process. Tetragon seeds the
+        # rest of its process cache from /proc, which in this container's PID
+        # namespace does not show processes started before it.
+        - name: tetragon
+          image: quay.io/cilium/tetragon:v1.7.0
+          restartPolicy: Always
+          command: ["/usr/bin/tetragon"]
+          args:
+            - --enable-k8s-api=false
+            - --bpf-lib=/var/lib/tetragon
+            - --tracing-policy-dir=/etc/tetragon/tetragon.tp.d
+            - --export-filename=/var/log/tetragon/tetragon.log
+            - --export-file-max-size-mb=50
+            - --export-file-max-backups=3
+            - --export-file-perm=644
+            # No management listener on the network shared with the workload.
+            - --server-address=
+            - --health-server-address=
+            - --metrics-server=127.0.0.1:2112
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - >-
+                  n=$(ls /etc/tetragon/tetragon.tp.d/*.yaml | wc -l | tr -d ' ');
+                  wget -qO- http://127.0.0.1:2112/metrics |
+                  grep -qx "tetragon_tracingpolicy_loaded{state=\"enabled\"} $n"
+            periodSeconds: 2
+            failureThreshold: 90
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: tetragon-export
+              mountPath: /var/log/tetragon
+            - name: tetragon-policies
+              mountPath: /etc/tetragon/tetragon.tp.d/10-network-audit.yaml
+              subPath: 10-network-audit.yaml
+              readOnly: true
+            - name: tetragon-policies
+              mountPath: /etc/tetragon/tetragon.tp.d/20-file-audit.yaml
+              subPath: 20-file-audit.yaml
+              readOnly: true
+            - name: tetragon-policies
+              mountPath: /etc/tetragon/tetragon.tp.d/30-syscall-audit.yaml
+              subPath: 30-syscall-audit.yaml
+              readOnly: true
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+      containers:
+        - name: agent
+          # Must ship bash: the OKA agent-runtime injects a postStart hook
+          # "bash /mnt/envd/envd-run.sh" into this container. Alpine-only images fail it.
+          image: ubuntu:22.04
+          command: ["/bin/bash", "-c"]
+          args:
+            - mkdir -p /var/opt/oka-test /var/opt/oka-protected && exec sleep infinity
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+        - name: export-stdout
+          image: busybox:1.36
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              F=/var/log/tetragon/tetragon.log
+              while [ ! -f "$F" ]; do sleep 3; done
+              exec tail -n +1 -F "$F"
+          volumeMounts:
+            - name: tetragon-export
+              mountPath: /var/log/tetragon
+              readOnly: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      volumes:
+        - name: tetragon-policies
+          configMap:
+            name: tetragon-policies
+        - name: tetragon-export
+          emptyDir: {}

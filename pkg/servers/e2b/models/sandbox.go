@@ -54,6 +54,9 @@ type Sandbox struct {
 	Metadata                     map[string]string     `json:"metadata"`
 	State                        string                `json:"state"`
 	Network                      *SandboxNetworkConfig `json:"network,omitempty"`
+	// E2B SDKs require both keys even when retention is not reported yet.
+	PausedRetentionSeconds *int64     `json:"pausedRetentionSeconds"`
+	ExpiresAt              *time.Time `json:"expiresAt"`
 }
 
 // TrafficAccessToken is returned by the Kruise traffic-token refresh endpoint.
