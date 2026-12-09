@@ -47,7 +47,6 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
-	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
@@ -537,61 +536,62 @@ func stripPodIdentityLabels(tmpl *corev1.PodTemplateSpec) {
 	}
 }
 
-// cloneTemplateMetadata derives the initial metadata and the logical template
-// name. The annotation keeps the concrete Version name for Build deliveries.
-func cloneTemplateMetadata(opts infra.CloneSandboxOptions, tmpl *v1alpha1.SandboxTemplate) (metav1.ObjectMeta, string) {
-	meta := metav1.ObjectMeta{
-		Namespace:   tmpl.Namespace,
-		Labels:      map[string]string{},
-		Annotations: map[string]string{},
-	}
-	templateName, prefix := tmpl.Name, opts.CheckPointID
-	if build := opts.TemplateBuild; build != nil {
-		templateName = build.Name
-		prefix = "sbx-" + strings.TrimPrefix(build.BuildID, templatebuild.IDPrefix)
-		maps.Copy(meta.Labels, tmpl.Labels)
-		delete(meta.Labels, v1alpha1.LabelTemplateName)
-		delete(meta.Labels, sandboxid.LabelKey)
-	}
-	switch {
-	case opts.OpenKruise.Name != "":
-		meta.Name = opts.OpenKruise.Name
-	case opts.OpenKruise.GenerateName != "":
-		meta.GenerateName = opts.OpenKruise.GenerateName
-	default:
-		// Derive the prefix from the source ID to bound repeated clone names.
-		meta.GenerateName = prefix + "-"
-	}
-	return meta, templateName
+// Keep the Build's scope labels without inheriting its group label or worker ID.
+func buildDeliveryLabels(version *v1alpha1.SandboxTemplate) map[string]string {
+	labels := maps.Clone(version.Labels)
+	labels[v1alpha1.LabelSandboxTemplate] = labels[v1alpha1.LabelTemplateName]
+	delete(labels, v1alpha1.LabelTemplateName)
+	delete(labels, sandboxid.LabelKey)
+	return labels
 }
 
-// newSandboxFromTemplate returns a Sandbox object whose annotations and labels are not nil.
-func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.SandboxTemplate, cache infracache.Provider) (*Sandbox, error) {
-	tmplCopy := tmpl.DeepCopy()
-	// Drop controller-owned pod identity labels inherited from the checkpointed
-	// template: they describe the source sandbox, not this clone, and an older
-	// server could persist an unresolved (empty) sandbox name there. The
-	// sandbox controller stamps the clone's own identity when creating the Pod.
-	stripPodIdentityLabels(tmplCopy.Spec.Template)
-	meta, templateName := cloneTemplateMetadata(opts, tmplCopy)
-	sbx := AsSandbox(&v1alpha1.Sandbox{
+// materializeTemplate copies only the source workload and identity. Claim and
+// Clone each apply their own request inputs before persisting the Sandbox.
+func materializeTemplate(tmpl *v1alpha1.SandboxTemplate, build *infra.TemplateBuild) *v1alpha1.Sandbox {
+	meta := metav1.ObjectMeta{
+		Namespace:   tmpl.Namespace,
+		Annotations: map[string]string{v1alpha1.AnnotationSandboxTemplate: tmpl.Name},
+	}
+	if build != nil {
+		meta.Labels = buildDeliveryLabels(tmpl)
+		// Leave room for the namespace and port in native Sandbox hostnames.
+		meta.GenerateName = fmt.Sprintf("sbx-%.20s-", strings.ReplaceAll(build.BuildID, "-", ""))
+	} else {
+		meta.Labels = map[string]string{v1alpha1.LabelSandboxTemplate: tmpl.Name}
+	}
+	spec := tmpl.Spec.DeepCopy()
+	// The Sandbox controller stamps the new Pod's identity at creation.
+	stripPodIdentityLabels(spec.Template)
+	return &v1alpha1.Sandbox{
 		ObjectMeta: meta,
 		Spec: v1alpha1.SandboxSpec{
-			PersistentContents: tmplCopy.Spec.PersistentContents,
-			Runtimes:           tmplCopy.Spec.Runtimes,
+			PersistentContents: spec.PersistentContents,
+			Runtimes:           spec.Runtimes,
 			// Pause behavior travels with the template. A clone that dropped these
 			// would keep running forever while its source sandbox auto-pauses, so
 			// every field the template carries about pausing is copied here.
-			PauseStrategy:   tmplCopy.Spec.PauseStrategy,
-			Probes:          tmplCopy.Spec.Probes,
-			AutoPausePolicy: tmplCopy.Spec.AutoPausePolicy,
-			Lifecycle:       tmplCopy.Spec.Lifecycle,
+			PauseStrategy:   spec.PauseStrategy,
+			Probes:          spec.Probes,
+			AutoPausePolicy: spec.AutoPausePolicy,
+			Lifecycle:       spec.Lifecycle,
 			EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-				Template:             tmplCopy.Spec.Template,
-				VolumeClaimTemplates: tmplCopy.Spec.VolumeClaimTemplates,
+				Template:             spec.Template,
+				VolumeClaimTemplates: spec.VolumeClaimTemplates,
 			},
 		},
-	}, cache)
+	}
+}
+
+func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.SandboxTemplate, cache infracache.Provider) (*Sandbox, error) {
+	sbx := AsSandbox(materializeTemplate(tmpl, opts.TemplateBuild), cache)
+	switch {
+	case opts.OpenKruise.Name != "":
+		sbx.Name, sbx.GenerateName = opts.OpenKruise.Name, ""
+	case opts.OpenKruise.GenerateName != "":
+		sbx.GenerateName = opts.OpenKruise.GenerateName
+	case opts.TemplateBuild == nil:
+		sbx.GenerateName = opts.CheckPointID + "-"
+	}
 	inputs := createInputs{
 		metadata:        opts.Metadata,
 		labels:          opts.OpenKruise.Labels,
@@ -603,23 +603,15 @@ func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandb
 		return nil, claim.TerminalMutationError{Stage: "assign clone identity", Err: err}
 	}
 	setMemoryPersistence(sbx, opts.MemoryPersistence)
-	labels := sbx.GetLabels()
-	delete(labels, v1alpha1.LabelSandboxClaimMethod)
-	labels[v1alpha1.LabelSandboxTemplate] = templateName
-	labels[v1alpha1.LabelSandboxIsClaimed] = v1alpha1.True
+	delete(sbx.Labels, v1alpha1.LabelSandboxClaimMethod)
+	sbx.Labels[v1alpha1.LabelSandboxIsClaimed] = v1alpha1.True
 	// A clone is delivered straight to its caller, so the cloning control plane owns
 	// the new instance and exposes its operation metrics.
-	labels[v1alpha1.LabelSandboxSource] = ControlPlaneSourceOrDefault(opts.ControlPlaneSource)
-	sbx.SetLabels(labels)
+	sbx.Labels[v1alpha1.LabelSandboxSource] = ControlPlaneSourceOrDefault(opts.ControlPlaneSource)
 
-	annotations := sbx.GetAnnotations()
-	annotations[v1alpha1.AnnotationOwner] = opts.User
-	annotations[v1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
-	annotations[v1alpha1.AnnotationSandboxTemplate] = tmplCopy.Name
-	if opts.CheckPointID != "" {
-		annotations[v1alpha1.AnnotationRestoreFrom] = opts.CheckPointID
-	}
-	sbx.SetAnnotations(annotations)
+	sbx.Annotations[v1alpha1.AnnotationOwner] = opts.User
+	sbx.Annotations[v1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
+	sbx.Annotations[v1alpha1.AnnotationRestoreFrom] = opts.CheckPointID
 
 	return sbx, nil
 }

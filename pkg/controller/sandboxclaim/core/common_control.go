@@ -390,8 +390,10 @@ func validateClaimReservedKeys(claim *agentsv1alpha1.SandboxClaim) error {
 	if _, exists := claim.Spec.Labels[agentsv1alpha1.LabelSandboxID]; exists {
 		return fmt.Errorf("%w: label %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.LabelSandboxID)
 	}
-	if _, exists := claim.Spec.Annotations[agentsv1alpha1.AnnotationSandboxID]; exists {
-		return fmt.Errorf("%w: annotation %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.AnnotationSandboxID)
+	for _, key := range []string{agentsv1alpha1.AnnotationSandboxID, agentsv1alpha1.AnnotationTemplateName} {
+		if _, exists := claim.Spec.Annotations[key]; exists {
+			return fmt.Errorf("%w: annotation %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, key)
+		}
 	}
 	// A claim may arm the gate by setting the external webhook trigger to
 	// "true", but any other value (including false) is rejected so a claim

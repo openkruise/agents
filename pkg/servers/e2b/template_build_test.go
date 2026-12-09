@@ -45,6 +45,7 @@ import (
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/cache/controllers"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
@@ -88,10 +89,11 @@ func TestTemplateBuildValidation(t *testing.T) {
 			{name: "empty"},
 			{name: "ordinary ignored", headers: http.Header{"Content-Type": {"application/json"}}},
 			{name: "runtime", headers: http.Header{"X-E2b-Kruise-Runtime": {"custom.example"}}, runtimes: []string{"custom.example"}},
-			{name: "acceleration true", headers: http.Header{"X-E2b-Kruise-Image-Acceleration": {"true"}}, acceleration: true},
-			{name: "acceleration false", headers: http.Header{"X-E2b-Kruise-Image-Acceleration": {"false"}}},
+			{name: "acceleration true", headers: http.Header{"X-E2b-Kruise-Artifacts-Acceleration": {"true"}}, acceleration: true},
+			{name: "acceleration false", headers: http.Header{"X-E2b-Kruise-Artifacts-Acceleration": {"false"}}},
+			{name: "duplicate acceleration", headers: http.Header{"X-E2b-Kruise-Artifacts-Acceleration": {"true", "false"}}, invalid: true},
 			{name: "runtime invalid", headers: http.Header{"X-E2b-Kruise-Runtime": {"INVALID"}}, invalid: true},
-			{name: "boolean invalid", headers: http.Header{"X-E2b-Kruise-Image-Acceleration": {"1"}}, invalid: true},
+			{name: "boolean invalid", headers: http.Header{"X-E2b-Kruise-Artifacts-Acceleration": {"1"}}, invalid: true},
 			{name: "unsupported", headers: http.Header{"X-E2b-Kruise-Unknown": {"1"}}, invalid: true},
 			{name: "duplicate", headers: http.Header{"X-E2b-Kruise-Runtime": {"custom", "custom"}}, invalid: true},
 		}
@@ -111,9 +113,17 @@ func TestTemplateBuildValidation(t *testing.T) {
 		}
 	})
 	t.Run("names", func(t *testing.T) {
-		for _, tt := range []struct{ value, want string }{{"app", "app"}, {"app:default", "app"}, {"tags", ""}, {"aliases", ""}, {"INVALID", ""}, {"app:latest", ""}, {"app:", ""}, {"", ""}, {strings.Repeat("a", 64), ""}} {
+		longest := strings.Repeat("a", 61) + "_b"
+		for _, tt := range []struct{ value, want string }{
+			{"app", "app"}, {"app:default", "app"}, {"app:latest", "app"},
+			{" My-App ", "my-app"}, {" MY-APP :Release", "my-app"},
+			{" My_App :Release", "my_app"}, {"a__b", "a__b"}, {longest, longest},
+			{"tags", ""}, {"aliases", ""}, {" Tags ", ""}, {"ALIASES", ""},
+			{"_app", ""}, {"app_", ""}, {"a.b", ""}, {"a b", ""}, {"   ", ""},
+			{"app:", ""}, {"", ""}, {longest + "x", ""},
+		} {
 			t.Run(tt.value, func(t *testing.T) {
-				got, err := templateName(tt.value)
+				got, _, err := templateRef(tt.value)
 				if tt.want == "" {
 					assertTemplateError(t, err, 400)
 				} else {
@@ -177,7 +187,7 @@ func TestTemplateBuildHandlerRejections(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		body map[string]any
-	}{{"alias", map[string]any{"name": "app", "alias": "alias"}}, {"teamID", map[string]any{"name": "app", "teamID": "team"}}, {"disk", map[string]any{"name": "app", "minFreeDiskMb": 1}}, {"tag", map[string]any{"name": "app", "tags": []string{"latest"}}}, {"tags", map[string]any{"name": "app", "tags": []string{"default", "default"}}}, {"zero cpu", map[string]any{"name": "app", "cpuCount": 0}}, {"negative memory", map[string]any{"name": "app", "memoryMB": -1}}, {"memory overflow", map[string]any{"name": "app", "memoryMB": int64(1 << 43)}}, {"invalid name", map[string]any{"name": "tags"}}, {"reserved aliases name", map[string]any{"name": "aliases"}}, {"unknown", map[string]any{"name": "app", "unknown": true}}} {
+	}{{"alias", map[string]any{"name": "app", "alias": "alias"}}, {"teamID", map[string]any{"name": "app", "teamID": "team"}}, {"disk", map[string]any{"name": "app", "minFreeDiskMb": 1}}, {"empty name tag", map[string]any{"name": "app:"}}, {"empty tag", map[string]any{"name": "app", "tags": []string{"latest", ""}}}, {"zero cpu", map[string]any{"name": "app", "cpuCount": 0}}, {"below minimum", map[string]any{"name": "app", "memoryMB": 127}}, {"negative memory", map[string]any{"name": "app", "memoryMB": -1}}, {"memory overflow", map[string]any{"name": "app", "memoryMB": int64(1 << 43)}}, {"invalid name", map[string]any{"name": "tags"}}, {"reserved aliases name", map[string]any{"name": "aliases"}}, {"unknown", map[string]any{"name": "app", "unknown": true}}} {
 		t.Run("reserve "+tt.name, func(t *testing.T) {
 			_, e := sc.ReserveTemplate(NewRequest(t, nil, tt.body, nil, adminTestUser()))
 			assertTemplateError(t, e, 400)
@@ -212,43 +222,48 @@ func TestTemplateBuildRoutesAndLifecycle(t *testing.T) {
 			invoke := func(method, path, body string) *httptest.ResponseRecorder {
 				return serveTemplateRequest(sc.mux, method, prefix+path, body)
 			}
-			w := invoke(http.MethodPost, "/v3/templates", `{"name":"app:default","tags":["default"]}`)
+			w := invoke(http.MethodPost, "/v3/templates", `{"name":" My_App :default","tags":["default"]}`)
 			require.Equal(t, 202, w.Code, w.Body.String())
 			var reservation models.TemplateRequestResponseV3
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reservation))
-			assert.Equal(t, "app", reservation.TemplateID)
+			assert.Equal(t, "my_app", reservation.TemplateID)
 			assert.NotEqual(t, reservation.TemplateID, reservation.BuildID)
 			assert.False(t, reservation.Public)
-			assert.Equal(t, []string{"app"}, reservation.Names)
+			assert.Equal(t, []string{"my_app"}, reservation.Names)
 			assert.Equal(t, []string{"default"}, reservation.Tags)
 			assert.NotNil(t, reservation.Aliases)
 			assert.Empty(t, reservation.Aliases)
 			id := reservation.BuildID
-			key := client.ObjectKey{Namespace: "sandbox-system", Name: id}
+			buildUUID, err := uuid.Parse(id)
+			require.NoError(t, err)
+			require.Equal(t, uuid.Version(4), buildUUID.Version())
+			require.Equal(t, id, buildUUID.String())
+			key := client.ObjectKey{Namespace: "sandbox-system", Name: "st-" + id}
 			v := &v1alpha1.SandboxTemplate{}
 			require.NoError(t, c.Get(t.Context(), key, v))
 			assert.Equal(t, int64(1), v.Spec.Template.Spec.Containers[0].Resources.Requests.Cpu().Value())
 			assert.Equal(t, int64(1024*1024*1024), v.Spec.Template.Spec.Containers[0].Resources.Requests.Memory().Value())
-			w = invoke(http.MethodPost, "/v2/templates/app/builds/st-short", `{"fromImage":"busybox:1.37"}`)
+			w = invoke(http.MethodPost, "/v2/templates/my_app/builds/st-short", `{"fromImage":"busybox:1.37"}`)
 			assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-			w = invoke(http.MethodGet, "/templates/app/builds/st-short/status", "")
+			w = invoke(http.MethodGet, "/templates/my_app/builds/st-short/status", "")
 			assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
-			w = invoke(http.MethodGet, "/templates/app/builds/st-00000000000000000000/status", "")
+			w = invoke(http.MethodGet, "/templates/my_app/builds/"+key.Name+"/status", "")
 			assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
-			statusPath := "/templates/app/builds/" + id + "/status"
+			statusPath := "/templates/%20MY_APP%20/builds/" + id + "/status"
 			w = invoke(http.MethodGet, statusPath, "")
 			require.Equal(t, 200, w.Code, w.Body.String())
 			var status models.TemplateBuildInfo
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &status))
+			assert.Equal(t, id, status.BuildID)
 			assert.Equal(t, "waiting", status.Status)
 			for range 2 { // Identical retries are idempotent.
-				w = invoke(http.MethodPost, "/v2/templates/app/builds/"+id, `{"fromImage":"busybox:1.37"}`)
+				w = invoke(http.MethodPost, "/v2/templates/%20My_App/builds/"+id, `{"fromImage":"busybox:1.37"}`)
 				require.Equal(t, 202, w.Code, w.Body.String())
 				assert.Zero(t, w.Body.Len())
 			}
 			require.NoError(t, c.Get(t.Context(), key, v))
 			assert.Equal(t, "busybox:1.37", v.Spec.Template.Spec.Containers[0].Image)
-			w = invoke(http.MethodPost, "/v2/templates/app/builds/"+id, `{"fromImage":"busybox:other"}`)
+			w = invoke(http.MethodPost, "/v2/templates/my_app/builds/"+id, `{"fromImage":"busybox:other"}`)
 			assert.Equal(t, 409, w.Code)
 			w = invoke(http.MethodPost, "/v2/templates/"+id+"/builds/"+id, `{"fromImage":"busybox:1.37"}`)
 			assert.Equal(t, 404, w.Code, "a buildID in the templateID slot is not a template name")
@@ -272,6 +287,7 @@ func TestTemplateBuildRoutesAndLifecycle(t *testing.T) {
 				w = invoke(http.MethodGet, statusPath+"?level=info&logsOffset=0&limit=100", "")
 				require.Equal(t, 200, w.Code, w.Body.String())
 				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &status))
+				assert.Equal(t, id, status.BuildID)
 				assert.Equal(t, tt.want, status.Status)
 				assert.Equal(t, []string{}, status.Logs)
 				if tt.stale || tt.want == "error" {
@@ -305,14 +321,14 @@ func TestTemplateBuildCustomResourcesAndRecipe(t *testing.T) {
 	require.Nil(t, e)
 	require.Equal(t, 202, resp.Code)
 	id := resp.Body.BuildID
-	key := client.ObjectKey{Namespace: "sandbox-system", Name: id}
+	key := client.ObjectKey{Namespace: "sandbox-system", Name: "st-" + id}
 	v := &v1alpha1.SandboxTemplate{}
 	require.NoError(t, c.Get(t.Context(), key, v))
 	assert.Equal(t, int64(2), v.Spec.Template.Spec.Containers[0].Resources.Limits.Cpu().Value())
 	assert.Equal(t, int64(2048*1024*1024), v.Spec.Template.Spec.Containers[0].Resources.Limits.Memory().Value())
 	assert.Equal(t, []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom-runtime"}}, v.Spec.Runtimes)
 	r = NewRequest(t, nil, map[string]any{"fromImage": "busybox:1.37", "steps": []map[string]any{{"type": "RUN", "args": []string{"touch /built"}}}}, map[string]string{"templateID": "custom", "buildID": id}, adminTestUser())
-	r.Header.Set("X-E2b-Kruise-Image-Acceleration", "true")
+	r.Header.Set("X-E2b-Kruise-Artifacts-Acceleration", "true")
 	r.Header.Set("X-E2b-Kruise-Runtime", "custom-runtime")
 	submitted, e := sc.SubmitTemplate(r)
 	require.Nil(t, e)
@@ -367,6 +383,70 @@ func TestTemplateBuildAPIError(t *testing.T) {
 	assert.Equal(t, "st-example", fields["buildID"])
 }
 
+func createWarmBuildSandbox(t *testing.T, c client.Client, version *v1alpha1.SandboxTemplate, scenario string) *v1alpha1.Sandbox {
+	t.Helper()
+	ctx := t.Context()
+	ref := version.DeepCopy()
+	siblingID := testutils.TemplateBuildID(1)
+	switch scenario {
+	case "sibling", "switched", "tagged":
+		ref = newCatalogFixture(t, c, version.Namespace, "app", siblingID, v1alpha1.SandboxTemplatePhaseReady, 50, func(v *v1alpha1.SandboxTemplate) {
+			v.Labels["scope"] = version.Labels["scope"]
+			v.Spec = *version.Spec.DeepCopy()
+			if scenario == "tagged" {
+				// Only the older image has warm stock. A lookup by default must miss it.
+				v.Spec.Template.Spec.Containers[0].Image = "different:v1"
+				withTagAnnotation(`{"prod":"2026-12-08T10:00:00Z"}`)(v)
+			}
+		})
+	case "group":
+		ref.Name = "st-" + siblingID
+		ref.Labels[v1alpha1.LabelTemplateName] = "other"
+	case "runtime":
+		ref.Spec.Runtimes = nil
+	case "deferred":
+		ref.Spec.StartupMode = v1alpha1.StartupModeDeferred
+	}
+	set := &v1alpha1.SandboxSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: version.Namespace, Name: "warm-app", UID: "pool-uid"},
+		Spec: v1alpha1.SandboxSetSpec{
+			Replicas: 1, TemplateRef: &v1alpha1.SandboxTemplateRef{Name: ref.Name},
+			Runtimes: ref.Spec.Runtimes, StartupMode: ref.Spec.StartupMode,
+		},
+	}
+	warm := pool.NewSandboxFromSandboxSet(set, ref)
+	revision, err := pool.RevisionHash(&ref.Spec)
+	require.NoError(t, err)
+	warm.Labels[v1alpha1.LabelTemplateHash] = revision
+
+	// The pool reference can change before the controller updates status.
+	set.Status = v1alpha1.SandboxSetStatus{CurrentRevision: ref.Name, UpdateRevision: revision}
+	switch scenario {
+	case "switched":
+		set.Spec.TemplateRef.Name = version.Name
+	case "cross-name":
+		other := newCatalogFixture(t, c, version.Namespace, "other", siblingID, v1alpha1.SandboxTemplatePhaseReady, 50,
+			func(v *v1alpha1.SandboxTemplate) { v.Spec = version.Spec })
+		set.Spec.TemplateRef.Name = other.Name
+	case "missing":
+		set.Spec.TemplateRef.Name = "st-" + siblingID
+	}
+	require.NoError(t, c.Create(ctx, set))
+	require.NoError(t, c.Status().Update(ctx, set))
+	warm.CreationTimestamp = metav1.Now()
+	warm.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(set, v1alpha1.SandboxSetControllerKind)}
+	if scenario == "locked" {
+		warm.Annotations[v1alpha1.AnnotationLock] = "other"
+	}
+	warm, err = claim.DefaultCreateSandbox(ctx, warm, c)
+	require.NoError(t, err)
+	if scenario == "pending" {
+		warm.Status.Phase = v1alpha1.SandboxPending
+		require.NoError(t, c.Status().Update(ctx, warm))
+	}
+	return warm
+}
+
 func TestTemplateBuildCreateDispatch(t *testing.T) {
 	runtimeURL, snapshotInit := testutils.NewInitRecorder(t, nil)
 	var mockMu sync.Mutex
@@ -403,16 +483,30 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 		sandboxcr.DefaultCreateSandbox = original
 		claim.DefaultCreateSandbox = claimOriginal
 	})
+	pinned := testutils.TemplateBuildID(7)
 	tests := []struct {
-		name                                   string
-		captured, pin, pending, withPool, skip bool
+		name, ref, warm                   string
+		captured, pending, withPool, skip bool
+		wantHot                           bool
 	}{
-		{name: "static latest"},
-		{name: "static pinned", pin: true},
-		{name: "capture", captured: true},
-		{name: "capture skip init", captured: true, skip: true},
-		{name: "not ready", pending: true},
-		{name: "static build with existing pool", withPool: true},
+		{name: "static latest", ref: "app"},
+		{name: "static pinned", ref: pinned},
+		{name: "capture", ref: "app", captured: true},
+		{name: "capture skip init", ref: "app", captured: true, skip: true},
+		{name: "not ready", ref: "app", pending: true},
+		{name: "static build with existing pool", ref: "app", withPool: true},
+		{name: "tag takes warm build", ref: "app:prod", warm: "tagged", wantHot: true},
+		{name: "default skips the older tagged image", ref: "app:default", warm: "tagged"},
+		{name: "pinned takes warm build", ref: pinned, warm: "ready", wantHot: true},
+		{name: "locked stock falls back to build", ref: "app", warm: "locked"},
+		{name: "pending stock falls back to build", ref: "app", warm: "pending"},
+		{name: "incompatible pool falls back to build", ref: "app", warm: "runtime"},
+		{name: "missing pool target falls back", ref: "app", warm: "missing"},
+		{name: "pool switched to another template with the same revision", ref: "app", warm: "cross-name"},
+		{name: "pinned build shares stock with a sibling", ref: pinned, warm: "sibling", wantHot: true},
+		{name: "pool switched to equivalent build before status sync", ref: "app", warm: "switched", wantHot: true},
+		{name: "different group falls back", ref: "app", warm: "group"},
+		{name: "deferred startup falls back", ref: "app", warm: "deferred"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -430,8 +524,11 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 				})
 			})
 			t.Cleanup(cleanup)
-			v := newCatalogFixture(t, c, "sandbox-system", "app", "st-01234567890123456789", v1alpha1.SandboxTemplatePhaseReady, 100, func(v *v1alpha1.SandboxTemplate) {
+			v := newCatalogFixture(t, c, "sandbox-system", "app", pinned, v1alpha1.SandboxTemplatePhaseReady, 100, func(v *v1alpha1.SandboxTemplate) {
 				v.Labels["scope"] = "manager"
+				v.Spec.Backend = v1alpha1.SandboxTemplateBackendKubernetes
+				v.Spec.StartupMode = v1alpha1.StartupModeImmediate
+				v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
 				if tt.pending {
 					v.Status.Phase = v1alpha1.SandboxTemplatePhasePending
 				}
@@ -447,17 +544,17 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 			if tt.withPool {
 				defer CreateSandboxPool(t, sc, "app", 0, CreateSandboxPoolOptions{Namespace: v.Namespace})()
 			}
-			id := "app:default"
-			if tt.pin {
-				id = v.Name
+			var warm *v1alpha1.Sandbox
+			if tt.warm != "" {
+				warm = createWarmBuildSandbox(t, c, v, tt.warm)
 			}
-			metadata := map[string]string{}
+			metadata := map[string]string{"project": "test", models.E2BLabelPrefix + "team": "dev"}
 			if tt.skip {
 				metadata[models.ExtensionKeySkipInitRuntime] = v1alpha1.True
 			}
 			before := len(snapshotInit())
 			resp, e := sc.CreateSandbox(NewRequest(t, nil, map[string]any{
-				"templateID":            id,
+				"templateID":            tt.ref,
 				"envVars":               map[string]string{"NEW": "value"},
 				"metadata":              metadata,
 				"allow_internet_access": false,
@@ -468,14 +565,31 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 			}
 			require.Nil(t, e)
 			require.Equal(t, 201, resp.Code)
+			assert.Equal(t, "app", resp.Body.TemplateID)
 			stored := GetSandbox(t, resp.Body.SandboxID, c)
 			assert.Equal(t, "sandbox-system", stored.Namespace)
 			assert.Equal(t, "app", stored.Labels[v1alpha1.LabelSandboxTemplate])
 			assert.Equal(t, v1alpha1.False, stored.Labels[v1alpha1.LabelAllowInternetAccess])
 			assert.Equal(t, "manager", stored.Labels["scope"])
+			assert.Equal(t, v1alpha1.SandboxSourceE2B, stored.Labels[v1alpha1.LabelSandboxSource])
+			assert.Equal(t, "test", stored.Annotations["project"])
+			assert.Equal(t, "dev", stored.Labels["team"])
+			assert.Equal(t, "dev", stored.Spec.Template.Labels["team"])
 			assert.Empty(t, stored.OwnerReferences)
 			assert.NotContains(t, stored.Labels, v1alpha1.LabelTemplateName)
-			assert.True(t, strings.HasPrefix(stored.Name, "sbx-01234567890123456789-"))
+			if tt.wantHot {
+				assert.Equal(t, warm.UID, stored.UID)
+				assert.Equal(t, "app", stored.Annotations[v1alpha1.AnnotationTemplateName])
+				assert.Equal(t, warm.Labels[v1alpha1.LabelSandboxTemplate], stored.Annotations[v1alpha1.AnnotationSandboxTemplate])
+				assert.Equal(t, v1alpha1.ClaimMethodHotStart, stored.Labels[v1alpha1.LabelSandboxClaimMethod])
+			} else {
+				assert.Equal(t, v.Name, stored.Annotations[v1alpha1.AnnotationSandboxTemplate])
+				assert.True(t, strings.HasPrefix(stored.Name, "sbx-00000007000040008000-"))
+				assert.LessOrEqual(t, len("49983-"+stored.Namespace+"--"+stored.Name), 63)
+				if !tt.captured {
+					assert.Equal(t, v1alpha1.ClaimMethodColdStart, stored.Labels[v1alpha1.LabelSandboxClaimMethod])
+				}
+			}
 			if tt.captured {
 				assert.Equal(t, "cp-id", stored.Annotations[v1alpha1.AnnotationRestoreFrom])
 			} else {
@@ -502,25 +616,29 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 
 func TestTemplateUploadSDKUserFlow(t *testing.T) {
 	sc, c := setupTemplateAPI(t)
+	// A namespace-qualified worker ID would exceed the native DNS label limit.
+	sc.mgrOpts.SystemNamespace = "development-team-a"
 	const host = "http://api.example.com"
 	w := serveTemplateRequest(sc.mux, http.MethodPost, host+"/v3/templates", `{"name":"upload-app"}`)
 	require.Equal(t, http.StatusAccepted, w.Code)
 	var reservation models.TemplateRequestResponseV3
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reservation))
 	v := &v1alpha1.SandboxTemplate{}
-	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "sandbox-system", Name: reservation.BuildID}, v))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: sc.mgrOpts.SystemNamespace, Name: "st-" + reservation.BuildID}, v))
 	runtimeURL, requests := testutils.NewInitRecorder(t, nil)
-	box := testutils.CreateBuildWorker(t, c, v, runtimeURL)
+	testutils.CreateBuildWorker(t, c, v, runtimeURL)
 	hash := strings.Repeat("a", 64)
-	probe := "/templates/upload-app/files/" + hash
+	probe := "/templates/%20Upload-App%20/files/" + hash
 
 	// Reuse one reservation across adapters and transports. Every probe must
 	// advertise the same initialized worker, including anonymous admin requests.
 	anon := NewController(ControllerOptions{Domain: sc.domain, Port: TestServerPort, Manager: sc.mgrOpts})
 	anon.manager = sc.manager
 	anon.registerRoutes()
-	for _, prefix := range []string{"", adapters.CustomPrefix + "/api"} {
-		address := sc.adapter.ChooseAdapter(prefix+probe).GetSandboxAddress("example.com", box.Namespace+"--"+box.Name, utils.RuntimePort)
+	for _, route := range []struct{ prefix, address string }{
+		{"", "49983-" + reservation.BuildID + ".example.com"},
+		{"/kruise/api", "example.com/kruise/" + reservation.BuildID + "/49983"},
+	} {
 		for _, tt := range []struct {
 			name, scheme, forwarded string
 			anonymous               bool
@@ -530,8 +648,8 @@ func TestTemplateUploadSDKUserFlow(t *testing.T) {
 			{"direct TLS", "https", "", false},
 			{"anonymous", "http", "", true},
 		} {
-			t.Run(tt.name+prefix, func(t *testing.T) {
-				r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.scheme+"://api.example.com"+prefix+probe, nil)
+			t.Run(tt.name+route.prefix, func(t *testing.T) {
+				r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.scheme+"://api.example.com"+route.prefix+probe, nil)
 				if tt.forwarded != "" {
 					r.Header.Set("X-Forwarded-Proto", tt.forwarded)
 				}
@@ -553,7 +671,7 @@ func TestTemplateUploadSDKUserFlow(t *testing.T) {
 				saved := requests()
 				require.NotEmpty(t, saved)
 				assert.True(t, token != "" && token == saved[0].AccessToken && token == saved[len(saved)-1].AccessToken, "probe must reuse the initialized token")
-				assert.True(t, upload.URL == cmp.Or(tt.forwarded, tt.scheme)+"://"+address+"/files?build-upload="+hash, "unexpected upload URL or leaked credential")
+				assert.True(t, upload.URL == cmp.Or(tt.forwarded, tt.scheme)+"://"+route.address+"/files?build-upload="+hash, "unexpected upload URL or leaked credential")
 			})
 		}
 	}
@@ -573,7 +691,7 @@ func TestTemplateUploadSDKUserFlow(t *testing.T) {
 	assert.NotContains(t, w.Body.String(), "X-Access-Token")
 
 	body := fmt.Sprintf(`{"fromImage":"busybox:1.37","steps":[{"type":"COPY","args":["src","/app/"],"filesHash":"%s","forceUpload":true}]}`, hash)
-	w = serveTemplateRequest(sc.mux, http.MethodPost, host+"/v2/templates/upload-app/builds/"+v.Name, body)
+	w = serveTemplateRequest(sc.mux, http.MethodPost, host+"/v2/templates/upload-app/builds/"+reservation.BuildID, body)
 	require.Equal(t, http.StatusAccepted, w.Code)
 	assert.Empty(t, w.Body.String())
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
@@ -595,7 +713,7 @@ func TestTemplateUploadRouteValidation(t *testing.T) {
 	}{
 		{"unauthenticated", "app/files/" + hash, "", nil, 401},
 		{"invalid API key", "app/files/" + hash, "invalid-test-key", nil, 401},
-		{"invalid template", "INVALID/files/" + hash, InitKey, nil, 400},
+		{"invalid template", "invalid%20name/files/" + hash, InitKey, nil, 400},
 		{"invalid hash", "app/files/abc", InitKey, nil, 400},
 		{"query forbidden", "app/files/" + hash + "?force=true", InitKey, nil, 400},
 		{"invalid scheme", "app/files/" + hash, InitKey, []string{"ftp"}, 400},

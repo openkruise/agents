@@ -247,6 +247,7 @@ jobs:
           fi
           echo "deployment patch:"
           cat config/sandbox-manager/configuration_patch.yaml
+          sed -i "s|code-interpreter:latest|${CODE_INTERPRETER_IMG}|" config/default/image_patch.yaml
           make deploy-agent-sandbox-controller
           kubectl rollout status deployment/sandbox-controller-manager -n sandbox-system --timeout=5m
           if [ "${{ matrix.quota_profile }}" = "redis" ] || [ "${{ matrix.quota_profile }}" = "redis-clone" ] || [ "${{ matrix.quota_profile }}" = "redis-fault" ]; then

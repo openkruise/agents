@@ -1267,6 +1267,23 @@ func TestPickAnAvailableSandbox_CandidateCompatibilityUsesCandidateSpec(t *testi
 		}, 200*time.Millisecond, 5*time.Millisecond)
 	}
 
+	t.Run("last candidate already picked uses the pinned fallback", func(t *testing.T) {
+		warm := newCandidate("warm", newRevision, "1Gi")
+		cold := newCandidate("cold", newRevision, "1Gi")
+		var picks sync.Map
+		picks.Store(getPickKey(warm), struct{}{})
+		source := Source{
+			Candidates:   []*v1alpha1.Sandbox{warm},
+			NewCandidate: func() *v1alpha1.Sandbox { return cold },
+		}
+		opts := Options{Template: template, CandidateCounts: 1}
+		opts.PrepareSource = func(context.Context) (Source, error) { return source, nil }
+		sbx, lock, err := pickAnAvailableSandbox(t.Context(), opts, &picks, nil)
+		require.NoError(t, err)
+		assert.Equal(t, LockTypeCreate, lock)
+		assert.Same(t, cold, sbx.Sandbox)
+	})
+
 	t.Run("old revision candidate below new template memory stays claimable", func(t *testing.T) {
 		testInfra, c := setup(t)
 		CreateSandboxWithStatus(t, c, newCandidate("old-512mi", oldRevision, "512Mi"))

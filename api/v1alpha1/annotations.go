@@ -25,6 +25,8 @@ const (
 	AnnotationRestoreFrom        = InternalPrefix + "restore-from"
 	AnnotationSandboxTemplate    = InternalPrefix + "sandbox-template"
 	AnnotationInitRuntimeRequest = InternalPrefix + "init-runtime-request"
+	// AnnotationTemplateName records the template name shared by static Builds.
+	AnnotationTemplateName = InternalPrefix + "template-name"
 	// AnnotationCheckpointName records the source Checkpoint name on the Sandbox for its initial creation.
 	AnnotationCheckpointName = InternalPrefix + "checkpoint-name"
 	// AnnotationSandboxID records the referenced Sandbox ID on associated resources,
@@ -108,7 +110,7 @@ const (
 	// TemplateBuildStateReserved marks an E2B reservation whose complete build
 	// input has not been submitted yet.
 	TemplateBuildStateReserved = "reserved"
-	// TemplateBuildStateSubmitted marks a logical Template whose complete build
+	// TemplateBuildStateSubmitted marks a template whose complete build
 	// input is persisted and may be reconciled by the controller.
 	TemplateBuildStateSubmitted = "submitted"
 )

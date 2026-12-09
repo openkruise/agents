@@ -165,10 +165,9 @@ func (i *Infra) ClaimSandbox(ctx context.Context, request infra.ClaimSandboxOpti
 		// than escaping unclassified and being re-wrapped as Internal upstream.
 		return nil, metrics, buildClaimError(err, nil, nil)
 	}
-	if request.TemplateBuild != nil {
-		build, source := *request.TemplateBuild, opts.ControlPlaneSource
-		opts.PrepareNewSandbox = func(ctx context.Context) (*claim.Sandbox, error) {
-			return newSandboxFromTemplateBuild(ctx, &build, source, i.Cache)
+	if build := request.TemplateBuild; build != nil {
+		opts.PrepareSource = func(ctx context.Context) (claim.Source, error) {
+			return templateBuildSource(ctx, build, i.Cache)
 		}
 	}
 

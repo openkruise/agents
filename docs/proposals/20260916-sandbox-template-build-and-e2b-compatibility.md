@@ -6,7 +6,7 @@ reviewers:
   - "@zmberg"
   - "@furykerry"
 creation-date: 2026-09-16
-last-updated: 2026-11-23
+last-updated: 2026-12-21
 status: provisional
 see-also:
   - "/docs/proposals/20260123-sandbox-template.md"
@@ -49,7 +49,7 @@ does:
    `python-agent`. The system creates a fresh record for the build and a
    fresh work sandbox for it. Alice gets two IDs back: the templateID
    `python-agent` (the name she chose) and a random buildID such as
-   `st-abcdefghijklmnopqrst`. If she wants, she can also give this
+   `30580833-2078-4042-80f2-438d452c183d`. If she wants, she can also give this
    attempt a tag, for example `v1.1`.
 2. **Upload.** Alice packs her project files into one `tar.gz` and uploads
    it. The files land in a scratch folder inside the work sandbox. The
@@ -60,13 +60,13 @@ does:
 4. **Build.** A controller swaps the placeholder image for Alice's image
    in that same sandbox, runs each step exactly once, then saves a
    checkpoint of the resulting filesystem. Alice polls a status endpoint
-   until it says `ready`. If Alice switched on image acceleration, a
-   provider warms the image in the background; that never delays the
-   build.
+   until it says `ready`. For an image-only build, Alice can also request
+   a background image pull on the nodes selected by the template, or on all
+   nodes by default. The controller publishes `ready` before it requests the pull.
 5. **Use.** Alice creates sandboxes from the template. Each sandbox is
    restored from the checkpoint, so it starts with everything the steps
-   produced. If the recipe had no steps at all, the sandbox simply
-   cold-starts from the submitted image. Either way, no step ever runs
+   produced. For a recipe without steps, she can use a warm Sandbox
+   from a matching Build or start one from the image. No step runs
    again. She can ask by name (the newest successful attempt), by tag
    (`python-agent:v1.1`), or pinned to one buildID.
 
@@ -84,19 +84,19 @@ Every term below is used many times. Each has exactly one meaning here.
 | Word | Meaning |
 | --- | --- |
 | Template name, **T** | The name the user chose, for example `python-agent`. This is the public templateID. |
-| **buildID**, **B** | The random name of one build: `st-` followed by 20 lowercase letters and digits, for example `st-abcdefghijklmnopqrst`. |
+| **buildID**, **B** | The SDK uses a UUID for a Build. Kubernetes uses the corresponding Version name B, such as `st-30580833-2078-4042-80f2-438d452c183d`. |
 | **Version** | One `SandboxTemplate` custom resource. It stores one build: the definition and the result. Its `metadata.name` is B. |
 | **Build Sandbox** | The private work sandbox of one Version. Uploads land here and steps run here. Users never see it in their sandbox lists. |
 | **Draft** | A reserved Version that has not been submitted yet. Nonterminal Drafts expire after the build timeout, 30 minutes by default; failed Drafts are retained as failure records. |
-| **Superseded** | An older Draft that cannot accept uploads or submission because a newer same-name Version exists. |
+| **Superseded** | A strictly older active Draft that a newer same-name reservation blocks from upload or submission. The template controller reclaims it. |
 | **Steps** | The build instructions: `RUN`, `COPY`, `ENV`, `USER`, `WORKDIR`. |
 | **Checkpoint** | A saved copy of the Build Sandbox's filesystem, taken after the steps finish. |
 | **Ready** | The build succeeded and can be used to create sandboxes. |
 | **Placeholder image** | A small, controlled, never-exiting image that starts the Build Sandbox before the real image is known. |
 | **`/blobs`** | The scratch folder (an emptyDir) inside the Build Sandbox where uploads are stored. |
 | **Group** | All Versions in one namespace that carry the same template-name label. There is no group object; the label is the group. |
-| **Tag** | A movable pointer to one Build, addressed as `name:tag`. It resolves to the latest-created Ready holder. `default` is the reserved tag meaning "no tag". |
-| **ImageAccelerationBuilder** | A cluster-scoped resource that asks a provider to accelerate one image. Best-effort and asynchronous; it never blocks Ready. |
+| **Tag** | A movable pointer to one Build, addressed as `name:tag`. It resolves to the most recent assignment to a Ready Build. `default` is the reserved tag meaning "no tag". |
+| **ImagePullJob** | An optional OpenKruise job that pre-pulls a business image on selected nodes. |
 
 ## Summary
 
@@ -104,14 +104,14 @@ Every term below is used many times. Each has exactly one meaning here.
    resource name, and no binding object exists. Versions of T are found
    by the immutable label `LabelTemplateName`
    (`e2b.agents.kruise.io/template-name`) within one namespace.
-2. Every build is one Version. Its random `metadata.name` is the public
-   buildID B: `st-` plus 20 lowercase alphanumeric characters. The E2B
-   templateID is T. Kubernetes UIDs stay internal.
+2. Manager generates one UUIDv4 per Build. The SDK uses this UUID as
+   `buildID`. The Kubernetes backend names the Version `st-<buildID>`.
+   The E2B templateID is T. Kubernetes UIDs stay internal.
 3. One reservation creates one fresh Version B carrying label T. The build
    controller materializes its Version-owned placeholder Build Sandbox.
    Concurrent reservations for the same namespace and T create independent
    Versions. A reservation supersedes strictly older active Drafts.
-4. A reservation may declare free-form tags; `name:tag` addresses them
+4. A reservation may declare [tags](#tags). `name:tag` addresses them
    later. File uploads land in the active Build's `/blobs` emptyDir
    through the gateway. Submission completes the reserved Version in
    place.
@@ -120,7 +120,7 @@ Every term below is used many times. Each has exactly one meaning here.
    Checkpoint. An interruption with an unknown result fails the build.
    Steps are never replayed.
 6. Ready builds are consumed through existing delivery flows: Checkpoint
-   restoration for captured builds, inline cold start for static
+   restoration for captured builds, warm pool reuse or cold start for static
    definitions. Provisioning is never repeated when instances are
    created.
 
@@ -153,14 +153,10 @@ It does not own, read, or create any name-level resource.
    start and ready commands, and team-qualified names.
 2. Durable build logs and log history. The status endpoint reports only
    the current Build condition.
-3. Custom Template APIs, warm pools, companion SandboxSets, explicit
-   rebuild APIs, and picking historical Builds. A namespace-scoped group
-   may freely hold multiple independent Versions meanwhile.
-4. Image acceleration is in scope through the shared
-   `ImageAccelerationBuilder` resource and controller. Providers remain
-   deployment-specific. A deployment without a provider keeps Builders
-   Pending. Acceleration stays best-effort and is never a Ready
-   prerequisite.
+3. Custom Template APIs, automatic pool provisioning, pool selection
+   policies and explicit rebuild APIs.
+4. Deployment-specific accelerators and checkpoint pre-warming. This
+   proposal covers image pre-pulling through OpenKruise.
 5. Other build backends. This build entry speaks the `k8s` vocabulary
    only. Existing backend identifiers are unchanged.
 6. Upload sealing, upload-completion callbacks, and submit/upload mutual
@@ -192,7 +188,7 @@ Community E2B SDK
  Namespace + template-name label T groups independent Versions
        |
        v
- Version B -> Build Sandbox B -> Pod B + /blobs emptyDir
+ Version B -> Build Sandbox B -> Pod + /blobs emptyDir
        |
        v
  Independent SandboxTemplate controller
@@ -227,7 +223,7 @@ sequenceDiagram
 
     SDK->>M: POST /v3/templates (name T, cpuCount, memoryMB)
     M->>K: create Draft Version B (label T, resource envelope)
-    M-->>SDK: templateID T, buildID B, tags [default]
+    M-->>SDK: templateID T, public UUID for B, default and requested tags
     Note over C: Draft B events enqueue
     C->>K: materialize Build Sandbox B (same name, ownerRef to B, placeholder image, /blobs emptyDir)
     SDK->>M: GET /templates/{T}/files/{filesHash}
@@ -236,7 +232,7 @@ sequenceDiagram
     M-->>SDK: present false, upload URL, X-Access-Token header
     SDK->>SDK: PUT the archive to the upload URL with X-Access-Token
     Note over M: the gateway verifies the current Build route token and streams POST multipart to the runtime, landing at /blobs/{filesHash}.tar.gz
-    SDK->>M: POST /v2/templates/{T}/builds/{B} (fromImage, steps)
+    SDK->>M: POST /v2/templates/{T}/builds/{buildID} (fromImage, steps)
     M->>K: complete Draft B in place (image, folded steps)
     M-->>SDK: accepted
     C->>C: reconcile B, in-place image swap, each step exactly once, capture Checkpoint
@@ -283,15 +279,15 @@ owns what.
 | Identity or resource | What it is |
 | --- | --- |
 | Template name T | The public templateID, grouped by caller namespace and the immutable Version label. Not a `metadata.name`. |
-| Version name B | The public buildID: `st-` plus 20 lowercase alphanumeric characters, freshly generated for each reservation. |
+| Version name B | The Kubernetes resource name, `st-` followed by the Build UUID. |
 | Version UID | Internal only. A fence against deletion and same-name replacement. |
 | Build Sandbox name B | One private execution sandbox, controlled by the Version UID. |
-| Build Sandbox routing ID | With short IDs enabled, Manager assigns one ID at reservation. The Version carries it in the `agents.kruise.io/sandbox-id` label, which the worker inherits. Unlabeled workers use `namespace--name`. Each user delivery gets its own ID. |
+| Build Sandbox routing ID | Manager uses the Build UUID by default to keep the upload hostname within DNS limits. When short IDs are enabled, it allocates a short ID instead. The worker inherits the Version's `agents.kruise.io/sandbox-id` label. Each user delivery gets its own ID. |
 | Build Sandbox UID | Saved on the Version after creation. Never replaced on a cache miss. |
 | Pod UID | Saved when upload or runtime readiness is observed. If it changes, the build is interrupted. |
 | Execution container ID | Saved before provisioning and checked again at capture. A restarted container cannot produce a valid build artifact. |
 | Checkpoint name | The Kubernetes resource that anchors the capture for validation and cleanup. |
-| Delivered Sandbox name | Instances default to `sbx-{B without the leading st-}-{5-character apiserver suffix}`. Explicit clone names or prefixes win. |
+| Delivered Sandbox name | Instances default to `sbx-{first 20 hex digits of the Build UUID}-{5-character apiserver suffix}`. Explicit clone names or prefixes win. |
 | Checkpoint backend ID | The restore lookup key, resolved from a successful Checkpoint status. |
 
 - **Name collisions.** Use distinct names for template groups, SandboxSets,
@@ -301,7 +297,7 @@ owns what.
 - **Reserved names.** The names `tags` and `aliases` are reserved: the
   former answers the tag routes, and the latter keeps
   `/templates/{T}/tags` addressable beside `/templates/aliases/{alias}`.
-  A template name may carry at most one `:tag` suffix. T and B are not
+  The first colon separates a template name from its tag or Build ID. T and B are not
   Kubernetes UIDs.
 - **Every Version is independent.** It owns its Build Sandbox and its
   Checkpoint through its UID. Group membership comes only from the
@@ -315,9 +311,12 @@ owns what.
 - **T exists through its Versions.** An empty Version set leaves no
   independent name binding. An old B never resolves to a later Version in
   the same group.
-- **Old names keep working.** Existing Version names remain unchanged for
-  lookup and cleanup. New generation uses `st-` names. No second
-  public-ID mapping is added.
+- **Build identity.** Reservation, submission, status, template details,
+  history, tag assignment and pinned delivery use the same UUIDv4.
+  Only the Kubernetes backend adds or removes the `st-` prefix when
+  mapping a Build ID to a Version name. Ordinary SandboxSets expose a
+  stable UUID derived from the namespace and pool name for their single
+  projected build.
 
 ### Version Types
 
@@ -332,6 +331,8 @@ type SandboxTemplateSpec struct {
     Template             *corev1.PodTemplateSpec
     VolumeClaimTemplates []corev1.PersistentVolumeClaim
     PersistentContents   []string
+    Checkpoint           *CheckpointStrategy
+    ArtifactsAcceleration *ArtifactsAccelerationStrategy
     Runtimes             []RuntimeConfig
     PauseStrategy        *PauseStrategy
     Probes               []Probe
@@ -341,12 +342,9 @@ type SandboxTemplateSpec struct {
 }
 
 type SandboxTemplateBuildOptions struct {
-    FromTemplate         string
     Steps                []TemplateBuildStep
     StartCommand         *TemplateBuildCommand
     ReadyCommand         *TemplateBuildCommand
-    Checkpoint           *CheckpointStrategy
-    ArtifactsAcceleration *ArtifactsAccelerationStrategy
 }
 
 type CheckpointStrategy struct {
@@ -412,67 +410,6 @@ type SandboxTemplateArtifact struct {
    submission, the definition and any published artifact reference are
    immutable.
 
-### Image Acceleration Builder
-
-This is one new, tiny, cluster-wide resource. It says "please accelerate
-this image"; it is not the provider's artifact itself.
-
-```go
-type ImageAccelerationBuilderPhase string
-
-const (
-    ImageAccelerationBuilderPending  ImageAccelerationBuilderPhase = "Pending"
-    ImageAccelerationBuilderCreating ImageAccelerationBuilderPhase = "Creating"
-    ImageAccelerationBuilderReady    ImageAccelerationBuilderPhase = "Ready"
-    ImageAccelerationBuilderFailed   ImageAccelerationBuilderPhase = "Failed"
-)
-
-type ImageAccelerationBuilderSpec struct {
-    Image string
-}
-
-type ImageAccelerationBuilderStatus struct {
-    ObservedGeneration int64
-    Phase              ImageAccelerationBuilderPhase
-    Conditions         []metav1.Condition
-}
-
-type ImageAccelerationBuilder struct {
-    metav1.TypeMeta
-    metav1.ObjectMeta
-    Spec   ImageAccelerationBuilderSpec
-    Status ImageAccelerationBuilderStatus
-}
-
-type ImageAccelerationBuilderList struct {
-    metav1.TypeMeta
-    metav1.ListMeta
-    Items []ImageAccelerationBuilder
-}
-```
-
-1. The whole Spec is immutable. `Image` is required, 1 to 2048 characters,
-   and the only field. The shared schema carries no provider-specific
-   network fields or artifact identifier.
-2. Status is a subresource and stays observational. `Phase` accepts only
-   the four values above. `Conditions` is a map keyed by type.
-3. Before creating a Builder, the controller checks its informer-backed
-   image index. An existing Builder is reused whatever its phase is.
-   Concurrent requests share one deterministic `iab-` name.
-4. Providers attach their configuration and asynchronous resource identity
-   as internal metadata. Configuration is prepared once for a new Builder.
-   Provider retries reuse the same persisted inputs and idempotency token.
-5. Builders carry no Version owner reference. Build cleanup removes
-   neither them nor their provider artifacts. Acceleration results never
-   enter Version `status.artifacts`.
-
-| Builder phase | Meaning |
-| --- | --- |
-| Pending | No provider is configured. No acceleration result is claimed. |
-| Creating | The provider is preparing or querying acceleration. |
-| Ready | The provider confirmed that its acceleration result is ready. |
-| Failed | The provider reported a terminal failure. |
-
 ### Reservation Metadata
 
 A Draft is just a Version with reserved resources and no image yet. All
@@ -480,7 +417,7 @@ of this state lives on the Version itself; nothing is kept elsewhere.
 
 | Metadata | What it holds |
 | --- | --- |
-| Version name and Spec | The buildID, the reserved CPU/memory envelope, and the runtime declarations. |
+| Version name and Spec | The Version name, reserved CPU/memory envelope and runtime declarations. |
 | Version `LabelTemplateName` label | The immutable T, used with the namespace for grouping and for recognizing managed Versions. |
 | Version `e2b.agents.kruise.io/template-tags` annotation | The tags this Build holds, as a JSON object mapping each free-form tag to its assignment time. Written at reservation; lives outside the frozen Spec. |
 | Build Sandbox Spec | Derived by the build controller from the Version envelope and the configured placeholder image reference, without tag resolution. |
@@ -501,8 +438,8 @@ of this state lives on the Version itself; nothing is kept elsewhere.
 - **Who owns the annotations.** The owning use cases and the controller.
   They are not public protocol parameters. Submission and execution
   identity updates use optimistic locking. Explicit deletion targets the
-  selected UID. Draft expiry also checks the resource version. Execution identities live on each Version,
-  never in a shared name record.
+  selected UID. Draft expiry and supersession also check the resource
+  version. Execution identities live on each Version.
 
 ### Draft and Build States
 
@@ -525,10 +462,11 @@ of this state lives on the Version itself; nothing is kept elsewhere.
    after the newer Version is submitted, fails, or starts deleting.
    Ties permit submission by Build ID. Submitted Builds retain their
    idempotent retries and Ready Builds remain deliverable.
-   Reservation does not delete siblings. Superseded Drafts currently
-   rely on normal controller expiry. Until the controller reclaims them
-   promptly, removing the last newer Version before an older Draft
-   expires can make that Draft eligible again.
+   On creation, the controller uses the namespace and template-name index
+   to queue older Drafts, even if the new Version is already submitted.
+   Each Draft in the empty, Pending or Initializing phase checks for a newer
+   reservation before creating its worker. A superseded Draft requests its
+   own deletion and retries independently of the newer Build.
 3. Submission preserves the caller's image tag or digest without registry
    access and finalizes the same Version once. A retry whose normalized
    definition equals the accepted Spec succeeds. A different input returns
@@ -542,7 +480,7 @@ of this state lives on the Version itself; nothing is kept elsewhere.
    `checkpoint` strategy and `persistentContents: [filesystem]` itself;
    admission validates the invariant and performs no defaulting.
 5. A build with no steps may become Ready as a static definition without a
-   checkpoint. Its instances cold-start from the submitted image.
+   checkpoint. It supports both prewarmed instances and cold starts.
 
 ## E2B Protocol
 
@@ -552,29 +490,30 @@ This section lists every HTTP route and the exact contract of each.
 
 Native and customized E2B entries use the same handlers and models. The
 customized entry keeps its existing `/kruise/api` prefix and
-Sandbox-address adaptation. Where a route accepts `{B or T}`, a
-Build-shaped name in the templateID slot resolves as B first, then as T,
-and the response echoes the requested templateID. The templateID may also
-carry one tag, written `name:tag`; [Tags](#tags) defines how the tag
-selects a Build.
+Sandbox-address adaptation. Build IDs in E2B responses are UUIDs.
+Sandbox creation and tag assignment accept `name:buildID` to pin a
+Ready Build of that template in the caller's namespace. A missing or
+mismatched pin fails. A bare Build ID remains supported for creation.
+[Tags](#tags) describes resolution of `name:tag`.
 
 | Operation | HTTP route | Successful response |
 | --- | --- | --- |
-| Reserve | POST `/v3/templates` | 202 with T/B and metadata. |
+| Reserve | POST `/v3/templates` | 202 with T, the public Build UUID and metadata. |
 | Probe COPY input | GET `/templates/{T}/files/{hash}` | 201 with `present: false`, the upload `url`, and the Build Sandbox runtime token in `headers.X-Access-Token`. |
-| Submit | POST `/v2/templates/{B or T}/builds/{B}` | Empty 202. |
-| Build status | GET `/templates/{B or T}/builds/{B}/status` | 200 with status, the requested templateID, B, the current progress entry when available, and a sanitized failure reason when applicable. |
+| Submit | POST `/v2/templates/{T}/builds/{buildID}` | Empty 202. |
+| Build status | GET `/templates/{T}/builds/{buildID}/status` | 200 with status, the requested templateID, Build UUID, the current progress entry when available, and a sanitized failure reason when applicable. |
 | Alias/existence | GET `/templates/aliases/{alias}` | 200 for a nonempty namespace-scoped Version group, or 404 when empty. Existence does not imply Ready. |
-| Assign tags | POST `/templates/tags` | 201 with the assigned tags and the target Build. |
+| Assign tags | POST `/templates/tags` | 201 with only the tags assigned by this request and the target Build UUID. |
 | Remove tags | DELETE `/templates/tags` | 204 after removing the named tags from every holder. |
-| List tags | GET `/templates/{T}/tags` | 200 with one entry per held tag per Build. |
+| List tags | GET `/templates/{T}/tags` | 200 with the latest assignment of each tag, including `default`, regardless of Build status. |
 | Tag groups | GET `/templates/{T}/tags/groups` | 200 with per-tag ready assignments, latest first, paginated. |
 | Tag count | GET `/templates/{T}/tags/count` | 200 with the number of distinct ready tags. |
 | Tag existence | GET `/templates/{T}/tags/exists` | 200 with `exists` (at least one ready assignment) and the normalized tag. |
 | Tag assignments | GET `/templates/{T}/tags/{tag}/assignments` | 200 with that tag's ready assignments, latest first, keyset-paginated. |
-| List | GET `/v2/templates` | Existing SandboxSet entries plus one projected entry per template-name group. The default Ready Version supplies the delivery fields when available; buildStatus follows the newest Build. Supports limit (1–100, default 100) and nextToken, with X-Next-Token when more results exist. Scope is derived from the authenticated team, not a teamID query. |
-| Details (v1) | GET `/templates/{T}` | Existing pool details, or the group's default Ready Version projection. |
-| Details (v2) | GET `/v2/templates/{T}` | Template identity and latest buildStatus, plus defaultBuild only when a Ready Version exists. The template ID is its logical name; tag-qualified names are rejected. |
+| List | GET `/v2/templates` | SandboxSets and template groups ordered by creation time, newest first, as in V1. Rebuilding a group does not reset its creation time. The default Ready Version supplies the delivery fields when available; buildStatus follows the newest Build. Supports limit (1–100, default 100) and nextToken, with X-Next-Token when more results exist. Scope is derived from the authenticated team, not a teamID query. |
+| Details (v1) | GET `/templates/{T}` | Template summary and visible Builds, newest first. Supports limit, nextToken and X-Next-Token. Pinned or tagged references return one matching Build. |
+| Details (v2) | GET `/v2/templates/{T}` | Template identity and latest buildStatus, plus defaultBuild only when a Ready Version exists. Use the template name without a tag. |
+| Build history | GET `/templates/{T}/builds` | Visible Builds newest first, including pending and failed Builds; supports statuses, tags, limit and nextToken. Explicit tags follow the most recent assignment to a Ready Build. The implicit default follows Build creation time. |
 | Delete | DELETE `/templates/{T}` | 204 after accepting cleanup of the request-time Version UID set. Delivered Sandboxes and referencing SandboxSets do not block deletion or get deleted. New Builds after the selection are unaffected. Non-default tag references use the full legacy Checkpoint ID and leave the Build group untouched. A missing Checkpoint also returns 204. |
 | Create instance | POST `/sandboxes` | 201 after existing delivery, runtime initialization, and request-level configuration. |
 
@@ -582,22 +521,22 @@ selects a Build.
 
 A tag is a movable pointer to one Build of a template name. It is not
 part of the immutable build definition. The E2B SDK passes `name:tag`
-through as the templateID; the backend splits it, and the name part keeps
-its DNS-label rules.
+as the templateID. The API trims surrounding whitespace from the name,
+lowercases it, then validates the resulting label value. Tags retain their case.
 
 | Question | Answer |
 | --- | --- |
 | Storage | The Version annotation `e2b.agents.kruise.io/template-tags`, a JSON object mapping each tag to its RFC3339 assignment time. |
-| Charset | Free-form strings, validated and normalized at the API layer, matching the E2B `normalizedTag` contract. Kubernetes label limits never apply. |
-| Indexing | One field-index entry per tag value, following the existing `spec.image` index technique. |
-| Resolution | The eligible Ready Version with the latest `metadata.creationTimestamp` among that tag's holders. |
-| `default` | Reserved and never stored. `name:default` is identical to `name`. A reserve request containing `default` is normalized to no tag. Wire responses always list `default` first. |
+| Charset | Tags are nonempty and case-sensitive. A UUID after `:` pins a Build. Reserving, assigning or removing a UUID as a tag returns 400, including uppercase or unhyphenated UUIDs. |
+| Indexing | Use the existing template-name index and check tag membership within that group. |
+| Resolution | The Ready holder with the latest assignment time. Build ID breaks ties. |
+| `default` | Every Build implicitly receives `default` at creation. It is included in reads and never stored in the tag annotation. `name:default` is identical to `name`. Deletion requests containing `default` are rejected in full. |
 
 1. Reserve writes the requested tags into the annotation when the Version
    is created. Tags live outside the frozen Spec, so moving a tag later
    never touches the submitted definition.
 2. **Why not a label:** label values cap at 63 characters with a
-   restricted charset, and single-tag matching would need an index anyway.
+   restricted charset. The template-name index already narrows tag lookups to one group.
    **Why not status:** status is the controller's asynchronous result,
    while tags change through user and Manager actions. **Why not a new
    resource:** it would reintroduce the name-level binding this model
@@ -605,10 +544,9 @@ its DNS-label rules.
 3. Supersession and deletion need no tag-specific rules. A superseded
    Build was never Ready, so it never wins a tag resolution. Deleting a
    Build removes its tags with it.
-4. Assign (`POST /templates/tags`) resolves its `target`, written
-   `name:tag`, through the same resolution rule. It patches the target
-   Build's annotation: each new tag is written with the current time; a
-   tag the Build already holds keeps its original assignment time. Remove
+4. Assign (`POST /templates/tags`) accepts a name, `name:tag`, or
+   `name:buildID`. Each assignment refreshes its timestamp, so a tag can
+   move from A to B and back to A. Remove
    (`DELETE /templates/tags`) deletes the named tags from every holder in
    the group. Both are Manager-side annotation patches; neither touches
    the frozen Spec.
@@ -616,14 +554,15 @@ its DNS-label rules.
    deterministic `assignmentId` (a UUID derived from the Version UID and
    the tag), the Build ID, the assignment time, the Build's creation time,
    and its finish time when known. Only READY holders appear, newest
-   first, with keyset cursor pagination. One boundary versus E2B: a
-   removed or moved-away assignment leaves no tombstone event and simply
-   disappears from the listings.
+   first, then by descending assignment ID. Removal leaves no tombstone.
+   Use `tagsLimit` and `tagsCursor` for groups, `assignmentLimit` for the
+   entries in each group, and `limit` and `cursor` for a single tag's history.
 6. Count and existence are ready-scoped, matching the E2B definitions.
    Count returns the number of distinct ready tags. Existence asks
    whether the tag has at least one ready assignment and echoes the
-   normalized tag. The list route returns one entry per held tag per
-   Build, whether or not that Build is Ready.
+   normalized tag. The count includes `default` whenever a Ready Build exists.
+   The list route includes pending and failed Builds.
+   Groups and assignments include only Ready Builds. Reads can briefly lag writes.
 
 ### Reserve
 
@@ -638,7 +577,7 @@ Content-Type: application/json
 ```json
 {
   "templateID": "python-agent",
-  "buildID": "st-abcdefghijklmnopqrst",
+  "buildID": "30580833-2078-4042-80f2-438d452c183d",
   "public": false,
   "names": ["python-agent"],
   "tags": ["default"],
@@ -648,21 +587,21 @@ Content-Type: application/json
 
 | Input | Contract |
 | --- | --- |
-| name | A supported namespace-scoped name. Legacy alias-only input is not accepted by this build entry. |
+| name | Trimmed and lowercased. Use 1–63 lowercase letters or digits with optional internal hyphens and underscores (for example `python_dev`). The names `tags` and `aliases` are reserved. |
 | cpuCount | Defaults to 1. An explicit value must be a positive whole CPU count. |
-| memoryMB | Defaults to 1024. An explicit value must be positive whole MiB. |
-| tags | Free-form strings, validated and normalized at the API layer. `default` is accepted and normalized away. |
+| memoryMB | Defaults to 1024. An explicit value must be an integer of at least 128 MiB. |
+| tags | The [tag rules](#tags) apply. The API removes duplicates and supplies `default` automatically. |
 | teamID | No caller-selected namespace and no cross-team addressing. |
 | minFreeDiskMb | Unsupported. |
 
-1. Manager generates a fresh random B and creates an independent Draft in
+1. Manager generates a fresh Build UUID and reserves an independent Draft in
    the caller's namespace with `LabelTemplateName: T`, the requested
    resources, runtimes, and tags. The build controller creates the Version-owned
    Build Sandbox. Concurrent requests for the same namespace and T create
    distinct Versions with no shared reservation record. Reservation
    returns without scanning or deleting older Versions.
    Reconciliation never creates or recreates a Version.
-2. Reservation returns 202 with T/B after the Draft is stored. The upload
+2. Reservation returns 202 with T and the Build UUID after storing the Draft. The upload
    probe waits for the controller to materialize the Build Sandbox. A lost
    response may leave a Draft behind for expiry cleanup. A new request does
    not resume that reservation.
@@ -673,6 +612,9 @@ Content-Type: application/json
    or recycle flows. It is never a user Sandbox list entry.
 
 ### COPY Upload
+
+Python SDK 2.24.0 and 2.37.1 omit the required upload token and cannot
+use COPY. Python 2.51.0 and 2.68.0 and JavaScript 2.68.0 forward it.
 
 ```json
 {"present":false,"url":"<build-sandbox-files-address>","headers":{"X-Access-Token":"<build-sandbox-runtime-token>"}}
@@ -686,7 +628,8 @@ Content-Type: application/json
    latest creation timestamp for T in the caller's namespace. If the
    group exists but has no such Draft or several are tied, the probe
    returns 409. No cross-Build cache hit is
-   claimed, and successful probes return `present: false`. After runtime
+   claimed. A partial upload can leave a file, so every successful probe
+   returns `present: false`. After runtime
    initialization, the probe rechecks the active Draft and execution
    identity in the cache. While the informer catches up, the probe uses
    the bound UIDs and the newer of the persisted and cached worker
@@ -697,7 +640,7 @@ Content-Type: application/json
    authentication is disabled, the anonymous administrator can request
    the URL. The response returns the Build Sandbox's existing
    runtime `X-Access-Token` in the SDK-compatible `headers` field, with
-   `Cache-Control: no-store`. The stock SDK applies the header to the PUT.
+   `Cache-Control: no-store`. The client must include this header on the PUT.
    The response does not echo the API Key or put credentials in the URL.
 4. The standalone gateway handles only PUT on the Build runtime files
    endpoint, with exactly one valid blob key. It verifies the token against
@@ -720,7 +663,7 @@ Content-Type: application/json
 ### Submit and DSL Folding
 
 ```http
-POST /v2/templates/python-agent/builds/st-abcdefghijklmnopqrst
+POST /v2/templates/python-agent/builds/30580833-2078-4042-80f2-438d452c183d
 X-API-Key: <api-key>
 Content-Type: application/json
 
@@ -753,9 +696,9 @@ Content-Type: application/json
 2. `x-e2b-kruise-runtime` names one additional runtime. The reservation
    always includes `agent-runtime`. Submission may reorder runtime names
    but must preserve each name and its count. The stored order stays unchanged.
-3. `x-e2b-kruise-image-acceleration` accepts a boolean intent only.
-   This stage records the intent; the follow-up implements the optional
-   Builder. Acceleration is asynchronous and never delays Ready.
+3. `x-e2b-kruise-artifacts-acceleration` accepts `true` or `false`.
+   Set it to `true` on submission to request [image pre-pulling](#optional-artifacts-acceleration)
+   for a static Build. The default is `false`.
 4. `force` requests no replay and bypasses no submitted-input
    immutability.
 
@@ -771,22 +714,22 @@ Content-Type: application/json
 | No Ready Version during creation | The same create-path not-found response as a missing template. |
 | Name conflict during admission, V2 detail lookup or deletion, or a changed submission | 409. |
 | Malformed Build ID | Submission returns 400. Status returns 404. Neither operation waits for the cache. |
-| Unsupported workload projection | Both template lists skip the affected group before pagination. Detail requests that need the unsupported projection return 400. |
+| Unsupported workload projection | Template lists skip the affected group and Build history skips the affected Build before pagination. Skipping an entry preserves the actual tag targets. Detail requests that need the unsupported projection return 400. |
 | Other bad protocol input | 400. |
 | Temporary resource-creation, cache, or runtime failure | An unavailable response, never a fabricated success. |
 
 Which build does a plain name point to? The eligible Ready Version with
 the latest `metadata.creationTimestamp` — not the latest submission, not
-the latest completion. Cleanup-marked or deleting Versions are ineligible.
-A newer Pending or Failed build never replaces an older Ready Version. A
-`name:tag` address resolves the same way, restricted to that tag's
-holders.
+the latest completion. Deleting Versions are ineligible.
+A newer Pending or Failed build never replaces an older Ready Version.
+For `name:tag`, the most recent assignment to a Ready Build wins, even
+when the target Build was created earlier.
 
 The deprecated `logs` field stays `[]`. For a non-failed Build, `logEntries`
 can contain one info entry with the current Build condition message and
 its transition time. A nonzero `logsOffset`, a zero `limit`, or a `warn` or
 `error` level suppresses it. Read offset zero to refresh the snapshot.
-Failed Builds keep their diagnostic in `reason.message`. BuildInfo carries T/B, name/alias, and
+Failed Builds keep their diagnostic in `reason.message`. BuildInfo carries T, the Build UUID, name/alias, and
 default tags — never CR status, artifact identifiers, or runtime
 credentials. Pool and legacy Checkpoint responses keep their existing
 `envdVersion` of `0.1.1`. Build groups advertise `0.2.10`. List entries
@@ -842,7 +785,8 @@ when a replica dies, and what is allowed to be retried.
    reason `Interrupted`; RUN commands are never replayed. A known
    Provisioned result proceeds to capture against its recorded identities.
 5. **Scheduling.** Sandbox and Checkpoint status changes requeue the
-   reconcile; the build budget deadline is the only scheduled wake. A
+   reconcile. During execution, only the build deadline schedules a wake.
+   After Ready, an image pull in progress schedules a status check. A
    reconcile holds its worker for the build it runs, and internal phase
    transitions continue synchronously within the reconcile that wrote
    them: the finished build chains straight into capture, a terminal
@@ -897,22 +841,48 @@ the Status, and never restart the timer.
 | All declared work completed | True | Provisioned or Captured |
 | Terminal failure | False | InvalidDefinition, Interrupted, Timeout, ExecutionFailed, CaptureConflict, or CaptureFailed |
 
-### Optional Image Acceleration
+### Optional Artifacts Acceleration
 
-1. Submitted builds that request `imageAcceleration`, including Ready
-   builds, ensure one `ImageAccelerationBuilder` per business image. The
-   immutable definition and artifact references never change for this.
-2. Acceleration is asynchronous. A preparation failure produces a warning
-   and blocks neither execution, capture, nor Ready publication. Without a
-   provider, the shared controller keeps the Builder Pending instead of
-   publishing a fabricated result.
-3. Provider setup and new-Builder metadata preparation run through
-   nil-safe extension points. Provider SDKs, network acquisition,
-   resource identifiers, and Pod matching annotations stay outside the
-   shared model and controller.
-4. Runtime and placeholder image pre-warming is deferred. No
-   provider-specific cache reclamation and no shared-cache lifecycle
-   management is introduced.
+For a static Build with `spec.artifactsAcceleration.enable: true`, the
+template controller calls `Ensure` after publishing Ready. Submission
+has a five-second timeout. The controller releases the Build Sandbox
+without waiting for the pull. Captured Builds skip image pre-pulling.
+
+```go
+type ArtifactsAccelerator interface {
+    Ensure(ctx context.Context, version *api.SandboxTemplate) error
+    GetStatus(ctx context.Context, version *api.SandboxTemplate) (*AccelerationStatus, error)
+}
+```
+
+Check `ArtifactsAccelerationSucceeded` in the Version's `status.conditions`.
+The result is independent of Build readiness.
+
+| Status | Reason | Meaning |
+| --- | --- | --- |
+| False | InProgress | The controller schedules another status check in 30 seconds. |
+| True | Succeeded | At least one node matched and all targets succeeded. |
+| False | Failed | No nodes matched or some pulls failed. |
+| False | SubmissionFailed | Submission failed. |
+| False | Unavailable | No accelerator is configured or the job disappeared before completion was observed. |
+
+The controller logs the ImagePullJob name when it creates or reuses a job.
+After recording Failed, SubmissionFailed, or Unavailable, it emits an
+`ArtifactsAccelerationFailed` Warning on the Version.
+
+After a restart the controller resumes pending checks. Each Version
+keeps its final result even after the job expires.
+
+The community provider creates an OpenKruise
+[ImagePullJob](https://openkruise.io/docs/user-manuals/imagepulljob)
+in the Version's namespace. The Pod template's `nodeSelector` becomes
+`spec.selector.matchLabels`. An empty selector targets all nodes.
+Builds with the same image and selector share a job. `AlreadyExists`
+counts as a successful submission. The job has no Version owner and
+OpenKruise removes it one hour after completion.
+
+The controller uses `create` to submit ImagePullJobs. Its informer uses
+`list` and `watch` to keep the cached job status up to date.
 
 ### Same-Pod Image Transition
 
@@ -977,7 +947,7 @@ serving dishes from it.
 ### Checkpoint Publication
 
 1. Capture creates a deterministic Version-owned Checkpoint named
-   `{B}-checkpoint`, with Sandbox and Pod B, business container `business`,
+   `{B}-checkpoint`, with Sandbox B, its Pod, business container `business`,
    `keepRunning: true`, and the declared persistent contents. Its
    controller OwnerReference targets the Version UID with
    `BlockOwnerDeletion: true`. The Checkpoint does not inherit
@@ -1002,7 +972,7 @@ status:
   observedGeneration: 2
   artifacts:
     - type: checkpoint
-      name: st-abcdefghijklmnopqrst-checkpoint
+      name: st-30580833-2078-4042-80f2-438d452c183d-checkpoint
       value: backend-checkpoint-id
 ```
 
@@ -1020,8 +990,8 @@ without a Ready Build returns 400 on creation and 404 on V1 detail lookup.
 | --- | --- |
 | Existing SandboxSet | The existing pool claim or on-demand creation policy. |
 | Group with a default Ready captured Version | Checkpoint clone using the artifact value and the accepted Version workload. The namespace/label, Version identity, and artifact ownership are validated before materialization. |
-| Group with a default Ready static Version | Inline cold-start Sandbox from the Version workload. No companion pool is required or created. |
-| Build ID B of a Ready Version | The same static or captured delivery, pinned to that Build. A name shaped like a Build ID resolves as B first, then as T. |
+| Group with a default Ready static Version | Claim a warm Sandbox with the same template name and workload revision, or cold-start from the selected Version. |
+| `name:buildID` or a bare Build ID | Static or captured delivery pinned to a Ready Build. A qualified pin must belong to that name. |
 | Existing legacy checkpoint ID | Existing clone behavior through its Checkpoint-owned recovery template, when no pool or group resolves the name. |
 | Group without an eligible Ready Version | Rejected. A cleanup-marked Version is never consumed, and a captured Build never falls back to its original image. |
 
@@ -1031,13 +1001,27 @@ namespace and reports which Builds are deliverable. Manager selects the
 newest deliverable candidate, then reads its full Build from the cache and
 checks that the name, Version UID, and checkpoint ID still match. An exact
 Build ID needs one cached Version lookup. If that lookup finds no Build, a
-Build-shaped reference falls back to the logical name.
+bare UUID falls back to a template name. Tagged lookups use assignment
+time and verify that the selected Version still holds the tag.
 
 Infra carries the resolved Build in its claim and clone options. For static
-Builds, `sandboxcr` supplies the `PrepareNewSandbox` callback to the
+Builds, `sandboxcr` supplies warm candidates and a cold-start fallback to the
 shared claim engine. Both delivery paths validate the pinned Version
 against the informer during preparation. If deletion races with creation
 after this check, the in-flight request may still deliver its Sandbox.
+
+To prewarm a static Build, set `SandboxSet.spec.templateRef.name` to
+`st-<buildID>` in the same namespace. Use immediate startup and match
+the Build's runtimes, storage, probes, pause policy and lifecycle.
+The pool controller records `agents.kruise.io/template-name` on each
+prewarmed Sandbox. The pool index adds `<template-name>/<revision>` alongside the
+original key, keeping ordinary pools separate.
+
+A Ready instance can serve another Build of the same template and workload
+revision. Infra checks that the pool still owns the instance and references
+the same template. Switching templates stops reuse even if the revision
+matches. Use image digests for immutable content. If no instance is available,
+the same claim cold-starts from the pinned Build without creating a pool.
 
 1. Request-level initialization, environment variables, identity, dynamic
    mounts, resource overrides, and quota/admission stay in their existing
@@ -1057,8 +1041,10 @@ after this check, the in-flight request may still deliver its Sandbox.
    controller's publication contract; consumers do not recheck submission
    or provisioning. Deleting and captured Versions cannot be cold-started
    as static images.
-5. Static and captured instances both default to
-   `sbx-{B without the leading st-}-{5-character suffix}`, with the suffix
+5. Warm delivery keeps the Sandbox and Pod UIDs. The template label
+   shows the template name while claimed.
+6. New instances default to
+   `sbx-{first 20 hex digits of the Build UUID}-{5-character suffix}`, with the suffix
    generated by the apiserver. Ordinary Snapshot clone naming and
    explicit clone naming extensions are unchanged.
 
@@ -1072,11 +1058,11 @@ name is a batch of per-Version cleanups over a snapshot of the group.
    timestamp is the marker before any destructive work. DELETE
    acceptance does not mean all Kubernetes resources are already gone.
 2. Cleanup intent blocks new uploads, submissions, queries, and
-   consumption for that Version only, never the whole group. Draft
-   expiry first requests Version deletion with UID/resource-version
+   consumption for that Version only. For expired and superseded Drafts,
+   the controller requests foreground deletion with UID/resource-version
    preconditions; owned resources are then released by ownerReference
    garbage collection. If submission wins the conflict, resources remain
-   untouched. If expiry wins, the deletion timestamp prevents reuse.
+   untouched. If deletion wins, the deletion timestamp prevents reuse.
    Only the target Version and its children are cleaned; sibling
    Versions are retained.
 3. DELETE T selects the existing Version UID set from the informer and
@@ -1150,7 +1136,7 @@ Existing SandboxSet and ordinary Checkpoint deletion behavior is unchanged.
 
 | Component | Configuration or prerequisite |
 | --- | --- |
-| agent-sandbox-controller | Set `--sandboxtemplate-placeholder-image` to a platform image reference, as a tag or a digest, before enabling template reservation. The build controller alone materializes each Draft's placeholder Build Sandbox before upload. |
+| agent-sandbox-controller | Set `--sandboxtemplate-placeholder-image` to a runtime-capable image that stays running. The repository's deployment patch uses `code-interpreter:latest`. |
 | agent-sandbox-controller | Build Versions reconcile on every replica and run builds inline on the controller's reconcile workers (`--sandboxtemplate-workers`, default 10); multi-replica deployments must keep the Manager's `--leader-elect` enabled. |
 | agent-sandbox-controller | `--template-build-timeout`, default 30m. Draft expiry starts at Version creation; execution and capture share a separate budget starting at the first `BuildReady=False`, reason `Running` transition. |
 | Runtime clients | Configure client TLS material when the deployed runtime advertises TLS. |
@@ -1158,9 +1144,9 @@ Existing SandboxSet and ordinary Checkpoint deletion behavior is unchanged.
 | Runtime | Existing agent-runtime injection, envd initialization, process service, and multipart file upload. No envd fork is required. |
 | Checkpoint provider | A working filesystem capture/restore implementation for E2B builds. Independent memory Checkpoints keep their existing backend requirements. A missing backend cannot produce a Ready build. |
 
-The Manager checks a Version with an optimistic patch on the
+Manager updates Version definitions and tags with optimistic patches on the
 `sandboxtemplates` resource. It needs no access to the `status` or
-`finalizers` subresources for this check.
+`finalizers` subresources for these updates.
 
 The controller needs informer-backed Template/Sandbox/Pod/Checkpoint
 reads, conditional Version and Sandbox writes, Version status
@@ -1191,11 +1177,9 @@ APIReader List and no new unapproved APIReader Get path is added.
 5. Rollback never reinterprets a public B as a UID and never reuses a
    replaced Sandbox or Pod. Deferred capabilities need no compatibility
    shims in the build execution path.
-6. Install the shared Builder CRD before enabling its provider. A
-   deployment migrating from another acceleration implementation performs
-   that migration separately: this controller neither observes nor
-   converts pre-existing resources, and existing provider artifacts must
-   not be deleted as a side effect.
+6. Image pre-pulling is optional. Enable `ImagePullJobGate` in OpenKruise
+   with kruise-daemon running on the target nodes. On the Agents controller,
+   enable `KruiseIntegration`.
 
 ## Test Plan
 
@@ -1210,8 +1194,8 @@ images are approved before the actual-environment run.
 - T and B shape; envelope defaults and bounds.
 - Namespace and name conflicts, both directions.
 - Concurrent independent Versions under the same namespace and label.
-- Supersession of unsubmitted Builds by newer same-name reservations, with
-  submitted/Ready Builds unaffected.
+- Supersession reclaims strictly older Drafts and their owned Sandboxes.
+  Tied reservations, submitted Builds and terminal records survive.
 - Label immutability and managed-Version recognition.
 - No label propagation to Checkpoints or ordinary recovery templates.
 - Failed or ambiguous reservation without replay.
@@ -1224,9 +1208,11 @@ images are approved before the actual-environment run.
 - Actual route registration; empty 202 submission; required response
   fields; native and customized entries.
 - Namespace/label grouping and T/B matching.
-- Build-shaped templateID slot resolution on `{B or T}` routes.
-- Free-form tag normalization and `name:tag` latest-created-Ready
-  resolution; default equivalence.
+- Submit and status require a Build belonging to the named template.
+- Use the UUIDv4 returned by reservation for submission, status and delivery. Verify that template details, tag queries and history return the same ID.
+- Reject UUID tags on reservation, assignment and removal.
+- Exercise A → B → A tag rollback, pinned creation and cross-template rejection.
+- Check V1 required summary fields and Build history pagination.
 - Assign and remove tag routes patching the annotation.
 - Ready-scoped count and existence.
 - Keyset-paginated assignments with deterministic assignment IDs and no
@@ -1237,6 +1223,7 @@ images are approved before the actual-environment run.
 
 - Build uploads require a valid blob key and an `X-Access-Token` matching
   the running Build Sandbox route, even when ordinary traffic authentication is disabled.
+- Verify native upload URLs in long namespaces and routing with short IDs enabled.
 - Runtime and TLS initialization; no credential leakage.
 - Headers, chunks, and trailers; first-byte streaming.
 - Ordinary-request regression.
@@ -1278,14 +1265,17 @@ images are approved before the actual-environment run.
 
 ### Consumption and cleanup
 
-- Artifact-value clone; static cold start without a pool; Version-based
-  restore definition.
+- Static Build delivery by name, tag, and ID can reuse a sibling Build's
+  warm Pod. Namespace, template name and revision must all match.
+  Switching a pool to another template with the same revision prevents reuse.
+  Missing, busy or incompatible pools fall back to the pinned Build.
+- Captured Builds restore the published Checkpoint using the Version workload.
 - Latest-created Ready selection despite newer Pending/Failed builds or a
   different completion order.
-- `st-` build IDs and build-derived `sbx-` instance names.
+- Public UUIDs, internal `st-` Version names and build-derived `sbx-` instance names.
 - Fresh delivery environment and token.
 - Per-Version Ready/deletion gates and UID/resource-version safety.
-- Submission-versus-Draft-expiry conflicts.
+- Submission races with Draft expiry and supersession.
 - Deleting a referenced Version succeeds and preserves delivered Sandboxes
   and external SandboxSets that reference it.
 - Cleanup by owner and target identity rather than historical
@@ -1294,19 +1284,23 @@ images are approved before the actual-environment run.
 - Empty informer List not proving deletion.
 - Retained artifacts and temporary-Sandbox cleanup.
 
-### Image acceleration
+### Artifacts acceleration
 
-- Shared Builder schema and cluster scope; creation without a provider
-  stays Pending.
-- Informer deduplication; fixed provider metadata; unknown-result retry;
-  terminal failure.
-- No Template Ready dependency.
-- Provider readiness and actual Pod cache hits are verified separately.
+- Only opted-in static Builds submit a job after the Ready write.
+- Builds in one namespace share a job for the same image and selector.
+  Reconciliation after job expiry leaves a Ready Version alone.
+- Each terminal failure emits one Warning. Build Sandbox cleanup continues.
+- Verify `False/InProgress`, partial failures, zero matching nodes and unavailable providers.
+- In [KruiseIntegration](../../test/e2e/template_acceleration_test.go), check
+  the worker's image list before and after the pull and verify `True/Succeeded`
+  on the Ready Version.
 
 ### Regression and deployment
 
 - Narrow unit and race runs.
 - Generated-file and dependency-closure checks.
+- The [E2B SDK suite](../../test/e2b/test_template.py) covers tag rollback,
+  warm reuse and Draft cleanup. COPY uses Python 2.51.0 with mocked Checkpoint status.
 - A real gateway/runtime/backend SDK flow before declaring the build
   feature verified.
 

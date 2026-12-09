@@ -30,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/kubernetes/pkg/apis/core"
 	corev1 "k8s.io/kubernetes/pkg/apis/core/v1"
@@ -262,8 +261,8 @@ func validateSandboxTemplateMetadata(metadata metav1.ObjectMeta, fldPath *field.
 	errList = append(errList, validation.ValidateObjectMeta(&metadata, true, validation.NameIsDNSSubdomain, fldPath)...)
 	if name, build := metadata.Labels[agentsv1alpha1.LabelTemplateName]; build {
 		namePath := fldPath.Child("labels").Key(agentsv1alpha1.LabelTemplateName)
-		for _, message := range utilvalidation.IsDNS1123Label(name) {
-			errList = append(errList, field.Invalid(namePath, name, message))
+		if err := templatebuild.ValidateName(name); err != nil {
+			errList = append(errList, field.Invalid(namePath, name, err.Error()))
 		}
 		if name == "tags" {
 			errList = append(errList, field.Invalid(namePath, name, "name is reserved"))

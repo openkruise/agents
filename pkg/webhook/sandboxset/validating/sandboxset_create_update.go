@@ -76,8 +76,7 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 	// Occupancy is a creation-time concern: names are immutable, so re-checking
 	// an acknowledged pool on UPDATE would turn the create-time name race into
 	// a permanent 409 lockout. Names that are not valid label values can never
-	// equal the template-name label (DNS1123 label, <=63 chars), so the List is
-	// skipped for them entirely.
+	// equal the template-name label, so skip the List for them.
 	if req.Operation == admissionv1.Create && len(utilvalidation.IsValidLabelValue(obj.Name)) == 0 {
 		versions := &agentsv1alpha1.SandboxTemplateList{}
 		if err := h.Client.List(ctx, versions, client.InNamespace(obj.Namespace), client.MatchingFields{fieldindex.IndexNameForTemplateName: obj.Name}); err != nil {

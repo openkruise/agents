@@ -661,6 +661,9 @@ func TestCommonControl_CheckpointClaimCreation(t *testing.T) {
 		{name: "reserved identity annotation", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
 			claim.Spec.Annotations = map[string]string{agentsv1alpha1.AnnotationSandboxTemplate: "spoofed"}
 		}},
+		{name: "reserved pool template name", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
+			claim.Spec.Annotations = map[string]string{agentsv1alpha1.AnnotationTemplateName: "other"}
+		}},
 		{name: "invalid delivery label", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) { claim.Name = "invalid/name" }},
 		{name: "zero replicas", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
 			claim.Spec.Replicas = ptr.To(int32(0))

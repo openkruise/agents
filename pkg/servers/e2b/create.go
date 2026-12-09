@@ -142,19 +142,22 @@ func (sc *Controller) resolveCreateSource(ctx context.Context, user *models.Crea
 	namespace := sc.getNamespaceOfUser(user)
 	log := klog.FromContext(ctx)
 	log.Info("create sandbox request received", "templateID", templateID, "namespace", namespace)
-	build, err := sc.manager.ResolveTemplateBuild(ctx, sc.templateNamespace(user), strings.TrimSuffix(templateID, ":default"))
-	if err != nil {
-		return "", nil, mapInfraErrorToApiError(err)
+	// Legacy identifiers can contain characters outside the Build name syntax.
+	if name, tag, refErr := templateRef(templateID); refErr == nil {
+		build, err := sc.manager.ResolveTemplateBuild(ctx, sc.templateNamespace(user), name, tag)
+		if err != nil {
+			return "", nil, mapInfraErrorToApiError(err)
+		}
+		if build != nil {
+			log.Info("resolved template build for sandbox creation", "namespace", build.Namespace, "template", build.Name, "buildID", build.BuildID, "captured", build.CheckpointID != "")
+			if build.CheckpointID != "" {
+				return createSourceCheckpoint, build, nil
+			}
+			return createSourceTemplate, build, nil
+		}
 	}
-	if build == nil {
-		source, apiErr := sc.resolveLegacyCreateSource(ctx, namespace, templateID)
-		return source, nil, apiErr
-	}
-	log.Info("resolved template build for sandbox creation", "namespace", build.Namespace, "template", build.Name, "buildID", build.BuildID, "captured", build.CheckpointID != "")
-	if build.CheckpointID != "" {
-		return createSourceCheckpoint, build, nil
-	}
-	return createSourceTemplate, build, nil
+	source, apiErr := sc.resolveLegacyCreateSource(ctx, namespace, templateID)
+	return source, nil, apiErr
 }
 
 func (sc *Controller) resolveLegacyCreateSource(ctx context.Context, namespace, templateID string) (string, *web.ApiError) {

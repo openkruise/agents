@@ -361,7 +361,7 @@ func TestListTemplates(t *testing.T) {
 					templateNames[tmpl.TemplateID] = true
 					assert.NotEmpty(t, tmpl.TemplateID)
 					assert.NotEmpty(t, tmpl.BuildID)
-					assert.Equal(t, tmpl.TemplateID, tmpl.BuildID)
+					assert.NoError(t, uuid.Validate(tmpl.BuildID))
 					assert.True(t, tmpl.Public)
 					assert.NotEmpty(t, tmpl.Aliases)
 					assert.NotEmpty(t, tmpl.Names)
@@ -705,7 +705,8 @@ func TestGetTemplate(t *testing.T) {
 				assert.Len(t, template.Builds, 1)
 
 				build := template.Builds[0]
-				assert.Equal(t, "test-tmpl-get", build.BuildID)
+				assert.NoError(t, uuid.Validate(build.BuildID))
+				assert.Equal(t, template.BuildID, build.BuildID)
 				assert.Equal(t, "0.1.1", build.EnvdVersion)
 				assert.NotEmpty(t, build.Status)
 				assert.True(t, build.CPUCount >= 0)

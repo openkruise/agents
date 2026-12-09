@@ -66,6 +66,9 @@ type PodGenerateArgs struct {
 // PodGenerateFunc generates a Pod from a Sandbox spec.
 type PodGenerateFunc func(ctx context.Context, args PodGenerateArgs) (*corev1.Pod, error)
 
+// PostProcessPod is nil in community builds; internal registrations enrich generated pods.
+var PostProcessPod func(*corev1.Pod)
+
 // CreatePodArgs holds the arguments for CreatePod.
 type CreatePodArgs struct {
 	Box              *agentsv1alpha1.Sandbox
@@ -211,6 +214,10 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		} else {
 			klog.V(5).InfoS("Pod spec after checkpoint delta", "sandbox", klog.KObj(box), "pod", utils.DumpJson(pod))
 		}
+	}
+
+	if PostProcessPod != nil {
+		PostProcessPod(pod)
 	}
 
 	// Stamp the runtime HTTPS capability onto the sandbox before the pod is

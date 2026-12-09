@@ -138,7 +138,7 @@ type ClaimSandboxOptions struct {
 	User string
 	// Template specifies the template name to claim from. Required.
 	Template string
-	// TemplateBuild cold-starts a resolved static Build instead of using a pool.
+	// TemplateBuild pins a static Build for warm reuse and cold fallback.
 	TemplateBuild *TemplateBuild `json:"-"`
 	// Admission optionally reserves quota before persistence.
 	Admission *SandboxAdmission `json:"-"`
@@ -230,7 +230,7 @@ type CloneSandboxOptions struct {
 // TemplateBuild identifies a resolved build without backend clients or callbacks.
 type TemplateBuild struct {
 	Namespace string
-	// Name is the logical template name shared by independent Builds.
+	// Name is the template name shared by all its builds.
 	Name    string
 	BuildID string
 	// UID distinguishes a Build from a later Build that reuses its ID.
@@ -245,6 +245,8 @@ type TemplateBuild struct {
 	CheckpointID string
 	// Deleting reports that deletion has been requested.
 	Deleting bool
+	// Tags maps each explicit tag to its assignment time.
+	Tags map[string]time.Time
 	// CreatedAt orders Build projections for catalogs.
 	CreatedAt time.Time
 	// FinishedAt is the terminal BuildReady condition transition time;
@@ -263,8 +265,9 @@ type CreateTemplateBuildOptions struct {
 	CPUCount  int64
 	MemoryMB  int64
 	Runtimes  []string
-	// BuildSandboxID identifies the temporary worker when short IDs are enabled.
+	// BuildSandboxID is the route ID of the temporary worker.
 	BuildSandboxID string
+	Tags           []string
 }
 
 type GetTemplateBuildOptions struct {
@@ -288,9 +291,11 @@ type SubmitTemplateBuildOptions struct {
 
 // TemplateBuildCandidate carries the ordering and identity of a Build for delivery.
 type TemplateBuildCandidate struct {
-	BuildID     string
-	UID         string
-	CreatedAt   time.Time
+	// AssignedAt is the tag assignment time, or creation time for an untagged lookup.
+	AssignedAt time.Time
+	BuildID    string
+	UID        string
+	// Deliverable means the Build is eligible for delivery and matches the requested tag, if any.
 	Deliverable bool
 	// CheckpointID is set for deliverable captured Builds.
 	CheckpointID string

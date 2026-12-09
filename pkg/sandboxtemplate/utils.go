@@ -17,6 +17,8 @@ limitations under the License.
 package sandboxtemplate
 
 import (
+	"time"
+
 	corev1 "k8s.io/api/core/v1"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
@@ -44,8 +46,30 @@ func BusinessContainer(template *corev1.PodTemplateSpec) *corev1.Container {
 // worker on the Version, in the E2B key domain.
 const ExecutionIdentityAnnotation = api.E2BPrefix + "template-execution-identity"
 
+// TemplateTagsAnnotation stores the tags a Build holds, as a JSON object
+// mapping each free-form tag to its assignment time. Tags live outside the
+// frozen Spec: moving a tag only patches this annotation.
+const TemplateTagsAnnotation = api.E2BPrefix + "template-tags"
+
 func IsBuildVersion(v *api.SandboxTemplate) bool {
 	return v != nil && v.Labels[api.LabelTemplateName] != ""
+}
+
+// LatestReservationTime compares all Versions in one template group. A newer Build
+// still supersedes older Drafts after submission and while deletion is pending.
+func LatestReservationTime(versions []api.SandboxTemplate) time.Time {
+	var latest time.Time
+	for i := range versions {
+		if created := versions[i].CreationTimestamp.Time; created.After(latest) {
+			latest = created
+		}
+	}
+	return latest
+}
+
+// IsActiveDraftPhase identifies phases in which an unsubmitted Version can accept work.
+func IsActiveDraftPhase(phase api.SandboxTemplateBuildPhase) bool {
+	return phase == "" || phase == api.SandboxTemplatePhasePending || phase == api.SandboxTemplatePhaseInitializing
 }
 
 // IsSubmitted reports whether any regular container has an image.

@@ -18,11 +18,18 @@ package sandboxcr
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/api/v1alpha1"
@@ -33,9 +40,17 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
+	"github.com/openkruise/agents/pkg/utils/logs"
 )
 
 var _ infra.TemplateBuildProvider = (*Infra)(nil)
+
+// The st- prefix belongs to the Kubernetes Version name only.
+const buildVersionPrefix = "st-"
+
+func buildIDFromVersion(version *v1alpha1.SandboxTemplate) string {
+	return strings.TrimPrefix(version.Name, buildVersionPrefix)
+}
 
 // A scoped cache rejects reads in other namespaces. Discovery should see no
 // Builds there, while an unscoped list still covers all watched namespaces.
@@ -86,7 +101,7 @@ func (i *Infra) GetTemplateBuild(ctx context.Context, opts infra.GetTemplateBuil
 
 // getBuildVersion reads a non-deleting Build Version, of the named template when name is set.
 func (i *Infra) getBuildVersion(ctx context.Context, namespace, name, buildID string) (*v1alpha1.SandboxTemplate, error) {
-	key := client.ObjectKey{Namespace: namespace, Name: buildID}
+	key := client.ObjectKey{Namespace: namespace, Name: buildVersionPrefix + buildID}
 	version, err := i.Cache.GetVisibleSandboxTemplate(ctx, key)
 	if err != nil {
 		return nil, templateError(err, "get template build %s", buildID)
@@ -103,7 +118,7 @@ func (i *Infra) FindReadyTemplateBuild(ctx context.Context, namespace, buildID s
 		return nil, nil
 	}
 	version := &v1alpha1.SandboxTemplate{}
-	if err := i.Cache.GetClient().Get(ctx, client.ObjectKey{Namespace: namespace, Name: buildID}, version); err != nil {
+	if err := i.Cache.GetClient().Get(ctx, client.ObjectKey{Namespace: namespace, Name: buildVersionPrefix + buildID}, version); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
@@ -119,7 +134,7 @@ func (i *Infra) FindReadyTemplateBuild(ctx context.Context, namespace, buildID s
 	return &build, nil
 }
 
-func (i *Infra) ListTemplateBuildCandidates(ctx context.Context, namespace, name string) ([]infra.TemplateBuildCandidate, error) {
+func (i *Infra) ListTemplateBuildCandidates(ctx context.Context, namespace, name, tag string) ([]infra.TemplateBuildCandidate, error) {
 	if name == "" || i.outsideBuildCache(namespace) {
 		return nil, nil
 	}
@@ -131,9 +146,13 @@ func (i *Infra) ListTemplateBuildCandidates(ctx context.Context, namespace, name
 	for index := range versions {
 		version := &versions[index]
 		candidate := &candidates[index]
-		candidate.BuildID, candidate.UID = version.Name, string(version.UID)
-		candidate.CreatedAt = version.CreationTimestamp.Time
+		candidate.BuildID = buildIDFromVersion(version)
+		candidate.UID = string(version.UID)
+		candidate.AssignedAt = version.CreationTimestamp.Time
 		_, candidate.Deliverable = buildReadiness(version)
+		if candidate.Deliverable && tag != "" {
+			candidate.AssignedAt, candidate.Deliverable = templateTags(version)[tag]
+		}
 		if candidate.Deliverable {
 			candidate.CheckpointID = templateCheckpointID(version)
 		}
@@ -169,11 +188,12 @@ func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateB
 	build := infra.TemplateBuild{
 		Namespace:    version.Namespace,
 		Name:         version.Labels[v1alpha1.LabelTemplateName],
-		BuildID:      version.Name,
+		BuildID:      buildIDFromVersion(version),
 		UID:          string(version.UID),
 		CheckpointID: templateCheckpointID(version),
 		Deleting:     version.DeletionTimestamp != nil,
 		CreatedAt:    version.CreationTimestamp.Time,
+		Tags:         templateTags(version),
 	}
 	build.State, build.Deliverable = buildReadiness(version)
 	if version.Spec.Template != nil {
@@ -220,7 +240,7 @@ func templateCheckpointID(version *v1alpha1.SandboxTemplate) string {
 // getPinnedReadyVersion checks the pinned Version without writing to it.
 func getPinnedReadyVersion(ctx context.Context, c client.Client, build *infra.TemplateBuild) (*v1alpha1.SandboxTemplate, error) {
 	version := &v1alpha1.SandboxTemplate{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: build.Namespace, Name: build.BuildID}, version); err != nil {
+	if err := c.Get(ctx, client.ObjectKey{Namespace: build.Namespace, Name: buildVersionPrefix + build.BuildID}, version); err != nil {
 		return nil, templateError(err, "get template build %s", build.BuildID)
 	}
 	if _, ready := buildReadiness(version); !ready {
@@ -270,4 +290,141 @@ func validateTemplateBuildCheckpoint(version *v1alpha1.SandboxTemplate, build *i
 		return managererrors.NewError(managererrors.ErrorNotFound, "checkpoint of build %s is not consumable", build.BuildID)
 	}
 	return nil
+}
+
+// Reassigning a tag to a previous holder moves it back to that Build.
+func (i *Infra) AssignTemplateBuildTags(ctx context.Context, build infra.TemplateBuild, tags []string) error {
+	v, err := i.getBuildVersion(ctx, build.Namespace, build.Name, build.BuildID)
+	if err != nil {
+		return err
+	}
+	changed, err := i.updateBuildTags(ctx, v, tags, nil)
+	if changed {
+		tagChangeLogger(ctx, build.Namespace, build.Name, tags).Info("template tags assigned", "buildID", build.BuildID)
+	}
+	return err
+}
+
+func tagChangeLogger(ctx context.Context, namespace, name string, tags []string) klog.Logger {
+	log := klog.FromContext(ctx).WithValues("namespace", namespace, "template", name, "tagCount", len(tags))
+	// Tags are free-form. Only include the name for a single short tag.
+	if len(tags) == 1 && len(tags[0]) <= 64 {
+		log = log.WithValues("tag", logs.SanitizeValue(tags[0]))
+	}
+	return log
+}
+
+// templateTags parses the tag annotation of a Build Version. A missing or
+// malformed annotation reads as no tags; only Manager-side paths write it.
+func templateTags(v *v1alpha1.SandboxTemplate) map[string]time.Time {
+	raw := v.Annotations[sandboxtemplate.TemplateTagsAnnotation]
+	if raw == "" {
+		return nil
+	}
+	var tags map[string]time.Time
+	if err := json.Unmarshal([]byte(raw), &tags); err != nil {
+		return nil
+	}
+	return tags
+}
+
+// setTemplateTags writes a caller-owned Version. Tags assigned together share a timestamp.
+func setTemplateTags(v *v1alpha1.SandboxTemplate, held map[string]time.Time, assign []string) error {
+	if len(held) == 0 && len(assign) == 0 {
+		delete(v.Annotations, sandboxtemplate.TemplateTagsAnnotation)
+		return nil
+	}
+	if held == nil {
+		held = make(map[string]time.Time, len(assign))
+	}
+	now := time.Now()
+	for _, tag := range assign {
+		held[tag] = now
+	}
+	encoded, err := json.Marshal(held)
+	if err != nil {
+		return managererrors.WrapError(managererrors.ErrorBadRequest, err, "encode template build %s tags", buildIDFromVersion(v))
+	}
+	metav1.SetMetaDataAnnotation(&v.ObjectMeta, sandboxtemplate.TemplateTagsAnnotation, string(encoded))
+	return nil
+}
+
+// RemoveTemplateBuildTags clears every live holder, including Drafts. Clearing
+// only the latest assignment would make an older holder win again.
+func (i *Infra) RemoveTemplateBuildTags(ctx context.Context, namespace, name string, tags []string) error {
+	// An empty name or namespace would broaden the list beyond the requested group.
+	if name == "" || namespace == "" {
+		return managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", name)
+	}
+	versions, err := i.listTemplateBuilds(ctx, namespace, name)
+	if err != nil {
+		return err
+	}
+	log := tagChangeLogger(ctx, namespace, name, tags)
+	var live, updated, failed int
+	var result error
+	for idx := range versions {
+		v := &versions[idx]
+		if v.DeletionTimestamp != nil {
+			continue
+		}
+		live++
+		if v.Annotations[sandboxtemplate.TemplateTagsAnnotation] == "" {
+			continue
+		}
+		changed, err := i.updateBuildTags(ctx, v, nil, tags)
+		if err != nil && managererrors.GetErrCode(err) != managererrors.ErrorNotFound {
+			failed++
+			result = errors.Join(result, err)
+		}
+		if changed {
+			updated++
+			log.V(logs.DebugLogLevel).Info("template tags removed from build", "buildID", buildIDFromVersion(v))
+		}
+	}
+	if live == 0 {
+		return managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", name)
+	}
+	log.Info("template tag removal result", "liveBuilds", live, "updatedBuilds", updated, "failedBuilds", failed)
+	return result
+}
+
+// Count a Version only after a successful patch. Reread it only on conflict.
+func (i *Infra) updateBuildTags(ctx context.Context, initial *v1alpha1.SandboxTemplate, assign, remove []string) (bool, error) {
+	c := i.Cache.GetClient()
+	v := initial
+	changed := false
+	err := retryBuildConflict(ctx, retry.DefaultBackoff, func(ctx context.Context) error {
+		if v == nil {
+			v = &v1alpha1.SandboxTemplate{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(initial), v); err != nil {
+				return err
+			}
+			if v.UID != initial.UID || v.DeletionTimestamp != nil {
+				return managererrors.NewError(managererrors.ErrorNotFound, "template build %s no longer exists", initial.Name)
+			}
+		}
+		held := templateTags(v)
+		before := len(held)
+		for _, tag := range remove {
+			delete(held, tag)
+		}
+		if len(assign) == 0 && before == len(held) {
+			return nil
+		}
+		desired := v.DeepCopy()
+		if err := setTemplateTags(desired, held, assign); err != nil {
+			return err
+		}
+		if err := patchBuild(ctx, c, v, desired); err != nil {
+			v = nil
+			return err
+		}
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return false, templateError(err, "update tags on template build %s", buildIDFromVersion(initial))
+	}
+	return changed, nil
 }

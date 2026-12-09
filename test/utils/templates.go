@@ -19,6 +19,7 @@ package utils
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -39,13 +40,18 @@ import (
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
+// TemplateBuildID returns an ordered UUIDv4 for template fixtures.
+func TemplateBuildID(n int) string {
+	return fmt.Sprintf("%08x-0000-4000-8000-000000000000", n)
+}
+
 // NewTemplateVersion returns a submitted Build retained during deletion.
 func NewTemplateVersion(namespace, name, id string, phase api.SandboxTemplateBuildPhase, created int64) *api.SandboxTemplate {
 	resources := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("512Mi")}
 	container := corev1.Container{Name: sandboxtemplate.BuildContainerName, Image: "busybox:1.37",
 		Resources: corev1.ResourceRequirements{Requests: resources, Limits: resources.DeepCopy()}}
 	return &api.SandboxTemplate{
-		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: id, UID: types.UID(id + "-uid"),
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "st-" + id, UID: types.UID(id + "-uid"),
 			CreationTimestamp: metav1.NewTime(time.Unix(created, 0)), Labels: map[string]string{api.LabelTemplateName: name}, Finalizers: []string{"test/retain"}},
 		Spec:   api.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{container}}}},
 		Status: api.SandboxTemplateStatus{Phase: phase},

@@ -73,6 +73,12 @@ func SandboxManagerTemplateIndex() IndexFunc {
 	}
 }
 
+// BuildPoolKey uses a slash to keep build inventory separate from ordinary
+// pool names. The caller scopes the lookup to the build namespace.
+func BuildPoolKey(templateName, revision string) string {
+	return templateName + "/" + revision
+}
+
 // GetIndexFuncs defines the shared indexes for AddIndexesToCache and NewTestCache.
 func GetIndexFuncs() []IndexFunc {
 	return []IndexFunc{
@@ -89,6 +95,12 @@ func GetIndexFuncs() []IndexFunc {
 					(state == sandboxstate.Creating && sandboxobservation.ControlledBySandboxSet(sbx)) {
 					tmpl := utils.GetTemplateFromSandbox(sbx)
 					if tmpl != "" {
+						name := sbx.Annotations[agentsv1alpha1.AnnotationTemplateName]
+						revision := sbx.Labels[agentsv1alpha1.LabelTemplateHash]
+						// StartupMode is not part of the revision. Deferred stock is only for pool claims.
+						if name != "" && revision != "" && sbx.Spec.StartupMode != agentsv1alpha1.StartupModeDeferred {
+							return []string{tmpl, BuildPoolKey(name, revision)}
+						}
 						return []string{tmpl}
 					}
 				}

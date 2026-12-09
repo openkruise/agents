@@ -2,3 +2,8 @@
 - op: replace
   path: /spec/template/spec/containers/0/image
   value: agent-sandbox-controller:latest
+
+# Template Build Sandbox placeholder image
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --sandboxtemplate-placeholder-image=code-interpreter:latest

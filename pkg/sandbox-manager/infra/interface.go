@@ -227,13 +227,19 @@ type TemplateBuildProvider interface {
 	// FindReadyTemplateBuild looks up one Build by ID. It returns nil for an
 	// absent Build and a not-found error for an existing, undeliverable Build.
 	FindReadyTemplateBuild(ctx context.Context, namespace, buildID string) (*TemplateBuild, error)
-	// ListTemplateBuildCandidates returns lightweight observations for all Builds
-	// of the named template, including Builds that cannot be delivered.
-	ListTemplateBuildCandidates(ctx context.Context, namespace, name string) ([]TemplateBuildCandidate, error)
+	// ListTemplateBuildCandidates returns the group's Builds with their creation
+	// times or, for a tagged lookup, the requested tag's assignment times.
+	ListTemplateBuildCandidates(ctx context.Context, namespace, name, tag string) ([]TemplateBuildCandidate, error)
+	// AssignTemplateBuildTags refreshes each requested tag's assignment time,
+	// including when the target previously held that tag.
+	AssignTemplateBuildTags(ctx context.Context, build TemplateBuild, tags []string) error
+	// RemoveTemplateBuildTags deletes the named tags from every non-deleting
+	// Build of the template name.
+	RemoveTemplateBuildTags(ctx context.Context, namespace, name string, tags []string) error
 	// PrepareBuildSandboxForUpload returns the active Draft's verified route,
 	// including the runtime token that authorizes uploads.
 	PrepareBuildSandboxForUpload(ctx context.Context, namespace, name, token string) (*sandboxroute.Route, error)
-	// ListTemplateBuilds enumerates Build Versions, optionally restricted to a logical template name.
+	// ListTemplateBuilds lists builds, optionally filtered by template name.
 	ListTemplateBuilds(ctx context.Context, namespace, name string) ([]TemplateBuild, error)
 	// DeleteTemplateBuild requests deletion of the selected Build UID.
 	DeleteTemplateBuild(ctx context.Context, build TemplateBuild) error
