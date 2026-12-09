@@ -241,18 +241,18 @@ func parseListSandboxesRequest(r *http.Request) (ListSandboxesRequest, *web.ApiE
 			request.Metadata[key] = values[0]
 		}
 	}
-	// Raw API clients may resume from nextToken without repeating order. Keep
-	// paging in the direction stamped in the token, defaulting to newest first
-	// when the token carries no direction.
+	// Legacy tokens were issued in ascending order. Default to newest first
+	// only on a first page and keep subsequent pages in the cursor's order.
+	cursorOrder := sandboxListOrderDesc
+	if request.NextToken != "" && !pagination.CursorOrder(request.NextToken, false) {
+		cursorOrder = sandboxListOrderAsc
+	}
 	if request.Order == "" {
-		request.Order = sandboxListOrderDesc
-		if !pagination.CursorOrder(request.NextToken, true) {
-			request.Order = sandboxListOrderAsc
-		}
-	} else if err := pagination.ValidateCursorOrder(request.NextToken, request.Order != sandboxListOrderAsc); err != nil {
+		request.Order = cursorOrder
+	} else if request.NextToken != "" && request.Order != cursorOrder {
 		return request, &web.ApiError{
 			Code:    http.StatusBadRequest,
-			Message: "Invalid nextToken: " + err.Error(),
+			Message: "Invalid nextToken: cursor was issued for a different sort order",
 		}
 	}
 	return request, nil
@@ -376,7 +376,7 @@ func (sc *Controller) ListSnapshots(r *http.Request) (web.ApiResponse[[]*models.
 
 // listCheckpointsForUser lists the user's checkpoints, paginated ascending.
 // A named query instead pulls all matching checkpoints without pagination,
-// so the caller can keep the newest of concurrent alias duplicates.
+// so the caller can select the newest visible checkpoint with that alias.
 func (sc *Controller) listCheckpointsForUser(ctx context.Context, user *models.CreatedTeamAPIKey, name string, limit int, nextTokenParam string, filter func(cp infra.CheckpointInfo) bool) ([]infra.CheckpointInfo, string, error) {
 	if name != "" {
 		limit, nextTokenParam = 0, ""
@@ -386,8 +386,9 @@ func (sc *Controller) listCheckpointsForUser(ctx context.Context, user *models.C
 		User:      user.ID.String(),
 		Alias:     name,
 	}, &pagination.Paginator[infra.CheckpointInfo]{
-		Limit:     limit,
-		NextToken: nextTokenParam,
+		Limit:              limit,
+		NextToken:          nextTokenParam,
+		NormalizeCursorKey: pagination.NormalizeTimeKey,
 		GetKey: func(cp infra.CheckpointInfo) string {
 			return cp.CreationTimestamp // Sort by creation timestamp
 		},

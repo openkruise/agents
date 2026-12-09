@@ -329,7 +329,6 @@ func (m *SandboxManager) ListSandboxes(ctx context.Context, opts ListSandboxesOp
 		sandbox infra.Sandbox
 		key     string
 	}
-	const timeKeyLayout = "2006-01-02T15:04:05.000000000Z"
 	candidates := make([]listItem, 0, len(sandboxes))
 	for _, sbx := range sandboxes {
 		state, _ := sbx.GetState()
@@ -343,18 +342,19 @@ func (m *SandboxManager) ListSandboxes(ctx context.Context, opts ListSandboxesOp
 		if err != nil || claimedAt.IsZero() || (opts.StartedAfter != nil && claimedAt.Before(*opts.StartedAfter)) {
 			continue
 		}
-		if opts.Template != "" && sbx.Describe().Template != opts.Template {
+		if opts.Template != "" && sbx.GetTemplate() != opts.Template {
 			continue
 		}
-		candidates = append(candidates, listItem{sandbox: sbx, key: claimedAt.UTC().Format(timeKeyLayout)})
+		candidates = append(candidates, listItem{sandbox: sbx, key: claimedAt.UTC().Format(pagination.TimeKeyLayout)})
 	}
 	p := pagination.Paginator[listItem]{
-		Limit:        opts.Limit,
-		NextToken:    opts.NextToken,
-		Descending:   opts.Descending,
-		GetKey:       func(item listItem) string { return item.key },
-		GetUniqueKey: func(item listItem) string { return item.sandbox.GetSandboxID() },
-		Filter:       func(listItem) bool { return true },
+		Limit:              opts.Limit,
+		NextToken:          opts.NextToken,
+		NormalizeCursorKey: pagination.NormalizeTimeKey,
+		Descending:         opts.Descending,
+		GetKey:             func(item listItem) string { return item.key },
+		GetUniqueKey:       func(item listItem) string { return item.sandbox.GetSandboxID() },
+		Filter:             func(listItem) bool { return true },
 	}
 	items, nextToken := p.Apply(candidates)
 	page := make([]infra.SandboxInfo, len(items))

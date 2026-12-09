@@ -292,6 +292,8 @@ type Sandbox interface {
 	// ClaimTimeKey returns the raw persisted claim-time string used as a
 	// pagination sort key; unlike SandboxInfo.ClaimTime, it is not parsed.
 	ClaimTimeKey() string
+	// GetTemplate returns the template name for filtering before projection.
+	GetTemplate() string
 	// MatchesMetadata reports whether the instance matches a metadata filter.
 	// Each backend defines matching against its persisted metadata; the
 	// OpenKruise compatibility behavior is annotation-only and treats a

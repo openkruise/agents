@@ -1761,6 +1761,10 @@ func TestSandboxManager_ListSandboxes(t *testing.T) {
 	const firstKey = "2026-01-01T00:00:00Z"
 	const laterKey = "2026-01-02T00:00:00Z"
 	for name, key := range map[string]string{"aaa-sandbox": laterKey, "bbb-sandbox": firstKey, "ccc-sandbox": firstKey, "no-key": ""} {
+		template := "base"
+		if name == "aaa-sandbox" {
+			template = "other"
+		}
 		sbx := &agentsv1alpha1.Sandbox{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
@@ -1771,6 +1775,7 @@ func TestSandboxManager_ListSandboxes(t *testing.T) {
 				},
 				Labels: map[string]string{
 					agentsv1alpha1.LabelSandboxIsClaimed: "true",
+					agentsv1alpha1.LabelSandboxTemplate:  template,
 				},
 				CreationTimestamp: metav1.Now(),
 			},
@@ -1829,6 +1834,24 @@ func TestSandboxManager_ListSandboxes(t *testing.T) {
 		assert.Equal(t, "aaa-sandbox", page[0].Name)
 		assert.Empty(t, nextToken)
 		assert.Equal(t, []string{"aaa-sandbox"}, described)
+	})
+
+	t.Run("template filter projects only the current page", func(t *testing.T) {
+		described = nil
+		page, nextToken, err := manager.ListSandboxes(t.Context(), ListSandboxesOptions{Scope: scope, Template: "base", Limit: 1})
+		require.NoError(t, err)
+		require.Len(t, page, 1)
+		assert.Equal(t, "bbb-sandbox", page[0].Name)
+		assert.Equal(t, []string{"bbb-sandbox"}, described)
+		require.True(t, pagination.ValidStableToken(nextToken))
+
+		described = nil
+		page, nextToken, err = manager.ListSandboxes(t.Context(), ListSandboxesOptions{Scope: scope, Template: "base", Limit: 2, NextToken: nextToken})
+		require.NoError(t, err)
+		require.Len(t, page, 1)
+		assert.Equal(t, "ccc-sandbox", page[0].Name)
+		assert.Equal(t, []string{"ccc-sandbox"}, described)
+		assert.Empty(t, nextToken)
 	})
 }
 
