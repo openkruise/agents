@@ -94,6 +94,85 @@ func TestRebindingCompletesInSingleReconcile(t *testing.T) {
 	}
 }
 
+func TestRebindingAdoptsActiveCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		addNew, fullSource, targetConflict bool
+		wantWrites                         []string
+	}{
+		{name: "full source", fullSource: true, wantWrites: []string{"target", "source"}},
+		{name: "mixed batch", addNew: true, wantWrites: []string{"source", "target", "source"}},
+		{name: "clean active copy to free journal space", addNew: true, fullSource: true, wantWrites: []string{"target", "source", "source", "target", "source"}},
+		{name: "target changed before confirmation", fullSource: true, targetConflict: true, wantWrites: []string{"target"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The new record sorts first so a full journal must not hide the recoverable record.
+			const newID, activeID = "0000000000000000000001", "0000000000000000000002"
+			parent := serving(1)
+			source, target := member(parent, "source"), member(parent, "target")
+			readyRetentionMember(target)
+			moving := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving}
+			active := sessionbinding.Record{CreatedAt: moving.CreatedAt}
+			sourceRecords := sessionbinding.Bindings{activeID: moving}
+			if tc.addNew {
+				sourceRecords[newID] = moving
+			}
+			var err error
+			source.Annotations, err = sessionbinding.Encode(map[string]string{sessionbinding.StateAnnotation: stateDraining}, sourceRecords)
+			require.NoError(t, err)
+			if tc.fullSource {
+				const key = "example.com/padding"
+				free := sessionbinding.MaxAnnotationBytes - len(key)
+				for k, v := range source.Annotations {
+					free -= len(k) + len(v)
+				}
+				source.Annotations[key] = strings.Repeat("x", free)
+			}
+			target.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{activeID: active})
+			require.NoError(t, err)
+			var writes []string
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source, target).
+				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					writes = append(writes, obj.GetName())
+					if tc.targetConflict && obj.GetName() == target.Name {
+						return apierrors.NewConflict(agents.Resource("sandboxes"), target.Name, errors.New("stale target"))
+					}
+					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					if obj.GetName() == source.Name {
+						records, err := sessionbinding.Decode(obj.GetAnnotations())
+						require.NoError(t, err)
+						require.Empty(t, records[activeID].TargetSandboxUID)
+					}
+					return nil
+				}}).Build()
+			var snapshot agents.SandboxList
+			require.NoError(t, c.List(t.Context(), &snapshot))
+			_, _, err = NewReconciler(c).reconcileRebindings(t.Context(), parent, snapshot.Items)
+			require.Equal(t, tc.wantWrites, writes)
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(source), source))
+			remaining, decodeErr := sessionbinding.Decode(source.Annotations)
+			require.NoError(t, decodeErr)
+			if tc.targetConflict {
+				require.True(t, apierrors.IsConflict(err))
+				require.Equal(t, sourceRecords, remaining)
+				return
+			}
+			require.NoError(t, err)
+			require.Empty(t, remaining)
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(target), target))
+			got, err := sessionbinding.Decode(target.Annotations)
+			require.NoError(t, err)
+			want := sessionbinding.Bindings{activeID: active}
+			if tc.addNew {
+				want[newID] = active
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
+
 func TestRebindingUnknownWriteRecovery(t *testing.T) {
 	for _, loseAt := range []int{1, 2, 3} {
 		t.Run(fmt.Sprintf("lost patch %d", loseAt), func(t *testing.T) {

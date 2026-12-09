@@ -435,6 +435,7 @@ type bindingMigration struct {
 	parent         *agents.SessionService
 	source, target *agents.Sandbox
 	records        sessionbinding.Bindings
+	sourceJournal  sessionbinding.Bindings
 	bindings       map[*agents.Sandbox]sessionbinding.Bindings
 	staleMembers   map[*agents.Sandbox]bool
 	changed        bool
@@ -445,6 +446,7 @@ func (m *bindingMigration) planBatch(ctx context.Context, ids []string) error {
 	m.records = make(sessionbinding.Bindings)
 	sourceRecords := maps.Clone(m.bindings[m.source])
 	var targetRecords sessionbinding.Bindings
+	var journalErr error
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -465,26 +467,35 @@ func (m *bindingMigration) planBatch(ctx context.Context, ids []string) error {
 			continue
 		}
 		if m.target == nil {
-			m.target = target
 			targetRecords = maps.Clone(m.bindings[target])
 		}
-		_, alreadyActive := targetRecords[id]
-		if !alreadyActive && !m.canAcceptBinding(target, targetRecords, id, record) {
+		if _, alreadyActive := targetRecords[id]; alreadyActive {
+			// The target already holds the durable Active copy. Adding its UID to
+			// the source can exhaust the annotation budget and block cleanup forever.
+			// reconcile still confirms the target at its UID/RV before removing this record.
+			m.target = target
+			m.records[id] = record
+			continue
+		}
+		if !m.canAcceptBinding(target, targetRecords, id, record) {
 			continue
 		}
 		intent := record
 		intent.TargetSandboxUID = string(target.UID)
 		sourceRecords[id] = intent
 		if _, err := sessionbinding.Encode(m.source.Annotations, sourceRecords); err != nil {
-			if len(m.records) != 0 {
-				break // Commit the smaller batch before extending its journal.
-			}
-			return fmt.Errorf("record migration target on member %s: %w", m.source.Name, err)
+			sourceRecords[id] = record
+			journalErr = fmt.Errorf("record migration target on member %s: %w", m.source.Name, err)
+			// A later Active copy can still be cleaned up and free source space.
+			continue
 		}
-		if !alreadyActive {
-			targetRecords[id] = sessionbinding.Record{CreatedAt: record.CreatedAt}
-		}
+		m.sourceJournal = sourceRecords
+		m.target = target
+		targetRecords[id] = sessionbinding.Record{CreatedAt: record.CreatedAt}
 		m.records[id] = record
+	}
+	if len(m.records) == 0 {
+		return journalErr
 	}
 	return nil
 }
@@ -545,25 +556,17 @@ func (m *bindingMigration) selectTarget(id string, record sessionbinding.Record)
 }
 
 func (m *bindingMigration) reconcile(ctx context.Context) error {
-	if err := m.ensureTargetRecorded(ctx); err != nil {
-		return err
+	if m.sourceJournal != nil {
+		// Fence new target writes with the source UID/RV even when retrying an existing hint.
+		if err := m.patchAndObserve(ctx, m.source, m.sourceJournal); err != nil {
+			return err
+		}
 	}
 	active, err := m.ensureTargetActive(ctx)
 	if err != nil || !active {
 		return err
 	}
 	return m.cleanupSource(ctx)
-}
-
-func (m *bindingMigration) ensureTargetRecorded(ctx context.Context) error {
-	next := maps.Clone(m.bindings[m.source])
-	for id, record := range m.records {
-		record.TargetSandboxUID = string(m.target.UID)
-		next[id] = record
-	}
-	// Persist the whole batch before any target write. Even unchanged hints
-	// require source UID/RV confirmation after restart or leader handoff.
-	return m.patchAndObserve(ctx, m.source, next)
 }
 
 func (m *bindingMigration) ensureTargetActive(ctx context.Context) (bool, error) {

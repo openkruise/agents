@@ -190,7 +190,8 @@ Any Manager allocates, synchronizes bindings with peers, and publishes routes. G
 | Running, Ready, initialized | Reuse | Reuse | Allocate if capacity exists |
 | Paused / normal Resuming | Resume original | Resume original | Commit after a resumable Paused candidate wakes |
 | Creating / incomplete Claim | Wait for selected preparation | Wait for selected preparation | Do not commit |
-| Ordinary NotReady, Failed, Succeeded, Deleting | 502; retain binding | 502; retain binding | Do not allocate |
+| Ordinary NotReady, Failed or Succeeded, before retirement | 502 while unavailable, retain binding | 502 while unavailable, retain binding | Do not allocate |
+| Draining or deleting | Migrate the binding and preserve the Session ID | Retain the binding until release or expiry | Do not allocate |
 
 ```mermaid
 sequenceDiagram
@@ -314,7 +315,7 @@ Controller permits one HPA and validates capacity, metric/selector, target, zero
 
 Zero tolerance requires cluster support (default beta in Kubernetes 1.35), handles small gaps, and prevents surge entering the target through tolerance. `/scale` reports actual members, including surge, in `status.replicas`; propagate selector `agents.kruise.io/session-service-uid=<UID>` to Pods. Other status fields are `readyReplicas`, `currentRevision`, `updateRevision`, `replicasByRevision`, and `conditions`. See [HPA tolerance](https://v1-35.docs.kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#tolerance).
 
-Creating, Ready, Paused, Resuming and ordinary NotReady count as replicas; replace terminal/Deleting within target. Terminal Strict records stay outside P/Q. Scale-down deletes only empty instances; `agents.kruise.io/sandbox-deletion-cost: "-10"` orders candidates and is removed on binding. Eligibility and DELETE UID/RV checks share a snapshot; recheck conflicts. Bound instances above target cause `ScaleDownBlocked`; schedulers change HPA `minReplicas` for timed capacity.
+Creating, Ready, Paused, Resuming and ordinary NotReady count as replicas; replace terminal/Deleting within target. Terminal Strict records stay outside P/Q. For planned scale-down the controller first marks the selected member draining, then waits for its bindings to clear before issuing a UID/RV-guarded DELETE. While waiting it reports `DrainBlocked`. Schedulers can change HPA `minReplicas` for timed capacity.
 
 ### Flow 4: Rolling Updates
 
@@ -341,19 +342,23 @@ sequenceDiagram
     C->>C: Persist revision and Updating
     C->>N: Create replacement within surge
     N-->>C: Ready
-    C->>O: Delete eligible old member
-    O-->>M: Deletion observed
-    M-->>G: Route dead
-    G->>M: Next request with removed binding: 404<br/>Empty header: create
-    M->>N: CAS new Session binding when capacity allows
-    M-->>G: Route or bounded wait / 503
+    C->>O: Mark draining
+    O-->>M: Exclude from new allocations
+    alt BestEffort
+        C->>N: Migrate bindings and confirm Active copies
+        C->>O: Remove confirmed source records
+    else Strict
+        G->>O: Route existing Sessions while available
+        C->>C: Wait for Close or expiry to clear bindings
+    end
+    C->>O: Delete after observing empty bindings
     C->>C: Repeat until only new members, Ready count meets D
     C-->>M: Resume normal demand
 ```
 
-Ordinary NotReady does not trigger BestEffort migration. Migration before upgrade or scale-down deletion is a separate change. Once old CRs/records disappear, the old ID returns 404; an empty header creates a different Session. Capacity waits are bounded or return 503; maxReplicas, resources, or unhealthy templates can block progress.
+Ordinary NotReady retains bindings under both policies. During planned rollout or scale-down, draining excludes the old member from new allocations. BestEffort migrates existing Sessions with their original IDs as destination capacity becomes available.
 
-Strict bindings block replacement with `UpdateBlocked`; Close or expiry is required before upgrading, then use new IDs.
+Strict bindings stay on the old member and existing Sessions can still route to it while it can serve traffic. The controller reports `DrainBlocked` with reason `SessionExpiryPending` until Close or expiry clears the bindings, then deletes the member. A released Session ID returns 404. If an external actor deletes a Sandbox first, the retention finalizer preserves its CR and bindings for cleanup. Its Pod can already be terminating.
 
 ### Flow 5: Binding Synchronization
 
@@ -379,8 +384,8 @@ Preserve SandboxSet/SandboxClaim/SandboxService compatibility. Deploy CRD/RBAC â
 | Scope | Coverage |
 | --- | --- |
 | Protocol and binding | ID/auth boundaries, concurrent empty-header creation and same-ID rebinding, Get/List/Close, conflicts/unknown outcomes, 512 generated IDs and annotation budgets. |
-| Routing and lifecycle | Strict/BestEffort states, slow responses, Pause/expiry during execution, late activity, unknown-ID 404 after Close/expiry/member deletion. |
-| Scaling and updates | Local Q lifecycle/zeroes for both request types, sums/overcounts, missing metrics, small gaps, empty-only scale-down, rollout dedup without double-counting rebind waiters, Strict blocking. |
+| Routing and lifecycle | Strict/BestEffort states, slow responses, Pause/expiry during execution, late activity, 404 for released IDs and continued routing for migrated IDs. |
+| Scaling and updates | Local Q lifecycle/zeroes for both request types, sums/overcounts, missing metrics, small gaps, drain before deletion, rollout dedup without double-counting rebind waiters, Strict routing until expiry or release. |
 | Binding synchronization | Multi-entry allocation, reordered/missed events, restart scans, preserving other Sessions/Sandboxes. |
 
 ## Implementation History

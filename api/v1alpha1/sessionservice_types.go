@@ -54,11 +54,12 @@ type SessionServiceSpec struct {
 }
 
 type SessionServiceSessionPolicy struct {
-	// Affinity controls reuse of an existing Session binding. BestEffort may
-	// reallocate an unavailable target; Strict keeps an existing binding even
-	// when its target is unavailable. Deleting the Sandbox CR removes its bindings;
-	// later requests with that Session ID return 404. An absent or empty Session ID
-	// creates a new Session identity and binding.
+	// Affinity controls how existing Session bindings are handled. Both policies
+	// retain bindings when a Sandbox is temporarily NotReady. When a member
+	// drains or retires, BestEffort migrates its bindings to available targets.
+	// Strict retains them on the original member until expiry or explicit release.
+	// The retention finalizer preserves binding records during Sandbox deletion.
+	// An absent or empty Session ID creates a new Session identity and binding.
 	// +kubebuilder:default=BestEffort
 	// +kubebuilder:validation:Enum=BestEffort;Strict
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="affinity is immutable"
