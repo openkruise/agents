@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -547,8 +548,8 @@ func TestConfigParserParse(t *testing.T) {
 			if got := fc.GetSandboxPortHeader(); got != tt.wantPortHeader {
 				t.Errorf("SandboxPortHeader = %q, want %q", got, tt.wantPortHeader)
 			}
-			if fc.DefaultPort != tt.wantDefaultPort && tt.wantDefaultPort != "" {
-				t.Errorf("DefaultPort = %q, want %q", fc.DefaultPort, tt.wantDefaultPort)
+			if got := strconv.Itoa(fc.GetDefaultPort()); got != tt.wantDefaultPort && tt.wantDefaultPort != "" {
+				t.Errorf("DefaultPort = %q, want %q", got, tt.wantDefaultPort)
 			}
 			if fc.EnableAuth != tt.wantEnableAuth {
 				t.Errorf("EnableAuth = %v, want %v", fc.EnableAuth, tt.wantEnableAuth)
@@ -690,6 +691,116 @@ func TestConfigParserMergeJWT(t *testing.T) {
 	}
 	if merged.jwtAuthManager != manager {
 		t.Error("merged JWT manager was not preserved")
+	}
+}
+
+// TestConfigParserMergeParsedRouteConfig drives the Envoy path: Parse the
+// listener config with callbacks, Parse the virtual host and route configs
+// without them, then Merge them in that order. A route config must override
+// only the values it sets. The existing Merge tables build Config values
+// directly and so cannot reproduce the defaults that Parse fills in.
+func TestConfigParserMergeParsedRouteConfig(t *testing.T) {
+	listenerValues := map[string]any{
+		"sandbox-header-name":    "x-listener-sbx",
+		"host-header-name":       "X-Listener-Host",
+		"sandbox-port-header":    "x-listener-port",
+		"default-port":           "8080",
+		"enable-wake-on-traffic": true,
+		"wake-timeout-seconds":   300,
+	}
+
+	tests := []struct {
+		name              string
+		vhostValues       map[string]any
+		routeValues       map[string]any
+		nilRouteValue     bool
+		wantSandboxHeader string
+		wantHostHeader    string
+		wantPortHeader    string
+		wantDefaultPort   int
+		wantEnableAuth    bool
+		wantWakeTimeout   int
+	}{
+		{
+			name:              "route config without value keeps listener values",
+			nilRouteValue:     true,
+			wantSandboxHeader: "x-listener-sbx",
+			wantHostHeader:    "X-Listener-Host",
+			wantPortHeader:    "x-listener-port",
+			wantDefaultPort:   8080,
+			wantWakeTimeout:   300,
+		},
+		{
+			name:              "empty route config keeps listener values",
+			routeValues:       map[string]any{},
+			wantSandboxHeader: "x-listener-sbx",
+			wantHostHeader:    "X-Listener-Host",
+			wantPortHeader:    "x-listener-port",
+			wantDefaultPort:   8080,
+			wantWakeTimeout:   300,
+		},
+		{
+			name:              "route enable-auth keeps other listener values",
+			routeValues:       map[string]any{"enable-auth": true},
+			wantSandboxHeader: "x-listener-sbx",
+			wantHostHeader:    "X-Listener-Host",
+			wantPortHeader:    "x-listener-port",
+			wantDefaultPort:   8080,
+			wantEnableAuth:    true,
+			wantWakeTimeout:   300,
+		},
+		{
+			name: "route values override only the fields they set",
+			routeValues: map[string]any{
+				"sandbox-header-name": "x-route-sbx",
+				"default-port":        "9090",
+			},
+			wantSandboxHeader: "x-route-sbx",
+			wantHostHeader:    "X-Listener-Host",
+			wantPortHeader:    "x-listener-port",
+			wantDefaultPort:   9090,
+			wantWakeTimeout:   300,
+		},
+		{
+			name:              "empty route config keeps virtual host values",
+			vhostValues:       map[string]any{"host-header-name": "X-Vhost-Host"},
+			routeValues:       map[string]any{},
+			wantSandboxHeader: "x-listener-sbx",
+			wantHostHeader:    "X-Vhost-Host",
+			wantPortHeader:    "x-listener-port",
+			wantDefaultPort:   8080,
+			wantWakeTimeout:   300,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := &ConfigParser{}
+			parent, err := parser.Parse(typedFilterConfig(t, listenerValues), &fakeConfigCallbackHandler{})
+			require.NoError(t, err)
+			if tt.vhostValues != nil {
+				vhost, err := parser.Parse(typedFilterConfig(t, tt.vhostValues), nil)
+				require.NoError(t, err)
+				parent = parser.Merge(parent, vhost)
+			}
+
+			routeInput := typedFilterConfig(t, tt.routeValues)
+			if tt.nilRouteValue {
+				routeInput, err = anypb.New(&v3.TypedStruct{})
+				require.NoError(t, err)
+			}
+			route, err := parser.Parse(routeInput, nil)
+			require.NoError(t, err)
+
+			merged := parser.Merge(parent, route).(*FilterConfig)
+			assert.Equal(t, tt.wantSandboxHeader, merged.GetSandboxHeaderName())
+			assert.Equal(t, tt.wantHostHeader, merged.GetHostHeaderName())
+			assert.Equal(t, tt.wantPortHeader, merged.GetSandboxPortHeader())
+			assert.Equal(t, tt.wantDefaultPort, merged.GetDefaultPort())
+			assert.Equal(t, tt.wantEnableAuth, merged.EnableAuth)
+			assert.True(t, merged.EnableWakeOnTraffic)
+			assert.Equal(t, tt.wantWakeTimeout, merged.GetWakeTimeoutSeconds())
+		})
 	}
 }
 
