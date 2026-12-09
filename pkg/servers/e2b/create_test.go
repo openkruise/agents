@@ -41,6 +41,7 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -50,6 +51,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
+	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
 	"github.com/openkruise/agents/pkg/utils"
@@ -866,6 +868,7 @@ func TestParseCreateSandboxRequest(t *testing.T) {
 				{"name":"pv-oss-002","path":"/models"}
 			]
 		}`
+		ctrl := &Controller{maxTimeout: 3600}
 		req := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(body))
 		got, apiErr := ctrl.parseCreateSandboxRequest(req)
 		require.Nil(t, apiErr)
@@ -874,12 +877,9 @@ func TestParseCreateSandboxRequest(t *testing.T) {
 		assert.Equal(t, "/data", got.VolumeMounts[0].Path)
 		assert.Equal(t, "pv-oss-002", got.VolumeMounts[1].Name)
 		assert.Equal(t, "/models", got.VolumeMounts[1].Path)
-		// Verify CSIMount configs are populated
-		require.Len(t, got.Extensions.CSIMount.MountConfigs, 2)
-		assert.Equal(t, "pv-nas-001", got.Extensions.CSIMount.MountConfigs[0].PvName)
-		assert.Equal(t, "/data", got.Extensions.CSIMount.MountConfigs[0].MountPath)
-		assert.Equal(t, "pv-oss-002", got.Extensions.CSIMount.MountConfigs[1].PvName)
-		assert.Equal(t, "/models", got.Extensions.CSIMount.MountConfigs[1].MountPath)
+		// CSI mount configs are merged later by mergeVolumeMounts, which
+		// resolves volume names to volume IDs.
+		assert.Empty(t, got.Extensions.CSIMount.MountConfigs)
 	})
 
 	t.Run("autoResume parsed from JSON body", func(t *testing.T) {
@@ -955,58 +955,258 @@ func TestParseCreateSandboxRequest(t *testing.T) {
 		assert.Empty(t, got.VolumeMounts)
 		assert.Empty(t, got.Extensions.CSIMount.MountConfigs)
 	})
+}
 
-	t.Run("volumeMounts and single csi volume metadata conflict", func(t *testing.T) {
-		// When both volumeMounts and single csi volume metadata are specified,
-		// single csi volume metadata takes precedence (overwrites volumeMounts)
-		body := `{
-			"templateID":"t1",
-			"metadata":{
-				"` + models.ExtensionKeyClaimWithCSIMount_VolumeName + `":"oss-pv-sandbox-system",
-				"` + models.ExtensionKeyClaimWithCSIMount_MountPoint + `":"/data-oss",
-				"` + models.ExtensionKeyClaimWithCSIMount_SubPath + `":"data-subPath"
+func TestMergeVolumeMounts(t *testing.T) {
+	controller, _, teardown := Setup(t)
+	defer teardown()
+
+	user := &models.CreatedTeamAPIKey{
+		ID:   keys.AdminKeyID,
+		Key:  InitKey,
+		Name: "test-user",
+	}
+
+	// Volumes are referenced by name in volumeMounts; the merge must resolve
+	// them to volume IDs (the underlying PV names).
+	fc := getTestCRClient(controller)
+	for _, pvc := range []*corev1.PersistentVolumeClaim{
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "harness-data",
+				Namespace: "sandbox-system",
+				Annotations: map[string]string{
+					v1alpha1.AnnotationOwner: user.ID.String(),
+				},
 			},
-			"volumeMounts":[
-				{"name":"volume-pv","path":"/volume-path"}
-			]
-		}`
-		req := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(body))
-		got, apiErr := ctrl.parseCreateSandboxRequest(req)
-		require.Nil(t, apiErr)
-		// single csi volume metadata should override volumeMounts
-		require.Len(t, got.Extensions.CSIMount.MountConfigs, 1)
-		assert.Equal(t, "oss-pv-sandbox-system", got.Extensions.CSIMount.MountConfigs[0].PvName)
-		assert.Equal(t, "/data-oss", got.Extensions.CSIMount.MountConfigs[0].MountPath)
-		assert.Equal(t, "data-subPath", got.Extensions.CSIMount.MountConfigs[0].SubPath)
-		// volumeMounts should still be parsed
-		require.Len(t, got.VolumeMounts, 1)
-		assert.Equal(t, "volume-pv", got.VolumeMounts[0].Name)
-	})
+			Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-data-001"},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "model-weights",
+				Namespace: "sandbox-system",
+				Annotations: map[string]string{
+					v1alpha1.AnnotationOwner: user.ID.String(),
+				},
+			},
+			Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-models-002"},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		},
+	} {
+		require.NoError(t, fc.Create(t.Context(), pvc))
+	}
+	// A PV without a bound PVC is not a volume and must not resolve.
+	require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-unclaimed"},
+	}))
+	// A PVC that has not bound a PV yet is not a volume and must not resolve.
+	require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pending-volume",
+			Namespace: "sandbox-system",
+			Annotations: map[string]string{
+				v1alpha1.AnnotationOwner: user.ID.String(),
+			},
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
+	}))
 
-	t.Run("volumeMounts and multi csi volume metadata conflict", func(t *testing.T) {
-		// When both volumeMounts and metadata csi-volume-config are specified,
-		// metadata csi-volume-config takes precedence (overwrites volumeMounts)
-		csiConfig := `[{"pvName":"metadata-pv","mountPath":"/metadata-path","subPath":"sub","readOnly":true}]`
-		body := `{
-			"templateID":"t1",
-			"metadata":{"` + models.ExtensionKeyClaimWithCSIMount_MountConfig + `":` + fmt.Sprintf("%q", csiConfig) + `},
-			"volumeMounts":[
-				{"name":"volume-pv","path":"/volume-path"}
-			]
-		}`
-		req := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(body))
-		got, apiErr := ctrl.parseCreateSandboxRequest(req)
-		require.Nil(t, apiErr)
-		// metadata csi-volume-config should override volumeMounts
-		require.Len(t, got.Extensions.CSIMount.MountConfigs, 1)
-		assert.Equal(t, "metadata-pv", got.Extensions.CSIMount.MountConfigs[0].PvName)
-		assert.Equal(t, "/metadata-path", got.Extensions.CSIMount.MountConfigs[0].MountPath)
-		assert.Equal(t, "sub", got.Extensions.CSIMount.MountConfigs[0].SubPath)
-		assert.True(t, got.Extensions.CSIMount.MountConfigs[0].ReadOnly)
-		// volumeMounts should still be parsed
-		require.Len(t, got.VolumeMounts, 1)
-		assert.Equal(t, "volume-pv", got.VolumeMounts[0].Name)
+	tests := []struct {
+		name        string
+		body        string
+		wantConfigs []agentsv1alpha1.CSIMountConfig
+		expectError string
+		errorCode   int
+	}{
+		{
+			name: "volume names resolve to volume IDs on append",
+			body: `{
+				"templateID":"t1",
+				"volumeMounts":[
+					{"name":"harness-data","path":"/data"},
+					{"name":"model-weights","path":"/models"}
+				]
+			}`,
+			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+				{PvName: "pv-data-001", MountPath: "/data"},
+				{PvName: "pv-models-002", MountPath: "/models"},
+			},
+		},
+		{
+			name: "merge with single csi volume metadata",
+			body: `{
+				"templateID":"t1",
+				"metadata":{
+					"` + models.ExtensionKeyClaimWithCSIMount_VolumeName + `":"oss-pv-sandbox-system",
+					"` + models.ExtensionKeyClaimWithCSIMount_MountPoint + `":"/data-oss",
+					"` + models.ExtensionKeyClaimWithCSIMount_SubPath + `":"data-subPath"
+				},
+				"volumeMounts":[
+					{"name":"model-weights","path":"/volume-path"}
+				]
+			}`,
+			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+				{PvName: "oss-pv-sandbox-system", MountPath: "/data-oss", SubPath: "data-subPath"},
+				{PvName: "pv-models-002", MountPath: "/volume-path"},
+			},
+		},
+		{
+			name: "conflict on same mountPath keeps metadata",
+			body: `{
+				"templateID":"t1",
+				"metadata":{"` + models.ExtensionKeyClaimWithCSIMount_MountConfig + `":` + fmt.Sprintf("%q", `[{"pvName":"metadata-pv","mountPath":"/data","subPath":"sub","readOnly":true}]`) + `},
+				"volumeMounts":[
+					{"name":"harness-data","path":"/data"},
+					{"name":"model-weights","path":"/models"}
+				]
+			}`,
+			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+				{PvName: "metadata-pv", MountPath: "/data", SubPath: "sub", ReadOnly: true},
+				{PvName: "pv-models-002", MountPath: "/models"},
+			},
+		},
+		{
+			name: "metadata without pvName borrows resolved volume ID",
+			body: `{
+				"templateID":"t1",
+				"metadata":{"` + models.ExtensionKeyClaimWithCSIMount_MountConfig + `":` + fmt.Sprintf("%q", `[{"mountPath":"/data","subPath":"sub","readOnly":true}]`) + `},
+				"volumeMounts":[
+					{"name":"harness-data","path":"/data"}
+				]
+			}`,
+			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+				{PvName: "pv-data-001", MountPath: "/data", SubPath: "sub", ReadOnly: true},
+			},
+		},
+		{
+			name: "metadata without pvName mixes backfill and appended paths",
+			body: `{
+				"templateID":"t1",
+				"metadata":{"` + models.ExtensionKeyClaimWithCSIMount_MountConfig + `":` + fmt.Sprintf("%q", `[{"mountPath":"/data"},{"pvName":"metadata-pv","mountPath":"/models"}]`) + `},
+				"volumeMounts":[
+					{"name":"harness-data","path":"/data"},
+					{"name":"model-weights","path":"/extra"}
+				]
+			}`,
+			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+				{PvName: "pv-data-001", MountPath: "/data"},
+				{PvName: "metadata-pv", MountPath: "/models"},
+				{PvName: "pv-models-002", MountPath: "/extra"},
+			},
+		},
+		{
+			name: "PV without PVC is not resolvable as a volume name",
+			body: `{
+				"templateID":"t1",
+				"volumeMounts":[
+					{"name":"pv-unclaimed","path":"/data"}
+				]
+			}`,
+			expectError: `volume "pv-unclaimed" not found`,
+			errorCode:   http.StatusBadRequest,
+		},
+		{
+			name: "unknown volume name rejected",
+			body: `{
+				"templateID":"t1",
+				"volumeMounts":[
+					{"name":"no-such-volume","path":"/data"}
+				]
+			}`,
+			expectError: `volume "no-such-volume" not found`,
+			errorCode:   http.StatusBadRequest,
+		},
+		{
+			name: "unbound PVC name rejected",
+			body: `{
+				"templateID":"t1",
+				"volumeMounts":[
+					{"name":"pending-volume","path":"/data"}
+				]
+			}`,
+			expectError: `volume "pending-volume" not found`,
+			errorCode:   http.StatusBadRequest,
+		},
+		{
+			name: "metadata without pvName cannot borrow an unbound volume",
+			body: `{
+				"templateID":"t1",
+				"metadata":{"` + models.ExtensionKeyClaimWithCSIMount_MountConfig + `":` + fmt.Sprintf("%q", `[{"mountPath":"/data"}]`) + `},
+				"volumeMounts":[
+					{"name":"pending-volume","path":"/data"}
+				]
+			}`,
+			expectError: `volume "pending-volume" not found`,
+			errorCode:   http.StatusBadRequest,
+		},
+		{
+			name: "metadata without pvName and no matching mount rejected",
+			body: `{
+				"templateID":"t1",
+				"metadata":{"` + models.ExtensionKeyClaimWithCSIMount_MountConfig + `":` + fmt.Sprintf("%q", `[{"mountPath":"/data","subPath":"sub"}]`) + `},
+				"volumeMounts":[
+					{"name":"harness-data","path":"/other"}
+				]
+			}`,
+			expectError: `csi mount config at mountPath "/data" has no pvName and no matching volumeMount`,
+			errorCode:   http.StatusBadRequest,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(tt.body))
+			got, apiErr := controller.parseCreateSandboxRequest(req)
+			require.Nil(t, apiErr)
+			apiErr = controller.mergeVolumeMounts(t.Context(), &got, user)
+			if tt.expectError != "" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tt.errorCode, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tt.expectError)
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Equal(t, tt.wantConfigs, got.Extensions.CSIMount.MountConfigs)
+		})
+	}
+}
+
+// listFailingCacheProvider overrides only GetClient so Infra reads hit the
+// injected client while every other cache behavior stays real.
+type listFailingCacheProvider struct {
+	cache.Provider
+	client ctrlclient.Client
+}
+
+func (p *listFailingCacheProvider) GetClient() ctrlclient.Client { return p.client }
+
+func TestMergeVolumeMountsListVolumesError(t *testing.T) {
+	controller, _, teardown := setupWithInfraCache(t, nil, func(p cache.Provider) cache.Provider {
+		failingClient := interceptor.NewClient(p.GetClient().(ctrlclient.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+				if _, ok := list.(*corev1.PersistentVolumeClaimList); ok {
+					return apierrors.NewInternalError(fmt.Errorf("injected PVC list failure"))
+				}
+				return c.List(ctx, list, opts...)
+			},
+		})
+		return &listFailingCacheProvider{Provider: p, client: failingClient}
 	})
+	defer teardown()
+
+	user := &models.CreatedTeamAPIKey{
+		ID:   keys.AdminKeyID,
+		Key:  InitKey,
+		Name: "test-user",
+	}
+	request := &models.NewSandboxRequest{
+		VolumeMounts: []models.VolumeMount{{Name: "harness-data", Path: "/data"}},
+	}
+	apiErr := controller.mergeVolumeMounts(t.Context(), request, user)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+	assert.Contains(t, apiErr.Message, "Failed to list volumes")
 }
 
 func TestBasicSandboxCreateModifier(t *testing.T) {

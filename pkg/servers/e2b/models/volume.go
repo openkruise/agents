@@ -26,12 +26,19 @@ import (
 type Volume struct {
 	Name     string `json:"name"`     // PVC Name (e.g., harness-data)
 	VolumeID string `json:"volumeID"` // Underlying PV Name (e.g., d-bp1j7dd96qrivw02u7gy)
+	// Token is reserved for a volume access credential; always empty for now.
+	Token string `json:"token"`
 }
 
 // NewVolumeRequest represents the request to create a volume.
 type NewVolumeRequest struct {
 	Name       string           `json:"name"`
 	Extensions VolumeExtensions `json:"-"`
+}
+
+// ConnectVolumeRequest references an existing PersistentVolume by name.
+type ConnectVolumeRequest struct {
+	Name string `json:"name"`
 }
 
 // VolumeExtensions holds parsed extension parameters from headers.

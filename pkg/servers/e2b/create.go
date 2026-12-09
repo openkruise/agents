@@ -94,6 +94,9 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	if parseErr != nil {
 		return web.ApiResponse[*models.Sandbox]{}, parseErr
 	}
+	if mergeErr := sc.mergeVolumeMounts(ctx, &request, user); mergeErr != nil {
+		return web.ApiResponse[*models.Sandbox]{}, mergeErr
+	}
 	domain, apiErr := sc.resolveSandboxDomain(r)
 	if apiErr != nil {
 		return web.ApiResponse[*models.Sandbox]{}, apiErr
@@ -337,19 +340,12 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 		}
 	}
 
-	// Validate and convert volumeMounts to CSI mount configs
 	if len(request.VolumeMounts) > 0 {
 		if err := models.ValidateVolumeMounts(request.VolumeMounts); err != nil {
 			return request, &web.ApiError{
 				Code:    http.StatusBadRequest,
 				Message: err.Error(),
 			}
-		}
-		for _, vm := range request.VolumeMounts {
-			request.Extensions.CSIMount.MountConfigs = append(request.Extensions.CSIMount.MountConfigs, agentsv1alpha1.CSIMountConfig{
-				PvName:    vm.Name,
-				MountPath: vm.Path,
-			})
 		}
 	}
 
@@ -512,6 +508,77 @@ func (sc *Controller) csiMountOptionsConfigRecord(ctx context.Context, sbx claim
 	// record the csi mount config to annotation
 	annotations[models.ExtensionKeyClaimWithCSIMount_MountConfig] = string(csiMountConfigRaw)
 	sbx.SetAnnotations(annotations)
+}
+
+// mergeVolumeMounts resolves each volumeMount's volume name to its volume ID
+// (the underlying PV name) through the user's PVC-created volumes and merges
+// the mounts into the CSI mount configs parsed from metadata. A name that is
+// not one of the caller's bound volumes is rejected with 400.
+// On identical mountPath the metadata config wins (it may carry subPath /
+// readOnly); a metadata config without pvName borrows the resolved volume ID
+// of the volumeMount on the same path and is rejected when no such volumeMount
+// exists. volumeMounts only contribute paths not already configured.
+func (sc *Controller) mergeVolumeMounts(ctx context.Context, request *models.NewSandboxRequest, user *models.CreatedTeamAPIKey) *web.ApiError {
+	if len(request.VolumeMounts) == 0 {
+		return nil
+	}
+	log := klog.FromContext(ctx)
+	namespace := sc.getNamespaceOfUser(user)
+	if namespace == "" {
+		namespace = sc.mgrOpts.SystemNamespace
+	}
+
+	volumes, err := sc.manager.ListVolumes(ctx, namespace, user.ID.String())
+	if err != nil {
+		log.Error(err, "Failed to list volumes for volumeMounts resolution", "namespace", namespace)
+		return &web.ApiError{Code: http.StatusInternalServerError, Message: "Failed to list volumes"}
+	}
+	volumeIDs := make(map[string]string, len(volumes))
+	for _, v := range volumes {
+		volumeIDs[v.Name] = v.VolumeID
+	}
+	resolve := func(name string) (string, *web.ApiError) {
+		id, ok := volumeIDs[name]
+		if !ok {
+			return "", &web.ApiError{Code: http.StatusBadRequest, Message: fmt.Sprintf("volume %q not found", name)}
+		}
+		return id, nil
+	}
+
+	namesByPath := make(map[string]string, len(request.VolumeMounts))
+	for _, vm := range request.VolumeMounts {
+		namesByPath[vm.Path] = vm.Name
+	}
+	seen := make(map[string]struct{}, len(request.Extensions.CSIMount.MountConfigs))
+	for idx := range request.Extensions.CSIMount.MountConfigs {
+		mc := &request.Extensions.CSIMount.MountConfigs[idx]
+		seen[mc.MountPath] = struct{}{}
+		if mc.PvName == "" {
+			name, ok := namesByPath[mc.MountPath]
+			if !ok {
+				return &web.ApiError{Code: http.StatusBadRequest, Message: fmt.Sprintf("csi mount config at mountPath %q has no pvName and no matching volumeMount", mc.MountPath)}
+			}
+			id, apiErr := resolve(name)
+			if apiErr != nil {
+				return apiErr
+			}
+			mc.PvName = id
+		}
+	}
+	for _, vm := range request.VolumeMounts {
+		if _, ok := seen[vm.Path]; ok {
+			continue
+		}
+		id, apiErr := resolve(vm.Name)
+		if apiErr != nil {
+			return apiErr
+		}
+		request.Extensions.CSIMount.MountConfigs = append(request.Extensions.CSIMount.MountConfigs, agentsv1alpha1.CSIMountConfig{
+			PvName:    id,
+			MountPath: vm.Path,
+		})
+	}
+	return nil
 }
 
 // buildCSIMountOptions builds CSI mount options from the request's CSI mount

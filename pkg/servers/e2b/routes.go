@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
@@ -69,12 +70,14 @@ func (sc *Controller) registerRoutes() {
 	RegisterE2BRoute(sc.mux, http.MethodDelete, "/templates/{templateID}", sc.DeleteTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
 	RegisterE2BRoute(sc.mux, http.MethodGet, "/browser/{sandboxID}/json/version", sc.BrowserUse, sc.CheckBusinessReady, sc.CheckApiKey)
 
-	// Volume management endpoints
-	// Temporarily disabled.
-	// RegisterE2BRoute(sc.mux, http.MethodPost, "/volumes", sc.CreateVolume, sc.CheckApiKey)
-	// RegisterE2BRoute(sc.mux, http.MethodGet, "/volumes", sc.ListVolumes, sc.CheckApiKey)
-	// RegisterE2BRoute(sc.mux, http.MethodGet, "/volumes/{volumeID}", sc.GetVolume, sc.CheckApiKey)
-	// RegisterE2BRoute(sc.mux, http.MethodDelete, "/volumes/{volumeID}", sc.DeleteVolume, sc.CheckApiKey)
+	// Volume management endpoints, opt-in via --e2b-enable-volume-api.
+	if sc.enableVolumeAPI {
+		RegisterE2BRoute(sc.mux, http.MethodPost, "/volumes", sc.CreateVolume, sc.CheckBusinessReady, sc.CheckApiKey)
+		RegisterE2BRoute(sc.mux, http.MethodGet, "/volumes", sc.ListVolumes, sc.CheckBusinessReady, sc.CheckApiKey)
+		RegisterE2BRoute(sc.mux, http.MethodGet, "/volumes/{volumeID}", sc.GetVolume, sc.CheckBusinessReady, sc.CheckApiKey)
+		RegisterE2BRoute(sc.mux, http.MethodDelete, "/volumes/{volumeID}", sc.DeleteVolume, sc.CheckBusinessReady, sc.CheckApiKey)
+		RegisterE2BRoute(sc.mux, http.MethodPost, "/volumes/connect", sc.ConnectVolume, sc.CheckBusinessReady, sc.CheckApiKey)
+	}
 
 	// API Keys management endpoints
 	if sc.keyCfg != nil {
@@ -203,18 +206,17 @@ func (sc *Controller) CheckApiKey(ctx context.Context, r *http.Request) (context
 		if namespace == "" {
 			namespace = sc.mgrOpts.SystemNamespace
 		}
-		owner, ok := sc.manager.GetOwnerOfVolume(ctx, namespace, volumeID)
-		if !ok {
-			middleWareLog.V(logs.DebugLogLevel).Info("failed to get owner of volume")
-			return ctx, &web.ApiError{
-				Code:    http.StatusNotFound,
-				Message: fmt.Sprintf("Volume not found: %s", volumeID),
+		// GetVolume enforces the ownership rule: a missing volume yields an
+		// ErrorNotFound, and a foreign-owned volume yields a nil result with
+		// the denial logged by Infra. Both map to the same not-found response
+		// so authenticated callers cannot probe which volume IDs exist.
+		volume, err := sc.manager.GetVolume(ctx, namespace, volumeID, user.ID.String())
+		if err != nil || volume == nil {
+			if err != nil && managererrors.GetErrCode(err) != managererrors.ErrorNotFound {
+				middleWareLog.Error(err, "failed to get volume")
+			} else if err == nil {
+				middleWareLog.V(logs.DebugLogLevel).Info("volume not accessible")
 			}
-		}
-		// Same anti-enumeration rule as the sandbox check above: ownership mismatch is
-		// indistinguishable from a missing volume.
-		if owner != user.ID.String() {
-			middleWareLog.Info("volume owner mismatch", "owner", owner, "user", user.ID.String())
 			return ctx, &web.ApiError{
 				Code:    http.StatusNotFound,
 				Message: fmt.Sprintf("Volume not found: %s", volumeID),
