@@ -49,6 +49,7 @@ const (
 	fastObservationDelay     = 100 * time.Millisecond
 	writeObservationBackstop = 30 * time.Second
 	maxErrorBackoff          = 30 * time.Second
+	migrationBatchSize       = 64
 	stateDraining            = "draining"
 	strictAffinity           = "Strict"
 	bestEffortAffinity       = "BestEffort"
@@ -175,7 +176,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// The workqueue retries by maxErrorBackoff. Only a nearer expiry or
 		// an uncertain drain retry needs a timer that preempts that backoff.
 		var after time.Duration
-		if untilExpiry <= maxErrorBackoff {
+		if !expiry.IsZero() && untilExpiry <= maxErrorBackoff {
 			after = untilExpiry
 		}
 		if replicaErr != nil && replicaAfter == fastObservationDelay {

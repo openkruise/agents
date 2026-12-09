@@ -146,13 +146,13 @@ func (r *Reconciler) reconcileDuplicateBindings(ctx context.Context, parent *age
 	view := make(map[*agents.Sandbox]sessionbinding.Bindings)
 	for _, id := range ids {
 		for i, box := range active[id] {
-			copy := copies[box]
-			if copy == nil {
-				copy = box.DeepCopy()
-				copies[box] = copy
-				view[copy] = observed[box]
+			boxCopy := copies[box]
+			if boxCopy == nil {
+				boxCopy = box.DeepCopy()
+				copies[box] = boxCopy
+				view[boxCopy] = observed[box]
 			}
-			active[id][i] = copy
+			active[id][i] = boxCopy
 		}
 	}
 	sort.Strings(ids)
@@ -251,9 +251,9 @@ func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.Ses
 	view := make(map[*agents.Sandbox]sessionbinding.Bindings, len(bindings))
 	copies := make(map[*agents.Sandbox]*agents.Sandbox, len(bindings))
 	for box, records := range bindings {
-		copy := box.DeepCopy()
-		copies[box] = copy
-		view[copy] = records
+		boxCopy := box.DeepCopy()
+		copies[box] = boxCopy
+		view[boxCopy] = records
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].UID < sources[j].UID })
 	staleMembers := make(map[*agents.Sandbox]bool)
@@ -393,8 +393,6 @@ func collectBindingMigrations(ctx context.Context, parent *agents.SessionService
 	}
 	return bindings, sources
 }
-
-const migrationBatchSize = 64
 
 // reconcileSourceBindings drains batches using the service's shared private view.
 func (r *Reconciler) reconcileSourceBindings(ctx context.Context, parent *agents.SessionService, source *agents.Sandbox, bindings map[*agents.Sandbox]sessionbinding.Bindings, staleMembers map[*agents.Sandbox]bool) (changed bool, err error) {

@@ -123,17 +123,16 @@ func (r *Reconciler) retryDrains(ctx context.Context, parent *agents.SessionServ
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := r.startDrain(ctx, box); err != nil {
-			if apierrors.IsNotFound(err) {
-				r.Expectations.ObserveScale(key, retryDrainAction, uid)
-				r.Expectations.ExpectScale(key, drainAction, uid)
-			}
+		err := r.startDrain(ctx, box)
+		if err == nil || apierrors.IsNotFound(err) {
+			r.Expectations.ObserveScale(key, retryDrainAction, uid)
+			r.Expectations.ExpectScale(key, drainAction, uid)
+		}
+		if err != nil {
 			// A stale-RV conflict may confirm an earlier commit. Keep the barrier
 			// until an informer observation resolves the original member's state.
 			return err
 		}
-		r.Expectations.ObserveScale(key, retryDrainAction, uid)
-		r.Expectations.ExpectScale(key, drainAction, uid)
 	}
 	return nil
 }
@@ -426,7 +425,8 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 		if memberErr != nil {
 			err = errors.Join(err, memberErr)
 			if apierrors.IsNotFound(memberErr) {
-				// Its cached Ready count also remains stale until absence is observed.
+				// Count the missing member against this pass's retirement budget.
+				// The snapshot may still count it as Ready and allow another drain.
 				r.Expectations.ExpectScale(expectationKey(parent), drainAction, string(sbx.UID))
 			} else if !drainWriteRejected(memberErr) {
 				r.Expectations.ExpectScale(expectationKey(parent), retryDrainAction, string(sbx.UID))
