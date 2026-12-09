@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 )
 
@@ -386,7 +387,7 @@ func TestReserveFailedSandboxFor_JSON(t *testing.T) {
 		{
 			name: "claim nil reserve duration keeps explicit null",
 			options: ClaimSandboxOptions{
-				ReserveFailedSandboxFor: nil,
+				Options: claim.Options{ReserveFailedSandboxFor: nil},
 			},
 			fieldName:  "reserveFailedSandboxFor",
 			expectJSON: `"reserveFailedSandboxFor":null`,
@@ -394,7 +395,7 @@ func TestReserveFailedSandboxFor_JSON(t *testing.T) {
 		{
 			name: "claim reserve forever uses sentinel duration",
 			options: ClaimSandboxOptions{
-				ReserveFailedSandboxFor: durationPtr(consts.ReserveFailedSandboxForever),
+				Options: claim.Options{ReserveFailedSandboxFor: durationPtr(consts.ReserveFailedSandboxForever)},
 			},
 			fieldName:  "reserveFailedSandboxFor",
 			expectJSON: `"reserveFailedSandboxFor":-1`,
@@ -402,7 +403,7 @@ func TestReserveFailedSandboxFor_JSON(t *testing.T) {
 		{
 			name: "claim reserve positive duration uses nanoseconds",
 			options: ClaimSandboxOptions{
-				ReserveFailedSandboxFor: durationPtr(90 * time.Second),
+				Options: claim.Options{ReserveFailedSandboxFor: durationPtr(90 * time.Second)},
 			},
 			fieldName:  "reserveFailedSandboxFor",
 			expectJSON: `"reserveFailedSandboxFor":90000000000`,
