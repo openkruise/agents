@@ -20,13 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	corev1 "k8s.io/api/core/v1"
 	"maps"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -663,6 +663,13 @@ func (m *bindingMigration) selectTarget(id string, record sessionbinding.Record)
 	if preferred != nil && m.canAcceptBinding(preferred, m.bindings[preferred], id, record) {
 		return preferred, "", nil
 	}
+	target, reason := m.selectNewTarget(id, record, preferred)
+	return target, reason, nil
+}
+
+// selectNewTarget chooses among remaining candidates after the preferred target
+// has been checked. Preserve the wait reason if no member can accept the binding.
+func (m *bindingMigration) selectNewTarget(id string, record sessionbinding.Record, preferred *agents.Sandbox) (*agents.Sandbox, string) {
 	var candidates []*agents.Sandbox
 	var ready, fresh, unbound, triedPreferred bool
 	for box, records := range m.bindings {
@@ -693,21 +700,21 @@ func (m *bindingMigration) selectTarget(id string, record sessionbinding.Record)
 	// and stop as soon as one has enough annotation space.
 	for _, box := range candidates {
 		if targetFits(box, m.bindings[box], id, record) {
-			return box, "", nil
+			return box, ""
 		}
 	}
 	// Report the last eligibility check reached by any member in this snapshot.
 	switch {
 	case triedPreferred || len(candidates) > 0:
-		return nil, "target annotation budget exhausted", nil
+		return nil, "target annotation budget exhausted"
 	case unbound:
-		return nil, "Ready migration targets have no free session slots", nil
+		return nil, "Ready migration targets have no free session slots"
 	case fresh:
-		return nil, "waiting for another source journal for this binding", nil
+		return nil, "waiting for another source journal for this binding"
 	case ready:
-		return nil, "waiting for a fresh target observation", nil
+		return nil, "waiting for a fresh target observation"
 	default:
-		return nil, "no Ready migration target", nil
+		return nil, "no Ready migration target"
 	}
 }
 
