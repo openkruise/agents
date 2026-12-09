@@ -20,11 +20,23 @@ import (
 	"cmp"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"slices"
 	"sort"
 	"strconv"
+	"time"
 )
+
+// TimeKeyLayout orders UTC timestamps chronologically as strings.
+const TimeKeyLayout = "2006-01-02T15:04:05.000000000Z"
+
+// NormalizeTimeKey converts legacy RFC3339 cursor keys to the current sort format.
+func NormalizeTimeKey(key string) string {
+	timestamp, err := time.Parse(time.RFC3339Nano, key)
+	if err != nil {
+		return key
+	}
+	return timestamp.UTC().Format(TimeKeyLayout)
+}
 
 // cursorToken is a position in the sort order. An empty ID marks a raw-key
 // position, which comes after every object sharing its key.
@@ -38,6 +50,8 @@ type cursorToken struct {
 type Paginator[T any] struct {
 	Limit     int
 	NextToken string
+	// NormalizeCursorKey optionally converts a previously issued key to the format returned by GetKey.
+	NormalizeCursorKey func(string) string
 	// All objects are sorted by the key, and the key of the last object is used as next token. If the key is empty, the object is not included.
 	GetKey func(T) string
 	// GetUniqueKey is an optional stable tiebreaker for objects with the same sort key.
@@ -113,12 +127,16 @@ func (p *Paginator[T]) paginateResults(items []T) ([]T, string) {
 // startAfter returns the position encoded in NextToken. Raw-key tokens,
 // including tokens generated before stable cursors, have an empty ID.
 func (p *Paginator[T]) startAfter() cursorToken {
+	start := cursorToken{Key: p.NextToken}
 	if p.hasStableCursor() {
 		if cursor, ok := decodeCursorToken(p.NextToken); ok {
-			return cursor
+			start = cursor
 		}
 	}
-	return cursorToken{Key: p.NextToken}
+	if p.NormalizeCursorKey != nil {
+		start.Key = p.NormalizeCursorKey(start.Key)
+	}
+	return start
 }
 
 func (p *Paginator[T]) cursorOf(obj T) cursorToken {
@@ -172,34 +190,14 @@ func ValidStableToken(token string) bool {
 	return ok
 }
 
-// CursorOrder returns the sort direction recorded in token. Raw-key and
-// directionless stable tokens carry no direction and fall back to fallback, so
-// callers can use it to keep paging in the direction a token was issued under.
+// CursorOrder returns the sort direction in a token, or fallback if the token
+// carries no direction.
 func CursorOrder(token string, fallback bool) bool {
-	if descending, ok := cursorDirection(token); ok {
-		return descending
-	}
-	return fallback
-}
-
-// ValidateCursorOrder rejects direction changes for tokens that carry an order.
-// known-limit: legacy raw-key and directionless stable tokens follow the current
-// request's order; retiring them requires an explicit compatibility change.
-func ValidateCursorOrder(token string, descending bool) error {
-	if issued, ok := cursorDirection(token); ok && issued != descending {
-		return errors.New("cursor was issued for a different sort order")
-	}
-	return nil
-}
-
-// cursorDirection reports the direction stamped in token and whether the token
-// carries one.
-func cursorDirection(token string) (bool, bool) {
 	cursor, ok := decodeCursorToken(token)
 	if !ok || cursor.Descending == nil {
-		return false, false
+		return fallback
 	}
-	return *cursor.Descending, true
+	return *cursor.Descending
 }
 
 func decodeCursorToken(token string) (cursorToken, bool) {

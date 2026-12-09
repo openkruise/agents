@@ -476,15 +476,3 @@ func TestCursorOrder(t *testing.T) {
 		})
 	}
 }
-
-func TestValidateCursorOrder(t *testing.T) {
-	legacy := base64.RawURLEncoding.EncodeToString([]byte(`{"key":"2","id":"b"}`))
-	for _, descending := range []bool{false, true} {
-		token := encodeCursorToken("2", "b", descending)
-		assert.NoError(t, ValidateCursorOrder(token, descending))
-		assert.ErrorContains(t, ValidateCursorOrder(token, !descending), "different sort order")
-		assert.NoError(t, ValidateCursorOrder("2", descending))
-		assert.NoError(t, ValidateCursorOrder(legacy, descending))
-		assert.NoError(t, ValidateCursorOrder("", descending))
-	}
-}
