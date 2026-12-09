@@ -1457,11 +1457,14 @@ func TestSandboxReconciler_handleTerminatingDeletesPodWithRetainedSessions(t *te
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "test-sandbox", Namespace: "default", UID: "sandbox-uid", ResourceVersion: "10",
 					DeletionTimestamp: &deletionTime,
+					Labels:            map[string]string{sessionbinding.SessionServiceUIDLabel: string(parent.UID)},
 					Finalizers:        []string{core.SandboxFinalizer, sessionbinding.SessionRetentionFinalizer},
 					OwnerReferences:   []metav1.OwnerReference{*metav1.NewControllerRef(parent, agentsv1alpha1.GroupVersion.WithKind("SessionService"))},
 					Annotations:       map[string]string{sessionbinding.BindingsAnnotation: `{"000000000000000000000s":{"createdAt":"2026-11-29T00:00:00Z"}}`},
 				},
 			}
+			sandbox.Spec.Template = &corev1.PodTemplateSpec{}
+			sandbox.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}}
 			var pod *corev1.Pod
 			objects := []client.Object{parent, sandbox}
 			if withPod {
@@ -1480,7 +1483,10 @@ func TestSandboxReconciler_handleTerminatingDeletesPodWithRetainedSessions(t *te
 				},
 			}
 			args := core.EnsureFuncArgs{Pod: pod, Box: sandbox, NewStatus: sandbox.Status.DeepCopy()}
-			result, err := reconciler.handleTerminating(t.Context(), args)
+			result, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sandbox)})
+			var claims corev1.PersistentVolumeClaimList
+			require.NoError(t, fakeClient.List(t.Context(), &claims))
+			require.Empty(t, claims.Items, "deletion must not recreate a missing PVC")
 			require.NoError(t, err)
 			assert.Equal(t, ctrl.Result{}, result)
 			assert.Equal(t, 1, syncedRoutes, "withdraw the route before runtime cleanup")
@@ -1529,11 +1535,16 @@ func TestSandboxReconciler_releaseOrphanedSessionRetentionOwnership(t *testing.T
 		parent.DeletionTimestamp = &now
 		return parent
 	}
+	liveParent := &agentsv1alpha1.SessionService{ObjectMeta: metav1.ObjectMeta{
+		Name: serviceOwner.Name, Namespace: "default", UID: serviceOwner.UID,
+	}}
 	tests := []struct {
 		name     string
 		owner    *metav1.OwnerReference
 		parent   *agentsv1alpha1.SessionService
 		released bool
+		label    string
+		repair   bool
 	}{
 		{name: "missing owner releases", released: true},
 		{name: "missing parent releases", owner: &serviceOwner, released: true},
@@ -1545,13 +1556,9 @@ func TestSandboxReconciler_releaseOrphanedSessionRetentionOwnership(t *testing.T
 			}},
 			released: true,
 		},
-		{
-			name:  "live parent retains",
-			owner: &serviceOwner,
-			parent: &agentsv1alpha1.SessionService{ObjectMeta: metav1.ObjectMeta{
-				Name: "test-service", Namespace: "default", UID: "service-uid",
-			}},
-		},
+		{name: "live parent retains", owner: &serviceOwner, parent: liveParent, label: string(serviceOwner.UID)},
+		{name: "live parent with a missing label repairs", owner: &serviceOwner, parent: liveParent, repair: true},
+		{name: "live parent with a mismatched label repairs", owner: &serviceOwner, parent: liveParent, label: "other-uid", repair: true},
 		{name: "foreground deleting parent releases", owner: &serviceOwner, parent: deletingParent(), released: true},
 		{
 			name: "foreign owner kind retains",
@@ -1579,6 +1586,9 @@ func TestSandboxReconciler_releaseOrphanedSessionRetentionOwnership(t *testing.T
 				Labels:      map[string]string{"test/keep": "label"},
 				Annotations: map[string]string{"test/keep": "annotation", sessionbinding.BindingsAnnotation: `{"000000000000000000000s":{"createdAt":"2026-11-29T00:00:00Z"}}`},
 			}}
+			if tt.label != "" {
+				sandbox.Labels[sessionbinding.SessionServiceUIDLabel] = tt.label
+			}
 			now := metav1.Now()
 			sandbox.DeletionTimestamp = &now
 			if tt.owner != nil {
@@ -1597,13 +1607,17 @@ func TestSandboxReconciler_releaseOrphanedSessionRetentionOwnership(t *testing.T
 
 			result, err := reconciler.handleTerminating(t.Context(), core.EnsureFuncArgs{Box: observed, NewStatus: observed.Status.DeepCopy()})
 			require.NoError(t, err)
-			if tt.released {
+			if tt.released || tt.repair {
 				assert.Equal(t, time.Second, result.RequeueAfter)
 			} else {
 				assert.Equal(t, ctrl.Result{}, result)
 			}
 			current := &agentsv1alpha1.Sandbox{}
 			require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(sandbox), current))
+			if tt.repair {
+				require.Equal(t, string(serviceOwner.UID), current.Labels[sessionbinding.SessionServiceUIDLabel])
+				require.Equal(t, sandbox.Annotations[sessionbinding.BindingsAnnotation], current.Annotations[sessionbinding.BindingsAnnotation])
+			}
 			assert.Contains(t, current.Finalizers, "test/keep")
 			assert.Equal(t, "label", current.Labels["test/keep"])
 			assert.Equal(t, "annotation", current.Annotations["test/keep"])
@@ -1645,7 +1659,7 @@ func TestSandboxReconciler_releaseOrphanedSessionRetentionErrors(t *testing.T) {
 		observed := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(sandbox), observed))
 
-		_, err := reconciler.releaseOrphanedSessionRetention(t.Context(), observed)
+		_, err := reconciler.reconcileSessionRetention(t.Context(), observed)
 		assert.True(t, apierrors.IsConflict(err), "concurrent binding write must win: %v", err)
 		current := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(sandbox), current))
@@ -1677,7 +1691,7 @@ func TestSandboxReconciler_releaseOrphanedSessionRetentionErrors(t *testing.T) {
 		observed := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(sandbox), observed))
 
-		_, err := reconciler.releaseOrphanedSessionRetention(t.Context(), observed)
+		_, err := reconciler.reconcileSessionRetention(t.Context(), observed)
 		assert.ErrorIs(t, err, readErr)
 		current := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(sandbox), current))

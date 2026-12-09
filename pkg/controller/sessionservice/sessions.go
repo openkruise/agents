@@ -43,33 +43,31 @@ import (
 // reconcileSessions owns binding maintenance and retirement completion. It runs
 // independently of replica expectations so retained deleting members can progress
 // while replacements are being created or observed.
-func (r *Reconciler) reconcileSessions(ctx context.Context, parent *agents.SessionService, members []agents.Sandbox, status *agents.SessionServiceStatus) (after time.Duration, err error) {
-	after, err = r.expireBindings(ctx, parent, members, time.Now())
+func (r *Reconciler) reconcileSessions(ctx context.Context, parent *agents.SessionService, members []agents.Sandbox, status *agents.SessionServiceStatus) (expiry time.Time, progress bool, err error) {
+	now := time.Now()
+	after, err := r.expireBindings(ctx, parent, members, now)
+	if after > 0 {
+		expiry = now.Add(after)
+	}
 	duplicatesPending, duplicateErr := r.reconcileDuplicateBindings(ctx, parent, members)
 	err = errors.Join(err, duplicateErr)
 	// Duplicate repair uses private views: observe them before migrating, while
 	// independent empty members can still finish retirement with UID/RV guards.
 	if !duplicatesPending && parent.Spec.SessionPolicy.Affinity == bestEffortAffinity {
 		marked, markErr := r.markRetiringMemberSessionsMoving(ctx, parent, members)
-		migrationChanged, hasMovingBindings, migrationErr := r.reconcileRebindings(ctx, parent, members)
+		migrationChanged, _, migrationErr := r.reconcileRebindings(ctx, parent, members)
 		err = errors.Join(err, markErr, migrationErr)
-		if marked || migrationChanged {
-			after = minRequeueAfter(after, fastObservationDelay)
-		} else if hasMovingBindings {
-			after = minRequeueAfter(after, slowObservationDelay)
-		}
+		progress = marked || migrationChanged
 	}
 	finished, finishErr := r.finishRetiringMembers(ctx, parent, members, status)
 	err = errors.Join(err, finishErr)
 	if err != nil {
-		setDrainBlocked(status, parent, "DrainFailed", err.Error())
+		setDrainBlocked(status, parent, agents.SessionServiceDrainReasonFailed, err.Error())
 	}
-	if finished || duplicatesPending {
-		after = minRequeueAfter(after, fastObservationDelay)
-	}
+	progress = progress || finished || duplicatesPending
 	// Strict waits for its exact expiry deadline or an explicit binding release;
 	// it does not poll simply because a member is draining.
-	return after, err
+	return expiry, progress, err
 }
 
 // expireBindings cleans each owned member and returns the next future expiry.
@@ -279,7 +277,7 @@ func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.Ses
 // bindings -> release finalizer. A manual DELETE may already have removed the
 // Pod; its finalizer preserves the CR and binding journal, not the workload.
 func (r *Reconciler) finishRetiringMembers(ctx context.Context, parent *agents.SessionService, members []agents.Sandbox, status *agents.SessionServiceStatus) (changed bool, err error) {
-	blockedReason, blockedMessage := "", ""
+	blocked := 0
 	for i := range members {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return changed, errors.Join(err, ctxErr)
@@ -294,13 +292,7 @@ func (r *Reconciler) finishRetiringMembers(ctx context.Context, parent *agents.S
 			continue
 		}
 		if len(records) != 0 {
-			if parent.Spec.SessionPolicy.Affinity == strictAffinity {
-				blockedReason = "SessionExpiryPending"
-				blockedMessage = fmt.Sprintf("Sandbox %s is waiting for bound Sessions to expire or be released", box.Name)
-			} else if blockedReason == "" {
-				blockedReason = "SessionMigrationPending"
-				blockedMessage = fmt.Sprintf("Sandbox %s is waiting for Session migration", box.Name)
-			}
+			blocked++
 			continue
 		}
 		var memberErr error
@@ -314,10 +306,14 @@ func (r *Reconciler) finishRetiringMembers(ctx context.Context, parent *agents.S
 		changed = changed || memberErr == nil
 		err = errors.Join(err, client.IgnoreNotFound(memberErr))
 	}
-	if blockedReason != "" {
-		setDrainBlocked(status, parent, blockedReason, blockedMessage)
+	if blocked > 0 {
+		reason, action := agents.SessionServiceDrainReasonMigrationPending, "Session migration"
+		if parent.Spec.SessionPolicy.Affinity == strictAffinity {
+			reason, action = agents.SessionServiceDrainReasonExpiryPending, "Session expiry or release"
+		}
+		setDrainBlocked(status, parent, reason, fmt.Sprintf("Sandboxes waiting for %s: %d", action, blocked))
 	} else if err == nil {
-		meta.RemoveStatusCondition(&status.Conditions, "DrainBlocked")
+		meta.RemoveStatusCondition(&status.Conditions, agents.SessionServiceConditionDrainBlocked)
 	}
 	return changed, err
 }
@@ -334,7 +330,7 @@ func hasSessionRetention(box *agents.Sandbox) bool {
 
 func setDrainBlocked(status *agents.SessionServiceStatus, parent *agents.SessionService, reason, message string) {
 	next := metav1.Condition{
-		Type:               "DrainBlocked",
+		Type:               agents.SessionServiceConditionDrainBlocked,
 		Status:             metav1.ConditionTrue,
 		ObservedGeneration: parent.Generation,
 		Reason:             reason,

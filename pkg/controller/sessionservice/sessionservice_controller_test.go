@@ -47,7 +47,14 @@ import (
 	agents "github.com/openkruise/agents/api/v1alpha1"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils/expectations"
+	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
+
+func indexedClientBuilder(scheme *runtime.Scheme) *fake.ClientBuilder {
+	return fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&agents.Sandbox{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
+		WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID)
+}
 
 func testScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
@@ -183,7 +190,7 @@ func TestCreateExpectationsSurviveCacheDelayAndParentReplacement(t *testing.T) {
 	s := testScheme(t)
 	hide := true
 	creates := 0
-	c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{
+	c := indexedClientBuilder(s).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if err := c.List(ctx, list, opts...); err != nil {
 				return err
@@ -239,7 +246,7 @@ func TestObservedCountsAndReplacement(t *testing.T) {
 	deleting.DeletionTimestamp = &now
 	deleting.Finalizers = []string{"test/finalizer"}
 	objects = append(objects, deleting)
-	c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(objects...).Build()
+	c := indexedClientBuilder(s).WithStatusSubresource(parent).WithObjects(objects...).Build()
 	r := NewReconciler(c)
 	reconcile(t, r, parent)
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(parent), parent); err != nil {
@@ -296,7 +303,7 @@ func TestRevisionConflictDoesNotBlockBindingMaintenance(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+			c := indexedClientBuilder(testScheme(t)).
 				WithStatusSubresource(parent).WithObjects(objects...).Build()
 			r := NewReconciler(c)
 			name, err := r.ensureRevision(t.Context(), parent)
@@ -313,14 +320,8 @@ func TestRevisionConflictDoesNotBlockBindingMaintenance(t *testing.T) {
 			}
 
 			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
-			if mode == "migration" {
-				require.NoError(t, err, "successful binding writes must retain their scheduled observation")
-				require.Positive(t, result.RequeueAfter)
-				require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
-			} else {
-				require.ErrorContains(t, err, "owned", "without a timer the ownership conflict remains an error")
-				require.Zero(t, result.RequeueAfter)
-			}
+			require.ErrorContains(t, err, "owned")
+			require.Zero(t, result.RequeueAfter)
 			_, revisionErr := r.ensureRevision(t.Context(), parent)
 			require.ErrorContains(t, revisionErr, "owned")
 			var current agents.Sandbox
@@ -346,7 +347,7 @@ func TestConcurrentSessionServiceIsolation(t *testing.T) {
 		parents[i] = parent
 		objects[i] = parent
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(&agents.SessionService{}).WithObjects(objects...).Build()
+	c := indexedClientBuilder(s).WithStatusSubresource(&agents.SessionService{}).WithObjects(objects...).Build()
 	r := NewReconciler(c)
 	var wg sync.WaitGroup
 	errors := make(chan error, len(parents))
@@ -384,7 +385,7 @@ func TestLostCreateResponseConvergesWithoutNameReplay(t *testing.T) {
 			t.Run(fmt.Sprintf("restart=%t/bindings=%s", restart, bindings), func(t *testing.T) {
 				parent := serving(1)
 				hide, attempts := true, 0
-				c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{
+				c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{
 					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 						if err := c.List(ctx, list, opts...); err != nil {
 							return err
@@ -469,7 +470,7 @@ func TestExpiredCreateWaitUsesLatestDesiredState(t *testing.T) {
 	for _, desired := range []int32{0, 1, 2} {
 		t.Run(fmt.Sprint(desired), func(t *testing.T) {
 			parent := serving(1)
-			store := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
+			store := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).Build()
 			hide := false
 			c := interceptor.NewClient(store, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 				if err := c.List(ctx, list, opts...); err != nil {
@@ -532,7 +533,7 @@ func TestPartialCacheCanTemporarilyOvercreate(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		t.Run(fmt.Sprint(restart), func(t *testing.T) {
 			parent := serving(2)
-			store := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
+			store := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).Build()
 			hidden := ""
 			c := interceptor.NewClient(store, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 				if err := c.List(ctx, list, opts...); err != nil {
@@ -587,7 +588,7 @@ func TestTransferredMemberIsNotModified(t *testing.T) {
 	parent := serving(1)
 	s := testScheme(t)
 	hide := true
-	c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+	c := indexedClientBuilder(s).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 		if err := c.List(ctx, list, opts...); err != nil {
 			return err
 		}
@@ -634,7 +635,7 @@ func TestDeleteExpectationReplacementWaitsForTimeout(t *testing.T) {
 	s := testScheme(t)
 	old, other := member(parent, "a"), member(parent, "b")
 	old.Annotations = map[string]string{sessionbinding.StateAnnotation: stateDraining}
-	c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, old, other).Build()
+	c := indexedClientBuilder(s).WithStatusSubresource(parent).WithObjects(parent, old, other).Build()
 	r := NewReconciler(c)
 	reconcile(t, r, parent)
 	var deleting agents.Sandbox
@@ -685,7 +686,7 @@ func TestDeleteExpectationTimeoutRejudgesCachedSnapshot(t *testing.T) {
 	s := testScheme(t)
 	stale := true
 	deletes := 0
-	c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, sbx).WithInterceptorFuncs(interceptor.Funcs{
+	c := indexedClientBuilder(s).WithStatusSubresource(parent).WithObjects(parent, sbx).WithInterceptorFuncs(interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if err := c.List(ctx, list, opts...); err != nil {
 				return err
@@ -727,7 +728,7 @@ func TestExpectationBookkeepingCleanup(t *testing.T) {
 			parent := serving(0)
 			sbx := member(parent, "old")
 			s := testScheme(t)
-			c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, sbx).Build()
+			c := indexedClientBuilder(s).WithStatusSubresource(parent).WithObjects(parent, sbx).Build()
 			r := NewReconciler(c)
 			reconcile(t, r, parent)
 			oldKey := expectationKey(parent)
@@ -779,7 +780,7 @@ func TestSessionServiceMembersUseGarbageCollection(t *testing.T) {
 			parent := serving(1)
 			parent.Spec.SessionPolicy.Affinity = affinity
 			createdWithRetention := false
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+			c := indexedClientBuilder(testScheme(t)).
 				WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				if box, ok := obj.(*agents.Sandbox); ok {
 					createdWithRetention = hasSessionRetention(box)
@@ -823,7 +824,7 @@ func TestDeletingSessionServiceLeavesMembersToGarbageCollector(t *testing.T) {
 	parent.Finalizers = []string{"test/keep"}
 	box := member(parent, "bound")
 	box.Annotations = map[string]string{sessionbinding.BindingsAnnotation: `{"000000000000000000000s":{"createdAt":"2026-11-03T10:00:00Z"}}`}
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithObjects(parent, box).WithInterceptorFuncs(interceptor.Funcs{
+	c := indexedClientBuilder(testScheme(t)).WithObjects(parent, box).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
 			t.Fatal("created during SessionService deletion")
 			return nil
@@ -849,7 +850,7 @@ func TestDeletingSessionServiceLeavesMembersToGarbageCollector(t *testing.T) {
 func rollingFixture(t *testing.T, count int32) (*agents.SessionService, client.Client, *Reconciler, []agents.Sandbox) {
 	t.Helper()
 	parent := serving(count)
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
+	c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).Build()
 	r := NewReconciler(c)
 	reconcileRolling(t, r, parent)
 	var members agents.SandboxList
@@ -899,7 +900,7 @@ func TestInitialStatusUpdateIncludesRequiredCounts(t *testing.T) {
 				parent.Status.Conditions = append(parent.Status.Conditions, metav1.Condition{Type: "DrainBlocked", Status: tt.legacy, Reason: "Legacy", LastTransitionTime: metav1.Now()})
 			}
 			updates := 0
-			store := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
+			store := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).Build()
 			c := interceptor.NewClient(store, interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				data, err := json.Marshal(obj)
 				if err != nil {
@@ -1003,7 +1004,7 @@ func TestCalculateStatusSnapshot(t *testing.T) {
 func TestStatusUpdatePreservesRVConflictAndInputs(t *testing.T) {
 	parent := serving(0)
 	s := testScheme(t)
-	store := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
+	store := indexedClientBuilder(s).WithStatusSubresource(parent).WithObjects(parent).Build()
 	if err := store.Get(context.Background(), client.ObjectKeyFromObject(parent), parent); err != nil {
 		t.Fatal(err)
 	}
@@ -1060,11 +1061,16 @@ func TestReconcileUsesReadOnlyMemberSnapshot(t *testing.T) {
 	snapshot := []agents.Sandbox{*sbx}
 	before := sbx.DeepCopy()
 	unsafeRead := false
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, sbx).WithInterceptorFuncs(interceptor.Funcs{
+	c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent, sbx).WithInterceptorFuncs(interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if members, ok := list.(*agents.SandboxList); ok {
 				options := &client.ListOptions{}
 				options.ApplyOptions(opts)
+				require.Equal(t, parent.Namespace, options.Namespace)
+				require.NotNil(t, options.FieldSelector)
+				uid, indexed := options.FieldSelector.RequiresExactMatch(fieldindex.IndexNameForOwnerRefUID)
+				require.True(t, indexed)
+				require.Equal(t, string(parent.UID), uid)
 				unsafeRead = options.UnsafeDisableDeepCopy != nil && *options.UnsafeDisableDeepCopy
 				members.Items = snapshot
 				return nil
@@ -1084,7 +1090,7 @@ func TestReconcileUsesReadOnlyMemberSnapshot(t *testing.T) {
 func TestMemberWritesRelyOnWatchReconciliation(t *testing.T) {
 	parent := serving(1)
 	hide := true
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{
+	c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if err := c.List(ctx, list, opts...); err != nil {
 				return err
@@ -1154,7 +1160,7 @@ func TestBindingMaintenanceAndMemberDeletion(t *testing.T) {
 			lostResponse := errors.New("binding response lost")
 			inject := true
 			var deletes []string
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, source, target, spare).WithInterceptorFuncs(interceptor.Funcs{
+			c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent, source, target, spare).WithInterceptorFuncs(interceptor.Funcs{
 				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 					if inject && obj.GetName() == unknownName {
 						if mode == "unknown committed target" {
@@ -1207,25 +1213,14 @@ func TestBindingMaintenanceAndMemberDeletion(t *testing.T) {
 			bindingFailed := unknownName != "" || mode == "rejected source" || mode == "conflicting source" || mode == "missing source" || mode == "mark failure"
 			// Successful migration changes the RV used by later conditional deletions.
 			wantErr := bindingFailed || mode == "rebinding success"
-			if wantErr && result.RequeueAfter == 0 {
-				require.Error(t, err, "errors without an effective timer must reach controller-runtime")
+			if wantErr {
+				require.Error(t, err)
+				require.Zero(t, result.RequeueAfter)
 			} else {
 				require.NoError(t, err)
-				if wantErr {
-					require.Positive(t, result.RequeueAfter)
-					require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
-				}
 			}
 			if unknownName != "" {
-				if err != nil {
-					require.ErrorIs(t, err, lostResponse)
-				} else {
-					var currentParent agents.SessionService
-					require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(parent), &currentParent))
-					blocked := meta.FindStatusCondition(currentParent.Status.Conditions, "DrainBlocked")
-					require.NotNil(t, blocked)
-					require.Contains(t, blocked.Message, lostResponse.Error(), "scheduled retry must preserve the original Session failure in status")
-				}
+				require.ErrorIs(t, err, lostResponse)
 			}
 			var deletingSpare agents.Sandbox
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(spare), &deletingSpare))
@@ -1295,7 +1290,7 @@ func TestBindingErrorsDoNotBlockCapacityChangesAndPreserveStatus(t *testing.T) {
 				objects = append(objects, source)
 				lost[source.Name] = fmt.Errorf("response lost for %s", source.Name)
 			}
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+			c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
 				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 					if err, unknown := lost[obj.GetName()]; unknown {
 						return err
@@ -1310,9 +1305,8 @@ func TestBindingErrorsDoNotBlockCapacityChangesAndPreserveStatus(t *testing.T) {
 				},
 			}).Build()
 			result, err := NewReconciler(c).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
-			require.NoError(t, err)
-			require.Positive(t, result.RequeueAfter)
-			require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
+			require.Error(t, err)
+			require.Zero(t, result.RequeueAfter)
 			var list agents.SandboxList
 			if err := c.List(t.Context(), &list); err != nil {
 				t.Fatal(err)
@@ -1362,8 +1356,7 @@ func TestScheduledSessionErrorsRespectCancellation(t *testing.T) {
 			require.NoError(t, err)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).
-				WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+			c := indexedClientBuilder(testScheme(t)).
 				WithStatusSubresource(parent).WithObjects(parent, source).
 				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 					if obj.GetName() == source.Name {
@@ -1378,9 +1371,8 @@ func TestScheduledSessionErrorsRespectCancellation(t *testing.T) {
 			if canceled {
 				require.ErrorIs(t, err, context.Canceled, "cancellation must remain an error even when an expiry timer exists")
 			} else {
-				require.NoError(t, err, "scheduled retry must remain effective despite a member-local API error")
-				require.Positive(t, result.RequeueAfter)
-				require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
+				require.ErrorIs(t, err, context.DeadlineExceeded, "a distant expiry allows rate-limited retries")
+				require.Zero(t, result.RequeueAfter)
 			}
 		})
 	}
@@ -1389,7 +1381,7 @@ func TestScheduledSessionErrorsRespectCancellation(t *testing.T) {
 func TestMalformedMemberDoesNotDiscardStrictExpirySchedule(t *testing.T) {
 	parent := serving(1)
 	parent.Spec.SessionPolicy.Affinity = strictAffinity
-	parent.Spec.SessionPolicy.ExpireAfterCreation = "2m"
+	parent.Spec.SessionPolicy.ExpireAfterCreation = "20s"
 	broken, expiring := member(parent, "a-malformed"), member(parent, "b-expiring")
 	broken.Annotations = map[string]string{sessionbinding.StateAnnotation: stateDraining, sessionbinding.BindingsAnnotation: "{"}
 	const id = "000000000000000000000s"
@@ -1398,8 +1390,7 @@ func TestMalformedMemberDoesNotDiscardStrictExpirySchedule(t *testing.T) {
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}})
 	require.NoError(t, err)
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).
-		WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+	c := indexedClientBuilder(testScheme(t)).
 		WithStatusSubresource(parent).WithObjects(parent, broken, expiring).Build()
 	r := NewReconciler(c)
 	for range 2 {
@@ -1407,7 +1398,8 @@ func TestMalformedMemberDoesNotDiscardStrictExpirySchedule(t *testing.T) {
 		// controller-runtime ignores RequeueAfter when err != nil; preserve an effective bounded timer.
 		require.NoError(t, err, "a persistent malformed member must not discard another member's expiry timer")
 		require.Positive(t, result.RequeueAfter)
-		require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
+		require.LessOrEqual(t, result.RequeueAfter, 20*time.Second)
+		require.Greater(t, result.RequeueAfter, 10*time.Second)
 	}
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(parent), parent))
 	blocked := meta.FindStatusCondition(parent.Status.Conditions, "DrainBlocked")
@@ -1420,7 +1412,8 @@ func TestMalformedMemberDoesNotDiscardStrictExpirySchedule(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, c.Update(t.Context(), expiring))
 	for range 2 {
-		reconcile(t, r, parent)
+		_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+		require.ErrorContains(t, err, broken.Name)
 	}
 	require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(expiring), &agents.Sandbox{})))
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(broken), broken))
@@ -1438,8 +1431,7 @@ func TestInvalidDrainDoesNotBlockReplicaRefill(t *testing.T) {
 				sessionbinding.StateAnnotation:    stateDraining,
 				sessionbinding.BindingsAnnotation: "invalid-bindings",
 			}
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).
-				WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+			c := indexedClientBuilder(testScheme(t)).
 				WithStatusSubresource(parent).WithObjects(parent, source).Build()
 			r := NewReconciler(c)
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
@@ -1481,8 +1473,7 @@ func TestDuplicateRepairDoesNotBlockEmptyDrainDeletion(t *testing.T) {
 		box.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: record})
 		require.NoError(t, err)
 	}
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).
-		WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+	c := indexedClientBuilder(testScheme(t)).
 		WithStatusSubresource(parent).WithObjects(parent, empty, winner, duplicate).Build()
 	r := NewReconciler(c)
 	// An unrelated drain is not yet visible, so replica decisions must wait.
@@ -1505,7 +1496,7 @@ func TestDuplicateRepairDoesNotBlockEmptyDrainDeletion(t *testing.T) {
 
 func TestParentDeletionAfterUnknownMemberCreate(t *testing.T) {
 	parent := serving(1)
-	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+	base := indexedClientBuilder(testScheme(t)).
 		WithStatusSubresource(parent).WithObjects(parent).Build()
 	lost := errors.New("member create response unknown")
 	var childKey client.ObjectKey

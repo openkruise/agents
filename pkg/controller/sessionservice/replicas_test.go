@@ -69,7 +69,7 @@ func TestScaleDownBindingPolicy(t *testing.T) {
 					}
 				}
 				deleted := 0
-				c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				c := indexedClientBuilder(testScheme(t)).
 					WithStatusSubresource(parent).WithObjects(parent, boxes[0], boxes[1]).
 					WithInterceptorFuncs(interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 						deleted++
@@ -129,7 +129,7 @@ func TestInitialRevisionAndTemplateCopy(t *testing.T) {
 	parent.Spec.SandboxTemplateSpec.Template.Annotations = maps.Clone(templateAnnotations)
 	memberAnnotations := maps.Clone(templateAnnotations)
 	memberAnnotations[sessionbinding.BindingsAnnotation] = "{}"
-	c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
+	c := indexedClientBuilder(s).WithStatusSubresource(parent).WithObjects(parent).Build()
 	r := NewReconciler(c)
 	reconcile(t, r, parent)
 	var members agents.SandboxList
@@ -245,7 +245,7 @@ func TestMemberOwnershipAndScaleDownOrdering(t *testing.T) {
 	parent = serving(1)
 	first, second := member(parent, "a"), member(parent, "b")
 	s := testScheme(t)
-	c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, first, second).WithInterceptorFuncs(interceptor.Funcs{
+	c := indexedClientBuilder(s).WithStatusSubresource(parent).WithObjects(parent, first, second).WithInterceptorFuncs(interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if err := c.List(ctx, list, opts...); err != nil {
 				return err
@@ -312,7 +312,7 @@ func TestRevisionCollisionsAndSupportedTemplateMutation(t *testing.T) {
 			parent := serving(0)
 			sbx := member(parent, "keep")
 			s := testScheme(t)
-			c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent, sbx).Build()
+			c := indexedClientBuilder(s).WithStatusSubresource(parent).WithObjects(parent, sbx).Build()
 			r := NewReconciler(c)
 			name, err := r.ensureRevision(context.Background(), parent)
 			if err != nil {
@@ -370,7 +370,7 @@ func TestFailedCreatesReleaseExpectationsAndUseGenerateName(t *testing.T) {
 	parent := serving(1)
 	s := testScheme(t)
 	var names []string
-	c := fake.NewClientBuilder().WithScheme(s).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+	c := indexedClientBuilder(s).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 		if _, ok := obj.(*agents.Sandbox); ok {
 			if obj.GetName() != "" || obj.GetGenerateName() != memberPrefix(parent) {
 				t.Fatalf("create must use generateName: %+v", obj.GetObjectKind())
@@ -398,7 +398,7 @@ func TestFailedCreatesReleaseExpectationsAndUseGenerateName(t *testing.T) {
 func TestPartialCreateBatchWaitsForSuccessfulMembers(t *testing.T) {
 	parent := serving(3)
 	hide, attempts := true, 0
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{
+	c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if err := c.List(ctx, list, opts...); err != nil {
 				return err
@@ -590,8 +590,7 @@ func TestRollingDrainWaitsForInformerObservation(t *testing.T) {
 				a.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
 				b.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
 				var patches []string
-				c := fake.NewClientBuilder().WithScheme(testScheme(t)).
-					WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+				c := indexedClientBuilder(testScheme(t)).
 					WithObjects(parent, a, b, replacement).
 					WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 						patches = append(patches, obj.GetName())
@@ -658,8 +657,16 @@ func TestRollingDrainWaitsForInformerObservation(t *testing.T) {
 }
 
 func TestRollingDrainUnknownWritePreservesReadyBudget(t *testing.T) {
-	for _, committed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		committed bool
+		failure   error
+	}{
+		{"uncommitted transport timeout", false, context.DeadlineExceeded},
+		{"committed transport timeout", true, context.DeadlineExceeded},
+		{"committed API server timeout", true, apierrors.NewTimeoutError("request timed out", 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			parent := serving(2)
 			a, b, replacement := member(parent, "a-old"), member(parent, "b-old"), member(parent, "replacement")
 			for _, box := range []*agents.Sandbox{a, b, replacement} {
@@ -668,16 +675,20 @@ func TestRollingDrainUnknownWritePreservesReadyBudget(t *testing.T) {
 			a.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
 			b.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
 			unknown := true
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).
-				WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+			rejectRetry := true
+			c := indexedClientBuilder(testScheme(t)).
 				WithObjects(parent, a, b, replacement).
 				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 					if unknown && obj.GetName() == a.Name {
 						unknown = false
-						if committed {
+						if tc.committed {
 							require.NoError(t, c.Patch(ctx, obj, patch, opts...))
 						}
-						return context.DeadlineExceeded
+						return tc.failure
+					}
+					if rejectRetry && obj.GetName() == a.Name {
+						rejectRetry = false
+						return apierrors.NewRequestEntityTooLargeError("retry rejected")
 					}
 					return c.Patch(ctx, obj, patch, opts...)
 				}}).Build()
@@ -686,9 +697,14 @@ func TestRollingDrainUnknownWritePreservesReadyBudget(t *testing.T) {
 			require.NoError(t, c.List(t.Context(), &cached))
 			first := cached.DeepCopy()
 			_, err := r.reconcileReplicas(t.Context(), parent, first.Items, calculateStatus(parent, first.Items))
-			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorIs(t, err, tc.failure)
 			require.True(t, r.Expectations.GetExpectations(expectationKey(parent))[retryDrainAction].Has(string(a.UID)), "an uncertain write must retain the original member UID")
 			immediateExpectationTimeout(t)
+			// Rejecting this attempt cannot resolve the previous request.
+			after, err := r.reconcileReplicas(t.Context(), parent, first.Items, calculateStatus(parent, first.Items))
+			require.True(t, apierrors.IsRequestEntityTooLargeError(err))
+			require.Zero(t, after, "persistent rejection must use queue backoff")
+			require.True(t, r.Expectations.GetExpectations(expectationKey(parent))[retryDrainAction].Has(string(a.UID)))
 			// The next stale observation would put B first, even if A's write committed.
 			stale := cached.DeepCopy()
 			stale.Items[0].Annotations = map[string]string{sessionbinding.BindingsAnnotation: `{"000000000000000000000s":{"createdAt":"2026-11-18T10:00:00Z"}}`}
@@ -730,8 +746,7 @@ func TestRollingDrainNotFoundWaitsForObservedAbsence(t *testing.T) {
 			a.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
 			b.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
 			// A is absent from storage but still contributes Ready in the stale cache.
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).
-				WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+			c := indexedClientBuilder(testScheme(t)).
 				WithObjects(parent, b, replacement).Build()
 			r := NewReconciler(c)
 			cached := &agents.SandboxList{Items: []agents.Sandbox{*a, *b, *replacement}}
@@ -763,6 +778,9 @@ func TestRollingDrainNotFoundWaitsForObservedAbsence(t *testing.T) {
 func TestDrainDefinitiveRejectionDoesNotPinOtherCandidates(t *testing.T) {
 	for _, rejected := range []error{
 		apierrors.NewForbidden(agents.Resource("sandboxes"), "a-old", fmt.Errorf("denied")),
+		apierrors.NewRequestEntityTooLargeError("too large"),
+		&apierrors.StatusError{ErrStatus: metav1.Status{Code: 408, Message: "request timed out"}},
+		&apierrors.StatusError{ErrStatus: metav1.Status{Code: 415, Message: "unsupported media type"}},
 		apierrors.NewInvalid(agents.GroupVersion.WithKind("Sandbox").GroupKind(), "a-old", nil),
 	} {
 		t.Run(rejected.Error(), func(t *testing.T) {
@@ -773,8 +791,7 @@ func TestDrainDefinitiveRejectionDoesNotPinOtherCandidates(t *testing.T) {
 			}
 			a.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
 			b.Labels[sessionbinding.SessionServiceRevisionLabel] = "old"
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).
-				WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+			c := indexedClientBuilder(testScheme(t)).
 				WithObjects(parent, a, b, replacement).
 				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 					if obj.GetName() == a.Name {
@@ -843,7 +860,14 @@ func TestScaleDownConflictStopsRetiringOtherCandidates(t *testing.T) {
 		}}).Build()
 	r := NewReconciler(c)
 	members := memberRevisions{old: []*agents.Sandbox{a, b}, ready: 2, occupied: 2}
-	changed, err := r.scaleDown(t.Context(), parent, "new-revision", members, 1, 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	changed, err := r.scaleDown(ctx, parent, "new-revision", members, 1, 0)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, changed)
+	require.Empty(t, patched)
+	require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[retryDrainAction])
+	changed, err = r.scaleDown(t.Context(), parent, "new-revision", members, 1, 0)
 	require.True(t, apierrors.IsConflict(err))
 	require.False(t, changed)
 	require.Equal(t, []string{a.Name}, patched, "a conflict invalidates this round's Ready budget")
@@ -855,7 +879,7 @@ func TestRollingRejectsInvalidSurge(t *testing.T) {
 	for _, value := range []intstr.IntOrString{intstr.FromInt32(0), intstr.FromString("00%"), intstr.FromString("-1%"), intstr.FromString("2.5%"), intstr.FromString("1")} {
 		parent := serving(1)
 		parent.Spec.UpdateStrategy.MaxSurge = &value
-		c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
+		c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).Build()
 		if _, err := NewReconciler(c).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)}); err == nil {
 			t.Fatalf("invalid surge did not return an error: %v", value)
 		}
@@ -958,6 +982,92 @@ func TestRollingChurnAndSurgeSlots(t *testing.T) {
 	}
 }
 
+func TestScaleUpAfterScaleToZero(t *testing.T) {
+	for _, affinity := range []string{bestEffortAffinity, strictAffinity} {
+		for _, updateTemplate := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/updateTemplate=%t", affinity, updateTemplate), func(t *testing.T) {
+				parent := serving(2)
+				parent.Spec.SessionPolicy.Affinity = affinity
+				capacity := int32(2)
+				parent.Spec.SessionPolicy.MaxSessionsPerSandbox = &capacity
+				sources := []*agents.Sandbox{member(parent, "source-a"), member(parent, "source-b")}
+				record := sessionbinding.Record{CreatedAt: "2026-12-08T06:00:00Z"}
+				for i, source := range sources {
+					readyRetentionMember(source)
+					var err error
+					source.Annotations, err = sessionbinding.Encode(source.Annotations, sessionbinding.Bindings{fmt.Sprintf("%022d", i): record})
+					require.NoError(t, err)
+				}
+				c := indexedClientBuilder(testScheme(t)).
+					WithStatusSubresource(parent).WithObjects(parent, sources[0], sources[1]).Build()
+				r := NewReconciler(c)
+				reconcileRolling(t, r, parent)
+				*parent.Spec.Replicas = 0
+				require.NoError(t, c.Update(t.Context(), parent))
+				for range 3 {
+					reconcileRolling(t, r, parent)
+				}
+				for i, source := range sources {
+					require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(source), source))
+					require.Equal(t, stateDraining, source.Annotations[sessionbinding.StateAnnotation])
+					require.True(t, source.DeletionTimestamp.IsZero())
+					records, err := sessionbinding.Decode(source.Annotations)
+					require.NoError(t, err)
+					want := record
+					if affinity == bestEffortAffinity {
+						want.Phase = sessionbinding.Moving
+					}
+					require.Equal(t, sessionbinding.Bindings{fmt.Sprintf("%022d", i): want}, records)
+				}
+
+				*parent.Spec.Replicas = 1
+				if updateTemplate {
+					parent.Spec.SandboxTemplateSpec.Template.Spec.Containers[0].Image = "app:v2"
+				}
+				require.NoError(t, c.Update(t.Context(), parent))
+				for range 5 {
+					reconcileRolling(t, r, parent)
+				}
+				var members agents.SandboxList
+				require.NoError(t, c.List(t.Context(), &members))
+				require.Len(t, members.Items, 3, "restore one normal member without waiting for draining sources; count it before Ready")
+				var target *agents.Sandbox
+				for i := range members.Items {
+					box := &members.Items[i]
+					if isRetiring(box) {
+						records, err := sessionbinding.Decode(box.Annotations)
+						require.NoError(t, err)
+						require.Len(t, records, 1, "sources must retain Sessions while the target is not Ready")
+						require.True(t, box.DeletionTimestamp.IsZero())
+						continue
+					}
+					target = box
+				}
+				require.NotNil(t, target)
+				require.Equal(t, parent.Status.UpdateRevision, target.Labels[sessionbinding.SessionServiceRevisionLabel])
+				require.Equal(t, parent.Spec.SandboxTemplateSpec.Template.Spec.Containers[0].Image, target.Spec.Template.Spec.Containers[0].Image)
+				target.UID = "replacement-uid"
+				readyRetentionMember(target)
+				require.NoError(t, c.Update(t.Context(), target))
+				for range 5 {
+					reconcileRolling(t, r, parent)
+				}
+				require.NoError(t, c.List(t.Context(), &members))
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(target), target))
+				records, err := sessionbinding.Decode(target.Annotations)
+				require.NoError(t, err)
+				if affinity == strictAffinity {
+					require.Len(t, members.Items, 3, "Strict sources wait for expiry or explicit release")
+					require.Empty(t, records)
+				} else {
+					require.Len(t, members.Items, 1, "BestEffort sources finish retirement after migration")
+					require.Equal(t, sessionbinding.Bindings{fmt.Sprintf("%022d", 0): record, fmt.Sprintf("%022d", 1): record}, records)
+				}
+			})
+		}
+	}
+}
+
 func TestRollingDeletionReleasesUpdateCapacity(t *testing.T) {
 	for _, draining := range []bool{false, true} {
 		t.Run(fmt.Sprintf("draining=%t", draining), func(t *testing.T) {
@@ -1049,7 +1159,7 @@ func TestRollingUnknownCreateUsesLatestSnapshot(t *testing.T) {
 	parent.Spec.SandboxTemplateSpec.Template.Annotations = map[string]string{"snapshot": "original"}
 	var attempted []*agents.Sandbox
 	fail := true
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+	c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 		if sbx, ok := obj.(*agents.Sandbox); ok {
 			attempted = append(attempted, sbx.DeepCopy())
 			if fail {
@@ -1110,7 +1220,7 @@ func TestRollingReplicaReductionBlocksNewCreates(t *testing.T) {
 		parent.Status.CurrentRevision = "old-revision"
 		surge := intstr.FromInt32(1)
 		parent.Spec.UpdateStrategy.MaxSurge = &surge
-		c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).Build()
+		c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).Build()
 		r := NewReconciler(c)
 		revision, err := r.ensureRevision(t.Context(), parent)
 		if err != nil {
@@ -1334,7 +1444,7 @@ func TestRollingRejectedCreateUsesCorrectedTemplate(t *testing.T) {
 		t.Run(string(reason), func(t *testing.T) {
 			parent := serving(1)
 			var attempts []*agents.Sandbox
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				if sbx, ok := obj.(*agents.Sandbox); ok {
 					attempts = append(attempts, sbx.DeepCopy())
 					if len(attempts) == 1 {
@@ -1443,7 +1553,7 @@ func TestDeletionPrefersEmptyBindingsWithinBudgets(t *testing.T) {
 					ready++
 				}
 			}
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithObjects(parent, bound, empty).Build()
+			c := indexedClientBuilder(testScheme(t)).WithObjects(parent, bound, empty).Build()
 			r := NewReconciler(c)
 			members := memberRevisions{old: []*agents.Sandbox{bound, empty}, occupied: 2, ready: ready}
 			if tt.emptyUpdated {
@@ -1480,7 +1590,7 @@ func TestRevisionUIDCacheIndex(t *testing.T) {
 	} {
 		objects = append(objects, &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: tt.name, Namespace: tt.namespace, Labels: map[string]string{sessionbinding.SessionServiceUIDLabel: tt.uid}}, Revision: 1})
 	}
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).WithObjects(objects...).Build()
+	c := indexedClientBuilder(testScheme(t)).WithObjects(objects...).Build()
 	var revisions appsv1.ControllerRevisionList
 	if err := c.List(t.Context(), &revisions, client.InNamespace("ns"), client.MatchingFields{revisionUIDIndex: "parent"}); err != nil {
 		t.Fatal(err)

@@ -107,6 +107,14 @@ type SessionServiceUpdateStrategy struct {
 	MaxSurge *intstr.IntOrString `json:"maxSurge,omitempty"`
 }
 
+// SessionService drain condition and its published reasons.
+const (
+	SessionServiceConditionDrainBlocked       = "DrainBlocked"
+	SessionServiceDrainReasonFailed           = "DrainFailed"
+	SessionServiceDrainReasonExpiryPending    = "SessionExpiryPending"
+	SessionServiceDrainReasonMigrationPending = "SessionMigrationPending"
+)
+
 type SessionServiceStatus struct {
 	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
 	Replicas           int32  `json:"replicas"`

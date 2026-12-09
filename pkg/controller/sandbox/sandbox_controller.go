@@ -356,12 +356,6 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// while still nil and record every failed Reconcile as successful.
 	defer func() { tracing.EndSpan(ctx, reconcileSpan, err) }()
 
-	// Process VolumeClaimTemplates for persistent data recovery during sleep/wake operations
-	if err := r.ensureVolumeClaimTemplates(ctx, box); err != nil {
-		klog.FromContext(ctx).Error(err, "failed to ensure volume claim templates", "sandbox", klog.KObj(box))
-		return reconcile.Result{}, err
-	}
-
 	args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus}
 
 	// ensure sandbox terminating
@@ -374,6 +368,12 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 			klog.FromContext(ctx).Info("Sandbox Delete finished", "sandbox", klog.KObj(box))
 		}
 		return result, termErr
+	}
+
+	// Process VolumeClaimTemplates for persistent data recovery during sleep/wake operations
+	if err := r.ensureVolumeClaimTemplates(ctx, box); err != nil {
+		klog.FromContext(ctx).Error(err, "failed to ensure volume claim templates", "sandbox", klog.KObj(box))
+		return reconcile.Result{}, err
 	}
 
 	// if sandbox phase = Failed, Success
@@ -695,12 +695,12 @@ func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.Ens
 	}
 	// Session retention protects binding records without delaying runtime cleanup.
 	if controllerutil.ContainsFinalizer(box, sessionbinding.SessionRetentionFinalizer) {
-		released, err := r.releaseOrphanedSessionRetention(ctx, box)
+		changed, err := r.reconcileSessionRetention(ctx, box)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if released {
-			// Reobserve the finalizer change before using this member again.
+		if changed {
+			// Reobserve the metadata change before using this member again.
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 	}
@@ -714,9 +714,8 @@ func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.Ens
 	return ctrl.Result{}, nil
 }
 
-// releaseOrphanedSessionRetention lets GC delete members when their service is
-// deleting or gone, including creations the service never observed.
-func (r *SandboxReconciler) releaseOrphanedSessionRetention(ctx context.Context, box *agentsv1alpha1.Sandbox) (released bool, err error) {
+// reconcileSessionRetention restores discovery for a live owner or releases orphaned bindings.
+func (r *SandboxReconciler) reconcileSessionRetention(ctx context.Context, box *agentsv1alpha1.Sandbox) (changed bool, err error) {
 	if owner := metav1.GetControllerOf(box); owner != nil {
 		if owner.Kind != "SessionService" || owner.APIVersion != agentsv1alpha1.GroupVersion.String() {
 			return false, nil
@@ -727,7 +726,19 @@ func (r *SandboxReconciler) releaseOrphanedSessionRetention(ctx context.Context,
 			return false, fmt.Errorf("get SessionService for retained Sandbox %s: %w", box.Name, err)
 		}
 		if err == nil && parent.UID == owner.UID && parent.DeletionTimestamp.IsZero() {
-			return false, nil
+			if box.Labels[sessionbinding.SessionServiceUIDLabel] == string(owner.UID) {
+				return false, nil
+			}
+			// Keep the journal for migration or Strict expiry under its verified owner.
+			updated := box.DeepCopy()
+			if updated.Labels == nil {
+				updated.Labels = make(map[string]string)
+			}
+			updated.Labels[sessionbinding.SessionServiceUIDLabel] = string(owner.UID)
+			if err := r.Patch(ctx, updated, client.MergeFromWithOptions(box, client.MergeFromWithOptimisticLock{})); err != nil {
+				return false, fmt.Errorf("restore SessionService UID label on Sandbox %s: %w", box.Name, err)
+			}
+			return true, nil
 		}
 	}
 	updated := box.DeepCopy()

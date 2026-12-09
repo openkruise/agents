@@ -26,6 +26,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -39,16 +40,18 @@ import (
 	"github.com/openkruise/agents/pkg/discovery"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils/expectations"
+	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
 var controllerKind = agents.GroupVersion.WithKind("SessionService")
 
 const (
-	fastObservationDelay = 100 * time.Millisecond
-	slowObservationDelay = time.Second
-	stateDraining        = "draining"
-	strictAffinity       = "Strict"
-	bestEffortAffinity   = "BestEffort"
+	fastObservationDelay     = 100 * time.Millisecond
+	writeObservationBackstop = 30 * time.Second
+	maxErrorBackoff          = 30 * time.Second
+	stateDraining            = "draining"
+	strictAffinity           = "Strict"
+	bestEffortAffinity       = "BestEffort"
 )
 
 const (
@@ -92,7 +95,10 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return fmt.Errorf("index SessionService revisions: %w", err)
 	}
 	return ctrl.NewControllerManagedBy(mgr).Named("sessionservice").
-		WithOptions(controller.Options{MaxConcurrentReconciles: 3}).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: 3,
+			RateLimiter:             workqueue.NewTypedItemExponentialFailureRateLimiter[ctrl.Request](5*time.Millisecond, maxErrorBackoff),
+		}).
 		For(&agents.SessionService{}, builder.WithPredicates(r.parentExpectationCleanup())).Owns(&agents.Sandbox{}).
 		Owns(&appsv1.ControllerRevision{}).Complete(r)
 }
@@ -137,7 +143,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	log := logf.FromContext(ctx).WithValues("sessionService", req.NamespacedName, "sessionServiceUID", parent.UID)
 	ctx = logf.IntoContext(ctx, log)
 	var snapshot agents.SandboxList
-	if err := r.List(ctx, &snapshot, client.InNamespace(parent.Namespace), client.MatchingLabels{sessionbinding.SessionServiceUIDLabel: string(parent.UID)}, client.UnsafeDisableDeepCopy); err != nil {
+	if err := r.List(ctx, &snapshot, client.InNamespace(parent.Namespace),
+		client.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(parent.UID)},
+		client.MatchingLabels{sessionbinding.SessionServiceUIDLabel: string(parent.UID)}, client.UnsafeDisableDeepCopy); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list SessionService members: %w", err)
 	}
 	// Successful writes advance this private view without mutating the informer cache.
@@ -153,18 +161,37 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	//             -> empty bindings -> DELETE -> release retention finalizer
 	// A manual DELETE starts Session cleanup directly from deletionTimestamp;
 	// it cannot provide the pre-delete traffic protection of draining.
-	sessionAfter, sessionErr := r.reconcileSessions(ctx, parent, members, status)
+	expiry, progress, sessionErr := r.reconcileSessions(ctx, parent, members, status)
 	// Session failures are member-local: always allow independent capacity recovery.
 	replicaAfter, replicaErr := r.reconcileReplicas(ctx, parent, members, status)
-	after := minRequeueAfter(sessionAfter, replicaAfter)
-	err := errors.Join(sessionErr, replicaErr, r.updateStatus(ctx, parent, status))
-	if err != nil && after > 0 && ctx.Err() == nil {
-		// controller-runtime ignores RequeueAfter when an error is returned.
-		// Keep Session deadlines while retrying failed independent work promptly.
-		log.Error(err, "SessionService reconciliation will retry on schedule")
-		return ctrl.Result{RequeueAfter: min(after, slowObservationDelay)}, nil
+	var untilExpiry time.Duration
+	if !expiry.IsZero() {
+		untilExpiry = max(time.Nanosecond, time.Until(expiry))
 	}
-	return ctrl.Result{RequeueAfter: after}, err
+	if err := errors.Join(sessionErr, replicaErr, r.updateStatus(ctx, parent, status)); err != nil {
+		if ctx.Err() != nil {
+			return ctrl.Result{}, err
+		}
+		// The workqueue retries by maxErrorBackoff. Only a nearer expiry or
+		// an uncertain drain retry needs a timer that preempts that backoff.
+		var after time.Duration
+		if untilExpiry <= maxErrorBackoff {
+			after = untilExpiry
+		}
+		if replicaErr != nil && replicaAfter == fastObservationDelay {
+			after = minRequeueAfter(after, replicaAfter)
+		}
+		if after == 0 {
+			return ctrl.Result{}, err
+		}
+		log.Error(err, "SessionService reconciliation will retry on schedule", "after", after)
+		return ctrl.Result{RequeueAfter: after}, nil
+	}
+	after := minRequeueAfter(untilExpiry, replicaAfter)
+	if progress {
+		after = minRequeueAfter(after, writeObservationBackstop)
+	}
+	return ctrl.Result{RequeueAfter: after}, nil
 }
 
 // minRequeueAfter preserves exact expiry deadlines alongside observation retries.

@@ -30,7 +30,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1151,7 +1150,7 @@ func TestReconcileDuplicateBindingsByAffinity(t *testing.T) {
 				}
 				objects = append(objects, box)
 			}
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+			c := indexedClientBuilder(testScheme(t)).
 				WithStatusSubresource(parent).WithObjects(objects...).Build()
 			// BestEffort can leave late Active copies before switching to Strict.
 			parent.Spec.SessionPolicy.Affinity = tc.affinity
@@ -1498,7 +1497,7 @@ func TestConfirmedTargetCompletesMigrationAfterBecomingNotReady(t *testing.T) {
 				source.Annotations[sessionbinding.StateAnnotation] = stateDraining
 			}
 			target.Status.Conditions = nil
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+			c := indexedClientBuilder(testScheme(t)).
 				WithStatusSubresource(parent).WithObjects(parent, source, target).Build()
 
 			for range 3 {
@@ -1528,7 +1527,7 @@ func TestDeletingMemberUnknownTargetWriteRetainsFinalizer(t *testing.T) {
 			var err error
 			source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{id: record})
 			require.NoError(t, err)
-			base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithIndex(&appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID).
+			base := indexedClientBuilder(testScheme(t)).
 				WithStatusSubresource(parent).WithObjects(parent, source, target).Build()
 			unknown := true
 			c := interceptor.NewClient(base, interceptor.Funcs{Patch: func(ctx context.Context, underlying client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -1544,9 +1543,8 @@ func TestDeletingMemberUnknownTargetWriteRetainsFinalizer(t *testing.T) {
 			}})
 			r := NewReconciler(c)
 			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
-			require.NoError(t, err)
-			require.Positive(t, result.RequeueAfter)
-			require.LessOrEqual(t, result.RequeueAfter, slowObservationDelay)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Zero(t, result.RequeueAfter)
 			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(parent), parent))
 			blocked := meta.FindStatusCondition(parent.Status.Conditions, "DrainBlocked")
 			require.NotNil(t, blocked)

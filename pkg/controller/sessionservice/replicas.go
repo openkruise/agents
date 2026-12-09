@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -48,6 +49,11 @@ import (
 // migrates bindings or deletes a member; the Session stage completes retirement.
 func (r *Reconciler) reconcileReplicas(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox, status *agents.SessionServiceStatus) (time.Duration, error) {
 	if err := r.retryDrains(ctx, parent, snapshot); err != nil {
+		// A rejected retry says nothing about the earlier unknown write. Keep its
+		// UID pinned, but back off persistent API rejections through the queue.
+		if drainWriteRejected(err) && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+			return 0, err
+		}
 		return fastObservationDelay, err
 	}
 	if satisfied, elapsed, _ := r.Expectations.SatisfiedExpectations(expectationKey(parent)); !satisfied {
@@ -77,20 +83,28 @@ func (r *Reconciler) reconcileReplicas(ctx context.Context, parent *agents.Sessi
 	updated := int64(len(members.updated))
 	capacityLimit := int64(desired) + int64(surge)
 
+	// Restore desired replicas independently of the rollout budget. NotReady
+	// members count; draining sources must not block creation of their targets.
+	replicas := int64(len(members.old)) + updated
+	if replicas < int64(desired) {
+		return 0, r.scaleUp(ctx, parent, revision, min(int64(desired)-replicas, 16))
+	}
+
 	if updated == int64(desired) && members.updatedReady == desired && members.occupied == desired {
 		status.CurrentRevision = revision
 		return 0, nil
 	}
 	space := capacityLimit - int64(members.occupied)
-	// Create first when capacity allows; never create and start a drain in this stage.
+	// Extra rollout members consume surge capacity; draining members keep their slots.
+	// Never create and start a drain in this stage.
 	// Expectations and subsequent member observations gate the next decision.
 	if updated < int64(desired) && space > 0 {
 		return 0, r.scaleUp(ctx, parent, revision, min(int64(desired)-updated, space, 16))
 	}
 
 	changed, err := r.scaleDown(ctx, parent, revision, members, desired, space)
-	if changed {
-		return fastObservationDelay, err
+	if err == nil && changed {
+		return writeObservationBackstop, nil
 	}
 	return 0, err
 }
@@ -105,6 +119,9 @@ func (r *Reconciler) retryDrains(ctx context.Context, parent *agents.SessionServ
 		uid := string(box.UID)
 		if !pending.Has(uid) {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if err := r.startDrain(ctx, box); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -402,6 +419,9 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 		}
 		// The Session stage diagnoses malformed bindings and blocks deletion;
 		// quantity decisions only publish intent and consume retirement budgets.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return changed, errors.Join(err, ctxErr)
+		}
 		memberErr := r.startDrain(ctx, sbx)
 		if memberErr != nil {
 			err = errors.Join(err, memberErr)
@@ -435,9 +455,12 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 
 // Only an explicit API rejection proves that the drain write did not commit.
 func drainWriteRejected(err error) bool {
-	return apierrors.IsConflict(err) || apierrors.IsNotFound(err) ||
-		apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) ||
-		apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsTooManyRequests(err)
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return false
+	}
+	code := status.Status().Code
+	return code >= http.StatusBadRequest && code < http.StatusInternalServerError
 }
 
 // sortScaleDownCandidates prefers empty bindings, then NotReady members, then
@@ -464,9 +487,6 @@ func sortScaleDownCandidates(candidates []*agents.Sandbox, updateRevision string
 // Drain wins -> stale allocation conflicts on RV. Allocation wins -> this PATCH
 // conflicts, so the next observation includes the newly allocated binding.
 func (r *Reconciler) startDrain(ctx context.Context, box *agents.Sandbox) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	data, err := json.Marshal(map[string]any{"metadata": map[string]any{
 		"uid":             box.UID,
 		"resourceVersion": box.ResourceVersion,
