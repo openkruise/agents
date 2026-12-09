@@ -100,30 +100,36 @@ func (h *PodValidatingHandler) Handle(ctx context.Context, req admission.Request
 		return admission.Allowed("")
 	}
 	// Find the owner reference to sandbox
-	var sandboxOwner *types.UID
+	var sandboxOwnerName string
+	var sandboxOwnerUID types.UID
 	for _, ownerRef := range pod.OwnerReferences {
 		if ownerRef.Kind == "Sandbox" && ownerRef.APIVersion == agentsv1alpha1.SchemeGroupVersion.String() {
-			sandboxOwner = &ownerRef.UID
+			sandboxOwnerName = ownerRef.Name
+			sandboxOwnerUID = ownerRef.UID
 			break
 		}
 	}
-	if sandboxOwner == nil {
+	if sandboxOwnerName == "" {
 		// No sandbox owner reference found, allow deletion/eviction
 		return admission.Allowed("")
 	}
-	// Check if the sandbox exists and is not being deleted
+	// Check if the sandbox exists and is not being deleted. The key is taken from the
+	// ownerReference rather than derived from the Pod's own name: a Pod's name is
+	// immutable and is not required to match the Sandbox that owns it, so deriving it
+	// would look up the wrong object — or nothing at all.
 	sandbox := &agentsv1alpha1.Sandbox{}
 	sandboxKey := types.NamespacedName{
 		Namespace: pod.Namespace,
-		Name:      pod.Name,
+		Name:      sandboxOwnerName,
 	}
 	if err = h.Client.Get(ctx, sandboxKey, sandbox); err != nil {
 		// Sandbox not found, allow deletion/eviction
 		return admission.Allowed("")
 	}
-	if sandbox.UID != *sandboxOwner {
-		// The pod belongs to a previous sandbox generation with the same name;
-		// allow deletion (typically by the GC controller) so it can be reclaimed.
+	if sandbox.UID != sandboxOwnerUID {
+		// The ownerReference names a Sandbox that has since been recreated, so this
+		// Pod is an orphan of an earlier generation; allow deletion (typically by the
+		// GC controller) so it can be reclaimed.
 		return admission.Allowed("")
 	}
 	if sandbox.DeletionTimestamp.IsZero() {

@@ -22,6 +22,9 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -45,7 +48,7 @@ func (e *SandboxPodEventHandler) Create(_ context.Context, evt event.TypedCreate
 	if !isAgentPod(evt.Object) {
 		return
 	}
-	w.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(evt.Object)})
+	w.Add(reconcile.Request{NamespacedName: sandboxKeyForPod(evt.Object)})
 }
 
 func (e *SandboxPodEventHandler) Update(_ context.Context, evt event.TypedUpdateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
@@ -55,10 +58,10 @@ func (e *SandboxPodEventHandler) Update(_ context.Context, evt event.TypedUpdate
 	oldObj := evt.ObjectOld.(*corev1.Pod)
 	newObj := evt.ObjectNew.(*corev1.Pod)
 	if oldObj.DeletionTimestamp.IsZero() && !newObj.DeletionTimestamp.IsZero() {
-		core.ScaleExpectation.ObserveScale(utils.GetControllerKey(newObj), expectations.Delete, newObj.GetName())
+		core.ScaleExpectation.ObserveScale(sandboxKeyForPod(newObj).String(), expectations.Delete, newObj.GetName())
 	}
 	if isActivePodUpdate(oldObj, newObj) {
-		w.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(evt.ObjectNew)})
+		w.Add(reconcile.Request{NamespacedName: sandboxKeyForPod(evt.ObjectNew)})
 	}
 }
 
@@ -66,8 +69,37 @@ func (e *SandboxPodEventHandler) Delete(_ context.Context, evt event.TypedDelete
 	if !isAgentPod(evt.Object) {
 		return
 	}
-	core.ScaleExpectation.ObserveScale(utils.GetControllerKey(evt.Object), expectations.Delete, evt.Object.GetName())
-	w.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(evt.Object)})
+	core.ScaleExpectation.ObserveScale(sandboxKeyForPod(evt.Object).String(), expectations.Delete, evt.Object.GetName())
+	w.Add(reconcile.Request{NamespacedName: sandboxKeyForPod(evt.Object)})
+}
+
+// sandboxKeyForPod maps a Pod back to the Sandbox that owns it.
+//
+// It reads the controller ownerReference instead of assuming the Pod is named after
+// its Sandbox. A Pod's name is immutable, so a Sandbox bound to a Pod it does not own
+// by name can never have that binding recovered by deriving a name; the ownerReference
+// is authoritative, needs no extra lookup, and is stamped in the same write that binds
+// the Pod, so there is no window where the two disagree.
+//
+// Pods with no Sandbox ownerReference fall back to the name-equality convention so the
+// event is still delivered rather than silently dropped.
+func sandboxKeyForPod(obj client.Object) types.NamespacedName {
+	key := types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}
+	if ref := metav1.GetControllerOf(obj); ref != nil && isSandboxControllerRef(ref) {
+		key.Name = ref.Name
+	}
+	return key
+}
+
+// isSandboxControllerRef reports whether ref points at a Sandbox in this API group.
+// The group is matched on the APIVersion rather than the whole string so that a Pod
+// created under a different served version of the same group still resolves.
+func isSandboxControllerRef(ref *metav1.OwnerReference) bool {
+	if ref.Kind != agentsv1alpha1.SandboxControllerKind.Kind {
+		return false
+	}
+	gv, err := schema.ParseGroupVersion(ref.APIVersion)
+	return err == nil && gv.Group == agentsv1alpha1.GroupVersion.Group
 }
 
 // isAgentPod excludes non-sandbox pods that share the label-filtered Pod cache.

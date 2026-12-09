@@ -456,7 +456,7 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 			return false, nil
 		}
 		// Delete pod
-		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Delete, box.Name)
+		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Delete, pod.Name)
 		var err error
 		if r.deletePodForUpgrade != nil {
 			err = r.deletePodForUpgrade(ctx, box, pod)
@@ -464,7 +464,7 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 			err = r.Delete(ctx, pod)
 		}
 		if err != nil {
-			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Delete, box.Name)
+			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Delete, pod.Name)
 			if !errors.IsNotFound(err) {
 				logger.Error(err, "Failed to delete pod for upgrade")
 				return false, err
