@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"k8s.io/klog/v2"
 
@@ -40,29 +39,40 @@ func networkPolicyBadRequest(err error) *web.ApiError {
 	case errors.Is(err, infra.ErrNetworkHeadersWithInlineRules):
 		return badRequest("metadata key %q and network.rules are mutually exclusive: use exactly one entry for inline security rules", models.ExtensionKeySecurityRules)
 	case errors.Is(err, infra.ErrNetworkHeadersWithInlineProfile):
-		var policyErr *managererrors.Error
-		if errors.As(err, &policyErr) {
-			return badRequest("%s", policyErr.Message)
-		}
-		return badRequest("%s", infra.ErrNetworkHeadersWithInlineProfile)
-	case managererrors.GetErrCode(err) == managererrors.ErrorBadRequest:
-		return badRequest("%s", err.Error())
-	default:
+		return badRequest("network.rules and a native security profile cannot be combined in this mode. Enable --e2b-network-annotation and create a new sandbox to use both.")
+	case errors.Is(err, infra.ErrInlineSecurityRulesWithProfile):
+		return badRequest("metadata keys %q and %q are mutually exclusive", securityProfileMetadataKey, models.ExtensionKeySecurityRules)
+	case errors.Is(err, infra.ErrEmptyInlineSecurityRules):
+		return badRequest("Bad extension param: metadata key %q must not be empty: provide a security-rules JSON array or omit the key", models.ExtensionKeySecurityRules)
+	}
+
+	var policyErr *managererrors.Error
+	if !errors.As(err, &policyErr) || policyErr.Code != managererrors.ErrorBadRequest {
 		return nil
+	}
+	switch {
+	case errors.Is(policyErr, infra.ErrInvalidInlineSecurityRules):
+		return badRequest("Bad extension param: metadata %q: %s", models.ExtensionKeySecurityRules, policyErr.Message)
+	case errors.Is(policyErr, infra.ErrInvalidInlineSecurityProfile):
+		return badRequest("metadata %q: %s", securityProfileMetadataKey, policyErr.Message)
+	case errors.Is(policyErr, infra.ErrInvalidNetworkAllowOut):
+		return badRequest("%s: network.allowOut: %s", policyErr.Code, policyErr.Message)
+	case errors.Is(policyErr, infra.ErrInvalidNetworkDenyOut):
+		return badRequest("%s: network.denyOut: %s", policyErr.Code, policyErr.Message)
+	case errors.Is(policyErr, infra.ErrInvalidNetworkHeaderRules):
+		return badRequest("%s: network.rules: %s", policyErr.Code, policyErr.Message)
+	default:
+		return badRequest("%s", err)
 	}
 }
 
-// validateAllowOut checks that allowOut entries are valid CIDR, IP, or FQDN.
-// Wildcard domains are not supported.
+// validateAllowOut checks destination syntax. The backend determines wildcard support.
 func validateAllowOut(allowOut []string) error {
 	if len(allowOut) > maxNetworkEntriesPerList {
 		return fmt.Errorf("allowOut list exceeds maximum of %d entries", maxNetworkEntriesPerList)
 	}
 	for _, entry := range allowOut {
-		if strings.Contains(entry, "*") {
-			return fmt.Errorf("invalid allowOut entry: %q wildcard domains are not supported, use a concrete domain instead", entry)
-		}
-		if !network.IsCIDROrIP(entry) && !network.IsFQDN(entry) {
+		if !network.IsCIDROrIP(entry) && !network.IsFQDN(entry) && !network.IsWildcardFQDN(entry) {
 			return fmt.Errorf("invalid allowOut entry: %q is not a valid CIDR, IP, or domain", entry)
 		}
 	}
@@ -124,21 +134,19 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 		AllowInternetAccess: req.AllowInternetAccess,
 		HeaderRules:         headerRules,
 	}
-	user := GetUserFromContext(ctx)
-	if user == nil {
-		return web.ApiResponse[struct{}]{}, &web.ApiError{Message: userNotFoundMessage}
+	sbx, apiErr := sc.getSandboxOfUser(ctx, sandboxID, liveSandboxStates)
+	if apiErr != nil {
+		return web.ApiResponse[struct{}]{}, apiErr
 	}
-	lookup := infra.GetSandboxOptions{SandboxID: sandboxID, Namespace: sc.getNamespaceOfUser(user)}
-	if err := sc.manager.UpdateNetworkPolicy(ctx, user.ID.String(), lookup, policy); err != nil {
-		var failure *managererrors.NetworkPolicyError
-		if !errors.As(err, &failure) {
-			return web.ApiResponse[struct{}]{}, sandboxLookupAPIError(sandboxID, err)
+	if err := sbx.UpdateNetworkPolicy(ctx, policy); err != nil {
+		if errors.Is(err, infra.ErrSandboxNotFound) {
+			return web.ApiResponse[struct{}]{}, &web.ApiError{
+				Code:    http.StatusNotFound,
+				Message: fmt.Sprintf("Cannot get sandbox %s: %v", sandboxID, infra.ErrSandboxNotFound),
+			}
 		}
-		if failure.Resource == nil {
-			return web.ApiResponse[struct{}]{}, badRequest("%s", failure.Err)
-		}
-		if apiErr := networkPolicyBadRequest(failure.Err); apiErr != nil {
-			return web.ApiResponse[struct{}]{}, withSandboxResourceName(apiErr, *failure.Resource)
+		if apiErr := networkPolicyBadRequest(err); apiErr != nil {
+			return web.ApiResponse[struct{}]{}, withSandboxResourceContext(apiErr, sbx)
 		}
 		log.Error(err, "failed to update sandbox network policy")
 		message := "Failed to update sandbox network configuration"
@@ -146,11 +154,14 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 		if errors.As(err, &policyErr) && policyErr.Code == managererrors.ErrorInternal {
 			message = policyErr.Message
 		}
-		return web.ApiResponse[struct{}]{}, withSandboxResourceName(&web.ApiError{
+		return web.ApiResponse[struct{}]{}, withSandboxResourceContext(&web.ApiError{
 			Code:    http.StatusInternalServerError,
 			Message: message,
-		}, *failure.Resource)
+		}, sbx)
 	}
 
-	return web.ApiResponse[struct{}]{Code: http.StatusNoContent}, nil
+	log.Info("sandbox network updated", "sandboxID", sandboxID)
+	return web.ApiResponse[struct{}]{
+		Code: http.StatusNoContent,
+	}, nil
 }

@@ -194,25 +194,35 @@ type SandboxNetworkConfig struct {
 	AllowOut            []string
 	DenyOut             []string
 	AllowInternetAccess *bool
+	// On creation, a non-nil map records supplied rules even when no assignments remain.
 	// On update, nil preserves assignments and an empty map clears them.
 	HeaderRules map[string]map[string]string
 }
 
-// OpenKruiseNetworkOptions carries native profile or rule JSON for an explicit extension.
-type OpenKruiseNetworkOptions struct {
-	SecurityProfile *string
-	SecurityRules   *string
+// SecurityProfileOptions contains mutually exclusive OpenKruise security inputs.
+type SecurityProfileOptions struct {
+	Profile *string
+	// Rules is the legacy inline security-rules JSON array.
+	Rules *string
 }
 
-// NetworkDelivery is the network configuration supplied when claiming or cloning a sandbox.
-type NetworkDelivery struct {
-	Policy     SandboxNetworkConfig
-	OpenKruise *OpenKruiseNetworkOptions
+// SandboxNetworkOptions contains the network configuration and optional native
+// security inputs for claiming or cloning a sandbox.
+type SandboxNetworkOptions struct {
+	NetworkConfig   SandboxNetworkConfig
+	SecurityProfile *SecurityProfileOptions
 }
 
 var (
 	ErrNetworkHeadersWithInlineRules   = errors.New("network header rules conflict with inline security rules")
 	ErrNetworkHeadersWithInlineProfile = errors.New("network header rules conflict with an inline security profile")
+	ErrInlineSecurityRulesWithProfile  = errors.New("inline security rules conflict with an inline security profile")
+	ErrEmptyInlineSecurityRules        = errors.New("inline security rules must not be empty")
+	ErrInvalidInlineSecurityRules      = errors.New("invalid inline security rules")
+	ErrInvalidInlineSecurityProfile    = errors.New("invalid inline security profile")
+	ErrInvalidNetworkAllowOut          = errors.New("invalid allowed destinations")
+	ErrInvalidNetworkDenyOut           = errors.New("invalid denied destinations")
+	ErrInvalidNetworkHeaderRules       = errors.New("invalid network header rules")
 )
 
 type Builder interface {
@@ -259,8 +269,8 @@ type Infrastructure interface {
 	// GetTemplate reports ErrorNotFound only when the backend determines the template is absent.
 	GetTemplate(ctx context.Context, namespace, name string) (TemplateInfo, error)
 	SelectSucceededCheckpoints(ctx context.Context, opts SelectSucceededCheckpointsOptions) ([]CheckpointInfo, error)
-	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions, network *NetworkDelivery) (Sandbox, ClaimMetrics, error)
-	CloneSandbox(ctx context.Context, opts CloneSandboxOptions, network *NetworkDelivery) (Sandbox, CloneMetrics, error)
+	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions) (Sandbox, ClaimMetrics, error)
+	CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (Sandbox, CloneMetrics, error)
 	DeleteCheckpoint(ctx context.Context, opts DeleteCheckpointOptions) error
 	CreateVolume(ctx context.Context, opts CreateVolumeOptions) (*VolumeInfo, error)
 	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]*VolumeInfo, error)
@@ -284,13 +294,9 @@ type Sandbox interface {
 	GetIP() string
 	// GetState returns a pkg/sandboxstate value and a backend diagnostic reason.
 	GetState() (string, string)
-	// IsReservedFailed reports whether this sandbox is retained for diagnosis after a failure.
-	IsReservedFailed() bool
 	// GetSandboxID returns the label-aware public Sandbox ID: the short ID from
 	// the sandbox-id label when assigned, otherwise the legacy namespace--name form.
 	GetSandboxID() string
-	// GetResourceName returns the backend identifier used in authorized error diagnostics.
-	GetResourceName() string
 	// GetRoute projects this sandbox into its gateway route; it is a pure
 	// delegate to sandboxroute.RouteFromSandbox.
 	GetRoute() (sandboxroute.Route, error)

@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -46,7 +47,6 @@ import (
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/cache"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
@@ -614,7 +614,7 @@ func TestCreateSandboxWithClaim_NamingExtensionRejected(t *testing.T) {
 
 			var apiErr *web.ApiError
 			require.NotPanics(t, func() {
-				_, apiErr = ctrl.createSandboxWithClaim(context.Background(), createSandboxRequest{NewSandboxRequest: request}, user, "")
+				_, apiErr = ctrl.createSandboxWithClaim(context.Background(), request, user, "")
 			})
 			require.NotNil(t, apiErr)
 			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
@@ -660,7 +660,7 @@ func TestCreateSandboxWithClone_InplaceUpdateRejected(t *testing.T) {
 			}
 			user := &models.CreatedTeamAPIKey{ID: uuid.New(), Name: "test-user"}
 
-			_, apiErr := ctrl.createSandboxWithClone(context.Background(), createSandboxRequest{NewSandboxRequest: request}, user, "")
+			_, apiErr := ctrl.createSandboxWithClone(context.Background(), request, user, "")
 			require.NotNil(t, apiErr)
 			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
 			assert.Contains(t, apiErr.Message, tt.expectError)
@@ -757,7 +757,7 @@ func TestCreateSandboxWithClone_Naming(t *testing.T) {
 				Timeout:    600,
 				Extensions: tt.ext,
 			}
-			_, apiErr := controller.createSandboxWithClone(t.Context(), createSandboxRequest{NewSandboxRequest: request}, user, "")
+			_, apiErr := controller.createSandboxWithClone(t.Context(), request, user, "")
 			require.Nil(t, apiErr)
 			assert.Equal(t, tt.expectName, capturedName, "ObjectMeta.Name should reflect Extensions.Name")
 			assert.Equal(t, tt.expectGenerateName, capturedGenerateName, "ObjectMeta.GenerateName should reflect Extensions.GenerateName")
@@ -796,7 +796,7 @@ func TestCreateSandbox_SecurityProfile(t *testing.T) {
 		wantProfile string
 		wantMessage string
 	}{
-		{name: "both metadata keys", profile: validProfile, legacy: legacyRules, wantMessage: "mutually exclusive"},
+		{name: "both metadata keys", profile: validProfile, legacy: legacyRules, wantMessage: fmt.Sprintf("metadata keys %q and %q are mutually exclusive", securityProfileMetadataKey, models.ExtensionKeySecurityRules)},
 		{name: "profile with allowOut", profile: validProfile, network: &models.SandboxNetworkConfig{AllowOut: []string{"192.0.2.10"}}},
 		{name: "profile with denyOut", profile: validProfile, network: &models.SandboxNetworkConfig{DenyOut: []string{"10.0.0.0/8"}}},
 		{name: "profile with an empty transform", profile: validProfile, network: &models.SandboxNetworkConfig{Rules: map[string][]models.SandboxNetworkRule{"api.example.com": {{}}}}},
@@ -1503,30 +1503,11 @@ func TestBasicSandboxCreateModifier(t *testing.T) {
 }
 
 func TestMapInfraErrorToApiError(t *testing.T) {
-	profileConflict := infra.ErrNetworkHeadersWithInlineProfile
 	tests := []struct {
-		name            string
-		err             error
-		expectedCode    int
-		expectedMessage string
+		name         string
+		err          error
+		expectedCode int
 	}{
-		{
-			name:         "bare profile conflict maps to 400",
-			err:          profileConflict,
-			expectedCode: http.StatusBadRequest,
-		},
-		{
-			name:            "wrapped profile conflict returns the public message",
-			err:             fmt.Errorf("updating backend policy: %w", profileConflict),
-			expectedCode:    http.StatusBadRequest,
-			expectedMessage: profileConflict.Error(),
-		},
-		{
-			name:            "profile conflict with backend guidance",
-			err:             managererrors.WrapError(managererrors.ErrorBadRequest, profileConflict, "choose one policy"),
-			expectedCode:    http.StatusBadRequest,
-			expectedMessage: "choose one policy",
-		},
 		{
 			name:         "ErrorBadRequest maps to 400",
 			err:          managererrors.NewError(managererrors.ErrorBadRequest, "quota exceeded"),
@@ -1562,10 +1543,7 @@ func TestMapInfraErrorToApiError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			apiErr := mapInfraErrorToApiError(tt.err)
 			assert.Equal(t, tt.expectedCode, apiErr.Code)
-			if tt.expectedMessage == "" {
-				tt.expectedMessage = tt.err.Error()
-			}
-			assert.Equal(t, tt.expectedMessage, apiErr.Message)
+			assert.Contains(t, apiErr.Message, tt.err.Error())
 		})
 	}
 }
@@ -2324,7 +2302,7 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 		}
 		t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = origHook })
 
-		_, apiErr := controller.createSandboxWithClone(t.Context(), createSandboxRequest{NewSandboxRequest: baseRequest}, user, "")
+		_, apiErr := controller.createSandboxWithClone(t.Context(), baseRequest, user, "")
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
 		assert.Contains(t, apiErr.Message, "mock auth build failure")
@@ -2341,7 +2319,7 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 			},
 		}
 
-		_, apiErr := controller.createSandboxWithClone(t.Context(), createSandboxRequest{NewSandboxRequest: errRequest}, user, "")
+		_, apiErr := controller.createSandboxWithClone(t.Context(), errRequest, user, "")
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusBadRequest, apiErr.Code)
 		assert.Contains(t, apiErr.Message, "failed to get persistent volume object by name")
@@ -2358,7 +2336,7 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 		// The clone will fail at the CSI mount step (no real agent-runtime sidecar),
 		// but the Modifier runs during sandbox creation — before CSI mount — so the
 		// annotation is already captured in DefaultCreateSandbox.
-		_, _ = controller.createSandboxWithClone(t.Context(), createSandboxRequest{NewSandboxRequest: baseRequest}, user, "")
+		_, _ = controller.createSandboxWithClone(t.Context(), baseRequest, user, "")
 
 		require.NotNil(t, capturedAnnotations, "annotations should not be nil after clone with auth hook")
 		val, exists := capturedAnnotations["security.agents.kruise.io/storage-auth"]
@@ -2373,7 +2351,7 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 		t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = origHook })
 
 		// Same as above: clone fails at CSI mount, but Modifier has already run.
-		_, _ = controller.createSandboxWithClone(t.Context(), createSandboxRequest{NewSandboxRequest: baseRequest}, user, "")
+		_, _ = controller.createSandboxWithClone(t.Context(), baseRequest, user, "")
 
 		// The storage-auth annotation should not be present
 		if capturedAnnotations != nil {

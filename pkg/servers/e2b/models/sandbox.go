@@ -160,6 +160,10 @@ type NewSandboxRequestExtension struct {
 	Labels                       map[string]string
 	Name                         string
 	GenerateName                 string
+	NetworkHeaderRules           map[string]map[string]string
+	SecurityProfile              *string
+	// SecurityRules holds the legacy inline rules JSON from metadata.
+	SecurityRules *string
 }
 
 type InplaceUpdateExtension struct {

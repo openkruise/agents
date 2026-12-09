@@ -43,7 +43,9 @@ var AnnotationsClearedOnRecycle = []string{
 	AnnotationEnvdAccessToken,
 	AnnotationEnvdURL,
 	AnnotationRuntimeURL,
-	// A recycled Sandbox must not carry the previous tenant's egress policy.
+	// AnnotationSecurityRules carries the previous tenant's L7 egress rules
+	// (header injections, blocks); leaking it across a claim would apply one
+	// tenant's rules — potentially carrying credentials — to another.
 	AnnotationSecurityRules,
 	AnnotationSecurityProfile,
 	AnnotationE2BNetwork,

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -398,6 +399,10 @@ func TestUpdateSelectNetworkPolicy_RoundTrip(t *testing.T) {
 		AllowOut: []string{"1.2.3.4"},
 	}))
 
+	require.ErrorIs(t, sandbox.UpdateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{
+		AllowOut: []string{"*.example.com"},
+	}), infra.ErrInvalidNetworkAllowOut)
+
 	result, err := sandbox.SelectNetworkPolicy(t.Context())
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -489,7 +494,7 @@ func TestUpdateSelectNetworkPolicy_ExistingAnnotation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, &infra.SandboxNetworkConfig{AllowOut: []string{"192.0.2.10"}}, network)
 
-	policy := infra.SandboxNetworkConfig{DenyOut: []string{"198.51.100.0/24"}}
+	policy := infra.SandboxNetworkConfig{AllowOut: []string{"*.example.com"}, DenyOut: []string{"198.51.100.0/24"}}
 	require.NoError(t, sandbox.UpdateNetworkPolicy(t.Context(), policy))
 	network, err = sandbox.SelectNetworkPolicy(t.Context())
 	require.NoError(t, err)
@@ -512,7 +517,7 @@ func TestEncodeNetworkHeaderRules(t *testing.T) {
 	]`, encoded)
 }
 
-func TestPrepareNetworkPolicy(t *testing.T) {
+func TestWithNetworkPolicy(t *testing.T) {
 	const previousProfile = `{"tcpRules":[{"name":"previous","match":[{"ports":[80]}],"action":"Deny"}]}`
 	const previousNetwork = `{"network":{"allowOut":["192.0.2.10"]}}`
 	const previousRules = `[{"name":"previous","match":[{"domains":["api.example.com"]}],"actions":{"block":{"statusCode":403}}}]`
@@ -563,9 +568,9 @@ func TestPrepareNetworkPolicy(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := &Infra{networkPolicyAnnotations: tt.annotations}
-			network := infra.NetworkDelivery{Policy: tt.policy}
+			network := infra.SandboxNetworkOptions{NetworkConfig: tt.policy}
 			if tt.profile != nil || tt.rules != nil {
-				network.OpenKruise = &infra.OpenKruiseNetworkOptions{SecurityProfile: tt.profile, SecurityRules: tt.rules}
+				network.SecurityProfile = &infra.SecurityProfileOptions{Profile: tt.profile, Rules: tt.rules}
 			}
 			modifier, err := backend.withNetworkPolicy(nil, &network)
 			require.NoError(t, err)
@@ -652,6 +657,7 @@ func TestUpdateAnnotationValue(t *testing.T) {
 		edit        func(string) (string, error)
 		conflict    bool
 		replaced    bool
+		deleted     bool
 		wantErr     error
 		wantSeen    []string
 		wantUpdates int
@@ -701,6 +707,14 @@ func TestUpdateAnnotationValue(t *testing.T) {
 			wantValue:   "concurrent",
 			wantOther:   "concurrent",
 		},
+		{
+			name:        "sandbox deleted before update",
+			edit:        appendSuffix,
+			deleted:     true,
+			wantErr:     infra.ErrSandboxNotFound,
+			wantSeen:    []string{"initial"},
+			wantUpdates: 1,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -719,6 +733,9 @@ func TestUpdateAnnotationValue(t *testing.T) {
 			updates := 0
 			testCache, fc := newRetryUpdateTestCache(t, sbx, authorized, func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.UpdateOption) error {
 				updates++
+				if tt.deleted {
+					require.NoError(t, c.Delete(ctx, obj))
+				}
 				if tt.conflict && updates == 1 {
 					var latest agentsv1alpha1.Sandbox
 					require.NoError(t, c.Get(ctx, key, &latest))
@@ -746,6 +763,10 @@ func TestUpdateAnnotationValue(t *testing.T) {
 			assert.Equal(t, tt.wantUpdates, updates)
 
 			var stored agentsv1alpha1.Sandbox
+			if tt.deleted {
+				require.True(t, apierrors.IsNotFound(fc.Get(t.Context(), key, &stored)))
+				return
+			}
 			require.NoError(t, fc.Get(t.Context(), key, &stored))
 			assert.Equal(t, tt.wantValue, stored.Annotations[annotation])
 			assert.Equal(t, tt.wantOther, stored.Annotations[otherAnnotation])

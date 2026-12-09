@@ -63,15 +63,11 @@ var _ infra.Builder = (*InfraBuilder)(nil)
 func NewInfraBuilder(opts config.SandboxManagerOptions) *InfraBuilder {
 	return &InfraBuilder{
 		instance: &Infra{
-			claimLockChannel: make(chan struct{}, opts.MaxClaimWorkers),
-			createLimiter:    rate.NewLimiter(rate.Limit(opts.MaxCreateQPS), opts.MaxCreateQPS),
+			networkPolicyAnnotations: opts.NetworkPolicyAnnotations,
+			claimLockChannel:         make(chan struct{}, opts.MaxClaimWorkers),
+			createLimiter:            rate.NewLimiter(rate.Limit(opts.MaxCreateQPS), opts.MaxCreateQPS),
 		},
 	}
-}
-
-func (b *InfraBuilder) WithNetworkPolicyAnnotations(enabled bool) *InfraBuilder {
-	b.instance.networkPolicyAnnotations = enabled
-	return b
 }
 
 func (b *InfraBuilder) WithCache(cache cache.Provider) *InfraBuilder {
@@ -140,11 +136,11 @@ func createRetryBackoff() wait.Backoff {
 	}
 }
 
-func (i *Infra) ClaimSandbox(ctx context.Context, opts infra.ClaimSandboxOptions, network *infra.NetworkDelivery) (infra.Sandbox, infra.ClaimMetrics, error) {
+func (i *Infra) ClaimSandbox(ctx context.Context, request infra.ClaimSandboxOptions) (infra.Sandbox, infra.ClaimMetrics, error) {
 	log := klog.FromContext(ctx)
 	metrics := infra.ClaimMetrics{}
 
-	opts, err := claim.ValidateAndInitClaimOptions(opts)
+	opts, err := claim.ValidateAndInitClaimOptions(request.Options)
 	if err != nil {
 		log.Error(err, "invalid claim options")
 		// Convert at the Infra boundary so a typed *claim.Error (e.g. resize
@@ -156,7 +152,7 @@ func (i *Infra) ClaimSandbox(ctx context.Context, opts infra.ClaimSandboxOptions
 	// post-processing can resolve the per-sandbox transport; the field is
 	// Infra-owned, see ClaimSandboxOptions.RuntimeTLSBundle.
 	opts.RuntimeTLSBundle = i.RuntimeTLSBundle
-	opts.Modifier, err = i.withNetworkPolicy(opts.Modifier, network)
+	opts.Modifier, err = i.withNetworkPolicy(opts.Modifier, request.Network)
 	if err != nil {
 		return nil, metrics, err
 	}
@@ -256,7 +252,7 @@ func buildClaimError(err error, lastError error, failures []infra.PickSandboxFai
 	return managererrors.WrapError(managererrors.ErrorInternal, err, "%s", base)
 }
 
-func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, network *infra.NetworkDelivery) (infra.Sandbox, infra.CloneMetrics, error) {
+func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions) (infra.Sandbox, infra.CloneMetrics, error) {
 	log := klog.FromContext(ctx)
 	metrics := CloneAttemptMetrics{}
 	opts, err := ValidateAndInitCloneOptions(opts)
@@ -264,6 +260,9 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 		log.Error(err, "invalid clone options")
 		return nil, metrics.Summary(), err
 	}
+	// Keep network headers and native rules out of the clone options log.
+	network := opts.Network
+	opts.Network = nil
 	log.V(logs.DebugLogLevel).Info("clone sandbox options", "options", opts)
 
 	cloneCtx, cancel := context.WithTimeout(ctx, opts.CloneTimeout)

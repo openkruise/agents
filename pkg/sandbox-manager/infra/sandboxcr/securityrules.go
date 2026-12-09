@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/utils/network"
 )
 
@@ -54,24 +55,22 @@ var httpMethods = map[string]struct{}{
 // schemePattern is the CRD RuleMatch.Schemes item pattern.
 var schemePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+\-.]*$`)
 
-// parseInlineSecurityRules decodes the reserved metadata value strictly:
-// unknown fields fail the request instead of being silently dropped, and the
-// value must be exactly one JSON array with nothing but whitespace after it.
+// parseInlineSecurityRules decodes a single JSON array of native rules and rejects unknown fields.
 func parseInlineSecurityRules(raw string) ([]agentsv1alpha1.SecurityRule, error) {
 	if strings.TrimSpace(raw) == "" {
-		return nil, fmt.Errorf("metadata key %q must not be empty: provide a security-rules JSON array or omit the key", agentsv1alpha1.MetadataKeySecurityRules)
+		return nil, infra.ErrEmptyInlineSecurityRules
 	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var rules []agentsv1alpha1.SecurityRule
 	if err := dec.Decode(&rules); err != nil {
-		return nil, fmt.Errorf("metadata %q is not a valid security-rules JSON array: %v", agentsv1alpha1.MetadataKeySecurityRules, err)
+		return nil, fmt.Errorf("not a valid security-rules JSON array: %w", err)
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, fmt.Errorf("metadata %q must contain exactly one security-rules JSON array value", agentsv1alpha1.MetadataKeySecurityRules)
+		return nil, fmt.Errorf("must contain exactly one security-rules JSON array value")
 	}
 	if len(rules) == 0 {
-		return nil, fmt.Errorf("metadata %q must contain at least one security rule", agentsv1alpha1.MetadataKeySecurityRules)
+		return nil, fmt.Errorf("must contain at least one security rule")
 	}
 	return rules, nil
 }

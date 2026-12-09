@@ -18,6 +18,7 @@ package sandboxcr
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
 
@@ -36,30 +38,24 @@ type inlineSecurityProfile struct {
 	Audit    []agentsv1alpha1.AuditAction          `json:"audit,omitempty"`
 }
 
-// ValidateOpenKruiseNetwork checks extension syntax before general request validation.
-func (i *Infra) ValidateOpenKruiseNetwork(native infra.OpenKruiseNetworkOptions, hasHeaderRules bool) error {
-	_, _, err := i.parseOpenKruiseNetwork(native, hasHeaderRules)
-	return err
-}
-
-func (i *Infra) parseOpenKruiseNetwork(native infra.OpenKruiseNetworkOptions, hasHeaderRules bool) (string, []agentsv1alpha1.SecurityRule, error) {
-	if native.SecurityRules != nil {
-		rules, err := parseInlineSecurityRules(*native.SecurityRules)
+func (i *Infra) parseSecurityProfileOptions(native infra.SecurityProfileOptions, headerRulesProvided bool) (string, []agentsv1alpha1.SecurityRule, error) {
+	if native.Rules != nil {
+		rules, err := parseInlineSecurityRules(*native.Rules)
 		if err != nil {
-			return "", nil, err
+			return "", nil, managererrors.WrapError(managererrors.ErrorBadRequest, errors.Join(infra.ErrInvalidInlineSecurityRules, err), "%s", err)
 		}
-		if native.SecurityProfile != nil {
-			return "", nil, fmt.Errorf("metadata keys %q and %q are mutually exclusive", agentsv1alpha1.E2BPrefix+"security-profile", agentsv1alpha1.MetadataKeySecurityRules)
+		if native.Profile != nil {
+			return "", nil, infra.ErrInlineSecurityRulesWithProfile
 		}
-		if !i.networkPolicyAnnotations && hasHeaderRules {
+		if !i.networkPolicyAnnotations && headerRulesProvided {
 			return "", nil, infra.ErrNetworkHeadersWithInlineRules
 		}
 		return "", rules, nil
 	}
-	if native.SecurityProfile != nil {
-		profile, err := parseInlineSecurityProfile(*native.SecurityProfile)
+	if native.Profile != nil {
+		profile, err := parseInlineSecurityProfile(*native.Profile)
 		if err != nil {
-			return "", nil, fmt.Errorf("metadata %q: %w", agentsv1alpha1.E2BPrefix+"security-profile", err)
+			return "", nil, managererrors.WrapError(managererrors.ErrorBadRequest, errors.Join(infra.ErrInvalidInlineSecurityProfile, err), "%s", err)
 		}
 		return profile, nil, nil
 	}

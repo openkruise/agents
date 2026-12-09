@@ -110,6 +110,12 @@ func IsFQDN(entry string) bool {
 	return fqdnRegex.MatchString(entry)
 }
 
+// IsWildcardFQDN reports whether entry has a leading wildcard and a valid domain suffix.
+func IsWildcardFQDN(entry string) bool {
+	domain, wildcard := strings.CutPrefix(entry, "*.")
+	return wildcard && IsFQDN(domain)
+}
+
 // SplitAllowOut separates allowOut entries into CIDR/IP entries and domain entries.
 func SplitAllowOut(allowOut []string) (cidrs, domains []string) {
 	for _, entry := range allowOut {

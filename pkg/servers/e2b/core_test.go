@@ -111,23 +111,6 @@ func TestConfigurationSourceIsRequired(t *testing.T) {
 	require.Nil(t, sc.configDone)
 }
 
-func TestControllerInitUsesConfiguredManagerBuilder(t *testing.T) {
-	built := false
-	builder := sandboxmanager.NewSandboxManagerBuilder(config.SandboxManagerOptions{}).
-		WithCustomInfra(func() (infra.Builder, error) {
-			built = true
-			return nil, errors.New("selected backend unavailable")
-		})
-	sc := NewController(ControllerOptions{
-		ManagerBuilder: builder,
-		ConfigSource: func(ctx context.Context, d *configreload.Dispatcher) error {
-			return configreload.RunStatic(ctx, d, nil)
-		},
-	})
-	require.False(t, built)
-	require.ErrorContains(t, sc.Init(t.Context()), "selected backend unavailable")
-}
-
 func TestConfigurationStartsBeforeInitWait(t *testing.T) {
 	for _, tt := range []struct {
 		cancelBeforeConfig bool
@@ -262,7 +245,9 @@ func TestConfigurationSourceExitsBeforeInitialization(t *testing.T) {
 	}
 }
 
-// TestNewController pins the ControllerOptions -> Controller mapping.
+// TestNewController pins the ControllerOptions -> Controller mapping so a field
+// cannot be silently dropped by the constructor, and so the manager options
+// reach the sandbox-manager builder verbatim.
 func TestNewController(t *testing.T) {
 	keyCfg := &keys.Config{Mode: keys.StorageModeSecret, Namespace: "sandbox-system"}
 	bundle := &utilruntime.TLSBundle{CABundle: []byte("pem")}
@@ -290,9 +275,8 @@ func TestNewController(t *testing.T) {
 				Port:             8080,
 				MaxTimeout:       3600,
 				KeyConfig:        keyCfg,
-				Manager:          mgrOpts,
 				EnableVolumeAPI:  true,
-				ManagerBuilder:   sandboxmanager.NewSandboxManagerBuilder(mgrOpts),
+				Manager:          mgrOpts,
 				RuntimeTLSBundle: bundle,
 			},
 		},
@@ -325,8 +309,9 @@ func TestNewController(t *testing.T) {
 			assert.Equal(t, tt.opts.MaxTimeout, sc.maxTimeout)
 			assert.Equal(t, tt.opts.KeyConfig, sc.keyCfg)
 			assert.Equal(t, tt.opts.EnableVolumeAPI, sc.enableVolumeAPI)
-			assert.Same(t, tt.opts.ManagerBuilder, sc.managerBuilder)
 			assert.Equal(t, tt.opts.RuntimeTLSBundle, sc.runtimeTLSBundle)
+			// The manager options are handed to the sandbox-manager builder
+			// unchanged, so they must survive the constructor verbatim.
 			assert.Equal(t, tt.opts.Manager, sc.mgrOpts)
 
 			// Port is not retained as a field; it only shapes the server address.
@@ -392,9 +377,10 @@ func setupWithInfraCache(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforce
 	require.NoError(t, err)
 
 	opts := config.InitOptions(config.SandboxManagerOptions{
-		SystemNamespace:    namespace,
-		MaxClaimWorkers:    10,
-		MemberlistBindPort: config.DefaultMemberlistBindPort,
+		SystemNamespace:          namespace,
+		MaxClaimWorkers:          10,
+		MemberlistBindPort:       config.DefaultMemberlistBindPort,
+		NetworkPolicyAnnotations: networkPolicyAnnotations,
 	})
 	cache, fc, cacheErr := cachetest.NewTestCache(t)
 	require.NoError(t, cacheErr)
@@ -447,7 +433,6 @@ func setupWithInfraCache(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforce
 		WithQuotaEnforcer(quotaEnforcer).
 		WithCustomInfra(func() (infra.Builder, error) {
 			return sandboxcr.NewInfraBuilder(opts).
-				WithNetworkPolicyAnnotations(networkPolicyAnnotations).
 				WithCache(infraCache).
 				WithAPIReader(fc).
 				WithRouteReader(proxyServer), nil

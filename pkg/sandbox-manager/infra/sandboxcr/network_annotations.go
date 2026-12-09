@@ -55,13 +55,13 @@ type networkHeaderTransform struct {
 
 func buildNetworkPolicyAnnotation(policy infra.SandboxNetworkConfig) (networkPolicyAnnotation, error) {
 	for _, destination := range policy.AllowOut {
-		if !network.IsFQDN(destination) && !isValidTCPDestination(destination) {
-			return networkPolicyAnnotation{}, managererrors.NewError(managererrors.ErrorBadRequest, "network.allowOut: invalid IP, CIDR, or domain %q", destination)
+		if !network.IsFQDN(destination) && !network.IsWildcardFQDN(destination) && !isValidTCPDestination(destination) {
+			return networkPolicyAnnotation{}, managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrInvalidNetworkAllowOut, "invalid IP, CIDR, or domain %q", destination)
 		}
 	}
 	for _, destination := range policy.DenyOut {
 		if !isValidTCPDestination(destination) {
-			return networkPolicyAnnotation{}, managererrors.NewError(managererrors.ErrorBadRequest, "network.denyOut: invalid IP or CIDR %q", destination)
+			return networkPolicyAnnotation{}, managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrInvalidNetworkDenyOut, "invalid IP or CIDR %q", destination)
 		}
 	}
 
@@ -80,10 +80,10 @@ func networkAnnotationRules(rules map[string]map[string]string) (map[string][]ne
 	for domain, headers := range rules {
 		name := strings.ToLower(strings.TrimSuffix(domain, "."))
 		if len(validation.IsDNS1123Subdomain(strings.TrimPrefix(name, "*."))) != 0 {
-			return nil, managererrors.NewError(managererrors.ErrorBadRequest, "network.rules: invalid transform domain %q", domain)
+			return nil, managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrInvalidNetworkHeaderRules, "invalid transform domain %q", domain)
 		}
 		if _, found := normalized[name]; found {
-			return nil, managererrors.NewError(managererrors.ErrorBadRequest, "network.rules: duplicate transform domain %q", name)
+			return nil, managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrInvalidNetworkHeaderRules, "duplicate transform domain %q", name)
 		}
 		normalized[name] = []networkAnnotationRule{{Transform: &networkHeaderTransform{Headers: headers}}}
 	}
@@ -104,15 +104,6 @@ func encodeInlineRules(rules []agentsv1alpha1.SecurityRule) (string, error) {
 	return string(raw), err
 }
 
-// ValidateNetworkPolicy checks the encoded header rule budget before sandbox lookup.
-func (*Infra) ValidateNetworkPolicy(policy infra.SandboxNetworkConfig) error {
-	if len(policy.HeaderRules) == 0 {
-		return nil
-	}
-	_, err := encodeHeaderRules(policy.HeaderRules)
-	return err
-}
-
 // encodeHeaderRules retains the legacy rule names, ordering and serialized size limit.
 func encodeHeaderRules(headers map[string]map[string]string) (string, error) {
 	rules := make([]agentsv1alpha1.SecurityRule, 0, len(headers))
@@ -131,19 +122,18 @@ func encodeHeaderRules(headers map[string]map[string]string) (string, error) {
 	return encodeInlineRules(rules)
 }
 
-// ValidateNetworkDelivery checks the create policy before template or checkpoint lookup.
-func (i *Infra) ValidateNetworkDelivery(network infra.NetworkDelivery) error {
-	_, err := i.networkAnnotations(network)
-	return err
-}
-
-func (i *Infra) networkAnnotations(network infra.NetworkDelivery) (map[string]string, error) {
-	policy := network.Policy
+func (i *Infra) networkAnnotations(network infra.SandboxNetworkOptions) (map[string]string, error) {
+	policy := network.NetworkConfig
+	if !i.networkPolicyAnnotations {
+		if err := validateTrafficPolicyAllowOut(policy.AllowOut); err != nil {
+			return nil, err
+		}
+	}
 	var profile string
 	var rules []agentsv1alpha1.SecurityRule
 	var err error
-	if network.OpenKruise != nil {
-		profile, rules, err = i.parseOpenKruiseNetwork(*network.OpenKruise, len(policy.HeaderRules) > 0)
+	if network.SecurityProfile != nil {
+		profile, rules, err = i.parseSecurityProfileOptions(*network.SecurityProfile, policy.HeaderRules != nil)
 		if err != nil {
 			return nil, err
 		}
@@ -184,16 +174,19 @@ func (i *Infra) networkAnnotations(network infra.NetworkDelivery) (map[string]st
 }
 
 // withNetworkPolicy applies the policy in the claim or clone's existing persistence step.
-func (i *Infra) withNetworkPolicy(modifier func(claim.Handle) error, network *infra.NetworkDelivery) (func(claim.Handle) error, error) {
+func (i *Infra) withNetworkPolicy(modifier func(claim.Handle) error, network *infra.SandboxNetworkOptions) (func(claim.Handle) error, error) {
 	if network == nil {
 		return modifier, nil
 	}
 	policyAnnotations, err := i.networkAnnotations(*network)
 	if err != nil {
+		if managererrors.GetErrCode(err) == managererrors.ErrorUnknown {
+			err = managererrors.WrapError(managererrors.ErrorBadRequest, err, "%s", err)
+		}
 		return nil, err
 	}
 	allowInternet := agentsv1alpha1.True
-	if !i.networkPolicyAnnotations && network.Policy.AllowInternetAccess != nil && !*network.Policy.AllowInternetAccess {
+	if allowed := network.NetworkConfig.AllowInternetAccess; !i.networkPolicyAnnotations && allowed != nil && !*allowed {
 		allowInternet = agentsv1alpha1.False
 	}
 	return func(sbx claim.Handle) error {
@@ -227,6 +220,10 @@ func (i *Infra) withNetworkPolicy(modifier func(claim.Handle) error, network *in
 }
 
 func (s *Sandbox) updateNetworkPolicyAnnotation(ctx context.Context, policy infra.SandboxNetworkConfig) error {
+	// The same header rule budget applies to legacy and annotation-backed policies.
+	if _, err := encodeHeaderRules(policy.HeaderRules); err != nil {
+		return managererrors.WrapError(managererrors.ErrorBadRequest, err, "%s", err)
+	}
 	annotation, err := buildNetworkPolicyAnnotation(policy)
 	if err != nil {
 		return err

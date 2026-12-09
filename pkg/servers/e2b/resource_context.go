@@ -21,21 +21,16 @@ import (
 	"slices"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/openkruise/agents/pkg/servers/web"
 )
 
-func withSandboxResourceContext(apiErr *web.ApiError, sandbox interface{ GetResourceName() string }) *web.ApiError {
+func withSandboxResourceContext(apiErr *web.ApiError, sandbox metav1.Object) *web.ApiError {
 	if apiErr == nil || sandbox == nil {
 		return apiErr
 	}
-	return withSandboxResourceName(apiErr, sandbox.GetResourceName())
-}
-
-func withSandboxResourceName(apiErr *web.ApiError, name string) *web.ApiError {
-	if name == "" {
-		return apiErr
-	}
-	resource := "sandboxResource=" + name
+	resource := fmt.Sprintf("sandboxResource=%s/%s", sandbox.GetNamespace(), sandbox.GetName())
 	// Match whole "; "-delimited segments so a longer resource name cannot
 	// look like it already contains a shorter one.
 	if slices.Contains(strings.Split(apiErr.Message, "; "), resource) {

@@ -53,10 +53,15 @@ func (sc *Controller) DescribeSandbox(r *http.Request) (web.ApiResponse[*models.
 
 	sandbox := sc.convertToE2BSandbox(sbx, utils.GetAccessToken(sbx), domain)
 
-	if netConfig, netErr := sc.manager.SelectNetworkPolicy(r.Context(), sbx); netErr != nil {
+	// Query current network CRs and populate allowOut/denyOut.
+	// Errors are logged but do not fail the describe request.
+	if netConfig, netErr := sbx.SelectNetworkPolicy(r.Context()); netErr != nil {
 		log.Error(netErr, "failed to query network config", "id", id)
-	} else if netConfig != nil && (len(netConfig.AllowOut) > 0 || len(netConfig.DenyOut) > 0) {
-		sandbox.Network = &models.SandboxNetworkConfig{AllowOut: netConfig.AllowOut, DenyOut: netConfig.DenyOut}
+	} else if netConfig != nil {
+		sandbox.Network = &models.SandboxNetworkConfig{
+			AllowOut: netConfig.AllowOut,
+			DenyOut:  netConfig.DenyOut,
+		}
 	}
 
 	return web.ApiResponse[*models.Sandbox]{

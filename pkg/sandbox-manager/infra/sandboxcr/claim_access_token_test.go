@@ -24,7 +24,6 @@ import (
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
 
 func TestValidateAndInitClaimOptions_AccessToken(t *testing.T) {
@@ -45,7 +44,7 @@ func TestValidateAndInitClaimOptions_AccessToken(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// Given independently supplied claim and runtime credentials.
-			input := infra.ClaimSandboxOptions{
+			input := claim.Options{
 				User: "test-user", Template: "test-template", AccessToken: tt.outerToken,
 			}
 			if tt.initialize {

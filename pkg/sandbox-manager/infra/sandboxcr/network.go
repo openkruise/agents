@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -40,7 +41,7 @@ import (
 const e2bPerSandboxTrafficPolicyPriority int32 = 100
 
 var errLegacyNetworkHeadersWithProfile = managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrNetworkHeadersWithInlineProfile,
-	"network.rules and a native security profile cannot be combined in this mode. Enable --e2b-network-annotation and create a new sandbox to use both.")
+	"%s", infra.ErrNetworkHeadersWithInlineProfile)
 
 // sandboxOwnerRef returns an OwnerReference that points to the given Sandbox CR.
 // Setting this on TrafficPolicy CRs ensures they are garbage-collected
@@ -171,11 +172,24 @@ func buildTrafficPolicy(allowOutCIDRs, allowOutDomains, denyOut []string, namesp
 	}
 }
 
+func validateTrafficPolicyAllowOut(allowOut []string) error {
+	for _, destination := range allowOut {
+		if strings.Contains(destination, "*") {
+			return managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrInvalidNetworkAllowOut,
+				"wildcard domains are not supported in this mode. Use a concrete domain instead of %q.", destination)
+		}
+	}
+	return nil
+}
+
 // CreateNetworkPolicy installs the policy for a sandbox using the legacy backend.
 // Annotation-backed policies are already persisted when the sandbox is delivered.
 func (s *Sandbox) CreateNetworkPolicy(ctx context.Context, netConfig infra.SandboxNetworkConfig) error {
 	if _, annotated := s.GetAnnotations()[agentsv1alpha1.AnnotationE2BNetwork]; annotated {
 		return nil
+	}
+	if err := validateTrafficPolicyAllowOut(netConfig.AllowOut); err != nil {
+		return err
 	}
 	if len(netConfig.AllowOut) == 0 && len(netConfig.DenyOut) == 0 {
 		return nil
@@ -213,6 +227,9 @@ func (s *Sandbox) UpdateNetworkPolicy(ctx context.Context, netConfig infra.Sandb
 	annotations := s.GetAnnotations()
 	if _, annotated := annotations[agentsv1alpha1.AnnotationE2BNetwork]; annotated {
 		return s.updateNetworkPolicyAnnotation(ctx, netConfig)
+	}
+	if err := validateTrafficPolicyAllowOut(netConfig.AllowOut); err != nil {
+		return err
 	}
 	if netConfig.HeaderRules != nil {
 		if len(netConfig.HeaderRules) > 0 && annotations[agentsv1alpha1.AnnotationSecurityProfile] != "" {
@@ -346,6 +363,9 @@ func (s *Sandbox) updateAnnotationValue(ctx context.Context, key string, edit fu
 		sbx.Annotations[key] = next
 		return true, nil
 	})
+	if apierrors.IsNotFound(err) {
+		return fmt.Errorf("%w: %w", infra.ErrSandboxNotFound, err)
+	}
 	return err
 }
 

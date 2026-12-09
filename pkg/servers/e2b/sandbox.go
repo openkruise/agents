@@ -34,9 +34,8 @@ import (
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
+	"github.com/openkruise/agents/pkg/utils"
 )
-
-const userNotFoundMessage = "User not found"
 
 var (
 	browserWebSocketReplacer = regexp.MustCompile(`^wss?://[^/]+`)
@@ -62,22 +61,34 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 	if user == nil {
 		log.Error(nil, "user not found")
 		return nil, &web.ApiError{
-			Message: userNotFoundMessage,
+			Message: "User not found",
 		}
 	}
-	sbx, err := sc.manager.GetVisibleSandbox(ctx, user.ID.String(), expectedStates, infra.GetSandboxOptions{
+	getCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	sbx, err := sc.manager.GetSandbox(getCtx, user.ID.String(), expectedStates, infra.GetSandboxOptions{
 		Namespace: sc.getNamespaceOfUser(user),
 		SandboxID: sandboxID,
 	})
 	if err != nil {
 		log.Error(err, "failed to get sandbox")
-		return nil, sandboxLookupAPIError(sandboxID, err)
+		return nil, &web.ApiError{
+			Code:    getSandboxErrorCode(err),
+			Message: fmt.Sprintf("Cannot get sandbox %s: %v", sandboxID, err),
+		}
+	}
+	if utils.IsReservedFailedSandbox(sbx.GetLabels()) {
+		log.Info("sandbox is reserved after failure")
+		return nil, &web.ApiError{
+			Code:    http.StatusNotFound,
+			Message: fmt.Sprintf("Cannot get sandbox %s: sandbox not found", sandboxID),
+		}
 	}
 	log.Info("sandbox found", "sandbox", klog.KObj(sbx))
 	return sbx, nil
 }
 
-// sandboxLookupAPIError maps a manager GetSandbox failure to the E2B HTTP
+// getSandboxErrorCode maps a manager GetSandbox failure to the E2B HTTP
 // boundary. Inconclusive reads and detected ID conflicts become 500. Other
 // classified failures stay 404 on purpose:
 //   - ErrorNotAllowed: another team owns the sandbox, so its existence must not
@@ -85,12 +96,11 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 //   - ErrorBadRequest: the sandbox exists but is not in an accepted state; the
 //     E2B contract has no 400 on these endpoints and SDK clients treat the
 //     sandbox as gone.
-func sandboxLookupAPIError(sandboxID string, err error) *web.ApiError {
-	code := http.StatusNotFound
+func getSandboxErrorCode(err error) int {
 	if managererrors.GetErrCode(err) == managererrors.ErrorInternal {
-		code = http.StatusInternalServerError
+		return http.StatusInternalServerError
 	}
-	return &web.ApiError{Code: code, Message: fmt.Sprintf("Cannot get sandbox %s: %v", sandboxID, err)}
+	return http.StatusNotFound
 }
 
 func (sc *Controller) getNamespaceOfUser(user *models.CreatedTeamAPIKey) string {

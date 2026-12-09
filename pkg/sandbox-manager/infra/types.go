@@ -27,15 +27,12 @@ import (
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
-// The neutral claim request/metrics/admission types are defined once in
+// The neutral claim metrics and admission types are defined once in
 // pkg/lifecycle/claim so the claim engine and the independent Sandbox
 // controller can share them without depending on sandbox-manager. These aliases
-// keep the established infra.* names for sandbox-manager callers. Note that
-// ClaimSandboxOptions.Modifier therefore takes a claim.Handle (the narrow
-// mutation seam) rather than the full infra.Sandbox interface.
+// keep the established infra.* names for sandbox-manager callers.
 type (
 	SandboxAdmission      = claim.SandboxAdmission
-	ClaimSandboxOptions   = claim.Options
 	ClaimMetrics          = claim.Metrics
 	PickSandboxFailure    = claim.PickSandboxFailure
 	LockType              = claim.LockType
@@ -65,6 +62,13 @@ type SaveTimeoutOptions struct {
 	ExtraAnnotations map[string]string
 }
 
+// ClaimSandboxOptions adds network policy to the shared claim options.
+// Its Modifier takes a claim.Handle for mutations in the shared claim flow.
+type ClaimSandboxOptions struct {
+	claim.Options
+	Network *SandboxNetworkOptions `json:"-"`
+}
+
 type CloneSandboxOptions struct {
 	Namespace          string                       `json:"namespace,omitempty"`
 	User               string                       `json:"user"`
@@ -75,6 +79,7 @@ type CloneSandboxOptions struct {
 	CloneTimeout       time.Duration                `json:"cloneTimeout"`
 	CSIMount           *config.CSIMountOptions      `json:"CSIMount"`
 	Modifier           func(sbx claim.Handle) error `json:"-"`
+	Network            *SandboxNetworkOptions       `json:"-"`
 	CreateLimiter      *rate.Limiter                `json:"-"`
 	SkipWaitCheckpoint bool                         `json:"skipWaitCheckpoint"`
 	// MemoryPersistence overrides memory persistence for this Sandbox; nil inherits its current setting.

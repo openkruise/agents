@@ -15,7 +15,7 @@ With `--e2b-network-annotation=true`, sandbox-manager stores those settings in t
 An explicit native SecurityProfile uses `agents.kruise.io/security-profile` with either flag setting.
 Agentio enforces E2B network policy when Sandbox policy discovery is enabled and outbound traffic is routed through its egress gateway.
 The sandbox-manager entrypoint selects the backend. The E2B API passes outbound destinations, internet access and per-domain header assignments to SandboxManager.
-A create request that supplies native rules or a profile asks the selected backend to parse that extension. SandboxManager passes the common policy and optional OpenKruise values to the backend. The `sandboxcr` backend validates them before template or checkpoint lookup and applies the annotations and labels in the same write as the pool claim or checkpoint clone.
+A create request that supplies native rules or a profile asks the selected backend to parse that extension. SandboxManager passes the common policy and optional OpenKruise values to the backend. After template or checkpoint lookup, the `sandboxcr` backend validates and encodes the policy before writing the claimed or cloned Sandbox with its annotations and labels.
 SandboxManager deletes the delivered sandbox if policy installation fails. On update, it looks up the sandbox in the caller's scope, verifies ownership and state, and applies the policy on that same sandbox. The `sandboxcr` backend selects storage for reads and updates from the sandbox's recorded mode.
 
 For example, a client sends this body to `POST /sandboxes`.
@@ -61,6 +61,9 @@ metadata:
 
 Omitting `allow_internet_access` or setting it to `true` keeps the E2B default allow behavior even when `allowOut` has entries.
 Both lists accept IP addresses and CIDRs, and `allowOut` also accepts individual domain names.
+The default TrafficPolicy mode accepts IPv4-mapped IPv6 addresses and CIDRs. Annotation mode rejects them with HTTP 400. Use IPv4 notation for IPv4 destinations in annotation mode.
+Annotation-backed sandboxes also accept wildcard domains such as `*.example.com` in `allowOut`.
+The default TrafficPolicy mode requires concrete domains and returns HTTP 400 for wildcards.
 Each list accepts up to 100 entries at the E2B API.
 Writing an annotation bypasses the `TrafficPolicy` CRD's limit of 20 destinations per rule.
 HTTPS header transforms require the client to trust the gateway CA.

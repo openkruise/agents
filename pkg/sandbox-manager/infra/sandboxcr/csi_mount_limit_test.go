@@ -67,7 +67,7 @@ func csiMountConfigAnnotation(t *testing.T, n int) string {
 }
 
 func TestValidateAndInitClaimOptions_CSIMountLimit(t *testing.T) {
-	base := infra.ClaimSandboxOptions{
+	base := claim.Options{
 		User:        "test-user",
 		Template:    "test-template",
 		InitRuntime: &config.InitRuntimeOptions{},
@@ -162,7 +162,7 @@ func TestCloneSandbox_CSIMountLimit(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			sbx, _, err := testInfra.CloneSandbox(t.Context(), opts, nil)
+			sbx, _, err := testInfra.CloneSandbox(t.Context(), opts)
 			require.Error(t, err)
 			assert.Nil(t, sbx)
 			if tt.wantCreate {
