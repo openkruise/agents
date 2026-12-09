@@ -382,6 +382,7 @@ func (s *supervisor) spawn(argv, env []string) (*child, error) {
 	}
 	// Child streams are inherited; the supervisor itself never logs argv or
 	// environment. Backend stdout/stderr remain the backend's responsibility.
+	// #nosec G702 -- Executes saved launcher argv; control/init cannot supply commands.
 	p, err := os.StartProcess(path, argv, &os.ProcAttr{Dir: s.cwd, Env: env,
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr}, Sys: &syscall.SysProcAttr{Setpgid: true}})
 	if err != nil {
@@ -408,7 +409,7 @@ func executable(name, cwd string, env []string) (string, error) {
 			dir = filepath.Join(cwd, dir)
 		}
 		candidate := filepath.Join(dir, name)
-		info, err := os.Stat(candidate)
+		info, err := os.Stat(candidate) // #nosec G703 -- Intentional launcher PATH lookup, never init/control input.
 		if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
 			return candidate, nil
 		}
