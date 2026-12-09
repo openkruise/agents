@@ -73,9 +73,9 @@ does:
 One way to picture it: the template name is the name of a dish, and each
 build is one attempt to cook that dish. Many attempts can run at the same
 time. Attempts never overwrite each other, but starting a new attempt
-retires same-name attempts that were never submitted: they are marked
-failed as superseded. When someone orders the dish, the kitchen serves
-the newest attempt that finished successfully.
+retires same-name attempts that were never submitted: they are deleted.
+When someone orders the dish, the kitchen serves the newest attempt that
+finished successfully.
 
 ## Words Used in This Document
 
@@ -88,7 +88,7 @@ Every term below is used many times. Each has exactly one meaning here.
 | **Version** | One `SandboxTemplate` custom resource. It stores one build: the definition and the result. Its `metadata.name` is B. |
 | **Build Sandbox** | The private work sandbox of one Version. Uploads land here and steps run here. Users never see it in their sandbox lists. |
 | **Draft** | A reserved Version that has not been submitted yet. Nonterminal Drafts expire after the build timeout, 30 minutes by default; failed Drafts are retained as failure records. |
-| **Superseded** | Marked failed because a newer reservation of the same name arrived. Only unsubmitted Builds can be superseded. The newest unsubmitted Build is the active one. |
+| **Superseded** | Retired by deletion because a newer reservation of the same name arrived. Only unsubmitted Builds can be superseded. The newest unsubmitted Build is the active one. |
 | **Steps** | The build instructions: `RUN`, `COPY`, `ENV`, `USER`, `WORKDIR`. |
 | **Checkpoint** | A saved copy of the Build Sandbox's filesystem, taken after the steps finish. |
 | **Ready** | The build succeeded and can be used to create sandboxes. |
@@ -182,7 +182,7 @@ Community E2B SDK
        |            |                    |         |          |
        v            v                    v         v          v
  E2B API       sandbox-gateway        E2B API    E2B API     E2B API
-       |       signed PUT -> POST         |         |          |
+       |       authed PUT -> POST         |         |          |
        v          multipart              v         v          v
  Manager: reservation / submission / catalog / delivery orchestration
        |
@@ -235,9 +235,9 @@ sequenceDiagram
     loop until Sandbox B is Ready
         M->>K: get Sandbox B / Pod B
     end
-    M-->>SDK: present false, signed upload URL (bound to Sandbox UID, Pod UID, path, expiry)
-    SDK->>SDK: PUT the archive to the signed URL
-    Note over M: the gateway verifies the grant and streams POST multipart to the runtime, landing at /blobs/{filesHash}.tar.gz
+    M-->>SDK: present false, upload URL, X-Access-Token header
+    SDK->>SDK: PUT the archive to the upload URL with X-Access-Token
+    Note over M: the gateway verifies the current Build route token and streams POST multipart to the runtime, landing at /blobs/{filesHash}.tar.gz
     SDK->>M: POST /v2/templates/{T}/builds/{B} (fromImage, steps)
     M->>K: complete Draft B in place (image, folded steps)
     M-->>SDK: accepted
@@ -249,10 +249,10 @@ sequenceDiagram
 
 | Component | Responsibility |
 | --- | --- |
-| E2B API | Authentication, namespace derivation, HTTP models and errors, request validation, DSL folding, signed-upload URL formatting. |
+| E2B API | Authentication, namespace derivation, HTTP models and errors, request validation, DSL folding, upload URL formatting and API Key verification. |
 | Manager | Backend-neutral reservation, submission, catalog, and delivery orchestration; existing quota and delivery policy. |
 | Infra | Kubernetes-backed Sandbox and Template capabilities: informer reads, conditional writes, runtime initialization, and existing claim/clone operations. |
-| sandbox-gateway | Verifies the Build upload capability and streams PUT archives to the unmodified runtime's POST multipart endpoint. |
+| sandbox-gateway | Validates Build upload tokens locally and streams admitted PUT archives to the unmodified runtime's POST multipart endpoint. |
 | SandboxTemplate controller | The independent build lifecycle: execution, capture, status, and cleanup. It must not import Manager or API packages. |
 | Sandbox controller | Pod creation, runtime injection, in-place updates, and normal Sandbox lifecycle. |
 | Checkpoint provider | Captures and restores the declared business-container contents through the Checkpoint resource contract. |
@@ -287,8 +287,11 @@ owns what.
   or Checkpoint name in the same namespace. Reservation and SandboxSet
   admission check both directions against the namespace-scoped Version
   labels. A collision is never resolved by implicit precedence.
-- **Reserved names.** The name `tags` is reserved. A template name may
-  carry at most one `:tag` suffix. T and B are not Kubernetes UIDs.
+- **Reserved names.** The names `tags` and `aliases` are reserved: the
+  former answers the tag routes, and the latter keeps
+  `/templates/{T}/tags` addressable beside `/templates/aliases/{alias}`.
+  A template name may carry at most one `:tag` suffix. T and B are not
+  Kubernetes UIDs.
 - **Every Version is independent.** It owns its Build Sandbox and its
   Checkpoint through its UID. Group membership comes only from the
   immutable template-name label. There is no group resource, no
@@ -506,18 +509,19 @@ of this state lives on the Version itself; nothing is kept elsewhere.
    returned. Every reservation creates a fresh B. Requests are not
    deduplicated by namespace and T. A missing Version is not recovered.
 2. **Supersession.** A newer reservation of the same name supersedes the
-   name's unsubmitted Builds. The reserve use case marks each Draft
-   Failed with reason `Superseded` before returning. Submitted, Building,
-   Ready, and Failed Builds are never superseded. No group-wide lock is
-   held. Concurrent reservations converge on the newest-created
-   unsubmitted Build as the name's active Build. A superseded holder finds
-   out on its next interaction: build status reports `error` with the
-   Superseded reason, submission returns 409, and the existing Failed
-   cleanup releases its placeholder Sandbox while issued upload grants
-   expire within their bounded validity. Submission enforces the same rule
-   itself: it declines an unsubmitted Build that is not the name's
-   newest-created unsubmitted Build. So a superseded Draft cannot be
-   finalized even if its marking write lagged.
+   name's unsubmitted Builds. The reserve use case requests each older
+   Draft's deletion before returning, with UID and resourceVersion
+   preconditions fencing replacement and a concurrent submission; the
+   ownerReference garbage collection releases its placeholder Sandbox.
+   Submitted, Building, Ready, and Failed Builds are never superseded.
+   No group-wide lock is held. Concurrent reservations converge on the
+   newest-created unsubmitted Build as the name's active Build. A
+   superseded holder finds out on its next interaction: build status and
+   submission report not found, and new uploads resolve to the newer
+   active Draft. Submission enforces the same rule itself: it declines
+   an unsubmitted Build that is not the name's newest-created
+   unsubmitted Build. So a superseded Draft cannot be finalized even if
+   its deletion lagged.
 3. Submission preserves the caller's image tag or digest without registry
    access and finalizes the same Version once. A retry whose normalized
    definition equals the accepted Spec succeeds. A different input returns
@@ -550,7 +554,7 @@ selects a Build.
 | Operation | HTTP route | Successful response |
 | --- | --- | --- |
 | Reserve | POST `/v3/templates` | 202 with T/B and metadata. |
-| Probe COPY input | GET `/templates/{T}/files/{hash}` | 201 with `present: false` and a signed `url`. |
+| Probe COPY input | GET `/templates/{T}/files/{hash}` | 201 with `present: false`, the upload `url`, and `headers` containing the caller's `X-API-Key`. |
 | Submit | POST `/v2/templates/{B or T}/builds/{B}` | Empty 202. |
 | Build status | GET `/templates/{B or T}/builds/{B}/status` | 200 with status, the requested templateID, B, empty logs, and a sanitized failure reason when applicable. |
 | Alias/existence | GET `/templates/aliases/{alias}` | 200 for a nonempty namespace-scoped Version group, or 404 when empty. Existence does not imply Ready. |
@@ -561,9 +565,10 @@ selects a Build.
 | Tag count | GET `/templates/{T}/tags/count` | 200 with the number of distinct ready tags. |
 | Tag existence | GET `/templates/{T}/tags/exists` | 200 with `exists` (at least one ready assignment) and the normalized tag. |
 | Tag assignments | GET `/templates/{T}/tags/{tag}/assignments` | 200 with that tag's ready assignments, latest first, keyset-paginated. |
-| List | GET `/v2/templates` | Existing SandboxSet entries plus one projected entry per template-name group: the default Ready Version when available, otherwise the latest-created Build with its current status. |
-| Details | GET `/templates/{T}` | Existing pool details, or the group's default Ready Version projection. |
-| Delete | DELETE `/templates/{T}` | 204 after accepting cleanup of the request-time Version UID set. Referenced groups return 409 without deletion. New Builds after the selection are unaffected. |
+| List | GET `/v2/templates` | Existing SandboxSet entries plus one projected entry per template-name group. The default Ready Version supplies the delivery fields when available; buildStatus follows the newest Build. Supports limit (1–100, default 100) and nextToken, with X-Next-Token when more results exist. Scope is derived from the authenticated team, not a teamID query. |
+| Details (v1) | GET `/templates/{T}` | Existing pool details, or the group's default Ready Version projection. |
+| Details (v2) | GET `/v2/templates/{T}` | Template identity and latest buildStatus, plus defaultBuild only when a Ready Version exists. The template ID is its logical name; tag-qualified names are rejected. |
+| Delete | DELETE `/templates/{T}` | 204 after accepting cleanup of the request-time Version UID set. Delivered Sandboxes and referencing SandboxSets do not block deletion or get deleted. Non-default tag references return 400; new Builds after the selection are unaffected. |
 | Create instance | POST `/sandboxes` | 201 after existing delivery, runtime initialization, and request-level configuration. |
 
 ### Tags
@@ -645,15 +650,16 @@ Content-Type: application/json
 
 1. Manager generates a fresh random B and creates an independent Draft in
    the caller's namespace with `LabelTemplateName: T`, the requested
-   resources, runtimes, and tags. It then creates the Version-owned Build
-   Sandbox. Concurrent requests for the same namespace and T create
+   resources, runtimes, and tags. The build controller creates the Version-owned
+   Build Sandbox. Concurrent requests for the same namespace and T create
    distinct Versions with no shared reservation record. The newest
-   reservation marks the name's older unsubmitted Builds Failed with
-   reason `Superseded`. Reconciliation never creates or recreates a
-   Version.
-2. Reservation returns 202 with T/B only after those creation steps
-   succeed. A failure or a lost response may leave a Draft behind for
-   expiry cleanup. A new request does not resume that reservation.
+   reservation requests the deletion of the name's strictly older active
+   Drafts. Equal creation timestamps do not supersede each other.
+   Reconciliation never creates or recreates a Version.
+2. Reservation returns 202 with T/B after the Draft is stored. The upload
+   probe waits for the controller to materialize the Build Sandbox. A lost
+   response may leave a Draft behind for expiry cleanup. A new request does
+   not resume that reservation.
 3. The Build Sandbox runs the configured placeholder image reference
    without resolving tags. It mounts the `/blobs` emptyDir, gets the
    declared runtime injection, and disables service-account-token
@@ -663,7 +669,7 @@ Content-Type: application/json
 ### COPY Upload
 
 ```json
-{"present":false,"url":"<signed-build-sandbox-files-address>"}
+{"present":false,"url":"<build-sandbox-files-address>","headers":{"X-Access-Token":"<build-sandbox-runtime-token>"}}
 ```
 
 1. `filesHash` is exactly 64 lowercase hexadecimal characters. It is an
@@ -671,23 +677,31 @@ Content-Type: application/json
    compared with an ETag, MD5, or content digest.
 2. Each archive is stored at `/blobs/{filesHash}.tar.gz` in the active
    Build's emptyDir. A probe resolves T to the name's newest-created
-   unsubmitted Version. No cross-Build cache hit is claimed, and probes
-   return `present: false`.
-3. A grant is valid for five minutes. It is bound to the original Sandbox
-   UID, Pod UID, exact blob path, and expiry. The URL exposes neither raw
-   UIDs nor the runtime access token.
-4. The gateway accepts only the signed Build PUT on the runtime files
-   endpoint. It verifies the capability before injecting runtime
-   authentication and the Basic root identity. It then streams a POST
-   multipart to the unmodified envd.
+   unsubmitted, non-deleting Version in the caller's namespace. The
+   target must still be an active Draft. If several active Drafts share
+   the newest creation timestamp, the probe returns 409 rather than
+   choosing one by its random Build ID. No cross-Build cache hit is
+   claimed, and successful probes return `present: false`.
+3. The URL identifies the Build route and the blob key. An API Key is
+   required to obtain it. The response returns the Build Sandbox's existing
+   runtime `X-Access-Token` in the SDK-compatible `headers` field, with
+   `Cache-Control: no-store`. The stock SDK applies the header to the PUT.
+   The response does not echo the API Key or put credentials in the URL.
+4. The standalone gateway handles only PUT on the Build runtime files
+   endpoint, with exactly one valid blob key. It verifies the token against
+   the current Running Sandbox route and streams a multipart POST with the
+   same runtime token to unmodified envd. Neither API Key validation nor the
+   Manager is in the PUT path. The token is scoped to the Sandbox, not to an
+   individual file key.
 5. Multipart prefix and suffix handling covers headers-only bodies,
    chunks, and trailers without buffering the complete archive.
-   Non-identity HTTP Content-Encoding is rejected. Ordinary requests keep
-   their existing behavior.
-6. The SDK completes its PUT before submitting. A previously issued grant
-   may remain usable until expiry after submission; the caller owns its
-   own Build's concurrent writes. No upload sealing or completion callback
-   exists.
+   Non-identity HTTP Content-Encoding is rejected; caller credentials and
+   framing-related headers are stripped from request trailers. Ordinary
+   requests keep their existing behavior.
+6. The SDK completes its PUTs before submitting. Submission or
+   supersession prevents a new probe for that Build, but does not revoke
+   the runtime token or add a separate PUT cutoff. An already issued token
+   works while the Build route is Running and its token still matches.
 7. `force` and `forceUpload` are accepted no-ops. They create no separate
    blob-publication state machine.
 
@@ -728,7 +742,8 @@ Content-Type: application/json
    runtime envelope cannot change at submission, and it always includes
    agent-runtime.
 3. `x-e2b-kruise-image-acceleration` accepts a boolean intent only.
-   Acceleration is asynchronous and never delays Ready.
+   This stage records the intent; the follow-up implements the optional
+   Builder. Acceleration is asynchronous and never delays Ready.
 4. `force` requests no replay and bypasses no submitted-input
    immutability.
 
@@ -740,7 +755,7 @@ Content-Type: application/json
 | Draft / Building | Build status reports waiting or building, never Ready. |
 | Ready | Status reports ready. Details use the existing required E2B fields and resource projection. |
 | Failed | Status reports error with a sanitized reason and, where available, the confirmed failed-step index. |
-| Superseded Build | Status reports `error` with the Superseded reason. Submitting its B returns 409. Probes and uploads resolve T to the active Build. |
+| Superseded Build | After deletion, status and submission return 404. While deletion lags, submission returns 409. New probes resolve T to the active Draft. |
 | No Ready Version during creation | The same create-path not-found response as a missing template. |
 | Ambiguous resource name, or changed submitted input | 409. |
 | Bad protocol input, or an unsupported workload projection | 400. |
@@ -990,9 +1005,11 @@ status:
 1. Request-level initialization, environment variables, identity, dynamic
    mounts, resource overrides, and quota/admission stay in their existing
    delivery flows.
-2. A restored build receives request initialization and a fresh runtime
-   access token when initialization is enabled. The frozen recipe never
-   reruns.
+2. A restored build never inherits the Build Sandbox's runtime token.
+   It receives request initialization and a fresh runtime token when
+   initialization is enabled. If initialization is skipped, the delivered
+   Sandbox still gets a fresh gateway token without calling runtime init.
+   The frozen recipe never reruns.
 3. Delivered Sandboxes are not controlled by the Build Version and carry
    no live TemplateRef. They contain the frozen inline workload or the
    checkpoint restore identifier.
@@ -1024,12 +1041,17 @@ name is a batch of per-Version cleanups over a snapshot of the group.
    untouched. If expiry wins, the deletion timestamp prevents reuse.
    Only the target Version and its children are cleaned; sibling
    Versions are retained.
-3. DELETE T first selects the existing Version UID set and marks every
-   selected Version before checking references. References include
-   external SandboxSets targeting Versions or existing Checkpoint-owned
-   recovery templates, and Sandboxes still using the artifact. If
-   references remain, the request rolls back its own markers and returns
-   409 without deleting any selected Version.
+3. DELETE T selects the existing Version UID set from the informer and
+   requests foreground deletion of each selected Version using UID and
+   resource-version preconditions. There is no reverse-reference scan,
+   pre-delete annotation, or deletion rollback. Delivered Sandboxes and
+   external SandboxSets have independent lifecycles: their references do
+   not prevent deletion, and they are not deleted with the Version.
+   SandboxSet consumption of a missing or deleting Template fails through
+   its existing controller validation. This deliberately differs from
+   E2B's running/paused Sandbox deletion restriction. The Checkpoint
+   provider owns the safety of physical artifact removal, including any
+   storage dependencies of already delivered instances.
 4. Cleanup relies on the step-boundary deletion gates to stop a remote
    execution already in flight. It requests deletion of the owned Build
    Sandbox, Checkpoint, and any
@@ -1048,18 +1070,20 @@ name is a batch of per-Version cleanups over a snapshot of the group.
    Orphaned resources are not repaired from historical records. When
    the group's Version set becomes empty, no independent name binding
    remains.
-7. Normal route discovery observes execution-sandbox deletion. Issued
-   upload grants have bounded validity and cannot authorize a replacement
-   Pod or Sandbox. No separate upload-revocation callback exists.
+7. Normal route discovery observes execution-sandbox deletion. Uploads
+   require the current Build Sandbox route and its runtime token. The
+   recorded execution identity prevents a Build from silently recreating
+   its upload Sandbox. No separate upload-revocation callback exists.
 
 What DELETE T covers: only the selected Version UIDs, including Draft and
 Building Versions. A confirmed deletion interrupts their execution without
 replay. New same-name Builds reserved after the selection remain usable.
 Repeated deletion is idempotent. If an individual delete fails after
 other deletes were accepted, completed deletions are not rolled back, and
-the remaining markers permit a retry. There is no group-wide deletion
-lock. Existing SandboxSet and ordinary Checkpoint deletion behavior is
-unchanged.
+undeleted Versions remain eligible for a later deletion request. A new
+request selects its own current UID set; retry an individual Build ID to
+avoid including newer siblings. There is no group-wide deletion lock.
+Existing SandboxSet and ordinary Checkpoint deletion behavior is unchanged.
 
 ## Security and Deployment
 
@@ -1072,10 +1096,9 @@ unchanged.
    receive no control-plane service-account token. The independent
    controller keeps its deployment's ordinary isolation and runtime
    transport.
-3. The gateway fails closed for Build routes, even when ordinary traffic
-   authentication is disabled. Capability verification precedes runtime
-   credential injection. Signatures and injected credentials are never
-   logged.
+3. The standalone gateway requires a matching runtime token for Build
+   uploads even when ordinary traffic authentication is disabled. Do not
+   log request credentials or the credential-bearing probe response.
 4. Runtime TLS declarations must be honored by configured client
    material. A declared TLS runtime is never silently downgraded to
    plaintext.
@@ -1088,12 +1111,11 @@ unchanged.
 
 | Component | Configuration or prerequisite |
 | --- | --- |
-| sandbox-manager | `--template-build-placeholder-image` accepts a platform image reference, as a tag or a digest. Reservation stores the configured reference without tag resolution. Manager RBAC grants `sandboxtemplates/finalizers` update so Build Sandboxes can carry a blocking Version owner reference. |
-| agent-sandbox-controller | `--sandboxtemplate-placeholder-image` accepts a platform image reference, as a tag or a digest. The build controller materializes each Draft's placeholder Build Sandbox before upload; an empty value leaves materialization to the manager-side creation. |
+| agent-sandbox-controller | Set `--sandboxtemplate-placeholder-image` to a platform image reference, as a tag or a digest, before enabling template reservation. The build controller alone materializes each Draft's placeholder Build Sandbox before upload. |
 | agent-sandbox-controller | Build Versions reconcile on every replica and run builds inline on the controller's reconcile workers (`--sandboxtemplate-workers`, default 10); multi-replica deployments must keep the Manager's `--leader-elect` enabled. |
 | agent-sandbox-controller | `--template-build-timeout`, default 30m. Draft expiry starts at Version creation; execution and capture share a separate budget starting at the first `BuildReady=False`, reason `Running` transition. |
 | Runtime clients | Configure client TLS material when the deployed runtime advertises TLS. |
-| sandbox-gateway | Load the Build-upload filter and keep its signed-route verification and streaming transformation. |
+| COPY upload ingress | Production configures `--e2b-domain` and uses the existing trusted HTTPS ingress through the standalone `sandbox-gateway`. The upload endpoint must not redirect credentials out of that ingress. Legacy proxy paths are not COPY upload endpoints. |
 | Runtime | Existing agent-runtime injection, envd initialization, process service, and multipart file upload. No envd fork is required. |
 | Checkpoint provider | A working filesystem capture/restore implementation for E2B builds. Independent memory Checkpoints keep their existing backend requirements. A missing backend cannot produce a Ready build. |
 
@@ -1244,6 +1266,6 @@ images are approved before the actual-environment run.
 - A real gateway/runtime/backend SDK flow before declaring the build
   feature verified.
 
-Group deletion tests must prove snapshot UID scope, reference rollback,
+Group deletion tests must prove snapshot UID scope, consumer independence,
 partial-delete retry, and survival of subsequently reserved same-name
 Builds.

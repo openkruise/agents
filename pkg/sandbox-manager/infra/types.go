@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/time/rate"
 
+	"github.com/openkruise/agents/api/v1alpha1"
 	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	"github.com/openkruise/agents/pkg/utils/runtime"
@@ -49,6 +50,7 @@ const (
 // TemplateInfo is the neutral template view used by the management API. It
 // carries business values only; backend objects stay inside the implementation.
 type TemplateInfo struct {
+	Namespace   string
 	Name        string
 	CPUMilli    int64
 	MemoryMB    int64
@@ -104,6 +106,70 @@ type CloneSandboxOptions struct {
 	// ControlPlaneSource is the control plane that drives this clone. See the
 	// field of the same name on ClaimSandboxOptions.
 	ControlPlaneSource string `json:"controlPlaneSource,omitempty"`
+	// TemplateBuild restores a captured template Build whose Version is the restore definition.
+	TemplateBuild *TemplateBuild `json:"-"`
+	// InitRuntime replaces the runtime initialization recorded by the checkpoint.
+	InitRuntime *config.InitRuntimeOptions `json:"-"`
+}
+
+// TemplateBuild is a data-only snapshot of one independent template Build,
+// shared with the claim request.
+type TemplateBuild = claim.TemplateBuild
+
+// TemplateEntry projects one template name in the catalog. Build is the
+// default Ready Build (or the latest Build when none is Ready). LatestBuild
+// independently tracks the newest Build, and CreatedAt is the oldest visible Build time.
+type TemplateEntry struct {
+	Build       TemplateBuild
+	LatestBuild TemplateBuild
+	CreatedAt   time.Time
+	BuildCount  int
+}
+
+type CreateTemplateBuildOptions struct {
+	Namespace string
+	Name      string
+	BuildID   string
+	CPUCount  int64
+	MemoryMB  int64
+	Runtimes  []string
+}
+
+// SupersedeTemplateBuildsOptions identifies the template name's older unsubmitted Builds to delete.
+type SupersedeTemplateBuildsOptions struct {
+	Namespace string
+	Name      string
+	// KeepBuildID identifies the reservation; only Drafts strictly older than it are superseded.
+	KeepBuildID string
+}
+
+type GetTemplateBuildOptions struct {
+	Namespace string
+	// Name, when set, must match the Build's template name.
+	Name    string
+	BuildID string
+}
+
+type SubmitTemplateBuildOptions struct {
+	Namespace string
+	// Name, when set, must match the Build's template name.
+	Name     string
+	BuildID  string
+	Image    string
+	Runtimes []string
+	// BuildOptions is nil for a static image-only definition.
+	BuildOptions          *v1alpha1.SandboxTemplateBuildOptions
+	Checkpoint            *v1alpha1.CheckpointStrategy
+	ArtifactsAcceleration *v1alpha1.ArtifactsAccelerationStrategy
+	PersistentContents    []string
+}
+
+type ResolveTemplateBuildOptions struct {
+	Namespace string
+	// Name selects the latest-created Ready Build of a template name.
+	Name string
+	// BuildID instead pins that Build, which must be Ready.
+	BuildID string
 }
 
 type CreateCheckpointOptions struct {

@@ -34,8 +34,7 @@ import (
 )
 
 // buildSandboxImage is the placeholder image a materialized Build Sandbox
-// runs before submission. An empty value leaves materialization to the
-// manager-side creation of the build sandbox.
+// runs before submission. An empty value disables build sandbox materialization.
 var buildSandboxImage string
 
 // eventCreateBuildSandboxFailed is the Warning event reason for a failed
@@ -44,7 +43,7 @@ const eventCreateBuildSandboxFailed = "CreateBuildSandboxFailed"
 
 func init() {
 	flag.StringVar(&buildSandboxImage, "sandboxtemplate-placeholder-image", buildSandboxImage,
-		"Placeholder image for controller-materialized template Build Sandboxes, by tag or digest; empty leaves materialization to the manager-side creation")
+		"Placeholder image for template Build Sandboxes, by tag or digest; required for independent template builds")
 }
 
 // validateBuildSandboxImage rejects an unparsable image reference at

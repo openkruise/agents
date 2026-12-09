@@ -25,6 +25,7 @@ import (
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -126,7 +127,11 @@ func sandboxFromQuotaEvent(obj any, deleted bool) *v1alpha1.Sandbox {
 }
 
 func quotaSnapshotFromSandbox(sbx *v1alpha1.Sandbox) (infra.QuotaSandboxSnapshot, bool) {
-	if sbx == nil {
+	// A SandboxTemplate Version controller reference marks a build sandbox:
+	// internal machinery of the template build pipeline, not a user workload.
+	// Skipping it on every event keeps build traffic from consuming or
+	// churning user sandbox quota.
+	if sbx == nil || sandboxtemplate.VersionOwnerReference(sbx) != nil {
 		return infra.QuotaSandboxSnapshot{}, false
 	}
 	live := utils.IsLiveForQuota(sbx)

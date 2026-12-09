@@ -75,9 +75,18 @@ func TestRouteSecurityAndJSONCompatibility(t *testing.T) {
 		expectObject  bool
 		expectJSONKey bool
 		expectAuth    bool
+		expectBuild   bool
 	}{
 		{name: "full token", route: fullRoute("id", "ns", "name", "uid", "1"), expectObject: true, expectJSONKey: true, expectAuth: true},
 		{name: "id only empty token", route: idOnlyRoute("id", "uid", "1")},
+		{
+			name: "build route", expectObject: true, expectJSONKey: true, expectBuild: true,
+			route: func() Route {
+				route := fullRoute("opaque-id", "ns", "name", "uid", "1")
+				route.TemplateBuild = true
+				return route
+			}(),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -100,6 +109,11 @@ func TestRouteSecurityAndJSONCompatibility(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectJSONKey, strings.Contains(string(payload), `"namespace"`))
 			assert.Equal(t, tt.expectJSONKey, strings.Contains(string(payload), `"name"`))
+			assert.Equal(t, tt.expectBuild, strings.Contains(string(payload), `"templateBuild"`))
+			var decoded Route
+			require.NoError(t, json.Unmarshal(payload, &decoded))
+			assert.Equal(t, tt.route, decoded)
+			assert.Equal(t, tt.expectBuild, decoded.TemplateBuild)
 		})
 	}
 }
@@ -132,6 +146,7 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 		expectToken string
 		expectAuth  bool
 		expectWake  bool
+		expectBuild bool
 		expectState string
 		expectIP    string
 		expectError string
@@ -249,6 +264,49 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 			expectIP:    "10.0.0.1",
 		},
 		{
+			name: "controller template owner marks build without parsing ID",
+			sandbox: func() *agentsv1alpha1.Sandbox {
+				sandbox := newSandbox(map[string]string{sandboxid.LabelKey: "opaque-id"}, nil)
+				controller := true
+				sandbox.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: agentsv1alpha1.GroupVersion.String(), Kind: "SandboxTemplate", Name: "version", UID: "version-uid", Controller: &controller,
+				}}
+				return sandbox
+			}(),
+			expectID: "opaque-id", expectBuild: true,
+		},
+		{
+			name: "non-controller template owner does not mark build",
+			sandbox: func() *agentsv1alpha1.Sandbox {
+				sandbox := newSandbox(nil, nil)
+				sandbox.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: agentsv1alpha1.GroupVersion.String(), Kind: "SandboxTemplate", Name: "version", UID: "version-uid",
+				}}
+				return sandbox
+			}(),
+			expectID: "ns--name",
+		},
+		{
+			name: "build-looking ID alone does not mark build",
+			sandbox: func() *agentsv1alpha1.Sandbox {
+				sandbox := newSandbox(map[string]string{sandboxid.LabelKey: "st-build"}, nil)
+				return sandbox
+			}(),
+			expectID: "st-build",
+		},
+		{
+			name: "unrelated controller does not mark build",
+			sandbox: func() *agentsv1alpha1.Sandbox {
+				sandbox := newSandbox(nil, nil)
+				controller := true
+				sandbox.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: agentsv1alpha1.GroupVersion.String(), Kind: "SandboxSet", Name: "set", UID: "set-uid", Controller: &controller,
+				}}
+				return sandbox
+			}(),
+			expectID: "ns--name", expectState: sandboxstate.Available, expectIP: "10.0.0.1",
+		},
+		{
 			name:        "nil sandbox rejected",
 			expectError: "sandbox is nil",
 		},
@@ -282,6 +340,7 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 			assert.Equal(t, tt.expectToken, route.AccessToken)
 			assert.Equal(t, tt.expectAuth, route.RequireTrafficAuth)
 			assert.Equal(t, tt.expectWake, route.WakeOnTraffic)
+			assert.Equal(t, tt.expectBuild, route.TemplateBuild)
 		})
 	}
 }

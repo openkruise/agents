@@ -241,6 +241,27 @@ func TestConvertBuildRecipeCopiesCommandEnvironment(t *testing.T) {
 	assert.Equal(t, "build", converted.BuildOptions.Steps[1].Command.Env["MODE"])
 }
 
+func TestValidCopySource(t *testing.T) {
+	for _, tt := range []struct {
+		src   string
+		valid bool
+	}{
+		{src: ""},
+		{src: "/src"},
+		{src: ".."},
+		{src: "../src"},
+		{src: "dir/../../src"},
+		{src: ".", valid: true},
+		{src: "src", valid: true},
+		{src: "dir/../src", valid: true},
+		{src: "..data", valid: true},
+	} {
+		t.Run(tt.src, func(t *testing.T) {
+			assert.Equal(t, tt.valid, validCopySource(tt.src))
+		})
+	}
+}
+
 func TestConvertBuildRecipeRejects(t *testing.T) {
 	valid := func(mutate func(*models.TemplateBuildStartV2)) models.TemplateBuildStartV2 {
 		request := models.TemplateBuildStartV2{
@@ -284,11 +305,11 @@ func TestConvertBuildRecipeRejects(t *testing.T) {
 			wantMessage: "fromImageRegistry",
 		},
 		{
-			name: "COPY is rejected",
+			name: "COPY without files hash is rejected",
 			request: valid(func(r *models.TemplateBuildStartV2) {
 				r.Steps = []models.TemplateStep{{Type: "COPY", Args: []string{"src", "dst"}}}
 			}),
-			wantMessage: `type "COPY" is not supported`,
+			wantMessage: "filesHash",
 		},
 		{
 			name: "ADD is rejected",

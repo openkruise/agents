@@ -27,6 +27,7 @@ import (
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxstate"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -43,6 +44,7 @@ type Route struct {
 	AccessToken        string    `json:"accessToken,omitempty"`
 	RequireTrafficAuth bool      `json:"requireTrafficAuth,omitempty"`
 	WakeOnTraffic      bool      `json:"wakeOnTraffic,omitempty"`
+	TemplateBuild      bool      `json:"templateBuild,omitempty"`
 }
 
 // CanRouteTraffic reports whether the sandbox is running and has a traffic address.
@@ -122,6 +124,7 @@ func RouteFromSandbox(sandbox *agentsv1alpha1.Sandbox) (Route, error) {
 		AccessToken:        utils.GetAccessToken(sandbox),
 		RequireTrafficAuth: identity.IsAccessTokenRequested(sandbox),
 		WakeOnTraffic:      utils.WakeOnIngressTrafficEnabled(sandbox),
+		TemplateBuild:      sandboxtemplate.VersionOwnerReference(sandbox) != nil,
 	}
 	if err := route.validate(); err != nil {
 		return Route{}, err

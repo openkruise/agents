@@ -18,6 +18,7 @@ package claim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -76,6 +77,19 @@ func BuildUserMetadataKeys(labels, annotations map[string]string) *v1alpha1.Upda
 // issued (context already done), so the caller can release admission.
 var errSandboxCreateNotAttempted = fmt.Errorf("sandbox create not attempted")
 
+// IsSandboxCreateNotAttempted reports whether the create was aborted before
+// it was issued, so callers keep their own error classification.
+func IsSandboxCreateNotAttempted(err error) bool {
+	return errors.Is(err, errSandboxCreateNotAttempted)
+}
+
+// MarkSandboxCreateNotAttempted marks a create that was aborted before it was
+// issued, wrapping the cause, so pre-create checks classify the abort the
+// same way the create hook does.
+func MarkSandboxCreateNotAttempted(cause error) error {
+	return fmt.Errorf("%w: %w", errSandboxCreateNotAttempted, cause)
+}
+
 // DefaultCreateSandbox is the create hook used to lock a newly built sandbox.
 // Tests override it to intercept creation.
 var DefaultCreateSandbox = CreateSandbox
@@ -86,7 +100,7 @@ var DefaultCreateSandbox = CreateSandbox
 func CreateSandbox(ctx context.Context, sbx *v1alpha1.Sandbox, c client.Client) (*v1alpha1.Sandbox, error) {
 	select {
 	case <-ctx.Done():
-		return nil, fmt.Errorf("%w: %w", errSandboxCreateNotAttempted, ctx.Err())
+		return nil, MarkSandboxCreateNotAttempted(ctx.Err())
 	default:
 	}
 	sbx.Annotations = tracing.InjectTraceContext(ctx, sbx.Annotations)

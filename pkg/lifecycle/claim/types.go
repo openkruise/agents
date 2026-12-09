@@ -126,6 +126,35 @@ type SandboxAdmission struct {
 // admission after a failed claim so a slow quota backend cannot block cleanup.
 const SandboxAdmissionReleaseTimeout = 250 * time.Millisecond
 
+// TemplateBuild identifies a resolved build without backend clients or callbacks.
+type TemplateBuild struct {
+	Namespace string
+	// Name is the logical template name shared by independent Builds.
+	Name    string
+	BuildID string
+	// UID distinguishes a Build from a later Build that reuses its ID.
+	UID string
+	// Submitted reports that the build definition has been accepted.
+	Submitted bool
+	// Deliverable reflects the backend's published-build eligibility check.
+	Deliverable bool
+	Phase       string
+	Message     string
+	// CheckpointID restores a captured Build and is empty for a static definition.
+	CheckpointID string
+	// Deleting reports that Kubernetes deletion has been requested.
+	Deleting bool
+	// CreatedAt orders Build projections for catalogs.
+	CreatedAt time.Time
+	// FinishedAt is the terminal BuildReady condition transition time;
+	// nil while the Build is unfinished or no transition is recorded.
+	FinishedAt *time.Time
+	// Resources is the build's declared envelope, projected by catalogs.
+	Resources SandboxResource
+	// ProjectionValid marks a Build whose Version can back a catalog entry.
+	ProjectionValid bool
+}
+
 // LockType records how a claimed sandbox was secured.
 type LockType string
 
@@ -145,6 +174,13 @@ type Options struct {
 	User string `json:"user"`
 	// Template specifies the pool to claim sandbox from, Required
 	Template string `json:"template"`
+	// TemplateBuild cold-starts a static Ready template Build instead of
+	// using a pool. Only the sandboxcr claim flow interprets it.
+	TemplateBuild *TemplateBuild `json:"-"`
+	// PrepareNewSandbox supplies a new sandbox instead of selecting from a pool.
+	PrepareNewSandbox func(context.Context) (*Sandbox, error) `json:"-"`
+	// CheckSource revalidates the source around creation, when required by the backend.
+	CheckSource func(context.Context) error `json:"-"`
 	// CandidateCounts is the maximum number of available sandboxes to select from the cache
 	CandidateCounts int `json:"candidateCounts"`
 	// Lock string used in optimistic lock
