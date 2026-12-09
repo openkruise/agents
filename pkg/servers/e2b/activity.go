@@ -26,6 +26,7 @@ import (
 
 	"github.com/openkruise/agents/pkg/servers/web"
 	"github.com/openkruise/agents/pkg/tracing"
+	"github.com/openkruise/agents/pkg/utils/logs"
 )
 
 // requestActivity belongs to one controller. The signal receiver is the sole waiter.
@@ -54,9 +55,9 @@ func (a *requestActivity) admit() (admitted, draining bool) {
 	return true, a.draining
 }
 
-// beginTask transfers a share of the parent handler's activity to detached
-// work. Register before launching it, while the parent is still admitted.
-func (a *requestActivity) beginTask() func() {
+// registerTask counts detached work and returns its completion callback.
+// Call it before launching the task, while the parent handler is still admitted.
+func (a *requestActivity) registerTask() func() {
 	a.mu.Lock()
 	a.active++
 	a.mu.Unlock()
@@ -116,6 +117,7 @@ func (a *requestActivity) wrap(next http.Handler) http.Handler {
 			if id == "" {
 				id = tracing.NewRequestID()
 			}
+			klog.FromContext(r.Context()).V(logs.DebugLogLevel).Info("Rejected E2B request after drain", "path", r.URL.Path, "requestID", id)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			if err := json.NewEncoder(w).Encode(web.ApiError{Code: http.StatusServiceUnavailable, Message: "sandbox manager is shutting down", RequestID: id}); err != nil {

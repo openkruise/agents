@@ -415,7 +415,7 @@ func TestControllerDrainsAfterSignalAtStartupCompletion(t *testing.T) {
 			}
 
 			// Keep the drain open until a business request has gone through it.
-			finishTask := sync.OnceFunc(controller.activity.beginTask())
+			finishTask := sync.OnceFunc(controller.activity.registerTask())
 			defer finishTask()
 			stop := make(chan os.Signal, 1)
 			defer close(stop)

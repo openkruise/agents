@@ -38,7 +38,7 @@ func (sc *Controller) RefreshTrafficAccessToken(r *http.Request) (web.ApiRespons
 		Namespace:    sc.getNamespaceOfUser(user),
 		SandboxID:    r.PathValue("sandboxID"),
 		User:         user.ID.String(),
-		RegisterTask: sc.activity.beginTask,
+		RegisterTask: sc.activity.registerTask,
 	})
 	if err != nil {
 		return web.ApiResponse[*models.TrafficAccessToken]{}, trafficTokenAPIError(err)

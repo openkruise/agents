@@ -21,7 +21,10 @@ spec:
         component: sandbox-manager
         app.kubernetes.io/name: sandbox-manager
     spec:
-      # Pod-level limit for E2E requests still in flight during termination.
+      # E2E shutdown budget. Size it for preStop (if any), the expected time
+      # for requests and detached tasks to finish, 1s of idleness, and cleanup.
+      # Allow at least 211s for 120s of work and the full 90s cleanup budget
+      # without preStop. The drain itself has no fixed time limit.
       terminationGracePeriodSeconds: 150
       serviceAccountName: sandbox-manager
       containers:

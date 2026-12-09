@@ -308,11 +308,15 @@ func (sc *Controller) run(ctx context.Context, cancel context.CancelFunc, stop <
 	}
 
 	go func() {
+		// awaitStartup may already have consumed the signal. In that case, drain immediately.
 		if !stopReceived {
 			<-stop
 		}
-		klog.FromContext(ctx).Info("Waiting for E2B business traffic to become idle")
+		log := klog.FromContext(ctx)
+		log.Info("Waiting for E2B business traffic to become idle")
+		drainStart := time.Now()
 		sc.activity.waitAndSeal()
+		log.Info("E2B business traffic idle; admission sealed", "drainDuration", time.Since(drainStart))
 		shutdownCtx, shutdownCancel := context.WithTimeout(logs.NewContext("action", "shutdown"), consts.ShutdownTimeout)
 		defer shutdownCancel()
 		sc.shutdown(shutdownCtx, cancel)

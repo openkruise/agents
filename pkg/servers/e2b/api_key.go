@@ -174,7 +174,7 @@ func (sc *Controller) DeleteAPIKey(r *http.Request) (web.ApiResponse[struct{}], 
 			// dead memory because API-key IDs are never reused and deleted keys are no
 			// longer enumerated by anti-drift. A stronger tombstone/TTL cleanup policy is
 			// intentionally deferred to a later PR.
-			done := sc.activity.beginTask()
+			done := sc.activity.registerTask()
 			go func(id string) {
 				defer done()
 				sc.cleanupDeletedAPIKeyQuota(ctx, id)
