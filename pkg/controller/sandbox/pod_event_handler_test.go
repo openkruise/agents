@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	_ "github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/utils"
@@ -1798,4 +1799,152 @@ func TestIsActivePodUpdate_ProbeConditions(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+// TestSandboxKeyForPod covers the Pod -> Sandbox resolution that replaced the old
+// assumption that the two share a name. The ownerReference is authoritative; every
+// other shape must fall back to the Pod's own name so the event is still delivered.
+func TestSandboxKeyForPod(t *testing.T) {
+	ownedBy := func(refs ...metav1.OwnerReference) *corev1.Pod {
+		pod := newAgentPod("donor-pod", "default")
+		pod.OwnerReferences = refs
+		return pod
+	}
+	sandboxRef := func(name, apiVersion string, controller bool) metav1.OwnerReference {
+		return metav1.OwnerReference{
+			APIVersion: apiVersion,
+			Kind:       agentsv1alpha1.SandboxControllerKind.Kind,
+			Name:       name,
+			UID:        "sandbox-uid",
+			Controller: boolPtr(controller),
+		}
+	}
+	currentAPIVersion := agentsv1alpha1.GroupVersion.String()
+
+	tests := []struct {
+		name     string
+		pod      *corev1.Pod
+		expected types.NamespacedName
+	}{
+		{
+			name:     "controller ownerReference wins over a differing Pod name",
+			pod:      ownedBy(sandboxRef("original-sandbox", currentAPIVersion, true)),
+			expected: types.NamespacedName{Namespace: "default", Name: "original-sandbox"},
+		},
+		{
+			name:     "controller ownerReference matching the Pod name is unchanged",
+			pod:      ownedBy(sandboxRef("donor-pod", currentAPIVersion, true)),
+			expected: types.NamespacedName{Namespace: "default", Name: "donor-pod"},
+		},
+		{
+			name:     "a different served version of the same group still resolves",
+			pod:      ownedBy(sandboxRef("original-sandbox", agentsv1alpha1.GroupVersion.Group+"/v1beta1", true)),
+			expected: types.NamespacedName{Namespace: "default", Name: "original-sandbox"},
+		},
+		{
+			name:     "the Sandbox ownerReference is picked out of several owners",
+			pod:      ownedBy(metav1.OwnerReference{APIVersion: "v1", Kind: "Node", Name: "node-1"}, sandboxRef("original-sandbox", currentAPIVersion, true)),
+			expected: types.NamespacedName{Namespace: "default", Name: "original-sandbox"},
+		},
+		{
+			name:     "non-controller Sandbox ownerReference falls back to the Pod name",
+			pod:      ownedBy(sandboxRef("original-sandbox", currentAPIVersion, false)),
+			expected: types.NamespacedName{Namespace: "default", Name: "donor-pod"},
+		},
+		{
+			name:     "Sandbox ownerReference from another group falls back to the Pod name",
+			pod:      ownedBy(sandboxRef("original-sandbox", "example.com/v1", true)),
+			expected: types.NamespacedName{Namespace: "default", Name: "donor-pod"},
+		},
+		{
+			name: "controller ownerReference of another kind falls back to the Pod name",
+			pod: ownedBy(metav1.OwnerReference{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       "some-rs",
+				UID:        "rs-uid",
+				Controller: boolPtr(true),
+			}),
+			expected: types.NamespacedName{Namespace: "default", Name: "donor-pod"},
+		},
+		{
+			name:     "empty APIVersion falls back to the Pod name",
+			pod:      ownedBy(sandboxRef("original-sandbox", "", true)),
+			expected: types.NamespacedName{Namespace: "default", Name: "donor-pod"},
+		},
+		{
+			name:     "no ownerReference falls back to the Pod name",
+			pod:      newAgentPod("donor-pod", "default"),
+			expected: types.NamespacedName{Namespace: "default", Name: "donor-pod"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, sandboxKeyForPod(tt.pod))
+		})
+	}
+}
+
+// TestSandboxPodEventHandler_EnqueuesOwningSandbox checks the handlers end to end for a
+// Pod whose name differs from the Sandbox that owns it: the reconcile key must name the
+// Sandbox, because that is the object the reconciler loads.
+func TestSandboxPodEventHandler_EnqueuesOwningSandbox(t *testing.T) {
+	newDonorPod := func() *corev1.Pod {
+		pod := newAgentPod("donor-pod", "default")
+		pod.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion:         agentsv1alpha1.GroupVersion.String(),
+			Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
+			Name:               "original-sandbox",
+			UID:                "original-sandbox-uid",
+			Controller:         boolPtr(true),
+			BlockOwnerDeletion: boolPtr(true),
+		}}
+		return pod
+	}
+	wantKey := types.NamespacedName{Namespace: "default", Name: "original-sandbox"}
+
+	handler := &SandboxPodEventHandler{}
+
+	t.Run("Create", func(t *testing.T) {
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+		defer q.ShutDown()
+
+		handler.Create(context.Background(), event.TypedCreateEvent[client.Object]{Object: newDonorPod()}, q)
+
+		assert.Equal(t, 1, q.Len())
+		item, _ := q.Get()
+		defer q.Done(item)
+		assert.Equal(t, wantKey, item.NamespacedName)
+	})
+
+	t.Run("Update", func(t *testing.T) {
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+		defer q.ShutDown()
+
+		oldPod := newDonorPod()
+		newPod := newDonorPod()
+		// A phase change is what makes the update "active"; the key under test is
+		// independent of that decision.
+		newPod.Status.Phase = corev1.PodRunning
+
+		handler.Update(context.Background(), event.TypedUpdateEvent[client.Object]{ObjectOld: oldPod, ObjectNew: newPod}, q)
+
+		assert.Equal(t, 1, q.Len())
+		item, _ := q.Get()
+		defer q.Done(item)
+		assert.Equal(t, wantKey, item.NamespacedName)
+	})
+
+	t.Run("Delete", func(t *testing.T) {
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+		defer q.ShutDown()
+
+		handler.Delete(context.Background(), event.TypedDeleteEvent[client.Object]{Object: newDonorPod()}, q)
+
+		assert.Equal(t, 1, q.Len())
+		item, _ := q.Get()
+		defer q.Done(item)
+		assert.Equal(t, wantKey, item.NamespacedName)
+	})
 }
