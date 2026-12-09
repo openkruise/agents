@@ -59,6 +59,8 @@ const (
 	retryDrainAction expectations.ScaleAction = "retry-drain"
 )
 
+var drainActions = [...]expectations.ScaleAction{drainAction, retryDrainAction}
+
 const revisionUIDIndex = "sessionServiceUID"
 
 // Add registers the SessionService controller when its API is available.
@@ -229,14 +231,15 @@ func (r *Reconciler) observeExpectations(ctx context.Context, parent *agents.Ses
 		seen[box.Name] = box
 		r.Expectations.ObserveScale(key, expectations.Create, box.Name)
 		uid := string(box.UID)
-		for _, action := range []expectations.ScaleAction{drainAction, retryDrainAction} {
-			if isRetiring(box) || !owned(parent, box) {
+		observed := isRetiring(box) || !owned(parent, box)
+		for _, action := range drainActions {
+			if observed {
 				r.Expectations.ObserveScale(key, action, uid)
 			}
 			unseenDrains[action].Delete(uid)
 		}
 	}
-	for _, action := range []expectations.ScaleAction{drainAction, retryDrainAction} {
+	for _, action := range drainActions {
 		for uid := range unseenDrains[action] {
 			r.Expectations.ObserveScale(key, action, uid)
 		}

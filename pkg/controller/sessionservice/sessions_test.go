@@ -159,13 +159,13 @@ func TestExpireBindings(t *testing.T) {
 			} else {
 				require.Equal(t, original.Items, snapshot.Items, "unsuccessful or unnecessary writes must not change the snapshot")
 			}
-			if mode == "before deadline" && next != 30*time.Minute {
+			if mode == "before deadline" && !next.Equal(now.Add(30*time.Minute)) {
 				t.Fatalf("next=%v", next)
 			}
 			if mode == "near deadline" {
-				require.Equal(t, time.Millisecond, next, "expiry must keep an earlier deadline")
+				require.Equal(t, now, next, "expiry must keep an earlier deadline")
 			}
-			if mode == "conflict" && (next != 0 || current.Annotations["example.com/concurrent"] != "preserved") {
+			if mode == "conflict" && (!next.IsZero() || current.Annotations["example.com/concurrent"] != "preserved") {
 				t.Fatalf("stale snapshot was replayed: %+v next=%v", current.Annotations, next)
 			}
 		})
@@ -293,6 +293,32 @@ func TestExpiryIndependentMembers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMovingPatchConflictDoesNotStartMigration(t *testing.T) {
+	parent := serving(1)
+	parent.Spec.SessionPolicy.Affinity = bestEffortAffinity
+	source, target := member(parent, "source"), member(parent, "target")
+	readyRetentionMember(target)
+	original := sessionbinding.Bindings{"000000000000000session": {CreatedAt: "2026-11-18T10:00:00Z"}}
+	var err error
+	source.Annotations, err = sessionbinding.Encode(map[string]string{sessionbinding.StateAnnotation: stateDraining}, original)
+	require.NoError(t, err)
+	var writes []string
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source, target).
+		WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			writes = append(writes, obj.GetName())
+			if len(writes) == 1 {
+				return apierrors.NewConflict(agents.Resource("sandboxes"), obj.GetName(), errors.New("source changed"))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		}}).Build()
+	var members agents.SandboxList
+	require.NoError(t, c.List(t.Context(), &members))
+	_, changed, err := NewReconciler(c).reconcileSessions(t.Context(), parent, members.Items, &parent.Status)
+	require.True(t, apierrors.IsConflict(err))
+	require.False(t, changed)
+	require.Equal(t, []string{source.Name}, writes, "an unconfirmed Moving phase cannot authorize a migration")
 }
 
 func TestExpirySchedulesDeadline(t *testing.T) {

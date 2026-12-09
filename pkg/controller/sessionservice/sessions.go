@@ -44,18 +44,15 @@ import (
 // independently of replica expectations so retained deleting members can progress
 // while replacements are being created or observed.
 func (r *Reconciler) reconcileSessions(ctx context.Context, parent *agents.SessionService, members []agents.Sandbox, status *agents.SessionServiceStatus) (expiry time.Time, progress bool, err error) {
-	now := time.Now()
-	after, err := r.expireBindings(ctx, parent, members, now)
-	if after > 0 {
-		expiry = now.Add(after)
-	}
-	duplicatesPending, duplicateErr := r.reconcileDuplicateBindings(ctx, parent, members)
+	expiry, err = r.expireBindings(ctx, parent, members, time.Now())
+	bindings := collectOwnedBindings(ctx, parent, members)
+	duplicatesPending, duplicateErr := r.reconcileDuplicateBindings(ctx, parent, bindings)
 	err = errors.Join(err, duplicateErr)
 	// Duplicate repair uses private views: observe them before migrating, while
 	// independent empty members can still finish retirement with UID/RV guards.
 	if !duplicatesPending && parent.Spec.SessionPolicy.Affinity == bestEffortAffinity {
-		marked, markErr := r.markRetiringMemberSessionsMoving(ctx, parent, members)
-		migrationChanged, _, migrationErr := r.reconcileRebindings(ctx, parent, members)
+		marked, markErr := r.markRetiringMemberSessionsMoving(ctx, parent, bindings)
+		migrationChanged, migrationErr := r.reconcileRebindings(ctx, parent, bindings)
 		err = errors.Join(err, markErr, migrationErr)
 		progress = marked || migrationChanged
 	}
@@ -72,10 +69,10 @@ func (r *Reconciler) reconcileSessions(ctx context.Context, parent *agents.Sessi
 
 // expireBindings cleans each owned member and returns the next future expiry.
 // The caller supplies a private snapshot, advanced with successful API responses.
-func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox, now time.Time) (next time.Duration, err error) {
+func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox, now time.Time) (next time.Time, err error) {
 	lifetime := parent.Spec.SessionPolicy.ExpireAfterCreation
 	if lifetime == "" {
-		return 0, nil
+		return next, nil
 	}
 	for i := range snapshot {
 		if ctx.Err() != nil {
@@ -100,8 +97,8 @@ func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionS
 				delete(remaining, id)
 				continue
 			}
-			if wait := deadline.Sub(now); next == 0 || wait < next {
-				next = wait
+			if next.IsZero() || deadline.Before(next) {
+				next = deadline
 			}
 		}
 		if len(remaining) == len(records) {
@@ -120,8 +117,7 @@ func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionS
 // reconcileDuplicateBindings also repairs late target writes after the Moving
 // source is gone. Prefer effective members, then Ready members, then the lowest
 // UID. Even when every copy is unavailable, retain one binding without migrating.
-func (r *Reconciler) reconcileDuplicateBindings(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox) (pending bool, err error) {
-	observed, _ := collectBindingMigrations(ctx, parent, snapshot)
+func (r *Reconciler) reconcileDuplicateBindings(ctx context.Context, parent *agents.SessionService, observed map[*agents.Sandbox]sessionbinding.Bindings) (pending bool, err error) {
 	active := make(map[string][]*agents.Sandbox)
 	for box, records := range observed {
 		for id, record := range records {
@@ -199,33 +195,31 @@ func (r *Reconciler) reconcileDuplicateBindings(ctx context.Context, parent *age
 // markRetiringMemberSessionsMoving handles draining and already-deleting sources.
 // Strict never enters Moving; it keeps the original binding until expiry/release.
 // CreatedAt and any recorded target survive this phase transition.
-func (r *Reconciler) markRetiringMemberSessionsMoving(ctx context.Context, parent *agents.SessionService, members []agents.Sandbox) (changed bool, err error) {
-	for i := range members {
-		box := &members[i]
-		if !owned(parent, box) || !isRetiring(box) {
+func (r *Reconciler) markRetiringMemberSessionsMoving(ctx context.Context, parent *agents.SessionService, bindings map[*agents.Sandbox]sessionbinding.Bindings) (changed bool, err error) {
+	for box, records := range bindings {
+		if !isRetiring(box) {
 			continue
 		}
-		records, decodeErr := sessionbinding.Decode(box.Annotations)
-		if decodeErr != nil {
-			// Invalid bindings are reported by finishRetiringMembers.
-			continue
-		}
-		markMoving := false
+		var next sessionbinding.Bindings
 		for id, record := range records {
 			if record.Phase != sessionbinding.Moving {
+				if next == nil {
+					next = maps.Clone(records)
+				}
 				record.Phase = sessionbinding.Moving
-				records[id] = record
-				markMoving = true
+				next[id] = record
 			}
 		}
-		if markMoving {
-			updated, patchErr := r.patchBindings(ctx, box, records)
-			if patchErr == nil {
-				*box = *updated
-			}
-			changed = changed || patchErr == nil
-			err = errors.Join(err, patchErr)
+		if next == nil {
+			continue
 		}
+		patched, patchErr := r.patchBindingView(ctx, bindings, box, next)
+		if patched && (patchErr != nil || !owned(parent, box)) {
+			// Only valid, owned PATCH responses belong in the migration view.
+			delete(bindings, box)
+		}
+		changed = changed || patched
+		err = errors.Join(err, patchErr)
 	}
 	return changed, err
 }
@@ -240,11 +234,10 @@ func (r *Reconciler) markRetiringMemberSessionsMoving(ctx context.Context, paren
 // against arbitrary old-leader work.
 // Recorded targets are preferred recovery hints; duplicate Active copies from
 // late writes are repaired on subsequent observations.
-// hasMovingBindings describes the input snapshot, even if this pass completes migration.
-func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox) (changed, hasMovingBindings bool, err error) {
-	bindings, sources := collectBindingMigrations(ctx, parent, snapshot)
+func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.SessionService, bindings map[*agents.Sandbox]sessionbinding.Bindings) (changed bool, err error) {
+	sources := movingSources(bindings)
 	if len(sources) == 0 {
-		return false, false, nil
+		return false, nil
 	}
 	// One private view per service serializes migration writes to shared targets.
 	// Successful responses advance capacity and RV before the next source plans.
@@ -259,7 +252,7 @@ func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.Ses
 	staleMembers := make(map[*agents.Sandbox]bool)
 	for _, original := range sources {
 		if ctx.Err() != nil {
-			return changed, true, errors.Join(err, ctx.Err())
+			return changed, errors.Join(err, ctx.Err())
 		}
 		source := copies[original]
 		if staleMembers[source] {
@@ -269,7 +262,7 @@ func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.Ses
 		changed = changed || taskChanged
 		err = errors.Join(err, taskErr)
 	}
-	return changed, true, err
+	return changed, err
 }
 
 // finishRetiringMembers is the sole owner of planned DELETE and retention
@@ -370,9 +363,8 @@ func (r *Reconciler) releaseMemberRetention(ctx context.Context, box *agents.San
 	return nil
 }
 
-func collectBindingMigrations(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox) (map[*agents.Sandbox]sessionbinding.Bindings, []*agents.Sandbox) {
+func collectOwnedBindings(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox) map[*agents.Sandbox]sessionbinding.Bindings {
 	bindings := make(map[*agents.Sandbox]sessionbinding.Bindings)
-	var sources []*agents.Sandbox
 	for i := range snapshot {
 		box := &snapshot[i]
 		if !owned(parent, box) {
@@ -384,6 +376,13 @@ func collectBindingMigrations(ctx context.Context, parent *agents.SessionService
 			continue
 		}
 		bindings[box] = records
+	}
+	return bindings
+}
+
+func movingSources(bindings map[*agents.Sandbox]sessionbinding.Bindings) []*agents.Sandbox {
+	var sources []*agents.Sandbox
+	for box, records := range bindings {
 		for _, record := range records {
 			if record.Phase == sessionbinding.Moving {
 				sources = append(sources, box)
@@ -391,7 +390,7 @@ func collectBindingMigrations(ctx context.Context, parent *agents.SessionService
 			}
 		}
 	}
-	return bindings, sources
+	return sources
 }
 
 // reconcileSourceBindings drains batches using the service's shared private view.
