@@ -495,7 +495,7 @@ func (r *Reconciler) startDrain(ctx context.Context, box *agents.Sandbox) error 
 	if err != nil {
 		return fmt.Errorf("encode member %s drain patch: %w", box.Name, err)
 	}
-	next := box.DeepCopy()
+	next := &agents.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: box.Namespace, Name: box.Name}}
 	if err := r.Patch(ctx, next, client.RawPatch(types.MergePatchType, data)); err != nil {
 		return fmt.Errorf("start draining member %s: %w", box.Name, err)
 	}

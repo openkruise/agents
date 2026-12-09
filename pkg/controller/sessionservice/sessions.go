@@ -674,7 +674,7 @@ func (r *Reconciler) patchBindings(ctx context.Context, box *agents.Sandbox, rec
 	if err != nil {
 		return nil, fmt.Errorf("build member %s binding patch: %w", box.Name, err)
 	}
-	updated := box.DeepCopy()
+	updated := &agents.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: box.Namespace, Name: box.Name}}
 	if err := r.Patch(ctx, updated, client.RawPatch(types.MergePatchType, raw)); err != nil {
 		return nil, fmt.Errorf("patch member %s bindings: %w", box.Name, err)
 	}
