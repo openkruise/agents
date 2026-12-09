@@ -638,6 +638,17 @@ const (
 
 // TODO Some external controllers have specific conditions, whether to keep them
 type PodInfo struct {
+	// Name is the name of the Pod currently serving this Sandbox.
+	//
+	// It is empty for every Sandbox whose Pod follows the historical convention of
+	// being named after the Sandbox itself, and consumers must go through
+	// PodNameFor rather than reading this field directly so that the fallback stays
+	// in exactly one place. The field exists so that the Pod identity can be
+	// recorded explicitly by callers that bind a Sandbox to a Pod it does not own by
+	// name; a Pod's name is immutable, so such a binding cannot be expressed by
+	// renaming either object.
+	// +optional
+	Name string `json:"name,omitempty"`
 	// Annotations contains pod important annotations
 	// +mapType=granular
 	Annotations map[string]string `json:"annotations,omitempty"`
@@ -650,6 +661,24 @@ type PodInfo struct {
 	PodIP string `json:"podIP,omitempty"`
 	// PodUID is pod uid.
 	PodUID types.UID `json:"podUID,omitempty"`
+}
+
+// PodNameFor returns the name of the Pod currently bound to box.
+//
+// It prefers the pointer recorded in Status.PodInfo.Name and otherwise falls back to
+// the historical convention of the Pod being named after its Sandbox. Every lookup of
+// a Sandbox's Pod must go through this function: a Pod's name is immutable, so once a
+// Sandbox is bound to a Pod it does not own by name there is no way to recover the
+// binding by deriving a name, and each call site that re-derives it independently is a
+// latent bug.
+func PodNameFor(box *Sandbox) string {
+	if box == nil {
+		return ""
+	}
+	if name := box.Status.PodInfo.Name; name != "" {
+		return name
+	}
+	return box.Name
 }
 
 // SandboxConditionType is a valid value for SandboxCondition.Type
@@ -839,6 +868,10 @@ type SandboxList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []Sandbox `json:"items"`
 }
+
+// SandboxControllerKind is the GroupVersionKind used to stamp controller
+// ownerReferences onto objects a Sandbox owns, and to recognise them again.
+var SandboxControllerKind = GroupVersion.WithKind("Sandbox")
 
 func init() {
 	SchemeBuilder.Register(&Sandbox{}, &SandboxList{})
