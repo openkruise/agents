@@ -488,11 +488,13 @@ func TestRebindingSourcesShareTargetView(t *testing.T) {
 
 func TestRebindingTargetOrder(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		bindings    [2]int
-		wantTargets []string
+		name           string
+		bindings       [2]int
+		byteFullTarget string
+		wantTargets    []string
 	}{
 		{name: "more free slots first", bindings: [2]int{2, 0}, wantTargets: []string{"b"}},
+		{name: "emptiest target has no annotation space", bindings: [2]int{0, 1}, byteFullTarget: "a", wantTargets: []string{"b"}},
 		{name: "equal free slots ordered by UID", bindings: [2]int{0, 0}, wantTargets: []string{"a"}},
 		{name: "retain source when targets fill", bindings: [2]int{3, 2}, wantTargets: []string{"b", "source"}},
 	} {
@@ -518,6 +520,11 @@ func TestRebindingTargetOrder(t *testing.T) {
 				}
 				target.Annotations, err = sessionbinding.Encode(nil, records)
 				require.NoError(t, err)
+				if target.Name == tc.byteFullTarget {
+					const key = "example.com/padding"
+					free := sessionbinding.MaxAnnotationBytes - len(key) - len(sessionbinding.BindingsAnnotation) - len(target.Annotations[sessionbinding.BindingsAnnotation])
+					target.Annotations[key] = strings.Repeat("x", free)
+				}
 			}
 			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source, targets[0], targets[1]).Build()
 			var snapshot agents.SandboxList

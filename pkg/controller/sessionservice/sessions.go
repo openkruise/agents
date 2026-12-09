@@ -543,15 +543,19 @@ func (m *bindingMigration) selectTarget(id string, record sessionbinding.Record)
 	}
 	var candidates []*agents.Sandbox
 	for box, records := range m.bindings {
-		if box != m.source && m.canAcceptBinding(box, records, id, record) {
+		if box != m.source && box != preferred && m.targetEligible(box, records, id) {
 			candidates = append(candidates, box)
 		}
 	}
 	sortMigrationTargets(candidates, m.bindings)
-	if len(candidates) == 0 {
-		return nil, nil
+	// Encoding checks the whole journal. Try candidates in preference order
+	// and stop as soon as one has enough annotation space.
+	for _, box := range candidates {
+		if targetFits(box, m.bindings[box], id, record) {
+			return box, nil
+		}
 	}
-	return candidates[0], nil
+	return nil, nil
 }
 
 func (m *bindingMigration) reconcile(ctx context.Context) error {
@@ -598,6 +602,10 @@ func (m *bindingMigration) cleanupSource(ctx context.Context) error {
 }
 
 func (m *bindingMigration) canAcceptBinding(box *agents.Sandbox, records sessionbinding.Bindings, id string, record sessionbinding.Record) bool {
+	return m.targetEligible(box, records, id) && targetFits(box, records, id, record)
+}
+
+func (m *bindingMigration) targetEligible(box *agents.Sandbox, records sessionbinding.Bindings, id string) bool {
 	// A Moving copy is another source journal, never a destination to overwrite.
 	if _, exists := records[id]; exists {
 		return false
@@ -609,9 +617,10 @@ func (m *bindingMigration) canAcceptBinding(box *agents.Sandbox, records session
 	if m.parent.Spec.SessionPolicy.MaxSessionsPerSandbox != nil {
 		limit = int(*m.parent.Spec.SessionPolicy.MaxSessionsPerSandbox)
 	}
-	if len(records) >= limit {
-		return false
-	}
+	return len(records) < limit
+}
+
+func targetFits(box *agents.Sandbox, records sessionbinding.Bindings, id string, record sessionbinding.Record) bool {
 	next := maps.Clone(records)
 	next[id] = sessionbinding.Record{CreatedAt: record.CreatedAt}
 	_, err := sessionbinding.Encode(box.Annotations, next)
