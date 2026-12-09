@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -48,21 +49,10 @@ import (
 // reconcileReplicas owns revisions, creation and retirement intent. It never
 // migrates bindings or deletes a member; the Session stage completes retirement.
 func (r *Reconciler) reconcileReplicas(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox, status *agents.SessionServiceStatus) (time.Duration, error) {
-	if err := r.retryDrains(ctx, parent, snapshot); err != nil {
-		// A rejected retry says nothing about the earlier unknown write. Keep its
-		// UID pinned, but back off persistent API rejections through the queue.
-		if drainWriteRejected(err) && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
-			return 0, err
-		}
-		return fastObservationDelay, err
-	}
-	if satisfied, elapsed, _ := r.Expectations.SatisfiedExpectations(expectationKey(parent)); !satisfied {
-		// A successful drain consumes its budget until the cache observes it;
-		// a timeout must not allow the same Ready replacement to retire twice.
-		pending := r.Expectations.GetExpectations(expectationKey(parent))
-		if elapsed >= expectations.ExpectationTimeout && pending[drainAction].Len() == 0 && pending[retryDrainAction].Len() == 0 {
-			// Rejudge from a fresh observation instead of replaying old writes.
-			r.Expectations.DeleteExpectations(expectationKey(parent))
+	key := expectationKey(parent)
+	if satisfied, elapsed, _ := r.Expectations.SatisfiedExpectations(key); !satisfied {
+		if elapsed >= expectations.ExpectationTimeout && len(r.Expectations.GetExpectations(key)[drainAction]) == 0 {
+			r.Expectations.DeleteExpectations(key)
 		}
 		return fastObservationDelay, nil
 	}
@@ -102,39 +92,22 @@ func (r *Reconciler) reconcileReplicas(ctx context.Context, parent *agents.Sessi
 		return 0, r.scaleUp(ctx, parent, revision, min(int64(desired)-updated, space, 16))
 	}
 
-	changed, err := r.scaleDown(ctx, parent, revision, members, desired, space)
+	// Pin only the retirement candidate. Creation above remains independent,
+	// and a retry must pass the same current budgets as the original drain.
+	pinned := r.uncertainDrains.GetExpectations(key)[drainAction]
+	changed, err := r.scaleDown(ctx, parent, revision, members, desired, space, pinned)
+	if len(pinned) > 0 && err != nil {
+		// A rejected retry cannot resolve the earlier write. Let the queue
+		// back off persistent rejections while retaining the original UID.
+		if drainWriteRejected(err) && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+			return 0, err
+		}
+		return fastObservationDelay, err
+	}
 	if err == nil && changed {
 		return writeObservationBackstop, nil
 	}
 	return 0, err
-}
-
-// retryDrains resolves unknown PATCH results before choosing another retiree.
-// Retrying only the original UID cannot spend its Ready budget on a second member.
-func (r *Reconciler) retryDrains(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox) error {
-	key := expectationKey(parent)
-	pending := r.Expectations.GetExpectations(key)[retryDrainAction]
-	for i := range snapshot {
-		box := &snapshot[i]
-		uid := string(box.UID)
-		if !pending.Has(uid) {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		err := r.startDrain(ctx, box)
-		if err == nil || apierrors.IsNotFound(err) {
-			r.Expectations.ObserveScale(key, retryDrainAction, uid)
-			r.Expectations.ExpectScale(key, drainAction, uid)
-		}
-		if err != nil {
-			// A stale-RV conflict may confirm an earlier commit. Keep the barrier
-			// until an informer observation resolves the original member's state.
-			return err
-		}
-	}
-	return nil
 }
 
 func (r *Reconciler) ensureRevision(ctx context.Context, parent *agents.SessionService) (string, error) {
@@ -367,7 +340,7 @@ func memberPrefix(parent *agents.SessionService) string {
 // scaleDown marks excess members draining within replica and Ready budgets.
 // Rollouts and ordinary scale-down use the same intent-only protocol.
 // Reconcile reaches this function only when it cannot first create target members.
-func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionService, updateRevision string, members memberRevisions, desired int32, availableSlots int64) (changed bool, err error) {
+func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionService, updateRevision string, members memberRevisions, desired int32, availableSlots int64, pinned sets.String) (changed bool, err error) {
 	// Calculate this reconcile's removal limit and availability budgets.
 	scaleDownCount := int64(len(members.old)+len(members.updated)) - int64(desired)
 	if scaleDownCount <= 0 {
@@ -394,9 +367,14 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 	}
 	sortScaleDownCandidates(candidates, updateRevision, emptyBindings)
 
+	key := expectationKey(parent)
 	for _, sbx := range candidates {
 		if scaleDownCount <= 0 {
 			break
+		}
+		uid := string(sbx.UID)
+		if len(pinned) > 0 && !pinned.Has(uid) {
+			continue
 		}
 		ready := readyMember(sbx)
 		isUpdated := sbx.Labels[sessionbinding.SessionServiceRevisionLabel] == updateRevision
@@ -424,20 +402,19 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 		memberErr := r.startDrain(ctx, sbx)
 		if memberErr != nil {
 			err = errors.Join(err, memberErr)
-			if apierrors.IsNotFound(memberErr) {
-				// Count the missing member against this pass's retirement budget.
-				// The snapshot may still count it as Ready and allow another drain.
-				r.Expectations.ExpectScale(expectationKey(parent), drainAction, string(sbx.UID))
-			} else if !drainWriteRejected(memberErr) {
-				r.Expectations.ExpectScale(expectationKey(parent), retryDrainAction, string(sbx.UID))
-			}
-			// A conflict invalidates the shared snapshot and retirement budget.
 			if !apierrors.IsNotFound(memberErr) {
+				if !drainWriteRejected(memberErr) {
+					r.uncertainDrains.ExpectScale(key, drainAction, uid)
+				}
+				// A rejected retry does not resolve the original unknown write.
+				// A conflict invalidates the shared snapshot for other candidates.
 				return changed, err
 			}
-		} else {
-			r.Expectations.ExpectScale(expectationKey(parent), drainAction, string(sbx.UID))
 		}
+		// Count success and NotFound against the budget until observed:
+		// the current snapshot may still count this member as Ready.
+		r.Expectations.ExpectScale(key, drainAction, uid)
+		r.uncertainDrains.ObserveScale(key, drainAction, uid)
 		changed = true
 		scaleDownCount--
 		if ready {

@@ -693,23 +693,29 @@ func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.Ens
 			klog.FromContext(ctx).Error(err, "failed to sync terminating Sandbox route", "sandbox", klog.KObj(box))
 		}
 	}
-	// Session retention protects binding records without delaying runtime cleanup.
+	// A retained Sandbox may outlive its Pod. Start runtime cleanup even if
+	// looking up the SessionService or repairing retention metadata fails.
+	if pod != nil {
+		recordEvent := pod.DeletionTimestamp.IsZero()
+		if err := r.getControl(pod).EnsureSandboxTerminated(ctx, args); err != nil {
+			return ctrl.Result{}, err
+		}
+		if recordEvent {
+			r.recordSandboxTerminatingEvent(box)
+		}
+	}
 	if controllerutil.ContainsFinalizer(box, sessionbinding.SessionRetentionFinalizer) {
 		changed, err := r.reconcileSessionRetention(ctx, box)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		if changed {
-			// Reobserve the metadata change before using this member again.
+			// Reobserve metadata before removing the Sandbox finalizer.
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 	}
-	recordTerminatingEvent := pod != nil && pod.DeletionTimestamp.IsZero()
-	if err := r.getControl(pod).EnsureSandboxTerminated(ctx, args); err != nil {
-		return ctrl.Result{}, err
-	}
-	if recordTerminatingEvent {
-		r.recordSandboxTerminatingEvent(box)
+	if pod == nil {
+		return ctrl.Result{}, r.getControl(nil).EnsureSandboxTerminated(ctx, args)
 	}
 	return ctrl.Result{}, nil
 }

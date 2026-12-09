@@ -80,16 +80,25 @@ func TestRebindingCompletesInSingleReconcile(t *testing.T) {
 				t.Fatal(err)
 			}
 			records, err := sessionbinding.Decode(current.Annotations)
-			if err != nil || len(records) != 1 || records["00000000000000000other"].CreatedAt != "2026-11-18T09:00:00Z" || current.Annotations["example.com/keep"] != "yes" {
-				t.Fatalf("source=%+v err=%v", current.Annotations, err)
+			require.NoError(t, err)
+			otherID := "00000000000000000other"
+			other := sessionbinding.Record{CreatedAt: "2026-11-18T09:00:00Z"}
+			if mode == "terminating source" {
+				require.Empty(t, records)
+			} else {
+				require.Equal(t, sessionbinding.Bindings{otherID: other}, records)
 			}
+			require.Equal(t, "yes", current.Annotations["example.com/keep"])
 			if err := c.Get(t.Context(), client.ObjectKeyFromObject(target), &current); err != nil {
 				t.Fatal(err)
 			}
 			records, err = sessionbinding.Decode(current.Annotations)
-			if err != nil || records[sid].Phase != "" || records[sid].CreatedAt != record.CreatedAt {
-				t.Fatalf("target=%+v err=%v", records, err)
+			require.NoError(t, err)
+			want := sessionbinding.Bindings{sid: {CreatedAt: record.CreatedAt}}
+			if mode == "terminating source" {
+				want[otherID] = other
 			}
+			require.Equal(t, want, records)
 		})
 	}
 }
@@ -347,6 +356,58 @@ func TestRebindingBatches(t *testing.T) {
 			for i, want := range tc.wantLoads {
 				require.Equal(t, want, loads[fmt.Sprintf("target-%d", i)])
 			}
+		})
+	}
+}
+
+func TestRetiringBindingsFitSourceJournal(t *testing.T) {
+	for _, initiallyReady := range []bool{true, false} {
+		t.Run(fmt.Sprintf("target initially Ready=%t", initiallyReady), func(t *testing.T) {
+			parent := serving(1)
+			source, target := member(parent, "source"), member(parent, "target")
+			source.UID = "00000000-0000-4000-8000-000000000001"
+			target.UID = "00000000-0000-4000-8000-000000000002"
+			bindings := sessionbinding.Bindings{}
+			for i := range 8 {
+				bindings[fmt.Sprintf("%022d", i)] = sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z"}
+			}
+			var err error
+			source.Annotations, err = sessionbinding.Encode(map[string]string{sessionbinding.StateAnnotation: stateDraining}, bindings)
+			require.NoError(t, err)
+			const key = "example.com/padding"
+			padding := sessionbinding.MaxAnnotationBytes - len(key) - 100
+			for k, v := range source.Annotations {
+				padding -= len(k) + len(v)
+			}
+			source.Annotations[key] = strings.Repeat("x", padding)
+			if initiallyReady {
+				readyRetentionMember(target)
+			}
+			c := indexedClientBuilder(testScheme(t)).WithObjects(parent, source, target).Build()
+			r := NewReconciler(c)
+			step := func() {
+				t.Helper()
+				var members agents.SandboxList
+				require.NoError(t, c.List(t.Context(), &members))
+				_, _, err := r.reconcileSessions(t.Context(), parent, members.Items, &parent.Status)
+				require.NoError(t, err)
+			}
+			if !initiallyReady {
+				step()
+				step()
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(target), target))
+				readyRetentionMember(target)
+				require.NoError(t, c.Update(t.Context(), target))
+			}
+			step()
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(source), source))
+			remaining, err := sessionbinding.Decode(source.Annotations)
+			require.NoError(t, err)
+			require.Empty(t, remaining)
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(target), target))
+			migrated, err := sessionbinding.Decode(target.Annotations)
+			require.NoError(t, err)
+			require.Equal(t, bindings, migrated)
 		})
 	}
 }
@@ -697,7 +758,9 @@ func TestRebindingTargetFailure(t *testing.T) {
 					t.Fatalf("conflicting write changed migration target: %+v", records)
 				}
 			case "no alternative", "already bound deleting no alternative":
-				if changed || records[sid] != record {
+				// A deleting target also starts retiring its own Active copy.
+				require.Equal(t, mode == "already bound deleting no alternative", changed)
+				if records[sid] != record {
 					t.Fatalf("no alternative lost hint: %+v", records)
 				}
 			default:

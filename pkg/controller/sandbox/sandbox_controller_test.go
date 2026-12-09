@@ -1444,8 +1444,15 @@ func TestSandboxReconciler_handleTerminatingRecordsEventOnlyWhenDeletingPod(t *t
 }
 
 func TestSandboxReconciler_handleTerminatingDeletesPodWithRetainedSessions(t *testing.T) {
-	for _, withPod := range []bool{true, false} {
-		t.Run(fmt.Sprintf("Pod present=%t", withPod), func(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		withPod, repairLabel bool
+	}{
+		{"Pod present", true, false},
+		{"Pod present during label repair", true, true},
+		{"Pod gone", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()
 			require.NoError(t, clientgoscheme.AddToScheme(scheme))
 			require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
@@ -1463,11 +1470,14 @@ func TestSandboxReconciler_handleTerminatingDeletesPodWithRetainedSessions(t *te
 					Annotations:       map[string]string{sessionbinding.BindingsAnnotation: `{"000000000000000000000s":{"createdAt":"2026-11-29T00:00:00Z"}}`},
 				},
 			}
+			if tc.repairLabel {
+				delete(sandbox.Labels, sessionbinding.SessionServiceUIDLabel)
+			}
 			sandbox.Spec.Template = &corev1.PodTemplateSpec{}
 			sandbox.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}}
 			var pod *corev1.Pod
 			objects := []client.Object{parent, sandbox}
-			if withPod {
+			if tc.withPod {
 				pod = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: sandbox.Name, Namespace: sandbox.Namespace}}
 				objects = append(objects, pod)
 			}
@@ -1488,13 +1498,17 @@ func TestSandboxReconciler_handleTerminatingDeletesPodWithRetainedSessions(t *te
 			require.NoError(t, fakeClient.List(t.Context(), &claims))
 			require.Empty(t, claims.Items, "deletion must not recreate a missing PVC")
 			require.NoError(t, err)
-			assert.Equal(t, ctrl.Result{}, result)
+			if tc.repairLabel {
+				require.Equal(t, time.Second, result.RequeueAfter)
+			} else {
+				require.Zero(t, result)
+			}
 			assert.Equal(t, 1, syncedRoutes, "withdraw the route before runtime cleanup")
 			current := &agentsv1alpha1.Sandbox{}
 			require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(sandbox), current))
 			assert.Contains(t, current.Finalizers, sessionbinding.SessionRetentionFinalizer)
 			assert.Equal(t, sandbox.Annotations[sessionbinding.BindingsAnnotation], current.Annotations[sessionbinding.BindingsAnnotation])
-			if withPod {
+			if tc.withPod {
 				err = fakeClient.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{})
 				require.True(t, apierrors.IsNotFound(err), "retained sessions must not delay Pod deletion: %v", err)
 			}
@@ -1636,12 +1650,14 @@ func TestSandboxReconciler_releaseOrphanedSessionRetentionErrors(t *testing.T) {
 	t.Run("concurrent binding write conflicts", func(t *testing.T) {
 		scheme := runtime.NewScheme()
 		require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+		require.NoError(t, clientgoscheme.AddToScheme(scheme))
 		sandbox := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
 			Name: "test-sandbox", Namespace: "default", UID: "sandbox-uid",
 			Finalizers:  []string{sessionbinding.SessionRetentionFinalizer},
 			Annotations: map[string]string{sessionbinding.BindingsAnnotation: "{}"},
 		}}
-		base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sandbox).Build()
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: sandbox.Name, Namespace: sandbox.Namespace}}
+		base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sandbox, pod).Build()
 		patched := false
 		intercepted := interceptor.NewClient(base, interceptor.Funcs{
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -1655,11 +1671,12 @@ func TestSandboxReconciler_releaseOrphanedSessionRetentionErrors(t *testing.T) {
 				return c.Patch(ctx, obj, patch, opts...)
 			},
 		})
-		reconciler := &SandboxReconciler{Client: intercepted}
+		reconciler := &SandboxReconciler{Client: intercepted, controls: core.NewSandboxControl(core.SandboxControlArgs{Client: intercepted}), recorder: record.NewFakeRecorder(1)}
 		observed := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(sandbox), observed))
 
-		_, err := reconciler.reconcileSessionRetention(t.Context(), observed)
+		_, err := reconciler.handleTerminating(t.Context(), core.EnsureFuncArgs{Box: observed, Pod: pod})
+		require.True(t, apierrors.IsNotFound(base.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{})))
 		assert.True(t, apierrors.IsConflict(err), "concurrent binding write must win: %v", err)
 		current := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(sandbox), current))
@@ -1670,6 +1687,7 @@ func TestSandboxReconciler_releaseOrphanedSessionRetentionErrors(t *testing.T) {
 	t.Run("parent read failure propagates", func(t *testing.T) {
 		scheme := runtime.NewScheme()
 		require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+		require.NoError(t, clientgoscheme.AddToScheme(scheme))
 		parent := &agentsv1alpha1.SessionService{ObjectMeta: metav1.ObjectMeta{
 			Name: "test-service", Namespace: "default", UID: "service-uid",
 		}}
@@ -1679,7 +1697,8 @@ func TestSandboxReconciler_releaseOrphanedSessionRetentionErrors(t *testing.T) {
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, agentsv1alpha1.GroupVersion.WithKind("SessionService"))},
 		}}
 		readErr := fmt.Errorf("parent cache unavailable")
-		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sandbox).WithInterceptorFuncs(interceptor.Funcs{
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: sandbox.Name, Namespace: sandbox.Namespace}}
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sandbox, pod).WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if _, ok := obj.(*agentsv1alpha1.SessionService); ok {
 					return readErr
@@ -1687,11 +1706,12 @@ func TestSandboxReconciler_releaseOrphanedSessionRetentionErrors(t *testing.T) {
 				return c.Get(ctx, key, obj, opts...)
 			},
 		}).Build()
-		reconciler := &SandboxReconciler{Client: fakeClient}
+		reconciler := &SandboxReconciler{Client: fakeClient, controls: core.NewSandboxControl(core.SandboxControlArgs{Client: fakeClient}), recorder: record.NewFakeRecorder(1)}
 		observed := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(sandbox), observed))
 
-		_, err := reconciler.reconcileSessionRetention(t.Context(), observed)
+		_, err := reconciler.handleTerminating(t.Context(), core.EnsureFuncArgs{Box: observed, Pod: pod})
+		require.True(t, apierrors.IsNotFound(fakeClient.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{})))
 		assert.ErrorIs(t, err, readErr)
 		current := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(sandbox), current))

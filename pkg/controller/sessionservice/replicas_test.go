@@ -574,7 +574,7 @@ func TestScaleDownDoesNotReuseDrainingReadyBudget(t *testing.T) {
 				return nil
 			},
 		}).Build()
-	_, err := NewReconciler(c).scaleDown(t.Context(), parent, "new-revision", members, 2, 0)
+	_, err := NewReconciler(c).scaleDown(t.Context(), parent, "new-revision", members, 2, 0, nil)
 	require.NoError(t, err)
 }
 
@@ -698,13 +698,27 @@ func TestRollingDrainUnknownWritePreservesReadyBudget(t *testing.T) {
 			first := cached.DeepCopy()
 			_, err := r.reconcileReplicas(t.Context(), parent, first.Items, calculateStatus(parent, first.Items))
 			require.ErrorIs(t, err, tc.failure)
-			require.True(t, r.Expectations.GetExpectations(expectationKey(parent))[retryDrainAction].Has(string(a.UID)), "an uncertain write must retain the original member UID")
+			require.True(t, r.uncertainDrains.GetExpectations(expectationKey(parent))[drainAction].Has(string(a.UID)), "an uncertain write must retain the original member UID")
 			immediateExpectationTimeout(t)
+			// The pinned member's RV is unchanged when only the replacement loses readiness.
+			unready := cached.DeepCopy()
+			for i := range unready.Items {
+				if unready.Items[i].UID == replacement.UID {
+					unready.Items[i].Status.Conditions = nil
+				}
+			}
+			r.observeExpectations(t.Context(), parent, unready.Items)
+			_, err = r.reconcileReplicas(t.Context(), parent, unready.Items, calculateStatus(parent, unready.Items))
+			require.NoError(t, err)
+			require.True(t, rejectRetry, "the retry must wait for replacement readiness")
+			require.True(t, r.uncertainDrains.GetExpectations(expectationKey(parent))[drainAction].Has(string(a.UID)))
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(b), b))
+			require.Empty(t, b.Annotations[sessionbinding.StateAnnotation])
 			// Rejecting this attempt cannot resolve the previous request.
 			after, err := r.reconcileReplicas(t.Context(), parent, first.Items, calculateStatus(parent, first.Items))
 			require.True(t, apierrors.IsRequestEntityTooLargeError(err))
 			require.Zero(t, after, "persistent rejection must use queue backoff")
-			require.True(t, r.Expectations.GetExpectations(expectationKey(parent))[retryDrainAction].Has(string(a.UID)))
+			require.True(t, r.uncertainDrains.GetExpectations(expectationKey(parent))[drainAction].Has(string(a.UID)))
 			// The next stale observation would put B first, even if A's write committed.
 			stale := cached.DeepCopy()
 			stale.Items[0].Annotations = map[string]string{sessionbinding.BindingsAnnotation: `{"000000000000000000000s":{"createdAt":"2026-11-18T10:00:00Z"}}`}
@@ -728,11 +742,41 @@ func TestRollingDrainUnknownWritePreservesReadyBudget(t *testing.T) {
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(a), a))
 			require.Equal(t, stateDraining, a.Annotations[sessionbinding.StateAnnotation], "an uncommitted timeout must remain safely retryable")
 			require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[drainAction], "an observed drain must release its uncertainty barrier")
-			require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[retryDrainAction])
+			require.Empty(t, r.uncertainDrains.GetExpectations(expectationKey(parent))[drainAction])
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(b), b))
 			require.Empty(t, b.Annotations[sessionbinding.StateAnnotation])
 		})
 	}
+}
+
+func TestUnknownDrainAllowsReplicaRefill(t *testing.T) {
+	parent := serving(2)
+	box := member(parent, "pinned")
+	readyRetentionMember(box)
+	c := indexedClientBuilder(testScheme(t)).WithObjects(parent, box).Build()
+	r := NewReconciler(c)
+	key := expectationKey(parent)
+	r.uncertainDrains.ExpectScale(key, drainAction, string(box.UID))
+	// A second member disappeared while the original drain result was unknown.
+	for range 2 {
+		snapshot := []agents.Sandbox{*box.DeepCopy()}
+		_, err := r.reconcileReplicas(t.Context(), parent, snapshot, calculateStatus(parent, snapshot))
+		require.NoError(t, err)
+	}
+	var members agents.SandboxList
+	require.NoError(t, c.List(t.Context(), &members))
+	require.Len(t, members.Items, 2, "refill once and wait for the new member to be observed")
+	require.True(t, r.uncertainDrains.GetExpectations(key)[drainAction].Has(string(box.UID)))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), box))
+	require.Empty(t, box.Annotations[sessionbinding.StateAnnotation])
+	// A create lost before informer delivery must not leave both refill
+	// and the unknown drain waiting for each other indefinitely.
+	immediateExpectationTimeout(t)
+	_, err := r.reconcileReplicas(t.Context(), parent, []agents.Sandbox{*box}, &parent.Status)
+	require.NoError(t, err)
+	require.Empty(t, r.Expectations.GetExpectations(key)[expectations.Create])
+	require.True(t, r.uncertainDrains.GetExpectations(key)[drainAction].Has(string(box.UID)))
+
 }
 
 func TestRollingDrainNotFoundWaitsForObservedAbsence(t *testing.T) {
@@ -862,17 +906,17 @@ func TestScaleDownConflictStopsRetiringOtherCandidates(t *testing.T) {
 	members := memberRevisions{old: []*agents.Sandbox{a, b}, ready: 2, occupied: 2}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	changed, err := r.scaleDown(ctx, parent, "new-revision", members, 1, 0)
+	changed, err := r.scaleDown(ctx, parent, "new-revision", members, 1, 0, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, changed)
 	require.Empty(t, patched)
-	require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[retryDrainAction])
-	changed, err = r.scaleDown(t.Context(), parent, "new-revision", members, 1, 0)
+	require.Empty(t, r.uncertainDrains.GetExpectations(expectationKey(parent))[drainAction])
+	changed, err = r.scaleDown(t.Context(), parent, "new-revision", members, 1, 0, nil)
 	require.True(t, apierrors.IsConflict(err))
 	require.False(t, changed)
 	require.Equal(t, []string{a.Name}, patched, "a conflict invalidates this round's Ready budget")
 	require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[drainAction], "failed writes must not leave drain expectations")
-	require.Empty(t, r.Expectations.GetExpectations(expectationKey(parent))[retryDrainAction], "a conflict is a definitive rejection")
+	require.Empty(t, r.uncertainDrains.GetExpectations(expectationKey(parent))[drainAction], "a conflict is a definitive rejection")
 }
 
 func TestRollingRejectsInvalidSurge(t *testing.T) {
@@ -1562,7 +1606,7 @@ func TestDeletionPrefersEmptyBindingsWithinBudgets(t *testing.T) {
 				members.updated = []*agents.Sandbox{empty}
 				members.updatedReady = 1
 			}
-			pending, err := r.scaleDown(t.Context(), parent, "new-revision", members, 1, 0)
+			pending, err := r.scaleDown(t.Context(), parent, "new-revision", members, 1, 0, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

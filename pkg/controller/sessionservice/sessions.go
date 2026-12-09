@@ -51,10 +51,9 @@ func (r *Reconciler) reconcileSessions(ctx context.Context, parent *agents.Sessi
 	// Duplicate repair uses private views: observe them before migrating, while
 	// independent empty members can still finish retirement with UID/RV guards.
 	if !duplicatesPending && parent.Spec.SessionPolicy.Affinity == bestEffortAffinity {
-		marked, markErr := r.markRetiringMemberSessionsMoving(ctx, parent, bindings)
-		migrationChanged, migrationErr := r.reconcileRebindings(ctx, parent, bindings)
-		err = errors.Join(err, markErr, migrationErr)
-		progress = marked || migrationChanged
+		var migrationErr error
+		progress, migrationErr = r.reconcileRebindings(ctx, parent, bindings)
+		err = errors.Join(err, migrationErr)
 	}
 	finished, finishErr := r.finishRetiringMembers(ctx, parent, members, status)
 	err = errors.Join(err, finishErr)
@@ -190,38 +189,6 @@ func (r *Reconciler) reconcileDuplicateBindings(ctx context.Context, parent *age
 		}
 	}
 	return pending, nil
-}
-
-// markRetiringMemberSessionsMoving handles draining and already-deleting sources.
-// Strict never enters Moving; it keeps the original binding until expiry/release.
-// CreatedAt and any recorded target survive this phase transition.
-func (r *Reconciler) markRetiringMemberSessionsMoving(ctx context.Context, parent *agents.SessionService, bindings map[*agents.Sandbox]sessionbinding.Bindings) (changed bool, err error) {
-	for box, records := range bindings {
-		if !isRetiring(box) {
-			continue
-		}
-		var next sessionbinding.Bindings
-		for id, record := range records {
-			if record.Phase != sessionbinding.Moving {
-				if next == nil {
-					next = maps.Clone(records)
-				}
-				record.Phase = sessionbinding.Moving
-				next[id] = record
-			}
-		}
-		if next == nil {
-			continue
-		}
-		patched, patchErr := r.patchBindingView(ctx, bindings, box, next)
-		if patched && (patchErr != nil || !owned(parent, box)) {
-			// Only valid, owned PATCH responses belong in the migration view.
-			delete(bindings, box)
-		}
-		changed = changed || patched
-		err = errors.Join(err, patchErr)
-	}
-	return changed, err
 }
 
 // reconcileRebindings makes the source Moving record a durable migration journal.
@@ -384,7 +351,7 @@ func movingSources(bindings map[*agents.Sandbox]sessionbinding.Bindings) []*agen
 	var sources []*agents.Sandbox
 	for box, records := range bindings {
 		for _, record := range records {
-			if record.Phase == sessionbinding.Moving {
+			if isRetiring(box) || record.Phase == sessionbinding.Moving {
 				sources = append(sources, box)
 				break
 			}
@@ -397,7 +364,7 @@ func movingSources(bindings map[*agents.Sandbox]sessionbinding.Bindings) []*agen
 func (r *Reconciler) reconcileSourceBindings(ctx context.Context, parent *agents.SessionService, source *agents.Sandbox, bindings map[*agents.Sandbox]sessionbinding.Bindings, staleMembers map[*agents.Sandbox]bool) (changed bool, err error) {
 	ids := make([]string, 0, len(bindings[source]))
 	for id, record := range bindings[source] {
-		if record.Phase == sessionbinding.Moving {
+		if isRetiring(source) || record.Phase == sessionbinding.Moving {
 			ids = append(ids, id)
 		}
 	}
@@ -411,7 +378,10 @@ func (r *Reconciler) reconcileSourceBindings(ctx context.Context, parent *agents
 			return changed, err
 		}
 		if len(migration.records) == 0 {
-			return changed, nil
+			// No target is eligible yet. Persist waiting phases without
+			// consuming the space needed to journal the first future target.
+			err := migration.markWaiting(ctx, ids)
+			return changed || migration.changed, err
 		}
 		taskErr := migration.reconcile(ctx)
 		changed = changed || migration.changed
@@ -480,6 +450,7 @@ func (m *bindingMigration) planBatch(ctx context.Context, ids []string) error {
 			continue
 		}
 		intent := record
+		intent.Phase = sessionbinding.Moving
 		intent.TargetSandboxUID = string(target.UID)
 		sourceRecords[id] = intent
 		if _, err := sessionbinding.Encode(m.source.Annotations, sourceRecords); err != nil {
@@ -499,6 +470,47 @@ func (m *bindingMigration) planBatch(ctx context.Context, ids []string) error {
 	return nil
 }
 
+// markWaiting preserves Moving semantics while waiting for target capacity.
+// Under storage pressure one waiting record is enough to resume the batch.
+// Never spend the last bytes on more phase markers while that record waits.
+func (m *bindingMigration) markWaiting(ctx context.Context, ids []string) error {
+	records := m.bindings[m.source]
+	var next sessionbinding.Bindings
+	var first string
+	for _, id := range ids {
+		record := records[id]
+		if record.Phase == sessionbinding.Moving {
+			continue
+		}
+		if next == nil {
+			next = maps.Clone(records)
+			first = id
+		}
+		record.Phase = sessionbinding.Moving
+		next[id] = record
+	}
+	if next == nil {
+		return nil
+	}
+	// Kubernetes assigns UUIDs to Sandboxes. Use the source UID to size a
+	// future target hint without persisting a destination before selection.
+	probe := next[first]
+	probe.TargetSandboxUID = string(m.source.UID)
+	next[first] = probe
+	_, err := sessionbinding.Encode(m.source.Annotations, next)
+	probe.TargetSandboxUID = ""
+	if err != nil {
+		for _, record := range records {
+			if record.Phase == sessionbinding.Moving {
+				return nil
+			}
+		}
+		next = maps.Clone(records)
+	}
+	next[first] = probe
+	return m.patchAndObserve(ctx, m.source, next)
+}
+
 func (m *bindingMigration) selectTarget(id string, record sessionbinding.Record) (*agents.Sandbox, error) {
 	var preferred, active *agents.Sandbox
 	canonical := m.source
@@ -510,7 +522,7 @@ func (m *bindingMigration) selectTarget(id string, record sessionbinding.Record)
 			preferred = box
 		}
 		if other, exists := records[id]; exists {
-			if other.Phase == sessionbinding.Moving {
+			if other.Phase == sessionbinding.Moving || isRetiring(box) {
 				// Only the lowest-UID journal creates a target when duplicate
 				// Moving copies exist. An Active copy lets every source finish.
 				if box.UID < canonical.UID {
@@ -563,6 +575,10 @@ func (m *bindingMigration) reconcile(ctx context.Context) error {
 		// Fence new target writes with the source UID/RV even when retrying an existing hint.
 		if err := m.patchAndObserve(ctx, m.source, m.sourceJournal); err != nil {
 			return err
+		}
+		if !owned(m.parent, m.source) {
+			m.sourceGone = true
+			return nil
 		}
 	}
 	active, err := m.ensureTargetActive(ctx)

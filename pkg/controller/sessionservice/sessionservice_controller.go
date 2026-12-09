@@ -54,12 +54,7 @@ const (
 	bestEffortAffinity       = "BestEffort"
 )
 
-const (
-	drainAction      expectations.ScaleAction = "drain"
-	retryDrainAction expectations.ScaleAction = "retry-drain"
-)
-
-var drainActions = [...]expectations.ScaleAction{drainAction, retryDrainAction}
+const drainAction expectations.ScaleAction = "drain"
 
 const revisionUIDIndex = "sessionServiceUID"
 
@@ -75,12 +70,16 @@ func Add(mgr manager.Manager) error {
 type Reconciler struct {
 	client.Client
 	Expectations expectations.ScaleExpectations
+	// An unknown drain pins the member independently of normal write
+	// expectations, so refilling a missing replica retains its own timeout.
+	uncertainDrains expectations.ScaleExpectations
 }
 
 func NewReconciler(c client.Client) *Reconciler {
 	return &Reconciler{
-		Client:       c,
-		Expectations: expectations.NewScaleExpectations(),
+		Client:          c,
+		Expectations:    expectations.NewScaleExpectations(),
+		uncertainDrains: expectations.NewScaleExpectations(),
 	}
 }
 
@@ -110,12 +109,12 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 func (r *Reconciler) parentExpectationCleanup() predicate.Funcs {
 	return predicate.Funcs{
 		DeleteFunc: func(e event.DeleteEvent) bool {
-			r.Expectations.DeleteExpectations(client.ObjectKeyFromObject(e.Object).String())
+			r.clearExpectations(client.ObjectKeyFromObject(e.Object).String())
 			return true
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			if e.ObjectOld.GetUID() != e.ObjectNew.GetUID() {
-				r.Expectations.DeleteExpectations(client.ObjectKeyFromObject(e.ObjectOld).String())
+				r.clearExpectations(client.ObjectKeyFromObject(e.ObjectOld).String())
 			}
 			return true
 		},
@@ -133,13 +132,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	parent := &agents.SessionService{}
 	if err := r.Get(ctx, req.NamespacedName, parent); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.Expectations.DeleteExpectations(req.NamespacedName.String())
+			r.clearExpectations(req.NamespacedName.String())
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !parent.DeletionTimestamp.IsZero() {
 		// Owner references delegate member deletion to Kubernetes garbage collection.
-		r.Expectations.DeleteExpectations(req.NamespacedName.String())
+		r.clearExpectations(req.NamespacedName.String())
 		return ctrl.Result{}, nil
 	}
 	log := logf.FromContext(ctx).WithValues("sessionService", req.NamespacedName, "sessionServiceUID", parent.UID)
@@ -222,26 +221,27 @@ func expectationKey(parent *agents.SessionService) string {
 	return client.ObjectKeyFromObject(parent).String()
 }
 
+func (r *Reconciler) clearExpectations(key string) {
+	r.Expectations.DeleteExpectations(key)
+	r.uncertainDrains.DeleteExpectations(key)
+}
+
 func (r *Reconciler) observeExpectations(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox) {
 	key := expectationKey(parent)
 	seen := map[string]*agents.Sandbox{}
-	unseenDrains := r.Expectations.GetExpectations(key)
+	retiring := make(map[string]bool, len(snapshot))
 	for i := range snapshot {
 		box := &snapshot[i]
 		seen[box.Name] = box
 		r.Expectations.ObserveScale(key, expectations.Create, box.Name)
 		uid := string(box.UID)
-		observed := isRetiring(box) || !owned(parent, box)
-		for _, action := range drainActions {
-			if observed {
-				r.Expectations.ObserveScale(key, action, uid)
-			}
-			unseenDrains[action].Delete(uid)
-		}
+		retiring[uid] = retiring[uid] || isRetiring(box) || !owned(parent, box)
 	}
-	for _, action := range drainActions {
-		for uid := range unseenDrains[action] {
-			r.Expectations.ObserveScale(key, action, uid)
+	for _, tracker := range []expectations.ScaleExpectations{r.Expectations, r.uncertainDrains} {
+		for uid := range tracker.GetExpectations(key)[drainAction] {
+			if drained, present := retiring[uid]; !present || drained {
+				tracker.ObserveScale(key, drainAction, uid)
+			}
 		}
 	}
 	for name := range r.Expectations.GetExpectations(key)[expectations.Delete] {
