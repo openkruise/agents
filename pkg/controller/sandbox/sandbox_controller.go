@@ -241,16 +241,9 @@ type SandboxReconciler struct {
 
 //nolint:gocyclo // This function handles multiple reconciliation scenarios which require branching logic
 func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (crl ctrl.Result, err error) {
-	// fetch pod
-	pod := &corev1.Pod{}
-	err = r.Get(ctx, req.NamespacedName, pod)
-	if client.IgnoreNotFound(err) != nil {
-		return reconcile.Result{}, err
-	} else if errors.IsNotFound(err) {
-		pod = nil
-	}
-
-	// Fetch the sandbox instance
+	// Fetch the sandbox instance first: the name of the Pod serving a Sandbox is
+	// only knowable from the Sandbox's own recorded pointer, so the Pod lookup has
+	// to follow. Reconcile requests therefore always carry a Sandbox key.
 	box := &agentsv1alpha1.Sandbox{}
 	err = r.Get(ctx, req.NamespacedName, box)
 	if err != nil {
@@ -263,6 +256,18 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 			r.metricsCleanup.Enqueue(req.NamespacedName.Namespace, req.NamespacedName.Name)
 		}
 		return reconcile.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// fetch pod
+	pod := &corev1.Pod{}
+	podKey := types.NamespacedName{Namespace: box.Namespace, Name: agentsv1alpha1.PodNameFor(box)}
+	switch err = r.Get(ctx, podKey, pod); {
+	case client.IgnoreNotFound(err) != nil:
+		return reconcile.Result{}, err
+	case errors.IsNotFound(err):
+		// A missing Pod is a normal steady state (paused, terminated, not yet
+		// created), not an error to surface to the workqueue.
+		pod, err = nil, nil
 	}
 	// Record sandbox lifecycle metrics on every reconcile
 	recordSandboxMetrics(box, pod)

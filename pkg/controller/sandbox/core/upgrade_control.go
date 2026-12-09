@@ -397,9 +397,9 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 			return false, nil
 		}
 		// Delete pod
-		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Delete, box.Name)
+		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Delete, pod.Name)
 		if err := r.Delete(ctx, pod); err != nil {
-			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Delete, box.Name)
+			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Delete, pod.Name)
 			if !errors.IsNotFound(err) {
 				klog.ErrorS(err, "Failed to delete pod for upgrade", "sandbox", klog.KObj(box))
 				return false, err

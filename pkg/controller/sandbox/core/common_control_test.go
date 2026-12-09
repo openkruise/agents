@@ -1273,6 +1273,11 @@ func TestCommonControl_EnsureSandboxResumed(t *testing.T) {
 			wantErr:  false,
 			expectedStatus: &agentsv1alpha1.SandboxStatus{
 				Phase: agentsv1alpha1.SandboxRunning,
+				PodInfo: agentsv1alpha1.PodInfo{
+					// Recorded from the Pod. For a controller-created Pod this is the
+					// Sandbox name, which is why PodNameFor falls back to it.
+					Name: "test-sandbox",
+				},
 				Conditions: []metav1.Condition{
 					{
 						Type:               string(agentsv1alpha1.SandboxConditionReady),
@@ -1352,6 +1357,7 @@ func TestCommonControl_EnsureSandboxResumed(t *testing.T) {
 				NodeName:  "node-1",
 				SandboxIp: "10.0.0.5",
 				PodInfo: agentsv1alpha1.PodInfo{
+					Name:     "test-sandbox",
 					PodIP:    "10.0.0.5",
 					NodeName: "node-1",
 					PodUID:   "pod-uid-123",
@@ -1426,6 +1432,11 @@ func TestCommonControl_EnsureSandboxResumed(t *testing.T) {
 			wantErr:  false,
 			expectedStatus: &agentsv1alpha1.SandboxStatus{
 				Phase: agentsv1alpha1.SandboxRunning,
+				PodInfo: agentsv1alpha1.PodInfo{
+					// Recorded from the Pod. For a controller-created Pod this is the
+					// Sandbox name, which is why PodNameFor falls back to it.
+					Name: "test-sandbox",
+				},
 				Conditions: []metav1.Condition{
 					{
 						Type:               string(agentsv1alpha1.SandboxConditionReady),
@@ -1504,6 +1515,7 @@ func TestCommonControl_EnsureSandboxResumed(t *testing.T) {
 				NodeName:  "node-2",
 				SandboxIp: "10.0.0.10",
 				PodInfo: agentsv1alpha1.PodInfo{
+					Name:     "test-sandbox",
 					PodIP:    "10.0.0.10",
 					NodeName: "node-2",
 					PodUID:   "pod-uid-456",
