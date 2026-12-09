@@ -563,6 +563,17 @@ func TestDecodeHeadersExtractionVectors(t *testing.T) {
 			wantHost:  "10.0.0.6:8080",
 		},
 		{
+			name:   "highest valid port is accepted",
+			routes: map[string]string{"default--port-sandbox": "10.0.0.6"},
+			request: func() api.RequestHeaderMap {
+				header := newSandboxHeader("default--port-sandbox")
+				header.Set(DefaultSandboxPortHeader, "65535")
+				return header
+			},
+			endStream: true,
+			wantHost:  "10.0.0.6:65535",
+		},
+		{
 			name:   "IPv6 upstream via sandbox header",
 			routes: map[string]string{"default--ipv6-sandbox": "2001:db8::1"},
 			request: func() api.RequestHeaderMap {
@@ -625,17 +636,70 @@ func TestDecodeHeadersExtractionVectors(t *testing.T) {
 	}
 }
 
-// TestDecodeHeadersLocalReplies covers every local-reply branch: missing route,
-// non-running states, and registry readiness gating.
+// TestDecodeHeadersLocalReplies covers every local-reply branch: invalid
+// ports, missing route, non-running states, and registry readiness gating.
 func TestDecodeHeadersLocalReplies(t *testing.T) {
 	tests := []struct {
 		name         string
 		arrange      func(t *testing.T, r *registry.Registry)
 		sandboxID    string
+		request      func() api.RequestHeaderMap // defaults to the sandbox ID header
 		wantCode     int
 		wantDetails  string
 		wantBodyPart string
 	}{
+		{
+			name: "zero port header is rejected",
+			arrange: func(t *testing.T, r *registry.Registry) {
+				putRunningTestRoute(t, r, "default--test-sandbox", "10.0.0.1")
+			},
+			request: func() api.RequestHeaderMap {
+				header := newSandboxHeader("default--test-sandbox")
+				header.Set(DefaultSandboxPortHeader, "0")
+				return header
+			},
+			wantCode:     400,
+			wantDetails:  "invalid_sandbox_port",
+			wantBodyPart: "invalid sandbox port: 0",
+		},
+		{
+			name: "negative port header is rejected",
+			arrange: func(t *testing.T, r *registry.Registry) {
+				putRunningTestRoute(t, r, "default--test-sandbox", "10.0.0.1")
+			},
+			request: func() api.RequestHeaderMap {
+				header := newSandboxHeader("default--test-sandbox")
+				header.Set(DefaultSandboxPortHeader, "-1")
+				return header
+			},
+			wantCode:     400,
+			wantDetails:  "invalid_sandbox_port",
+			wantBodyPart: "invalid sandbox port: -1",
+		},
+		{
+			name: "out-of-range host header port is rejected",
+			arrange: func(t *testing.T, r *registry.Registry) {
+				putRunningTestRoute(t, r, "default--test-sandbox", "10.0.0.1")
+			},
+			request: func() api.RequestHeaderMap {
+				return newHostHeader("70000-default--test-sandbox.example.com")
+			},
+			wantCode:     400,
+			wantDetails:  "invalid_sandbox_port",
+			wantBodyPart: "invalid sandbox port: 70000",
+		},
+		{
+			name: "out-of-range kruise path port is rejected",
+			arrange: func(t *testing.T, r *registry.Registry) {
+				putRunningTestRoute(t, r, "default--test-sandbox", "10.0.0.1")
+			},
+			request: func() api.RequestHeaderMap {
+				return newKruisePathHeader("/kruise/default--test-sandbox/65536/api")
+			},
+			wantCode:     400,
+			wantDetails:  "invalid_sandbox_port",
+			wantBodyPart: "invalid sandbox port: 65536",
+		},
 		{
 			name: "missing sandbox",
 			arrange: func(t *testing.T, r *registry.Registry) {
@@ -717,7 +781,10 @@ func TestDecodeHeadersLocalReplies(t *testing.T) {
 				tt.arrange(t, r)
 			}
 			filter, callbacks := newTestFilter(DefaultConfig())
-			header := newSandboxHeader(tt.sandboxID)
+			var header api.RequestHeaderMap = newSandboxHeader(tt.sandboxID)
+			if tt.request != nil {
+				header = tt.request()
+			}
 
 			status := filter.DecodeHeaders(header, true)
 

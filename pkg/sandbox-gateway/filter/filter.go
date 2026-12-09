@@ -102,6 +102,21 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 		zap.Int("sandboxPort", sandboxPort),
 		zap.Any("extraHeaders", extraHeaders))
 
+	// The adapters only check that the port is numeric. Reject a port no
+	// upstream can listen on before the route lookup, so the request neither
+	// reaches the upstream override nor wakes a paused sandbox.
+	if sandboxPort < 1 || sandboxPort > 65535 {
+		log.Warn("Invalid sandbox port", zap.Int("sandboxPort", sandboxPort))
+		f.callbacks.DecoderFilterCallbacks().SendLocalReply(
+			400,
+			"invalid sandbox port: "+strconv.Itoa(sandboxPort),
+			nil,
+			-1,
+			"invalid_sandbox_port",
+		)
+		return api.LocalReply
+	}
+
 	// Look up the pod IP from registry. Readiness is read separately from the
 	// route lookup, so a concurrent SetReady may flip between the two. ready
 	// only moves false->true once at startup and back to false on shutdown, so
