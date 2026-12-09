@@ -20,12 +20,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -70,6 +74,7 @@ func Add(mgr manager.Manager) error {
 type Reconciler struct {
 	client.Client
 	Expectations expectations.ScaleExpectations
+	recorder     record.EventRecorder
 	// An unknown drain pins the member independently of normal write
 	// expectations, so refilling a missing replica retains its own timeout.
 	uncertainDrains expectations.ScaleExpectations
@@ -92,6 +97,7 @@ func revisionUID(obj client.Object) []string {
 }
 
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.recorder = mgr.GetEventRecorderFor("sessionservice")
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &appsv1.ControllerRevision{}, revisionUIDIndex, revisionUID); err != nil {
 		return fmt.Errorf("index SessionService revisions: %w", err)
 	}
@@ -126,6 +132,7 @@ func (r *Reconciler) parentExpectationCleanup() predicate.Funcs {
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sessionservices/finalizers,verbs=update
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sessionservices/scale,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes,verbs=get;list;watch;create;delete;patch
+// +kubebuilder:rbac:groups=core,resources=events,verbs=create;update;patch
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create
 
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -261,5 +268,32 @@ func (r *Reconciler) updateStatus(ctx context.Context, parent *agents.SessionSer
 	if err := r.Status().Update(ctx, updated); err != nil {
 		return fmt.Errorf("update SessionService status: %w", err)
 	}
+	// Publish only committed transitions. A status conflict or a change to
+	// the sampled member names must not produce another warning.
+	next := meta.FindStatusCondition(updated.Status.Conditions, agents.SessionServiceConditionDrainBlocked)
+	old := meta.FindStatusCondition(parent.Status.Conditions, agents.SessionServiceConditionDrainBlocked)
+	if newDrainWarning(old, next) {
+		if r.recorder != nil {
+			r.recorder.Eventf(updated, corev1.EventTypeWarning, agents.SessionServiceConditionDrainBlocked, "%s: %s", next.Reason, next.Message)
+		}
+		logf.FromContext(ctx).Info("SessionService drain blocked", "reason", next.Reason, "detail", next.Message)
+	}
 	return nil
+}
+
+// The migration message ends with the observed wait cause after "; ". Ignore
+// changes in the preceding count and member sample when publishing Events.
+func newDrainWarning(old, next *metav1.Condition) bool {
+	if next == nil || next.Status != metav1.ConditionTrue {
+		return false
+	}
+	if old == nil || old.Status != next.Status || old.Reason != next.Reason {
+		return true
+	}
+	if next.Reason == agents.SessionServiceDrainReasonMigrationPending {
+		_, before, _ := strings.Cut(old.Message, "; ")
+		_, after, _ := strings.Cut(next.Message, "; ")
+		return before != after
+	}
+	return false
 }

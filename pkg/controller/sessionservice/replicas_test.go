@@ -38,6 +38,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -81,7 +82,13 @@ func TestScaleDownBindingPolicy(t *testing.T) {
 						return c.Delete(ctx, obj, opts...)
 					}}).Build()
 				r := NewReconciler(c)
+				recorder := record.NewFakeRecorder(32)
+				r.recorder = recorder
 				reconcile(t, r, parent)
+				require.Len(t, recorder.Events, 2)
+				for _, box := range boxes {
+					require.Equal(t, fmt.Sprintf("Normal DrainStarted Started draining Sandbox %s (UID %s)", box.Name, box.UID), <-recorder.Events)
+				}
 				require.Zero(t, deleted, "replica decisions only mark draining, including scale-to-zero")
 				for _, box := range boxes {
 					var current agents.Sandbox

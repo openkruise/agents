@@ -30,6 +30,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -409,6 +410,11 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 				// A rejected retry does not resolve the original unknown write.
 				// A conflict invalidates the shared snapshot for other candidates.
 				return changed, err
+			}
+		} else {
+			logf.FromContext(ctx).V(1).Info("Started draining member", "sandbox", sbx.Name, "sandboxUID", uid)
+			if r.recorder != nil {
+				r.recorder.Eventf(parent, corev1.EventTypeNormal, "DrainStarted", "Started draining Sandbox %s (UID %s)", sbx.Name, uid)
 			}
 		}
 		// Count success and NotFound against the budget until observed:

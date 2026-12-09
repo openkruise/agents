@@ -1324,8 +1324,10 @@ func TestBindingErrorsDoNotBlockCapacityChangesAndPreserveStatus(t *testing.T) {
 			}
 			blocked := meta.FindStatusCondition(current.Status.Conditions, "DrainBlocked")
 			require.NotNil(t, blocked)
+			require.Contains(t, blocked.Message, lost["source-0"].Error())
+			require.Contains(t, blocked.Message, "2 failures total")
 			for _, cause := range lost {
-				require.Contains(t, blocked.Message, cause.Error(), "independent worker failures must remain visible during scheduled retries")
+				require.ErrorIs(t, err, cause, "the returned error must preserve every failure")
 			}
 			if current.Status.Replicas != 4 {
 				t.Fatalf("unknown members were excluded from observed capacity: %+v", current.Status)

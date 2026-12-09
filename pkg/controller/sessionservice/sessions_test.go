@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	clientrecord "k8s.io/client-go/tools/record"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -506,8 +507,12 @@ func TestDrainingMemberDeletesWhenBindingsClear(t *testing.T) {
 					require.Equal(t, source.ResourceVersion, *options.Preconditions.ResourceVersion)
 					return c.Delete(ctx, obj, opts...)
 				}}).Build()
+			recorder := clientrecord.NewFakeRecorder(10)
 			r := NewReconciler(c)
+			r.recorder = recorder
 			reconcile(t, r, parent)
+			require.Len(t, recorder.Events, 1)
+			require.Contains(t, <-recorder.Events, "Warning DrainBlocked")
 			require.Zero(t, deletes, "unconfirmed BestEffort migration or live Strict binding must block DELETE")
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(source), source))
 			require.True(t, source.DeletionTimestamp.IsZero())
@@ -519,6 +524,8 @@ func TestDrainingMemberDeletesWhenBindingsClear(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, c.Update(t.Context(), source))
 			reconcile(t, r, parent)
+			require.Len(t, recorder.Events, 1)
+			require.Contains(t, <-recorder.Events, "Normal MemberRetired")
 			require.Equal(t, 1, deletes, "observing empty bindings must issue DELETE in this reconcile without a clock advance")
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(source), source))
 			require.False(t, source.DeletionTimestamp.IsZero())
@@ -536,7 +543,7 @@ func TestDrainFailureDoesNotBlockOtherMembers(t *testing.T) {
 	}
 	healthy.Annotations = map[string]string{sessionbinding.StateAnnotation: stateDraining}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(parent, broken, healthy).Build()
-	_, err := NewReconciler(c).finishRetiringMembers(t.Context(), parent, []agents.Sandbox{*broken, *healthy}, parent.Status.DeepCopy())
+	_, _, err := NewReconciler(c).finishRetiringMembers(t.Context(), parent, []agents.Sandbox{*broken, *healthy}, nil)
 	require.ErrorContains(t, err, broken.Name)
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(broken), broken))
 	require.True(t, broken.DeletionTimestamp.IsZero())
@@ -607,6 +614,8 @@ func TestDeletingMemberRetentionWaitsForCapacityOrExpiry(t *testing.T) {
 			c := indexedClientBuilder(testScheme(t)).
 				WithStatusSubresource(parent).WithObjects(objects...).Build()
 			r := NewReconciler(c)
+			recorder := clientrecord.NewFakeRecorder(16)
+			r.recorder = recorder
 			for range 3 {
 				reconcile(t, r, parent)
 			}
@@ -619,6 +628,14 @@ func TestDeletingMemberRetentionWaitsForCapacityOrExpiry(t *testing.T) {
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(parent), parent))
 			blocked := meta.FindStatusCondition(parent.Status.Conditions, "DrainBlocked")
 			require.NotNil(t, blocked)
+			cause := "no Ready migration target"
+			if mode == "full target" {
+				cause = "Ready migration targets have no free session slots"
+			}
+			require.Contains(t, blocked.Message, source.Name)
+			require.Contains(t, blocked.Message, cause)
+			require.Len(t, recorder.Events, 1)
+			require.Equal(t, "Warning DrainBlocked "+blocked.Reason+": "+blocked.Message, <-recorder.Events)
 			// A persisted older timestamp makes this independent of wall-clock precision.
 			blocked.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
 			require.NoError(t, c.Status().Update(t.Context(), parent))
@@ -638,9 +655,12 @@ func TestDeletingMemberRetentionWaitsForCapacityOrExpiry(t *testing.T) {
 			}
 			// Restart discards local state; persisted records and finalizers resume progress.
 			r = NewReconciler(c)
+			r.recorder = recorder
 			for range 4 {
 				reconcile(t, r, parent)
 			}
+			require.Len(t, recorder.Events, 1)
+			require.Contains(t, <-recorder.Events, "Normal RetentionReleased")
 			require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(source), &agents.Sandbox{})))
 			if mode == "full target" {
 				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(target), target))
@@ -652,26 +672,60 @@ func TestDeletingMemberRetentionWaitsForCapacityOrExpiry(t *testing.T) {
 	}
 }
 
+func TestDrainWarningFollowsCommittedTransitions(t *testing.T) {
+	parent := serving(1)
+	c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).Build()
+	r := NewReconciler(c)
+	recorder := clientrecord.NewFakeRecorder(16)
+	r.recorder = recorder
+	apply := func(names []string, waits map[string]string, failure error, wantEvent bool) {
+		t.Helper()
+		require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(parent), parent))
+		status := parent.Status.DeepCopy()
+		updateDrainCondition(parent, status, names, waits, failure)
+		require.NoError(t, r.updateStatus(t.Context(), parent, status))
+		if wantEvent {
+			require.Len(t, recorder.Events, 1)
+			require.Contains(t, <-recorder.Events, "Warning DrainBlocked")
+		}
+		require.Empty(t, recorder.Events)
+	}
+	apply([]string{"a"}, map[string]string{"a": "no Ready target"}, nil, true)
+	apply([]string{"b", "a"}, map[string]string{"a": "no Ready target", "b": "no Ready target"}, nil, false)
+	apply([]string{"a"}, map[string]string{"a": "target full"}, nil, true)
+	apply(nil, nil, errors.New("write conflict"), true)
+	apply(nil, nil, errors.New("write conflict"), false)
+	apply(nil, nil, nil, false)
+
+	// A writer using the old parent RV cannot announce a new transition.
+	status := parent.Status.DeepCopy()
+	setDrainBlocked(status, parent, agents.SessionServiceDrainReasonExpiryPending, "waiting for release")
+	require.True(t, apierrors.IsConflict(r.updateStatus(t.Context(), parent, status)))
+	require.Empty(t, recorder.Events)
+	apply([]string{"a"}, map[string]string{"a": "target full"}, nil, true)
+}
+
 func TestDrainBlockedConditionIgnoresMemberOrder(t *testing.T) {
 	for _, affinity := range []string{strictAffinity, bestEffortAffinity} {
 		t.Run(affinity, func(t *testing.T) {
 			parent := serving(1)
 			parent.Spec.SessionPolicy.Affinity = affinity
-			a, b := member(parent, "a"), member(parent, "b")
-			for _, box := range []*agents.Sandbox{a, b} {
+			a, b, c, d := member(parent, "a"), member(parent, "b"), member(parent, "c"), member(parent, "d")
+			for _, box := range []*agents.Sandbox{a, b, c, d} {
 				box.Annotations = map[string]string{sessionbinding.StateAnnotation: stateDraining,
 					sessionbinding.BindingsAnnotation: `{"000000000000000000000s":{"createdAt":"2026-11-19T00:00:00Z"}}`}
 			}
 			r := NewReconciler(fake.NewClientBuilder().WithScheme(testScheme(t)).Build())
 			status := &agents.SessionServiceStatus{}
-			for i, boxes := range [][]agents.Sandbox{{*a, *b}, {*b, *a}} {
+			for i, boxes := range [][]agents.Sandbox{{*a, *b, *c, *d}, {*d, *c, *b, *a}} {
 				previous := status.DeepCopy()
-				changed, err := r.finishRetiringMembers(t.Context(), parent, boxes, status)
+				names, changed, err := r.finishRetiringMembers(t.Context(), parent, boxes, nil)
+				updateDrainCondition(parent, status, names, nil, err)
 				require.NoError(t, err)
 				require.False(t, changed)
 				blocked := meta.FindStatusCondition(status.Conditions, agents.SessionServiceConditionDrainBlocked)
 				require.NotNil(t, blocked)
-				require.Contains(t, blocked.Message, ": 2")
+				require.Contains(t, blocked.Message, ": 4 (a, b, c)")
 				if i > 0 {
 					require.Equal(t, previous, status)
 				}

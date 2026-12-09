@@ -744,6 +744,7 @@ func (r *SandboxReconciler) reconcileSessionRetention(ctx context.Context, box *
 			if err := r.Patch(ctx, updated, client.MergeFromWithOptions(box, client.MergeFromWithOptimisticLock{})); err != nil {
 				return false, fmt.Errorf("restore SessionService UID label on Sandbox %s: %w", box.Name, err)
 			}
+			klog.FromContext(ctx).V(1).Info("Restored SessionService membership label", "sandbox", klog.KObj(box), "sandboxUID", box.UID, "sessionService", klog.KObj(&parent))
 			return true, nil
 		}
 	}
@@ -756,6 +757,7 @@ func (r *SandboxReconciler) reconcileSessionRetention(ctx context.Context, box *
 	if err := r.Patch(ctx, updated, client.MergeFromWithOptions(box, client.MergeFromWithOptimisticLock{})); err != nil {
 		return false, fmt.Errorf("release orphaned Sandbox %s session retention: %w", box.Name, err)
 	}
+	klog.FromContext(ctx).V(1).Info("Released orphaned session retention", "sandbox", klog.KObj(box), "sandboxUID", box.UID)
 	return true, nil
 }
 

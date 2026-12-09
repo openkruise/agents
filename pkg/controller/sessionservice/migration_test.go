@@ -71,7 +71,7 @@ func TestRebindingCompletesInSingleReconcile(t *testing.T) {
 			if err := c.List(t.Context(), &list); err != nil {
 				t.Fatal(err)
 			}
-			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, list.Items))
+			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, list.Items), map[string]string{})
 			if err != nil || !changed {
 				t.Fatalf("changed=%t err=%v", changed, err)
 			}
@@ -101,6 +101,19 @@ func TestRebindingCompletesInSingleReconcile(t *testing.T) {
 			require.Equal(t, want, records)
 		})
 	}
+}
+
+func TestConflictingActiveBindingsIdentifyMembers(t *testing.T) {
+	parent := serving(1)
+	source, a, b := member(parent, "source"), member(parent, "a"), member(parent, "b")
+	const id = "000000000000000000000s"
+	for _, box := range []*agents.Sandbox{a, b} {
+		readyRetentionMember(box)
+	}
+	active := sessionbinding.Bindings{id: {CreatedAt: "2026-11-18T10:00:00Z"}}
+	m := bindingMigration{parent: parent, source: source, bindings: map[*agents.Sandbox]sessionbinding.Bindings{b: active, a: active}}
+	_, _, err := m.selectTarget(id, sessionbinding.Record{Phase: sessionbinding.Moving})
+	require.EqualError(t, err, fmt.Sprintf("SessionBindingConflict: session %s has conflicting Active bindings on %s (UID %s) and %s (UID %s)", id, client.ObjectKeyFromObject(a), a.UID, client.ObjectKeyFromObject(b), b.UID))
 }
 
 func TestRebindingAdoptsActiveCopy(t *testing.T) {
@@ -158,7 +171,7 @@ func TestRebindingAdoptsActiveCopy(t *testing.T) {
 				}}).Build()
 			var snapshot agents.SandboxList
 			require.NoError(t, c.List(t.Context(), &snapshot))
-			_, err = NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items))
+			_, err = NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items), map[string]string{})
 			require.Equal(t, tc.wantWrites, writes)
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(source), source))
 			remaining, decodeErr := sessionbinding.Decode(source.Annotations)
@@ -215,7 +228,7 @@ func TestRebindingUnknownWriteRecovery(t *testing.T) {
 				if err := c.List(t.Context(), &list); err != nil {
 					t.Fatal(err)
 				}
-				_, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, list.Items))
+				_, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, list.Items), map[string]string{})
 				if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatal(err)
 				}
@@ -326,7 +339,7 @@ func TestRebindingBatches(t *testing.T) {
 			var snapshot agents.SandboxList
 			require.NoError(t, c.List(t.Context(), &snapshot))
 			before := snapshot.DeepCopy()
-			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items))
+			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items), map[string]string{})
 			require.NoError(t, err)
 			require.True(t, changed)
 
@@ -496,7 +509,7 @@ func TestRebindingSourcesShareTargetView(t *testing.T) {
 				}}).Build()
 			var snapshot agents.SandboxList
 			require.NoError(t, c.List(t.Context(), &snapshot))
-			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items))
+			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items), map[string]string{})
 			switch tc.name {
 			case "external allocation conflict", "cleanup conflict":
 				require.True(t, apierrors.IsConflict(err), "expected conflict, got %v", err)
@@ -531,7 +544,7 @@ func TestRebindingSourcesShareTargetView(t *testing.T) {
 
 			// A fresh observation resumes uncertain batches at their recorded targets.
 			require.NoError(t, c.List(t.Context(), &snapshot))
-			_, err = NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items))
+			_, err = NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items), map[string]string{})
 			require.NoError(t, err)
 			for i, source := range sources[:2] {
 				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(source), source))
@@ -590,7 +603,7 @@ func TestRebindingTargetOrder(t *testing.T) {
 			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source, targets[0], targets[1]).Build()
 			var snapshot agents.SandboxList
 			require.NoError(t, c.List(t.Context(), &snapshot))
-			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items))
+			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items), map[string]string{})
 			require.NoError(t, err)
 			require.True(t, changed)
 			require.NoError(t, c.List(t.Context(), &snapshot))
@@ -738,7 +751,7 @@ func TestRebindingTargetFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, list.Items))
+			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, list.Items), map[string]string{})
 			if mode == "stale available" {
 				require.True(t, apierrors.IsConflict(err), "stale target must return a conflict: %v", err)
 			} else if err != nil {
@@ -829,7 +842,7 @@ func TestRebindingBatchProgress(t *testing.T) {
 			if err := c.List(t.Context(), &snapshot); err != nil {
 				t.Fatal(err)
 			}
-			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items))
+			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items), map[string]string{})
 			if !changed {
 				t.Fatalf("lost batch progress: changed=%v err=%v", changed, err)
 			}
@@ -901,7 +914,7 @@ func TestRebindingSkipsInvalidMemberBindings(t *testing.T) {
 			if mode == "duplicate repair" {
 				progressed, err = r.reconcileDuplicateBindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, list.Items))
 			} else {
-				progressed, err = r.reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, list.Items))
+				progressed, err = r.reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, list.Items), map[string]string{})
 			}
 			if err != nil || !progressed {
 				t.Fatalf("healthy bindings blocked: progress=%v err=%v", progressed, err)
@@ -943,7 +956,7 @@ func TestExpiredMigrationDoesNotAdvance(t *testing.T) {
 	if err := c.List(t.Context(), &snapshot); err != nil {
 		t.Fatal(err)
 	}
-	changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items))
+	changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items), map[string]string{})
 	if err != nil || changed {
 		t.Fatalf("expired migration advanced: changed=%v err=%v", changed, err)
 	}
@@ -1029,7 +1042,7 @@ func TestRebindingSingleReconcile(t *testing.T) {
 			if err := c.List(t.Context(), &list); err != nil {
 				t.Fatal(err)
 			}
-			changed, err := NewReconciler(c).reconcileRebindings(ctx, parent, collectOwnedBindings(ctx, parent, list.Items))
+			changed, err := NewReconciler(c).reconcileRebindings(ctx, parent, collectOwnedBindings(ctx, parent, list.Items), map[string]string{})
 			if changed != (mode != "canceled") || (err != nil) != (mode == "partial error" || mode == "canceled") {
 				t.Fatalf("changed=%v err=%v", changed, err)
 			}
@@ -1095,7 +1108,7 @@ func TestRebindingCancellationStopsFurtherBatches(t *testing.T) {
 		}}).Build()
 	var snapshot agents.SandboxList
 	require.NoError(t, c.List(t.Context(), &snapshot))
-	changed, err := NewReconciler(c).reconcileRebindings(ctx, parent, collectOwnedBindings(ctx, parent, snapshot.Items))
+	changed, err := NewReconciler(c).reconcileRebindings(ctx, parent, collectOwnedBindings(ctx, parent, snapshot.Items), map[string]string{})
 	require.ErrorIs(t, err, context.Canceled)
 	require.True(t, changed)
 
@@ -1228,7 +1241,7 @@ func TestRebindingRetargetLateWriteAfterSourceCleanup(t *testing.T) {
 	if err := c.List(t.Context(), &list); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, list.Items)); err != nil || !changed {
+	if changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, list.Items), map[string]string{}); err != nil || !changed {
 		t.Fatalf("migration=%v %v", changed, err)
 	}
 	var current agents.Sandbox
@@ -1443,7 +1456,7 @@ func TestRebindingMultipleMovingSourcesConverge(t *testing.T) {
 				if err := c.List(t.Context(), &snapshot); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items)); err != nil && !apierrors.IsConflict(err) {
+				if _, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items), map[string]string{}); err != nil && !apierrors.IsConflict(err) {
 					t.Fatal(err)
 				}
 				if round == 0 && mode != "late active" {
@@ -1545,7 +1558,7 @@ func TestRebindingCleanupResult(t *testing.T) {
 			if len(sources) != 1 {
 				t.Fatalf("sources=%v", sources)
 			}
-			changed, err := NewReconciler(c).reconcileSourceBindings(t.Context(), parent, sources[0], bindings, make(map[*agents.Sandbox]bool))
+			changed, err := NewReconciler(c).reconcileSourceBindings(t.Context(), parent, sources[0], bindings, make(map[*agents.Sandbox]bool), map[string]string{})
 			if !changed || targetCalls != 1 {
 				t.Fatalf("changed=%v target calls=%d err=%v", changed, targetCalls, err)
 			}

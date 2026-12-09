@@ -20,9 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	corev1 "k8s.io/api/core/v1"
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -50,16 +52,20 @@ func (r *Reconciler) reconcileSessions(ctx context.Context, parent *agents.Sessi
 	err = errors.Join(err, duplicateErr)
 	// Duplicate repair uses private views: observe them before migrating, while
 	// independent empty members can still finish retirement with UID/RV guards.
+	waits := make(map[string]string)
 	if !duplicatesPending && parent.Spec.SessionPolicy.Affinity == bestEffortAffinity {
 		var migrationErr error
-		progress, migrationErr = r.reconcileRebindings(ctx, parent, bindings)
+		progress, migrationErr = r.reconcileRebindings(ctx, parent, bindings, waits)
 		err = errors.Join(err, migrationErr)
 	}
-	finished, finishErr := r.finishRetiringMembers(ctx, parent, members, status)
+	blocked, finished, finishErr := r.finishRetiringMembers(ctx, parent, members, waits)
 	err = errors.Join(err, finishErr)
-	if err != nil {
-		setDrainBlocked(status, parent, agents.SessionServiceDrainReasonFailed, err.Error())
+	if duplicatesPending && parent.Spec.SessionPolicy.Affinity == bestEffortAffinity {
+		for _, name := range blocked {
+			waits[name] = "waiting for duplicate binding repair"
+		}
 	}
+	updateDrainCondition(parent, status, blocked, waits, err)
 	progress = progress || finished || duplicatesPending
 	// Strict waits for its exact expiry deadline or an explicit binding release;
 	// it does not poll simply because a member is draining.
@@ -201,7 +207,7 @@ func (r *Reconciler) reconcileDuplicateBindings(ctx context.Context, parent *age
 // against arbitrary old-leader work.
 // Recorded targets are preferred recovery hints; duplicate Active copies from
 // late writes are repaired on subsequent observations.
-func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.SessionService, bindings map[*agents.Sandbox]sessionbinding.Bindings) (changed bool, err error) {
+func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.SessionService, bindings map[*agents.Sandbox]sessionbinding.Bindings, waits map[string]string) (changed bool, err error) {
 	sources := movingSources(bindings)
 	if len(sources) == 0 {
 		return false, nil
@@ -223,11 +229,17 @@ func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.Ses
 		}
 		source := copies[original]
 		if staleMembers[source] {
+			waits[source.Name] = "waiting for a fresh source observation"
 			continue
 		}
-		taskChanged, taskErr := r.reconcileSourceBindings(ctx, parent, source, view, staleMembers)
+		taskChanged, taskErr := r.reconcileSourceBindings(ctx, parent, source, view, staleMembers, waits)
+		if taskErr == nil && len(view[source]) == 0 {
+			waits[source.Name] = ""
+		}
 		changed = changed || taskChanged
-		err = errors.Join(err, taskErr)
+		if taskErr != nil {
+			err = errors.Join(err, fmt.Errorf("migrate bindings from %s: %w", source.Name, taskErr))
+		}
 	}
 	return changed, err
 }
@@ -236,11 +248,10 @@ func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.Ses
 // release: draining + empty bindings -> conditional DELETE; deleting + empty
 // bindings -> release finalizer. A manual DELETE may already have removed the
 // Pod; its finalizer preserves the CR and binding journal, not the workload.
-func (r *Reconciler) finishRetiringMembers(ctx context.Context, parent *agents.SessionService, members []agents.Sandbox, status *agents.SessionServiceStatus) (changed bool, err error) {
-	blocked := 0
+func (r *Reconciler) finishRetiringMembers(ctx context.Context, parent *agents.SessionService, members []agents.Sandbox, waits map[string]string) (blocked []string, changed bool, err error) {
 	for i := range members {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return changed, errors.Join(err, ctxErr)
+			return blocked, changed, errors.Join(err, ctxErr)
 		}
 		box := &members[i]
 		if !owned(parent, box) || !isRetiring(box) {
@@ -252,30 +263,61 @@ func (r *Reconciler) finishRetiringMembers(ctx context.Context, parent *agents.S
 			continue
 		}
 		if len(records) != 0 {
-			blocked++
+			cause, observed := waits[box.Name]
+			if observed && cause == "" {
+				// Migration completed in the private view. Await cache observation
+				// before deleting, without reporting an already-finished migration.
+				continue
+			}
+			blocked = append(blocked, box.Name)
 			continue
 		}
 		var memberErr error
+		var action, reason string
 		if box.DeletionTimestamp.IsZero() {
+			action, reason = "Requested deletion of drained Sandbox", "MemberRetired"
 			memberErr = r.deleteMember(ctx, parent, box)
 		} else if hasSessionRetention(box) {
+			action, reason = "Released session retention for Sandbox", "RetentionReleased"
 			memberErr = r.releaseMemberRetention(ctx, box)
 		} else {
 			continue
 		}
-		changed = changed || memberErr == nil
+		if memberErr == nil {
+			changed = true
+			logf.FromContext(ctx).V(1).Info(action, "sandbox", box.Name, "sandboxUID", box.UID)
+			if r.recorder != nil {
+				r.recorder.Eventf(parent, corev1.EventTypeNormal, reason, "%s %s (UID %s)", action, box.Name, box.UID)
+			}
+		}
 		err = errors.Join(err, client.IgnoreNotFound(memberErr))
 	}
-	if blocked > 0 {
+	return blocked, changed, err
+}
+
+func updateDrainCondition(parent *agents.SessionService, status *agents.SessionServiceStatus, blocked []string, waits map[string]string, err error) {
+	if err != nil {
+		setDrainBlocked(status, parent, agents.SessionServiceDrainReasonFailed, drainFailureSummary(err))
+	} else if len(blocked) > 0 {
+		causes := make(map[string]int)
+		for _, name := range blocked {
+			if cause := waits[name]; cause != "" {
+				causes[cause]++
+			}
+		}
+		sort.Strings(blocked)
 		reason, action := agents.SessionServiceDrainReasonMigrationPending, "Session migration"
 		if parent.Spec.SessionPolicy.Affinity == strictAffinity {
 			reason, action = agents.SessionServiceDrainReasonExpiryPending, "Session expiry or release"
 		}
-		setDrainBlocked(status, parent, reason, fmt.Sprintf("Sandboxes waiting for %s: %d", action, blocked))
-	} else if err == nil {
+		message := fmt.Sprintf("Sandboxes waiting for %s: %d (%s)", action, len(blocked), strings.Join(blocked[:min(3, len(blocked))], ", "))
+		if cause := mostCommonWait(causes); cause != "" {
+			message += "; " + cause
+		}
+		setDrainBlocked(status, parent, reason, message)
+	} else {
 		meta.RemoveStatusCondition(&status.Conditions, agents.SessionServiceConditionDrainBlocked)
 	}
-	return changed, err
 }
 
 // isRetiring unifies the Session cleanup entrances, not update capacity: an
@@ -289,6 +331,10 @@ func hasSessionRetention(box *agents.Sandbox) bool {
 }
 
 func setDrainBlocked(status *agents.SessionServiceStatus, parent *agents.SessionService, reason, message string) {
+	// Bound both the persisted message and the Event that includes its reason.
+	if len(message) > 960 {
+		message = strings.ToValidUTF8(message[:957], "") + "..."
+	}
 	next := metav1.Condition{
 		Type:               agents.SessionServiceConditionDrainBlocked,
 		Status:             metav1.ConditionTrue,
@@ -297,6 +343,42 @@ func setDrainBlocked(status *agents.SessionServiceStatus, parent *agents.Session
 		Message:            message,
 	}
 	meta.SetStatusCondition(&status.Conditions, next)
+}
+
+// Keep all causes on the returned error; show a deterministic representative
+// in status even when independent Sandbox failures arrive in a different order.
+func drainFailureSummary(err error) string {
+	var first string
+	count := 0
+	var collect func(error)
+	collect = func(e error) {
+		if joined, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, child := range joined.Unwrap() {
+				collect(child)
+			}
+		} else {
+			message := e.Error()
+			if count == 0 || message < first {
+				first = message
+			}
+			count++
+		}
+	}
+	collect(err)
+	if count > 1 {
+		return fmt.Sprintf("%s (%d failures total)", first, count)
+	}
+	return first
+}
+
+func mostCommonWait(counts map[string]int) string {
+	var cause string
+	for reason, n := range counts {
+		if n > counts[cause] || n == counts[cause] && reason < cause {
+			cause = reason
+		}
+	}
+	return cause
 }
 
 // deleteMember is called only after observing empty bindings. UID/RV conditions
@@ -361,7 +443,7 @@ func movingSources(bindings map[*agents.Sandbox]sessionbinding.Bindings) []*agen
 }
 
 // reconcileSourceBindings drains batches using the service's shared private view.
-func (r *Reconciler) reconcileSourceBindings(ctx context.Context, parent *agents.SessionService, source *agents.Sandbox, bindings map[*agents.Sandbox]sessionbinding.Bindings, staleMembers map[*agents.Sandbox]bool) (changed bool, err error) {
+func (r *Reconciler) reconcileSourceBindings(ctx context.Context, parent *agents.SessionService, source *agents.Sandbox, bindings map[*agents.Sandbox]sessionbinding.Bindings, staleMembers map[*agents.Sandbox]bool, waits map[string]string) (changed bool, err error) {
 	ids := make([]string, 0, len(bindings[source]))
 	for id, record := range bindings[source] {
 		if isRetiring(source) || record.Phase == sessionbinding.Moving {
@@ -380,6 +462,11 @@ func (r *Reconciler) reconcileSourceBindings(ctx context.Context, parent *agents
 		if len(migration.records) == 0 {
 			// No target is eligible yet. Persist waiting phases without
 			// consuming the space needed to journal the first future target.
+			cause := mostCommonWait(migration.waitCounts)
+			if cause != "" {
+				waits[source.Name] = cause
+				logf.FromContext(ctx).V(1).Info("Session migration waiting", "source", source.Name, "sourceUID", source.UID, "bindings", len(ids), "waitCounts", migration.waitCounts)
+			}
 			err := migration.markWaiting(ctx, ids)
 			return changed || migration.changed, err
 		}
@@ -409,6 +496,7 @@ type bindingMigration struct {
 	staleMembers   map[*agents.Sandbox]bool
 	changed        bool
 	sourceGone     bool
+	waitCounts     map[string]int
 }
 
 func (m *bindingMigration) planBatch(ctx context.Context, ids []string) error {
@@ -428,11 +516,18 @@ func (m *bindingMigration) planBatch(ctx context.Context, ids []string) error {
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			continue
 		}
-		target, err := m.selectTarget(id, record)
+		target, reason, err := m.selectTarget(id, record)
 		if err != nil {
 			return err
 		}
-		if target == nil || m.target != nil && target != m.target {
+		if target == nil {
+			if m.waitCounts == nil {
+				m.waitCounts = make(map[string]int)
+			}
+			m.waitCounts[reason]++
+			continue
+		}
+		if m.target != nil && target != m.target {
 			continue
 		}
 		if m.target == nil {
@@ -463,6 +558,9 @@ func (m *bindingMigration) planBatch(ctx context.Context, ids []string) error {
 		m.target = target
 		targetRecords[id] = sessionbinding.Record{CreatedAt: record.CreatedAt}
 		m.records[id] = record
+	}
+	if journalErr != nil {
+		logf.FromContext(ctx).V(1).Info("Source annotation budget limits migration batch", "source", m.source.Name, "sourceUID", m.source.UID, "plannedBindings", len(m.records), "error", journalErr)
 	}
 	if len(m.records) == 0 {
 		return journalErr
@@ -511,9 +609,10 @@ func (m *bindingMigration) markWaiting(ctx context.Context, ids []string) error 
 	return m.patchAndObserve(ctx, m.source, next)
 }
 
-func (m *bindingMigration) selectTarget(id string, record sessionbinding.Record) (*agents.Sandbox, error) {
+func (m *bindingMigration) selectTarget(id string, record sessionbinding.Record) (*agents.Sandbox, string, error) {
 	var preferred, active *agents.Sandbox
 	canonical := m.source
+	var conflicts []string
 	for box, records := range m.bindings {
 		if box == m.source {
 			continue
@@ -534,40 +633,82 @@ func (m *bindingMigration) selectTarget(id string, record sessionbinding.Record)
 				continue
 			}
 			if active != nil {
-				return nil, fmt.Errorf("SessionBindingConflict: session %s has conflicting bindings", id)
+				if len(conflicts) == 0 {
+					conflicts = append(conflicts, fmt.Sprintf("%s (UID %s)", client.ObjectKeyFromObject(active), active.UID))
+				}
+				conflicts = append(conflicts, fmt.Sprintf("%s (UID %s)", client.ObjectKeyFromObject(box), box.UID))
+				continue
 			}
 			active = box
 		}
+	}
+	if len(conflicts) > 0 {
+		sort.Strings(conflicts)
+		return nil, "", fmt.Errorf("SessionBindingConflict: session %s has conflicting Active bindings on %s and %s", id, conflicts[0], conflicts[1])
 	}
 	if active != nil {
 		// Adopt durable Active copies even after NotReady. A failed confirmation
 		// must wait for observation instead of creating another destination.
 		if m.staleMembers[active] {
-			return nil, nil
+			return nil, "waiting for a fresh observation of the Active target", nil
 		}
-		return active, nil
+		return active, "", nil
 	}
-	if canonical != m.source || preferred != nil && m.staleMembers[preferred] {
-		return nil, nil
+	if canonical != m.source {
+		return nil, "waiting for the canonical migration source", nil
+	}
+	if preferred != nil && m.staleMembers[preferred] {
+		return nil, "waiting for a fresh observation of the recorded target", nil
 	}
 	if preferred != nil && m.canAcceptBinding(preferred, m.bindings[preferred], id, record) {
-		return preferred, nil
+		return preferred, "", nil
 	}
 	var candidates []*agents.Sandbox
+	var ready, fresh, unbound, triedPreferred bool
 	for box, records := range m.bindings {
-		if box != m.source && box != preferred && m.targetEligible(box, records, id) {
-			candidates = append(candidates, box)
+		if box == m.source || !bindingTargetReady(m.parent, box) {
+			continue
 		}
+		ready = true
+		if m.staleMembers[box] {
+			continue
+		}
+		fresh = true
+		if _, exists := records[id]; exists {
+			continue
+		}
+		unbound = true
+		if !m.targetHasSlot(records) {
+			continue
+		}
+		if box == preferred {
+			// This preferred target passed every check except the byte budget above.
+			triedPreferred = true
+			continue
+		}
+		candidates = append(candidates, box)
 	}
 	sortMigrationTargets(candidates, m.bindings)
 	// Encoding checks the whole journal. Try candidates in preference order
 	// and stop as soon as one has enough annotation space.
 	for _, box := range candidates {
 		if targetFits(box, m.bindings[box], id, record) {
-			return box, nil
+			return box, "", nil
 		}
 	}
-	return nil, nil
+	// Report the last eligibility check reached by any member in this snapshot.
+	switch {
+	case triedPreferred || len(candidates) > 0:
+		return nil, "target annotation budget exhausted", nil
+	case unbound:
+		return nil, "Ready migration targets have no free session slots", nil
+	case fresh:
+		return nil, "waiting for another source journal for this binding", nil
+	case ready:
+		return nil, "waiting for a fresh target observation", nil
+	default:
+		return nil, "no Ready migration target", nil
+	}
 }
 
 func (m *bindingMigration) reconcile(ctx context.Context) error {
@@ -585,7 +726,11 @@ func (m *bindingMigration) reconcile(ctx context.Context) error {
 	if err != nil || !active {
 		return err
 	}
-	return m.cleanupSource(ctx)
+	err = m.cleanupSource(ctx)
+	if err == nil {
+		logf.FromContext(ctx).V(1).Info("Completed session migration batch", "source", m.source.Name, "sourceUID", m.source.UID, "target", m.target.Name, "targetUID", m.target.UID, "bindings", len(m.records))
+	}
+	return err
 }
 
 func (m *bindingMigration) ensureTargetActive(ctx context.Context) (bool, error) {
@@ -618,17 +763,11 @@ func (m *bindingMigration) cleanupSource(ctx context.Context) error {
 }
 
 func (m *bindingMigration) canAcceptBinding(box *agents.Sandbox, records sessionbinding.Bindings, id string, record sessionbinding.Record) bool {
-	return m.targetEligible(box, records, id) && targetFits(box, records, id, record)
+	_, exists := records[id]
+	return !exists && !m.staleMembers[box] && bindingTargetReady(m.parent, box) && m.targetHasSlot(records) && targetFits(box, records, id, record)
 }
 
-func (m *bindingMigration) targetEligible(box *agents.Sandbox, records sessionbinding.Bindings, id string) bool {
-	// A Moving copy is another source journal, never a destination to overwrite.
-	if _, exists := records[id]; exists {
-		return false
-	}
-	if m.staleMembers[box] || !bindingTargetReady(m.parent, box) {
-		return false
-	}
+func (m *bindingMigration) targetHasSlot(records sessionbinding.Bindings) bool {
 	limit := sessionbinding.MaxRecords
 	if m.parent.Spec.SessionPolicy.MaxSessionsPerSandbox != nil {
 		limit = int(*m.parent.Spec.SessionPolicy.MaxSessionsPerSandbox)
@@ -661,6 +800,7 @@ func (m *bindingMigration) patchAndObserve(ctx context.Context, box *agents.Sand
 	m.changed = m.changed || patched
 	if err != nil {
 		m.staleMembers[box] = true
+		logf.FromContext(ctx).V(1).Info("Waiting for a fresh member observation after binding write failure", "sandbox", box.Name, "sandboxUID", box.UID, "source", m.source.Name, "error", err)
 	}
 	return err
 }
