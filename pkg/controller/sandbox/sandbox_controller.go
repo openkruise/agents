@@ -47,6 +47,7 @@ import (
 	"github.com/openkruise/agents/pkg/pausedretention"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
+	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
@@ -355,12 +356,6 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// while still nil and record every failed Reconcile as successful.
 	defer func() { tracing.EndSpan(ctx, reconcileSpan, err) }()
 
-	// Process VolumeClaimTemplates for persistent data recovery during sleep/wake operations
-	if err := r.ensureVolumeClaimTemplates(ctx, box); err != nil {
-		klog.FromContext(ctx).Error(err, "failed to ensure volume claim templates", "sandbox", klog.KObj(box))
-		return reconcile.Result{}, err
-	}
-
 	args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus}
 
 	// ensure sandbox terminating
@@ -373,6 +368,12 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 			klog.FromContext(ctx).Info("Sandbox Delete finished", "sandbox", klog.KObj(box))
 		}
 		return result, termErr
+	}
+
+	// Process VolumeClaimTemplates for persistent data recovery during sleep/wake operations
+	if err := r.ensureVolumeClaimTemplates(ctx, box); err != nil {
+		klog.FromContext(ctx).Error(err, "failed to ensure volume claim templates", "sandbox", klog.KObj(box))
+		return reconcile.Result{}, err
 	}
 
 	// if sandbox phase = Failed, Success
@@ -692,14 +693,72 @@ func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.Ens
 			klog.FromContext(ctx).Error(err, "failed to sync terminating Sandbox route", "sandbox", klog.KObj(box))
 		}
 	}
-	recordTerminatingEvent := pod != nil && pod.DeletionTimestamp.IsZero()
-	if err := r.getControl(pod).EnsureSandboxTerminated(ctx, args); err != nil {
-		return ctrl.Result{}, err
+	// A retained Sandbox may outlive its Pod. Start runtime cleanup even if
+	// looking up the SessionService or repairing retention metadata fails.
+	if pod != nil {
+		recordEvent := pod.DeletionTimestamp.IsZero()
+		if err := r.getControl(pod).EnsureSandboxTerminated(ctx, args); err != nil {
+			return ctrl.Result{}, err
+		}
+		if recordEvent {
+			r.recordSandboxTerminatingEvent(box)
+		}
 	}
-	if recordTerminatingEvent {
-		r.recordSandboxTerminatingEvent(box)
+	if controllerutil.ContainsFinalizer(box, sessionbinding.SessionRetentionFinalizer) {
+		changed, err := r.reconcileSessionRetention(ctx, box)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if changed {
+			// Reobserve metadata before removing the Sandbox finalizer.
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+	}
+	if pod == nil {
+		return ctrl.Result{}, r.getControl(nil).EnsureSandboxTerminated(ctx, args)
 	}
 	return ctrl.Result{}, nil
+}
+
+// reconcileSessionRetention restores discovery for a live owner or releases orphaned bindings.
+func (r *SandboxReconciler) reconcileSessionRetention(ctx context.Context, box *agentsv1alpha1.Sandbox) (changed bool, err error) {
+	if owner := metav1.GetControllerOf(box); owner != nil {
+		if owner.Kind != "SessionService" || owner.APIVersion != agentsv1alpha1.GroupVersion.String() {
+			return false, nil
+		}
+		var parent agentsv1alpha1.SessionService
+		err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: owner.Name}, &parent)
+		if err != nil && !errors.IsNotFound(err) {
+			return false, fmt.Errorf("get SessionService for retained Sandbox %s: %w", box.Name, err)
+		}
+		if err == nil && parent.UID == owner.UID && parent.DeletionTimestamp.IsZero() {
+			if box.Labels[sessionbinding.SessionServiceUIDLabel] == string(owner.UID) {
+				return false, nil
+			}
+			// Keep the journal for migration or Strict expiry under its verified owner.
+			updated := box.DeepCopy()
+			if updated.Labels == nil {
+				updated.Labels = make(map[string]string)
+			}
+			updated.Labels[sessionbinding.SessionServiceUIDLabel] = string(owner.UID)
+			if err := r.Patch(ctx, updated, client.MergeFromWithOptions(box, client.MergeFromWithOptimisticLock{})); err != nil {
+				return false, fmt.Errorf("restore SessionService UID label on Sandbox %s: %w", box.Name, err)
+			}
+			klog.FromContext(ctx).V(1).Info("Restored SessionService membership label", "sandbox", klog.KObj(box), "sandboxUID", box.UID, "sessionService", klog.KObj(&parent))
+			return true, nil
+		}
+	}
+	updated := box.DeepCopy()
+	controllerutil.RemoveFinalizer(updated, sessionbinding.SessionRetentionFinalizer)
+	if updated.Annotations == nil {
+		updated.Annotations = map[string]string{}
+	}
+	updated.Annotations[sessionbinding.BindingsAnnotation] = "{}"
+	if err := r.Patch(ctx, updated, client.MergeFromWithOptions(box, client.MergeFromWithOptimisticLock{})); err != nil {
+		return false, fmt.Errorf("release orphaned Sandbox %s session retention: %w", box.Name, err)
+	}
+	klog.FromContext(ctx).V(1).Info("Released orphaned session retention", "sandbox", klog.KObj(box), "sandboxUID", box.UID)
+	return true, nil
 }
 
 func isSandboxCompletedPhase(phase agentsv1alpha1.SandboxPhase) bool {
@@ -1107,14 +1166,17 @@ func updateStatusIfPodCompleted(pod *corev1.Pod, newStatus *agentsv1alpha1.Sandb
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *SandboxReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentReconciles}).
 		For(&agentsv1alpha1.Sandbox{}).
 		Named("sandbox-controller").
 		Watches(&agentsv1alpha1.Sandbox{}, &SandboxEventHandler{}).
 		Watches(&corev1.Pod{}, &SandboxPodEventHandler{}).
-		Watches(&agentsv1alpha1.Checkpoint{}, &CheckpointEventHandler{}).
-		Complete(r)
+		Watches(&agentsv1alpha1.Checkpoint{}, &CheckpointEventHandler{})
+	if discovery.DiscoverGVK(agentsv1alpha1.GroupVersion.WithKind("SessionService")) {
+		b = b.Watches(&agentsv1alpha1.SessionService{}, r.sessionServiceDeletionHandler())
+	}
+	return b.Complete(r)
 }
 
 // ensureVolumeClaimTemplates creates and ensures PVCs exist for persistent data recovery during sleep/wake operations

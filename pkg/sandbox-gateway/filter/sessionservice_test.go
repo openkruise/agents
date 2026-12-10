@@ -44,6 +44,7 @@ import (
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/sessionservice/kubernetes"
 	"github.com/openkruise/agents/pkg/utils/expectations"
+	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
 func newTestSessionServiceFilter(cfg *Config) (*sessionServiceFilter, *mockFilterCallbackHandler) {
@@ -96,6 +97,8 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 			status                   int
 			clearCookie, unavailable bool
 			missingParent            bool
+			notReady                 bool
+			runtimeRouteChange       string
 		}{
 			{name: "absent creates"},
 			{name: "empty creates", present: true},
@@ -108,6 +111,10 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 			{name: "unknown header preserves cookie", supplied: known, present: true, cookies: []string{"kruise-agent-session-id=" + known}, status: 404},
 			{name: "missing parent preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, missingParent: true, status: 404},
 			{name: "unavailable preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, unavailable: true, status: 503},
+			{name: "bound not ready preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, notReady: true, status: 502},
+			{name: "new session has no healthy member", notReady: true, status: 502},
+			{name: "missing runtime route preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, runtimeRouteChange: "missing", status: 502},
+			{name: "stale runtime route preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, runtimeRouteChange: "uid", status: 502},
 			{name: "cookie reused", cookies: []string{"kruise-agent-session-id=" + known}, seed: true},
 			{name: "invalid cookie creates", cookies: []string{"kruise-agent-session-id=short"}},
 			{name: "malformed cookie creates", cookies: []string{`kruise-agent-session-id="unterminated`}},
@@ -119,7 +126,14 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("%t/%s", memberJWT, tt.name), func(t *testing.T) {
 				reg := useTestRegistry(t)
-				putTestRoute(t, reg, "test--sandbox-a", sandboxroute.Route{UID: "sandbox-uid", Namespace: "test", Name: "sandbox-a", IP: "::1", State: "running", ResourceVersion: "1", AccessToken: "runtime-secret", RequireTrafficAuth: memberJWT})
+				activateTestRegistry(reg)
+				cached := sandboxroute.Route{UID: "sandbox-uid", Namespace: "test", Name: "sandbox-a", IP: "::1", State: "running", ResourceVersion: "1", AccessToken: "runtime-secret", RequireTrafficAuth: memberJWT}
+				if tt.runtimeRouteChange == "uid" {
+					cached.UID = "old-sandbox-uid"
+				}
+				if tt.runtimeRouteChange != "missing" {
+					putTestRoute(t, reg, "test--sandbox-a", cached)
+				}
 				cfg := DefaultConfig()
 				cfg.EnableRuntimeMTLS = true
 				cfg.EnableAuth = true
@@ -128,19 +142,31 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 				filterConfig := NewFilterConfig(cfg)
 				patches := 0
 				var persisted sessionbinding.Bindings
-				hooks := interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-					patches++
-					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+				hooks := interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if err := c.List(ctx, list, opts...); err != nil {
+							return err
+						}
+						if members, ok := list.(*agents.SandboxList); ok && tt.notReady {
+							for i := range members.Items {
+								members.Items[i].Status.Conditions = nil
+							}
+						}
+						return nil
+					},
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						patches++
+						if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+							return err
+						}
+						var current agents.Sandbox
+						if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &current); err != nil {
+							return err
+						}
+						var err error
+						persisted, err = sessionbinding.Decode(current.Annotations)
 						return err
-					}
-					var current agents.Sandbox
-					if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &current); err != nil {
-						return err
-					}
-					var err error
-					persisted, err = sessionbinding.Decode(current.Annotations)
-					return err
-				}}
+					}}
 				var seed []string
 				if tt.seed {
 					seed = []string{known}
@@ -301,8 +327,8 @@ func TestSessionServiceDestroyedBeforeMetadata(t *testing.T) {
 			f, cb := newTestSessionServiceFilter(DefaultConfig())
 			header := newMockRequestHeaderMap()
 			header.Set(accessTokenHeader, "caller-token")
-			prepare, ok := f.prepareSessionServiceRuntime(header, route, 49983)
-			require.True(t, ok)
+			prepare, rejection := f.prepareSessionServiceRuntime(header, route, 49983)
+			require.Nil(t, rejection)
 			require.True(t, f.beginCompletion())
 			f.OnDestroy(api.Normal)
 			assert.False(t, f.setUpstreamMetadata(route, 49983, prepare))
@@ -339,15 +365,16 @@ func TestSessionServiceRuntimeCredentials(t *testing.T) {
 		routeChange        string
 		token, wantToken   string
 		ready, found, want bool
+		rejection          *serving.Error
 	}{
 		{name: "UUID member", port: 49983, token: "runtime-secret", wantToken: "runtime-secret", ready: true, found: true, want: true},
 		{name: "JWT member", port: 49983, routeChange: "jwt", token: "runtime-secret", wantToken: "runtime-secret", ready: true, found: true, want: true},
 		{name: "empty token preserves no static credential policy", port: 49983, ready: true, found: true, want: true},
-		{name: "missing member", port: 49983, ready: true, want: false},
-		{name: "stale UID", port: 49983, routeChange: "uid", token: "other-secret", ready: true, found: true, want: false},
-		{name: "wrong namespace", port: 49983, routeChange: "namespace", token: "other-secret", ready: true, found: true, want: false},
-		{name: "wrong name", port: 49983, routeChange: "name", token: "other-secret", ready: true, found: true, want: false},
-		{name: "registry not ready", port: 49983, token: "runtime-secret", found: true, want: false},
+		{name: "missing member", port: 49983, ready: true, want: false, rejection: serving.ErrBoundSandboxUnavailable},
+		{name: "stale UID", port: 49983, routeChange: "uid", token: "other-secret", ready: true, found: true, want: false, rejection: serving.ErrBoundSandboxUnavailable},
+		{name: "wrong namespace", port: 49983, routeChange: "namespace", token: "other-secret", ready: true, found: true, want: false, rejection: serving.ErrBoundSandboxUnavailable},
+		{name: "wrong name", port: 49983, routeChange: "name", token: "other-secret", ready: true, found: true, want: false, rejection: serving.ErrBoundSandboxUnavailable},
+		{name: "registry not ready", port: 49983, token: "runtime-secret", found: true, want: false, rejection: serving.ErrSessionManagerUnavailable},
 		{name: "business port never injects runtime secret", port: 8080, token: "runtime-secret", wantToken: "caller-business-token", ready: true, found: true, want: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -375,9 +402,9 @@ func TestSessionServiceRuntimeCredentials(t *testing.T) {
 			f, _ := newTestSessionServiceFilter(cfg)
 			header := newMockRequestHeaderMap()
 			header.Set(accessTokenHeader, "caller-business-token")
-			prepare, ok := f.prepareSessionServiceRuntime(header, route, tt.port)
-			assert.Equal(t, tt.want, ok)
-			if ok {
+			prepare, rejection := f.prepareSessionServiceRuntime(header, route, tt.port)
+			require.Equal(t, tt.rejection, rejection)
+			if rejection == nil {
 				f.completeWithContinue(route, tt.port, prepare)
 			}
 			value, _ := header.Get(accessTokenHeader)
@@ -420,7 +447,8 @@ func TestSessionServiceFactoryWaitsForControllerRebinding(t *testing.T) {
 		SandboxTemplateSpec: agents.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "example:latest"}}}}},
 	}}
 	source := &agents.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "source", UID: "source-uid", Labels: map[string]string{sessionbinding.SessionServiceUIDLabel: string(parent.UID)}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, agents.GroupVersion.WithKind("SessionService"))}}, Status: agents.SandboxStatus{Phase: agents.SandboxRunning, PodInfo: agents.PodInfo{PodIP: "10.0.0.1"}}}
-	record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z"}
+	source.Finalizers = []string{sessionbinding.SessionRetentionFinalizer}
+	record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving}
 	var err error
 	source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{sid: record})
 	require.NoError(t, err)
@@ -429,6 +457,7 @@ func TestSessionServiceFactoryWaitsForControllerRebinding(t *testing.T) {
 	target.Status.PodInfo.PodIP = "10.0.0.2"
 	target.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithIndex(&agents.SessionService{}, kubernetes.SessionServiceUIDIndex, func(obj client.Object) []string { return []string{string(obj.GetUID())} }).WithStatusSubresource(parent).WithObjects(parent).
+		WithIndex(&agents.Sandbox{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
 		WithIndex(&appsv1.ControllerRevision{}, "sessionServiceUID", func(obj client.Object) []string {
 			return []string{obj.GetLabels()[sessionbinding.SessionServiceUIDLabel]}
 		}).Build()
@@ -489,5 +518,5 @@ func TestSessionServiceFactoryWaitsForControllerRebinding(t *testing.T) {
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(target), &current))
 	records, err := sessionbinding.Decode(current.Annotations)
 	require.NoError(t, err)
-	require.Equal(t, record, records[sid])
+	require.Equal(t, sessionbinding.Record{CreatedAt: record.CreatedAt}, records[sid])
 }

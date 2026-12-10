@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -73,9 +74,11 @@ func TestValidation(t *testing.T) {
 	handler := &ValidatingHandler{Decoder: admission.NewDecoder(scheme)}
 	for _, tc := range []struct {
 		name    string
+		oldEdit func(*agents.SessionService)
 		edit    func(*agents.SessionService)
 		update  bool
 		allowed bool
+		message string
 	}{
 		{name: "create", allowed: true},
 		{name: "longest service DNS name", edit: func(p *agents.SessionService) { p.Name = strings.Repeat("a", 63) }, allowed: true},
@@ -115,18 +118,58 @@ func TestValidation(t *testing.T) {
 		{name: "unmounted PVC", edit: func(p *agents.SessionService) {
 			p.Spec.SandboxTemplateSpec.Template.Spec.Containers[0].VolumeMounts = nil
 		}},
-		{name: "pre upgrade lifecycle", edit: func(p *agents.SessionService) {
-			p.Spec.SandboxTemplateSpec.Lifecycle.PreUpgrade = &agents.LifecycleAction{}
+		{name: "pre upgrade lifecycle", allowed: true, edit: func(p *agents.SessionService) {
+			p.Spec.Lifecycle.PreUpgrade = p.Spec.Lifecycle.PrePause.DeepCopy()
 		}},
-		{name: "post upgrade lifecycle", edit: func(p *agents.SessionService) {
-			p.Spec.SandboxTemplateSpec.Lifecycle.PostUpgrade = &agents.LifecycleAction{}
+		{name: "post upgrade lifecycle", allowed: true, edit: func(p *agents.SessionService) {
+			p.Spec.Lifecycle.PostUpgrade = p.Spec.Lifecycle.PrePause.DeepCopy()
+		}},
+		{name: "upgrade lifecycle update", update: true, allowed: true, edit: func(p *agents.SessionService) {
+			p.Spec.Lifecycle.PreUpgrade = p.Spec.Lifecycle.PrePause.DeepCopy()
+			p.Spec.Lifecycle.PostUpgrade = p.Spec.Lifecycle.PrePause.DeepCopy()
 		}},
 		{name: "template update", update: true, allowed: true, edit: func(o *agents.SessionService) { o.Spec.Template.Spec.Containers[0].Image = "nginx:stable" }},
 		{name: "PVC template update", update: true, allowed: true, edit: func(o *agents.SessionService) {
 			o.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}, Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}}}}}
 			o.Spec.Template.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "data", MountPath: "/data"}}
 		}},
-		{name: "idle remains runtime unsupported", allowed: true, edit: func(o *agents.SessionService) { o.Spec.SessionPolicy.PauseAfterIdle = "1m" }},
+		{name: "idle pause rejected", edit: func(o *agents.SessionService) { o.Spec.SessionPolicy.PauseAfterIdle = "1m" }, message: "spec.sessionPolicy.pauseAfterIdle: Forbidden: idle pause is not implemented yet"},
+		{name: "idle expiry rejected", edit: func(o *agents.SessionService) { o.Spec.SessionPolicy.ExpireAfterIdle = "1m" }, message: "spec.sessionPolicy.expireAfterIdle: Forbidden: idle expiry is not implemented yet"},
+		{name: "idle policy update rejected", update: true, edit: func(o *agents.SessionService) { o.Spec.SessionPolicy.PauseAfterIdle = "1m" }, message: "spec.sessionPolicy.pauseAfterIdle"},
+		{name: "positive lifetime", allowed: true, edit: func(o *agents.SessionService) { o.Spec.SessionPolicy.ExpireAfterCreation = "1h30m" }},
+		{name: "malformed lifetime", edit: func(o *agents.SessionService) { o.Spec.SessionPolicy.ExpireAfterCreation = "invalid" }, message: "spec.sessionPolicy.expireAfterCreation"},
+		{name: "zero lifetime", edit: func(o *agents.SessionService) { o.Spec.SessionPolicy.ExpireAfterCreation = "0s" }, message: "must be a positive duration"},
+		{name: "negative lifetime", edit: func(o *agents.SessionService) { o.Spec.SessionPolicy.ExpireAfterCreation = "-1m" }, message: "must be a positive duration"},
+		{name: "invalid lifetime update", update: true, edit: func(o *agents.SessionService) { o.Spec.SessionPolicy.ExpireAfterCreation = "0s" }, message: "spec.sessionPolicy.expireAfterCreation"},
+		{name: "legacy idle policy finalizer addition", update: true, allowed: true,
+			oldEdit: func(o *agents.SessionService) { o.Spec.SessionPolicy.PauseAfterIdle = "1m" },
+			edit: func(o *agents.SessionService) {
+				o.Finalizers = []string{"agents.kruise.io/session-service-member-cleanup"}
+			}},
+		{name: "legacy idle policy finalizer removal", update: true, allowed: true,
+			oldEdit: func(o *agents.SessionService) {
+				o.Spec.SessionPolicy.ExpireAfterIdle = "1m"
+				o.Finalizers = []string{"agents.kruise.io/session-service-member-cleanup"}
+			},
+			edit: func(o *agents.SessionService) { o.Finalizers = nil }},
+		{name: "legacy invalid lifetime metadata update", update: true, allowed: true,
+			oldEdit: func(o *agents.SessionService) { o.Spec.SessionPolicy.ExpireAfterCreation = "invalid" },
+			edit:    func(o *agents.SessionService) { o.Labels = map[string]string{"test": "updated"} }},
+		{name: "legacy policy metadata update still validates template", update: true,
+			oldEdit: func(o *agents.SessionService) {
+				o.Spec.SessionPolicy.PauseAfterIdle = "1m"
+				o.Spec.Template.Spec.Containers[0].Name = "INVALID"
+			},
+			edit: func(o *agents.SessionService) {
+				o.Finalizers = []string{"agents.kruise.io/session-service-member-cleanup"}
+			},
+			message: "spec.template.spec.containers[0].name"},
+		{name: "legacy idle policy spec change rejected", update: true,
+			oldEdit: func(o *agents.SessionService) { o.Spec.SessionPolicy.PauseAfterIdle = "1m" },
+			edit:    func(o *agents.SessionService) { o.Spec.Replicas = ptr.To[int32](2) }, message: "spec.sessionPolicy.pauseAfterIdle"},
+		{name: "remove legacy idle policy", update: true, allowed: true,
+			oldEdit: func(o *agents.SessionService) { o.Spec.SessionPolicy.PauseAfterIdle = "1m" },
+			edit:    func(o *agents.SessionService) { o.Spec.SessionPolicy.PauseAfterIdle = "" }},
 		{name: "missing template", edit: func(o *agents.SessionService) { o.Spec.Template = nil }},
 		{name: "backend immutable", update: true, edit: func(o *agents.SessionService) { o.Spec.Backend = "k8s" }},
 		{name: "unsupported backend", edit: func(o *agents.SessionService) { o.Spec.Backend = "substrate" }},
@@ -141,6 +184,9 @@ func TestValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obj := fixture()
+			if tc.oldEdit != nil {
+				tc.oldEdit(obj)
+			}
 			old := obj.DeepCopy()
 			if tc.edit != nil {
 				tc.edit(obj)
@@ -152,6 +198,12 @@ func TestValidation(t *testing.T) {
 			copy := obj.DeepCopy()
 			response := handler.Handle(context.Background(), request(t, obj, previous))
 			require.Equal(t, tc.allowed, response.Allowed, "%v", response.Result)
+			if !tc.allowed {
+				require.EqualValues(t, http.StatusUnprocessableEntity, response.Result.Code)
+			}
+			if tc.message != "" {
+				require.Contains(t, response.Result.Message, tc.message)
+			}
 			require.Equal(t, copy, obj)
 		})
 	}

@@ -17,6 +17,8 @@ limitations under the License.
 package sessionservice
 
 import (
+	"time"
+
 	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
@@ -24,6 +26,23 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	webhookutils "github.com/openkruise/agents/pkg/webhook/utils"
 )
+
+func validateSessionPolicy(policy *agents.SessionServiceSessionPolicy) field.ErrorList {
+	path := field.NewPath("spec", "sessionPolicy")
+	var errs field.ErrorList
+	if policy.PauseAfterIdle != "" {
+		errs = append(errs, field.Forbidden(path.Child("pauseAfterIdle"), "idle pause is not implemented yet"))
+	}
+	if policy.ExpireAfterIdle != "" {
+		errs = append(errs, field.Forbidden(path.Child("expireAfterIdle"), "idle expiry is not implemented yet"))
+	}
+	if value := policy.ExpireAfterCreation; value != "" {
+		if duration, err := time.ParseDuration(value); err != nil || duration <= 0 {
+			errs = append(errs, field.Invalid(path.Child("expireAfterCreation"), value, "must be a positive duration"))
+		}
+	}
+	return errs
+}
 
 // validateTemplate checks the creation fields supported by SessionService.
 func validateTemplate(template *agents.SandboxTemplateSpec) field.ErrorList {
@@ -54,11 +73,5 @@ func validateTemplate(template *agents.SandboxTemplateSpec) field.ErrorList {
 		names[name] = struct{}{}
 	}
 	errs = append(errs, webhookutils.ValidateVolumeClaimTemplateMounts(template.Template, template.VolumeClaimTemplates, path)...)
-	if lifecycle := template.Lifecycle; lifecycle != nil {
-		lifecyclePath := path.Child("lifecycle")
-		if lifecycle.PreUpgrade != nil || lifecycle.PostUpgrade != nil {
-			errs = append(errs, field.Forbidden(lifecyclePath, "preUpgrade and postUpgrade are not allowed on SandboxTemplate"))
-		}
-	}
 	return errs
 }

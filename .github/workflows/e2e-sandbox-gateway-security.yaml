@@ -335,8 +335,8 @@ jobs:
               reports = json.load(stream)
           passed = sum(spec["State"] == "passed" for report in reports for spec in report["SpecReports"])
           assert reports and all(report["SuiteSucceeded"] for report in reports), "SessionService routing suite failed"
-          assert passed == 4, f"Expected 4 passed SessionService routing specs, got {passed}"
-          print("SessionService routing: 4/4 passed")
+          assert passed == 6, f"Expected 6 passed SessionService routing specs, got {passed}"
+          print("SessionService routing: 6/6 passed")
           PY
 
       - name: Upload SessionService routing E2E artifacts

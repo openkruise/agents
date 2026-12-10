@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/openkruise/agents/pkg/sandboxroute"
-	"github.com/openkruise/agents/pkg/sandboxstate"
 	session "github.com/openkruise/agents/pkg/sessionservice"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 )
@@ -140,8 +139,8 @@ func (a *Allocator) Create(ctx context.Context, parent session.SessionService, s
 	return a.allocate(ctx, parent, sessionID, true)
 }
 
-// Resolve never creates a missing binding. BestEffort requests a durable
-// controller-driven move and waits within the caller's allocation budget.
+// Resolve never creates a missing binding or initiates migration. It waits for
+// an already Moving binding within the caller's allocation budget.
 func (a *Allocator) Resolve(ctx context.Context, parent session.SessionService, sessionID string) (sandboxroute.Route, error) {
 	return a.allocate(ctx, parent, sessionID, false)
 }
@@ -217,7 +216,7 @@ func (a *Allocator) allocate(ctx context.Context, parent session.SessionService,
 				return sandboxroute.Route{}, err
 			}
 
-		case len(candidates) == 1 && candidates[0].Bindings[sessionID].Phase == sessionbinding.Moving:
+		case hasMovingBinding(candidates, sessionID):
 			mayCreate = false
 			observedMoving = true
 
@@ -227,25 +226,15 @@ func (a *Allocator) allocate(ctx context.Context, parent session.SessionService,
 			if servingMemberAvailable(member) {
 				return allocationRoute(member), nil
 			}
-			// Shared routing observes a requested pause before Phase catches up.
-			if newTarget != "" || parent.Affinity == "Strict" || member.Phase == "Paused" || member.Phase == "Resuming" || member.Route.State == sandboxstate.Paused {
-				return sandboxroute.Route{}, allocationUnavailable("BoundSandboxUnavailable", nil)
-			}
-			mutationStarted = true
-			observedMoving = true
-			if err := a.requestSessionMove(ctx, snapshot, member, sessionID); err != nil {
-				return sandboxroute.Route{}, err
-			}
-
-		case hasMovingBinding(candidates, sessionID):
-			mayCreate = false
-			observedMoving = true
+			// Runtime availability does not change Session ownership. Both affinity
+			// policies retain the binding until recovery, expiry or explicit migration.
+			return sandboxroute.Route{}, allocationUnavailable("BoundSandboxUnavailable", nil)
 
 		default:
 			return sandboxroute.Route{}, allocationUnavailable("SessionBindingConflict", session.ErrSessionServiceDataAmbiguous)
 		}
 
-		// Initial writes and Moving requests both require another observation.
+		// Initial writes and existing Moving records require another observation.
 		// Only the controller may create a replacement for an existing Session.
 		if err = allocationBackoff(ctx); err != nil {
 			reason := "SessionAllocationUnavailable"
@@ -285,20 +274,6 @@ func validateBindingExpiry(candidates []session.SessionServiceMember, id, lifeti
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			return session.ErrSessionNotFound
 		}
-	}
-	return nil
-}
-
-// requestSessionMove preserves the source binding until the controller finishes
-// migration. Conflicts and unknown writes are resolved by another observation.
-func (a *Allocator) requestSessionMove(ctx context.Context, snapshot session.SessionServiceSnapshot, member session.SessionServiceMember, id string) error {
-	bindings := copySessionServiceBindings(member.Bindings)
-	record := bindings[id]
-	record.Phase = sessionbinding.Moving
-	bindings[id] = record
-	err := a.store.ReplaceSessionServiceBindings(ctx, snapshot, member, bindings)
-	if err != nil && !retryableWriteError(err) {
-		return backendError(err)
 	}
 	return nil
 }
@@ -370,12 +345,17 @@ func validateAllocationSessionService(current, admitted session.SessionService, 
 // limit never evicts existing Sessions; encoding enforces platform budgets.
 func selectAllocationMember(snapshot session.SessionServiceSnapshot, storageFull map[string]string) (session.SessionServiceMember, error) {
 	eligible := []session.SessionServiceMember{}
+	hasHealthyMember := false
 	limit := snapshot.SessionService.MaxSessions
 	if limit <= 0 || limit > sessionbinding.MaxRecords {
 		limit = sessionbinding.MaxRecords
 	}
 	for _, member := range snapshot.Members {
-		if servingMemberAvailable(member) && len(member.Bindings) < limit && storageFull[member.UID] != member.Version {
+		if member.Draining || !servingMemberAvailable(member) {
+			continue
+		}
+		hasHealthyMember = true
+		if len(member.Bindings) < limit && storageFull[member.UID] != member.Version {
 			eligible = append(eligible, member)
 		}
 	}
@@ -386,6 +366,9 @@ func selectAllocationMember(snapshot session.SessionServiceSnapshot, storageFull
 		return eligible[i].UID < eligible[j].UID
 	})
 	if len(eligible) == 0 {
+		if !hasHealthyMember {
+			return session.SessionServiceMember{}, allocationUnavailable("NoHealthySandbox", nil)
+		}
 		return session.SessionServiceMember{}, allocationUnavailable("SessionCapacityExhausted", nil)
 	}
 	return eligible[0], nil

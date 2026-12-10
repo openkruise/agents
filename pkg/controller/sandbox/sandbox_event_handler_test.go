@@ -23,14 +23,21 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/controller/sandbox/core"
+	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
+	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
 func newSandboxEventHandlerQueue(t *testing.T) workqueue.TypedRateLimitingInterface[reconcile.Request] {
@@ -139,6 +146,96 @@ func TestSandboxEventHandler_Delete(t *testing.T) {
 			// observe the same deletion twice.
 			_, stillExists := deletionStartTimes.Load(key)
 			assert.False(t, stillExists, "deletionStartTimes entry should be consumed")
+		})
+	}
+}
+
+func TestSessionServiceDeletionHandler(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		event       string
+		wasDeleting bool
+		deleting    bool
+		enqueue     bool
+	}{
+		{name: "create ignored", event: "create"},
+		{name: "ordinary update ignored", event: "update"},
+		{name: "deletion starts", event: "update", deleting: true, enqueue: true},
+		{name: "already deleting update ignored", event: "update", wasDeleting: true, deleting: true},
+		{name: "final delete", event: "delete", enqueue: true},
+		{name: "generic ignored", event: "generic"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+			parent := &agentsv1alpha1.SessionService{ObjectMeta: metav1.ObjectMeta{
+				Name: "service", Namespace: "test", UID: "service-uid", Finalizers: []string{"test/keep"},
+			}}
+			now := metav1.Now()
+			old := parent.DeepCopy()
+			if tc.wasDeleting {
+				old.DeletionTimestamp = &now
+			}
+			if tc.deleting {
+				parent.DeletionTimestamp = &now
+			}
+			active := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+				Name: "active", Namespace: parent.Namespace,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, agentsv1alpha1.GroupVersion.WithKind("SessionService"))},
+			}}
+			retained := active.DeepCopy()
+			retained.Name = "retained"
+			retained.DeletionTimestamp = &now
+			retained.Finalizers = []string{"test/keep", sessionbinding.SessionRetentionFinalizer}
+			retained.Annotations = map[string]string{sessionbinding.BindingsAnnotation: `{"000000000000000000000s":{"createdAt":"2026-11-29T00:00:00Z"}}`}
+			otherOwner := active.DeepCopy()
+			otherOwner.Name = "other-owner"
+			otherOwner.OwnerReferences[0].UID = "other-service-uid"
+			otherNamespace := active.DeepCopy()
+			otherNamespace.Namespace = "other"
+			objects := []client.Object{active, retained, otherOwner, otherNamespace}
+			if tc.event != "delete" {
+				objects = append(objects, parent)
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+				WithIndex(&agentsv1alpha1.Sandbox{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).Build()
+			r := &SandboxReconciler{Client: c, controls: core.NewSandboxControl(core.SandboxControlArgs{Client: c})}
+			h := r.sessionServiceDeletionHandler()
+			q := newSandboxEventHandlerQueue(t)
+			switch tc.event {
+			case "create":
+				h.Create(t.Context(), event.CreateEvent{Object: parent}, q)
+			case "update":
+				h.Update(t.Context(), event.UpdateEvent{ObjectOld: old, ObjectNew: parent}, q)
+			case "delete":
+				h.Delete(t.Context(), event.DeleteEvent{Object: parent}, q)
+			case "generic":
+				h.Generic(t.Context(), event.GenericEvent{Object: parent}, q)
+			}
+			if !tc.enqueue {
+				require.Zero(t, q.Len())
+				return
+			}
+			require.Equal(t, 2, q.Len())
+			var enqueued []string
+			for q.Len() > 0 {
+				req, _ := q.Get()
+				q.Done(req)
+				enqueued = append(enqueued, req.Name)
+				require.Equal(t, parent.Namespace, req.Namespace)
+				if req.Name == retained.Name {
+					// No Pod remains to generate another event. The parent's event
+					// must reach the existing retention cleanup through Reconcile.
+					_, err := r.Reconcile(t.Context(), req)
+					require.NoError(t, err)
+				}
+			}
+			require.ElementsMatch(t, []string{active.Name, retained.Name}, enqueued)
+			var current agentsv1alpha1.Sandbox
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(retained), &current))
+			require.Equal(t, []string{"test/keep"}, current.Finalizers)
+			require.Equal(t, "{}", current.Annotations[sessionbinding.BindingsAnnotation])
 		})
 	}
 }

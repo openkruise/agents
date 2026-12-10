@@ -86,6 +86,55 @@ func TestTemplateLabelsDoNotRestrictMemberReads(t *testing.T) {
 	}
 }
 
+func TestSessionServiceMemberIsolation(t *testing.T) {
+	for _, mode := range []string{"matching", "other namespace", "missing UID label", "wrong UID label", "missing owner", "non-controller owner", "wrong owner UID", "wrong owner name", "wrong owner kind", "wrong owner API version"} {
+		t.Run(mode, func(t *testing.T) {
+			parent, box, c := servingSessionFixture(t)
+			candidate := box.DeepCopy()
+			candidate.Name, candidate.UID, candidate.ResourceVersion = "candidate", "candidate-uid", ""
+			switch mode {
+			case "other namespace":
+				candidate.Namespace = "other"
+			case "missing UID label":
+				delete(candidate.Labels, sessionbinding.SessionServiceUIDLabel)
+			case "wrong UID label":
+				candidate.Labels[sessionbinding.SessionServiceUIDLabel] = "other-parent"
+			case "missing owner":
+				candidate.OwnerReferences = nil
+			case "non-controller owner":
+				candidate.OwnerReferences[0].Controller = nil
+			case "wrong owner UID":
+				candidate.OwnerReferences[0].UID = "other-parent"
+			case "wrong owner name":
+				candidate.OwnerReferences[0].Name = "other-parent"
+			case "wrong owner kind":
+				candidate.OwnerReferences[0].Kind = "SandboxSet"
+			case "wrong owner API version":
+				candidate.OwnerReferences[0].APIVersion = "other.example.com/v1alpha1"
+			}
+			if err := c.Create(t.Context(), candidate); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := NewStore(c, func() bool { return true }).ReadSessionServiceSnapshot(t.Context(), servingValue(parent))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if mode == "matching" {
+				want = 2
+			}
+			if len(snapshot.Members) != want {
+				t.Fatalf("visible members=%+v, want %d", snapshot.Members, want)
+			}
+			for _, member := range snapshot.Members {
+				if member.UID != string(box.UID) && (mode != "matching" || member.UID != string(candidate.UID)) {
+					t.Fatalf("foreign member passed membership validation: %+v", member)
+				}
+			}
+		})
+	}
+}
+
 func TestGetSessionServiceByName(t *testing.T) {
 	for _, tc := range []struct {
 		name, namespace, parentName string

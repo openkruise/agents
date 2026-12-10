@@ -32,10 +32,14 @@ const (
 	SessionServiceUIDLabel      = "agents.kruise.io/session-service-uid"
 	SessionServiceRevisionLabel = "agents.kruise.io/session-service-revision"
 	BindingsAnnotation          = "agents.kruise.io/session-bindings"
+	StateAnnotation             = "agents.kruise.io/session-service-state"
 	Moving                      = "Moving"
 	MaxRecords                  = 512
 	MaxBindingBytes             = 128 * 1024
 	MaxAnnotationBytes          = 256 * 1024
+
+	// SessionRetentionFinalizer retains a member until its Session bindings are cleared.
+	SessionRetentionFinalizer = "agents.kruise.io/session-service-session-retention"
 )
 
 var sessionID = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)

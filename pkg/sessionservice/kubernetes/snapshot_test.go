@@ -18,6 +18,7 @@ package kubernetes
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -244,9 +245,17 @@ func TestSessionServiceAllocationSnapshotReadsParentOnce(t *testing.T) {
 	}
 }
 
-func TestSessionServiceAllocationDeleteWinsBeforeBindingPatch(t *testing.T) {
-	for _, timing := range []string{"before replacement snapshot", "immediately before conditional patch"} {
-		t.Run(timing, func(t *testing.T) {
+func TestSessionServiceAllocationMemberTransitionWinsBeforeBindingPatch(t *testing.T) {
+	for _, tc := range []struct {
+		name, timing string
+		drain        bool
+	}{
+		{name: "delete before replacement snapshot", timing: "before replacement snapshot"},
+		{name: "delete immediately before conditional patch", timing: "immediately before conditional patch"},
+		{name: "drain before replacement snapshot", timing: "before replacement snapshot", drain: true},
+		{name: "drain immediately before conditional patch", timing: "immediately before conditional patch", drain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			parent, box, base := servingSessionFixture(t)
 			box.Status.Phase = agents.SandboxRunning
 			box.Status.Conditions = []metav1.Condition{{Type: string(agents.SandboxConditionReady), Status: metav1.ConditionTrue}}
@@ -256,20 +265,32 @@ func TestSessionServiceAllocationDeleteWinsBeforeBindingPatch(t *testing.T) {
 			}
 			originalAnnotations := box.DeepCopy().Annotations
 			originalFinalizers := append([]string(nil), box.Finalizers...)
-			deleted := false
+			transitioned := false
 			patchAttempts := 0
-			deleteMember := func(ctx context.Context) error {
+			transitionMember := func(ctx context.Context) error {
 				uid, rv := box.UID, box.ResourceVersion
-				if err := base.Delete(ctx, box, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil {
-					return err
+				if tc.drain {
+					annotations := map[string]string{sessionbinding.StateAnnotation: "draining"}
+					raw, err := json.Marshal(map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": rv, "annotations": annotations}})
+					if err != nil {
+						return err
+					}
+					if err := base.Patch(ctx, box, client.RawPatch(types.MergePatchType, raw)); err != nil {
+						return err
+					}
+					originalAnnotations = box.DeepCopy().Annotations
+				} else {
+					if err := base.Delete(ctx, box, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil {
+						return err
+					}
 				}
-				deleted = true
+				transitioned = true
 				return nil
 			}
 			c := interceptor.NewClient(base, interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 				patchAttempts++
-				if timing == "immediately before conditional patch" {
-					if err := deleteMember(ctx); err != nil {
+				if tc.timing == "immediately before conditional patch" {
+					if err := transitionMember(ctx); err != nil {
 						return err
 					}
 				}
@@ -289,31 +310,34 @@ func TestSessionServiceAllocationDeleteWinsBeforeBindingPatch(t *testing.T) {
 				bindings[id] = record
 			}
 			bindings["00000000000new-session"] = target.Bindings["000000000000000000000a"]
-			if timing == "before replacement snapshot" {
-				if err := deleteMember(t.Context()); err != nil {
+			if tc.timing == "before replacement snapshot" {
+				if err := transitionMember(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 			}
 			err = backend.ReplaceSessionServiceBindings(t.Context(), snapshot, target, bindings)
 			if !errors.Is(err, session.ErrSessionServiceConflict) && !errors.Is(err, session.ErrSessionServiceUnavailable) {
-				t.Fatalf("Delete-wins accepted binding: %v", err)
+				t.Fatalf("member transition accepted stale binding write: %v", err)
 			}
-			if !deleted || (timing == "immediately before conditional patch" && patchAttempts != 1) {
-				t.Fatalf("delete=%v patch attempts=%d", deleted, patchAttempts)
+			if !transitioned || (tc.timing == "immediately before conditional patch" && patchAttempts != 1) {
+				t.Fatalf("transition=%v patch attempts=%d", transitioned, patchAttempts)
 			}
 			var got agents.Sandbox
 			if err := base.Get(t.Context(), client.ObjectKeyFromObject(box), &got); err != nil {
 				t.Fatal(err)
 			}
-			if got.DeletionTimestamp.IsZero() {
+			if !tc.drain && got.DeletionTimestamp.IsZero() {
 				t.Fatal("Delete did not persist termination")
 			}
 			if !reflect.DeepEqual(got.Annotations, originalAnnotations) || !reflect.DeepEqual(got.Finalizers, originalFinalizers) {
-				t.Fatalf("Delete-wins changed bindings or finalizers: %+v", got.ObjectMeta)
+				t.Fatalf("stale write changed transitioned bindings or finalizers: %+v", got.ObjectMeta)
 			}
 			records, err := sessionbinding.Decode(got.Annotations)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.drain && (got.Annotations[sessionbinding.StateAnnotation] != "draining" || !reflect.DeepEqual(records, target.Bindings)) {
+				t.Fatal("state-only drain or stale allocation changed the existing Active bindings")
 			}
 			if _, exists := records["00000000000new-session"]; exists {
 				t.Fatal("new Session survived losing CAS")
