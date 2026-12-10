@@ -116,6 +116,17 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 	if strategy == nil {
 		return false, nil
 	}
+	// A sandbox that still carries PVC templates cannot be resumed onto a donor Pod:
+	// pod.spec.volumes is immutable and the volume bindings were created for the
+	// original Pod. The SandboxSet webhook rejects this combination, so reaching it
+	// means the sandbox was created directly or predates the rule; degrade to a cold
+	// start, which re-creates the PVC bindings exactly as the Stop strategy does,
+	// instead of adopting a Pod that can never mount them.
+	if len(box.Spec.VolumeClaimTemplates) > 0 {
+		r.recorder.Eventf(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimFailed,
+			"reclaim cannot adopt a pooled pod while volumeClaimTemplates is set, creating a pod instead")
+		return false, nil
+	}
 
 	// A previous attempt may have crashed mid-adoption. Recover it before looking
 	// for a new donor, otherwise a half-adopted Pod would be leaked and its donor
