@@ -95,9 +95,9 @@ func (r *Reconciler) reconcileReplicas(ctx context.Context, parent *agents.Sessi
 
 	// Pin only the retirement candidate. Creation above remains independent,
 	// and a retry must pass the same current budgets as the original drain.
-	pinned := r.uncertainDrains.GetExpectations(key)[drainAction]
-	changed, err := r.scaleDown(ctx, parent, revision, members, desired, space, pinned)
-	if len(pinned) > 0 && err != nil {
+	uncertainDrainUIDs := r.uncertainDrains.GetExpectations(key)[drainAction]
+	changed, err := r.scaleDown(ctx, parent, revision, members, desired, space, uncertainDrainUIDs)
+	if len(uncertainDrainUIDs) > 0 && err != nil {
 		// A rejected retry cannot resolve the earlier write. Let the queue
 		// back off persistent rejections while retaining the original UID.
 		if drainWriteRejected(err) && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
@@ -341,19 +341,20 @@ func memberPrefix(parent *agents.SessionService) string {
 // scaleDown marks excess members draining within replica and Ready budgets.
 // Rollouts and ordinary scale-down use the same intent-only protocol.
 // Reconcile reaches this function only when it cannot first create target members.
-func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionService, updateRevision string, members memberRevisions, desired int32, availableSlots int64, pinned sets.String) (changed bool, err error) {
+func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionService, updateRevision string, members memberRevisions, desired int32, availableSlots int64, uncertainDrainUIDs sets.String) (changed bool, err error) {
 	// Calculate this reconcile's removal limit and availability budgets.
-	scaleDownCount := int64(len(members.old)+len(members.updated)) - int64(desired)
-	if scaleDownCount <= 0 {
+	removalBudget := int64(len(members.old)+len(members.updated)) - int64(desired)
+	if removalBudget <= 0 {
 		return false, nil
 	}
 	updatedCount := int64(len(members.updated))
 	if updatedCount < int64(desired) {
 		// Reclaim excess capacity, or one full slot, before creating next round.
-		scaleDownCount = min(scaleDownCount, max(int64(1), -availableSlots))
+		reclaim := max(int64(1), -availableSlots)
+		removalBudget = min(removalBudget, reclaim)
 	}
 	updatedSurplus := max(updatedCount-int64(desired), int64(0))
-	excessCount := max(-availableSlots, int64(0))
+	overCapacityReclaim := max(-availableSlots, int64(0))
 	readyBudget := members.ready - desired
 
 	// Prepare candidates from the same observation used for conditional writes.
@@ -370,11 +371,11 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 
 	key := expectationKey(parent)
 	for _, sbx := range candidates {
-		if scaleDownCount <= 0 {
+		if removalBudget <= 0 {
 			break
 		}
 		uid := string(sbx.UID)
-		if len(pinned) > 0 && !pinned.Has(uid) {
+		if len(uncertainDrainUIDs) > 0 && !uncertainDrainUIDs.Has(uid) {
 			continue
 		}
 		ready := readyMember(sbx)
@@ -382,13 +383,17 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 		if isUpdated {
 			// Preserve desired new-version members. Reclaim an unready one only
 			// when over capacity, without sacrificing a Ready old member.
-			if updatedSurplus <= 0 && (excessCount <= 0 || ready) {
+			surplus := updatedSurplus > 0
+			reclaimUnready := overCapacityReclaim > 0 && !ready
+			if !surplus && !reclaimUnready {
 				continue
 			}
 		} else {
 			// An unready replacement cannot authorize retirement of desired old members.
 			// Excess old members can still be removed when replicas are reduced.
-			if desired > 0 && members.updatedReady == 0 && len(members.old) <= int(desired) && updatedCount > 0 {
+			replacementUnready := updatedCount > 0 && members.updatedReady == 0
+			oldWithinDesired := len(members.old) <= int(desired)
+			if desired > 0 && replacementUnready && oldWithinDesired {
 				continue
 			}
 		}
@@ -403,34 +408,37 @@ func (r *Reconciler) scaleDown(ctx context.Context, parent *agents.SessionServic
 		memberErr := r.startDrain(ctx, sbx)
 		if memberErr != nil {
 			err = errors.Join(err, memberErr)
-			if !apierrors.IsNotFound(memberErr) {
-				if !drainWriteRejected(memberErr) {
-					r.uncertainDrains.ExpectScale(key, drainAction, uid)
-				}
-				// A rejected retry does not resolve the original unknown write.
-				// A conflict invalidates the shared snapshot for other candidates.
-				return changed, err
-			}
-		} else {
+		}
+		switch {
+		case memberErr == nil:
 			logf.FromContext(ctx).V(1).Info("Started draining member", "sandbox", sbx.Name, "sandboxUID", uid)
 			if r.recorder != nil {
 				r.recorder.Eventf(parent, corev1.EventTypeNormal, "DrainStarted", "Started draining Sandbox %s (UID %s)", sbx.Name, uid)
 			}
+		case apierrors.IsNotFound(memberErr):
+			// The member is already gone. Account for it against this snapshot below.
+		default:
+			if !drainWriteRejected(memberErr) {
+				r.uncertainDrains.ExpectScale(key, drainAction, uid)
+			}
+			// A rejected retry does not resolve the original unknown write.
+			// A conflict invalidates the shared snapshot for other candidates.
+			return changed, err
 		}
 		// Count success and NotFound against the budget until observed:
 		// the current snapshot may still count this member as Ready.
 		r.Expectations.ExpectScale(key, drainAction, uid)
 		r.uncertainDrains.ObserveScale(key, drainAction, uid)
 		changed = true
-		scaleDownCount--
+		removalBudget--
 		if ready {
 			readyBudget--
 		}
 		if isUpdated && updatedSurplus > 0 {
 			updatedSurplus--
 		}
-		if excessCount > 0 {
-			excessCount--
+		if overCapacityReclaim > 0 {
+			overCapacityReclaim--
 		}
 	}
 	return changed, err
