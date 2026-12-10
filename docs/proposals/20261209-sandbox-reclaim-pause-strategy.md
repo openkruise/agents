@@ -223,7 +223,9 @@ flowchart TB
 
 One new enum value, one new optional strategy struct, one new status counter. No new
 `SandboxPhase`: `Reclaim` uses the existing `Paused → Resuming → Running` progression,
-which keeps the gateway, the SDK and dashboards working unchanged.
+which keeps the gateway, the SDK and dashboards working unchanged. Why this is a third
+value rather than a wake path derived under `Stop` from the Sandbox's volume shape is
+[D8](#decision-points).
 
 ```yaml
 spec:
@@ -437,7 +439,7 @@ not use `Reclaim`.
 
 ## Decision Points
 
-All seven are settled. The alternatives are retained so the reasoning stays reviewable.
+All eight are settled. The alternatives are retained so the reasoning stays reviewable.
 
 | # | Decision | Resolution |
 | --- | --- | --- |
@@ -448,6 +450,7 @@ All seven are settled. The alternatives are retained so the reasoning stays revi
 | D5 | CSI unmount on pause | **Neither**: no unmount here, a separate patch owns it |
 | D6 | Scope of the name-decoupling refactor | **Standalone PR first**, then `Reclaim` on top |
 | D7 | Feature gate | **None** |
+| D8 | Own strategy value, or a wake path derived under `Stop` | **Own value**: `Reclaim` stays a `PauseStrategy.Type` |
 
 **D1. Where does the pool pick run?** — *A*
 
@@ -546,6 +549,46 @@ path ships untested rather than safely.
 
 The cost is that the rollback hazard below is mitigated procedurally rather than in
 code. That is accepted.
+
+**D8. An own strategy value, or a wake path derived under `Stop`?** — *A*
+
+- **A. Keep `Reclaim` as its own `PauseStrategy.Type`.** *(chosen)* The wake path is
+  declared, so it is selectable per Sandbox and per pool, visible in conditions and
+  events, and stable across pauses.
+- **B. Reuse `Stop` and derive the path at wake time** — adopt a pool Pod when the
+  Sandbox has no `volumeClaimTemplates` and does use `spec.ondemandVolumesMount`,
+  otherwise cold start. It saves one enum value and nothing else: pause under `Reclaim`
+  is already `ensureStopPaused` verbatim, and the feature lives entirely in the single
+  `pod == nil` branch of `handleResume`, which B keeps intact behind a different guard.
+
+B fails on three counts:
+
+- *The predicate is neither sufficient nor necessary, and one part of it is not
+  derivable.* Adoption discards the whole Pod spec, not just PVCs: `spec.template`
+  customizations, an inplace-updated revision, Pod name, IP and node all move to the
+  donor's, so a Sandbox with no PVC and no ondemand mount can still be customized and
+  would silently come back on the pool's spec. "Has ondemand mounts" also points the
+  wrong way — a Sandbox without them has *less* to restore, so it is the easier case,
+  not the excluded one. And donor `spec.runtimes` equality cannot be evaluated from the
+  Sandbox at all: it is a candidate-side property, knowable only after the pool is
+  listed.
+- *It is a breaking change with no gate.* `Stop` today rebuilds the Pod byte-exactly
+  from the Sandbox's own template. Deriving the path would change wake semantics for
+  every existing pooled Sandbox without PVCs the moment the controller is upgraded, and
+  D7 removed the switch that could have held it back.
+- *The decision becomes invisible and unstable.* It can flip between two pauses of the
+  same object — a PVC added later, a pool label removed — so wake latency and Pod
+  identity vary with nothing declared in the spec, and "which Sandboxes wake from the
+  pool" stops being answerable with a selector. This is the undebuggability objection
+  from D3, one level up.
+
+What B gets right is that capability should be checked early instead of discovered at
+wake time. That belongs at admission, and is the unimplemented row in
+[Admission rules](#admission-rules) — not in the wake path. B also has nowhere to put
+`requireSameRevision`, `createOnNoStock`, `reclaimTimeout` and `poolName`, so it needs
+an opt-in field after all. A middle form, `stopStrategy.resumeFrom: Template|Pool`, is
+isomorphic to A while leaving `pauseStrategy.type` no longer naming the mechanism, and
+costs existing users a migration.
 
 ## Security
 
@@ -707,3 +750,13 @@ on the same template, under `AutoPausePolicy.Resume.OnIngressTraffic`.
   exercised through recovery; and recovery deletes a donor **only** when the donor's
   owner annotation still names the resuming sandbox, which is what makes a reused name
   safe.
+- 2026-12-10: **D8** added after review asked whether `Reclaim` needs its own
+  `PauseStrategy.Type` at all, or whether `Stop` could pick the wake path from the
+  Sandbox's volume shape — no `volumeClaimTemplates` plus ondemand mounts meaning adopt,
+  everything else meaning cold start. Recorded as rejected: pause already *is* `Stop`, so
+  the derivation saves no code, and the predicate is neither sufficient (adoption discards
+  the whole Pod spec, and donor `spec.runtimes` equality is not derivable from the
+  Sandbox) nor stable (it can flip between two pauses of the same object), while changing
+  wake semantics for existing `Stop` users with no gate to hold it back. The part of the
+  objection that does hold — check capability early rather than at wake time — stays open
+  as the unimplemented admission row, not as a change to the wake path.
