@@ -285,6 +285,41 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		}
 	})
 
+	t.Run("a sandbox carrying PVC templates is never adopted", func(t *testing.T) {
+		donor, pod := reclaimDonor(runtimes)
+		box := reclaimBox(runtimes, true)
+		// pod.spec.volumes is immutable, so an adopted Pod could never mount these.
+		// The SandboxSet webhook rejects the combination; this covers a sandbox
+		// created directly, which must degrade to a cold start instead.
+		box.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{
+			ObjectMeta: metav1.ObjectMeta{Name: "data"},
+		}}
+		scheme := reclaimTestScheme(t)
+		cli := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(box, donor, pod).WithStatusSubresource(box, donor).Build()
+		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+
+		newStatus := box.Status.DeepCopy()
+		adopted, err := control.AdoptPooledPod(context.Background(), EnsureFuncArgs{Box: box, NewStatus: newStatus})
+		if err != nil {
+			t.Fatalf("AdoptPooledPod() error = %v", err)
+		}
+		if adopted {
+			t.Error("AdoptPooledPod() adopted a donor for a sandbox with volumeClaimTemplates")
+		}
+		if newStatus.ReclaimCount != 0 {
+			t.Errorf("reclaimCount = %d, want 0", newStatus.ReclaimCount)
+		}
+		// The donor stays in the pool, untouched and unlocked.
+		kept := &agentsv1alpha1.Sandbox{}
+		if err := cli.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "donor"}, kept); err != nil {
+			t.Fatalf("get donor: %v", err)
+		}
+		if kept.Annotations[agentsv1alpha1.AnnotationLock] != "" {
+			t.Errorf("donor lock = %q, want empty", kept.Annotations[agentsv1alpha1.AnnotationLock])
+		}
+	})
+
 	t.Run("finishes an adoption interrupted before the donor delete", func(t *testing.T) {
 		donor, pod := reclaimDonor(runtimes)
 		box := reclaimBox(runtimes, true)

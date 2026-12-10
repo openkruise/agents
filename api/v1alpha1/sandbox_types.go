@@ -58,8 +58,16 @@ const (
 // SandboxSpec defines the desired state of Sandbox
 // Only Sandbox requires an inline template; the shared field remains optional to support SandboxSet templateRef.
 // +kubebuilder:validation:XValidation:rule="has(self.template)",message="spec.template is required"
-// +kubebuilder:validation:XValidation:rule="!has(self.pauseStrategy) || self.pauseStrategy.type != 'Reclaim' || !has(self.volumeClaimTemplates) || size(self.volumeClaimTemplates) == 0",message="pauseStrategy.type=Reclaim cannot be combined with volumeClaimTemplates: an adopted Pod keeps its immutable spec.volumes, so PVC-backed volumes can never be re-attached on resume"
-// +kubebuilder:validation:XValidation:rule="!has(self.pauseStrategy) || self.pauseStrategy.type != 'Reclaim' || !has(self.persistentContents) || !self.persistentContents.exists(c, c == 'memory' || c == 'ip')",message="pauseStrategy.type=Reclaim cannot preserve memory or ip: the Pod is dropped on pause and a donor Pod from the pool has neither the original memory image nor the original IP"
+//
+// The volumeClaimTemplates rejection the Reclaim strategy needs cannot live here:
+// controller-gen emits that field with x-kubernetes-preserve-unknown-fields and no
+// declared type, and the API server's CEL compiler refuses to resolve an untyped
+// field, so any rule mentioning it fails CRD installation. It is enforced in the
+// SandboxSet and SandboxTemplate validating webhooks instead, which is also where a
+// Reclaim pool is actually defined, and ReclaimControl refuses to adopt for a
+// sandbox that still carries PVC templates so a directly-created Sandbox degrades
+// to a cold start rather than resuming onto a Pod that can never mount its volumes.
+// +kubebuilder:validation:XValidation:rule="!has(self.pauseStrategy) || !has(self.pauseStrategy.type) || self.pauseStrategy.type != 'Reclaim' || !has(self.persistentContents) || !self.persistentContents.exists(c, c == 'memory' || c == 'ip')",message="pauseStrategy.type=Reclaim cannot preserve memory or ip: the Pod is dropped on pause and a donor Pod from the pool has neither the original memory image nor the original IP"
 type SandboxSpec struct {
 	// Paused indicates whether pause the sandbox pod.
 	// +optional
@@ -323,8 +331,12 @@ const (
 )
 
 // PauseStrategy configures how a sandbox is paused when spec.paused is true.
-// +kubebuilder:validation:XValidation:rule="self.type != 'Reclaim' || !has(self.hibernateStrategy)",message="hibernateStrategy is only valid with type=Hibernate"
-// +kubebuilder:validation:XValidation:rule="!has(self.reclaimStrategy) || self.type == 'Reclaim'",message="reclaimStrategy is only valid with type=Reclaim"
+//
+// Both rules guard on has(self.type) because the field is optional: reading an
+// absent optional field is a CEL evaluation error, so a strategy that leaves the
+// type empty would be rejected by the API server instead of defaulting to Stop.
+// +kubebuilder:validation:XValidation:rule="!has(self.type) || self.type != 'Reclaim' || !has(self.hibernateStrategy)",message="hibernateStrategy is only valid with type=Hibernate"
+// +kubebuilder:validation:XValidation:rule="!has(self.reclaimStrategy) || (has(self.type) && self.type == 'Reclaim')",message="reclaimStrategy is only valid with type=Reclaim"
 type PauseStrategy struct {
 	// Type selects the pause mechanism.
 	// +optional
