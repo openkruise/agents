@@ -784,6 +784,14 @@ spec:
                 format: int32
                 minimum: 0
                 type: integer
+              restartPolicy:
+                default: Never
+                description: RestartPolicy records the pool restart policy in the
+                  template revision.
+                enum:
+                - Never
+                - Always
+                type: string
               runtimes:
                 description: Runtimes - Runtime configuration for sandbox object
                 items:

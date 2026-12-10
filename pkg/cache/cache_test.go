@@ -716,7 +716,12 @@ func TestCache_CountActiveSandboxes(t *testing.T) {
 		},
 	}
 
-	c, _, err := cachetest.NewTestCache(t, sbx1, sbx2, sbx3, sbx4, sbx5, sbx6, sbx7)
+	// A delivery recovering after an interrupted claim-status write still holds its slot.
+	sbx8 := sbx1.DeepCopy()
+	sbx8.Name = "sbx-8"
+	sbx8.Annotations[agentsv1alpha1.AnnotationOwner] = "user-5"
+	sbx8.Status = agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRecovering}
+	c, _, err := cachetest.NewTestCache(t, sbx1, sbx2, sbx3, sbx4, sbx5, sbx6, sbx7, sbx8)
 	require.NoError(t, err)
 
 	tests := []struct {
@@ -748,6 +753,11 @@ func TestCache_CountActiveSandboxes(t *testing.T) {
 			name:        "sandbox past its shutdown deadline is not counted",
 			opts:        cache.ListSandboxesOptions{User: "user-4"},
 			expectCount: 0,
+		},
+		{
+			name:        "recovering delivery still holds its claim slot",
+			opts:        cache.ListSandboxesOptions{User: "user-5"},
+			expectCount: 1,
 		},
 	}
 

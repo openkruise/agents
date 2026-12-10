@@ -300,9 +300,17 @@ func (sc *Controller) connectSandbox(r *http.Request, request models.SetTimeoutR
 		return web.ApiResponse[*models.Sandbox]{}, domainErr
 	}
 
-	sbx, apiErr := sc.getSandboxOfUser(ctx, id, liveSandboxStates)
+	sbx, apiErr := sc.getSandboxOfUser(ctx, id, []string{
+		sandboxstate.Running, sandboxstate.Paused, sandboxstate.Recovering,
+	})
 	if apiErr != nil {
 		return web.ApiResponse[*models.Sandbox]{}, apiErr
+	}
+	if state, _ := sbx.GetState(); state == sandboxstate.Recovering {
+		return web.ApiResponse[*models.Sandbox]{}, withSandboxResourceContext(&web.ApiError{
+			Code:    http.StatusServiceUnavailable,
+			Message: "Sandbox is restarting its Pod; retry connecting when recovery completes",
+		}, sbx)
 	}
 	// `state` is the pre-connect observation: the extend-only guard at
 	// updateConnectTimeout applies to sandboxes that were already running,

@@ -474,6 +474,7 @@ func TestNewSandboxFromTemplate_CarriesPauseConfiguration(t *testing.T) {
 		{
 			name: "full pause configuration",
 			spec: v1alpha1.SandboxTemplateSpec{
+				RestartPolicy: v1alpha1.SandboxRestartPolicyAlways,
 				PauseStrategy: &v1alpha1.PauseStrategy{
 					Type: v1alpha1.PauseStrategyHibernate,
 					HibernateStrategy: &v1alpha1.HibernateStrategy{
@@ -550,6 +551,7 @@ func TestNewSandboxFromTemplate_CarriesPauseConfiguration(t *testing.T) {
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.spec.PauseStrategy, sbx.Spec.PauseStrategy)
+			assert.Equal(t, tt.spec.RestartPolicy, sbx.Spec.RestartPolicy)
 			assert.Equal(t, tt.spec.Probes, sbx.Spec.Probes)
 			assert.Equal(t, tt.spec.AutoPausePolicy, sbx.Spec.AutoPausePolicy)
 		})

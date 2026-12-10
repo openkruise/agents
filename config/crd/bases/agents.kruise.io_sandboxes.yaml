@@ -656,6 +656,15 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              restartPolicy:
+                default: Never
+                description: |-
+                  RestartPolicy controls replacement of terminal Pods while the Sandbox is intended to run.
+                  This is independent of the Pod's container restartPolicy. Replacement is a cold restart.
+                enum:
+                - Never
+                - Always
+                type: string
               runtimes:
                 description: Runtimes - Runtime configuration for sandbox object
                 items:
@@ -835,6 +844,86 @@ spec:
                   podUID:
                     description: PodUID is pod uid.
                     type: string
+                type: object
+              recovery:
+                description: Recovery records original volume identities and durable
+                  Pod restart progress.
+                properties:
+                  attemptReserved:
+                    description: AttemptReserved is committed before a replacement
+                      create; API retries reuse it.
+                    type: boolean
+                  attempts:
+                    description: Attempts counts reserved replacement generations,
+                      not API or initialization retries.
+                    format: int64
+                    type: integer
+                  healthySince:
+                    description: HealthySince starts the continuous Ready interval
+                      used to reset retry backoff.
+                    format: date-time
+                    type: string
+                  podUID:
+                    description: PodUID identifies the observed Pod, or the terminal
+                      Pod being replaced.
+                    type: string
+                  replacementPodUID:
+                    description: ReplacementPodUID identifies the Pod whose runtime
+                      must be initialized.
+                    type: string
+                  retryAfter:
+                    description: RetryAfter persists the next creation or initialization
+                      retry time.
+                    format: date-time
+                    type: string
+                  retryCount:
+                    description: RetryCount selects the capped exponential backoff;
+                      it is not an attempt budget.
+                    format: int32
+                    type: integer
+                  startedAt:
+                    description: StartedAt records the start of this restart episode;
+                      there is no total timeout.
+                    format: date-time
+                    type: string
+                  volumes:
+                    description: |-
+                      Volumes identifies the original PVCs and, once bound, their PVs.
+                      Restart never provisions replacements for these identities.
+                    items:
+                      description: SandboxRecoveryVolume pins a PVC and its bound
+                        PV to their Kubernetes identities.
+                      properties:
+                        name:
+                          type: string
+                        uid:
+                          description: |-
+                            UID is a type that holds unique ID values, including UUIDs.  Because we
+                            don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                            intent and helps make sure that UIDs and names do not get conflated.
+                          type: string
+                        volumeName:
+                          description: VolumeName and VolumeUID are pinned after binding,
+                            allowing WaitForFirstConsumer PVCs.
+                          type: string
+                        volumeUID:
+                          description: |-
+                            UID is a type that holds unique ID values, including UUIDs.  Because we
+                            don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                            intent and helps make sure that UIDs and names do not get conflated.
+                          type: string
+                      required:
+                      - name
+                      - uid
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  volumesRecorded:
+                    description: VolumesRecorded distinguishes an empty volume baseline
+                      from one not yet recorded.
+                    type: boolean
                 type: object
               recycledCount:
                 description: RecycledCount records the number of times this sandbox

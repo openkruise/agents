@@ -2394,7 +2394,7 @@ func TestDeleteSandboxProvisioningClaimedSandbox(t *testing.T) {
 	require.True(t, apierrors.IsNotFound(getErr), "expected sandbox to be deleted, got error: %v", getErr)
 }
 
-func TestDeleteSandboxTerminalDeadClaimedSandbox(t *testing.T) {
+func TestDeleteSandboxTerminalPhaseRequestsDeletion(t *testing.T) {
 	controller, fc, teardown := Setup(t)
 	defer teardown()
 
@@ -2422,8 +2422,10 @@ func TestDeleteSandboxTerminalDeadClaimedSandbox(t *testing.T) {
 
 	require.Nil(t, apiErr)
 	assert.Equal(t, http.StatusNoContent, deleteResp.Code)
-	assert.Equal(t, 0, deleteCalls)
-	assert.NoError(t, fc.Get(t.Context(), ctrlclient.ObjectKey{Namespace: sandbox.Namespace, Name: sandbox.Name}, &v1alpha1.Sandbox{}))
+	// A terminal phase alone does not mean deletion was requested. Kill must
+	// delete the owned object; its backend skips objects with deletionTimestamp.
+	assert.Equal(t, 1, deleteCalls)
+	assert.True(t, apierrors.IsNotFound(fc.Get(t.Context(), ctrlclient.ObjectKey{Namespace: sandbox.Namespace, Name: sandbox.Name}, &v1alpha1.Sandbox{})))
 }
 
 // When the lookup resolves a state outside deletableSandboxStates

@@ -188,6 +188,21 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		return nil, err
 	}
 
+	// Validate storage even for the first Pod: a referenced template may change
+	// after the controller records its PVC baseline and before generation.
+	if args.NewStatus != nil && args.NewStatus.Recovery != nil && args.NewStatus.Recovery.VolumesRecorded {
+		if err := validateRecoveryPodVolumes(pod, args.NewStatus.Recovery); err != nil {
+			return nil, err
+		}
+	}
+	// Stamp recovery identity after generation so template metadata cannot spoof it.
+	if args.NewStatus != nil && args.NewStatus.Phase == agentsv1alpha1.SandboxRecovering && args.NewStatus.Recovery != nil {
+		if pod.Annotations == nil {
+			pod.Annotations = map[string]string{}
+		}
+		pod.Annotations[recoveryAttemptAnnotation] = recoveryAttemptID(args.NewStatus)
+	}
+
 	// Set checkpoint ID annotation for CheckpointRestore upgrade.
 	// The checkpoint controller uses this to restore the pod's writable layer.
 	// Only set the annotation when a custom key is configured via the controller flag.

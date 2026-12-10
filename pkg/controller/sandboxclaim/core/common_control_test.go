@@ -383,7 +383,7 @@ func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
 			},
 		},
 		{
-			name: "actualCount > statusCount - recovery from status update failure",
+			name: "actualCount > statusCount - restarting delivery after status update failure",
 			claim: &agentsv1alpha1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-claim-3",
@@ -439,6 +439,7 @@ func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
 								agentsv1alpha1.LabelSandboxClaimName: "test-claim-3",
 							},
 						},
+						Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRecovering},
 					},
 				}
 				return sandboxes

@@ -620,6 +620,14 @@ spec:
                   available and creating ones.
                 format: int32
                 type: integer
+              restartPolicy:
+                default: Never
+                description: RestartPolicy is copied to pool Sandboxes and included
+                  in their revision.
+                enum:
+                - Never
+                - Always
+                type: string
               runtimes:
                 description: Runtimes - Runtime configuration for sandbox object
                 items:

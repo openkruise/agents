@@ -80,6 +80,12 @@ type SandboxSetSpec struct {
 	// +optional
 	PauseStrategy *PauseStrategy `json:"pauseStrategy,omitempty"`
 
+	// RestartPolicy is copied to pool Sandboxes and included in their revision.
+	// +kubebuilder:validation:Enum=Never;Always
+	// +kubebuilder:default=Never
+	// +optional
+	RestartPolicy SandboxRestartPolicy `json:"restartPolicy,omitempty"`
+
 	// PersistentContents indicates resume pod with persistent content, Enum: ip, memory, filesystem
 	// +listType=atomic
 	PersistentContents []string `json:"persistentContents,omitempty"`

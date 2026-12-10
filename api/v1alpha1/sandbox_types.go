@@ -71,6 +71,13 @@ type SandboxSpec struct {
 	// +optional
 	PauseStrategy *PauseStrategy `json:"pauseStrategy,omitempty"`
 
+	// RestartPolicy controls replacement of terminal Pods while the Sandbox is intended to run.
+	// This is independent of the Pod's container restartPolicy. Replacement is a cold restart.
+	// +kubebuilder:validation:Enum=Never;Always
+	// +kubebuilder:default=Never
+	// +optional
+	RestartPolicy SandboxRestartPolicy `json:"restartPolicy,omitempty"`
+
 	// PersistentContents indicates resume pod with persistent content, Enum: ip, memory, filesystem
 	// +listType=atomic
 	PersistentContents []string `json:"persistentContents,omitempty"`
@@ -146,6 +153,18 @@ type SandboxSpec struct {
 
 	EmbeddedSandboxTemplate `json:",inline"`
 }
+
+// SandboxRestartPolicy controls Pod replacement, not container restarts within a Pod.
+type SandboxRestartPolicy string
+
+const (
+	// SandboxRestartPolicyNever preserves terminal Sandbox behavior.
+	SandboxRestartPolicyNever SandboxRestartPolicy = "Never"
+	// SandboxRestartPolicyAlways replaces Failed and Succeeded Pods with capped retry backoff.
+	SandboxRestartPolicyAlways SandboxRestartPolicy = "Always"
+	// SandboxConditionRestartBlocked reports an unsafe storage or Pod identity during restart.
+	SandboxConditionRestartBlocked SandboxConditionType = "RestartBlocked"
+)
 
 type EmbeddedSandboxTemplate struct {
 
@@ -597,6 +616,10 @@ type SandboxStatus struct {
 	// +optional
 	RecycledCount int32 `json:"recycledCount,omitempty"`
 
+	// Recovery records original volume identities and durable Pod restart progress.
+	// +optional
+	Recovery *SandboxRecoveryStatus `json:"recovery,omitempty"`
+
 	// Schedules contains upcoming scheduled pause/resume events.
 	// Only populated when Spec.AutoPausePolicy.Pause/Resume is configured.
 	// +optional
@@ -624,6 +647,8 @@ const (
 	SandboxResuming SandboxPhase = "Resuming"
 	// SandboxUpgrading means the sandbox is being upgraded (recreate or inplace update).
 	SandboxUpgrading SandboxPhase = "Upgrading"
+	// SandboxRecovering means a terminal Pod is being replaced and initialized.
+	SandboxRecovering SandboxPhase = "Recovering"
 	// SandboxSucceeded means that all containers in the pod have voluntarily terminated
 	// with a container exit code of 0, and the system is not going to restart any of these containers.
 	SandboxSucceeded SandboxPhase = "Succeeded"
@@ -635,6 +660,49 @@ const (
 	// SandboxTerminating means sandbox will perform cleanup after deletion.
 	SandboxTerminating SandboxPhase = "Terminating"
 )
+
+// SandboxRecoveryStatus is persisted before deleting a terminal Pod or creating its replacement.
+type SandboxRecoveryStatus struct {
+	// PodUID identifies the observed Pod, or the terminal Pod being replaced.
+	// +optional
+	PodUID types.UID `json:"podUID,omitempty"`
+	// Volumes identifies the original PVCs and, once bound, their PVs.
+	// Restart never provisions replacements for these identities.
+	// +listType=map
+	// +listMapKey=name
+	Volumes []SandboxRecoveryVolume `json:"volumes,omitempty"`
+	// VolumesRecorded distinguishes an empty volume baseline from one not yet recorded.
+	VolumesRecorded bool `json:"volumesRecorded,omitempty"`
+	// Attempts counts reserved replacement generations, not API or initialization retries.
+	Attempts int64 `json:"attempts,omitempty"`
+	// AttemptReserved is committed before a replacement create; API retries reuse it.
+	AttemptReserved bool `json:"attemptReserved,omitempty"`
+	// RetryCount selects the capped exponential backoff; it is not an attempt budget.
+	RetryCount int32 `json:"retryCount,omitempty"`
+	// StartedAt records the start of this restart episode; there is no total timeout.
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	// RetryAfter persists the next creation or initialization retry time.
+	// +optional
+	RetryAfter *metav1.Time `json:"retryAfter,omitempty"`
+	// ReplacementPodUID identifies the Pod whose runtime must be initialized.
+	// +optional
+	ReplacementPodUID types.UID `json:"replacementPodUID,omitempty"`
+	// HealthySince starts the continuous Ready interval used to reset retry backoff.
+	// +optional
+	HealthySince *metav1.Time `json:"healthySince,omitempty"`
+}
+
+// SandboxRecoveryVolume pins a PVC and its bound PV to their Kubernetes identities.
+type SandboxRecoveryVolume struct {
+	Name string    `json:"name"`
+	UID  types.UID `json:"uid"`
+	// VolumeName and VolumeUID are pinned after binding, allowing WaitForFirstConsumer PVCs.
+	// +optional
+	VolumeName string `json:"volumeName,omitempty"`
+	// +optional
+	VolumeUID types.UID `json:"volumeUID,omitempty"`
+}
 
 // TODO Some external controllers have specific conditions, whether to keep them
 type PodInfo struct {

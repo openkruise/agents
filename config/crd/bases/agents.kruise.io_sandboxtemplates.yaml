@@ -762,6 +762,14 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              restartPolicy:
+                default: Never
+                description: RestartPolicy records the pool restart policy in the
+                  template revision.
+                enum:
+                - Never
+                - Always
+                type: string
               runtimes:
                 description: Runtimes - Runtime configuration for sandbox object
                 items:

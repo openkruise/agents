@@ -60,6 +60,7 @@ func (r *Reconciler) buildSandboxTemplateSpec(ctx context.Context, sbs *agentsv1
 			PersistentContents:   sbs.Spec.PersistentContents,
 			Runtimes:             sbs.Spec.Runtimes,
 			PauseStrategy:        sbs.Spec.PauseStrategy,
+			RestartPolicy:        sbs.Spec.RestartPolicy,
 			Probes:               sbs.Spec.Probes,
 			AutoPausePolicy:      sbs.Spec.AutoPausePolicy,
 			Lifecycle:            sbs.Spec.Lifecycle,
@@ -76,6 +77,7 @@ func (r *Reconciler) buildSandboxTemplateSpec(ctx context.Context, sbs *agentsv1
 		PersistentContents:   sbs.Spec.PersistentContents,
 		Runtimes:             sbs.Spec.Runtimes,
 		PauseStrategy:        sbs.Spec.PauseStrategy,
+		RestartPolicy:        sbs.Spec.RestartPolicy,
 		Probes:               sbs.Spec.Probes,
 		AutoPausePolicy:      sbs.Spec.AutoPausePolicy,
 		Lifecycle:            sbs.Spec.Lifecycle,
@@ -100,7 +102,12 @@ func (r *Reconciler) validateTemplateRef(ctx context.Context, tpl *agentsv1alpha
 // Because json.Marshal produces deterministic output for Go structs (fields are
 // serialised in declaration order), the same spec always yields the same hash.
 func computeRevisionHash(spec *agentsv1alpha1.SandboxTemplateSpec) (string, error) {
-	data, err := json.Marshal(spec)
+	// API defaulting must not roll existing pools when Never is added on reads.
+	normalized := *spec
+	if normalized.RestartPolicy == agentsv1alpha1.SandboxRestartPolicyNever {
+		normalized.RestartPolicy = ""
+	}
+	data, err := json.Marshal(&normalized)
 	if err != nil {
 		return "", err
 	}

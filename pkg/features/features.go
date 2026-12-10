@@ -27,6 +27,9 @@ const (
 	// SandboxGate enable Sandbox-controller to create a sandbox pod.
 	SandboxGate featuregate.Feature = "Sandbox"
 
+	// SandboxRestartPolicyGate enables opt-in cold replacement of terminal Sandbox Pods.
+	SandboxRestartPolicyGate featuregate.Feature = "SandboxRestartPolicy"
+
 	// SandboxSetGate enable SandboxSet-controller to create a sandbox pod.
 	SandboxSetGate featuregate.Feature = "SandboxSet"
 
@@ -111,6 +114,7 @@ const (
 
 var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
 	SandboxGate:                            {Default: true, PreRelease: featuregate.Alpha},
+	SandboxRestartPolicyGate:               {Default: false, PreRelease: featuregate.Alpha},
 	SandboxSetGate:                         {Default: true, PreRelease: featuregate.Alpha},
 	SandboxClaimGate:                       {Default: true, PreRelease: featuregate.Alpha},
 	SandboxRouteSyncGate:                   {Default: false, PreRelease: featuregate.Alpha},

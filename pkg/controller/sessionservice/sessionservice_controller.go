@@ -338,6 +338,7 @@ func newMember(parent *agents.SessionService, revision string) *agents.Sandbox {
 		},
 		Spec: agents.SandboxSpec{
 			PauseStrategy:      creation.PauseStrategy,
+			RestartPolicy:      creation.RestartPolicy,
 			PersistentContents: creation.PersistentContents,
 			Runtimes:           creation.Runtimes,
 			Probes:             creation.Probes,
@@ -358,7 +359,12 @@ func provisionRevisionName(parent *agents.SessionService, data []byte) string {
 }
 
 func (r *Reconciler) ensureRevision(ctx context.Context, parent *agents.SessionService) (string, string, error) {
-	data, err := json.Marshal(parent.Spec.SandboxTemplateSpec)
+	// Preserve revisions created before API defaulting introduced Never.
+	normalized := parent.Spec.SandboxTemplateSpec
+	if normalized.RestartPolicy == agents.SandboxRestartPolicyNever {
+		normalized.RestartPolicy = ""
+	}
+	data, err := json.Marshal(normalized)
 	if err != nil {
 		return "", "", fmt.Errorf("encode SessionService creation input: %w", err)
 	}
