@@ -4080,3 +4080,160 @@ func TestCommonControlEnsureSandboxUpgradedClearsPostResumeMarkerOnSuccess(t *te
 		})
 	}
 }
+
+// TestCommonControl_EnsureSandboxPaused_ReclaimReason pins the only observable
+// difference between a Reclaim pause and a Stop pause: the condition reason. Both
+// delete the Pod and keep the Sandbox object, so nothing else may diverge.
+func TestCommonControl_EnsureSandboxPaused_ReclaimReason(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = agentsv1alpha1.AddToScheme(scheme)
+
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
+		Spec: agentsv1alpha1.SandboxSpec{
+			PauseStrategy: &agentsv1alpha1.PauseStrategy{Type: agentsv1alpha1.PauseStrategyReclaim},
+		},
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	recorder := record.NewFakeRecorder(10)
+	control := &commonControl{
+		Client:            fakeClient,
+		recorder:          recorder,
+		podControl:        NewPodControl(fakeClient, recorder, GeneratePodFromSandbox),
+		reclaimControl:    NewReclaimControl(fakeClient, recorder),
+		syncStatusFromPod: defaultCommonSyncStatusFromPod,
+	}
+	newStatus := &agentsv1alpha1.SandboxStatus{
+		Phase: agentsv1alpha1.SandboxPending,
+		Conditions: []metav1.Condition{{
+			Type:               string(agentsv1alpha1.SandboxConditionPaused),
+			Status:             metav1.ConditionFalse,
+			Reason:             agentsv1alpha1.SandboxPausedReasonPending,
+			LastTransitionTime: metav1.Now(),
+		}},
+	}
+
+	if err := control.EnsureSandboxPaused(context.TODO(),
+		EnsureFuncArgs{Pod: nil, Box: box, NewStatus: newStatus}); err != nil {
+		t.Fatalf("EnsureSandboxPaused() unexpected error: %v", err)
+	}
+
+	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("Paused condition = %+v, want True", cond)
+	}
+	if cond.Reason != agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed {
+		t.Errorf("Paused reason = %q, want %q", cond.Reason, agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed)
+	}
+}
+
+// TestCommonControl_handleResume_Reclaim covers the resume-side wiring: a Reclaim
+// sandbox adopts a warm Pod, and only falls back to the ordinary cold start when the
+// pool cannot serve it and createOnNoStock allows that.
+func TestCommonControl_handleResume_Reclaim(t *testing.T) {
+	runtimes := []agentsv1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
+
+	newControl := func(t *testing.T, objs ...client.Object) (*commonControl, *record.FakeRecorder) {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		_ = clientgoscheme.AddToScheme(scheme)
+		_ = agentsv1alpha1.AddToScheme(scheme)
+		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+		recorder := record.NewFakeRecorder(20)
+		return &commonControl{
+			Client:            cli,
+			recorder:          recorder,
+			podControl:        NewPodControl(cli, recorder, GeneratePodFromSandbox),
+			reclaimControl:    NewReclaimControl(cli, recorder),
+			syncStatusFromPod: defaultCommonSyncStatusFromPod,
+		}, recorder
+	}
+	// coldStartTemplate makes the fallback observable: with it the cold start
+	// succeeds and leaves a Pod named after the sandbox.
+	coldStartTemplate := func(box *agentsv1alpha1.Sandbox) {
+		box.Spec.Template = &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "nginx:latest"}}},
+		}
+	}
+
+	t.Run("adopts a warm pod instead of creating one", func(t *testing.T) {
+		donor, pod := reclaimDonor(runtimes)
+		box := reclaimBox(runtimes, true)
+		coldStartTemplate(box)
+		control, _ := newControl(t, box, donor, pod)
+		newStatus := box.Status.DeepCopy()
+
+		if err := control.handleResume(context.TODO(),
+			EnsureFuncArgs{Pod: nil, Box: box, NewStatus: newStatus}); err != nil {
+			t.Fatalf("handleResume() unexpected error: %v", err)
+		}
+		if newStatus.PodInfo.Name != pod.Name {
+			t.Errorf("podInfo.name = %q, want the donor pod %q", newStatus.PodInfo.Name, pod.Name)
+		}
+		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+		if cond == nil || cond.Status != metav1.ConditionTrue ||
+			cond.Reason != agentsv1alpha1.SandboxResumeReasonReclaimAdopt {
+			t.Errorf("Resumed condition = %+v, want True/%s", cond, agentsv1alpha1.SandboxResumeReasonReclaimAdopt)
+		}
+		// The cold start must not have run on top of the adoption.
+		created := &corev1.Pod{}
+		err := control.Client.Get(context.TODO(),
+			client.ObjectKey{Namespace: box.Namespace, Name: box.Name}, created)
+		if err == nil {
+			t.Error("a pod named after the sandbox was created, want only the adopted one")
+		}
+	})
+
+	t.Run("without stock and createOnNoStock disabled the resume waits", func(t *testing.T) {
+		box := reclaimBox(runtimes, true)
+		coldStartTemplate(box)
+		createOnNoStock := false
+		box.Spec.PauseStrategy.ReclaimStrategy = &agentsv1alpha1.ReclaimStrategy{
+			CreateOnNoStock: &createOnNoStock,
+		}
+		control, recorder := newControl(t, box)
+		newStatus := box.Status.DeepCopy()
+
+		if err := control.handleResume(context.TODO(),
+			EnsureFuncArgs{Pod: nil, Box: box, NewStatus: newStatus}); err != nil {
+			t.Fatalf("handleResume() unexpected error: %v", err)
+		}
+		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+		if cond == nil || cond.Status != metav1.ConditionFalse ||
+			cond.Reason != agentsv1alpha1.SandboxResumeReasonReclaimNoStock {
+			t.Errorf("Resumed condition = %+v, want False/%s", cond, agentsv1alpha1.SandboxResumeReasonReclaimNoStock)
+		}
+		created := &corev1.Pod{}
+		if err := control.Client.Get(context.TODO(),
+			client.ObjectKey{Namespace: box.Namespace, Name: box.Name}, created); err == nil {
+			t.Error("a pod was created although createOnNoStock is disabled")
+		}
+		if events := drainEvents(recorder); eventsContain(events, agentsv1alpha1.SandboxResumeReasonReclaimNoStock) {
+			// The waiting path is not a failure, so it must not raise a warning.
+			t.Errorf("unexpected warning events: %v", events)
+		}
+	})
+
+	t.Run("without stock the resume falls back to a cold start", func(t *testing.T) {
+		// No runtimes here: their sidecar injection templates are not registered in a
+		// unit test, and the fallback needs none of them to be observable.
+		box := reclaimBox(nil, true)
+		coldStartTemplate(box)
+		control, recorder := newControl(t, box)
+		newStatus := box.Status.DeepCopy()
+
+		if err := control.handleResume(context.TODO(),
+			EnsureFuncArgs{Pod: nil, Box: box, NewStatus: newStatus}); err != nil {
+			t.Fatalf("handleResume() unexpected error: %v", err)
+		}
+		if events := drainEvents(recorder); !eventsContain(events, agentsv1alpha1.SandboxResumeReasonReclaimNoStock) {
+			t.Error("expected a warning event explaining the cold-start fallback")
+		}
+		created := &corev1.Pod{}
+		if err := control.Client.Get(context.TODO(),
+			client.ObjectKey{Namespace: box.Namespace, Name: box.Name}, created); err != nil {
+			t.Errorf("cold start did not create a pod: %v", err)
+		}
+	})
+}

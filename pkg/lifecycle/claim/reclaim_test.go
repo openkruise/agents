@@ -18,6 +18,8 @@ package claim
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -28,19 +30,26 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/utils"
 )
+
+// errBoom stands in for a non-NotFound API failure, which the acquisition path has
+// to report instead of mistaking it for "this donor is not eligible".
+var errBoom = errors.New("boom")
 
 // stubPool serves a fixed donor list and the fake client used for Pod reads and
 // for the lock write.
 type stubPool struct {
-	cli    client.Client
-	donors []*v1alpha1.Sandbox
+	cli     client.Client
+	donors  []*v1alpha1.Sandbox
+	listErr error
 }
 
 func (p *stubPool) ListPoolSandboxes(_ context.Context, _, _ string) ([]*v1alpha1.Sandbox, error) {
-	return p.donors, nil
+	return p.donors, p.listErr
 }
 
 func (p *stubPool) GetClient() client.Client { return p.cli }
@@ -205,6 +214,8 @@ func TestRuntimeConfigsEqual(t *testing.T) {
 			[]v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}, false},
 		{"extra sidecar", []v1alpha1.RuntimeConfig{{Name: "csi"}},
 			[]v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "traffic-proxy"}}, false},
+		{"same size different name", []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}},
+			[]v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "traffic-proxy"}}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -213,4 +224,188 @@ func TestRuntimeConfigsEqual(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCheckReclaimCandidate pins down which predicate rejects a donor. PickForReclaim
+// collapses every rejection into "no candidate", so without this the reason constants
+// could drift without anything noticing.
+func TestCheckReclaimCandidate(t *testing.T) {
+	runtimes := []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
+	opts := ReclaimPickOptions{
+		Namespace:      "default",
+		Pool:           "pool-a",
+		Runtimes:       runtimes,
+		UpdateRevision: "rev-1",
+	}
+	ctx := context.Background()
+
+	build := func(t *testing.T, objs ...client.Object) client.Client {
+		t.Helper()
+		return fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).WithObjects(objs...).Build()
+	}
+	assertReason := func(t *testing.T, got string, err error, want string) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("checkReclaimCandidate() unexpected error = %v", err)
+		}
+		if got != want {
+			t.Errorf("checkReclaimCandidate() reason = %q, want %q", got, want)
+		}
+	}
+
+	t.Run("a donor locked by another claimer is rejected", func(t *testing.T) {
+		donor, pod := availableDonor("donor", "donor-pod", runtimes)
+		utils.LockSandbox(donor, "other-lock", "other-user")
+		reason, err := checkReclaimCandidate(ctx, build(t, donor, pod), opts, donor)
+		assertReason(t, reason, err, ReclaimRejectLocked)
+	})
+
+	t.Run("an already claimed donor is rejected", func(t *testing.T) {
+		donor, pod := availableDonor("donor", "donor-pod", runtimes)
+		donor.Labels[v1alpha1.LabelSandboxIsClaimed] = "true"
+		reason, err := checkReclaimCandidate(ctx, build(t, donor, pod), opts, donor)
+		assertReason(t, reason, err, ReclaimRejectClaimed)
+	})
+
+	t.Run("a donor that is not in the neutral available state is rejected", func(t *testing.T) {
+		donor, pod := availableDonor("donor", "donor-pod", runtimes)
+		donor.Status.Conditions = nil
+		reason, err := checkReclaimCandidate(ctx, build(t, donor, pod), opts, donor)
+		assertReason(t, reason, err, ReclaimRejectNotAvailable)
+	})
+
+	t.Run("a donor asking for different sidecars is rejected", func(t *testing.T) {
+		donor, pod := availableDonor("donor", "donor-pod", []v1alpha1.RuntimeConfig{{Name: "csi"}})
+		reason, err := checkReclaimCandidate(ctx, build(t, donor, pod), opts, donor)
+		assertReason(t, reason, err, ReclaimRejectRuntimesMismatch)
+	})
+
+	t.Run("a donor whose pod is gone is rejected rather than failing", func(t *testing.T) {
+		donor, _ := availableDonor("donor", "donor-pod", runtimes)
+		reason, err := checkReclaimCandidate(ctx, build(t, donor), opts, donor)
+		assertReason(t, reason, err, ReclaimRejectNotRunning)
+	})
+
+	t.Run("a donor whose pod is not running yet is rejected", func(t *testing.T) {
+		donor, pod := availableDonor("donor", "donor-pod", runtimes)
+		pod.Status.Phase = corev1.PodPending
+		reason, err := checkReclaimCandidate(ctx, build(t, donor, pod), opts, donor)
+		assertReason(t, reason, err, ReclaimRejectNotRunning)
+	})
+
+	t.Run("a broken pod read is reported, not swallowed as a rejection", func(t *testing.T) {
+		donor, pod := availableDonor("donor", "donor-pod", runtimes)
+		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).WithObjects(donor, pod).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
+					obj client.Object, getOpts ...client.GetOption) error {
+					if _, isPod := obj.(*corev1.Pod); isPod {
+						return errBoom
+					}
+					return c.Get(ctx, key, obj, getOpts...)
+				},
+			}).Build()
+		reason, err := checkReclaimCandidate(ctx, cli, opts, donor)
+		if err == nil {
+			t.Fatal("checkReclaimCandidate() error = nil, want the pod read failure")
+		}
+		if reason != "" {
+			t.Errorf("checkReclaimCandidate() reason = %q, want empty alongside an error", reason)
+		}
+	})
+}
+
+// TestPickForReclaim_APIFailures covers the paths where the pool itself misbehaves.
+// None of them may be reported as "no candidate": the caller falls back to a cold
+// start on that, so a transient API failure would silently skip a usable donor.
+func TestPickForReclaim_APIFailures(t *testing.T) {
+	runtimes := []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
+	opts := ReclaimPickOptions{
+		Namespace:      "default",
+		Pool:           "pool-a",
+		User:           "my-box",
+		LockString:     "box-uid",
+		Runtimes:       runtimes,
+		UpdateRevision: "rev-1",
+	}
+	ctx := context.Background()
+
+	t.Run("a failing pool listing is wrapped and reported", func(t *testing.T) {
+		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).Build()
+		_, err := PickForReclaim(ctx, opts, &sync.Map{},
+			&stubPool{cli: cli, donors: nil, listErr: errBoom})
+		if err == nil || !strings.Contains(err.Error(), "failed to list sandboxes in pool") {
+			t.Fatalf("PickForReclaim() error = %v, want the wrapped listing failure", err)
+		}
+	})
+
+	t.Run("a failing candidate read aborts the pick", func(t *testing.T) {
+		donor, pod := availableDonor("donor", "donor-pod", runtimes)
+		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).WithObjects(donor, pod).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
+					obj client.Object, getOpts ...client.GetOption) error {
+					if _, isPod := obj.(*corev1.Pod); isPod {
+						return errBoom
+					}
+					return c.Get(ctx, key, obj, getOpts...)
+				},
+			}).Build()
+		_, err := PickForReclaim(ctx, opts, &sync.Map{},
+			&stubPool{cli: cli, donors: []*v1alpha1.Sandbox{donor}})
+		if err == nil {
+			t.Fatal("PickForReclaim() error = nil, want the candidate read failure")
+		}
+		if errors.Is(err, ErrNoReclaimCandidate) {
+			t.Errorf("PickForReclaim() error = %v, must not look like an empty pool", err)
+		}
+	})
+
+	t.Run("a lost lock write releases the pick cache slot", func(t *testing.T) {
+		donor, pod := availableDonor("donor", "donor-pod", runtimes)
+		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).WithObjects(donor, pod).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object,
+					updateOpts ...client.UpdateOption) error {
+					if _, isSandbox := obj.(*v1alpha1.Sandbox); isSandbox {
+						return errBoom
+					}
+					return c.Update(ctx, obj, updateOpts...)
+				},
+			}).Build()
+		pickCache := &sync.Map{}
+		_, err := PickForReclaim(ctx, opts, pickCache,
+			&stubPool{cli: cli, donors: []*v1alpha1.Sandbox{donor}})
+		if err == nil || !strings.Contains(err.Error(), "failed to lock reclaim donor") {
+			t.Fatalf("PickForReclaim() error = %v, want the lock failure", err)
+		}
+		// Holding the slot would exclude this donor from every retry until the
+		// cache expired, which is how a single lost write becomes a stuck resume.
+		if _, loaded := pickCache.Load(getPickKey(donor)); loaded {
+			t.Error("pick cache still holds the donor after the lock write failed")
+		}
+	})
+
+	t.Run("a pod that disappears after the lock is reported", func(t *testing.T) {
+		donor, pod := availableDonor("donor", "donor-pod", runtimes)
+		podGets := 0
+		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).WithObjects(donor, pod).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
+					obj client.Object, getOpts ...client.GetOption) error {
+					if _, isPod := obj.(*corev1.Pod); isPod {
+						podGets++
+						if podGets > 1 {
+							return errBoom
+						}
+					}
+					return c.Get(ctx, key, obj, getOpts...)
+				},
+			}).Build()
+		_, err := PickForReclaim(ctx, opts, &sync.Map{},
+			&stubPool{cli: cli, donors: []*v1alpha1.Sandbox{donor}})
+		if err == nil || !strings.Contains(err.Error(), "after locking") {
+			t.Fatalf("PickForReclaim() error = %v, want the post-lock pod read failure", err)
+		}
+	})
 }
