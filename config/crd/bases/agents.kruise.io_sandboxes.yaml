@@ -475,9 +475,10 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: hibernateStrategy is only valid with type=Hibernate
-                  rule: self.type != 'Reclaim' || !has(self.hibernateStrategy)
+                  rule: '!has(self.type) || self.type != ''Reclaim'' || !has(self.hibernateStrategy)'
                 - message: reclaimStrategy is only valid with type=Reclaim
-                  rule: '!has(self.reclaimStrategy) || self.type == ''Reclaim'''
+                  rule: '!has(self.reclaimStrategy) || (has(self.type) && self.type
+                    == ''Reclaim'')'
               pauseTime:
                 description: PauseTime - Absolute time when the sandbox will be paused
                   automatically.
@@ -768,18 +769,12 @@ spec:
                 x-kubernetes-preserve-unknown-fields: true
             type: object
             x-kubernetes-validations:
-            - message: 'pauseStrategy.type=Reclaim cannot be combined with volumeClaimTemplates:
-                an adopted Pod keeps its immutable spec.volumes, so PVC-backed volumes
-                can never be re-attached on resume'
-              rule: '!has(self.pauseStrategy) || self.pauseStrategy.type != ''Reclaim''
-                || !has(self.volumeClaimTemplates) || size(self.volumeClaimTemplates)
-                == 0'
             - message: 'pauseStrategy.type=Reclaim cannot preserve memory or ip: the
                 Pod is dropped on pause and a donor Pod from the pool has neither
                 the original memory image nor the original IP'
-              rule: '!has(self.pauseStrategy) || self.pauseStrategy.type != ''Reclaim''
-                || !has(self.persistentContents) || !self.persistentContents.exists(c,
-                c == ''memory'' || c == ''ip'')'
+              rule: '!has(self.pauseStrategy) || !has(self.pauseStrategy.type) ||
+                self.pauseStrategy.type != ''Reclaim'' || !has(self.persistentContents)
+                || !self.persistentContents.exists(c, c == ''memory'' || c == ''ip'')'
           status:
             description: status defines the observed state of Sandbox
             properties:
