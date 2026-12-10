@@ -114,8 +114,9 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	default:
 	}
 
-	// Step 1: get checkpoint and template from cache or API server
-	tmpl, cp, metrics, err := findCheckpointAndTemplateById(ctx, opts, cache, metrics)
+	// Step 1: resolve the checkpoint before its template so internal fork
+	// checkpoints are rejected even while their template is still propagating.
+	tmpl, cp, metrics, err := findCheckpointAndTemplateByID(ctx, opts, cache, metrics)
 	if err != nil {
 		return nil, metrics, err
 	}
@@ -189,6 +190,11 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 		clearFailedSandbox(ctx, created, err, opts.ReserveFailedSandboxFor, opts.Admission, opts.LockString)
 		err = cloneErrorAfterCreate(err, opts.Name, created)
 	}()
+	if opts.NetworkPolicy != nil {
+		if err = sbx.CreateNetworkPolicy(ctx, *opts.NetworkPolicy); err != nil {
+			return nil, metrics, fmt.Errorf("create cloned sandbox network policy: %w", err)
+		}
+	}
 
 	// Step 4: wait for sandbox ready
 	if metrics, err = cloneWaitSandboxReady(ctx, sbx, opts, cache, metrics); err != nil {
@@ -288,12 +294,9 @@ func cloneErrorAfterCreate(err error, name string, created *Sandbox) error {
 	return err
 }
 
-// findCheckpointAndTemplateById gets checkpoint and template from cache, fallback to API server if not found
-func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider, metrics CloneAttemptMetrics) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, CloneAttemptMetrics, error) {
+func findCheckpointAndTemplateByID(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider, metrics CloneAttemptMetrics) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, CloneAttemptMetrics, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "1.findCheckpointAndTemplate")
 	start := time.Now()
-
-	// Try to get checkpoint from cache first
 	var checkpoint *v1alpha1.Checkpoint
 	retryFunc := utils.RetryIfContextNotCanceled(ctx)
 	err := retry.OnError(utils.CacheBackoff, func(err error) bool {
@@ -310,25 +313,23 @@ func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxO
 		log.Error(err, "checkpoint not found in cache")
 		return nil, nil, metrics, err
 	}
-
-	// Try to get template from cache first
+	if checkpoint.Labels[v1alpha1.CheckpointLabelFork] == v1alpha1.True && !opts.AllowForkCheckpoint {
+		return nil, nil, metrics, claim.TerminalValidationError{Err: managererrors.NewError(managererrors.ErrorBadRequest, "fork checkpoint %s is internal", opts.CheckPointID)}
+	}
 
 	key := client.ObjectKey{Namespace: checkpoint.Namespace, Name: checkpoint.Name}
 	template := &v1alpha1.SandboxTemplate{}
-	err = utils.GetFromInformerOrApiServer(ctx, template, key, cache.GetClient(), cache.GetAPIReader())
-	if err != nil {
+	if err := utils.GetFromInformerOrApiServer(ctx, template, key, cache.GetClient(), cache.GetAPIReader()); err != nil {
 		log.Error(err, "failed to get sandbox template", "key", key)
 		return nil, nil, metrics, err
 	}
-
 	metrics.GetTemplate = time.Since(start)
 	metrics.Total += metrics.GetTemplate
-	log.Info("checkpoint and template found", "cost", metrics.GetTemplate, "template", klog.KObj(template), "checkpoint", klog.KObj(checkpoint))
 	return template, checkpoint, metrics, nil
 }
 
 // findCheckpointForDelete locates a checkpoint by status.checkpointId for
-// deletion. Unlike findCheckpointAndTemplateById it retries cache misses
+// deletion. Unlike findCheckpointAndTemplateByID it retries cache misses
 // briefly and tolerates a missing SandboxTemplate.
 func findCheckpointForDelete(ctx context.Context, cache infracache.Provider, namespace, checkpointID string) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", checkpointID, "namespace", namespace)
@@ -639,12 +640,28 @@ func CreateCheckpoint(ctx context.Context, sbx *v1alpha1.Sandbox, cache infracac
 	if len(validation.IsValidLabelValue(sbx.Name)) == 0 {
 		cpLabels[v1alpha1.CheckpointLabelSandboxName] = sbx.Name
 	}
+	if opts.Fork {
+		cpLabels[v1alpha1.CheckpointLabelFork] = v1alpha1.True
+	}
+	initRuntimeRequest := sbx.Annotations[v1alpha1.AnnotationInitRuntimeRequest]
+	if opts.Fork && initRuntimeRequest != "" {
+		initRuntimeOpts := config.InitRuntimeOptions{}
+		if err := json.Unmarshal([]byte(initRuntimeRequest), &initRuntimeOpts); err != nil {
+			return "", fmt.Errorf("unmarshal source init runtime request for fork: %w", err)
+		}
+		initRuntimeOpts.AccessToken = ""
+		encoded, err := json.Marshal(initRuntimeOpts)
+		if err != nil {
+			return "", fmt.Errorf("marshal fork init runtime request: %w", err)
+		}
+		initRuntimeRequest = string(encoded)
+	}
 	cp := &v1alpha1.Checkpoint{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName: sbx.Name + "-",
 			Namespace:    sbx.Namespace,
 			Annotations: map[string]string{
-				v1alpha1.AnnotationInitRuntimeRequest: sbx.Annotations[v1alpha1.AnnotationInitRuntimeRequest],
+				v1alpha1.AnnotationInitRuntimeRequest: initRuntimeRequest,
 				v1alpha1.AnnotationOwner:              sbx.Annotations[v1alpha1.AnnotationOwner],
 				v1alpha1.AnnotationSandboxID:          sandboxID,
 			},
@@ -655,6 +672,9 @@ func CreateCheckpoint(ctx context.Context, sbx *v1alpha1.Sandbox, cache infracac
 			KeepRunning:      opts.KeepRunning,
 			TtlAfterFinished: opts.TTL,
 		},
+	}
+	if opts.Fork {
+		cp.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(sbx, v1alpha1.GroupVersion.WithKind("Sandbox"))}
 	}
 	if len(opts.PersistentContents) > 0 {
 		cp.Spec.PersistentContents = opts.PersistentContents
@@ -821,5 +841,6 @@ func AsCheckpointInfo(cp *v1alpha1.Checkpoint) infra.CheckpointInfo {
 		CheckpointID:      cp.Status.CheckpointId,
 		SandboxID:         cp.Annotations[v1alpha1.AnnotationSandboxID],
 		CreationTimestamp: cp.CreationTimestamp.Format(time.RFC3339),
+		Fork:              cp.Labels[v1alpha1.CheckpointLabelFork] == v1alpha1.True,
 	}
 }

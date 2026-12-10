@@ -50,7 +50,7 @@ func (sc *Controller) CreateVolume(r *http.Request) (web.ApiResponse[*models.Vol
 	if user == nil {
 		return web.ApiResponse[*models.Volume]{}, &web.ApiError{
 			Code:    http.StatusUnauthorized,
-			Message: "User is empty",
+			Message: missingUserMessage,
 		}
 	}
 	namespace := sc.getNamespaceOfUser(user)
@@ -244,7 +244,7 @@ func (sc *Controller) ListVolumes(r *http.Request) (web.ApiResponse[[]*models.Vo
 	if user == nil {
 		return web.ApiResponse[[]*models.Volume]{}, &web.ApiError{
 			Code:    http.StatusUnauthorized,
-			Message: "User is empty",
+			Message: missingUserMessage,
 		}
 	}
 	namespace := sc.getNamespaceOfUser(user)
@@ -284,7 +284,7 @@ func (sc *Controller) GetVolume(r *http.Request) (web.ApiResponse[*models.Volume
 	if user == nil {
 		return web.ApiResponse[*models.Volume]{}, &web.ApiError{
 			Code:    http.StatusUnauthorized,
-			Message: "User is empty",
+			Message: missingUserMessage,
 		}
 	}
 	namespace := sc.getNamespaceOfUser(user)
@@ -346,7 +346,7 @@ func (sc *Controller) ConnectVolume(r *http.Request) (web.ApiResponse[*models.Vo
 	if user == nil {
 		return web.ApiResponse[*models.Volume]{}, &web.ApiError{
 			Code:    http.StatusUnauthorized,
-			Message: "User is empty",
+			Message: missingUserMessage,
 		}
 	}
 
@@ -412,7 +412,7 @@ func (sc *Controller) DeleteVolume(r *http.Request) (web.ApiResponse[struct{}], 
 	if user == nil {
 		return web.ApiResponse[struct{}]{}, &web.ApiError{
 			Code:    http.StatusUnauthorized,
-			Message: "User is empty",
+			Message: missingUserMessage,
 		}
 	}
 	namespace := sc.getNamespaceOfUser(user)

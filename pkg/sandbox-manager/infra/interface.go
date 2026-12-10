@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	v1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/identity"
 	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
@@ -241,6 +242,7 @@ type Infrastructure interface {
 	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions) (Sandbox, ClaimMetrics, error)
 	CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (Sandbox, CloneMetrics, error)
 	DeleteCheckpoint(ctx context.Context, opts DeleteCheckpointOptions) error
+	DeleteForkCheckpoint(ctx context.Context, namespace, sandboxUID, checkpointID string) error
 	CreateVolume(ctx context.Context, opts CreateVolumeOptions) (*VolumeInfo, error)
 	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]*VolumeInfo, error)
 	// GetVolume resolves a volume by its ID in the given namespace. UserID is
@@ -288,6 +290,8 @@ type Sandbox interface {
 	SetPodAnnotations(annotations map[string]string)
 	GetPodAnnotations() map[string]string
 	SetTimeout(opts timeout.Options)
+	GetAutoPausePolicy() *v1alpha1.AutoPausePolicy
+	SetAutoPausePolicy(policy *v1alpha1.AutoPausePolicy)
 	// EnableWakeOnIngressTraffic arms the wake-on-ingress-traffic resume rule
 	// on the sandbox spec. A positive pauseTimeout becomes the rule's
 	// PauseTimeout so a traffic wake re-arms auto-pause with it; a
@@ -305,6 +309,9 @@ type Sandbox interface {
 	InplaceRefresh(ctx context.Context, deepcopy bool) error           // Update the Sandbox resource object to the latest
 	CSIMount(ctx context.Context, driver string, request string) error // request is string config for csi.NodePublishVolumeRequest
 	CreateCheckpoint(ctx context.Context, opts CreateCheckpointOptions) (string, error)
+	// AcquireCheckpointLock refreshes the Sandbox to the object returned by the API server on success.
+	AcquireCheckpointLock(ctx context.Context, opts CheckpointLockOptions) (v1alpha1.CheckpointLock, error)
+	ReleaseCheckpointLock(ctx context.Context, lock v1alpha1.CheckpointLock) error
 	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error // Create TrafficPolicy CR for the sandbox
 	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error // Update (replace) existing TrafficPolicy CR with new config
 	SelectNetworkPolicy(ctx context.Context) (*SandboxNetworkConfig, error)      // Query current TrafficPolicy CR and return the effective config
@@ -321,4 +328,5 @@ type CheckpointInfo struct {
 	SandboxID         string
 	CheckpointID      string
 	CreationTimestamp string
+	Fork              bool
 }

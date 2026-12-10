@@ -64,6 +64,7 @@ func (sc *Controller) registerRoutes() {
 	web.RegisterRoute(sc.handleBusiness, http.MethodPost, adapters.CustomPrefix+"/api/sandboxes/{sandboxID}/traffic-access-token", sc.RefreshTrafficAccessToken, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodPost, "/sandboxes/{sandboxID}/timeout", sc.SetSandboxTimeout, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodPost, "/sandboxes/{sandboxID}/snapshots", sc.CreateSnapshot, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPost, "/sandboxes/{sandboxID}/fork", sc.ForkSandbox, traceOperation(traceOpFork), sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodGet, "/snapshots", sc.ListSnapshots, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodGet, "/templates", sc.ListTemplates, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodGet, "/templates/{templateID}", sc.GetTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
@@ -138,6 +139,7 @@ const (
 	traceOpPause  = "pause"
 	traceOpResume = "resume"
 	traceOpKill   = "kill"
+	traceOpFork   = "fork"
 )
 
 // traceOperation returns a middleware that overrides the trace operation
@@ -370,6 +372,8 @@ func (sc *Controller) validateTeamNamespace(ctx context.Context, teamName string
 
 	return nil
 }
+
+const missingUserMessage = "User is empty"
 
 func GetUserFromContext(ctx context.Context) *models.CreatedTeamAPIKey {
 	value := ctx.Value(userContextKey)
