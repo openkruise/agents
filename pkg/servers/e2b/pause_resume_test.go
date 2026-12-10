@@ -454,35 +454,67 @@ func waitForResumeUpdate(controller *Controller, waitForResumeHook bool) WhenFun
 
 func TestParseConnectSandboxRequest(t *testing.T) {
 	const maxTimeout = 3600
-	parseV1 := parseConnectSandboxRequest
-	parseV2 := parseConnectSandboxV2Request
-	tests := []struct {
+	v1Tests := []struct {
 		name       string
 		body       string
-		nilBody    bool
 		parse      func(*http.Request, int) (models.SetTimeoutRequest, *web.ApiError)
 		want       int
 		wantCode   int
 		wantSubstr string
 	}{
-		{name: "v1 timeout", body: `{"timeout":30}`, parse: parseV1, want: 30},
-		{name: "v1 missing timeout", body: `{}`, parse: parseV1, wantCode: http.StatusBadRequest, wantSubstr: "timeout should between 0 and 3600"},
-		{name: "v1 empty body", body: ``, parse: parseV1, wantCode: http.StatusBadRequest, wantSubstr: "EOF"},
-		{name: "v1 invalid json", body: `{`, parse: parseV1, wantCode: http.StatusBadRequest, wantSubstr: "unexpected EOF"},
-		{name: "v1 zero timeout", body: `{"timeout":0}`, parse: parseV1, wantCode: http.StatusBadRequest, wantSubstr: "timeout should between 0 and 3600"},
-		{name: "v1 negative timeout", body: `{"timeout":-1}`, parse: parseV1, wantCode: http.StatusBadRequest, wantSubstr: "timeout should between 0 and 3600"},
-		{name: "v1 memory false ignored", body: `{"timeout":30,"memory":false}`, parse: parseV1, want: 30},
-		{name: "v2 omitted timeout", body: `{}`, parse: parseV2, want: models.DefaultTimeoutSeconds},
-		{name: "v2 empty body", body: ``, parse: parseV2, want: models.DefaultTimeoutSeconds},
-		{name: "v2 nil body", nilBody: true, parse: parseV2, want: models.DefaultTimeoutSeconds},
-		{name: "v2 explicit timeout", body: `{"timeout":60}`, parse: parseV2, want: 60},
-		{name: "v2 memory true defaults timeout", body: `{"memory":true}`, parse: parseV2, want: models.DefaultTimeoutSeconds},
-		{name: "v2 memory false ignored", body: `{"memory":false}`, parse: parseV2, want: models.DefaultTimeoutSeconds},
-		{name: "v2 zero timeout", body: `{"timeout":0}`, parse: parseV2, wantCode: http.StatusBadRequest, wantSubstr: "timeout should between 1 and 3600"},
-		{name: "v2 above max", body: `{"timeout":3601}`, parse: parseV2, wantCode: http.StatusBadRequest, wantSubstr: "timeout should between 1 and 3600"},
-		{name: "v2 invalid json", body: `{`, parse: parseV2, wantCode: http.StatusBadRequest, wantSubstr: "unexpected EOF"},
+		{name: "v1 timeout", body: `{"timeout":30}`, parse: parseConnectSandboxRequest, want: 30},
+		{name: "v1 missing timeout", body: `{}`, parse: parseConnectSandboxRequest, wantCode: http.StatusBadRequest, wantSubstr: "timeout should between 0 and 3600"},
+		{name: "v1 empty body", body: ``, parse: parseConnectSandboxRequest, wantCode: http.StatusBadRequest, wantSubstr: "EOF"},
+		{name: "v1 invalid json", body: `{`, parse: parseConnectSandboxRequest, wantCode: http.StatusBadRequest, wantSubstr: "unexpected EOF"},
+		{name: "v1 zero timeout", body: `{"timeout":0}`, parse: parseConnectSandboxRequest, wantCode: http.StatusBadRequest, wantSubstr: "timeout should between 0 and 3600"},
+		{name: "v1 negative timeout", body: `{"timeout":-1}`, parse: parseConnectSandboxRequest, wantCode: http.StatusBadRequest, wantSubstr: "timeout should between 0 and 3600"},
+		{name: "v1 memory false ignored", body: `{"timeout":30,"memory":false}`, parse: parseConnectSandboxRequest, want: 30},
+		{name: "v1 ignores v2 resource fields", body: `{"timeout":30,"memoryMB":512,"cpuCount":2}`, parse: parseConnectSandboxRequest, want: 30},
 	}
-	for _, tt := range tests {
+	for _, tt := range v1Tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/sandboxes/sbx/connect", strings.NewReader(tt.body))
+			got, apiErr := tt.parse(req, maxTimeout)
+			if tt.wantSubstr != "" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tt.wantCode, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tt.wantSubstr)
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Equal(t, tt.want, got.TimeoutSeconds)
+		})
+	}
+
+	v2Tests := []struct {
+		name         string
+		body         string
+		nilBody      bool
+		parse        func(*http.Request, int) (models.ConnectSandboxRequest, *web.ApiError)
+		want         int
+		wantMemoryMB *int
+		wantCPUCount *int
+		wantCode     int
+		wantSubstr   string
+	}{
+		{name: "v2 omitted timeout", body: `{}`, parse: parseConnectSandboxV2Request, want: models.DefaultTimeoutSeconds},
+		{name: "v2 empty body", body: ``, parse: parseConnectSandboxV2Request, want: models.DefaultTimeoutSeconds},
+		{name: "v2 nil body", nilBody: true, parse: parseConnectSandboxV2Request, want: models.DefaultTimeoutSeconds},
+		{name: "v2 explicit timeout", body: `{"timeout":60}`, parse: parseConnectSandboxV2Request, want: 60},
+		{name: "v2 memory true defaults timeout", body: `{"memory":true}`, parse: parseConnectSandboxV2Request, want: models.DefaultTimeoutSeconds},
+		{name: "v2 memory false ignored", body: `{"memory":false}`, parse: parseConnectSandboxV2Request, want: models.DefaultTimeoutSeconds},
+		{name: "v2 memoryMB and cpuCount with default timeout", body: `{"memoryMB":512,"cpuCount":2}`, parse: parseConnectSandboxV2Request, want: models.DefaultTimeoutSeconds, wantMemoryMB: ptr.To(512), wantCPUCount: ptr.To(2)},
+		{name: "v2 memoryMB below minimum", body: `{"memoryMB":64}`, parse: parseConnectSandboxV2Request, wantCode: http.StatusBadRequest, wantSubstr: "memoryMB must be between"},
+		{name: "v2 memoryMB zero", body: `{"memoryMB":0}`, parse: parseConnectSandboxV2Request, wantCode: http.StatusBadRequest, wantSubstr: "memoryMB must be between"},
+		{name: "v2 cpuCount zero", body: `{"cpuCount":0}`, parse: parseConnectSandboxV2Request, wantCode: http.StatusBadRequest, wantSubstr: "cpuCount must be between"},
+		{name: "v2 cpuCount negative", body: `{"cpuCount":-1}`, parse: parseConnectSandboxV2Request, wantCode: http.StatusBadRequest, wantSubstr: "cpuCount must be between"},
+		{name: "v2 memoryMB non-integer rejected", body: `{"timeout":30,"memoryMB":"512"}`, parse: parseConnectSandboxV2Request, wantCode: http.StatusBadRequest, wantSubstr: "cannot unmarshal"},
+		{name: "v2 cpuCount non-integer rejected", body: `{"timeout":30,"cpuCount":2.5}`, parse: parseConnectSandboxV2Request, wantCode: http.StatusBadRequest, wantSubstr: "cannot unmarshal"},
+		{name: "v2 zero timeout", body: `{"timeout":0}`, parse: parseConnectSandboxV2Request, wantCode: http.StatusBadRequest, wantSubstr: "timeout should between 1 and 3600"},
+		{name: "v2 above max", body: `{"timeout":3601}`, parse: parseConnectSandboxV2Request, wantCode: http.StatusBadRequest, wantSubstr: "timeout should between 1 and 3600"},
+		{name: "v2 invalid json", body: `{`, parse: parseConnectSandboxV2Request, wantCode: http.StatusBadRequest, wantSubstr: "unexpected EOF"},
+	}
+	for _, tt := range v2Tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var req *http.Request
 			if tt.nilBody {
@@ -500,6 +532,49 @@ func TestParseConnectSandboxRequest(t *testing.T) {
 			}
 			require.Nil(t, apiErr)
 			assert.Equal(t, tt.want, got.TimeoutSeconds)
+			assert.Equal(t, tt.wantMemoryMB, got.MemoryMB)
+			assert.Equal(t, tt.wantCPUCount, got.CPUCount)
+		})
+	}
+}
+
+// TestParseConnectSandboxRequest_V1IgnoresV2Fields proves legacy v1 connect
+// backward compatibility: v1 decodes only models.SetTimeoutRequest, so
+// v2-only memoryMB/cpuCount fields are ignored whatever their JSON type,
+// while v2 strictly decodes and validates the same bodies.
+func TestParseConnectSandboxRequest_V1IgnoresV2Fields(t *testing.T) {
+	const maxTimeout = 3600
+	tests := []struct {
+		name         string
+		body         string
+		wantV2Code   int
+		wantMemoryMB *int
+		wantCPUCount *int
+	}{
+		{name: "integer v2 fields", body: `{"timeout":30,"memoryMB":512,"cpuCount":2}`, wantMemoryMB: ptr.To(512), wantCPUCount: ptr.To(2)},
+		{name: "string v2 fields", body: `{"timeout":30,"memoryMB":"512","cpuCount":"2"}`, wantV2Code: http.StatusBadRequest},
+		{name: "fractional v2 fields", body: `{"timeout":30,"memoryMB":512.5,"cpuCount":2.5}`, wantV2Code: http.StatusBadRequest},
+		{name: "arbitrary v2 fields", body: `{"timeout":30,"memoryMB":true,"cpuCount":{"cores":2}}`, wantV2Code: http.StatusBadRequest},
+		{name: "out of range v2 fields ignored by v1", body: `{"timeout":30,"memoryMB":64,"cpuCount":0}`, wantV2Code: http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v1Req := httptest.NewRequest(http.MethodPost, "/sandboxes/sbx/connect", strings.NewReader(tt.body))
+			gotV1, apiErr := parseConnectSandboxRequest(v1Req, maxTimeout)
+			require.Nil(t, apiErr)
+			assert.Equal(t, 30, gotV1.TimeoutSeconds)
+
+			v2Req := httptest.NewRequest(http.MethodPost, "/v2/sandboxes/sbx/connect", strings.NewReader(tt.body))
+			gotV2, apiErr := parseConnectSandboxV2Request(v2Req, maxTimeout)
+			if tt.wantV2Code != 0 {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tt.wantV2Code, apiErr.Code)
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Equal(t, 30, gotV2.TimeoutSeconds)
+			assert.Equal(t, tt.wantMemoryMB, gotV2.MemoryMB)
+			assert.Equal(t, tt.wantCPUCount, gotV2.CPUCount)
 		})
 	}
 }
@@ -1689,6 +1764,282 @@ func TestComputeTimeoutOptions(t *testing.T) {
 				assert.Equal(t, *tt.wantPause, got.PauseTime)
 			}
 			assert.Equal(t, tt.wantShutdown, got.ShutdownTime)
+		})
+	}
+}
+
+func TestParseResumeSandboxRequest(t *testing.T) {
+	const maxTimeout = 3600
+	tests := []struct {
+		name         string
+		body         string
+		wantTimeout  int
+		wantMemoryMB *int
+		wantCode     int
+		wantSubstr   string
+	}{
+		{name: "timeout only", body: `{"timeout":300}`, wantTimeout: 300},
+		{name: "timeout with memoryMB", body: `{"timeout":300,"memoryMB":512}`, wantTimeout: 300, wantMemoryMB: ptr.To(512)},
+		{name: "memoryMB below minimum", body: `{"timeout":300,"memoryMB":64}`, wantCode: http.StatusBadRequest, wantSubstr: "memoryMB must be between"},
+		{name: "memoryMB zero", body: `{"timeout":300,"memoryMB":0}`, wantCode: http.StatusBadRequest, wantSubstr: "memoryMB must be between"},
+		{name: "fractional memoryMB", body: `{"timeout":300,"memoryMB":128.5}`, wantCode: http.StatusBadRequest, wantSubstr: "memoryMB must be an integer"},
+		{name: "negative timeout keeps 500", body: `{"timeout":-1}`, wantCode: http.StatusInternalServerError, wantSubstr: "timeout should between"},
+		{name: "invalid json keeps 500", body: `{`, wantCode: http.StatusInternalServerError, wantSubstr: "EOF"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/sandboxes/sbx/resume", strings.NewReader(tt.body))
+			got, apiErr := parseResumeSandboxRequest(req, maxTimeout)
+			if tt.wantSubstr != "" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tt.wantCode, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tt.wantSubstr)
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Equal(t, tt.wantTimeout, got.TimeoutSeconds)
+			assert.Equal(t, tt.wantMemoryMB, got.MemoryMB)
+		})
+	}
+}
+
+func TestResumeSandbox_MemoryMB(t *testing.T) {
+	tests := []struct {
+		name          string
+		poolMemory    string
+		memoryMB      *int
+		wantCode      int
+		wantErrSubstr string
+	}{
+		{
+			name:       "matching paused memory succeeds",
+			poolMemory: "512Mi",
+			memoryMB:   ptr.To(512),
+			wantCode:   http.StatusNoContent,
+		},
+		{
+			name:          "smaller than paused memory returns 400",
+			poolMemory:    "512Mi",
+			memoryMB:      ptr.To(256),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "at least the paused sandbox's memoryMB (512)",
+		},
+		{
+			name:          "non-128 MiB step returns 400",
+			poolMemory:    "512Mi",
+			memoryMB:      ptr.To(600),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "in steps of 128 MiB",
+		},
+		{
+			name:          "upscale on resume unsupported returns 400",
+			poolMemory:    "512Mi",
+			memoryMB:      ptr.To(1024),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "resizing memoryMB from 512 to 1024 on resume is not supported",
+		},
+		{
+			name:          "below minimum returns 400",
+			poolMemory:    "512Mi",
+			memoryMB:      ptr.To(64),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "memoryMB must be between",
+		},
+		{
+			name:          "unconfigured memory sandbox returns 400",
+			poolMemory:    "",
+			memoryMB:      ptr.To(256),
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "has no memory resource configured",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, fc, teardown := Setup(t)
+			defer teardown()
+			user := adminTestUser()
+			templateName := "resume-memory-mb-tmpl"
+
+			cleanup := CreateSandboxPool(t, controller, templateName, 1, CreateSandboxPoolOptions{
+				CPURequest: "2",
+				Memory:     tt.poolMemory,
+			})
+			defer cleanup()
+
+			createResp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+				TemplateID: templateName,
+				Metadata: map[string]string{
+					models.ExtensionKeySkipInitRuntime: agentsv1alpha1.True,
+				},
+			}, nil, user))
+			require.Nil(t, apiErr)
+
+			EnableWaitSim(t, controller, createResp.Body.SandboxID)
+			pauseSandboxHelper(t, controller, fc, createResp.Body.SandboxID, false, false, user)
+
+			if tt.wantErrSubstr == "" {
+				go UpdateSandboxWhen(t, fc, createResp.Body.SandboxID, waitForResumeUpdate(controller, true),
+					DoSetSandboxStatus(agentsv1alpha1.SandboxRunning, "", metav1.ConditionTrue))
+			}
+
+			resp, apiErr := controller.ResumeSandbox(NewRequest(t, nil, models.ResumeSandboxRequest{
+				TimeoutSeconds: 300,
+				MemoryMB:       tt.memoryMB,
+			}, map[string]string{
+				"sandboxID": createResp.Body.SandboxID,
+			}, user))
+
+			if tt.wantErrSubstr != "" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tt.wantCode, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tt.wantErrSubstr)
+				// Ensure the sandbox was not resumed on error.
+				sbx := GetSandbox(t, createResp.Body.SandboxID, fc)
+				assert.True(t, sbx.Spec.Paused)
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Equal(t, tt.wantCode, resp.Code)
+		})
+	}
+}
+
+func TestConnectSandboxV2_MemoryMBAndCPUCount(t *testing.T) {
+	tests := []struct {
+		name          string
+		paused        bool
+		body          map[string]any
+		wantCode      int
+		wantMemoryMB  int64
+		wantCPUCount  int64
+		wantErrSubstr string
+	}{
+		{
+			name:         "running sandbox ignores valid memoryMB and cpuCount",
+			paused:       false,
+			body:         map[string]any{"memoryMB": 1024, "cpuCount": 4},
+			wantCode:     http.StatusOK,
+			wantMemoryMB: 512,
+			wantCPUCount: 2,
+		},
+		{
+			name:          "running sandbox rejects schema-invalid memoryMB",
+			paused:        false,
+			body:          map[string]any{"memoryMB": 64},
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "memoryMB must be between",
+		},
+		{
+			name:          "running sandbox rejects schema-invalid cpuCount",
+			paused:        false,
+			body:          map[string]any{"cpuCount": 0},
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "cpuCount must be between",
+		},
+		{
+			name:         "paused sandbox with omitted fields resumes normally",
+			paused:       true,
+			body:         map[string]any{},
+			wantCode:     http.StatusCreated,
+			wantMemoryMB: 512,
+			wantCPUCount: 2,
+		},
+		{
+			name:         "paused sandbox with matching memoryMB and cpuCount resumes",
+			paused:       true,
+			body:         map[string]any{"memoryMB": 512, "cpuCount": 2},
+			wantCode:     http.StatusCreated,
+			wantMemoryMB: 512,
+			wantCPUCount: 2,
+		},
+		{
+			name:          "paused sandbox rejects smaller memoryMB",
+			paused:        true,
+			body:          map[string]any{"memoryMB": 256},
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "at least the paused sandbox's memoryMB (512)",
+		},
+		{
+			name:          "paused sandbox rejects non-128 MiB step memoryMB",
+			paused:        true,
+			body:          map[string]any{"memoryMB": 600},
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "in steps of 128 MiB",
+		},
+		{
+			name:          "paused sandbox rejects memoryMB upscale on resume",
+			paused:        true,
+			body:          map[string]any{"memoryMB": 1024},
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "resizing memoryMB from 512 to 1024 on resume is not supported",
+		},
+		{
+			name:          "paused sandbox rejects mismatched cpuCount on resume",
+			paused:        true,
+			body:          map[string]any{"cpuCount": 4},
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "resizing cpuCount from 2 to 4 on resume is not supported",
+		},
+		{
+			name:          "paused sandbox rejects matching memoryMB with mismatched cpuCount",
+			paused:        true,
+			body:          map[string]any{"memoryMB": 512, "cpuCount": 4},
+			wantCode:      http.StatusBadRequest,
+			wantErrSubstr: "resizing cpuCount from 2 to 4 on resume is not supported",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, fc, teardown := Setup(t)
+			defer teardown()
+			user := adminTestUser()
+			templateName := "connect-v2-resources-tmpl"
+
+			cleanup := CreateSandboxPool(t, controller, templateName, 1, CreateSandboxPoolOptions{
+				CPURequest: "2",
+				Memory:     "512Mi",
+			})
+			defer cleanup()
+
+			createResp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+				TemplateID: templateName,
+				Metadata: map[string]string{
+					models.ExtensionKeySkipInitRuntime: agentsv1alpha1.True,
+				},
+			}, nil, user))
+			require.Nil(t, apiErr)
+
+			EnableWaitSim(t, controller, createResp.Body.SandboxID)
+			if tt.paused {
+				pauseSandboxHelper(t, controller, fc, createResp.Body.SandboxID, false, false, user)
+				if tt.wantErrSubstr == "" {
+					go UpdateSandboxWhen(t, fc, createResp.Body.SandboxID, waitForResumeUpdate(controller, true),
+						DoSetSandboxStatus(agentsv1alpha1.SandboxRunning, "", metav1.ConditionTrue))
+				}
+			}
+
+			resp, apiErr := controller.ConnectSandboxV2(NewRequest(t, nil, tt.body, map[string]string{
+				"sandboxID": createResp.Body.SandboxID,
+			}, user))
+
+			if tt.wantErrSubstr != "" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tt.wantCode, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tt.wantErrSubstr)
+				if tt.paused {
+					sbx := GetSandbox(t, createResp.Body.SandboxID, fc)
+					assert.True(t, sbx.Spec.Paused)
+				}
+				return
+			}
+
+			require.Nil(t, apiErr)
+			require.Equal(t, tt.wantCode, resp.Code)
+			require.NotNil(t, resp.Body)
+			assert.Equal(t, tt.wantMemoryMB, resp.Body.MemoryMB)
+			assert.Equal(t, tt.wantCPUCount, resp.Body.CPUCount)
 		})
 	}
 }

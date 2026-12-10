@@ -77,6 +77,7 @@ type SandboxAutoResumeConfig struct {
 type NewSandboxRequest struct {
 	TemplateID string `json:"templateID"`
 	Timeout    int    `json:"timeout,omitempty"`
+	MemoryMB   *int   `json:"memoryMB,omitempty"`
 	AutoPause  bool   `json:"autoPause,omitempty"`
 	// AutoPauseMemory is the wire field for lifecycle.onTimeout.keepMemory.
 	// An omitted value inherits the template's memory persistence policy.
@@ -198,6 +199,20 @@ type EnvVars map[string]string
 
 type SetTimeoutRequest struct {
 	TimeoutSeconds int `json:"timeout"`
+}
+
+// ResumeSandboxRequest represents a request to POST /sandboxes/{sandboxID}/resume.
+type ResumeSandboxRequest struct {
+	TimeoutSeconds int  `json:"timeout"`
+	MemoryMB       *int `json:"memoryMB,omitempty"`
+}
+
+// ConnectSandboxRequest represents a parsed request to connect to a sandbox.
+// MemoryMB and CPUCount are populated only on POST /v2/sandboxes/{sandboxID}/connect.
+type ConnectSandboxRequest struct {
+	TimeoutSeconds int  `json:"timeout"`
+	MemoryMB       *int `json:"memoryMB,omitempty"`
+	CPUCount       *int `json:"cpuCount,omitempty"`
 }
 
 type NewSnapshotRequest struct {

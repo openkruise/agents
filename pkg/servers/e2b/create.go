@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 
@@ -148,19 +149,31 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 	}
 	log := klog.FromContext(ctx)
 	claimStart := time.Now()
+	namespace := sc.getNamespaceOfUser(user)
+
+	if apiErr := sc.validateCreateMemoryAgainstTemplate(ctx, namespace, request); apiErr != nil {
+		return web.ApiResponse[*models.Sandbox]{}, apiErr
+	}
 
 	// storageAuthAnnotation holds the annotation key-value pair built by the
 	// BuildStorageAuthAnnotation hook (populated later, captured by reference).
 	var storageAuthKey, storageAuthValue string
 
 	infraOpts := infra.ClaimSandboxOptions{
-		Namespace:         sc.getNamespaceOfUser(user),
+		Namespace:         namespace,
 		Template:          request.TemplateID,
 		User:              user.ID.String(),
 		ClaimTimeout:      resolveServerTimeout(request.Extensions.TimeoutSeconds),
 		MemoryPersistence: request.AutoPauseMemory,
 		AccessToken:       config.NewDefaultAccessToken(),
 		Modifier: func(sbx claim.Handle) error {
+			// A rolling pool update can still supply a sandbox from an older revision.
+			if request.MemoryMB != nil {
+				_, memoryMB, _ := e2bResource(sbx.GetResource())
+				if memoryMB != int64(*request.MemoryMB) {
+					return claim.NewError(claim.CodeBadRequest, "pooled sandbox memoryMB (%d) does not match requested memoryMB (%d)", memoryMB, *request.MemoryMB)
+				}
+			}
 			sc.basicSandboxCreateModifier(ctx, sbx, request)
 			sc.csiMountOptionsConfigRecord(ctx, sbx, request)
 			sc.injectStorageAuthAnnotation(sbx, storageAuthKey, storageAuthValue)
@@ -245,6 +258,12 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
 			Code:    http.StatusBadRequest,
 			Message: "InplaceUpdate is not supported for clone",
+		}
+	}
+	if request.MemoryMB != nil {
+		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: "memoryMB is not supported for clone",
 		}
 	}
 
@@ -383,6 +402,13 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 		}
 	}
 
+	if err := validateCreateMemoryMB(request); err != nil {
+		return request, &web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: err.Error(),
+		}
+	}
+
 	// Validate and build network config.
 	networkConfig, err := validateAndBuildNetworkConfig(request.Network)
 	if err != nil {
@@ -406,6 +432,54 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 	request.SecurityRulesJSON = securityRulesJSON
 
 	return request, nil
+}
+
+func validateCreateMemoryMB(request models.NewSandboxRequest) error {
+	if err := validateMemoryMBRange(request.MemoryMB); err != nil {
+		return err
+	}
+	if request.MemoryMB == nil {
+		return nil
+	}
+	if res := request.Extensions.InplaceUpdate.Resources; res != nil {
+		_, hasReq := res.Requests[corev1.ResourceMemory]
+		_, hasLim := res.Limits[corev1.ResourceMemory]
+		if hasReq || hasLim {
+			return fmt.Errorf("memoryMB cannot be combined with %s or %s",
+				models.ExtensionKeyClaimWithMemoryRequest, models.ExtensionKeyClaimWithMemoryLimit)
+		}
+	}
+	return nil
+}
+
+// validateCreateMemoryAgainstTemplate validates request.MemoryMB against the
+// template's configured memory. SandboxSet templates do not advertise
+// maxMemoryMB, so they are fixed-size: only memoryMB exactly matching the
+// template's memoryMB is accepted (without any in-place resize), and any
+// other value — smaller or larger — is rejected with HTTP 400 instead of
+// being silently dropped or applied as a resize.
+func (sc *Controller) validateCreateMemoryAgainstTemplate(ctx context.Context, namespace string, request models.NewSandboxRequest) *web.ApiError {
+	if request.MemoryMB == nil {
+		return nil
+	}
+	tmpl, err := sc.manager.GetTemplate(ctx, namespace, request.TemplateID)
+	if err != nil {
+		return mapInfraErrorToApiError(err)
+	}
+	reqMB := int64(*request.MemoryMB)
+	if tmpl.MemoryMB <= 0 {
+		return &web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: fmt.Sprintf("template %s has no memory resource configured; cannot apply memoryMB %d", request.TemplateID, reqMB),
+		}
+	}
+	if reqMB != tmpl.MemoryMB {
+		return &web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: fmt.Sprintf("memoryMB %d does not match template %s memoryMB (%d): template is fixed-size (no maxMemoryMB) and memory resizing is not supported", reqMB, request.TemplateID, tmpl.MemoryMB),
+		}
+	}
+	return nil
 }
 
 func (sc *Controller) basicSandboxCreateModifier(ctx context.Context, sbx claim.Handle, request models.NewSandboxRequest) {
