@@ -18,6 +18,8 @@ package core
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,8 +33,10 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/utils"
 )
 
 func reclaimTestScheme(t *testing.T) *runtime.Scheme {
@@ -447,4 +451,339 @@ func TestReclaimTimedOut(t *testing.T) {
 			}
 		})
 	}
+}
+
+func drainEvents(rec *record.FakeRecorder) []string {
+	var out []string
+	for {
+		select {
+		case e := <-rec.Events:
+			out = append(out, e)
+		default:
+			return out
+		}
+	}
+}
+
+func eventsContain(events []string, substr string) bool {
+	for _, e := range events {
+		if strings.Contains(e, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestReclaimControl_AdoptPooledPod_APIFailures drives every client failure the adopt
+// sequence can hit. Each has to surface as an error so the reconcile retries: a
+// swallowed failure leaves either a locked donor or a half-parented Pod behind. The
+// assertions also pin the ordering — what is already persisted when a step fails is
+// exactly what makes the crash-recovery paths above sufficient.
+func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
+	runtimes := []agentsv1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
+	ctx := context.Background()
+	errBoom := errors.New("boom")
+
+	build := func(t *testing.T, funcs *interceptor.Funcs, objs ...client.Object) client.Client {
+		t.Helper()
+		b := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).WithObjects(objs...)
+		if funcs != nil {
+			b = b.WithInterceptorFuncs(*funcs)
+		}
+		return b.Build()
+	}
+	failPatch := func(kind func(client.Object) bool) *interceptor.Funcs {
+		return &interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object,
+				patch client.Patch, opts ...client.PatchOption) error {
+				if kind(obj) {
+					return errBoom
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}
+	}
+	isPod := func(obj client.Object) bool { _, ok := obj.(*corev1.Pod); return ok }
+	isSandbox := func(obj client.Object) bool { _, ok := obj.(*agentsv1alpha1.Sandbox); return ok }
+
+	t.Run("a failed adoption marker aborts before the pod is touched", func(t *testing.T) {
+		donor, pod := reclaimDonor(runtimes)
+		box := reclaimBox(runtimes, true)
+		cli := build(t, failPatch(isSandbox), box, donor, pod)
+		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+
+		newStatus := box.Status.DeepCopy()
+		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: newStatus})
+		if err == nil || !strings.Contains(err.Error(), "failed to mark reclaim adoption") {
+			t.Fatalf("AdoptPooledPod() error = %v, want the marker write failure", err)
+		}
+		if adopted {
+			t.Error("AdoptPooledPod() adopted = true, want false")
+		}
+		untouched := &corev1.Pod{}
+		if err := cli.Get(ctx, client.ObjectKeyFromObject(pod), untouched); err != nil {
+			t.Fatalf("get pod: %v", err)
+		}
+		if ref := metav1.GetControllerOf(untouched); ref == nil || ref.Name != "donor" {
+			t.Errorf("pod controller = %+v, want the donor still owning it", ref)
+		}
+	})
+
+	t.Run("a failed pod reparent leaves the marker behind for recovery", func(t *testing.T) {
+		donor, pod := reclaimDonor(runtimes)
+		box := reclaimBox(runtimes, true)
+		cli := build(t, failPatch(isPod), box, donor, pod)
+		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+
+		newStatus := box.Status.DeepCopy()
+		_, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: newStatus})
+		if err == nil || !strings.Contains(err.Error(), "failed to reparent adopted pod") {
+			t.Fatalf("AdoptPooledPod() error = %v, want the reparent failure", err)
+		}
+		marked := &agentsv1alpha1.Sandbox{}
+		if err := cli.Get(ctx, client.ObjectKeyFromObject(box), marked); err != nil {
+			t.Fatalf("get sandbox: %v", err)
+		}
+		// A1 before A2 is what makes the retry able to notice and unwind this.
+		if got := marked.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]; got != donor.Name {
+			t.Errorf("marker = %q, want %q", got, donor.Name)
+		}
+		if newStatus.PodInfo.Name != "" {
+			t.Errorf("podInfo.name = %q, want it untouched", newStatus.PodInfo.Name)
+		}
+	})
+
+	t.Run("a failed donor delete is reported after the adoption is recorded", func(t *testing.T) {
+		donor, pod := reclaimDonor(runtimes)
+		box := reclaimBox(runtimes, true)
+		cli := build(t, &interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object,
+				opts ...client.DeleteOption) error {
+				return errBoom
+			},
+		}, box, donor, pod)
+		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+
+		newStatus := box.Status.DeepCopy()
+		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: newStatus})
+		if err == nil || !strings.Contains(err.Error(), "failed to orphan-delete reclaim donor") {
+			t.Fatalf("AdoptPooledPod() error = %v, want the donor delete failure", err)
+		}
+		if adopted {
+			t.Error("AdoptPooledPod() adopted = true, want false so the reconcile retries")
+		}
+		// A3 already ran: the Pod belongs to this sandbox, so the retry must delete
+		// the donor object and never re-parent anything again.
+		if newStatus.PodInfo.Name != pod.Name {
+			t.Errorf("podInfo.name = %q, want %q", newStatus.PodInfo.Name, pod.Name)
+		}
+		if newStatus.ReclaimCount != 1 {
+			t.Errorf("reclaimCount = %d, want 1", newStatus.ReclaimCount)
+		}
+	})
+
+	t.Run("a failed marker clear during recovery is reported", func(t *testing.T) {
+		donor, pod := reclaimDonor(runtimes)
+		box := reclaimBox(runtimes, true)
+		box.Annotations = map[string]string{agentsv1alpha1.AnnotationReclaimAdoptedFrom: donor.Name}
+		// The donor still names this sandbox as its owner, which is what makes
+		// recovery delete it instead of leaving a name it cannot verify alone.
+		// This path is only reachable through recovery: on a successful adoption
+		// recordAdoption already dropped the marker in memory, so clearAdoptionMarker
+		// has nothing left to patch.
+		donor.Annotations = map[string]string{agentsv1alpha1.AnnotationOwner: box.Name}
+		cli := build(t, &interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object,
+				patch client.Patch, opts ...client.PatchOption) error {
+				if isSandbox(obj) {
+					return errBoom
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}, box, donor, pod)
+		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+
+		_, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
+		if err == nil || !strings.Contains(err.Error(), "failed to clear reclaim marker") {
+			t.Fatalf("AdoptPooledPod() error = %v, want the marker clear failure", err)
+		}
+	})
+
+	t.Run("a failing pool listing is reported", func(t *testing.T) {
+		donor, pod := reclaimDonor(runtimes)
+		box := reclaimBox(runtimes, true)
+		cli := build(t, &interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
+				opts ...client.ListOption) error {
+				if _, ok := list.(*agentsv1alpha1.SandboxList); ok {
+					return errBoom
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}, box, donor, pod)
+		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+
+		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
+		if err == nil {
+			t.Fatal("AdoptPooledPod() error = nil, want the listing failure")
+		}
+		if adopted {
+			t.Error("AdoptPooledPod() adopted = true, want false")
+		}
+	})
+
+	t.Run("a lost donor lock is reported rather than treated as no stock", func(t *testing.T) {
+		donor, pod := reclaimDonor(runtimes)
+		box := reclaimBox(runtimes, true)
+		cli := build(t, &interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object,
+				opts ...client.UpdateOption) error {
+				if isSandbox(obj) {
+					return errBoom
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}, box, donor, pod)
+		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+
+		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
+		if err == nil {
+			t.Fatal("AdoptPooledPod() error = nil, want the lock failure")
+		}
+		if adopted || IsReclaimNoStock(err) {
+			t.Errorf("AdoptPooledPod() = (%v, %v), want a retryable failure", adopted, err)
+		}
+	})
+
+	t.Run("an elapsed reclaim timeout falls back without consulting the pool", func(t *testing.T) {
+		box := reclaimBox(runtimes, true)
+		for i := range box.Status.Conditions {
+			if box.Status.Conditions[i].Type == string(agentsv1alpha1.SandboxConditionResumed) {
+				box.Status.Conditions[i].LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
+			}
+		}
+		rec := record.NewFakeRecorder(20)
+		cli := build(t, nil, box)
+		control := NewReclaimControl(cli, rec)
+
+		newStatus := box.Status.DeepCopy()
+		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: newStatus})
+		if err != nil {
+			t.Fatalf("AdoptPooledPod() unexpected error = %v", err)
+		}
+		if adopted {
+			t.Error("AdoptPooledPod() adopted = true, want the cold-start fallback")
+		}
+		if !eventsContain(drainEvents(rec), agentsv1alpha1.SandboxResumeReasonReclaimTimeout) {
+			t.Error("expected a ReclaimTimeout warning event")
+		}
+	})
+
+	t.Run("recovery reports a failed donor read", func(t *testing.T) {
+		donor, pod := reclaimDonor(runtimes)
+		box := reclaimBox(runtimes, true)
+		box.Annotations = map[string]string{agentsv1alpha1.AnnotationReclaimAdoptedFrom: donor.Name}
+		cli := build(t, &interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
+				obj client.Object, opts ...client.GetOption) error {
+				if isSandbox(obj) && key.Name == donor.Name {
+					return errBoom
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}, box, donor, pod)
+		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+
+		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
+		if err == nil || !strings.Contains(err.Error(), "failed to read reclaim donor") {
+			t.Fatalf("AdoptPooledPod() error = %v, want the donor read failure", err)
+		}
+		if adopted {
+			t.Error("AdoptPooledPod() adopted = true, want false")
+		}
+	})
+
+	t.Run("recovery reports a failed donor delete", func(t *testing.T) {
+		donor, pod := reclaimDonor(runtimes)
+		box := reclaimBox(runtimes, true)
+		box.Annotations = map[string]string{agentsv1alpha1.AnnotationReclaimAdoptedFrom: donor.Name}
+		donor.Annotations = map[string]string{agentsv1alpha1.AnnotationOwner: box.Name}
+		cli := build(t, &interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object,
+				opts ...client.DeleteOption) error {
+				if isSandbox(obj) {
+					return errBoom
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}, box, donor, pod)
+		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+
+		_, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
+		if err == nil || !strings.Contains(err.Error(), "failed to delete reclaim donor") {
+			t.Fatalf("AdoptPooledPod() error = %v, want the donor delete failure", err)
+		}
+	})
+
+	t.Run("recovery of a re-parented pod reports a failed donor delete", func(t *testing.T) {
+		donor, pod := reclaimDonor(runtimes)
+		box := reclaimBox(runtimes, true)
+		box.Annotations = map[string]string{agentsv1alpha1.AnnotationReclaimAdoptedFrom: donor.Name}
+		donor.Annotations = map[string]string{agentsv1alpha1.AnnotationOwner: box.Name}
+		// Step A2 already succeeded: the Pod is parented to the resuming sandbox.
+		pod.OwnerReferences = []metav1.OwnerReference{
+			controllerRef(agentsv1alpha1.SandboxControllerKind, box.Name, box.UID),
+		}
+		newStatus := box.Status.DeepCopy()
+		newStatus.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name}
+		cli := build(t, &interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object,
+				opts ...client.DeleteOption) error {
+				if isSandbox(obj) {
+					return errBoom
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}, box, donor, pod)
+		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+
+		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: newStatus})
+		if err == nil || !strings.Contains(err.Error(), "failed to delete reclaim donor") {
+			t.Fatalf("AdoptPooledPod() error = %v, want the donor delete failure", err)
+		}
+		if adopted {
+			t.Error("AdoptPooledPod() adopted = true, want false so the retry finishes A4")
+		}
+	})
+
+	t.Run("a donor pod without labels is still adopted and stamped", func(t *testing.T) {
+		donor, pod := reclaimDonor(runtimes)
+		pod.Labels = nil
+		box := reclaimBox(runtimes, true)
+		cli := build(t, nil, box, donor, pod)
+		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+
+		newStatus := box.Status.DeepCopy()
+		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: newStatus})
+		if err != nil {
+			t.Fatalf("AdoptPooledPod() unexpected error = %v", err)
+		}
+		if !adopted {
+			t.Fatal("AdoptPooledPod() adopted = false, want true")
+		}
+		adoptedPod := &corev1.Pod{}
+		if err := cli.Get(ctx, client.ObjectKeyFromObject(pod), adoptedPod); err != nil {
+			t.Fatalf("get pod: %v", err)
+		}
+		if adoptedPod.Labels[agentsv1alpha1.LabelSandboxName] != box.Name {
+			t.Errorf("sandbox-name label = %q, want %q",
+				adoptedPod.Labels[agentsv1alpha1.LabelSandboxName], box.Name)
+		}
+		// No pod-template-hash survived, so there is nothing to compare and no drift
+		// may be invented.
+		if cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed)); cond == nil ||
+			cond.Reason != agentsv1alpha1.SandboxResumeReasonReclaimAdopt {
+			t.Errorf("Resumed reason = %+v, want %q", cond, agentsv1alpha1.SandboxResumeReasonReclaimAdopt)
+		}
+	})
 }
