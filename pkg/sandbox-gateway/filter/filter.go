@@ -123,7 +123,7 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 	if !ok {
 		log.Warn("Sandbox not found in registry")
 		f.callbacks.DecoderFilterCallbacks().SendLocalReply(
-			502,
+			404,
 			"sandbox not found: "+sandboxID,
 			nil,
 			-1,

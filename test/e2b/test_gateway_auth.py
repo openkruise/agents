@@ -15,6 +15,7 @@ from gateway_utils import (
     gateway_request_eventually,
     get_sandbox_access_token,
     get_sandbox_resource,
+    is_gateway_missing_route,
     start_workload_server,
 )
 from utils import kubectl
@@ -61,9 +62,9 @@ def test_gateway_uuid_auth(sandbox_context, config, skip_init_runtime: bool):
     valid_response = gateway_request_eventually(
         config, sandbox_id, access_token
     )
-    assert valid_response.status_code not in (401, 502, 503), (
-        f"Gateway rejected a valid UUID token: {valid_response.status_code}"
-    )
+    assert valid_response.status_code not in (401, 502, 503) and not is_gateway_missing_route(
+        valid_response
+    ), f"Gateway rejected a valid UUID token: {valid_response.status_code}"
 
     missing_response = requests.get(
         f"{config.gateway_url}/",
@@ -98,9 +99,9 @@ def test_gateway_uuid_auth(sandbox_context, config, skip_init_runtime: bool):
         headers={"Host": host, "X-Access-Token": access_token},
         timeout=10,
     )
-    assert host_valid_response.status_code not in (401, 502, 503), (
-        f"Gateway rejected valid UUID token via host routing: {host_valid_response.status_code}"
-    )
+    assert host_valid_response.status_code not in (401, 502, 503) and not is_gateway_missing_route(
+        host_valid_response
+    ), f"Gateway rejected valid UUID token via host routing: {host_valid_response.status_code}"
 
     # Repeat the matrix on a port served by the workload instead of
     # agent-runtime. agent-runtime authenticates x-access-token on its own, so a
@@ -251,6 +252,32 @@ def test_gateway_readiness_retries_stale_routes(monkeypatch, initial_status: int
     response = gateway_request_eventually(None, "sandbox-id", "valid-token")
 
     assert response is ready
+
+
+def test_gateway_readiness_retries_gateway_missing_route_404(monkeypatch) -> None:
+    missing = requests.Response()
+    missing.status_code = 404
+    missing._content = b"sandbox not found: sandbox-id"
+    ready = requests.Response()
+    ready.status_code = 200
+    responses = iter((missing, ready))
+    monkeypatch.setattr("gateway_utils.gateway_request", lambda *args: next(responses))
+    monkeypatch.setattr("gateway_utils.time.sleep", lambda seconds: None)
+
+    response = gateway_request_eventually(None, "sandbox-id", "valid-token")
+
+    assert response is ready
+
+
+def test_gateway_readiness_preserves_upstream_404(monkeypatch) -> None:
+    upstream_not_found = requests.Response()
+    upstream_not_found.status_code = 404
+    upstream_not_found._content = b"404 page not found"
+    monkeypatch.setattr("gateway_utils.gateway_request", lambda *args: upstream_not_found)
+
+    response = gateway_request_eventually(None, "sandbox-id", "valid-token")
+
+    assert response is upstream_not_found
 
 
 def test_gateway_readiness_preserves_jwt_rejection(monkeypatch) -> None:

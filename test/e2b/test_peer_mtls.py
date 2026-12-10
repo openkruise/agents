@@ -6,7 +6,11 @@ import pytest
 from e2b_code_interpreter import Sandbox
 
 import peer_mtls_utils as u
-from gateway_utils import get_sandbox_access_token, gateway_request_eventually
+from gateway_utils import (
+    gateway_request_eventually,
+    get_sandbox_access_token,
+    is_gateway_missing_route,
+)
 
 pytestmark = pytest.mark.peer_mtls
 
@@ -42,9 +46,9 @@ def test_manager_publish_reaches_gateway(peer_mtls, sandbox_context, config):
     response = gateway_request_eventually(
         config, sbx.sandbox_id, runtime_access_token=access_token or None
     )
-    assert response.status_code not in (401, 502, 503), (
-        f"gateway missing manager-published route {sbx.sandbox_id}: {response.status_code}"
-    )
+    assert response.status_code not in (401, 502, 503) and not is_gateway_missing_route(
+        response
+    ), f"gateway missing manager-published route {sbx.sandbox_id}: {response.status_code}"
     assert u.manager_outbound_tls_errors() == 0, (
         "manager recorded outbound peer TLS errors after a successful publish"
     )

@@ -642,9 +642,27 @@ func TestDecodeHeadersLocalReplies(t *testing.T) {
 				activateTestRegistry(r)
 			},
 			sandboxID:    "nonexistent-sandbox",
-			wantCode:     502,
+			wantCode:     404,
 			wantDetails:  "sandbox_not_found",
-			wantBodyPart: "nonexistent-sandbox",
+			wantBodyPart: "sandbox not found: nonexistent-sandbox",
+		},
+		{
+			name: "deleted sandbox after registry ready",
+			arrange: func(t *testing.T, r *registry.Registry) {
+				putRunningTestRoute(t, r, "default--deleted-sandbox", "10.0.0.1")
+				result := r.Delete(sandboxroute.Route{
+					ID:              "default--deleted-sandbox",
+					Namespace:       "test",
+					Name:            "default--deleted-sandbox",
+					UID:             types.UID("test-default--deleted-sandbox"),
+					ResourceVersion: "2",
+				})
+				require.Equal(t, sandboxroute.EventResultApplied, result.Result)
+			},
+			sandboxID:    "default--deleted-sandbox",
+			wantCode:     404,
+			wantDetails:  "sandbox_not_found",
+			wantBodyPart: "sandbox not found: default--deleted-sandbox",
 		},
 		{
 			name: "creating sandbox is not routable",

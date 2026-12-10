@@ -8,7 +8,7 @@ import pytest
 import requests
 from e2b_code_interpreter import Sandbox
 
-from gateway_utils import get_sandbox_access_token
+from gateway_utils import get_sandbox_access_token, is_gateway_missing_route
 
 logger = logging.getLogger(__name__)
 pytestmark = pytest.mark.gateway_routing
@@ -66,9 +66,9 @@ def test_gateway_header_and_host_based_routing(sandbox_context, config):
         headers=header_routing,
         timeout=10,
     )
-    assert header_response.status_code not in (401, 502, 503), (
-        f"Header routing failed for sandbox {sandbox_id}: {header_response.status_code}"
-    )
+    assert header_response.status_code not in (401, 502, 503) and not is_gateway_missing_route(
+        header_response
+    ), f"Header routing failed for sandbox {sandbox_id}: {header_response.status_code}"
 
     host = f"49983-{sandbox_id}.{config.e2b_domain}"
     host_routing = {"Host": host}
@@ -80,6 +80,6 @@ def test_gateway_header_and_host_based_routing(sandbox_context, config):
         headers=host_routing,
         timeout=10,
     )
-    assert host_response.status_code not in (401, 502, 503), (
-        f"Host routing failed for sandbox {sandbox_id}: {host_response.status_code}"
-    )
+    assert host_response.status_code not in (401, 502, 503) and not is_gateway_missing_route(
+        host_response
+    ), f"Host routing failed for sandbox {sandbox_id}: {host_response.status_code}"

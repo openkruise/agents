@@ -109,6 +109,11 @@ def gateway_request(
     return requests.get(f"{config.gateway_url}/", headers=headers, timeout=10)
 
 
+def is_gateway_missing_route(response) -> bool:
+    """Return True when the gateway itself replied 404 for a missing sandbox route."""
+    return response.status_code == 404 and response.text.startswith("sandbox not found:")
+
+
 def gateway_request_eventually(
     config,
     sandbox_id,
@@ -120,10 +125,12 @@ def gateway_request_eventually(
     """Wait for a post-claim route before inspecting its final response.
 
     A stale warm-pool route has no token and can return 401 before its state is
-    checked. Retry that response as well as registry/state unavailability (502
-    and 503), bounded by the deadline. A permanent UUID failure still fails the
-    wait. JWT rejection (403) remains terminal; tests expecting UUID rejection
-    should use gateway_request directly rather than this readiness helper.
+    checked. Retry that response as well as gateway missing-route (404 with
+    "sandbox not found:") and registry/state unavailability (502 and 503),
+    bounded by the deadline. A permanent UUID failure still fails the wait.
+    Upstream 404 responses and JWT rejection (403) remain terminal; tests
+    expecting UUID rejection should use gateway_request directly rather than
+    this readiness helper.
     """
     deadline = time.monotonic() + timeout
     response = None
@@ -131,7 +138,7 @@ def gateway_request_eventually(
         response = gateway_request(
             config, sandbox_id, runtime_access_token, traffic_access_token, port
         )
-        if response.status_code not in (401, 502, 503):
+        if response.status_code not in (401, 502, 503) and not is_gateway_missing_route(response):
             return response
         time.sleep(0.5)
     raise AssertionError(
