@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/time/rate"
 
+	"github.com/openkruise/agents/api/v1alpha1"
 	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	"github.com/openkruise/agents/pkg/utils/runtime"
@@ -61,8 +62,17 @@ type TemplateInfo struct {
 }
 
 type SaveTimeoutOptions struct {
-	Timeout          timeout.Options
-	ExtraAnnotations map[string]string
+	Timeout            timeout.Options
+	ExtraAnnotations   map[string]string
+	AutoPausePolicy    *v1alpha1.AutoPausePolicy
+	SetAutoPausePolicy bool
+}
+
+type CheckpointLockOptions struct {
+	// Operation names the requester and is reported in conflict errors.
+	Operation string
+	// TTL bounds how long the lock survives a holder that never releases it.
+	TTL time.Duration
 }
 
 type CloneSandboxOptions struct {
@@ -99,6 +109,11 @@ type CloneSandboxOptions struct {
 	// ControlPlaneSource is the control plane that drives this clone. See the
 	// field of the same name on ClaimSandboxOptions.
 	ControlPlaneSource string `json:"controlPlaneSource,omitempty"`
+
+	NetworkPolicy *SandboxNetworkConfig `json:"-"`
+	// AllowForkCheckpoint permits cloning an internal fork checkpoint. It is
+	// reserved for SandboxManager.ForkSandbox and never exposed by API models.
+	AllowForkCheckpoint bool `json:"-"`
 }
 
 type CreateCheckpointOptions struct {
@@ -106,6 +121,7 @@ type CreateCheckpointOptions struct {
 	TTL                *string       `json:"TTL,omitempty"`
 	PersistentContents []string      `json:"persistentMemory"`
 	WaitSuccessTimeout time.Duration `json:"waitSuccessTimeout"`
+	Fork               bool          `json:"-"`
 }
 
 // CloneMetrics returns observed creation outcomes, including attempts that

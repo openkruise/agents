@@ -87,7 +87,7 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	if user == nil {
 		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
 			Code:    http.StatusUnauthorized,
-			Message: "User is empty",
+			Message: missingUserMessage,
 		}
 	}
 	request, parseErr := sc.parseCreateSandboxRequest(r)
