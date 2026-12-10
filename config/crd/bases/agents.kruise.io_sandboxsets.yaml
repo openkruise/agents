@@ -449,9 +449,10 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: hibernateStrategy is only valid with type=Hibernate
-                  rule: self.type != 'Reclaim' || !has(self.hibernateStrategy)
+                  rule: '!has(self.type) || self.type != ''Reclaim'' || !has(self.hibernateStrategy)'
                 - message: reclaimStrategy is only valid with type=Reclaim
-                  rule: '!has(self.reclaimStrategy) || self.type == ''Reclaim'''
+                  rule: '!has(self.reclaimStrategy) || (has(self.type) && self.type
+                    == ''Reclaim'')'
               persistentContents:
                 description: 'PersistentContents indicates resume pod with persistent
                   content, Enum: ip, memory, filesystem'
