@@ -129,7 +129,8 @@ func TestExpireBindings(t *testing.T) {
 			if mode == "canceled" {
 				cancel()
 			}
-			next, err := NewReconciler(c).expireBindings(ctx, parent, snapshot.Items, decisionTime)
+			bindings := collectOwnedBindings(ctx, parent, snapshot.Items)
+			next, err := NewReconciler(c).expireBindings(ctx, parent, snapshot.Items, bindings, decisionTime)
 			if mode == "canceled" {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("expected cancellation: %v", err)
@@ -149,6 +150,11 @@ func TestExpireBindings(t *testing.T) {
 			records, err := sessionbinding.Decode(current.Annotations)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if mode == "foreign" {
+				require.NotContains(t, bindings, &snapshot.Items[0])
+			} else {
+				require.Equal(t, records, bindings[&snapshot.Items[0]])
 			}
 			wantRemoved := mode == "at deadline" || mode == "moving"
 			if (len(records) == 0) != wantRemoved {
@@ -243,7 +249,7 @@ func TestExpiryFreesMigrationCapacityWithoutChangingCache(t *testing.T) {
 }
 
 func TestExpiryIndependentMembers(t *testing.T) {
-	for _, failure := range []string{"conflict", "patch error", "malformed"} {
+	for _, failure := range []string{"conflict", "patch error", "committed timeout", "malformed"} {
 		t.Run(failure, func(t *testing.T) {
 			parent := serving(2)
 			parent.Spec.SessionPolicy.ExpireAfterCreation = "1h"
@@ -264,6 +270,10 @@ func TestExpiryIndependentMembers(t *testing.T) {
 					if failure == "conflict" {
 						return apierrors.NewConflict(agents.GroupVersion.WithResource("sandboxes").GroupResource(), failed.Name, errors.New("concurrent write"))
 					}
+					if failure == "committed timeout" {
+						require.NoError(t, c.Patch(ctx, obj, patch, opts...))
+						return context.DeadlineExceeded
+					}
 					return errors.New("write unavailable")
 				}
 				return c.Patch(ctx, obj, patch, opts...)
@@ -272,8 +282,9 @@ func TestExpiryIndependentMembers(t *testing.T) {
 			if err := c.List(t.Context(), &snapshot); err != nil {
 				t.Fatal(err)
 			}
-			_, err := NewReconciler(c).expireBindings(t.Context(), parent, snapshot.Items, time.Date(2026, 11, 19, 1, 0, 0, 0, time.UTC))
-			if (err != nil) != (failure == "patch error" || failure == "conflict") {
+			bindings := collectOwnedBindings(t.Context(), parent, snapshot.Items)
+			_, err := NewReconciler(c).expireBindings(t.Context(), parent, snapshot.Items, bindings, time.Date(2026, 11, 19, 1, 0, 0, 0, time.UTC))
+			if (err != nil) != (failure != "malformed") {
 				t.Fatalf("unexpected expiry error: %v", err)
 			}
 			for _, box := range []*agents.Sandbox{failed, healthy} {
@@ -282,7 +293,16 @@ func TestExpiryIndependentMembers(t *testing.T) {
 					t.Fatal(err)
 				}
 				if box == failed {
-					if current.Annotations[sessionbinding.BindingsAnnotation] != original {
+					if failure == "committed timeout" {
+						require.ErrorIs(t, err, context.DeadlineExceeded)
+						require.Equal(t, "{}", current.Annotations[sessionbinding.BindingsAnnotation])
+						for i := range snapshot.Items {
+							if snapshot.Items[i].UID == failed.UID {
+								require.Equal(t, original, snapshot.Items[i].Annotations[sessionbinding.BindingsAnnotation])
+								require.Len(t, bindings[&snapshot.Items[i]], 1)
+							}
+						}
+					} else if current.Annotations[sessionbinding.BindingsAnnotation] != original {
 						t.Fatal("failed member overwritten")
 					}
 				} else {

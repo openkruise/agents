@@ -46,8 +46,8 @@ import (
 // independently of replica expectations so retained deleting members can progress
 // while replacements are being created or observed.
 func (r *Reconciler) reconcileSessions(ctx context.Context, parent *agents.SessionService, members []agents.Sandbox, status *agents.SessionServiceStatus) (expiry time.Time, progress bool, err error) {
-	expiry, err = r.expireBindings(ctx, parent, members, time.Now())
 	bindings := collectOwnedBindings(ctx, parent, members)
+	expiry, err = r.expireBindings(ctx, parent, members, bindings, time.Now())
 	duplicatesPending, duplicateErr := r.reconcileDuplicateBindings(ctx, parent, bindings)
 	err = errors.Join(err, duplicateErr)
 	// Duplicate repair uses private views: observe them before migrating, while
@@ -74,7 +74,7 @@ func (r *Reconciler) reconcileSessions(ctx context.Context, parent *agents.Sessi
 
 // expireBindings cleans each owned member and returns the next future expiry.
 // The caller supplies a private snapshot, advanced with successful API responses.
-func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox, now time.Time) (next time.Time, err error) {
+func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox, bindings map[*agents.Sandbox]sessionbinding.Bindings, now time.Time) (next time.Time, err error) {
 	lifetime := parent.Spec.SessionPolicy.ExpireAfterCreation
 	if lifetime == "" {
 		return next, nil
@@ -84,12 +84,8 @@ func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionS
 			return next, errors.Join(err, ctx.Err())
 		}
 		box := &snapshot[i]
-		if !owned(parent, box) {
-			continue
-		}
-		records, decodeErr := sessionbinding.Decode(box.Annotations)
-		if decodeErr != nil {
-			logf.FromContext(ctx).Info("Skipping member with invalid Session bindings", "sandbox", client.ObjectKeyFromObject(box), "error", decodeErr)
+		records, ok := bindings[box]
+		if !ok {
 			continue
 		}
 		remaining := maps.Clone(records)
@@ -109,12 +105,14 @@ func (r *Reconciler) expireBindings(ctx context.Context, parent *agents.SessionS
 		if len(remaining) == len(records) {
 			continue
 		}
-		updated, patchErr := r.patchBindings(ctx, box, remaining)
+		patched, patchErr := r.patchBindingView(ctx, bindings, box, remaining)
+		if patched && (patchErr != nil || !owned(parent, box)) {
+			// The API response is authoritative, including changes made by admission.
+			delete(bindings, box)
+		}
 		if patchErr != nil {
 			err = errors.Join(err, patchErr)
-			continue
 		}
-		*box = *updated
 	}
 	return next, err
 }
