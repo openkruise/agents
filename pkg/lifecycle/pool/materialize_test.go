@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 )
@@ -140,6 +141,40 @@ func TestNewSandboxFromSandboxSet(t *testing.T) {
 				HibernateStrategy: &agentsv1alpha1.HibernateStrategy{
 					Type: agentsv1alpha1.HibernateStrategySnapshot,
 				},
+			},
+		},
+		{
+			name: "sandboxset with stop pause grace period",
+			sandboxSet: &agentsv1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "stop-sbs",
+					Namespace: "default",
+				},
+				Spec: agentsv1alpha1.SandboxSetSpec{
+					Replicas: 1,
+					PauseStrategy: &agentsv1alpha1.PauseStrategy{
+						Type:         agentsv1alpha1.PauseStrategyStop,
+						StopStrategy: &agentsv1alpha1.StopStrategy{GracePeriodSeconds: ptr.To(int64(30))},
+					},
+					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+						Template: &corev1.PodTemplateSpec{},
+					},
+				},
+			},
+			expectedGenerateName: "stop-sbs-",
+			expectedNamespace:    "default",
+			expectedLabels: map[string]string{
+				agentsv1alpha1.LabelSandboxPool:      "stop-sbs",
+				agentsv1alpha1.LabelSandboxTemplate:  "stop-sbs",
+				agentsv1alpha1.LabelSandboxIsClaimed: "false",
+			},
+			expectedAnnotations:        map[string]string{},
+			expectedRuntimes:           nil,
+			expectedTemplateRef:        nil,
+			expectedPersistentContents: nil,
+			expectedPauseStrategy: &agentsv1alpha1.PauseStrategy{
+				Type:         agentsv1alpha1.PauseStrategyStop,
+				StopStrategy: &agentsv1alpha1.StopStrategy{GracePeriodSeconds: ptr.To(int64(30))},
 			},
 		},
 		{

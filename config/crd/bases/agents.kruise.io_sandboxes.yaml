@@ -434,6 +434,27 @@ spec:
                           state.
                         type: string
                     type: object
+                  stopStrategy:
+                    description: |-
+                      StopStrategy configures how the Pod is stopped when it is deleted to
+                      pause the sandbox. Every pause ends with that deletion, so it applies
+                      regardless of Type.
+                    properties:
+                      gracePeriodSeconds:
+                        description: |-
+                          GracePeriodSeconds is the grace period of the Pod deletion that pauses
+                          the sandbox. The kubelet runs preStop hooks, then sends SIGTERM, and kills
+                          the containers when the period expires. Must be between 1 and 600 when
+                          set. If unset, 5 seconds is used.
+                          Deleting the Sandbox is not affected: it uses the Pod's
+                          spec.terminationGracePeriodSeconds. The pause completes only after the
+                          Pod is gone, so a pause can take up to the PrePause hook time plus this
+                          period.
+                        format: int64
+                        maximum: 600
+                        minimum: 1
+                        type: integer
+                    type: object
                   type:
                     description: Type selects the pause mechanism.
                     enum:
