@@ -45,7 +45,7 @@ func TestTemplateGuardBeforeMaterialization(t *testing.T) {
 		Spec:   api.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "runtime", Image: "test/image"}}}}},
 		Status: api.SandboxTemplateStatus{Phase: api.SandboxTemplatePhaseReady, ObservedGeneration: 1},
 	}
-	pool := &api.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: template.Namespace}, Spec: api.SandboxSetSpec{EmbeddedSandboxTemplate: api.EmbeddedSandboxTemplate{TemplateRef: &api.SandboxTemplateRef{Name: template.Name}}}}
+	pool := &api.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: template.Namespace}, Spec: api.SandboxSetSpec{TemplateRef: &api.SandboxTemplateRef{Name: template.Name}}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(template).WithStatusSubresource(&api.SandboxTemplate{}).Build()
 	recorder := record.NewFakeRecorder(4)
 	r := &Reconciler{Client: c, Scheme: scheme, Recorder: recorder}
@@ -140,7 +140,7 @@ func TestManagedTemplateRefMaterialization(t *testing.T) {
 				tt.mutate(version)
 			}
 			r := &Reconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(version).Build(), Scheme: scheme}
-			pool := &api.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: version.Namespace}, Spec: api.SandboxSetSpec{EmbeddedSandboxTemplate: api.EmbeddedSandboxTemplate{TemplateRef: &api.SandboxTemplateRef{Name: version.Name}}}}
+			pool := &api.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: version.Namespace}, Spec: api.SandboxSetSpec{TemplateRef: &api.SandboxTemplateRef{Name: version.Name}}}
 			spec, err := r.buildSandboxTemplateSpec(t.Context(), pool)
 			if tt.errorMessage != "" {
 				require.ErrorContains(t, err, tt.errorMessage)

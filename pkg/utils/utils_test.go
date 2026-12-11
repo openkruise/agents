@@ -1873,7 +1873,7 @@ func TestGetTemplateSpec(t *testing.T) {
 
 	tests := []struct {
 		name           string
-		embedded       *agentsv1alpha1.EmbeddedSandboxTemplate
+		embedded       *agentsv1alpha1.SandboxSetSpec
 		expectedLabels map[string]string
 		expectError    string
 	}{
@@ -1884,15 +1884,17 @@ func TestGetTemplateSpec(t *testing.T) {
 		},
 		{
 			name: "Inline Template only",
-			embedded: &agentsv1alpha1.EmbeddedSandboxTemplate{
-				Template: inlineTemplate,
+			embedded: &agentsv1alpha1.SandboxSetSpec{
+				EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+					Template: inlineTemplate,
+				},
 			},
 			expectedLabels: map[string]string{"foo": "bar"},
 			expectError:    "",
 		},
 		{
 			name: "TemplateRef referencing existing SandboxTemplate",
-			embedded: &agentsv1alpha1.EmbeddedSandboxTemplate{
+			embedded: &agentsv1alpha1.SandboxSetSpec{
 				TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
 					Name: "my-tmpl",
 				},
@@ -1902,7 +1904,7 @@ func TestGetTemplateSpec(t *testing.T) {
 		},
 		{
 			name: "TemplateRef referencing missing SandboxTemplate",
-			embedded: &agentsv1alpha1.EmbeddedSandboxTemplate{
+			embedded: &agentsv1alpha1.SandboxSetSpec{
 				TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
 					Name: "non-existent-tmpl",
 				},
@@ -1911,7 +1913,7 @@ func TestGetTemplateSpec(t *testing.T) {
 		},
 		{
 			name:        "Both Template and TemplateRef are nil",
-			embedded:    &agentsv1alpha1.EmbeddedSandboxTemplate{},
+			embedded:    &agentsv1alpha1.SandboxSetSpec{},
 			expectError: "",
 		},
 	}

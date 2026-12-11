@@ -203,7 +203,7 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 	// not block pod creation. Surface the failure via log + Warning event and
 	// continue with the freshly generated pod spec.
 	if args.PodTemplateDelta != nil {
-		klog.V(5).InfoS("Pod spec before checkpoint delta", "sandbox", klog.KObj(box), "pod", utils.DumpJson(pod), "delta", string(args.PodTemplateDelta.Raw))
+		klog.V(5).InfoS("Pod spec before checkpoint delta", "sandbox", klog.KObj(box), "pod", utils.DumpJson(pod))
 		if applyErr := checkpointutils.ApplyPodTemplateDelta(pod, *args.PodTemplateDelta); applyErr != nil {
 			klog.FromContext(ctx).Error(applyErr, "failed to apply pod template delta from checkpoint, continuing without delta", "sandbox", klog.KObj(box))
 			c.recorder.Event(box, corev1.EventTypeWarning, "CheckpointApplyFailed",
@@ -362,23 +362,17 @@ func GeneratePodFromSandbox(ctx context.Context, args PodGenerateArgs) (*corev1.
 // block for both the community generator (GeneratePodFromSandbox) and others, each of which decides which sidecar
 // injection variant to apply afterwards.
 func generateBasePodFromSandbox(ctx context.Context, args PodGenerateArgs) (*corev1.Pod, error) {
-	cli, box := args.Client, args.Box
+	box := args.Box
 	var revision string
 	if args.NewStatus != nil {
 		revision = args.NewStatus.UpdateRevision
 	}
-	podTemplate, err := utils.GetTemplateSpec(ctx, cli, box.Namespace, &box.Spec.EmbeddedSandboxTemplate)
-	if err != nil {
-		if box.Spec.TemplateRef != nil {
-			klog.FromContext(ctx).Error(err, "failed to get sandbox template", "sandbox", klog.KObj(box), "template", box.Spec.TemplateRef.Name)
-		} else {
-			klog.FromContext(ctx).Error(err, "failed to get sandbox template", "sandbox", klog.KObj(box))
-		}
-		return nil, err
-	}
+	podTemplate := box.Spec.Template
 	if podTemplate == nil {
 		return nil, fmt.Errorf("pod template not found in sandbox %s/%s", box.Namespace, box.Name)
 	}
+	// Pod generation and injection must not modify the current Sandbox template configuration.
+	podTemplate = podTemplate.DeepCopy()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:       box.Namespace,

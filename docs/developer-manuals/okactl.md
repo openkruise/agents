@@ -193,7 +193,7 @@ okactl status suo suo-zk7h7 -n production
 ## 4. Restart Containers
 
 Restart specific containers in a running sandbox without killing the entire pod. Creates an OpenKruise
-`ContainerRecreateRequest` (CRR) under the hood.
+`ContainerRecreateRequest` (CRR) under the hood. Container names are read only from the Sandbox's inline `spec.template`.
 
 ```bash
 okactl restart sandbox <name> -c <container> [-c <container> ...] [--all] [--failure-policy=Fail|Ignore] [flags]

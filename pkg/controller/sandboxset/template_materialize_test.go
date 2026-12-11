@@ -82,7 +82,7 @@ func TestReconciler_ensureSandboxTemplate(t *testing.T) {
 		expectError string
 	}{
 		{
-			name: "inline template first reconcile creates SBT with owner ref",
+			name: "inline template first reconcile creates independent SBT",
 			build: func() (*Reconciler, *v1alpha1.SandboxSet) {
 				sbs := newInlineSandboxSet("sbs-a", "img:v1")
 				return newMaterializeReconciler(sbs), sbs
@@ -91,11 +91,8 @@ func TestReconciler_ensureSandboxTemplate(t *testing.T) {
 				require.True(t, name != "" && name != sbs.Name)
 				sbt := &v1alpha1.SandboxTemplate{}
 				require.NoError(t, r.Get(context.Background(), client.ObjectKey{Namespace: sbs.Namespace, Name: name}, sbt))
-				ref := metav1.GetControllerOf(sbt)
-				require.NotNil(t, ref)
-				assert.Equal(t, sbs.UID, ref.UID)
-				require.NotNil(t, ref.BlockOwnerDeletion)
-				assert.False(t, *ref.BlockOwnerDeletion)
+				assert.Nil(t, metav1.GetControllerOf(sbt))
+				assert.Equal(t, sbs.Name, sbt.Labels[v1alpha1.LabelSandboxPool])
 				assert.Equal(t, sbs.Spec.Template.Spec.Containers[0].Image, sbt.Spec.Template.Spec.Containers[0].Image)
 			},
 		},
@@ -117,14 +114,13 @@ func TestReconciler_ensureSandboxTemplate(t *testing.T) {
 			expectName: func(t *testing.T, r *Reconciler, sbs *v1alpha1.SandboxSet, name string) {
 				sbtList := &v1alpha1.SandboxTemplateList{}
 				require.NoError(t, r.List(context.Background(), sbtList, client.InNamespace(sbs.Namespace)))
-				var owned int
+				var materialized int
 				for i := range sbtList.Items {
-					ref := metav1.GetControllerOf(&sbtList.Items[i])
-					if ref != nil && ref.UID == sbs.UID {
-						owned++
+					if sbtList.Items[i].Labels[v1alpha1.LabelSandboxPool] == sbs.Name {
+						materialized++
 					}
 				}
-				assert.Equal(t, 1, owned)
+				assert.Equal(t, 1, materialized)
 			},
 		},
 		{
@@ -141,10 +137,8 @@ func TestReconciler_ensureSandboxTemplate(t *testing.T) {
 				sbs := &v1alpha1.SandboxSet{
 					ObjectMeta: metav1.ObjectMeta{Name: "sbs-ref", Namespace: "default", UID: types.UID("uid-ref")},
 					Spec: v1alpha1.SandboxSetSpec{
-						Replicas: 1,
-						EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-							TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "user-sbt"},
-						},
+						Replicas:    1,
+						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "user-sbt"},
 					},
 				}
 				return newMaterializeReconciler(sbs, userSBT), sbs
@@ -242,10 +236,8 @@ func TestReconciler_ensureTemplateRevision(t *testing.T) {
 				sbs := &v1alpha1.SandboxSet{
 					ObjectMeta: metav1.ObjectMeta{Name: "sbs-ref", Namespace: "default", UID: types.UID("uid-ref")},
 					Spec: v1alpha1.SandboxSetSpec{
-						Replicas: 1,
-						EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-							TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "user-tpl"},
-						},
+						Replicas:    1,
+						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "user-tpl"},
 					},
 				}
 				return newMaterializeReconciler(sbs, userSBT), sbs
@@ -261,10 +253,8 @@ func TestReconciler_ensureTemplateRevision(t *testing.T) {
 				sbs := &v1alpha1.SandboxSet{
 					ObjectMeta: metav1.ObjectMeta{Name: "sbs-err", Namespace: "default", UID: types.UID("uid-err")},
 					Spec: v1alpha1.SandboxSetSpec{
-						Replicas: 1,
-						EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-							TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "missing"},
-						},
+						Replicas:    1,
+						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "missing"},
 					},
 				}
 				return newMaterializeReconciler(sbs), sbs
@@ -436,6 +426,7 @@ func TestReconciler_ensureSandboxTemplate_errorPaths(t *testing.T) {
 		name        string
 		build       func() (*Reconciler, *v1alpha1.SandboxSet, *v1alpha1.SandboxTemplateSpec, string)
 		expectError string
+		expectName  string
 	}{
 		{
 			name: "Template nil returns empty name and no error",
@@ -475,7 +466,7 @@ func TestReconciler_ensureSandboxTemplate_errorPaths(t *testing.T) {
 			expectError: "simulated create error",
 		},
 		{
-			name: "AlreadyExists with mismatched owner returns error",
+			name: "AlreadyExists reuses an independent template",
 			build: func() (*Reconciler, *v1alpha1.SandboxSet, *v1alpha1.SandboxTemplateSpec, string) {
 				sbs := newInlineSandboxSet("sbs-mismatch", "img:v1")
 				// Pre-create an SBT with the expected name but owned by a
@@ -498,10 +489,10 @@ func TestReconciler_ensureSandboxTemplate_errorPaths(t *testing.T) {
 				r := newMaterializeReconciler(sbs, existingSBT)
 				return r, sbs, spec, hash
 			},
-			expectError: "already exists but is not owned by this SandboxSet",
+			expectName: "sbs-mismatch-hash1",
 		},
 		{
-			name: "AlreadyExists but Get fails returns error",
+			name: "AlreadyExists returns the template name without Get",
 			build: func() (*Reconciler, *v1alpha1.SandboxSet, *v1alpha1.SandboxTemplateSpec, string) {
 				sbs := newInlineSandboxSet("sbs-getfail", "img:v1")
 				spec := &v1alpha1.SandboxTemplateSpec{
@@ -533,7 +524,7 @@ func TestReconciler_ensureSandboxTemplate_errorPaths(t *testing.T) {
 				r := &Reconciler{Client: base, Scheme: testScheme}
 				return r, sbs, spec, "hash1"
 			},
-			expectError: "failed to verify existing SandboxTemplate",
+			expectName: "sbs-getfail-hash1",
 		},
 	}
 	for _, tt := range tests {
@@ -546,7 +537,7 @@ func TestReconciler_ensureSandboxTemplate_errorPaths(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Empty(t, name) // Template==nil path returns empty name
+			assert.Equal(t, tt.expectName, name)
 		})
 	}
 }

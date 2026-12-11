@@ -124,10 +124,8 @@ var _ = Describe("SandboxSet materialises SandboxTemplate automatically", func()
 				Namespace: namespace,
 			},
 			Spec: agentsv1alpha1.SandboxSetSpec{
-				Replicas: 1,
-				EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: userSBT.Name},
-				},
+				Replicas:    1,
+				TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: userSBT.Name},
 			},
 		}
 		Expect(k8sClient.Create(ctx, sbs)).To(Succeed())

@@ -133,7 +133,7 @@ func runRestartWithClients(agentsClient apiv1alpha1.ApiV1alpha1Interface, kruise
 
 	containers := opts.containers
 	if len(containers) == 0 && !opts.allContainers {
-		available, _, ferr := fetchContainerNames(ctx, agentsClient, sbx)
+		available, _, ferr := fetchContainerNames(sbx)
 		if ferr != nil {
 			return ferr
 		}
@@ -143,7 +143,7 @@ func runRestartWithClients(agentsClient apiv1alpha1.ApiV1alpha1Interface, kruise
 		return fmt.Errorf("--all cannot be used together with -c")
 	}
 	if len(containers) == 0 {
-		containers, err = extractContainerNames(ctx, agentsClient, sbx)
+		containers, err = extractContainerNames(sbx)
 		if err != nil {
 			return err
 		}
@@ -151,7 +151,7 @@ func runRestartWithClients(agentsClient apiv1alpha1.ApiV1alpha1Interface, kruise
 			return fmt.Errorf("sandbox %q has no containers to restart", sandboxName)
 		}
 	} else {
-		if err := validateContainerNames(ctx, agentsClient, sbx, containers); err != nil {
+		if err := validateContainerNames(sbx, containers); err != nil {
 			return err
 		}
 	}
@@ -227,51 +227,30 @@ func isCRRActive(crr *kruiseappsv1alpha1.ContainerRecreateRequest) bool {
 		phase == kruiseappsv1alpha1.ContainerRecreateRequestRecreating
 }
 
-// fetchContainerNames retrieves container and init-container names from the sandbox's
-// inline Template, or from the referenced SandboxTemplate when Template is nil.
-// This allows both extractContainerNames and validateContainerNames to work with
-// sandboxes that use TemplateRef instead of an inline Template.
-func fetchContainerNames(ctx context.Context, agentsClient apiv1alpha1.ApiV1alpha1Interface, sbx *agentsv1alpha1.Sandbox) (containers, initContainers []string, err error) {
-	if sbx.Spec.Template != nil {
-		for _, c := range sbx.Spec.Template.Spec.Containers {
-			containers = append(containers, c.Name)
-		}
-		for _, c := range sbx.Spec.Template.Spec.InitContainers {
-			initContainers = append(initContainers, c.Name)
-		}
-		return containers, initContainers, nil
+// fetchContainerNames extracts container and init container names from the Sandbox's inline template.
+func fetchContainerNames(sbx *agentsv1alpha1.Sandbox) (containers, initContainers []string, err error) {
+	if sbx.Spec.Template == nil {
+		return nil, nil, fmt.Errorf("sandbox %q has no inline template", sbx.Name)
 	}
-
-	if sbx.Spec.TemplateRef == nil {
-		return nil, nil, fmt.Errorf("sandbox %q has no template or templateRef", sbx.Name)
-	}
-
-	sbt, err := agentsClient.SandboxTemplates(sbx.Namespace).Get(ctx, sbx.Spec.TemplateRef.Name, metav1.GetOptions{})
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get SandboxTemplate %q referenced by sandbox %q: %w", sbx.Spec.TemplateRef.Name, sbx.Name, err)
-	}
-	if sbt.Spec.Template == nil {
-		return nil, nil, fmt.Errorf("SandboxTemplate %q has no template defined", sbx.Spec.TemplateRef.Name)
-	}
-	for _, c := range sbt.Spec.Template.Spec.Containers {
+	for _, c := range sbx.Spec.Template.Spec.Containers {
 		containers = append(containers, c.Name)
 	}
-	for _, c := range sbt.Spec.Template.Spec.InitContainers {
+	for _, c := range sbx.Spec.Template.Spec.InitContainers {
 		initContainers = append(initContainers, c.Name)
 	}
 	return containers, initContainers, nil
 }
 
-func extractContainerNames(ctx context.Context, agentsClient apiv1alpha1.ApiV1alpha1Interface, sbx *agentsv1alpha1.Sandbox) ([]string, error) {
-	containers, _, err := fetchContainerNames(ctx, agentsClient, sbx)
+func extractContainerNames(sbx *agentsv1alpha1.Sandbox) ([]string, error) {
+	containers, _, err := fetchContainerNames(sbx)
 	if err != nil {
 		return nil, err
 	}
 	return containers, nil
 }
 
-func validateContainerNames(ctx context.Context, agentsClient apiv1alpha1.ApiV1alpha1Interface, sbx *agentsv1alpha1.Sandbox, requested []string) error {
-	containers, initContainers, err := fetchContainerNames(ctx, agentsClient, sbx)
+func validateContainerNames(sbx *agentsv1alpha1.Sandbox, requested []string) error {
+	containers, initContainers, err := fetchContainerNames(sbx)
 	if err != nil {
 		return err
 	}

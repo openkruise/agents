@@ -219,19 +219,6 @@ func TestHashSandbox(t *testing.T) {
 			},
 			validateDifferentHashes: true,
 		},
-		{
-			name: "sandbox with templateRef only",
-			sandbox: &agentsv1alpha1.Sandbox{
-				Spec: agentsv1alpha1.SandboxSpec{
-					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
-							Name: "template-a",
-						},
-					},
-				},
-			},
-			validateDifferentHashes: false,
-		},
 	}
 
 	for _, tt := range tests {
@@ -274,12 +261,11 @@ func TestHashSandbox(t *testing.T) {
 	}
 }
 
-func TestHashSandboxWithNilTemplateAndNilTemplateRef(t *testing.T) {
+func TestHashSandboxWithNilTemplate(t *testing.T) {
 	sandbox := &agentsv1alpha1.Sandbox{
 		Spec: agentsv1alpha1.SandboxSpec{
 			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				Template:    nil,
-				TemplateRef: nil,
+				Template: nil,
 			},
 		},
 	}
@@ -747,7 +733,7 @@ func TestGeneratePodFromSandbox(t *testing.T) {
 		},
 
 		{
-			name: "templateRef - SandboxTemplate not found returns error",
+			name: "missing inline template returns error",
 			sandbox: &agentsv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "missing-ref-sandbox",
@@ -755,9 +741,7 @@ func TestGeneratePodFromSandbox(t *testing.T) {
 				},
 				Spec: agentsv1alpha1.SandboxSpec{
 					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
-							Name: "nonexistent-template",
-						},
+						Template: nil,
 					},
 				},
 			},

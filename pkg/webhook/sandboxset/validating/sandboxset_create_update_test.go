@@ -272,10 +272,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 				},
 				Spec: v1alpha1.SandboxSetSpec{
 					Replicas: 3,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-sbs",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-sbs",
 					},
 				},
 			},
@@ -398,10 +396,10 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 				},
 				Spec: v1alpha1.SandboxSetSpec{
 					Replicas: 3,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
+					},
 					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
 						Template: &corev1.PodTemplateSpec{
 							ObjectMeta: metav1.ObjectMeta{
 								Labels: map[string]string{
@@ -428,10 +426,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					ScaleStrategy: v1alpha1.SandboxSetScaleStrategy{
 						MaxUnavailable: &intstr.IntOrString{Type: intstr.Int, IntVal: 3},
 					},
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
 					},
 				},
 			},
@@ -450,10 +446,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					ScaleStrategy: v1alpha1.SandboxSetScaleStrategy{
 						MaxUnavailable: &intstr.IntOrString{Type: intstr.String, StrVal: "50%"},
 					},
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
 					},
 				},
 			},
@@ -472,10 +466,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					ScaleStrategy: v1alpha1.SandboxSetScaleStrategy{
 						MaxUnavailable: &intstr.IntOrString{Type: intstr.Int, IntVal: 0},
 					},
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
 					},
 				},
 			},
@@ -494,10 +486,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					ScaleStrategy: v1alpha1.SandboxSetScaleStrategy{
 						MaxUnavailable: &intstr.IntOrString{Type: intstr.String, StrVal: "100%"},
 					},
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
 					},
 				},
 			},
@@ -516,10 +506,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					ScaleStrategy: v1alpha1.SandboxSetScaleStrategy{
 						MaxUnavailable: &intstr.IntOrString{Type: intstr.Int, IntVal: -5},
 					},
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
 					},
 				},
 			},
@@ -539,10 +527,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					ScaleStrategy: v1alpha1.SandboxSetScaleStrategy{
 						MaxUnavailable: &intstr.IntOrString{Type: intstr.String, StrVal: "-10%"},
 					},
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
 					},
 				},
 			},
@@ -562,10 +548,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					ScaleStrategy: v1alpha1.SandboxSetScaleStrategy{
 						MaxUnavailable: &intstr.IntOrString{Type: intstr.String, StrVal: "150%"},
 					},
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
 					},
 				},
 			},
@@ -585,10 +569,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					ScaleStrategy: v1alpha1.SandboxSetScaleStrategy{
 						MaxUnavailable: &intstr.IntOrString{Type: intstr.String, StrVal: "abc"},
 					},
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
 					},
 				},
 			},
@@ -608,10 +590,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					ScaleStrategy: v1alpha1.SandboxSetScaleStrategy{
 						MaxUnavailable: &intstr.IntOrString{Type: intstr.String, StrVal: "50.5%"},
 					},
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
 					},
 				},
 			},
@@ -631,10 +611,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					UpdateStrategy: v1alpha1.SandboxSetUpdateStrategy{
 						MaxUnavailable: &intstr.IntOrString{Type: intstr.String, StrVal: "25%"},
 					},
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
 					},
 				},
 			},
@@ -653,10 +631,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					UpdateStrategy: v1alpha1.SandboxSetUpdateStrategy{
 						MaxUnavailable: &intstr.IntOrString{Type: intstr.Int, IntVal: 3},
 					},
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
 					},
 				},
 			},
@@ -675,10 +651,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					UpdateStrategy: v1alpha1.SandboxSetUpdateStrategy{
 						MaxUnavailable: &intstr.IntOrString{Type: intstr.String, StrVal: "invalid"},
 					},
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{
-							Name: "test-template",
-						},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{
+						Name: "test-template",
 					},
 				},
 			},
@@ -694,10 +668,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
-					},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
 					Probes: []v1alpha1.Probe{
 						newExecProbe("idle", "cat", "/tmp/idle"),
 						newExecProbe("schedule", "cat", "/tmp/schedule"),
@@ -731,10 +703,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
-					},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
 					AutoPausePolicy: &v1alpha1.AutoPausePolicy{
 						Resume: &v1alpha1.ResumePolicy{
 							OnIngressTraffic: &v1alpha1.IngressTrafficRule{},
@@ -753,10 +723,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
-					},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
 					Probes: []v1alpha1.Probe{
 						newExecProbe("idle", "cat", "/tmp/a"),
 						newExecProbe("idle", "cat", "/tmp/b"),
@@ -775,10 +743,8 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
-					},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
 					Probes: []v1alpha1.Probe{
 						{
 							Name: "http",
@@ -803,11 +769,9 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
-					},
-					Probes: []v1alpha1.Probe{newExecProbe("idle", "cat", "/tmp/idle")},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
+					Probes:      []v1alpha1.Probe{newExecProbe("idle", "cat", "/tmp/idle")},
 					AutoPausePolicy: &v1alpha1.AutoPausePolicy{
 						Pause: &v1alpha1.PausePolicy{
 							WhenProbedIdleState: &v1alpha1.ProbedIdleStateRule{
@@ -831,11 +795,9 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
-					},
-					Probes: []v1alpha1.Probe{newExecProbe("idle", "cat", "/tmp/idle")},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
+					Probes:      []v1alpha1.Probe{newExecProbe("idle", "cat", "/tmp/idle")},
 					AutoPausePolicy: &v1alpha1.AutoPausePolicy{
 						Pause: &v1alpha1.PausePolicy{
 							WhenProbedIdleState: &v1alpha1.ProbedIdleStateRule{
@@ -859,11 +821,9 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
-					},
-					Probes: []v1alpha1.Probe{newExecProbe("idle", "cat", "/tmp/idle")},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
+					Probes:      []v1alpha1.Probe{newExecProbe("idle", "cat", "/tmp/idle")},
 					AutoPausePolicy: &v1alpha1.AutoPausePolicy{
 						Pause: &v1alpha1.PausePolicy{
 							WhenProbedIdleState: &v1alpha1.ProbedIdleStateRule{
@@ -889,11 +849,9 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
-					},
-					Probes: []v1alpha1.Probe{newExecProbe("idle", "cat", "/tmp/idle")},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
+					Probes:      []v1alpha1.Probe{newExecProbe("idle", "cat", "/tmp/idle")},
 					AutoPausePolicy: &v1alpha1.AutoPausePolicy{
 						Pause: &v1alpha1.PausePolicy{
 							WhenProbedIdleState: &v1alpha1.ProbedIdleStateRule{
@@ -1060,7 +1018,7 @@ func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
 					return c.Get(ctx, key, object, opts...)
 				},
 			})
-			pool := &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: version.Namespace}, Spec: v1alpha1.SandboxSetSpec{EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{TemplateRef: &v1alpha1.SandboxTemplateRef{Name: version.Name}}}}
+			pool := &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: version.Namespace}, Spec: v1alpha1.SandboxSetSpec{TemplateRef: &v1alpha1.SandboxTemplateRef{Name: version.Name}}}
 			raw, err := json.Marshal(pool)
 			require.NoError(t, err)
 			if tt.malformed {

@@ -23,7 +23,10 @@ const (
 	AnnotationOwner              = InternalPrefix + "owner"
 	AnnotationClaimTime          = InternalPrefix + "claim-timestamp"
 	AnnotationRestoreFrom        = InternalPrefix + "restore-from"
+	AnnotationSandboxTemplate    = InternalPrefix + "sandbox-template"
 	AnnotationInitRuntimeRequest = InternalPrefix + "init-runtime-request"
+	// AnnotationCheckpointName records the source Checkpoint name on the Sandbox for its initial creation.
+	AnnotationCheckpointName = InternalPrefix + "checkpoint-name"
 	// AnnotationSandboxID records the referenced Sandbox ID on associated resources,
 	// such as Checkpoints and TrafficPolicies; LabelSandboxID is the authoritative
 	// identity for the Sandbox itself.

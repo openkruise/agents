@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 )
 
@@ -54,32 +55,14 @@ func (r *Reconciler) buildSandboxTemplateSpec(ctx context.Context, sbs *agentsv1
 		if tpl.Spec.Template == nil {
 			return nil, fmt.Errorf("sandbox template %s/%s has no pod template", sbs.Namespace, sbs.Spec.TemplateRef.Name)
 		}
-		return &agentsv1alpha1.SandboxTemplateSpec{
-			Template:             tpl.Spec.Template.DeepCopy(),
-			VolumeClaimTemplates: sbs.Spec.VolumeClaimTemplates,
-			PersistentContents:   sbs.Spec.PersistentContents,
-			Runtimes:             sbs.Spec.Runtimes,
-			PauseStrategy:        sbs.Spec.PauseStrategy,
-			Probes:               sbs.Spec.Probes,
-			AutoPausePolicy:      sbs.Spec.AutoPausePolicy,
-			Lifecycle:            sbs.Spec.Lifecycle,
-		}, nil
+		return pool.TemplateSpec(sbs, tpl)
 	}
 
 	if sbs.Spec.Template == nil {
 		return nil, fmt.Errorf("sandboxset %s/%s has neither spec.templateRef nor spec.template", sbs.Namespace, sbs.Name)
 	}
 
-	return &agentsv1alpha1.SandboxTemplateSpec{
-		Template:             sbs.Spec.Template.DeepCopy(),
-		VolumeClaimTemplates: sbs.Spec.VolumeClaimTemplates,
-		PersistentContents:   sbs.Spec.PersistentContents,
-		Runtimes:             sbs.Spec.Runtimes,
-		PauseStrategy:        sbs.Spec.PauseStrategy,
-		Probes:               sbs.Spec.Probes,
-		AutoPausePolicy:      sbs.Spec.AutoPausePolicy,
-		Lifecycle:            sbs.Spec.Lifecycle,
-	}, nil
+	return pool.TemplateSpec(sbs, nil)
 }
 
 func (r *Reconciler) validateTemplateRef(ctx context.Context, tpl *agentsv1alpha1.SandboxTemplate) error {
@@ -100,13 +83,7 @@ func (r *Reconciler) validateTemplateRef(ctx context.Context, tpl *agentsv1alpha
 // Because json.Marshal produces deterministic output for Go structs (fields are
 // serialised in declaration order), the same spec always yields the same hash.
 func computeRevisionHash(spec *agentsv1alpha1.SandboxTemplateSpec) (string, error) {
-	data, err := json.Marshal(spec)
-	if err != nil {
-		return "", err
-	}
-	hf := fnv.New32()
-	hf.Write(data) // #nosec G104 -- hash.Write never returns error
-	return rand.SafeEncodeString(fmt.Sprint(hf.Sum32())), nil
+	return pool.RevisionHash(spec)
 }
 
 // computeLegacyRevisionHash replicates the release-v0.3 hash algorithm so that

@@ -21,15 +21,52 @@ limitations under the License.
 package pool
 
 import (
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
 	"maps"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/rand"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 )
+
+// TemplateSpec returns the effective pool configuration without sharing cached state.
+func TemplateSpec(sbs *agentsv1alpha1.SandboxSet, ref *agentsv1alpha1.SandboxTemplate) (*agentsv1alpha1.SandboxTemplateSpec, error) {
+	spec := sbs.Spec.DeepCopy()
+	template := spec.Template
+	if template == nil && ref != nil {
+		if err := sandboxtemplate.ValidateTemplate(ref, ""); err != nil {
+			return nil, err
+		}
+		template = ref.Spec.Template.DeepCopy()
+	}
+	if template == nil {
+		return nil, fmt.Errorf("sandboxset %s/%s has no effective pod template", sbs.Namespace, sbs.Name)
+	}
+	return &agentsv1alpha1.SandboxTemplateSpec{
+		Template: template, VolumeClaimTemplates: spec.VolumeClaimTemplates,
+		PersistentContents: spec.PersistentContents, Runtimes: spec.Runtimes,
+		PauseStrategy: spec.PauseStrategy, Probes: spec.Probes,
+		AutoPausePolicy: spec.AutoPausePolicy, StartupMode: spec.StartupMode, Lifecycle: spec.Lifecycle,
+	}, nil
+}
+
+// RevisionHash preserves the pool revision algorithm for all creation entrypoints.
+func RevisionHash(spec *agentsv1alpha1.SandboxTemplateSpec) (string, error) {
+	data, err := json.Marshal(spec)
+	if err != nil {
+		return "", err
+	}
+	h := fnv.New32()
+	_, _ = h.Write(data)
+	return rand.SafeEncodeString(fmt.Sprint(h.Sum32())), nil
+}
 
 // NewSandboxFromSandboxSet builds a privately owned Sandbox from the SandboxSet. When
 // spec.templateRef is used, refTemplate must be the resolved SandboxTemplate.
@@ -73,6 +110,7 @@ func NewSandboxFromSandboxSet(sbs *agentsv1alpha1.SandboxSet, refTemplate *agent
 			Probes:             spec.Probes,
 			AutoPausePolicy:    spec.AutoPausePolicy,
 			Lifecycle:          spec.Lifecycle,
+			StartupMode:        spec.StartupMode,
 			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
 				Template:             template,
 				VolumeClaimTemplates: spec.VolumeClaimTemplates,
@@ -84,7 +122,12 @@ func NewSandboxFromSandboxSet(sbs *agentsv1alpha1.SandboxSet, refTemplate *agent
 	sbx.Labels[agentsv1alpha1.LabelSandboxPool] = sbs.Name
 	sbx.Labels[agentsv1alpha1.LabelSandboxTemplate] = templateName
 	sbx.Labels[agentsv1alpha1.LabelSandboxIsClaimed] = "false"
+	// The caller sets the inline template's baseline name from the existing template record.
+	if spec.Template == nil && refTemplate != nil {
+		sbx.Annotations[agentsv1alpha1.AnnotationSandboxTemplate] = refTemplate.Name
+	}
 	if sbx.Spec.Template != nil {
+		delete(sbx.Spec.Template.Annotations, agentsv1alpha1.AnnotationSandboxTemplate)
 		if sbx.Spec.Template.Labels == nil {
 			sbx.Spec.Template.Labels = map[string]string{}
 		}

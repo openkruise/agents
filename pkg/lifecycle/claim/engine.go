@@ -353,7 +353,7 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	freeWorkerOnce() // free worker early
 
 	// Step 3: Built-in post processes. The locked sandbox must be always returned to be cleared properly.
-	err = runClaimPostProcesses(ctx, sbx, lockType, opts, cache, &metrics)
+	err = RunClaimPostProcesses(ctx, sbx, lockType, opts, cache, &metrics)
 	return
 }
 
@@ -412,7 +412,7 @@ func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opt
 	return err
 }
 
-func runClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType, opts Options,
+func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType, opts Options,
 	cache infracache.Provider, metrics *Metrics) error {
 	log := klog.FromContext(ctx)
 
@@ -973,6 +973,9 @@ func newSandboxFromSandboxSet(ctx context.Context, opts Options, cache infracach
 		}
 	}
 	sbx := pool.NewSandboxFromSandboxSet(sbs, refTemplate)
+	if sbs.Spec.Template != nil && sbs.Status.CurrentRevision != "" {
+		sbx.Annotations[v1alpha1.AnnotationSandboxTemplate] = sbs.Status.CurrentRevision
+	}
 	if mergedCount := len(autopause.MergeProbes(sbx.Spec.Probes, opts.Probes)); mergedCount > autopause.MaxSandboxProbes {
 		return nil, "", NoAvailableError(opts.Template,
 			fmt.Sprintf("new sandbox merged probes exceed the Sandbox limit of %d (%d probes)", autopause.MaxSandboxProbes, mergedCount))

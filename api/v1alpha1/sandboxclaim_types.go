@@ -22,10 +22,16 @@ import (
 )
 
 // SandboxClaimSpec defines the desired state of SandboxClaim
+// +kubebuilder:validation:XValidation:rule="(has(self.templateName) && size(self.templateName) > 0) != (has(self.checkpointName) && size(self.checkpointName) > 0)",message="exactly one of templateName and checkpointName is required"
+// +kubebuilder:validation:XValidation:rule="(has(self.checkpointName) ? self.checkpointName : \"\") == (has(oldSelf.checkpointName) ? oldSelf.checkpointName : \"\")",message="checkpointName is immutable"
 type SandboxClaimSpec struct {
 	// TemplateName specifies which SandboxSet pool to claim from
-	// +kubebuilder:validation:Required
-	TemplateName string `json:"templateName"`
+	// +optional
+	TemplateName string `json:"templateName,omitempty"`
+
+	// CheckpointName references a Checkpoint in the same namespace without using a warm pool.
+	// +optional
+	CheckpointName string `json:"checkpointName,omitempty"`
 
 	// Replicas specifies how many sandboxes to claim (default: 1)
 	// For batch claiming support

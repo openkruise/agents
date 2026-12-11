@@ -128,6 +128,11 @@ type SandboxSetSpec struct {
 	// +optional
 	Lifecycle *SandboxLifecycle `json:"lifecycle,omitempty"`
 
+	// TemplateRef references the SandboxTemplate used to create pool sandboxes.
+	// It is mutually exclusive with the inline Template.
+	// +optional
+	TemplateRef *SandboxTemplateRef `json:"templateRef,omitempty"`
+
 	EmbeddedSandboxTemplate `json:",inline"`
 
 	// ScaleStrategy indicates the ScaleStrategy that will be employed to

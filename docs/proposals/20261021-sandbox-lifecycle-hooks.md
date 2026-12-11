@@ -304,14 +304,13 @@ SandboxTemplate follows the repository rule that every pool-level field particip
 
 - SandboxSet with templateRef retains the existing convention: PodTemplate comes from the template, while pool-level policies such as Lifecycle come from SandboxSet. The template's Lifecycle is not an automatic fallback when SandboxSet leaves it unset.
 - The checkpoint/clone paths directly use the prePause/postResume saved in SandboxTemplate as an independent effective configuration source.
-- A direct Sandbox reference to a template must not be assumed to inherit every pool-level field. For direct Sandboxes, this proposal continues to take hooks from Sandbox.spec.lifecycle.
+- In the current version, directly created Sandboxes support only inline PodTemplates; their hooks come from Sandbox.spec.lifecycle.
 
 The source of truth for each creation path is:
 
 | Creation path | Lifecycle source |
 | --- | --- |
 | Direct Sandbox with an inline PodTemplate | Sandbox.spec.lifecycle |
-| Direct Sandbox with templateRef | Sandbox.spec.lifecycle; no template fallback |
 | Inline SandboxSet | SandboxSet.spec.lifecycle |
 | SandboxSet with templateRef | SandboxSet.spec.lifecycle; no template fallback |
 | User-managed SandboxTemplate referenced by a SandboxSet | Its Lifecycle does not propagate to the pool; use SandboxSet.spec.lifecycle |

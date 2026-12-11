@@ -118,10 +118,8 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ref-sbs", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-a"},
-					},
+					Replicas:           1,
+					TemplateRef:        &v1alpha1.SandboxTemplateRef{Name: "tpl-a"},
 					PersistentContents: []string{"ip"},
 					Runtimes:           []v1alpha1.RuntimeConfig{{Name: "node"}},
 				},
@@ -147,10 +145,8 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ref-nil-tpl", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-nil"},
-					},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-nil"},
 				},
 			},
 			objects: []client.Object{
@@ -183,9 +179,7 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ref-ps", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-ps"},
-					},
+					TemplateRef:   &v1alpha1.SandboxTemplateRef{Name: "tpl-ps"},
 					PauseStrategy: &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyStop},
 				},
 			},
@@ -227,9 +221,7 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ref-probe", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-probe"},
-					},
+					TemplateRef:     &v1alpha1.SandboxTemplateRef{Name: "tpl-probe"},
 					Probes:          []v1alpha1.Probe{{Name: "Cron"}},
 					AutoPausePolicy: sampleAutoPausePolicy("Cron", "^none$"),
 				},
@@ -258,10 +250,8 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ref-missing", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "does-not-exist"},
-					},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "does-not-exist"},
 				},
 			},
 			wantErr:     true,
@@ -272,9 +262,9 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ambiguous", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "missing"},
 					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						Template:    samplePodTemplate("inline:v1", nil),
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "missing"},
+						Template: samplePodTemplate("inline:v1", nil),
 					},
 				},
 			},
@@ -455,10 +445,8 @@ func TestComputeRevisionHash_InlineAndTemplateRefConsistency(t *testing.T) {
 	refSBS := &v1alpha1.SandboxSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "sbs", Namespace: "default"},
 		Spec: v1alpha1.SandboxSetSpec{
-			Replicas: 1,
-			EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-				TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-dup"},
-			},
+			Replicas:           1,
+			TemplateRef:        &v1alpha1.SandboxTemplateRef{Name: "tpl-dup"},
 			PersistentContents: []string{"/data"},
 		},
 	}
@@ -517,10 +505,8 @@ func TestComputeLegacyRevisionHash(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ref", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-legacy"},
-					},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-legacy"},
 				},
 			},
 			expectEmpty: true,
