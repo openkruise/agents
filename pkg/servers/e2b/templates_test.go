@@ -18,9 +18,11 @@ package e2b
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -761,6 +763,111 @@ func TestGetTemplate(t *testing.T) {
 					tt.validateFunc(t, resp.Body)
 				}
 			}
+		})
+	}
+}
+
+// TestListTemplatesV2Route covers #1236: E2B SDK >= 2.64 Template.list()
+// calls GET /v2/templates, on the native and the customized path.
+func TestListTemplatesV2Route(t *testing.T) {
+	controller, _, teardown := Setup(t)
+	defer teardown()
+	cleanup := CreateSandboxPool(t, controller, "test-pool-v2", 1, CreateSandboxPoolOptions{Namespace: "team-a"})
+	defer cleanup()
+
+	for _, path := range []string{"/v2/templates?limit=10", adapters.CustomPrefix + "/api/v2/templates?limit=10"} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set(models.HeaderApiKey, InitKey)
+			rec := httptest.NewRecorder()
+			controller.mux.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		})
+	}
+}
+
+func TestListTemplatesV2Paging(t *testing.T) {
+	controller, _, teardown := Setup(t)
+	defer teardown()
+	for _, name := range []string{"tpl-c", "tpl-a", "tpl-b"} {
+		cleanup := CreateSandboxPool(t, controller, name, 1, CreateSandboxPoolOptions{Namespace: "team-a"})
+		defer cleanup()
+	}
+
+	tests := []struct {
+		name     string
+		query    string
+		code     int
+		wantIDs  []string
+		wantNext string
+	}{
+		{name: "default limit returns all", query: "", code: http.StatusOK, wantIDs: []string{"tpl-a", "tpl-b", "tpl-c"}},
+		{name: "first page", query: "?limit=2", code: http.StatusOK, wantIDs: []string{"tpl-a", "tpl-b"}, wantNext: "tpl-b"},
+		{name: "second page", query: "?limit=2&nextToken=tpl-b", code: http.StatusOK, wantIDs: []string{"tpl-c"}},
+		{name: "exact page has no token", query: "?limit=3", code: http.StatusOK, wantIDs: []string{"tpl-a", "tpl-b", "tpl-c"}},
+		{name: "token past end", query: "?nextToken=tpl-z", code: http.StatusOK, wantIDs: []string{}},
+		{name: "limit zero", query: "?limit=0", code: http.StatusBadRequest},
+		{name: "limit too large", query: "?limit=101", code: http.StatusBadRequest},
+		{name: "limit not a number", query: "?limit=x", code: http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v2/templates"+tt.query, nil)
+			req.Header.Set(models.HeaderApiKey, InitKey)
+			rec := httptest.NewRecorder()
+			controller.mux.ServeHTTP(rec, req)
+			require.Equal(t, tt.code, rec.Code, rec.Body.String())
+			if tt.code != http.StatusOK {
+				return
+			}
+			var got []models.TemplateInfo
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+			ids := []string{}
+			for _, tpl := range got {
+				ids = append(ids, tpl.TemplateID)
+			}
+			assert.Equal(t, tt.wantIDs, ids)
+			assert.Equal(t, tt.wantNext, rec.Header().Get("X-Next-Token"))
+		})
+	}
+}
+
+// An admin lists templates from all namespaces, so one templateID can appear
+// more than once. Paging must not drop a duplicate at a page boundary.
+func TestListTemplatesV2PagingDuplicateIDs(t *testing.T) {
+	controller, _, teardown := Setup(t)
+	defer teardown()
+	for _, p := range []struct{ name, ns string }{{"aaa", "team-a"}, {"dup", "team-a"}, {"dup", "team-b"}, {"zzz", "team-a"}} {
+		cleanup := CreateSandboxPool(t, controller, p.name, 1, CreateSandboxPoolOptions{Namespace: p.ns})
+		defer cleanup()
+	}
+
+	// limit 2 ends a page inside the dup run; limit 1 starts a page with it.
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			var all []string
+			token := ""
+			for page := 0; page < 10; page++ {
+				path := fmt.Sprintf("/v2/templates?limit=%d", limit)
+				if token != "" {
+					path += "&nextToken=" + token
+				}
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.Header.Set(models.HeaderApiKey, InitKey)
+				rec := httptest.NewRecorder()
+				controller.mux.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				var got []models.TemplateInfo
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+				require.NotEmpty(t, got)
+				for _, tpl := range got {
+					all = append(all, tpl.TemplateID)
+				}
+				if token = rec.Header().Get("X-Next-Token"); token == "" {
+					break
+				}
+			}
+			assert.Equal(t, []string{"aaa", "dup", "dup", "zzz"}, all)
 		})
 	}
 }
