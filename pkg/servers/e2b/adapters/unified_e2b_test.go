@@ -504,6 +504,30 @@ func TestNativeE2BAdapterHeaderBasedMap(t *testing.T) {
 			expectSandboxID:   "ns--sandbox1",
 			expectSandboxPort: 7777,
 		},
+		{
+			name:              "mixed-case custom header names match lowercase request headers",
+			adapter:           &NativeE2BAdapter{SandboxIDHeader: "X-Sandbox-ID", SandboxPortHeader: "X-Sandbox-Port"},
+			authority:         "invalid-authority",
+			headers:           map[string]string{"x-sandbox-id": "ns--sandbox1", "x-sandbox-port": "7777"},
+			expectSandboxID:   "ns--sandbox1",
+			expectSandboxPort: 7777,
+		},
+		{
+			name:              "mixed-case custom host header matches lowercase request header",
+			adapter:           &NativeE2BAdapter{HostHeader: "X-Forwarded-Host"},
+			authority:         "some-api-gateway.internal",
+			headers:           map[string]string{"x-forwarded-host": "8080-ns--sandbox2.example.com"},
+			expectSandboxID:   "ns--sandbox2",
+			expectSandboxPort: 8080,
+		},
+		{
+			name:              "lowercase host header name reads the authority",
+			adapter:           &NativeE2BAdapter{HostHeader: "host"},
+			authority:         "3000-ns--sandbox1.example.com",
+			headers:           map[string]string{"host": "some-api-gateway.internal"},
+			expectSandboxID:   "ns--sandbox1",
+			expectSandboxPort: 3000,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

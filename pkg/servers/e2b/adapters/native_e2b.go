@@ -44,23 +44,28 @@ type NativeE2BAdapter struct {
 
 var hostRegex = regexp.MustCompile(`^(\d+)-([a-zA-Z0-9\-]+)\.`)
 
+// The header getters return lowercase names: Envoy and HTTP/2 deliver header
+// names in lowercase, so a configured name such as X-Sandbox-ID must be looked
+// up as x-sandbox-id.
 func (a *NativeE2BAdapter) getSandboxIDHeader() string {
 	if a.SandboxIDHeader != "" {
-		return a.SandboxIDHeader
+		return strings.ToLower(a.SandboxIDHeader)
 	}
 	return DefaultSandboxIDHeader
 }
 
 func (a *NativeE2BAdapter) getSandboxPortHeader() string {
 	if a.SandboxPortHeader != "" {
-		return a.SandboxPortHeader
+		return strings.ToLower(a.SandboxPortHeader)
 	}
 	return DefaultSandboxPortHeader
 }
 
+// getHostHeader returns DefaultHostHeader for any spelling of Host. For that
+// value, Map reads the host from the request authority.
 func (a *NativeE2BAdapter) getHostHeader() string {
-	if a.HostHeader != "" {
-		return a.HostHeader
+	if a.HostHeader != "" && !strings.EqualFold(a.HostHeader, DefaultHostHeader) {
+		return strings.ToLower(a.HostHeader)
 	}
 	return DefaultHostHeader
 }
