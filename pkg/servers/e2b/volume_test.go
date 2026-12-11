@@ -237,7 +237,7 @@ func TestCreateVolume(t *testing.T) {
 }
 
 func TestCreateVolumeStorageClassBackendFailure(t *testing.T) {
-	controller, _, teardown := setupWithInfraCache(t, nil, func(p cache.Provider) cache.Provider {
+	controller, _, teardown := setupWithInfraCache(t, nil, false, func(p cache.Provider) cache.Provider {
 		failingClient := interceptor.NewClient(p.GetClient().(ctrlclient.WithWatch), interceptor.Funcs{
 			Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
 				if _, ok := obj.(*storagev1.StorageClass); ok {

@@ -67,7 +67,7 @@ func csiMountConfigAnnotation(t *testing.T, n int) string {
 }
 
 func TestValidateAndInitClaimOptions_CSIMountLimit(t *testing.T) {
-	base := infra.ClaimSandboxOptions{
+	base := claim.Options{
 		User:        "test-user",
 		Template:    "test-template",
 		InitRuntime: &config.InitRuntimeOptions{},

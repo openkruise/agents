@@ -39,9 +39,9 @@ var DefaultCreateSandbox = claim.CreateSandbox
 // waitForSandboxReady delegates to the neutral engine and copies the refreshed
 // CR back onto the sandboxcr wrapper so subsequent clone steps observe the
 // ready pod's capabilities (see the transport-resolution ordering in CloneSandbox).
-func waitForSandboxReady(ctx context.Context, sbx *Sandbox, opts infra.ClaimSandboxOptions, cache infracache.Provider, observeCreation bool) (time.Duration, *infra.SandboxCreationResult, error) {
+func waitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout time.Duration, cache infracache.Provider, observeCreation bool) (time.Duration, *infra.SandboxCreationResult, error) {
 	view := claim.NewSandbox(sbx.Sandbox, sbx.Cache)
-	cost, creation, err := claim.WaitForSandboxReady(ctx, view, opts, cache, observeCreation)
+	cost, creation, err := claim.WaitForSandboxReady(ctx, view, waitReadyTimeout, cache, observeCreation)
 	sbx.Sandbox = view.Sandbox
 	return cost, creation, err
 }

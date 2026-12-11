@@ -465,9 +465,7 @@ func cloneWaitSandboxReady(ctx context.Context, sbx *Sandbox, opts infra.CloneSa
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "4.waitSandboxReady")
 	var err error
 	var creation *infra.SandboxCreationResult
-	metrics.WaitReady, creation, err = waitForSandboxReady(ctx, sbx, infra.ClaimSandboxOptions{
-		WaitReadyTimeout: opts.WaitReadyTimeout,
-	}, cache, true)
+	metrics.WaitReady, creation, err = waitForSandboxReady(ctx, sbx, opts.WaitReadyTimeout, cache, true)
 	if creation != nil {
 		metrics.CreationResults = append(metrics.CreationResults, *creation)
 	}

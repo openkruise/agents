@@ -23,6 +23,36 @@ docker build -t sandbox-manager:latest .
     kubectl apply -f bin/sandbox-manager.yaml
     ```
 
+## 使用 Agentio 管理 E2B 出口策略
+
+默认情况下，sandbox-manager 使用 `TrafficPolicy` 保存 E2B 出口网络的允许和拒绝列表。
+注解模式要求在 Agentio 中启用 Sandbox 策略发现，并将受管出站流量路由到其出口网关。
+如果缺少策略发现或网关路由，创建沙箱仍可返回 HTTP 201，而 `allow_internet_access=false` 或 `denyOut` 可能不生效。
+请先在测试环境启用注解模式，从实际 Sandbox 验证允许和拒绝的流量都符合预期。
+验证后，先升级所有 sandbox-manager 副本，再在生产环境启用 `--e2b-network-annotation=true`。
+滚动启用期间，以及仍有沙箱使用旧策略后端时，请保留旧策略的执行能力。
+此后，从池中领取或从快照克隆的新沙箱将 E2B 网络配置保存在 `agents.kruise.io/e2b-network` 注解中。
+已有沙箱继续使用创建时选定的策略存储方式。
+注解模式下，客户端可以同时传入 `network.rules` 和 `e2b.agents.kruise.io/security-profile` 元数据，后续更新 E2B 网络配置时会保留原生 profile。
+默认模式使用旧 `security-rules` 注解保存 `network.rules` 中的 HTTP 请求头改写规则，与原生 profile 同时配置时会返回 HTTP 400。
+
+按 SDK 示例创建沙箱后，用 Sandbox 在 Kubernetes 中的命名空间和资源名称读取两种策略。[SDK 配置示例](../../sdk/customized_e2b/README.md#outbound-network-policy)
+
+```shell
+kubectl get sandboxes.agents.kruise.io "$SANDBOX_NAME" -n "$NAMESPACE" \
+  -o go-template='e2b-network={{index .metadata.annotations "agents.kruise.io/e2b-network"}}{{"\n"}}security-profile={{index .metadata.annotations "agents.kruise.io/security-profile"}}{{"\n"}}'
+```
+
+注解模式下，输出的每一行对应一个注解的 JSON 值。
+
+```text
+e2b-network={"allowInternetAccess":false,"network":{"allowOut":["192.0.2.10"]}}
+security-profile={"tcpRules":[{"name":"deny-ssh","match":[{"ports":[22]}],"action":"Deny"}]}
+```
+
+注解模式下，`e2b-network` 中的 `allowInternetAccess: false` 会拒绝未命中前序规则的 TCP 流量，Sandbox 和 Pod 上的 `agents.kruise.io/allow-internet-access` 标签仍为 `"true"`。
+网络更新时各字段的替换、清空和保留行为见 proposal。[读取和更新网络策略](../../docs/proposals/20261121-e2b-inline-security-profile.md#reading-and-updating-the-network-policy)
+
 ## API Key Quota
 
 API key 可以携带静态配额，维度包括 `sandbox.count`、`limits.cpu`、`limits.memory`，作用域为 `running` 或 `all`。

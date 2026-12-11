@@ -81,6 +81,8 @@ type SandboxManagerOptions struct {
 	// EnableVolumeAPI also gates the PV and StorageClass informer prewarm in
 	// the shared cache, not just the E2B volume endpoints.
 	EnableVolumeAPI bool
+	// NetworkPolicyAnnotations selects annotation-backed network policy for new SandboxCR sandboxes.
+	NetworkPolicyAnnotations bool
 }
 
 func InitOptions(opts SandboxManagerOptions) SandboxManagerOptions {

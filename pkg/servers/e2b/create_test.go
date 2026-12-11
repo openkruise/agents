@@ -38,7 +38,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -673,7 +672,7 @@ func TestCreateSandboxWithClone_InplaceUpdateRejected(t *testing.T) {
 // Extensions.GenerateName flow through the controller into the
 // CloneSandboxOptions and onto the resulting Sandbox ObjectMeta.
 func TestCreateSandboxWithClone_Naming(t *testing.T) {
-	controller, _, teardown := Setup(t)
+	controller, _, teardown := setupWithQuota(t, nil, true)
 	defer teardown()
 
 	user := &models.CreatedTeamAPIKey{
@@ -688,10 +687,13 @@ func TestCreateSandboxWithClone_Naming(t *testing.T) {
 	defer cleanupCP()
 
 	var capturedName, capturedGenerateName string
+	var capturedNetwork, capturedProfile string
 	origCreateSandbox := sandboxcr.DefaultCreateSandbox
 	sandboxcr.DefaultCreateSandbox = func(ctx context.Context, sbx *agentsv1alpha1.Sandbox, c ctrlclient.Client) (*agentsv1alpha1.Sandbox, error) {
 		capturedName = sbx.Name
 		capturedGenerateName = sbx.GenerateName
+		capturedNetwork = sbx.Annotations[agentsv1alpha1.AnnotationE2BNetwork]
+		capturedProfile = sbx.Annotations[agentsv1alpha1.AnnotationSecurityProfile]
 		// The fake client does not auto-resolve GenerateName; assign a unique
 		// Name so Create succeeds. Capture happens before mutation.
 		if sbx.Name == "" {
@@ -761,10 +763,117 @@ func TestCreateSandboxWithClone_Naming(t *testing.T) {
 			assert.Equal(t, tt.expectGenerateName, capturedGenerateName, "ObjectMeta.GenerateName should reflect Extensions.GenerateName")
 		})
 	}
+
+	t.Run("clone persists network and native profile annotations", func(t *testing.T) {
+		const profile = `{"tcpRules":[{"name":"deny-ssh","match":[{"ports":[22]}],"action":"Deny"}]}`
+		_, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+			TemplateID:          "cp-id",
+			AllowInternetAccess: ptr.To(false),
+			Metadata:            map[string]string{securityProfileMetadataKey: profile},
+		}, nil, user))
+		require.Nil(t, apiErr)
+		require.JSONEq(t, `{"allowInternetAccess":false,"network":{}}`, capturedNetwork)
+		require.JSONEq(t, profile, capturedProfile)
+	})
+}
+
+func TestCreateSandbox_SecurityProfile(t *testing.T) {
+	ctrl, client, teardown := Setup(t)
+	defer teardown()
+	const template = "test-native-profile"
+	defer CreateSandboxPool(t, ctrl, template, 8)()
+	const validProfile = `{"tcpRules":[{"name":"deny-ssh","match":[{"cidrs":["10.23.0.0/16"],"ports":[22]}],"action":"Deny"}]}`
+	const legacyRule = `{"name":"block","match":[{"domains":["api.example.com"]}],"actions":{"block":{"statusCode":403}}}`
+	const legacyRules = "[" + legacyRule + "]"
+	const httpRule = `{"rules":[{"name":"http","match":[{"domains":["api.example.com"]}],"actions":`
+	overRuleLimit := "[" + strings.Repeat("{},", 64) + "{}]"
+	tests := []struct {
+		name        string
+		profile     string
+		legacy      string
+		network     *models.SandboxNetworkConfig
+		internet    *bool
+		wantProfile string
+		wantMessage string
+	}{
+		{name: "both metadata keys", profile: validProfile, legacy: legacyRules, wantMessage: fmt.Sprintf("metadata keys %q and %q are mutually exclusive", securityProfileMetadataKey, models.ExtensionKeySecurityRules)},
+		{name: "profile with allowOut", profile: validProfile, network: &models.SandboxNetworkConfig{AllowOut: []string{"192.0.2.10"}}},
+		{name: "profile with denyOut", profile: validProfile, network: &models.SandboxNetworkConfig{DenyOut: []string{"10.0.0.0/8"}}},
+		{name: "profile with an empty transform", profile: validProfile, network: &models.SandboxNetworkConfig{Rules: map[string][]models.SandboxNetworkRule{"api.example.com": {{}}}}},
+		{name: "profile with internet disabled", profile: validProfile, internet: ptr.To(false)},
+		{name: "profile alone", profile: validProfile},
+		{name: "profile audit", profile: `{"audit":[{"name":"requests","webhook":{"url":"https://audit.example.com/events"}}]}`, wantMessage: "audit is not supported"},
+		{name: "inputs only", profile: `{"inputs":[{"name":"settings","inline":{"region":"west"}}]}`},
+		{name: "ConfigMap input", profile: `{"inputs":[{"name":"settings","configMap":{"name":"settings","namespace":"platform"}}]}`, wantMessage: "inputs[0].configMap is not supported"},
+		{name: "invalid input name", profile: `{"inputs":[{"name":"BAD_NAME","inline":{"region":"west"}}]}`, wantMessage: "inputs[0].name"},
+		{name: "missing input source", profile: `{"inputs":[{"name":"settings"}]}`, wantMessage: "inputs[0].inline"},
+		{name: "duplicate inputs", profile: `{"inputs":[{"name":"settings","inline":{"region":"west"}},{"name":"settings","inline":{"region":"east"}}]}`, wantMessage: "inputs[1]: duplicate name"},
+		{name: "shared profile selector", profile: `{"selector":{}}`, wantMessage: "unknown field"},
+		{name: "shared profile priority", profile: `{"priority":1}`, wantMessage: "unknown field"},
+		{name: "null profile", profile: "null", wantMessage: "one profile JSON object"},
+		{name: "multiple profiles", profile: "{} {}", wantMessage: "one profile JSON object"},
+		{name: "profile size limit", profile: `{"inputs":[{"name":"settings","inline":{"data":"` + strings.Repeat("x", 32*1024) + `"}}]}`, wantMessage: "profile exceeds"},
+		{name: "HTTP rule count limit", profile: `{"rules":` + overRuleLimit + `}`, wantMessage: "rules exceed the maximum"},
+		{name: "TCP rule count limit", profile: `{"tcpRules":` + overRuleLimit + `}`, wantMessage: "tcpRules: at most"},
+		{name: "reserved HTTP rule name", profile: `{"rules":[{"name":"agentio-e2b-user","match":[{"domains":["api.example.com"]}],"actions":{"block":{}}}]}`, wantMessage: "reserved prefix"},
+		{name: "empty HTTP rule name", profile: `{"rules":[{"match":[{"domains":["api.example.com"]}],"actions":{"block":{}}}]}`, wantMessage: "rules[0].name is required"},
+		{name: "duplicate HTTP rule name", profile: `{"rules":[` + legacyRule + "," + legacyRule + `]}`, wantMessage: "duplicates rules[0].name"},
+		{name: "HTTP rule missing match", profile: `{"rules":[{"name":"block","actions":{"block":{}}}]}`, wantMessage: "rules[0].match must contain at least one entry"},
+		{name: "HTTP match missing domain", profile: `{"rules":[{"name":"block","match":[{"ports":[443]}],"actions":{"block":{}}}]}`, wantMessage: "rules[0].match[0].domains is required"},
+		{name: "invalid HTTP domain", profile: `{"rules":[{"name":"block","match":[{"domains":["bad_domain.example"]}],"actions":{"block":{}}}]}`, wantMessage: "invalid domain"},
+		{name: "invalid HTTP method", profile: `{"rules":[{"name":"block","match":[{"domains":["api.example.com"],"methods":["invalid"]}],"actions":{"block":{}}}]}`, wantMessage: "not a valid HTTP method"},
+		{name: "invalid HTTP port", profile: `{"rules":[{"name":"block","match":[{"domains":["api.example.com"],"ports":[0]}],"actions":{"block":{}}}]}`, wantMessage: "outside 1-65535"},
+		{name: "invalid HTTP path regex", profile: `{"rules":[{"name":"block","match":[{"domains":["api.example.com"],"paths":[{"type":"Regex","value":"["}]}],"actions":{"block":{}}}]}`, wantMessage: "does not compile"},
+		{name: "empty HTTP path matcher", profile: `{"rules":[{"name":"block","match":[{"domains":["api.example.com"],"paths":[{}]}],"actions":{"block":{}}}]}`, wantMessage: "paths[0].value is required"},
+		{name: "bypass", profile: httpRule + `{"bypass":true}}]}`, wantMessage: "rules[0].actions.bypass"},
+		{name: "credential transformation", profile: httpRule + `{"tokenTransformation":{}}}]}`, wantMessage: "rules[0].actions.tokenTransformation"},
+		{name: "MCP tool policy", profile: httpRule + `{"mcpToolPolicy":{}}}]}`, wantMessage: "rules[0].actions.mcpToolPolicy"},
+		{name: "HTTP callout", profile: httpRule + `{"httpCallout":{}}}]}`, wantMessage: "only block and headerManipulation"},
+		{name: "proxy action", profile: httpRule + `{"proxy":{}}}]}`, wantMessage: "only block and headerManipulation"},
+		{name: "TLS action", profile: httpRule + `{"tls":{"action":"Deny"}}}]}`, wantMessage: "only block and headerManipulation"},
+		{name: "rule audit", profile: httpRule + `{"block":{},"audit":[{"name":"requests","webhook":{"url":"https://audit.example.com/events"}}]}}]}`, wantMessage: "rules[0].actions.audit"},
+		{name: "set Host", profile: httpRule + `{"headerManipulation":{"set":[{"name":"host","value":"api.example.com"}]}}}]}`, wantMessage: "Host cannot be modified"},
+		{name: "remove Host", profile: httpRule + `{"headerManipulation":{"remove":["host"]}}}]}`, wantMessage: "Host cannot be modified"},
+		{name: "header with line break", profile: httpRule + `{"headerManipulation":{"set":[{"name":"x-test","value":"value\r\n"}]}}}]}`, wantMessage: "contains a control character"},
+		{name: "default block status", profile: httpRule + `{"block":{}}}]}`, wantProfile: httpRule + `{"block":{"statusCode":403}}}]}`},
+		{name: "reserved TCP rule name", profile: `{"tcpRules":[{"name":"agentio-e2b-user","match":[{}],"action":"Allow"}]}`, wantMessage: "invalid or reserved name"},
+		{name: "unknown TCP action", profile: `{"tcpRules":[{"name":"egress","match":[{}],"action":"Reject"}]}`, wantMessage: "action must be Allow or Deny"},
+		{name: "TCP rule missing match", profile: `{"tcpRules":[{"name":"egress","action":"Deny"}]}`, wantMessage: "match must contain at least one clause"},
+		{name: "IPv4 and IPv6 matches", profile: `{"tcpRules":[{"name":"allow-api","match":[{"cidrs":["192.0.2.1","2001:db8::/32"],"ports":[443]}],"action":"Allow"}]}`},
+		{name: "invalid CIDR", profile: `{"tcpRules":[{"name":"deny","match":[{"cidrs":["bad"]}],"action":"Deny"}]}`, wantMessage: "invalid IP or CIDR"},
+		{name: "invalid port", profile: `{"tcpRules":[{"name":"deny","match":[{"ports":[0]}],"action":"Deny"}]}`, wantMessage: "outside 1-65535"},
+		{name: "null match", profile: `{"tcpRules":[{"name":"allow","match":[null],"action":"Allow"}]}`, wantMessage: "expected an object"},
+		{name: "duplicate name", profile: `{"tcpRules":[{"name":"same","match":[{}],"action":"Allow"},{"name":"same","match":[{}],"action":"Deny"}]}`, wantMessage: "duplicate name"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			metadata := map[string]string{securityProfileMetadataKey: tt.profile, models.ExtensionKeySkipInitRuntime: agentsv1alpha1.True}
+			if tt.legacy != "" {
+				metadata[models.ExtensionKeySecurityRules] = tt.legacy
+			}
+			created, apiErr := ctrl.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+				TemplateID: template, Metadata: metadata, Network: tt.network, AllowInternetAccess: tt.internet,
+			}, nil, adminTestUser()))
+			if tt.wantMessage == "" {
+				require.Nil(t, apiErr)
+				wantProfile := tt.profile
+				if tt.wantProfile != "" {
+					wantProfile = tt.wantProfile
+				}
+				sandbox := GetSandbox(t, created.Body.SandboxID, client)
+				require.JSONEq(t, wantProfile, sandbox.Annotations[agentsv1alpha1.AnnotationSecurityProfile])
+				return
+			}
+			require.NotNil(t, apiErr)
+			require.Equal(t, http.StatusBadRequest, apiErr.Code)
+			require.Contains(t, apiErr.Message, tt.wantMessage)
+		})
+	}
 }
 
 func TestParseCreateSandboxRequest(t *testing.T) {
-	ctrl := &Controller{maxTimeout: 3600}
+	ctrl, _, teardown := Setup(t)
+	defer teardown()
 
 	for _, tt := range []struct {
 		name string
@@ -1182,7 +1291,7 @@ type listFailingCacheProvider struct {
 func (p *listFailingCacheProvider) GetClient() ctrlclient.Client { return p.client }
 
 func TestMergeVolumeMountsListVolumesError(t *testing.T) {
-	controller, _, teardown := setupWithInfraCache(t, nil, func(p cache.Provider) cache.Provider {
+	controller, _, teardown := setupWithInfraCache(t, nil, false, func(p cache.Provider) cache.Provider {
 		failingClient := interceptor.NewClient(p.GetClient().(ctrlclient.WithWatch), interceptor.Funcs{
 			List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
 				if _, ok := list.(*corev1.PersistentVolumeClaimList); ok {
@@ -1213,12 +1322,10 @@ func TestBasicSandboxCreateModifier(t *testing.T) {
 	tests := []struct {
 		name                   string
 		request                models.NewSandboxRequest
-		initialAnnotations     map[string]string
 		initialLabels          map[string]string
 		initialWakeRule        *agentsv1alpha1.IngressTrafficRule
 		maxTimeout             int
 		expectAnnotations      map[string]string
-		expectNoAnnotations    []string
 		expectLabels           map[string]string
 		expectWakeRule         bool
 		expectWakePauseTimeout time.Duration
@@ -1355,10 +1462,9 @@ func TestBasicSandboxCreateModifier(t *testing.T) {
 			mockSbx := &sandboxcr.Sandbox{
 				Sandbox: &agentsv1alpha1.Sandbox{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:        "test-sandbox",
-						Namespace:   "default",
-						Annotations: tt.initialAnnotations,
-						Labels:      tt.initialLabels,
+						Name:      "test-sandbox",
+						Namespace: "default",
+						Labels:    tt.initialLabels,
 					},
 				},
 			}
@@ -1378,10 +1484,6 @@ func TestBasicSandboxCreateModifier(t *testing.T) {
 				got, ok := annotations[k]
 				assert.True(t, ok, "expected annotation %q to exist", k)
 				assert.Equal(t, v, got, "annotation %q value mismatch", k)
-			}
-			for _, k := range tt.expectNoAnnotations {
-				_, ok := annotations[k]
-				assert.False(t, ok, "expected annotation %q to NOT exist", k)
 			}
 
 			labels := mockSbx.GetLabels()
@@ -1821,7 +1923,7 @@ func TestBasicSandboxCreateModifier_PodLabels(t *testing.T) {
 		existingPodLabels map[string]string
 	}{
 		{
-			name:              "sets allow-internet-access with no other labels",
+			name:              "accepts omitted request labels",
 			existingLabels:    nil,
 			userLabels:        nil,
 			existingPodLabels: nil,
@@ -1872,7 +1974,6 @@ func TestBasicSandboxCreateModifier_PodLabels(t *testing.T) {
 			require.NotNil(t, crLabels, "sandbox CR labels should not be nil after modifier")
 			assert.NotContains(t, crLabels, agentsv1alpha1.LabelSandboxName,
 				"LabelSandboxName should not be set on sandbox CR labels")
-			assert.Equal(t, agentsv1alpha1.True, crLabels[agentsv1alpha1.LabelAllowInternetAccess])
 
 			// Verify user-provided labels are set on sandbox CR metadata labels
 			for k, v := range tt.userLabels {
@@ -1885,10 +1986,8 @@ func TestBasicSandboxCreateModifier_PodLabels(t *testing.T) {
 			}
 
 			podLabels := mockSbx.GetPodLabels()
-			require.NotNil(t, podLabels, "pod template labels should not be nil after modifier")
 			assert.NotContains(t, podLabels, agentsv1alpha1.LabelSandboxName,
 				"LabelSandboxName should not be set on the pod template")
-			assert.Equal(t, agentsv1alpha1.True, podLabels[agentsv1alpha1.LabelAllowInternetAccess])
 
 			// Verify user-provided labels are propagated to the pod template
 			for k, v := range tt.userLabels {
@@ -2260,30 +2359,4 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 			assert.False(t, exists, "storage-auth annotation should not be present when hook is nil")
 		}
 	})
-}
-
-func TestCleanUpSandboxAfterFailure(t *testing.T) {
-	controller, fc, teardown := Setup(t)
-	defer teardown()
-
-	user := quotaLimitedUser([]quotaspec.QuotaLimit{
-		{Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeAll, Limit: 10},
-	})
-
-	sbx := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-sandbox-cleanup",
-			Namespace: "sandbox-system",
-		},
-	}
-	err := fc.Create(t.Context(), sbx)
-	require.NoError(t, err)
-
-	wrappedSbx := &sandboxcr.Sandbox{Sandbox: sbx, Cache: controller.cache}
-
-	result := controller.cleanUpSandboxAfterFailure(t.Context(), wrappedSbx, user, klog.FromContext(t.Context()))
-	assert.True(t, result)
-
-	err = fc.Get(t.Context(), ctrlclient.ObjectKey{Name: "test-sandbox-cleanup", Namespace: "sandbox-system"}, sbx)
-	assert.True(t, apierrors.IsNotFound(err))
 }

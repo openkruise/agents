@@ -189,10 +189,41 @@ type VolumeInfo struct {
 	VolumeID string `json:"volumeID,omitempty"`
 }
 
+// SandboxNetworkConfig describes outbound access and request header assignments by domain.
 type SandboxNetworkConfig struct {
-	AllowOut []string
-	DenyOut  []string
+	AllowOut            []string
+	DenyOut             []string
+	AllowInternetAccess *bool
+	// On creation, a non-nil map records supplied rules even when no assignments remain.
+	// On update, nil preserves assignments and an empty map clears them.
+	HeaderRules map[string]map[string]string
 }
+
+// SecurityProfileOptions contains mutually exclusive OpenKruise security inputs.
+type SecurityProfileOptions struct {
+	Profile *string
+	// Rules is the legacy inline security-rules JSON array.
+	Rules *string
+}
+
+// SandboxNetworkOptions contains the network configuration and optional native
+// security inputs for claiming or cloning a sandbox.
+type SandboxNetworkOptions struct {
+	NetworkConfig   SandboxNetworkConfig
+	SecurityProfile *SecurityProfileOptions
+}
+
+var (
+	ErrNetworkHeadersWithInlineRules   = errors.New("network header rules conflict with inline security rules")
+	ErrNetworkHeadersWithInlineProfile = errors.New("network header rules conflict with an inline security profile")
+	ErrInlineSecurityRulesWithProfile  = errors.New("inline security rules conflict with an inline security profile")
+	ErrEmptyInlineSecurityRules        = errors.New("inline security rules must not be empty")
+	ErrInvalidInlineSecurityRules      = errors.New("invalid inline security rules")
+	ErrInvalidInlineSecurityProfile    = errors.New("invalid inline security profile")
+	ErrInvalidNetworkAllowOut          = errors.New("invalid allowed destinations")
+	ErrInvalidNetworkDenyOut           = errors.New("invalid denied destinations")
+	ErrInvalidNetworkHeaderRules       = errors.New("invalid network header rules")
+)
 
 type Builder interface {
 	Build() Infrastructure
@@ -305,13 +336,12 @@ type Sandbox interface {
 	InplaceRefresh(ctx context.Context, deepcopy bool) error           // Update the Sandbox resource object to the latest
 	CSIMount(ctx context.Context, driver string, request string) error // request is string config for csi.NodePublishVolumeRequest
 	CreateCheckpoint(ctx context.Context, opts CreateCheckpointOptions) (string, error)
-	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error // Create TrafficPolicy CR for the sandbox
-	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error // Update (replace) existing TrafficPolicy CR with new config
-	SelectNetworkPolicy(ctx context.Context) (*SandboxNetworkConfig, error)      // Query current TrafficPolicy CR and return the effective config
-	// UpdateSecurityRules replaces the sandbox's normalized inline
-	// security-rules annotation with rulesJSON; an empty value removes the
-	// annotation. The write is conflict-retried.
-	UpdateSecurityRules(ctx context.Context, rulesJSON string) error
+	// CreateNetworkPolicy completes network policy installation for a new sandbox.
+	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
+	// UpdateNetworkPolicy replaces destination lists and updates header rules when supplied.
+	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
+	// SelectNetworkPolicy returns the sandbox's current outbound destinations.
+	SelectNetworkPolicy(ctx context.Context) (*SandboxNetworkConfig, error)
 }
 
 type CheckpointInfo struct {

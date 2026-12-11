@@ -420,7 +420,7 @@ func runClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 		log.Info("should wait for sandbox ready", "inplaceUpdate", opts.InplaceUpdate != nil)
 		var err error
 		var creation *SandboxCreationResult
-		metrics.WaitReady, creation, err = WaitForSandboxReady(ctx, sbx, opts, cache, lockType == LockTypeCreate)
+		metrics.WaitReady, creation, err = WaitForSandboxReady(ctx, sbx, opts.WaitReadyTimeout, cache, lockType == LockTypeCreate)
 		if creation != nil {
 			metrics.CreationResults = append(metrics.CreationResults, *creation)
 		}
@@ -1274,16 +1274,16 @@ func setContainerResources(container *corev1.Container, requests, limits corev1.
 	return changed, nil
 }
 
-func WaitForSandboxReady(ctx context.Context, sbx *Sandbox, opts Options, cache infracache.Provider, observeCreation bool) (cost time.Duration, creation *SandboxCreationResult, err error) {
+func WaitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout time.Duration, cache infracache.Provider, observeCreation bool) (cost time.Duration, creation *SandboxCreationResult, err error) {
 	ctx = logs.Extend(ctx, "action", "waitForSandboxReady")
 	log := klog.FromContext(ctx).V(logs.DebugLogLevel).WithValues("sandbox", klog.KObj(sbx))
 	start := time.Now()
 	defer func() {
 		cost = time.Since(start)
 	}()
-	log.Info("waiting for sandbox ready", "timeout", opts.WaitReadyTimeout)
+	log.Info("waiting for sandbox ready", "timeout", waitReadyTimeout)
 	uid := string(sbx.UID)
-	err = cache.NewSandboxWaitReadyTask(ctx, sbx.Sandbox).Wait(opts.WaitReadyTimeout)
+	err = cache.NewSandboxWaitReadyTask(ctx, sbx.Sandbox).Wait(waitReadyTimeout)
 	if observeCreation && uid != "" {
 		if err == nil {
 			// Preserve observed readiness even if subsequent refresh or delivery fails.

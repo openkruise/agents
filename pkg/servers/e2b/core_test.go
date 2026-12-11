@@ -89,11 +89,11 @@ func CreateSandboxWithStatus(t *testing.T, c ctrlclient.Client, sbx *agentsv1alp
 }
 
 func Setup(t *testing.T) (*Controller, ctrlclient.Client, func()) {
-	return setupWithQuota(t, nil)
+	return setupWithQuota(t, nil, false)
 }
 
 func SetupWithQuota(t *testing.T, enforcer sandboxmanager.QuotaEnforcer) (*Controller, ctrlclient.Client, func()) {
-	return setupWithQuota(t, enforcer)
+	return setupWithQuota(t, enforcer, false)
 }
 
 func refreshKeyStorageForTest(t *testing.T, controller *Controller) {
@@ -360,26 +360,27 @@ func TestNewController(t *testing.T) {
 }
 
 func SetupWithMinResumeTimeout(t *testing.T, _ int) (*Controller, ctrlclient.Client, func()) {
-	return setupWithQuota(t, nil)
+	return setupWithQuota(t, nil, false)
 }
 
-func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer) (*Controller, ctrlclient.Client, func()) {
-	return setupWithInfraCache(t, quotaEnforcer, nil)
+func setupWithQuota(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer, networkPolicyAnnotations bool) (*Controller, ctrlclient.Client, func()) {
+	return setupWithInfraCache(t, quotaEnforcer, networkPolicyAnnotations, nil)
 }
 
 // setupWithInfraCache is setupWithQuota with an optional wrapper applied to the
 // cache.Provider handed to Infra, so tests can inject client failures on Infra
 // reads without affecting key storage or the controller's own cache.
-func setupWithInfraCache(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer, wrapInfraCache func(infracache.Provider) infracache.Provider) (*Controller, ctrlclient.Client, func()) {
+func setupWithInfraCache(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforcer, networkPolicyAnnotations bool, wrapInfraCache func(infracache.Provider) infracache.Provider) (*Controller, ctrlclient.Client, func()) {
 	testutils.InitLogOutput()
 	namespace := "sandbox-system"
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
 	opts := config.InitOptions(config.SandboxManagerOptions{
-		SystemNamespace:    namespace,
-		MaxClaimWorkers:    10,
-		MemberlistBindPort: config.DefaultMemberlistBindPort,
+		SystemNamespace:          namespace,
+		MaxClaimWorkers:          10,
+		MemberlistBindPort:       config.DefaultMemberlistBindPort,
+		NetworkPolicyAnnotations: networkPolicyAnnotations,
 	})
 	cache, fc, cacheErr := cachetest.NewTestCache(t)
 	require.NoError(t, cacheErr)
@@ -427,13 +428,6 @@ func setupWithInfraCache(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforce
 	require.NoError(t, fc.Create(t.Context(), secret))
 
 	proxyServer := proxy.NewServer(opts)
-	infraInstance := sandboxcr.NewInfraBuilder(opts).
-		WithCache(infraCache).
-		WithAPIReader(fc).
-		WithRouteReader(proxyServer).
-		Build()
-	require.NoError(t, infraInstance.Run(t.Context()))
-
 	sandboxManager, err := sandboxmanager.NewSandboxManagerBuilder(opts).
 		WithRequestAdapter(controller.adapter).
 		WithQuotaEnforcer(quotaEnforcer).
@@ -445,6 +439,7 @@ func setupWithInfraCache(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforce
 		}).
 		Build()
 	require.NoError(t, err)
+	require.NoError(t, sandboxManager.GetInfra().Run(t.Context()))
 
 	controller.cache = cache
 	controller.manager = sandboxManager

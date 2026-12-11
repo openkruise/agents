@@ -227,7 +227,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 	username := "test-user"
 	tests := []struct {
 		name              string
-		opts              infra.ClaimSandboxOptions
+		opts              claim.Options
 		managerOptions    config.SandboxManagerOptions
 		templateSetup     map[string]int
 		prepareSandbox    func(*agentsv1alpha1.Sandbox)
@@ -240,12 +240,12 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 	}{
 		{
 			name:          "cold start counts one Claim and one new instance",
-			opts:          infra.ClaimSandboxOptions{User: username, Template: "cold-start", CreateOnNoStock: true},
+			opts:          claim.Options{User: username, Template: "cold-start", CreateOnNoStock: true},
 			templateSetup: map[string]int{"cold-start": 0},
 		},
 		{
 			name: "Non-existent template should return error",
-			opts: infra.ClaimSandboxOptions{
+			opts: claim.Options{
 				User:     username,
 				Template: "non-existent-template",
 			},
@@ -254,7 +254,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Template lookup failure should return internal error without claiming",
-			opts: infra.ClaimSandboxOptions{
+			opts: claim.Options{
 				User:      username,
 				Namespace: "team-a",
 				Template:  "lookup-error-template",
@@ -265,7 +265,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "No user",
-			opts: infra.ClaimSandboxOptions{
+			opts: claim.Options{
 				Template: "exist-1",
 			},
 			templateSetup: map[string]int{
@@ -276,7 +276,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Claim with timeout",
-			opts: infra.ClaimSandboxOptions{
+			opts: claim.Options{
 				User:     username,
 				Template: "exist-1",
 				Modifier: func(sandbox claim.Handle) error {
@@ -298,7 +298,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Claim failed with no stock",
-			opts: infra.ClaimSandboxOptions{
+			opts: claim.Options{
 				User:     username,
 				Template: "exist-1",
 			},
@@ -310,7 +310,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Claim with inplace update",
-			opts: infra.ClaimSandboxOptions{
+			opts: claim.Options{
 				User:     username,
 				Template: "exist-1",
 				InplaceUpdate: &config.InplaceUpdateOptions{
@@ -326,7 +326,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Inplace resize request exceeding limit is BadRequest",
-			opts: infra.ClaimSandboxOptions{
+			opts: claim.Options{
 				User:     username,
 				Template: "exist-1",
 				InplaceUpdate: &config.InplaceUpdateOptions{
@@ -348,7 +348,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			// without setting the InplaceUpdate condition, so no simulation goroutine
 			// is needed and the claim should succeed quickly.
 			name: "Claim with metadata-only labels (no inplace update)",
-			opts: infra.ClaimSandboxOptions{
+			opts: claim.Options{
 				User:     username,
 				Template: "exist-1",
 				Modifier: func(sbx claim.Handle) error {
@@ -370,7 +370,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Assignment disabled keeps unmarked pooled sandbox legacy",
-			opts: infra.ClaimSandboxOptions{
+			opts: claim.Options{
 				User:     username,
 				Template: "legacy-pool",
 			},
@@ -386,7 +386,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Assignment disabled clears a pre-existing sandbox ID label",
-			opts: infra.ClaimSandboxOptions{
+			opts: claim.Options{
 				User:     username,
 				Template: "prelabeled-pool",
 			},
@@ -413,7 +413,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				EnableShortSandboxID: true,
 				ShortSandboxIDPrefix: "claim-",
 			},
-			opts: infra.ClaimSandboxOptions{
+			opts: claim.Options{
 				User:     username,
 				Template: "short-id-pool",
 				Modifier: func(sandbox claim.Handle) error {
@@ -453,7 +453,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		{
 			name:           "generator failure prevents any pooled sandbox write",
 			managerOptions: config.SandboxManagerOptions{EnableShortSandboxID: true},
-			opts: infra.ClaimSandboxOptions{
+			opts: claim.Options{
 				User:     username,
 				Template: "failed-generator-pool",
 			},
@@ -622,7 +622,9 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				}
 				histogramBefore := managerHistogram(t, sandboxClaimDuration, namespace, "success", claimType).GetSampleCount()
 				wantRequestCounts := resultCounterSums(t, sandboxClaimCreationResponses)
-				got, err := manager.ClaimSandbox(t.Context(), ClaimSandboxOptions{Infra: tt.opts})
+				got, err := manager.ClaimSandbox(t.Context(), ClaimSandboxOptions{
+					Infra: infra.ClaimSandboxOptions{Options: tt.opts},
+				})
 				wantSuccess, wantFailure, wantCreation := successBefore, failureBefore, creationBefore
 				if err == nil {
 					wantSuccess++
@@ -2331,6 +2333,32 @@ func (f *fakeManagerQuota) Release(_ context.Context, req quota.ReleaseRequest) 
 
 func (f *fakeManagerQuota) Cleanup(_ context.Context, _ string) error {
 	return nil
+}
+
+type failedNetworkPolicySandbox struct{ infra.Sandbox }
+
+func (failedNetworkPolicySandbox) CreateNetworkPolicy(context.Context, infra.SandboxNetworkConfig) error {
+	return fmt.Errorf("policy write failed")
+}
+
+func TestNetworkPolicyFailureDeletesSandboxAndReleasesQuota(t *testing.T) {
+	mgr, client := setupTestManager(t)
+	q := &fakeManagerQuota{}
+	mgr.quota = q
+	sbx := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "policy-failure",
+		Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: "owner", agentsv1alpha1.AnnotationLock: "reserved"},
+	}}
+	require.NoError(t, client.Create(t.Context(), sbx))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := mgr.installNetworkPolicy(ctx, DeleteSandboxOptions{
+		Sandbox: failedNetworkPolicySandbox{sandboxcr.AsSandbox(sbx, mgr.infra.GetCache())}, User: "owner",
+		Quota: &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{{Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeRunning, Limit: 1}}},
+	}, &infra.SandboxNetworkOptions{})
+	require.ErrorContains(t, err, "policy write failed; clean up sandbox: true")
+	require.True(t, apierrors.IsNotFound(client.Get(t.Context(), ctrlclient.ObjectKeyFromObject(sbx), sbx)))
+	require.Equal(t, quota.ReleaseRequest{User: "owner", LockString: "reserved"}, q.lastRelease)
 }
 
 func TestSandboxManagerQuotaAdmission(t *testing.T) {

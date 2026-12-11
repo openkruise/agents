@@ -65,6 +65,12 @@ const (
 	// the calling workload's verified identity.
 	AnnotationSecurityRules = InternalPrefix + "security-rules"
 
+	// AnnotationSecurityProfile carries the inline egress SecurityProfile for one Sandbox.
+	AnnotationSecurityProfile = InternalPrefix + "security-profile"
+
+	// AnnotationE2BNetwork carries the E2B outbound network policy for one Sandbox.
+	AnnotationE2BNetwork = InternalPrefix + "e2b-network"
+
 	// AnnotationTemplateBuildState tracks the persisted state of the two-phase
 	// E2B Template Build protocol. Sandbox-manager is its sole writer.
 	AnnotationTemplateBuildState = InternalPrefix + "build-state"
@@ -104,10 +110,10 @@ const (
 	AnnotationEnvdURL         = E2BPrefix + "envd-url"
 	// AnnotationCSIVolumeConfig is the annotation key for CSI mount configuration.
 	AnnotationCSIVolumeConfig = E2BPrefix + "csi-volume-config"
-	// MetadataKeySecurityRules is the reserved E2B metadata key whose value is
-	// a JSON array of inline security rules. It is consumed by the Sandbox
-	// Manager and normalized into AnnotationSecurityRules; tenants can never
-	// write AnnotationSecurityRules directly.
+	// MetadataKeySecurityRules is the reserved E2B metadata key for the legacy
+	// JSON array of inline security rules. The E2B API reads this key, and
+	// sandboxcr validates and writes the rules to AnnotationSecurityRules.
+	// Only the system can write AnnotationSecurityRules directly.
 	MetadataKeySecurityRules = E2BPrefix + "security-rules"
 )
 
