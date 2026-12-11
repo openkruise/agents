@@ -140,6 +140,15 @@ func (r *RateLimiter) UpdateRateLimiter(box *agentsv1alpha1.Sandbox) bool {
 	return inCreatingTrack
 }
 
+// Forget stops tracking the named sandbox. UpdateRateLimiter only untracks a sandbox
+// it can still read, so a creating high-priority sandbox that is deleted would
+// otherwise stay tracked and keep delaying normal sandbox creation.
+func (r *RateLimiter) Forget(namespace, name string) {
+	r.mu.Lock()
+	delete(r.highPrioritySandboxTrack, fmt.Sprintf("%s/%s", namespace, name))
+	r.mu.Unlock()
+}
+
 func (r *RateLimiter) getPrioritySandboxTrackCount() int {
 	r.mu.RLock()
 	count := len(r.highPrioritySandboxTrack)

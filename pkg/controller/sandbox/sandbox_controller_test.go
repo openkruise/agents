@@ -5829,10 +5829,12 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 	now := metav1.Now()
 
 	tests := []struct {
-		name               string
-		sandbox            *agentsv1alpha1.Sandbox
-		pod                *corev1.Pod
-		setupRL            func(rl *core.RateLimiter)
+		name    string
+		sandbox *agentsv1alpha1.Sandbox
+		pod     *corev1.Pod
+		setupRL func(rl *core.RateLimiter)
+		// deletedSandboxes are reconciled before sandbox; they are absent from the client.
+		deletedSandboxes   []types.NamespacedName
 		expectRequeueAfter bool
 		wantErr            bool
 	}{
@@ -5879,6 +5881,56 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 				}
 			},
 			expectRequeueAfter: true,
+			wantErr:            false,
+		},
+		{
+			name: "normal pending sandbox proceeds once tracked high-priority sandboxes are deleted",
+			sandbox: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "normal-sandbox-after-delete",
+					Namespace:         "default",
+					Finalizers:        []string{core.SandboxFinalizer},
+					CreationTimestamp: now,
+				},
+				Spec: agentsv1alpha1.SandboxSpec{
+					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+						Template: &corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "test", Image: "nginx"}},
+							},
+						},
+					},
+				},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxPending,
+				},
+			},
+			pod: nil,
+			setupRL: func(rl *core.RateLimiter) {
+				for i := 0; i <= core.PrioritySandboxThreshold(); i++ {
+					rl.UpdateRateLimiter(&agentsv1alpha1.Sandbox{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:              fmt.Sprintf("hp-%d", i),
+							Namespace:         "ns",
+							CreationTimestamp: metav1.Now(),
+							Annotations: map[string]string{
+								agentsv1alpha1.SandboxAnnotationPriority: "1",
+							},
+						},
+						Status: agentsv1alpha1.SandboxStatus{
+							Phase: agentsv1alpha1.SandboxPending,
+						},
+					})
+				}
+			},
+			deletedSandboxes: func() []types.NamespacedName {
+				var names []types.NamespacedName
+				for i := 0; i <= core.PrioritySandboxThreshold(); i++ {
+					names = append(names, types.NamespacedName{Namespace: "ns", Name: fmt.Sprintf("hp-%d", i)})
+				}
+				return names
+			}(),
+			expectRequeueAfter: false,
 			wantErr:            false,
 		},
 		{
@@ -6019,6 +6071,12 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 				}),
 				checkpointControl: core.NewCheckpointControl(fakeClient, fakeRecorder),
 				rateLimiter:       rl,
+				metricsCleanup:    &fakeEnqueuer{},
+			}
+
+			for _, name := range tt.deletedSandboxes {
+				_, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: name})
+				require.NoError(t, err)
 			}
 
 			req := ctrl.Request{
@@ -6039,6 +6097,12 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 			}
 			if !tt.expectRequeueAfter && result.RequeueAfter > 0 {
 				t.Errorf("expected RequeueAfter == 0, got %v", result.RequeueAfter)
+			}
+			if len(tt.deletedSandboxes) > 0 {
+				pod := &corev1.Pod{}
+				require.NoError(t, fakeClient.Get(context.Background(), req.NamespacedName, pod),
+					"normal sandbox Pod must be created after deleted high-priority sandboxes are forgotten")
+				require.True(t, metav1.IsControlledBy(pod, tt.sandbox))
 			}
 		})
 	}
@@ -7661,6 +7725,7 @@ func TestReconcile_NotFoundEnqueuesAsyncCleanup(t *testing.T) {
 	r := &SandboxReconciler{
 		Client:         cli,
 		Scheme:         scheme,
+		rateLimiter:    core.NewRateLimiter(),
 		metricsCleanup: enq,
 	}
 
