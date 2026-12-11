@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"flag"
 	"fmt"
 	"reflect"
@@ -44,6 +45,7 @@ import (
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	"github.com/openkruise/agents/pkg/discovery"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/lifecycle/policy"
 	"github.com/openkruise/agents/pkg/pausedretention"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
@@ -315,11 +317,16 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		// At this point, the sandbox status may have changed, so we need to process it
 		if inCreatingTrack := r.rateLimiter.UpdateRateLimiter(box); inCreatingTrack {
 			requeueDuration := box.CreationTimestamp.Time.Add(time.Duration(core.MaxSandboxCreateDelay()) * time.Second).Sub(time.Now())
+			if _, managed := box.Annotations[agentsv1alpha1.AnnotationRuntimeTimeoutPolicy]; managed {
+				if !crl.Requeue {
+					crl.RequeueAfter = earlierRequeue(crl.RequeueAfter, requeueDuration)
+				}
+				return
+			}
 			crl = ctrl.Result{RequeueAfter: requeueDuration}
 		}
 	}()
 
-	newStatus := box.Status.DeepCopy()
 	if box.Annotations == nil {
 		box.Annotations = map[string]string{}
 	}
@@ -356,10 +363,9 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// while still nil and record every failed Reconcile as successful.
 	defer func() { tracing.EndSpan(ctx, reconcileSpan, err) }()
 
-	args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus}
-
 	// ensure sandbox terminating
 	if !box.DeletionTimestamp.IsZero() {
+		args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: box.Status.DeepCopy()}
 		if box.Status.Phase != agentsv1alpha1.SandboxFailed && box.Status.Phase != agentsv1alpha1.SandboxSucceeded {
 			klog.FromContext(ctx).Info("Sandbox Delete started", "sandbox", klog.KObj(box), "previousPhase", string(box.Status.Phase))
 		}
@@ -386,7 +392,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		return reconcile.Result{}, err
 	}
 
-	// Check ShutdownTime and PauseTime.
+	// Check deletion and pause deadlines.
 	result, done, timerErr := r.checkTimers(ctx, box, metav1.Now())
 	if done {
 		return result, timerErr
@@ -394,8 +400,8 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	requeueAfter := result.RequeueAfter
 
 	// calculate sandbox status
-	var shouldRequeue bool
-	newStatus, shouldRequeue = r.calculateStatus(ctx, args)
+	args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: box.Status.DeepCopy()}
+	newStatus, shouldRequeue := r.calculateStatus(ctx, args)
 	if shouldRequeue {
 		return reconcile.Result{RequeueAfter: requeueAfter}, r.updateSandboxStatus(ctx, *newStatus, box)
 	}
@@ -413,7 +419,9 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	switch newStatus.Phase {
 	case agentsv1alpha1.SandboxPending:
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxRunning)
-		requeueAfter, err = r.getControl(args.Pod).EnsureSandboxRunning(ctx, args)
+		runningRequeue, runningErr := r.getControl(args.Pod).EnsureSandboxRunning(ctx, args)
+		requeueAfter = earlierRequeue(requeueAfter, runningRequeue)
+		err = runningErr
 		tracing.EndSpan(ctx, span, err)
 	case agentsv1alpha1.SandboxRunning:
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxUpdated)
@@ -462,7 +470,9 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		tracing.EndSpan(ctx, span, err)
 	case agentsv1alpha1.SandboxRecycling:
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxRecycled)
-		requeueAfter, err = r.getControl(args.Pod).EnsureSandboxRecycled(ctx, args)
+		recycleRequeue, recycleErr := r.getControl(args.Pod).EnsureSandboxRecycled(ctx, args)
+		requeueAfter = earlierRequeue(requeueAfter, recycleRequeue)
+		err = recycleErr
 		tracing.EndSpan(ctx, span, err)
 	default:
 		klog.FromContext(ctx).Info("sandbox status phase is invalid", "sandbox", klog.KObj(box), "phase", box.Status.Phase)
@@ -1254,55 +1264,41 @@ func (r *SandboxReconciler) checkTimers(ctx context.Context, box *agentsv1alpha1
 		}
 	}
 
-	if done, err := r.handleShutdownTimeout(ctx, box, now); done {
-		return ctrl.Result{}, true, err
-	}
-	if box.Spec.PauseTime != nil && !box.Spec.Paused {
-		// The one-shot PauseTime deadline and an AutoPausePolicy pause rule both
-		// stay in force; whichever comes due first pauses the sandbox. They only
-		// ever move Spec.Paused in the same direction, and a pause performed here
-		// ends the reconcile, so the probe-driven loop cannot write behind it.
+	if shouldPauseBeforeDelete(box, now) {
+		// A due legacy pause runs before deletion: pausing preserves state and
+		// re-arms ShutdownTime by the retention, deleting first loses it.
 		if result, done, err := r.handlePauseTimeout(ctx, box, now); done {
 			return result, true, err
 		}
 	}
-	return ctrl.Result{RequeueAfter: r.calcTimeoutRequeue(box, now)}, false, nil
+
+	deletion, done, err := r.checkDeletionDeadline(ctx, box, now)
+	if done || !box.DeletionTimestamp.IsZero() {
+		return deletion, done, err
+	}
+	if _, managed := box.Annotations[agentsv1alpha1.AnnotationRuntimeTimeoutPolicy]; managed {
+		switch box.Status.Phase {
+		case agentsv1alpha1.SandboxPaused, agentsv1alpha1.SandboxResuming:
+			return deletion, false, nil
+		}
+	}
+	if result, done, err := r.handlePauseTimeout(ctx, box, now); done {
+		return result, true, err
+	}
+	if !box.Spec.Paused {
+		deletion.RequeueAfter = earlierRequeue(deletion.RequeueAfter, requeueAfter(now, box.Spec.PauseTime))
+	}
+	return deletion, false, nil
 }
 
 // handlePauseTimeout triggers auto-pause when PauseTime has been reached.
-// It returns (result, true, err) when the caller should return immediately,
-// or (_, false, nil) when reconciliation should continue.
 func (r *SandboxReconciler) handlePauseTimeout(ctx context.Context, box *agentsv1alpha1.Sandbox, now metav1.Time) (ctrl.Result, bool, error) {
-	if box.Spec.PauseTime == nil || box.Spec.Paused {
+	if box.Spec.Paused || !pauseTimeReached(box.Spec.PauseTime, now) {
 		return ctrl.Result{}, false, nil
 	}
-	if !pauseTimeReached(box.Spec.PauseTime, now) {
-		return ctrl.Result{}, false, nil
-	}
-
 	klog.FromContext(ctx).Info("sandbox pause time reached", "sandbox", klog.KObj(box))
-	modified := box.DeepCopy()
-	// Optimistic-lock so concurrent writers surface as 409 instead of
-	// silently winning a last-writer race.
-	patch := client.MergeFromWithOptions(box, client.MergeFromWithOptimisticLock{})
-	modified.Spec.Paused = true
-
-	// If the sandbox has a paused-retention policy, extend ShutdownTime so the
-	// sandbox is preserved for the configured duration after being paused.
-	if retention, managed := r.resolveRetentionAnnotationOrDefault(ctx, box); managed {
-		if box.Spec.ShutdownTime != nil {
-			newShutdown := metav1.NewTime(pausedretention.PausedShutdownTime(now.Time, retention))
-			modified.Spec.ShutdownTime = &newShutdown
-			// Keep PauseTime aligned so the next connect/resume can preserve auto-pause mode.
-			modified.Spec.PauseTime = &newShutdown
-		}
-	}
-
-	patchCtx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerPatchSandbox)
-	err := r.Patch(patchCtx, modified, patch)
-	tracing.EndSpan(patchCtx, span, err)
-	if err != nil {
-		if errors.IsConflict(err) {
+	if err := r.pauseSandbox(ctx, box, now); err != nil {
+		if errors.IsConflict(err) || stderrors.Is(err, errLifecycleWriteExpired) {
 			return ctrl.Result{Requeue: true}, true, nil
 		}
 		return ctrl.Result{}, true, err
@@ -1310,70 +1306,64 @@ func (r *SandboxReconciler) handlePauseTimeout(ctx context.Context, box *agentsv
 	return ctrl.Result{}, true, nil
 }
 
-// handleShutdownTimeout deletes the sandbox when ShutdownTime has been reached.
-// When a paused-retention annotation is present, the shutdown is deferred until
-// after pause has had a chance to execute (pause extends ShutdownTime).
-func (r *SandboxReconciler) handleShutdownTimeout(ctx context.Context, box *agentsv1alpha1.Sandbox, now metav1.Time) (bool, error) {
-	if box.Spec.ShutdownTime == nil || !box.DeletionTimestamp.IsZero() {
-		return false, nil
+// shouldPauseBeforeDelete reports a legacy sandbox whose pause and shutdown
+// timers are both overdue. Its pause must run before deletion, because only the
+// pause can re-arm ShutdownTime by the retention. A managed delivery owns its
+// own pause priority and never defers deletion here.
+func shouldPauseBeforeDelete(box *agentsv1alpha1.Sandbox, now metav1.Time) bool {
+	if _, managed := box.Annotations[agentsv1alpha1.AnnotationRuntimeTimeoutPolicy]; managed {
+		return false
 	}
-	if box.Spec.ShutdownTime.After(now.Time) {
-		return false, nil
+	// No retention: pausing would not extend shutdown.
+	if _, hasRetention := box.Annotations[agentsv1alpha1.AnnotationReservePausedSandboxDuration]; !hasRetention {
+		return false
 	}
-
-	// When paused retention is managed by the one-shot PauseTime path, allow a
-	// due pause to run before deletion so it can extend ShutdownTime. This
-	// deferral is bounded because handlePauseTimeout executes in the same
-	// reconcile, whether or not an AutoPausePolicy is also configured.
-	if _, hasRetention := box.Annotations[agentsv1alpha1.AnnotationReservePausedSandboxDuration]; hasRetention &&
-		!box.Spec.Paused &&
-		box.Spec.PauseTime != nil &&
-		pauseTimeReached(box.Spec.PauseTime, now) {
-		return false, nil
+	// Already paused, or no pause timer due.
+	if box.Spec.Paused || !pauseTimeReached(box.Spec.PauseTime, now) {
+		return false
 	}
-
-	return true, r.deleteExpiredSandbox(ctx, box)
+	// Shutdown not set or not yet overdue.
+	return box.Spec.ShutdownTime != nil && !box.Spec.ShutdownTime.IsZero() &&
+		!box.Spec.ShutdownTime.After(now.Time)
 }
 
-// handleCompletedSandboxShutdown enforces ShutdownTime for a sandbox in a
-// terminal phase (Succeeded or Failed). Nothing else reconciles such a sandbox,
-// yet it and its terminated Pod remain, and the Pod deletion webhook rejects
-// Pod GC while the Sandbox exists, so skipping ShutdownTime here would leak both
-// forever. A terminal sandbox never pauses, so the paused-retention deferral in
-// handleShutdownTimeout does not apply.
+func sandboxDeletionDeadline(ctx context.Context, box *agentsv1alpha1.Sandbox) (time.Time, string) {
+	deadline, reason, err := policy.DeletionDeadline(box)
+	if err != nil {
+		klog.FromContext(ctx).Error(err, "invalid sandbox lifecycle configuration", "sandbox", klog.KObj(box))
+	}
+	return deadline, reason
+}
+
+func (r *SandboxReconciler) checkDeletionDeadline(ctx context.Context, box *agentsv1alpha1.Sandbox, now metav1.Time) (ctrl.Result, bool, error) {
+	deadline, reason := sandboxDeletionDeadline(ctx, box)
+	if deadline.IsZero() {
+		return ctrl.Result{}, false, nil
+	}
+	if wait := deadline.Sub(now.Time); wait > 0 {
+		return ctrl.Result{RequeueAfter: wait}, false, nil
+	}
+	return ctrl.Result{}, true, r.deleteExpiredSandbox(ctx, box, deadline, reason)
+}
+
+// handleCompletedSandboxShutdown enforces the independent shutdown deadline.
+// Terminal objects cannot earn a new pause and do not use the pause retention clock.
 func (r *SandboxReconciler) handleCompletedSandboxShutdown(ctx context.Context, box *agentsv1alpha1.Sandbox, now metav1.Time) (ctrl.Result, error) {
-	if box.Spec.ShutdownTime == nil {
-		return ctrl.Result{}, nil
-	}
-	if delta := box.Spec.ShutdownTime.Sub(now.Time); delta > 0 {
-		return ctrl.Result{RequeueAfter: delta}, nil
-	}
-	return ctrl.Result{}, r.deleteExpiredSandbox(ctx, box)
+	result, _, err := r.checkDeletionDeadline(ctx, box, now)
+	return result, err
 }
 
-func (r *SandboxReconciler) deleteExpiredSandbox(ctx context.Context, box *agentsv1alpha1.Sandbox) error {
-	klog.FromContext(ctx).Info("sandbox shutdown time reached, deleting", "sandbox", klog.KObj(box), "shutdownTime", box.Spec.ShutdownTime, "phase", string(box.Status.Phase))
+func (r *SandboxReconciler) deleteExpiredSandbox(ctx context.Context, box *agentsv1alpha1.Sandbox, deadline time.Time, reason string) error {
+	klog.FromContext(ctx).Info("sandbox deletion deadline reached", "sandbox", klog.KObj(box),
+		"reason", reason, "deadline", deadline, "phase", box.Status.Phase)
 	delCtx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerDeleteSandbox)
-	delErr := r.Delete(delCtx, box)
-	tracing.EndSpan(delCtx, span, client.IgnoreNotFound(delErr))
-	return client.IgnoreNotFound(delErr)
-}
-
-// calcTimeoutRequeue returns the nearest requeue duration based on pending
-// PauseTime and ShutdownTime that have not yet been reached.
-func (r *SandboxReconciler) calcTimeoutRequeue(box *agentsv1alpha1.Sandbox, now metav1.Time) time.Duration {
-	var requeueAfter time.Duration
-	if box.Spec.PauseTime != nil && !box.Spec.Paused {
-		if delta := box.Spec.PauseTime.Sub(now.Time); delta > 0 {
-			requeueAfter = delta
-		}
-	}
-	if box.Spec.ShutdownTime != nil && box.DeletionTimestamp.IsZero() {
-		if delta := box.Spec.ShutdownTime.Sub(now.Time); delta > 0 && (requeueAfter == 0 || delta < requeueAfter) {
-			requeueAfter = delta
-		}
-	}
-	return requeueAfter
+	// Delete only the version whose deadline expired. A concurrent update or
+	// replacement makes the delete conflict and lets the next reconcile recheck it.
+	err := client.IgnoreNotFound(r.Delete(delCtx, box, client.Preconditions{
+		UID: &box.UID, ResourceVersion: &box.ResourceVersion,
+	}))
+	tracing.EndSpan(delCtx, span, err)
+	return err
 }
 
 // resolveRetentionAnnotationOrDefault parses the paused-retention annotation value.

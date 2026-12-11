@@ -36,6 +36,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/lifecycle/policy"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 )
@@ -244,66 +245,50 @@ func SetNowFuncForTesting(fn func() time.Time) func() {
 	return func() { nowFunc = prev }
 }
 
-// GetSandboxState returns these reasons to identify the branch that produced
-// each state. Callers outside this package treat the reason as opaque text.
-const (
-	sandboxStateReasonResourceDeleted     = "ResourceDeleted"
-	sandboxStateReasonShutdownTimeReached = "ShutdownTimeReached"
-	sandboxStateReasonResourcePending     = "ResourcePending"
-	sandboxStateReasonResourceSucceeded   = "ResourceSucceeded"
-	sandboxStateReasonResourceFailed      = "ResourceFailed"
-	sandboxStateReasonResourceTerminating = "ResourceTerminating"
-	sandboxStateReasonSbsReady            = "ResourceControlledBySbsAndReady"
-	sandboxStateReasonSbsNotReady         = "ResourceControlledBySbsButNotReady"
-	sandboxStateReasonClaimedAndPaused    = "RunningResourceClaimedAndPaused"
-	sandboxStateReasonClaimedAndReady     = "RunningResourceClaimedAndReady"
-	sandboxStateReasonClaimedButNotReady  = "RunningResourceClaimedButNotReady"
-	sandboxStateReasonNotRunningClaimed   = "NotRunningResourceClaimed"
-)
-
 // GetSandboxState maps one Sandbox observation to the neutral lifecycle state
 // and the backend diagnostic reason that produced it. The mapping from CR
 // phases, conditions and reasons to the neutral vocabulary stays here; callers
-// classify on the state only.
+// classify on the state only. The reason comes from the sandboxstate vocabulary,
+// and callers outside this package treat it as opaque text.
 // NOTE: the reason is unique and hard-coded, so we can easily search the conditions of some reason when debugging.
 func GetSandboxState(sbx *agentsv1alpha1.Sandbox) (state string, reason string) {
 	if sbx.DeletionTimestamp != nil {
-		return sandboxstate.Dead, sandboxStateReasonResourceDeleted
+		return sandboxstate.Dead, sandboxstate.ReasonResourceDeleted
 	}
-	if sbx.Spec.ShutdownTime != nil && nowFunc().After(sbx.Spec.ShutdownTime.Time) {
-		return sandboxstate.Expired, sandboxStateReasonShutdownTimeReached
+	if reason := expirationReason(sbx, nowFunc()); reason != "" {
+		return sandboxstate.Expired, reason
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxPending {
-		return sandboxstate.Creating, sandboxStateReasonResourcePending
+		return sandboxstate.Creating, sandboxstate.ReasonResourcePending
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxSucceeded {
-		return sandboxstate.Dead, sandboxStateReasonResourceSucceeded
+		return sandboxstate.Dead, sandboxstate.ReasonResourceSucceeded
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxFailed {
-		return sandboxstate.Dead, sandboxStateReasonResourceFailed
+		return sandboxstate.Dead, sandboxstate.ReasonResourceFailed
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxTerminating {
-		return sandboxstate.Dead, sandboxStateReasonResourceTerminating
+		return sandboxstate.Dead, sandboxstate.ReasonResourceTerminating
 	}
 
 	sandboxReady := IsSandboxReady(sbx)
 	if IsControlledBySandboxSet(sbx) {
 		if sandboxReady {
-			return sandboxstate.Available, sandboxStateReasonSbsReady
+			return sandboxstate.Available, sandboxstate.ReasonResourceControlledBySbsAndReady
 		}
-		return sandboxstate.Creating, sandboxStateReasonSbsNotReady
+		return sandboxstate.Creating, sandboxstate.ReasonResourceControlledBySbsButNotReady
 	}
 	if sbx.Status.Phase != agentsv1alpha1.SandboxRunning {
 		// Paused and Resuming phases are both treated as paused state
-		return sandboxstate.Paused, sandboxStateReasonNotRunningClaimed
+		return sandboxstate.Paused, sandboxstate.ReasonNotRunningResourceClaimed
 	}
 	if sbx.Spec.Paused {
-		return sandboxstate.Paused, sandboxStateReasonClaimedAndPaused
+		return sandboxstate.Paused, sandboxstate.ReasonRunningResourceClaimedAndPaused
 	}
 	if sandboxReady {
-		return sandboxstate.Running, sandboxStateReasonClaimedAndReady
+		return sandboxstate.Running, sandboxstate.ReasonRunningResourceClaimedAndReady
 	}
-	return sandboxstate.Provisioning, sandboxStateReasonClaimedButNotReady
+	return sandboxstate.Provisioning, sandboxstate.ReasonRunningResourceClaimedButNotReady
 }
 
 func IsControlledBySandboxSet(sbx *agentsv1alpha1.Sandbox) bool {
@@ -352,10 +337,17 @@ func IsLiveForQuota(sbx *agentsv1alpha1.Sandbox) bool {
 // pauseResumeConflict reports lifecycle conditions that rule out either transition.
 func pauseResumeConflict(sbx *agentsv1alpha1.Sandbox) string {
 	if sbx.DeletionTimestamp != nil {
-		return "SandboxIsTerminating"
+		return sandboxstate.ReasonSandboxIsTerminating
 	}
-	if sbx.Spec.ShutdownTime != nil && nowFunc().After(sbx.Spec.ShutdownTime.Time) {
-		return sandboxStateReasonShutdownTimeReached
+	return expirationReason(sbx, nowFunc())
+}
+
+func expirationReason(sbx *agentsv1alpha1.Sandbox, now time.Time) string {
+	// The controller reports invalid policy data and still honors an independent
+	// shutdown deadline. An invalid pause policy cannot expire an object.
+	deadline, reason, _ := policy.DeletionDeadline(sbx)
+	if !deadline.IsZero() && !deadline.After(now) {
+		return reason
 	}
 	return ""
 }
@@ -369,21 +361,21 @@ func IsSandboxPausable(sbx *agentsv1alpha1.Sandbox) (bool, string) {
 		state, _ := GetSandboxState(sbx)
 		switch state {
 		case sandboxstate.Available, sandboxstate.Creating:
-			return false, "SandboxStateNotAllowed"
+			return false, sandboxstate.ReasonSandboxStateNotAllowed
 		}
 	}
 	switch sbx.Status.Phase {
 	case agentsv1alpha1.SandboxPaused:
-		return true, "SandboxIsPaused"
+		return true, sandboxstate.ReasonSandboxIsPaused
 	case agentsv1alpha1.SandboxRunning:
 		if IsSandboxReady(sbx) {
-			return true, "SandboxIsRunningAndReady"
+			return true, sandboxstate.ReasonSandboxIsRunningAndReady
 		}
 		// Running-but-not-ready claimed sandboxes are reported as provisioning by
 		// GetSandboxState; pause only accepts a ready instance.
-		return false, "SandboxIsRunningButNotReady"
+		return false, sandboxstate.ReasonSandboxIsRunningButNotReady
 	default:
-		return false, "SandboxPhaseNotAllowed"
+		return false, sandboxstate.ReasonSandboxPhaseNotAllowed
 	}
 }
 
@@ -396,22 +388,22 @@ func IsSandboxResumable(sbx *agentsv1alpha1.Sandbox) (bool, string) {
 	switch sbx.Status.Phase {
 	case agentsv1alpha1.SandboxRunning:
 		if sbx.Spec.Paused {
-			return false, "SandboxIsPausing"
+			return false, sandboxstate.ReasonSandboxIsPausing
 		}
-		return true, "SandboxIsRunning"
+		return true, sandboxstate.ReasonSandboxIsRunning
 	case agentsv1alpha1.SandboxResuming:
-		return true, "SandboxIsResuming"
+		return true, sandboxstate.ReasonSandboxIsResuming
 	default:
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxPaused {
 		pauseCond := GetSandboxCondition(&sbx.Status, string(agentsv1alpha1.SandboxConditionPaused))
 		paused := pauseCond != nil && pauseCond.Status == metav1.ConditionTrue
 		if paused {
-			return true, "SandboxIsPaused"
+			return true, sandboxstate.ReasonSandboxIsPaused
 		}
-		return false, "SandboxIsPausing"
+		return false, sandboxstate.ReasonSandboxIsPausing
 	}
-	return false, "SandboxPhaseNotAllowed"
+	return false, sandboxstate.ReasonSandboxPhaseNotAllowed
 }
 
 // WakeOnIngressTrafficEnabled reports whether the sandbox opted into

@@ -1679,6 +1679,20 @@ func TestIsSandboxResumable(t *testing.T) {
 			expectedReason: "SandboxIsResuming",
 		},
 		{
+			name: "Managed resuming sandbox with pause intent remains resumable",
+			sandbox: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{agentsv1alpha1.AnnotationRuntimeTimeoutPolicy: "pause:5m"},
+				},
+				Spec: agentsv1alpha1.SandboxSpec{Paused: true},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxResuming,
+				},
+			},
+			expectedResult: true,
+			expectedReason: "SandboxIsResuming",
+		},
+		{
 			name: "Paused sandbox with paused condition is resumable",
 			sandbox: &agentsv1alpha1.Sandbox{
 				Status: agentsv1alpha1.SandboxStatus{

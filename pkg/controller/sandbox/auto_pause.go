@@ -18,6 +18,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -31,8 +32,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/lifecycle/policy"
 	"github.com/openkruise/agents/pkg/pausedretention"
+	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 )
@@ -206,6 +210,9 @@ func (r *SandboxReconciler) tryPause(
 
 	oldPaused := box.Spec.Paused
 	if err := r.pauseSandbox(ctx, box, now); err != nil {
+		if errors.Is(err, errLifecycleWriteExpired) {
+			return staleCacheRequeueInterval, nil
+		}
 		return 0, err
 	}
 	klog.FromContext(ctx).Info("auto-pause: pausing sandbox", "sandbox", klog.KObj(box))
@@ -626,45 +633,53 @@ func (r *SandboxReconciler) tryResume(
 	return 0, nil
 }
 
-// pauseSandbox sets Spec.Paused and, for a sandbox under a paused-retention
-// policy, extends ShutdownTime so the sandbox is preserved for the configured
-// duration after being paused.
-//
-// Probe-driven auto-pause owns the pause decision and therefore extends a
-// managed ShutdownTime itself when the pause actually fires. Until then,
-// ShutdownTime remains the hard lifetime bound; handleShutdownTimeout does not
-// defer deletion waiting for a probe that may never report idle.
+var errLifecycleWriteExpired = errors.New("sandbox expired before lifecycle write")
+
+// pauseSandbox records the pause intent and its deadline changes in the same
+// version-checked write, for either a timer or an idle probe.
 func (r *SandboxReconciler) pauseSandbox(ctx context.Context, box *agentsv1alpha1.Sandbox, now metav1.Time) error {
 	if box.Spec.Paused {
 		return nil
 	}
+	// Only the error matters here: a pause must not proceed when the stored
+	// policy data cannot be read back as a deadline.
+	if _, err := policy.PauseDeadline(box); err != nil {
+		return fmt.Errorf("cannot pause sandbox with invalid lifecycle: %w", err)
+	}
 
 	modified := box.DeepCopy()
 	modified.Spec.Paused = true
-	var newShutdown *metav1.Time
-	if retention, managed := r.resolveRetentionAnnotationOrDefault(ctx, box); managed && box.Spec.ShutdownTime != nil {
+	if policy.ApplyPauseIntent(modified) {
+		// Pause wins only while the decision precedes the independent shutdown
+		// deadline; a later decision defers to deletion.
+		if shutdown := box.Spec.ShutdownTime; shutdown != nil && !now.Time.Before(shutdown.Time) {
+			return errLifecycleWriteExpired
+		}
+	} else if retention, managed := r.resolveRetentionAnnotationOrDefault(ctx, box); managed && box.Spec.ShutdownTime != nil {
+		// Legacy sandbox, or an unreadable runtime policy annotation. The original
+		// logic applies: extend the shutdown deadline by the retention.
 		extended := metav1.NewTime(pausedretention.PausedShutdownTime(now.Time, retention))
-		newShutdown = &extended
 		modified.Spec.ShutdownTime = &extended
 		// Keep PauseTime aligned so the next connect/resume can preserve auto-pause mode.
 		modified.Spec.PauseTime = &extended
 	}
 
 	patch := client.MergeFromWithOptions(box, client.MergeFromWithOptimisticLock{})
-	if err := r.Patch(ctx, modified, patch); err != nil {
+	patchCtx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerPatchSandbox)
+	err := r.Patch(patchCtx, modified, patch)
+	tracing.EndSpan(patchCtx, span, err)
+	if err != nil {
 		return fmt.Errorf("failed to patch sandbox paused=true: %w", err)
 	}
 
-	logger := klog.FromContext(ctx)
-	logger.Info("auto-pause: patched sandbox paused", "sandbox", klog.KObj(box), "paused", true)
-	// Update the local copy so subsequent logic sees the change.
-	box.Spec.Paused = true
-	if newShutdown != nil {
-		logger.Info("auto-pause: extended shutdown time for paused retention",
-			"sandbox", klog.KObj(box), "shutdownTime", *newShutdown)
-		box.Spec.ShutdownTime = newShutdown
-		box.Spec.PauseTime = newShutdown
+	// The write cleared the deadlines, so the next reconcile must wait for the
+	// cache instead of deleting the sandbox from the stale object.
+	if _, managed := modified.Annotations[agentsv1alpha1.AnnotationRuntimeTimeoutPolicy]; managed {
+		core.ResourceVersionExpectations.Expect(modified)
 	}
+	box.ResourceVersion = modified.ResourceVersion
+	box.Annotations = modified.Annotations
+	box.Spec = modified.Spec
 	return nil
 }
 

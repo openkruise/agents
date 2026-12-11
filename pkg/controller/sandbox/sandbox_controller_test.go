@@ -48,8 +48,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/lifecycle/policy"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
@@ -2529,6 +2531,124 @@ func TestSandboxReconciler_ShutdownTime(t *testing.T) {
 	}
 }
 
+func TestSandboxReconciler_ShutdownUsesObservedSandboxVersion(t *testing.T) {
+	scheme := newAutoPauseTestScheme(t)
+	for _, tt := range []struct {
+		name    string
+		phase   agentsv1alpha1.SandboxPhase
+		extend  bool
+		replace bool
+		managed bool
+	}{
+		{name: "running deadline extended", phase: agentsv1alpha1.SandboxRunning, extend: true},
+		{name: "managed pause renewed", phase: agentsv1alpha1.SandboxPaused, extend: true, managed: true},
+		{name: "terminal sandbox still expired after update", phase: agentsv1alpha1.SandboxSucceeded},
+		{name: "terminal sandbox replaced", phase: agentsv1alpha1.SandboxFailed, extend: true, replace: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			now := metav1.Now()
+			expired := metav1.NewTime(now.Add(-time.Minute))
+			extended := metav1.NewTime(now.Add(time.Hour).Truncate(time.Second))
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            strings.ReplaceAll(tt.name, " ", "-"),
+					Namespace:       "default",
+					UID:             "original",
+					ResourceVersion: "1",
+					Annotations:     map[string]string{agentsv1alpha1.SandboxHashImmutablePart: "existing"},
+				},
+				Spec: agentsv1alpha1.SandboxSpec{
+					Paused:       tt.phase == agentsv1alpha1.SandboxPaused,
+					ShutdownTime: &expired,
+					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+						Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "app", Image: "test"}},
+						}},
+					},
+				},
+				Status: agentsv1alpha1.SandboxStatus{Phase: tt.phase},
+			}
+			if tt.managed {
+				box.Spec.ShutdownTime = nil
+				box.Annotations[agentsv1alpha1.AnnotationRuntimeTimeoutPolicy] = "pause:5m0s"
+				box.Annotations[agentsv1alpha1.AnnotationReservePausedSandboxDuration] = "1h"
+				box.Status.Conditions = []metav1.Condition{{
+					Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(now.Add(-2 * time.Hour)),
+				}}
+			}
+			key := client.ObjectKeyFromObject(box)
+			changed := false
+			cli := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(box).WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if changed {
+						return c.Delete(ctx, obj, opts...)
+					}
+					changed = true
+					latest := &agentsv1alpha1.Sandbox{}
+					require.NoError(t, c.Get(ctx, key, latest))
+					if tt.managed {
+						latest.Annotations[agentsv1alpha1.AnnotationPauseExpiresAt] = extended.Format(time.RFC3339Nano)
+					} else if tt.extend {
+						latest.Spec.ShutdownTime = &extended
+					}
+					if !tt.replace {
+						latest.Labels = map[string]string{"updated": "true"}
+						require.NoError(t, c.Update(ctx, latest))
+						return c.Delete(ctx, obj, opts...)
+					}
+					require.NoError(t, c.Delete(ctx, latest))
+					latest.UID = "replacement"
+					latest.ResourceVersion = ""
+					require.NoError(t, c.Create(ctx, latest))
+					// The fake client enforces resourceVersion but does not enforce UID
+					// on Delete. Model the API server's UID check for the replacement.
+					require.Equal(t, obj.GetResourceVersion(), latest.ResourceVersion)
+					options := (&client.DeleteOptions{}).ApplyOptions(opts)
+					if options.Preconditions != nil && options.Preconditions.UID != nil &&
+						*options.Preconditions.UID != latest.UID {
+						return apierrors.NewConflict(agentsv1alpha1.GroupVersion.WithResource("sandboxes").GroupResource(),
+							key.Name, fmt.Errorf("sandbox UID changed"))
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+			r := &SandboxReconciler{Client: cli, Scheme: scheme, rateLimiter: core.NewRateLimiter()}
+			req := ctrl.Request{NamespacedName: key}
+
+			// The write wins after the controller reads an expired deadline.
+			_, err := r.Reconcile(ctx, req)
+			require.True(t, apierrors.IsConflict(err), "expected stale deletion to conflict, got %v", err)
+			latest := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, cli.Get(ctx, key, latest))
+			assert.True(t, latest.DeletionTimestamp.IsZero())
+			if tt.replace {
+				assert.Equal(t, types.UID("replacement"), latest.UID)
+			}
+			if tt.extend {
+				if tt.managed {
+					require.Equal(t, extended.Format(time.RFC3339Nano), latest.Annotations[agentsv1alpha1.AnnotationPauseExpiresAt])
+					require.Nil(t, latest.Spec.ShutdownTime)
+				} else {
+					require.True(t, extended.Equal(latest.Spec.ShutdownTime))
+				}
+				result, done, err := r.checkTimers(ctx, latest, now)
+				require.NoError(t, err)
+				assert.False(t, done)
+				assert.Equal(t, extended.Sub(now.Time), result.RequeueAfter)
+				return
+			}
+
+			// The next reconciliation can still delete an object whose deadline has passed.
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			assert.True(t, apierrors.IsNotFound(cli.Get(ctx, key, latest)))
+		})
+	}
+}
+
 func TestSandboxReconciler_CompletedSandboxShutdownTime(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
@@ -2957,7 +3077,7 @@ func TestSandboxReconciler_CheckTimers(t *testing.T) {
 	}
 }
 
-func TestSandboxReconciler_HandleShutdownTimeout(t *testing.T) {
+func TestSandboxReconciler_CheckDeletionDeadline(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
@@ -2972,9 +3092,6 @@ func TestSandboxReconciler_HandleShutdownTimeout(t *testing.T) {
 		name          string
 		shutdownTime  *metav1.Time
 		pauseTime     *metav1.Time
-		paused        bool
-		autoPause     bool
-		gateEnabled   bool
 		annotations   map[string]string
 		deletingAt    *metav1.Time
 		expectDone    bool
@@ -3005,119 +3122,11 @@ func TestSandboxReconciler_HandleShutdownTimeout(t *testing.T) {
 			deletingAt:   &deletingAt,
 		},
 		{
-			name:         "past shutdown time with annotation and nil pause time deletes",
-			shutdownTime: &past,
-			annotations: map[string]string{
-				agentsv1alpha1.AnnotationReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
-			},
-			expectDone:    true,
-			expectDeleted: true,
-		},
-		{
-			name:         "past shutdown time with annotation and future pause time deletes",
-			shutdownTime: &past,
-			pauseTime:    &future,
-			annotations: map[string]string{
-				agentsv1alpha1.AnnotationReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
-			},
-			expectDone:    true,
-			expectDeleted: true,
-		},
-		{
-			name:         "past shutdown time with annotation and due pause time lets pause run",
+			// The legacy pause deferral lives in checkTimers, which runs a due
+			// pause before this deletion check.
+			name:         "past shutdown time with annotation and due pause time deletes",
 			shutdownTime: &past,
 			pauseTime:    &exact,
-			annotations: map[string]string{
-				agentsv1alpha1.AnnotationReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
-			},
-		},
-		{
-			name:         "past shutdown time with annotation and paused sandbox deletes",
-			shutdownTime: &past,
-			pauseTime:    &past,
-			paused:       true,
-			annotations: map[string]string{
-				agentsv1alpha1.AnnotationReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
-			},
-			expectDone:    true,
-			expectDeleted: true,
-		},
-		{
-			// The deferral opens only for a pause that is already due. An active
-			// auto-pause policy does not change that: PauseTime is still enforced
-			// alongside it, and this one is not due yet.
-			name:         "past shutdown time with annotation and active auto-pause policy deletes",
-			shutdownTime: &past,
-			pauseTime:    &future,
-			annotations: map[string]string{
-				agentsv1alpha1.AnnotationReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
-			},
-			autoPause:     true,
-			gateEnabled:   true,
-			expectDone:    true,
-			expectDeleted: true,
-		},
-		{
-			// A due PauseTime runs in this same reconcile even with an active policy,
-			// so the deferral stays bounded and the pause gets its chance to extend
-			// ShutdownTime by the retention window.
-			name:         "past shutdown time with annotation, active auto-pause policy and due pause time lets pause run",
-			shutdownTime: &past,
-			pauseTime:    &exact,
-			annotations: map[string]string{
-				agentsv1alpha1.AnnotationReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
-			},
-			autoPause:   true,
-			gateEnabled: true,
-		},
-		{
-			// A nil PauseTime means ShutdownTime is the caller's own hard lifetime
-			// bound rather than a value derived from an upcoming pause. Deferring to
-			// the idle probe here would be unbounded: a sandbox the probe never
-			// reports idle would outlive the timeout its owner asked for.
-			name:         "past shutdown time with annotation, auto-pause policy and nil pause time deletes",
-			shutdownTime: &past,
-			annotations: map[string]string{
-				agentsv1alpha1.AnnotationReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
-			},
-			autoPause:     true,
-			gateEnabled:   true,
-			expectDone:    true,
-			expectDeleted: true,
-		},
-		{
-			// With the gate off handleAutoPause never runs, so there is no probe
-			// decision to wait for and no future pause to extend ShutdownTime.
-			name:         "past shutdown time with auto-pause policy but gate disabled deletes",
-			shutdownTime: &past,
-			pauseTime:    &future,
-			annotations: map[string]string{
-				agentsv1alpha1.AnnotationReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
-			},
-			autoPause:     true,
-			expectDone:    true,
-			expectDeleted: true,
-		},
-		{
-			// The deferral is bounded by the annotation: without it there is no
-			// retention window to protect, so an expired ShutdownTime still deletes.
-			name:          "past shutdown time with active auto-pause policy but no annotation deletes",
-			shutdownTime:  &past,
-			pauseTime:     &future,
-			autoPause:     true,
-			gateEnabled:   true,
-			expectDone:    true,
-			expectDeleted: true,
-		},
-		{
-			// Once paused, auto-pause has already extended ShutdownTime by the
-			// retention duration, so an expired one means the window really elapsed.
-			name:         "past shutdown time with annotation, auto-pause policy and paused sandbox deletes",
-			shutdownTime: &past,
-			pauseTime:    &future,
-			paused:       true,
-			autoPause:    true,
-			gateEnabled:  true,
 			annotations: map[string]string{
 				agentsv1alpha1.AnnotationReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
@@ -3128,7 +3137,6 @@ func TestSandboxReconciler_HandleShutdownTimeout(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.AutoPauseControllerGate, tt.gateEnabled)
 			deleteCalls := 0
 			cli := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
 				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
@@ -3145,20 +3153,12 @@ func TestSandboxReconciler_HandleShutdownTimeout(t *testing.T) {
 					DeletionTimestamp: tt.deletingAt,
 				},
 				Spec: agentsv1alpha1.SandboxSpec{
-					Paused:       tt.paused,
 					PauseTime:    tt.pauseTime,
 					ShutdownTime: tt.shutdownTime,
 				},
 			}
-			if tt.autoPause {
-				box.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{
-					Pause: &agentsv1alpha1.PausePolicy{
-						WhenProbedIdleState: &agentsv1alpha1.ProbedIdleStateRule{Probe: "activity"},
-					},
-				}
-			}
 
-			done, err := reconciler.handleShutdownTimeout(context.Background(), box, now)
+			_, done, err := reconciler.checkDeletionDeadline(context.Background(), box, now)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectDone, done)
 			if tt.expectDeleted {
@@ -3801,10 +3801,201 @@ func TestSandboxReconciler_AutoPauseReservePausedRetention(t *testing.T) {
 	}
 }
 
-func TestSandboxReconciler_CalcTimeoutRequeue(t *testing.T) {
+func TestSandboxReconciler_ResumeBeforeNextPause(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		pauseDue            bool
+		expiresWhilePending bool
+		deleteDue           bool
+	}{
+		{name: "overdue before controller sees resume", pauseDue: true},
+		{name: "runtime expires while replacement pod is Pending", expiresWhilePending: true},
+		{name: "fresh idle probe"},
+		{name: "independent shutdown is due", pauseDue: true, deleteDue: true},
+		{name: "independent shutdown expires while resuming", expiresWhilePending: true, deleteDue: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.AutoPauseControllerGate, true)
+			scheme := newAutoPauseTestScheme(t)
+			now := metav1.NewTime(time.Now().Truncate(time.Second))
+			oldPause := metav1.NewTime(now.Add(-2 * time.Hour))
+			pauseTime := metav1.NewTime(now.Add(-time.Minute))
+			futurePause := metav1.NewTime(now.Add(5 * time.Minute))
+			shutdown := metav1.NewTime(now.Add(2 * time.Hour))
+			if tt.deleteDue && !tt.expiresWhilePending {
+				shutdown = pauseTime
+			}
+			probe := agentsv1alpha1.ProbeConditionType("activity")
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+				Name:   "probe-node",
+				Labels: map[string]string{autopause.VirtualKubeletNodeLabelKey: autopause.VirtualKubeletNodeLabelValue},
+			}}
+			// Observe the successful resume write before the controller has processed it:
+			// desired state is unpaused, the old explicit expiry is gone, and the
+			// previous pause and idle probe results remain in status.
+			box := makeProbeSandbox("resume-next-pause", agentsv1alpha1.SandboxPaused, func(box *agentsv1alpha1.Sandbox) {
+				box.UID = "delivery"
+				box.Finalizers = []string{core.SandboxFinalizer}
+				box.Spec.ShutdownTime = &shutdown
+				box.Spec.Template.Spec.NodeName = node.Name
+				if tt.pauseDue {
+					box.Spec.PauseTime = &pauseTime
+				} else if tt.expiresWhilePending {
+					box.Spec.PauseTime = &futurePause
+				}
+				box.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}}
+				box.Spec.AutoPausePolicy.Pause.WhenProbedIdleState.ThresholdDuration = &metav1.Duration{}
+				box.Annotations = map[string]string{
+					agentsv1alpha1.AnnotationRuntimeTimeoutPolicy:         "pause:5m0s",
+					agentsv1alpha1.AnnotationReservePausedSandboxDuration: "1h",
+				}
+				box.Status.UpdateRevision, box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = core.HashSandbox(box)
+				box.Status.PodInfo.PodUID = "original-pod"
+				box.Status.Conditions = []metav1.Condition{
+					{Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue, LastTransitionTime: oldPause, Reason: agentsv1alpha1.SandboxPausedReasonStopPauseSucceed},
+					{Type: probe, Status: metav1.ConditionTrue, LastTransitionTime: oldPause, Reason: "Succeeded", Message: "inactive"},
+				}
+			})
+			key := client.ObjectKeyFromObject(box)
+			claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Name: "data-" + box.Name, Namespace: box.Namespace, UID: "original-pvc",
+			}}
+			checkpoint := &agentsv1alpha1.Checkpoint{
+				ObjectMeta: metav1.ObjectMeta{Name: "previous-checkpoint", Namespace: box.Namespace, UID: "original-checkpoint"},
+				Spec:       agentsv1alpha1.CheckpointSpec{SandboxName: &box.Name},
+				Status:     agentsv1alpha1.CheckpointStatus{Phase: agentsv1alpha1.CheckpointSucceeded, CheckpointId: "original-snapshot"},
+			}
+			t.Cleanup(func() {
+				core.ResourceVersionExpectations.Delete(box)
+				core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+			})
+
+			failStatus := false
+			statusErr := fmt.Errorf("resume status unavailable")
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box, node, claim, checkpoint).
+				WithStatusSubresource(&agentsv1alpha1.Sandbox{}, &corev1.Pod{}).
+				WithIndex(&agentsv1alpha1.Checkpoint{}, fieldindex.IndexNameForCheckpointSandboxName, fieldindex.CheckpointSandboxNameIndexFunc).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						if _, sandbox := obj.(*agentsv1alpha1.Sandbox); sandbox && failStatus {
+							failStatus = false
+							return statusErr
+						}
+						return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+					},
+				}).Build()
+			recorder := record.NewFakeRecorder(100)
+			rateLimiter := core.NewRateLimiter()
+			hooks := core.NewLifecycleHookManager(1, core.NewPauseResumeLifecycleHookFunc(nil), recorder)
+			r := &SandboxReconciler{
+				Client: cli, Scheme: scheme, recorder: recorder, rateLimiter: rateLimiter, lifecycleHooks: hooks,
+				checkpointControl: core.NewCheckpointControl(cli, recorder),
+				controls: core.NewSandboxControl(core.SandboxControlArgs{
+					Client: cli, Recorder: recorder, RateLimiter: rateLimiter, LifecycleHooks: hooks,
+					PodControl: core.NewPodControl(cli, recorder, core.GeneratePodFromSandbox),
+				}),
+			}
+			step := func(wantErr error) ctrl.Result {
+				t.Helper()
+				result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				require.ErrorIs(t, err, wantErr)
+				require.NoError(t, cli.Get(ctx, key, box))
+				return result
+			}
+			if tt.pauseDue && !tt.deleteDue {
+				failStatus = true
+				step(statusErr)
+				require.False(t, box.Spec.Paused)
+				require.Equal(t, agentsv1alpha1.SandboxPaused, box.Status.Phase)
+				require.NoError(t, cli.Get(ctx, key, &corev1.Pod{}), "resume still creates the Pod after PauseTime expires")
+			}
+			step(nil)
+			if tt.deleteDue && !tt.expiresWhilePending {
+				require.False(t, box.DeletionTimestamp.IsZero())
+				return
+			}
+			require.False(t, box.Spec.Paused, "the old Paused condition must not complete the next pause")
+			require.Equal(t, agentsv1alpha1.SandboxResuming, box.Status.Phase)
+			resumable, _ := utils.IsSandboxResumable(box)
+			require.True(t, resumable)
+			pod := &corev1.Pod{}
+			require.NoError(t, cli.Get(ctx, key, pod))
+			pod.Status.Phase = corev1.PodPending
+			require.NoError(t, cli.Status().Update(ctx, pod))
+			result := step(nil)
+			require.Positive(t, result.RequeueAfter)
+			require.LessOrEqual(t, result.RequeueAfter, shutdown.Sub(now.Time))
+			require.Greater(t, result.RequeueAfter, 5*time.Minute, "resuming only schedules the independent shutdown deadline")
+			if tt.expiresWhilePending {
+				box.Spec.PauseTime = &pauseTime
+				if tt.deleteDue {
+					box.Spec.ShutdownTime = &pauseTime
+				}
+				require.NoError(t, cli.Update(ctx, box))
+				step(nil)
+				if tt.deleteDue {
+					require.False(t, box.DeletionTimestamp.IsZero())
+					return
+				}
+			}
+			require.False(t, box.Spec.Paused)
+			require.Equal(t, agentsv1alpha1.SandboxResuming, box.Status.Phase)
+			resumable, _ = utils.IsSandboxResumable(box)
+			require.True(t, resumable)
+			deadline, err := policy.PauseDeadline(box)
+			require.NoError(t, err)
+			require.True(t, deadline.IsZero())
+			require.NoError(t, cli.Get(ctx, key, pod))
+			require.True(t, pod.DeletionTimestamp.IsZero())
+			pod.Status.Phase = corev1.PodRunning
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			require.NoError(t, cli.Status().Update(ctx, pod))
+			failStatus = true
+			step(statusErr)
+			require.False(t, box.Spec.Paused)
+			oldCondition := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused))
+			require.NotNil(t, oldCondition)
+			require.True(t, oldCondition.LastTransitionTime.Equal(&oldPause))
+
+			step(nil)
+			require.False(t, box.Spec.Paused)
+			require.Equal(t, agentsv1alpha1.SandboxRunning, box.Status.Phase)
+			require.Nil(t, utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused)))
+			require.Nil(t, utils.GetSandboxCondition(&box.Status, probe))
+			if !tt.pauseDue && !tt.expiresWhilePending {
+				pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+					Type: corev1.PodConditionType(probe), Status: corev1.ConditionTrue, LastTransitionTime: now, Message: "inactive",
+				})
+				require.NoError(t, cli.Status().Update(ctx, pod))
+			}
+			step(nil)
+			require.True(t, box.Spec.Paused)
+			assert.Nil(t, box.Spec.PauseTime)
+			assert.True(t, box.Spec.ShutdownTime.Equal(&shutdown))
+			step(nil) // Start a new pause and delete the replacement Pod.
+			require.Nil(t, policy.CompletedPause(box))
+			step(nil) // Observe Pod deletion and commit this pause completion.
+			completed := policy.CompletedPause(box)
+			require.NotNil(t, completed)
+			assert.True(t, completed.LastTransitionTime.After(oldPause.Time))
+			deadline, err = policy.PauseDeadline(box)
+			require.NoError(t, err)
+			assert.True(t, deadline.Equal(completed.LastTransitionTime.Add(time.Hour)))
+			storedCheckpoint := &agentsv1alpha1.Checkpoint{}
+			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(checkpoint), storedCheckpoint))
+			require.Equal(t, checkpoint.UID, storedCheckpoint.UID)
+			require.Equal(t, checkpoint.Status, storedCheckpoint.Status)
+			storedClaim := &corev1.PersistentVolumeClaim{}
+			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(claim), storedClaim))
+			require.Equal(t, claim.UID, storedClaim.UID)
+		})
+	}
+}
+
+func TestSandboxReconciler_TimerRequeue(t *testing.T) {
 	now := metav1.NewTime(time.Date(2026, 6, 17, 9, 0, 0, 0, time.UTC))
 	past := metav1.NewTime(now.Add(-time.Second))
-	exact := metav1.NewTime(now.Time)
 	pauseSoon := metav1.NewTime(now.Add(5 * time.Second))
 	pauseLater := metav1.NewTime(now.Add(10 * time.Second))
 	shutdownSoon := metav1.NewTime(now.Add(3 * time.Second))
@@ -3817,6 +4008,8 @@ func TestSandboxReconciler_CalcTimeoutRequeue(t *testing.T) {
 		shutdownTime *metav1.Time
 		paused       bool
 		deletingAt   *metav1.Time
+		phase        agentsv1alpha1.SandboxPhase
+		managed      bool
 		expect       time.Duration
 	}{
 		{
@@ -3849,16 +4042,8 @@ func TestSandboxReconciler_CalcTimeoutRequeue(t *testing.T) {
 			pauseTime: &past,
 		},
 		{
-			name:      "exact pause time returns zero",
-			pauseTime: &exact,
-		},
-		{
 			name:         "past shutdown time returns zero",
 			shutdownTime: &past,
-		},
-		{
-			name:         "exact shutdown time returns zero",
-			shutdownTime: &exact,
 		},
 		{
 			name:      "paused sandbox ignores future pause time",
@@ -3877,9 +4062,56 @@ func TestSandboxReconciler_CalcTimeoutRequeue(t *testing.T) {
 			shutdownTime: &shutdownSoon,
 			deletingAt:   &deletingAt,
 		},
+		{
+			name:         "managed resume intent ignores pause timer while still Paused",
+			pauseTime:    &pauseSoon,
+			shutdownTime: &shutdownLater,
+			phase:        agentsv1alpha1.SandboxPaused,
+			managed:      true,
+			expect:       10 * time.Second,
+		},
+		{
+			name:         "managed Resuming only schedules shutdown",
+			pauseTime:    &pauseSoon,
+			shutdownTime: &shutdownLater,
+			phase:        agentsv1alpha1.SandboxResuming,
+			managed:      true,
+			expect:       10 * time.Second,
+		},
+		{
+			name:      "managed Resuming without shutdown ignores future pause timer",
+			pauseTime: &pauseSoon,
+			phase:     agentsv1alpha1.SandboxResuming,
+			managed:   true,
+		},
+		{
+			name:      "managed Resuming ignores overdue pause timer",
+			pauseTime: &past,
+			phase:     agentsv1alpha1.SandboxResuming,
+			managed:   true,
+		},
+		{
+			name:      "managed Running schedules pause timer",
+			pauseTime: &pauseSoon,
+			phase:     agentsv1alpha1.SandboxRunning,
+			managed:   true,
+			expect:    5 * time.Second,
+		},
+		{
+			name:      "legacy Resuming still schedules pause timer",
+			pauseTime: &pauseSoon,
+			phase:     agentsv1alpha1.SandboxResuming,
+			expect:    5 * time.Second,
+		},
 	}
 
-	reconciler := &SandboxReconciler{}
+	cli := fake.NewClientBuilder().WithScheme(newAutoPauseTestScheme(t)).WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error { return nil },
+		Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+			return nil
+		},
+	}).Build()
+	reconciler := &SandboxReconciler{Client: cli}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			box := &agentsv1alpha1.Sandbox{
@@ -3891,9 +4123,19 @@ func TestSandboxReconciler_CalcTimeoutRequeue(t *testing.T) {
 					PauseTime:    tt.pauseTime,
 					ShutdownTime: tt.shutdownTime,
 				},
+				Status: agentsv1alpha1.SandboxStatus{Phase: tt.phase},
+			}
+			if tt.managed {
+				box.Annotations = map[string]string{agentsv1alpha1.AnnotationRuntimeTimeoutPolicy: "pause:5m"}
 			}
 
-			assert.Equal(t, tt.expect, reconciler.calcTimeoutRequeue(box, now))
+			result, done, err := reconciler.checkTimers(t.Context(), box, now)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expect, result.RequeueAfter)
+			if tt.managed {
+				assert.False(t, done)
+				assert.False(t, box.Spec.Paused)
+			}
 		})
 	}
 }
@@ -8245,5 +8487,5 @@ func TestDeleteExpiredSandboxIgnoresNotFound(t *testing.T) {
 	}).Build()
 	r := &SandboxReconciler{Client: cli, Scheme: scheme}
 
-	require.NoError(t, r.deleteExpiredSandbox(context.Background(), box))
+	require.NoError(t, r.deleteExpiredSandbox(context.Background(), box, box.Spec.ShutdownTime.Time, "ShutdownTimeReached"))
 }
