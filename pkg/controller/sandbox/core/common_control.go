@@ -74,6 +74,7 @@ type commonControl struct {
 	initializer          SandboxInitializer
 	recycleControl       *SandboxRecycleControl
 	upgradeControl       *UpgradeControl
+	reclaimControl       *ReclaimControl
 	syncStatusFromPod    func(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus, syncReadyCondition bool)
 }
 
@@ -112,6 +113,7 @@ func NewCommonControl(args SandboxControlArgs) SandboxControl {
 		lifecycleHooks:       lifecycleHooks,
 		initializer:          initializer,
 		recycleControl:       NewSandboxRecycleControl(args.Client, args.Recorder, args.RecycleConfig),
+		reclaimControl:       NewReclaimControl(args.Client, args.Recorder),
 		syncStatusFromPod: func(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus, syncReadyCondition bool) {
 			defaultSyncStatusFromPod(pod, newStatus, syncReadyCondition, classifyStartupFailure)
 		},
@@ -242,6 +244,10 @@ func defaultSyncStatusFromPod(
 	newStatus.NodeName = pod.Spec.NodeName
 	newStatus.SandboxIp = pod.Status.PodIP
 	newStatus.PodInfo = agentsv1alpha1.PodInfo{
+		// Recorded from the Pod rather than derived from the Sandbox name so that
+		// PodNameFor stays correct for a Sandbox bound to a Pod it does not own by
+		// name. For controller-created Pods the two are the same value.
+		Name:     pod.Name,
 		PodIP:    pod.Status.PodIP,
 		NodeName: pod.Spec.NodeName,
 		PodUID:   pod.UID,
@@ -304,7 +310,17 @@ func defaultSyncStatusFromPod(
 
 func (r *commonControl) EnsureSandboxPaused(ctx context.Context, args EnsureFuncArgs) error {
 	// commonControl only supports the Stop pause strategy.
-	return ensureStopPaused(ctx, r.Client, args, agentsv1alpha1.SandboxPausedReasonStopPauseSucceed)
+	// Reclaim pauses exactly like Stop: delete the Pod and keep the Sandbox object.
+	// Neither checkpointing nor an explicit CSI unmount happens here. On-demand
+	// mounts are published by the runtime sidecar from the Sandbox annotation,
+	// which pause does not touch, so they are re-established at their original
+	// paths when the sandbox resumes. Only the condition reason differs, so a
+	// Reclaim pause stays distinguishable from a Stop pause.
+	reason := agentsv1alpha1.SandboxPausedReasonStopPauseSucceed
+	if agentsv1alpha1.PauseStrategyTypeFor(args.Box) == agentsv1alpha1.PauseStrategyReclaim {
+		reason = agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed
+	}
+	return ensureStopPaused(ctx, r.Client, args, reason)
 }
 
 func (r *commonControl) EnsureSandboxResumed(ctx context.Context, args EnsureFuncArgs) error {
@@ -336,6 +352,33 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 
 	// first create pod
 	if pod == nil {
+		// A sandbox paused with the Reclaim strategy resumes by adopting a warm Pod
+		// from its pool rather than by creating one. Adoption is best effort: when
+		// the pool cannot serve it — no pool configured, no usable donor, or the
+		// reclaim timeout elapsed — the resume falls through to the ordinary cold
+		// start unless createOnNoStock is disabled.
+		if agentsv1alpha1.PauseStrategyTypeFor(box) == agentsv1alpha1.PauseStrategyReclaim {
+			strategy := agentsv1alpha1.ReclaimStrategyFor(box)
+			adopted, err := r.reclaimControl.AdoptPooledPod(ctx, args)
+			if err != nil {
+				return err
+			}
+			if adopted {
+				return nil
+			}
+			if strategy != nil && !*strategy.CreateOnNoStock {
+				utils.SetSandboxCondition(newStatus, metav1.Condition{
+					Type:               string(agentsv1alpha1.SandboxConditionResumed),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
+					Message:            "no usable donor pod in the pool and createOnNoStock is disabled",
+					LastTransitionTime: metav1.Now(),
+				})
+				return nil
+			}
+			r.recorder.Eventf(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
+				"no usable donor pod in the pool, falling back to creating a pod")
+		}
 		_, err := r.podControl.CreatePod(ctx, CreatePodArgs{Box: box, NewStatus: newStatus, IsResume: true})
 		return err
 	}
