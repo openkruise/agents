@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
@@ -42,6 +43,12 @@ const (
 	maxSecurityRulesBytes       = 32 * 1024
 )
 
+const (
+	maxPathMatchValueLength   = 256
+	maxQueryParamNameLength   = 256
+	maxStringMatchValueLength = 512
+)
+
 // securityRuleNamePrefix marks server-generated rules translated from the
 // native network.rules field, distinguishing them from metadata-authored ones.
 const securityRuleNamePrefix = "e2b-rules-"
@@ -54,6 +61,9 @@ var httpMethods = map[string]struct{}{
 
 // schemePattern is the CRD RuleMatch.Schemes item pattern.
 var schemePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+\-.]*$`)
+
+// queryParamNamePattern is the CRD QueryParamMatch.Name pattern.
+var queryParamNamePattern = regexp.MustCompile(`^[A-Za-z0-9!$&'()*+,\-./:;=?@_~\[\]]+$`)
 
 // parseInlineSecurityRules decodes a single JSON array of native rules and rejects unknown fields.
 func parseInlineSecurityRules(raw string) ([]agentsv1alpha1.SecurityRule, error) {
@@ -181,6 +191,12 @@ func validateRuleMatch(path string, match *agentsv1alpha1.RuleMatch) error {
 		default:
 			return fmt.Errorf("%s.paths[%d].type: %q is not one of Prefix, Exact, Regex", path, k, p.Type)
 		}
+		if p.Value == "" {
+			return fmt.Errorf("%s.paths[%d].value is required", path, k)
+		}
+		if utf8.RuneCountInString(p.Value) > maxPathMatchValueLength {
+			return fmt.Errorf("%s.paths[%d]: value exceeds %d characters", path, k, maxPathMatchValueLength)
+		}
 		if p.Type == agentsv1alpha1.PathMatchTypeRegex {
 			if _, err := regexp.Compile(p.Value); err != nil {
 				return fmt.Errorf("%s.paths[%d] regex %q does not compile: %v", path, k, p.Value, err)
@@ -189,30 +205,44 @@ func validateRuleMatch(path string, match *agentsv1alpha1.RuleMatch) error {
 	}
 	for k := range match.Headers {
 		h := &match.Headers[k]
-		if len(h.Name) > 256 || !network.ValidHeaderName(h.Name) {
+		if !network.ValidHeaderName(h.Name) {
 			return fmt.Errorf("%s.headers[%d]: header name %q is invalid", path, k, h.Name)
 		}
-		if h.Value == "" {
-			return fmt.Errorf("%s.headers[%d]: value is required", path, k)
+		if len(h.Name) > network.MaxHeaderNameLength {
+			return fmt.Errorf("%s.headers[%d]: header name exceeds %d characters", path, k, network.MaxHeaderNameLength)
 		}
-		if err := validateStringMatchType(h.Type); err != nil {
-			return fmt.Errorf("%s.headers[%d].type: %v", path, k, err)
-		}
-		if h.Type == agentsv1alpha1.StringMatchTypeRegex {
-			if _, err := regexp.Compile(h.Value); err != nil {
-				return fmt.Errorf("%s.headers[%d] regex %q does not compile: %v", path, k, h.Value, err)
-			}
+		if err := validateStringMatch(fmt.Sprintf("%s.headers[%d]", path, k), h.Type, h.Value); err != nil {
+			return err
 		}
 	}
 	for k := range match.QueryParams {
 		q := &match.QueryParams[k]
-		if err := validateStringMatchType(q.Type); err != nil {
-			return fmt.Errorf("%s.queryParams[%d].type: %v", path, k, err)
+		if !queryParamNamePattern.MatchString(q.Name) {
+			return fmt.Errorf("%s.queryParams[%d]: name %q is invalid", path, k, q.Name)
 		}
-		if q.Type == agentsv1alpha1.StringMatchTypeRegex {
-			if _, err := regexp.Compile(q.Value); err != nil {
-				return fmt.Errorf("%s.queryParams[%d] regex %q does not compile: %v", path, k, q.Value, err)
-			}
+		if len(q.Name) > maxQueryParamNameLength {
+			return fmt.Errorf("%s.queryParams[%d]: name exceeds %d characters", path, k, maxQueryParamNameLength)
+		}
+		if err := validateStringMatch(fmt.Sprintf("%s.queryParams[%d]", path, k), q.Type, q.Value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateStringMatch(path string, matchType agentsv1alpha1.StringMatchType, value string) error {
+	if value == "" {
+		return fmt.Errorf("%s: value is required", path)
+	}
+	if utf8.RuneCountInString(value) > maxStringMatchValueLength {
+		return fmt.Errorf("%s: value exceeds %d characters", path, maxStringMatchValueLength)
+	}
+	if err := validateStringMatchType(matchType); err != nil {
+		return fmt.Errorf("%s.type: %v", path, err)
+	}
+	if matchType == agentsv1alpha1.StringMatchTypeRegex {
+		if _, err := regexp.Compile(value); err != nil {
+			return fmt.Errorf("%s regex %q does not compile: %v", path, value, err)
 		}
 	}
 	return nil
@@ -315,6 +345,9 @@ func validateHeaderManipulation(path string, hm *agentsv1alpha1.HeaderManipulati
 	for k, name := range hm.Remove {
 		if !network.ValidHeaderName(name) {
 			return fmt.Errorf("%s.remove[%d]: header name %q is invalid", path, k, name)
+		}
+		if len(name) > network.MaxHeaderNameLength {
+			return fmt.Errorf("%s.remove[%d]: header name exceeds %d characters", path, k, network.MaxHeaderNameLength)
 		}
 		if name != strings.ToLower(name) {
 			return fmt.Errorf("%s.remove[%d]: header name %q must be lowercase", path, k, name)

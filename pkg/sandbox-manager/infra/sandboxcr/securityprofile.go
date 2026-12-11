@@ -111,11 +111,6 @@ func parseInlineSecurityProfile(raw string) (string, error) {
 					return "", fmt.Errorf("rules[%d].match[%d].domains[%d]: invalid domain %q", i, j, k, domain)
 				}
 			}
-			for k, path := range match.Paths {
-				if path.Value == "" {
-					return "", fmt.Errorf("rules[%d].match[%d].paths[%d].value is required", i, j, k)
-				}
-			}
 		}
 	}
 	if err := validateInlineTCPRules(profile.TCPRules); err != nil {
