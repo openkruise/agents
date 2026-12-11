@@ -17,12 +17,16 @@ limitations under the License.
 package sandboxtemplate
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
 )
@@ -120,6 +124,171 @@ func TestTemplateOwnerReferences(t *testing.T) {
 				require.Same(t, &obj.OwnerReferences[0], owner)
 			} else {
 				require.Nil(t, owner)
+			}
+		})
+	}
+}
+
+func TestSandboxTemplateDelta(t *testing.T) {
+	base := &api.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "baseline", Namespace: "default", UID: "template-uid"},
+		Spec: api.SandboxTemplateSpec{
+			Template: &corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"keep": "base", "remove": "base"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}, {Name: "remove", Image: "sidecar:v1"}}},
+			},
+			Runtimes:             []api.RuntimeConfig{{Name: "old-runtime"}},
+			Probes:               []api.Probe{{Name: "old-probe"}},
+			PauseStrategy:        &api.PauseStrategy{Type: api.PauseStrategyStop},
+			Lifecycle:            &api.SandboxLifecycle{PrePause: &api.LifecycleAction{Exec: &corev1.ExecAction{Command: []string{"old-hook"}}}},
+			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "old-volume"}}},
+			PersistentContents:   []string{api.CheckpointPersistentContentFilesystem},
+			StartupMode:          api.StartupModeDeferred,
+			AutoPausePolicy:      &api.AutoPausePolicy{Resume: &api.ResumePolicy{OnIngressTraffic: &api.IngressTrafficRule{}}},
+		},
+	}
+	for _, tt := range []struct {
+		name      string
+		mutate    func(*api.Sandbox)
+		unchanged bool
+	}{
+		{name: "inherit the baseline when there are no differences", unchanged: true},
+		{name: "do not save on-demand mounts from spec", unchanged: true, mutate: func(box *api.Sandbox) {
+			box.Spec.OndemandVolumesMount = []api.CSIMountConfig{{PvName: "source-pv", MountPath: "/data"}}
+		}},
+		{name: "do not save CSI mount annotations", unchanged: true, mutate: func(box *api.Sandbox) {
+			box.Annotations = map[string]string{api.AnnotationCSIVolumeConfig: `[{"pvName":"source-pv","mountPath":"/data"}]`}
+		}},
+		{name: "do not parse CSI mount annotations", unchanged: true, mutate: func(box *api.Sandbox) {
+			box.Annotations = map[string]string{api.AnnotationCSIVolumeConfig: `{invalid`}
+		}},
+		{name: "additions, modifications, deletions, and order", mutate: func(box *api.Sandbox) {
+			box.Spec.Template.Labels = map[string]string{"keep": "changed", "added": "new", api.InternalPrefix + "identity": "old"}
+			box.Spec.Template.Annotations = map[string]string{"business": "new", api.E2BPrefix + "identity": "old"}
+			box.Spec.Template.Spec.NodeName = "source-node"
+			box.Spec.Template.Spec.Containers = []corev1.Container{{Name: "new", Image: "sidecar:v2"}, {Name: "main", Image: "app:v2", Env: []corev1.EnvVar{{Name: "NEW", Value: "value"}}}}
+			box.Spec.Template.Spec.Volumes = []corev1.Volume{{Name: "new", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+			box.Spec.Runtimes = []api.RuntimeConfig{{Name: "new-runtime"}}
+			box.Spec.Probes = []api.Probe{{Name: "new-probe"}}
+			box.Spec.PauseStrategy = &api.PauseStrategy{Type: api.PauseStrategyHibernate}
+			box.Spec.Lifecycle = &api.SandboxLifecycle{PostResume: &api.LifecycleAction{Exec: &corev1.ExecAction{Command: []string{"new-hook"}}}}
+			box.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "new-volume"}}}
+			box.Spec.OndemandVolumesMount = []api.CSIMountConfig{{PvName: "shared-pv", MountPath: "/data"}}
+		}},
+		{name: "clear all five configuration fields", mutate: func(box *api.Sandbox) {
+			box.Spec.Runtimes, box.Spec.Probes, box.Spec.VolumeClaimTemplates = nil, nil, nil
+			box.Spec.PauseStrategy, box.Spec.Lifecycle = nil, nil
+		}},
+		{name: "fields outside the configuration delta inherit the baseline", unchanged: true, mutate: func(box *api.Sandbox) {
+			box.Spec.PersistentContents = []string{api.CheckpointPersistentContentMemory}
+			box.Spec.StartupMode = api.StartupModeImmediate
+			box.Spec.AutoPausePolicy = nil
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tpl := base.DeepCopy()
+			box := &api.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: tpl.Namespace, UID: "sandbox-uid"},
+				Spec: api.SandboxSpec{
+					EmbeddedSandboxTemplate: api.EmbeddedSandboxTemplate{Template: tpl.Spec.Template.DeepCopy(), VolumeClaimTemplates: tpl.Spec.DeepCopy().VolumeClaimTemplates},
+					Runtimes:                tpl.Spec.DeepCopy().Runtimes, Probes: tpl.Spec.DeepCopy().Probes,
+					PauseStrategy: tpl.Spec.PauseStrategy.DeepCopy(), Lifecycle: tpl.Spec.Lifecycle.DeepCopy(),
+					PersistentContents: tpl.Spec.PersistentContents, StartupMode: tpl.Spec.StartupMode, AutoPausePolicy: tpl.Spec.AutoPausePolicy.DeepCopy(),
+				},
+			}
+			if tt.mutate != nil {
+				tt.mutate(box)
+			}
+			before := tpl.DeepCopy()
+			raw, err := BuildSandboxTemplateDelta(tpl, box)
+			require.NoError(t, err)
+			delta, err := DecodeSandboxTemplateDelta(raw)
+			require.NoError(t, err)
+			require.NotNil(t, delta)
+			if tt.unchanged {
+				require.JSONEq(t, `{}`, string(delta.TemplatePatch))
+				require.JSONEq(t, `{}`, string(delta.ConfigurationPatch))
+			}
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(raw.Raw, &fields))
+			require.NotContains(t, fields, "podPatch")
+			require.NotContains(t, fields, "version")
+			require.NotContains(t, fields, "templateName")
+			require.NotContains(t, fields, "templateUID")
+			require.NotContains(t, fields, "source")
+			require.NotContains(t, fields, "dynamicVolumesMount")
+			restored, err := restoreConfiguration(tpl, delta)
+			require.NoError(t, err)
+			require.Equal(t, box.Spec.Template, restored.Template)
+			require.Equal(t, box.Spec.Runtimes, restored.Runtimes)
+			require.Equal(t, box.Spec.Probes, restored.Probes)
+			require.Equal(t, box.Spec.PauseStrategy, restored.PauseStrategy)
+			require.Equal(t, box.Spec.Lifecycle, restored.Lifecycle)
+			require.Equal(t, box.Spec.VolumeClaimTemplates, restored.VolumeClaimTemplates)
+			require.Empty(t, restored.OndemandVolumesMount)
+			require.Equal(t, tpl.Spec.PersistentContents, restored.PersistentContents)
+			require.Equal(t, tpl.Spec.StartupMode, restored.StartupMode)
+			require.Equal(t, tpl.Spec.AutoPausePolicy, restored.AutoPausePolicy)
+			require.Equal(t, before, tpl, "restore must not modify the baseline template")
+		})
+	}
+}
+
+func TestBuildSandboxSpecFromCheckpointEmptyDeltas(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	for _, tt := range []struct {
+		name        string
+		raw         string
+		mutate      func(*api.Checkpoint, *api.SandboxTemplate)
+		wantError   bool
+		wantImage   string
+		wantRuntime string
+	}{
+		{name: "both deltas are empty"},
+		{name: "empty configuration object", raw: `{}`},
+		{name: "valid configuration patches", raw: `{"templatePatch":{},"configurationPatch":{}}`},
+		{name: "directly return the configuration merged from both patches", raw: `{"templatePatch":{"spec":{"containers":[{"name":"main","image":"app:v2"}]}},"configurationPatch":{"runtimes":[{"name":"runtime"}]}}`, wantImage: "app:v2", wantRuntime: "runtime"},
+		{name: "invalid configuration", raw: `{invalid`, wantError: true},
+		{name: "configuration is not an object", raw: `null`, wantError: true},
+		{name: "template patch is not an object", raw: `{"templatePatch":[],"configurationPatch":{}}`, wantError: true},
+		{name: "configuration patch is not an object", raw: `{"templatePatch":{},"configurationPatch":null}`, wantError: true},
+		{name: "missing configuration patch", raw: `{"templatePatch":{}}`, wantError: true},
+		{name: "missing template record", mutate: func(cp *api.Checkpoint, _ *api.SandboxTemplate) { cp.Status.SandboxTemplateName = "" }, wantError: true},
+		{name: "missing fixed template UID", mutate: func(cp *api.Checkpoint, _ *api.SandboxTemplate) { cp.Status.SandboxTemplateUID = "" }, wantError: true},
+		{name: "template recreated with the same name", mutate: func(_ *api.Checkpoint, tpl *api.SandboxTemplate) { tpl.UID = "new-uid" }, wantError: true},
+		{name: "validate the fixed template UID even when patches exist", raw: `{"templatePatch":{},"configurationPatch":{}}`, mutate: func(_ *api.Checkpoint, tpl *api.SandboxTemplate) { tpl.UID = "new-uid" }, wantError: true},
+		{name: "missing remote snapshot", mutate: func(cp *api.Checkpoint, _ *api.SandboxTemplate) { cp.Status.CheckpointId = "" }, wantError: true},
+		{name: "snapshot creation is incomplete", mutate: func(cp *api.Checkpoint, _ *api.SandboxTemplate) { cp.Status.Phase = api.CheckpointPending }, wantError: true},
+		{name: "podInfo cannot be cloned independently", mutate: func(cp *api.Checkpoint, _ *api.SandboxTemplate) {
+			cp.Spec.PersistentContents = []string{api.CheckpointPersistentContentPodInfo}
+		}, wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tpl := &api.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Name: "baseline", Namespace: "default", UID: "template-uid"}, Spec: api.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}}}}}
+			cp := &api.Checkpoint{ObjectMeta: metav1.ObjectMeta{Name: "checkpoint", Namespace: tpl.Namespace}, Status: api.CheckpointStatus{Phase: api.CheckpointSucceeded, CheckpointId: "snapshot-id", SandboxTemplateName: tpl.Name, SandboxTemplateUID: tpl.UID}}
+			if tt.raw != "" {
+				cp.Status.SandboxTemplateDelta.Raw = []byte(tt.raw)
+			}
+			if tt.mutate != nil {
+				tt.mutate(cp, tpl)
+			}
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tpl).Build()
+			spec, err := BuildSandboxSpecFromCheckpoint(context.Background(), cli, cp)
+			if tt.wantError {
+				require.ErrorIs(t, err, ErrCheckpointNotRestorable)
+				return
+			}
+			require.NoError(t, err)
+			wantTemplate := tpl.Spec.Template.DeepCopy()
+			if tt.wantImage != "" {
+				wantTemplate.Spec.Containers[0].Image = tt.wantImage
+			}
+			require.Equal(t, wantTemplate, spec.Template)
+			if tt.wantRuntime != "" {
+				require.Equal(t, []api.RuntimeConfig{{Name: tt.wantRuntime}}, spec.Runtimes)
+			} else {
+				require.Equal(t, tpl.Spec.Runtimes, spec.Runtimes)
 			}
 		})
 	}

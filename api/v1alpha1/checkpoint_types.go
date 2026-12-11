@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 const (
@@ -184,6 +185,20 @@ type CheckpointStatus struct {
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Schemaless
 	PodTemplateDelta runtime.RawExtension `json:"podTemplateDelta,omitempty"`
+
+	// SandboxTemplateDelta stores configuration differences between the source Sandbox
+	// and the fixed SandboxTemplate. It is applied only when SandboxClaim constructs
+	// a new Sandbox CR, not during normal resume.
+	// +optional
+	// +kubebuilder:pruning:PreserveUnknownFields
+	// +kubebuilder:validation:Schemaless
+	SandboxTemplateDelta runtime.RawExtension `json:"sandboxTemplateDelta,omitempty"`
+
+	// SandboxTemplateName and SandboxTemplateUID identify the fixed recovery template for this snapshot.
+	// +optional
+	SandboxTemplateName string `json:"sandboxTemplateName,omitempty"`
+	// +optional
+	SandboxTemplateUID types.UID `json:"sandboxTemplateUID,omitempty"`
 
 	// Conditions represent the latest available observations of the checkpoint.
 	// +optional

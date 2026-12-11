@@ -23,8 +23,6 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -54,10 +52,8 @@ func (r *Reconciler) ensureTemplateRevision(ctx context.Context, sbs *agentsv1al
 	return hash, name, nil
 }
 
-// ensureSandboxTemplate materialises the pre-built SandboxTemplateSpec as a
-// SandboxTemplate CR named "{sbs.Name}-{hash}", owned by the SandboxSet.
-// When spec.template is absent and spec.templateRef is set, no object is
-// created and the referenced name is returned for status.currentRevision.
+// ensureSandboxTemplate saves the inline configuration as a "{sbs.Name}-{hash}" template.
+// In templateRef mode, it returns the referenced name without creating a template.
 func (r *Reconciler) ensureSandboxTemplate(ctx context.Context, sbs *agentsv1alpha1.SandboxSet, spec *agentsv1alpha1.SandboxTemplateSpec, hash string) (string, error) {
 	if sbs.Spec.Template == nil && sbs.Spec.TemplateRef != nil {
 		return sbs.Spec.TemplateRef.Name, nil
@@ -66,36 +62,16 @@ func (r *Reconciler) ensureSandboxTemplate(ctx context.Context, sbs *agentsv1alp
 		return "", nil
 	}
 	name := fmt.Sprintf("%s-%s", sbs.Name, hash)
-	// Shallow copy is safe: the SBT becomes an independent API object; sbs.Spec is never mutated after this point.
 	sbt := &agentsv1alpha1.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: sbs.Namespace,
 			Name:      name,
+			Labels:    map[string]string{agentsv1alpha1.LabelSandboxPool: sbs.Name},
 		},
-		Spec: *spec,
-	}
-	if err := ctrl.SetControllerReference(sbs, sbt, r.Scheme); err != nil {
-		return "", err
-	}
-	// Override the controller reference to explicitly opt out of
-	// BlockOwnerDeletion so deleting the SandboxSet is never blocked by the
-	// SBT finalizers.
-	for i := range sbt.OwnerReferences {
-		if sbt.OwnerReferences[i].UID == sbs.UID {
-			sbt.OwnerReferences[i].BlockOwnerDeletion = ptr.To(false)
-		}
+		Spec: *spec.DeepCopy(),
 	}
 	if err := r.Create(ctx, sbt); err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			// Verify the existing SBT is actually owned by this SandboxSet.
-			existing := &agentsv1alpha1.SandboxTemplate{}
-			if getErr := r.Get(ctx, client.ObjectKey{Namespace: sbs.Namespace, Name: name}, existing); getErr != nil {
-				return "", fmt.Errorf("failed to verify existing SandboxTemplate %s/%s: %w", sbs.Namespace, name, getErr)
-			}
-			ref := metav1.GetControllerOf(existing)
-			if ref == nil || ref.UID != sbs.UID {
-				return "", fmt.Errorf("SandboxTemplate %s/%s already exists but is not owned by this SandboxSet", sbs.Namespace, name)
-			}
 			return name, nil
 		}
 		return "", err

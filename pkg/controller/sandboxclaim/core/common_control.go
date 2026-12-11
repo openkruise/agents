@@ -88,6 +88,9 @@ func NewCommonControl(c client.Client, recorder record.EventRecorder, cache cach
 func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs) (RequeueStrategy, error) {
 	log := logf.FromContext(ctx)
 	claim, sandboxSet := args.Claim, args.SandboxSet
+	if claim.Spec.CheckpointName != "" {
+		return c.ensureCheckpointClaim(ctx, args)
+	}
 
 	// Step 1: Get desired replicas
 	desiredReplicas := getDesiredReplicas(claim)
@@ -315,6 +318,9 @@ func (c *commonControl) claimSandboxes(ctx context.Context, claim *agentsv1alpha
 // validateClaimReservedIdentityKeys rejects claim specs that set system-owned
 // sandbox identity keys.
 func validateClaimReservedIdentityKeys(claim *agentsv1alpha1.SandboxClaim) error {
+	if _, exists := claim.Spec.Annotations[agentsv1alpha1.AnnotationSandboxTemplate]; exists {
+		return fmt.Errorf("%w: baseline template annotation is system-owned", ErrInvalidClaimSpec)
+	}
 	if _, exists := claim.Spec.Labels[agentsv1alpha1.LabelSandboxID]; exists {
 		return fmt.Errorf("%w: label %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.LabelSandboxID)
 	}
@@ -498,7 +504,7 @@ func (c *commonControl) applyInitRuntimeOptions(ctx context.Context, opts *claim
 	// templates name it "runtime", while the injected runtime sidecar is named
 	// "agent-runtime".
 	if !hasAgentRuntime {
-		podTemplateSpec, err := utils.GetTemplateSpec(ctx, c.Client, sandboxSet.Namespace, &sandboxSet.Spec.EmbeddedSandboxTemplate)
+		podTemplateSpec, err := utils.GetTemplateSpec(ctx, c.Client, sandboxSet.Namespace, &sandboxSet.Spec)
 		if err != nil {
 			if sandboxSet.Spec.TemplateRef != nil {
 				logger.Error(err, "failed to get sandbox template for checking agent runtime", "template", sandboxSet.Spec.TemplateRef.Name)

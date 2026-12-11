@@ -266,9 +266,7 @@ func TestReconcile_TemplatePreparationFailuresEmitWarning(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "missing-template", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "missing"},
-					},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "missing"},
 				},
 			},
 			errContains: "failed to resolve sandbox template",
@@ -278,9 +276,7 @@ func TestReconcile_TemplatePreparationFailuresEmitWarning(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "empty-template", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "empty"},
-					},
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "empty"},
 				},
 			},
 			template:    &v1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Name: "empty", Namespace: "default"}},
@@ -1430,10 +1426,10 @@ func TestReconciler_createSandbox(t *testing.T) {
 				UID:       types.UID("uid-" + name),
 			},
 			Spec: v1alpha1.SandboxSetSpec{
-				Replicas: 1,
+				Replicas:    1,
+				TemplateRef: ref,
 				EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-					TemplateRef: ref,
-					Template:    inline,
+					Template: inline,
 				},
 			},
 		}
@@ -1468,7 +1464,6 @@ func TestReconciler_createSandbox(t *testing.T) {
 				assert.Equal(t, "inline-priority", sbx.Labels["app"])
 				assert.Equal(t, "inline-priority-sbs", sbx.Labels[v1alpha1.LabelSandboxTemplate])
 				assert.Equal(t, "inline:v1", sbx.Spec.Template.Spec.Containers[0].Image)
-				require.Nil(t, sbx.Spec.TemplateRef)
 			},
 		},
 		{
@@ -1491,7 +1486,6 @@ func TestReconciler_createSandbox(t *testing.T) {
 				assert.Equal(t, "tpl", sbx.Annotations["source"])
 				assert.Equal(t, "tpl-ok", sbx.Labels[v1alpha1.LabelSandboxTemplate])
 				require.NotNil(t, sbx.Spec.Template)
-				require.Nil(t, sbx.Spec.TemplateRef)
 				assert.Equal(t, "img:v1", sbx.Spec.Template.Spec.Containers[0].Image)
 				assert.Equal(t, "ref-sbs", sbx.Spec.Template.Labels[v1alpha1.LabelSandboxPool])
 				assert.Equal(t, "tpl-ok", sbx.Spec.Template.Labels[v1alpha1.LabelSandboxTemplate])
@@ -1571,7 +1565,7 @@ func TestSandboxTemplateToSandboxSets(t *testing.T) {
 		return &v1alpha1.SandboxSet{
 			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
 			Spec: v1alpha1.SandboxSetSpec{
-				EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{TemplateRef: templateRef},
+				TemplateRef: templateRef,
 			},
 		}
 	}

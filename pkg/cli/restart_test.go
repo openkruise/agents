@@ -58,45 +58,6 @@ func TestRestartSandbox(t *testing.T) {
 		}
 	}
 
-	templateRefSandbox := func() *agentsv1alpha1.Sandbox {
-		return &agentsv1alpha1.Sandbox{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "ref-sbx",
-				Namespace: "default",
-			},
-			Spec: agentsv1alpha1.SandboxSpec{
-				EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "my-template"},
-				},
-			},
-			Status: agentsv1alpha1.SandboxStatus{
-				Phase: agentsv1alpha1.SandboxRunning,
-			},
-		}
-	}
-
-	refSandboxTemplate := func() *agentsv1alpha1.SandboxTemplate {
-		return &agentsv1alpha1.SandboxTemplate{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "my-template",
-				Namespace: "default",
-			},
-			Spec: agentsv1alpha1.SandboxTemplateSpec{
-				Template: &corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						InitContainers: []corev1.Container{
-							{Name: "init", Image: "busybox:1.0"},
-						},
-						Containers: []corev1.Container{
-							{Name: "main", Image: "nginx:1.0"},
-							{Name: "sidecar", Image: "envoy:1.0"},
-						},
-					},
-				},
-			},
-		}
-	}
-
 	tests := []struct {
 		name                string
 		sandboxName         string
@@ -105,7 +66,6 @@ func TestRestartSandbox(t *testing.T) {
 		allContainers       bool
 		failurePolicy       string
 		seedSandboxes       []*agentsv1alpha1.Sandbox
-		seedTemplates       []*agentsv1alpha1.SandboxTemplate
 		seedCRRs            []*kruiseappsv1alpha1.ContainerRecreateRequest
 		expectError         string
 		expectCreated       bool
@@ -203,28 +163,6 @@ func TestRestartSandbox(t *testing.T) {
 			expectError: "is not running",
 		},
 		{
-			name:                "templateRef sandbox with --all flag",
-			sandboxName:         "ref-sbx",
-			namespace:           "default",
-			allContainers:       true,
-			seedSandboxes:       []*agentsv1alpha1.Sandbox{templateRefSandbox()},
-			seedTemplates:       []*agentsv1alpha1.SandboxTemplate{refSandboxTemplate()},
-			expectCreated:       true,
-			expectContains:      []string{"main", "sidecar"},
-			expectFailurePolicy: "Fail",
-		},
-		{
-			name:                "templateRef sandbox with explicit -c flag",
-			sandboxName:         "ref-sbx",
-			namespace:           "default",
-			containers:          []string{"main"},
-			seedSandboxes:       []*agentsv1alpha1.Sandbox{templateRefSandbox()},
-			seedTemplates:       []*agentsv1alpha1.SandboxTemplate{refSandboxTemplate()},
-			expectCreated:       true,
-			expectContains:      []string{"main"},
-			expectFailurePolicy: "Fail",
-		},
-		{
 			name:                "Ignore failure policy creates CRR with Ignore policy",
 			sandboxName:         "test-sbx",
 			namespace:           "default",
@@ -307,12 +245,6 @@ func TestRestartSandbox(t *testing.T) {
 				)
 				assert.NoError(t, err)
 			}
-			for _, sbt := range tt.seedTemplates {
-				_, err := agentsCS.ApiV1alpha1().SandboxTemplates(sbt.Namespace).Create(
-					context.TODO(), sbt, metav1.CreateOptions{},
-				)
-				assert.NoError(t, err)
-			}
 
 			kruiseCS := newFakeKruiseClientset()
 			for _, crr := range tt.seedCRRs {
@@ -367,11 +299,10 @@ func TestRestartSandbox(t *testing.T) {
 
 func TestExtractContainerNames(t *testing.T) {
 	tests := []struct {
-		name             string
-		sandbox          *agentsv1alpha1.Sandbox
-		sandboxTemplates []*agentsv1alpha1.SandboxTemplate
-		expected         []string
-		expectError      string
+		name        string
+		sandbox     *agentsv1alpha1.Sandbox
+		expected    []string
+		expectError string
 	}{
 		{
 			name: "inline template with containers",
@@ -393,55 +324,17 @@ func TestExtractContainerNames(t *testing.T) {
 			expected: []string{"app", "sidecar"},
 		},
 		{
-			name: "templateRef fetches SandboxTemplate",
+			name: "missing inline template",
 			sandbox: &agentsv1alpha1.Sandbox{
-				ObjectMeta: metav1.ObjectMeta{Name: "ref-test", Namespace: "default"},
-				Spec: agentsv1alpha1.SandboxSpec{
-					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "tpl"},
-					},
-				},
+				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
 			},
-			sandboxTemplates: []*agentsv1alpha1.SandboxTemplate{
-				{
-					ObjectMeta: metav1.ObjectMeta{Name: "tpl", Namespace: "default"},
-					Spec: agentsv1alpha1.SandboxTemplateSpec{
-						Template: &corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{
-									{Name: "app"},
-									{Name: "sidecar"},
-								},
-							},
-						},
-					},
-				},
-			},
-			expected: []string{"app", "sidecar"},
-		},
-		{
-			name: "templateRef not found",
-			sandbox: &agentsv1alpha1.Sandbox{
-				ObjectMeta: metav1.ObjectMeta{Name: "ref-test", Namespace: "default"},
-				Spec: agentsv1alpha1.SandboxSpec{
-					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "missing"},
-					},
-				},
-			},
-			expectError: "failed to get SandboxTemplate",
+			expectError: "has no inline template",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cs := fake.NewSimpleClientset()
-			for _, sbt := range tt.sandboxTemplates {
-				_, err := cs.ApiV1alpha1().SandboxTemplates(sbt.Namespace).Create(context.TODO(), sbt, metav1.CreateOptions{})
-				assert.NoError(t, err)
-			}
-
-			result, err := extractContainerNames(context.TODO(), cs.ApiV1alpha1(), tt.sandbox)
+			result, err := extractContainerNames(tt.sandbox)
 
 			if tt.expectError != "" {
 				assert.Error(t, err)
@@ -493,11 +386,9 @@ func TestValidateContainerNames(t *testing.T) {
 		},
 	}
 
-	cs := fake.NewSimpleClientset()
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateContainerNames(context.TODO(), cs.ApiV1alpha1(), sbx, tt.containers)
+			err := validateContainerNames(sbx, tt.containers)
 
 			if tt.expectError != "" {
 				assert.Error(t, err)

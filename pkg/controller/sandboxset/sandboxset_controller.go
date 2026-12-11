@@ -414,6 +414,9 @@ func (r *Reconciler) createSandbox(ctx context.Context, sbs *agentsv1alpha1.Sand
 		}
 	}
 	sbx := pool.NewSandboxFromSandboxSet(sbs, refTemplate)
+	if sbs.Spec.Template != nil {
+		sbx.Annotations[agentsv1alpha1.AnnotationSandboxTemplate] = fmt.Sprintf("%s-%s", sbs.Name, revision)
+	}
 	sbx.Labels[agentsv1alpha1.LabelTemplateHash] = revision
 	if err := ctrl.SetControllerReference(sbs, sbx, r.Scheme); err != nil {
 		return nil, err

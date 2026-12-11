@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1847,67 +1848,185 @@ func TestPodControl_CreatePod_WithCheckpointDelta(t *testing.T) {
 	_ = agentsv1alpha1.AddToScheme(scheme)
 
 	tests := []struct {
-		name         string
-		delta        *runtime.RawExtension
-		expectLabels map[string]string
-		expectError  string
+		name             string
+		delta            *runtime.RawExtension
+		expectLabels     map[string]string
+		claimClone       bool
+		ensureRunning    bool
+		pending          bool
+		isResume         bool
+		checkpointID     string
+		sourceDelta      string
+		wantWarning      bool
+		phase            agentsv1alpha1.SandboxPhase
+		missingSource    bool
+		noCheckpointName bool
+		noClaimMethod    bool
+		mutateSource     func(*agentsv1alpha1.Checkpoint)
+		wantErr          bool
+		wantError        string
 	}{
+		{name: "nil delta - no patch applied"},
 		{
-			name:  "nil delta - no patch applied",
-			delta: nil,
-		},
-		{
-			name: "valid delta - patches pod",
-			delta: &runtime.RawExtension{
-				Raw: []byte(`{"metadata":{"labels":{"checkpoint":"restored"}}}`),
-			},
+			name:         "valid delta - patches pod",
+			delta:        &runtime.RawExtension{Raw: []byte(`{"metadata":{"labels":{"checkpoint":"restored"}}}`)},
 			expectLabels: map[string]string{"checkpoint": "restored"},
 		},
 		{
-			name: "invalid delta - logs warning but continues",
-			delta: &runtime.RawExtension{
-				Raw: []byte(`{invalid json`),
-			},
+			name:        "invalid delta - logs warning but continues",
+			delta:       &runtime.RawExtension{Raw: []byte(`{invalid json`)},
+			wantWarning: true,
 		},
+		{name: "initial clone allows both deltas to be empty", claimClone: true, ensureRunning: true, checkpointID: "claim-snapshot"},
+		{name: "Pod creation does not revalidate the template name or configuration differences", claimClone: true, ensureRunning: true, checkpointID: "claim-snapshot", mutateSource: func(cp *agentsv1alpha1.Checkpoint) {
+			cp.Status.SandboxTemplateName = "different-baseline"
+			cp.Status.SandboxTemplateDelta.Raw = []byte(`{invalid`)
+		}},
+		{name: "do not create Pod when the source has not succeeded", claimClone: true, ensureRunning: true, wantErr: true, wantError: "has not succeeded", mutateSource: func(cp *agentsv1alpha1.Checkpoint) {
+			cp.Status.Phase = agentsv1alpha1.CheckpointPending
+		}},
+		{name: "do not create Pod when the source is deleting", claimClone: true, ensureRunning: true, wantErr: true, wantError: "is deleting", mutateSource: func(cp *agentsv1alpha1.Checkpoint) {
+			cp.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			cp.Finalizers = []string{"test/finalizer"}
+		}},
+		{name: "do not create Pod when the source has no snapshot ID", claimClone: true, ensureRunning: true, wantErr: true, wantError: "no remote snapshot data", mutateSource: func(cp *agentsv1alpha1.Checkpoint) {
+			cp.Status.CheckpointId = ""
+		}},
+		{name: "do not create Pod when the source contains only podInfo", claimClone: true, ensureRunning: true, wantErr: true, wantError: "no remote snapshot data", mutateSource: func(cp *agentsv1alpha1.Checkpoint) {
+			cp.Spec.PersistentContents = []string{agentsv1alpha1.CheckpointPersistentContentPodInfo}
+		}},
+		{
+			name:       "EnsureSandboxRunning reads and passes the source Pod patch",
+			claimClone: true, ensureRunning: true, checkpointID: "claim-snapshot",
+			sourceDelta:  `{"metadata":{"labels":{"checkpoint":"claim-source"}}}`,
+			expectLabels: map[string]string{"checkpoint": "claim-source"},
+		},
+		{
+			name:       "initial clone still allows creation with an invalid Pod patch",
+			claimClone: true, ensureRunning: true, checkpointID: "claim-snapshot", sourceDelta: `{"spec":{"containers":"invalid"}}`, wantWarning: true,
+		},
+		{
+			name:       "subsequent resume uses its own Pod patch and preserves the current image and env",
+			claimClone: true, isResume: true, checkpointID: "own-snapshot",
+			delta:        &runtime.RawExtension{Raw: []byte(`{"metadata":{"labels":{"checkpoint":"own"}},"spec":{"containers":[{"name":"main","resources":{"requests":{"cpu":"500m"}}}]}}`)},
+			expectLabels: map[string]string{"checkpoint": "own"},
+		},
+		{name: "subsequent rebuild without a patch does not read the Claim source", claimClone: true},
+		{name: "CreatePod does not read the Claim source even in Pending phase", claimClone: true, pending: true},
+		{name: "EnsureSandboxRunning still reads the source outside Pending phase", claimClone: true, ensureRunning: true, phase: agentsv1alpha1.SandboxRunning, checkpointID: "claim-snapshot", sourceDelta: `{"metadata":{"labels":{"checkpoint":"claim-source"}}}`, expectLabels: map[string]string{"checkpoint": "claim-source"}},
+		{name: "EnsureSandboxRunning without checkpoint-name does not read the source", claimClone: true, ensureRunning: true, noCheckpointName: true, missingSource: true},
+		{name: "EnsureSandboxRunning does not read the source for a non-checkpoint Claim", claimClone: true, ensureRunning: true, noClaimMethod: true, missingSource: true},
+		{name: "EnsureSandboxRunning returns an error when the source is missing", claimClone: true, ensureRunning: true, missingSource: true, wantErr: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			recorder := record.NewFakeRecorder(10)
-			cli := fake.NewClientBuilder().WithScheme(scheme).Build()
-			control := NewPodControl(cli, recorder, GeneratePodFromSandbox)
+			builder := fake.NewClientBuilder().WithScheme(scheme)
 			sandbox := &agentsv1alpha1.Sandbox{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", UID: "new-sandbox-uid"},
 				Spec: agentsv1alpha1.SandboxSpec{
 					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						Template: &corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{{Name: "main", Image: "nginx:latest"}},
-							},
-						},
+						Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "main", Image: "nginx:latest", Env: []corev1.EnvVar{{Name: "CURRENT", Value: "value"}}}},
+						}},
 					},
 				},
 			}
-			pod, err := control.CreatePod(context.TODO(), CreatePodArgs{
-				Box:              sandbox,
-				NewStatus:        &agentsv1alpha1.SandboxStatus{UpdateRevision: "rev1"},
-				PodTemplateDelta: tt.delta,
-			})
-			if tt.expectError != "" {
-				if err == nil {
-					t.Fatalf("expected error containing %q, got nil", tt.expectError)
+			status := &agentsv1alpha1.SandboxStatus{UpdateRevision: "rev1"}
+			if tt.claimClone {
+				sandbox.Annotations = map[string]string{
+					agentsv1alpha1.AnnotationSandboxTemplate: "baseline",
+					agentsv1alpha1.AnnotationCheckpointName:  "source-checkpoint",
 				}
-				if !reflect.DeepEqual(err.Error(), tt.expectError) {
-					t.Fatalf("expected error %q, got %q", tt.expectError, err.Error())
+				sandbox.Labels = map[string]string{
+					agentsv1alpha1.LabelSandboxClaimName:   "claim",
+					agentsv1alpha1.LabelSandboxClaimMethod: agentsv1alpha1.ClaimMethodCheckpoint,
 				}
-				return
+				if tt.ensureRunning {
+					status.Phase = agentsv1alpha1.SandboxPending
+					if !tt.missingSource {
+						cp := &agentsv1alpha1.Checkpoint{
+							ObjectMeta: metav1.ObjectMeta{Name: "source-checkpoint", Namespace: sandbox.Namespace},
+							Status:     agentsv1alpha1.CheckpointStatus{Phase: agentsv1alpha1.CheckpointSucceeded, CheckpointId: "claim-snapshot"},
+						}
+						if tt.sourceDelta != "" {
+							cp.Status.PodTemplateDelta.Raw = []byte(tt.sourceDelta)
+						}
+						if tt.mutateSource != nil {
+							tt.mutateSource(cp)
+						}
+						builder = builder.WithObjects(cp)
+					}
+				} else {
+					status.Phase = agentsv1alpha1.SandboxRunning
+				}
 			}
-			if err != nil {
-				t.Fatalf("CreatePod() error = %v", err)
+			if tt.pending {
+				status.Phase = agentsv1alpha1.SandboxPending
 			}
+			if tt.phase != "" {
+				status.Phase = tt.phase
+			}
+			if tt.noCheckpointName {
+				delete(sandbox.Annotations, agentsv1alpha1.AnnotationCheckpointName)
+			}
+			if tt.noClaimMethod {
+				delete(sandbox.Labels, agentsv1alpha1.LabelSandboxClaimMethod)
+			}
+			if tt.ensureRunning {
+				sandbox.Status.Phase = agentsv1alpha1.SandboxRunning
+			}
+			t.Cleanup(func() { ScaleExpectation.DeleteExpectations(GetControllerKey(sandbox)) })
+			cli := builder.WithObjects(sandbox).Build()
+			control := NewPodControl(cli, recorder, GeneratePodFromSandbox)
+			control.SetCheckpointIDAnnotationKey("test/checkpoint-id")
+			before := sandbox.Spec.DeepCopy()
+			var pod *corev1.Pod
+			var err error
+			if tt.ensureRunning {
+				common := &commonControl{Client: cli, recorder: recorder, rateLimiter: NewRateLimiter(), podControl: control}
+				_, err = common.EnsureSandboxRunning(t.Context(), EnsureFuncArgs{Box: sandbox, NewStatus: status})
+				if tt.wantErr {
+					if tt.missingSource {
+						require.ErrorContains(t, err, "get clone checkpoint source-checkpoint")
+						assert.True(t, apierrors.IsNotFound(err))
+					} else {
+						require.ErrorContains(t, err, tt.wantError)
+					}
+					assert.True(t, apierrors.IsNotFound(cli.Get(t.Context(), client.ObjectKeyFromObject(sandbox), &corev1.Pod{})))
+					assert.Equal(t, *before, sandbox.Spec)
+					return
+				}
+				require.NoError(t, err)
+				pod = &corev1.Pod{}
+				require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(sandbox), pod))
+			} else {
+				pod, err = control.CreatePod(t.Context(), CreatePodArgs{
+					Box: sandbox, NewStatus: status, PodTemplateDelta: tt.delta,
+					IsResume: tt.isResume, CheckpointID: tt.checkpointID,
+				})
+				require.NoError(t, err)
+			}
+			assert.Nil(t, utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized)))
 			for k, v := range tt.expectLabels {
-				if pod.Labels[k] != v {
-					t.Errorf("expected label %s=%s, got %s", k, v, pod.Labels[k])
+				assert.Equal(t, v, pod.Labels[k])
+			}
+			assert.Equal(t, "nginx:latest", pod.Spec.Containers[0].Image)
+			assert.Equal(t, before.Template.Spec.Containers[0].Env, pod.Spec.Containers[0].Env)
+			assert.Equal(t, tt.checkpointID, pod.Annotations["test/checkpoint-id"])
+			assert.NotContains(t, pod.Annotations, agentsv1alpha1.AnnotationRestoreFrom)
+			assert.NotContains(t, pod.Annotations, agentsv1alpha1.AnnotationCheckpointName)
+			assert.Equal(t, *before, sandbox.Spec, "Pod creation must not overwrite the current Sandbox configuration")
+			stored := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, cli.Get(context.Background(), client.ObjectKeyFromObject(sandbox), stored))
+			assert.Equal(t, *before, stored.Spec)
+			if tt.wantWarning {
+				select {
+				case event := <-recorder.Events:
+					assert.Contains(t, event, "CheckpointApplyFailed")
+				default:
+					t.Fatal("an invalid Pod patch must emit a Warning event")
 				}
 			}
 		})

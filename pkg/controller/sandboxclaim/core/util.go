@@ -64,7 +64,7 @@ func CalculateClaimStatus(args ClaimArgs) (*agentsv1alpha1.SandboxClaimStatus, b
 
 	// 2. Check if SandboxSet exists
 	// Transition: * → Completed (SandboxSet deleted)
-	if args.SandboxSet == nil {
+	if args.SandboxSet == nil && claim.Spec.CheckpointName == "" {
 		klog.InfoS("SandboxSet not found, transitioning to Completed",
 			"claim", klog.KObj(claim),
 			"sandboxSet", claim.Spec.TemplateName)
@@ -88,7 +88,7 @@ func CalculateClaimStatus(args ClaimArgs) (*agentsv1alpha1.SandboxClaimStatus, b
 
 	// 4. Check if desired replicas already met
 	// Transition: Claiming → Completed (All replicas claimed)
-	if isReplicasMet(claim, newStatus) {
+	if claim.Spec.CheckpointName == "" && isReplicasMet(claim, newStatus) {
 		klog.InfoS("All replicas claimed, transitioning to Completed",
 			"claim", klog.KObj(claim),
 			"claimedReplicas", newStatus.ClaimedReplicas,
@@ -98,7 +98,7 @@ func CalculateClaimStatus(args ClaimArgs) (*agentsv1alpha1.SandboxClaimStatus, b
 
 	// 5. Early timeout detection
 	// Transition: Claiming → Completed (Timeout)
-	if isClaimTimeout(claim, newStatus) {
+	if claim.Spec.CheckpointName == "" && isClaimTimeout(claim, newStatus) {
 		elapsed := time.Since(newStatus.ClaimStartTime.Time)
 		klog.InfoS("Claim timeout reached, transitioning to Completed",
 			"claim", klog.KObj(claim),

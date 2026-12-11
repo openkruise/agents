@@ -30,7 +30,7 @@ const (
 	// LabelSandboxIsClaimed indicates whether the sandbox has been claimed by user
 	LabelSandboxIsClaimed = InternalPrefix + "sandbox-claimed"
 	// LabelSandboxClaimMethod records the latest exposed claim method, not delivery success.
-	// Values are ClaimMethodColdStart and ClaimMethodHotStart.
+	// Values are ClaimMethodColdStart, ClaimMethodHotStart, or ClaimMethodCheckpoint.
 	LabelSandboxClaimMethod = InternalPrefix + "claim-method"
 
 	// ClaimMethodColdStart is recorded when the claim creates a new sandbox.
@@ -38,6 +38,8 @@ const (
 	// ClaimMethodHotStart is recorded when the claim takes a pooled sandbox,
 	// including one that is still creating.
 	ClaimMethodHotStart = "hot-start"
+	// ClaimMethodCheckpoint indicates that a new Sandbox is created from a Checkpoint.
+	ClaimMethodCheckpoint = "checkpoint"
 	// LabelSandboxSource records which control plane handled this sandbox instance.
 	// Values are SandboxSourceE2B and SandboxSourceK8s. sandbox-manager is an
 	// optional layer above agent-sandbox-controller, so an absent label means the
