@@ -126,32 +126,36 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 		}
 	}
 	tests := []struct {
-		name        string
-		sandbox     *agentsv1alpha1.Sandbox
-		expectID    string
-		expectToken string
-		expectAuth  bool
-		expectWake  bool
-		expectState string
-		expectIP    string
-		expectError string
+		name           string
+		sandbox        *agentsv1alpha1.Sandbox
+		expectID       string
+		expectToken    string
+		expectAuth     bool
+		expectWake     bool
+		expectState    string
+		expectIP       string
+		expectRoutable bool
+		expectError    string
 	}{
 		{
-			name:     "legacy ID resolution",
-			sandbox:  newSandbox(nil, nil),
-			expectID: "ns--name",
+			name:           "legacy ID resolution",
+			sandbox:        newSandbox(nil, nil),
+			expectID:       "ns--name",
+			expectRoutable: true,
 		},
 		{
-			name:     "short label ID wins",
-			sandbox:  newSandbox(map[string]string{sandboxid.LabelKey: "short-id"}, nil),
-			expectID: "short-id",
+			name:           "short label ID wins",
+			sandbox:        newSandbox(map[string]string{sandboxid.LabelKey: "short-id"}, nil),
+			expectID:       "short-id",
+			expectRoutable: true,
 		},
 		{
-			name:        "retained failure with running status projects dead state",
-			sandbox:     newSandbox(map[string]string{agentsv1alpha1.LabelSandboxReservedFailed: agentsv1alpha1.True}, nil),
-			expectID:    "ns--name",
-			expectState: sandboxstate.Dead,
-			expectIP:    "10.0.0.1",
+			name:           "retained failure with running status projects dead state",
+			sandbox:        newSandbox(map[string]string{agentsv1alpha1.LabelSandboxReservedFailed: agentsv1alpha1.True}, nil),
+			expectID:       "ns--name",
+			expectState:    sandboxstate.Dead,
+			expectIP:       "10.0.0.1",
+			expectRoutable: false,
 		},
 		{
 			name: "retained failure without IP projects dead state",
@@ -160,8 +164,9 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 				sandbox.Status.PodInfo.PodIP = ""
 				return sandbox
 			}(),
-			expectID:    "ns--name",
-			expectState: sandboxstate.Dead,
+			expectID:       "ns--name",
+			expectState:    sandboxstate.Dead,
+			expectRoutable: false,
 		},
 		{
 			name: "runtime token wins over legacy envd token",
@@ -169,31 +174,35 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 				agentsv1alpha1.AnnotationRuntimeAccessToken: "runtime-token",
 				agentsv1alpha1.AnnotationEnvdAccessToken:    "legacy-token",
 			}),
-			expectID:    "ns--name",
-			expectToken: "runtime-token",
+			expectID:       "ns--name",
+			expectToken:    "runtime-token",
+			expectRoutable: true,
 		},
 		{
 			name: "legacy envd token fallback",
 			sandbox: newSandbox(nil, map[string]string{
 				agentsv1alpha1.AnnotationEnvdAccessToken: "legacy-token",
 			}),
-			expectID:    "ns--name",
-			expectToken: "legacy-token",
+			expectID:       "ns--name",
+			expectToken:    "legacy-token",
+			expectRoutable: true,
 		},
 		{
 			name: "jwt auth requires exact true",
 			sandbox: newSandbox(nil, map[string]string{
 				identity.AnnotationEnableJwtAuth: agentsv1alpha1.True,
 			}),
-			expectID:   "ns--name",
-			expectAuth: true,
+			expectID:       "ns--name",
+			expectAuth:     true,
+			expectRoutable: true,
 		},
 		{
 			name: "jwt auth non-true value is ignored",
 			sandbox: newSandbox(nil, map[string]string{
 				identity.AnnotationEnableJwtAuth: "True",
 			}),
-			expectID: "ns--name",
+			expectID:       "ns--name",
+			expectRoutable: true,
 		},
 		{
 			name: "wake-on-traffic from spec rule",
@@ -206,8 +215,9 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 				}
 				return sandbox
 			}(),
-			expectID:   "ns--name",
-			expectWake: true,
+			expectID:       "ns--name",
+			expectWake:     true,
+			expectRoutable: true,
 		},
 		{
 			name: "running sandbox without IP projects creating for peer compatibility",
@@ -216,9 +226,10 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 				sandbox.Status.PodInfo.PodIP = ""
 				return sandbox
 			}(),
-			expectID:    "ns--name",
-			expectState: sandboxstate.Creating,
-			expectIP:    "",
+			expectID:       "ns--name",
+			expectState:    sandboxstate.Creating,
+			expectIP:       "",
+			expectRoutable: false,
 		},
 		{
 			name: "paused sandbox projects paused state",
@@ -227,9 +238,10 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 				sandbox.Spec.Paused = true
 				return sandbox
 			}(),
-			expectID:    "ns--name",
-			expectState: sandboxstate.Paused,
-			expectIP:    "10.0.0.1",
+			expectID:       "ns--name",
+			expectState:    sandboxstate.Paused,
+			expectIP:       "10.0.0.1",
+			expectRoutable: false,
 		},
 		{
 			name: "not ready running phase projects provisioning",
@@ -238,9 +250,10 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 				sandbox.Status.Conditions = nil
 				return sandbox
 			}(),
-			expectID:    "ns--name",
-			expectState: sandboxstate.Provisioning,
-			expectIP:    "10.0.0.1",
+			expectID:       "ns--name",
+			expectState:    sandboxstate.Provisioning,
+			expectIP:       "10.0.0.1",
+			expectRoutable: false,
 		},
 		{
 			name: "expired sandbox with an address projects expired state",
@@ -250,9 +263,10 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 				sandbox.Spec.ShutdownTime = &shutdown
 				return sandbox
 			}(),
-			expectID:    "ns--name",
-			expectState: sandboxstate.Expired,
-			expectIP:    "10.0.0.1",
+			expectID:       "ns--name",
+			expectState:    sandboxstate.Expired,
+			expectIP:       "10.0.0.1",
+			expectRoutable: false,
 		},
 		{
 			name: "failed sandbox projects dead state",
@@ -261,9 +275,10 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 				sandbox.Status.Phase = agentsv1alpha1.SandboxFailed
 				return sandbox
 			}(),
-			expectID:    "ns--name",
-			expectState: sandboxstate.Dead,
-			expectIP:    "10.0.0.1",
+			expectID:       "ns--name",
+			expectState:    sandboxstate.Dead,
+			expectIP:       "10.0.0.1",
+			expectRoutable: false,
 		},
 		{
 			name:        "nil sandbox rejected",
@@ -295,7 +310,7 @@ func TestRouteFromSandboxDerivation(t *testing.T) {
 			}
 			assert.Equal(t, expectIP, route.IP)
 			assert.Equal(t, expectState, route.State)
-			assert.Equal(t, expectState == sandboxstate.Running && expectIP != "", route.CanRouteTraffic())
+			assert.Equal(t, tt.expectRoutable, route.CanRouteTraffic())
 			assert.Equal(t, "owner", route.Owner)
 			assert.Equal(t, tt.expectToken, route.AccessToken)
 			assert.Equal(t, tt.expectAuth, route.RequireTrafficAuth)
