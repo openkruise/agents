@@ -18,7 +18,10 @@ package sidecarutils
 
 import (
 	"context"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"reflect"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"strings"
 	"testing"
 
@@ -1503,5 +1506,76 @@ func TestMergePostStartExecCommands(t *testing.T) {
 				t.Errorf("mergePostStartExecCommands() = %v, expected %v", result, tt.expectedCommand)
 			}
 		})
+	}
+}
+
+func TestFetchInjectionConfiguration_UserConfigMapMergesCsiCustomFuse(t *testing.T) {
+	defaultConfig := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: SandboxInjectionConfigName, Namespace: "sandbox-system"},
+		Data: map[string]string{
+			KEY_CSI_INJECTION_CONFIG:     `{"mainContainer":{"name":""},"csiSidecar":[],"volume":[]}`,
+			KEY_RUNTIME_INJECTION_CONFIG: `{"mainContainer":{"name":""},"csiSidecar":[],"volume":[]}`,
+		},
+	}
+	userConfig := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: SandboxInjectionUserConfigName, Namespace: "sandbox-system"},
+		Data: map[string]string{
+			KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: `{"mainContainer":{"name":""},"csiSidecar":[{"name":"csi-customfuse-agent-sidecar","image":"custom:v1"}],"volume":[]}`,
+		},
+	}
+
+	objs := []ctrlclient.Object{defaultConfig, userConfig}
+	fakeClient := fake.NewClientBuilder().WithObjects(objs...).Build()
+
+	mergedConfigs, err := fetchInjectionConfiguration(context.Background(), fakeClient)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	merged := mergedConfigs.Merged()
+
+	if _, ok := merged[KEY_CSI_INJECTION_CONFIG]; !ok {
+		t.Error("default csi key missing from merged config")
+	}
+	if _, ok := merged[KEY_RUNTIME_INJECTION_CONFIG]; !ok {
+		t.Error("default runtime key missing from merged config")
+	}
+	customFuseCfg, ok := merged[KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG]
+	if !ok {
+		t.Fatal("csi-customfuse key from user configmap missing from merged config")
+	}
+	if !strings.Contains(customFuseCfg, "csi-customfuse-agent-sidecar") {
+		t.Errorf("csi-customfuse config content unexpected: %s", customFuseCfg)
+	}
+}
+
+func TestFetchInjectionConfiguration_UserConfigMapOverridesDefaultCsiKey(t *testing.T) {
+	defaultConfig := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: SandboxInjectionConfigName, Namespace: "sandbox-system"},
+		Data: map[string]string{
+			KEY_CSI_INJECTION_CONFIG: `{"mainContainer":{"name":""},"csiSidecar":[{"name":"default-csi","image":"default:v1"}],"volume":[]}`,
+		},
+	}
+	userConfig := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: SandboxInjectionUserConfigName, Namespace: "sandbox-system"},
+		Data: map[string]string{
+			KEY_CSI_INJECTION_CONFIG: `{"mainContainer":{"name":""},"csiSidecar":[{"name":"user-csi","image":"user:v1"}],"volume":[]}`,
+		},
+	}
+
+	objs := []ctrlclient.Object{defaultConfig, userConfig}
+	fakeClient := fake.NewClientBuilder().WithObjects(objs...).Build()
+
+	mergedConfigs, err := fetchInjectionConfiguration(context.Background(), fakeClient)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	merged := mergedConfigs.Merged()
+
+	csiCfg := merged[KEY_CSI_INJECTION_CONFIG]
+	if strings.Contains(csiCfg, "default-csi") {
+		t.Error("user csi key should override default, but default content found")
+	}
+	if !strings.Contains(csiCfg, "user-csi") {
+		t.Error("user csi key content not found in merged config")
 	}
 }

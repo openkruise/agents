@@ -25,6 +25,8 @@ const (
 	ContainerNameCSISidecar = "csi-sidecar"
 	// ContainerNameCSIAgentSidecar is the container name for the CSI agent sidecar.
 	ContainerNameCSIAgentSidecar = "csi-agent-sidecar"
+	// ContainerNameCSICustomFuseAgentSidecar is the container name for the CSI CustomFuse agent sidecar.
+	ContainerNameCSICustomFuseAgentSidecar = "csi-customfuse-agent-sidecar"
 	// ContainerNameIstioProxy is the container name for the Istio proxy sidecar.
 	ContainerNameIstioProxy = "istio-proxy"
 )
@@ -34,5 +36,6 @@ var RuntimeContainerNames = sets.NewString(
 	ContainerNameRuntimeAgent,
 	ContainerNameCSISidecar,
 	ContainerNameCSIAgentSidecar,
+	ContainerNameCSICustomFuseAgentSidecar,
 	ContainerNameIstioProxy,
 )
