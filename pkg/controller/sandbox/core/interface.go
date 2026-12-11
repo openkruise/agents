@@ -64,6 +64,11 @@ type SandboxControl interface {
 
 	// EnsureSandboxTerminated handle sandbox with status phase = Terminating
 	EnsureSandboxTerminated(ctx context.Context, args EnsureFuncArgs) error
+
+	// ReleaseStaleReclaimDonorLock drops a reclaim donor's lock when the
+	// receiving Sandbox can no longer release it (gone, recreated under the
+	// same name, or no longer adopting).
+	ReleaseStaleReclaimDonorLock(ctx context.Context, donor *agentsv1alpha1.Sandbox) error
 }
 
 // SandboxRecycler handles the recycle of user and container data inside a sandbox.

@@ -188,6 +188,56 @@ func TestSandboxTemplateValidatingHandler_Handle(t *testing.T) {
 			expectError: false,
 		},
 		{
+			name: "Reclaim pause strategy with VolumeClaimTemplate",
+			sandboxTemplate: &v1alpha1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sbt",
+					Namespace: "default",
+				},
+				Spec: v1alpha1.SandboxTemplateSpec{
+					PauseStrategy: &v1alpha1.PauseStrategy{
+						Type: v1alpha1.PauseStrategyReclaim,
+					},
+					Template: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							RestartPolicy:                 corev1.RestartPolicyAlways,
+							DNSPolicy:                     corev1.DNSClusterFirst,
+							TerminationGracePeriodSeconds: new(int64),
+							Containers: []corev1.Container{
+								{
+									Name:                     "test",
+									Image:                    "nginx:latest",
+									ImagePullPolicy:          corev1.PullAlways,
+									TerminationMessagePolicy: corev1.TerminationMessageReadFile,
+									VolumeMounts: []corev1.VolumeMount{
+										{
+											Name:      "data-vol",
+											MountPath: "/data",
+										},
+									},
+								},
+							},
+						},
+					},
+					VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
+						{
+							ObjectMeta: metav1.ObjectMeta{
+								Name: "data-vol",
+							},
+							Spec: corev1.PersistentVolumeClaimSpec{
+								AccessModes: []corev1.PersistentVolumeAccessMode{
+									corev1.ReadWriteOnce,
+								},
+							},
+						},
+					},
+				},
+			},
+			expectAllow:  false,
+			expectError:  true,
+			errorMessage: "pauseStrategy.type=Reclaim resumes by adopting a warm Pod from the pool",
+		},
+		{
 			name: "Label with internal prefix",
 			sandboxTemplate: &v1alpha1.SandboxTemplate{
 				ObjectMeta: metav1.ObjectMeta{
