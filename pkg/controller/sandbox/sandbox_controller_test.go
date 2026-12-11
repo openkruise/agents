@@ -885,18 +885,20 @@ func TestSandboxReconciler_updateSandboxStatus(t *testing.T) {
 		LastTransitionTime: metav1.NewTime(pauseTime.Add(time.Second)),
 	})
 	tests := []struct {
-		name             string
-		oldStatus        agentsv1alpha1.SandboxStatus
-		newStatus        agentsv1alpha1.SandboxStatus
-		wantSync         bool
-		disabled         bool
-		paused           bool
-		pool             bool
-		invalidUID       bool
-		patchErr         error
-		syncErr          error
-		waitForDeadline  bool
-		verifyCompletion bool
+		name               string
+		oldStatus          agentsv1alpha1.SandboxStatus
+		newStatus          agentsv1alpha1.SandboxStatus
+		wantSync           bool
+		disabled           bool
+		paused             bool
+		pool               bool
+		invalidUID         bool
+		patchErr           error
+		syncErr            error
+		waitForDeadline    bool
+		verifyCompletion   bool
+		reservedFailed     bool
+		reserveDuringPatch bool
 	}{
 		{name: "addressless status update", oldStatus: status(agentsv1alpha1.SandboxPending, "", false), newStatus: status(agentsv1alpha1.SandboxRunning, "", false)},
 		{name: "routable after startup", oldStatus: pending, newStatus: running, wantSync: true},
@@ -913,6 +915,9 @@ func TestSandboxReconciler_updateSandboxStatus(t *testing.T) {
 		{name: "upgrade starts", oldStatus: running, newStatus: status(agentsv1alpha1.SandboxUpgrading, "10.0.0.1", true), wantSync: true},
 		{name: "failed CR is not sent as a deletion", oldStatus: running, newStatus: status(agentsv1alpha1.SandboxFailed, "10.0.0.1", false)},
 		{name: "succeeded CR is not sent as a deletion", oldStatus: running, newStatus: status(agentsv1alpha1.SandboxSucceeded, "10.0.0.1", false)},
+		{name: "retained failure status update sends deletion", oldStatus: pending, newStatus: running, reservedFailed: true, wantSync: true},
+		{name: "retained failure message-only change sends deletion", oldStatus: running, newStatus: messageChanged, reservedFailed: true, wantSync: true},
+		{name: "failure retained during status patch sends deletion", oldStatus: pending, newStatus: running, reserveDuringPatch: true, wantSync: true},
 		{name: "unroutable transitions do not sync", oldStatus: pending, newStatus: status(agentsv1alpha1.SandboxPaused, "10.0.0.1", false)},
 		{name: "message-only change does not sync", oldStatus: running, newStatus: messageChanged},
 		{name: "identical status does not patch", oldStatus: running, newStatus: running},
@@ -937,6 +942,9 @@ func TestSandboxReconciler_updateSandboxStatus(t *testing.T) {
 				Status: tt.oldStatus,
 			}
 			box.Spec.Paused = tt.paused
+			if tt.reservedFailed {
+				box.Labels[agentsv1alpha1.LabelSandboxReservedFailed] = agentsv1alpha1.True
+			}
 			if tt.verifyCompletion {
 				box.Namespace = "route-sync-completion"
 				t.Cleanup(func() {
@@ -962,6 +970,13 @@ func TestSandboxReconciler_updateSandboxStatus(t *testing.T) {
 						if tt.patchErr != nil {
 							return tt.patchErr
 						}
+						if tt.reserveDuringPatch {
+							retained := &agentsv1alpha1.Sandbox{}
+							require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), retained))
+							base := retained.DeepCopy()
+							retained.Labels[agentsv1alpha1.LabelSandboxReservedFailed] = agentsv1alpha1.True
+							require.NoError(t, c.Patch(ctx, retained, client.MergeFrom(base)))
+						}
 						return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
 					},
 				}).Build()
@@ -974,6 +989,10 @@ func TestSandboxReconciler_updateSandboxStatus(t *testing.T) {
 					expected, err := sandboxroute.RouteFromSandbox(persisted)
 					require.NoError(t, err)
 					assert.Equal(t, expected, route, "must send the full route persisted by the API server")
+					if tt.reservedFailed || tt.reserveDuringPatch {
+						assert.Equal(t, sandboxstate.Dead, route.State)
+						assert.False(t, route.CanRouteTraffic())
+					}
 					assert.NotEqual(t, "10", route.ResourceVersion)
 					if tt.verifyCompletion {
 						assert.Zero(t, counterValue(t, sandboxPauseTotal, box.Namespace, metricResultSuccess), "completion must be counted after route sync")

@@ -858,7 +858,8 @@ func (r *SandboxReconciler) updateSandboxStatus(ctx context.Context, newStatus a
 		newRoute, routeErr := sandboxroute.RouteFromSandbox(rcvObject)
 		if routeErr := cmp.Or(oldRouteErr, routeErr); routeErr != nil {
 			klog.FromContext(ctx).Error(routeErr, "failed to project Sandbox route, skipping peer sync", "sandbox", klog.KObj(box))
-		} else if newRoute.State != sandboxstate.Dead && (oldRoute.CanRouteTraffic() != newRoute.CanRouteTraffic() || oldRoute.IP != newRoute.IP) {
+		} else if utils.IsReservedFailedSandbox(rcvObject.Labels) ||
+			(newRoute.State != sandboxstate.Dead && (oldRoute.CanRouteTraffic() != newRoute.CanRouteTraffic() || oldRoute.IP != newRoute.IP)) {
 			// Status is already persisted; peer sync is best-effort acceleration, while informers ensure eventual convergence.
 			syncCtx, cancel := context.WithTimeout(ctx, controllerRouteSyncTimeout)
 			err := r.syncRouteWithPeers(syncCtx, newRoute)

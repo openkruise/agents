@@ -2525,7 +2525,7 @@ func TestDescribeSandboxTerminalDeadClaimedSandbox(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, apiErr.Code)
 }
 
-func TestDescribeSandboxReservedFailedSandboxReturnsNotFound(t *testing.T) {
+func TestReservedFailedProvisioningSandboxKeepsNotFound(t *testing.T) {
 	controller, fc, teardown := Setup(t)
 	defer teardown()
 
@@ -2535,18 +2535,74 @@ func TestDescribeSandboxReservedFailedSandboxReturnsNotFound(t *testing.T) {
 		Name: "admin",
 		Team: models.AdminTeam(),
 	}
-	sandbox := CreateClaimedSandboxCR(t, controller, Namespace, "reserved-failed-describe", "test-template", user.ID.String(), nil)
+	sandbox := CreateClaimedSandboxCR(t, controller, Namespace, "reserved-failed-provisioning", "test-template", user.ID.String(), nil)
 	sandbox.Labels[v1alpha1.LabelSandboxReservedFailed] = v1alpha1.True
 	require.NoError(t, fc.Update(t.Context(), sandbox))
 	sandboxID := fmt.Sprintf("%s--%s", sandbox.Namespace, sandbox.Name)
+	UpdateSandboxWhen(t, fc, sandboxID, Immediately, DoSetSandboxStatus(v1alpha1.SandboxRunning, "", metav1.ConditionFalse))
+	// The retention label only takes effect once the informer observes it.
+	require.Eventually(t, func() bool {
+		observed, err := controller.cache.GetClaimedSandbox(t.Context(), cache.GetClaimedSandboxOptions{SandboxID: sandboxID})
+		return err == nil && observed.Labels[v1alpha1.LabelSandboxReservedFailed] == v1alpha1.True
+	}, time.Second, 10*time.Millisecond)
 
-	resp, apiErr := controller.DescribeSandbox(NewRequest(t, nil, nil, map[string]string{
+	tests := []struct {
+		name string
+		call func() *web.ApiError
+	}{
+		{
+			name: "connect",
+			call: func() *web.ApiError {
+				_, apiErr := controller.ConnectSandbox(NewRequest(t, nil, models.SetTimeoutRequest{
+					TimeoutSeconds: 60,
+				}, map[string]string{"sandboxID": sandboxID}, user))
+				return apiErr
+			},
+		},
+		{
+			name: "timeout",
+			call: func() *web.ApiError {
+				_, apiErr := controller.SetSandboxTimeout(NewRequest(t, nil, models.SetTimeoutRequest{
+					TimeoutSeconds: 60,
+				}, map[string]string{"sandboxID": sandboxID}, user))
+				return apiErr
+			},
+		},
+		{
+			name: "describe",
+			call: func() *web.ApiError {
+				_, apiErr := controller.DescribeSandbox(NewRequest(t, nil, nil, map[string]string{
+					"sandboxID": sandboxID,
+				}, user))
+				return apiErr
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			apiErr := tt.call()
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusNotFound, apiErr.Code)
+			assert.Contains(t, apiErr.Message, "not found")
+		})
+	}
+
+	deleteCalls := 0
+	origDeleteSandbox := claim.DefaultDeleteSandbox
+	claim.DefaultDeleteSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, client ctrlclient.Client) error {
+		deleteCalls++
+		return origDeleteSandbox(ctx, sbx, client)
+	}
+	t.Cleanup(func() { claim.DefaultDeleteSandbox = origDeleteSandbox })
+
+	deleteResp, apiErr := controller.DeleteSandbox(NewRequest(t, nil, nil, map[string]string{
 		"sandboxID": sandboxID,
 	}, user))
 
-	assert.Nil(t, resp.Body)
-	require.NotNil(t, apiErr)
-	assert.Equal(t, http.StatusNotFound, apiErr.Code)
+	require.Nil(t, apiErr)
+	assert.Equal(t, http.StatusNoContent, deleteResp.Code)
+	assert.Equal(t, 0, deleteCalls)
 }
 
 func TestDescribeSandboxByShortID(t *testing.T) {
@@ -2603,7 +2659,7 @@ func TestConnectSandboxProvisioningClaimedSandbox(t *testing.T) {
 
 	assert.Equal(t, web.ApiResponse[*models.Sandbox]{}, connectResp)
 	require.NotNil(t, apiErr)
-	assert.Equal(t, http.StatusNotFound, apiErr.Code)
+	assert.Equal(t, http.StatusConflict, apiErr.Code)
 	assert.Contains(t, apiErr.Message, "is not healthy")
 }
 

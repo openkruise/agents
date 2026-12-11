@@ -63,6 +63,16 @@ func TestSandboxRouteSourceSubscribe(t *testing.T) {
 	assert.Equal(t, "team-a", events[2].Delete.Namespace)
 	assert.Equal(t, "sandbox-a", events[2].Delete.Name)
 	assert.Equal(t, "11", events[2].Delete.ResourceVersion)
+
+	// A sandbox retained after a failure must not stay routable.
+	reserved := sandbox.DeepCopy()
+	reserved.ResourceVersion = "12"
+	reserved.Labels = map[string]string{agentsv1alpha1.LabelSandboxReservedFailed: agentsv1alpha1.True}
+	provider.handler.OnUpdate(updated, reserved)
+	require.Len(t, events, 4)
+	require.Nil(t, events[3].Sandbox)
+	require.NotNil(t, events[3].Delete)
+	assert.Equal(t, "12", events[3].Delete.ResourceVersion)
 }
 
 func TestSandboxRouteSourceEventValidation(t *testing.T) {

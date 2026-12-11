@@ -105,7 +105,9 @@ func RouteFromSandbox(sandbox *agentsv1alpha1.Sandbox) (Route, error) {
 	// projects addressless observations as Creating until the Record/peer
 	// migration can publish lifecycle and address eligibility separately.
 	state := sandboxstate.Creating
-	if ip != "" {
+	if utils.IsReservedFailedSandbox(sandbox.Labels) {
+		state = sandboxstate.Dead
+	} else if ip != "" {
 		state, _ = utils.GetSandboxState(sandbox)
 	}
 	annotations := sandbox.GetAnnotations()

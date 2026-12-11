@@ -34,7 +34,6 @@ import (
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
-	"github.com/openkruise/agents/pkg/utils"
 )
 
 var (
@@ -77,30 +76,28 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 			Message: fmt.Sprintf("Cannot get sandbox %s: %v", sandboxID, err),
 		}
 	}
-	if utils.IsReservedFailedSandbox(sbx.GetLabels()) {
-		log.Info("sandbox is reserved after failure")
-		return nil, &web.ApiError{
-			Code:    http.StatusNotFound,
-			Message: fmt.Sprintf("Cannot get sandbox %s: sandbox not found", sandboxID),
-		}
-	}
 	log.Info("sandbox found", "sandbox", klog.KObj(sbx))
 	return sbx, nil
 }
 
 // getSandboxErrorCode maps a manager GetSandbox failure to the E2B HTTP
-// boundary. Inconclusive reads and detected ID conflicts become 500. Other
-// classified failures stay 404 on purpose:
+// boundary. Inconclusive reads and detected ID conflicts become 500. A claimed
+// sandbox that is still provisioning becomes 409, so clients can tell "not
+// ready yet" from "gone". Other classified failures stay 404 on purpose:
 //   - ErrorNotAllowed: another team owns the sandbox, so its existence must not
 //     leak through a distinguishable status.
 //   - ErrorBadRequest: the sandbox exists but is not in an accepted state; the
 //     E2B contract has no 400 on these endpoints and SDK clients treat the
 //     sandbox as gone.
 func getSandboxErrorCode(err error) int {
-	if managererrors.GetErrCode(err) == managererrors.ErrorInternal {
+	switch managererrors.GetErrCode(err) {
+	case managererrors.ErrorInternal:
 		return http.StatusInternalServerError
+	case managererrors.ErrorConflict:
+		return http.StatusConflict
+	default:
+		return http.StatusNotFound
 	}
-	return http.StatusNotFound
 }
 
 func (sc *Controller) getNamespaceOfUser(user *models.CreatedTeamAPIKey) string {
