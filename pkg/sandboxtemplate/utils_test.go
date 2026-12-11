@@ -23,12 +23,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/utils/defaults"
 )
 
 func TestTemplateDefinitionState(t *testing.T) {
@@ -148,11 +150,74 @@ func TestSandboxTemplateDelta(t *testing.T) {
 		},
 	}
 	for _, tt := range []struct {
-		name      string
-		mutate    func(*api.Sandbox)
-		unchanged bool
+		name              string
+		mutate            func(*api.Sandbox)
+		prepare           func(*api.SandboxTemplate, *api.Sandbox)
+		unchanged         bool
+		wantTemplatePatch string
 	}{
 		{name: "inherit the baseline when there are no differences", unchanged: true},
+		{name: "omitted termination settings equal baseline defaults", unchanged: true, prepare: func(tpl *api.SandboxTemplate, _ *api.Sandbox) {
+			tpl.Spec.Template.Spec.Containers[0].TerminationMessagePath = corev1.TerminationMessagePathDefault
+			tpl.Spec.Template.Spec.Containers[0].TerminationMessagePolicy = corev1.TerminationMessageReadFile
+		}},
+		{name: "explicit termination defaults equal omitted baseline settings", unchanged: true, mutate: func(box *api.Sandbox) {
+			box.Spec.Template.Spec.Containers[0].TerminationMessagePath = corev1.TerminationMessagePathDefault
+			box.Spec.Template.Spec.Containers[0].TerminationMessagePolicy = corev1.TerminationMessageReadFile
+		}},
+		{name: "omitted pod and init container defaults equal the baseline", unchanged: true, prepare: func(tpl *api.SandboxTemplate, box *api.Sandbox) {
+			tpl.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: "init", Image: "init:v1"}}
+			box.Spec.Template.Spec.InitContainers = tpl.Spec.Template.DeepCopy().Spec.InitContainers
+			defaults.SetDefaultPodSpec(&tpl.Spec.Template.Spec)
+		}},
+		{name: "explicit pod defaults equal the omitted baseline", unchanged: true, mutate: func(box *api.Sandbox) {
+			defaults.SetDefaultPodSpec(&box.Spec.Template.Spec)
+		}},
+		{name: "preserve custom termination settings", mutate: func(box *api.Sandbox) {
+			box.Spec.Template.Spec.Containers[0].TerminationMessagePath = "/tmp/custom-termination-log"
+			box.Spec.Template.Spec.Containers[0].TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
+		}},
+		{name: "restore default termination settings from a custom baseline", prepare: func(tpl *api.SandboxTemplate, _ *api.Sandbox) {
+			tpl.Spec.Template.Spec.Containers[0].TerminationMessagePath = "/tmp/custom-termination-log"
+			tpl.Spec.Template.Spec.Containers[0].TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
+		}},
+		{name: "preserve image and resource changes alongside omitted defaults", prepare: func(tpl *api.SandboxTemplate, box *api.Sandbox) {
+			defaults.SetDefaultPodSpec(&tpl.Spec.Template.Spec)
+			box.Spec.Template.Spec.Containers[0].Image = "app:v2"
+			box.Spec.Template.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("2Gi")},
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("2Gi")},
+			}
+		}},
+		{name: "ignore system labels added to the source", unchanged: true, mutate: func(box *api.Sandbox) {
+			box.Spec.Template.Labels[api.AnnotationOwner] = "source-owner"
+			box.Spec.Template.Labels[api.LabelSandboxPool] = "source-pool"
+			box.Spec.Template.Labels[api.LabelSandboxTemplate] = "source-template"
+		}},
+		{name: "ignore system labels removed from the baseline", unchanged: true, prepare: func(tpl *api.SandboxTemplate, _ *api.Sandbox) {
+			tpl.Spec.Template.Labels[api.AnnotationOwner] = "baseline-owner"
+			tpl.Spec.Template.Labels[api.LabelSandboxPool] = "baseline-pool"
+			tpl.Spec.Template.Labels[api.LabelSandboxTemplate] = "baseline-template"
+		}},
+		{name: "ignore system labels changed on both sides", unchanged: true, prepare: func(tpl *api.SandboxTemplate, box *api.Sandbox) {
+			for _, key := range []string{api.AnnotationOwner, api.LabelSandboxPool, api.LabelSandboxTemplate} {
+				tpl.Spec.Template.Labels[key] = "baseline"
+				box.Spec.Template.Labels[key] = "source"
+			}
+		}},
+		{name: "ignore system-only labels with an empty baseline", unchanged: true, prepare: func(tpl *api.SandboxTemplate, box *api.Sandbox) {
+			tpl.Spec.Template.Labels = nil
+			box.Spec.Template.Labels = map[string]string{
+				api.AnnotationOwner: "source-owner", api.LabelSandboxPool: "source-pool", api.LabelSandboxTemplate: "source-template",
+			}
+		}},
+		{name: "preserve other labels and annotations alongside system labels", wantTemplatePatch: `{"metadata":{"labels":{"keep":"changed","remove":null,"agents.kruise.io/identity":"custom"},"annotations":{"business":"new","agents.kruise.io/owner":"annotation-owner"}}}`, mutate: func(box *api.Sandbox) {
+			box.Spec.Template.Labels = map[string]string{
+				"keep": "changed", api.InternalPrefix + "identity": "custom",
+				api.AnnotationOwner: "source-owner", api.LabelSandboxPool: "source-pool", api.LabelSandboxTemplate: "source-template",
+			}
+			box.Spec.Template.Annotations = map[string]string{"business": "new", api.AnnotationOwner: "annotation-owner"}
+		}},
 		{name: "do not save on-demand mounts from spec", unchanged: true, mutate: func(box *api.Sandbox) {
 			box.Spec.OndemandVolumesMount = []api.CSIMountConfig{{PvName: "source-pv", MountPath: "/data"}}
 		}},
@@ -199,15 +264,24 @@ func TestSandboxTemplateDelta(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(box)
 			}
+			if tt.prepare != nil {
+				tt.prepare(tpl, box)
+			}
 			before := tpl.DeepCopy()
+			sourceBefore := box.DeepCopy()
 			raw, err := BuildSandboxTemplateDelta(tpl, box)
 			require.NoError(t, err)
+			require.Equal(t, before, tpl, "delta construction must not modify the baseline template")
+			require.Equal(t, sourceBefore, box, "delta construction must not modify the source sandbox")
 			delta, err := DecodeSandboxTemplateDelta(raw)
 			require.NoError(t, err)
 			require.NotNil(t, delta)
 			if tt.unchanged {
 				require.JSONEq(t, `{}`, string(delta.TemplatePatch))
 				require.JSONEq(t, `{}`, string(delta.ConfigurationPatch))
+			}
+			if tt.wantTemplatePatch != "" {
+				require.JSONEq(t, tt.wantTemplatePatch, string(delta.TemplatePatch))
 			}
 			var fields map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(raw.Raw, &fields))
@@ -219,7 +293,24 @@ func TestSandboxTemplateDelta(t *testing.T) {
 			require.NotContains(t, fields, "dynamicVolumesMount")
 			restored, err := restoreConfiguration(tpl, delta)
 			require.NoError(t, err)
-			require.Equal(t, box.Spec.Template, restored.Template)
+			wantTemplate := box.Spec.Template.DeepCopy()
+			for _, key := range []string{api.AnnotationOwner, api.LabelSandboxPool, api.LabelSandboxTemplate} {
+				if value, ok := tpl.Spec.Template.Labels[key]; ok {
+					if wantTemplate.Labels == nil {
+						wantTemplate.Labels = map[string]string{}
+					}
+					wantTemplate.Labels[key] = value
+				} else {
+					delete(wantTemplate.Labels, key)
+				}
+			}
+			if len(wantTemplate.Labels) == 0 {
+				wantTemplate.Labels = nil
+			}
+			defaults.SetDefaultPodSpec(&wantTemplate.Spec)
+			restoredTemplate := restored.Template.DeepCopy()
+			defaults.SetDefaultPodSpec(&restoredTemplate.Spec)
+			require.Equal(t, wantTemplate, restoredTemplate)
 			require.Equal(t, box.Spec.Runtimes, restored.Runtimes)
 			require.Equal(t, box.Spec.Probes, restored.Probes)
 			require.Equal(t, box.Spec.PauseStrategy, restored.PauseStrategy)

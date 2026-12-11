@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/utils/defaults"
 )
 
 var ErrCheckpointNotRestorable = errors.New("checkpoint cannot be restored independently")
@@ -113,7 +114,15 @@ func BuildSandboxTemplateDelta(tpl *agentsv1alpha1.SandboxTemplate, box *agentsv
 	if box.Spec.Template == nil {
 		return runtime.RawExtension{}, fmt.Errorf("sandbox %s/%s has no effective pod template", box.Namespace, box.Name)
 	}
-	templatePatch, err := mergeDelta(tpl.Spec.Template, box.Spec.Template)
+	baselineTemplate := tpl.Spec.Template.DeepCopy()
+	sourceTemplate := box.Spec.Template.DeepCopy()
+	defaults.SetDefaultPodSpec(&baselineTemplate.Spec)
+	defaults.SetDefaultPodSpec(&sourceTemplate.Spec)
+	for _, key := range []string{agentsv1alpha1.AnnotationOwner, agentsv1alpha1.LabelSandboxPool, agentsv1alpha1.LabelSandboxTemplate} {
+		delete(baselineTemplate.Labels, key)
+		delete(sourceTemplate.Labels, key)
+	}
+	templatePatch, err := mergeDelta(baselineTemplate, sourceTemplate)
 	if err != nil {
 		return runtime.RawExtension{}, err
 	}
