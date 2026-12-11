@@ -615,13 +615,21 @@ func (i *Infra) getSandboxFromAPIReader(ctx context.Context, key client.ObjectKe
 // object key. A route observed with the miss is only a propagation signal: it
 // enables polling until the cache hits or the caller's context ends.
 func (i *Infra) GetSandbox(ctx context.Context, opts infra.GetSandboxOptions) (infra.Sandbox, error) {
+	sandbox, err := i.getSandboxObservation(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return AsSandbox(sandbox, i.Cache), nil
+}
+
+func (i *Infra) getSandboxObservation(ctx context.Context, opts infra.GetSandboxOptions) (*v1alpha1.Sandbox, error) {
 	lookup, err := i.lookupSandbox(ctx, opts)
 	if err != nil {
 		return nil, wrapGetSandboxError(err)
 	}
 
 	if !isSandboxStale(ctx, lookup) {
-		return AsSandbox(lookup.sandbox, i.Cache), nil
+		return lookup.sandbox, nil
 	}
 
 	key := client.ObjectKey{Namespace: lookup.sandbox.Namespace, Name: lookup.sandbox.Name}
@@ -629,7 +637,7 @@ func (i *Infra) GetSandbox(ctx context.Context, opts infra.GetSandboxOptions) (i
 	if err != nil {
 		return nil, wrapGetSandboxError(err)
 	}
-	return AsSandbox(fresh, i.Cache), nil
+	return fresh, nil
 }
 
 func wrapGetSandboxError(err error) error {
