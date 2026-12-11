@@ -179,17 +179,21 @@ func e2bSandboxState(state string) string {
 
 // e2bResource renders a footprint as E2B display numbers. The limits-win /
 // requests-fill rule lives on infra.SandboxResource.Effective; the only lossy
-// step here is truncating milli-CPU to whole cores.
+// step here is rounding milli-CPU up to whole cores.
 func e2bResource(resource infra.SandboxResource) (int64, int64, int64) {
 	effective := resource.Effective()
 	return e2bCPUCount(effective.CPUMilli), effective.MemoryMB, effective.DiskSizeMB
 }
 
-// e2bCPUCount renders milli-CPU as the whole-core count E2B reports;
-// sub-core values truncate toward zero. Both the sandbox and template
-// responses share this rule, so it has exactly one definition.
+// e2bCPUCount renders milli-CPU as the whole-core count E2B reports. The E2B
+// schema requires at least one core, so fractional values round up (500m is
+// reported as 1, not 0) and only an unset CPU stays 0. Both the sandbox and
+// template responses share this rule, so it has exactly one definition.
 func e2bCPUCount(milliCPU int64) int64 {
-	return milliCPU / 1000
+	if milliCPU <= 0 {
+		return 0
+	}
+	return (milliCPU + 999) / 1000
 }
 
 func ValidateMetadataKey(key string) bool {
