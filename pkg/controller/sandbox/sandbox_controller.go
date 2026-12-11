@@ -176,6 +176,7 @@ func Add(mgr manager.Manager, metricsCleanup Enqueuer, runtimeTLSBundle *runtime
 	cli := tracing.NewWriteTrackingClient(mgr.GetClient())
 	checkpointControl := core.NewCheckpointControl(cli, recorder)
 	podControl := core.NewPodControl(cli, recorder, core.GeneratePodFromSandbox)
+	podControl.SetAPIReader(mgr.GetAPIReader())
 	podControl.SetCheckpointIDAnnotationKey(checkpointIDAnnotationKey)
 	// The runtime client TLS material is the single switch for runtime HTTPS:
 	// it both enables the client side (below) and lets new pods advertise the
@@ -264,6 +265,15 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
+	if box.DeletionTimestamp.IsZero() && box.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf] != "" {
+		// The receiving Sandbox owns the transfer. Leave the donor untouched
+		// until that reconcile releases the lock or deletes the donor, unless
+		// the receiver is already gone and the lock would never be released.
+		if err := r.getControl(nil).ReleaseStaleReclaimDonorLock(ctx, box); err != nil {
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{}, nil
+	}
 
 	// fetch pod
 	pod := &corev1.Pod{}
@@ -276,13 +286,25 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		// created), not an error to surface to the workqueue.
 		pod, err = nil, nil
 	}
-	if pod != nil && box.Status.PodInfo.Name != "" && !utils.IsPodOwnedBySandbox(pod, box) {
-		logger.Error(
-			fmt.Errorf("pod %s/%s is not owned by sandbox %s/%s", pod.Namespace, pod.Name, box.Namespace, box.Name),
-			"Sandbox status bound pod owner reference no longer belongs to sandbox",
-			"sandboxUID", box.UID,
-			"pod", klog.KObj(pod), "podOwner", metav1.GetControllerOf(pod))
-		return reconcile.Result{}, nil
+	// A binding can still point to a Pod that was transferred or whose name
+	// was reused. Pending handles name conflicts explicitly.
+	phase := box.Status.Phase
+	waking := phase == agentsv1alpha1.SandboxPaused && !box.Spec.Paused
+	if pod != nil && (waking || phase == agentsv1alpha1.SandboxResuming || phase == agentsv1alpha1.SandboxUpgrading) &&
+		!metav1.IsControlledBy(pod, box) {
+		pod = nil
+	}
+	if pod == nil && podKey.Name != box.Name {
+		// A cold replacement may already exist if its status update failed.
+		// Recover it by owner before trying to create or adopt another Pod.
+		replacement := &corev1.Pod{}
+		getErr := r.Get(ctx, req.NamespacedName, replacement)
+		if client.IgnoreNotFound(getErr) != nil {
+			return reconcile.Result{}, getErr
+		}
+		if getErr == nil && metav1.IsControlledBy(replacement, box) {
+			pod = replacement
+		}
 	}
 	// Record sandbox lifecycle metrics on every reconcile
 	recordSandboxMetrics(box, pod)
@@ -391,6 +413,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	if newStatus.Phase != phaseBefore {
 		logger.Info("Sandbox phase finished", "phase", string(phaseBefore), "nextPhase", string(newStatus.Phase))
 	}
+	requeueAfter = earlierRequeue(requeueAfter, core.ReclaimResumeRequeueAfter(box, newStatus, time.Now()))
 
 	// Handle auto-pause policy (probe-driven pause/resume decisions).
 	// Evaluated after calculateStatus and Ensure* so that probe conditions
@@ -807,7 +830,7 @@ func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.Ens
 	// A retained Sandbox may outlive its Pod. Start runtime cleanup even if
 	// looking up the SessionService or repairing retention metadata fails.
 	if pod != nil {
-		recordEvent := pod.DeletionTimestamp.IsZero()
+		recordEvent := metav1.IsControlledBy(pod, box) && pod.DeletionTimestamp.IsZero()
 		if err := r.getControl(pod).EnsureSandboxTerminated(ctx, args); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -1057,15 +1080,11 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 
 	switch newStatus.Phase {
 	case agentsv1alpha1.SandboxPending:
-		// A leftover pod from a previous sandbox generation with the same name
-		// (issue #756) must not drive status: treat it as absent so its terminal
-		// phase cannot complete the new sandbox.
-		if pod != nil {
-			if _, stale := core.StaleSandboxPodOwner(pod, box); stale {
-				pod = nil
-			}
+		// Only this Sandbox's active Pod can drive startup status (issue #756).
+		if pod != nil && (!metav1.IsControlledBy(pod, box) || !pod.DeletionTimestamp.IsZero()) {
+			pod = nil
 		}
-		updateStatusIfPodCompleted(pod, newStatus)
+		core.UpdateStatusIfPodCompleted(pod, newStatus)
 		if isSandboxCompletedPhase(newStatus.Phase) {
 			return newStatus, true
 		}
@@ -1092,7 +1111,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 			newStatus.Phase = agentsv1alpha1.SandboxFailed
 			newStatus.Message = "Pod Not Found"
 		} else {
-			updateStatusIfPodCompleted(pod, newStatus)
+			core.UpdateStatusIfPodCompleted(pod, newStatus)
 		}
 		if isSandboxCompletedPhase(newStatus.Phase) {
 			return newStatus, true
@@ -1314,19 +1333,6 @@ func determineUpgradeResumeReason(
 		return agentsv1alpha1.SandboxUpgradingReasonUpgradePod
 	default:
 		return agentsv1alpha1.SandboxUpgradingReasonPreUpgrade
-	}
-}
-
-func updateStatusIfPodCompleted(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus) {
-	if pod == nil || !pod.DeletionTimestamp.IsZero() {
-		return
-	}
-	if pod.Status.Phase == corev1.PodSucceeded {
-		newStatus.Phase = agentsv1alpha1.SandboxSucceeded
-		newStatus.Message = "Pod status phase is Succeeded"
-	} else if pod.Status.Phase == corev1.PodFailed {
-		newStatus.Phase = agentsv1alpha1.SandboxFailed
-		newStatus.Message = "Pod status phase is Failed"
 	}
 }
 

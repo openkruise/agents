@@ -1,5 +1,5 @@
 /*
-Copyright 2025.
+Copyright 2026.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -89,6 +89,8 @@ type ReclaimPickOptions struct {
 	// claimer can pick it between selection and adoption.
 	User       string
 	LockString string
+	// Prepare durably records the selected identities before the donor is locked.
+	Prepare func(context.Context, *ReclaimPickResult) error
 	// Runtimes is the resuming sandbox's spec.runtimes. Equality is a hard
 	// predicate: a donor without the CSI sidecar offers no endpoint for the
 	// volume re-mount, and a donor without agent-runtime leaves the /init
@@ -108,9 +110,8 @@ type ReclaimPickResult struct {
 	// deleted with the Orphan propagation policy once the Pod has been
 	// re-parented, so the Pod survives and the pool scales back up.
 	Donor *v1alpha1.Sandbox
-	// Pod is the donor's Pod, re-read after the lock so the caller patches the
-	// current object. Its name is the donor-side one and is never rewritten: Pod
-	// names are immutable, which is exactly why status.podInfo.name exists.
+	// Pod is the donor's Pod. Its resource version fences the later ownership
+	// change against updates after selection.
 	Pod *corev1.Pod
 }
 
@@ -145,6 +146,9 @@ func PickForReclaim(
 	// the eligible list is all it needs. The winner's Pod is re-read below.
 	var eligible []*v1alpha1.Sandbox
 	for _, donor := range donors {
+		if donor.Name == opts.User {
+			continue
+		}
 		reason, err := checkReclaimCandidate(ctx, cli, opts, donor)
 		if err != nil {
 			return nil, err
@@ -162,6 +166,22 @@ func PickForReclaim(
 		// concurrent pickers. Both mean the pool cannot serve this resume right now.
 		return nil, fmt.Errorf("%w: %v", ErrNoReclaimCandidate, err)
 	}
+	defer pickCache.Delete(getPickKey(picked))
+
+	pod := &corev1.Pod{}
+	podKey := types.NamespacedName{Namespace: picked.Namespace, Name: v1alpha1.PodNameFor(picked)}
+	if err := cli.Get(ctx, podKey, pod); err != nil {
+		return nil, fmt.Errorf("failed to read selected donor pod %s: %w", podKey, err)
+	}
+	if reason := checkReclaimPod(opts, picked, pod); reason != "" {
+		return nil, fmt.Errorf("%w: donor pod %s changed (%s)", ErrNoReclaimCandidate, podKey, reason)
+	}
+	result := &ReclaimPickResult{Donor: picked, Pod: pod}
+	if opts.Prepare != nil {
+		if err := opts.Prepare(ctx, result); err != nil {
+			return nil, err
+		}
+	}
 
 	// Lock the donor through the same optimistic write the ordinary claim path
 	// uses, so a competing claimer or a competing resume loses the update and
@@ -174,19 +194,11 @@ func PickForReclaim(
 	// mid-adoption apart from an ordinarily claimed one.
 	metav1.SetMetaDataAnnotation(&picked.ObjectMeta, v1alpha1.AnnotationReclaimDonorOf, opts.User)
 	if err := cli.Update(ctx, picked); err != nil {
-		// Release the pickCache slot so a retry may consider this donor again.
-		pickCache.Delete(getPickKey(picked))
 		return nil, fmt.Errorf("failed to lock reclaim donor %s: %w",
 			types.NamespacedName{Namespace: picked.Namespace, Name: picked.Name}, err)
 	}
 
-	pod := &corev1.Pod{}
-	podKey := types.NamespacedName{Namespace: picked.Namespace, Name: v1alpha1.PodNameFor(picked)}
-	if err := cli.Get(ctx, podKey, pod); err != nil {
-		return nil, fmt.Errorf("failed to read donor pod %s after locking: %w", podKey, err)
-	}
-
-	return &ReclaimPickResult{Donor: picked, Pod: pod}, nil
+	return result, nil
 }
 
 // checkReclaimCandidate returns a non-empty rejection reason when the donor cannot
@@ -223,15 +235,19 @@ func checkReclaimCandidate(
 		}
 		return "", fmt.Errorf("failed to read donor pod %s: %w", podKey, err)
 	}
-	if !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
-		return ReclaimRejectNotRunning, nil
+	return checkReclaimPod(opts, donor, pod), nil
+}
+
+func checkReclaimPod(opts ReclaimPickOptions, donor *v1alpha1.Sandbox, pod *corev1.Pod) string {
+	if !metav1.IsControlledBy(pod, donor) || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
+		return ReclaimRejectNotRunning
 	}
 	if opts.RequireSameRevision &&
 		opts.UpdateRevision != "" &&
 		pod.Labels[v1alpha1.PodLabelTemplateHash] != opts.UpdateRevision {
-		return ReclaimRejectRevisionMismatch, nil
+		return ReclaimRejectRevisionMismatch
 	}
-	return "", nil
+	return ""
 }
 
 // runtimeConfigsEqual reports whether two runtime configuration slices request the

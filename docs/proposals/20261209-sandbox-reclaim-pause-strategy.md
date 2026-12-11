@@ -199,18 +199,18 @@ flowchart TB
     subgraph R["Resume (Reclaim)"]
         R1["spec.paused = false<br/>Phase = Resuming"] --> R2["resolve pool:<br/>reclaimStrategy.poolName<br/>or labels[sandbox-pool]"]
         R2 --> R3["list pool + candidate filter<br/>(hard and soft predicates)"]
-        R3 --> R4["lock donor<br/>(optimistic Update)"]
+        R3 --> R4["select donor"]
         R4 --> R5["ADOPT donor Pod"]
-        R5 --> R6["next reconcile: Initialize (existing)<br/>/init → token → ProcessCSIMounts"]
-        R6 --> R7["PostResume hook"]
-        R7 --> R8["PodRunning + containers consistent<br/>→ markResumeSucceeded → Running"]
-        R3 -.->|"no stock / timeout"| R9["cold start: CreatePod<br/>(unless createOnNoStock=false)"]
+        R5 --> R6["PodRunning + containers consistent<br/>→ markResumeSucceeded → Running"]
+        R6 --> R7["Initialize (existing)<br/>/init → token → ProcessCSIMounts"]
+        R7 --> R8["PostResume hook and Ready"]
+        R3 -.->|"no stock at timeout"| R9["cold start: CreatePod<br/>(unless createOnNoStock=false)"]
     end
 
     subgraph A["Adopt (ordered, crash-safe)"]
-        A0["A1 mark original Sandbox<br/>reclaim-adopted-from: donor-name"] --> A1["A2 patch Pod: controller-ref →<br/>original Sandbox, re-stamp identity"]
-        A1 --> A2["A3 status.podInfo.name = donor Pod name<br/>reclaimCount++, Resumed=True"]
-        A2 --> A3["A4 delete donor Sandbox CR<br/>PropagationPolicy=Orphan"]
+        A0["A1 record donor and Pod identities<br/>then lock the donor"] --> A1["A2 transfer Pod ownership<br/>and re-stamp identity"]
+        A1 --> A2["A3 persist status.podInfo<br/>and reclaimCount"]
+        A2 --> A3["A4 orphan-delete donor Sandbox<br/>then clear the marker"]
     end
 
     R5 -.-> A0
@@ -242,7 +242,7 @@ spec:
 | --- | --- | --- |
 | `poolName` | the sandbox's own `sandbox-pool` label | Which SandboxSet to take a donor from. Cross-namespace pools are not supported. |
 | `requireSameRevision` | `false` | When `true`, additionally reject donors whose `pod-template-hash` differs from this Sandbox's `status.updateRevision`. `false` prefers a warm Pod over an exact one — wake latency is the whole point — and reports the difference as drift instead. |
-| `createOnNoStock` | `true` | Fall back to the ordinary cold-start `CreatePod` when the pool cannot serve the resume. `false` leaves the sandbox `Resuming` and waiting, which is the right choice only when a wrong-spec wake is worse than no wake. |
+| `createOnNoStock` | `true` | Fall back to `CreatePod` when no usable donor becomes available by `reclaimTimeout`. With `false`, the Sandbox remains `Resuming` and keeps checking the pool after the deadline. |
 | `reclaimTimeout` | `30s` | Bounds the wait before the fallback engages. Measured from the `Resumed` condition's last transition, so it survives controller restarts. |
 
 `SandboxSetSpec.PauseStrategy` is copied verbatim onto each Sandbox it creates and is
@@ -308,20 +308,11 @@ the same time. It deliberately skips the readiness wait, quota and admission che
 speculation and cold-start creation that `TryClaimSandbox` performs: the resuming
 sandbox already exists, already passed admission, and owns its own fallback.
 
-**3. Adopt**, in the fixed order shown above. The order is not stylistic:
-
-- A1 before A2, because the donor Sandbox CR holds a *controller* ownerReference from
-  its Pod — deleting the donor first would cascade-delete the very Pod we are trying to
-  keep. It also means a crash in between leaves a marker whose donor is still locked and
-  still owns its Pod, so the retry simply starts over with a fresh candidate.
-- A2 re-points the controller reference and re-stamps `sandbox-name`, `sandbox-uid` and
-  the owner annotation in **one** patch, so no observer can see the Pod belonging to the
-  donor by ownerReference and to the original by label.
-- A3 before A4, because a crash in between leaves only the donor object behind, which the
-  retry deletes without touching the already-adopted Pod.
-- A4 uses `PropagationPolicy: Orphan`. Belt-and-braces — the ownerReference has already
-  moved, so there is nothing left to cascade to — but it makes the delete safe even if A2
-  silently failed.
+**3. Adopt** in the order shown above. Persist the marker before locking the donor so a
+retry can find either object. Use one version-checked patch to update Pod ownership and
+identity labels. After the transfer, write the binding and reclaim count in the same
+status update. A later reconcile verifies the persisted binding before deleting the donor
+with `PropagationPolicy: Orphan` and clearing the marker.
 
 **4. Do not initialize in the same reconcile.** Return and let the next reconcile observe
 the Pod through the normal path, which already calls `Initialize` after a Pod
@@ -361,29 +352,26 @@ pressure claim traffic already applies, and `PoolAutoscaler` reacts to it the sa
 
 ### Crash safety
 
-Adoption mutates three objects and the controller can die in the middle. Two annotations
-make every intermediate state recoverable:
-
-- On the **original** Sandbox: `agents.kruise.io/reclaim-adopted-from: <donor-name>`,
-  written at A1 and removed after A4 succeeds. It stores the *name* because recovery has
-  to look the donor up, and Sandbox objects carry no UID label to list by. Identity is
-  still verified before deleting: the donor was locked with the resuming sandbox as its
-  owner, so a name that has since been reused by an unrelated sandbox fails that check
-  and is left alone.
-- On the **donor**: `agents.kruise.io/reclaim-donor-of: <original-name>`, written as part
-  of the lock, so a concurrent pool reconcile can tell a Pod that is mid-adoption apart
-  from an ordinarily claimed one.
+The receiving Sandbox's `agents.kruise.io/reclaim-adopted-from` annotation stores the names
+and UIDs of the donor Sandbox and Pod, along with the receiver's generation. The donor's
+`agents.kruise.io/reclaim-donor-of` annotation identifies the transfer while the lock
+records the receiver's UID. A retry checks the Pod's actual controller reference and the
+binding in persisted Sandbox status.
 
 | Observed state on reconcile | Action |
 | --- | --- |
-| marker present, `status.podInfo.name` unset or still equal to the Sandbox name | A2 never happened → drop the donor object to release its lock and pool slot, clear the marker, pick a fresh candidate |
-| marker present, `status.podInfo.name` points at a Pod whose controller reference is this Sandbox | A2 and A3 succeeded, A4 did not → delete the donor object, report the adoption, never touch the Pod again. If that Pod read or reference check fails, the state is treated as row 1 instead. |
-| no marker | nothing to recover |
+| Pod still belongs to the recorded donor | Take or resume the lock and transfer the Pod. Release the lock if the recorded attempt can no longer proceed. |
+| Pod belongs to the receiver, binding is absent | Write the binding and count. Keep the donor and the marker until the status is durable. |
+| Pod belongs to the receiver, binding is present | Delete the recorded donor and clear the marker. The ordinary resume path initializes the bound Pod. |
+| Donor or Pod name now resolves to an object with a different UID | Leave the replacement alone. |
 
-The fourth state this design anticipated — the *original* Sandbox deleted mid-adoption,
-leaving a Running Pod owned by nothing — is **not implemented**. It needs a finalizer
-held until the marker clears; until then the window is bounded by the time between A2
-and A3 in a single reconcile.
+If the receiver starts deleting, release a lock for a Pod still owned by the donor. If the
+Pod already belongs to the receiver, finish donor cleanup and let receiver deletion
+handle its Pod. If the receiver object itself is gone — a force delete can bypass its
+finalizers mid-adoption — or it no longer carries a marker, the donor's own reconcile
+releases the lock and emits a warning event, so a lost receiver cannot wedge a donor out
+of the pool. A malformed marker on the receiver is discarded with a warning event instead
+of erroring forever; the donor-side release then converges on the same unlocked state.
 
 ### Admission rules
 
@@ -750,6 +738,18 @@ on the same template, under `AutoPausePolicy.Resume.OnIngressTraffic`.
   exercised through recovery; and recovery deletes a donor **only** when the donor's
   owner annotation still names the resuming sandbox, which is what makes a reused name
   safe.
+- 2026-12-11: the receiver now records donor and Pod names and UIDs before locking.
+  Recovery uses the Pod's owner reference and persisted binding. Donor cleanup precedes
+  marker removal, and the pick-cache slot is released after the lock attempt. Cold
+  creation can use `sbx-<uid>` when the Sandbox name is occupied by another live Sandbox's
+  Pod. Snapshot, build, network policy, and CLI diagnosis resolve the recorded Pod name.
+- 2026-12-11: after a rebase onto master gained the session-retention terminating flow,
+  the terminating ownership guard was narrowed to Pods controlled by *another* controller
+  — ownerless leftover Pods keep the historical delete-by-name cleanup. The donor's
+  reconcile now self-heals a lock whose receiver is gone, recreated under the same name,
+  or markerless, and a malformed receiver marker is discarded with a warning event. The
+  SandboxTemplate validating webhook gained the same `ValidateReclaimPauseStrategy`
+  rejection the SandboxSet webhook applies.
 - 2026-12-10: **D8** added after review asked whether `Reclaim` needs its own
   `PauseStrategy.Type` at all, or whether `Stop` could pick the wake path from the
   Sandbox's volume shape — no `volumeClaimTemplates` plus ondemand mounts meaning adopt,

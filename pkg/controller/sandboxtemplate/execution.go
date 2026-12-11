@@ -456,6 +456,12 @@ func (r *Reconciler) probeExecutionSandbox(ctx context.Context, session *executi
 		}
 		return nil, false, err
 	}
+	if !metav1.IsControlledBy(pod, box) {
+		if session.podUID != "" {
+			return nil, false, errExecutionInterrupted
+		}
+		return nil, false, nil
+	}
 	// A recorded Pod identity that no longer matches means the sandbox
 	// controller replaced the Pod; a deleting or terminal Pod ends the
 	// execution the same way.

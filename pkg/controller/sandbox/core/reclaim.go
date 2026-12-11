@@ -1,5 +1,5 @@
 /*
-Copyright 2025.
+Copyright 2026.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -18,13 +18,17 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -32,6 +36,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -92,26 +97,24 @@ func IsReclaimNoStock(err error) bool {
 	return errors.Is(err, claimengine.ErrNoReclaimCandidate)
 }
 
-// AdoptPooledPod acquires a donor Pod and re-parents it to box. It reports
-// adopted=false with a nil error when the sandbox should fall back to creating a
-// Pod: no pool configured, no usable donor, or reclaimTimeout elapsed. Any other
-// failure is returned so the caller retries the reconcile.
-//
-// The adopt sequence is ordered so a crash at any point leaves a state the next
-// reconcile can finish or unwind:
-//
-//	A1 mark the sandbox with AnnotationReclaimAdoptedFrom,
-//	A2 patch the Pod's controller reference and sandbox labels,
-//	A3 write status.podInfo.name and drop the marker,
-//	A4 delete the donor Sandbox object with the Orphan policy.
-//
-// A1 before A2 means a crash in between leaves a marker whose donor is still locked
-// and still owns its Pod, so the retry simply starts over with a fresh candidate.
-// A3 before A4 means a crash in between leaves an orphaned donor object, which the
-// retry deletes — the Pod is already parented to the resuming sandbox and must not
-// be touched again.
+// reclaimAdoption records the exact objects involved before the donor lock or
+// Pod owner change. Names locate resources and UIDs fence name reuse.
+type reclaimAdoption struct {
+	DonorName  string    `json:"donorName"`
+	DonorUID   types.UID `json:"donorUID"`
+	PodName    string    `json:"podName"`
+	PodUID     types.UID `json:"podUID"`
+	Generation int64     `json:"generation,omitempty"`
+}
+
+// AdoptPooledPod returns true while adopting a Pod or waiting for pool stock.
+// Persist the marker, lock the donor, transfer the Pod and publish its binding.
+// A later reconcile can then delete the donor and remove the marker.
 func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs) (bool, error) {
 	box, newStatus := args.Box, args.NewStatus
+	if marker := box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]; marker != "" {
+		return r.resumeAdoption(ctx, args, marker)
+	}
 	strategy := agentsv1alpha1.ReclaimStrategyFor(box)
 	if strategy == nil {
 		return false, nil
@@ -123,29 +126,37 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 	// start, which re-creates the PVC bindings exactly as the Stop strategy does,
 	// instead of adopting a Pod that can never mount them.
 	if len(box.Spec.VolumeClaimTemplates) > 0 {
+		if !*strategy.CreateOnNoStock {
+			r.recorder.Eventf(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
+				"volumeClaimTemplates prevents pooled Pod adoption")
+			setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
+				"volumeClaimTemplates prevents pooled Pod adoption", time.Now())
+			return true, nil
+		}
 		r.recorder.Eventf(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimFailed,
 			"reclaim cannot adopt a pooled pod while volumeClaimTemplates is set, creating a pod instead")
 		return false, nil
 	}
 
-	// A previous attempt may have crashed mid-adoption. Recover it before looking
-	// for a new donor, otherwise a half-adopted Pod would be leaked and its donor
-	// would stay locked forever.
-	if recovered, err := r.recoverInterruptedAdoption(ctx, box, newStatus); err != nil {
-		return false, err
-	} else if recovered {
-		return true, nil
-	}
-
 	pool := reclaimPoolFor(box, strategy)
 	if pool == "" {
+		if !*strategy.CreateOnNoStock {
+			setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
+				"no pool configured for reclaim", time.Now())
+			return true, nil
+		}
 		r.recorder.Eventf(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
 			"no pool configured for reclaim")
 		return false, nil
 	}
-	if reclaimTimedOut(newStatus, strategy.ReclaimTimeout.Duration) {
-		r.recorder.Eventf(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimTimeout,
-			"no usable donor pod within %s", strategy.ReclaimTimeout.Duration)
+	now := time.Now()
+	if *strategy.CreateOnNoStock && reclaimWaitRemaining(newStatus, strategy.ReclaimTimeout.Duration, now) <= 0 {
+		reason := agentsv1alpha1.SandboxResumeReasonReclaimTimeout
+		message := fmt.Sprintf("no usable donor pod within %s, falling back to creating a pod", strategy.ReclaimTimeout.Duration)
+		if cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed)); cond == nil || cond.Reason != reason {
+			r.recorder.Event(box, corev1.EventTypeWarning, reason, message)
+		}
+		setReclaimResumeCondition(newStatus, reason, message, now)
 		return false, nil
 	}
 
@@ -155,32 +166,27 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 		User:                box.Name,
 		LockString:          string(box.UID),
 		Runtimes:            box.Spec.Runtimes,
-		UpdateRevision:      box.Status.UpdateRevision,
+		UpdateRevision:      newStatus.UpdateRevision,
 		RequireSameRevision: *strategy.RequireSameRevision,
+		Prepare: func(ctx context.Context, result *claimengine.ReclaimPickResult) error {
+			return r.markAdoptingFrom(ctx, box, result.Donor, result.Pod)
+		},
 	}, &r.pickCache, r.pool)
 	if err != nil {
 		if IsReclaimNoStock(err) {
 			klog.FromContext(ctx).Info("Reclaim found no usable donor", "sandbox", klog.KObj(box), "pool", pool)
-			return false, nil
+			setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
+				"waiting for a usable donor pod in the pool", now)
+			return true, nil
 		}
 		return false, err
 	}
 
 	donor, pod := result.Donor, result.Pod
-	if err := r.markAdoptingFrom(ctx, box, donor); err != nil {
-		return false, err
-	}
 	if err := r.reparentPod(ctx, box, donor, pod); err != nil {
 		return false, err
 	}
 	r.recordAdoption(box, newStatus, pod)
-	if err := r.releaseDonor(ctx, box, donor); err != nil {
-		return false, err
-	}
-
-	klog.FromContext(ctx).Info("Reclaim adopted a pooled pod",
-		"sandbox", klog.KObj(box), "pod", klog.KObj(pod), "donor", klog.KObj(donor),
-		"reclaimCount", newStatus.ReclaimCount)
 	return true, nil
 }
 
@@ -193,33 +199,61 @@ func reclaimPoolFor(box *agentsv1alpha1.Sandbox, strategy *agentsv1alpha1.Reclai
 	return box.Labels[agentsv1alpha1.LabelSandboxPool]
 }
 
-// reclaimTimedOut measures the wait from the Resumed condition's last transition,
-// which is seeded when the resume starts. A missing condition, or one already True,
-// means there is nothing to time out.
-func reclaimTimedOut(newStatus *agentsv1alpha1.SandboxStatus, timeout time.Duration) bool {
-	if timeout <= 0 {
-		return false
+// ReclaimResumeRequeueAfter schedules another pool check while a resume is
+// waiting for stock. Pool members' watch events enqueue their own Sandboxes.
+func ReclaimResumeRequeueAfter(box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus, now time.Time) time.Duration {
+	if status.Phase != agentsv1alpha1.SandboxResuming {
+		upgrade := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
+		if status.Phase != agentsv1alpha1.SandboxUpgrading || upgrade == nil || upgrade.Reason != agentsv1alpha1.SandboxUpgradingReasonResuming {
+			return 0
+		}
 	}
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
-	if cond == nil || cond.Status == metav1.ConditionTrue || cond.LastTransitionTime.IsZero() {
-		return false
+	cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed))
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentsv1alpha1.SandboxResumeReasonReclaimNoStock {
+		return 0
 	}
-	return time.Since(cond.LastTransitionTime.Time) > timeout
+	strategy := agentsv1alpha1.ReclaimStrategyFor(box)
+	if strategy == nil || len(box.Spec.VolumeClaimTemplates) > 0 || reclaimPoolFor(box, strategy) == "" {
+		return 0
+	}
+	const poolCheckInterval = time.Second
+	if !*strategy.CreateOnNoStock {
+		return poolCheckInterval
+	}
+	return min(poolCheckInterval, max(time.Millisecond, reclaimWaitRemaining(status, strategy.ReclaimTimeout.Duration, now)))
 }
 
-// markAdoptingFrom is step A1: stamp the donor name on the resuming sandbox so a
-// crash after the Pod patch stays recoverable. The name rather than the UID is
-// stored because recovery has to look the donor up, and Sandbox objects carry no
-// UID label to list by. Identity is still checked before the donor is deleted: the
-// donor was locked with this sandbox as its owner, so a name that has been reused
-// by a different sandbox fails that check and is left alone.
-func (r *ReclaimControl) markAdoptingFrom(ctx context.Context, box, donor *agentsv1alpha1.Sandbox) error {
-	if box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] == donor.Name {
-		return nil
+// A change of reason while Resumed is False keeps its original transition time.
+func reclaimWaitRemaining(status *agentsv1alpha1.SandboxStatus, timeout time.Duration, now time.Time) time.Duration {
+	cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed))
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.LastTransitionTime.IsZero() {
+		return timeout
 	}
-	patch := client.MergeFrom(box.DeepCopy())
-	metav1.SetMetaDataAnnotation(&box.ObjectMeta,
-		agentsv1alpha1.AnnotationReclaimAdoptedFrom, donor.Name)
+	return cond.LastTransitionTime.Add(timeout).Sub(now)
+}
+
+func setReclaimResumeCondition(status *agentsv1alpha1.SandboxStatus, reason, message string, now time.Time) {
+	if cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed)); cond != nil && cond.LastTransitionTime.IsZero() {
+		cond.LastTransitionTime = metav1.NewTime(now)
+	}
+	utils.SetSandboxCondition(status, metav1.Condition{
+		Type:               string(agentsv1alpha1.SandboxConditionResumed),
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		Message:            message,
+		LastTransitionTime: metav1.NewTime(now),
+	})
+}
+
+func (r *ReclaimControl) markAdoptingFrom(ctx context.Context, box, donor *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
+	marker, err := json.Marshal(reclaimAdoption{
+		DonorName: donor.Name, DonorUID: donor.UID, PodName: pod.Name, PodUID: pod.UID, Generation: box.Generation,
+	})
+	if err != nil {
+		return fmt.Errorf("encode reclaim adoption marker: %w", err)
+	}
+	patch := client.MergeFromWithOptions(box.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	metav1.SetMetaDataAnnotation(&box.ObjectMeta, agentsv1alpha1.AnnotationReclaimAdoptedFrom, string(marker))
 	if err := r.Client.Patch(ctx, box, patch); err != nil {
 		return fmt.Errorf("failed to mark reclaim adoption on %s: %w", klog.KObj(box), err)
 	}
@@ -243,155 +277,244 @@ func (r *ReclaimControl) reparentPod(ctx context.Context, box, donor *agentsv1al
 	if err := controllerutil.SetControllerReference(box, pod, r.Client.Scheme()); err != nil {
 		return fmt.Errorf("failed to set controller reference on adopted pod %s: %w", klog.KObj(pod), err)
 	}
-	if pod.Labels == nil {
-		pod.Labels = map[string]string{}
-	}
-	pod.Labels[agentsv1alpha1.LabelSandboxUID] = string(box.UID)
-	pod.Labels[agentsv1alpha1.LabelSandboxName] = box.Name
+	stampSandboxPodIdentity(pod, box)
 	if pod.Annotations == nil {
 		pod.Annotations = map[string]string{}
 	}
 	pod.Annotations[agentsv1alpha1.AnnotationOwner] = box.Name
-	// The Pod no longer belongs to the pool, so the donor-side marker goes with the
-	// same write.
-	delete(pod.Annotations, agentsv1alpha1.AnnotationReclaimDonorOf)
-	if err := r.Client.Patch(ctx, pod, client.MergeFrom(orig)); err != nil {
+	if err := r.Client.Patch(ctx, pod, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("failed to reparent adopted pod %s: %w", klog.KObj(pod), err)
 	}
 	return nil
 }
 
-// recordAdoption is step A3: write the Pod identity into the sandbox status and flip
-// the Resumed condition. Drift is reported rather than hidden. The caller persists
-// newStatus through the ordinary status update at the end of the reconcile.
-func (r *ReclaimControl) recordAdoption(
-	box *agentsv1alpha1.Sandbox,
-	newStatus *agentsv1alpha1.SandboxStatus,
-	pod *corev1.Pod,
-) []string {
-	var drift []string
-	if revision := pod.Labels[agentsv1alpha1.PodLabelTemplateHash]; revision != "" &&
-		newStatus.UpdateRevision != "" && revision != newStatus.UpdateRevision {
-		drift = append(drift, reclaimDriftRevision)
-	}
-
-	newStatus.ReclaimCount++
-	// Recorded from the Pod rather than derived from the Sandbox name. This is the
-	// one place where the two differ, and every consumer resolves the Pod through
-	// agentsv1alpha1.PodNameFor.
-	newStatus.PodInfo = agentsv1alpha1.PodInfo{
+// recordAdoption publishes the binding and leaves ordinary resume to initialize
+// the runtime, remount storage, and run the post-resume hook.
+func (r *ReclaimControl) recordAdoption(box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus, pod *corev1.Pod) {
+	status.ReclaimCount++
+	status.PodInfo = agentsv1alpha1.PodInfo{
 		Name:     pod.Name,
 		PodIP:    pod.Status.PodIP,
 		NodeName: pod.Spec.NodeName,
 		PodUID:   pod.UID,
 	}
-	if box.Annotations != nil {
-		delete(box.Annotations, agentsv1alpha1.AnnotationReclaimAdoptedFrom)
-	}
-
 	reason := agentsv1alpha1.SandboxResumeReasonReclaimAdopt
 	message := fmt.Sprintf("adopted pod %s from the pool", pod.Name)
-	if len(drift) > 0 {
+	if revision := pod.Labels[agentsv1alpha1.PodLabelTemplateHash]; revision != "" &&
+		status.UpdateRevision != "" && revision != status.UpdateRevision {
 		reason = agentsv1alpha1.SandboxResumeReasonReclaimDrift
-		message = fmt.Sprintf("adopted pod %s from the pool with drift: %v", pod.Name, drift)
+		message = fmt.Sprintf("adopted pod %s from the pool with drift: [%s]", pod.Name, reclaimDriftRevision)
 	}
-	utils.SetSandboxCondition(newStatus, metav1.Condition{
-		Type:               string(agentsv1alpha1.SandboxConditionResumed),
-		Status:             metav1.ConditionTrue,
-		Reason:             reason,
-		Message:            message,
-		LastTransitionTime: metav1.Now(),
-	})
+	setReclaimResumeCondition(status, reason, message, time.Now())
 	r.recorder.Eventf(box, corev1.EventTypeNormal, reason, "%s", message)
-	return drift
 }
 
-// releaseDonor is step A4: delete the donor Sandbox object with the Orphan
-// propagation policy so the adopted Pod survives, and clear the marker written in
-// step A1. Dropping one owned sandbox makes the SandboxSet scale a replacement back
-// into the pool, so replenishment needs no extra accounting.
-func (r *ReclaimControl) releaseDonor(ctx context.Context, box, donor *agentsv1alpha1.Sandbox) error {
-	if err := orphanDelete(ctx, r.Client, donor); err != nil {
-		return fmt.Errorf("failed to orphan-delete reclaim donor %s: %w", klog.KObj(donor), err)
-	}
-	return r.clearAdoptionMarker(ctx, box)
-}
-
-// recoverInterruptedAdoption finishes or unwinds an adoption a crash left behind.
-// It reports recovered=true when the Pod is already parented to box, in which case
-// only the donor object may still need deleting.
-func (r *ReclaimControl) recoverInterruptedAdoption(
-	ctx context.Context,
-	box *agentsv1alpha1.Sandbox,
-	newStatus *agentsv1alpha1.SandboxStatus,
-) (bool, error) {
-	donorName := box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]
-	if donorName == "" {
-		return false, nil
-	}
-
-	// A status that already points at a Pod not named after the sandbox means step
-	// A2 succeeded, so only A4 can be missing: finish it and report the adoption.
-	if newStatus.PodInfo.Name != "" && newStatus.PodInfo.Name != box.Name {
-		pod := &corev1.Pod{}
-		key := client.ObjectKey{Namespace: box.Namespace, Name: newStatus.PodInfo.Name}
-		if err := r.Client.Get(ctx, key, pod); err == nil {
-			if ref := metav1.GetControllerOf(pod); ref != nil && ref.UID == box.UID {
-				if err := r.deleteDonorByName(ctx, box, donorName); err != nil {
-					return false, err
-				}
-				return true, nil
-			}
-		}
-	}
-
-	// Otherwise the Pod was never re-parented. Drop the donor object so its lock and
-	// its pool slot are released, then start over with a fresh candidate.
-	if err := r.deleteDonorByName(ctx, box, donorName); err != nil {
+func (r *ReclaimControl) resumeAdoption(ctx context.Context, args EnsureFuncArgs, marker string) (bool, error) {
+	box := args.Box
+	adoption, usable, err := r.decodeAdoptionMarker(ctx, box, marker)
+	if err != nil || !usable {
 		return false, err
 	}
-	return false, nil
+
+	adoption, donor, pod, err := r.resolveAdoptionTargets(ctx, box, adoption)
+	if err != nil {
+		return false, err
+	}
+
+	deleting := !box.DeletionTimestamp.IsZero()
+	if pod != nil && metav1.IsControlledBy(pod, box) {
+		// Consult the persisted status. A failed status write leaves both the
+		// marker and the locked donor intact and the count can be retried.
+		bound := box.Status.PodInfo.Name == pod.Name && box.Status.PodInfo.PodUID == pod.UID
+		if !deleting && !bound && pod.DeletionTimestamp.IsZero() {
+			r.recordAdoption(box, args.NewStatus, pod)
+			return true, nil
+		}
+		if err := r.finishAdoption(ctx, box, donor); err != nil {
+			return false, err
+		}
+		// If the Pod was found after the reconciler's lookup, let the marker
+		// update trigger another pass before considering a new Pod.
+		return !deleting && pod.DeletionTimestamp.IsZero() && (args.Pod == nil || args.Pod.UID != pod.UID), nil
+	}
+
+	strategy := agentsv1alpha1.ReclaimStrategyFor(box)
+	cancel := deleting || strategy == nil || len(box.Spec.VolumeClaimTemplates) != 0 ||
+		(adoption.Generation != 0 && adoption.Generation != box.Generation)
+	if donor == nil || pod == nil || !metav1.IsControlledBy(pod, donor) ||
+		!pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning ||
+		cancel || !donor.DeletionTimestamp.IsZero() {
+		return false, r.releaseAdoption(ctx, box, donor)
+	}
+	if *strategy.RequireSameRevision && args.NewStatus.UpdateRevision != "" &&
+		pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != args.NewStatus.UpdateRevision {
+		return false, r.releaseAdoption(ctx, box, donor)
+	}
+	locked, err := r.ensureDonorLocked(ctx, box, donor)
+	if err != nil || !locked {
+		return false, err
+	}
+	if err := r.reparentPod(ctx, box, donor, pod); err != nil {
+		return false, err
+	}
+	r.recordAdoption(box, args.NewStatus, pod)
+	return true, nil
 }
 
-// deleteDonorByName removes the donor Sandbox object and clears the marker. The
-// Orphan policy is used unconditionally: for a donor whose Pod is already
-// re-parented it is what keeps that Pod alive, and for an unre-parented donor the
-// Pod stays owned by the donor object, which is what the pool expects to reclaim.
-//
-// The donor is only deleted when it still names this sandbox as its owner. The lock
-// written during acquisition makes that a reliable identity check, so a name reused
-// by an unrelated sandbox is left alone.
-func (r *ReclaimControl) deleteDonorByName(ctx context.Context, box *agentsv1alpha1.Sandbox, donorName string) error {
+// decodeAdoptionMarker parses the receiver's adoption marker. A malformed
+// marker carries no recoverable adoption state, and a permanent error would
+// wedge the resume forever, so it is discarded with a warning event: the
+// resume picks again and the donor-side stale-lock heal cleans up. The bool
+// reports whether the marker is usable.
+func (r *ReclaimControl) decodeAdoptionMarker(ctx context.Context, box *agentsv1alpha1.Sandbox, marker string) (reclaimAdoption, bool, error) {
+	adoption := reclaimAdoption{DonorName: marker}
+	if strings.HasPrefix(marker, "{") {
+		if err := json.Unmarshal([]byte(marker), &adoption); err != nil || adoption.DonorName == "" ||
+			adoption.DonorUID == "" || adoption.PodName == "" || adoption.PodUID == "" {
+			r.recorder.Eventf(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimFailed,
+				"discarding malformed reclaim adoption marker")
+			return adoption, false, r.clearAdoptionMarker(ctx, box)
+		}
+	}
+	return adoption, true, nil
+}
+
+// resolveAdoptionTargets reads the donor Sandbox and the recorded Pod, fencing
+// name reuse with the recorded UIDs. Older markers held only a donor name; the
+// Pod is then resolved through a lock this Sandbox holds or through its
+// published binding.
+func (r *ReclaimControl) resolveAdoptionTargets(ctx context.Context, box *agentsv1alpha1.Sandbox, adoption reclaimAdoption) (reclaimAdoption, *agentsv1alpha1.Sandbox, *corev1.Pod, error) {
 	donor := &agentsv1alpha1.Sandbox{}
-	key := client.ObjectKey{Namespace: box.Namespace, Name: donorName}
-	err := r.Client.Get(ctx, key, donor)
+	donorKey := client.ObjectKey{Namespace: box.Namespace, Name: adoption.DonorName}
+	err := r.Client.Get(ctx, donorKey, donor)
 	switch {
-	case client.IgnoreNotFound(err) != nil:
-		return fmt.Errorf("failed to read reclaim donor %s: %w", key, err)
-	case err == nil && donor.Annotations[agentsv1alpha1.AnnotationOwner] == box.Name:
-		if delErr := orphanDelete(ctx, r.Client, donor); delErr != nil {
-			return fmt.Errorf("failed to delete reclaim donor %s: %w", key, delErr)
+	case apierrors.IsNotFound(err):
+		donor = nil
+	case err != nil:
+		return adoption, nil, nil, fmt.Errorf("read reclaim donor %s: %w", donorKey, err)
+	case adoption.DonorUID != "" && donor.UID != adoption.DonorUID:
+		donor = nil
+	}
+	if adoption.PodName == "" {
+		if holdsReclaimLock(donor, box) {
+			adoption.DonorUID = donor.UID
+			adoption.PodName = agentsv1alpha1.PodNameFor(donor)
+			adoption.PodUID = donor.Status.PodInfo.PodUID
+		} else {
+			adoption.PodName, adoption.PodUID = box.Status.PodInfo.Name, box.Status.PodInfo.PodUID
+			donor = nil
+		}
+	}
+
+	var pod *corev1.Pod
+	if adoption.PodName != "" {
+		current := &corev1.Pod{}
+		podKey := client.ObjectKey{Namespace: box.Namespace, Name: adoption.PodName}
+		err := r.Client.Get(ctx, podKey, current)
+		if client.IgnoreNotFound(err) != nil {
+			return adoption, nil, nil, fmt.Errorf("read reclaim pod %s: %w", podKey, err)
+		}
+		if err == nil && (adoption.PodUID == "" || current.UID == adoption.PodUID) {
+			pod = current
+		}
+	}
+	return adoption, donor, pod, nil
+}
+
+// ensureDonorLocked takes the reclaim lock on the donor unless this Sandbox
+// already holds it. A donor any other writer has touched since the pick is
+// released from the adoption: the marker is cleared and the resume picks
+// again, so false is returned without an error.
+func (r *ReclaimControl) ensureDonorLocked(ctx context.Context, box *agentsv1alpha1.Sandbox, donor *agentsv1alpha1.Sandbox) (bool, error) {
+	if holdsReclaimLock(donor, box) {
+		return true, nil
+	}
+	state, _ := utils.GetSandboxState(donor)
+	if donor.Annotations[agentsv1alpha1.AnnotationLock] != "" ||
+		donor.Labels[agentsv1alpha1.LabelSandboxIsClaimed] == agentsv1alpha1.True || state != sandboxstate.Available {
+		return false, r.clearAdoptionMarker(ctx, box)
+	}
+	utils.LockSandbox(donor, string(box.UID), box.Name)
+	metav1.SetMetaDataAnnotation(&donor.ObjectMeta, agentsv1alpha1.AnnotationReclaimDonorOf, box.Name)
+	if err := r.Client.Update(ctx, donor); err != nil {
+		return false, fmt.Errorf("lock reclaim donor %s: %w", klog.KObj(donor), err)
+	}
+	return true, nil
+}
+
+func holdsReclaimLock(donor, box *agentsv1alpha1.Sandbox) bool {
+	return donor != nil && donor.Annotations[agentsv1alpha1.AnnotationLock] == string(box.UID) &&
+		donor.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf] == box.Name
+}
+
+func (r *ReclaimControl) finishAdoption(ctx context.Context, box, donor *agentsv1alpha1.Sandbox) error {
+	if holdsReclaimLock(donor, box) {
+		orphan := metav1.DeletePropagationOrphan
+		err := r.Client.Delete(ctx, donor, &client.DeleteOptions{
+			PropagationPolicy: &orphan,
+			Preconditions:     &metav1.Preconditions{UID: &donor.UID, ResourceVersion: &donor.ResourceVersion},
+		})
+		if client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("failed to orphan-delete reclaim donor %s: %w", klog.KObj(donor), err)
 		}
 	}
 	return r.clearAdoptionMarker(ctx, box)
 }
 
-// orphanDelete deletes an object without cascading to its dependents.
-func orphanDelete(ctx context.Context, cli client.Client, obj client.Object) error {
-	orphan := metav1.DeletePropagationOrphan
-	return client.IgnoreNotFound(cli.Delete(ctx, obj, &client.DeleteOptions{PropagationPolicy: &orphan}))
+func (r *ReclaimControl) releaseAdoption(ctx context.Context, box, donor *agentsv1alpha1.Sandbox) error {
+	if holdsReclaimLock(donor, box) && donor.DeletionTimestamp.IsZero() {
+		delete(donor.Annotations, agentsv1alpha1.AnnotationLock)
+		delete(donor.Annotations, agentsv1alpha1.AnnotationOwner)
+		delete(donor.Annotations, agentsv1alpha1.AnnotationReclaimDonorOf)
+		if err := r.Client.Update(ctx, donor); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("release reclaim donor %s: %w", klog.KObj(donor), err)
+		}
+	}
+	return r.clearAdoptionMarker(ctx, box)
 }
 
-// clearAdoptionMarker removes the step-A1 marker from the in-memory object and, when
-// the marker was actually persisted, from the cluster as well.
 func (r *ReclaimControl) clearAdoptionMarker(ctx context.Context, box *agentsv1alpha1.Sandbox) error {
-	if _, ok := box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]; !ok {
-		return nil
-	}
-	patch := client.MergeFrom(box.DeepCopy())
+	patch := client.MergeFromWithOptions(box.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	delete(box.Annotations, agentsv1alpha1.AnnotationReclaimAdoptedFrom)
 	if err := r.Client.Patch(ctx, box, patch); err != nil {
 		return fmt.Errorf("failed to clear reclaim marker on %s: %w", klog.KObj(box), err)
 	}
+	return nil
+}
+
+// ReleaseStaleReclaimDonorLock drops a donor's reclaim lock when the receiver
+// that owes the release can no longer perform it: the receiver object is gone
+// (for example a force delete bypassed its finalizers), its name was taken over
+// by a different Sandbox, or it no longer carries an adoption marker. A
+// receiver whose UID matches and marker is present — deleting or not — still
+// owns the release through its own resume or terminating path, so the lock is
+// left untouched.
+func (r *ReclaimControl) ReleaseStaleReclaimDonorLock(ctx context.Context, donor *agentsv1alpha1.Sandbox) error {
+	key := client.ObjectKey{Namespace: donor.Namespace, Name: donor.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf]}
+	receiver := &agentsv1alpha1.Sandbox{}
+	err := r.Client.Get(ctx, key, receiver)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return fmt.Errorf("read reclaim receiver %s: %w", key, err)
+	case string(receiver.UID) == donor.Annotations[agentsv1alpha1.AnnotationLock] &&
+		receiver.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] != "":
+		return nil
+	}
+
+	delete(donor.Annotations, agentsv1alpha1.AnnotationLock)
+	delete(donor.Annotations, agentsv1alpha1.AnnotationOwner)
+	delete(donor.Annotations, agentsv1alpha1.AnnotationReclaimDonorOf)
+	if err := r.Client.Update(ctx, donor); err != nil {
+		if apierrors.IsNotFound(err) {
+			// The receiver's own cleanup deleted the donor while this release
+			// was in flight; there is nothing left to unlock or announce.
+			return nil
+		}
+		return fmt.Errorf("release stale reclaim donor %s: %w", klog.KObj(donor), err)
+	}
+	klog.FromContext(ctx).Info("Released stale reclaim donor lock", "sandbox", klog.KObj(donor), "receiver", key.Name)
+	r.recorder.Eventf(donor, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimFailed,
+		"released reclaim lock: receiver %s no longer holds the adoption", key.Name)
 	return nil
 }

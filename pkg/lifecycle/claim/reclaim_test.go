@@ -1,5 +1,5 @@
 /*
-Copyright 2025.
+Copyright 2026.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -124,18 +124,34 @@ func TestPickForReclaim(t *testing.T) {
 		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(donor, pod).
 			WithStatusSubresource(donor).Build()
 
+		pickCache := &sync.Map{}
+		prepared := false
 		res, err := PickForReclaim(context.Background(), ReclaimPickOptions{
 			Namespace:  "default",
 			Pool:       "pool-a",
 			User:       "my-box",
 			LockString: "my-box-uid",
 			Runtimes:   runtimes,
-		}, &sync.Map{}, &stubPool{cli: cli, donors: []*v1alpha1.Sandbox{donor}})
+			Prepare: func(ctx context.Context, picked *ReclaimPickResult) error {
+				current := &v1alpha1.Sandbox{}
+				if err := cli.Get(ctx, client.ObjectKeyFromObject(picked.Donor), current); err != nil {
+					return err
+				}
+				if current.Annotations[v1alpha1.AnnotationLock] != "" || picked.Pod.Name != pod.Name {
+					t.Fatal("prepare must see the selected Pod before the donor is locked")
+				}
+				prepared = true
+				return nil
+			},
+		}, pickCache, &stubPool{cli: cli, donors: []*v1alpha1.Sandbox{donor}})
 		if err != nil {
 			t.Fatalf("PickForReclaim() error = %v", err)
 		}
 		if res.Pod.Name != "donor-pod" {
 			t.Errorf("pod name = %q, want donor-pod", res.Pod.Name)
+		}
+		if _, loaded := pickCache.Load(getPickKey(donor)); !prepared || loaded {
+			t.Errorf("pick slot must be released after a prepared lock, prepared=%v loaded=%v", prepared, loaded)
 		}
 
 		locked := &v1alpha1.Sandbox{}
@@ -386,7 +402,7 @@ func TestPickForReclaim_APIFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("a pod that disappears after the lock is reported", func(t *testing.T) {
+	t.Run("a failed second Pod read leaves the donor unlocked", func(t *testing.T) {
 		donor, pod := availableDonor("donor", "donor-pod", runtimes)
 		podGets := 0
 		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).WithObjects(donor, pod).
@@ -404,8 +420,12 @@ func TestPickForReclaim_APIFailures(t *testing.T) {
 			}).Build()
 		_, err := PickForReclaim(ctx, opts, &sync.Map{},
 			&stubPool{cli: cli, donors: []*v1alpha1.Sandbox{donor}})
-		if err == nil || !strings.Contains(err.Error(), "after locking") {
-			t.Fatalf("PickForReclaim() error = %v, want the post-lock pod read failure", err)
+		if err == nil || !strings.Contains(err.Error(), "failed to read selected donor pod") {
+			t.Fatalf("PickForReclaim() error = %v, want the selected Pod read failure", err)
+		}
+		current := &v1alpha1.Sandbox{}
+		if err := cli.Get(ctx, client.ObjectKeyFromObject(donor), current); err != nil || current.Annotations[v1alpha1.AnnotationLock] != "" {
+			t.Fatalf("donor locked after a failed Pod read: %v, %v", current.Annotations, err)
 		}
 	})
 }
