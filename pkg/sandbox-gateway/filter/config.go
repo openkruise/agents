@@ -84,9 +84,8 @@ type Config struct {
 	EnableWakeOnTraffic bool `json:"enable-wake-on-traffic,omitempty"`
 	// WakeTimeoutSeconds is the max time (in seconds) to wait for a sandbox
 	// to resume before returning an error. Defaults to 60.
-	// Listener-level only: per-route configuration is NOT supported. Every
-	// parsed config carries the default 60, so any per-route config block
-	// would unintentionally reset a listener-level timeout.
+	// Listener-level only: per-route configuration is NOT supported. A route
+	// config that omits it keeps the listener-level timeout.
 	WakeTimeoutSeconds int `json:"wake-timeout-seconds,omitempty"`
 }
 
@@ -227,7 +226,15 @@ func NewConfigParser(jwtAuthManager JWTAuthManager, servingService *serving.Serv
 }
 
 func (p *ConfigParser) Parse(any *anypb.Any, callbacks api.ConfigCallbackHandler) (interface{}, error) {
+	// A route config (callbacks == nil) starts empty so that it carries only
+	// the values the route sets. Merge overrides a listener value only with a
+	// non-empty route value, so default values in a route config would reset
+	// listener values such as custom header names or wake-timeout-seconds.
+	// The getters supply the defaults for any field left empty.
 	cfg := DefaultConfig()
+	if callbacks == nil {
+		cfg = &Config{}
+	}
 
 	// Unmarshal the xds.type.v3.TypedStruct protobuf message
 	typedStruct := &v3.TypedStruct{}
