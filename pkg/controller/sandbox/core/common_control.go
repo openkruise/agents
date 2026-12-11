@@ -242,6 +242,10 @@ func defaultSyncStatusFromPod(
 	newStatus.NodeName = pod.Spec.NodeName
 	newStatus.SandboxIp = pod.Status.PodIP
 	newStatus.PodInfo = agentsv1alpha1.PodInfo{
+		// Recorded from the Pod rather than derived from the Sandbox name so that
+		// PodNameFor stays correct for a Sandbox bound to a Pod it does not own by
+		// name. For controller-created Pods the two are the same value.
+		Name:     pod.Name,
 		PodIP:    pod.Status.PodIP,
 		NodeName: pod.Spec.NodeName,
 		PodUID:   pod.UID,
