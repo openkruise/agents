@@ -317,6 +317,11 @@ func validateSandboxTemplateSpec(spec agentsv1alpha1.SandboxTemplateSpec, fldPat
 	var errList field.ErrorList
 	errList = append(errList, autopause.ValidateProbes(spec.Probes, fldPath.Child("probes"))...)
 	errList = append(errList, autopause.ValidateAutoPausePolicy(spec.AutoPausePolicy, spec.Probes, fldPath.Child("autoPausePolicy"))...)
+	// A template that creates Sandboxes directly must satisfy the same Reclaim
+	// combinations the SandboxSet webhook rejects; otherwise only the
+	// controller's cold-start degradation would catch them.
+	errList = append(errList, webhookutils.ValidateReclaimPauseStrategy(spec.PauseStrategy,
+		len(spec.VolumeClaimTemplates), spec.PersistentContents, fldPath)...)
 	if spec.Template == nil {
 		return append(errList, field.Required(fldPath.Child("template"), "template is required"))
 	}

@@ -166,10 +166,15 @@ func ensureCheckpointPaused(
 // Pending when a postResume hook is configured, absent otherwise. The marker
 // is the hand-off signal EnsureSandboxUpdated reacts to.
 func markResumeSucceeded(box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) {
+	reason, message := agentsv1alpha1.SandboxResumeReasonResumePod, ""
+	if cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed)); isReclaimAdoptionCondition(cond) {
+		reason, message = cond.Reason, cond.Message
+	}
 	utils.SetSandboxCondition(newStatus, metav1.Condition{
 		Type:               string(agentsv1alpha1.SandboxConditionResumed),
 		Status:             metav1.ConditionTrue,
-		Reason:             agentsv1alpha1.SandboxResumeReasonResumePod,
+		Reason:             reason,
+		Message:            message,
 		LastTransitionTime: metav1.Now(),
 	})
 	utils.SetSandboxCondition(newStatus, metav1.Condition{
@@ -191,6 +196,29 @@ func markResumeSucceeded(box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.
 			agentsv1alpha1.SandboxLifecycleHookReasonPending, metav1.ConditionFalse, box.Generation,
 			"waiting to execute lifecycle hook"))
 	}
+}
+
+func isReclaimAdoptionCondition(cond *metav1.Condition) bool {
+	return cond != nil && (cond.Reason == agentsv1alpha1.SandboxResumeReasonReclaimAdopt ||
+		cond.Reason == agentsv1alpha1.SandboxResumeReasonReclaimDrift)
+}
+
+// UpdateStatusIfPodCompleted records the outcome of a terminal Pod.
+func UpdateStatusIfPodCompleted(pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) bool {
+	if pod == nil || !pod.DeletionTimestamp.IsZero() {
+		return false
+	}
+	switch pod.Status.Phase {
+	case corev1.PodSucceeded:
+		status.Phase = agentsv1alpha1.SandboxSucceeded
+		status.Message = "Pod status phase is Succeeded"
+	case corev1.PodFailed:
+		status.Phase = agentsv1alpha1.SandboxFailed
+		status.Message = "Pod status phase is Failed"
+	default:
+		return false
+	}
+	return true
 }
 
 // StaleSandboxPodOwner returns the UID of the Sandbox owner reference on pod

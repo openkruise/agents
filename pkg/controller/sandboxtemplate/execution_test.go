@@ -1185,6 +1185,17 @@ func TestExecutionGateBoundaries(t *testing.T) {
 }
 
 func TestExecutionSnapshotPodAccess(t *testing.T) {
+	t.Run("uses the recorded Pod for execution and capture", func(t *testing.T) {
+		_, version, box, pod := executionFixture(t)
+		pod.Name = "sbx-" + string(box.UID)
+		box.Status.PodInfo.Name = pod.Name
+		r := modelReconciler(t, version, box, pod)
+		session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: pod.UID}
+		_, ready, err := r.probeExecutionSandbox(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
+		require.NoError(t, err)
+		require.True(t, ready)
+		require.Equal(t, pod.Name, *buildCheckpoint(version, box, buildCheckpointKey(version)).Spec.PodName)
+	})
 	t.Run("Pod read failure", func(t *testing.T) {
 		r, version, box, _ := executionFixture(t)
 		failure := errors.New("pod read unavailable")

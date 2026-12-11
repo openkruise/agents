@@ -651,7 +651,7 @@ func CreateCheckpoint(ctx context.Context, sbx *v1alpha1.Sandbox, cache infracac
 			Labels: cpLabels,
 		},
 		Spec: v1alpha1.CheckpointSpec{
-			PodName:          ptr.To(sbx.Name),
+			PodName:          ptr.To(v1alpha1.PodNameFor(sbx)),
 			KeepRunning:      opts.KeepRunning,
 			TtlAfterFinished: opts.TTL,
 		},

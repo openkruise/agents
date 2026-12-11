@@ -89,14 +89,14 @@ func trafficPolicySelectorForPod(sandbox *agentsv1alpha1.Sandbox, pod *corev1.Po
 // has to be read off the pod rather than assumed from the Sandbox CR.
 func (s *Sandbox) trafficPolicySelector(ctx context.Context, c client.Client) (metav1.LabelSelector, error) {
 	pod := &corev1.Pod{}
-	// The pod name is the sandbox name on every pod-creation path.
-	err := c.Get(ctx, client.ObjectKey{Namespace: s.Namespace, Name: s.Name}, pod)
+	key := client.ObjectKey{Namespace: s.Namespace, Name: agentsv1alpha1.PodNameFor(s.Sandbox)}
+	err := c.Get(ctx, key, pod)
 	switch {
 	case err == nil:
 	case apierrors.IsNotFound(err):
 		pod = nil
 	default:
-		return metav1.LabelSelector{}, fmt.Errorf("failed to get pod %s/%s: %w", s.Namespace, s.Name, err)
+		return metav1.LabelSelector{}, fmt.Errorf("failed to get pod %s: %w", key, err)
 	}
 	return trafficPolicySelectorForPod(s.Sandbox, pod), nil
 }

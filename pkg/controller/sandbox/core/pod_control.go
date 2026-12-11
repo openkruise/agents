@@ -95,6 +95,7 @@ type CreatePodArgs struct {
 // PodControl manages Pod creation for sandbox controllers.
 type PodControl struct {
 	client.Client
+	apiReader                 client.Reader
 	recorder                  record.EventRecorder
 	generatePod               PodGenerateFunc
 	probeManager              *PodProbeManager
@@ -108,10 +109,16 @@ type PodControl struct {
 func NewPodControl(cli client.Client, recorder record.EventRecorder, genFn PodGenerateFunc) *PodControl {
 	return &PodControl{
 		Client:       cli,
+		apiReader:    cli,
 		recorder:     recorder,
 		generatePod:  genFn,
 		probeManager: NewPodProbeManager(cli, recorder),
 	}
+}
+
+// SetAPIReader supplies an uncached reader for Pod name conflicts.
+func (c *PodControl) SetAPIReader(reader client.Reader) {
+	c.apiReader = reader
 }
 
 // SetCheckpointIDAnnotationKey overrides the annotation key used to store the
@@ -223,6 +230,12 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		}
 	}
 
+	// Keep using the fallback once the reconcile has recorded it. This makes
+	// retries use the same name even if the original name becomes free.
+	if box.Status.PodInfo.Name == fallbackPodName(box) {
+		pod.Name = box.Status.PodInfo.Name
+	}
+
 	// The expectation is keyed on the Pod's own name, which the informer will report
 	// back verbatim when the Pod arrives; deriving it from the Sandbox name would
 	// silently desynchronise the expectation for a Sandbox bound to a Pod it does not
@@ -232,23 +245,22 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 	// span already identifies the Sandbox the Pod was created for.
 	ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerCreatePod)
 	err = c.Create(ctx, pod)
-	// AlreadyExists is an idempotent success here (the pod is already in the
-	// desired state), so normalize it at this call site; EndSpan itself is
-	// policy-neutral because AlreadyExists is a genuine failure elsewhere.
-	spanErr := err
-	if errors.IsAlreadyExists(spanErr) {
-		spanErr = nil
-	}
-	tracing.EndSpan(ctx, span, spanErr)
 	if err != nil {
 		ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
-		if !errors.IsAlreadyExists(err) {
-			klog.FromContext(ctx).Error(err, "create pod failed", "sandbox", klog.KObj(box))
-			// Emit Warning Event and set Ready condition to reflect the failure
-			// so that users can diagnose the root cause (e.g., invalid PVC, quota
-			// exceeded, etc.) without digging through controller logs.
-			c.recorder.Event(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxReadyReasonPodCreateFailed,
-				fmt.Sprintf("Failed to create pod: %v", err))
+		if errors.IsAlreadyExists(err) {
+			pod, err = c.resolvePodCreateConflict(ctx, args, pod, err)
+			if err != nil {
+				tracing.EndSpan(ctx, span, err)
+				return nil, err
+			}
+		}
+	}
+	tracing.EndSpan(ctx, span, err)
+	if err != nil {
+		klog.FromContext(ctx).Error(err, "create pod failed", "sandbox", klog.KObj(box))
+		c.recorder.Event(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxReadyReasonPodCreateFailed,
+			fmt.Sprintf("Failed to create pod: %v", err))
+		if args.NewStatus != nil {
 			utils.SetSandboxCondition(args.NewStatus, metav1.Condition{
 				Type:               string(agentsv1alpha1.SandboxConditionReady),
 				Status:             metav1.ConditionFalse,
@@ -256,8 +268,15 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 				Reason:             agentsv1alpha1.SandboxReadyReasonPodCreateFailed,
 				Message:            utils.TruncateConditionMessage(err.Error()),
 			})
-			return nil, err
 		}
+		return nil, err
+	}
+	if pod == nil {
+		// Persist the selected name before creating under it on the next reconcile.
+		return nil, nil
+	}
+	if args.NewStatus != nil && (args.NewStatus.PodInfo.Name != "" || pod.Name != box.Name) {
+		args.NewStatus.PodInfo.Name = pod.Name
 	}
 	kvs := []any{"sandbox", klog.KObj(box), "pod", klog.KObj(pod)}
 	if klog.V(5).Enabled() {
@@ -265,6 +284,71 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 	}
 	klog.FromContext(ctx).Info("Create pod success", kvs...)
 	return pod, nil
+}
+
+func (c *PodControl) resolvePodCreateConflict(ctx context.Context, args CreatePodArgs, desired *corev1.Pod, createErr error) (*corev1.Pod, error) {
+	existing := &corev1.Pod{}
+	key := client.ObjectKeyFromObject(desired)
+	// The Pod may be missing from the cache even when the API server rejects
+	// the create. Check the persisted Pod before using it or choosing a new name.
+	if err := c.apiReader.Get(ctx, key, existing); err != nil {
+		return nil, fmt.Errorf("read existing Pod %s after create conflict: %w", key, err)
+	}
+	if existing.DeletionTimestamp.IsZero() && metav1.IsControlledBy(existing, args.Box) {
+		return existing, nil
+	}
+	if selected, err := c.selectFallbackPodName(ctx, args.Box, args.NewStatus, existing); err != nil || selected {
+		return nil, err
+	}
+	return nil, fmt.Errorf("waiting for Pod name %s to become available: %w", key, createErr)
+}
+
+// selectFallbackPodName records a stable name when the default Pod still
+// belongs to another live Sandbox. A prior generation or a deleting Pod can
+// release the original name through normal deletion.
+func (c *PodControl) selectFallbackPodName(ctx context.Context, box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus, pod *corev1.Pod) (bool, error) {
+	if status == nil || pod.Name != box.Name || !pod.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
+	ref := metav1.GetControllerOfNoCopy(pod)
+	if ref == nil || ref.Kind != sandboxControllerKind.Kind || ref.APIVersion != sandboxControllerKind.GroupVersion().String() ||
+		ref.Name == box.Name || ref.UID == box.UID {
+		return false, nil
+	}
+	owner := &agentsv1alpha1.Sandbox{}
+	key := client.ObjectKey{Namespace: pod.Namespace, Name: ref.Name}
+	// The owner is read through the API reader because the chosen fallback name
+	// is persisted as the Sandbox's sticky Pod binding; a stale cache view must
+	// not decide a binding this hard to undo.
+	if err := c.apiReader.Get(ctx, key, owner); err != nil {
+		if errors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read owner of conflicting Pod %s: %w", klog.KObj(pod), err)
+	}
+	if owner.UID != ref.UID || !owner.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
+	status.PodInfo.Name = fallbackPodName(box)
+	return true, nil
+}
+
+func fallbackPodName(box *agentsv1alpha1.Sandbox) string {
+	return "sbx-" + string(box.UID)
+}
+
+// stampSandboxPodIdentity replaces labels inherited from a template or donor.
+// A Sandbox name may exceed the label-value limit, while its UID always fits.
+func stampSandboxPodIdentity(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) {
+	if pod.Labels == nil {
+		pod.Labels = map[string]string{}
+	}
+	pod.Labels[agentsv1alpha1.LabelSandboxUID] = string(box.UID)
+	if len(validation.IsValidLabelValue(box.Name)) == 0 {
+		pod.Labels[agentsv1alpha1.LabelSandboxName] = box.Name
+	} else {
+		delete(pod.Labels, agentsv1alpha1.LabelSandboxName)
+	}
 }
 
 // stampRuntimeTLSAnnotation advertises the runtime HTTPS capability by
@@ -403,17 +487,7 @@ func generateBasePodFromSandbox(ctx context.Context, args PodGenerateArgs) (*cor
 	pod.Labels[utils.PodLabelCreatedBy] = utils.CreatedBySandbox
 	// todo, when resume, create Pod based on the revision from the paused state.
 	pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = revision
-	// Stamped here rather than carried in the pod template, so a template-supplied
-	// value cannot spoof either label. The name is written only when it fits the
-	// 63-character label-value limit. pod.Labels is the template's own map, so an
-	// over-long name has to delete the key rather than merely skip it for that
-	// guarantee to hold.
-	pod.Labels[agentsv1alpha1.LabelSandboxUID] = string(box.UID)
-	if len(validation.IsValidLabelValue(box.Name)) == 0 {
-		pod.Labels[agentsv1alpha1.LabelSandboxName] = box.Name
-	} else {
-		delete(pod.Labels, agentsv1alpha1.LabelSandboxName)
-	}
+	stampSandboxPodIdentity(pod, box)
 
 	volumes := make([]corev1.Volume, 0, len(box.Spec.VolumeClaimTemplates))
 	for _, template := range box.Spec.VolumeClaimTemplates {

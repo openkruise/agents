@@ -749,13 +749,12 @@ const (
 type PodInfo struct {
 	// Name is the name of the Pod currently serving this Sandbox.
 	//
-	// It is empty for every Sandbox whose Pod follows the historical convention of
-	// being named after the Sandbox itself, and consumers must go through
-	// PodNameFor rather than reading this field directly so that the fallback stays
-	// in exactly one place. The field exists so that the Pod identity can be
-	// recorded explicitly by callers that bind a Sandbox to a Pod it does not own by
-	// name; a Pod's name is immutable, so such a binding cannot be expressed by
-	// renaming either object.
+	// It stays empty until the controller first records the Pod identity, and
+	// consumers must go through PodNameFor rather than reading this field
+	// directly so that the fallback stays in exactly one place. The field exists
+	// so that the Pod identity can be recorded explicitly by callers that bind a
+	// Sandbox to a Pod it does not own by name; a Pod's name is immutable, so
+	// such a binding cannot be expressed by renaming either object.
 	// +optional
 	Name string `json:"name,omitempty"`
 	// Annotations contains pod important annotations

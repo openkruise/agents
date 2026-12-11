@@ -67,6 +67,7 @@ func TestCreatePod(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-sandbox",
 			Namespace: "default",
+			UID:       "test-sandbox-uid",
 		},
 	}
 
@@ -114,7 +115,7 @@ func TestCreatePod(t *testing.T) {
 			expectMessage: "pvc test-pvc is invalid",
 		},
 		{
-			name:        "create fails with AlreadyExists - no event, no condition, returns pod",
+			name:        "create finds an existing owned Pod - no event or condition",
 			createErr:   apierrors.NewAlreadyExists(schema.GroupResource{Resource: "pods"}, "test-sandbox"),
 			newStatus:   &agentsv1alpha1.SandboxStatus{},
 			expectError: "",
@@ -128,12 +129,20 @@ func TestCreatePod(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var fc client.Client
 			if tt.createErr != nil {
-				fc = fake.NewClientBuilder().WithScheme(scheme).
-					WithInterceptorFuncs(interceptor.Funcs{
-						Create: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.CreateOption) error {
-							return tt.createErr
-						},
-					}).Build()
+				builder := fake.NewClientBuilder().WithScheme(scheme)
+				if apierrors.IsAlreadyExists(tt.createErr) {
+					builder.WithObjects(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+						Name:            baseBox.Name,
+						Namespace:       baseBox.Namespace,
+						UID:             "existing-pod-uid",
+						OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(baseBox, sandboxControllerKind)},
+					}})
+				}
+				fc = builder.WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.CreateOption) error {
+						return tt.createErr
+					},
+				}).Build()
 			} else {
 				fc = fake.NewClientBuilder().WithScheme(scheme).Build()
 			}
@@ -165,7 +174,10 @@ func TestCreatePod(t *testing.T) {
 
 			// Pod assertion
 			if tt.expectPod {
-				assert.NotNil(t, pod)
+				require.NotNil(t, pod)
+				if apierrors.IsAlreadyExists(tt.createErr) {
+					assert.Equal(t, types.UID("existing-pod-uid"), pod.UID)
+				}
 			} else {
 				assert.Nil(t, pod)
 			}

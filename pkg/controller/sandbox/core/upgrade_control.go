@@ -249,7 +249,7 @@ func (r *UpgradeControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureF
 
 		// Re-fetch the Pod after recreate upgrade, since the old pod object is stale (deleted and replaced).
 		var freshPod corev1.Pod
-		if err := r.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: box.Name}, &freshPod); err != nil {
+		if err := r.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: pod.Name}, &freshPod); err != nil {
 			klog.ErrorS(err, "Failed to re-fetch pod after recreate upgrade", "sandbox", klog.KObj(box))
 			return err
 		}
@@ -331,6 +331,9 @@ func (r *UpgradeControl) handleResuming(ctx context.Context, args EnsureFuncArgs
 	}
 	if err := r.resumeFunc(ctx, args); err != nil {
 		return err
+	}
+	if newStatus.Phase == agentsv1alpha1.SandboxFailed || newStatus.Phase == agentsv1alpha1.SandboxSucceeded {
+		return nil
 	}
 	// Check if resume succeeded by looking at the Resumed condition.
 	resumedCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
