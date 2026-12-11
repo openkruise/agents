@@ -100,6 +100,10 @@ const (
 	CheckpointLabelType = InternalPrefix + "checkpoint-type"
 	// CheckpointLabelID is the checkpoint ID label key
 	CheckpointLabelID = InternalPrefix + "checkpoint-id"
+	// CheckpointLabelAlias is an optional alias scoped to the checkpoint owner
+	// and namespace. Multiple checkpoints can share an alias. The alias must
+	// fit Kubernetes label-value rules.
+	CheckpointLabelAlias = InternalPrefix + "checkpoint-alias"
 
 	True  = "true"
 	False = "false"
