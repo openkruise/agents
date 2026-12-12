@@ -63,7 +63,7 @@ func TestValidateReclaimPauseStrategy(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ValidateReclaimPauseStrategy(tt.strategy, tt.pvcCount, tt.contents, specPath)
+			got := ValidateReclaimPauseStrategy(tt.strategy, tt.pvcCount, nil, tt.contents, specPath)
 			if len(tt.wantFields) == 0 {
 				if len(got) != 0 {
 					t.Fatalf("ValidateReclaimPauseStrategy() = %v, want no errors", got.ToAggregate())
