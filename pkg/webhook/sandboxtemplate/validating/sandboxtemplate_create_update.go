@@ -321,7 +321,7 @@ func validateSandboxTemplateSpec(spec agentsv1alpha1.SandboxTemplateSpec, fldPat
 	// combinations the SandboxSet webhook rejects; otherwise only the
 	// controller's cold-start degradation would catch them.
 	errList = append(errList, webhookutils.ValidateReclaimPauseStrategy(spec.PauseStrategy,
-		len(spec.VolumeClaimTemplates), spec.PersistentContents, fldPath)...)
+		len(spec.VolumeClaimTemplates), spec.Template, spec.PersistentContents, fldPath)...)
 	if spec.Template == nil {
 		return append(errList, field.Required(fldPath.Child("template"), "template is required"))
 	}
