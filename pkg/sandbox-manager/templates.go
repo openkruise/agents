@@ -42,46 +42,36 @@ const (
 
 var templateBuildIDPattern = regexp.MustCompile("^" + sandboxtemplate.BuildIDPrefix + "[a-z0-9]{20}$")
 
-func (m *SandboxManager) CreateTemplateBuild(ctx context.Context, opts infra.CreateTemplateBuildOptions) (infra.TemplateBuild, error) {
+func (m *SandboxManager) CreateTemplateBuild(ctx context.Context, opts infra.CreateTemplateBuildOptions) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
 	if opts.CPUCount <= 0 || opts.MemoryMB <= 0 || opts.MemoryMB > math.MaxInt64/(1024*1024) {
-		return infra.TemplateBuild{}, managererrors.NewError(managererrors.ErrorBadRequest, "template build CPU and memory must be positive")
+		return "", managererrors.NewError(managererrors.ErrorBadRequest, "template build CPU and memory must be positive")
 	}
 	opts.BuildID = sandboxtemplate.BuildIDPrefix + utils.RandStringN(templateBuildIDLength)
 	opts.Runtimes = templateRuntimes(opts.Runtimes)
-	build, err := m.infra.CreateTemplateBuild(ctx, opts)
-	if err != nil {
-		return infra.TemplateBuild{}, err
+	if err := m.infra.CreateTemplateBuild(ctx, opts); err != nil {
+		return "", err
 	}
-	log := klog.FromContext(ctx).WithValues("namespace", opts.Namespace, "template", opts.Name, "buildID", build.BuildID)
+	log := klog.FromContext(ctx).WithValues("namespace", opts.Namespace, "template", opts.Name, "buildID", opts.BuildID)
 	log.Info("template build reserved")
 	// Best-effort: submission independently rejects superseded Drafts, so a
 	// failed deletion only delays the holder's visible failure.
-	if err := m.infra.SupersedeTemplateBuilds(ctx, infra.SupersedeTemplateBuildsOptions{Namespace: opts.Namespace, Name: opts.Name, KeepBuildID: build.BuildID}); err != nil {
+	if err := m.infra.SupersedeTemplateBuilds(ctx, infra.SupersedeTemplateBuildsOptions{Namespace: opts.Namespace, Name: opts.Name, KeepBuildID: opts.BuildID}); err != nil {
 		log.Error(err, "failed to supersede older template builds")
 	}
-	return build, nil
+	return opts.BuildID, nil
 }
 
 // SubmitTemplateBuild accepts the definition of a reserved Build once.
-func (m *SandboxManager) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTemplateBuildOptions) (infra.TemplateBuild, error) {
+func (m *SandboxManager) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTemplateBuildOptions) error {
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
 	if _, err := reference.ParseNormalizedNamed(opts.Image); err != nil {
-		return infra.TemplateBuild{}, managererrors.WrapError(managererrors.ErrorBadRequest, err, "template build image %q is invalid", opts.Image)
+		return managererrors.WrapError(managererrors.ErrorBadRequest, err, "template build image %q is invalid", opts.Image)
 	}
-	options := opts.BuildOptions
-	if options != nil && (options.StartCommand != nil || options.ReadyCommand != nil) {
-		return infra.TemplateBuild{}, managererrors.NewError(managererrors.ErrorBadRequest, "startCmd and readyCmd are not supported")
-	}
-	opts.BuildOptions, opts.Checkpoint, opts.PersistentContents = nil, nil, nil
-	if options != nil && len(options.Steps) > 0 {
-		// Provisioning effects are published only through a filesystem capture.
-		opts.BuildOptions = &v1alpha1.SandboxTemplateBuildOptions{Steps: options.Steps}
-		opts.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
-		opts.PersistentContents = []string{v1alpha1.PersistentContentFilesystem}
-	}
+	// Provisioning effects are published through a filesystem capture.
+	opts.CaptureFilesystem = len(opts.Steps) > 0
 	if len(opts.Runtimes) > 0 {
 		opts.Runtimes = templateRuntimes(opts.Runtimes)
 	}
@@ -120,15 +110,26 @@ func (m *SandboxManager) GetTemplateBuild(ctx context.Context, opts infra.GetTem
 	return m.infra.GetTemplateBuild(ctx, opts)
 }
 
+// ResolveTemplateBuildOptions identifies a template by logical name or pins an exact Build.
+type ResolveTemplateBuildOptions struct {
+	Namespace string
+	Name      string
+	BuildID   string
+}
+
 // ResolveTemplateBuild pins a Build ID or selects the latest-created Ready Build of a template name.
-func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, poolNamespace string, opts infra.ResolveTemplateBuildOptions) (*infra.TemplateBuild, error) {
+func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, poolNamespace string, opts ResolveTemplateBuildOptions) (*infra.TemplateBuild, error) {
 	var build *infra.TemplateBuild
 	var err error
 	if templateBuildIDPattern.MatchString(opts.Name) {
-		build, err = m.infra.ResolveTemplateBuild(ctx, infra.ResolveTemplateBuildOptions{Namespace: opts.Namespace, BuildID: opts.Name})
+		build, err = m.infra.FindReadyTemplateBuild(ctx, opts.Namespace, opts.Name)
 	}
 	if build == nil && err == nil {
-		build, err = m.infra.ResolveTemplateBuild(ctx, opts)
+		if opts.BuildID != "" {
+			build, err = m.infra.FindReadyTemplateBuild(ctx, opts.Namespace, opts.BuildID)
+		} else {
+			build, err = m.resolveNamedTemplateBuild(ctx, opts.Namespace, opts.Name)
+		}
 	}
 	if err != nil && managererrors.GetErrCode(err) != managererrors.ErrorNotFound {
 		return nil, err
@@ -144,6 +145,35 @@ func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, poolNamespace
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "template name %q is ambiguous", opts.Name)
 	}
 	return build, err
+}
+
+func (m *SandboxManager) resolveNamedTemplateBuild(ctx context.Context, namespace, name string) (*infra.TemplateBuild, error) {
+	candidates, err := m.infra.ListTemplateBuildCandidates(ctx, namespace, name)
+	if err != nil || len(candidates) == 0 {
+		return nil, err
+	}
+	var selected *infra.TemplateBuildCandidate
+	for index := range candidates {
+		candidate := &candidates[index]
+		if !candidate.Deliverable {
+			continue
+		}
+		if selected == nil || newerTemplateBuild(candidate.CreatedAt, candidate.BuildID, selected.CreatedAt, selected.BuildID) {
+			selected = candidate
+		}
+	}
+	if selected == nil {
+		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build", name)
+	}
+
+	build, err := m.infra.FindReadyTemplateBuild(ctx, namespace, selected.BuildID)
+	if err != nil {
+		return nil, err
+	}
+	if build == nil || build.UID != selected.UID || build.Name != name || build.CheckpointID != selected.CheckpointID {
+		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s build %s changed during selection", name, selected.BuildID)
+	}
+	return build, nil
 }
 
 func (m *SandboxManager) hasLegacyTemplate(ctx context.Context, namespace, name string) (bool, error) {

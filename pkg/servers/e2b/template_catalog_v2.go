@@ -33,8 +33,8 @@ import (
 
 const templatePageLimit = 100
 
-func parseTemplatePage(raw string, filters ...string) (url.Values, int, *web.ApiError) {
-	values, apiErr := parseTemplateQuery(raw, "template list", append([]string{limitQuery, nextTokenQuery}, filters...)...)
+func parseTemplatePage(raw string) (url.Values, int, *web.ApiError) {
+	values, apiErr := parseTemplateQuery(raw, "template list", limitQuery, nextTokenQuery)
 	if apiErr != nil {
 		return nil, 0, apiErr
 	}
@@ -80,34 +80,6 @@ func (sc *Controller) ListTemplatesV2(r *http.Request) (web.ApiResponse[[]*model
 	return response, nil
 }
 
-// The template ID of a catalog group is its logical name. V2 queries
-// do not accept tag-qualified names (including the reserved default tag).
-func (sc *Controller) templateHistory(r *http.Request) (*infra.TemplateEntry, []infra.TemplateBuild, *infra.TemplateInfo, *web.ApiError) {
-	user := GetUserFromContext(r.Context())
-	if user == nil {
-		return nil, nil, nil, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
-	}
-	name := r.PathValue("templateID")
-	if name == "" || strings.Contains(name, ":") {
-		return nil, nil, nil, badRequest("template ID must not contain a tag")
-	}
-	namespace := sc.getNamespaceOfUser(user)
-	if _, _, apiErr := templateRef(name); apiErr == nil {
-		entry, builds, err := sc.manager.GetCatalogHistory(r.Context(), namespace, sc.templateNamespace(user), name)
-		if err != nil {
-			return nil, nil, nil, templateAPIError(r.Context(), err)
-		}
-		if entry != nil {
-			return entry, builds, nil, nil
-		}
-	}
-	legacy, err := sc.manager.GetTemplate(r.Context(), namespace, name)
-	if err != nil {
-		return nil, nil, nil, templateAPIError(r.Context(), err)
-	}
-	return nil, nil, &legacy, nil
-}
-
 func catalogBuildUpdatedAt(build infra.TemplateBuild) time.Time {
 	if build.FinishedAt != nil {
 		return *build.FinishedAt
@@ -139,13 +111,32 @@ func legacyBuildV2(tmpl infra.TemplateInfo) models.TemplateBuildV2 {
 
 func (sc *Controller) GetTemplateV2(r *http.Request) (web.ApiResponse[models.TemplateV2], *web.ApiError) {
 	var response web.ApiResponse[models.TemplateV2]
-	entry, _, legacy, apiErr := sc.templateHistory(r)
-	if apiErr != nil {
-		return response, apiErr
+	ctx := r.Context()
+	user := GetUserFromContext(ctx)
+	if user == nil {
+		return response, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
+	}
+	// V2 identifies a catalog group by its untagged logical name.
+	name := r.PathValue("templateID")
+	if name == "" || strings.Contains(name, ":") {
+		return response, badRequest("template ID must not contain a tag")
+	}
+	namespace := sc.getNamespaceOfUser(user)
+	var entry *infra.TemplateEntry
+	if _, _, apiErr := templateRef(name); apiErr == nil {
+		var err error
+		entry, err = sc.manager.GetCatalogEntry(ctx, namespace, sc.templateNamespace(user), name)
+		if err != nil {
+			return response, templateAPIError(ctx, err)
+		}
 	}
 	var body models.TemplateV2
 	if entry == nil {
-		build := legacyBuildV2(*legacy)
+		legacy, err := sc.manager.GetTemplate(ctx, namespace, name)
+		if err != nil {
+			return response, templateAPIError(ctx, err)
+		}
+		build := legacyBuildV2(legacy)
 		body = models.TemplateV2{
 			TemplateID: legacy.Name, Names: []string{legacy.Name}, Public: true,
 			CreatedAt: legacy.CreatedAt, UpdatedAt: legacy.CreatedAt, BuildCount: 1, BuildStatus: build.Status,

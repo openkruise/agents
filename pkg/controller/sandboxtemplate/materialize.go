@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
+	template "github.com/openkruise/agents/pkg/sandboxtemplate"
 )
 
 //go:embed copy_script.sh
@@ -47,7 +48,7 @@ func materializeCommand(copy *api.TemplateBuildCopy) *api.TemplateBuildCommand {
 	if copy.Mode != nil {
 		permissions = fmt.Sprintf("%04o", *copy.Mode)
 	}
-	command := "archive=" + shellQuote("/blobs/"+copy.FilesHash+".tar.gz") + "\n" +
+	command := "archive=" + shellQuote(template.BlobPath(copy.FilesHash)) + "\n" +
 		"targetPath=" + shellQuote(copy.Dest) + "\n" +
 		"sourcePrefix=" + shellQuote(globPrefix(copy.Src)) + "\n" +
 		"owner=" + shellQuote(owner) + "\n" +

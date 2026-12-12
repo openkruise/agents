@@ -54,16 +54,15 @@ func TestCreateTemplateBuild(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			m, c := setupTestManager(t)
-			b, err := m.CreateTemplateBuild(t.Context(), infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: tt.cpu, MemoryMB: tt.memory, Runtimes: []string{"custom", "agent-runtime", "custom"}})
+			buildID, err := m.CreateTemplateBuild(t.Context(), infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: tt.cpu, MemoryMB: tt.memory, Runtimes: []string{"custom", "agent-runtime", "custom"}})
 			if tt.code != "" {
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 				return
 			}
 			require.NoError(t, err)
-			assert.Regexp(t, templateBuildIDPattern, b.BuildID)
-			assert.False(t, b.Submitted)
+			assert.Regexp(t, templateBuildIDPattern, buildID)
 			v := &v1alpha1.SandboxTemplate{}
-			require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: b.Namespace, Name: b.BuildID}, v))
+			require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: buildID}, v))
 			assert.Equal(t, []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom"}}, v.Spec.Runtimes)
 			assert.Empty(t, v.Spec.Template.Spec.Containers[0].Image)
 		})
@@ -71,31 +70,32 @@ func TestCreateTemplateBuild(t *testing.T) {
 }
 
 func TestCreateTemplateBuildSupersedesUnsubmitted(t *testing.T) {
+	opts := infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 1024}
 	t.Run("same-second drafts are not superseded", func(t *testing.T) {
 		m, c := setupTestManager(t)
-		first, err := m.CreateTemplateBuild(t.Context(), infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 1024})
+		first, err := m.CreateTemplateBuild(t.Context(), opts)
 		require.NoError(t, err)
-		second, err := m.CreateTemplateBuild(t.Context(), infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 1024})
+		second, err := m.CreateTemplateBuild(t.Context(), opts)
 		require.NoError(t, err)
-		assert.NotEqual(t, first.BuildID, second.BuildID)
+		assert.NotEqual(t, first, second)
 		// The fake client leaves both creation timestamps unset.
-		for _, build := range []infra.TemplateBuild{first, second} {
+		for _, buildID := range []string{first, second} {
 			var version v1alpha1.SandboxTemplate
-			require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: build.Namespace, Name: build.BuildID}, &version))
+			require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: buildID}, &version))
 			assert.Empty(t, version.Status.Phase)
 			assert.Empty(t, version.Status.Conditions)
 		}
 	})
 	t.Run("submitted sibling retained", func(t *testing.T) {
 		m, c := setupTestManager(t)
-		first, err := m.CreateTemplateBuild(t.Context(), infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 1024})
+		first, err := m.CreateTemplateBuild(t.Context(), opts)
 		require.NoError(t, err)
-		_, err = m.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Namespace: "default", Name: "app", BuildID: first.BuildID, Image: "busybox:1.37"})
+		err = m.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Namespace: opts.Namespace, Name: opts.Name, BuildID: first, Image: "busybox:1.37"})
 		require.NoError(t, err)
-		_, err = m.CreateTemplateBuild(t.Context(), infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 1024})
+		_, err = m.CreateTemplateBuild(t.Context(), opts)
 		require.NoError(t, err)
 		var submitted v1alpha1.SandboxTemplate
-		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: first.BuildID}, &submitted))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: first}, &submitted))
 		assert.NotEqual(t, v1alpha1.SandboxTemplatePhaseFailed, submitted.Status.Phase)
 		assert.Empty(t, submitted.Status.Conditions)
 	})
@@ -104,49 +104,45 @@ func TestCreateTemplateBuildSupersedesUnsubmitted(t *testing.T) {
 func TestSubmitTemplateBuild(t *testing.T) {
 	tests := []struct {
 		name, image           string
-		options               *v1alpha1.SandboxTemplateBuildOptions
-		checkpoint            *v1alpha1.CheckpointStrategy
-		imageAcceleration     *v1alpha1.ArtifactsAccelerationStrategy
+		steps                 []v1alpha1.TemplateBuildStep
 		code                  managererrors.ErrorCode
 		capture, acceleration bool
 	}{
 		{name: "static", image: "busybox:1.37"},
-		{name: "empty options", image: "busybox:1.37", options: &v1alpha1.SandboxTemplateBuildOptions{}, checkpoint: &v1alpha1.CheckpointStrategy{Enable: true}},
-		{name: "acceleration", image: "busybox:1.37", imageAcceleration: &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}, acceleration: true},
-		{name: "capture", image: "busybox:1.37", options: &v1alpha1.SandboxTemplateBuildOptions{Steps: []v1alpha1.TemplateBuildStep{{}}}, capture: true},
+		{name: "empty steps", image: "busybox:1.37", steps: []v1alpha1.TemplateBuildStep{}},
+		{name: "acceleration", image: "busybox:1.37", acceleration: true},
+		{name: "capture", image: "busybox:1.37", steps: []v1alpha1.TemplateBuildStep{{Command: &v1alpha1.TemplateBuildCommand{Command: "echo ready"}}}, capture: true},
 		{name: "invalid image", image: "INVALID IMAGE", code: managererrors.ErrorBadRequest},
-		{name: "start command", image: "busybox:1.37", options: &v1alpha1.SandboxTemplateBuildOptions{StartCommand: &v1alpha1.TemplateBuildCommand{Command: "start"}}, code: managererrors.ErrorBadRequest},
-		{name: "ready command", image: "busybox:1.37", options: &v1alpha1.SandboxTemplateBuildOptions{ReadyCommand: &v1alpha1.TemplateBuildCommand{Command: "ready"}}, code: managererrors.ErrorBadRequest},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			m, c := setupTestManager(t)
 			v := &v1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "st-reserved", Labels: map[string]string{v1alpha1.LabelTemplateName: "app"}}, Spec: v1alpha1.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "business"}}}}, Runtimes: []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom"}}}}
 			require.NoError(t, c.Create(t.Context(), v))
-			b, err := m.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: tt.image, BuildOptions: tt.options, Checkpoint: tt.checkpoint, ArtifactsAcceleration: tt.imageAcceleration, PersistentContents: []string{"ignored"}, Runtimes: []string{"custom", "custom"}})
+			err := m.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{
+				Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: tt.image, Runtimes: []string{"custom", "custom"},
+				Steps: tt.steps, CaptureFilesystem: !tt.capture, AccelerateArtifacts: tt.acceleration,
+			})
 			if tt.code != "" {
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 				return
 			}
 			require.NoError(t, err)
-			assert.True(t, b.Submitted)
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
 			assert.Equal(t, tt.image, v.Spec.Template.Spec.Containers[0].Image)
 			if tt.capture {
 				require.NotNil(t, v.Spec.BuildOptions)
+				assert.Equal(t, tt.steps, v.Spec.BuildOptions.Steps)
+				assert.Equal(t, []string{v1alpha1.PersistentContentFilesystem}, v.Spec.PersistentContents)
 			} else {
 				assert.Nil(t, v.Spec.BuildOptions)
+				assert.Empty(t, v.Spec.PersistentContents)
 			}
 			assert.Equal(t, tt.capture, v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable)
 			assert.Equal(t, tt.acceleration, v.Spec.ArtifactsAcceleration != nil && v.Spec.ArtifactsAcceleration.Enable)
-			if tt.capture {
-				assert.Equal(t, []string{v1alpha1.PersistentContentFilesystem}, v.Spec.PersistentContents)
-			} else {
-				assert.Empty(t, v.Spec.PersistentContents)
-			}
-			got, e := m.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name})
-			require.NoError(t, e)
-			assert.Equal(t, b, got)
+			got, err := m.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name})
+			require.NoError(t, err)
+			assert.True(t, got.Submitted)
 		})
 	}
 }
@@ -190,7 +186,7 @@ func TestResolveTemplateBuild(t *testing.T) {
 				require.NoError(t, c.Create(t.Context(), cp))
 				require.NoError(t, c.Status().Update(t.Context(), cp))
 			}
-			b, err := m.ResolveTemplateBuild(t.Context(), "pools", infra.ResolveTemplateBuildOptions{Namespace: "builds", Name: requested})
+			b, err := m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: "builds", Name: requested})
 			if tt.code != "" {
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 				return
@@ -228,7 +224,7 @@ func TestResolveTemplateBuildInfraFailures(t *testing.T) {
 			cache, err := infracache.NewCache(builder.WithScheme(c.Scheme()).WithClient(wrapped).Build(), false)
 			require.NoError(t, err)
 			m.infra.(*sandboxcr.Infra).Cache = cache
-			b, err := m.ResolveTemplateBuild(t.Context(), "pools", infra.ResolveTemplateBuildOptions{Namespace: "builds", Name: name})
+			b, err := m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: "builds", Name: name})
 			assert.Nil(t, b)
 			assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 			assert.ErrorIs(t, err, cause)

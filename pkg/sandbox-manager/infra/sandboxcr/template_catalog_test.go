@@ -144,6 +144,7 @@ func TestCatalogDeletePreconditions(t *testing.T) {
 func TestCatalogBuildList(t *testing.T) {
 	i, c := NewTestInfra(t)
 	v := readyBuildVersion()
+	v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "checkpoint-id"}}
 	require.NoError(t, c.Create(t.Context(), v))
 	require.NoError(t, c.Status().Update(t.Context(), v))
 	unmanaged := v.DeepCopy()
@@ -168,6 +169,15 @@ func TestCatalogBuildList(t *testing.T) {
 	other, err := i.ListTemplateBuilds(t.Context(), "other", "")
 	require.NoError(t, err)
 	assert.Empty(t, other)
+
+	candidates, err := i.ListTemplateBuildCandidates(t.Context(), v.Namespace, "app")
+	require.NoError(t, err)
+	assert.Equal(t, []infra.TemplateBuildCandidate{{
+		BuildID: v.Name, UID: string(v.UID), CreatedAt: v.CreationTimestamp.Time, Deliverable: true, CheckpointID: "checkpoint-id",
+	}}, candidates)
+	missingCandidates, err := i.ListTemplateBuildCandidates(t.Context(), v.Namespace, "missing")
+	require.NoError(t, err)
+	assert.Empty(t, missingCandidates)
 }
 
 func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
@@ -183,18 +193,21 @@ func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
 	assert.True(t, builds[0].Deleting)
 	_, err = i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name})
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	_, err = i.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name, Image: "busybox:1.37"})
+	err = i.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name, Image: "busybox:1.37"})
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	for _, opts := range []infra.ResolveTemplateBuildOptions{{Namespace: v.Namespace, Name: "app"}, {Namespace: v.Namespace, BuildID: v.Name}} {
-		_, err = i.ResolveTemplateBuild(t.Context(), opts)
-		assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	}
+	_, err = i.FindReadyTemplateBuild(t.Context(), v.Namespace, v.Name)
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+	candidates, err := i.ListTemplateBuildCandidates(t.Context(), v.Namespace, "app")
+	require.NoError(t, err)
+	assert.Equal(t, []infra.TemplateBuildCandidate{{
+		BuildID: v.Name, UID: string(v.UID), CreatedAt: v.CreationTimestamp.Time,
+	}}, candidates)
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
 	assert.NotNil(t, v.DeletionTimestamp)
 }
 
 func TestCatalogInfrastructureErrors(t *testing.T) {
-	for _, stage := range []string{"list", "get", "delete", "delete notfound"} {
+	for _, stage := range []string{"get", "delete", "delete notfound"} {
 		t.Run(stage, func(t *testing.T) {
 			i, c := NewTestInfra(t)
 			v := readyBuildVersion()
@@ -207,9 +220,6 @@ func TestCatalogInfrastructureErrors(t *testing.T) {
 					}
 					return c.Get(ctx, key, obj, opts...)
 				},
-				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-					return cause
-				},
 				Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
 					if stage == "delete notfound" {
 						return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxtemplates"}, v.Name)
@@ -217,12 +227,7 @@ func TestCatalogInfrastructureErrors(t *testing.T) {
 					return cause
 				},
 			})}
-			var err error
-			if stage == "list" {
-				_, err = i.ListTemplateBuilds(t.Context(), v.Namespace, "")
-			} else {
-				err = i.DeleteTemplateBuild(t.Context(), templateBuildFromVersion(v))
-			}
+			err := i.DeleteTemplateBuild(t.Context(), templateBuildFromVersion(v))
 			if stage == "delete notfound" {
 				require.NoError(t, err)
 			} else {

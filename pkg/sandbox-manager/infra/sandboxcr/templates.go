@@ -47,10 +47,10 @@ import (
 // templateCacheBackoff bridges informer lag for a Build queried right after its creation.
 var templateCacheBackoff = wait.Backoff{Duration: 50 * time.Millisecond, Factor: 2, Steps: 5}
 
-func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTemplateBuildOptions) (infra.TemplateBuild, error) {
+func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTemplateBuildOptions) error {
 	scope, err := i.templateScopeLabels(opts.Namespace, opts.Name)
 	if err != nil {
-		return infra.TemplateBuild{}, err
+		return err
 	}
 	resources := corev1.ResourceList{
 		corev1.ResourceCPU:    *resource.NewQuantity(opts.CPUCount, resource.DecimalSI),
@@ -71,11 +71,10 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 			Runtimes: runtimes,
 		},
 	}
-	c := i.Cache.GetClient()
-	if err := c.Create(ctx, version); err != nil {
-		return infra.TemplateBuild{}, templateError(err, "create template build %s", opts.BuildID)
+	if err := i.Cache.GetClient().Create(ctx, version); err != nil {
+		return templateError(err, "create template build %s", opts.BuildID)
 	}
-	return templateBuildFromVersion(version), nil
+	return nil
 }
 
 // SupersedeTemplateBuilds requests the deletion of strictly older active
@@ -193,8 +192,7 @@ func (i *Infra) GetTemplateBuild(ctx context.Context, opts infra.GetTemplateBuil
 	return templateBuildFromVersion(version), nil
 }
 
-func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTemplateBuildOptions) (infra.TemplateBuild, error) {
-	var submitted infra.TemplateBuild
+func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTemplateBuildOptions) error {
 	err := retryBuildConflict(ctx, retry.DefaultBackoff, func(ctx context.Context) error {
 		version, err := i.getBuildVersion(ctx, opts.Namespace, opts.Name, opts.BuildID)
 		if err != nil {
@@ -219,85 +217,81 @@ func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTempla
 			return managererrors.NewError(managererrors.ErrorConflict, "reserved runtimes are immutable")
 		}
 		desired := version.DeepCopy()
-		var container *corev1.Container
-		if desired.Spec.Template != nil {
-			for index := range desired.Spec.Template.Spec.Containers {
-				if desired.Spec.Template.Spec.Containers[index].Name == sandboxtemplate.BuildContainerName {
-					container = &desired.Spec.Template.Spec.Containers[index]
-				}
-			}
-		}
+		container := sandboxtemplate.BusinessContainer(desired.Spec.Template)
 		if container == nil {
 			return managererrors.NewError(managererrors.ErrorBadRequest, "template build %s has no %s container", opts.BuildID, sandboxtemplate.BuildContainerName)
 		}
 		container.Image = opts.Image
-		desired.Spec.BuildOptions = opts.BuildOptions.DeepCopy()
-		desired.Spec.Checkpoint = opts.Checkpoint.DeepCopy()
-		desired.Spec.ArtifactsAcceleration = opts.ArtifactsAcceleration.DeepCopy()
-		desired.Spec.PersistentContents = slices.Clone(opts.PersistentContents)
+		desired.Spec.BuildOptions = nil
+		if len(opts.Steps) > 0 {
+			desired.Spec.BuildOptions = (&v1alpha1.SandboxTemplateBuildOptions{Steps: opts.Steps}).DeepCopy()
+		}
+		desired.Spec.Checkpoint, desired.Spec.PersistentContents = nil, nil
+		if opts.CaptureFilesystem {
+			desired.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
+			desired.Spec.PersistentContents = []string{v1alpha1.PersistentContentFilesystem}
+		}
+		desired.Spec.ArtifactsAcceleration = nil
+		if opts.AccelerateArtifacts {
+			desired.Spec.ArtifactsAcceleration = &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}
+		}
 		if alreadySubmitted {
 			// A retried submission is idempotent only for the definition already accepted.
 			if !equality.Semantic.DeepEqual(version.Spec, desired.Spec) {
 				return managererrors.NewError(managererrors.ErrorConflict, "template build %s already accepted a different definition", opts.BuildID)
 			}
-			submitted = templateBuildFromVersion(version)
 			return nil
 		}
 		if err := patchBuild(ctx, i.Cache.GetClient(), version, desired); err != nil {
 			return templateError(err, "submit template build %s", opts.BuildID)
 		}
-		submitted = templateBuildFromVersion(desired)
 		klog.FromContext(ctx).Info("template build submitted", "namespace", desired.Namespace, "template", opts.Name, "buildID", desired.Name, "generation", desired.Generation)
 		return nil
 	})
 	if wait.Interrupted(err) {
-		return infra.TemplateBuild{}, managererrors.WrapError(managererrors.ErrorUnavailable, err, "template build %s changed during submission", opts.BuildID)
+		return managererrors.WrapError(managererrors.ErrorUnavailable, err, "template build %s changed during submission", opts.BuildID)
 	}
-	return submitted, err
+	return err
 }
 
-func (i *Infra) ResolveTemplateBuild(ctx context.Context, opts infra.ResolveTemplateBuildOptions) (*infra.TemplateBuild, error) {
-	if opts.BuildID != "" {
-		version := &v1alpha1.SandboxTemplate{}
-		if err := i.Cache.GetClient().Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: opts.BuildID}, version); err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil, nil
-			}
-			return nil, templateError(err, "get template build %s", opts.BuildID)
-		}
-		if !sandboxtemplate.IsBuildVersion(version) {
+func (i *Infra) FindReadyTemplateBuild(ctx context.Context, namespace, buildID string) (*infra.TemplateBuild, error) {
+	version := &v1alpha1.SandboxTemplate{}
+	if err := i.Cache.GetClient().Get(ctx, client.ObjectKey{Namespace: namespace, Name: buildID}, version); err != nil {
+		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
-		if !isBuildDeliverable(version) {
-			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s is not Ready", opts.BuildID)
-		}
-		build := templateBuildFromVersion(version)
-		return &build, nil
+		return nil, templateError(err, "get template build %s", buildID)
 	}
-	versions, err := i.listTemplateBuilds(ctx, opts.Namespace, opts.Name)
+	if !sandboxtemplate.IsBuildVersion(version) {
+		return nil, nil
+	}
+	if !isBuildDeliverable(version) {
+		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s is not Ready", buildID)
+	}
+	build := templateBuildFromVersion(version)
+	return &build, nil
+}
+
+func (i *Infra) ListTemplateBuildCandidates(ctx context.Context, namespace, name string) ([]infra.TemplateBuildCandidate, error) {
+	versions, err := i.listTemplateBuilds(ctx, namespace, name)
 	if err != nil {
 		return nil, err
 	}
-	if len(versions) == 0 {
-		return nil, nil
-	}
-	var selected *v1alpha1.SandboxTemplate
+	candidates := make([]infra.TemplateBuildCandidate, len(versions))
 	for index := range versions {
 		version := &versions[index]
-		if !isBuildDeliverable(version) {
-			continue
+		candidate := &candidates[index]
+		*candidate = infra.TemplateBuildCandidate{
+			BuildID:     version.Name,
+			UID:         string(version.UID),
+			CreatedAt:   version.CreationTimestamp.Time,
+			Deliverable: isBuildDeliverable(version),
 		}
-		// Newer Pending or Failed Builds never replace the latest-created Ready Build.
-		if selected == nil || templateReservationAfter(version, selected) ||
-			version.CreationTimestamp.Equal(&selected.CreationTimestamp) && version.Name > selected.Name {
-			selected = version
+		if candidate.Deliverable && len(version.Status.Artifacts) > 0 {
+			candidate.CheckpointID = version.Status.Artifacts[0].Value
 		}
 	}
-	if selected == nil {
-		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build", opts.Name)
-	}
-	build := templateBuildFromVersion(selected)
-	return &build, nil
+	return candidates, nil
 }
 
 // getBuildVersion reads a non-deleting Build Version, of the named template when name is set.

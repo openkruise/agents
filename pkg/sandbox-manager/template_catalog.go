@@ -18,8 +18,8 @@ package sandbox_manager
 
 import (
 	"context"
-	"slices"
 	"sort"
+	"time"
 
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
@@ -58,7 +58,7 @@ func addCatalogBuild(entry *infra.TemplateEntry, build infra.TemplateBuild) {
 	if entry.BuildCount == 0 || catalogBuildPreferred(build, entry.Build) {
 		entry.Build = build
 	}
-	if entry.BuildCount == 0 || newerCatalogBuild(build, entry.LatestBuild) {
+	if entry.BuildCount == 0 || newerTemplateBuild(build.CreatedAt, build.BuildID, entry.LatestBuild.CreatedAt, entry.LatestBuild.BuildID) {
 		entry.LatestBuild = build
 	}
 	if entry.BuildCount == 0 || build.CreatedAt.Before(entry.CreatedAt) {
@@ -67,42 +67,43 @@ func addCatalogBuild(entry *infra.TemplateEntry, build infra.TemplateBuild) {
 	entry.BuildCount++
 }
 
-func newerCatalogBuild(candidate, current infra.TemplateBuild) bool {
-	return candidate.CreatedAt.After(current.CreatedAt) || candidate.CreatedAt.Equal(current.CreatedAt) && candidate.BuildID > current.BuildID
+func newerTemplateBuild(createdAt time.Time, id string, currentCreatedAt time.Time, currentID string) bool {
+	return createdAt.After(currentCreatedAt) || createdAt.Equal(currentCreatedAt) && id > currentID
 }
 
 func catalogBuildPreferred(candidate, current infra.TemplateBuild) bool {
 	if candidate.Deliverable != current.Deliverable {
 		return candidate.Deliverable
 	}
-	return newerCatalogBuild(candidate, current)
+	return newerTemplateBuild(candidate.CreatedAt, candidate.BuildID, current.CreatedAt, current.BuildID)
 }
 
-// GetCatalogHistory returns the catalog entry and all visible Builds, including unready Builds.
-func (m *SandboxManager) GetCatalogHistory(ctx context.Context, poolNamespace, namespace, name string) (*infra.TemplateEntry, []infra.TemplateBuild, error) {
+// GetCatalogEntry summarizes the visible Builds of a template, including unready Builds.
+func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, namespace, name string) (*infra.TemplateEntry, error) {
 	if namespace == "" || name == "" {
-		return nil, nil, managererrors.NewError(managererrors.ErrorBadRequest, "template history requires a namespace and name")
+		return nil, managererrors.NewError(managererrors.ErrorBadRequest, "template history requires a namespace and name")
 	}
 	builds, err := m.infra.ListTemplateBuilds(ctx, namespace, name)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	builds = slices.DeleteFunc(builds, func(build infra.TemplateBuild) bool { return build.Deleting })
-	if len(builds) == 0 {
-		return nil, nil, nil
+	var entry infra.TemplateEntry
+	for _, build := range builds {
+		if !build.Deleting {
+			addCatalogBuild(&entry, build)
+		}
+	}
+	if entry.BuildCount == 0 {
+		return nil, nil
 	}
 	hasLegacy, err := m.hasLegacyTemplate(ctx, poolNamespace, name)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if hasLegacy {
-		return nil, nil, managererrors.NewError(managererrors.ErrorConflict, "template name %q is ambiguous", name)
+		return nil, managererrors.NewError(managererrors.ErrorConflict, "template name %q is ambiguous", name)
 	}
-	entry := &infra.TemplateEntry{}
-	for _, build := range builds {
-		addCatalogBuild(entry, build)
-	}
-	return entry, builds, nil
+	return &entry, nil
 }
 
 // catalogBuildSelection pins an exact Build before interpreting a Build-shaped group name.

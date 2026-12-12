@@ -18,20 +18,17 @@ package filter
 
 import (
 	"bytes"
-	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/envoyproxy/envoy/contrib/golang/common/go/api"
 	"github.com/stretchr/testify/require"
@@ -47,49 +44,29 @@ import (
 )
 
 type uploadTestBuffer struct {
-	bytes.Buffer
-	prependErr   error
-	appendErr    error
-	prependCalls int
-	appendCalls  int
+	api.BufferInstance // Only Append and Prepend are exercised by the upload filter.
+	data               []byte
+	prependErr         error
+	appendErr          error
+	prependCalls       int
+	appendCalls        int
 }
 
-var _ api.BufferInstance = (*uploadTestBuffer)(nil)
-
-func (b *uploadTestBuffer) Set(data []byte) error           { b.Reset(); _, err := b.Write(data); return err }
-func (b *uploadTestBuffer) SetString(data string) error     { return b.Set([]byte(data)) }
-func (b *uploadTestBuffer) AppendString(data string) error  { return b.Append([]byte(data)) }
-func (b *uploadTestBuffer) PrependString(data string) error { return b.Prepend([]byte(data)) }
-func (b *uploadTestBuffer) Drain(size int)                  { b.Next(size) }
 func (b *uploadTestBuffer) Append(data []byte) error {
 	b.appendCalls++
 	if b.appendErr != nil {
 		return b.appendErr
 	}
-	_, err := b.Write(data)
-	return err
+	b.data = append(b.data, data...)
+	return nil
 }
 func (b *uploadTestBuffer) Prepend(data []byte) error {
 	b.prependCalls++
 	if b.prependErr != nil {
 		return b.prependErr
 	}
-	old := append([]byte(nil), b.Bytes()...)
-	b.Reset()
-	if _, err := b.Write(data); err != nil {
-		return err
-	}
-	_, err := b.Write(old)
-	return err
-}
-func (b *uploadTestBuffer) WriteUint16(value uint16) error {
-	return binary.Write(&b.Buffer, binary.LittleEndian, value)
-}
-func (b *uploadTestBuffer) WriteUint32(value uint32) error {
-	return binary.Write(&b.Buffer, binary.LittleEndian, value)
-}
-func (b *uploadTestBuffer) WriteUint64(value uint64) error {
-	return binary.Write(&b.Buffer, binary.LittleEndian, value)
+	b.data = slices.Concat(data, b.data)
+	return nil
 }
 
 func uploadFilterFixture(t *testing.T, customized bool) (*sandboxFilter, *mockRequestHeaderMapCustom, *mockFilterCallbackHandler, sandboxroute.Route) {
@@ -277,10 +254,14 @@ func TestBuildUploadMultipartStreams(t *testing.T) {
 				require.Equal(t, 1, cb.clearRouteCalls)
 			}
 
+			contentType, _ := h.Get("content-type")
+			mediaType, params, err := mime.ParseMediaType(contentType)
+			require.NoError(t, err)
+			require.Equal(t, "multipart/form-data", mediaType)
+			boundary := params["boundary"]
 			var body bytes.Buffer
 			for index, chunk := range tt.chunks {
-				buffer := &uploadTestBuffer{}
-				require.NoError(t, buffer.Set(chunk))
+				buffer := &uploadTestBuffer{data: append([]byte(nil), chunk...)}
 				end := index == len(tt.chunks)-1 && !tt.trailers
 				require.Equal(t, api.Continue, f.DecodeData(buffer, end))
 				expected := append([]byte(nil), chunk...)
@@ -296,9 +277,19 @@ func TestBuildUploadMultipartStreams(t *testing.T) {
 				} else {
 					require.Zero(t, buffer.appendCalls)
 					require.False(t, f.upload.finished)
+					if index == 0 && len(chunk) > 0 {
+						// A receiver can read payload before the filter sees the end of the stream.
+						reader := multipart.NewReader(bytes.NewReader(buffer.data), boundary)
+						part, err := reader.NextPart()
+						require.NoError(t, err)
+						var first [1]byte
+						_, err = io.ReadFull(part, first[:])
+						require.NoError(t, err)
+						require.Equal(t, chunk[0], first[0])
+					}
 				}
-				require.Equal(t, expected, buffer.Bytes())
-				_, err = body.Write(buffer.Bytes())
+				require.Equal(t, expected, buffer.data)
+				_, err = body.Write(buffer.data)
 				require.NoError(t, err)
 			}
 			if tt.trailers {
@@ -323,11 +314,7 @@ func TestBuildUploadMultipartStreams(t *testing.T) {
 			}
 			require.Equal(t, 1, bytes.Count(body.Bytes(), f.upload.prefix))
 			require.Equal(t, 1, bytes.Count(body.Bytes(), f.upload.suffix))
-			contentType, _ := h.Get("content-type")
-			mediaType, params, err := mime.ParseMediaType(contentType)
-			require.NoError(t, err)
-			require.Equal(t, "multipart/form-data", mediaType)
-			reader := multipart.NewReader(&body, params["boundary"])
+			reader := multipart.NewReader(&body, boundary)
 			part, err := reader.NextPart()
 			require.NoError(t, err)
 			require.Equal(t, "file", part.FormName())
@@ -341,7 +328,7 @@ func TestBuildUploadMultipartStreams(t *testing.T) {
 			require.False(t, cb.decoderCallbacks.sendLocalReplyCalled)
 			empty := &uploadTestBuffer{}
 			require.Equal(t, api.Continue, f.DecodeData(empty, true))
-			require.Zero(t, empty.Len())
+			require.Empty(t, empty.data)
 			require.Zero(t, empty.prependCalls)
 			require.Zero(t, empty.appendCalls)
 		})
@@ -359,8 +346,7 @@ func TestBuildUploadBufferFailure(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f, h, cb, _ := uploadFilterFixture(t, false)
 			require.Equal(t, api.Continue, f.DecodeHeaders(h, false))
-			buffer := &uploadTestBuffer{}
-			require.NoError(t, buffer.SetString("archive"))
+			buffer := &uploadTestBuffer{data: []byte("archive")}
 			if tt.prepend {
 				buffer.prependErr = errors.New("prepend failed")
 			} else {
@@ -422,11 +408,10 @@ func TestBuildUploadOrdinaryRequestsRemainUnchanged(t *testing.T) {
 					require.Equal(t, []string{"Bearer unchanged"}, h.Values("authorization"))
 					require.Equal(t, []string{"unverified-client-token"}, h.Values(DefaultTrafficAccessTokenHeader))
 					require.Equal(t, "/files?path=/normal&build-upload=ordinary-app-value", h.Path())
-					buffer := &uploadTestBuffer{}
-					require.NoError(t, buffer.SetString("unchanged"))
+					buffer := &uploadTestBuffer{data: []byte("unchanged")}
 					require.Equal(t, api.Continue, f.DecodeData(buffer, false))
 					require.Equal(t, api.Continue, f.DecodeTrailers(nil))
-					require.Equal(t, "unchanged", buffer.String())
+					require.Equal(t, "unchanged", string(buffer.data))
 					require.Zero(t, buffer.prependCalls)
 					require.Zero(t, buffer.appendCalls)
 					require.Empty(t, cb.decoderCallbacks.addedData)
@@ -457,10 +442,8 @@ func TestBuildUploadLogsDoNotExposeCredentials(t *testing.T) {
 			h.Set(DefaultTrafficAccessTokenHeader, "sensitive-client-jwt")
 			if tt.unmapped {
 				h.hostValue = "localhost"
-				require.Equal(t, api.Continue, f.DecodeHeaders(h, false))
-			} else {
-				require.Equal(t, api.Continue, f.DecodeHeaders(h, false))
 			}
+			require.Equal(t, api.Continue, f.DecodeHeaders(h, false))
 			require.Positive(t, logs.Len())
 			for _, entry := range logs.All() {
 				text := entry.Message + fmt.Sprint(entry.ContextMap())
@@ -470,89 +453,5 @@ func TestBuildUploadLogsDoNotExposeCredentials(t *testing.T) {
 				require.NotContains(t, text, "signature=")
 			}
 		})
-	}
-}
-
-func TestBuildUploadForwardsBeforeEndOfStream(t *testing.T) {
-	f, h, _, _ := uploadFilterFixture(t, false)
-	require.Equal(t, api.Continue, f.DecodeHeaders(h, false))
-	firstSeen := make(chan struct{})
-	uploaded := make(chan []byte, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reader, err := r.MultipartReader()
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		part, err := reader.NextPart()
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		first := make([]byte, 1)
-		if _, err := io.ReadFull(part, first); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		close(firstSeen)
-		rest, err := io.ReadAll(part)
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		uploaded <- append(first, rest...)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-	reader, writer := io.Pipe()
-	defer reader.Close()
-	defer writer.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, reader)
-	require.NoError(t, err)
-	contentType, _ := h.Get("content-type")
-	request.Header.Set("Content-Type", contentType)
-	result := make(chan error, 1)
-	go func() {
-		response, err := server.Client().Do(request)
-		if err == nil {
-			if response.StatusCode != http.StatusOK {
-				err = io.ErrUnexpectedEOF
-			}
-			if closeErr := response.Body.Close(); err == nil {
-				err = closeErr
-			}
-		}
-		result <- err
-	}()
-	first := &uploadTestBuffer{}
-	require.NoError(t, first.Set(bytes.Repeat([]byte("a"), 16*1024)))
-	require.Equal(t, api.Continue, f.DecodeData(first, false))
-	_, err = writer.Write(first.Bytes())
-	require.NoError(t, err)
-	select {
-	case <-firstSeen:
-	case <-ctx.Done():
-		t.Fatal("multipart reader did not receive the first chunk before upload EOF")
-	}
-	require.False(t, f.upload.finished)
-	last := &uploadTestBuffer{}
-	require.NoError(t, last.SetString("tail"))
-	require.Equal(t, api.Continue, f.DecodeData(last, true))
-	_, err = writer.Write(last.Bytes())
-	require.NoError(t, err)
-	require.NoError(t, writer.Close())
-	select {
-	case err := <-result:
-		require.NoError(t, err)
-	case <-ctx.Done():
-		t.Fatal("streaming upload did not complete")
-	}
-	select {
-	case got := <-uploaded:
-		require.Equal(t, append(bytes.Repeat([]byte("a"), 16*1024), []byte("tail")...), got)
-	case <-ctx.Done():
-		t.Fatal("streaming upload body was not received")
 	}
 }

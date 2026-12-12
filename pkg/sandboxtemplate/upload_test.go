@@ -23,6 +23,27 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestValidCopySource(t *testing.T) {
+	for _, tt := range []struct {
+		src   string
+		valid bool
+	}{
+		{src: ""},
+		{src: "/src"},
+		{src: ".."},
+		{src: "../src"},
+		{src: "dir/../../src"},
+		{src: ".", valid: true},
+		{src: "src", valid: true},
+		{src: "dir/../src", valid: true},
+		{src: "..data", valid: true},
+	} {
+		t.Run(tt.src, func(t *testing.T) {
+			assert.Equal(t, tt.valid, ValidCopySource(tt.src))
+		})
+	}
+}
+
 func TestUploadFilesHash(t *testing.T) {
 	for _, tt := range []struct {
 		name, hash string

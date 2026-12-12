@@ -271,16 +271,19 @@ type Infrastructure interface {
 	SelectSucceededCheckpoints(ctx context.Context, opts SelectSucceededCheckpointsOptions) ([]CheckpointInfo, error)
 	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions) (Sandbox, ClaimMetrics, error)
 	CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (Sandbox, CloneMetrics, error)
-	CreateTemplateBuild(ctx context.Context, opts CreateTemplateBuildOptions) (TemplateBuild, error)
+	CreateTemplateBuild(ctx context.Context, opts CreateTemplateBuildOptions) error
 	// SupersedeTemplateBuilds requests the deletion of active Drafts created
 	// strictly before KeepBuildID under the same template name; the
 	// ownerReference garbage collection releases their build sandboxes.
 	SupersedeTemplateBuilds(ctx context.Context, opts SupersedeTemplateBuildsOptions) error
 	GetTemplateBuild(ctx context.Context, opts GetTemplateBuildOptions) (TemplateBuild, error)
-	SubmitTemplateBuild(ctx context.Context, opts SubmitTemplateBuildOptions) (TemplateBuild, error)
-	// ResolveTemplateBuild returns the Ready Build selected by name or pinned by
-	// ID; nil means no such Build, and a not-found error means none is Ready.
-	ResolveTemplateBuild(ctx context.Context, opts ResolveTemplateBuildOptions) (*TemplateBuild, error)
+	SubmitTemplateBuild(ctx context.Context, opts SubmitTemplateBuildOptions) error
+	// FindReadyTemplateBuild looks up one Build by ID. It returns nil for an
+	// absent Build and a not-found error for an existing, undeliverable Build.
+	FindReadyTemplateBuild(ctx context.Context, namespace, buildID string) (*TemplateBuild, error)
+	// ListTemplateBuildCandidates returns lightweight observations for all Builds
+	// of the named template, including Builds that cannot be delivered.
+	ListTemplateBuildCandidates(ctx context.Context, namespace, name string) ([]TemplateBuildCandidate, error)
 	// PrepareBuildSandboxForUpload selects the template name's active Draft, waits for
 	// its placeholder sandbox, binds its execution identity, and prepares its runtime token.
 	PrepareBuildSandboxForUpload(ctx context.Context, namespace, name, token string) (Sandbox, error)

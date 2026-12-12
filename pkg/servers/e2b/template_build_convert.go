@@ -38,8 +38,8 @@ import (
 // convertedBuild is the protocol-neutral recipe submitted to Manager. Image
 // is always non-empty.
 type convertedBuild struct {
-	Image        string
-	BuildOptions agentsv1alpha1.SandboxTemplateBuildOptions
+	Image string
+	Steps []agentsv1alpha1.TemplateBuildStep
 }
 
 // buildCursor is the effective WORKDIR, USER, and ENV context of the E2B DSL.
@@ -102,12 +102,10 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 			if expandedBytes > maxTemplateRequestBytes {
 				return nil, badRequest("expanded build input exceeds the size limit")
 			}
-			converted.BuildOptions.Steps = append(converted.BuildOptions.Steps, agentsv1alpha1.TemplateBuildStep{Command: ptr.To(cursor.command(step.Args[0], user))})
+			converted.Steps = append(converted.Steps, agentsv1alpha1.TemplateBuildStep{Command: ptr.To(cursor.command(step.Args[0], user))})
 		case "COPY":
-			if len(step.Args) < 2 || len(step.Args) > 4 {
-				return nil, badRequest("steps[%d].args must carry [relative source, destination, user?, octal mode?]", i)
-			}
-			if !validCopySource(step.Args[0]) || step.Args[1] == "" {
+			if len(step.Args) < 2 || len(step.Args) > 4 ||
+				!sandboxtemplate.ValidCopySource(step.Args[0]) || step.Args[1] == "" {
 				return nil, badRequest("steps[%d].args must carry [relative source, destination, user?, octal mode?]", i)
 			}
 			if !sandboxtemplate.ValidFilesHash(step.FilesHash) {
@@ -136,7 +134,7 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 			if expandedBytes > maxTemplateRequestBytes {
 				return nil, badRequest("expanded build input exceeds the size limit")
 			}
-			converted.BuildOptions.Steps = append(converted.BuildOptions.Steps, agentsv1alpha1.TemplateBuildStep{Copy: copy})
+			converted.Steps = append(converted.Steps, agentsv1alpha1.TemplateBuildStep{Copy: copy})
 		case "WORKDIR":
 			if len(step.Args) != 1 || !path.IsAbs(step.Args[0]) {
 				return nil, badRequest("steps[%d].args must carry one absolute path", i)
@@ -170,11 +168,6 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 		return nil, badRequest("expanded build input exceeds the size limit")
 	}
 	return converted, nil
-}
-
-// validCopySource confines COPY sources to the uploaded context.
-func validCopySource(src string) bool {
-	return src != "" && !path.IsAbs(src) && !strings.HasPrefix(path.Clean(src)+"/", "../")
 }
 
 func convertBuildBase(fromImage, fromTemplate *string) (string, *web.ApiError) {
