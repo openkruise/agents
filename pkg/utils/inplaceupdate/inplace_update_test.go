@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -2989,6 +2990,98 @@ func TestCheckResizeQoSChange(t *testing.T) {
 			wantChanged: false,
 		},
 		{
+			name: "no QoS change - skipped memory request keeps the pod Guaranteed",
+			box: &agentsv1alpha1.Sandbox{
+				Spec: agentsv1alpha1.SandboxSpec{
+					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+						Template: &corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{
+									Name: "main",
+									Resources: corev1.ResourceRequirements{
+										Requests: corev1.ResourceList{
+											corev1.ResourceCPU:    resource.MustParse("500m"),
+											corev1.ResourceMemory: resource.MustParse("128Mi"),
+										},
+										Limits: corev1.ResourceList{
+											corev1.ResourceCPU:    resource.MustParse("500m"),
+											corev1.ResourceMemory: resource.MustParse("256Mi"),
+										},
+									},
+								}},
+							},
+						},
+					},
+				},
+			},
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name: "main",
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("250m"),
+								corev1.ResourceMemory: resource.MustParse("256Mi"),
+							},
+							Limits: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("250m"),
+								corev1.ResourceMemory: resource.MustParse("256Mi"),
+							},
+						},
+					}},
+				},
+			},
+			wantOrig:    corev1.PodQOSGuaranteed,
+			wantUpdated: corev1.PodQOSGuaranteed,
+			wantChanged: false,
+		},
+		{
+			name: "QoS changes from Burstable to Guaranteed - skipped memory request equals the limit",
+			box: &agentsv1alpha1.Sandbox{
+				Spec: agentsv1alpha1.SandboxSpec{
+					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+						Template: &corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{
+									Name: "main",
+									Resources: corev1.ResourceRequirements{
+										Requests: corev1.ResourceList{
+											corev1.ResourceCPU:    resource.MustParse("500m"),
+											corev1.ResourceMemory: resource.MustParse("128Mi"),
+										},
+										Limits: corev1.ResourceList{
+											corev1.ResourceCPU:    resource.MustParse("500m"),
+											corev1.ResourceMemory: resource.MustParse("256Mi"),
+										},
+									},
+								}},
+							},
+						},
+					},
+				},
+			},
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name: "main",
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("250m"),
+								corev1.ResourceMemory: resource.MustParse("256Mi"),
+							},
+							Limits: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("500m"),
+								corev1.ResourceMemory: resource.MustParse("256Mi"),
+							},
+						},
+					}},
+				},
+			},
+			wantOrig:    corev1.PodQOSBurstable,
+			wantUpdated: corev1.PodQOSGuaranteed,
+			wantChanged: true,
+		},
+		{
 			name: "QoS changes from Burstable to Guaranteed",
 			box: &agentsv1alpha1.Sandbox{
 				Spec: agentsv1alpha1.SandboxSpec{
@@ -3166,6 +3259,89 @@ func TestCheckMemoryDownscale(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestDefaultBuildResizeContainers_NeverLowersMemory(t *testing.T) {
+	list := func(cpu, memory string) corev1.ResourceList {
+		return corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse(cpu),
+			corev1.ResourceMemory: resource.MustParse(memory),
+		}
+	}
+	tests := []struct {
+		name     string
+		live     corev1.ResourceRequirements
+		template corev1.ResourceRequirements
+		want     corev1.ResourceRequirements
+	}{
+		{
+			name:     "cpu upscale is applied, memory downscale is skipped",
+			live:     corev1.ResourceRequirements{Requests: list("100m", "256Mi"), Limits: list("200m", "512Mi")},
+			template: corev1.ResourceRequirements{Requests: list("500m", "128Mi"), Limits: list("1", "256Mi")},
+			want:     corev1.ResourceRequirements{Requests: list("500m", "256Mi"), Limits: list("1", "512Mi")},
+		},
+		{
+			name:     "memory limit upscale is applied, memory request downscale is skipped",
+			live:     corev1.ResourceRequirements{Requests: list("100m", "256Mi"), Limits: list("200m", "512Mi")},
+			template: corev1.ResourceRequirements{Requests: list("100m", "128Mi"), Limits: list("200m", "1Gi")},
+			want:     corev1.ResourceRequirements{Requests: list("100m", "256Mi"), Limits: list("200m", "1Gi")},
+		},
+		{
+			name:     "memory request upscale is applied, memory limit downscale is skipped",
+			live:     corev1.ResourceRequirements{Requests: list("100m", "128Mi"), Limits: list("200m", "512Mi")},
+			template: corev1.ResourceRequirements{Requests: list("100m", "256Mi"), Limits: list("200m", "256Mi")},
+			want:     corev1.ResourceRequirements{Requests: list("100m", "256Mi"), Limits: list("200m", "512Mi")},
+		},
+		{
+			name:     "new memory limit is not below the kept request",
+			live:     corev1.ResourceRequirements{Requests: list("100m", "256Mi")},
+			template: corev1.ResourceRequirements{Requests: list("100m", "128Mi"), Limits: list("200m", "200Mi")},
+			want:     corev1.ResourceRequirements{Requests: list("100m", "256Mi"), Limits: list("200m", "256Mi")},
+		},
+		{
+			name:     "memory stays out of the patch when the template does not set it",
+			live:     corev1.ResourceRequirements{Requests: list("100m", "256Mi"), Limits: list("200m", "512Mi")},
+			template: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("150m")}},
+			want:     corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("150m")}},
+		},
+		{
+			name:     "memory upscale is applied",
+			live:     corev1.ResourceRequirements{Requests: list("100m", "256Mi"), Limits: list("200m", "512Mi")},
+			template: corev1.ResourceRequirements{Requests: list("500m", "512Mi"), Limits: list("1", "1Gi")},
+			want:     corev1.ResourceRequirements{Requests: list("500m", "512Mi"), Limits: list("1", "1Gi")},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			box := &agentsv1alpha1.Sandbox{
+				Spec: agentsv1alpha1.SandboxSpec{
+					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+						Template: &corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Resources: tt.template}}},
+						},
+					},
+				},
+			}
+			original := box.DeepCopy()
+
+			got := DefaultBuildResizeContainers(InPlaceUpdateOptions{
+				Box: box,
+				Pod: &corev1.Pod{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Resources: tt.live}}},
+				},
+			})
+
+			want := []corev1.Container{{Name: "main", Resources: tt.want}}
+			if !equality.Semantic.DeepEqual(got, want) {
+				t.Errorf("resize containers = %+v, want %+v", got, want)
+			}
+			// The sandbox comes from the informer cache and must not be modified.
+			if !equality.Semantic.DeepEqual(box, original) {
+				t.Errorf("sandbox template was modified: %+v", box.Spec.Template.Spec.Containers)
 			}
 		})
 	}
