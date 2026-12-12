@@ -65,9 +65,16 @@ func (sc *Controller) registerRoutes() {
 	registerE2BRoute(sc, http.MethodPost, "/sandboxes/{sandboxID}/timeout", sc.SetSandboxTimeout, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodPost, "/sandboxes/{sandboxID}/snapshots", sc.CreateSnapshot, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodGet, "/snapshots", sc.ListSnapshots, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPost, "/v3/templates", sc.ReserveTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPost, "/v2/templates/{templateID}/builds/{buildID}", sc.SubmitTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/templates/{templateID}/builds/{buildID}/status", sc.GetTemplateBuildStatus, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/templates/{templateID}/files/{hash}", sc.GetTemplateFileUpload, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodGet, "/templates", sc.ListTemplates, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/v2/templates", sc.ListTemplatesV2, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/v2/templates/{templateID}", sc.GetTemplateV2, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodGet, "/templates/{templateID}", sc.GetTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodDelete, "/templates/{templateID}", sc.DeleteTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/templates/aliases/{alias}", sc.GetTemplateAlias, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodGet, "/browser/{sandboxID}/json/version", sc.BrowserUse, sc.CheckBusinessReady, sc.CheckApiKey)
 
 	// Volume management endpoints, opt-in via --e2b-enable-volume-api.

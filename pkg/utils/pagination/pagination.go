@@ -164,6 +164,12 @@ func encodeCursorToken(key, id string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
+// ValidStableToken reports whether a token was encoded in the stable cursor format.
+func ValidStableToken(token string) bool {
+	_, ok := decodeCursorToken(token)
+	return ok
+}
+
 func decodeCursorToken(token string) (cursorToken, bool) {
 	raw, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {

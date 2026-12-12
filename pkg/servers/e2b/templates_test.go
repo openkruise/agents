@@ -168,6 +168,26 @@ func TestDeleteTemplate(t *testing.T) {
 			expectStatus: http.StatusNoContent,
 		},
 		{
+			name:          "legacy non-DNS checkpoint ID",
+			templateID:    "legacy.checkpoint",
+			setupTemplate: true,
+			user:          user,
+			expectStatus:  http.StatusNoContent,
+		},
+		{
+			name:         "legacy non-DNS missing ID remains idempotent",
+			templateID:   "missing.checkpoint",
+			user:         user,
+			expectStatus: http.StatusNoContent,
+		},
+		{
+			name:          "reserved catalog name remains legacy checkpoint",
+			templateID:    "tags",
+			setupTemplate: true,
+			user:          user,
+			expectStatus:  http.StatusNoContent,
+		},
+		{
 			name:          "template not found",
 			templateID:    "test-tmpl-not-found",
 			setupTemplate: false,
@@ -342,7 +362,7 @@ func TestListTemplates(t *testing.T) {
 					assert.True(t, tmpl.Public)
 					assert.NotEmpty(t, tmpl.Aliases)
 					assert.NotEmpty(t, tmpl.Names)
-					assert.Equal(t, "0.1.1", tmpl.EnvdVersion)
+					assert.Equal(t, "0.2.10", tmpl.EnvdVersion)
 					assert.NotEmpty(t, tmpl.BuildStatus)
 				}
 				assert.True(t, templateNames["test-pool-1"])
@@ -684,7 +704,7 @@ func TestGetTemplate(t *testing.T) {
 
 				build := template.Builds[0]
 				assert.Equal(t, "test-tmpl-get", build.BuildID)
-				assert.Equal(t, "0.1.1", build.EnvdVersion)
+				assert.Equal(t, "0.2.10", build.EnvdVersion)
 				assert.NotEmpty(t, build.Status)
 				assert.True(t, build.CPUCount >= 0)
 				assert.True(t, build.MemoryMB >= 0)

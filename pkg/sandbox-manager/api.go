@@ -138,17 +138,19 @@ func (m *SandboxManager) ClaimSandbox(ctx context.Context, opts ClaimSandboxOpti
 	// sandbox-manager handles every instance it claims, so it owns their metrics.
 	infraOpts.ControlPlaneSource = v1alpha1.SandboxSourceE2B
 
-	hasTemplate, err := m.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: infraOpts.Namespace, Name: infraOpts.Template})
-	if err != nil {
-		log.Error(err, "failed to check template existence", "template", infraOpts.Template)
-		incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
-		return nil, managererrors.WrapError(managererrors.ErrorInternal, err, "failed to check template %s", infraOpts.Template)
-	}
-	if !hasTemplate {
-		// A failure before binding only feeds the legacy request metric; it produces no
-		// instance claim event.
-		incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
-		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", infraOpts.Template)
+	if infraOpts.TemplateBuild == nil {
+		hasTemplate, err := m.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: infraOpts.Namespace, Name: infraOpts.Template})
+		if err != nil {
+			log.Error(err, "failed to check template existence", "template", infraOpts.Template)
+			incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
+			return nil, managererrors.WrapError(managererrors.ErrorInternal, err, "failed to check template %s", infraOpts.Template)
+		}
+		if !hasTemplate {
+			// A failure before binding only feeds the legacy request metric; it produces no
+			// instance claim event.
+			incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
+			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", infraOpts.Template)
+		}
 	}
 	sandbox, claimMetrics, err := m.infra.ClaimSandbox(ctx, infraOpts)
 	recordSandboxCreations(claimMetrics.CreationResults)

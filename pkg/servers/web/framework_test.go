@@ -171,6 +171,24 @@ func TestRegisterRoute(t *testing.T) {
 			checkBody:          helloChecker,
 		},
 		{
+			name:   "Accepted with explicit empty body",
+			method: "POST", path: "/build", requestMethod: "POST", requestPath: "/build",
+			expectedStatusCode: http.StatusAccepted,
+			handler: func(r *http.Request) (ApiResponse[string], *ApiError) {
+				return ApiResponse[string]{Code: http.StatusAccepted, Body: "must not be encoded", EmptyBody: true, Headers: map[string]string{"X-Build": "accepted"}}, nil
+			},
+			checkBody: func(t *testing.T, body string, err ApiError) { assert.Empty(t, body) },
+		},
+		{
+			name:   "No content without explicit empty body",
+			method: "POST", path: "/build", requestMethod: "POST", requestPath: "/build",
+			expectedStatusCode: http.StatusNoContent,
+			handler: func(r *http.Request) (ApiResponse[string], *ApiError) {
+				return ApiResponse[string]{Code: http.StatusNoContent, Body: "must not be encoded"}, nil
+			},
+			checkBody: func(t *testing.T, body string, err ApiError) { assert.Empty(t, body) },
+		},
+		{
 			name:               "panics",
 			method:             "GET",
 			path:               "/panic",
@@ -208,6 +226,11 @@ func TestRegisterRoute(t *testing.T) {
 
 			// Serve the request
 			mux.ServeHTTP(w, req)
+			if tt.name == "Accepted with explicit empty body" {
+				assert.Equal(t, "accepted", w.Header().Get("X-Build"))
+				assert.NotEmpty(t, w.Header().Get("X-Request-ID"))
+				assert.Zero(t, w.Body.Len())
+			}
 
 			// Check the status code
 			if tt.name == "Route not found - too many slashes" {

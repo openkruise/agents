@@ -117,7 +117,7 @@ func (sc *Controller) convertToE2BSandbox(sbx infra.Sandbox, accessToken, domain
 		SandboxID:       sbx.GetSandboxID(),
 		TemplateID:      sbx.GetTemplate(),
 		Domain:          domain,
-		EnvdVersion:     "0.2.10",
+		EnvdVersion:     envdVersion,
 		EnvdAccessToken: accessToken,
 		// TrafficAccessToken is the transient access token minted during claim or
 		// clone; it is empty unless the sandbox opted into access-token issuance, so

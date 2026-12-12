@@ -71,22 +71,20 @@ func TestConvertBuildRecipeSDK256WireFixture(t *testing.T) {
 			fixture: sdk256ImageRecipe,
 			expected: &convertedBuild{
 				Image: "python:3.12-slim",
-				BuildOptions: agentsv1alpha1.SandboxTemplateBuildOptions{
-					Steps: expectedBuildSteps(
-						agentsv1alpha1.TemplateBuildCommand{
-							Command: "python -m pip install numpy && python -m pip install pandas",
-							User:    "agent",
-							Cwd:     "/app",
-							Env:     map[string]string{"MODE": "build", "PORT": "8080"},
-						},
-						agentsv1alpha1.TemplateBuildCommand{
-							Command: "echo forced",
-							User:    "root",
-							Cwd:     "/app",
-							Env:     map[string]string{"MODE": "build", "PORT": "8080"},
-						},
-					),
-				},
+				Steps: expectedBuildSteps(
+					agentsv1alpha1.TemplateBuildCommand{
+						Command: "python -m pip install numpy && python -m pip install pandas",
+						User:    "agent",
+						Cwd:     "/app",
+						Env:     map[string]string{"MODE": "build", "PORT": "8080"},
+					},
+					agentsv1alpha1.TemplateBuildCommand{
+						Command: "echo forced",
+						User:    "root",
+						Cwd:     "/app",
+						Env:     map[string]string{"MODE": "build", "PORT": "8080"},
+					},
+				),
 			},
 			check: func(t *testing.T, request models.TemplateBuildStartV2) {
 				require.Len(t, request.Steps, 5)
@@ -99,9 +97,7 @@ func TestConvertBuildRecipeSDK256WireFixture(t *testing.T) {
 			fixture: sdk256GlobalForceRecipe,
 			expected: &convertedBuild{
 				Image: "python:3.12-slim",
-				BuildOptions: agentsv1alpha1.SandboxTemplateBuildOptions{
-					Steps: expectedBuildSteps(agentsv1alpha1.TemplateBuildCommand{Command: "echo hello"}),
-				},
+				Steps: expectedBuildSteps(agentsv1alpha1.TemplateBuildCommand{Command: "echo hello"}),
 			},
 			check: func(t *testing.T, request models.TemplateBuildStartV2) {
 				assert.True(t, request.Force)
@@ -133,18 +129,12 @@ func TestTemplateBuildStartV2TreatsRegistryNullAsAbsent(t *testing.T) {
 
 	converted, apiErr := convertBuildRecipe(request)
 	require.Nil(t, apiErr)
-	assert.Equal(t, &convertedBuild{
-		Image:        "image",
-		BuildOptions: agentsv1alpha1.SandboxTemplateBuildOptions{},
-	}, converted)
+	assert.Equal(t, &convertedBuild{Image: "image"}, converted)
 
 	request.FromImageRegistry = json.RawMessage(` null `)
 	converted, apiErr = convertBuildRecipe(request)
 	require.Nil(t, apiErr)
-	assert.Equal(t, &convertedBuild{
-		Image:        "image",
-		BuildOptions: agentsv1alpha1.SandboxTemplateBuildOptions{},
-	}, converted)
+	assert.Equal(t, &convertedBuild{Image: "image"}, converted)
 }
 
 func TestConvertBuildRecipeFolding(t *testing.T) {
@@ -167,12 +157,10 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			},
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
-				BuildOptions: agentsv1alpha1.SandboxTemplateBuildOptions{
-					Steps: expectedBuildSteps(
-						agentsv1alpha1.TemplateBuildCommand{Command: "echo default", User: "agent", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
-						agentsv1alpha1.TemplateBuildCommand{Command: "apt-get update", User: "root", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
-					),
-				},
+				Steps: expectedBuildSteps(
+					agentsv1alpha1.TemplateBuildCommand{Command: "echo default", User: "agent", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
+					agentsv1alpha1.TemplateBuildCommand{Command: "apt-get update", User: "root", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
+				),
 			},
 		},
 		{
@@ -188,12 +176,10 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			},
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
-				BuildOptions: agentsv1alpha1.SandboxTemplateBuildOptions{
-					Steps: expectedBuildSteps(
-						agentsv1alpha1.TemplateBuildCommand{Command: "echo build", Env: map[string]string{"MODE": "build"}},
-						agentsv1alpha1.TemplateBuildCommand{Command: "echo run", Env: map[string]string{"MODE": "run"}},
-					),
-				},
+				Steps: expectedBuildSteps(
+					agentsv1alpha1.TemplateBuildCommand{Command: "echo build", Env: map[string]string{"MODE": "build"}},
+					agentsv1alpha1.TemplateBuildCommand{Command: "echo run", Env: map[string]string{"MODE": "run"}},
+				),
 			},
 		},
 		{
@@ -209,9 +195,7 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			},
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
-				BuildOptions: agentsv1alpha1.SandboxTemplateBuildOptions{
-					Steps: expectedBuildSteps(agentsv1alpha1.TemplateBuildCommand{Command: "prepare"}),
-				},
+				Steps: expectedBuildSteps(agentsv1alpha1.TemplateBuildCommand{Command: "prepare"}),
 			},
 		},
 	}
@@ -237,8 +221,8 @@ func TestConvertBuildRecipeCopiesCommandEnvironment(t *testing.T) {
 	converted, apiErr := convertBuildRecipe(request)
 	require.Nil(t, apiErr)
 
-	converted.BuildOptions.Steps[0].Command.Env["MODE"] = "changed"
-	assert.Equal(t, "build", converted.BuildOptions.Steps[1].Command.Env["MODE"])
+	converted.Steps[0].Command.Env["MODE"] = "changed"
+	assert.Equal(t, "build", converted.Steps[1].Command.Env["MODE"])
 }
 
 func TestConvertBuildRecipeRejects(t *testing.T) {
@@ -284,11 +268,11 @@ func TestConvertBuildRecipeRejects(t *testing.T) {
 			wantMessage: "fromImageRegistry",
 		},
 		{
-			name: "COPY is rejected",
+			name: "COPY without files hash is rejected",
 			request: valid(func(r *models.TemplateBuildStartV2) {
 				r.Steps = []models.TemplateStep{{Type: "COPY", Args: []string{"src", "dst"}}}
 			}),
-			wantMessage: `type "COPY" is not supported`,
+			wantMessage: "filesHash",
 		},
 		{
 			name: "ADD is rejected",

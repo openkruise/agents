@@ -90,17 +90,6 @@ type executionSession struct {
 	containerID string
 }
 
-func businessContainer(template *corev1.PodTemplateSpec) *corev1.Container {
-	if template != nil {
-		for i := range template.Spec.Containers {
-			if template.Spec.Containers[i].Name == buildContainerName {
-				return &template.Spec.Containers[i]
-			}
-		}
-	}
-	return nil
-}
-
 func (r *Reconciler) reconcileBuild(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
 	condition := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
 	if condition != nil && condition.Reason == buildReasonProvisioned {
@@ -109,7 +98,7 @@ func (r *Reconciler) reconcileBuild(ctx context.Context, version *api.SandboxTem
 	if condition != nil && !time.Now().Before(r.buildDeadline(condition)) {
 		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonTimeout, "The total build execution budget expired.")
 	}
-	if businessContainer(version.Spec.Template) == nil {
+	if template.BusinessContainer(version.Spec.Template) == nil {
 		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonInvalidDefinition, "The business runtime container is missing.")
 	}
 	// The pre-execution waits — sandbox binding, image binding, and image
@@ -250,7 +239,7 @@ func (r *Reconciler) executionReady(ctx context.Context, version *api.SandboxTem
 		return nil, nil, errExecutionInterrupted
 	}
 	session.sandboxUID = box.UID
-	container, definition := businessContainer(box.Spec.Template), businessContainer(version.Spec.Template)
+	container, definition := template.BusinessContainer(box.Spec.Template), template.BusinessContainer(version.Spec.Template)
 	if container == nil || definition == nil {
 		return nil, nil, errExecutionInterrupted
 	}
@@ -609,7 +598,7 @@ func (r *Reconciler) bindBuildRuntime(ctx context.Context, session *executionSes
 		if err != nil {
 			return false, err
 		}
-		container, definition := businessContainer(current.Spec.Template), businessContainer(version.Spec.Template)
+		container, definition := template.BusinessContainer(current.Spec.Template), template.BusinessContainer(version.Spec.Template)
 		if container == nil || definition == nil {
 			return false, errExecutionInterrupted
 		}
@@ -647,7 +636,7 @@ func (r *Reconciler) bindBuildRuntime(ctx context.Context, session *executionSes
 
 func (r *Reconciler) executeSteps(ctx context.Context, session *executionSession, version *api.SandboxTemplate, box *api.Sandbox) error {
 	logger := logf.FromContext(ctx).WithValues("sandbox", client.ObjectKey{Namespace: session.namespace, Name: session.versionName})
-	image := businessContainer(box.Spec.Template).Image
+	image := template.BusinessContainer(box.Spec.Template).Image
 	revision, err := buildRevision(box)
 	if err != nil {
 		return err
@@ -787,7 +776,7 @@ func (r *Reconciler) runCapture(ctx context.Context, version *api.SandboxTemplat
 		logf.FromContext(ctx).Info("waiting for recorded build execution identity")
 		return ctrl.Result{RequeueAfter: retryInterval}, nil
 	}
-	definition := businessContainer(version.Spec.Template)
+	definition := template.BusinessContainer(version.Spec.Template)
 	if definition == nil {
 		return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonCaptureConflict, "The business runtime definition is missing.")
 	}
@@ -799,7 +788,7 @@ func (r *Reconciler) runCapture(ctx context.Context, version *api.SandboxTemplat
 		}
 		return ctrl.Result{}, err
 	}
-	if businessContainer(box.Spec.Template) == nil {
+	if template.BusinessContainer(box.Spec.Template) == nil {
 		return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonCaptureConflict, "The provisioned business runtime is missing.")
 	}
 	revision, err := buildRevision(box)
