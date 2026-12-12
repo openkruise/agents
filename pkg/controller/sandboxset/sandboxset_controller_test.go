@@ -41,6 +41,7 @@ import (
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
 	utestutils "github.com/openkruise/agents/pkg/utils/testutils"
 )
@@ -1628,6 +1629,184 @@ func TestSandboxTemplateToSandboxSets(t *testing.T) {
 				Build()
 			r := &Reconciler{Client: c}
 			assert.ElementsMatch(t, tt.expected, r.sandboxTemplateToSandboxSets(context.Background(), tpl))
+		})
+	}
+}
+
+// The scale-up count must include each sandbox exactly once, whether the
+// listed sandboxes or the dirty creates read from the expectations contain it.
+// The first case reproduces the over-create; the others guard against counting
+// a listed create twice or letting it block scale-down or requeue.
+func TestReconcile_DirtyCreatesCountedOnce(t *testing.T) {
+	utestutils.InitLogOutput()
+	tests := []struct {
+		name     string
+		replicas int32
+		// observeDuringList hides available-1 from the List and observes its
+		// create, as the event handler does when the cache delivers the sandbox
+		// after the reconciler listed.
+		observeDuringList bool
+		// pendingCreate is another expected create, either not in the cache yet or
+		// one of the failed sandboxes.
+		pendingCreate  string
+		createFailed   int32
+		oldRevision    bool
+		expectTotal    int
+		expectReplicas int32
+		expectRequeue  bool
+	}{
+		{
+			name:              "create observed during the list is still counted",
+			replicas:          2,
+			observeDuringList: true,
+			expectTotal:       2,
+			expectReplicas:    2,
+		},
+		{
+			name:              "create observed during the list blocks scale down",
+			replicas:          1,
+			observeDuringList: true,
+			expectTotal:       2,
+			expectReplicas:    2,
+		},
+		{
+			name:              "create observed during the list delays rolling update until the next reconcile",
+			replicas:          2,
+			observeDuringList: true,
+			oldRevision:       true,
+			expectTotal:       2,
+			expectReplicas:    2,
+		},
+		{
+			name:           "listed dirty create is counted once",
+			replicas:       3,
+			expectTotal:    3,
+			expectReplicas: 2,
+		},
+		{
+			name:           "listed dirty create is not counted twice on scale down",
+			replicas:       1,
+			expectTotal:    1,
+			expectReplicas: 2,
+		},
+		{
+			name:           "unlisted dirty create is counted once",
+			replicas:       4,
+			pendingCreate:  "pending-0",
+			expectTotal:    3,
+			expectReplicas: 3,
+			expectRequeue:  true,
+		},
+		{
+			name:           "listed dead create is not counted",
+			replicas:       2,
+			pendingCreate:  "failed-2",
+			createFailed:   1,
+			expectTotal:    2,
+			expectReplicas: 2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			var hideDuringList, controllerKey string
+			k8sClient := fake.NewClientBuilder().WithScheme(testScheme).
+				WithStatusSubresource(&v1alpha1.SandboxSet{}, &v1alpha1.Sandbox{}).
+				WithLists(&v1alpha1.SandboxSetList{}, &v1alpha1.SandboxList{}).
+				WithIndex(&v1alpha1.Sandbox{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if err := c.List(ctx, list, opts...); err != nil {
+							return err
+						}
+						sbxList, ok := list.(*v1alpha1.SandboxList)
+						if !ok || hideDuringList == "" {
+							return nil
+						}
+						kept := sbxList.Items[:0]
+						for _, sbx := range sbxList.Items {
+							if sbx.Name != hideDuringList {
+								kept = append(kept, sbx)
+							}
+						}
+						sbxList.Items = kept
+						scaleUpExpectation.ObserveScale(controllerKey, expectations.Create, hideDuringList)
+						hideDuringList = ""
+						return nil
+					},
+				}).
+				Build()
+
+			sbs := getSandboxSet(tt.replicas)
+			maxUnavailable := intstrutil.FromString("100%")
+			sbs.Spec.ScaleStrategy.MaxUnavailable = &maxUnavailable
+			if tt.oldRevision {
+				// Permit rollout deletion even while the list omits one replica.
+				sbs.Spec.UpdateStrategy.MaxUnavailable = &maxUnavailable
+			}
+			require.NoError(t, k8sClient.Create(ctx, sbs))
+			reconciler := &Reconciler{
+				Client:   k8sClient,
+				Scheme:   testScheme,
+				Recorder: record.NewFakeRecorder(10),
+				Codec:    serializer.NewCodecFactory(testScheme).LegacyCodec(v1alpha1.SchemeGroupVersion),
+			}
+			newStatus, err := reconciler.initNewStatus(ctx, sbs)
+			require.NoError(t, err)
+			sbs.Status = *newStatus.status
+			CreateSandboxes(t, createSandboxRequest{createAvailableSandboxes: 2, createFailedSandboxes: tt.createFailed}, sbs, k8sClient)
+			if tt.oldRevision {
+				var oldSandbox v1alpha1.Sandbox
+				require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Namespace: sbs.Namespace, Name: "available-0"}, &oldSandbox))
+				oldSandbox.Labels[v1alpha1.LabelTemplateHash] = "old-revision"
+				require.NoError(t, k8sClient.Update(ctx, &oldSandbox))
+			}
+
+			controllerKey = GetControllerKey(sbs)
+			scaleUpExpectation.DeleteExpectations(controllerKey)
+			scaleDownExpectation.DeleteExpectations(controllerKey)
+			t.Cleanup(func() {
+				scaleUpExpectation.DeleteExpectations(controllerKey)
+				scaleDownExpectation.DeleteExpectations(controllerKey)
+			})
+			// available-1 was created by an earlier reconcile and is not observed yet.
+			scaleUpExpectation.ExpectScale(controllerKey, expectations.Create, "available-1")
+			if tt.observeDuringList {
+				hideDuringList = "available-1"
+			}
+			if tt.pendingCreate != "" {
+				scaleUpExpectation.ExpectScale(controllerKey, expectations.Create, tt.pendingCreate)
+			}
+
+			res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sbs)})
+			require.NoError(t, err)
+			if tt.expectRequeue {
+				assert.NotZero(t, res.RequeueAfter)
+			} else {
+				assert.Zero(t, res.RequeueAfter, "observed creates must not leave a pending expectation requeue")
+			}
+
+			var sandboxList v1alpha1.SandboxList
+			require.NoError(t, k8sClient.List(ctx, &sandboxList))
+			assert.Len(t, sandboxList.Items, tt.expectTotal)
+			require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(sbs), sbs))
+			assert.Equal(t, tt.expectReplicas, sbs.Status.Replicas)
+			if tt.oldRevision {
+				names := make([]string, 0, len(sandboxList.Items))
+				for _, sbx := range sandboxList.Items {
+					names = append(names, sbx.Name)
+				}
+				require.ElementsMatch(t, []string{"available-0", "available-1"}, names, "incomplete list must not trigger rollout deletion")
+
+				// The interceptor hides the create only once. With a complete list,
+				// the next reconcile must resume rollout and delete the old replica.
+				res, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sbs)})
+				require.NoError(t, err)
+				assert.Zero(t, res.RequeueAfter)
+				require.NoError(t, k8sClient.List(ctx, &sandboxList))
+				require.Len(t, sandboxList.Items, 1)
+				assert.Equal(t, "available-1", sandboxList.Items[0].Name)
+			}
 		})
 	}
 }
