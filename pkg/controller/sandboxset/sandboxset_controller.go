@@ -145,6 +145,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	legacyRevision := result.legacyRevision
 
 	controllerKey := GetControllerKey(sbs)
+	// Snapshot the unobserved creates before listing. The event handler can observe
+	// one of them after the list, and it would then be neither listed nor dirty.
+	pendingCreates := scaleUpExpectation.GetExpectations(controllerKey)[expectations.Create]
 	groups, err := r.groupAllSandboxes(ctx, sbs)
 	if err != nil {
 		log.Error(err, "failed to group sandboxes")
@@ -153,6 +156,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	var requeueAfter time.Duration
 	scaleUpSatisfied, dirtyScaleUp, scaleUpTimeoutAfter := scaleExpectationSatisfied(ctx, scaleUpExpectation, controllerKey)
 	scaleDownSatisfied, _, scaleDownTimeoutAfter := scaleExpectationSatisfied(ctx, scaleDownExpectation, controllerKey)
+	dirtyScaleUp, missedCreates := addUnlistedCreates(dirtyScaleUp, pendingCreates, groups)
+	if len(missedCreates) > 0 {
+		// The groups miss a sandbox the event handler has already observed and
+		// enqueued, so do not scale down or roll out from them in this round.
+		log.V(logs.DebugLogLevel).Info("creates observed after listing, treat scale up as unsatisfied", "sandboxes", missedCreates)
+		scaleUpSatisfied = false
+	}
 
 	calculateSandboxSetStatusFromGroup(ctx, newStatus, groups, dirtyScaleUp)
 	now := time.Now()
