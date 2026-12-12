@@ -139,7 +139,7 @@ func getCloneCheckpoint(ctx context.Context, c client.Client, box *agentsv1alpha
 	if !cp.DeletionTimestamp.IsZero() || cp.Status.Phase != agentsv1alpha1.CheckpointSucceeded {
 		return nil, fmt.Errorf("checkpoint %s is deleting or has not succeeded", cp.Name)
 	}
-	if agentsv1alpha1.IsPodInfoOnlyCheckpoint(cp) || cp.Status.CheckpointId == "" {
+	if cp.Status.CheckpointId == "" {
 		return nil, fmt.Errorf("checkpoint %s has no remote snapshot data", cp.Name)
 	}
 	return cp, nil

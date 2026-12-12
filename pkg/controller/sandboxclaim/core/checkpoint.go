@@ -343,7 +343,7 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 	labels[agentsv1alpha1.LabelSandboxSource] = agentsv1alpha1.SandboxSourceK8s
 	labels[agentsv1alpha1.LabelSandboxTemplate] = templateName
 	box := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{Namespace: claim.Namespace, GenerateName: claim.Name + "--", Labels: labels, Annotations: annotations},
+		ObjectMeta: metav1.ObjectMeta{Namespace: claim.Namespace, GenerateName: claim.Name + "-", Labels: labels, Annotations: annotations},
 		Spec:       *spec,
 	}
 	utils.LockSandbox(box, utils.NewLockString(), string(claim.UID))
