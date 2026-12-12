@@ -171,7 +171,6 @@ func Add(mgr manager.Manager, metricsCleanup Enqueuer, runtimeTLSBundle *runtime
 	cli := tracing.NewWriteTrackingClient(mgr.GetClient())
 	checkpointControl := core.NewCheckpointControl(cli, recorder)
 	podControl := core.NewPodControl(cli, recorder, core.GeneratePodFromSandbox)
-	podControl.SetAPIReader(mgr.GetAPIReader())
 	podControl.SetCheckpointIDAnnotationKey(checkpointIDAnnotationKey)
 	// The runtime client TLS material is the single switch for runtime HTTPS:
 	// it both enables the client side (below) and lets new pods advertise the
@@ -283,10 +282,14 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// A binding can still point to a Pod that was transferred or whose name
 	// was reused. Pending handles name conflicts explicitly.
 	phase := box.Status.Phase
-	waking := phase == agentsv1alpha1.SandboxPaused && !box.Spec.Paused
-	if pod != nil && (waking || phase == agentsv1alpha1.SandboxResuming || phase == agentsv1alpha1.SandboxUpgrading) &&
-		!metav1.IsControlledBy(pod, box) {
-		pod = nil
+	if pod != nil && !metav1.IsControlledBy(pod, box) {
+		waking := phase == agentsv1alpha1.SandboxPaused && !box.Spec.Paused
+		pausing := box.Spec.Paused && (phase == agentsv1alpha1.SandboxPaused || phase == agentsv1alpha1.SandboxRunning)
+		// Keep handling a same-name ownerless Pod on the legacy pause path.
+		foreignPod := pod.Name != box.Name || metav1.GetControllerOfNoCopy(pod) != nil
+		if waking || phase == agentsv1alpha1.SandboxResuming || phase == agentsv1alpha1.SandboxUpgrading || (pausing && foreignPod) {
+			pod = nil
+		}
 	}
 	if pod == nil && podKey.Name != box.Name {
 		// A cold replacement may already exist if its status update failed.
@@ -990,7 +993,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 		// This prevents the sandbox from getting stuck in Failed with dirty
 		// claim metadata when the Pod dies between claim-release and the next reconcile.
 		if isRecycleTriggered(box) {
-			if hasPVCVolumes(box) {
+			if core.HasPVCVolumes(box) {
 				r.rejectRecycle(ctx, box, newStatus, "recycle is not supported for sandboxes with persistent volume claims")
 			} else {
 				klog.FromContext(ctx).Info("Detected recycle trigger", "sandbox", klog.KObj(box))
@@ -1109,22 +1112,6 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 func isRecycleTriggered(box *agentsv1alpha1.Sandbox) bool {
 	return box.Annotations[agentsv1alpha1.AnnotationCleanup] == agentsv1alpha1.True &&
 		box.Annotations[agentsv1alpha1.AnnotationCleanupEnabled] == agentsv1alpha1.True
-}
-
-// hasPVCVolumes returns true if the sandbox has VolumeClaimTemplates or its pod
-// template references any PersistentVolumeClaim volumes.
-func hasPVCVolumes(box *agentsv1alpha1.Sandbox) bool {
-	if len(box.Spec.VolumeClaimTemplates) > 0 {
-		return true
-	}
-	if box.Spec.Template != nil {
-		for _, vol := range box.Spec.Template.Spec.Volumes {
-			if vol.PersistentVolumeClaim != nil {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // rejectRecycle sets a Recycling condition with reason RecycleRejected and records a

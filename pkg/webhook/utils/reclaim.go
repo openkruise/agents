@@ -17,9 +17,11 @@ limitations under the License.
 package util
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/utils"
 )
 
 // reclaimIncompatibleContents are the persistentContents values a Reclaim pause
@@ -48,6 +50,7 @@ var reclaimIncompatibleContents = map[string]struct{}{
 func ValidateReclaimPauseStrategy(
 	pauseStrategy *agentsv1alpha1.PauseStrategy,
 	volumeClaimTemplateCount int,
+	template *corev1.PodTemplateSpec,
 	persistentContents []string,
 	fldPath *field.Path,
 ) field.ErrorList {
@@ -59,6 +62,10 @@ func ValidateReclaimPauseStrategy(
 	if volumeClaimTemplateCount > 0 {
 		errList = append(errList, field.Forbidden(fldPath.Child("volumeClaimTemplates"),
 			"pauseStrategy.type=Reclaim resumes by adopting a warm Pod from the pool, and pod.spec.volumes is immutable, so PVC-backed volumes can never be re-attached to the adopted Pod"))
+	}
+	if utils.PodTemplateHasPVC(template) {
+		errList = append(errList, field.Forbidden(fldPath.Child("template", "spec", "volumes"),
+			"pauseStrategy.type=Reclaim cannot reattach PVC volumes to an adopted Pod"))
 	}
 	for _, content := range persistentContents {
 		if _, ok := reclaimIncompatibleContents[content]; ok {

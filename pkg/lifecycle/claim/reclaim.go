@@ -20,7 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -41,13 +41,6 @@ import (
 // API failure.
 var ErrNoReclaimCandidate = errors.New("no reclaim candidate available in pool")
 
-// IsNoReclaimCandidate reports whether err means the pool could not serve this
-// acquisition — nothing eligible, or every eligible donor already taken — rather
-// than a transient API failure worth retrying.
-func IsNoReclaimCandidate(err error) bool {
-	return errors.Is(err, ErrNoReclaimCandidate)
-}
-
 // Reclaim rejection reasons. They are stable because they are logged and
 // exported as the reason a donor was skipped.
 const (
@@ -58,25 +51,6 @@ const (
 	ReclaimRejectRevisionMismatch = "revision_mismatch"
 	ReclaimRejectNotRunning       = "not_running"
 )
-
-// ReclaimDriftRevision labels a donor Pod built from a different SandboxSet
-// revision than the resuming sandbox's own status.updateRevision.
-const ReclaimDriftRevision = "revision"
-
-// ReclaimPool is the narrow view of the pool that a reclaim acquisition needs.
-//
-// It is deliberately not infracache.Provider: the sandbox controller already runs
-// inside a manager whose Sandbox informer and field indexes are registered, and
-// building a second pkg/cache.Cache on that manager re-registers the same indexes
-// and fails. Listing the pool through the controller's own client is enough, and
-// it keeps this package free of any informer-lifecycle dependency.
-type ReclaimPool interface {
-	// ListPoolSandboxes returns every sandbox belonging to one pool in a namespace.
-	ListPoolSandboxes(ctx context.Context, namespace, pool string) ([]*v1alpha1.Sandbox, error)
-	// GetClient returns the client used for the donor Pod reads and for the lock
-	// write, so selection and locking share one view of the cluster.
-	GetClient() client.Client
-}
 
 // ReclaimPickOptions describes one pool acquisition performed when a sandbox
 // paused with the Reclaim strategy resumes.
@@ -129,23 +103,24 @@ func PickForReclaim(
 	ctx context.Context,
 	opts ReclaimPickOptions,
 	pickCache *sync.Map,
-	pool ReclaimPool,
+	cli client.Client,
 ) (*ReclaimPickResult, error) {
 	if opts.Pool == "" {
 		return nil, fmt.Errorf("reclaim pool is empty")
 	}
-	donors, err := pool.ListPoolSandboxes(ctx, opts.Namespace, opts.Pool)
-	if err != nil {
+	donors := &v1alpha1.SandboxList{}
+	if err := cli.List(ctx, donors, client.InNamespace(opts.Namespace),
+		client.MatchingLabels{v1alpha1.LabelSandboxPool: opts.Pool}); err != nil {
 		return nil, fmt.Errorf("failed to list sandboxes in pool %s: %w", opts.Pool, err)
 	}
 
-	cli := pool.GetClient()
 	log := klog.FromContext(ctx).V(logs.DebugLogLevel)
 
 	// pickFromCandidates owns the pickCache slot and the random start offset, so
 	// the eligible list is all it needs. The winner's Pod is re-read below.
 	var eligible []*v1alpha1.Sandbox
-	for _, donor := range donors {
+	for i := range donors.Items {
+		donor := &donors.Items[i]
 		if donor.Name == opts.User {
 			continue
 		}
@@ -173,7 +148,7 @@ func PickForReclaim(
 	if err := cli.Get(ctx, podKey, pod); err != nil {
 		return nil, fmt.Errorf("failed to read selected donor pod %s: %w", podKey, err)
 	}
-	if reason := checkReclaimPod(opts, picked, pod); reason != "" {
+	if reason := ReclaimPodRejection(picked, pod, opts.UpdateRevision, opts.RequireSameRevision); reason != "" {
 		return nil, fmt.Errorf("%w: donor pod %s changed (%s)", ErrNoReclaimCandidate, podKey, reason)
 	}
 	result := &ReclaimPickResult{Donor: picked, Pod: pod}
@@ -183,22 +158,21 @@ func PickForReclaim(
 		}
 	}
 
-	// Lock the donor through the same optimistic write the ordinary claim path
-	// uses, so a competing claimer or a competing resume loses the update and
-	// retries with a different donor. modifyPickedSandbox is intentionally not
-	// called: clearing ownerReferences there exists to let the SandboxSet scale up
-	// while the donor survives, and here the donor object is deleted outright,
-	// which replenishes the pool the same way.
-	utils.LockSandbox(picked, opts.LockString, opts.User)
-	// Mark the donor so a concurrent pool reconcile can tell a Pod that is
-	// mid-adoption apart from an ordinarily claimed one.
-	metav1.SetMetaDataAnnotation(&picked.ObjectMeta, v1alpha1.AnnotationReclaimDonorOf, opts.User)
-	if err := cli.Update(ctx, picked); err != nil {
-		return nil, fmt.Errorf("failed to lock reclaim donor %s: %w",
-			types.NamespacedName{Namespace: picked.Namespace, Name: picked.Name}, err)
+	if err := LockReclaimDonor(ctx, cli, picked, opts.LockString, opts.User); err != nil {
+		return nil, err
 	}
-
 	return result, nil
+}
+
+// LockReclaimDonor uses the observed resource version to exclude competing
+// claimers. The donor remains owned by its pool until adoption deletes it.
+func LockReclaimDonor(ctx context.Context, cli client.Client, donor *v1alpha1.Sandbox, lock, receiver string) error {
+	utils.LockSandbox(donor, lock, receiver)
+	metav1.SetMetaDataAnnotation(&donor.ObjectMeta, v1alpha1.AnnotationReclaimDonorOf, receiver)
+	if err := cli.Update(ctx, donor); err != nil {
+		return fmt.Errorf("failed to lock reclaim donor %s: %w", klog.KObj(donor), err)
+	}
+	return nil
 }
 
 // checkReclaimCandidate returns a non-empty rejection reason when the donor cannot
@@ -235,16 +209,16 @@ func checkReclaimCandidate(
 		}
 		return "", fmt.Errorf("failed to read donor pod %s: %w", podKey, err)
 	}
-	return checkReclaimPod(opts, donor, pod), nil
+	return ReclaimPodRejection(donor, pod, opts.UpdateRevision, opts.RequireSameRevision), nil
 }
 
-func checkReclaimPod(opts ReclaimPickOptions, donor *v1alpha1.Sandbox, pod *corev1.Pod) string {
+// ReclaimPodRejection checks whether the observed Pod can still be transferred
+// from the donor. An empty reason means the Pod passed these checks.
+func ReclaimPodRejection(donor *v1alpha1.Sandbox, pod *corev1.Pod, revision string, requireSameRevision bool) string {
 	if !metav1.IsControlledBy(pod, donor) || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
 		return ReclaimRejectNotRunning
 	}
-	if opts.RequireSameRevision &&
-		opts.UpdateRevision != "" &&
-		pod.Labels[v1alpha1.PodLabelTemplateHash] != opts.UpdateRevision {
+	if requireSameRevision && revision != "" && pod.Labels[v1alpha1.PodLabelTemplateHash] != revision {
 		return ReclaimRejectRevisionMismatch
 	}
 	return ""
@@ -266,14 +240,8 @@ func runtimeConfigsEqual(a, b []v1alpha1.RuntimeConfig) bool {
 		for _, r := range in {
 			out = append(out, r.Name)
 		}
-		sort.Strings(out)
+		slices.Sort(out)
 		return out
 	}
-	an, bn := names(a), names(b)
-	for i := range an {
-		if an[i] != bn[i] {
-			return false
-		}
-	}
-	return true
+	return slices.Equal(names(a), names(b))
 }

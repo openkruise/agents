@@ -1185,6 +1185,30 @@ func TestExecutionGateBoundaries(t *testing.T) {
 }
 
 func TestExecutionSnapshotPodAccess(t *testing.T) {
+	for _, bound := range []bool{false, true} {
+		name := "waits when the recorded name belongs to another Sandbox"
+		if bound {
+			name = "interrupts a bound session when the Pod changes owner"
+		}
+		t.Run(name, func(t *testing.T) {
+			_, version, box, pod := executionFixture(t)
+			pod.Name = "transferred-pod"
+			box.Status.PodInfo.Name = pod.Name
+			pod.OwnerReferences[0].UID = "different-sandbox"
+			r := modelReconciler(t, version, box, pod)
+			session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID}
+			if bound {
+				session.podUID = pod.UID
+			}
+			_, ready, err := r.probeExecutionSandbox(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
+			require.False(t, ready)
+			if bound {
+				require.ErrorIs(t, err, errExecutionInterrupted)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 	t.Run("uses the recorded Pod for execution and capture", func(t *testing.T) {
 		_, version, box, pod := executionFixture(t)
 		pod.Name = "sbx-" + string(box.UID)

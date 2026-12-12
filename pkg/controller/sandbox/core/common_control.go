@@ -451,7 +451,7 @@ func (r *commonControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureFu
 func (r *commonControl) EnsureSandboxTerminated(ctx context.Context, args EnsureFuncArgs) error {
 	pod, box, _ := args.Pod, args.Box, args.NewStatus
 	if marker := box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]; marker != "" {
-		if _, err := r.reclaimControl.resumeAdoption(ctx, args, marker); err != nil {
+		if pending, err := r.reclaimControl.resumeAdoption(ctx, args, marker); err != nil || pending {
 			return err
 		}
 	}
@@ -478,13 +478,12 @@ func (r *commonControl) EnsureSandboxTerminated(ctx context.Context, args Ensure
 		return nil
 	}
 
+	return deleteTerminatingPod(ctx, r.Client, box, pod)
+}
+
+func deleteTerminatingPod(ctx context.Context, cli client.Client, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
 	ctx, deleteSpan := tracing.StartControllerSpan(ctx, tracing.SpanControllerDeletePod)
-	// Reclaim can transfer ownership without changing the Pod's UID.
-	preconditions := client.Preconditions{UID: &pod.UID}
-	if pod.ResourceVersion != "" {
-		preconditions.ResourceVersion = &pod.ResourceVersion
-	}
-	err = client.IgnoreNotFound(r.Delete(ctx, pod, preconditions))
+	err := client.IgnoreNotFound(cli.Delete(ctx, pod, podDeletePreconditions(pod)))
 	tracing.EndSpan(ctx, deleteSpan, err)
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "delete pod failed", "sandbox", klog.KObj(box))

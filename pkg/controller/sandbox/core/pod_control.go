@@ -95,7 +95,6 @@ type CreatePodArgs struct {
 // PodControl manages Pod creation for sandbox controllers.
 type PodControl struct {
 	client.Client
-	apiReader                 client.Reader
 	recorder                  record.EventRecorder
 	generatePod               PodGenerateFunc
 	probeManager              *PodProbeManager
@@ -109,16 +108,10 @@ type PodControl struct {
 func NewPodControl(cli client.Client, recorder record.EventRecorder, genFn PodGenerateFunc) *PodControl {
 	return &PodControl{
 		Client:       cli,
-		apiReader:    cli,
 		recorder:     recorder,
 		generatePod:  genFn,
 		probeManager: NewPodProbeManager(cli, recorder),
 	}
-}
-
-// SetAPIReader supplies an uncached reader for Pod name conflicts.
-func (c *PodControl) SetAPIReader(reader client.Reader) {
-	c.apiReader = reader
 }
 
 // SetCheckpointIDAnnotationKey overrides the annotation key used to store the
@@ -289,9 +282,8 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 func (c *PodControl) resolvePodCreateConflict(ctx context.Context, args CreatePodArgs, desired *corev1.Pod, createErr error) (*corev1.Pod, error) {
 	existing := &corev1.Pod{}
 	key := client.ObjectKeyFromObject(desired)
-	// The Pod may be missing from the cache even when the API server rejects
-	// the create. Check the persisted Pod before using it or choosing a new name.
-	if err := c.apiReader.Get(ctx, key, existing); err != nil {
+	// Retry if the cache has not observed the conflicting Pod yet.
+	if err := c.Get(ctx, key, existing); err != nil {
 		return nil, fmt.Errorf("read existing Pod %s after create conflict: %w", key, err)
 	}
 	if existing.DeletionTimestamp.IsZero() && metav1.IsControlledBy(existing, args.Box) {
@@ -317,10 +309,7 @@ func (c *PodControl) selectFallbackPodName(ctx context.Context, box *agentsv1alp
 	}
 	owner := &agentsv1alpha1.Sandbox{}
 	key := client.ObjectKey{Namespace: pod.Namespace, Name: ref.Name}
-	// The owner is read through the API reader because the chosen fallback name
-	// is persisted as the Sandbox's sticky Pod binding; a stale cache view must
-	// not decide a binding this hard to undo.
-	if err := c.apiReader.Get(ctx, key, owner); err != nil {
+	if err := c.Get(ctx, key, owner); err != nil {
 		if errors.IsNotFound(err) {
 			return false, nil
 		}

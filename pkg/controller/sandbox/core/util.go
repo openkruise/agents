@@ -25,7 +25,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -83,6 +82,11 @@ func GetControllerKey(obj client.Object) string {
 	return types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}.String()
 }
 
+// HasPVCVolumes reports whether a Sandbox uses generated or existing PVCs.
+func HasPVCVolumes(box *agentsv1alpha1.Sandbox) bool {
+	return len(box.Spec.VolumeClaimTemplates) > 0 || utils.PodTemplateHasPVC(box.Spec.Template)
+}
+
 // ensureStopPaused handles the Stop pause strategy: directly delete the pod.
 // It marks the pause complete when the pod is gone, waits while the pod is
 // terminating, or deletes the pod using cli.
@@ -121,13 +125,21 @@ func ensureStopPaused(
 		return nil
 	}
 	// Delete the pod
-	err := client.IgnoreNotFound(cli.Delete(ctx, pod, &client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))}))
+	err := client.IgnoreNotFound(cli.Delete(ctx, pod, client.GracePeriodSeconds(5), podDeletePreconditions(pod)))
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "Delete pod failed", "sandbox", klog.KObj(box))
 		return err
 	}
 	klog.FromContext(ctx).Info("Delete pod success", "sandbox", klog.KObj(box))
 	return nil
+}
+
+func podDeletePreconditions(pod *corev1.Pod) client.Preconditions {
+	preconditions := client.Preconditions{UID: &pod.UID}
+	if pod.ResourceVersion != "" {
+		preconditions.ResourceVersion = &pod.ResourceVersion
+	}
+	return preconditions
 }
 
 // ensureCheckpointPaused handles the Checkpoint pause strategy:

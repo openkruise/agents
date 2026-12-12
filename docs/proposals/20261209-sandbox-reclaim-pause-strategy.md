@@ -451,13 +451,9 @@ All eight are settled. The alternatives are retained so the reasoning stays revi
   pick. Cleaner separation, no new RBAC — but it adds a CR round-trip plus a second
   controller's requeue interval to *every wake*, directly against the latency goal.
 
-Landed as A, with one implementation detail the proposal did not anticipate: the
-controller does **not** take the shared cache `Provider`. Its manager already registered
-a Sandbox informer and field indexes, and building a second `pkg/cache.Cache` on that
-manager re-registers the same indexes and fails to start. Pool acquisition therefore
-takes a two-method `ReclaimPool` interface served by a plain client-backed list. D1 is
-still honored — the claim package still owns the pre-check, the candidate selection and
-the optimistic lock.
+Landed as A. The claim package lists the named pool through the Sandbox controller's
+existing informer-backed client and owns candidate selection and optimistic locking.
+Reusing that client avoids registering the manager's Sandbox indexes a second time.
 
 **D2. Disposition of the donor Sandbox CR.** — *A*
 
@@ -705,7 +701,7 @@ on the same template, under `AutoPausePolicy.Resume.OnIngressTraffic`.
   not take the shared cache `Provider`**: the sandbox controller's manager already
   registered its Sandbox informer and field indexes, and building a second
   `pkg/cache.Cache` on that manager re-registers the same indexes and fails to start, so
-  `claim.PickForReclaim` takes a two-method `ReclaimPool` interface served by a plain
+  `claim.PickForReclaim` initially took a two-method `ReclaimPool` interface served by a plain
   client-backed list. D1 is still honored. **The crash marker stores the donor name, not
   its UID**: recovery has to look the donor up, and Sandbox objects carry no UID label to
   list by; identity is still verified before the delete because the donor was locked with

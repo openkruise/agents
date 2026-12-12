@@ -375,6 +375,7 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 		sandboxes  []*agentsv1alpha1.Sandbox
 		pods       []*corev1.Pod
 		expectSkip bool
+		wantPodGet string
 	}{
 		{
 			name: "update complete, skip diagnosis",
@@ -428,7 +429,8 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 			},
 		},
 		{
-			name: "sandbox Pending without message, pod has scheduling failure",
+			name:       "sandbox Pending without message, bound Pod has scheduling failure",
+			wantPodGet: "fallback-sched-pod",
 			sbs: &agentsv1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
 				Spec:       agentsv1alpha1.SandboxSetSpec{Replicas: 3},
@@ -443,13 +445,13 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 					},
 					Status: agentsv1alpha1.SandboxStatus{
 						Phase:   agentsv1alpha1.SandboxPending,
-						Message: "",
+						PodInfo: agentsv1alpha1.PodInfo{Name: "fallback-sched-pod"},
 					},
 				},
 			},
 			pods: []*corev1.Pod{
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "sbx-sched", Namespace: "default"},
+					ObjectMeta: metav1.ObjectMeta{Name: "fallback-sched-pod", Namespace: "default"},
 					Status: corev1.PodStatus{
 						Conditions: []corev1.PodCondition{
 							{
@@ -564,6 +566,16 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 
 			reported := make(map[string]bool)
 			diagnoseSandboxSetUpdate(agentsCS.ApiV1alpha1(), kubeCS, "default", tt.sbs, reported)
+			if tt.wantPodGet != "" {
+				actions := kubeCS.Actions()
+				if assert.Len(t, actions, 1) {
+					action, ok := actions[0].(interface{ GetName() string })
+					if assert.True(t, ok) {
+						assert.True(t, actions[0].Matches("get", "pods"))
+						assert.Equal(t, tt.wantPodGet, action.GetName())
+					}
+				}
+			}
 
 			if tt.expectSkip {
 				// When update is complete, the function returns early

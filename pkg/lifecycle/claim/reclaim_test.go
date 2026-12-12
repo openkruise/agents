@@ -40,20 +40,6 @@ import (
 // to report instead of mistaking it for "this donor is not eligible".
 var errBoom = errors.New("boom")
 
-// stubPool serves a fixed donor list and the fake client used for Pod reads and
-// for the lock write.
-type stubPool struct {
-	cli     client.Client
-	donors  []*v1alpha1.Sandbox
-	listErr error
-}
-
-func (p *stubPool) ListPoolSandboxes(_ context.Context, _, _ string) ([]*v1alpha1.Sandbox, error) {
-	return p.donors, p.listErr
-}
-
-func (p *stubPool) GetClient() client.Client { return p.cli }
-
 func reclaimTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	scheme := runtime.NewScheme()
@@ -143,7 +129,7 @@ func TestPickForReclaim(t *testing.T) {
 				prepared = true
 				return nil
 			},
-		}, pickCache, &stubPool{cli: cli, donors: []*v1alpha1.Sandbox{donor}})
+		}, pickCache, cli)
 		if err != nil {
 			t.Fatalf("PickForReclaim() error = %v", err)
 		}
@@ -173,8 +159,8 @@ func TestPickForReclaim(t *testing.T) {
 
 		_, err := PickForReclaim(context.Background(), ReclaimPickOptions{
 			Namespace: "default", Pool: "pool-a", Runtimes: runtimes,
-		}, &sync.Map{}, &stubPool{cli: cli, donors: []*v1alpha1.Sandbox{donor}})
-		if !IsNoReclaimCandidate(err) {
+		}, &sync.Map{}, cli)
+		if !errors.Is(err, ErrNoReclaimCandidate) {
 			t.Fatalf("error = %v, want ErrNoReclaimCandidate", err)
 		}
 	})
@@ -183,12 +169,10 @@ func TestPickForReclaim(t *testing.T) {
 		donor, pod := availableDonor("donor", "donor-pod", runtimes)
 		scheme := reclaimTestScheme(t)
 		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(donor, pod).Build()
-		pool := &stubPool{cli: cli, donors: []*v1alpha1.Sandbox{donor}}
-
 		// A different revision is accepted by default: any warm Pod is usable.
 		res, err := PickForReclaim(context.Background(), ReclaimPickOptions{
 			Namespace: "default", Pool: "pool-a", Runtimes: runtimes, UpdateRevision: "rev-2",
-		}, &sync.Map{}, pool)
+		}, &sync.Map{}, cli)
 		if err != nil {
 			t.Fatalf("PickForReclaim() without RequireSameRevision error = %v", err)
 		}
@@ -200,8 +184,8 @@ func TestPickForReclaim(t *testing.T) {
 		_, err = PickForReclaim(context.Background(), ReclaimPickOptions{
 			Namespace: "default", Pool: "pool-a", Runtimes: runtimes, UpdateRevision: "rev-2",
 			RequireSameRevision: true,
-		}, &sync.Map{}, pool)
-		if !IsNoReclaimCandidate(err) {
+		}, &sync.Map{}, cli)
+		if !errors.Is(err, ErrNoReclaimCandidate) {
 			t.Fatalf("error = %v, want ErrNoReclaimCandidate", err)
 		}
 	})
@@ -210,7 +194,7 @@ func TestPickForReclaim(t *testing.T) {
 		scheme := reclaimTestScheme(t)
 		cli := fake.NewClientBuilder().WithScheme(scheme).Build()
 		if _, err := PickForReclaim(context.Background(), ReclaimPickOptions{Namespace: "default"},
-			&sync.Map{}, &stubPool{cli: cli}); err == nil {
+			&sync.Map{}, cli); err == nil {
 			t.Fatal("PickForReclaim() with an empty pool = nil error, want error")
 		}
 	})
@@ -347,10 +331,14 @@ func TestPickForReclaim_APIFailures(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("a failing pool listing is wrapped and reported", func(t *testing.T) {
-		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).Build()
-		_, err := PickForReclaim(ctx, opts, &sync.Map{},
-			&stubPool{cli: cli, donors: nil, listErr: errBoom})
-		if err == nil || !strings.Contains(err.Error(), "failed to list sandboxes in pool") {
+		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+					return errBoom
+				},
+			}).Build()
+		_, err := PickForReclaim(ctx, opts, &sync.Map{}, cli)
+		if !errors.Is(err, errBoom) || !strings.Contains(err.Error(), "failed to list sandboxes in pool") {
 			t.Fatalf("PickForReclaim() error = %v, want the wrapped listing failure", err)
 		}
 	})
@@ -367,8 +355,7 @@ func TestPickForReclaim_APIFailures(t *testing.T) {
 					return c.Get(ctx, key, obj, getOpts...)
 				},
 			}).Build()
-		_, err := PickForReclaim(ctx, opts, &sync.Map{},
-			&stubPool{cli: cli, donors: []*v1alpha1.Sandbox{donor}})
+		_, err := PickForReclaim(ctx, opts, &sync.Map{}, cli)
 		if err == nil {
 			t.Fatal("PickForReclaim() error = nil, want the candidate read failure")
 		}
@@ -390,8 +377,7 @@ func TestPickForReclaim_APIFailures(t *testing.T) {
 				},
 			}).Build()
 		pickCache := &sync.Map{}
-		_, err := PickForReclaim(ctx, opts, pickCache,
-			&stubPool{cli: cli, donors: []*v1alpha1.Sandbox{donor}})
+		_, err := PickForReclaim(ctx, opts, pickCache, cli)
 		if err == nil || !strings.Contains(err.Error(), "failed to lock reclaim donor") {
 			t.Fatalf("PickForReclaim() error = %v, want the lock failure", err)
 		}
@@ -418,8 +404,7 @@ func TestPickForReclaim_APIFailures(t *testing.T) {
 					return c.Get(ctx, key, obj, getOpts...)
 				},
 			}).Build()
-		_, err := PickForReclaim(ctx, opts, &sync.Map{},
-			&stubPool{cli: cli, donors: []*v1alpha1.Sandbox{donor}})
+		_, err := PickForReclaim(ctx, opts, &sync.Map{}, cli)
 		if err == nil || !strings.Contains(err.Error(), "failed to read selected donor pod") {
 			t.Fatalf("PickForReclaim() error = %v, want the selected Pod read failure", err)
 		}

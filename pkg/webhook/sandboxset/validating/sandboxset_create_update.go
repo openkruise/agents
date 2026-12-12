@@ -168,7 +168,7 @@ func validateSandboxSetSpec(spec agentsv1alpha1.SandboxSetSpec, fldPath *field.P
 	// rejected here rather than later, when every Sandbox the pool creates fails
 	// its own admission.
 	errList = append(errList, webhookutils.ValidateReclaimPauseStrategy(spec.PauseStrategy,
-		len(spec.VolumeClaimTemplates), spec.PersistentContents, fldPath)...)
+		len(spec.VolumeClaimTemplates), spec.Template, spec.PersistentContents, fldPath)...)
 
 	return errList
 }
