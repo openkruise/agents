@@ -172,7 +172,7 @@ func BuildSandboxSpecFromCheckpoint(ctx context.Context, c client.Reader, cp *ag
 	if !cp.DeletionTimestamp.IsZero() || cp.Status.Phase != agentsv1alpha1.CheckpointSucceeded {
 		return nil, fmt.Errorf("%w: checkpoint %s is deleting or has not succeeded", ErrCheckpointNotRestorable, cp.Name)
 	}
-	if agentsv1alpha1.IsPodInfoOnlyCheckpoint(cp) || cp.Status.CheckpointId == "" {
+	if cp.Status.CheckpointId == "" {
 		return nil, fmt.Errorf("%w: checkpoint %s has no remote snapshot data", ErrCheckpointNotRestorable, cp.Name)
 	}
 	delta, err := DecodeSandboxTemplateDelta(cp.Status.SandboxTemplateDelta)
