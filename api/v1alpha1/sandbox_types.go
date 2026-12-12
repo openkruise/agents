@@ -148,13 +148,7 @@ type SandboxSpec struct {
 }
 
 type EmbeddedSandboxTemplate struct {
-
-	// TemplateRef references a SandboxTemplate, which will be used to create the sandbox.
-	// +optional
-	TemplateRef *SandboxTemplateRef `json:"templateRef,omitempty"`
-
 	// Template describes the pods that will be created.
-	// Template is mutual exclusive with TemplateRef
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Schemaless
 	// +optional

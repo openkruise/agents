@@ -38,7 +38,6 @@ func TestNewSandboxFromSandboxSet(t *testing.T) {
 		expectedLabels             map[string]string
 		expectedAnnotations        map[string]string
 		expectedRuntimes           []agentsv1alpha1.RuntimeConfig
-		expectedTemplateRef        *agentsv1alpha1.SandboxTemplateRef
 		expectedPersistentContents []string
 		expectedPauseStrategy      *agentsv1alpha1.PauseStrategy
 		expectedProbes             []agentsv1alpha1.Probe
@@ -67,7 +66,6 @@ func TestNewSandboxFromSandboxSet(t *testing.T) {
 			},
 			expectedAnnotations:        map[string]string{},
 			expectedRuntimes:           nil,
-			expectedTemplateRef:        nil,
 			expectedPersistentContents: nil,
 		},
 		{
@@ -101,7 +99,6 @@ func TestNewSandboxFromSandboxSet(t *testing.T) {
 				{Name: agentsv1alpha1.RuntimeConfigForInjectCsiMount},
 				{Name: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime},
 			},
-			expectedTemplateRef:        nil,
 			expectedPersistentContents: []string{"ip", "memory"},
 		},
 		{
@@ -133,7 +130,6 @@ func TestNewSandboxFromSandboxSet(t *testing.T) {
 			},
 			expectedAnnotations:        map[string]string{},
 			expectedRuntimes:           nil,
-			expectedTemplateRef:        nil,
 			expectedPersistentContents: nil,
 			expectedPauseStrategy: &agentsv1alpha1.PauseStrategy{
 				Type: agentsv1alpha1.PauseStrategyHibernate,
@@ -186,7 +182,6 @@ func TestNewSandboxFromSandboxSet(t *testing.T) {
 			},
 			expectedAnnotations:        map[string]string{},
 			expectedRuntimes:           nil,
-			expectedTemplateRef:        nil,
 			expectedPersistentContents: nil,
 			expectedProbes: []agentsv1alpha1.Probe{
 				{
@@ -247,7 +242,6 @@ func TestNewSandboxFromSandboxSet(t *testing.T) {
 				"description": "test sandbox",
 			},
 			expectedRuntimes:           nil,
-			expectedTemplateRef:        nil,
 			expectedPersistentContents: nil,
 		},
 		{
@@ -288,7 +282,6 @@ func TestNewSandboxFromSandboxSet(t *testing.T) {
 				"description": "test",
 			},
 			expectedRuntimes:           nil,
-			expectedTemplateRef:        nil,
 			expectedPersistentContents: nil,
 		},
 		{
@@ -299,10 +292,8 @@ func TestNewSandboxFromSandboxSet(t *testing.T) {
 					Namespace: "ref-ns",
 				},
 				Spec: agentsv1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "my-template"},
-					},
+					Replicas:    1,
+					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "my-template"},
 				},
 			},
 			refTemplate: &agentsv1alpha1.SandboxTemplate{
@@ -334,10 +325,10 @@ func TestNewSandboxFromSandboxSet(t *testing.T) {
 				agentsv1alpha1.LabelSandboxIsClaimed: "false",
 			},
 			expectedAnnotations: map[string]string{
-				"source": "sandbox-template",
+				"source":                                 "sandbox-template",
+				agentsv1alpha1.AnnotationSandboxTemplate: "my-template",
 			},
 			expectedRuntimes:           nil,
-			expectedTemplateRef:        nil,
 			expectedPersistentContents: nil,
 		},
 	}
@@ -360,9 +351,6 @@ func TestNewSandboxFromSandboxSet(t *testing.T) {
 
 			// Verify Runtimes
 			assert.Equal(t, tt.expectedRuntimes, sandbox.Spec.Runtimes, "Runtimes mismatch")
-
-			// Verify TemplateRef
-			assert.Equal(t, tt.expectedTemplateRef, sandbox.Spec.TemplateRef, "TemplateRef mismatch")
 
 			// Verify PersistentContents
 			assert.Equal(t, tt.expectedPersistentContents, sandbox.Spec.PersistentContents, "PersistentContents mismatch")
@@ -501,16 +489,13 @@ func TestNewSandboxFromSandboxSetPodTemplateNotPolluted(t *testing.T) {
 	sbsRef := &agentsv1alpha1.SandboxSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "pool-b", Namespace: "default"},
 		Spec: agentsv1alpha1.SandboxSetSpec{
-			Replicas: 1,
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "my-template"},
-			},
+			Replicas:    1,
+			TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "my-template"},
 		},
 	}
 	sbxRef := NewSandboxFromSandboxSet(sbsRef, refTemplate)
 	sbxRef.Labels[agentsv1alpha1.LabelTemplateHash] = "rev-2"
 	require.NotNil(t, sbxRef.Spec.Template)
-	assert.Nil(t, sbxRef.Spec.TemplateRef)
 	assert.Equal(t, map[string]string{
 		"app":                               "from-template",
 		agentsv1alpha1.LabelSandboxPool:     "pool-b",

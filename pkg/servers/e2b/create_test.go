@@ -1817,10 +1817,8 @@ func createSandboxSetTemplateRefFixture(t *testing.T, controller *Controller, na
 			Namespace: namespace,
 		},
 		Spec: agentsv1alpha1.SandboxSetSpec{
-			Replicas: 0,
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: templateRefName},
-			},
+			Replicas:    0,
+			TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: templateRefName},
 		},
 	}
 	require.NoError(t, fc.Create(t.Context(), sbs))
@@ -1836,10 +1834,8 @@ func createSandboxSetWithoutTemplateRefFixture(t *testing.T, controller *Control
 			Namespace: namespace,
 		},
 		Spec: agentsv1alpha1.SandboxSetSpec{
-			Replicas: 0,
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: templateRefName},
-			},
+			Replicas:    0,
+			TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: templateRefName},
 		},
 	}
 	require.NoError(t, fc.Create(t.Context(), sbs))

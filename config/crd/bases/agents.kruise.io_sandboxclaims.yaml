@@ -248,6 +248,10 @@ spec:
                         type: object
                     type: object
                 type: object
+              checkpointName:
+                description: CheckpointName references a Checkpoint in the same namespace
+                  without using a warm pool.
+                type: string
               claimTimeout:
                 default: 1m
                 description: |-
@@ -637,9 +641,14 @@ spec:
                 x-kubernetes-validations:
                 - message: waitReadyTimeout must be at least 1 second
                   rule: duration(self) >= duration('1s')
-            required:
-            - templateName
             type: object
+            x-kubernetes-validations:
+            - message: exactly one of templateName and checkpointName is required
+              rule: (has(self.templateName) && size(self.templateName) > 0) != (has(self.checkpointName)
+                && size(self.checkpointName) > 0)
+            - message: checkpointName is immutable
+              rule: '(has(self.checkpointName) ? self.checkpointName : "") == (has(oldSelf.checkpointName)
+                ? oldSelf.checkpointName : "")'
           status:
             description: status defines the observed state of SandboxClaim
             properties:

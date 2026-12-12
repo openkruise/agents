@@ -983,7 +983,9 @@ func TestSandbox_Resume(t *testing.T) {
 				// (#724); the resume patch must not erase it on the API
 				// server while unpausing.
 				sbx.Spec.EmbeddedSandboxTemplate = v1alpha1.EmbeddedSandboxTemplate{
-					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "wake-template"},
+					Template: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "nginx:latest"}}},
+					},
 				}
 				state, reason := utils.GetSandboxState(sbx)
 				assert.Equal(t, sandboxstate.Paused, state, reason)
@@ -1213,9 +1215,11 @@ func TestSandbox_Resume(t *testing.T) {
 			assert.WithinDuration(t, shutdownTime, updatedSbx.Spec.ShutdownTime.Time, time.Second)
 			assert.WithinDuration(t, pauseTime, updatedSbx.Spec.PauseTime.Time, time.Second)
 			if tt.withEmbeddedTemplate {
-				require.NotNil(t, updatedSbx.Spec.EmbeddedSandboxTemplate.TemplateRef,
-					"resume patch must not erase the embedded template")
-				assert.Equal(t, "wake-template", updatedSbx.Spec.EmbeddedSandboxTemplate.TemplateRef.Name)
+				require.NotNil(t, updatedSbx.Spec.Template,
+					"resume patch must not erase the inline template")
+				require.Len(t, updatedSbx.Spec.Template.Spec.Containers, 1)
+				assert.Equal(t, "main", updatedSbx.Spec.Template.Spec.Containers[0].Name)
+				assert.Equal(t, "nginx:latest", updatedSbx.Spec.Template.Spec.Containers[0].Image)
 			}
 		})
 	}

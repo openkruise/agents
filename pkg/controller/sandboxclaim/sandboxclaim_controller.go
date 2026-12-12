@@ -102,7 +102,8 @@ type Reconciler struct {
 
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxclaims,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxclaims/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes,verbs=get;list;update;patch
+// +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=agents.kruise.io,resources=checkpoints;sandboxtemplates,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxsets,verbs=get
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;update;patch
 // +kubebuilder:rbac:groups=core,resources=pods/resize,verbs=get;update;patch
@@ -139,30 +140,33 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	newStatus := claim.Status.DeepCopy()
 
 	// Fetch SandboxSet
-	sandboxSet := &agentsv1alpha1.SandboxSet{}
-	sandboxSetKey := client.ObjectKey{Namespace: claim.Namespace, Name: claim.Spec.TemplateName}
-	if err := r.Get(ctx, sandboxSetKey, sandboxSet); err != nil {
-		if errors.IsNotFound(err) {
-			// A Completed claim must keep its terminal status; completing it again would
-			// refresh CompletionTime and patch status on every reconcile. TTL cleanup
-			// does not depend on the SandboxSet, so it still applies here.
-			if claim.Status.Phase == agentsv1alpha1.SandboxClaimPhaseCompleted {
-				strategy, err := r.getControl().EnsureClaimCompleted(ctx, core.ClaimArgs{
-					Claim:     claim,
-					NewStatus: newStatus,
-				})
-				if err != nil {
-					logger.Error(err, "Failed to ensure completed claim, will retry with backoff")
-					return reconcile.Result{}, err
+	var sandboxSet *agentsv1alpha1.SandboxSet
+	if claim.Spec.TemplateName != "" {
+		sandboxSet = &agentsv1alpha1.SandboxSet{}
+		sandboxSetKey := client.ObjectKey{Namespace: claim.Namespace, Name: claim.Spec.TemplateName}
+		if err := r.Get(ctx, sandboxSetKey, sandboxSet); err != nil {
+			if errors.IsNotFound(err) {
+				// A Completed claim must keep its terminal status; completing it again would
+				// refresh CompletionTime and patch status on every reconcile. TTL cleanup
+				// does not depend on the SandboxSet, so it still applies here.
+				if claim.Status.Phase == agentsv1alpha1.SandboxClaimPhaseCompleted {
+					strategy, err := r.getControl().EnsureClaimCompleted(ctx, core.ClaimArgs{
+						Claim:     claim,
+						NewStatus: newStatus,
+					})
+					if err != nil {
+						logger.Error(err, "Failed to ensure completed claim, will retry with backoff")
+						return reconcile.Result{}, err
+					}
+					return requeueResult(logger, strategy), nil
 				}
-				return requeueResult(logger, strategy), nil
+				logger.Info("SandboxSet not found, marking claim as completed")
+				core.TransitionToCompleted(newStatus, "SandboxSetNotFound",
+					fmt.Sprintf("SandboxSet %s not found", claim.Spec.TemplateName))
+				return ctrl.Result{}, r.updateClaimStatus(ctx, *newStatus, claim)
 			}
-			logger.Info("SandboxSet not found, marking claim as completed")
-			core.TransitionToCompleted(newStatus, "SandboxSetNotFound",
-				fmt.Sprintf("SandboxSet %s not found", claim.Spec.TemplateName))
-			return ctrl.Result{}, r.updateClaimStatus(ctx, *newStatus, claim)
+			return reconcile.Result{}, err
 		}
-		return reconcile.Result{}, err
 	}
 
 	// Construct args
@@ -176,6 +180,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	newStatus, shouldRequeue := core.CalculateClaimStatus(args)
 	if shouldRequeue {
 		return reconcile.Result{}, r.updateClaimStatus(ctx, *newStatus, claim)
+	}
+
+	if claim.Spec.CheckpointName != "" && claim.Status.Phase == "" {
+		// Persist the start time first; restarts and external read failures must not reset the clone timeout.
+		return ctrl.Result{Requeue: true}, r.updateClaimStatus(ctx, *newStatus, claim)
 	}
 
 	// Execute business logic and get requeue strategy

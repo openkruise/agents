@@ -493,9 +493,7 @@ func headerValueAccepted(got, accepted []string) bool {
 	return false
 }
 
-// GetTemplateSpec resolves and returns the PodTemplateSpec from the EmbeddedSandboxTemplate.
-// If TemplateRef is specified, it will fetch the SandboxTemplate using the client.
-func GetTemplateSpec(ctx context.Context, cli client.Client, namespace string, embedded *agentsv1alpha1.EmbeddedSandboxTemplate) (*corev1.PodTemplateSpec, error) {
+func GetTemplateSpec(ctx context.Context, cli client.Client, namespace string, embedded *agentsv1alpha1.SandboxSetSpec) (*corev1.PodTemplateSpec, error) {
 	if embedded == nil {
 		return nil, nil
 	}

@@ -194,6 +194,22 @@ spec:
                   PodTemplateDelta stores a Strategic Merge Patch that captures the delta between
                   the running Pod at pause time and the base Pod generated from sandbox.spec.template
                 x-kubernetes-preserve-unknown-fields: true
+              sandboxTemplateDelta:
+                description: |-
+                  SandboxTemplateDelta stores configuration differences between the source Sandbox
+                  and the fixed SandboxTemplate. It is applied only when SandboxClaim constructs
+                  a new Sandbox CR, not during normal resume.
+                x-kubernetes-preserve-unknown-fields: true
+              sandboxTemplateName:
+                description: SandboxTemplateName and SandboxTemplateUID identify the
+                  fixed recovery template for this snapshot.
+                type: string
+              sandboxTemplateUID:
+                description: |-
+                  UID is a type that holds unique ID values, including UUIDs.  Because we
+                  don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                  intent and helps make sure that UIDs and names do not get conflated.
+                type: string
             type: object
         required:
         - spec

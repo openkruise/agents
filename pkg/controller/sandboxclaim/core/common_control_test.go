@@ -18,8 +18,18 @@ package core
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -44,6 +54,7 @@ import (
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils/csiutils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
@@ -194,6 +205,270 @@ func TestCommonControl_BuildClaimOptionsScopesToClaimNamespace(t *testing.T) {
 	opts, err := control.buildClaimOptions(context.Background(), claim, sandboxSet)
 	require.NoError(t, err)
 	assert.Equal(t, claim.Namespace, opts.Namespace)
+}
+
+func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+	requestedMounts := []agentsv1alpha1.CSIMountConfig{{PvName: "claim-pv", MountPath: "/claim-data", SubPath: "claim", ReadOnly: true}}
+	for _, tt := range []struct {
+		name               string
+		configurationDelta bool
+		podDelta           string
+		mounts             []agentsv1alpha1.CSIMountConfig
+		memory             bool
+	}{
+		{name: "empty deltas inherit the baseline"},
+		{name: "apply configuration differences only to the Sandbox CR", configurationDelta: true, podDelta: `{"spec":{"containers":[{"name":"injected","image":"runtime:v1"}]}}`},
+		{name: "Claim does not decode or apply Pod patches", configurationDelta: true, podDelta: `{"spec":{"containers":"invalid"}}`},
+		{name: "empty mount list does not inherit Checkpoint annotations", mounts: []agentsv1alpha1.CSIMountConfig{}},
+		{name: "use explicit dynamic mounts from the Claim", mounts: requestedMounts},
+		{name: "memory snapshot uses explicit dynamic mounts from the Claim", mounts: requestedMounts, memory: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tpl := &agentsv1alpha1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "baseline", Namespace: "default", UID: "template-uid"},
+				Spec: agentsv1alpha1.SandboxTemplateSpec{
+					Template:           &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}}},
+					PersistentContents: []string{agentsv1alpha1.CheckpointPersistentContentFilesystem},
+				},
+			}
+			if len(tt.mounts) > 0 {
+				tpl.Spec.Runtimes = []agentsv1alpha1.RuntimeConfig{{Name: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime}}
+			}
+			cp := &agentsv1alpha1.Checkpoint{
+				ObjectMeta: metav1.ObjectMeta{Name: "snapshot", Namespace: tpl.Namespace, Annotations: map[string]string{
+					agentsv1alpha1.AnnotationCSIVolumeConfig: `[{"pvName":"source-pv","mountPath":"/source-data"}]`,
+				}},
+				Status: agentsv1alpha1.CheckpointStatus{Phase: agentsv1alpha1.CheckpointSucceeded, CheckpointId: "snapshot-id", SandboxTemplateName: tpl.Name, SandboxTemplateUID: tpl.UID},
+			}
+			if tt.memory {
+				cp.Spec.PersistentContents = []string{agentsv1alpha1.CheckpointPersistentContentMemory}
+			}
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tpl).Build()
+			wantImage := "app:v1"
+			if tt.configurationDelta {
+				wantImage = "app:v2"
+				source := &agentsv1alpha1.Sandbox{
+					ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: tpl.Namespace, UID: "source-uid"},
+					Spec:       agentsv1alpha1.SandboxSpec{EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{Template: tpl.Spec.Template.DeepCopy()}},
+				}
+				source.Spec.Template.Spec.Containers[0].Image = wantImage
+				source.Spec.Template.Annotations = map[string]string{"business": "source"}
+				raw, err := sandboxtemplate.BuildSandboxTemplateDelta(tpl, source)
+				require.NoError(t, err)
+				cp.Status.SandboxTemplateDelta = raw
+			}
+			if tt.podDelta != "" {
+				cp.Status.PodTemplateDelta.Raw = []byte(tt.podDelta)
+			}
+			spec, err := sandboxtemplate.BuildSandboxSpecFromCheckpoint(context.Background(), cli, cp)
+			require.NoError(t, err)
+			claim := &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: tpl.Namespace, UID: "claim-uid"},
+				Spec:       agentsv1alpha1.SandboxClaimSpec{CheckpointName: cp.Name, Annotations: map[string]string{"business": "claim"}, DynamicVolumesMount: tt.mounts},
+			}
+			control := NewCommonControl(cli, record.NewFakeRecorder(10), nil, nil).(*commonControl)
+			if len(tt.mounts) > 0 {
+				pv := &corev1.PersistentVolume{
+					ObjectMeta: metav1.ObjectMeta{Name: tt.mounts[0].PvName},
+					Spec: corev1.PersistentVolumeSpec{
+						PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+							Driver: "nasplugin.csi.alibabacloud.com", VolumeHandle: tt.mounts[0].PvName,
+							VolumeAttributes: map[string]string{"path": "/shares/data"},
+						}},
+						AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+					},
+				}
+				mountCache, _, err := cachetest.NewTestCache(t, pv)
+				require.NoError(t, err)
+				control.cache = mountCache
+				storageRegistry := storages.NewStorageProvider()
+				storageRegistry.RegisterProvider(pv.Spec.CSI.Driver, &storages.MountProvider{})
+				control.storageRegistry = storageRegistry
+			}
+			before := spec.DeepCopy()
+			box, err := control.buildCheckpointClaimSandbox(context.Background(), claim, cp, spec)
+			require.NoError(t, err)
+			assert.Equal(t, before, spec, "creating replicas must not modify the shared restore configuration")
+			require.Len(t, box.Spec.Template.Spec.Containers, 1, "Pod injection content must not be mixed into the Sandbox template")
+			assert.Equal(t, wantImage, box.Spec.Template.Spec.Containers[0].Image)
+			assert.Equal(t, "claim", box.Spec.Template.Annotations["business"])
+			assert.Equal(t, cp.Name, box.Annotations[agentsv1alpha1.AnnotationCheckpointName])
+			assert.NotContains(t, box.Annotations, agentsv1alpha1.AnnotationClaimTime)
+			assert.NotContains(t, box.Annotations, agentsv1alpha1.AnnotationRestoreFrom)
+			assert.NotContains(t, box.Spec.Template.Annotations, agentsv1alpha1.AnnotationRestoreFrom)
+			assert.NotContains(t, box.Spec.Template.Annotations, agentsv1alpha1.AnnotationCheckpointName)
+			assert.Equal(t, agentsv1alpha1.ClaimMethodCheckpoint, box.Labels[agentsv1alpha1.LabelSandboxClaimMethod])
+			assert.Equal(t, tpl.Name, box.Annotations[agentsv1alpha1.AnnotationSandboxTemplate])
+			assert.Equal(t, claim.Name, box.Labels[agentsv1alpha1.LabelSandboxClaimName])
+			assert.Equal(t, tpl.Spec.PersistentContents, box.Spec.PersistentContents)
+			assert.Empty(t, box.Spec.OndemandVolumesMount)
+			if len(tt.mounts) > 0 {
+				var gotMounts []agentsv1alpha1.CSIMountConfig
+				require.NoError(t, json.Unmarshal([]byte(box.Annotations[agentsv1alpha1.AnnotationCSIVolumeConfig]), &gotMounts))
+				assert.Equal(t, tt.mounts, gotMounts)
+			} else {
+				assert.NotContains(t, box.Annotations, agentsv1alpha1.AnnotationCSIVolumeConfig)
+			}
+			assert.Empty(t, box.OwnerReferences)
+			other, err := control.buildCheckpointClaimSandbox(context.Background(), claim, cp, spec)
+			require.NoError(t, err)
+			box.Spec.Template.Spec.Containers[0].Image = "changed:v1"
+			box.Spec.Template.Annotations["business"] = "changed"
+			assert.Equal(t, wantImage, other.Spec.Template.Spec.Containers[0].Image)
+			assert.Equal(t, "claim", other.Spec.Template.Annotations["business"])
+			assert.Equal(t, before, spec, "replicas must not affect each other or modify the shared restore configuration")
+		})
+	}
+}
+
+func TestCommonControl_EnsureCheckpointClaim(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	cert := &x509.Certificate{
+		SerialNumber: big.NewInt(1), DNSNames: []string{runtimeclient.RuntimeServerSNI},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IsCA: true, BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	require.NoError(t, err)
+	bundle := &runtimeclient.TLSBundle{CABundle: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
+	for _, tt := range []struct {
+		name                       string
+		ready, delivered, mount    bool
+		initFailure, mountFailure  bool
+		claimTimeout, readyTimeout bool
+		replicas                   int32
+		wantCalls                  []string
+		wantClaimed                int32
+		wantCompleted, wantErr     bool
+	}{
+		{name: "Claim initializes after the Pod is ready", ready: true, replicas: 1, wantCalls: []string{"init"}, wantClaimed: 1, wantCompleted: true},
+		{name: "unready Pod is neither initialized nor delivered", replicas: 1},
+		{name: "delivered replica is not initialized again", ready: true, delivered: true, replicas: 1, wantClaimed: 1, wantCompleted: true},
+		{name: "Claim mounts OSS after init completes", ready: true, mount: true, replicas: 1, wantCalls: []string{"init", "mount"}, wantClaimed: 1, wantCompleted: true},
+		{name: "each replica is initialized and mounted separately", ready: true, mount: true, replicas: 2, wantCalls: []string{"init", "mount", "init", "mount"}, wantClaimed: 2, wantCompleted: true},
+		{name: "init failure prevents delivery and mounting", ready: true, mount: true, initFailure: true, replicas: 1, wantCalls: []string{"init"}, wantErr: true},
+		{name: "OSS mount failure prevents delivery", ready: true, mount: true, mountFailure: true, replicas: 1, wantCalls: []string{"init", "mount"}, wantErr: true},
+		{name: "timed-out Claim does not execute init", ready: true, claimTimeout: true, replicas: 1, wantCompleted: true},
+		{name: "replica wait timeout prevents init", ready: true, readyTimeout: true, replicas: 1, wantCompleted: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := make(chan string, 10)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPost, r.Method)
+				switch r.URL.Path {
+				case "/init":
+					var request struct {
+						EnvVars     map[string]string `json:"envVars"`
+						AccessToken string            `json:"accessToken"`
+					}
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+					assert.Equal(t, map[string]string{"CLAIM_ENV": "new"}, request.EnvVars)
+					assert.Equal(t, "claim-token", request.AccessToken)
+					calls <- "init"
+					if tt.initFailure {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				case "/v1/storage/mounts":
+					var request runtimeclient.CreateMountRequest
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+					assert.Equal(t, "ossplugin.csi.alibabacloud.com", request.Driver)
+					assert.Equal(t, "/claim-data", request.PublishRequest.GetTargetPath())
+					calls <- "mount"
+					w.Header().Set("Content-Type", "application/json")
+					assert.NoError(t, json.NewEncoder(w).Encode(runtimeclient.CreateMountResponse{Success: !tt.mountFailure, MountPath: "/claim-data", Message: "mount result"}))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, MinVersion: tls.VersionTLS12}
+			server.StartTLS()
+			t.Cleanup(server.Close)
+			host, port, err := net.SplitHostPort(server.Listener.Addr().String())
+			require.NoError(t, err)
+			claim := &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default", UID: "claim-uid"},
+				Spec: agentsv1alpha1.SandboxClaimSpec{CheckpointName: "snapshot", Replicas: &tt.replicas,
+					ClaimTimeout: &metav1.Duration{Duration: time.Minute}, WaitReadyTimeout: &metav1.Duration{Duration: time.Minute}},
+			}
+			start := metav1.Now()
+			if tt.claimTimeout {
+				start = metav1.NewTime(time.Now().Add(-2 * time.Minute))
+			}
+			status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
+			tpl := &agentsv1alpha1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "baseline", Namespace: claim.Namespace, UID: "template-uid"},
+				Spec:       agentsv1alpha1.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}}}},
+			}
+			cp := &agentsv1alpha1.Checkpoint{ObjectMeta: metav1.ObjectMeta{Name: claim.Spec.CheckpointName, Namespace: claim.Namespace},
+				Status: agentsv1alpha1.CheckpointStatus{Phase: agentsv1alpha1.CheckpointSucceeded, CheckpointId: "snapshot-id", SandboxTemplateName: tpl.Name, SandboxTemplateUID: tpl.UID}}
+			pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "claim-pv"}, Spec: corev1.PersistentVolumeSpec{
+				PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "ossplugin.csi.alibabacloud.com", VolumeHandle: "claim-pv"}},
+				AccessModes:            []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+			}}
+			objects := []client.Object{tpl, cp, pv}
+			for i := int32(0); i < tt.replicas; i++ {
+				box := &agentsv1alpha1.Sandbox{
+					ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("replica-%d", i), Namespace: claim.Namespace, UID: types.UID(fmt.Sprintf("replica-uid-%d", i)), CreationTimestamp: metav1.Now(),
+						Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: string(claim.UID), agentsv1alpha1.AnnotationRuntimeAccessToken: "claim-token",
+							agentsv1alpha1.AnnotationRuntimeTLSPort: port, agentsv1alpha1.AnnotationInitRuntimeRequest: `{"envVars":{"CLAIM_ENV":"new"},"accessToken":"claim-token"}`}},
+					Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxPending, PodInfo: agentsv1alpha1.PodInfo{PodIP: host}},
+				}
+				if tt.ready {
+					box.Status.Phase = agentsv1alpha1.SandboxRunning
+					box.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}
+				}
+				if tt.delivered {
+					box.Annotations[agentsv1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
+				}
+				if tt.mount {
+					box.Annotations[agentsv1alpha1.AnnotationCSIVolumeConfig] = `[{"pvName":"claim-pv","mountPath":"/claim-data"}]`
+				}
+				if tt.readyTimeout {
+					box.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Minute))
+				}
+				objects = append(objects, box)
+			}
+			testCache, cli, err := cachetest.NewTestCache(t, objects...)
+			require.NoError(t, err)
+			control := NewCommonControl(cli, record.NewFakeRecorder(10), testCache, bundle).(*commonControl)
+			registry := storages.NewStorageProvider()
+			registry.RegisterProvider(pv.Spec.CSI.Driver, &storages.MountProvider{})
+			control.storageRegistry = registry
+			t.Cleanup(func() { checkpointClaimCreateExpectations.DeleteExpectations(string(claim.UID)) })
+			_, err = control.ensureCheckpointClaim(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantClaimed, status.ClaimedReplicas)
+			assert.Equal(t, tt.wantCompleted, status.Phase == agentsv1alpha1.SandboxClaimPhaseCompleted)
+			var gotCalls []string
+			for len(calls) > 0 {
+				gotCalls = append(gotCalls, <-calls)
+			}
+			assert.Equal(t, tt.wantCalls, gotCalls)
+			for i := int32(0); i < tt.replicas; i++ {
+				box := &agentsv1alpha1.Sandbox{}
+				require.NoError(t, cli.Get(t.Context(), client.ObjectKey{Namespace: claim.Namespace, Name: fmt.Sprintf("replica-%d", i)}, box))
+				assert.Equal(t, tt.wantClaimed > 0, box.Annotations[agentsv1alpha1.AnnotationClaimTime] != "")
+				for _, condition := range box.Status.Conditions {
+					assert.NotEqual(t, string(agentsv1alpha1.RuntimeInitialized), condition.Type)
+				}
+			}
+			if tt.wantClaimed > 0 {
+				_, err = control.ensureCheckpointClaim(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
+				require.NoError(t, err)
+				assert.Empty(t, calls, "repeated reconciliations must not execute init or mount again")
+			}
+		})
+	}
 }
 
 func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
@@ -2271,10 +2546,8 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: agentsv1alpha1.SandboxSetSpec{
-					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
-							Name: "my-template-with-runtime",
-						},
+					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
+						Name: "my-template-with-runtime",
 					},
 				},
 			},
@@ -2319,10 +2592,8 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: agentsv1alpha1.SandboxSetSpec{
-					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
-							Name: "my-template-without-runtime",
-						},
+					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
+						Name: "my-template-without-runtime",
 					},
 				},
 			},
@@ -2366,10 +2637,8 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: agentsv1alpha1.SandboxSetSpec{
-					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
-							Name: "does-not-exist",
-						},
+					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
+						Name: "does-not-exist",
 					},
 				},
 			},

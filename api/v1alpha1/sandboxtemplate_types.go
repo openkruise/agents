@@ -44,7 +44,6 @@ type SandboxTemplateSpec struct {
 	BuildOptions *SandboxTemplateBuildOptions `json:"buildOptions,omitempty"`
 
 	// Template describes the pods that will be created.
-	// Template is mutual exclusive with TemplateRef
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Schemaless
 	// +optional

@@ -185,7 +185,7 @@ func TestClaimCreationOutcomes(t *testing.T) {
 			}
 			wrapped := &Sandbox{Sandbox: initial, Cache: cache}
 			metrics := Metrics{}
-			err = runClaimPostProcesses(ctx, wrapped, tt.lockType, Options{WaitReadyTimeout: 20 * time.Millisecond}, cache, &metrics)
+			err = RunClaimPostProcesses(ctx, wrapped, tt.lockType, Options{WaitReadyTimeout: 20 * time.Millisecond}, cache, &metrics)
 			if tt.wantErr {
 				require.Error(t, err)
 			} else {
@@ -1946,6 +1946,7 @@ func TestNewSandboxFromSandboxSet_TemplateRef(t *testing.T) {
 			wantAnnos: map[string]string{
 				"source":                           "sbt",
 				v1alpha1.SandboxAnnotationPriority: "100",
+				v1alpha1.AnnotationSandboxTemplate: refName,
 			},
 		},
 		{
@@ -1991,10 +1992,8 @@ func TestNewSandboxFromSandboxSet_TemplateRef(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: v1alpha1.SandboxSetSpec{
-					Probes: tt.poolProbes,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: refName},
-					},
+					Probes:      tt.poolProbes,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: refName},
 				},
 			}
 			require.NoError(t, fc.Create(t.Context(), sbs))
@@ -2060,7 +2059,6 @@ func TestNewSandboxFromSandboxSet_TemplateRef(t *testing.T) {
 			}
 			// The referenced template is materialized into the Sandbox spec.
 			require.NotNil(t, sbx.Spec.Template)
-			assert.Nil(t, sbx.Spec.TemplateRef)
 			assert.Equal(t, "img:v1", sbx.Spec.Template.Spec.Containers[0].Image)
 			assert.Equal(t, templateName, sbx.Spec.Template.Labels[v1alpha1.LabelSandboxPool])
 			assert.Equal(t, refName, sbx.Spec.Template.Labels[v1alpha1.LabelSandboxTemplate])
@@ -2141,7 +2139,7 @@ func TestRunClaimPostProcesses_RuntimeTransport(t *testing.T) {
 			// and the nil cache is never dereferenced.
 			opts := Options{RuntimeTLSBundle: tt.bundle}
 
-			err := runClaimPostProcesses(t.Context(), sbx, LockTypeUpdate, opts, nil, &Metrics{})
+			err := RunClaimPostProcesses(t.Context(), sbx, LockTypeUpdate, opts, nil, &Metrics{})
 
 			if !tt.wantErr {
 				require.NoError(t, err)
@@ -2285,7 +2283,7 @@ func TestRunClaimPostProcesses_ResolvesTransportAfterWaitReady(t *testing.T) {
 			}
 			metrics := &Metrics{}
 
-			err := runClaimPostProcesses(t.Context(), sbx, LockTypeCreate, opts, testInfra.Cache, metrics)
+			err := RunClaimPostProcesses(t.Context(), sbx, LockTypeCreate, opts, testInfra.Cache, metrics)
 
 			if tt.wantErr {
 				require.Error(t, err, "resolution must run after the refresh and reject the unusable stamp")

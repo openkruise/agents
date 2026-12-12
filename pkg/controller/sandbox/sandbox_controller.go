@@ -268,7 +268,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// Record sandbox lifecycle metrics on every reconcile
 	recordSandboxMetrics(box, pod)
 
-	if box.Spec.Template == nil && box.Spec.TemplateRef == nil {
+	if box.Spec.Template == nil {
 		if !box.DeletionTimestamp.IsZero() {
 			newStatus := box.Status.DeepCopy()
 			args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus}

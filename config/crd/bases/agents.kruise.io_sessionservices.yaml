@@ -864,9 +864,7 @@ spec:
                 - Deferred
                 type: string
               template:
-                description: |-
-                  Template describes the pods that will be created.
-                  Template is mutual exclusive with TemplateRef
+                description: Template describes the pods that will be created.
                 x-kubernetes-preserve-unknown-fields: true
               updateStrategy:
                 default: {}
