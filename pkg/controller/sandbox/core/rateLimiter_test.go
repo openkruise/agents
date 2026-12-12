@@ -261,6 +261,47 @@ func TestUpdateRateLimiter(t *testing.T) {
 		}
 	})
 
+	t.Run("forget removes only the named sandbox from track", func(t *testing.T) {
+		rl := NewRateLimiter()
+		rl.UpdateRateLimiter(newSandbox("default", "box1", agentsv1alpha1.SandboxPending, withPriorityAnnotation("1")))
+		rl.UpdateRateLimiter(newSandbox("default", "box2", agentsv1alpha1.SandboxPending, withPriorityAnnotation("1")))
+		rl.UpdateRateLimiter(newSandbox("other", "box1", agentsv1alpha1.SandboxPending, withPriorityAnnotation("1")))
+
+		rl.Forget("default", "box1")
+		// Forgetting the same or an untracked sandbox again is a no-op.
+		rl.Forget("default", "box1")
+		rl.Forget("default", "missing")
+
+		if _, ok := rl.highPrioritySandboxTrack["default/box1"]; ok {
+			t.Error("expected default/box1 to be removed from track")
+		}
+		for _, key := range []string{"default/box2", "other/box1"} {
+			if _, ok := rl.highPrioritySandboxTrack[key]; !ok {
+				t.Errorf("expected %s to stay in track", key)
+			}
+		}
+		if rl.getPrioritySandboxTrackCount() != 2 {
+			t.Errorf("expected track count=2 after forget, got %d", rl.getPrioritySandboxTrackCount())
+		}
+	})
+
+	t.Run("forgotten name can be tracked for a new sandbox", func(t *testing.T) {
+		rl := NewRateLimiter()
+		box := newSandbox("default", "reused", agentsv1alpha1.SandboxPending, withPriorityAnnotation("1"))
+		rl.UpdateRateLimiter(box)
+		rl.Forget(box.Namespace, box.Name)
+		if rl.getPrioritySandboxTrackCount() != 0 {
+			t.Fatal("deleted sandbox is still tracked")
+		}
+		if !rl.UpdateRateLimiter(box.DeepCopy()) || rl.getPrioritySandboxTrackCount() != 1 {
+			t.Fatal("a new sandbox with the same name must be tracked again")
+		}
+		rl.Forget(box.Namespace, box.Name)
+		if rl.getPrioritySandboxTrackCount() != 0 {
+			t.Fatal("recreated sandbox was not forgotten")
+		}
+	})
+
 	t.Run("sandbox creation timeout, removed from track", func(t *testing.T) {
 		rl := NewRateLimiter()
 		oldDelay := maxSandboxCreateDelay
