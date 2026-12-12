@@ -130,9 +130,8 @@ var _ = Describe("Commit", func() {
 		const tlsRegistryHost = "tls-registry.e2e-registry.svc.cluster.local:5443"
 
 		It("should commit and push successfully to TLS registry with certs.d configured", func() {
-			// Create sandbox and wait for Running
 			Expect(k8sClient.Create(ctx, sandbox)).To(Succeed())
-			waitSandboxRunning(ctx, namespace, sandbox.Name)
+			pod := waitForBoundSandboxPod(ctx, sandbox)
 
 			// Create commit targeting the TLS registry (no auth needed, no insecureRegistry)
 			commit := &agentsv1alpha1.Commit{
@@ -141,7 +140,7 @@ var _ = Describe("Commit", func() {
 					Namespace: namespace,
 				},
 				Spec: agentsv1alpha1.CommitSpec{
-					PodName:       sandbox.Name,
+					PodName:       pod.Name,
 					ContainerName: "workspace",
 					Image:         fmt.Sprintf("%s/test-commit:tls-%d", tlsRegistryHost, time.Now().UnixNano()),
 				},
@@ -171,7 +170,7 @@ var _ = Describe("Commit", func() {
 	Context("Commit push failure", func() {
 		It("should record PushCommittedImageFailed condition when the registry is unreachable", func() {
 			Expect(k8sClient.Create(ctx, sandbox)).To(Succeed())
-			waitSandboxRunning(ctx, namespace, sandbox.Name)
+			pod := waitForBoundSandboxPod(ctx, sandbox)
 
 			// registry.invalid never resolves: the local commit (snapshot) step
 			// succeeds but nerdctl push fails with a network error, so the
@@ -182,7 +181,7 @@ var _ = Describe("Commit", func() {
 					Namespace: namespace,
 				},
 				Spec: agentsv1alpha1.CommitSpec{
-					PodName:       sandbox.Name,
+					PodName:       pod.Name,
 					ContainerName: "workspace",
 					Image:         fmt.Sprintf("registry.invalid:5000/test-commit:fail-%d", time.Now().UnixNano()),
 				},
@@ -208,7 +207,7 @@ var _ = Describe("Commit", func() {
 	Context("Commit deletion", func() {
 		It("should clean up resources when commit is deleted", func() {
 			Expect(k8sClient.Create(ctx, sandbox)).To(Succeed())
-			waitSandboxRunning(ctx, namespace, sandbox.Name)
+			pod := waitForBoundSandboxPod(ctx, sandbox)
 
 			commit := &agentsv1alpha1.Commit{
 				ObjectMeta: metav1.ObjectMeta{
@@ -216,7 +215,7 @@ var _ = Describe("Commit", func() {
 					Namespace: namespace,
 				},
 				Spec: agentsv1alpha1.CommitSpec{
-					PodName:       sandbox.Name,
+					PodName:       pod.Name,
 					ContainerName: "workspace",
 					Image:         "localhost:5000/test-commit:e2e-delete",
 				},
@@ -250,18 +249,6 @@ var _ = Describe("Commit", func() {
 })
 
 // --- Helpers ---
-
-func waitSandboxRunning(ctx context.Context, namespace, name string) {
-	Eventually(func() agentsv1alpha1.SandboxPhase {
-		got := &agentsv1alpha1.Sandbox{}
-		if err := k8sClient.Get(ctx, types.NamespacedName{
-			Name: name, Namespace: namespace,
-		}, got); err != nil {
-			return ""
-		}
-		return got.Status.Phase
-	}, 120*time.Second, 3*time.Second).Should(Equal(agentsv1alpha1.SandboxRunning))
-}
 
 func verifyCommitJobCompleted(ctx context.Context, namespace, commitName string) {
 	commitGot := &agentsv1alpha1.Commit{}

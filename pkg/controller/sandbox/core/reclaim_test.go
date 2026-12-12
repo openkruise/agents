@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -52,6 +53,12 @@ func reclaimTestScheme(t *testing.T) *runtime.Scheme {
 		t.Fatalf("add agents scheme: %v", err)
 	}
 	return scheme
+}
+
+func reclaimTestClient(t *testing.T, objects ...client.Object) client.WithWatch {
+	t.Helper()
+	return fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).
+		WithStatusSubresource(&agentsv1alpha1.Sandbox{}).WithObjects(objects...).Build()
 }
 
 func controllerRef(kind schema.GroupVersionKind, name string, uid types.UID) metav1.OwnerReference {
@@ -140,6 +147,40 @@ func seedReclaimAdoption(t *testing.T, box, donor *agentsv1alpha1.Sandbox, pod *
 	metav1.SetMetaDataAnnotation(&box.ObjectMeta, agentsv1alpha1.AnnotationReclaimAdoptedFrom, string(marker))
 }
 
+func TestReclaimDoesNotLoseDirectPVCBinding(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		fallback bool
+	}{
+		{name: "falls back to cold start", fallback: true},
+		{name: "waits with a diagnostic when fallback is disabled"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			box := reclaimBox(nil, true)
+			box.Spec.PauseStrategy.ReclaimStrategy = &agentsv1alpha1.ReclaimStrategy{CreateOnNoStock: &tt.fallback}
+			box.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+				Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "existing-data"}},
+			}}}}
+			donor, pod := reclaimDonor(nil)
+			box.Status.UpdateRevision = "rev-2"
+			cli := reclaimTestClient(t, box, donor, pod)
+			control := NewReclaimControl(cli, record.NewFakeRecorder(10))
+			status := box.Status.DeepCopy()
+			handled, err := control.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status})
+			require.NoError(t, err)
+			require.Equal(t, !tt.fallback, handled)
+			require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+			require.True(t, metav1.IsControlledBy(pod, donor))
+			if !tt.fallback {
+				cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed))
+				require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, cond.Reason)
+				require.Contains(t, cond.Message, "PVC volumes")
+				require.Zero(t, ReclaimResumeRequeueAfter(box, status, time.Now()))
+			}
+		})
+	}
+}
+
 func lockReclaimDonor(box, donor *agentsv1alpha1.Sandbox) {
 	utils.LockSandbox(donor, string(box.UID), box.Name)
 	metav1.SetMetaDataAnnotation(&donor.ObjectMeta, agentsv1alpha1.AnnotationReclaimDonorOf, box.Name)
@@ -149,61 +190,31 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 	runtimes := []agentsv1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
 
 	t.Run("recovers the transferred pod before deleting the donor", func(t *testing.T) {
+		ctx := t.Context()
 		donor, pod := reclaimDonor(runtimes)
 		box := reclaimBox(runtimes, true)
-		scheme := reclaimTestScheme(t)
-		cli := fake.NewClientBuilder().WithScheme(scheme).
-			WithObjects(box, donor, pod).
-			WithStatusSubresource(box, donor).Build()
+		cli := reclaimTestClient(t, box, donor, pod)
 		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
 
 		newStatus := box.Status.DeepCopy()
-		adopted, err := control.AdoptPooledPod(context.Background(), EnsureFuncArgs{Box: box, NewStatus: newStatus})
-		if err != nil {
-			t.Fatalf("AdoptPooledPod() error = %v", err)
-		}
-		if !adopted {
-			t.Fatal("AdoptPooledPod() adopted = false, want true")
-		}
+		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: newStatus})
+		require.NoError(t, err)
+		require.True(t, adopted)
 
-		// The Pod keeps its donor-side name and now answers to the resuming sandbox.
 		adoptedPod := &corev1.Pod{}
-		if err := cli.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "donor-pod"}, adoptedPod); err != nil {
-			t.Fatalf("get adopted pod: %v", err)
-		}
-		if ref := metav1.GetControllerOf(adoptedPod); ref == nil || ref.UID != box.UID {
-			t.Errorf("pod controller ref = %+v, want uid %s", ref, box.UID)
-		}
-		if got := adoptedPod.Labels[agentsv1alpha1.LabelSandboxName]; got != "my-box" {
-			t.Errorf("pod sandbox-name label = %q, want my-box", got)
-		}
-		if got := adoptedPod.Labels[agentsv1alpha1.LabelSandboxUID]; got != string(box.UID) {
-			t.Errorf("pod sandbox-uid label = %q, want %s", got, box.UID)
-		}
-
-		// status.podInfo.name is the authoritative Pod identity from here on.
-		if newStatus.PodInfo.Name != "donor-pod" {
-			t.Errorf("podInfo.name = %q, want donor-pod", newStatus.PodInfo.Name)
-		}
-		if newStatus.PodInfo.PodIP != "10.0.0.9" {
-			t.Errorf("podInfo.podIP = %q, want 10.0.0.9", newStatus.PodInfo.PodIP)
-		}
-		if newStatus.ReclaimCount != 1 {
-			t.Errorf("reclaimCount = %d, want 1", newStatus.ReclaimCount)
-		}
-		cond := &metav1.Condition{}
-		for i := range newStatus.Conditions {
-			if newStatus.Conditions[i].Type == string(agentsv1alpha1.SandboxConditionResumed) {
-				cond = &newStatus.Conditions[i]
-			}
-		}
-		if cond.Status != metav1.ConditionFalse || cond.Reason != agentsv1alpha1.SandboxResumeReasonReclaimAdopt {
-			t.Errorf("resumed condition = %s/%s, want False/%s",
-				cond.Status, cond.Reason, agentsv1alpha1.SandboxResumeReasonReclaimAdopt)
-		}
+		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), adoptedPod))
+		require.True(t, metav1.IsControlledBy(adoptedPod, box))
+		require.Equal(t, box.Name, adoptedPod.Labels[agentsv1alpha1.LabelSandboxName])
+		require.Equal(t, string(box.UID), adoptedPod.Labels[agentsv1alpha1.LabelSandboxUID])
+		require.Equal(t, pod.Name, newStatus.PodInfo.Name)
+		require.Equal(t, pod.Status.PodIP, newStatus.PodInfo.PodIP)
+		require.EqualValues(t, 1, newStatus.ReclaimCount)
+		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+		require.NotNil(t, cond)
+		require.Equal(t, metav1.ConditionFalse, cond.Status)
+		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
 
 		// Simulate the owner change succeeding but status persistence failing.
-		ctx := t.Context()
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(donor), &agentsv1alpha1.Sandbox{}))
 		stored := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), stored))
@@ -234,9 +245,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		donor, pod := reclaimDonor(runtimes)
 		pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = "rev-2"
 		box := reclaimBox(runtimes, true)
-		scheme := reclaimTestScheme(t)
-		cli := fake.NewClientBuilder().WithScheme(scheme).
-			WithObjects(box, donor, pod).WithStatusSubresource(box, donor).Build()
+		cli := reclaimTestClient(t, box, donor, pod)
 		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
 
 		newStatus := box.Status.DeepCopy()
@@ -247,21 +256,14 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		if !adopted {
 			t.Fatal("AdoptPooledPod() adopted = false, want true")
 		}
-		var reason string
-		for i := range newStatus.Conditions {
-			if newStatus.Conditions[i].Type == string(agentsv1alpha1.SandboxConditionResumed) {
-				reason = newStatus.Conditions[i].Reason
-			}
-		}
-		if reason != agentsv1alpha1.SandboxResumeReasonReclaimDrift {
-			t.Errorf("resumed reason = %q, want %q", reason, agentsv1alpha1.SandboxResumeReasonReclaimDrift)
-		}
+		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+		require.NotNil(t, cond)
+		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimDrift, cond.Reason)
 	})
 
 	t.Run("no pool configured falls back without error", func(t *testing.T) {
 		box := reclaimBox(runtimes, false)
-		scheme := reclaimTestScheme(t)
-		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box).WithStatusSubresource(box).Build()
+		cli := reclaimTestClient(t, box)
 		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
 
 		newStatus := box.Status.DeepCopy()
@@ -277,14 +279,29 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		}
 	})
 
+	t.Run("no pool with fallback disabled waits without polling", func(t *testing.T) {
+		box := reclaimBox(nil, false)
+		fallback := false
+		box.Spec.PauseStrategy.ReclaimStrategy = &agentsv1alpha1.ReclaimStrategy{CreateOnNoStock: &fallback}
+		control := NewReclaimControl(reclaimTestClient(t, box), record.NewFakeRecorder(10))
+		status := box.Status.DeepCopy()
+		cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed))
+		cond.LastTransitionTime = metav1.Time{}
+		handled, err := control.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status})
+		require.NoError(t, err)
+		require.True(t, handled)
+		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, cond.Reason)
+		require.Contains(t, cond.Message, "no pool configured")
+		require.False(t, cond.LastTransitionTime.IsZero())
+		require.Zero(t, ReclaimResumeRequeueAfter(box, status, time.Now()))
+	})
+
 	t.Run("an incompatible donor leaves the resume waiting", func(t *testing.T) {
 		// The donor lacks the CSI runtime, so it cannot serve the original sandbox's
 		// on-demand mounts and must not be adopted.
 		donor, pod := reclaimDonor([]agentsv1alpha1.RuntimeConfig{{Name: "agent-runtime"}})
 		box := reclaimBox(runtimes, true)
-		scheme := reclaimTestScheme(t)
-		cli := fake.NewClientBuilder().WithScheme(scheme).
-			WithObjects(box, donor, pod).WithStatusSubresource(box, donor).Build()
+		cli := reclaimTestClient(t, box, donor, pod)
 		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
 
 		newStatus := box.Status.DeepCopy()
@@ -309,8 +326,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 	t.Run("a non-reclaim sandbox is never adopted", func(t *testing.T) {
 		box := reclaimBox(runtimes, true)
 		box.Spec.PauseStrategy.Type = agentsv1alpha1.PauseStrategyStop
-		scheme := reclaimTestScheme(t)
-		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box).WithStatusSubresource(box).Build()
+		cli := reclaimTestClient(t, box)
 		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
 
 		newStatus := box.Status.DeepCopy()
@@ -332,9 +348,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		box.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{
 			ObjectMeta: metav1.ObjectMeta{Name: "data"},
 		}}
-		scheme := reclaimTestScheme(t)
-		cli := fake.NewClientBuilder().WithScheme(scheme).
-			WithObjects(box, donor, pod).WithStatusSubresource(box, donor).Build()
+		cli := reclaimTestClient(t, box, donor, pod)
 		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
 
 		newStatus := box.Status.DeepCopy()
@@ -358,23 +372,64 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		}
 	})
 
-	t.Run("continues when interrupted before the donor lock", func(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		locked bool
+		legacy bool
+	}{
+		{name: "recovers before donor lock"},
+		{name: "recovers after donor lock", locked: true},
+		{name: "recovers a legacy donor-name marker", locked: true, legacy: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			donor, pod := reclaimDonor(runtimes)
+			box := reclaimBox(runtimes, true)
+			seedReclaimAdoption(t, box, donor, pod)
+			if tt.legacy {
+				box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] = donor.Name
+			}
+			if tt.locked {
+				lockReclaimDonor(box, donor)
+			}
+			cli := reclaimTestClient(t, box, donor, pod)
+			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(donor), donor))
+			lockVersion := donor.ResourceVersion
+			control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+			status := box.Status.DeepCopy()
+			handled, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: status})
+			require.NoError(t, err)
+			require.True(t, handled)
+			require.Equal(t, pod.UID, status.PodInfo.PodUID)
+			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(donor), donor))
+			require.True(t, holdsReclaimLock(donor, box))
+			if tt.locked {
+				require.Equal(t, lockVersion, donor.ResourceVersion)
+			}
+			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+			require.True(t, metav1.IsControlledBy(pod, box))
+		})
+	}
+
+	t.Run("a competing donor lock wins over a saved marker", func(t *testing.T) {
 		ctx := t.Context()
 		donor, pod := reclaimDonor(runtimes)
 		box := reclaimBox(runtimes, true)
 		seedReclaimAdoption(t, box, donor, pod)
-		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).
-			WithObjects(box, donor, pod).WithStatusSubresource(box, donor).Build()
-		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+		utils.LockSandbox(donor, "competing-lock", "competing-owner")
+		cli := reclaimTestClient(t, box, donor, pod)
+		control := NewReclaimControl(cli, record.NewFakeRecorder(10))
 		status := box.Status.DeepCopy()
 		handled, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: status})
 		require.NoError(t, err)
-		require.True(t, handled)
-		require.Equal(t, pod.UID, status.PodInfo.PodUID)
+		require.False(t, handled)
+		require.Empty(t, status.PodInfo.Name)
+		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), box))
+		require.Empty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(donor), donor))
-		require.True(t, holdsReclaimLock(donor, box))
+		require.Equal(t, "competing-lock", donor.Annotations[agentsv1alpha1.AnnotationLock])
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), pod))
-		require.True(t, metav1.IsControlledBy(pod, box))
+		require.True(t, metav1.IsControlledBy(pod, donor))
 	})
 
 	t.Run("unlocks the donor if its Pod disappeared before transfer", func(t *testing.T) {
@@ -383,8 +438,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		box := reclaimBox(runtimes, true)
 		seedReclaimAdoption(t, box, donor, pod)
 		lockReclaimDonor(box, donor)
-		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).
-			WithObjects(box, donor).WithStatusSubresource(box, donor).Build()
+		cli := reclaimTestClient(t, box, donor)
 		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
 		handled, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
 		require.NoError(t, err)
@@ -404,7 +458,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
 		donor.UID = "recreated-donor-uid"
 		lockReclaimDonor(box, donor)
-		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).WithObjects(box, donor, pod).Build()
+		cli := reclaimTestClient(t, box, donor, pod)
 		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
 
 		handled, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy(), Pod: pod})
@@ -448,6 +502,7 @@ func TestReclaimResumeRequeueAfter(t *testing.T) {
 		elapsed  time.Duration
 		fallback bool
 		upgrade  bool
+		mutate   func(*agentsv1alpha1.SandboxStatus, *metav1.Condition)
 		want     time.Duration
 	}{
 		{name: "checks periodically", fallback: true, want: time.Second},
@@ -455,6 +510,15 @@ func TestReclaimResumeRequeueAfter(t *testing.T) {
 		{name: "checks promptly if the deadline passed during reconcile", elapsed: time.Minute, fallback: true, want: time.Millisecond},
 		{name: "keeps checking after the deadline without fallback", elapsed: time.Minute, want: time.Second},
 		{name: "also schedules retries when an upgrade first resumes the Sandbox", fallback: true, upgrade: true, want: time.Second},
+		{name: "does not poll once the upgrade is past resuming", upgrade: true, mutate: func(status *agentsv1alpha1.SandboxStatus, _ *metav1.Condition) {
+			utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionUpgrading)).Reason = agentsv1alpha1.SandboxUpgradingReasonUpgradePod
+		}},
+		{name: "does not poll after successful resume", mutate: func(_ *agentsv1alpha1.SandboxStatus, cond *metav1.Condition) {
+			cond.Status = metav1.ConditionTrue
+		}},
+		{name: "waits when the transition timestamp is missing", fallback: true, want: time.Second, mutate: func(_ *agentsv1alpha1.SandboxStatus, cond *metav1.Condition) {
+			cond.LastTransitionTime = metav1.Time{}
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -470,6 +534,9 @@ func TestReclaimResumeRequeueAfter(t *testing.T) {
 					Type:   string(agentsv1alpha1.SandboxConditionUpgrading),
 					Reason: agentsv1alpha1.SandboxUpgradingReasonResuming,
 				})
+			}
+			if tt.mutate != nil {
+				tt.mutate(status, cond)
 			}
 			require.Equal(t, tt.want, ReclaimResumeRequeueAfter(box, status, now))
 		})
@@ -497,417 +564,238 @@ func eventsContain(events []string, substr string) bool {
 	return false
 }
 
-// TestReclaimControl_AdoptPooledPod_APIFailures drives every client failure the adopt
-// sequence can hit. Each has to surface as an error so the reconcile retries: a
-// swallowed failure leaves either a locked donor or a half-parented Pod behind. The
-// assertions also pin the ordering — what is already persisted when a step fails is
-// exactly what makes the crash-recovery paths above sufficient.
 func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 	runtimes := []agentsv1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
-	ctx := context.Background()
 	errBoom := errors.New("boom")
-
-	build := func(t *testing.T, funcs *interceptor.Funcs, objs ...client.Object) client.Client {
-		t.Helper()
-		b := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).WithObjects(objs...)
-		if funcs != nil {
-			b = b.WithInterceptorFuncs(*funcs)
-		}
-		return b.Build()
+	tests := []struct {
+		name, stage, fail, message string
+		marker, locked, donorGone  bool
+	}{
+		{name: "marker write", fail: "sandbox patch", message: "failed to mark reclaim adoption"},
+		{name: "pod transfer", fail: "pod patch", message: "failed to reparent adopted pod", marker: true, locked: true},
+		{name: "marker cleanup", stage: "bound", fail: "sandbox patch", message: "failed to clear reclaim marker", marker: true, donorGone: true},
+		{name: "pool listing", fail: "list", message: "failed to list sandboxes in pool"},
+		{name: "initial lock", fail: "update", message: "failed to lock reclaim donor", marker: true},
+		{name: "recovery lock", stage: "marked", fail: "update", message: "failed to lock reclaim donor", marker: true},
+		{name: "recovery donor read", stage: "marked", fail: "get donor", message: "read reclaim donor", marker: true},
+		{name: "recovery Pod read", stage: "marked", fail: "get pod", message: "read reclaim pod", marker: true},
+		{name: "donor unlock", stage: "missing pod", fail: "update", message: "release reclaim donor", marker: true, locked: true},
+		{name: "donor deletion", stage: "bound", fail: "delete", message: "failed to orphan-delete reclaim donor", marker: true, locked: true},
+		{name: "donor deletion during receiver termination", stage: "terminating", fail: "delete", message: "failed to orphan-delete reclaim donor", marker: true, locked: true},
 	}
-	failPatch := func(kind func(client.Object) bool) *interceptor.Funcs {
-		return &interceptor.Funcs{
-			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object,
-				patch client.Patch, opts ...client.PatchOption) error {
-				if kind(obj) {
-					return errBoom
-				}
-				return c.Patch(ctx, obj, patch, opts...)
-			},
-		}
-	}
-	isPod := func(obj client.Object) bool { _, ok := obj.(*corev1.Pod); return ok }
-	isSandbox := func(obj client.Object) bool { _, ok := obj.(*agentsv1alpha1.Sandbox); return ok }
-
-	t.Run("a failed adoption marker aborts before the pod is touched", func(t *testing.T) {
-		donor, pod := reclaimDonor(runtimes)
-		box := reclaimBox(runtimes, true)
-		cli := build(t, failPatch(isSandbox), box, donor, pod)
-		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
-
-		newStatus := box.Status.DeepCopy()
-		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: newStatus})
-		if err == nil || !strings.Contains(err.Error(), "failed to mark reclaim adoption") {
-			t.Fatalf("AdoptPooledPod() error = %v, want the marker write failure", err)
-		}
-		if adopted {
-			t.Error("AdoptPooledPod() adopted = true, want false")
-		}
-		untouched := &corev1.Pod{}
-		if err := cli.Get(ctx, client.ObjectKeyFromObject(pod), untouched); err != nil {
-			t.Fatalf("get pod: %v", err)
-		}
-		if ref := metav1.GetControllerOf(untouched); ref == nil || ref.Name != "donor" {
-			t.Errorf("pod controller = %+v, want the donor still owning it", ref)
-		}
-	})
-
-	t.Run("a failed pod reparent leaves the marker behind for recovery", func(t *testing.T) {
-		donor, pod := reclaimDonor(runtimes)
-		box := reclaimBox(runtimes, true)
-		cli := build(t, failPatch(isPod), box, donor, pod)
-		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
-
-		newStatus := box.Status.DeepCopy()
-		_, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: newStatus})
-		if err == nil || !strings.Contains(err.Error(), "failed to reparent adopted pod") {
-			t.Fatalf("AdoptPooledPod() error = %v, want the reparent failure", err)
-		}
-		marked := &agentsv1alpha1.Sandbox{}
-		if err := cli.Get(ctx, client.ObjectKeyFromObject(box), marked); err != nil {
-			t.Fatalf("get sandbox: %v", err)
-		}
-		var marker reclaimAdoption
-		require.NoError(t, json.Unmarshal([]byte(marked.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]), &marker))
-		require.Equal(t, donor.UID, marker.DonorUID)
-		require.Equal(t, pod.UID, marker.PodUID)
-		if newStatus.PodInfo.Name != "" {
-			t.Errorf("podInfo.name = %q, want it untouched", newStatus.PodInfo.Name)
-		}
-	})
-
-	t.Run("a failed marker clear after donor cleanup is recoverable", func(t *testing.T) {
-		donor, pod := reclaimDonor(runtimes)
-		box := reclaimBox(runtimes, true)
-		seedReclaimAdoption(t, box, donor, pod)
-		lockReclaimDonor(box, donor)
-		pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}
-		box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
-		cli := build(t, failPatch(isSandbox), box, donor, pod)
-		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
-
-		_, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
-		require.ErrorIs(t, err, errBoom)
-		require.Contains(t, err.Error(), "failed to clear reclaim marker")
-		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), box))
-		require.NotEmpty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
-		require.True(t, apierrors.IsNotFound(cli.Get(ctx, client.ObjectKeyFromObject(donor), &agentsv1alpha1.Sandbox{})))
-	})
-
-	t.Run("a failing pool listing is reported", func(t *testing.T) {
-		donor, pod := reclaimDonor(runtimes)
-		box := reclaimBox(runtimes, true)
-		cli := build(t, &interceptor.Funcs{
-			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
-				opts ...client.ListOption) error {
-				if _, ok := list.(*agentsv1alpha1.SandboxList); ok {
-					return errBoom
-				}
-				return c.List(ctx, list, opts...)
-			},
-		}, box, donor, pod)
-		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
-
-		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
-		if err == nil {
-			t.Fatal("AdoptPooledPod() error = nil, want the listing failure")
-		}
-		if adopted {
-			t.Error("AdoptPooledPod() adopted = true, want false")
-		}
-	})
-
-	t.Run("a lost donor lock is reported rather than treated as no stock", func(t *testing.T) {
-		donor, pod := reclaimDonor(runtimes)
-		box := reclaimBox(runtimes, true)
-		cli := build(t, &interceptor.Funcs{
-			Update: func(ctx context.Context, c client.WithWatch, obj client.Object,
-				opts ...client.UpdateOption) error {
-				if isSandbox(obj) {
-					return errBoom
-				}
-				return c.Update(ctx, obj, opts...)
-			},
-		}, box, donor, pod)
-		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
-
-		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
-		if err == nil {
-			t.Fatal("AdoptPooledPod() error = nil, want the lock failure")
-		}
-		if adopted || IsReclaimNoStock(err) {
-			t.Errorf("AdoptPooledPod() = (%v, %v), want a retryable failure", adopted, err)
-		}
-	})
-
-	t.Run("an elapsed reclaim timeout falls back without consulting the pool", func(t *testing.T) {
-		box := reclaimBox(runtimes, true)
-		for i := range box.Status.Conditions {
-			if box.Status.Conditions[i].Type == string(agentsv1alpha1.SandboxConditionResumed) {
-				box.Status.Conditions[i].LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			box := reclaimBox(runtimes, true)
+			donor, pod := reclaimDonor(runtimes)
+			if tt.stage != "" {
+				seedReclaimAdoption(t, box, donor, pod)
 			}
-		}
-		rec := record.NewFakeRecorder(20)
-		cli := build(t, nil, box)
-		control := NewReclaimControl(cli, rec)
+			objects := []client.Object{box, donor}
+			switch tt.stage {
+			case "terminating":
+				lockReclaimDonor(box, donor)
+				pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}
+				now := metav1.Now()
+				box.DeletionTimestamp = &now
+				box.Finalizers = []string{SandboxFinalizer}
+			case "bound":
+				lockReclaimDonor(box, donor)
+				pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}
+				box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
+				box.Status.ReclaimCount = 1
+			case "missing pod":
+				lockReclaimDonor(box, donor)
+			}
+			if tt.stage != "missing pod" {
+				objects = append(objects, pod)
+			}
 
-		newStatus := box.Status.DeepCopy()
-		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: newStatus})
-		if err != nil {
-			t.Fatalf("AdoptPooledPod() unexpected error = %v", err)
-		}
-		if adopted {
-			t.Error("AdoptPooledPod() adopted = true, want the cold-start fallback")
-		}
-		if !eventsContain(drainEvents(rec), agentsv1alpha1.SandboxResumeReasonReclaimTimeout) {
-			t.Error("expected a ReclaimTimeout warning event")
-		}
-	})
-
-	t.Run("recovery reports a failed donor read", func(t *testing.T) {
-		donor, pod := reclaimDonor(runtimes)
-		box := reclaimBox(runtimes, true)
-		seedReclaimAdoption(t, box, donor, pod)
-		cli := build(t, &interceptor.Funcs{
-			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
-				obj client.Object, opts ...client.GetOption) error {
-				if isSandbox(obj) && key.Name == donor.Name {
-					return errBoom
-				}
-				return c.Get(ctx, key, obj, opts...)
-			},
-		}, box, donor, pod)
-		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
-
-		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
-		if err == nil || !strings.Contains(err.Error(), "read reclaim donor") {
-			t.Fatalf("AdoptPooledPod() error = %v, want the donor read failure", err)
-		}
-		if adopted {
-			t.Error("AdoptPooledPod() adopted = true, want false")
-		}
-	})
-
-	t.Run("recovery retains the marker when unlocking the donor fails", func(t *testing.T) {
-		donor, pod := reclaimDonor(runtimes)
-		box := reclaimBox(runtimes, true)
-		seedReclaimAdoption(t, box, donor, pod)
-		lockReclaimDonor(box, donor)
-		cli := build(t, &interceptor.Funcs{
-			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-				if isSandbox(obj) {
-					return errBoom
-				}
-				return c.Update(ctx, obj, opts...)
-			},
-		}, box, donor)
-		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
-
-		_, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
-		require.ErrorIs(t, err, errBoom)
-		require.Contains(t, err.Error(), "release reclaim donor")
-		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), box))
-		require.NotEmpty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
-	})
-
-	t.Run("recovery retries donor deletion after the binding is published", func(t *testing.T) {
-		donor, pod := reclaimDonor(runtimes)
-		box := reclaimBox(runtimes, true)
-		seedReclaimAdoption(t, box, donor, pod)
-		lockReclaimDonor(box, donor)
-		pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}
-		box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
-		box.Status.ReclaimCount = 1
-		cli := build(t, &interceptor.Funcs{
-			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				if isSandbox(obj) {
-					return errBoom
-				}
-				return c.Delete(ctx, obj, opts...)
-			},
-		}, box, donor, pod)
-		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
-		status := box.Status.DeepCopy()
-
-		_, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: status})
-		require.ErrorIs(t, err, errBoom)
-		require.Contains(t, err.Error(), "failed to orphan-delete reclaim donor")
-		require.EqualValues(t, 1, status.ReclaimCount)
-		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), box))
-		require.NotEmpty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
-	})
-
-	t.Run("a donor pod without labels is still adopted and stamped", func(t *testing.T) {
-		donor, pod := reclaimDonor(runtimes)
-		pod.Labels = nil
-		box := reclaimBox(runtimes, true)
-		cli := build(t, nil, box, donor, pod)
-		control := NewReclaimControl(cli, record.NewFakeRecorder(20))
-
-		newStatus := box.Status.DeepCopy()
-		adopted, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: newStatus})
-		if err != nil {
-			t.Fatalf("AdoptPooledPod() unexpected error = %v", err)
-		}
-		if !adopted {
-			t.Fatal("AdoptPooledPod() adopted = false, want true")
-		}
-		adoptedPod := &corev1.Pod{}
-		if err := cli.Get(ctx, client.ObjectKeyFromObject(pod), adoptedPod); err != nil {
-			t.Fatalf("get pod: %v", err)
-		}
-		if adoptedPod.Labels[agentsv1alpha1.LabelSandboxName] != box.Name {
-			t.Errorf("sandbox-name label = %q, want %q",
-				adoptedPod.Labels[agentsv1alpha1.LabelSandboxName], box.Name)
-		}
-		// No pod-template-hash survived, so there is nothing to compare and no drift
-		// may be invented.
-		if cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed)); cond == nil ||
-			cond.Reason != agentsv1alpha1.SandboxResumeReasonReclaimAdopt {
-			t.Errorf("Resumed reason = %+v, want %q", cond, agentsv1alpha1.SandboxResumeReasonReclaimAdopt)
-		}
-	})
-}
-
-func TestReclaimControl_ReleaseStaleReclaimDonorLock(t *testing.T) {
-	runtimes := []agentsv1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
-	ctx := context.Background()
-
-	lockedDonor := func() *agentsv1alpha1.Sandbox {
-		donor, _ := reclaimDonor(runtimes)
-		utils.LockSandbox(donor, "box-uid", "my-box")
-		metav1.SetMetaDataAnnotation(&donor.ObjectMeta, agentsv1alpha1.AnnotationReclaimDonorOf, "my-box")
-		return donor
-	}
-	receiverWithMarker := func() *agentsv1alpha1.Sandbox {
-		box := reclaimBox(runtimes, true)
-		metav1.SetMetaDataAnnotation(&box.ObjectMeta, agentsv1alpha1.AnnotationReclaimAdoptedFrom, `{"donorName":"donor"}`)
-		return box
-	}
-	fetchDonor := func(t *testing.T, cli client.Client, donor *agentsv1alpha1.Sandbox) *agentsv1alpha1.Sandbox {
-		t.Helper()
-		stored := &agentsv1alpha1.Sandbox{}
-		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(donor), stored))
-		return stored
-	}
-	assertReleased := func(t *testing.T, stored *agentsv1alpha1.Sandbox) {
-		t.Helper()
-		assert.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationLock])
-		assert.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationOwner])
-		assert.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf])
-	}
-	assertKept := func(t *testing.T, stored *agentsv1alpha1.Sandbox) {
-		t.Helper()
-		assert.Equal(t, "box-uid", stored.Annotations[agentsv1alpha1.AnnotationLock])
-		assert.Equal(t, "my-box", stored.Annotations[agentsv1alpha1.AnnotationOwner])
-		assert.Equal(t, "my-box", stored.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf])
-	}
-
-	t.Run("a gone receiver releases the lock", func(t *testing.T) {
-		donor := lockedDonor()
-		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).WithObjects(donor).Build()
-		rec := record.NewFakeRecorder(10)
-		control := NewReclaimControl(cli, rec)
-
-		require.NoError(t, control.ReleaseStaleReclaimDonorLock(ctx, donor))
-		assertReleased(t, fetchDonor(t, cli, donor))
-		select {
-		case ev := <-rec.Events:
-			assert.Contains(t, ev, "released reclaim lock")
-		default:
-			t.Fatal("expected a warning event for the released lock")
-		}
-	})
-
-	t.Run("a receiver recreated under the same name releases the lock", func(t *testing.T) {
-		donor := lockedDonor()
-		receiver := reclaimBox(runtimes, true)
-		receiver.UID = "replacement-uid"
-		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).
-			WithObjects(donor, receiver).WithStatusSubresource(receiver).Build()
-		control := NewReclaimControl(cli, record.NewFakeRecorder(10))
-
-		require.NoError(t, control.ReleaseStaleReclaimDonorLock(ctx, donor))
-		assertReleased(t, fetchDonor(t, cli, donor))
-	})
-
-	t.Run("an adoption still in flight keeps the lock", func(t *testing.T) {
-		donor := lockedDonor()
-		receiver := receiverWithMarker()
-		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).
-			WithObjects(donor, receiver).WithStatusSubresource(receiver).Build()
-		control := NewReclaimControl(cli, record.NewFakeRecorder(10))
-
-		require.NoError(t, control.ReleaseStaleReclaimDonorLock(ctx, donor))
-		assertKept(t, fetchDonor(t, cli, donor))
-	})
-
-	t.Run("a deleting receiver still owning the adoption keeps the lock", func(t *testing.T) {
-		donor := lockedDonor()
-		receiver := receiverWithMarker()
-		now := metav1.Now()
-		receiver.DeletionTimestamp = &now
-		receiver.Finalizers = []string{SandboxFinalizer}
-		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).
-			WithObjects(donor, receiver).WithStatusSubresource(receiver).Build()
-		control := NewReclaimControl(cli, record.NewFakeRecorder(10))
-
-		require.NoError(t, control.ReleaseStaleReclaimDonorLock(ctx, donor))
-		assertKept(t, fetchDonor(t, cli, donor))
-	})
-
-	t.Run("a receiver without a marker releases the lock", func(t *testing.T) {
-		donor := lockedDonor()
-		receiver := reclaimBox(runtimes, true)
-		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).
-			WithObjects(donor, receiver).WithStatusSubresource(receiver).Build()
-		control := NewReclaimControl(cli, record.NewFakeRecorder(10))
-
-		require.NoError(t, control.ReleaseStaleReclaimDonorLock(ctx, donor))
-		assertReleased(t, fetchDonor(t, cli, donor))
-	})
-
-	t.Run("a receiver read failure propagates", func(t *testing.T) {
-		donor := lockedDonor()
-		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).
-			WithObjects(donor).
-			WithInterceptorFuncs(interceptor.Funcs{
+			base := reclaimTestClient(t, objects...)
+			cli := interceptor.NewClient(base, interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					_, isPod := obj.(*corev1.Pod)
+					if (tt.fail == "pod patch" && isPod) || (tt.fail == "sandbox patch" && !isPod) {
+						return errBoom
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if tt.fail == "list" {
+						return errBoom
+					}
+					return c.List(ctx, list, opts...)
+				},
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if _, ok := obj.(*agentsv1alpha1.Sandbox); ok && key.Name == "my-box" {
-						return errors.New("cache unavailable")
+					if (tt.fail == "get donor" && key == client.ObjectKeyFromObject(donor)) ||
+						(tt.fail == "get pod" && key == client.ObjectKeyFromObject(pod)) {
+						return errBoom
 					}
 					return c.Get(ctx, key, obj, opts...)
 				},
-			}).Build()
-		control := NewReclaimControl(cli, record.NewFakeRecorder(10))
-
-		err := control.ReleaseStaleReclaimDonorLock(ctx, donor)
-		require.ErrorContains(t, err, "read reclaim receiver")
-		assertKept(t, fetchDonor(t, cli, donor))
-	})
-
-	t.Run("a donor deleted mid-release records nothing", func(t *testing.T) {
-		donor := lockedDonor()
-		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).
-			WithObjects(donor).
-			WithInterceptorFuncs(interceptor.Funcs{
 				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-					if _, ok := obj.(*agentsv1alpha1.Sandbox); ok {
-						return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxes"}, obj.GetName())
+					if tt.fail == "update" {
+						return errBoom
 					}
 					return c.Update(ctx, obj, opts...)
 				},
-			}).Build()
-		rec := record.NewFakeRecorder(10)
-		control := NewReclaimControl(cli, rec)
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if tt.fail == "delete" {
+						return errBoom
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+			control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+			status := box.Status.DeepCopy()
+			handled, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: status})
+			require.ErrorIs(t, err, errBoom)
+			require.ErrorContains(t, err, tt.message)
+			require.NotErrorIs(t, err, claimengine.ErrNoReclaimCandidate)
+			require.False(t, handled)
 
-		require.NoError(t, control.ReleaseStaleReclaimDonorLock(ctx, donor))
-		select {
-		case ev := <-rec.Events:
-			t.Fatalf("unexpected event for a donor deleted mid-release: %s", ev)
-		default:
-		}
+			stored := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(box), stored))
+			require.Equal(t, stored.Status.PodInfo, status.PodInfo)
+			require.Equal(t, stored.Status.ReclaimCount, status.ReclaimCount)
+			raw := stored.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]
+			if tt.marker {
+				var marker reclaimAdoption
+				require.NoError(t, json.Unmarshal([]byte(raw), &marker))
+				require.Equal(t, donor.UID, marker.DonorUID)
+				require.Equal(t, pod.UID, marker.PodUID)
+			} else {
+				require.Empty(t, raw)
+			}
+
+			currentDonor := &agentsv1alpha1.Sandbox{}
+			err = base.Get(ctx, client.ObjectKeyFromObject(donor), currentDonor)
+			if tt.donorGone {
+				require.True(t, apierrors.IsNotFound(err), "expected the donor to be gone, got %v", err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tt.locked, holdsReclaimLock(currentDonor, box))
+			}
+			if tt.stage != "missing pod" {
+				currentPod := &corev1.Pod{}
+				require.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(pod), currentPod))
+				require.Equal(t, metav1.GetControllerOf(pod), metav1.GetControllerOf(currentPod))
+			}
+		})
+	}
+}
+
+func TestReclaimAdoptAfterTimeoutSkipsPoolLookup(t *testing.T) {
+	box := reclaimBox(nil, true)
+	utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed)).LastTransitionTime =
+		metav1.NewTime(time.Now().Add(-time.Hour))
+	cli := interceptor.NewClient(reclaimTestClient(t, box), interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			t.Fatal("timeout fallback must not read the pool")
+			return nil
+		},
 	})
+	recorder := record.NewFakeRecorder(20)
+	control := NewReclaimControl(cli, recorder)
+	status := box.Status.DeepCopy()
+	handled, err := control.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status})
+	require.NoError(t, err)
+	require.False(t, handled)
+	require.True(t, eventsContain(drainEvents(recorder), agentsv1alpha1.SandboxResumeReasonReclaimTimeout))
+}
+
+func TestReclaimAdoptsPodWithoutLabels(t *testing.T) {
+	box := reclaimBox(nil, true)
+	donor, pod := reclaimDonor(nil)
+	pod.Labels = nil
+	cli := reclaimTestClient(t, box, donor, pod)
+	control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+	status := box.Status.DeepCopy()
+	handled, err := control.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status})
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+	require.Equal(t, box.Name, pod.Labels[agentsv1alpha1.LabelSandboxName])
+	cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed))
+	require.NotNil(t, cond)
+	require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
+}
+
+func TestReclaimControl_ReleaseStaleReclaimDonorLock(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		state               string
+		keepLock, wantEvent bool
+	}{
+		{name: "receiver gone", state: "gone", wantEvent: true},
+		{name: "receiver recreated", state: "replaced"},
+		{name: "adoption in flight", keepLock: true},
+		{name: "receiver deleting", state: "deleting", keepLock: true},
+		{name: "receiver without marker", state: "unmarked"},
+		{name: "receiver read failure", state: "read error", keepLock: true},
+		{name: "donor deleted mid-release", state: "donor gone"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			receiver := reclaimBox(nil, true)
+			donor, pod := reclaimDonor(nil)
+			lockReclaimDonor(receiver, donor)
+			seedReclaimAdoption(t, receiver, donor, pod)
+			originalAnnotations := donor.DeepCopy().Annotations
+			var funcs interceptor.Funcs
+			switch tt.state {
+			case "replaced":
+				receiver.UID = "replacement-uid"
+			case "deleting":
+				now := metav1.Now()
+				receiver.DeletionTimestamp = &now
+				receiver.Finalizers = []string{SandboxFinalizer}
+			case "unmarked":
+				delete(receiver.Annotations, agentsv1alpha1.AnnotationReclaimAdoptedFrom)
+			case "read error":
+				funcs.Get = func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+					return errors.New("cache unavailable")
+				}
+			case "donor gone":
+				funcs.Update = func(ctx context.Context, cli client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+					require.NoError(t, cli.Delete(ctx, obj))
+					return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxes"}, obj.GetName())
+				}
+			}
+			objects := []client.Object{donor}
+			if tt.state != "gone" && tt.state != "donor gone" {
+				objects = append(objects, receiver)
+			}
+			cli := reclaimTestClient(t, objects...)
+			rec := record.NewFakeRecorder(10)
+			control := NewReclaimControl(interceptor.NewClient(cli, funcs), rec)
+			err := control.ReleaseStaleReclaimDonorLock(ctx, donor)
+			if tt.state == "read error" {
+				require.ErrorContains(t, err, "read reclaim receiver")
+			} else {
+				require.NoError(t, err)
+			}
+
+			stored := &agentsv1alpha1.Sandbox{}
+			err = cli.Get(ctx, client.ObjectKeyFromObject(donor), stored)
+			switch {
+			case tt.state == "donor gone":
+				require.True(t, apierrors.IsNotFound(err))
+				require.Empty(t, drainEvents(rec))
+			case tt.keepLock:
+				require.NoError(t, err)
+				require.Equal(t, originalAnnotations, stored.Annotations)
+			default:
+				require.NoError(t, err)
+				require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationLock])
+				require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationOwner])
+				require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf])
+				if tt.wantEvent {
+					require.True(t, eventsContain(drainEvents(rec), "released reclaim lock"))
+				}
+			}
+		})
+	}
 }
 
 func TestReclaimControl_AdoptPooledPod_DiscardsMalformedMarker(t *testing.T) {
