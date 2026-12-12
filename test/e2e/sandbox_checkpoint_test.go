@@ -355,8 +355,7 @@ var _ = Describe("Sandbox Checkpoint", Ordered, func() {
 			sandbox = waitForSandboxRunning(ctx, nn)
 
 			By("Verifying the recreated pod has the checkpoint delta applied")
-			pod := &corev1.Pod{}
-			Expect(k8sClient.Get(ctx, nn, pod)).To(Succeed())
+			pod := waitForBoundSandboxPod(ctx, sandbox)
 			Expect(pod.Labels["checkpoint-restored"]).To(Equal("true"))
 
 			By("Verifying checkpoint CR is cleaned up after resume")

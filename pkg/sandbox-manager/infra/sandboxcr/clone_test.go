@@ -2938,6 +2938,7 @@ func TestCreateCheckPoint(t *testing.T) {
 			sandbox: func() *v1alpha1.Sandbox {
 				sbx := newTestSandbox(strings.Repeat("a", 100))
 				sbx.UID = types.UID("8c1d4e60-3b57-4a2f-9e08-6d24b7f1a359")
+				sbx.Status.PodInfo.Name = "adopted-pod"
 				return sbx
 			}(),
 			cpStatus: v1alpha1.CheckpointStatus{
@@ -2959,6 +2960,7 @@ func TestCreateCheckPoint(t *testing.T) {
 				}
 				assert.Equal(t, "8c1d4e60-3b57-4a2f-9e08-6d24b7f1a359", cp.Labels[v1alpha1.CheckpointLabelSandboxUID])
 				assert.NotContains(t, cp.Labels, v1alpha1.CheckpointLabelSandboxName)
+				assert.Equal(t, "adopted-pod", ptr.Deref(cp.Spec.PodName, ""))
 			},
 		},
 	}

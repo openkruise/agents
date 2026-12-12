@@ -182,10 +182,7 @@ var _ = Describe("Sandbox Upgrade Lifecycle", func() {
 			// Only print debug info on failure
 			msg := fmt.Sprintf("sandbox %s stuck in phase %s", sandbox.Name, sandbox.Status.Phase)
 			pod := &corev1.Pod{}
-			if err := k8sClient.Get(ctx, types.NamespacedName{
-				Name:      sandbox.Name,
-				Namespace: sandbox.Namespace,
-			}, pod); err == nil {
+			if err := k8sClient.Get(ctx, sandboxPodKey(sandbox), pod); err == nil {
 				msg += fmt.Sprintf("\npodPhase: %s, podConditions: %v, containerStatuses: %v",
 					pod.Status.Phase, pod.Status.Conditions, pod.Status.ContainerStatuses)
 			}
@@ -567,11 +564,7 @@ var _ = Describe("Sandbox Upgrade Lifecycle", func() {
 		Expect(sandbox.Status.UpdateRevision).NotTo(Equal(initialRevision))
 
 		By("Verifying pod has updated image, volume1, volume3 and no volume2")
-		pod := &corev1.Pod{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{
-			Name:      sandbox.Name,
-			Namespace: sandbox.Namespace,
-		}, pod)).To(Succeed())
+		pod := waitForBoundSandboxPod(ctx, sandbox)
 		Expect(pod.Spec.Containers[0].Image).To(Equal(updateImage))
 		// Verify volume mounts: should have envd-volume, volume1, volume3 but not volume2
 		mountNames := make(map[string]bool)

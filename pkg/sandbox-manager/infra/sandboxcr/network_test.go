@@ -1059,11 +1059,12 @@ func TestUpdateNetworkPolicy_RecomputesStaleSelector(t *testing.T) {
 	infraInstance, fc := NewTestInfra(t)
 
 	sbx := createTestSandbox("network-stale-selector-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
+	sbx.Status.PodInfo.Name = "adopted-network-pod"
 	CreateSandboxWithStatus(t, fc, sbx)
 	require.NoError(t, fc.Create(t.Context(), &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: sbx.Namespace,
-			Name:      sbx.Name,
+			Name:      sbx.Status.PodInfo.Name,
 			Labels: map[string]string{
 				agentsv1alpha1.LabelSandboxUID:  string(sbx.UID),
 				agentsv1alpha1.LabelSandboxName: sbx.Name,

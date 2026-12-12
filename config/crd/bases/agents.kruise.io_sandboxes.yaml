@@ -434,13 +434,51 @@ spec:
                           state.
                         type: string
                     type: object
+                  reclaimStrategy:
+                    description: |-
+                      ReclaimStrategy tunes how a warm Pod is acquired from the pool on resume.
+                      Only effective when Type is Reclaim.
+                    properties:
+                      createOnNoStock:
+                        default: true
+                        description: |-
+                          CreateOnNoStock falls back to creating a fresh Pod when the pool holds no
+                          usable candidate within ReclaimTimeout. When false the resume keeps
+                          waiting and reports ReclaimNoStock.
+                        type: boolean
+                      poolName:
+                        description: |-
+                          PoolName overrides the SandboxSet pool the donor Pod is picked from.
+                          Defaults to the sandbox-pool label carried by the Sandbox.
+                        type: string
+                      reclaimTimeout:
+                        default: 30s
+                        description: |-
+                          ReclaimTimeout bounds how long a single resume waits for a usable
+                          candidate before the CreateOnNoStock fallback applies.
+                        type: string
+                      requireSameRevision:
+                        default: false
+                        description: |-
+                          RequireSameRevision restricts candidates to Pods whose pod-template-hash
+                          equals status.updateRevision. When false any warm Pod of the pool is
+                          eligible and a mismatch is reported as drift instead of a rejection.
+                        type: boolean
+                    type: object
                   type:
                     description: Type selects the pause mechanism.
                     enum:
                     - Stop
                     - Hibernate
+                    - Reclaim
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: hibernateStrategy is only valid with type=Hibernate
+                  rule: '!has(self.type) || self.type != ''Reclaim'' || !has(self.hibernateStrategy)'
+                - message: reclaimStrategy is only valid with type=Reclaim
+                  rule: '!has(self.reclaimStrategy) || (has(self.type) && self.type
+                    == ''Reclaim'')'
               pauseTime:
                 description: PauseTime - Absolute time when the sandbox will be paused
                   automatically.
@@ -730,6 +768,13 @@ spec:
                   for this Sandbox.
                 x-kubernetes-preserve-unknown-fields: true
             type: object
+            x-kubernetes-validations:
+            - message: 'pauseStrategy.type=Reclaim cannot preserve memory or ip: the
+                Pod is dropped on pause and a donor Pod from the pool has neither
+                the original memory image nor the original IP'
+              rule: '!has(self.pauseStrategy) || !has(self.pauseStrategy.type) ||
+                self.pauseStrategy.type != ''Reclaim'' || !has(self.persistentContents)
+                || !self.persistentContents.exists(c, c == ''memory'' || c == ''ip'')'
           status:
             description: status defines the observed state of Sandbox
             properties:
@@ -826,6 +871,18 @@ spec:
                     description: Labels contains pod important labels
                     type: object
                     x-kubernetes-map-type: granular
+                  name:
+                    description: |-
+                      Name is the name of the Pod currently serving this Sandbox.
+
+                      It is empty for every Sandbox whose Pod follows the historical convention of
+                      being named after the Sandbox itself, and consumers must go through
+                      PodNameFor rather than reading this field directly so that the fallback stays
+                      in exactly one place. The field exists so that the Pod identity can be
+                      recorded explicitly by callers that bind a Sandbox to a Pod it does not own by
+                      name; a Pod's name is immutable, so such a binding cannot be expressed by
+                      renaming either object.
+                    type: string
                   nodeName:
                     description: NodeName indicates in which node this pod is scheduled.
                     type: string
@@ -836,6 +893,12 @@ spec:
                     description: PodUID is pod uid.
                     type: string
                 type: object
+              reclaimCount:
+                description: |-
+                  ReclaimCount records the number of times this sandbox resumed by adopting
+                  a warm Pod from the pool under the Reclaim pause strategy.
+                format: int32
+                type: integer
               recycledCount:
                 description: RecycledCount records the number of times this sandbox
                   has been recycled.

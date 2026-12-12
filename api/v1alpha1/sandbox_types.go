@@ -17,6 +17,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"time"
+
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -57,6 +59,16 @@ const (
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
 
 // SandboxSpec defines the desired state of Sandbox
+//
+// The volumeClaimTemplates rejection the Reclaim strategy needs cannot live here:
+// controller-gen emits that field with x-kubernetes-preserve-unknown-fields and no
+// declared type, and the API server's CEL compiler refuses to resolve an untyped
+// field, so any rule mentioning it fails CRD installation. It is enforced in the
+// SandboxSet and SandboxTemplate validating webhooks instead, which is also where a
+// Reclaim pool is actually defined, and ReclaimControl refuses to adopt for a
+// sandbox that still carries PVC templates so a directly-created Sandbox degrades
+// to a cold start rather than resuming onto a Pod that can never mount its volumes.
+// +kubebuilder:validation:XValidation:rule="!has(self.pauseStrategy) || !has(self.pauseStrategy.type) || self.pauseStrategy.type != 'Reclaim' || !has(self.persistentContents) || !self.persistentContents.exists(c, c == 'memory' || c == 'ip')",message="pauseStrategy.type=Reclaim cannot preserve memory or ip: the Pod is dropped on pause and a donor Pod from the pool has neither the original memory image nor the original IP"
 type SandboxSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -210,7 +222,7 @@ type SandboxUpgradePolicy struct {
 }
 
 // PauseStrategyType enumerates the supported pause strategies.
-// +kubebuilder:validation:Enum=Stop;Hibernate
+// +kubebuilder:validation:Enum=Stop;Hibernate;Reclaim
 type PauseStrategyType string
 
 const (
@@ -221,6 +233,18 @@ const (
 	// as defined by persistentContents) before deleting the Pod.
 	// The storage medium is configured by hibernateStrategy (snapshot).
 	PauseStrategyHibernate PauseStrategyType = "Hibernate"
+	// PauseStrategyReclaim deletes the Pod immediately, like Stop, but keeps the
+	// Sandbox object. On resume the controller adopts a warm Pod from the
+	// SandboxSet pool instead of creating one, so the Pod name is no longer
+	// equal to the Sandbox name and status.podInfo.name is authoritative.
+	//
+	// Because adoption reuses an existing Pod spec, a Reclaim sandbox cannot
+	// carry PVC-backed volumes: pod.spec.volumes is immutable, so the volume
+	// bindings created for the original Pod can never be replayed onto a
+	// donor Pod. On-demand CSI mounts are unaffected — they are published by
+	// the runtime initializer from the Sandbox annotation, not from the Pod
+	// spec, and therefore re-mount at their original paths.
+	PauseStrategyReclaim PauseStrategyType = "Reclaim"
 )
 
 // HibernateStrategyType enumerates the storage media for hibernate state.
@@ -232,6 +256,12 @@ const (
 )
 
 // PauseStrategy configures how a sandbox is paused when spec.paused is true.
+//
+// Both rules guard on has(self.type) because the field is optional: reading an
+// absent optional field is a CEL evaluation error, so a strategy that leaves the
+// type empty would be rejected by the API server instead of defaulting to Stop.
+// +kubebuilder:validation:XValidation:rule="!has(self.type) || self.type != 'Reclaim' || !has(self.hibernateStrategy)",message="hibernateStrategy is only valid with type=Hibernate"
+// +kubebuilder:validation:XValidation:rule="!has(self.reclaimStrategy) || (has(self.type) && self.type == 'Reclaim')",message="reclaimStrategy is only valid with type=Reclaim"
 type PauseStrategy struct {
 	// Type selects the pause mechanism.
 	// +optional
@@ -241,6 +271,80 @@ type PauseStrategy struct {
 	// Only effective when Type is Hibernate.
 	// +optional
 	HibernateStrategy *HibernateStrategy `json:"hibernateStrategy,omitempty"`
+
+	// ReclaimStrategy tunes how a warm Pod is acquired from the pool on resume.
+	// Only effective when Type is Reclaim.
+	// +optional
+	ReclaimStrategy *ReclaimStrategy `json:"reclaimStrategy,omitempty"`
+}
+
+// ReclaimStrategy tunes the pool acquisition performed when a sandbox paused
+// with the Reclaim strategy resumes.
+type ReclaimStrategy struct {
+	// PoolName overrides the SandboxSet pool the donor Pod is picked from.
+	// Defaults to the sandbox-pool label carried by the Sandbox.
+	// +optional
+	PoolName *string `json:"poolName,omitempty"`
+
+	// RequireSameRevision restricts candidates to Pods whose pod-template-hash
+	// equals status.updateRevision. When false any warm Pod of the pool is
+	// eligible and a mismatch is reported as drift instead of a rejection.
+	// +kubebuilder:default=false
+	// +optional
+	RequireSameRevision *bool `json:"requireSameRevision,omitempty"`
+
+	// CreateOnNoStock falls back to creating a fresh Pod when the pool holds no
+	// usable candidate within ReclaimTimeout. When false the resume keeps
+	// waiting and reports ReclaimNoStock.
+	// +kubebuilder:default=true
+	// +optional
+	CreateOnNoStock *bool `json:"createOnNoStock,omitempty"`
+
+	// ReclaimTimeout bounds how long a single resume waits for a usable
+	// candidate before the CreateOnNoStock fallback applies.
+	// +kubebuilder:default="30s"
+	// +optional
+	ReclaimTimeout *metav1.Duration `json:"reclaimTimeout,omitempty"`
+}
+
+// DefaultReclaimTimeout is applied when ReclaimStrategy.ReclaimTimeout is unset.
+const DefaultReclaimTimeout = 30 * time.Second
+
+// PauseStrategyTypeFor returns the effective pause strategy type of a sandbox.
+// An absent or untyped strategy behaves as Stop, matching the historical
+// default of deleting the Pod on pause.
+func PauseStrategyTypeFor(box *Sandbox) PauseStrategyType {
+	if box == nil || box.Spec.PauseStrategy == nil || box.Spec.PauseStrategy.Type == "" {
+		return PauseStrategyStop
+	}
+	return box.Spec.PauseStrategy.Type
+}
+
+// ReclaimStrategyFor returns the effective reclaim configuration of a sandbox,
+// filling in defaults for unset fields. It returns nil when the sandbox does
+// not use the Reclaim pause strategy.
+func ReclaimStrategyFor(box *Sandbox) *ReclaimStrategy {
+	if PauseStrategyTypeFor(box) != PauseStrategyReclaim {
+		return nil
+	}
+	out := ReclaimStrategy{}
+	if box.Spec.PauseStrategy.ReclaimStrategy != nil {
+		out = *box.Spec.PauseStrategy.ReclaimStrategy.DeepCopy()
+	}
+	// Local variables rather than shared package-level ones: the returned
+	// pointers are writable by the caller and must not alias a global default.
+	if out.RequireSameRevision == nil {
+		requireSameRevision := false
+		out.RequireSameRevision = &requireSameRevision
+	}
+	if out.CreateOnNoStock == nil {
+		createOnNoStock := true
+		out.CreateOnNoStock = &createOnNoStock
+	}
+	if out.ReclaimTimeout == nil || out.ReclaimTimeout.Duration <= 0 {
+		out.ReclaimTimeout = &metav1.Duration{Duration: DefaultReclaimTimeout}
+	}
+	return &out
 }
 
 // HibernateStrategy configures the storage medium for hibernate state.
@@ -597,6 +701,11 @@ type SandboxStatus struct {
 	// +optional
 	RecycledCount int32 `json:"recycledCount,omitempty"`
 
+	// ReclaimCount records the number of times this sandbox resumed by adopting
+	// a warm Pod from the pool under the Reclaim pause strategy.
+	// +optional
+	ReclaimCount int32 `json:"reclaimCount,omitempty"`
+
 	// Schedules contains upcoming scheduled pause/resume events.
 	// Only populated when Spec.AutoPausePolicy.Pause/Resume is configured.
 	// +optional
@@ -638,6 +747,16 @@ const (
 
 // TODO Some external controllers have specific conditions, whether to keep them
 type PodInfo struct {
+	// Name is the name of the Pod currently serving this Sandbox.
+	//
+	// It stays empty until the controller first records the Pod identity, and
+	// consumers must go through PodNameFor rather than reading this field
+	// directly so that the fallback stays in exactly one place. The field exists
+	// so that the Pod identity can be recorded explicitly by callers that bind a
+	// Sandbox to a Pod it does not own by name; a Pod's name is immutable, so
+	// such a binding cannot be expressed by renaming either object.
+	// +optional
+	Name string `json:"name,omitempty"`
 	// Annotations contains pod important annotations
 	// +mapType=granular
 	Annotations map[string]string `json:"annotations,omitempty"`
@@ -650,6 +769,24 @@ type PodInfo struct {
 	PodIP string `json:"podIP,omitempty"`
 	// PodUID is pod uid.
 	PodUID types.UID `json:"podUID,omitempty"`
+}
+
+// PodNameFor returns the name of the Pod currently bound to box.
+//
+// It prefers the pointer recorded in Status.PodInfo.Name and otherwise falls back to
+// the historical convention of the Pod being named after its Sandbox. Every lookup of
+// a Sandbox's Pod must go through this function: a Pod's name is immutable, so once a
+// Sandbox is bound to a Pod it does not own by name there is no way to recover the
+// binding by deriving a name, and each call site that re-derives it independently is a
+// latent bug.
+func PodNameFor(box *Sandbox) string {
+	if box == nil {
+		return ""
+	}
+	if name := box.Status.PodInfo.Name; name != "" {
+		return name
+	}
+	return box.Name
 }
 
 // SandboxConditionType is a valid value for SandboxCondition.Type
@@ -778,10 +915,23 @@ const (
 	SandboxPausedReasonCheckpointFailed     = "CheckpointFailed"
 	SandboxPausedReasonSnapshotPauseSucceed = "SnapshotPauseSucceed"
 	SandboxPausedReasonStopPauseSucceed     = "StopPauseSucceed"
+	// SandboxPausedReasonReclaimPauseSucceed marks a Reclaim pause whose Pod is gone.
+	SandboxPausedReasonReclaimPauseSucceed = "ReclaimPauseSucceed"
 
 	// SandboxConditionResume Reason
 	SandboxResumeReasonCreatePod = "CreatePod"
 	SandboxResumeReasonResumePod = "ResumePod"
+	// SandboxResumeReasonReclaimAdopt marks a resume that adopted a pooled Pod.
+	SandboxResumeReasonReclaimAdopt = "ReclaimAdopt"
+	// SandboxResumeReasonReclaimNoStock marks a resume whose pool had no usable candidate.
+	SandboxResumeReasonReclaimNoStock = "ReclaimNoStock"
+	// SandboxResumeReasonReclaimFailed marks a resume whose adoption failed for a non-stock reason.
+	SandboxResumeReasonReclaimFailed = "ReclaimFailed"
+	// SandboxResumeReasonReclaimTimeout marks a resume that waited past reclaimTimeout.
+	SandboxResumeReasonReclaimTimeout = "ReclaimTimeout"
+	// SandboxResumeReasonReclaimDrift marks a successful adoption from a donor Pod
+	// whose revision, image or resources differ from the sandbox's own spec.
+	SandboxResumeReasonReclaimDrift = "ReclaimDrift"
 
 	// SandboxConditionRuntimeInit Reason
 	SandboxConditionRuntimeInitReasonPending   = "Pending"
@@ -839,6 +989,10 @@ type SandboxList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []Sandbox `json:"items"`
 }
+
+// SandboxControllerKind is the GroupVersionKind used to stamp controller
+// ownerReferences onto objects a Sandbox owns, and to recognise them again.
+var SandboxControllerKind = GroupVersion.WithKind("Sandbox")
 
 func init() {
 	SchemeBuilder.Register(&Sandbox{}, &SandboxList{})

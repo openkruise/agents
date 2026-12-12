@@ -47,6 +47,13 @@ func TruncateConditionMessage(msg string) string {
 	return msg[:MaxConditionMessageLen] + "..."
 }
 
+// PodTemplateHasPVC reports whether the template directly references a claim.
+func PodTemplateHasPVC(template *corev1.PodTemplateSpec) bool {
+	return template != nil && slices.ContainsFunc(template.Spec.Volumes, func(volume corev1.Volume) bool {
+		return volume.PersistentVolumeClaim != nil
+	})
+}
+
 func SetSandboxCondition(status *agentsv1alpha1.SandboxStatus, condition metav1.Condition) {
 	currentCond := GetSandboxCondition(status, condition.Type)
 	if currentCond != nil && currentCond.Status == condition.Status && currentCond.Reason == condition.Reason &&
