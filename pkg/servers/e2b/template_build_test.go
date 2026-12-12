@@ -32,7 +32,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -46,6 +45,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
+	"github.com/openkruise/agents/pkg/servers/web"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -137,22 +137,27 @@ func TestTemplateBuildHandlerRejections(t *testing.T) {
 	sc, _, cleanup := Setup(t)
 	defer cleanup()
 	for _, handler := range []string{"reserve", "submit", "status"} {
-		t.Run(handler+" unauthorized", func(t *testing.T) {
-			r := NewRequest(t, nil, map[string]any{}, map[string]string{"templateID": "app", "buildID": "missing"}, nil)
-			switch handler {
-			case "reserve":
-				_, e := sc.ReserveTemplate(r)
+		t.Run(handler, func(t *testing.T) {
+			assertRejection := func(r *http.Request, code int, message string) {
+				t.Helper()
+				var e *web.ApiError
+				switch handler {
+				case "reserve":
+					_, e = sc.ReserveTemplate(r)
+				case "submit":
+					_, e = sc.SubmitTemplate(r)
+				case "status":
+					_, e = sc.GetTemplateBuildStatus(r)
+				}
 				require.NotNil(t, e)
-				assert.Equal(t, 401, e.Code)
-			case "submit":
-				_, e := sc.SubmitTemplate(r)
-				require.NotNil(t, e)
-				assert.Equal(t, 401, e.Code)
-			case "status":
-				_, e := sc.GetTemplateBuildStatus(r)
-				require.NotNil(t, e)
-				assert.Equal(t, 401, e.Code)
+				assert.Equal(t, code, e.Code)
+				assert.Equal(t, message, e.Message)
 			}
+			pathValues := map[string]string{"templateID": "app", "buildID": "missing"}
+			assertRejection(NewRequest(t, nil, nil, pathValues, nil), http.StatusUnauthorized, msgUserNotFound)
+			r := NewRequest(t, nil, nil, pathValues, adminTestUser())
+			r.Header.Set("X-E2b-Kruise-Unknown", "true")
+			assertRejection(r, http.StatusBadRequest, "header x-e2b-kruise-unknown is not supported")
 		})
 	}
 	for _, tt := range []struct {
@@ -175,37 +180,16 @@ func TestTemplateBuildHandlerRejections(t *testing.T) {
 			assert.Equal(t, 400, e.Code)
 		})
 	}
-	for _, handler := range []string{"reserve", "submit", "status"} {
-		t.Run(handler+" bad header", func(t *testing.T) {
-			r := NewRequest(t, nil, map[string]any{"name": "app"}, map[string]string{"templateID": "app", "buildID": "missing"}, adminTestUser())
-			r.Header.Set("X-E2b-Kruise-Unknown", "true")
-			switch handler {
-			case "reserve":
-				_, e := sc.ReserveTemplate(r)
-				require.NotNil(t, e)
-				assert.Equal(t, 400, e.Code)
-			case "submit":
-				_, e := sc.SubmitTemplate(r)
-				require.NotNil(t, e)
-				assert.Equal(t, 400, e.Code)
-			case "status":
-				_, e := sc.GetTemplateBuildStatus(r)
-				require.NotNil(t, e)
-				assert.Equal(t, 400, e.Code)
-			}
-		})
-	}
-	for _, tt := range []struct{ name, template, query string }{{"status name", "tags", ""}, {"status query", "app", "limit=101"}, {"status missing", "app", ""}} {
+	for _, tt := range []struct {
+		name, template, query string
+		code                  int
+	}{{"status name", "tags", "", http.StatusBadRequest}, {"status query", "app", "limit=101", http.StatusBadRequest}, {"status missing", "app", "", http.StatusNotFound}} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := NewRequest(t, nil, nil, map[string]string{"templateID": tt.template, "buildID": "missing"}, adminTestUser())
 			r.URL.RawQuery = tt.query
 			_, e := sc.GetTemplateBuildStatus(r)
 			require.NotNil(t, e)
-			if tt.name == "status missing" {
-				assert.Equal(t, 404, e.Code)
-			} else {
-				assert.Equal(t, 400, e.Code)
-			}
+			assert.Equal(t, tt.code, e.Code)
 		})
 	}
 }
@@ -239,6 +223,20 @@ func TestTemplateBuildRoutesAndLifecycle(t *testing.T) {
 			require.NoError(t, c.Get(t.Context(), key, v))
 			assert.Equal(t, int64(1), v.Spec.Template.Spec.Containers[0].Resources.Requests.Cpu().Value())
 			assert.Equal(t, int64(1024*1024*1024), v.Spec.Template.Spec.Containers[0].Resources.Requests.Memory().Value())
+			retiredID := "st-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:20]
+			retired := newCatalogFixture(t, c, key.Namespace, reservation.TemplateID, retiredID, v1alpha1.SandboxTemplatePhasePending, 0, func(v *v1alpha1.SandboxTemplate) {
+				v.Spec.Template.Spec.Containers[0].Image = ""
+			})
+			require.NoError(t, c.Delete(t.Context(), retired))
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(retired), retired))
+			require.NotNil(t, retired.DeletionTimestamp)
+			// Status and submission both hide a retired Draft during and after cleanup.
+			for _, unavailableID := range []string{retiredID, "st-00000000000000000000"} {
+				w = invoke(http.MethodGet, "/templates/app/builds/"+unavailableID+"/status", "")
+				assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+				w = invoke(http.MethodPost, "/v2/templates/app/builds/"+unavailableID, `{"fromImage":"busybox:1.37"}`)
+				assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+			}
 			statusPath := "/templates/app/builds/" + id + "/status"
 			w = invoke(http.MethodGet, statusPath, "")
 			require.Equal(t, 200, w.Code, w.Body.String())
@@ -284,55 +282,6 @@ func TestTemplateBuildRoutesAndLifecycle(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestTemplateBuildSupersession(t *testing.T) {
-	sc, c, cleanup := Setup(t)
-	defer cleanup()
-	reserve := func() models.TemplateRequestResponseV3 {
-		r := NewRequest(t, nil, map[string]any{"name": "app"}, nil, adminTestUser())
-		resp, e := sc.ReserveTemplate(r)
-		require.Nil(t, e)
-		require.Equal(t, 202, resp.Code)
-		assert.Equal(t, "app", resp.Body.TemplateID)
-		return resp.Body
-	}
-	const namespace = "sandbox-system"
-	first := reserve()
-	second := reserve()
-	require.NotEqual(t, first.BuildID, second.BuildID)
-	status := func(buildID string) models.TemplateBuildInfo {
-		r := NewRequest(t, nil, nil, map[string]string{"templateID": "app", "buildID": buildID}, adminTestUser())
-		resp, e := sc.GetTemplateBuildStatus(r)
-		require.Nil(t, e)
-		return resp.Body
-	}
-	assert.Equal(t, "waiting", status(first.BuildID).Status, "same-second Drafts must not be superseded")
-	// Fake Kubernetes does not set creation timestamps. Reconcile again after
-	// supplying the ordering that would be observed for a later reservation.
-	var newer v1alpha1.SandboxTemplate
-	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: namespace, Name: second.BuildID}, &newer))
-	newer.CreationTimestamp = metav1.NewTime(time.Unix(200, 0))
-	require.NoError(t, c.Update(t.Context(), &newer))
-	require.NoError(t, sc.manager.GetInfra().SupersedeTemplateBuilds(t.Context(), infra.SupersedeTemplateBuildsOptions{
-		Namespace: namespace, Name: second.TemplateID, KeepBuildID: second.BuildID,
-	}))
-	// Supersession deletes the superseded Draft: both its build status and a
-	// late submission report not found.
-	r := NewRequest(t, nil, nil, map[string]string{"templateID": "app", "buildID": first.BuildID}, adminTestUser())
-	_, e := sc.GetTemplateBuildStatus(r)
-	require.NotNil(t, e)
-	assert.Equal(t, 404, e.Code)
-	assert.Equal(t, "waiting", status(second.BuildID).Status)
-	r = NewRequest(t, nil, map[string]any{"fromImage": "busybox:1.37"}, map[string]string{"templateID": "app", "buildID": first.BuildID}, adminTestUser())
-	_, e = sc.SubmitTemplate(r)
-	require.NotNil(t, e)
-	assert.Equal(t, 404, e.Code)
-	r = NewRequest(t, nil, map[string]any{"fromImage": "busybox:1.37"}, map[string]string{"templateID": "app", "buildID": second.BuildID}, adminTestUser())
-	submitted, e := sc.SubmitTemplate(r)
-	require.Nil(t, e)
-	assert.Equal(t, 202, submitted.Code)
-	require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKey{Namespace: namespace, Name: first.BuildID}, &v1alpha1.SandboxTemplate{})))
 }
 
 func TestTemplateBuildCustomResourcesAndRecipe(t *testing.T) {

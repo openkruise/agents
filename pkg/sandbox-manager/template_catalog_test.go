@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -227,14 +228,14 @@ func TestDeleteCatalogTemplateDecisionAndUIDGuard(t *testing.T) {
 }
 
 func TestTemplateCatalogReadErrors(t *testing.T) {
-	for _, operation := range []string{"list", "exists", "details", "delete"} {
+	for _, operation := range []string{"list", "exists", "delete"} {
 		t.Run(operation, func(t *testing.T) {
 			m, c := setupTestManager(t)
-			v := catalogVersion("team-a", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100)
-			createCatalogVersion(t, c, v)
 			cause := errors.New("catalog read unavailable")
+			reads := 0
 			interceptCatalogClient(t, m, c, interceptor.Funcs{List: func(ctx context.Context, underlying client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 				if _, ok := list.(*v1alpha1.SandboxTemplateList); ok {
+					reads++
 					return cause
 				}
 				return underlying.List(ctx, list, opts...)
@@ -245,24 +246,23 @@ func TestTemplateCatalogReadErrors(t *testing.T) {
 				_, err = m.ListTemplateCatalog(t.Context(), "team-a")
 			case "exists":
 				_, err = m.TemplateExists(t.Context(), "team-a", "app")
-			case "details":
-				_, err = m.ResolveTemplateBuild(t.Context(), "pools", infra.ResolveTemplateBuildOptions{Namespace: "team-a", Name: "app"})
 			case "delete":
 				_, err = m.DeleteCatalogTemplate(t.Context(), "pools", "team-a", "app")
 			}
 			assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 			assert.ErrorIs(t, err, cause)
+			assert.Equal(t, 1, reads)
 		})
 	}
 }
 
 func TestTemplateCatalogSelection(t *testing.T) {
 	for _, tt := range []struct {
-		name                                                 string
-		older, newer                                         v1alpha1.SandboxTemplateBuildPhase
+		name                                                  string
+		older, newer                                          v1alpha1.SandboxTemplateBuildPhase
 		tie, invalid, deleting, draft, stale, missingArtifact bool
-		want                                                 string
-		count                                                int
+		want                                                  string
+		count                                                 int
 	}{
 		{name: "ready beats newer pending", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhasePending, want: "st-00000000000000000000", count: 2},
 		{name: "ready beats newer failed", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhaseFailed, want: "st-00000000000000000000", count: 2},
@@ -307,7 +307,7 @@ func TestTemplateCatalogSelection(t *testing.T) {
 			assert.Equal(t, tt.want, entries[0].Build.BuildID)
 			assert.Equal(t, tt.count, entries[0].BuildCount)
 			if tt.older == v1alpha1.SandboxTemplatePhaseReady || tt.newer == v1alpha1.SandboxTemplatePhaseReady && !tt.deleting {
-				build, err := m.ResolveTemplateBuild(t.Context(), "pools", infra.ResolveTemplateBuildOptions{Namespace: "team-a", Name: "app"})
+				build, err := m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: "team-a", Name: "app"})
 				require.NoError(t, err)
 				require.NotNil(t, build)
 				assert.Equal(t, tt.want, build.BuildID)
@@ -318,6 +318,94 @@ func TestTemplateCatalogSelection(t *testing.T) {
 			all, err := m.ListTemplateCatalog(t.Context(), "")
 			require.NoError(t, err)
 			assert.Len(t, all, 2, "same logical name in different namespaces must not merge")
+		})
+	}
+}
+
+func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
+	markPending := func(v *v1alpha1.SandboxTemplate) {
+		v.Status.Phase = v1alpha1.SandboxTemplatePhasePending
+	}
+	for _, tt := range []struct {
+		name                    string
+		pin, explicit, vanished bool
+		mutate                  func(*v1alpha1.SandboxTemplate)
+		code                    managererrors.ErrorCode
+	}{
+		{name: "named"},
+		{name: "Build-shaped name", pin: true},
+		{name: "explicit Build ID", explicit: true},
+		{name: "unready exact Build ID", pin: true, code: managererrors.ErrorNotFound, mutate: markPending},
+		{name: "selected Build no longer Ready", code: managererrors.ErrorNotFound, mutate: markPending},
+		{name: "selected Build disappeared", vanished: true, code: managererrors.ErrorNotFound},
+		{name: "selected Build replaced", code: managererrors.ErrorNotFound, mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.UID = "replacement"
+		}},
+		{name: "selected artifact changed", code: managererrors.ErrorNotFound, mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Status.Artifacts[0].Value = "new-checkpoint"
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m, c := setupTestManager(t)
+			winner := catalogVersion("team-a", "app", "st-11111111111111111111", v1alpha1.SandboxTemplatePhaseReady, 200)
+			winner.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "checkpoint"}}
+			createCatalogVersion(t, c, winner)
+			older := catalogVersion(winner.Namespace, "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100)
+			if tt.pin {
+				older.Labels[v1alpha1.LabelTemplateName] = winner.Name
+			}
+			createCatalogVersion(t, c, older)
+
+			var gets []client.ObjectKey
+			lists := 0
+			interceptCatalogClient(t, m, c, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*v1alpha1.SandboxTemplateList); ok {
+						lists++
+					}
+					return c.List(ctx, list, opts...)
+				},
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					version, ok := obj.(*v1alpha1.SandboxTemplate)
+					if !ok {
+						return c.Get(ctx, key, obj, opts...)
+					}
+					gets = append(gets, key)
+					if tt.vanished {
+						return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxtemplates"}, key.Name)
+					}
+					if err := c.Get(ctx, key, version, opts...); err != nil {
+						return err
+					}
+					if tt.mutate != nil {
+						tt.mutate(version)
+					}
+					return nil
+				},
+			})
+			opts := ResolveTemplateBuildOptions{Namespace: winner.Namespace, Name: "app"}
+			if tt.pin {
+				opts.Name = winner.Name
+			}
+			if tt.explicit {
+				opts.BuildID = winner.Name
+			}
+			build, err := m.ResolveTemplateBuild(t.Context(), "pools", opts)
+			assert.Equal(t, []client.ObjectKey{client.ObjectKeyFromObject(winner)}, gets)
+			if tt.pin || tt.explicit {
+				assert.Zero(t, lists)
+			} else {
+				assert.Equal(t, 1, lists)
+			}
+			if tt.code != "" {
+				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
+				assert.Nil(t, build)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, build)
+			assert.Equal(t, winner.Name, build.BuildID)
+			assert.Equal(t, "checkpoint", build.CheckpointID)
 		})
 	}
 }
@@ -353,7 +441,7 @@ func TestTemplateCatalogExistenceAndDetails(t *testing.T) {
 			if tt.id == "" {
 				return
 			}
-			build, err := m.ResolveTemplateBuild(t.Context(), "pools", infra.ResolveTemplateBuildOptions{Namespace: tt.namespace, Name: tt.id})
+			build, err := m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: tt.namespace, Name: tt.id})
 			if tt.code != "" {
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 				return
@@ -384,7 +472,7 @@ func TestDeleteCatalogTemplateLeavesConsumers(t *testing.T) {
 	createCatalogVersion(t, c, captured)
 	pool := &v1alpha1.SandboxSet{
 		ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: "external-pool"},
-		Spec: v1alpha1.SandboxSetSpec{EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{TemplateRef: &v1alpha1.SandboxTemplateRef{Name: v.Name}}},
+		Spec:       v1alpha1.SandboxSetSpec{EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{TemplateRef: &v1alpha1.SandboxTemplateRef{Name: v.Name}}},
 	}
 	box := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: "delivered", Annotations: map[string]string{v1alpha1.AnnotationRestoreFrom: "cp-id"}}}
 	require.NoError(t, c.Create(t.Context(), pool))

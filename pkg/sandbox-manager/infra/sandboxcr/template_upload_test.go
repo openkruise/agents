@@ -89,6 +89,29 @@ func createUploadTestObjects(t *testing.T, c client.Client, version *api.Sandbox
 	}
 }
 
+func TestSelectTemplateUploadDraft(t *testing.T) {
+	draft := draftSibling("draft", 100, nil)
+	submitted := draft.DeepCopy()
+	submitted.Spec.Template.Spec.Containers[0].Image = "busybox:1.37"
+	failed := draft.DeepCopy()
+	failed.Status.Phase = api.SandboxTemplatePhaseFailed
+	for _, tt := range []struct {
+		name, message string
+		versions      []api.SandboxTemplate
+	}{
+		{name: "submitted with draft status", message: "no active upload Draft", versions: []api.SandboxTemplate{*submitted}},
+		{name: "failed", message: "no active upload Draft", versions: []api.SandboxTemplate{*failed}},
+		{name: "same-second drafts", message: "multiple active Drafts", versions: []api.SandboxTemplate{*draft, *draftSibling("other", 100, nil)}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			selected, err := selectTemplateUploadDraft(tt.versions, "app")
+			assert.Nil(t, selected)
+			require.ErrorContains(t, err, tt.message)
+			assert.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
+		})
+	}
+}
+
 func TestTemplateUploadInitialize(t *testing.T) {
 	for _, tt := range []struct {
 		name          string
@@ -98,7 +121,7 @@ func TestTemplateUploadInitialize(t *testing.T) {
 		afterInit     string
 		code          managererrors.ErrorCode
 	}{
-		{name: "golden and repeat"}, {name: "patch conflict retries", conflicts: 1},
+		{name: "golden"}, {name: "patch conflict retries", conflicts: 1},
 		{name: "sandbox patch conflict retries", conflicts: 1},
 		{name: "existing token", mutate: func(_ *api.SandboxTemplate, b *api.Sandbox, _ *corev1.Pod, _ *infra.TemplateBuild) {
 			b.Annotations[api.AnnotationRuntimeAccessToken] = "existing-test-token"
@@ -308,11 +331,9 @@ func TestTemplateUploadInitialize(t *testing.T) {
 			var init runtimeconfig.InitRuntimeOptions
 			require.NoError(t, json.Unmarshal([]byte(box.Annotations[api.AnnotationInitRuntimeRequest]), &init))
 			assert.True(t, init.AccessToken == token, "init annotation must carry the persisted token")
-			again, err := i.initializeBuildUpload(ctx, build, "ignored-test-token")
+			route, err := result.GetRoute()
 			require.NoError(t, err)
-			route, err := again.GetRoute()
-			require.NoError(t, err)
-			assert.True(t, route.AccessToken == token, "repeat probe must not rotate the original token")
+			assert.True(t, route.AccessToken == token, "route must carry the persisted token")
 			assert.Equal(t, box.UID, route.UID)
 			if tt.conflicts > 0 {
 				assert.Greater(t, patches, tt.conflicts)

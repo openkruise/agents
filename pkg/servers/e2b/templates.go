@@ -23,6 +23,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	"github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
@@ -108,7 +109,7 @@ func (sc *Controller) GetTemplate(r *http.Request) (web.ApiResponse[*models.Temp
 	log.Info("will get template", "user", user.Name, "userID", user.ID, "templateID", templateID, "namespace", namespace)
 	// Legacy pool names that are not template names keep the existing lookup.
 	if catalogName, apiErr := templateName(templateID); apiErr == nil {
-		build, err := sc.manager.ResolveTemplateBuild(r.Context(), namespace, infra.ResolveTemplateBuildOptions{
+		build, err := sc.manager.ResolveTemplateBuild(r.Context(), namespace, sandboxmanager.ResolveTemplateBuildOptions{
 			Namespace: sc.templateNamespace(user), Name: catalogName,
 		})
 		if err != nil {

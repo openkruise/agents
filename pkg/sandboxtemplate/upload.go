@@ -16,12 +16,21 @@ limitations under the License.
 
 package sandboxtemplate
 
-import "regexp"
+import (
+	"path"
+	"regexp"
+	"strings"
+)
 
 var filesHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func ValidFilesHash(value string) bool {
 	return filesHashPattern.MatchString(value)
+}
+
+// ValidCopySource reports whether src is relative to the uploaded build context.
+func ValidCopySource(src string) bool {
+	return src != "" && !path.IsAbs(src) && !strings.HasPrefix(path.Clean(src)+"/", "../")
 }
 
 func BlobPath(filesHash string) string {

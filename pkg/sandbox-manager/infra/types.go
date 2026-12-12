@@ -153,23 +153,23 @@ type GetTemplateBuildOptions struct {
 type SubmitTemplateBuildOptions struct {
 	Namespace string
 	// Name, when set, must match the Build's template name.
-	Name     string
-	BuildID  string
-	Image    string
-	Runtimes []string
-	// BuildOptions is nil for a static image-only definition.
-	BuildOptions          *v1alpha1.SandboxTemplateBuildOptions
-	Checkpoint            *v1alpha1.CheckpointStrategy
-	ArtifactsAcceleration *v1alpha1.ArtifactsAccelerationStrategy
-	PersistentContents    []string
+	Name                string
+	BuildID             string
+	Image               string
+	Runtimes            []string
+	Steps               []v1alpha1.TemplateBuildStep
+	CaptureFilesystem   bool
+	AccelerateArtifacts bool
 }
 
-type ResolveTemplateBuildOptions struct {
-	Namespace string
-	// Name selects the latest-created Ready Build of a template name.
-	Name string
-	// BuildID instead pins that Build, which must be Ready.
-	BuildID string
+// TemplateBuildCandidate carries the ordering and identity of a Build for delivery.
+type TemplateBuildCandidate struct {
+	BuildID     string
+	UID         string
+	CreatedAt   time.Time
+	Deliverable bool
+	// CheckpointID is set for deliverable captured Builds.
+	CheckpointID string
 }
 
 type CreateCheckpointOptions struct {

@@ -105,7 +105,7 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	namespace := sc.getNamespaceOfUser(user)
 	templateID := request.TemplateID
 	log.Info("create sandbox request received", "templateID", templateID, "namespace", namespace)
-	build, err := sc.manager.ResolveTemplateBuild(ctx, namespace, infra.ResolveTemplateBuildOptions{
+	build, err := sc.manager.ResolveTemplateBuild(ctx, namespace, sandboxmanager.ResolveTemplateBuildOptions{
 		Namespace: sc.templateNamespace(user), Name: strings.TrimSuffix(templateID, ":default"),
 	})
 	if err != nil {

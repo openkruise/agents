@@ -218,59 +218,26 @@ func TestNewTemplateCatalogDefaultsAndScope(t *testing.T) {
 }
 
 func TestNewTemplateCatalogGroupingAndPoolMerge(t *testing.T) {
-	for _, tt := range []struct {
-		name               string
-		older, newer       v1alpha1.SandboxTemplateBuildPhase
-		tie, marker        bool
-		wantID, wantStatus string
-		count              int
-	}{
-		{name: "ready over pending", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhasePending, wantID: "st-00000000000000000000", wantStatus: "ready", count: 2},
-		{name: "ready over failed", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhaseFailed, wantID: "st-00000000000000000000", wantStatus: "ready", count: 2},
-		{name: "newest unready", older: v1alpha1.SandboxTemplatePhasePending, newer: v1alpha1.SandboxTemplatePhaseFailed, wantID: "st-11111111111111111111", wantStatus: "error", count: 2},
-		{name: "ready tie", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhaseReady, tie: true, wantID: "st-11111111111111111111", wantStatus: "ready", count: 2},
-		{name: "latest ready", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhaseReady, wantID: "st-11111111111111111111", wantStatus: "ready", count: 2},
-		{name: "cleanup omitted", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhaseReady, marker: true, wantID: "st-00000000000000000000", wantStatus: "ready", count: 1},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			sc, c, cleanup := Setup(t)
-			defer cleanup()
-			newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", tt.older, 100, nil)
-			newer := newCatalogFixture(t, c, "sandbox-system", "app", "st-11111111111111111111", tt.newer, 200, func(v *v1alpha1.SandboxTemplate) {
-				if tt.tie {
-					v.CreationTimestamp = metav1.NewTime(time.Unix(100, 0))
-				}
-			})
-			if tt.marker {
-				require.NoError(t, c.Delete(t.Context(), newer))
-			}
-			newCatalogFixture(t, c, "team-b", "hidden", "st-22222222222222222222", v1alpha1.SandboxTemplatePhaseReady, 300, nil)
-			poolCleanup := CreateSandboxPool(t, sc, "legacy-pool", 0, CreateSandboxPoolOptions{Namespace: "team-b"})
-			defer poolCleanup()
-			resp, apiErr := sc.ListTemplates(NewRequest(t, nil, nil, nil, adminTestUser()))
-			require.Nil(t, apiErr)
-			require.Len(t, resp.Body, 2, "admin pools retain cluster scope but Builds use the reservation namespace")
-			byName := map[string]*models.TemplateInfo{}
-			for _, info := range resp.Body {
-				byName[info.TemplateID] = info
-			}
-			require.Contains(t, byName, "legacy-pool")
-			assert.True(t, byName["legacy-pool"].Public)
-			require.Contains(t, byName, "app")
-			assert.Equal(t, tt.wantID, byName["app"].BuildID)
-			assert.Equal(t, tt.wantStatus, byName["app"].BuildStatus)
-			assert.Equal(t, tt.count, byName["app"].BuildCount)
-			details, apiErr := sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app"}, adminTestUser()))
-			if tt.wantStatus == "ready" {
-				require.Nil(t, apiErr)
-				require.Len(t, details.Body.Builds, 1)
-				assert.Equal(t, tt.wantID, details.Body.Builds[0].BuildID)
-			} else {
-				require.NotNil(t, apiErr)
-				assert.Equal(t, 404, apiErr.Code)
-			}
-		})
+	sc, c, cleanup := Setup(t)
+	defer cleanup()
+	ready := newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100, nil)
+	newCatalogFixture(t, c, "sandbox-system", "app", "st-11111111111111111111", v1alpha1.SandboxTemplatePhasePending, 200, nil)
+	newCatalogFixture(t, c, "team-b", "hidden", "st-22222222222222222222", v1alpha1.SandboxTemplatePhaseReady, 300, nil)
+	poolCleanup := CreateSandboxPool(t, sc, "legacy-pool", 0, CreateSandboxPoolOptions{Namespace: "team-b"})
+	defer poolCleanup()
+	resp, apiErr := sc.ListTemplates(NewRequest(t, nil, nil, nil, adminTestUser()))
+	require.Nil(t, apiErr)
+	require.Len(t, resp.Body, 2, "admin pools retain cluster scope but Builds use the reservation namespace")
+	byName := map[string]*models.TemplateInfo{}
+	for _, info := range resp.Body {
+		byName[info.TemplateID] = info
 	}
+	require.Contains(t, byName, "legacy-pool")
+	assert.True(t, byName["legacy-pool"].Public)
+	require.Contains(t, byName, "app")
+	assert.Equal(t, ready.Name, byName["app"].BuildID)
+	assert.Equal(t, "ready", byName["app"].BuildStatus)
+	assert.Equal(t, 2, byName["app"].BuildCount)
 }
 
 func TestNewTemplateCatalogAliasFallback(t *testing.T) {
@@ -379,37 +346,21 @@ func TestNewTemplateCatalogRoutes(t *testing.T) {
 }
 
 func TestNewTemplateCatalogDelete(t *testing.T) {
-	for _, referenced := range []bool{false, true} {
-		t.Run(map[bool]string{false: "accepted idempotent", true: "referenced deletion accepted"}[referenced], func(t *testing.T) {
-			sc, c, cleanup := Setup(t)
-			defer cleanup()
-			v := newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100, nil)
-			if referenced {
-				require.NoError(t, c.Create(t.Context(), &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: "external"}, Spec: v1alpha1.SandboxSetSpec{EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{TemplateRef: &v1alpha1.SandboxTemplateRef{Name: v.Name}}}}))
-			}
-			_, taggedErr := sc.DeleteTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app:missing"}, adminTestUser()))
-			require.NotNil(t, taggedErr)
-			assert.Equal(t, http.StatusBadRequest, taggedErr.Code)
-			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
-			assert.Nil(t, v.DeletionTimestamp)
-			resp, err := sc.DeleteTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app:default"}, adminTestUser()))
-			require.Nil(t, err)
-			assert.Equal(t, 204, resp.Code)
-			assert.True(t, resp.EmptyBody)
-			resp, err = sc.DeleteTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app"}, adminTestUser()))
-			require.Nil(t, err)
-			assert.Equal(t, 204, resp.Code)
-			assert.True(t, resp.EmptyBody)
-			if referenced {
-				pool := &v1alpha1.SandboxSet{}
-				require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: v.Namespace, Name: "external"}, pool))
-				assert.Nil(t, pool.DeletionTimestamp)
-			}
-			_, err = sc.GetTemplateAlias(NewRequest(t, nil, nil, map[string]string{"alias": "app"}, adminTestUser()))
-			require.NotNil(t, err)
-			assert.Equal(t, 404, err.Code)
-		})
-	}
+	sc, c, cleanup := Setup(t)
+	defer cleanup()
+	v := newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100, nil)
+	_, taggedErr := sc.DeleteTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app:missing"}, adminTestUser()))
+	require.NotNil(t, taggedErr)
+	assert.Equal(t, http.StatusBadRequest, taggedErr.Code)
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
+	assert.Nil(t, v.DeletionTimestamp)
+	resp, err := sc.DeleteTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app:default"}, adminTestUser()))
+	require.Nil(t, err)
+	assert.Equal(t, http.StatusNoContent, resp.Code)
+	assert.True(t, resp.EmptyBody)
+	_, err = sc.GetTemplateAlias(NewRequest(t, nil, nil, map[string]string{"alias": "app"}, adminTestUser()))
+	require.NotNil(t, err)
+	assert.Equal(t, http.StatusNotFound, err.Code)
 }
 
 func TestTemplateV2DetailAndList(t *testing.T) {

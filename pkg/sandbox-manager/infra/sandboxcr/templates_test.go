@@ -177,8 +177,9 @@ func TestCreateTemplateBuild(t *testing.T) {
 				},
 			})}
 			ctx := t.Context()
-			b, err := i.CreateTemplateBuild(ctx, infra.CreateTemplateBuildOptions{
-				Namespace: "default", Name: "app", BuildID: "st-reserved",
+			key := client.ObjectKey{Namespace: "default", Name: "st-reserved"}
+			err := i.CreateTemplateBuild(ctx, infra.CreateTemplateBuildOptions{
+				Namespace: key.Namespace, Name: "app", BuildID: key.Name,
 				CPUCount: 2, MemoryMB: 1536, Runtimes: []string{"agent-runtime"},
 			})
 			if tt.fail != "" {
@@ -187,10 +188,9 @@ func TestCreateTemplateBuild(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.False(t, b.Submitted)
-			assert.Equal(t, "reserved-uid", b.UID)
 			var v v1alpha1.SandboxTemplate
-			require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "default", Name: b.BuildID}, &v))
+			require.NoError(t, c.Get(ctx, key, &v))
+			assert.Equal(t, types.UID("reserved-uid"), v.UID)
 			assert.Equal(t, "manager", v.Labels["scope"])
 			assert.Equal(t, "app", v.Labels[v1alpha1.LabelTemplateName])
 			assert.Equal(t, v1alpha1.SandboxTemplateBackendKubernetes, v.Spec.Backend)
@@ -218,10 +218,10 @@ func TestSubmitTemplateBuild(t *testing.T) {
 	}{
 		{name: "accept"}, {name: "idempotent", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
 			v.Spec.Template.Spec.Containers[0].Image = o.Image
-			v.Spec.BuildOptions = o.BuildOptions.DeepCopy()
-			v.Spec.Checkpoint = o.Checkpoint.DeepCopy()
-			v.Spec.ArtifactsAcceleration = o.ArtifactsAcceleration.DeepCopy()
-			v.Spec.PersistentContents = o.PersistentContents
+			v.Spec.BuildOptions = &v1alpha1.SandboxTemplateBuildOptions{Steps: o.Steps}
+			v.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
+			v.Spec.ArtifactsAcceleration = &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}
+			v.Spec.PersistentContents = []string{v1alpha1.PersistentContentFilesystem}
 		}},
 		{name: "different definition", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
 			v.Spec.Template.Spec.Containers[0].Image = "other:1"
@@ -245,7 +245,11 @@ func TestSubmitTemplateBuild(t *testing.T) {
 			v.Status = v1alpha1.SandboxTemplateStatus{}
 			v.Spec.Template.Spec.Containers[0].Image = ""
 			v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
-			o := infra.SubmitTemplateBuildOptions{Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: "busybox:1.37", BuildOptions: &v1alpha1.SandboxTemplateBuildOptions{Steps: []v1alpha1.TemplateBuildStep{{}}}, Checkpoint: &v1alpha1.CheckpointStrategy{Enable: true}, ArtifactsAcceleration: &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}, PersistentContents: []string{v1alpha1.PersistentContentFilesystem}}
+			o := infra.SubmitTemplateBuildOptions{
+				Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: "busybox:1.37",
+				Steps:             []v1alpha1.TemplateBuildStep{{Command: &v1alpha1.TemplateBuildCommand{Command: "echo ready"}}},
+				CaptureFilesystem: true, AccelerateArtifacts: true,
+			}
 			if tt.mutate != nil {
 				tt.mutate(v, &o)
 			}
@@ -261,21 +265,20 @@ func TestSubmitTemplateBuild(t *testing.T) {
 				}
 				return c.Patch(ctx, obj, p, opts...)
 			}})}
-			b, err := i.SubmitTemplateBuild(t.Context(), o)
+			err := i.SubmitTemplateBuild(t.Context(), o)
 			if tt.code != "" {
 				require.Error(t, err)
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 				return
 			}
 			require.NoError(t, err)
-			assert.True(t, b.Submitted)
 			var got v1alpha1.SandboxTemplate
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), &got))
 			assert.Equal(t, o.Image, got.Spec.Template.Spec.Containers[0].Image)
-			assert.Equal(t, o.BuildOptions, got.Spec.BuildOptions)
-			assert.Equal(t, o.Checkpoint, got.Spec.Checkpoint)
-			assert.Equal(t, o.ArtifactsAcceleration, got.Spec.ArtifactsAcceleration)
-			assert.Equal(t, o.PersistentContents, got.Spec.PersistentContents)
+			assert.Equal(t, &v1alpha1.SandboxTemplateBuildOptions{Steps: o.Steps}, got.Spec.BuildOptions)
+			assert.Equal(t, &v1alpha1.CheckpointStrategy{Enable: true}, got.Spec.Checkpoint)
+			assert.Equal(t, &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}, got.Spec.ArtifactsAcceleration)
+			assert.Equal(t, []string{v1alpha1.PersistentContentFilesystem}, got.Spec.PersistentContents)
 			if tt.name == "idempotent" {
 				assert.Zero(t, calls)
 			}
@@ -397,7 +400,7 @@ func TestSubmitTemplateBuildSupersession(t *testing.T) {
 			if tt.sibling != nil {
 				require.NoError(t, c.Create(t.Context(), tt.sibling))
 			}
-			_, err := i.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: "busybox:1.37"})
+			err := i.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: "busybox:1.37"})
 			if tt.code != "" {
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 				return
@@ -407,7 +410,7 @@ func TestSubmitTemplateBuildSupersession(t *testing.T) {
 	}
 }
 
-func TestGetAndResolveTemplateBuild(t *testing.T) {
+func TestGetAndFindReadyTemplateBuild(t *testing.T) {
 	tests := []struct {
 		name    string
 		mutate  func(*v1alpha1.SandboxTemplate)
@@ -440,44 +443,20 @@ func TestGetAndResolveTemplateBuild(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, v.Name, b.BuildID)
-			resolved, err := i.ResolveTemplateBuild(t.Context(), infra.ResolveTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name})
+			resolved, err := i.FindReadyTemplateBuild(t.Context(), v.Namespace, v.Name)
 			require.NoError(t, err)
 			require.NotNil(t, resolved)
 			assert.Equal(t, b, *resolved)
 		})
 	}
-	t.Run("latest ready and tie break", func(t *testing.T) {
-		i, c := NewTestInfra(t)
-		for _, name := range []string{"a", "b", "pending"} {
-			v := readyBuildVersion()
-			v.Name = name
-			if name == "pending" {
-				v.CreationTimestamp = metav1.NewTime(time.Unix(200, 0))
-				v.Status.Phase = v1alpha1.SandboxTemplatePhasePending
-			}
-			require.NoError(t, c.Create(t.Context(), v))
-			require.NoError(t, c.Status().Update(t.Context(), v))
-		}
-		b, err := i.ResolveTemplateBuild(t.Context(), infra.ResolveTemplateBuildOptions{Namespace: "default", Name: "app"})
-		require.NoError(t, err)
-		require.NotNil(t, b)
-		assert.Equal(t, "b", b.BuildID)
-		b, err = i.ResolveTemplateBuild(t.Context(), infra.ResolveTemplateBuildOptions{Namespace: "default", Name: "absent"})
-		require.NoError(t, err)
-		assert.Nil(t, b)
-		b, err = i.ResolveTemplateBuild(t.Context(), infra.ResolveTemplateBuildOptions{Namespace: "default", BuildID: "missing"})
-		require.NoError(t, err)
-		assert.Nil(t, b)
-		_, err = i.ResolveTemplateBuild(t.Context(), infra.ResolveTemplateBuildOptions{Namespace: "default", BuildID: "pending"})
-		assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	})
-	t.Run("only pending", func(t *testing.T) {
+	t.Run("pending", func(t *testing.T) {
 		i, c := NewTestInfra(t)
 		v := readyBuildVersion()
 		v.Status.Phase = v1alpha1.SandboxTemplatePhasePending
 		require.NoError(t, c.Create(t.Context(), v))
 		require.NoError(t, c.Status().Update(t.Context(), v))
-		_, err := i.ResolveTemplateBuild(t.Context(), infra.ResolveTemplateBuildOptions{Namespace: "default", Name: "app"})
+		b, err := i.FindReadyTemplateBuild(t.Context(), v.Namespace, v.Name)
+		assert.Nil(t, b)
 		assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	})
 }
@@ -526,12 +505,12 @@ func TestTemplateBuildReadErrors(t *testing.T) {
 				cancel()
 			}
 			if tt.listErr != nil {
-				_, err := i.ResolveTemplateBuild(ctx, infra.ResolveTemplateBuildOptions{Namespace: v.Namespace, Name: "app"})
+				_, err := i.ListTemplateBuildCandidates(ctx, v.Namespace, "app")
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 				return
 			}
 			if tt.notBuild {
-				b, err := i.ResolveTemplateBuild(ctx, infra.ResolveTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name})
+				b, err := i.FindReadyTemplateBuild(ctx, v.Namespace, v.Name)
 				require.NoError(t, err)
 				assert.Nil(t, b)
 				return
@@ -544,8 +523,15 @@ func TestTemplateBuildReadErrors(t *testing.T) {
 				assert.Equal(t, 2, gets)
 			}
 			if tt.getErr != nil {
-				_, err = i.ResolveTemplateBuild(ctx, infra.ResolveTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name})
+				_, err = i.FindReadyTemplateBuild(ctx, v.Namespace, v.Name)
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
+			}
+			if tt.misses > 0 {
+				gets = 0
+				b, err := i.FindReadyTemplateBuild(ctx, v.Namespace, v.Name)
+				require.NoError(t, err)
+				assert.Nil(t, b)
+				assert.Equal(t, 1, gets)
 			}
 		})
 	}
@@ -553,7 +539,7 @@ func TestTemplateBuildReadErrors(t *testing.T) {
 		i, _ := NewTestInfra(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		_, err := i.SubmitTemplateBuild(ctx, infra.SubmitTemplateBuildOptions{Namespace: "default", BuildID: "missing"})
+		err := i.SubmitTemplateBuild(ctx, infra.SubmitTemplateBuildOptions{Namespace: "default", BuildID: "missing"})
 		assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 	})
 }
@@ -679,152 +665,147 @@ func TestTemplateBuildSandboxExclusions(t *testing.T) {
 	assert.True(t, ok)
 }
 
-func TestTemplateBuildPreCreateFenceClassification(t *testing.T) {
+func createDeliveryBuild(t *testing.T, c client.Client, captured bool) *v1alpha1.SandboxTemplate {
+	t.Helper()
+	v := readyBuildVersion()
+	if captured {
+		v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "cp-id"}}
+	}
+	require.NoError(t, c.Create(t.Context(), v))
+	require.NoError(t, c.Status().Update(t.Context(), v))
+	if captured {
+		cp := &v1alpha1.Checkpoint{
+			ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: "artifact", UID: "cp-uid", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(v, v1alpha1.SandboxTemplateControllerKind)}},
+			Status:     v1alpha1.CheckpointStatus{CheckpointId: "cp-id", Phase: v1alpha1.CheckpointSucceeded},
+		}
+		require.NoError(t, c.Create(t.Context(), cp))
+		require.NoError(t, c.Status().Update(t.Context(), cp))
+	}
+	return v
+}
+
+type deliveryFenceWrites struct {
+	patches int
+	creates int
+}
+
+func interceptDeliveryFenceWrites(i *Infra, patchFailures ...error) *deliveryFenceWrites {
+	writes := &deliveryFenceWrites{}
+	i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(i.Cache.GetClient().(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*v1alpha1.SandboxTemplate); ok {
+				attempt := writes.patches
+				writes.patches++
+				if attempt < len(patchFailures) && patchFailures[attempt] != nil {
+					return patchFailures[attempt]
+				}
+			}
+			return c.Patch(ctx, obj, p, opts...)
+		},
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*v1alpha1.Sandbox); ok {
+				writes.creates++
+				obj.SetName("delivered")
+				obj.SetUID("delivery-uid")
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})}
+	return writes
+}
+
+func exerciseTemplateDelivery(t *testing.T, i *Infra, build *infra.TemplateBuild, admission *infra.SandboxAdmission, reserveFor *time.Duration, retry bool) error {
+	t.Helper()
+	ctx := t.Context()
+	if build.CheckpointID != "" {
+		opts, err := ValidateAndInitCloneOptions(infra.CloneSandboxOptions{
+			Namespace: build.Namespace, CheckPointID: build.CheckpointID, User: "user",
+			TemplateBuild: build, Admission: admission, ReserveFailedSandboxFor: reserveFor,
+		})
+		require.NoError(t, err)
+		if retry {
+			_, metrics, err := i.CloneSandbox(ctx, opts)
+			assert.NotZero(t, metrics.Total)
+			return err
+		}
+		_, _, err = CloneSandbox(ctx, opts, i.Cache)
+		return err
+	}
+	opts := claim.Options{
+		Namespace: build.Namespace, Template: build.Name, User: "user",
+		TemplateBuild: build, Admission: admission, ReserveFailedSandboxFor: reserveFor,
+	}
+	if retry {
+		_, metrics, err := i.ClaimSandbox(ctx, infra.ClaimSandboxOptions{Options: opts})
+		assert.Equal(t, 1, metrics.Retries)
+		return err
+	}
+	opts, err := claim.ValidateAndInitClaimOptions(opts)
+	require.NoError(t, err)
+	_, _, err = claim.TryClaimSandbox(ctx, withBuildClaimHooks(opts, i.Cache), &i.pickCache, i.Cache, i.claimLockChannel, i.createLimiter)
+	return err
+}
+
+func TestTemplateBuildDeliveryFenceLifecycle(t *testing.T) {
+	resource := schema.GroupResource{Resource: "sandboxtemplates"}
+	notFound := apierrors.NewNotFound(resource, readyBuildVersion().Name)
+	conflict := apierrors.NewConflict(resource, readyBuildVersion().Name, errors.New("changed"))
 	for _, path := range []string{"claim", "clone"} {
-		for _, failure := range []string{"not found", "conflict", "conflict retry"} {
-			t.Run(path+"/"+failure, func(t *testing.T) {
+		for _, tt := range []struct {
+			name                             string
+			patchFailures                    []error
+			retry, postCreate, wantRetriable bool
+		}{
+			{name: "not found", patchFailures: []error{notFound}},
+			{name: "conflict", patchFailures: []error{conflict}, wantRetriable: true},
+			{name: "conflict retry", patchFailures: []error{conflict, notFound}, retry: true},
+			{name: "post-create cleanup", patchFailures: []error{nil, notFound}, postCreate: true},
+		} {
+			t.Run(path+"/"+tt.name, func(t *testing.T) {
 				i, c := NewTestInfra(t)
-				v := readyBuildVersion()
-				if path == "clone" {
-					v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "cp-id"}}
-				}
-				require.NoError(t, c.Create(t.Context(), v))
-				require.NoError(t, c.Status().Update(t.Context(), v))
-				b := templateBuildFromVersion(v)
-				if path == "clone" {
-					cp := &v1alpha1.Checkpoint{ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: "artifact", UID: "cp-uid", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(v, v1alpha1.SandboxTemplateControllerKind)}}, Status: v1alpha1.CheckpointStatus{CheckpointId: "cp-id", Phase: v1alpha1.CheckpointSucceeded}}
-					require.NoError(t, c.Create(t.Context(), cp))
-					require.NoError(t, c.Status().Update(t.Context(), cp))
-				}
-				patches, creates, releases := 0, 0, 0
-				i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(i.Cache.GetClient().(client.WithWatch), interceptor.Funcs{
-					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
-						if _, ok := obj.(*v1alpha1.SandboxTemplate); ok {
-							patches++
-							if failure == "conflict retry" && patches == 2 {
-								return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxtemplates"}, v.Name)
-							}
-							if patches == 1 {
-								if failure == "not found" {
-									return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxtemplates"}, v.Name)
-								}
-								return apierrors.NewConflict(schema.GroupResource{Resource: "sandboxtemplates"}, v.Name, errors.New("changed"))
-							}
-						}
-						return c.Patch(ctx, obj, p, opts...)
-					},
-					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-						if _, ok := obj.(*v1alpha1.Sandbox); ok {
-							creates++
-						}
-						return c.Create(ctx, obj, opts...)
-					},
-				})}
-				admission := &infra.SandboxAdmission{Acquire: func(context.Context, string, infra.SandboxResource) error { return nil }, Release: func(context.Context, string) error { releases++; return nil }}
-				var err error
-				if path == "claim" {
-					options := claim.Options{Namespace: v.Namespace, Template: "app", User: "user", TemplateBuild: &b, Admission: admission}
-					if failure == "conflict retry" {
-						var metrics infra.ClaimMetrics
-						_, metrics, err = i.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{Options: options})
-						assert.Equal(t, 1, metrics.Retries)
-					} else {
-						opts, validationErr := claim.ValidateAndInitClaimOptions(options)
-						require.NoError(t, validationErr)
-						opts = withBuildClaimHooks(opts, i.Cache)
-						_, _, err = claim.TryClaimSandbox(t.Context(), opts, &i.pickCache, i.Cache, i.claimLockChannel, i.createLimiter)
-					}
+				b := templateBuildFromVersion(createDeliveryBuild(t, c, path == "clone"))
+				writes := interceptDeliveryFenceWrites(i, tt.patchFailures...)
+				var admission *infra.SandboxAdmission
+				var reserveFor *time.Duration
+				releases := 0
+				if tt.postCreate {
+					var zero time.Duration
+					reserveFor = &zero
 				} else {
-					opts, e := ValidateAndInitCloneOptions(infra.CloneSandboxOptions{Namespace: v.Namespace, CheckPointID: "cp-id", User: "user", TemplateBuild: &b, Admission: admission})
-					require.NoError(t, e)
-					if failure == "conflict retry" {
-						var metrics infra.CloneMetrics
-						_, metrics, err = i.CloneSandbox(t.Context(), opts)
-						assert.NotZero(t, metrics.Total)
-					} else {
-						_, _, err = CloneSandbox(t.Context(), opts, i.Cache)
+					admission = &infra.SandboxAdmission{
+						Acquire: func(context.Context, string, infra.SandboxResource) error { return nil },
+						Release: func(context.Context, string) error { releases++; return nil },
 					}
 				}
+				err := exerciseTemplateDelivery(t, i, &b, admission, reserveFor, tt.retry)
 				require.Error(t, err)
-				if failure == "conflict retry" {
+				assert.Equal(t, len(tt.patchFailures), writes.patches)
+				if tt.postCreate {
 					assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-					assert.Equal(t, 2, patches)
-					assert.Zero(t, creates)
-					assert.Equal(t, 2, releases)
+					assert.Equal(t, 1, writes.creates)
+					assert.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKey{Namespace: b.Namespace, Name: "delivered"}, &v1alpha1.Sandbox{})))
 					return
 				}
-				assert.True(t, claim.IsSandboxCreateNotAttempted(err))
-				assert.Equal(t, 1, patches)
-				assert.Zero(t, creates)
-				assert.Equal(t, 1, releases)
-				if failure == "not found" {
-					assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-					if path == "claim" {
-						assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(buildClaimError(err, nil, nil)))
-					} else {
-						assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(buildCloneError(err)))
-					}
-				} else {
+				assert.Zero(t, writes.creates)
+				assert.Equal(t, len(tt.patchFailures), releases)
+				if !tt.retry {
+					assert.True(t, claim.IsSandboxCreateNotAttempted(err))
+				}
+				if tt.wantRetriable {
 					assert.ErrorAs(t, err, &claim.RetriableError{})
+					return
+				}
+				assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+				if !tt.retry {
+					if path == "claim" {
+						err = buildClaimError(err, nil, nil)
+					} else {
+						err = buildCloneError(err)
+					}
+					assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 				}
 			})
 		}
-	}
-}
-
-func TestTemplateBuildPostCreateFenceCleanup(t *testing.T) {
-	for _, path := range []string{"claim", "clone"} {
-		t.Run(path, func(t *testing.T) {
-			i, c := NewTestInfra(t)
-			v := readyBuildVersion()
-			if path == "clone" {
-				v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "cp-id"}}
-			}
-			require.NoError(t, c.Create(t.Context(), v))
-			require.NoError(t, c.Status().Update(t.Context(), v))
-			b := templateBuildFromVersion(v)
-			if path == "clone" {
-				cp := &v1alpha1.Checkpoint{ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: "artifact", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(v, v1alpha1.SandboxTemplateControllerKind)}}, Status: v1alpha1.CheckpointStatus{CheckpointId: "cp-id", Phase: v1alpha1.CheckpointSucceeded}}
-				require.NoError(t, c.Create(t.Context(), cp))
-				require.NoError(t, c.Status().Update(t.Context(), cp))
-			}
-			patches, creates := 0, 0
-			i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(i.Cache.GetClient().(client.WithWatch), interceptor.Funcs{
-				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
-					if _, ok := obj.(*v1alpha1.SandboxTemplate); ok {
-						patches++
-						if patches == 2 {
-							return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxtemplates"}, v.Name)
-						}
-					}
-					return c.Patch(ctx, obj, p, opts...)
-				},
-				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					if _, ok := obj.(*v1alpha1.Sandbox); ok {
-						creates++
-						obj.SetName("delivered")
-						obj.SetUID("delivery-uid")
-					}
-					return c.Create(ctx, obj, opts...)
-				},
-			})}
-			zero := time.Duration(0)
-			var err error
-			if path == "claim" {
-				o, e := claim.ValidateAndInitClaimOptions(claim.Options{Namespace: v.Namespace, Template: "app", User: "user", TemplateBuild: &b, ReserveFailedSandboxFor: &zero})
-				require.NoError(t, e)
-				o = withBuildClaimHooks(o, i.Cache)
-				_, _, err = claim.TryClaimSandbox(t.Context(), o, &i.pickCache, i.Cache, i.claimLockChannel, i.createLimiter)
-			} else {
-				o, e := ValidateAndInitCloneOptions(infra.CloneSandboxOptions{Namespace: v.Namespace, User: "user", CheckPointID: "cp-id", TemplateBuild: &b, ReserveFailedSandboxFor: &zero})
-				require.NoError(t, e)
-				_, _, err = CloneSandbox(t.Context(), o, i.Cache)
-			}
-			assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-			assert.Equal(t, 2, patches)
-			assert.Equal(t, 1, creates)
-			assert.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKey{Namespace: v.Namespace, Name: "delivered"}, &v1alpha1.Sandbox{})))
-		})
 	}
 }
 

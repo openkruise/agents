@@ -1002,6 +1002,14 @@ status:
 | Existing legacy checkpoint ID | Existing clone behavior through its Checkpoint-owned recovery template, when no pool or group resolves the name. |
 | Group without an eligible Ready Version | Rejected. A cleanup-marked Version is never consumed, and a captured Build never falls back to its original image. |
 
+Manager uses the same creation-time and Build ID ordering for the catalog
+and named delivery. Infra lists lightweight candidates from the template's
+namespace and reports which Builds are deliverable. Manager selects the
+newest deliverable candidate, then reads its full Build from the cache and
+checks that the name, Version UID, and checkpoint ID still match. An exact
+Build ID needs one cached Version lookup. If that lookup finds no Build, a
+Build-shaped reference falls back to the logical name.
+
 1. Request-level initialization, environment variables, identity, dynamic
    mounts, resource overrides, and quota/admission stay in their existing
    delivery flows.

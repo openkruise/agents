@@ -89,19 +89,26 @@ func (f *sandboxFilter) startBuildUpload(header api.RequestHeaderMap, route sand
 	header.Set(":method", http.MethodPost)
 	header.Set(":path", "/files?"+url.Values{"path": {sandboxtemplate.BlobPath(hash)}, "username": {"root"}}.Encode())
 	header.Set("content-type", writer.FormDataContentType())
-	header.Del("content-encoding")
-	header.Del(buildUploadAPIKeyHeader)
-	header.Del(DefaultTrafficAccessTokenHeader)
-	header.Del(f.config.GetTrafficAccessTokenHeader())
+	f.clearBuildUploadHeaders(header)
 	header.Set("authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("root:")))
-	header.Del("content-length")
-	header.Del("transfer-encoding")
 	f.callbacks.ClearRouteCache()
 	f.applyUpstreamOverrides(route, port)
 	if endStream {
 		f.finishBuildUpload()
 	}
 	return api.Continue
+}
+
+func (f *sandboxFilter) clearBuildUploadHeaders(headers api.HeaderMap, extra ...string) {
+	for _, name := range []string{
+		buildUploadAPIKeyHeader, DefaultTrafficAccessTokenHeader, f.config.GetTrafficAccessTokenHeader(),
+		"content-encoding", "content-length", "transfer-encoding",
+	} {
+		headers.Del(name)
+	}
+	for _, name := range extra {
+		headers.Del(name)
+	}
 }
 
 const buildUploadErrorBody = "build upload is not authorized or cannot be processed"
@@ -134,9 +141,7 @@ func (f *sandboxFilter) DecodeData(buffer api.BufferInstance, endStream bool) ap
 func (f *sandboxFilter) DecodeTrailers(trailers api.RequestTrailerMap) api.StatusType {
 	if f.upload != nil {
 		if trailers != nil {
-			for _, name := range []string{buildUploadAPIKeyHeader, accessTokenHeader, "authorization", DefaultTrafficAccessTokenHeader, f.config.GetTrafficAccessTokenHeader(), "content-length", "transfer-encoding", "content-encoding", "content-type"} {
-				trailers.Del(name)
-			}
+			f.clearBuildUploadHeaders(trailers, accessTokenHeader, "authorization", "content-type")
 		}
 		f.finishBuildUpload()
 	}

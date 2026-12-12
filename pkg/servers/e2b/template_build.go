@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 
-	"github.com/openkruise/agents/api/v1alpha1"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
@@ -90,14 +89,14 @@ func (sc *Controller) ReserveTemplate(r *http.Request) (web.ApiResponse[models.T
 	if cpu <= 0 || memory <= 0 {
 		return response, badRequest("cpuCount and memoryMB must be positive integers")
 	}
-	build, err := sc.manager.CreateTemplateBuild(r.Context(), infra.CreateTemplateBuildOptions{
+	buildID, err := sc.manager.CreateTemplateBuild(r.Context(), infra.CreateTemplateBuildOptions{
 		Namespace: sc.templateNamespace(user), Name: name, CPUCount: int64(cpu), MemoryMB: int64(memory), Runtimes: runtimes,
 	})
 	if err != nil {
 		return response, templateAPIError(r.Context(), err)
 	}
 	return web.ApiResponse[models.TemplateRequestResponseV3]{Code: http.StatusAccepted, Body: models.TemplateRequestResponseV3{
-		TemplateID: name, BuildID: build.BuildID, Public: false, Names: []string{name}, Tags: []string{defaultTag}, Aliases: []string{},
+		TemplateID: name, BuildID: buildID, Public: false, Names: []string{name}, Tags: []string{defaultTag}, Aliases: []string{},
 	}}, nil
 }
 
@@ -170,14 +169,9 @@ func (sc *Controller) SubmitTemplate(r *http.Request) (web.ApiResponse[struct{}]
 	if apiErr != nil {
 		return response, apiErr
 	}
-	var artifactsAcceleration *v1alpha1.ArtifactsAccelerationStrategy
-	if acceleration {
-		artifactsAcceleration = &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}
-	}
-	buildID := r.PathValue("buildID")
-	if _, err := sc.manager.SubmitTemplateBuild(r.Context(), infra.SubmitTemplateBuildOptions{
-		Namespace: sc.templateNamespace(user), Name: name, BuildID: buildID,
-		Image: recipe.Image, BuildOptions: &recipe.BuildOptions, ArtifactsAcceleration: artifactsAcceleration, Runtimes: runtimes,
+	if err := sc.manager.SubmitTemplateBuild(r.Context(), infra.SubmitTemplateBuildOptions{
+		Namespace: sc.templateNamespace(user), Name: name, BuildID: r.PathValue("buildID"),
+		Image: recipe.Image, Steps: recipe.Steps, AccelerateArtifacts: acceleration, Runtimes: runtimes,
 	}); err != nil {
 		return response, templateAPIError(r.Context(), err)
 	}
