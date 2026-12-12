@@ -485,6 +485,80 @@ func TestHandleInPlaceUpdateCommon_QoSChangeRejected(t *testing.T) {
 	}
 }
 
+func TestHandleInPlaceUpdateCommon_MixedResizeKeepsLiveMemory(t *testing.T) {
+	// The template raises cpu (100m -> 500m) and lowers memory (256Mi -> 128Mi).
+	// The cpu resize must be applied, and the pod must keep its live memory.
+	ctx := context.Background()
+
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = agentsv1alpha1.AddToScheme(scheme)
+
+	podSpec := func(cpu, memory string) corev1.PodSpec {
+		return corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "main",
+				Image: "nginx:latest",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse(cpu),
+						corev1.ResourceMemory: resource.MustParse(memory),
+					},
+				},
+			}},
+		}
+	}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pod",
+			Namespace: "default",
+			Labels: map[string]string{
+				agentsv1alpha1.PodLabelTemplateHash: "old-revision",
+			},
+		},
+		Spec: podSpec("100m", "256Mi"),
+	}
+	box := buildMatchingHashBox("test-sandbox", "default", podSpec("500m", "128Mi"))
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+	recorder := createTestRecorder()
+	handler := &MockInPlaceUpdateHandler{
+		control:  inplaceupdate.NewInPlaceUpdateControl(fakeClient, inplaceupdate.DefaultGeneratePatchBodyFunc),
+		recorder: recorder,
+		logger:   logr.Discard(),
+	}
+
+	done, err := handleInPlaceUpdateCommon(ctx, handler, pod, box, &agentsv1alpha1.SandboxStatus{UpdateRevision: "new-revision"})
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if done {
+		t.Error("Expected result false (update in progress), got true")
+	}
+
+	updated := &corev1.Pod{}
+	if err := fakeClient.Get(ctx, client.ObjectKeyFromObject(pod), updated); err != nil {
+		t.Fatalf("Failed to get pod: %v", err)
+	}
+	requests := updated.Spec.Containers[0].Resources.Requests
+	if got := requests[corev1.ResourceCPU]; got.Cmp(resource.MustParse("500m")) != 0 {
+		t.Errorf("Expected cpu request 500m, got %s", got.String())
+	}
+	if got := requests[corev1.ResourceMemory]; got.Cmp(resource.MustParse("256Mi")) != 0 {
+		t.Errorf("Expected memory request to stay at 256Mi, got %s", got.String())
+	}
+
+	select {
+	case event := <-recorder.(*record.FakeRecorder).Events:
+		if !strings.Contains(event, "MemoryDownscaleSkipped") {
+			t.Errorf("Expected MemoryDownscaleSkipped event, got %q", event)
+		}
+	default:
+		t.Error("Expected MemoryDownscaleSkipped event, none recorded")
+	}
+}
+
 func TestHandleInPlaceUpdateCommon_MemoryDownscaleSkippedAdvisory(t *testing.T) {
 	// The pod's live memory (256Mi) was raised above the template (128Mi) by
 	// the environment. A memory downscale must NOT hard-fail the rollout:
