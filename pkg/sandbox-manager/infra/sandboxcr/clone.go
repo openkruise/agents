@@ -505,6 +505,14 @@ func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandb
 		Labels:      map[string]string{},
 		Annotations: map[string]string{},
 	}
+	// Propagate the platform-owned external callout gate from the template so
+	// clones request the same adapter as pool sandboxes materialized from
+	// SandboxSets. The key carries only an adapter name (never endpoints or
+	// certificate material), and it survives pool resets via
+	// InternalKeysPreservedOnCreation.
+	if v, ok := tmplCopy.Annotations[v1alpha1.AnnotationExternalCallout]; ok {
+		meta.Annotations[v1alpha1.AnnotationExternalCallout] = v
+	}
 	switch {
 	case opts.Name != "":
 		meta.Name = opts.Name

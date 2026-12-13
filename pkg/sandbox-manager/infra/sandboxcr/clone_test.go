@@ -432,6 +432,81 @@ func TestNewSandboxFromTemplate_StripsPodIdentityLabels(t *testing.T) {
 	}
 }
 
+func TestNewSandboxFromTemplate_StampsCloneLockString(t *testing.T) {
+	tmpl := &v1alpha1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "checkpoint-template",
+			Namespace: "default",
+		},
+		Spec: v1alpha1.SandboxTemplateSpec{
+			Template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name:  "runtime",
+							Image: "nginx:old",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	sbx, err := newSandboxFromTemplate(infra.CloneSandboxOptions{
+		User:       "user-1",
+		LockString: "lock-1",
+	}, tmpl, nil)
+	require.NoError(t, err)
+
+	require.NotNil(t, sbx.Annotations)
+	assert.Equal(t, "user-1", sbx.Annotations[v1alpha1.AnnotationOwner])
+	assert.Equal(t, "lock-1", sbx.Annotations[v1alpha1.AnnotationLock])
+}
+
+// TestNewSandboxFromTemplate_PreservesExternalCallout verifies that the
+// platform-owned external callout adapter name travels from the
+// SandboxTemplate to the clone, so clones pass the same claim-time mount gate
+// as pool sandboxes materialized from SandboxSets.
+func TestNewSandboxFromTemplate_PreservesExternalCallout(t *testing.T) {
+	mkTemplate := func(annotations map[string]string) *v1alpha1.SandboxTemplate {
+		return &v1alpha1.SandboxTemplate{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "checkpoint-template",
+				Namespace:   "default",
+				Annotations: annotations,
+			},
+			Spec: v1alpha1.SandboxTemplateSpec{
+				Template: &corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "runtime", Image: "nginx:old"}},
+					},
+				},
+			},
+		}
+	}
+
+	sbx, err := newSandboxFromTemplate(infra.CloneSandboxOptions{
+		User:       "user-1",
+		LockString: "lock-1",
+	}, mkTemplate(map[string]string{
+		v1alpha1.AnnotationExternalCallout: "securitygroup-suite",
+		"unrelated-key":                    "not-copied",
+	}), nil)
+	require.NoError(t, err)
+
+	assert.Equal(t, "securitygroup-suite", sbx.Annotations[v1alpha1.AnnotationExternalCallout])
+	assert.NotContains(t, sbx.Annotations, "unrelated-key")
+
+	// Without the annotation the clone keeps the legacy behavior: an empty
+	// key means no gate.
+	sbx, err = newSandboxFromTemplate(infra.CloneSandboxOptions{
+		User:       "user-1",
+		LockString: "lock-1",
+	}, mkTemplate(nil), nil)
+	require.NoError(t, err)
+	assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationExternalCallout])
+}
+
 // TestNewSandboxFromTemplate_CarriesPauseConfiguration verifies that the pause
 // configuration recorded on the SandboxTemplate reaches the cloned Sandbox.
 // Dropping it would silently produce a clone that never auto-pauses even though
