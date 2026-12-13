@@ -31,12 +31,20 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 )
 
 // buildSandboxTemplateSpec constructs the effective SandboxTemplateSpec from a
 // SandboxSet, handling both inline template and templateRef cases.
+//
+// Compatibility: keep the explicit revision field set identical in both paths.
+// Adding fields to Sandbox, SandboxSet or SandboxTemplate must not implicitly
+// extend this input (including defaulted fields such as StartupMode). Reusing a
+// full materialization helper here would change existing hashes and could roll
+// the unclaimed pool on a controller upgrade without a user template change.
+// Any intentional hash input change requires an explicit compatibility strategy
+// and regression coverage; do not simply update the compatibility test baseline.
+//
 // WARNING: the returned spec shares slice fields with sbs.Spec; callers must
 // not mutate VolumeClaimTemplates, PersistentContents, Runtimes or Probes.
 func (r *Reconciler) buildSandboxTemplateSpec(ctx context.Context, sbs *agentsv1alpha1.SandboxSet) (*agentsv1alpha1.SandboxTemplateSpec, error) {
@@ -55,14 +63,32 @@ func (r *Reconciler) buildSandboxTemplateSpec(ctx context.Context, sbs *agentsv1
 		if tpl.Spec.Template == nil {
 			return nil, fmt.Errorf("sandbox template %s/%s has no pod template", sbs.Namespace, sbs.Spec.TemplateRef.Name)
 		}
-		return pool.TemplateSpec(sbs, tpl)
+		return &agentsv1alpha1.SandboxTemplateSpec{
+			Template:             tpl.Spec.Template.DeepCopy(),
+			VolumeClaimTemplates: sbs.Spec.VolumeClaimTemplates,
+			PersistentContents:   sbs.Spec.PersistentContents,
+			Runtimes:             sbs.Spec.Runtimes,
+			PauseStrategy:        sbs.Spec.PauseStrategy,
+			Probes:               sbs.Spec.Probes,
+			AutoPausePolicy:      sbs.Spec.AutoPausePolicy,
+			Lifecycle:            sbs.Spec.Lifecycle,
+		}, nil
 	}
 
 	if sbs.Spec.Template == nil {
 		return nil, fmt.Errorf("sandboxset %s/%s has neither spec.templateRef nor spec.template", sbs.Namespace, sbs.Name)
 	}
 
-	return pool.TemplateSpec(sbs, nil)
+	return &agentsv1alpha1.SandboxTemplateSpec{
+		Template:             sbs.Spec.Template.DeepCopy(),
+		VolumeClaimTemplates: sbs.Spec.VolumeClaimTemplates,
+		PersistentContents:   sbs.Spec.PersistentContents,
+		Runtimes:             sbs.Spec.Runtimes,
+		PauseStrategy:        sbs.Spec.PauseStrategy,
+		Probes:               sbs.Spec.Probes,
+		AutoPausePolicy:      sbs.Spec.AutoPausePolicy,
+		Lifecycle:            sbs.Spec.Lifecycle,
+	}, nil
 }
 
 func (r *Reconciler) validateTemplateRef(ctx context.Context, tpl *agentsv1alpha1.SandboxTemplate) error {
@@ -82,8 +108,16 @@ func (r *Reconciler) validateTemplateRef(ctx context.Context, tpl *agentsv1alpha
 // The result is used for status.UpdateRevision and SandboxTemplate naming.
 // Because json.Marshal produces deterministic output for Go structs (fields are
 // serialised in declaration order), the same spec always yields the same hash.
+// Field names, order and omission rules are part of the persisted revision
+// contract; API type additions must preserve the existing serialized input.
 func computeRevisionHash(spec *agentsv1alpha1.SandboxTemplateSpec) (string, error) {
-	return pool.RevisionHash(spec)
+	data, err := json.Marshal(spec)
+	if err != nil {
+		return "", err
+	}
+	hf := fnv.New32()
+	hf.Write(data) // #nosec G104 -- hash.Write never returns error
+	return rand.SafeEncodeString(fmt.Sprint(hf.Sum32())), nil
 }
 
 // computeLegacyRevisionHash replicates the release-v0.3 hash algorithm so that
