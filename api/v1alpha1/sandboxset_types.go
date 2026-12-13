@@ -59,6 +59,12 @@ var AnnotationsClearedOnRecycle = []string{
 var InternalKeysPreservedOnCreation = map[string]struct{}{
 	AnnotationCleanupEnabled:         {},
 	AnnotationCleanupRetainOnFailure: {},
+	// AnnotationExternalCallout is stamped on the template's Pod template and
+	// must reach every pool sandbox: the claim engine reads it from the
+	// claimed sandbox to gate the first CSI mount. It is platform-owned (the
+	// SandboxClaim spec rejects the key), so preserving it cannot leak
+	// tenant data across claims.
+	AnnotationExternalCallout: {},
 }
 
 // UpdatedMetadataInClaim records the keys of labels/annotations added or modified during claim.

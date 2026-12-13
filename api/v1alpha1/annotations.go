@@ -19,6 +19,15 @@ package v1alpha1
 const (
 	InternalPrefix = "agents.kruise.io/"
 
+	// NetworkAnnotationPrefix is a tenant-facing key prefix whose values are
+	// forwarded to the external callout adapter as request parameters, with
+	// the prefix stripped (e.g.
+	// network.agents.kruise.io/external-security-group-id is delivered as the
+	// parameter "external-security-group-id"). Tenants write such keys
+	// through SandboxClaim labels/annotations; the claim flow copies them
+	// onto the sandbox and the gate proxies them to the external component.
+	NetworkAnnotationPrefix = "network." + InternalPrefix
+
 	AnnotationLock               = InternalPrefix + "lock"
 	AnnotationOwner              = InternalPrefix + "owner"
 	AnnotationClaimTime          = InternalPrefix + "claim-timestamp"
@@ -45,6 +54,14 @@ const (
 	// AnnotationUpdatedMetadataInClaim stores the keys of labels/annotations added or modified
 	// during the claim flow (JSON format, keys only). Used by the recycle flow to reset metadata.
 	AnnotationUpdatedMetadataInClaim = InternalPrefix + "updated-metadata-in-claim"
+
+	// AnnotationExternalCallout names the external callout adapter that must
+	// approve the CSI re-mount after each pod recreation (resume, checkpoint
+	// restore, recreate upgrade). Configured on the SandboxTemplate and
+	// propagated to Sandboxes at clone time; the template references only the
+	// adapter name and never the endpoint or certificate material. Absent by
+	// default: sandboxes without it keep the legacy mount behavior unchanged.
+	AnnotationExternalCallout = InternalPrefix + "external-callout"
 
 	AnnotationRuntimeURL         = InternalPrefix + "runtime-url"
 	AnnotationRuntimeAccessToken = InternalPrefix + "runtime-access-token"
