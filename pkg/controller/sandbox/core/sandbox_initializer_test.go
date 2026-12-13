@@ -430,7 +430,7 @@ func TestInitialize(t *testing.T) {
 				tt.box.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken] = utilruntime.AccessToken
 			}
 
-			err := Initialize(t.Context(), tt.box, tt.newStatus, c, r, tt.storageRegistry)
+			err := Initialize(t.Context(), tt.box, tt.newStatus, c, r, tt.storageRegistry, nil)
 
 			if tt.expectError != "" {
 				require.Error(t, err)
@@ -536,7 +536,7 @@ func TestInitialize_InitTransportDispatch(t *testing.T) {
 			box.Status.PodInfo.PodIP = podIP
 
 			fc := fake.NewClientBuilder().WithScheme(scheme).Build()
-			err = Initialize(t.Context(), box, &box.Status, fc, fc, storages.NewStorageProvider(),
+			err = Initialize(t.Context(), box, &box.Status, fc, fc, storages.NewStorageProvider(), nil,
 				utilruntime.WithTLS(utilruntime.TLSBundle{CABundle: caPEM}),
 				utilruntime.WithAuthority("example.com"),
 				utilruntime.WithTLSPort(tlsPort),

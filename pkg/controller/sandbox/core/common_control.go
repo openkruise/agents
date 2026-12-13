@@ -100,6 +100,7 @@ func NewCommonControl(args SandboxControlArgs) SandboxControl {
 		storageRegistry: storages.NewStorageProvider(),
 		recorder:        args.Recorder,
 		tlsBundle:       args.RuntimeTLSBundle,
+		externalGate:    args.ExternalGate,
 	}
 	control := &commonControl{
 		Client:               args.Client,

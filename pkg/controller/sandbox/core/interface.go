@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
@@ -126,6 +127,11 @@ type SandboxControlArgs struct {
 	// the plaintext paths. An already stamped sandbox then fails its
 	// initialization instead of being downgraded silently.
 	RuntimeTLSBundle *runtimeclient.TLSBundle
+	// Callout is the external callout registry assembled at startup. Nil
+	// disables the re-mount gate for sandboxes without
+	// AnnotationExternalCallout; a stamped sandbox under a nil registry fails
+	// its initialization instead of silently skipping the gate.
+	ExternalGate *externalgate.Registry
 }
 
 func NewSandboxControl(args SandboxControlArgs) map[string]SandboxControl {

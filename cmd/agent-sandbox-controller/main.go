@@ -54,6 +54,7 @@ import (
 	"github.com/openkruise/agents/pkg/controller"
 	sandboxctrl "github.com/openkruise/agents/pkg/controller/sandbox"
 	"github.com/openkruise/agents/pkg/controller/sandboxmetricsgc"
+	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/peers"
 	"github.com/openkruise/agents/pkg/peersecurity"
@@ -102,6 +103,9 @@ func main() {
 	var defaultPersistentContents string
 	var runtimeClientCertDir string
 	var templateBuildTimeout time.Duration
+	var externalCalloutConfigPath string
+	var externalCalloutMaxInflight int64
+	var externalCalloutTimeout time.Duration
 	var peerSelector string
 	var networkInterface string
 	var memberlistBindPort int
@@ -151,6 +155,16 @@ func main() {
 			"When set, the controller reaches TLS-capable agent-runtimes over HTTPS and advertises the runtime "+
 			"HTTPS capability on newly created sandboxes; empty disables both. Set it only after the sidecar "+
 			"injection template already serves HTTPS, since the capability annotation is write-once.")
+
+	flag.StringVar(&externalCalloutConfigPath, "external-callout-config", "",
+		"Path to the external callout adapter config file (YAML/JSON). When set, sandboxes stamped with "+
+			"the external-callout annotation wait for the adapter's synchronous approval before each CSI "+
+			"re-mount; empty disables the gate.")
+	flag.Int64Var(&externalCalloutMaxInflight, "external-callout-max-inflight", externalgate.DefaultMaxInflight,
+		"Maximum in-flight external callout invocations across the controller. Bounds the reconcile "+
+			"workers a stampede of concurrent sandbox wakes can occupy.")
+	flag.DurationVar(&externalCalloutTimeout, "external-callout-timeout", externalgate.DefaultTimeout,
+		"Default deadline for a single external callout invocation; individual adapters may override it.")
 
 	flag.IntVar(&memberlistBindPort, "memberlist-bind-port", 7946, "Port for memberlist gossip; only used when SandboxRouteSync is enabled; non-positive values use the default.")
 	flag.StringVar(&peerSelector, "peer-selector", defaultPeerSelector, "Label selector of memberlist seed Pods in sandbox-system; only used when SandboxRouteSync is enabled; empty disables sync.")
@@ -424,9 +438,26 @@ func main() {
 		setupLog.Info("runtime client TLS disabled, using legacy plaintext runtime paths")
 	}
 
+	// Load the external callout registry. A configured path must be loadable
+	// now, so a broken config or certificate mount fails fast instead of on
+	// the first gated sandbox re-mount.
+	var externalGateRegistry *externalgate.Registry
+	if externalCalloutConfigPath != "" {
+		externalGateRegistry, err = externalgate.Load(externalCalloutConfigPath, externalCalloutMaxInflight, externalCalloutTimeout)
+		if err != nil {
+			setupLog.Error(err, "unable to load external callout registry", "path", externalCalloutConfigPath)
+			os.Exit(1)
+		}
+		setupLog.Info("external callout gate enabled",
+			"path", externalCalloutConfigPath, "adapters", externalGateRegistry.Len(),
+			"maxInflight", externalCalloutMaxInflight, "timeout", externalCalloutTimeout)
+	} else {
+		setupLog.Info("external callout gate disabled, no --external-callout-config provided")
+	}
+
 	ctx, cancelRun := context.WithCancel(ctrl.SetupSignalHandler())
 	defer cancelRun()
-	deps := controller.Deps{MetricsCleanup: metricsGC, RuntimeTLSBundle: runtimeTLSBundle, TemplateBuildTimeout: templateBuildTimeout}
+deps := controller.Deps{MetricsCleanup: metricsGC, RuntimeTLSBundle: runtimeTLSBundle, TemplateBuildTimeout: templateBuildTimeout, ExternalGate: externalGateRegistry}
 	var peerManager *peers.MemberlistPeers
 	var peerOutbound *refresh.PeerOutbound
 	if utilfeature.DefaultFeatureGate.Enabled(features.SandboxRouteSyncGate) && peerSelector != "" {

@@ -28,6 +28,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
+	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/utils"
 	csimountutils "github.com/openkruise/agents/pkg/utils/csiutils"
@@ -46,6 +47,11 @@ type defaultSandboxInitializer struct {
 	// which also keeps it from advertising the capability on new sandboxes (see
 	// PodControl.SetAdvertiseRuntimeTLS).
 	tlsBundle *utilruntime.TLSBundle
+	// callout is the external callout registry assembled at startup; nil
+	// disables the re-mount gate, in which case a sandbox stamped with
+	// AnnotationExternalCallout fails its initialization instead of silently
+	// skipping the gate.
+	externalGate *externalgate.Registry
 }
 
 func (d *defaultSandboxInitializer) Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) error {
@@ -87,16 +93,23 @@ func (d *defaultSandboxInitializer) doInitialize(ctx context.Context, box *agent
 	if err != nil {
 		return fmt.Errorf("failed to resolve runtime transport: %w", err)
 	}
-	return Initialize(ctx, box, newStatus, d.client, d.apiReader, d.storageRegistry, rtOpts...)
+	return Initialize(ctx, box, newStatus, d.client, d.apiReader, d.storageRegistry, d.externalGate, rtOpts...)
 }
 
 // Initialize performs post-recreation initialization for a sandbox.
 // It sequentially executes:
 //  1. Re-init runtime (if initRuntimeRequest annotation is set)
-//  2. Re-mount CSI storage concurrently (if CSI mount annotations are set)
+//  2. Re-issue the security token (if an identity token is requested)
+//  3. External callout gate (if AnnotationExternalCallout is set): the
+//     re-mount below waits for the named adapter's synchronous approval
+//  4. Re-mount CSI storage concurrently (if CSI mount annotations are set)
 //
 // This is the unified initialization logic for all sandboxes after resume or recreate upgrade.
 // Both E2B and SandboxClaim paths rely on this to re-initialize runtime and CSI mounts.
+//
+// calloutReg is the external callout registry assembled at startup; nil
+// disables the gate for sandboxes without the annotation, while a stamped
+// sandbox under a nil registry fails fast.
 //
 // rtOpts selects the runtime transport for this sandbox, applied uniformly to
 // the /init handshake (see InitRuntime), the security-token propagation (see
@@ -106,7 +119,7 @@ func (d *defaultSandboxInitializer) doInitialize(ctx context.Context, box *agent
 // in-container runtime; empty keeps the legacy plaintext paths untouched.
 func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus,
 	client client.Client, apiReader client.Reader, storageRegistry storages.VolumeMountProviderRegistry,
-	rtOpts ...utilruntime.Option) error {
+	externalGateReg *externalgate.Registry, rtOpts ...utilruntime.Option) error {
 	if client == nil || apiReader == nil {
 		return nil
 	}
@@ -137,6 +150,15 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 	if err != nil {
 		logger.Error(err, "failed to get csi mount request")
 		return fmt.Errorf("failed to get csi mount request: %w", err)
+	}
+
+	// External callout gate: the sandbox annotation alone arms it — whenever
+	// the sandbox is stamped with an external callout adapter, initialization
+	// waits for the adapter's synchronous approval, mounts or not. The gate
+	// sits after mount resolution and before mount execution, so a failed
+	// gate short-circuits before any mount work.
+	if err := waitExternalCallout(ctx, logger, box, externalGateReg); err != nil {
+		return err
 	}
 
 	if len(csiMountConfigRequests) != 0 {
@@ -193,6 +215,38 @@ func reinitRuntime(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.
 		}
 		logger.Info("re-init completed after resume")
 	}
+	return nil
+}
+
+// waitExternalCallout gates initialization on the named external callout
+// adapter's synchronous approval, armed by AnnotationExternalCallout alone
+// (mounts or not). Sandboxes without the annotation skip the gate entirely,
+// so the legacy path stays byte-for-byte. The annotation names the adapter
+// (registered by the operator at startup); an unknown name or a nil registry
+// fails fast so the misconfiguration surfaces instead of silently bypassing
+// the gate.
+//
+// Errors return through the normal Initialize error path: the wrapper emits a
+// Warning event, sets RuntimeInitialized=False, and the reconcile callers
+// retry with backoff — an unapproved sandbox never reaches ProcessCSIMounts.
+func waitExternalCallout(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.Sandbox, reg *externalgate.Registry) error {
+	adapterName := box.Annotations[agentsv1alpha1.AnnotationExternalCallout]
+	if adapterName == "" {
+		return nil
+	}
+	if reg == nil {
+		return fmt.Errorf("sandbox requires external callout %q but no callout registry is configured", adapterName)
+	}
+	logger.Info("waiting for external callout approval", "adapter", adapterName)
+	if err := reg.Invoke(ctx, adapterName, externalgate.Request{
+		Name:       box.Name,
+		ID:         string(box.UID),
+		Namespace:  box.Namespace,
+		Parameters: externalgate.ParametersFrom(box.Annotations, box.Labels, agentsv1alpha1.NetworkAnnotationPrefix),
+	}); err != nil {
+		return fmt.Errorf("external callout %q did not approve sandbox: %w", adapterName, err)
+	}
+	logger.Info("external callout approved", "adapter", adapterName)
 	return nil
 }
 
