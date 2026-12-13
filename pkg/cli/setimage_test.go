@@ -446,8 +446,9 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 						Name:      "sbx-sched",
 						Namespace: "default",
 						Labels: map[string]string{
-							agentsv1alpha1.LabelSandboxPool:     "test-sbs",
-							agentsv1alpha1.LabelSandboxTemplate: "shared-config",
+							agentsv1alpha1.LabelSandboxPool:      "test-sbs",
+							agentsv1alpha1.LabelSandboxTemplate:  "shared-config",
+							agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.False,
 						},
 					},
 					Status: agentsv1alpha1.SandboxStatus{
@@ -459,11 +460,27 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 						Name:      "sbx-other-pool",
 						Namespace: "default",
 						Labels: map[string]string{
-							agentsv1alpha1.LabelSandboxPool:     "other-pool",
-							agentsv1alpha1.LabelSandboxTemplate: "shared-config",
+							agentsv1alpha1.LabelSandboxPool:      "other-pool",
+							agentsv1alpha1.LabelSandboxTemplate:  "shared-config",
+							agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.False,
 						},
 					},
 					Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxPending},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "sbx-claimed",
+						Namespace: "default",
+						Labels: map[string]string{
+							agentsv1alpha1.LabelSandboxPool:      "test-sbs",
+							agentsv1alpha1.LabelSandboxTemplate:  "shared-config",
+							agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True,
+						},
+					},
+					Status: agentsv1alpha1.SandboxStatus{
+						Phase:   agentsv1alpha1.SandboxFailed,
+						Message: "OOMKilled",
+					},
 				},
 			},
 			pods: []*corev1.Pod{
