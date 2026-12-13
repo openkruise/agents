@@ -675,7 +675,10 @@ spec:
                 - Deferred
                 type: string
               template:
-                description: Template describes the pods that will be created.
+                description: |-
+                  Template describes the pods that will be created.
+                  显式声明对象类型以支持 CEL 存在性检查，内部字段继续透传。
+                type: object
                 x-kubernetes-preserve-unknown-fields: true
               templateRef:
                 description: |-

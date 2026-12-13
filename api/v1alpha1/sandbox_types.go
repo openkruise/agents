@@ -54,6 +54,8 @@ const (
 )
 
 // SandboxSpec defines the desired state of Sandbox
+// 模板必填仅约束 Sandbox；共享模板字段保持可选，以支持 SandboxSet 的 templateRef。
+// +kubebuilder:validation:XValidation:rule="has(self.template)",message="spec.template is required"
 type SandboxSpec struct {
 	// Paused indicates whether pause the sandbox pod.
 	// +optional
@@ -141,8 +143,10 @@ type SandboxSpec struct {
 
 type EmbeddedSandboxTemplate struct {
 	// Template describes the pods that will be created.
+	// 显式声明对象类型以支持 CEL 存在性检查，内部字段继续透传。
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Schemaless
+	// +kubebuilder:validation:Type=object
 	// +optional
 	Template *v1.PodTemplateSpec `json:"template,omitempty"`
 

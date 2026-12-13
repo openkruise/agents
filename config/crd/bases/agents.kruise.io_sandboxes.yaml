@@ -688,7 +688,10 @@ spec:
                 - Deferred
                 type: string
               template:
-                description: Template describes the pods that will be created.
+                description: |-
+                  Template describes the pods that will be created.
+                  显式声明对象类型以支持 CEL 存在性检查，内部字段继续透传。
+                type: object
                 x-kubernetes-preserve-unknown-fields: true
               upgradePolicy:
                 description: UpgradePolicy defines the upgrade strategy for the sandbox.
@@ -1132,6 +1135,9 @@ spec:
                   for this Sandbox.
                 x-kubernetes-preserve-unknown-fields: true
             type: object
+            x-kubernetes-validations:
+            - message: spec.template is required
+              rule: has(self.template)
           status:
             description: status defines the observed state of Sandbox
             properties:

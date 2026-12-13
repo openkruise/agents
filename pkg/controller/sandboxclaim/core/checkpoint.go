@@ -62,36 +62,11 @@ func (c *commonControl) ensureCheckpointClaim(ctx context.Context, args ClaimArg
 	if !claim.DeletionTimestamp.IsZero() {
 		return NoRequeue(), nil
 	}
-	if claim.UID == "" || claim.Spec.TemplateName != "" || claim.Spec.InplaceUpdate != nil || len(claim.Spec.Command) > 0 {
-		message := "checkpoint claims require a UID, exactly one source, and cannot use inplaceUpdate or command"
-		TransitionToCompleted(args.NewStatus, "InvalidClaimSpec", message)
-		if c.recorder != nil {
-			c.recorder.Event(claim, corev1.EventTypeWarning, "InvalidClaimSpec", message)
-		}
-		return RequeueImmediately(), nil
-	}
-	if err := validateClaimReservedIdentityKeys(claim); err != nil {
+	desired := getDesiredReplicas(claim)
+	if err := validateCheckpointClaimSpec(claim, desired); err != nil {
 		TransitionToCompleted(args.NewStatus, "InvalidClaimSpec", err.Error())
 		if c.recorder != nil {
 			c.recorder.Event(claim, corev1.EventTypeWarning, "InvalidClaimSpec", err.Error())
-		}
-		return RequeueImmediately(), nil
-	}
-	if errs := content.IsLabelValue(claim.Name); len(errs) > 0 {
-		message := fmt.Sprintf("claim name cannot be used as a delivery label: %v", errs)
-		TransitionToCompleted(args.NewStatus, "InvalidClaimSpec", message)
-		if c.recorder != nil {
-			c.recorder.Event(claim, corev1.EventTypeWarning, "InvalidClaimSpec", message)
-		}
-		return RequeueImmediately(), nil
-	}
-
-	desired := getDesiredReplicas(claim)
-	if desired < 1 || MaxClaimBatchSize < 1 {
-		message := "replicas and claim batch size must be positive"
-		TransitionToCompleted(args.NewStatus, "InvalidClaimSpec", message)
-		if c.recorder != nil {
-			c.recorder.Event(claim, corev1.EventTypeWarning, "InvalidClaimSpec", message)
 		}
 		return RequeueImmediately(), nil
 	}
@@ -101,49 +76,9 @@ func (c *commonControl) ensureCheckpointClaim(ctx context.Context, args ClaimArg
 	}); err != nil {
 		return NoRequeue(), fmt.Errorf("list checkpoint claim replicas: %w", err)
 	}
-	// Count only delivered replicas; instances created but not yet ready still occupy replica slots.
-	args.NewStatus.ClaimedReplicas = 0
-	var failed string
-	for i := range list.Items {
-		box := &list.Items[i]
-		ResourceVersionExpectations.Observe(box)
-		checkpointClaimCreateExpectations.ObserveScale(claimKey, expectations.Create, box.Name)
-		if box.DeletionTimestamp.IsZero() && !box.Spec.Paused && box.Status.Phase == agentsv1alpha1.SandboxRunning && utils.IsSandboxReady(box) {
-			if box.Annotations[agentsv1alpha1.AnnotationClaimTime] == "" {
-				if isClaimTimeout(claim, args.NewStatus) {
-					continue
-				}
-				deadline := time.Now().Add(claimengine.DefaultClaimTimeout)
-				if claim.Spec.ClaimTimeout != nil && args.NewStatus.ClaimStartTime != nil {
-					deadline = args.NewStatus.ClaimStartTime.Add(claim.Spec.ClaimTimeout.Duration)
-				}
-				if claim.Spec.WaitReadyTimeout != nil && !box.CreationTimestamp.IsZero() {
-					readyDeadline := box.CreationTimestamp.Add(claim.Spec.WaitReadyTimeout.Duration)
-					if !time.Now().Before(readyDeadline) {
-						failed = fmt.Sprintf("restore replica %s did not complete readiness, initialization and mounts within %v", box.Name, claim.Spec.WaitReadyTimeout.Duration)
-						continue
-					}
-					if readyDeadline.Before(deadline) {
-						deadline = readyDeadline
-					}
-				}
-				initCtx, cancel := context.WithDeadline(ctx, deadline)
-				err := c.initCheckpointClaimSandbox(initCtx, box)
-				cancel()
-				if err != nil {
-					return NoRequeue(), fmt.Errorf("initialize checkpoint claim replica %s: %w", box.Name, err)
-				}
-			}
-			if args.NewStatus.ClaimedReplicas < desired {
-				args.NewStatus.ClaimedReplicas++
-			}
-			continue
-		}
-		if !box.DeletionTimestamp.IsZero() || box.Status.Phase == agentsv1alpha1.SandboxFailed || box.Status.Phase == agentsv1alpha1.SandboxSucceeded {
-			failed = fmt.Sprintf("restore replica %s is deleting or terminal: %s", box.Name, box.Status.Message)
-		} else if claim.Spec.WaitReadyTimeout != nil && !box.CreationTimestamp.IsZero() && time.Since(box.CreationTimestamp.Time) >= claim.Spec.WaitReadyTimeout.Duration {
-			failed = fmt.Sprintf("restore replica %s did not complete readiness, initialization and mounts within %v", box.Name, claim.Spec.WaitReadyTimeout.Duration)
-		}
+	failed, err := c.observeCheckpointClaimReplicas(ctx, args, list.Items, desired)
+	if err != nil {
+		return NoRequeue(), err
 	}
 	if args.NewStatus.ClaimedReplicas == desired {
 		transitionToCompletedWithSuccess(args.NewStatus, claim)
@@ -177,7 +112,78 @@ func (c *commonControl) ensureCheckpointClaim(ctx context.Context, args ClaimArg
 		args.NewStatus.Message = fmt.Sprintf("Restoring checkpoint: %d/%d delivered; waiting for readiness, initialization and mounts", args.NewStatus.ClaimedReplicas, desired)
 		return RequeueAfter(ClaimRetryInterval), nil
 	}
+	return c.createCheckpointClaimReplicas(ctx, args, desired, batchSize)
+}
 
+func validateCheckpointClaimSpec(claim *agentsv1alpha1.SandboxClaim, desired int32) error {
+	if claim.UID == "" || claim.Spec.TemplateName != "" || claim.Spec.InplaceUpdate != nil || len(claim.Spec.Command) > 0 {
+		return errors.New("checkpoint claims require a UID, exactly one source, and cannot use inplaceUpdate or command")
+	}
+	if err := validateClaimReservedIdentityKeys(claim); err != nil {
+		return err
+	}
+	if errs := content.IsLabelValue(claim.Name); len(errs) > 0 {
+		return fmt.Errorf("claim name cannot be used as a delivery label: %v", errs)
+	}
+	if desired < 1 || MaxClaimBatchSize < 1 {
+		return errors.New("replicas and claim batch size must be positive")
+	}
+	return nil
+}
+
+func (c *commonControl) observeCheckpointClaimReplicas(ctx context.Context, args ClaimArgs, boxes []agentsv1alpha1.Sandbox, desired int32) (string, error) {
+	claim := args.Claim
+	claimKey := string(claim.UID)
+	// Count only delivered replicas; instances created but not yet ready still occupy replica slots.
+	args.NewStatus.ClaimedReplicas = 0
+	var failed string
+	for i := range boxes {
+		box := &boxes[i]
+		ResourceVersionExpectations.Observe(box)
+		checkpointClaimCreateExpectations.ObserveScale(claimKey, expectations.Create, box.Name)
+		if box.DeletionTimestamp.IsZero() && !box.Spec.Paused && box.Status.Phase == agentsv1alpha1.SandboxRunning && utils.IsSandboxReady(box) {
+			if box.Annotations[agentsv1alpha1.AnnotationClaimTime] == "" {
+				if isClaimTimeout(claim, args.NewStatus) {
+					continue
+				}
+				deadline := time.Now().Add(claimengine.DefaultClaimTimeout)
+				if claim.Spec.ClaimTimeout != nil && args.NewStatus.ClaimStartTime != nil {
+					deadline = args.NewStatus.ClaimStartTime.Add(claim.Spec.ClaimTimeout.Duration)
+				}
+				if claim.Spec.WaitReadyTimeout != nil && !box.CreationTimestamp.IsZero() {
+					readyDeadline := box.CreationTimestamp.Add(claim.Spec.WaitReadyTimeout.Duration)
+					if !time.Now().Before(readyDeadline) {
+						failed = fmt.Sprintf("restore replica %s did not complete readiness, initialization and mounts within %v", box.Name, claim.Spec.WaitReadyTimeout.Duration)
+						continue
+					}
+					if readyDeadline.Before(deadline) {
+						deadline = readyDeadline
+					}
+				}
+				initCtx, cancel := context.WithDeadline(ctx, deadline)
+				err := c.initCheckpointClaimSandbox(initCtx, box)
+				cancel()
+				if err != nil {
+					return "", fmt.Errorf("initialize checkpoint claim replica %s: %w", box.Name, err)
+				}
+			}
+			if args.NewStatus.ClaimedReplicas < desired {
+				args.NewStatus.ClaimedReplicas++
+			}
+			continue
+		}
+		if !box.DeletionTimestamp.IsZero() || box.Status.Phase == agentsv1alpha1.SandboxFailed || box.Status.Phase == agentsv1alpha1.SandboxSucceeded {
+			failed = fmt.Sprintf("restore replica %s is deleting or terminal: %s", box.Name, box.Status.Message)
+		} else if claim.Spec.WaitReadyTimeout != nil && !box.CreationTimestamp.IsZero() && time.Since(box.CreationTimestamp.Time) >= claim.Spec.WaitReadyTimeout.Duration {
+			failed = fmt.Sprintf("restore replica %s did not complete readiness, initialization and mounts within %v", box.Name, claim.Spec.WaitReadyTimeout.Duration)
+		}
+	}
+	return failed, nil
+}
+
+func (c *commonControl) createCheckpointClaimReplicas(ctx context.Context, args ClaimArgs, desired int32, batchSize int) (RequeueStrategy, error) {
+	claim := args.Claim
+	claimKey := string(claim.UID)
 	cp := &agentsv1alpha1.Checkpoint{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: claim.Namespace, Name: claim.Spec.CheckpointName}, cp); err != nil {
 		if apierrors.IsNotFound(err) {
