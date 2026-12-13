@@ -39,6 +39,7 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/controller/sandboxset"
+	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/features"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/utils"
@@ -63,12 +64,15 @@ type commonControl struct {
 	// already advertises the capability fails instead of downgrading to
 	// plaintext (see runtime.TransportOptionsFor).
 	runtimeTLSBundle *runtimeclient.TLSBundle
+	// callout is the external callout registry for the claim-time CSI mount
+	// gate; nil keeps legacy behavior for unstamped sandboxes.
+	externalGate *externalgate.Registry
 }
 
 var ErrInvalidClaimSpec = errors.New("invalid SandboxClaim spec")
 
 func NewCommonControl(c client.Client, recorder record.EventRecorder, cache cache.Provider,
-	runtimeTLSBundle *runtimeclient.TLSBundle) ClaimControl {
+	runtimeTLSBundle *runtimeclient.TLSBundle, externalGateReg *externalgate.Registry) ClaimControl {
 	// Note: sandboxClient and cache can be nil for unit tests
 	// In production, SetupWithManager always provides these dependencies
 
@@ -79,6 +83,7 @@ func NewCommonControl(c client.Client, recorder record.EventRecorder, cache cach
 		storageRegistry:  storages.NewStorageProvider(),
 		pickCache:        sync.Map{},
 		runtimeTLSBundle: runtimeTLSBundle,
+		externalGate:     externalGateReg,
 	}
 
 	return control
@@ -334,6 +339,12 @@ func validateClaimReservedIdentityKeys(claim *agentsv1alpha1.SandboxClaim) error
 	if _, exists := claim.Spec.Annotations[agentsv1alpha1.AnnotationSandboxID]; exists {
 		return fmt.Errorf("%w: annotation %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.AnnotationSandboxID)
 	}
+	// The external callout gate is platform-owned: it is configured on the
+	// SandboxTemplate and propagated to pool sandboxes. Tenants must not be
+	// able to select (or unset) the adapter for their own claimed sandbox.
+	if _, exists := claim.Spec.Annotations[agentsv1alpha1.AnnotationExternalCallout]; exists {
+		return fmt.Errorf("%w: annotation %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.AnnotationExternalCallout)
+	}
 	return nil
 }
 
@@ -456,6 +467,7 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 		// Set here because this control bypasses Infrastructure.ClaimSandbox
 		// (see the runtimeTLSBundle field doc).
 		RuntimeTLSBundle: c.runtimeTLSBundle,
+		ExternalGate:     c.externalGate,
 	}
 
 	if claim.Spec.InplaceUpdate != nil {

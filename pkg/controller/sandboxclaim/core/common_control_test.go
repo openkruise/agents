@@ -74,7 +74,7 @@ func TestNewCommonControl(t *testing.T) {
 	fakeRecorder := record.NewFakeRecorder(10)
 
 	// NewCommonControl should handle nil cache/client gracefully
-	control := NewCommonControl(fakeClient, fakeRecorder, nil, nil)
+	control := NewCommonControl(fakeClient, fakeRecorder, nil, nil, nil)
 
 	require.NotNil(t, control, "NewCommonControl() returned nil")
 
@@ -141,7 +141,7 @@ func TestNewClaimControl(t *testing.T) {
 
 	fakeRecorder := record.NewFakeRecorder(10)
 
-	controls := NewClaimControl(fakeClient, fakeRecorder, nil, nil)
+	controls := NewClaimControl(fakeClient, fakeRecorder, nil, nil, nil)
 
 	require.NotNil(t, controls, "NewClaimControl() returned nil")
 
@@ -168,7 +168,7 @@ func TestNewClaimControl_ForwardsRuntimeTLSBundle(t *testing.T) {
 
 	bundle := &runtimeclient.TLSBundle{CABundle: []byte("test-ca")}
 
-	controls := NewClaimControl(fakeClient, record.NewFakeRecorder(10), nil, bundle)
+	controls := NewClaimControl(fakeClient, record.NewFakeRecorder(10), nil, bundle, nil)
 
 	control, exists := controls[CommonControlName]
 	require.True(t, exists, "NewClaimControl() missing CommonControlName key")
@@ -184,7 +184,7 @@ func TestCommonControl_BuildClaimOptionsScopesToClaimNamespace(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		Build()
-	control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), nil, nil).(*commonControl)
+	control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), nil, nil, nil).(*commonControl)
 
 	claim := &agentsv1alpha1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1132,7 +1132,7 @@ func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
 
 			fakeRecorder := record.NewFakeRecorder(100)
 
-			control := NewCommonControl(fakeClient, fakeRecorder, cache, nil)
+			control := NewCommonControl(fakeClient, fakeRecorder, cache, nil, nil)
 
 			args := ClaimArgs{
 				Claim:      tt.claim,
@@ -1244,7 +1244,7 @@ func TestCommonControl_EnsureClaimClaiming_ClaimedGreaterThanZero(t *testing.T) 
 
 	ctx := context.Background()
 	fakeRecorder := record.NewFakeRecorder(100)
-	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil)
+	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil, nil)
 
 	newStatus := &agentsv1alpha1.SandboxClaimStatus{
 		Phase:           agentsv1alpha1.SandboxClaimPhaseClaiming,
@@ -1326,7 +1326,7 @@ func TestCommonControl_EnsureClaimClaiming_ResourceResizeFeatureGatePrecondition
 			Phase: agentsv1alpha1.SandboxClaimPhaseClaiming,
 		}
 
-		control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil)
+		control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil, nil)
 
 		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{
 			Claim:      claim,
@@ -1357,7 +1357,7 @@ func TestCommonControl_EnsureClaimClaiming_ResourceResizeFeatureGatePrecondition
 			Phase: agentsv1alpha1.SandboxClaimPhaseClaiming,
 		}
 
-		control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil)
+		control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil, nil)
 
 		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{
 			Claim:      claim,
@@ -1488,7 +1488,7 @@ func TestCommonControl_EnsureClaimClaiming_ProbePoolReuse(t *testing.T) {
 			require.NoError(t, err)
 
 			newStatus := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
-			control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil)
+			control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil, nil)
 			strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: sbs, NewStatus: newStatus})
 			require.NoError(t, err)
 			if tt.wantRetry {
@@ -1572,7 +1572,7 @@ func TestCommonControl_EnsureClaimClaiming_ResizeIncompatibleSandboxRetries(t *t
 	}, 200*time.Millisecond, 5*time.Millisecond)
 
 	newStatus := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
-	control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), provider, nil)
+	control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), provider, nil, nil)
 
 	strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{
 		Claim:      claim,
@@ -1636,7 +1636,7 @@ func TestCommonControl_EnsureClaimClaiming_InvalidInplaceUpdateResourcesFailsFas
 				},
 			}
 			newStatus := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
-			control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil)
+			control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil, nil)
 
 			strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{
 				Claim:      claim,
@@ -1958,7 +1958,7 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 
 			fakeRecorder := record.NewFakeRecorder(10)
 
-			control := NewCommonControl(fakeClient, fakeRecorder, nil, nil)
+			control := NewCommonControl(fakeClient, fakeRecorder, nil, nil, nil)
 
 			args := ClaimArgs{
 				Claim:     tt.claim,
@@ -3318,7 +3318,7 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 			} else {
 				testClient = fakeClient
 			}
-			testControl := NewCommonControl(testClient, fakeRecorder, nil, tt.runtimeTLSBundle).(*commonControl)
+			testControl := NewCommonControl(testClient, fakeRecorder, nil, tt.runtimeTLSBundle, nil).(*commonControl)
 			opts, err := testControl.buildClaimOptions(ctx, tt.claim, tt.sandboxSet)
 			if (err != nil) != tt.expectError {
 				t.Errorf("buildClaimOptions() error = %v, expectError %v", err, tt.expectError)
@@ -3410,7 +3410,7 @@ func TestBuildClaimOptions_CSIMount_ConfigValidation(t *testing.T) {
 	storageRegistry.RegisterProvider("nasplugin.csi.alibabacloud.com", &storages.MountProvider{})
 	storageRegistry.RegisterProvider("ossplugin.csi.alibabacloud.com", &storages.MountProvider{})
 
-	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil)
+	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil, nil)
 	// Inject the storage registry into the control
 	commonControl := control.(*commonControl)
 	commonControl.storageRegistry = storageRegistry
@@ -3834,7 +3834,7 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 	storageRegistry.RegisterProvider("nasplugin.csi.alibabacloud.com", &storages.MountProvider{})
 	storageRegistry.RegisterProvider("ossplugin.csi.alibabacloud.com", &storages.MountProvider{})
 
-	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil)
+	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil, nil)
 	// Inject the storage registry into the control
 	commonControl := control.(*commonControl)
 	commonControl.storageRegistry = storageRegistry

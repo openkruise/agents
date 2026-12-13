@@ -45,6 +45,7 @@ import (
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/controller/sandboxclaim/core"
 	"github.com/openkruise/agents/pkg/discovery"
+	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
@@ -66,8 +67,10 @@ var (
 // Add registers the SandboxClaim controller. runtimeTLSBundle is the client TLS
 // bundle for reaching TLS-capable agent-runtimes during claim post-processing;
 // nil disables runtime TLS, so claiming a sandbox that already advertises the
-// capability fails rather than downgrading to plaintext.
-func Add(mgr manager.Manager, runtimeTLSBundle *runtimeclient.TLSBundle) error {
+// capability fails rather than downgrading to plaintext. calloutReg is the
+// external callout registry for the claim-time CSI mount gate; nil keeps
+// legacy behavior for sandboxes without the external-callout annotation.
+func Add(mgr manager.Manager, runtimeTLSBundle *runtimeclient.TLSBundle, externalGateReg *externalgate.Registry) error {
 	if !utilfeature.DefaultFeatureGate.Enabled(features.SandboxClaimGate) || !discovery.DiscoverGVK(controllerKind) {
 		return nil
 	}
@@ -83,7 +86,7 @@ func Add(mgr manager.Manager, runtimeTLSBundle *runtimeclient.TLSBundle) error {
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		recorder: recorder,
-		controls: core.NewClaimControl(mgr.GetClient(), recorder, cache, runtimeTLSBundle),
+		controls: core.NewClaimControl(mgr.GetClient(), recorder, cache, runtimeTLSBundle, externalGateReg),
 	}).SetupWithManager(mgr)
 	if err != nil {
 		return err

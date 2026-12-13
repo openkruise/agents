@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
@@ -210,6 +211,12 @@ type Options struct {
 	// Nil means the caller is not configured for runtime TLS. The field belongs to
 	// whoever drives the claim, never to API callers.
 	RuntimeTLSBundle *runtimeclient.TLSBundle `json:"-"`
+	// Callout is the external callout registry used to gate CSI mounts during
+	// claim post-processing. It belongs to whoever drives the claim (the
+	// process-wide registry assembled at startup), never to API callers. Nil
+	// keeps legacy behavior for sandboxes without AnnotationExternalCallout; a
+	// stamped sandbox under a nil registry fails the claim.
+	ExternalGate *externalgate.Registry `json:"-"`
 	// TrafficAccessTokenValidity is Manager-owned issuance policy. API callers
 	// cannot override it because the manager replaces it before delegation.
 	TrafficAccessTokenValidity time.Duration `json:"-"`

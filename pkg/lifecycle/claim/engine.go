@@ -471,6 +471,17 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 		metrics.Total += metrics.TrafficToken
 	}
 
+	// External callout gate: the sandbox annotation alone arms it — whenever
+	// the claimed sandbox is stamped with an external callout adapter (via its
+	// template), the claim waits for the adapter's synchronous approval,
+	// mounts or not, mirroring the sandbox controller's post-recreation gate.
+	// A failure is retriable so the claim machinery retries within the claim
+	// timeout while the external task converges.
+	if err := waitExternalCallout(ctx, sbx.Sandbox, opts.ExternalGate); err != nil {
+		log.Error(err, "external callout did not approve, claim blocked")
+		return RetriableError{Message: fmt.Sprintf("external callout failed: %s", err)}
+	}
+
 	if opts.CSIMount != nil {
 		log.Info("starting to perform csi mount")
 		var err error
