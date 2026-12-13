@@ -765,11 +765,11 @@ const (
 	SandboxPausedReasonSnapshotPauseSucceed = "SnapshotPauseSucceed"
 	SandboxPausedReasonStopPauseSucceed     = "StopPauseSucceed"
 
-	// SandboxConditionResume Reason
+	// SandboxConditionResumed Reason
 	SandboxResumeReasonCreatePod = "CreatePod"
 	SandboxResumeReasonResumePod = "ResumePod"
 
-	// SandboxConditionRuntimeInit Reason
+	// RuntimeInitialized Reason
 	SandboxConditionRuntimeInitReasonPending   = "Pending"
 	SandboxConditionRuntimeInitReasonSucceeded = "Succeeded"
 	SandboxConditionRuntimeInitReasonFailed    = "Failed"
