@@ -30,7 +30,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/autopause"
@@ -53,7 +55,7 @@ func (c *commonControl) ensureCheckpointClaim(ctx context.Context, args ClaimArg
 	claim := args.Claim
 	claimKey := string(claim.UID)
 	defer func() {
-		if !claim.DeletionTimestamp.IsZero() || args.NewStatus.Phase == agentsv1alpha1.SandboxClaimPhaseCompleted {
+		if !claim.DeletionTimestamp.IsZero() {
 			checkpointClaimCreateExpectations.DeleteExpectations(claimKey)
 		}
 	}()
@@ -170,6 +172,12 @@ func (c *commonControl) ensureCheckpointClaim(ctx context.Context, args ClaimArg
 		return RequeueAfter(ClaimRetryInterval), nil
 	}
 
+	batchSize := min(int(desired)-len(list.Items), MaxClaimBatchSize)
+	if batchSize <= 0 {
+		args.NewStatus.Message = fmt.Sprintf("Restoring checkpoint: %d/%d delivered; waiting for readiness, initialization and mounts", args.NewStatus.ClaimedReplicas, desired)
+		return RequeueAfter(ClaimRetryInterval), nil
+	}
+
 	cp := &agentsv1alpha1.Checkpoint{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: claim.Namespace, Name: claim.Spec.CheckpointName}, cp); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -194,7 +202,6 @@ func (c *commonControl) ensureCheckpointClaim(ctx context.Context, args ClaimArg
 		return NoRequeue(), err
 	}
 
-	batchSize := min(int(desired)-len(list.Items), MaxClaimBatchSize)
 	for created := 0; created < batchSize; created++ {
 		if err := ctx.Err(); err != nil {
 			return NoRequeue(), err
@@ -224,6 +231,59 @@ func (c *commonControl) ensureCheckpointClaim(ctx context.Context, args ClaimArg
 	}
 	args.NewStatus.Message = fmt.Sprintf("Restoring checkpoint: %d/%d delivered; waiting for readiness, initialization and mounts", args.NewStatus.ClaimedReplicas, desired)
 	return RequeueAfter(ClaimRetryInterval), nil
+}
+
+// cleanupCheckpointClaimSandboxes 在 Claim TTL 清理前回收未交付实例，不影响已交付实例。
+func (c *commonControl) cleanupCheckpointClaimSandboxes(ctx context.Context, claim *agentsv1alpha1.SandboxClaim) (RequeueStrategy, error) {
+	claimKey := string(claim.UID)
+	list := &agentsv1alpha1.SandboxList{}
+	if err := c.List(ctx, list, client.InNamespace(claim.Namespace), client.MatchingFields{
+		cache.IndexUser: claimKey,
+	}, client.MatchingLabels{
+		agentsv1alpha1.LabelSandboxClaimName:   claim.Name,
+		agentsv1alpha1.LabelSandboxClaimMethod: agentsv1alpha1.ClaimMethodCheckpoint,
+	}); err != nil {
+		return NoRequeue(), fmt.Errorf("list completed checkpoint claim replicas: %w", err)
+	}
+	log := logf.FromContext(ctx)
+	for i := range list.Items {
+		if err := ctx.Err(); err != nil {
+			return NoRequeue(), err
+		}
+		box := &list.Items[i]
+		checkpointClaimCreateExpectations.ObserveScale(claimKey, expectations.Create, box.Name)
+		if box.Annotations[agentsv1alpha1.AnnotationOwner] != claimKey || !box.DeletionTimestamp.IsZero() || box.Annotations[agentsv1alpha1.AnnotationClaimTime] != "" {
+			continue
+		}
+		if claim.Spec.ReserveFailedSandbox {
+			if box.Labels[agentsv1alpha1.LabelSandboxReservedFailed] == agentsv1alpha1.True {
+				continue
+			}
+			before := box.DeepCopy()
+			box.Labels[agentsv1alpha1.LabelSandboxReservedFailed] = agentsv1alpha1.True
+			if err := c.Patch(ctx, box, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return NoRequeue(), fmt.Errorf("reserve undelivered checkpoint claim replica %s: %w", box.Name, err)
+			}
+			ResourceVersionExpectations.Expect(box)
+			log.Info("Reserved undelivered checkpoint claim replica", "sandbox", client.ObjectKeyFromObject(box))
+			continue
+		}
+		// resourceVersion 前置条件防止缓存旧值删除刚写入交付标记的实例。
+		if err := c.Delete(ctx, box, client.Preconditions{UID: ptr.To(box.UID), ResourceVersion: ptr.To(box.ResourceVersion)}); err != nil && !apierrors.IsNotFound(err) {
+			return NoRequeue(), fmt.Errorf("delete undelivered checkpoint claim replica %s: %w", box.Name, err)
+		}
+		ResourceVersionExpectations.Delete(box)
+		log.Info("Deleted undelivered checkpoint claim replica", "sandbox", client.ObjectKeyFromObject(box))
+	}
+	// 未观察到已创建实例时保留 Claim，避免缓存滞后使 TTL 跳过清理。
+	if satisfied, _, _ := checkpointClaimCreateExpectations.SatisfiedExpectations(claimKey); !satisfied {
+		return RequeueAfter(ClaimRetryInterval), nil
+	}
+	checkpointClaimCreateExpectations.DeleteExpectations(claimKey)
+	return NoRequeue(), nil
 }
 
 func (c *commonControl) initCheckpointClaimSandbox(ctx context.Context, box *agentsv1alpha1.Sandbox) error {

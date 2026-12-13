@@ -36,6 +36,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -44,6 +45,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
@@ -54,6 +56,7 @@ import (
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils/csiutils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/sidecarutils"
@@ -334,17 +337,25 @@ func TestCommonControl_EnsureCheckpointClaim(t *testing.T) {
 	require.NoError(t, err)
 	bundle := &runtimeclient.TLSBundle{CABundle: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
 	for _, tt := range []struct {
-		name                       string
-		ready, delivered, mount    bool
-		initFailure, mountFailure  bool
-		claimTimeout, readyTimeout bool
-		replicas                   int32
-		wantCalls                  []string
-		wantClaimed                int32
-		wantCompleted, wantErr     bool
+		name                                   string
+		ready, delivered, mount                bool
+		initFailure, mountFailure              bool
+		claimTimeout, readyTimeout             bool
+		missingCheckpoint, missingTemplate     bool
+		replicas                               int32
+		existingReplicas                       *int32
+		wantCalls                              []string
+		wantClaimed                            int32
+		wantCompleted, wantErr                 bool
+		wantCheckpointReads, wantTemplateReads int
 	}{
 		{name: "Claim initializes after the Pod is ready", ready: true, replicas: 1, wantCalls: []string{"init"}, wantClaimed: 1, wantCompleted: true},
 		{name: "unready Pod is neither initialized nor delivered", replicas: 1},
+		{name: "full replica slots do not read a missing Checkpoint", replicas: 2, missingCheckpoint: true},
+		{name: "full replica slots do not read a missing template", replicas: 2, missingTemplate: true},
+		{name: "excess replicas do not read restore configuration", replicas: 1, existingReplicas: ptr.To(int32(2)), missingCheckpoint: true, missingTemplate: true},
+		{name: "remaining replica slots require the Checkpoint", replicas: 2, existingReplicas: ptr.To(int32(1)), missingCheckpoint: true, wantCompleted: true, wantCheckpointReads: 1},
+		{name: "remaining replica slots require the template", replicas: 2, existingReplicas: ptr.To(int32(1)), missingTemplate: true, wantCompleted: true, wantCheckpointReads: 1, wantTemplateReads: 1},
 		{name: "delivered replica is not initialized again", ready: true, delivered: true, replicas: 1, wantClaimed: 1, wantCompleted: true},
 		{name: "Claim mounts OSS after init completes", ready: true, mount: true, replicas: 1, wantCalls: []string{"init", "mount"}, wantClaimed: 1, wantCompleted: true},
 		{name: "each replica is initialized and mounted separately", ready: true, mount: true, replicas: 2, wantCalls: []string{"init", "mount", "init", "mount"}, wantClaimed: 2, wantCompleted: true},
@@ -409,8 +420,18 @@ func TestCommonControl_EnsureCheckpointClaim(t *testing.T) {
 				PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "ossplugin.csi.alibabacloud.com", VolumeHandle: "claim-pv"}},
 				AccessModes:            []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
 			}}
-			objects := []client.Object{tpl, cp, pv}
-			for i := int32(0); i < tt.replicas; i++ {
+			objects := []client.Object{pv}
+			if !tt.missingCheckpoint {
+				objects = append(objects, cp)
+			}
+			if !tt.missingTemplate {
+				objects = append(objects, tpl)
+			}
+			existingReplicas := tt.replicas
+			if tt.existingReplicas != nil {
+				existingReplicas = *tt.existingReplicas
+			}
+			for i := int32(0); i < existingReplicas; i++ {
 				box := &agentsv1alpha1.Sandbox{
 					ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("replica-%d", i), Namespace: claim.Namespace, UID: types.UID(fmt.Sprintf("replica-uid-%d", i)), CreationTimestamp: metav1.Now(),
 						Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: string(claim.UID), agentsv1alpha1.AnnotationRuntimeAccessToken: "claim-token",
@@ -434,12 +455,26 @@ func TestCommonControl_EnsureCheckpointClaim(t *testing.T) {
 			}
 			testCache, cli, err := cachetest.NewTestCache(t, objects...)
 			require.NoError(t, err)
-			control := NewCommonControl(cli, record.NewFakeRecorder(10), testCache, bundle).(*commonControl)
+			watchedClient, ok := cli.(client.WithWatch)
+			require.True(t, ok)
+			checkpointReads, templateReads := 0, 0
+			countingClient := interceptor.NewClient(watchedClient, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					switch obj.(type) {
+					case *agentsv1alpha1.Checkpoint:
+						checkpointReads++
+					case *agentsv1alpha1.SandboxTemplate:
+						templateReads++
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			control := NewCommonControl(countingClient, record.NewFakeRecorder(10), testCache, bundle).(*commonControl)
 			registry := storages.NewStorageProvider()
 			registry.RegisterProvider(pv.Spec.CSI.Driver, &storages.MountProvider{})
 			control.storageRegistry = registry
 			t.Cleanup(func() { checkpointClaimCreateExpectations.DeleteExpectations(string(claim.UID)) })
-			_, err = control.ensureCheckpointClaim(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
+			strategy, err := control.ensureCheckpointClaim(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
 			if tt.wantErr {
 				require.Error(t, err)
 			} else {
@@ -447,12 +482,16 @@ func TestCommonControl_EnsureCheckpointClaim(t *testing.T) {
 			}
 			assert.Equal(t, tt.wantClaimed, status.ClaimedReplicas)
 			assert.Equal(t, tt.wantCompleted, status.Phase == agentsv1alpha1.SandboxClaimPhaseCompleted)
+			if !tt.wantCompleted && !tt.wantErr {
+				assert.Equal(t, RequeueAfter(ClaimRetryInterval), strategy)
+				assert.Equal(t, fmt.Sprintf("Restoring checkpoint: %d/%d delivered; waiting for readiness, initialization and mounts", tt.wantClaimed, tt.replicas), status.Message)
+			}
 			var gotCalls []string
 			for len(calls) > 0 {
 				gotCalls = append(gotCalls, <-calls)
 			}
 			assert.Equal(t, tt.wantCalls, gotCalls)
-			for i := int32(0); i < tt.replicas; i++ {
+			for i := int32(0); i < existingReplicas; i++ {
 				box := &agentsv1alpha1.Sandbox{}
 				require.NoError(t, cli.Get(t.Context(), client.ObjectKey{Namespace: claim.Namespace, Name: fmt.Sprintf("replica-%d", i)}, box))
 				assert.Equal(t, tt.wantClaimed > 0, box.Annotations[agentsv1alpha1.AnnotationClaimTime] != "")
@@ -460,11 +499,13 @@ func TestCommonControl_EnsureCheckpointClaim(t *testing.T) {
 					assert.NotEqual(t, string(agentsv1alpha1.RuntimeInitialized), condition.Type)
 				}
 			}
-			if tt.wantClaimed > 0 {
+			if tt.wantClaimed > 0 || (!tt.wantCompleted && !tt.wantErr) {
 				_, err = control.ensureCheckpointClaim(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
 				require.NoError(t, err)
 				assert.Empty(t, calls, "repeated reconciliations must not execute init or mount again")
 			}
+			assert.Equal(t, tt.wantCheckpointReads, checkpointReads, "only read Checkpoints when creating replicas")
+			assert.Equal(t, tt.wantTemplateReads, templateReads, "only read templates when creating replicas")
 		})
 	}
 }
@@ -1356,6 +1397,15 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 	now := metav1.Now()
 	pastTime := metav1.NewTime(now.Add(-10 * time.Second))
 	futureTime := metav1.NewTime(now.Add(-1 * time.Second))
+	checkpointClaim := func(ttl *metav1.Duration, reserve bool) *agentsv1alpha1.SandboxClaim {
+		return &agentsv1alpha1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "checkpoint-claim", Namespace: "default", UID: "checkpoint-claim-uid"},
+			Spec: agentsv1alpha1.SandboxClaimSpec{
+				CheckpointName: "snapshot", Replicas: ptr.To(int32(2)), ClaimTimeout: &metav1.Duration{Duration: time.Second},
+				TTLAfterCompleted: ttl, ReserveFailedSandbox: reserve,
+			},
+		}
+	}
 
 	tests := []struct {
 		name               string
@@ -1365,6 +1415,12 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 		expectError        bool
 		expectDeleted      bool
 		expectedRequeueMin time.Duration // minimum expected requeue time (for TTL not yet expired)
+		checkpoint         bool
+		cleanupFailure     string
+		expectUndelivered  bool
+		expectReserved     bool
+		pendingCreate      bool
+		restoreFailure     bool
 	}{
 		{
 			name: "no TTL configured - should not requeue",
@@ -1467,16 +1523,152 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 			expectError:      false,
 			expectDeleted:    false,
 		},
+		{
+			name:  "checkpoint timeout cleans undelivered replica without TTL",
+			claim: checkpointClaim(nil, false), checkpoint: true,
+		},
+		{
+			name:  "checkpoint restore failure cleans undelivered replica",
+			claim: checkpointClaim(nil, false), checkpoint: true, restoreFailure: true,
+		},
+		{
+			name:  "checkpoint cleanup precedes expired Claim TTL",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true, expectDeleted: true,
+		},
+		{
+			name:  "checkpoint cleanup does not depend on negative Claim TTL",
+			claim: checkpointClaim(&metav1.Duration{Duration: -time.Second}, false), checkpoint: true,
+		},
+		{
+			name:  "checkpoint failure retention preserves undelivered replica",
+			claim: checkpointClaim(&metav1.Duration{}, true), checkpoint: true, expectDeleted: true,
+			expectUndelivered: true, expectReserved: true,
+		},
+		{
+			name:  "checkpoint delete failure keeps Claim for retry",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			cleanupFailure: "delete", expectError: true, expectUndelivered: true,
+		},
+		{
+			name:  "checkpoint list failure keeps Claim for retry",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			cleanupFailure: "list", expectError: true, expectUndelivered: true,
+		},
+		{
+			name:  "checkpoint retention patch failure keeps Claim for retry",
+			claim: checkpointClaim(&metav1.Duration{}, true), checkpoint: true,
+			cleanupFailure: "patch", expectError: true, expectUndelivered: true,
+		},
+		{
+			name:  "checkpoint delivery racing cleanup is protected by resourceVersion",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			cleanupFailure: "delivery", expectError: true, expectUndelivered: true,
+		},
+		{
+			name:  "checkpoint cleanup tolerates an already deleted replica",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			cleanupFailure: "not-found", expectDeleted: true,
+		},
+		{
+			name:  "checkpoint cleanup waits for an unobserved creation before TTL",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			pendingCreate: true, expectedStrategy: RequeueAfter(ClaimRetryInterval),
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Create fake client with the claim
+			objects := []client.Object{tt.claim}
+			var replicas []*agentsv1alpha1.Sandbox
+			if tt.checkpoint {
+				if tt.restoreFailure {
+					tt.claim.Spec.ClaimTimeout = nil
+				}
+				tt.newStatus = &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &pastTime}
+				for _, name := range []string{"delivered", "undelivered", "other-claim", "other-namespace", "pool-replica"} {
+					box := &agentsv1alpha1.Sandbox{
+						ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: tt.claim.Namespace, UID: types.UID(name),
+							Labels:      map[string]string{agentsv1alpha1.LabelSandboxClaimName: tt.claim.Name, agentsv1alpha1.LabelSandboxClaimMethod: agentsv1alpha1.ClaimMethodCheckpoint},
+							Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: string(tt.claim.UID)}},
+						Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxPending},
+					}
+					switch name {
+					case "delivered":
+						box.Annotations[agentsv1alpha1.AnnotationClaimTime] = now.Format(time.RFC3339)
+						box.Status.Phase = agentsv1alpha1.SandboxRunning
+						box.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}
+					case "undelivered":
+						if tt.restoreFailure {
+							box.Status.Phase = agentsv1alpha1.SandboxFailed
+						}
+						if tt.claim.Spec.ReserveFailedSandbox {
+							deadline := metav1.NewTime(now.Add(time.Hour).Truncate(time.Second))
+							box.Spec.ShutdownTime = &deadline
+						}
+					case "other-claim":
+						box.Annotations[agentsv1alpha1.AnnotationOwner] = "previous-claim-uid"
+					case "other-namespace":
+						box.Namespace = "other"
+					case "pool-replica":
+						box.Labels[agentsv1alpha1.LabelSandboxClaimMethod] = agentsv1alpha1.ClaimMethodColdStart
+					}
+					replicas = append(replicas, box)
+					if name != "undelivered" || !tt.pendingCreate {
+						objects = append(objects, box)
+					}
+				}
+			}
+			cleanupStarted, failureInjected := false, false
+			var deletes []string
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(scheme).
-				WithObjects(tt.claim).
-				WithStatusSubresource(&agentsv1alpha1.SandboxClaim{}).
-				Build()
+				WithObjects(objects...).
+				WithIndex(&agentsv1alpha1.Sandbox{}, cache.IndexUser, func(obj client.Object) []string {
+					return []string{obj.GetAnnotations()[agentsv1alpha1.AnnotationOwner]}
+				}).
+				WithStatusSubresource(&agentsv1alpha1.SandboxClaim{}, &agentsv1alpha1.Sandbox{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, cli client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if cleanupStarted && tt.cleanupFailure == "list" && !failureInjected {
+							failureInjected = true
+							return apierrors.NewForbidden(agentsv1alpha1.Resource("sandboxes"), "", fmt.Errorf("list denied"))
+						}
+						return cli.List(ctx, list, opts...)
+					},
+					Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if cleanupStarted && tt.cleanupFailure == "patch" && !failureInjected {
+							failureInjected = true
+							return apierrors.NewForbidden(agentsv1alpha1.Resource("sandboxes"), obj.GetName(), fmt.Errorf("patch denied"))
+						}
+						return cli.Patch(ctx, obj, patch, opts...)
+					},
+					Delete: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						deletes = append(deletes, obj.GetName())
+						if obj.GetName() == "undelivered" {
+							options := (&client.DeleteOptions{}).ApplyOptions(opts)
+							require.NotNil(t, options.Preconditions)
+							assert.Equal(t, ptr.To(obj.GetUID()), options.Preconditions.UID)
+							assert.Equal(t, ptr.To(obj.GetResourceVersion()), options.Preconditions.ResourceVersion)
+							if !failureInjected {
+								switch tt.cleanupFailure {
+								case "delete":
+									failureInjected = true
+									return apierrors.NewForbidden(agentsv1alpha1.Resource("sandboxes"), obj.GetName(), fmt.Errorf("delete denied"))
+								case "delivery":
+									failureInjected = true
+									latest := &agentsv1alpha1.Sandbox{}
+									require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(obj), latest))
+									latest.Annotations[agentsv1alpha1.AnnotationClaimTime] = now.Format(time.RFC3339)
+									require.NoError(t, cli.Update(ctx, latest))
+								case "not-found":
+									failureInjected = true
+									require.NoError(t, cli.Delete(ctx, obj))
+								}
+							}
+						}
+						return cli.Delete(ctx, obj, opts...)
+					},
+				}).Build()
 
 			fakeRecorder := record.NewFakeRecorder(10)
 
@@ -1487,7 +1679,18 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 				NewStatus: tt.newStatus,
 			}
 
-			ctx := context.Background()
+			ctx := t.Context()
+			if tt.checkpoint {
+				t.Cleanup(func() { checkpointClaimCreateExpectations.DeleteExpectations(string(tt.claim.UID)) })
+				if tt.pendingCreate {
+					checkpointClaimCreateExpectations.ExpectScale(string(tt.claim.UID), expectations.Create, "undelivered")
+				}
+				_, err := control.EnsureClaimClaiming(ctx, args)
+				require.NoError(t, err)
+				require.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, args.NewStatus.Phase)
+				require.Equal(t, int32(1), args.NewStatus.ClaimedReplicas)
+				cleanupStarted = true
+			}
 			strategy, err := control.EnsureClaimCompleted(ctx, args)
 
 			// Check error
@@ -1510,6 +1713,41 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 				existingClaim := &agentsv1alpha1.SandboxClaim{}
 				err := fakeClient.Get(ctx, client.ObjectKeyFromObject(tt.claim), existingClaim)
 				assert.NoError(t, err, "Expected claim to still exist")
+			}
+
+			if tt.checkpoint {
+				for _, box := range replicas {
+					actual := &agentsv1alpha1.Sandbox{}
+					err := fakeClient.Get(ctx, client.ObjectKeyFromObject(box), actual)
+					if box.Name == "undelivered" && !tt.expectUndelivered {
+						assert.True(t, apierrors.IsNotFound(err), "undelivered replica must not be left running: %v", err)
+					} else {
+						require.NoError(t, err, "unrelated or delivered replica must be preserved")
+						assert.Equal(t, box.Spec.ShutdownTime, actual.Spec.ShutdownTime)
+						if box.Name == "undelivered" {
+							assert.Equal(t, tt.expectReserved, actual.Labels[agentsv1alpha1.LabelSandboxReservedFailed] == agentsv1alpha1.True)
+						}
+					}
+				}
+				if tt.expectDeleted && !tt.claim.Spec.ReserveFailedSandbox {
+					assert.Equal(t, []string{"undelivered", tt.claim.Name}, deletes, "replica cleanup must precede Claim TTL")
+				}
+				if tt.pendingCreate {
+					assert.Equal(t, tt.expectedStrategy, strategy)
+					require.NoError(t, fakeClient.Create(ctx, replicas[1]))
+				}
+				if tt.expectError || tt.pendingCreate {
+					_, err = control.EnsureClaimCompleted(ctx, args)
+					require.NoError(t, err, "cleanup must succeed on retry")
+					assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, client.ObjectKeyFromObject(tt.claim), &agentsv1alpha1.SandboxClaim{})))
+					remaining := &agentsv1alpha1.Sandbox{}
+					err = fakeClient.Get(ctx, client.ObjectKeyFromObject(replicas[1]), remaining)
+					if tt.cleanupFailure == "delivery" || tt.claim.Spec.ReserveFailedSandbox {
+						require.NoError(t, err)
+					} else {
+						assert.True(t, apierrors.IsNotFound(err))
+					}
+				}
 			}
 
 			// Check requeue strategy for "TTL not yet expired" case

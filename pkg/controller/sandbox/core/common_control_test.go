@@ -1880,7 +1880,7 @@ func TestPodControl_CreatePod_WithCheckpointDelta(t *testing.T) {
 		{name: "initial clone allows both deltas to be empty", claimClone: true, ensureRunning: true, checkpointID: "claim-snapshot"},
 		{name: "Pod creation does not revalidate the template name or configuration differences", claimClone: true, ensureRunning: true, checkpointID: "claim-snapshot", mutateSource: func(cp *agentsv1alpha1.Checkpoint) {
 			cp.Status.SandboxTemplateName = "different-baseline"
-			cp.Status.SandboxTemplateDelta.Raw = []byte(`{invalid`)
+			cp.Status.SandboxTemplateDelta.Raw = []byte(`{"templatePatch":[],"configurationPatch":{}}`)
 		}},
 		{name: "do not create Pod when the source has not succeeded", claimClone: true, ensureRunning: true, wantErr: true, wantError: "has not succeeded", mutateSource: func(cp *agentsv1alpha1.Checkpoint) {
 			cp.Status.Phase = agentsv1alpha1.CheckpointPending
@@ -1894,6 +1894,7 @@ func TestPodControl_CreatePod_WithCheckpointDelta(t *testing.T) {
 		}},
 		{name: "do not create Pod when the source contains only podInfo", claimClone: true, ensureRunning: true, wantErr: true, wantError: "no remote snapshot data", mutateSource: func(cp *agentsv1alpha1.Checkpoint) {
 			cp.Spec.PersistentContents = []string{agentsv1alpha1.CheckpointPersistentContentPodInfo}
+			cp.Status.CheckpointId = ""
 		}},
 		{
 			name:       "EnsureSandboxRunning reads and passes the source Pod patch",

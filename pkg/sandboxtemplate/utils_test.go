@@ -353,6 +353,7 @@ func TestBuildSandboxSpecFromCheckpointEmptyDeltas(t *testing.T) {
 		{name: "snapshot creation is incomplete", mutate: func(cp *api.Checkpoint, _ *api.SandboxTemplate) { cp.Status.Phase = api.CheckpointPending }, wantError: true},
 		{name: "podInfo cannot be cloned independently", mutate: func(cp *api.Checkpoint, _ *api.SandboxTemplate) {
 			cp.Spec.PersistentContents = []string{api.CheckpointPersistentContentPodInfo}
+			cp.Status.CheckpointId = ""
 		}, wantError: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

@@ -227,6 +227,13 @@ func (c *commonControl) EnsureClaimCompleted(ctx context.Context, args ClaimArgs
 
 	log.V(1).Info("EnsureClaimCompleted called", "phase", args.NewStatus.Phase)
 
+	if claim.Spec.CheckpointName != "" && claim.UID != "" {
+		strategy, err := c.cleanupCheckpointClaimSandboxes(ctx, claim)
+		if err != nil || strategy.Immediate || strategy.After > 0 {
+			return strategy, err
+		}
+	}
+
 	// Check if TTL cleanup is needed
 	if claim.Spec.TTLAfterCompleted != nil && args.NewStatus.CompletionTime != nil {
 		ttl := claim.Spec.TTLAfterCompleted.Duration
