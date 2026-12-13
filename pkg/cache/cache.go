@@ -149,29 +149,12 @@ func (c *Cache) WithVolumeInformers() *Cache {
 	return c
 }
 
-// BuildCacheConfig creates the informer filter configuration for the cache.
-// It returns a byObject map that configures per-object informer filtering based on resource scope.
-// This configuration is shared between NewControllerManager (production) and NewTestCache (testing)
-// to ensure consistent behavior.
-//
-// # Informer Filter Options
-//
-// A — Custom resources (sandbox namespace + optional label selector):
-//
-//	Sandbox, SandboxSet, Checkpoint, SandboxTemplate, TrafficPolicy
-//	(TrafficPolicy only when its CRD is installed)
-//
-// B — System namespace resources (requires opts.SystemNamespace to be set):
-//
-//	Secret, ConfigMap
-//
-// C — Cluster-scoped resources (no namespace filtering):
-//
-//	PersistentVolume, StorageClass
-//
-// D — Sandbox pods (sandbox namespace + created-by selector):
-//
-//	Pod
+// BuildCacheConfig returns the per-object informer filter map: Sandbox-family CRs and
+// PVCs are scoped to scope.SandboxNamespace plus an optional label selector
+// (TrafficPolicy only when its CRD is discovered), Secret and ConfigMap to
+// scope.SystemNamespace (empty disables them), sandbox Pods to the created-by selector,
+// while PV and StorageClass are cluster-scoped. It is shared by newControllerManager
+// and cachetest.NewTestCache so tests see the same filtering as production.
 func BuildCacheConfig(scope CacheScope) (map[ctrlclient.Object]ctrlcache.ByObject, error) {
 	// Parse label selector if configured
 	var labelSelector labels.Selector
@@ -185,7 +168,8 @@ func BuildCacheConfig(scope CacheScope) (map[ctrlclient.Object]ctrlcache.ByObjec
 
 	// Configure per-object informer filtering.
 	// Note: UnsafeDisableDeepCopy is set globally via DefaultUnsafeDisableDeepCopy
-	// in NewControllerManager, so per-object and per-call settings are unnecessary.
+	// in controllerManagerCacheOptions, so per-object and per-call settings are
+	// unnecessary.
 	byObject := map[ctrlclient.Object]ctrlcache.ByObject{}
 
 	// Custom resources: namespace + label filtering.
@@ -260,12 +244,10 @@ func newControllerManager(cfg *rest.Config, scope CacheScope, health *InformerHe
 	if cfg == nil {
 		return nil, errors.NewBadRequest("rest config cannot be nil")
 	}
-	// Create scheme for controller manager
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(agentsv1alpha1.AddToScheme(scheme))
 
-	// Build cache configuration with informer filtering
 	byObject, err := BuildCacheConfig(scope)
 	if err != nil {
 		return nil, err

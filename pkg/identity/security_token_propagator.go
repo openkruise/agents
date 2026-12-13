@@ -25,24 +25,15 @@ import (
 	agentsruntime "github.com/openkruise/agents/pkg/utils/runtime"
 )
 
-// SecurityTokenPropagator is a function that propagates an issued security token
-// into the sandbox runtime after a successful token issuance.
-// It is invoked only when a security token has been successfully issued via the identity provider.
+// SecurityTokenPropagator writes an issued security token into the sandbox runtime,
+// and is invoked only after issuance succeeded. sbx supplies the runtime URL and
+// access token; tokenResp is the credential to deliver.
 //
-// Parameters:
-//   - ctx: The context carrying logging and cancellation.
-//   - sbx: The claimed sandbox Kubernetes object (used to derive runtime URL, access token, etc.).
-//   - tokenResp: The issued token response to be written into the sandbox runtime.
-//   - rtOpts: The transport the caller resolved for this sandbox (see
-//     runtime.TransportOptionsFor). A propagator that reaches the sandbox runtime
-//     must forward it to the runtime client (e.g. as the trailing argument of
-//     WriteFileWithRuntime or ChmodFileOnRuntime) so the credential is delivered
-//     over the same transport the rest of the flow uses; an empty slice keeps the
-//     legacy plaintext path.
-//
-// Community default: No propagators registered — this is a no-op.
-// Enterprise deployment: Register propagators via RegisterSecurityTokenPropagator() to inject
-// tokens into the sandbox runtime (e.g., write credential files via RunCommand).
+// rtOpts is the transport resolved by the caller (see runtime.TransportOptionsFor) and
+// must be forwarded to the runtime client (e.g. WriteFileWithRuntime) so the credential
+// uses the same transport as the rest of the flow; an empty slice keeps the legacy
+// plaintext path. The community baseline registers no propagators; enterprise
+// deployments register them via RegisterSecurityTokenPropagator.
 type SecurityTokenPropagator func(ctx context.Context, sbx *agentsv1alpha1.Sandbox, tokenResp *TokenResponse,
 	rtOpts ...agentsruntime.Option) error
 

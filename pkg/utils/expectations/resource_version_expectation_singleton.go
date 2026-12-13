@@ -21,7 +21,7 @@ import (
 )
 
 // resourceVersionExpectation usage:
-// 1. Observes in utils.SelectObjectWithIndex, which is the final step of selecting any object from informer.
+// 1. Observed in pkg/cache/controllers, the final step of selecting an object from the informer.
 // 2. Expects when sandbox state changes, including claim, pause, resume, delete, etc.
 // 3. Always check satisfied after select.
 // 4. Use functions like ResourceVersionExpectationSatisfied, don't call IsSatisfied directly.

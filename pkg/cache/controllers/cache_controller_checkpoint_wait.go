@@ -26,7 +26,6 @@ import (
 )
 
 // CacheCheckpointWaitReconciler reconciles Checkpoint objects to check wait hooks.
-// It replicates the logic of addWaiterHandler[*agentsv1alpha1.Checkpoint].
 type CacheCheckpointWaitReconciler struct {
 	WaitReconciler[*agentsv1alpha1.Checkpoint]
 }

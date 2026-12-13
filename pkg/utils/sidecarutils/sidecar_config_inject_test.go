@@ -397,7 +397,7 @@ func TestSetAgentRuntimeContainer(t *testing.T) {
 			expectedEnvCount:         1, // conflicting postStart only skips postStart injection, env still injected
 			hasPostStartLifecycle:    true,
 			hasPostStartCommand:      true, // keeps existing command
-			expectedVolumeMountCount: 1,    // conflicting postStart only skips postStart injection, volumeMounts still injected
+			expectedVolumeMountCount: 1,    // ditto: volumeMounts still injected
 		},
 	}
 

@@ -196,30 +196,14 @@ func reinitRuntime(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.
 	return nil
 }
 
-// reinitSecurityToken re-issues and propagates a sandbox's security token during
-// post-resume/recreate initialization. When a sandbox pod is recreated the
-// runtime sidecar starts fresh and no longer holds the token file previously
-// delivered by the identity provider; a long hibernation may additionally have
-// let the token expire. It therefore mints a new token and pushes it to the
-// fresh runtime before any CSI re-mount runs, so agent-identity mounts observe a
-// valid credential.
+// reinitSecurityToken re-issues and propagates the sandbox security token during
+// post-resume/recreate initialization: a recreated runtime sidecar starts without the
+// token file, and a long hibernation may have expired it. It runs before any CSI
+// re-mount so agent-identity mounts observe a valid credential.
 //
-// It delegates to identity.ProcessSandboxToken so the post-resume path shares
-// the exact issue -> propagate -> record implementation used by the claim flow,
-// rather than re-deriving it here.
-//
-// The opt-in gate (IsIDTokenRequested) is checked here before invoking
-// ProcessSandboxToken, mirroring the claim/clone flows so all three call sites
-// share the same explicit gating and keep the community baseline inert for
-// non-identity sandboxes. sbxForInit carries the freshly recreated runtime
-// status so the provider can resolve the runtime URL during propagation, while
-// sharing the original sandbox ObjectMeta (annotations, name), so the opt-in
-// gate and the annotation patch behave identically to operating on the original
-// sandbox.
-//
-// rtOpts is forwarded to ProcessSandboxToken so the credential travels over the
-// transport resolved for this sandbox, exactly like the /init handshake and the
-// CSI re-mount.
+// It checks IsIDTokenRequested and then delegates to identity.ProcessSandboxToken, so
+// all three call sites share the same gating and lifecycle. sbxForInit carries the
+// fresh runtime status but the original ObjectMeta; rtOpts supplies the transport.
 func reinitSecurityToken(ctx context.Context, c client.Client, sbxForInit *agentsv1alpha1.Sandbox,
 	rtOpts ...utilruntime.Option) error {
 	if !identity.IsIDTokenRequested(sbxForInit) {

@@ -84,7 +84,6 @@ func (c *CustomReconciler[T]) AddReconcileHandlers(handler ...CustomReconcileHan
 }
 
 // WaitReconciler is a generic reconciler that checks wait hooks for a specific object type.
-// It replicates the logic of addWaiterHandler[T].
 type WaitReconciler[T client.Object] struct {
 	client.Client
 	Name      string

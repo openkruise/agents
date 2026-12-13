@@ -218,7 +218,7 @@ func unmountRun(cmd *cobra.Command, args []string) {
 		cmd.Help() // #nosec G104 -- help output error is non-actionable
 		return
 	}
-	// TODO
+	// TODO: implement unmount; only parameter validation runs today.
 }
 
 func main() {

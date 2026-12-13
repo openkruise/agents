@@ -211,36 +211,15 @@ func PropagateSandboxToken(ctx context.Context, sbx *agentsv1alpha1.Sandbox, tok
 	return nil
 }
 
-// ProcessSandboxToken runs the full security-token lifecycle for a sandbox: it
-// issues a fresh token, propagates it to the runtime, and only then records the
-// new expiration into the AgentKeyTokenRefreshStatus annotation via a MergeFrom
-// patch.
+// ProcessSandboxToken runs the full security-token lifecycle: issue a fresh token,
+// propagate it to the runtime, then record the expiration in the
+// AgentKeyTokenRefreshStatus annotation via a MergeFrom patch. Recording only after a
+// successful propagation keeps a failed delivery from suppressing the refresh retry.
 //
-// It is the single source of truth shared by the claim/clone flows
-// (called directly by the sandboxcr reconcilers) and the post-resume
-// reinitializer (sandboxcore.reinitSecurityToken), so both paths stay behaviourally
-// identical and follow the same issue -> propagate -> record invariant used by
-// the security-token-refresh controller. Recording only after a successful
-// propagation guarantees a failed delivery never persists a misleading "fresh"
-// expiration that would suppress the refresh controller's retry.
-//
-// Callers gate on IsIDTokenRequested before invoking this function (the
-// claim, clone and post-resume paths all do so), so it performs no opt-in check
-// itself and always drives the full lifecycle.
-//
-// Providers assemble their own issuance request from the sandbox annotations,
-// so no claim is required and the same lifecycle serves the claim, clone and
-// post-resume paths identically. On success the total lifecycle cost
-// (issue + propagate + record) is returned so callers can record metrics; on
-// failure the returned cost still reflects the elapsed time up to the failing
-// phase.
-//
-// rtOpts is the transport the caller resolved for this sandbox (typically via
-// runtime.TransportOptionsFor) and is forwarded to the propagation phase, so a
-// TLS-capable sandbox receives its credential over the same transport the
-// /init handshake and the CSI mounts use. Issuance and the annotation patch are
-// unaffected: they talk to the identity provider and the apiserver, not to the
-// sandbox runtime.
+// It is shared by the claim/clone flows and sandboxcore.reinitSecurityToken; callers
+// gate on IsIDTokenRequested themselves. rtOpts is forwarded to the propagation phase
+// so the credential travels over the transport resolved for this sandbox. The returned
+// cost covers issue, propagate and record, up to the failing phase on error.
 func ProcessSandboxToken(ctx context.Context, c client.Client, sbx *agentsv1alpha1.Sandbox,
 	rtOpts ...agentsruntime.Option) (time.Duration, error) {
 	// Measure the whole issue -> propagate -> record lifecycle so callers record
