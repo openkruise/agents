@@ -115,10 +115,10 @@ func ValidateWithPolicy(pathValue, pathEnv string, policy *Policy) error {
 	protectedDirs, resolveErr := protectedDirectories(pathEnv, policy)
 	for _, entry := range protectedDirs {
 		if entry.toleratesDescendants {
-			// A core protected directory refuses a mount on itself or on an
-			// ancestor that would shadow it, while a subdirectory beneath it
-			// stays attachable: the runtime creates its own nested directories
-			// under /root and /var/run.
+			// A descendant-tolerant protected directory refuses a mount on
+			// itself or on an ancestor that would shadow it, while a
+			// subdirectory beneath it stays attachable: the runtime creates
+			// its own nested directories under /root and /var/run.
 			if isWithin(entry.path, cleanPath) || isWithin(entry.path, resolvedPath) {
 				return unsafePathError(pathValue, fmt.Sprintf("path would shadow protected directory %q", entry.path))
 			}
@@ -354,12 +354,18 @@ func PathsOverlap(first, second string) bool {
 // ProtectedPathConflict returns the first entry of protectedDirs that refuses
 // pathValue, and "" when none does. An entry that tolerates descendants refuses
 // only a mount on the entry itself or on an ancestor that would shadow it;
-// every other entry also refuses its descendants. Both arguments are cleaned,
-// and the comparison is lexical: callers that resolve symlinks must use
-// Validate instead. Paths under /proc are refused by Validate's dedicated
-// checks, not by this predicate. The CSI provider and the bind mount attach
-// apply this over their deployment union, so their preflights agree with
-// Validate's answer for the same entry.
+// every other entry also refuses its descendants. Both arguments are cleaned.
+//
+// The comparison is lexical: the mode is derived from the entry's path text,
+// so a symlink alias of a tolerant directory is treated with strict coverage
+// (fail-closed), and callers that resolve symlinks must use Validate instead.
+// Paths under /proc are refused by Validate's dedicated checks, not by this
+// predicate.
+//
+// The predicate is intended for preflights that assemble their own protection
+// union from this package's lists — the CSI provider and the bind mount attach
+// in downstream deployments. Once such a caller adopts it, its answer agrees
+// with Validate's for the same lexical entry.
 func ProtectedPathConflict(pathValue string, protectedDirs []string) (string, bool) {
 	cleanPath := filepath.Clean(pathValue)
 	for _, protectedDir := range protectedDirs {

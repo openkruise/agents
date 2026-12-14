@@ -328,17 +328,31 @@ func TestIsCoreProtectedIncludesAdditionalDirs(t *testing.T) {
 }
 
 func TestToleratesDescendants(t *testing.T) {
-	assert.True(t, toleratesDescendants("/root"))
-	assert.True(t, toleratesDescendants("/var/run"))
-	assert.True(t, toleratesDescendants("/usr/local/sbin"))
-	assert.False(t, toleratesDescendants("/home"))
-	assert.False(t, toleratesDescendants("/opt/vendor"),
-		"deployment-added core directories keep the stricter descendant coverage")
+	tests := []struct {
+		name string
+		path string
+		want bool
+	}{
+		{name: "runtime attach root /root", path: "/root", want: true},
+		{name: "runtime attach root /run", path: "/run", want: true},
+		{name: "runtime attach root /var/run", path: "/var/run", want: true},
+		{name: "CSI runtime path stays strict", path: "/run/csi", want: false},
+		{name: "kernel interface stays strict", path: "/sys", want: false},
+		{name: "configuration directory stays strict", path: "/etc", want: false},
+		{name: "executable directory stays strict", path: "/usr/local/sbin", want: false},
+		{name: "removable protected directory stays strict", path: "/home", want: false},
+		{name: "deployment-added core directory keeps strict coverage", path: "/opt/vendor", want: false},
+	}
 
 	original := additionalCoreProtectedDirs
 	additionalCoreProtectedDirs = []string{"/opt/vendor"}
 	t.Cleanup(func() { additionalCoreProtectedDirs = original })
-	assert.False(t, toleratesDescendants("/opt/vendor"))
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, toleratesDescendants(tt.path))
+		})
+	}
 }
 
 func resetDefaultPolicy(t *testing.T) {
