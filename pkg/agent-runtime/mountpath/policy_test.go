@@ -144,11 +144,12 @@ func TestValidateWithPolicyBaselinePathCannotBeAllowed(t *testing.T) {
 		assert.Errorf(t, err, "path %q must not be allowed away", pathValue)
 		assert.Nil(t, policy)
 	}
+}
 
-	// The core directory itself stays refused even without a policy...
+func TestValidateWithPolicyToleratesAttachRootSubdirs(t *testing.T) {
+	// A runtime attach root refuses a mount on itself but tolerates mounts on
+	// its subdirectories, where the runtime creates its own nested directories.
 	assert.ErrorIs(t, ValidateWithPolicy("/root", "", nil), ErrUnsafeMountPath)
-	// ...while a subdirectory beneath it is tolerated, so the runtime can
-	// attach its own nested directories under /root and /var/run.
 	assert.NoError(t, ValidateWithPolicy("/root/agentcore/agent", "", nil))
 	assert.ErrorIs(t, ValidateWithPolicy("/var/run", "", nil), ErrUnsafeMountPath)
 	assert.NoError(t, ValidateWithPolicy("/var/run/agentcore/agent", "", nil))

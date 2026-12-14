@@ -257,7 +257,7 @@ func protectedDirectories(pathEnv string, policy *Policy) ([]protectedDirEntry, 
 
 	seen := make(map[string]struct{}, len(entries)*2)
 	protected := make([]protectedDirEntry, 0, len(entries)*2)
-	add := func(pathValue string, toleratesDescendants bool) {
+	add := func(pathValue string, tolerant bool) {
 		pathValue = filepath.Clean(pathValue)
 		// The first registration wins. The mode is a property of the protected
 		// path itself: re-deriving it from the path yields the same mode for a
@@ -271,7 +271,7 @@ func protectedDirectories(pathEnv string, policy *Policy) ([]protectedDirEntry, 
 		seen[pathValue] = struct{}{}
 		protected = append(protected, protectedDirEntry{
 			path:                 pathValue,
-			toleratesDescendants: toleratesDescendants,
+			toleratesDescendants: tolerant,
 		})
 	}
 	var firstResolveErr error
@@ -352,9 +352,11 @@ func PathsOverlap(first, second string) bool {
 }
 
 // ProtectedPathConflict returns the first entry of protectedDirs that refuses
-// pathValue, and "" when none does. An entry that tolerates descendants refuses
+// pathValue, or "" when none does. An entry that tolerates descendants refuses
 // only a mount on the entry itself or on an ancestor that would shadow it;
-// every other entry also refuses its descendants. Both arguments are cleaned.
+// every other entry also refuses its descendants. Both arguments are cleaned,
+// and "" can never be a conflict result because protected directories are
+// absolute paths.
 //
 // The comparison is lexical: the mode is derived from the entry's path text,
 // so a symlink alias of a tolerant directory is treated with strict coverage
@@ -366,21 +368,21 @@ func PathsOverlap(first, second string) bool {
 // union from this package's lists — the CSI provider and the bind mount attach
 // in downstream deployments. Once such a caller adopts it, its answer agrees
 // with Validate's for the same lexical entry.
-func ProtectedPathConflict(pathValue string, protectedDirs []string) (string, bool) {
+func ProtectedPathConflict(pathValue string, protectedDirs []string) string {
 	cleanPath := filepath.Clean(pathValue)
 	for _, protectedDir := range protectedDirs {
 		cleanProtected := filepath.Clean(protectedDir)
 		if toleratesDescendants(cleanProtected) {
 			if isWithin(cleanProtected, cleanPath) {
-				return cleanProtected, true
+				return cleanProtected
 			}
 			continue
 		}
 		if pathsOverlap(cleanPath, cleanProtected) {
-			return cleanProtected, true
+			return cleanProtected
 		}
 	}
-	return "", false
+	return ""
 }
 
 // isWithin reports whether pathValue is root or one of its descendants. It uses

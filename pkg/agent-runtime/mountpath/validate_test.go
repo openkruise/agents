@@ -326,25 +326,22 @@ func TestProtectedPathConflict(t *testing.T) {
 		name          string
 		path          string
 		wantProtected string
-		wantConflict  bool
 	}{
 		{name: "no conflict", path: "/opt/data"},
-		{name: "core protected directory itself", path: "/root", wantProtected: "/root", wantConflict: true},
-		{name: "subdirectory below core protected directory", path: "/root/agentcore/agent"},
+		{name: "runtime attach root itself", path: "/root", wantProtected: "/root"},
+		{name: "subdirectory below tolerant directory", path: "/root/agentcore/agent"},
 		{name: "subdirectory below /var/run", path: "/var/run/agentcore/sandbox"},
-		{name: "ancestor that would shadow core protected directory", path: "/var", wantProtected: "/var/run", wantConflict: true},
-		{name: "subdirectory below non-core protected directory", path: "/home/user/data", wantProtected: "/home", wantConflict: true},
+		{name: "ancestor that would shadow tolerant directory", path: "/var", wantProtected: "/var/run"},
+		{name: "subdirectory below strict protected directory", path: "/home/user/data", wantProtected: "/home"},
 		// The mode is derived from the entry's path text: a symlink alias of a
 		// tolerant directory is treated with strict coverage (fail-closed).
-		{name: "symlink alias of a tolerant directory stays strict", path: "/data/root/x", wantProtected: "/data/root", wantConflict: true},
-		{name: "unclean input is cleaned first", path: "/srv/app/../app", wantProtected: "/srv/app", wantConflict: true},
+		{name: "symlink alias of a tolerant directory stays strict", path: "/data/root/x", wantProtected: "/data/root"},
+		{name: "unclean input is cleaned first", path: "/srv/app/../app", wantProtected: "/srv/app"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			protected, conflict := ProtectedPathConflict(tt.path, protectedDirs)
-			if conflict != tt.wantConflict || protected != tt.wantProtected {
-				t.Fatalf("ProtectedPathConflict(%q) = (%q, %v), want (%q, %v)",
-					tt.path, protected, conflict, tt.wantProtected, tt.wantConflict)
+			if got := ProtectedPathConflict(tt.path, protectedDirs); got != tt.wantProtected {
+				t.Fatalf("ProtectedPathConflict(%q) = %q, want %q", tt.path, got, tt.wantProtected)
 			}
 		})
 	}
