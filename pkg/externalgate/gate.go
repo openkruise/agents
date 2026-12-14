@@ -220,7 +220,7 @@ func NewRegistry(adapters []Adapter, maxInflight int64, defaultTimeout time.Dura
 // registry. A configured path must be loadable now so a broken mount or
 // config fails fast at startup instead of on the first gated sandbox.
 func Load(path string, maxInflight int64, defaultTimeout time.Duration) (*Registry, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // #nosec G304 -- operator-configured path from a startup flag, not user input
 	if err != nil {
 		return nil, fmt.Errorf("failed to read callout config %q: %w", path, err)
 	}
