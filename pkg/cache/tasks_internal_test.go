@@ -115,6 +115,57 @@ func newCheckpointUpdateFuncTestClient(t *testing.T, objects ...ctrlclient.Objec
 	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 }
 
+// An unschedulable sandbox must not end the wait-ready task: the scheduler
+// keeps retrying the same pod, and once it is placed (for example after its
+// PVC binds) the wait completes on the unchanged sandbox.
+func TestNewSandboxWaitReadyTask_Unschedulable_RecoversWhenSandboxBecomesReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sbx := &agentsv1alpha1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sbx-unschedulable", Namespace: "ns", UID: "uid-1", Generation: 1},
+			Status: agentsv1alpha1.SandboxStatus{
+				ObservedGeneration: 1,
+				Conditions: []metav1.Condition{{
+					Type:    string(agentsv1alpha1.SandboxConditionReady),
+					Status:  metav1.ConditionFalse,
+					Reason:  agentsv1alpha1.SandboxReadyReasonUnschedulable,
+					Message: "0/3 nodes are available: pod has unbound immediate PersistentVolumeClaim(s)",
+				}},
+			},
+		}
+		builder, err := controllers.NewMockManagerBuilder(t)
+		require.NoError(t, err)
+		source := fake.NewClientBuilder().WithScheme(builder.Build().GetScheme()).WithStatusSubresource(sbx).WithObjects(sbx).Build()
+		hooks := &sync.Map{}
+		mgr := builder.WithClient(source).WithWaitSimulation(sbx).Build()
+		mgr.SetWaitHooks(hooks)
+		require.NoError(t, mgr.Start(ctx))
+		c := &Cache{client: source, reader: source, waitHooks: hooks}
+		task := c.NewSandboxWaitReadyTask(ctx, sbx)
+		finished := make(chan error, 1)
+		go func() { finished <- task.Wait(6 * time.Second) }()
+		// Park the waiter on the observed unschedulable state first: with the
+		// old classification this wait would already have returned an error.
+		time.Sleep(1 * time.Second)
+		synctest.Wait()
+
+		current := sbx.DeepCopy()
+		require.NoError(t, source.Get(ctx, ctrlclient.ObjectKeyFromObject(sbx), current))
+		current.Status.Phase = agentsv1alpha1.SandboxRunning
+		current.Status.PodInfo.PodIP = "10.0.0.4"
+		current.Status.Conditions = []metav1.Condition{{
+			Type:   string(agentsv1alpha1.SandboxConditionReady),
+			Status: metav1.ConditionTrue,
+			Reason: agentsv1alpha1.SandboxReadyReasonPodReady,
+		}}
+		require.NoError(t, source.Status().Update(ctx, current))
+		require.NoError(t, <-finished)
+		_, exists := hooks.Load(cacheutils.WaitHookKey(sbx))
+		require.False(t, exists)
+	})
+}
+
 // The waiter blocks in the APIReader fallback while the reconciler observes
 // the same object through its own informer-backed client.
 func TestSandboxPauseTask_BlockedRead(t *testing.T) {

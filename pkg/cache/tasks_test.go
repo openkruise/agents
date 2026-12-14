@@ -162,7 +162,7 @@ func TestNewSandboxWaitReadyTask_StartContainerFailed_ReturnsError(t *testing.T)
 	assert.Contains(t, err.Error(), agentsv1alpha1.SandboxReadyReasonStartContainerFailed)
 }
 
-func TestNewSandboxWaitReadyTask_Unschedulable_ReturnsError(t *testing.T) {
+func TestNewSandboxWaitReadyTask_Unschedulable_WaitsForTimeout(t *testing.T) {
 	sbx := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sbx-wait-unschedulable", Generation: 1},
 		Status: agentsv1alpha1.SandboxStatus{
@@ -181,8 +181,9 @@ func TestNewSandboxWaitReadyTask_Unschedulable_ReturnsError(t *testing.T) {
 	require.NoError(t, err)
 	task := c.NewSandboxWaitReadyTask(context.Background(), sbx)
 	err = task.Wait(100 * time.Millisecond)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), agentsv1alpha1.SandboxReadyReasonUnschedulable)
+	require.Error(t, err)
+	var waitErr *cacheutils.WaitNotSatisfiedError
+	require.ErrorAs(t, err, &waitErr)
 }
 
 func TestNewSandboxWaitReadyTask_PodCreateFailed_ReturnsError(t *testing.T) {

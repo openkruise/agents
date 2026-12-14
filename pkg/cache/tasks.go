@@ -112,8 +112,13 @@ func (c *Cache) NewSandboxWaitReadyTask(ctx context.Context, sbx *agentsv1alpha1
 		if s.Status.ObservedGeneration != s.Generation {
 			return false, nil
 		}
+		// Only definitive startup failures end the wait. An Unschedulable
+		// reason is transient for this wait: the scheduler retries the same
+		// pod, so it can clear (e.g. once an unbound PVC binds) and the wait
+		// should observe recovery instead of aborting and forcing a full
+		// sandbox recreation.
 		readyCond := utils.GetSandboxCondition(&s.Status, string(agentsv1alpha1.SandboxConditionReady))
-		if readyCond != nil && utils.IsSandboxStartupFailureReason(readyCond.Reason) {
+		if readyCond != nil && utils.IsSandboxDefinitiveStartupFailureReason(readyCond.Reason) {
 			return false, fmt.Errorf("sandbox startup failed (reason=%s): %s", readyCond.Reason, readyCond.Message)
 		}
 		inplaceCond := utils.GetSandboxCondition(&s.Status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
