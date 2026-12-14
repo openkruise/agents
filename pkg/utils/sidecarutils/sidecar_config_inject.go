@@ -317,7 +317,11 @@ func setMainContainerConfigWhenInjectRuntimeSidecar(ctx context.Context, mainCon
 	if mainContainer.VolumeMounts == nil {
 		mainContainer.VolumeMounts = make([]corev1.VolumeMount, 0, len(config.MainContainer.VolumeMounts))
 	}
-	mainContainer.VolumeMounts = append(mainContainer.VolumeMounts, config.MainContainer.VolumeMounts...)
+	for _, mount := range config.MainContainer.VolumeMounts {
+		if !findVolumeMountByName(mainContainer.VolumeMounts, mount.Name) {
+			mainContainer.VolumeMounts = append(mainContainer.VolumeMounts, mount)
+		}
+	}
 }
 
 // mergePostStartExecCommands merges the injected postStart Exec command with the user's

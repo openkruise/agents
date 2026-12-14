@@ -2121,7 +2121,7 @@ func TestDoSidecarInjection_FixedOrder(t *testing.T) {
 // (traffic-proxy) and ztunnel keep their declaration order afterwards.
 func TestDoSidecarInjection_CSIAndRuntimeBeforeTrafficProxy(t *testing.T) {
 	runtimeConfig := `{
-		"mainContainer": {"env": [{"name": "RUNTIME", "value": "on"}]},
+		"mainContainer": {"env": [{"name": "RUNTIME", "value": "on"}], "volumeMounts": [{"name": "csi-vol", "mountPath": "/csi"}]},
 		"csiSidecar": [{"name": "agent-runtime", "image": "runtime:v1", "volumeMounts": [{"name": "csi-vol", "mountPath": "/csi"}]}],
 		"volume": [{"name": "csi-vol", "emptyDir": {}}]
 	}`
@@ -2174,6 +2174,10 @@ func TestDoSidecarInjection_CSIAndRuntimeBeforeTrafficProxy(t *testing.T) {
 	wantVolumes := []corev1.Volume{{Name: "csi-vol", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 	if !reflect.DeepEqual(pod.Spec.Volumes, wantVolumes) {
 		t.Errorf("volumes = %v, want exactly one shared CSI/runtime volume", pod.Spec.Volumes)
+	}
+	wantMounts := []corev1.VolumeMount{{Name: "csi-vol", MountPath: "/csi"}}
+	if !reflect.DeepEqual(pod.Spec.Containers[0].VolumeMounts, wantMounts) {
+		t.Errorf("main container mounts = %v, want exactly one shared CSI/runtime mount", pod.Spec.Containers[0].VolumeMounts)
 	}
 	wantInit := []string{"csi-sidecar", "csi-agent-sidecar", "agent-runtime", "istio-init", "ztunnel"}
 	if got := initContainerNames(pod); !reflect.DeepEqual(got, wantInit) {
