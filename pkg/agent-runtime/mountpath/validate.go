@@ -259,6 +259,12 @@ func protectedDirectories(pathEnv string, policy *Policy) ([]protectedDirEntry, 
 	protected := make([]protectedDirEntry, 0, len(entries)*2)
 	add := func(pathValue string, toleratesDescendants bool) {
 		pathValue = filepath.Clean(pathValue)
+		// The first registration wins. The comparison mode belongs to the
+		// protected path's identity, not to the list it came from: every core
+		// directory and its symlink-resolved alias are registered from the
+		// baseline before any policy or PATH entry can name them, and the
+		// alias inherits the entry's mode, so a later entry for the same path
+		// can neither weaken nor strengthen the registration it duplicates.
 		if _, ok := seen[pathValue]; ok {
 			return
 		}
