@@ -105,14 +105,14 @@ func convertAppLifecycleHandlerTCPSocket(lifecycleHandler *corev1.LifecycleHandl
 	return lh
 }
 
-// convertAppProberHTTPGet returns an overwritten `Probe` (HttpGet) for pilot agent to take over.
+// convertAppProberHTTPGet returns an overwritten `Probe` (HTTPGet) for pilot agent to take over.
 func convertAppProberHTTPGet(probe *corev1.Probe, newURL string, statusPort int) *corev1.Probe {
 	p := probe.DeepCopy()
 	rewriteHTTPGetAction(p.HTTPGet, newURL, statusPort)
 	return p
 }
 
-// convertAppProberTCPSocket returns an overwritten `Probe` (TcpSocket) for pilot agent to take over.
+// convertAppProberTCPSocket returns an overwritten `Probe` (TCPSocket) for pilot agent to take over.
 func convertAppProberTCPSocket(probe *corev1.Probe, newURL string, statusPort int) *corev1.Probe {
 	p := probe.DeepCopy()
 	// the sidecar intercepts all tcp connections, so we change it to a HTTP probe and the sidecar will check tcp

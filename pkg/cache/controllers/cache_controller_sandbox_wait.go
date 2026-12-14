@@ -26,7 +26,6 @@ import (
 )
 
 // CacheSandboxWaitReconciler reconciles Sandbox objects to check wait hooks.
-// It replicates the logic of addWaiterHandler[*agentsv1alpha1.Sandbox].
 type CacheSandboxWaitReconciler struct {
 	WaitReconciler[*agentsv1alpha1.Sandbox]
 }

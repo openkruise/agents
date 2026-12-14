@@ -1132,7 +1132,7 @@ func CreateCheckpointAndTemplate(t *testing.T, controller *Controller, checkpoin
 // CreateCheckpointAndTemplateWithAnnotations creates a Checkpoint with associated SandboxTemplate.
 // The annotations are applied to the Checkpoint (not the SandboxTemplate),
 // since necessary annotations (e.g., CSI mount config) are propagated via checkpoint
-// and restored to sandbox during clone via restoreAnnotationsFromCheckpoint.
+// and restored to sandbox during clone via RestoreAnnotationsFromCheckpoint.
 func CreateCheckpointAndTemplateWithAnnotations(t *testing.T, controller *Controller, checkpointID string, annotations map[string]string) func() {
 	tmpl := v1alpha1.EmbeddedSandboxTemplate{
 		Template: &corev1.PodTemplateSpec{

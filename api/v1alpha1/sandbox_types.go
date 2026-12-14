@@ -53,16 +53,8 @@ const (
 	StartupModeImmediate StartupMode = "Immediate"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
-
 // SandboxSpec defines the desired state of Sandbox
 type SandboxSpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-	// The following markers will use OpenAPI v3 schema to validate the value
-	// More info: https://book.kubebuilder.io/reference/markers/crd-validation.html
-
 	// Paused indicates whether pause the sandbox pod.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
@@ -552,12 +544,6 @@ const (
 
 // SandboxStatus defines the observed state of Sandbox.
 type SandboxStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-
-	// For Kubernetes API conventions, see:
-	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
-
 	// observedGeneration is the most recent generation observed for this Sandbox. It corresponds to the
 	// Sandbox's generation, which is updated on mutation by the API Server.
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
@@ -652,10 +638,10 @@ type PodInfo struct {
 	PodUID types.UID `json:"podUID,omitempty"`
 }
 
-// SandboxConditionType is a valid value for SandboxCondition.Type
+// SandboxConditionType is a valid value for a sandbox condition type.
 type SandboxConditionType string
 
-// These are built-in conditions of pod. An application may use a custom condition not listed here.
+// These are the built-in sandbox conditions. A controller may use a custom condition not listed here.
 const (
 	// SandboxConditionReady means the sandbox is able to service requests and should be added to the
 	// load balancing pools of all matching services.
@@ -779,11 +765,11 @@ const (
 	SandboxPausedReasonSnapshotPauseSucceed = "SnapshotPauseSucceed"
 	SandboxPausedReasonStopPauseSucceed     = "StopPauseSucceed"
 
-	// SandboxConditionResume Reason
+	// SandboxConditionResumed Reason
 	SandboxResumeReasonCreatePod = "CreatePod"
 	SandboxResumeReasonResumePod = "ResumePod"
 
-	// SandboxConditionRuntimeInit Reason
+	// RuntimeInitialized Reason
 	SandboxConditionRuntimeInitReasonPending   = "Pending"
 	SandboxConditionRuntimeInitReasonSucceeded = "Succeeded"
 	SandboxConditionRuntimeInitReasonFailed    = "Failed"

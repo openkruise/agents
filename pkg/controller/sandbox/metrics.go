@@ -917,8 +917,8 @@ func recordSandboxDeleted(sandbox metav1.Object) {
 }
 
 // DeleteSandboxMetrics removes all metrics for a sandbox that has been deleted.
-// Exported so that the metricsasync pool (wired in cmd/agent-sandbox-controller)
-// can register it as a CleanupFunc for kind "sandbox".
+// Exported so the sandboxmetricsgc reconciler (wired in cmd/agent-sandbox-controller)
+// can drop the series of a deleted Sandbox.
 func DeleteSandboxMetrics(namespace, name string) {
 	key := namespace + "/" + name
 

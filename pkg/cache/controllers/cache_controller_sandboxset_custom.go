@@ -24,8 +24,7 @@ import (
 )
 
 // CacheSandboxSetCustomReconciler reconciles SandboxSet objects and dispatches events
-// to registered ResourceEventHandlerFuncs. It corresponds to the original
-// AddSandboxSetEventHandler functionality.
+// to registered ResourceEventHandlerFuncs.
 type CacheSandboxSetCustomReconciler struct {
 	CustomReconciler[*agentsv1alpha1.SandboxSet]
 }

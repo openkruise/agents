@@ -145,26 +145,12 @@ func (r *UpgradeControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureF
 	}
 
 	switch upgradeCond.Reason {
-	// When upgrading a paused Sandbox, it must first be resumed successfully,
-	// then upgraded, and finally paused again.
-	// Since spec.paused=true at this point, two scenarios are possible during
-	// the upgrade:
-	// 1. spec.paused remains true throughout the upgrade. After the upgrade
-	//    succeeds, the Sandbox enters Running state, and since spec.paused=true,
-	//    the pause logic is triggered.
-	// 2. If the user triggers a resume (spec.paused=false) during the upgrade,
-	//    the Sandbox enters Running state with spec.paused=false after the
-	//    upgrade, so no pause logic is triggered and it stays Running.
+	// Upgrading a paused Sandbox resumes it, upgrades it, then pauses it again. If the
+	// user resumes during the upgrade (spec.paused=false), it stays Running afterwards.
 	//
-	// Could this conflict with pauseTime? If PauseTime is set, will pause be
-	// triggered again during the upgrade?
-	// No. pauseTime takes effect by the sandbox controller setting spec.paused=true.
-	// However, the current logic never changes spec.paused during the upgrade flow.
-	// The Sandbox is in the Upgrading phase — the resume logic is implemented
-	// inline here, without transitioning to Resuming/Running. Therefore, even if
-	// pauseTime fires and sets spec.paused=true, it does not matter: the pause
-	// will only be re-triggered after the upgrade succeeds and the Sandbox
-	// enters Running state.
+	// pauseTime cannot conflict: it only sets spec.paused, and this flow keeps the
+	// Sandbox in Upgrading until the upgrade succeeds, so the pause is re-triggered
+	// only after it reaches Running.
 	case agentsv1alpha1.SandboxUpgradingReasonResuming:
 		return r.handleResuming(ctx, args, upgradeCond, newStatus)
 	// ResumeSucceed is a transient waiting state. When the template is

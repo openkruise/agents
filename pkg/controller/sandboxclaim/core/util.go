@@ -26,25 +26,11 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 )
 
-// CalculateClaimStatus determines the next phase of a SandboxClaim and whether to skip business logic.
-//
-// Purpose:
-//   - Compute the next status based on current state and conditions
-//   - Decide if reconciliation should skip Ensure* methods (claim/release logic)
-//
-// Returns:
-//   - newStatus: Updated status to be persisted
-//   - skipBusinessLogic: true if should skip Ensure* methods and go directly to status update
-//
-// Handled scenarios (in order):
-//  1. Already Completed                     → Completed, continue (for TTL cleanup)
-//  2. SandboxSet not found                  → Completed, SKIP (terminal, fail-fast)
-//  3. New claim (Phase == "")               → Claiming, continue
-//  4. All replicas claimed                  → Completed, SKIP (terminal)
-//  5. Timeout exceeded                      → Completed, SKIP (terminal)
-//  6. Otherwise                             → Current phase, continue
-//
-// Note: ObservedGeneration is always updated to track spec changes
+// CalculateClaimStatus computes the next SandboxClaim status and reports whether
+// reconciliation should skip the Ensure* claim/release methods and go straight to the
+// status update. Completed, missing SandboxSet, all replicas claimed and timeout are
+// terminal skip cases; a new claim moves to Claiming. ObservedGeneration is always
+// updated.
 func CalculateClaimStatus(args ClaimArgs) (*agentsv1alpha1.SandboxClaimStatus, bool) {
 	claim := args.Claim
 	newStatus := args.NewStatus

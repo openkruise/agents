@@ -109,16 +109,8 @@ func IsPodInfoCheckpoint(cp *Checkpoint) bool {
 		cp.Labels[CheckpointLabelType] == LegacyCheckpointTypePodInfo
 }
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
-
 // CheckpointSpec defines the desired state of Checkpoint
 type CheckpointSpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-	// The following markers will use OpenAPI v3 schema to validate the value
-	// More info: https://book.kubebuilder.io/reference/markers/crd-validation.html
-
 	// SandboxName is checkpoint sandboxName.
 	// +kubebuilder:validation:Optional
 	SandboxName *string `json:"sandboxName,omitempty"`
@@ -150,12 +142,6 @@ type CheckpointSpec struct {
 
 // CheckpointStatus defines the observed state of Checkpoint.
 type CheckpointStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-
-	// For Kubernetes API conventions, see:
-	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
-
 	// observedGeneration is the most recent generation observed for this Checkpoint. It corresponds to the
 	// Checkpoint's generation, which is updated on mutation by the API Server.
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`

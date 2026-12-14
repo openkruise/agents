@@ -149,10 +149,8 @@ func TestInitTracerProvider_SamplingRatioContract(t *testing.T) {
 }
 
 func TestTracer_NotInitialized(t *testing.T) {
-	// Reset global state to simulate uninitialized state.
-	// Since globalTracerProvider is package-level, Tracer uses sync.Once
-	// to lazily initialize with a no-op provider.
-	// We can't easily reset the sync.Once, so we just verify Tracer returns non-nil.
+	// No TracerProvider was initialized for this test, so Tracer must fall back to
+	// the OTel no-op default and still return a usable non-nil tracer.
 	tracer := Tracer("uninitialized-test")
 	assert.NotNil(t, tracer, "Tracer should return non-nil even when not initialized")
 

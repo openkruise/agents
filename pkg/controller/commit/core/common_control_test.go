@@ -823,10 +823,6 @@ func TestEnsureCommitRunning_UsesJobListFromArgs(t *testing.T) {
 	}
 }
 
-// TestApplyCommitJob_AlreadyExists is removed — with GenerateName, the Job name is
-// randomly generated so Create collisions are effectively impossible. The
-// IsAlreadyExists safety net remains in the production code.
-
 func TestEnsureCommitRunning_WithDockerSecret(t *testing.T) {
 	os.Setenv("AGENT_JOB_IMAGE", "test-image:latest")
 	defer os.Unsetenv("AGENT_JOB_IMAGE")

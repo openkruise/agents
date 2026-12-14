@@ -317,7 +317,6 @@ func main() {
 		klog.Fatalf("Invalid --network-interface: %v", err)
 	}
 
-	// Validate timeout flags.
 	if err := validateE2BTimeoutFlags(e2bMaxTimeout); err != nil {
 		klog.Fatalf("invalid e2b timeout flags: %v", err)
 	}

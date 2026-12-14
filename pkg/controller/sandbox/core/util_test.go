@@ -181,7 +181,7 @@ func TestHashSandbox(t *testing.T) {
 					},
 				},
 			},
-			validateDifferentHashes: true, // Both hashes should be the same when no containers have images/resources
+			validateDifferentHashes: true,
 		},
 		{
 			name: "sandbox with volumes and other fields",

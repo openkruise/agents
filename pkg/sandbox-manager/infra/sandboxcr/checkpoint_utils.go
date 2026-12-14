@@ -77,8 +77,8 @@ func PropagateAnnotationsToCheckpoint(sbx *v1alpha1.Sandbox, cp *v1alpha1.Checkp
 }
 
 // RestoreAnnotationsFromCheckpoint copies necessary annotations from a Checkpoint back to a Sandbox.
-// This is the reverse of propagateAnnotationsToCheckpoint, used during clone to restore
-// annotations that were previously propagated from the original sandbox to the checkpoint.
+// This is the reverse of PropagateAnnotationsToCheckpoint, used during clone to restore
+// annotations previously propagated from the original sandbox to the checkpoint.
 func RestoreAnnotationsFromCheckpoint(cp *v1alpha1.Checkpoint, sbx *v1alpha1.Sandbox) {
 	cpAnnotations := cp.GetAnnotations()
 	if cpAnnotations == nil {

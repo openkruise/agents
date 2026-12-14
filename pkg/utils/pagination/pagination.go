@@ -81,10 +81,9 @@ func (p *Paginator[T]) paginateResults(items []T) ([]T, string) {
 		return items, ""
 	}
 
-	// Find start index using binary search
 	startIdx := 0
 	if p.NextToken != "" {
-		// Find the first item with sortKey > startSortKey(nextToken) in O(log n)
+		// Binary search for the first item whose key sorts after NextToken.
 		startIdx = sort.Search(len(items), func(i int) bool {
 			return p.GetKey(items[i]) > p.NextToken
 		})

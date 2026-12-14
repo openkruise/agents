@@ -130,12 +130,6 @@ func (s *secretCertWriter) overwrite(resourceVersion string) (
 }
 
 func (s *secretCertWriter) read() (*generator.Artifacts, error) {
-	//secret := &corev1.Secret{
-	//	TypeMeta: metav1.TypeMeta{
-	//		APIVersion: "v1",
-	//		Kind:       "Secret",
-	//	},
-	//}
 	secret, err := s.Clientset.CoreV1().Secrets(s.Secret.Namespace).Get(context.TODO(), s.Secret.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, notFoundError{err}

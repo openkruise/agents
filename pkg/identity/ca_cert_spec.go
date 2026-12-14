@@ -77,43 +77,11 @@ type CABundleSpec struct {
 	// read-only inside the container.
 	ReadOnly bool
 
-	// ContainerSelector decides, for a multi-container Pod, which regular
-	// containers (pod.Spec.Containers) receive the CA injection (both
-	// VolumeMount and EnvVars).
-	//
-	// A sandbox Pod typically carries more than one container — the main agent
-	// workload plus sidecars such as the traffic-proxy, runtime sidecar, CSI
-	// helper, and metrics agent. Most CA bundles are only meaningful to a
-	// subset of them (e.g. the gateway CA only needs to land in the main
-	// container that issues outbound HTTPS calls), so callers MUST think about
-	// scope when registering a spec rather than blanket-injecting.
-	//
-	// Built-in helpers cover the common cases:
-	//   - OnlyMainContainer()              — first container in
-	//                                        pod.Spec.Containers, preserves
-	//                                        the historical gateway-CA
-	//                                        injector behaviour.
-	//   - ByContainerName(names…)          — explicit allow-list by container
-	//                                        name, use this when only specific
-	//                                        sidecars need the CA and the main
-	//                                        container does not.
-	//   - MainContainerOrByName(names…)    — main container PLUS the named
-	//                                        sidecars (union of the two
-	//                                        helpers above); the typical pick
-	//                                        when the agent workload AND a
-	//                                        sidecar (e.g. traffic-proxy)
-	//                                        both need the bundle.
-	//   - AllContainers()                  — every regular container; reserve
-	//                                        for cluster-wide trust roots that
-	//                                        every workload must honour.
-	//
-	// Custom selectors (e.g. by label, image prefix, or annotation) can be
-	// supplied directly as a function literal.
-	//
-	// Leaving this nil falls back to OnlyMainContainer() inside the injector
-	// as a defensive default, but new specs SHOULD set it explicitly so the
-	// container scope is part of the spec's hard contract rather than implicit
-	// behaviour.
+	// ContainerSelector decides which regular containers of a multi-container Pod
+	// receive the CA injection (VolumeMount and EnvVars). Most bundles matter only
+	// to a subset of containers, so set the scope explicitly; nil falls back to
+	// OnlyMainContainer. Use the OnlyMainContainer, ByContainerName,
+	// MainContainerOrByName and AllContainers helpers, or a function literal.
 	ContainerSelector ContainerSelector
 
 	// InitContainerSelector decides which init containers

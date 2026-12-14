@@ -100,45 +100,15 @@ func isRefreshTarget(obj client.Object) bool {
 	return status != nil && status.AccessTokenExpiration != ""
 }
 
-// hasServingRuntime reports whether the sandbox currently has a live runtime
-// pod that has finished initialization and can therefore receive a propagated
-// token. It is deliberately token-INDEPENDENT: it looks only at the sandbox
-// Phase and the RuntimeInitialized condition, never at readiness.
+// hasServingRuntime reports whether the sandbox has a live, initialized runtime pod
+// that can receive a propagated token. It checks only Phase and RuntimeInitialized,
+// never Ready: an expired token can itself fail the business container probe, so
+// gating on Ready would deadlock the refresh.
 //
-// This independence is the whole point. The aggregate SandboxConditionReady
-// tracks the Pod's PodReady, which is the AND of every container's readiness
-// probe including the business container. When the business container consumes
-// our security token, its readiness probe can fail once the token expires;
-// gating refresh on Ready would then close a deadlock loop:
-//
-//	expired token -> business container not ready -> Pod not ready ->
-//	Sandbox not Ready -> refresh deferred -> token never refreshed.
-//
-// Neither Phase nor RuntimeInitialized can be pulled down by token expiry, so
-// gating on them lets the refresh always fire while a serving runtime exists,
-// breaking the loop.
-//
-// A serving runtime requires Phase == Running: a bound pod whose containers
-// have started. This excludes Paused (pod deleted), Resuming, Pending/creating
-// and recreate-Upgrading, where there is no reachable runtime and a propagate
-// would fail.
-//
-// The RuntimeInitialized condition is only ever set during a resume /
-// recreate-upgrade RE-initialization cycle (EnsureSandboxResumed and
-// performRecreateUpgrade); the initial claim flow initializes the runtime
-// out-of-band (sandbox-manager InitRuntime) and never writes this condition.
-// So its semantics are:
-//   - absent: the sandbox never went through a resume/recreate re-init cycle,
-//     so a Running pod is already serving (the common freshly-claimed case).
-//     Treating absent as "not serving" would wedge every never-paused sandbox,
-//     deferring its token refresh forever.
-//   - present and True: the runtime finished (re-)initialization and can accept
-//     a token.
-//   - present and non-True: resume/recreate re-init is still in progress (Resume
-//     resets this to False), so the resuming pod is correctly excluded until its
-//     runtime is re-inited.
-//
-// A non-Sandbox object (which never reaches this controller) reports false.
+// Phase must be Running, which excludes Paused, Resuming, Pending and
+// recreate-Upgrading. RuntimeInitialized is written only by the resume/recreate
+// re-init cycle, so absent means a Running pod is already serving, while present
+// and non-True means re-init is still in progress.
 func hasServingRuntime(obj client.Object) bool {
 	box, ok := obj.(*agentsv1alpha1.Sandbox)
 	if !ok {
