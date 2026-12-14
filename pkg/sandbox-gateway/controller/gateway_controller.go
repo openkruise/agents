@@ -21,7 +21,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	toolscache "k8s.io/client-go/tools/cache"
@@ -34,6 +33,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
+	crroute "github.com/openkruise/agents/pkg/controller/sandbox/route"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/jwtauth"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/registry"
 	serving "github.com/openkruise/agents/pkg/sandbox-gateway/sessionservice"
@@ -59,7 +59,7 @@ type routeEventHandler struct {
 func (h *routeEventHandler) onObject(ctx context.Context, obj any) {
 	logger := log.FromContext(ctx)
 	sandbox, ok := obj.(*agentsv1alpha1.Sandbox)
-	if !ok {
+	if !ok || sandbox == nil {
 		logger.Error(
 			nil,
 			"discarding unexpected gateway route informer object",
@@ -68,19 +68,16 @@ func (h *routeEventHandler) onObject(ctx context.Context, obj any) {
 		return
 	}
 
-	key := types.NamespacedName{Namespace: sandbox.Namespace, Name: sandbox.Name}
-	deletion := sandboxroute.Route{
-		Namespace:       key.Namespace,
-		Name:            key.Name,
-		ResourceVersion: sandbox.ResourceVersion,
-	}
 	if sandbox.DeletionTimestamp != nil || utils.IsReservedFailedSandbox(sandbox.Labels) {
-		sandboxroute.LogMutation(logger, "delete", deletion, h.registry.Delete(deletion))
+		h.onDelete(ctx, sandbox)
 		return
 	}
-	route, err := sandboxroute.RouteFromSandbox(sandbox)
+	if !utils.IsSandboxDelivered(sandbox) {
+		return
+	}
+	route, err := crroute.FromSandbox(sandbox)
 	if err != nil {
-		logger.Error(err, "failed to project gateway route", "namespace", key.Namespace, "name", key.Name)
+		logger.Error(err, "failed to project gateway route", "namespace", sandbox.Namespace, "name", sandbox.Name)
 		return
 	}
 	sandboxroute.LogMutation(logger, "upsert", route, h.registry.Upsert(route))
@@ -91,6 +88,12 @@ func (h *routeEventHandler) onDelete(ctx context.Context, obj any) {
 	var deletion sandboxroute.Route
 	switch value := obj.(type) {
 	case *agentsv1alpha1.Sandbox:
+		if value == nil || value.ResourceVersion == "" {
+			return
+		}
+		if !utils.IsSandboxDelivered(value) && !utils.IsReservedFailedSandbox(value.Labels) {
+			return
+		}
 		// Normal deletes retain the Kubernetes resource version.
 		deletion = sandboxroute.Route{
 			Namespace:       value.Namespace,

@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	agentsruntime "github.com/openkruise/agents/pkg/utils/runtime"
 )
 
@@ -62,10 +63,7 @@ func IsIDTokenRequested(sbx *agentsv1alpha1.Sandbox) bool {
 // requested", letting callers short-circuit the issuance path without paying
 // any issuer cost.
 func IsAccessTokenRequested(sbx *agentsv1alpha1.Sandbox) bool {
-	if sbx == nil {
-		return false
-	}
-	return sbx.GetAnnotations()[AnnotationEnableJwtAuth] == agentsv1alpha1.True
+	return sandboxobservation.RequiresTrafficAuth(sbx)
 }
 
 // ExtractSecurityMetadata returns a map containing only the sandbox annotations

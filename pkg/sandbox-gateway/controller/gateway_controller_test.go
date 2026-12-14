@@ -37,6 +37,7 @@ import (
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/jwtauth"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/registry"
+	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/sessionservice/kubernetes"
 )
 
@@ -102,30 +103,42 @@ func TestAddJWTAuthManager(t *testing.T) {
 }
 
 func TestRouteEventHandlerObjectLifecycle(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	handler, routeRegistry := newHandler()
 
-	sandbox := testSandbox("ns", "sandbox", "uid", "10", "")
+	const id = "short-id"
+	sandbox := testSandbox("ns", "sandbox", "uid", "10", id)
+	sandbox.Annotations[identity.AnnotationEnableJwtAuth] = agentsv1alpha1.True
+	undelivered := sandbox.DeepCopy()
+	delete(undelivered.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
+	handler.onObject(ctx, undelivered)
+	_, found := routeRegistry.Get(id)
+	require.False(t, found, "an unlabeled sandbox must not publish a route")
+
+	undelivered.Labels[agentsv1alpha1.LabelSandboxIsClaimed] = agentsv1alpha1.False
+	handler.onObject(ctx, undelivered)
+	_, found = routeRegistry.Get(id)
+	require.False(t, found, "a pool sandbox must not publish a route")
+
 	handler.onObject(ctx, sandbox)
-	route, found := routeRegistry.Get("ns--sandbox")
+	route, found := routeRegistry.Get(id)
 	require.True(t, found)
 	assert.Equal(t, "10", route.ResourceVersion)
+	assert.True(t, route.RequireTrafficAuth)
+
+	undelivered.ResourceVersion = "11"
+	handler.onDelete(ctx, undelivered)
+	_, found = routeRegistry.Get(id)
+	require.True(t, found, "a delete for an undelivered sandbox must not remove the route")
 
 	updated := sandbox.DeepCopy()
 	updated.ResourceVersion = "11"
 	updated.Status.Phase = agentsv1alpha1.SandboxPaused
 	handler.onObject(ctx, updated)
-	route, found = routeRegistry.Get("ns--sandbox")
+	route, found = routeRegistry.Get(id)
 	require.True(t, found)
 	assert.Equal(t, "11", route.ResourceVersion)
-	assert.NotEqual(t, string(agentsv1alpha1.SandboxRunning), route.State)
-
-	authSandbox := testSandbox("ns", "auth", "uid-auth", "1", "short-auth")
-	authSandbox.Annotations[identity.AnnotationEnableJwtAuth] = agentsv1alpha1.True
-	handler.onObject(ctx, authSandbox)
-	route, found = routeRegistry.Get("short-auth")
-	require.True(t, found)
-	assert.True(t, route.RequireTrafficAuth)
+	assert.Equal(t, sandboxstate.Paused, route.State)
 }
 
 func TestRouteEventHandlerDeletionSignals(t *testing.T) {
@@ -157,6 +170,18 @@ func TestRouteEventHandlerDeletionSignals(t *testing.T) {
 				retained := current.DeepCopy()
 				retained.ResourceVersion = "21"
 				retained.Labels[agentsv1alpha1.LabelSandboxReservedFailed] = agentsv1alpha1.True
+				handler.onObject(ctx, retained)
+			},
+			replayRV: "21",
+			newerRV:  "22",
+		},
+		{
+			name:      "undelivered retained failure withdraws a previously published route",
+			currentRV: "20",
+			signal: func(handler *routeEventHandler, ctx context.Context, current *agentsv1alpha1.Sandbox) {
+				retained := current.DeepCopy()
+				retained.ResourceVersion = "21"
+				retained.Labels = map[string]string{agentsv1alpha1.LabelSandboxReservedFailed: agentsv1alpha1.True}
 				handler.onObject(ctx, retained)
 			},
 			replayRV: "21",
@@ -235,6 +260,23 @@ func TestRouteEventHandlerDiscardsInvalidEvents(t *testing.T) {
 			name: "onObject discards non-sandbox object",
 			event: func(handler *routeEventHandler, ctx context.Context) {
 				handler.onObject(ctx, "not-a-sandbox")
+			},
+		},
+		{
+			name: "onObject and onDelete discard a nil sandbox",
+			event: func(handler *routeEventHandler, ctx context.Context) {
+				var sandbox *agentsv1alpha1.Sandbox
+				handler.onObject(ctx, sandbox)
+				handler.onDelete(ctx, sandbox)
+			},
+		},
+		{
+			name: "retained failure without a resource version does not withdraw a route",
+			event: func(handler *routeEventHandler, ctx context.Context) {
+				retained := testSandbox("ns", "sandbox", "uid", "", "")
+				retained.Labels = map[string]string{agentsv1alpha1.LabelSandboxReservedFailed: agentsv1alpha1.True}
+				handler.onObject(ctx, retained)
+				handler.onDelete(ctx, retained)
 			},
 		},
 		{
@@ -356,7 +398,7 @@ func newHandler() (*routeEventHandler, *registry.Registry) {
 }
 
 func testSandbox(namespace, name, uid, resourceVersion, id string) *agentsv1alpha1.Sandbox {
-	objectLabels := map[string]string{}
+	objectLabels := map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True}
 	if id != "" {
 		objectLabels[agentsv1alpha1.LabelSandboxID] = id
 	}

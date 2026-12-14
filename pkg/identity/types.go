@@ -19,7 +19,11 @@ limitations under the License.
 // an identity provider service that issues tokens via HTTPS (enterprise deployment).
 package identity
 
-import "time"
+import (
+	"time"
+
+	"github.com/openkruise/agents/pkg/sandboxobservation"
+)
 
 // TokenType represents the type of token being requested.
 type TokenType string
@@ -67,13 +71,12 @@ const (
 	// token. An annotation is used instead of a label so the value is free of
 	// the 63-char / DNS-label constraints and can express richer content.
 	AnnotationAgentName = SecurityMetadataPrefix + "agent-name"
-	// AnnotationEnableJwtAuth is the sandbox Annotation Key whose value "true"
-	// opts the sandbox into the JWT traffic-token issuance path. Unlike
-	// AnnotationAgentName (which carries a meaningful agent name), this is a pure
-	// boolean toggle: the traffic token is minted during claim or clone only when
-	// this annotation equals exactly "true". Any other value (including "1" or
-	// "True") leaves the sandbox out of the issuance path.
-	AnnotationEnableJwtAuth = SecurityMetadataPrefix + "enable-jwt-auth"
+	// AnnotationEnableJwtAuth is the identity package alias of
+	// sandboxobservation.AnnotationEnableJWTAuth, the sandbox Annotation Key
+	// that opts the sandbox into the JWT traffic-token issuance path. The
+	// traffic token is minted during claim or clone only when the sandbox
+	// opts in; sandboxobservation defines the accepted values.
+	AnnotationEnableJwtAuth = sandboxobservation.AnnotationEnableJWTAuth
 )
 
 // TokenRequest represents a request to issue an identity-aware access token.

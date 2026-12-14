@@ -21,149 +21,48 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/proxy"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandboxroute"
+	"github.com/openkruise/agents/pkg/sandboxstate"
 )
 
-func newManagerRouteTestSandbox(namespace, name string) *agentsv1alpha1.Sandbox {
-	return &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace:       namespace,
-			Name:            name,
-			UID:             types.UID("uid-" + name),
-			ResourceVersion: "10",
-			Labels:          map[string]string{"env": "prod"},
-			Annotations: map[string]string{
-				agentsv1alpha1.AnnotationOwner:              "owner-a",
-				agentsv1alpha1.AnnotationRuntimeAccessToken: "secret-token",
-			},
-		},
-		Status: agentsv1alpha1.SandboxStatus{
-			Phase:   agentsv1alpha1.SandboxRunning,
-			PodInfo: agentsv1alpha1.PodInfo{PodIP: "10.0.0.1"},
-			Conditions: []metav1.Condition{{
-				Type:   string(agentsv1alpha1.SandboxConditionReady),
-				Status: metav1.ConditionTrue,
-			}},
-		},
-	}
-}
-
-func newRouteTestManager(t *testing.T) *SandboxManager {
-	t.Helper()
-	return &SandboxManager{
-		proxy: proxy.NewServer(config.InitOptions(config.SandboxManagerOptions{})),
-	}
-}
-
-func TestSandboxManagerHandleSandboxRouteEventDiscards(t *testing.T) {
-	tests := []struct {
-		name  string
-		event func() infra.SandboxRouteEvent
-	}{
-		{
-			name:  "empty event is discarded",
-			event: func() infra.SandboxRouteEvent { return infra.SandboxRouteEvent{} },
-		},
-		{
-			name: "sandbox failing projection is discarded",
-			event: func() infra.SandboxRouteEvent {
-				invalid := newManagerRouteTestSandbox("team-a", "sandbox")
-				invalid.UID = ""
-				return infra.SandboxRouteEvent{Sandbox: sandboxcr.AsSandbox(invalid, nil)}
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			manager := newRouteTestManager(t)
-
-			manager.handleSandboxRouteEvent(t.Context(), tt.event())
-
-			_, present := manager.proxy.LoadRoute("team-a--sandbox")
-			assert.False(t, present)
-		})
-	}
+func TestSandboxManagerHandleSandboxRouteEventDiscardsEmpty(t *testing.T) {
+	manager := &SandboxManager{}
+	manager.handleSandboxRouteEvent(t.Context(), sandboxroute.Event{})
 }
 
 func TestSandboxManagerHandleSandboxRouteEvent(t *testing.T) {
-	manager := newRouteTestManager(t)
-	sandbox := newManagerRouteTestSandbox("team-a", "sandbox")
-	id := "team-a--sandbox"
+	for _, tt := range []struct {
+		name     string
+		deleteRV string
+		replayRV string
+	}{
+		{name: "versioned delete fences the event version", deleteRV: "11", replayRV: "11"},
+		{name: "key-only delete fences the stored version", replayRV: "10"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			manager := &SandboxManager{proxy: proxy.NewServer(config.InitOptions(config.SandboxManagerOptions{}))}
+			route := sandboxroute.Route{
+				ID: "opaque-id", Namespace: "team-a", Name: "sandbox", UID: "uid-a", ResourceVersion: "10",
+				IP: "10.0.0.1", State: sandboxstate.Running, Owner: "owner-a",
+			}
+			manager.handleSandboxRouteEvent(t.Context(), sandboxroute.Event{Upsert: &route})
+			stored, present := manager.proxy.LoadRoute(route.ID)
+			require.True(t, present)
+			assert.Equal(t, route, stored)
 
-	manager.handleSandboxRouteEvent(t.Context(), infra.SandboxRouteEvent{
-		Sandbox: sandboxcr.AsSandbox(sandbox, nil),
-	})
-	route, present := manager.proxy.LoadRoute(id)
-	require.True(t, present)
-	assert.Equal(t, sandbox.ResourceVersion, route.ResourceVersion)
+			manager.handleSandboxRouteEvent(t.Context(), sandboxroute.Event{Delete: &sandboxroute.Route{
+				Namespace: route.Namespace, Name: route.Name, ResourceVersion: tt.deleteRV,
+			}})
+			_, present = manager.proxy.LoadRoute(route.ID)
+			require.False(t, present)
 
-	updated := sandbox.DeepCopy()
-	updated.ResourceVersion = "12"
-	manager.handleSandboxRouteEvent(t.Context(), infra.SandboxRouteEvent{
-		Sandbox: sandboxcr.AsSandbox(updated, nil),
-	})
-	route, present = manager.proxy.LoadRoute(id)
-	require.True(t, present)
-	assert.Equal(t, updated.ResourceVersion, route.ResourceVersion)
-
-	terminating := updated.DeepCopy()
-	terminating.ResourceVersion = "13"
-	now := metav1.Now()
-	terminating.DeletionTimestamp = &now
-	manager.handleSandboxRouteEvent(t.Context(), infra.SandboxRouteEvent{
-		Sandbox: sandboxcr.AsSandbox(terminating, nil),
-	})
-	_, present = manager.proxy.LoadRoute(id)
-	assert.False(t, present)
-
-	manager.handleSandboxRouteEvent(t.Context(), infra.SandboxRouteEvent{
-		Delete: &sandboxroute.Route{
-			Namespace:       sandbox.Namespace,
-			Name:            sandbox.Name,
-			ResourceVersion: "14",
-		},
-	})
-	terminating.ResourceVersion = "14"
-	terminating.DeletionTimestamp = nil
-	manager.handleSandboxRouteEvent(t.Context(), infra.SandboxRouteEvent{
-		Sandbox: sandboxcr.AsSandbox(terminating, nil),
-	})
-	_, present = manager.proxy.LoadRoute(id)
-	assert.False(t, present)
-}
-
-func TestSandboxManagerHandleKeyOnlyTombstoneDelete(t *testing.T) {
-	manager := newRouteTestManager(t)
-	sandbox := newManagerRouteTestSandbox("team-a", "sandbox")
-	id := "team-a--sandbox"
-
-	manager.handleSandboxRouteEvent(t.Context(), infra.SandboxRouteEvent{
-		Sandbox: sandboxcr.AsSandbox(sandbox, nil),
-	})
-	_, present := manager.proxy.LoadRoute(id)
-	require.True(t, present)
-
-	manager.handleSandboxRouteEvent(t.Context(), infra.SandboxRouteEvent{
-		Delete: &sandboxroute.Route{
-			Namespace: sandbox.Namespace,
-			Name:      sandbox.Name,
-		},
-	})
-	_, present = manager.proxy.LoadRoute(id)
-	assert.False(t, present)
-
-	manager.handleSandboxRouteEvent(t.Context(), infra.SandboxRouteEvent{
-		Sandbox: sandboxcr.AsSandbox(sandbox.DeepCopy(), nil),
-	})
-	_, present = manager.proxy.LoadRoute(id)
-	assert.False(t, present, "the removed record RV must become the deletion fence")
+			route.ResourceVersion = tt.replayRV
+			manager.handleSandboxRouteEvent(t.Context(), sandboxroute.Event{Upsert: &route})
+			_, present = manager.proxy.LoadRoute(route.ID)
+			assert.False(t, present, "replaying the fenced version must not restore the route")
+		})
+	}
 }

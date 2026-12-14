@@ -37,7 +37,9 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/utils"
+
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/logs"
 	"github.com/openkruise/agents/pkg/utils/runtime"
@@ -81,7 +83,7 @@ func (b *InfraBuilder) WithAPIReader(reader client.Reader) *InfraBuilder {
 	return b
 }
 
-func (b *InfraBuilder) WithRouteReader(reader infra.RouteReader) *InfraBuilder {
+func (b *InfraBuilder) WithRouteReader(reader sandboxroute.Reader) *InfraBuilder {
 	b.instance.Routes = reader
 	return b
 }
@@ -101,7 +103,7 @@ func (b *InfraBuilder) Build() infra.Infrastructure {
 type Infra struct {
 	Cache     cache.Provider
 	APIReader client.Reader
-	Routes    infra.RouteReader
+	Routes    sandboxroute.Reader
 
 	// RuntimeTLSBundle is the client TLS bundle for reaching TLS-capable
 	// agent-runtimes; nil disables runtime TLS for this manager, so every
@@ -451,7 +453,7 @@ func (i *Infra) SelectSandboxes(ctx context.Context, opts infra.SelectSandboxesO
 func (i *Infra) asSandboxes(objects []*v1alpha1.Sandbox) []infra.Sandbox {
 	var sandboxes = make([]infra.Sandbox, 0, len(objects))
 	for _, obj := range objects {
-		if !expectations.ResourceVersionExpectationSatisfied(obj) {
+		if !utils.IsSandboxDelivered(obj) || !expectations.ResourceVersionExpectationSatisfied(obj) {
 			continue
 		}
 		sandboxes = append(sandboxes, AsSandbox(obj, i.Cache))
@@ -488,11 +490,6 @@ type claimedSandboxLookup struct {
 	hasRoute             bool
 }
 
-// errSandboxReservedFailed marks a claimed sandbox the backend retains only for
-// post-failure debugging. Such a sandbox is invisible to callers, so a lookup
-// reports it as a definitive miss instead of polling for cache propagation.
-var errSandboxReservedFailed = errors.New("sandbox is reserved after failure")
-
 // readClaimedSandbox reads the informer cache once and records a hit. When the
 // read fails after the caller's context ends, the caller's context error takes
 // precedence over the cache error.
@@ -505,7 +502,10 @@ func (i *Infra) readClaimedSandbox(ctx context.Context, opts infra.GetSandboxOpt
 		return err
 	}
 	if utils.IsReservedFailedSandbox(got.Labels) {
-		return fmt.Errorf("%w: %s", errSandboxReservedFailed, opts.SandboxID)
+		return fmt.Errorf("%w: sandbox %s is reserved after failure", infra.ErrSandboxNotFound, opts.SandboxID)
+	}
+	if !utils.IsSandboxDelivered(got) {
+		return fmt.Errorf("%w: sandbox %s has not been delivered", infra.ErrSandboxNotFound, opts.SandboxID)
 	}
 
 	lookup.sandbox = got
@@ -522,7 +522,7 @@ func (i *Infra) readClaimedSandbox(ctx context.Context, opts infra.GetSandboxOpt
 func (i *Infra) lookupSandbox(ctx context.Context, opts infra.GetSandboxOptions) (claimedSandboxLookup, error) {
 	var lookup claimedSandboxLookup
 	err := i.readClaimedSandbox(ctx, opts, &lookup)
-	if err == nil || errors.Is(err, cache.ErrSandboxIDAmbiguous) || errors.Is(err, errSandboxReservedFailed) {
+	if err == nil || errors.Is(err, cache.ErrSandboxIDAmbiguous) || errors.Is(err, infra.ErrSandboxNotFound) {
 		return lookup, err
 	}
 	if errors.Is(err, cache.ErrSandboxNotFound) && !lookup.observeRoute(i.Routes, opts.SandboxID) {
@@ -555,7 +555,7 @@ func (i *Infra) pollClaimedSandbox(ctx context.Context, opts infra.GetSandboxOpt
 // observeRoute retains the newest route resourceVersion seen during lookup.
 // A route disappearing while the informer catches up must not erase evidence
 // that the cache-hit object is stale.
-func (l *claimedSandboxLookup) observeRoute(reader infra.RouteReader, sandboxID string) bool {
+func (l *claimedSandboxLookup) observeRoute(reader sandboxroute.Reader, sandboxID string) bool {
 	if reader == nil {
 		return l.hasRoute
 	}
@@ -604,7 +604,7 @@ func (i *Infra) getSandboxFromAPIReader(ctx context.Context, original *v1alpha1.
 		}
 		return nil, err
 	}
-	if fresh.GetLabels()[v1alpha1.LabelSandboxIsClaimed] != v1alpha1.True {
+	if !utils.IsSandboxDelivered(fresh) {
 		return nil, fmt.Errorf("%w: %s", cache.ErrSandboxNotFound, sandboxID)
 	}
 	if sandboxid.Resolve(fresh) != sandboxID {
@@ -655,7 +655,7 @@ func (i *Infra) getSandboxObservation(ctx context.Context, opts infra.GetSandbox
 
 func wrapGetSandboxError(err error) error {
 	switch {
-	case errors.Is(err, cache.ErrSandboxNotFound), errors.Is(err, errSandboxReservedFailed):
+	case errors.Is(err, cache.ErrSandboxNotFound):
 		return fmt.Errorf("%w: %w", infra.ErrSandboxNotFound, err)
 	case errors.Is(err, cache.ErrSandboxIDAmbiguous):
 		return fmt.Errorf("%w: %w", infra.ErrSandboxIDAmbiguous, err)

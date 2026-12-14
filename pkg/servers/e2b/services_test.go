@@ -43,6 +43,7 @@ import (
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/cache"
+	crroute "github.com/openkruise/agents/pkg/controller/sandbox/route"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/proxy"
@@ -50,7 +51,6 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
-	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
@@ -2302,7 +2302,7 @@ func TestDeleteSandbox_StalePendingCacheUsesRunningAPIObject(t *testing.T) {
 
 	infraInstance := controller.manager.GetInfra().(*sandboxcr.Infra)
 	infraInstance.Cache = &fixedClaimedSandboxCache{Provider: infraInstance.Cache, sandbox: stale}
-	route, err := sandboxroute.RouteFromSandbox(fresh)
+	route, err := crroute.FromSandbox(fresh)
 	require.NoError(t, err)
 	infraInstance.Routes.(*proxy.Server).SetRoute(route)
 
