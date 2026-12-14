@@ -477,7 +477,11 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		}
 	case agentsv1alpha1.SandboxRecycling:
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxRecycled)
-		requeueAfter, err = r.getControl(args.Pod).EnsureSandboxRecycled(ctx, args)
+		var recycleRequeue time.Duration
+		recycleRequeue, err = r.getControl(args.Pod).EnsureSandboxRecycled(ctx, args)
+		// Keep the timer requeue from checkTimers: a retained failed recycle
+		// waits for its ShutdownTime while EnsureSandboxRecycled returns 0.
+		requeueAfter = earlierRequeue(requeueAfter, recycleRequeue)
 		tracing.EndSpan(ctx, span, err)
 	default:
 		klog.FromContext(ctx).Info("sandbox status phase is invalid", "sandbox", klog.KObj(box), "phase", box.Status.Phase)

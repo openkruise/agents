@@ -19,6 +19,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -79,6 +80,8 @@ func newTestRecycleControl(t *testing.T, objs []client.Object, recycler SandboxR
 }
 
 func TestEnsureSandboxRecycled(t *testing.T) {
+	fixedShutdownTime := metav1.NewTime(time.Now().Add(3 * time.Minute).Truncate(time.Second))
+	laterClaimShutdownTime := metav1.NewTime(time.Now().Add(2 * time.Hour).Truncate(time.Second))
 	readyPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
 		Status: corev1.PodStatus{
@@ -107,6 +110,12 @@ func TestEnsureSandboxRecycled(t *testing.T) {
 		expectShutdownTime  bool
 		expectDeleted       bool
 		expectCSIWrite      bool
+		expectNoEvent       bool
+		// expectShutdownWithin bounds the stored ShutdownTime from now.
+		expectShutdownWithin time.Duration
+		// expectUntouched asserts no requeue, no event, no deletion and an
+		// unchanged ShutdownTime.
+		expectUntouched bool
 	}{
 		{
 			name:               "missing sandbox-pool label - recycle failed",
@@ -873,6 +882,207 @@ func TestEnsureSandboxRecycled(t *testing.T) {
 			expectCondReason: agentsv1alpha1.SandboxRecyclingReasonStarted,
 		},
 		{
+			name:               "already failed with retain-on-failure - pod Failed - no-op",
+			recycler:           &mockSandboxRecycler{},
+			recycleTimeout:     60 * time.Second,
+			recycleGracePeriod: 10 * time.Second,
+			box: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox",
+					Namespace: "default",
+					Labels: map[string]string{
+						agentsv1alpha1.LabelSandboxPool: "test-pool",
+					},
+					Annotations: map[string]string{
+						agentsv1alpha1.AnnotationCleanupRetainOnFailure: "5m",
+					},
+				},
+				Spec: agentsv1alpha1.SandboxSpec{ShutdownTime: &fixedShutdownTime},
+			},
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
+				Status:     corev1.PodStatus{Phase: corev1.PodFailed},
+			},
+			sbs: &agentsv1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-pool", Namespace: "default"},
+				Spec:       agentsv1alpha1.SandboxSetSpec{Replicas: 1},
+			},
+			newStatus: &agentsv1alpha1.SandboxStatus{
+				Phase: agentsv1alpha1.SandboxRecycling,
+				Conditions: []metav1.Condition{
+					{
+						Type:               string(agentsv1alpha1.SandboxConditionRecycling),
+						Status:             metav1.ConditionFalse,
+						Reason:             agentsv1alpha1.SandboxRecyclingReasonFailed,
+						Message:            "pod entered terminal phase Failed during recycle",
+						LastTransitionTime: metav1.Now(),
+					},
+				},
+			},
+			expectCondReason: agentsv1alpha1.SandboxRecyclingReasonFailed,
+			expectUntouched:  true,
+		},
+		{
+			name:               "already timed out with retain-on-failure - sandboxset gone - no-op",
+			recycler:           &mockSandboxRecycler{},
+			recycleTimeout:     60 * time.Second,
+			recycleGracePeriod: 10 * time.Second,
+			box: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox",
+					Namespace: "default",
+					Labels: map[string]string{
+						agentsv1alpha1.LabelSandboxPool: "test-pool",
+					},
+					Annotations: map[string]string{
+						agentsv1alpha1.AnnotationCleanupRetainOnFailure: "5m",
+					},
+				},
+				Spec: agentsv1alpha1.SandboxSpec{ShutdownTime: &fixedShutdownTime},
+			},
+			pod: readyPod,
+			newStatus: &agentsv1alpha1.SandboxStatus{
+				Phase: agentsv1alpha1.SandboxRecycling,
+				Conditions: []metav1.Condition{
+					{
+						Type:               string(agentsv1alpha1.SandboxConditionRecycling),
+						Status:             metav1.ConditionFalse,
+						Reason:             agentsv1alpha1.SandboxRecyclingReasonTimeout,
+						LastTransitionTime: metav1.Now(),
+					},
+				},
+			},
+			expectCondReason: agentsv1alpha1.SandboxRecyclingReasonTimeout,
+			expectUntouched:  true,
+		},
+		{
+			name:               "already succeeded - sandboxset gone - no-op",
+			recycler:           &mockSandboxRecycler{},
+			recycleTimeout:     60 * time.Second,
+			recycleGracePeriod: 10 * time.Second,
+			box: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox",
+					Namespace: "default",
+					Labels: map[string]string{
+						agentsv1alpha1.LabelSandboxPool: "test-pool",
+					},
+				},
+				Spec: agentsv1alpha1.SandboxSpec{ShutdownTime: &fixedShutdownTime},
+			},
+			pod: readyPod,
+			newStatus: &agentsv1alpha1.SandboxStatus{
+				Phase: agentsv1alpha1.SandboxRecycling,
+				Conditions: []metav1.Condition{
+					{
+						Type:               string(agentsv1alpha1.SandboxConditionRecycling),
+						Status:             metav1.ConditionTrue,
+						Reason:             agentsv1alpha1.SandboxRecyclingReasonSucceeded,
+						LastTransitionTime: metav1.Now(),
+					},
+				},
+			},
+			expectCondReason: agentsv1alpha1.SandboxRecyclingReasonSucceeded,
+			expectUntouched:  true,
+		},
+		{
+			name:               "already failed - earlier delete failed - delete retried without event",
+			recycler:           &mockSandboxRecycler{},
+			recycleTimeout:     60 * time.Second,
+			recycleGracePeriod: 10 * time.Second,
+			box: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox",
+					Namespace: "default",
+				},
+			},
+			pod: readyPod,
+			newStatus: &agentsv1alpha1.SandboxStatus{
+				Phase: agentsv1alpha1.SandboxRecycling,
+				Conditions: []metav1.Condition{
+					{
+						Type:               string(agentsv1alpha1.SandboxConditionRecycling),
+						Status:             metav1.ConditionFalse,
+						Reason:             agentsv1alpha1.SandboxRecyclingReasonFailed,
+						Message:            "sandbox test-sandbox has no sandbox-pool label",
+						LastTransitionTime: metav1.Now(),
+					},
+				},
+			},
+			expectCondReason: agentsv1alpha1.SandboxRecyclingReasonFailed,
+			expectDeleted:    true,
+			expectNoEvent:    true,
+		},
+		{
+			name:               "already timed out - earlier shutdown patch failed - ShutdownTime set without event",
+			recycler:           &mockSandboxRecycler{},
+			recycleTimeout:     60 * time.Second,
+			recycleGracePeriod: 10 * time.Second,
+			box: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox",
+					Namespace: "default",
+					Labels: map[string]string{
+						agentsv1alpha1.LabelSandboxPool: "test-pool",
+					},
+					Annotations: map[string]string{
+						agentsv1alpha1.AnnotationCleanupRetainOnFailure: "5m",
+					},
+				},
+			},
+			pod: readyPod,
+			newStatus: &agentsv1alpha1.SandboxStatus{
+				Phase: agentsv1alpha1.SandboxRecycling,
+				Conditions: []metav1.Condition{
+					{
+						Type:               string(agentsv1alpha1.SandboxConditionRecycling),
+						Status:             metav1.ConditionFalse,
+						Reason:             agentsv1alpha1.SandboxRecyclingReasonTimeout,
+						LastTransitionTime: metav1.Now(),
+					},
+				},
+			},
+			expectCondReason:   agentsv1alpha1.SandboxRecyclingReasonTimeout,
+			expectRequeue:      true,
+			expectShutdownTime: true,
+			expectNoEvent:      true,
+		},
+		{
+			name:               "already failed - earlier shutdown patch failed, later claim deadline left - deadline brought forward",
+			recycler:           &mockSandboxRecycler{},
+			recycleTimeout:     60 * time.Second,
+			recycleGracePeriod: 10 * time.Second,
+			box: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox",
+					Namespace: "default",
+					Labels: map[string]string{
+						agentsv1alpha1.LabelSandboxPool: "test-pool",
+					},
+					Annotations: map[string]string{
+						agentsv1alpha1.AnnotationCleanupRetainOnFailure: "5m",
+					},
+				},
+				Spec: agentsv1alpha1.SandboxSpec{ShutdownTime: &laterClaimShutdownTime},
+			},
+			pod: readyPod,
+			newStatus: &agentsv1alpha1.SandboxStatus{
+				Phase: agentsv1alpha1.SandboxRecycling,
+				Conditions: []metav1.Condition{
+					{
+						Type:               string(agentsv1alpha1.SandboxConditionRecycling),
+						Status:             metav1.ConditionFalse,
+						Reason:             agentsv1alpha1.SandboxRecyclingReasonFailed,
+						LastTransitionTime: metav1.Now(),
+					},
+				},
+			},
+			expectCondReason:     agentsv1alpha1.SandboxRecyclingReasonFailed,
+			expectRequeue:        true,
+			expectShutdownWithin: 5 * time.Minute,
+			expectNoEvent:        true,
+		},
+		{
 			name:               "unknown condition reason - no-op",
 			recycler:           &mockSandboxRecycler{},
 			recycleTimeout:     60 * time.Second,
@@ -1074,8 +1284,26 @@ func TestEnsureSandboxRecycled(t *testing.T) {
 			control, fakeClient := newTestRecycleControl(t, objs, tt.recycler, tt.recycleTimeout, tt.recycleGracePeriod)
 			control.config.CSIResetSignalDir = tt.csiResetSignalDir
 
+			origShutdownTime := tt.box.Spec.ShutdownTime.DeepCopy()
 			args := EnsureFuncArgs{Pod: tt.pod, Box: tt.box, NewStatus: tt.newStatus}
 			requeue, err := control.ensureSandboxRecycled(context.TODO(), args)
+
+			if tt.expectNoEvent || tt.expectUntouched {
+				assert.Empty(t, control.recorder.(*record.FakeRecorder).Events, "expected no event")
+			}
+			if tt.expectShutdownWithin > 0 {
+				stored := &agentsv1alpha1.Sandbox{}
+				require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{Name: tt.box.Name, Namespace: tt.box.Namespace}, stored))
+				require.NotNil(t, stored.Spec.ShutdownTime)
+				assert.False(t, stored.Spec.ShutdownTime.After(time.Now().Add(tt.expectShutdownWithin)), "ShutdownTime %v is later than %v from now", stored.Spec.ShutdownTime, tt.expectShutdownWithin)
+			}
+			if tt.expectUntouched {
+				assert.Zero(t, requeue)
+				stored := &agentsv1alpha1.Sandbox{}
+				require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{Name: tt.box.Name, Namespace: tt.box.Namespace}, stored))
+				require.NotNil(t, stored.Spec.ShutdownTime)
+				assert.True(t, origShutdownTime.Equal(stored.Spec.ShutdownTime), "ShutdownTime changed: %v -> %v", origShutdownTime, stored.Spec.ShutdownTime)
+			}
 
 			if tt.expectCSIWrite {
 				assert.Positive(t, csiWriteCalls, "expected CSI reset signal to be written")
@@ -1114,6 +1342,70 @@ func TestEnsureSandboxRecycled(t *testing.T) {
 				err := fakeClient.Get(context.TODO(), types.NamespacedName{Name: tt.box.Name, Namespace: tt.box.Namespace}, &agentsv1alpha1.Sandbox{})
 				assert.True(t, apierrors.IsNotFound(err), "expected sandbox to be deleted")
 			}
+		})
+	}
+}
+
+// TestEnsureSandboxRecycledStaleRetryKeepsDeadline checks that a cleanup retry
+// reconciled from a stale cached Sandbox cannot postpone a ShutdownTime that an
+// earlier retry already wrote.
+func TestEnsureSandboxRecycledStaleRetryKeepsDeadline(t *testing.T) {
+	laterClaimShutdownTime := metav1.NewTime(time.Now().Add(2 * time.Hour).Truncate(time.Second))
+	tests := []struct {
+		name         string
+		shutdownTime *metav1.Time
+	}{
+		{name: "shutdown time missing"},
+		{name: "later claim deadline", shutdownTime: &laterClaimShutdownTime},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox",
+					Namespace: "default",
+					UID:       types.UID("test-sandbox-uid"),
+					Annotations: map[string]string{
+						agentsv1alpha1.AnnotationCleanupRetainOnFailure: "5m",
+					},
+				},
+				Spec: agentsv1alpha1.SandboxSpec{ShutdownTime: tt.shutdownTime},
+			}
+			control, fakeClient := newTestRecycleControl(t, []client.Object{box}, &mockSandboxRecycler{}, 0, 0)
+			t.Cleanup(func() { ResourceVersionExpectations.Delete(box) })
+			newFailedStatus := func() *agentsv1alpha1.SandboxStatus {
+				return &agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxRecycling,
+					Conditions: []metav1.Condition{{
+						Type:               string(agentsv1alpha1.SandboxConditionRecycling),
+						Status:             metav1.ConditionFalse,
+						Reason:             agentsv1alpha1.SandboxRecyclingReasonFailed,
+						LastTransitionTime: metav1.Now(),
+					}},
+				}
+			}
+			key := types.NamespacedName{Name: box.Name, Namespace: box.Namespace}
+			cached := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, fakeClient.Get(context.TODO(), key, cached))
+			stale := cached.DeepCopy()
+
+			requeue, err := control.ensureSandboxRecycled(context.TODO(), EnsureFuncArgs{Box: cached, NewStatus: newFailedStatus()})
+			require.NoError(t, err)
+			assert.Positive(t, requeue)
+			written := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, fakeClient.Get(context.TODO(), key, written))
+			require.NotNil(t, written.Spec.ShutdownTime)
+			isSatisfied, _ := ResourceVersionExpectations.IsSatisfied(stale)
+			assert.False(t, isSatisfied, "the stale Sandbox must wait for the written resource version")
+
+			// A second retry from the stale view must not move the deadline.
+			_, err = control.ensureSandboxRecycled(context.TODO(), EnsureFuncArgs{Box: stale, NewStatus: newFailedStatus()})
+			require.Error(t, err)
+			assert.True(t, apierrors.IsConflict(errors.Unwrap(err)), "expected a conflict, got %v", err)
+			stored := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, fakeClient.Get(context.TODO(), key, stored))
+			assert.True(t, written.Spec.ShutdownTime.Equal(stored.Spec.ShutdownTime), "ShutdownTime moved: %v -> %v", written.Spec.ShutdownTime, stored.Spec.ShutdownTime)
 		})
 	}
 }
