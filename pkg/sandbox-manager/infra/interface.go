@@ -252,9 +252,9 @@ var ErrSandboxIDAmbiguous = errors.New("sandbox ID is ambiguous")
 type Infrastructure interface {
 	Run(ctx context.Context) error // Starts the infrastructure
 	Stop(ctx context.Context)      // Stops the infrastructure
-	// HasTemplate returns (false, nil) for a definitive miss and reports lookup failures.
+	// HasTemplate may wait for backend visibility and must honor ctx cancellation.
 	HasTemplate(ctx context.Context, opts HasTemplateOptions) (bool, error)
-	// HasCheckpoint returns (false, nil) for a definitive miss and reports lookup failures.
+	// HasCheckpoint may wait for backend visibility and must honor ctx cancellation.
 	HasCheckpoint(ctx context.Context, opts HasCheckpointOptions) (bool, error)
 	GetCache() cache.Provider // Get the CacheProvider for the infra
 	GetSandboxRouteSource() SandboxRouteSource

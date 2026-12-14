@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -1351,6 +1352,7 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 		expectedErrorCode      errors.ErrorCode
 		postCheck              func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx infra.Sandbox)
 		errorCheck             func(t *testing.T, client ctrlclient.Client)
+		useSynctest            bool
 	}{
 		{
 			name: "successful clone assigns identity from clone UID",
@@ -1387,11 +1389,13 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 			opts: infra.CloneSandboxOptions{
 				User:             user,
 				CheckPointID:     "non-existent-checkpoint",
+				CloneTimeout:     10 * time.Second,
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			setupResources:    false,
 			expectError:       "checkpoint",
-			expectedErrorCode: errors.ErrorInternal,
+			expectedErrorCode: errors.ErrorNotFound,
+			useSynctest:       true,
 		},
 		{
 			name: "explicit name collision returns conflict",
@@ -1531,11 +1535,21 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 				ctx = context.WithValue(ctx, sbxOverrideKey{}, tt.sbxOverride)
 			}
 
-			tt.opts.CloneTimeout = 100 * time.Millisecond
+			if tt.opts.CloneTimeout == 0 {
+				tt.opts.CloneTimeout = 100 * time.Millisecond
+			}
 			// Call CloneSandbox
 			claimBefore := resultCounterSum(t, sandboxClaimTotal, "default", "success") + resultCounterSum(t, sandboxClaimTotal, "", "failure") + resultCounterSum(t, sandboxClaimTotal, "default", "failure")
 			creationBefore := resultCounterSum(t, sandboxCreateTotal, "default", "success")
-			sbx, err := manager.CloneSandbox(ctx, CloneSandboxOptions{Infra: tt.opts})
+			var sbx infra.Sandbox
+			var err error
+			if tt.useSynctest {
+				synctest.Test(t, func(t *testing.T) {
+					sbx, err = manager.CloneSandbox(ctx, CloneSandboxOptions{Infra: tt.opts})
+				})
+			} else {
+				sbx, err = manager.CloneSandbox(ctx, CloneSandboxOptions{Infra: tt.opts})
+			}
 			creationWant := creationBefore
 			if tt.expectError == "" {
 				creationWant++
@@ -2208,16 +2222,18 @@ func TestSandboxManager_DeleteCheckpoint(t *testing.T) {
 				t.Cleanup(func() { sandboxcr.DefaultDeleteCheckpointCR = orig })
 			}
 
-			err := manager.DeleteCheckpoint(t.Context(), tt.user, infra.DeleteCheckpointOptions{
-				CheckpointID: tt.checkpointID,
-			})
+			synctest.Test(t, func(t *testing.T) {
+				err := manager.DeleteCheckpoint(t.Context(), tt.user, infra.DeleteCheckpointOptions{
+					CheckpointID: tt.checkpointID,
+				})
 
-			if tt.expectError != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.expectError)
-			} else {
-				require.NoError(t, err)
-			}
+				if tt.expectError != "" {
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), tt.expectError)
+				} else {
+					require.NoError(t, err)
+				}
+			})
 		})
 	}
 }

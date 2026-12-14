@@ -50,6 +50,11 @@ import (
 // request and stays well within time.Duration's int64 range (max ~292 years).
 const noServerTimeout = 100 * 365 * 24 * time.Hour
 
+const (
+	createSourceTemplate   = "template"
+	createSourceCheckpoint = "checkpoint"
+)
+
 // mapInfraErrorToApiError converts an infra-layer error to an ApiError with the
 // appropriate HTTP status code based on managererrors.ErrorCode.
 func mapInfraErrorToApiError(err error) *web.ApiError {
@@ -105,31 +110,13 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	namespace := sc.getNamespaceOfUser(user)
 	templateID := request.TemplateID
 	log.Info("create sandbox request received", "templateID", templateID, "namespace", namespace)
-	hasTemplate, err := sc.manager.HasTemplate(ctx, infra.HasTemplateOptions{
-		Namespace: namespace,
-		Name:      templateID,
-	})
-	if err != nil {
-		log.Error(err, "failed to check template existence", "templateID", templateID)
-		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
-			Code:    http.StatusInternalServerError,
-			Message: "Failed to check template",
-		}
+	hasTemplate, hasCheckpoint, apiErr := sc.resolveCreateSource(ctx, namespace, templateID)
+	if apiErr != nil {
+		return web.ApiResponse[*models.Sandbox]{}, apiErr
 	}
 	if hasTemplate {
 		log.Info("infra has template, will create sandbox with claim", "templateID", templateID)
 		return sc.createSandboxWithClaim(ctx, request, user, domain)
-	}
-	hasCheckpoint, err := sc.manager.HasCheckpoint(ctx, infra.HasCheckpointOptions{
-		Namespace:    namespace,
-		CheckpointID: templateID,
-	})
-	if err != nil {
-		log.Error(err, "failed to check checkpoint existence", "templateID", templateID)
-		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
-			Code:    http.StatusInternalServerError,
-			Message: "Failed to check checkpoint",
-		}
 	}
 	if hasCheckpoint {
 		log.Info("infra has checkpoint, will create sandbox with clone", "templateID", templateID)
@@ -139,6 +126,57 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 		Code:    http.StatusBadRequest,
 		Message: "Template or Checkpoint not found",
 	}
+}
+
+func (sc *Controller) resolveCreateSource(ctx context.Context, namespace, templateID string) (bool, bool, *web.ApiError) {
+	if err := ctx.Err(); err != nil {
+		return false, false, &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
+	}
+	lookupCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	timer := time.NewTimer(6 * time.Second)
+	defer timer.Stop()
+	type lookupResult struct {
+		kind  string
+		found bool
+		err   error
+	}
+	// Each lookup sends once, even when the request has already returned.
+	results := make(chan lookupResult, 2)
+	go func() {
+		found, err := sc.manager.HasTemplate(lookupCtx, infra.HasTemplateOptions{Namespace: namespace, Name: templateID})
+		results <- lookupResult{kind: createSourceTemplate, found: found, err: err}
+	}()
+	go func() {
+		found, err := sc.manager.HasCheckpoint(lookupCtx, infra.HasCheckpointOptions{Namespace: namespace, CheckpointID: templateID})
+		results <- lookupResult{kind: createSourceCheckpoint, found: found, err: err}
+	}()
+	var lookupErr *web.ApiError
+	for remaining := 2; remaining > 0; remaining-- {
+		select {
+		case result := <-results:
+			if err := ctx.Err(); err != nil {
+				return false, false, &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
+			}
+			if result.err == nil && result.found {
+				return result.kind == createSourceTemplate, result.kind == createSourceCheckpoint, nil
+			}
+			if result.err != nil {
+				klog.FromContext(ctx).Error(result.err, "failed to check create source", "source", result.kind, "templateID", templateID)
+				if lookupErr == nil {
+					lookupErr = &web.ApiError{Code: http.StatusInternalServerError, Message: "Failed to check " + result.kind}
+				}
+			}
+		case <-ctx.Done():
+			return false, false, &web.ApiError{Code: http.StatusInternalServerError, Message: ctx.Err().Error()}
+		case <-timer.C:
+			if err := ctx.Err(); err != nil {
+				return false, false, &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
+			}
+			return false, false, lookupErr
+		}
+	}
+	return false, false, lookupErr
 }
 
 func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models.NewSandboxRequest, user *models.CreatedTeamAPIKey, domain string) (web.ApiResponse[*models.Sandbox], *web.ApiError) {

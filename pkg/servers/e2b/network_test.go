@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -642,13 +643,15 @@ func TestE2BNetworkLegacyRejectsWildcardAllowOut(t *testing.T) {
 		TemplateID: "missing-template",
 		Network:    &models.SandboxNetworkConfig{AllowOut: []string{"*.example.com"}},
 	}
-	_, apiErr := controller.CreateSandbox(NewRequest(t, nil, request, nil, user))
-	require.NotNil(t, apiErr)
-	require.Equal(t, http.StatusBadRequest, apiErr.Code)
-	require.Equal(t, "Template or Checkpoint not found", apiErr.Message)
+	synctest.Test(t, func(t *testing.T) {
+		_, apiErr := controller.CreateSandbox(NewRequest(t, nil, request, nil, user))
+		require.NotNil(t, apiErr)
+		require.Equal(t, http.StatusBadRequest, apiErr.Code)
+		require.Equal(t, "Template or Checkpoint not found", apiErr.Message)
+	})
 
 	request.TemplateID = template
-	_, apiErr = controller.CreateSandbox(NewRequest(t, nil, request, nil, user))
+	_, apiErr := controller.CreateSandbox(NewRequest(t, nil, request, nil, user))
 	require.NotNil(t, apiErr)
 	require.Equal(t, http.StatusBadRequest, apiErr.Code)
 	require.Contains(t, apiErr.Message, "network.allowOut: wildcard domains are not supported in this mode")

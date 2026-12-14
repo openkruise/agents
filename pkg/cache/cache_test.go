@@ -220,10 +220,12 @@ func TestCache_GetCheckpoint(t *testing.T) {
 	t.Run("not found", func(t *testing.T) {
 		c, _, err := cachetest.NewTestCache(t)
 		require.NoError(t, err)
-		_, err = c.GetCheckpoint(t.Context(), cache.GetCheckpointOptions{CheckpointID: "nonexistent-cp"})
-		require.Error(t, err)
-		assert.ErrorIs(t, err, cache.ErrCheckpointNotFound)
-		assert.Contains(t, err.Error(), "not found in cache")
+		synctest.Test(t, func(t *testing.T) {
+			_, err := c.GetCheckpoint(t.Context(), cache.GetCheckpointOptions{CheckpointID: "nonexistent-cp"})
+			require.Error(t, err)
+			assert.ErrorIs(t, err, cache.ErrCheckpointNotFound)
+			assert.Contains(t, err.Error(), "not found in cache")
+		})
 	})
 }
 
@@ -269,24 +271,26 @@ func TestCache_GetCheckpointWithOptions_NamespaceScoped(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := c.GetCheckpoint(t.Context(), cache.GetCheckpointOptions{
-				Namespace:    tt.namespace,
-				CheckpointID: "shared-cp-id",
+			synctest.Test(t, func(t *testing.T) {
+				got, err := c.GetCheckpoint(t.Context(), cache.GetCheckpointOptions{
+					Namespace:    tt.namespace,
+					CheckpointID: "shared-cp-id",
+				})
+				if tt.expectError != "" {
+					require.Error(t, err)
+					assert.ErrorIs(t, err, cache.ErrCheckpointNotFound)
+					assert.Contains(t, err.Error(), tt.expectError)
+					return
+				}
+				require.NoError(t, err)
+				if tt.expectName != "" {
+					assert.Equal(t, tt.expectName, got.Name)
+					assert.Equal(t, tt.namespace, got.Namespace)
+				} else {
+					assert.NotEmpty(t, got.Name)
+					assert.NotEmpty(t, got.Namespace)
+				}
 			})
-			if tt.expectError != "" {
-				require.Error(t, err)
-				assert.ErrorIs(t, err, cache.ErrCheckpointNotFound)
-				assert.Contains(t, err.Error(), tt.expectError)
-				return
-			}
-			require.NoError(t, err)
-			if tt.expectName != "" {
-				assert.Equal(t, tt.expectName, got.Name)
-				assert.Equal(t, tt.namespace, got.Namespace)
-			} else {
-				assert.NotEmpty(t, got.Name)
-				assert.NotEmpty(t, got.Namespace)
-			}
 		})
 	}
 }

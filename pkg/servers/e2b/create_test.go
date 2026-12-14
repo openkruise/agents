@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -46,6 +47,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/cache"
+	"github.com/openkruise/agents/pkg/cache/cachetest"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
@@ -1629,16 +1631,112 @@ func TestCreateSandboxMemoryPersistence(t *testing.T) {
 	}
 }
 
+func TestCreateSandboxWaitsForEitherSource(t *testing.T) {
+	const templateID = "create-source"
+	const cloneMessage = "InplaceUpdate is not supported for clone"
+	const claimMessage = "sandbox-name and sandbox-generate-name are only supported for clone"
+	for _, tt := range []struct {
+		name          string
+		template      bool
+		checkpoint    bool
+		templateErr   error
+		checkpointErr error
+		block         bool
+		visibleAt     time.Duration
+		deadline      time.Duration
+		elapsed       time.Duration
+		status        int
+		message       string
+	}{
+		{name: "visible snapshot", checkpoint: true, status: 400, message: cloneMessage},
+		{name: "visible template", template: true, status: 400, message: claimMessage},
+		{name: "delayed snapshot with template read error", checkpoint: true, templateErr: fmt.Errorf("template cache unavailable"), visibleAt: 250 * time.Millisecond, elapsed: 300 * time.Millisecond, status: 400, message: cloneMessage},
+		{name: "delayed snapshot", checkpoint: true, visibleAt: 250 * time.Millisecond, elapsed: 300 * time.Millisecond, status: 400, message: cloneMessage},
+		{name: "delayed template with checkpoint read error", template: true, checkpointErr: fmt.Errorf("checkpoint cache unavailable"), visibleAt: 250 * time.Millisecond, elapsed: 300 * time.Millisecond, status: 400, message: claimMessage},
+		{name: "delayed template", template: true, visibleAt: 250 * time.Millisecond, elapsed: 300 * time.Millisecond, status: 400, message: claimMessage},
+		{name: "snapshot after last tick", checkpoint: true, visibleAt: 4950 * time.Millisecond, elapsed: 5 * time.Second, status: 400, message: cloneMessage},
+		{name: "both absent", elapsed: 5 * time.Second, status: 400, message: "Template or Checkpoint not found"},
+		{name: "request deadline", deadline: 250 * time.Millisecond, elapsed: 250 * time.Millisecond, status: 500, message: context.DeadlineExceeded.Error()},
+		{name: "already expired request", deadline: -1, status: 500, message: context.DeadlineExceeded.Error()},
+		{name: "lookup budget", block: true, elapsed: 6 * time.Second, status: 400, message: "Template or Checkpoint not found"},
+		{name: "lookup budget with template read error", templateErr: fmt.Errorf("template cache unavailable"), block: true, elapsed: 6 * time.Second, status: 500, message: "Failed to check template"},
+		{name: "lookup budget with checkpoint read error", checkpointErr: fmt.Errorf("checkpoint cache unavailable"), block: true, elapsed: 6 * time.Second, status: 500, message: "Failed to check checkpoint"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, client, teardown := Setup(t)
+			defer teardown()
+			instance := controller.manager.GetInfra().(*sandboxcr.Infra)
+			// Exercise the real cache lookup with an indexed fake store.
+			instance.Cache = &templateLookupTestCache{
+				Provider: instance.Cache.(*cachetest.Cache).Cache, templateErr: tt.templateErr, checkpointErr: tt.checkpointErr,
+				block: tt.block,
+			}
+			synctest.Test(t, func(t *testing.T) {
+				publish := func() {
+					if tt.template {
+						err := client.Create(t.Context(), &v1alpha1.SandboxSet{
+							ObjectMeta: metav1.ObjectMeta{Namespace: Namespace, Name: templateID},
+						})
+						assert.NoError(t, err)
+					}
+					if tt.checkpoint {
+						cp := &v1alpha1.Checkpoint{
+							ObjectMeta: metav1.ObjectMeta{Namespace: Namespace, Name: "checkpoint"},
+						}
+						if assert.NoError(t, client.Create(t.Context(), cp)) {
+							cp.Status = v1alpha1.CheckpointStatus{CheckpointId: templateID, Phase: v1alpha1.CheckpointSucceeded}
+							assert.NoError(t, client.Status().Update(t.Context(), cp))
+						}
+					}
+				}
+				if tt.visibleAt == 0 {
+					publish()
+				} else {
+					time.AfterFunc(tt.visibleAt, publish)
+				}
+				// The two extensions have distinct, existing branch-specific errors.
+				// This observes source selection without creating a Sandbox.
+				request := NewRequest(t, nil, models.NewSandboxRequest{
+					TemplateID: templateID,
+					Metadata: map[string]string{
+						models.ExtensionKeySandboxName:    "new-sandbox",
+						models.ExtensionKeyClaimWithImage: "test-image",
+					},
+				}, nil, adminTestUser())
+				if tt.deadline != 0 {
+					ctx, cancel := context.WithTimeout(request.Context(), tt.deadline)
+					defer cancel()
+					request = request.WithContext(ctx)
+				}
+				start := time.Now()
+				_, apiErr := controller.CreateSandbox(request)
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tt.status, apiErr.Code)
+				assert.Equal(t, tt.message, apiErr.Message)
+				assert.Equal(t, tt.elapsed, time.Since(start))
+				if tt.deadline == 0 {
+					assert.NoError(t, request.Context().Err())
+				}
+			})
+		})
+	}
+}
+
 type templateLookupTestCache struct {
 	cache.Provider
 	templateErr       error
 	checkpointErr     error
+	block             bool
 	checkpointLookups int
 }
 
 func (c *templateLookupTestCache) PickSandboxSet(ctx context.Context, opts cache.PickSandboxSetOptions) (*v1alpha1.SandboxSet, error) {
 	if c.templateErr != nil {
 		return nil, c.templateErr
+	}
+	if c.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	return c.Provider.PickSandboxSet(ctx, opts)
 }
@@ -1648,28 +1746,27 @@ func (c *templateLookupTestCache) GetCheckpoint(ctx context.Context, opts cache.
 	if c.checkpointErr != nil {
 		return nil, c.checkpointErr
 	}
+	if c.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return c.Provider.GetCheckpoint(ctx, opts)
 }
 
 func TestCreateSandbox_TopLevelLookupErrors(t *testing.T) {
 	for _, tt := range []struct {
-		name              string
-		templateErr       error
-		checkpointErr     error
-		checkpointLookups int
-		status            int
-		message           string
+		name          string
+		templateErr   error
+		checkpointErr error
+		status        int
+		message       string
 	}{
-		{
-			name: "both absent", checkpointLookups: 1,
-			status: http.StatusBadRequest, message: "Template or Checkpoint not found",
-		},
 		{
 			name: "template lookup failure", templateErr: fmt.Errorf("template cache unavailable"),
 			status: http.StatusInternalServerError, message: "Failed to check template",
 		},
 		{
-			name: "checkpoint lookup failure", checkpointErr: fmt.Errorf("checkpoint cache unavailable"), checkpointLookups: 1,
+			name: "checkpoint lookup failure", checkpointErr: context.DeadlineExceeded,
 			status: http.StatusInternalServerError, message: "Failed to check checkpoint",
 		},
 	} {
@@ -1688,18 +1785,19 @@ func TestCreateSandbox_TopLevelLookupErrors(t *testing.T) {
 				Limit:     4000,
 			}})
 
-			resp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
-				TemplateID: "missing-template",
-				Metadata: map[string]string{
-					models.ExtensionKeySkipInitRuntime: v1alpha1.True,
-				},
-			}, nil, user))
+			synctest.Test(t, func(t *testing.T) {
+				resp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+					TemplateID: "missing-template",
+					Metadata: map[string]string{
+						models.ExtensionKeySkipInitRuntime: v1alpha1.True,
+					},
+				}, nil, user))
 
-			require.NotNil(t, apiErr)
-			assert.Equal(t, tt.status, apiErr.Code)
-			assert.Equal(t, tt.message, apiErr.Message)
-			assert.Zero(t, resp.Code)
-			assert.Equal(t, tt.checkpointLookups, lookupCache.checkpointLookups)
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tt.status, apiErr.Code)
+				assert.Equal(t, tt.message, apiErr.Message)
+				assert.Zero(t, resp.Code)
+			})
 			assert.Zero(t, fakeQuota.acquireCalls.Load())
 			sandboxes := &v1alpha1.SandboxList{}
 			require.NoError(t, client.List(t.Context(), sandboxes))

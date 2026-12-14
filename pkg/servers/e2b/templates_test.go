@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -216,29 +217,31 @@ func TestDeleteTemplate(t *testing.T) {
 				instance.Cache = lookupCache
 			}
 
-			req := NewRequest(t, nil, nil, map[string]string{
-				"templateID": tt.templateID,
-			}, tt.user)
+			synctest.Test(t, func(t *testing.T) {
+				req := NewRequest(t, nil, nil, map[string]string{
+					"templateID": tt.templateID,
+				}, tt.user)
 
-			resp, apiErr := controller.DeleteTemplate(req)
-			if lookupCache != nil {
-				assert.Zero(t, lookupCache.checkpointLookups)
-				require.NoError(t, fc.Get(t.Context(), ctrlclient.ObjectKey{Namespace: Namespace, Name: tt.templateID}, &v1alpha1.Checkpoint{}))
-			}
+				resp, apiErr := controller.DeleteTemplate(req)
+				if lookupCache != nil {
+					assert.Zero(t, lookupCache.checkpointLookups)
+					require.NoError(t, fc.Get(t.Context(), ctrlclient.ObjectKey{Namespace: Namespace, Name: tt.templateID}, &v1alpha1.Checkpoint{}))
+				}
 
-			if tt.expectError {
-				require.NotNil(t, apiErr)
-				if apiErr.Code == 0 {
-					apiErr.Code = http.StatusInternalServerError
+				if tt.expectError {
+					require.NotNil(t, apiErr)
+					if apiErr.Code == 0 {
+						apiErr.Code = http.StatusInternalServerError
+					}
+					assert.Equal(t, tt.expectStatus, apiErr.Code)
+					if tt.expectErrorMessage != "" {
+						assert.Contains(t, apiErr.Message, tt.expectErrorMessage)
+					}
+				} else {
+					require.Nil(t, apiErr)
+					assert.Equal(t, tt.expectStatus, resp.Code)
 				}
-				assert.Equal(t, tt.expectStatus, apiErr.Code)
-				if tt.expectErrorMessage != "" {
-					assert.Contains(t, apiErr.Message, tt.expectErrorMessage)
-				}
-			} else {
-				require.Nil(t, apiErr)
-				assert.Equal(t, tt.expectStatus, resp.Code)
-			}
+			})
 		})
 	}
 }

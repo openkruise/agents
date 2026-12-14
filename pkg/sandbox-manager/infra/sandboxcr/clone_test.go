@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -812,9 +813,8 @@ func TestFindCheckpointAndTemplateById_NamespaceScoped(t *testing.T) {
 	require.NoError(t, err)
 
 	tmpl, cp, _, err := findCheckpointAndTemplateById(t.Context(), infra.CloneSandboxOptions{
-		Namespace:          "team-b",
-		CheckPointID:       "shared-checkpoint-id",
-		SkipWaitCheckpoint: true,
+		Namespace:    "team-b",
+		CheckPointID: "shared-checkpoint-id",
 	}, cache, CloneAttemptMetrics{})
 	require.NoError(t, err)
 	assert.Equal(t, "team-b", cp.Namespace)
@@ -1689,9 +1689,11 @@ func TestCloneSandbox(t *testing.T) {
 		preProcess            func(t *testing.T, cache infracache.Provider, c client.Client)
 		postCheck             func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics)
 		expectError           string
+		expectedErrorCode     managererrors.ErrorCode
 		expectTerminal        bool
 		expectInterrupted     bool
 		readyBeforeFailure    bool
+		useSynctest           bool
 	}{
 		{
 			name: "successful clone",
@@ -1866,6 +1868,7 @@ func TestCloneSandbox(t *testing.T) {
 			opts: infra.CloneSandboxOptions{
 				User:             user,
 				CheckPointID:     "non-existent-checkpoint",
+				CloneTimeout:     10 * time.Second,
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			serverOpts: testutils.TestRuntimeServerOptions{
@@ -1875,7 +1878,9 @@ func TestCloneSandbox(t *testing.T) {
 				},
 				RunCommandImmediately: true,
 			},
-			expectError: "not found",
+			expectError:       "not found",
+			expectedErrorCode: managererrors.ErrorNotFound,
+			useSynctest:       true,
 		},
 		{
 			name: "checkpoint without template label",
@@ -1947,7 +1952,8 @@ func TestCloneSandbox(t *testing.T) {
 					return err == nil
 				}, time.Second, 10*time.Millisecond)
 			},
-			expectError: "not found",
+			expectError:       "not found",
+			expectedErrorCode: managererrors.ErrorInternal,
 		},
 		{
 			name: "csi mount success",
@@ -2087,7 +2093,9 @@ func TestCloneSandbox(t *testing.T) {
 			require.NoError(t, cache.Run(t.Context()))
 			defer cache.Stop(t.Context())
 
-			tt.opts.CloneTimeout = 500 * time.Millisecond
+			if tt.opts.CloneTimeout == 0 {
+				tt.opts.CloneTimeout = 500 * time.Millisecond
+			}
 
 			// Create SandboxTemplate with same name as checkpoint
 			// CloneSandbox now looks for template by checkpoint.Name, not by label
@@ -2162,14 +2170,25 @@ func TestCloneSandbox(t *testing.T) {
 				}
 				ctx = context.WithValue(ctx, sbxOverrideKey{}, override)
 			}
-			if tt.opts.CloneTimeout > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, tt.opts.CloneTimeout)
-				defer cancel()
+			callClone := func(ctx context.Context) (infra.Sandbox, CloneAttemptMetrics, error) {
+				if tt.opts.CloneTimeout > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tt.opts.CloneTimeout)
+					defer cancel()
+				}
+				return CloneSandbox(ctx, tt.opts, cache)
 			}
 
 			// Call CloneSandbox
-			sbx, metrics, err := CloneSandbox(ctx, tt.opts, cache)
+			var sbx infra.Sandbox
+			var metrics CloneAttemptMetrics
+			if tt.useSynctest {
+				synctest.Test(t, func(t *testing.T) {
+					sbx, metrics, err = callClone(ctx)
+				})
+			} else {
+				sbx, metrics, err = callClone(ctx)
+			}
 			assertCloneAttemptTotalConsistent(t, metrics)
 			if tt.expectError == "" || tt.readyBeforeFailure {
 				require.Len(t, metrics.CreationResults, 1, "delivery failure after Ready preserves creation success")
@@ -2183,6 +2202,9 @@ func TestCloneSandbox(t *testing.T) {
 			if tt.expectError != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.expectError)
+				if tt.expectedErrorCode != "" {
+					assert.Equal(t, tt.expectedErrorCode, managererrors.GetErrCode(buildCloneError(err)))
+				}
 				if tt.expectTerminal {
 					var retryErr claim.RetriableError
 					assert.False(t, errors.As(err, &retryErr), "a deterministic init failure must stop the clone retry loop")
