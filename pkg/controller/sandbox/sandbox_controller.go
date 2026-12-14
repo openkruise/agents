@@ -315,7 +315,8 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		// At this point, the sandbox status may have changed, so we need to process it
 		if inCreatingTrack := r.rateLimiter.UpdateRateLimiter(box); inCreatingTrack {
 			requeueDuration := box.CreationTimestamp.Time.Add(time.Duration(core.MaxSandboxCreateDelay()) * time.Second).Sub(time.Now())
-			crl = ctrl.Result{RequeueAfter: requeueDuration}
+			// Keep an earlier requeue, such as a ShutdownTime or PauseTime deadline.
+			crl.RequeueAfter = earlierRequeue(crl.RequeueAfter, requeueDuration)
 		}
 	}()
 
@@ -413,7 +414,11 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	switch newStatus.Phase {
 	case agentsv1alpha1.SandboxPending:
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxRunning)
-		requeueAfter, err = r.getControl(args.Pod).EnsureSandboxRunning(ctx, args)
+		// Keep the ShutdownTime/PauseTime requeue: a Pod that stays Pending
+		// (e.g. unschedulable) sends no further events.
+		runningRequeue, runningErr := r.getControl(args.Pod).EnsureSandboxRunning(ctx, args)
+		requeueAfter = earlierRequeue(requeueAfter, runningRequeue)
+		err = runningErr
 		tracing.EndSpan(ctx, span, err)
 	case agentsv1alpha1.SandboxRunning:
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxUpdated)

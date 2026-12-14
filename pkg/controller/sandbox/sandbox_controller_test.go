@@ -2654,6 +2654,132 @@ func TestSandboxReconciler_CompletedSandboxShutdownTime(t *testing.T) {
 	}
 }
 
+// TestSandboxReconciler_PendingSandboxTimerRequeue checks that a Pending
+// sandbox whose Pod exists but is not Running keeps the ShutdownTime/PauseTime
+// requeue. An unschedulable Pod sends no further events, so without that
+// requeue the sandbox outlives its deadline.
+func TestSandboxReconciler_PendingSandboxTimerRequeue(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	tests := []struct {
+		name          string
+		shutdownAfter *time.Duration
+		pauseAfter    *time.Duration
+		// highPriority enables SandboxCreatePodRateLimitGate and marks the
+		// sandbox high priority, so the create rate limiter also requeues it.
+		highPriority bool
+		wantAfter    time.Duration
+	}{
+		{name: "no timers"},
+		{name: "shutdown time", shutdownAfter: ptr.To(10 * time.Minute), wantAfter: 10 * time.Minute},
+		{name: "pause time", pauseAfter: ptr.To(5 * time.Minute), wantAfter: 5 * time.Minute},
+		{name: "pause before shutdown", shutdownAfter: ptr.To(10 * time.Minute), pauseAfter: ptr.To(5 * time.Minute), wantAfter: 5 * time.Minute},
+		{name: "shutdown before pause", shutdownAfter: ptr.To(5 * time.Minute), pauseAfter: ptr.To(10 * time.Minute), wantAfter: 5 * time.Minute},
+		{name: "high priority: shutdown time earlier than create rate limit", shutdownAfter: ptr.To(10 * time.Second), highPriority: true, wantAfter: 10 * time.Second},
+		{name: "high priority: pause time earlier than create rate limit", pauseAfter: ptr.To(10 * time.Second), highPriority: true, wantAfter: 10 * time.Second},
+		{name: "high priority: create rate limit before shutdown", shutdownAfter: ptr.To(10 * time.Minute), highPriority: true, wantAfter: time.Duration(core.MaxSandboxCreateDelay()) * time.Second},
+		{name: "high priority: create rate limit before pause", pauseAfter: ptr.To(10 * time.Minute), highPriority: true, wantAfter: time.Duration(core.MaxSandboxCreateDelay()) * time.Second},
+		{name: "high priority: create rate limit without timers", highPriority: true, wantAfter: time.Duration(core.MaxSandboxCreateDelay()) * time.Second},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SandboxCreatePodRateLimitGate, tt.highPriority)
+			// Match the second precision of Kubernetes timestamps so the bounds
+			// below use the exact deadline seen by Reconcile.
+			now := time.Now().Truncate(time.Second)
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "pending-sandbox",
+					Namespace:         "default",
+					UID:               types.UID("pending-sandbox-uid"),
+					CreationTimestamp: metav1.NewTime(now),
+				},
+				Spec: agentsv1alpha1.SandboxSpec{
+					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+						Template: &corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "test-container", Image: "nginx:latest"}},
+							},
+						},
+					},
+				},
+			}
+			if tt.shutdownAfter != nil {
+				box.Spec.ShutdownTime = ptr.To(metav1.NewTime(now.Add(*tt.shutdownAfter)))
+			}
+			if tt.pauseAfter != nil {
+				box.Spec.PauseTime = ptr.To(metav1.NewTime(now.Add(*tt.pauseAfter)))
+			}
+			if tt.highPriority {
+				box.Annotations = map[string]string{agentsv1alpha1.SandboxAnnotationPriority: "1"}
+			}
+			core.ResourceVersionExpectations.Delete(box)
+			core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+			t.Cleanup(func() {
+				core.ResourceVersionExpectations.Delete(box)
+				core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+			})
+			fakeRecorder := record.NewFakeRecorder(100)
+			cli := fake.NewClientBuilder().WithScheme(scheme).
+				WithIndex(&agentsv1alpha1.Checkpoint{}, fieldindex.IndexNameForCheckpointSandboxName, fieldindex.CheckpointSandboxNameIndexFunc).
+				WithStatusSubresource(&agentsv1alpha1.Sandbox{}).WithObjects(box).Build()
+			rl := core.NewRateLimiter()
+			reconciler := &SandboxReconciler{
+				Client: cli,
+				Scheme: scheme,
+				controls: core.NewSandboxControl(core.SandboxControlArgs{
+					Client:      cli,
+					Recorder:    fakeRecorder,
+					RateLimiter: rl,
+					PodControl:  core.NewPodControl(cli, fakeRecorder, core.GeneratePodFromSandbox),
+				}),
+				checkpointControl: core.NewCheckpointControl(cli, fakeRecorder),
+				rateLimiter:       rl,
+			}
+
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
+			// Reconcile until the controller has added its finalizer, recorded
+			// the Pending phase and created the Pod, before it becomes
+			// unschedulable.
+			pod := &corev1.Pod{}
+			podCreated := false
+			for i := 0; i < 10 && !podCreated; i++ {
+				_, err := reconciler.Reconcile(context.Background(), req)
+				require.NoError(t, err)
+				err = cli.Get(context.Background(), req.NamespacedName, pod)
+				if err == nil {
+					podCreated = true
+				} else {
+					require.True(t, apierrors.IsNotFound(err), "unexpected error waiting for Pod creation: %v", err)
+				}
+			}
+			require.True(t, podCreated, "controller did not create the Pod within 10 reconciles")
+			pod.Status.Phase = corev1.PodPending
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}
+			require.NoError(t, cli.Status().Update(context.Background(), pod))
+
+			before := time.Now()
+			result, err := reconciler.Reconcile(context.Background(), req)
+			after := time.Now()
+			require.NoError(t, err)
+			updated := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, cli.Get(context.Background(), req.NamespacedName, updated))
+			require.Equal(t, agentsv1alpha1.SandboxPending, updated.Status.Phase)
+			if tt.wantAfter == 0 {
+				assert.Zero(t, result.RequeueAfter)
+			} else {
+				deadline := now.Add(tt.wantAfter)
+				require.True(t, deadline.After(after), "deadline expired during test")
+				assert.GreaterOrEqual(t, result.RequeueAfter, deadline.Sub(after))
+				assert.LessOrEqual(t, result.RequeueAfter, deadline.Sub(before))
+			}
+		})
+	}
+}
+
 // TestSandboxReconciler_CompletedSandboxShutdownBoundary pins the boundaries of
 // the terminal-phase shutdown path that a full Reconcile cannot reach
 // deterministically, because Reconcile reads its own clock: a deadline that has
@@ -5847,58 +5973,98 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 
 	now := metav1.Now()
 
+	rateLimitedSandbox := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "normal-sandbox",
+			Namespace:         "default",
+			Finalizers:        []string{core.SandboxFinalizer},
+			CreationTimestamp: now,
+		},
+		Spec: agentsv1alpha1.SandboxSpec{
+			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+				Template: &corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "test", Image: "nginx"}},
+					},
+				},
+			},
+		},
+		Status: agentsv1alpha1.SandboxStatus{
+			Phase: agentsv1alpha1.SandboxPending,
+		},
+	}
+	exceedPriorityThreshold := func(rl *core.RateLimiter) {
+		// exceed threshold by adding real high-priority sandboxes to track
+		for i := 0; i <= core.PrioritySandboxThreshold(); i++ {
+			hpBox := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              fmt.Sprintf("hp-%d", i),
+					Namespace:         "ns",
+					CreationTimestamp: metav1.Now(),
+					Annotations: map[string]string{
+						agentsv1alpha1.SandboxAnnotationPriority: "1",
+					},
+				},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxPending,
+				},
+			}
+			rl.UpdateRateLimiter(hpBox)
+		}
+	}
+
 	tests := []struct {
 		name               string
 		sandbox            *agentsv1alpha1.Sandbox
 		pod                *corev1.Pod
 		setupRL            func(rl *core.RateLimiter)
 		expectRequeueAfter bool
+		timerAfter         time.Duration
+		pauseTimer         bool
+		wantRequeueAfter   time.Duration
 		wantErr            bool
 	}{
 		{
-			name: "normal pending sandbox with count exceeding threshold - should requeue",
-			sandbox: &agentsv1alpha1.Sandbox{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "normal-sandbox",
-					Namespace:         "default",
-					Finalizers:        []string{core.SandboxFinalizer},
-					CreationTimestamp: now,
-				},
-				Spec: agentsv1alpha1.SandboxSpec{
-					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						Template: &corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{{Name: "test", Image: "nginx"}},
-							},
-						},
-					},
-				},
-				Status: agentsv1alpha1.SandboxStatus{
-					Phase: agentsv1alpha1.SandboxPending,
-				},
-			},
-			pod: nil,
-			setupRL: func(rl *core.RateLimiter) {
-				// exceed threshold by adding real high-priority sandboxes to track
-				for i := 0; i <= core.PrioritySandboxThreshold(); i++ {
-					hpBox := &agentsv1alpha1.Sandbox{
-						ObjectMeta: metav1.ObjectMeta{
-							Name:              fmt.Sprintf("hp-%d", i),
-							Namespace:         "ns",
-							CreationTimestamp: metav1.Now(),
-							Annotations: map[string]string{
-								agentsv1alpha1.SandboxAnnotationPriority: "1",
-							},
-						},
-						Status: agentsv1alpha1.SandboxStatus{
-							Phase: agentsv1alpha1.SandboxPending,
-						},
-					}
-					rl.UpdateRateLimiter(hpBox)
-				}
-			},
+			name:               "normal pending sandbox with count exceeding threshold - should requeue",
+			sandbox:            rateLimitedSandbox.DeepCopy(),
+			setupRL:            exceedPriorityThreshold,
+			wantRequeueAfter:   3 * time.Second,
 			expectRequeueAfter: true,
 			wantErr:            false,
+		},
+		{
+			name:               "shutdown before startup retry",
+			sandbox:            rateLimitedSandbox.DeepCopy(),
+			setupRL:            exceedPriorityThreshold,
+			expectRequeueAfter: true,
+			timerAfter:         2 * time.Second,
+			wantRequeueAfter:   2 * time.Second,
+		},
+		{
+			name:               "shutdown after startup retry",
+			sandbox:            rateLimitedSandbox.DeepCopy(),
+			setupRL:            exceedPriorityThreshold,
+			expectRequeueAfter: true,
+			timerAfter:         600 * time.Second,
+			wantRequeueAfter:   3 * time.Second,
+		},
+		{
+			name:               "pause before startup retry",
+			sandbox:            rateLimitedSandbox.DeepCopy(),
+			setupRL:            exceedPriorityThreshold,
+			expectRequeueAfter: true,
+			timerAfter:         2 * time.Second,
+			pauseTimer:         true,
+			wantRequeueAfter:   2 * time.Second,
+		},
+		{
+			name:               "pause after startup retry",
+			sandbox:            rateLimitedSandbox.DeepCopy(),
+			setupRL:            exceedPriorityThreshold,
+			expectRequeueAfter: true,
+			timerAfter:         600 * time.Second,
+			pauseTimer:         true,
+			wantRequeueAfter:   3 * time.Second,
 		},
 		{
 			name: "normal pending sandbox with count below threshold - should proceed",
@@ -6009,6 +6175,18 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 				_ = utilfeature.DefaultMutableFeatureGate.Set("SandboxCreatePodRateLimitGate=false")
 			}()
 
+			var deadline *metav1.Time
+			if tt.timerAfter > 0 {
+				// Kubernetes timestamps have second precision. Use the same deadline
+				// in the stored object and the requeue bounds below.
+				deadline = ptr.To(metav1.NewTime(time.Now().Truncate(time.Second).Add(tt.timerAfter)))
+				if tt.pauseTimer {
+					tt.sandbox.Spec.PauseTime = deadline
+				} else {
+					tt.sandbox.Spec.ShutdownTime = deadline
+				}
+			}
+
 			core.ResourceVersionExpectations.Delete(tt.sandbox)
 			core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(tt.sandbox))
 
@@ -6047,7 +6225,9 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 				},
 			}
 
+			before := time.Now()
 			result, err := reconciler.Reconcile(context.Background(), req)
+			after := time.Now()
 
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Reconcile() error = %v, wantErr %v", err, tt.wantErr)
@@ -6058,6 +6238,17 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 			}
 			if !tt.expectRequeueAfter && result.RequeueAfter > 0 {
 				t.Errorf("expected RequeueAfter == 0, got %v", result.RequeueAfter)
+			}
+			if tt.wantRequeueAfter > 0 {
+				if tt.timerAfter == tt.wantRequeueAfter {
+					require.True(t, deadline.After(after), "deadline expired during test")
+					assert.GreaterOrEqual(t, result.RequeueAfter, deadline.Sub(after))
+					assert.LessOrEqual(t, result.RequeueAfter, deadline.Sub(before))
+				} else {
+					assert.Equal(t, tt.wantRequeueAfter, result.RequeueAfter)
+				}
+				// The retry must come from rate limiting, before Pod creation.
+				assert.True(t, apierrors.IsNotFound(fakeClient.Get(context.Background(), req.NamespacedName, &corev1.Pod{})))
 			}
 		})
 	}
