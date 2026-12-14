@@ -41,7 +41,7 @@ func waitExternalCallout(ctx context.Context, sbx *v1alpha1.Sandbox, reg *extern
 		return nil
 	}
 	if reg == nil {
-		return fmt.Errorf("sandbox requires external callout %q but no callout registry is configured", adapterName)
+		return fmt.Errorf("%w (%q): no callout registry is configured", externalgate.ErrRegistryNotConfigured, adapterName)
 	}
 	if err := reg.Invoke(ctx, adapterName, externalgate.Request{
 		Name:       sbx.Name,

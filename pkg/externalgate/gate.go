@@ -63,6 +63,14 @@ var (
 	// registry does not know, which is a configuration problem rather than a
 	// runtime failure.
 	ErrAdapterNotFound = errors.New("callout adapter not registered")
+	// ErrRegistryNotConfigured reports a stamped sandbox under a nil
+	// registry. Like ErrAdapterNotFound it is a configuration problem:
+	// callers should treat it as terminal instead of retrying.
+	ErrRegistryNotConfigured = errors.New("callout registry is not configured")
+	// ErrInFlightLimit reports that the invocation concurrency bound is
+	// reached. The caller should surface it and requeue with backoff instead
+	// of holding a worker while waiting for a free slot.
+	ErrInFlightLimit = errors.New("callout in-flight limit reached")
 )
 
 // Request carries the sandbox identity sent to the external service. The
@@ -185,6 +193,16 @@ func (r *Registry) Lookup(name string) (Adapter, bool) {
 	return ac.adapter, true
 }
 
+// HasAdapter reports whether the registry knows the given adapter name,
+// without exposing the adapter itself.
+func (r *Registry) HasAdapter(name string) bool {
+	if r == nil {
+		return false
+	}
+	_, ok := r.Lookup(name)
+	return ok
+}
+
 // NewRegistry validates the adapters (endpoint well-formed, CA parses, client
 // cert/key present as a pair) and builds the registry. maxInflight and
 // defaultTimeout fall back to DefaultMaxInflight / DefaultTimeout when
@@ -247,8 +265,8 @@ func (ac AdapterConfig) adapter() (Adapter, error) {
 		return Adapter{}, errors.New("endpoint is required")
 	}
 	u, err := url.Parse(ac.Endpoint)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return Adapter{}, fmt.Errorf("endpoint %q is not a valid http(s) URL", ac.Endpoint)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return Adapter{}, fmt.Errorf("endpoint %q is not a valid https URL", ac.Endpoint)
 	}
 	adapter := Adapter{Name: ac.Name, Endpoint: ac.Endpoint, ServerName: ac.ServerName}
 	if ac.CAFile != "" {
@@ -258,17 +276,18 @@ func (ac AdapterConfig) adapter() (Adapter, error) {
 		}
 		adapter.CACertPEM = pemBytes
 	}
-	switch {
-	case ac.CertFile == "" && ac.KeyFile == "":
-	case ac.CertFile != "" && ac.KeyFile != "":
-		cert, err := tls.LoadX509KeyPair(ac.CertFile, ac.KeyFile)
-		if err != nil {
-			return Adapter{}, fmt.Errorf("failed to load client certificate and key: %w", err)
-		}
-		adapter.ClientCert = &cert
-	default:
-		return Adapter{}, errors.New("certFile and keyFile must be provided together")
+	// The approval channel establishes both sides of the trust boundary, so
+	// plain URLs are rejected above and a client certificate is mandatory:
+	// an adapter that authenticates only by server certificate could approve
+	// a sandbox from any caller able to reach the endpoint.
+	if ac.CertFile == "" || ac.KeyFile == "" {
+		return Adapter{}, errors.New("certFile and keyFile are required for client authentication")
 	}
+	cert, err := tls.LoadX509KeyPair(ac.CertFile, ac.KeyFile)
+	if err != nil {
+		return Adapter{}, fmt.Errorf("failed to load client certificate and key: %w", err)
+	}
+	adapter.ClientCert = &cert
 	if ac.Timeout != "" {
 		timeout, err := time.ParseDuration(ac.Timeout)
 		if err != nil {
@@ -322,12 +341,12 @@ func buildAdapterClient(adapter Adapter, defaultTimeout time.Duration) (*adapter
 // (each with a fresh RequestID) may reach the service more than once, and the
 // service must tolerate repeatable execution.
 //
-// The invocation acquires a bounded in-flight slot first so concurrent sandbox
-// wakes cannot exhaust the reconcile worker pool, then performs the HTTPS
-// call with the adapter timeout as the deadline.
+// A bounded in-flight slot guards the outgoing call: when no slot is free the
+// invoke fails immediately with ErrInFlightLimit so the caller can requeue
+// with backoff instead of holding a reconcile worker until a slot opens.
 func (r *Registry) Invoke(ctx context.Context, name string, req Request) error {
 	if r == nil {
-		return errors.New("callout registry is not configured")
+		return fmt.Errorf("%w: %q", ErrRegistryNotConfigured, name)
 	}
 	if req.RequestID == "" {
 		req.RequestID = uuid.NewString()
@@ -339,13 +358,13 @@ func (r *Registry) Invoke(ctx context.Context, name string, req Request) error {
 		return fmt.Errorf("%w: %q", ErrAdapterNotFound, name)
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, ac.adapter.Timeout)
-	defer cancel()
-	if err := r.sem.Acquire(callCtx, 1); err != nil {
-		return fmt.Errorf("callout %q: in-flight limit reached: %w", name, err)
+	if !r.sem.TryAcquire(1) {
+		return fmt.Errorf("%w: callout %q", ErrInFlightLimit, name)
 	}
 	defer r.sem.Release(1)
 
+	callCtx, cancel := context.WithTimeout(ctx, ac.adapter.Timeout)
+	defer cancel()
 	return invoke(callCtx, ac, req)
 }
 

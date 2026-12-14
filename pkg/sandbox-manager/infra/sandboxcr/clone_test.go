@@ -464,19 +464,20 @@ func TestNewSandboxFromTemplate_StampsCloneLockString(t *testing.T) {
 }
 
 // TestNewSandboxFromTemplate_PreservesExternalCallout verifies that the
-// platform-owned external callout adapter name travels from the
-// SandboxTemplate to the clone, so clones pass the same claim-time mount gate
-// as pool sandboxes materialized from SandboxSets.
+// platform-owned external callout adapter name travels from the template's
+// Pod template annotations to the clone — the same source pool
+// materialization reads — so clones request the same adapter as pool
+// sandboxes and cannot be delivered before external approval.
 func TestNewSandboxFromTemplate_PreservesExternalCallout(t *testing.T) {
 	mkTemplate := func(annotations map[string]string) *v1alpha1.SandboxTemplate {
 		return &v1alpha1.SandboxTemplate{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:        "checkpoint-template",
-				Namespace:   "default",
-				Annotations: annotations,
+				Name:      "checkpoint-template",
+				Namespace: "default",
 			},
 			Spec: v1alpha1.SandboxTemplateSpec{
 				Template: &corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: annotations},
 					Spec: corev1.PodSpec{
 						Containers: []corev1.Container{{Name: "runtime", Image: "nginx:old"}},
 					},

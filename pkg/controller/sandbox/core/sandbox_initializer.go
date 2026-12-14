@@ -235,7 +235,7 @@ func waitExternalCallout(ctx context.Context, logger klog.Logger, box *agentsv1a
 		return nil
 	}
 	if reg == nil {
-		return fmt.Errorf("sandbox requires external callout %q but no callout registry is configured", adapterName)
+		return fmt.Errorf("%w (%q): no callout registry is configured", externalgate.ErrRegistryNotConfigured, adapterName)
 	}
 	logger.Info("waiting for external callout approval", "adapter", adapterName)
 	if err := reg.Invoke(ctx, adapterName, externalgate.Request{

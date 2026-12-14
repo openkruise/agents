@@ -63,6 +63,13 @@ const (
 	// default: sandboxes without it keep the legacy mount behavior unchanged.
 	AnnotationExternalCallout = InternalPrefix + "external-callout"
 
+	// AnnotationClaimPostProcessComplete marks a claimed sandbox whose claim
+	// post-processing (tokens, external gate, mounts) finished successfully.
+	// Recovery counts only marked sandboxes, so an instance that is bound but
+	// not yet approved — e.g. a controller restart while the external gate is
+	// pending — is not tallied as delivered.
+	AnnotationClaimPostProcessComplete = InternalPrefix + "claim-post-process-complete"
+
 	AnnotationRuntimeURL         = InternalPrefix + "runtime-url"
 	AnnotationRuntimeAccessToken = InternalPrefix + "runtime-access-token"
 	// AnnotationRuntimeTLSPort advertises the port (e.g. "49984") on which the

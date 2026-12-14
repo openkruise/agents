@@ -44,6 +44,7 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
+	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
@@ -270,6 +271,26 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	}()
 	log.Info("sandbox picked", "sandbox", klog.KObj(sbx.Sandbox), "lockType", lockType)
 
+	// External gate feasibility: when the picked sandbox is stamped with an
+	// external callout adapter, verify the caller can serve it BEFORE
+	// modifying or locking the instance. A missing registry or unknown
+	// adapter is a configuration problem: fail terminally now instead of
+	// burning pool instances one by one on every attempt.
+	if sbx != nil && sbx.Sandbox != nil {
+		if adapterName := sbx.Sandbox.Annotations[v1alpha1.AnnotationExternalCallout]; adapterName != "" {
+			if opts.ExternalGate == nil {
+				err = fmt.Errorf("%w: sandbox requires external callout %q but no callout registry is configured", externalgate.ErrRegistryNotConfigured, adapterName)
+				log.Error(err, "external gate cannot run for picked sandbox")
+				return
+			}
+			if !opts.ExternalGate.HasAdapter(adapterName) {
+				err = fmt.Errorf("%w: %q", externalgate.ErrAdapterNotFound, adapterName)
+				log.Error(err, "external gate adapter unavailable for picked sandbox")
+				return
+			}
+		}
+	}
+
 	if lockType == LockTypeCreate && createLimiter != nil {
 		if !createLimiter.Allow() {
 			err = NoAvailableError(opts.Template, "sandbox creation is not allowed by rate limiter")
@@ -475,9 +496,13 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 	// the claimed sandbox is stamped with an external callout adapter (via its
 	// template), the claim waits for the adapter's synchronous approval,
 	// mounts or not, mirroring the sandbox controller's post-recreation gate.
-	// A failure is retriable so the claim machinery retries within the claim
-	// timeout while the external task converges.
+	// Runtime failures are retriable so the claim machinery retries within
+	// the claim timeout while the external task converges; configuration
+	// problems (missing registry, unknown adapter) fail terminally.
 	if err := waitExternalCallout(ctx, sbx.Sandbox, opts.ExternalGate); err != nil {
+		if errors.Is(err, externalgate.ErrRegistryNotConfigured) || errors.Is(err, externalgate.ErrAdapterNotFound) {
+			return fmt.Errorf("external callout cannot run: %w", err)
+		}
 		log.Error(err, "external callout did not approve, claim blocked")
 		return RetriableError{Message: fmt.Sprintf("external callout failed: %s", err)}
 	}
@@ -492,6 +517,26 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 		}
 		metrics.Total += metrics.CSIMount
 		log.Info("csi mount completed", "cost", metrics.CSIMount)
+	}
+
+	// Stamp post-processing completion so recovery counts only delivered
+	// instances: a sandbox that is bound but not yet approved — e.g. a
+	// controller restart while the external gate is pending — must not be
+	// tallied as claimed. Patch only the annotation: other writers may have
+	// touched the sandbox since it was loaded.
+	if cache != nil {
+		if c := cache.GetClient(); c != nil {
+			patchBase := sbx.Sandbox.DeepCopy()
+			annotations := sbx.Sandbox.GetAnnotations()
+			if annotations == nil {
+				annotations = map[string]string{}
+			}
+			annotations[v1alpha1.AnnotationClaimPostProcessComplete] = v1alpha1.True
+			sbx.Sandbox.SetAnnotations(annotations)
+			if err := c.Patch(ctx, sbx.Sandbox, client.MergeFrom(patchBase)); err != nil {
+				return fmt.Errorf("failed to record claim post-process completion: %w", err)
+			}
+		}
 	}
 
 	return nil
@@ -1081,6 +1126,10 @@ func modifyPickedSandbox(sbx *Sandbox, lockType LockType, opts Options) error {
 	if annotations == nil {
 		annotations = make(map[string]string, 1)
 	}
+	// A fresh claim restarts the delivery lifecycle: drop any completion
+	// marker left by a previous claim so recovery cannot mistake this bound
+	// instance for a delivered one while post-processing is still pending.
+	delete(annotations, v1alpha1.AnnotationClaimPostProcessComplete)
 	annotations[v1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
 
 	// record init config into annotation

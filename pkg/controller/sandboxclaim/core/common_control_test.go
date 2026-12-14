@@ -996,7 +996,8 @@ func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
 							Name:      "sandbox-3a",
 							Namespace: "default",
 							Annotations: map[string]string{
-								agentsv1alpha1.AnnotationOwner: "test-uid-3",
+								agentsv1alpha1.AnnotationOwner:                    "test-uid-3",
+								agentsv1alpha1.AnnotationClaimPostProcessComplete: agentsv1alpha1.True,
 							},
 							Labels: map[string]string{
 								agentsv1alpha1.LabelSandboxTemplate:  "test-template",
@@ -1010,7 +1011,8 @@ func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
 							Name:      "sandbox-3b",
 							Namespace: "default",
 							Annotations: map[string]string{
-								agentsv1alpha1.AnnotationOwner: "test-uid-3",
+								agentsv1alpha1.AnnotationOwner:                    "test-uid-3",
+								agentsv1alpha1.AnnotationClaimPostProcessComplete: agentsv1alpha1.True,
 							},
 							Labels: map[string]string{
 								agentsv1alpha1.LabelSandboxTemplate:  "test-template",

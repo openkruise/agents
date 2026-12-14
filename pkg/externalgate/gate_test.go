@@ -322,11 +322,11 @@ func TestRegistryInvoke(t *testing.T) {
 		}()
 		<-entered
 
-		shortCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-		defer cancel()
-		err := reg.Invoke(shortCtx, "test-adapter", req)
+		// No slot is free: the invoke fails immediately with a sentinel so
+		// callers requeue instead of blocking a worker on the semaphore.
+		err := reg.Invoke(context.Background(), "test-adapter", req)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "in-flight limit")
+		assert.True(t, errors.Is(err, ErrInFlightLimit))
 
 		close(release)
 		require.NoError(t, <-firstDone)
@@ -408,8 +408,14 @@ func TestLoadErrors(t *testing.T) {
 	require.NoError(t, os.WriteFile(caFile, ca.certPEM, 0o600))
 	garbageFile := filepath.Join(t.TempDir(), "garbage.pem")
 	require.NoError(t, os.WriteFile(garbageFile, []byte("not a pem"), 0o600))
+	clientCert := ca.issue(t, "error-test-client", x509.ExtKeyUsageClientAuth)
+	certFile := filepath.Join(t.TempDir(), "client.crt")
+	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientCert.Certificate[0]}), 0o600))
+	keyFile := filepath.Join(t.TempDir(), "client.key")
+	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: clientKeyDER(t, clientCert)}), 0o600))
 
 	const endpoint = "https://suite.sandbox-system.svc.cluster.local:8443/api/v1/notify"
+	certs := fmt.Sprintf("\n  certFile: %s\n  keyFile: %s\n", certFile, keyFile)
 
 	tests := []struct {
 		name   string
@@ -428,32 +434,42 @@ func TestLoadErrors(t *testing.T) {
 		},
 		{
 			name:   "duplicate adapter names",
-			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n- name: suite\n  endpoint: %s\n", endpoint, endpoint),
+			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s%s- name: suite\n  endpoint: %s%s", endpoint, certs, endpoint, certs),
 			expect: "duplicate callout adapter name",
 		},
 		{
 			name:   "missing name",
-			config: fmt.Sprintf("adapters:\n- endpoint: %s\n", endpoint),
+			config: fmt.Sprintf("adapters:\n- endpoint: %s%s", endpoint, certs),
 			expect: "name is required",
 		},
 		{
 			name:   "bad endpoint",
 			config: "adapters:\n- name: suite\n  endpoint: not-a-url\n",
-			expect: "not a valid http(s) URL",
+			expect: "not a valid https URL",
+		},
+		{
+			name:   "http endpoint rejected",
+			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: http://suite.sandbox-system.svc.cluster.local:8080/api/v1/notify%s", certs),
+			expect: "not a valid https URL",
+		},
+		{
+			name:   "missing client certificate",
+			config: "adapters:\n- name: suite\n  endpoint: " + endpoint + "\n",
+			expect: "certFile and keyFile are required for client authentication",
 		},
 		{
 			name:   "cert without key",
-			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n  certFile: %s\n", endpoint, caFile),
-			expect: "certFile and keyFile must be provided together",
+			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n  certFile: %s\n", endpoint, certFile),
+			expect: "certFile and keyFile are required for client authentication",
 		},
 		{
 			name:   "bad timeout",
-			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n  timeout: not-a-duration\n", endpoint),
+			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s%s  timeout: not-a-duration\n", endpoint, certs),
 			expect: "invalid timeout",
 		},
 		{
 			name:   "unparsable ca pem",
-			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n  caFile: %s\n", endpoint, garbageFile),
+			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n  caFile: %s%s", endpoint, garbageFile, certs),
 			expect: "no parseable certificates",
 		},
 	}
