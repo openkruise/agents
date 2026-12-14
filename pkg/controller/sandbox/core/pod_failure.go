@@ -48,23 +48,19 @@ const (
 	waitingReasonErrImageNeverPull          = "ErrImageNeverPull"
 )
 
-// classifyStartupFailure inspects pod status and reports whether the pod has
-// entered a definitive startup failure. Unknown and transient Waiting reasons
-// are ignored until a non-ready container reaches the restart threshold.
+// classifyStartupFailure reports startup failures for the Sandbox Ready
+// condition. It returns failed=true for definitive container failures and
+// for Unschedulable, which can clear on the same pod. Unknown and transient
+// Waiting reasons are ignored until a non-ready container reaches the restart
+// threshold.
 //
-// The first hit wins, and init containers are checked before app containers
-// since they run first and block the app containers just as definitively.
-// Container startup failures return SandboxReadyReasonStartContainerFailed,
-// while scheduler capacity failures return SandboxReadyReasonUnschedulable.
-// Both reasons are recognized as startup failures by downstream consumers.
-// The returned message carries the originating pod- or container-level detail
-// for diagnostics.
+// The first match wins. PodScheduled=False with reason Unschedulable returns
+// SandboxReadyReasonUnschedulable. Container startup failures return
+// SandboxReadyReasonStartContainerFailed, with init containers checked before
+// app containers. The message carries the original pod or container diagnostic.
 //
-// If no definitive failure is present, failed is false and callers must leave
-// the Ready condition reason unchanged. Since callers key off the returned
-// failed flag, transient recoveries (e.g. scheduler finding a node, kubelet
-// succeeding on a retry) will naturally clear the Ready reason on the next
-// sync via the caller's recovery path.
+// When failed is false, the caller can clear a previous startup failure
+// reported by this function, for example after the scheduler places the pod.
 func classifyStartupFailure(pod *corev1.Pod) (reason, message string, failed bool) {
 	if pod == nil {
 		return "", "", false
