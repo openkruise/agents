@@ -17,8 +17,6 @@ limitations under the License.
 package v1alpha1
 
 import (
-	"time"
-
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -309,9 +307,9 @@ const (
 	// The storage medium is configured by hibernateStrategy (snapshot).
 	PauseStrategyHibernate PauseStrategyType = "Hibernate"
 	// PauseStrategyReclaim deletes the Pod immediately, like Stop, but keeps the
-	// Sandbox object. On resume the controller adopts a warm Pod from the
-	// SandboxSet pool instead of creating one, so the Pod name is no longer
-	// equal to the Sandbox name and status.podInfo.name is authoritative.
+	// Sandbox object. Resume tries a warm Pod from the original SandboxSet
+	// and falls back to cold creation if stock is unavailable. A donor may
+	// have a different template revision. Its name is in status.podInfo.name.
 	//
 	// Because adoption reuses an existing Pod spec, a Reclaim sandbox cannot
 	// carry PVC-backed volumes: pod.spec.volumes is immutable, so the volume
@@ -332,11 +330,8 @@ const (
 
 // PauseStrategy configures how a sandbox is paused when spec.paused is true.
 //
-// Both rules guard on has(self.type) because the field is optional: reading an
-// absent optional field is a CEL evaluation error, so a strategy that leaves the
-// type empty would be rejected by the API server instead of defaulting to Stop.
+// Guard the optional type so an untyped strategy still defaults to Stop.
 // +kubebuilder:validation:XValidation:rule="!has(self.type) || self.type != 'Reclaim' || !has(self.hibernateStrategy)",message="hibernateStrategy is only valid with type=Hibernate"
-// +kubebuilder:validation:XValidation:rule="!has(self.reclaimStrategy) || (has(self.type) && self.type == 'Reclaim')",message="reclaimStrategy is only valid with type=Reclaim"
 type PauseStrategy struct {
 	// Type selects the pause mechanism.
 	// +optional
@@ -346,44 +341,7 @@ type PauseStrategy struct {
 	// Only effective when Type is Hibernate.
 	// +optional
 	HibernateStrategy *HibernateStrategy `json:"hibernateStrategy,omitempty"`
-
-	// ReclaimStrategy tunes how a warm Pod is acquired from the pool on resume.
-	// Only effective when Type is Reclaim.
-	// +optional
-	ReclaimStrategy *ReclaimStrategy `json:"reclaimStrategy,omitempty"`
 }
-
-// ReclaimStrategy tunes the pool acquisition performed when a sandbox paused
-// with the Reclaim strategy resumes.
-type ReclaimStrategy struct {
-	// PoolName overrides the SandboxSet pool the donor Pod is picked from.
-	// Defaults to the sandbox-pool label carried by the Sandbox.
-	// +optional
-	PoolName *string `json:"poolName,omitempty"`
-
-	// RequireSameRevision restricts candidates to Pods whose pod-template-hash
-	// equals status.updateRevision. When false any warm Pod of the pool is
-	// eligible and a mismatch is reported as drift instead of a rejection.
-	// +kubebuilder:default=false
-	// +optional
-	RequireSameRevision *bool `json:"requireSameRevision,omitempty"`
-
-	// CreateOnNoStock falls back to creating a fresh Pod when the pool holds no
-	// usable candidate within ReclaimTimeout. When false the resume keeps
-	// waiting and reports ReclaimNoStock.
-	// +kubebuilder:default=true
-	// +optional
-	CreateOnNoStock *bool `json:"createOnNoStock,omitempty"`
-
-	// ReclaimTimeout bounds how long a single resume waits for a usable
-	// candidate before the CreateOnNoStock fallback applies.
-	// +kubebuilder:default="30s"
-	// +optional
-	ReclaimTimeout *metav1.Duration `json:"reclaimTimeout,omitempty"`
-}
-
-// DefaultReclaimTimeout is applied when ReclaimStrategy.ReclaimTimeout is unset.
-const DefaultReclaimTimeout = 30 * time.Second
 
 // PauseStrategyTypeFor returns the effective pause strategy type of a sandbox.
 // An absent or untyped strategy behaves as Stop, matching the historical
@@ -393,33 +351,6 @@ func PauseStrategyTypeFor(box *Sandbox) PauseStrategyType {
 		return PauseStrategyStop
 	}
 	return box.Spec.PauseStrategy.Type
-}
-
-// ReclaimStrategyFor returns the effective reclaim configuration of a sandbox,
-// filling in defaults for unset fields. It returns nil when the sandbox does
-// not use the Reclaim pause strategy.
-func ReclaimStrategyFor(box *Sandbox) *ReclaimStrategy {
-	if PauseStrategyTypeFor(box) != PauseStrategyReclaim {
-		return nil
-	}
-	out := ReclaimStrategy{}
-	if box.Spec.PauseStrategy.ReclaimStrategy != nil {
-		out = *box.Spec.PauseStrategy.ReclaimStrategy.DeepCopy()
-	}
-	// Local variables rather than shared package-level ones: the returned
-	// pointers are writable by the caller and must not alias a global default.
-	if out.RequireSameRevision == nil {
-		requireSameRevision := false
-		out.RequireSameRevision = &requireSameRevision
-	}
-	if out.CreateOnNoStock == nil {
-		createOnNoStock := true
-		out.CreateOnNoStock = &createOnNoStock
-	}
-	if out.ReclaimTimeout == nil || out.ReclaimTimeout.Duration <= 0 {
-		out.ReclaimTimeout = &metav1.Duration{Duration: DefaultReclaimTimeout}
-	}
-	return &out
 }
 
 // HibernateStrategy configures the storage medium for hibernate state.
@@ -1031,7 +962,7 @@ const (
 	SandboxResumeReasonReclaimNoStock = "ReclaimNoStock"
 	// SandboxResumeReasonReclaimFailed marks a resume whose adoption failed for a non-stock reason.
 	SandboxResumeReasonReclaimFailed = "ReclaimFailed"
-	// SandboxResumeReasonReclaimTimeout marks a resume that waited past reclaimTimeout.
+	// SandboxResumeReasonReclaimTimeout marks a cold start after the pool wait expired.
 	SandboxResumeReasonReclaimTimeout = "ReclaimTimeout"
 	// SandboxResumeReasonReclaimDrift marks a successful adoption from a donor Pod
 	// whose revision, image or resources differ from the sandbox's own spec.

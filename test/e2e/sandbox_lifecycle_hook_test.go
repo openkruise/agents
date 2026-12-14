@@ -268,19 +268,9 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 	It("should resume by adopting a warm Pod and run postResume on that Pod", func() {
 		const marker = "/tmp/reclaim-post-resume"
 		sandbox := newHookSandbox("", "echo reclaim-ready > "+marker)
-		pool := createReclaimPool(ctx, sandbox, 1)
-		sandbox.Spec.PauseStrategy = reclaimPauseStrategy(pool.Name, false, 0)
-		Expect(k8sClient.Create(ctx, sandbox)).To(Succeed())
-		original := waitForBoundSandboxPod(ctx, sandbox)
+		pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
 		sandboxUID := sandbox.UID
 		donor, donorPod := waitForReclaimDonor(ctx, pool, "")
-
-		By("Pausing the receiver and removing its original Pod")
-		setPaused(sandbox, true)
-		waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionPaused, metav1.ConditionTrue,
-			agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed)
-		waitForSandboxResourceDeletion(ctx, original)
-		Expect(sandbox.UID).To(Equal(sandboxUID))
 
 		By("Resuming on the already running donor Pod")
 		setPaused(sandbox, false)

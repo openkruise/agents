@@ -55,11 +55,9 @@ see-also:
 
 The trade is explicit. `Reclaim` gives up *all* Pod-local state — rootfs, memory, IP —
 in exchange for a wake that contains no scheduling, no image pull and no container
-start. By default it also gives up spec exactness: a waking sandbox adopts whatever
-warm Pod the pool holds, so it may come back on a different template revision, and that
-drift is **recorded rather than prevented** ([D3](#decision-points)). The one
-non-negotiable is sidecar composition — a donor whose `spec.runtimes` differ cannot be
-re-mounted or re-initialized at all, and is never adopted.
+start. The controller checks that the donor and receiver have the same runtimes so
+the runtime handshake and volume mounts can run. It accepts a different template
+revision and reports the difference as `ReclaimDrift` ([D3](#decision-points)).
 
 Making this work requires decoupling the Pod name from the Sandbox name, which is today
 a load-bearing invariant in six places. That decoupling is the real engineering cost of
@@ -197,14 +195,15 @@ flowchart TB
     end
 
     subgraph R["Resume (Reclaim)"]
-        R1["spec.paused = false<br/>Phase = Resuming"] --> R2["resolve pool:<br/>reclaimStrategy.poolName<br/>or labels[sandbox-pool]"]
-        R2 --> R3["list pool + candidate filter<br/>(hard and soft predicates)"]
+        R1["spec.paused = false<br/>Phase = Resuming"] --> R2["Read the sandbox-pool label"]
+        R2 --> R3["Find an eligible donor in the original pool"]
         R3 --> R4["select donor"]
         R4 --> R5["ADOPT donor Pod"]
         R5 --> R6["PodRunning + containers consistent<br/>→ markResumeSucceeded → Running"]
         R6 --> R7["Initialize (existing)<br/>/init → token → ProcessCSIMounts"]
         R7 --> R8["PostResume hook and Ready"]
-        R3 -.->|"no stock at timeout"| R9["cold start: CreatePod<br/>(unless createOnNoStock=false)"]
+        R2 -.->|"no pool label"| R9["Cold start via CreatePod"]
+        R3 -.->|"no stock at timeout"| R9
     end
 
     subgraph A["Adopt (ordered, crash-safe)"]
@@ -221,29 +220,17 @@ flowchart TB
 
 ### API surface
 
-One new enum value, one new optional strategy struct, one new status counter. No new
-`SandboxPhase`: `Reclaim` uses the existing `Paused → Resuming → Running` progression,
-which keeps the gateway, the SDK and dashboards working unchanged. Why this is a third
-value rather than a wake path derived under `Stop` from the Sandbox's volume shape is
-[D8](#decision-points).
+Users opt in through `pauseStrategy.type` ([D8](#decision-points)). The existing
+`Paused → Resuming → Running` phases are unchanged.
 
 ```yaml
 spec:
   pauseStrategy:
     type: Reclaim
-    reclaimStrategy:            # optional; every field has a default
-      poolName: agent-pool      # default: labels[agents.kruise.io/sandbox-pool]
-      requireSameRevision: false
-      createOnNoStock: true
-      reclaimTimeout: 30s
 ```
 
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `poolName` | the sandbox's own `sandbox-pool` label | Which SandboxSet to take a donor from. Cross-namespace pools are not supported. |
-| `requireSameRevision` | `false` | When `true`, additionally reject donors whose `pod-template-hash` differs from this Sandbox's `status.updateRevision`. `false` prefers a warm Pod over an exact one — wake latency is the whole point — and reports the difference as drift instead. |
-| `createOnNoStock` | `true` | Fall back to `CreatePod` when no usable donor becomes available by `reclaimTimeout`. With `false`, the Sandbox remains `Resuming` and keeps checking the pool after the deadline. |
-| `reclaimTimeout` | `30s` | Bounds the wait before the fallback engages. Measured from the `Resumed` condition's last transition, so it survives controller restarts. |
+The controller selects the original pool, handles revision differences and bounds
+the wait for stock. These decisions apply to every Reclaim resume.
 
 `SandboxSetSpec.PauseStrategy` is copied verbatim onto each Sandbox it creates and is
 already part of the update-revision hash, so setting `Reclaim` on a pool propagates to
@@ -256,10 +243,10 @@ authoritative Pod pointer. Condition reasons make every outcome nameable:
 | Reason | Meaning |
 | --- | --- |
 | `ReclaimPauseSucceed` | Pause completed. The only observable difference from `StopPauseSucceed`. |
-| `ReclaimAdopt` | Resumed onto a donor Pod whose revision matches. |
-| `ReclaimDrift` | Resumed onto a donor Pod from a different template revision. Informational — it never blocks the resume. |
-| `ReclaimNoStock` | No usable donor. Either the wake fell back to a cold start, or `createOnNoStock: false` left it waiting. |
-| `ReclaimTimeout` | `reclaimTimeout` elapsed; falling back. |
+| `ReclaimAdopt` | Adopted a donor Pod with matching or unknown revision. |
+| `ReclaimDrift` | Adopted a donor Pod whose template hash differs from the expected revision. |
+| `ReclaimNoStock` | Waiting for a usable donor, or falling back immediately if the pool label is missing. |
+| `ReclaimTimeout` | The pool wait expired and the controller started cold creation. |
 | `ReclaimFailed` | Adoption was refused for a reason that will not fix itself, e.g. the Sandbox still carries `volumeClaimTemplates`. |
 
 ### Pause flow
@@ -278,29 +265,19 @@ Two consequences are worth stating because they shape the rest of the design:
 
 ### Resume flow: pick, lock, adopt
 
-Only the `pod == nil` branch of `handleResume` changes. It tries adoption first and
-falls through to the existing `CreatePod` when adoption reports "the pool cannot serve
-this", which keeps the fallback in one place and makes a wake never fail merely because
-the pool is drained.
+`handleResume` first finishes a recorded transfer. If there is no Pod or
+pending transfer, it tries adoption and uses the existing `CreatePod` path
+for cold starts.
 
-**1. Resolve the pool.** `reclaimStrategy.poolName` wins; otherwise the Sandbox's own
-`sandbox-pool` label — the same origin-pool resolution the recycle flow already uses.
-Neither present means the Sandbox did not come from a pool: warn and fall back.
+**1. Resolve the pool.** The controller reads the Sandbox's `sandbox-pool`
+label and looks for donors in the same namespace. If the label is missing,
+it emits a warning and immediately creates a Pod from the Sandbox template.
 
-**2. Filter candidates.** The filter splits into predicates that are *physical* and
-predicates that are *policy*, and the split is the heart of [D3](#decision-points):
-
-- **Hard — always enforced.** Not locked by anybody else; not already claimed; in the
-  neutral `available` state; its Pod exists, is `Running` and is not being deleted; and
-  `spec.runtimes` is equal. The last one is a prerequisite, not a preference: a donor
-  without the CSI sidecar has no endpoint for `ProcessCSIMounts` to talk to, and one
-  without `agent-runtime` leaves the `/init` handshake nowhere to go. Adopting either
-  yields a sandbox that reports `Running` but cannot serve work — strictly worse than a
-  cold start.
-- **Soft — only under `requireSameRevision: true`.** The donor Pod's
-  `pod-template-hash` must equal the Sandbox's `status.updateRevision`. Under the default
-  a mismatching donor is still adopted, and the mismatch surfaces as the `ReclaimDrift`
-  condition reason plus an event naming it.
+**2. Filter candidates.** A donor must be an available, unclaimed, unlocked
+member of the original SandboxSet. Its Pod must be running, controlled by
+the donor and free of a deletion timestamp. The runtime sets must match so
+the adopted Pod can serve the runtime handshake and CSI mounts. A different
+template revision is allowed and recorded on adoption.
 
 Selection then goes through the existing claim machinery — pick-cache slot plus the
 optimistic lock — so a donor can never be handed to a resume and to an ordinary claim at
@@ -375,19 +352,17 @@ of erroring forever; the donor-side release then converges on the same unlocked 
 
 ### Admission rules
 
-Six rules bound what a `Reclaim` sandbox may ask for. They are split across three
-enforcement points rather than one webhook, because neither CEL nor the webhook tree as
-it stands can carry all of them; the 2026-12-10 entry in
-[Implementation History](#implementation-history) records why.
+The SandboxSet and SandboxTemplate webhooks validate the strategy before pool
+creation. The controller also checks PVC bindings at resume because a Sandbox
+can be created or updated directly. See [Implementation History](#implementation-history)
+for the CEL limitations on volume claim templates.
 
-| Rule | Enforcement | Status |
-| --- | --- | --- |
-| `Reclaim` + non-empty `volumeClaimTemplates` | `ValidateReclaimPauseStrategy` in the SandboxSet validating webhook, re-checked in `AdoptPooledPod` which degrades to a cold start instead of adopting | **Implemented.** CEL cannot express it: controller-gen emits the field with `x-kubernetes-preserve-unknown-fields` and no declared type, so a rule referencing it fails to compile and takes the whole CRD down with it. |
-| `Reclaim` + `persistentContents` containing `memory` or `ip` | CEL on `SandboxSpec`, `has()`-guarded | **Implemented** |
-| `hibernateStrategy` set under `Reclaim` | CEL on `PauseStrategy` | **Implemented** |
-| `reclaimStrategy` set under any other type | CEL on `PauseStrategy` | **Implemented** |
-| `Reclaim` with no pool label and no `poolName` | — | **Not enforced at admission, by choice.** `AdoptPooledPod` warns and the resume falls back to a cold start, so a misconfigured sandbox degrades instead of being unusable; rejecting it would make an optional label mandatory. |
-| Switching an *existing* sandbox to `Reclaim` while its running Pod already has PVC volumes | needs a *Sandbox* validating webhook | **Not implemented** — the tree only has webhooks for `sandboxset`, `sandboxtemplate`, `sandboxupdateops` and `pod`. The `AdoptPooledPod` guard above is what keeps such a sandbox safe meanwhile: it never adopts, so the Pod is recreated by the cold-start path exactly as `Stop` would. |
+| Configuration with `Reclaim` | Enforcement |
+| --- | --- |
+| Volume claim templates or PVCs in the inline Pod template | Rejected by both webhooks. The controller falls back to cold creation if it encounters either on a Sandbox. |
+| `persistentContents` includes `memory` or `ip` | Rejected by both webhooks and the CEL rule on `SandboxSpec`. |
+| `hibernateStrategy` is present | Rejected by both webhooks and the CEL rule on `PauseStrategy`. |
+| No pool label | The controller emits a warning and immediately starts cold creation. |
 
 ## Hard Constraints
 
@@ -416,14 +391,10 @@ pointer rather than a derivable value, and every name-derived shortcut in the co
 becomes a bug. This is the constraint that produced
 [the six bindings](#the-name-binding).
 
-**4. The donor's spec is the donor's — by design.** If the original Sandbox was
-inplace-updated after it left the pool, the adopted Pod will not match. Under the default
-this is accepted, not filtered, and recorded as drift. Two consequences operators must
-plan for: a sandbox that inplace-updated to an image the pool does not carry will keep
-waking on the *pool's* image; and resource drift can move a sandbox off the spec its
-owner requested, including downward. Workloads that cannot tolerate either should set
-`requireSameRevision: true` and accept cold-start fallback during rollouts — or should
-not use `Reclaim`.
+**4. A donor may have a different Pod spec.** During a pool rollout, or after
+an in-place update of a claimed Sandbox, the adopted Pod may run a different
+image or have different resource limits. Use `Stop` when the Sandbox must
+resume from its own template.
 
 ## Decision Points
 
@@ -433,8 +404,8 @@ All eight are settled. The alternatives are retained so the reasoning stays revi
 | --- | --- | --- |
 | D1 | Where the pool pick runs | **Inside the sandbox controller**, calling the claim engine directly |
 | D2 | Disposition of the donor Sandbox CR | **Delete with `PropagationPolicy: Orphan`** |
-| D3 | Revision and compatibility strictness | **Adopt any warm Pod**, with two amendments |
-| D4 | Behavior when the pool has no stock | **Fall back to cold start** after `reclaimTimeout` |
+| D3 | Revision and compatibility | Require matching runtimes and report revision drift |
+| D4 | Behavior when the pool has no stock | Fall back to cold creation after a bounded wait |
 | D5 | CSI unmount on pause | **Neither**: no unmount here, a separate patch owns it |
 | D6 | Scope of the name-decoupling refactor | **Standalone PR first**, then `Reclaim` on top |
 | D7 | Feature gate | **None** |
@@ -464,37 +435,20 @@ Reusing that client avoids registering the manager's Sandbox indexes a second ti
   new one — a cold start spent on the pool instead of on the user, and double the API
   traffic. Only worth it if the donor's identity had to be preserved, which it does not.
 
-**D3. Revision and compatibility strictness.** — *B, with two amendments*
+**D3. Revision and compatibility.** A strict hash check would reject warm
+Pods even in an unchanged pool. Claim writes an owner label into the receiver's
+Pod template, and the template hash includes labels. When both hashes are known
+and differ, the controller reports `ReclaimDrift` through the `Resumed` condition
+and an event. This signal alone cannot distinguish metadata changes from image
+or resource changes. Matching runtimes remain mandatory.
 
-Adopt any warm Pod: best wake latency and best pool utilization, with
-`requireSameRevision` available as an opt-in for workloads that must resume identically.
-
-The substantive objection to a permissive default is undebuggability — a sandbox
-resuming on a different image with nothing recording the fact, which turns a
-platform-level decision into a per-incident mystery. Two amendments remove the objection
-while keeping all of the latency benefit:
-
-- **`spec.runtimes` equality is a hard predicate**, deliberately *not* governed by
-  `requireSameRevision`. Sidecar composition is a functional prerequisite, not a
-  consistency preference, so it is not a policy knob.
-- **Drift is recorded, never silent.** The `ReclaimDrift` condition reason and event
-  carry the adopted revision, so "the sandbox behaved differently after waking" is
-  answerable from `kubectl describe sandbox` alone.
-
-Rejected alternative: require a matching `pod-template-hash` by default. A waking sandbox
-would come back exactly as it left, but during a SandboxSet rollout the pool can hold no
-matching revision, so wakes would degrade to cold start precisely when the platform is
-under the most pressure.
-
-**D4. Behavior when the pool has no stock.** — *A*
-
-- **A. Fall back to cold-start `CreatePod`** after `reclaimTimeout`. A wake always
-  succeeds; latency becomes bimodal, which is why the fallback must be *visible* —
-  otherwise "reclaim got slow" is indistinguishable from "reclaim broke".
-- **B. Keep retrying and leave the sandbox Paused.** Predictable latency when it does
-  wake, but the inbound request that triggered the wake now fails or hangs. For
-  wake-on-traffic that is a user-visible outage, so it is available as
-  `createOnNoStock: false` rather than being the default.
+**D4. Behavior when the pool has no stock.** The controller checks the pool
+once per second for up to five seconds, measured from the last transition of
+`Resumed` to false. This preserves the deadline across controller restarts.
+After the deadline the controller emits `ReclaimTimeout` and creates a Pod
+from the Sandbox template. A short wait leaves time for a cold start when
+an ingress request triggers the wake. An adoption already in progress uses
+its saved marker to finish safely.
 
 **D5. CSI unmount on pause.** — *C, neither original option*
 
@@ -566,13 +520,8 @@ B fails on three counts:
   pool" stops being answerable with a selector. This is the undebuggability objection
   from D3, one level up.
 
-What B gets right is that capability should be checked early instead of discovered at
-wake time. That belongs at admission, and is the unimplemented row in
-[Admission rules](#admission-rules) — not in the wake path. B also has nowhere to put
-`requireSameRevision`, `createOnNoStock`, `reclaimTimeout` and `poolName`, so it needs
-an opt-in field after all. A middle form, `stopStrategy.resumeFrom: Template|Pool`, is
-isomorphic to A while leaving `pauseStrategy.type` no longer naming the mechanism, and
-costs existing users a migration.
+A future Sandbox admission check could reject incompatible PVCs on direct
+updates. The controller already handles this case at resume.
 
 ## Security
 
@@ -598,10 +547,9 @@ this shows up in practice. Flagged as a follow-up rather than solved here.
 
 ## Observability
 
-Implemented in PR #1366: the six condition reasons above, an event per outcome naming
-the donor, `status.reclaimCount`, and a log line per adoption carrying the original
-Sandbox, the donor Sandbox, the donor Pod and the revision comparison. Adoption is
-surprising enough when reading logs that it has to be self-explanatory.
+Use `status.reclaimCount`, the bound Pod UID and the `Resumed` condition to
+verify adoption. The `ReclaimTimeout` event records fallback even after the
+Sandbox becomes ready and the condition changes.
 
 Deferred to a follow-up so the implementation diff stays reviewable: the four metric
 series this design calls for —
@@ -619,57 +567,56 @@ Also worth doing: `kubectl get sandbox` already prints `Status`, `Claimed` and
 
 ## Compatibility and Rollback
 
-- **CRD.** One new enum value plus optional status fields. All additive; old controllers
-  ignore them. The CRD must be upgraded *before* any Sandbox sets `Reclaim`, since an old
-  CRD rejects the new enum value.
-- **New controller, existing sandboxes.** `status.podInfo.name` is empty, the accessor
-  falls back to the Sandbox name, behavior is byte-identical to today. The #1356 refactor
-  is a no-op for every sandbox that has never been reclaimed.
-- **Webhook.** The SandboxSet validating webhook carries the `volumeClaimTemplates`
-  rejection. Without it that combination is accepted and only fails at wake time — the
-  worst place to discover it — which is why the controller re-checks it and degrades to a
-  cold start instead of adopting.
-- **Rollback is the one genuinely dangerous direction.** A downgraded controller looks
-  for `pod.Name == sandbox.Name`, does not find it, concludes the Pod is missing, and
-  creates a second Pod. With no feature gate (D7) this is mitigated procedurally: before
-  downgrading, verify that no Sandbox carries a non-empty Pod pointer.
+- **Upgrade.** Install the CRDs, controller and webhooks before enabling
+  `Reclaim`. An older CRD rejects the new enum value. Existing Sandboxes with
+  no recorded Pod name continue to resolve their Pod by Sandbox name.
+- **Preview installations.** Remove nested pool, revision, fallback and wait
+  settings from draft manifests. Use `Stop` for workloads that must resume
+  from their own template.
+- **Rollback.** Before reverting to a controller that assumes identical names,
+  stop new Reclaim resumes and let pending transfers finish. Check for active
+  markers and Sandbox bindings that point to a differently named Pod.
 
   ```sh
   kubectl get sandbox -A -o json \
-    | jq -r '.items[] | select((.status.podInfo.name // "") != "")
-             | "\(.metadata.namespace)/\(.metadata.name)"'
+    | jq -r '.items[] | select(
+        (.status.podInfo.name // .metadata.name) as $pod |
+        ($pod != "" and $pod != .metadata.name) or
+        .metadata.annotations["agents.kruise.io/reclaim-adopted-from"] or
+        .metadata.annotations["agents.kruise.io/reclaim-donor-of"])
+        | "\(.metadata.namespace)/\(.metadata.name)"'
   ```
 
-  Any output means a reclaim-adopted Sandbox exists and the controller must not be
-  downgraded until those Sandboxes are deleted, or re-paused under a strategy that
-  recreates their Pod by name. Rolling back #1356 *alone* is always safe, because nothing
-  writes the pointer until `Reclaim` lands — which is precisely why D6-A ships first.
+  Resolve these bindings under the new controller before downgrading.
+  A controller that looks up only the Sandbox name could create a second Pod.
 
 ## Test Plan
 
-**Landed with PR #1366 (unit).**
+**Unit and admission coverage.**
 
-- Strategy resolution and every default, including that a defaulted strategy does not
-  alias the caller's object or leak between calls.
+- Strategy resolution, including the historical `Stop` default.
 - Every candidate rejection reason, and every pool/client failure during acquisition —
   asserting outcomes, not just absence of panics: a lost donor lock must release its
   pick-cache slot, and a broken read must be reported rather than collapsing into "no
   donor available".
-- The full adopt sequence, drift reporting, both no-stock fallbacks, a non-`Reclaim`
+- The full adopt sequence, drift reporting, missing and empty pools, a non-`Reclaim`
   sandbox never adopting, a sandbox carrying PVC templates never adopting, and both
   crash-recovery rows. Failure injection asserts the ordering property that makes
   recovery sufficient — e.g. a failed A2 leaves the A1 marker behind, and a failed A4
   happens *after* `podInfo` and `reclaimCount` are recorded.
-- The resume-side wiring: adoption instead of creation, `createOnNoStock: false` leaving
-  the resume waiting with no Pod created, and the cold-start fallback with its warning.
+- Recovery after a temporary shortage, a cold start when the deadline expires,
+  and release of a locked donor if the origin pool changes before transfer.
 - The admission rules, positive and negative.
 - CRD installation into a real API server via envtest, which is what caught the
   uncompilable CEL rule.
 
-**Still to add.** envtest coverage of the end-to-end pause → resume cycle against a real
-pool, including that the SandboxSet scales a replacement; two Sandboxes resuming
-concurrently against a one-donor pool with exactly one winner; reclaim during a SandboxSet
-rollout under both `requireSameRevision` settings; and an e2e NAS-backed case that writes
+**E2E coverage.** Claim a Sandbox from a SandboxSet configured with `Reclaim`.
+Verify adoption and pool replenishment, the post-resume hook on the bound Pod,
+an empty pool timing out, a temporarily locked donor becoming available,
+Pod protection and upgrade after adoption.
+
+**Still to add.** Two Sandboxes resuming concurrently against a one-donor pool
+with exactly one winner, reclaim during a pool rollout, and a NAS-backed test that writes
 a marker file, pauses, resumes via reclaim and asserts the file is present **at the same
 path**. The number that justifies the feature is end-to-end wake latency against `Stop`
 on the same template, under `AutoPausePolicy.Resume.OnIngressTraffic`.
@@ -705,10 +652,9 @@ on the same template, under `AutoPausePolicy.Resume.OnIngressTraffic`.
   client-backed list. D1 is still honored. **The crash marker stores the donor name, not
   its UID**: recovery has to look the donor up, and Sandbox objects carry no UID label to
   list by; identity is still verified before the delete because the donor was locked with
-  the resuming sandbox as its owner. **The soft predicate compares only
-  `pod-template-hash`**, not image and resources as first drafted: those live in the Pod
-  spec, and the revision hash already captures them, so comparing them separately would
-  only add a second source of truth. The originally planned Pod-name override (naming a
+  the resuming sandbox as its owner. Revision drift detection compares the donor
+  Pod's `pod-template-hash` with the receiver's `status.updateRevision`.
+  The originally planned Pod-name override (naming a
   Pod independently of its Sandbox) was dropped as unnecessary: an adopted Pod keeps the
   donor's immutable name, so no code path ever needs to choose one.
 - 2026-12-10: CI on #1366 rejected the admission rules as written. The

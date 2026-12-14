@@ -37,18 +37,14 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
-	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
-// ReclaimControl adopts a warm Pod from a SandboxSet pool for a sandbox that was
-// paused with the Reclaim strategy. It is the resume-side counterpart of the pause
-// path, which simply deletes the Pod and keeps the Sandbox object.
-//
-// Adoption breaks the historical assumption that the Pod name equals the Sandbox
-// name: the donor Pod keeps its own immutable name and the resuming sandbox records
-// it in status.podInfo.name. Everything downstream resolves the Pod through
-// agentsv1alpha1.PodNameFor, so the mismatch stays contained.
+// Keep the pool wait short enough to leave time for a cold start on traffic-driven wakes.
+const reclaimPoolWait = 5 * time.Second
+
+// ReclaimControl adopts a warm Pod from the Sandbox's original SandboxSet.
+// The donor Pod keeps its name, so consumers resolve it through PodNameFor.
 type ReclaimControl struct {
 	client.Client
 	recorder  record.EventRecorder
@@ -78,40 +74,28 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 	if marker := box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]; marker != "" {
 		return r.resumeAdoption(ctx, args, marker)
 	}
-	strategy := agentsv1alpha1.ReclaimStrategyFor(box)
-	if strategy == nil {
+	if agentsv1alpha1.PauseStrategyTypeFor(box) != agentsv1alpha1.PauseStrategyReclaim {
 		return false, nil
 	}
 	// Adoption cannot attach claims to the donor Pod's immutable volumes.
 	if HasPVCVolumes(box) {
-		if !*strategy.CreateOnNoStock {
-			r.recorder.Eventf(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
-				"PVC volumes prevent pooled Pod adoption")
-			setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
-				"PVC volumes prevent pooled Pod adoption", time.Now())
-			return true, nil
-		}
 		r.recorder.Eventf(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimFailed,
 			"reclaim cannot adopt a pooled pod with PVC volumes, creating a pod instead")
 		return false, nil
 	}
 
-	pool := reclaimPoolFor(box, strategy)
+	pool := box.Labels[agentsv1alpha1.LabelSandboxPool]
 	if pool == "" {
-		if !*strategy.CreateOnNoStock {
-			setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
-				"no pool configured for reclaim", time.Now())
-			return true, nil
-		}
 		r.recorder.Eventf(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
 			"no pool configured for reclaim")
 		return false, nil
 	}
 	now := time.Now()
-	if *strategy.CreateOnNoStock && reclaimWaitRemaining(newStatus, strategy.ReclaimTimeout.Duration, now) <= 0 {
+	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+	if reclaimWaitRemaining(cond, now) <= 0 {
 		reason := agentsv1alpha1.SandboxResumeReasonReclaimTimeout
-		message := fmt.Sprintf("no usable donor pod within %s, falling back to creating a pod", strategy.ReclaimTimeout.Duration)
-		if cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed)); cond == nil || cond.Reason != reason {
+		message := fmt.Sprintf("no usable donor pod within %s, falling back to creating a pod", reclaimPoolWait)
+		if cond.Reason != reason {
 			r.recorder.Event(box, corev1.EventTypeWarning, reason, message)
 		}
 		setReclaimResumeCondition(newStatus, reason, message, now)
@@ -119,13 +103,11 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 	}
 
 	result, err := claimengine.PickForReclaim(ctx, claimengine.ReclaimPickOptions{
-		Namespace:           box.Namespace,
-		Pool:                pool,
-		User:                box.Name,
-		LockString:          string(box.UID),
-		Runtimes:            box.Spec.Runtimes,
-		UpdateRevision:      newStatus.UpdateRevision,
-		RequireSameRevision: *strategy.RequireSameRevision,
+		Namespace:  box.Namespace,
+		Pool:       pool,
+		User:       box.Name,
+		LockString: string(box.UID),
+		Runtimes:   box.Spec.Runtimes,
 		Prepare: func(ctx context.Context, result *claimengine.ReclaimPickResult) error {
 			return r.markAdoptingFrom(ctx, box, result.Donor, result.Pod)
 		},
@@ -143,15 +125,6 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 	return r.adoptDonorPod(ctx, args, result.Donor, result.Pod)
 }
 
-// reclaimPoolFor resolves the pool the donor must come from: the explicit override
-// wins, otherwise the pool label the sandbox was created with.
-func reclaimPoolFor(box *agentsv1alpha1.Sandbox, strategy *agentsv1alpha1.ReclaimStrategy) string {
-	if strategy.PoolName != nil && *strategy.PoolName != "" {
-		return *strategy.PoolName
-	}
-	return box.Labels[agentsv1alpha1.LabelSandboxPool]
-}
-
 // ReclaimResumeRequeueAfter schedules another pool check while a resume is
 // waiting for stock. Pool members' watch events enqueue their own Sandboxes.
 func ReclaimResumeRequeueAfter(box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus, now time.Time) time.Duration {
@@ -165,24 +138,19 @@ func ReclaimResumeRequeueAfter(box *agentsv1alpha1.Sandbox, status *agentsv1alph
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentsv1alpha1.SandboxResumeReasonReclaimNoStock {
 		return 0
 	}
-	strategy := agentsv1alpha1.ReclaimStrategyFor(box)
-	if strategy == nil || HasPVCVolumes(box) || reclaimPoolFor(box, strategy) == "" {
+	if agentsv1alpha1.PauseStrategyTypeFor(box) != agentsv1alpha1.PauseStrategyReclaim ||
+		box.Labels[agentsv1alpha1.LabelSandboxPool] == "" || HasPVCVolumes(box) {
 		return 0
 	}
-	const poolCheckInterval = time.Second
-	if !*strategy.CreateOnNoStock {
-		return poolCheckInterval
-	}
-	return min(poolCheckInterval, max(time.Millisecond, reclaimWaitRemaining(status, strategy.ReclaimTimeout.Duration, now)))
+	return min(time.Second, max(time.Millisecond, reclaimWaitRemaining(cond, now)))
 }
 
 // A change of reason while Resumed is False keeps its original transition time.
-func reclaimWaitRemaining(status *agentsv1alpha1.SandboxStatus, timeout time.Duration, now time.Time) time.Duration {
-	cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed))
+func reclaimWaitRemaining(cond *metav1.Condition, now time.Time) time.Duration {
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.LastTransitionTime.IsZero() {
-		return timeout
+		return reclaimPoolWait
 	}
-	return cond.LastTransitionTime.Add(timeout).Sub(now)
+	return cond.LastTransitionTime.Add(reclaimPoolWait).Sub(now)
 }
 
 func setReclaimResumeCondition(status *agentsv1alpha1.SandboxStatus, reason, message string, now time.Time) {
@@ -305,11 +273,11 @@ func (r *ReclaimControl) resumeAdoption(ctx context.Context, args EnsureFuncArgs
 		}
 	}
 
-	strategy := agentsv1alpha1.ReclaimStrategyFor(box)
-	cancel := deleting || strategy == nil || HasPVCVolumes(box) ||
+	pool := box.Labels[agentsv1alpha1.LabelSandboxPool]
+	cancel := deleting || agentsv1alpha1.PauseStrategyTypeFor(box) != agentsv1alpha1.PauseStrategyReclaim || HasPVCVolumes(box) ||
 		(adoption.Generation != 0 && adoption.Generation != box.Generation)
-	if cancel || donor == nil || pod == nil || !donor.DeletionTimestamp.IsZero() ||
-		claimengine.ReclaimPodRejection(donor, pod, args.NewStatus.UpdateRevision, *strategy.RequireSameRevision) != "" {
+	if cancel || donor == nil || claimengine.ReclaimDonorRejection(donor, pool, box.Spec.Runtimes) != "" ||
+		!claimengine.CanAdoptPod(donor, pod) {
 		return false, r.releaseAdoption(ctx, box, donor)
 	}
 	locked, err := r.ensureDonorLocked(ctx, box, donor)
@@ -386,9 +354,7 @@ func (r *ReclaimControl) ensureDonorLocked(ctx context.Context, box *agentsv1alp
 	if holdsReclaimLock(donor, box) {
 		return true, nil
 	}
-	state, _ := utils.GetSandboxState(donor)
-	if donor.Annotations[agentsv1alpha1.AnnotationLock] != "" ||
-		donor.Labels[agentsv1alpha1.LabelSandboxIsClaimed] == agentsv1alpha1.True || state != sandboxstate.Available {
+	if donor.Annotations[agentsv1alpha1.AnnotationLock] != "" {
 		return false, r.clearAdoptionMarker(ctx, box)
 	}
 	err := claimengine.LockReclaimDonor(ctx, r.Client, donor, string(box.UID), box.Name)
