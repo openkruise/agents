@@ -87,7 +87,6 @@ func availableDonor(name, podName string, runtimes []v1alpha1.RuntimeConfig) (*v
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
 			Namespace: "default",
-			Labels:    map[string]string{v1alpha1.PodLabelTemplateHash: "rev-1"},
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: v1alpha1.GroupVersion.String(),
 				Kind:       v1alpha1.SandboxControllerKind.Kind,
@@ -165,25 +164,12 @@ func TestPickForReclaim(t *testing.T) {
 		}
 	})
 
-	t.Run("revision mismatch is a rejection only when required", func(t *testing.T) {
+	t.Run("a different SandboxSet cannot supply a mislabeled donor", func(t *testing.T) {
 		donor, pod := availableDonor("donor", "donor-pod", runtimes)
-		scheme := reclaimTestScheme(t)
-		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(donor, pod).Build()
-		// A different revision is accepted by default: any warm Pod is usable.
-		res, err := PickForReclaim(context.Background(), ReclaimPickOptions{
-			Namespace: "default", Pool: "pool-a", Runtimes: runtimes, UpdateRevision: "rev-2",
-		}, &sync.Map{}, cli)
-		if err != nil {
-			t.Fatalf("PickForReclaim() without RequireSameRevision error = %v", err)
-		}
-		if res.Pod.Name != "donor-pod" {
-			t.Errorf("pod name = %q, want donor-pod", res.Pod.Name)
-		}
-
-		// The same donor is rejected once the caller asks for the same revision.
-		_, err = PickForReclaim(context.Background(), ReclaimPickOptions{
-			Namespace: "default", Pool: "pool-a", Runtimes: runtimes, UpdateRevision: "rev-2",
-			RequireSameRevision: true,
+		donor.OwnerReferences[0].Name = "pool-b"
+		cli := fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).WithObjects(donor, pod).Build()
+		_, err := PickForReclaim(t.Context(), ReclaimPickOptions{
+			Namespace: "default", Pool: "pool-a", Runtimes: runtimes,
 		}, &sync.Map{}, cli)
 		if !errors.Is(err, ErrNoReclaimCandidate) {
 			t.Fatalf("error = %v, want ErrNoReclaimCandidate", err)
@@ -232,10 +218,9 @@ func TestRuntimeConfigsEqual(t *testing.T) {
 func TestCheckReclaimCandidate(t *testing.T) {
 	runtimes := []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
 	opts := ReclaimPickOptions{
-		Namespace:      "default",
-		Pool:           "pool-a",
-		Runtimes:       runtimes,
-		UpdateRevision: "rev-1",
+		Namespace: "default",
+		Pool:      "pool-a",
+		Runtimes:  runtimes,
 	}
 	ctx := context.Background()
 
@@ -321,12 +306,11 @@ func TestCheckReclaimCandidate(t *testing.T) {
 func TestPickForReclaim_APIFailures(t *testing.T) {
 	runtimes := []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
 	opts := ReclaimPickOptions{
-		Namespace:      "default",
-		Pool:           "pool-a",
-		User:           "my-box",
-		LockString:     "box-uid",
-		Runtimes:       runtimes,
-		UpdateRevision: "rev-1",
+		Namespace:  "default",
+		Pool:       "pool-a",
+		User:       "my-box",
+		LockString: "box-uid",
+		Runtimes:   runtimes,
 	}
 	ctx := context.Background()
 

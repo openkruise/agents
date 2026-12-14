@@ -616,26 +616,13 @@ var _ = Describe("Sandbox", func() {
 	})
 
 	Context("Reclaim recovery", func() {
-		startPaused := func(replicas int32, fallback bool, timeout time.Duration) (*agentsv1alpha1.SandboxSet, *corev1.Pod) {
-			pool := createReclaimPool(ctx, sandbox, replicas)
-			sandbox.Spec.PauseStrategy = reclaimPauseStrategy(pool.Name, fallback, timeout)
-			Expect(k8sClient.Create(ctx, sandbox)).To(Succeed())
-			original := waitForBoundSandboxPod(ctx, sandbox)
-			sandbox.Spec.Paused = true
-			Expect(updateSandboxSpec(ctx, sandbox)).To(Succeed())
-			waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionPaused, metav1.ConditionTrue,
-				agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed)
-			waitForSandboxResourceDeletion(ctx, original)
-			return pool, original
-		}
-
 		resume := func() {
 			sandbox.Spec.Paused = false
 			Expect(updateSandboxSpec(ctx, sandbox)).To(Succeed())
 		}
 
 		adopt := func() *corev1.Pod {
-			pool, _ := startPaused(1, false, 0)
+			pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
 			donor, donorPod := waitForReclaimDonor(ctx, pool, "")
 			resume()
 			adopted := waitForBoundSandboxPod(ctx, sandbox)
@@ -646,7 +633,7 @@ var _ = Describe("Sandbox", func() {
 		}
 
 		It("cold-starts after an empty pool reaches its reclaim timeout", func() {
-			_, original := startPaused(0, true, 15*time.Second)
+			_, original := claimAndPauseForReclaim(ctx, sandbox, 0)
 			resume()
 			waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionResumed, metav1.ConditionFalse,
 				agentsv1alpha1.SandboxResumeReasonReclaimNoStock)
@@ -663,23 +650,22 @@ var _ = Describe("Sandbox", func() {
 			}, 30*time.Second, time.Second).Should(Succeed())
 		})
 
-		It("waits past the timeout without cold-starting and adopts once the pool is replenished", func() {
-			const timeout = 4 * time.Second
-			pool, _ := startPaused(0, false, timeout)
+		It("adopts a warm Pod when its donor becomes available during the wait", func() {
+			pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
+			donor, donorPod := waitForReclaimDonor(ctx, pool, "")
+			// Hold the only warm donor so the retry does not depend on Pod startup time.
+			before := donor.DeepCopy()
+			metav1.SetMetaDataAnnotation(&donor.ObjectMeta, agentsv1alpha1.AnnotationLock, "other-claim")
+			Expect(k8sClient.Patch(ctx, donor, client.MergeFrom(before))).To(Succeed())
 			resume()
 			waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionResumed, metav1.ConditionFalse,
 				agentsv1alpha1.SandboxResumeReasonReclaimNoStock)
-			Consistently(func(g Gomega) {
-				pods := &corev1.PodList{}
-				g.Expect(k8sClient.List(ctx, pods, client.InNamespace(sandbox.Namespace))).To(Succeed())
-				g.Expect(pods.Items).To(BeEmpty())
-			}, timeout+time.Second, 500*time.Millisecond).Should(Succeed())
 
-			before := pool.DeepCopy()
-			pool.Spec.Replicas = 1
-			Expect(k8sClient.Patch(ctx, pool, client.MergeFrom(before))).To(Succeed())
+			before = donor.DeepCopy()
+			delete(donor.Annotations, agentsv1alpha1.AnnotationLock)
+			Expect(k8sClient.Patch(ctx, donor, client.MergeFrom(before))).To(Succeed())
 			adopted := waitForBoundSandboxPod(ctx, sandbox)
-			Expect(adopted.Name).NotTo(Equal(sandbox.Name))
+			Expect(adopted.UID).To(Equal(donorPod.UID))
 			Expect(sandbox.Status.ReclaimCount).To(Equal(int32(1)))
 		})
 
@@ -784,28 +770,61 @@ func assertSandboxPodDeleteProtection(ctx context.Context, box *agentsv1alpha1.S
 	Expect(metav1.IsControlledBy(current, box)).To(BeTrue())
 }
 
-func createReclaimPool(ctx context.Context, box *agentsv1alpha1.Sandbox, replicas int32) *agentsv1alpha1.SandboxSet {
+// claimAndPauseForReclaim replaces the fixture with a real claimed Sandbox.
+// Both the pause strategy and the origin pool must come from the SandboxSet.
+func claimAndPauseForReclaim(ctx context.Context, box *agentsv1alpha1.Sandbox, replicas int32) (*agentsv1alpha1.SandboxSet, *corev1.Pod) {
+	GinkgoHelper()
 	pool := &agentsv1alpha1.SandboxSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "reclaim-pool", Namespace: box.Namespace},
 		Spec: agentsv1alpha1.SandboxSetSpec{
 			Replicas:                replicas,
 			EmbeddedSandboxTemplate: *box.Spec.EmbeddedSandboxTemplate.DeepCopy(),
+			Lifecycle:               box.Spec.Lifecycle,
+			Runtimes:                box.Spec.Runtimes,
+			PauseStrategy:           &agentsv1alpha1.PauseStrategy{Type: agentsv1alpha1.PauseStrategyReclaim},
 		},
 	}
 	Expect(k8sClient.Create(ctx, pool)).To(Succeed())
 	DeferCleanup(func() error { return client.IgnoreNotFound(k8sClient.Delete(ctx, pool)) })
-	return pool
-}
+	if replicas > 0 {
+		waitForReclaimDonor(ctx, pool, "")
+	}
 
-func reclaimPauseStrategy(pool string, fallback bool, timeout time.Duration) *agentsv1alpha1.PauseStrategy {
-	strategy := &agentsv1alpha1.ReclaimStrategy{PoolName: &pool, CreateOnNoStock: &fallback}
-	if timeout > 0 {
-		strategy.ReclaimTimeout = &metav1.Duration{Duration: timeout}
+	By("Claiming one Sandbox from the original pool")
+	claim := &agentsv1alpha1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "reclaim-claim", Namespace: pool.Namespace},
+		Spec: agentsv1alpha1.SandboxClaimSpec{
+			TemplateName:     pool.Name,
+			CreateOnNoStock:  replicas == 0,
+			SkipInitRuntime:  len(box.Spec.Template.Spec.InitContainers) == 0,
+			WaitReadyTimeout: &metav1.Duration{Duration: time.Minute},
+		},
 	}
-	return &agentsv1alpha1.PauseStrategy{
-		Type:            agentsv1alpha1.PauseStrategyReclaim,
-		ReclaimStrategy: strategy,
-	}
+	Expect(k8sClient.Create(ctx, claim)).To(Succeed())
+	DeferCleanup(func() error { return client.IgnoreNotFound(k8sClient.Delete(ctx, claim)) })
+	Eventually(func(g Gomega) {
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+		g.Expect(claim.Status.Phase).To(Equal(agentsv1alpha1.SandboxClaimPhaseCompleted))
+	}, 2*time.Minute, time.Second).Should(Succeed())
+	Expect(claim.Status.ClaimedReplicas).To(Equal(int32(1)), claim.Status.Message)
+	claimed := &agentsv1alpha1.SandboxList{}
+	Expect(k8sClient.List(ctx, claimed, client.InNamespace(pool.Namespace),
+		client.MatchingLabels{agentsv1alpha1.LabelSandboxClaimName: claim.Name})).To(Succeed())
+	Expect(claimed.Items).To(HaveLen(1))
+	*box = claimed.Items[0]
+	Expect(box.Labels[agentsv1alpha1.LabelSandboxPool]).To(Equal(pool.Name))
+	Expect(agentsv1alpha1.PauseStrategyTypeFor(box)).To(Equal(agentsv1alpha1.PauseStrategyReclaim))
+	original := waitForBoundSandboxPod(ctx, box)
+	uid := box.UID
+
+	By("Pausing the claimed Sandbox and removing its original Pod")
+	box.Spec.Paused = true
+	Expect(updateSandboxSpec(ctx, box)).To(Succeed())
+	waitForReclaimCondition(ctx, box, agentsv1alpha1.SandboxConditionPaused, metav1.ConditionTrue,
+		agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed)
+	waitForSandboxResourceDeletion(ctx, original)
+	Expect(box.UID).To(Equal(uid))
+	return pool, original
 }
 
 func waitForReclaimDonor(ctx context.Context, pool *agentsv1alpha1.SandboxSet, previousUID types.UID) (*agentsv1alpha1.Sandbox, *corev1.Pod) {
@@ -813,7 +832,7 @@ func waitForReclaimDonor(ctx context.Context, pool *agentsv1alpha1.SandboxSet, p
 	Eventually(func(g Gomega) {
 		members := &agentsv1alpha1.SandboxList{}
 		g.Expect(k8sClient.List(ctx, members, client.InNamespace(pool.Namespace),
-			client.MatchingLabels{agentsv1alpha1.LabelSandboxPool: pool.Name})).To(Succeed())
+			client.MatchingLabels{agentsv1alpha1.LabelSandboxPool: pool.Name, agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.False})).To(Succeed())
 		g.Expect(members.Items).To(HaveLen(1))
 		*donor = members.Items[0]
 		g.Expect(metav1.IsControlledBy(donor, pool)).To(BeTrue())

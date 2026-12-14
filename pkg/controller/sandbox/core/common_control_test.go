@@ -5281,7 +5281,7 @@ func TestCommonControl_EnsureSandboxPaused_ReclaimReason(t *testing.T) {
 
 // TestCommonControl_handleResume_Reclaim covers the resume-side wiring: a Reclaim
 // sandbox adopts a warm Pod, and only falls back to the ordinary cold start when the
-// pool cannot serve it and createOnNoStock allows that.
+// pool cannot serve it within the wait window.
 func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 	runtimes := []agentsv1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
 
@@ -5348,36 +5348,6 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		}
 	})
 
-	t.Run("without stock and createOnNoStock disabled the resume waits", func(t *testing.T) {
-		box := reclaimBox(runtimes, true)
-		coldStartTemplate(box)
-		createOnNoStock := false
-		box.Spec.PauseStrategy.ReclaimStrategy = &agentsv1alpha1.ReclaimStrategy{
-			CreateOnNoStock: &createOnNoStock,
-		}
-		control, recorder := newControl(t, box)
-		newStatus := box.Status.DeepCopy()
-
-		if err := control.handleResume(context.TODO(),
-			EnsureFuncArgs{Pod: nil, Box: box, NewStatus: newStatus}); err != nil {
-			t.Fatalf("handleResume() unexpected error: %v", err)
-		}
-		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
-		if cond == nil || cond.Status != metav1.ConditionFalse ||
-			cond.Reason != agentsv1alpha1.SandboxResumeReasonReclaimNoStock {
-			t.Errorf("Resumed condition = %+v, want False/%s", cond, agentsv1alpha1.SandboxResumeReasonReclaimNoStock)
-		}
-		created := &corev1.Pod{}
-		if err := control.Client.Get(context.TODO(),
-			client.ObjectKey{Namespace: box.Namespace, Name: box.Name}, created); err == nil {
-			t.Error("a pod was created although createOnNoStock is disabled")
-		}
-		if events := drainEvents(recorder); eventsContain(events, agentsv1alpha1.SandboxResumeReasonReclaimNoStock) {
-			// The waiting path is not a failure, so it must not raise a warning.
-			t.Errorf("unexpected warning events: %v", events)
-		}
-	})
-
 	t.Run("without stock the resume waits until the deadline before creating", func(t *testing.T) {
 		// No runtimes here: their sidecar injection templates are not registered in a
 		// unit test, and the fallback needs none of them to be observable.
@@ -5390,10 +5360,12 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		require.NoError(t, control.handleResume(t.Context(), EnsureFuncArgs{Box: box, NewStatus: newStatus}))
 		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 		require.NotNil(t, cond)
+		require.Equal(t, metav1.ConditionFalse, cond.Status)
 		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, cond.Reason)
+		require.False(t, eventsContain(drainEvents(recorder), agentsv1alpha1.SandboxResumeReasonReclaimNoStock))
 		require.Equal(t, box.Status.Conditions[0].LastTransitionTime, cond.LastTransitionTime)
 		require.True(t, apierrors.IsNotFound(control.Get(t.Context(), client.ObjectKeyFromObject(box), &corev1.Pod{})))
-		cond.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
+		cond.LastTransitionTime = metav1.NewTime(time.Now().Add(-reclaimPoolWait))
 
 		if err := control.handleResume(context.TODO(),
 			EnsureFuncArgs{Pod: nil, Box: box, NewStatus: newStatus}); err != nil {
@@ -5410,11 +5382,9 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		assert.Equal(t, box.Name, newStatus.PodInfo.Name)
 	})
 
-	t.Run("uses replenished stock after the deadline when fallback is disabled", func(t *testing.T) {
+	t.Run("uses replenished stock before the deadline", func(t *testing.T) {
 		box := reclaimBox(nil, true)
-		box.Spec.PauseStrategy.ReclaimStrategy = &agentsv1alpha1.ReclaimStrategy{CreateOnNoStock: ptr.To(false)}
 		box.Status.Conditions[0].Reason = agentsv1alpha1.SandboxResumeReasonReclaimNoStock
-		box.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
 		donor, pod := reclaimDonor(nil)
 		control, _ := newControl(t, box, donor, pod)
 		status := box.Status.DeepCopy()

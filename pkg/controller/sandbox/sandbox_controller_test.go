@@ -1142,12 +1142,12 @@ func TestReconcile_ReclaimRequeuesWhenPoolIsEmpty(t *testing.T) {
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
 	box := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{Name: "reclaim-empty-pool", Namespace: "default", UID: "reclaim-empty-pool-uid"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "reclaim-empty-pool", Namespace: "default", UID: "reclaim-empty-pool-uid",
+			Labels: map[string]string{agentsv1alpha1.LabelSandboxPool: "pool-a"},
+		},
 		Spec: agentsv1alpha1.SandboxSpec{
-			PauseStrategy: &agentsv1alpha1.PauseStrategy{
-				Type:            agentsv1alpha1.PauseStrategyReclaim,
-				ReclaimStrategy: &agentsv1alpha1.ReclaimStrategy{PoolName: ptr.To("pool-a")},
-			},
+			PauseStrategy: &agentsv1alpha1.PauseStrategy{Type: agentsv1alpha1.PauseStrategyReclaim},
 			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
 				Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox"}}}},
 			},
