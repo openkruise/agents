@@ -113,9 +113,19 @@ func ValidateWithPolicy(pathValue, pathEnv string, policy *Policy) error {
 	}
 
 	protectedDirs, resolveErr := protectedDirectories(pathEnv, policy)
-	for _, protectedDir := range protectedDirs {
-		if pathsOverlap(cleanPath, protectedDir) || pathsOverlap(resolvedPath, protectedDir) {
-			return unsafePathError(pathValue, fmt.Sprintf("path overlaps protected directory %q", protectedDir))
+	for _, entry := range protectedDirs {
+		if entry.toleratesDescendants {
+			// A descendant-tolerant protected directory refuses a mount on
+			// itself or on an ancestor that would shadow it, while a
+			// subdirectory beneath it stays attachable: the runtime creates
+			// its own nested directories under /root, /run and /var/run.
+			if isWithin(entry.path, cleanPath) || isWithin(entry.path, resolvedPath) {
+				return unsafePathError(pathValue, fmt.Sprintf("path would shadow protected directory %q", entry.path))
+			}
+			continue
+		}
+		if pathsOverlap(cleanPath, entry.path) || pathsOverlap(resolvedPath, entry.path) {
+			return unsafePathError(pathValue, fmt.Sprintf("path overlaps protected directory %q", entry.path))
 		}
 	}
 	if resolveErr != nil {
@@ -228,7 +238,15 @@ func resolveExistingPrefix(pathValue string) (string, bool, error) {
 	return resolved, traversedProc, nil
 }
 
-func protectedDirectories(pathEnv string, policy *Policy) ([]string, error) {
+// protectedDirEntry is one protected directory paired with its comparison mode.
+// A directory that tolerates descendants refuses only itself and the ancestors
+// that would shadow it; every other directory also refuses its descendants.
+type protectedDirEntry struct {
+	path                 string
+	toleratesDescendants bool
+}
+
+func protectedDirectories(pathEnv string, policy *Policy) ([]protectedDirEntry, error) {
 	entries := baselineProtectedDirs()
 	if policy != nil {
 		entries = append(entries, policy.Add...)
@@ -238,14 +256,23 @@ func protectedDirectories(pathEnv string, policy *Policy) ([]string, error) {
 	cwd, cwdErr := os.Getwd()
 
 	seen := make(map[string]struct{}, len(entries)*2)
-	protected := make([]string, 0, len(entries)*2)
-	add := func(pathValue string) {
+	protected := make([]protectedDirEntry, 0, len(entries)*2)
+	add := func(pathValue string, tolerant bool) {
 		pathValue = filepath.Clean(pathValue)
+		// The first registration wins. The mode is a property of the protected
+		// path itself: re-deriving it from the path yields the same mode for a
+		// lexical duplicate, and a symlink-resolved alias is always registered
+		// together with its entry under the entry's mode. A later policy or
+		// PATH entry therefore can neither weaken nor strengthen the
+		// registration it duplicates.
 		if _, ok := seen[pathValue]; ok {
 			return
 		}
 		seen[pathValue] = struct{}{}
-		protected = append(protected, pathValue)
+		protected = append(protected, protectedDirEntry{
+			path:                 pathValue,
+			toleratesDescendants: tolerant,
+		})
 	}
 	var firstResolveErr error
 	recordResolveErr := func(err error) {
@@ -268,6 +295,7 @@ func protectedDirectories(pathEnv string, policy *Policy) ([]string, error) {
 			}
 		}
 		entry = filepath.Clean(entry)
+		entryToleratesDescendants := toleratesDescendants(entry)
 		// Protecting the filesystem root would overlap every absolute mount path.
 		// Other PATH entries, including a non-root working directory, remain protected.
 		if entry == string(filepath.Separator) {
@@ -281,7 +309,7 @@ func protectedDirectories(pathEnv string, policy *Policy) ([]string, error) {
 		if resolveErr != nil {
 			// Fail closed, but retain the lexical entry and continue so a known
 			// request violation takes precedence over an unrelated environment error.
-			add(entry)
+			add(entry, entryToleratesDescendants)
 			recordResolveErr(fmt.Errorf("resolve protected directory %q: %w", entry, resolveErr))
 			continue
 		}
@@ -290,9 +318,9 @@ func protectedDirectories(pathEnv string, policy *Policy) ([]string, error) {
 		if resolved != string(filepath.Separator) && policy.Allows(resolved) {
 			continue
 		}
-		add(entry)
+		add(entry, entryToleratesDescendants)
 		if resolved != string(filepath.Separator) {
-			add(resolved)
+			add(resolved, entryToleratesDescendants)
 		}
 	}
 	return protected, firstResolveErr
@@ -321,6 +349,40 @@ func pathsOverlap(first, second string) bool {
 // predicate keeps their answers identical to the preflight's.
 func PathsOverlap(first, second string) bool {
 	return pathsOverlap(first, second)
+}
+
+// ProtectedPathConflict returns the first entry of protectedDirs that refuses
+// pathValue, or "" when none does. An entry that tolerates descendants refuses
+// only a mount on the entry itself or on an ancestor that would shadow it;
+// every other entry also refuses its descendants. Both arguments are cleaned,
+// and "" can never be a conflict result because protected directories are
+// absolute paths.
+//
+// The comparison is lexical: the mode is derived from the entry's path text,
+// so a symlink alias of a tolerant directory is treated with strict coverage
+// (fail-closed), and callers that resolve symlinks must use Validate instead.
+// Paths under /proc are refused by Validate's dedicated checks, not by this
+// predicate.
+//
+// The predicate is intended for preflights that assemble their own protection
+// union from this package's lists — the CSI provider and the bind mount attach
+// in downstream deployments. Once such a caller adopts it, its answer agrees
+// with Validate's for the same lexical entry.
+func ProtectedPathConflict(pathValue string, protectedDirs []string) string {
+	cleanPath := filepath.Clean(pathValue)
+	for _, protectedDir := range protectedDirs {
+		cleanProtected := filepath.Clean(protectedDir)
+		if toleratesDescendants(cleanProtected) {
+			if isWithin(cleanProtected, cleanPath) {
+				return cleanProtected
+			}
+			continue
+		}
+		if pathsOverlap(cleanPath, cleanProtected) {
+			return cleanProtected
+		}
+	}
+	return ""
 }
 
 // isWithin reports whether pathValue is root or one of its descendants. It uses

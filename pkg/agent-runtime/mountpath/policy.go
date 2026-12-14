@@ -347,3 +347,35 @@ func isCoreProtected(pathValue string) bool {
 	}
 	return false
 }
+
+// descendantTolerantDirs are the runtime attach roots under which the runtime
+// creates its own nested directories, so volumes must stay able to attach to
+// a subdirectory there. Keep this list as small as possible: every entry
+// weakens the protected-directory boundary for a whole subtree.
+var descendantTolerantDirs = []string{
+	"/root",
+	"/run",
+	"/var/run",
+}
+
+// toleratesDescendants reports whether a protected directory matching pathValue
+// refuses only a mount on the directory itself or on an ancestor that would
+// shadow it, accepting mounts on subdirectories beneath it.
+//
+// Only the runtime attach roots in descendantTolerantDirs tolerate
+// descendants. Every other protected directory keeps full descendant
+// coverage: CSI runtime paths (/run/csi, /var/run/csi), kernel interfaces
+// (/sys, /dev), configuration (/etc), and executable or library directories
+// (/bin, /usr/bin, /usr/lib, ...) all refuse subdirectory mounts such as
+// /run/csi/mounts or /etc/ssl. Deployment-added core directories are excluded
+// as well: a downstream build that registers an entry inherits the strict
+// coverage its registration always provided. Widening descendantTolerantDirs
+// weakens the security boundary and needs an explicit security review.
+func toleratesDescendants(pathValue string) bool {
+	for _, dir := range descendantTolerantDirs {
+		if pathValue == filepath.Clean(dir) {
+			return true
+		}
+	}
+	return false
+}

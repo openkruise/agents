@@ -102,8 +102,26 @@ func TestValidate(t *testing.T) {
 		{name: "standard executable directory", path: "/usr/local/sbin", pathEnv: customBin, wantError: true},
 		{name: "below standard executable directory", path: "/usr/local/sbin/extensions", pathEnv: customBin, wantError: true},
 		{name: "dot-dot-prefixed child of standard executable directory", path: "/usr/local/sbin/..hidden", pathEnv: customBin, wantError: true},
-		{name: "ancestor of standard executable directory", path: "/usr/local", pathEnv: customBin, wantError: true},
+		{name: "ancestor that would shadow standard executable directory", path: "/usr/local", pathEnv: customBin, wantError: true},
 		{name: "standard directory sibling prefix", path: "/usr/bin-safe", pathEnv: customBin},
+		{name: "runtime attach root itself", path: "/root", pathEnv: customBin, wantError: true},
+		{name: "/run itself", path: "/run", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below /run", path: "/run/agentcore/agent", pathEnv: customBin},
+		{name: "subdirectory below /var/run agent", path: "/var/run/agentcore/agent", pathEnv: customBin},
+		{name: "subdirectory below /var/run sandbox", path: "/var/run/agentcore/sandbox", pathEnv: customBin},
+		{name: "/var/run itself", path: "/var/run", pathEnv: customBin, wantError: true},
+		{name: "ancestor that would shadow /var/run", path: "/var", pathEnv: customBin, wantError: true},
+		{name: "ancestor that would shadow /usr/bin", path: "/usr", pathEnv: customBin, wantError: true},
+		{name: "CSI mount-root subdirectory stays refused", path: "/run/csi/mounts", pathEnv: customBin, wantError: true},
+		{name: "CSI socket subdirectory stays refused", path: "/var/run/csi/sockets", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below /etc stays refused", path: "/etc/ssl", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below /etc stays refused (cron)", path: "/etc/cron.d", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below /sys stays refused", path: "/sys/fs/cgroup", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below /dev stays refused", path: "/dev/shm", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below /usr/lib stays refused", path: "/usr/lib/subdir", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below /boot stays refused", path: "/boot/grub", pathEnv: customBin, wantError: true},
+		{name: "ancestor of /mnt/envd stays refused", path: "/mnt", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below /home stays refused", path: "/home/user/data", pathEnv: customBin, wantError: true},
 		{name: "custom PATH directory", path: customBin, pathEnv: customBin, wantError: true},
 		{name: "below custom PATH directory", path: filepath.Join(customBin, "plugins"), pathEnv: customBin, wantError: true},
 		{name: "ancestor of custom PATH directory", path: filepath.Dir(customBin), pathEnv: customBin, wantError: true},
@@ -125,6 +143,25 @@ func TestValidate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateToleratesSubdirectoryBelowRoot(t *testing.T) {
+	// Resolving a path beneath /root needs search permission on /root, which
+	// a non-root CI runner lacks (mode 0700). The /run and /var/run rows in
+	// TestValidate exercise the same tolerance code path there.
+	if !rootTraversable() {
+		t.Skip("/root is not traversable for this user")
+	}
+	if err := Validate("/root/agentcore/agent", "/usr/bin"); err != nil {
+		t.Fatalf("Validate(/root/agentcore/agent) unexpected error: %v", err)
+	}
+}
+
+// rootTraversable reports whether this process can resolve paths beneath
+// /root. A non-root user gets EACCES instead of NotExist there.
+func rootTraversable() bool {
+	_, err := os.Lstat("/root/.mountpath-probe")
+	return !errors.Is(err, os.ErrPermission)
 }
 
 func TestResolveExistingPrefixRejectsSymlinkLoop(t *testing.T) {
@@ -301,6 +338,33 @@ func TestPathsOverlap(t *testing.T) {
 	}
 }
 
+func TestProtectedPathConflict(t *testing.T) {
+	protectedDirs := []string{"/root", "/var/run", "/home", "/srv/app", "/data/root"}
+	tests := []struct {
+		name          string
+		path          string
+		wantProtected string
+	}{
+		{name: "no conflict", path: "/opt/data"},
+		{name: "runtime attach root itself", path: "/root", wantProtected: "/root"},
+		{name: "subdirectory below tolerant directory", path: "/root/agentcore/agent"},
+		{name: "subdirectory below /var/run", path: "/var/run/agentcore/sandbox"},
+		{name: "ancestor that would shadow tolerant directory", path: "/var", wantProtected: "/var/run"},
+		{name: "subdirectory below strict protected directory", path: "/home/user/data", wantProtected: "/home"},
+		// The mode is derived from the entry's path text: a symlink alias of a
+		// tolerant directory is treated with strict coverage (fail-closed).
+		{name: "symlink alias of a tolerant directory stays strict", path: "/data/root/x", wantProtected: "/data/root"},
+		{name: "unclean input is cleaned first", path: "/srv/app/../app", wantProtected: "/srv/app"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ProtectedPathConflict(tt.path, protectedDirs); got != tt.wantProtected {
+				t.Fatalf("ProtectedPathConflict(%q) = %q, want %q", tt.path, got, tt.wantProtected)
+			}
+		})
+	}
+}
+
 func TestResolveExistingPrefixSkipsDotSegments(t *testing.T) {
 	tempDir := t.TempDir()
 	realDir := filepath.Join(tempDir, "real")
@@ -354,8 +418,8 @@ func TestProtectedDirectoriesSkipsSymlinkAliasOfAllowedPath(t *testing.T) {
 		t.Fatalf("protectedDirectories(%q): %v", link, resolveErr)
 	}
 	for _, dir := range protected {
-		if dir == link || dir == realDir {
-			t.Fatalf("protected list must not contain the allowed path %q: %v", dir, protected)
+		if dir.path == link || dir.path == realDir {
+			t.Fatalf("protected list must not contain the allowed path %q: %v", dir.path, protected)
 		}
 	}
 }

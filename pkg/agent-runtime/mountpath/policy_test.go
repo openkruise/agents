@@ -144,8 +144,19 @@ func TestValidateWithPolicyBaselinePathCannotBeAllowed(t *testing.T) {
 		assert.Errorf(t, err, "path %q must not be allowed away", pathValue)
 		assert.Nil(t, policy)
 	}
+}
 
-	assert.ErrorIs(t, ValidateWithPolicy("/root/data", "", nil), ErrUnsafeMountPath)
+func TestValidateWithPolicyToleratesAttachRootSubdirs(t *testing.T) {
+	// A runtime attach root refuses a mount on itself but tolerates mounts on
+	// its subdirectories, where the runtime creates its own nested directories.
+	assert.ErrorIs(t, ValidateWithPolicy("/root", "", nil), ErrUnsafeMountPath)
+	assert.ErrorIs(t, ValidateWithPolicy("/var/run", "", nil), ErrUnsafeMountPath)
+	assert.NoError(t, ValidateWithPolicy("/var/run/agentcore/agent", "", nil))
+	// The /root subdirectory case needs search permission on /root, which a
+	// non-root CI runner lacks; /var/run above covers the same code path.
+	if rootTraversable() {
+		assert.NoError(t, ValidateWithPolicy("/root/agentcore/agent", "", nil))
+	}
 }
 
 func TestValidateWithPolicyHomeIsRemovable(t *testing.T) {
@@ -319,6 +330,34 @@ func TestIsCoreProtectedIncludesAdditionalDirs(t *testing.T) {
 
 	assert.True(t, isCoreProtected("/opt/vendor"))
 	assert.False(t, isCoreProtected("/opt/unprotected"))
+}
+
+func TestToleratesDescendants(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+		want bool
+	}{
+		{name: "runtime attach root /root", path: "/root", want: true},
+		{name: "runtime attach root /run", path: "/run", want: true},
+		{name: "runtime attach root /var/run", path: "/var/run", want: true},
+		{name: "CSI runtime path stays strict", path: "/run/csi", want: false},
+		{name: "kernel interface stays strict", path: "/sys", want: false},
+		{name: "configuration directory stays strict", path: "/etc", want: false},
+		{name: "executable directory stays strict", path: "/usr/local/sbin", want: false},
+		{name: "removable protected directory stays strict", path: "/home", want: false},
+		{name: "deployment-added core directory keeps strict coverage", path: "/opt/vendor", want: false},
+	}
+
+	original := additionalCoreProtectedDirs
+	additionalCoreProtectedDirs = []string{"/opt/vendor"}
+	t.Cleanup(func() { additionalCoreProtectedDirs = original })
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, toleratesDescendants(tt.path))
+		})
+	}
 }
 
 func resetDefaultPolicy(t *testing.T) {
