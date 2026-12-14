@@ -76,9 +76,11 @@ even when explicitly supplied as empty lists.
 
 **Admission scope:** this delivery removes the Proxy/TLS mutual exclusion.
 TLS action conflicts, including Deny+Proxy and Passthrough+Proxy with HTTP
-actions or non-empty rule audit, remain consumer validation. Existing
-Proxy/Block and Proxy/enabled-Bypass admission checks are preserved.
-Proxy URLs accept only HTTP and HTTPS; SOCKS5 is no longer part of the API.
+actions or non-empty rule audit, remain consumer validation. Admission
+rejects Proxy with Block and allows Proxy with Bypass for HTTP rules.
+Admission checks the proxy URL string length and HTTP or HTTPS prefix.
+Consumers validate the complete URL, including the host and explicit port.
+SOCKS5 is no longer part of the API.
 Neither rules nor match gains a size limit,
 and no validating webhook is introduced.
 
@@ -131,9 +133,11 @@ Passthrough exception before a wildcard proxy fallback. Each selected TLS
 connection has one route; HTTP authorities inside one encrypted connection
 cannot select separate routes.
 
-Proxy without TLS retains request-level semantics: HTTPS origins first undergo
-gateway TLS termination and HTTP inspection. The first executed Proxy wins
-without ending HTTP evaluation; later denial still prevents forwarding.
+HTTP Proxy runs after TLS termination for HTTPS origins. It preserves earlier
+mutations and skips all later HTTP rules. HTTP Proxy and Passthrough+Proxy
+skip all remaining SecurityProfile TCP rules for both the proxy and the origin.
+Earlier terminal denials stand. Mandatory gateway restrictions still apply
+to the proxy address.
 Both proxy-only and Passthrough+Proxy rules accept only HTTP/HTTPS endpoints.
 This removes the previously declared SOCKS5 scheme; configurations using it
 must switch to an HTTP/HTTPS forward proxy before adopting the updated API.
@@ -160,6 +164,7 @@ before Sandbox-owned rules. Within each group, merge global and namespaced
 profiles in existing order: ascending priority, creation time, name, then
 namespace. Within each profile, preserve rule and match declaration order.
 
+The native gateway rejects inspected TLS with missing or malformed SNI.
 Evaluate visible SNI and original destination port. The first matching entry
 decides connection behavior:
 
@@ -200,8 +205,8 @@ Deny fails the connection without promising HTTP 403 or a specific TLS alert.
 Updates affect subsequent connection evaluations; existing connections need
 not be interrupted.
 
-Existing HTTP request matching, accumulated actions, credential replacement,
-and block/bypass behavior remain. Connection selection now respects HTTP
+HTTP Bypass runs last. Block and MCP denials in the same rule still reject
+the request. Connection selection respects HTTP
 match ports: a rule restricted to port 443 no longer triggers termination for
 the same SNI on port 8443. Other rules or default handling may still apply.
 

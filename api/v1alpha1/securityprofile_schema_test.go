@@ -41,6 +41,7 @@ type proxySchemaCase struct {
 }
 
 func securityProfileProxyCases() []proxySchemaCase {
+	maxURL := "https://" + strings.Repeat("a", 2048-len("https://"))
 	tests := []struct {
 		name, actions string
 		wantError     bool
@@ -70,25 +71,15 @@ func securityProfileProxyCases() []proxySchemaCase {
 		{"direct", `{"proxy":{"url":"direct"}}`, true},
 		{"default", `{"proxy":{"url":"default"}}`, true},
 		{"scheme", `{"proxy":{"url":"ftp://proxy:80"}}`, true},
-		{"port missing", `{"proxy":{"url":"http://proxy"}}`, true},
-		{"zero port", `{"proxy":{"url":"http://proxy:0"}}`, true},
-		{"large port", `{"proxy":{"url":"http://proxy:65536"}}`, true},
-		{"userinfo", `{"proxy":{"url":"http://user:pass@proxy:80"}}`, true},
-		{"path", `{"proxy":{"url":"http://proxy:80/api"}}`, true},
-		{"query", `{"proxy":{"url":"http://proxy:80?"}}`, true},
-		{"fragment", `{"proxy":{"url":"http://proxy:80#"}}`, true},
-		{"bad IPv6", `{"proxy":{"url":"http://[:::1]:80"}}`, true},
-		{"IPv6 too many groups", `{"proxy":{"url":"http://[1:2:3:4:5:6:7:8:9]:80"}}`, true},
-		{"IPv6 double compression", `{"proxy":{"url":"http://[1::2::3]:80"}}`, true},
-		{"IPv6 invalid IPv4 tail", `{"proxy":{"url":"http://[::ffff:999.0.0.1]:80"}}`, true},
-		{"IPv6 zone", `{"proxy":{"url":"http://[fe80::1%25eth0]:80"}}`, true},
-		{"non-numeric port", `{"proxy":{"url":"http://proxy:abc"}}`, true},
-		{"empty userinfo", `{"proxy":{"url":"http://@proxy:80"}}`, true},
-		{"escaped path", `{"proxy":{"url":"http://proxy:80/%2f"}}`, true},
 		{"actions array", `[]`, true},
-		{"space", `{"proxy":{"url":"http://proxy name:80"}}`, true},
+		{"non-string URL", `{"proxy":{"url":42}}`, true},
+		{"embedded scheme", `{"proxy":{"url":"xhttp://proxy:80"}}`, true},
+		{"missing slash", `{"proxy":{"url":"http:/proxy:80"}}`, true},
+		{"max length", `{"proxy":{"url":"` + maxURL + `"}}`, false},
+		{"too long", `{"proxy":{"url":"` + maxURL + `a"}}`, true},
 		{"block", `{"proxy":{"url":"http://proxy:80"},"block":{}}`, true},
-		{"bypass", `{"proxy":{"url":"http://proxy:80"},"bypass":true}`, true},
+		{"bypass true", `{"proxy":{"url":"http://proxy:80"},"bypass":true}`, false},
+		{"header proxy and bypass", `{"headerManipulation":{"set":[{"name":"x-source","value":"agentio"}]},"proxy":{"url":"https://proxy:443"},"bypass":true}`, false},
 		{"tls", `{"proxy":{"url":"http://proxy:80"},"tls":{"action":"Passthrough"}}`, false},
 		{"existing block", `{"block":{}}`, false},
 		{"existing tls", `{"tls":{"action":"Deny"}}`, false},
@@ -113,9 +104,8 @@ func securityProfileProxyCases() []proxySchemaCase {
 				`"tokenTransformation":{"credentialRef":{"secret":{"name":"token"}},"apiKey":{}}`,
 				`"audit":[{"name":"log","webhook":{"url":"https://audit.example"}}]`,
 			} {
-				// TLS action conflicts remain consumer validation. Only the
-				// existing Proxy conflicts with Block and enabled Bypass apply.
-				wantError := proxy != "" && (extra == `"bypass":true` || extra == `"block":{}`)
+				// TLS action conflicts remain consumer validation.
+				wantError := proxy != "" && extra == `"block":{}`
 				add(name+extra, base+`,`+extra+`}`, `[{"domains":["a"]}]`, wantError)
 				if proxy == "" && action == "Passthrough" {
 					// Each HTTP action is independently valid.
@@ -143,8 +133,14 @@ func securityProfileProxyCases() []proxySchemaCase {
 		}
 	}
 	add("tls SOCKS5 rejected", `{"tls":{"action":"Passthrough"},"proxy":{"url":"SoCkS5://proxy:1080"}}`, `[{"domains":["a"]}]`, true)
-	for _, url := range []string{"http://proxy:0", "https://proxy:65536", "https://proxy", "https://user:pass@proxy:443", "https://proxy:443/path", "http://proxy:80?query", "http://proxy:80#fragment", "http://[:::1]:80"} {
-		add("tls invalid URL "+url, `{"tls":{"action":"Passthrough"},"proxy":{"url":"`+url+`"}}`, `[{"domains":["a"]}]`, true)
+	// Consumers validate everything after the scheme in both modes.
+	for _, url := range []string{
+		"hTtP://", "http://proxy:0", "https://proxy:65536", "https://proxy",
+		"https://user:pass@proxy:443", "https://proxy:443/path", "http://proxy:80?query",
+		"http://proxy:80#fragment", "http://[:::1]:80", "http://proxy name:abc",
+	} {
+		add("HTTP deferred URL "+url, `{"proxy":{"url":"`+url+`"}}`, `[{"domains":["a"]}]`, false)
+		add("TLS deferred URL "+url, `{"tls":{"action":"Passthrough"},"proxy":{"url":"`+url+`"}}`, `[{"domains":["a"]}]`, false)
 	}
 	add("HTTP proxy with HTTP matches", `{"proxy":{"url":"http://proxy:80"}}`, `[{"domains":["a"],"paths":[{"type":"Prefix","value":"/"}],"methods":["GET"],"schemes":["https"],"headers":[{"name":"x-test","value":"yes"}],"queryParams":[{"name":"q","value":"yes"}]}]`, false)
 	return cases
@@ -170,6 +166,10 @@ func TestSecurityProfileProxySchema(t *testing.T) {
 				t.Fatalf("CRD admission: %v", errs)
 			}
 			root := crd.Spec.Validation.OpenAPIV3Schema
+			url := root.Properties["spec"].Properties["rules"].Items.Schema.Properties["actions"].Properties["proxy"].Properties["url"]
+			if url.Type != "string" || url.Pattern != `^(?i:https?)://` || url.MinLength == nil || *url.MinLength != 1 || url.MaxLength == nil || *url.MaxLength != 2048 {
+				t.Fatalf("unexpected proxy URL schema: %+v", url)
+			}
 			validator, _, err := validation.NewSchemaValidator(root)
 			if err != nil {
 				t.Fatal(err)
