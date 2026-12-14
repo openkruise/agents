@@ -105,7 +105,6 @@ func TestValidate(t *testing.T) {
 		{name: "ancestor that would shadow standard executable directory", path: "/usr/local", pathEnv: customBin, wantError: true},
 		{name: "standard directory sibling prefix", path: "/usr/bin-safe", pathEnv: customBin},
 		{name: "runtime attach root itself", path: "/root", pathEnv: customBin, wantError: true},
-		{name: "subdirectory below /root", path: "/root/agentcore/agent", pathEnv: customBin},
 		{name: "/run itself", path: "/run", pathEnv: customBin, wantError: true},
 		{name: "subdirectory below /run", path: "/run/agentcore/agent", pathEnv: customBin},
 		{name: "subdirectory below /var/run agent", path: "/var/run/agentcore/agent", pathEnv: customBin},
@@ -144,6 +143,25 @@ func TestValidate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateToleratesSubdirectoryBelowRoot(t *testing.T) {
+	// Resolving a path beneath /root needs search permission on /root, which
+	// a non-root CI runner lacks (mode 0700). The /run and /var/run rows in
+	// TestValidate exercise the same tolerance code path there.
+	if !rootTraversable() {
+		t.Skip("/root is not traversable for this user")
+	}
+	if err := Validate("/root/agentcore/agent", "/usr/bin"); err != nil {
+		t.Fatalf("Validate(/root/agentcore/agent) unexpected error: %v", err)
+	}
+}
+
+// rootTraversable reports whether this process can resolve paths beneath
+// /root. A non-root user gets EACCES instead of NotExist there.
+func rootTraversable() bool {
+	_, err := os.Lstat("/root/.mountpath-probe")
+	return !errors.Is(err, os.ErrPermission)
 }
 
 func TestResolveExistingPrefixRejectsSymlinkLoop(t *testing.T) {

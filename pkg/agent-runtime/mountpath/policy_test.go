@@ -150,9 +150,13 @@ func TestValidateWithPolicyToleratesAttachRootSubdirs(t *testing.T) {
 	// A runtime attach root refuses a mount on itself but tolerates mounts on
 	// its subdirectories, where the runtime creates its own nested directories.
 	assert.ErrorIs(t, ValidateWithPolicy("/root", "", nil), ErrUnsafeMountPath)
-	assert.NoError(t, ValidateWithPolicy("/root/agentcore/agent", "", nil))
 	assert.ErrorIs(t, ValidateWithPolicy("/var/run", "", nil), ErrUnsafeMountPath)
 	assert.NoError(t, ValidateWithPolicy("/var/run/agentcore/agent", "", nil))
+	// The /root subdirectory case needs search permission on /root, which a
+	// non-root CI runner lacks; /var/run above covers the same code path.
+	if rootTraversable() {
+		assert.NoError(t, ValidateWithPolicy("/root/agentcore/agent", "", nil))
+	}
 }
 
 func TestValidateWithPolicyHomeIsRemovable(t *testing.T) {
