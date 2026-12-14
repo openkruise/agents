@@ -205,6 +205,39 @@ func TestSetCSIMountContainer(t *testing.T) {
 	}
 }
 
+func TestSetAgentRuntimeContainerVolumes(t *testing.T) {
+	existing := corev1.Volume{Name: "mount-root", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+	override := corev1.Volume{Name: "mount-root", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/runtime-root"}}}
+	state := corev1.Volume{Name: "runtime-only-state", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+	for _, tc := range []struct {
+		name     string
+		existing []corev1.Volume
+		volumes  []corev1.Volume
+		want     []corev1.Volume
+	}{
+		{name: "new volumes", volumes: []corev1.Volume{existing, state}, want: []corev1.Volume{existing, state}},
+		{name: "existing volume wins", existing: []corev1.Volume{existing}, volumes: []corev1.Volume{override, state}, want: []corev1.Volume{existing, state}},
+		{name: "duplicate template volume", volumes: []corev1.Volume{existing, override, state, state}, want: []corev1.Volume{existing, state}},
+		{name: "no volumes", existing: []corev1.Volume{existing}, want: []corev1.Volume{existing}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}, Volumes: tc.existing}
+			config := SidecarInjectConfig{Volumes: tc.volumes}
+			before := make([]corev1.Volume, len(config.Volumes))
+			for i := range config.Volumes {
+				config.Volumes[i].DeepCopyInto(&before[i])
+			}
+			setAgentRuntimeContainer(context.Background(), pod, config)
+			if !reflect.DeepEqual(tc.want, pod.Volumes) {
+				t.Errorf("volumes = %v, want %v", pod.Volumes, tc.want)
+			}
+			if len(before) != len(config.Volumes) || (len(before) > 0 && !reflect.DeepEqual(before, config.Volumes)) {
+				t.Error("runtime injection modified the template volumes")
+			}
+		})
+	}
+}
+
 func TestSetAgentRuntimeContainer(t *testing.T) {
 	ctx := context.Background()
 
@@ -535,6 +568,38 @@ func TestSetMainContainerWhenInjectCSISidecar(t *testing.T) {
 			// Verify volume mount count
 			if len(tt.mainContainer.VolumeMounts) != tt.expectedVolumeMount {
 				t.Errorf("expected %d volume mounts, got %d", tt.expectedVolumeMount, len(tt.mainContainer.VolumeMounts))
+			}
+		})
+	}
+}
+
+func TestSetMainContainerRuntimeVolumeMounts(t *testing.T) {
+	shared := corev1.VolumeMount{Name: "csi-vol", MountPath: "/csi", ReadOnly: true, SubPath: "workload"}
+	runtimeMount := corev1.VolumeMount{Name: "csi-vol", MountPath: "/csi"}
+	artifacts := corev1.VolumeMount{Name: "envd-volume", MountPath: "/mnt/envd"}
+	for _, tc := range []struct {
+		name     string
+		existing []corev1.VolumeMount
+		injected []corev1.VolumeMount
+		want     []corev1.VolumeMount
+	}{
+		{name: "new mounts", injected: []corev1.VolumeMount{runtimeMount, artifacts}, want: []corev1.VolumeMount{runtimeMount, artifacts}},
+		{name: "existing mount wins", existing: []corev1.VolumeMount{shared}, injected: []corev1.VolumeMount{runtimeMount, artifacts}, want: []corev1.VolumeMount{shared, artifacts}},
+		{name: "same name keeps existing path", existing: []corev1.VolumeMount{{Name: "csi-vol", MountPath: "/workload"}}, injected: []corev1.VolumeMount{runtimeMount}, want: []corev1.VolumeMount{{Name: "csi-vol", MountPath: "/workload"}}},
+		{name: "template duplicates", injected: []corev1.VolumeMount{shared, runtimeMount, artifacts, artifacts}, want: []corev1.VolumeMount{shared, artifacts}},
+		{name: "empty template keeps workload mounts", existing: []corev1.VolumeMount{shared}, want: []corev1.VolumeMount{shared}},
+		{name: "no mounts", want: []corev1.VolumeMount{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			main := &corev1.Container{Name: "main", VolumeMounts: tc.existing}
+			config := SidecarInjectConfig{MainContainer: corev1.Container{VolumeMounts: tc.injected}}
+			before := config.MainContainer.DeepCopy()
+			setMainContainerConfigWhenInjectRuntimeSidecar(context.Background(), main, config)
+			if !reflect.DeepEqual(main.VolumeMounts, tc.want) {
+				t.Errorf("mounts = %v, want %v", main.VolumeMounts, tc.want)
+			}
+			if !reflect.DeepEqual(&config.MainContainer, before) {
+				t.Error("runtime injection modified the template")
 			}
 		})
 	}

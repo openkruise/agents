@@ -18,12 +18,15 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -34,6 +37,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 )
@@ -1348,6 +1352,83 @@ func TestPerformRecreateUpgrade_ContainerStatuses(t *testing.T) {
 					t.Errorf("Expected condition %q status %q, got %q", condType, expectedStatus, cond.Status)
 				}
 			}
+		})
+	}
+}
+
+func TestPerformRecreateUpgrade_DeleteHook(t *testing.T) {
+	hookErr := errors.New("replacement preparation failed")
+	missingErr := apierrors.NewNotFound(corev1.Resource("pods"), "test-sandbox")
+	for _, tc := range []struct {
+		name       string
+		hookErr    error
+		wantErr    error
+		defaultOp  bool
+		deleting   bool
+		matching   bool
+		cancel     bool
+		wantCalls  int
+		wantAbsent bool
+	}{
+		{name: "hook deletes old pod", wantCalls: 1, wantAbsent: true},
+		{name: "hook failure", hookErr: hookErr, wantErr: hookErr, wantCalls: 1},
+		{name: "hook not found is idempotent", hookErr: missingErr, wantCalls: 1},
+		{name: "hook respects cancellation", cancel: true, wantErr: context.Canceled, wantCalls: 1},
+		{name: "nil hook uses client delete", defaultOp: true, wantAbsent: true},
+		{name: "deleting old pod skips hook", deleting: true},
+		{name: "replacement pod skips hook", matching: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			box, pod := newUpgradeTestSandbox(nil, nil), newRunningPod()
+			control := newTestCommonControl(nil, pod.DeepCopy()).upgradeControl
+			status := &agentsv1alpha1.SandboxStatus{UpdateRevision: "new-revision"}
+			if tc.deleting {
+				pod.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
+			}
+			if tc.matching {
+				pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = status.UpdateRevision
+				pod.Status.Conditions = nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			calls := 0
+			if !tc.defaultOp {
+				control.deletePodForUpgrade = func(hookCtx context.Context, target *agentsv1alpha1.Sandbox, oldPod *corev1.Pod) error {
+					calls++
+					assert.Same(t, box, target)
+					assert.Same(t, pod, oldPod)
+					assert.Equal(t, ctx, hookCtx)
+					pending := ScaleExpectation.GetExpectations(GetControllerKey(box))
+					assert.True(t, pending[expectations.Delete].Has(box.Name), "expect deletion before invoking the replacement hook")
+					if tc.hookErr != nil {
+						return tc.hookErr
+					}
+					if err := hookCtx.Err(); err != nil {
+						return err
+					}
+					return control.Delete(hookCtx, oldPod)
+				}
+			}
+			t.Cleanup(func() { ScaleExpectation.DeleteExpectations(GetControllerKey(box)) })
+			done, err := control.performRecreateUpgrade(ctx, EnsureFuncArgs{Box: box, Pod: pod, NewStatus: status})
+			assert.False(t, done)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantCalls, calls)
+			getErr := control.Get(context.Background(), client.ObjectKeyFromObject(pod), &corev1.Pod{})
+			if tc.wantAbsent {
+				assert.True(t, apierrors.IsNotFound(getErr))
+			} else {
+				require.NoError(t, getErr)
+			}
+			satisfied, _, _ := ScaleExpectation.SatisfiedExpectations(GetControllerKey(box))
+			assert.Equal(t, !tc.wantAbsent, satisfied, "hook errors and skipped deletions must not leave pending scale expectations")
 		})
 	}
 }

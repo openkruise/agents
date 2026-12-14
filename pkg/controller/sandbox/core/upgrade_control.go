@@ -57,6 +57,8 @@ type UpgradeControl struct {
 	initializer       SandboxInitializer
 	syncStatusFromPod func(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus, syncReadyCondition bool)
 	resumeFunc        ResumeFunc
+	// deletePodForUpgrade optionally replaces old-Pod deletion; nil keeps the default client operation.
+	deletePodForUpgrade func(context.Context, *agentsv1alpha1.Sandbox, *corev1.Pod) error
 }
 
 // NewUpgradeControl creates a new UpgradeControl.
@@ -384,7 +386,13 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 		}
 		// Delete pod
 		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Delete, box.Name)
-		if err := r.Delete(ctx, pod); err != nil {
+		var err error
+		if r.deletePodForUpgrade != nil {
+			err = r.deletePodForUpgrade(ctx, box, pod)
+		} else {
+			err = r.Delete(ctx, pod)
+		}
+		if err != nil {
 			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Delete, box.Name)
 			if !errors.IsNotFound(err) {
 				klog.ErrorS(err, "Failed to delete pod for upgrade", "sandbox", klog.KObj(box))

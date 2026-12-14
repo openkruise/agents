@@ -183,7 +183,11 @@ func setAgentRuntimeContainer(ctx context.Context, podSpec *corev1.PodSpec, conf
 	mainContainer := &podSpec.Containers[0]
 	setMainContainerConfigWhenInjectRuntimeSidecar(ctx, mainContainer, config)
 
-	podSpec.Volumes = append(podSpec.Volumes, config.Volumes...)
+	for _, volume := range config.Volumes {
+		if !findVolumeByName(podSpec.Volumes, volume.Name) {
+			podSpec.Volumes = append(podSpec.Volumes, volume)
+		}
+	}
 }
 
 func applyInjectionTemplate(pod *corev1.Pod, config SidecarInjectConfig) {
@@ -313,7 +317,11 @@ func setMainContainerConfigWhenInjectRuntimeSidecar(ctx context.Context, mainCon
 	if mainContainer.VolumeMounts == nil {
 		mainContainer.VolumeMounts = make([]corev1.VolumeMount, 0, len(config.MainContainer.VolumeMounts))
 	}
-	mainContainer.VolumeMounts = append(mainContainer.VolumeMounts, config.MainContainer.VolumeMounts...)
+	for _, mount := range config.MainContainer.VolumeMounts {
+		if !findVolumeMountByName(mainContainer.VolumeMounts, mount.Name) {
+			mainContainer.VolumeMounts = append(mainContainer.VolumeMounts, mount)
+		}
+	}
 }
 
 // mergePostStartExecCommands merges the injected postStart Exec command with the user's

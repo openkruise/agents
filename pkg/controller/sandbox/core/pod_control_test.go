@@ -524,7 +524,7 @@ func TestGeneratePodFromSandboxRuntimeInjectionGate(t *testing.T) {
 		sidecarutils.KeyRuntimeAIOInjectionConfig: `{"mainContainer":{},"initContainers":[{"name":"agent-runtime","image":"runtimed:aio","restartPolicy":"Always","env":[{"name":"RUNTIMED_ENABLED_SERVICES","valueFrom":{"fieldRef":{"fieldPath":"metadata.annotations['agents.kruise.io/runtimed-plugins']"}}}]}],"volume":[]}`,
 	}
 
-	legacyInit := []string{"agent-runtime=runtime:legacy", "csi-sidecar=csi:legacy", "csi-agent-sidecar=csi-agent:legacy"}
+	legacyInit := []string{"csi-sidecar=csi:legacy", "csi-agent-sidecar=csi-agent:legacy", "agent-runtime=runtime:legacy"}
 	aioInit := []string{"agent-runtime=runtimed:aio"}
 
 	tests := []struct {
@@ -532,6 +532,7 @@ func TestGeneratePodFromSandboxRuntimeInjectionGate(t *testing.T) {
 		gate          bool
 		omitAIO       bool
 		resumeProfile string
+		checkpoint    *runtime.RawExtension
 		wantErr       error
 		wantInit      []string
 		wantServices  string
@@ -563,6 +564,26 @@ func TestGeneratePodFromSandboxRuntimeInjectionGate(t *testing.T) {
 			resumeProfile: sidecarutils.RuntimeInjectionProfileAllInOne,
 			wantInit:      aioInit,
 			wantServices:  "agent-runtime,csi",
+		},
+		{
+			name: "checkpoint preserves historical runtime first ordering",
+			gate: true,
+			checkpoint: &runtime.RawExtension{Raw: []byte(`{"spec":{"initContainers":[
+				{"name":"agent-runtime","image":"runtime:checkpoint"},
+				{"name":"csi-sidecar","image":"csi:checkpoint"},
+				{"name":"csi-agent-sidecar","image":"csi-agent:checkpoint"}
+			]}}`)},
+			wantInit: []string{"agent-runtime=runtime:checkpoint", "csi-sidecar=csi:checkpoint", "csi-agent-sidecar=csi-agent:checkpoint"},
+		},
+		{
+			name: "checkpoint preserves CSI first ordering",
+			gate: true,
+			checkpoint: &runtime.RawExtension{Raw: []byte(`{"spec":{"initContainers":[
+				{"name":"csi-sidecar","image":"csi:checkpoint"},
+				{"name":"csi-agent-sidecar","image":"csi-agent:checkpoint"},
+				{"name":"agent-runtime","image":"runtime:checkpoint"}
+			]}}`)},
+			wantInit: []string{"csi-sidecar=csi:checkpoint", "csi-agent-sidecar=csi-agent:checkpoint", "agent-runtime=runtime:checkpoint"},
 		},
 	}
 
@@ -605,12 +626,25 @@ func TestGeneratePodFromSandboxRuntimeInjectionGate(t *testing.T) {
 				},
 			}
 
-			pod, err := GeneratePodFromSandbox(context.Background(), PodGenerateArgs{
-				Client:                  cli,
-				Box:                     sandbox,
-				NewStatus:               &agentsv1alpha1.SandboxStatus{UpdateRevision: "rev-aio"},
-				RuntimeInjectionProfile: tt.resumeProfile,
-			})
+			var pod *corev1.Pod
+			var err error
+			if tt.checkpoint != nil {
+				control := NewPodControl(cli, record.NewFakeRecorder(10), GeneratePodFromSandbox)
+				pod, err = control.CreatePod(context.Background(), CreatePodArgs{
+					Box:              sandbox,
+					NewStatus:        &agentsv1alpha1.SandboxStatus{UpdateRevision: "rev-aio"},
+					IsResume:         true,
+					PodTemplateDelta: tt.checkpoint,
+				})
+				t.Cleanup(func() { ScaleExpectation.DeleteExpectations(utils.GetControllerKey(sandbox)) })
+			} else {
+				pod, err = GeneratePodFromSandbox(context.Background(), PodGenerateArgs{
+					Client:                  cli,
+					Box:                     sandbox,
+					NewStatus:               &agentsv1alpha1.SandboxStatus{UpdateRevision: "rev-aio"},
+					RuntimeInjectionProfile: tt.resumeProfile,
+				})
+			}
 
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)

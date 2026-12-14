@@ -220,6 +220,10 @@ type runtimeClient struct {
 // NewRuntime builds a Runtime bound to sbx. Unless overridden by options it uses
 // http.DefaultClient (plain HTTP) and defaultRuntimeTimeout.
 func NewRuntime(sbx *agentsv1alpha1.Sandbox, opts ...Option) Runtime {
+	return newRuntimeClient(sbx, opts...)
+}
+
+func newRuntimeClient(sbx *agentsv1alpha1.Sandbox, opts ...Option) *runtimeClient {
 	rc := &runtimeClient{
 		sbx:     sbx,
 		client:  http.DefaultClient,
