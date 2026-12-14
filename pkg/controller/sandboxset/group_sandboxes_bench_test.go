@@ -18,10 +18,10 @@ package sandboxset
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"testing"
 	"time"
 
@@ -30,6 +30,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
+	clientfeatures "k8s.io/client-go/features"
+	clientfeaturestesting "k8s.io/client-go/features/testing"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	toolscache "k8s.io/client-go/tools/cache"
@@ -43,13 +45,9 @@ import (
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
-func init() {
-	// Without an API server the reflector cannot receive the bookmark that the
-	// streaming list waits for, so fall back to a plain list for this benchmark.
-	_ = os.Setenv("KUBE_FEATURE_WatchListClient", "false")
-}
-
-// staticListerWatcher serves a fixed set of Sandboxes to an informer.
+// staticListerWatcher serves a fixed set of Sandboxes to an informer. The
+// benchmark needs a real informer cache with the ownerRef index: the fake
+// client deep-copies on List, which would hide the cost being measured.
 type staticListerWatcher struct{ items []agentsv1alpha1.Sandbox }
 
 func (s staticListerWatcher) List(metav1.ListOptions) (runtime.Object, error) {
@@ -64,9 +62,16 @@ func (s staticListerWatcher) Watch(metav1.ListOptions) (watch.Interface, error) 
 // controller-runtime informer cache (with the ownerRef index) and a production
 // style zap logger, so the cost of the per-sandbox logging is visible.
 func BenchmarkGroupAllSandboxes(b *testing.B) {
+	// Without an API server the reflector cannot receive the bookmark that the
+	// streaming list waits for, so fall back to a plain list for this benchmark.
+	clientfeaturestesting.SetFeatureDuringTest(b, clientfeatures.WatchListClient, false)
 	scheme := runtime.NewScheme()
-	_ = clientgoscheme.AddToScheme(scheme)
-	_ = agentsv1alpha1.AddToScheme(scheme)
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		b.Fatal(err)
+	}
+	if err := agentsv1alpha1.AddToScheme(scheme); err != nil {
+		b.Fatal(err)
+	}
 	mapper := meta.NewDefaultRESTMapper(nil)
 	mapper.Add(agentsv1alpha1.GroupVersion.WithKind("Sandbox"), meta.RESTScopeNamespace)
 	cfg := &rest.Config{Host: "http://127.0.0.1:1"}
@@ -120,7 +125,11 @@ func BenchmarkGroupAllSandboxes(b *testing.B) {
 			cancel()
 			b.Fatal(err)
 		}
-		go func() { _ = informerCache.Start(ctx) }()
+		go func() {
+			if err := informerCache.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				b.Error(err)
+			}
+		}()
 		if !informerCache.WaitForCacheSync(ctx) {
 			cancel()
 			b.Fatal("informer cache did not sync")
