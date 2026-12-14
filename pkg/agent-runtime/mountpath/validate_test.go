@@ -100,10 +100,20 @@ func TestValidate(t *testing.T) {
 		{name: "proc child", path: "/proc/self/root", pathEnv: customBin, wantError: true},
 		{name: "proc sibling prefix", path: "/proc-safe/data", pathEnv: customBin},
 		{name: "standard executable directory", path: "/usr/local/sbin", pathEnv: customBin, wantError: true},
-		{name: "below standard executable directory", path: "/usr/local/sbin/extensions", pathEnv: customBin, wantError: true},
-		{name: "dot-dot-prefixed child of standard executable directory", path: "/usr/local/sbin/..hidden", pathEnv: customBin, wantError: true},
-		{name: "ancestor of standard executable directory", path: "/usr/local", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below standard executable directory", path: "/usr/local/sbin/extensions", pathEnv: customBin},
+		{name: "dot-dot-prefixed subdirectory below standard executable directory", path: "/usr/local/sbin/..hidden", pathEnv: customBin},
+		{name: "ancestor that would shadow standard executable directory", path: "/usr/local", pathEnv: customBin, wantError: true},
 		{name: "standard directory sibling prefix", path: "/usr/bin-safe", pathEnv: customBin},
+		{name: "core protected directory itself", path: "/root", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below /root", path: "/root/agentcore/agent", pathEnv: customBin},
+		{name: "subdirectory below /var/run agent", path: "/var/run/agentcore/agent", pathEnv: customBin},
+		{name: "subdirectory below /var/run sandbox", path: "/var/run/agentcore/sandbox", pathEnv: customBin},
+		{name: "/var/run itself", path: "/var/run", pathEnv: customBin, wantError: true},
+		{name: "ancestor that would shadow /var/run", path: "/var", pathEnv: customBin, wantError: true},
+		{name: "ancestor that would shadow /usr/bin", path: "/usr", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below /etc", path: "/etc/agentcore", pathEnv: customBin},
+		{name: "ancestor that would shadow /mnt/envd", path: "/mnt", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below /home stays refused", path: "/home/user/data", pathEnv: customBin, wantError: true},
 		{name: "custom PATH directory", path: customBin, pathEnv: customBin, wantError: true},
 		{name: "below custom PATH directory", path: filepath.Join(customBin, "plugins"), pathEnv: customBin, wantError: true},
 		{name: "ancestor of custom PATH directory", path: filepath.Dir(customBin), pathEnv: customBin, wantError: true},
@@ -301,6 +311,33 @@ func TestPathsOverlap(t *testing.T) {
 	}
 }
 
+func TestProtectedPathConflict(t *testing.T) {
+	protectedDirs := []string{"/root", "/var/run", "/home", "/srv/app"}
+	tests := []struct {
+		name          string
+		path          string
+		wantProtected string
+		wantConflict  bool
+	}{
+		{name: "no conflict", path: "/opt/data"},
+		{name: "core protected directory itself", path: "/root", wantProtected: "/root", wantConflict: true},
+		{name: "subdirectory below core protected directory", path: "/root/agentcore/agent"},
+		{name: "subdirectory below /var/run", path: "/var/run/agentcore/sandbox"},
+		{name: "ancestor that would shadow core protected directory", path: "/var", wantProtected: "/var/run", wantConflict: true},
+		{name: "subdirectory below non-core protected directory", path: "/home/user/data", wantProtected: "/home", wantConflict: true},
+		{name: "unclean input is cleaned first", path: "/srv/app/../app", wantProtected: "/srv/app", wantConflict: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			protected, conflict := ProtectedPathConflict(tt.path, protectedDirs)
+			if conflict != tt.wantConflict || protected != tt.wantProtected {
+				t.Fatalf("ProtectedPathConflict(%q) = (%q, %v), want (%q, %v)",
+					tt.path, protected, conflict, tt.wantProtected, tt.wantConflict)
+			}
+		})
+	}
+}
+
 func TestResolveExistingPrefixSkipsDotSegments(t *testing.T) {
 	tempDir := t.TempDir()
 	realDir := filepath.Join(tempDir, "real")
@@ -354,8 +391,8 @@ func TestProtectedDirectoriesSkipsSymlinkAliasOfAllowedPath(t *testing.T) {
 		t.Fatalf("protectedDirectories(%q): %v", link, resolveErr)
 	}
 	for _, dir := range protected {
-		if dir == link || dir == realDir {
-			t.Fatalf("protected list must not contain the allowed path %q: %v", dir, protected)
+		if dir.path == link || dir.path == realDir {
+			t.Fatalf("protected list must not contain the allowed path %q: %v", dir.path, protected)
 		}
 	}
 }

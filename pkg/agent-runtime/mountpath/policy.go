@@ -347,3 +347,19 @@ func isCoreProtected(pathValue string) bool {
 	}
 	return false
 }
+
+// toleratesDescendants reports whether a protected directory matching pathValue
+// refuses only a mount on itself or on an ancestor that would shadow it. Core
+// protected directories behave this way: the runtime creates its own nested
+// directories beneath /root, /run and /var/run, so a volume must stay able to
+// attach to a subdirectory there. Deployment-added core directories are
+// excluded on purpose: a downstream build that registers an entry inherits the
+// full descendant coverage that registration always provided.
+func toleratesDescendants(pathValue string) bool {
+	for _, dir := range coreProtectedDirs {
+		if pathValue == filepath.Clean(dir) {
+			return true
+		}
+	}
+	return false
+}

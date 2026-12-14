@@ -145,7 +145,13 @@ func TestValidateWithPolicyBaselinePathCannotBeAllowed(t *testing.T) {
 		assert.Nil(t, policy)
 	}
 
-	assert.ErrorIs(t, ValidateWithPolicy("/root/data", "", nil), ErrUnsafeMountPath)
+	// The core directory itself stays refused even without a policy...
+	assert.ErrorIs(t, ValidateWithPolicy("/root", "", nil), ErrUnsafeMountPath)
+	// ...while a subdirectory beneath it is tolerated, so the runtime can
+	// attach its own nested directories under /root and /var/run.
+	assert.NoError(t, ValidateWithPolicy("/root/agentcore/agent", "", nil))
+	assert.ErrorIs(t, ValidateWithPolicy("/var/run", "", nil), ErrUnsafeMountPath)
+	assert.NoError(t, ValidateWithPolicy("/var/run/agentcore/agent", "", nil))
 }
 
 func TestValidateWithPolicyHomeIsRemovable(t *testing.T) {
@@ -319,6 +325,20 @@ func TestIsCoreProtectedIncludesAdditionalDirs(t *testing.T) {
 
 	assert.True(t, isCoreProtected("/opt/vendor"))
 	assert.False(t, isCoreProtected("/opt/unprotected"))
+}
+
+func TestToleratesDescendants(t *testing.T) {
+	assert.True(t, toleratesDescendants("/root"))
+	assert.True(t, toleratesDescendants("/var/run"))
+	assert.True(t, toleratesDescendants("/usr/local/sbin"))
+	assert.False(t, toleratesDescendants("/home"))
+	assert.False(t, toleratesDescendants("/opt/vendor"),
+		"deployment-added core directories keep the stricter descendant coverage")
+
+	original := additionalCoreProtectedDirs
+	additionalCoreProtectedDirs = []string{"/opt/vendor"}
+	t.Cleanup(func() { additionalCoreProtectedDirs = original })
+	assert.False(t, toleratesDescendants("/opt/vendor"))
 }
 
 func resetDefaultPolicy(t *testing.T) {
