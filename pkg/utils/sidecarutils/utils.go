@@ -79,13 +79,10 @@ func InjectSandboxRuntimes(ctx context.Context, sandbox *agentsv1alpha1.Sandbox,
 	return doSidecarInjection(ctx, sandbox, pod, merged)
 }
 
-// fixedOrderRuntimes defines the injection order for built-in runtimes.
-// Preserve historical injection order: agent-runtime first, then csi-mount,
-// to keep init container ordering stable for pre-existing pods regardless of
-// the declaration order in sandbox.Spec.Runtimes.
+// fixedOrderRuntimes starts CSI before the runtime; it does not guarantee socket readiness.
 var fixedOrderRuntimes = []string{
-	agentsv1alpha1.RuntimeConfigForInjectAgentRuntime,
 	agentsv1alpha1.RuntimeConfigForInjectCsiMount,
+	agentsv1alpha1.RuntimeConfigForInjectAgentRuntime,
 }
 
 func doSidecarInjection(ctx context.Context, sandbox *agentsv1alpha1.Sandbox, pod *corev1.Pod, injectConfigMap map[string]string) error {

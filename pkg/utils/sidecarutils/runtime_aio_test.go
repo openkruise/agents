@@ -158,7 +158,7 @@ func TestInjectSandboxRuntimes_RuntimeInjectionProfile(t *testing.T) {
 	legacyTemplates := legacyTemplatesWith(nil)
 	aioTemplates := legacyTemplatesWith(map[string]string{KeyRuntimeAIOInjectionConfig: testRuntimeAIOTemplate})
 	aioInit := []string{"agent-runtime=runtimed:aio"}
-	legacyInit := []string{"agent-runtime=runtime:legacy", "csi-sidecar=csi:legacy", "csi-agent-sidecar=csi-agent:legacy"}
+	legacyInit := []string{"csi-sidecar=csi:legacy", "csi-agent-sidecar=csi-agent:legacy", "agent-runtime=runtime:legacy"}
 
 	tests := []struct {
 		name              string
@@ -361,7 +361,7 @@ func TestInjectSandboxRuntimes_RuntimeInjectionProfile(t *testing.T) {
 			runtimes:    []string{agentRuntime, csi},
 			defaultData: aioTemplates,
 			userData:    map[string]string{KEY_RUNTIME_INJECTION_CONFIG: testUserRuntimeTemplate},
-			wantInit:    []string{"agent-runtime=runtime:user", "csi-sidecar=csi:legacy", "csi-agent-sidecar=csi-agent:legacy"},
+			wantInit:    []string{"csi-sidecar=csi:legacy", "csi-agent-sidecar=csi-agent:legacy", "agent-runtime=runtime:user"},
 		},
 		{
 			name:         "user override of an unused runtime template allows all-in-one",

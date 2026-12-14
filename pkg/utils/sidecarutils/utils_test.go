@@ -1999,11 +1999,7 @@ func TestDoSidecarInjectionDuplicateRuntimes(t *testing.T) {
 	}
 }
 
-// TestDoSidecarInjection_FixedOrder verifies that regardless of the declaration
-// order of agent-runtime and csi-mount in sandbox.Spec.Runtimes, the resulting
-// InitContainers always appear in the historical fixed order:
-// [runtime-sidecar, csi-sidecar]. This guarantees backward compatibility with
-// pods injected by the older non-loop logic.
+// TestDoSidecarInjection_FixedOrder verifies CSI-first startup regardless of runtime declaration order.
 func TestDoSidecarInjection_FixedOrder(t *testing.T) {
 	runtimeConfig := `{
 		"mainContainer": {"env": [{"name": "RUNTIME", "value": "on"}], "volumeMounts": []},
@@ -2031,7 +2027,7 @@ func TestDoSidecarInjection_FixedOrder(t *testing.T) {
 				{Name: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime},
 				{Name: agentsv1alpha1.RuntimeConfigForInjectCsiMount},
 			},
-			expectSidecars: []string{"runtime-sidecar", "csi-sidecar"},
+			expectSidecars: []string{"csi-sidecar", "runtime-sidecar"},
 		},
 		{
 			name: "reversed order: csi-mount then agent-runtime",
@@ -2039,7 +2035,7 @@ func TestDoSidecarInjection_FixedOrder(t *testing.T) {
 				{Name: agentsv1alpha1.RuntimeConfigForInjectCsiMount},
 				{Name: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime},
 			},
-			expectSidecars: []string{"runtime-sidecar", "csi-sidecar"},
+			expectSidecars: []string{"csi-sidecar", "runtime-sidecar"},
 		},
 		{
 			name: "reversed order with traffic-proxy interleaved",
@@ -2048,7 +2044,7 @@ func TestDoSidecarInjection_FixedOrder(t *testing.T) {
 				{Name: agentsv1alpha1.RuntimeConfigForInjectTrafficProxy},
 				{Name: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime},
 			},
-			expectSidecars: []string{"runtime-sidecar", "csi-sidecar"},
+			expectSidecars: []string{"csi-sidecar", "runtime-sidecar"},
 		},
 		{
 			// Phase 1 must skip the absent csi-mount runtime and only
@@ -2116,6 +2112,81 @@ func TestDoSidecarInjection_FixedOrder(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestDoSidecarInjection_CSIAndRuntimeBeforeTrafficProxy verifies the complete
+// legacy ordering: built-in runtimes inject their containers first in the fixed
+// csi -> agent-runtime order, while remaining runtimes such as istio
+// (traffic-proxy) and ztunnel keep their declaration order afterwards.
+func TestDoSidecarInjection_CSIAndRuntimeBeforeTrafficProxy(t *testing.T) {
+	runtimeConfig := `{
+		"mainContainer": {"env": [{"name": "RUNTIME", "value": "on"}]},
+		"csiSidecar": [{"name": "agent-runtime", "image": "runtime:v1", "volumeMounts": [{"name": "csi-vol", "mountPath": "/csi"}]}],
+		"volume": [{"name": "csi-vol", "emptyDir": {}}]
+	}`
+	csiConfig := `{
+		"mainContainer": {"volumeMounts": [{"name": "csi-vol", "mountPath": "/csi"}]},
+		"csiSidecar": [
+			{"name": "csi-sidecar", "image": "csi:v1"},
+			{"name": "csi-agent-sidecar", "image": "csi-agent:v1"}
+		],
+		"volume": [{"name": "csi-vol", "emptyDir": {}}]
+	}`
+	trafficProxyConfig := `{
+		"initContainers": [{"name": "istio-init", "image": "istio-init:v1"}],
+		"containers": [{"name": "istio-proxy", "image": "istio:v1"}]
+	}`
+	ztunnelConfig := `{
+		"initContainers": [{"name": "ztunnel", "image": "ztunnel:v1"}],
+		"containers": [{"name": "ztunnel-proxy", "image": "ztunnel:v1"}]
+	}`
+
+	sandbox := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+		Spec: agentsv1alpha1.SandboxSpec{
+			// Declaration order deliberately puts traffic-proxy and ztunnel
+			// before the built-in runtimes.
+			Runtimes: []agentsv1alpha1.RuntimeConfig{
+				{Name: agentsv1alpha1.RuntimeConfigForInjectTrafficProxy},
+				{Name: "ztunnel"},
+				{Name: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime},
+				{Name: agentsv1alpha1.RuntimeConfigForInjectCsiMount},
+			},
+		},
+	}
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "nginx"}},
+		},
+	}
+	injectConfigMap := map[string]string{
+		KEY_RUNTIME_INJECTION_CONFIG:       runtimeConfig,
+		KEY_CSI_INJECTION_CONFIG:           csiConfig,
+		KEY_TRAFFIC_PROXY_INJECTION_CONFIG: trafficProxyConfig,
+		"ztunnel":                          ztunnelConfig,
+	}
+
+	if err := doSidecarInjection(context.Background(), sandbox, pod, injectConfigMap); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	wantVolumes := []corev1.Volume{{Name: "csi-vol", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+	if !reflect.DeepEqual(pod.Spec.Volumes, wantVolumes) {
+		t.Errorf("volumes = %v, want exactly one shared CSI/runtime volume", pod.Spec.Volumes)
+	}
+	wantInit := []string{"csi-sidecar", "csi-agent-sidecar", "agent-runtime", "istio-init", "ztunnel"}
+	if got := initContainerNames(pod); !reflect.DeepEqual(got, wantInit) {
+		t.Errorf("InitContainers = %v, want %v", got, wantInit)
+	}
+
+	gotContainers := make([]string, 0, len(pod.Spec.Containers))
+	for _, c := range pod.Spec.Containers {
+		gotContainers = append(gotContainers, c.Name)
+	}
+	wantContainers := []string{"main", "istio-proxy", "ztunnel-proxy"}
+	if !reflect.DeepEqual(gotContainers, wantContainers) {
+		t.Errorf("Containers = %v, want %v", gotContainers, wantContainers)
 	}
 }
 

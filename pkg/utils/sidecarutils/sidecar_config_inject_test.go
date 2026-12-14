@@ -205,6 +205,39 @@ func TestSetCSIMountContainer(t *testing.T) {
 	}
 }
 
+func TestSetAgentRuntimeContainerVolumes(t *testing.T) {
+	existing := corev1.Volume{Name: "mount-root", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+	override := corev1.Volume{Name: "mount-root", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/runtime-root"}}}
+	state := corev1.Volume{Name: "runtime-only-state", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+	for _, tc := range []struct {
+		name     string
+		existing []corev1.Volume
+		volumes  []corev1.Volume
+		want     []corev1.Volume
+	}{
+		{name: "new volumes", volumes: []corev1.Volume{existing, state}, want: []corev1.Volume{existing, state}},
+		{name: "existing volume wins", existing: []corev1.Volume{existing}, volumes: []corev1.Volume{override, state}, want: []corev1.Volume{existing, state}},
+		{name: "duplicate template volume", volumes: []corev1.Volume{existing, override, state, state}, want: []corev1.Volume{existing, state}},
+		{name: "no volumes", existing: []corev1.Volume{existing}, want: []corev1.Volume{existing}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}, Volumes: tc.existing}
+			config := SidecarInjectConfig{Volumes: tc.volumes}
+			before := make([]corev1.Volume, len(config.Volumes))
+			for i := range config.Volumes {
+				config.Volumes[i].DeepCopyInto(&before[i])
+			}
+			setAgentRuntimeContainer(context.Background(), pod, config)
+			if !reflect.DeepEqual(tc.want, pod.Volumes) {
+				t.Errorf("volumes = %v, want %v", pod.Volumes, tc.want)
+			}
+			if len(before) != len(config.Volumes) || (len(before) > 0 && !reflect.DeepEqual(before, config.Volumes)) {
+				t.Error("runtime injection modified the template volumes")
+			}
+		})
+	}
+}
+
 func TestSetAgentRuntimeContainer(t *testing.T) {
 	ctx := context.Background()
 
