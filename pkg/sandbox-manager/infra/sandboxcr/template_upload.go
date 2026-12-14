@@ -36,6 +36,7 @@ import (
 
 	api "github.com/openkruise/agents/api/v1alpha1"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
+	crroute "github.com/openkruise/agents/pkg/controller/sandbox/route"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandboxroute"
@@ -164,7 +165,7 @@ func (s *templateUploadSandbox) uploadTarget(ctx context.Context, token string) 
 	if err != nil {
 		return nil, templateError(err, "revalidate build sandbox %s", s.key.Name)
 	}
-	route, err := sandboxroute.RouteFromSandbox(current)
+	route, err := crroute.FromSandbox(current)
 	if err != nil {
 		return nil, managererrors.WrapError(managererrors.ErrorUnavailable, err, "prepare build upload route")
 	}

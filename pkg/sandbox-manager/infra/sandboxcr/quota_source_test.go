@@ -166,6 +166,8 @@ func TestQuotaEventFromObject(t *testing.T) {
 }
 
 func TestQuotaEventFromUpdateObject(t *testing.T) {
+	pool := quotaSourceSandbox()
+	pool.Labels[v1alpha1.LabelSandboxIsClaimed] = v1alpha1.False
 	tests := []struct {
 		name   string
 		oldObj any
@@ -176,6 +178,12 @@ func TestQuotaEventFromUpdateObject(t *testing.T) {
 			name:   "unchanged snapshot is ignored",
 			oldObj: quotaSourceSandbox(),
 			newObj: quotaSourceSandbox(),
+		},
+		{
+			name:   "first delivery emits occupancy even when resource and owner are unchanged",
+			oldObj: pool,
+			newObj: quotaSourceSandbox(),
+			wantOK: true,
 		},
 		{
 			name:   "changed snapshot emits event",
@@ -197,6 +205,8 @@ func TestQuotaEventFromUpdateObject(t *testing.T) {
 			if tt.wantOK {
 				assert.Equal(t, "owner-1", got.Snapshot.Owner)
 				assert.Equal(t, "lock-1", got.Snapshot.LockString)
+				assert.False(t, got.Deleted)
+				assert.True(t, got.Snapshot.Live)
 			}
 		})
 	}
@@ -208,7 +218,15 @@ func TestQuotaSourceListLiveQuotaSandboxesByOwner(t *testing.T) {
 	dead.Name = "dead"
 	dead.Annotations[v1alpha1.AnnotationLock] = "dead-lock"
 	dead.Status.Phase = v1alpha1.SandboxTerminating
-	cache, _, err := cachetest.NewTestCache(t, live, dead)
+	unlabeled := quotaSourceSandbox()
+	unlabeled.Name = "unlabeled"
+	unlabeled.Annotations[v1alpha1.AnnotationLock] = "unlabeled-lock"
+	delete(unlabeled.Labels, v1alpha1.LabelSandboxIsClaimed)
+	pool := quotaSourceSandbox()
+	pool.Name = "pool"
+	pool.Annotations[v1alpha1.AnnotationLock] = "pool-lock"
+	pool.Labels[v1alpha1.LabelSandboxIsClaimed] = v1alpha1.False
+	cache, _, err := cachetest.NewTestCache(t, live, dead, unlabeled, pool)
 	require.NoError(t, err)
 	source := &Infra{Cache: cache}
 
@@ -222,6 +240,7 @@ func quotaSourceSandbox() *v1alpha1.Sandbox {
 	return &v1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "sbx",
+			Labels:    map[string]string{v1alpha1.LabelSandboxIsClaimed: v1alpha1.True},
 			Namespace: "default",
 			Annotations: map[string]string{
 				v1alpha1.AnnotationOwner: "owner-1",

@@ -42,12 +42,14 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
+	crroute "github.com/openkruise/agents/pkg/controller/sandbox/route"
 	"github.com/openkruise/agents/pkg/discovery"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/pausedretention"
 	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
@@ -728,13 +730,29 @@ func (r *SandboxReconciler) finalizeResumePhase(ctx context.Context, args core.E
 	klog.FromContext(ctx).Info("Removed finalizer after resume", "sandbox", klog.KObj(box))
 }
 
+func sandboxRouteDeletion(box *agentsv1alpha1.Sandbox) sandboxroute.Route {
+	// Peer deletion uses resource identity and version, including for instances
+	// that never acquired a public ID.
+	return sandboxroute.Route{
+		Namespace:       box.Namespace,
+		Name:            box.Name,
+		ResourceVersion: box.ResourceVersion,
+		State:           sandboxstate.Dead,
+	}
+}
+
 func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.EnsureFuncArgs) (ctrl.Result, error) {
 	pod, box, _ := args.Pod, args.Box, args.NewStatus
-	if r.syncRouteWithPeers != nil {
+	reservedFailed := utils.IsReservedFailedSandbox(box.Labels)
+	if r.syncRouteWithPeers != nil && (reservedFailed || utils.IsSandboxDelivered(box) || sandboxtemplate.VersionOwnerReference(box) != nil) {
 		// Use the observed deleting object and its RV; NotFound carries no version evidence and must not fabricate a deletion fence.
-		route, err := sandboxroute.RouteFromSandbox(box)
-		if err == nil {
+		route := sandboxRouteDeletion(box)
+		var err error
+		if !reservedFailed {
+			route, err = crroute.FromSandbox(box)
 			route.State = sandboxstate.Dead
+		}
+		if err == nil {
 			syncCtx, cancel := context.WithTimeout(ctx, controllerRouteSyncTimeout)
 			err = r.syncRouteWithPeers(syncCtx, route)
 			cancel()
@@ -849,8 +867,8 @@ func (r *SandboxReconciler) updateSandboxStatus(ctx context.Context, newStatus a
 	oldPhase := box.Status.Phase
 	var oldRoute sandboxroute.Route
 	var oldRouteErr error
-	if r.syncRouteWithPeers != nil {
-		oldRoute, oldRouteErr = sandboxroute.RouteFromSandbox(box)
+	if r.syncRouteWithPeers != nil && (utils.IsSandboxDelivered(box) || sandboxtemplate.VersionOwnerReference(box) != nil) {
+		oldRoute, oldRouteErr = crroute.FromSandbox(box)
 	}
 
 	// phase.after records the phase this status patch writes. It has
@@ -904,11 +922,17 @@ func (r *SandboxReconciler) updateSandboxStatus(ctx context.Context, newStatus a
 		return err
 	}
 	core.ResourceVersionExpectations.Expect(rcvObject)
-	if r.syncRouteWithPeers != nil {
-		newRoute, routeErr := sandboxroute.RouteFromSandbox(rcvObject)
-		if routeErr := cmp.Or(oldRouteErr, routeErr); routeErr != nil {
+	reservedFailed := utils.IsReservedFailedSandbox(rcvObject.Labels)
+	if r.syncRouteWithPeers != nil && (reservedFailed || utils.IsSandboxDelivered(rcvObject) || sandboxtemplate.VersionOwnerReference(rcvObject) != nil) {
+		newRoute := sandboxRouteDeletion(rcvObject)
+		var routeErr error
+		if !reservedFailed {
+			newRoute, routeErr = crroute.FromSandbox(rcvObject)
+			routeErr = cmp.Or(oldRouteErr, routeErr)
+		}
+		if routeErr != nil {
 			klog.FromContext(ctx).Error(routeErr, "failed to project Sandbox route, skipping peer sync", "sandbox", klog.KObj(box))
-		} else if utils.IsReservedFailedSandbox(rcvObject.Labels) ||
+		} else if reservedFailed ||
 			(newRoute.State != sandboxstate.Dead && (oldRoute.CanRouteTraffic() != newRoute.CanRouteTraffic() || oldRoute.IP != newRoute.IP)) {
 			// Status is already persisted; peer sync is best-effort acceleration, while informers ensure eventual convergence.
 			syncCtx, cancel := context.WithTimeout(ctx, controllerRouteSyncTimeout)

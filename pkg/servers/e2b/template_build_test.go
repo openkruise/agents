@@ -44,11 +44,11 @@ import (
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/cache/controllers"
+	crroute "github.com/openkruise/agents/pkg/controller/sandbox/route"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
-	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
@@ -491,7 +491,7 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 			} else {
 				assert.Len(t, requests, before)
 				assert.NotContains(t, stored.Annotations, v1alpha1.AnnotationInitRuntimeRequest)
-				route, err := sandboxroute.RouteFromSandbox(stored)
+				route, err := crroute.FromSandbox(stored)
 				require.NoError(t, err)
 				require.NotEmpty(t, route.AccessToken)
 				assert.Equal(t, route.AccessToken, resp.Body.EnvdAccessToken)

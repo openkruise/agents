@@ -146,6 +146,9 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string) error {
 	if err := cli.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &sbx); err != nil {
 		return err
 	}
+	if !utils.IsSandboxDelivered(&sbx) {
+		return fmt.Errorf("cannot wake an undelivered sandbox")
+	}
 
 	// Reuse the existing sandbox-manager connect Resume implementation.
 	// AsSandbox wraps the sandbox with the cache provider + storage registry.

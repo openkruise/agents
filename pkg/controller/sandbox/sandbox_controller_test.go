@@ -50,6 +50,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
+	crroute "github.com/openkruise/agents/pkg/controller/sandbox/route"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxroute"
@@ -899,6 +900,7 @@ func TestSandboxReconciler_updateSandboxStatus(t *testing.T) {
 		disabled           bool
 		paused             bool
 		pool               bool
+		unlabeled          bool
 		invalidUID         bool
 		patchErr           error
 		syncErr            error
@@ -925,11 +927,13 @@ func TestSandboxReconciler_updateSandboxStatus(t *testing.T) {
 		{name: "retained failure status update sends deletion", oldStatus: pending, newStatus: running, reservedFailed: true, wantSync: true},
 		{name: "retained failure message-only change sends deletion", oldStatus: running, newStatus: messageChanged, reservedFailed: true, wantSync: true},
 		{name: "failure retained during status patch sends deletion", oldStatus: pending, newStatus: running, reserveDuringPatch: true, wantSync: true},
+		{name: "undelivered retained failure sends only a deletion", oldStatus: pending, newStatus: running, unlabeled: true, reserveDuringPatch: true, wantSync: true},
 		{name: "unroutable transitions do not sync", oldStatus: pending, newStatus: status(agentsv1alpha1.SandboxPaused, "10.0.0.1", false)},
 		{name: "message-only change does not sync", oldStatus: running, newStatus: messageChanged},
 		{name: "identical status does not patch", oldStatus: running, newStatus: running},
 		{name: "already paused spec does not sync", oldStatus: running, newStatus: status(agentsv1alpha1.SandboxPaused, "10.0.0.1", true), paused: true},
 		{name: "undelivered pool instance does not sync", oldStatus: pending, newStatus: running, pool: true},
+		{name: "unlabeled instance does not sync", oldStatus: pending, newStatus: running, unlabeled: true},
 		{name: "active sync disabled", oldStatus: pending, newStatus: running, disabled: true},
 		{name: "invalid projection preserves status write", oldStatus: pending, newStatus: running, invalidUID: true},
 		{name: "send failure preserves status write", oldStatus: pending, newStatus: running, wantSync: true, syncErr: fmt.Errorf("peer unavailable")},
@@ -943,7 +947,10 @@ func TestSandboxReconciler_updateSandboxStatus(t *testing.T) {
 			box := &agentsv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "test-sandbox", Namespace: "default", UID: "uid-sandbox", ResourceVersion: "10",
-					Labels:      map[string]string{agentsv1alpha1.LabelSandboxID: "opaque-sandbox-id"},
+					Labels: map[string]string{
+						agentsv1alpha1.LabelSandboxID:        "opaque-sandbox-id",
+						agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True,
+					},
 					Annotations: map[string]string{agentsv1alpha1.AnnotationRuntimeAccessToken: "test-token"},
 				},
 				Status: tt.oldStatus,
@@ -962,7 +969,11 @@ func TestSandboxReconciler_updateSandboxStatus(t *testing.T) {
 				})
 			}
 			if tt.pool {
+				box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] = agentsv1alpha1.False
 				box.OwnerReferences = []metav1.OwnerReference{{APIVersion: agentsv1alpha1.GroupVersion.String(), Kind: "SandboxSet", Name: "pool", UID: "pool-uid", Controller: ptr.To(true)}}
+			}
+			if tt.unlabeled {
+				delete(box.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
 			}
 			if tt.invalidUID {
 				box.UID = ""
@@ -993,12 +1004,15 @@ func TestSandboxReconciler_updateSandboxStatus(t *testing.T) {
 				r.syncRouteWithPeers = func(ctx context.Context, route sandboxroute.Route) error {
 					persisted := &agentsv1alpha1.Sandbox{}
 					require.NoError(t, fc.Get(ctx, client.ObjectKeyFromObject(box), persisted))
-					expected, err := sandboxroute.RouteFromSandbox(persisted)
-					require.NoError(t, err)
-					assert.Equal(t, expected, route, "must send the full route persisted by the API server")
 					if tt.reservedFailed || tt.reserveDuringPatch {
-						assert.Equal(t, sandboxstate.Dead, route.State)
-						assert.False(t, route.CanRouteTraffic())
+						assert.Equal(t, sandboxroute.Route{
+							Namespace: persisted.Namespace, Name: persisted.Name,
+							ResourceVersion: persisted.ResourceVersion, State: sandboxstate.Dead,
+						}, route, "withdrawal carries only the persisted resource key and version")
+					} else {
+						expected, err := crroute.FromSandbox(persisted)
+						require.NoError(t, err)
+						assert.Equal(t, expected, route, "must send the full route persisted by the API server")
 					}
 					assert.NotEqual(t, "10", route.ResourceVersion)
 					if tt.verifyCompletion {
@@ -1335,6 +1349,7 @@ func TestSandboxReconciler_handleTerminatingRecordsEventOnlyWhenDeletingPod(t *t
 		expectEvent            bool
 		expectFinalizerRemoved bool
 		disabled               bool
+		unlabeled              bool
 		syncErr                error
 		terminationErr         error
 	}{
@@ -1369,6 +1384,7 @@ func TestSandboxReconciler_handleTerminatingRecordsEventOnlyWhenDeletingPod(t *t
 		{name: "sync failure does not roll back finalizer removal", expectFinalizerRemoved: true, syncErr: fmt.Errorf("peer unavailable")},
 		{name: "deletion is synced even when finalizer removal fails", terminationErr: fmt.Errorf("finalizer patch failed")},
 		{name: "disabled sync still removes finalizer", expectFinalizerRemoved: true, disabled: true},
+		{name: "unlabeled instance removes finalizer without syncing", expectFinalizerRemoved: true, unlabeled: true},
 	}
 
 	for _, tt := range tests {
@@ -1381,10 +1397,14 @@ func TestSandboxReconciler_handleTerminatingRecordsEventOnlyWhenDeletingPod(t *t
 					DeletionTimestamp: &deletionTime,
 					UID:               "sandbox-uid", ResourceVersion: "10",
 					Finalizers: []string{core.SandboxFinalizer},
+					Labels:     map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
 				},
 				Status: agentsv1alpha1.SandboxStatus{
 					Phase: agentsv1alpha1.SandboxRunning,
 				},
+			}
+			if tt.unlabeled {
+				delete(sandbox.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
 			}
 
 			objects := []client.Object{sandbox}
@@ -1444,7 +1464,7 @@ func TestSandboxReconciler_handleTerminatingRecordsEventOnlyWhenDeletingPod(t *t
 			} else {
 				assert.NoError(t, err)
 			}
-			if tt.disabled {
+			if tt.disabled || tt.unlabeled {
 				assert.Zero(t, sent)
 			} else {
 				assert.Equal(t, 1, sent)
@@ -1473,10 +1493,14 @@ func TestSandboxReconciler_handleTerminatingDeletesPodWithRetainedSessions(t *te
 	for _, tc := range []struct {
 		name                 string
 		withPod, repairLabel bool
+		delivered            bool
+		reservedFailed       bool
 	}{
-		{"Pod present", true, false},
-		{"Pod present during label repair", true, true},
-		{"Pod gone", false, false},
+		{name: "Pod present", withPod: true, delivered: true},
+		{name: "Pod present during label repair", withPod: true, repairLabel: true, delivered: true},
+		{name: "Pod gone", delivered: true},
+		{name: "SessionService member without a public route", withPod: true},
+		{name: "undelivered retained failure withdraws its old route", withPod: true, reservedFailed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()
@@ -1498,6 +1522,16 @@ func TestSandboxReconciler_handleTerminatingDeletesPodWithRetainedSessions(t *te
 			}
 			if tc.repairLabel {
 				delete(sandbox.Labels, sessionbinding.SessionServiceUIDLabel)
+			}
+			if tc.delivered {
+				sandbox.Labels[agentsv1alpha1.LabelSandboxIsClaimed] = agentsv1alpha1.True
+			}
+			if tc.reservedFailed {
+				sandbox.Labels[agentsv1alpha1.LabelSandboxReservedFailed] = agentsv1alpha1.True
+			}
+			wantSyncs := 0
+			if tc.delivered || tc.reservedFailed {
+				wantSyncs = 1
 			}
 			sandbox.Spec.Template = &corev1.PodTemplateSpec{}
 			sandbox.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}}
@@ -1529,7 +1563,7 @@ func TestSandboxReconciler_handleTerminatingDeletesPodWithRetainedSessions(t *te
 			} else {
 				require.Zero(t, result)
 			}
-			assert.Equal(t, 1, syncedRoutes, "withdraw the route before runtime cleanup")
+			assert.Equal(t, wantSyncs, syncedRoutes, "withdraw any public route before runtime cleanup")
 			current := &agentsv1alpha1.Sandbox{}
 			require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(sandbox), current))
 			assert.Contains(t, current.Finalizers, sessionbinding.SessionRetentionFinalizer)
@@ -1544,7 +1578,7 @@ func TestSandboxReconciler_handleTerminatingDeletesPodWithRetainedSessions(t *te
 			result, err = reconciler.handleTerminating(t.Context(), args)
 			require.NoError(t, err)
 			assert.Equal(t, ctrl.Result{}, result)
-			assert.Equal(t, 2, syncedRoutes)
+			assert.Equal(t, 2*wantSyncs, syncedRoutes)
 			require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(sandbox), current))
 			assert.NotContains(t, current.Finalizers, core.SandboxFinalizer)
 			assert.Contains(t, current.Finalizers, sessionbinding.SessionRetentionFinalizer)

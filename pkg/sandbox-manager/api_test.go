@@ -48,6 +48,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
+	crroute "github.com/openkruise/agents/pkg/controller/sandbox/route"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/peers"
 	"github.com/openkruise/agents/pkg/proxy"
@@ -2707,7 +2708,7 @@ func TestSandboxManagerPauseResumeRouteConfirmation(t *testing.T) {
 				s.UID = "uid-route-confirmation"
 				s.ResourceVersion = "10"
 			})
-			route, err := sandboxroute.RouteFromSandbox(box)
+			route, err := crroute.FromSandbox(box)
 			require.NoError(t, err)
 			requestCtx, cancel := context.WithCancel(context.WithValue(t.Context(), contextKey{}, contextValue))
 			defer cancel()

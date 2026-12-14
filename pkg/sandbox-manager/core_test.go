@@ -45,6 +45,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
+	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxroute/refresh"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/utils/network"
@@ -52,19 +53,23 @@ import (
 
 type routeSourceOverrideBuilder struct {
 	base   infra.Builder
-	source infra.SandboxRouteSource
+	source sandboxroute.Source
 }
 
 func (b routeSourceOverrideBuilder) Build() infra.Infrastructure {
 	return routeSourceOverrideInfra{Infrastructure: b.base.Build(), source: b.source}
 }
 
+type nilInfrastructureBuilder struct{}
+
+func (nilInfrastructureBuilder) Build() infra.Infrastructure { return nil }
+
 type routeSourceOverrideInfra struct {
 	infra.Infrastructure
-	source infra.SandboxRouteSource
+	source sandboxroute.Source
 }
 
-func (i routeSourceOverrideInfra) GetSandboxRouteSource() infra.SandboxRouteSource {
+func (i routeSourceOverrideInfra) GetSandboxRouteSource() sandboxroute.Source {
 	return i.source
 }
 
@@ -96,7 +101,7 @@ func (i recordingInfra) Run(context.Context) error {
 
 func (s failingSandboxRouteSource) Subscribe(
 	context.Context,
-	infra.SandboxRouteEventHandler,
+	sandboxroute.EventHandler,
 ) error {
 	return s.err
 }
@@ -612,6 +617,15 @@ func TestSandboxManagerBuilder_Build(t *testing.T) {
 		// Infra may still use this reader for non-route operations; route setup does not.
 	})
 
+	t.Run("should require built infrastructure", func(t *testing.T) {
+		_, err := NewSandboxManagerBuilder(config.SandboxManagerOptions{}).
+			WithCustomInfra(func() (infra.Builder, error) {
+				return nilInfrastructureBuilder{}, nil
+			}).
+			Build()
+		require.ErrorContains(t, err, "sandbox infrastructure is not configured")
+	})
+
 	t.Run("should require sandbox route source", func(t *testing.T) {
 		opts := config.InitOptions(config.SandboxManagerOptions{})
 		managerCache, apiReader, err := cachetest.NewTestCache(t)
@@ -640,7 +654,8 @@ func TestSandboxManagerBuilder_Build(t *testing.T) {
 			}).
 			Build()
 		require.NoError(t, err)
-		err = manager.routeSource.Subscribe(t.Context(), manager.handleSandboxRouteEvent)
+		t.Cleanup(func() { manager.Stop(context.Background()) })
+		err = manager.Run(t.Context())
 		require.ErrorIs(t, err, registerErr)
 	})
 
