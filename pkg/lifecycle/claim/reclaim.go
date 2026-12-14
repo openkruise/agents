@@ -36,9 +36,8 @@ import (
 )
 
 // ErrNoReclaimCandidate reports that the pool held no sandbox whose Pod could be
-// adopted. Callers treat it as "no stock" and fall back to a cold start when the
-// reclaim strategy allows it, so it must stay distinguishable from a transient
-// API failure.
+// adopted. The controller retries until the pool wait expires. API failures
+// must stay distinguishable from that no-stock path.
 var ErrNoReclaimCandidate = errors.New("no reclaim candidate available in pool")
 
 // Reclaim rejection reasons. They are stable because they are logged and
@@ -48,7 +47,6 @@ const (
 	ReclaimRejectClaimed          = "claimed"
 	ReclaimRejectNotAvailable     = "not_available"
 	ReclaimRejectRuntimesMismatch = "runtimes_mismatch"
-	ReclaimRejectRevisionMismatch = "revision_mismatch"
 	ReclaimRejectNotRunning       = "not_running"
 )
 
@@ -70,12 +68,6 @@ type ReclaimPickOptions struct {
 	// volume re-mount, and a donor without agent-runtime leaves the /init
 	// handshake nowhere to go.
 	Runtimes []v1alpha1.RuntimeConfig
-	// UpdateRevision is the resuming sandbox's status.updateRevision, compared
-	// against the donor Pod's pod-template-hash label.
-	UpdateRevision string
-	// RequireSameRevision turns a revision mismatch from an accepted difference
-	// into a rejection.
-	RequireSameRevision bool
 }
 
 // ReclaimPickResult is the outcome of a successful acquisition.
@@ -148,8 +140,8 @@ func PickForReclaim(
 	if err := cli.Get(ctx, podKey, pod); err != nil {
 		return nil, fmt.Errorf("failed to read selected donor pod %s: %w", podKey, err)
 	}
-	if reason := ReclaimPodRejection(picked, pod, opts.UpdateRevision, opts.RequireSameRevision); reason != "" {
-		return nil, fmt.Errorf("%w: donor pod %s changed (%s)", ErrNoReclaimCandidate, podKey, reason)
+	if !CanAdoptPod(picked, pod) {
+		return nil, fmt.Errorf("%w: donor pod %s changed", ErrNoReclaimCandidate, podKey)
 	}
 	result := &ReclaimPickResult{Donor: picked, Pod: pod}
 	if opts.Prepare != nil {
@@ -190,15 +182,8 @@ func checkReclaimCandidate(
 	if err := preCheckCandidate(donor, nil); err != nil {
 		return ReclaimRejectLocked, nil
 	}
-	if donor.Labels[v1alpha1.LabelSandboxIsClaimed] == "true" {
-		return ReclaimRejectClaimed, nil
-	}
-	if state, _ := utils.GetSandboxState(donor); state != sandboxstate.Available {
-		return ReclaimRejectNotAvailable, nil
-	}
-	// Physical prerequisite for re-initialization and for the volume re-mount.
-	if !runtimeConfigsEqual(donor.Spec.Runtimes, opts.Runtimes) {
-		return ReclaimRejectRuntimesMismatch, nil
+	if reason := ReclaimDonorRejection(donor, opts.Pool, opts.Runtimes); reason != "" {
+		return reason, nil
 	}
 
 	pod := &corev1.Pod{}
@@ -209,19 +194,34 @@ func checkReclaimCandidate(
 		}
 		return "", fmt.Errorf("failed to read donor pod %s: %w", podKey, err)
 	}
-	return ReclaimPodRejection(donor, pod, opts.UpdateRevision, opts.RequireSameRevision), nil
+	if !CanAdoptPod(donor, pod) {
+		return ReclaimRejectNotRunning, nil
+	}
+	return "", nil
 }
 
-// ReclaimPodRejection checks whether the observed Pod can still be transferred
-// from the donor. An empty reason means the Pod passed these checks.
-func ReclaimPodRejection(donor *v1alpha1.Sandbox, pod *corev1.Pod, revision string, requireSameRevision bool) string {
-	if !metav1.IsControlledBy(pod, donor) || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
-		return ReclaimRejectNotRunning
+// ReclaimDonorRejection checks the donor before selection and before completing
+// a saved transfer. The caller checks the lock since a retry may already hold it.
+func ReclaimDonorRejection(donor *v1alpha1.Sandbox, pool string, runtimes []v1alpha1.RuntimeConfig) string {
+	if donor.Labels[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True {
+		return ReclaimRejectClaimed
 	}
-	if requireSameRevision && revision != "" && pod.Labels[v1alpha1.PodLabelTemplateHash] != revision {
-		return ReclaimRejectRevisionMismatch
+	if state, _ := utils.GetSandboxState(donor); state != sandboxstate.Available {
+		return ReclaimRejectNotAvailable
+	}
+	owner := metav1.GetControllerOfNoCopy(donor)
+	if pool == "" || donor.Labels[v1alpha1.LabelSandboxPool] != pool || owner == nil || owner.Name != pool {
+		return ReclaimRejectNotAvailable
+	}
+	if !runtimeConfigsEqual(donor.Spec.Runtimes, runtimes) {
+		return ReclaimRejectRuntimesMismatch
 	}
 	return ""
+}
+
+// CanAdoptPod checks that the donor still controls a running Pod.
+func CanAdoptPod(donor *v1alpha1.Sandbox, pod *corev1.Pod) bool {
+	return pod != nil && metav1.IsControlledBy(pod, donor) && pod.DeletionTimestamp.IsZero() && pod.Status.Phase == corev1.PodRunning
 }
 
 // runtimeConfigsEqual reports whether two runtime configuration slices request the
