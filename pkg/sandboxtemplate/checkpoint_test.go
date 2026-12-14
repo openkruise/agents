@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -127,6 +128,24 @@ func TestTemplateOwnerReferences(t *testing.T) {
 			} else {
 				require.Nil(t, owner)
 			}
+		})
+	}
+}
+
+func TestBuildSandboxTemplateDeltaInvalidInputs(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		template *api.SandboxTemplate
+		source   *api.Sandbox
+	}{
+		{name: "missing template", source: &api.Sandbox{}},
+		{name: "missing Pod template", template: &api.SandboxTemplate{}, source: &api.Sandbox{}},
+		{name: "missing source Pod template", template: &api.SandboxTemplate{Spec: api.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{}}}, source: &api.Sandbox{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := BuildSandboxTemplateDelta(tt.template, tt.source)
+			require.Error(t, err)
+			require.Empty(t, raw.Raw)
 		})
 	}
 }
@@ -329,13 +348,34 @@ func TestBuildSandboxSpecFromCheckpointEmptyDeltas(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, api.AddToScheme(scheme))
 	for _, tt := range []struct {
-		name        string
-		raw         string
-		mutate      func(*api.Checkpoint, *api.SandboxTemplate)
-		wantError   bool
-		wantImage   string
-		wantRuntime string
+		name            string
+		raw             string
+		mutate          func(*api.Checkpoint, *api.SandboxTemplate)
+		wantError       bool
+		wantImage       string
+		wantRuntime     string
+		missingTemplate bool
+		wantDecodeError bool
 	}{
+		{name: "recovery template is missing", missingTemplate: true},
+		{name: "restored Pod template has an invalid field type", raw: `{"templatePatch":{"spec":{"containers":"invalid"}},"configurationPatch":{}}`, wantDecodeError: true},
+		{name: "restored configuration has an invalid field type", raw: `{"templatePatch":{},"configurationPatch":{"runtimes":"invalid"}}`, wantDecodeError: true},
+		{name: "Checkpoint is being deleted", wantError: true, mutate: func(cp *api.Checkpoint, _ *api.SandboxTemplate) { now := metav1.Now(); cp.DeletionTimestamp = &now }},
+		{name: "template is being deleted", wantError: true, mutate: func(_ *api.Checkpoint, tpl *api.SandboxTemplate) {
+			now := metav1.Now()
+			tpl.DeletionTimestamp = &now
+			tpl.Finalizers = []string{"test-finalizer"}
+		}},
+		{name: "template has no Pod template", wantError: true, mutate: func(_ *api.Checkpoint, tpl *api.SandboxTemplate) { tpl.Spec.Template = nil }},
+		{name: "Build Version is not Ready", wantError: true, mutate: func(_ *api.Checkpoint, tpl *api.SandboxTemplate) {
+			tpl.Labels = map[string]string{api.LabelTemplateName: "python-agent"}
+		}},
+		{name: "Ready static Build Version", mutate: func(_ *api.Checkpoint, tpl *api.SandboxTemplate) {
+			tpl.Labels = map[string]string{api.LabelTemplateName: "python-agent"}
+			tpl.Generation = 1
+			tpl.Status.Phase = api.SandboxTemplatePhaseReady
+			tpl.Status.ObservedGeneration = 1
+		}},
 		{name: "both deltas are empty"},
 		{name: "empty configuration object", raw: `{}`},
 		{name: "valid configuration patches", raw: `{"templatePatch":{},"configurationPatch":{}}`},
@@ -365,8 +405,23 @@ func TestBuildSandboxSpecFromCheckpointEmptyDeltas(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(cp, tpl)
 			}
-			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tpl).Build()
+			builder := fake.NewClientBuilder().WithScheme(scheme)
+			if !tt.missingTemplate {
+				builder = builder.WithObjects(tpl)
+			}
+			cli := builder.Build()
 			spec, err := BuildSandboxSpecFromCheckpoint(context.Background(), cli, cp)
+			if tt.missingTemplate {
+				require.True(t, apierrors.IsNotFound(err))
+				require.Nil(t, spec)
+				return
+			}
+			if tt.wantDecodeError {
+				var typeError *json.UnmarshalTypeError
+				require.ErrorAs(t, err, &typeError)
+				require.Nil(t, spec)
+				return
+			}
 			if tt.wantError {
 				require.ErrorIs(t, err, ErrCheckpointNotRestorable)
 				return
