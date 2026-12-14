@@ -469,9 +469,9 @@ func (r *UpgradeControl) handleResuming(ctx context.Context, args EnsureFuncArgs
 	upgradeCond.Message = ""
 	utils.SetSandboxCondition(newStatus, *upgradeCond)
 	// Resume succeeded: drop the Paused condition, kept through Resuming.
-	// The direct resume path cleans it up in the controller's
-	// finalizeResumePhase; the upgrade path calls resumeFunc directly, so it
-	// cleans up here.
+	// Removing it in the same reconcile that sets ResumeSucceed is what lets
+	// SandboxReconciler.upgradeResumeSucceeded run finalizeResumePhase (probe
+	// state reset and pause finalizer removal), as the direct resume path does.
 	utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 	return nil
 }

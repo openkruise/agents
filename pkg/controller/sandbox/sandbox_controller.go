@@ -566,6 +566,12 @@ func (r *SandboxReconciler) ensurePhase(ctx context.Context, logger klog.Logger,
 	case agentsv1alpha1.SandboxUpgrading:
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxUpgraded)
 		upgradeErr := r.getControl(args.Pod).EnsureSandboxUpgraded(ctx, args)
+		// An upgrade of a paused sandbox resumes it first and drops the Paused
+		// condition once the resume succeeds. Run the same finalization as a
+		// direct resume so stale probe state cannot pause it again.
+		if upgradeErr == nil && upgradeResumeSucceeded(args.Box, args.NewStatus) {
+			r.finalizeResumePhase(ctx, args)
+		}
 		tracing.EndSpan(ctx, span, upgradeErr)
 		if deadline := core.InstallerUpgradeDeadline(args.Box, args.NewStatus); !deadline.IsZero() {
 			requeueAfter = earlierRequeue(requeueAfter, max(time.Until(deadline), time.Millisecond))
@@ -782,6 +788,20 @@ func sandboxRouteDeletion(box *agentsv1alpha1.Sandbox) sandboxroute.Route {
 		ResourceVersion: box.ResourceVersion,
 		State:           sandboxstate.Dead,
 	}
+}
+
+// upgradeResumeSucceeded reports whether this reconcile completed the resume
+// stage of an upgrade that started from a paused sandbox: the Paused condition
+// observed in the old status was removed and the upgrade moved to
+// ResumeSucceed. It relies on UpgradeControl.handleResuming removing the
+// Paused condition in the same reconcile that sets ResumeSucceed.
+func upgradeResumeSucceeded(box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) bool {
+	if sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused)) == nil ||
+		sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused)) != nil {
+		return false
+	}
+	upgradeCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+	return upgradeCond != nil && upgradeCond.Reason == agentsv1alpha1.SandboxUpgradingReasonResumeSucceed
 }
 
 func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.EnsureFuncArgs) (ctrl.Result, error) {
