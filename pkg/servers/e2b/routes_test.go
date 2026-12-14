@@ -134,9 +134,7 @@ func TestVolumeAPIRouteGating(t *testing.T) {
 		{http.MethodGet, "/volumes"},
 		{http.MethodGet, "/volumes/pv-test"},
 		{http.MethodDelete, "/volumes/pv-test"},
-		{http.MethodPost, "/volumes/connect"},
 		{http.MethodGet, adapters.CustomPrefix + "/api/volumes"},
-		{http.MethodPost, adapters.CustomPrefix + "/api/volumes/connect"},
 	}
 	for _, enable := range []bool{false, true} {
 		controller := NewController(ControllerOptions{

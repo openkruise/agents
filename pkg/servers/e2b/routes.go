@@ -76,7 +76,6 @@ func (sc *Controller) registerRoutes() {
 		registerE2BRoute(sc, http.MethodGet, "/volumes", sc.ListVolumes, sc.CheckBusinessReady, sc.CheckApiKey)
 		registerE2BRoute(sc, http.MethodGet, "/volumes/{volumeID}", sc.GetVolume, sc.CheckBusinessReady, sc.CheckApiKey)
 		registerE2BRoute(sc, http.MethodDelete, "/volumes/{volumeID}", sc.DeleteVolume, sc.CheckBusinessReady, sc.CheckApiKey)
-		registerE2BRoute(sc, http.MethodPost, "/volumes/connect", sc.ConnectVolume, sc.CheckBusinessReady, sc.CheckApiKey)
 	}
 
 	// API Keys management endpoints

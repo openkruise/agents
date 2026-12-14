@@ -563,188 +563,12 @@ func TestDeleteVolume(t *testing.T) {
 	}
 }
 
-func TestConnectVolume(t *testing.T) {
-	controller, _, teardown := Setup(t)
-	defer teardown()
-
-	user := &models.CreatedTeamAPIKey{
-		ID:   keys.AdminKeyID,
-		Key:  InitKey,
-		Name: "test-user",
-	}
-
-	fc := getTestCRClient(controller)
-	pv := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "pv-connect-existing",
-		},
-		Spec: corev1.PersistentVolumeSpec{
-			PersistentVolumeSource: corev1.PersistentVolumeSource{
-				HostPath: &corev1.HostPathVolumeSource{Path: "/data"},
-			},
-		},
-	}
-	require.NoError(t, fc.Create(context.Background(), pv))
-
-	pvcConnectBound := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pvc-connect-bound",
-			Namespace: "sandbox-system",
-			Annotations: map[string]string{
-				v1alpha1.AnnotationOwner: user.ID.String(),
-			},
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			VolumeName: "pv-connect-bound",
-		},
-		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
-	}
-	require.NoError(t, fc.Create(context.Background(), pvcConnectBound))
-	pvConnectBound := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "pv-connect-bound"},
-		Spec: corev1.PersistentVolumeSpec{
-			ClaimRef: &corev1.ObjectReference{Namespace: "sandbox-system", Name: "pvc-connect-bound"},
-		},
-	}
-	require.NoError(t, fc.Create(context.Background(), pvConnectBound))
-
-	pvcConnectForeign := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pvc-connect-foreign",
-			Namespace: "sandbox-system",
-			Annotations: map[string]string{
-				v1alpha1.AnnotationOwner: "other-user",
-			},
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			VolumeName: "pv-connect-foreign",
-		},
-		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
-	}
-	require.NoError(t, fc.Create(context.Background(), pvcConnectForeign))
-	pvConnectForeign := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "pv-connect-foreign"},
-		Spec: corev1.PersistentVolumeSpec{
-			ClaimRef: &corev1.ObjectReference{Namespace: "sandbox-system", Name: "pvc-connect-foreign"},
-		},
-	}
-	require.NoError(t, fc.Create(context.Background(), pvConnectForeign))
-
-	tests := []struct {
-		name         string
-		setupReq     func(t *testing.T) *http.Request
-		expectError  string
-		errorCode    int
-		wantName     string
-		wantVolumeID string
-	}{
-		{
-			name: "user not authenticated",
-			setupReq: func(t *testing.T) *http.Request {
-				return NewRequest(t, nil, models.ConnectVolumeRequest{
-					Name: "pv-connect-existing",
-				}, nil, nil)
-			},
-			expectError: "User is empty",
-			errorCode:   http.StatusUnauthorized,
-		},
-		{
-			name: "invalid request body",
-			setupReq: func(t *testing.T) *http.Request {
-				return NewRequest(t, nil, "invalid-json-body", nil, user)
-			},
-			expectError: "invalid request body",
-			errorCode:   http.StatusBadRequest,
-		},
-		{
-			name: "empty name",
-			setupReq: func(t *testing.T) *http.Request {
-				return NewRequest(t, nil, models.ConnectVolumeRequest{
-					Name: "",
-				}, nil, user)
-			},
-			expectError: "invalid volume name",
-			errorCode:   http.StatusBadRequest,
-		},
-		{
-			name: "invalid name",
-			setupReq: func(t *testing.T) *http.Request {
-				return NewRequest(t, nil, models.ConnectVolumeRequest{
-					Name: "Invalid_PV_Name",
-				}, nil, user)
-			},
-			expectError: "invalid volume name",
-			errorCode:   http.StatusBadRequest,
-		},
-		{
-			name: "volume not found",
-			setupReq: func(t *testing.T) *http.Request {
-				return NewRequest(t, nil, models.ConnectVolumeRequest{
-					Name: "non-existent-pv",
-				}, nil, user)
-			},
-			expectError: "Volume not found",
-			errorCode:   http.StatusNotFound,
-		},
-		{
-			name: "PV without bound PVC is not a volume",
-			setupReq: func(t *testing.T) *http.Request {
-				return NewRequest(t, nil, models.ConnectVolumeRequest{
-					Name: "pv-connect-existing",
-				}, nil, user)
-			},
-			expectError: "Volume not found",
-			errorCode:   http.StatusNotFound,
-		},
-		{
-			name: "success returns bound PVC name and PV volume ID",
-			setupReq: func(t *testing.T) *http.Request {
-				return NewRequest(t, nil, models.ConnectVolumeRequest{
-					Name: "pv-connect-bound",
-				}, nil, user)
-			},
-			wantName:     "pvc-connect-bound",
-			wantVolumeID: "pv-connect-bound",
-		},
-		{
-			name: "foreign-owned volume is indistinguishable from missing",
-			setupReq: func(t *testing.T) *http.Request {
-				return NewRequest(t, nil, models.ConnectVolumeRequest{
-					Name: "pv-connect-foreign",
-				}, nil, user)
-			},
-			expectError: "Volume not found",
-			errorCode:   http.StatusNotFound,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			req := tt.setupReq(t)
-			resp, apiErr := controller.ConnectVolume(req)
-
-			if tt.expectError != "" {
-				require.NotNil(t, apiErr, "expected error but got nil")
-				if tt.errorCode != 0 {
-					assert.Equal(t, tt.errorCode, apiErr.Code)
-				}
-				assert.Contains(t, apiErr.Message, tt.expectError)
-			} else {
-				require.Nil(t, apiErr, "unexpected error: %v", apiErr)
-				require.NotNil(t, resp.Body, "response body should not be nil")
-				assert.Equal(t, http.StatusOK, resp.Code)
-				assert.Equal(t, tt.wantVolumeID, resp.Body.VolumeID)
-				assert.Equal(t, tt.wantName, resp.Body.Name)
-			}
-		})
-	}
-}
-
-// An unowned PVC passes connect (unowned volumes are accessible to any
-// authenticated caller), but its name is not in the owner-indexed volume list,
-// so at sandbox creation it cannot be resolved as a volume name. Only
-// API-created volumes owned by the caller resolve their names to volume IDs.
-func TestConnectVolumeUnownedCreateFlow(t *testing.T) {
+// An unowned PVC is readable through GetVolume (unowned volumes are
+// accessible to any authenticated caller), but its name is not in the
+// owner-indexed volume list, so at sandbox creation it cannot be resolved
+// as a volume name. Only API-created volumes owned by the caller resolve
+// their names to volume IDs.
+func TestMergeVolumeMountsUnownedVolume(t *testing.T) {
 	controller, _, teardown := Setup(t)
 	defer teardown()
 
@@ -757,36 +581,28 @@ func TestConnectVolumeUnownedCreateFlow(t *testing.T) {
 	fc := getTestCRClient(controller)
 	pvcUnowned := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pvc-connect-unowned",
+			Name:      "pvc-merge-unowned",
 			Namespace: "sandbox-system",
 		},
-		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-connect-unowned"},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-merge-unowned"},
 		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	require.NoError(t, fc.Create(t.Context(), pvcUnowned))
 	pvUnowned := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "pv-connect-unowned"},
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-merge-unowned"},
 		Spec: corev1.PersistentVolumeSpec{
-			ClaimRef: &corev1.ObjectReference{Namespace: "sandbox-system", Name: "pvc-connect-unowned"},
+			ClaimRef: &corev1.ObjectReference{Namespace: "sandbox-system", Name: "pvc-merge-unowned"},
 		},
 	}
 	require.NoError(t, fc.Create(t.Context(), pvUnowned))
 
-	resp, apiErr := controller.ConnectVolume(NewRequest(t, nil, models.ConnectVolumeRequest{
-		Name: "pv-connect-unowned",
-	}, nil, user))
-	require.Nil(t, apiErr)
-	assert.Equal(t, http.StatusOK, resp.Code)
-	require.NotNil(t, resp.Body)
-	assert.Equal(t, "pvc-connect-unowned", resp.Body.Name)
-
 	request := &models.NewSandboxRequest{
-		VolumeMounts: []models.VolumeMount{{Name: resp.Body.Name, Path: "/data"}},
+		VolumeMounts: []models.VolumeMount{{Name: "pvc-merge-unowned", Path: "/data"}},
 	}
-	apiErr = controller.mergeVolumeMounts(t.Context(), request, user)
+	apiErr := controller.mergeVolumeMounts(t.Context(), request, user)
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-	assert.Contains(t, apiErr.Message, `volume "pvc-connect-unowned" not found`)
+	assert.Contains(t, apiErr.Message, `volume "pvc-merge-unowned" not found`)
 }
 
 func TestValidateVolumeRequest_DefaultWaitBoundSeconds(t *testing.T) {
