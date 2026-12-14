@@ -2741,15 +2741,22 @@ func TestSandboxReconciler_PendingSandboxTimerRequeue(t *testing.T) {
 			}
 
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
-			// Let the controller add its finalizer, record the Pending phase and
-			// create the Pod before it becomes unschedulable.
-			for i := 0; i < 4; i++ {
+			// Reconcile until the controller has added its finalizer, recorded
+			// the Pending phase and created the Pod, before it becomes
+			// unschedulable.
+			pod := &corev1.Pod{}
+			podCreated := false
+			for i := 0; i < 10 && !podCreated; i++ {
 				_, err := reconciler.Reconcile(context.Background(), req)
 				require.NoError(t, err)
+				err = cli.Get(context.Background(), req.NamespacedName, pod)
+				if err == nil {
+					podCreated = true
+				} else {
+					require.True(t, apierrors.IsNotFound(err), "unexpected error waiting for Pod creation: %v", err)
+				}
 			}
-
-			pod := &corev1.Pod{}
-			require.NoError(t, cli.Get(context.Background(), req.NamespacedName, pod))
+			require.True(t, podCreated, "controller did not create the Pod within 10 reconciles")
 			pod.Status.Phase = corev1.PodPending
 			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}
 			require.NoError(t, cli.Status().Update(context.Background(), pod))
