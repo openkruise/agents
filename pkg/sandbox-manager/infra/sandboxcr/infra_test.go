@@ -220,12 +220,14 @@ func TestInfra_SelectSandboxesWithOptions_WithoutUserReturnsNamespaceScopedResul
 }
 
 func TestInfra_GetSandbox(t *testing.T) {
+	reservedFailed := createTestSandbox("reserved-failed", "user1", v1alpha1.SandboxRunning, true)
+	reservedFailed.Labels[v1alpha1.LabelSandboxReservedFailed] = v1alpha1.True
+
 	tests := []struct {
 		name        string
 		sandboxes   []*v1alpha1.Sandbox
 		sandboxID   string
 		expectError bool
-		expectFound bool
 	}{
 		{
 			name: "get existing sandbox",
@@ -235,7 +237,6 @@ func TestInfra_GetSandbox(t *testing.T) {
 			},
 			sandboxID:   "default--sandbox-1",
 			expectError: false,
-			expectFound: true,
 		},
 		{
 			name: "get non-existing sandbox",
@@ -244,7 +245,12 @@ func TestInfra_GetSandbox(t *testing.T) {
 			},
 			sandboxID:   "non-existent",
 			expectError: true,
-			expectFound: false,
+		},
+		{
+			name:        "reserved failed sandbox is a definitive miss",
+			sandboxes:   []*v1alpha1.Sandbox{reservedFailed},
+			sandboxID:   "default--reserved-failed",
+			expectError: true,
 		},
 	}
 
@@ -267,6 +273,7 @@ func TestInfra_GetSandbox(t *testing.T) {
 			if tt.expectError {
 				assert.Error(t, err)
 				assert.Nil(t, result)
+				assert.ErrorIs(t, err, infra.ErrSandboxNotFound)
 			} else {
 				assert.NoError(t, err)
 				assert.NotNil(t, result)
@@ -519,19 +526,16 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 
 func TestInfra_GetClaimedSandbox_StaleCacheFallback_APIReaderRequiresClaimedLabel(t *testing.T) {
 	tests := []struct {
-		name        string
-		labels      map[string]string
-		expectError string
+		name   string
+		labels map[string]string
 	}{
 		{
-			name:        "missing claimed label",
-			labels:      nil,
-			expectError: infracache.ErrSandboxNotFound.Error(),
+			name:   "missing claimed label",
+			labels: nil,
 		},
 		{
-			name:        "claimed label false",
-			labels:      map[string]string{v1alpha1.LabelSandboxIsClaimed: v1alpha1.False},
-			expectError: infracache.ErrSandboxNotFound.Error(),
+			name:   "claimed label false",
+			labels: map[string]string{v1alpha1.LabelSandboxIsClaimed: v1alpha1.False},
 		},
 		{
 			name: "resolved ID no longer matches request",
@@ -539,7 +543,13 @@ func TestInfra_GetClaimedSandbox_StaleCacheFallback_APIReaderRequiresClaimedLabe
 				v1alpha1.LabelSandboxIsClaimed: v1alpha1.True,
 				v1alpha1.LabelSandboxID:        "short-id-after-assignment",
 			},
-			expectError: infracache.ErrSandboxNotFound.Error(),
+		},
+		{
+			name: "reserved failed label",
+			labels: map[string]string{
+				v1alpha1.LabelSandboxIsClaimed:      v1alpha1.True,
+				v1alpha1.LabelSandboxReservedFailed: v1alpha1.True,
+			},
 		},
 	}
 
@@ -570,7 +580,6 @@ func TestInfra_GetClaimedSandbox_StaleCacheFallback_APIReaderRequiresClaimedLabe
 			require.Error(t, err)
 			assert.Nil(t, got)
 			assert.ErrorIs(t, err, infracache.ErrSandboxNotFound)
-			assert.Contains(t, err.Error(), tt.expectError)
 			assert.Equal(t, int64(1), stub.getCalls.Load())
 		})
 	}

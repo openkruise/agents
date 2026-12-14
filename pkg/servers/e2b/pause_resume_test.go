@@ -1161,7 +1161,7 @@ func TestResumeSandbox(t *testing.T) {
 			name:         "running not-ready sandbox",
 			notReady:     true,
 			timeout:      300,
-			expectStatus: http.StatusNotFound,
+			expectStatus: http.StatusConflict,
 		},
 		{
 			name:         "not found",

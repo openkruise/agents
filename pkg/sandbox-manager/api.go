@@ -285,7 +285,13 @@ func (m *SandboxManager) GetSandbox(ctx context.Context, user string, expectedSt
 		return sbx, nil
 	}
 	log.Error(nil, "sandbox state is not expected", "state", state, "reason", reason, "expectedStates", expectedStates)
-	return nil, managererrors.NewError(managererrors.ErrorBadRequest, "sandbox %s is not healthy (state %s, reason %s)", opts.SandboxID, state, reason)
+	// A provisioning sandbox still exists and is only not ready yet, so it is a
+	// conflict rather than a rejected state.
+	code := managererrors.ErrorBadRequest
+	if state == sandboxstate.Provisioning {
+		code = managererrors.ErrorConflict
+	}
+	return nil, managererrors.NewError(code, "sandbox %s is not healthy (state %s, reason %s)", opts.SandboxID, state, reason)
 }
 
 func (m *SandboxManager) ListSandboxes(ctx context.Context, opts infra.SelectSandboxesOptions, p *pagination.Paginator[infra.Sandbox]) ([]infra.Sandbox, string, error) {

@@ -149,11 +149,13 @@ func TestSetTimeout(t *testing.T) {
 		name                          string
 		autoPause                     bool
 		phase                         v1alpha1.SandboxPhase
+		ready                         metav1.ConditionStatus
 		timeout                       int
 		initialAnnotation             string
 		removeAnnotationBeforeRequest bool
 		expectStatus                  int
 		expectSandboxResource         bool
+		expectMessage                 string
 		checker                       func(t *testing.T, sbx *v1alpha1.Sandbox, timeout time.Duration)
 	}{
 		{
@@ -232,6 +234,16 @@ func TestSetTimeout(t *testing.T) {
 			expectStatus:          http.StatusInternalServerError,
 			expectSandboxResource: true,
 		},
+		{
+			// A claimed sandbox that is still provisioning is a lookup conflict,
+			// which this endpoint turns into 500.
+			name:          "provisioning",
+			phase:         v1alpha1.SandboxRunning,
+			ready:         metav1.ConditionFalse,
+			timeout:       30,
+			expectStatus:  http.StatusInternalServerError,
+			expectMessage: "is not healthy",
+		},
 	}
 
 	for _, tt := range tests {
@@ -266,8 +278,12 @@ func TestSetTimeout(t *testing.T) {
 				require.NoError(t, client.Update(t.Context(), sbx))
 			}
 
+			ready := tt.ready
+			if ready == "" {
+				ready = metav1.ConditionTrue
+			}
 			UpdateSandboxWhen(t, client, createResp.Body.SandboxID, Immediately,
-				DoSetSandboxStatus(tt.phase, metav1.ConditionFalse, metav1.ConditionTrue))
+				DoSetSandboxStatus(tt.phase, metav1.ConditionFalse, ready))
 
 			_, apiError := controller.SetSandboxTimeout(NewRequest(t, nil, models.SetTimeoutRequest{
 				TimeoutSeconds: tt.timeout,
@@ -282,6 +298,9 @@ func TestSetTimeout(t *testing.T) {
 					if tt.expectSandboxResource {
 						assert.Contains(t, apiError.Message, createResp.Body.SandboxID)
 						assert.Contains(t, apiError.Message, "sandboxResource=")
+					}
+					if tt.expectMessage != "" {
+						assert.Contains(t, apiError.Message, tt.expectMessage)
 					}
 				}
 			} else {

@@ -39,6 +39,7 @@ import (
 	serving "github.com/openkruise/agents/pkg/sandbox-gateway/sessionservice"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/wake"
 	"github.com/openkruise/agents/pkg/sandboxroute"
+	"github.com/openkruise/agents/pkg/utils"
 )
 
 // ManagerOptions supplies gateway composition dependencies.
@@ -73,7 +74,7 @@ func (h *routeEventHandler) onObject(ctx context.Context, obj any) {
 		Name:            key.Name,
 		ResourceVersion: sandbox.ResourceVersion,
 	}
-	if sandbox.DeletionTimestamp != nil {
+	if sandbox.DeletionTimestamp != nil || utils.IsReservedFailedSandbox(sandbox.Labels) {
 		sandboxroute.LogMutation(logger, "delete", deletion, h.registry.Delete(deletion))
 		return
 	}

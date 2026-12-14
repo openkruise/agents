@@ -151,6 +151,18 @@ func TestRouteEventHandlerDeletionSignals(t *testing.T) {
 			newerRV:  "22",
 		},
 		{
+			name:      "retained failure update fences its resource version",
+			currentRV: "20",
+			signal: func(handler *routeEventHandler, ctx context.Context, current *agentsv1alpha1.Sandbox) {
+				retained := current.DeepCopy()
+				retained.ResourceVersion = "21"
+				retained.Labels[agentsv1alpha1.LabelSandboxReservedFailed] = agentsv1alpha1.True
+				handler.onObject(ctx, retained)
+			},
+			replayRV: "21",
+			newerRV:  "22",
+		},
+		{
 			name:      "typed delete object fences its resource version",
 			currentRV: "20",
 			signal: func(handler *routeEventHandler, ctx context.Context, current *agentsv1alpha1.Sandbox) {
