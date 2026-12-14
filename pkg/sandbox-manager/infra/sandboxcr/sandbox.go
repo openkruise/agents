@@ -505,6 +505,8 @@ var _ claim.Handle = &Sandbox{}
 // filled once from the environment and is only read here, and it guards its map
 // with a lock, so one instance is safe to share. Building a registry per wrapper
 // cost four allocations for every Sandbox of every list request.
+// Do not call RegisterProvider on it: a provider added here would reach every
+// wrapper in the process.
 var defaultStorageRegistry = storages.NewStorageProvider()
 
 func AsSandbox(sbx *agentsv1alpha1.Sandbox, cache cache.Provider) *Sandbox {
