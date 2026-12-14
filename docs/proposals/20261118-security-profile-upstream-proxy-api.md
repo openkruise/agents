@@ -18,21 +18,27 @@ or Sandbox inline proxy field is introduced. The previously declared SOCKS5
 scheme is removed; configurations using it must migrate to HTTP/HTTPS proxy
 endpoints before adopting the updated API.
 
-Proxy alone is an HTTP action, incompatible in one rule with Block or enabled
-Bypass; bypass false remains equivalent to omission. It may coexist with other
-HTTP actions. Explicit TLS Passthrough may instead combine with Proxy for a
+HTTP Proxy may coexist with other HTTP actions except Block.
+Explicit TLS Passthrough may instead combine with Proxy for a
 connection-level CONNECT tunnel, as specified in the
 [TLS action proposal](20261026-securityprofile-tls-action.md).
-Existing HTTPCallout ordering is retained:
-Bypass → Block → MCPToolPolicy → HeaderManipulation → HTTPCallout →
-TokenTransformation → Proxy; Audit retains its asynchronous lifecycle.
-The first actually executed Proxy selects egress without terminating rule
-evaluation. Later Block, MCP, or other security rejection still prevents
-connection. A later Bypass preserves an already selected proxy. If no Proxy
-executes, existing forwarding and security semantics remain unchanged.
+HTTP actions run in order until a terminal decision. Block comes first,
+followed by MCPToolPolicy, HeaderManipulation, HTTPCallout, TokenTransformation,
+Proxy and finally Bypass. Audit runs asynchronously.
+Proxy selects egress, preserves earlier mutations and skips all remaining
+HTTP rules and TCPRules across matching profiles. Earlier body checks can
+still reject the request. Enabling Bypass in the same HTTP rule is redundant.
 
-Runtime support is separate work in agentio. Authorize the real target before
-connecting to a proxy. For proxy-only rules, support normal application
+Before upgrading, move mandatory denial rules ahead of any matching Proxy.
+Review every HTTP rule with Bypass, including those without Proxy. Bypass
+runs last. A rule with both Block and Bypass rejects the request. MCP checks
+can still deny it, and Bypass preserves earlier header and credential changes.
+
+For HTTP Proxy and TLS Passthrough with Proxy, the gateway skips remaining
+SecurityProfile TCP rules for both the proxy and the origin. Earlier terminal
+denials stand. Independent gateway restrictions still apply to the proxy address.
+
+Runtime support is separate work in agentio. For HTTP proxy rules, support normal application
 HTTP/HTTPS only; HTTPS requires gateway TLS termination and real URL inspection. Explicit client
 proxy requests and client CONNECT chains are unsupported; legacy CONNECT
 passthrough is not this action. The proxy resolves target domains. HTTP targets
@@ -50,11 +56,13 @@ the proxy URL scheme controls whether the gateway-to-proxy connection uses
 TLS, independently of the target scheme. This change performs no
 real-environment connectivity or E2E verification.
 
-CRD OpenAPI patterns validate the URL, including IPv6 and port; CEL retains
-the Proxy/Block and Proxy/enabled-Bypass conflict checks. TLS action conflicts
-remain consumer validation. URL parsing in per-rule CEL exceeds Kubernetes' estimated
-cost budget for the existing unbounded rule list, so URL validation uses a
-pattern without imposing a new rule-count limit. Both profile CRDs and DeepCopy code are generated using
+CRD admission requires a string of 1–2048 characters with the case-insensitive
+scheme prefix `^(?i:https?)://`. Consumers must parse and validate the complete
+URL for both HTTP and TLS Passthrough before using it. For example,
+`https://proxy.example` passes admission but lacks the required explicit port
+and must fail consumer validation. CEL rejects Proxy combined with Block.
+TLS action conflicts remain consumer validation.
+Both profile CRDs and DeepCopy code are generated using
 `make generate manifests`. Schema tests exercise both profile kinds with
 OpenAPI and CEL. TLS-only action validation remains unchanged.
 

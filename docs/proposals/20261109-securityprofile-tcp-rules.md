@@ -22,21 +22,26 @@ all destinations.
 
 1. Select applicable profiles using their existing namespace, selector, and
    priority ordering. Both rule chains follow that same profile order.
-2. Evaluate application rules when possible. HTTP `bypass` or `block`, and
-   explicit TLS `Passthrough` or `Deny`, are terminal and skip `tcpRules`.
-3. Otherwise evaluate the combined TCP chain. The first matching TCP rule ends
-   TCP evaluation across profiles. Only after all profiles miss is traffic allowed.
-   An empty TCP chain therefore preserves default allowance.
+2. Within each profile evaluate applicable application rules first. HTTP
+   `block`, `proxy` and `bypass` and explicit TLS `Passthrough` and `Deny`
+   skip remaining `tcpRules`.
+3. Otherwise evaluate that profile's TCP rules. The first matching TCP rule
+   ends evaluation across profiles. If none matches, continue to the next
+   profile. If no profile makes a decision, the default is allow.
 
-HTTP authorization uses the actual resolved forwarding IP and port after any
-non-terminal request modifications. Unmatched TLS, including missing SNI, raw
-TCP, and sniffing timeouts use the original destination. Decrypted non-HTTP
-traffic also uses the original destination. A TLS connection permitted as opaque
-TCP does not receive HTTP inspection or mutation.
+HTTP requests forwarded without an upstream proxy, including those after
+gateway TLS termination, use the resolved forwarding IP and port after any
+non-terminal request modifications. Raw TCP and unmatched TLS with valid SNI
+use the original destination. The native gateway rejects inspected TLS with
+missing or malformed SNI and closes connections on protocol detection timeout.
+For non-HTTP traffic after TLS termination, the gateway resolves the outer SNI
+and checks the resulting IP and original port against the full TCP chain.
+A statically configured endpoint keeps its original address.
 
-TCP rules execute at the egress gateway. They are subsequent authorization after
-application rules, so they do not override explicit `bypass` or TLS `Passthrough`.
-Independent platform restrictions still apply.
+Direct TLS Passthrough retains earlier profiles' restrictions on the resolved
+destination. HTTP Proxy and TLS Passthrough with Proxy skip remaining TCP
+rules for both the proxy and the origin. Earlier terminal denials still stand.
+Independent platform restrictions still apply to the gateway's dial address.
 
 ## Example: permit selected HTTPS requests in an IPv4 deployment
 
@@ -71,8 +76,8 @@ spec:
     action: Deny
 ```
 
-The TCP catch-all closes the remaining IPv4 connection paths, including TLS without
-SNI. It does not override the explicitly permitted HTTPS requests.
+The TCP catch-all denies remaining IPv4 connections, including unmatched TLS
+with valid SNI. Explicitly permitted HTTPS requests skip it.
 
 ## Compatibility and scope
 

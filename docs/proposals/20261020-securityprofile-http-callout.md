@@ -262,8 +262,8 @@ by this API change; each requires its own runtime semantics and implementation.
 
 ### Action Ordering and Failure Behavior
 
-The declared action order is `Bypass`, `Block`, `MCPToolPolicy`,
-`HeaderManipulation`, `HTTPCallout`, then `TokenTransformation`. Existing terminal
+The declared action order is `Block`, `MCPToolPolicy`, `HeaderManipulation`,
+`HTTPCallout`, `TokenTransformation`, `Proxy`, then `Bypass`. Existing terminal
 actions can stop evaluation before a callout. A callout is non-terminal unless
 it returns an immediate response or encounters a fail-closed execution error.
 Every matching rule executes its own configured actions; audit remains
