@@ -259,12 +259,12 @@ func protectedDirectories(pathEnv string, policy *Policy) ([]protectedDirEntry, 
 	protected := make([]protectedDirEntry, 0, len(entries)*2)
 	add := func(pathValue string, toleratesDescendants bool) {
 		pathValue = filepath.Clean(pathValue)
-		// The first registration wins. The comparison mode belongs to the
-		// protected path's identity, not to the list it came from: every core
-		// directory and its symlink-resolved alias are registered from the
-		// baseline before any policy or PATH entry can name them, and the
-		// alias inherits the entry's mode, so a later entry for the same path
-		// can neither weaken nor strengthen the registration it duplicates.
+		// The first registration wins. The mode is a property of the protected
+		// path itself: re-deriving it from the path yields the same mode for a
+		// lexical duplicate, and a symlink-resolved alias is always registered
+		// together with its entry under the entry's mode. A later policy or
+		// PATH entry therefore can neither weaken nor strengthen the
+		// registration it duplicates.
 		if _, ok := seen[pathValue]; ok {
 			return
 		}
@@ -356,9 +356,10 @@ func PathsOverlap(first, second string) bool {
 // only a mount on the entry itself or on an ancestor that would shadow it;
 // every other entry also refuses its descendants. Both arguments are cleaned,
 // and the comparison is lexical: callers that resolve symlinks must use
-// Validate instead. The CSI provider and the bind mount attach apply this over
-// their deployment union, so their preflights agree with Validate's answer for
-// the same entry.
+// Validate instead. Paths under /proc are refused by Validate's dedicated
+// checks, not by this predicate. The CSI provider and the bind mount attach
+// apply this over their deployment union, so their preflights agree with
+// Validate's answer for the same entry.
 func ProtectedPathConflict(pathValue string, protectedDirs []string) (string, bool) {
 	cleanPath := filepath.Clean(pathValue)
 	for _, protectedDir := range protectedDirs {
