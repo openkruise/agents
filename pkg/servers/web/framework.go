@@ -55,7 +55,10 @@ func (r *ApiError) Error() string {
 	return string(j)
 }
 
-// RegisterRoute registers the path with and without a trailing slash.
+// RegisterRoute registers the path with and without a trailing slash. The
+// trailing-slash alias uses {$} so it matches only the exact path: a plain
+// subtree registration would let any deeper path (e.g. POST /volumes/connect
+// under POST /volumes/) fall through to this handler.
 func RegisterRoute[T any](handle func(string, http.Handler), method, path string, handler Handler[T], middlewares ...MiddleWare) {
 	pattern := fmt.Sprintf("%s %s", method, path)
 	if len(pattern) > 1 && pattern[len(pattern)-1] == '/' {
@@ -172,7 +175,7 @@ func RegisterRoute[T any](handle func(string, http.Handler), method, path string
 		}
 	})
 	handle(pattern, handleFunc)
-	handle(pattern+"/", handleFunc)
+	handle(pattern+"/{$}", handleFunc)
 }
 
 func writeJson(ctx context.Context, w http.ResponseWriter, code, defaultCode int, body any, headers map[string]string, requestID string) {

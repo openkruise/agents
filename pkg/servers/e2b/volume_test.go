@@ -20,11 +20,14 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
+	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/stretchr/testify/assert"
@@ -280,6 +283,73 @@ func TestCreateVolumeStorageClassBackendFailure(t *testing.T) {
 			require.NotNil(t, apiErr)
 			assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
 			assert.Equal(t, "Failed to resolve storage class", apiErr.Message)
+		})
+	}
+}
+
+// TestCreateVolumeRouteRestriction exercises volume creation through the real
+// router: the removed /volumes/connect paths must not fall through to
+// CreateVolume (the GET/DELETE volumeID wildcards answer 405), while the
+// collection paths (native and customized, with and without trailing slash)
+// must still reach it.
+func TestCreateVolumeRouteRestriction(t *testing.T) {
+	controller, _, teardown := Setup(t)
+	defer teardown()
+	fc := getTestCRClient(controller)
+
+	// A default StorageClass supplying size and access mode makes the legacy
+	// name-only body valid, so a routing leak would create a PVC.
+	immediateBinding := storagev1.VolumeBindingImmediate
+	sc := &storagev1.StorageClass{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "default-sc",
+			Annotations: map[string]string{
+				models.AnnotationDefaultStorageClass:     "true",
+				models.AnnotationVolumeDefaultSize:       "1Gi",
+				models.AnnotationVolumeDefaultAccessMode: "ReadWriteOnce",
+			},
+		},
+		Provisioner:       "kubernetes.io/no-provisioner",
+		VolumeBindingMode: &immediateBinding,
+	}
+	require.NoError(t, fc.Create(t.Context(), sc))
+
+	volumeController := &Controller{
+		mux:             http.NewServeMux(),
+		keys:            controller.keys,
+		manager:         controller.manager,
+		mgrOpts:         controller.mgrOpts,
+		enableVolumeAPI: true,
+	}
+	volumeController.registerRoutes()
+
+	for _, path := range []string{"/volumes/connect", adapters.CustomPrefix + "/api/volumes/connect"} {
+		t.Run("rejected "+path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"name":"legacy-connect"}`))
+			req.Header.Set(models.HeaderApiKey, InitKey)
+			rec := httptest.NewRecorder()
+			volumeController.mux.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusMethodNotAllowed, rec.Code, rec.Body.String())
+			pvcList := &corev1.PersistentVolumeClaimList{}
+			require.NoError(t, fc.List(t.Context(), pvcList))
+			assert.Empty(t, pvcList.Items, "rejected request must not create a PVC")
+		})
+	}
+
+	for i, path := range []string{"/volumes", "/volumes/", adapters.CustomPrefix + "/api/volumes", adapters.CustomPrefix + "/api/volumes/"} {
+		t.Run("allowed "+path, func(t *testing.T) {
+			name := fmt.Sprintf("route-positive-%d", i)
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"name":%q}`, name)))
+			req.Header.Set(models.HeaderApiKey, InitKey)
+			req.Header.Set(models.ExtensionHeaderVolumeWaitSuccessSeconds, "1")
+			rec := httptest.NewRecorder()
+			volumeController.mux.ServeHTTP(rec, req)
+			// The test cache never binds the PVC, so creation fails waiting
+			// for binding — proof the request reached CreateVolume.
+			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), "was not bound within 1s")
+			pvc := &corev1.PersistentVolumeClaim{}
+			require.NoError(t, fc.Get(t.Context(), ctrlclient.ObjectKey{Namespace: "sandbox-system", Name: name}, pvc))
 		})
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,12 +130,20 @@ func (s *lookupKeyStorage) FindTeamByName(context.Context, string) (*models.Team
 }
 
 func TestVolumeAPIRouteGating(t *testing.T) {
-	routes := []struct{ method, path string }{
-		{http.MethodPost, "/volumes"},
-		{http.MethodGet, "/volumes"},
-		{http.MethodGet, "/volumes/pv-test"},
-		{http.MethodDelete, "/volumes/pv-test"},
-		{http.MethodGet, adapters.CustomPrefix + "/api/volumes"},
+	routes := []struct {
+		method, path string
+		// methodMismatch marks paths where no POST route exists but the
+		// GET/DELETE volumeID wildcards match the path: ServeMux rejects the
+		// method with 405 instead of falling through to CreateVolume.
+		methodMismatch bool
+	}{
+		{method: http.MethodPost, path: "/volumes"},
+		{method: http.MethodGet, path: "/volumes"},
+		{method: http.MethodGet, path: "/volumes/pv-test"},
+		{method: http.MethodDelete, path: "/volumes/pv-test"},
+		{method: http.MethodPost, path: "/volumes/connect", methodMismatch: true},
+		{method: http.MethodGet, path: adapters.CustomPrefix + "/api/volumes"},
+		{method: http.MethodPost, path: adapters.CustomPrefix + "/api/volumes/connect", methodMismatch: true},
 	}
 	for _, enable := range []bool{false, true} {
 		controller := NewController(ControllerOptions{
@@ -148,16 +157,56 @@ func TestVolumeAPIRouteGating(t *testing.T) {
 				req := httptest.NewRequest(rt.method, rt.path, nil)
 				w := httptest.NewRecorder()
 				controller.mux.ServeHTTP(w, req)
-				if enable {
+				switch {
+				case enable && rt.methodMismatch:
+					require.Equal(t, http.StatusMethodNotAllowed, w.Code)
+				case enable:
 					// Registered routes reject with 503 before authentication
 					// while business admission is closed.
 					require.Equal(t, http.StatusServiceUnavailable, w.Code)
-				} else {
+				default:
 					require.Equal(t, http.StatusNotFound, w.Code)
 				}
 			})
 		}
 	}
+}
+
+// TestCollectionRoutesRejectDeeperPaths guards against the trailing-slash
+// subtree fall-through: POST /sandboxes/<x>, /v2/sandboxes/<x> and
+// /api-keys/<x> must not reach the create handlers and create resources.
+// Where a GET/DELETE wildcard matches the path the mux answers 405; otherwise
+// it answers 404. Both are mux defaults, never handler-generated JSON errors.
+func TestCollectionRoutesRejectDeeperPaths(t *testing.T) {
+	controller, fc, teardown := Setup(t)
+	defer teardown()
+
+	for _, tt := range []struct {
+		path       string
+		wantStatus int
+		wantBody   string
+	}{
+		{"/sandboxes/legacy-connect", http.StatusMethodNotAllowed, "Method Not Allowed\n"},
+		{"/sandboxes/a/b", http.StatusNotFound, "404 page not found\n"},
+		{"/v2/sandboxes/legacy-connect", http.StatusNotFound, "404 page not found\n"},
+		{"/api-keys/legacy-connect", http.StatusMethodNotAllowed, "Method Not Allowed\n"},
+		{adapters.CustomPrefix + "/api/sandboxes/legacy-connect", http.StatusMethodNotAllowed, "Method Not Allowed\n"},
+		{adapters.CustomPrefix + "/api/v2/sandboxes/legacy-connect", http.StatusNotFound, "404 page not found\n"},
+		{adapters.CustomPrefix + "/api/api-keys/legacy-connect", http.StatusMethodNotAllowed, "Method Not Allowed\n"},
+	} {
+		t.Run(tt.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(`{"templateID":"some-template","name":"leaked"}`))
+			req.Header.Set(models.HeaderApiKey, InitKey)
+			rec := httptest.NewRecorder()
+			controller.mux.ServeHTTP(rec, req)
+			require.Equal(t, tt.wantStatus, rec.Code)
+			require.Equal(t, tt.wantBody, rec.Body.String(), "must be the mux default, not a handler response")
+		})
+	}
+
+	sandboxList := &v1alpha1.SandboxList{}
+	require.NoError(t, fc.List(t.Context(), sandboxList))
+	assert.Empty(t, sandboxList.Items, "rejected requests must not create a Sandbox")
 }
 
 func TestConnectRouteTraceOperation(t *testing.T) {
