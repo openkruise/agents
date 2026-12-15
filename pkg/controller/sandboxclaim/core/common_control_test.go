@@ -42,8 +42,6 @@ import (
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/features"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
-	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/utils/csiutils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
@@ -1347,7 +1345,7 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 				assert.Nil(t, opts.InplaceUpdate, "InplaceUpdate should be nil when not specified")
 
 				// Test modifier by applying it to a mock sandbox
-				mockSandbox := &sandboxcr.Sandbox{
+				mockSandbox := &claimengine.Sandbox{
 					Sandbox: &agentsv1alpha1.Sandbox{
 						ObjectMeta: metav1.ObjectMeta{
 							Name:      "test-sandbox",
@@ -1396,7 +1394,7 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 				require.NotNil(t, opts.Modifier, "Modifier should not be nil")
 
 				// Test modifier by applying it to a mock sandbox
-				mockSandbox := &sandboxcr.Sandbox{
+				mockSandbox := &claimengine.Sandbox{
 					Sandbox: &agentsv1alpha1.Sandbox{
 						ObjectMeta: metav1.ObjectMeta{
 							Name:      "test-sandbox",
@@ -1442,7 +1440,7 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 				require.NotNil(t, opts.Modifier, "Modifier should not be nil")
 
 				// Test modifier by applying it to a mock sandbox
-				mockSandbox := &sandboxcr.Sandbox{
+				mockSandbox := &claimengine.Sandbox{
 					Sandbox: &agentsv1alpha1.Sandbox{
 						ObjectMeta: metav1.ObjectMeta{
 							Name:      "test-sandbox",
@@ -1482,7 +1480,7 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 			expectError: false,
 			validate: func(t *testing.T, opts claimengine.Options) {
 				assert.Nil(t, opts.AutoPausePolicy, "nil claim overlay must not replace the pool policy")
-				mockSandbox := &sandboxcr.Sandbox{
+				mockSandbox := &claimengine.Sandbox{
 					Sandbox: &agentsv1alpha1.Sandbox{
 						Spec: agentsv1alpha1.SandboxSpec{
 							AutoPausePolicy: idlePolicy.DeepCopy(),
@@ -1515,7 +1513,7 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 			},
 			expectError: false,
 			validate: func(t *testing.T, opts claimengine.Options) {
-				mockSandbox := &sandboxcr.Sandbox{
+				mockSandbox := &claimengine.Sandbox{
 					Sandbox: &agentsv1alpha1.Sandbox{
 						Spec: agentsv1alpha1.SandboxSpec{
 							AutoPausePolicy: idlePolicy.DeepCopy(),
@@ -1550,7 +1548,7 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 			},
 			expectError: false,
 			validate: func(t *testing.T, opts claimengine.Options) {
-				mockSandbox := &sandboxcr.Sandbox{
+				mockSandbox := &claimengine.Sandbox{
 					Sandbox: &agentsv1alpha1.Sandbox{
 						Spec: agentsv1alpha1.SandboxSpec{PauseTime: oldDeadline.DeepCopy(), ShutdownTime: oldDeadline.DeepCopy()},
 					},
@@ -1858,7 +1856,7 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 			expectError: false,
 			validate: func(t *testing.T, opts claimengine.Options) {
 				require.NotNil(t, opts.ReserveFailedSandboxFor)
-				assert.Equal(t, consts.ReserveFailedSandboxNever, *opts.ReserveFailedSandboxFor)
+				assert.Equal(t, claimengine.ReserveFailedSandboxNever, *opts.ReserveFailedSandboxFor)
 			},
 		},
 		{
@@ -3577,7 +3575,7 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 			validate: func(t *testing.T, opts claimengine.Options) {
 				require.NotNil(t, opts.CSIMount, "CSIMount should not be nil")
 				// Invoke the Modifier to verify storage-auth annotation injection
-				mockSandbox := &sandboxcr.Sandbox{
+				mockSandbox := &claimengine.Sandbox{
 					Sandbox: &agentsv1alpha1.Sandbox{
 						ObjectMeta: metav1.ObjectMeta{
 							Name:      "test-sandbox",
@@ -3671,7 +3669,7 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 			validate: func(t *testing.T, opts claimengine.Options) {
 				require.NotNil(t, opts.CSIMount, "CSIMount should not be nil")
 				// Invoke the Modifier to verify storage-auth annotation injection
-				mockSandbox := &sandboxcr.Sandbox{
+				mockSandbox := &claimengine.Sandbox{
 					Sandbox: &agentsv1alpha1.Sandbox{
 						ObjectMeta: metav1.ObjectMeta{
 							Name:      "test-sandbox",
@@ -3773,7 +3771,7 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 			expectedMountCount: 1,
 			validate: func(t *testing.T, opts claimengine.Options) {
 				require.NotNil(t, opts.CSIMount, "CSIMount should not be nil")
-				mockSandbox := &sandboxcr.Sandbox{
+				mockSandbox := &claimengine.Sandbox{
 					Sandbox: &agentsv1alpha1.Sandbox{
 						ObjectMeta: metav1.ObjectMeta{
 							Name:      "test-sandbox",
@@ -3830,7 +3828,7 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 			validate: func(t *testing.T, opts claimengine.Options) {
 				require.NotNil(t, opts.CSIMount, "CSIMount should not be nil")
 				// Invoke the Modifier
-				mockSandbox := &sandboxcr.Sandbox{
+				mockSandbox := &claimengine.Sandbox{
 					Sandbox: &agentsv1alpha1.Sandbox{
 						ObjectMeta: metav1.ObjectMeta{
 							Name:      "test-sandbox",

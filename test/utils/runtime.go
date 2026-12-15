@@ -29,7 +29,6 @@ import (
 	"connectrpc.com/connect"
 	"k8s.io/klog/v2"
 
-	"github.com/openkruise/agents/pkg/servers/web"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/proto/envd/process"
 	"github.com/openkruise/agents/proto/envd/process/processconnect"
@@ -111,37 +110,49 @@ func NewTestRuntimeServer(opts TestRuntimeServerOptions) *httptest.Server {
 	mux := http.NewServeMux()
 	grpcPath, handler := processconnect.NewProcessHandler(service)
 	mux.Handle(grpcPath, handler)
-	web.RegisterRoute(mux.Handle, http.MethodPost, "/init", func(r *http.Request) (response web.ApiResponse[struct{}], err *web.ApiError) {
+	handleInit := func(w http.ResponseWriter, r *http.Request) {
 		if opts.InitBlockUntilCanceled {
 			// Drain the body first: net/http only starts watching for client
 			// disconnects once the body is consumed, so blocking before this
 			// would never observe the caller's cancellation.
 			_, _ = io.Copy(io.Discard, r.Body)
 			<-r.Context().Done()
-			return web.ApiResponse[struct{}]{}, nil
+			return
+		}
+		writeResponse := func(code int, body any) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			if body == nil {
+				return
+			}
+			if err := json.NewEncoder(w).Encode(body); err != nil {
+				klog.ErrorS(err, "failed to encode test runtime init response")
+			}
+		}
+		writeError := func(code int, message string) {
+			writeResponse(code, struct {
+				Code    int    `json:"code"`
+				Message string `json:"message,omitempty"`
+			}{Code: code, Message: message})
 		}
 		if opts.InitErrCode > 300 {
-			return web.ApiResponse[struct{}]{}, &web.ApiError{
-				Code: opts.InitErrCode,
-			}
+			writeError(opts.InitErrCode, "")
+			return
 		}
 		var initRequest struct {
 			AccessToken string `json:"accessToken"`
 		}
 		if decodeErr := json.NewDecoder(r.Body).Decode(&initRequest); decodeErr != nil && !errors.Is(decodeErr, io.EOF) {
-			return web.ApiResponse[struct{}]{}, &web.ApiError{
-				Code:    http.StatusBadRequest,
-				Message: decodeErr.Error(),
-			}
+			writeError(http.StatusBadRequest, decodeErr.Error())
+			return
 		}
 		if initRequest.AccessToken != "" {
 			service.SetAccessToken(initRequest.AccessToken)
 		}
-		return web.ApiResponse[struct{}]{
-			Code: http.StatusNoContent,
-			Body: struct{}{},
-		}, nil
-	})
+		writeResponse(http.StatusNoContent, nil)
+	}
+	mux.HandleFunc("POST /init", handleInit)
+	mux.HandleFunc("POST /init/", handleInit)
 	return httptest.NewServer(mux)
 }
 
