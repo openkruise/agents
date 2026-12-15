@@ -492,14 +492,6 @@ func (c *Cache) CountActiveSandboxes(ctx context.Context, opts ListSandboxesOpti
 		if utils.IsReservedFailedSandbox(list.Items[i].Labels) {
 			continue
 		}
-		// Only instances whose claim post-processing completed hold a slot: a
-		// sandbox that is bound but still pending the external gate (e.g. a
-		// controller restart mid-approval) must not be tallied as delivered,
-		// otherwise recovery could mark the claim completed without the
-		// adapter ever approving the instance.
-		if list.Items[i].Annotations[agentsv1alpha1.AnnotationClaimPostProcessComplete] != agentsv1alpha1.True {
-			continue
-		}
 		// Count the instances the claim controller must not replace: one still
 		// coming up (creating), one already serving (running, paused) and the
 		// unclaimed pool stock (available) hold their slot; one past its shutdown

@@ -615,8 +615,7 @@ func TestCache_CountActiveSandboxes(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "sbx-1", Namespace: "default",
 			Annotations: map[string]string{
-				agentsv1alpha1.AnnotationOwner:                    "user-1",
-				agentsv1alpha1.AnnotationClaimPostProcessComplete: agentsv1alpha1.True,
+				agentsv1alpha1.AnnotationOwner: "user-1",
 			},
 			Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
 		},
@@ -632,8 +631,7 @@ func TestCache_CountActiveSandboxes(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "sbx-2", Namespace: "default",
 			Annotations: map[string]string{
-				agentsv1alpha1.AnnotationOwner:                    "user-1",
-				agentsv1alpha1.AnnotationClaimPostProcessComplete: agentsv1alpha1.True,
+				agentsv1alpha1.AnnotationOwner: "user-1",
 			},
 			Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
 		},
@@ -660,8 +658,7 @@ func TestCache_CountActiveSandboxes(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "sbx-4", Namespace: "default",
 			Annotations: map[string]string{
-				agentsv1alpha1.AnnotationOwner:                    "user-2",
-				agentsv1alpha1.AnnotationClaimPostProcessComplete: agentsv1alpha1.True,
+				agentsv1alpha1.AnnotationOwner: "user-2",
 			},
 			Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
 		},
