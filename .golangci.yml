@@ -64,13 +64,6 @@ linters:
   exclusions:
     generated: lax
     rules:
-      - linters:
-          - lll
-        path: api/*
-      - linters:
-          - dupl
-          - lll
-        path: internal/*
       # Keep test files excluded from the general linters, but let depguard
       # enforce the controller dependency boundary in test files as well.
       # Add any newly enabled non-depguard linter to this list.
