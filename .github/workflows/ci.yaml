@@ -75,6 +75,13 @@ jobs:
       - name: Code generate
         run: |
           make generate
+      - name: Verify controller dependency boundary
+        run: |
+          deps="$(go list -deps -test ./cmd/agent-sandbox-controller/... ./pkg/controller/...)"
+          if grep -Eq '^github\.com/openkruise/agents/pkg/(servers|sandbox-manager)(/|$)' <<<"$deps"; then
+            echo "agent-sandbox-controller must not depend on pkg/servers or pkg/sandbox-manager" >&2
+            exit 1
+          fi
       - name: Lint golang code
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:

@@ -23,6 +23,9 @@ linters:
     - unused
   settings:
     depguard:
+      # depguard enforces direct imports in controller files. The complete
+      # dependency closure is checked by the "Verify controller dependency
+      # boundary" step in .github/workflows/ci.yaml.
       rules:
         controller-dependencies:
           files:
@@ -70,6 +73,7 @@ linters:
         path: internal/*
       # Keep test files excluded from the general linters, but let depguard
       # enforce the controller dependency boundary in test files as well.
+      # Add any newly enabled non-depguard linter to this list.
       - linters:
           - copyloopvar
           - dupl
