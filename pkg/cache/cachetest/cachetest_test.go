@@ -24,6 +24,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
+	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -77,4 +78,75 @@ func TestNewTestCacheRejectsStaleUpdates(t *testing.T) {
 	stored := &agentsv1alpha1.Sandbox{}
 	require.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: sandbox.Namespace, Name: sandbox.Name}, stored))
 	assert.Equal(t, sandbox.Spec.ShutdownTime, stored.Spec.ShutdownTime)
+}
+
+func TestSandboxStatusNotifications(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache, client, err := NewTestCacheWithSandboxStatusNotifications(t)
+		require.NoError(t, err)
+
+		newSandbox := func(namespace string) *agentsv1alpha1.Sandbox {
+			t.Helper()
+			sandbox := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "sandbox"},
+				Spec:       agentsv1alpha1.SandboxSpec{Paused: true},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxPaused,
+					Conditions: []metav1.Condition{
+						{Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue},
+					},
+				},
+			}
+			require.NoError(t, client.Create(t.Context(), sandbox))
+			return sandbox
+		}
+		startWait := func(ctx context.Context, sandbox *agentsv1alpha1.Sandbox) <-chan error {
+			t.Helper()
+			task, err := cache.NewSandboxResumeTask(ctx, sandbox)
+			require.NoError(t, err)
+			result := make(chan error, 1)
+			go func() { result <- task.Wait(time.Second) }()
+			return result
+		}
+
+		sandbox := newSandbox("target")
+		otherSandbox := newSandbox("other")
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		canceled := startWait(cancelCtx, sandbox.DeepCopy())
+		first := startWait(t.Context(), sandbox.DeepCopy())
+		second := startWait(t.Context(), sandbox.DeepCopy())
+		other := startWait(t.Context(), otherSandbox)
+		synctest.Wait()
+
+		sandbox.Spec.Paused = false
+		require.NoError(t, client.Update(t.Context(), sandbox))
+		sandbox.Status.Phase = agentsv1alpha1.SandboxResuming
+		require.NoError(t, client.Status().Update(t.Context(), sandbox))
+		cancel()
+		require.ErrorIs(t, <-canceled, context.Canceled)
+		synctest.Wait()
+		require.Empty(t, first, "resume intent must not satisfy readiness")
+		require.Empty(t, second)
+
+		sandbox.Status.Phase = agentsv1alpha1.SandboxRunning
+		sandbox.Status.Conditions = []metav1.Condition{
+			{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue},
+		}
+		conflicting := sandbox.DeepCopy()
+		conflicting.ResourceVersion = "99999999"
+		require.True(t, apierrors.IsConflict(client.Status().Update(t.Context(), conflicting)))
+		synctest.Wait()
+		require.Empty(t, first, "a failed status write must not reach waiters")
+		require.Empty(t, second)
+
+		require.NoError(t, client.Status().Update(t.Context(), sandbox))
+		require.NoError(t, <-first)
+		require.NoError(t, <-second)
+		require.NoError(t, <-startWait(t.Context(), sandbox))
+		synctest.Wait()
+		require.Empty(t, other, "the same name in another namespace is a different Sandbox")
+		var timeoutErr *cacheutils.WaitNotSatisfiedError
+		require.ErrorAs(t, <-other, &timeoutErr)
+	})
 }

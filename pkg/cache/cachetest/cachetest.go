@@ -28,10 +28,13 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/controllers"
+	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
 // Cache combines the real cache's wait tasks with immediately consistent fake reads.
@@ -59,6 +62,16 @@ func (c *Cache) PickSandboxSet(ctx context.Context, opts cache.PickSandboxSetOpt
 // It reuses BuildCacheConfig to ensure the fake client has the same informer filtering
 // configuration as production. This allows tests to verify namespace and label selector behavior.
 func NewTestCache(t *testing.T, initObjs ...ctrlclient.Object) (*Cache, ctrlclient.Client, error) {
+	return newTestCache(t, false, initObjs...)
+}
+
+// NewTestCacheWithSandboxStatusNotifications replaces periodic wait simulation
+// with notification on successful Sandbox status updates.
+func NewTestCacheWithSandboxStatusNotifications(t *testing.T) (*Cache, ctrlclient.Client, error) {
+	return newTestCache(t, true)
+}
+
+func newTestCache(t *testing.T, notifySandboxStatus bool, initObjs ...ctrlclient.Object) (*Cache, ctrlclient.Client, error) {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
@@ -82,19 +95,38 @@ func NewTestCache(t *testing.T, initObjs ...ctrlclient.Object) (*Cache, ctrlclie
 	if len(initObjs) > 0 {
 		builder = builder.WithObjects(initObjs...)
 	}
+	var c *cache.Cache
+	if notifySandboxStatus {
+		builder.WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, client ctrlclient.Client, name string, obj ctrlclient.Object, opts ...ctrlclient.SubResourceUpdateOption) error {
+				if err := client.SubResource(name).Update(ctx, obj, opts...); err != nil {
+					return err
+				}
+				if sandbox, ok := obj.(*agentsv1alpha1.Sandbox); ok && name == "status" {
+					// Like the informer, deliver the persisted version to current
+					// waiters. Later waiters read it on their first check.
+					expectations.ResourceVersionExpectationObserve(sandbox)
+					if entry, ok := c.GetWaitHooks().Load(cacheutils.WaitHookKey(sandbox)); ok {
+						entry.(*cacheutils.WaitEntry[*agentsv1alpha1.Sandbox]).Observe(sandbox.DeepCopy())
+					}
+				}
+				return nil
+			},
+		})
+	}
 	fakeClient := builder.Build()
 	mgrBuilder, err := controllers.NewMockManagerBuilder(t)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create mock manager builder: %w", err)
 	}
-	mgr := mgrBuilder.
-		WithScheme(scheme).
-		WithClient(fakeClient).
-		WithWaitSimulation(). // enable wait simulation by default
-		Build()
+	mgrBuilder.WithScheme(scheme).WithClient(fakeClient)
+	if !notifySandboxStatus {
+		mgrBuilder.WithWaitSimulation()
+	}
+	mgr := mgrBuilder.Build()
 
 	health := cache.NewInformerHealth()
-	c, err := cache.NewCacheWithHealth(mgr, health, false)
+	c, err = cache.NewCacheWithHealth(mgr, health, false)
 	if err != nil {
 		return nil, nil, err
 	}

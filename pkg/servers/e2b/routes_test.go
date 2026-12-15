@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/openkruise/agents/api/v1alpha1"
@@ -461,9 +460,6 @@ func TestCheckApiKey_SandboxOwnership(t *testing.T) {
 	require.Nil(t, apiErr)
 	require.NotNil(t, adminCreateResp)
 	adminSandboxID := adminCreateResp.Body.SandboxID
-
-	// Wait for sandbox to be ready
-	time.Sleep(100 * time.Millisecond)
 
 	tests := []struct {
 		name         string

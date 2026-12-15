@@ -43,7 +43,6 @@ import (
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/cache"
-	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/proxy"
@@ -1034,8 +1033,7 @@ func TestPausedSandboxRetentionLifecycle(t *testing.T) {
 			assert.Equal(t, v1alpha1.SandboxPaused, sbx.Status.Phase)
 			assert.WithinDuration(t, beforeAutoPause.Add(tt.createRetentionPeriod), sbx.Spec.ShutdownTime.Time, 5*time.Second)
 
-			EnableWaitSim(t, controller, createResp.Body.SandboxID)
-			go UpdateSandboxWhen(t, client, createResp.Body.SandboxID, func(s *v1alpha1.Sandbox) bool {
+			simulateSandboxUpdate(t, client, createResp.Body.SandboxID, func(s *v1alpha1.Sandbox) bool {
 				return !s.Spec.Paused
 			}, DoSetSandboxStatus(v1alpha1.SandboxRunning, metav1.ConditionFalse, metav1.ConditionTrue))
 			_, apiErr = controller.ConnectSandbox(NewRequest(t, nil, models.SetTimeoutRequest{
@@ -1047,7 +1045,7 @@ func TestPausedSandboxRetentionLifecycle(t *testing.T) {
 
 			req := NewRequest(t, nil, nil, map[string]string{"sandboxID": createResp.Body.SandboxID}, user)
 			req.Header.Set(models.ExtensionHeaderReservePausedSandboxDuration, tt.manualRetention)
-			go UpdateSandboxWhen(t, client, createResp.Body.SandboxID, func(s *v1alpha1.Sandbox) bool {
+			simulateSandboxUpdate(t, client, createResp.Body.SandboxID, func(s *v1alpha1.Sandbox) bool {
 				return s.Spec.Paused
 			}, DoSetSandboxStatus(v1alpha1.SandboxPaused, metav1.ConditionTrue, metav1.ConditionFalse))
 			beforeManualPause := time.Now()
@@ -1256,7 +1254,6 @@ func TestCloneSandbox(t *testing.T) {
 		if err = c.Status().Update(ctx, created); err != nil {
 			return nil, err
 		}
-		time.Sleep(50 * time.Millisecond)
 		return created, nil
 	}
 
@@ -1623,7 +1620,6 @@ func TestCloneSandboxWithCSIMountFromCheckpointAnnotation(t *testing.T) {
 		if err = client.Status().Update(ctx, created); err != nil {
 			return nil, err
 		}
-		time.Sleep(50 * time.Millisecond)
 		return created, nil
 	}
 
@@ -1874,13 +1870,8 @@ func TestAutoPause(t *testing.T) {
 			AssertEndAt(t, timeoutTime, createResp.Body.EndAt)
 			tt.createChecker(t, GetSandbox(t, createResp.Body.SandboxID, client))
 
-			// Register sandbox key for wait simulation
-			mockMgr := controller.cache.(*cachetest.Cache).GetMockManager()
-			sbx := GetSandbox(t, createResp.Body.SandboxID, client)
-			mockMgr.AddWaitReconcileKey(sbx)
-
 			// Schedule async status update BEFORE calling blocking PauseSandbox
-			go UpdateSandboxWhen(t, client, createResp.Body.SandboxID, func(sbx *v1alpha1.Sandbox) bool {
+			simulateSandboxUpdate(t, client, createResp.Body.SandboxID, func(sbx *v1alpha1.Sandbox) bool {
 				return sbx.Spec.Paused == true
 			}, DoSetSandboxStatus(v1alpha1.SandboxPaused, metav1.ConditionTrue, metav1.ConditionFalse))
 
@@ -1894,7 +1885,7 @@ func TestAutoPause(t *testing.T) {
 			assert.Nil(t, apiError)
 			AssertEndAt(t, timeoutAfterPaused, describeResp.Body.EndAt)
 			tt.pauseChecker(t, GetSandbox(t, createResp.Body.SandboxID, client))
-			go UpdateSandboxWhen(t, client, createResp.Body.SandboxID, func(sbx *v1alpha1.Sandbox) bool {
+			simulateSandboxUpdate(t, client, createResp.Body.SandboxID, func(sbx *v1alpha1.Sandbox) bool {
 				return sbx.Spec.Paused == false
 			}, DoSetSandboxStatus(v1alpha1.SandboxRunning, metav1.ConditionFalse, metav1.ConditionTrue))
 			connectResp, apiError := controller.ConnectSandbox(NewRequest(t, nil, models.SetTimeoutRequest{

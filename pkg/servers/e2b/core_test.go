@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -44,6 +43,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/util/retry"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -382,7 +383,7 @@ func setupWithInfraCache(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforce
 		MemberlistBindPort:       config.DefaultMemberlistBindPort,
 		NetworkPolicyAnnotations: networkPolicyAnnotations,
 	})
-	cache, fc, cacheErr := cachetest.NewTestCache(t)
+	cache, fc, cacheErr := cachetest.NewTestCacheWithSandboxStatusNotifications(t)
 	require.NoError(t, cacheErr)
 	infraCache := infracache.Provider(cache)
 	if wrapInfraCache != nil {
@@ -872,10 +873,9 @@ func CreateSandboxPool(t *testing.T, controller *Controller, name string, availa
 		}
 		CreateSandboxWithStatus(t, fc, sbx)
 	}
-	require.Eventually(t, func() bool {
-		pool, _ := controller.cache.ListSandboxesInPool(t.Context(), infracache.ListSandboxesInPoolOptions{Namespace: ns, Pool: name})
-		return len(pool) == available
-	}, time.Minute, 100*time.Millisecond)
+	pool, err := controller.cache.ListSandboxesInPool(t.Context(), infracache.ListSandboxesInPoolOptions{Namespace: ns, Pool: name})
+	require.NoError(t, err)
+	require.Len(t, pool, available)
 	return func() {
 		for i := 0; i < available; i++ {
 			sbx := &agentsv1alpha1.Sandbox{}
@@ -925,10 +925,8 @@ func CreateClaimedSandboxCR(t *testing.T, controller *Controller, namespace, nam
 	}
 	CreateSandboxWithStatus(t, fc, sbx)
 	sandboxID := fmt.Sprintf("%s--%s", namespace, name)
-	require.Eventually(t, func() bool {
-		_, err := controller.cache.GetClaimedSandbox(t.Context(), infracache.GetClaimedSandboxOptions{Namespace: namespace, SandboxID: sandboxID})
-		return err == nil
-	}, time.Second, 10*time.Millisecond)
+	_, err := controller.cache.GetClaimedSandbox(t.Context(), infracache.GetClaimedSandboxOptions{Namespace: namespace, SandboxID: sandboxID})
+	require.NoError(t, err)
 	return sbx
 }
 
@@ -957,10 +955,10 @@ func CreateCheckpointAndTemplateInNamespace(t *testing.T, controller *Controller
 	}
 	require.NoError(t, fc.Create(t.Context(), cp))
 	require.NoError(t, fc.Status().Update(t.Context(), cp))
-	require.Eventually(t, func() bool {
-		_, err := controller.cache.GetCheckpoint(t.Context(), infracache.GetCheckpointOptions{Namespace: namespace, CheckpointID: checkpointID})
-		return err == nil
-	}, time.Second, 10*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err = controller.cache.GetCheckpoint(ctx, infracache.GetCheckpointOptions{Namespace: namespace, CheckpointID: checkpointID})
+	require.NoError(t, err)
 	return func() {
 		_ = fc.Delete(t.Context(), cp)
 		_ = fc.Delete(t.Context(), sbt)
@@ -980,59 +978,66 @@ func GetSandbox(t *testing.T, sandboxID string, c ctrlclient.Client) *agentsv1al
 	return sbx
 }
 
-func EnableWaitSim(t *testing.T, controller *Controller, sandboxID string) {
-	mgr := controller.manager.GetInfra().GetCache().(*cachetest.Cache).GetMockManager()
-	mgr.AddWaitReconcileKey(GetSandbox(t, sandboxID, mgr.GetClient()))
-}
-
 type DoFunc func(t *testing.T, c ctrlclient.Client, sbx *agentsv1alpha1.Sandbox)
 type WhenFunc func(sbx *agentsv1alpha1.Sandbox) bool
 
 func Immediately(sbx *agentsv1alpha1.Sandbox) bool { return sbx != nil }
 
 func UpdateSandboxWhen(t *testing.T, c ctrlclient.Client, sandboxID string, when WhenFunc, do DoFunc) {
-	require.NotNil(t, do)
-	var sbx *agentsv1alpha1.Sandbox
-	if !assert.Eventually(t, func() bool {
-		// Do not use GetSandbox here because it calls require.NoError,
-		// which panics when called from a goroutine after the parent
-		// test has completed (assert.Eventually runs this callback in
-		// a separate goroutine). Instead, handle the Get error
-		// gracefully so Eventually can retry or time out.
-		split := strings.Split(sandboxID, "--")
-		namespace, name := split[0], split[1]
-		sbx = &agentsv1alpha1.Sandbox{}
-		if err := c.Get(t.Context(), ctrlclient.ObjectKey{Namespace: namespace, Name: name}, sbx); err != nil {
-			sbx = nil
-			return false
+	t.Helper()
+	namespace, name, _ := strings.Cut(sandboxID, "--")
+	key := ctrlclient.ObjectKey{Namespace: namespace, Name: name}
+	sbx := &agentsv1alpha1.Sandbox{}
+	err := wait.PollUntilContextTimeout(t.Context(), 10*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := c.Get(ctx, key, sbx); err != nil {
+			return false, err
 		}
-		return when(sbx)
-	}, 5*time.Second, 100*time.Millisecond) {
-		return
+		return when(sbx), nil
+	})
+	if assert.NoError(t, err, "waiting to update sandbox %s", sandboxID) {
+		do(t, c, sbx)
 	}
-	if sbx != nil {
-		do(t, c, sbx.DeepCopy())
-	}
+}
+
+func simulateSandboxUpdate(t *testing.T, c ctrlclient.Client, sandboxID string, when WhenFunc, do DoFunc) <-chan struct{} {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		UpdateSandboxWhen(t, c, sandboxID, when, do)
+	}()
+	t.Cleanup(func() { <-done })
+	return done
 }
 
 func DoSetSandboxStatus(phase agentsv1alpha1.SandboxPhase, pausedStatus, readyStatus metav1.ConditionStatus) DoFunc {
 	return func(t *testing.T, c ctrlclient.Client, sbx *agentsv1alpha1.Sandbox) {
-		sbx.Status.Phase = phase
-		sbx.Status.Conditions = nil
+		t.Helper()
+		var conditions []metav1.Condition
 		if pausedStatus != "" {
-			sbx.Status.Conditions = append(sbx.Status.Conditions, metav1.Condition{
+			conditions = append(conditions, metav1.Condition{
 				Type: string(agentsv1alpha1.SandboxConditionPaused), Status: pausedStatus,
 			})
 		}
 		if readyStatus != "" {
-			sbx.Status.Conditions = append(sbx.Status.Conditions, metav1.Condition{
+			conditions = append(conditions, metav1.Condition{
 				Type: string(agentsv1alpha1.SandboxConditionReady), Status: readyStatus,
 			})
 		}
-		err := c.Status().Update(t.Context(), sbx)
-		if err != nil {
-			log.Printf("failed to update sandbox status: %v", err)
-		}
+		ctx := t.Context()
+		key := ctrlclient.ObjectKeyFromObject(sbx)
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			// Concurrent Connect requests can update the spec while the
+			// simulated controller is preparing the status update.
+			current := &agentsv1alpha1.Sandbox{}
+			if err := c.Get(ctx, key, current); err != nil {
+				return err
+			}
+			current.Status.Phase = phase
+			current.Status.Conditions = conditions
+			return c.Status().Update(ctx, current)
+		})
+		assert.NoError(t, err, "updating sandbox %s status", key)
 	}
 }
 

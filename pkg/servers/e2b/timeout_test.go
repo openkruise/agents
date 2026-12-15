@@ -82,8 +82,6 @@ func TestSetSandboxTimeoutWithNeverTimeout(t *testing.T) {
 	require.Nil(t, sbx.Spec.ShutdownTime)
 	require.Nil(t, sbx.Spec.PauseTime)
 
-	EnableWaitSim(t, controller, createResp.Body.SandboxID)
-
 	// Step 5: Pause the sandbox first (required before ResumeSandbox)
 	pauseSandboxHelper(t, controller, client, createResp.Body.SandboxID, false, false, user)
 	// Wait for pause to complete by checking state
@@ -97,7 +95,7 @@ func TestSetSandboxTimeoutWithNeverTimeout(t *testing.T) {
 	require.Nil(t, sbx.Spec.PauseTime)
 
 	// Step 6: Test ResumeSandbox - should also preserve never-timeout behavior
-	go UpdateSandboxWhen(t, client, createResp.Body.SandboxID, func(sbx *v1alpha1.Sandbox) bool {
+	simulateSandboxUpdate(t, client, createResp.Body.SandboxID, func(sbx *v1alpha1.Sandbox) bool {
 		return sbx.Spec.Paused == false
 	}, DoSetSandboxStatus(v1alpha1.SandboxRunning, metav1.ConditionFalse, metav1.ConditionTrue))
 	_, apiError = controller.ResumeSandbox(NewRequest(t, nil, models.SetTimeoutRequest{
@@ -399,7 +397,6 @@ func TestResumeSandboxExtendOnlyPreventsStaleConnectTimeout(t *testing.T) {
 			}, nil, user))
 			require.Nil(t, err)
 
-			EnableWaitSim(t, controller, createResp.Body.SandboxID)
 			pauseSandboxHelper(t, controller, fc, createResp.Body.SandboxID, false, false, user)
 
 			req := NewRequest(t, nil, models.SetTimeoutRequest{
@@ -408,7 +405,7 @@ func TestResumeSandboxExtendOnlyPreventsStaleConnectTimeout(t *testing.T) {
 				"sandboxID": createResp.Body.SandboxID,
 			}, user)
 
-			go UpdateSandboxWhen(t, fc, createResp.Body.SandboxID, func(sbx *v1alpha1.Sandbox) bool {
+			simulateSandboxUpdate(t, fc, createResp.Body.SandboxID, func(sbx *v1alpha1.Sandbox) bool {
 				return sbx.Spec.Paused == false
 			}, DoSetSandboxStatus(v1alpha1.SandboxRunning, metav1.ConditionFalse, metav1.ConditionTrue))
 			beforeFirstCall := time.Now()
