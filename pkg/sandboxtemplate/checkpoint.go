@@ -201,14 +201,20 @@ func restoreConfiguration(tpl *agentsv1alpha1.SandboxTemplate, delta *SandboxTem
 	if err := applyMergePatch(tpl.Spec.Template, delta.TemplatePatch, &template); err != nil {
 		return nil, err
 	}
+	baselineConfiguration := &agentsv1alpha1.SandboxTemplateSpec{
+		VolumeClaimTemplates: tpl.Spec.VolumeClaimTemplates,
+		Runtimes:             tpl.Spec.Runtimes, Probes: tpl.Spec.Probes,
+		PauseStrategy: tpl.Spec.PauseStrategy, Lifecycle: tpl.Spec.Lifecycle,
+	}
 	var config agentsv1alpha1.SandboxTemplateSpec
-	if err := applyMergePatch(&tpl.Spec, delta.ConfigurationPatch, &config); err != nil {
+	if err := applyMergePatch(baselineConfiguration, delta.ConfigurationPatch, &config); err != nil {
 		return nil, err
 	}
+	inherited := tpl.Spec.DeepCopy()
 	return &agentsv1alpha1.SandboxSpec{
 		EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{Template: &template, VolumeClaimTemplates: config.VolumeClaimTemplates},
-		PersistentContents:      config.PersistentContents, Runtimes: config.Runtimes,
-		PauseStrategy: config.PauseStrategy, Probes: config.Probes, AutoPausePolicy: config.AutoPausePolicy,
-		StartupMode: config.StartupMode, Lifecycle: config.Lifecycle,
+		PersistentContents:      inherited.PersistentContents, Runtimes: config.Runtimes,
+		PauseStrategy: config.PauseStrategy, Probes: config.Probes, AutoPausePolicy: inherited.AutoPausePolicy,
+		StartupMode: inherited.StartupMode, Lifecycle: config.Lifecycle,
 	}, nil
 }

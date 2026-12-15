@@ -379,6 +379,9 @@ func TestBuildSandboxSpecFromCheckpointEmptyDeltas(t *testing.T) {
 		{name: "both deltas are empty"},
 		{name: "empty configuration object", raw: `{}`},
 		{name: "valid configuration patches", raw: `{"templatePatch":{},"configurationPatch":{}}`},
+		{name: "ignore overrides outside the five configuration fields", raw: `{"templatePatch":{},"configurationPatch":{"persistentContents":["memory"],"startupMode":"Immediate","autoPausePolicy":{"resume":null}}}`},
+		{name: "ignore clearing fields outside the five configuration fields", raw: `{"templatePatch":{},"configurationPatch":{"persistentContents":null,"startupMode":null,"autoPausePolicy":null}}`},
+		{name: "restore supported fields alongside ignored overrides", raw: `{"templatePatch":{},"configurationPatch":{"runtimes":[{"name":"runtime"}],"persistentContents":["memory"],"startupMode":"Immediate","autoPausePolicy":null}}`, wantRuntime: "runtime"},
 		{name: "directly return the configuration merged from both patches", raw: `{"templatePatch":{"spec":{"containers":[{"name":"main","image":"app:v2"}]}},"configurationPatch":{"runtimes":[{"name":"runtime"}]}}`, wantImage: "app:v2", wantRuntime: "runtime"},
 		{name: "invalid configuration", raw: `{invalid`, wantError: true},
 		{name: "configuration is not an object", raw: `null`, wantError: true},
@@ -397,7 +400,15 @@ func TestBuildSandboxSpecFromCheckpointEmptyDeltas(t *testing.T) {
 		}, wantError: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			tpl := &api.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Name: "baseline", Namespace: "default", UID: "template-uid"}, Spec: api.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}}}}}
+			tpl := &api.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "baseline", Namespace: "default", UID: "template-uid"},
+				Spec: api.SandboxTemplateSpec{
+					Template:           &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}}},
+					PersistentContents: []string{api.CheckpointPersistentContentFilesystem},
+					StartupMode:        api.StartupModeDeferred,
+					AutoPausePolicy:    &api.AutoPausePolicy{Resume: &api.ResumePolicy{OnIngressTraffic: &api.IngressTrafficRule{}}},
+				},
+			}
 			cp := &api.Checkpoint{ObjectMeta: metav1.ObjectMeta{Name: "checkpoint", Namespace: tpl.Namespace}, Status: api.CheckpointStatus{Phase: api.CheckpointSucceeded, CheckpointId: "snapshot-id", SandboxTemplateName: tpl.Name, SandboxTemplateUID: tpl.UID}}
 			if tt.raw != "" {
 				cp.Status.SandboxTemplateDelta.Raw = []byte(tt.raw)
@@ -410,6 +421,7 @@ func TestBuildSandboxSpecFromCheckpointEmptyDeltas(t *testing.T) {
 				builder = builder.WithObjects(tpl)
 			}
 			cli := builder.Build()
+			before := tpl.DeepCopy()
 			spec, err := BuildSandboxSpecFromCheckpoint(context.Background(), cli, cp)
 			if tt.missingTemplate {
 				require.True(t, apierrors.IsNotFound(err))
@@ -437,6 +449,12 @@ func TestBuildSandboxSpecFromCheckpointEmptyDeltas(t *testing.T) {
 			} else {
 				require.Equal(t, tpl.Spec.Runtimes, spec.Runtimes)
 			}
+			require.Equal(t, tpl.Spec.PersistentContents, spec.PersistentContents)
+			require.Equal(t, tpl.Spec.StartupMode, spec.StartupMode)
+			require.Equal(t, tpl.Spec.AutoPausePolicy, spec.AutoPausePolicy)
+			spec.PersistentContents[0] = api.CheckpointPersistentContentMemory
+			spec.AutoPausePolicy.Resume.OnIngressTraffic = nil
+			require.Equal(t, before, tpl, "restore must not modify the baseline template")
 		})
 	}
 }
