@@ -844,11 +844,11 @@ func (t *probeUpdateSkipTally) add(err error) {
 	}
 }
 
-func (t probeUpdateSkipTally) empty() bool {
+func (t *probeUpdateSkipTally) empty() bool {
 	return t.disabled == 0 && t.virtual == 0 && t.unscheduled == 0 && t.unread == 0
 }
 
-func (t probeUpdateSkipTally) Error() string {
+func (t *probeUpdateSkipTally) Error() string {
 	parts := make([]string, 0, 4)
 	if t.disabled > 0 {
 		parts = append(parts, fmt.Sprintf("probe updates disabled: %d", t.disabled))

@@ -156,7 +156,7 @@ func readyForGeneration(provider *securityv1alpha1.CredentialProvider) bool {
 //
 // The HTTP client comes from ctx through oauth2.HTTPClient. Without one,
 // x/oauth2 falls back to http.DefaultClient, which has no timeout.
-func (p *Provider) refresh(ctx context.Context, refreshToken string) (*oauth2.Token, error) {
+func (p Provider) refresh(ctx context.Context, refreshToken string) (*oauth2.Token, error) {
 	// With no access token the source treats the token as expired, so Token
 	// goes straight to the refresh grant.
 	return p.config.TokenSource(ctx, &oauth2.Token{RefreshToken: refreshToken}).Token()
