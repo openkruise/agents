@@ -17,6 +17,7 @@ limitations under the License.
 package sidecarutils
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +45,29 @@ func deferredTestPod() *corev1.Pod {
 	}}
 }
 
+func TestDeferredStartupMountCanComeFromRuntimeInjection(t *testing.T) {
+	for _, injectMount := range []bool{true, false} {
+		t.Run(fmt.Sprintf("mount=%t", injectMount), func(t *testing.T) {
+			fixture := deferredTestPod()
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}}}
+			config := SidecarInjectConfig{Sidecars: fixture.Spec.InitContainers}
+			if injectMount {
+				config.MainContainer.VolumeMounts = fixture.Spec.Containers[0].VolumeMounts
+				config.Volumes = fixture.Spec.Volumes
+			}
+			setAgentRuntimeContainer(t.Context(), &pod.Spec, config)
+			box := &agentsv1alpha1.Sandbox{Spec: agentsv1alpha1.SandboxSpec{StartupMode: agentsv1alpha1.StartupModeDeferred}}
+			err := PrepareDeferredStartup(box, pod)
+			if !injectMount {
+				require.ErrorContains(t, err, "envd mount")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, startupScriptsContainer, pod.Spec.InitContainers[0].Name)
+		})
+	}
+}
+
 func TestPrepareDeferredStartup(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
@@ -65,7 +89,10 @@ func TestPrepareDeferredStartup(t *testing.T) {
 		{name: "runtime missing", change: func(p *corev1.Pod) { p.Spec.InitContainers = nil }, wantErr: "native sidecar"},
 		{name: "one-shot runtime rejected", change: func(p *corev1.Pod) { p.Spec.InitContainers[0].RestartPolicy = nil }, wantErr: "native sidecar"},
 		{name: "read-only delivery mount", change: func(p *corev1.Pod) { p.Spec.InitContainers[0].VolumeMounts[0].ReadOnly = true }, wantErr: "writable"},
-		{name: "different delivery mount", change: func(p *corev1.Pod) { p.Spec.InitContainers[0].VolumeMounts[0].Name = "other" }, wantErr: "same envd"},
+		{name: "different delivery mount", change: func(p *corev1.Pod) {
+			p.Spec.InitContainers[0].VolumeMounts[0].Name = "other"
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "other", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+		}, wantErr: "same envd"},
 		{name: "subpath rejected", change: func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts[0].SubPath = "nested" }, wantErr: "subPath"},
 		{name: "nested claim mount rejected", change: func(p *corev1.Pod) {
 			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/mnt/envd/claim"})
@@ -81,7 +108,7 @@ func TestPrepareDeferredStartup(t *testing.T) {
 		}, wantErr: "shadows"},
 		{name: "runtime nested mount alias rejected", change: func(p *corev1.Pod) {
 			p.Spec.InitContainers[0].VolumeMounts = append(p.Spec.InitContainers[0].VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/mnt//envd/claim"})
-		}, wantErr: "same envd"},
+		}, wantErr: "shadows"},
 		{name: "repeated separator root alias rejected", change: func(p *corev1.Pod) {
 			p.Spec.Containers[0].VolumeMounts[0].MountPath = "/mnt//envd"
 		}, wantErr: "canonical path"},
@@ -226,6 +253,13 @@ func TestValidateDeferredStartup(t *testing.T) {
 		wantErr   bool
 	}{
 		{name: "command-less pool"},
+		{name: "runtime can supply the mount and volume", change: func(p *corev1.PodTemplateSpec) {
+			p.Spec.Containers[0].VolumeMounts = nil
+			p.Spec.Volumes = nil
+		}},
+		{name: "explicit non-emptyDir rejected", wantErr: true, change: func(p *corev1.PodTemplateSpec) {
+			p.Spec.Volumes[0].VolumeSource = corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/mnt/envd"}}
+		}},
 		{name: "non-root pool", wantErr: true, change: func(p *corev1.PodTemplateSpec) {
 			p.Spec.SecurityContext = &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)}
 		}},

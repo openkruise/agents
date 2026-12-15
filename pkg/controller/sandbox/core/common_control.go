@@ -173,7 +173,10 @@ func (r *commonControl) EnsureSandboxRunning(ctx context.Context, args EnsureFun
 	r.syncStatusFromPod(pod, newStatus, true)
 	if pod.Status.Phase == corev1.PodRunning {
 		newStatus.Phase = agentsv1alpha1.SandboxRunning
-		return 0, nil
+		if ready := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady)); ready != nil && ready.Status == metav1.ConditionTrue {
+			_, err := fenceDeferredStartupReady(box, pod, newStatus)
+			return 0, err
+		}
 	}
 
 	return 0, nil
@@ -188,30 +191,22 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 		return 0, nil
 	}
 
-	initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
-	// Initial claims and clones do not seed RuntimeInitialized. Fence Ready
-	// independently of that condition until delivery is recorded for this Pod.
 	if box.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred && box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] == agentsv1alpha1.True {
 		r.syncStatusFromPod(pod, newStatus, false)
-		request, err := utilruntime.GetInitRuntimeRequest(box)
-		if err == nil && request == nil {
-			err = fmt.Errorf("claimed Deferred sandbox has no recorded startup data")
-		}
-		if err != nil {
-			utils.SetSandboxCondition(newStatus, metav1.Condition{
-				Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
-				Reason:  agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed,
-				Message: utils.TruncateConditionMessage(fmt.Sprintf("Runtime initialization failed: %v", err)), LastTransitionTime: metav1.Now(),
-			})
-			runtimeInitializationPending(newStatus)
+	}
+	initialDelivery, err := fenceDeferredStartupReady(box, pod, newStatus)
+	if err != nil {
+		return 0, err
+	}
+	// Claim-time image/resize changes must progress even when the application
+	// has not been released. Leave replay and post-resume ordering unchanged.
+	updatedBeforeDelivery := initialDelivery && !RequiresUpgradeSandbox(box)
+	if updatedBeforeDelivery {
+		if done, err := r.handleInplaceUpdateSandbox(ctx, args); err != nil || !done {
 			return 0, err
 		}
-		if (!request.StartupDelivered || request.StartupPodUID != string(pod.UID)) && (initCond == nil || initCond.Status == metav1.ConditionTrue) {
-			utils.SetSandboxCondition(newStatus, metav1.Condition{
-				Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
-				Reason:  agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
-				Message: "Waiting for deferred startup delivery to the current pod", LastTransitionTime: metav1.Now(),
-			})
+		if isInplaceUpdateDeliveryBlocked(newStatus) {
+			return 0, nil
 		}
 	}
 
@@ -272,7 +267,7 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	// delivery path: the sandbox must stay Running so the claim can be served.
 	// Every explicit upgrade policy — including InplaceUpdate and InstallerUpdate —
 	// is excluded here because it runs through the Upgrading phase instead.
-	if !RequiresUpgradeSandbox(box) {
+	if !updatedBeforeDelivery && !RequiresUpgradeSandbox(box) {
 		done, err := r.handleInplaceUpdateSandbox(ctx, args)
 		if err != nil {
 			return 0, err
@@ -305,6 +300,39 @@ func podInfoFor(pod *corev1.Pod) agentsv1alpha1.PodInfo {
 		Name: pod.Name, PodUID: pod.UID,
 		PodIP: pod.Status.PodIP, NodeName: pod.Spec.NodeName,
 	}
+}
+
+// fenceDeferredStartupReady applies to both the first Running transition and
+// subsequent updates. Its result identifies an unfinished initial delivery.
+func fenceDeferredStartupReady(box *agentsv1alpha1.Sandbox, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) (bool, error) {
+	if box.Spec.StartupMode != agentsv1alpha1.StartupModeDeferred || box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] != agentsv1alpha1.True {
+		return false, nil
+	}
+	request, err := utilruntime.GetInitRuntimeRequest(box)
+	if err == nil && request == nil {
+		err = fmt.Errorf("claimed Deferred sandbox has no recorded startup data")
+	}
+	if err != nil {
+		utils.SetSandboxCondition(status, metav1.Condition{
+			Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
+			Reason:  agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed,
+			Message: utils.TruncateConditionMessage(fmt.Sprintf("Runtime initialization failed: %v", err)), LastTransitionTime: metav1.Now(),
+		})
+		runtimeInitializationPending(status)
+		return false, err
+	}
+	if request.StartupDelivered && request.StartupPodUID == string(pod.UID) {
+		return false, nil
+	}
+	if condition := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized)); condition == nil || condition.Status == metav1.ConditionTrue {
+		utils.SetSandboxCondition(status, metav1.Condition{
+			Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
+			Reason:  agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+			Message: "Waiting for deferred startup delivery to the current pod", LastTransitionTime: metav1.Now(),
+		})
+	}
+	runtimeInitializationPending(status)
+	return !request.StartupDelivered, nil
 }
 
 // runtimeInitializationPending holds Ready back when Initialize returned without

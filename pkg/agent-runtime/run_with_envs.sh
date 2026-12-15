@@ -16,14 +16,14 @@
 #
 # Environment (injected by the controller):
 #   SANDBOX_ENV_DIR  directory holding env.sh + .env_ready (default /mnt/envd/claim)
-#   SANDBOX_POD_UID  pod UID (downward API); the readiness signal must carry the
-#                    same value or it is ignored (generation check)
+#   SANDBOX_UID      stable Sandbox UID; the readiness signal must match it
+#   SANDBOX_POD_UID  legacy input used when SANDBOX_UID is not set
 #
 # File protocol (written by the claim-time delivery channel):
 #   $SANDBOX_ENV_DIR/env.sh      `export KEY='value'` lines
 #   $SANDBOX_ENV_DIR/cmd.sh      optional claim command (`exec -- 'arg0' ...`),
 #                                sourced after env.sh in main-command mode
-#   $SANDBOX_ENV_DIR/.env_ready  readiness signal, content = pod UID
+#   $SANDBOX_ENV_DIR/.env_ready  readiness signal, content = Sandbox UID
 #
 # Probe mode semantics: before the signal arrives, probe commands succeed
 # immediately so a pre-warmed (not yet claimed) pod passes its kubelet probes
@@ -40,7 +40,7 @@ _rwe_env_dir="${SANDBOX_ENV_DIR:-/mnt/envd/claim}"
 _rwe_env_script="$_rwe_env_dir/env.sh"
 _rwe_cmd_script="$_rwe_env_dir/cmd.sh"
 _rwe_env_ready="$_rwe_env_dir/.env_ready"
-_rwe_pod_uid="${SANDBOX_POD_UID:-}"
+_rwe_sandbox_uid="${SANDBOX_UID:-${SANDBOX_POD_UID:-}}"
 _rwe_probe=false
 
 _rwe_usage() {
@@ -72,14 +72,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# _rwe_signal_ready reports whether the readiness signal for THIS pod generation
-# is present: the file must exist and — when the generation uid is injected —
-# its content must match SANDBOX_POD_UID. A stale signal from another
-# generation is treated as not ready.
+# The readiness file belongs to this Sandbox, not the Pod that first ran it.
 _rwe_signal_ready() {
     [ -f "$_rwe_env_ready" ] || return 1
-    if [ -n "$_rwe_pod_uid" ]; then
-        [ "$(cat "$_rwe_env_ready" 2>/dev/null)" = "$_rwe_pod_uid" ] || return 1
+    if [ -n "$_rwe_sandbox_uid" ]; then
+        [ "$(cat "$_rwe_env_ready" 2>/dev/null)" = "$_rwe_sandbox_uid" ] || return 1
     fi
     return 0
 }

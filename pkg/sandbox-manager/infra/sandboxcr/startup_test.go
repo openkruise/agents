@@ -51,6 +51,7 @@ import (
 	"github.com/openkruise/agents/pkg/identity"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 	"github.com/openkruise/agents/proto/envd/process"
@@ -62,11 +63,13 @@ func TestCloneDeferredStartupDelivery(t *testing.T) {
 	for _, tt := range []struct {
 		name, fault string
 		init        bool
+		cacheMiss   bool
 		reserveFor  *time.Duration
 	}{
 		{name: "skipped init delivers restored data"},
+		{name: "successful create survives the first informer miss", cacheMiss: true},
 		{name: "re-init and tokens and storage precede publication", init: true},
-		{name: "commit response lost recovers exact Pod UID", fault: "commit-lost", init: true},
+		{name: "commit response lost recovers exact Sandbox UID", fault: "commit-lost", init: true},
 		{name: "skipped init response lost recovers", fault: "commit-lost"},
 		{name: "cleanup failure recovers publication", fault: "cleanup-lost", init: true},
 		{name: "commit uncertainty with denied read preserves clone", fault: "read-denied", init: true},
@@ -81,7 +84,7 @@ func TestCloneDeferredStartupDelivery(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			data := runtimeconfig.StartupData{EnvVars: map[string]string{"VALUE": "restored"}, Command: []string{"printf", "%s", "restored-command"}}
-			rt := newStartupPublicationRuntime(t, tt.fault, "clone-pod-uid", data)
+			rt := newStartupPublicationRuntime(t, tt.fault, "clone-sandbox-uid", "clone-pod-uid", data)
 			request, err := json.Marshal(runtimeconfig.InitRuntimeOptions{
 				SkipInit: !tt.init, StartupDelivered: true, StartupPodUID: "source-pod-uid",
 				AccessToken: runtime.AccessToken, EnvVars: data.EnvVars, Command: data.Command,
@@ -92,6 +95,19 @@ func TestCloneDeferredStartupDelivery(t *testing.T) {
 			cache, cli, err := cachetest.NewTestCache(t, template, checkpoint)
 			require.NoError(t, err)
 			provider := rt.withCompletionChecks(cache, cli)
+			var missed bool
+			if tt.cacheMiss {
+				wrapped := interceptor.NewClient(provider.GetClient().(client.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*v1alpha1.Sandbox); ok && key.Name == "cloned" && !missed {
+							missed = true
+							return apierrors.NewNotFound(v1alpha1.GroupVersion.WithResource("sandboxes").GroupResource(), key.Name)
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+				provider = &apiReaderOverrideCache{Provider: provider, client: wrapped}
+			}
 			originalCreate := DefaultCreateSandbox
 			t.Cleanup(func() { DefaultCreateSandbox = originalCreate })
 			creates := 0
@@ -125,7 +141,7 @@ func TestCloneDeferredStartupDelivery(t *testing.T) {
 			}
 			opts, err := ValidateAndInitCloneOptions(infra.CloneSandboxOptions{
 				User: "owner", Name: "cloned", CheckPointID: "checkpoint", Namespace: "default",
-				WaitReadyTimeout: time.Second, CloneTimeout: time.Second, ReserveFailedSandboxFor: tt.reserveFor,
+				WaitReadyTimeout: 3 * time.Second, CloneTimeout: 5 * time.Second, ReserveFailedSandboxFor: tt.reserveFor,
 			})
 			require.NoError(t, err)
 			if tt.init {
@@ -140,6 +156,10 @@ func TestCloneDeferredStartupDelivery(t *testing.T) {
 			}
 			cloned, _, cloneErr := CloneSandbox(t.Context(), opts, provider)
 			assert.Equal(t, 1, creates)
+			if tt.cacheMiss {
+				assert.True(t, missed)
+				require.NoError(t, cloneErr, "the new Sandbox must not be cleaned up on an initial cache miss")
+			}
 			rt.assertDeliveryResult(cli, client.ObjectKey{Namespace: "default", Name: "cloned"}, cloneErr, false, tt.init, tt.init)
 			if cloneErr != nil {
 				assert.Nil(t, cloned, "failed clone must not be exposed as a completed delivery")
@@ -178,7 +198,7 @@ func TestResumeDeferredClaim(t *testing.T) {
 					defer file.Close()
 					data, err := io.ReadAll(file)
 					assert.NoError(t, err)
-					assert.Equal(t, "current-pod-uid", string(data), "delivery must use the refreshed Pod UID")
+					assert.Equal(t, "sandbox-uid", string(data), "publication binds the stable Sandbox UID")
 				}
 				if fail {
 					http.Error(w, "failed", http.StatusForbidden)
@@ -207,7 +227,7 @@ func TestResumeDeferredClaim(t *testing.T) {
 			stale := box.DeepCopy()
 			stale.Generation = 1
 			stale.Status.ObservedGeneration = 1
-			err = claimengine.ResumeDeferredClaim(t.Context(), stale, infra.ClaimSandboxOptions{WaitReadyTimeout: time.Second}, cache)
+			err = claimengine.ResumeDeferredClaim(t.Context(), stale, claimengine.Options{WaitReadyTimeout: time.Second}, cache)
 			if fail {
 				require.Error(t, err)
 			} else {
@@ -220,7 +240,7 @@ func TestResumeDeferredClaim(t *testing.T) {
 			assert.Equal(t, !fail, request.StartupDelivered)
 			if !fail {
 				assert.Equal(t, "current-pod-uid", request.StartupPodUID)
-				require.NoError(t, claimengine.ResumeDeferredClaim(t.Context(), stored, infra.ClaimSandboxOptions{}, cache))
+				require.NoError(t, claimengine.ResumeDeferredClaim(t.Context(), stored, claimengine.Options{}, cache))
 			}
 			mu.Lock()
 			defer mu.Unlock()
@@ -259,6 +279,22 @@ func TestWaitForSandboxReadyDeferredStartup(t *testing.T) {
 		{name: "inplace update waits", wantErr: true, mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) {
 			box.Status.Conditions = append(box.Status.Conditions, metav1.Condition{Type: string(v1alpha1.SandboxConditionInplaceUpdate), Reason: v1alpha1.SandboxInplaceUpdateReasonInplaceUpdating})
 		}},
+		{name: "ready old image revision is not eligible", wantErr: true, mutate: func(box *v1alpha1.Sandbox, pod *corev1.Pod) {
+			box.Status.UpdateRevision = "app-v2"
+			pod.Labels = map[string]string{v1alpha1.PodLabelTemplateHash: "app-v1"}
+		}},
+		{name: "target label without a restarted image is not eligible", wantErr: true, mutate: func(box *v1alpha1.Sandbox, pod *corev1.Pod) {
+			box.Status.UpdateRevision = "app-v2"
+			pod.Labels = map[string]string{v1alpha1.PodLabelTemplateHash: "app-v2"}
+			pod.Annotations = map[string]string{inplaceupdate.PodAnnotationInPlaceUpdateStateKey: `{"revision":"app-v2","updateImages":true,"lastContainerStatuses":{"main":{"imageID":"v1-id"}}}`}
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", ImageID: "v1-id"}}
+		}},
+		{name: "ready target image revision is eligible", mutate: func(box *v1alpha1.Sandbox, pod *corev1.Pod) {
+			box.Status.UpdateRevision = "app-v2"
+			pod.Labels = map[string]string{v1alpha1.PodLabelTemplateHash: "app-v2"}
+			pod.Annotations = map[string]string{inplaceupdate.PodAnnotationInPlaceUpdateStateKey: `{"revision":"app-v2","updateImages":true,"lastContainerStatuses":{"main":{"imageID":"v1-id"}}}`}
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", ImageID: "v2-id"}}
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			box := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "claimed", Namespace: "default", UID: "sandbox-uid", Generation: 2,
@@ -286,7 +322,7 @@ func TestWaitForSandboxReadyDeferredStartup(t *testing.T) {
 			cache, _, err := cachetest.NewTestCache(t, box, pod)
 			require.NoError(t, err)
 			sbx := AsSandbox(stale, cache)
-			_, creation, err := waitForSandboxReady(t.Context(), sbx, infra.ClaimSandboxOptions{}, cache, true)
+			_, creation, err := waitForSandboxReady(t.Context(), sbx, 100*time.Millisecond, cache, true)
 			if tt.wantErr {
 				require.Error(t, err)
 				return
@@ -315,7 +351,7 @@ func TestClaimStartupReleaseOrdering(t *testing.T) {
 		{name: "skipped init still signals", mode: v1alpha1.StartupModeDeferred, skipInit: true},
 		{name: "Immediate does not signal"},
 		{name: "delivery failure returned and cleaned", mode: v1alpha1.StartupModeDeferred, fault: "env.sh"},
-		{name: "commit response lost recovers exact Pod UID", mode: v1alpha1.StartupModeDeferred, fault: "commit-lost"},
+		{name: "commit response lost recovers exact Sandbox UID", mode: v1alpha1.StartupModeDeferred, fault: "commit-lost"},
 		{name: "terminated commit retries publication without repeating init or mounts", mode: v1alpha1.StartupModeDeferred, fault: "commit-failed-once"},
 		{name: "terminated unpublished commit exhausts retries and cleans claim", mode: v1alpha1.StartupModeDeferred, fault: "commit-failed"},
 		{name: "lock contention preserves an unpublished claim", mode: v1alpha1.StartupModeDeferred, fault: "commit-busy"},
@@ -340,9 +376,10 @@ func TestClaimStartupReleaseOrdering(t *testing.T) {
 			if tt.mode == v1alpha1.StartupModeDeferred {
 				data = runtimeconfig.StartupData{EnvVars: map[string]string{"VALUE": "claim"}, Command: []string{"printf", "%s", "claim-command"}}
 			}
-			rt := newStartupPublicationRuntime(t, tt.fault, "pod-uid", data)
+			uid := types.UID(uuid.NewString())
+			rt := newStartupPublicationRuntime(t, tt.fault, string(uid), "pod-uid", data)
 			box := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-				Name: "claimed", Namespace: "default", UID: types.UID(uuid.NewString()), CreationTimestamp: metav1.Now(),
+				Name: "claimed", Namespace: "default", UID: uid, CreationTimestamp: metav1.Now(),
 				Labels: map[string]string{v1alpha1.LabelSandboxTemplate: "test-template"}, OwnerReferences: GetSbsOwnerReference(),
 				Annotations: map[string]string{v1alpha1.AnnotationRuntimeURL: rt.server.URL, v1alpha1.AnnotationRuntimeAccessToken: runtime.AccessToken},
 			}, Spec: v1alpha1.SandboxSpec{StartupMode: tt.mode,
@@ -350,7 +387,7 @@ func TestClaimStartupReleaseOrdering(t *testing.T) {
 				Status: v1alpha1.SandboxStatus{Phase: v1alpha1.SandboxRunning,
 					PodInfo:    v1alpha1.PodInfo{PodUID: "pod-uid", PodIP: "127.0.0.1"},
 					Conditions: []metav1.Condition{{Type: string(v1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}}}
-			opts := infra.ClaimSandboxOptions{User: "owner", Template: "test-template", Namespace: "default",
+			opts := claimengine.Options{User: "owner", Template: "test-template", Namespace: "default",
 				AccessToken: runtime.AccessToken, ReserveFailedSandboxFor: tt.reserveFor,
 				InitRuntime: &runtimeconfig.InitRuntimeOptions{EnvVars: data.EnvVars, Command: data.Command, AccessToken: runtime.AccessToken, SkipInit: true}}
 			if !tt.skipInit {
@@ -392,6 +429,7 @@ type startupPublicationRuntime struct {
 	server    *httptest.Server
 	fault     string
 	uid       string
+	podUID    string
 	data      runtimeconfig.StartupData
 	mu        sync.Mutex
 	calls     []string
@@ -401,9 +439,9 @@ type startupPublicationRuntime struct {
 	initToken string
 }
 
-func newStartupPublicationRuntime(t *testing.T, fault, uid string, data runtimeconfig.StartupData) *startupPublicationRuntime {
+func newStartupPublicationRuntime(t *testing.T, fault, uid, podUID string, data runtimeconfig.StartupData) *startupPublicationRuntime {
 	t.Helper()
-	rt := &startupPublicationRuntime{t: t, fault: fault, uid: uid, data: data, files: map[string]string{}}
+	rt := &startupPublicationRuntime{t: t, fault: fault, uid: uid, podUID: podUID, data: data, files: map[string]string{}}
 	mux := http.NewServeMux()
 	path, handler := processconnect.NewProcessHandler(rt)
 	mux.Handle(path, handler)
@@ -469,7 +507,7 @@ func (rt *startupPublicationRuntime) Start(_ context.Context, req *connect.Reque
 		assert.NoError(rt.t, proto.Unmarshal(raw, protoadapt.MessageV2Of(&request)))
 		assert.Equal(rt.t, "test-volume", request.VolumeId)
 		assert.Equal(rt.t, "/data", request.TargetPath)
-		assert.Equal(rt.t, rt.uid, cfg.Envs["POD_UID"])
+		assert.Equal(rt.t, rt.podUID, cfg.Envs["POD_UID"])
 		assert.Zero(rt.t, rt.published)
 	} else {
 		assert.Equal(rt.t, "bash", cfg.Cmd)
@@ -563,7 +601,7 @@ func (rt *startupPublicationRuntime) handleFiles(w http.ResponseWriter, r *http.
 		}
 		uid := rt.uid
 		if rt.fault == "read-mismatch" {
-			uid = "source-pod-uid"
+			uid = "source-sandbox-uid"
 		}
 		_, err := io.WriteString(w, uid)
 		assert.NoError(rt.t, err)
@@ -650,7 +688,7 @@ func (rt *startupPublicationRuntime) withCompletionChecks(cache infracache.Provi
 				if request != nil && request.StartupDelivered {
 					rt.calls = append(rt.calls, "record")
 					assert.Equal(rt.t, 1, rt.published, "completion must follow exactly one publication")
-					assert.Equal(rt.t, rt.uid, request.StartupPodUID)
+					assert.Equal(rt.t, rt.podUID, request.StartupPodUID)
 					if strings.Contains(rt.fault, "record-denied") {
 						return apierrors.NewForbidden(v1alpha1.Resource("sandboxes"), box.Name, errors.New("test completion denied"))
 					}
@@ -777,7 +815,7 @@ func (rt *startupPublicationRuntime) assertDeliveryResult(cli client.Client, key
 	assert.Equal(t, rt.data.Command, request.Command)
 	assert.Equal(t, deferred && deliveryErr == nil, request.StartupDelivered)
 	if request.StartupDelivered {
-		assert.Equal(t, rt.uid, request.StartupPodUID, "completion binds the exact current Pod UID, never the checkpoint UID")
+		assert.Equal(t, string(stored.Status.PodInfo.PodUID), request.StartupPodUID, "completion still binds the exact current Pod UID")
 	} else {
 		assert.Empty(t, request.StartupPodUID)
 	}

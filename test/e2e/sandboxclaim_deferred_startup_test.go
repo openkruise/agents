@@ -347,7 +347,7 @@ var _ = Describe("Sandbox Deferred Startup", Ordered, Serial, func() {
 			g.Expect(request.StartupPodUID).To(Equal(string(pod.UID)))
 			got, err := podExec(box, "cat", utils.SandboxEnvClaimDir+"/.env_ready")
 			g.Expect(err).NotTo(HaveOccurred(), got)
-			g.Expect(got).To(Equal(string(pod.UID)))
+			g.Expect(got).To(Equal(string(box.UID)))
 		}, waitTimeout, pollInterval).Should(Succeed())
 	}
 
@@ -571,11 +571,11 @@ done
 		checkSignal(box)
 	})
 
-	It("ignores a stale wrong-UID readiness file until claim publishes the actual Pod UID", func(specCtx SpecContext) {
+	It("ignores a stale readiness file until claim publishes the actual Sandbox UID", func(specCtx SpecContext) {
 		ctx = specCtx
 		pool, warm := newPool(agentsv1alpha1.StartupModeDeferred, appCommand("template"), nil, false)
 		pod := readyPod(Default, warm)
-		got, err := podExec(warm, "bash", "-c", `umask 077; printf '%s' stale-pod-uid > /mnt/envd/claim/.env_ready`)
+		got, err := podExec(warm, "bash", "-c", `umask 077; printf '%s' stale-sandbox-uid > /mnt/envd/claim/.env_ready`)
 		Expect(err).NotTo(HaveOccurred(), got)
 		Consistently(func(g Gomega) {
 			current := readyPod(g, warm)
@@ -583,7 +583,7 @@ done
 			g.Expect(current.Status.ContainerStatuses[0].RestartCount).To(BeZero())
 			got, err := podExec(warm, "bash", "-c", "test ! -e /tmp/deferred-started && cat /mnt/envd/claim/.env_ready")
 			g.Expect(err).NotTo(HaveOccurred(), got)
-			g.Expect(got).To(Equal("stale-pod-uid"))
+			g.Expect(got).To(Equal("stale-sandbox-uid"))
 		}, 5*time.Second, pollInterval).Should(Succeed())
 		box := waitForClaim(newClaim(pool, map[string]string{"VALUE": "fresh-value"}, appCommand("claim"), false))
 		Expect(box.Status.PodInfo.PodUID).To(Equal(pod.UID))

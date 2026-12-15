@@ -114,7 +114,7 @@ func TestUnmanagedTemplateDeferredUpdate(t *testing.T) {
 		}},
 		{name: "root override retained", old: rootOverride, change: func(v *v1alpha1.SandboxTemplate) { v.Spec.Template.Spec.Containers[0].Image = "another/image" }},
 		{name: "runtime removal", old: deferred, wantErr: "requires agent-runtime", change: func(v *v1alpha1.SandboxTemplate) { v.Spec.Runtimes = nil }},
-		{name: "mount removal", old: deferred, wantErr: "envd mount", change: func(v *v1alpha1.SandboxTemplate) { v.Spec.Template.Spec.Containers[0].VolumeMounts = nil }},
+		{name: "mount removal allows runtime injection", old: deferred, change: func(v *v1alpha1.SandboxTemplate) { v.Spec.Template.Spec.Containers[0].VolumeMounts = nil }},
 		{name: "template removal", old: deferred, wantErr: "main container", change: func(v *v1alpha1.SandboxTemplate) { v.Spec.Template = nil }},
 		{name: "main container removal", old: deferred, wantErr: "main container", change: func(v *v1alpha1.SandboxTemplate) { v.Spec.Template.Spec.Containers = nil }},
 		{name: "app startup probe", old: deferred, wantErr: "startupProbe", change: func(v *v1alpha1.SandboxTemplate) {

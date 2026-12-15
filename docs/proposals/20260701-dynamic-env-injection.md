@@ -183,9 +183,9 @@ And `python worker.py` (the claim command) or `python app.py` (the template defa
 > **Note**: Secrets (e.g., API keys, database passwords) should **not** be passed via `envVars`.
 > Use the traffic-extension's SecurityProfile for dynamic secret injection via L7 traffic interception.
 
-`Deferred` also requires the pool to declare the agent-runtime sidecar and mount its envd volume at
-`/mnt/envd` in the main container. Admission rejects a `Deferred` pool that does not satisfy these;
-see 1.1 for the staging and startup-ordering contract.
+`Deferred` requires the pool to declare agent-runtime. The main container and runtime must share a
+writable envd `emptyDir` mounted at `/mnt/envd`. If runtime injection provides the mount and volume,
+the workload template can omit both. See 1.1 for the staging and startup-ordering contract.
 
 #### Story 3: No Env Vars — Deferred Start
 
@@ -296,13 +296,14 @@ used by `envd-run.sh`.
 #### 1.1. Script Distribution and Startup Ordering
 
 The wrapper is neither provisioned by the node nor baked into the user's image. It ships in the
-agent-runtime image and is staged into the per-pod envd `emptyDir` at `/mnt/envd`, which the pool
-template mounts in both the main container and the runtime sidecar.
+agent-runtime image and is staged into the per-pod envd `emptyDir` at `/mnt/envd`, which is shared
+by the main container and the runtime sidecar.
 
 Two properties must hold before the main container executes its command:
 
-1. **The envd volume is mounted at `/mnt/envd` in the main container.** Admission requires this for
-   every `Deferred` pool: the controller cannot rely on a volume the template forgot to declare.
+1. **The envd volume is mounted at `/mnt/envd` in the main container.** Admission rejects explicit
+   conflicting mounts. The controller checks the assembled Pod after runtime injection: both
+   containers must mount the same writable per-Pod `emptyDir` without `subPath`.
 2. **`run_with_envs.sh` is present at `/mnt/envd/run_with_envs.sh`.** A sidecar (`initContainer`
    with `restartPolicy: Always`) is started before the main containers, but its entrypoint staging
    is not guaranteed to have completed by then. To make this a guarantee rather than a timing
@@ -351,11 +352,11 @@ set -e
 SIGNAL_FILE="/mnt/envd/claim/.env_ready"
 ENV_FILE="/mnt/envd/claim/env.sh"
 CMD_FILE="/mnt/envd/claim/cmd.sh"
-POD_UID="${SANDBOX_POD_UID:-}"
+SANDBOX_IDENTITY="${SANDBOX_UID:-${SANDBOX_POD_UID:-}}"
 
 signal_ready() {
     [ -f "$SIGNAL_FILE" ] || return 1
-    [ -z "$POD_UID" ] || [ "$(cat "$SIGNAL_FILE")" = "$POD_UID" ]
+    [ -z "$SANDBOX_IDENTITY" ] || [ "$(cat "$SIGNAL_FILE")" = "$SANDBOX_IDENTITY" ]
 }
 
 # Parse arguments: everything after "--" is the template command.
@@ -439,9 +440,10 @@ exec "${USER_CMD[@]}"
   - **Probe mode (`--probe`)**: If the signal file does not exist yet, returns success
     immediately (`exit 0`). If the signal file exists, sources env vars and runs the probe
     command. This keeps pre-warmed pods healthy while waiting for claim.
-- **Signal file (`/mnt/envd/claim/.env_ready`)**: Contains the pod UID. The wrapper ignores a signal
-  that does not match its own `SANDBOX_POD_UID` (generation check); in the per-pod emptyDir it always
-  matches.
+- **Signal file (`/mnt/envd/claim/.env_ready`)**: Contains the Sandbox UID, so a snapshot resume
+  that preserves startup files and processes can reuse the signal even when its Pod UID changes.
+  A checkpoint clone has a different Sandbox UID and must publish its own signal. The completion
+  record still checks the current Pod UID to reject delayed writes from a previous Pod.
 - **Env file (`/mnt/envd/claim/env.sh`)**: Contains `export KEY='value'` lines for each env var.
 - **Claim command file (`/mnt/envd/claim/cmd.sh`)**: Written only when the claim sets `spec.command`.
   It contains a single `exec -- 'arg0' 'arg1' ...` line produced with the same single-quote escaping as
@@ -450,9 +452,8 @@ exec "${USER_CMD[@]}"
   wrapper never falls back from a claim command to the template command.
 - **Claim directory (`/mnt/envd/claim`)**: a fixed subdirectory of the envd volume; it is not
   configurable per pool or per claim.
-  `SANDBOX_POD_UID` remains a reserved name: claim `envVars` already reject the `SANDBOX_` prefix,
-  and pool templates must not set it, otherwise the generation check would reject every readiness
-  signal.
+  The controller sets `SANDBOX_UID` (and the legacy wrapper input `SANDBOX_POD_UID` to the same
+  Sandbox UID). Claim `envVars` cannot set names with the `SANDBOX_` prefix.
 - **Failure handling**: if `source env.sh` or `source cmd.sh` fails, the wrapper exits non-zero
   instead of exec'ing the command with a partial environment or argv.
 - **No command**: when neither the claim nor the template supplies a command, the wrapper runs
@@ -487,7 +488,7 @@ initialization flow), the controller/sandbox-manager uses the agent-runtime to:
 
 3. **Create the signal file** via the envd `/files` API:
 
-   Write the pod UID to `/mnt/envd/claim/.env_ready`.
+   Write the Sandbox UID to `/mnt/envd/claim/.env_ready`.
 
 The order matters: `env.sh` and `cmd.sh` are written before the signal file, so the wrapper never
 starts a command with incomplete data.
@@ -655,8 +656,8 @@ The `SandboxSpec` field below is copied from the pool when the Sandbox is create
 
 **How the startup mode is consumed**:
 
-- **Admission**: a `Deferred` pool must declare the agent-runtime, mount its envd volume at
-  `/mnt/envd` in the main container, and avoid non-exec probes on application ports. An explicit
+- **Admission**: a `Deferred` pool must declare agent-runtime, avoid conflicting mounts at
+  `/mnt/envd`, and avoid non-exec probes on application ports. An explicit
   main-container `Command` is not required. Claims cannot change the mode or the claim directory.
 - **Claim validation**: a claim fails with `InvalidClaimSpec` when it sets `spec.command` against an
   `Immediate` pool. Omitting `spec.command` is always valid: on a `Deferred` pool whose template main
@@ -672,8 +673,11 @@ The `SandboxSpec` field below is copied from the pool when the Sandbox is create
 
 #### 5. Claim Directory in the envd Volume
 
-Per-claim files live in the `claim/` subdirectory of the per-pod envd `emptyDir`, which the pool
-template already mounts at `/mnt/envd` in the main container and the agent-runtime sidecar (see 1.1).
+Per-claim files live in the `claim/` subdirectory of the per-pod envd `emptyDir`. The same volume
+is mounted at `/mnt/envd` in the main container and agent-runtime sidecar (see 1.1). For example,
+the pool can declare `runtimes: [{name: agent-runtime}]` and omit the envd mount and volume when
+the installed injection configuration supplies them; otherwise keep the explicit mount and volume
+shown in the pool example above.
 No additional volume is injected. The `envd-scripts` init container creates the directory before the
 main container starts.
 
@@ -682,8 +686,8 @@ sets a command), and `/mnt/envd/claim/.env_ready`; the main container reads them
 `emptyDir`.
 
 The subdirectory keeps per-claim data apart from the runtime payload at the volume root (`envd`,
-`envd-run.sh`, `run_with_envs.sh`). It relies on the same admission prerequisite as the wrapper itself:
-a `Deferred` pool must mount the envd volume at `/mnt/envd`.
+`envd-run.sh`, `run_with_envs.sh`). A claimed Deferred Sandbox cannot return the same Pod to pool
+stock: both its files and its already-released process can survive that reuse.
 
 #### 5.1. Probes and Lifecycle Hooks
 
@@ -714,12 +718,13 @@ readinessProbe:
 
 **Probes right after claim (Limitation)**: the startup probe succeeds before the claim and kubelet
 does not run it again for that container, so it does not cover the main process booting after the
-claim. Liveness probes run the real check as soon as the readiness signal arrives, so a main process
-that needs longer than the liveness budget (`failureThreshold × periodSeconds`) to boot is restarted
-once per claim; the restarted container is then protected by its startup probe, which now runs the
-real check. Readiness reports NotReady until the main process is up. Pool authors should size
-liveness probes for the post-claim boot. A liveness grace window after the readiness signal is
-future work.
+claim. For example, if the application needs 20 seconds to boot and liveness checks at 5, 10,
+and 15 seconds all fail, `periodSeconds: 5` with `failureThreshold: 3` can cause a restart before
+startup completes. `initialDelaySeconds` is measured from container startup, not claim time, so
+it may already have elapsed in the warm pool. Size `periodSeconds`, `failureThreshold`, and
+`timeoutSeconds` for the expected post-claim startup time. After a container restart, a configured
+startup probe runs the real check before liveness resumes; without an effective startup probe,
+repeated restarts are possible. Deferred startup does not add an automatic liveness grace period.
 
 **Non-exec probes (Limitation)**: `httpGet` and `tcpSocket` probes are **not** wrapped and
 cannot be modified to use `run_with_envs.sh`. They run as-is without per-claim env vars and
@@ -1018,8 +1023,7 @@ it made such pools unusable through the E2B API.
 - **Claim command and probes**: a claim command must keep the ports and health endpoints targeted by
   the template probes; the controller cannot validate this.
 - **Liveness right after claim**: liveness probes run the real check as soon as the readiness signal
-  arrives, so a main process that boots slower than the liveness budget is restarted once per claim
-  (see 5.1).
+  arrives, so kubelet may restart a process that boots slower than the liveness budget (see 5.1).
 - **postStartHook**: The container's `postStartHook` is **not** wrapped with `run_with_envs.sh`
   and cannot access per-claim env vars. Users must not rely on per-claim env vars in postStartHook.
 - **Non-exec probes**: `httpGet` and `tcpSocket` probes are **not** wrapped with `run_with_envs.sh`

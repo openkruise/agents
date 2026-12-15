@@ -41,9 +41,8 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 		return execProbe(append([]string{"/bin/bash", utils.RunWithEnvsScript, "--probe", "--"}, command...)...)
 	}
 	envDir := corev1.EnvVar{Name: utils.EnvSandboxEnvDir, Value: utils.SandboxEnvClaimDir}
-	podUID := corev1.EnvVar{Name: utils.EnvSandboxPodUID, ValueFrom: &corev1.EnvVarSource{
-		FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.uid"},
-	}}
+	sandboxUID := corev1.EnvVar{Name: utils.EnvSandboxUID, Value: "sandbox-uid"}
+	legacyUID := corev1.EnvVar{Name: utils.EnvSandboxPodUID, Value: sandboxUID.Value}
 	sidecar := func() corev1.Container {
 		return corev1.Container{
 			Name:          "sidecar",
@@ -86,7 +85,7 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 				Name:           "main",
 				Command:        wrapperCommand,
 				Args:           []string{"--", "/app", "--serve", "-c"},
-				Env:            []corev1.EnvVar{{Name: "FOO", Value: "bar"}, envDir, podUID},
+				Env:            []corev1.EnvVar{{Name: "FOO", Value: "bar"}, envDir, sandboxUID, legacyUID},
 				StartupProbe:   wrappedProbe("/startup"),
 				ReadinessProbe: wrappedProbe("/ready", "--port", "8080"),
 				LivenessProbe:  httpProbe(),
@@ -100,7 +99,7 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 				Name:          "main",
 				Command:       wrapperCommand,
 				Args:          []string{"--", "/app"},
-				Env:           []corev1.EnvVar{envDir, podUID},
+				Env:           []corev1.EnvVar{envDir, sandboxUID, legacyUID},
 				LivenessProbe: wrappedProbe("/live"),
 			},
 		},
@@ -112,7 +111,7 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 				Name:    "main",
 				Command: wrapperCommand,
 				Args:    []string{"--"},
-				Env:     []corev1.EnvVar{envDir, podUID},
+				Env:     []corev1.EnvVar{envDir, sandboxUID, legacyUID},
 			},
 		},
 		{
@@ -123,7 +122,7 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 				Name:    "main",
 				Command: wrapperCommand,
 				Args:    []string{"--"},
-				Env:     []corev1.EnvVar{envDir, podUID},
+				Env:     []corev1.EnvVar{envDir, sandboxUID, legacyUID},
 			},
 		},
 		{
@@ -142,7 +141,7 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 				Name:    "main",
 				Command: wrapperCommand,
 				Args:    []string{"--", "/app"},
-				Env:     []corev1.EnvVar{podUID, {Name: "FOO", Value: "bar"}, envDir},
+				Env:     []corev1.EnvVar{legacyUID, {Name: "FOO", Value: "bar"}, envDir, sandboxUID},
 			},
 		},
 		{
@@ -158,7 +157,7 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 				Name:         "main",
 				Command:      wrapperCommand,
 				Args:         []string{"--", "/app"},
-				Env:          []corev1.EnvVar{envDir, podUID},
+				Env:          []corev1.EnvVar{envDir, sandboxUID, legacyUID},
 				StartupProbe: wrappedProbe("/startup"),
 			},
 		},
@@ -170,7 +169,7 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 				Name:         "main",
 				Command:      wrapperCommand,
 				Args:         []string{"--", "/app"},
-				Env:          []corev1.EnvVar{envDir, podUID},
+				Env:          []corev1.EnvVar{envDir, sandboxUID, legacyUID},
 				StartupProbe: wrappedProbe("/startup"),
 			},
 		},
@@ -179,6 +178,7 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			box := &agentsv1alpha1.Sandbox{}
+			box.UID = "sandbox-uid"
 			box.Spec.StartupMode = tt.mode
 			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{tt.main, sidecar()}}}
 

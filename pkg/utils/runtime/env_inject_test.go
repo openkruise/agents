@@ -62,7 +62,7 @@ func TestDeliveryReleasesActualWrapper(t *testing.T) {
 			wrapper, err := filepath.Abs("../../agent-runtime/run_with_envs.sh")
 			require.NoError(t, err)
 			cmd := exec.CommandContext(ctx, "bash", wrapper, "--", "bash", "-c", `printf '%s' "template:$VALUE"`)
-			cmd.Env = append(os.Environ(), "SANDBOX_ENV_DIR="+dir, "SANDBOX_POD_UID=pod-uid")
+			cmd.Env = append(os.Environ(), "SANDBOX_ENV_DIR="+dir, "SANDBOX_UID="+string(box.UID))
 			var output bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &output, &output
 			require.NoError(t, cmd.Start())
@@ -330,7 +330,7 @@ func TestInjectStartupData(t *testing.T) {
 			}
 			require.NoError(t, InjectStartupData(t.Context(), box, wantData))
 			env, command := startupScripts(wantData)
-			for name, want := range map[string]string{"env.sh": env, "cmd.sh": command, ".env_ready": "new-pod-uid"} {
+			for name, want := range map[string]string{"env.sh": env, "cmd.sh": command, ".env_ready": string(box.UID)} {
 				body, readErr := os.ReadFile(filepath.Join(dir, name))
 				if want == "" {
 					require.ErrorIs(t, readErr, os.ErrNotExist)
@@ -519,7 +519,7 @@ func newStartupDeliveryTestServer(t *testing.T, dir string, startFn func(context
 	})
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{UID: "sandbox-uid", Annotations: map[string]string{
 		agentsv1alpha1.AnnotationRuntimeURL:         server.URL,
 		agentsv1alpha1.AnnotationRuntimeAccessToken: "test-token",
 	}}}
@@ -690,6 +690,7 @@ func TestStartupFileFailureDiagnosticRedaction(t *testing.T) {
 	t.Cleanup(server.Close)
 	box := sandboxWithURL(server.URL)
 	box.Status.PodInfo.PodUID = "test-pod-uid"
+	box.UID = "sandbox-uid"
 	var output bytes.Buffer
 	logger := funcr.NewJSON(func(record string) { output.WriteString(record) }, funcr.Options{Verbosity: 5})
 	err := InjectStartupData(klog.NewContext(t.Context(), logger), box, config.StartupData{
@@ -733,12 +734,12 @@ func TestStartupDataPublished(t *testing.T) {
 		cancel    bool
 		wantErr   bool
 	}{
-		{name: "exact current generation", status: 200, body: "pod-uid", published: true},
+		{name: "snapshot signal survives a different Pod UID", status: 200, body: "sandbox-uid", published: true},
 		{name: "missing signal", status: 404},
-		{name: "old generation", status: 200, body: "old-uid"},
+		{name: "clone ignores the source Sandbox UID", status: 200, body: "source-uid"},
 		{name: "empty signal", status: 200},
-		{name: "no whitespace normalization", status: 200, body: "pod-uid\n"},
-		{name: "bounded oversized signal", status: 200, body: "pod-uid" + strings.Repeat("x", 10000)},
+		{name: "no whitespace normalization", status: 200, body: "sandbox-uid\n"},
+		{name: "bounded oversized signal", status: 200, body: "sandbox-uid" + strings.Repeat("x", 10000)},
 		{name: "forbidden", status: 403, body: "private-token", wantErr: true},
 		{name: "server error", status: 500, body: "private-token", wantErr: true},
 		{name: "cancelled", cancel: true, wantErr: true},
@@ -759,6 +760,7 @@ func TestStartupDataPublished(t *testing.T) {
 			box := sandboxWithURL(server.URL)
 			box.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken] = "test-token"
 			box.Status.PodInfo.PodUID = "pod-uid"
+			box.UID = "sandbox-uid"
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if tt.cancel {
@@ -825,13 +827,13 @@ func TestStartupPublicationLock(t *testing.T) {
 			stage := filepath.Join(dir, ".startup-HOLDER0000")
 			require.NoError(t, os.Mkdir(stage, 0o700))
 			require.NoError(t, os.WriteFile(filepath.Join(stage, "env.sh"), []byte("holder-env"), 0o600))
-			require.NoError(t, os.WriteFile(filepath.Join(stage, ".env_ready"), []byte("new-pod-uid"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(stage, ".env_ready"), []byte("sandbox-uid"), 0o600))
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			// Pause the real commit immediately after the kernel lock is acquired.
 			// The pipe handshake avoids timing assumptions or a synthetic stale lock.
 			prefix := "flock() { command flock \"$@\"; printf 'locked\\n'; read -r release; }\n"
-			cmd := exec.CommandContext(ctx, "bash", "-c", prefix+startupCommitScript, "holder", dir, "new-pod-uid", stage, "1", "0")
+			cmd := exec.CommandContext(ctx, "bash", "-c", prefix+startupCommitScript, "holder", dir, "sandbox-uid", stage, "1", "0")
 			cmd.Env = append(os.Environ(), "PATH="+startupTestPath(t))
 			stdin, err := cmd.StdinPipe()
 			require.NoError(t, err)
@@ -890,7 +892,7 @@ func TestStartupPublicationLock(t *testing.T) {
 			assert.True(t, os.SameFile(before, after), "must never unlink or replace the lock inode")
 			ready, err := os.ReadFile(filepath.Join(dir, ".env_ready"))
 			require.NoError(t, err)
-			assert.Equal(t, "new-pod-uid", string(ready))
+			assert.Equal(t, "sandbox-uid", string(ready))
 			env, err := os.ReadFile(filepath.Join(dir, "env.sh"))
 			require.NoError(t, err)
 			want := "holder-env"
@@ -915,7 +917,7 @@ func TestStartupCommitRechecksPublishedGeneration(t *testing.T) {
 				cfg := req.Msg.GetProcess()
 				if cfg.Args[1] == startupCommitScript {
 					// Another attempt won after prepare and before this commit.
-					for name, content := range map[string]string{"env.sh": "winner-env", "cmd.sh": "winner-command", ".env_ready": "new-pod-uid"} {
+					for name, content := range map[string]string{"env.sh": "winner-env", "cmd.sh": "winner-command", ".env_ready": "sandbox-uid"} {
 						if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
 							return err
 						}

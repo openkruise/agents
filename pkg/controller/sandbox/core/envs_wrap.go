@@ -67,20 +67,11 @@ func wrapMainContainerWithRunWithEnvs(ctx context.Context, box *agentsv1alpha1.S
 		main.Args = append([]string{"--"}, templateArgv...)
 	}
 
-	// The wrapper contract: claim directory + pod UID generation check. Both
-	// are controller-owned, so template values are overwritten: a different
-	// SANDBOX_POD_UID never matches the readiness signal, and a different
-	// SANDBOX_ENV_DIR is never written by the delivery path.
+	// Snapshot resume can preserve the process and claim files across Pod UIDs.
+	// Use the Sandbox UID, which survives resume but changes on clone.
 	setContainerEnv(main, corev1.EnvVar{Name: utils.EnvSandboxEnvDir, Value: utils.SandboxEnvClaimDir})
-	setContainerEnv(main, corev1.EnvVar{
-		Name: utils.EnvSandboxPodUID,
-		ValueFrom: &corev1.EnvVarSource{
-			FieldRef: &corev1.ObjectFieldSelector{
-				APIVersion: "v1",
-				FieldPath:  "metadata.uid",
-			},
-		},
-	})
+	setContainerEnv(main, corev1.EnvVar{Name: utils.EnvSandboxUID, Value: string(box.UID)})
+	setContainerEnv(main, corev1.EnvVar{Name: utils.EnvSandboxPodUID, Value: string(box.UID)})
 
 	// exec probes run through the wrapper too: before the readiness signal
 	// they succeed immediately (the pre-warmed pod must stay healthy), after
