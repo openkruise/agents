@@ -5,6 +5,7 @@ linters:
   default: none
   enable:
     - copyloopvar
+    - depguard
     - dupl
     - ginkgolinter
     - goconst
@@ -21,6 +22,17 @@ linters:
     - unconvert
     - unused
   settings:
+    depguard:
+      rules:
+        controller-dependencies:
+          files:
+            - "**/cmd/agent-sandbox-controller/**"
+            - "**/pkg/controller/**"
+          deny:
+            - pkg: "github.com/openkruise/agents/pkg/servers"
+              desc: "agent-sandbox-controller must not depend on pkg/servers; move shared code to a neutral package"
+            - pkg: "github.com/openkruise/agents/pkg/sandbox-manager"
+              desc: "agent-sandbox-controller must not depend on pkg/sandbox-manager; move shared code to a neutral package"
     gosec:
       # Report everything. The current volume is 3 findings repo-wide, so there
       # is no need to filter by severity/confidence yet. Existing findings do
@@ -56,11 +68,25 @@ linters:
           - dupl
           - lll
         path: internal/*
+      # Keep test files excluded from the general linters, but let depguard
+      # enforce the controller dependency boundary in test files as well.
+      - linters:
+          - copyloopvar
+          - dupl
+          - ginkgolinter
+          - goconst
+          - gocyclo
+          - gosec
+          - govet
+          - ineffassign
+          - misspell
+          - unconvert
+          - unused
+        path: "_test\\.go$"
     paths:
       - third_party$
       - builtin$
       - examples$
-      - "_test\\.go$"
 formatters:
   enable:
     - gofmt
