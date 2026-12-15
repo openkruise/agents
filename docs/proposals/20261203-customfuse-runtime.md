@@ -45,7 +45,7 @@ to reuse a CSI plugin or provide a separate one.
 that key from the effective injection configuration, including the user
 ConfigMap override. A missing template produces an error.
 
-Injection orders `agent-runtime`, `csi`, then `csi-customfuse`, independently of
+Injection orders `csi`, `csi-customfuse`, then `agent-runtime`, independently of
 declaration order. The custom runtime reuses CSI volume and workload-mount
 handling. Duplicate container names are rejected instead of silently omitting
 part of the custom template. Injection order does not guarantee service readiness.
