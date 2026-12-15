@@ -40,9 +40,10 @@ import (
 type Provider interface {
 	GetClaimedSandbox(ctx context.Context, opts GetClaimedSandboxOptions) (*agentsv1alpha1.Sandbox, error)
 
+	// GetCheckpoint waits briefly for visibility and wraps ErrCheckpointNotFound on a miss.
 	GetCheckpoint(ctx context.Context, opts GetCheckpointOptions) (*agentsv1alpha1.Checkpoint, error)
 
-	// PickSandboxSet returns an error wrapping ErrSandboxSetNotFound for a definitive miss.
+	// PickSandboxSet waits briefly for visibility and wraps ErrSandboxSetNotFound on a miss.
 	PickSandboxSet(ctx context.Context, opts PickSandboxSetOptions) (*agentsv1alpha1.SandboxSet, error)
 
 	ListSandboxSets(ctx context.Context, opts ListSandboxSetsOptions) ([]*agentsv1alpha1.SandboxSet, error)

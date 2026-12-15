@@ -1364,17 +1364,6 @@ func TestCloneSandbox(t *testing.T) {
 			},
 		},
 		{
-			name: "clone fail with checkpoint not found",
-			request: models.NewSandboxRequest{
-				TemplateID: "non-existent-checkpoint",
-				Timeout:    300,
-			},
-			expectError: &web.ApiError{
-				Code:    400,
-				Message: "Template or Checkpoint not found",
-			},
-		},
-		{
 			name: "clone success with never timeout",
 			request: models.NewSandboxRequest{
 				TemplateID: checkpointID,

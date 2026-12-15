@@ -70,18 +70,17 @@ type ClaimSandboxOptions struct {
 }
 
 type CloneSandboxOptions struct {
-	Namespace          string                       `json:"namespace,omitempty"`
-	User               string                       `json:"user"`
-	CheckPointID       string                       `json:"checkPointID"`
-	LockString         string                       `json:"lockString"`
-	Admission          *SandboxAdmission            `json:"-"`
-	WaitReadyTimeout   time.Duration                `json:"waitReadyTimeout"`
-	CloneTimeout       time.Duration                `json:"cloneTimeout"`
-	CSIMount           *config.CSIMountOptions      `json:"CSIMount"`
-	Modifier           func(sbx claim.Handle) error `json:"-"`
-	Network            *SandboxNetworkOptions       `json:"-"`
-	CreateLimiter      *rate.Limiter                `json:"-"`
-	SkipWaitCheckpoint bool                         `json:"skipWaitCheckpoint"`
+	Namespace        string                       `json:"namespace,omitempty"`
+	User             string                       `json:"user"`
+	CheckPointID     string                       `json:"checkPointID"`
+	LockString       string                       `json:"lockString"`
+	Admission        *SandboxAdmission            `json:"-"`
+	WaitReadyTimeout time.Duration                `json:"waitReadyTimeout"`
+	CloneTimeout     time.Duration                `json:"cloneTimeout"`
+	CSIMount         *config.CSIMountOptions      `json:"CSIMount"`
+	Modifier         func(sbx claim.Handle) error `json:"-"`
+	Network          *SandboxNetworkOptions       `json:"-"`
+	CreateLimiter    *rate.Limiter                `json:"-"`
 	// MemoryPersistence overrides memory persistence for this Sandbox; nil inherits its current setting.
 	MemoryPersistence *bool `json:"memoryPersistence,omitempty"`
 	// See ReserveFailedSandboxFor on ClaimSandboxOptions.

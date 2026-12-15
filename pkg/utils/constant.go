@@ -20,9 +20,6 @@ import (
 	"context"
 	"os"
 	"strconv"
-	"time"
-
-	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 const (
@@ -77,13 +74,6 @@ var (
 	// MaxConditionMessageLen is the max length for a Condition.Message.
 	// Configurable via MAX_CONDITION_MESSAGE_LEN env var, defaults to 1024.
 	MaxConditionMessageLen = getEnvIntOrDefault("MAX_CONDITION_MESSAGE_LEN", 1024)
-
-	CacheBackoff = wait.Backoff{
-		Duration: 100 * time.Millisecond,
-		Factor:   2.0,
-		Steps:    10,
-		Jitter:   1.1,
-	}
 )
 
 func RetryIfContextNotCanceled(ctx context.Context) func(err error) bool {

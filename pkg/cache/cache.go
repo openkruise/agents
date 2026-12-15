@@ -373,62 +373,67 @@ func (c *Cache) GetClaimedSandbox(ctx context.Context, opts GetClaimedSandboxOpt
 }
 
 func (c *Cache) GetCheckpoint(ctx context.Context, opts GetCheckpointOptions) (*agentsv1alpha1.Checkpoint, error) {
-	resultVal, err, _ := c.indexGetGroup.Do("checkpoint-id:"+opts.Namespace+":"+opts.CheckpointID, func() (any, error) {
+	var result *agentsv1alpha1.Checkpoint
+	found, err := pollUntilVisible(ctx, func(pollCtx context.Context) (bool, error) {
 		list := &agentsv1alpha1.CheckpointList{}
-		if err := listObjectWithUserAndNamespace(ctx, c.client, list, "", opts.Namespace, ctrlclient.MatchingFields{IndexCheckpointID: opts.CheckpointID}, ctrlclient.Limit(1)); err != nil {
-			return nil, err
-		}
-		if len(list.Items) == 0 {
-			return nil, fmt.Errorf("%w: checkpoint %s not found in cache", ErrCheckpointNotFound, opts.CheckpointID)
-		}
-		return &list.Items[0], nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return resultVal.(*agentsv1alpha1.Checkpoint), nil
-}
-
-func (c *Cache) PickSandboxSet(ctx context.Context, opts PickSandboxSetOptions) (*agentsv1alpha1.SandboxSet, error) {
-	var result *agentsv1alpha1.SandboxSet
-	var readErr error
-	// Keep the window and cancellation local to this caller, outside singleflight.
-	// Only an empty informer result is retried; no live reads are permitted here.
-	lookup := func(pollCtx context.Context) (bool, error) {
-		if pollCtx.Err() != nil {
-			return false, nil
-		}
-		list := &agentsv1alpha1.SandboxSetList{}
-		if err := listObjectWithUserAndNamespace(pollCtx, c.client, list, "", opts.Namespace, ctrlclient.MatchingFields{IndexTemplateID: opts.Name}); err != nil {
-			if pollCtx.Err() != nil && stderrors.Is(err, pollCtx.Err()) {
-				return false, nil
-			}
-			readErr = fmt.Errorf("failed to get sandboxset %s from cache: %w", opts.Name, err)
-			return false, readErr
+		if err := listObjectWithUserAndNamespace(pollCtx, c.client, list, "", opts.Namespace, ctrlclient.MatchingFields{IndexCheckpointID: opts.CheckpointID}, ctrlclient.Limit(1)); err != nil {
+			return false, err
 		}
 		if len(list.Items) == 0 {
 			return false, nil
 		}
 		result = &list.Items[0]
 		return true, nil
-	}
-	err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 5*time.Second, true, lookup)
-	if readErr != nil {
-		return nil, readErr
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
+	})
 	if err != nil {
-		// Observe arrivals after the last tick without starting another window.
-		if found, err := lookup(ctx); err != nil {
-			return nil, err
-		} else if found {
-			return result, nil
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("%w: checkpoint %s not found in cache", ErrCheckpointNotFound, opts.CheckpointID)
+	}
+	return result, nil
+}
+
+func pollUntilVisible(ctx context.Context, probe func(context.Context) (bool, error)) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	pollErr := wait.PollUntilContextCancel(pollCtx, 100*time.Millisecond, true, probe)
+	switch {
+	case ctx.Err() != nil:
+		return false, ctx.Err()
+	case pollErr == nil:
+		return true, nil
+	case !stderrors.Is(pollErr, pollCtx.Err()):
+		return false, pollErr
+	}
+	// The visibility window expired. Give the cache one final observation.
+	found, err := probe(ctx)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return found, err
+}
+
+func (c *Cache) PickSandboxSet(ctx context.Context, opts PickSandboxSetOptions) (*agentsv1alpha1.SandboxSet, error) {
+	var result *agentsv1alpha1.SandboxSet
+	found, err := pollUntilVisible(ctx, func(pollCtx context.Context) (bool, error) {
+		list := &agentsv1alpha1.SandboxSetList{}
+		if err := listObjectWithUserAndNamespace(pollCtx, c.client, list, "", opts.Namespace, ctrlclient.MatchingFields{IndexTemplateID: opts.Name}); err != nil {
+			return false, fmt.Errorf("failed to get sandboxset %s from cache: %w", opts.Name, err)
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if len(list.Items) == 0 {
+			return false, nil
 		}
+		result = &list.Items[0]
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !found {
 		return nil, fmt.Errorf("%w: %s", ErrSandboxSetNotFound, opts.Name)
 	}
 	return result, nil

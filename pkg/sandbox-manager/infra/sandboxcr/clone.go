@@ -57,16 +57,6 @@ var (
 	DefaultCreateCheckpoint         = createCheckpoint
 )
 
-// deleteCheckpointLookupBackoff retries GetCheckpoint on delete cache misses
-// without waiting for phase=Succeeded. Shorter than utils.CacheBackoff so a
-// true NotFound fails in ~3s instead of ~100s.
-var deleteCheckpointLookupBackoff = wait.Backoff{
-	Duration: 100 * time.Millisecond,
-	Factor:   2.0,
-	Steps:    5,
-	Jitter:   1.1,
-}
-
 func ValidateAndInitCloneOptions(opts infra.CloneSandboxOptions) (infra.CloneSandboxOptions, error) {
 	if opts.User == "" {
 		return infra.CloneSandboxOptions{}, fmt.Errorf("user is required")
@@ -288,26 +278,20 @@ func cloneErrorAfterCreate(err error, name string, created *Sandbox) error {
 	return err
 }
 
-// findCheckpointAndTemplateById gets checkpoint and template from cache, fallback to API server if not found
+// findCheckpointAndTemplateById reads the checkpoint from the cache. Only the
+// associated template lookup can fall back to the API server.
 func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider, metrics CloneAttemptMetrics) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, CloneAttemptMetrics, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "1.findCheckpointAndTemplate")
 	start := time.Now()
 
-	// Try to get checkpoint from cache first
-	var checkpoint *v1alpha1.Checkpoint
-	retryFunc := utils.RetryIfContextNotCanceled(ctx)
-	err := retry.OnError(utils.CacheBackoff, func(err error) bool {
-		return !opts.SkipWaitCheckpoint && retryFunc(err)
-	}, func() error {
-		cp, err := cache.GetCheckpoint(ctx, infracache.GetCheckpointOptions{Namespace: opts.Namespace, CheckpointID: opts.CheckPointID})
-		if err != nil {
-			return err
-		}
-		checkpoint = cp
-		return nil
-	})
+	checkpoint, err := cache.GetCheckpoint(ctx, infracache.GetCheckpointOptions{Namespace: opts.Namespace, CheckpointID: opts.CheckPointID})
 	if err != nil {
-		log.Error(err, "checkpoint not found in cache")
+		log.Error(err, "checkpoint lookup failed")
+		// A checkpoint can disappear between the initial lookup and clone.
+		// Preserve NotFound regardless of when it disappears.
+		if errors.Is(err, infracache.ErrCheckpointNotFound) {
+			return nil, nil, metrics, managererrors.WrapError(managererrors.ErrorNotFound, err, "checkpoint %s not found", opts.CheckPointID)
+		}
 		return nil, nil, metrics, err
 	}
 
@@ -327,21 +311,10 @@ func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxO
 	return template, checkpoint, metrics, nil
 }
 
-// findCheckpointForDelete locates a checkpoint by status.checkpointId for
-// deletion. Unlike findCheckpointAndTemplateById it retries cache misses
-// briefly and tolerates a missing SandboxTemplate.
+// A missing SandboxTemplate must not prevent deleting its checkpoint.
 func findCheckpointForDelete(ctx context.Context, cache infracache.Provider, namespace, checkpointID string) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", checkpointID, "namespace", namespace)
-	var checkpoint *v1alpha1.Checkpoint
-	retryFunc := utils.RetryIfContextNotCanceled(ctx)
-	err := retry.OnError(deleteCheckpointLookupBackoff, retryFunc, func() error {
-		cp, err := cache.GetCheckpoint(ctx, infracache.GetCheckpointOptions{Namespace: namespace, CheckpointID: checkpointID})
-		if err != nil {
-			return err
-		}
-		checkpoint = cp
-		return nil
-	})
+	checkpoint, err := cache.GetCheckpoint(ctx, infracache.GetCheckpointOptions{Namespace: namespace, CheckpointID: checkpointID})
 	if err != nil {
 		return nil, nil, err
 	}

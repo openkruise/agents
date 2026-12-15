@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -1060,17 +1061,18 @@ func TestInfra_CloneSandboxDoesNotRetryCSIMountFailure(t *testing.T) {
 
 func TestInfra_CloneSandboxTinyTimeoutStillAttempts(t *testing.T) {
 	infraInstance, _ := NewTestInfra(t)
+	lookup := &checkpointLookupTestCache{Provider: infraInstance.Cache}
+	infraInstance.Cache = lookup
 
 	sbx, _, err := infraInstance.CloneSandbox(t.Context(), infra.CloneSandboxOptions{
-		User:               "test-user",
-		CheckPointID:       "missing-checkpoint",
-		SkipWaitCheckpoint: true,
-		CloneTimeout:       RetryInterval / 2,
+		User:         "test-user",
+		CheckPointID: "missing-checkpoint",
+		CloneTimeout: RetryInterval / 2,
 	})
 
 	assert.Nil(t, sbx)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "not found")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, int32(1), lookup.calls.Load())
 }
 
 func createTestCheckpoint(name, user string, namespace string, phase v1alpha1.CheckpointPhase) *v1alpha1.Checkpoint {
@@ -1470,48 +1472,83 @@ func TestInfra_DeleteCheckpoint_IgnoresNotFoundDuringDeletes(t *testing.T) {
 	}
 }
 
-type getCheckpointMisses struct {
-	infracache.Provider
-	remaining atomic.Int32
-	err       error
+func TestInfra_HasCheckpointWait(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		visibleAt time.Duration
+		deadline  time.Duration
+		wantErr   error
+		found     bool
+		elapsed   time.Duration
+	}{
+		{name: "visible", found: true},
+		{name: "delayed", visibleAt: 250 * time.Millisecond, found: true, elapsed: 300 * time.Millisecond},
+		{name: "missing", visibleAt: -1, elapsed: 5 * time.Second},
+		{name: "parent deadline", visibleAt: -1, deadline: 250 * time.Millisecond, wantErr: context.DeadlineExceeded, elapsed: 250 * time.Millisecond},
+		{name: "already expired", visibleAt: -1, deadline: -1, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, fc, err := cachetest.NewTestCache(t)
+			require.NoError(t, err)
+			instance := &Infra{Cache: c}
+			synctest.Test(t, func(t *testing.T) {
+				publish := func() {
+					cp := &v1alpha1.Checkpoint{ObjectMeta: metav1.ObjectMeta{Name: "checkpoint", Namespace: "team-a"}}
+					if assert.NoError(t, fc.Create(t.Context(), cp)) {
+						cp.Status.CheckpointId = "snapshot"
+						assert.NoError(t, fc.Status().Update(t.Context(), cp))
+					}
+				}
+				if tt.visibleAt == 0 {
+					publish()
+				} else if tt.visibleAt > 0 {
+					time.AfterFunc(tt.visibleAt, publish)
+				}
+				ctx := t.Context()
+				if tt.deadline != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tt.deadline)
+					defer cancel()
+				}
+				start := time.Now()
+				found, err := instance.HasCheckpoint(ctx, infra.HasCheckpointOptions{Namespace: "team-a", CheckpointID: "snapshot"})
+				if tt.wantErr != nil {
+					assert.ErrorIs(t, err, tt.wantErr)
+				} else {
+					assert.NoError(t, err)
+				}
+				assert.Equal(t, tt.found, found)
+				assert.Equal(t, tt.elapsed, time.Since(start))
+			})
+		})
+	}
 }
 
-func (g *getCheckpointMisses) GetCheckpoint(ctx context.Context, opts infracache.GetCheckpointOptions) (*v1alpha1.Checkpoint, error) {
+type checkpointLookupTestCache struct {
+	infracache.Provider
+	calls atomic.Int32
+	err   error
+}
+
+func (g *checkpointLookupTestCache) GetCheckpoint(ctx context.Context, opts infracache.GetCheckpointOptions) (*v1alpha1.Checkpoint, error) {
+	g.calls.Add(1)
 	if g.err != nil {
 		return nil, g.err
-	}
-	if g.remaining.Add(-1) >= 0 {
-		return nil, fmt.Errorf("%w: checkpoint %s not found in cache", infracache.ErrCheckpointNotFound, opts.CheckpointID)
 	}
 	return g.Provider.GetCheckpoint(ctx, opts)
 }
 
-// TestInfra_DeleteCheckpoint_MissingTemplateDeletesCheckpoint deletes a
-// checkpoint whose SandboxTemplate is already gone: transient checkpoint cache
-// misses must be retried, deletion must succeed, and no explicit template
-// delete may be attempted.
 func TestInfra_DeleteCheckpoint_MissingTemplateDeletesCheckpoint(t *testing.T) {
-	tests := []struct {
-		name              string
-		forcedCacheMisses int32
+	for _, tt := range []struct {
+		name      string
+		visibleAt time.Duration
+		elapsed   time.Duration
 	}{
-		{
-			name: "template missing without cache miss",
-		},
-		{
-			name:              "template missing after transient cache misses",
-			forcedCacheMisses: 2,
-		},
-	}
-
-	for _, tt := range tests {
+		{name: "template missing"},
+		{name: "template missing after delayed checkpoint", visibleAt: 250 * time.Millisecond, elapsed: 300 * time.Millisecond},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			infraInstance, fc := NewTestInfra(t)
-
-			wrapped := &getCheckpointMisses{Provider: infraInstance.Cache}
-			wrapped.remaining.Store(tt.forcedCacheMisses)
-			infraInstance.Cache = wrapped
-
 			var deleteTmplCount int
 			origDelTmpl := DefaultDeleteSandboxTemplate
 			DefaultDeleteSandboxTemplate = func(ctx context.Context, c client.Client, namespace, name string) error {
@@ -1519,22 +1556,28 @@ func TestInfra_DeleteCheckpoint_MissingTemplateDeletesCheckpoint(t *testing.T) {
 				return origDelTmpl(ctx, c, namespace, name)
 			}
 			t.Cleanup(func() { DefaultDeleteSandboxTemplate = origDelTmpl })
-
-			const namespace = "default"
-			const cpName = "cp-orphan-no-tmpl"
-			cp := &v1alpha1.Checkpoint{
-				ObjectMeta: metav1.ObjectMeta{Name: cpName, Namespace: namespace},
-				Status:     v1alpha1.CheckpointStatus{CheckpointId: cpName},
-			}
-			require.NoError(t, fc.Create(t.Context(), cp))
-
-			err := infraInstance.DeleteCheckpoint(t.Context(), infra.DeleteCheckpointOptions{
-				Namespace:    namespace,
-				CheckpointID: cpName,
+			synctest.Test(t, func(t *testing.T) {
+				const namespace = "default"
+				const cpName = "cp-orphan-no-tmpl"
+				cp := &v1alpha1.Checkpoint{ObjectMeta: metav1.ObjectMeta{Name: cpName, Namespace: namespace}}
+				publish := func() {
+					if assert.NoError(t, fc.Create(t.Context(), cp)) {
+						cp.Status.CheckpointId = cpName
+						assert.NoError(t, fc.Status().Update(t.Context(), cp))
+					}
+				}
+				if tt.visibleAt == 0 {
+					publish()
+				} else {
+					time.AfterFunc(tt.visibleAt, publish)
+				}
+				start := time.Now()
+				err := infraInstance.DeleteCheckpoint(t.Context(), infra.DeleteCheckpointOptions{Namespace: namespace, CheckpointID: cpName})
+				require.NoError(t, err)
+				assert.Equal(t, tt.elapsed, time.Since(start))
+				assert.Zero(t, deleteTmplCount)
+				require.True(t, apierrors.IsNotFound(fc.Get(t.Context(), client.ObjectKeyFromObject(cp), &v1alpha1.Checkpoint{})))
 			})
-			require.NoError(t, err)
-			assert.Equal(t, 0, deleteTmplCount, "template is absent; no explicit template delete may be attempted")
-			require.True(t, apierrors.IsNotFound(fc.Get(t.Context(), client.ObjectKeyFromObject(cp), &v1alpha1.Checkpoint{})))
 		})
 	}
 }
@@ -1604,13 +1647,15 @@ func TestInfra_DeleteCheckpoint_LookupErrorClassification(t *testing.T) {
 
 	t.Run("absent checkpoint is not found", func(t *testing.T) {
 		infraInstance, _ := NewTestInfra(t)
-		err := infraInstance.DeleteCheckpoint(t.Context(), infra.DeleteCheckpointOptions{
-			Namespace:    namespace,
-			CheckpointID: cpName,
+		synctest.Test(t, func(t *testing.T) {
+			err := infraInstance.DeleteCheckpoint(t.Context(), infra.DeleteCheckpointOptions{
+				Namespace:    namespace,
+				CheckpointID: cpName,
+			})
+			require.Error(t, err)
+			assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+			assert.Contains(t, err.Error(), "not found in cache")
 		})
-		require.Error(t, err)
-		assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-		assert.Contains(t, err.Error(), "not found in cache")
 	})
 
 	t.Run("cache infrastructure error is internal", func(t *testing.T) {
@@ -1620,7 +1665,7 @@ func TestInfra_DeleteCheckpoint_LookupErrorClassification(t *testing.T) {
 			Status:     v1alpha1.CheckpointStatus{CheckpointId: cpName},
 		}
 		require.NoError(t, fc.Create(t.Context(), cp))
-		infraInstance.Cache = &getCheckpointMisses{
+		infraInstance.Cache = &checkpointLookupTestCache{
 			Provider: infraInstance.Cache,
 			err:      apierrors.NewServiceUnavailable("injected cache list failure"),
 		}
@@ -1684,26 +1729,19 @@ func TestInfra_HasCheckpointLookupErrors(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		cacheErr error
-		wantErr  bool
 	}{
-		{name: "missing checkpoint"},
-		{name: "cache unavailable", cacheErr: apierrors.NewServiceUnavailable("injected cache list failure"), wantErr: true},
+		{name: "cache unavailable", cacheErr: apierrors.NewServiceUnavailable("injected cache list failure")},
 		{
 			name:     "missing API resource is a cache read failure",
 			cacheErr: apierrors.NewNotFound(schema.GroupResource{Group: v1alpha1.GroupVersion.Group, Resource: "checkpoints"}, ""),
-			wantErr:  true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			instance, _ := NewTestInfra(t)
-			instance.Cache = &getCheckpointMisses{Provider: instance.Cache, err: tt.cacheErr}
+			instance.Cache = &checkpointLookupTestCache{Provider: instance.Cache, err: tt.cacheErr}
 			found, err := instance.HasCheckpoint(t.Context(), infra.HasCheckpointOptions{Namespace: "default", CheckpointID: "test-checkpoint"})
 			assert.False(t, found)
-			if tt.wantErr {
-				require.ErrorIs(t, err, tt.cacheErr)
-			} else {
-				require.NoError(t, err)
-			}
+			require.ErrorIs(t, err, tt.cacheErr)
 		})
 	}
 }
