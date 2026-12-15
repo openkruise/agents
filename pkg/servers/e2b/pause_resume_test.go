@@ -63,13 +63,11 @@ func TestPauseSandbox(t *testing.T) {
 	require.Nil(t, err)
 	assert.Equal(t, models.SandboxStateRunning, createResp.Body.State)
 
-	EnableWaitSim(t, controller, createResp.Body.SandboxID)
-
 	req := NewRequest(t, nil, nil, map[string]string{
 		"sandboxID": createResp.Body.SandboxID,
 	}, user)
 	// pause first time
-	go UpdateSandboxWhen(t, fc, createResp.Body.SandboxID, func(sbx *agentsv1alpha1.Sandbox) bool {
+	simulateSandboxUpdate(t, fc, createResp.Body.SandboxID, func(sbx *agentsv1alpha1.Sandbox) bool {
 		return sbx.Spec.Paused == true
 	}, DoSetSandboxStatus(agentsv1alpha1.SandboxPaused, metav1.ConditionTrue, metav1.ConditionFalse))
 	pauseResp, err := controller.PauseSandbox(req)
@@ -277,12 +275,11 @@ func TestPauseSandboxManualRetention(t *testing.T) {
 				require.NoError(t, fc.Delete(t.Context(), sbx))
 				waitForSandboxState(t, controller, sandboxID, user, sandboxstate.Dead)
 			}
-			EnableWaitSim(t, controller, sandboxID)
 			if tt.alreadyPaused {
 				UpdateSandboxWhen(t, fc, sandboxID, Immediately,
 					DoSetSandboxStatus(agentsv1alpha1.SandboxPaused, metav1.ConditionTrue, metav1.ConditionFalse))
 			} else if tt.expectStatus == 0 {
-				go UpdateSandboxWhen(t, fc, sandboxID, func(sbx *agentsv1alpha1.Sandbox) bool {
+				simulateSandboxUpdate(t, fc, sandboxID, func(sbx *agentsv1alpha1.Sandbox) bool {
 					return sbx.Spec.Paused == true
 				}, DoSetSandboxStatus(agentsv1alpha1.SandboxPaused, metav1.ConditionTrue, metav1.ConditionFalse))
 			}
@@ -397,7 +394,7 @@ func pauseSandboxHelper(t *testing.T, controller *Controller, client client.Clie
 		"sandboxID": sandboxID,
 	}, user)
 	// First, make the sandbox paused
-	go UpdateSandboxWhen(t, client, sandboxID, func(sbx *agentsv1alpha1.Sandbox) bool {
+	simulateSandboxUpdate(t, client, sandboxID, func(sbx *agentsv1alpha1.Sandbox) bool {
 		return sbx.Spec.Paused == true
 	}, DoSetSandboxStatus(agentsv1alpha1.SandboxPaused, metav1.ConditionTrue, metav1.ConditionFalse))
 	pauseResp, err := controller.PauseSandbox(req)
@@ -431,13 +428,10 @@ func setInFlightResumeTimeout(t *testing.T, client client.Client, sandboxID stri
 	require.NoError(t, client.Update(t.Context(), sbx))
 }
 
-func waitForResumeUpdate(controller *Controller, waitForResumeHook bool) WhenFunc {
+func waitForResumeUpdate(controller *Controller) WhenFunc {
 	return func(sbx *agentsv1alpha1.Sandbox) bool {
 		if sbx.Spec.Paused {
 			return false
-		}
-		if !waitForResumeHook {
-			return true
 		}
 		cache, ok := controller.cache.(waitHooksCache)
 		if !ok || cache.GetWaitHooks() == nil {
@@ -606,8 +600,6 @@ func TestConnectSandbox(t *testing.T) {
 			require.Nil(t, err)
 			assert.Equal(t, models.SandboxStateRunning, createResp.Body.State)
 
-			EnableWaitSim(t, controller, createResp.Body.SandboxID)
-
 			if tt.paused {
 				pauseSandboxHelper(t, controller, fc, createResp.Body.SandboxID, tt.pausing, tt.resuming, user)
 			}
@@ -620,9 +612,8 @@ func TestConnectSandbox(t *testing.T) {
 			if tt.sandboxID == "" {
 				tt.sandboxID = createResp.Body.SandboxID
 			}
-			if tt.expectStatus < 300 {
-				waitForResumeHook := tt.paused && !tt.pausing
-				go UpdateSandboxWhen(t, fc, createResp.Body.SandboxID, waitForResumeUpdate(controller, waitForResumeHook),
+			if tt.paused && tt.expectStatus < 300 {
+				simulateSandboxUpdate(t, fc, createResp.Body.SandboxID, waitForResumeUpdate(controller),
 					DoSetSandboxStatus(agentsv1alpha1.SandboxRunning, "", metav1.ConditionTrue))
 			}
 			now := time.Now()
@@ -835,7 +826,6 @@ func TestConnectSandboxConcurrentPausedTimeouts(t *testing.T) {
 			require.Nil(t, err)
 			require.Equal(t, models.SandboxStateRunning, createResp.Body.State)
 
-			EnableWaitSim(t, controller, createResp.Body.SandboxID)
 			if tt.autoPause {
 				sbx := GetSandbox(t, createResp.Body.SandboxID, fc)
 				sbx.Spec.Paused = true
@@ -846,17 +836,9 @@ func TestConnectSandboxConcurrentPausedTimeouts(t *testing.T) {
 				pauseSandboxHelper(t, controller, fc, createResp.Body.SandboxID, false, false, user)
 			}
 
-			// resumeSimDone lets the subtest join this simulation goroutine:
-			// UpdateSandboxWhen asserts via t and updates status with t.Context(),
-			// so it must not outlive the subtest (logging on a finished *testing.T
-			// panics) nor race the final assertions below.
-			resumeSimDone := make(chan struct{})
-			go func() {
-				defer close(resumeSimDone)
-				UpdateSandboxWhen(t, fc, createResp.Body.SandboxID, func(sbx *agentsv1alpha1.Sandbox) bool {
-					return !sbx.Spec.Paused
-				}, DoSetSandboxStatus(agentsv1alpha1.SandboxRunning, metav1.ConditionFalse, metav1.ConditionTrue))
-			}()
+			resumeSimDone := simulateSandboxUpdate(t, fc, createResp.Body.SandboxID, func(sbx *agentsv1alpha1.Sandbox) bool {
+				return !sbx.Spec.Paused
+			}, DoSetSandboxStatus(agentsv1alpha1.SandboxRunning, metav1.ConditionFalse, metav1.ConditionTrue))
 
 			type connectResult struct {
 				timeoutSeconds int
@@ -894,9 +876,6 @@ func TestConnectSandboxConcurrentPausedTimeouts(t *testing.T) {
 			close(start)
 			wg.Wait()
 			close(results)
-			// Join the resume simulation before asserting: it finishes as soon as
-			// it has observed Spec.Paused=false (bounded by its internal Eventually
-			// timeout), guaranteeing no goroutine outlives the subtest.
 			<-resumeSimDone
 
 			for result := range results {
@@ -953,7 +932,6 @@ func TestResumeSandboxMissingRetentionUsesDefault(t *testing.T) {
 	require.Nil(t, err)
 	require.Equal(t, models.SandboxStateRunning, createResp.Body.State)
 
-	EnableWaitSim(t, controller, createResp.Body.SandboxID)
 	pauseSandboxHelper(t, controller, fc, createResp.Body.SandboxID, false, false, user)
 
 	// Remove the annotation AFTER pause so we can verify Resume does not recreate it.
@@ -962,7 +940,7 @@ func TestResumeSandboxMissingRetentionUsesDefault(t *testing.T) {
 	delete(sbx.Annotations, agentsv1alpha1.AnnotationReservePausedSandboxDuration)
 	require.NoError(t, fc.Update(t.Context(), sbx))
 
-	go UpdateSandboxWhen(t, fc, createResp.Body.SandboxID, func(sbx *agentsv1alpha1.Sandbox) bool {
+	simulateSandboxUpdate(t, fc, createResp.Body.SandboxID, func(sbx *agentsv1alpha1.Sandbox) bool {
 		return sbx.Spec.Paused == false
 	}, DoSetSandboxStatus(agentsv1alpha1.SandboxRunning, metav1.ConditionFalse, metav1.ConditionTrue))
 
@@ -1009,7 +987,6 @@ func TestResumeSandboxCustomRetentionPlaceholderDoesNotBackfillAnnotation(t *tes
 	require.Nil(t, err)
 	require.Equal(t, models.SandboxStateRunning, createResp.Body.State)
 
-	EnableWaitSim(t, controller, createResp.Body.SandboxID)
 	pauseSandboxHelper(t, controller, fc, createResp.Body.SandboxID, false, false, user)
 
 	// Set a custom retention annotation on the paused sandbox
@@ -1020,7 +997,7 @@ func TestResumeSandboxCustomRetentionPlaceholderDoesNotBackfillAnnotation(t *tes
 	sbx.Annotations[agentsv1alpha1.AnnotationReservePausedSandboxDuration] = "30m"
 	require.NoError(t, fc.Update(t.Context(), sbx))
 
-	go UpdateSandboxWhen(t, fc, createResp.Body.SandboxID, func(sbx *agentsv1alpha1.Sandbox) bool {
+	simulateSandboxUpdate(t, fc, createResp.Body.SandboxID, func(sbx *agentsv1alpha1.Sandbox) bool {
 		return sbx.Spec.Paused == false
 	}, DoSetSandboxStatus(agentsv1alpha1.SandboxRunning, metav1.ConditionFalse, metav1.ConditionTrue))
 
@@ -1196,8 +1173,6 @@ func TestResumeSandbox(t *testing.T) {
 			require.Nil(t, err)
 			assert.Equal(t, models.SandboxStateRunning, createResp.Body.State)
 
-			EnableWaitSim(t, controller, createResp.Body.SandboxID)
-
 			if tt.paused {
 				pauseSandboxHelper(t, controller, fc, createResp.Body.SandboxID, tt.pausing, tt.resuming, user)
 			}
@@ -1214,10 +1189,8 @@ func TestResumeSandbox(t *testing.T) {
 			if tt.sandboxID == "" {
 				tt.sandboxID = createResp.Body.SandboxID
 			}
-			if tt.expectStatus < 300 {
-				// Only schedule async update when expecting success
-				waitForResumeHook := tt.paused && !tt.pausing
-				go UpdateSandboxWhen(t, fc, createResp.Body.SandboxID, waitForResumeUpdate(controller, waitForResumeHook),
+			if tt.paused && tt.expectStatus < 300 {
+				simulateSandboxUpdate(t, fc, createResp.Body.SandboxID, waitForResumeUpdate(controller),
 					DoSetSandboxStatus(agentsv1alpha1.SandboxRunning, "", metav1.ConditionTrue))
 			}
 			now := time.Now()
@@ -1534,8 +1507,6 @@ func TestConnectSandbox_ResumeFloorAndPlaceholder(t *testing.T) {
 			require.Nil(t, err)
 			sandboxID := createResp.Body.SandboxID
 
-			EnableWaitSim(t, controller, sandboxID)
-
 			if tc.paused {
 				pauseSandboxHelper(t, controller, fc, sandboxID, false, false, user)
 			}
@@ -1546,7 +1517,7 @@ func TestConnectSandbox_ResumeFloorAndPlaceholder(t *testing.T) {
 			beforeConnect := time.Now()
 			if tc.paused {
 				hook := placeholderAssertion(beforeConnect, tc.neverTimeout, tc.autoPause, tc.wantEffective)
-				go UpdateSandboxWhen(t, fc, sandboxID, waitForResumeUpdate(controller, true), hook)
+				simulateSandboxUpdate(t, fc, sandboxID, waitForResumeUpdate(controller), hook)
 			}
 
 			resp, apiErr := controller.ConnectSandbox(NewRequest(t, nil, models.SetTimeoutRequest{
@@ -1619,12 +1590,11 @@ func TestResumeSandbox_ResumeFloorAndPlaceholder(t *testing.T) {
 			require.Nil(t, err)
 			sandboxID := createResp.Body.SandboxID
 
-			EnableWaitSim(t, controller, sandboxID)
 			pauseSandboxHelper(t, controller, fc, sandboxID, false, false, user)
 
 			beforeResume := time.Now()
 			hook := placeholderAssertion(beforeResume, tc.neverTimeout, tc.autoPause, tc.wantEffective)
-			go UpdateSandboxWhen(t, fc, sandboxID, waitForResumeUpdate(controller, true), hook)
+			simulateSandboxUpdate(t, fc, sandboxID, waitForResumeUpdate(controller), hook)
 
 			resp, apiErr := controller.ResumeSandbox(NewRequest(t, nil, models.SetTimeoutRequest{
 				TimeoutSeconds: tc.requestTimeout,

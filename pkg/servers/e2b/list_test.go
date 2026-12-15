@@ -190,7 +190,7 @@ func TestListSandboxes(t *testing.T) {
 				request.Extensions.SkipInitRuntime = true
 				request.Metadata[models.ExtensionKeySkipInitRuntime] = agentsv1alpha1.True
 				resp, apiError := controller.CreateSandbox(NewRequest(t, nil, request, nil, user))
-				assert.Nil(t, apiError)
+				require.Nil(t, apiError)
 				sandbox := resp.Body
 				expectState := "running"
 				if sandbox.Metadata["state"] != "" {
@@ -200,29 +200,17 @@ func TestListSandboxes(t *testing.T) {
 					"sandboxID": sandbox.SandboxID,
 				}, user)
 				if expectState == "paused" {
-					EnableWaitSim(t, controller, sandbox.SandboxID)
 					pauseSandboxHelper(t, controller, fc, sandbox.SandboxID, false, false, user)
 				}
 				createdRequests = append(createdRequests, req)
 				expectStates = append(expectStates, expectState)
 			}
 
-			// Wait for sandboxes to be ready before attempting pause operations
-			time.Sleep(200 * time.Millisecond)
-
 			for i, request := range createdRequests {
-				// Wait for sandbox to be in expected state
-				var sandbox *models.Sandbox
-				assert.Eventually(t, func() bool {
-					describe, describeErr := controller.DescribeSandbox(request)
-					if describeErr != nil {
-						return false
-					}
-					sandbox = describe.Body
-					return sandbox.State == expectStates[i]
-				}, 2*time.Second, 50*time.Millisecond, "sandbox %s should reach state %s", request.PathValue("sandboxID"), expectStates[i])
-
-				assert.Equal(t, expectStates[i], sandbox.State)
+				describe, apiErr := controller.DescribeSandbox(request)
+				require.Nil(t, apiErr)
+				sandbox := describe.Body
+				require.Equal(t, expectStates[i], sandbox.State, "sandbox %s", request.PathValue("sandboxID"))
 				sandbox.EnvdAccessToken = "" // token is not listed
 				if tt.expectListed != nil && tt.expectListed(sandbox) {
 					expectedListed = append(expectedListed, *sandbox)
@@ -454,14 +442,9 @@ func TestListSandboxes_Pagination(t *testing.T) {
 		createdSandboxIDs = append(createdSandboxIDs, fmt.Sprintf("%s--%s", Namespace, sbxName))
 	}
 
-	// Wait for sandboxes to be available in cache
-	assert.Eventually(t, func() bool {
-		resp, apiError := controller.ListSandboxes(NewRequest(t, nil, nil, nil, user))
-		if apiError != nil {
-			return false
-		}
-		return len(resp.Body) >= len(claimTimes)
-	}, 2*time.Second, 50*time.Millisecond, "sandboxes should be available in cache")
+	initialPage, apiError := controller.ListSandboxes(NewRequest(t, nil, nil, nil, user))
+	require.Nil(t, apiError)
+	require.GreaterOrEqual(t, len(initialPage.Body), len(claimTimes))
 
 	defer func() {
 		for i := range claimTimes {
@@ -675,10 +658,9 @@ func TestListSandboxes_PaginationDuplicateClaimTime(t *testing.T) {
 				expectedSandboxIDs = append(expectedSandboxIDs, expectedSandboxID)
 			}
 
-			assert.Eventually(t, func() bool {
-				resp, apiError := controller.ListSandboxes(NewRequest(t, nil, nil, nil, user))
-				return apiError == nil && len(resp.Body) >= len(expectedSandboxIDs)
-			}, 2*time.Second, 50*time.Millisecond, "sandboxes should be available in cache")
+			initialPage, apiError := controller.ListSandboxes(NewRequest(t, nil, nil, nil, user))
+			require.Nil(t, apiError)
+			require.GreaterOrEqual(t, len(initialPage.Body), len(expectedSandboxIDs))
 
 			defer func() {
 				for i := 0; i < tt.sandboxCount; i++ {

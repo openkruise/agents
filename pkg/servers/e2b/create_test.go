@@ -57,6 +57,8 @@ import (
 	"github.com/openkruise/agents/pkg/servers/web"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/csiutils"
+	"github.com/openkruise/agents/pkg/utils/runtime"
+	testutils "github.com/openkruise/agents/test/utils"
 )
 
 type fakeQuotaManager struct {
@@ -2316,6 +2318,12 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 	controller, fc, teardown := Setup(t)
 	defer teardown()
 
+	server := testutils.NewTestRuntimeServer(testutils.TestRuntimeServerOptions{
+		RunCommandResult:      runtime.RunCommandResult{PID: 1, Exited: true},
+		RunCommandImmediately: true,
+	})
+	t.Cleanup(server.Close)
+
 	// Register a CSI driver and create a PV
 	controller.storageRegistry.RegisterProvider("test-auth-csi-driver", &storages.MountProvider{})
 	pv := &corev1.PersistentVolume{
@@ -2346,14 +2354,14 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 		Team: &models.Team{Name: "team-a"},
 	}
 
-	// Override DefaultCreateSandbox to capture annotations and simulate success
-	var capturedAnnotations map[string]string
+	// Simulate the controller publishing a ready Sandbox with a local Runtime.
 	origCreateSandbox := sandboxcr.DefaultCreateSandbox
 	sandboxcr.DefaultCreateSandbox = func(ctx context.Context, sbx *agentsv1alpha1.Sandbox, c ctrlclient.Client) (*agentsv1alpha1.Sandbox, error) {
-		capturedAnnotations = sbx.Annotations
 		if sbx.Name == "" {
 			sbx.Name = sbx.GenerateName + uuid.NewString()[:8]
 		}
+		sbx.Annotations[agentsv1alpha1.AnnotationRuntimeURL] = server.URL
+		sbx.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken] = runtime.AccessToken
 		created, err := origCreateSandbox(ctx, sbx, c)
 		if err != nil {
 			return nil, err
@@ -2423,38 +2431,34 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 		assert.Contains(t, apiErr.Message, "failed to get persistent volume object by name")
 	})
 
+	const storageAuthKey = "security.agents.kruise.io/storage-auth"
+	readClonedSandbox := func(t *testing.T) *agentsv1alpha1.Sandbox {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		resp, apiErr := controller.createSandboxWithClone(ctx, baseRequest, user, "")
+		require.Nil(t, apiErr)
+		require.Equal(t, http.StatusCreated, resp.Code)
+		require.NotNil(t, resp.Body)
+		require.NotEmpty(t, resp.Body.SandboxID)
+		return GetSandbox(t, resp.Body.SandboxID, fc)
+	}
+
 	t.Run("hook succeeds injects annotation", func(t *testing.T) {
-		capturedAnnotations = nil
 		origHook := csiutils.BuildStorageAuthAnnotation
 		csiutils.BuildStorageAuthAnnotation = func(ctx context.Context, client ctrlclient.Client, mounts []v1alpha1.CSIMountConfig) (string, string, error) {
-			return "security.agents.kruise.io/storage-auth", `[{"provider":"test"}]`, nil
+			return storageAuthKey, `[{"provider":"test"}]`, nil
 		}
 		t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = origHook })
 
-		// The clone will fail at the CSI mount step (no real agent-runtime sidecar),
-		// but the Modifier runs during sandbox creation — before CSI mount — so the
-		// annotation is already captured in DefaultCreateSandbox.
-		_, _ = controller.createSandboxWithClone(t.Context(), baseRequest, user, "")
-
-		require.NotNil(t, capturedAnnotations, "annotations should not be nil after clone with auth hook")
-		val, exists := capturedAnnotations["security.agents.kruise.io/storage-auth"]
-		assert.True(t, exists, "storage-auth annotation should be present on sandbox")
-		assert.Equal(t, `[{"provider":"test"}]`, val)
+		assert.Equal(t, `[{"provider":"test"}]`, readClonedSandbox(t).Annotations[storageAuthKey])
 	})
 
 	t.Run("hook nil does not inject annotation", func(t *testing.T) {
-		capturedAnnotations = nil
 		origHook := csiutils.BuildStorageAuthAnnotation
 		csiutils.BuildStorageAuthAnnotation = nil
 		t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = origHook })
 
-		// Same as above: clone fails at CSI mount, but Modifier has already run.
-		_, _ = controller.createSandboxWithClone(t.Context(), baseRequest, user, "")
-
-		// The storage-auth annotation should not be present
-		if capturedAnnotations != nil {
-			_, exists := capturedAnnotations["security.agents.kruise.io/storage-auth"]
-			assert.False(t, exists, "storage-auth annotation should not be present when hook is nil")
-		}
+		assert.NotContains(t, readClonedSandbox(t).Annotations, storageAuthKey)
 	})
 }

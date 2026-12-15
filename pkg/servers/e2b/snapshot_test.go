@@ -23,11 +23,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
@@ -93,8 +91,6 @@ func TestCreateSnapshot(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		// Wait for informer sync
-		time.Sleep(50 * time.Millisecond)
 		return created, nil
 	}
 	t.Cleanup(func() { sandboxcr.DefaultCreateCheckpoint = origCreateCheckpoint })
@@ -103,14 +99,6 @@ func TestCreateSnapshot(t *testing.T) {
 	claimSandbox := func(t *testing.T) string {
 		cleanup := CreateSandboxPool(t, controller, templateName, 1)
 		t.Cleanup(cleanup)
-
-		// Wait for sandbox pool to be ready
-		require.Eventually(t, func() bool {
-			list, err := controller.cache.ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{
-				Pool: templateName,
-			})
-			return err == nil && len(list) == 1
-		}, time.Second, 50*time.Millisecond)
 
 		// Claim a sandbox
 		createResp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
@@ -277,7 +265,6 @@ func TestCreateSnapshot(t *testing.T) {
 				sbx.Spec.Paused = true
 				err := fc.Update(context.Background(), sbx)
 				require.NoError(t, err)
-				time.Sleep(200 * time.Millisecond) // wait cache sync
 				return sandboxID
 			},
 			errorCode:      http.StatusBadRequest,
@@ -378,20 +365,12 @@ func TestCreateSnapshotResponseJSON(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		time.Sleep(50 * time.Millisecond)
 		return created, nil
 	}
 	t.Cleanup(func() { sandboxcr.DefaultCreateCheckpoint = origCreateCheckpoint })
 
 	cleanup := CreateSandboxPool(t, controller, templateName, 1)
 	t.Cleanup(cleanup)
-
-	require.Eventually(t, func() bool {
-		list, err := controller.cache.ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{
-			Pool: templateName,
-		})
-		return err == nil && len(list) == 1
-	}, time.Second, 50*time.Millisecond)
 
 	createResp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
 		TemplateID: templateName,
