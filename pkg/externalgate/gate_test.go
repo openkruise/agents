@@ -564,7 +564,7 @@ func TestLoadErrors(t *testing.T) {
 			expect: "invalid timeout",
 		},
 		{
-			name:   "unparseable ca pem",
+			name:   "unparsable ca pem",
 			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n  caFile: %s\n", endpoint, garbageFile),
 			expect: "no parseable certificates",
 		},

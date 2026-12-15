@@ -61,6 +61,9 @@ const (
 	DefaultMaxInflight = 64
 	// DefaultTimeout bounds a single invocation. Adapters may override it.
 	DefaultTimeout = 2 * time.Minute
+
+	schemeHTTP  = "http"
+	schemeHTTPS = "https"
 )
 
 var (
@@ -403,7 +406,7 @@ func NewRegistry(adapters []Adapter, maxInflight int64, defaultTimeout time.Dura
 // registry. A configured path must be loadable now so a broken mount or
 // config fails fast at startup instead of on the first gated sandbox.
 func Load(path string, maxInflight int64, defaultTimeout time.Duration, provider Strategy) (*Registry, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // #nosec G304 -- operator-configured path from a startup flag, not user input
 	if err != nil {
 		return nil, fmt.Errorf("failed to read callout config %q: %w", path, err)
 	}
@@ -469,7 +472,7 @@ func (ac AdapterConfig) adapter(provider Strategy) (Adapter, error) {
 		return Adapter{}, errors.New("endpoint is required")
 	}
 	u, err := url.Parse(ac.Endpoint)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+	if err != nil || (u.Scheme != schemeHTTPS && u.Scheme != schemeHTTP) || u.Host == "" {
 		return Adapter{}, fmt.Errorf("endpoint %q is not a valid http(s) URL", ac.Endpoint)
 	}
 	adapter := Adapter{Name: ac.Name, Endpoint: ac.Endpoint, ServerName: ac.ServerName}
@@ -502,31 +505,31 @@ func (ac AdapterConfig) adapter(provider Strategy) (Adapter, error) {
 }
 
 func (ac AdapterConfig) selfHostedServiceAdapter(provider Strategy) (Adapter, error) {
-	shs := ac.SelfHostedService
-	if shs == nil {
+	spec := ac.SelfHostedService
+	if spec == nil {
 		return Adapter{}, errors.New("selfHostedService is required when provider is SelfHostedService")
 	}
-	if shs.Service.Name == "" || shs.Service.Namespace == "" {
+	if spec.Service.Name == "" || spec.Service.Namespace == "" {
 		return Adapter{}, errors.New("selfHostedService.service.name and namespace are required")
 	}
-	if shs.Service.TargetPort <= 0 {
+	if spec.Service.TargetPort <= 0 {
 		return Adapter{}, errors.New("selfHostedService.service.targetPort must be positive")
 	}
-	if shs.Service.Scheme != "" && shs.Service.Scheme != "http" && shs.Service.Scheme != "https" {
-		return Adapter{}, fmt.Errorf("selfHostedService.service.scheme %q must be http or https", shs.Service.Scheme)
+	if spec.Service.Scheme != "" && spec.Service.Scheme != schemeHTTP && spec.Service.Scheme != schemeHTTPS {
+		return Adapter{}, fmt.Errorf("selfHostedService.service.scheme %q must be http or https", spec.Service.Scheme)
 	}
-	if shs.Service.Path == "" {
-		shs.Service.Path = "/api/v1/notify"
+	if spec.Service.Path == "" {
+		spec.Service.Path = "/api/v1/notify"
 	}
 	adapter := Adapter{
 		Name:       ac.Name,
-		Service:    &shs.Service,
-		ServerName: shs.ServerName,
+		Service:    &spec.Service,
+		ServerName: spec.ServerName,
 	}
 	if adapter.ServerName == "" {
 		// Certificates are verified against the service identity, not the
 		// resolved endpoint IP.
-		adapter.ServerName = fmt.Sprintf("%s.%s.svc", shs.Service.Name, shs.Service.Namespace)
+		adapter.ServerName = fmt.Sprintf("%s.%s.svc", spec.Service.Name, spec.Service.Namespace)
 	}
 	if ac.Timeout != "" {
 		timeout, err := time.ParseDuration(ac.Timeout)
@@ -536,15 +539,15 @@ func (ac AdapterConfig) selfHostedServiceAdapter(provider Strategy) (Adapter, er
 		adapter.Timeout = timeout
 	}
 	var caPEM []byte
-	if shs.CAFile != "" {
-		pemBytes, err := os.ReadFile(shs.CAFile)
+	if spec.CAFile != "" {
+		pemBytes, err := os.ReadFile(spec.CAFile)
 		if err != nil {
 			return Adapter{}, fmt.Errorf("failed to read CA file: %w", err)
 		}
 		caPEM = pemBytes
 	}
-	if shs.Auth.MTLS != nil {
-		data, err := secretData(provider, shs.Auth.MTLS.SecretRef)
+	if spec.Auth.MTLS != nil {
+		data, err := secretData(provider, spec.Auth.MTLS.SecretRef)
 		if err != nil {
 			return Adapter{}, fmt.Errorf("failed to load mTLS secret: %w", err)
 		}
@@ -561,8 +564,8 @@ func (ac AdapterConfig) selfHostedServiceAdapter(provider Strategy) (Adapter, er
 			caPEM = data["ca.crt"]
 		}
 	}
-	if len(caPEM) == 0 && shs.CASecretRef != nil {
-		data, err := secretData(provider, *shs.CASecretRef)
+	if len(caPEM) == 0 && spec.CASecretRef != nil {
+		data, err := secretData(provider, *spec.CASecretRef)
 		if err != nil {
 			return Adapter{}, fmt.Errorf("failed to load CA secret: %w", err)
 		}
@@ -574,18 +577,18 @@ func (ac AdapterConfig) selfHostedServiceAdapter(provider Strategy) (Adapter, er
 	if len(caPEM) > 0 {
 		adapter.CACertPEM = caPEM
 	}
-	if shs.Auth.Token != nil {
-		data, err := secretData(provider, shs.Auth.Token.SecretRef)
+	if spec.Auth.Token != nil {
+		data, err := secretData(provider, spec.Auth.Token.SecretRef)
 		if err != nil {
 			return Adapter{}, fmt.Errorf("failed to load token secret: %w", err)
 		}
-		keyName := shs.Auth.Token.KeyName
+		keyName := spec.Auth.Token.KeyName
 		if keyName == "" {
 			keyName = "token"
 		}
 		adapter.Token = string(data[keyName])
 		if adapter.Token == "" {
-			return Adapter{}, fmt.Errorf("token secret %s/%s has no key %q", shs.Auth.Token.SecretRef.Namespace, shs.Auth.Token.SecretRef.Name, keyName)
+			return Adapter{}, fmt.Errorf("token secret %s/%s has no key %q", spec.Auth.Token.SecretRef.Namespace, spec.Auth.Token.SecretRef.Name, keyName)
 		}
 	}
 	return adapter, nil
@@ -616,7 +619,7 @@ func buildAdapterClient(adapter Adapter, defaultTimeout time.Duration) (*adapter
 	}
 	if adapter.Service == nil {
 		u, err := url.Parse(adapter.Endpoint)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		if err != nil || (u.Scheme != schemeHTTPS && u.Scheme != schemeHTTP) || u.Host == "" {
 			return nil, fmt.Errorf("adapter %q endpoint %q is not a valid http(s) URL", adapter.Name, adapter.Endpoint)
 		}
 		if tlsCfg.ServerName == "" {
@@ -764,12 +767,13 @@ func (r *Registry) invokeService(ctx context.Context, ac *adapterClient, req Req
 		return fmt.Errorf("callout %q: service %s/%s has no ready endpoints", ac.adapter.Name, svc.Namespace, svc.Name)
 	}
 	start := r.rr.Add(1)
+	count := uint64(len(ips)) // #nosec G115 -- slice length is non-negative
 	var errs []error
-	for i := 0; i < len(ips); i++ {
-		ip := ips[(int(start)-1+i)%len(ips)]
+	for offset := uint64(0); offset < count; offset++ {
+		ip := ips[(start-1+offset)%count]
 		scheme := svc.Scheme
 		if scheme == "" {
-			scheme = "https"
+			scheme = schemeHTTPS
 		}
 		endpoint := scheme + "://" + net.JoinHostPort(ip, fmt.Sprintf("%d", svc.TargetPort)) + svc.Path
 		err := invoke(ctx, ac, endpoint, req)
