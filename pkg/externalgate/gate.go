@@ -45,6 +45,7 @@ import (
 
 	"github.com/google/uuid"
 	"golang.org/x/sync/semaphore"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/yaml"
 )
 
@@ -788,6 +789,7 @@ func (r *Registry) invokeService(ctx context.Context, ac *adapterClient, req Req
 }
 
 func invoke(ctx context.Context, ac *adapterClient, endpoint string, req Request) error {
+	logger := klog.FromContext(ctx).WithValues("adapter", ac.adapter.Name, "endpoint", endpoint)
 	bodyReq := req
 	bodyReq.Parameters = nil
 	body, err := json.Marshal(bodyReq)
@@ -804,15 +806,23 @@ func invoke(ctx context.Context, ac *adapterClient, endpoint string, req Request
 		httpReq.Header.Set("Authorization", "Bearer "+ac.adapter.Token)
 	}
 
+	// The full request/response exchange is logged on every outcome so gate
+	// calls are auditable end to end. The wire body is logged verbatim (the
+	// Authorization header never is).
+	logger.Info("external callout request", "body", string(body))
+	start := time.Now()
 	resp, err := ac.client.Do(httpReq)
 	if err != nil {
+		logger.Error(err, "external callout transport failed", "cost", time.Since(start))
 		return &transientError{err: fmt.Errorf("callout %q: request failed: %w", ac.adapter.Name, err)}
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if err != nil {
+		logger.Error(err, "external callout read response failed", "status", resp.StatusCode, "cost", time.Since(start))
 		return &transientError{err: fmt.Errorf("callout %q: failed to read response: %w", ac.adapter.Name, err)}
 	}
+	logger.Info("external callout response", "status", resp.StatusCode, "body", string(respBody), "cost", time.Since(start))
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var parsed struct {
