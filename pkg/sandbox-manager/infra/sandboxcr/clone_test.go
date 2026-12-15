@@ -472,12 +472,12 @@ func TestNewSandboxFromTemplate_PreservesExternalCallout(t *testing.T) {
 	mkTemplate := func(annotations map[string]string) *v1alpha1.SandboxTemplate {
 		return &v1alpha1.SandboxTemplate{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "checkpoint-template",
-				Namespace: "default",
+				Name:        "checkpoint-template",
+				Namespace:   "default",
+				Annotations: annotations,
 			},
 			Spec: v1alpha1.SandboxTemplateSpec{
 				Template: &corev1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{Annotations: annotations},
 					Spec: corev1.PodSpec{
 						Containers: []corev1.Container{{Name: "runtime", Image: "nginx:old"}},
 					},

@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"flag"
+	"fmt"
 	"net/http"         // Added for pprof server
 	_ "net/http/pprof" // #nosec -- intentional pprof endpoint for diagnostics
 	"os"
@@ -104,6 +105,7 @@ func main() {
 	var runtimeClientCertDir string
 	var templateBuildTimeout time.Duration
 	var externalCalloutConfigPath string
+	var externalCalloutDynamicConfig string
 	var externalCalloutMaxInflight int64
 	var externalCalloutTimeout time.Duration
 	var peerSelector string
@@ -158,8 +160,13 @@ func main() {
 
 	flag.StringVar(&externalCalloutConfigPath, "external-callout-config", "",
 		"Path to the external callout adapter config file (YAML/JSON). When set, sandboxes stamped with "+
-			"the external-callout annotation wait for the adapter's synchronous approval before each CSI "+
-			"re-mount; empty disables the gate.")
+			"the external-sandbox-webhook annotation wait for the adapter's synchronous approval before "+
+			"each CSI re-mount; empty disables the gate.")
+	flag.StringVar(&externalCalloutDynamicConfig, "external-callout-dynamic-configmap", "",
+		"Tenant ConfigMap reference (namespace/name:key) holding the external callout adapter registry "+
+			"(dynamicConfig form, TTL re-read). Fill as e.g. sandbox-system/external-sandbox-webhook-adapters:adapters.yaml. "+
+			"The referenced ConfigMap and Secrets are read through the controller's cluster client on every "+
+			"invocation. Used when --external-callout-config is empty.")
 	flag.Int64Var(&externalCalloutMaxInflight, "external-callout-max-inflight", externalgate.DefaultMaxInflight,
 		"Maximum in-flight external callout invocations across the controller. Bounds the reconcile "+
 			"workers a stampede of concurrent sandbox wakes can occupy.")
@@ -443,7 +450,8 @@ func main() {
 	// the first gated sandbox re-mount.
 	var externalGateRegistry *externalgate.Registry
 	if externalCalloutConfigPath != "" {
-		externalGateRegistry, err = externalgate.Load(externalCalloutConfigPath, externalCalloutMaxInflight, externalCalloutTimeout)
+		strategy := &adapterStrategy{client: mgr.GetClient()}
+		externalGateRegistry, err = externalgate.Load(externalCalloutConfigPath, externalCalloutMaxInflight, externalCalloutTimeout, strategy)
 		if err != nil {
 			setupLog.Error(err, "unable to load external callout registry", "path", externalCalloutConfigPath)
 			os.Exit(1)
@@ -451,8 +459,29 @@ func main() {
 		setupLog.Info("external callout gate enabled",
 			"path", externalCalloutConfigPath, "adapters", externalGateRegistry.Len(),
 			"maxInflight", externalCalloutMaxInflight, "timeout", externalCalloutTimeout)
+		if ns, name, key, ok := externalGateRegistry.DynamicSource(); ok {
+			setupLog.Info("external callout adapters loaded dynamically from tenant ConfigMap",
+				"configMapRef", ns+"/"+name+":"+key)
+		}
+	} else if externalCalloutDynamicConfig != "" {
+		ref, err := parseExternalCalloutDynamicConfigMap(externalCalloutDynamicConfig)
+		if err != nil {
+			setupLog.Error(err, "invalid --external-callout-dynamic-configmap")
+			os.Exit(1)
+		}
+		strategy := &adapterStrategy{client: mgr.GetClient()}
+		externalGateRegistry, err = externalgate.LoadConfig(externalgate.Config{
+			DynamicConfig: &externalgate.DynamicConfigConfig{ConfigMapRef: *ref},
+		}, externalCalloutMaxInflight, externalCalloutTimeout, strategy)
+		if err != nil {
+			setupLog.Error(err, "unable to load external callout registry", "configMapRef", externalCalloutDynamicConfig)
+			os.Exit(1)
+		}
+		setupLog.Info("external callout gate enabled",
+			"configMapRef", externalCalloutDynamicConfig, "adapters", externalGateRegistry.Len(),
+			"maxInflight", externalCalloutMaxInflight, "timeout", externalCalloutTimeout)
 	} else {
-		setupLog.Info("external callout gate disabled, no --external-callout-config provided")
+		setupLog.Info("external callout gate disabled, no --external-callout-config or --external-callout-dynamic-configmap provided")
 	}
 
 	ctx, cancelRun := context.WithCancel(ctrl.SetupSignalHandler())
@@ -562,4 +591,18 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// parseExternalCalloutDynamicConfigMap parses the --external-callout-dynamic-configmap
+// reference in the namespace/name:key form.
+func parseExternalCalloutDynamicConfigMap(raw string) (*externalgate.ConfigMapRef, error) {
+	rest, key, ok := strings.Cut(raw, ":")
+	if !ok || strings.TrimSpace(key) == "" {
+		return nil, fmt.Errorf("want namespace/name:key, got %q", raw)
+	}
+	namespace, name, ok := strings.Cut(rest, "/")
+	if !ok || strings.TrimSpace(namespace) == "" || strings.TrimSpace(name) == "" {
+		return nil, fmt.Errorf("want namespace/name:key, got %q", raw)
+	}
+	return &externalgate.ConfigMapRef{Namespace: strings.TrimSpace(namespace), Name: strings.TrimSpace(name), Key: strings.TrimSpace(key)}, nil
 }

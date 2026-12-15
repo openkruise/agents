@@ -73,7 +73,6 @@ func TestWaitExternalCallout(t *testing.T) {
 		nilRegistry bool
 		expectError string
 		expectCalls int32
-		wantParams  map[string]string
 	}{
 		{
 			name:     "webhook not armed - gate skipped",
@@ -93,13 +92,12 @@ func TestWaitExternalCallout(t *testing.T) {
 			expectCalls: 1,
 		},
 		{
-			name: "tenant network parameters forwarded to the external component",
+			name: "tenant network parameters stay reserved and are not sent yet",
 			box: newBox(true, false, map[string]string{
 				v1alpha1.NetworkAnnotationPrefix + "extra-security-group-ids": "sg-abc123",
 			}),
 			approved:    true,
 			expectCalls: 1,
-			wantParams:  map[string]string{"extra-security-group-ids": "sg-abc123"},
 		},
 		{
 			name:        "declined",
@@ -169,7 +167,7 @@ func TestWaitExternalCallout(t *testing.T) {
 					Name:     adapterName,
 					Endpoint: srv.URL + "/api/v1/notify",
 					Timeout:  5 * time.Second,
-				}}, externalgate.DefaultMaxInflight, externalgate.DefaultTimeout)
+				}}, externalgate.DefaultMaxInflight, externalgate.DefaultTimeout, nil)
 				require.NoError(t, err)
 			}
 
@@ -186,10 +184,7 @@ func TestWaitExternalCallout(t *testing.T) {
 				assert.Equal(t, "uid-1", body.ID)
 				assert.Equal(t, "default", body.Namespace)
 				assert.NotEmpty(t, body.RequestID)
-			}
-			if tt.wantParams != nil {
-				require.Len(t, bodies, 1)
-				assert.Equal(t, tt.wantParams, bodies[0].Parameters)
+				assert.Nil(t, body.Parameters, "parameters are protocol-reserved, not sent in phase 1")
 			}
 		})
 	}

@@ -32,8 +32,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,7 +131,7 @@ func testRegistry(t *testing.T, ca *testCA, srv *httptest.Server, maxInflight in
 	for _, opt := range opts {
 		opt(&adapter)
 	}
-	reg, err := NewRegistry([]Adapter{adapter}, maxInflight, DefaultTimeout)
+	reg, err := NewRegistry([]Adapter{adapter}, maxInflight, DefaultTimeout, nil)
 	require.NoError(t, err)
 	return reg
 }
@@ -245,6 +249,24 @@ func TestRegistryInvoke(t *testing.T) {
 		assert.Equal(t, []string{"application/json", "application/json"}, contentTypes)
 	})
 
+	t.Run("tenant parameters never ride the wire", func(t *testing.T) {
+		srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if _, ok := body["parameters"]; ok {
+				t.Error("parameters must be omitted from the wire body")
+			}
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","approved":true}`))
+		})
+		reg := testRegistry(t, ca, srv, 2, 5*time.Second)
+		req := req
+		req.Parameters = map[string]string{"extra-security-group-ids": "sg-1"}
+		require.NoError(t, reg.Invoke(t.Context(), "test-adapter", req))
+	})
+
 	t.Run("declined", func(t *testing.T) {
 		srv := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -344,11 +366,11 @@ func TestRegistryInvoke(t *testing.T) {
 		}()
 		<-entered
 
-		// No slot is free: the invoke fails immediately with a sentinel so
-		// callers requeue instead of blocking a worker on the semaphore.
-		err := reg.Invoke(context.Background(), "test-adapter", req)
+		shortCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		err := reg.Invoke(shortCtx, "test-adapter", req)
 		require.Error(t, err)
-		assert.True(t, errors.Is(err, ErrInFlightLimit))
+		assert.Contains(t, err.Error(), "in-flight limit")
 
 		close(release)
 		require.NoError(t, <-firstDone)
@@ -409,7 +431,7 @@ adapters:
 	configPath := filepath.Join(t.TempDir(), "callout.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte(fmt.Sprintf(configTemplate, srv.URL, caFile, certFile, keyFile)), 0o600))
 
-	reg, err := Load(configPath, 8, time.Minute)
+	reg, err := Load(configPath, 8, time.Minute, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, reg.Len())
 	require.NoError(t, reg.Invoke(t.Context(), "suite", Request{Name: "sbx", ID: "uid", Namespace: "ns"}))
@@ -430,14 +452,8 @@ func TestLoadErrors(t *testing.T) {
 	require.NoError(t, os.WriteFile(caFile, ca.certPEM, 0o600))
 	garbageFile := filepath.Join(t.TempDir(), "garbage.pem")
 	require.NoError(t, os.WriteFile(garbageFile, []byte("not a pem"), 0o600))
-	clientCert := ca.issue(t, "error-test-client", x509.ExtKeyUsageClientAuth)
-	certFile := filepath.Join(t.TempDir(), "client.crt")
-	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientCert.Certificate[0]}), 0o600))
-	keyFile := filepath.Join(t.TempDir(), "client.key")
-	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: clientKeyDER(t, clientCert)}), 0o600))
 
 	const endpoint = "https://suite.sandbox-system.svc.cluster.local:8443/api/v1/notify"
-	certs := fmt.Sprintf("\n  certFile: %s\n  keyFile: %s\n", certFile, keyFile)
 
 	tests := []struct {
 		name   string
@@ -456,42 +472,32 @@ func TestLoadErrors(t *testing.T) {
 		},
 		{
 			name:   "duplicate adapter names",
-			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s%s- name: suite\n  endpoint: %s%s", endpoint, certs, endpoint, certs),
+			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n- name: suite\n  endpoint: %s\n", endpoint, endpoint),
 			expect: "duplicate callout adapter name",
 		},
 		{
 			name:   "missing name",
-			config: fmt.Sprintf("adapters:\n- endpoint: %s%s", endpoint, certs),
+			config: fmt.Sprintf("adapters:\n- endpoint: %s\n", endpoint),
 			expect: "name is required",
 		},
 		{
 			name:   "bad endpoint",
 			config: "adapters:\n- name: suite\n  endpoint: not-a-url\n",
-			expect: "not a valid https URL",
-		},
-		{
-			name:   "http endpoint rejected",
-			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: http://suite.sandbox-system.svc.cluster.local:8080/api/v1/notify%s", certs),
-			expect: "not a valid https URL",
-		},
-		{
-			name:   "missing client certificate",
-			config: "adapters:\n- name: suite\n  endpoint: " + endpoint + "\n",
-			expect: "certFile and keyFile are required for client authentication",
+			expect: "not a valid http(s) URL",
 		},
 		{
 			name:   "cert without key",
-			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n  certFile: %s\n", endpoint, certFile),
-			expect: "certFile and keyFile are required for client authentication",
+			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n  certFile: %s\n", endpoint, caFile),
+			expect: "certFile and keyFile must be provided together",
 		},
 		{
 			name:   "bad timeout",
-			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s%s  timeout: not-a-duration\n", endpoint, certs),
+			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n  timeout: not-a-duration\n", endpoint),
 			expect: "invalid timeout",
 		},
 		{
-			name:   "unparsable ca pem",
-			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n  caFile: %s%s", endpoint, garbageFile, certs),
+			name:   "unparseable ca pem",
+			config: fmt.Sprintf("adapters:\n- name: suite\n  endpoint: %s\n  caFile: %s\n", endpoint, garbageFile),
 			expect: "no parseable certificates",
 		},
 	}
@@ -501,7 +507,7 @@ func TestLoadErrors(t *testing.T) {
 			if tt.config != "" {
 				require.NoError(t, os.WriteFile(path, []byte(tt.config), 0o600))
 			}
-			_, err := Load(path, 8, time.Minute)
+			_, err := Load(path, 8, time.Minute, nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.expect)
 		})
@@ -528,7 +534,7 @@ func TestRegistryWithServerNameOverride(t *testing.T) {
 			ServerName: serverName,
 			CACertPEM:  ca.certPEM,
 			ClientCert: clientCert,
-		}}, 2, DefaultTimeout)
+		}}, 2, DefaultTimeout, nil)
 		require.NoError(t, err)
 		return reg
 	}
@@ -537,4 +543,378 @@ func TestRegistryWithServerNameOverride(t *testing.T) {
 	err := mkRegistry("wrong-name.example.com").Invoke(t.Context(), "suite", Request{Name: "sbx", ID: "uid", Namespace: "ns"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "request failed")
+}
+
+type fakeStrategy struct {
+	ips        []string
+	secrets    map[string]map[string][]byte
+	secretErr  error
+	configMaps map[string]map[string]string
+}
+
+func (f *fakeStrategy) ResolveEndpoints(_ context.Context, _, _ string) ([]string, error) {
+	return f.ips, nil
+}
+
+func (f *fakeStrategy) SecretData(_ context.Context, namespace, name string) (map[string][]byte, error) {
+	return f.secrets[namespace+"/"+name], f.secretErr
+}
+
+func (f *fakeStrategy) ConfigMapData(_ context.Context, namespace, name, key string) (string, error) {
+	raw, ok := f.configMaps[namespace+"/"+name][key]
+	if !ok {
+		return "", fmt.Errorf("get configmap %s/%s: missing key %q", namespace, name, key)
+	}
+	return raw, nil
+}
+
+// newPlainTLSServer serves over TLS without client authentication, using the
+// test CA so adapters can pin it via CACertPEM with the IP SAN.
+func newPlainTLSServer(t *testing.T, ca *testCA, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	serverCert := ca.issue(t, "service test server", x509.ExtKeyUsageServerAuth)
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{*serverCert}, MinVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func addrOf(t *testing.T, srv *httptest.Server) string {
+	t.Helper()
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	return u.Hostname()
+}
+
+func portOf(t *testing.T, srv *httptest.Server) int32 {
+	t.Helper()
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	_, port, err := net.SplitHostPort(u.Host)
+	require.NoError(t, err)
+	p, err := strconv.Atoi(port)
+	require.NoError(t, err)
+	return int32(p)
+}
+
+func TestRegistryInvokeService(t *testing.T) {
+	ca := newTestCA(t)
+	req := Request{Name: "sbx-1", ID: "uid-1", Namespace: "ns-1"}
+	newRegistry := func(t *testing.T, strategy *fakeStrategy, srv *httptest.Server, adapter Adapter) *Registry {
+		t.Helper()
+		adapter.Name = DefaultAdapterName
+		adapter.Service = &ServiceRef{
+			Namespace:  "sandbox-system",
+			Name:       "external-sandbox-webhook",
+			Path:       "/api/v1/notify",
+			TargetPort: portOf(t, srv),
+		}
+		adapter.ServerName = "127.0.0.1"
+		adapter.CACertPEM = ca.certPEM
+		reg, err := NewRegistry([]Adapter{adapter}, 2, 5*time.Second, strategy)
+		require.NoError(t, err)
+		return reg
+	}
+
+	t.Run("transient failure rolls over to the next endpoint", func(t *testing.T) {
+		// All endpoints of one service share a single targetPort, so model the
+		// rollover loop with one listener that fails the first attempt and
+		// succeeds on the next: the transient outcome must make the loop try
+		// the next endpoint instead of giving up.
+		var calls atomic.Int32
+		srv := newPlainTLSServer(t, ca, func(w http.ResponseWriter, _ *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","approved":true}`))
+		})
+		ip := addrOf(t, srv)
+		strategy := &fakeStrategy{ips: []string{ip, ip}}
+		reg := newRegistry(t, strategy, srv, Adapter{})
+		require.NoError(t, reg.Invoke(t.Context(), DefaultAdapterName, req))
+		assert.Equal(t, int32(2), calls.Load())
+	})
+
+	t.Run("refusal is definitive and does not roll over", func(t *testing.T) {
+		var declined, unused atomic.Int32
+		declineSrv := newPlainTLSServer(t, ca, func(w http.ResponseWriter, _ *http.Request) {
+			declined.Add(1)
+			_, _ = w.Write([]byte(`{"code":40001,"message":"declined","approved":false}`))
+		})
+		unusedSrv := newPlainTLSServer(t, ca, func(w http.ResponseWriter, _ *http.Request) {
+			unused.Add(1)
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","approved":true}`))
+		})
+		strategy := &fakeStrategy{ips: []string{addrOf(t, declineSrv), addrOf(t, unusedSrv)}}
+		reg := newRegistry(t, strategy, declineSrv, Adapter{})
+		err := reg.Invoke(t.Context(), DefaultAdapterName, req)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrNotApproved))
+		assert.Equal(t, int32(1), declined.Load())
+		assert.Zero(t, unused.Load())
+	})
+
+	t.Run("all endpoints transiently failing aggregates", func(t *testing.T) {
+		s1 := newPlainTLSServer(t, ca, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+		s2 := newPlainTLSServer(t, ca, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+		strategy := &fakeStrategy{ips: []string{addrOf(t, s1), addrOf(t, s2)}}
+		reg := newRegistry(t, strategy, s1, Adapter{})
+		err := reg.Invoke(t.Context(), DefaultAdapterName, req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "all 2 endpoints failed")
+	})
+
+	t.Run("no ready endpoints", func(t *testing.T) {
+		srv := newPlainTLSServer(t, ca, func(w http.ResponseWriter, _ *http.Request) {
+			t.Error("must not be called")
+		})
+		strategy := &fakeStrategy{}
+		reg := newRegistry(t, strategy, srv, Adapter{})
+		err := reg.Invoke(t.Context(), DefaultAdapterName, req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "has no ready endpoints")
+	})
+
+	t.Run("bearer token rides every attempt", func(t *testing.T) {
+		var got atomic.Value
+		srv := newPlainTLSServer(t, ca, func(w http.ResponseWriter, r *http.Request) {
+			got.Store(r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","approved":true}`))
+		})
+		strategy := &fakeStrategy{ips: []string{addrOf(t, srv)}}
+		reg := newRegistry(t, strategy, srv, Adapter{Token: "test-bearer"})
+		require.NoError(t, reg.Invoke(t.Context(), DefaultAdapterName, req))
+		assert.Equal(t, "Bearer test-bearer", got.Load())
+	})
+}
+
+func TestRegistryDynamicConfig(t *testing.T) {
+	oldTTL := DynamicConfigTTL
+	DynamicConfigTTL = 10 * time.Millisecond
+	t.Cleanup(func() { DynamicConfigTTL = oldTTL })
+
+	var approved atomic.Bool
+	approved.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if approved.Load() {
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","approved":true}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":40001,"message":"declined","approved":false}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	adapters := fmt.Sprintf("adapters:\n- name: %s\n  endpoint: %s/api/v1/notify\n", DefaultAdapterName, srv.URL)
+	cfg := `dynamicConfig:
+  configMapRef:
+    namespace: tenant-ns
+    name: gate-adapters
+    key: adapters.yaml
+defaults:
+  timeout: 5s
+`
+	path := filepath.Join(t.TempDir(), "callout.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(cfg), 0o600))
+	strategy := &fakeStrategy{configMaps: map[string]map[string]string{
+		"tenant-ns/gate-adapters": {"adapters.yaml": adapters},
+	}}
+	reg, err := Load(path, 8, time.Minute, strategy)
+	require.NoError(t, err)
+	ns, name, key, ok := reg.DynamicSource()
+	require.True(t, ok)
+	assert.Equal(t, "tenant-ns/gate-adapters:adapters.yaml", ns+"/"+name+":"+key)
+
+	req := Request{Name: "sbx-1", ID: "uid-1", Namespace: "ns-1"}
+	require.NoError(t, reg.Invoke(t.Context(), DefaultAdapterName, req))
+
+	// A tenant edit flips the verdict once the TTL expires, without a restart.
+	approved.Store(false)
+	require.Eventually(t, func() bool {
+		return errors.Is(reg.Invoke(t.Context(), DefaultAdapterName, req), ErrNotApproved)
+	}, time.Second, 5*time.Millisecond)
+
+	// A missing ConfigMap surfaces before any adapter lookup.
+	strategy.configMaps = nil
+	require.Eventually(t, func() bool {
+		return strings.Contains(reg.Invoke(t.Context(), DefaultAdapterName, req).Error(), "unavailable")
+	}, time.Second, 5*time.Millisecond)
+
+	// An empty registry cannot approve: the well-known name must exist.
+	strategy.configMaps = map[string]map[string]string{
+		"tenant-ns/gate-adapters": {"adapters.yaml": "adapters: []\n"},
+	}
+	require.Eventually(t, func() bool {
+		err := reg.Invoke(t.Context(), DefaultAdapterName, req)
+		return errors.Is(err, ErrAdapterNotFound)
+	}, time.Second, 5*time.Millisecond)
+}
+
+func TestAdapterConfigSelfHostedService(t *testing.T) {
+	ca := newTestCA(t)
+	clientCert := ca.issue(t, "self-hosted client", x509.ExtKeyUsageClientAuth)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientCert.Certificate[0]})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: clientKeyDER(t, clientCert)})
+	config := fmt.Sprintf(`
+adapters:
+- name: securitygroup
+  provider: SelfHostedService
+  selfHostedService:
+    service:
+      namespace: sandbox-system
+      name: external-sandbox-webhook
+      path: /api/v1/notify
+      targetPort: 8080
+    auth:
+      token:
+        secretRef: {name: suite-token, namespace: sandbox-system}
+        keyName: token
+      mtls:
+        secretRef: {name: suite-certs, namespace: sandbox-system}
+  timeout: 30s
+`)
+	path := filepath.Join(t.TempDir(), "callout.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+	strategy := &fakeStrategy{secrets: map[string]map[string][]byte{
+		"sandbox-system/suite-token": {"token": []byte("bearer-123")},
+		"sandbox-system/suite-certs": {"ca.crt": ca.certPEM, "client.crt": certPEM, "client.key": keyPEM},
+	}}
+	reg, err := Load(path, 8, time.Minute, strategy)
+	require.NoError(t, err)
+	adapter, ok := reg.Lookup(DefaultAdapterName)
+	require.True(t, ok)
+	assert.Equal(t, "sandbox-system", adapter.Service.Namespace)
+	assert.Equal(t, "external-sandbox-webhook", adapter.Service.Name)
+	assert.Equal(t, "/api/v1/notify", adapter.Service.Path)
+	assert.Equal(t, int32(8080), adapter.Service.TargetPort)
+	assert.Equal(t, "external-sandbox-webhook.sandbox-system.svc", adapter.ServerName)
+	assert.Equal(t, "bearer-123", adapter.Token)
+	require.NotNil(t, adapter.ClientCert)
+
+	t.Run("missing service identity fails", func(t *testing.T) {
+		cfg := `adapters:
+- name: securitygroup
+  provider: SelfHostedService
+  selfHostedService:
+    service: {namespace: sandbox-system}
+`
+		p := filepath.Join(t.TempDir(), "callout.yaml")
+		require.NoError(t, os.WriteFile(p, []byte(cfg), 0o600))
+		_, err := Load(p, 8, time.Minute, strategy)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "service.name and namespace are required")
+	})
+}
+
+func TestAdapterConfigTokenOnly(t *testing.T) {
+	config := `adapters:
+- name: securitygroup
+  provider: SelfHostedService
+  selfHostedService:
+    service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443}
+    auth:
+      token:
+        secretRef: {name: suite-token, namespace: sandbox-system}
+`
+	path := filepath.Join(t.TempDir(), "callout.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+	strategy := &fakeStrategy{secrets: map[string]map[string][]byte{
+		"sandbox-system/suite-token": {"token": []byte("plain-bearer")},
+	}}
+	reg, err := Load(path, 8, time.Minute, strategy)
+	require.NoError(t, err)
+	adapter, ok := reg.Lookup(DefaultAdapterName)
+	require.True(t, ok)
+	assert.Equal(t, "plain-bearer", adapter.Token, "keyName defaults to token")
+	assert.Nil(t, adapter.ClientCert)
+
+	t.Run("custom keyName", func(t *testing.T) {
+		cfg := `adapters:
+- name: securitygroup
+  provider: SelfHostedService
+  selfHostedService:
+    service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443}
+    auth:
+      token:
+        secretRef: {name: suite-token, namespace: sandbox-system}
+        keyName: access-token
+`
+		p := filepath.Join(t.TempDir(), "callout.yaml")
+		require.NoError(t, os.WriteFile(p, []byte(cfg), 0o600))
+		sp := &fakeStrategy{secrets: map[string]map[string][]byte{
+			"sandbox-system/suite-token": {"token": []byte("plain-bearer"), "access-token": []byte("named-bearer")},
+		}}
+		g, err := Load(p, 8, time.Minute, sp)
+		require.NoError(t, err)
+		got, ok := g.Lookup(DefaultAdapterName)
+		require.True(t, ok)
+		assert.Equal(t, "named-bearer", got.Token)
+	})
+
+	t.Run("missing key fails", func(t *testing.T) {
+		cfg := `adapters:
+- name: securitygroup
+  provider: SelfHostedService
+  selfHostedService:
+    service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443}
+    auth:
+      token:
+        secretRef: {name: suite-token, namespace: sandbox-system}
+        keyName: absent
+`
+		p := filepath.Join(t.TempDir(), "callout.yaml")
+		require.NoError(t, os.WriteFile(p, []byte(cfg), 0o600))
+		sp := &fakeStrategy{secrets: map[string]map[string][]byte{
+			"sandbox-system/suite-token": {"token": []byte("plain-bearer")},
+		}}
+		_, err := Load(p, 8, time.Minute, sp)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `has no key "absent"`)
+	})
+
+	t.Run("caSecretRef pins the server without client certs", func(t *testing.T) {
+		ca := newTestCA(t)
+		cfg := `adapters:
+- name: securitygroup
+  provider: SelfHostedService
+  selfHostedService:
+    service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443}
+    caSecretRef: {name: suite-ca, namespace: sandbox-system}
+    auth:
+      token:
+        secretRef: {name: suite-token, namespace: sandbox-system}
+`
+		p := filepath.Join(t.TempDir(), "callout.yaml")
+		require.NoError(t, os.WriteFile(p, []byte(cfg), 0o600))
+		sp := &fakeStrategy{secrets: map[string]map[string][]byte{
+			"sandbox-system/suite-token": {"token": []byte("plain-bearer")},
+			"sandbox-system/suite-ca":    {"ca.crt": ca.certPEM},
+		}}
+		reg, err := Load(p, 8, time.Minute, sp)
+		require.NoError(t, err)
+		adapter, ok := reg.Lookup(DefaultAdapterName)
+		require.True(t, ok)
+		assert.Equal(t, "plain-bearer", adapter.Token)
+		assert.Equal(t, ca.certPEM, adapter.CACertPEM)
+		assert.Nil(t, adapter.ClientCert)
+
+		t.Run("CA secret missing ca.crt fails", func(t *testing.T) {
+			cfg := `adapters:
+- name: securitygroup
+  provider: SelfHostedService
+  selfHostedService:
+    service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443}
+    caSecretRef: {name: suite-ca, namespace: sandbox-system}
+`
+			p := filepath.Join(t.TempDir(), "callout.yaml")
+			require.NoError(t, os.WriteFile(p, []byte(cfg), 0o600))
+			empty := &fakeStrategy{secrets: map[string]map[string][]byte{
+				"sandbox-system/suite-ca": {"other": []byte("not-a-ca")},
+			}}
+			_, err := Load(p, 8, time.Minute, empty)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "CA secret must contain ca.crt")
+		})
+	})
 }

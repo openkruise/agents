@@ -44,7 +44,6 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
-	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
@@ -271,26 +270,6 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	}()
 	log.Info("sandbox picked", "sandbox", klog.KObj(sbx.Sandbox), "lockType", lockType)
 
-	// External gate feasibility: when the picked sandbox is stamped with an
-	// external callout adapter, verify the caller can serve it BEFORE
-	// modifying or locking the instance. A missing registry or unknown
-	// adapter is a configuration problem: fail terminally now instead of
-	// burning pool instances one by one on every attempt.
-	if sbx != nil && sbx.Sandbox != nil {
-		if adapterName := sbx.Sandbox.Annotations[v1alpha1.AnnotationExternalCallout]; adapterName != "" {
-			if opts.ExternalGate == nil {
-				err = fmt.Errorf("%w: sandbox requires external callout %q but no callout registry is configured", externalgate.ErrRegistryNotConfigured, adapterName)
-				log.Error(err, "external gate cannot run for picked sandbox")
-				return
-			}
-			if !opts.ExternalGate.HasAdapter(adapterName) {
-				err = fmt.Errorf("%w: %q", externalgate.ErrAdapterNotFound, adapterName)
-				log.Error(err, "external gate adapter unavailable for picked sandbox")
-				return
-			}
-		}
-	}
-
 	if lockType == LockTypeCreate && createLimiter != nil {
 		if !createLimiter.Allow() {
 			err = NoAvailableError(opts.Template, "sandbox creation is not allowed by rate limiter")
@@ -492,17 +471,12 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 		metrics.Total += metrics.TrafficToken
 	}
 
-	// External callout gate: the sandbox annotation alone arms it — whenever
-	// the claimed sandbox is stamped with an external callout adapter (via its
-	// template), the claim waits for the adapter's synchronous approval,
-	// mounts or not, mirroring the sandbox controller's post-recreation gate.
-	// Runtime failures are retriable so the claim machinery retries within
-	// the claim timeout while the external task converges; configuration
-	// problems (missing registry, unknown adapter) fail terminally.
+	// External callout gate: the external-sandbox-webhook trigger alone arms
+	// it — the claimed sandbox waits for the securitygroup adapter's
+	// synchronous approval, mounts or not, mirroring the sandbox controller's
+	// post-recreation gate. A failure is retriable so the claim machinery
+	// retries within the claim timeout while the external task converges.
 	if err := waitExternalCallout(ctx, sbx.Sandbox, opts.ExternalGate); err != nil {
-		if errors.Is(err, externalgate.ErrRegistryNotConfigured) || errors.Is(err, externalgate.ErrAdapterNotFound) {
-			return fmt.Errorf("external callout cannot run: %w", err)
-		}
 		log.Error(err, "external callout did not approve, claim blocked")
 		return RetriableError{Message: fmt.Sprintf("external callout failed: %s", err)}
 	}

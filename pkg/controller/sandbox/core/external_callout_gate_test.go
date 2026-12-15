@@ -203,7 +203,7 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 					Name:     adapterName,
 					Endpoint: srv.URL + "/api/v1/notify",
 					Timeout:  5 * time.Second,
-				}}, externalgate.DefaultMaxInflight, externalgate.DefaultTimeout)
+				}}, externalgate.DefaultMaxInflight, externalgate.DefaultTimeout, nil)
 				require.NoError(t, err)
 			}
 
