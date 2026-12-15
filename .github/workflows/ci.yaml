@@ -74,8 +74,12 @@ jobs:
       - name: Resolve golangci-lint Version
         # Read the pin from the Makefile so this workflow and `make lint` cannot
         # drift to different binaries. Must run after Setup Go: parsing the
-        # Makefile shells out to `go env`.
-        run: echo "GOLANGCI_VERSION=$(make -s golangci-lint-version)" >> "$GITHUB_ENV"
+        # Makefile shells out to `go env`. Assign before echoing so `bash -e`
+        # fails the step if make fails; inside an echo argument the failure
+        # would be swallowed and the version would silently be empty.
+        run: |
+          v=$(make -s golangci-lint-version)
+          echo "GOLANGCI_VERSION=$v" >> "$GITHUB_ENV"
       - name: Code generate
         run: |
           make generate
