@@ -26,7 +26,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/openkruise/agents/pkg/cache"
-	"github.com/openkruise/agents/pkg/identity"
 	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/utils/timeout"
@@ -122,14 +121,15 @@ type GetSandboxOptions struct {
 	SandboxID string
 }
 
-// IssueTrafficAccessTokenOptions identifies a Sandbox and carries the
-// manager-resolved issuance policy. Validate is invoked against both fresh
-// observations surrounding the external provider call.
+// IssueTrafficAccessTokenOptions binds issuance to the Sandbox returned by
+// the original authorized lookup. Within that lookup's namespace scope, Infra
+// verifies the same instance before and after issuance and passes each
+// observation to Validate for the Manager's policy checks.
 type IssueTrafficAccessTokenOptions struct {
-	Namespace    string
-	SandboxID    string
-	TokenOptions identity.TokenOptions
-	Validate     func(Sandbox) error
+	Sandbox           Sandbox
+	Namespace         string
+	RequestedValidity time.Duration
+	Validate          func(Sandbox) error
 }
 
 // TrafficAccessToken is a transient token returned by an issuance operation.
