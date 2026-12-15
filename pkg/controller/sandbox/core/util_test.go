@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -805,8 +806,11 @@ func TestEnsureStopPaused(t *testing.T) {
 		deleteErr       error
 		wantErr         bool
 		wantDeleteCalls int
-		wantPodGone     bool
-		validate        func(*testing.T, *agentsv1alpha1.SandboxStatus)
+		// wantGracePeriodSeconds is the GracePeriodSeconds of the delete, checked
+		// when wantDeleteCalls is non-zero; nil means the Pod's own value applies.
+		wantGracePeriodSeconds *int64
+		wantPodGone            bool
+		validate               func(*testing.T, *agentsv1alpha1.SandboxStatus)
 	}{
 		{
 			name: "pod gone - pause completed with success reason",
@@ -843,9 +847,10 @@ func TestEnsureStopPaused(t *testing.T) {
 			},
 		},
 		{
-			name: "pod alive - delete issued",
+			name: "pod alive - delete issued with the pod's grace period",
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
+				Spec:       corev1.PodSpec{TerminationGracePeriodSeconds: ptr.To(int64(30))},
 			},
 			seedPod:         true,
 			wantDeleteCalls: 1,
@@ -858,31 +863,79 @@ func TestEnsureStopPaused(t *testing.T) {
 			},
 		},
 		{
+			name: "pod grace period at the minimum - pod's grace period used",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
+				Spec:       corev1.PodSpec{TerminationGracePeriodSeconds: ptr.To(int64(5))},
+			},
+			seedPod:         true,
+			wantDeleteCalls: 1,
+			wantPodGone:     true,
+		},
+		{
+			name: "pod grace period below the minimum - minimum used",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
+				Spec:       corev1.PodSpec{TerminationGracePeriodSeconds: ptr.To(int64(1))},
+			},
+			seedPod:                true,
+			wantDeleteCalls:        1,
+			wantGracePeriodSeconds: ptr.To(int64(5)),
+			wantPodGone:            true,
+		},
+		{
+			name: "pod grace period zero - minimum used",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
+				Spec:       corev1.PodSpec{TerminationGracePeriodSeconds: ptr.To(int64(0))},
+			},
+			seedPod:                true,
+			wantDeleteCalls:        1,
+			wantGracePeriodSeconds: ptr.To(int64(5)),
+			wantPodGone:            true,
+		},
+		{
+			name: "pod grace period nil (not defaulted) - minimum used",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
+			},
+			seedPod:                true,
+			wantDeleteCalls:        1,
+			wantGracePeriodSeconds: ptr.To(int64(5)),
+			wantPodGone:            true,
+		},
+		{
 			name: "pod missing from cluster - NotFound treated as success",
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
 			},
-			wantDeleteCalls: 1,
+			wantDeleteCalls:        1,
+			wantGracePeriodSeconds: ptr.To(int64(5)),
 		},
 		{
 			name: "delete fails - error returned",
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
 			},
-			seedPod:         true,
-			deleteErr:       fmt.Errorf("injected delete failure"),
-			wantErr:         true,
-			wantDeleteCalls: 1,
+			seedPod:                true,
+			deleteErr:              fmt.Errorf("injected delete failure"),
+			wantErr:                true,
+			wantDeleteCalls:        1,
+			wantGracePeriodSeconds: ptr.To(int64(5)),
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			deleteCalls := 0
+			var gotGracePeriodSeconds *int64
 			builder := fake.NewClientBuilder().WithScheme(scheme).
 				WithInterceptorFuncs(interceptor.Funcs{
 					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 						deleteCalls++
+						deleteOpts := &client.DeleteOptions{}
+						deleteOpts.ApplyOptions(opts)
+						gotGracePeriodSeconds = deleteOpts.GracePeriodSeconds
 						if tt.deleteErr != nil {
 							return tt.deleteErr
 						}
@@ -919,6 +972,10 @@ func TestEnsureStopPaused(t *testing.T) {
 			}
 			if deleteCalls != tt.wantDeleteCalls {
 				t.Errorf("Delete calls = %d, want %d", deleteCalls, tt.wantDeleteCalls)
+			}
+			if tt.wantDeleteCalls > 0 && !ptr.Equal(gotGracePeriodSeconds, tt.wantGracePeriodSeconds) {
+				t.Errorf("Delete GracePeriodSeconds = %d, want %d (-1: unset, the Pod's own value applies)",
+					ptr.Deref(gotGracePeriodSeconds, -1), ptr.Deref(tt.wantGracePeriodSeconds, -1))
 			}
 			if tt.wantPodGone {
 				got := &corev1.Pod{}
