@@ -192,6 +192,10 @@ type ServiceRef struct {
 	Path string `json:"path"`
 	// TargetPort is the service port to dial.
 	TargetPort int32 `json:"targetPort"`
+	// Scheme selects the dial protocol: "https" (default) or "http".
+	// "http" serves bearer-token-only deployments whose service speaks
+	// plaintext; both forms carry the token as an Authorization header.
+	Scheme string `json:"scheme,omitempty"`
 }
 
 // SecretRef names a Secret holding authentication material.
@@ -507,6 +511,9 @@ func (ac AdapterConfig) selfHostedServiceAdapter(provider Strategy) (Adapter, er
 	if shs.Service.TargetPort <= 0 {
 		return Adapter{}, errors.New("selfHostedService.service.targetPort must be positive")
 	}
+	if shs.Service.Scheme != "" && shs.Service.Scheme != "http" && shs.Service.Scheme != "https" {
+		return Adapter{}, fmt.Errorf("selfHostedService.service.scheme %q must be http or https", shs.Service.Scheme)
+	}
 	if shs.Service.Path == "" {
 		shs.Service.Path = "/api/v1/notify"
 	}
@@ -759,7 +766,11 @@ func (r *Registry) invokeService(ctx context.Context, ac *adapterClient, req Req
 	var errs []error
 	for i := 0; i < len(ips); i++ {
 		ip := ips[(int(start)-1+i)%len(ips)]
-		endpoint := "https://" + net.JoinHostPort(ip, fmt.Sprintf("%d", svc.TargetPort)) + svc.Path
+		scheme := svc.Scheme
+		if scheme == "" {
+			scheme = "https"
+		}
+		endpoint := scheme + "://" + net.JoinHostPort(ip, fmt.Sprintf("%d", svc.TargetPort)) + svc.Path
 		err := invoke(ctx, ac, endpoint, req)
 		if err == nil {
 			return nil

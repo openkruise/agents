@@ -756,6 +756,24 @@ func TestRegistryInvokeService(t *testing.T) {
 		require.NoError(t, reg.Invoke(t.Context(), DefaultAdapterName, req))
 		assert.Equal(t, "Bearer test-bearer", got.Load())
 	})
+
+	t.Run("plain http with bearer token only", func(t *testing.T) {
+		var gotAuth atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth.Store(r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","approved":true}`))
+		}))
+		defer srv.Close()
+		strategy := &fakeStrategy{ips: []string{addrOf(t, srv)}}
+		reg, err := NewRegistry([]Adapter{{
+			Name:    DefaultAdapterName,
+			Token:   "plain-bearer",
+			Service: &ServiceRef{Namespace: "sandbox-system", Name: "mock", Path: "/api/v1/notify", TargetPort: portOf(t, srv), Scheme: "http"},
+		}}, 2, 5*time.Second, strategy)
+		require.NoError(t, err)
+		require.NoError(t, reg.Invoke(t.Context(), DefaultAdapterName, req))
+		assert.Equal(t, "Bearer plain-bearer", gotAuth.Load())
+	})
 }
 
 func TestRegistryDynamicConfig(t *testing.T) {
@@ -872,6 +890,20 @@ adapters:
 		_, err := Load(p, 8, time.Minute, strategy)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "service.name and namespace are required")
+	})
+
+	t.Run("invalid scheme fails", func(t *testing.T) {
+		cfg := `adapters:
+- name: securitygroup
+  provider: SelfHostedService
+  selfHostedService:
+    service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443, scheme: ftp}
+`
+		p := filepath.Join(t.TempDir(), "callout.yaml")
+		require.NoError(t, os.WriteFile(p, []byte(cfg), 0o600))
+		_, err := Load(p, 8, time.Minute, strategy)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "scheme")
 	})
 }
 
