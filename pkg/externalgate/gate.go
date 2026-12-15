@@ -311,7 +311,6 @@ var DynamicConfigTTL = 60 * time.Second
 // Registry resolves adapter names to mTLS HTTP clients and bounds in-flight
 // invocations. It is assembled once at startup and read concurrently.
 type Registry struct {
-	mu             sync.RWMutex
 	adapters       map[string]*adapterClient
 	defaultTimeout time.Duration
 	sem            *semaphore.Weighted
@@ -341,15 +340,11 @@ func (r *Registry) Len() int {
 	if r == nil {
 		return 0
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
 	return len(r.adapters)
 }
 
 // Lookup resolves an adapter by name.
 func (r *Registry) Lookup(name string) (Adapter, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
 	ac, ok := r.adapters[name]
 	if !ok {
 		return Adapter{}, false
@@ -660,9 +655,7 @@ func (r *Registry) Invoke(ctx context.Context, name string, req Request) error {
 	if req.RequestID == "" {
 		req.RequestID = uuid.NewString()
 	}
-	r.mu.RLock()
 	ac, ok := r.adapters[name]
-	r.mu.RUnlock()
 	if !ok {
 		if r.dynamic == nil {
 			return fmt.Errorf("%w: %q", ErrAdapterNotFound, name)
