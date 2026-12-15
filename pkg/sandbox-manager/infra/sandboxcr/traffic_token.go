@@ -74,10 +74,12 @@ func (i *Infra) IssueTrafficAccessToken(ctx context.Context, opts infra.IssueTra
 	if err == nil {
 		err = validate(fresh)
 	}
-	if revalidateCtx.Err() != nil {
-		if callerErr := ctx.Err(); callerErr != nil {
-			return infra.TrafficAccessToken{}, callerErr
-		}
+	revalidationErr := revalidateCtx.Err()
+	// The caller can be canceled before cancellation reaches revalidateCtx.
+	if callerErr := ctx.Err(); callerErr != nil {
+		return infra.TrafficAccessToken{}, callerErr
+	}
+	if revalidationErr != nil {
 		return infra.TrafficAccessToken{}, managererrors.NewError(managererrors.ErrorUnavailable,
 			"revalidating sandbox %s after traffic access token issuance timed out", sandboxID)
 	}
