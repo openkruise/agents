@@ -20,6 +20,9 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/google/uuid"
+	"k8s.io/klog/v2"
+
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/externalgate"
 )
@@ -36,7 +39,7 @@ import (
 // This mirrors pkg/controller/sandbox/core.waitExternalCallout: the claim
 // engine performs the first mount, the sandbox controller performs the
 // post-recreation re-mounts, and both must pass the same gate.
-func waitExternalCallout(ctx context.Context, sbx *v1alpha1.Sandbox, reg *externalgate.Registry) error {
+func waitExternalCallout(ctx context.Context, logger klog.Logger, sbx *v1alpha1.Sandbox, reg *externalgate.Registry) error {
 	adapterName, armed := externalgate.ResolveTrigger(
 		v1alpha1.AnnotationExternalSandboxWebhook, v1alpha1.AnnotationExternalCallout, sbx.Annotations, sbx.Labels)
 	if !armed {
@@ -46,13 +49,18 @@ func waitExternalCallout(ctx context.Context, sbx *v1alpha1.Sandbox, reg *extern
 		return fmt.Errorf("%w (%q): sandbox arms the external webhook but no callout registry is configured",
 			externalgate.ErrRegistryNotConfigured, adapterName)
 	}
+	requestID := uuid.NewString()
+	logger.Info("waiting for external webhook approval",
+		"adapter", adapterName, "sandbox", sbx.Name, "requestId", requestID)
 	if err := reg.Invoke(ctx, adapterName, externalgate.Request{
 		Name:       sbx.Name,
 		ID:         string(sbx.UID),
 		Namespace:  sbx.Namespace,
+		RequestID:  requestID,
 		Parameters: externalgate.ParametersFrom(sbx.Annotations, sbx.Labels, v1alpha1.NetworkAnnotationPrefix),
 	}); err != nil {
 		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
 	}
+	logger.Info("external webhook approved", "adapter", adapterName, "sandbox", sbx.Name, "requestId", requestID)
 	return nil
 }

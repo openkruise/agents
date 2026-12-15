@@ -20,6 +20,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+
+	"k8s.io/klog/v2"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -175,7 +177,7 @@ func TestWaitExternalCallout(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			err := waitExternalCallout(t.Context(), tt.box, reg)
+			err := waitExternalCallout(t.Context(), klog.Background(), tt.box, reg)
 			if tt.expectError != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.expectError)

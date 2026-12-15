@@ -479,7 +479,7 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 	// configuration errors and fail terminally; runtime failures are
 	// retriable so the claim machinery retries while the external task
 	// converges.
-	if err := waitExternalCallout(ctx, sbx.Sandbox, opts.ExternalGate); err != nil {
+	if err := waitExternalCallout(ctx, log, sbx.Sandbox, opts.ExternalGate); err != nil {
 		if errors.Is(err, externalgate.ErrRegistryNotConfigured) || errors.Is(err, externalgate.ErrAdapterNotFound) {
 			return fmt.Errorf("external callout cannot run: %w", err)
 		}
