@@ -339,12 +339,6 @@ func validateClaimReservedIdentityKeys(claim *agentsv1alpha1.SandboxClaim) error
 	if _, exists := claim.Spec.Annotations[agentsv1alpha1.AnnotationSandboxID]; exists {
 		return fmt.Errorf("%w: annotation %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.AnnotationSandboxID)
 	}
-	// The external callout gate is platform-owned: it is configured on the
-	// SandboxTemplate and propagated to pool sandboxes. Tenants must not be
-	// able to select (or unset) the adapter for their own claimed sandbox.
-	if _, exists := claim.Spec.Annotations[agentsv1alpha1.AnnotationExternalCallout]; exists {
-		return fmt.Errorf("%w: annotation %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.AnnotationExternalCallout)
-	}
 	return nil
 }
 

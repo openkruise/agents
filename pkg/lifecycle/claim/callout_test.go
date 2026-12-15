@@ -33,15 +33,20 @@ import (
 	"github.com/openkruise/agents/pkg/externalgate"
 )
 
-// TestWaitExternalCallout covers the claim-time gate primitive: only stamped
-// sandboxes are gated, an unknown adapter or nil registry fails fast, and the
-// adapter's response decides. The external service is a plain HTTP test
-// server; mTLS transport behavior is covered in pkg/externalgate tests.
+// TestWaitExternalCallout covers the claim-time gate primitive: the webhook
+// trigger (annotation or label) arms it, an unknown adapter or nil registry
+// fails fast, and the adapter's response decides. The external service is a
+// plain HTTP test server; mTLS transport behavior is covered in
+// pkg/externalgate tests.
 func TestWaitExternalCallout(t *testing.T) {
-	newBox := func(adapterName string, extraAnnotations ...map[string]string) *v1alpha1.Sandbox {
+	newBox := func(armed bool, armedByLabel bool, extraAnnotations ...map[string]string) *v1alpha1.Sandbox {
 		annotations := map[string]string{}
-		if adapterName != "" {
-			annotations[v1alpha1.AnnotationExternalCallout] = adapterName
+		labels := map[string]string{}
+		if armed {
+			annotations[v1alpha1.AnnotationExternalSandboxWebhook] = v1alpha1.True
+		}
+		if armedByLabel {
+			labels[v1alpha1.AnnotationExternalSandboxWebhook] = v1alpha1.True
 		}
 		for _, extra := range extraAnnotations {
 			for k, v := range extra {
@@ -53,6 +58,7 @@ func TestWaitExternalCallout(t *testing.T) {
 				Name:        "sbx-1",
 				Namespace:   "default",
 				UID:         types.UID("uid-1"),
+				Labels:      labels,
 				Annotations: annotations,
 			},
 		}
@@ -61,6 +67,7 @@ func TestWaitExternalCallout(t *testing.T) {
 	tests := []struct {
 		name        string
 		box         *v1alpha1.Sandbox
+		adapterName string
 		approved    bool
 		status      int
 		nilRegistry bool
@@ -69,42 +76,49 @@ func TestWaitExternalCallout(t *testing.T) {
 		wantParams  map[string]string
 	}{
 		{
-			name:     "no annotation - gate skipped",
-			box:      newBox(""),
+			name:     "webhook not armed - gate skipped",
+			box:      newBox(false, false),
 			approved: true,
 		},
 		{
-			name:        "approved - request carries sandbox identity",
-			box:         newBox("test-adapter"),
+			name:        "armed via annotation - request carries sandbox identity",
+			box:         newBox(true, false),
 			approved:    true,
 			expectCalls: 1,
 		},
 		{
-			name: "tenant network parameters forwarded to the adapter",
-			box: newBox("test-adapter", map[string]string{
-				v1alpha1.NetworkAnnotationPrefix + "external-security-group-id": "sg-abc123",
+			name:        "armed via label - gate still invoked",
+			box:         newBox(false, true),
+			approved:    true,
+			expectCalls: 1,
+		},
+		{
+			name: "tenant network parameters forwarded to the external component",
+			box: newBox(true, false, map[string]string{
+				v1alpha1.NetworkAnnotationPrefix + "extra-security-group-ids": "sg-abc123",
 			}),
 			approved:    true,
 			expectCalls: 1,
-			wantParams:  map[string]string{"external-security-group-id": "sg-abc123"},
+			wantParams:  map[string]string{"extra-security-group-ids": "sg-abc123"},
 		},
 		{
 			name:        "declined",
-			box:         newBox("test-adapter"),
+			box:         newBox(true, false),
 			approved:    false,
 			expectError: "callout did not approve",
 			expectCalls: 1,
 		},
 		{
-			name:        "unknown adapter fails fast",
-			box:         newBox("ghost"),
+			name:        "registry without the default adapter fails fast",
+			box:         newBox(true, false),
+			adapterName: "some-other-adapter",
 			approved:    true,
 			expectError: "not registered",
 			expectCalls: 0,
 		},
 		{
 			name:        "nil registry fails fast",
-			box:         newBox("test-adapter"),
+			box:         newBox(true, false),
 			approved:    true,
 			nilRegistry: true,
 			expectError: "no callout registry is configured",
@@ -112,7 +126,7 @@ func TestWaitExternalCallout(t *testing.T) {
 		},
 		{
 			name:        "server failure surfaces the transport error",
-			box:         newBox("test-adapter"),
+			box:         newBox(true, false),
 			status:      http.StatusInternalServerError,
 			expectError: "transient failure",
 			expectCalls: 1,
@@ -121,6 +135,10 @@ func TestWaitExternalCallout(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			adapterName := tt.adapterName
+			if adapterName == "" {
+				adapterName = externalgate.DefaultAdapterName
+			}
 			var calls atomic.Int32
 			var bodies []externalgate.Request
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -148,7 +166,7 @@ func TestWaitExternalCallout(t *testing.T) {
 			if !tt.nilRegistry {
 				var err error
 				reg, err = externalgate.NewRegistry([]externalgate.Adapter{{
-					Name:     "test-adapter",
+					Name:     adapterName,
 					Endpoint: srv.URL + "/api/v1/notify",
 					Timeout:  5 * time.Second,
 				}}, externalgate.DefaultMaxInflight, externalgate.DefaultTimeout)

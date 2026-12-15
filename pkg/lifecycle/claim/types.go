@@ -214,7 +214,7 @@ type Options struct {
 	// Callout is the external callout registry used to gate CSI mounts during
 	// claim post-processing. It belongs to whoever drives the claim (the
 	// process-wide registry assembled at startup), never to API callers. Nil
-	// keeps legacy behavior for sandboxes without AnnotationExternalCallout; a
+	// keeps legacy behavior for sandboxes without the external sandbox webhook; a
 	// stamped sandbox under a nil registry fails the claim.
 	ExternalGate *externalgate.Registry `json:"-"`
 	// TrafficAccessTokenValidity is Manager-owned issuance policy. API callers

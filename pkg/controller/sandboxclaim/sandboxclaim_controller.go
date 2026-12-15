@@ -69,7 +69,7 @@ var (
 // nil disables runtime TLS, so claiming a sandbox that already advertises the
 // capability fails rather than downgrading to plaintext. calloutReg is the
 // external callout registry for the claim-time CSI mount gate; nil keeps
-// legacy behavior for sandboxes without the external-callout annotation.
+// legacy behavior for sandboxes without the external sandbox webhook.
 func Add(mgr manager.Manager, runtimeTLSBundle *runtimeclient.TLSBundle, externalGateReg *externalgate.Registry) error {
 	if !utilfeature.DefaultFeatureGate.Enabled(features.SandboxClaimGate) || !discovery.DiscoverGVK(controllerKind) {
 		return nil

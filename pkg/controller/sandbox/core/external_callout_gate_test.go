@@ -37,12 +37,13 @@ import (
 	"github.com/openkruise/agents/pkg/externalgate"
 )
 
-// TestInitializeExternalCalloutGate exercises the re-mount gate wiring in
-// Initialize: only sandboxes carrying AnnotationExternalCallout and at least
-// one CSI mount are gated, an unknown adapter or nil registry fails fast, a
-// declined/failed callout stops initialization before any mount work, and an
-// approval lets the flow continue untouched. The external service is a plain
-// HTTP test server: mTLS transport behavior is covered in pkg/externalgate tests.
+// TestInitializeExternalCalloutGate exercises the external webhook gate wiring
+// in Initialize: only sandboxes armed with the external-sandbox-webhook
+// trigger wait for approval, the trigger may live in annotations or labels,
+// an unavailable adapter or nil registry fails fast, a declined/failed
+// webhook stops initialization before any mount work, and an approval lets
+// the flow continue untouched. The external service is a plain HTTP test
+// server: mTLS transport behavior is covered in pkg/externalgate tests.
 func TestInitializeExternalCalloutGate(t *testing.T) {
 	sch := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(sch))
@@ -50,10 +51,10 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 
 	const mountAnnotation = `[{"pvName":"non-existent-pv","mountPath":"/data"}]`
 
-	newBox := func(calloutAdapter string, withMounts bool, extraAnnotations ...map[string]string) *agentsv1alpha1.Sandbox {
+	newBox := func(armed bool, withMounts bool, extraAnnotations ...map[string]string) *agentsv1alpha1.Sandbox {
 		annotations := map[string]string{}
-		if calloutAdapter != "" {
-			annotations[agentsv1alpha1.AnnotationExternalCallout] = calloutAdapter
+		if armed {
+			annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook] = agentsv1alpha1.True
 		}
 		if withMounts {
 			annotations[agentsv1alpha1.AnnotationCSIVolumeConfig] = mountAnnotation
@@ -72,10 +73,16 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 			},
 		}
 	}
+	armedByLabel := func() *agentsv1alpha1.Sandbox {
+		box := newBox(false, true)
+		box.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = agentsv1alpha1.True
+		return box
+	}
 
 	tests := []struct {
 		name        string
 		box         *agentsv1alpha1.Sandbox
+		adapterName string
 		approved    bool
 		status      int
 		nilRegistry bool
@@ -84,45 +91,53 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 		wantParams  map[string]string
 	}{
 		{
-			name:        "no callout annotation - gate skipped entirely",
-			box:         newBox("", true),
+			name:        "webhook not armed - gate skipped entirely",
+			box:         newBox(false, true),
 			expectError: "failed to generate csi mount options config",
 			expectCalls: 0,
 		},
 		{
 			name:        "approved - initialization continues past the gate",
-			box:         newBox("test-adapter", true),
+			box:         newBox(true, true),
 			approved:    true,
 			expectError: "failed to generate csi mount options config",
 			expectCalls: 1,
 		},
 		{
-			name: "tenant network parameters forwarded to the adapter",
-			box: newBox("test-adapter", true, map[string]string{
-				agentsv1alpha1.NetworkAnnotationPrefix + "external-security-group-id": "sg-abc123",
+			name:        "armed via label - gate still invoked",
+			box:         armedByLabel(),
+			approved:    true,
+			expectError: "failed to generate csi mount options config",
+			expectCalls: 1,
+		},
+		{
+			name: "tenant network parameters forwarded to the external component",
+			box: newBox(true, true, map[string]string{
+				agentsv1alpha1.NetworkAnnotationPrefix + "extra-security-group-ids": "sg-abc123",
 			}),
 			approved:    true,
 			expectError: "failed to generate csi mount options config",
 			expectCalls: 1,
-			wantParams:  map[string]string{"external-security-group-id": "sg-abc123"},
+			wantParams:  map[string]string{"extra-security-group-ids": "sg-abc123"},
 		},
 		{
 			name:        "declined - initialization stops before any mount work",
-			box:         newBox("test-adapter", true),
+			box:         newBox(true, true),
 			approved:    false,
 			expectError: "callout did not approve",
 			expectCalls: 1,
 		},
 		{
-			name:        "unknown adapter fails fast",
-			box:         newBox("ghost", true),
+			name:        "registry without the default adapter fails fast",
+			box:         newBox(true, true),
+			adapterName: "some-other-adapter",
 			approved:    true,
 			expectError: "not registered",
 			expectCalls: 0,
 		},
 		{
 			name:        "nil registry fails fast",
-			box:         newBox("test-adapter", true),
+			box:         newBox(true, true),
 			approved:    true,
 			nilRegistry: true,
 			expectError: "no callout registry is configured",
@@ -130,22 +145,22 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 		},
 		{
 			name:        "server failure surfaces the transport error",
-			box:         newBox("test-adapter", true),
+			box:         newBox(true, true),
 			status:      http.StatusInternalServerError,
 			expectError: "transient failure",
 			expectCalls: 1,
 		},
 		{
-			name:        "no annotation and no csi mounts - gate skipped entirely",
-			box:         newBox("", false),
+			name:        "not armed and no csi mounts - gate skipped entirely",
+			box:         newBox(false, false),
 			expectError: "",
 			expectCalls: 0,
 		},
 		{
-			// The gate is armed by the annotation alone: even without CSI
-			// mounts a stamped sandbox must wait for the adapter's approval.
-			name:        "annotation without csi mounts - gate still invoked",
-			box:         newBox("test-adapter", false),
+			// The gate is armed by the webhook trigger alone: even without CSI
+			// mounts a stamped sandbox must wait for approval.
+			name:        "armed without csi mounts - gate still invoked",
+			box:         newBox(true, false),
 			approved:    true,
 			expectError: "",
 			expectCalls: 1,
@@ -154,6 +169,10 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			adapterName := tt.adapterName
+			if adapterName == "" {
+				adapterName = externalgate.DefaultAdapterName
+			}
 			var calls atomic.Int32
 			var bodies []externalgate.Request
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -181,7 +200,7 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 			if !tt.nilRegistry {
 				var err error
 				reg, err = externalgate.NewRegistry([]externalgate.Adapter{{
-					Name:     "test-adapter",
+					Name:     adapterName,
 					Endpoint: srv.URL + "/api/v1/notify",
 					Timeout:  5 * time.Second,
 				}}, externalgate.DefaultMaxInflight, externalgate.DefaultTimeout)

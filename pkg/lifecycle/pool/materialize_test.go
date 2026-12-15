@@ -393,14 +393,14 @@ func TestClearAndInitInnerKeys(t *testing.T) {
 				agentsv1alpha1.InternalPrefix + "cleanup-enabled":           "true",
 				agentsv1alpha1.InternalPrefix + "cleanup-retain-on-failure": "5m",
 				agentsv1alpha1.InternalPrefix + "cleanup-candidate":         "true",
-				agentsv1alpha1.InternalPrefix + "external-callout":          "securitygroup-suite",
+				agentsv1alpha1.InternalPrefix + "external-sandbox-webhook":  "true",
 				agentsv1alpha1.InternalPrefix + "sandbox-pool":              "test-pool",
 				agentsv1alpha1.LabelSandboxID:                               "must-be-removed",
 			},
 			expected: map[string]string{
 				agentsv1alpha1.InternalPrefix + "cleanup-enabled":           "true",
 				agentsv1alpha1.InternalPrefix + "cleanup-retain-on-failure": "5m",
-				agentsv1alpha1.InternalPrefix + "external-callout":          "securitygroup-suite",
+				agentsv1alpha1.InternalPrefix + "external-sandbox-webhook":  "true",
 			},
 		},
 		{

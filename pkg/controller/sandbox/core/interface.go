@@ -129,7 +129,7 @@ type SandboxControlArgs struct {
 	RuntimeTLSBundle *runtimeclient.TLSBundle
 	// Callout is the external callout registry assembled at startup. Nil
 	// disables the re-mount gate for sandboxes without
-	// AnnotationExternalCallout; a stamped sandbox under a nil registry fails
+	// the external sandbox webhook; a stamped sandbox under a nil registry fails
 	// its initialization instead of silently skipping the gate.
 	ExternalGate *externalgate.Registry
 }

@@ -47,6 +47,11 @@ import (
 )
 
 const (
+	// DefaultAdapterName is the registry key invoked when a sandbox is armed
+	// with the external sandbox webhook. The webhook switch does not name an
+	// adapter, so operators register the single external component under
+	// this well-known name.
+	DefaultAdapterName = "default"
 	// DefaultMaxInflight bounds concurrent callout invocations across the
 	// process, so a stampede of concurrent sandbox wakes cannot occupy every
 	// reconcile worker or overwhelm the external service.
@@ -92,6 +97,16 @@ type Request struct {
 	// when the tenant supplied no keys. Values are plain identifiers — never
 	// secrets, tokens, or volume context.
 	Parameters map[string]string `json:"parameters,omitempty"`
+}
+
+// Enabled reports whether the given trigger key is set to "true" on the
+// sandbox's annotations or labels. The webhook can be stamped either by the
+// platform (template pod annotations) or by the tenant (claim labels).
+func Enabled(key string, annotations, labels map[string]string) bool {
+	if strings.EqualFold(annotations[key], "true") || strings.EqualFold(labels[key], "true") {
+		return true
+	}
+	return false
 }
 
 // ParametersFrom extracts call request parameters from a sandbox's

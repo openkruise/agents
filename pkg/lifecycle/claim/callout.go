@@ -25,7 +25,7 @@ import (
 )
 
 // waitExternalCallout gates the claim on the sandbox's external callout
-// adapter, armed by AnnotationExternalCallout alone (mounts or not).
+// adapter, armed by the external sandbox webhook alone (mounts or not).
 // Sandboxes without the annotation skip the gate entirely, so legacy claims
 // stay byte-for-byte. The annotation names the adapter (registered by the
 // operator at startup via the template); an unknown name or a nil registry
@@ -36,20 +36,19 @@ import (
 // engine performs the first mount, the sandbox controller performs the
 // post-recreation re-mounts, and both must pass the same gate.
 func waitExternalCallout(ctx context.Context, sbx *v1alpha1.Sandbox, reg *externalgate.Registry) error {
-	adapterName := sbx.Annotations[v1alpha1.AnnotationExternalCallout]
-	if adapterName == "" {
+	if !externalgate.Enabled(v1alpha1.AnnotationExternalSandboxWebhook, sbx.Annotations, sbx.Labels) {
 		return nil
 	}
 	if reg == nil {
-		return fmt.Errorf("%w (%q): no callout registry is configured", externalgate.ErrRegistryNotConfigured, adapterName)
+		return fmt.Errorf("sandbox arms the external webhook but no callout registry is configured")
 	}
-	if err := reg.Invoke(ctx, adapterName, externalgate.Request{
+	if err := reg.Invoke(ctx, externalgate.DefaultAdapterName, externalgate.Request{
 		Name:       sbx.Name,
 		ID:         string(sbx.UID),
 		Namespace:  sbx.Namespace,
 		Parameters: externalgate.ParametersFrom(sbx.Annotations, sbx.Labels, v1alpha1.NetworkAnnotationPrefix),
 	}); err != nil {
-		return fmt.Errorf("external callout %q did not approve sandbox: %w", adapterName, err)
+		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
 	}
 	return nil
 }

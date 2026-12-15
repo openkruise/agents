@@ -490,12 +490,12 @@ func TestNewSandboxFromTemplate_PreservesExternalCallout(t *testing.T) {
 		User:       "user-1",
 		LockString: "lock-1",
 	}, mkTemplate(map[string]string{
-		v1alpha1.AnnotationExternalCallout: "securitygroup-suite",
-		"unrelated-key":                    "not-copied",
+		v1alpha1.AnnotationExternalSandboxWebhook: "true",
+		"unrelated-key": "not-copied",
 	}), nil)
 	require.NoError(t, err)
 
-	assert.Equal(t, "securitygroup-suite", sbx.Annotations[v1alpha1.AnnotationExternalCallout])
+	assert.Equal(t, "true", sbx.Annotations[v1alpha1.AnnotationExternalSandboxWebhook])
 	assert.NotContains(t, sbx.Annotations, "unrelated-key")
 
 	// Without the annotation the clone keeps the legacy behavior: an empty
@@ -505,7 +505,7 @@ func TestNewSandboxFromTemplate_PreservesExternalCallout(t *testing.T) {
 		LockString: "lock-1",
 	}, mkTemplate(nil), nil)
 	require.NoError(t, err)
-	assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationExternalCallout])
+	assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationExternalSandboxWebhook])
 }
 
 // TestNewSandboxFromTemplate_CarriesPauseConfiguration verifies that the pause

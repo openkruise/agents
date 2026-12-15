@@ -132,8 +132,30 @@ func testRegistry(t *testing.T, ca *testCA, srv *httptest.Server, maxInflight in
 	return reg
 }
 
+func TestEnabled(t *testing.T) {
+	const key = "agents.kruise.io/external-sandbox-webhook"
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		labels      map[string]string
+		want        bool
+	}{
+		{name: "neither set"},
+		{name: "annotation true", annotations: map[string]string{key: "true"}, want: true},
+		{name: "label true", labels: map[string]string{key: "true"}, want: true},
+		{name: "annotation false", annotations: map[string]string{key: "false"}, want: false},
+		{name: "annotation wins with case-insensitive value", annotations: map[string]string{key: "TRUE"}, want: true},
+		{name: "label false overrides nothing", labels: map[string]string{key: "false"}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, Enabled(key, tt.annotations, tt.labels))
+		})
+	}
+}
+
 func TestParametersFrom(t *testing.T) {
-	const prefix = "network.agents.kruise.io/"
+	const prefix = "network.agents.alibabacloud.com/"
 	tests := []struct {
 		name        string
 		annotations map[string]string
@@ -148,8 +170,8 @@ func TestParametersFrom(t *testing.T) {
 		},
 		{
 			name:        "annotation carried with prefix stripped",
-			annotations: map[string]string{prefix + "external-security-group-id": "sg-1"},
-			want:        map[string]string{"external-security-group-id": "sg-1"},
+			annotations: map[string]string{prefix + "extra-security-group-ids": "sg-1"},
+			want:        map[string]string{"extra-security-group-ids": "sg-1"},
 		},
 		{
 			name:   "label carried with prefix stripped",
@@ -158,9 +180,9 @@ func TestParametersFrom(t *testing.T) {
 		},
 		{
 			name:        "annotation wins over label for the same key",
-			annotations: map[string]string{prefix + "external-security-group-id": "sg-anno"},
-			labels:      map[string]string{prefix + "external-security-group-id": "sg-label"},
-			want:        map[string]string{"external-security-group-id": "sg-anno"},
+			annotations: map[string]string{prefix + "extra-security-group-ids": "sg-anno"},
+			labels:      map[string]string{prefix + "extra-security-group-ids": "sg-label"},
+			want:        map[string]string{"extra-security-group-ids": "sg-anno"},
 		},
 		{
 			name:        "empty values skipped",
