@@ -68,7 +68,7 @@ func (m *SandboxManager) issueTrafficAccessToken(ctx context.Context, opts Refre
 	if err != nil {
 		return infra.TrafficAccessToken{}, err
 	}
-	if err := validateTrafficTokenSandbox(sandbox, opts.User); err != nil {
+	if err := validateTrafficTokenSandbox(ctx, sandbox, opts.User); err != nil {
 		return infra.TrafficAccessToken{}, err
 	}
 	if m.trafficTokenSingleflight == nil {
@@ -117,7 +117,7 @@ func (m *SandboxManager) issueTrafficAccessToken(ctx context.Context, opts Refre
 					Namespace:         opts.Namespace,
 					RequestedValidity: m.trafficTokenOptions.RequestedValidity,
 					Validate: func(observed infra.Sandbox) error {
-						return validateTrafficTokenSandbox(observed, opts.User)
+						return validateTrafficTokenSandbox(issueCtx, observed, opts.User)
 					},
 				})
 				if issueErr != nil && managererrors.GetErrCode(issueErr) == managererrors.ErrorUnknown {
@@ -270,8 +270,8 @@ func (l *trafficTokenIssueLifecycle) stop(ctx context.Context) error {
 	}
 }
 
-func validateTrafficTokenSandbox(sandbox infra.Sandbox, user string) error {
-	route, err := sandbox.GetRoute()
+func validateTrafficTokenSandbox(ctx context.Context, sandbox infra.Sandbox, user string) error {
+	route, err := sandbox.GetRoute(ctx)
 	if err != nil {
 		return managererrors.NewError(managererrors.ErrorUnavailable, "failed to resolve sandbox route: %v", err)
 	}

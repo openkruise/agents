@@ -88,24 +88,21 @@ func (m *SandboxManager) quotaAdmission(user string, spec *quotaspec.QuotaSpec) 
 	}
 }
 
-// releaseQuotaAfterDelete releases quota after a successful delete.
-// It uses a bounded context derived from the caller's context to avoid blocking.
 func (m *SandboxManager) releaseQuotaAfterDelete(ctx context.Context, opts DeleteSandboxOptions) {
-	if m == nil || m.quota == nil || opts.Quota == nil || !opts.Quota.IsLimited() || opts.Sandbox == nil {
+	if m.quota == nil || !opts.Quota.IsLimited() {
 		return
 	}
-	annotations := opts.Sandbox.GetAnnotations()
-	if annotations[v1alpha1.AnnotationOwner] != opts.User {
+	if opts.Sandbox.GetOwner() != opts.User {
 		return
 	}
-	lockString := annotations[v1alpha1.AnnotationLock]
-	if lockString == "" {
+	allocationID := opts.Sandbox.GetQuotaAllocationID()
+	if allocationID == "" {
 		return
 	}
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), infra.SandboxAdmissionReleaseTimeout)
 	defer cancel()
-	if err := m.quota.Release(releaseCtx, quota.ReleaseRequest{User: opts.User, LockString: lockString}); err != nil {
-		klog.FromContext(releaseCtx).Error(err, "failed to release quota after accepted sandbox delete", "owner", opts.User, "lockString", lockString)
+	if err := m.quota.Release(releaseCtx, quota.ReleaseRequest{User: opts.User, LockString: allocationID}); err != nil {
+		klog.FromContext(releaseCtx).Error(err, "failed to release quota after accepted sandbox delete", "owner", opts.User, "lockString", allocationID)
 	}
 }
 
@@ -178,8 +175,7 @@ func (m *SandboxManager) ClaimSandbox(ctx context.Context, opts ClaimSandboxOpti
 	state, reason := sandbox.GetState()
 	log.Info("sandbox claimed", "sandbox", klog.KObj(sandbox), "metrics", claimMetrics.String(), "state", state, "reason", reason)
 
-	// Sync route without refresh since sandbox was just claimed and state is already up-to-date
-	if err = m.syncRoute(ctx, sandbox, false); err != nil {
+	if err = m.syncRoute(ctx, sandbox); err != nil {
 		log.Error(err, "failed to sync route with peers after claim")
 	}
 	return sandbox, nil
@@ -219,8 +215,7 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 	state, reason := sandbox.GetState()
 	log.Info("sandbox cloned", "sandbox", klog.KObj(sandbox), "totalCost", cloneMetrics.Total, "state", state, "reason", reason)
 
-	// Sync route without refresh since sandbox was just claimed and state is already up-to-date
-	if err = m.syncRoute(ctx, sandbox, false); err != nil {
+	if err = m.syncRoute(ctx, sandbox); err != nil {
 		log.Error(err, "failed to sync route with peers after claim")
 	}
 	return sandbox, nil
@@ -273,7 +268,7 @@ func (m *SandboxManager) GetSandbox(ctx context.Context, user string, expectedSt
 
 	state, reason := sbx.GetState()
 
-	if sbx.GetAnnotations()[v1alpha1.AnnotationOwner] != user {
+	if sbx.GetOwner() != user {
 		log.Error(nil, "sandbox is not owned by user")
 		return nil, managererrors.NewError(managererrors.ErrorNotAllowed, "sandbox %s is not owned", opts.SandboxID)
 	}
@@ -361,28 +356,19 @@ func (m *SandboxManager) ListStorageClasses(ctx context.Context) (*storagev1.Sto
 }
 
 // syncRoute syncs the sandbox route with peers.
-// If refresh is true, it will refresh the sandbox state before syncing.
 // Peer fanout ignores client cancellation because bounded retries and Sandbox
-// informers make it a short, best-effort operation. Returns error if route sync
-// fails, but refresh failures are logged and ignored.
-func (m *SandboxManager) syncRoute(ctx context.Context, sbx infra.Sandbox, refresh bool) (err error) {
+// informers make it a short, best-effort operation.
+func (m *SandboxManager) syncRoute(ctx context.Context, sbx infra.Sandbox) (err error) {
 	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanProxySyncRoute)
 	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
 	// evaluate err while still nil and record every failure as success.
 	defer func() { tracing.EndSpan(ctx, span, err) }()
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(sbx))
-	// Refresh sandbox to get the latest state if needed
-	if refresh {
-		if err := sbx.InplaceRefresh(ctx, false); err != nil {
-			log.Error(err, "failed to refresh sandbox, route sync may use stale state")
-			// Continue to sync route even if refresh fails, as the route might still be valid
-		}
-	}
-	start := time.Now()
-	route, err := sbx.GetRoute()
+	route, err := sbx.GetRoute(ctx)
 	if err != nil {
 		return err
 	}
+	start := time.Now()
 	span.SetAttributes(attribute.String(tracing.AttrRouteID, route.ID))
 	result := m.proxy.SetRoute(route)
 	sandboxroute.LogMutation(log, "upsert", route, result)
@@ -413,6 +399,12 @@ type pauseResumeConfig struct {
 	op        func(ctx context.Context) error
 }
 
+// pauseResumeRouteConfirmationTimeout bounds route confirmation after a pause
+// or resume already completed. A waiter can observe success at the request
+// deadline, so route confirmation still gets a live, bounded context without
+// extending the pause or resume operation itself.
+const pauseResumeRouteConfirmationTimeout = 30 * time.Second
+
 // runPauseResume owns the orchestration shared by PauseSandbox and
 // ResumeSandbox: span lifecycle, timing/result metrics, and route sync.
 // Operation-specific behavior is provided via pauseResumeConfig.
@@ -430,7 +422,13 @@ func (m *SandboxManager) runPauseResume(ctx context.Context, sbx infra.Sandbox, 
 	}
 	incResult(cfg.total, cfg.responses, sbx.GetNamespace(), metricResultSuccess)
 	cfg.duration.WithLabelValues(sbx.GetNamespace()).Observe(time.Since(start).Seconds())
-	if err := m.syncRoute(ctx, sbx, true); err != nil {
+	routeCtx := ctx
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		routeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), pauseResumeRouteConfirmationTimeout)
+		defer cancel()
+	}
+	if err := m.syncRoute(routeCtx, sbx); err != nil {
 		log.Error(err, fmt.Sprintf("failed to sync route with peers after %s", cfg.opName))
 	}
 	return nil
@@ -465,21 +463,24 @@ func (m *SandboxManager) deleteRouteAndSync(ctx context.Context, sbx infra.Sandb
 	log := klog.FromContext(ctx)
 	key := types.NamespacedName{Namespace: sbx.GetNamespace(), Name: sbx.GetName()}
 	deletion := sandboxroute.Route{
+		ID:              sbx.GetSandboxID(),
 		Namespace:       key.Namespace,
 		Name:            key.Name,
+		UID:             sbx.GetUID(),
 		ResourceVersion: sbx.GetResourceVersion(),
+		State:           sandboxstate.Dead,
+	}
+	if deletion.ResourceVersion == "" {
+		return
 	}
 	result := m.proxy.Delete(deletion)
 	sandboxroute.LogMutation(log, "delete", deletion, result)
-	route, err := sbx.GetRoute()
-	if err != nil {
-		log.Error(err, "failed to project deleted sandbox route")
+	if result.Result == sandboxroute.EventResultInvalid {
 		return
 	}
-	route.State = sandboxstate.Dead
 	// Peer fanout is detached from the request ctx so client cancellation does
 	// not abort this bounded, best-effort dead-route push.
-	if err := m.proxy.SyncRouteWithPeers(context.WithoutCancel(ctx), route); err != nil {
+	if err := m.proxy.SyncRouteWithPeers(context.WithoutCancel(ctx), deletion); err != nil {
 		log.Error(err, "failed to sync route with peers")
 	}
 }

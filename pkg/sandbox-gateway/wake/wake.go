@@ -133,7 +133,9 @@ func (w *Waker) RequestMatches(ctx context.Context, namespace, name string, head
 // Resume itself provides first-writer-wins dedup via retryUpdate.
 //
 // The caller derives the wake deadline itself (the filter wraps a detached
-// context with Config.GetWakeTimeoutSeconds()); Wake does not wrap ctx again.
+// context with Config.GetWakeTimeoutSeconds()). Resume uses ctx directly; if
+// the deadline expires before Resume returns an observed success, route
+// confirmation gets a bounded fresh context instead.
 func (w *Waker) Wake(ctx context.Context, namespace, name string) error {
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KRef(namespace, name))
 
@@ -202,14 +204,9 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string) error {
 	}
 	log.Info("sandbox resumed successfully")
 
-	// After Resume succeeds, sync route locally and with peers.
-	// This mirrors the manager's syncRoute flow:
-	//   1. Get route from refreshed sandbox
-	//   2. Update local registry
-	//   3. Sync to peer gateways
-	route, err := sandbox.GetRoute()
+	route, err := getRouteAfterResume(ctx, sandbox)
 	if err != nil {
-		return fmt.Errorf("project route after wake: %w", err)
+		return fmt.Errorf("get route after wake: %w", err)
 	}
 	result := registry.GetRegistry().Upsert(route)
 	sandboxroute.LogMutation(log, "upsert", route, result)
@@ -223,4 +220,18 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string) error {
 	}
 
 	return nil
+}
+
+const wakeRouteConfirmationTimeout = 30 * time.Second
+
+// getRouteAfterResume confirms the resumed instance's route observation. A
+// successful Resume can finish after the wake deadline elapsed; give that
+// confirmation a bounded context so it does not turn into a failed wake.
+func getRouteAfterResume(ctx context.Context, sandbox infra.Sandbox) (sandboxroute.Route, error) {
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), wakeRouteConfirmationTimeout)
+		defer cancel()
+	}
+	return sandbox.GetRoute(ctx)
 }

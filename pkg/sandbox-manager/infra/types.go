@@ -73,7 +73,6 @@ type CloneSandboxOptions struct {
 	Namespace        string                       `json:"namespace,omitempty"`
 	User             string                       `json:"user"`
 	CheckPointID     string                       `json:"checkPointID"`
-	LockString       string                       `json:"lockString"`
 	Admission        *SandboxAdmission            `json:"-"`
 	WaitReadyTimeout time.Duration                `json:"waitReadyTimeout"`
 	CloneTimeout     time.Duration                `json:"cloneTimeout"`

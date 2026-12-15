@@ -934,24 +934,23 @@ func TestModifyPickedSandbox_CSIMount(t *testing.T) {
 	}
 }
 
-func TestShouldReleaseAdmissionAfterLockError(t *testing.T) {
+func TestIsSandboxWriteRejected(t *testing.T) {
 	tests := []struct {
-		name     string
-		lockType LockType
-		err      error
-		want     bool
+		name string
+		err  error
+		want bool
 	}{
-		{name: "nil error", lockType: LockTypeCreate, want: false},
-		{name: "bad request rejected write", lockType: LockTypeCreate, err: apierrors.NewBadRequest("rejected"), want: true},
-		{name: "conflict rejected write", lockType: LockTypeCreate, err: apierrors.NewConflict(v1alpha1.Resource("sandboxes"), "sbx", errors.New("exists")), want: true},
-		{name: "pre-create context done", lockType: LockTypeCreate, err: errSandboxCreateNotAttempted, want: true},
-		{name: "server timeout ambiguous create", lockType: LockTypeCreate, err: apierrors.NewServerTimeout(v1alpha1.Resource("sandboxes"), "create", 1), want: false},
-		{name: "plain network error ambiguous create", lockType: LockTypeCreate, err: errors.New("connection reset"), want: false},
+		{name: "nil error", want: false},
+		{name: "bad request rejected write", err: apierrors.NewBadRequest("rejected"), want: true},
+		{name: "conflict rejected write", err: apierrors.NewConflict(v1alpha1.Resource("sandboxes"), "sbx", errors.New("exists")), want: true},
+		{name: "pre-create context done", err: errSandboxCreateNotAttempted, want: true},
+		{name: "server timeout ambiguous create", err: apierrors.NewServerTimeout(v1alpha1.Resource("sandboxes"), "create", 1), want: false},
+		{name: "plain network error ambiguous create", err: errors.New("connection reset"), want: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, ShouldReleaseAdmissionAfterLockError(tt.err))
+			assert.Equal(t, tt.want, IsSandboxWriteRejected(tt.err))
 		})
 	}
 }
@@ -1771,7 +1770,6 @@ func TestModifyPickedSandboxClaimMethod(t *testing.T) {
 			err := modifyPickedSandbox(sbx, tt.lockType, Options{
 				User:               "test-user",
 				Template:           "test-template",
-				LockString:         "lock-" + tt.name,
 				ControlPlaneSource: tt.source,
 				Modifier: func(s Handle) error {
 					s.GetLabels()[v1alpha1.LabelSandboxSource] = "forged"
@@ -1784,9 +1782,8 @@ func TestModifyPickedSandboxClaimMethod(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NoError(t, performLockSandbox(t.Context(), sbx, tt.lockType, Options{
-				User:       "test-user",
-				LockString: "lock-" + tt.name,
-			}, testInfra.Cache))
+				User: "test-user",
+			}, "lock-"+tt.name, testInfra.Cache))
 
 			persisted := &v1alpha1.Sandbox{}
 			require.NoError(t, fc.Get(t.Context(), client.ObjectKeyFromObject(sbx.Sandbox), persisted))

@@ -42,6 +42,7 @@ import (
 	"github.com/openkruise/agents/api/v1alpha1"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
@@ -467,6 +468,7 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 		routeRV        string
 		expectRV       bool
 		expectAPICalls int64
+		replaced       bool
 	}{
 		{
 			name:           "newer route refreshes by cached object key",
@@ -487,6 +489,13 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			routeRV:        "20",
 			expectAPICalls: 0,
 		},
+		{
+			name:           "newer route cannot redirect lookup to a different UID",
+			cacheRV:        "10",
+			routeRV:        "20",
+			expectAPICalls: 1,
+			replaced:       true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -498,6 +507,9 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			}
 			cacheSbx := apiSbx.DeepCopy()
 			cacheSbx.ResourceVersion = tt.cacheRV
+			if tt.replaced {
+				apiSbx.UID = "replacement"
+			}
 			if tt.expectRV {
 				expectations.ResourceVersionExpectationExpect(apiSbx)
 				t.Cleanup(func() { expectations.ResourceVersionExpectationDelete(apiSbx) })
@@ -517,10 +529,15 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 				Namespace: "team-a",
 				SandboxID: id,
 			})
+			assert.Equal(t, tt.expectAPICalls, stub.getCalls.Load())
+			if tt.replaced {
+				require.ErrorIs(t, err, claim.ErrSandboxIdentityChanged)
+				require.Nil(t, got)
+				return
+			}
 			require.NoError(t, err)
 			require.NotNil(t, got)
 			assert.Equal(t, "20", got.GetResourceVersion())
-			assert.Equal(t, tt.expectAPICalls, stub.getCalls.Load())
 		})
 	}
 }
@@ -884,6 +901,7 @@ func TestInfra_CloneSandboxRetriesWaitReadyFailure(t *testing.T) {
 	DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, c client.Client) (*v1alpha1.Sandbox, error) {
 		attempts++
 		sbx.Name = fmt.Sprintf("clone-retry-%d", attempts)
+		sbx.UID = types.UID(uuid.NewString())
 		created, err := origCreateSandbox(ctx, sbx, c)
 		if err != nil {
 			return nil, err
@@ -1010,6 +1028,7 @@ func TestInfra_CloneSandboxDoesNotRetryCSIMountFailure(t *testing.T) {
 	DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, c client.Client) (*v1alpha1.Sandbox, error) {
 		attempts++
 		sbx.Name = fmt.Sprintf("clone-csi-no-retry-%d", attempts)
+		sbx.UID = types.UID(uuid.NewString())
 		if sbx.Annotations == nil {
 			sbx.Annotations = map[string]string{}
 		}

@@ -432,37 +432,6 @@ func TestNewSandboxFromTemplate_StripsPodIdentityLabels(t *testing.T) {
 	}
 }
 
-func TestNewSandboxFromTemplate_StampsCloneLockString(t *testing.T) {
-	tmpl := &v1alpha1.SandboxTemplate{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "checkpoint-template",
-			Namespace: "default",
-		},
-		Spec: v1alpha1.SandboxTemplateSpec{
-			Template: &corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Name:  "runtime",
-							Image: "nginx:old",
-						},
-					},
-				},
-			},
-		},
-	}
-
-	sbx, err := newSandboxFromTemplate(infra.CloneSandboxOptions{
-		User:       "user-1",
-		LockString: "lock-1",
-	}, tmpl, nil)
-	require.NoError(t, err)
-
-	require.NotNil(t, sbx.Annotations)
-	assert.Equal(t, "user-1", sbx.Annotations[v1alpha1.AnnotationOwner])
-	assert.Equal(t, "lock-1", sbx.Annotations[v1alpha1.AnnotationLock])
-}
-
 // TestNewSandboxFromTemplate_CarriesPauseConfiguration verifies that the pause
 // configuration recorded on the SandboxTemplate reaches the cloned Sandbox.
 // Dropping it would silently produce a clone that never auto-pauses even though
@@ -1179,11 +1148,13 @@ func TestInfraCloneSandbox_ModifierErrorStopsBeforeCreate(t *testing.T) {
 func TestCloneSandbox_ReleasesQuotaAfterKilledFailedCloneAllowsRetryWithFreshLockString(t *testing.T) {
 	setFastCreateRetryForTest(t)
 	tests := []struct {
-		name        string
-		firstFailed bool
+		name             string
+		firstFailed      bool
+		uncertainCleanup bool
 	}{
 		{name: "unknown first timeout records only the second Ready"},
 		{name: "preserve the first Failed and second Ready", firstFailed: true},
+		{name: "unconfirmed delete retains quota and stops retry", uncertainCleanup: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1196,6 +1167,13 @@ func TestCloneSandbox_ReleasesQuotaAfterKilledFailedCloneAllowsRetryWithFreshLoc
 
 			origCreateSandbox := DefaultCreateSandbox
 			t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
+			if tt.uncertainCleanup {
+				originalDelete := claim.DefaultDeleteSandbox
+				claim.DefaultDeleteSandbox = func(_ context.Context, sbx *v1alpha1.Sandbox, _ client.Client) error {
+					return fmt.Errorf("delete timed out for lock %q", sbx.Annotations[v1alpha1.AnnotationLock])
+				}
+				t.Cleanup(func() { claim.DefaultDeleteSandbox = originalDelete })
+			}
 
 			quota := newAdmissionQuotaTracker(t, 1)
 			var createdNames []string
@@ -1239,6 +1217,14 @@ func TestCloneSandbox_ReleasesQuotaAfterKilledFailedCloneAllowsRetryWithFreshLoc
 			require.NoError(t, err)
 
 			sbx, metrics, err := testInfra.CloneSandbox(t.Context(), opts)
+			if tt.uncertainCleanup {
+				require.ErrorContains(t, err, "failed sandbox cleanup unconfirmed")
+				assert.Nil(t, sbx)
+				assert.Equal(t, 1, createCalls)
+				assert.Empty(t, quota.releaseCalls())
+				assert.Equal(t, quota.acquireCalls(), quota.heldLockStrings())
+				return
+			}
 			require.NoError(t, err)
 			require.NotNil(t, sbx)
 			assert.Equal(t, "clone-quota-release-2", sbx.GetName())
@@ -1331,7 +1317,8 @@ func TestCloneSandbox_AmbiguousCreateFailureRetainsAdmissionAndStopsRetry(t *tes
 	DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, c client.Client) (*v1alpha1.Sandbox, error) {
 		createCalls++
 		if createCalls == 1 {
-			return nil, apierrors.NewServerTimeout(v1alpha1.Resource("sandboxes"), "create", 1)
+			return nil, fmt.Errorf("attempt %s: %w", sbx.Annotations[v1alpha1.AnnotationLock],
+				apierrors.NewServerTimeout(v1alpha1.Resource("sandboxes"), "create", 1))
 		}
 		sbx.Name = "clone-transient-create-success"
 		created, err := origCreateSandbox(ctx, sbx, c)
@@ -1356,9 +1343,11 @@ func TestCloneSandbox_AmbiguousCreateFailureRetainsAdmissionAndStopsRetry(t *tes
 	assert.Nil(t, sbx)
 	assert.Empty(t, metrics.CreationResults, "ambiguous Create responses have no attributable instance outcome")
 	assert.Contains(t, err.Error(), "could not be completed")
+	assert.Contains(t, err.Error(), "write outcome unknown")
 
 	acquires := quota.acquireCalls()
 	require.Len(t, acquires, 1)
+	assert.Contains(t, err.Error(), acquires[0])
 	assert.Empty(t, quota.releaseCalls())
 	assert.Equal(t, 1, quota.liveCount())
 	assert.ElementsMatch(t, []string{acquires[0]}, quota.heldLockStrings())
@@ -1575,43 +1564,49 @@ func TestCloneSandbox_CleansFailedCreatedSandbox(t *testing.T) {
 	}
 }
 
-func TestCloneSandbox_GeneratesDefaultLockStringPerAttempt(t *testing.T) {
+func TestCloneSandbox_GeneratesLockStringPerAttemptWithoutQuota(t *testing.T) {
 	testInfra, fc := NewTestInfra(t)
 	checkpointID := "clone-lockstring-attempt"
 	createCloneTestCheckpoint(t, fc, testInfra.Cache, checkpointID)
 
 	origCreateSandbox := DefaultCreateSandbox
 	t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
-	lockStrings := make([]string, 0, 2)
+	createCalls := 0
 	DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, c client.Client) (*v1alpha1.Sandbox, error) {
-		lockStrings = append(lockStrings, sbx.Annotations[v1alpha1.AnnotationLock])
-		return nil, apierrors.NewBadRequest("stop retry")
+		createCalls++
+		sbx.Name = fmt.Sprintf("clone-lock-attempt-%d", createCalls)
+		sbx.UID = types.UID(uuid.NewString())
+		created, err := origCreateSandbox(ctx, sbx, c)
+		if err == nil {
+			markSandboxReadyForTest(t, ctx, c, created, "1.2.3.4")
+		}
+		return created, err
 	}
 
 	opts, err := ValidateAndInitCloneOptions(infra.CloneSandboxOptions{
 		User:         "test-user",
 		CheckPointID: checkpointID,
+		Modifier: func(sandbox claim.Handle) error {
+			annotations := sandbox.GetAnnotations()
+			annotations[v1alpha1.AnnotationLock] = "preexisting-lock"
+			sandbox.SetAnnotations(annotations)
+			return nil
+		},
 	})
 	require.NoError(t, err)
 
-	tests := []struct {
-		name string
-	}{
-		{name: "first attempt"},
-		{name: "second attempt with reused validated options"},
+	var lockStrings []string
+	for range 2 {
+		cloned, _, err := CloneSandbox(t.Context(), opts, testInfra.Cache)
+		require.NoError(t, err)
+		persisted := &v1alpha1.Sandbox{}
+		require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: cloned.GetNamespace(), Name: cloned.GetName()}, persisted))
+		lock := persisted.Annotations[v1alpha1.AnnotationLock]
+		_, parseErr := uuid.Parse(lock)
+		require.NoError(t, parseErr)
+		assert.Equal(t, opts.User, persisted.Annotations[v1alpha1.AnnotationOwner])
+		lockStrings = append(lockStrings, lock)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, metrics, err := CloneSandbox(t.Context(), opts, testInfra.Cache)
-			require.Error(t, err)
-			assert.Empty(t, metrics.CreationResults, "rejected Create produces no instance outcome")
-			assert.Contains(t, err.Error(), "stop retry")
-		})
-	}
-
-	require.Len(t, lockStrings, 2)
-	assert.NotEmpty(t, lockStrings[0])
-	assert.NotEmpty(t, lockStrings[1])
 	assert.NotEqual(t, lockStrings[0], lockStrings[1])
 }
 
@@ -3398,6 +3393,7 @@ func TestCloneSandbox_SecurityToken(t *testing.T) {
 			// optionally add the agent-name annotation to opt into the identity provider path.
 			origCreateSandbox := DefaultCreateSandbox
 			DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, c client.Client) (*v1alpha1.Sandbox, error) {
+				sbx.UID = types.UID(uuid.NewString())
 				if sbx.Annotations == nil {
 					sbx.Annotations = map[string]string{}
 				}

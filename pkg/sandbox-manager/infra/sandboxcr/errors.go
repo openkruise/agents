@@ -30,12 +30,7 @@ import (
 // the managererrors code strings, so the conversion is direct. nil and
 // context-interrupted errors pass through unchanged.
 func classifyCreateError(err error, contextMsg string) error {
-	classified := claim.ClassifyCreateError(err, contextMsg)
-	var cErr *claim.Error
-	if errors.As(classified, &cErr) {
-		return managererrors.NewError(managererrors.ErrorCode(cErr.Code), "%s", cErr.Message)
-	}
-	return classified
+	return managerErrorFromClaim(claim.ClassifyCreateError(err, contextMsg))
 }
 
 // managerErrorFromClaim converts a neutral claim classification into a manager

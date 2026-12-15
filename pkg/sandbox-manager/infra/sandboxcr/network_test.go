@@ -759,6 +759,7 @@ func TestUpdateAnnotationValue(t *testing.T) {
 				return tt.edit(current)
 			})
 			require.ErrorIs(t, err, tt.wantErr)
+			assert.Equal(t, authorized.UID, sandbox.UID)
 			assert.Equal(t, tt.wantSeen, seen)
 			assert.Equal(t, tt.wantUpdates, updates)
 

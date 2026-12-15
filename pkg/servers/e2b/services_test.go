@@ -1218,6 +1218,10 @@ func TestCloneSandbox(t *testing.T) {
 	origCreateSandbox := sandboxcr.DefaultCreateSandbox
 	t.Cleanup(func() { sandboxcr.DefaultCreateSandbox = origCreateSandbox })
 	sandboxcr.DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, c ctrlclient.Client) (*v1alpha1.Sandbox, error) {
+		// FakeClient does not set server-assigned fields.
+		if sbx.UID == "" {
+			sbx.UID = types.UID(uuid.NewString())
+		}
 		// Set Name (FakeClient does not handle GenerateName)
 		if sbx.Name == "" && sbx.GenerateName != "" {
 			sbx.Name = sbx.GenerateName + rand.String(5)
@@ -1589,6 +1593,10 @@ func TestCloneSandboxWithCSIMountFromCheckpointAnnotation(t *testing.T) {
 	origCreateSandbox := sandboxcr.DefaultCreateSandbox
 	t.Cleanup(func() { sandboxcr.DefaultCreateSandbox = origCreateSandbox })
 	sandboxcr.DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, client ctrlclient.Client) (*v1alpha1.Sandbox, error) {
+		// FakeClient does not set server-assigned fields.
+		if sbx.UID == "" {
+			sbx.UID = types.UID(uuid.NewString())
+		}
 		if sbx.Name == "" && sbx.GenerateName != "" {
 			sbx.Name = sbx.GenerateName + rand.String(5)
 		}
