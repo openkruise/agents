@@ -317,10 +317,10 @@ Sandbox in the cluster. This is acceptable at current object counts and is the
 first thing to narrow if it is not.
 
 **The runtime side does not exist yet.** The CRI RPC is defined in v1.37, but
-the containerd implementation tracked by containerd#13979 is not merged, and
-Kata has no `RestoreSandbox`. Until both land, a cluster can create checkpoints
-only against a runtime that has been patched, which is why the agent is gated on
-an explicit `RuntimeClass` allow-list and an explicit node label.
+the containerd implementation tracked in containerd/containerd#13979 has not
+merged, and Kata has no `RestoreSandbox`. Until both land, a cluster can create
+checkpoints only against a runtime that has been patched, which is why the agent
+is gated on an explicit `RuntimeClass` allow-list and an explicit node label.
 
 **Dump duration.** A VM-level dump takes minutes and holds the pause open for
 that long. A single RPC is bounded by `--checkpoint-timeout`, and the dump runs
@@ -355,8 +355,8 @@ so existing `Remote` locations and clusters that never set a location are
 unaffected. The new CEL rules only constrain objects that set a union member
 inconsistent with their discriminator, which no existing writer does.
 
-Running the checkpoint agent requires Go 1.26 and `k8s.io/cri-api` v0.37.1,
-which raised the toolchain for the whole repository. No existing component
+Running the checkpoint agent requires Go 1.26, which the repository already
+targets, and adds a `k8s.io/cri-api` v0.37.2 dependency. No existing component
 changed behavior as a result.
 
 Enabling the feature in a cluster is three independent steps: label the nodes
