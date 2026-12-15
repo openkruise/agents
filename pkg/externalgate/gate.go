@@ -70,6 +70,10 @@ var (
 	// registry does not know, which is a configuration problem rather than a
 	// runtime failure.
 	ErrAdapterNotFound = errors.New("callout adapter not registered")
+	// ErrRegistryNotConfigured reports a gated sandbox on a controller whose
+	// callout registry was not assembled at startup — a configuration
+	// problem rather than a runtime failure.
+	ErrRegistryNotConfigured = errors.New("callout registry is not configured")
 )
 
 // Request carries the sandbox identity sent to the external service. The
@@ -101,6 +105,20 @@ func Enabled(key string, annotations, labels map[string]string) bool {
 		return true
 	}
 	return false
+}
+
+// ResolveTrigger decides which adapter a sandbox asks for, and whether the
+// gate is armed at all. The new boolean trigger keys the well-known
+// securitygroup adapter; the deprecated legacy trigger (its value names the
+// adapter) keeps pre-existing templates working when the new key is absent.
+func ResolveTrigger(newKey, legacyKey string, annotations, labels map[string]string) (adapterName string, armed bool) {
+	if Enabled(newKey, annotations, labels) {
+		return DefaultAdapterName, true
+	}
+	if legacy := annotations[legacyKey]; legacy != "" {
+		return legacy, true
+	}
+	return "", false
 }
 
 // ParametersFrom extracts call request parameters from a sandbox's
@@ -615,6 +633,11 @@ func buildAdapterClient(adapter Adapter, defaultTimeout time.Duration) (*adapter
 	return &adapterClient{
 		adapter: adapter,
 		client: &http.Client{
+			// The approval channel is the configured HTTPS endpoint only:
+			// redirects are never followed, so a 307/308 cannot replay the
+			// POST in plaintext (or to any other destination) and win an
+			// approval outside the configured channel.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: &http.Transport{
 				TLSClientConfig: tlsCfg,
 			},

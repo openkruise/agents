@@ -220,24 +220,28 @@ func reinitRuntime(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.
 
 // waitExternalCallout gates initialization on the named external callout
 // adapter's synchronous approval, armed by the webhook annotation alone
-// (mounts or not). Sandboxes without the annotation skip the gate entirely,
-// so the legacy path stays byte-for-byte. The annotation names the adapter
-// (registered by the operator at startup); an unknown name or a nil registry
-// fails fast so the misconfiguration surfaces instead of silently bypassing
-// the gate.
+// (mounts or not). Sandboxes without any trigger skip the gate entirely,
+// so the legacy path stays byte-for-byte. The deprecated external-callout
+// trigger (its value names the adapter) keeps pre-existing templates
+// working; an unknown name or a nil registry fails with the corresponding
+// sentinel error so the misconfiguration surfaces instead of silently
+// bypassing the gate.
 //
 // Errors return through the normal Initialize error path: the wrapper emits a
 // Warning event, sets RuntimeInitialized=False, and the reconcile callers
 // retry with backoff — an unapproved sandbox never reaches ProcessCSIMounts.
 func waitExternalCallout(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.Sandbox, reg *externalgate.Registry) error {
-	if !externalgate.Enabled(agentsv1alpha1.AnnotationExternalSandboxWebhook, box.Annotations, box.Labels) {
+	adapterName, armed := externalgate.ResolveTrigger(
+		agentsv1alpha1.AnnotationExternalSandboxWebhook, agentsv1alpha1.AnnotationExternalCallout, box.Annotations, box.Labels)
+	if !armed {
 		return nil
 	}
 	if reg == nil {
-		return fmt.Errorf("sandbox arms the external webhook but no callout registry is configured")
+		return fmt.Errorf("%w (%q): sandbox arms the external webhook but no callout registry is configured",
+			externalgate.ErrRegistryNotConfigured, adapterName)
 	}
-	logger.Info("waiting for external webhook approval", "adapter", externalgate.DefaultAdapterName)
-	if err := reg.Invoke(ctx, externalgate.DefaultAdapterName, externalgate.Request{
+	logger.Info("waiting for external webhook approval", "adapter", adapterName)
+	if err := reg.Invoke(ctx, adapterName, externalgate.Request{
 		Name:       box.Name,
 		ID:         string(box.UID),
 		Namespace:  box.Namespace,
@@ -245,7 +249,7 @@ func waitExternalCallout(ctx context.Context, logger klog.Logger, box *agentsv1a
 	}); err != nil {
 		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
 	}
-	logger.Info("external webhook approved", "adapter", externalgate.DefaultAdapterName)
+	logger.Info("external webhook approved", "adapter", adapterName)
 	return nil
 }
 

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -138,6 +139,7 @@ func TestWaitExternalCallout(t *testing.T) {
 				adapterName = externalgate.DefaultAdapterName
 			}
 			var calls atomic.Int32
+			var mu sync.Mutex
 			var bodies []externalgate.Request
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
@@ -146,7 +148,9 @@ func TestWaitExternalCallout(t *testing.T) {
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
+				mu.Lock()
 				bodies = append(bodies, body)
+				mu.Unlock()
 				if tt.status != 0 {
 					w.WriteHeader(tt.status)
 					return
@@ -179,7 +183,10 @@ func TestWaitExternalCallout(t *testing.T) {
 				assert.NoError(t, err)
 			}
 			assert.Equal(t, tt.expectCalls, calls.Load())
-			for _, body := range bodies {
+			mu.Lock()
+			got := append([]externalgate.Request(nil), bodies...)
+			mu.Unlock()
+			for _, body := range got {
 				assert.Equal(t, "sbx-1", body.Name)
 				assert.Equal(t, "uid-1", body.ID)
 				assert.Equal(t, "default", body.Namespace)

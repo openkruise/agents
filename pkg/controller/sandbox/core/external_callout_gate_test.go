@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -88,7 +89,6 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 		nilRegistry bool
 		expectError string
 		expectCalls int32
-		wantParams  map[string]string
 	}{
 		{
 			name:        "webhook not armed - gate skipped entirely",
@@ -111,14 +111,13 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 			expectCalls: 1,
 		},
 		{
-			name: "tenant network parameters forwarded to the external component",
+			name: "tenant network parameters stay reserved and are not sent yet",
 			box: newBox(true, true, map[string]string{
 				agentsv1alpha1.NetworkAnnotationPrefix + "extra-security-group-ids": "sg-abc123",
 			}),
 			approved:    true,
 			expectError: "failed to generate csi mount options config",
 			expectCalls: 1,
-			wantParams:  map[string]string{"extra-security-group-ids": "sg-abc123"},
 		},
 		{
 			name:        "declined - initialization stops before any mount work",
@@ -174,6 +173,7 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 				adapterName = externalgate.DefaultAdapterName
 			}
 			var calls atomic.Int32
+			var mu sync.Mutex
 			var bodies []externalgate.Request
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
@@ -182,7 +182,9 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
+				mu.Lock()
 				bodies = append(bodies, body)
+				mu.Unlock()
 				if tt.status != 0 {
 					w.WriteHeader(tt.status)
 					return
@@ -224,9 +226,11 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 				assert.NoError(t, err)
 			}
 			assert.Equal(t, tt.expectCalls, calls.Load())
-			if tt.wantParams != nil {
-				require.Len(t, bodies, 1)
-				assert.Equal(t, tt.wantParams, bodies[0].Parameters)
+			mu.Lock()
+			got := append([]externalgate.Request(nil), bodies...)
+			mu.Unlock()
+			for _, body := range got {
+				assert.Nil(t, body.Parameters, "parameters are protocol-reserved, not sent in phase 1")
 			}
 		})
 	}

@@ -26,23 +26,27 @@ import (
 
 // waitExternalCallout gates the claim on the sandbox's external callout
 // adapter, armed by the external sandbox webhook alone (mounts or not).
-// Sandboxes without the annotation skip the gate entirely, so legacy claims
-// stay byte-for-byte. The annotation names the adapter (registered by the
-// operator at startup via the template); an unknown name or a nil registry
-// fails the claim fast so the misconfiguration surfaces instead of silently
-// bypassing the gate.
+// Sandboxes without any trigger skip the gate entirely, so legacy claims
+// stay byte-for-byte. The deprecated external-callout trigger (its value
+// names the adapter) keeps pre-existing templates working; a nil registry
+// or an unknown adapter name fails with the corresponding sentinel error so
+// callers can classify the misconfiguration instead of silently bypassing
+// the gate.
 //
 // This mirrors pkg/controller/sandbox/core.waitExternalCallout: the claim
 // engine performs the first mount, the sandbox controller performs the
 // post-recreation re-mounts, and both must pass the same gate.
 func waitExternalCallout(ctx context.Context, sbx *v1alpha1.Sandbox, reg *externalgate.Registry) error {
-	if !externalgate.Enabled(v1alpha1.AnnotationExternalSandboxWebhook, sbx.Annotations, sbx.Labels) {
+	adapterName, armed := externalgate.ResolveTrigger(
+		v1alpha1.AnnotationExternalSandboxWebhook, v1alpha1.AnnotationExternalCallout, sbx.Annotations, sbx.Labels)
+	if !armed {
 		return nil
 	}
 	if reg == nil {
-		return fmt.Errorf("sandbox arms the external webhook but no callout registry is configured")
+		return fmt.Errorf("%w (%q): sandbox arms the external webhook but no callout registry is configured",
+			externalgate.ErrRegistryNotConfigured, adapterName)
 	}
-	if err := reg.Invoke(ctx, externalgate.DefaultAdapterName, externalgate.Request{
+	if err := reg.Invoke(ctx, adapterName, externalgate.Request{
 		Name:       sbx.Name,
 		ID:         string(sbx.UID),
 		Namespace:  sbx.Namespace,

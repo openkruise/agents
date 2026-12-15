@@ -44,6 +44,7 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
+	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
@@ -474,9 +475,14 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 	// External callout gate: the external-sandbox-webhook trigger alone arms
 	// it — the claimed sandbox waits for the securitygroup adapter's
 	// synchronous approval, mounts or not, mirroring the sandbox controller's
-	// post-recreation gate. A failure is retriable so the claim machinery
-	// retries within the claim timeout while the external task converges.
+	// post-recreation gate. Missing registry and unknown adapter are
+	// configuration errors and fail terminally; runtime failures are
+	// retriable so the claim machinery retries while the external task
+	// converges.
 	if err := waitExternalCallout(ctx, sbx.Sandbox, opts.ExternalGate); err != nil {
+		if errors.Is(err, externalgate.ErrRegistryNotConfigured) || errors.Is(err, externalgate.ErrAdapterNotFound) {
+			return fmt.Errorf("external callout cannot run: %w", err)
+		}
 		log.Error(err, "external callout did not approve, claim blocked")
 		return RetriableError{Message: fmt.Sprintf("external callout failed: %s", err)}
 	}

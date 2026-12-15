@@ -193,6 +193,17 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 			TransitionToCompleted(args.NewStatus, "InvalidClaimSpec", msg)
 			return NoRequeue(), nil
 		}
+		if errors.Is(err, externalgate.ErrRegistryNotConfigured) || errors.Is(err, externalgate.ErrAdapterNotFound) {
+			// Terminal configuration errors: retrying only consumes pool
+			// instances until ClaimTimeout. Complete with the real reason,
+			// retaining any instances the same batch already claimed.
+			msg := err.Error()
+			log.Info("External gate misconfigured, completing claim without retry", "err", err)
+			c.recorder.Event(claim, "Warning", "ExternalGateMisconfigured", msg)
+			args.NewStatus.ClaimedReplicas = currentCount + int32(claimed) // #nosec G115 -- K8s object count
+			TransitionToCompleted(args.NewStatus, "ExternalGateMisconfigured", msg)
+			return NoRequeue(), nil
+		}
 		log.Error(err, "Claim attempts completed with errors",
 			"claimed", claimed, "attempted", batchSize)
 	}

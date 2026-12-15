@@ -158,6 +158,35 @@ func TestEnabled(t *testing.T) {
 	}
 }
 
+func TestResolveTrigger(t *testing.T) {
+	const newKey = "agents.kruise.io/external-sandbox-webhook"
+	const legacyKey = "agents.kruise.io/external-callout"
+
+	t.Run("unarmed", func(t *testing.T) {
+		_, armed := ResolveTrigger(newKey, legacyKey, nil, nil)
+		assert.False(t, armed)
+	})
+
+	t.Run("new trigger keys the well-known adapter", func(t *testing.T) {
+		name, armed := ResolveTrigger(newKey, legacyKey, map[string]string{newKey: "true"}, nil)
+		require.True(t, armed)
+		assert.Equal(t, DefaultAdapterName, name)
+	})
+
+	t.Run("legacy trigger keeps pre-existing adapter names", func(t *testing.T) {
+		name, armed := ResolveTrigger(newKey, legacyKey, map[string]string{legacyKey: "legacy-adapter"}, nil)
+		require.True(t, armed)
+		assert.Equal(t, "legacy-adapter", name)
+	})
+
+	t.Run("new trigger wins over the legacy one", func(t *testing.T) {
+		annotations := map[string]string{newKey: "true", legacyKey: "legacy-adapter"}
+		name, armed := ResolveTrigger(newKey, legacyKey, annotations, nil)
+		require.True(t, armed)
+		assert.Equal(t, DefaultAdapterName, name)
+	})
+}
+
 func TestParametersFrom(t *testing.T) {
 	const prefix = "network.agents.alibabacloud.com/"
 	tests := []struct {
@@ -306,6 +335,7 @@ func TestRegistryInvoke(t *testing.T) {
 	}{
 		{http.StatusBadRequest, `{"code":40001,"message":"invalid parameter: name","approved":false}`, "rejected the request (HTTP 400)"},
 		{http.StatusForbidden, `{"code":40300,"message":"mTLS identity rejected"}`, "rejected the request (HTTP 403)"},
+		{http.StatusRequestTimeout, `{"code":40800,"message":"adapter busy"}`, "transient failure (HTTP 408)"},
 		{http.StatusInternalServerError, `{"code":50000,"message":"boom"}`, "transient failure (HTTP 500)"},
 		{http.StatusGatewayTimeout, `{"code":50400,"message":"slow"}`, "transient failure (HTTP 504)"},
 	}
@@ -331,6 +361,44 @@ func TestRegistryInvoke(t *testing.T) {
 		err := reg.Invoke(t.Context(), "test-adapter", req)
 		require.Error(t, err)
 		assert.True(t, errors.Is(err, context.DeadlineExceeded))
+	})
+
+	t.Run("context cancellation mid-call never approves", func(t *testing.T) {
+		entered := make(chan struct{})
+		srv := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			close(entered)
+			select {
+			case <-time.After(10 * time.Second):
+			case <-t.Context().Done():
+			}
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","approved":true}`))
+		})
+		reg := testRegistry(t, ca, srv, 2, 5*time.Second)
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			<-entered
+			cancel()
+		}()
+		err := reg.Invoke(ctx, "test-adapter", req)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, context.Canceled))
+	})
+
+	t.Run("https to http redirect is never followed", func(t *testing.T) {
+		var plaintextHits atomic.Int32
+		plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			plaintextHits.Add(1)
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","approved":true}`))
+		}))
+		defer plainSrv.Close()
+		srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, plainSrv.URL+"/api/v1/notify", http.StatusTemporaryRedirect)
+		})
+		reg := testRegistry(t, ca, srv, 2, 5*time.Second)
+		err := reg.Invoke(t.Context(), "test-adapter", req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "rejected the request (HTTP 307)")
+		assert.Zero(t, plaintextHits.Load())
 	})
 
 	t.Run("unknown adapter", func(t *testing.T) {
