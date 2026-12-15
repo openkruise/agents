@@ -48,6 +48,8 @@ import (
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
+const checkpointClaimCleanupExpectationTimeout = 5 * time.Minute
+
 // Do not create more randomly named replicas until the ownership index observes the creation results.
 var checkpointClaimCreateExpectations = expectations.NewScaleExpectations()
 
@@ -239,7 +241,7 @@ func (c *commonControl) createCheckpointClaimReplicas(ctx context.Context, args 
 	return RequeueAfter(ClaimRetryInterval), nil
 }
 
-// cleanupCheckpointClaimSandboxes 在 Claim TTL 清理前回收未交付实例，不影响已交付实例。
+// cleanupCheckpointClaimSandboxes removes undelivered replicas before Claim TTL cleanup without affecting delivered replicas.
 func (c *commonControl) cleanupCheckpointClaimSandboxes(ctx context.Context, claim *agentsv1alpha1.SandboxClaim) (RequeueStrategy, error) {
 	claimKey := string(claim.UID)
 	list := &agentsv1alpha1.SandboxList{}
@@ -277,15 +279,20 @@ func (c *commonControl) cleanupCheckpointClaimSandboxes(ctx context.Context, cla
 			log.Info("Reserved undelivered checkpoint claim replica", "sandbox", client.ObjectKeyFromObject(box))
 			continue
 		}
-		// resourceVersion 前置条件防止缓存旧值删除刚写入交付标记的实例。
+		// The resourceVersion precondition prevents stale cache data from deleting a replica whose delivery marker was just written.
 		if err := c.Delete(ctx, box, client.Preconditions{UID: ptr.To(box.UID), ResourceVersion: ptr.To(box.ResourceVersion)}); err != nil && !apierrors.IsNotFound(err) {
 			return NoRequeue(), fmt.Errorf("delete undelivered checkpoint claim replica %s: %w", box.Name, err)
 		}
 		ResourceVersionExpectations.Delete(box)
 		log.Info("Deleted undelivered checkpoint claim replica", "sandbox", client.ObjectKeyFromObject(box))
 	}
-	// 未观察到已创建实例时保留 Claim，避免缓存滞后使 TTL 跳过清理。
-	if satisfied, _, _ := checkpointClaimCreateExpectations.SatisfiedExpectations(claimKey); !satisfied {
+	// Retain the Claim while created replicas remain unobserved so cache lag cannot let TTL deletion bypass replica cleanup.
+	if satisfied, elapsed, pending := checkpointClaimCreateExpectations.SatisfiedExpectations(claimKey); !satisfied {
+		if elapsed >= checkpointClaimCleanupExpectationTimeout {
+			checkpointClaimCreateExpectations.DeleteExpectations(claimKey)
+			log.Info("Checkpoint claim cleanup expectations timed out, clearing pending creations", "claim", client.ObjectKeyFromObject(claim), "elapsed", elapsed, "pending", pending)
+			// Reconcile once more to clean up any replicas that become visible before checking the Claim TTL.
+		}
 		return RequeueAfter(ClaimRetryInterval), nil
 	}
 	checkpointClaimCreateExpectations.DeleteExpectations(claimKey)

@@ -124,7 +124,7 @@ func TestSandboxTemplatePresenceCRDSchema(t *testing.T) {
 						defaulting.Default(old, structural)
 						oldObj = old
 					}
-					// 对齐 API Server 的 null 清理、默认值和字段裁剪流程。
+					// Match the API server's null pruning, defaulting, and field pruning sequence.
 					defaulting.PruneNonNullableNullsWithoutDefaults(obj, structural)
 					defaulting.Default(obj, structural)
 					pruning.Prune(obj, structural, true)

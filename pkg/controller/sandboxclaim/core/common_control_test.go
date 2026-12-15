@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -1684,6 +1685,8 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 		expectUndelivered  bool
 		expectReserved     bool
 		pendingCreate      bool
+		creationWait       time.Duration
+		creationLost       bool
 		restoreFailure     bool
 	}{
 		{
@@ -1838,17 +1841,36 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
 			pendingCreate: true, expectedStrategy: RequeueAfter(ClaimRetryInterval),
 		},
+		{
+			name:  "checkpoint cleanup keeps expectations just before five minutes",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			pendingCreate: true, creationWait: 5*time.Minute - time.Nanosecond,
+			expectedStrategy: RequeueAfter(ClaimRetryInterval),
+		},
+		{
+			name:  "checkpoint cleanup clears lost creation expectations at five minutes",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			pendingCreate: true, creationWait: 5 * time.Minute, creationLost: true,
+			expectedStrategy: RequeueAfter(ClaimRetryInterval),
+		},
+		{
+			name:  "checkpoint cleanup clears expectations after five minutes and cleans a late replica",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			pendingCreate: true, creationWait: 5*time.Minute + time.Nanosecond,
+			expectedStrategy: RequeueAfter(ClaimRetryInterval),
+		},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		run := func(t *testing.T) {
 			objects := []client.Object{tt.claim}
 			var replicas []*agentsv1alpha1.Sandbox
 			if tt.checkpoint {
 				if tt.restoreFailure {
 					tt.claim.Spec.ClaimTimeout = nil
 				}
-				tt.newStatus = &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &pastTime}
+				claimStartTime := metav1.NewTime(time.Now().Add(-10 * time.Second))
+				tt.newStatus = &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &claimStartTime}
 				for _, name := range []string{"delivered", "undelivered", "other-claim", "other-namespace", "pool-replica"} {
 					box := &agentsv1alpha1.Sandbox{
 						ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: tt.claim.Namespace, UID: types.UID(name),
@@ -1955,6 +1977,11 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 				require.Equal(t, int32(1), args.NewStatus.ClaimedReplicas)
 				cleanupStarted = true
 			}
+			if tt.creationWait > 0 {
+				satisfied, _, _ := checkpointClaimCreateExpectations.SatisfiedExpectations(string(tt.claim.UID))
+				require.False(t, satisfied)
+				time.Sleep(tt.creationWait)
+			}
 			strategy, err := control.EnsureClaimCompleted(ctx, args)
 
 			// Check error
@@ -1998,12 +2025,20 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 				}
 				if tt.pendingCreate {
 					assert.Equal(t, tt.expectedStrategy, strategy)
-					require.NoError(t, fakeClient.Create(ctx, replicas[1]))
+					satisfied, _, _ := checkpointClaimCreateExpectations.SatisfiedExpectations(string(tt.claim.UID))
+					assert.Equal(t, tt.creationWait >= 5*time.Minute, satisfied, "only timed-out expectations may be cleared")
+					if !tt.creationLost {
+						require.NoError(t, fakeClient.Create(ctx, replicas[1]))
+					}
 				}
 				if tt.expectError || tt.pendingCreate {
 					_, err = control.EnsureClaimCompleted(ctx, args)
 					require.NoError(t, err, "cleanup must succeed on retry")
 					assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, client.ObjectKeyFromObject(tt.claim), &agentsv1alpha1.SandboxClaim{})))
+					assert.Empty(t, checkpointClaimCreateExpectations.GetExpectations(string(tt.claim.UID)))
+					if tt.creationLost {
+						assert.Equal(t, []string{tt.claim.Name}, deletes, "lost creations must not block Claim TTL")
+					}
 					remaining := &agentsv1alpha1.Sandbox{}
 					err = fakeClient.Get(ctx, client.ObjectKeyFromObject(replicas[1]), remaining)
 					if tt.cleanupFailure == "delivery" || tt.claim.Spec.ReserveFailedSandbox {
@@ -2019,6 +2054,13 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 				assert.False(t, strategy.Immediate, "Expected delayed requeue, got immediate requeue")
 				assert.GreaterOrEqual(t, strategy.After, tt.expectedRequeueMin, "Requeue After too short")
 				assert.LessOrEqual(t, strategy.After, 10*time.Second, "Requeue After too long")
+			}
+		}
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.creationWait > 0 {
+				synctest.Test(t, run)
+			} else {
+				run(t)
 			}
 		})
 	}
