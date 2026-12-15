@@ -781,9 +781,6 @@ func (r *UpgradeControl) performInstallerUpgrade(ctx context.Context, args Ensur
 	policy := box.Spec.UpgradePolicy
 	installer := policy.Installer
 
-	// Observe an existing installer before any template or target lookup: an
-	// unavailable TemplateRef must not mask an installer that already exited,
-	// and the observation path needs no API reads.
 	timeoutSeconds := ptr.Deref(installer.TimeoutSeconds, int32(defaultInstallerTimeoutSeconds))
 	deadline := InstallerUpgradeDeadline(box, newStatus)
 	ecName, injectedName := nextInstallerContainerName(pod, policy.PatchVersion)
@@ -795,19 +792,8 @@ func (r *UpgradeControl) performInstallerUpgrade(ctx context.Context, args Ensur
 	// sandboxes that did not exist at admission time, so this is resolved here
 	// rather than in the webhook.
 	targetName := installer.TargetContainerName
-	if targetName == "" {
-		template, err := utils.GetTemplateSpec(ctx, r.Client, box.Namespace, &box.Spec.EmbeddedSandboxTemplate)
-		if err != nil {
-			if !deadline.IsZero() && !time.Now().Before(deadline) {
-				r.setInstallingFailed(upgradeCond, newStatus, box, fmt.Sprintf(
-					"failed to resolve sandbox template before the install deadline: %v", err))
-				return false, nil
-			}
-			return false, fmt.Errorf("failed to resolve sandbox template: %w", err)
-		}
-		if template != nil && len(template.Spec.Containers) > 0 {
-			targetName = template.Spec.Containers[0].Name
-		}
+	if targetName == "" && box.Spec.Template != nil && len(box.Spec.Template.Spec.Containers) > 0 {
+		targetName = box.Spec.Template.Spec.Containers[0].Name
 	}
 	var target *corev1.Container
 	if targetName != "" {
