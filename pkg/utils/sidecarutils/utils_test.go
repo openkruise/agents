@@ -35,6 +35,7 @@ import (
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/utils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
+	trafficproxy "github.com/openkruise/agents/pkg/utils/sidecarutils/traffic-proxy"
 )
 
 func TestInjectPodTemplateCSIAndRuntimeSidecar(t *testing.T) {
@@ -1779,6 +1780,139 @@ func TestDoSidecarInjectionConflicts(t *testing.T) {
 						t.Error("expected annotation sidecar.istio.io/status=injected to be injected")
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestDoSidecarInjectionVirtualInterfaces(t *testing.T) {
+	const (
+		reroute  = trafficproxy.RerouteVirtualInterfacesAnnotation
+		kubevirt = trafficproxy.KubevirtInterfacesAnnotation
+		proxy    = `{"initContainers":[
+			{"name":"` + trafficproxy.AgentioInitContainerName + `","args":["proxy-init","-i","*"]},
+			{"name":"traffic-proxy","args":["proxy","ztunnel"]}
+		]}`
+		legacy = `{"initContainers":[{"name":"` + trafficproxy.AgentioInitContainerName + `","args":["istio-iptables"]}]}`
+	)
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		template    string
+		wantArgs    []string
+		wantErr     string
+	}{
+		{
+			name:     "no annotation keeps the template",
+			template: proxy,
+			wantArgs: []string{"proxy-init", "-i", "*"},
+		},
+		{
+			name:        "reroute takes precedence and keeps the list in one argument",
+			annotations: map[string]string{reroute: "tap0,tap1", kubevirt: "net0"},
+			template:    proxy,
+			wantArgs:    []string{"proxy-init", "-i", "*", "-k", "tap0,tap1"},
+		},
+		{
+			name:        "explicit empty reroute overrides kubevirt",
+			annotations: map[string]string{reroute: "", kubevirt: "bad/name"},
+			template:    proxy,
+			wantArgs:    []string{"proxy-init", "-i", "*", "-k", ""},
+		},
+		{
+			name:        "kubevirt applies when reroute is absent",
+			annotations: map[string]string{kubevirt: "net0"},
+			template:    legacy,
+			wantArgs:    []string{"istio-iptables", "-k", "net0"},
+		},
+		{
+			name:        "preserves interface prefixes, empty entries and a 15-byte name",
+			annotations: map[string]string{reroute: "tap+,tap*,,eth0.1234567890"},
+			template:    proxy,
+			wantArgs:    []string{"proxy-init", "-i", "*", "-k", "tap+,tap*,,eth0.1234567890"},
+		},
+		{
+			name:        "reports the invalid entry in a list",
+			annotations: map[string]string{reroute: "tap0,bad/name", kubevirt: "tap1"},
+			template:    proxy,
+			wantErr:     reroute + `: invalid virtual interface name "bad/name"`,
+		},
+		{
+			name:        "rejects whitespace in kubevirt",
+			annotations: map[string]string{kubevirt: "tap 0"},
+			template:    legacy,
+			wantErr:     kubevirt + `: invalid virtual interface name "tap 0"`,
+		},
+		{
+			name:        "limits names by bytes",
+			annotations: map[string]string{reroute: "tap12345678901é"},
+			template:    proxy,
+			wantErr:     reroute + `: invalid virtual interface name "tap12345678901é"`,
+		},
+		{
+			name:        "rejects a colon",
+			annotations: map[string]string{reroute: "eth0:1"},
+			template:    proxy,
+			wantErr:     reroute + `: invalid virtual interface name "eth0:1"`,
+		},
+		{
+			name:        "rejects dot",
+			annotations: map[string]string{reroute: "."},
+			template:    proxy,
+			wantErr:     reroute + `: invalid virtual interface name "."`,
+		},
+		{
+			name:        "rejects dot dot",
+			annotations: map[string]string{reroute: ".."},
+			template:    proxy,
+			wantErr:     reroute + `: invalid virtual interface name ".."`,
+		},
+		{
+			name: "Istio annotations leave the template unchanged",
+			annotations: map[string]string{
+				"istio.io/reroute-virtual-interfaces":         "tap1",
+				"traffic.sidecar.istio.io/kubevirtInterfaces": "net0",
+			},
+			template: legacy,
+			wantArgs: []string{"istio-iptables"},
+		},
+		{
+			name:        "reroute replaces the template value on agentio-init",
+			annotations: map[string]string{reroute: "net0"},
+			template:    `{"initContainers":[{"name":"` + trafficproxy.AgentioInitContainerName + `","args":["istio-iptables","-k","tap0","-i","*"]}]}`,
+			wantArgs:    []string{"istio-iptables", "-k", "net0", "-i", "*"},
+		},
+		{
+			name:        "skips validation without agentio-init",
+			annotations: map[string]string{reroute: "bad/name"},
+			template:    `{"initContainers":[{"name":"istio-init","args":["istio-iptables"]}]}`,
+			wantArgs:    []string{"istio-iptables"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sandbox := &agentsv1alpha1.Sandbox{}
+			sandbox.Spec.Runtimes = []agentsv1alpha1.RuntimeConfig{{Name: agentsv1alpha1.RuntimeConfigForInjectTrafficProxy}}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: tt.annotations}}
+			config := map[string]string{KEY_TRAFFIC_PROXY_INJECTION_CONFIG: tt.template}
+			err := doSidecarInjection(t.Context(), sandbox, pod, config)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want it to contain %q", err, tt.wantErr)
+				}
+				if len(pod.Spec.InitContainers) != 0 {
+					t.Error("traffic-proxy was injected despite an invalid interface")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := pod.Spec.InitContainers[0].Args; !reflect.DeepEqual(got, tt.wantArgs) {
+				t.Errorf("init args = %q, want %q", got, tt.wantArgs)
+			}
+			if tt.template == proxy && !reflect.DeepEqual(pod.Spec.InitContainers[1].Args, []string{"proxy", "ztunnel"}) {
+				t.Errorf("traffic-proxy args changed to %q", pod.Spec.InitContainers[1].Args)
 			}
 		})
 	}

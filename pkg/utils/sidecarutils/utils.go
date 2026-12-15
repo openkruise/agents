@@ -153,6 +153,11 @@ func injectRuntimeSidecars(ctx context.Context, sandbox *agentsv1alpha1.Sandbox,
 		if conflictErr := checkInjectionConflicts(pod, runtimeInjectConfig); conflictErr != nil {
 			return injectedRuntimes, fmt.Errorf("failed to inject runtime %s: %v", runtime, conflictErr)
 		}
+		if runtime == agentsv1alpha1.RuntimeConfigForInjectTrafficProxy {
+			if err := trafficproxy.ApplyVirtualInterfaces(pod.Annotations, runtimeInjectConfig.InitContainers); err != nil {
+				return injectedRuntimes, fmt.Errorf("failed to inject runtime %s: %w", runtime, err)
+			}
+		}
 		injectedRuntimes.Insert(runtime)
 		applyInjectionTemplate(pod, runtimeInjectConfig)
 	}
