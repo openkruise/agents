@@ -241,7 +241,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		log.Error(err, "failed to update sandboxset status")
 		allErrors = errors.Join(allErrors, err)
 	}
-	r.cleanupOldSandboxTemplates(ctx, sbs)
+	// TODO: Revisit SandboxTemplate history cleanup as part of the SandboxSet
+	// rolling-update optimization. Templates are independent resources and must
+	// not be reclaimed while referenced by any Sandbox or Checkpoint.
 	return ctrl.Result{RequeueAfter: requeueAfter}, allErrors
 }
 

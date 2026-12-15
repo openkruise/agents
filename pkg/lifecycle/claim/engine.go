@@ -973,6 +973,8 @@ func newSandboxFromSandboxSet(ctx context.Context, opts Options, cache infracach
 		}
 	}
 	sbx := pool.NewSandboxFromSandboxSet(sbs, refTemplate)
+	// TODO: Resolve cold-create baseline mismatches caused by stale CurrentRevision
+	// as part of the SandboxSet rolling-update optimization.
 	if sbs.Spec.Template != nil && sbs.Status.CurrentRevision != "" {
 		sbx.Annotations[v1alpha1.AnnotationSandboxTemplate] = sbs.Status.CurrentRevision
 	}
