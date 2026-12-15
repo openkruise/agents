@@ -10,9 +10,8 @@ behavior and delegates protocol-independent use cases to Manager.
   [E2B OpenAPI specification](https://github.com/e2b-dev/E2B/blob/main/spec/openapi.yml).
 - Keep native and customized endpoint paths behaviorally equivalent.
 - Preserve established public error categories and status mappings.
-- Assume template names and checkpoint IDs do not overlap within a lookup scope.
-  Concrete Infra implementations guarantee this invariant; E2B source selection
-  does not handle collisions or define precedence between these source types.
+- Source selection assumes template names and checkpoint IDs are distinct within
+  a lookup scope. If both match, creation uses the first matching result received.
 
 ## Authentication And Authorization
 

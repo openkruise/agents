@@ -9,7 +9,6 @@ This directory defines protocol-neutral Sandbox backend contracts.
   encode API, authentication, or Manager policy.
 - Keep backend-specific behavior, resilience, and repair policy in
   implementation subpackages.
-- Concrete implementations guarantee that template names and checkpoint IDs do
-  not overlap within the same lookup scope; API callers do not resolve collisions
-  between these identifier types.
+- Template names and checkpoint IDs are expected to be distinct within a lookup
+  scope. The lookup methods do not validate overlap between these identifiers.
 - Keep observability data implementation-neutral and safe to serialize.

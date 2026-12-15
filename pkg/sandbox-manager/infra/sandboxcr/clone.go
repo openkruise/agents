@@ -278,14 +278,15 @@ func cloneErrorAfterCreate(err error, name string, created *Sandbox) error {
 	return err
 }
 
-// findCheckpointAndTemplateById gets checkpoint and template from cache, fallback to API server if not found
+// findCheckpointAndTemplateById reads the checkpoint from the cache. Only the
+// associated template lookup can fall back to the API server.
 func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider, metrics CloneAttemptMetrics) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, CloneAttemptMetrics, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "1.findCheckpointAndTemplate")
 	start := time.Now()
 
 	checkpoint, err := cache.GetCheckpoint(ctx, infracache.GetCheckpointOptions{Namespace: opts.Namespace, CheckpointID: opts.CheckPointID})
 	if err != nil {
-		log.Error(err, "checkpoint not found in cache")
+		log.Error(err, "checkpoint lookup failed")
 		// A checkpoint can disappear between the initial lookup and clone.
 		// Preserve NotFound regardless of when it disappears.
 		if errors.Is(err, infracache.ErrCheckpointNotFound) {

@@ -110,15 +110,15 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	namespace := sc.getNamespaceOfUser(user)
 	templateID := request.TemplateID
 	log.Info("create sandbox request received", "templateID", templateID, "namespace", namespace)
-	hasTemplate, hasCheckpoint, apiErr := sc.resolveCreateSource(ctx, namespace, templateID)
+	source, apiErr := sc.resolveCreateSource(ctx, namespace, templateID)
 	if apiErr != nil {
 		return web.ApiResponse[*models.Sandbox]{}, apiErr
 	}
-	if hasTemplate {
+	switch source {
+	case createSourceTemplate:
 		log.Info("infra has template, will create sandbox with claim", "templateID", templateID)
 		return sc.createSandboxWithClaim(ctx, request, user, domain)
-	}
-	if hasCheckpoint {
+	case createSourceCheckpoint:
 		log.Info("infra has checkpoint, will create sandbox with clone", "templateID", templateID)
 		return sc.createSandboxWithClone(ctx, request, user, domain)
 	}
@@ -128,12 +128,13 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	}
 }
 
-func (sc *Controller) resolveCreateSource(ctx context.Context, namespace, templateID string) (bool, bool, *web.ApiError) {
+func (sc *Controller) resolveCreateSource(ctx context.Context, namespace, templateID string) (string, *web.ApiError) {
 	if err := ctx.Err(); err != nil {
-		return false, false, &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
+		return "", &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
 	}
 	lookupCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// Leave room for the final probe after the cache's five-second visibility window.
 	timer := time.NewTimer(6 * time.Second)
 	defer timer.Stop()
 	type lookupResult struct {
@@ -156,10 +157,10 @@ func (sc *Controller) resolveCreateSource(ctx context.Context, namespace, templa
 		select {
 		case result := <-results:
 			if err := ctx.Err(); err != nil {
-				return false, false, &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
+				return "", &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
 			}
 			if result.err == nil && result.found {
-				return result.kind == createSourceTemplate, result.kind == createSourceCheckpoint, nil
+				return result.kind, nil
 			}
 			if result.err != nil {
 				klog.FromContext(ctx).Error(result.err, "failed to check create source", "source", result.kind, "templateID", templateID)
@@ -168,15 +169,18 @@ func (sc *Controller) resolveCreateSource(ctx context.Context, namespace, templa
 				}
 			}
 		case <-ctx.Done():
-			return false, false, &web.ApiError{Code: http.StatusInternalServerError, Message: ctx.Err().Error()}
+			return "", &web.ApiError{Code: http.StatusInternalServerError, Message: ctx.Err().Error()}
 		case <-timer.C:
 			if err := ctx.Err(); err != nil {
-				return false, false, &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
+				return "", &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
 			}
-			return false, false, lookupErr
+			// The deadline bounds the API's wait. Either Infra lookup may still
+			// be running. With no observed read error, an unresolved source
+			// maps to the API's 400 not-found response.
+			return "", lookupErr
 		}
 	}
-	return false, false, lookupErr
+	return "", lookupErr
 }
 
 func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models.NewSandboxRequest, user *models.CreatedTeamAPIKey, domain string) (web.ApiResponse[*models.Sandbox], *web.ApiError) {

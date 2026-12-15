@@ -401,12 +401,15 @@ func pollUntilVisible(ctx context.Context, probe func(context.Context) (bool, er
 	pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	pollErr := wait.PollUntilContextCancel(pollCtx, 100*time.Millisecond, true, probe)
-	if ctx.Err() != nil {
+	switch {
+	case ctx.Err() != nil:
 		return false, ctx.Err()
+	case pollErr == nil:
+		return true, nil
+	case !stderrors.Is(pollErr, pollCtx.Err()):
+		return false, pollErr
 	}
-	if pollErr == nil || !stderrors.Is(pollErr, pollCtx.Err()) {
-		return pollErr == nil, pollErr
-	}
+	// The visibility window expired. Give the cache one final observation.
 	found, err := probe(ctx)
 	if ctx.Err() != nil {
 		return false, ctx.Err()
