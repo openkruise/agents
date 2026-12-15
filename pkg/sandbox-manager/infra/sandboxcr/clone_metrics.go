@@ -59,7 +59,7 @@ func (m *CloneAttemptMetrics) Merge(src CloneAttemptMetrics) {
 
 // Summary converts the attempt metrics into the neutral clone result. The
 // per-stage timing breakdown stays implementation-local.
-func (m CloneAttemptMetrics) Summary() infra.CloneMetrics {
+func (m *CloneAttemptMetrics) Summary() infra.CloneMetrics {
 	return infra.CloneMetrics{
 		Total:           m.Total,
 		CreationResults: m.CreationResults,
@@ -67,7 +67,7 @@ func (m CloneAttemptMetrics) Summary() infra.CloneMetrics {
 }
 
 // String implements fmt.Stringer with control characters sanitized.
-func (m CloneAttemptMetrics) String() string {
+func (m *CloneAttemptMetrics) String() string {
 	var lastErrStr string
 	if m.LastError != nil {
 		lastErrStr = sanitizeErrorMessage(m.LastError)

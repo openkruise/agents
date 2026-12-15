@@ -165,7 +165,7 @@ type Session struct {
 }
 
 // Expired reports whether the authorization window has closed.
-func (s *Session) Expired(now time.Time) bool {
+func (s Session) Expired(now time.Time) bool {
 	return !now.Before(s.ExpiresAt)
 }
 
