@@ -247,15 +247,14 @@ func (e *startupPublicationError) Is(target error) bool {
 	return target == ErrStartupPublicationUncertain
 }
 
-// StartupDataPublished reads only the native /files publication signal. An exact
-// current PodUID proves the original post-processes reached their final publish;
-// absence is not permission to inject the incomplete claim's startup data.
+// StartupDataPublished checks the stable Sandbox identity. Snapshot resume may
+// preserve the file across Pod UIDs, while a checkpoint clone has a different UID.
 func StartupDataPublished(ctx context.Context, box *agentsv1alpha1.Sandbox, opts ...Option) (published bool, err error) {
-	if box == nil || box.Status.PodInfo.PodUID == "" {
+	if box == nil || box.UID == "" || box.Status.PodInfo.PodUID == "" {
 		return false, nil
 	}
 	r := NewRuntime(box, opts...).(*runtimeClient)
-	uid := string(box.Status.PodInfo.PodUID)
+	uid := string(box.UID)
 	body, err := r.Filesystem().ReadFile(ctx, ReadFileRequest{
 		FilePath: utils.SandboxEnvClaimDir + "/.env_ready", Username: defaultRuntimeFilesUsername,
 		AuthUser: defaultRuntimeFilesUsername, Timeout: min(r.timeout, 5*time.Second), MaxBytes: int64(len(uid)),
@@ -298,7 +297,10 @@ func InjectStartupData(ctx context.Context, box *agentsv1alpha1.Sandbox, data co
 	if box == nil || box.Status.PodInfo.PodUID == "" {
 		return fmt.Errorf("sandbox has no pod UID for startup delivery")
 	}
-	uid := string(box.Status.PodInfo.PodUID)
+	if box.UID == "" {
+		return fmt.Errorf("sandbox has no UID for startup delivery")
+	}
+	uid := string(box.UID)
 	publicationAttempted := false
 	var commitResult RunCommandResult
 	result, prepareErr := runStartupScript(ctx, box, "prepare", startupPrepareScript, []string{utils.SandboxEnvClaimDir, uid}, opts...)
@@ -323,7 +325,7 @@ func InjectStartupData(ctx context.Context, box *agentsv1alpha1.Sandbox, data co
 		return prepareErr
 	}
 	if stage == "" {
-		// A matching published signal is immutable for this PodUID.
+		// A matching published signal already released this Sandbox.
 		return nil
 	}
 	env, command := startupScripts(data)

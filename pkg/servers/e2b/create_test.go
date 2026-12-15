@@ -1805,7 +1805,7 @@ func TestCreateSandboxDeferredWithoutInit(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Contains(t, files[stage+"/env.sh"], "export VALUE='from-e2b'")
-	assert.Equal(t, "deferred-pod-uid", files[stage+"/.env_ready"])
+	assert.Equal(t, string(box.UID), files[stage+"/.env_ready"])
 	assert.NotContains(t, files, stage+"/cmd.sh")
 	stored := GetSandbox(t, response.Body.SandboxID, cli)
 	request, err := runtime.GetInitRuntimeRequest(stored)

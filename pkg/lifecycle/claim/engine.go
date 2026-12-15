@@ -1340,7 +1340,7 @@ func WaitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout tim
 		deferredPending = request != nil && !request.StartupDelivered
 	}
 	if deferredPending {
-		err = waitForDeferredStartupPod(ctx, sbx, waitReadyTimeout, cache)
+		err = waitForDeferredStartupPod(ctx, sbx, waitReadyTimeout, cache, observeCreation)
 	} else {
 		err = cache.NewSandboxWaitReadyTask(ctx, sbx.Sandbox).Wait(waitReadyTimeout)
 	}
@@ -1391,58 +1391,21 @@ func WaitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout tim
 
 // waitForDeferredStartupPod is the claim wait predicate for an unfinished
 // deferred delivery. It never publishes Sandbox Ready and uses cached Gets only.
-func waitForDeferredStartupPod(ctx context.Context, sbx *Sandbox, timeout time.Duration, cache infracache.Provider) error {
-	expectedUID, expectedGeneration, expectedRV := sbx.UID, sbx.Generation, sbx.ResourceVersion
+func waitForDeferredStartupPod(ctx context.Context, sbx *Sandbox, timeout time.Duration, cache infracache.Provider, newlyCreated bool) error {
+	expected := sbx.Sandbox
 	key := client.ObjectKeyFromObject(sbx)
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	observed := !newlyCreated
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		fresh := &v1alpha1.Sandbox{}
-		if err := cache.GetClient().Get(ctx, key, fresh); err != nil {
+		ready, err := observeDeferredStartupPod(waitCtx, sbx, expected, key, cache, &observed)
+		if waitCtx.Err() == nil && (ready || err != nil) {
 			return err
-		}
-		if expectedUID == "" || fresh.UID != expectedUID {
-			return fmt.Errorf("sandbox %s/%s UID changed while waiting for startup delivery", key.Namespace, key.Name)
-		}
-		// A freshly claimed wrapper can be newer than the informer. Never
-		// replace its delivery record with the pre-claim warm-stock snapshot.
-		freshEnough := fresh.Generation >= expectedGeneration && expectations.IsResourceVersionNewerOrEqual(expectedRV, fresh.ResourceVersion)
-		if freshEnough {
-			sbx.Sandbox = fresh.DeepCopy()
-		}
-		ready := GetSandboxCondition(fresh, v1alpha1.SandboxConditionReady)
-		if freshEnough && utils.IsSandboxStartupFailureReason(ready.Reason) {
-			return fmt.Errorf("sandbox startup failed (reason=%s): %s", ready.Reason, ready.Message)
-		}
-		inplace := GetSandboxCondition(fresh, v1alpha1.SandboxConditionInplaceUpdate)
-		active := fresh.Status.Phase == v1alpha1.SandboxRunning && !fresh.Spec.Paused
-		// Upgrade initialization can also be waiting for this same delivery.
-		if fresh.Status.Phase == v1alpha1.SandboxUpgrading {
-			init := GetSandboxCondition(fresh, v1alpha1.RuntimeInitialized)
-			active = init.Status != metav1.ConditionTrue && init.Reason == "StartupDeliveryPending"
-		}
-		if freshEnough && active && fresh.Spec.StartupMode == v1alpha1.StartupModeDeferred && fresh.Labels[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True &&
-			fresh.DeletionTimestamp.IsZero() && fresh.Status.ObservedGeneration == fresh.Generation &&
-			inplace.Reason != v1alpha1.SandboxInplaceUpdateReasonInplaceUpdating &&
-			(fresh.Spec.ShutdownTime == nil || time.Now().Before(fresh.Spec.ShutdownTime.Time)) {
-			pod := &corev1.Pod{}
-			if err := cache.GetClient().Get(ctx, key, pod); err != nil {
-				if !apierrors.IsNotFound(err) {
-					return err
-				}
-			} else {
-				if deferredStartupPodReady(fresh, pod) {
-					sbx.Status.PodInfo = v1alpha1.PodInfo{PodUID: pod.UID, PodIP: pod.Status.PodIP, NodeName: pod.Spec.NodeName}
-					sbx.Status.SandboxIp = pod.Status.PodIP
-					sbx.Status.NodeName = pod.Spec.NodeName
-					return nil
-				}
-			}
 		}
 		select {
 		case <-ctx.Done():
@@ -1455,6 +1418,64 @@ func waitForDeferredStartupPod(ctx context.Context, sbx *Sandbox, timeout time.D
 		case <-ticker.C:
 		}
 	}
+}
+
+func observeDeferredStartupPod(ctx context.Context, sbx *Sandbox, expected *v1alpha1.Sandbox, key client.ObjectKey, cache infracache.Provider, observed *bool) (bool, error) {
+	fresh := &v1alpha1.Sandbox{}
+	if err := cache.GetClient().Get(ctx, key, fresh); err != nil {
+		if !*observed && apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if expected.UID == "" || fresh.UID != expected.UID {
+		return false, fmt.Errorf("sandbox %s/%s UID changed while waiting for startup delivery", key.Namespace, key.Name)
+	}
+	*observed = true
+	// A freshly claimed wrapper can be newer than the informer. Never
+	// replace its delivery record with the pre-claim warm-stock snapshot.
+	freshEnough := fresh.Generation >= expected.Generation && expectations.IsResourceVersionNewerOrEqual(expected.ResourceVersion, fresh.ResourceVersion)
+	if freshEnough {
+		sbx.Sandbox = fresh.DeepCopy()
+	}
+	ready := GetSandboxCondition(fresh, v1alpha1.SandboxConditionReady)
+	if freshEnough && utils.IsSandboxStartupFailureReason(ready.Reason) {
+		return false, fmt.Errorf("sandbox startup failed (reason=%s): %s", ready.Reason, ready.Message)
+	}
+	inplace := GetSandboxCondition(fresh, v1alpha1.SandboxConditionInplaceUpdate)
+	active := fresh.Status.Phase == v1alpha1.SandboxRunning && !fresh.Spec.Paused
+	// Upgrade initialization can also be waiting for this same delivery.
+	if fresh.Status.Phase == v1alpha1.SandboxUpgrading {
+		init := GetSandboxCondition(fresh, v1alpha1.RuntimeInitialized)
+		active = init.Status != metav1.ConditionTrue && init.Reason == "StartupDeliveryPending"
+	}
+	if freshEnough && active && fresh.Spec.StartupMode == v1alpha1.StartupModeDeferred && fresh.Labels[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True &&
+		fresh.DeletionTimestamp.IsZero() && fresh.Status.ObservedGeneration == fresh.Generation &&
+		inplace.Reason != v1alpha1.SandboxInplaceUpdateReasonInplaceUpdating &&
+		(fresh.Spec.ShutdownTime == nil || time.Now().Before(fresh.Spec.ShutdownTime.Time)) {
+		switch inplace.Reason {
+		case v1alpha1.SandboxInplaceUpdateReasonFailed, v1alpha1.SandboxInplaceUpdateReasonUnsupportedResize:
+			return false, fmt.Errorf("sandbox in-place update failed: %s", inplace.Message)
+		}
+		pod := &corev1.Pod{}
+		if err := cache.GetClient().Get(ctx, key, pod); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return false, err
+			}
+		} else if deferredStartupPodReady(fresh, pod) && pod.Labels[v1alpha1.PodLabelTemplateHash] == fresh.Status.UpdateRevision {
+			completed, err := inplaceupdate.IsInplaceUpdateCompleted(ctx, pod)
+			if err != nil {
+				return false, err
+			}
+			if completed {
+				sbx.Status.PodInfo = v1alpha1.PodInfo{PodUID: pod.UID, PodIP: pod.Status.PodIP, NodeName: pod.Spec.NodeName}
+				sbx.Status.SandboxIp = pod.Status.PodIP
+				sbx.Status.NodeName = pod.Spec.NodeName
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func deferredStartupPodReady(box *v1alpha1.Sandbox, pod *corev1.Pod) bool {

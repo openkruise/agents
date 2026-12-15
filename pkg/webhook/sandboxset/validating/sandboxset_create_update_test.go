@@ -58,21 +58,21 @@ func newExecProbe(name string, command ...string) v1alpha1.Probe {
 func TestDeferredTemplateRefAdmission(t *testing.T) {
 	require.NoError(t, v1alpha1.AddToScheme(scheme.Scheme))
 	for _, tt := range []struct {
-		name                                string
-		missingTemplate, noMount, noRuntime bool
-		operation                           admissionv1.Operation
-		changeOld, change                   func(*v1alpha1.SandboxSet)
-		getError, skipLookup, cacheMiss     bool
-		cacheError, liveError               error
-		mutateTemplate                      func(*v1alpha1.SandboxTemplate)
-		inlineTemplate                      bool
-		templateFields                      []string
-		wantErr                             string
+		name                                               string
+		missingTemplate, noMount, readOnlyMount, noRuntime bool
+		operation                                          admissionv1.Operation
+		changeOld, change                                  func(*v1alpha1.SandboxSet)
+		getError, skipLookup, cacheMiss                    bool
+		cacheError, liveError                              error
+		mutateTemplate                                     func(*v1alpha1.SandboxTemplate)
+		inlineTemplate                                     bool
+		templateFields                                     []string
+		wantErr                                            string
 	}{
 		{name: "valid command-less template"},
 		{name: "cache hit never uses unavailable live reader", liveError: apierrors.NewServiceUnavailable("live reader unavailable")},
 		{name: "cache miss resolves fresh template", cacheMiss: true},
-		{name: "cache miss rejects fresh unsafe template", cacheMiss: true, noMount: true, wantErr: "envd mount"},
+		{name: "cache miss rejects fresh unsafe template", cacheMiss: true, readOnlyMount: true, wantErr: "envd startup mount"},
 		{name: "cache miss with unavailable live reader", cacheMiss: true, liveError: apierrors.NewServiceUnavailable("live reader unavailable"), wantErr: "live reader unavailable"},
 		{name: "cache miss with forbidden live reader", cacheMiss: true, liveError: apierrors.NewForbidden(schema.GroupResource{Group: v1alpha1.GroupVersion.Group, Resource: "sandboxtemplates"}, "template", nil), wantErr: "forbidden"},
 		{name: "forbidden cache read never falls back", cacheError: apierrors.NewForbidden(schema.GroupResource{Group: v1alpha1.GroupVersion.Group, Resource: "sandboxtemplates"}, "template", nil), wantErr: "forbidden"},
@@ -92,7 +92,7 @@ func TestDeferredTemplateRefAdmission(t *testing.T) {
 			v.Finalizers = []string{"test/retain"}
 		}},
 		{name: "missing template", missingTemplate: true, wantErr: "not found"},
-		{name: "missing mount", noMount: true, wantErr: "envd mount"},
+		{name: "mount can be supplied by runtime injection", noMount: true},
 		{name: "missing runtime", noRuntime: true, wantErr: "requires agent-runtime"},
 		{name: "missing mount and pool runtime", noMount: true, noRuntime: true, wantErr: "requires agent-runtime"},
 		{name: "missing referenced pod template", templateFields: []string{"spec.template.spec.containers"}, wantErr: "requires a main container", mutateTemplate: func(v *v1alpha1.SandboxTemplate) {
@@ -107,7 +107,7 @@ func TestDeferredTemplateRefAdmission(t *testing.T) {
 		{name: "referenced app probe", templateFields: []string{"spec.template.spec.containers[0].readinessProbe"}, wantErr: "probe on the runtime port", mutateTemplate: func(v *v1alpha1.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers[0].ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)}}}
 		}},
-		{name: "inline missing mount keeps field", inlineTemplate: true, skipLookup: true, noMount: true, wantErr: "envd mount"},
+		{name: "inline read-only mount keeps field", inlineTemplate: true, skipLookup: true, readOnlyMount: true, wantErr: "envd startup mount"},
 		{name: "inline missing main keeps field", inlineTemplate: true, skipLookup: true, templateFields: []string{"spec.template.spec.containers"}, wantErr: "requires a main container", mutateTemplate: func(v *v1alpha1.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers = nil
 		}},
@@ -125,11 +125,11 @@ func TestDeferredTemplateRefAdmission(t *testing.T) {
 			p.Spec.Runtimes = append(p.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "extra-runtime"})
 		}},
 		{name: "templateRef change with deleted reference", operation: admissionv1.Update, missingTemplate: true, wantErr: "not found", changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.TemplateRef.Name = "old-template" }},
-		{name: "startup mode change revalidates unsafe template", operation: admissionv1.Update, noMount: true, wantErr: "envd mount", changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.StartupMode = v1alpha1.StartupModeImmediate }},
-		{name: "runtimes change revalidates unsafe template", operation: admissionv1.Update, noMount: true, wantErr: "envd mount", changeOld: func(p *v1alpha1.SandboxSet) {
+		{name: "startup mode change revalidates unsafe template", operation: admissionv1.Update, readOnlyMount: true, wantErr: "envd startup mount", changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.StartupMode = v1alpha1.StartupModeImmediate }},
+		{name: "runtimes change revalidates unsafe template", operation: admissionv1.Update, readOnlyMount: true, wantErr: "envd startup mount", changeOld: func(p *v1alpha1.SandboxSet) {
 			p.Spec.Runtimes = append(p.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "extra-runtime"})
 		}},
-		{name: "templateRef change revalidates unsafe template", operation: admissionv1.Update, noMount: true, wantErr: "envd mount", changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.TemplateRef.Name = "old-template" }},
+		{name: "templateRef change revalidates unsafe template", operation: admissionv1.Update, readOnlyMount: true, wantErr: "envd startup mount", changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.TemplateRef.Name = "old-template" }},
 		{name: "runtime removal rejected on update", operation: admissionv1.Update, noRuntime: true, wantErr: "requires agent-runtime"},
 		{name: "safe startup mode change", operation: admissionv1.Update, changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.StartupMode = v1alpha1.StartupModeImmediate }},
 		{name: "metadata update during cache lag does not read", operation: admissionv1.Update, cacheMiss: true, skipLookup: true, change: func(p *v1alpha1.SandboxSet) {
@@ -141,16 +141,19 @@ func TestDeferredTemplateRefAdmission(t *testing.T) {
 			p.Spec.Runtimes = append(p.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "extra-runtime"})
 		}},
 		{name: "templateRef change resolves fresh template", operation: admissionv1.Update, cacheMiss: true, changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.TemplateRef.Name = "old-template" }},
-		{name: "startup mode change rejects fresh unsafe template", operation: admissionv1.Update, cacheMiss: true, noMount: true, wantErr: "envd mount", changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.StartupMode = v1alpha1.StartupModeImmediate }},
-		{name: "runtimes change rejects fresh unsafe template", operation: admissionv1.Update, cacheMiss: true, noMount: true, wantErr: "envd mount", changeOld: func(p *v1alpha1.SandboxSet) {
+		{name: "startup mode change rejects fresh unsafe template", operation: admissionv1.Update, cacheMiss: true, readOnlyMount: true, wantErr: "envd startup mount", changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.StartupMode = v1alpha1.StartupModeImmediate }},
+		{name: "runtimes change rejects fresh unsafe template", operation: admissionv1.Update, cacheMiss: true, readOnlyMount: true, wantErr: "envd startup mount", changeOld: func(p *v1alpha1.SandboxSet) {
 			p.Spec.Runtimes = append(p.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "extra-runtime"})
 		}},
-		{name: "templateRef change rejects fresh unsafe template", operation: admissionv1.Update, cacheMiss: true, noMount: true, wantErr: "envd mount", changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.TemplateRef.Name = "old-template" }},
+		{name: "templateRef change rejects fresh unsafe template", operation: admissionv1.Update, cacheMiss: true, readOnlyMount: true, wantErr: "envd startup mount", changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.TemplateRef.Name = "old-template" }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			template := &v1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Name: "template", Namespace: "default"}, Spec: v1alpha1.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:test", VolumeMounts: []corev1.VolumeMount{{Name: "envd-volume", MountPath: "/mnt/envd"}}}}}}}}
 			if tt.noMount {
 				template.Spec.Template.Spec.Containers[0].VolumeMounts = nil
+			}
+			if tt.readOnlyMount {
+				template.Spec.Template.Spec.Containers[0].VolumeMounts[0].ReadOnly = true
 			}
 			if tt.mutateTemplate != nil {
 				tt.mutateTemplate(template)
@@ -236,7 +239,7 @@ func TestDeferredTemplateRefAdmission(t *testing.T) {
 				require.EqualValues(t, 422, response.Result.Code)
 				require.Contains(t, response.Result.Message, tt.wantErr)
 				templateFields := tt.templateFields
-				if tt.noMount {
+				if tt.readOnlyMount {
 					templateFields = append(templateFields, "spec.template.spec.containers[0].volumeMounts")
 				}
 				for _, originalField := range templateFields {

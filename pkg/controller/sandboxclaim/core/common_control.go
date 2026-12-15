@@ -100,8 +100,14 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	// Step 2: Get current count from status
 	statusCount := claim.Status.ClaimedReplicas
 
-	if err := c.resumeDeferredClaims(ctx, claim, sandboxSet); err != nil {
+	waitForCount, err := c.resumeDeferredClaims(ctx, claim, sandboxSet)
+	if err != nil {
 		return RequeueAfter(ClaimRetryInterval), err
+	}
+	if waitForCount {
+		// The completion annotation and Sandbox Ready are written separately.
+		// Do not pick more stock until the recovered ownership can be counted.
+		return RequeueAfter(ClaimRetryInterval), nil
 	}
 
 	// Step 3: Recovery logic - query actual count to prevent loss
@@ -626,12 +632,14 @@ func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agent
 	return opts, storageAuthKey, storageAuthValue, nil
 }
 
-func (c *commonControl) resumeDeferredClaims(ctx context.Context, claim *agentsv1alpha1.SandboxClaim, pool *agentsv1alpha1.SandboxSet) error {
+// resumeDeferredClaims reports whether ownership must settle before any new pick.
+func (c *commonControl) resumeDeferredClaims(ctx context.Context, claim *agentsv1alpha1.SandboxClaim, pool *agentsv1alpha1.SandboxSet) (bool, error) {
 	boxes, err := c.cache.ListSandboxes(ctx, cache.ListSandboxesOptions{User: string(claim.UID), Namespace: claim.Namespace})
 	if err != nil {
-		return err
+		return false, err
 	}
 	var opts *claimengine.Options
+	waitForCount := false
 	for _, box := range boxes {
 		state, _ := utils.GetSandboxState(box)
 		if state == sandboxstate.Dead || state == sandboxstate.Expired || box.Spec.StartupMode != agentsv1alpha1.StartupModeDeferred {
@@ -639,11 +647,11 @@ func (c *commonControl) resumeDeferredClaims(ctx context.Context, claim *agentsv
 		}
 		request, err := runtimeclient.GetInitRuntimeRequest(box)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if request != nil && request.StartupDelivered {
 			if state == sandboxstate.Provisioning {
-				return fmt.Errorf("delivered Deferred sandbox %s is temporarily not ready", box.Name)
+				waitForCount = true
 			}
 			continue
 		}
@@ -652,15 +660,16 @@ func (c *commonControl) resumeDeferredClaims(ctx context.Context, claim *agentsv
 			originalPool.Spec.StartupMode = box.Spec.StartupMode
 			built, err := c.buildClaimOptions(ctx, claim, originalPool)
 			if err != nil {
-				return err
+				return false, err
 			}
 			opts = &built
 		}
 		if err := claimengine.ResumeDeferredClaim(ctx, box, *opts, c.cache); err != nil {
-			return err
+			return false, err
 		}
+		waitForCount = true
 	}
-	return nil
+	return waitForCount, nil
 }
 
 // countClaimedSandboxes counts active sandboxes claimed by this claim.

@@ -129,9 +129,10 @@ func TestInfraClaimSandbox_LogsExcludeStartupSecrets(t *testing.T) {
 				EnvVars: map[string]string{"SECRET_ENV_NAME": "SECRET_ENV_VALUE"},
 				Command: []string{"SECRET_COMMAND_EXEC", "SECRET_COMMAND_ARG1", "SECRET_COMMAND_ARG2"},
 			}
-			rt := newStartupPublicationRuntime(t, tt.fault, "pod-uid", data)
+			uid := types.UID(uuid.NewString())
+			rt := newStartupPublicationRuntime(t, tt.fault, string(uid), "pod-uid", data)
 			box := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-				Name: "claimed", Namespace: "default", UID: types.UID(uuid.NewString()), CreationTimestamp: metav1.Now(),
+				Name: "claimed", Namespace: "default", UID: uid, CreationTimestamp: metav1.Now(),
 				Labels: map[string]string{v1alpha1.LabelSandboxTemplate: "test-template"}, OwnerReferences: GetSbsOwnerReference(),
 				Annotations: map[string]string{v1alpha1.AnnotationRuntimeURL: rt.server.URL},
 			}, Spec: v1alpha1.SandboxSpec{StartupMode: v1alpha1.StartupModeDeferred,
@@ -142,7 +143,7 @@ func TestInfraClaimSandbox_LogsExcludeStartupSecrets(t *testing.T) {
 			cache, cli, err := cachetest.NewTestCache(t, box, startupPublicationPod(box))
 			require.NoError(t, err)
 			i := &Infra{Cache: rt.withCompletionChecks(cache, cli), claimLockChannel: make(chan struct{}, 1)}
-			opts := infra.ClaimSandboxOptions{
+			opts := infra.ClaimSandboxOptions{Options: claim.Options{
 				User: "owner", Namespace: "default", Template: "test-template", CandidateCounts: 3,
 				ClaimTimeout: time.Second, WaitReadyTimeout: time.Second, AccessToken: token,
 				InitRuntime: &runtimeconfig.InitRuntimeOptions{SkipInit: tt.skipInit, SkipRefresh: true,
@@ -157,7 +158,7 @@ func TestInfraClaimSandbox_LogsExcludeStartupSecrets(t *testing.T) {
 					s.SetAnnotations(annotations)
 					return nil
 				},
-			}
+			}}
 			originalRequest, err := json.Marshal(opts.InitRuntime)
 			require.NoError(t, err)
 			originalClaim := opts.Claim.DeepCopy()

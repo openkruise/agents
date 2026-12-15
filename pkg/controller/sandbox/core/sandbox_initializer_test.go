@@ -111,14 +111,14 @@ func TestInitializeDeferredStartup(t *testing.T) {
 		{name: "unclaimed pool never releases", mode: agentsv1alpha1.StartupModeDeferred},
 		{name: "interrupted claim is not released by resume", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, pending: true},
 		{name: "delayed original claim completion permits exactly one new generation replay", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, delayedClaim: true},
-		{name: "lost completion response recovers the published generation", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, pending: true, signal: "new-uid"},
-		{name: "stale publication never releases a new generation", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, pending: true, signal: "old-uid"},
+		{name: "lost completion response recovers the published delivery", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, pending: true, signal: "sandbox-uid"},
+		{name: "a different Sandbox's signal never releases a clone", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, pending: true, signal: "source-sandbox-uid"},
 		{name: "publication read failure fails closed", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, pending: true, fail: true},
 		{name: "completed current generation never repeats postprocessing", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, current: true},
 		{name: "immediate never delivers files", claimed: true},
 		{name: "old generation publication read failure precedes replay", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, fail: true},
-		{name: "old delivered generation with new published signal only records", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "new-uid"},
-		{name: "published new generation recovers forbidden accounting next round", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "new-uid", patchRetry: true},
+		{name: "snapshot resume with preserved signal only records the new Pod", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "sandbox-uid"},
+		{name: "published delivery recovers forbidden accounting next round", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "sandbox-uid", patchRetry: true},
 		{name: "replay lost publication response waits across rounds then records", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, lostPublication: true},
 		{name: "signal read failure cannot erase unknown publication across rounds", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, lostPublication: true, readFailure: true},
 		{name: "redaction pending forbidden signal body", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, pending: true, fail: true, redaction: true},
@@ -131,16 +131,16 @@ func TestInitializeDeferredStartup(t *testing.T) {
 		{name: "redaction prepare malicious process end failure", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, prepareFailure: true, processEndError: true, redaction: true},
 		{name: "redaction prepare malicious transport trailer failure", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, prepareFailure: true, redaction: true},
 		{name: "redaction successful terminal event followed by malicious trailer", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, terminalTrailer: true, redaction: true},
-		{name: "published signal cannot bypass sandbox UID fence", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "new-uid", change: func(t *testing.T, box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
+		{name: "published signal cannot bypass sandbox UID fence", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "sandbox-uid", change: func(t *testing.T, box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
 			box.UID = "replaced-sandbox"
 		}, wantError: "generation changed"},
-		{name: "published signal cannot bypass pod UID fence", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "new-uid", change: func(_ *testing.T, _ *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
+		{name: "published signal cannot bypass pod UID fence", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "sandbox-uid", change: func(_ *testing.T, _ *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
 			pod.UID = "replaced-pod"
 		}, wantError: "generation changed"},
-		{name: "published signal cannot bypass startup request fence", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "new-uid", change: func(t *testing.T, box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
+		{name: "published signal cannot bypass startup request fence", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "sandbox-uid", change: func(t *testing.T, box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
 			box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = `{"accessToken":"access-token","command":["false"],"startupDelivered":true,"startupPodUID":"old-uid"}`
 		}, wantError: "request changed"},
-		{name: "published signal cannot bypass recorded token fence", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "new-uid", change: func(t *testing.T, box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
+		{name: "published signal cannot bypass recorded token fence", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "sandbox-uid", change: func(t *testing.T, box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
 			request, err := utilruntime.GetInitRuntimeRequest(box)
 			require.NoError(t, err)
 			require.NotNil(t, request)
@@ -227,7 +227,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				switch {
 				case strings.Contains(cfg.Args[1], "mktemp -d"):
 					calls = append(calls, "prepare")
-					assert.Equal(t, []string{utils.SandboxEnvClaimDir, "new-uid"}, cfg.Args[3:])
+					assert.Equal(t, []string{utils.SandboxEnvClaimDir, "sandbox-uid"}, cfg.Args[3:])
 					if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Data{Data: &process.ProcessEvent_DataEvent{Output: &process.ProcessEvent_DataEvent_Stdout{Stdout: []byte(stage + "\n")}}}}}); err != nil {
 						return err
 					}
@@ -237,8 +237,8 @@ func TestInitializeDeferredStartup(t *testing.T) {
 					if tt.empty {
 						hasData = "0"
 					}
-					assert.Equal(t, []string{utils.SandboxEnvClaimDir, "new-uid", stage, hasData, hasData}, cfg.Args[3:])
-					assert.Equal(t, "new-uid", files[stage+"/.env_ready"])
+					assert.Equal(t, []string{utils.SandboxEnvClaimDir, "sandbox-uid", stage, hasData, hasData}, cfg.Args[3:])
+					assert.Equal(t, "sandbox-uid", files[stage+"/.env_ready"])
 					publicationAttempted = true
 					if tt.lostPublication && !tt.redaction {
 						// No terminal event: publication stays unknown until the signal becomes visible.
@@ -254,7 +254,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 						}
 						return connect.NewError(connect.CodeUnavailable, errors.New("transport trailer: "+dummySecret))
 					}
-					signal = "new-uid"
+					signal = "sandbox-uid"
 				case strings.Contains(cfg.Args[1], "rm -rf"):
 					calls = append(calls, "cleanup")
 					assert.Equal(t, []string{utils.SandboxEnvClaimDir, stage}, cfg.Args[3:])
@@ -381,7 +381,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				box.Annotations[identity.AnnotationAgentName] = "original-claim"
 				box.Annotations[agentsv1alpha1.AnnotationCSIVolumeConfig] = "invalid-csi-request"
 			}
-			if tt.pending || tt.current || tt.signal == "new-uid" {
+			if tt.pending || tt.current || tt.signal == "sandbox-uid" {
 				poisonPostprocessing(box)
 			}
 			box.Status.PodInfo.PodUID = "old-uid"
@@ -663,7 +663,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				nextRound()
 				mu.Lock()
 				require.True(t, publicationAttempted)
-				signal = "new-uid"
+				signal = "sandbox-uid"
 				mu.Unlock()
 				err = run()
 				require.NoError(t, err)
@@ -681,7 +681,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				assert.Empty(t, apiCalls)
 				return
 			}
-			if tt.pending && tt.signal != "new-uid" && !tt.fail {
+			if tt.pending && tt.signal != "sandbox-uid" && !tt.fail {
 				require.ErrorIs(t, err, utilruntime.ErrStartupDeliveryPending)
 				assert.Equal(t, []string{"GET /files"}, calls)
 				assert.Empty(t, files)
@@ -713,14 +713,14 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				assert.Empty(t, apiCalls)
 				return
 			}
-			if tt.signal == "new-uid" {
+			if tt.signal == "sandbox-uid" {
 				assert.Empty(t, files, "published recovery must not replay startup files")
 				if !tt.patchRetry {
 					assert.Equal(t, []string{"GET /files"}, calls)
 					assert.Equal(t, []string{"get sandbox", "get pod", "patch sandbox"}, apiCalls)
 				}
 			} else {
-				assert.Equal(t, "new-uid", files[stage+"/.env_ready"])
+				assert.Equal(t, "sandbox-uid", files[stage+"/.env_ready"])
 				if !tt.lostPublication {
 					wantCalls := []string{"GET /files"}
 					if tt.delayedClaim {
@@ -757,7 +757,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 			assert.Equal(t, request.Command, recorded.Command)
 			assert.Equal(t, storedBox.UID, persisted.UID)
 			assert.Equal(t, accessToken, persisted.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken])
-			if tt.pending || tt.signal == "new-uid" || tt.lostPublication {
+			if tt.pending || tt.signal == "sandbox-uid" || tt.lostPublication {
 				assert.Equal(t, "original-claim", persisted.Annotations[identity.AnnotationAgentName])
 				assert.Equal(t, "invalid-csi-request", persisted.Annotations[agentsv1alpha1.AnnotationCSIVolumeConfig])
 			}

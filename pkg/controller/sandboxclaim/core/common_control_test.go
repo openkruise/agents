@@ -67,10 +67,12 @@ import (
 
 func TestEnsureClaimResumesInterruptedStartup(t *testing.T) {
 	for _, tt := range []struct {
-		name           string
-		fail, notReady bool
+		name               string
+		fail, notReady     bool
+		readyStatusDelayed bool
 	}{
 		{name: "successful recovery"}, {name: "delivery failure", fail: true}, {name: "temporary NotReady", notReady: true},
+		{name: "recovery holds the replica slot before Ready is persisted", readyStatusDelayed: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			processServer := testutils.NewTestRuntimeServer(testutils.TestRuntimeServerOptions{
@@ -98,8 +100,9 @@ func TestEnsureClaimResumesInterruptedStartup(t *testing.T) {
 				agentsv1alpha1.AnnotationRuntimeAccessToken: runtimeclient.AccessToken,
 				agentsv1alpha1.AnnotationInitRuntimeRequest: `{"skipInit":true}`,
 			}}, Spec: agentsv1alpha1.SandboxSpec{StartupMode: agentsv1alpha1.StartupModeDeferred}, Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning, PodInfo: agentsv1alpha1.PodInfo{PodUID: "pod-uid", PodIP: "127.0.0.1"}, Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}}}
-			if tt.notReady {
+			if tt.notReady || tt.readyStatusDelayed {
 				box.Status.Conditions[0].Status = metav1.ConditionFalse
+				box.Status.Conditions[0].Reason = "StartupDeliveryPending"
 			}
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 				Name: box.Name, Namespace: box.Namespace, UID: box.Status.PodInfo.PodUID,
@@ -108,9 +111,14 @@ func TestEnsureClaimResumesInterruptedStartup(t *testing.T) {
 			if tt.notReady {
 				pod.Status.Conditions[0].Status = corev1.ConditionFalse
 			}
-			cache, cli, err := cachetest.NewTestCache(t, box, pod)
+			spare := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "spare", Namespace: box.Namespace, UID: "spare-uid",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, agentsv1alpha1.SandboxSetControllerKind)},
+				Labels:          map[string]string{agentsv1alpha1.LabelSandboxPool: pool.Name, agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.False}},
+				Spec: box.Spec, Status: *box.Status.DeepCopy()}
+			spare.Status.Conditions[0].Status = metav1.ConditionTrue
+			provider, cli, err := cachetest.NewTestCache(t, box, pod, spare)
 			require.NoError(t, err)
-			control := NewCommonControl(cli, record.NewFakeRecorder(20), cache, nil).(*commonControl)
+			control := NewCommonControl(cli, record.NewFakeRecorder(20), provider, nil).(*commonControl)
 			status := &agentsv1alpha1.SandboxClaimStatus{}
 			strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: pool, NewStatus: status})
 			if tt.fail || tt.notReady {
@@ -119,8 +127,33 @@ func TestEnsureClaimResumesInterruptedStartup(t *testing.T) {
 				assert.False(t, strategy.Immediate)
 			} else {
 				require.NoError(t, err)
+				assert.Zero(t, status.ClaimedReplicas)
+				assert.False(t, strategy.Immediate)
+				assertOwned := func() *agentsv1alpha1.Sandbox {
+					owned, err := provider.ListSandboxes(t.Context(), cache.ListSandboxesOptions{User: string(claim.UID), Namespace: claim.Namespace})
+					require.NoError(t, err)
+					require.Len(t, owned, 1)
+					require.Equal(t, box.UID, owned[0].UID)
+					request, err := runtimeclient.GetInitRuntimeRequest(owned[0])
+					require.NoError(t, err)
+					require.True(t, request.StartupDelivered)
+					return owned[0]
+				}
+				stored := assertOwned()
+				if tt.readyStatusDelayed {
+					strategy, err = control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: pool, NewStatus: status})
+					require.NoError(t, err)
+					assert.Zero(t, status.ClaimedReplicas)
+					assert.False(t, strategy.Immediate)
+					stored = assertOwned().DeepCopy()
+					stored.Status.Conditions[0].Status = metav1.ConditionTrue
+					require.NoError(t, cli.Status().Update(t.Context(), stored))
+				}
+				strategy, err = control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: pool, NewStatus: status})
+				require.NoError(t, err)
 				assert.EqualValues(t, 1, status.ClaimedReplicas)
 				assert.True(t, strategy.Immediate)
+				assertOwned()
 			}
 		})
 	}

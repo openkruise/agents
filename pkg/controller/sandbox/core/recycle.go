@@ -238,6 +238,10 @@ func (r *SandboxRecycleControl) ensureCSIResetSignal(ctx context.Context, box *a
 // and an error if any check fails.
 func (r *SandboxRecycleControl) validateRecyclePreconditions(ctx context.Context, args EnsureFuncArgs) (*agentsv1alpha1.SandboxSet, error) {
 	box := args.Box
+	if box.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred {
+		// Returning the same Pod would keep the previous delivery's files and process.
+		return nil, fmt.Errorf("Deferred startup sandboxes cannot be recycled into the pool")
+	}
 
 	poolName := box.Labels[agentsv1alpha1.LabelSandboxPool]
 	if poolName == "" {

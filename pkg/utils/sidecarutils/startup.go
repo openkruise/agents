@@ -51,7 +51,7 @@ func ValidateDeferredStartup(mode agentsv1alpha1.StartupMode, runtimes []agentsv
 	if !startupRootUser(template.Spec.SecurityContext, main.SecurityContext) {
 		errs = append(errs, field.Invalid(mainPath.Child("securityContext"), nil, "Deferred startup currently requires a root main container and root envd"))
 	}
-	if _, err := startupMount(main); err != nil {
+	if _, err := startupMount(main, template.Spec.Volumes, false); err != nil {
 		errs = append(errs, field.Invalid(mainPath.Child("volumeMounts"), nil, err.Error()))
 	}
 	for _, c := range template.Spec.InitContainers {
@@ -105,7 +105,9 @@ func startupRootUser(pod *corev1.PodSecurityContext, container *corev1.SecurityC
 	return (uid == nil || *uid == 0) && (nonRoot == nil || !*nonRoot)
 }
 
-func startupMount(c *corev1.Container) (corev1.VolumeMount, error) {
+// startupMount rejects conflicts in the input template, but only requires the
+// complete mount and volume after runtime injection has run.
+func startupMount(c *corev1.Container, volumes []corev1.Volume, assembled bool) (corev1.VolumeMount, error) {
 	var mount *corev1.VolumeMount
 	root := path.Dir(utils.RunWithEnvsScript)
 	destinations := make(map[string]string, len(c.VolumeMounts))
@@ -132,7 +134,21 @@ func startupMount(c *corev1.Container) (corev1.VolumeMount, error) {
 		}
 	}
 	if mount == nil {
-		return corev1.VolumeMount{}, fmt.Errorf("Deferred startup requires an envd mount at %s", path.Dir(utils.RunWithEnvsScript))
+		if assembled {
+			return corev1.VolumeMount{}, fmt.Errorf("Deferred startup requires an envd mount at %s", root)
+		}
+		return corev1.VolumeMount{}, nil
+	}
+	for _, volume := range volumes {
+		if volume.Name == mount.Name {
+			if volume.EmptyDir == nil {
+				return corev1.VolumeMount{}, fmt.Errorf("Deferred startup requires the envd volume to be a per-pod emptyDir")
+			}
+			return *mount, nil
+		}
+	}
+	if assembled {
+		return corev1.VolumeMount{}, fmt.Errorf("envd startup volume %q is missing", mount.Name)
 	}
 	return *mount, nil
 }
@@ -147,18 +163,9 @@ func PrepareDeferredStartup(box *agentsv1alpha1.Sandbox, pod *corev1.Pod) error 
 	if !startupRootUser(pod.Spec.SecurityContext, pod.Spec.Containers[0].SecurityContext) {
 		return fmt.Errorf("Deferred startup currently requires a root main container and root envd")
 	}
-	mount, err := startupMount(&pod.Spec.Containers[0])
+	mount, err := startupMount(&pod.Spec.Containers[0], pod.Spec.Volumes, true)
 	if err != nil {
 		return err
-	}
-	emptyDir := false
-	for _, v := range pod.Spec.Volumes {
-		if v.Name == mount.Name {
-			emptyDir = v.EmptyDir != nil
-		}
-	}
-	if !emptyDir {
-		return fmt.Errorf("Deferred startup requires the envd volume to be a per-pod emptyDir")
 	}
 	var runtime *corev1.Container
 	for i := range pod.Spec.InitContainers {
@@ -174,11 +181,13 @@ func PrepareDeferredStartup(box *agentsv1alpha1.Sandbox, pod *corev1.Pod) error 
 	if !startupRootUser(pod.Spec.SecurityContext, runtime.SecurityContext) {
 		return fmt.Errorf("Deferred startup staging requires a root runtime container")
 	}
-	runtimeMount, err := startupMount(runtime)
-	if err != nil || runtimeMount.Name != mount.Name || runtimeMount.ReadOnly {
+	runtimeMount, err := startupMount(runtime, pod.Spec.Volumes, true)
+	if err != nil {
+		return fmt.Errorf("invalid agent-runtime startup mount: %w", err)
+	}
+	if runtimeMount.Name != mount.Name {
 		return fmt.Errorf("agent-runtime must mount the same envd volume writable at %s", mount.MountPath)
 	}
-	mount.ReadOnly = false
 	staging := corev1.Container{
 		Name: startupScriptsContainer, Image: runtime.Image, ImagePullPolicy: runtime.ImagePullPolicy,
 		Command: []string{"sh", "-c", fmt.Sprintf("umask 077 && cp /workspace/%s %s/ && chmod 0755 %s && mkdir -p -m 0700 %s && chmod 0700 %s",
