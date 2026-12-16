@@ -234,6 +234,18 @@ func TestParametersFrom(t *testing.T) {
 			assert.Equal(t, tt.want, ParametersFrom(tt.annotations, tt.labels, prefix))
 		})
 	}
+
+	t.Run("multiple accepted prefixes during migration", func(t *testing.T) {
+		annotations := map[string]string{
+			"network.agents.kruise.io/extra-security-group-ids":        "sg-1",
+			"network.agents.alibabacloud.com/extra-security-group-ids": "sg-2",
+		}
+		got := ParametersFrom(annotations, nil,
+			"network.agents.kruise.io/", "network.agents.alibabacloud.com/")
+		// The earliest listed prefix wins deterministically; annotations win
+		// over labels within one prefix.
+		assert.Equal(t, map[string]string{"extra-security-group-ids": "sg-1"}, got)
+	})
 }
 
 func TestRegistryInvoke(t *testing.T) {
@@ -434,10 +446,9 @@ func TestRegistryInvoke(t *testing.T) {
 		}()
 		<-entered
 
-		shortCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-		defer cancel()
-		err := reg.Invoke(shortCtx, "test-adapter", req)
+		err := reg.Invoke(t.Context(), "test-adapter", req)
 		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrInFlightLimit))
 		assert.Contains(t, err.Error(), "in-flight limit")
 
 		close(release)
@@ -551,7 +562,7 @@ func TestLoadErrors(t *testing.T) {
 		{
 			name:   "bad endpoint",
 			config: "adapters:\n- name: suite\n  endpoint: not-a-url\n",
-			expect: "not a valid http(s) URL",
+			expect: "not a valid https URL",
 		},
 		{
 			name:   "cert without key",
@@ -783,16 +794,18 @@ func TestRegistryDynamicConfig(t *testing.T) {
 
 	var approved atomic.Bool
 	approved.Store(true)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	ca := newTestCA(t)
+	srv := newPlainTLSServer(t, ca, func(w http.ResponseWriter, _ *http.Request) {
 		if approved.Load() {
 			_, _ = w.Write([]byte(`{"code":0,"message":"success","approved":true}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"code":40001,"message":"declined","approved":false}`))
-	}))
-	t.Cleanup(srv.Close)
+	})
+	caPath := filepath.Join(t.TempDir(), "ca.crt")
+	require.NoError(t, os.WriteFile(caPath, ca.certPEM, 0o600))
 
-	adapters := fmt.Sprintf("adapters:\n- name: %s\n  endpoint: %s/api/v1/notify\n", DefaultAdapterName, srv.URL)
+	adapters := fmt.Sprintf("adapters:\n- name: %s\n  endpoint: %s/api/v1/notify\n  caFile: %s\n", DefaultAdapterName, srv.URL, caPath)
 	cfg := `dynamicConfig:
   configMapRef:
     namespace: tenant-ns
@@ -904,6 +917,32 @@ adapters:
 		_, err := Load(p, 8, time.Minute, strategy)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "scheme")
+	})
+
+	t.Run("http scheme without bearer token fails", func(t *testing.T) {
+		cfg := `adapters:
+- name: securitygroup
+  provider: SelfHostedService
+  selfHostedService:
+    service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443, scheme: http}
+`
+		p := filepath.Join(t.TempDir(), "callout.yaml")
+		require.NoError(t, os.WriteFile(p, []byte(cfg), 0o600))
+		_, err := Load(p, 8, time.Minute, strategy)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "requires auth.token")
+	})
+
+	t.Run("plain http endpoint is rejected", func(t *testing.T) {
+		cfg := `adapters:
+- name: securitygroup
+  endpoint: http://10.0.0.1:8080/api/v1/notify
+`
+		p := filepath.Join(t.TempDir(), "callout.yaml")
+		require.NoError(t, os.WriteFile(p, []byte(cfg), 0o600))
+		_, err := Load(p, 8, time.Minute, strategy)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not a valid https URL")
 	})
 }
 

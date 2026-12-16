@@ -78,6 +78,10 @@ var (
 	// callout registry was not assembled at startup — a configuration
 	// problem rather than a runtime failure.
 	ErrRegistryNotConfigured = errors.New("callout registry is not configured")
+	// ErrInFlightLimit reports that the invocation concurrency bound is
+	// reached. Callers surface it and retry with backoff instead of holding a
+	// reconcile worker while waiting for a free slot.
+	ErrInFlightLimit = errors.New("callout in-flight limit reached")
 )
 
 // Request carries the sandbox identity sent to the external service. The
@@ -129,24 +133,40 @@ func ResolveTrigger(newKey, legacyKey string, annotations, labels map[string]str
 // annotations and labels. Keys under the given prefix are included with the
 // prefix stripped; annotations win over labels for the same stripped key and
 // empty values are skipped. Returns nil when no key matches.
-func ParametersFrom(annotations, labels map[string]string, prefix string) map[string]string {
-	if prefix == "" {
-		return nil
-	}
+func ParametersFrom(annotations, labels map[string]string, prefixes ...string) map[string]string {
 	var params map[string]string
-	add := func(k, v string) {
-		if after, ok := strings.CutPrefix(k, prefix); ok && v != "" {
-			if params == nil {
-				params = make(map[string]string, 1)
-			}
-			params[after] = v
+	// Prefixes are evaluated in order and the earliest match wins, so callers
+	// can put the canonical prefix first and deprecation aliases after it.
+	for _, prefix := range prefixes {
+		if prefix == "" {
+			continue
 		}
-	}
-	for k, v := range labels {
-		add(k, v)
-	}
-	for k, v := range annotations {
-		add(k, v)
+		local := map[string]string{}
+		for k, v := range labels {
+			if v == "" {
+				continue
+			}
+			if after, ok := strings.CutPrefix(k, prefix); ok {
+				local[after] = v
+			}
+		}
+		for k, v := range annotations {
+			if v == "" {
+				continue
+			}
+			if after, ok := strings.CutPrefix(k, prefix); ok {
+				local[after] = v // annotations win over labels
+			}
+		}
+		for k, v := range local {
+			if _, exists := params[k]; exists {
+				continue
+			}
+			if params == nil {
+				params = make(map[string]string, len(local))
+			}
+			params[k] = v
+		}
 	}
 	return params
 }
@@ -360,6 +380,20 @@ func (r *Registry) Lookup(name string) (Adapter, bool) {
 	return ac.adapter, true
 }
 
+// HasAdapter reports whether the registry can serve the given adapter name:
+// a statically registered adapter, or any name when a dynamicConfig source is
+// configured (its content is only known at invocation time). Callers use it
+// for fail-fast checks before touching pool instances.
+func (r *Registry) HasAdapter(name string) bool {
+	if r == nil {
+		return false
+	}
+	if _, ok := r.adapters[name]; ok {
+		return true
+	}
+	return r.dynamic != nil
+}
+
 // DynamicSource reports the tenant ConfigMap backing dynamically loaded
 // adapters, if dynamicConfig is configured.
 func (r *Registry) DynamicSource() (namespace, name, key string, ok bool) {
@@ -472,8 +506,8 @@ func (ac AdapterConfig) adapter(provider Strategy) (Adapter, error) {
 		return Adapter{}, errors.New("endpoint is required")
 	}
 	u, err := url.Parse(ac.Endpoint)
-	if err != nil || (u.Scheme != schemeHTTPS && u.Scheme != schemeHTTP) || u.Host == "" {
-		return Adapter{}, fmt.Errorf("endpoint %q is not a valid http(s) URL", ac.Endpoint)
+	if err != nil || u.Scheme != schemeHTTPS || u.Host == "" {
+		return Adapter{}, fmt.Errorf("endpoint %q is not a valid https URL", ac.Endpoint)
 	}
 	adapter := Adapter{Name: ac.Name, Endpoint: ac.Endpoint, ServerName: ac.ServerName}
 	if ac.CAFile != "" {
@@ -517,6 +551,12 @@ func (ac AdapterConfig) selfHostedServiceAdapter(provider Strategy) (Adapter, er
 	}
 	if spec.Service.Scheme != "" && spec.Service.Scheme != schemeHTTP && spec.Service.Scheme != schemeHTTPS {
 		return Adapter{}, fmt.Errorf("selfHostedService.service.scheme %q must be http or https", spec.Service.Scheme)
+	}
+	// Plaintext http is only acceptable when the caller authenticates with a
+	// bearer token: an unauthenticated plaintext approval channel could be
+	// answered by anyone able to reach the endpoint.
+	if spec.Service.Scheme == schemeHTTP && spec.Auth.Token == nil {
+		return Adapter{}, errors.New("selfHostedService.service.scheme http requires auth.token")
 	}
 	if spec.Service.Path == "" {
 		spec.Service.Path = "/api/v1/notify"
@@ -619,11 +659,23 @@ func buildAdapterClient(adapter Adapter, defaultTimeout time.Duration) (*adapter
 	}
 	if adapter.Service == nil {
 		u, err := url.Parse(adapter.Endpoint)
-		if err != nil || (u.Scheme != schemeHTTPS && u.Scheme != schemeHTTP) || u.Host == "" {
-			return nil, fmt.Errorf("adapter %q endpoint %q is not a valid http(s) URL", adapter.Name, adapter.Endpoint)
+		if err != nil || u.Scheme != schemeHTTPS || u.Host == "" {
+			return nil, fmt.Errorf("adapter %q endpoint %q is not a valid https URL", adapter.Name, adapter.Endpoint)
 		}
 		if tlsCfg.ServerName == "" {
 			tlsCfg.ServerName = u.Hostname()
+		}
+	} else {
+		// Approval-channel contract at construction time: plaintext http is
+		// only acceptable when the caller authenticates with a bearer token;
+		// an unauthenticated plaintext channel could be answered by anyone
+		// able to reach the endpoint.
+		scheme := adapter.Service.Scheme
+		if scheme != "" && scheme != schemeHTTP && scheme != schemeHTTPS {
+			return nil, fmt.Errorf("adapter %q service scheme %q must be http or https", adapter.Name, scheme)
+		}
+		if scheme == schemeHTTP && adapter.Token == "" {
+			return nil, fmt.Errorf("adapter %q: scheme http requires a bearer token", adapter.Name)
 		}
 	}
 	if len(adapter.CACertPEM) > 0 {
@@ -683,8 +735,8 @@ func (r *Registry) Invoke(ctx context.Context, name string, req Request) error {
 
 	callCtx, cancel := context.WithTimeout(ctx, ac.adapter.Timeout)
 	defer cancel()
-	if err := r.sem.Acquire(callCtx, 1); err != nil {
-		return fmt.Errorf("callout %q: in-flight limit reached: %w", name, err)
+	if !r.sem.TryAcquire(1) {
+		return fmt.Errorf("%w: callout %q", ErrInFlightLimit, name)
 	}
 	defer r.sem.Release(1)
 
@@ -862,4 +914,18 @@ func summarize(body []byte) string {
 		text = text[:256] + "..."
 	}
 	return text
+}
+
+// ParseConfigMapRef parses a ConfigMap reference in the namespace/name:key
+// form, used by the --external-callout-dynamic-configmap startup argument.
+func ParseConfigMapRef(raw string) (*ConfigMapRef, error) {
+	rest, key, ok := strings.Cut(raw, ":")
+	if !ok || strings.TrimSpace(key) == "" {
+		return nil, fmt.Errorf("want namespace/name:key, got %q", raw)
+	}
+	namespace, name, ok := strings.Cut(rest, "/")
+	if !ok || strings.TrimSpace(namespace) == "" || strings.TrimSpace(name) == "" {
+		return nil, fmt.Errorf("want namespace/name:key, got %q", raw)
+	}
+	return &ConfigMapRef{Namespace: strings.TrimSpace(namespace), Name: strings.TrimSpace(name), Key: strings.TrimSpace(key)}, nil
 }

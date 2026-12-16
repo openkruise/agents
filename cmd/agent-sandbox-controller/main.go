@@ -21,7 +21,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"flag"
-	"fmt"
 	"net/http"         // Added for pprof server
 	_ "net/http/pprof" // #nosec -- intentional pprof endpoint for diagnostics
 	"os"
@@ -450,7 +449,7 @@ func main() {
 	// the first gated sandbox re-mount.
 	var externalGateRegistry *externalgate.Registry
 	if externalCalloutConfigPath != "" {
-		strategy := &adapterStrategy{client: mgr.GetClient()}
+		strategy := &externalgate.K8sStrategy{Reader: mgr.GetClient()}
 		externalGateRegistry, err = externalgate.Load(externalCalloutConfigPath, externalCalloutMaxInflight, externalCalloutTimeout, strategy)
 		if err != nil {
 			setupLog.Error(err, "unable to load external callout registry", "path", externalCalloutConfigPath)
@@ -464,12 +463,12 @@ func main() {
 				"configMapRef", ns+"/"+name+":"+key)
 		}
 	} else if externalCalloutDynamicConfig != "" {
-		ref, err := parseExternalCalloutDynamicConfigMap(externalCalloutDynamicConfig)
+		ref, err := externalgate.ParseConfigMapRef(externalCalloutDynamicConfig)
 		if err != nil {
 			setupLog.Error(err, "invalid --external-callout-dynamic-configmap")
 			os.Exit(1)
 		}
-		strategy := &adapterStrategy{client: mgr.GetClient()}
+		strategy := &externalgate.K8sStrategy{Reader: mgr.GetClient()}
 		externalGateRegistry, err = externalgate.LoadConfig(externalgate.Config{
 			DynamicConfig: &externalgate.DynamicConfigConfig{ConfigMapRef: *ref},
 		}, externalCalloutMaxInflight, externalCalloutTimeout, strategy)
@@ -591,18 +590,4 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
-}
-
-// parseExternalCalloutDynamicConfigMap parses the --external-callout-dynamic-configmap
-// reference in the namespace/name:key form.
-func parseExternalCalloutDynamicConfigMap(raw string) (*externalgate.ConfigMapRef, error) {
-	rest, key, ok := strings.Cut(raw, ":")
-	if !ok || strings.TrimSpace(key) == "" {
-		return nil, fmt.Errorf("want namespace/name:key, got %q", raw)
-	}
-	namespace, name, ok := strings.Cut(rest, "/")
-	if !ok || strings.TrimSpace(namespace) == "" || strings.TrimSpace(name) == "" {
-		return nil, fmt.Errorf("want namespace/name:key, got %q", raw)
-	}
-	return &externalgate.ConfigMapRef{Namespace: strings.TrimSpace(namespace), Name: strings.TrimSpace(name), Key: strings.TrimSpace(key)}, nil
 }
