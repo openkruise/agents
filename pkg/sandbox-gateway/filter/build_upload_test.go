@@ -18,6 +18,7 @@ package filter
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -69,11 +70,16 @@ func (b *uploadTestBuffer) Prepend(data []byte) error {
 	return nil
 }
 
+const (
+	uploadRouteID      = "opaque-build"
+	uploadRuntimeToken = "private-runtime-token"
+)
+
 func uploadFilterFixture(t *testing.T, customized bool) (*sandboxFilter, *mockRequestHeaderMapCustom, *mockFilterCallbackHandler, sandboxroute.Route) {
 	t.Helper()
 	route := sandboxroute.Route{
-		ID: "opaque-build", Namespace: "team-a", Name: "build", UID: "sandbox-uid", ResourceVersion: "1",
-		IP: "127.0.0.1", State: sandboxstate.Running, AccessToken: "private-runtime-token", TemplateBuild: true,
+		ID: uploadRouteID, Namespace: "team-a", Name: "build", UID: "sandbox-uid", ResourceVersion: "1",
+		IP: "127.0.0.1", State: sandboxstate.Running, AccessToken: uploadRuntimeToken, TemplateBuild: true,
 	}
 	putTestRoute(t, useTestRegistry(t), route.ID, route)
 	requestPath := "/files?build-upload=" + strings.Repeat("a", 64)
@@ -91,17 +97,6 @@ func uploadFilterFixture(t *testing.T, customized bool) (*sandboxFilter, *mockRe
 	return f, header, callbacks, route
 }
 
-func changeUploadQuery(t *testing.T, h *mockRequestHeaderMapCustom, change func(url.Values)) {
-	t.Helper()
-	endpoint, err := url.ParseRequestURI(h.Path())
-	require.NoError(t, err)
-	query, err := url.ParseQuery(endpoint.RawQuery)
-	require.NoError(t, err)
-	change(query)
-	endpoint.RawQuery = query.Encode()
-	h.pathValue = endpoint.String()
-}
-
 func TestBuildUploadUsesLocalAccessToken(t *testing.T) {
 	f, h, cb, _ := uploadFilterFixture(t, false)
 	require.Equal(t, api.Continue, f.DecodeHeaders(h, false))
@@ -110,87 +105,57 @@ func TestBuildUploadUsesLocalAccessToken(t *testing.T) {
 }
 
 func TestBuildUploadAuthorization(t *testing.T) {
+	query := "build-upload=" + strings.Repeat("a", 64)
+	path := "/files?" + query
 	for _, tt := range []struct {
-		name       string
-		mutate     func(*testing.T, *mockRequestHeaderMapCustom, *sandboxroute.Route)
-		code       int
-		reason     string
-		customized bool
+		name, reason   string
+		path, method   string
+		headers        http.Header
+		noRuntimeToken bool
+		code           int
 	}{
-		{name: "customized wrong runtime port", reason: "method_or_port", customized: true, mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.pathValue = strings.Replace(h.pathValue, "/"+strconv.Itoa(utils.RuntimePort)+"/", "/8080/", 1)
-		}},
-		{name: "wrong method", reason: "method_or_port", mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.SetMethod(http.MethodPost)
-		}},
-		{name: "wrong path", reason: "path", mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.pathValue = strings.Replace(h.pathValue, "/files?", "/other?", 1)
-		}},
-		{name: "escaped path", reason: "path", mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.pathValue = strings.Replace(h.pathValue, "/files?", "/%66iles?", 1)
-		}},
-		{name: "absolute URI", reason: "path", mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.pathValue = "http://example.com" + h.pathValue
-		}},
-		{name: "absolute URI without authority", reason: "path", mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.pathValue = "http:" + h.pathValue
-		}},
-		{name: "authority-like path", reason: "path", mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.pathValue = "//example.com" + h.pathValue
-		}},
-		{name: "missing runtime token", reason: "token", code: http.StatusUnauthorized, mutate: func(_ *testing.T, _ *mockRequestHeaderMapCustom, r *sandboxroute.Route) {
-			r.AccessToken = ""
-		}},
-		{name: "missing hash", reason: "query", mutate: func(t *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			changeUploadQuery(t, h, func(q url.Values) { q.Del("build-upload") })
-		}},
-		{name: "invalid hash", reason: "hash", mutate: func(t *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			changeUploadQuery(t, h, func(q url.Values) { q.Set("build-upload", "../escape") })
-		}},
-		{name: "arbitrary path", reason: "query", mutate: func(t *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			changeUploadQuery(t, h, func(q url.Values) { q.Set("path", "/escape") })
-		}},
-		{name: "duplicate hash", reason: "query", mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.pathValue += "&build-upload=" + strings.Repeat("a", 64)
-		}},
-		{name: "gzip encoding", reason: "encoding", code: http.StatusUnsupportedMediaType, mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.Set("content-encoding", "gzip")
-		}},
-		{name: "empty encoding", reason: "encoding", code: http.StatusUnsupportedMediaType, mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.Set("content-encoding", "")
-		}},
-		{name: "multiple encodings", reason: "encoding", code: http.StatusUnsupportedMediaType, mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.Set("content-encoding", "identity")
-			h.Add("content-encoding", "identity")
-		}},
-		{name: "API key without access token", reason: "token", code: http.StatusUnauthorized, mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.Del(accessTokenHeader)
-			h.Set("x-api-key", "test-caller-key")
-		}},
-		{name: "another sandbox's access token", reason: "token", code: http.StatusUnauthorized, mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, _ *sandboxroute.Route) {
-			h.Set(accessTokenHeader, "another-sandbox-token")
-		}},
-		{name: "duplicate access token", reason: "token", code: http.StatusUnauthorized, mutate: func(_ *testing.T, h *mockRequestHeaderMapCustom, route *sandboxroute.Route) {
-			h.Add(accessTokenHeader, route.AccessToken)
-		}},
+		{name: "customized wrong runtime port", reason: "method_or_port", path: adapters.CustomPrefix + "/" + uploadRouteID + "/8080" + path},
+		{name: "wrong method", reason: "method_or_port", method: http.MethodPost},
+		{name: "wrong path", reason: "path", path: "/other?" + query},
+		{name: "escaped path", reason: "path", path: "/%66iles?" + query},
+		{name: "absolute URI", reason: "path", path: "http://example.com" + path},
+		{name: "absolute URI without authority", reason: "path", path: "http:" + path},
+		{name: "authority-like path", reason: "path", path: "//example.com" + path},
+		{name: "missing runtime token", reason: "token", code: http.StatusUnauthorized, noRuntimeToken: true},
+		{name: "missing hash", reason: "query", path: "/files"},
+		{name: "invalid hash", reason: "hash", path: "/files?build-upload=..%2Fescape"},
+		{name: "arbitrary path", reason: "query", path: path + "&path=%2Fescape"},
+		{name: "duplicate hash", reason: "query", path: path + "&" + query},
+		{name: "gzip encoding", reason: "encoding", code: http.StatusUnsupportedMediaType, headers: http.Header{"content-encoding": {"gzip"}}},
+		{name: "empty encoding", reason: "encoding", code: http.StatusUnsupportedMediaType, headers: http.Header{"content-encoding": {""}}},
+		{name: "multiple encodings", reason: "encoding", code: http.StatusUnsupportedMediaType, headers: http.Header{"content-encoding": {"identity", "identity"}}},
+		{name: "API key without access token", reason: "token", code: http.StatusUnauthorized, headers: http.Header{accessTokenHeader: nil, "x-api-key": {"test-caller-key"}}},
+		{name: "another sandbox's access token", reason: "token", code: http.StatusUnauthorized, headers: http.Header{accessTokenHeader: {"another-sandbox-token"}}},
+		{name: "duplicate access token", reason: "token", code: http.StatusUnauthorized, headers: http.Header{accessTokenHeader: {uploadRuntimeToken, uploadRuntimeToken}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			f, h, cb, route := uploadFilterFixture(t, tt.customized)
-			tt.mutate(t, h, &route)
+			f, h, cb, route := uploadFilterFixture(t, false)
+			h.pathValue = cmp.Or(tt.path, path)
+			h.SetMethod(cmp.Or(tt.method, http.MethodPut))
+			for key, values := range tt.headers {
+				h.Del(key)
+				for _, value := range values {
+					h.Add(key, value)
+				}
+			}
+			if tt.noRuntimeToken {
+				route.AccessToken = ""
+			}
 			route.ResourceVersion = "2"
 			require.Equal(t, sandboxroute.EventResultApplied, registry.GetRegistry().Upsert(route).Result)
 			require.Equal(t, api.LocalReply, f.DecodeHeaders(h, false))
-			code := tt.code
-			if code == 0 {
-				code = http.StatusForbidden
-			}
-			require.Equal(t, code, cb.decoderCallbacks.replyStatusCode)
+			require.Equal(t, cmp.Or(tt.code, http.StatusForbidden), cb.decoderCallbacks.replyStatusCode)
 			require.Equal(t, "build_upload_rejected_"+tt.reason, cb.decoderCallbacks.replyDetails)
 			require.Nil(t, f.upload)
 			require.Empty(t, cb.streamInfo.dynamicMetadata.data)
 			require.Zero(t, cb.clearRouteCalls)
 			require.NotContains(t, cb.decoderCallbacks.replyBody, "test-caller-key")
-			require.NotContains(t, cb.decoderCallbacks.replyBody, "private-runtime-token")
+			require.NotContains(t, cb.decoderCallbacks.replyBody, uploadRuntimeToken)
 		})
 	}
 }
@@ -357,7 +322,7 @@ func TestBuildUploadBufferFailure(t *testing.T) {
 			require.Equal(t, "build_upload_rejected_buffer_"+tt.name, cb.decoderCallbacks.replyDetails)
 			require.False(t, f.upload.finished)
 			require.Empty(t, cb.decoderCallbacks.addedData)
-			require.NotContains(t, cb.decoderCallbacks.replyBody, "private-runtime-token")
+			require.NotContains(t, cb.decoderCallbacks.replyBody, uploadRuntimeToken)
 		})
 	}
 }
@@ -393,20 +358,19 @@ func TestBuildUploadOrdinaryRequestsRemainUnchanged(t *testing.T) {
 						h.pathValue = adapters.CustomPrefix + "/" + route.ID + "/" + strconv.Itoa(utils.RuntimePort) + h.pathValue
 					}
 					h.SetMethod(method)
-					h.Set(accessTokenHeader, route.AccessToken)
-					h.Set("content-type", "ordinary")
-					h.Set("content-length", "9")
-					h.Set("transfer-encoding", "chunked")
-					h.Set("authorization", "Bearer unchanged")
-					h.Set(DefaultTrafficAccessTokenHeader, "unverified-client-token")
+					headers := map[string]string{
+						"content-type": "ordinary", "content-length": "9", "transfer-encoding": "chunked",
+						"authorization": "Bearer unchanged", DefaultTrafficAccessTokenHeader: "unverified-client-token",
+					}
+					for key, value := range headers {
+						h.Set(key, value)
+					}
 					require.Equal(t, api.Continue, f.DecodeHeaders(h, false))
 					require.Nil(t, f.upload)
 					require.Equal(t, method, h.Method())
-					require.Equal(t, []string{"ordinary"}, h.Values("content-type"))
-					require.Equal(t, []string{"9"}, h.Values("content-length"))
-					require.Equal(t, []string{"chunked"}, h.Values("transfer-encoding"))
-					require.Equal(t, []string{"Bearer unchanged"}, h.Values("authorization"))
-					require.Equal(t, []string{"unverified-client-token"}, h.Values(DefaultTrafficAccessTokenHeader))
+					for key, value := range headers {
+						require.Equal(t, []string{value}, h.Values(key), key)
+					}
 					require.Equal(t, "/files?path=/normal&build-upload=ordinary-app-value", h.Path())
 					buffer := &uploadTestBuffer{data: []byte("unchanged")}
 					require.Equal(t, api.Continue, f.DecodeData(buffer, false))

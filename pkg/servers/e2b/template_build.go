@@ -27,6 +27,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
@@ -57,11 +58,7 @@ const (
 
 func (sc *Controller) ReserveTemplate(r *http.Request) (web.ApiResponse[models.TemplateRequestResponseV3], *web.ApiError) {
 	var response web.ApiResponse[models.TemplateRequestResponseV3]
-	user := GetUserFromContext(r.Context())
-	if user == nil {
-		return response, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
-	}
-	runtimes, _, apiErr := templateBuildHeaders(r)
+	namespace, runtimes, _, apiErr := sc.templateBuildRequest(r)
 	if apiErr != nil {
 		return response, apiErr
 	}
@@ -79,18 +76,12 @@ func (sc *Controller) ReserveTemplate(r *http.Request) (web.ApiResponse[models.T
 	if len(request.Tags) > 1 || len(request.Tags) == 1 && request.Tags[0] != defaultTag {
 		return response, badRequest("only the default tag is supported")
 	}
-	cpu, memory := 1, 1024
-	if request.CPUCount != nil {
-		cpu = *request.CPUCount
-	}
-	if request.MemoryMB != nil {
-		memory = *request.MemoryMB
-	}
+	cpu, memory := ptr.Deref(request.CPUCount, 1), ptr.Deref(request.MemoryMB, 1024)
 	if cpu <= 0 || memory <= 0 {
 		return response, badRequest("cpuCount and memoryMB must be positive integers")
 	}
 	buildID, err := sc.manager.CreateTemplateBuild(r.Context(), infra.CreateTemplateBuildOptions{
-		Namespace: sc.templateNamespace(user), Name: name, CPUCount: int64(cpu), MemoryMB: int64(memory), Runtimes: runtimes,
+		Namespace: namespace, Name: name, CPUCount: int64(cpu), MemoryMB: int64(memory), Runtimes: runtimes,
 	})
 	if err != nil {
 		return response, templateAPIError(r.Context(), err)
@@ -102,11 +93,8 @@ func (sc *Controller) ReserveTemplate(r *http.Request) (web.ApiResponse[models.T
 
 func (sc *Controller) GetTemplateFileUpload(r *http.Request) (web.ApiResponse[models.TemplateBuildFileUpload], *web.ApiError) {
 	var response web.ApiResponse[models.TemplateBuildFileUpload]
-	user := GetUserFromContext(r.Context())
-	if user == nil {
-		return response, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
-	}
-	if _, _, apiErr := templateBuildHeaders(r); apiErr != nil {
+	namespace, _, _, apiErr := sc.templateBuildRequest(r)
+	if apiErr != nil {
 		return response, apiErr
 	}
 	name, apiErr := templateName(r.PathValue("templateID"))
@@ -131,7 +119,7 @@ func (sc *Controller) GetTemplateFileUpload(r *http.Request) (web.ApiResponse[mo
 		}
 		scheme = values[0]
 	}
-	sandboxID, accessToken, err := sc.manager.PrepareTemplateUpload(r.Context(), sc.templateNamespace(user), name)
+	sandboxID, accessToken, err := sc.manager.PrepareTemplateUpload(r.Context(), namespace, name)
 	if err != nil {
 		return response, templateAPIError(r.Context(), err)
 	}
@@ -149,11 +137,7 @@ func (sc *Controller) GetTemplateFileUpload(r *http.Request) (web.ApiResponse[mo
 
 func (sc *Controller) SubmitTemplate(r *http.Request) (web.ApiResponse[struct{}], *web.ApiError) {
 	var response web.ApiResponse[struct{}]
-	user := GetUserFromContext(r.Context())
-	if user == nil {
-		return response, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
-	}
-	runtimes, acceleration, apiErr := templateBuildHeaders(r)
+	namespace, runtimes, acceleration, apiErr := sc.templateBuildRequest(r)
 	if apiErr != nil {
 		return response, apiErr
 	}
@@ -170,7 +154,7 @@ func (sc *Controller) SubmitTemplate(r *http.Request) (web.ApiResponse[struct{}]
 		return response, apiErr
 	}
 	if err := sc.manager.SubmitTemplateBuild(r.Context(), infra.SubmitTemplateBuildOptions{
-		Namespace: sc.templateNamespace(user), Name: name, BuildID: r.PathValue("buildID"),
+		Namespace: namespace, Name: name, BuildID: r.PathValue("buildID"),
 		Image: recipe.Image, Steps: recipe.Steps, AccelerateArtifacts: acceleration, Runtimes: runtimes,
 	}); err != nil {
 		return response, templateAPIError(r.Context(), err)
@@ -180,11 +164,8 @@ func (sc *Controller) SubmitTemplate(r *http.Request) (web.ApiResponse[struct{}]
 
 func (sc *Controller) GetTemplateBuildStatus(r *http.Request) (web.ApiResponse[models.TemplateBuildInfo], *web.ApiError) {
 	var response web.ApiResponse[models.TemplateBuildInfo]
-	user := GetUserFromContext(r.Context())
-	if user == nil {
-		return response, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
-	}
-	if _, _, apiErr := templateBuildHeaders(r); apiErr != nil {
+	namespace, _, _, apiErr := sc.templateBuildRequest(r)
+	if apiErr != nil {
 		return response, apiErr
 	}
 	if apiErr := templateStatusQuery(r.URL.RawQuery); apiErr != nil {
@@ -196,7 +177,7 @@ func (sc *Controller) GetTemplateBuildStatus(r *http.Request) (web.ApiResponse[m
 	}
 	buildID := r.PathValue("buildID")
 	build, err := sc.manager.GetTemplateBuild(r.Context(), infra.GetTemplateBuildOptions{
-		Namespace: sc.templateNamespace(user), Name: name, BuildID: buildID,
+		Namespace: namespace, Name: name, BuildID: buildID,
 	})
 	if err != nil {
 		return response, templateAPIError(r.Context(), err)
@@ -206,6 +187,15 @@ func (sc *Controller) GetTemplateBuildStatus(r *http.Request) (web.ApiResponse[m
 		body.Reason = &models.TemplateBuildFailReason{Message: build.Message, LogEntries: []models.TemplateBuildLogEntry{}}
 	}
 	return web.ApiResponse[models.TemplateBuildInfo]{Code: http.StatusOK, Body: body}, nil
+}
+
+func (sc *Controller) templateBuildRequest(r *http.Request) (namespace string, runtimes []string, acceleration bool, apiErr *web.ApiError) {
+	user := GetUserFromContext(r.Context())
+	if user == nil {
+		return "", nil, false, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
+	}
+	runtimes, acceleration, apiErr = templateBuildHeaders(r)
+	return sc.templateNamespace(user), runtimes, acceleration, apiErr
 }
 
 func (sc *Controller) templateNamespace(user *models.CreatedTeamAPIKey) string {
@@ -261,12 +251,8 @@ func templateBuildHeaders(r *http.Request) ([]string, bool, *web.ApiError) {
 			}
 			runtimes = []string{values[0]}
 		case "x-e2b-kruise-image-acceleration":
-			switch values[0] {
-			case "true":
-				acceleration = true
-			case "false":
-				acceleration = false
-			default:
+			acceleration = values[0] == "true"
+			if !acceleration && values[0] != "false" {
 				return nil, false, badRequest("x-e2b-kruise-image-acceleration must be true or false")
 			}
 		default:

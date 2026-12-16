@@ -24,7 +24,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -41,7 +40,7 @@ import (
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/utils"
-	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
+	testutils "github.com/openkruise/agents/test/utils"
 )
 
 func TestBuildRecipeUploadCopy(t *testing.T) {
@@ -175,24 +174,7 @@ func TestTemplateUploadSDKUserFlow(t *testing.T) {
 			sc, _, cleanup := Setup(t)
 			defer cleanup()
 			c := getTestCRClient(sc)
-			var mu sync.Mutex
-			var tokens []string
-			runtimeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/init" {
-					w.WriteHeader(http.StatusNotFound)
-					return
-				}
-				var opts runtimeconfig.InitRuntimeOptions
-				if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
-					w.WriteHeader(http.StatusBadRequest)
-					return
-				}
-				mu.Lock()
-				tokens = append(tokens, opts.AccessToken)
-				mu.Unlock()
-				w.WriteHeader(http.StatusNoContent)
-			}))
-			defer runtimeServer.Close()
+			runtimeURL, requests := testutils.NewInitRecorder(t, nil)
 			mux := sc.mux
 			if tt.authDisabled {
 				anon := NewController(ControllerOptions{Domain: sc.domain, Port: TestServerPort, Manager: sc.mgrOpts})
@@ -239,7 +221,7 @@ func TestTemplateUploadSDKUserFlow(t *testing.T) {
 					Name:            key.Name,
 					UID:             types.UID(uuid.NewString()),
 					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(v, api.SandboxTemplateControllerKind)},
-					Annotations:     map[string]string{api.AnnotationRuntimeURL: runtimeServer.URL},
+					Annotations:     map[string]string{api.AnnotationRuntimeURL: runtimeURL},
 				},
 				Spec: api.SandboxSpec{
 					Runtimes: v.Spec.Runtimes,
@@ -317,12 +299,10 @@ func TestTemplateUploadSDKUserFlow(t *testing.T) {
 			assert.Equal(t, []string{api.PersistentContentFilesystem}, v.Spec.PersistentContents)
 			w = invoke(http.MethodGet, probe, "")
 			assert.Equal(t, http.StatusConflict, w.Code, "submitted builds must reject new upload probes")
-			mu.Lock()
-			savedTokens := append([]string(nil), tokens...)
-			mu.Unlock()
-			require.Len(t, savedTokens, 2)
-			for _, runtimeToken := range savedTokens {
-				assert.True(t, runtimeToken == token, "init must remain bound to the original token")
+			saved := requests()
+			require.Equal(t, 2, len(saved))
+			for _, init := range saved {
+				assert.True(t, init.AccessToken == token, "init must remain bound to the original token")
 			}
 		})
 	}

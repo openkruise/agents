@@ -38,7 +38,7 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	infracache "github.com/openkruise/agents/pkg/cache"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
+	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 )
@@ -59,34 +59,21 @@ func newCatalogFixture(t *testing.T, c client.Client, namespace, name, id string
 	return v
 }
 
-// catalogClientOverride retains the cache indexes while counting direct reads.
-type catalogClientOverride struct {
-	infracache.Provider
-	client client.Client
-}
-
-func (c *catalogClientOverride) GetClient() client.Client {
-	return c.client
-}
-
 func TestTemplateV1DetailReadsBuildGroupOnce(t *testing.T) {
-	sc, c, cleanup := Setup(t)
+	lists := 0
+	sc, c, cleanup := setupWithInfraCache(t, nil, false, func(p infracache.Provider) infracache.Provider {
+		return cachetest.InterceptClient(p, interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*v1alpha1.SandboxTemplateList); ok {
+					lists++
+				}
+				return c.List(ctx, list, opts...)
+			},
+		})
+	})
 	defer cleanup()
 	newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100, nil)
 	newCatalogFixture(t, c, "sandbox-system", "app", "st-11111111111111111111", v1alpha1.SandboxTemplatePhasePending, 200, nil)
-
-	backend := sc.manager.GetInfra().(*sandboxcr.Infra)
-	original := backend.Cache
-	lists := 0
-	backend.Cache = &catalogClientOverride{Provider: original, client: interceptor.NewClient(original.GetClient().(client.WithWatch), interceptor.Funcs{
-		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			if _, ok := list.(*v1alpha1.SandboxTemplateList); ok {
-				lists++
-			}
-			return c.List(ctx, list, opts...)
-		},
-	})}
-	t.Cleanup(func() { backend.Cache = original })
 	response, apiErr := sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app"}, adminTestUser()))
 	require.Nil(t, apiErr)
 	require.Len(t, response.Body.Builds, 1)

@@ -23,16 +23,54 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
+	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 	"k8s.io/klog/v2"
 
 	"github.com/openkruise/agents/pkg/utils/runtime"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 	"github.com/openkruise/agents/proto/envd/process"
 	"github.com/openkruise/agents/proto/envd/process/processconnect"
 )
+
+// NewInitRecorder serves POST /init and returns a snapshot function safe for
+// concurrent probes. A nil onInit returns 204 without changing backend state.
+func NewInitRecorder(t *testing.T, onInit func(context.Context) int) (url string, requests func() []runtimeconfig.InitRuntimeOptions) {
+	t.Helper()
+	var mu sync.Mutex
+	var received []runtimeconfig.InitRuntimeOptions
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/init" {
+			t.Error("unexpected runtime endpoint")
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var opts runtimeconfig.InitRuntimeOptions
+		if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
+			t.Errorf("decode runtime init: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		received = append(received, opts)
+		mu.Unlock()
+		status := http.StatusNoContent
+		if onInit != nil {
+			status = onInit(r.Context())
+		}
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL, func() []runtimeconfig.InitRuntimeOptions {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(received)
+	}
+}
 
 type TestRuntimeServerOptions struct {
 	RunCommandResult      runtime.RunCommandResult

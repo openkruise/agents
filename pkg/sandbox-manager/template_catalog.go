@@ -100,12 +100,8 @@ func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, nam
 	if entry.BuildCount == 0 {
 		return nil, nil
 	}
-	hasLegacy, err := m.hasLegacyTemplate(ctx, poolNamespace, name)
-	if err != nil {
+	if _, err := m.checkTemplateNameConflict(ctx, poolNamespace, name); err != nil {
 		return nil, err
-	}
-	if hasLegacy {
-		return nil, managererrors.NewError(managererrors.ErrorConflict, "template name %q is ambiguous", name)
 	}
 	return &entry, nil
 }
@@ -115,19 +111,16 @@ func catalogBuildSelection(builds []infra.TemplateBuild, id string, includeDelet
 	if id == "" {
 		return nil
 	}
-	if templateBuildIDPattern.MatchString(id) {
-		for _, build := range builds {
-			if build.BuildID == id {
-				if build.Deleting && !includeDeleting {
-					return nil
-				}
-				return []infra.TemplateBuild{build}
-			}
-		}
-	}
 	var selected []infra.TemplateBuild
 	for _, build := range builds {
-		if build.Name == id && (includeDeleting || !build.Deleting) {
+		visible := includeDeleting || !build.Deleting
+		if build.BuildID == id && templateBuildIDPattern.MatchString(id) {
+			if !visible {
+				return nil
+			}
+			return []infra.TemplateBuild{build}
+		}
+		if visible && build.Name == id {
 			selected = append(selected, build)
 		}
 	}
@@ -168,18 +161,11 @@ func (m *SandboxManager) DeleteCatalogTemplate(ctx context.Context, poolNamespac
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
 	selected, err := m.selectCatalogBuilds(ctx, namespace, id, true)
-	if err != nil {
+	if err != nil || len(selected) == 0 {
 		return false, err
 	}
-	if len(selected) == 0 {
-		return false, nil
-	}
-	hasLegacy, err := m.hasLegacyTemplate(ctx, poolNamespace, id)
-	if err != nil {
-		return false, err
-	}
-	if hasLegacy {
-		return true, managererrors.NewError(managererrors.ErrorConflict, "template name %q is ambiguous", id)
+	if conflict, err := m.checkTemplateNameConflict(ctx, poolNamespace, id); err != nil {
+		return conflict, err
 	}
 	for _, build := range selected {
 		if err := m.infra.DeleteTemplateBuild(ctx, build); err != nil {

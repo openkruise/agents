@@ -30,7 +30,6 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
-	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
 // Index name constants
@@ -62,9 +61,7 @@ type IndexFunc struct {
 	OptionalGVK schema.GroupVersionKind
 }
 
-// GetIndexFuncs returns all field index functions used by the cache.
-// This is the single source of truth for index definitions, shared between
-// AddIndexesToCache (production) and NewTestCache (testing).
+// GetIndexFuncs defines the shared indexes for AddIndexesToCache and NewTestCache.
 func GetIndexFuncs() []IndexFunc {
 	return []IndexFunc{
 		{
@@ -124,11 +121,6 @@ func GetIndexFuncs() []IndexFunc {
 				}
 				return []string{sbs.Name}
 			},
-		},
-		{
-			Obj:       &agentsv1alpha1.SandboxTemplate{},
-			FieldName: fieldindex.IndexNameForTemplateName,
-			Extract:   fieldindex.TemplateNameIndexFunc,
 		},
 		{
 			Obj:       &agentsv1alpha1.Checkpoint{},

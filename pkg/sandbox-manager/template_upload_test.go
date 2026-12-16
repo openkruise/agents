@@ -18,10 +18,6 @@ package sandbox_manager
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"sync"
 	"testing"
 	"time"
 
@@ -36,7 +32,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
-	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
+	testutils "github.com/openkruise/agents/test/utils"
 )
 
 func TestPrepareTemplateUpload(t *testing.T) {
@@ -51,20 +47,7 @@ func TestPrepareTemplateUpload(t *testing.T) {
 	})
 	t.Run("publish the active Draft", func(t *testing.T) {
 		m, c := setupTestManager(t)
-		var mu sync.Mutex
-		var initTokens []string
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			var opts runtimeconfig.InitRuntimeOptions
-			if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			mu.Lock()
-			initTokens = append(initTokens, opts.AccessToken)
-			mu.Unlock()
-			w.WriteHeader(http.StatusNoContent)
-		}))
-		defer server.Close()
+		runtimeURL, requests := testutils.NewInitRecorder(t, nil)
 		createBuild := func(id string, created int64, phase api.SandboxTemplateBuildPhase) *api.Sandbox {
 			v := &api.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: id, UID: types.UID(id + "-version"), Labels: map[string]string{api.LabelTemplateName: "app"}, Annotations: map[string]string{}}, Spec: api.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: sandboxtemplate.BuildContainerName}}}}}}
 			v.CreationTimestamp = metav1.NewTime(time.Unix(created, 0))
@@ -74,7 +57,7 @@ func TestPrepareTemplateUpload(t *testing.T) {
 				v.Status.ObservedGeneration = v.Generation
 				require.NoError(t, c.Status().Update(t.Context(), v))
 			}
-			box := &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: id, UID: types.UID(id + "-sandbox"), OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(v, api.SandboxTemplateControllerKind)}, Annotations: map[string]string{api.AnnotationRuntimeURL: server.URL}}, Status: api.SandboxStatus{Phase: api.SandboxRunning, Conditions: []metav1.Condition{{Type: string(api.SandboxConditionReady), Status: metav1.ConditionTrue}}, PodInfo: api.PodInfo{PodIP: "127.0.0.1", PodUID: types.UID(id + "-pod")}}}
+			box := &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: id, UID: types.UID(id + "-sandbox"), OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(v, api.SandboxTemplateControllerKind)}, Annotations: map[string]string{api.AnnotationRuntimeURL: runtimeURL}}, Status: api.SandboxStatus{Phase: api.SandboxRunning, Conditions: []metav1.Condition{{Type: string(api.SandboxConditionReady), Status: metav1.ConditionTrue}}, PodInfo: api.PodInfo{PodIP: "127.0.0.1", PodUID: types.UID(id + "-pod")}}}
 			require.NoError(t, c.Create(t.Context(), box))
 			require.NoError(t, c.Status().Update(t.Context(), box))
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: id, UID: box.Status.PodInfo.PodUID, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, api.GroupVersion.WithKind("Sandbox"))}}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
@@ -113,11 +96,9 @@ func TestPrepareTemplateUpload(t *testing.T) {
 		assert.NotEqual(t, first, second)
 		assert.Equal(t, secondBox.Namespace+"--"+secondBox.Name, second)
 		assert.True(t, secondToken != "" && secondToken != firstToken, "a different Build must return its own token")
-		mu.Lock()
-		saved := append([]string(nil), initTokens...)
-		mu.Unlock()
-		require.Len(t, saved, 3)
-		assert.True(t, saved[0] == saved[1], "repeat init requests must use the same token")
-		assert.True(t, saved[0] != saved[2], "different builds must not share runtime tokens")
+		saved := requests()
+		require.Equal(t, 3, len(saved))
+		assert.True(t, saved[0].AccessToken == saved[1].AccessToken, "repeat init requests must use the same token")
+		assert.True(t, saved[0].AccessToken != saved[2].AccessToken, "different builds must not share runtime tokens")
 	})
 }

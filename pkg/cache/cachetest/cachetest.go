@@ -35,6 +35,7 @@ import (
 	"github.com/openkruise/agents/pkg/cache/controllers"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
+	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
 // Cache combines the real cache's wait tasks with immediately consistent fake reads.
@@ -58,6 +59,19 @@ func (c *Cache) PickSandboxSet(ctx context.Context, opts cache.PickSandboxSetOpt
 	return &list.Items[0], nil
 }
 
+type interceptedCache struct {
+	cache.Provider
+	client ctrlclient.Client
+}
+
+func (c interceptedCache) GetClient() ctrlclient.Client { return c.client }
+
+// InterceptClient wraps direct GetClient calls, preserving the provider's other reads and wait hooks.
+func InterceptClient(provider cache.Provider, funcs interceptor.Funcs) cache.Provider {
+	c := provider.GetClient().(ctrlclient.WithWatch)
+	return interceptedCache{Provider: provider, client: interceptor.NewClient(c, funcs)}
+}
+
 // NewTestCache creates a Cache with a fake client that preserves resourceVersion conflicts.
 // It reuses BuildCacheConfig to ensure the fake client has the same informer filtering
 // configuration as production. This allows tests to verify namespace and label selector behavior.
@@ -77,9 +91,8 @@ func newTestCache(t *testing.T, notifySandboxStatus bool, initObjs ...ctrlclient
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(agentsv1alpha1.AddToScheme(scheme))
 
-	builder := fake.NewClientBuilder().WithScheme(scheme)
-
-	// Apply indexes from GetIndexFuncs (single source of truth)
+	builder := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&agentsv1alpha1.SandboxTemplate{}, fieldindex.IndexNameForTemplateName, fieldindex.TemplateNameIndexFunc)
 	for _, idx := range cache.GetIndexFuncs() {
 		builder = builder.WithIndex(idx.Obj, idx.FieldName, idx.Extract)
 	}

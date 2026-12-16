@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
@@ -166,8 +167,7 @@ func TestCreateTemplateBuild(t *testing.T) {
 			if tt.fail == "scope" {
 				i.sandboxNamespace = "elsewhere"
 			}
-			wc := i.Cache.GetClient().(client.WithWatch)
-			i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(wc, interceptor.Funcs{
+			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
 				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 					if version, ok := obj.(*v1alpha1.SandboxTemplate); ok {
 						if tt.fail == "version" {
@@ -177,7 +177,7 @@ func TestCreateTemplateBuild(t *testing.T) {
 					}
 					return c.Create(ctx, obj, opts...)
 				},
-			})}
+			})
 			ctx := t.Context()
 			key := client.ObjectKey{Namespace: "default", Name: "st-reserved"}
 			err := i.CreateTemplateBuild(ctx, infra.CreateTemplateBuildOptions{
@@ -274,7 +274,7 @@ func TestSubmitTemplateBuild(t *testing.T) {
 			}
 			require.NoError(t, c.Create(t.Context(), v))
 			calls := 0
-			i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(i.Cache.GetClient().(client.WithWatch), interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 				calls++
 				if calls <= tt.conflicts {
 					return apierrors.NewConflict(schema.GroupResource{Resource: "sandboxtemplates"}, v.Name, errors.New("changed"))
@@ -283,7 +283,7 @@ func TestSubmitTemplateBuild(t *testing.T) {
 					return tt.patchErr
 				}
 				return c.Patch(ctx, obj, p, opts...)
-			}})}
+			}})
 			err := i.SubmitTemplateBuild(t.Context(), o)
 			if tt.code != "" {
 				require.Error(t, err)
@@ -375,7 +375,7 @@ func TestSupersededDraftSubmittedDuringDelete(t *testing.T) {
 	v := draftSibling("st-older000000000000000000", 100, nil)
 	require.NoError(t, c.Create(t.Context(), v))
 	calls := 0
-	i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+	i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			calls++
 			current := &v1alpha1.SandboxTemplate{}
@@ -384,7 +384,7 @@ func TestSupersededDraftSubmittedDuringDelete(t *testing.T) {
 			require.NoError(t, c.Update(ctx, current))
 			return apierrors.NewConflict(schema.GroupResource{Resource: "sandboxtemplates"}, v.Name, errors.New("concurrent submission"))
 		},
-	})}
+	})
 	require.NoError(t, i.deleteSupersededDraft(t.Context(), v))
 	assert.Equal(t, 1, calls, "the retry must not delete the submitted Version")
 	current := &v1alpha1.SandboxTemplate{}
@@ -500,7 +500,7 @@ func TestTemplateBuildReadErrors(t *testing.T) {
 			require.NoError(t, c.Create(t.Context(), v))
 			require.NoError(t, c.Status().Update(t.Context(), v))
 			gets := 0
-			i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(i.Cache.GetClient().(client.WithWatch), interceptor.Funcs{
+			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					gets++
 					if tt.getErr != nil {
@@ -517,7 +517,7 @@ func TestTemplateBuildReadErrors(t *testing.T) {
 					}
 					return c.List(ctx, list, opts...)
 				},
-			})}
+			})
 			ctx := t.Context()
 			if tt.cancel {
 				var cancel context.CancelFunc
@@ -592,12 +592,12 @@ func TestTemplateBuildDeliveryFence(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(&b)
 			}
-			i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(i.Cache.GetClient().(client.WithWatch), interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 				if tt.patchErr != nil {
 					return tt.patchErr
 				}
 				return c.Patch(ctx, obj, p, opts...)
-			}})}
+			}})
 			err := fenceTemplateBuild(t.Context(), i.Cache.GetClient(), &b)
 			if tt.name == "missing version" || tt.name == "stale version" {
 				_, coldErr := newSandboxFromTemplateBuild(t.Context(), &b, "", i.Cache)
@@ -716,7 +716,7 @@ type deliveryFenceWrites struct {
 
 func interceptDeliveryFenceWrites(i *Infra, patchFailures ...error) *deliveryFenceWrites {
 	writes := &deliveryFenceWrites{}
-	i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(i.Cache.GetClient().(client.WithWatch), interceptor.Funcs{
+	i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 			if _, ok := obj.(*v1alpha1.SandboxTemplate); ok {
 				attempt := writes.patches
@@ -735,7 +735,7 @@ func interceptDeliveryFenceWrites(i *Infra, patchFailures ...error) *deliveryFen
 			}
 			return c.Create(ctx, obj, opts...)
 		},
-	})}
+	})
 	return writes
 }
 

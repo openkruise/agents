@@ -52,13 +52,6 @@ func parseTemplatePage(raw string) (url.Values, int, *web.ApiError) {
 	return values, limit, nil
 }
 
-func templatePageHeaders(token string) map[string]string {
-	if token == "" {
-		return nil
-	}
-	return map[string]string{"X-Next-Token": token}
-}
-
 func (sc *Controller) ListTemplatesV2(r *http.Request) (web.ApiResponse[[]*models.TemplateInfo], *web.ApiError) {
 	values, limit, apiErr := parseTemplatePage(r.URL.RawQuery)
 	if apiErr != nil {
@@ -76,7 +69,9 @@ func (sc *Controller) ListTemplatesV2(r *http.Request) (web.ApiResponse[[]*model
 	}
 	var token string
 	response.Body, token = p.Apply(response.Body)
-	response.Headers = templatePageHeaders(token)
+	if token != "" {
+		response.Headers = map[string]string{"X-Next-Token": token}
+	}
 	return response, nil
 }
 

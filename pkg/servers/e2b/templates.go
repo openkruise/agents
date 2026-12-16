@@ -353,12 +353,10 @@ func catalogBuildStatus(build infra.TemplateBuild) string {
 	switch {
 	case build.Phase == string(v1alpha1.SandboxTemplatePhaseFailed):
 		return buildStatusError
-	case !build.Submitted:
+	case !build.Submitted, build.Phase == "", build.Phase == string(v1alpha1.SandboxTemplatePhasePending):
 		return buildStatusWaiting
 	case build.Phase == string(v1alpha1.SandboxTemplatePhaseReady):
 		return buildStatusReady
-	case build.Phase == "", build.Phase == string(v1alpha1.SandboxTemplatePhasePending):
-		return buildStatusWaiting
 	default:
 		return "building"
 	}

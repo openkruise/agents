@@ -151,12 +151,8 @@ func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, poolNamespace
 	if build == nil && err == nil {
 		return nil, nil
 	}
-	hasLegacy, lookupErr := m.hasLegacyTemplate(ctx, poolNamespace, opts.Name)
-	if lookupErr != nil {
+	if _, lookupErr := m.checkTemplateNameConflict(ctx, poolNamespace, opts.Name); lookupErr != nil {
 		return nil, lookupErr
-	}
-	if hasLegacy {
-		return nil, managererrors.NewError(managererrors.ErrorConflict, "template name %q is ambiguous", opts.Name)
 	}
 	return build, err
 }
@@ -192,10 +188,14 @@ func (m *SandboxManager) resolveNamedTemplateBuild(ctx context.Context, namespac
 
 // A Build already exists. Check for visible name collisions without waiting
 // for an unrelated pool or checkpoint to appear.
-func (m *SandboxManager) hasLegacyTemplate(ctx context.Context, namespace, name string) (bool, error) {
+// Deletion needs to distinguish a confirmed conflict from a lookup failure.
+func (m *SandboxManager) checkTemplateNameConflict(ctx context.Context, namespace, name string) (bool, error) {
 	found, err := m.infra.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: namespace, Name: name, NoWait: true})
-	if err != nil || found {
-		return found, err
+	if err == nil && !found {
+		found, err = m.infra.HasCheckpoint(ctx, infra.HasCheckpointOptions{Namespace: namespace, CheckpointID: name, NoWait: true})
 	}
-	return m.infra.HasCheckpoint(ctx, infra.HasCheckpointOptions{Namespace: namespace, CheckpointID: name, NoWait: true})
+	if err != nil || !found {
+		return false, err
+	}
+	return true, managererrors.NewError(managererrors.ErrorConflict, "template name %q is ambiguous", name)
 }

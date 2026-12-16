@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/cache/cachetest"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
@@ -94,7 +95,7 @@ func TestCatalogDeletePreconditions(t *testing.T) {
 				}
 			}
 			calls := 0
-			i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
 				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					calls++
 					options := (&client.DeleteOptions{}).ApplyOptions(opts)
@@ -114,7 +115,7 @@ func TestCatalogDeletePreconditions(t *testing.T) {
 					}
 					return c.Delete(ctx, obj, opts...)
 				},
-			})}
+			})
 			err := i.DeleteTemplateBuild(t.Context(), build)
 			if tt.code != "" {
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
@@ -214,7 +215,7 @@ func TestCatalogInfrastructureErrors(t *testing.T) {
 			v := readyBuildVersion()
 			require.NoError(t, c.Create(t.Context(), v))
 			cause := errors.New("transport unavailable")
-			i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if stage == "get" {
 						return cause
@@ -227,7 +228,7 @@ func TestCatalogInfrastructureErrors(t *testing.T) {
 					}
 					return cause
 				},
-			})}
+			})
 			err := i.DeleteTemplateBuild(t.Context(), templateBuildFromVersion(v))
 			if stage == "delete notfound" {
 				require.NoError(t, err)
