@@ -743,11 +743,31 @@ func TestFindOldestSandboxes(t *testing.T) {
 			wantNames: []string{},
 		},
 		{
-			name: "sandboxes with same creation time - maintains order",
+			name: "sandboxes with same creation time - ordered by name",
 			sandboxes: []*v1alpha1.Sandbox{
 				newSandbox("sbx-1", "hash1", sandboxstate.Available, false, now),
 				newSandbox("sbx-2", "hash2", sandboxstate.Available, false, now),
 				newSandbox("sbx-3", "hash3", sandboxstate.Available, false, now),
+			},
+			k:         2,
+			wantNames: []string{"sbx-1", "sbx-2"},
+		},
+		{
+			name: "same creation time in cache order - picks by name, not input position",
+			sandboxes: []*v1alpha1.Sandbox{
+				newSandbox("sbx-3", "hash3", sandboxstate.Available, false, now),
+				newSandbox("sbx-1", "hash1", sandboxstate.Available, false, now),
+				newSandbox("sbx-4", "hash4", sandboxstate.Available, false, now),
+				newSandbox("sbx-2", "hash2", sandboxstate.Available, false, now),
+			},
+			k:         2,
+			wantNames: []string{"sbx-1", "sbx-2"},
+		},
+		{
+			name: "same creation time, k equals length - sorted by name",
+			sandboxes: []*v1alpha1.Sandbox{
+				newSandbox("sbx-2", "hash2", sandboxstate.Available, false, now),
+				newSandbox("sbx-1", "hash1", sandboxstate.Available, false, now),
 			},
 			k:         2,
 			wantNames: []string{"sbx-1", "sbx-2"},

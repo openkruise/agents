@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -978,6 +979,13 @@ func TestCompareScaleDownPriority(t *testing.T) {
 		}
 	}
 
+	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	withMeta := func(sbx *v1alpha1.Sandbox, name string, createdAt time.Time) *v1alpha1.Sandbox {
+		sbx.Name = name
+		sbx.CreationTimestamp = metav1.NewTime(createdAt)
+		return sbx
+	}
+
 	tests := []struct {
 		name     string
 		a, b     *v1alpha1.Sandbox
@@ -1018,6 +1026,24 @@ func TestCompareScaleDownPriority(t *testing.T) {
 			a:        makeSandbox(v1alpha1.SandboxRunning, true, 0),
 			b:        makeSandbox(v1alpha1.SandboxRunning, true, 0),
 			wantSign: 0,
+		},
+		{
+			name:     "older first within the same category",
+			a:        withMeta(makeSandbox(v1alpha1.SandboxRunning, true, 0), "sbx-b", created),
+			b:        withMeta(makeSandbox(v1alpha1.SandboxRunning, true, 0), "sbx-a", created.Add(time.Second)),
+			wantSign: -1,
+		},
+		{
+			name:     "same creation time ordered by name",
+			a:        withMeta(makeSandbox(v1alpha1.SandboxRunning, true, 0), "sbx-a", created),
+			b:        withMeta(makeSandbox(v1alpha1.SandboxRunning, true, 0), "sbx-b", created),
+			wantSign: -1,
+		},
+		{
+			name:     "same creation time and recycledCount ordered by name",
+			a:        withMeta(makeSandbox(v1alpha1.SandboxRunning, true, 2), "sbx-b", created),
+			b:        withMeta(makeSandbox(v1alpha1.SandboxRunning, true, 2), "sbx-a", created),
+			wantSign: 1,
 		},
 	}
 	for _, tt := range tests {

@@ -22,6 +22,7 @@ import (
 	"flag"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -357,8 +358,13 @@ func compareScaleDownPriority(a, b *agentsv1alpha1.Sandbox) int {
 		return int(b.Status.RecycledCount) - int(a.Status.RecycledCount)
 	}
 	// Within the same category (and same recycledCount for Recycled),
-	// prefer to delete older sandboxes first.
-	return a.CreationTimestamp.Time.Compare(b.CreationTimestamp.Time)
+	// prefer to delete older sandboxes first. Break remaining ties by name:
+	// creation timestamps have one-second resolution and the cache lists
+	// sandboxes in no fixed order.
+	if c := a.CreationTimestamp.Time.Compare(b.CreationTimestamp.Time); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Name, b.Name)
 }
 
 // calculateScaleDelta calculates the delta for scaling, considering the
