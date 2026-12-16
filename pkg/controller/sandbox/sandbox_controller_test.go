@@ -815,6 +815,11 @@ func TestSandboxReconciler_Reconcile(t *testing.T) {
 					Namespace: tt.sandbox.Namespace,
 				},
 			}
+			if tt.sandbox != nil {
+				key := utils.GetControllerKey(tt.sandbox)
+				core.ScaleExpectation.DeleteExpectations(key)
+				t.Cleanup(func() { core.ScaleExpectation.DeleteExpectations(key) })
+			}
 
 			result, err := reconciler.Reconcile(context.Background(), req)
 			if (err != nil) != tt.wantErr {
@@ -7995,6 +8000,9 @@ func TestReconcile_StopPauseResumeFinalizer(t *testing.T) {
 				}
 				require.NoError(t, cli.Get(ctx, req.NamespacedName, box))
 				require.NotEqual(t, agentsv1alpha1.SandboxFailed, box.Status.Phase)
+				if apierrors.IsNotFound(cli.Get(ctx, req.NamespacedName, &corev1.Pod{})) {
+					core.ScaleExpectation.ObserveScale(utils.GetControllerKey(box), expectations.Delete, box.Name)
+				}
 			}
 
 			if tt.failFinalizerAdd {
@@ -8963,6 +8971,9 @@ func TestSandboxReconcilerPrePauseCompletesBeforePodDeletion(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		_, err := reconciler.Reconcile(t.Context(), req)
 		require.NoError(t, err)
+		if cli.Get(t.Context(), req.NamespacedName, &corev1.Pod{}) != nil {
+			core.ScaleExpectation.ObserveScale(utils.GetControllerKey(box), expectations.Delete, box.Name)
+		}
 		latest := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, cli.Get(t.Context(), req.NamespacedName, latest))
 		paused := utils.GetSandboxCondition(&latest.Status, string(agentsv1alpha1.SandboxConditionPaused))
@@ -9035,6 +9046,9 @@ func TestSandboxReconcilerPrePauseFailurePassesThroughAndStaysObservable(t *test
 	for i := 0; i < 8; i++ {
 		_, err := reconciler.Reconcile(t.Context(), req)
 		require.NoError(t, err)
+		if cli.Get(t.Context(), req.NamespacedName, &corev1.Pod{}) != nil {
+			core.ScaleExpectation.ObserveScale(utils.GetControllerKey(box), expectations.Delete, box.Name)
+		}
 		latest := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, cli.Get(t.Context(), req.NamespacedName, latest))
 		paused := utils.GetSandboxCondition(&latest.Status, string(agentsv1alpha1.SandboxConditionPaused))

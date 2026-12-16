@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -30,6 +31,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
 // HashSandbox calculates the hash value using sandbox.spec.template
@@ -77,49 +79,57 @@ func GetControllerKey(obj client.Object) string {
 }
 
 // ensureStopPaused handles the Stop pause strategy: directly delete the pod.
-// It marks the pause complete when the pod is gone, waits while the pod is
-// terminating, or deletes the pod using cli.
-// successReason is set on the Paused condition when deletion is complete.
+// waitForPodDeletion controls whether to wait until the Pod object is gone;
+// otherwise, a successful deletion request completes the pause.
+// successReason is recorded in the Paused condition when the pause completes.
 func ensureStopPaused(
 	ctx context.Context,
 	cli client.Client,
 	args EnsureFuncArgs,
 	successReason string,
+	waitForPodDeletion bool,
 ) error {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
-	// Pod deletion completed, pause done
-	if pod == nil {
-		// Pass a fresh condition rather than mutating cond in place. cond points
-		// into newStatus.Conditions, so mutating it made the SetSandboxCondition
-		// call below a guaranteed no-op (its currentCond is the same, already
-		// mutated element) and the LastTransitionTime write happened through the
-		// raw pointer — refreshing it every reconcile, defeating the DeepEqual
-		// short-circuit in updateSandboxStatus and driving a status-write hot loop
-		// while the sandbox stays Paused. Letting SetSandboxCondition own the
-		// update means LastTransitionTime advances only on a real Status transition.
-		utils.SetSandboxCondition(newStatus, metav1.Condition{
-			Type:               string(agentsv1alpha1.SandboxConditionPaused),
-			Status:             metav1.ConditionTrue,
-			Reason:             successReason,
-			Message:            cond.Message,
-			LastTransitionTime: metav1.Now(),
-		})
-		klog.FromContext(ctx).Info("Pod deletion completed, pause phase completed", "sandbox", klog.KObj(box))
-		return nil
+	if pod != nil {
+		if pod.DeletionTimestamp.IsZero() {
+			key := GetControllerKey(box)
+			// Hold further reconciles until the deletion is observed so a resume
+			// cannot adopt the terminating pod.
+			ScaleExpectation.ExpectScale(key, expectations.Delete, pod.Name)
+			// Keep the pause incomplete if deletion fails so a subsequent reconcile can retry.
+			err := cli.Delete(ctx, pod, &client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))})
+			if err != nil {
+				ScaleExpectation.ObserveScale(key, expectations.Delete, pod.Name)
+				if !errors.IsNotFound(err) {
+					klog.FromContext(ctx).Error(err, "Delete pod failed", "sandbox", klog.KObj(box))
+					return err
+				}
+			}
+			klog.FromContext(ctx).Info("Delete pod success", "sandbox", klog.KObj(box))
+		}
+		if waitForPodDeletion {
+			klog.FromContext(ctx).Info("Sandbox wait pod paused", "sandbox", klog.KObj(box))
+			return nil
+		}
 	}
-	// Pod deletion in progress, wait
-	if !pod.DeletionTimestamp.IsZero() {
-		klog.FromContext(ctx).Info("Sandbox wait pod paused", "sandbox", klog.KObj(box))
-		return nil
-	}
-	// Delete the pod
-	err := client.IgnoreNotFound(cli.Delete(ctx, pod, &client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))}))
-	if err != nil {
-		klog.FromContext(ctx).Error(err, "Delete pod failed", "sandbox", klog.KObj(box))
-		return err
-	}
-	klog.FromContext(ctx).Info("Delete pod success", "sandbox", klog.KObj(box))
+	// The Pod is gone or the caller's deletion completion requirement is satisfied.
+	// Pass a fresh condition rather than mutating cond in place. cond points
+	// into newStatus.Conditions, so mutating it made the SetSandboxCondition
+	// call below a guaranteed no-op (its currentCond is the same, already
+	// mutated element) and the LastTransitionTime write happened through the
+	// raw pointer — refreshing it every reconcile, defeating the DeepEqual
+	// short-circuit in updateSandboxStatus and driving a status-write hot loop
+	// while the sandbox stays Paused. Letting SetSandboxCondition own the
+	// update means LastTransitionTime advances only on a real Status transition.
+	utils.SetSandboxCondition(newStatus, metav1.Condition{
+		Type:               string(agentsv1alpha1.SandboxConditionPaused),
+		Status:             metav1.ConditionTrue,
+		Reason:             successReason,
+		Message:            cond.Message,
+		LastTransitionTime: metav1.Now(),
+	})
+	klog.FromContext(ctx).Info("Pod deletion requirement satisfied, pause phase completed", "sandbox", klog.KObj(box))
 	return nil
 }
 
@@ -147,8 +157,8 @@ func ensureCheckpointPaused(
 	if rejected := checkpointControl.AssumePodCheckpointed(ctx, pod, box, newStatus, cond, scope); rejected {
 		return nil
 	}
-	// Proceed to delete the pod (same as stop strategy).
-	return ensureStopPaused(ctx, cli, args, agentsv1alpha1.SandboxPausedReasonSnapshotPauseSucceed)
+	// Delete the Pod after the checkpoint succeeds without waiting for the Pod object to disappear.
+	return ensureStopPaused(ctx, cli, args, agentsv1alpha1.SandboxPausedReasonSnapshotPauseSucceed, false)
 }
 
 // markResumeSucceeded marks the resume as succeeded: it unconditionally sets

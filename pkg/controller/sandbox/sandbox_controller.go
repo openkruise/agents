@@ -449,8 +449,9 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		// the pause was already completed by an earlier controller, which
 		// preparePausedPhase short-circuits without executing the hook),
 		// EnsureSandboxPaused drives the pause state machine to completion
-		// (Paused reaches Status=True only after the pod is fully deleted) and
-		// is idempotent once pause finishes.
+		// (Paused reaches Status=True once the pod is fully deleted for Stop, or
+		// once pod deletion is accepted for checkpoint-based pauses) and is
+		// idempotent once pause finishes.
 		err = r.getControl(args.Pod).EnsureSandboxPaused(ctx, args)
 	case agentsv1alpha1.SandboxResuming:
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxResumed)
