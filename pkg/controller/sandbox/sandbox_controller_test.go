@@ -2781,6 +2781,115 @@ func TestSandboxReconciler_PendingSandboxTimerRequeue(t *testing.T) {
 	}
 }
 
+// TestSandboxReconciler_RetainedRecycleFailureShutdownRequeue checks that a
+// sandbox kept after a failed recycle (cleanup-retain-on-failure) is requeued
+// for its ShutdownTime, and that the deadline and condition stay as published.
+func TestSandboxReconciler_RetainedRecycleFailureShutdownRequeue(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	tests := []struct {
+		name     string
+		reason   string
+		podPhase corev1.PodPhase
+	}{
+		{name: "failed, pod Failed", reason: agentsv1alpha1.SandboxRecyclingReasonFailed, podPhase: corev1.PodFailed},
+		{name: "timed out, pod Running", reason: agentsv1alpha1.SandboxRecyclingReasonTimeout, podPhase: corev1.PodRunning},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Match the second precision of Kubernetes timestamps.
+			now := time.Now().Truncate(time.Second)
+			shutdownTime := metav1.NewTime(now.Add(3 * time.Minute))
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "recycle-sandbox",
+					Namespace:  "default",
+					UID:        types.UID("recycle-sandbox-uid"),
+					Finalizers: []string{core.SandboxFinalizer},
+					Labels:     map[string]string{agentsv1alpha1.LabelSandboxPool: "test-pool"},
+					Annotations: map[string]string{
+						agentsv1alpha1.AnnotationCleanupRetainOnFailure: "5m",
+					},
+				},
+				Spec: agentsv1alpha1.SandboxSpec{
+					ShutdownTime: &shutdownTime,
+					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+						Template: &corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "test-container", Image: "nginx:latest"}},
+							},
+						},
+					},
+				},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxRecycling,
+					Conditions: []metav1.Condition{{
+						Type:               string(agentsv1alpha1.SandboxConditionRecycling),
+						Status:             metav1.ConditionFalse,
+						Reason:             tt.reason,
+						Message:            "recycle failed earlier",
+						LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
+					}},
+				},
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: box.Name, Namespace: box.Namespace},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container", Image: "nginx:latest"}}},
+				Status:     corev1.PodStatus{Phase: tt.podPhase},
+			}
+			core.ResourceVersionExpectations.Delete(box)
+			core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+			t.Cleanup(func() {
+				core.ResourceVersionExpectations.Delete(box)
+				core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+			})
+			fakeRecorder := record.NewFakeRecorder(100)
+			cli := fake.NewClientBuilder().WithScheme(scheme).
+				WithIndex(&agentsv1alpha1.Checkpoint{}, fieldindex.IndexNameForCheckpointSandboxName, fieldindex.CheckpointSandboxNameIndexFunc).
+				WithStatusSubresource(&agentsv1alpha1.Sandbox{}, &corev1.Pod{}).WithObjects(box, pod).Build()
+			rl := core.NewRateLimiter()
+			reconciler := &SandboxReconciler{
+				Client: cli,
+				Scheme: scheme,
+				controls: core.NewSandboxControl(core.SandboxControlArgs{
+					Client:      cli,
+					Recorder:    fakeRecorder,
+					RateLimiter: rl,
+					PodControl:  core.NewPodControl(cli, fakeRecorder, core.GeneratePodFromSandbox),
+				}),
+				checkpointControl: core.NewCheckpointControl(cli, fakeRecorder),
+				rateLimiter:       rl,
+			}
+
+			originalCondition := *utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionRecycling))
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
+			for attempt := 1; attempt <= 2; attempt++ {
+				before := time.Now()
+				result, err := reconciler.Reconcile(context.Background(), req)
+				after := time.Now()
+				require.NoError(t, err, "reconcile %d", attempt)
+
+				deadline := shutdownTime.Time
+				require.True(t, deadline.After(after), "deadline expired during test")
+				assert.GreaterOrEqual(t, result.RequeueAfter, deadline.Sub(after))
+				assert.LessOrEqual(t, result.RequeueAfter, deadline.Sub(before))
+
+				updated := &agentsv1alpha1.Sandbox{}
+				require.NoError(t, cli.Get(context.Background(), req.NamespacedName, updated))
+				require.NotNil(t, updated.Spec.ShutdownTime)
+				assert.True(t, shutdownTime.Equal(updated.Spec.ShutdownTime), "ShutdownTime moved: %v -> %v", shutdownTime, updated.Spec.ShutdownTime)
+				cond := utils.GetSandboxCondition(&updated.Status, string(agentsv1alpha1.SandboxConditionRecycling))
+				require.NotNil(t, cond)
+				assert.Equal(t, originalCondition, *cond, "reconcile %d changed the recycle condition", attempt)
+				assert.Empty(t, fakeRecorder.Events, "reconcile %d emitted an event", attempt)
+			}
+		})
+	}
+}
+
 // TestSandboxReconciler_CompletedSandboxShutdownBoundary pins the boundaries of
 // the terminal-phase shutdown path that a full Reconcile cannot reach
 // deterministically, because Reconcile reads its own clock: a deadline that has

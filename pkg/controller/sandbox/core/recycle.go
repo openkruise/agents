@@ -96,6 +96,21 @@ func NewSandboxRecycleControl(c client.Client, recorder record.EventRecorder, co
 // returned directly so the controller retries; permanent failures are
 // delegated to handleRecycleFailed.
 func (r *SandboxRecycleControl) ensureSandboxRecycled(ctx context.Context, args EnsureFuncArgs) (time.Duration, error) {
+	// A recycle that already ended must not be checked again: a precondition
+	// that still fails would report the same failure on every reconcile, with a
+	// duplicate Warning event, an overwritten condition and, with
+	// cleanup-retain-on-failure, a ShutdownTime pushed later each time.
+	if cond := utils.GetSandboxCondition(args.NewStatus, string(agentsv1alpha1.SandboxConditionRecycling)); cond != nil {
+		switch cond.Reason {
+		case agentsv1alpha1.SandboxRecyclingReasonSucceeded:
+			return 0, nil
+		case agentsv1alpha1.SandboxRecyclingReasonFailed, agentsv1alpha1.SandboxRecyclingReasonTimeout:
+			// The failure was published before its cleanup ran, and that
+			// cleanup may have failed. Finish it without postponing the
+			// shutdown.
+			return r.cleanupFailedRecycle(ctx, args.Box, cond.Message, true)
+		}
+	}
 	requeue, err := r.doRecycle(ctx, args)
 	if err == nil {
 		return requeue, nil
@@ -380,6 +395,14 @@ func (r *SandboxRecycleControl) handleRecycleFailed(ctx context.Context, box *ag
 		Message:            msg,
 		LastTransitionTime: metav1.Now(),
 	})
+	return r.cleanupFailedRecycle(ctx, box, msg, false)
+}
+
+// cleanupFailedRecycle removes a sandbox whose recycle failed. retry marks a
+// later reconcile of an already published failure: it then keeps an existing
+// ShutdownTime that is no later than now + retain, so retrying the cleanup never
+// postpones the shutdown.
+func (r *SandboxRecycleControl) cleanupFailedRecycle(ctx context.Context, box *agentsv1alpha1.Sandbox, msg string, retry bool) (time.Duration, error) {
 	// Parse cleanup-retain-on-failure annotation (duration string, e.g. "5m"):
 	//   - not set: delete the sandbox immediately.
 	//   - valid duration: set ShutdownTime = now + duration, let checkTimers handle deletion.
@@ -395,11 +418,20 @@ func (r *SandboxRecycleControl) handleRecycleFailed(ctx context.Context, box *ag
 		return 0, r.client.Delete(ctx, box)
 	}
 	shutdownAt := metav1.NewTime(time.Now().Add(retainDuration))
-	patch := client.MergeFrom(box.DeepCopy())
+	if retry && box.Spec.ShutdownTime != nil && !box.Spec.ShutdownTime.After(shutdownAt.Time) {
+		// The deadline written when the recycle failed, or an earlier one.
+		// A later one, such as a claim deadline left by a failed patch, is
+		// replaced below. checkTimers requeues the sandbox for its ShutdownTime.
+		return 0, nil
+	}
+	// Optimistic-lock the patch and expect its resource version, so a reconcile
+	// from a stale cache cannot write a later deadline over this one.
+	patch := client.MergeFromWithOptions(box.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	box.Spec.ShutdownTime = &shutdownAt
 	if err := r.client.Patch(ctx, box, patch); err != nil {
 		return 0, fmt.Errorf("failed to set shutdownTime on recycle failure: %w", err)
 	}
+	ResourceVersionExpectations.Expect(box)
 	klog.FromContext(ctx).Info("Recycling failed, scheduled shutdown", "sandbox", klog.KObj(box), "shutdownTime", shutdownAt.Time, "retainDuration", retainDuration, "reason", msg)
 	return retainDuration, nil
 }
