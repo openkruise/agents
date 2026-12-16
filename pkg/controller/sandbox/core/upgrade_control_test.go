@@ -991,10 +991,10 @@ func TestEnsureSandboxUpgraded(t *testing.T) {
 				args := EnsureFuncArgs{Pod: pod, Box: box, NewStatus: status}
 				prepareUpgradeStepTest(t, control.Client, args)
 				events := control.upgradeControl.recorder.(*record.FakeRecorder).Events
-				for attempt := 1; attempt <= 3; attempt++ {
+				for attempt := 1; attempt <= 6; attempt++ {
 					box.Status = *status.DeepCopy()
 					require.NoError(t, control.EnsureSandboxUpgraded(t.Context(), args))
-					require.Equal(t, attempt, calls)
+					require.Equal(t, min(attempt, 3), calls)
 					cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
 					require.NotNil(t, cond)
 					require.EqualValues(t, 1, cond.ObservedGeneration)
@@ -1012,7 +1012,15 @@ func TestEnsureSandboxUpgraded(t *testing.T) {
 						require.Empty(t, events)
 						continue
 					}
-					require.Equal(t, agentsv1alpha1.SandboxUpgradingReasonSucceeded, cond.Reason)
+					if cond.Reason != agentsv1alpha1.SandboxUpgradingReasonSucceeded {
+						// A successful PreUpgrade advances to Checkpointing; the
+						// remaining steps complete on later reconciles.
+						require.True(t, hook.pre)
+						require.Equal(t, agentsv1alpha1.SandboxUpgradingReasonCheckpointing, cond.Reason)
+						require.Empty(t, cond.Message)
+						require.Equal(t, agentsv1alpha1.SandboxUpgrading, status.Phase)
+						continue
+					}
 					require.Empty(t, cond.Message)
 					require.Equal(t, agentsv1alpha1.SandboxRunning, status.Phase)
 					require.Equal(t, metav1.ConditionTrue, utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady)).Status)
@@ -1021,6 +1029,7 @@ func TestEnsureSandboxUpgraded(t *testing.T) {
 						recorded = append(recorded, <-events)
 					}
 					require.Contains(t, recorded, "Normal UpgradeSucceeded Upgrade completed successfully")
+					break
 				}
 				err := control.Get(t.Context(), client.ObjectKeyFromObject(cp), &agentsv1alpha1.Checkpoint{})
 				if strategy == agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore {
@@ -1131,16 +1140,22 @@ func TestEnsureInplaceUpgrade(t *testing.T) {
 			},
 		},
 		{
-			name: "inplace upgrade - pod nil skips preUpgrade and creates pod via Recreate",
+			name: "inplace upgrade - pod nil after checkpointing creates pod via Recreate",
 			pod:  nil,
 			box:  newInplaceSandbox(),
 			existingStatus: &agentsv1alpha1.SandboxStatus{
 				Phase:          agentsv1alpha1.SandboxUpgrading,
 				UpdateRevision: "new-revision",
+				Conditions: []metav1.Condition{{
+					Type:               string(agentsv1alpha1.SandboxConditionUpgrading),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxUpgradingReasonCheckpointing,
+					LastTransitionTime: metav1.Now(),
+				}},
 			},
 			mockHookFunc: mockLifecycleHookFunc(0, "", "", nil),
 			expectErr:    false,
-			// No lifecycle → skip preUpgrade → UpgradePod → performRecreateUpgrade creates pod → stays Upgrading
+			// Checkpointing → UpgradePod → performRecreateUpgrade creates pod → stays Upgrading
 			expectPhase: agentsv1alpha1.SandboxUpgrading,
 			expectCondition: map[string]metav1.ConditionStatus{
 				string(agentsv1alpha1.RuntimeInitialized):        metav1.ConditionFalse,
@@ -2980,14 +2995,23 @@ func TestEnsureSandboxUpgraded_FullFlow(t *testing.T) {
 		oldPod := newRunningPod()
 		f := newFlow(t, agentsv1alpha1.SandboxUpgradePolicyRecreate, oldPod)
 
-		// Round 1: run PreUpgrade, then delete the old Pod.
+		// Round 1: run PreUpgrade and move to Checkpointing without deleting the Pod yet.
 		reconcile(t, f, oldPod)
 		require.Equal(t, 1, f.preCalls)
+		require.Equal(t, agentsv1alpha1.SandboxUpgrading, f.status.Phase)
+		require.Equal(t, agentsv1alpha1.SandboxUpgradingReasonCheckpointing, upgradingReason(f))
+		require.Zero(t, f.postCalls)
+		require.Zero(t, f.initializer.called)
+		require.Empty(t, drainEvents(f))
+		require.NoError(t, f.ctrl.Get(t.Context(), client.ObjectKeyFromObject(oldPod), &corev1.Pod{}))
+
+		// Round 2: Checkpointing skips the checkpoint and UpgradePod deletes the old Pod.
+		reconcile(t, f, oldPod)
 		assertWaiting(t, f)
 		err := f.ctrl.Get(t.Context(), client.ObjectKeyFromObject(oldPod), &corev1.Pod{})
 		require.True(t, apierrors.IsNotFound(err), "the old Pod must be deleted: %v", err)
 
-		// Round 2: recreate the missing Pod at the target revision and reset initialization to Pending.
+		// Round 3: recreate the missing Pod at the target revision and reset initialization to Pending.
 		reconcile(t, f, nil)
 		assertWaiting(t, f)
 		initCond := utils.GetSandboxCondition(f.status, string(agentsv1alpha1.RuntimeInitialized))
@@ -3020,17 +3044,24 @@ func TestEnsureSandboxUpgraded_FullFlow(t *testing.T) {
 		pod.UID = "inplace-pod-uid"
 		f := newFlow(t, agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate, pod)
 
-		// Round 1: run PreUpgrade, then deliver the target revision in place.
+		// Round 1: run PreUpgrade and move to Checkpointing without patching the Pod yet.
 		reconcile(t, f, pod)
 		require.Equal(t, 1, f.preCalls)
-		assertWaiting(t, f)
+		require.Equal(t, agentsv1alpha1.SandboxUpgradingReasonCheckpointing, upgradingReason(f))
 		stored := &corev1.Pod{}
+		require.NoError(t, f.ctrl.Get(t.Context(), client.ObjectKeyFromObject(pod), stored))
+		require.NotEqual(t, "new-revision", stored.Labels[agentsv1alpha1.PodLabelTemplateHash])
+
+		// Round 2: Checkpointing skips the checkpoint and UpgradePod delivers the target revision in place.
+		reconcile(t, f, pod)
+		assertWaiting(t, f)
+		stored = &corev1.Pod{}
 		require.NoError(t, f.ctrl.Get(t.Context(), client.ObjectKeyFromObject(pod), stored))
 		require.Equal(t, "new-revision", stored.Labels[agentsv1alpha1.PodLabelTemplateHash])
 		require.Equal(t, "test:v2", stored.Spec.Containers[0].Image)
 		require.NotEmpty(t, stored.Annotations[inplaceupdate.PodAnnotationInPlaceUpdateStateKey])
 
-		// Round 2: kubelet has pulled the new image and the Pod is Ready; initialize, emit in-place success, run PostUpgrade, and complete.
+		// Round 3: kubelet has pulled the new image and the Pod is Ready; initialize, emit in-place success, run PostUpgrade, and complete.
 		stored.Status.ContainerStatuses = []corev1.ContainerStatus{{
 			Name: "sandbox", Image: "test:v2", ImageID: "img-new",
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
@@ -3265,7 +3296,7 @@ func TestEnsureSandboxUpgraded_Resuming(t *testing.T) {
 		LastTransitionTime: now,
 	}
 	resumingEvent := "Normal UpgradeResuming Resuming paused sandbox for upgrade"
-	resumedEvent := "Normal UpgradeResumed Sandbox resumed, waiting for template patch"
+	resumedEvent := "Normal UpgradeResumed Sandbox resumed, advancing upgrade lifecycle"
 	resumeWaitMessage := "Resume triggered, waiting for pod readiness"
 
 	installerResumeStatus := func() *agentsv1alpha1.SandboxStatus {
@@ -3538,6 +3569,7 @@ func TestEnsureSandboxUpgraded_Resuming(t *testing.T) {
 			resumeSetResumed:    true,
 			expectResumeCalled:  true,
 			expectReason:        agentsv1alpha1.SandboxUpgradingReasonResumeSucceed,
+			expectEvents:        []string{resumingEvent, resumedEvent},
 			expectPausedRemoved: true,
 		},
 		{
@@ -3549,6 +3581,7 @@ func TestEnsureSandboxUpgraded_Resuming(t *testing.T) {
 			expectResumeCalled:  true,
 			expectInitCalled:    true,
 			expectReason:        agentsv1alpha1.SandboxUpgradingReasonResumeSucceed,
+			expectEvents:        []string{resumingEvent, resumedEvent},
 			expectPausedRemoved: true,
 		},
 		{
@@ -3560,6 +3593,7 @@ func TestEnsureSandboxUpgraded_Resuming(t *testing.T) {
 			expectResumeCalled:  true,
 			expectInitCalled:    true,
 			expectReason:        agentsv1alpha1.SandboxUpgradingReasonResumeSucceed,
+			expectEvents:        []string{resumingEvent, resumedEvent},
 			expectPausedRemoved: true,
 		},
 		{
@@ -3573,6 +3607,8 @@ func TestEnsureSandboxUpgraded_Resuming(t *testing.T) {
 			initErr:            fmt.Errorf("runtime initialization failed"),
 			expectErr:          true,
 			expectReason:       agentsv1alpha1.SandboxUpgradingReasonResuming,
+			expectMessage:      resumeWaitMessage,
+			expectEvents:       []string{resumingEvent},
 		},
 		{
 			name:               "installer waits for pod readiness before initialization",
@@ -3582,6 +3618,8 @@ func TestEnsureSandboxUpgraded_Resuming(t *testing.T) {
 			resumeSetResumed:   true,
 			expectResumeCalled: true,
 			expectReason:       agentsv1alpha1.SandboxUpgradingReasonResuming,
+			expectMessage:      resumeWaitMessage,
+			expectEvents:       []string{resumingEvent},
 		},
 		{
 			name:               "installer waits for resumed pod to become visible",
@@ -3590,6 +3628,8 @@ func TestEnsureSandboxUpgraded_Resuming(t *testing.T) {
 			resumeSetResumed:   true,
 			expectResumeCalled: true,
 			expectReason:       agentsv1alpha1.SandboxUpgradingReasonResuming,
+			expectMessage:      resumeWaitMessage,
+			expectEvents:       []string{resumingEvent},
 		},
 	}
 

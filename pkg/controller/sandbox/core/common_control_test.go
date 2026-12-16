@@ -929,7 +929,7 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 				require.NoError(t, err)
 				err = cache.NewSandboxWaitReadyTask(t.Context(), produced).Wait(100 * time.Millisecond)
 				if !tt.expectReady {
-					require.ErrorContains(t, err, "object is not satisfied")
+					require.ErrorContains(t, err, "timed out after")
 				} else {
 					require.NoError(t, err)
 				}

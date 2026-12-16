@@ -254,17 +254,17 @@ func TestNewSandboxWaitReadyTask_InplaceGeneration(t *testing.T) {
 	}{
 		{name: "current failed with healthy pod is usable", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed},
 		{name: "previous failed with healthy pod is usable", generation: 1, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed},
-		{name: "failed without pod IP still waits", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, noPodIP: true, wantError: "object is not satisfied"},
-		{name: "failed while not running still waits", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, notRunning: true, wantError: "object is not satisfied"},
+		{name: "failed without pod IP still waits", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, noPodIP: true, wantError: "timed out after"},
+		{name: "failed while not running still waits", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, notRunning: true, wantError: "timed out after"},
 		{name: "previous success is deliverable", generation: 1, conditionStatus: metav1.ConditionTrue, reason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
-		{name: "current update still waiting", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wantError: "object is not satisfied"},
+		{name: "current update still waiting", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wantError: "timed out after"},
 		{name: "current success is deliverable", generation: 2, conditionStatus: metav1.ConditionTrue, reason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
 		// An unsupported resize is a terminal state, the sandbox is still
 		// serviceable, and the caller must not be left hanging until timeout.
 		{name: "current unsupported resize is usable", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize},
 		{name: "previous unsupported resize is usable", generation: 1, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize},
-		{name: "unobserved sandbox still waits", generation: 2, conditionStatus: metav1.ConditionTrue, reason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, staleStatus: true, wantError: "object is not satisfied"},
-		{name: "upgrade does not bypass inplace updating", generation: 1, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, upgrade: true, wantError: "object is not satisfied"},
+		{name: "unobserved sandbox still waits", generation: 2, conditionStatus: metav1.ConditionTrue, reason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, staleStatus: true, wantError: "timed out after"},
+		{name: "upgrade does not bypass inplace updating", generation: 1, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, upgrade: true, wantError: "timed out after"},
 		{name: "explicit upgrade ignores old claim failure", generation: 1, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, upgrade: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
