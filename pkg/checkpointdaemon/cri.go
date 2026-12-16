@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package checkpointagent
+package checkpointdaemon
 
 import (
 	"context"
@@ -31,7 +31,7 @@ import (
 // the sandbox the runtime knows, without having to parse pod sandbox metadata.
 const criPodUIDLabel = "io.kubernetes.pod.uid"
 
-// runtimeService is the subset of the CRI runtime service the agent calls.
+// runtimeService is the subset of the CRI runtime service the daemon calls.
 // Only these three RPCs are needed to checkpoint a pod, and narrowing the
 // surface is what makes the reconciler testable without a container runtime.
 type runtimeService interface {
@@ -42,8 +42,8 @@ type runtimeService interface {
 
 // dialRuntimeService connects to the CRI runtime service at endpoint, which
 // must be a unix socket path or a unix:// URL. The connection is lazy: it is
-// established on the first RPC, so a runtime that is not yet up at agent
-// startup does not prevent the agent from starting.
+// established on the first RPC, so a runtime that is not yet up at daemon
+// startup does not prevent the daemon from starting.
 func dialRuntimeService(endpoint string) (runtimeapi.RuntimeServiceClient, *grpc.ClientConn, error) {
 	target, err := normalizeEndpoint(endpoint)
 	if err != nil {
@@ -57,9 +57,9 @@ func dialRuntimeService(endpoint string) (runtimeapi.RuntimeServiceClient, *grpc
 }
 
 // normalizeEndpoint turns a CRI endpoint into a gRPC target. Only unix
-// sockets are accepted: the agent runs on the node next to the runtime, and a
+// sockets are accepted: the daemon runs on the node next to the runtime, and a
 // remote runtime endpoint would mean the checkpoint directory it writes is not
-// the directory the agent reports in the Checkpoint status.
+// the directory the daemon reports in the Checkpoint status.
 func normalizeEndpoint(endpoint string) (string, error) {
 	switch {
 	case strings.HasPrefix(endpoint, "unix://"):
