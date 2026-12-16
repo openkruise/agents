@@ -52,7 +52,7 @@ func (m *SandboxManager) handleSandboxRouteEvent(ctx context.Context, event infr
 		sandboxroute.LogMutation(log, "delete", deletion, result)
 		return
 	}
-	route, err := event.Sandbox.GetRoute()
+	route, err := event.Sandbox.GetRoute(ctx)
 	if err != nil {
 		log.Error(err, "failed to project manager route", "namespace", key.Namespace, "name", key.Name)
 		return

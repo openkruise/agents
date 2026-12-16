@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
@@ -119,6 +120,60 @@ func TestClearFailedSandboxIgnoresNilSandbox(t *testing.T) {
 	require.NotPanics(t, func() {
 		ClearFailedSandbox(t.Context(), nil, errors.New("claim failed"), nil, nil, "")
 	})
+}
+
+func TestClearFailedSandboxDeletionOutcome(t *testing.T) {
+	resource := v1alpha1.Resource("sandboxes")
+	tests := []struct {
+		name        string
+		deleteErr   error
+		wantRelease bool
+	}{
+		{name: "delete accepted", wantRelease: true},
+		{name: "already gone", deleteErr: apierrors.NewNotFound(resource, "sandbox"), wantRelease: true},
+		{name: "UID precondition rejected", deleteErr: apierrors.NewConflict(resource, "sandbox", errors.New("UID mismatch"))},
+		{name: "delete timed out", deleteErr: context.DeadlineExceeded},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			uid := types.UID("original")
+			obj := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sandbox", UID: uid, ResourceVersion: "10"}}
+			key := client.ObjectKeyFromObject(obj)
+			deleteCalls := 0
+			fc := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(_ context.Context, _ client.WithWatch, target client.Object, opts ...client.DeleteOption) error {
+					deleteCalls++
+					require.Equal(t, key, client.ObjectKeyFromObject(target))
+					conditions := (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions
+					require.NotNil(t, conditions)
+					require.Equal(t, &uid, conditions.UID)
+					require.Nil(t, conditions.ResourceVersion)
+					return tt.deleteErr
+				},
+			}).Build()
+			sandbox := NewSandbox(obj, &apiReaderOverrideCache{client: fc})
+			var released []string
+			admission := &SandboxAdmission{
+				Acquire: func(context.Context, string, SandboxResource) error { return nil },
+				Release: func(_ context.Context, lock string) error {
+					released = append(released, lock)
+					return nil
+				},
+			}
+			failure := RetriableError{Message: "runtime initialization failed"}
+			err := ClearFailedSandbox(t.Context(), sandbox, failure, ptr.To(time.Duration(0)), admission, "original-allocation")
+			require.Equal(t, 1, deleteCalls)
+			if tt.wantRelease {
+				require.Equal(t, []string{"original-allocation"}, released)
+				require.ErrorIs(t, err, failure)
+				return
+			}
+			require.Empty(t, released)
+			require.Equal(t, CodeInternal, GetErrCode(err))
+			require.NotErrorAs(t, err, &RetriableError{})
+			require.ErrorContains(t, err, failure.Message)
+		})
+	}
 }
 
 func TestClaimCreationOutcomes(t *testing.T) {
@@ -934,24 +989,23 @@ func TestModifyPickedSandbox_CSIMount(t *testing.T) {
 	}
 }
 
-func TestShouldReleaseAdmissionAfterLockError(t *testing.T) {
+func TestIsSandboxWriteRejected(t *testing.T) {
 	tests := []struct {
-		name     string
-		lockType LockType
-		err      error
-		want     bool
+		name string
+		err  error
+		want bool
 	}{
-		{name: "nil error", lockType: LockTypeCreate, want: false},
-		{name: "bad request rejected write", lockType: LockTypeCreate, err: apierrors.NewBadRequest("rejected"), want: true},
-		{name: "conflict rejected write", lockType: LockTypeCreate, err: apierrors.NewConflict(v1alpha1.Resource("sandboxes"), "sbx", errors.New("exists")), want: true},
-		{name: "pre-create context done", lockType: LockTypeCreate, err: errSandboxCreateNotAttempted, want: true},
-		{name: "server timeout ambiguous create", lockType: LockTypeCreate, err: apierrors.NewServerTimeout(v1alpha1.Resource("sandboxes"), "create", 1), want: false},
-		{name: "plain network error ambiguous create", lockType: LockTypeCreate, err: errors.New("connection reset"), want: false},
+		{name: "nil error", want: false},
+		{name: "bad request rejected write", err: apierrors.NewBadRequest("rejected"), want: true},
+		{name: "conflict rejected write", err: apierrors.NewConflict(v1alpha1.Resource("sandboxes"), "sbx", errors.New("exists")), want: true},
+		{name: "pre-create context done", err: errSandboxCreateNotAttempted, want: true},
+		{name: "server timeout ambiguous create", err: apierrors.NewServerTimeout(v1alpha1.Resource("sandboxes"), "create", 1), want: false},
+		{name: "plain network error ambiguous create", err: errors.New("connection reset"), want: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, ShouldReleaseAdmissionAfterLockError(tt.err))
+			assert.Equal(t, tt.want, IsSandboxWriteRejected(tt.err))
 		})
 	}
 }
@@ -1771,7 +1825,6 @@ func TestModifyPickedSandboxClaimMethod(t *testing.T) {
 			err := modifyPickedSandbox(sbx, tt.lockType, Options{
 				User:               "test-user",
 				Template:           "test-template",
-				LockString:         "lock-" + tt.name,
 				ControlPlaneSource: tt.source,
 				Modifier: func(s Handle) error {
 					s.GetLabels()[v1alpha1.LabelSandboxSource] = "forged"
@@ -1784,9 +1837,8 @@ func TestModifyPickedSandboxClaimMethod(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NoError(t, performLockSandbox(t.Context(), sbx, tt.lockType, Options{
-				User:       "test-user",
-				LockString: "lock-" + tt.name,
-			}, testInfra.Cache))
+				User: "test-user",
+			}, "lock-"+tt.name, testInfra.Cache))
 
 			persisted := &v1alpha1.Sandbox{}
 			require.NoError(t, fc.Get(t.Context(), client.ObjectKeyFromObject(sbx.Sandbox), persisted))

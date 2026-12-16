@@ -30,6 +30,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -39,6 +40,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	infracache "github.com/openkruise/agents/pkg/cache"
@@ -1279,7 +1281,7 @@ func TestSandboxManager_ResumeSandbox(t *testing.T) {
 			}
 
 			// Set initial route in proxy
-			initialRoute, err := sbx.GetRoute()
+			initialRoute, err := sbx.GetRoute(t.Context())
 			require.NoError(t, err)
 			manager.proxy.SetRoute(initialRoute)
 
@@ -1825,7 +1827,7 @@ func TestSandboxManager_DeleteSandbox(t *testing.T) {
 			}
 
 			// Set initial route
-			initialRoute, err := sbx.GetRoute()
+			initialRoute, err := sbx.GetRoute(t.Context())
 			require.NoError(t, err)
 			manager.proxy.SetRoute(initialRoute)
 
@@ -2323,7 +2325,7 @@ func TestSandboxManager_deleteRouteAndSync(t *testing.T) {
 			require.NoError(t, err)
 
 			if tt.setRouteInProxy {
-				initialRoute, err := sbx.GetRoute()
+				initialRoute, err := sbx.GetRoute(t.Context())
 				require.NoError(t, err)
 				manager.proxy.SetRoute(initialRoute)
 				_, ok := manager.proxy.LoadRoute(sbx.GetSandboxID())
@@ -2373,7 +2375,7 @@ func TestNetworkPolicyFailureDeletesSandboxAndReleasesQuota(t *testing.T) {
 	q := &fakeManagerQuota{}
 	mgr.quota = q
 	sbx := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-		Namespace: "default", Name: "policy-failure",
+		Namespace: "default", Name: "policy-failure", UID: "policy-failure-uid",
 		Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: "owner", agentsv1alpha1.AnnotationLock: "reserved"},
 	}}
 	require.NoError(t, client.Create(t.Context(), sbx))
@@ -2451,7 +2453,7 @@ func TestSandboxManagerReleaseQuotaAfterDelete(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	initialRoute, err := sbx.GetRoute()
+	initialRoute, err := sbx.GetRoute(t.Context())
 	require.NoError(t, err)
 	manager.proxy.SetRoute(initialRoute)
 
@@ -2507,6 +2509,110 @@ func TestSandboxManagerReleaseQuotaAfterDeleteGuards(t *testing.T) {
 	}
 }
 
+type deleteTestCache struct {
+	infracache.Provider
+	client ctrlclient.Client
+}
+
+func (c deleteTestCache) GetClient() ctrlclient.Client { return c.client }
+
+type deletionOnlySandbox struct{ infra.Sandbox }
+
+func (deletionOnlySandbox) GetRoute(context.Context) (sandboxroute.Route, error) {
+	panic("deleting a sandbox must not read its live route")
+}
+
+func TestSandboxManagerDeleteSandbox(t *testing.T) {
+	tests := []struct {
+		name         string
+		rejectDelete bool
+		newerRoute   bool
+	}{
+		{name: "deletes with UID precondition and fences the route"},
+		{name: "rejected delete retains quota and route", rejectDelete: true},
+		{name: "stale deletion cannot remove a newer route", newerRoute: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manager, fc := setupTestManager(t)
+			occupancy := &fakeManagerQuota{}
+			manager.quota = occupancy
+			box := getSandboxForApiTest(tt.name, func(s *agentsv1alpha1.Sandbox) {
+				s.Annotations[agentsv1alpha1.AnnotationLock] = "original-lock"
+			})
+			CreateSandboxWithStatus(t, fc, box)
+			deleteCalls := 0
+			wrapped := interceptor.NewClient(fc.(ctrlclient.WithWatch), interceptor.Funcs{
+				Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+					conditions := (&ctrlclient.DeleteOptions{}).ApplyOptions(opts).Preconditions
+					require.NotNil(t, conditions)
+					require.Equal(t, &box.UID, conditions.UID)
+					require.Nil(t, conditions.ResourceVersion)
+					require.Empty(t, occupancy.lastRelease, "quota remains held until the delete is accepted")
+					deleteCalls++
+					if tt.rejectDelete {
+						return apierrors.NewConflict(agentsv1alpha1.Resource("sandboxes"), obj.GetName(), fmt.Errorf("UID mismatch"))
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+			sbx := sandboxcr.AsSandbox(box, deleteTestCache{Provider: manager.infra.GetCache(), client: wrapped})
+			route, err := sbx.GetRoute(t.Context())
+			require.NoError(t, err)
+			if tt.newerRoute {
+				route.ResourceVersion = "999999"
+			}
+			manager.proxy.SetRoute(route)
+			limited := &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{
+				{Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeRunning, Limit: 1},
+			}}
+			err = manager.DeleteSandbox(t.Context(), DeleteSandboxOptions{Sandbox: deletionOnlySandbox{sbx}, User: testUser, Quota: limited})
+			require.Equal(t, 1, deleteCalls)
+			_, present := manager.proxy.LoadRoute(route.ID)
+			if tt.rejectDelete {
+				require.True(t, apierrors.IsConflict(err))
+				require.Empty(t, occupancy.lastRelease)
+				require.True(t, present)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, quota.ReleaseRequest{User: testUser, LockString: "original-lock"}, occupancy.lastRelease)
+			if tt.newerRoute {
+				require.True(t, present, "the informer will withdraw the newer route")
+				return
+			}
+			require.False(t, present)
+			manager.proxy.SetRoute(route)
+			_, present = manager.proxy.LoadRoute(route.ID)
+			require.False(t, present, "the last observation must not restore the deleted route")
+		})
+	}
+}
+
+func TestSandboxManagerDeleteSandboxInjectsTraceContext(t *testing.T) {
+	manager, fc := setupTestManager(t)
+	box := getSandboxForApiTest("traced-delete")
+	CreateSandboxWithStatus(t, fc, box)
+	patched := false
+	wrapped := interceptor.NewClient(fc.(ctrlclient.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, patch ctrlclient.Patch, opts ...ctrlclient.PatchOption) error {
+			data, err := patch.Data(obj)
+			require.NoError(t, err)
+			require.Contains(t, string(data), `"resourceVersion":"`+box.ResourceVersion+`"`,
+				"trace injection must patch against the observed resourceVersion")
+			patched = true
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	sbx := sandboxcr.AsSandbox(box, deleteTestCache{Provider: manager.infra.GetCache(), client: wrapped})
+	ctx := trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2},
+	}))
+	require.NoError(t, manager.DeleteSandbox(ctx, DeleteSandboxOptions{Sandbox: sbx, User: testUser}))
+	require.True(t, patched)
+	require.True(t, apierrors.IsNotFound(fc.Get(t.Context(), ctrlclient.ObjectKeyFromObject(box), &agentsv1alpha1.Sandbox{})))
+}
+
 // staticPeers is a fixed-membership peers stub for peer-sync failure tests.
 type staticPeers struct {
 	members     []peers.Peer
@@ -2537,12 +2643,128 @@ func (s *staticPeers) GetAllMembers() []peers.Peer { return s.members }
 func (s *staticPeers) LocalAddr() net.IP           { return nil }
 func (s *staticPeers) LocalPort() int              { return 0 }
 
+type routeAfterPauseResumeSandbox struct {
+	infra.Sandbox
+	route          sandboxroute.Route
+	routeErr       error
+	getRouteCtx    context.Context
+	getRouteCtxErr error
+	cancelRequest  context.CancelFunc
+}
+
+func (s *routeAfterPauseResumeSandbox) Pause(context.Context, infra.PauseOptions) error {
+	if s.cancelRequest != nil {
+		s.cancelRequest()
+	}
+	return nil
+}
+
+func (s *routeAfterPauseResumeSandbox) Resume(context.Context, infra.ResumeOptions) error {
+	if s.cancelRequest != nil {
+		s.cancelRequest()
+	}
+	return nil
+}
+
+func (s *routeAfterPauseResumeSandbox) GetRoute(ctx context.Context) (sandboxroute.Route, error) {
+	s.getRouteCtx = ctx
+	s.getRouteCtxErr = ctx.Err()
+	if s.getRouteCtxErr != nil {
+		return sandboxroute.Route{}, s.getRouteCtxErr
+	}
+	if s.routeErr != nil {
+		return sandboxroute.Route{}, s.routeErr
+	}
+	return s.route, nil
+}
+
+func TestSandboxManagerPauseResumeRouteConfirmation(t *testing.T) {
+	type contextKey struct{}
+	const contextValue = "route-confirmation"
+	tests := []struct {
+		name          string
+		operate       func(*SandboxManager, context.Context, infra.Sandbox) error
+		routeErr      error
+		wantPublished bool
+	}{
+		{
+			name: "resume confirms route after request cancellation",
+			operate: func(manager *SandboxManager, ctx context.Context, sbx infra.Sandbox) error {
+				return manager.ResumeSandbox(ctx, sbx, infra.ResumeOptions{})
+			},
+			wantPublished: true,
+		},
+		{
+			name: "pause confirms route after request cancellation",
+			operate: func(manager *SandboxManager, ctx context.Context, sbx infra.Sandbox) error {
+				return manager.PauseSandbox(ctx, sbx, infra.PauseOptions{})
+			},
+			wantPublished: true,
+		},
+		{
+			name: "cancelled request does not bypass failed route confirmation",
+			operate: func(manager *SandboxManager, ctx context.Context, sbx infra.Sandbox) error {
+				return manager.ResumeSandbox(ctx, sbx, infra.ResumeOptions{})
+			},
+			routeErr: claim.ErrSandboxIdentityChanged,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manager, _ := setupTestManager(t)
+			box := getSandboxForApiTest("pause-resume-route-confirmation", func(s *agentsv1alpha1.Sandbox) {
+				s.UID = "uid-route-confirmation"
+				s.ResourceVersion = "10"
+			})
+			route, err := sandboxroute.RouteFromSandbox(box)
+			require.NoError(t, err)
+			requestCtx, cancel := context.WithCancel(context.WithValue(t.Context(), contextKey{}, contextValue))
+			defer cancel()
+			sbx := &routeAfterPauseResumeSandbox{
+				Sandbox:       sandboxcr.AsSandbox(box, nil),
+				route:         route,
+				routeErr:      tt.routeErr,
+				cancelRequest: cancel,
+			}
+
+			start := time.Now()
+			require.NoError(t, tt.operate(manager, requestCtx, sbx))
+			require.ErrorIs(t, requestCtx.Err(), context.Canceled)
+			require.NotNil(t, sbx.getRouteCtx)
+			require.NoError(t, sbx.getRouteCtxErr)
+			assert.Equal(t, contextValue, sbx.getRouteCtx.Value(contextKey{}))
+			deadline, ok := sbx.getRouteCtx.Deadline()
+			require.True(t, ok, "route confirmation must use a bounded context")
+			assert.WithinDuration(t, start.Add(pauseResumeRouteConfirmationTimeout), deadline, 2*time.Second)
+
+			got, present := manager.proxy.LoadRoute(route.ID)
+			if !tt.wantPublished {
+				assert.False(t, present, "failed route confirmation must not publish a route")
+				return
+			}
+			require.True(t, present)
+			assert.Equal(t, route.ResourceVersion, got.ResourceVersion)
+		})
+	}
+}
+
 func TestSandboxManagerSyncRouteErrors(t *testing.T) {
+	t.Run("failed route lookup stops publication without failing a completed resume", func(t *testing.T) {
+		manager, _ := setupTestManager(t)
+		sbx := sandboxcr.AsSandbox(getSandboxForApiTest("resume-route-unavailable"), nil)
+		require.NoError(t, manager.ResumeSandbox(t.Context(), &routeAfterPauseResumeSandbox{
+			Sandbox:  sbx,
+			routeErr: claim.ErrSandboxIdentityChanged,
+		}, infra.ResumeOptions{}))
+		_, present := manager.proxy.LoadRoute(sbx.GetSandboxID())
+		require.False(t, present)
+	})
+
 	t.Run("projection error is returned", func(t *testing.T) {
 		manager, _ := setupTestManager(t)
 		invalid := getSandboxForApiTest("sync-invalid")
 
-		err := manager.syncRoute(t.Context(), sandboxcr.AsSandbox(invalid, nil), false)
+		err := manager.syncRoute(t.Context(), sandboxcr.AsSandbox(invalid, nil))
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "UID must not be empty")
@@ -2558,7 +2780,7 @@ func TestSandboxManagerSyncRouteErrors(t *testing.T) {
 		})
 		sbx := sandboxcr.AsSandbox(sandbox, nil)
 
-		err := manager.syncRoute(t.Context(), sbx, false)
+		err := manager.syncRoute(t.Context(), sbx)
 
 		require.Error(t, err)
 		_, present := manager.proxy.LoadRoute(sandboxid.Resolve(sandbox))

@@ -114,6 +114,7 @@ func TestCloneSandbox_ResolvesTransportAfterWaitReady(t *testing.T) {
 			origCreateSandbox := DefaultCreateSandbox
 			t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 			DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, c client.Client) (*v1alpha1.Sandbox, error) {
+				sbx.UID = "clone-transport-uid"
 				created, err := origCreateSandbox(ctx, sbx, c)
 				if err != nil {
 					return nil, err

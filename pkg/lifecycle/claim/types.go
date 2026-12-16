@@ -146,10 +146,8 @@ type Options struct {
 	// Template specifies the pool to claim sandbox from, Required
 	Template string `json:"template"`
 	// CandidateCounts is the maximum number of available sandboxes to select from the cache
-	CandidateCounts int `json:"candidateCounts"`
-	// Lock string used in optimistic lock
-	LockString string            `json:"lockString"`
-	Admission  *SandboxAdmission `json:"-"`
+	CandidateCounts int               `json:"candidateCounts"`
+	Admission       *SandboxAdmission `json:"-"`
 	// Set Modifier to modify the Sandbox before it is updated. Returning an error aborts persistence.
 	Modifier func(sandbox Handle) error `json:"-"`
 	// AutoPausePolicy replaces the complete auto-pause policy of the claimed

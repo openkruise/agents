@@ -19,6 +19,7 @@ package wake
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -26,9 +27,16 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	cachepkg "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
+	"github.com/openkruise/agents/pkg/cache/controllers"
+	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/sandbox-gateway/registry"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
@@ -123,6 +131,15 @@ func TestWakeEnabled(t *testing.T) {
 		})
 	}
 }
+
+type wakeTestCache struct {
+	cachepkg.Provider
+	client ctrl.Client
+}
+
+func (c *wakeTestCache) GetClient() ctrl.Client { return c.client }
+
+func (c *wakeTestCache) GetAPIReader() ctrl.Reader { return c.client }
 
 // newPausedSandbox creates a Sandbox CR in Paused state with Paused condition True.
 func newPausedSandbox(name, namespace string, shutdownTime *metav1.Time) *agentsv1alpha1.Sandbox {
@@ -372,6 +389,108 @@ func TestWake(t *testing.T) {
 				assert.WithinDuration(t, wantPauseTime, updated.Spec.PauseTime.Time, 10*time.Second,
 					"fresh PauseTime must reflect the effective (floored) wake timeout")
 			}
+		})
+	}
+}
+
+func TestWakeRouteConfirmationAfterResume(t *testing.T) {
+	tests := []struct {
+		name            string
+		replaceIdentity bool
+		wantErr         error
+		wantIP          string
+	}{
+		{name: "deadline expired uses bounded confirmation", wantIP: "10.0.0.2"},
+		{name: "replaced instance stops route publication", replaceIdentity: true, wantErr: claim.ErrSandboxIdentityChanged},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			origGetRegistry := registry.GetRegistry
+			reg := registry.NewRegistry()
+			registry.GetRegistry = func() *registry.Registry { return reg }
+			t.Cleanup(func() { registry.GetRegistry = origGetRegistry })
+
+			synctest.Test(t, func(t *testing.T) {
+				const requestTimeout = time.Second
+				paused := newPausedSandbox("wake-route-deadline", "default", nil)
+				paused.ResourceVersion = "10"
+				builder, err := controllers.NewMockManagerBuilder(t)
+				require.NoError(t, err)
+				stored := fake.NewClientBuilder().WithScheme(builder.Build().GetScheme()).
+					WithStatusSubresource(paused).WithObjects(paused).Build()
+				deadlineAware := interceptor.NewClient(stored, interceptor.Funcs{
+					Get: func(ctx context.Context, c ctrl.WithWatch, key ctrl.ObjectKey, obj ctrl.Object, opts ...ctrl.GetOption) error {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+
+				requestCtx, cancel := context.WithTimeout(t.Context(), requestTimeout)
+				defer cancel()
+				waitReadStarted := make(chan struct{})
+				waitClient := interceptor.NewClient(stored, interceptor.Funcs{
+					Get: func(ctx context.Context, _ ctrl.WithWatch, _ ctrl.ObjectKey, _ ctrl.Object, _ ...ctrl.GetOption) error {
+						close(waitReadStarted)
+						<-ctx.Done()
+						<-requestCtx.Done()
+						return ctx.Err()
+					},
+				})
+				waitCache, err := cachepkg.NewCache(builder.WithClient(waitClient).Build(), false)
+				require.NoError(t, err)
+				waker := &Waker{cache: &wakeTestCache{Provider: waitCache, client: deadlineAware}}
+				finished := make(chan error, 1)
+				go func() { finished <- waker.Wake(requestCtx, paused.Namespace, paused.Name) }()
+				synctest.Wait()
+				select {
+				case <-waitReadStarted:
+				default:
+					t.Fatal("Wake did not start waiting for readiness")
+				}
+				value, ok := waitCache.GetWaitHooks().Load(cacheutils.WaitHookKey(paused))
+				require.True(t, ok)
+				entry := value.(*cacheutils.WaitEntry[*agentsv1alpha1.Sandbox])
+
+				time.Sleep(requestTimeout - time.Millisecond)
+				var latest agentsv1alpha1.Sandbox
+				require.NoError(t, stored.Get(t.Context(), ctrl.ObjectKeyFromObject(paused), &latest))
+				require.False(t, latest.Spec.Paused)
+				latest.Status.Phase = agentsv1alpha1.SandboxRunning
+				latest.Status.Conditions = []metav1.Condition{
+					{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue},
+				}
+				latest.Status.PodInfo.PodIP = "10.0.0.1"
+				require.NoError(t, stored.Status().Update(t.Context(), &latest))
+				entry.Observe(latest.DeepCopy())
+				require.NoError(t, requestCtx.Err())
+
+				if tt.replaceIdentity {
+					require.NoError(t, stored.Delete(t.Context(), &latest))
+					replacement := latest.DeepCopy()
+					replacement.UID = "replacement-uid"
+					replacement.ResourceVersion = ""
+					require.NoError(t, stored.Create(t.Context(), replacement))
+				} else {
+					latest.Status.PodInfo.PodIP = tt.wantIP
+					require.NoError(t, stored.Status().Update(t.Context(), &latest))
+				}
+
+				err = <-finished
+				require.ErrorIs(t, requestCtx.Err(), context.DeadlineExceeded)
+				if tt.wantErr != nil {
+					require.ErrorIs(t, err, tt.wantErr)
+					_, present := reg.Get("default--wake-route-deadline")
+					assert.False(t, present, "failed confirmation must not publish a route")
+					return
+				}
+				require.NoError(t, err)
+				route, present := reg.Get("default--wake-route-deadline")
+				require.True(t, present)
+				assert.Equal(t, tt.wantIP, route.IP)
+				assert.Equal(t, latest.ResourceVersion, route.ResourceVersion)
+			})
 		})
 	}
 }

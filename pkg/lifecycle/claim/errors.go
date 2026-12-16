@@ -154,30 +154,37 @@ func (e *candidateResizeIncompatibleError) Unwrap() error {
 	return e.err
 }
 
-// ClassifyCreateError classifies a Kubernetes API error from a Create operation
-// into one of three categories:
-//   - ambiguous: transient server errors, conflicts, network errors -> CodeInternal
-//   - terminal bad request: schema/validation errors -> CodeBadRequest
-//   - terminal internal: Forbidden/auth/platform misconfig -> CodeInternal
-//
-// Context-interrupted errors are returned as-is so the retry loop stops.
+// IsSandboxWriteRejected reports whether the write was never sent or the API
+// server rejected it. A timeout or transport error leaves the outcome unknown.
+func IsSandboxWriteRejected(err error) bool {
+	return errors.Is(err, errSandboxCreateNotAttempted) ||
+		apierrors.IsConflict(err) ||
+		apierrors.IsInvalid(err) ||
+		apierrors.IsBadRequest(err) ||
+		apierrors.IsForbidden(err) ||
+		apierrors.IsUnauthorized(err) ||
+		apierrors.IsNotFound(err) ||
+		apierrors.IsAlreadyExists(err) ||
+		apierrors.IsMethodNotSupported(err)
+}
+
+// ClassifyCreateError maps a failed Create to a terminal error and preserves
+// context interruption in the error chain.
 func ClassifyCreateError(err error, contextMsg string) error {
 	if err == nil {
 		return nil
 	}
 
-	// Context interrupted - return as-is so the retry loop stops (non-retriable).
 	if wait.Interrupted(err) {
+		if !IsSandboxWriteRejected(err) {
+			return fmt.Errorf("%s (write outcome unknown): %w", contextMsg, err)
+		}
 		return err
 	}
 
-	// Transient server errors are ambiguous for create: the apiserver may have
-	// persisted the CR before the client observed failure, so do not retry with
-	// a new object/lockstring.
-	if apierrors.IsServerTimeout(err) || apierrors.IsTimeout(err) ||
-		apierrors.IsServiceUnavailable(err) || apierrors.IsTooManyRequests(err) ||
-		apierrors.IsInternalError(err) {
-		return NewError(CodeInternal, "%s: %s", contextMsg, err)
+	// The API server may have persisted the CR before the client observed these failures.
+	if !IsSandboxWriteRejected(err) {
+		return NewError(CodeInternal, "%s (write outcome unknown): %s", contextMsg, err)
 	}
 
 	// Conflict is also terminal for Create. There is no existing sandbox object
@@ -219,7 +226,6 @@ func ClassifyCreateError(err error, contextMsg string) error {
 		return newPlatformCreateError(err, contextMsg)
 	}
 
-	// Non-StatusError (network errors, etc.) - ambiguous create outcome.
 	return NewError(CodeInternal, "%s: %s", contextMsg, err)
 }
 

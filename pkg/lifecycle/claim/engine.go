@@ -105,9 +105,6 @@ func ValidateAndInitClaimOptions(opts Options) (Options, error) {
 	if opts.CandidateCounts <= 0 {
 		opts.CandidateCounts = DefaultPoolingCandidateCounts
 	}
-	if opts.LockString == "" && opts.Admission == nil {
-		opts.LockString = utils.NewLockString()
-	}
 	if opts.ClaimTimeout <= 0 {
 		opts.ClaimTimeout = DefaultClaimTimeout
 	}
@@ -191,19 +188,8 @@ func unsupportedResourceNames(requests, limits corev1.ResourceList) []corev1.Res
 	return names
 }
 
-// ChooseLockString returns the lock string to use for the current attempt.
-// When admission is configured (each retry needs a fresh lockString for
-// correct acquire/release pairing) or no lockString was supplied, it
-// generates a new one; otherwise it reuses the caller-provided value.
-func ChooseLockString(admission *SandboxAdmission, lockString string) string {
-	if admission != nil || lockString == "" {
-		return utils.NewLockString()
-	}
-	return lockString
-}
-
 func ReleaseAdmission(ctx context.Context, admission *SandboxAdmission, lockString string) {
-	if admission == nil || admission.Release == nil || lockString == "" {
+	if admission == nil || admission.Acquire == nil || admission.Release == nil || lockString == "" {
 		return
 	}
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quotaReleaseTimeout)
@@ -211,29 +197,6 @@ func ReleaseAdmission(ctx context.Context, admission *SandboxAdmission, lockStri
 	if err := admission.Release(releaseCtx, lockString); err != nil {
 		klog.FromContext(releaseCtx).Error(err, "failed to release sandbox admission", "lockString", lockString)
 	}
-}
-
-func ShouldReleaseAdmissionAfterLockError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, errSandboxCreateNotAttempted) {
-		return true
-	}
-	if apierrors.IsConflict(err) {
-		return true
-	}
-	return isKnownRejectedSandboxWrite(err)
-}
-
-func isKnownRejectedSandboxWrite(err error) bool {
-	return apierrors.IsInvalid(err) ||
-		apierrors.IsBadRequest(err) ||
-		apierrors.IsForbidden(err) ||
-		apierrors.IsUnauthorized(err) ||
-		apierrors.IsNotFound(err) ||
-		apierrors.IsAlreadyExists(err) ||
-		apierrors.IsMethodNotSupported(err)
 }
 
 // TryClaimSandbox attempts to claim a sandbox based on the provided Options.
@@ -271,9 +234,10 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	}
 
 	var pickedSandboxKey string
-	opts.LockString = ChooseLockString(opts.Admission, opts.LockString)
+	var lockString string
 	defer func() {
 		freeWorkerOnce()
+		err = ClearFailedSandbox(ctx, claimed, err, opts.ReserveFailedSandboxFor, opts.Admission, lockString)
 		if err != nil {
 			key := pickedSandboxKey
 			if claimed == nil {
@@ -283,7 +247,6 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 		}
 		metrics.LastError = err
 		log.Info("try claim sandbox result", "metrics", metrics.String())
-		ClearFailedSandbox(ctx, claimed, err, opts.ReserveFailedSandboxFor, opts.Admission, opts.LockString)
 	}()
 	// Step 1: Pick an available sandbox
 	var sbx *Sandbox
@@ -322,7 +285,8 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	}
 
 	claimMethod := sbx.Labels[v1alpha1.LabelSandboxClaimMethod]
-	if err = lockPickedSandbox(ctx, sbx, lockType, opts, cache); err != nil {
+	lockString = utils.NewLockString()
+	if err = lockPickedSandbox(ctx, sbx, lockType, opts, lockString, cache); err != nil {
 		return
 	}
 	// The picked sandbox key may be changed after lock, for example, when lockType is LockTypeCreate
@@ -376,27 +340,30 @@ func acquireClaimWorker(ctx context.Context, claimLockChannel chan struct{}) (fu
 	}
 }
 
-func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opts Options,
+func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opts Options, lockString string,
 	cache infracache.Provider) error {
 	log := klog.FromContext(ctx)
-	admitted := false
-	if opts.Admission != nil && opts.Admission.Acquire != nil {
-		if err := opts.Admission.Acquire(ctx, opts.LockString, sbx.GetResource()); err != nil {
-			log.Error(err, "failed to acquire sandbox admission", "lockString", opts.LockString)
+	if admission := opts.Admission; admission != nil && admission.Acquire != nil {
+		if err := admission.Acquire(ctx, lockString, sbx.GetResource()); err != nil {
+			log.Error(err, "failed to acquire sandbox admission", "lockString", lockString)
 			return err
 		}
-		admitted = true
+	}
+	if err := ctx.Err(); err != nil {
+		ReleaseAdmission(ctx, opts.Admission, lockString)
+		return err
 	}
 
-	err := performLockSandbox(ctx, sbx, lockType, opts, cache)
+	err := performLockSandbox(ctx, sbx, lockType, opts, lockString, cache)
 	if err == nil {
 		return nil
 	}
 	log.Error(err, "failed to lock sandbox")
-	if admitted && ShouldReleaseAdmissionAfterLockError(err) {
-		ReleaseAdmission(ctx, opts.Admission, opts.LockString)
+	if IsSandboxWriteRejected(err) {
+		ReleaseAdmission(ctx, opts.Admission, lockString)
 	}
-	if apierrors.IsConflict(err) {
+	conflict := apierrors.IsConflict(err)
+	if conflict {
 		expectations.ResourceVersionExpectationExpect(&metav1.ObjectMeta{
 			UID:             sbx.GetUID(),
 			ResourceVersion: expectations.GetNewerResourceVersion(sbx),
@@ -405,8 +372,8 @@ func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opt
 	if lockType == LockTypeCreate {
 		return ClassifyCreateError(err, "failed to lock sandbox via create")
 	}
-	if apierrors.IsConflict(err) {
-		return RetriableError{Message: fmt.Sprintf("failed to lock sandbox: %s", err)}
+	if conflict {
+		return RetriableError{Message: fmt.Sprintf("failed to lock sandbox: %s", err), cause: err}
 	}
 	// Non-conflict update errors: keep raw (already stops retry loop)
 	return err
@@ -452,7 +419,7 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 	}
 
 	if opts.InitRuntime != nil {
-		log.Info("starting to init runtime", "opts", opts.InitRuntime)
+		log.Info("starting to init runtime", "hasAccessToken", opts.InitRuntime.AccessToken != "")
 		var err error
 		metrics.InitRuntime, err = runtime.InitRuntime(ctx, sbx.Sandbox, *opts.InitRuntime, sbx.RefreshFunc(), rtOpts...)
 		if err != nil {
@@ -523,45 +490,38 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 // reserveFor. A nil reserveFor falls back to DefaultReserveFailedSandboxFor.
 // It is exported so the sandbox-manager clone path reuses the same cleanup and
 // admission-release semantics as the claim engine.
-func ClearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor *time.Duration, admission *SandboxAdmission, lockString string) {
+func ClearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor *time.Duration, admission *SandboxAdmission, lockString string) error {
 	if err == nil || sbx == nil {
-		return
+		return err
 	}
 	effective := ptr.Deref(reserveFor, DefaultReserveFailedSandboxFor)
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultCleanupTimeout)
 	defer cancel()
 	log := klog.FromContext(cleanupCtx).WithValues("sandbox", klog.KObj(sbx))
 
-	if effective < 0 {
-		log.Info("reserving failed sandbox forever for debugging", "reason", err)
-		// Keep any existing ShutdownTime as the original upper bound for debug retention.
-		if updateErr := reserveFailedSandbox(cleanupCtx, sbx, timeoututils.Options{}); updateErr != nil {
-			log.Error(updateErr, "failed to mark failed sandbox as reserved, deleting it instead")
-			if deleteFailedSandbox(cleanupCtx, sbx, log) {
-				ReleaseAdmission(ctx, admission, lockString)
-			}
+	if effective != 0 {
+		// Keep any existing ShutdownTime as the original upper bound for indefinite retention.
+		var deadlines timeoututils.Options
+		if effective > 0 {
+			deadlines.ShutdownTime = time.Now().Add(effective)
 		}
-		return
-	}
-
-	if effective > 0 {
-		shutdownTime := time.Now().Add(effective)
-		log.Info("the failed sandbox will be reserved before delayed deletion", "reason", err, "shutdownTime", shutdownTime)
-		if updateErr := reserveFailedSandbox(cleanupCtx, sbx, timeoututils.Options{
-			ShutdownTime: shutdownTime,
-		}); updateErr != nil {
-			log.Error(updateErr, "failed to reserve failed sandbox, deleting it instead")
-			if deleteFailedSandbox(cleanupCtx, sbx, log) {
-				ReleaseAdmission(ctx, admission, lockString)
-			}
+		log.Info("reserving failed sandbox", "reason", err, "duration", effective)
+		updateErr := reserveFailedSandbox(cleanupCtx, sbx, deadlines)
+		if updateErr == nil {
+			return err
 		}
-		return
+		log.Error(updateErr, "failed to reserve failed sandbox, deleting it instead")
 	}
 
 	log.Info("the failed sandbox will be deleted", "reason", err)
 	if deleteFailedSandbox(cleanupCtx, sbx, log) {
 		ReleaseAdmission(ctx, admission, lockString)
+	} else if errors.As(err, &RetriableError{}) {
+		// A retry would use a fresh lock while the original sandbox may still
+		// hold its reservation. Keep that reservation and stop this request.
+		return NewError(CodeInternal, "%v (failed sandbox cleanup unconfirmed)", err)
 	}
+	return err
 }
 
 func reserveFailedSandbox(ctx context.Context, sbx *Sandbox, opts timeoututils.Options) error {
@@ -1001,7 +961,7 @@ func newSandboxFromSandboxSet(ctx context.Context, opts Options, cache infracach
 func preCheckCandidate(sbx *v1alpha1.Sandbox, inplace *InplaceUpdateOptions) error {
 	lock := sbx.Annotations[v1alpha1.AnnotationLock]
 	if lock != "" {
-		return fmt.Errorf("sandbox is locked by %s", lock)
+		return errors.New("sandbox is already locked")
 	}
 	if sbx.CreationTimestamp.IsZero() {
 		return errors.New("creation timestamp is zero")
@@ -1168,11 +1128,11 @@ func SetResources(sbx *v1alpha1.Sandbox, requests, limits corev1.ResourceList) e
 	return nil
 }
 
-func performLockSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opts Options, cache infracache.Provider) error {
+func performLockSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opts Options, lockString string, cache infracache.Provider) error {
 	ctx = logs.Extend(ctx, "action", "performLockSandbox")
 	log := klog.FromContext(ctx)
 	c := cache.GetClient()
-	utils.LockSandbox(sbx.Sandbox, opts.LockString, opts.User)
+	utils.LockSandbox(sbx.Sandbox, lockString, opts.User)
 	// Sync owner onto the pod template as a label so selectors/policies can
 	// match it. Reuse AnnotationOwner as the label key so the value stays
 	// aligned with the sandbox owner annotation written by LockSandbox.
@@ -1200,11 +1160,11 @@ func performLockSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, op
 			updated = sbx.Sandbox
 		}
 	}
-	if err == nil {
-		sbx.Sandbox = updated
-		return nil
+	if err != nil {
+		return err
 	}
-	return err
+	sbx.Sandbox = updated
+	return nil
 }
 
 func buildResourceResizedPod(pod *corev1.Pod, requests, limits corev1.ResourceList) (*corev1.Pod, bool, error) {

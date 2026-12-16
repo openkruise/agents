@@ -48,9 +48,9 @@ func waitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout tim
 
 // clearFailedSandbox delegates cleanup/reserve of a failed clone to the neutral
 // engine so both paths share one admission-release and retention policy.
-func clearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor *time.Duration, admission *infra.SandboxAdmission, lockString string) {
+func clearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor *time.Duration, admission *infra.SandboxAdmission, lockString string) error {
 	if sbx == nil {
-		return
+		return err
 	}
-	claim.ClearFailedSandbox(ctx, claim.NewSandbox(sbx.Sandbox, sbx.Cache), err, reserveFor, admission, lockString)
+	return claim.ClearFailedSandbox(ctx, claim.NewSandbox(sbx.Sandbox, sbx.Cache), err, reserveFor, admission, lockString)
 }

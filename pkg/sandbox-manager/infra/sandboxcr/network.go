@@ -19,6 +19,7 @@ package sandboxcr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -31,6 +32,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/utils/network"
@@ -340,11 +342,7 @@ func (s *Sandbox) updateSecurityRules(ctx context.Context, rulesJSON string) err
 
 // updateAnnotationValue reapplies edit to the latest version of the same sandbox on conflict.
 func (s *Sandbox) updateAnnotationValue(ctx context.Context, key string, edit func(current string) (string, error)) error {
-	expectedUID := s.UID
 	_, err := s.retryUpdate(ctx, func(sbx *agentsv1alpha1.Sandbox) (bool, error) {
-		if sbx.UID != expectedUID {
-			return false, infra.ErrSandboxNotFound
-		}
 		current, exists := sbx.Annotations[key]
 		next, err := edit(current)
 		if err != nil {
@@ -363,7 +361,7 @@ func (s *Sandbox) updateAnnotationValue(ctx context.Context, key string, edit fu
 		sbx.Annotations[key] = next
 		return true, nil
 	})
-	if apierrors.IsNotFound(err) {
+	if apierrors.IsNotFound(err) || errors.Is(err, claim.ErrSandboxIdentityChanged) {
 		return fmt.Errorf("%w: %w", infra.ErrSandboxNotFound, err)
 	}
 	return err

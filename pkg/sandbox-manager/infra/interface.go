@@ -297,9 +297,11 @@ type Sandbox interface {
 	// GetSandboxID returns the label-aware public Sandbox ID: the short ID from
 	// the sandbox-id label when assigned, otherwise the legacy namespace--name form.
 	GetSandboxID() string
-	// GetRoute projects this sandbox into its gateway route; it is a pure
-	// delegate to sandboxroute.RouteFromSandbox.
-	GetRoute() (sandboxroute.Route, error)
+	GetOwner() string
+	// GetQuotaAllocationID returns the bound instance's persisted quota ID, or an empty string if absent.
+	GetQuotaAllocationID() string
+	// GetRoute returns a route observation for the bound instance.
+	GetRoute(ctx context.Context) (sandboxroute.Route, error)
 	GetTemplate() string          // Get the template name of the Sandbox
 	GetResource() SandboxResource // Get the CPU / Memory requirements of the Sandbox
 	// GetTrafficAccessToken returns the access token minted for accessing this
@@ -333,7 +335,6 @@ type Sandbox interface {
 	GetTimeout() timeout.Options
 	GetClaimTime() (time.Time, error)
 	Kill(ctx context.Context) error                                    // Delete the Sandbox resource
-	InplaceRefresh(ctx context.Context, deepcopy bool) error           // Update the Sandbox resource object to the latest
 	CSIMount(ctx context.Context, driver string, request string) error // request is string config for csi.NodePublishVolumeRequest
 	CreateCheckpoint(ctx context.Context, opts CreateCheckpointOptions) (string, error)
 	// CreateNetworkPolicy completes network policy installation for a new sandbox.

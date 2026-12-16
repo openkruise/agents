@@ -1204,6 +1204,7 @@ func TestClearFailedSandboxReserveUpdateFailureDeletesSandbox(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sbx := createTestSandboxWithDefaults("test-sbx", "default")
+			sbx.UID = "test-uid"
 			testCache, fc := newRetryUpdateTestCache(t, sbx, sbx.DeepCopy(), func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 				if _, ok := obj.(*v1alpha1.Sandbox); ok {
 					return apierrors.NewInternalError(errors.New("reserve update failed"))
@@ -1492,7 +1493,7 @@ func TestTryClaimSandbox_CreateOnNoStockRateLimitExceeded(t *testing.T) {
 // TestTryClaimSandbox_LockConflict tests the error handling in claim.TryClaimSandbox when
 // performLockSandbox fails (claim.go lines 168-179). It verifies:
 // - Conflict error: ResourceVersionExpectation is set and a claim.RetriableError is returned.
-// - Non-conflict error: the original error is returned without modifying expectations.
+// - Unknown outcome: a terminal error is returned without modifying expectations.
 //
 //goland:noinspection GoDeprecation
 func TestTryClaimSandbox_LockConflict(t *testing.T) {
@@ -1503,7 +1504,6 @@ func TestTryClaimSandbox_LockConflict(t *testing.T) {
 	tests := []struct {
 		name              string
 		updateError       error
-		expectError       string
 		expectRetriable   bool
 		verifyExpectation bool
 	}{
@@ -1514,14 +1514,12 @@ func TestTryClaimSandbox_LockConflict(t *testing.T) {
 				"test-sbx",
 				fmt.Errorf("the object has been modified"),
 			),
-			expectError:       "failed to lock sandbox",
 			expectRetriable:   true,
 			verifyExpectation: true,
 		},
 		{
-			name:              "non-conflict error returns original error without setting expectation",
-			updateError:       apierrors.NewInternalError(fmt.Errorf("internal server error")),
-			expectError:       "Internal error",
+			name:              "unknown outcome keeps the update error without setting expectation",
+			updateError:       apierrors.NewInternalError(errors.New("could not confirm update for test-sbx")),
 			expectRetriable:   false,
 			verifyExpectation: false,
 		},
@@ -1633,7 +1631,8 @@ func TestTryClaimSandbox_LockConflict(t *testing.T) {
 
 			// Verify error is returned
 			require.Error(t, claimErr)
-			assert.Contains(t, claimErr.Error(), tt.expectError)
+			assert.Contains(t, claimErr.Error(), tt.updateError.Error())
+			assert.ErrorIs(t, claimErr, tt.updateError)
 
 			// Verify error type (retriable or not)
 			var retryErr claim.RetriableError
@@ -2211,7 +2210,7 @@ func TestTryClaimSandbox_ReleasesAdmissionOnRejectedLockWrite(t *testing.T) {
 				builder = builder.WithInterceptorFuncs(interceptor.Funcs{
 					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 						if _, ok := obj.(*v1alpha1.Sandbox); ok {
-							return apierrors.NewBadRequest("sandbox update rejected")
+							return apierrors.NewBadRequest("sandbox update rejected for " + obj.GetName())
 						}
 						return c.Update(ctx, obj, opts...)
 					},
@@ -2240,7 +2239,7 @@ func TestTryClaimSandbox_ReleasesAdmissionOnRejectedLockWrite(t *testing.T) {
 				require.NoError(t, err)
 				return testInfra, opts
 			},
-			expectErr: "sandbox update rejected",
+			expectErr: "sandbox update rejected for update-rejected-sbx",
 		},
 	}
 
@@ -2261,7 +2260,7 @@ func TestTryClaimSandbox_ReleasesAdmissionOnRejectedLockWrite(t *testing.T) {
 			}
 			testInfra, opts := tt.setup(t, admission)
 
-			claimed, _, err := claim.TryClaimSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache, testInfra.claimLockChannel, testInfra.createLimiter)
+			claimed, _, err := testInfra.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{Options: opts})
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.expectErr)
 			assert.Nil(t, claimed)
@@ -2398,6 +2397,13 @@ func markSandboxReadyForTest(t *testing.T, ctx context.Context, c client.Client,
 }
 
 func TestClaimSandbox_WaitReadyError(t *testing.T) {
+	originalCreate := claim.DefaultCreateSandbox
+	t.Cleanup(func() { claim.DefaultCreateSandbox = originalCreate })
+	claim.DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, c client.Client) (*v1alpha1.Sandbox, error) {
+		sbx.UID = types.UID(uuid.NewString())
+		return originalCreate(ctx, sbx, c)
+	}
+
 	requestCause := errors.New("request interrupted")
 	for _, tt := range []struct {
 		name        string
@@ -2644,7 +2650,8 @@ func TestClaimSandbox_CreateOnNoStockAmbiguousCreateFailureRetainsAdmissionAndSt
 	claim.DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, c client.Client) (*v1alpha1.Sandbox, error) {
 		attempt := createAttempts.Add(1)
 		if attempt == 1 {
-			return nil, apierrors.NewServerTimeout(v1alpha1.Resource("sandboxes"), "create", 1)
+			return nil, fmt.Errorf("attempt %s: %w", sbx.Annotations[v1alpha1.AnnotationLock],
+				apierrors.NewServerTimeout(v1alpha1.Resource("sandboxes"), "create", 1))
 		}
 		created, err := origCreateSandbox(ctx, sbx, c)
 		if err != nil {
@@ -2670,9 +2677,12 @@ func TestClaimSandbox_CreateOnNoStockAmbiguousCreateFailureRetainsAdmissionAndSt
 	assert.Empty(t, metrics.CreationResults, "unknown Create responses must not imply instance startup failure")
 	assert.Nil(t, claimed)
 	assert.Contains(t, err.Error(), "could not be completed")
+	assert.Contains(t, err.Error(), "write outcome unknown")
 
 	attempts := tracker.acquireCalls()
 	require.Len(t, attempts, 1)
+	assert.Contains(t, err.Error(), attempts[0])
+	assert.Contains(t, metrics.String(), attempts[0])
 	assert.Empty(t, tracker.releaseCalls())
 	assert.Equal(t, 1, tracker.liveCount())
 	assert.Equal(t, []string{
@@ -2681,11 +2691,46 @@ func TestClaimSandbox_CreateOnNoStockAmbiguousCreateFailureRetainsAdmissionAndSt
 	assert.Equal(t, int32(1), createAttempts.Load(), "ambiguous create failure must not retry with a second CR create")
 }
 
+func TestClaimAttemptLocksAreFreshPerAttempt(t *testing.T) {
+	testInfra, fc := NewTestInfra(t)
+	sbs := sandboxSetForTest("claim-attempt-lock", "default")
+	require.NoError(t, fc.Create(t.Context(), sbs))
+	require.Eventually(t, func() bool {
+		_, err := testInfra.Cache.PickSandboxSet(t.Context(), infracache.PickSandboxSetOptions{Namespace: sbs.Namespace, Name: sbs.Name})
+		return err == nil
+	}, time.Second, 10*time.Millisecond)
+
+	opts, err := claim.ValidateAndInitClaimOptions(claim.Options{
+		User: "test-user", Template: sbs.Name, CreateOnNoStock: true,
+	})
+	require.NoError(t, err)
+
+	var attemptLocks []string
+	originalCreate := claim.DefaultCreateSandbox
+	t.Cleanup(func() { claim.DefaultCreateSandbox = originalCreate })
+	claim.DefaultCreateSandbox = func(_ context.Context, sbx *v1alpha1.Sandbox, _ client.Client) (*v1alpha1.Sandbox, error) {
+		lock := sbx.Annotations[v1alpha1.AnnotationLock]
+		attemptLocks = append(attemptLocks, lock)
+		return nil, apierrors.NewBadRequest(fmt.Sprintf("rejected lock %q", lock))
+	}
+	for range 2 {
+		_, metrics, err := claim.TryClaimSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache, testInfra.claimLockChannel, testInfra.createLimiter)
+		require.ErrorContains(t, err, "rejected lock")
+		lock := attemptLocks[len(attemptLocks)-1]
+		_, parseErr := uuid.Parse(lock)
+		require.NoError(t, parseErr)
+		assert.Contains(t, err.Error(), lock)
+		assert.Contains(t, metrics.String(), lock)
+	}
+	assert.NotEqual(t, attemptLocks[0], attemptLocks[1])
+}
+
 func createAvailableSandboxForFailureRecord(t *testing.T, fc client.Client, template string, mutate func(sbx *v1alpha1.Sandbox)) {
 	t.Helper()
 	sbx := &v1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-sbx",
+			UID:       types.UID(uuid.NewString()),
 			Namespace: "default",
 			Labels: map[string]string{
 				v1alpha1.LabelSandboxTemplate:        template,
@@ -3356,6 +3401,7 @@ func TestTryClaimSandbox_SecurityToken(t *testing.T) {
 			sbx := &v1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-sbx",
+					UID:       types.UID(uuid.NewString()),
 					Namespace: "default",
 					Labels: map[string]string{
 						v1alpha1.LabelSandboxTemplate:        existTemplate,

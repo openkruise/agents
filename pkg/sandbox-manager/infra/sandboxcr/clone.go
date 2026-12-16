@@ -94,8 +94,6 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	// evaluate err while still nil and record every failure as success.
 	defer func() { tracing.EndSpan(ctx, span, err) }()
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID)
-	opts.LockString = claim.ChooseLockString(opts.Admission, opts.LockString)
-	admitted := false
 
 	select {
 	case <-ctx.Done():
@@ -119,13 +117,8 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 		return nil, metrics, err
 	}
 
-	// Step 3: create new sandbox from checkpoint.
-	// Create failures are retriable by product choice: callers prefer a delayed
-	// success over a 500. The trade-off is orphan amplification — if a Create
-	// timed out on the client side after apiserver had already persisted the
-	// CR, the retry produces a second CR that this code path will not see
-	// (GenerateName, no IsAlreadyExists signal). Such orphans must be reaped
-	// out-of-band (e.g. by a janitor reconciler).
+	// Step 3: create new sandbox from checkpoint. A write with an unknown
+	// outcome may already have persisted this attempt and must stop retries.
 	sbx, initRuntimeOpts, err := prepareSandboxFromCheckpoint(ctx, opts, tmpl, cp, cache)
 	if err != nil {
 		return nil, metrics, err
@@ -147,36 +140,33 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 			"count", len(opts.CSIMount.MountOptionList))
 		return nil, metrics, err
 	}
-	if opts.Admission != nil && opts.Admission.Acquire != nil {
-		if err = opts.Admission.Acquire(ctx, opts.LockString, sbx.GetResource()); err != nil {
-			log.Error(err, "failed to acquire sandbox admission", "lockString", opts.LockString)
+	lockString := utils.NewLockString()
+	if admission := opts.Admission; admission != nil && admission.Acquire != nil {
+		if err := admission.Acquire(ctx, lockString, sbx.GetResource()); err != nil {
+			log.Error(err, "failed to acquire sandbox admission", "lockString", lockString)
 			return nil, metrics, err
 		}
-		admitted = true
 	}
-	sbx, metrics, err = createPreparedSandbox(ctx, opts, sbx, cache, metrics)
-	if err != nil {
-		if admitted && claim.ShouldReleaseAdmissionAfterLockError(err) {
-			claim.ReleaseAdmission(ctx, opts.Admission, opts.LockString)
-		}
-		if managererrors.GetErrCode(err) == managererrors.ErrorQuotaExceeded {
-			return nil, metrics, err
-		}
-		if !wait.Interrupted(err) {
-			// When the user explicitly specified a name and the sandbox already
-			// exists, retrying is pointless — the name collision is deterministic.
-			// Return the raw AlreadyExists error so upper layers (api.go) can map
-			// it to ErrorConflict instead of ErrorInternal.
-			if opts.Name != "" && apierrors.IsAlreadyExists(err) {
-				return nil, metrics, err
-			}
-			err = classifyCreateError(err, "failed to create sandbox from checkpoint")
-		}
+	if err := ctx.Err(); err != nil {
+		claim.ReleaseAdmission(ctx, opts.Admission, lockString)
 		return nil, metrics, err
 	}
-	created := sbx
+	utils.LockSandbox(sbx.Sandbox, lockString, opts.User)
+	var created *Sandbox
+	created, metrics, err = createPreparedSandbox(ctx, opts, sbx, cache, metrics)
+	if err != nil {
+		if claim.IsSandboxWriteRejected(err) {
+			claim.ReleaseAdmission(ctx, opts.Admission, lockString)
+		}
+		// Preserve the explicit-name collision mapping in buildCloneError.
+		if opts.Name != "" && apierrors.IsAlreadyExists(err) {
+			return nil, metrics, err
+		}
+		return nil, metrics, classifyCreateError(err, "failed to create sandbox from checkpoint")
+	}
+	sbx = created
 	defer func() {
-		clearFailedSandbox(ctx, created, err, opts.ReserveFailedSandboxFor, opts.Admission, opts.LockString)
+		err = clearFailedSandbox(ctx, created, err, opts.ReserveFailedSandboxFor, opts.Admission, lockString)
 		err = cloneErrorAfterCreate(err, opts.Name, created)
 	}()
 
@@ -559,7 +549,6 @@ func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandb
 
 	annotations := sbx.GetAnnotations()
 	annotations[v1alpha1.AnnotationOwner] = opts.User
-	annotations[v1alpha1.AnnotationLock] = opts.LockString
 	annotations[v1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
 	annotations[v1alpha1.AnnotationSandboxTemplate] = tmplCopy.Name
 	annotations[v1alpha1.AnnotationRestoreFrom] = opts.CheckPointID

@@ -18,6 +18,7 @@ package claim
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -154,11 +155,16 @@ func (s *Sandbox) SetResources(requests, limits corev1.ResourceList) error {
 	return SetResources(s.Sandbox, requests, limits)
 }
 
-// --- Shared neutral primitives ---
-//
-// The concrete backend sandbox (pkg/sandbox-manager/infra/sandboxcr) keeps its
-// own struct shape and method signatures but delegates its bodies here so the
-// subtle cache/conflict handling has a single source of truth.
+// ErrSandboxIdentityChanged reports a mismatch with the Sandbox originally observed.
+var ErrSandboxIdentityChanged = errors.New("sandbox identity changed")
+
+// VerifySandboxIdentity rejects a replacement read under the same namespace and name.
+func VerifySandboxIdentity(current, observed *v1alpha1.Sandbox) error {
+	if current.UID != "" && observed.UID != current.UID {
+		return ErrSandboxIdentityChanged
+	}
+	return nil
+}
 
 // InplaceRefresh reloads cur from the informer cache, falling back to the
 // APIReader when the cache is missing or lagging, and returns the CR to adopt:
@@ -181,13 +187,16 @@ func InplaceRefresh(ctx context.Context, c cache.Provider, cur *v1alpha1.Sandbox
 			return cur, err
 		}
 	}
-	if expectations.IsResourceVersionStrictlyNewer(cur.GetResourceVersion(), newSbx.GetResourceVersion()) {
-		if deepcopy {
-			return newSbx.DeepCopy(), nil
-		}
-		return newSbx, nil
+	if err := VerifySandboxIdentity(cur, newSbx); err != nil {
+		return cur, err
 	}
-	return cur, nil
+	if !expectations.IsResourceVersionStrictlyNewer(cur.ResourceVersion, newSbx.ResourceVersion) {
+		return cur, nil
+	}
+	if deepcopy {
+		return newSbx.DeepCopy(), nil
+	}
+	return newSbx, nil
 }
 
 // RetryUpdate loads the latest sandbox from the informer first, applies the
@@ -230,7 +239,8 @@ func retryWrite(ctx context.Context, c cache.Provider, cur *v1alpha1.Sandbox, mo
 			return err
 		}
 		latest := &v1alpha1.Sandbox{}
-		if first {
+		readFromCache := first
+		if readFromCache {
 			err = c.GetClient().Get(ctx, objectKey, latest)
 		} else {
 			err = c.GetAPIReader().Get(ctx, objectKey, latest)
@@ -239,7 +249,13 @@ func retryWrite(ctx context.Context, c cache.Provider, cur *v1alpha1.Sandbox, mo
 		if err != nil {
 			return err
 		}
-
+		if err := VerifySandboxIdentity(cur, latest); err != nil {
+			return err
+		}
+		if readFromCache && expectations.IsResourceVersionStrictlyNewer(latest.ResourceVersion, cur.ResourceVersion) {
+			// A prior live read may already have observed a newer version.
+			latest = cur
+		}
 		copied := latest.DeepCopy()
 		shouldUpdate, err := modifier(copied)
 		if err != nil {
@@ -291,6 +307,9 @@ func RefreshFromAPIReader(ctx context.Context, c cache.Provider, cur *v1alpha1.S
 	if err := c.GetAPIReader().Get(ctx, client.ObjectKeyFromObject(cur), latest); err != nil {
 		return cur, err
 	}
+	if err := VerifySandboxIdentity(cur, latest); err != nil {
+		return cur, err
+	}
 	return latest, nil
 }
 
@@ -298,14 +317,17 @@ func RefreshFromAPIReader(ctx context.Context, c cache.Provider, cur *v1alpha1.S
 // intercept deletion.
 var DefaultDeleteSandbox = deleteSandbox
 
-func deleteSandbox(ctx context.Context, sbx *v1alpha1.Sandbox, client client.Client) error {
-	return client.Delete(ctx, sbx)
+func deleteSandbox(ctx context.Context, sbx *v1alpha1.Sandbox, cli client.Client) error {
+	return cli.Delete(ctx, sbx, client.Preconditions{UID: &sbx.UID})
 }
 
 // Kill deletes the sandbox CR unless it is already terminating. When tracing is
 // active it first patches trace context onto a copy so the controller's
 // terminating Reconcile can join the trace; that patch failure is non-fatal.
 func Kill(ctx context.Context, c cache.Provider, cur *v1alpha1.Sandbox) (err error) {
+	if cur.UID == "" {
+		return errors.New("delete sandbox: missing UID")
+	}
 	if cur.GetDeletionTimestamp() != nil {
 		return nil
 	}
@@ -320,7 +342,8 @@ func Kill(ctx context.Context, c cache.Provider, cur *v1alpha1.Sandbox) (err err
 	if tracing.HasInjectableTraceContext(ctx) {
 		patched := cur.DeepCopy()
 		patched.Annotations = tracing.InjectTraceContext(ctx, patched.Annotations)
-		if patchErr := c.GetClient().Patch(ctx, patched, client.MergeFrom(cur)); patchErr != nil {
+		patch := client.MergeFromWithOptions(cur, client.MergeFromWithOptimisticLock{})
+		if patchErr := c.GetClient().Patch(ctx, patched, patch); patchErr != nil {
 			klog.FromContext(ctx).Error(patchErr, "failed to inject trace context before deletion")
 		}
 	}

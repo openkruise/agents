@@ -162,7 +162,7 @@ func (i *Infra) ClaimSandbox(ctx context.Context, request infra.ClaimSandboxOpti
 	defer cancel()
 
 	// Start claiming sandbox
-	log.V(logs.DebugLogLevel).Info("claim sandbox options", "options", opts)
+	log.V(logs.DebugLogLevel).Info("starting claim", "namespace", opts.Namespace, "template", opts.Template)
 	metrics.Retries = -1 // starts from 0
 	var claimedSandbox infra.Sandbox
 	// The create retry budget is intentionally bounded (CreateMaxRetrySteps) to
@@ -226,21 +226,21 @@ func buildClaimError(err error, lastError error, failures []infra.PickSandboxFai
 	}
 	// Preserve classified terminal errors. An exhausted retry can also carry a
 	// classified cause, but still needs the accumulated attempt diagnostics.
-	_, retriable := err.(claim.RetriableError)
+	var retryErr claim.RetriableError
+	retriable := errors.As(err, &retryErr) && !errors.As(err, &claim.TerminalMutationError{}) && !errors.As(err, &claim.TerminalValidationError{})
 	// The neutral engine reports terminal failures as *claim.Error carrying a
 	// category. claim.ErrorCode intentionally mirrors the managererrors codes
 	// (same underlying strings), so convert it directly to preserve the HTTP
 	// status mapping for BadRequest / Conflict / NotFound / Internal.
-	var cErr *claim.Error
-	if !retriable && errors.As(err, &cErr) {
-		return managererrors.WrapError(managererrors.ErrorCode(cErr.Code), err, "%s", cErr.Message)
+	if !retriable && claim.GetErrCode(err) != "" {
+		return managerErrorFromClaim(err)
 	}
 	// Preserve an already-classified manager error (e.g. a typed quota-exceeded
 	// error surfaced by an injected admission hook) so its ErrorCode reaches the
 	// HTTP layer unchanged.
 	var mErr *managererrors.Error
 	if !retriable && errors.As(err, &mErr) {
-		return mErr
+		return err
 	}
 	// Retry exhausted or interrupted: wrap as Internal
 	base := fmt.Sprintf("%v, last error: %v", err, lastError)
@@ -261,10 +261,7 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 		log.Error(err, "invalid clone options")
 		return nil, metrics.Summary(), err
 	}
-	// Keep network headers and native rules out of the clone options log.
-	network := opts.Network
-	opts.Network = nil
-	log.V(logs.DebugLogLevel).Info("clone sandbox options", "options", opts)
+	log.V(logs.DebugLogLevel).Info("starting clone", "namespace", opts.Namespace, "checkpointID", opts.CheckPointID)
 
 	cloneCtx, cancel := context.WithTimeout(ctx, opts.CloneTimeout)
 	defer cancel()
@@ -275,7 +272,7 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	attemptOpts.CreateLimiter = i.createLimiter
 	// Overwrite with the Infra-owned runtime TLS bundle, mirroring the claim path.
 	attemptOpts.RuntimeTLSBundle = i.RuntimeTLSBundle
-	attemptOpts.Modifier, err = i.withNetworkPolicy(opts.Modifier, network)
+	attemptOpts.Modifier, err = i.withNetworkPolicy(opts.Modifier, opts.Network)
 	if err != nil {
 		return nil, metrics.Summary(), err
 	}
@@ -325,15 +322,14 @@ func buildCloneError(err error) error {
 	}
 	var mErr *managererrors.Error
 	if errors.As(err, &mErr) {
-		return mErr
+		return err
 	}
 	// The clone path reaches shared engine primitives (for example the CSI mount
 	// limit guard) that report failures as *claim.Error. Convert it the same way
 	// buildClaimError does so its category reaches the HTTP layer instead of
 	// being flattened to ErrorInternal.
-	var cErr *claim.Error
-	if errors.As(err, &cErr) {
-		return managererrors.WrapError(managererrors.ErrorCode(cErr.Code), err, "%s", cErr.Message)
+	if claim.GetErrCode(err) != "" {
+		return managerErrorFromClaim(err)
 	}
 	if apierrors.IsAlreadyExists(err) {
 		return managererrors.WrapError(managererrors.ErrorConflict, err, "%v", err)
@@ -600,9 +596,9 @@ func isSandboxStale(ctx context.Context, lookup claimedSandboxLookup) bool {
 	return false
 }
 
-func (i *Infra) getSandboxFromAPIReader(ctx context.Context, key client.ObjectKey, sandboxID string) (*v1alpha1.Sandbox, error) {
+func (i *Infra) getSandboxFromAPIReader(ctx context.Context, original *v1alpha1.Sandbox, sandboxID string) (*v1alpha1.Sandbox, error) {
 	fresh := &v1alpha1.Sandbox{}
-	if err := i.APIReader.Get(ctx, key, fresh); err != nil {
+	if err := i.APIReader.Get(ctx, client.ObjectKeyFromObject(original), fresh); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, fmt.Errorf("%w: %s", cache.ErrSandboxNotFound, sandboxID)
 		}
@@ -617,6 +613,9 @@ func (i *Infra) getSandboxFromAPIReader(ctx context.Context, key client.ObjectKe
 	if utils.IsReservedFailedSandbox(fresh.Labels) {
 		return nil, fmt.Errorf("%w: %s", cache.ErrSandboxNotFound, sandboxID)
 	}
+	if err := claim.VerifySandboxIdentity(original, fresh); err != nil {
+		return nil, err
+	}
 	return fresh, nil
 }
 
@@ -629,6 +628,9 @@ func (i *Infra) getSandboxFromAPIReader(ctx context.Context, key client.ObjectKe
 func (i *Infra) GetSandbox(ctx context.Context, opts infra.GetSandboxOptions) (infra.Sandbox, error) {
 	sandbox, err := i.getSandboxObservation(ctx, opts)
 	if err != nil {
+		if errors.Is(err, claim.ErrSandboxIdentityChanged) {
+			return nil, fmt.Errorf("%w: %w", infra.ErrSandboxNotFound, err)
+		}
 		return nil, err
 	}
 	return AsSandbox(sandbox, i.Cache), nil
@@ -644,8 +646,7 @@ func (i *Infra) getSandboxObservation(ctx context.Context, opts infra.GetSandbox
 		return lookup.sandbox, nil
 	}
 
-	key := client.ObjectKey{Namespace: lookup.sandbox.Namespace, Name: lookup.sandbox.Name}
-	fresh, err := i.getSandboxFromAPIReader(ctx, key, opts.SandboxID)
+	fresh, err := i.getSandboxFromAPIReader(ctx, lookup.sandbox, opts.SandboxID)
 	if err != nil {
 		return nil, wrapGetSandboxError(err)
 	}

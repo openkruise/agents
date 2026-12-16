@@ -58,8 +58,10 @@ type Sandbox struct {
 	// trafficToken holds the access token response minted for accessing this
 	// sandbox through the sandbox gateway. It is transient and per-operation: set
 	// in memory during claim or clone and never persisted to the CR, so
-	// InplaceRefresh / retryUpdate reassigning s.Sandbox do not clear it.
+	// Replacing the Sandbox observation does not clear it.
 	trafficToken *identity.TokenResponse
+	// After a lifecycle operation, confirm the observation before publishing it.
+	routeNeedsRefresh bool
 }
 
 func setMemoryPersistence(sbx *Sandbox, enabled *bool) {
@@ -74,7 +76,21 @@ func (s *Sandbox) GetSandboxID() string {
 	return sandboxid.Resolve(s.Sandbox)
 }
 
-func (s *Sandbox) GetRoute() (sandboxroute.Route, error) {
+func (s *Sandbox) GetOwner() string {
+	return s.Annotations[agentsv1alpha1.AnnotationOwner]
+}
+
+func (s *Sandbox) GetQuotaAllocationID() string {
+	return quotaLockStringOf(s.Sandbox)
+}
+
+func (s *Sandbox) GetRoute(ctx context.Context) (sandboxroute.Route, error) {
+	if s.routeNeedsRefresh {
+		if err := s.inplaceRefresh(ctx, false); err != nil {
+			return sandboxroute.Route{}, fmt.Errorf("refresh sandbox route observation: %w", err)
+		}
+		s.routeNeedsRefresh = false
+	}
 	return sandboxroute.RouteFromSandbox(s.Sandbox)
 }
 
@@ -82,7 +98,7 @@ func (s *Sandbox) GetTemplate() string {
 	return utils.GetTemplateFromSandbox(s.Sandbox)
 }
 
-func (s *Sandbox) InplaceRefresh(ctx context.Context, deepcopy bool) error {
+func (s *Sandbox) inplaceRefresh(ctx context.Context, deepcopy bool) error {
 	cr, err := claim.InplaceRefresh(ctx, s.Cache, s.Sandbox, deepcopy)
 	if err != nil {
 		return err
@@ -97,7 +113,7 @@ func (s *Sandbox) refreshFunc() runtime.RefreshFunc {
 	return func(ctx context.Context) (*agentsv1alpha1.Sandbox, error) {
 		// Post-init steps may update annotations on this wrapper. Keep newer
 		// informer state private instead of sharing its maps with those writes.
-		if err := s.InplaceRefresh(ctx, true); err != nil {
+		if err := s.inplaceRefresh(ctx, true); err != nil {
 			return nil, err
 		}
 		return s.Sandbox, nil
@@ -295,6 +311,7 @@ func (s *Sandbox) Pause(ctx context.Context, opts infra.PauseOptions) (err error
 	if s.Status.Phase == agentsv1alpha1.SandboxPaused {
 		if cond.Status == metav1.ConditionTrue {
 			log.Info("sandbox is already paused")
+			s.routeNeedsRefresh = true
 			return nil
 		}
 	}
@@ -310,12 +327,8 @@ func (s *Sandbox) Pause(ctx context.Context, opts infra.PauseOptions) (err error
 			// from false to true may update timeout fields or annotations.
 			return false, nil
 		}
-		// A stale informer write conflicts on resourceVersion. Only a current
-		// observation can supersede the admission decision from the API reader.
-		if expectations.IsResourceVersionNewerOrEqual(s.ResourceVersion, sbx.ResourceVersion) {
-			if err := validatePause(sbx); err != nil {
-				return false, err
-			}
+		if err := validatePause(sbx); err != nil {
+			return false, err
 		}
 		sbx.Spec.Paused = true
 		if opts.Timeout != nil {
@@ -352,13 +365,12 @@ func (s *Sandbox) Pause(ctx context.Context, opts infra.PauseOptions) (err error
 		log.Error(err, "failed to wait sandbox pause")
 		return err
 	}
-	log.Info("sandbox paused", "cost", time.Since(start))
-	// The waiter only accepts snapshots at or beyond our spec write.
+	// The waiter checks the UID and only accepts snapshots at or beyond our spec write.
 	s.Sandbox = paused.DeepCopy()
+	s.routeNeedsRefresh = true
+	log.Info("sandbox paused", "cost", time.Since(start))
 	return nil
 }
-
-const postResumeOperationTimeout = 30 * time.Second
 
 // pauseWaitMaxTimeout is a defensive upper bound for callers without a
 // deadline. A PrePause hook adds up to its timeout (60 seconds by default)
@@ -372,6 +384,13 @@ const pauseWaitMaxTimeout = 10 * time.Minute
 // callers that pass a ctx without a deadline so Resume cannot block forever.
 const resumeWaitMaxTimeout = 10 * time.Minute
 
+func validateResume(sbx *agentsv1alpha1.Sandbox) error {
+	if resumable, reason := utils.IsSandboxResumable(sbx); !resumable {
+		return managererrors.NewError(managererrors.ErrorConflict, "sandbox is not resumable, reason: %s", reason)
+	}
+	return nil
+}
+
 func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) (err error) {
 	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanInfraResume)
 	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
@@ -383,8 +402,8 @@ func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) (err err
 		return err
 	}
 
-	if resumable, reason := utils.IsSandboxResumable(s.Sandbox); !resumable {
-		return managererrors.NewError(managererrors.ErrorConflict, "sandbox is not resumable, reason: %s", reason)
+	if err := validateResume(s.Sandbox); err != nil {
+		return err
 	}
 	resumeTask, err := s.Cache.NewSandboxResumeTask(ctx, s.Sandbox)
 	if err != nil {
@@ -395,12 +414,16 @@ func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) (err err
 	cond := GetSandboxCondition(s.Sandbox, agentsv1alpha1.SandboxConditionReady)
 	if cond.Status == metav1.ConditionTrue {
 		log.Info("sandbox is already resumed")
+		s.routeNeedsRefresh = true
 		return nil
 	}
 
 	state, reason := s.GetState()
 	log.Info("try to resume sandbox", "state", state, "reason", reason)
 	resumeModifier := func(sbx *agentsv1alpha1.Sandbox) (bool, error) {
+		if err := validateResume(sbx); err != nil {
+			return false, err
+		}
 		if !sbx.Spec.Paused {
 			// First-writer-wins: the loser must not overwrite the winner's
 			// fresh PauseTime, otherwise the controller would auto-pause.
@@ -412,14 +435,14 @@ func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) (err err
 		}
 		return true, nil
 	}
-	resumeUpdated, err := s.retryPatch(ctx, resumeModifier)
-	if err != nil {
+	if _, err := s.retryPatch(ctx, resumeModifier); err != nil {
 		log.Error(err, "failed to update sandbox spec.paused")
 		return err
 	}
 	log.Info("waiting sandbox resume")
 	start := time.Now()
-	if _, err = resumeTask.WaitForObject(s.Sandbox, resumeWaitMaxTimeout); err != nil {
+	resumed, err := resumeTask.WaitForObject(s.Sandbox, resumeWaitMaxTimeout)
+	if err != nil {
 		err = sandboxWaitTimeoutError(err, "resume", sandboxid.Resolve(s.Sandbox))
 		// A canceled request context surfaces here as "client rate limiter Wait
 		// returned an error: context canceled" from client-go, which is misleading:
@@ -434,37 +457,10 @@ func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) (err err
 		log.Error(err, "failed to wait sandbox resume")
 		return err
 	}
+	s.Sandbox = resumed.DeepCopy()
+	s.routeNeedsRefresh = true
 	log.Info("sandbox resumed", "cost", time.Since(start))
-
-	// If the original context deadline was consumed by the wait, create a fresh
-	// context for post-resume operations (inplace refresh).
-	// The request may expire after the waiter has already observed readiness.
-	postCtx := ctx
-	if ctx.Err() != nil {
-		var postCancel context.CancelFunc
-		postCtx, postCancel = context.WithTimeout(context.Background(), postResumeOperationTimeout)
-		defer postCancel()
-		log.Info("original context expired after wait, using fresh context for post-resume operations")
-	}
-	if err := s.InplaceRefresh(postCtx, false); err != nil {
-		log.Error(err, "failed to refresh sandbox after resume")
-		return err
-	}
-	expectations.ResourceVersionExpectationExpect(s.Sandbox) // expect Running
-
-	if !resumeUpdated {
-		// Concurrent same-action Resume callers share the Sandbox resume wait.
-		// Once the Sandbox reaches Ready, losing callers return success without
-		// running or waiting for the transitional E2B post-resume initialization
-		// below. ReInit and CSI remount are not part of the loser success contract.
-		log.Info("sandbox resume already won by another request, skipping post-resume operations")
-		return nil
-	}
-
-	// Post-resume initialization (ReInit + CSI mount) is now handled by the sandbox-controller's
-	// Initialize function. The controller gates the Running state on successful initialization,
-	// so by the time NewSandboxResumeTask completes, all mounts are already done.
-
+	expectations.ResourceVersionExpectationExpect(s.Sandbox)
 	return nil
 }
 

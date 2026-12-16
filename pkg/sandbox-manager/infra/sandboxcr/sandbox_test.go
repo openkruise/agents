@@ -575,13 +575,13 @@ func TestSandbox_retryUpdate(t *testing.T) {
 			expectPaused:      false,
 		},
 		{
-			name:          "modifier returns false keeps wrapper newer than stale informer view",
+			name:          "modifier sees newer wrapper when informer lags",
 			initialPaused: false,
 			wrapperPaused: ptr.To(true),
 			wrapperRV:     "9999999999",
 			modifier: func(t *testing.T) ModifierFunc {
 				return func(sbx *v1alpha1.Sandbox) (bool, error) {
-					assert.False(t, sbx.Spec.Paused)
+					assert.True(t, sbx.Spec.Paused)
 					return false, nil
 				}
 			},
@@ -642,6 +642,7 @@ func TestSandbox_retryUpdate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var updateCalls atomic.Int32
 			sbx := createTestSandboxWithDefaults("test-sandbox", "default")
+			sbx.UID = "test-uid"
 			sbx.Spec.Paused = tt.initialPaused
 			claimedSandbox := sbx.DeepCopy()
 			if tt.claimedPaused != nil {
@@ -995,13 +996,13 @@ func TestSandbox_InplaceRefresh(t *testing.T) {
 	assert.Equal(t, "value", s.Sandbox.Labels["initial"])
 	assert.Empty(t, s.Sandbox.Labels["updated"])
 
-	err = s.InplaceRefresh(t.Context(), false)
+	err = s.inplaceRefresh(t.Context(), false)
 	assert.NoError(t, err)
 
 	assert.Equal(t, "value", s.Sandbox.Labels["initial"])
 	assert.Equal(t, "new-value", s.Sandbox.Labels["updated"])
 
-	err = s.InplaceRefresh(t.Context(), true)
+	err = s.inplaceRefresh(t.Context(), true)
 	assert.NoError(t, err)
 	assert.Equal(t, "value", s.Sandbox.Labels["initial"])
 	assert.Equal(t, "new-value", s.Sandbox.Labels["updated"])
@@ -1039,23 +1040,15 @@ func TestSandbox_RuntimeRefreshKeepsCachedFieldsReadOnly(t *testing.T) {
 	assert.Equal(t, before, cached, "runtime post-processing must not mutate informer fields")
 }
 
-//goland:noinspection GoDeprecation
 func TestSandbox_Kill(t *testing.T) {
 	tests := []struct {
-		name              string
-		hasDeletionTime   bool
-		expectDeleteError bool
+		name            string
+		hasDeletionTime bool
+		missingUID      bool
 	}{
-		{
-			name:              "normal deletion",
-			hasDeletionTime:   false,
-			expectDeleteError: false,
-		},
-		{
-			name:              "already marked for deletion",
-			hasDeletionTime:   true,
-			expectDeleteError: false,
-		},
+		{name: "normal deletion"},
+		{name: "already marked for deletion", hasDeletionTime: true},
+		{name: "missing UID", missingUID: true},
 	}
 
 	for _, tt := range tests {
@@ -1064,6 +1057,7 @@ func TestSandbox_Kill(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-sandbox",
 					Namespace: "default",
+					UID:       "test-uid",
 				},
 			}
 
@@ -1078,23 +1072,21 @@ func TestSandbox_Kill(t *testing.T) {
 			defer cache.Stop(t.Context())
 			require.NoError(t, fc.Create(t.Context(), sandbox))
 
-			s := AsSandbox(sandbox, cache)
-
-			var getSbx v1alpha1.Sandbox
-			err = fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test-sandbox"}, &getSbx)
-			assert.NoError(t, err)
-
-			err = s.Kill(t.Context())
-			if tt.expectDeleteError {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
+			if tt.missingUID {
+				sandbox.UID = ""
 			}
 
+			err = AsSandbox(sandbox, cache).Kill(t.Context())
+			var stored v1alpha1.Sandbox
+			getErr := fc.Get(t.Context(), client.ObjectKeyFromObject(sandbox), &stored)
+			if tt.missingUID {
+				require.ErrorContains(t, err, "missing UID")
+				require.NoError(t, getErr)
+				return
+			}
+			require.NoError(t, err)
 			if !tt.hasDeletionTime {
-				err = fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test-sandbox"}, &getSbx)
-				assert.Error(t, err)
-				assert.True(t, strings.Contains(err.Error(), "not found"))
+				assert.True(t, apierrors.IsNotFound(getErr))
 			}
 		})
 	}
