@@ -60,6 +60,7 @@ func TestRetryBuildMutation(t *testing.T) {
 			} else {
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 				assert.Contains(t, err.Error(), "build")
+				assert.ErrorIs(t, err, tt.errs[tt.calls-1])
 			}
 		})
 	}

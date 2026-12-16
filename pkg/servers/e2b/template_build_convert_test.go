@@ -24,7 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 )
 
@@ -72,13 +72,13 @@ func TestConvertBuildRecipeSDK256WireFixture(t *testing.T) {
 			expected: &convertedBuild{
 				Image: "python:3.12-slim",
 				Steps: expectedBuildSteps(
-					agentsv1alpha1.TemplateBuildCommand{
+					sandboxtemplate.BuildCommand{
 						Command: "python -m pip install numpy && python -m pip install pandas",
 						User:    "agent",
 						Cwd:     "/app",
 						Env:     map[string]string{"MODE": "build", "PORT": "8080"},
 					},
-					agentsv1alpha1.TemplateBuildCommand{
+					sandboxtemplate.BuildCommand{
 						Command: "echo forced",
 						User:    "root",
 						Cwd:     "/app",
@@ -97,7 +97,7 @@ func TestConvertBuildRecipeSDK256WireFixture(t *testing.T) {
 			fixture: sdk256GlobalForceRecipe,
 			expected: &convertedBuild{
 				Image: "python:3.12-slim",
-				Steps: expectedBuildSteps(agentsv1alpha1.TemplateBuildCommand{Command: "echo hello"}),
+				Steps: expectedBuildSteps(sandboxtemplate.BuildCommand{Command: "echo hello"}),
 			},
 			check: func(t *testing.T, request models.TemplateBuildStartV2) {
 				assert.True(t, request.Force)
@@ -158,8 +158,8 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
 				Steps: expectedBuildSteps(
-					agentsv1alpha1.TemplateBuildCommand{Command: "echo default", User: "agent", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
-					agentsv1alpha1.TemplateBuildCommand{Command: "apt-get update", User: "root", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
+					sandboxtemplate.BuildCommand{Command: "echo default", User: "agent", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
+					sandboxtemplate.BuildCommand{Command: "apt-get update", User: "root", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
 				),
 			},
 		},
@@ -177,8 +177,8 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
 				Steps: expectedBuildSteps(
-					agentsv1alpha1.TemplateBuildCommand{Command: "echo build", Env: map[string]string{"MODE": "build"}},
-					agentsv1alpha1.TemplateBuildCommand{Command: "echo run", Env: map[string]string{"MODE": "run"}},
+					sandboxtemplate.BuildCommand{Command: "echo build", Env: map[string]string{"MODE": "build"}},
+					sandboxtemplate.BuildCommand{Command: "echo run", Env: map[string]string{"MODE": "run"}},
 				),
 			},
 		},
@@ -195,7 +195,7 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			},
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
-				Steps: expectedBuildSteps(agentsv1alpha1.TemplateBuildCommand{Command: "prepare"}),
+				Steps: expectedBuildSteps(sandboxtemplate.BuildCommand{Command: "prepare"}),
 			},
 		},
 	}
@@ -371,8 +371,8 @@ func TestConvertBuildRecipeRejects(t *testing.T) {
 	}
 }
 
-func expectedBuildSteps(commands ...agentsv1alpha1.TemplateBuildCommand) []agentsv1alpha1.TemplateBuildStep {
-	steps := make([]agentsv1alpha1.TemplateBuildStep, len(commands))
+func expectedBuildSteps(commands ...sandboxtemplate.BuildCommand) []sandboxtemplate.BuildStep {
+	steps := make([]sandboxtemplate.BuildStep, len(commands))
 	for i := range commands {
 		steps[i].Command = &commands[i]
 	}

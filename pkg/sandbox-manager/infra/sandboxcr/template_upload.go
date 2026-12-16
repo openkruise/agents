@@ -124,10 +124,6 @@ func (i *Infra) initializeBuildUpload(ctx context.Context, build infra.TemplateB
 	if utils.GetAccessToken(current) != token {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "runtime token of build %s has not converged", build.BuildID)
 	}
-	version, err := i.getPinnedUploadDraft(ctx, build)
-	if err != nil {
-		return nil, err
-	}
 	// A newer reservation may have arrived during runtime initialization.
 	// Recheck the active Draft before issuing the upload address.
 	versions, err := i.listTemplateBuilds(ctx, build.Namespace, build.Name)
@@ -138,10 +134,18 @@ func (i *Infra) initializeBuildUpload(ctx context.Context, build infra.TemplateB
 	if err != nil {
 		return nil, err
 	}
-	if active.UID != version.UID {
+	if active.Name != build.BuildID || string(active.UID) != build.UID {
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "build %s is no longer the active upload Draft", build.BuildID)
 	}
-	if err := patchBuild(ctx, i.Cache.GetClient(), version, version.DeepCopy()); err != nil {
+	// Fence the same revision that won selection, including its execution identity.
+	identity, err := parseUploadIdentity(active)
+	if err != nil {
+		return nil, err
+	}
+	if identity["sandboxUID"] != string(state.sandboxUID) || identity["podUID"] != string(state.podUID) {
+		return nil, managererrors.NewError(managererrors.ErrorConflict, "build upload identity changed")
+	}
+	if err := patchBuild(ctx, i.Cache.GetClient(), active, active.DeepCopy()); err != nil {
 		return nil, templateError(err, "fence build upload %s", build.BuildID)
 	}
 	return AsSandbox(current, i.Cache), nil

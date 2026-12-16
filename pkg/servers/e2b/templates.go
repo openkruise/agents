@@ -30,6 +30,9 @@ import (
 	"github.com/openkruise/agents/pkg/servers/web"
 )
 
+// Keep the version previously advertised for legacy pools and checkpoints.
+const legacyTemplateEnvdVersion = "0.1.1"
+
 // ListTemplates returns a list of all templates
 func (sc *Controller) ListTemplates(r *http.Request) (web.ApiResponse[[]*models.TemplateInfo], *web.ApiError) {
 	return sc.listTemplates(r, false)
@@ -76,7 +79,8 @@ func (sc *Controller) listTemplates(r *http.Request, v2 bool) (web.ApiResponse[[
 	}
 	for _, entry := range entries {
 		if !entry.Build.ProjectionValid {
-			return web.ApiResponse[[]*models.TemplateInfo]{}, badRequest("template build %s cannot be represented: one business container with whole CPU and MiB requests equal to limits is required", entry.Build.BuildID)
+			log.Info("skipping template that cannot be represented in E2B", "namespace", entry.Build.Namespace, "template", entry.Build.Name, "buildID", entry.Build.BuildID)
+			continue
 		}
 		info := groupTemplateInfo(entry)
 		if v2 {
@@ -243,7 +247,7 @@ func convertToTemplateInfo(tmpl infra.TemplateInfo) *models.TemplateInfo {
 		CreatedBy:   nil,
 		SpawnCount:  0,
 		BuildCount:  1,
-		EnvdVersion: envdVersion,
+		EnvdVersion: legacyTemplateEnvdVersion,
 		BuildStatus: templateBuildStatus(tmpl),
 	}
 }
@@ -262,7 +266,7 @@ func convertToTemplate(tmpl infra.TemplateInfo) *models.Template {
 			MemoryMB:    memoryMB,
 			FinishedAt:  tmpl.CreatedAt,
 			DiskSizeMB:  diskSizeMB,
-			EnvdVersion: envdVersion,
+			EnvdVersion: legacyTemplateEnvdVersion,
 		},
 	}
 	// Public, SpawnCount, and LastSpawnedAt follow the pool semantics of

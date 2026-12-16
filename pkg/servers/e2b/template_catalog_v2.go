@@ -101,7 +101,7 @@ func legacyBuildV2(tmpl infra.TemplateInfo) models.TemplateBuildV2 {
 	cpu, memory, disk := e2bTemplateResource(tmpl)
 	build := models.TemplateBuildV2{
 		BuildID: tmpl.Name, Status: buildStatusReady, CreatedAt: tmpl.CreatedAt, UpdatedAt: tmpl.CreatedAt,
-		CPUCount: cpu, MemoryMB: memory, DiskSizeMB: disk, EnvdVersion: envdVersion,
+		CPUCount: cpu, MemoryMB: memory, DiskSizeMB: disk, EnvdVersion: legacyTemplateEnvdVersion,
 	}
 	if tmpl.Terminating {
 		build.Status = buildStatusWaiting

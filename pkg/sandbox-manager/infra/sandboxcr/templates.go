@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -193,6 +192,44 @@ func (i *Infra) GetTemplateBuild(ctx context.Context, opts infra.GetTemplateBuil
 	return templateBuildFromVersion(version), nil
 }
 
+func templateBuildOptions(steps []sandboxtemplate.BuildStep) *v1alpha1.SandboxTemplateBuildOptions {
+	if len(steps) == 0 {
+		return nil
+	}
+	options := &v1alpha1.SandboxTemplateBuildOptions{Steps: make([]v1alpha1.TemplateBuildStep, len(steps))}
+	for index, step := range steps {
+		if cmd := step.Command; cmd != nil {
+			options.Steps[index].Command = &v1alpha1.TemplateBuildCommand{
+				Command: cmd.Command, User: cmd.User, Cwd: cmd.Cwd, Env: cmd.Env,
+			}
+		}
+		if file := step.Copy; file != nil {
+			options.Steps[index].Copy = &v1alpha1.TemplateBuildCopy{
+				Src: file.Src, Dest: file.Dest, User: file.User, Mode: file.Mode, FilesHash: file.FilesHash,
+			}
+		}
+	}
+	return options.DeepCopy()
+}
+
+// Match names without changing the runtime order stored at reservation.
+func matchesReservedRuntimes(reserved []v1alpha1.RuntimeConfig, requested []string) bool {
+	if len(reserved) != len(requested) {
+		return false
+	}
+	counts := make(map[string]int, len(reserved))
+	for _, runtime := range reserved {
+		counts[runtime.Name]++
+	}
+	for _, name := range requested {
+		if counts[name] == 0 {
+			return false
+		}
+		counts[name]--
+	}
+	return true
+}
+
 func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTemplateBuildOptions) error {
 	err := retryBuildConflict(ctx, retry.DefaultBackoff, func(ctx context.Context) error {
 		version, err := i.getBuildVersion(ctx, opts.Namespace, opts.Name, opts.BuildID)
@@ -212,9 +249,7 @@ func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTempla
 				return managererrors.NewError(managererrors.ErrorConflict, "template build %s was superseded by a newer reservation", opts.BuildID)
 			}
 		}
-		if len(opts.Runtimes) > 0 && !slices.EqualFunc(version.Spec.Runtimes, opts.Runtimes, func(runtime v1alpha1.RuntimeConfig, name string) bool {
-			return runtime.Name == name
-		}) {
+		if len(opts.Runtimes) > 0 && !matchesReservedRuntimes(version.Spec.Runtimes, opts.Runtimes) {
 			return managererrors.NewError(managererrors.ErrorConflict, "reserved runtimes are immutable")
 		}
 		desired := version.DeepCopy()
@@ -223,10 +258,7 @@ func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTempla
 			return managererrors.NewError(managererrors.ErrorBadRequest, "template build %s has no %s container", opts.BuildID, sandboxtemplate.BuildContainerName)
 		}
 		container.Image = opts.Image
-		desired.Spec.BuildOptions = nil
-		if len(opts.Steps) > 0 {
-			desired.Spec.BuildOptions = (&v1alpha1.SandboxTemplateBuildOptions{Steps: opts.Steps}).DeepCopy()
-		}
+		desired.Spec.BuildOptions = templateBuildOptions(opts.Steps)
 		desired.Spec.Checkpoint, desired.Spec.PersistentContents = nil, nil
 		if opts.CaptureFilesystem {
 			desired.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
@@ -250,6 +282,9 @@ func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTempla
 		return nil
 	})
 	if wait.Interrupted(err) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return templateError(ctxErr, "submit template build %s", opts.BuildID)
+		}
 		return managererrors.WrapError(managererrors.ErrorUnavailable, err, "template build %s changed during submission", opts.BuildID)
 	}
 	return err
@@ -467,8 +502,7 @@ func newSandboxFromTemplateBuild(ctx context.Context, build *infra.TemplateBuild
 	return claim.NewSandbox(sbx.Sandbox, cache), nil
 }
 
-func withBuildClaimHooks(opts claim.Options, cache infracache.Provider) claim.Options {
-	build := *opts.TemplateBuild
+func withBuildClaimHooks(opts claim.Options, build infra.TemplateBuild, cache infracache.Provider) claim.Options {
 	source := opts.ControlPlaneSource
 	opts.PrepareNewSandbox = func(ctx context.Context) (*claim.Sandbox, error) {
 		return newSandboxFromTemplateBuild(ctx, &build, source, cache)

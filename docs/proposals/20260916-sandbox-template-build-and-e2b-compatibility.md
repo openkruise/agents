@@ -554,7 +554,7 @@ selects a Build.
 | Operation | HTTP route | Successful response |
 | --- | --- | --- |
 | Reserve | POST `/v3/templates` | 202 with T/B and metadata. |
-| Probe COPY input | GET `/templates/{T}/files/{hash}` | 201 with `present: false`, the upload `url`, and `headers` containing the caller's `X-API-Key`. |
+| Probe COPY input | GET `/templates/{T}/files/{hash}` | 201 with `present: false`, the upload `url`, and the Build Sandbox runtime token in `headers.X-Access-Token`. |
 | Submit | POST `/v2/templates/{B or T}/builds/{B}` | Empty 202. |
 | Build status | GET `/templates/{B or T}/builds/{B}/status` | 200 with status, the requested templateID, B, empty logs, and a sanitized failure reason when applicable. |
 | Alias/existence | GET `/templates/aliases/{alias}` | 200 for a nonempty namespace-scoped Version group, or 404 when empty. Existence does not imply Ready. |
@@ -682,8 +682,10 @@ Content-Type: application/json
    the newest creation timestamp, the probe returns 409 rather than
    choosing one by its random Build ID. No cross-Build cache hit is
    claimed, and successful probes return `present: false`.
-3. The URL identifies the Build route and the blob key. An API Key is
-   required to obtain it. The response returns the Build Sandbox's existing
+3. The URL identifies the Build route and the blob key. The probe uses
+   the same authentication as reservation and submission. When API Key
+   authentication is disabled, the anonymous administrator can request
+   the URL. The response returns the Build Sandbox's existing
    runtime `X-Access-Token` in the SDK-compatible `headers` field, with
    `Cache-Control: no-store`. The stock SDK applies the header to the PUT.
    The response does not echo the API Key or put credentials in the URL.
@@ -738,9 +740,9 @@ Content-Type: application/json
 1. Requests and expanded recipes are bounded by the existing one-MiB
    template-input limit. Invalid names, keys, argument shapes, path
    escapes, or unsupported private headers return 400.
-2. `x-e2b-kruise-runtime` names one additional runtime. The reserved
-   runtime envelope cannot change at submission, and it always includes
-   agent-runtime.
+2. `x-e2b-kruise-runtime` names one additional runtime. The reservation
+   always includes `agent-runtime`. Submission may reorder runtime names
+   but must preserve each name and its count. The stored order stays unchanged.
 3. `x-e2b-kruise-image-acceleration` accepts a boolean intent only.
    This stage records the intent; the follow-up implements the optional
    Builder. Acceleration is asynchronous and never delays Ready.
@@ -758,7 +760,9 @@ Content-Type: application/json
 | Superseded Build | After deletion, status and submission return 404. While deletion lags, submission returns 409. New probes resolve T to the active Draft. |
 | No Ready Version during creation | The same create-path not-found response as a missing template. |
 | Ambiguous resource name, or changed submitted input | 409. |
-| Bad protocol input, or an unsupported workload projection | 400. |
+| Malformed Build ID | Submission returns 400. Status returns 404. Neither operation waits for the cache. |
+| Unsupported workload projection | Both template lists skip the affected group before pagination. Detail requests that need the unsupported projection return 400. |
+| Other bad protocol input | 400. |
 | Temporary resource-creation, cache, or runtime failure | An unavailable response, never a fabricated success. |
 
 Which build does a plain name point to? The eligible Ready Version with
@@ -770,9 +774,10 @@ holders.
 
 `logs` and `logEntries` stay `[]`. BuildInfo carries T/B, name/alias, and
 default tags — never CR status, artifact identifiers, or runtime
-credentials. List and details keep their existing pool projections;
-grouped Version details require the supported equal, single-container,
-whole-CPU/whole-MiB envelope. Spawn counters are not introduced.
+credentials. Pool and legacy Checkpoint responses keep their existing
+`envdVersion` of `0.1.1`. Build groups advertise `0.2.10`. List entries
+and projected Build details require one business container with matching requests
+and limits in whole CPUs and MiB. Spawn counters are not introduced.
 
 ## Build Execution
 
@@ -1010,14 +1015,19 @@ checks that the name, Version UID, and checkpoint ID still match. An exact
 Build ID needs one cached Version lookup. If that lookup finds no Build, a
 Build-shaped reference falls back to the logical name.
 
+Infra carries the resolved Build in its claim and clone options. For static
+Builds, `sandboxcr` supplies `PrepareNewSandbox` and `CheckSource` callbacks
+to the shared claim engine. The engine has no dependency on Build types.
+
 1. Request-level initialization, environment variables, identity, dynamic
    mounts, resource overrides, and quota/admission stay in their existing
    delivery flows.
 2. A restored build never inherits the Build Sandbox's runtime token.
    It receives request initialization and a fresh runtime token when
-   initialization is enabled. If initialization is skipped, the delivered
-   Sandbox still gets a fresh gateway token without calling runtime init.
-   The frozen recipe never reruns.
+   initialization is enabled. With `skip-init-runtime=true`, the response
+   still carries a fresh `envdAccessToken` for [gateway authentication](20261120-skip-init-runtime-gateway-token.md).
+   Skipping `/init` leaves envd's own credentials unchanged. The frozen
+   recipe never reruns.
 3. Delivered Sandboxes are not controlled by the Build Version and carry
    no live TemplateRef. They contain the frozen inline workload or the
    checkpoint restore identifier.
@@ -1097,9 +1107,9 @@ Existing SandboxSet and ordinary Checkpoint deletion behavior is unchanged.
 
 ### Isolation
 
-1. Requests are authenticated, and the namespace is derived from the API
-   key. Administrators use the configured template namespace instead of
-   supplying arbitrary namespace input.
+1. With authentication enabled, the API Key identifies the caller's
+   team and namespace. Administrators, including the anonymous caller
+   when authentication is disabled, use the configured template namespace.
 2. Build Sandboxes never enter user Sandbox list or quota projections and
    receive no control-plane service-account token. The independent
    controller keeps its deployment's ordinary isolation and runtime
@@ -1126,6 +1136,10 @@ Existing SandboxSet and ordinary Checkpoint deletion behavior is unchanged.
 | COPY upload ingress | Production configures `--e2b-domain` and uses the existing trusted HTTPS ingress through the standalone `sandbox-gateway`. The upload endpoint must not redirect credentials out of that ingress. Legacy proxy paths are not COPY upload endpoints. |
 | Runtime | Existing agent-runtime injection, envd initialization, process service, and multipart file upload. No envd fork is required. |
 | Checkpoint provider | A working filesystem capture/restore implementation for E2B builds. Independent memory Checkpoints keep their existing backend requirements. A missing backend cannot produce a Ready build. |
+
+The Manager checks a Version with an optimistic patch on the
+`sandboxtemplates` resource. It needs no access to the `status` or
+`finalizers` subresources for this check.
 
 The controller needs informer-backed Template/Sandbox/Pod/Checkpoint
 reads, conditional Version and Sandbox writes, Version status

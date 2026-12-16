@@ -50,6 +50,8 @@ func TestRegisterRoute(t *testing.T) {
 		requestMethod      string
 		requestPath        string
 		expectedStatusCode int
+		authorization      string
+		checkResponse      func(*testing.T, *httptest.ResponseRecorder)
 		checkBody          func(t *testing.T, body string, err ApiError)
 		handler            Handler[string]
 		middlewares        []MiddleWare
@@ -103,6 +105,7 @@ func TestRegisterRoute(t *testing.T) {
 		},
 		{
 			name:               "Route with middleware",
+			authorization:      authHeader,
 			method:             "GET",
 			path:               "/protected",
 			requestMethod:      "GET",
@@ -211,6 +214,11 @@ func TestRegisterRoute(t *testing.T) {
 			name:   "Accepted with explicit empty body",
 			method: "POST", path: "/build", requestMethod: "POST", requestPath: "/build",
 			expectedStatusCode: http.StatusAccepted,
+			checkResponse: func(t *testing.T, w *httptest.ResponseRecorder) {
+				assert.Equal(t, "accepted", w.Header().Get("X-Build"))
+				assert.NotEmpty(t, w.Header().Get("X-Request-ID"))
+				assert.Zero(t, w.Body.Len())
+			},
 			handler: func(r *http.Request) (ApiResponse[string], *ApiError) {
 				return ApiResponse[string]{Code: http.StatusAccepted, Body: "must not be encoded", EmptyBody: true, Headers: map[string]string{"X-Build": "accepted"}}, nil
 			},
@@ -254,8 +262,8 @@ func TestRegisterRoute(t *testing.T) {
 			req := httptest.NewRequest(tt.requestMethod, tt.requestPath, nil)
 
 			// Add authorization header for middleware tests
-			if tt.name == "Route with middleware" {
-				req.Header.Set("Authorization", authHeader)
+			if tt.authorization != "" {
+				req.Header.Set("Authorization", tt.authorization)
 			}
 
 			// Create a ResponseRecorder to record the response
@@ -263,14 +271,12 @@ func TestRegisterRoute(t *testing.T) {
 
 			// Serve the request
 			mux.ServeHTTP(w, req)
-			if tt.name == "Accepted with explicit empty body" {
-				assert.Equal(t, "accepted", w.Header().Get("X-Build"))
-				assert.NotEmpty(t, w.Header().Get("X-Request-ID"))
-				assert.Zero(t, w.Body.Len())
+			if tt.checkResponse != nil {
+				tt.checkResponse(t, w)
 			}
 
 			// Check the status code
-			if tt.name == "Route not found - too many slashes" {
+			if tt.expectedStatusCode == http.StatusMovedPermanently {
 				assert.Contains(t, []int{http.StatusMovedPermanently, http.StatusTemporaryRedirect, http.StatusPermanentRedirect}, w.Code, "Status code mismatch for too many slashes")
 			} else {
 				assert.Equal(t, tt.expectedStatusCode, w.Code, "Status code mismatch")

@@ -35,15 +35,18 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 )
 
 func TestCreateTemplateBuild(t *testing.T) {
 	tests := []struct {
 		name        string
+		canceled    bool
 		cpu, memory int64
 		code        managererrors.ErrorCode
 	}{
 		{name: "defaults", cpu: 1, memory: 1024},
+		{name: "canceled", cpu: 1, memory: 1024, canceled: true, code: managererrors.ErrorUnavailable},
 		{name: "zero cpu", memory: 1024, code: managererrors.ErrorBadRequest},
 		{name: "negative cpu", cpu: -1, memory: 1024, code: managererrors.ErrorBadRequest},
 		{name: "zero memory", cpu: 1, code: managererrors.ErrorBadRequest},
@@ -52,7 +55,16 @@ func TestCreateTemplateBuild(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			m, c := setupTestManager(t)
-			buildID, err := m.CreateTemplateBuild(t.Context(), infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: tt.cpu, MemoryMB: tt.memory, Runtimes: []string{"custom", "agent-runtime", "custom"}})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.canceled {
+				cancel()
+			}
+			buildID, err := m.CreateTemplateBuild(ctx, infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: tt.cpu, MemoryMB: tt.memory, Runtimes: []string{"custom", "agent-runtime", "custom"}})
+			if tt.canceled {
+				assert.Empty(t, buildID)
+				assert.ErrorIs(t, err, context.Canceled)
+			}
 			if tt.code != "" {
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 				return
@@ -101,26 +113,42 @@ func TestCreateTemplateBuildSupersedesUnsubmitted(t *testing.T) {
 
 func TestSubmitTemplateBuild(t *testing.T) {
 	tests := []struct {
-		name, image           string
-		steps                 []v1alpha1.TemplateBuildStep
-		code                  managererrors.ErrorCode
-		capture, acceleration bool
+		name, image                     string
+		steps                           []sandboxtemplate.BuildStep
+		code                            managererrors.ErrorCode
+		capture, acceleration, canceled bool
 	}{
 		{name: "static", image: "busybox:1.37"},
-		{name: "empty steps", image: "busybox:1.37", steps: []v1alpha1.TemplateBuildStep{}},
+		{name: "canceled", image: "busybox:1.37", canceled: true, code: managererrors.ErrorUnavailable},
+		{name: "empty steps", image: "busybox:1.37", steps: []sandboxtemplate.BuildStep{}},
 		{name: "acceleration", image: "busybox:1.37", acceleration: true},
-		{name: "capture", image: "busybox:1.37", steps: []v1alpha1.TemplateBuildStep{{Command: &v1alpha1.TemplateBuildCommand{Command: "echo ready"}}}, capture: true},
+		{name: "capture", image: "busybox:1.37", steps: []sandboxtemplate.BuildStep{{Command: &sandboxtemplate.BuildCommand{Command: "echo ready"}}}, capture: true},
 		{name: "invalid image", image: "INVALID IMAGE", code: managererrors.ErrorBadRequest},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			m, c := setupTestManager(t)
-			v := &v1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "st-reserved", Labels: map[string]string{v1alpha1.LabelTemplateName: "app"}}, Spec: v1alpha1.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "business"}}}}, Runtimes: []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom"}}}}
+			v := &v1alpha1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "st-01234567890123456789", Labels: map[string]string{v1alpha1.LabelTemplateName: "app"}},
+				Spec: v1alpha1.SandboxTemplateSpec{
+					Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "business"}}}},
+					Runtimes: []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom"}},
+				},
+			}
 			require.NoError(t, c.Create(t.Context(), v))
-			err := m.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.canceled {
+				cancel()
+			}
+			err := m.SubmitTemplateBuild(ctx, infra.SubmitTemplateBuildOptions{
 				Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: tt.image, Runtimes: []string{"custom", "custom"},
 				Steps: tt.steps, CaptureFilesystem: !tt.capture, AccelerateArtifacts: tt.acceleration,
 			})
+			if tt.canceled {
+				require.ErrorIs(t, err, context.Canceled)
+				assert.NotContains(t, err.Error(), "changed during submission")
+			}
 			if tt.code != "" {
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 				return
@@ -130,7 +158,8 @@ func TestSubmitTemplateBuild(t *testing.T) {
 			assert.Equal(t, tt.image, v.Spec.Template.Spec.Containers[0].Image)
 			if tt.capture {
 				require.NotNil(t, v.Spec.BuildOptions)
-				assert.Equal(t, tt.steps, v.Spec.BuildOptions.Steps)
+				require.Len(t, v.Spec.BuildOptions.Steps, 1)
+				assert.Equal(t, "echo ready", v.Spec.BuildOptions.Steps[0].Command.Command)
 				assert.Equal(t, []string{v1alpha1.PersistentContentFilesystem}, v.Spec.PersistentContents)
 			} else {
 				assert.Nil(t, v.Spec.BuildOptions)
@@ -145,13 +174,43 @@ func TestSubmitTemplateBuild(t *testing.T) {
 	}
 }
 
+func TestTemplateBuildIDValidation(t *testing.T) {
+	m, c := setupTestManager(t)
+	reads := 0
+	interceptCatalogClient(t, m, c, interceptor.Funcs{
+		Get: func(ctx context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+			reads++
+			deadline, ok := ctx.Deadline()
+			assert.True(t, ok)
+			assert.LessOrEqual(t, time.Until(deadline), templateRequestTimeout)
+			return errors.New("read failed")
+		},
+	})
+	const invalidID = "st-short"
+	err := m.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{BuildID: invalidID, Image: "busybox:1.37"})
+	assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err))
+	_, err = m.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{BuildID: invalidID})
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+	assert.Zero(t, reads)
+	_, err = m.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{BuildID: "st-01234567890123456789"})
+	assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
+	assert.Equal(t, 1, reads)
+}
+
 func TestResolveTemplateBuild(t *testing.T) {
 	tests := []struct {
 		name                                              string
 		pin, pending, pool, checkpoint, missing, boolName bool
 		code                                              managererrors.ErrorCode
 	}{
-		{name: "template name"}, {name: "pinned", pin: true}, {name: "build shaped template name", boolName: true}, {name: "not ready", pending: true, code: managererrors.ErrorNotFound}, {name: "pool ambiguous", pool: true, code: managererrors.ErrorConflict}, {name: "checkpoint ambiguous", checkpoint: true, code: managererrors.ErrorConflict}, {name: "pending pool ambiguous", pool: true, pending: true, code: managererrors.ErrorConflict}, {name: "missing", missing: true},
+		{name: "template name"},
+		{name: "pinned", pin: true},
+		{name: "build shaped template name", boolName: true},
+		{name: "not ready", pending: true, code: managererrors.ErrorNotFound},
+		{name: "pool ambiguous", pool: true, code: managererrors.ErrorConflict},
+		{name: "checkpoint ambiguous", checkpoint: true, code: managererrors.ErrorConflict},
+		{name: "pending pool ambiguous", pool: true, pending: true, code: managererrors.ErrorConflict},
+		{name: "missing", missing: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -237,12 +296,10 @@ func TestResolveTemplateBuildInfraFailures(t *testing.T) {
 
 func TestClaimTemplateBuildSkipsPoolLookup(t *testing.T) {
 	m, _ := setupTestManager(t)
-	_, err := m.ClaimSandbox(t.Context(), ClaimSandboxOptions{Infra: infra.ClaimSandboxOptions{Options: claim.Options{
-		Namespace:     "default",
-		Template:      "app",
-		User:          "user",
+	_, err := m.ClaimSandbox(t.Context(), ClaimSandboxOptions{Infra: infra.ClaimSandboxOptions{
+		Options:       claim.Options{Namespace: "default", Template: "app", User: "user"},
 		TemplateBuild: &infra.TemplateBuild{Namespace: "default", BuildID: "missing", Name: "app"},
-	}}})
+	}})
 	require.Error(t, err)
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	assert.Contains(t, err.Error(), "template build missing")

@@ -297,6 +297,9 @@ func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxO
 		if err != nil {
 			return nil, nil, metrics, err
 		}
+		if len(version.Status.Artifacts) != 1 || version.Status.Artifacts[0].Name == "" {
+			return nil, nil, metrics, managererrors.NewError(managererrors.ErrorNotFound, "template build %s has no checkpoint artifact", build.BuildID)
+		}
 		cp := &v1alpha1.Checkpoint{}
 		key := client.ObjectKey{Namespace: version.Namespace, Name: version.Status.Artifacts[0].Name}
 		err = c.Get(ctx, key, cp)

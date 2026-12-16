@@ -229,13 +229,16 @@ func TestDeleteCatalogTemplateDecisionAndUIDGuard(t *testing.T) {
 }
 
 func TestTemplateCatalogReadErrors(t *testing.T) {
-	for _, operation := range []string{"list", "exists", "delete"} {
+	for _, operation := range []string{"list", "exists", "details", "resolve", "delete"} {
 		t.Run(operation, func(t *testing.T) {
 			m, c := setupTestManager(t)
 			cause := errors.New("catalog read unavailable")
 			reads := 0
 			interceptCatalogClient(t, m, c, interceptor.Funcs{List: func(ctx context.Context, underlying client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 				if _, ok := list.(*v1alpha1.SandboxTemplateList); ok {
+					deadline, ok := ctx.Deadline()
+					require.True(t, ok)
+					assert.LessOrEqual(t, time.Until(deadline), templateRequestTimeout)
 					reads++
 					return cause
 				}
@@ -247,6 +250,10 @@ func TestTemplateCatalogReadErrors(t *testing.T) {
 				_, err = m.ListTemplateCatalog(t.Context(), "team-a")
 			case "exists":
 				_, err = m.TemplateExists(t.Context(), "team-a", "app")
+			case "details":
+				_, err = m.GetCatalogEntry(t.Context(), "pools", "team-a", "app")
+			case "resolve":
+				_, err = m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: "team-a", Name: "app"})
 			case "delete":
 				_, err = m.DeleteCatalogTemplate(t.Context(), "pools", "team-a", "app")
 			}
@@ -307,7 +314,7 @@ func TestTemplateCatalogSelection(t *testing.T) {
 			require.Len(t, entries, 1)
 			assert.Equal(t, tt.want, entries[0].Build.BuildID)
 			assert.Equal(t, tt.count, entries[0].BuildCount)
-			if tt.older == v1alpha1.SandboxTemplatePhaseReady || tt.newer == v1alpha1.SandboxTemplatePhaseReady && !tt.deleting {
+			if tt.older == v1alpha1.SandboxTemplatePhaseReady || (tt.newer == v1alpha1.SandboxTemplatePhaseReady && !tt.deleting) {
 				build, err := m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: "team-a", Name: "app"})
 				require.NoError(t, err)
 				require.NotNil(t, build)
@@ -476,7 +483,7 @@ func TestDeleteCatalogTemplateLeavesConsumers(t *testing.T) {
 	createCatalogVersion(t, c, captured)
 	pool := &v1alpha1.SandboxSet{
 		ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: "external-pool"},
-		Spec:       v1alpha1.SandboxSetSpec{EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{TemplateRef: &v1alpha1.SandboxTemplateRef{Name: v.Name}}},
+		Spec:       v1alpha1.SandboxSetSpec{TemplateRef: &v1alpha1.SandboxTemplateRef{Name: v.Name}},
 	}
 	box := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: "delivered", Annotations: map[string]string{v1alpha1.AnnotationRestoreFrom: "cp-id"}}}
 	require.NoError(t, c.Create(t.Context(), pool))

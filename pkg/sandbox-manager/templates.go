@@ -45,6 +45,9 @@ var templateBuildIDPattern = regexp.MustCompile("^" + sandboxtemplate.BuildIDPre
 func (m *SandboxManager) CreateTemplateBuild(ctx context.Context, opts infra.CreateTemplateBuildOptions) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return "", managererrors.WrapError(managererrors.ErrorUnavailable, err, "create template build: %v", err)
+	}
 	if opts.CPUCount <= 0 || opts.MemoryMB <= 0 || opts.MemoryMB > math.MaxInt64/(1024*1024) {
 		return "", managererrors.NewError(managererrors.ErrorBadRequest, "template build CPU and memory must be positive")
 	}
@@ -67,6 +70,9 @@ func (m *SandboxManager) CreateTemplateBuild(ctx context.Context, opts infra.Cre
 func (m *SandboxManager) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTemplateBuildOptions) error {
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
+	if !templateBuildIDPattern.MatchString(opts.BuildID) {
+		return managererrors.NewError(managererrors.ErrorBadRequest, "invalid template build ID %q", opts.BuildID)
+	}
 	if _, err := reference.ParseNormalizedNamed(opts.Image); err != nil {
 		return managererrors.WrapError(managererrors.ErrorBadRequest, err, "template build image %q is invalid", opts.Image)
 	}
@@ -107,6 +113,12 @@ func (m *SandboxManager) PrepareTemplateUpload(ctx context.Context, namespace, n
 }
 
 func (m *SandboxManager) GetTemplateBuild(ctx context.Context, opts infra.GetTemplateBuildOptions) (infra.TemplateBuild, error) {
+	// Status lookups treat unknown IDs as missing without waiting for cache propagation.
+	if !templateBuildIDPattern.MatchString(opts.BuildID) {
+		return infra.TemplateBuild{}, managererrors.NewError(managererrors.ErrorNotFound, "template build %s not found", opts.BuildID)
+	}
+	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
+	defer cancel()
 	return m.infra.GetTemplateBuild(ctx, opts)
 }
 
@@ -119,6 +131,8 @@ type ResolveTemplateBuildOptions struct {
 
 // ResolveTemplateBuild pins a Build ID or selects the latest-created Ready Build of a template name.
 func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, poolNamespace string, opts ResolveTemplateBuildOptions) (*infra.TemplateBuild, error) {
+	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
+	defer cancel()
 	var build *infra.TemplateBuild
 	var err error
 	if templateBuildIDPattern.MatchString(opts.Name) {

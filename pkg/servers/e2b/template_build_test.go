@@ -43,6 +43,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
+	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
@@ -136,7 +137,7 @@ func TestTemplateBuildValidation(t *testing.T) {
 func TestTemplateBuildHandlerRejections(t *testing.T) {
 	sc, _, cleanup := Setup(t)
 	defer cleanup()
-	for _, handler := range []string{"reserve", "submit", "status"} {
+	for _, handler := range []string{"reserve", "submit", "status", "upload"} {
 		t.Run(handler, func(t *testing.T) {
 			assertRejection := func(r *http.Request, code int, message string) {
 				t.Helper()
@@ -148,6 +149,8 @@ func TestTemplateBuildHandlerRejections(t *testing.T) {
 					_, e = sc.SubmitTemplate(r)
 				case "status":
 					_, e = sc.GetTemplateBuildStatus(r)
+				case "upload":
+					_, e = sc.GetTemplateFileUpload(r)
 				}
 				require.NotNil(t, e)
 				assert.Equal(t, code, e.Code)
@@ -230,6 +233,10 @@ func TestTemplateBuildRoutesAndLifecycle(t *testing.T) {
 			require.NoError(t, c.Delete(t.Context(), retired))
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(retired), retired))
 			require.NotNil(t, retired.DeletionTimestamp)
+			w = invoke(http.MethodPost, "/v2/templates/app/builds/st-short", `{"fromImage":"busybox:1.37"}`)
+			assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			w = invoke(http.MethodGet, "/templates/app/builds/st-short/status", "")
+			assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 			// Status and submission both hide a retired Draft during and after cleanup.
 			for _, unavailableID := range []string{retiredID, "st-00000000000000000000"} {
 				w = invoke(http.MethodGet, "/templates/app/builds/"+unavailableID+"/status", "")
@@ -478,6 +485,11 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 				assert.Equal(t, requests[before].AccessToken, resp.Body.EnvdAccessToken)
 			} else {
 				assert.Len(t, requests, before)
+				assert.NotContains(t, stored.Annotations, v1alpha1.AnnotationInitRuntimeRequest)
+				route, err := sandboxroute.RouteFromSandbox(stored)
+				require.NoError(t, err)
+				require.NotEmpty(t, route.AccessToken)
+				assert.Equal(t, route.AccessToken, resp.Body.EnvdAccessToken)
 			}
 		})
 	}

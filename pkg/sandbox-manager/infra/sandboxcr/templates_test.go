@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -209,6 +211,10 @@ func TestCreateTemplateBuild(t *testing.T) {
 }
 
 func TestSubmitTemplateBuild(t *testing.T) {
+	wantSteps := []v1alpha1.TemplateBuildStep{
+		{Command: &v1alpha1.TemplateBuildCommand{Command: "echo ready", User: "worker", Cwd: "/work", Env: map[string]string{"A": "1"}}},
+		{Copy: &v1alpha1.TemplateBuildCopy{Src: "src", Dest: "/work/", User: "worker", Mode: ptr.To(int32(0755)), FilesHash: strings.Repeat("a", 64)}},
+	}
 	tests := []struct {
 		name      string
 		mutate    func(*v1alpha1.SandboxTemplate, *infra.SubmitTemplateBuildOptions)
@@ -218,7 +224,9 @@ func TestSubmitTemplateBuild(t *testing.T) {
 	}{
 		{name: "accept"}, {name: "idempotent", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
 			v.Spec.Template.Spec.Containers[0].Image = o.Image
-			v.Spec.BuildOptions = &v1alpha1.SandboxTemplateBuildOptions{Steps: o.Steps}
+			v.Spec.Runtimes = append(v.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "custom"})
+			o.Runtimes = []string{"custom", "agent-runtime"}
+			v.Spec.BuildOptions = &v1alpha1.SandboxTemplateBuildOptions{Steps: wantSteps}
 			v.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
 			v.Spec.ArtifactsAcceleration = &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}
 			v.Spec.PersistentContents = []string{v1alpha1.PersistentContentFilesystem}
@@ -227,6 +235,14 @@ func TestSubmitTemplateBuild(t *testing.T) {
 			v.Spec.Template.Spec.Containers[0].Image = "other:1"
 		}, code: managererrors.ErrorConflict},
 		{name: "runtime mismatch", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) { o.Runtimes = []string{"other"} }, code: managererrors.ErrorConflict},
+		{name: "runtime missing", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
+			v.Spec.Runtimes = append(v.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "custom"})
+			o.Runtimes = []string{"agent-runtime"}
+		}, code: managererrors.ErrorConflict},
+		{name: "runtime multiplicity changed", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
+			v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom"}, {Name: "custom"}}
+			o.Runtimes = []string{"custom", "agent-runtime", "agent-runtime"}
+		}, code: managererrors.ErrorConflict},
 		{name: "matching runtimes", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
 			o.Runtimes = []string{"agent-runtime"}
 		}},
@@ -247,7 +263,10 @@ func TestSubmitTemplateBuild(t *testing.T) {
 			v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
 			o := infra.SubmitTemplateBuildOptions{
 				Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: "busybox:1.37",
-				Steps:             []v1alpha1.TemplateBuildStep{{Command: &v1alpha1.TemplateBuildCommand{Command: "echo ready"}}},
+				Steps: []sandboxtemplate.BuildStep{
+					{Command: &sandboxtemplate.BuildCommand{Command: "echo ready", User: "worker", Cwd: "/work", Env: map[string]string{"A": "1"}}},
+					{Copy: &sandboxtemplate.BuildCopy{Src: "src", Dest: "/work/", User: "worker", Mode: ptr.To(int32(0755)), FilesHash: strings.Repeat("a", 64)}},
+				},
 				CaptureFilesystem: true, AccelerateArtifacts: true,
 			}
 			if tt.mutate != nil {
@@ -275,7 +294,8 @@ func TestSubmitTemplateBuild(t *testing.T) {
 			var got v1alpha1.SandboxTemplate
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), &got))
 			assert.Equal(t, o.Image, got.Spec.Template.Spec.Containers[0].Image)
-			assert.Equal(t, &v1alpha1.SandboxTemplateBuildOptions{Steps: o.Steps}, got.Spec.BuildOptions)
+			assert.Equal(t, v.Spec.Runtimes, got.Spec.Runtimes)
+			assert.Equal(t, &v1alpha1.SandboxTemplateBuildOptions{Steps: wantSteps}, got.Spec.BuildOptions)
 			assert.Equal(t, &v1alpha1.CheckpointStrategy{Enable: true}, got.Spec.Checkpoint)
 			assert.Equal(t, &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}, got.Spec.ArtifactsAcceleration)
 			assert.Equal(t, []string{v1alpha1.PersistentContentFilesystem}, got.Spec.PersistentContents)
@@ -647,6 +667,11 @@ func TestCapturedTemplateCheckpointLookup(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, v.Name, template.Name)
 	assert.Equal(t, "artifact", got.Name)
+
+	v.Status.Artifacts[0].Name = ""
+	require.NoError(t, c.Status().Update(t.Context(), v))
+	_, _, _, err = findCheckpointAndTemplateById(t.Context(), opts, i.Cache, CloneAttemptMetrics{})
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 }
 
 func TestTemplateBuildSandboxExclusions(t *testing.T) {
@@ -733,16 +758,16 @@ func exerciseTemplateDelivery(t *testing.T, i *Infra, build *infra.TemplateBuild
 	}
 	opts := claim.Options{
 		Namespace: build.Namespace, Template: build.Name, User: "user",
-		TemplateBuild: build, Admission: admission, ReserveFailedSandboxFor: reserveFor,
+		Admission: admission, ReserveFailedSandboxFor: reserveFor,
 	}
 	if retry {
-		_, metrics, err := i.ClaimSandbox(ctx, infra.ClaimSandboxOptions{Options: opts})
+		_, metrics, err := i.ClaimSandbox(ctx, infra.ClaimSandboxOptions{Options: opts, TemplateBuild: build})
 		assert.Equal(t, 1, metrics.Retries)
 		return err
 	}
 	opts, err := claim.ValidateAndInitClaimOptions(opts)
 	require.NoError(t, err)
-	_, _, err = claim.TryClaimSandbox(ctx, withBuildClaimHooks(opts, i.Cache), &i.pickCache, i.Cache, i.claimLockChannel, i.createLimiter)
+	_, _, err = claim.TryClaimSandbox(ctx, withBuildClaimHooks(opts, *build, i.Cache), &i.pickCache, i.Cache, i.claimLockChannel, i.createLimiter)
 	return err
 }
 
@@ -866,6 +891,7 @@ func TestTemplateBuildMaterialization(t *testing.T) {
 			assert.Equal(t, "sbx-01234567890123456789-", sbx.GenerateName)
 			assert.Equal(t, "manager", sbx.Labels["scope"])
 			assert.Equal(t, "app", sbx.Labels[v1alpha1.LabelSandboxTemplate])
+			assert.Equal(t, v.Name, sbx.Annotations[v1alpha1.AnnotationSandboxTemplate])
 			assert.NotContains(t, sbx.Labels, v1alpha1.LabelTemplateName)
 			assert.Empty(t, sbx.OwnerReferences)
 			assert.Equal(t, "busybox:1.37", sbx.Spec.Template.Spec.Containers[0].Image)

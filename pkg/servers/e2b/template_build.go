@@ -103,8 +103,8 @@ func (sc *Controller) ReserveTemplate(r *http.Request) (web.ApiResponse[models.T
 func (sc *Controller) GetTemplateFileUpload(r *http.Request) (web.ApiResponse[models.TemplateBuildFileUpload], *web.ApiError) {
 	var response web.ApiResponse[models.TemplateBuildFileUpload]
 	user := GetUserFromContext(r.Context())
-	if sc.keys == nil || user == nil || r.Header.Get(models.HeaderApiKey) == "" {
-		return response, &web.ApiError{Code: http.StatusUnauthorized, Message: "Template upload requires API Key authentication"}
+	if user == nil {
+		return response, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
 	}
 	if _, _, apiErr := templateBuildHeaders(r); apiErr != nil {
 		return response, apiErr

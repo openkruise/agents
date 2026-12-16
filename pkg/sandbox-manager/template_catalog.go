@@ -27,6 +27,8 @@ import (
 
 // ListTemplateCatalog includes groups that have not yet produced a Ready Build.
 func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace string) ([]infra.TemplateEntry, error) {
+	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
+	defer cancel()
 	builds, err := m.infra.ListTemplateBuilds(ctx, namespace, "")
 	if err != nil {
 		return nil, err
@@ -80,6 +82,8 @@ func catalogBuildPreferred(candidate, current infra.TemplateBuild) bool {
 
 // GetCatalogEntry summarizes the visible Builds of a template, including unready Builds.
 func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, namespace, name string) (*infra.TemplateEntry, error) {
+	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
+	defer cancel()
 	if namespace == "" || name == "" {
 		return nil, managererrors.NewError(managererrors.ErrorBadRequest, "template history requires a namespace and name")
 	}
@@ -149,6 +153,8 @@ func (m *SandboxManager) selectCatalogBuilds(ctx context.Context, namespace, id 
 }
 
 func (m *SandboxManager) TemplateExists(ctx context.Context, namespace, id string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
+	defer cancel()
 	builds, err := m.selectCatalogBuilds(ctx, namespace, id, false)
 	return len(builds) > 0, err
 }

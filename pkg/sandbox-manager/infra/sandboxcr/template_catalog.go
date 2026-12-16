@@ -18,6 +18,7 @@ package sandboxcr
 
 import (
 	"context"
+	"errors"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -95,13 +96,19 @@ func requestBuildDeletion(ctx context.Context, c client.Client, version *v1alpha
 }
 
 func retryBuildConflict(ctx context.Context, backoff wait.Backoff, mutate func(context.Context) error) error {
-	return wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
+	var lastConflict error
+	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
 		err := mutate(ctx)
 		if apierrors.IsConflict(err) {
+			lastConflict = err
 			return false, nil
 		}
 		return err == nil, err
 	})
+	if lastConflict != nil && ctx.Err() == nil && wait.Interrupted(err) {
+		return managererrors.WrapError(managererrors.ErrorUnavailable, errors.Join(err, lastConflict), "template build conflict retries exhausted: %v", lastConflict)
+	}
+	return err
 }
 
 // patchBuild preserves the resourceVersion precondition even for a no-op.

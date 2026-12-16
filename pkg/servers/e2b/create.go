@@ -221,7 +221,6 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 		Options: claim.Options{
 			Namespace:         sc.getNamespaceOfUser(user),
 			Template:          request.TemplateID,
-			TemplateBuild:     build,
 			User:              user.ID.String(),
 			ClaimTimeout:      resolveServerTimeout(request.Extensions.TimeoutSeconds),
 			MemoryPersistence: request.AutoPauseMemory,
@@ -235,7 +234,8 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 			ReserveFailedSandboxFor: request.Extensions.ReserveFailedSandboxFor,
 			CreateOnNoStock:         request.Extensions.CreateOnNoStock,
 		},
-		Network: buildCreateNetworkOptions(request),
+		Network:       buildCreateNetworkOptions(request),
+		TemplateBuild: build,
 	}
 	if build != nil {
 		infraOpts.Namespace = build.Namespace

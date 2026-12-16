@@ -370,6 +370,7 @@ func TestTemplateUploadCancellationAndFence(t *testing.T) {
 	for _, tt := range []struct {
 		name                           string
 		pending, canceled, fence       bool
+		refresh, replacedPod           bool
 		missingSandbox, missingVersion bool
 		recordedIdentity               bool
 		code                           managererrors.ErrorCode
@@ -380,6 +381,8 @@ func TestTemplateUploadCancellationAndFence(t *testing.T) {
 		{name: "recorded sandbox missing", missingSandbox: true, recordedIdentity: true, code: managererrors.ErrorConflict},
 		{name: "version removed", missingVersion: true, code: managererrors.ErrorNotFound},
 		{name: "final fence conflict", fence: true, code: managererrors.ErrorConflict},
+		{name: "use latest draft revision for final fence", refresh: true},
+		{name: "reject a changed Pod at final fence", refresh: true, replacedPod: true, code: managererrors.ErrorConflict},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			i, c := NewTestInfra(t)
@@ -399,6 +402,26 @@ func TestTemplateUploadCancellationAndFence(t *testing.T) {
 			}
 			if tt.missingVersion {
 				require.NoError(t, c.Delete(t.Context(), v))
+			}
+			if tt.refresh {
+				i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(i.Cache.GetClient().(client.WithWatch), interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, ok := list.(*api.SandboxTemplateList); ok {
+							current := &api.SandboxTemplate{}
+							if err := c.Get(ctx, client.ObjectKeyFromObject(v), current); err != nil {
+								return err
+							}
+							current.Annotations["revision"] = "new"
+							if tt.replacedPod {
+								current.Annotations[sandboxtemplate.ExecutionIdentityAnnotation] = `{"sandboxUID":"original-sandbox","podUID":"replacement"}`
+							}
+							if err := c.Update(ctx, current); err != nil {
+								return err
+							}
+						}
+						return c.List(ctx, list, opts...)
+					},
+				})}
 			}
 			if tt.fence {
 				i.Cache = &apiReaderOverrideCache{Provider: i.Cache, client: interceptor.NewClient(i.Cache.GetClient().(client.WithWatch), interceptor.Funcs{
@@ -431,6 +454,10 @@ func TestTemplateUploadCancellationAndFence(t *testing.T) {
 				cancel()
 			}
 			_, err := i.initializeBuildUpload(ctx, templateBuildFromVersion(v), "test-token")
+			if tt.code == "" {
+				require.NoError(t, err)
+				return
+			}
 			assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 			if tt.code == managererrors.ErrorUnavailable {
 				require.Error(t, ctx.Err())

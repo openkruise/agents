@@ -21,9 +21,9 @@ import (
 
 	"golang.org/x/time/rate"
 
-	"github.com/openkruise/agents/api/v1alpha1"
 	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
@@ -64,11 +64,13 @@ type SaveTimeoutOptions struct {
 	ExtraAnnotations map[string]string
 }
 
-// ClaimSandboxOptions adds network policy to the shared claim options.
+// ClaimSandboxOptions adds the resolved Build and network policy to the shared claim options.
 // Its Modifier takes a claim.Handle for mutations in the shared claim flow.
 type ClaimSandboxOptions struct {
 	claim.Options
-	Network *SandboxNetworkOptions `json:"-"`
+	// TemplateBuild cold-starts a static Ready Build instead of using a pool.
+	TemplateBuild *TemplateBuild         `json:"-"`
+	Network       *SandboxNetworkOptions `json:"-"`
 }
 
 type CloneSandboxOptions struct {
@@ -110,9 +112,34 @@ type CloneSandboxOptions struct {
 	InitRuntime *config.InitRuntimeOptions `json:"-"`
 }
 
-// TemplateBuild is a data-only snapshot of one independent template Build,
-// shared with the claim request.
-type TemplateBuild = claim.TemplateBuild
+// TemplateBuild identifies a resolved build without backend clients or callbacks.
+type TemplateBuild struct {
+	Namespace string
+	// Name is the logical template name shared by independent Builds.
+	Name    string
+	BuildID string
+	// UID distinguishes a Build from a later Build that reuses its ID.
+	UID string
+	// Submitted reports that the build definition has been accepted.
+	Submitted bool
+	// Deliverable reflects the backend's published-build eligibility check.
+	Deliverable bool
+	Phase       string
+	Message     string
+	// CheckpointID restores a captured Build and is empty for a static definition.
+	CheckpointID string
+	// Deleting reports that Kubernetes deletion has been requested.
+	Deleting bool
+	// CreatedAt orders Build projections for catalogs.
+	CreatedAt time.Time
+	// FinishedAt is the terminal BuildReady condition transition time;
+	// nil while the Build is unfinished or no transition is recorded.
+	FinishedAt *time.Time
+	// Resources is the build's declared envelope, projected by catalogs.
+	Resources SandboxResource
+	// ProjectionValid marks a Build whose Version can back a catalog entry.
+	ProjectionValid bool
+}
 
 // TemplateEntry projects one template name in the catalog. Build is the
 // default Ready Build (or the latest Build when none is Ready). LatestBuild
@@ -155,7 +182,7 @@ type SubmitTemplateBuildOptions struct {
 	BuildID             string
 	Image               string
 	Runtimes            []string
-	Steps               []v1alpha1.TemplateBuildStep
+	Steps               []sandboxtemplate.BuildStep
 	CaptureFilesystem   bool
 	AccelerateArtifacts bool
 }

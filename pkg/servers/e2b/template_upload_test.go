@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/utils"
@@ -104,7 +105,7 @@ func TestBuildRecipeUploadCopy(t *testing.T) {
 			}
 			require.Nil(t, apiErr)
 			require.Len(t, converted.Steps, 2)
-			assert.Equal(t, &api.TemplateBuildCopy{Src: tt.args[0], Dest: tt.dest, User: tt.copyUser, FilesHash: hash, Mode: tt.mode}, converted.Steps[0].Copy)
+			assert.Equal(t, &sandboxtemplate.BuildCopy{Src: tt.args[0], Dest: tt.dest, User: tt.copyUser, FilesHash: hash, Mode: tt.mode}, converted.Steps[0].Copy)
 			assert.Equal(t, tt.user, converted.Steps[1].Command.User, "COPY override must not change the user cursor")
 		})
 	}
@@ -159,12 +160,14 @@ func TestBuildRecipeUploadEnvironmentSize(t *testing.T) {
 func TestTemplateUploadSDKUserFlow(t *testing.T) {
 	hash := strings.Repeat("a", 64)
 	for _, tt := range []struct {
-		name, prefix, scheme string
-		directTLS            bool
+		name, prefix, scheme    string
+		directTLS, authDisabled bool
 	}{
 		{name: "native", scheme: "http"}, {name: "native forwarded HTTPS", scheme: "https"},
 		{name: "customized", prefix: adapters.CustomPrefix + "/api", scheme: "http"},
 		{name: "customized forwarded HTTPS", prefix: adapters.CustomPrefix + "/api", scheme: "https"},
+		{name: "native anonymous admin", scheme: "http", authDisabled: true},
+		{name: "customized anonymous admin", prefix: adapters.CustomPrefix + "/api", scheme: "http", authDisabled: true},
 		{name: "native direct HTTPS", scheme: "https", directTLS: true},
 		{name: "customized direct HTTPS", prefix: adapters.CustomPrefix + "/api", scheme: "https", directTLS: true},
 	} {
@@ -190,20 +193,29 @@ func TestTemplateUploadSDKUserFlow(t *testing.T) {
 				w.WriteHeader(http.StatusNoContent)
 			}))
 			defer runtimeServer.Close()
+			mux := sc.mux
+			if tt.authDisabled {
+				anon := NewController(ControllerOptions{Domain: sc.domain, Port: TestServerPort, Manager: sc.mgrOpts})
+				anon.manager = sc.manager
+				anon.registerRoutes()
+				mux = anon.mux
+			}
 			invoke := func(method, path, body string) *httptest.ResponseRecorder {
 				requestScheme := "http"
 				if tt.directTLS {
 					requestScheme = "https"
 				}
 				r := httptest.NewRequest(method, requestScheme+"://api.example.com"+tt.prefix+path, strings.NewReader(body))
-				r.Header.Set(models.HeaderApiKey, InitKey)
+				if !tt.authDisabled {
+					r.Header.Set(models.HeaderApiKey, InitKey)
+				}
 				if !tt.directTLS {
 					r.Header.Set("X-Forwarded-Proto", tt.scheme)
 				}
 				ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 				defer cancel()
 				w := httptest.NewRecorder()
-				sc.mux.ServeHTTP(w, r.WithContext(ctx))
+				mux.ServeHTTP(w, r.WithContext(ctx))
 				return w
 			}
 			w := invoke(http.MethodPost, "/v3/templates", `{"name":"upload-app","tags":["default"]}`)
