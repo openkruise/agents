@@ -36,7 +36,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
 
-func TestRetryBuildMutation(t *testing.T) {
+func TestRetryBuildConflict(t *testing.T) {
 	conflict := apierrors.NewConflict(schema.GroupResource{Resource: "sandboxtemplates"}, "build", errors.New("stale RV"))
 	businessConflict := managererrors.NewError(managererrors.ErrorConflict, "identity changed")
 	for _, tt := range []struct {
@@ -51,7 +51,7 @@ func TestRetryBuildMutation(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := 0
-			err := retryBuildMutation(t.Context(), wait.Backoff{Steps: 2}, "test mutation", "build", func(context.Context) error {
+			err := retryBuildConflict(t.Context(), wait.Backoff{Steps: 2}, func(context.Context) error {
 				calls++
 				return tt.errs[calls-1]
 			})
@@ -60,7 +60,6 @@ func TestRetryBuildMutation(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
-				assert.Contains(t, err.Error(), "build")
 				assert.ErrorIs(t, err, tt.errs[tt.calls-1])
 			}
 		})
@@ -119,6 +118,7 @@ func TestCatalogDeletePreconditions(t *testing.T) {
 			err := i.DeleteTemplateBuild(t.Context(), build)
 			if tt.code != "" {
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
+				assert.ErrorContains(t, err, build.BuildID)
 			} else {
 				require.NoError(t, err)
 				require.NoError(t, i.DeleteTemplateBuild(t.Context(), build))
@@ -147,8 +147,7 @@ func TestCatalogBuildList(t *testing.T) {
 	i, c := NewTestInfra(t)
 	v := readyBuildVersion()
 	v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "checkpoint-id"}}
-	require.NoError(t, c.Create(t.Context(), v))
-	require.NoError(t, c.Status().Update(t.Context(), v))
+	createBuildObject(t, c, v)
 	unmanaged := v.DeepCopy()
 	unmanaged.Name, unmanaged.UID, unmanaged.ResourceVersion = "unmanaged", "unmanaged-uid", ""
 	unmanaged.Labels = nil
@@ -186,8 +185,7 @@ func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
 	i, c := NewTestInfra(t)
 	v := readyBuildVersion()
 	v.Finalizers = []string{"keep"}
-	require.NoError(t, c.Create(t.Context(), v))
-	require.NoError(t, c.Status().Update(t.Context(), v))
+	createBuildObject(t, c, v)
 	require.NoError(t, c.Delete(t.Context(), v))
 	builds, err := i.ListTemplateBuilds(t.Context(), v.Namespace, "")
 	require.NoError(t, err)

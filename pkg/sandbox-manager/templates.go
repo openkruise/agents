@@ -56,13 +56,9 @@ func (m *SandboxManager) CreateTemplateBuild(ctx context.Context, opts infra.Cre
 	if err := m.infra.CreateTemplateBuild(ctx, opts); err != nil {
 		return "", err
 	}
-	log := klog.FromContext(ctx).WithValues("namespace", opts.Namespace, "template", opts.Name, "buildID", opts.BuildID)
-	log.Info("template build reserved")
-	// Best-effort: submission independently rejects superseded Drafts, so a
-	// failed deletion only delays the holder's visible failure.
-	if err := m.infra.SupersedeTemplateBuilds(ctx, infra.SupersedeTemplateBuildsOptions{Namespace: opts.Namespace, Name: opts.Name, KeepBuildID: opts.BuildID}); err != nil {
-		log.Error(err, "failed to supersede older template builds")
-	}
+	// TODO: Have the SandboxTemplate controller reclaim superseded Drafts
+	// before their normal expiry. Reservation only creates the new Build.
+	klog.FromContext(ctx).Info("template build reserved", "namespace", opts.Namespace, "template", opts.Name, "buildID", opts.BuildID)
 	return opts.BuildID, nil
 }
 

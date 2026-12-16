@@ -25,6 +25,9 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/utils/ptr"
+
+	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
@@ -76,32 +79,15 @@ func (sc *Controller) ListTemplatesV2(r *http.Request) (web.ApiResponse[[]*model
 }
 
 func catalogBuildUpdatedAt(build infra.TemplateBuild) time.Time {
-	if build.FinishedAt != nil {
-		return *build.FinishedAt
-	}
-	return build.CreatedAt
+	return ptr.Deref(build.FinishedAt, build.CreatedAt)
 }
 
-func catalogBuildV2(build infra.TemplateBuild) models.TemplateBuildV2 {
-	cpu, memory, disk := e2bResource(build.Resources)
-	return models.TemplateBuildV2{
-		BuildID: build.BuildID, Status: catalogBuildStatus(build),
-		CreatedAt: build.CreatedAt, UpdatedAt: catalogBuildUpdatedAt(build), FinishedAt: build.FinishedAt,
-		CPUCount: int(cpu), MemoryMB: int(memory), DiskSizeMB: int(disk),
-		EnvdVersion: envdVersion,
+func templateBuildV2(info *models.TemplateInfo, finishedAt *time.Time) *models.TemplateBuildV2 {
+	return &models.TemplateBuildV2{
+		BuildID: info.BuildID, Status: info.BuildStatus, EnvdVersion: info.EnvdVersion,
+		CPUCount: info.CPUCount, MemoryMB: info.MemoryMB, DiskSizeMB: info.DiskSizeMB,
+		CreatedAt: info.CreatedAt, UpdatedAt: ptr.Deref(finishedAt, info.UpdatedAt), FinishedAt: finishedAt,
 	}
-}
-
-func legacyBuildV2(tmpl infra.TemplateInfo) models.TemplateBuildV2 {
-	cpu, memory, disk := e2bTemplateResource(tmpl)
-	build := models.TemplateBuildV2{
-		BuildID: tmpl.Name, Status: buildStatusReady, CreatedAt: tmpl.CreatedAt, UpdatedAt: tmpl.CreatedAt,
-		CPUCount: cpu, MemoryMB: memory, DiskSizeMB: disk, EnvdVersion: legacyTemplateEnvdVersion,
-	}
-	if tmpl.Terminating {
-		build.Status = buildStatusWaiting
-	}
-	return build
 }
 
 func (sc *Controller) GetTemplateV2(r *http.Request) (web.ApiResponse[models.TemplateV2], *web.ApiError) {
@@ -117,27 +103,27 @@ func (sc *Controller) GetTemplateV2(r *http.Request) (web.ApiResponse[models.Tem
 		return response, badRequest("template ID must not contain a tag")
 	}
 	namespace := sc.getNamespaceOfUser(user)
-	var entry *infra.TemplateEntry
+	var entry *sandboxmanager.TemplateEntry
 	if _, _, apiErr := templateRef(name); apiErr == nil {
 		var err error
 		entry, err = sc.manager.GetCatalogEntry(ctx, namespace, sc.templateNamespace(user), name)
 		if err != nil {
-			return response, templateAPIError(ctx, err)
+			return response, templateAPIError(r, sc.templateNamespace(user), name, err)
 		}
 	}
 	var body models.TemplateV2
 	if entry == nil {
 		legacy, err := sc.manager.GetTemplate(ctx, namespace, name)
 		if err != nil {
-			return response, templateAPIError(ctx, err)
+			return response, templateAPIError(r, namespace, name, err)
 		}
-		build := legacyBuildV2(legacy)
+		info := legacyTemplateInfo(legacy, true)
 		body = models.TemplateV2{
-			TemplateID: legacy.Name, Names: []string{legacy.Name}, Public: true,
-			CreatedAt: legacy.CreatedAt, UpdatedAt: legacy.CreatedAt, BuildCount: 1, BuildStatus: build.Status,
+			TemplateID: info.TemplateID, Names: info.Names, Public: info.Public,
+			CreatedAt: info.CreatedAt, UpdatedAt: info.UpdatedAt, BuildCount: info.BuildCount, BuildStatus: info.BuildStatus,
 		}
-		if build.Status == buildStatusReady {
-			body.DefaultBuild = &build
+		if info.BuildStatus == buildStatusReady {
+			body.DefaultBuild = templateBuildV2(info, nil)
 		}
 	} else {
 		body = models.TemplateV2{
@@ -149,8 +135,7 @@ func (sc *Controller) GetTemplateV2(r *http.Request) (web.ApiResponse[models.Tem
 			if !entry.Build.ProjectionValid {
 				return response, badRequest("template build %s cannot be represented", entry.Build.BuildID)
 			}
-			build := catalogBuildV2(entry.Build)
-			body.DefaultBuild = &build
+			body.DefaultBuild = templateBuildV2(catalogTemplateInfo(entry.Build, entry.BuildCount), entry.Build.FinishedAt)
 		}
 	}
 	return web.ApiResponse[models.TemplateV2]{Code: http.StatusOK, Body: body}, nil

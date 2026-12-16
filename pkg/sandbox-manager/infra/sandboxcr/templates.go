@@ -77,88 +77,20 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 	return nil
 }
 
-// SupersedeTemplateBuilds requests the deletion of strictly older active
-// Drafts; the ownerReference garbage collection releases their build
-// sandboxes. Submission declines a superseded Draft independently.
-func (i *Infra) SupersedeTemplateBuilds(ctx context.Context, opts infra.SupersedeTemplateBuildsOptions) error {
-	// Watch delivery is ordered, so once this request's own Build is visible
-	// every earlier sibling is too; waiting for it bridges concurrent reservations.
-	var versions []v1alpha1.SandboxTemplate
-	var kept *v1alpha1.SandboxTemplate
-	err := wait.ExponentialBackoffWithContext(ctx, templateCacheBackoff, func(ctx context.Context) (bool, error) {
-		var err error
-		versions, err = i.listTemplateBuilds(ctx, opts.Namespace, opts.Name)
-		if err != nil {
-			return false, err
-		}
-		for index := range versions {
-			if versions[index].Name == opts.KeepBuildID {
-				kept = &versions[index]
-				return true, nil
-			}
-		}
-		return false, nil
-	})
-	if err != nil {
-		return templateError(err, "list builds of template %s", opts.Name)
-	}
-	var result error
-	for index := range versions {
-		sibling := &versions[index]
-		if templateReservationAfter(kept, sibling) && activeTemplateDraft(sibling) {
-			result = errors.Join(result, i.deleteSupersededDraft(ctx, sibling))
+// Compare all reservations before checking Draft eligibility. A newer Build
+// still supersedes older Drafts after submission and while deletion is pending.
+func latestReservationTime(versions []v1alpha1.SandboxTemplate) time.Time {
+	var latest time.Time
+	for i := range versions {
+		if created := versions[i].CreationTimestamp.Time; created.After(latest) {
+			latest = created
 		}
 	}
-	return result
-}
-
-// deleteSupersededDraft requests the deletion of an unsubmitted Build superseded
-// by a newer reservation. The ownerReference garbage collection releases its
-// build sandbox, and the UID and resourceVersion preconditions fence
-// replacement and a concurrent submission the same way the controller's
-// expiry deletion does.
-func (i *Infra) deleteSupersededDraft(ctx context.Context, version *v1alpha1.SandboxTemplate) error {
-	c := i.Cache.GetClient()
-	return retryBuildMutation(ctx, retry.DefaultBackoff, "supersede", version.Name, func(ctx context.Context) error {
-		current := &v1alpha1.SandboxTemplate{}
-		if err := c.Get(ctx, client.ObjectKeyFromObject(version), current); err != nil {
-			return client.IgnoreNotFound(err)
-		}
-		if current.UID != version.UID || !activeTemplateDraft(current) {
-			return nil
-		}
-		return requestBuildDeletion(ctx, c, current, "supersede")
-	})
-}
-
-// supersededByNewerReservation reports whether an unsubmitted Build has a
-// strictly newer-created unsubmitted sibling under the same template name.
-// Equal creation timestamps never supersede: they describe same-second
-// reservations that no order can distinguish.
-func (i *Infra) supersededByNewerReservation(ctx context.Context, version *v1alpha1.SandboxTemplate) (bool, error) {
-	versions, err := i.listTemplateBuilds(ctx, version.Namespace, version.Labels[v1alpha1.LabelTemplateName])
-	if err != nil {
-		return false, err
-	}
-	for index := range versions {
-		sibling := &versions[index]
-		if sibling.Name != version.Name && unsubmittedTemplateBuild(sibling) && templateReservationAfter(sibling, version) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func templateReservationAfter(newer, older *v1alpha1.SandboxTemplate) bool {
-	return newer.CreationTimestamp.After(older.CreationTimestamp.Time)
-}
-
-func unsubmittedTemplateBuild(version *v1alpha1.SandboxTemplate) bool {
-	return version.DeletionTimestamp == nil && !sandboxtemplate.IsSubmitted(version)
+	return latest
 }
 
 func activeTemplateDraft(version *v1alpha1.SandboxTemplate) bool {
-	if !unsubmittedTemplateBuild(version) {
+	if version.DeletionTimestamp != nil || sandboxtemplate.IsSubmitted(version) {
 		return false
 	}
 	switch version.Status.Phase {
@@ -175,7 +107,7 @@ func (i *Infra) listTemplateBuilds(ctx context.Context, namespace, name string) 
 
 func (i *Infra) listBuildVersions(ctx context.Context, namespace string, selector client.ListOption) ([]v1alpha1.SandboxTemplate, error) {
 	if i.Cache == nil {
-		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "template cache unavailable")
+		return nil, managererrors.ErrTemplateCacheUnavailable
 	}
 	versions := &v1alpha1.SandboxTemplateList{}
 	if err := i.Cache.GetClient().List(ctx, versions, client.InNamespace(namespace), selector); err != nil {
@@ -198,11 +130,7 @@ func templateBuildOptions(steps []sandboxtemplate.BuildStep) *v1alpha1.SandboxTe
 	}
 	options := &v1alpha1.SandboxTemplateBuildOptions{Steps: make([]v1alpha1.TemplateBuildStep, len(steps))}
 	for index, step := range steps {
-		if cmd := step.Command; cmd != nil {
-			options.Steps[index].Command = &v1alpha1.TemplateBuildCommand{
-				Command: cmd.Command, User: cmd.User, Cwd: cmd.Cwd, Env: cmd.Env,
-			}
-		}
+		options.Steps[index].Command = (*v1alpha1.TemplateBuildCommand)(step.Command)
 		if file := step.Copy; file != nil {
 			options.Steps[index].Copy = &v1alpha1.TemplateBuildCopy{
 				Src: file.Src, Dest: file.Dest, User: file.User, Mode: file.Mode, FilesHash: file.FilesHash,
@@ -241,11 +169,11 @@ func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTempla
 			if !activeTemplateDraft(version) {
 				return managererrors.NewError(managererrors.ErrorConflict, "template build %s is not an active Draft (%s)", opts.BuildID, version.Status.Phase)
 			}
-			superseded, err := i.supersededByNewerReservation(ctx, version)
+			versions, err := i.listTemplateBuilds(ctx, version.Namespace, version.Labels[v1alpha1.LabelTemplateName])
 			if err != nil {
 				return err
 			}
-			if superseded {
+			if version.CreationTimestamp.Time.Before(latestReservationTime(versions)) {
 				return managererrors.NewError(managererrors.ErrorConflict, "template build %s was superseded by a newer reservation", opts.BuildID)
 			}
 		}
@@ -310,10 +238,10 @@ func (i *Infra) FindReadyTemplateBuild(ctx context.Context, namespace, buildID s
 	if !sandboxtemplate.IsBuildVersion(version) {
 		return nil, nil
 	}
-	if !isBuildDeliverable(version) {
+	build := templateBuildFromVersion(version)
+	if !build.Deliverable {
 		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s is not Ready", buildID)
 	}
-	build := templateBuildFromVersion(version)
 	return &build, nil
 }
 
@@ -328,32 +256,38 @@ func (i *Infra) ListTemplateBuildCandidates(ctx context.Context, namespace, name
 	candidates := make([]infra.TemplateBuildCandidate, len(versions))
 	for index := range versions {
 		version := &versions[index]
-		candidate := &candidates[index]
-		*candidate = infra.TemplateBuildCandidate{
+		candidates[index] = infra.TemplateBuildCandidate{
 			BuildID:     version.Name,
 			UID:         string(version.UID),
 			CreatedAt:   version.CreationTimestamp.Time,
 			Deliverable: isBuildDeliverable(version),
 		}
-		if candidate.Deliverable && len(version.Status.Artifacts) > 0 {
-			candidate.CheckpointID = version.Status.Artifacts[0].Value
+		if candidates[index].Deliverable {
+			candidates[index].CheckpointID = templateCheckpointID(version)
 		}
 	}
 	return candidates, nil
 }
 
+// waitForBuildObject bridges informer lag and preserves the last NotFound
+// when the retry budget expires. Cancellation still takes precedence.
+func waitForBuildObject(ctx context.Context, c client.Client, key client.ObjectKey, obj client.Object) error {
+	var getErr error
+	err := wait.ExponentialBackoffWithContext(ctx, templateCacheBackoff, func(ctx context.Context) (bool, error) {
+		getErr = c.Get(ctx, key, obj)
+		return getErr == nil, client.IgnoreNotFound(getErr)
+	})
+	if getErr != nil && ctx.Err() == nil {
+		return getErr
+	}
+	return err
+}
+
 // getBuildVersion reads a non-deleting Build Version, of the named template when name is set.
 func (i *Infra) getBuildVersion(ctx context.Context, namespace, name, buildID string) (*v1alpha1.SandboxTemplate, error) {
 	version := &v1alpha1.SandboxTemplate{}
-	var getErr error
-	err := wait.ExponentialBackoffWithContext(ctx, templateCacheBackoff, func(ctx context.Context) (bool, error) {
-		getErr = i.Cache.GetClient().Get(ctx, client.ObjectKey{Namespace: namespace, Name: buildID}, version)
-		return getErr == nil, client.IgnoreNotFound(getErr)
-	})
-	if err != nil {
-		if getErr != nil && ctx.Err() == nil {
-			err = getErr
-		}
+	key := client.ObjectKey{Namespace: namespace, Name: buildID}
+	if err := waitForBuildObject(ctx, i.Cache.GetClient(), key, version); err != nil {
 		return nil, templateError(err, "get template build %s", buildID)
 	}
 	current := version.Labels[v1alpha1.LabelTemplateName]
@@ -413,17 +347,17 @@ func isBuildDeliverable(version *v1alpha1.SandboxTemplate) bool {
 }
 
 func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateBuild {
-	submitted := sandboxtemplate.IsSubmitted(version)
 	build := infra.TemplateBuild{
-		Namespace:   version.Namespace,
-		Name:        version.Labels[v1alpha1.LabelTemplateName],
-		BuildID:     version.Name,
-		UID:         string(version.UID),
-		Submitted:   submitted,
-		Deliverable: isBuildDeliverable(version),
-		Phase:       string(version.Status.Phase),
-		Deleting:    version.DeletionTimestamp != nil,
-		CreatedAt:   version.CreationTimestamp.Time,
+		Namespace:    version.Namespace,
+		Name:         version.Labels[v1alpha1.LabelTemplateName],
+		BuildID:      version.Name,
+		UID:          string(version.UID),
+		Submitted:    sandboxtemplate.IsSubmitted(version),
+		CheckpointID: templateCheckpointID(version),
+		Deliverable:  isBuildDeliverable(version),
+		Phase:        string(version.Status.Phase),
+		Deleting:     version.DeletionTimestamp != nil,
+		CreatedAt:    version.CreationTimestamp.Time,
 	}
 	if version.Spec.Template != nil {
 		containers := version.Spec.Template.Spec.Containers
@@ -440,17 +374,23 @@ func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateB
 		build.Phase = ""
 	} else if condition := meta.FindStatusCondition(version.Status.Conditions, v1alpha1.SandboxTemplateConditionBuildReady); condition != nil {
 		build.Message = condition.Message
+		build.LastTransitionTime = condition.LastTransitionTime.Time
 		if !condition.LastTransitionTime.IsZero() && (build.Phase == string(v1alpha1.SandboxTemplatePhaseReady) || build.Phase == string(v1alpha1.SandboxTemplatePhaseFailed)) {
-			finishedAt := condition.LastTransitionTime.Time
+			finishedAt := build.LastTransitionTime
 			build.FinishedAt = &finishedAt
 		}
 	}
+	return build
+}
+
+func templateCheckpointID(version *v1alpha1.SandboxTemplate) string {
+	var id string
 	for _, artifact := range version.Status.Artifacts {
 		if artifact.Type == v1alpha1.SandboxTemplateArtifactCheckpoint {
-			build.CheckpointID = artifact.Value
+			id = artifact.Value
 		}
 	}
-	return build
+	return id
 }
 
 // getPinnedReadyVersion checks the pinned Version without writing to it.
@@ -462,8 +402,7 @@ func getPinnedReadyVersion(ctx context.Context, c client.Client, build *infra.Te
 	if !isBuildDeliverable(version) {
 		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s build %s is no longer Ready", build.Name, build.BuildID)
 	}
-	current := templateBuildFromVersion(version)
-	if current.UID != build.UID || current.Name != build.Name || current.CheckpointID != build.CheckpointID {
+	if string(version.UID) != build.UID || version.Labels[v1alpha1.LabelTemplateName] != build.Name || templateCheckpointID(version) != build.CheckpointID {
 		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s build %s identity changed", build.Name, build.BuildID)
 	}
 	return version, nil
@@ -511,6 +450,30 @@ func withBuildClaimHooks(opts claim.Options, build infra.TemplateBuild, cache in
 		return fenceTemplateBuild(ctx, cache.GetClient(), &build)
 	}
 	return opts
+}
+
+func getTemplateBuildCheckpoint(ctx context.Context, c client.Client, opts infra.CloneSandboxOptions) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
+	// Ready Versions publish the exact Checkpoint resource name.
+	build := opts.TemplateBuild
+	if opts.Namespace != build.Namespace || opts.CheckPointID != build.CheckpointID || build.CheckpointID == "" {
+		return nil, nil, managererrors.NewError(managererrors.ErrorBadRequest, "clone options do not match the resolved template Build")
+	}
+	version, err := getPinnedReadyVersion(ctx, c, build)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(version.Status.Artifacts) != 1 || version.Status.Artifacts[0].Name == "" {
+		return nil, nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s has no checkpoint artifact", build.BuildID)
+	}
+	cp := &v1alpha1.Checkpoint{}
+	key := client.ObjectKey{Namespace: version.Namespace, Name: version.Status.Artifacts[0].Name}
+	if err := waitForBuildObject(ctx, c, key, cp); err != nil {
+		return nil, nil, templateError(err, "get template build checkpoint %s", key.Name)
+	}
+	if err := validateTemplateBuildCheckpoint(version, build, cp); err != nil {
+		return nil, nil, err
+	}
+	return version, cp, nil
 }
 
 // validateTemplateBuildCheckpoint verifies the checkpoint CR the clone path

@@ -47,7 +47,6 @@ import (
 	api "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
@@ -86,18 +85,22 @@ func createUploadTestObjects(t *testing.T, c client.Client, version *api.Sandbox
 }
 
 func TestSelectTemplateUploadDraft(t *testing.T) {
-	draft := draftSibling("draft", 100, nil)
-	submitted := draft.DeepCopy()
+	draft := draftVersion("draft", 100)
+	submitted := draftVersion("submitted", 200)
 	submitted.Spec.Template.Spec.Containers[0].Image = "busybox:1.37"
-	failed := draft.DeepCopy()
+	deleting := draftVersion("deleting", 200)
+	now := metav1.Now()
+	deleting.DeletionTimestamp = &now
+	failed := draftVersion("failed", 200)
 	failed.Status.Phase = api.SandboxTemplatePhaseFailed
 	for _, tt := range []struct {
 		name, message string
 		versions      []api.SandboxTemplate
 	}{
-		{name: "submitted with draft status", message: "no active upload Draft", versions: []api.SandboxTemplate{*submitted}},
-		{name: "failed", message: "no active upload Draft", versions: []api.SandboxTemplate{*failed}},
-		{name: "same-second drafts", message: "multiple active Drafts", versions: []api.SandboxTemplate{*draft, *draftSibling("other", 100, nil)}},
+		{name: "submitted with draft status", message: "no active upload Draft", versions: []api.SandboxTemplate{*draft, *submitted}},
+		{name: "latest deleting", message: "no active upload Draft", versions: []api.SandboxTemplate{*deleting, *draft}},
+		{name: "failed", message: "no active upload Draft", versions: []api.SandboxTemplate{*draft, *failed}},
+		{name: "same-second drafts", message: "multiple active Drafts", versions: []api.SandboxTemplate{*draft, *draftVersion("other", 100)}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			selected, err := selectTemplateUploadDraft(tt.versions, "app")
@@ -127,12 +130,16 @@ func changeDuringUpload(ctx context.Context, c client.Client, v *api.SandboxTemp
 		}
 		pod.UID, pod.ResourceVersion = "replacement-pod", ""
 		return c.Create(ctx, pod)
-	case "newer", "same-second":
+	case "newer", "newer-submitted", "same-second":
 		created := v.CreationTimestamp.Unix()
-		if change == "newer" {
+		if change != "same-second" {
 			created++
 		}
-		return c.Create(ctx, draftSibling("st-other-reservation", created, nil))
+		sibling := draftVersion("st-other-reservation", created)
+		if change == "newer-submitted" {
+			sibling.Spec.Template.Spec.Containers[0].Image = "busybox:1.37"
+		}
+		return c.Create(ctx, sibling)
 	case "sandbox", "token":
 		box := &api.Sandbox{}
 		if err := c.Get(ctx, key, box); err != nil {
@@ -152,7 +159,7 @@ func changeDuringUpload(ctx context.Context, c client.Client, v *api.SandboxTemp
 		switch change {
 		case "submit":
 			current.Spec.Template.Spec.Containers[0].Image = "busybox:1.37"
-		case "supersede":
+		case "failed":
 			current.Status.Phase = api.SandboxTemplatePhaseFailed
 			current.Status.ObservedGeneration = current.Generation
 			return c.Status().Update(ctx, current)
@@ -170,7 +177,7 @@ func TestTemplateUploadInitialize(t *testing.T) {
 		version *api.SandboxTemplate
 		box     *api.Sandbox
 		pod     *corev1.Pod
-		build   *infra.TemplateBuild
+		draft   *api.SandboxTemplate
 	}
 	deleting := func(obj client.Object) {
 		now := metav1.Now()
@@ -190,8 +197,8 @@ func TestTemplateUploadInitialize(t *testing.T) {
 		{name: "golden"}, {name: "patch conflict retries", conflicts: 1},
 		{name: "sandbox patch conflict retries", conflicts: 1, sandboxConflict: true},
 		{name: "existing token", mutate: func(p probe) { p.box.Annotations[api.AnnotationRuntimeAccessToken] = "existing-test-token" }},
-		{name: "wrong version UID", mutate: func(p probe) { p.build.UID = "replacement" }, code: managererrors.ErrorConflict},
-		{name: "wrong template name", mutate: func(p probe) { p.build.Name = "other" }, code: managererrors.ErrorNotFound},
+		{name: "wrong version UID", mutate: func(p probe) { p.draft.UID = "replacement" }, code: managererrors.ErrorConflict},
+		{name: "wrong template name", mutate: func(p probe) { p.draft.Labels[api.LabelTemplateName] = "other" }, code: managererrors.ErrorNotFound},
 		{name: "wrong sandbox owner", mutate: func(p probe) { p.box.OwnerReferences[0].UID = "replacement" }, code: managererrors.ErrorConflict},
 		{name: "wrong pod owner", mutate: func(p probe) { p.pod.OwnerReferences[0].UID = "replacement" }, code: managererrors.ErrorConflict},
 		{name: "replacement pod before probe", mutate: func(p probe) {
@@ -214,8 +221,9 @@ func TestTemplateUploadInitialize(t *testing.T) {
 		{name: "post init pod owner changed", afterInit: "pod-owner", code: managererrors.ErrorConflict},
 		{name: "post init sandbox replacement", afterInit: "sandbox", code: managererrors.ErrorConflict},
 		{name: "post init submission", afterInit: "submit", code: managererrors.ErrorConflict},
-		{name: "post init supersession", afterInit: "supersede", code: managererrors.ErrorConflict},
+		{name: "draft failed during init", afterInit: "failed", code: managererrors.ErrorConflict},
 		{name: "newer reservation during init", afterInit: "newer", code: managererrors.ErrorConflict},
+		{name: "newer build submitted during init", afterInit: "newer-submitted", code: managererrors.ErrorConflict},
 		{name: "same-second reservation during init", afterInit: "same-second", code: managererrors.ErrorConflict},
 		{name: "stale token", afterInit: "token", code: managererrors.ErrorUnavailable},
 		{name: "post init version replacement", afterInit: "version", code: managererrors.ErrorConflict},
@@ -223,9 +231,9 @@ func TestTemplateUploadInitialize(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			i, c := NewTestInfra(t)
 			v, box, pod := uploadTestObjects()
-			build := templateBuildFromVersion(v)
+			draft := v.DeepCopy()
 			if tt.mutate != nil {
-				tt.mutate(probe{v, box, pod, &build})
+				tt.mutate(probe{v, box, pod, draft})
 			}
 			if tt.terminalPod != "" {
 				pod.Status.Phase = tt.terminalPod
@@ -255,7 +263,7 @@ func TestTemplateUploadInitialize(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			result, err := i.initializeBuildUpload(ctx, build, "new-test-token")
+			result, err := i.initializeBuildUpload(ctx, draft, "new-test-token")
 			requests := initRequests()
 			if tt.code != "" {
 				require.Error(t, err)
@@ -324,14 +332,16 @@ func TestTemplateUploadIdentityJSON(t *testing.T) {
 func TestTemplateUploadCancellationAndFence(t *testing.T) {
 	for _, tt := range []struct {
 		name                           string
-		pending, canceled, fence       bool
+		pending                        string
+		canceled, fence                bool
 		refresh, replacedPod           bool
 		missingSandbox, missingVersion bool
 		recordedIdentity               bool
 		code                           managererrors.ErrorCode
 	}{
 		{name: "canceled", canceled: true, code: managererrors.ErrorUnavailable},
-		{name: "pending deadline", pending: true, code: managererrors.ErrorUnavailable},
+		{name: "pending deadline", pending: "ImagePullBackOff", code: managererrors.ErrorUnavailable},
+		{name: "unscheduled deadline", pending: "Unschedulable", code: managererrors.ErrorUnavailable},
 		{name: "unmaterialized sandbox deadline", missingSandbox: true, code: managererrors.ErrorUnavailable},
 		{name: "recorded sandbox missing", missingSandbox: true, recordedIdentity: true, code: managererrors.ErrorConflict},
 		{name: "version removed", missingVersion: true, code: managererrors.ErrorNotFound},
@@ -344,8 +354,17 @@ func TestTemplateUploadCancellationAndFence(t *testing.T) {
 			v, box, pod := uploadTestObjects()
 			runtimeURL, _ := testutils.NewInitRecorder(t, nil)
 			box.Annotations[api.AnnotationRuntimeURL] = runtimeURL
-			if tt.pending {
+			if tt.pending != "" {
 				box.Status.Conditions = nil
+				box.Status.PodInfo = api.PodInfo{}
+				pod.Status.Phase = corev1.PodPending
+				if tt.pending == "Unschedulable" {
+					pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: tt.pending}}
+				} else {
+					pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+						State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: tt.pending, Message: "private registry detail"}},
+					}}
+				}
 			}
 			if tt.recordedIdentity {
 				v.Annotations[sandboxtemplate.ExecutionIdentityAnnotation] = `{"sandboxUID":"original-sandbox","podUID":"original-pod"}`
@@ -407,7 +426,7 @@ func TestTemplateUploadCancellationAndFence(t *testing.T) {
 			if tt.canceled {
 				cancel()
 			}
-			_, err := i.initializeBuildUpload(ctx, templateBuildFromVersion(v), "test-token")
+			_, err := i.initializeBuildUpload(ctx, v, "test-token")
 			if tt.code == "" {
 				require.NoError(t, err)
 				return
@@ -416,6 +435,14 @@ func TestTemplateUploadCancellationAndFence(t *testing.T) {
 			if tt.code == managererrors.ErrorUnavailable {
 				require.Error(t, ctx.Err())
 				assert.ErrorIs(t, err, ctx.Err())
+				if tt.pending != "" {
+					assert.ErrorContains(t, err, "Pending")
+					assert.ErrorContains(t, err, tt.pending)
+					assert.NotContains(t, err.Error(), "private registry detail")
+				}
+				if tt.missingSandbox {
+					assert.ErrorContains(t, err, "Sandbox not created")
+				}
 			}
 		})
 	}
@@ -431,11 +458,11 @@ func TestTemplateUploadConcurrentProbes(t *testing.T) {
 	defer cancel()
 	start := make(chan struct{})
 	errs := make(chan error, 2)
-	build := templateBuildFromVersion(v)
+	draft := v.DeepCopy()
 	for _, token := range []string{"first-test-token", "second-test-token"} {
 		go func() {
 			<-start
-			_, err := i.initializeBuildUpload(ctx, build, token)
+			_, err := i.initializeBuildUpload(ctx, draft, token)
 			errs <- err
 		}()
 	}
@@ -500,7 +527,7 @@ func TestTemplateUploadRuntimeTLS(t *testing.T) {
 			createUploadTestObjects(t, c, v, box, pod)
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			_, err := i.initializeBuildUpload(ctx, templateBuildFromVersion(v), "tls-test-token")
+			_, err := i.initializeBuildUpload(ctx, v, "tls-test-token")
 			require.NoError(t, err)
 			assert.True(t, called.Load(), "runtime must receive the initialization request")
 		})

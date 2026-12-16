@@ -34,6 +34,9 @@ const (
 	ErrorUnavailable   = ErrorCode("Unavailable")
 )
 
+// ErrTemplateCacheUnavailable identifies a missing template cache without exposing backend errors.
+var ErrTemplateCacheUnavailable = NewError(ErrorUnavailable, "template cache unavailable")
+
 type Error struct {
 	Code    ErrorCode
 	Message string

@@ -58,43 +58,33 @@ func (i *Infra) ListTemplateBuilds(ctx context.Context, namespace, name string) 
 // DeleteTemplateBuild requests foreground deletion of the selected Version.
 // Delivered Sandboxes and external SandboxSets are not owned by this Version.
 func (i *Infra) DeleteTemplateBuild(ctx context.Context, build infra.TemplateBuild) error {
+	key := client.ObjectKey{Namespace: build.Namespace, Name: build.BuildID}
 	c := i.Cache.GetClient()
-	return retryBuildMutation(ctx, templateCacheBackoff, "delete", build.BuildID, func(ctx context.Context) error {
+	err := retryBuildConflict(ctx, templateCacheBackoff, func(ctx context.Context) error {
 		version := &v1alpha1.SandboxTemplate{}
-		if err := c.Get(ctx, client.ObjectKey{Namespace: build.Namespace, Name: build.BuildID}, version); err != nil {
+		if err := c.Get(ctx, key, version); err != nil {
 			return client.IgnoreNotFound(err)
 		}
 		if string(version.UID) != build.UID {
-			return managererrors.NewError(managererrors.ErrorConflict, "template build %s was replaced", build.BuildID)
+			return managererrors.NewError(managererrors.ErrorConflict, "template build %s was replaced", key.Name)
 		}
 		if version.DeletionTimestamp != nil {
 			return nil
 		}
-		return requestBuildDeletion(ctx, c, version, "delete")
+		preconditions := client.Preconditions{UID: &version.UID, ResourceVersion: &version.ResourceVersion}
+		if err := c.Delete(ctx, version, preconditions, client.PropagationPolicy(metav1.DeletePropagationForeground)); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		klog.FromContext(ctx).Info("template build deletion accepted", "operation", "delete", "namespace", version.Namespace, "template", version.Labels[v1alpha1.LabelTemplateName], "buildID", version.Name)
+		return nil
 	})
-}
-
-// retryBuildMutation retries Kubernetes optimistic-lock conflicts, not business
-// conflicts. The caller owns identity, lifecycle and NotFound handling.
-func retryBuildMutation(ctx context.Context, backoff wait.Backoff, operation, buildID string, mutate func(context.Context) error) error {
-	err := retryBuildConflict(ctx, backoff, mutate)
 	if err != nil {
-		return templateError(err, "%s template build %s", operation, buildID)
+		return templateError(err, "delete template build %s", key.Name)
 	}
 	return nil
 }
 
-// requestBuildDeletion submits the same UID/RV-fenced foreground deletion for
-// both explicit deletion and supersession. The caller revalidates eligibility.
-func requestBuildDeletion(ctx context.Context, c client.Client, version *v1alpha1.SandboxTemplate, operation string) error {
-	uid, rv := version.UID, version.ResourceVersion
-	if err := c.Delete(ctx, version, client.Preconditions{UID: &uid, ResourceVersion: &rv}, client.PropagationPolicy(metav1.DeletePropagationForeground)); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	klog.FromContext(ctx).Info("template build deletion accepted", "operation", operation, "namespace", version.Namespace, "template", version.Labels[v1alpha1.LabelTemplateName], "buildID", version.Name)
-	return nil
-}
-
+// Retry Kubernetes optimistic-lock conflicts, preserving the last conflict on exhaustion.
 func retryBuildConflict(ctx context.Context, backoff wait.Backoff, mutate func(context.Context) error) error {
 	var lastConflict error
 	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {

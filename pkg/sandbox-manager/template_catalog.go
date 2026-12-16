@@ -25,27 +25,38 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
 
+// TemplateEntry projects one template name in the catalog. Build is the
+// default Ready Build (or the latest Build when none is Ready). LatestBuild
+// independently tracks the newest Build, and CreatedAt is the oldest visible Build time.
+type TemplateEntry struct {
+	Build       infra.TemplateBuild
+	LatestBuild infra.TemplateBuild
+	CreatedAt   time.Time
+	BuildCount  int
+}
+
 // ListTemplateCatalog includes groups that have not yet produced a Ready Build.
-func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace string) ([]infra.TemplateEntry, error) {
+func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace string) ([]TemplateEntry, error) {
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
 	builds, err := m.infra.ListTemplateBuilds(ctx, namespace, "")
 	if err != nil {
 		return nil, err
 	}
-	groups := make(map[[2]string]infra.TemplateEntry)
+	entries := make([]TemplateEntry, 0)
+	groups := make(map[[2]string]int)
 	for _, build := range builds {
 		if build.Deleting || build.Name == "" {
 			continue
 		}
 		key := [2]string{build.Namespace, build.Name}
-		entry := groups[key]
-		addCatalogBuild(&entry, build)
-		groups[key] = entry
-	}
-	entries := make([]infra.TemplateEntry, 0, len(groups))
-	for _, entry := range groups {
-		entries = append(entries, entry)
+		index, ok := groups[key]
+		if !ok {
+			index = len(entries)
+			groups[key] = index
+			entries = append(entries, TemplateEntry{})
+		}
+		addCatalogBuild(&entries[index], build)
 	}
 	sort.Slice(entries, func(a, b int) bool {
 		if entries[a].Build.Name != entries[b].Build.Name {
@@ -56,7 +67,7 @@ func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace stri
 	return entries, nil
 }
 
-func addCatalogBuild(entry *infra.TemplateEntry, build infra.TemplateBuild) {
+func addCatalogBuild(entry *TemplateEntry, build infra.TemplateBuild) {
 	if entry.BuildCount == 0 || catalogBuildPreferred(build, entry.Build) {
 		entry.Build = build
 	}
@@ -81,7 +92,7 @@ func catalogBuildPreferred(candidate, current infra.TemplateBuild) bool {
 }
 
 // GetCatalogEntry summarizes the visible Builds of a template, including unready Builds.
-func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, namespace, name string) (*infra.TemplateEntry, error) {
+func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, namespace, name string) (*TemplateEntry, error) {
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
 	if namespace == "" || name == "" {
@@ -91,7 +102,7 @@ func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, nam
 	if err != nil {
 		return nil, err
 	}
-	var entry infra.TemplateEntry
+	var entry TemplateEntry
 	for _, build := range builds {
 		if !build.Deleting {
 			addCatalogBuild(&entry, build)
@@ -124,7 +135,6 @@ func catalogBuildSelection(builds []infra.TemplateBuild, id string, includeDelet
 			selected = append(selected, build)
 		}
 	}
-	sort.Slice(selected, func(a, b int) bool { return selected[a].BuildID < selected[b].BuildID })
 	return selected
 }
 
@@ -167,6 +177,7 @@ func (m *SandboxManager) DeleteCatalogTemplate(ctx context.Context, poolNamespac
 	if conflict, err := m.checkTemplateNameConflict(ctx, poolNamespace, id); err != nil {
 		return conflict, err
 	}
+	sort.Slice(selected, func(a, b int) bool { return selected[a].BuildID < selected[b].BuildID })
 	for _, build := range selected {
 		if err := m.infra.DeleteTemplateBuild(ctx, build); err != nil {
 			return true, err

@@ -126,6 +126,8 @@ type TemplateBuild struct {
 	Deliverable bool
 	Phase       string
 	Message     string
+	// LastTransitionTime is the timestamp of the observed build condition.
+	LastTransitionTime time.Time
 	// CheckpointID restores a captured Build and is empty for a static definition.
 	CheckpointID string
 	// Deleting reports that Kubernetes deletion has been requested.
@@ -141,16 +143,6 @@ type TemplateBuild struct {
 	ProjectionValid bool
 }
 
-// TemplateEntry projects one template name in the catalog. Build is the
-// default Ready Build (or the latest Build when none is Ready). LatestBuild
-// independently tracks the newest Build, and CreatedAt is the oldest visible Build time.
-type TemplateEntry struct {
-	Build       TemplateBuild
-	LatestBuild TemplateBuild
-	CreatedAt   time.Time
-	BuildCount  int
-}
-
 type CreateTemplateBuildOptions struct {
 	Namespace string
 	Name      string
@@ -158,14 +150,6 @@ type CreateTemplateBuildOptions struct {
 	CPUCount  int64
 	MemoryMB  int64
 	Runtimes  []string
-}
-
-// SupersedeTemplateBuildsOptions identifies the template name's older unsubmitted Builds to delete.
-type SupersedeTemplateBuildsOptions struct {
-	Namespace string
-	Name      string
-	// KeepBuildID identifies the reservation; only Drafts strictly older than it are superseded.
-	KeepBuildID string
 }
 
 type GetTemplateBuildOptions struct {

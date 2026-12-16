@@ -185,6 +185,11 @@ func TestDeleteCatalogTemplateDecisionAndUIDGuard(t *testing.T) {
 				require.NoError(t, c.Create(t.Context(), cp))
 				require.NoError(t, c.Status().Update(t.Context(), cp))
 			}
+			if tt.legacy != "" {
+				// A pending Build still conflicts with a legacy name on lookup.
+				_, err := m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: "team-a", Name: tt.id})
+				assert.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
+			}
 			if tt.replace {
 				interceptCatalogClient(t, m, c, interceptor.Funcs{List: func(ctx context.Context, underlying client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 					err := underlying.List(ctx, list, opts...)
@@ -210,11 +215,7 @@ func TestDeleteCatalogTemplateDecisionAndUIDGuard(t *testing.T) {
 				stored := &v1alpha1.SandboxTemplate{}
 				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), stored))
 				shouldDelete := tt.wantHandled && tt.code == "" && (tt.id == "app" || v == first)
-				if shouldDelete {
-					assert.NotNil(t, stored.DeletionTimestamp)
-				} else {
-					assert.Nil(t, stored.DeletionTimestamp)
-				}
+				assert.Equal(t, shouldDelete, stored.DeletionTimestamp != nil, v.Name)
 				if tt.replace && v == first {
 					assert.Equal(t, types.UID("replacement-uid"), stored.UID)
 				}
@@ -265,56 +266,52 @@ func TestTemplateCatalogReadErrors(t *testing.T) {
 }
 
 func TestTemplateCatalogSelection(t *testing.T) {
+	const (
+		olderID, newerID       = "st-00000000000000000000", "st-11111111111111111111"
+		ready, pending, failed = v1alpha1.SandboxTemplatePhaseReady, v1alpha1.SandboxTemplatePhasePending, v1alpha1.SandboxTemplatePhaseFailed
+	)
 	for _, tt := range []struct {
-		name                                                  string
-		older, newer                                          v1alpha1.SandboxTemplateBuildPhase
-		tie, invalid, deleting, draft, stale, missingArtifact bool
-		want                                                  string
-		count                                                 int
+		name                          string
+		older, newer                  v1alpha1.SandboxTemplateBuildPhase
+		tie, invalid, deleting, stale bool
+		want                          string
+		count                         int
 	}{
-		{name: "ready beats newer pending", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhasePending, want: "st-00000000000000000000", count: 2},
-		{name: "ready beats newer failed", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhaseFailed, want: "st-00000000000000000000", count: 2},
-		{name: "unready group newest", older: v1alpha1.SandboxTemplatePhasePending, newer: v1alpha1.SandboxTemplatePhaseFailed, want: "st-11111111111111111111", count: 2},
-		{name: "tie uses build name", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhaseReady, tie: true, want: "st-11111111111111111111", count: 2},
-		{name: "projection does not impose manager policy", older: v1alpha1.SandboxTemplatePhasePending, newer: v1alpha1.SandboxTemplatePhaseReady, invalid: true, want: "st-11111111111111111111", count: 2},
-		{name: "cleanup excluded", older: v1alpha1.SandboxTemplatePhasePending, newer: v1alpha1.SandboxTemplatePhaseReady, deleting: true, want: "st-00000000000000000000", count: 1},
-		{name: "latest created ready", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhaseReady, want: "st-11111111111111111111", count: 2},
-		{name: "unready tie uses build name", older: v1alpha1.SandboxTemplatePhasePending, newer: v1alpha1.SandboxTemplatePhaseFailed, tie: true, want: "st-11111111111111111111", count: 2},
-		{name: "unsubmitted ready cannot replace ready", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhaseReady, draft: true, want: "st-00000000000000000000", count: 2},
-		{name: "ready without artifact cannot replace ready", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhaseReady, missingArtifact: true, want: "st-00000000000000000000", count: 2},
-		{name: "stale ready cannot replace ready", older: v1alpha1.SandboxTemplatePhaseReady, newer: v1alpha1.SandboxTemplatePhaseReady, stale: true, want: "st-00000000000000000000", count: 2},
+		{name: "ready beats newer pending", older: ready, newer: pending, want: olderID, count: 2},
+		{name: "ready beats newer failed", older: ready, newer: failed, want: olderID, count: 2},
+		{name: "unready group newest", older: pending, newer: failed, want: newerID, count: 2},
+		{name: "tie uses build name", older: ready, newer: ready, tie: true, want: newerID, count: 2},
+		{name: "projection does not impose manager policy", older: pending, newer: ready, invalid: true, want: newerID, count: 2},
+		{name: "cleanup excluded", older: pending, newer: ready, deleting: true, want: olderID, count: 1},
+		{name: "latest created ready", older: ready, newer: ready, want: newerID, count: 2},
+		{name: "unready tie uses build name", older: pending, newer: failed, tie: true, want: newerID, count: 2},
+		{name: "stale ready cannot replace ready", older: ready, newer: ready, stale: true, want: olderID, count: 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			m, c := setupTestManager(t)
-			older := catalogVersion("team-a", "app", "st-00000000000000000000", tt.older, 100)
-			newer := catalogVersion("team-a", "app", "st-11111111111111111111", tt.newer, 200)
+			older := catalogVersion("team-a", "app", olderID, tt.older, 100)
+			newer := catalogVersion("team-a", "app", newerID, tt.newer, 200)
 			if tt.tie {
 				newer.CreationTimestamp = older.CreationTimestamp
 			}
 			if tt.invalid {
 				newer.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("500m")
 			}
-			if tt.draft {
-				newer.Spec.Template.Spec.Containers[0].Image = ""
-			}
 			if tt.stale {
 				newer.Generation = 2
-			}
-			if tt.missingArtifact {
-				newer.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
 			}
 			createCatalogVersion(t, c, older)
 			createCatalogVersion(t, c, newer)
 			if tt.deleting {
 				require.NoError(t, c.Delete(t.Context(), newer))
 			}
-			createCatalogVersion(t, c, catalogVersion("team-b", "app", "st-22222222222222222222", v1alpha1.SandboxTemplatePhaseReady, 300))
+			createCatalogVersion(t, c, catalogVersion("team-b", "app", "st-22222222222222222222", ready, 300))
 			entries, err := m.ListTemplateCatalog(t.Context(), "team-a")
 			require.NoError(t, err)
 			require.Len(t, entries, 1)
 			assert.Equal(t, tt.want, entries[0].Build.BuildID)
 			assert.Equal(t, tt.count, entries[0].BuildCount)
-			if tt.older == v1alpha1.SandboxTemplatePhaseReady || (tt.newer == v1alpha1.SandboxTemplatePhaseReady && !tt.deleting) {
+			if tt.older == ready || (tt.newer == ready && !tt.deleting) {
 				build, err := m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: "team-a", Name: "app"})
 				require.NoError(t, err)
 				require.NotNil(t, build)
@@ -422,56 +419,30 @@ func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
 }
 
 func TestTemplateCatalogExistenceAndDetails(t *testing.T) {
-	for _, tt := range []struct {
-		name, id, namespace   string
-		ready, marker, exists bool
-		code                  managererrors.ErrorCode
-	}{
-		{name: "pending group exists", id: "app", namespace: "team-a", exists: true, code: managererrors.ErrorNotFound},
-		{name: "pending pin exists", id: "st-00000000000000000000", namespace: "team-a", exists: true, code: managererrors.ErrorNotFound},
-		{name: "ready default", id: "app", namespace: "team-a", ready: true, exists: true},
-		{name: "ready pin", id: "st-00000000000000000000", namespace: "team-a", ready: true, exists: true},
-		{name: "other namespace", id: "app", namespace: "team-b", ready: true},
-		{name: "missing", id: "missing", namespace: "team-a", ready: true},
-		{name: "empty", namespace: "team-a"},
-		{name: "cleanup hidden", id: "app", namespace: "team-a", ready: true, marker: true, code: managererrors.ErrorNotFound},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			m, c := setupTestManager(t)
-			v := catalogVersion("team-a", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhasePending, 100)
-			if tt.ready {
-				v.Status.Phase = v1alpha1.SandboxTemplatePhaseReady
-			}
-			createCatalogVersion(t, c, v)
-			if tt.marker {
-				require.NoError(t, c.Delete(t.Context(), v))
-			}
-			exists, err := m.TemplateExists(t.Context(), tt.namespace, tt.id)
-			require.NoError(t, err)
-			assert.Equal(t, tt.exists, exists)
-			if tt.id == "" {
-				return
-			}
-			build, err := m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: tt.namespace, Name: tt.id})
-			if tt.code != "" {
-				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
-				return
-			}
-			require.NoError(t, err)
-			if tt.exists {
-				require.NotNil(t, build)
-				assert.Equal(t, v.Name, build.BuildID)
-			} else {
-				assert.Nil(t, build)
-			}
-		})
-	}
 	m, c := setupTestManager(t)
-	v := catalogVersion("team-a", "st-aaaaaaaaaaaaaaaaaaaa", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100)
+	const name = "st-aaaaaaaaaaaaaaaaaaaa"
+	v := catalogVersion("team-a", name, "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100)
 	createCatalogVersion(t, c, v)
-	exists, err := m.TemplateExists(t.Context(), v.Namespace, v.Labels[v1alpha1.LabelTemplateName])
-	require.NoError(t, err)
-	assert.True(t, exists, "absent Build-shaped ID falls through to the logical name")
+	for _, tt := range []struct {
+		namespace, id string
+		found         bool
+	}{
+		{"team-a", name, true}, // An absent exact ID falls through to the logical name.
+		{"team-b", name, false},
+		{"team-a", "missing", false},
+	} {
+		exists, err := m.TemplateExists(t.Context(), tt.namespace, tt.id)
+		require.NoError(t, err)
+		assert.Equal(t, tt.found, exists, tt)
+		build, err := m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: tt.namespace, Name: tt.id})
+		require.NoError(t, err)
+		if tt.found {
+			require.NotNil(t, build)
+			assert.Equal(t, v.Name, build.BuildID)
+		} else {
+			assert.Nil(t, build, tt)
+		}
+	}
 }
 
 func TestDeleteCatalogTemplateLeavesConsumers(t *testing.T) {

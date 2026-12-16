@@ -27,12 +27,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/api/v1alpha1"
@@ -41,24 +42,53 @@ import (
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
 	"github.com/openkruise/agents/pkg/utils"
+	testutils "github.com/openkruise/agents/test/utils"
 )
+
+func setupTemplateAPI(t *testing.T) (*Controller, client.Client) {
+	t.Helper()
+	sc, c, cleanup := Setup(t)
+	t.Cleanup(cleanup)
+	return sc, c
+}
+
+func assertTemplateError(t *testing.T, err *web.ApiError, code int) {
+	t.Helper()
+	require.NotNil(t, err)
+	assert.Equal(t, code, err.Code)
+}
+
+func serveTemplateRequest(mux http.Handler, method, path, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set(models.HeaderApiKey, InitKey)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	return w
+}
 
 func TestTemplateBuildValidation(t *testing.T) {
 	t.Run("headers", func(t *testing.T) {
 		tests := []struct {
 			name                  string
 			headers               http.Header
-			runtime               string
+			runtimes              []string
 			acceleration, invalid bool
 		}{
-			{name: "empty"}, {name: "ordinary ignored", headers: http.Header{"Content-Type": []string{"application/json"}}}, {name: "runtime", headers: http.Header{"X-E2b-Kruise-Runtime": []string{"custom.example"}}, runtime: "custom.example"}, {name: "acceleration true", headers: http.Header{"X-E2b-Kruise-Image-Acceleration": []string{"true"}}, acceleration: true}, {name: "acceleration false", headers: http.Header{"X-E2b-Kruise-Image-Acceleration": []string{"false"}}}, {name: "runtime invalid", headers: http.Header{"X-E2b-Kruise-Runtime": []string{"INVALID"}}, invalid: true}, {name: "boolean invalid", headers: http.Header{"X-E2b-Kruise-Image-Acceleration": []string{"1"}}, invalid: true}, {name: "unsupported", headers: http.Header{"X-E2b-Kruise-Unknown": []string{"1"}}, invalid: true}, {name: "duplicate", headers: http.Header{"X-E2b-Kruise-Runtime": []string{"custom", "custom"}}, invalid: true},
+			{name: "empty"},
+			{name: "ordinary ignored", headers: http.Header{"Content-Type": {"application/json"}}},
+			{name: "runtime", headers: http.Header{"X-E2b-Kruise-Runtime": {"custom.example"}}, runtimes: []string{"custom.example"}},
+			{name: "acceleration true", headers: http.Header{"X-E2b-Kruise-Image-Acceleration": {"true"}}, acceleration: true},
+			{name: "acceleration false", headers: http.Header{"X-E2b-Kruise-Image-Acceleration": {"false"}}},
+			{name: "runtime invalid", headers: http.Header{"X-E2b-Kruise-Runtime": {"INVALID"}}, invalid: true},
+			{name: "boolean invalid", headers: http.Header{"X-E2b-Kruise-Image-Acceleration": {"1"}}, invalid: true},
+			{name: "unsupported", headers: http.Header{"X-E2b-Kruise-Unknown": {"1"}}, invalid: true},
+			{name: "duplicate", headers: http.Header{"X-E2b-Kruise-Runtime": {"custom", "custom"}}, invalid: true},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -66,16 +96,11 @@ func TestTemplateBuildValidation(t *testing.T) {
 				r.Header = tt.headers
 				rt, acc, err := templateBuildHeaders(r)
 				if tt.invalid {
-					require.NotNil(t, err)
-					assert.Equal(t, 400, err.Code)
+					assertTemplateError(t, err, 400)
 				} else {
 					require.Nil(t, err)
 					assert.Equal(t, tt.acceleration, acc)
-					if tt.runtime != "" {
-						assert.Equal(t, []string{tt.runtime}, rt)
-					} else {
-						assert.Empty(t, rt)
-					}
+					assert.Equal(t, tt.runtimes, rt)
 				}
 			})
 		}
@@ -85,8 +110,7 @@ func TestTemplateBuildValidation(t *testing.T) {
 			t.Run(tt.value, func(t *testing.T) {
 				got, err := templateName(tt.value)
 				if tt.want == "" {
-					require.NotNil(t, err)
-					assert.Equal(t, 400, err.Code)
+					assertTemplateError(t, err, 400)
 				} else {
 					require.Nil(t, err)
 					assert.Equal(t, tt.want, got)
@@ -95,18 +119,10 @@ func TestTemplateBuildValidation(t *testing.T) {
 		}
 	})
 	t.Run("queries", func(t *testing.T) {
-		for _, tt := range []struct {
-			raw   string
-			valid bool
-		}{{"", true}, {"level=debug&logsOffset=0&limit=100", true}, {"level=info&limit=0", true}, {"level=warn", true}, {"level=error", true}, {"level=trace", false}, {"limit=101", false}, {"limit=-1", false}, {"limit=no", false}, {"logsOffset=-1", false}, {"other=1", false}, {"limit=1&limit=2", false}, {"x=%zz", false}, {"limit=9223372036854775808", false}} {
-			t.Run(tt.raw, func(t *testing.T) {
-				err := templateStatusQuery(tt.raw)
-				if tt.valid {
-					assert.Nil(t, err)
-				} else {
-					require.NotNil(t, err)
-					assert.Equal(t, 400, err.Code)
-				}
+		for _, raw := range []string{"level=trace", "limit=101", "limit=-1", "limit=no", "logsOffset=-1", "other=1", "limit=1&limit=2", "x=%zz", "limit=9223372036854775808"} {
+			t.Run(raw, func(t *testing.T) {
+				_, err := templateStatusQuery(raw)
+				assertTemplateError(t, err, 400)
 			})
 		}
 	})
@@ -135,8 +151,7 @@ func TestTemplateBuildValidation(t *testing.T) {
 }
 
 func TestTemplateBuildHandlerRejections(t *testing.T) {
-	sc, _, cleanup := Setup(t)
-	defer cleanup()
+	sc, _ := setupTemplateAPI(t)
 	for _, handler := range []string{"reserve", "submit", "status", "upload"} {
 		t.Run(handler, func(t *testing.T) {
 			assertRejection := func(r *http.Request, code int, message string) {
@@ -152,8 +167,7 @@ func TestTemplateBuildHandlerRejections(t *testing.T) {
 				case "upload":
 					_, e = sc.GetTemplateFileUpload(r)
 				}
-				require.NotNil(t, e)
-				assert.Equal(t, code, e.Code)
+				assertTemplateError(t, e, code)
 				assert.Equal(t, message, e.Message)
 			}
 			pathValues := map[string]string{"templateID": "app", "buildID": "missing"}
@@ -169,8 +183,7 @@ func TestTemplateBuildHandlerRejections(t *testing.T) {
 	}{{"alias", map[string]any{"name": "app", "alias": "alias"}}, {"teamID", map[string]any{"name": "app", "teamID": "team"}}, {"disk", map[string]any{"name": "app", "minFreeDiskMb": 1}}, {"tag", map[string]any{"name": "app", "tags": []string{"latest"}}}, {"tags", map[string]any{"name": "app", "tags": []string{"default", "default"}}}, {"zero cpu", map[string]any{"name": "app", "cpuCount": 0}}, {"negative memory", map[string]any{"name": "app", "memoryMB": -1}}, {"memory overflow", map[string]any{"name": "app", "memoryMB": int64(1 << 43)}}, {"invalid name", map[string]any{"name": "tags"}}, {"reserved aliases name", map[string]any{"name": "aliases"}}, {"unknown", map[string]any{"name": "app", "unknown": true}}} {
 		t.Run("reserve "+tt.name, func(t *testing.T) {
 			_, e := sc.ReserveTemplate(NewRequest(t, nil, tt.body, nil, adminTestUser()))
-			require.NotNil(t, e)
-			assert.Equal(t, 400, e.Code)
+			assertTemplateError(t, e, 400)
 		})
 	}
 	for _, tt := range []struct {
@@ -179,8 +192,7 @@ func TestTemplateBuildHandlerRejections(t *testing.T) {
 	}{{"from template", map[string]any{"fromTemplate": "base"}}, {"start", map[string]any{"fromImage": "busybox:1", "startCmd": "start"}}, {"ready", map[string]any{"fromImage": "busybox:1", "readyCmd": "ready"}}, {"no base", map[string]any{}}, {"unknown", map[string]any{"unknown": 1}}, {"bad step", map[string]any{"fromImage": "busybox:1", "steps": []map[string]any{{"type": "UNKNOWN"}}}}} {
 		t.Run("submit "+tt.name, func(t *testing.T) {
 			_, e := sc.SubmitTemplate(NewRequest(t, nil, tt.body, map[string]string{"templateID": "app", "buildID": "missing"}, adminTestUser()))
-			require.NotNil(t, e)
-			assert.Equal(t, 400, e.Code)
+			assertTemplateError(t, e, 400)
 		})
 	}
 	for _, tt := range []struct {
@@ -191,23 +203,17 @@ func TestTemplateBuildHandlerRejections(t *testing.T) {
 			r := NewRequest(t, nil, nil, map[string]string{"templateID": tt.template, "buildID": "missing"}, adminTestUser())
 			r.URL.RawQuery = tt.query
 			_, e := sc.GetTemplateBuildStatus(r)
-			require.NotNil(t, e)
-			assert.Equal(t, tt.code, e.Code)
+			assertTemplateError(t, e, tt.code)
 		})
 	}
 }
 
 func TestTemplateBuildRoutesAndLifecycle(t *testing.T) {
-	sc, c, cleanup := Setup(t)
-	defer cleanup()
+	sc, c := setupTemplateAPI(t)
 	for _, prefix := range []string{"", adapters.CustomPrefix + "/api"} {
 		t.Run(prefix, func(t *testing.T) {
 			invoke := func(method, path, body string) *httptest.ResponseRecorder {
-				r := httptest.NewRequest(method, prefix+path, strings.NewReader(body))
-				r.Header.Set(models.HeaderApiKey, InitKey)
-				w := httptest.NewRecorder()
-				sc.mux.ServeHTTP(w, r)
-				return w
+				return serveTemplateRequest(sc.mux, method, prefix+path, body)
 			}
 			w := invoke(http.MethodPost, "/v3/templates", `{"name":"app:default","tags":["default"]}`)
 			require.Equal(t, 202, w.Code, w.Body.String())
@@ -226,38 +232,25 @@ func TestTemplateBuildRoutesAndLifecycle(t *testing.T) {
 			require.NoError(t, c.Get(t.Context(), key, v))
 			assert.Equal(t, int64(1), v.Spec.Template.Spec.Containers[0].Resources.Requests.Cpu().Value())
 			assert.Equal(t, int64(1024*1024*1024), v.Spec.Template.Spec.Containers[0].Resources.Requests.Memory().Value())
-			retiredID := "st-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:20]
-			retired := newCatalogFixture(t, c, key.Namespace, reservation.TemplateID, retiredID, v1alpha1.SandboxTemplatePhasePending, 0, func(v *v1alpha1.SandboxTemplate) {
-				v.Spec.Template.Spec.Containers[0].Image = ""
-			})
-			require.NoError(t, c.Delete(t.Context(), retired))
-			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(retired), retired))
-			require.NotNil(t, retired.DeletionTimestamp)
 			w = invoke(http.MethodPost, "/v2/templates/app/builds/st-short", `{"fromImage":"busybox:1.37"}`)
 			assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 			w = invoke(http.MethodGet, "/templates/app/builds/st-short/status", "")
 			assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
-			// Status and submission both hide a retired Draft during and after cleanup.
-			for _, unavailableID := range []string{retiredID, "st-00000000000000000000"} {
-				w = invoke(http.MethodGet, "/templates/app/builds/"+unavailableID+"/status", "")
-				assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
-				w = invoke(http.MethodPost, "/v2/templates/app/builds/"+unavailableID, `{"fromImage":"busybox:1.37"}`)
-				assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
-			}
+			w = invoke(http.MethodGet, "/templates/app/builds/st-00000000000000000000/status", "")
+			assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 			statusPath := "/templates/app/builds/" + id + "/status"
 			w = invoke(http.MethodGet, statusPath, "")
 			require.Equal(t, 200, w.Code, w.Body.String())
 			var status models.TemplateBuildInfo
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &status))
 			assert.Equal(t, "waiting", status.Status)
-			w = invoke(http.MethodPost, "/v2/templates/app/builds/"+id, `{"fromImage":"busybox:1.37"}`)
-			require.Equal(t, 202, w.Code, w.Body.String())
-			assert.Zero(t, w.Body.Len())
+			for range 2 { // Identical retries are idempotent.
+				w = invoke(http.MethodPost, "/v2/templates/app/builds/"+id, `{"fromImage":"busybox:1.37"}`)
+				require.Equal(t, 202, w.Code, w.Body.String())
+				assert.Zero(t, w.Body.Len())
+			}
 			require.NoError(t, c.Get(t.Context(), key, v))
 			assert.Equal(t, "busybox:1.37", v.Spec.Template.Spec.Containers[0].Image)
-			w = invoke(http.MethodPost, "/v2/templates/app/builds/"+id, `{"fromImage":"busybox:1.37"}`)
-			require.Equal(t, 202, w.Code, w.Body.String())
-			assert.Zero(t, w.Body.Len())
 			w = invoke(http.MethodPost, "/v2/templates/app/builds/"+id, `{"fromImage":"busybox:other"}`)
 			assert.Equal(t, 409, w.Code)
 			w = invoke(http.MethodPost, "/v2/templates/"+id+"/builds/"+id, `{"fromImage":"busybox:1.37"}`)
@@ -273,14 +266,30 @@ func TestTemplateBuildRoutesAndLifecycle(t *testing.T) {
 				if tt.stale {
 					v.Status.ObservedGeneration = v.Generation - 1
 				}
-				v.Status.Conditions = []metav1.Condition{{Type: v1alpha1.SandboxTemplateConditionBuildReady, Message: "build diagnostic"}}
+				transition := time.Unix(1700000000, 0).UTC()
+				v.Status.Conditions = []metav1.Condition{{
+					Type: v1alpha1.SandboxTemplateConditionBuildReady, Message: "build diagnostic",
+					LastTransitionTime: metav1.NewTime(transition),
+				}}
 				require.NoError(t, c.Status().Update(t.Context(), v))
 				w = invoke(http.MethodGet, statusPath+"?level=info&logsOffset=0&limit=100", "")
 				require.Equal(t, 200, w.Code, w.Body.String())
 				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &status))
 				assert.Equal(t, tt.want, status.Status)
-				assert.NotNil(t, status.Logs)
-				assert.NotNil(t, status.LogEntries)
+				assert.Equal(t, []string{}, status.Logs)
+				if tt.stale || tt.want == "error" {
+					assert.Equal(t, []models.TemplateBuildLogEntry{}, status.LogEntries)
+				} else {
+					assert.Equal(t, []models.TemplateBuildLogEntry{{Level: "info", Message: "build diagnostic", Timestamp: transition}}, status.LogEntries)
+				}
+				if tt.want == "building" {
+					for _, query := range []string{"limit=0", "logsOffset=1", "level=warn", "level=error"} {
+						w = invoke(http.MethodGet, statusPath+"?"+query, "")
+						require.Equal(t, http.StatusOK, w.Code)
+						require.NoError(t, json.Unmarshal(w.Body.Bytes(), &status))
+						assert.Equal(t, []models.TemplateBuildLogEntry{}, status.LogEntries, query)
+					}
+				}
 				if tt.want == "error" {
 					require.NotNil(t, status.Reason)
 					assert.Equal(t, "build diagnostic", status.Reason.Message)
@@ -292,8 +301,7 @@ func TestTemplateBuildRoutesAndLifecycle(t *testing.T) {
 }
 
 func TestTemplateBuildCustomResourcesAndRecipe(t *testing.T) {
-	sc, c, cleanup := Setup(t)
-	defer cleanup()
+	sc, c := setupTemplateAPI(t)
 	r := NewRequest(t, nil, map[string]any{"name": "custom", "cpuCount": 2, "memoryMB": 2048}, nil, adminTestUser())
 	r.Header.Set("X-E2b-Kruise-Runtime", "custom-runtime")
 	resp, e := sc.ReserveTemplate(r)
@@ -324,15 +332,14 @@ func TestTemplateBuildCustomResourcesAndRecipe(t *testing.T) {
 	assert.Equal(t, []string{v1alpha1.PersistentContentFilesystem}, v.Spec.PersistentContents)
 	r = NewRequest(t, nil, map[string]any{"fromImage": "busybox:1.37"}, map[string]string{"templateID": "tags", "buildID": id}, adminTestUser())
 	_, e = sc.SubmitTemplate(r)
-	require.NotNil(t, e)
-	assert.Equal(t, 400, e.Code)
+	assertTemplateError(t, e, 400)
 	r = NewRequest(t, nil, map[string]any{"fromImage": "busybox:1.37"}, map[string]string{"templateID": "other", "buildID": id}, adminTestUser())
 	_, e = sc.SubmitTemplate(r)
-	require.NotNil(t, e)
-	assert.Equal(t, 404, e.Code)
+	assertTemplateError(t, e, 404)
 }
 
 func TestTemplateBuildAPIError(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	for _, tt := range []struct {
 		code   managererrors.ErrorCode
 		status int
@@ -340,38 +347,34 @@ func TestTemplateBuildAPIError(t *testing.T) {
 	}{{managererrors.ErrorBadRequest, 400, true}, {managererrors.ErrorConflict, 409, true}, {managererrors.ErrorNotFound, 404, true}, {managererrors.ErrorNotAllowed, 403, false}, {managererrors.ErrorUnavailable, 503, false}, {managererrors.ErrorInternal, 500, false}, {managererrors.ErrorUnknown, 500, false}} {
 		t.Run(string(tt.code), func(t *testing.T) {
 			err := managererrors.NewError(tt.code, "private diagnostic")
-			api := templateAPIError(t.Context(), err)
+			api := templateAPIError(r, "default", "app", err)
 			assert.Equal(t, tt.status, api.Code)
 			if tt.expose {
 				assert.Equal(t, err.Error(), api.Message)
+			} else if tt.status == http.StatusServiceUnavailable {
+				assert.Equal(t, "template service temporarily unavailable", api.Message)
 			} else {
 				assert.Equal(t, "template operation failed", api.Message)
 			}
 		})
 	}
-	assert.Equal(t, 500, templateAPIError(t.Context(), errors.New("untyped")).Code)
+	assert.Equal(t, 500, templateAPIError(r, "default", "app", errors.New("untyped")).Code)
+	assert.Equal(t, "template cache unavailable", templateAPIError(r, "default", "app", managererrors.ErrTemplateCacheUnavailable).Message)
+	var line string
+	logger := funcr.NewJSON(func(msg string) { line = msg }, funcr.Options{})
+	r = r.WithContext(klog.NewContext(t.Context(), logger))
+	r.SetPathValue("buildID", "st-example")
+	timeout := managererrors.WrapError(managererrors.ErrorUnavailable, context.DeadlineExceeded, "private diagnostic")
+	assert.Equal(t, "template operation timed out", templateAPIError(r, "default", "app", timeout).Message)
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal([]byte(line), &fields))
+	assert.Equal(t, "default", fields["namespace"])
+	assert.Equal(t, "app", fields["template"])
+	assert.Equal(t, "st-example", fields["buildID"])
 }
 
 func TestTemplateBuildCreateDispatch(t *testing.T) {
-	var initRequests []config.InitRuntimeOptions
-	var initMu sync.Mutex
-	snapshotInit := func() []config.InitRuntimeOptions {
-		initMu.Lock()
-		defer initMu.Unlock()
-		return append([]config.InitRuntimeOptions(nil), initRequests...)
-	}
-	runtimeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var opts config.InitRuntimeOptions
-		if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
-			w.WriteHeader(400)
-			return
-		}
-		initMu.Lock()
-		initRequests = append(initRequests, opts)
-		initMu.Unlock()
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer runtimeServer.Close()
+	runtimeURL, snapshotInit := testutils.NewInitRecorder(t, nil)
 	var mockMu sync.Mutex
 	var currentMock *controllers.MockManager
 	original := sandboxcr.DefaultCreateSandbox
@@ -381,7 +384,7 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 			sbx.Name = sbx.GenerateName + uuid.NewString()[:8]
 		}
 		sbx.UID = types.UID(uuid.NewString())
-		sbx.Annotations[v1alpha1.AnnotationRuntimeURL] = runtimeServer.URL
+		sbx.Annotations[v1alpha1.AnnotationRuntimeURL] = runtimeURL
 		created, err := original(ctx, sbx, c)
 		if err != nil {
 			return nil, err
@@ -415,31 +418,26 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sc, c, cleanup := Setup(t)
-			defer cleanup()
+			sc, c := setupTemplateAPI(t)
 			mockMu.Lock()
 			currentMock = sc.manager.GetInfra().GetCache().(*cachetest.Cache).GetMockManager()
 			mockMu.Unlock()
-			v := &v1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: "sandbox-system", Name: "st-01234567890123456789", UID: "version-uid", CreationTimestamp: metav1.NewTime(time.Unix(100, 0)), Labels: map[string]string{v1alpha1.LabelTemplateName: "app", "scope": "manager"}}, Spec: v1alpha1.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "business", Image: "busybox:1.37"}}}}}, Status: v1alpha1.SandboxTemplateStatus{Phase: v1alpha1.SandboxTemplatePhaseReady}}
-			if tt.pending {
-				v.Status.Phase = v1alpha1.SandboxTemplatePhasePending
-			}
-			if tt.captured {
-				v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "cp-id"}}
-			}
-			require.NoError(t, c.Create(t.Context(), v))
-			require.NoError(t, c.Status().Update(t.Context(), v))
+			v := newCatalogFixture(t, c, "sandbox-system", "app", "st-01234567890123456789", v1alpha1.SandboxTemplatePhaseReady, 100, func(v *v1alpha1.SandboxTemplate) {
+				v.Labels["scope"] = "manager"
+				if tt.pending {
+					v.Status.Phase = v1alpha1.SandboxTemplatePhasePending
+				}
+				if tt.captured {
+					v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "cp-id"}}
+				}
+			})
 			if tt.captured {
 				cp := &v1alpha1.Checkpoint{ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: "artifact", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(v, v1alpha1.SandboxTemplateControllerKind)}}, Status: v1alpha1.CheckpointStatus{Phase: v1alpha1.CheckpointSucceeded, CheckpointId: "cp-id"}}
 				require.NoError(t, c.Create(t.Context(), cp))
 				require.NoError(t, c.Status().Update(t.Context(), cp))
 			}
 			if tt.ambiguous {
-				require.NoError(t, c.Create(t.Context(), &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Namespace: "sandbox-system", Name: "app"}}))
-				require.Eventually(t, func() bool {
-					has, err := sc.manager.GetInfra().HasTemplate(t.Context(), infra.HasTemplateOptions{Name: "app"})
-					return err == nil && has
-				}, time.Second, 5*time.Millisecond)
+				defer CreateSandboxPool(t, sc, "app", 0, CreateSandboxPoolOptions{Namespace: v.Namespace})()
 			}
 			id := "app:default"
 			if tt.pin {
@@ -457,8 +455,7 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 				"allow_internet_access": false,
 			}, nil, adminTestUser()))
 			if tt.status != 201 {
-				require.NotNil(t, e)
-				assert.Equal(t, tt.status, e.Code)
+				assertTemplateError(t, e, tt.status)
 				return
 			}
 			require.Nil(t, e)

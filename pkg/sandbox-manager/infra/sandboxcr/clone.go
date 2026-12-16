@@ -287,40 +287,13 @@ func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxO
 	start := time.Now()
 
 	if opts.TemplateBuild != nil {
-		// Ready Versions publish the exact Checkpoint resource name.
-		build := opts.TemplateBuild
-		if opts.Namespace != build.Namespace || opts.CheckPointID != build.CheckpointID || build.CheckpointID == "" {
-			return nil, nil, metrics, managererrors.NewError(managererrors.ErrorBadRequest, "clone options do not match the resolved template Build")
-		}
-		c := cache.GetClient()
-		version, err := getPinnedReadyVersion(ctx, c, build)
+		version, cp, err := getTemplateBuildCheckpoint(ctx, cache.GetClient(), opts)
 		if err != nil {
-			return nil, nil, metrics, err
-		}
-		if len(version.Status.Artifacts) != 1 || version.Status.Artifacts[0].Name == "" {
-			return nil, nil, metrics, managererrors.NewError(managererrors.ErrorNotFound, "template build %s has no checkpoint artifact", build.BuildID)
-		}
-		cp := &v1alpha1.Checkpoint{}
-		key := client.ObjectKey{Namespace: version.Namespace, Name: version.Status.Artifacts[0].Name}
-		err = c.Get(ctx, key, cp)
-		if apierrors.IsNotFound(err) {
-			err = wait.ExponentialBackoffWithContext(ctx, templateCacheBackoff, func(ctx context.Context) (bool, error) {
-				getErr := c.Get(ctx, key, cp)
-				return getErr == nil, client.IgnoreNotFound(getErr)
-			})
-			if wait.Interrupted(err) && ctx.Err() == nil {
-				err = apierrors.NewNotFound(v1alpha1.GroupVersion.WithResource("checkpoints").GroupResource(), key.Name)
-			}
-		}
-		if err != nil {
-			return nil, nil, metrics, templateError(err, "get template build checkpoint %s", key.Name)
-		}
-		if err := validateTemplateBuildCheckpoint(version, build, cp); err != nil {
 			return nil, nil, metrics, err
 		}
 		metrics.GetTemplate = time.Since(start)
 		metrics.Total += metrics.GetTemplate
-		log.Info("template build checkpoint found", "buildID", build.BuildID, "template", klog.KObj(version), "checkpoint", klog.KObj(cp), "cost", metrics.GetTemplate)
+		log.Info("template build checkpoint found", "buildID", opts.TemplateBuild.BuildID, "template", klog.KObj(version), "checkpoint", klog.KObj(cp), "cost", metrics.GetTemplate)
 		return version, cp, metrics, nil
 	}
 

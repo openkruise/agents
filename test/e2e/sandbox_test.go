@@ -25,12 +25,14 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
@@ -451,6 +453,17 @@ var _ = Describe("Sandbox", func() {
 			defer func() {
 				_ = k8sClient.Delete(ctx, quota)
 			}()
+
+			By("Waiting for admission to enforce the pod quota")
+			probe := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "quota-probe", Namespace: namespace},
+				Spec:       sandbox.Spec.Template.Spec,
+			}
+			Eventually(func(g Gomega) {
+				err := k8sClient.Create(ctx, probe.DeepCopy(), client.DryRunAll)
+				g.Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected quota denial, got %v", err)
+				g.Expect(err.Error()).To(ContainSubstring(quota.Name))
+			}, 30*time.Second, 500*time.Millisecond).Should(Succeed())
 
 			By("Creating a new Sandbox")
 			Expect(k8sClient.Create(ctx, sandbox)).To(Succeed())

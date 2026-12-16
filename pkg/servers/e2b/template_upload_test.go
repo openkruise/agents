@@ -97,8 +97,7 @@ func TestBuildRecipeUploadCopy(t *testing.T) {
 			req.Steps = append(req.Steps, models.TemplateStep{Type: "COPY", Args: tt.args, FilesHash: filesHash, Force: true, ForceUpload: true}, runStep("echo next"))
 			converted, apiErr := convertBuildRecipe(req)
 			if tt.invalid {
-				require.NotNil(t, apiErr)
-				assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+				assertTemplateError(t, apiErr, http.StatusBadRequest)
 				assert.Nil(t, converted)
 				return
 			}
@@ -140,8 +139,7 @@ func TestBuildRecipeUploadEnvironmentSize(t *testing.T) {
 			}
 			converted, apiErr := convertBuildRecipe(req)
 			if tt.invalid {
-				require.NotNil(t, apiErr)
-				assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+				assertTemplateError(t, apiErr, http.StatusBadRequest)
 				assert.Nil(t, converted)
 				return
 			}
@@ -171,9 +169,7 @@ func TestTemplateUploadSDKUserFlow(t *testing.T) {
 		{name: "customized direct HTTPS", prefix: adapters.CustomPrefix + "/api", scheme: "https", directTLS: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			sc, _, cleanup := Setup(t)
-			defer cleanup()
-			c := getTestCRClient(sc)
+			sc, c := setupTemplateAPI(t)
 			runtimeURL, requests := testutils.NewInitRecorder(t, nil)
 			mux := sc.mux
 			if tt.authDisabled {
@@ -309,8 +305,7 @@ func TestTemplateUploadSDKUserFlow(t *testing.T) {
 }
 
 func TestTemplateUploadRouteValidation(t *testing.T) {
-	sc, _, cleanup := Setup(t)
-	defer cleanup()
+	sc, _ := setupTemplateAPI(t)
 	hash := strings.Repeat("a", 64)
 	for _, tt := range []struct {
 		name, id, hash, query, scheme, key string

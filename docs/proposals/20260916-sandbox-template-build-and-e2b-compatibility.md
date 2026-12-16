@@ -72,8 +72,8 @@ does:
 
 One way to picture it: the template name is the name of a dish, and each
 build is one attempt to cook that dish. Many attempts can run at the same
-time. Attempts never overwrite each other, but starting a new attempt
-retires same-name attempts that were never submitted: they are deleted.
+time. A new attempt blocks uploads and submission for strictly older
+drafts of the same name. Submitted attempts remain independent.
 When someone orders the dish, the kitchen serves the newest attempt that
 finished successfully.
 
@@ -88,7 +88,7 @@ Every term below is used many times. Each has exactly one meaning here.
 | **Version** | One `SandboxTemplate` custom resource. It stores one build: the definition and the result. Its `metadata.name` is B. |
 | **Build Sandbox** | The private work sandbox of one Version. Uploads land here and steps run here. Users never see it in their sandbox lists. |
 | **Draft** | A reserved Version that has not been submitted yet. Nonterminal Drafts expire after the build timeout, 30 minutes by default; failed Drafts are retained as failure records. |
-| **Superseded** | Retired by deletion because a newer reservation of the same name arrived. Only unsubmitted Builds can be superseded. The newest unsubmitted Build is the active one. |
+| **Superseded** | An older Draft that cannot accept uploads or submission because a newer same-name Version exists. |
 | **Steps** | The build instructions: `RUN`, `COPY`, `ENV`, `USER`, `WORKDIR`. |
 | **Checkpoint** | A saved copy of the Build Sandbox's filesystem, taken after the steps finish. |
 | **Ready** | The build succeeded and can be used to create sandboxes. |
@@ -109,9 +109,8 @@ Every term below is used many times. Each has exactly one meaning here.
    templateID is T. Kubernetes UIDs stay internal.
 3. One reservation creates one fresh Version B carrying label T. The build
    controller materializes its Version-owned placeholder Build Sandbox.
-   Concurrent reservations for
-   the same namespace and T succeed as independent Versions. The newest
-   reservation supersedes the name's unsubmitted Builds.
+   Concurrent reservations for the same namespace and T create independent
+   Versions. A reservation supersedes strictly older active Drafts.
 4. A reservation may declare free-form tags; `name:tag` addresses them
    later. File uploads land in the active Build's `/blobs` emptyDir
    through the gateway. Submission completes the reserved Version in
@@ -152,8 +151,8 @@ It does not own, read, or create any name-level resource.
 
 1. `from_template`, private image-registry credentials, `minFreeDiskMb`,
    start and ready commands, and team-qualified names.
-2. Build logs. They stay empty sequences; durable logs and pagination come
-   later.
+2. Durable build logs and log history. The status endpoint reports only
+   the current Build condition.
 3. Custom Template APIs, warm pools, companion SandboxSets, explicit
    rebuild APIs, and picking historical Builds. A namespace-scoped group
    may freely hold multiple independent Versions meanwhile.
@@ -502,26 +501,22 @@ of this state lives on the Version itself; nothing is kept elsewhere.
 | Initializing | The build controller observed the same-named Build Sandbox, whatever side created it. The Draft is waiting for upload and submission. |
 | Building | Accepted work is executing, or capture is pending. |
 | Ready | Every declared operation completed, and the required artifact and the accepted Version definition were verified. |
-| Failed | Terminal. A confirmed nonzero exit, a timeout, identity loss, an unknown in-flight execution result, or supersession by a newer same-name reservation. Commands are never replayed. The Version remains an immutable failure record after owned-resource cleanup, including when it has no submitted image. |
+| Failed | Terminal. A confirmed nonzero exit, a timeout, identity loss, or an unknown in-flight execution result. Commands are never replayed. The Version remains an immutable failure record after owned-resource cleanup, including when it has no submitted image. |
 | Cleanup marked | Not a new phase. The Kubernetes deletion timestamp marks the Version: owned resources are released by ownerReference garbage collection while any in-flight execution stops at its next step boundary. Blocking of uploads, submissions, queries, and consumption for that Version is protocol-layer behavior; the label never gates the group. |
 
 1. A failed reservation returns an error; no successful Build response is
    returned. Every reservation creates a fresh B. Requests are not
    deduplicated by namespace and T. A missing Version is not recovered.
-2. **Supersession.** A newer reservation of the same name supersedes the
-   name's unsubmitted Builds. The reserve use case requests each older
-   Draft's deletion before returning, with UID and resourceVersion
-   preconditions fencing replacement and a concurrent submission; the
-   ownerReference garbage collection releases its placeholder Sandbox.
-   Submitted, Building, Ready, and Failed Builds are never superseded.
-   No group-wide lock is held. Concurrent reservations converge on the
-   newest-created unsubmitted Build as the name's active Build. A
-   superseded holder finds out on its next interaction: build status and
-   submission report not found, and new uploads resolve to the newer
-   active Draft. Submission enforces the same rule itself: it declines
-   an unsubmitted Build that is not the name's newest-created
-   unsubmitted Build. So a superseded Draft cannot be finalized even if
-   its deletion lagged.
+2. **Supersession.** Upload and first submission compare creation
+   timestamps across all observed Versions of the same namespace and
+   template name. A strictly newer Version blocks an older Draft even
+   after the newer Version is submitted, fails, or starts deleting.
+   Ties permit submission by Build ID. Submitted Builds retain their
+   idempotent retries and Ready Builds remain deliverable.
+   Reservation does not delete siblings. Superseded Drafts currently
+   rely on normal controller expiry. Until the controller reclaims them
+   promptly, removing the last newer Version before an older Draft
+   expires can make that Draft eligible again.
 3. Submission preserves the caller's image tag or digest without registry
    access and finalizes the same Version once. A retry whose normalized
    definition equals the accepted Spec succeeds. A different input returns
@@ -556,7 +551,7 @@ selects a Build.
 | Reserve | POST `/v3/templates` | 202 with T/B and metadata. |
 | Probe COPY input | GET `/templates/{T}/files/{hash}` | 201 with `present: false`, the upload `url`, and the Build Sandbox runtime token in `headers.X-Access-Token`. |
 | Submit | POST `/v2/templates/{B or T}/builds/{B}` | Empty 202. |
-| Build status | GET `/templates/{B or T}/builds/{B}/status` | 200 with status, the requested templateID, B, empty logs, and a sanitized failure reason when applicable. |
+| Build status | GET `/templates/{B or T}/builds/{B}/status` | 200 with status, the requested templateID, B, the current progress entry when available, and a sanitized failure reason when applicable. |
 | Alias/existence | GET `/templates/aliases/{alias}` | 200 for a nonempty namespace-scoped Version group, or 404 when empty. Existence does not imply Ready. |
 | Assign tags | POST `/templates/tags` | 201 with the assigned tags and the target Build. |
 | Remove tags | DELETE `/templates/tags` | 204 after removing the named tags from every holder. |
@@ -652,9 +647,8 @@ Content-Type: application/json
    the caller's namespace with `LabelTemplateName: T`, the requested
    resources, runtimes, and tags. The build controller creates the Version-owned
    Build Sandbox. Concurrent requests for the same namespace and T create
-   distinct Versions with no shared reservation record. The newest
-   reservation requests the deletion of the name's strictly older active
-   Drafts. Equal creation timestamps do not supersede each other.
+   distinct Versions with no shared reservation record. Reservation
+   returns without scanning or deleting older Versions.
    Reconciliation never creates or recreates a Version.
 2. Reservation returns 202 with T/B after the Draft is stored. The upload
    probe waits for the controller to materialize the Build Sandbox. A lost
@@ -676,11 +670,10 @@ Content-Type: application/json
    opaque SDK key. It is not recomputed from the body, and it is not
    compared with an ETag, MD5, or content digest.
 2. Each archive is stored at `/blobs/{filesHash}.tar.gz` in the active
-   Build's emptyDir. A probe resolves T to the name's newest-created
-   unsubmitted, non-deleting Version in the caller's namespace. The
-   target must still be an active Draft. If several active Drafts share
-   the newest creation timestamp, the probe returns 409 rather than
-   choosing one by its random Build ID. No cross-Build cache hit is
+   Build's emptyDir. A probe requires exactly one active Draft at the
+   latest creation timestamp for T in the caller's namespace. If the
+   group exists but has no such Draft or several are tied, the probe
+   returns 409. No cross-Build cache hit is
    claimed, and successful probes return `present: false`.
 3. The URL identifies the Build route and the blob key. The probe uses
    the same authentication as reservation and submission. When API Key
@@ -757,7 +750,7 @@ Content-Type: application/json
 | Draft / Building | Build status reports waiting or building, never Ready. |
 | Ready | Status reports ready. Details use the existing required E2B fields and resource projection. |
 | Failed | Status reports error with a sanitized reason and, where available, the confirmed failed-step index. |
-| Superseded Build | After deletion, status and submission return 404. While deletion lags, submission returns 409. New probes resolve T to the active Draft. |
+| Superseded Draft | Status remains waiting and submission returns 409 until deletion starts. Then both return 404. Upload probes never fall back past a newer observed Version. |
 | No Ready Version during creation | The same create-path not-found response as a missing template. |
 | Ambiguous resource name, or changed submitted input | 409. |
 | Malformed Build ID | Submission returns 400. Status returns 404. Neither operation waits for the cache. |
@@ -772,7 +765,11 @@ A newer Pending or Failed build never replaces an older Ready Version. A
 `name:tag` address resolves the same way, restricted to that tag's
 holders.
 
-`logs` and `logEntries` stay `[]`. BuildInfo carries T/B, name/alias, and
+The deprecated `logs` field stays `[]`. For a non-failed Build, `logEntries`
+can contain one info entry with the current Build condition message and
+its transition time. A nonzero `logsOffset`, a zero `limit`, or a `warn` or
+`error` level suppresses it. Read offset zero to refresh the snapshot.
+Failed Builds keep their diagnostic in `reason.message`. BuildInfo carries T/B, name/alias, and
 default tags — never CR status, artifact identifiers, or runtime
 credentials. Pool and legacy Checkpoint responses keep their existing
 `envdVersion` of `0.1.1`. Build groups advertise `0.2.10`. List entries

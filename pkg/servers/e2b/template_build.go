@@ -19,6 +19,7 @@ package e2b
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -84,7 +85,7 @@ func (sc *Controller) ReserveTemplate(r *http.Request) (web.ApiResponse[models.T
 		Namespace: namespace, Name: name, CPUCount: int64(cpu), MemoryMB: int64(memory), Runtimes: runtimes,
 	})
 	if err != nil {
-		return response, templateAPIError(r.Context(), err)
+		return response, templateAPIError(r, namespace, name, err)
 	}
 	return web.ApiResponse[models.TemplateRequestResponseV3]{Code: http.StatusAccepted, Body: models.TemplateRequestResponseV3{
 		TemplateID: name, BuildID: buildID, Public: false, Names: []string{name}, Tags: []string{defaultTag}, Aliases: []string{},
@@ -121,7 +122,7 @@ func (sc *Controller) GetTemplateFileUpload(r *http.Request) (web.ApiResponse[mo
 	}
 	sandboxID, accessToken, err := sc.manager.PrepareTemplateUpload(r.Context(), namespace, name)
 	if err != nil {
-		return response, templateAPIError(r.Context(), err)
+		return response, templateAPIError(r, namespace, name, err)
 	}
 	address := sc.adapter.ChooseAdapter(r.URL.Path).GetSandboxAddress(domain, sandboxID, utils.RuntimePort)
 	endpoint, err := url.Parse(scheme + "://" + address + "/files")
@@ -157,7 +158,7 @@ func (sc *Controller) SubmitTemplate(r *http.Request) (web.ApiResponse[struct{}]
 		Namespace: namespace, Name: name, BuildID: r.PathValue("buildID"),
 		Image: recipe.Image, Steps: recipe.Steps, AccelerateArtifacts: acceleration, Runtimes: runtimes,
 	}); err != nil {
-		return response, templateAPIError(r.Context(), err)
+		return response, templateAPIError(r, namespace, name, err)
 	}
 	return web.ApiResponse[struct{}]{Code: http.StatusAccepted, EmptyBody: true}, nil
 }
@@ -168,7 +169,8 @@ func (sc *Controller) GetTemplateBuildStatus(r *http.Request) (web.ApiResponse[m
 	if apiErr != nil {
 		return response, apiErr
 	}
-	if apiErr := templateStatusQuery(r.URL.RawQuery); apiErr != nil {
+	progress, apiErr := templateStatusQuery(r.URL.RawQuery)
+	if apiErr != nil {
 		return response, apiErr
 	}
 	name, apiErr := templateName(r.PathValue("templateID"))
@@ -180,11 +182,15 @@ func (sc *Controller) GetTemplateBuildStatus(r *http.Request) (web.ApiResponse[m
 		Namespace: namespace, Name: name, BuildID: buildID,
 	})
 	if err != nil {
-		return response, templateAPIError(r.Context(), err)
+		return response, templateAPIError(r, namespace, name, err)
 	}
 	body := models.TemplateBuildInfo{TemplateID: name, BuildID: build.BuildID, Status: catalogBuildStatus(build), Logs: []string{}, LogEntries: []models.TemplateBuildLogEntry{}}
 	if body.Status == buildStatusError {
 		body.Reason = &models.TemplateBuildFailReason{Message: build.Message, LogEntries: []models.TemplateBuildLogEntry{}}
+	} else if progress && build.Message != "" && !build.LastTransitionTime.IsZero() {
+		body.LogEntries = append(body.LogEntries, models.TemplateBuildLogEntry{
+			Level: "info", Message: build.Message, Timestamp: build.LastTransitionTime.UTC(),
+		})
 	}
 	return web.ApiResponse[models.TemplateBuildInfo]{Code: http.StatusOK, Body: body}, nil
 }
@@ -279,58 +285,67 @@ func decodeTemplateRequest(r *http.Request, target any) *web.ApiError {
 	return nil
 }
 
-func templateStatusQuery(raw string) *web.ApiError {
+// The current Build condition is a single info entry at offset zero.
+// The SDK advances logsOffset after every returned entry, including on its final poll.
+func templateStatusQuery(raw string) (bool, *web.ApiError) {
 	query, apiErr := parseTemplateQuery(raw, "build status", "level", "logsOffset", limitQuery)
 	if apiErr != nil {
-		return apiErr
+		return false, apiErr
 	}
+	progress := true
 	for name, values := range query {
 		if name == "level" {
 			switch values[0] {
-			case "debug", "info", "warn", "error":
-				continue
+			case "debug", "info":
+			case "warn", "error":
+				progress = false
 			default:
-				return badRequest("level must be debug, info, warn, or error")
+				return false, badRequest("level must be debug, info, warn, or error")
 			}
+			continue
 		}
 		value, err := strconv.ParseInt(values[0], 10, 64)
 		if err != nil {
-			return badRequest("query %s must be an integer", name)
+			return false, badRequest("query %s must be an integer", name)
 		}
-		switch name {
-		case "logsOffset":
+		if name == "logsOffset" {
 			if value < 0 {
-				return badRequest("logsOffset must not be negative")
+				return false, badRequest("logsOffset must not be negative")
 			}
-		case limitQuery:
+			progress = progress && value == 0
+		} else {
 			if value < 0 || value > 100 {
-				return badRequest("limit must be between 0 and 100")
+				return false, badRequest("limit must be between 0 and 100")
 			}
+			progress = progress && value > 0
 		}
 	}
-	return nil
+	return progress, nil
 }
 
-func templateAPIError(ctx context.Context, err error) *web.ApiError {
-	code := http.StatusInternalServerError
+func templateAPIError(r *http.Request, namespace, name string, err error) *web.ApiError {
+	code, message := http.StatusInternalServerError, "template operation failed"
 	switch managererrors.GetErrCode(err) {
 	case managererrors.ErrorBadRequest:
-		code = http.StatusBadRequest
+		code, message = http.StatusBadRequest, err.Error()
 	case managererrors.ErrorConflict:
-		code = http.StatusConflict
+		code, message = http.StatusConflict, err.Error()
 	case managererrors.ErrorNotFound:
-		code = http.StatusNotFound
+		code, message = http.StatusNotFound, err.Error()
 	case managererrors.ErrorNotAllowed:
 		code = http.StatusForbidden
 	case managererrors.ErrorUnavailable:
-		code = http.StatusServiceUnavailable
+		code, message = http.StatusServiceUnavailable, "template service temporarily unavailable"
+		if errors.Is(err, managererrors.ErrTemplateCacheUnavailable) {
+			message = "template cache unavailable"
+		}
 	}
 	if code >= http.StatusInternalServerError {
-		klog.FromContext(ctx).Error(err, "template operation failed", "statusCode", code)
-	}
-	message := "template operation failed"
-	if code == http.StatusBadRequest || code == http.StatusConflict || code == http.StatusNotFound {
-		message = err.Error()
+		if errors.Is(err, context.DeadlineExceeded) {
+			message = "template operation timed out"
+		}
+		klog.FromContext(r.Context()).Error(err, "template operation failed", "statusCode", code,
+			"namespace", namespace, "template", name, "buildID", r.PathValue("buildID"))
 	}
 	return &web.ApiError{Code: code, Message: message}
 }

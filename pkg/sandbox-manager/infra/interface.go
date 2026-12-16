@@ -274,10 +274,6 @@ type Infrastructure interface {
 	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions) (Sandbox, ClaimMetrics, error)
 	CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (Sandbox, CloneMetrics, error)
 	CreateTemplateBuild(ctx context.Context, opts CreateTemplateBuildOptions) error
-	// SupersedeTemplateBuilds requests the deletion of active Drafts created
-	// strictly before KeepBuildID under the same template name; the
-	// ownerReference garbage collection releases their build sandboxes.
-	SupersedeTemplateBuilds(ctx context.Context, opts SupersedeTemplateBuildsOptions) error
 	GetTemplateBuild(ctx context.Context, opts GetTemplateBuildOptions) (TemplateBuild, error)
 	SubmitTemplateBuild(ctx context.Context, opts SubmitTemplateBuildOptions) error
 	// FindReadyTemplateBuild looks up one Build by ID. It returns nil for an

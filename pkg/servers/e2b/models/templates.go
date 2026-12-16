@@ -152,7 +152,7 @@ type TemplateBuildInfo struct {
 	Reason     *TemplateBuildFailReason `json:"reason,omitempty"`
 }
 
-// TemplateBuildLogEntry is one persisted Build log entry.
+// TemplateBuildLogEntry describes a structured Build status message.
 type TemplateBuildLogEntry struct {
 	Timestamp time.Time `json:"timestamp"`
 	Message   string    `json:"message"`
