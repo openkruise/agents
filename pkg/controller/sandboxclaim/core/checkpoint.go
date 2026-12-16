@@ -378,7 +378,7 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 		return nil, fmt.Errorf("%w: checkpoint clones with a runtime cannot skip new identity initialization", ErrInvalidClaimSpec)
 	}
 	if hasRuntime {
-		raw, err := json.Marshal(runtimeconfig.InitRuntimeOptions{EnvVars: request.EnvVars, AccessToken: token})
+		raw, err := json.Marshal(runtimeconfig.InitRuntimeOptions{EnvVars: request.EnvVars, AccessToken: token}) // #nosec G117 -- the init annotation is the designated persistence for the runtime access token
 		if err != nil {
 			return nil, fmt.Errorf("encode clone init request: %w", err)
 		}
