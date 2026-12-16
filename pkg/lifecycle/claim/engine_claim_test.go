@@ -123,7 +123,7 @@ func TestClearFailedSandboxIgnoresNilSandbox(t *testing.T) {
 }
 
 func TestClearFailedSandboxDeletionOutcome(t *testing.T) {
-	resource := v1alpha1.GroupVersion.WithResource("sandboxes").GroupResource()
+	resource := v1alpha1.Resource("sandboxes")
 	tests := []struct {
 		name        string
 		deleteErr   error
@@ -136,12 +136,21 @@ func TestClearFailedSandboxDeletionOutcome(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			uid := types.UID("original")
+			obj := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sandbox", UID: uid, ResourceVersion: "10"}}
+			key := client.ObjectKeyFromObject(obj)
+			deleteCalls := 0
 			fc := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
-				Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+				Delete: func(_ context.Context, _ client.WithWatch, target client.Object, opts ...client.DeleteOption) error {
+					deleteCalls++
+					require.Equal(t, key, client.ObjectKeyFromObject(target))
+					conditions := (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions
+					require.NotNil(t, conditions)
+					require.Equal(t, &uid, conditions.UID)
+					require.Nil(t, conditions.ResourceVersion)
 					return tt.deleteErr
 				},
 			}).Build()
-			obj := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sandbox", UID: "original"}}
 			sandbox := NewSandbox(obj, &apiReaderOverrideCache{client: fc})
 			var released []string
 			admission := &SandboxAdmission{
@@ -153,6 +162,7 @@ func TestClearFailedSandboxDeletionOutcome(t *testing.T) {
 			}
 			failure := RetriableError{Message: "runtime initialization failed"}
 			err := ClearFailedSandbox(t.Context(), sandbox, failure, ptr.To(time.Duration(0)), admission, "original-allocation")
+			require.Equal(t, 1, deleteCalls)
 			if tt.wantRelease {
 				require.Equal(t, []string{"original-allocation"}, released)
 				require.ErrorIs(t, err, failure)

@@ -280,52 +280,10 @@ func TestSandbox_RefreshFuncKeepsCachedFieldsReadOnly(t *testing.T) {
 	assert.Equal(t, before, cached, "runtime post-processing must not mutate informer fields")
 }
 
-func TestVerifySandboxIdentity(t *testing.T) {
-	tests := []struct {
-		name     string
-		original types.UID
-		observed types.UID
-		wantErr  error
-	}{
-		{name: "same instance", original: "original", observed: "original"},
-		{name: "replacement", original: "original", observed: "replacement", wantErr: ErrSandboxIdentityChanged},
-		{name: "original UID unavailable", observed: "observed"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			original := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{UID: tt.original}}
-			observed := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{UID: tt.observed}}
-			require.ErrorIs(t, VerifySandboxIdentity(original, observed), tt.wantErr)
-		})
-	}
-}
-
-func TestSandboxKillProtectsReplacement(t *testing.T) {
-	original := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "default", UID: "original", ResourceVersion: "10"}}
-	replacement := original.DeepCopy()
-	replacement.UID = "replacement"
-	replacement.ResourceVersion = "20"
-	scheme := k8sruntime.NewScheme()
-	require.NoError(t, v1alpha1.AddToScheme(scheme))
-	deletes := 0
-	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(replacement).WithInterceptorFuncs(interceptor.Funcs{
-		Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-			// The fake client enforces resourceVersion but needs help enforcing UID.
-			deletes++
-			options := (&client.DeleteOptions{}).ApplyOptions(opts)
-			require.NotNil(t, options.Preconditions)
-			require.Equal(t, &original.UID, options.Preconditions.UID)
-			require.Nil(t, options.Preconditions.ResourceVersion)
-			return apierrors.NewConflict(v1alpha1.Resource("sandboxes"), obj.GetName(), errors.New("UID mismatch"))
-		},
-	}).Build()
-	sandbox := NewSandbox(original, &apiReaderOverrideCache{client: fc})
-
-	require.True(t, apierrors.IsConflict(sandbox.Kill(t.Context())))
-	require.Equal(t, 1, deletes)
-	remaining := &v1alpha1.Sandbox{}
-	require.NoError(t, fc.Get(t.Context(), client.ObjectKeyFromObject(original), remaining))
-	require.Equal(t, replacement.UID, remaining.UID)
+func TestVerifySandboxIdentityAllowsMissingOriginalUID(t *testing.T) {
+	original := &v1alpha1.Sandbox{}
+	observed := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{UID: "observed"}}
+	require.NoError(t, VerifySandboxIdentity(original, observed))
 }
 
 func TestSandboxRetryUpdateRejectsReplacementAfterConflict(t *testing.T) {
