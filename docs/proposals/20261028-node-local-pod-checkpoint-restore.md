@@ -391,7 +391,10 @@ Enabling the feature in a cluster is three independent steps: label the nodes
 whose runtime implements `CheckpointPod`, deploy the DaemonSet from
 `config/sandbox-daemon`, and set `--checkpoint-id-annotation-key` on the
 controller once a runtime can consume the annotation. A Sandbox only uses any of
-it by selecting `PauseStrategy: Hibernate`.
+it by selecting `PauseStrategy: Hibernate`. The shipped DaemonSet does not select
+on that label: which nodes run the daemon is a deployment decision, so labelling
+a node does not by itself place a daemon there, and the operator ensures the two
+agree.
 
 The shared storage mode additionally requires mounting the shared filesystem on
 every labelled node, setting `--shared-storage` on the daemon, switching the
