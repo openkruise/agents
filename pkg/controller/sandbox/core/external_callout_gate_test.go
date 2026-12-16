@@ -17,7 +17,16 @@ limitations under the License.
 package core
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -175,7 +184,7 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 			var calls atomic.Int32
 			var mu sync.Mutex
 			var bodies []externalgate.Request
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv, caPEM := newGateTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				var body externalgate.Request
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -196,15 +205,16 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 					w.Write([]byte(`false}`))
 				}
 			}))
-			defer srv.Close()
 
 			var reg *externalgate.Registry
 			if !tt.nilRegistry {
 				var err error
 				reg, err = externalgate.NewRegistry([]externalgate.Adapter{{
-					Name:     adapterName,
-					Endpoint: srv.URL + "/api/v1/notify",
-					Timeout:  5 * time.Second,
+					Name:       adapterName,
+					Endpoint:   srv.URL + "/api/v1/notify",
+					Timeout:    5 * time.Second,
+					CACertPEM:  caPEM,
+					ServerName: "127.0.0.1",
 				}}, externalgate.DefaultMaxInflight, externalgate.DefaultTimeout, nil)
 				require.NoError(t, err)
 			}
@@ -234,4 +244,54 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// newGateTLSServer builds a self-signed CA and server certificate for
+// 127.0.0.1 so gate wiring tests can construct a strict https adapter.
+func newGateTLSServer(t *testing.T, handler http.Handler) (*httptest.Server, []byte) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "gate-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "gate-test-server"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
+	require.NoError(t, err)
+	srvKeyDER, err := x509.MarshalECPrivateKey(srvKey)
+	require.NoError(t, err)
+	cert, err := tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srvDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: srvKeyDER}),
+	)
+	require.NoError(t, err)
+
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv, caPEM
 }
