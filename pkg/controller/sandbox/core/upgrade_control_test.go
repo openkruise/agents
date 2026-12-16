@@ -71,6 +71,7 @@ func newUpgradeTestSandbox(lifecycle *agentsv1alpha1.SandboxLifecycle, upgradePo
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-sandbox",
 			Namespace: "default",
+			UID:       types.UID("sandbox-uid-001"),
 			Annotations: map[string]string{
 				agentsv1alpha1.AnnotationRuntimeURL:         "http://10.0.0.1:49983",
 				agentsv1alpha1.AnnotationRuntimeAccessToken: "test-token",
@@ -102,6 +103,15 @@ func newRunningPod() *corev1.Pod {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-sandbox",
 			Namespace: "default",
+			UID:       types.UID("test-pod-uid"),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
+				Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
+				Name:               "test-sandbox",
+				UID:                types.UID("sandbox-uid-001"),
+				Controller:         ptr.To(true),
+				BlockOwnerDeletion: ptr.To(true),
+			}},
 			Labels: map[string]string{
 				agentsv1alpha1.PodLabelTemplateHash: "old-revision",
 			},
@@ -1437,6 +1447,122 @@ func TestPerformRecreateUpgrade_ContainerStatuses(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEnsureSandboxUpgraded_BoundPodNameDifferentFromSandbox(t *testing.T) {
+	newBoundPod := func() *corev1.Pod {
+		p := newRunningPod()
+		p.Name = "bound-pod"
+		p.UID = types.UID("bound-pod-uid")
+		p.Labels[agentsv1alpha1.PodLabelTemplateHash] = "new-revision"
+		p.Spec.NodeName = "node-1"
+		p.Status.PodIP = "10.0.0.2"
+		return p
+	}
+	tests := []struct {
+		name        string
+		box         func() *agentsv1alpha1.Sandbox
+		withCPIndex bool
+		existingCPs func(*agentsv1alpha1.Sandbox) []client.Object
+	}{
+		{
+			name: "Recreate",
+			box: func() *agentsv1alpha1.Sandbox {
+				return newUpgradeTestSandbox(nil, nil)
+			},
+		},
+		{
+			name:        "CheckpointRestore",
+			withCPIndex: true,
+			box: func() *agentsv1alpha1.Sandbox {
+				return newCheckpointRestoreSandbox(nil)
+			},
+			existingCPs: func(box *agentsv1alpha1.Sandbox) []client.Object {
+				return []client.Object{newUpgradeCheckpoint("test-sandbox-cp1", box, agentsv1alpha1.CheckpointSucceeded)}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			box := tt.box()
+			pod := newBoundPod()
+			objects := []client.Object{pod.DeepCopy()}
+			if tt.existingCPs != nil {
+				objects = append(objects, tt.existingCPs(box)...)
+			}
+			var control *commonControl
+			if tt.withCPIndex {
+				control = newTestCommonControlWithCheckpointIndex(mockLifecycleHookFunc(0, "", "", nil), objects...)
+			} else {
+				control = newTestCommonControl(mockLifecycleHookFunc(0, "", "", nil), objects...)
+			}
+			newStatus := &agentsv1alpha1.SandboxStatus{
+				Phase:          agentsv1alpha1.SandboxUpgrading,
+				UpdateRevision: "new-revision",
+				Conditions: []metav1.Condition{{
+					Type:               string(agentsv1alpha1.SandboxConditionUpgrading),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
+					LastTransitionTime: metav1.Now(),
+				}},
+			}
+
+			err := control.EnsureSandboxUpgraded(context.Background(), EnsureFuncArgs{
+				Pod:       pod,
+				Box:       box,
+				NewStatus: newStatus,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, agentsv1alpha1.SandboxRunning, newStatus.Phase)
+			assert.Equal(t, "bound-pod", newStatus.PodInfo.Name)
+			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+			require.NotNil(t, cond)
+			assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonSucceeded, cond.Reason)
+			assert.Equal(t, metav1.ConditionTrue, cond.Status)
+		})
+	}
+}
+
+func TestPerformRecreateUpgrade_StaleBindingPodSurvives(t *testing.T) {
+	box := newUpgradeTestSandbox(nil, nil)
+	foreignPod := newRunningPod()
+	foreignPod.UID = types.UID("foreign-pod-uid")
+	foreignPod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
+		Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
+		Name:               "other-sandbox",
+		UID:                types.UID("other-sandbox-uid"),
+		Controller:         ptr.To(true),
+		BlockOwnerDeletion: ptr.To(true),
+	}}
+	t.Cleanup(func() { ScaleExpectation.DeleteExpectations(GetControllerKey(box)) })
+
+	control := newTestCommonControl(nil, foreignPod.DeepCopy()).upgradeControl
+	status := &agentsv1alpha1.SandboxStatus{UpdateRevision: "new-revision"}
+	done, err := control.performRecreateUpgrade(context.Background(), EnsureFuncArgs{
+		Pod:       foreignPod,
+		Box:       box,
+		NewStatus: status,
+	})
+	require.NoError(t, err)
+	assert.False(t, done)
+
+	surviving := &corev1.Pod{}
+	require.NoError(t, control.Get(context.Background(), types.NamespacedName{Namespace: box.Namespace, Name: box.Name}, surviving))
+	assert.Equal(t, foreignPod.UID, surviving.UID)
+	owner := metav1.GetControllerOf(surviving)
+	require.NotNil(t, owner)
+	assert.Equal(t, types.UID("other-sandbox-uid"), owner.UID)
+	assert.Equal(t, "other-sandbox", owner.Name)
+
+	altName := alternatePodName(box)
+	created := &corev1.Pod{}
+	require.NoError(t, control.Get(context.Background(), types.NamespacedName{Namespace: box.Namespace, Name: altName}, created))
+	createdOwner := metav1.GetControllerOf(created)
+	require.NotNil(t, createdOwner)
+	assert.Equal(t, box.UID, createdOwner.UID)
+	assert.Equal(t, box.Name, createdOwner.Name)
+	assert.Equal(t, altName, status.PodInfo.Name)
 }
 
 func TestPerformRecreateUpgrade_DeleteHook(t *testing.T) {

@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -503,6 +504,14 @@ func newCheckpointTestPod() *corev1.Pod {
 			Name:      "test-sandbox",
 			Namespace: "default",
 			UID:       types.UID("pod-uid-001"),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
+				Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
+				Name:               "test-sandbox",
+				UID:                types.UID("sandbox-uid-001"),
+				Controller:         ptr.To(true),
+				BlockOwnerDeletion: ptr.To(true),
+			}},
 		},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{

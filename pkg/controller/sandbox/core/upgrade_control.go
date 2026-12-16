@@ -311,9 +311,15 @@ func (r *UpgradeControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureF
 		r.recordUpgradeEvent(box, corev1.EventTypeNormal, EventUpgradePodReplaced, "Pod replaced successfully, proceeding to PostUpgrade")
 
 		// Re-fetch the Pod after recreate upgrade, since the old pod object is stale (deleted and replaced).
+		// Use the name of the Pod that passed the readiness check in this reconcile: it can
+		// differ from the Sandbox name when the Sandbox is bound to an alternately named Pod.
+		podName := newStatus.PodInfo.Name
+		if podName == "" {
+			podName = box.Name
+		}
 		var freshPod corev1.Pod
-		if err := r.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: box.Name}, &freshPod); err != nil {
-			logger.Error(err, "Failed to re-fetch pod after recreate upgrade")
+		if err := r.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: podName}, &freshPod); err != nil {
+			logger.Error(err, "Failed to re-fetch pod after recreate upgrade", "podName", podName)
 			return err
 		}
 		pod = &freshPod
@@ -449,6 +455,14 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 	isCheckpointRestore := box.Spec.UpgradePolicy != nil &&
 		box.Spec.UpgradePolicy.Type == agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore
 
+	// Status bindings can be stale. A Pod that is not controlled by this Sandbox
+	// must survive the upgrade and must not be treated as the replacement Pod;
+	// fall through to creation, which handles any name collision.
+	if pod != nil && !podOwnedBySandbox(pod, box) {
+		logger.Info("Ignoring pod not owned by this sandbox during recreate upgrade", "pod", klog.KObj(pod))
+		pod = nil
+	}
+
 	// Step 1: Delete old Pod (has old template hash)
 	if pod != nil && pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != newStatus.UpdateRevision {
 		if !pod.DeletionTimestamp.IsZero() {
@@ -461,7 +475,7 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 		if r.deletePodForUpgrade != nil {
 			err = r.deletePodForUpgrade(ctx, box, pod)
 		} else {
-			err = r.Delete(ctx, pod)
+			err = r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID})
 		}
 		if err != nil {
 			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Delete, pod.Name)

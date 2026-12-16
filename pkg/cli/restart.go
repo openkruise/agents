@@ -167,6 +167,7 @@ func runRestartWithClients(agentsClient apiv1alpha1.ApiV1alpha1Interface, kruise
 	// Use a deterministic name so that repeated restarts of the same sandbox
 	// reuse the same CRR instead of accumulating new ones.
 	crrName := sandboxName + "-restart"
+	podName := agentsv1alpha1.PodNameFor(sbx)
 
 	// Check for an existing CRR with the same name. If it is still active,
 	// refuse to create a duplicate. If it has completed, delete it so we can
@@ -188,14 +189,14 @@ func runRestartWithClients(agentsClient apiv1alpha1.ApiV1alpha1Interface, kruise
 		}
 	}
 
-	// CRR targets the Pod which has the same name as the Sandbox
+	// CRR targets the Pod bound to the Sandbox, which may not share its name.
 	crr := &kruiseappsv1alpha1.ContainerRecreateRequest{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      crrName,
 			Namespace: ns,
 		},
 		Spec: kruiseappsv1alpha1.ContainerRecreateRequestSpec{
-			PodName:    sandboxName,
+			PodName:    podName,
 			Containers: containerTargets,
 			Strategy: &kruiseappsv1alpha1.ContainerRecreateRequestStrategy{
 				FailurePolicy: failurePolicy,
@@ -213,7 +214,7 @@ func runRestartWithClients(agentsClient apiv1alpha1.ApiV1alpha1Interface, kruise
 	}
 
 	fmt.Printf("containerrecreaterequests.apps.kruise.io/%s created (pod: %s, containers: %v)\n",
-		created.GetName(), sandboxName, containers)
+		created.GetName(), podName, containers)
 	return nil
 }
 

@@ -31,6 +31,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/go-logr/logr/funcr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -886,6 +887,37 @@ func TestBuildImageConvergence(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecutionTargetsBoundPodName(t *testing.T) {
+	r, version, box, pod := executionFixture(t)
+	const boundPodName = "bound-pod"
+	boundPod := pod.DeepCopy()
+	boundPod.Name = boundPodName
+	boundPod.ResourceVersion = ""
+	require.NoError(t, r.Delete(t.Context(), pod))
+	boundPod.Status = corev1.PodStatus{}
+	require.NoError(t, r.Create(t.Context(), boundPod))
+	storedPod := &corev1.Pod{}
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(boundPod), storedPod))
+	storedPod.Status = *pod.Status.DeepCopy()
+	require.NoError(t, r.Status().Update(t.Context(), storedPod))
+	currentBox := &api.Sandbox{}
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(box), currentBox))
+	currentBox.Status.PodInfo.Name = boundPodName
+	require.NoError(t, r.Status().Update(t.Context(), currentBox))
+
+	session := &executionSession{versionName: version.Name, namespace: version.Namespace, sandboxUID: box.UID, podUID: boundPod.UID}
+	current, ready, err := r.probeExecutionSandbox(t.Context(), session, version.Spec.Template.Spec.Containers[0].Image, box.Status.UpdateRevision)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.NotNil(t, current)
+
+	checkpoint := buildCheckpoint(version, current, client.ObjectKey{Namespace: version.Namespace, Name: version.Name + "-checkpoint"})
+	require.NotNil(t, checkpoint.Spec.SandboxName)
+	assert.Equal(t, box.Name, *checkpoint.Spec.SandboxName)
+	require.NotNil(t, checkpoint.Spec.PodName)
+	assert.Equal(t, boundPodName, *checkpoint.Spec.PodName)
 }
 
 func TestExecutionGate(t *testing.T) {

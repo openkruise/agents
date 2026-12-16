@@ -223,32 +223,14 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		}
 	}
 
-	// The expectation is keyed on the Pod's own name, which the informer will report
-	// back verbatim when the Pod arrives; deriving it from the Sandbox name would
-	// silently desynchronise the expectation for a Sandbox bound to a Pod it does not
-	// own by name.
-	ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Create, pod.Name)
-	// Trace the pod creation as a child span. No pod name attribute: the Reconcile
-	// span already identifies the Sandbox the Pod was created for.
-	ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerCreatePod)
-	err = c.Create(ctx, pod)
-	// AlreadyExists is an idempotent success here (the pod is already in the
-	// desired state), so normalize it at this call site; EndSpan itself is
-	// policy-neutral because AlreadyExists is a genuine failure elsewhere.
-	spanErr := err
-	if errors.IsAlreadyExists(spanErr) {
-		spanErr = nil
-	}
-	tracing.EndSpan(ctx, span, spanErr)
-	if err != nil {
-		ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
-		if !errors.IsAlreadyExists(err) {
-			klog.FromContext(ctx).Error(err, "create pod failed", "sandbox", klog.KObj(box))
-			// Emit Warning Event and set Ready condition to reflect the failure
-			// so that users can diagnose the root cause (e.g., invalid PVC, quota
-			// exceeded, etc.) without digging through controller logs.
-			c.recorder.Event(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxReadyReasonPodCreateFailed,
-				fmt.Sprintf("Failed to create pod: %v", err))
+	reportCreateFailure := func(err error) {
+		klog.FromContext(ctx).Error(err, "create pod failed", "sandbox", klog.KObj(box))
+		// Emit Warning Event and set Ready condition to reflect the failure
+		// so that users can diagnose the root cause (e.g., invalid PVC, quota
+		// exceeded, etc.) without digging through controller logs.
+		c.recorder.Event(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxReadyReasonPodCreateFailed,
+			fmt.Sprintf("Failed to create pod: %v", err))
+		if args.NewStatus != nil {
 			utils.SetSandboxCondition(args.NewStatus, metav1.Condition{
 				Type:               string(agentsv1alpha1.SandboxConditionReady),
 				Status:             metav1.ConditionFalse,
@@ -256,8 +238,99 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 				Reason:             agentsv1alpha1.SandboxReadyReasonPodCreateFailed,
 				Message:            utils.TruncateConditionMessage(err.Error()),
 			})
+		}
+	}
+
+	// The expectation is keyed on the Pod's own name, which the informer will report
+	// back verbatim when the Pod arrives; deriving it from the Sandbox name would
+	// silently desynchronise the expectation for a Sandbox bound to a Pod it does not
+	// own by name.
+	const maxCreateAttempts = 2
+	var lastErr error
+	for attempt := 0; attempt < maxCreateAttempts; attempt++ {
+		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Create, pod.Name)
+		// Trace the pod creation as a child span. No pod name attribute: the Reconcile
+		// span already identifies the Sandbox the Pod was created for.
+		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerCreatePod)
+		err = c.Create(ctx, pod)
+		// AlreadyExists needs an ownership check below; keep the span outcome
+		// successful here because the existing Pod may be the desired one and
+		// EndSpan is policy-neutral.
+		spanErr := err
+		if errors.IsAlreadyExists(spanErr) {
+			spanErr = nil
+		}
+		tracing.EndSpan(ctx, span, spanErr)
+		if err == nil {
+			if args.NewStatus != nil {
+				args.NewStatus.PodInfo.Name = pod.Name
+			}
+			break
+		}
+		if !errors.IsAlreadyExists(err) {
+			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
+			reportCreateFailure(err)
 			return nil, err
 		}
+
+		existing := &corev1.Pod{}
+		if getErr := c.Get(ctx, client.ObjectKeyFromObject(pod), existing); getErr != nil {
+			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
+			if errors.IsNotFound(getErr) {
+				// The Pod disappeared between Create and Get; retry creation.
+				lastErr = err
+				continue
+			}
+			wrapped := fmt.Errorf("failed to inspect existing pod %s/%s: %w", box.Namespace, pod.Name, getErr)
+			reportCreateFailure(wrapped)
+			return nil, wrapped
+		}
+		if podOwnedBySandbox(existing, box) {
+			// The Pod was created by an earlier reconcile whose status write
+			// failed, so the binding was not persisted. Adopt it and record the
+			// actual Pod name.
+			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
+			pod = existing
+			err = nil
+			if args.NewStatus != nil {
+				args.NewStatus.PodInfo.Name = pod.Name
+			}
+			klog.FromContext(ctx).Info("Adopted existing pod owned by sandbox", "sandbox", klog.KObj(box), "pod", klog.KObj(pod))
+			break
+		}
+		if ownerRef := sandboxControllerOwnerRef(existing); ownerRef != nil && ownerRef.Name == box.Name && ownerRef.UID != box.UID {
+			// A Pod from a previous Sandbox generation with the same name is
+			// waiting for garbage collection; do not claim its name or delete it.
+			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
+			klog.FromContext(ctx).Info("Existing pod is owned by a previous sandbox generation, waiting for GC to delete it",
+				"sandbox", klog.KObj(box), "pod", klog.KObj(existing),
+				"podOwnerUID", string(ownerRef.UID), "sandboxUID", string(box.UID))
+			return nil, nil
+		}
+
+		// Another live Sandbox owns the existing Pod (or it has no matching
+		// controller owner). Allocate a deterministic alternate name and retry
+		// so this Sandbox does not steal the existing Pod.
+		altName := alternatePodName(box)
+		if pod.Name == altName {
+			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
+			err = fmt.Errorf("pod %s/%s already exists and is not owned by sandbox %s", box.Namespace, pod.Name, box.Name)
+			reportCreateFailure(err)
+			return nil, err
+		}
+		ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
+		klog.FromContext(ctx).Info("Pod name is already used by another owner, creating pod under an alternate name",
+			"sandbox", klog.KObj(box), "existingPod", klog.KObj(existing), "alternatePodName", altName)
+		pod.Name = altName
+	}
+	if err != nil {
+		if lastErr == nil {
+			lastErr = err
+		}
+		ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
+		wrapped := fmt.Errorf("failed to create pod %s/%s after %d attempts: %w", box.Namespace, pod.Name, maxCreateAttempts, lastErr)
+		reportCreateFailure(wrapped)
+		return nil, wrapped
 	}
 	kvs := []any{"sandbox", klog.KObj(box), "pod", klog.KObj(pod)}
 	if klog.V(5).Enabled() {

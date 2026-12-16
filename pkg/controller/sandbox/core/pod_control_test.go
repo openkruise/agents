@@ -47,8 +47,9 @@ import (
 func simplePodGenFunc(_ context.Context, args PodGenerateArgs) (*corev1.Pod, error) {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      args.Box.Name,
-			Namespace: args.Box.Namespace,
+			Name:            args.Box.Name,
+			Namespace:       args.Box.Namespace,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(args.Box, sandboxControllerKind)},
 		},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{
@@ -67,6 +68,7 @@ func TestCreatePod(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-sandbox",
 			Namespace: "default",
+			UID:       types.UID("sandbox-uid-001"),
 		},
 	}
 
@@ -74,6 +76,7 @@ func TestCreatePod(t *testing.T) {
 		name          string
 		createErr     error // error returned by the fake client Create; nil means success
 		generateErr   error // error returned by the pod generator; nil means success
+		existingPod   *corev1.Pod
 		newStatus     *agentsv1alpha1.SandboxStatus
 		expectError   string
 		expectPod     bool   // whether a non-nil pod should be returned
@@ -114,8 +117,9 @@ func TestCreatePod(t *testing.T) {
 			expectMessage: "pvc test-pvc is invalid",
 		},
 		{
-			name:        "create fails with AlreadyExists - no event, no condition, returns pod",
+			name:        "AlreadyExists with pod owned by sandbox - adopts pod, records binding, no event, no condition",
 			createErr:   apierrors.NewAlreadyExists(schema.GroupResource{Resource: "pods"}, "test-sandbox"),
+			existingPod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"}},
 			newStatus:   &agentsv1alpha1.SandboxStatus{},
 			expectError: "",
 			expectPod:   true,
@@ -126,16 +130,21 @@ func TestCreatePod(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			builder := fake.NewClientBuilder().WithScheme(scheme)
+			if tt.existingPod != nil {
+				pod := tt.existingPod.DeepCopy()
+				pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(baseBox, sandboxControllerKind)}
+				builder = builder.WithObjects(pod)
+			}
 			var fc client.Client
 			if tt.createErr != nil {
-				fc = fake.NewClientBuilder().WithScheme(scheme).
-					WithInterceptorFuncs(interceptor.Funcs{
-						Create: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.CreateOption) error {
-							return tt.createErr
-						},
-					}).Build()
+				fc = builder.WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.CreateOption) error {
+						return tt.createErr
+					},
+				}).Build()
 			} else {
-				fc = fake.NewClientBuilder().WithScheme(scheme).Build()
+				fc = builder.Build()
 			}
 
 			recorder := record.NewFakeRecorder(10)
@@ -165,7 +174,10 @@ func TestCreatePod(t *testing.T) {
 
 			// Pod assertion
 			if tt.expectPod {
-				assert.NotNil(t, pod)
+				require.NotNil(t, pod)
+				if !tt.expectCond && tt.expectError == "" {
+					assert.Equal(t, pod.Name, tt.newStatus.PodInfo.Name)
+				}
 			} else {
 				assert.Nil(t, pod)
 			}
@@ -661,5 +673,58 @@ func TestGeneratePodFromSandboxRuntimeInjectionGate(t *testing.T) {
 			assert.Equal(t, tt.wantInit, gotInit)
 			assert.Equal(t, tt.wantServices, pod.Annotations[sidecarutils.AnnotationRuntimedPlugins])
 		})
+	}
+}
+
+func TestCreatePodRecoversReplacementAfterStatusWriteFailure(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = agentsv1alpha1.AddToScheme(scheme)
+
+	sandbox := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-sandbox",
+			Namespace: "default",
+			UID:       types.UID("sandbox-uid-001"),
+		},
+		Status: agentsv1alpha1.SandboxStatus{
+			PodInfo: agentsv1alpha1.PodInfo{Name: "old-pod-name"},
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(scheme).Build()
+	recorder := record.NewFakeRecorder(10)
+	control := NewPodControl(fc, recorder, simplePodGenFunc)
+
+	// Simulate the controller looking up the stale binding before creating.
+	staleLookup := &corev1.Pod{}
+	assert.True(t, apierrors.IsNotFound(fc.Get(context.Background(), client.ObjectKey{Namespace: sandbox.Namespace, Name: agentsv1alpha1.PodNameFor(sandbox)}, staleLookup)))
+
+	firstStatus := &agentsv1alpha1.SandboxStatus{UpdateRevision: "rev1"}
+	firstPod, err := control.CreatePod(context.Background(), CreatePodArgs{Box: sandbox, NewStatus: firstStatus})
+	require.NoError(t, err)
+	require.NotNil(t, firstPod)
+	assert.Equal(t, sandbox.Name, firstPod.Name)
+	assert.Equal(t, firstPod.Name, firstStatus.PodInfo.Name)
+
+	// The status write failed: box.Status still points at old-pod-name.
+	assert.Equal(t, "old-pod-name", sandbox.Status.PodInfo.Name)
+
+	secondStatus := &agentsv1alpha1.SandboxStatus{UpdateRevision: "rev1"}
+	recoveredPod, err := control.CreatePod(context.Background(), CreatePodArgs{Box: sandbox, NewStatus: secondStatus})
+	require.NoError(t, err)
+	require.NotNil(t, recoveredPod)
+	assert.Equal(t, firstPod.Name, recoveredPod.Name)
+	assert.Equal(t, firstPod.Name, secondStatus.PodInfo.Name)
+
+	pods := &corev1.PodList{}
+	require.NoError(t, fc.List(context.Background(), pods, client.InNamespace(sandbox.Namespace)))
+	assert.Len(t, pods.Items, 1)
+	owner := metav1.GetControllerOf(&pods.Items[0])
+	require.NotNil(t, owner)
+	assert.Equal(t, sandbox.UID, owner.UID)
+	select {
+	case event := <-recorder.Events:
+		t.Fatalf("unexpected event: %s", event)
+	default:
 	}
 }
