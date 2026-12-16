@@ -517,6 +517,8 @@ func ClearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor
 	if deleteFailedSandbox(cleanupCtx, sbx, log) {
 		ReleaseAdmission(ctx, admission, lockString)
 	} else if errors.As(err, &RetriableError{}) {
+		// A retry would use a fresh lock while the original sandbox may still
+		// hold its reservation. Keep that reservation and stop this request.
 		return NewError(CodeInternal, "%v (failed sandbox cleanup unconfirmed)", err)
 	}
 	return err

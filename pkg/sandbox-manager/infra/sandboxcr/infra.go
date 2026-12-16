@@ -628,6 +628,9 @@ func (i *Infra) getSandboxFromAPIReader(ctx context.Context, original *v1alpha1.
 func (i *Infra) GetSandbox(ctx context.Context, opts infra.GetSandboxOptions) (infra.Sandbox, error) {
 	sandbox, err := i.getSandboxObservation(ctx, opts)
 	if err != nil {
+		if errors.Is(err, claim.ErrSandboxIdentityChanged) {
+			return nil, fmt.Errorf("%w: %w", infra.ErrSandboxNotFound, err)
+		}
 		return nil, err
 	}
 	return AsSandbox(sandbox, i.Cache), nil

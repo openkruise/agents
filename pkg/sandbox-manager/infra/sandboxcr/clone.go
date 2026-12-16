@@ -158,9 +158,6 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 		if claim.IsSandboxWriteRejected(err) {
 			claim.ReleaseAdmission(ctx, opts.Admission, lockString)
 		}
-		if managererrors.GetErrCode(err) == managererrors.ErrorQuotaExceeded {
-			return nil, metrics, err
-		}
 		// Preserve the explicit-name collision mapping in buildCloneError.
 		if opts.Name != "" && apierrors.IsAlreadyExists(err) {
 			return nil, metrics, err

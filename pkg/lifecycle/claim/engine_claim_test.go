@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
@@ -119,6 +120,50 @@ func TestClearFailedSandboxIgnoresNilSandbox(t *testing.T) {
 	require.NotPanics(t, func() {
 		ClearFailedSandbox(t.Context(), nil, errors.New("claim failed"), nil, nil, "")
 	})
+}
+
+func TestClearFailedSandboxDeletionOutcome(t *testing.T) {
+	resource := v1alpha1.GroupVersion.WithResource("sandboxes").GroupResource()
+	tests := []struct {
+		name        string
+		deleteErr   error
+		wantRelease bool
+	}{
+		{name: "delete accepted", wantRelease: true},
+		{name: "already gone", deleteErr: apierrors.NewNotFound(resource, "sandbox"), wantRelease: true},
+		{name: "UID precondition rejected", deleteErr: apierrors.NewConflict(resource, "sandbox", errors.New("UID mismatch"))},
+		{name: "delete timed out", deleteErr: context.DeadlineExceeded},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fc := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+					return tt.deleteErr
+				},
+			}).Build()
+			obj := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sandbox", UID: "original"}}
+			sandbox := NewSandbox(obj, &apiReaderOverrideCache{client: fc})
+			var released []string
+			admission := &SandboxAdmission{
+				Acquire: func(context.Context, string, SandboxResource) error { return nil },
+				Release: func(_ context.Context, lock string) error {
+					released = append(released, lock)
+					return nil
+				},
+			}
+			failure := RetriableError{Message: "runtime initialization failed"}
+			err := ClearFailedSandbox(t.Context(), sandbox, failure, ptr.To(time.Duration(0)), admission, "original-allocation")
+			if tt.wantRelease {
+				require.Equal(t, []string{"original-allocation"}, released)
+				require.ErrorIs(t, err, failure)
+				return
+			}
+			require.Empty(t, released)
+			require.Equal(t, CodeInternal, GetErrCode(err))
+			require.NotErrorAs(t, err, &RetriableError{})
+			require.ErrorContains(t, err, failure.Message)
+		})
+	}
 }
 
 func TestClaimCreationOutcomes(t *testing.T) {

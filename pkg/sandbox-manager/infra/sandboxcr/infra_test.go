@@ -531,6 +531,7 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			})
 			assert.Equal(t, tt.expectAPICalls, stub.getCalls.Load())
 			if tt.replaced {
+				require.ErrorIs(t, err, infra.ErrSandboxNotFound)
 				require.ErrorIs(t, err, claim.ErrSandboxIdentityChanged)
 				require.Nil(t, got)
 				return

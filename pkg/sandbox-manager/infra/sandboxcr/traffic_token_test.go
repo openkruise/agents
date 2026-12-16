@@ -30,6 +30,7 @@ import (
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
@@ -132,6 +133,32 @@ func TestInfraIssueTrafficAccessTokenValidation(t *testing.T) {
 			assert.ErrorContains(t, err, tt.expectError)
 		})
 	}
+}
+
+func TestInfraIssueTrafficAccessTokenRejectsReplacementOnRevalidationFallback(t *testing.T) {
+	original := makeClaimedSandbox("default", "traffic-token", "10.0.0.1")
+	original.ResourceVersion = "10"
+	original.Annotations[identity.AnnotationEnableJwtAuth] = v1alpha1.True
+	replacement := original.DeepCopy()
+	replacement.UID = "replacement"
+	replacement.ResourceVersion = "20"
+	cache := &retryingClaimedSandboxCache{sandbox: original, succeedAfter: 1}
+	infraInstance, reader := newInfraWithRetryingCache(cache, replacement)
+	sandboxID := sandboxid.Resolve(original)
+	identity.RegisterProvider(&mockIdentityProvider{issueTokenWithOptsFunc: func(context.Context, *v1alpha1.Sandbox, identity.TokenOptions) (*identity.TokenResponse, error) {
+		setRouteResourceVersion(infraInstance, sandboxID, replacement.ResourceVersion)
+		return &identity.TokenResponse{AccessToken: "signed-token", AccessTokenExpiration: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}, nil
+	}})
+	t.Cleanup(func() { identity.RegisterProvider(identity.NewDefaultIdentityProvider()) })
+
+	result, err := infraInstance.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
+		Sandbox:  AsSandbox(original, cache),
+		Validate: func(infra.Sandbox) error { return nil },
+	})
+	require.ErrorIs(t, err, claim.ErrSandboxIdentityChanged)
+	require.NotErrorIs(t, err, infra.ErrSandboxNotFound)
+	require.Empty(t, result)
+	require.Equal(t, int64(1), reader.getCalls.Load())
 }
 
 func TestInfraIssueTrafficAccessTokenRevalidationIsBounded(t *testing.T) {

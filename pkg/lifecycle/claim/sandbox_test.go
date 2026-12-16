@@ -18,14 +18,17 @@ package claim
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -275,4 +278,96 @@ func TestSandbox_RefreshFuncKeepsCachedFieldsReadOnly(t *testing.T) {
 	refreshed.Annotations["token"] = "fresh"
 	refreshed.Spec.Template.Labels["identity"] = "fresh"
 	assert.Equal(t, before, cached, "runtime post-processing must not mutate informer fields")
+}
+
+func TestVerifySandboxIdentity(t *testing.T) {
+	tests := []struct {
+		name     string
+		original types.UID
+		observed types.UID
+		wantErr  error
+	}{
+		{name: "same instance", original: "original", observed: "original"},
+		{name: "replacement", original: "original", observed: "replacement", wantErr: ErrSandboxIdentityChanged},
+		{name: "original UID unavailable", observed: "observed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			original := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{UID: tt.original}}
+			observed := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{UID: tt.observed}}
+			require.ErrorIs(t, VerifySandboxIdentity(original, observed), tt.wantErr)
+		})
+	}
+}
+
+func TestSandboxKillProtectsReplacement(t *testing.T) {
+	original := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "default", UID: "original", ResourceVersion: "10"}}
+	replacement := original.DeepCopy()
+	replacement.UID = "replacement"
+	replacement.ResourceVersion = "20"
+	scheme := k8sruntime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	deletes := 0
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(replacement).WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			// The fake client enforces resourceVersion but needs help enforcing UID.
+			deletes++
+			options := (&client.DeleteOptions{}).ApplyOptions(opts)
+			require.NotNil(t, options.Preconditions)
+			require.Equal(t, &original.UID, options.Preconditions.UID)
+			require.Nil(t, options.Preconditions.ResourceVersion)
+			return apierrors.NewConflict(v1alpha1.Resource("sandboxes"), obj.GetName(), errors.New("UID mismatch"))
+		},
+	}).Build()
+	sandbox := NewSandbox(original, &apiReaderOverrideCache{client: fc})
+
+	require.True(t, apierrors.IsConflict(sandbox.Kill(t.Context())))
+	require.Equal(t, 1, deletes)
+	remaining := &v1alpha1.Sandbox{}
+	require.NoError(t, fc.Get(t.Context(), client.ObjectKeyFromObject(original), remaining))
+	require.Equal(t, replacement.UID, remaining.UID)
+}
+
+func TestSandboxRetryUpdateRejectsReplacementAfterConflict(t *testing.T) {
+	original := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "default", UID: "original", ResourceVersion: "10"}}
+	replacement := original.DeepCopy()
+	replacement.UID = "replacement"
+	replacement.ResourceVersion = "20"
+	scheme := k8sruntime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	cached := fake.NewClientBuilder().WithScheme(scheme).WithObjects(original).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+			return apierrors.NewConflict(v1alpha1.Resource("sandboxes"), obj.GetName(), errors.New("stale resourceVersion"))
+		},
+	}).Build()
+	live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(replacement).Build()
+	sandbox := NewSandbox(original, &apiReaderOverrideCache{client: cached, apiReader: live})
+	var seen []types.UID
+
+	updated, err := sandbox.RetryUpdate(t.Context(), func(obj *v1alpha1.Sandbox) (bool, error) {
+		seen = append(seen, obj.UID)
+		return true, nil
+	})
+	require.ErrorIs(t, err, ErrSandboxIdentityChanged)
+	require.False(t, updated)
+	require.Equal(t, []types.UID{original.UID}, seen)
+	require.Equal(t, original, sandbox.Sandbox)
+}
+
+func TestSandboxRetryUpdateKeepsNewerObservation(t *testing.T) {
+	original := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "default", UID: "original", ResourceVersion: "20"}}
+	cached := original.DeepCopy()
+	cached.ResourceVersion = "10"
+	scheme := k8sruntime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cached).Build()
+	sandbox := NewSandbox(original, &apiReaderOverrideCache{client: fc})
+
+	updated, err := sandbox.RetryUpdate(t.Context(), func(obj *v1alpha1.Sandbox) (bool, error) {
+		require.Equal(t, "20", obj.ResourceVersion)
+		return false, nil
+	})
+	require.NoError(t, err)
+	require.False(t, updated)
+	require.Equal(t, "20", sandbox.ResourceVersion)
 }
