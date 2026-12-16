@@ -232,15 +232,17 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 	// span already identifies the Sandbox the Pod was created for.
 	ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerCreatePod)
 	err = c.Create(ctx, pod)
-	if errors.IsAlreadyExists(err) {
-		// TODO: Handle same-name Pod creation conflicts. For now, temporarily
-		// treat AlreadyExists as idempotent success and ignore collisions with
-		// Pods owned by another Sandbox or a previous Sandbox generation.
-		err = nil
+	if err != nil {
+		ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
+		if errors.IsAlreadyExists(err) {
+			// TODO: Handle same-name Pod creation conflicts. For now, temporarily
+			// treat AlreadyExists as idempotent success and ignore collisions with
+			// Pods owned by another Sandbox or a previous Sandbox generation.
+			err = nil
+		}
 	}
 	tracing.EndSpan(ctx, span, err)
 	if err != nil {
-		ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
 		klog.FromContext(ctx).Error(err, "create pod failed", "sandbox", klog.KObj(box))
 		// Emit Warning Event and set Ready condition to reflect the failure
 		// so that users can diagnose the root cause (e.g., invalid PVC, quota

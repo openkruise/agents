@@ -38,6 +38,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	"github.com/openkruise/agents/pkg/utils/sidecarutils"
 )
@@ -73,26 +74,28 @@ func TestCreatePod(t *testing.T) {
 	}
 
 	tests := []struct {
-		name          string
-		createErr     error // error returned by the fake client Create; nil means success
-		generateErr   error // error returned by the pod generator; nil means success
-		existingPod   *corev1.Pod
-		newStatus     *agentsv1alpha1.SandboxStatus
-		expectError   string
-		expectPod     bool   // whether a non-nil pod should be returned
-		expectEvent   bool   // whether a Warning event should be emitted
-		expectCond    bool   // whether a Ready=False condition should be set
-		expectReason  string // expected condition reason
-		expectMessage string // expected substring in condition message and event
+		name                    string
+		createErr               error // error returned by the fake client Create; nil means success
+		generateErr             error // error returned by the pod generator; nil means success
+		existingPod             *corev1.Pod
+		newStatus               *agentsv1alpha1.SandboxStatus
+		expectError             string
+		expectPod               bool   // whether a non-nil pod should be returned
+		expectEvent             bool   // whether a Warning event should be emitted
+		expectCond              bool   // whether a Ready=False condition should be set
+		expectReason            string // expected condition reason
+		expectMessage           string // expected substring in condition message and event
+		expectCreateExpectation bool   // whether a pending create expectation should remain
 	}{
 		{
-			name:        "create succeeds - no event, no condition",
-			createErr:   nil,
-			newStatus:   &agentsv1alpha1.SandboxStatus{},
-			expectError: "",
-			expectPod:   true,
-			expectEvent: false,
-			expectCond:  false,
+			name:                    "create succeeds - no event, no condition",
+			createErr:               nil,
+			newStatus:               &agentsv1alpha1.SandboxStatus{},
+			expectError:             "",
+			expectPod:               true,
+			expectEvent:             false,
+			expectCond:              false,
+			expectCreateExpectation: true,
 		},
 		{
 			name:          "pod generation fails - emits event and sets condition",
@@ -161,6 +164,9 @@ func TestCreatePod(t *testing.T) {
 				Box:       box,
 				NewStatus: tt.newStatus,
 			}
+			key := utils.GetControllerKey(box)
+			ScaleExpectation.DeleteExpectations(key)
+			t.Cleanup(func() { ScaleExpectation.DeleteExpectations(key) })
 
 			pod, err := podControl.CreatePod(context.TODO(), args)
 
@@ -216,6 +222,9 @@ func TestCreatePod(t *testing.T) {
 				cond := utils.GetSandboxCondition(tt.newStatus, string(agentsv1alpha1.SandboxConditionReady))
 				assert.Nil(t, cond, "did not expect Ready condition to be set")
 			}
+
+			pendingCreate := ScaleExpectation.GetExpectations(key)[expectations.Create]
+			assert.Equal(t, tt.expectCreateExpectation, pendingCreate.Has("test-sandbox"))
 		})
 	}
 }
