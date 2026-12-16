@@ -24,7 +24,7 @@ again.
 The dump itself is performed by the container runtime through the Kubernetes
 v1.37 CRI `CheckpointPod` RPC. The Sandbox controller stays declarative: it
 records the intent in a `Checkpoint` CR, and a new per-node DaemonSet, the
-checkpoint agent, is the only component that talks to the CRI.
+sandbox checkpoint daemon, is the only component that talks to the CRI.
 
 The restore path is not implemented in this repository. The controller hands the
 checkpoint identifier to the runtime through a pod annotation; the containerd
@@ -72,50 +72,61 @@ for now.
 
 ## API Contract
 
-`CheckpointSource` is a discriminated union keyed by `type`. A new `Local`
+`CheckpointSource` is a discriminated union keyed by `type`. A new `NodeLocal`
 member locates artifacts on one node's disk:
 
 ```go
-const CheckpointSourceTypeLocal CheckpointSourceType = "Local"
+const CheckpointSourceTypeNodeLocal CheckpointSourceType = "NodeLocal"
 
-// LocalCheckpointSource locates checkpoint artifacts on a node's local disk.
-type LocalCheckpointSource struct {
-    // NodeName is the node that holds the checkpoint artifacts.
-    NodeName string `json:"nodeName"`
-
-    // Path is the absolute directory of the artifacts on NodeName.
+// NodeLocalCheckpointSource locates checkpoint artifacts on a node's local disk.
+// The node is named by status.nodeName, not here.
+type NodeLocalCheckpointSource struct {
+    // Path locates the artifacts relative to the checkpoint root the node
+    // daemon is configured with; it is not an absolute host path.
     Path string `json:"path"`
 }
 ```
 
 Both members are now mutually exclusive and mandatory for their discriminator,
-enforced by CEL on the union: `local` must be set when `type` is `Local` and
-must be absent otherwise, and symmetrically for `remote`. The previous schema
-only required `remote` to be present for type `Remote`, so a `Local` location is
-the first one the API server can fully validate.
+enforced by CEL on the union: `nodeLocal` must be set when `type` is `NodeLocal`
+and must be absent otherwise, and symmetrically for `remote`. The previous schema
+only required `remote` to be present for type `Remote`, so a `NodeLocal` location
+is the first one the API server can fully validate.
 
 `status.checkpointLocation` is written by the component that owns the artifacts.
-For a node-local checkpoint that is the checkpoint agent, and the value is the
-agent's claim on the work:
+For a node-local checkpoint that is the sandbox checkpoint daemon, and the value is the
+daemon's claim on the work:
 
 ```yaml
 status:
   phase: Creating
+  nodeName: node-a
   checkpointId: cp-7f3a1c2e-...
   checkpointLocation:
-    type: Local
-    local:
-      nodeName: node-a
-      path: /var/lib/kruise-agents/checkpoints/cp-7f3a1c2e-...
+    type: NodeLocal
+    nodeLocal:
+      path: cp-7f3a1c2e-...
 ```
 
 No new field is added to `CheckpointSpec`. Which node runs the dump is a
 consequence of where the target pod is, not a user input.
 
-The union member is named `Local` rather than the `NodeLocal` of KEP-5823. The
-`Checkpoint` CR is already a transitional API with its own field names, and
-`Local` matches the naming of the existing `Remote` member; renaming is part of
-the eventual migration to the community API, not of this change.
+The union follows KEP-5823 in shape as well as name: the member is `NodeLocal`,
+its type `NodeLocalCheckpointSource` carries only `path`, the node is named by
+`status.nodeName`, and `path` is relative to the checkpoint root rather than an
+absolute host path. The WG's reasoning applies here too — the status should not
+expose host filesystem paths, and the node that ran a dump is worth recording for
+every backend, not only the node-local one.
+
+One difference is unavoidable and worth stating: KEP-5823 has the kubelet resolve
+`path` against its own checkpoint root, while here the node daemon owns that root
+and resolves it. The daemon still hands an absolute directory to the runtime over
+the CRI; only what it records in the status is relative.
+
+Recording the node at the top level also fixes a gap the earlier shape had: a
+shared-storage checkpoint republishes its location as `Remote`, which carries no
+node name, so "which node produced this dump" used to disappear once the dump
+succeeded. `status.nodeName` keeps it, which is what cross-node debugging needs.
 
 ## Pause Flow
 
@@ -126,51 +137,51 @@ reuses the checkpoint pause path the Sandbox-level control already had:
    `persistentContents` derived from `sandbox.spec.persistentContents`. The
    Paused condition moves to `CheckpointCreating`.
 2. The pod is kept alive. Deleting it first would leave nothing to dump.
-3. The checkpoint agent on the node running the target pod claims the
-   Checkpoint by publishing a `Local` location, then performs the dump.
+3. The sandbox checkpoint daemon on the node running the target pod claims the
+   Checkpoint by publishing a `NodeLocal` location, then performs the dump.
 4. Once the Checkpoint reaches `Succeeded`, the pause resumes its normal course
    and deletes the pod.
 
-A cluster without the checkpoint agent deployed keeps the pause waiting in
+A cluster without the sandbox checkpoint daemon deployed keeps the pause waiting in
 `CheckpointCreating`. This is deliberate: silently degrading to `Stop` would
 discard the state the user explicitly asked to preserve, and the stuck
 condition names the missing component. There is no feature gate — a Sandbox only
 reaches this path by asking for `Hibernate`.
 
-## Checkpoint Agent
+## Sandbox Checkpoint Daemon
 
-The agent is a DaemonSet with no leader election: each instance owns the pods of
+The daemon is a DaemonSet with no leader election: each instance owns the pods of
 its own node, so the instances partition the work by construction.
 
 Ownership is derived from the pod cache rather than from a separate assignment
 protocol. The manager restricts the pod cache to `spec.nodeName == $NODE_NAME`,
-which both bounds the agent's memory and answers the ownership question: a
+which both bounds the daemon's memory and answers the ownership question: a
 Checkpoint whose target pod is not in this cache belongs to another node's
-agent. On top of that, a pod is only eligible when its `RuntimeClass` is in the
+daemon. On top of that, a pod is only eligible when its `RuntimeClass` is in the
 configured allow-list, because the dump only works on a runtime that implements
 `CheckpointPod`.
 
 A reconcile proceeds as follows:
 
 - **Claim.** A Checkpoint with no location and an eligible local pod gets a
-  `Local` location and a checkpoint ID derived from its UID. Publishing the
+  `NodeLocal` location and a checkpoint ID derived from its UID. Publishing the
   destination before writing anything means a crash mid-dump still leaves an
   owner for the artifacts.
-- **Execute.** The claiming agent takes the Checkpoint finalizer, creates the
+- **Execute.** The claiming daemon takes the Checkpoint finalizer, creates the
   artifact directory, resolves the ready pod sandbox and its running containers
   over the CRI, and calls `CheckpointPod` with that directory as `outputPath`.
   A pod-info-only checkpoint skips the dump entirely.
-- **Record.** On success the agent computes the pod template delta against the
+- **Record.** On success the daemon computes the pod template delta against the
   owning Sandbox and writes the terminal phase. On failure it reclaims the
   directory it created and records `Failed` with the reason, rather than leaving
   a partial dump behind.
-- **Release.** On deletion the owning agent removes the directory and drops the
-  finalizer. An agent that does not own the location leaves both alone, so the
+- **Release.** On deletion the owning daemon removes the directory and drops the
+  finalizer. An daemon that does not own the location leaves both alone, so the
   node that holds the artifacts is the only one that can delete them.
 
 `CheckpointPod` requires the output directory to exist, to be empty, and to be
 owned by the caller, and requires the container ID list to be exactly the
-containers being dumped. The agent therefore resets the directory before each
+containers being dumped. The daemon therefore resets the directory before each
 attempt and fails the whole selection when a requested container is not
 running, instead of dumping a subset.
 
@@ -178,11 +189,11 @@ The checkpoint ID is used as a single path element under the configured root and
 is rejected if it is not, which keeps a malformed status field from escaping the
 root. The response carries no digest, so none is recorded.
 
-The agent mounts the CRI socket and the artifact root from the host. The root
+The daemon mounts the CRI socket and the artifact root from the host. The root
 must be mounted at the same path inside the container as on the host, because
 that path is handed to the runtime and resolved in the host's mount namespace.
 The artifacts contain guest memory, so the directory is created without
-world-readable permissions and the agent runs as root to be able to read it
+world-readable permissions and the daemon runs as root to be able to read it
 back.
 
 ## Resume Flow
@@ -190,7 +201,7 @@ back.
 When a Hibernate-paused Sandbox resumes and its pod is gone, the controller
 reads the resume data from the Sandbox's checkpoints in one list: the pod
 template delta that rebuilds the spec drift, the checkpoint ID, and — only for a
-`Local` location — the node name. The same data feeds the `CheckpointRestore`
+`NodeLocal` location — the node name. The same data feeds the `CheckpointRestore`
 recreate upgrade.
 
 The checkpoint ID reaches the runtime as a pod annotation whose key is
@@ -220,19 +231,19 @@ terms are ORed against each other; preferred terms are left untouched.
 
 A node-local dump can only be restored where it was written. When the artifact
 root is a shared filesystem (e.g. NAS) mounted at the same path on every
-checkpoint node, the same agent and the same pause flow produce a dump any of
+checkpoint node, the same daemon and the same pause flow produce a dump any of
 those nodes can restore, without an upload step or a separate storage client.
 
-The mode is enabled per agent with `--shared-storage=<id>`. The value
+The mode is enabled per daemon with `--shared-storage=<id>`. The value
 identifies the shared filesystem and must be identical on every node mounting
-it. With the flag set the agent refuses to start unless `--checkpoint-root`
+it. With the flag set the daemon refuses to start unless `--checkpoint-root`
 already exists: the root is the mount point, and creating it would turn a
 missing mount into a local directory that collects dumps nobody else can read.
 Mounting the filesystem is a node provisioning step and is not done by the
-agent.
+daemon.
 
-**Publishing.** The claim and the dump are unchanged: the agent on the pod's
-node publishes a `Local` location, so the work still has exactly one owner
+**Publishing.** The claim and the dump are unchanged: the daemon on the pod's
+node publishes a `NodeLocal` location, so the work still has exactly one owner
 while the dump runs. On success the owner rewrites the location as `Remote`:
 
 ```yaml
@@ -255,12 +266,12 @@ shared instead of reporting a node. Pod creation then:
 1. Fails if `--checkpoint-id-annotation-key` is not set, because the pod would
    cold start while the checkpoint is held for nothing.
 2. ANDs `agents.kruise.io/checkpoint In [true]` into every required node
-   selector term, so the pod only lands on a node that runs the agent and,
+   selector term, so the pod only lands on a node that runs the daemon and,
    by the deployment contract, mounts the shared filesystem.
-3. Adds the `agents.kruise.io/checkpoint-in-use` finalizer to the checkpoint
+3. Adds the `agents.kruise.io/checkpoint-artifacts` finalizer to the checkpoint
    before creating the pod.
 
-**The in-use finalizer.** A Kata VM restored from a dump maps the guest memory
+**The artifacts finalizer.** A Kata VM restored from a dump maps the guest memory
 file for its whole life. On a network filesystem a file unlinked from another
 node does not survive through that mapping, so the artifacts must outlive the
 pod restored from them, not just the Checkpoint object. The finalizer carries
@@ -275,9 +286,9 @@ that lifetime:
   no pending pod expectations, including after the Sandbox itself is gone. The
   release lists the Sandbox's checkpoints through the sandbox-name index, so a
   checkpoint already being deleted is released as well.
-- While it is held, the agents leave the artifacts and the
+- While it is held, the daemons leave the artifacts and the
   `agents.kruise.io/checkpoint` finalizer alone. Once it is gone, whichever
-  agent sharing the same `--shared-storage` value sees the deletion first
+  daemon sharing the same `--shared-storage` value sees the deletion first
   removes the directory and drops the finalizer. Agents with another value, or
   without the flag, ignore the checkpoint.
 - A deleting Checkpoint can stay around for as long as its restored pod runs.
@@ -287,7 +298,7 @@ that lifetime:
 The release only runs on a controller started with
 `--checkpoint-id-annotation-key`, since only such a controller can have marked a
 checkpoint in use. Removing that flag while restored pods exist leaks their
-in-use finalizers, and the checkpoints have to be released by hand.
+artifacts finalizers, and the checkpoints have to be released by hand.
 
 **Known issue.** Kata currently writes its restore working directory,
 `.kata-restore`, next to the dump, so it ends up on the shared filesystem. This
@@ -303,23 +314,23 @@ the Checkpoint contract. Operators who can use neither should keep using
 `Stop`.
 
 **No artifact garbage collection across node loss.** Artifacts are reclaimed
-through the Checkpoint finalizer, which requires the owning agent to run. A
+through the Checkpoint finalizer, which requires the owning daemon to run. A
 Checkpoint whose node is permanently gone keeps its finalizer, and the disk
 space is only reclaimed when the node is. Cleaning this up needs a node-liveness
-signal the agent does not currently have.
+signal the daemon does not currently have.
 
 **No dump integrity check.** `CheckpointPodResponse` is empty, so there is no
 digest to record or verify. A corrupted dump is only discovered at restore time.
 
-**Agent cache footprint.** The pod cache is node-scoped, but the Checkpoint and
-Sandbox caches are cluster-wide, so every agent holds every Checkpoint and
+**Daemon cache footprint.** The pod cache is node-scoped, but the Checkpoint and
+Sandbox caches are cluster-wide, so every daemon holds every Checkpoint and
 Sandbox in the cluster. This is acceptable at current object counts and is the
 first thing to narrow if it is not.
 
 **The runtime side does not exist yet.** The CRI RPC is defined in v1.37, but
 the containerd implementation tracked in containerd/containerd#13979 has not
 merged, and Kata has no `RestoreSandbox`. Until both land, a cluster can create
-checkpoints only against a runtime that has been patched, which is why the agent
+checkpoints only against a runtime that has been patched, which is why the daemon
 is gated on an explicit `RuntimeClass` allow-list and an explicit node label.
 
 **Dump duration.** A VM-level dump takes minutes and holds the pause open for
@@ -345,36 +356,36 @@ already carries the pause and upgrade flows, so extending its status union is
 the smaller step and keeps the migration additive.
 
 **Add a feature gate for Hibernate.** Rejected because `PauseStrategy` is
-already the user's explicit opt-in, and a gate would turn a missing agent into a
+already the user's explicit opt-in, and a gate would turn a missing daemon into a
 silent fallback to `Stop`.
 
 ## Upgrade Strategy
 
-The API change is additive: `Local` is a new union member and a new enum value,
+The API change is additive: `NodeLocal` is a new union member and a new enum value,
 so existing `Remote` locations and clusters that never set a location are
 unaffected. The new CEL rules only constrain objects that set a union member
 inconsistent with their discriminator, which no existing writer does.
 
-Running the checkpoint agent requires Go 1.26, which the repository already
+Running the sandbox checkpoint daemon requires Go 1.26, which the repository already
 targets, and adds a `k8s.io/cri-api` v0.37.2 dependency. No existing component
 changed behavior as a result.
 
 Enabling the feature in a cluster is three independent steps: label the nodes
 whose runtime implements `CheckpointPod`, deploy the DaemonSet from
-`config/checkpoint-agent`, and set `--checkpoint-id-annotation-key` on the
+`config/sandbox-checkpoint-daemon`, and set `--checkpoint-id-annotation-key` on the
 controller once a runtime can consume the annotation. A Sandbox only uses any of
 it by selecting `PauseStrategy: Hibernate`.
 
 The shared storage mode additionally requires mounting the shared filesystem on
-every labelled node, setting `--shared-storage` on the agent, switching the
+every labelled node, setting `--shared-storage` on the daemon, switching the
 artifact root's `hostPath` type to `Directory`, and granting the controller
-`patch` on Checkpoints for the in-use finalizer. Turning the mode off again
-leaves the existing `Remote` checkpoints of that filesystem without an agent to
+`patch` on Checkpoints for the artifacts finalizer. Turning the mode off again
+leaves the existing `Remote` checkpoints of that filesystem without an daemon to
 reclaim them, so they should be deleted while the mode is still on.
 
 ## Test Plan
 
-Unit tests cover the agent reconcile table — claim, dump, terminal recording,
+Unit tests cover the daemon reconcile table — claim, dump, terminal recording,
 deletion, and the rejection paths for a foreign node, an ineligible
 `RuntimeClass`, a missing ready sandbox, a failing `CheckpointPod`, a
 path-escaping checkpoint ID, and a misconfigured artifact root — plus the CRI
@@ -385,9 +396,9 @@ by `GetCheckpointResumeData` for a local versus a remote location, and the node
 pinning applied at pod creation, including the merge into pre-existing affinity
 terms and the absence of `spec.NodeName`.
 
-The shared storage mode adds agent tests for the `Remote` publication, the
-in-use guard on deletion, the endpoint match, and the shared root check, and
-controller tests for the in-use mark and release (including the stale-cache
+The shared storage mode adds daemon tests for the `Remote` publication, the
+artifacts guard on deletion, the endpoint match, and the shared root check, and
+controller tests for the artifacts mark and release (including the stale-cache
 conflict), the node label requirement at pod creation, the release points in
 the Sandbox reconcile, and the early settling of the delete expectation.
 

@@ -26,15 +26,15 @@ const (
 	// CheckpointFinalizer is checkpoint finalizer
 	CheckpointFinalizer = "agents.kruise.io/checkpoint"
 
-	// CheckpointInUseFinalizer is held by the Sandbox controller on a
+	// CheckpointArtifactsFinalizer is held by the Sandbox controller on a
 	// shared-storage checkpoint while a Pod restored from it may still read
 	// its artifacts. A restored VM keeps the memory file mapped for its whole
 	// lifetime, and on a network filesystem a file removed by another node is
-	// not kept alive by that mapping, so the node agent must not remove the
+	// not kept alive by that mapping, so the node daemon must not remove the
 	// artifacts until this finalizer is gone.
-	CheckpointInUseFinalizer = "agents.kruise.io/checkpoint-in-use"
+	CheckpointArtifactsFinalizer = "agents.kruise.io/checkpoint-artifacts"
 
-	// CheckpointNodeLabel marks the nodes that run the checkpoint agent. In
+	// CheckpointNodeLabel marks the nodes that run the sandbox checkpoint daemon. In
 	// shared storage mode it also asserts that the node mounts the shared
 	// checkpoint root, so a restore Pod is only scheduled onto such nodes.
 	CheckpointNodeLabel = "agents.kruise.io/checkpoint"
@@ -166,6 +166,12 @@ type CheckpointStatus struct {
 	// message
 	Message string `json:"message,omitempty"`
 
+	// NodeName is the node that ran the dump and holds the artifacts. It is
+	// recorded for every backend, so a shared-storage checkpoint still says
+	// which node produced it after its location is republished as Remote.
+	// +optional
+	NodeName string `json:"nodeName,omitempty"`
+
 	// checkpoint-id
 	CheckpointId string `json:"checkpointId,omitempty"`
 
@@ -208,22 +214,22 @@ type CheckpointStatus struct {
 // It is a discriminated union keyed by Type so additional backends can be added
 // without changing existing representations.
 // +kubebuilder:validation:XValidation:rule="self.type != 'Remote' || has(self.remote)",message="remote must be set when type is Remote"
-// +kubebuilder:validation:XValidation:rule="self.type != 'Local' || has(self.local)",message="local must be set when type is Local"
+// +kubebuilder:validation:XValidation:rule="self.type != 'NodeLocal' || has(self.nodeLocal)",message="nodeLocal must be set when type is NodeLocal"
 // +kubebuilder:validation:XValidation:rule="self.type == 'Remote' || !has(self.remote)",message="remote may only be set when type is Remote"
-// +kubebuilder:validation:XValidation:rule="self.type == 'Local' || !has(self.local)",message="local may only be set when type is Local"
+// +kubebuilder:validation:XValidation:rule="self.type == 'NodeLocal' || !has(self.nodeLocal)",message="nodeLocal may only be set when type is NodeLocal"
 type CheckpointSource struct {
 	// Type identifies the checkpoint storage backend.
-	// +kubebuilder:validation:Enum=Remote;Local
+	// +kubebuilder:validation:Enum=Remote;NodeLocal
 	Type CheckpointSourceType `json:"type"`
 
 	// Remote locates checkpoint artifacts in remote storage.
 	// +kubebuilder:validation:Optional
 	Remote *RemoteCheckpointSource `json:"remote,omitempty"`
 
-	// Local locates checkpoint artifacts on the local disk of a single node.
+	// NodeLocal locates checkpoint artifacts on the local disk of a single node.
 	// Such a checkpoint can only be restored on that node.
 	// +kubebuilder:validation:Optional
-	Local *LocalCheckpointSource `json:"local,omitempty"`
+	NodeLocal *NodeLocalCheckpointSource `json:"nodeLocal,omitempty"`
 }
 
 // CheckpointSourceType identifies a checkpoint storage backend.
@@ -233,9 +239,9 @@ type CheckpointSourceType string
 const (
 	// CheckpointSourceTypeRemote stores checkpoint artifacts in remote storage.
 	CheckpointSourceTypeRemote CheckpointSourceType = "Remote"
-	// CheckpointSourceTypeLocal stores checkpoint artifacts on the local disk
+	// CheckpointSourceTypeNodeLocal stores checkpoint artifacts on the local disk
 	// of the node that ran the source Pod.
-	CheckpointSourceTypeLocal CheckpointSourceType = "Local"
+	CheckpointSourceTypeNodeLocal CheckpointSourceType = "NodeLocal"
 )
 
 // RemoteCheckpointSource locates checkpoint artifacts in remote storage.
@@ -249,13 +255,13 @@ type RemoteCheckpointSource struct {
 	Path string `json:"path"`
 }
 
-// LocalCheckpointSource locates checkpoint artifacts on a node's local disk.
-type LocalCheckpointSource struct {
-	// NodeName is the node that holds the checkpoint artifacts.
-	// +kubebuilder:validation:MinLength=1
-	NodeName string `json:"nodeName"`
-
-	// Path is the absolute directory of the artifacts on NodeName.
+// NodeLocalCheckpointSource locates checkpoint artifacts on a node's local disk.
+// The node is named by status.nodeName, not here, so the field stays meaningful
+// for every backend once more are added.
+type NodeLocalCheckpointSource struct {
+	// Path locates the artifacts relative to the checkpoint root the node
+	// daemon is configured with; it is not an absolute host path. The daemon
+	// resolves it against its own root, and rejects a path that escapes it.
 	// +kubebuilder:validation:MinLength=1
 	Path string `json:"path"`
 }
