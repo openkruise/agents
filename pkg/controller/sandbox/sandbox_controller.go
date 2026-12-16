@@ -259,6 +259,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		}
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
+	logger := klog.FromContext(ctx).WithValues("namespace", box.Namespace, "name", box.Name)
 
 	// fetch pod
 	pod := &corev1.Pod{}
@@ -272,10 +273,10 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		pod, err = nil, nil
 	}
 	if pod != nil && box.Status.PodInfo.Name != "" && !core.PodOwnedBySandbox(pod, box) {
-		klog.FromContext(ctx).Error(
+		logger.Error(
 			fmt.Errorf("pod %s/%s is not owned by sandbox %s/%s", pod.Namespace, pod.Name, box.Namespace, box.Name),
 			"Sandbox status bound pod owner reference no longer belongs to sandbox",
-			"sandbox", klog.KObj(box), "sandboxUID", box.UID,
+			"sandboxUID", box.UID,
 			"pod", klog.KObj(pod), "podOwner", metav1.GetControllerOf(pod))
 		return reconcile.Result{}, nil
 	}
@@ -288,30 +289,30 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 			args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus}
 			return r.handleTerminating(ctx, args)
 		}
-		klog.FromContext(ctx).Info("sandbox template is nil, and ignore", "sandbox", klog.KObj(box))
+		logger.Info("sandbox template is nil, and ignore")
 		return reconcile.Result{}, nil
 	}
 
-	klog.FromContext(ctx).Info("Began to process Sandbox for reconcile", "sandbox", klog.KObj(box))
+	logger.Info("Began to process Sandbox for reconcile")
 	if pod != nil {
 		core.ScaleExpectation.ObserveScale(utils.GetControllerKey(box), expectations.Create, pod.Name)
 	}
 	if isSatisfied, unsatisfiedDuration, _ := core.ScaleExpectation.SatisfiedExpectations(utils.GetControllerKey(box)); !isSatisfied {
 		if unsatisfiedDuration < expectations.ExpectationTimeout {
-			klog.FromContext(ctx).Info("Not satisfied ScaleExpectation for Sandbox, wait for cache event", "sandbox", klog.KObj(box))
+			logger.Info("Not satisfied ScaleExpectation for Sandbox, wait for cache event")
 			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, nil
 		}
-		klog.FromContext(ctx).Info("ScaleExpectation unsatisfied overtime for Sandbox, wait for cache event timeout", "timeout", unsatisfiedDuration)
+		logger.Info("ScaleExpectation unsatisfied overtime for Sandbox, wait for cache event timeout", "timeout", unsatisfiedDuration)
 		core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
 	}
 	// If resourceVersion expectations have not satisfied yet, just skip this reconcile
 	core.ResourceVersionExpectations.Observe(box)
 	if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(box); !isSatisfied {
 		if unsatisfiedDuration < expectations.ExpectationTimeout {
-			klog.FromContext(ctx).Info("Not satisfied resourceVersion for Sandbox, wait for cache event", "sandbox", klog.KObj(box))
+			logger.Info("Not satisfied resourceVersion for Sandbox, wait for cache event")
 			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, nil
 		}
-		klog.FromContext(ctx).Info("ResourceVersionExpectations unsatisfied overtime for Sandbox, wait for cache event timeout", "timeout", unsatisfiedDuration)
+		logger.Info("ResourceVersionExpectations unsatisfied overtime for Sandbox, wait for cache event timeout", "timeout", unsatisfiedDuration)
 		core.ResourceVersionExpectations.Delete(box)
 		// The cache is known to be stale relative to our last write. Rather than
 		// reconcile against it (which can compute a no-op transition and then
@@ -362,7 +363,8 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		if op := tracing.TraceOperationFromContext(ctx); op != "" {
 			logValues = append(logValues, tracing.TraceOperationLogKey, op)
 		}
-		ctx = klog.NewContext(ctx, klog.FromContext(ctx).WithValues(logValues...))
+		logger = logger.WithValues(logValues...)
+		ctx = klog.NewContext(ctx, logger)
 	}
 	// End the Reconcile span with the final Reconcile error via defer: a
 	// failing iteration is marked failed and always retained even when the
@@ -376,18 +378,18 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// ensure sandbox terminating
 	if !box.DeletionTimestamp.IsZero() {
 		if box.Status.Phase != agentsv1alpha1.SandboxFailed && box.Status.Phase != agentsv1alpha1.SandboxSucceeded {
-			klog.FromContext(ctx).Info("Sandbox Delete started", "sandbox", klog.KObj(box), "previousPhase", string(box.Status.Phase))
+			logger.Info("Sandbox Delete started", "previousPhase", string(box.Status.Phase))
 		}
 		result, termErr := r.handleTerminating(ctx, args)
 		if termErr == nil {
-			klog.FromContext(ctx).Info("Sandbox Delete finished", "sandbox", klog.KObj(box))
+			logger.Info("Sandbox Delete finished")
 		}
 		return result, termErr
 	}
 
 	// Process VolumeClaimTemplates for persistent data recovery during sleep/wake operations
 	if err := r.ensureVolumeClaimTemplates(ctx, box); err != nil {
-		klog.FromContext(ctx).Error(err, "failed to ensure volume claim templates", "sandbox", klog.KObj(box))
+		logger.Error(err, "failed to ensure volume claim templates")
 		return reconcile.Result{}, err
 	}
 
@@ -416,7 +418,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	}
 
 	if box.Status.Phase != newStatus.Phase {
-		klog.FromContext(ctx).Info("Sandbox phase started", "sandbox", klog.KObj(box), "phase", string(newStatus.Phase), "previousPhase", string(box.Status.Phase))
+		logger.Info("Sandbox phase started", "phase", string(newStatus.Phase), "previousPhase", string(box.Status.Phase))
 	}
 
 	// Refresh the phase attribute now that calculateStatus determined the
@@ -484,7 +486,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 			requeueAfter = earlierRequeue(requeueAfter, max(time.Until(deadline), time.Millisecond))
 			if err != nil {
 				// Controller-runtime ignores RequeueAfter on errors, so schedule bounded retries explicitly.
-				klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box)).Error(err, "installer upgrade will retry before its deadline")
+				logger.Error(err, "installer upgrade will retry before its deadline")
 				requeueAfter = earlierRequeue(requeueAfter, time.Second)
 				err = nil
 			}
@@ -498,17 +500,17 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		requeueAfter = earlierRequeue(requeueAfter, recycleRequeue)
 		tracing.EndSpan(ctx, span, err)
 	default:
-		klog.FromContext(ctx).Info("sandbox status phase is invalid", "sandbox", klog.KObj(box), "phase", box.Status.Phase)
+		logger.Info("sandbox status phase is invalid", "phase", box.Status.Phase)
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 	if err != nil {
 		if retErr := r.updateSandboxStatus(ctx, *newStatus, box); retErr != nil {
-			klog.FromContext(ctx).Error(retErr, "failed to persist upgrade status on error", "sandbox", klog.KObj(box))
+			logger.Error(retErr, "failed to persist upgrade status on error")
 		}
 		return reconcile.Result{}, err
 	}
 	if newStatus.Phase != phaseBefore {
-		klog.FromContext(ctx).Info("Sandbox phase finished", "sandbox", klog.KObj(box), "phase", string(phaseBefore), "nextPhase", string(newStatus.Phase))
+		logger.Info("Sandbox phase finished", "phase", string(phaseBefore), "nextPhase", string(newStatus.Phase))
 	}
 
 	// Handle auto-pause policy (probe-driven pause/resume decisions).
