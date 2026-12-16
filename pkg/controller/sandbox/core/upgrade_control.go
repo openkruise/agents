@@ -17,6 +17,7 @@ limitations under the License.
 package core
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -313,10 +314,7 @@ func (r *UpgradeControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureF
 		// Re-fetch the Pod after recreate upgrade, since the old pod object is stale (deleted and replaced).
 		// Use the name of the Pod that passed the readiness check in this reconcile: it can
 		// differ from the Sandbox name when the Sandbox is bound to an alternately named Pod.
-		podName := newStatus.PodInfo.Name
-		if podName == "" {
-			podName = box.Name
-		}
+		podName := cmp.Or(newStatus.PodInfo.Name, agentsv1alpha1.PodNameFor(box))
 		var freshPod corev1.Pod
 		if err := r.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: podName}, &freshPod); err != nil {
 			logger.Error(err, "Failed to re-fetch pod after recreate upgrade", "podName", podName)

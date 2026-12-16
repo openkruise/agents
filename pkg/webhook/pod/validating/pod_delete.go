@@ -24,6 +24,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -100,16 +101,15 @@ func (h *PodValidatingHandler) Handle(ctx context.Context, req admission.Request
 		return admission.Allowed("")
 	}
 	// Find the owner reference to sandbox
-	var sandboxOwnerName string
-	var sandboxOwnerUID types.UID
-	for _, ownerRef := range pod.OwnerReferences {
-		if ownerRef.Kind == "Sandbox" && ownerRef.APIVersion == agentsv1alpha1.SchemeGroupVersion.String() {
-			sandboxOwnerName = ownerRef.Name
-			sandboxOwnerUID = ownerRef.UID
+	var sandboxOwner *metav1.OwnerReference
+	for i := range pod.OwnerReferences {
+		ref := &pod.OwnerReferences[i]
+		if ref.Kind == agentsv1alpha1.SandboxControllerKind.Kind && ref.APIVersion == agentsv1alpha1.SchemeGroupVersion.String() {
+			sandboxOwner = ref
 			break
 		}
 	}
-	if sandboxOwnerName == "" {
+	if sandboxOwner == nil {
 		// No sandbox owner reference found, allow deletion/eviction
 		return admission.Allowed("")
 	}
@@ -120,13 +120,13 @@ func (h *PodValidatingHandler) Handle(ctx context.Context, req admission.Request
 	sandbox := &agentsv1alpha1.Sandbox{}
 	sandboxKey := types.NamespacedName{
 		Namespace: pod.Namespace,
-		Name:      sandboxOwnerName,
+		Name:      sandboxOwner.Name,
 	}
 	if err = h.Client.Get(ctx, sandboxKey, sandbox); err != nil {
 		// Sandbox not found, allow deletion/eviction
 		return admission.Allowed("")
 	}
-	if sandbox.UID != sandboxOwnerUID {
+	if sandbox.UID != sandboxOwner.UID {
 		// The ownerReference names a Sandbox that has since been recreated, so this
 		// Pod is an orphan of an earlier generation; allow deletion (typically by the
 		// GC controller) so it can be reclaimed.

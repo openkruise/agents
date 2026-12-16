@@ -57,11 +57,12 @@ func (e *SandboxPodEventHandler) Update(_ context.Context, evt event.TypedUpdate
 	}
 	oldObj := evt.ObjectOld.(*corev1.Pod)
 	newObj := evt.ObjectNew.(*corev1.Pod)
+	sandboxKey := sandboxKeyForPod(newObj)
 	if oldObj.DeletionTimestamp.IsZero() && !newObj.DeletionTimestamp.IsZero() {
-		core.ScaleExpectation.ObserveScale(sandboxKeyForPod(newObj).String(), expectations.Delete, newObj.GetName())
+		core.ScaleExpectation.ObserveScale(sandboxKey.String(), expectations.Delete, newObj.GetName())
 	}
 	if isActivePodUpdate(oldObj, newObj) {
-		w.Add(reconcile.Request{NamespacedName: sandboxKeyForPod(evt.ObjectNew)})
+		w.Add(reconcile.Request{NamespacedName: sandboxKey})
 	}
 }
 
@@ -69,8 +70,9 @@ func (e *SandboxPodEventHandler) Delete(_ context.Context, evt event.TypedDelete
 	if !isAgentPod(evt.Object) {
 		return
 	}
-	core.ScaleExpectation.ObserveScale(sandboxKeyForPod(evt.Object).String(), expectations.Delete, evt.Object.GetName())
-	w.Add(reconcile.Request{NamespacedName: sandboxKeyForPod(evt.Object)})
+	sandboxKey := sandboxKeyForPod(evt.Object)
+	core.ScaleExpectation.ObserveScale(sandboxKey.String(), expectations.Delete, evt.Object.GetName())
+	w.Add(reconcile.Request{NamespacedName: sandboxKey})
 }
 
 // sandboxKeyForPod maps a Pod back to the Sandbox that owns it.

@@ -91,50 +91,39 @@ func ensureStopPaused(
 ) error {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
-	// Pod deletion completed, pause done.
-	if pod == nil {
-		// Pass a fresh condition rather than mutating cond in place. cond points
-		// into newStatus.Conditions, so mutating it made the SetSandboxCondition
-		// call below a guaranteed no-op (its currentCond is the same, already
-		// mutated element) and the LastTransitionTime write happened through the
-		// raw pointer — refreshing it every reconcile, defeating the DeepEqual
-		// short-circuit in updateSandboxStatus and driving a status-write hot loop
-		// while the sandbox stays Paused. Letting SetSandboxCondition own the
-		// update means LastTransitionTime advances only on a real Status transition.
-		utils.SetSandboxCondition(newStatus, metav1.Condition{
-			Type:               string(agentsv1alpha1.SandboxConditionPaused),
-			Status:             metav1.ConditionTrue,
-			Reason:             successReason,
-			Message:            cond.Message,
-			LastTransitionTime: metav1.Now(),
-		})
-		klog.FromContext(ctx).Info("Pod deletion completed, pause phase completed", "sandbox", klog.KObj(box))
-		return nil
-	}
-	if pod.DeletionTimestamp.IsZero() {
-		key := GetControllerKey(box)
-		// Hold further reconciles until the deletion is observed so a resume
-		// cannot adopt the terminating pod.
-		ScaleExpectation.ExpectScale(key, expectations.Delete, pod.Name)
-		// Keep the pause incomplete if deletion fails so a subsequent reconcile can retry.
-		err := cli.Delete(ctx, pod,
-			client.Preconditions{UID: &pod.UID},
-			&client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))})
-		if err != nil {
-			ScaleExpectation.ObserveScale(key, expectations.Delete, pod.Name)
-			if !errors.IsNotFound(err) {
-				klog.FromContext(ctx).Error(err, "Delete pod failed", "sandbox", klog.KObj(box))
-				return err
+	if pod != nil {
+		if pod.DeletionTimestamp.IsZero() {
+			key := GetControllerKey(box)
+			// Hold further reconciles until the deletion is observed so a resume
+			// cannot adopt the terminating pod.
+			ScaleExpectation.ExpectScale(key, expectations.Delete, pod.Name)
+			// Keep the pause incomplete if deletion fails so a subsequent reconcile can retry.
+			err := cli.Delete(ctx, pod,
+				client.Preconditions{UID: &pod.UID},
+				&client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))})
+			if err != nil {
+				ScaleExpectation.ObserveScale(key, expectations.Delete, pod.Name)
+				if !errors.IsNotFound(err) {
+					klog.FromContext(ctx).Error(err, "Delete pod failed", "sandbox", klog.KObj(box))
+					return err
+				}
 			}
+			klog.FromContext(ctx).Info("Delete pod success", "sandbox", klog.KObj(box))
 		}
-		klog.FromContext(ctx).Info("Delete pod success", "sandbox", klog.KObj(box))
+		if waitForPodDeletion {
+			klog.FromContext(ctx).Info("Sandbox wait pod paused", "sandbox", klog.KObj(box))
+			return nil
+		}
 	}
-	if waitForPodDeletion {
-		klog.FromContext(ctx).Info("Sandbox wait pod paused", "sandbox", klog.KObj(box))
-		return nil
-	}
-	// The caller's deletion completion requirement is satisfied.
-	// Pass a fresh condition rather than mutating cond in place.
+	// The Pod is gone or the caller's deletion completion requirement is satisfied.
+	// Pass a fresh condition rather than mutating cond in place. cond points
+	// into newStatus.Conditions, so mutating it made the SetSandboxCondition
+	// call below a guaranteed no-op (its currentCond is the same, already
+	// mutated element) and the LastTransitionTime write happened through the
+	// raw pointer — refreshing it every reconcile, defeating the DeepEqual
+	// short-circuit in updateSandboxStatus and driving a status-write hot loop
+	// while the sandbox stays Paused. Letting SetSandboxCondition own the
+	// update means LastTransitionTime advances only on a real Status transition.
 	utils.SetSandboxCondition(newStatus, metav1.Condition{
 		Type:               string(agentsv1alpha1.SandboxConditionPaused),
 		Status:             metav1.ConditionTrue,
