@@ -18,17 +18,13 @@ package core
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -95,14 +91,8 @@ func ensureStopPaused(
 ) error {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
-	// A Pod no longer owned by this Sandbox must not be deleted: the binding in
-	// status may be stale, and the Pod could belong to another Sandbox that
-	// reused the name.
-	if pod == nil || !podOwnedBySandbox(pod, box) {
-		if pod != nil {
-			klog.FromContext(ctx).Info("Skipping deletion of pod not owned by this sandbox, pause phase completed",
-				"sandbox", klog.KObj(box), "pod", klog.KObj(pod))
-		}
+	// Pod deletion completed, pause done.
+	if pod == nil {
 		// Pass a fresh condition rather than mutating cond in place. cond points
 		// into newStatus.Conditions, so mutating it made the SetSandboxCondition
 		// call below a guaranteed no-op (its currentCond is the same, already
@@ -254,49 +244,11 @@ func sandboxControllerOwnerRef(pod *corev1.Pod) *metav1.OwnerReference {
 	return ref
 }
 
-// podOwnedBySandbox reports whether pod is controlled by box. Status bindings
-// can be stale, so deletion and adoption paths must verify ownership before
-// acting on a bound Pod.
-func podOwnedBySandbox(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) bool {
+// PodOwnedBySandbox reports whether pod is controlled by box.
+func PodOwnedBySandbox(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) bool {
 	if pod == nil || box == nil {
 		return false
 	}
 	ref := sandboxControllerOwnerRef(pod)
 	return ref != nil && ref.UID == box.UID && ref.Name == box.Name
-}
-
-// foreignSandboxPodOwner returns the owner UID and name of a Sandbox that is not
-// box but owns pod. A same-name owner with a different UID is a previous
-// generation of box waiting for garbage collection, not a foreign Sandbox.
-func foreignSandboxPodOwner(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) (types.UID, string, bool) {
-	for i := range pod.OwnerReferences {
-		ref := &pod.OwnerReferences[i]
-		if !isSandboxOwnerRef(ref) {
-			continue
-		}
-		if ref.UID != box.UID && ref.Name != box.Name {
-			return ref.UID, ref.Name, true
-		}
-	}
-	return "", "", false
-}
-
-// alternatePodName returns a deterministic Pod name for box that differs from
-// box.Name. Deriving it from the Sandbox UID keeps the name stable across
-// reconciles so a retry after a status write failure finds the same Pod.
-func alternatePodName(box *agentsv1alpha1.Sandbox) string {
-	sum := sha256.Sum256([]byte(box.UID))
-	suffix := hex.EncodeToString(sum[:8])
-	base := box.Name
-	if base == "" {
-		base = "sandbox"
-	}
-	maxBase := validation.DNS1123SubdomainMaxLength - len(suffix) - 1
-	if len(base) > maxBase {
-		base = strings.TrimRight(base[:maxBase], "-.")
-	}
-	if base == "" {
-		base = "sandbox"
-	}
-	return base + "-" + suffix
 }

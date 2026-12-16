@@ -117,7 +117,7 @@ func TestCreatePod(t *testing.T) {
 			expectMessage: "pvc test-pvc is invalid",
 		},
 		{
-			name:        "AlreadyExists with pod owned by sandbox - adopts pod, records binding, no event, no condition",
+			name:        "AlreadyExists is treated as idempotent success and records binding, no event, no condition",
 			createErr:   apierrors.NewAlreadyExists(schema.GroupResource{Resource: "pods"}, "test-sandbox"),
 			existingPod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"}},
 			newStatus:   &agentsv1alpha1.SandboxStatus{},

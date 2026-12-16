@@ -819,7 +819,6 @@ func TestEnsureStopPaused(t *testing.T) {
 		wantDeleteCalls       int
 		wantDeleteUID         types.UID
 		wantPodGone           bool
-		wantPodSurvive        bool
 		waitForPodDeletion    bool
 		wantPaused            bool
 		wantDeleteExpectation bool
@@ -890,34 +889,6 @@ func TestEnsureStopPaused(t *testing.T) {
 			wantErr:            true,
 			wantDeleteCalls:    1,
 			wantDeleteUID:      podUID,
-		},
-		{
-			name: "pod owned by another sandbox - deletion skipped and pause completed",
-			pod: ownedPod(func(p *corev1.Pod) {
-				p.OwnerReferences = []metav1.OwnerReference{{
-					APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
-					Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
-					Name:               "other-sandbox",
-					UID:                types.UID("other-sandbox-uid"),
-					Controller:         ptr.To(true),
-					BlockOwnerDeletion: ptr.To(true),
-				}}
-			}),
-			seedPod:               true,
-			waitForPodDeletion:    true,
-			wantDeleteCalls:       0,
-			wantPodSurvive:        true,
-			wantPaused:            true,
-			wantDeleteExpectation: false,
-			validate: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
-				cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPaused))
-				if cond == nil || cond.Status != metav1.ConditionTrue {
-					t.Errorf("Expected Paused condition to be True when foreign pod is ignored, got %v", cond)
-				}
-				if cond.Reason != agentsv1alpha1.SandboxPausedReasonStopPauseSucceed {
-					t.Errorf("Expected reason %s, got %s", agentsv1alpha1.SandboxPausedReasonStopPauseSucceed, cond.Reason)
-				}
-			},
 		},
 		{
 			name: "delete accepted with pod still present - pause completes without waiting",
@@ -1026,7 +997,7 @@ func TestEnsureStopPaused(t *testing.T) {
 			if tt.wantPaused && cond.Reason != agentsv1alpha1.SandboxPausedReasonStopPauseSucceed {
 				t.Errorf("pause completion reason = %s", cond.Reason)
 			}
-			if tt.seedPod && !tt.waitForPodDeletion && tt.wantPaused && tt.wantDeleteCalls > 0 {
+			if tt.seedPod && !tt.waitForPodDeletion && tt.wantPaused {
 				got := &corev1.Pod{}
 				if err := cli.Get(t.Context(), client.ObjectKeyFromObject(tt.pod), got); err != nil {
 					t.Fatalf("pod should still exist when pause completes: %v", err)
@@ -1040,12 +1011,6 @@ func TestEnsureStopPaused(t *testing.T) {
 				getErr := cli.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "test-sandbox"}, got)
 				if getErr == nil {
 					t.Error("Expected pod to be deleted from the cluster")
-				}
-			}
-			if tt.wantPodSurvive {
-				got := &corev1.Pod{}
-				if getErr := cli.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "test-sandbox"}, got); getErr != nil {
-					t.Errorf("Expected pod to survive, got error: %v", getErr)
 				}
 			}
 			pendingDelete := ScaleExpectation.GetExpectations(key)[expectations.Delete]

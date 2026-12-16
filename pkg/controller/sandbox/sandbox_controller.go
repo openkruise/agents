@@ -271,6 +271,14 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		// created), not an error to surface to the workqueue.
 		pod, err = nil, nil
 	}
+	if pod != nil && box.Status.PodInfo.Name != "" && !core.PodOwnedBySandbox(pod, box) {
+		klog.FromContext(ctx).Error(
+			fmt.Errorf("pod %s/%s is not owned by sandbox %s/%s", pod.Namespace, pod.Name, box.Namespace, box.Name),
+			"Sandbox status bound pod owner reference no longer belongs to sandbox",
+			"sandbox", klog.KObj(box), "sandboxUID", box.UID,
+			"pod", klog.KObj(pod), "podOwner", metav1.GetControllerOf(pod))
+		return reconcile.Result{}, nil
+	}
 	// Record sandbox lifecycle metrics on every reconcile
 	recordSandboxMetrics(box, pod)
 

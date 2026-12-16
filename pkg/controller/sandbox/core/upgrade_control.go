@@ -455,14 +455,6 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 	isCheckpointRestore := box.Spec.UpgradePolicy != nil &&
 		box.Spec.UpgradePolicy.Type == agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore
 
-	// Status bindings can be stale. A Pod that is not controlled by this Sandbox
-	// must survive the upgrade and must not be treated as the replacement Pod;
-	// fall through to creation, which handles any name collision.
-	if pod != nil && !podOwnedBySandbox(pod, box) {
-		logger.Info("Ignoring pod not owned by this sandbox during recreate upgrade", "pod", klog.KObj(pod))
-		pod = nil
-	}
-
 	// Step 1: Delete old Pod (has old template hash)
 	if pod != nil && pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != newStatus.UpdateRevision {
 		if !pod.DeletionTimestamp.IsZero() {

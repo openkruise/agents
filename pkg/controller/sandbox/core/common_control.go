@@ -168,20 +168,8 @@ func (r *commonControl) EnsureSandboxRunning(ctx context.Context, args EnsureFun
 	// A pod owned by a previous sandbox generation with the same name must not
 	// be adopted (issue #756): stay Pending, surface an event, and wait for the
 	// GC controller to reclaim it. The pod watch retriggers the reconcile once
-	// it is gone, then a fresh pod is created. If instead the pod belongs to a
-	// different live Sandbox (the binding is stale and the name was reused),
-	// create this Sandbox's Pod under an alternate name instead of waiting.
+	// it is gone, then a fresh pod is created.
 	if staleOwner, stale := StaleSandboxPodOwner(pod, box); stale {
-		if foreignUID, foreignName, foreign := foreignSandboxPodOwner(pod, box); foreign {
-			klog.FromContext(ctx).Info("existing pod is owned by another sandbox, creating pod under an alternate name",
-				"sandbox", klog.KObj(box), "pod", klog.KObj(pod),
-				"podOwnerUID", string(foreignUID), "podOwnerName", foreignName)
-			if requeueAfter, shouldReturn := r.rateLimiter.getRateLimitDuration(ctx, nil, box); shouldReturn {
-				return requeueAfter, nil
-			}
-			_, err := r.podControl.CreatePod(ctx, CreatePodArgs{Box: box, NewStatus: newStatus, AdvertiseRuntimeTLS: true})
-			return 0, err
-		}
 		klog.FromContext(ctx).Info("existing pod is owned by a previous sandbox generation, waiting for GC to delete it",
 			"sandbox", klog.KObj(box), "pod", klog.KObj(pod),
 			"podOwnerUID", string(staleOwner), "sandboxUID", string(box.UID))
@@ -459,14 +447,7 @@ func (r *commonControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureFu
 func (r *commonControl) EnsureSandboxTerminated(ctx context.Context, args EnsureFuncArgs) error {
 	pod, box, _ := args.Pod, args.Box, args.NewStatus
 	var err error
-	// A Pod not owned by this Sandbox must survive termination: status bindings
-	// can be stale, and the Pod may now belong to another Sandbox that reused
-	// the name. Treat it as absent so the finalizer is still released.
-	if pod == nil || !podOwnedBySandbox(pod, box) {
-		if pod != nil {
-			klog.FromContext(ctx).Info("Skipping deletion of pod not owned by this sandbox",
-				"sandbox", klog.KObj(box), "pod", klog.KObj(pod))
-		}
+	if pod == nil {
 		if controllerutil.ContainsFinalizer(box, SandboxFinalizer) {
 			ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerRemoveFinalizer)
 			_, err = utils.PatchFinalizer(ctx, r.Client, box, utils.RemoveFinalizerOpType, SandboxFinalizer)

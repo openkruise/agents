@@ -1523,48 +1523,6 @@ func TestEnsureSandboxUpgraded_BoundPodNameDifferentFromSandbox(t *testing.T) {
 	}
 }
 
-func TestPerformRecreateUpgrade_StaleBindingPodSurvives(t *testing.T) {
-	box := newUpgradeTestSandbox(nil, nil)
-	foreignPod := newRunningPod()
-	foreignPod.UID = types.UID("foreign-pod-uid")
-	foreignPod.OwnerReferences = []metav1.OwnerReference{{
-		APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
-		Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
-		Name:               "other-sandbox",
-		UID:                types.UID("other-sandbox-uid"),
-		Controller:         ptr.To(true),
-		BlockOwnerDeletion: ptr.To(true),
-	}}
-	t.Cleanup(func() { ScaleExpectation.DeleteExpectations(GetControllerKey(box)) })
-
-	control := newTestCommonControl(nil, foreignPod.DeepCopy()).upgradeControl
-	status := &agentsv1alpha1.SandboxStatus{UpdateRevision: "new-revision"}
-	done, err := control.performRecreateUpgrade(context.Background(), EnsureFuncArgs{
-		Pod:       foreignPod,
-		Box:       box,
-		NewStatus: status,
-	})
-	require.NoError(t, err)
-	assert.False(t, done)
-
-	surviving := &corev1.Pod{}
-	require.NoError(t, control.Get(context.Background(), types.NamespacedName{Namespace: box.Namespace, Name: box.Name}, surviving))
-	assert.Equal(t, foreignPod.UID, surviving.UID)
-	owner := metav1.GetControllerOf(surviving)
-	require.NotNil(t, owner)
-	assert.Equal(t, types.UID("other-sandbox-uid"), owner.UID)
-	assert.Equal(t, "other-sandbox", owner.Name)
-
-	altName := alternatePodName(box)
-	created := &corev1.Pod{}
-	require.NoError(t, control.Get(context.Background(), types.NamespacedName{Namespace: box.Namespace, Name: altName}, created))
-	createdOwner := metav1.GetControllerOf(created)
-	require.NotNil(t, createdOwner)
-	assert.Equal(t, box.UID, createdOwner.UID)
-	assert.Equal(t, box.Name, createdOwner.Name)
-	assert.Equal(t, altName, status.PodInfo.Name)
-}
-
 func TestPerformRecreateUpgrade_DeleteHook(t *testing.T) {
 	hookErr := errors.New("replacement preparation failed")
 	missingErr := apierrors.NewNotFound(corev1.Resource("pods"), "test-sandbox")
