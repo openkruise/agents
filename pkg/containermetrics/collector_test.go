@@ -138,6 +138,36 @@ func TestContainerMetricsScrape(t *testing.T) {
 			wantAbsent: []string{"agents_container_memory_working_set_bytes"},
 		},
 		{
+			name:       "v1 missing CPU usage and invalid RSS leave working set available",
+			membership: "2:cpuacct:/component\n3:memory:/component\n",
+			mountinfo: "32 25 0:28 / MOUNT/cpu ro - cgroup cgroup rw,cpuacct\n" +
+				"33 25 0:29 / MOUNT/memory ro - cgroup cgroup rw,memory\n",
+			files: map[string]string{
+				"memory/component/memory.usage_in_bytes": "400\n",
+				"memory/component/memory.stat":           "total_rss invalid\ntotal_inactive_file 150\n",
+			},
+			want: []string{"agents_container_memory_working_set_bytes 250\n"},
+			wantAbsent: []string{
+				"agents_container_cpu_usage_seconds_total",
+				"agents_container_memory_rss_bytes",
+			},
+		},
+		{
+			name:       "v2 missing CPU and inactive-file statistics leaves RSS available",
+			membership: "0::/component\n",
+			mountinfo:  "32 25 0:28 / MOUNT/unified ro - cgroup2 cgroup rw\n",
+			files: map[string]string{
+				"unified/component/cpu.stat":       "user_usec 2500000\n",
+				"unified/component/memory.current": "400\n",
+				"unified/component/memory.stat":    "anon 100\n",
+			},
+			want: []string{"agents_container_memory_rss_bytes 100\n"},
+			wantAbsent: []string{
+				"agents_container_cpu_usage_seconds_total",
+				"agents_container_memory_working_set_bytes",
+			},
+		},
+		{
 			name:       "configured requests and limits with cgroup usage",
 			membership: "0::/pod/component\n",
 			mountinfo:  "33 25 0:28 /pod/component MOUNT/container ro - cgroup2 cgroup rw\n",

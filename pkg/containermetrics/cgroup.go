@@ -109,7 +109,7 @@ func resolveMount(group string, mounts []*procfs.MountInfo, version, controller 
 }
 
 func readUint(file string) (uint64, error) {
-	data, err := os.ReadFile(file)
+	data, err := os.ReadFile(file) // #nosec G304 -- fixed statistic filename under a cgroup directory resolved from procfs
 	if err != nil {
 		return 0, err
 	}
@@ -117,7 +117,7 @@ func readUint(file string) (uint64, error) {
 }
 
 func readStats(file string) (map[string]string, error) {
-	data, err := os.ReadFile(file)
+	data, err := os.ReadFile(file) // #nosec G304 -- fixed statistic filename under a cgroup directory resolved from procfs
 	if err != nil {
 		return nil, err
 	}
