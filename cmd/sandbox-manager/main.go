@@ -36,9 +36,11 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	agentsclient "github.com/openkruise/agents/client"
 	"github.com/openkruise/agents/pkg/configreload"
+	"github.com/openkruise/agents/pkg/containermetrics"
 	"github.com/openkruise/agents/pkg/peersecurity"
 	"github.com/openkruise/agents/pkg/sandbox-manager/clients"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
@@ -481,6 +483,12 @@ func main() {
 		ConfigSource:      configSource,
 		ReadyBeforeConfig: readyBeforeConfig && secretConfigRef != "",
 	})
+
+	// Request and limit metrics use the Downward API env vars documented in
+	// pkg/containermetrics; deployment manifests must inject only configured resources.
+	if err := metrics.Registry.Register(containermetrics.NewCollector(logger)); err != nil {
+		logger.Error(err, "Unable to register container resource metrics")
+	}
 
 	// Start HTTP Server
 	stop := make(chan os.Signal, 1)

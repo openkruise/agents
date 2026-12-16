@@ -45,12 +45,14 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/client"
+	"github.com/openkruise/agents/pkg/containermetrics"
 	"github.com/openkruise/agents/pkg/controller"
 	sandboxctrl "github.com/openkruise/agents/pkg/controller/sandbox"
 	"github.com/openkruise/agents/pkg/controller/sandboxmetricsgc"
@@ -514,6 +516,13 @@ func main() {
 			defer cancel()
 			peerStopDone <- peerManager.Stop(stopCtx)
 		})
+	}
+	if metricsAddr != "0" {
+		// Request and limit metrics use the Downward API env vars documented in
+		// pkg/containermetrics; deployment manifests must inject only configured resources.
+		if err := metrics.Registry.Register(containermetrics.NewCollector(setupLog)); err != nil {
+			setupLog.Error(err, "Unable to register container resource metrics")
+		}
 	}
 	setupLog.Info("starting manager")
 	err = mgr.Start(ctx)
