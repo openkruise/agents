@@ -18,14 +18,26 @@ package core
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -34,6 +46,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
@@ -42,7 +55,9 @@ import (
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/features"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils/csiutils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/sidecarutils"
@@ -192,6 +207,572 @@ func TestCommonControl_BuildClaimOptionsScopesToClaimNamespace(t *testing.T) {
 	opts, err := control.buildClaimOptions(context.Background(), claim, sandboxSet)
 	require.NoError(t, err)
 	assert.Equal(t, claim.Namespace, opts.Namespace)
+}
+
+func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+	requestedMounts := []agentsv1alpha1.CSIMountConfig{{PvName: "claim-pv", MountPath: "/claim-data", SubPath: "claim", ReadOnly: true}}
+	for _, tt := range []struct {
+		name               string
+		configurationDelta bool
+		podDelta           string
+		mounts             []agentsv1alpha1.CSIMountConfig
+		memory             bool
+		withRuntime        bool
+		disableProbes      bool
+		mutate             func(*agentsv1alpha1.SandboxClaim, *agentsv1alpha1.Checkpoint, *agentsv1alpha1.SandboxSpec)
+		wantInvalid        bool
+	}{
+		{name: "invalid recovery template label", wantInvalid: true, mutate: func(_ *agentsv1alpha1.SandboxClaim, cp *agentsv1alpha1.Checkpoint, _ *agentsv1alpha1.SandboxSpec) {
+			cp.Status.SandboxTemplateName = "invalid/name"
+		}},
+		{name: "incompatible runtime override", wantInvalid: true, mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, _ *agentsv1alpha1.SandboxSpec) {
+			claim.Spec.Runtimes = []agentsv1alpha1.RuntimeConfig{{Name: "other-runtime"}}
+		}},
+		{name: "same runtime override", withRuntime: true, mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, spec *agentsv1alpha1.SandboxSpec) {
+			claim.Spec.Runtimes = spec.DeepCopy().Runtimes
+		}},
+		{name: "runtime cannot skip identity initialization", withRuntime: true, wantInvalid: true, mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, _ *agentsv1alpha1.SandboxSpec) {
+			claim.Spec.SkipInitRuntime = true
+		}},
+		{name: "envVars require a runtime", wantInvalid: true, mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, _ *agentsv1alpha1.SandboxSpec) {
+			claim.Spec.EnvVars = map[string]string{"NEW_ENV": "value"}
+		}},
+		{name: "mounts require a runtime", wantInvalid: true, mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, _ *agentsv1alpha1.SandboxSpec) {
+			claim.Spec.DynamicVolumesMount = requestedMounts
+		}},
+		{name: "disabled probe overrides", disableProbes: true, wantInvalid: true, mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, _ *agentsv1alpha1.SandboxSpec) {
+			claim.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{}
+		}},
+		{name: "invalid probe handler", wantInvalid: true, mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, _ *agentsv1alpha1.SandboxSpec) {
+			claim.Spec.Probes = []agentsv1alpha1.Probe{{Name: "idle"}}
+		}},
+		{name: "merged probes exceed the limit", wantInvalid: true, mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, spec *agentsv1alpha1.SandboxSpec) {
+			for i := 0; i < autopause.MaxSandboxProbes; i++ {
+				spec.Probes = append(spec.Probes, agentsv1alpha1.Probe{Name: fmt.Sprintf("probe-%d", i)})
+			}
+			claim.Spec.Probes = []agentsv1alpha1.Probe{{Name: "extra", Probe: corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}}}
+		}},
+		{name: "empty policy is rejected", wantInvalid: true, mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, _ *agentsv1alpha1.SandboxSpec) {
+			claim.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{}
+		}},
+		{name: "merge probes and apply policy", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, _ *agentsv1alpha1.SandboxSpec) {
+			claim.Spec.Probes = []agentsv1alpha1.Probe{{Name: "idle", Probe: corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}}}
+			claim.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{Resume: &agentsv1alpha1.ResumePolicy{OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{}}}
+		}},
+		{name: "empty deltas inherit the baseline"},
+		{name: "apply configuration differences only to the Sandbox CR", configurationDelta: true, podDelta: `{"spec":{"containers":[{"name":"injected","image":"runtime:v1"}]}}`},
+		{name: "Claim does not decode or apply Pod patches", configurationDelta: true, podDelta: `{"spec":{"containers":"invalid"}}`},
+		{name: "empty mount list does not inherit Checkpoint annotations", mounts: []agentsv1alpha1.CSIMountConfig{}},
+		{name: "use explicit dynamic mounts from the Claim", mounts: requestedMounts},
+		{name: "memory snapshot uses explicit dynamic mounts from the Claim", mounts: requestedMounts, memory: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			originalGates := map[string]bool{
+				string(features.AutoPauseControllerGate): utilfeature.DefaultFeatureGate.Enabled(features.AutoPauseControllerGate),
+				string(features.KruiseIntegrationGate):   utilfeature.DefaultFeatureGate.Enabled(features.KruiseIntegrationGate),
+			}
+			require.NoError(t, utilfeature.DefaultMutableFeatureGate.SetFromMap(map[string]bool{
+				string(features.AutoPauseControllerGate): !tt.disableProbes,
+				string(features.KruiseIntegrationGate):   true,
+			}))
+			t.Cleanup(func() { require.NoError(t, utilfeature.DefaultMutableFeatureGate.SetFromMap(originalGates)) })
+			tpl := &agentsv1alpha1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "baseline", Namespace: "default", UID: "template-uid"},
+				Spec: agentsv1alpha1.SandboxTemplateSpec{
+					Template:           &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}}},
+					PersistentContents: []string{agentsv1alpha1.CheckpointPersistentContentFilesystem},
+				},
+			}
+			if len(tt.mounts) > 0 || tt.withRuntime {
+				tpl.Spec.Runtimes = []agentsv1alpha1.RuntimeConfig{{Name: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime}}
+			}
+			cp := &agentsv1alpha1.Checkpoint{
+				ObjectMeta: metav1.ObjectMeta{Name: "snapshot", Namespace: tpl.Namespace, Annotations: map[string]string{
+					agentsv1alpha1.AnnotationCSIVolumeConfig: `[{"pvName":"source-pv","mountPath":"/source-data"}]`,
+				}},
+				Status: agentsv1alpha1.CheckpointStatus{Phase: agentsv1alpha1.CheckpointSucceeded, CheckpointId: "snapshot-id", SandboxTemplateName: tpl.Name, SandboxTemplateUID: tpl.UID},
+			}
+			if tt.memory {
+				cp.Spec.PersistentContents = []string{agentsv1alpha1.CheckpointPersistentContentMemory}
+			}
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tpl).Build()
+			wantImage := "app:v1"
+			if tt.configurationDelta {
+				wantImage = "app:v2"
+				source := &agentsv1alpha1.Sandbox{
+					ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: tpl.Namespace, UID: "source-uid"},
+					Spec:       agentsv1alpha1.SandboxSpec{EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{Template: tpl.Spec.Template.DeepCopy()}},
+				}
+				source.Spec.Template.Spec.Containers[0].Image = wantImage
+				source.Spec.Template.Annotations = map[string]string{"business": "source"}
+				raw, err := sandboxtemplate.BuildSandboxTemplateDelta(tpl, source)
+				require.NoError(t, err)
+				cp.Status.SandboxTemplateDelta = raw
+			}
+			if tt.podDelta != "" {
+				cp.Status.PodTemplateDelta.Raw = []byte(tt.podDelta)
+			}
+			spec, err := sandboxtemplate.BuildSandboxSpecFromCheckpoint(context.Background(), cli, cp)
+			require.NoError(t, err)
+			claim := &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: tpl.Namespace, UID: "claim-uid"},
+				Spec:       agentsv1alpha1.SandboxClaimSpec{CheckpointName: cp.Name, Annotations: map[string]string{"business": "claim"}, DynamicVolumesMount: tt.mounts},
+			}
+			control := NewCommonControl(cli, record.NewFakeRecorder(10), nil, nil).(*commonControl)
+			if len(tt.mounts) > 0 {
+				pv := &corev1.PersistentVolume{
+					ObjectMeta: metav1.ObjectMeta{Name: tt.mounts[0].PvName},
+					Spec: corev1.PersistentVolumeSpec{
+						PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+							Driver: "nasplugin.csi.alibabacloud.com", VolumeHandle: tt.mounts[0].PvName,
+							VolumeAttributes: map[string]string{"path": "/shares/data"},
+						}},
+						AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+					},
+				}
+				mountCache, _, err := cachetest.NewTestCache(t, pv)
+				require.NoError(t, err)
+				control.cache = mountCache
+				storageRegistry := storages.NewStorageProvider()
+				storageRegistry.RegisterProvider(pv.Spec.CSI.Driver, &storages.MountProvider{})
+				control.storageRegistry = storageRegistry
+			}
+			if tt.mutate != nil {
+				tt.mutate(claim, cp, spec)
+			}
+			before := spec.DeepCopy()
+			box, err := control.buildCheckpointClaimSandbox(context.Background(), claim, cp, spec)
+			assert.Equal(t, before, spec, "creating replicas must not modify the shared restore configuration")
+			if tt.wantInvalid {
+				require.ErrorIs(t, err, ErrInvalidClaimSpec)
+				require.Nil(t, box)
+				return
+			}
+			require.NoError(t, err)
+			if len(claim.Spec.Probes) > 0 {
+				assert.Equal(t, claim.Spec.Probes, box.Spec.Probes)
+				assert.Equal(t, claim.Spec.AutoPausePolicy, box.Spec.AutoPausePolicy)
+			}
+			if checkpointHasAgentRuntime(spec) {
+				initRequest, err := runtimeclient.GetInitRuntimeRequest(box)
+				require.NoError(t, err)
+				require.NotNil(t, initRequest)
+				assert.NotEmpty(t, initRequest.AccessToken)
+				assert.Equal(t, box.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken], initRequest.AccessToken)
+				assert.Equal(t, claim.Spec.EnvVars, initRequest.EnvVars)
+			}
+			require.Len(t, box.Spec.Template.Spec.Containers, 1, "Pod injection content must not be mixed into the Sandbox template")
+			assert.Equal(t, wantImage, box.Spec.Template.Spec.Containers[0].Image)
+			assert.Equal(t, "claim", box.Spec.Template.Annotations["business"])
+			assert.Equal(t, cp.Name, box.Annotations[agentsv1alpha1.AnnotationCheckpointName])
+			assert.NotContains(t, box.Annotations, agentsv1alpha1.AnnotationClaimTime)
+			assert.NotContains(t, box.Annotations, agentsv1alpha1.AnnotationRestoreFrom)
+			assert.NotContains(t, box.Spec.Template.Annotations, agentsv1alpha1.AnnotationRestoreFrom)
+			assert.NotContains(t, box.Spec.Template.Annotations, agentsv1alpha1.AnnotationCheckpointName)
+			assert.Equal(t, agentsv1alpha1.ClaimMethodCheckpoint, box.Labels[agentsv1alpha1.LabelSandboxClaimMethod])
+			assert.Equal(t, tpl.Name, box.Annotations[agentsv1alpha1.AnnotationSandboxTemplate])
+			assert.Equal(t, claim.Name, box.Labels[agentsv1alpha1.LabelSandboxClaimName])
+			assert.Equal(t, tpl.Spec.PersistentContents, box.Spec.PersistentContents)
+			assert.Empty(t, box.Spec.OndemandVolumesMount)
+			if len(tt.mounts) > 0 {
+				var gotMounts []agentsv1alpha1.CSIMountConfig
+				require.NoError(t, json.Unmarshal([]byte(box.Annotations[agentsv1alpha1.AnnotationCSIVolumeConfig]), &gotMounts))
+				assert.Equal(t, tt.mounts, gotMounts)
+			} else {
+				assert.NotContains(t, box.Annotations, agentsv1alpha1.AnnotationCSIVolumeConfig)
+			}
+			assert.Empty(t, box.OwnerReferences)
+			other, err := control.buildCheckpointClaimSandbox(context.Background(), claim, cp, spec)
+			require.NoError(t, err)
+			box.Spec.Template.Spec.Containers[0].Image = "changed:v1"
+			box.Spec.Template.Annotations["business"] = "changed"
+			assert.Equal(t, wantImage, other.Spec.Template.Spec.Containers[0].Image)
+			assert.Equal(t, "claim", other.Spec.Template.Annotations["business"])
+			assert.Equal(t, before, spec, "replicas must not affect each other or modify the shared restore configuration")
+		})
+	}
+}
+
+func TestCommonControl_EnsureCheckpointClaim(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	cert := &x509.Certificate{
+		SerialNumber: big.NewInt(1), DNSNames: []string{runtimeclient.RuntimeServerSNI},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IsCA: true, BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	require.NoError(t, err)
+	bundle := &runtimeclient.TLSBundle{CABundle: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
+	for _, tt := range []struct {
+		name                                    string
+		ready, delivered, mount                 bool
+		initFailure, mountFailure               bool
+		invalidInit, invalidMount, patchFailure bool
+		claimTimeout, readyTimeout              bool
+		missingCheckpoint, missingTemplate      bool
+		replicas                                int32
+		existingReplicas                        *int32
+		wantCalls                               []string
+		wantClaimed                             int32
+		wantCompleted, wantErr                  bool
+		wantCheckpointReads, wantTemplateReads  int
+	}{
+		{name: "Claim initializes after the Pod is ready", ready: true, replicas: 1, wantCalls: []string{"init"}, wantClaimed: 1, wantCompleted: true},
+		{name: "unready Pod is neither initialized nor delivered", replicas: 1},
+		{name: "full replica slots do not read a missing Checkpoint", replicas: 2, missingCheckpoint: true},
+		{name: "full replica slots do not read a missing template", replicas: 2, missingTemplate: true},
+		{name: "excess replicas do not read restore configuration", replicas: 1, existingReplicas: ptr.To(int32(2)), missingCheckpoint: true, missingTemplate: true},
+		{name: "remaining replica slots require the Checkpoint", replicas: 2, existingReplicas: ptr.To(int32(1)), missingCheckpoint: true, wantCompleted: true, wantCheckpointReads: 1},
+		{name: "remaining replica slots require the template", replicas: 2, existingReplicas: ptr.To(int32(1)), missingTemplate: true, wantCompleted: true, wantCheckpointReads: 1, wantTemplateReads: 1},
+		{name: "delivered replica is not initialized again", ready: true, delivered: true, replicas: 1, wantClaimed: 1, wantCompleted: true},
+		{name: "Claim mounts OSS after init completes", ready: true, mount: true, replicas: 1, wantCalls: []string{"init", "mount"}, wantClaimed: 1, wantCompleted: true},
+		{name: "each replica is initialized and mounted separately", ready: true, mount: true, replicas: 2, wantCalls: []string{"init", "mount", "init", "mount"}, wantClaimed: 2, wantCompleted: true},
+		{name: "init failure prevents delivery and mounting", ready: true, mount: true, initFailure: true, replicas: 1, wantCalls: []string{"init"}, wantErr: true},
+		{name: "OSS mount failure prevents delivery", ready: true, mount: true, mountFailure: true, replicas: 1, wantCalls: []string{"init", "mount"}, wantErr: true},
+		{name: "timed-out Claim does not execute init", ready: true, claimTimeout: true, replicas: 1, wantCompleted: true},
+		{name: "replica wait timeout prevents init", ready: true, readyTimeout: true, replicas: 1, wantCompleted: true},
+		{name: "unready replica wait timeout completes the Claim", readyTimeout: true, replicas: 1, wantCompleted: true},
+		{name: "invalid init annotation prevents delivery", ready: true, invalidInit: true, replicas: 1, wantErr: true},
+		{name: "invalid mount annotation prevents initialization", ready: true, invalidMount: true, replicas: 1, wantErr: true},
+		{name: "delivery marker patch failure preserves the error", ready: true, patchFailure: true, replicas: 1, wantCalls: []string{"init"}, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := make(chan string, 10)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPost, r.Method)
+				switch r.URL.Path {
+				case "/init":
+					var request struct {
+						EnvVars     map[string]string `json:"envVars"`
+						AccessToken string            `json:"accessToken"`
+					}
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+					assert.Equal(t, map[string]string{"CLAIM_ENV": "new"}, request.EnvVars)
+					assert.Equal(t, "claim-token", request.AccessToken)
+					calls <- "init"
+					if tt.initFailure {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				case "/v1/storage/mounts":
+					var request runtimeclient.CreateMountRequest
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+					assert.Equal(t, "ossplugin.csi.alibabacloud.com", request.Driver)
+					assert.Equal(t, "/claim-data", request.PublishRequest.GetTargetPath())
+					calls <- "mount"
+					w.Header().Set("Content-Type", "application/json")
+					assert.NoError(t, json.NewEncoder(w).Encode(runtimeclient.CreateMountResponse{Success: !tt.mountFailure, MountPath: "/claim-data", Message: "mount result"}))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, MinVersion: tls.VersionTLS12}
+			server.StartTLS()
+			t.Cleanup(server.Close)
+			host, port, err := net.SplitHostPort(server.Listener.Addr().String())
+			require.NoError(t, err)
+			claim := &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default", UID: "claim-uid"},
+				Spec: agentsv1alpha1.SandboxClaimSpec{CheckpointName: "snapshot", Replicas: &tt.replicas,
+					ClaimTimeout: &metav1.Duration{Duration: time.Minute}, WaitReadyTimeout: &metav1.Duration{Duration: time.Minute}},
+			}
+			start := metav1.Now()
+			if tt.claimTimeout {
+				start = metav1.NewTime(time.Now().Add(-2 * time.Minute))
+			}
+			status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
+			tpl := &agentsv1alpha1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "baseline", Namespace: claim.Namespace, UID: "template-uid"},
+				Spec:       agentsv1alpha1.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}}}},
+			}
+			cp := &agentsv1alpha1.Checkpoint{ObjectMeta: metav1.ObjectMeta{Name: claim.Spec.CheckpointName, Namespace: claim.Namespace},
+				Status: agentsv1alpha1.CheckpointStatus{Phase: agentsv1alpha1.CheckpointSucceeded, CheckpointId: "snapshot-id", SandboxTemplateName: tpl.Name, SandboxTemplateUID: tpl.UID}}
+			pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "claim-pv"}, Spec: corev1.PersistentVolumeSpec{
+				PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "ossplugin.csi.alibabacloud.com", VolumeHandle: "claim-pv"}},
+				AccessModes:            []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+			}}
+			objects := []client.Object{pv}
+			if !tt.missingCheckpoint {
+				objects = append(objects, cp)
+			}
+			if !tt.missingTemplate {
+				objects = append(objects, tpl)
+			}
+			existingReplicas := tt.replicas
+			if tt.existingReplicas != nil {
+				existingReplicas = *tt.existingReplicas
+			}
+			for i := int32(0); i < existingReplicas; i++ {
+				box := &agentsv1alpha1.Sandbox{
+					ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("replica-%d", i), Namespace: claim.Namespace, UID: types.UID(fmt.Sprintf("replica-uid-%d", i)), CreationTimestamp: metav1.Now(),
+						Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: string(claim.UID), agentsv1alpha1.AnnotationRuntimeAccessToken: "claim-token",
+							agentsv1alpha1.AnnotationRuntimeTLSPort: port, agentsv1alpha1.AnnotationInitRuntimeRequest: `{"envVars":{"CLAIM_ENV":"new"},"accessToken":"claim-token"}`}},
+					Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxPending, PodInfo: agentsv1alpha1.PodInfo{PodIP: host}},
+				}
+				if tt.ready {
+					box.Status.Phase = agentsv1alpha1.SandboxRunning
+					box.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}
+				}
+				if tt.delivered {
+					box.Annotations[agentsv1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
+				}
+				if tt.mount {
+					box.Annotations[agentsv1alpha1.AnnotationCSIVolumeConfig] = `[{"pvName":"claim-pv","mountPath":"/claim-data"}]`
+				}
+				if tt.readyTimeout {
+					box.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Minute))
+				}
+				if tt.invalidInit {
+					box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = "{"
+				}
+				if tt.invalidMount {
+					box.Annotations[agentsv1alpha1.AnnotationCSIVolumeConfig] = "{"
+				}
+				objects = append(objects, box)
+			}
+			testCache, cli, err := cachetest.NewTestCache(t, objects...)
+			require.NoError(t, err)
+			watchedClient, ok := cli.(client.WithWatch)
+			require.True(t, ok)
+			checkpointReads, templateReads := 0, 0
+			patchErr := fmt.Errorf("injected delivery marker patch failure")
+			countingClient := interceptor.NewClient(watchedClient, interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if tt.patchFailure {
+						return patchErr
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					switch obj.(type) {
+					case *agentsv1alpha1.Checkpoint:
+						checkpointReads++
+					case *agentsv1alpha1.SandboxTemplate:
+						templateReads++
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			control := NewCommonControl(countingClient, record.NewFakeRecorder(10), testCache, bundle).(*commonControl)
+			registry := storages.NewStorageProvider()
+			registry.RegisterProvider(pv.Spec.CSI.Driver, &storages.MountProvider{})
+			control.storageRegistry = registry
+			t.Cleanup(func() { checkpointClaimCreateExpectations.DeleteExpectations(string(claim.UID)) })
+			strategy, err := control.ensureCheckpointClaim(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
+			if tt.wantErr {
+				require.Error(t, err)
+				if tt.patchFailure {
+					require.ErrorIs(t, err, patchErr)
+				}
+				if tt.invalidInit {
+					var syntaxErr *json.SyntaxError
+					require.ErrorAs(t, err, &syntaxErr)
+				}
+				if tt.invalidMount {
+					require.ErrorContains(t, err, "failed to unmarshal csi mount options")
+				}
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantClaimed, status.ClaimedReplicas)
+			assert.Equal(t, tt.wantCompleted, status.Phase == agentsv1alpha1.SandboxClaimPhaseCompleted)
+			if !tt.wantCompleted && !tt.wantErr {
+				assert.Equal(t, RequeueAfter(ClaimRetryInterval), strategy)
+				assert.Equal(t, fmt.Sprintf("Restoring checkpoint: %d/%d delivered; waiting for readiness, initialization and mounts", tt.wantClaimed, tt.replicas), status.Message)
+			}
+			var gotCalls []string
+			for len(calls) > 0 {
+				gotCalls = append(gotCalls, <-calls)
+			}
+			assert.Equal(t, tt.wantCalls, gotCalls)
+			for i := int32(0); i < existingReplicas; i++ {
+				box := &agentsv1alpha1.Sandbox{}
+				require.NoError(t, cli.Get(t.Context(), client.ObjectKey{Namespace: claim.Namespace, Name: fmt.Sprintf("replica-%d", i)}, box))
+				assert.Equal(t, tt.wantClaimed > 0, box.Annotations[agentsv1alpha1.AnnotationClaimTime] != "")
+				for _, condition := range box.Status.Conditions {
+					assert.NotEqual(t, string(agentsv1alpha1.RuntimeInitialized), condition.Type)
+				}
+			}
+			if tt.wantClaimed > 0 || (!tt.wantCompleted && !tt.wantErr) {
+				_, err = control.ensureCheckpointClaim(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
+				require.NoError(t, err)
+				assert.Empty(t, calls, "repeated reconciliations must not execute init or mount again")
+			}
+			assert.Equal(t, tt.wantCheckpointReads, checkpointReads, "only read Checkpoints when creating replicas")
+			assert.Equal(t, tt.wantTemplateReads, templateReads, "only read templates when creating replicas")
+		})
+	}
+}
+
+func TestCommonControl_CheckpointClaimCreation(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		mutate       func(*agentsv1alpha1.SandboxClaim, *agentsv1alpha1.Checkpoint)
+		failure      string
+		pending      bool
+		expired      bool
+		wantErr      bool
+		wantReason   string
+		wantCreated  int
+		wantStrategy RequeueStrategy
+	}{
+		{name: "create the missing replicas", wantCreated: 2, wantStrategy: RequeueAfter(ClaimRetryInterval)},
+		{name: "deleting Claim clears creation expectations", pending: true, mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
+			now := metav1.Now()
+			claim.DeletionTimestamp = &now
+		}},
+		{name: "missing UID", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) { claim.UID = "" }},
+		{name: "two sources", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
+			claim.Spec.TemplateName = "pool"
+		}},
+		{name: "reserved identity annotation", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
+			claim.Spec.Annotations = map[string]string{agentsv1alpha1.AnnotationSandboxTemplate: "spoofed"}
+		}},
+		{name: "invalid delivery label", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) { claim.Name = "invalid/name" }},
+		{name: "zero replicas", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
+			claim.Spec.Replicas = ptr.To(int32(0))
+		}},
+		{name: "list failure", failure: "list", wantErr: true},
+		{name: "Checkpoint read failure", failure: "checkpoint", wantErr: true},
+		{name: "template read failure", failure: "template", wantErr: true},
+		{name: "invalid restored template type", wantErr: true, mutate: func(_ *agentsv1alpha1.SandboxClaim, cp *agentsv1alpha1.Checkpoint) {
+			cp.Status.SandboxTemplateDelta.Raw = []byte(`{"templatePatch":{"spec":{"containers":"invalid"}},"configurationPatch":{}}`)
+		}},
+		{name: "invalid runtime overrides complete the Claim", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
+			claim.Spec.Runtimes = []agentsv1alpha1.RuntimeConfig{{Name: "other"}}
+		}},
+		{name: "uncertain Create failure is terminal", failure: "create", wantReason: "CheckpointRestoreFailed"},
+		{name: "cancellation before Create", failure: "cancel", wantErr: true},
+		{name: "wait for an unobserved creation", pending: true, wantStrategy: RequeueAfter(ClaimRetryInterval)},
+		{name: "expired creation expectation completes the Claim", pending: true, expired: true, wantReason: "CheckpointRestoreFailed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			claim := &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default", UID: "creation-claim-uid"},
+				Spec:       agentsv1alpha1.SandboxClaimSpec{CheckpointName: "snapshot", Replicas: ptr.To(int32(2))},
+			}
+			tpl := &agentsv1alpha1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "baseline", Namespace: claim.Namespace, UID: "template-uid"},
+				Spec:       agentsv1alpha1.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}}}},
+			}
+			cp := &agentsv1alpha1.Checkpoint{
+				ObjectMeta: metav1.ObjectMeta{Name: claim.Spec.CheckpointName, Namespace: claim.Namespace},
+				Status:     agentsv1alpha1.CheckpointStatus{Phase: agentsv1alpha1.CheckpointSucceeded, CheckpointId: "snapshot-id", SandboxTemplateName: tpl.Name, SandboxTemplateUID: tpl.UID},
+			}
+			if tt.mutate != nil {
+				tt.mutate(claim, cp)
+			}
+			claimKey := string(claim.UID)
+			t.Cleanup(func() { checkpointClaimCreateExpectations.DeleteExpectations(claimKey) })
+			if tt.pending {
+				checkpointClaimCreateExpectations.ExpectScale(claimKey, expectations.Create, "unobserved")
+			}
+			if tt.expired {
+				original := expectations.ExpectationTimeout
+				expectations.ExpectationTimeout = -time.Second
+				t.Cleanup(func() { expectations.ExpectationTimeout = original })
+			}
+			testCache, cli, err := cachetest.NewTestCache(t, cp, tpl)
+			require.NoError(t, err)
+			watchedClient, ok := cli.(client.WithWatch)
+			require.True(t, ok)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			injectedErr := apierrors.NewForbidden(agentsv1alpha1.GroupVersion.WithResource("sandboxes").GroupResource(), "replica", fmt.Errorf("injected failure"))
+			creates := 0
+			controlledClient := interceptor.NewClient(watchedClient, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if tt.failure == "list" {
+						return injectedErr
+					}
+					return c.List(ctx, list, opts...)
+				},
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					switch obj.(type) {
+					case *agentsv1alpha1.Checkpoint:
+						if tt.failure == "checkpoint" {
+							return injectedErr
+						}
+					case *agentsv1alpha1.SandboxTemplate:
+						if tt.failure == "template" {
+							return injectedErr
+						}
+					}
+					err := c.Get(ctx, key, obj, opts...)
+					if _, ok := obj.(*agentsv1alpha1.SandboxTemplate); ok && tt.failure == "cancel" {
+						cancel()
+					}
+					return err
+				},
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					creates++
+					if tt.failure == "create" {
+						return injectedErr
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			})
+			recorder := record.NewFakeRecorder(10)
+			control := NewCommonControl(controlledClient, recorder, testCache, nil).(*commonControl)
+			start := metav1.Now()
+			status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
+			strategy, err := control.EnsureClaimClaiming(ctx, ClaimArgs{Claim: claim, NewStatus: status})
+			if tt.wantErr {
+				require.Error(t, err)
+				if tt.failure == "cancel" {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+				if tt.failure == "list" || tt.failure == "checkpoint" || tt.failure == "template" {
+					require.ErrorIs(t, err, injectedErr)
+				}
+			} else {
+				require.NoError(t, err)
+			}
+			if tt.wantReason != "" {
+				assert.Equal(t, RequeueImmediately(), strategy)
+				assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+				condition := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+				require.NotNil(t, condition)
+				assert.Equal(t, tt.wantReason, condition.Reason)
+				select {
+				case event := <-recorder.Events:
+					assert.Contains(t, event, "Warning "+tt.wantReason)
+				default:
+					t.Fatal("missing failure event")
+				}
+			} else {
+				assert.Equal(t, tt.wantStrategy, strategy)
+			}
+			assert.Zero(t, status.ClaimedReplicas)
+			boxes := &agentsv1alpha1.SandboxList{}
+			require.NoError(t, cli.List(t.Context(), boxes))
+			require.Len(t, boxes.Items, tt.wantCreated)
+			if tt.wantCreated > 0 {
+				assert.Equal(t, tt.wantCreated, creates)
+				for _, box := range boxes.Items {
+					assert.Equal(t, string(claim.UID), box.Annotations[agentsv1alpha1.AnnotationOwner])
+					assert.Equal(t, cp.Name, box.Annotations[agentsv1alpha1.AnnotationCheckpointName])
+					assert.Empty(t, box.Annotations[agentsv1alpha1.AnnotationClaimTime])
+					assert.Empty(t, box.OwnerReferences)
+				}
+				strategy, err = control.EnsureClaimClaiming(ctx, ClaimArgs{Claim: claim, NewStatus: status})
+				require.NoError(t, err)
+				assert.Equal(t, RequeueAfter(ClaimRetryInterval), strategy)
+				assert.Equal(t, tt.wantCreated, creates, "observing the replicas must not create replacements")
+				assert.Empty(t, checkpointClaimCreateExpectations.GetExpectations(claimKey))
+			} else if tt.failure != "create" {
+				assert.Zero(t, creates)
+			}
+			if !claim.DeletionTimestamp.IsZero() {
+				assert.Empty(t, checkpointClaimCreateExpectations.GetExpectations(claimKey))
+			}
+		})
+	}
 }
 
 func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
@@ -1081,6 +1662,15 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 	now := metav1.Now()
 	pastTime := metav1.NewTime(now.Add(-10 * time.Second))
 	futureTime := metav1.NewTime(now.Add(-1 * time.Second))
+	checkpointClaim := func(ttl *metav1.Duration, reserve bool) *agentsv1alpha1.SandboxClaim {
+		return &agentsv1alpha1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "checkpoint-claim", Namespace: "default", UID: "checkpoint-claim-uid"},
+			Spec: agentsv1alpha1.SandboxClaimSpec{
+				CheckpointName: "snapshot", Replicas: ptr.To(int32(2)), ClaimTimeout: &metav1.Duration{Duration: time.Second},
+				TTLAfterCompleted: ttl, ReserveFailedSandbox: reserve,
+			},
+		}
+	}
 
 	tests := []struct {
 		name               string
@@ -1090,6 +1680,14 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 		expectError        bool
 		expectDeleted      bool
 		expectedRequeueMin time.Duration // minimum expected requeue time (for TTL not yet expired)
+		checkpoint         bool
+		cleanupFailure     string
+		expectUndelivered  bool
+		expectReserved     bool
+		pendingCreate      bool
+		creationWait       time.Duration
+		creationLost       bool
+		restoreFailure     bool
 	}{
 		{
 			name: "no TTL configured - should not requeue",
@@ -1192,16 +1790,171 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 			expectError:      false,
 			expectDeleted:    false,
 		},
+		{
+			name:  "checkpoint timeout cleans undelivered replica without TTL",
+			claim: checkpointClaim(nil, false), checkpoint: true,
+		},
+		{
+			name:  "checkpoint restore failure cleans undelivered replica",
+			claim: checkpointClaim(nil, false), checkpoint: true, restoreFailure: true,
+		},
+		{
+			name:  "checkpoint cleanup precedes expired Claim TTL",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true, expectDeleted: true,
+		},
+		{
+			name:  "checkpoint cleanup does not depend on negative Claim TTL",
+			claim: checkpointClaim(&metav1.Duration{Duration: -time.Second}, false), checkpoint: true,
+		},
+		{
+			name:  "checkpoint failure retention preserves undelivered replica",
+			claim: checkpointClaim(&metav1.Duration{}, true), checkpoint: true, expectDeleted: true,
+			expectUndelivered: true, expectReserved: true,
+		},
+		{
+			name:  "checkpoint delete failure keeps Claim for retry",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			cleanupFailure: "delete", expectError: true, expectUndelivered: true,
+		},
+		{
+			name:  "checkpoint list failure keeps Claim for retry",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			cleanupFailure: "list", expectError: true, expectUndelivered: true,
+		},
+		{
+			name:  "checkpoint retention patch failure keeps Claim for retry",
+			claim: checkpointClaim(&metav1.Duration{}, true), checkpoint: true,
+			cleanupFailure: "patch", expectError: true, expectUndelivered: true,
+		},
+		{
+			name:  "checkpoint delivery racing cleanup is protected by resourceVersion",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			cleanupFailure: "delivery", expectError: true, expectUndelivered: true,
+		},
+		{
+			name:  "checkpoint cleanup tolerates an already deleted replica",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			cleanupFailure: "not-found", expectDeleted: true,
+		},
+		{
+			name:  "checkpoint cleanup waits for an unobserved creation before TTL",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			pendingCreate: true, expectedStrategy: RequeueAfter(ClaimRetryInterval),
+		},
+		{
+			name:  "checkpoint cleanup keeps expectations just before five minutes",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			pendingCreate: true, creationWait: 5*time.Minute - time.Nanosecond,
+			expectedStrategy: RequeueAfter(ClaimRetryInterval),
+		},
+		{
+			name:  "checkpoint cleanup clears lost creation expectations at five minutes",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			pendingCreate: true, creationWait: 5 * time.Minute, creationLost: true,
+			expectedStrategy: RequeueAfter(ClaimRetryInterval),
+		},
+		{
+			name:  "checkpoint cleanup clears expectations after five minutes and cleans a late replica",
+			claim: checkpointClaim(&metav1.Duration{}, false), checkpoint: true,
+			pendingCreate: true, creationWait: 5*time.Minute + time.Nanosecond,
+			expectedStrategy: RequeueAfter(ClaimRetryInterval),
+		},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create fake client with the claim
+		run := func(t *testing.T) {
+			objects := []client.Object{tt.claim}
+			var replicas []*agentsv1alpha1.Sandbox
+			if tt.checkpoint {
+				if tt.restoreFailure {
+					tt.claim.Spec.ClaimTimeout = nil
+				}
+				claimStartTime := metav1.NewTime(time.Now().Add(-10 * time.Second))
+				tt.newStatus = &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &claimStartTime}
+				for _, name := range []string{"delivered", "undelivered", "other-claim", "other-namespace", "pool-replica"} {
+					box := &agentsv1alpha1.Sandbox{
+						ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: tt.claim.Namespace, UID: types.UID(name),
+							Labels:      map[string]string{agentsv1alpha1.LabelSandboxClaimName: tt.claim.Name, agentsv1alpha1.LabelSandboxClaimMethod: agentsv1alpha1.ClaimMethodCheckpoint},
+							Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: string(tt.claim.UID)}},
+						Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxPending},
+					}
+					switch name {
+					case "delivered":
+						box.Annotations[agentsv1alpha1.AnnotationClaimTime] = now.Format(time.RFC3339)
+						box.Status.Phase = agentsv1alpha1.SandboxRunning
+						box.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}
+					case "undelivered":
+						if tt.restoreFailure {
+							box.Status.Phase = agentsv1alpha1.SandboxFailed
+						}
+						if tt.claim.Spec.ReserveFailedSandbox {
+							deadline := metav1.NewTime(now.Add(time.Hour).Truncate(time.Second))
+							box.Spec.ShutdownTime = &deadline
+						}
+					case "other-claim":
+						box.Annotations[agentsv1alpha1.AnnotationOwner] = "previous-claim-uid"
+					case "other-namespace":
+						box.Namespace = "other"
+					case "pool-replica":
+						box.Labels[agentsv1alpha1.LabelSandboxClaimMethod] = agentsv1alpha1.ClaimMethodColdStart
+					}
+					replicas = append(replicas, box)
+					if name != "undelivered" || !tt.pendingCreate {
+						objects = append(objects, box)
+					}
+				}
+			}
+			cleanupStarted, failureInjected := false, false
+			var deletes []string
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(scheme).
-				WithObjects(tt.claim).
-				WithStatusSubresource(&agentsv1alpha1.SandboxClaim{}).
-				Build()
+				WithObjects(objects...).
+				WithIndex(&agentsv1alpha1.Sandbox{}, cache.IndexUser, func(obj client.Object) []string {
+					return []string{obj.GetAnnotations()[agentsv1alpha1.AnnotationOwner]}
+				}).
+				WithStatusSubresource(&agentsv1alpha1.SandboxClaim{}, &agentsv1alpha1.Sandbox{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, cli client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if cleanupStarted && tt.cleanupFailure == "list" && !failureInjected {
+							failureInjected = true
+							return apierrors.NewForbidden(agentsv1alpha1.Resource("sandboxes"), "", fmt.Errorf("list denied"))
+						}
+						return cli.List(ctx, list, opts...)
+					},
+					Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if cleanupStarted && tt.cleanupFailure == "patch" && !failureInjected {
+							failureInjected = true
+							return apierrors.NewForbidden(agentsv1alpha1.Resource("sandboxes"), obj.GetName(), fmt.Errorf("patch denied"))
+						}
+						return cli.Patch(ctx, obj, patch, opts...)
+					},
+					Delete: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						deletes = append(deletes, obj.GetName())
+						if obj.GetName() == "undelivered" {
+							options := (&client.DeleteOptions{}).ApplyOptions(opts)
+							require.NotNil(t, options.Preconditions)
+							assert.Equal(t, ptr.To(obj.GetUID()), options.Preconditions.UID)
+							assert.Equal(t, ptr.To(obj.GetResourceVersion()), options.Preconditions.ResourceVersion)
+							if !failureInjected {
+								switch tt.cleanupFailure {
+								case "delete":
+									failureInjected = true
+									return apierrors.NewForbidden(agentsv1alpha1.Resource("sandboxes"), obj.GetName(), fmt.Errorf("delete denied"))
+								case "delivery":
+									failureInjected = true
+									latest := &agentsv1alpha1.Sandbox{}
+									require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(obj), latest))
+									latest.Annotations[agentsv1alpha1.AnnotationClaimTime] = now.Format(time.RFC3339)
+									require.NoError(t, cli.Update(ctx, latest))
+								case "not-found":
+									failureInjected = true
+									require.NoError(t, cli.Delete(ctx, obj))
+								}
+							}
+						}
+						return cli.Delete(ctx, obj, opts...)
+					},
+				}).Build()
 
 			fakeRecorder := record.NewFakeRecorder(10)
 
@@ -1212,7 +1965,23 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 				NewStatus: tt.newStatus,
 			}
 
-			ctx := context.Background()
+			ctx := t.Context()
+			if tt.checkpoint {
+				t.Cleanup(func() { checkpointClaimCreateExpectations.DeleteExpectations(string(tt.claim.UID)) })
+				if tt.pendingCreate {
+					checkpointClaimCreateExpectations.ExpectScale(string(tt.claim.UID), expectations.Create, "undelivered")
+				}
+				_, err := control.EnsureClaimClaiming(ctx, args)
+				require.NoError(t, err)
+				require.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, args.NewStatus.Phase)
+				require.Equal(t, int32(1), args.NewStatus.ClaimedReplicas)
+				cleanupStarted = true
+			}
+			if tt.creationWait > 0 {
+				satisfied, _, _ := checkpointClaimCreateExpectations.SatisfiedExpectations(string(tt.claim.UID))
+				require.False(t, satisfied)
+				time.Sleep(tt.creationWait)
+			}
 			strategy, err := control.EnsureClaimCompleted(ctx, args)
 
 			// Check error
@@ -1237,11 +2006,61 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 				assert.NoError(t, err, "Expected claim to still exist")
 			}
 
+			if tt.checkpoint {
+				for _, box := range replicas {
+					actual := &agentsv1alpha1.Sandbox{}
+					err := fakeClient.Get(ctx, client.ObjectKeyFromObject(box), actual)
+					if box.Name == "undelivered" && !tt.expectUndelivered {
+						assert.True(t, apierrors.IsNotFound(err), "undelivered replica must not be left running: %v", err)
+					} else {
+						require.NoError(t, err, "unrelated or delivered replica must be preserved")
+						assert.Equal(t, box.Spec.ShutdownTime, actual.Spec.ShutdownTime)
+						if box.Name == "undelivered" {
+							assert.Equal(t, tt.expectReserved, actual.Labels[agentsv1alpha1.LabelSandboxReservedFailed] == agentsv1alpha1.True)
+						}
+					}
+				}
+				if tt.expectDeleted && !tt.claim.Spec.ReserveFailedSandbox {
+					assert.Equal(t, []string{"undelivered", tt.claim.Name}, deletes, "replica cleanup must precede Claim TTL")
+				}
+				if tt.pendingCreate {
+					assert.Equal(t, tt.expectedStrategy, strategy)
+					satisfied, _, _ := checkpointClaimCreateExpectations.SatisfiedExpectations(string(tt.claim.UID))
+					assert.Equal(t, tt.creationWait >= 5*time.Minute, satisfied, "only timed-out expectations may be cleared")
+					if !tt.creationLost {
+						require.NoError(t, fakeClient.Create(ctx, replicas[1]))
+					}
+				}
+				if tt.expectError || tt.pendingCreate {
+					_, err = control.EnsureClaimCompleted(ctx, args)
+					require.NoError(t, err, "cleanup must succeed on retry")
+					assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, client.ObjectKeyFromObject(tt.claim), &agentsv1alpha1.SandboxClaim{})))
+					assert.Empty(t, checkpointClaimCreateExpectations.GetExpectations(string(tt.claim.UID)))
+					if tt.creationLost {
+						assert.Equal(t, []string{tt.claim.Name}, deletes, "lost creations must not block Claim TTL")
+					}
+					remaining := &agentsv1alpha1.Sandbox{}
+					err = fakeClient.Get(ctx, client.ObjectKeyFromObject(replicas[1]), remaining)
+					if tt.cleanupFailure == "delivery" || tt.claim.Spec.ReserveFailedSandbox {
+						require.NoError(t, err)
+					} else {
+						assert.True(t, apierrors.IsNotFound(err))
+					}
+				}
+			}
+
 			// Check requeue strategy for "TTL not yet expired" case
 			if tt.name == "TTL not yet expired - should requeue after remaining time" {
 				assert.False(t, strategy.Immediate, "Expected delayed requeue, got immediate requeue")
 				assert.GreaterOrEqual(t, strategy.After, tt.expectedRequeueMin, "Requeue After too short")
 				assert.LessOrEqual(t, strategy.After, 10*time.Second, "Requeue After too long")
+			}
+		}
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.creationWait > 0 {
+				synctest.Test(t, run)
+			} else {
+				run(t)
 			}
 		})
 	}
@@ -2269,10 +3088,8 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: agentsv1alpha1.SandboxSetSpec{
-					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
-							Name: "my-template-with-runtime",
-						},
+					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
+						Name: "my-template-with-runtime",
 					},
 				},
 			},
@@ -2317,10 +3134,8 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: agentsv1alpha1.SandboxSetSpec{
-					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
-							Name: "my-template-without-runtime",
-						},
+					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
+						Name: "my-template-without-runtime",
 					},
 				},
 			},
@@ -2364,10 +3179,8 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 					Namespace: "default",
 				},
 				Spec: agentsv1alpha1.SandboxSetSpec{
-					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
-							Name: "does-not-exist",
-						},
+					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{
+						Name: "does-not-exist",
 					},
 				},
 			},

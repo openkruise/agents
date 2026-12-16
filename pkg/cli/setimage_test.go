@@ -66,10 +66,8 @@ func TestSetImageSandboxSet(t *testing.T) {
 				Namespace: "default",
 			},
 			Spec: agentsv1alpha1.SandboxSetSpec{
-				Replicas: 1,
-				EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "my-template"},
-				},
+				Replicas:    1,
+				TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "my-template"},
 			},
 		}
 	}

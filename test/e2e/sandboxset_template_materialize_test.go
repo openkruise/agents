@@ -44,6 +44,11 @@ var _ = Describe("SandboxSet materialises SandboxTemplate automatically", func()
 
 	BeforeEach(func() {
 		namespace = createNamespace(ctx)
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: namespace},
+			}))).To(Succeed())
+		})
 	})
 
 	buildInlineSandboxSet := func(name, image string) *agentsv1alpha1.SandboxSet {
@@ -65,20 +70,16 @@ var _ = Describe("SandboxSet materialises SandboxTemplate automatically", func()
 		}
 	}
 
-	listOwnedSBT := func(sbs *agentsv1alpha1.SandboxSet) []agentsv1alpha1.SandboxTemplate {
+	listMaterialisedSBT := func(sbs *agentsv1alpha1.SandboxSet) []agentsv1alpha1.SandboxTemplate {
 		sbtList := &agentsv1alpha1.SandboxTemplateList{}
-		Expect(k8sClient.List(ctx, sbtList, client.InNamespace(namespace))).To(Succeed())
-		var owned []agentsv1alpha1.SandboxTemplate
-		for i := range sbtList.Items {
-			ref := metav1.GetControllerOf(&sbtList.Items[i])
-			if ref != nil && ref.UID == sbs.UID {
-				owned = append(owned, sbtList.Items[i])
-			}
-		}
-		return owned
+		Expect(k8sClient.List(ctx, sbtList,
+			client.InNamespace(sbs.Namespace),
+			client.MatchingLabels{agentsv1alpha1.LabelSandboxPool: sbs.Name},
+		)).To(Succeed())
+		return sbtList.Items
 	}
 
-	It("Case A - inline template is materialised with owner ref", func() {
+	It("Case A - inline template is materialised as an independent baseline", func() {
 		sbs := buildInlineSandboxSet(fmt.Sprintf("sbs-mat-a-%d", time.Now().UnixNano()), "nginx:stable-alpine3.23")
 		Expect(k8sClient.Create(ctx, sbs)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, sbs) })
@@ -90,14 +91,15 @@ var _ = Describe("SandboxSet materialises SandboxTemplate automatically", func()
 		}, time.Minute, time.Second).ShouldNot(BeEmpty())
 		Expect(sbs.Status.CurrentRevision).To(HavePrefix(sbs.Name + "-"))
 
-		By("Verifying the materialised SandboxTemplate exists with the right owner ref")
+		By("Verifying the materialised SandboxTemplate is independent and preserves the inline configuration")
 		sbt := &agentsv1alpha1.SandboxTemplate{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: sbs.Status.CurrentRevision, Namespace: namespace}, sbt)).To(Succeed())
-		ref := metav1.GetControllerOf(sbt)
-		Expect(ref).NotTo(BeNil())
-		Expect(ref.UID).To(Equal(sbs.UID))
-		Expect(ref.BlockOwnerDeletion).NotTo(BeNil())
-		Expect(*ref.BlockOwnerDeletion).To(BeFalse())
+		Expect(sbt.OwnerReferences).To(BeEmpty())
+		Expect(sbt.Labels[agentsv1alpha1.LabelSandboxPool]).To(Equal(sbs.Name))
+		Expect(sbt.Spec.Template).NotTo(BeNil())
+		Expect(sbt.Spec.Template.Labels["sandboxset"]).To(Equal(sbs.Name))
+		Expect(sbt.Spec.Template.Spec.Containers).To(HaveLen(1))
+		Expect(sbt.Spec.Template.Spec.Containers[0].Image).To(Equal(sbs.Spec.Template.Spec.Containers[0].Image))
 	})
 
 	It("Case B - templateRef does not trigger materialisation", func() {
@@ -124,10 +126,8 @@ var _ = Describe("SandboxSet materialises SandboxTemplate automatically", func()
 				Namespace: namespace,
 			},
 			Spec: agentsv1alpha1.SandboxSetSpec{
-				Replicas: 1,
-				EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: userSBT.Name},
-				},
+				Replicas:    1,
+				TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: userSBT.Name},
 			},
 		}
 		Expect(k8sClient.Create(ctx, sbs)).To(Succeed())
@@ -177,13 +177,28 @@ var _ = Describe("SandboxSet materialises SandboxTemplate automatically", func()
 		Eventually(func() string {
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: sbs.Name, Namespace: sbs.Namespace}, sbs)).To(Succeed())
 			return sbs.Status.CurrentRevision
-		}, time.Minute, time.Second).ShouldNot(Equal(firstName))
+		}, time.Minute, time.Second).Should(And(Not(BeEmpty()), Not(Equal(firstName))))
 
-		owned := listOwnedSBT(sbs)
-		Expect(len(owned)).To(BeNumerically(">=", 2))
+		materialised := listMaterialisedSBT(sbs)
+		Expect(len(materialised)).To(BeNumerically(">=", 2))
+		for _, revision := range []struct {
+			name  string
+			image string
+		}{
+			{name: firstName, image: "nginx:stable-alpine3.23"},
+			{name: sbs.Status.CurrentRevision, image: "nginx:stable-alpine3.20"},
+		} {
+			sbt := &agentsv1alpha1.SandboxTemplate{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: revision.name, Namespace: namespace}, sbt)).To(Succeed())
+			Expect(sbt.OwnerReferences).To(BeEmpty())
+			Expect(sbt.Labels[agentsv1alpha1.LabelSandboxPool]).To(Equal(sbs.Name))
+			Expect(sbt.Spec.Template).NotTo(BeNil())
+			Expect(sbt.Spec.Template.Spec.Containers).To(HaveLen(1))
+			Expect(sbt.Spec.Template.Spec.Containers[0].Image).To(Equal(revision.image))
+		}
 	})
 
-	It("Case D - deleting the SandboxSet cascades to owned SBTs", func() {
+	It("Case D - deleting the SandboxSet preserves the independent baseline", func() {
 		sbs := buildInlineSandboxSet(fmt.Sprintf("sbs-mat-d-%d", time.Now().UnixNano()), "nginx:stable-alpine3.23")
 		Expect(k8sClient.Create(ctx, sbs)).To(Succeed())
 
@@ -194,11 +209,24 @@ var _ = Describe("SandboxSet materialises SandboxTemplate automatically", func()
 			return sbtName
 		}, time.Minute, time.Second).ShouldNot(BeEmpty())
 
+		sbt := &agentsv1alpha1.SandboxTemplate{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: sbtName, Namespace: namespace}, sbt)).To(Succeed())
+		Expect(sbt.OwnerReferences).To(BeEmpty())
+		Expect(sbt.Labels[agentsv1alpha1.LabelSandboxPool]).To(Equal(sbs.Name))
 		Expect(k8sClient.Delete(ctx, sbs)).To(Succeed())
 
+		By("Waiting for the SandboxSet to be deleted")
 		Eventually(func() bool {
-			err := k8sClient.Get(ctx, types.NamespacedName{Name: sbtName, Namespace: namespace}, &agentsv1alpha1.SandboxTemplate{})
+			err := k8sClient.Get(ctx, types.NamespacedName{Name: sbs.Name, Namespace: namespace}, &agentsv1alpha1.SandboxSet{})
 			return apierrors.IsNotFound(err)
 		}, 2*time.Minute, 2*time.Second).Should(BeTrue())
+
+		By("Verifying the same baseline remains available after its source pool is deleted")
+		Consistently(func(g Gomega) {
+			current := &agentsv1alpha1.SandboxTemplate{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: sbtName, Namespace: namespace}, current)).To(Succeed())
+			g.Expect(current.UID).To(Equal(sbt.UID))
+			g.Expect(current.DeletionTimestamp).To(BeNil())
+		}, 10*time.Second, time.Second).Should(Succeed())
 	})
 })

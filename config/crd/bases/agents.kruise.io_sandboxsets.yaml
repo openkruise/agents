@@ -677,11 +677,13 @@ spec:
               template:
                 description: |-
                   Template describes the pods that will be created.
-                  Template is mutual exclusive with TemplateRef
+                  Declare the object type explicitly for CEL presence checks while preserving unknown nested fields.
+                type: object
                 x-kubernetes-preserve-unknown-fields: true
               templateRef:
-                description: TemplateRef references a SandboxTemplate, which will
-                  be used to create the sandbox.
+                description: |-
+                  TemplateRef references the SandboxTemplate used to create pool sandboxes.
+                  It is mutually exclusive with the inline Template.
                 properties:
                   apiVersion:
                     description: |-

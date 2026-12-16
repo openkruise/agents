@@ -18,6 +18,9 @@ package sandboxset
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
 	"testing"
 	"time"
 
@@ -28,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -118,10 +122,8 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ref-sbs", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-a"},
-					},
+					Replicas:           1,
+					TemplateRef:        &v1alpha1.SandboxTemplateRef{Name: "tpl-a"},
 					PersistentContents: []string{"ip"},
 					Runtimes:           []v1alpha1.RuntimeConfig{{Name: "node"}},
 				},
@@ -147,10 +149,8 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ref-nil-tpl", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-nil"},
-					},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-nil"},
 				},
 			},
 			objects: []client.Object{
@@ -183,9 +183,7 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ref-ps", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-ps"},
-					},
+					TemplateRef:   &v1alpha1.SandboxTemplateRef{Name: "tpl-ps"},
 					PauseStrategy: &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyStop},
 				},
 			},
@@ -227,9 +225,7 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ref-probe", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-probe"},
-					},
+					TemplateRef:     &v1alpha1.SandboxTemplateRef{Name: "tpl-probe"},
 					Probes:          []v1alpha1.Probe{{Name: "Cron"}},
 					AutoPausePolicy: sampleAutoPausePolicy("Cron", "^none$"),
 				},
@@ -258,10 +254,8 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ref-missing", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "does-not-exist"},
-					},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "does-not-exist"},
 				},
 			},
 			wantErr:     true,
@@ -272,9 +266,9 @@ func TestReconciler_buildSandboxTemplateSpec(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ambiguous", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "missing"},
 					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						Template:    samplePodTemplate("inline:v1", nil),
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "missing"},
+						Template: samplePodTemplate("inline:v1", nil),
 					},
 				},
 			},
@@ -435,9 +429,9 @@ func TestComputeRevisionHash(t *testing.T) {
 	}
 }
 
-// TestComputeRevisionHash_InlineAndTemplateRefConsistency verifies that
-// an inline template and a templateRef pointing to identical content produce
-// the same revision hash through the full buildSandboxTemplateSpec flow.
+// TestComputeRevisionHash_InlineAndTemplateRefConsistency verifies that both
+// buildSandboxTemplateSpec paths preserve the historical revision input, even
+// when runtime or build-only fields are populated on the source objects.
 func TestComputeRevisionHash_InlineAndTemplateRefConsistency(t *testing.T) {
 	samePod := samplePodTemplate("img:v1", map[string]string{"app": "same"})
 
@@ -455,10 +449,8 @@ func TestComputeRevisionHash_InlineAndTemplateRefConsistency(t *testing.T) {
 	refSBS := &v1alpha1.SandboxSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "sbs", Namespace: "default"},
 		Spec: v1alpha1.SandboxSetSpec{
-			Replicas: 1,
-			EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-				TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-dup"},
-			},
+			Replicas:           1,
+			TemplateRef:        &v1alpha1.SandboxTemplateRef{Name: "tpl-dup"},
 			PersistentContents: []string{"/data"},
 		},
 	}
@@ -468,20 +460,76 @@ func TestComputeRevisionHash_InlineAndTemplateRefConsistency(t *testing.T) {
 		Spec:       v1alpha1.SandboxTemplateSpec{Template: samePod.DeepCopy()},
 	}
 
-	r := newRevisionTestReconciler(sbt)
+	// Pin the historical SandboxSet revision input independently of the API type.
+	// Marshaling SandboxTemplateSpec for the expected value would hide new fields
+	// entering both paths. Do not extend this baseline when adding API fields.
+	podJSON, err := json.Marshal(samePod)
+	require.NoError(t, err)
+	compatibilityJSON := `{"template":` + string(podJSON) + `,"persistentContents":["/data"]}`
+	h := fnv.New32()
+	_, err = h.Write([]byte(compatibilityJSON))
+	require.NoError(t, err)
+	compatibilityHash := rand.SafeEncodeString(fmt.Sprint(h.Sum32()))
 
-	specInline, err := r.buildSandboxTemplateSpec(context.Background(), inlineSBS)
-	require.NoError(t, err)
-	hashInline, err := computeRevisionHash(specInline)
-	require.NoError(t, err)
+	tests := []struct {
+		name            string
+		startupMode     v1alpha1.StartupMode
+		templateMode    v1alpha1.StartupMode
+		withBuildFields bool
+	}{
+		{name: "unset startup modes"},
+		{name: "SandboxSet Immediate does not extend revision input", startupMode: v1alpha1.StartupModeImmediate},
+		{name: "SandboxSet Deferred does not extend revision input", startupMode: v1alpha1.StartupModeDeferred},
+		{name: "referenced template Immediate does not extend revision input", templateMode: v1alpha1.StartupModeImmediate},
+		{name: "referenced template Deferred does not extend revision input", templateMode: v1alpha1.StartupModeDeferred},
+		{
+			name:         "defaulted Immediate in both objects preserves revision",
+			startupMode:  v1alpha1.StartupModeImmediate,
+			templateMode: v1alpha1.StartupModeImmediate,
+		},
+		{name: "template build fields do not extend revision input", withBuildFields: true},
+	}
 
-	specRef, err := r.buildSandboxTemplateSpec(context.Background(), refSBS)
-	require.NoError(t, err)
-	hashRef, err := computeRevisionHash(specRef)
-	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inline := inlineSBS.DeepCopy()
+			inline.Spec.StartupMode = tt.startupMode
+			ref := refSBS.DeepCopy()
+			ref.Spec.StartupMode = tt.startupMode
+			template := sbt.DeepCopy()
+			template.Spec.StartupMode = tt.templateMode
+			if tt.withBuildFields {
+				template.Spec.Backend = v1alpha1.SandboxTemplateBackendKubernetes
+				template.Spec.BuildOptions = &v1alpha1.SandboxTemplateBuildOptions{
+					StartCommand: &v1alpha1.TemplateBuildCommand{Command: "start"},
+				}
+				template.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
+				template.Spec.ArtifactsAcceleration = &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}
+			}
+			r := newRevisionTestReconciler(template)
 
-	assert.Equal(t, hashInline, hashRef,
-		"inline and templateRef describing the same content must produce identical hash")
+			for _, mode := range []struct {
+				name string
+				sbs  *v1alpha1.SandboxSet
+			}{
+				{name: "inline", sbs: inline},
+				{name: "templateRef", sbs: ref},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					spec, err := r.buildSandboxTemplateSpec(t.Context(), mode.sbs)
+					require.NoError(t, err)
+					data, err := json.Marshal(spec)
+					require.NoError(t, err)
+					assert.Equal(t, compatibilityJSON, string(data),
+						"new API fields must not implicitly extend the persisted revision input")
+					hash, err := computeRevisionHash(spec)
+					require.NoError(t, err)
+					assert.Equal(t, compatibilityHash, hash,
+						"revision must remain compatible with the historical input, not just match the other path")
+				})
+			}
+		})
+	}
 }
 
 // TestComputeLegacyRevisionHash verifies the backward-compatible legacy hash
@@ -517,10 +565,8 @@ func TestComputeLegacyRevisionHash(t *testing.T) {
 			sbs: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "ref", Namespace: "default"},
 				Spec: v1alpha1.SandboxSetSpec{
-					Replicas: 1,
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-legacy"},
-					},
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "tpl-legacy"},
 				},
 			},
 			expectEmpty: true,

@@ -73,6 +73,7 @@ func NewSandboxFromSandboxSet(sbs *agentsv1alpha1.SandboxSet, refTemplate *agent
 			Probes:             spec.Probes,
 			AutoPausePolicy:    spec.AutoPausePolicy,
 			Lifecycle:          spec.Lifecycle,
+			StartupMode:        spec.StartupMode,
 			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
 				Template:             template,
 				VolumeClaimTemplates: spec.VolumeClaimTemplates,
@@ -84,7 +85,12 @@ func NewSandboxFromSandboxSet(sbs *agentsv1alpha1.SandboxSet, refTemplate *agent
 	sbx.Labels[agentsv1alpha1.LabelSandboxPool] = sbs.Name
 	sbx.Labels[agentsv1alpha1.LabelSandboxTemplate] = templateName
 	sbx.Labels[agentsv1alpha1.LabelSandboxIsClaimed] = "false"
+	// The caller sets the inline template's baseline name from the existing template record.
+	if spec.Template == nil && refTemplate != nil {
+		sbx.Annotations[agentsv1alpha1.AnnotationSandboxTemplate] = refTemplate.Name
+	}
 	if sbx.Spec.Template != nil {
+		delete(sbx.Spec.Template.Annotations, agentsv1alpha1.AnnotationSandboxTemplate)
 		if sbx.Spec.Template.Labels == nil {
 			sbx.Spec.Template.Labels = map[string]string{}
 		}

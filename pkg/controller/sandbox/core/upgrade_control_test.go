@@ -2565,21 +2565,12 @@ func TestPerformInstallerUpgrade(t *testing.T) {
 		}
 	}
 
-	referencedTemplate := &agentsv1alpha1.SandboxTemplate{
-		ObjectMeta: metav1.ObjectMeta{Name: "installer-template", Namespace: "default"},
-		Spec: agentsv1alpha1.SandboxTemplateSpec{
-			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "sandbox", Image: "test:v1"}},
-			}},
-		},
-	}
-
 	tests := []struct {
 		name               string
 		installer          *agentsv1alpha1.InstallerSpec
 		pod                *corev1.Pod
-		templateRef        string
-		referencedTemplate *agentsv1alpha1.SandboxTemplate
+		template           *corev1.PodTemplateSpec
+		omitTemplate       bool
 		expectTarget       string
 		lastTransition     metav1.Time
 		injectionError     error
@@ -2737,20 +2728,18 @@ func TestPerformInstallerUpgrade(t *testing.T) {
 			expectReason:   agentsv1alpha1.SandboxUpgradingReasonInstalling,
 		},
 		{
-			name: "default target uses referenced template rather than pod container order",
+			name: "default target uses inline template rather than pod container order",
 			pod: func() *corev1.Pod {
 				p := newInstallerRunningPod()
 				p.Spec.Containers = append([]corev1.Container{{Name: "sidecar", Image: "sidecar:v1"}}, p.Spec.Containers...)
 				return p
 			}(),
-			templateRef:        referencedTemplate.Name,
-			referencedTemplate: referencedTemplate,
-			expectTarget:       "sandbox",
-			expectPatches:      1,
-			expectReason:       agentsv1alpha1.SandboxUpgradingReasonInstalling,
+			expectTarget:  "sandbox",
+			expectPatches: 1,
+			expectReason:  agentsv1alpha1.SandboxUpgradingReasonInstalling,
 		},
 		{
-			name: "explicit target bypasses missing referenced template",
+			name: "explicit target bypasses missing inline template",
 			installer: &agentsv1alpha1.InstallerSpec{
 				Image: "installer:1.4.0", TargetContainerName: "worker",
 			},
@@ -2760,33 +2749,40 @@ func TestPerformInstallerUpgrade(t *testing.T) {
 				p.Status.ContainerStatuses[0].Name = "worker"
 				return p
 			}(),
-			templateRef:   "missing-template",
+			omitTemplate:  true,
 			expectTarget:  "worker",
 			expectPatches: 1,
 			expectReason:  agentsv1alpha1.SandboxUpgradingReasonInstalling,
 		},
 		{
-			name:         "missing referenced template retries until the install deadline",
-			pod:          newInstallerRunningPod(),
-			templateRef:  "missing-template",
-			expectErr:    true,
-			expectReason: agentsv1alpha1.SandboxUpgradingReasonInstalling,
+			name:             "missing inline template fails without injecting",
+			pod:              newInstallerRunningPod(),
+			omitTemplate:     true,
+			expectReason:     agentsv1alpha1.SandboxUpgradingReasonInstallingFailed,
+			expectMsgContain: `target container "" not found`,
 		},
 		{
-			name: "completed installer is evaluated without a resolvable template",
+			name:             "inline template without containers fails without injecting",
+			pod:              newInstallerRunningPod(),
+			template:         &corev1.PodTemplateSpec{},
+			expectReason:     agentsv1alpha1.SandboxUpgradingReasonInstallingFailed,
+			expectMsgContain: `target container "" not found`,
+		},
+		{
+			name: "completed installer is evaluated without an inline template",
 			pod: podWithEphemeral(
 				&corev1.EphemeralContainer{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: existingECName}},
 				terminatedStatus(0, "")),
-			templateRef:  "missing-template",
+			omitTemplate: true,
 			expectDone:   true,
 			expectReason: agentsv1alpha1.SandboxUpgradingReasonInstalling,
 		},
 		{
-			name: "failed installer stays terminal without a resolvable template",
+			name: "failed installer stays terminal without an inline template",
 			pod: podWithEphemeral(
 				&corev1.EphemeralContainer{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: existingECName}},
 				terminatedStatus(126, "")),
-			templateRef:  "missing-template",
+			omitTemplate: true,
 			expectReason: agentsv1alpha1.SandboxUpgradingReasonInstallingFailed,
 		},
 		{
@@ -3103,16 +3099,14 @@ func TestPerformInstallerUpgrade(t *testing.T) {
 				installer = defaultInstaller()
 			}
 			box := newInstallerTestSandbox(installer, "ops-uid-1")
-			if tt.templateRef != "" {
+			if tt.omitTemplate {
 				box.Spec.Template = nil
-				box.Spec.TemplateRef = &agentsv1alpha1.SandboxTemplateRef{Name: tt.templateRef}
+			} else if tt.template != nil {
+				box.Spec.Template = tt.template.DeepCopy()
 			}
 			objects := []client.Object{box.DeepCopy()}
 			if tt.pod != nil {
 				objects = append(objects, tt.pod.DeepCopy())
-			}
-			if tt.referencedTemplate != nil {
-				objects = append(objects, tt.referencedTemplate.DeepCopy())
 			}
 			control, patchCalls := newInstallerTestControl(t, tt.injectionError, objects...)
 			lastTransition := tt.lastTransition
@@ -3177,10 +3171,6 @@ func TestPerformInstallerUpgrade(t *testing.T) {
 			}
 			assert.Equal(t, lastTransition, upgradeCond.LastTransitionTime)
 			if tt.expectErr {
-				if tt.templateRef != "" {
-					assert.True(t, apierrors.IsNotFound(err))
-					assert.Contains(t, err.Error(), "failed to resolve sandbox template")
-				}
 				_, retryErr := control.performInstallerUpgrade(t.Context(),
 					EnsureFuncArgs{Pod: tt.pod, Box: box, NewStatus: newStatus}, upgradeCond)
 				require.Error(t, retryErr)

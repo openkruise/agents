@@ -27,6 +27,7 @@ import (
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/distribution/reference"
 
@@ -124,6 +125,26 @@ func (r *commonControl) EnsureSandboxRecycled(ctx context.Context, args EnsureFu
 	return r.recycleControl.ensureSandboxRecycled(ctx, args)
 }
 
+func isCheckpointClaimSandbox(box *agentsv1alpha1.Sandbox) bool {
+	return box.Labels[agentsv1alpha1.LabelSandboxClaimMethod] == agentsv1alpha1.ClaimMethodCheckpoint &&
+		box.Annotations[agentsv1alpha1.AnnotationCheckpointName] != ""
+}
+
+func getCloneCheckpoint(ctx context.Context, c client.Client, box *agentsv1alpha1.Sandbox) (*agentsv1alpha1.Checkpoint, error) {
+	name := box.Annotations[agentsv1alpha1.AnnotationCheckpointName]
+	cp := &agentsv1alpha1.Checkpoint{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, cp); err != nil {
+		return nil, fmt.Errorf("get clone checkpoint %s: %w", name, err)
+	}
+	if !cp.DeletionTimestamp.IsZero() || cp.Status.Phase != agentsv1alpha1.CheckpointSucceeded {
+		return nil, fmt.Errorf("checkpoint %s is deleting or has not succeeded", cp.Name)
+	}
+	if cp.Status.CheckpointId == "" {
+		return nil, fmt.Errorf("checkpoint %s has no remote snapshot data", cp.Name)
+	}
+	return cp, nil
+}
+
 func (r *commonControl) EnsureSandboxRunning(ctx context.Context, args EnsureFuncArgs) (time.Duration, error) {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	// If the Pod does not exist, it must first be created.
@@ -131,7 +152,16 @@ func (r *commonControl) EnsureSandboxRunning(ctx context.Context, args EnsureFun
 		if requeueAfter, shouldReturn := r.rateLimiter.getRateLimitDuration(ctx, pod, box); shouldReturn {
 			return requeueAfter, nil
 		}
-		_, err := r.podControl.CreatePod(ctx, CreatePodArgs{Box: box, NewStatus: newStatus, AdvertiseRuntimeTLS: true})
+		podArgs := CreatePodArgs{Box: box, NewStatus: newStatus, AdvertiseRuntimeTLS: true}
+		if isCheckpointClaimSandbox(box) {
+			cp, err := getCloneCheckpoint(ctx, r.Client, box)
+			if err != nil {
+				logf.FromContext(ctx).Error(err, "Failed to get checkpoint claim source", "sandbox", klog.KObj(box), "checkpoint", box.Annotations[agentsv1alpha1.AnnotationCheckpointName])
+				return 0, err
+			}
+			podArgs.PodTemplateDelta, podArgs.CheckpointID = &cp.Status.PodTemplateDelta, cp.Status.CheckpointId
+		}
+		_, err := r.podControl.CreatePod(ctx, podArgs)
 		return 0, err
 	}
 

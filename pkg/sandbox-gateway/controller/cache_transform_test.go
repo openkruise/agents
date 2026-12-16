@@ -50,7 +50,6 @@ func TestStripSandboxCacheFields(t *testing.T) {
 				},
 			},
 			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "template-a"},
 				Template: &corev1.PodTemplateSpec{
 					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "sandbox"}}},
 				},

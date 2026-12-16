@@ -690,28 +690,9 @@ spec:
               template:
                 description: |-
                   Template describes the pods that will be created.
-                  Template is mutual exclusive with TemplateRef
-                x-kubernetes-preserve-unknown-fields: true
-              templateRef:
-                description: TemplateRef references a SandboxTemplate, which will
-                  be used to create the sandbox.
-                properties:
-                  apiVersion:
-                    description: |-
-                      name of the SandboxTemplate apiVersion
-                      Default to v1
-                    type: string
-                  kind:
-                    description: |-
-                      name of the SandboxTemplate kind
-                      Default to PodTemplate
-                    type: string
-                  name:
-                    description: name of the SandboxTemplate
-                    type: string
-                required:
-                - name
+                  Declare the object type explicitly for CEL presence checks while preserving unknown nested fields.
                 type: object
+                x-kubernetes-preserve-unknown-fields: true
               upgradePolicy:
                 description: UpgradePolicy defines the upgrade strategy for the sandbox.
                 properties:
@@ -1154,6 +1135,9 @@ spec:
                   for this Sandbox.
                 x-kubernetes-preserve-unknown-fields: true
             type: object
+            x-kubernetes-validations:
+            - message: spec.template is required
+              rule: has(self.template)
           status:
             description: status defines the observed state of Sandbox
             properties:

@@ -19,6 +19,7 @@ package v1alpha1_test
 import (
 	"context"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -28,7 +29,9 @@ import (
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/defaulting"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/pruning"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	celconfig "k8s.io/apiserver/pkg/apis/cel"
 	"sigs.k8s.io/yaml"
@@ -36,9 +39,9 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 )
 
-func loadSandboxTemplateCRD(t *testing.T) (*apiextensionsv1.CustomResourceDefinition, *apiextensions.CustomResourceDefinition) {
+func loadTemplateCRD(t *testing.T, resource string) (*apiextensionsv1.CustomResourceDefinition, *apiextensions.CustomResourceDefinition) {
 	t.Helper()
-	data, err := os.ReadFile("../../config/crd/bases/agents.kruise.io_sandboxtemplates.yaml")
+	data, err := os.ReadFile("../../config/crd/bases/agents.kruise.io_" + resource + ".yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,6 +56,98 @@ func loadSandboxTemplateCRD(t *testing.T) (*apiextensionsv1.CustomResourceDefini
 	}
 	crd.Status.StoredVersions = []string{"v1alpha1"}
 	return &external, &crd
+}
+
+func TestSandboxTemplatePresenceCRDSchema(t *testing.T) {
+	podTemplate := map[string]interface{}{
+		"metadata": map[string]interface{}{"labels": map[string]interface{}{"app": "test"}},
+		"spec": map[string]interface{}{
+			"containers": []interface{}{map[string]interface{}{"name": "app", "image": "test:v1"}},
+		},
+	}
+	for _, resource := range []struct {
+		name             string
+		templateRequired bool
+	}{
+		{name: "sandboxes", templateRequired: true},
+		{name: "sandboxsets"},
+	} {
+		t.Run(resource.name, func(t *testing.T) {
+			_, crd := loadTemplateCRD(t, resource.name)
+			if errs := crdvalidation.ValidateCustomResourceDefinition(t.Context(), crd); len(errs) != 0 {
+				t.Fatalf("CRD admission: %v", errs)
+			}
+			root := crd.Spec.Validation.OpenAPIV3Schema
+			templateSchema := root.Properties["spec"].Properties["template"]
+			if templateSchema.Type != "object" || templateSchema.XPreserveUnknownFields == nil || !*templateSchema.XPreserveUnknownFields {
+				t.Fatal("template must remain an object with preserved unknown fields")
+			}
+			structural, err := schema.NewStructural(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			openapi, _, err := validation.NewSchemaValidator(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			celValidator := cel.NewValidator(structural, true, celconfig.PerCallLimit)
+			if celValidator == nil {
+				t.Fatal("CRD carries no CEL rules")
+			}
+
+			for _, tt := range []struct {
+				name        string
+				spec        map[string]interface{}
+				update      bool
+				hasTemplate bool
+			}{
+				{name: "inline template passes", spec: map[string]interface{}{"template": podTemplate}, hasTemplate: true},
+				{name: "inline template update passes", spec: map[string]interface{}{"template": podTemplate}, update: true, hasTemplate: true},
+				{name: "empty template object only checks presence", spec: map[string]interface{}{"template": map[string]interface{}{}}, hasTemplate: true},
+				{name: "missing template", spec: map[string]interface{}{}},
+				{name: "null template", spec: map[string]interface{}{"template": nil}},
+				{name: "templateRef without inline template", spec: map[string]interface{}{"templateRef": map[string]interface{}{"name": "base-template"}}},
+				{name: "remove template on update", spec: map[string]interface{}{}, update: true},
+				{name: "set null template on update", spec: map[string]interface{}{"template": nil}, update: true},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					spec := runtime.DeepCopyJSON(tt.spec)
+					if resource.name == "sandboxsets" {
+						spec["replicas"] = int64(1)
+					}
+					obj := map[string]interface{}{"spec": spec}
+					var oldObj interface{}
+					if tt.update {
+						oldSpec := runtime.DeepCopyJSON(spec)
+						oldSpec["template"] = runtime.DeepCopyJSON(podTemplate)
+						old := map[string]interface{}{"spec": oldSpec}
+						defaulting.Default(old, structural)
+						oldObj = old
+					}
+					// Match the API server's null pruning, defaulting, and field pruning sequence.
+					defaulting.PruneNonNullableNullsWithoutDefaults(obj, structural)
+					defaulting.Default(obj, structural)
+					pruning.Prune(obj, structural, true)
+					errs := validation.ValidateCustomResource(field.NewPath(""), obj, openapi)
+					celErrs, _ := celValidator.Validate(t.Context(), field.NewPath(""), structural, obj, oldObj, celconfig.RuntimeCELCostBudget)
+					errs = append(errs, celErrs...)
+					wantInvalid := resource.templateRequired && !tt.hasTemplate
+					if (len(errs) > 0) != wantInvalid {
+						t.Fatalf("invalid=%v want=%v: %v", len(errs) > 0, wantInvalid, errs)
+					}
+					if wantInvalid && !strings.Contains(errs.ToAggregate().Error(), "spec.template is required") {
+						t.Fatalf("expected template presence validation, got: %v", errs)
+					}
+					if tt.hasTemplate && !reflect.DeepEqual(tt.spec["template"], spec["template"]) {
+						t.Fatalf("template content was changed by schema processing: %v", spec["template"])
+					}
+					if ref, ok := tt.spec["templateRef"]; ok && resource.name == "sandboxsets" && !reflect.DeepEqual(ref, spec["templateRef"]) {
+						t.Fatalf("SandboxSet templateRef was not preserved: %v", spec["templateRef"])
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestSandboxTemplateBuildLabelDeepCopy(t *testing.T) {
@@ -72,7 +167,7 @@ func TestSandboxTemplateCRDSchema(t *testing.T) {
 	if agentsv1alpha1.SandboxTemplateBackendSubstrate != "substrate" {
 		t.Fatalf("substrate backend wire value = %q", agentsv1alpha1.SandboxTemplateBackendSubstrate)
 	}
-	external, crd := loadSandboxTemplateCRD(t)
+	external, crd := loadTemplateCRD(t, "sandboxtemplates")
 	if errs := crdvalidation.ValidateCustomResourceDefinition(context.Background(), crd); len(errs) != 0 {
 		t.Fatalf("CRD admission: %v", errs)
 	}
@@ -168,7 +263,7 @@ func TestSandboxTemplateCRDSchema(t *testing.T) {
 }
 
 func TestSandboxTemplateCRDCELRules(t *testing.T) {
-	_, crd := loadSandboxTemplateCRD(t)
+	_, crd := loadTemplateCRD(t, "sandboxtemplates")
 	structural, err := schema.NewStructural(crd.Spec.Validation.OpenAPIV3Schema)
 	if err != nil {
 		t.Fatal(err)

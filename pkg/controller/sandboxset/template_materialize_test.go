@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -36,16 +35,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
 // newMaterializeReconciler wires a minimal Reconciler backed by a fake client
-// with SandboxTemplate registered for ensure / cleanup tests.
+// with SandboxTemplate registered for materialization tests.
 func newMaterializeReconciler(objs ...client.Object) *Reconciler {
 	c := fake.NewClientBuilder().
 		WithScheme(testScheme).
 		WithObjects(objs...).
-		WithIndex(&v1alpha1.SandboxTemplate{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
 		Build()
 	return &Reconciler{
 		Client: c,
@@ -82,7 +79,7 @@ func TestReconciler_ensureSandboxTemplate(t *testing.T) {
 		expectError string
 	}{
 		{
-			name: "inline template first reconcile creates SBT with owner ref",
+			name: "inline template first reconcile creates independent SBT",
 			build: func() (*Reconciler, *v1alpha1.SandboxSet) {
 				sbs := newInlineSandboxSet("sbs-a", "img:v1")
 				return newMaterializeReconciler(sbs), sbs
@@ -91,11 +88,8 @@ func TestReconciler_ensureSandboxTemplate(t *testing.T) {
 				require.True(t, name != "" && name != sbs.Name)
 				sbt := &v1alpha1.SandboxTemplate{}
 				require.NoError(t, r.Get(context.Background(), client.ObjectKey{Namespace: sbs.Namespace, Name: name}, sbt))
-				ref := metav1.GetControllerOf(sbt)
-				require.NotNil(t, ref)
-				assert.Equal(t, sbs.UID, ref.UID)
-				require.NotNil(t, ref.BlockOwnerDeletion)
-				assert.False(t, *ref.BlockOwnerDeletion)
+				assert.Nil(t, metav1.GetControllerOf(sbt))
+				assert.Equal(t, sbs.Name, sbt.Labels[v1alpha1.LabelSandboxPool])
 				assert.Equal(t, sbs.Spec.Template.Spec.Containers[0].Image, sbt.Spec.Template.Spec.Containers[0].Image)
 			},
 		},
@@ -117,14 +111,13 @@ func TestReconciler_ensureSandboxTemplate(t *testing.T) {
 			expectName: func(t *testing.T, r *Reconciler, sbs *v1alpha1.SandboxSet, name string) {
 				sbtList := &v1alpha1.SandboxTemplateList{}
 				require.NoError(t, r.List(context.Background(), sbtList, client.InNamespace(sbs.Namespace)))
-				var owned int
+				var materialized int
 				for i := range sbtList.Items {
-					ref := metav1.GetControllerOf(&sbtList.Items[i])
-					if ref != nil && ref.UID == sbs.UID {
-						owned++
+					if sbtList.Items[i].Labels[v1alpha1.LabelSandboxPool] == sbs.Name {
+						materialized++
 					}
 				}
-				assert.Equal(t, 1, owned)
+				assert.Equal(t, 1, materialized)
 			},
 		},
 		{
@@ -141,10 +134,8 @@ func TestReconciler_ensureSandboxTemplate(t *testing.T) {
 				sbs := &v1alpha1.SandboxSet{
 					ObjectMeta: metav1.ObjectMeta{Name: "sbs-ref", Namespace: "default", UID: types.UID("uid-ref")},
 					Spec: v1alpha1.SandboxSetSpec{
-						Replicas: 1,
-						EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-							TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "user-sbt"},
-						},
+						Replicas:    1,
+						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "user-sbt"},
 					},
 				}
 				return newMaterializeReconciler(sbs, userSBT), sbs
@@ -242,10 +233,8 @@ func TestReconciler_ensureTemplateRevision(t *testing.T) {
 				sbs := &v1alpha1.SandboxSet{
 					ObjectMeta: metav1.ObjectMeta{Name: "sbs-ref", Namespace: "default", UID: types.UID("uid-ref")},
 					Spec: v1alpha1.SandboxSetSpec{
-						Replicas: 1,
-						EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-							TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "user-tpl"},
-						},
+						Replicas:    1,
+						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "user-tpl"},
 					},
 				}
 				return newMaterializeReconciler(sbs, userSBT), sbs
@@ -261,10 +250,8 @@ func TestReconciler_ensureTemplateRevision(t *testing.T) {
 				sbs := &v1alpha1.SandboxSet{
 					ObjectMeta: metav1.ObjectMeta{Name: "sbs-err", Namespace: "default", UID: types.UID("uid-err")},
 					Spec: v1alpha1.SandboxSetSpec{
-						Replicas: 1,
-						EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-							TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "missing"},
-						},
+						Replicas:    1,
+						TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "missing"},
 					},
 				}
 				return newMaterializeReconciler(sbs), sbs
@@ -287,155 +274,12 @@ func TestReconciler_ensureTemplateRevision(t *testing.T) {
 	}
 }
 
-func TestReconciler_cleanupOldSandboxTemplates(t *testing.T) {
-	sbs := newInlineSandboxSet("sbs-clean", "img:v1")
-	sbs.Spec.Template = nil // template is irrelevant for cleanup logic
-	base := time.Now()
-
-	buildOwnedSBT := func(idx int, createdAtOffset time.Duration) *v1alpha1.SandboxTemplate {
-		sbt := &v1alpha1.SandboxTemplate{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              fmt.Sprintf("%s-h%d", sbs.Name, idx),
-				Namespace:         sbs.Namespace,
-				CreationTimestamp: metav1.NewTime(base.Add(createdAtOffset)),
-			},
-		}
-		require.NoError(t, ctrl.SetControllerReference(sbs, sbt, testScheme))
-		return sbt
-	}
-
-	tests := []struct {
-		name          string
-		objs          func() []client.Object
-		wantAnnotated func(t *testing.T, items []v1alpha1.SandboxTemplate)
-	}{
-		{
-			name: "under the limit nothing is annotated",
-			objs: func() []client.Object {
-				var objs []client.Object
-				for i := 0; i < 5; i++ {
-					objs = append(objs, buildOwnedSBT(i, time.Duration(i)*time.Second))
-				}
-				objs = append(objs, sbs)
-				return objs
-			},
-			wantAnnotated: func(t *testing.T, items []v1alpha1.SandboxTemplate) {
-				for i := range items {
-					assert.Empty(t, items[i].Annotations[v1alpha1.AnnotationCleanupCandidate])
-				}
-			},
-		},
-		{
-			name: "beyond limit oldest are annotated as cleanup candidates",
-			objs: func() []client.Object {
-				var objs []client.Object
-				// Create 12 SBTs; the 2 oldest should be annotated.
-				for i := 0; i < 12; i++ {
-					objs = append(objs, buildOwnedSBT(i, time.Duration(i)*time.Second))
-				}
-				objs = append(objs, sbs)
-				return objs
-			},
-			wantAnnotated: func(t *testing.T, items []v1alpha1.SandboxTemplate) {
-				assert.Len(t, items, 12) // all still exist
-				annotated := map[string]bool{}
-				for i := range items {
-					if items[i].Annotations[v1alpha1.AnnotationCleanupCandidate] == "true" {
-						annotated[items[i].Name] = true
-					}
-				}
-				// The two oldest (h0, h1) should be annotated.
-				assert.True(t, annotated[fmt.Sprintf("%s-h0", sbs.Name)])
-				assert.True(t, annotated[fmt.Sprintf("%s-h1", sbs.Name)])
-				assert.Len(t, annotated, 2)
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := newMaterializeReconciler(tt.objs()...)
-			r.cleanupOldSandboxTemplates(context.Background(), sbs)
-			sbtList := &v1alpha1.SandboxTemplateList{}
-			require.NoError(t, r.List(context.Background(), sbtList, client.InNamespace(sbs.Namespace)))
-			tt.wantAnnotated(t, sbtList.Items)
-		})
-	}
-}
-
-func TestReconciler_cleanupOldSandboxTemplates_listError(t *testing.T) {
-	sbs := newInlineSandboxSet("sbs-listerr", "img:v1")
-	sbs.Spec.Template = nil
-
-	// Build a fake client whose List call always fails.
-	base := fake.NewClientBuilder().
-		WithScheme(testScheme).
-		WithObjects(sbs).
-		WithIndex(&v1alpha1.SandboxTemplate{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
-		WithInterceptorFuncs(interceptor.Funcs{
-			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-				return errors.New("simulated list error")
-			},
-		}).
-		Build()
-	r := &Reconciler{Client: base, Scheme: testScheme}
-
-	// Should not panic; error is logged internally.
-	r.cleanupOldSandboxTemplates(context.Background(), sbs)
-}
-
-func TestReconciler_cleanupOldSandboxTemplates_patchError(t *testing.T) {
-	sbs := newInlineSandboxSet("sbs-patcherr", "img:v1")
-	sbs.Spec.Template = nil
-	base := time.Now()
-
-	var objs []client.Object
-	for i := 0; i < 12; i++ {
-		sbt := &v1alpha1.SandboxTemplate{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              fmt.Sprintf("%s-h%d", sbs.Name, i),
-				Namespace:         sbs.Namespace,
-				CreationTimestamp: metav1.NewTime(base.Add(time.Duration(i) * time.Second)),
-			},
-		}
-		require.NoError(t, ctrl.SetControllerReference(sbs, sbt, testScheme))
-		objs = append(objs, sbt)
-	}
-	objs = append(objs, sbs)
-
-	// Build client that rejects Patch on the two oldest templates (h0, h1).
-	base2 := fake.NewClientBuilder().
-		WithScheme(testScheme).
-		WithObjects(objs...).
-		WithIndex(&v1alpha1.SandboxTemplate{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-				if obj.GetName() == fmt.Sprintf("%s-h0", sbs.Name) || obj.GetName() == fmt.Sprintf("%s-h1", sbs.Name) {
-					return errors.New("simulated patch error")
-				}
-				return c.Patch(ctx, obj, patch, opts...)
-			},
-		}).
-		Build()
-	r := &Reconciler{Client: base2, Scheme: testScheme}
-
-	// Should not panic; errors are logged for h0 and h1.
-	r.cleanupOldSandboxTemplates(context.Background(), sbs)
-
-	// h0 and h1 are not annotated because Patch returned an error.
-	sbtList := &v1alpha1.SandboxTemplateList{}
-	require.NoError(t, r.List(context.Background(), sbtList, client.InNamespace(sbs.Namespace)))
-	for i := range sbtList.Items {
-		if sbtList.Items[i].Name == fmt.Sprintf("%s-h0", sbs.Name) || sbtList.Items[i].Name == fmt.Sprintf("%s-h1", sbs.Name) {
-			assert.Empty(t, sbtList.Items[i].Annotations[v1alpha1.AnnotationCleanupCandidate])
-		}
-	}
-}
-
 func TestReconciler_ensureSandboxTemplate_errorPaths(t *testing.T) {
 	tests := []struct {
 		name        string
 		build       func() (*Reconciler, *v1alpha1.SandboxSet, *v1alpha1.SandboxTemplateSpec, string)
 		expectError string
+		expectName  string
 	}{
 		{
 			name: "Template nil returns empty name and no error",
@@ -454,7 +298,6 @@ func TestReconciler_ensureSandboxTemplate_errorPaths(t *testing.T) {
 				base := fake.NewClientBuilder().
 					WithScheme(testScheme).
 					WithObjects(sbs).
-					WithIndex(&v1alpha1.SandboxTemplate{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
 					WithInterceptorFuncs(interceptor.Funcs{
 						Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 							if _, ok := obj.(*v1alpha1.SandboxTemplate); ok {
@@ -475,7 +318,7 @@ func TestReconciler_ensureSandboxTemplate_errorPaths(t *testing.T) {
 			expectError: "simulated create error",
 		},
 		{
-			name: "AlreadyExists with mismatched owner returns error",
+			name: "AlreadyExists reuses an independent template",
 			build: func() (*Reconciler, *v1alpha1.SandboxSet, *v1alpha1.SandboxTemplateSpec, string) {
 				sbs := newInlineSandboxSet("sbs-mismatch", "img:v1")
 				// Pre-create an SBT with the expected name but owned by a
@@ -498,10 +341,10 @@ func TestReconciler_ensureSandboxTemplate_errorPaths(t *testing.T) {
 				r := newMaterializeReconciler(sbs, existingSBT)
 				return r, sbs, spec, hash
 			},
-			expectError: "already exists but is not owned by this SandboxSet",
+			expectName: "sbs-mismatch-hash1",
 		},
 		{
-			name: "AlreadyExists but Get fails returns error",
+			name: "AlreadyExists returns the template name without Get",
 			build: func() (*Reconciler, *v1alpha1.SandboxSet, *v1alpha1.SandboxTemplateSpec, string) {
 				sbs := newInlineSandboxSet("sbs-getfail", "img:v1")
 				spec := &v1alpha1.SandboxTemplateSpec{
@@ -514,7 +357,6 @@ func TestReconciler_ensureSandboxTemplate_errorPaths(t *testing.T) {
 				base := fake.NewClientBuilder().
 					WithScheme(testScheme).
 					WithObjects(sbs).
-					WithIndex(&v1alpha1.SandboxTemplate{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
 					WithInterceptorFuncs(interceptor.Funcs{
 						Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 							if _, ok := obj.(*v1alpha1.SandboxTemplate); ok {
@@ -533,7 +375,7 @@ func TestReconciler_ensureSandboxTemplate_errorPaths(t *testing.T) {
 				r := &Reconciler{Client: base, Scheme: testScheme}
 				return r, sbs, spec, "hash1"
 			},
-			expectError: "failed to verify existing SandboxTemplate",
+			expectName: "sbs-getfail-hash1",
 		},
 	}
 	for _, tt := range tests {
@@ -546,7 +388,7 @@ func TestReconciler_ensureSandboxTemplate_errorPaths(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Empty(t, name) // Template==nil path returns empty name
+			assert.Equal(t, tt.expectName, name)
 		})
 	}
 }
@@ -560,47 +402,4 @@ func TestReconciler_ensureTemplateRevision_templateNilError(t *testing.T) {
 	_, _, err := r.ensureTemplateRevision(context.Background(), sbs)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "has neither spec.templateRef nor spec.template")
-}
-
-func TestReconciler_cleanupOldSandboxTemplates_skipAlreadyAnnotated(t *testing.T) {
-	sbs := newInlineSandboxSet("sbs-skip", "img:v1")
-	sbs.Spec.Template = nil
-	base := time.Now()
-
-	var objs []client.Object
-	for i := 0; i < 12; i++ {
-		sbt := &v1alpha1.SandboxTemplate{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              fmt.Sprintf("%s-h%d", sbs.Name, i),
-				Namespace:         sbs.Namespace,
-				CreationTimestamp: metav1.NewTime(base.Add(time.Duration(i) * time.Second)),
-			},
-		}
-		require.NoError(t, ctrl.SetControllerReference(sbs, sbt, testScheme))
-		// Pre-annotate the two oldest so cleanup should skip them.
-		if i < 2 {
-			sbt.Annotations = map[string]string{v1alpha1.AnnotationCleanupCandidate: v1alpha1.True}
-		}
-		objs = append(objs, sbt)
-	}
-	objs = append(objs, sbs)
-
-	// Build a client that counts Patch calls.
-	var patchCount int
-	fc := fake.NewClientBuilder().
-		WithScheme(testScheme).
-		WithObjects(objs...).
-		WithIndex(&v1alpha1.SandboxTemplate{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-				patchCount++
-				return c.Patch(ctx, obj, patch, opts...)
-			},
-		}).
-		Build()
-	r := &Reconciler{Client: fc, Scheme: testScheme}
-
-	r.cleanupOldSandboxTemplates(context.Background(), sbs)
-	// No Patch calls because h0 and h1 are already annotated.
-	assert.Zero(t, patchCount)
 }

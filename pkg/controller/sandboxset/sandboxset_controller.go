@@ -241,7 +241,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		log.Error(err, "failed to update sandboxset status")
 		allErrors = errors.Join(allErrors, err)
 	}
-	r.cleanupOldSandboxTemplates(ctx, sbs)
+	// TODO: Revisit SandboxTemplate history cleanup as part of the SandboxSet
+	// rolling-update optimization. Templates are independent resources and must
+	// not be reclaimed while referenced by any Sandbox or Checkpoint.
 	return ctrl.Result{RequeueAfter: requeueAfter}, allErrors
 }
 
@@ -414,6 +416,9 @@ func (r *Reconciler) createSandbox(ctx context.Context, sbs *agentsv1alpha1.Sand
 		}
 	}
 	sbx := pool.NewSandboxFromSandboxSet(sbs, refTemplate)
+	if sbs.Spec.Template != nil {
+		sbx.Annotations[agentsv1alpha1.AnnotationSandboxTemplate] = fmt.Sprintf("%s-%s", sbs.Name, revision)
+	}
 	sbx.Labels[agentsv1alpha1.LabelTemplateHash] = revision
 	if err := ctrl.SetControllerReference(sbs, sbx, r.Scheme); err != nil {
 		return nil, err

@@ -105,17 +105,13 @@ func TestSandboxSetTemplateRefIndexFunc(t *testing.T) {
 		{
 			name: "ignores empty template ref name",
 			obj: &agentsv1alpha1.SandboxSet{Spec: agentsv1alpha1.SandboxSetSpec{
-				EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{},
-				},
+				TemplateRef: &agentsv1alpha1.SandboxTemplateRef{},
 			}},
 		},
 		{
 			name: "indexes template ref name",
 			obj: &agentsv1alpha1.SandboxSet{Spec: agentsv1alpha1.SandboxSetSpec{
-				EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "my-template"},
-				},
+				TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "my-template"},
 			}},
 			want: []string{"my-template"},
 		},

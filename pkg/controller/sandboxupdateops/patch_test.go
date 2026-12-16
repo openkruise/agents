@@ -1237,11 +1237,11 @@ func TestApplySandboxPatch_InstallerUpdate(t *testing.T) {
 		name        string
 		mutate      func(*agentsv1alpha1.SandboxUpdateOps)
 		paused      bool
-		templateRef bool
+		noTemplate  bool
 		wantVersion string
 	}{
-		{name: "TemplateRef patch rejected before claiming", templateRef: true},
-		{name: "paused TemplateRef patch rejected before waking", templateRef: true, paused: true},
+		{name: "missing inline template patch rejected before claiming", noTemplate: true},
+		{name: "paused missing inline template patch rejected before waking", noTemplate: true, paused: true},
 		{name: "metadata patch applied", wantVersion: "v2"},
 		{name: "paused metadata patch deferred until resume", paused: true, wantVersion: "v2"},
 		{
@@ -1284,13 +1284,12 @@ func TestApplySandboxPatch_InstallerUpdate(t *testing.T) {
 				sbx.Status.Phase = agentsv1alpha1.SandboxPaused
 				sbx.Spec.Paused = true
 			}
-			if tt.templateRef {
+			if tt.noTemplate {
 				sbx.Spec.Template = nil
-				sbx.Spec.TemplateRef = &agentsv1alpha1.SandboxTemplateRef{Name: "shared-template"}
 			}
 			t.Cleanup(func() { ResourceVersionExpectations.Delete(sbx) })
 			r := newTestReconciler(sbx)
-			if tt.templateRef {
+			if tt.noTemplate {
 				_, err := r.applySandboxPatch(t.Context(), sbx, ops)
 				require.ErrorContains(t, err, "requires an inline template")
 				updated := &agentsv1alpha1.Sandbox{}

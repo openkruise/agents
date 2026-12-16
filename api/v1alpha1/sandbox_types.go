@@ -54,6 +54,8 @@ const (
 )
 
 // SandboxSpec defines the desired state of Sandbox
+// Only Sandbox requires an inline template; the shared field remains optional to support SandboxSet templateRef.
+// +kubebuilder:validation:XValidation:rule="has(self.template)",message="spec.template is required"
 type SandboxSpec struct {
 	// Paused indicates whether pause the sandbox pod.
 	// +optional
@@ -140,15 +142,11 @@ type SandboxSpec struct {
 }
 
 type EmbeddedSandboxTemplate struct {
-
-	// TemplateRef references a SandboxTemplate, which will be used to create the sandbox.
-	// +optional
-	TemplateRef *SandboxTemplateRef `json:"templateRef,omitempty"`
-
 	// Template describes the pods that will be created.
-	// Template is mutual exclusive with TemplateRef
+	// Declare the object type explicitly for CEL presence checks while preserving unknown nested fields.
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Schemaless
+	// +kubebuilder:validation:Type=object
 	// +optional
 	Template *v1.PodTemplateSpec `json:"template,omitempty"`
 
