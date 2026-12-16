@@ -83,9 +83,36 @@ func GetControllerKey(obj client.Object) string {
 	return types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}.String()
 }
 
+// minStopPauseGracePeriodSeconds is the shortest grace period a pause gives
+// the Pod. Pause used it for every Pod before it followed the Pod's own
+// terminationGracePeriodSeconds, so Pods that set a shorter value, such as the
+// 1 second in the examples, pause as before. It also keeps a value of 0 from
+// removing the Pod object at once while its containers may still run.
+const minStopPauseGracePeriodSeconds int64 = 5
+
+// stopPauseDeleteOptions returns the options for deleting the Pod of a pausing
+// Sandbox. The deletion uses the Pod's own terminationGracePeriodSeconds, so a
+// workload that shuts down on SIGTERM can finish, but at least
+// minStopPauseGracePeriodSeconds.
+//
+// The API server sets terminationGracePeriodSeconds to 30 on every Pod that
+// does not set it, and the SandboxSet, SandboxTemplate and SessionService
+// webhooks store the same default in their templates. A template that leaves
+// the field unset therefore pauses with up to 30 seconds: an unset field and an
+// explicit 30 cannot be told apart. The field is nil only on objects that were
+// never defaulted, such as in unit tests; they get the minimum, because a
+// delete without GracePeriodSeconds would remove such a Pod at once.
+func stopPauseDeleteOptions(pod *corev1.Pod) *client.DeleteOptions {
+	if s := pod.Spec.TerminationGracePeriodSeconds; s != nil && *s >= minStopPauseGracePeriodSeconds {
+		// GracePeriodSeconds stays unset, so the API server applies the Pod's value.
+		return &client.DeleteOptions{}
+	}
+	return &client.DeleteOptions{GracePeriodSeconds: ptr.To(minStopPauseGracePeriodSeconds)}
+}
+
 // ensureStopPaused handles the Stop pause strategy: directly delete the pod.
 // It marks the pause complete when the pod is gone, waits while the pod is
-// terminating, or deletes the pod using cli.
+// terminating, or deletes the pod using cli with stopPauseDeleteOptions.
 // successReason is set on the Paused condition when deletion is complete.
 func ensureStopPaused(
 	ctx context.Context,
@@ -120,13 +147,16 @@ func ensureStopPaused(
 		klog.FromContext(ctx).Info("Sandbox wait pod paused", "sandbox", klog.KObj(box))
 		return nil
 	}
-	// Delete the pod
-	err := client.IgnoreNotFound(cli.Delete(ctx, pod, &client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))}))
+	// Delete the pod. The grace period is fixed by this first delete: the
+	// branch above only waits once the Pod is terminating.
+	deleteOpts := stopPauseDeleteOptions(pod)
+	err := client.IgnoreNotFound(cli.Delete(ctx, pod, deleteOpts))
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "Delete pod failed", "sandbox", klog.KObj(box))
 		return err
 	}
-	klog.FromContext(ctx).Info("Delete pod success", "sandbox", klog.KObj(box))
+	klog.FromContext(ctx).Info("Delete pod success", "sandbox", klog.KObj(box),
+		"gracePeriodSeconds", ptr.Deref(deleteOpts.GracePeriodSeconds, ptr.Deref(pod.Spec.TerminationGracePeriodSeconds, 0)))
 	return nil
 }
 

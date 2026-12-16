@@ -281,8 +281,11 @@ type InstallerSpec struct {
 type PauseStrategyType string
 
 const (
-	// PauseStrategyStop deletes the Pod immediately.
-	// Only PVC-backed data survives; rootfs and in-memory state are lost.
+	// PauseStrategyStop deletes the Pod without preserving state first. The
+	// deletion uses the Pod's terminationGracePeriodSeconds, but at least 5
+	// seconds. Kubernetes sets terminationGracePeriodSeconds to 30 seconds when
+	// the Pod template does not set it. Only PVC-backed data survives; rootfs and
+	// in-memory state are lost.
 	PauseStrategyStop PauseStrategyType = "Stop"
 	// PauseStrategyHibernate preserves sandbox state (e.g., rootfs and memory,
 	// as defined by persistentContents) before deleting the Pod.
