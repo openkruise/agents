@@ -320,7 +320,7 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: tpl.Namespace, UID: "claim-uid"},
 				Spec:       agentsv1alpha1.SandboxClaimSpec{CheckpointName: cp.Name, Annotations: map[string]string{"business": "claim"}, DynamicVolumesMount: tt.mounts},
 			}
-			control := NewCommonControl(cli, record.NewFakeRecorder(10), nil, nil).(*commonControl)
+			control := NewCommonControl(cli, record.NewFakeRecorder(10), nil, nil, nil).(*commonControl)
 			if len(tt.mounts) > 0 {
 				pv := &corev1.PersistentVolume{
 					ObjectMeta: metav1.ObjectMeta{Name: tt.mounts[0].PvName},
@@ -558,7 +558,7 @@ func TestCommonControl_EnsureCheckpointClaim(t *testing.T) {
 					return c.Get(ctx, key, obj, opts...)
 				},
 			})
-			control := NewCommonControl(countingClient, record.NewFakeRecorder(10), testCache, bundle).(*commonControl)
+			control := NewCommonControl(countingClient, record.NewFakeRecorder(10), testCache, bundle, nil).(*commonControl)
 			registry := storages.NewStorageProvider()
 			registry.RegisterProvider(pv.Spec.CSI.Driver, &storages.MountProvider{})
 			control.storageRegistry = registry
@@ -718,7 +718,7 @@ func TestCommonControl_CheckpointClaimCreation(t *testing.T) {
 				},
 			})
 			recorder := record.NewFakeRecorder(10)
-			control := NewCommonControl(controlledClient, recorder, testCache, nil).(*commonControl)
+			control := NewCommonControl(controlledClient, recorder, testCache, nil, nil).(*commonControl)
 			start := metav1.Now()
 			status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
 			strategy, err := control.EnsureClaimClaiming(ctx, ClaimArgs{Claim: claim, NewStatus: status})
