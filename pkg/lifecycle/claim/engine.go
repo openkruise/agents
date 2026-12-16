@@ -271,6 +271,29 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	}()
 	log.Info("sandbox picked", "sandbox", klog.KObj(sbx.Sandbox), "lockType", lockType)
 
+	// External gate feasibility: when the picked sandbox is stamped with the
+	// external gate trigger, verify the caller can serve it BEFORE modifying
+	// or locking the instance. A missing registry or unknown adapter is a
+	// configuration problem: fail terminally now instead of burning pool
+	// instances one by one on every attempt.
+	if sbx != nil && sbx.Sandbox != nil {
+		if adapterName, armed := externalgate.ResolveTrigger(
+			v1alpha1.AnnotationExternalSandboxWebhook, v1alpha1.AnnotationExternalCallout,
+			sbx.Sandbox.Annotations, sbx.Sandbox.Labels); armed {
+			if opts.ExternalGate == nil {
+				err = fmt.Errorf("%w (%q): sandbox arms the external webhook but no callout registry is configured",
+					externalgate.ErrRegistryNotConfigured, adapterName)
+				log.Error(err, "external gate cannot run for picked sandbox")
+				return
+			}
+			if !opts.ExternalGate.HasAdapter(adapterName) {
+				err = fmt.Errorf("%w: %q", externalgate.ErrAdapterNotFound, adapterName)
+				log.Error(err, "external gate adapter unavailable for picked sandbox")
+				return
+			}
+		}
+	}
+
 	if lockType == LockTypeCreate && createLimiter != nil {
 		if !createLimiter.Allow() {
 			err = NoAvailableError(opts.Template, "sandbox creation is not allowed by rate limiter")
