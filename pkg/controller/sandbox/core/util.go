@@ -205,39 +205,9 @@ func markResumeSucceeded(box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.
 // Returns "", false when the pod is owned by the current sandbox or carries
 // no Sandbox owner reference.
 func StaleSandboxPodOwner(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) (types.UID, bool) {
-	for i := range pod.OwnerReferences {
-		ref := &pod.OwnerReferences[i]
-		if isSandboxOwnerRef(ref) {
-			if ref.UID == box.UID {
-				return "", false
-			}
-			return ref.UID, true
-		}
+	ref := utils.GetSandboxOwnerReference(pod)
+	if ref == nil || ref.UID == box.UID {
+		return "", false
 	}
-	return "", false
-}
-
-func isSandboxOwnerRef(ref *metav1.OwnerReference) bool {
-	return ref != nil &&
-		ref.Kind == agentsv1alpha1.SandboxControllerKind.Kind &&
-		ref.APIVersion == agentsv1alpha1.SchemeGroupVersion.String()
-}
-
-// sandboxControllerOwnerRef returns the controller owner reference of pod when
-// it points at a Sandbox.
-func sandboxControllerOwnerRef(pod *corev1.Pod) *metav1.OwnerReference {
-	ref := metav1.GetControllerOf(pod)
-	if !isSandboxOwnerRef(ref) {
-		return nil
-	}
-	return ref
-}
-
-// PodOwnedBySandbox reports whether pod is controlled by box.
-func PodOwnedBySandbox(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) bool {
-	if pod == nil || box == nil {
-		return false
-	}
-	ref := sandboxControllerOwnerRef(pod)
-	return ref != nil && ref.UID == box.UID && ref.Name == box.Name
+	return ref.UID, true
 }

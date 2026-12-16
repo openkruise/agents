@@ -24,7 +24,6 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -101,14 +100,7 @@ func (h *PodValidatingHandler) Handle(ctx context.Context, req admission.Request
 		return admission.Allowed("")
 	}
 	// Find the owner reference to sandbox
-	var sandboxOwner *metav1.OwnerReference
-	for i := range pod.OwnerReferences {
-		ref := &pod.OwnerReferences[i]
-		if ref.Kind == agentsv1alpha1.SandboxControllerKind.Kind && ref.APIVersion == agentsv1alpha1.SchemeGroupVersion.String() {
-			sandboxOwner = ref
-			break
-		}
-	}
+	sandboxOwner := utils.GetSandboxOwnerReference(pod)
 	if sandboxOwner == nil {
 		// No sandbox owner reference found, allow deletion/eviction
 		return admission.Allowed("")
