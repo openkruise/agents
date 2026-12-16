@@ -501,11 +501,12 @@ func executionContainerReady(ctx context.Context, session *executionSession, pod
 			return false, nil
 		}
 		// A malformed in-place state is a hard fence: IsInplaceUpdateCompleted
-		// treats an undecodable state as complete, so decode it here.
-		if _, err := inplaceupdate.GetPodInPlaceUpdateState(pod); err != nil {
+		// leaves decoding to its caller, so decode it here.
+		state, err := inplaceupdate.GetPodInPlaceUpdateState(pod)
+		if err != nil {
 			return false, fmt.Errorf("decode execution pod in-place update state: %w", errors.Join(errExecutionInterrupted, err))
 		}
-		if completed, err := inplaceupdate.IsInplaceUpdateCompleted(ctx, pod); err != nil || !completed {
+		if completed, err := inplaceupdate.IsInplaceUpdateCompleted(ctx, pod, state); err != nil || !completed {
 			return false, err
 		}
 		session.containerID = container.ContainerID
