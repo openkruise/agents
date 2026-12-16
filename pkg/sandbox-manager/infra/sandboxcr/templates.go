@@ -42,6 +42,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
 // templateCacheBackoff bridges informer lag for a Build queried right after its creation.
@@ -170,7 +171,7 @@ func activeTemplateDraft(version *v1alpha1.SandboxTemplate) bool {
 }
 
 func (i *Infra) listTemplateBuilds(ctx context.Context, namespace, name string) ([]v1alpha1.SandboxTemplate, error) {
-	return i.listBuildVersions(ctx, namespace, client.MatchingLabels{v1alpha1.LabelTemplateName: name})
+	return i.listBuildVersions(ctx, namespace, client.MatchingFields{fieldindex.IndexNameForTemplateName: name})
 }
 
 func (i *Infra) listBuildVersions(ctx context.Context, namespace string, selector client.ListOption) ([]v1alpha1.SandboxTemplate, error) {
@@ -254,7 +255,16 @@ func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTempla
 	return err
 }
 
+// A scoped cache rejects reads in other namespaces. Discovery should see no
+// Builds there, while an unscoped list still covers all watched namespaces.
+func (i *Infra) outsideBuildCache(namespace string) bool {
+	return i.sandboxNamespace != "" && namespace != "" && namespace != i.sandboxNamespace
+}
+
 func (i *Infra) FindReadyTemplateBuild(ctx context.Context, namespace, buildID string) (*infra.TemplateBuild, error) {
+	if i.outsideBuildCache(namespace) {
+		return nil, nil
+	}
 	version := &v1alpha1.SandboxTemplate{}
 	if err := i.Cache.GetClient().Get(ctx, client.ObjectKey{Namespace: namespace, Name: buildID}, version); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -273,6 +283,9 @@ func (i *Infra) FindReadyTemplateBuild(ctx context.Context, namespace, buildID s
 }
 
 func (i *Infra) ListTemplateBuildCandidates(ctx context.Context, namespace, name string) ([]infra.TemplateBuildCandidate, error) {
+	if i.outsideBuildCache(namespace) {
+		return nil, nil
+	}
 	versions, err := i.listTemplateBuilds(ctx, namespace, name)
 	if err != nil {
 		return nil, err

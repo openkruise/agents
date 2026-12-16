@@ -32,11 +32,16 @@ import (
 )
 
 func (i *Infra) ListTemplateBuilds(ctx context.Context, namespace, name string) ([]infra.TemplateBuild, error) {
-	var selector client.ListOption = client.HasLabels{v1alpha1.LabelTemplateName}
-	if name != "" {
-		selector = client.MatchingLabels{v1alpha1.LabelTemplateName: name}
+	if i.outsideBuildCache(namespace) {
+		return nil, nil
 	}
-	versions, err := i.listBuildVersions(ctx, namespace, selector)
+	var versions []v1alpha1.SandboxTemplate
+	var err error
+	if name == "" {
+		versions, err = i.listBuildVersions(ctx, namespace, client.HasLabels{v1alpha1.LabelTemplateName})
+	} else {
+		versions, err = i.listTemplateBuilds(ctx, namespace, name)
+	}
 	if err != nil {
 		return nil, err
 	}

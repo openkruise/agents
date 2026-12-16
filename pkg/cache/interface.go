@@ -141,11 +141,15 @@ type GetClaimedSandboxOptions struct {
 type GetCheckpointOptions struct {
 	Namespace    string
 	CheckpointID string
+	// NoWait probes the current index once without waiting for propagation.
+	NoWait bool
 }
 
 type PickSandboxSetOptions struct {
 	Namespace string
 	Name      string
+	// NoWait probes the current index once without waiting for propagation.
+	NoWait bool
 }
 
 type ListSandboxSetsOptions struct {

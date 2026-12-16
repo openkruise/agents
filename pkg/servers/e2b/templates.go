@@ -167,12 +167,9 @@ func (sc *Controller) DeleteTemplate(r *http.Request) (web.ApiResponse[struct{}]
 	}
 
 	namespace := sc.getNamespaceOfUser(user)
-	// A template name with Builds deletes through the catalog snapshot-delete
-	// flow; legacy pool names and checkpoint IDs keep the existing flow.
-	if catalogID, tag, apiErr := templateRef(templateID); apiErr == nil {
-		if tag != "" {
-			return web.ApiResponse[struct{}]{}, badRequest("delete template requires a name or Build ID without a tag")
-		}
+	// Only untagged references and :default can delete catalog entries.
+	// Keep other references intact for legacy checkpoint lookup.
+	if catalogID, apiErr := templateName(templateID); apiErr == nil {
 		handled, err := sc.manager.DeleteCatalogTemplate(ctx, namespace, sc.templateNamespace(user), catalogID)
 		if err != nil {
 			return web.ApiResponse[struct{}]{}, templateAPIError(r.Context(), err)

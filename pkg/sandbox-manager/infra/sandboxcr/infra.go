@@ -392,7 +392,7 @@ func (i *Infra) GetCache() cache.Provider {
 }
 
 func (i *Infra) HasTemplate(ctx context.Context, opts infra.HasTemplateOptions) (bool, error) {
-	_, err := i.Cache.PickSandboxSet(ctx, cache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: opts.Name})
+	_, err := i.Cache.PickSandboxSet(ctx, cache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: opts.Name, NoWait: opts.NoWait})
 	if errors.Is(err, cache.ErrSandboxSetNotFound) {
 		return false, nil
 	}
@@ -400,7 +400,7 @@ func (i *Infra) HasTemplate(ctx context.Context, opts infra.HasTemplateOptions) 
 }
 
 func (i *Infra) HasCheckpoint(ctx context.Context, opts infra.HasCheckpointOptions) (bool, error) {
-	_, err := i.Cache.GetCheckpoint(ctx, cache.GetCheckpointOptions{Namespace: opts.Namespace, CheckpointID: opts.CheckpointID})
+	_, err := i.Cache.GetCheckpoint(ctx, cache.GetCheckpointOptions{Namespace: opts.Namespace, CheckpointID: opts.CheckpointID, NoWait: opts.NoWait})
 	if errors.Is(err, cache.ErrCheckpointNotFound) {
 		return false, nil
 	}

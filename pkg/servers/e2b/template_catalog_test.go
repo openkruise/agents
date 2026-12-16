@@ -22,12 +22,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -349,9 +351,19 @@ func TestNewTemplateCatalogDelete(t *testing.T) {
 	sc, c, cleanup := Setup(t)
 	defer cleanup()
 	v := newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100, nil)
-	_, taggedErr := sc.DeleteTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app:missing"}, adminTestUser()))
-	require.NotNil(t, taggedErr)
-	assert.Equal(t, http.StatusBadRequest, taggedErr.Code)
+	defer CreateCheckpointAndTemplateInNamespace(t, sc, Namespace, "legacy-dev", "app:dev", adminTestUser().ID.String(), "source-sandbox", "2024-07-01T00:00:01Z")()
+	synctest.Test(t, func(t *testing.T) {
+		for _, prefix := range []string{"", adapters.CustomPrefix + "/api"} {
+			req := httptest.NewRequest(http.MethodDelete, prefix+"/templates/app:dev", nil)
+			req.Header.Set("X-API-Key", InitKey)
+			rec := httptest.NewRecorder()
+			sc.mux.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusNoContent, rec.Code, "%s", rec.Body.String())
+			assert.Empty(t, rec.Body.String())
+			err := c.Get(t.Context(), client.ObjectKey{Namespace: Namespace, Name: "legacy-dev"}, &v1alpha1.Checkpoint{})
+			require.True(t, apierrors.IsNotFound(err), "expected legacy checkpoint deletion, got %v", err)
+		}
+	})
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
 	assert.Nil(t, v.DeletionTimestamp)
 	resp, err := sc.DeleteTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app:default"}, adminTestUser()))

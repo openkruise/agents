@@ -374,7 +374,7 @@ func (c *Cache) GetClaimedSandbox(ctx context.Context, opts GetClaimedSandboxOpt
 
 func (c *Cache) GetCheckpoint(ctx context.Context, opts GetCheckpointOptions) (*agentsv1alpha1.Checkpoint, error) {
 	var result *agentsv1alpha1.Checkpoint
-	found, err := pollUntilVisible(ctx, func(pollCtx context.Context) (bool, error) {
+	found, err := lookupVisible(ctx, opts.NoWait, func(pollCtx context.Context) (bool, error) {
 		list := &agentsv1alpha1.CheckpointList{}
 		if err := listObjectWithUserAndNamespace(pollCtx, c.client, list, "", opts.Namespace, ctrlclient.MatchingFields{IndexCheckpointID: opts.CheckpointID}, ctrlclient.Limit(1)); err != nil {
 			return false, err
@@ -394,22 +394,24 @@ func (c *Cache) GetCheckpoint(ctx context.Context, opts GetCheckpointOptions) (*
 	return result, nil
 }
 
-func pollUntilVisible(ctx context.Context, probe func(context.Context) (bool, error)) (bool, error) {
+func lookupVisible(ctx context.Context, noWait bool, probe func(context.Context) (bool, error)) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	pollErr := wait.PollUntilContextCancel(pollCtx, 100*time.Millisecond, true, probe)
-	switch {
-	case ctx.Err() != nil:
-		return false, ctx.Err()
-	case pollErr == nil:
-		return true, nil
-	case !stderrors.Is(pollErr, pollCtx.Err()):
-		return false, pollErr
+	if !noWait {
+		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		pollErr := wait.PollUntilContextCancel(pollCtx, 100*time.Millisecond, true, probe)
+		switch {
+		case ctx.Err() != nil:
+			return false, ctx.Err()
+		case pollErr == nil:
+			return true, nil
+		case !stderrors.Is(pollErr, pollCtx.Err()):
+			return false, pollErr
+		}
 	}
-	// The visibility window expired. Give the cache one final observation.
+	// Read once for NoWait, or make the final observation after the visibility window.
 	found, err := probe(ctx)
 	if ctx.Err() != nil {
 		return false, ctx.Err()
@@ -419,7 +421,7 @@ func pollUntilVisible(ctx context.Context, probe func(context.Context) (bool, er
 
 func (c *Cache) PickSandboxSet(ctx context.Context, opts PickSandboxSetOptions) (*agentsv1alpha1.SandboxSet, error) {
 	var result *agentsv1alpha1.SandboxSet
-	found, err := pollUntilVisible(ctx, func(pollCtx context.Context) (bool, error) {
+	found, err := lookupVisible(ctx, opts.NoWait, func(pollCtx context.Context) (bool, error) {
 		list := &agentsv1alpha1.SandboxSetList{}
 		if err := listObjectWithUserAndNamespace(pollCtx, c.client, list, "", opts.Namespace, ctrlclient.MatchingFields{IndexTemplateID: opts.Name}); err != nil {
 			return false, fmt.Errorf("failed to get sandboxset %s from cache: %w", opts.Name, err)

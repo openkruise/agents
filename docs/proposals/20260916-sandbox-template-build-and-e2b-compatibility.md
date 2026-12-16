@@ -568,7 +568,7 @@ selects a Build.
 | List | GET `/v2/templates` | Existing SandboxSet entries plus one projected entry per template-name group. The default Ready Version supplies the delivery fields when available; buildStatus follows the newest Build. Supports limit (1–100, default 100) and nextToken, with X-Next-Token when more results exist. Scope is derived from the authenticated team, not a teamID query. |
 | Details (v1) | GET `/templates/{T}` | Existing pool details, or the group's default Ready Version projection. |
 | Details (v2) | GET `/v2/templates/{T}` | Template identity and latest buildStatus, plus defaultBuild only when a Ready Version exists. The template ID is its logical name; tag-qualified names are rejected. |
-| Delete | DELETE `/templates/{T}` | 204 after accepting cleanup of the request-time Version UID set. Delivered Sandboxes and referencing SandboxSets do not block deletion or get deleted. Non-default tag references return 400; new Builds after the selection are unaffected. |
+| Delete | DELETE `/templates/{T}` | 204 after accepting cleanup of the request-time Version UID set. Delivered Sandboxes and referencing SandboxSets do not block deletion or get deleted. New Builds after the selection are unaffected. Non-default tag references use the full legacy Checkpoint ID and leave the Build group untouched. A missing Checkpoint also returns 204. |
 | Create instance | POST `/sandboxes` | 201 after existing delivery, runtime initialization, and request-level configuration. |
 
 ### Tags

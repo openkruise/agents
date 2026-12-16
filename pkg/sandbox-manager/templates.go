@@ -176,10 +176,12 @@ func (m *SandboxManager) resolveNamedTemplateBuild(ctx context.Context, namespac
 	return build, nil
 }
 
+// A Build already exists. Check for visible name collisions without waiting
+// for an unrelated pool or checkpoint to appear.
 func (m *SandboxManager) hasLegacyTemplate(ctx context.Context, namespace, name string) (bool, error) {
-	found, err := m.infra.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: namespace, Name: name})
+	found, err := m.infra.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: namespace, Name: name, NoWait: true})
 	if err != nil || found {
 		return found, err
 	}
-	return m.infra.HasCheckpoint(ctx, infra.HasCheckpointOptions{Namespace: namespace, CheckpointID: name})
+	return m.infra.HasCheckpoint(ctx, infra.HasCheckpointOptions{Namespace: namespace, CheckpointID: name, NoWait: true})
 }

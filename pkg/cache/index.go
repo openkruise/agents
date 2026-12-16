@@ -30,6 +30,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
 // Index name constants
@@ -123,6 +124,11 @@ func GetIndexFuncs() []IndexFunc {
 				}
 				return []string{sbs.Name}
 			},
+		},
+		{
+			Obj:       &agentsv1alpha1.SandboxTemplate{},
+			FieldName: fieldindex.IndexNameForTemplateName,
+			Extract:   fieldindex.TemplateNameIndexFunc,
 		},
 		{
 			Obj:       &agentsv1alpha1.Checkpoint{},

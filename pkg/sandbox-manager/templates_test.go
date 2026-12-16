@@ -23,10 +23,6 @@ import (
 	"testing"
 	"time"
 
-	infracache "github.com/openkruise/agents/pkg/cache"
-	"github.com/openkruise/agents/pkg/cache/controllers"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -35,6 +31,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
@@ -206,10 +204,10 @@ func TestResolveTemplateBuild(t *testing.T) {
 func TestResolveTemplateBuildInfraFailures(t *testing.T) {
 	for _, name := range []string{"app", "st-01234567890123456789"} {
 		t.Run(name, func(t *testing.T) {
-			m, c := setupTestManager(t)
+			m, c := setupTestManager(t, config.SandboxManagerOptions{SandboxNamespace: "builds"})
 			cause := errors.New("cache transport failed")
 			reads := 0
-			wrapped := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+			interceptCatalogClient(t, m, c, interceptor.Funcs{
 				Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 					reads++
 					return cause
@@ -219,12 +217,16 @@ func TestResolveTemplateBuildInfraFailures(t *testing.T) {
 					return cause
 				},
 			})
-			builder, err := controllers.NewMockManagerBuilder(t)
+			// An admin's template namespace can be outside the watched pool namespace.
+			b, err := m.ResolveTemplateBuild(t.Context(), "", ResolveTemplateBuildOptions{Namespace: "sandbox-system", Name: name})
 			require.NoError(t, err)
-			cache, err := infracache.NewCache(builder.WithScheme(c.Scheme()).WithClient(wrapped).Build(), false)
+			assert.Nil(t, b)
+			entries, err := m.ListTemplateCatalog(t.Context(), "sandbox-system")
 			require.NoError(t, err)
-			m.infra.(*sandboxcr.Infra).Cache = cache
-			b, err := m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: "builds", Name: name})
+			assert.Empty(t, entries)
+			assert.Zero(t, reads)
+
+			b, err = m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: "builds", Name: name})
 			assert.Nil(t, b)
 			assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 			assert.ErrorIs(t, err, cause)

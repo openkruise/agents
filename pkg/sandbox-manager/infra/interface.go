@@ -109,11 +109,13 @@ type ResumeOptions struct {
 type HasTemplateOptions struct {
 	Namespace string
 	Name      string
+	NoWait    bool
 }
 
 type HasCheckpointOptions struct {
 	Namespace    string
 	CheckpointID string
+	NoWait       bool
 }
 
 type GetSandboxOptions struct {
@@ -252,9 +254,9 @@ var ErrSandboxIDAmbiguous = errors.New("sandbox ID is ambiguous")
 type Infrastructure interface {
 	Run(ctx context.Context) error // Starts the infrastructure
 	Stop(ctx context.Context)      // Stops the infrastructure
-	// HasTemplate may wait for backend visibility and must honor ctx cancellation.
+	// HasTemplate may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
 	HasTemplate(ctx context.Context, opts HasTemplateOptions) (bool, error)
-	// HasCheckpoint may wait for backend visibility and must honor ctx cancellation.
+	// HasCheckpoint may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
 	HasCheckpoint(ctx context.Context, opts HasCheckpointOptions) (bool, error)
 	GetCache() cache.Provider // Get the CacheProvider for the infra
 	GetSandboxRouteSource() SandboxRouteSource

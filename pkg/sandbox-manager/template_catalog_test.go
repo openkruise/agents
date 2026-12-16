@@ -121,13 +121,14 @@ func TestCatalogSelectionListScope(t *testing.T) {
 					lists++
 					options := (&client.ListOptions{}).ApplyOptions(opts)
 					assert.Equal(t, "team-a", options.Namespace)
-					require.NotNil(t, options.LabelSelector)
 					if tt.selector != "" {
-						assert.False(t, options.LabelSelector.Matches(labels.Set{v1alpha1.LabelTemplateName: "other"}))
+						require.NotNil(t, options.FieldSelector)
+						assert.Equal(t, "templateName="+tt.selector, options.FieldSelector.String())
 					} else {
+						require.NotNil(t, options.LabelSelector)
 						assert.True(t, options.LabelSelector.Matches(labels.Set{v1alpha1.LabelTemplateName: "other"}))
+						assert.True(t, options.LabelSelector.Matches(labels.Set{v1alpha1.LabelTemplateName: "app"}))
 					}
-					assert.True(t, options.LabelSelector.Matches(labels.Set{v1alpha1.LabelTemplateName: "app"}))
 				}
 				return underlying.List(ctx, list, opts...)
 			}})
@@ -362,6 +363,9 @@ func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
 				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 					if _, ok := list.(*v1alpha1.SandboxTemplateList); ok {
 						lists++
+						options := (&client.ListOptions{}).ApplyOptions(opts)
+						require.NotNil(t, options.FieldSelector)
+						assert.Equal(t, "templateName=app", options.FieldSelector.String())
 					}
 					return c.List(ctx, list, opts...)
 				},
