@@ -387,7 +387,7 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 		return nil, fmt.Errorf("%w: dynamic mounts and envVars require runtime initialization", ErrInvalidClaimSpec)
 	}
 	if len(mounts) > 0 {
-		options, authKey, authValue, err := c.buildCSIMountOptions(ctx, mounts)
+		options, authKey, authValue, err := c.buildCSIMountOptions(ctx, mounts, request.Annotations)
 		if err != nil {
 			return nil, fmt.Errorf("resolve clone mounts: %w", err)
 		}
