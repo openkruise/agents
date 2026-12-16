@@ -34,6 +34,7 @@ import (
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/configreload"
+	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/peersecurity"
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
@@ -61,6 +62,7 @@ type Controller struct {
 	// agent-runtimes; nil disables runtime TLS for this manager, so every
 	// sandbox is served over the legacy plaintext paths.
 	runtimeTLSBundle *utilruntime.TLSBundle
+	externalGate     *externalgate.Registry
 	peerSecurity     peersecurity.Inputs
 
 	// fields
@@ -113,6 +115,10 @@ type ControllerOptions struct {
 	// agent-runtimes during claim and clone post-processing. Nil keeps every
 	// runtime call on the legacy plaintext paths.
 	RuntimeTLSBundle *utilruntime.TLSBundle
+	// ExternalGate is the external callout registry consulted by claim and
+	// clone post-processing. Nil keeps trigger-stamped claims/clones failing
+	// closed with the missing-registry configuration error.
+	ExternalGate *externalgate.Registry
 	// PeerSecurity is the parsed peer memberlist/mTLS startup input. Zero
 	// values keep plaintext peer channels.
 	PeerSecurity peersecurity.Inputs
@@ -133,6 +139,7 @@ func NewController(opts ControllerOptions) *Controller {
 		enableVolumeAPI:   opts.EnableVolumeAPI,
 		mgrOpts:           opts.Manager,
 		runtimeTLSBundle:  opts.RuntimeTLSBundle,
+		externalGate:      opts.ExternalGate,
 		peerSecurity:      opts.PeerSecurity,
 		configSource:      opts.ConfigSource,
 		readyBeforeConfig: opts.ReadyBeforeConfig,
@@ -172,6 +179,7 @@ func (sc *Controller) Init(ctx context.Context) error {
 		WithPeerSecurity(sc.peerSecurity).
 		WithRequestAdapter(sc.adapter).
 		WithRuntimeTLSBundle(sc.runtimeTLSBundle).
+		WithExternalGate(sc.externalGate).
 		Build()
 
 	if err != nil {

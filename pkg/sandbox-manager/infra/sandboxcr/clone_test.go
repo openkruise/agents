@@ -432,52 +432,24 @@ func TestNewSandboxFromTemplate_StripsPodIdentityLabels(t *testing.T) {
 	}
 }
 
-func TestNewSandboxFromTemplate_StampsCloneLockString(t *testing.T) {
-	tmpl := &v1alpha1.SandboxTemplate{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "checkpoint-template",
-			Namespace: "default",
-		},
-		Spec: v1alpha1.SandboxTemplateSpec{
-			Template: &corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Name:  "runtime",
-							Image: "nginx:old",
-						},
-					},
-				},
-			},
-		},
-	}
-
-	sbx, err := newSandboxFromTemplate(infra.CloneSandboxOptions{
-		User:       "user-1",
-		LockString: "lock-1",
-	}, tmpl, nil)
-	require.NoError(t, err)
-
-	require.NotNil(t, sbx.Annotations)
-	assert.Equal(t, "user-1", sbx.Annotations[v1alpha1.AnnotationOwner])
-	assert.Equal(t, "lock-1", sbx.Annotations[v1alpha1.AnnotationLock])
-}
-
 // TestNewSandboxFromTemplate_PreservesExternalCallout verifies that the
 // platform-owned external callout adapter name travels from the template's
 // Pod template annotations to the clone — the same source pool
 // materialization reads — so clones request the same adapter as pool
 // sandboxes and cannot be delivered before external approval.
 func TestNewSandboxFromTemplate_PreservesExternalCallout(t *testing.T) {
+	// Mirror the real checkpoint template shape: the top-level metadata is
+	// empty and the trigger lives on the Pod template, which is the source
+	// pool materialization reads.
 	mkTemplate := func(annotations map[string]string) *v1alpha1.SandboxTemplate {
 		return &v1alpha1.SandboxTemplate{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:        "checkpoint-template",
-				Namespace:   "default",
-				Annotations: annotations,
+				Name:      "checkpoint-template",
+				Namespace: "default",
 			},
 			Spec: v1alpha1.SandboxTemplateSpec{
 				Template: &corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: annotations},
 					Spec: corev1.PodSpec{
 						Containers: []corev1.Container{{Name: "runtime", Image: "nginx:old"}},
 					},
@@ -487,8 +459,7 @@ func TestNewSandboxFromTemplate_PreservesExternalCallout(t *testing.T) {
 	}
 
 	sbx, err := newSandboxFromTemplate(infra.CloneSandboxOptions{
-		User:       "user-1",
-		LockString: "lock-1",
+		User: "user-1",
 	}, mkTemplate(map[string]string{
 		v1alpha1.AnnotationExternalSandboxWebhook: "true",
 		"unrelated-key": "not-copied",
@@ -501,11 +472,19 @@ func TestNewSandboxFromTemplate_PreservesExternalCallout(t *testing.T) {
 	// Without the annotation the clone keeps the legacy behavior: an empty
 	// key means no gate.
 	sbx, err = newSandboxFromTemplate(infra.CloneSandboxOptions{
-		User:       "user-1",
-		LockString: "lock-1",
+		User: "user-1",
 	}, mkTemplate(nil), nil)
 	require.NoError(t, err)
 	assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationExternalSandboxWebhook])
+
+	// Legacy trigger keeps pre-existing templates working on clones too.
+	sbx, err = newSandboxFromTemplate(infra.CloneSandboxOptions{
+		User: "user-1",
+	}, mkTemplate(map[string]string{
+		v1alpha1.AnnotationExternalCallout: "legacy-adapter",
+	}), nil)
+	require.NoError(t, err)
+	assert.Equal(t, "legacy-adapter", sbx.Annotations[v1alpha1.AnnotationExternalCallout])
 }
 
 // TestNewSandboxFromTemplate_CarriesPauseConfiguration verifies that the pause
@@ -1607,7 +1586,7 @@ func TestCloneSandbox_CleansFailedCreatedSandbox(t *testing.T) {
 				CloneTimeout:            200 * time.Millisecond,
 				ReserveFailedSandboxFor: ptr.To(tt.reserveFor),
 			}
-			sbx, metrics, err := CloneSandbox(t.Context(), opts, cache)
+			sbx, metrics, err := CloneSandbox(t.Context(), opts, cache, nil)
 			require.Error(t, err)
 			if tt.failed {
 				require.Len(t, metrics.CreationResults, 1)
@@ -1673,7 +1652,7 @@ func TestCloneSandbox_GeneratesLockStringPerAttemptWithoutQuota(t *testing.T) {
 
 	var lockStrings []string
 	for range 2 {
-		cloned, _, err := CloneSandbox(t.Context(), opts, testInfra.Cache)
+		cloned, _, err := CloneSandbox(t.Context(), opts, testInfra.Cache, nil)
 		require.NoError(t, err)
 		persisted := &v1alpha1.Sandbox{}
 		require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: cloned.GetNamespace(), Name: cloned.GetName()}, persisted))
@@ -2247,7 +2226,7 @@ func TestCloneSandbox(t *testing.T) {
 					ctx, cancel = context.WithTimeout(ctx, tt.opts.CloneTimeout)
 					defer cancel()
 				}
-				return CloneSandbox(ctx, tt.opts, cache)
+				return CloneSandbox(ctx, tt.opts, cache, nil)
 			}
 
 			// Call CloneSandbox
@@ -2333,7 +2312,7 @@ func TestCloneSandbox_WithRateLimiter(t *testing.T) {
 	t.Run("attempt timings", func(t *testing.T) {
 		attemptOpts := opts
 		attemptOpts.CreateLimiter = infraInstance.createLimiter
-		_, metrics, err := CloneSandbox(t.Context(), attemptOpts, infraInstance.Cache)
+		_, metrics, err := CloneSandbox(t.Context(), attemptOpts, infraInstance.Cache, nil)
 		require.ErrorContains(t, err, "rate:")
 		assert.Greater(t, metrics.Wait, time.Duration(0))
 		assert.GreaterOrEqual(t, metrics.Total, metrics.Wait)
@@ -2413,7 +2392,7 @@ func TestCloneSandbox_ContextCanceled(t *testing.T) {
 	}
 
 	// Call CloneSandbox with canceled context
-	sbx, _, err := CloneSandbox(ctx, opts, cache)
+	sbx, _, err := CloneSandbox(ctx, opts, cache, nil)
 
 	assert.Nil(t, sbx, "sandbox should be nil when context is canceled")
 	assert.Error(t, err, "should return error when context is canceled")
@@ -3513,7 +3492,7 @@ func TestCloneSandbox_SecurityToken(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), opts.CloneTimeout)
 			defer cancel()
 
-			sbx, metrics, cloneErr := CloneSandbox(ctx, opts, cache)
+			sbx, metrics, cloneErr := CloneSandbox(ctx, opts, cache, nil)
 			assertCloneAttemptTotalConsistent(t, metrics)
 
 			if tt.expectError != "" {
@@ -3631,7 +3610,7 @@ func TestCloneSandbox_TrafficAccessToken(t *testing.T) {
 				WaitReadyTimeout:           time.Second,
 				ReserveFailedSandboxFor:    ptr.To(consts.ReserveFailedSandboxNever),
 				TrafficAccessTokenValidity: tokenValidity,
-			}, cache)
+			}, cache, nil)
 			assertCloneAttemptTotalConsistent(t, metrics)
 
 			if tt.expectError != "" {

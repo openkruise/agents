@@ -32,6 +32,7 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
+	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
@@ -94,6 +95,13 @@ func (b *InfraBuilder) WithRuntimeTLSBundle(bundle *runtime.TLSBundle) *InfraBui
 	return b
 }
 
+// WithExternalGate supplies the external callout registry evaluated by the
+// clone delivery path before tokens and mounts.
+func (b *InfraBuilder) WithExternalGate(gate *externalgate.Registry) *InfraBuilder {
+	b.instance.ExternalGate = gate
+	return b
+}
+
 func (b *InfraBuilder) Build() infra.Infrastructure {
 	return b.instance
 }
@@ -107,6 +115,10 @@ type Infra struct {
 	// agent-runtimes; nil disables runtime TLS for this manager, so every
 	// sandbox is served over the legacy plaintext paths.
 	RuntimeTLSBundle *runtime.TLSBundle
+
+	// ExternalGate is the external callout registry gating clone delivery;
+	// nil keeps trigger-stamped clones failing closed (no registry).
+	ExternalGate *externalgate.Registry
 
 	networkPolicyAnnotations bool
 
@@ -283,7 +295,7 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	var lastErr error
 	waitErr := wait.ExponentialBackoffWithContext(cloneCtx, createRetryBackoff(), func(context.Context) (bool, error) {
 		metrics.Retries++
-		cloned, tryMetrics, cloneErr := CloneSandbox(cloneCtx, attemptOpts, i.Cache)
+		cloned, tryMetrics, cloneErr := CloneSandbox(cloneCtx, attemptOpts, i.Cache, i.ExternalGate)
 		metrics.Merge(tryMetrics)
 		if cloneErr == nil {
 			clonedSandbox = cloned
