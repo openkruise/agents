@@ -34,6 +34,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
 func TestHashSandbox(t *testing.T) {
@@ -799,16 +800,17 @@ func TestEnsureStopPaused(t *testing.T) {
 
 	now := metav1.Now()
 	tests := []struct {
-		name               string
-		pod                *corev1.Pod
-		seedPod            bool
-		deleteErr          error
-		wantErr            bool
-		wantDeleteCalls    int
-		wantPodGone        bool
-		waitForPodDeletion bool
-		wantPaused         bool
-		validate           func(*testing.T, *agentsv1alpha1.SandboxStatus)
+		name                  string
+		pod                   *corev1.Pod
+		seedPod               bool
+		deleteErr             error
+		wantErr               bool
+		wantDeleteCalls       int
+		wantPodGone           bool
+		waitForPodDeletion    bool
+		wantPaused            bool
+		wantDeleteExpectation bool
+		validate              func(*testing.T, *agentsv1alpha1.SandboxStatus)
 	}{
 		{
 			name:               "pod gone - pause completed with success reason",
@@ -853,9 +855,10 @@ func TestEnsureStopPaused(t *testing.T) {
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
 			},
-			seedPod:         true,
-			wantDeleteCalls: 1,
-			wantPodGone:     true,
+			seedPod:               true,
+			wantDeleteCalls:       1,
+			wantPodGone:           true,
+			wantDeleteExpectation: true,
 			validate: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
 				cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPaused))
 				if cond == nil || cond.Status != metav1.ConditionFalse {
@@ -883,16 +886,17 @@ func TestEnsureStopPaused(t *testing.T) {
 			wantDeleteCalls: 1,
 		},
 		{
-			name: "不等待删除完成 - 删除成功后 Pod 仍在，休眠完成",
+			name: "delete accepted with pod still present - pause completes without waiting",
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", Finalizers: []string{"test.io/finalizer"}},
 			},
-			seedPod:         true,
-			wantDeleteCalls: 1,
-			wantPaused:      true,
+			seedPod:               true,
+			wantDeleteCalls:       1,
+			wantPaused:            true,
+			wantDeleteExpectation: true,
 		},
 		{
-			name: "不等待删除完成 - Pod 已 deleting，休眠完成且不重复删除",
+			name: "pod already deleting - pause completes without issuing another delete",
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "test-sandbox", Namespace: "default",
@@ -903,17 +907,17 @@ func TestEnsureStopPaused(t *testing.T) {
 			wantPaused: true,
 		},
 		{
-			name: "不等待删除完成 - 删除失败，休眠不能完成",
+			name: "delete fails - pause does not complete",
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
 			},
 			seedPod:         true,
-			deleteErr:       fmt.Errorf("删除请求失败"),
+			deleteErr:       fmt.Errorf("injected delete failure"),
 			wantErr:         true,
 			wantDeleteCalls: 1,
 		},
 		{
-			name: "不等待删除完成 - Delete 返回 NotFound，休眠完成",
+			name: "delete returns NotFound - pause completes",
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
 			},
@@ -943,6 +947,9 @@ func TestEnsureStopPaused(t *testing.T) {
 			box := &agentsv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
 			}
+			key := GetControllerKey(box)
+			ScaleExpectation.DeleteExpectations(key)
+			t.Cleanup(func() { ScaleExpectation.DeleteExpectations(key) })
 			newStatus := &agentsv1alpha1.SandboxStatus{
 				Conditions: []metav1.Condition{
 					{
@@ -968,21 +975,21 @@ func TestEnsureStopPaused(t *testing.T) {
 			}
 			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 			if cond == nil {
-				t.Fatal("缺少 Paused condition")
+				t.Fatal("Paused condition should exist")
 			}
 			if (cond.Status == metav1.ConditionTrue) != tt.wantPaused {
-				t.Errorf("Paused 状态 = %s，期望完成 = %t", cond.Status, tt.wantPaused)
+				t.Errorf("Paused status = %s, want completed = %t", cond.Status, tt.wantPaused)
 			}
 			if tt.wantPaused && cond.Reason != agentsv1alpha1.SandboxPausedReasonStopPauseSucceed {
-				t.Errorf("休眠完成原因 = %s", cond.Reason)
+				t.Errorf("pause completion reason = %s", cond.Reason)
 			}
 			if tt.seedPod && !tt.waitForPodDeletion && tt.wantPaused {
 				got := &corev1.Pod{}
 				if err := cli.Get(t.Context(), client.ObjectKeyFromObject(tt.pod), got); err != nil {
-					t.Fatalf("休眠完成时 Pod 应仍存在：%v", err)
+					t.Fatalf("pod should still exist when pause completes: %v", err)
 				}
 				if got.DeletionTimestamp.IsZero() {
-					t.Error("Pod 应处于 deleting 状态")
+					t.Error("pod should have a deletion timestamp")
 				}
 			}
 			if tt.wantPodGone {
@@ -991,6 +998,10 @@ func TestEnsureStopPaused(t *testing.T) {
 				if getErr == nil {
 					t.Error("Expected pod to be deleted from the cluster")
 				}
+			}
+			pendingDelete := ScaleExpectation.GetExpectations(key)[expectations.Delete]
+			if pendingDelete.Has("test-sandbox") != tt.wantDeleteExpectation {
+				t.Errorf("pending delete expectation = %v, want %v", pendingDelete.Has("test-sandbox"), tt.wantDeleteExpectation)
 			}
 			if tt.validate != nil {
 				tt.validate(t, newStatus)
@@ -1086,16 +1097,17 @@ func TestEnsureCheckpointPaused(t *testing.T) {
 	fsBox.Spec.PersistentContents = []string{agentsv1alpha1.PersistentContentFilesystem}
 
 	tests := []struct {
-		name        string
-		pod         *corev1.Pod
-		box         *agentsv1alpha1.Sandbox
-		existingCPs []client.Object
-		condReason  string
-		wantReason  string
-		wantTrue    bool
-		wantCPCount int
-		wantCPLabel string
-		wantPodGone bool
+		name                  string
+		pod                   *corev1.Pod
+		box                   *agentsv1alpha1.Sandbox
+		existingCPs           []client.Object
+		condReason            string
+		wantReason            string
+		wantTrue              bool
+		wantCPCount           int
+		wantCPLabel           string
+		wantPodGone           bool
+		wantDeleteExpectation bool
 	}{
 		{
 			// The dump content is passed through as-is: the checkpoint is
@@ -1135,11 +1147,12 @@ func TestEnsureCheckpointPaused(t *testing.T) {
 			existingCPs: []client.Object{
 				newCheckpointTestCP("test-sandbox-cp1", newCheckpointTestSandbox(), agentsv1alpha1.CheckpointSucceeded),
 			},
-			condReason:  agentsv1alpha1.SandboxPausedReasonCheckpointCreating,
-			wantReason:  agentsv1alpha1.SandboxPausedReasonSnapshotPauseSucceed,
-			wantTrue:    true,
-			wantCPCount: 1,
-			wantPodGone: true,
+			condReason:            agentsv1alpha1.SandboxPausedReasonCheckpointCreating,
+			wantReason:            agentsv1alpha1.SandboxPausedReasonSnapshotPauseSucceed,
+			wantTrue:              true,
+			wantCPCount:           1,
+			wantPodGone:           true,
+			wantDeleteExpectation: true,
 		},
 	}
 
@@ -1150,6 +1163,9 @@ func TestEnsureCheckpointPaused(t *testing.T) {
 				objs = append(objs, tt.pod)
 			}
 			control, cli := newCheckpointTestControl(objs...)
+			key := GetControllerKey(tt.box)
+			ScaleExpectation.DeleteExpectations(key)
+			t.Cleanup(func() { ScaleExpectation.DeleteExpectations(key) })
 
 			newStatus := &agentsv1alpha1.SandboxStatus{
 				Conditions: []metav1.Condition{
@@ -1208,6 +1224,10 @@ func TestEnsureCheckpointPaused(t *testing.T) {
 				if !tt.wantPodGone && getErr != nil {
 					t.Errorf("Expected pod to still exist, got error: %v", getErr)
 				}
+			}
+			pendingDelete := ScaleExpectation.GetExpectations(key)[expectations.Delete]
+			if pendingDelete.Has("test-sandbox") != tt.wantDeleteExpectation {
+				t.Errorf("pending delete expectation = %v, want %v", pendingDelete.Has("test-sandbox"), tt.wantDeleteExpectation)
 			}
 		})
 	}

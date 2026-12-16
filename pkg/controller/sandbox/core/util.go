@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -30,6 +31,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
 // HashSandbox calculates the hash value using sandbox.spec.template
@@ -98,11 +100,18 @@ func ensureStopPaused(
 	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 	if pod != nil {
 		if pod.DeletionTimestamp.IsZero() {
+			key := GetControllerKey(box)
+			// Hold further reconciles until the deletion is observed so a resume
+			// cannot adopt the terminating pod.
+			ScaleExpectation.ExpectScale(key, expectations.Delete, pod.Name)
 			// Keep the pause incomplete if deletion fails so a subsequent reconcile can retry.
-			err := client.IgnoreNotFound(cli.Delete(ctx, pod, &client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))}))
+			err := cli.Delete(ctx, pod, &client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))})
 			if err != nil {
-				klog.FromContext(ctx).Error(err, "Delete pod failed", "sandbox", klog.KObj(box))
-				return err
+				ScaleExpectation.ObserveScale(key, expectations.Delete, pod.Name)
+				if !errors.IsNotFound(err) {
+					klog.FromContext(ctx).Error(err, "Delete pod failed", "sandbox", klog.KObj(box))
+					return err
+				}
 			}
 			klog.FromContext(ctx).Info("Delete pod success", "sandbox", klog.KObj(box))
 		}
