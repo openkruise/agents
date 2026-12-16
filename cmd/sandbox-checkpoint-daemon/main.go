@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command checkpoint-agent runs the node-local executor of the Checkpoint API.
+// Command sandbox-checkpoint-daemon runs the node-local executor of the Checkpoint API.
 // It is deployed as a DaemonSet and executes only the Checkpoints whose target
 // Pod runs on its own node, so it holds no leader election: every instance
 // owns a disjoint set of Pods.
@@ -42,7 +42,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/checkpointagent"
+	"github.com/openkruise/agents/pkg/checkpointdaemon"
 )
 
 var (
@@ -56,24 +56,24 @@ func init() {
 }
 
 func main() {
-	var opts checkpointagent.Options
+	var opts checkpointdaemon.Options
 	var runtimeClasses string
 	var probeAddr string
 	var metricsAddr string
 
 	flag.StringVar(&opts.NodeName, "node-name", os.Getenv("NODE_NAME"),
-		"The node this agent runs on. Defaults to the NODE_NAME environment variable, "+
+		"The node this daemon runs on. Defaults to the NODE_NAME environment variable, "+
 			"which the DaemonSet populates from spec.nodeName.")
 	flag.StringVar(&opts.CRIEndpoint, "cri-endpoint", "unix:///run/containerd/containerd.sock",
 		"The unix socket of the node's container runtime.")
-	flag.StringVar(&opts.CheckpointRoot, "checkpoint-root", checkpointagent.DefaultCheckpointRoot,
-		"The node-local directory the agent writes checkpoint artifacts into. It must be the same "+
+	flag.StringVar(&opts.CheckpointRoot, "checkpoint-root", checkpointdaemon.DefaultCheckpointRoot,
+		"The node-local directory the daemon writes checkpoint artifacts into. It must be the same "+
 			"path inside the container and on the host, because the path is handed to the runtime.")
 	flag.StringVar(&runtimeClasses, "runtime-classes", "",
 		"Comma-separated list of RuntimeClass names whose Pods may be checkpointed. "+
 			"Empty allows every Pod on the node, which is only safe when every runtime on the node "+
 			"implements the CRI CheckpointPod RPC.")
-	flag.DurationVar(&opts.CheckpointTimeout, "checkpoint-timeout", checkpointagent.DefaultCheckpointTimeout,
+	flag.DurationVar(&opts.CheckpointTimeout, "checkpoint-timeout", checkpointdaemon.DefaultCheckpointTimeout,
 		"Bounds a single CheckpointPod RPC.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
@@ -101,7 +101,7 @@ func main() {
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
 		HealthProbeBindAddress: probeAddr,
-		// No leader election: each agent owns the Pods of its own node, so
+		// No leader election: each daemon owns the Pods of its own node, so
 		// every instance has to run.
 		LeaderElection: false,
 		Cache: ctrlcache.Options{
@@ -121,8 +121,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := checkpointagent.Add(mgr, opts); err != nil {
-		setupLog.Error(err, "unable to set up the node checkpoint agent")
+	if err := checkpointdaemon.Add(mgr, opts); err != nil {
+		setupLog.Error(err, "unable to set up the sandbox checkpoint daemon")
 		os.Exit(1)
 	}
 
@@ -135,7 +135,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLog.Info("starting node checkpoint agent",
+	setupLog.Info("starting sandbox checkpoint daemon",
 		"node", opts.NodeName, "criEndpoint", opts.CRIEndpoint,
 		"checkpointRoot", opts.CheckpointRoot, "runtimeClasses", opts.RuntimeClasses,
 		"checkpointTimeout", opts.CheckpointTimeout.String())

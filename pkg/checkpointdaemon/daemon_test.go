@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package checkpointagent
+package checkpointdaemon
 
 import (
 	"context"
@@ -91,7 +91,7 @@ func (f *fakeRuntime) CheckpointPod(_ context.Context, in *runtimeapi.Checkpoint
 }
 
 // readyRuntime is a runtime holding one ready sandbox with two running
-// containers: "main" from the sandbox template and "agent-runtime" injected at
+// containers: "main" from the sandbox template and "daemon-runtime" injected at
 // pod creation.
 func readyRuntime() *fakeRuntime {
 	return &fakeRuntime{
@@ -100,7 +100,7 @@ func readyRuntime() *fakeRuntime {
 		},
 		containers: []*runtimeapi.Container{
 			{Id: "ctr-main", PodSandboxId: testPodSandboxA, Metadata: &runtimeapi.ContainerMetadata{Name: "main"}},
-			{Id: "ctr-runtime", PodSandboxId: testPodSandboxA, Metadata: &runtimeapi.ContainerMetadata{Name: "agent-runtime"}},
+			{Id: "ctr-runtime", PodSandboxId: testPodSandboxA, Metadata: &runtimeapi.ContainerMetadata{Name: "daemon-runtime"}},
 		},
 	}
 }
@@ -118,7 +118,7 @@ func agentTestScheme(t *testing.T) *runtime.Scheme {
 }
 
 // newAgentTestSandbox declares only the "main" container, so a pod carrying
-// "agent-runtime" as well produces a non-empty pod template delta.
+// "daemon-runtime" as well produces a non-empty pod template delta.
 func newAgentTestSandbox() *agentsv1alpha1.Sandbox {
 	return &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", UID: "sandbox-uid-1"},
@@ -142,7 +142,7 @@ func newAgentTestPod() *corev1.Pod {
 			RuntimeClassName: ptr.To(testRuntimeCls),
 			Containers: []corev1.Container{
 				{Name: "main", Image: "nginx:1.21"},
-				{Name: "agent-runtime", Image: "agent-runtime:v1"},
+				{Name: "daemon-runtime", Image: "daemon-runtime:v1"},
 			},
 		},
 	}
@@ -162,12 +162,13 @@ func newAgentTestCheckpoint(contents ...string) *agentsv1alpha1.Checkpoint {
 	}
 }
 
-// localSource is the status location an agent publishes when it claims a
-// checkpoint for node.
-func localSource(node, path string) *agentsv1alpha1.CheckpointSource {
+// localSource is the status location the daemon publishes when it claims a
+// checkpoint. The path is relative to the daemon's checkpoint root; the node is
+// recorded separately in status.nodeName.
+func localSource(id string) *agentsv1alpha1.CheckpointSource {
 	return &agentsv1alpha1.CheckpointSource{
-		Type:  agentsv1alpha1.CheckpointSourceTypeLocal,
-		Local: &agentsv1alpha1.LocalCheckpointSource{NodeName: node, Path: path},
+		Type:      agentsv1alpha1.CheckpointSourceTypeNodeLocal,
+		NodeLocal: &agentsv1alpha1.NodeLocalCheckpointSource{Path: id},
 	}
 }
 
@@ -181,7 +182,8 @@ func TestReconcile(t *testing.T) {
 		cp.Finalizers = []string{agentsv1alpha1.CheckpointFinalizer}
 		cp.Status.Phase = agentsv1alpha1.CheckpointCreating
 		cp.Status.CheckpointId = testCheckpointA
-		cp.Status.CheckpointLocation = localSource(node, filepath.Join("/does-not-matter", testCheckpointA))
+		cp.Status.NodeName = node
+		cp.Status.CheckpointLocation = localSource(testCheckpointA)
 		return cp
 	}
 
@@ -207,7 +209,7 @@ func TestReconcile(t *testing.T) {
 		// ran, which is the state a stale reconcile finds.
 		rememberedDump *dumpOutcome
 		// rootIsFile replaces the checkpoint root with a regular file, which is
-		// what a misconfigured host path mount looks like to the agent.
+		// what a misconfigured host path mount looks like to the daemon.
 		rootIsFile bool
 		runtime    *fakeRuntime
 
@@ -496,7 +498,7 @@ func TestReconcile(t *testing.T) {
 			seedDir:   true,
 			runtime:   readyRuntime(),
 			wantPhase: agentsv1alpha1.CheckpointSucceeded,
-			// The other node's agent holds the same finalizer and owns both
+			// The other node's daemon holds the same finalizer and owns both
 			// the artifacts and their removal.
 			wantLocationNode: testOtherNode,
 			wantCheckpointID: testCheckpointA,
@@ -586,10 +588,10 @@ func TestReconcile(t *testing.T) {
 				}
 				gotNode := ""
 				if loc := got.Status.CheckpointLocation; loc != nil {
-					if loc.Type != agentsv1alpha1.CheckpointSourceTypeLocal || loc.Local == nil {
+					if loc.Type != agentsv1alpha1.CheckpointSourceTypeNodeLocal || loc.NodeLocal == nil {
 						t.Fatalf("checkpointLocation = %+v, want a local source", loc)
 					}
-					gotNode = loc.Local.NodeName
+					gotNode = got.Status.NodeName
 				}
 				if gotNode != tt.wantLocationNode {
 					t.Errorf("checkpointLocation node = %q, want %q", gotNode, tt.wantLocationNode)
@@ -634,7 +636,8 @@ func TestReconcileDeletingWithoutFinalizer(t *testing.T) {
 	cp := newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)
 	cp.DeletionTimestamp = ptr.To(metav1.Now())
 	cp.Status.CheckpointId = testCheckpointA
-	cp.Status.CheckpointLocation = localSource(testNodeName, filepath.Join(root, testCheckpointA))
+	cp.Status.NodeName = testNodeName
+	cp.Status.CheckpointLocation = localSource(testCheckpointA)
 
 	r := &Reconciler{
 		Client:  fake.NewClientBuilder().WithScheme(agentTestScheme(t)).Build(),
@@ -644,7 +647,7 @@ func TestReconcileDeletingWithoutFinalizer(t *testing.T) {
 	if err := r.reconcileDeleting(context.TODO(), cp); err != nil {
 		t.Fatalf("reconcileDeleting() error = %v", err)
 	}
-	// Without the finalizer the artifacts were never this agent's to reclaim.
+	// Without the finalizer the artifacts were never this daemon's to reclaim.
 	if _, err := os.Stat(filepath.Join(root, testCheckpointA)); err != nil {
 		t.Errorf("expected the checkpoint directory to be left alone, stat error = %v", err)
 	}
@@ -678,7 +681,8 @@ func TestCheckpointPodRequest(t *testing.T) {
 			cp.Finalizers = []string{agentsv1alpha1.CheckpointFinalizer}
 			cp.Status.Phase = agentsv1alpha1.CheckpointCreating
 			cp.Status.CheckpointId = testCheckpointA
-			cp.Status.CheckpointLocation = localSource(testNodeName, filepath.Join(root, testCheckpointA))
+			cp.Status.NodeName = testNodeName
+			cp.Status.CheckpointLocation = localSource(testCheckpointA)
 
 			fc := fake.NewClientBuilder().WithScheme(agentTestScheme(t)).
 				WithObjects(cp, newAgentTestSandbox(), newAgentTestPod()).

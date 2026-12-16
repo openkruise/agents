@@ -14,13 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package checkpointagent implements the node-local executor of the Checkpoint
+// Package checkpointdaemon implements the node-local executor of the Checkpoint
 // API. One instance runs per node and only ever touches Checkpoints whose
 // target Pod is on that node: it dumps the Pod through the CRI CheckpointPod
 // RPC into a directory on the node's own disk and records that directory in
 // the Checkpoint status as a Local checkpoint source. The artifacts stay on
 // the node, so the Sandbox controller pins the restored Pod back to it.
-package checkpointagent
+package checkpointdaemon
 
 import (
 	"context"
@@ -47,8 +47,8 @@ import (
 	"github.com/openkruise/agents/pkg/utils"
 )
 
-// DefaultCheckpointRoot is the directory the agent writes checkpoints into.
-// It is a node-local path on purpose: the whole point of this agent is to keep
+// DefaultCheckpointRoot is the directory the daemon writes checkpoints into.
+// It is a node-local path on purpose: the whole point of this daemon is to keep
 // the artifacts next to the runtime that produced them.
 const DefaultCheckpointRoot = "/var/lib/kruise-agents/checkpoints"
 
@@ -58,16 +58,16 @@ const DefaultCheckpointRoot = "/var/lib/kruise-agents/checkpoints"
 // Creating forever and with it the sandbox pause that is waiting on it.
 const DefaultCheckpointTimeout = 10 * time.Minute
 
-// Options configures the node checkpoint agent.
+// Options configures the sandbox checkpoint daemon.
 type Options struct {
-	// NodeName is the node this agent runs on. It is recorded in the
+	// NodeName is the node this daemon runs on. It is recorded in the
 	// Checkpoint status so the restore path can find the artifacts again.
 	NodeName string
 	// CRIEndpoint is the unix socket of the node's container runtime.
 	CRIEndpoint string
 	// CheckpointRoot is the parent directory of all checkpoint directories.
 	CheckpointRoot string
-	// RuntimeClasses restricts the agent to Pods using one of these runtime
+	// RuntimeClasses restricts the daemon to Pods using one of these runtime
 	// classes. Empty means every Pod on the node is eligible, which is only
 	// safe when every runtime on the node implements CheckpointPod.
 	RuntimeClasses []string
@@ -93,8 +93,8 @@ type dumpOutcome struct {
 	err error
 }
 
-// Add wires the node checkpoint agent into mgr. The returned error is fatal:
-// without a runtime connection the agent would accept Checkpoints it can
+// Add wires the sandbox checkpoint daemon into mgr. The returned error is fatal:
+// without a runtime connection the daemon would accept Checkpoints it can
 // never execute.
 func Add(mgr ctrl.Manager, opts Options) error {
 	if opts.NodeName == "" {
@@ -118,7 +118,7 @@ func Add(mgr ctrl.Manager, opts Options) error {
 	}
 	r := &Reconciler{Client: mgr.GetClient(), runtime: svc, opts: opts}
 	return ctrl.NewControllerManagedBy(mgr).
-		Named("node-checkpoint-agent").
+		Named("node-sandbox-checkpoint-daemon").
 		For(&agentsv1alpha1.Checkpoint{}).
 		Complete(r)
 }
@@ -157,7 +157,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 // claimCheckpoint decides whether this node executes the Checkpoint and, if
 // so, publishes the destination directory before any dump happens. Recording
-// the location first is what makes the execution recoverable: an agent that
+// the location first is what makes the execution recoverable: an daemon that
 // restarts mid-dump finds the Checkpoint in Creating with its own node in the
 // location and resumes from there, whereas a dump that ran before the
 // location was published could leave artifacts nobody owns.
@@ -189,9 +189,10 @@ func (r *Reconciler) claimCheckpoint(ctx context.Context, cp *agentsv1alpha1.Che
 	}
 	cp.Status.Phase = agentsv1alpha1.CheckpointCreating
 	cp.Status.CheckpointId = checkpointIDFor(cp)
+	cp.Status.NodeName = r.opts.NodeName
 	cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{
-		Type:  agentsv1alpha1.CheckpointSourceTypeLocal,
-		Local: &agentsv1alpha1.LocalCheckpointSource{NodeName: r.opts.NodeName, Path: path},
+		Type:      agentsv1alpha1.CheckpointSourceTypeNodeLocal,
+		NodeLocal: &agentsv1alpha1.NodeLocalCheckpointSource{Path: cp.Status.CheckpointId},
 	}
 	cp.Status.Message = fmt.Sprintf("Checkpointing pod %s on node %s", pod.Name, r.opts.NodeName)
 	cp.Status.ObservedGeneration = cp.Generation
@@ -261,7 +262,7 @@ func (r *Reconciler) executeCheckpoint(ctx context.Context, cp *agentsv1alpha1.C
 	})
 	if err != nil {
 		// The runtime removes its own partial artifacts, but the directory
-		// itself is owned by this agent, so a failed attempt reclaims it
+		// itself is owned by this daemon, so a failed attempt reclaims it
 		// rather than leaving an empty directory behind forever.
 		if rmErr := os.RemoveAll(path); rmErr != nil {
 			log.Error(rmErr, "failed to remove checkpoint directory after a failed dump", "path", path)
@@ -291,12 +292,12 @@ func (r *Reconciler) recordDumpOutcome(ctx context.Context, cp *agentsv1alpha1.C
 
 // reconcileDeleting removes the artifacts this node owns and releases the
 // finalizer. A Checkpoint whose location points at another node is left
-// alone — that node's agent holds the same finalizer and owns the cleanup.
+// alone — that node's daemon holds the same finalizer and owns the cleanup.
 func (r *Reconciler) reconcileDeleting(ctx context.Context, cp *agentsv1alpha1.Checkpoint) error {
 	if !controllerutil.ContainsFinalizer(cp, agentsv1alpha1.CheckpointFinalizer) {
 		return nil
 	}
-	// A finalizer without a location can only come from this agent crashing
+	// A finalizer without a location can only come from this daemon crashing
 	// between taking the finalizer and its first write, so there is nothing
 	// on disk and the finalizer is still ours to release.
 	if cp.Status.CheckpointLocation != nil && !r.ownsCheckpoint(cp) {
@@ -375,14 +376,14 @@ func (r *Reconciler) markFailed(ctx context.Context, cp *agentsv1alpha1.Checkpoi
 // node.
 func (r *Reconciler) ownsCheckpoint(cp *agentsv1alpha1.Checkpoint) bool {
 	loc := cp.Status.CheckpointLocation
-	return loc != nil && loc.Type == agentsv1alpha1.CheckpointSourceTypeLocal &&
-		loc.Local != nil && loc.Local.NodeName == r.opts.NodeName
+	return loc != nil && loc.Type == agentsv1alpha1.CheckpointSourceTypeNodeLocal &&
+		loc.NodeLocal != nil && cp.Status.NodeName == r.opts.NodeName
 }
 
 // resolvePod returns the target Pod of the Checkpoint, or nil when it is not
 // on this node. The Pod cache is restricted to this node, so a missing Pod and
 // a Pod on another node are indistinguishable here, and both mean the same
-// thing: this agent is not the one to execute the Checkpoint.
+// thing: this daemon is not the one to execute the Checkpoint.
 func (r *Reconciler) resolvePod(ctx context.Context, cp *agentsv1alpha1.Checkpoint) (*corev1.Pod, error) {
 	name := ""
 	switch {
@@ -423,7 +424,7 @@ func (r *Reconciler) resolveSandbox(ctx context.Context, cp *agentsv1alpha1.Chec
 }
 
 // runtimeClassEligible reports whether the Pod's runtime class is one the
-// agent was told can be checkpointed.
+// daemon was told can be checkpointed.
 func (r *Reconciler) runtimeClassEligible(pod *corev1.Pod) bool {
 	if len(r.opts.RuntimeClasses) == 0 {
 		return true
@@ -434,7 +435,7 @@ func (r *Reconciler) runtimeClassEligible(pod *corev1.Pod) bool {
 	return slices.Contains(r.opts.RuntimeClasses, *pod.Spec.RuntimeClassName)
 }
 
-// checkpointPath resolves the directory of a checkpoint ID under the agent's
+// checkpointPath resolves the directory of a checkpoint ID under the daemon's
 // root. The ID ends up in a filesystem path, so it is validated as a single
 // path element: the status is writable by anyone who can update a Checkpoint,
 // and a crafted ID must not be able to escape the root.

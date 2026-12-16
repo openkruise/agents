@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package checkpointagent
+package checkpointdaemon
 
 import (
 	"context"
@@ -108,7 +108,7 @@ func TestResolvePodSandboxID(t *testing.T) {
 func TestResolveContainerIDs(t *testing.T) {
 	running := []*runtimeapi.Container{
 		{Id: "ctr-main", Metadata: &runtimeapi.ContainerMetadata{Name: "main"}},
-		{Id: "ctr-runtime", Metadata: &runtimeapi.ContainerMetadata{Name: "agent-runtime"}},
+		{Id: "ctr-runtime", Metadata: &runtimeapi.ContainerMetadata{Name: "daemon-runtime"}},
 	}
 
 	tests := []struct {
@@ -126,7 +126,7 @@ func TestResolveContainerIDs(t *testing.T) {
 		{
 			name:    "selection preserves the requested order",
 			runtime: &fakeRuntime{containers: running},
-			names:   []string{"agent-runtime", "main"},
+			names:   []string{"daemon-runtime", "main"},
 			want:    []string{"ctr-runtime", "ctr-main"},
 		},
 		{
@@ -172,7 +172,7 @@ func TestResolveContainerIDs(t *testing.T) {
 
 func TestDialRuntimeService(t *testing.T) {
 	// The connection is lazy, so dialing a socket nobody listens on must still
-	// succeed: a runtime that is not up yet cannot stop the agent from
+	// succeed: a runtime that is not up yet cannot stop the daemon from
 	// starting.
 	svc, conn, err := dialRuntimeService("unix:///tmp/kruise-agents-missing.sock")
 	if err != nil {

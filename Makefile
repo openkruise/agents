@@ -19,7 +19,7 @@ MANAGER_IMG ?= sandbox-manager:latest
 RUNTIME_IMG ?= agent-runtime:latest
 IDENTITY_PROVIDER_IMG ?= agent-identity-provider:latest
 GATEWAY_IMG ?= $(GATEWAY_PLUGIN_NAME):latest
-CHECKPOINT_AGENT_IMG ?= checkpoint-agent:latest
+SANDBOX_CHECKPOINT_DAEMON_IMG ?= sandbox-checkpoint-daemon:latest
 PLATFORMS ?= linux/amd64,linux/arm64
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
@@ -207,17 +207,17 @@ docker-buildx-sandbox-gateway: ## Build multi-platform docker image for sandbox-
 docker-pushx-sandbox-gateway: ## Build and push multi-platform docker image for sandbox-gateway.
 	docker buildx build --platform=$(PLATFORMS) -f dockerfiles/sandbox-gateway.Dockerfile -t ${GATEWAY_IMG} --push .
 
-.PHONY: docker-build-checkpoint-agent
-docker-build-checkpoint-agent: ## Build docker image for the node checkpoint agent.
-	docker build -f dockerfiles/checkpoint-agent.Dockerfile -t ${CHECKPOINT_AGENT_IMG} .
+.PHONY: docker-build-sandbox-checkpoint-daemon
+docker-build-sandbox-checkpoint-daemon: ## Build docker image for the sandbox checkpoint daemon.
+	docker build -f dockerfiles/sandbox-checkpoint-daemon.Dockerfile -t ${SANDBOX_CHECKPOINT_DAEMON_IMG} .
 
-.PHONY: docker-buildx-checkpoint-agent
-docker-buildx-checkpoint-agent: ## Build multi-platform docker image for the node checkpoint agent.
-	docker buildx build --platform=$(PLATFORMS) -f dockerfiles/checkpoint-agent.Dockerfile -t ${CHECKPOINT_AGENT_IMG} .
+.PHONY: docker-buildx-sandbox-checkpoint-daemon
+docker-buildx-sandbox-checkpoint-daemon: ## Build multi-platform docker image for the sandbox checkpoint daemon.
+	docker buildx build --platform=$(PLATFORMS) -f dockerfiles/sandbox-checkpoint-daemon.Dockerfile -t ${SANDBOX_CHECKPOINT_DAEMON_IMG} .
 
-.PHONY: docker-pushx-checkpoint-agent
-docker-pushx-checkpoint-agent: ## Build and push multi-platform docker image for the node checkpoint agent.
-	docker buildx build --platform=$(PLATFORMS) -f dockerfiles/checkpoint-agent.Dockerfile -t ${CHECKPOINT_AGENT_IMG} --push .
+.PHONY: docker-pushx-sandbox-checkpoint-daemon
+docker-pushx-sandbox-checkpoint-daemon: ## Build and push multi-platform docker image for the sandbox checkpoint daemon.
+	docker buildx build --platform=$(PLATFORMS) -f dockerfiles/sandbox-checkpoint-daemon.Dockerfile -t ${SANDBOX_CHECKPOINT_DAEMON_IMG} --push .
 
 # VERSION is derived from the nearest git tag; falls back to "dev" in untagged repos.
 STORAGE_CLI_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")

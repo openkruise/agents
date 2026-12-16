@@ -1,37 +1,37 @@
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: checkpoint-agent
+  name: sandbox-checkpoint-daemon
   namespace: sandbox-system
   labels:
-    component: checkpoint-agent
-    app.kubernetes.io/name: checkpoint-agent
+    component: sandbox-checkpoint-daemon
+    app.kubernetes.io/name: sandbox-checkpoint-daemon
     app.kubernetes.io/managed-by: kustomize
 spec:
   selector:
     matchLabels:
-      component: checkpoint-agent
+      component: sandbox-checkpoint-daemon
   template:
     metadata:
       labels:
-        component: checkpoint-agent
-        app.kubernetes.io/name: checkpoint-agent
+        component: sandbox-checkpoint-daemon
+        app.kubernetes.io/name: sandbox-checkpoint-daemon
     spec:
-      serviceAccountName: checkpoint-agent
-      # The agent is on the critical path of sandbox hibernation: without it
+      serviceAccountName: sandbox-checkpoint-daemon
+      # The daemon is on the critical path of sandbox hibernation: without it
       # the pause waits in CheckpointCreating forever.
       priorityClassName: system-node-critical
       # Tolerate everything: a node whose Pods can be checkpointed must have
-      # an agent, regardless of the taints it carries.
+      # an daemon, regardless of the taints it carries.
       tolerations:
         - operator: Exists
-      # Restrict the agent to the nodes whose runtime implements the CRI
+      # Restrict the daemon to the nodes whose runtime implements the CRI
       # CheckpointPod RPC. Adjust the key to match the cluster's labelling.
       nodeSelector:
         agents.kruise.io/checkpoint: "true"
       containers:
-        - name: checkpoint-agent
-          image: checkpoint-agent:latest
+        - name: sandbox-checkpoint-daemon
+          image: sandbox-checkpoint-daemon:latest
           imagePullPolicy: IfNotPresent
           args:
             - --cri-endpoint=unix:///run/containerd/containerd.sock
@@ -80,7 +80,7 @@ spec:
           hostPath:
             path: /run/containerd/containerd.sock
             type: Socket
-        # The mount path must equal the host path: the agent hands this
+        # The mount path must equal the host path: the daemon hands this
         # directory to the runtime over the CRI, and the runtime resolves it in
         # the host's mount namespace.
         - name: checkpoint-root
