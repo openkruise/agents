@@ -181,7 +181,7 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 	sbx = created
 	startupPublished := false
 	defer func() {
-		if !startupPublished && !errors.Is(err, runtime.ErrStartupPublicationUncertain) {
+		if !runtime.StartupPublicationMayHaveSucceeded(startupPublished, err) {
 			err = clearFailedSandbox(ctx, created, err, opts.OpenKruise.ReserveFailedSandboxFor, opts.Admission, lockString)
 		}
 		err = cloneErrorAfterCreate(err, opts.OpenKruise.Name, created)

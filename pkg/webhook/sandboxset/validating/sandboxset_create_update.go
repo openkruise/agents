@@ -88,22 +88,6 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 			old.Spec.PauseStrategy.Type != agentsv1alpha1.PauseStrategyReclaim)
 		startupInputsChanged = templateRefChanged || old.Spec.StartupMode != obj.Spec.StartupMode || !equality.Semantic.DeepEqual(old.Spec.Runtimes, obj.Spec.Runtimes)
 	}
-	var resolvedTemplate *agentsv1alpha1.SandboxTemplate
-	// Unrelated updates must not depend on an already-bound template still existing.
-	if startupInputsChanged && obj.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred && obj.Spec.Template == nil && obj.Spec.TemplateRef != nil {
-		resolvedTemplate, err = h.resolveTemplateRef(ctx, obj.Namespace, obj.Spec.TemplateRef.Name)
-		if err != nil {
-			return admission.Errored(http.StatusUnprocessableEntity, err)
-		}
-		for _, validationErr := range sidecarutils.ValidateDeferredStartup(obj.Spec.StartupMode, obj.Spec.Runtimes, resolvedTemplate.Spec.Template, field.NewPath("spec")) {
-			// Referenced template fields are not present in the admitted pool.
-			if validationErr.Field == "spec.template" || strings.HasPrefix(validationErr.Field, "spec.template.") {
-				validationErr.Detail = fmt.Sprintf("referenced SandboxTemplate %s/%s, field %s: %s", resolvedTemplate.Namespace, resolvedTemplate.Name, validationErr.Field, validationErr.Detail)
-				validationErr.Field = field.NewPath("spec", "templateRef").String()
-			}
-			errList = append(errList, validationErr)
-		}
-	}
 	if len(errList) > 0 {
 		return admission.Errored(http.StatusUnprocessableEntity, errList.ToAggregate())
 	}
@@ -122,46 +106,72 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 			return admission.Errored(http.StatusConflict, fmt.Errorf("name %q is occupied by template Builds", obj.Name))
 		}
 	}
-	// Only guard binding changes: an already-bound pool must stay manageable
-	// (scaling, relabeling) while its referenced Version is terminating or
-	// temporarily not Ready. The /scale subresource bypasses this webhook, so
-	// the controller-side validateTemplateRef is the steady-state backstop.
-	if obj.Spec.TemplateRef != nil && (templateRefChanged || reclaimNewlyEnabled) {
-		if resolvedTemplate == nil {
-			resolvedTemplate, err = h.resolveTemplateRef(ctx, obj.Namespace, obj.Spec.TemplateRef.Name)
-		}
-		if err == nil {
-			if reclaim && utils.PodTemplateHasPVC(resolvedTemplate.Spec.Template) {
-				return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(field.NewPath("spec", "templateRef"),
-					"pauseStrategy.type=Reclaim cannot use a template with PVC volumes"))
-			}
-			if !templateRefChanged {
-				return admission.Allowed("")
-			}
-			if sandboxtemplate.IsBuildVersion(resolvedTemplate) {
-				if resolvedTemplate.DeletionTimestamp != nil || !sandboxtemplate.IsStaticReady(resolvedTemplate) {
-					return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(field.NewPath("spec", "templateRef"), "only Ready static Versions can be referenced"))
-				}
-			} else if resolvedTemplate.DeletionTimestamp != nil {
-				return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(field.NewPath("spec", "templateRef"), "referenced template is being deleted"))
-			}
-		} else if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
+	checkDeferred := startupInputsChanged && obj.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred && obj.Spec.Template == nil
+	checkReclaim := reclaim && (templateRefChanged || reclaimNewlyEnabled)
+	return h.validateReferencedTemplate(ctx, obj, checkDeferred, templateRefChanged, checkReclaim)
+}
+
+func (h *SandboxSetValidatingHandler) validateReferencedTemplate(ctx context.Context, obj *agentsv1alpha1.SandboxSet, checkDeferred, checkBinding, checkReclaim bool) admission.Response {
+	// Unrelated updates must not depend on an already-bound template still existing.
+	if obj.Spec.TemplateRef == nil || (!checkDeferred && !checkBinding && !checkReclaim) {
+		return admission.Allowed("")
+	}
+	template := &agentsv1alpha1.SandboxTemplate{}
+	key := client.ObjectKey{Namespace: obj.Namespace, Name: obj.Spec.TemplateRef.Name}
+	var err error
+	if checkDeferred && h.APIReader != nil {
+		// Validating Deferred startup requires the template contents. A newly
+		// created template may not have reached the cache yet.
+		err = utils.GetFromInformerOrApiServer(ctx, template, key, h.Client, h.APIReader)
+	} else {
+		// Preserve the cache-only behavior of the ordinary binding guard.
+		err = h.Client.Get(ctx, key, template)
+	}
+	refPath := field.NewPath("spec", "templateRef")
+	if err != nil {
+		switch {
+		case !checkDeferred && (apierrors.IsNotFound(err) || meta.IsNoMatchError(err)):
+			return admission.Allowed("")
+		case apierrors.IsNotFound(err):
+			return admission.Errored(http.StatusUnprocessableEntity, field.Invalid(refPath, key.Name, err.Error()))
+		default:
 			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("read referenced template: %w", err))
+		}
+	}
+	if checkReclaim && utils.PodTemplateHasPVC(template.Spec.Template) {
+		return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(refPath,
+			"pauseStrategy.type=Reclaim cannot use a template with PVC volumes"))
+	}
+	if checkDeferred {
+		if errs := validateReferencedDeferredStartup(obj, template, refPath); len(errs) > 0 {
+			return admission.Errored(http.StatusUnprocessableEntity, errs.ToAggregate())
+		}
+	}
+	if checkBinding {
+		// An existing binding can still be managed while its Version is not
+		// Ready or is being deleted. Only apply this guard to new bindings;
+		// controller validation is the steady-state backstop for /scale.
+		if sandboxtemplate.IsBuildVersion(template) {
+			if template.DeletionTimestamp != nil || !sandboxtemplate.IsStaticReady(template) {
+				return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(refPath, "only Ready static Versions can be referenced"))
+			}
+		} else if template.DeletionTimestamp != nil {
+			return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(refPath, "referenced template is being deleted"))
 		}
 	}
 	return admission.Allowed("")
 }
 
-// resolveTemplateRef reads only the named reference. A newly created template may
-// not be in the informer yet, so only cache NotFound permits one live Get.
-func (h *SandboxSetValidatingHandler) resolveTemplateRef(ctx context.Context, namespace, name string) (*agentsv1alpha1.SandboxTemplate, error) {
-	template := &agentsv1alpha1.SandboxTemplate{}
-	key := client.ObjectKey{Namespace: namespace, Name: name}
-	err := h.Client.Get(ctx, key, template)
-	if apierrors.IsNotFound(err) {
-		err = h.APIReader.Get(ctx, key, template)
+func validateReferencedDeferredStartup(obj *agentsv1alpha1.SandboxSet, template *agentsv1alpha1.SandboxTemplate, refPath *field.Path) field.ErrorList {
+	errs := sidecarutils.ValidateDeferredStartup(obj.Spec.StartupMode, obj.Spec.Runtimes, template.Spec.Template, field.NewPath("spec"))
+	for _, err := range errs {
+		// Referenced template fields are not present in the admitted pool.
+		if err.Field == "spec.template" || strings.HasPrefix(err.Field, "spec.template.") {
+			err.Detail = fmt.Sprintf("referenced SandboxTemplate %s/%s, field %s: %s", template.Namespace, template.Name, err.Field, err.Detail)
+			err.Field = refPath.String()
+		}
 	}
-	return template, err
+	return errs
 }
 
 func validateSandboxSetMetadata(metadata metav1.ObjectMeta, fldPath *field.Path) field.ErrorList {
