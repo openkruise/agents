@@ -133,13 +133,13 @@ func handleInPlaceUpdateCommon(ctx context.Context, control *inplaceupdate.InPla
 		if patched == nil {
 			return inplaceUpdateStepSucceeded, nil
 		}
-		// Register the final written version based on this update's intent, not prior state retained by a metadata-only update.
-		if !metadataOnly {
+		// A metadata-only write can rewrite the state to resume observing a resize.
+		stateKey := inplaceupdate.PodAnnotationInPlaceUpdateStateKey
+		if !metadataOnly || pod.Annotations[stateKey] != patched.Annotations[stateKey] {
 			ResourceVersionExpectations.Expect(patched)
 		}
-		// Observe the delivered pod with the same check used once the hash
-		// matches. A metadata-only write keeps the state of an earlier round, so
-		// an unfinished resize still reports InProgress.
+		// Observe the delivered pod with the same check used once the hash matches,
+		// including any unfinished update carried over from an earlier round.
 		patched.DeepCopyInto(pod)
 		if state, err = inplaceupdate.GetPodInPlaceUpdateState(pod); err != nil {
 			return inplaceUpdateStepFailed, inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "cannot determine in-place update progress", err)

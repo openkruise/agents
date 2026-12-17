@@ -2315,7 +2315,7 @@ func TestInplaceEngineSteps(t *testing.T) {
 		{name: "resources and image delivered", kind: "combined", step: inplaceUpdateStepInProgress, expectPodVersion: true},
 		{name: "resize fails observation after write", kind: "resize-written-infeasible", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true, expectPodVersion: true},
 		{name: "metadata with pending image keeps observing", kind: "metadata-pending-image", step: inplaceUpdateStepInProgress},
-		{name: "metadata with pending resources and image keeps observing", kind: "metadata-pending-combined", step: inplaceUpdateStepInProgress},
+		{name: "metadata with pending resources and image keeps observing", kind: "metadata-pending-combined", step: inplaceUpdateStepInProgress, expectPodVersion: true},
 		{name: "untracked", kind: "untracked", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
 		{name: "injected init container unchanged", kind: "init-injected", step: inplaceUpdateStepSucceeded},
 		{name: "unsupported", kind: "unsupported", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
@@ -2343,7 +2343,7 @@ func TestInplaceEngineSteps(t *testing.T) {
 		{name: "apply failure", kind: "apply-failure", step: inplaceUpdateStepInProgress},
 		// A metadata-only write on top of an unfinished resize must not report
 		// success before the earlier round is observed complete.
-		{name: "metadata with pending resize keeps observing", kind: "metadata-pending", step: inplaceUpdateStepInProgress},
+		{name: "metadata with pending resize keeps observing", kind: "metadata-pending", step: inplaceUpdateStepInProgress, expectPodVersion: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2556,6 +2556,10 @@ func TestInplaceEngineSteps(t *testing.T) {
 				require.NoError(t, stateErr)
 				require.NotNil(t, state)
 				require.True(t, state.UpdateResources)
+				satisfied, _ := ResourceVersionExpectations.IsSatisfied(beforeFinalPatch)
+				require.False(t, satisfied, "the resize version must not satisfy the expectation for the repaired state")
+				satisfied, _ = ResourceVersionExpectations.IsSatisfied(current)
+				require.True(t, satisfied, "the repaired state version must satisfy the expectation")
 				// Metadata/state repair is not completion until kubelet applies the resources.
 				current.Status.ContainerStatuses[0].Resources = current.Spec.Containers[0].Resources.DeepCopy()
 				require.NoError(t, base.Status().Update(t.Context(), current))
