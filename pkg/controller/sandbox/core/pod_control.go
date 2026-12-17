@@ -289,7 +289,7 @@ func (c *PodControl) resolvePodCreateConflict(ctx context.Context, args CreatePo
 	if err := c.Get(ctx, key, existing); err != nil {
 		return nil, fmt.Errorf("read existing Pod %s after create conflict: %w", key, err)
 	}
-	if existing.DeletionTimestamp.IsZero() && metav1.IsControlledBy(existing, args.Box) {
+	if existing.DeletionTimestamp.IsZero() && utils.IsPodOwnedBySandbox(existing, args.Box) {
 		return existing, nil
 	}
 	if selected, err := c.selectFallbackPodName(ctx, args.Box, args.NewStatus, existing); err != nil || selected {
@@ -305,9 +305,8 @@ func (c *PodControl) selectFallbackPodName(ctx context.Context, box *agentsv1alp
 	if status == nil || pod.Name != box.Name || !pod.DeletionTimestamp.IsZero() {
 		return false, nil
 	}
-	ref := metav1.GetControllerOfNoCopy(pod)
-	if ref == nil || ref.Kind != sandboxControllerKind.Kind || ref.APIVersion != sandboxControllerKind.GroupVersion().String() ||
-		ref.Name == box.Name || ref.UID == box.UID {
+	ref := utils.GetSandboxControllerOwnerReference(pod)
+	if ref == nil || ref.Name == box.Name || ref.UID == box.UID {
 		return false, nil
 	}
 	owner := &agentsv1alpha1.Sandbox{}
