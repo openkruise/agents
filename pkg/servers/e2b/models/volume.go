@@ -36,11 +36,6 @@ type NewVolumeRequest struct {
 	Extensions VolumeExtensions `json:"-"`
 }
 
-// ConnectVolumeRequest references an existing PersistentVolume by name.
-type ConnectVolumeRequest struct {
-	Name string `json:"name"`
-}
-
 // VolumeExtensions holds parsed extension parameters from headers.
 type VolumeExtensions struct {
 	StorageSize      resource.Quantity

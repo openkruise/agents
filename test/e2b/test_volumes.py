@@ -152,16 +152,6 @@ def _list_volumes(config, api_key=None):
     )
 
 
-def _connect_volume(config, pv_name, api_key=None):
-    return requests.post(
-        f"{config.api_url}/volumes/connect",
-        headers={"X-API-KEY": api_key or config.api_key,
-                 "Content-Type": "application/json"},
-        json={"name": pv_name},
-        timeout=30,
-    )
-
-
 def _delete_volume(config, volume_id, api_key=None):
     return requests.delete(
         f"{config.api_url}/volumes/{volume_id}",
@@ -216,7 +206,7 @@ def volume_cleanup(config):
 
 
 def test_volume_lifecycle(config, volume_cleanup):
-    """Create -> PVC/PV state -> get/list/connect -> idempotent create -> delete."""
+    """Create -> PVC/PV state -> get/list -> idempotent create -> delete."""
     name = _unique_name()
     volume_cleanup(name)
 
@@ -258,11 +248,6 @@ def test_volume_lifecycle(config, volume_cleanup):
     assert resp.status_code == 200, resp.text
     assert {"name": name, "volumeID": volume_id, "token": ""} in resp.json()
 
-    # CONNECT resolves the PV name back to the volume without creating anything.
-    resp = _connect_volume(config, volume_id)
-    assert resp.status_code == 200, resp.text
-    assert resp.json() == {"name": name, "volumeID": volume_id, "token": ""}
-
     # Re-creating the same name for the same owner is idempotent.
     resp = _create_volume(config, name)
     assert resp.status_code == 201, resp.text
@@ -276,7 +261,6 @@ def test_volume_lifecycle(config, volume_cleanup):
 
     # After deletion every per-volume route reports 404 and list excludes it.
     assert _get_volume(config, volume_id).status_code == 404
-    assert _connect_volume(config, volume_id).status_code == 404
     assert _delete_volume(config, volume_id).status_code == 404
     resp = _list_volumes(config)
     assert resp.status_code == 200
@@ -418,34 +402,18 @@ def test_volume_create_storage_class_defaults(config, volume_cleanup):
 
 
 def test_volume_not_found_semantics(config):
-    """Unknown volume IDs and malformed connect requests map to 404/400."""
+    """Unknown volume IDs map to 404 on get and delete."""
     missing = f"pvc-{uuid.uuid4().hex[:12]}"
     resp = _get_volume(config, missing)
     assert resp.status_code == 404, resp.text
     assert resp.json()["code"] == 404
 
-    resp = _connect_volume(config, missing)
-    assert resp.status_code == 404, resp.text
-
     resp = _delete_volume(config, missing)
     assert resp.status_code == 404, resp.text
 
-    # Connect validates the PV name before any lookup.
-    resp = _connect_volume(config, "Invalid_PV_Name")
-    assert resp.status_code == 400, resp.text
-    assert "invalid volume name" in resp.json()["message"]
 
-    resp = requests.post(
-        f"{config.api_url}/volumes/connect",
-        headers={"X-API-KEY": config.api_key, "Content-Type": "application/json"},
-        data="{not-json",
-        timeout=30,
-    )
-    assert resp.status_code == 400, resp.text
-
-
-def test_volume_unowned_pvc_connect(config, volume_cleanup):
-    """A pre-existing PVC without an owner annotation is connectable by anyone
+def test_volume_unowned_pvc(config, volume_cleanup):
+    """A pre-existing PVC without an owner annotation is readable by anyone
     but not deletable through the API (deletion requires an explicit owner)."""
     name = _unique_name()
     volume_cleanup(name)
@@ -462,10 +430,6 @@ def test_volume_unowned_pvc_connect(config, volume_cleanup):
     _kubectl(["apply", "-f", "-"], input_text=json.dumps(manifest))
     pvc = _wait_pvc_bound(name)
     volume_id = pvc["spec"]["volumeName"]
-
-    resp = _connect_volume(config, volume_id)
-    assert resp.status_code == 200, resp.text
-    assert resp.json() == {"name": name, "volumeID": volume_id, "token": ""}
 
     resp = _get_volume(config, volume_id)
     assert resp.status_code == 200, resp.text
@@ -510,7 +474,6 @@ def test_volume_cross_user_isolation(config, volume_cleanup):
         )
 
         assert _get_volume(config, volume_id, api_key=other_key).status_code == 404
-        assert _connect_volume(config, volume_id, api_key=other_key).status_code == 404
         assert _delete_volume(config, volume_id, api_key=other_key).status_code == 404
         resp = _list_volumes(config, api_key=other_key)
         assert resp.status_code == 200
@@ -571,7 +534,6 @@ def test_volume_flag_gating(config):
             ("GET", f"{config.api_url}/volumes"),
             ("GET", f"{config.api_url}/volumes/some-volume-id"),
             ("DELETE", f"{config.api_url}/volumes/some-volume-id"),
-            ("POST", f"{config.api_url}/volumes/connect"),
         ]
         for method, url in routes:
             resp = requests.request(
