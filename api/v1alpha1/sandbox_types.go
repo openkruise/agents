@@ -867,6 +867,9 @@ const (
 	// SandboxInplaceUpdateReasonInplaceUpdateRejected marks a terminal in-place
 	// update failure, such as a rejected patch, an infeasible resize or a QoS change.
 	SandboxInplaceUpdateReasonInplaceUpdateRejected = "InplaceUpdateRejected"
+	// SandboxInplaceUpdateReasonImmutableTemplateMismatch marks an immutable template
+	// hash mismatch on the Claim path. The target is rejected, but Ready follows the existing Pod.
+	SandboxInplaceUpdateReasonImmutableTemplateMismatch = "ImmutableTemplateMismatch"
 	// SandboxInplaceUpdateReasonFailed is a terminal reason written by earlier controllers;
 	// it retains the legacy behavior of not blocking Ready.
 	SandboxInplaceUpdateReasonFailed = "Failed"

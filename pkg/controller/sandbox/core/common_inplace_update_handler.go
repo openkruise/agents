@@ -18,6 +18,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -49,6 +50,9 @@ const (
 	inplaceUpdateStepFailed
 )
 
+// errImmutableTemplateMismatch identifies the immutable-hash rejection without adding an ErrorClass.
+var errImmutableTemplateMismatch = errors.New("in-place update only supports changing container images, resources and template metadata")
+
 // The QoS pre-check is deliberately not part of validation: it only guards a
 // write, so it runs immediately before the update is attempted.
 func validateInplaceUpdate(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) (*inplaceupdate.InPlaceUpdateState, error) {
@@ -57,7 +61,7 @@ func validateInplaceUpdate(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) (*inpla
 	}
 	_, immutable := HashSandbox(box)
 	if recorded := box.Annotations[agentsv1alpha1.SandboxHashImmutablePart]; recorded != "" && recorded != immutable {
-		return nil, inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "in-place update only supports changing container images, resources and template metadata", nil)
+		return nil, inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "", errImmutableTemplateMismatch)
 	}
 	state, err := inplaceupdate.GetPodInPlaceUpdateState(pod)
 	if err != nil {

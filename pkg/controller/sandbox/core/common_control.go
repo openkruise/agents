@@ -256,18 +256,18 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 			return 0, nil
 		}
 		if isInplaceUpdateDeliveryBlocked(newStatus) {
-			// A terminal update failure stays unready: early-return so that
+			// A delivery-blocking failure stays unready: early-return so that
 			// syncStatusFromPod cannot reopen Ready from the old Pod.
 			return 0, nil
 		}
 	}
+	r.syncStatusFromPod(pod, newStatus, true)
+
 	// Ensure probe configurations are valid and take effect on the pod.
 	if err := r.probeManager.EnsureProbe(ctx, box, pod, newStatus); err != nil {
 		klog.ErrorS(err, "failed to ensure pod probe", "sandbox", klog.KObj(box))
 		return 0, err
 	}
-
-	r.syncStatusFromPod(pod, newStatus, true)
 	return 0, nil
 }
 
@@ -587,6 +587,7 @@ func isInplaceUpdateTerminal(newStatus *agentsv1alpha1.SandboxStatus) bool {
 	}
 	switch cond.Reason {
 	case agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
+		agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch,
 		agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
 		agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize,
 		agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded:
@@ -596,7 +597,7 @@ func isInplaceUpdateTerminal(newStatus *agentsv1alpha1.SandboxStatus) bool {
 }
 
 // isInplaceUpdateDeliveryBlocked reports whether InplaceUpdate records a terminal failure that blocks delivery.
-// Only legacy Failed conditions preserve the behavior of allowing Ready to follow the Pod.
+// Immutable template mismatches and legacy Failed conditions leave Ready to Pod synchronization.
 func isInplaceUpdateDeliveryBlocked(newStatus *agentsv1alpha1.SandboxStatus) bool {
 	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	return cond != nil && (cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected ||
@@ -605,8 +606,8 @@ func isInplaceUpdateDeliveryBlocked(newStatus *agentsv1alpha1.SandboxStatus) boo
 
 // handleInplaceUpdateSandbox is the SandboxClaim delivery adapter over the shared
 // in-place engine. The latest target may supersede an earlier in-place round;
-// a terminal condition for the current target is never re-evaluated. A failed
-// target stays unready; the caller skips probe and status synchronization for it.
+// a terminal condition is preserved once the Pod carries the target revision.
+// The caller skips probe and status synchronization only for delivery-blocking failures.
 func (r *commonControl) handleInplaceUpdateSandbox(ctx context.Context, args EnsureFuncArgs) (done bool, err error) {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	logger := klog.FromContext(ctx)
@@ -616,18 +617,6 @@ func (r *commonControl) handleInplaceUpdateSandbox(ctx context.Context, args Ens
 	// including legacy Failed and UnsupportedResize conditions. Transient write
 	// failures remain InplaceUpdating and are retried instead.
 	if hashMatched && isInplaceUpdateTerminal(newStatus) {
-		// New terminal failures use InplaceUpdateRejected or UnsupportedResize, never Failed.
-		// Both reasons, including existing UnsupportedResize conditions, force Ready=False.
-		// Legacy Failed is retained only to preserve existing Sandboxes' behavior:
-		// the caller continues syncing Ready from the Pod.
-		if isInplaceUpdateDeliveryBlocked(newStatus) {
-			// Ready reasons share their values with the InplaceUpdate reasons.
-			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
-			utils.SetSandboxCondition(newStatus, metav1.Condition{
-				Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse,
-				Reason: cond.Reason, Message: cond.Message, LastTransitionTime: metav1.Now(),
-			})
-		}
 		return true, nil
 	}
 
@@ -648,18 +637,28 @@ func (r *commonControl) handleInplaceUpdateSandbox(ctx context.Context, args Ens
 		msg := err.Error()
 		r.recorder.Eventf(box, corev1.EventTypeWarning, "InplaceUpdateFailed", "%s", msg)
 		msg = utils.TruncateConditionMessage(msg)
-		updateReason, readyReason := agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected
-		if inplaceupdate.ClassifyError(err) == inplaceupdate.InplaceUpdateUnsupportedResize {
-			updateReason, readyReason = agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize, agentsv1alpha1.SandboxReadyReasonUnsupportedResize
+		reason := agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected
+		switch {
+		case errors.Is(err, errImmutableTemplateMismatch):
+			reason = agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch
+		case inplaceupdate.ClassifyError(err) == inplaceupdate.InplaceUpdateUnsupportedResize:
+			reason = agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize
 		}
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: metav1.ConditionFalse,
-			Reason: updateReason, Message: msg, LastTransitionTime: metav1.Now(),
+			Reason: reason, Message: msg, LastTransitionTime: metav1.Now(),
 		})
-		utils.SetSandboxCondition(newStatus, metav1.Condition{
+		ready := metav1.Condition{
 			Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse,
-			Reason: readyReason, Message: msg, LastTransitionTime: metav1.Now(),
-		})
+			Reason: reason, Message: msg, LastTransitionTime: metav1.Now(),
+		}
+		if reason == agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch {
+			// Pod sync preserves the Ready reason when the Pod stays unready.
+			// Clear any gate left by an earlier update so it cannot fail the Claim.
+			ready.Reason = agentsv1alpha1.SandboxReadyReasonPodReady
+			ready.Message = ""
+		}
+		utils.SetSandboxCondition(newStatus, ready)
 		return true, nil
 
 	case inplaceUpdateStepInProgress:

@@ -502,21 +502,20 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 	// expectReason "" means no InplaceUpdate condition may be written. wait
 	// means the adapter reports done=false: EnsureSandboxUpdated must
 	// early-return, leaving Ready=False/InplaceUpdating, the stale ProbeValid
-	// verdict and PodInfo untouched. A rejected target early-returns the same way
-	// and keeps Ready=False rather than following the old Pod's readiness.
-	// 只有历史 Failed 保留终态后 Ready 跟随 Pod 的行为。
-	// Otherwise the Running path resumes: the probe manager drops the stale
-	// verdict and identity is synced.
+	// verdict and PodInfo untouched. Delivery-blocking failures also return early.
+	// Immutable template mismatches and legacy Failed conditions resume the
+	// Running path: the stale probe verdict is dropped and Pod status is synced.
 	tests := []struct {
-		name            string
-		args            EnsureFuncArgs
-		wantErr         bool
-		claimKind       string
-		expectReason    string
-		expectReady     bool
-		wait            bool
-		expectEvent     string
-		readyAfterPatch corev1.ConditionStatus
+		name             string
+		args             EnsureFuncArgs
+		wantErr          bool
+		claimKind        string
+		expectReason     string
+		expectReady      bool
+		wait             bool
+		expectEvent      string
+		priorReadyReason string
+		readyAfterPatch  corev1.ConditionStatus
 	}{
 		{name: "claim no-op reports success and resumes status sync", claimKind: "noop", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
 		{name: "claim metadata patches pod and reports success", claimKind: "metadata", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
@@ -525,11 +524,14 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 		{name: "claim resource downscale remains metadata-only when live resources cover it", claimKind: "qos-downscale", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
 		{name: "claim untracked pod fails and remains unready without requeue", claimKind: "untracked", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
 		{name: "claim corrupted state fails and remains unready without requeue", claimKind: "corrupted", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
-		{name: "claim unsupported template fails and remains unready", claimKind: "unsupported", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
-		{name: "claim terminal failure closes stale readiness without re-evaluation", claimKind: "terminal", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected},
-		{name: "claim terminal unsupported resize closes stale readiness without re-evaluation", claimKind: "terminal", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize},
+		{name: "claim immutable mismatch keeps a ready Pod deliverable", claimKind: "immutable", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim immutable mismatch waits for an unready Pod instead of failing fast", claimKind: "immutable", priorReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim terminal failure preserves unready status without re-evaluation", claimKind: "terminal", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected},
+		{name: "claim terminal unsupported resize preserves unready status without re-evaluation", claimKind: "terminal", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize},
+		{name: "claim recorded unsupported resize does not rewrite legacy readiness", claimKind: "terminal", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize},
 		{name: "claim previous success remains usable", claimKind: "terminal", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
 		{name: "claim legacy terminal failure is not re-evaluated and follows the pod", claimKind: "terminal", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed},
+		{name: "claim recorded immutable mismatch is not re-evaluated for a matching revision", claimKind: "terminal", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch},
 		{name: "claim unsupported resize fails and remains unready", claimKind: "resize-unsupported", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize, expectEvent: "InplaceUpdateFailed"},
 		{name: "claim infeasible resize fails and remains unready", claimKind: "Infeasible", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
 		{name: "claim deferred resize fails and remains unready", claimKind: "Deferred", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
@@ -758,14 +760,25 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 					}
 					if isRejectedReason(tt.expectReason) {
 						priorMessage = "previous update failed"
-						utils.SetSandboxCondition(status, metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue, Reason: agentsv1alpha1.SandboxReadyReasonPodReady})
+						ready := metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: tt.expectReason, Message: priorMessage}
+						if tt.expectReady {
+							ready.Status, ready.Reason, ready.Message = metav1.ConditionTrue, agentsv1alpha1.SandboxReadyReasonPodReady, ""
+						}
+						utils.SetSandboxCondition(status, ready)
 					}
 					utils.SetSandboxCondition(status, metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: priorStatus, Reason: tt.expectReason, Message: priorMessage, ObservedGeneration: box.Generation})
 				}
 				_, immutable := HashSandbox(box)
 				box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = immutable
-				if tt.claimKind == "unsupported" {
-					box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = "unsupported"
+				if tt.claimKind == "immutable" {
+					box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = "mismatched-baseline"
+					if tt.priorReadyReason != "" {
+						podReady := utils.GetPodCondition(&pod.Status, corev1.PodReady)
+						podReady.Status = corev1.ConditionFalse
+						podReady.Message = "containers with unready status: [sandbox]"
+						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						ready.Reason, ready.Message = tt.priorReadyReason, "previous update failed"
+					}
 				}
 				tt.args = EnsureFuncArgs{Pod: pod, Box: box, NewStatus: status}
 			} else if tt.args.Pod != nil {
@@ -843,6 +856,11 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 					}
 				} else {
 					assertInplaceConditions(t, status, tt.expectReady, tt.expectReason)
+					if tt.claimKind == "immutable" {
+						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						require.Equal(t, agentsv1alpha1.SandboxReadyReasonPodReady, ready.Reason)
+						require.Empty(t, ready.Message)
+					}
 					if tt.expectReason == agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded {
 						update := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 						if tt.claimKind == "terminal" {
@@ -860,8 +878,8 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 				}
 				// done=true resumes the Running path: EnsureProbe drops the stale
 				// ProbeValid verdict (no probes configured) and syncStatusFromPod
-				// fills PodInfo. done=false and a rejected target early-return and
-				// leave both untouched.
+				// fills PodInfo. An unfinished or delivery-blocking update returns
+				// early and leaves both untouched.
 				probe := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionProbeValid))
 				if tt.wait || isRejectedReason(tt.expectReason) {
 					require.NotNil(t, probe)
@@ -919,8 +937,8 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 					require.Equal(t, "target", storedPod.Labels[agentsv1alpha1.PodLabelTemplateHash])
 					require.Equal(t, "test:v2", storedPod.Spec.Containers[0].Image)
 				}
-				// An in-progress round keeps the cache-side readiness wait closed
-				// until timeout; a terminal failure ends the wait immediately.
+				// Only delivery-blocking failures end the readiness wait immediately.
+				// Otherwise, an unready Pod with no startup error waits until timeout.
 				produced := tt.args.Box.DeepCopy()
 				produced.Status = *status.DeepCopy()
 				cache, _, err := cachetest.NewTestCache(t, produced)
@@ -976,6 +994,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 		msgSucceeded   = "in-place update completed successfully"
 		msgWriteFailed = "cannot deliver in-place update: InternalError (HTTP 500)"
 		msgIncomplete  = "inplace update is incompleted"
+		msgImmutable   = "in-place update only supports changing container images, resources and template metadata"
 	)
 	readySince := metav1.NewTime(time.Unix(1000, 0))
 
@@ -1249,22 +1268,37 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 			},
 		},
 		{
-			name: "image change with an immutable change fails until the target drops it",
+			name: "immutable mismatch rejects the entire target without gating Ready",
 			steps: []step{
 				{
-					name: "command change rejected", target: targets(setImage("test:v2"), setCommand("sleep", "inf")),
-					wantUpdate:  agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
-					wantMessage: "in-place update only supports changing container images, resources and template metadata",
-					wantReady:   metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected,
+					name: "command change rejected", target: targets(setImage("test:v2"), setResources(burstable("200m")), setCommand("sleep", "inf")),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, wantMessage: msgImmutable,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
 					wantEvent: true,
 					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
 						require.Equal(t, "test:v1", pod.Spec.Containers[0].Image)
+						require.Equal(t, int64(100), requestCPU(pod))
+						require.Empty(t, pod.Spec.Containers[0].Command)
 						require.NotEqual(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
-						require.Empty(t, status.PodInfo.PodUID, "a failed target skips status synchronization")
+						require.Equal(t, pod.UID, status.PodInfo.PodUID)
+						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						require.True(t, ready.LastTransitionTime.Equal(&readySince), "Ready must not transition")
 					},
 				},
 				{
-					name: "command change reverted", target: setCommand(),
+					name: "existing Pod becomes unready", kubelet: podReady(false),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, wantMessage: msgImmutable,
+					wantReady: metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+					wantEvent: true,
+				},
+				{
+					name: "existing Pod recovers while the target is still rejected", kubelet: podReady(true),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, wantMessage: msgImmutable,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+					wantEvent: true,
+				},
+				{
+					name: "target corrected to an image-only change", target: targets(setCommand(), setResources(burstable("100m"))),
 					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
 					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
 				},

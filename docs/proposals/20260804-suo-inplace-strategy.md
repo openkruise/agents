@@ -35,11 +35,11 @@ see-also:
 ### 共享引擎与状态消费
 
 - Claim 与 Upgrade 共享三阶段引擎，返回阶段与保留原始 Cause 的错误；配置生效不等于 Pod Ready，更不等于整个 Upgrade 成功。
-- Claim 保持 Running，最终成功要求配置生效且 Pod Ready。Upgrade 按 PreUpgrade → 配置生效 → PostUpgrade → Pod Ready 完成；正常等待时 Ready 跟随 Pod，写入失败和 hook 失败关闭 Ready。
+- Claim 保持 Running，正常交付要求配置生效且 Pod Ready；immutable hash 校验失败的例外见下文。Upgrade 按 PreUpgrade → 配置生效 → PostUpgrade → Pod Ready 完成；正常等待时 Ready 跟随 Pod，写入失败和 hook 失败关闭 Ready。
 - 错误按本轮处理策略统一分为 `InplaceUpdateRetryable`、`InplaceUpdateRejected`、`InplaceUpdateUnsupportedResize`，具体原因保留在消息和 Cause 中，静态校验先于 PreUpgrade。Conflict/限流/临时网络错误重试，镜像拉取退避继续观察；resize Infeasible、Deferred、Error 均按当前策略终止本轮，不新增等待恢复。
 - resize 前持久化资源意图，避免 resize 成功、metadata patch 失败后丢失生效检查；资源下调必须等待实际配额收敛。目标 hash 不能替代实际状态。未声明资源键继续保留系统侧值，本轮不增加资源键删除协议。
 - 镜像记录新增 `targetImage`，以实际运行目标确认生效，允许回到原 ImageID；历史记录仍使用原基线判断。
-- Claim 等待端仅在 `InplaceUpdate=False/InplaceUpdating` 时等待。Claim 请求的原地变更只要失败就不交付：集群不支持 resize 时写入 `InplaceUpdate=False/UnsupportedResize` 与 `Ready=False/UnsupportedResize`；其他终态失败（包括 QoS 或 immutable-hash 拒绝等未写入镜像或资源的失败）写入 `InplaceUpdate=False/InplaceUpdateRejected` 与 `Ready=False/InplaceUpdateRejected`。即使旧 Pod 健康也不交付，Claim 失败。旧版本写入的 `UnsupportedResize` 同样视为终态并强制 `Ready=False`，不可交付；只有历史 `Failed` 保留 Ready 跟随 Pod 的兼容行为。如需"变更失败仍交付"，应新增显式字段由用户主动开启，另行提案，不作为默认行为。显式 Upgrade 不继承旧 Claim Condition。
+- Claim 在原地更新未完成时继续等待。只有 immutable hash 校验失败是交付门控的例外：拒绝整个模板目标，不写入其中的镜像、资源或模板元数据，只报告 `InplaceUpdate=False/ImmutableTemplateMismatch`。探针和 Pod 状态照常同步，Ready 跟随现有 Pod，现有 Pod Ready 时仍可交付。其他终态失败仍关闭 Ready：集群不支持 resize 时，`InplaceUpdate` 和 `Ready` 均写 `False/UnsupportedResize`；QoS 变化等拒绝均写 `False/InplaceUpdateRejected`。复用历史 `UnsupportedResize` 时跳过探针和 Pod 状态同步，但不补写 Ready；历史 `Failed` 仍兼容 Ready 跟随 Pod。显式 Upgrade 不继承旧 Claim Condition。
 
 #### 原地更新错误三分类
 
@@ -48,10 +48,10 @@ see-also:
 | ErrorClass | 场景 | 本轮行为 |
 |---|---|---|
 | `InplaceUpdateRetryable` | Conflict、限流、超时、网络错误、服务端临时错误及未知错误 | 保持 InProgress，由后续 reconcile 重试 |
-| `InplaceUpdateRejected` | 缺少 template-hash、state 解析失败、不可变模板变更、QoS 变化、普通永久 API 拒绝、resize 准入拒绝及 kubelet 的 Infeasible/Deferred/Error | 本轮终态失败；Claim 使用 `InplaceUpdateRejected` Reason |
+| `InplaceUpdateRejected` | 缺少 template-hash、state 解析失败、immutable hash 校验失败、QoS 变化、普通永久 API 拒绝、resize 准入拒绝及 kubelet 的 Infeasible/Deferred/Error | 本轮终态失败；Claim 通常使用 `InplaceUpdateRejected` Reason，仅 immutable hash 校验失败使用 `ImmutableTemplateMismatch` |
 | `InplaceUpdateUnsupportedResize` | `ResizeNotSupportedError`，即集群不支持原地 resize | 本轮终态失败；Claim 使用 `UnsupportedResize` Reason |
 
-终态失败统一使用 `err.Error()`，保留原始错误上下文，并按现有限制截断 Condition Message；可重试写错误继续使用稳定摘要，完整底层错误保留在日志与 Cause 中。两种终态都关闭 Claim 的 Ready，历史 `Failed` 兼容行为不变；显式 Upgrade 仍通过 `Upgrading=False/UpgradePodFailed` 报告失败。
+终态失败统一使用 `err.Error()`，保留原始错误上下文，并按现有限制截断 Condition Message；可重试写错误继续使用稳定摘要，完整底层错误保留在日志与 Cause 中。immutable hash 校验失败在 Claim 路径只影响 `InplaceUpdate`，不关闭 Ready；其他终态和历史 `Failed` 的行为不变。显式 Upgrade 没有这个例外：仍保持 `Phase=Upgrading`，通过 `Upgrading=False/UpgradePodFailed` 报告错误，不执行初始化或 `PostUpgrade`。
 
 #### 待解决：部分写入重试误入 metadata 快速路径（2026-09-17）
 
@@ -91,13 +91,11 @@ see-also:
 
 新增 API 字段可选；部署时需更新生成的 CRD。已有正在执行、没有进度记录的升级在首次接纳时建立预算；历史无操作 UID 的直接更新保留原恢复 feature gate。缺少 kubelet 观察 generation 的旧集群不能可靠归属 resize 失败时，保守等调用方预算，不将旧失败直接用于新目标。跨运行时的镜像引用/Pod status 行为需专门集群验证，本轮普通验证不运行 E2E。
 
-#### Claim in-place failure is not delivered
+#### Claim delivery after an in-place failure
 
-This is a behavior of the claim-time path, not of the SUO `InplaceUpdate` strategy. When the in-place change requested by a claim fails terminally, including a QoS pre-check rejection that issues no image or resource write, the controller reports `InplaceUpdate=False/InplaceUpdateRejected` together with `Ready=False/InplaceUpdateRejected`, or `UnsupportedResize` on both conditions when the cluster does not support in-place pod resize. It then skips the outer `EnsureProbe` and Pod Ready synchronization, so a healthy old Pod cannot reopen `Ready`. The sandbox is not delivered and the claim fails. Like a definitive startup failure (`StartContainerFailed`, `PodCreateFailed`), sandbox-manager's wait-ready check ends immediately on either Ready reason and returns the condition message, instead of waiting for the wait-ready timeout. The legacy `UnsupportedResize` reason written by earlier controllers is also terminal and closes `Ready`, so these sandboxes are not delivered. Only the legacy `Failed` reason keeps the previous behavior, with `Ready` following the Pod.
+An immutable hash mismatch rejects the entire target before writing any template change to the Pod. The controller reports `InplaceUpdate=False/ImmutableTemplateMismatch` and continues normal probe and Pod status synchronization. `Ready` follows the existing Pod: a ready Pod may be delivered with its existing configuration, and an unready Pod is not delivered. This exception does not apply to an explicit `InplaceUpdate` upgrade, which stays in `Upgrading` at `UpgradePodFailed` without initialization or `PostUpgrade`.
 
-The previous behavior delivered a sandbox that still ran the old spec, so the caller saw a successful claim although none of the requested changes took effect. Delivering a sandbox after a failed in-place change must be an explicit opt-in field on the claim with its own proposal, not the default.
-
-Because probe synchronization is skipped, a template change that also updates `spec.probes` or `autoPausePolicy` is not applied to the old Pod when the in-place change fails.
+Other terminal failures, including a QoS pre-check rejection that writes nothing to the Pod, still block delivery. The controller writes `InplaceUpdateRejected` on both `InplaceUpdate=False` and `Ready=False`, or `UnsupportedResize` on both conditions when in-place resize is not supported. It skips `EnsureProbe` and Pod Ready synchronization, so a healthy old Pod cannot reopen `Ready`, and changes to `spec.probes` or `autoPausePolicy` are not applied to it. Sandbox-manager ends the readiness wait immediately on either Ready reason and returns the condition message. When reusing a recorded `UnsupportedResize` outcome, the controller skips probe and Pod status synchronization but does not rewrite Ready. Legacy `Failed` still leaves Ready following the Pod.
 
 ## Summary
 
@@ -524,10 +522,9 @@ metadata-patch branch (`:179-202`) which also never touches the condition. In
 both cases a stale `Failed` persists on a sandbox whose pod and template are
 fully consistent.
 
-A stale `Failed` blocks delivery: the claim path pairs `InplaceUpdate=Failed`
-with `Ready=False`, so the sandbox is not deliverable while the condition
-persists (see "Claim in-place failure is not delivered"). It is also
-observability noise: `sandboxReadyFailureMessage` surfaces the stale
+In the original design, a stale `Failed` blocked delivery because it was
+paired with `Ready=False`. See [the revised delivery rules](#claim-delivery-after-an-in-place-failure)
+for the current behavior. A stale condition is also observability noise: `sandboxReadyFailureMessage` surfaces the stale
 `Failed` in its diagnostic string (`claim.go:908-910`), and
 `sandbox_status_inplace_updating` reports `1` for the sandbox indefinitely
 because it does not distinguish `Failed` from `InplaceUpdating`

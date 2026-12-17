@@ -86,11 +86,14 @@ func assertInplaceConditions(t *testing.T, status *agentsv1alpha1.SandboxStatus,
 		require.Equal(t, metav1.ConditionTrue, condition.Status)
 	} else {
 		require.Equal(t, metav1.ConditionFalse, condition.Status)
-		if isRejectedReason(reason) {
+		switch {
+		case isRejectedReason(reason):
 			// Ready reasons share their values with the InplaceUpdate reasons.
 			require.Equal(t, reason, condition.Reason)
 			require.Equal(t, update.Message, condition.Message)
-		} else {
+		case reason == agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch:
+			require.Equal(t, agentsv1alpha1.SandboxReadyReasonPodReady, condition.Reason)
+		default:
 			require.Equal(t, agentsv1alpha1.SandboxReadyReasonInplaceUpdating, condition.Reason)
 		}
 	}
@@ -176,7 +179,7 @@ func TestHandleInPlaceUpdateCommon(t *testing.T) {
 			box: &agentsv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{
 					Annotations: map[string]string{
-						agentsv1alpha1.SandboxHashImmutablePart: "new-hash", // Mismatch with Pod label
+						agentsv1alpha1.SandboxHashImmutablePart: "new-hash", // Mismatch with the computed immutable template hash
 					},
 				},
 				Spec: agentsv1alpha1.SandboxSpec{

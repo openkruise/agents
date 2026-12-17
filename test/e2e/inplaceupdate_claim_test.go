@@ -97,9 +97,10 @@ func waitInplacePodObserved(ctx context.Context, sbx *agentsv1alpha1.Sandbox, ui
 // upgrade path (covered by inplaceupdate_upgrade_test.go), the claim path
 // never enters the Upgrading phase.
 //
-// Claim configuration completion and readiness are checked separately: metadata-only success preserves existing Ready,
-// unapplied image or resource changes keep InplaceUpdating/Ready=False; unsupported template changes
-// must set Failed/Ready=False even when the old Pod remains Ready.
+// Claim configuration completion and readiness are checked separately. Unapplied image or
+// resource changes keep Ready=False while in progress. An immutable template mismatch
+// rejects the entire target but leaves Ready following the existing Pod. A QoS rejection
+// keeps Ready=False even when the existing Pod remains Ready.
 var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 	var (
 		ctx          = context.Background()
@@ -378,6 +379,25 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 		}, 5*time.Second, time.Second).Should(Succeed())
 	}
 
+	// An immutable template rejection leaves a healthy existing Pod deliverable.
+	waitImmutableTemplateRejected := func(sbx *agentsv1alpha1.Sandbox, timeout time.Duration) {
+		generation := sbx.Generation
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: sbx.Name, Namespace: sbx.Namespace}, sbx)).To(Succeed())
+			g.Expect(sbx.Status.ObservedGeneration).To(Equal(generation))
+			g.Expect(sbx.Status.Phase).To(Equal(agentsv1alpha1.SandboxRunning))
+			update := meta.FindStatusCondition(sbx.Status.Conditions, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+			g.Expect(update).NotTo(BeNil())
+			g.Expect(update.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(update.Reason).To(Equal(agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch))
+			g.Expect(update.Message).NotTo(BeEmpty())
+			ready := meta.FindStatusCondition(sbx.Status.Conditions, string(agentsv1alpha1.SandboxConditionReady))
+			g.Expect(ready).NotTo(BeNil())
+			g.Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(ready.Reason).To(Equal(agentsv1alpha1.SandboxReadyReasonPodReady))
+		}, timeout, time.Second).Should(Succeed())
+	}
+
 	// =========================================================================
 	// Success scenarios
 	// =========================================================================
@@ -634,7 +654,7 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 			Expect(pod.Status.QOSClass).To(Equal(corev1.PodQOSGuaranteed))
 		})
 
-		It("should keep Ready=False for unsupported command changes and recover after reverting them", func() {
+		It("should keep a ready Pod deliverable when a command change is rejected and accept a corrected target", func() {
 			sbx := newClaimSandbox(fmt.Sprintf("claim-cmd-fail-%d", time.Now().UnixNano()))
 			Expect(k8sClient.Create(ctx, sbx)).To(Succeed())
 			waitSandboxRunning(sbx)
@@ -644,16 +664,10 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 				spec.Spec.Containers[0].Command = []string{"/bin/bash", "-c", "sleep 3600"}
 			})
 
-			By("Verifying that the unsupported target fails and old PodReady cannot restore Sandbox readiness")
-			waitInplaceUpdateFailed(sbx, 3*time.Minute)
+			By("Verifying that the unsupported target fails while the sandbox stays Running and Ready")
+			waitImmutableTemplateRejected(sbx, 3*time.Minute)
 
-			By("Verifying sandbox stays Running (delivered despite rejection)")
-			Eventually(func() agentsv1alpha1.SandboxPhase {
-				_ = k8sClient.Get(ctx, types.NamespacedName{Name: sbx.Name, Namespace: sbx.Namespace}, sbx)
-				return sbx.Status.Phase
-			}, 30*time.Second, time.Second).Should(Equal(agentsv1alpha1.SandboxRunning))
-
-			By("Verifying pod command was NOT changed (patch rejected before delivery)")
+			By("Verifying the Pod command was not changed")
 			pod := &corev1.Pod{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: sbx.Name, Namespace: sbx.Namespace}, pod)).To(Succeed())
 			Expect(pod.Spec.Containers[0].Command).To(Equal([]string{"/bin/bash", "-c", "sleep infinity"}),
@@ -661,7 +675,7 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 			Expect(pod.Status.Conditions).To(ContainElement(And(
 				HaveField("Type", corev1.PodReady), HaveField("Status", corev1.ConditionTrue))))
 
-			By("Reverting the invalid change and adding metadata to verify that a new revision clears the old Failed condition")
+			By("Reverting the invalid change and adding metadata to verify that a corrected target succeeds")
 			updateSandboxTemplate(sbx, func(spec *corev1.PodTemplateSpec) {
 				spec.Spec.Containers[0].Command = []string{"/bin/bash", "-c", "sleep infinity"}
 				spec.Annotations = map[string]string{"e2e-recovered": "true"}
@@ -969,7 +983,7 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 			waitReady(sbx)
 		})
 
-		It("should reject both image and hash-immutable change together", func() {
+		It("should reject both image and immutable command changes without gating Ready", func() {
 			sbx := newClaimSandbox(fmt.Sprintf("claim-combo-cmd-%d", time.Now().UnixNano()))
 			Expect(k8sClient.Create(ctx, sbx)).To(Succeed())
 			waitSandboxRunning(sbx)
@@ -980,8 +994,8 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 				spec.Spec.Containers[0].Command = []string{"/bin/bash", "-c", "sleep 3600"}
 			})
 
-			By("Verifying that an invalid command in the combined update makes the entire round InplaceUpdateRejected/Ready=False")
-			waitInplaceUpdateFailed(sbx, 3*time.Minute)
+			By("Verifying that the entire target is rejected while the existing Pod remains ready")
+			waitImmutableTemplateRejected(sbx, 3*time.Minute)
 
 			By("Verifying pod image was NOT patched (no partial delivery)")
 			pod := &corev1.Pod{}
