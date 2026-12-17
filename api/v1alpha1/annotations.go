@@ -54,15 +54,6 @@ const (
 	// default: sandboxes without it keep the legacy behavior unchanged.
 	AnnotationExternalSandboxWebhook = InternalPrefix + "external-sandbox-webhook"
 
-	// AnnotationExternalCallout is the deprecated trigger key of the gate's
-	// first protocol: its value named the adapter to invoke. It is retained
-	// for compatibility — pre-existing templates carrying it keep working —
-	// with the new external-sandbox-webhook trigger taking precedence when
-	// both are present. New templates must use AnnotationExternalSandboxWebhook.
-	//
-	// Deprecated: use AnnotationExternalSandboxWebhook instead.
-	AnnotationExternalCallout = InternalPrefix + "external-callout"
-
 	AnnotationRuntimeURL         = InternalPrefix + "runtime-url"
 	AnnotationRuntimeAccessToken = InternalPrefix + "runtime-access-token"
 	// AnnotationRuntimeTLSPort advertises the port (e.g. "49984") on which the

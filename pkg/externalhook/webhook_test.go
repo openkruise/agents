@@ -32,12 +32,12 @@ import (
 type fakeApprover struct {
 	called bool
 	err    error
-	got    Request
+	got    *v1alpha1.Sandbox
 }
 
-func (f *fakeApprover) Approve(_ context.Context, req Request) error {
+func (f *fakeApprover) Approve(_ context.Context, sbx *v1alpha1.Sandbox) error {
 	f.called = true
-	f.got = req
+	f.got = sbx
 	return f.err
 }
 
@@ -53,12 +53,12 @@ func TestEnabled(t *testing.T) {
 	assert.True(t, Enabled(map[string]string{v1alpha1.AnnotationExternalSandboxWebhook: "true"}, nil))
 	assert.True(t, Enabled(nil, map[string]string{v1alpha1.AnnotationExternalSandboxWebhook: "TRUE"}))
 	assert.False(t, Enabled(map[string]string{v1alpha1.AnnotationExternalSandboxWebhook: "false"}, nil))
-	assert.True(t, Enabled(map[string]string{v1alpha1.AnnotationExternalCallout: "adapter"}, nil))
+	assert.False(t, Enabled(map[string]string{"other": "x"}, nil))
 }
 
 func TestWaitForApproval(t *testing.T) {
-	RegisterApprover(nil)
-	t.Cleanup(func() { RegisterApprover(nil) })
+	Register(nil)
+	t.Cleanup(func() { Register(nil) })
 
 	t.Run("unarmed skips the gate", func(t *testing.T) {
 		require.NoError(t, WaitForApproval(t.Context(), newSbx(nil, nil)))
@@ -74,19 +74,16 @@ func TestWaitForApproval(t *testing.T) {
 
 	t.Run("registered approver is invoked with identity and metadata", func(t *testing.T) {
 		fa := &fakeApprover{}
-		RegisterApprover(fa)
+		Register(fa)
 		box := newSbx(map[string]string{v1alpha1.AnnotationExternalSandboxWebhook: "true", "k": "v"}, map[string]string{"l": "x"})
 		require.NoError(t, WaitForApproval(t.Context(), box))
 		require.True(t, fa.called)
-		assert.Equal(t, Request{
-			Name: "sbx-1", ID: "uid-1", Namespace: "default",
-			Annotations: box.Annotations, Labels: box.Labels,
-		}, fa.got)
+		assert.Same(t, box, fa.got)
 	})
 
 	t.Run("approver error blocks the operation", func(t *testing.T) {
 		want := errors.New("declined")
-		RegisterApprover(&fakeApprover{err: want})
+		Register(&fakeApprover{err: want})
 		err := WaitForApproval(t.Context(), newSbx(map[string]string{
 			v1alpha1.AnnotationExternalSandboxWebhook: "true",
 		}, nil))
