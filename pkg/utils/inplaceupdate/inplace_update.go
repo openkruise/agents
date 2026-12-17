@@ -853,9 +853,13 @@ func hasPendingResourceResize(pod *corev1.Pod) bool {
 	}
 	for _, container := range pod.Spec.Containers {
 		for _, status := range pod.Status.ContainerStatuses {
-			if status.Name == container.Name && status.Resources != nil && !IsResourceSatisfied(container.Resources, *status.Resources) {
+			if status.Name != container.Name {
+				continue
+			}
+			if status.Resources != nil && !IsResourceSatisfied(container.Resources, *status.Resources) {
 				return true
 			}
+			break
 		}
 	}
 	return false
