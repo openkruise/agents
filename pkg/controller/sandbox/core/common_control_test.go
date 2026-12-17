@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -2190,7 +2191,7 @@ func TestCommonControl_EnsureSandboxPausedStrategy(t *testing.T) {
 				NewStatus: newStatus,
 			}))
 
-			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+			cond := meta.FindStatusCondition(newStatus.Conditions, string(agentsv1alpha1.SandboxConditionPaused))
 			require.NotNil(t, cond)
 			assert.Equal(t, tt.wantReason, cond.Reason)
 
