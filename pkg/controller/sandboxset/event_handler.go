@@ -33,14 +33,12 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
-	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
 type SandboxEventHandler struct{}
 
 func (e *SandboxEventHandler) Create(_ context.Context, evt event.TypedCreateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	if req, ok := getSandboxSetController(evt.Object); ok {
-		scaleUpExpectation.ObserveScale(req.String(), expectations.Create, evt.Object.GetName())
 		w.Add(req)
 	}
 }
@@ -95,7 +93,6 @@ func (e *SandboxEventHandler) Update(ctx context.Context, evt event.TypedUpdateE
 
 func (e *SandboxEventHandler) Delete(_ context.Context, evt event.TypedDeleteEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	if req, ok := getSandboxSetController(evt.Object); ok {
-		scaleDownExpectation.ObserveScale(req.String(), expectations.Delete, evt.Object.GetName())
 		w.Add(req)
 	}
 }

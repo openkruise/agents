@@ -515,9 +515,12 @@ func (r *Reconciler) groupAllSandboxes(ctx context.Context, sbs *agentsv1alpha1.
 		return GroupedSandboxes{}, err
 	}
 	groups := GroupedSandboxes{}
+	controllerKey := GetControllerKey(sbs)
+	observed := make(map[string]struct{}, len(sandboxList.Items))
 	for i := range sandboxList.Items {
 		sbx := &sandboxList.Items[i]
-		scaleUpExpectation.ObserveScale(GetControllerKey(sbs), expectations.Create, sbx.Name)
+		observed[sbx.Name] = struct{}{}
+		scaleUpExpectation.ObserveScale(controllerKey, expectations.Create, sbx.Name)
 		debugLog := log.V(logs.DebugLogLevel).WithValues("sandbox", sbx.Name)
 		state, reason := utils.GetSandboxState(sbx)
 		switch state {
@@ -539,6 +542,11 @@ func (r *Reconciler) groupAllSandboxes(ctx context.Context, sbs *agentsv1alpha1.
 			return GroupedSandboxes{}, fmt.Errorf("cannot find state for sandbox %s", sbx.Name)
 		}
 		debugLog.Info("sandbox is grouped", "state", state, "reason", reason)
+	}
+	for _, name := range scaleDownExpectation.GetExpectations(controllerKey)[expectations.Delete].List() {
+		if _, exists := observed[name]; !exists {
+			scaleDownExpectation.ObserveScale(controllerKey, expectations.Delete, name)
+		}
 	}
 	log.Info("sandbox group done", "total", len(sandboxList.Items), "creating", len(groups.Creating),
 		"available", len(groups.Available), "used", len(groups.Used), "failed", len(groups.Dead))

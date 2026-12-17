@@ -37,10 +37,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
 	utestutils "github.com/openkruise/agents/pkg/utils/testutils"
 )
@@ -696,6 +698,134 @@ func TestReconcile_BasicScale(t *testing.T) {
 			CheckAllEvents(t, eventRecorder, tt.expectEvents)
 		})
 	}
+}
+
+func TestReconcile_CreateObservedAfterListDoesNotDuplicateScaleUp(t *testing.T) {
+	utestutils.InitLogOutput()
+	ctx := t.Context()
+
+	sbs := getSandboxSet(10)
+	maxUnavailable := intstrutil.FromInt(1)
+	sbs.Spec.UpdateStrategy.MaxUnavailable = &maxUnavailable
+	sbs.Spec.ScaleStrategy.MaxUnavailable = &maxUnavailable
+
+	const pendingName = "pending-replacement"
+	traceArmed := false
+	var queue fakePriorityQueue
+	k8sClient := fake.NewClientBuilder().WithScheme(testScheme).
+		WithStatusSubresource(&v1alpha1.SandboxSet{}, &v1alpha1.Sandbox{}).
+		WithLists(&v1alpha1.SandboxSetList{}, &v1alpha1.SandboxList{}).
+		WithIndex(&v1alpha1.Sandbox{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if err := c.List(ctx, list, opts...); err != nil {
+					return err
+				}
+				sandboxes, ok := list.(*v1alpha1.SandboxList)
+				if !ok || !traceArmed {
+					return nil
+				}
+				traceArmed = false
+				var pending *v1alpha1.Sandbox
+				kept := make([]v1alpha1.Sandbox, 0, len(sandboxes.Items))
+				for i := range sandboxes.Items {
+					if sandboxes.Items[i].Name == pendingName {
+						pending = sandboxes.Items[i].DeepCopy()
+						continue
+					}
+					kept = append(kept, sandboxes.Items[i])
+				}
+				sandboxes.Items = kept
+				if pending != nil {
+					(&SandboxEventHandler{}).Create(ctx, event.TypedCreateEvent[client.Object]{Object: pending}, &queue)
+				}
+				return nil
+			},
+		}).
+		Build()
+
+	require.NoError(t, k8sClient.Create(ctx, sbs))
+	reconciler := &Reconciler{
+		Client:   k8sClient,
+		Scheme:   testScheme,
+		Recorder: record.NewFakeRecorder(20),
+		Codec:    serializer.NewCodecFactory(testScheme).LegacyCodec(v1alpha1.SchemeGroupVersion),
+	}
+	newStatus, err := reconciler.initNewStatus(ctx, sbs)
+	require.NoError(t, err)
+	updateRevision := newStatus.status.UpdateRevision
+
+	sbs.Status = *newStatus.status
+	sbs.Status.UpdateRevision = "old-revision"
+	CreateSandboxes(t, createSandboxRequest{createAvailableSandboxes: 9}, sbs, k8sClient)
+
+	pending := getBaseSandbox(0, pendingName, updateRevision)
+	pending.Name = pendingName
+	pending.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(sbs, v1alpha1.SandboxSetControllerKind)}
+	pending.CreationTimestamp = metav1.Now()
+	pending.Status.Phase = v1alpha1.SandboxPending
+	pending.Status.Conditions = nil
+	CreateSandboxWithStatus(t, k8sClient, pending)
+
+	controllerKey := GetControllerKey(sbs)
+	scaleUpExpectation.DeleteExpectations(controllerKey)
+	scaleDownExpectation.DeleteExpectations(controllerKey)
+	defer scaleUpExpectation.DeleteExpectations(controllerKey)
+	defer scaleDownExpectation.DeleteExpectations(controllerKey)
+	scaleUpExpectation.ExpectScale(controllerKey, expectations.Create, pendingName)
+
+	traceArmed = true
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sbs)}
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var sandboxList v1alpha1.SandboxList
+	require.NoError(t, k8sClient.List(ctx, &sandboxList))
+	newRevisionCount := 0
+	for i := range sandboxList.Items {
+		if sandboxList.Items[i].Labels[v1alpha1.LabelTemplateHash] == updateRevision {
+			newRevisionCount++
+		}
+	}
+	assert.Equal(t, 1, newRevisionCount, "observing a pending create after List must not issue a duplicate scale-up")
+
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var gotSbs v1alpha1.SandboxSet
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(sbs), &gotSbs))
+	assert.GreaterOrEqual(t, gotSbs.Status.AvailableReplicas, int32(9), "rollout availability must stay within MaxUnavailable=1")
+	assert.Equal(t, int32(10), gotSbs.Status.Replicas)
+}
+
+func TestGroupAllSandboxes_ObservesDeleteExpectationsFromSnapshot(t *testing.T) {
+	utestutils.InitLogOutput()
+	ctx := t.Context()
+	sbs := getSandboxSet(1)
+	k8sClient := NewClient()
+	require.NoError(t, k8sClient.Create(ctx, sbs))
+	CreateSandboxes(t, createSandboxRequest{createAvailableSandboxes: 1}, sbs, k8sClient)
+
+	var sandboxList v1alpha1.SandboxList
+	require.NoError(t, k8sClient.List(ctx, &sandboxList))
+	require.Len(t, sandboxList.Items, 1)
+	presentName := sandboxList.Items[0].Name
+
+	controllerKey := GetControllerKey(sbs)
+	scaleDownExpectation.DeleteExpectations(controllerKey)
+	defer scaleDownExpectation.DeleteExpectations(controllerKey)
+	scaleDownExpectation.ExpectScale(controllerKey, expectations.Delete, presentName)
+	scaleDownExpectation.ExpectScale(controllerKey, expectations.Delete, "already-deleted")
+
+	r := &Reconciler{Client: k8sClient}
+	_, err := r.groupAllSandboxes(ctx, sbs)
+	require.NoError(t, err)
+
+	satisfied, _, dirty := scaleDownExpectation.SatisfiedExpectations(controllerKey)
+	assert.False(t, satisfied, "a deletion still present in the List snapshot must stay pending")
+	assert.Equal(t, []string{presentName}, dirty[expectations.Delete])
 }
 
 func TestReconcile_ScaleDown(t *testing.T) {
