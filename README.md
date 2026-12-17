@@ -35,6 +35,20 @@ To interact with the OpenKruise Agents programmatically, you can use the E2B SDK
 - [Running OpenClaw](examples/openclaw/README.md)
 - [Running Claude Code](examples/claude-code/README.md)
 
+### Reusing a Sandbox name
+
+For legacy `namespace--name` IDs, wait for the old Sandbox object to disappear.
+Then wait at least one routing deletion fence retention period (currently **10 minutes**)
+before reusing its name in the same namespace. Start the timer when deletion
+finishes, even if the delete request succeeded earlier. This applies to exact
+names set with `e2b.agents.kruise.io/sandbox-name` when cloning and to directly
+created Sandbox resources that use legacy IDs.
+
+Reusing the name also reuses the legacy ID. Filtering snapshots by that ID can
+return the same owner's Checkpoints from the previous Sandbox even after the wait.
+Delete those Checkpoints before reusing the name if you need separate results.
+Manager-created Sandboxes with fresh short IDs do not share this limitation.
+
 ## Roadmap
 
 The current Roadmap can be found at [roadmap.md](roadmap.md).

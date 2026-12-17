@@ -318,7 +318,15 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 			require.NoError(t, err)
 			claim := &agentsv1alpha1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: tpl.Namespace, UID: "claim-uid"},
-				Spec:       agentsv1alpha1.SandboxClaimSpec{CheckpointName: cp.Name, Annotations: map[string]string{"business": "claim"}, DynamicVolumesMount: tt.mounts},
+				Spec: agentsv1alpha1.SandboxClaimSpec{
+					CheckpointName: cp.Name,
+					Annotations: map[string]string{
+						"business":                                  "claim",
+						agentsv1alpha1.AnnotationStorageAuth:        "storage-scope",
+						agentsv1alpha1.AnnotationTokenRefreshStatus: "token-status",
+					},
+					DynamicVolumesMount: tt.mounts,
+				},
 			}
 			control := NewCommonControl(cli, record.NewFakeRecorder(10), nil, nil).(*commonControl)
 			if len(tt.mounts) > 0 {
@@ -366,6 +374,10 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 			require.Len(t, box.Spec.Template.Spec.Containers, 1, "Pod injection content must not be mixed into the Sandbox template")
 			assert.Equal(t, wantImage, box.Spec.Template.Spec.Containers[0].Image)
 			assert.Equal(t, "claim", box.Spec.Template.Annotations["business"])
+			assert.Equal(t, "storage-scope", box.Annotations[agentsv1alpha1.AnnotationStorageAuth])
+			assert.Equal(t, "token-status", box.Annotations[agentsv1alpha1.AnnotationTokenRefreshStatus])
+			assert.NotContains(t, box.Spec.Template.Annotations, agentsv1alpha1.AnnotationStorageAuth)
+			assert.NotContains(t, box.Spec.Template.Annotations, agentsv1alpha1.AnnotationTokenRefreshStatus)
 			assert.Equal(t, cp.Name, box.Annotations[agentsv1alpha1.AnnotationCheckpointName])
 			assert.NotContains(t, box.Annotations, agentsv1alpha1.AnnotationClaimTime)
 			assert.NotContains(t, box.Annotations, agentsv1alpha1.AnnotationRestoreFrom)
@@ -2197,7 +2209,9 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 						"team": "platform",
 					},
 					Annotations: map[string]string{
-						"description": "test annotation",
+						"description":                               "test annotation",
+						agentsv1alpha1.AnnotationStorageAuth:        "storage-scope",
+						agentsv1alpha1.AnnotationTokenRefreshStatus: "token-status",
 					},
 				},
 			},
@@ -2222,6 +2236,11 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 								"existing-label": "existing-value",
 							},
 						},
+						Spec: agentsv1alpha1.SandboxSpec{
+							EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+								Template: &corev1.PodTemplateSpec{},
+							},
+						},
 					},
 				}
 				require.NoError(t, opts.Modifier(mockSandbox))
@@ -2232,6 +2251,11 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 				assert.Equal(t, "platform", mockSandbox.Labels["team"], "team label mismatch")
 				assert.Equal(t, "existing-value", mockSandbox.Labels["existing-label"], "existing-label should be preserved")
 				assert.Equal(t, "test annotation", mockSandbox.Annotations["description"], "description annotation mismatch")
+				assert.Equal(t, "storage-scope", mockSandbox.Annotations[agentsv1alpha1.AnnotationStorageAuth])
+				assert.Equal(t, "token-status", mockSandbox.Annotations[agentsv1alpha1.AnnotationTokenRefreshStatus])
+				assert.Equal(t, "test annotation", mockSandbox.GetPodAnnotations()["description"])
+				assert.NotContains(t, mockSandbox.GetPodAnnotations(), agentsv1alpha1.AnnotationStorageAuth)
+				assert.NotContains(t, mockSandbox.GetPodAnnotations(), agentsv1alpha1.AnnotationTokenRefreshStatus)
 			},
 		},
 		{

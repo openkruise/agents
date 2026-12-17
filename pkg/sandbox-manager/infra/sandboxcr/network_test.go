@@ -526,14 +526,14 @@ func TestCreateNetworkPolicy(t *testing.T) {
 		annotations  bool
 		profile      *string
 		rules        *string
-		policy       infra.SandboxNetworkConfig
+		policy       *infra.SandboxNetworkConfig
 		wantPolicy   map[string]string
 		wantInternet string
 	}{
 		{
 			name:        "annotation policy replaces pooled policy",
 			annotations: true,
-			policy: infra.SandboxNetworkConfig{
+			policy: &infra.SandboxNetworkConfig{
 				AllowInternetAccess: ptr.To(false),
 			},
 			profile: ptr.To(`{"tcpRules":[{"name":"current","match":[{"ports":[443]}],"action":"Deny"}]}`),
@@ -545,7 +545,7 @@ func TestCreateNetworkPolicy(t *testing.T) {
 		},
 		{
 			name: "legacy policy replaces pooled policy",
-			policy: infra.SandboxNetworkConfig{
+			policy: &infra.SandboxNetworkConfig{
 				AllowInternetAccess: ptr.To(false),
 			},
 			rules: ptr.To(`[{"name":"current","match":[{"domains":["api.example.com"]}],"actions":{"block":{"statusCode":403}}}]`),
@@ -555,13 +555,21 @@ func TestCreateNetworkPolicy(t *testing.T) {
 			wantInternet: agentsv1alpha1.False,
 		},
 		{
-			name:         "annotation mode stamps an empty policy and clears previous rules",
+			name:         "annotation mode stamps an empty policy when network is omitted",
 			annotations:  true,
 			wantPolicy:   map[string]string{agentsv1alpha1.AnnotationE2BNetwork: `{"network":{}}`},
 			wantInternet: agentsv1alpha1.True,
 		},
 		{
-			name:         "delivery without policy clears the old annotations",
+			name:         "annotation mode stamps an empty policy and clears previous rules",
+			policy:       &infra.SandboxNetworkConfig{},
+			annotations:  true,
+			wantPolicy:   map[string]string{agentsv1alpha1.AnnotationE2BNetwork: `{"network":{}}`},
+			wantInternet: agentsv1alpha1.True,
+		},
+		{
+			name:         "empty legacy policy clears the old annotations",
+			policy:       &infra.SandboxNetworkConfig{},
 			wantInternet: agentsv1alpha1.True,
 		},
 	}
@@ -572,7 +580,7 @@ func TestCreateNetworkPolicy(t *testing.T) {
 			if tt.profile != nil || tt.rules != nil {
 				security = &infra.SecurityProfileOptions{Profile: tt.profile, Rules: tt.rules}
 			}
-			policy, err := backend.prepareNetworkPolicy(&tt.policy, security)
+			policy, err := backend.prepareNetworkPolicy(tt.policy, security)
 			require.NoError(t, err)
 			sbx := AsSandbox(createTestSandboxWithDefaults("network-policy", "default"), nil)
 			sbx.Spec.Template = &corev1.PodTemplateSpec{}

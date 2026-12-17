@@ -185,7 +185,8 @@ type createNetworkPolicy struct {
 
 func (i *Infra) prepareNetworkPolicy(network *infra.SandboxNetworkConfig, security *infra.SecurityProfileOptions) (*createNetworkPolicy, error) {
 	if network == nil {
-		if security == nil {
+		// Annotation mode must record the backend even for an empty policy.
+		if security == nil && !i.networkPolicyAnnotations {
 			return nil, nil
 		}
 		network = &infra.SandboxNetworkConfig{}

@@ -611,22 +611,23 @@ func TestParseCreateSandboxRequest(t *testing.T) {
 		assert.Contains(t, apiErr.Message, "Unqualified metadata key")
 	})
 
-	t.Run("forbidden metadata key prefix", func(t *testing.T) {
-		// covers both blacklisted prefixes, including the reserved claim-method key
-		for _, key := range []string{v1alpha1.E2BPrefix + "custom-key", agentsv1alpha1.LabelSandboxClaimMethod} {
-			raw, err := json.Marshal(models.NewSandboxRequest{
+	for _, key := range []string{
+		v1alpha1.E2BPrefix + "custom-key", v1alpha1.LabelSandboxClaimMethod,
+		v1alpha1.AnnotationStorageAuth, v1alpha1.AnnotationTokenRefreshStatus,
+		models.E2BLabelPrefix + v1alpha1.AnnotationStorageAuth,
+		models.E2BLabelPrefix + v1alpha1.AnnotationTokenRefreshStatus,
+	} {
+		t.Run("forbidden metadata "+key, func(t *testing.T) {
+			req := NewRequest(t, nil, models.NewSandboxRequest{
 				TemplateID: "t1",
 				Metadata:   map[string]string{key: "v"},
-			})
-			require.NoError(t, err)
-
-			req := httptest.NewRequest(http.MethodPost, "/sandboxes", bytes.NewReader(raw))
+			}, nil, nil)
 			_, apiErr := ctrl.parseCreateSandboxRequest(req)
-			require.NotNil(t, apiErr, "key %s", key)
+			require.NotNil(t, apiErr)
 			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-			assert.Contains(t, apiErr.Message, "Forbidden metadata key")
-		}
-	})
+			assert.Contains(t, apiErr.Message, strings.TrimPrefix(key, models.E2BLabelPrefix))
+		})
+	}
 
 	t.Run("timeout defaults when omitted", func(t *testing.T) {
 		raw, err := json.Marshal(models.NewSandboxRequest{
@@ -1364,20 +1365,38 @@ func TestCreateSandbox_InvalidResourceOverrideReturns400(t *testing.T) {
 		Scope:     quotaspec.ScopeRunning,
 		Limit:     10,
 	}})
-	// A memory downscale is client input error and must map to HTTP 400,
-	// not 500, and must not lock or consume the pooled sandbox.
-	resp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
-		TemplateID: "invalid-override-tmpl",
-		Metadata: map[string]string{
-			models.ExtensionKeySkipInitRuntime:        v1alpha1.True,
-			models.ExtensionKeyClaimWithMemoryRequest: "128Mi",
+	for _, tt := range []struct {
+		name      string
+		metadata  map[string]string
+		wantError string
+	}{
+		{
+			name:      "memory downscale",
+			metadata:  map[string]string{models.ExtensionKeyClaimWithMemoryRequest: "128Mi"},
+			wantError: "downscale",
 		},
-	}, nil, user))
-
-	require.NotNil(t, apiErr)
-	assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-	assert.Contains(t, apiErr.Message, "downscale")
-	assert.Zero(t, resp.Code)
+		{
+			// Quantity.String() would turn 1000E into 1 before the backend comparison.
+			name: "large CPU request exceeds limit",
+			metadata: map[string]string{
+				models.ExtensionKeyClaimWithCPURequest: "1000E",
+				models.ExtensionKeyClaimWithCPULimit:   "1",
+			},
+			wantError: "target cpu request 1e21 must not exceed limit 1",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.metadata[models.ExtensionKeySkipInitRuntime] = v1alpha1.True
+			resp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+				TemplateID: "invalid-override-tmpl", Metadata: tt.metadata,
+			}, nil, user))
+			assert.Zero(t, fakeQuota.acquireCalls.Load())
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+			assert.Contains(t, apiErr.Message, tt.wantError)
+			assert.Zero(t, resp.Code)
+		})
+	}
 }
 
 func quotaLimitedUser(limits []quotaspec.QuotaLimit) *models.CreatedTeamAPIKey {

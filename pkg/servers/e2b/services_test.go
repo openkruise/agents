@@ -18,6 +18,7 @@ package e2b
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -29,9 +30,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/protoadapt"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -58,6 +62,7 @@ import (
 	"github.com/openkruise/agents/pkg/utils/csiutils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/timeout"
+	"github.com/openkruise/agents/proto/envd/process"
 	testutils "github.com/openkruise/agents/test/utils"
 )
 
@@ -97,7 +102,9 @@ func TestCreateSandbox(t *testing.T) {
 	defer teardown()
 
 	// Create test runtime server for InitRuntime
+	var command atomic.Pointer[process.ProcessConfig]
 	opts := testutils.TestRuntimeServerOptions{
+		OnStart: command.Store,
 		RunCommandResult: runtime.RunCommandResult{
 			PID:    1,
 			Exited: true,
@@ -107,6 +114,7 @@ func TestCreateSandbox(t *testing.T) {
 	server := testutils.NewTestRuntimeServer(opts)
 	defer server.Close()
 
+	const mountConfig = `[{"pvName":"test-csi-pv","mountPath":"/mnt/data","subPath":"team","readOnly":true,"attributes":{"region":"cn-hangzhou"}}]`
 	templateName := "test-template"
 	tests := []struct {
 		name        string
@@ -361,20 +369,36 @@ func TestCreateSandbox(t *testing.T) {
 			request: models.NewSandboxRequest{
 				TemplateID: templateName,
 				Metadata: map[string]string{
-					models.ExtensionKeyClaimWithCSIMount_VolumeName: "test-csi-pv",
-					models.ExtensionKeyClaimWithCSIMount_MountPoint: "/mnt/data",
-					models.ExtensionKeyClaimTimeout:                 "10", // CSI mount needs more time
+					models.ExtensionKeyClaimWithCSIMount_MountConfig: mountConfig,
+					models.ExtensionKeyClaimTimeout:                  "10", // CSI mount needs more time
 				},
 			},
 			setup: func(t *testing.T) {
+				command.Store(nil)
 				createTestCSIVolumes(t, controller, "test-csi-pv")
 				setStorageAuthHook(t, func(_ context.Context, _ ctrlclient.Client, mounts []v1alpha1.CSIMountConfig) (string, string, error) {
-					assert.Equal(t, []v1alpha1.CSIMountConfig{{PvName: "test-csi-pv", MountPath: "/mnt/data"}}, mounts)
+					assert.Equal(t, []v1alpha1.CSIMountConfig{{
+						PvName: "test-csi-pv", MountPath: "/mnt/data", SubPath: "team", ReadOnly: true,
+						Attributes: map[string]string{"region": "cn-hangzhou"},
+					}}, mounts)
 					return "provider.example/auth", "mount-scope", nil
 				})
 			},
 			postCheck: func(t *testing.T, resp *models.Sandbox) {
 				sbx := GetSandbox(t, resp.SandboxID, fc)
+				assert.JSONEq(t, mountConfig, sbx.Annotations[v1alpha1.AnnotationCSIVolumeConfig])
+				args := command.Load().GetArgs()
+				require.Len(t, args, 5)
+				require.Equal(t, []string{"mount", "--driver", "test-csi-driver", "--config"}, args[:4])
+				raw, err := base64.StdEncoding.DecodeString(args[4])
+				require.NoError(t, err)
+				publish := &csi.NodePublishVolumeRequest{}
+				require.NoError(t, proto.Unmarshal(raw, protoadapt.MessageV2Of(publish)))
+				assert.Equal(t, "/mnt/data", publish.TargetPath)
+				assert.True(t, publish.Readonly)
+				assert.Equal(t, "/team", publish.VolumeContext["path"])
+				assert.Equal(t, "cn-hangzhou", publish.VolumeContext["region"])
+
 				assert.Equal(t, "mount-scope", sbx.Annotations["provider.example/auth"])
 				assert.Equal(t, "mount-scope", resp.Metadata["provider.example/auth"])
 				filter := getListFilter(ListSandboxesRequest{Metadata: map[string]string{"provider.example/auth": "mount-scope"}})
