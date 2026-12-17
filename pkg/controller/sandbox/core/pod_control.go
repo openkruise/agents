@@ -223,28 +223,33 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		}
 	}
 
-	ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Create, box.Name)
-	// Trace the pod creation as a child span. No pod name attribute: the pod
-	// name always equals the sandbox name, which the Reconcile span carries.
+	// The expectation is keyed on the Pod's own name, which the informer will report
+	// back verbatim when the Pod arrives; deriving it from the Sandbox name would
+	// silently desynchronise the expectation for a Sandbox bound to a Pod it does not
+	// own by name.
+	ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Create, pod.Name)
+	// Trace the pod creation as a child span. No pod name attribute: the Reconcile
+	// span already identifies the Sandbox the Pod was created for.
 	ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerCreatePod)
 	err = c.Create(ctx, pod)
-	// AlreadyExists is an idempotent success here (the pod is already in the
-	// desired state), so normalize it at this call site; EndSpan itself is
-	// policy-neutral because AlreadyExists is a genuine failure elsewhere.
-	spanErr := err
-	if errors.IsAlreadyExists(spanErr) {
-		spanErr = nil
-	}
-	tracing.EndSpan(ctx, span, spanErr)
 	if err != nil {
-		ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, box.Name)
-		if !errors.IsAlreadyExists(err) {
-			klog.FromContext(ctx).Error(err, "create pod failed", "sandbox", klog.KObj(box))
-			// Emit Warning Event and set Ready condition to reflect the failure
-			// so that users can diagnose the root cause (e.g., invalid PVC, quota
-			// exceeded, etc.) without digging through controller logs.
-			c.recorder.Event(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxReadyReasonPodCreateFailed,
-				fmt.Sprintf("Failed to create pod: %v", err))
+		ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
+		if errors.IsAlreadyExists(err) {
+			// TODO: Handle same-name Pod creation conflicts. For now, temporarily
+			// treat AlreadyExists as idempotent success and ignore collisions with
+			// Pods owned by another Sandbox or a previous Sandbox generation.
+			err = nil
+		}
+	}
+	tracing.EndSpan(ctx, span, err)
+	if err != nil {
+		klog.FromContext(ctx).Error(err, "create pod failed", "sandbox", klog.KObj(box))
+		// Emit Warning Event and set Ready condition to reflect the failure
+		// so that users can diagnose the root cause (e.g., invalid PVC, quota
+		// exceeded, etc.) without digging through controller logs.
+		c.recorder.Event(box, corev1.EventTypeWarning, agentsv1alpha1.SandboxReadyReasonPodCreateFailed,
+			fmt.Sprintf("Failed to create pod: %v", err))
+		if args.NewStatus != nil {
 			utils.SetSandboxCondition(args.NewStatus, metav1.Condition{
 				Type:               string(agentsv1alpha1.SandboxConditionReady),
 				Status:             metav1.ConditionFalse,
@@ -252,8 +257,11 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 				Reason:             agentsv1alpha1.SandboxReadyReasonPodCreateFailed,
 				Message:            utils.TruncateConditionMessage(err.Error()),
 			})
-			return nil, err
 		}
+		return nil, err
+	}
+	if args.NewStatus != nil {
+		args.NewStatus.PodInfo.Name = pod.Name
 	}
 	kvs := []any{"sandbox", klog.KObj(box), "pod", klog.KObj(pod)}
 	if klog.V(5).Enabled() {

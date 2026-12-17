@@ -17,6 +17,7 @@ limitations under the License.
 package core
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -311,9 +312,12 @@ func (r *UpgradeControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureF
 		r.recordUpgradeEvent(box, corev1.EventTypeNormal, EventUpgradePodReplaced, "Pod replaced successfully, proceeding to PostUpgrade")
 
 		// Re-fetch the Pod after recreate upgrade, since the old pod object is stale (deleted and replaced).
+		// Use the name of the Pod that passed the readiness check in this reconcile: it can
+		// differ from the Sandbox name when the Sandbox is bound to an alternately named Pod.
+		podName := cmp.Or(newStatus.PodInfo.Name, agentsv1alpha1.PodNameFor(box))
 		var freshPod corev1.Pod
-		if err := r.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: box.Name}, &freshPod); err != nil {
-			logger.Error(err, "Failed to re-fetch pod after recreate upgrade")
+		if err := r.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: podName}, &freshPod); err != nil {
+			logger.Error(err, "Failed to re-fetch pod after recreate upgrade", "podName", podName)
 			return err
 		}
 		pod = &freshPod
@@ -456,15 +460,15 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 			return false, nil
 		}
 		// Delete pod
-		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Delete, box.Name)
+		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Delete, pod.Name)
 		var err error
 		if r.deletePodForUpgrade != nil {
 			err = r.deletePodForUpgrade(ctx, box, pod)
 		} else {
-			err = r.Delete(ctx, pod)
+			err = r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID})
 		}
 		if err != nil {
-			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Delete, box.Name)
+			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Delete, pod.Name)
 			if !errors.IsNotFound(err) {
 				logger.Error(err, "Failed to delete pod for upgrade")
 				return false, err

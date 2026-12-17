@@ -1241,6 +1241,19 @@ spec:
                     description: Labels contains pod important labels
                     type: object
                     x-kubernetes-map-type: granular
+                  name:
+                    description: |-
+                      Name is the name of the Pod currently serving this Sandbox.
+
+                      Status synchronization records the bound Pod's name here, even when the Pod
+                      is named after the Sandbox itself. An empty value means the controller has not
+                      yet recorded the binding, for example on a Sandbox that has never had a Pod
+                      observed; readers must use PodNameFor, which falls back to the Sandbox name,
+                      rather than reading this field directly so that the fallback stays in one
+                      place. The field exists so that a Sandbox can bind to a Pod whose name differs
+                      from the Sandbox name, since a Pod's name is immutable and such a binding
+                      cannot be expressed by renaming either object.
+                    type: string
                   nodeName:
                     description: NodeName indicates in which node this pod is scheduled.
                     type: string

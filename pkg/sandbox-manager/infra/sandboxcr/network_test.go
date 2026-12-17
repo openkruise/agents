@@ -1153,6 +1153,34 @@ func newPodGetErrClient(t *testing.T) ctrlclient.Client {
 	}).Build()
 }
 
+// TestTrafficPolicySelector_UsesBoundPodName verifies the selector inspects
+// the Pod bound to the Sandbox rather than a Pod carrying the Sandbox name.
+func TestTrafficPolicySelector_UsesBoundPodName(t *testing.T) {
+	sbx := createTestSandbox("selector-bound-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
+	sbx.UID = "selector-bound-uid"
+	sbx.Status.PodInfo.Name = "bound-pod"
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: sbx.Namespace,
+			Name:      sbx.Name,
+			Labels:    map[string]string{agentsv1alpha1.LabelSandboxName: sbx.Name},
+		}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: sbx.Namespace,
+			Name:      "bound-pod",
+			Labels:    map[string]string{agentsv1alpha1.LabelSandboxUID: string(sbx.UID)},
+		}},
+	).Build()
+
+	selector, err := (&Sandbox{Sandbox: sbx}).trafficPolicySelector(t.Context(), fc)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{agentsv1alpha1.LabelSandboxUID: string(sbx.UID)}, selector.MatchLabels)
+}
+
 // TestTrafficPolicySelector_PodGetError covers the non-NotFound branch: a pod
 // read that fails for any other reason must surface as an error rather than
 // silently falling back to a selector that may match nothing.

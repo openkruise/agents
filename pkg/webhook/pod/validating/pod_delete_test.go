@@ -251,6 +251,79 @@ func TestPodValidatingHandler_Handle(t *testing.T) {
 			expectAllow: false,
 		},
 		{
+			// The Sandbox is resolved through the ownerReference, not by assuming it
+			// shares the Pod's name. Deriving the key from the Pod name here would find
+			// no Sandbox and wrongly allow deletion of a live sandbox's Pod.
+			name: "sandbox pod named differently from its sandbox - should deny",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "donor-pod",
+					Namespace: "default",
+					Labels: map[string]string{
+						utils.PodLabelCreatedBy: utils.CreatedBySandbox,
+					},
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: agentsv1alpha1.SchemeGroupVersion.String(),
+							Kind:       "Sandbox",
+							Name:       "original-sandbox",
+							UID:        "test-uid",
+						},
+					},
+				},
+			},
+			sandbox: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "original-sandbox",
+					Namespace:         "default",
+					UID:               "test-uid",
+					CreationTimestamp: now,
+				},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxRunning,
+				},
+			},
+			operation:   admissionv1.Delete,
+			username:    "regular-user",
+			expectAllow: false,
+		},
+		{
+			// Mirror image of the case above: a Sandbox that merely shares the Pod's
+			// name is not its owner, so it must not protect the Pod from deletion.
+			name: "sandbox pod with unrelated sandbox sharing its name - should allow",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "donor-pod",
+					Namespace: "default",
+					Labels: map[string]string{
+						utils.PodLabelCreatedBy: utils.CreatedBySandbox,
+					},
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: agentsv1alpha1.SchemeGroupVersion.String(),
+							Kind:       "Sandbox",
+							Name:       "original-sandbox",
+							UID:        "test-uid",
+						},
+					},
+				},
+			},
+			sandbox: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "donor-pod",
+					Namespace:         "default",
+					UID:               "other-uid",
+					CreationTimestamp: now,
+				},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxRunning,
+				},
+			},
+			operation:   admissionv1.Delete,
+			username:    "regular-user",
+			expectAllow: true,
+		},
+		{
 			name: "sandbox pod owned by previous sandbox generation - should allow",
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{

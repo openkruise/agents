@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	_ "github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/utils"
@@ -1871,4 +1872,67 @@ func TestIsActivePodUpdate_ProbeConditions(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+// TestSandboxPodEventHandler_EnqueuesOwningSandbox checks the handlers end to end for a
+// Pod whose name differs from the Sandbox that owns it: the reconcile key must name the
+// Sandbox, because that is the object the reconciler loads.
+func TestSandboxPodEventHandler_EnqueuesOwningSandbox(t *testing.T) {
+	newDonorPod := func() *corev1.Pod {
+		pod := newAgentPod("donor-pod", "default")
+		pod.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion:         agentsv1alpha1.GroupVersion.String(),
+			Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
+			Name:               "original-sandbox",
+			UID:                "original-sandbox-uid",
+			Controller:         boolPtr(true),
+			BlockOwnerDeletion: boolPtr(true),
+		}}
+		return pod
+	}
+	wantKey := types.NamespacedName{Namespace: "default", Name: "original-sandbox"}
+
+	handler := &SandboxPodEventHandler{}
+
+	t.Run("Create", func(t *testing.T) {
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+		defer q.ShutDown()
+
+		handler.Create(context.Background(), event.TypedCreateEvent[client.Object]{Object: newDonorPod()}, q)
+
+		assert.Equal(t, 1, q.Len())
+		item, _ := q.Get()
+		defer q.Done(item)
+		assert.Equal(t, wantKey, item.NamespacedName)
+	})
+
+	t.Run("Update", func(t *testing.T) {
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+		defer q.ShutDown()
+
+		oldPod := newDonorPod()
+		newPod := newDonorPod()
+		// A phase change is what makes the update "active"; the key under test is
+		// independent of that decision.
+		newPod.Status.Phase = corev1.PodRunning
+
+		handler.Update(context.Background(), event.TypedUpdateEvent[client.Object]{ObjectOld: oldPod, ObjectNew: newPod}, q)
+
+		assert.Equal(t, 1, q.Len())
+		item, _ := q.Get()
+		defer q.Done(item)
+		assert.Equal(t, wantKey, item.NamespacedName)
+	})
+
+	t.Run("Delete", func(t *testing.T) {
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+		defer q.ShutDown()
+
+		handler.Delete(context.Background(), event.TypedDeleteEvent[client.Object]{Object: newDonorPod()}, q)
+
+		assert.Equal(t, 1, q.Len())
+		item, _ := q.Get()
+		defer q.Done(item)
+		assert.Equal(t, wantKey, item.NamespacedName)
+	})
 }

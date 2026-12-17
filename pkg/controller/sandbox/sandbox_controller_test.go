@@ -6765,6 +6765,111 @@ func TestReconcile_SandboxNotFoundCleanup(t *testing.T) {
 	}
 }
 
+func TestReconcile_StatusBoundPodOwnershipMismatch(t *testing.T) {
+	const (
+		namespace = "default"
+		boxName   = "test-sandbox"
+		podName   = "bound-pod"
+	)
+	ownerRefs := []struct {
+		name   string
+		owners []metav1.OwnerReference
+	}{
+		{
+			name: "foreign sandbox owner",
+			owners: []metav1.OwnerReference{{
+				APIVersion: agentsv1alpha1.SchemeGroupVersion.String(),
+				Kind:       agentsv1alpha1.SandboxControllerKind.Kind,
+				Name:       "other-sandbox",
+				UID:        types.UID("other-sandbox-uid"),
+				Controller: ptr.To(true),
+			}},
+		},
+		{
+			name: "previous sandbox generation",
+			owners: []metav1.OwnerReference{{
+				APIVersion: agentsv1alpha1.SchemeGroupVersion.String(),
+				Kind:       agentsv1alpha1.SandboxControllerKind.Kind,
+				Name:       boxName,
+				UID:        types.UID("old-sandbox-uid"),
+				Controller: ptr.To(true),
+			}},
+		},
+		{
+			name: "no controller owner",
+		},
+	}
+
+	for _, tt := range ownerRefs {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+			ctx := context.Background()
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       boxName,
+					Namespace:  namespace,
+					UID:        types.UID("sandbox-uid"),
+					Finalizers: []string{core.SandboxFinalizer},
+				},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase:   agentsv1alpha1.SandboxRunning,
+					PodInfo: agentsv1alpha1.PodInfo{Name: podName},
+				},
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            podName,
+					Namespace:       namespace,
+					UID:             types.UID("pod-uid"),
+					OwnerReferences: tt.owners,
+				},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
+			}
+			recorder := record.NewFakeRecorder(10)
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(&agentsv1alpha1.Sandbox{}, &corev1.Pod{}).
+				WithObjects(box, pod).
+				Build()
+			require.NoError(t, fakeClient.Delete(ctx, box))
+
+			rl := core.NewRateLimiter()
+			reconciler := &SandboxReconciler{
+				Client: fakeClient,
+				Scheme: scheme,
+				controls: core.NewSandboxControl(core.SandboxControlArgs{
+					Client:      fakeClient,
+					Recorder:    recorder,
+					RateLimiter: rl,
+					PodControl:  core.NewPodControl(fakeClient, recorder, core.GeneratePodFromSandbox),
+				}),
+				checkpointControl: core.NewCheckpointControl(fakeClient, recorder),
+				recorder:          recorder,
+				rateLimiter:       rl,
+				metricsCleanup:    &fakeEnqueuer{},
+			}
+
+			result, err := reconciler.Reconcile(ctx, ctrl.Request{
+				NamespacedName: types.NamespacedName{Namespace: namespace, Name: boxName},
+			})
+			require.NoError(t, err)
+			assert.Zero(t, result)
+
+			survivingPod := &corev1.Pod{}
+			require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: podName}, survivingPod))
+			assert.Equal(t, pod.UID, survivingPod.UID)
+			assert.Nil(t, survivingPod.DeletionTimestamp)
+
+			updatedBox := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: boxName}, updatedBox))
+			assert.Contains(t, updatedBox.Finalizers, core.SandboxFinalizer)
+		})
+	}
+}
+
 // TestReconcile_ScaleExpectationUnsatisfied tests the path where ScaleExpectation is not satisfied (L136-142).
 func TestReconcile_ScaleExpectationUnsatisfied(t *testing.T) {
 	scheme := runtime.NewScheme()

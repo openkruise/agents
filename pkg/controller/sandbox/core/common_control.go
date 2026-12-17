@@ -268,6 +268,10 @@ func defaultSyncStatusFromPod(
 	newStatus.NodeName = pod.Spec.NodeName
 	newStatus.SandboxIp = pod.Status.PodIP
 	newStatus.PodInfo = agentsv1alpha1.PodInfo{
+		// Recorded from the Pod rather than derived from the Sandbox name so that
+		// PodNameFor stays correct for a Sandbox bound to a Pod it does not own by
+		// name. For controller-created Pods the two are the same value.
+		Name:     pod.Name,
 		PodIP:    pod.Status.PodIP,
 		NodeName: pod.Spec.NodeName,
 		PodUID:   pod.UID,
@@ -461,7 +465,7 @@ func (r *commonControl) EnsureSandboxTerminated(ctx context.Context, args Ensure
 	}
 
 	ctx, deleteSpan := tracing.StartControllerSpan(ctx, tracing.SpanControllerDeletePod)
-	err = client.IgnoreNotFound(r.Delete(ctx, pod))
+	err = client.IgnoreNotFound(r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}))
 	tracing.EndSpan(ctx, deleteSpan, err)
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "delete pod failed", "sandbox", klog.KObj(box))

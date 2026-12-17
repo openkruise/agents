@@ -98,7 +98,9 @@ func ensureStopPaused(
 			// cannot adopt the terminating pod.
 			ScaleExpectation.ExpectScale(key, expectations.Delete, pod.Name)
 			// Keep the pause incomplete if deletion fails so a subsequent reconcile can retry.
-			err := cli.Delete(ctx, pod, &client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))})
+			err := cli.Delete(ctx, pod,
+				client.Preconditions{UID: &pod.UID},
+				&client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))})
 			if err != nil {
 				ScaleExpectation.ObserveScale(key, expectations.Delete, pod.Name)
 				if !errors.IsNotFound(err) {
@@ -198,18 +200,14 @@ func markResumeSucceeded(box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.
 
 // StaleSandboxPodOwner returns the UID of the Sandbox owner reference on pod
 // when it does not match the current sandbox, i.e. the pod is a leftover from
-// a previous sandbox generation with the same name (see issue #756).
+// a previous sandbox generation with the same name (see issue #756) or has been
+// adopted by another Sandbox.
 // Returns "", false when the pod is owned by the current sandbox or carries
 // no Sandbox owner reference.
 func StaleSandboxPodOwner(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) (types.UID, bool) {
-	for i := range pod.OwnerReferences {
-		ref := &pod.OwnerReferences[i]
-		if ref.Kind == "Sandbox" && ref.APIVersion == agentsv1alpha1.SchemeGroupVersion.String() {
-			if ref.UID == box.UID {
-				return "", false
-			}
-			return ref.UID, true
-		}
+	ref := utils.GetSandboxOwnerReference(pod)
+	if ref == nil || ref.UID == box.UID {
+		return "", false
 	}
-	return "", false
+	return ref.UID, true
 }

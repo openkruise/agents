@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -783,6 +784,32 @@ func TestEnsureStopPaused(t *testing.T) {
 	_ = agentsv1alpha1.AddToScheme(scheme)
 
 	now := metav1.Now()
+	const (
+		sandboxUID = types.UID("sandbox-uid")
+		podUID     = types.UID("pod-uid")
+	)
+	ownedPod := func(mutate func(*corev1.Pod)) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-sandbox",
+				Namespace: "default",
+				UID:       podUID,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
+					Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
+					Name:               "test-sandbox",
+					UID:                sandboxUID,
+					Controller:         ptr.To(true),
+					BlockOwnerDeletion: ptr.To(true),
+				}},
+			},
+		}
+		if mutate != nil {
+			mutate(pod)
+		}
+		return pod
+	}
+
 	tests := []struct {
 		name                  string
 		pod                   *corev1.Pod
@@ -790,6 +817,7 @@ func TestEnsureStopPaused(t *testing.T) {
 		deleteErr             error
 		wantErr               bool
 		wantDeleteCalls       int
+		wantDeleteUID         types.UID
 		wantPodGone           bool
 		waitForPodDeletion    bool
 		wantPaused            bool
@@ -817,14 +845,10 @@ func TestEnsureStopPaused(t *testing.T) {
 		{
 			name:               "pod terminating - wait without deleting",
 			waitForPodDeletion: true,
-			pod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-sandbox",
-					Namespace:         "default",
-					DeletionTimestamp: &now,
-					Finalizers:        []string{"test.io/finalizer"},
-				},
-			},
+			pod: ownedPod(func(p *corev1.Pod) {
+				p.DeletionTimestamp = &now
+				p.Finalizers = []string{"test.io/finalizer"}
+			}),
 			wantDeleteCalls: 0,
 			validate: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
 				cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPaused))
@@ -834,13 +858,12 @@ func TestEnsureStopPaused(t *testing.T) {
 			},
 		},
 		{
-			name:               "pod alive - delete issued",
-			waitForPodDeletion: true,
-			pod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
-			},
+			name:                  "pod alive - delete issued",
+			waitForPodDeletion:    true,
+			pod:                   ownedPod(nil),
 			seedPod:               true,
 			wantDeleteCalls:       1,
+			wantDeleteUID:         podUID,
 			wantPodGone:           true,
 			wantDeleteExpectation: true,
 			validate: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
@@ -853,59 +876,54 @@ func TestEnsureStopPaused(t *testing.T) {
 		{
 			name:               "pod missing from cluster - NotFound treated as success",
 			waitForPodDeletion: true,
-			pod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
-			},
-			wantDeleteCalls: 1,
+			pod:                ownedPod(nil),
+			wantDeleteCalls:    1,
+			wantDeleteUID:      podUID,
 		},
 		{
 			name:               "delete fails - error returned",
 			waitForPodDeletion: true,
-			pod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
-			},
-			seedPod:         true,
-			deleteErr:       fmt.Errorf("injected delete failure"),
-			wantErr:         true,
-			wantDeleteCalls: 1,
+			pod:                ownedPod(nil),
+			seedPod:            true,
+			deleteErr:          fmt.Errorf("injected delete failure"),
+			wantErr:            true,
+			wantDeleteCalls:    1,
+			wantDeleteUID:      podUID,
 		},
 		{
 			name: "delete accepted with pod still present - pause completes without waiting",
-			pod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", Finalizers: []string{"test.io/finalizer"}},
-			},
+			pod: ownedPod(func(p *corev1.Pod) {
+				p.Finalizers = []string{"test.io/finalizer"}
+			}),
 			seedPod:               true,
 			wantDeleteCalls:       1,
+			wantDeleteUID:         podUID,
 			wantPaused:            true,
 			wantDeleteExpectation: true,
 		},
 		{
 			name: "pod already deleting - pause completes without issuing another delete",
-			pod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-sandbox", Namespace: "default",
-					DeletionTimestamp: &now, Finalizers: []string{"test.io/finalizer"},
-				},
-			},
+			pod: ownedPod(func(p *corev1.Pod) {
+				p.DeletionTimestamp = &now
+				p.Finalizers = []string{"test.io/finalizer"}
+			}),
 			seedPod:    true,
 			wantPaused: true,
 		},
 		{
-			name: "delete fails - pause does not complete",
-			pod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
-			},
+			name:            "delete fails - pause does not complete",
+			pod:             ownedPod(nil),
 			seedPod:         true,
 			deleteErr:       fmt.Errorf("injected delete failure"),
 			wantErr:         true,
 			wantDeleteCalls: 1,
+			wantDeleteUID:   podUID,
 		},
 		{
-			name: "delete returns NotFound - pause completes",
-			pod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
-			},
+			name:            "delete returns NotFound - pause completes",
+			pod:             ownedPod(nil),
 			wantDeleteCalls: 1,
+			wantDeleteUID:   podUID,
 			wantPaused:      true,
 		},
 	}
@@ -913,10 +931,19 @@ func TestEnsureStopPaused(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			deleteCalls := 0
+			var deleteUID *types.UID
 			builder := fake.NewClientBuilder().WithScheme(scheme).
 				WithInterceptorFuncs(interceptor.Funcs{
 					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 						deleteCalls++
+						var deleteOpts client.DeleteOptions
+						for _, opt := range opts {
+							opt.ApplyToDelete(&deleteOpts)
+						}
+						deleteUID = nil
+						if deleteOpts.Preconditions != nil {
+							deleteUID = deleteOpts.Preconditions.UID
+						}
 						if tt.deleteErr != nil {
 							return tt.deleteErr
 						}
@@ -929,7 +956,7 @@ func TestEnsureStopPaused(t *testing.T) {
 			cli := builder.Build()
 
 			box := &agentsv1alpha1.Sandbox{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", UID: sandboxUID},
 			}
 			key := GetControllerKey(box)
 			ScaleExpectation.DeleteExpectations(key)
@@ -956,6 +983,9 @@ func TestEnsureStopPaused(t *testing.T) {
 			}
 			if deleteCalls != tt.wantDeleteCalls {
 				t.Errorf("Delete calls = %d, want %d", deleteCalls, tt.wantDeleteCalls)
+			}
+			if tt.wantDeleteUID != "" && (deleteUID == nil || *deleteUID != tt.wantDeleteUID) {
+				t.Errorf("Delete precondition UID = %v, want %s", deleteUID, tt.wantDeleteUID)
 			}
 			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 			if cond == nil {
