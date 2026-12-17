@@ -262,13 +262,8 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	}
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
 	if box.DeletionTimestamp.IsZero() && box.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf] != "" {
-		// The receiving Sandbox owns the transfer. Leave the donor untouched
-		// until that reconcile releases the lock or deletes the donor, unless
-		// the receiver is already gone and the lock would never be released.
-		if err := r.getControl(nil).ReleaseStaleReclaimDonorLock(ctx, box); err != nil {
-			return reconcile.Result{}, err
-		}
-		return reconcile.Result{}, nil
+		// Only the receiver may finish the transfer while its marker is present.
+		return reconcile.Result{}, core.ReleaseStaleReclaimDonorLock(ctx, r.Client, r.recorder, box)
 	}
 
 	// fetch pod

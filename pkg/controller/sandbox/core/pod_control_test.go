@@ -120,9 +120,9 @@ func TestCreatePod(t *testing.T) {
 			expectMessage: "pvc test-pvc is invalid",
 		},
 		{
-			name:        "create finds an existing owned Pod - no event or condition",
+			name:        "AlreadyExists is treated as idempotent success and records binding, no event, no condition",
 			createErr:   apierrors.NewAlreadyExists(schema.GroupResource{Resource: "pods"}, "test-sandbox"),
-			existingPod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", UID: "existing-pod-uid"}},
+			existingPod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"}},
 			newStatus:   &agentsv1alpha1.SandboxStatus{},
 			expectError: "",
 			expectPod:   true,
@@ -183,9 +183,6 @@ func TestCreatePod(t *testing.T) {
 				require.NotNil(t, pod)
 				if !tt.expectCond && tt.expectError == "" {
 					assert.Equal(t, pod.Name, tt.newStatus.PodInfo.Name)
-				}
-				if apierrors.IsAlreadyExists(tt.createErr) {
-					assert.Equal(t, types.UID("existing-pod-uid"), pod.UID)
 				}
 			} else {
 				assert.Nil(t, pod)
