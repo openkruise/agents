@@ -43,7 +43,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	"github.com/openkruise/agents/pkg/discovery"
-	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/pausedretention"
 	"github.com/openkruise/agents/pkg/sandboxroute"
@@ -146,7 +146,7 @@ type Enqueuer interface {
 // calloutReg is the external callout registry for the re-mount gate; nil
 // disables the gate (a stamped sandbox then fails its initialization).
 // syncRouteWithPeers is an optional active route sync callback; nil disables sync.
-func Add(mgr manager.Manager, metricsCleanup Enqueuer, runtimeTLSBundle *runtimeclient.TLSBundle, externalGateReg *externalgate.Registry, syncRouteWithPeers func(context.Context, sandboxroute.Route) error) error {
+func Add(mgr manager.Manager, metricsCleanup Enqueuer, runtimeTLSBundle *runtimeclient.TLSBundle, externalGateReg *externalhook.Registry, syncRouteWithPeers func(context.Context, sandboxroute.Route) error) error {
 	if !utilfeature.DefaultFeatureGate.Enabled(features.SandboxGate) || !discovery.DiscoverGVK(sandboxControllerKind) {
 		return nil
 	}

@@ -31,7 +31,7 @@ import (
 	"github.com/openkruise/agents/pkg/controller/sandboxupdateops"
 	"github.com/openkruise/agents/pkg/controller/securitytokenrefresh"
 	"github.com/openkruise/agents/pkg/controller/sessionservice"
-	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
 )
@@ -46,7 +46,7 @@ type Deps struct {
 	RuntimeTLSBundle *runtimeclient.TLSBundle
 	// Callout is the external callout registry for the sandbox re-mount gate.
 	// Nil disables the gate for the whole process.
-	ExternalGate *externalgate.Registry
+	ExternalGate *externalhook.Registry
 	// SyncRouteWithPeers is an optional route publishing callback; nil disables active sync.
 	SyncRouteWithPeers   func(context.Context, sandboxroute.Route) error
 	TemplateBuildTimeout time.Duration

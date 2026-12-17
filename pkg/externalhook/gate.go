@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package externalgate implements the neutral primitives of the sandbox
+// Package externalhook implements the neutral primitives of the sandbox
 // external gate: an adapter registry, an mTLS HTTP client, and the
 // synchronous invoke primitive that gates a sandbox operation (currently the
 // CSI re-mount after pod recreation) on an external service's approval.
@@ -23,7 +23,7 @@ limitations under the License.
 // objects, mounts, or controllers. Callers pass plain identity fields and an
 // adapter name; the registry maps the name to a service endpoint and TLS
 // material assembled at startup.
-package externalgate
+package externalhook
 
 import (
 	"bytes"

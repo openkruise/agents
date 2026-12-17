@@ -27,7 +27,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/externalhook"
 )
 
 func newStrategyClient(t *testing.T, objects ...interface{}) *adapterStrategy {
@@ -103,7 +103,7 @@ func TestAdapterStrategySecretData(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: "ns",
 				Name:      "allowed",
-				Labels:    map[string]string{externalgate.ExternalSecretRefAllowLabel: "true"},
+				Labels:    map[string]string{externalhook.ExternalSecretRefAllowLabel: "true"},
 			},
 			Data: map[string][]byte{"token": []byte("abc")},
 		}

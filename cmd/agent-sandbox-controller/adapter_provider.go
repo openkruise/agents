@@ -24,13 +24,13 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/externalhook"
 )
 
 // The allow-label enforced on referenced Secrets is the shared protocol var
-// externalgate.ExternalSecretRefAllowLabel (overridable per distribution).
+// externalhook.ExternalSecretRefAllowLabel (overridable per distribution).
 
-// adapterStrategy implements externalgate.Strategy over the tenant-cluster
+// adapterStrategy implements externalhook.Strategy over the tenant-cluster
 // client this controller already watches. Endpoint resolution therefore
 // works across the meta/tenant split: the meta cluster never needs a
 // concrete service address, only the tenant-side Endpoints the client reads.
@@ -38,7 +38,7 @@ type adapterStrategy struct {
 	client client.Client
 }
 
-var _ externalgate.Strategy = (*adapterStrategy)(nil)
+var _ externalhook.Strategy = (*adapterStrategy)(nil)
 
 func (s *adapterStrategy) ResolveEndpoints(ctx context.Context, namespace, name string) ([]string, error) {
 	var eps corev1.Endpoints
@@ -109,9 +109,9 @@ func (s *adapterStrategy) SecretData(ctx context.Context, namespace, name string
 	if err := s.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &secret); err != nil {
 		return nil, fmt.Errorf("get secret %s/%s: %w", namespace, name, err)
 	}
-	if secret.Labels == nil || secret.Labels[externalgate.ExternalSecretRefAllowLabel] != "true" {
+	if secret.Labels == nil || secret.Labels[externalhook.ExternalSecretRefAllowLabel] != "true" {
 		return nil, fmt.Errorf("secret %s/%s is not allowed for external service reference: missing %s=true label",
-			namespace, name, externalgate.ExternalSecretRefAllowLabel)
+			namespace, name, externalhook.ExternalSecretRefAllowLabel)
 	}
 	return secret.Data, nil
 }

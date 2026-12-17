@@ -44,7 +44,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
-	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/externalhook"
 )
 
 // TestInitializeExternalCalloutGate exercises the external webhook gate wiring
@@ -53,7 +53,7 @@ import (
 // an unavailable adapter or nil registry fails fast, a declined/failed
 // webhook stops initialization before any mount work, and an approval lets
 // the flow continue untouched. The external service is a plain HTTP test
-// server: mTLS transport behavior is covered in pkg/externalgate tests.
+// server: mTLS transport behavior is covered in pkg/externalhook tests.
 func TestInitializeExternalCalloutGate(t *testing.T) {
 	sch := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(sch))
@@ -179,14 +179,14 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			adapterName := tt.adapterName
 			if adapterName == "" {
-				adapterName = externalgate.DefaultAdapterName
+				adapterName = externalhook.DefaultAdapterName
 			}
 			var calls atomic.Int32
 			var mu sync.Mutex
-			var bodies []externalgate.Request
+			var bodies []externalhook.Request
 			srv, caPEM := newGateTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
-				var body externalgate.Request
+				var body externalhook.Request
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					w.WriteHeader(http.StatusBadRequest)
 					return
@@ -206,16 +206,16 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 				}
 			}))
 
-			var reg *externalgate.Registry
+			var reg *externalhook.Registry
 			if !tt.nilRegistry {
 				var err error
-				reg, err = externalgate.NewRegistry([]externalgate.Adapter{{
+				reg, err = externalhook.NewRegistry([]externalhook.Adapter{{
 					Name:       adapterName,
 					Endpoint:   srv.URL + "/api/v1/notify",
 					Timeout:    5 * time.Second,
 					CACertPEM:  caPEM,
 					ServerName: "127.0.0.1",
-				}}, externalgate.DefaultMaxInflight, externalgate.DefaultTimeout, nil)
+				}}, externalhook.DefaultMaxInflight, externalhook.DefaultTimeout, nil)
 				require.NoError(t, err)
 			}
 
@@ -237,7 +237,7 @@ func TestInitializeExternalCalloutGate(t *testing.T) {
 			}
 			assert.Equal(t, tt.expectCalls, calls.Load())
 			mu.Lock()
-			got := append([]externalgate.Request(nil), bodies...)
+			got := append([]externalhook.Request(nil), bodies...)
 			mu.Unlock()
 			for _, body := range got {
 				assert.Nil(t, body.Parameters, "parameters are protocol-reserved, not sent in phase 1")

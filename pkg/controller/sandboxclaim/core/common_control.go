@@ -39,7 +39,7 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/controller/sandboxset"
-	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/utils"
@@ -66,13 +66,13 @@ type commonControl struct {
 	runtimeTLSBundle *runtimeclient.TLSBundle
 	// callout is the external callout registry for the claim-time CSI mount
 	// gate; nil keeps legacy behavior for unstamped sandboxes.
-	externalGate *externalgate.Registry
+	externalGate *externalhook.Registry
 }
 
 var ErrInvalidClaimSpec = errors.New("invalid SandboxClaim spec")
 
 func NewCommonControl(c client.Client, recorder record.EventRecorder, cache cache.Provider,
-	runtimeTLSBundle *runtimeclient.TLSBundle, externalGateReg *externalgate.Registry) ClaimControl {
+	runtimeTLSBundle *runtimeclient.TLSBundle, externalGateReg *externalhook.Registry) ClaimControl {
 	// Note: sandboxClient and cache can be nil for unit tests
 	// In production, SetupWithManager always provides these dependencies
 
@@ -193,7 +193,7 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 			TransitionToCompleted(args.NewStatus, "InvalidClaimSpec", msg)
 			return NoRequeue(), nil
 		}
-		if errors.Is(err, externalgate.ErrRegistryNotConfigured) || errors.Is(err, externalgate.ErrAdapterNotFound) {
+		if errors.Is(err, externalhook.ErrRegistryNotConfigured) || errors.Is(err, externalhook.ErrAdapterNotFound) {
 			// Terminal configuration errors: retrying only consumes pool
 			// instances until ClaimTimeout. Complete with the real reason,
 			// retaining any instances the same batch already claimed.

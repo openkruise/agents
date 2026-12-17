@@ -43,7 +43,7 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
-	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
@@ -1501,7 +1501,7 @@ func TestPickAnAvailableSandbox_CandidateCompatibilityUsesCandidateSpec(t *testi
 		claimed, _, err := TryClaimSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache, make(chan struct{}, 1), nil)
 		require.Error(t, err)
 		assert.Nil(t, claimed)
-		assert.True(t, errors.Is(err, externalgate.ErrRegistryNotConfigured), "missing registry must be terminal")
+		assert.True(t, errors.Is(err, externalhook.ErrRegistryNotConfigured), "missing registry must be terminal")
 		var retriable RetriableError
 		assert.False(t, errors.As(err, &retriable), "configuration error must not be retriable")
 
@@ -1517,7 +1517,7 @@ func TestPickAnAvailableSandbox_CandidateCompatibilityUsesCandidateSpec(t *testi
 		CreateSandboxWithStatus(t, c, candidate)
 		waitPool(t, testInfra, 1)
 
-		reg, err := externalgate.NewRegistry([]externalgate.Adapter{{
+		reg, err := externalhook.NewRegistry([]externalhook.Adapter{{
 			Name: "other-adapter", Endpoint: "https://a.example.com/api",
 		}}, 1, time.Second, nil)
 		require.NoError(t, err)
@@ -1532,7 +1532,7 @@ func TestPickAnAvailableSandbox_CandidateCompatibilityUsesCandidateSpec(t *testi
 		claimed, _, err := TryClaimSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache, make(chan struct{}, 1), nil)
 		require.Error(t, err)
 		assert.Nil(t, claimed)
-		assert.True(t, errors.Is(err, externalgate.ErrAdapterNotFound), "unknown adapter must be terminal")
+		assert.True(t, errors.Is(err, externalhook.ErrAdapterNotFound), "unknown adapter must be terminal")
 
 		unchanged := &v1alpha1.Sandbox{}
 		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "stamped-no-adapter"}, unchanged))

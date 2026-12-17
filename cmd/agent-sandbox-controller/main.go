@@ -54,7 +54,7 @@ import (
 	"github.com/openkruise/agents/pkg/controller"
 	sandboxctrl "github.com/openkruise/agents/pkg/controller/sandbox"
 	"github.com/openkruise/agents/pkg/controller/sandboxmetricsgc"
-	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/peers"
 	"github.com/openkruise/agents/pkg/peersecurity"
@@ -166,10 +166,10 @@ func main() {
 			"(dynamicConfig form, TTL re-read). Fill as e.g. sandbox-system/external-sandbox-webhook-adapters:adapters.yaml. "+
 			"The referenced ConfigMap and Secrets are read through the controller's cluster client on every "+
 			"invocation. Used when --external-callout-config is empty.")
-	flag.Int64Var(&externalCalloutMaxInflight, "external-callout-max-inflight", externalgate.DefaultMaxInflight,
+	flag.Int64Var(&externalCalloutMaxInflight, "external-callout-max-inflight", externalhook.DefaultMaxInflight,
 		"Maximum in-flight external callout invocations across the controller. Bounds the reconcile "+
 			"workers a stampede of concurrent sandbox wakes can occupy.")
-	flag.DurationVar(&externalCalloutTimeout, "external-callout-timeout", externalgate.DefaultTimeout,
+	flag.DurationVar(&externalCalloutTimeout, "external-callout-timeout", externalhook.DefaultTimeout,
 		"Default deadline for a single external callout invocation; individual adapters may override it.")
 
 	flag.IntVar(&memberlistBindPort, "memberlist-bind-port", 7946, "Port for memberlist gossip; only used when SandboxRouteSync is enabled; non-positive values use the default.")
@@ -447,10 +447,10 @@ func main() {
 	// Load the external callout registry. A configured path must be loadable
 	// now, so a broken config or certificate mount fails fast instead of on
 	// the first gated sandbox re-mount.
-	var externalGateRegistry *externalgate.Registry
+	var externalGateRegistry *externalhook.Registry
 	if externalCalloutConfigPath != "" {
 		strategy := &adapterStrategy{client: mgr.GetClient()}
-		externalGateRegistry, err = externalgate.Load(externalCalloutConfigPath, externalCalloutMaxInflight, externalCalloutTimeout, strategy)
+		externalGateRegistry, err = externalhook.Load(externalCalloutConfigPath, externalCalloutMaxInflight, externalCalloutTimeout, strategy)
 		if err != nil {
 			setupLog.Error(err, "unable to load external callout registry", "path", externalCalloutConfigPath)
 			os.Exit(1)
@@ -463,14 +463,14 @@ func main() {
 				"configMapRef", ns+"/"+name+":"+key)
 		}
 	} else if externalCalloutDynamicConfig != "" {
-		ref, err := externalgate.ParseConfigMapRef(externalCalloutDynamicConfig)
+		ref, err := externalhook.ParseConfigMapRef(externalCalloutDynamicConfig)
 		if err != nil {
 			setupLog.Error(err, "invalid --external-callout-dynamic-configmap")
 			os.Exit(1)
 		}
 		strategy := &adapterStrategy{client: mgr.GetClient()}
-		externalGateRegistry, err = externalgate.LoadConfig(externalgate.Config{
-			DynamicConfig: &externalgate.DynamicConfigConfig{ConfigMapRef: *ref},
+		externalGateRegistry, err = externalhook.LoadConfig(externalhook.Config{
+			DynamicConfig: &externalhook.DynamicConfigConfig{ConfigMapRef: *ref},
 		}, externalCalloutMaxInflight, externalCalloutTimeout, strategy)
 		if err != nil {
 			setupLog.Error(err, "unable to load external callout registry", "configMapRef", externalCalloutDynamicConfig)
