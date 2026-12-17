@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package externalgate
+package main
 
 import (
 	"context"
@@ -23,27 +23,26 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/openkruise/agents/pkg/externalgate"
 )
 
-// ExternalSecretRefAllowLabel is the label a Secret must carry to be
-// referenced by the external gate config. K8sStrategy enforces it on every
-// Secret read, mirroring the platform's external-secret-service convention;
-// distributions with a different allow-list label override it at init time.
-var ExternalSecretRefAllowLabel = "agents.kruise.io/allow-external-secret-service-ref" // #nosec G101 -- a label key name, not a credential
+// The allow-label enforced on referenced Secrets is the shared protocol var
+// externalgate.ExternalSecretRefAllowLabel (overridable per distribution).
 
-// K8sStrategy implements Strategy over the tenant-cluster
+// adapterStrategy implements externalgate.Strategy over the tenant-cluster
 // client this controller already watches. Endpoint resolution therefore
 // works across the meta/tenant split: the meta cluster never needs a
 // concrete service address, only the tenant-side Endpoints the client reads.
-type K8sStrategy struct {
-	Reader client.Reader
+type adapterStrategy struct {
+	client client.Client
 }
 
-var _ Strategy = (*K8sStrategy)(nil)
+var _ externalgate.Strategy = (*adapterStrategy)(nil)
 
-func (s *K8sStrategy) ResolveEndpoints(ctx context.Context, namespace, name string) ([]string, error) {
+func (s *adapterStrategy) ResolveEndpoints(ctx context.Context, namespace, name string) ([]string, error) {
 	var eps corev1.Endpoints
-	if err := s.Reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &eps); err != nil {
+	if err := s.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &eps); err != nil {
 		return nil, fmt.Errorf("get endpoints %s/%s: %w", namespace, name, err)
 	}
 	seen := make(map[string]struct{})
@@ -66,9 +65,9 @@ func (s *K8sStrategy) ResolveEndpoints(ctx context.Context, namespace, name stri
 	return ips, nil
 }
 
-func (s *K8sStrategy) endpointSlices(ctx context.Context, namespace, name string) ([]string, error) {
+func (s *adapterStrategy) endpointSlices(ctx context.Context, namespace, name string) ([]string, error) {
 	var slices discoveryv1.EndpointSliceList
-	if err := s.Reader.List(ctx, &slices, client.InNamespace(namespace),
+	if err := s.client.List(ctx, &slices, client.InNamespace(namespace),
 		client.MatchingLabels{discoveryv1.LabelServiceName: name}); err != nil {
 		return nil, fmt.Errorf("list endpoint slices for service %s/%s: %w", namespace, name, err)
 	}
@@ -93,9 +92,9 @@ func (s *K8sStrategy) endpointSlices(ctx context.Context, namespace, name string
 	return ips, nil
 }
 
-func (s *K8sStrategy) ConfigMapData(ctx context.Context, namespace, name, key string) (string, error) {
+func (s *adapterStrategy) ConfigMapData(ctx context.Context, namespace, name, key string) (string, error) {
 	var cm corev1.ConfigMap
-	if err := s.Reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &cm); err != nil {
+	if err := s.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &cm); err != nil {
 		return "", fmt.Errorf("get configmap %s/%s: %w", namespace, name, err)
 	}
 	raw, ok := cm.Data[key]
@@ -105,14 +104,14 @@ func (s *K8sStrategy) ConfigMapData(ctx context.Context, namespace, name, key st
 	return raw, nil
 }
 
-func (s *K8sStrategy) SecretData(ctx context.Context, namespace, name string) (map[string][]byte, error) {
+func (s *adapterStrategy) SecretData(ctx context.Context, namespace, name string) (map[string][]byte, error) {
 	var secret corev1.Secret
-	if err := s.Reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &secret); err != nil {
+	if err := s.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &secret); err != nil {
 		return nil, fmt.Errorf("get secret %s/%s: %w", namespace, name, err)
 	}
-	if secret.Labels == nil || secret.Labels[ExternalSecretRefAllowLabel] != "true" {
+	if secret.Labels == nil || secret.Labels[externalgate.ExternalSecretRefAllowLabel] != "true" {
 		return nil, fmt.Errorf("secret %s/%s is not allowed for external service reference: missing %s=true label",
-			namespace, name, ExternalSecretRefAllowLabel)
+			namespace, name, externalgate.ExternalSecretRefAllowLabel)
 	}
 	return secret.Data, nil
 }

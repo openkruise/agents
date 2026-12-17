@@ -37,7 +37,6 @@ import (
 	"github.com/openkruise/agents/api/v1alpha1"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
-	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
@@ -87,7 +86,7 @@ func ValidateAndInitCheckpointOptions(opts infra.CreateCheckpointOptions) infra.
 	return opts
 }
 
-func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider, gate *externalgate.Registry) (cloned infra.Sandbox, metrics CloneAttemptMetrics, err error) {
+func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider) (cloned infra.Sandbox, metrics CloneAttemptMetrics, err error) {
 	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanInfraCloneSandbox,
 		attribute.String(tracing.AttrCloneCheckpointID, opts.CheckPointID),
 	)
@@ -200,14 +199,6 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 
 	// Step 5: re-init runtime
 	if metrics, err = cloneReInitRuntime(ctx, sbx, opts, initRuntimeOpts, metrics, rtOpts...); err != nil {
-		return
-	}
-
-	// Step 5.5: external gate. A trigger-stamped clone waits for the adapter's
-	// synchronous approval before tokens are delivered and CSI volumes mount —
-	// mirroring the claim flow. Configuration errors are terminal; approval
-	// failures are retriable.
-	if err = gateCloneDelivery(ctx, log, gate, sbx.Sandbox); err != nil {
 		return
 	}
 
@@ -513,20 +504,6 @@ func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandb
 		Namespace:   tmplCopy.Namespace,
 		Labels:      map[string]string{},
 		Annotations: map[string]string{},
-	}
-	// Propagate the platform-owned external callout gate from the template's
-	// Pod template — the same source pool materialization reads; the
-	// checkpoint flow builds the SandboxTemplate with an empty top-level
-	// metadata block, carrying the trigger only in Spec.Template. Both trigger
-	// keys are honored; the legacy external-callout key keeps pre-existing
-	// templates working on cloned sandboxes.
-	if tmplCopy.Spec.Template != nil {
-		podAnnotations := tmplCopy.Spec.Template.Annotations
-		if v, ok := podAnnotations[v1alpha1.AnnotationExternalSandboxWebhook]; ok {
-			meta.Annotations[v1alpha1.AnnotationExternalSandboxWebhook] = v
-		} else if v, ok := podAnnotations[v1alpha1.AnnotationExternalCallout]; ok {
-			meta.Annotations[v1alpha1.AnnotationExternalCallout] = v
-		}
 	}
 	switch {
 	case opts.Name != "":

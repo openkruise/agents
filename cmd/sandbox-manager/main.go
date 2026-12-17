@@ -39,7 +39,6 @@ import (
 
 	agentsclient "github.com/openkruise/agents/client"
 	"github.com/openkruise/agents/pkg/configreload"
-	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/peersecurity"
 	"github.com/openkruise/agents/pkg/sandbox-manager/clients"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
@@ -115,9 +114,6 @@ func main() {
 	var enableDeprecatedResponseMetrics bool
 	var shortSandboxIDPrefix string
 	var sysNs string
-	var externalCalloutDynamicConfig string
-	var externalCalloutMaxInflight int64
-	var externalCalloutTimeout time.Duration
 	var peerSelector string
 	var networkInterface string
 	var sandboxNamespace string
@@ -186,14 +182,6 @@ func main() {
 			"with Native E2B dynamic domains (<port>-<sandbox-id>.<domain>) keep the prefix at 44 characters or fewer so the DNS label stays valid; during mixed-version rollout keep it at 37 characters or fewer; the customized path is not subject to this DNS limit; "+
 			"use the same value on every sandbox-manager replica")
 	pflag.StringVar(&sysNs, "system-namespace", utils.DefaultSandboxDeployNamespace, "The namespace where the sandbox manager is running (required)")
-	pflag.StringVar(&externalCalloutDynamicConfig, "external-callout-dynamic-configmap", "",
-		"Tenant ConfigMap reference (namespace/name:key) holding the external callout adapter registry "+
-			"(dynamicConfig form, TTL re-read), gating claim and clone delivery for trigger-stamped sandboxes. "+
-			"Empty disables the gate; trigger-stamped claims/clones then fail closed.")
-	pflag.Int64Var(&externalCalloutMaxInflight, "external-callout-max-inflight", externalgate.DefaultMaxInflight,
-		"Maximum in-flight external callout invocations across the manager.")
-	pflag.DurationVar(&externalCalloutTimeout, "external-callout-timeout", externalgate.DefaultTimeout,
-		"Default deadline for a single external callout invocation; individual adapters may override it.")
 	pflag.StringVar(&peerSelector, "peer-selector", "", "Peer selector for sandbox manager (required)")
 	pflag.StringVar(&networkInterface, "network-interface", "", "Network interface whose single global-unicast address (IPv4 preferred, IPv6 otherwise) serves sandbox-cluster traffic")
 	pflag.StringVar(&sandboxNamespace, "sandbox-namespace", "", "Namespace to filter sandbox-related custom resources (Sandbox, SandboxSet, Checkpoint, SandboxTemplate, TrafficPolicy). Defaults to all.")
@@ -436,11 +424,6 @@ func main() {
 		klog.InfoS("runtime client TLS disabled, using the legacy plaintext runtime paths")
 	}
 
-	// Load the external callout registry. A configured reference must be
-	// parseable now so a broken config fails fast at startup.
-	externalGateRegistry := mustLoadExternalCalloutRegistry(
-		clientConfig, externalCalloutDynamicConfig, externalCalloutMaxInflight, externalCalloutTimeout)
-
 	var keyCfg *keys.Config
 	if e2bEnableAuth {
 		// Keep key storage enabled even with an empty admin key: a nil keyCfg
@@ -494,7 +477,6 @@ func main() {
 			EnableVolumeAPI:                 e2bEnableVolumeAPI,
 		},
 		RuntimeTLSBundle:  runtimeTLSBundle,
-		ExternalGate:      externalGateRegistry,
 		PeerSecurity:      peerSecurity,
 		ConfigSource:      configSource,
 		ReadyBeforeConfig: readyBeforeConfig && secretConfigRef != "",
@@ -509,30 +491,4 @@ func main() {
 	}
 	<-sandboxCtx.Done()
 	klog.Info("Sandbox controller stopped")
-}
-
-// mustLoadExternalCalloutRegistry assembles the gate registry from the
-// --external-callout-dynamic-configmap reference and exits on a broken
-// configuration. It returns nil when the gate is disabled.
-func mustLoadExternalCalloutRegistry(clientConfig *rest.Config, ref string, maxInflight int64, timeout time.Duration) *externalgate.Registry {
-	if ref == "" {
-		klog.InfoS("external callout gate disabled, no --external-callout-dynamic-configmap provided")
-		return nil
-	}
-	parsed, err := externalgate.ParseConfigMapRef(ref)
-	if err != nil {
-		klog.Fatalf("invalid --external-callout-dynamic-configmap: %v", err)
-	}
-	gateClient, err := ctrlclient.New(clientConfig, ctrlclient.Options{})
-	if err != nil {
-		klog.Fatalf("failed to build external callout strategy client: %v", err)
-	}
-	registry, err := externalgate.LoadConfig(externalgate.Config{
-		DynamicConfig: &externalgate.DynamicConfigConfig{ConfigMapRef: *parsed},
-	}, maxInflight, timeout, &externalgate.K8sStrategy{Reader: gateClient})
-	if err != nil {
-		klog.Fatalf("unable to load external callout registry: %v", err)
-	}
-	klog.InfoS("external callout gate enabled", "configMapRef", ref)
-	return registry
 }

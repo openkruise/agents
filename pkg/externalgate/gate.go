@@ -55,6 +55,13 @@ import (
 // init time; the upstream default is the neutral "default".
 var DefaultAdapterName = "default"
 
+// ExternalSecretRefAllowLabel is the label a Secret must carry to be
+// referenced by the external gate config. Strategy implementations enforce it
+// on every Secret read, mirroring the platform's external-secret-service
+// convention; distributions with a different allow-list label override it at
+// init time.
+var ExternalSecretRefAllowLabel = "agents.kruise.io/allow-external-secret-service-ref" // #nosec G101 -- a label key name, not a credential
+
 const (
 	// DefaultMaxInflight bounds concurrent callout invocations across the
 	// process, so a stampede of concurrent sandbox wakes cannot occupy every

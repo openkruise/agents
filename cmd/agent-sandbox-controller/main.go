@@ -449,7 +449,7 @@ func main() {
 	// the first gated sandbox re-mount.
 	var externalGateRegistry *externalgate.Registry
 	if externalCalloutConfigPath != "" {
-		strategy := &externalgate.K8sStrategy{Reader: mgr.GetClient()}
+		strategy := &adapterStrategy{client: mgr.GetClient()}
 		externalGateRegistry, err = externalgate.Load(externalCalloutConfigPath, externalCalloutMaxInflight, externalCalloutTimeout, strategy)
 		if err != nil {
 			setupLog.Error(err, "unable to load external callout registry", "path", externalCalloutConfigPath)
@@ -468,7 +468,7 @@ func main() {
 			setupLog.Error(err, "invalid --external-callout-dynamic-configmap")
 			os.Exit(1)
 		}
-		strategy := &externalgate.K8sStrategy{Reader: mgr.GetClient()}
+		strategy := &adapterStrategy{client: mgr.GetClient()}
 		externalGateRegistry, err = externalgate.LoadConfig(externalgate.Config{
 			DynamicConfig: &externalgate.DynamicConfigConfig{ConfigMapRef: *ref},
 		}, externalCalloutMaxInflight, externalCalloutTimeout, strategy)

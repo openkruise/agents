@@ -35,7 +35,6 @@ import (
 
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/configreload"
-	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/peers"
 	"github.com/openkruise/agents/pkg/peersecurity"
@@ -67,8 +66,6 @@ type GetInfraBuilderFunc func() (infra.Builder, error)
 type GetPeersFunc func() (peers.Peers, error)
 
 type SandboxManagerBuilder struct {
-	externalGate *externalgate.Registry
-
 	instance        *SandboxManager
 	opts            config.SandboxManagerOptions
 	buildInfraFunc  GetInfraBuilderFunc
@@ -129,8 +126,7 @@ func (b *SandboxManagerBuilder) WithSandboxInfra() *SandboxManagerBuilder {
 			WithCache(cache).
 			WithRouteReader(b.instance.proxy).
 			WithAPIReader(mgr.GetAPIReader()).
-			WithRuntimeTLSBundle(b.runtimeTLSBundle).
-			WithExternalGate(b.externalGate), nil
+			WithRuntimeTLSBundle(b.runtimeTLSBundle), nil
 	}
 	return b
 }
@@ -141,13 +137,6 @@ func (b *SandboxManagerBuilder) WithSandboxInfra() *SandboxManagerBuilder {
 // (the default) keeps every runtime call on the legacy plaintext paths.
 func (b *SandboxManagerBuilder) WithRuntimeTLSBundle(bundle *runtime.TLSBundle) *SandboxManagerBuilder {
 	b.runtimeTLSBundle = bundle
-	return b
-}
-
-// WithExternalGate supplies the external callout registry consulted by the
-// clone delivery path before tokens are delivered and CSI volumes mount.
-func (b *SandboxManagerBuilder) WithExternalGate(gate *externalgate.Registry) *SandboxManagerBuilder {
-	b.externalGate = gate
 	return b
 }
 

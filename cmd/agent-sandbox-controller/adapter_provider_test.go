@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package externalgate
+package main
 
 import (
 	"testing"
@@ -26,9 +26,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/openkruise/agents/pkg/externalgate"
 )
 
-func newStrategyClient(t *testing.T, objects ...interface{}) *K8sStrategy {
+func newStrategyClient(t *testing.T, objects ...interface{}) *adapterStrategy {
 	t.Helper()
 	builder := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme)
 	for _, obj := range objects {
@@ -43,10 +45,10 @@ func newStrategyClient(t *testing.T, objects ...interface{}) *K8sStrategy {
 			builder = builder.WithObjects(o)
 		}
 	}
-	return &K8sStrategy{Reader: builder.Build()}
+	return &adapterStrategy{client: builder.Build()}
 }
 
-func TestK8sStrategyResolveEndpoints(t *testing.T) {
+func TestAdapterStrategyResolveEndpoints(t *testing.T) {
 	t.Run("endpoints subsets deduplicated", func(t *testing.T) {
 		eps := &corev1.Endpoints{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "svc"},
@@ -95,13 +97,13 @@ func TestK8sStrategyResolveEndpoints(t *testing.T) {
 	})
 }
 
-func TestK8sStrategySecretData(t *testing.T) {
+func TestAdapterStrategySecretData(t *testing.T) {
 	t.Run("allowed secret returns data", func(t *testing.T) {
 		secret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: "ns",
 				Name:      "allowed",
-				Labels:    map[string]string{ExternalSecretRefAllowLabel: "true"},
+				Labels:    map[string]string{externalgate.ExternalSecretRefAllowLabel: "true"},
 			},
 			Data: map[string][]byte{"token": []byte("abc")},
 		}
@@ -130,7 +132,7 @@ func TestK8sStrategySecretData(t *testing.T) {
 	})
 }
 
-func TestK8sStrategyConfigMapData(t *testing.T) {
+func TestAdapterStrategyConfigMapData(t *testing.T) {
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "reg"},
 		Data:       map[string]string{"adapters.yaml": "adapters: []"},
