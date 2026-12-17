@@ -21,7 +21,9 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/klog/v2"
 
+	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
 
@@ -30,6 +32,7 @@ import (
 type VolumeInfo struct {
 	Name     string
 	VolumeID string
+	Owner    string
 }
 
 // CreateVolumeOptions carries a volume create request in manager-owned terms
@@ -58,7 +61,7 @@ func (m *SandboxManager) CreateVolume(ctx context.Context, opts CreateVolumeOpti
 	if err != nil {
 		return nil, err
 	}
-	return &VolumeInfo{Name: info.Name, VolumeID: info.VolumeID}, nil
+	return &VolumeInfo{Name: info.Name, VolumeID: info.VolumeID, Owner: info.Owner}, nil
 }
 
 // ListVolumes lists the caller's volumes through Infra.
@@ -72,24 +75,34 @@ func (m *SandboxManager) ListVolumes(ctx context.Context, namespace, userID stri
 	}
 	volumes := make([]VolumeInfo, 0, len(infos))
 	for _, info := range infos {
-		volumes = append(volumes, VolumeInfo{Name: info.Name, VolumeID: info.VolumeID})
+		volumes = append(volumes, VolumeInfo{Name: info.Name, VolumeID: info.VolumeID, Owner: info.Owner})
 	}
 	return volumes, nil
 }
 
-// GetVolume resolves a volume by its ID through Infra. userID is the caller:
-// a foreign-owned volume yields a nil result with no error, and the denial is
-// logged by Infra.
 func (m *SandboxManager) GetVolume(ctx context.Context, namespace, volumeID, userID string) (*VolumeInfo, error) {
 	info, err := m.infra.GetVolume(ctx, infra.GetVolumeOptions{
 		Namespace: namespace,
 		VolumeID:  volumeID,
 		UserID:    userID,
 	})
-	if err != nil || info == nil {
+	if info == nil {
 		return nil, err
 	}
-	return &VolumeInfo{Name: info.Name, VolumeID: info.VolumeID}, nil
+	return &VolumeInfo{Name: info.Name, VolumeID: info.VolumeID, Owner: info.Owner}, err
+}
+
+func (m *SandboxManager) ValidateVolumeMountOwners(ctx context.Context, volumeIDs []string, userID string) error {
+	for _, volumeID := range volumeIDs {
+		if _, err := m.GetVolume(ctx, "", volumeID, userID); err != nil {
+			if managererrors.GetErrCode(err) == managererrors.ErrorNotFound {
+				return managererrors.NewError(managererrors.ErrorBadRequest, "volume %q not found", volumeID)
+			}
+			klog.FromContext(ctx).Error(err, "Failed to validate CSI volume ownership", "volumeID", volumeID)
+			return managererrors.WrapError(managererrors.ErrorInternal, err, "Failed to validate CSI volume ownership")
+		}
+	}
+	return nil
 }
 
 // DeleteVolume deletes a volume through Infra.

@@ -38,6 +38,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -1285,6 +1286,305 @@ func TestMergeVolumeMounts(t *testing.T) {
 	}
 }
 
+func TestValidateCSIMountOwners(t *testing.T) {
+	controller, fc, teardown := Setup(t)
+	defer teardown()
+	user, err := controller.keys.CreateKey(t.Context(), adminTestUser(), keys.CreateKeyOptions{Name: "test-user"})
+	require.NoError(t, err)
+	refreshKeyStorageForTest(t, controller)
+	foreignOwner := uuid.New().String()
+	for _, volume := range []struct {
+		name      string
+		namespace string
+		volumeID  string
+		owner     *string
+	}{
+		{name: "owned", namespace: "sandbox-system", volumeID: "pv-owned", owner: ptr.To(user.ID.String())},
+		{name: "foreign", namespace: "sandbox-system", volumeID: "pv-foreign", owner: &foreignOwner},
+		{name: "unowned", namespace: "sandbox-system", volumeID: "pv-unowned"},
+		{name: "empty-owner", namespace: "sandbox-system", volumeID: "pv-empty-owner", owner: ptr.To("")},
+		{name: "key-value-owner", namespace: "sandbox-system", volumeID: "pv-key-value-owner", owner: &user.Key},
+		{name: "admin-owned", namespace: "sandbox-system", volumeID: "pv-admin-owned", owner: ptr.To(keys.AdminKeyID.String())},
+		{name: "owned", namespace: "other-team", volumeID: "pv-owned-other-team", owner: ptr.To(user.ID.String())},
+		{name: "foreign", namespace: "other-team", volumeID: "pv-foreign-other-team", owner: &foreignOwner},
+	} {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: volume.name, Namespace: volume.namespace},
+			Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: volume.volumeID},
+			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		if volume.owner != nil {
+			pvc.Annotations = map[string]string{v1alpha1.AnnotationOwner: *volume.owner}
+		}
+		require.NoError(t, fc.Create(t.Context(), pvc))
+		pv := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: volume.volumeID},
+			Spec: corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{
+				Namespace: pvc.Namespace, Name: pvc.Name, UID: pvc.UID,
+			}},
+		}
+		require.NoError(t, fc.Create(t.Context(), pv))
+	}
+	require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-standalone"},
+	}))
+	for idx := range 2 {
+		require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: fmt.Sprintf("foreign-duplicate-%d", idx), Namespace: "sandbox-system",
+				Annotations: map[string]string{v1alpha1.AnnotationOwner: foreignOwner},
+			},
+			Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-foreign-ambiguous"},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}))
+	}
+
+	for _, tt := range []struct {
+		name         string
+		volumeIDs    []string
+		volumeMounts []models.VolumeMount
+		errorCode    int
+		expectError  string
+	}{
+		{name: "no mounts"},
+		{name: "owner matches key ID", volumeIDs: []string{"pv-owned"}},
+		{name: "no owner annotation", volumeIDs: []string{"pv-unowned"}},
+		{name: "empty owner annotation", volumeIDs: []string{"pv-empty-owner"}},
+		{name: "raw PV without PVC", volumeIDs: []string{"pv-standalone"}, errorCode: http.StatusBadRequest, expectError: `volume "pv-standalone" not found`},
+		{name: "missing volume", volumeIDs: []string{"pv-missing"}, errorCode: http.StatusBadRequest, expectError: `volume "pv-missing" not found`},
+		{name: "owner matches in another namespace", volumeIDs: []string{"pv-owned-other-team"}},
+		{name: "foreign owner", volumeIDs: []string{"pv-foreign"}, errorCode: http.StatusBadRequest, expectError: `volume "pv-foreign" not found`},
+		{name: "all foreign PVCs hide ambiguous binding", volumeIDs: []string{"pv-foreign-ambiguous"}, errorCode: http.StatusBadRequest, expectError: `volume "pv-foreign-ambiguous" not found`},
+		{name: "owner must match key ID not key value", volumeIDs: []string{"pv-key-value-owner"}, errorCode: http.StatusBadRequest, expectError: `volume "pv-key-value-owner" not found`},
+		{name: "admin-owned volume has no exemption", volumeIDs: []string{"pv-admin-owned"}, errorCode: http.StatusBadRequest, expectError: `volume "pv-admin-owned" not found`},
+		{name: "foreign owner in another namespace", volumeIDs: []string{"pv-foreign-other-team"}, errorCode: http.StatusBadRequest, expectError: `volume "pv-foreign-other-team" not found`},
+		{name: "all mounts are checked", volumeIDs: []string{"pv-unowned", "pv-owned", "pv-foreign"}, errorCode: http.StatusBadRequest, expectError: `volume "pv-foreign" not found`},
+		{
+			name: "metadata cannot override an owned volume with a foreign volume", volumeIDs: []string{"pv-foreign"},
+			volumeMounts: []models.VolumeMount{{Name: "owned", Path: "/data-0"}},
+			errorCode:    http.StatusBadRequest, expectError: `volume "pv-foreign" not found`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mounts := make([]v1alpha1.CSIMountConfig, 0, len(tt.volumeIDs))
+			for idx, volumeID := range tt.volumeIDs {
+				mounts = append(mounts, v1alpha1.CSIMountConfig{PvName: volumeID, MountPath: fmt.Sprintf("/data-%d", idx)})
+			}
+			raw, err := json.Marshal(mounts)
+			require.NoError(t, err)
+			request := models.NewSandboxRequest{
+				TemplateID:   "test-template",
+				VolumeMounts: tt.volumeMounts,
+				Metadata:     map[string]string{models.ExtensionKeyClaimWithCSIMount_MountConfig: string(raw)},
+			}
+			parsed, apiErr := controller.parseCreateSandboxRequest(NewRequest(t, nil, request, nil, user))
+			require.Nil(t, apiErr)
+			require.Nil(t, controller.mergeVolumeMounts(t.Context(), &parsed, user))
+			ownerErr := controller.manager.ValidateVolumeMountOwners(t.Context(), tt.volumeIDs, user.ID.String())
+			if ownerErr != nil {
+				apiErr = mapInfraErrorToApiError(ownerErr)
+			}
+			if tt.expectError == "" {
+				require.Nil(t, apiErr)
+				assert.Equal(t, mounts, parsed.Extensions.CSIMount.MountConfigs)
+				return
+			}
+			require.NotNil(t, apiErr)
+			assert.Equal(t, tt.errorCode, apiErr.Code)
+			assert.Contains(t, apiErr.Message, tt.expectError)
+
+			req := NewRequest(t, nil, request, nil, user)
+			req.Method = http.MethodPost
+			req.URL.Path = "/sandboxes"
+			req.Header.Set(models.HeaderApiKey, user.Key)
+			ctx, checkErr := controller.CheckApiKey(req.Context(), req)
+			require.Nil(t, checkErr)
+			_, createErr := controller.CreateSandbox(req.WithContext(ctx))
+			require.NotNil(t, createErr)
+			assert.Equal(t, apiErr, createErr)
+		})
+	}
+	sandboxes := &v1alpha1.SandboxList{}
+	require.NoError(t, fc.List(t.Context(), sandboxes))
+	assert.Empty(t, sandboxes.Items)
+}
+
+func TestCreateSandboxCSIMountFilteredPVC(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		scope     cache.CacheScope
+		namespace string
+	}{
+		{name: "namespace filter", scope: cache.CacheScope{SandboxNamespace: "sandbox-system"}, namespace: "other-team"},
+		{name: "label filter", scope: cache.CacheScope{SandboxLabelSelector: "pool=test"}, namespace: "sandbox-system"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, fc, teardown := setupWithInfraCache(t, nil, false, func(p cache.Provider) cache.Provider {
+				byObject, err := cache.BuildCacheConfig(tt.scope)
+				require.NoError(t, err)
+				for obj, cfg := range byObject {
+					if _, ok := obj.(*corev1.PersistentVolumeClaim); !ok {
+						continue
+					}
+					visible := func(obj ctrlclient.Object) bool {
+						if cfg.Namespaces != nil {
+							if _, ok := cfg.Namespaces[obj.GetNamespace()]; !ok {
+								return false
+							}
+						}
+						return cfg.Label == nil || cfg.Label.Matches(labels.Set(obj.GetLabels()))
+					}
+					filtered := interceptor.NewClient(p.GetClient().(ctrlclient.WithWatch), interceptor.Funcs{
+						Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+							if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && cfg.Namespaces != nil {
+								if _, watched := cfg.Namespaces[key.Namespace]; !watched {
+									return fmt.Errorf("unable to get: %v because of unknown namespace for the cache", key)
+								}
+							}
+							if err := c.Get(ctx, key, obj, opts...); err != nil {
+								return err
+							}
+							if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && !visible(obj) {
+								return apierrors.NewNotFound(corev1.Resource("persistentvolumeclaims"), key.Name)
+							}
+							return nil
+						},
+						List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+							if err := c.List(ctx, list, opts...); err != nil {
+								return err
+							}
+							if pvcs, ok := list.(*corev1.PersistentVolumeClaimList); ok {
+								items := pvcs.Items[:0]
+								for idx := range pvcs.Items {
+									if visible(&pvcs.Items[idx]) {
+										items = append(items, pvcs.Items[idx])
+									}
+								}
+								pvcs.Items = items
+							}
+							return nil
+						},
+					})
+					return &listFailingCacheProvider{Provider: p, client: filtered}
+				}
+				t.Fatal("PVC cache configuration not found")
+				return p
+			})
+			defer teardown()
+
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "foreign", Namespace: tt.namespace,
+					Annotations: map[string]string{v1alpha1.AnnotationOwner: uuid.New().String()},
+				},
+				Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-foreign"},
+				Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+			}
+			require.NoError(t, fc.Create(t.Context(), pvc))
+			require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pv-foreign"},
+				Spec: corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{
+					Namespace: pvc.Namespace, Name: pvc.Name, UID: pvc.UID,
+				}},
+			}))
+			request := models.NewSandboxRequest{
+				TemplateID: "test-template",
+				Metadata: map[string]string{
+					models.ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"pv-foreign","mountPath":"/data"}]`,
+				},
+			}
+			instance := controller.manager.GetInfra().(*sandboxcr.Infra)
+			var apiReads int
+			var readErr error
+			instance.APIReader = interceptor.NewClient(fc.(ctrlclient.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+					assert.IsType(t, &corev1.PersistentVolumeClaim{}, obj)
+					assert.Equal(t, ctrlclient.ObjectKeyFromObject(pvc), key)
+					apiReads++
+					if readErr != nil {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				List: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectList, ...ctrlclient.ListOption) error {
+					t.Fatal("unexpected APIReader.List")
+					return nil
+				},
+			})
+			user := adminTestUser()
+			for _, tc := range []struct {
+				name      string
+				owner     string
+				readErr   error
+				claimUID  types.UID
+				prebound  bool
+				errorCode int
+			}{
+				{name: "foreign owner is rejected", owner: uuid.New().String(), errorCode: http.StatusBadRequest},
+				{name: "foreign prebound claim is rejected", owner: uuid.New().String(), prebound: true, errorCode: http.StatusBadRequest},
+				{name: "matching owner is returned", owner: user.ID.String()},
+				{name: "matching prebound claim is rejected", owner: user.ID.String(), prebound: true, errorCode: http.StatusBadRequest},
+				{name: "unowned volume is allowed"},
+				{name: "read failure rejects creation", owner: user.ID.String(), readErr: apierrors.NewInternalError(fmt.Errorf("injected PVC read failure")), errorCode: http.StatusInternalServerError},
+				{name: "inconsistent binding rejects creation", owner: user.ID.String(), claimUID: "previous-claim", errorCode: http.StatusInternalServerError},
+				{name: "foreign owner is denied before inconsistent binding", owner: uuid.New().String(), claimUID: "previous-claim", errorCode: http.StatusBadRequest},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					pvc.Annotations = map[string]string{v1alpha1.AnnotationOwner: tc.owner}
+					pvc.Spec.VolumeName = "pv-foreign"
+					pvc.Status.Phase = corev1.ClaimBound
+					if tc.prebound {
+						pvc.Spec.VolumeName = ""
+						pvc.Status.Phase = corev1.ClaimPending
+					}
+					require.NoError(t, fc.Update(t.Context(), pvc))
+					pv := &corev1.PersistentVolume{}
+					require.NoError(t, fc.Get(t.Context(), ctrlclient.ObjectKey{Name: "pv-foreign"}, pv))
+					pv.Spec.ClaimRef.UID = pvc.UID
+					if tc.claimUID != "" {
+						pv.Spec.ClaimRef.UID = tc.claimUID
+					}
+					require.NoError(t, fc.Update(t.Context(), pv))
+					apiReads, readErr = 0, tc.readErr
+					volume, err := controller.manager.GetVolume(t.Context(), "", "pv-foreign", user.ID.String())
+					assert.Equal(t, 1, apiReads)
+					foreign := tc.owner != "" && tc.owner != user.ID.String()
+					if tc.readErr != nil || tc.claimUID != "" || tc.prebound || foreign {
+						require.Error(t, err)
+					} else {
+						require.NoError(t, err)
+					}
+					if tc.readErr == nil && !foreign {
+						require.NotNil(t, volume)
+						assert.Equal(t, tc.owner, volume.Owner)
+					} else {
+						assert.Nil(t, volume)
+					}
+					req := NewRequest(t, nil, request, nil, user)
+					req.Method = http.MethodPost
+					req.URL.Path = "/sandboxes"
+					req.Header.Set(models.HeaderApiKey, user.Key)
+					ctx, apiErr := controller.CheckApiKey(req.Context(), req)
+					require.Nil(t, apiErr)
+					if tc.errorCode == 0 {
+						require.NoError(t, controller.manager.ValidateVolumeMountOwners(t.Context(), []string{"pv-foreign"}, user.ID.String()))
+					} else {
+						_, apiErr = controller.CreateSandbox(req.WithContext(ctx))
+						require.NotNil(t, apiErr)
+						assert.Equal(t, tc.errorCode, apiErr.Code)
+						if tc.errorCode == http.StatusBadRequest {
+							assert.Contains(t, apiErr.Message, `volume "pv-foreign" not found`)
+						} else {
+							assert.Contains(t, apiErr.Message, "Failed to validate CSI volume ownership")
+						}
+					}
+					assert.Equal(t, 2, apiReads)
+				})
+			}
+		})
+	}
+}
+
 // listFailingCacheProvider overrides only GetClient so Infra reads hit the
 // injected client while every other cache behavior stays real.
 type listFailingCacheProvider struct {
@@ -1297,6 +1597,12 @@ func (p *listFailingCacheProvider) GetClient() ctrlclient.Client { return p.clie
 func TestMergeVolumeMountsListVolumesError(t *testing.T) {
 	controller, _, teardown := setupWithInfraCache(t, nil, false, func(p cache.Provider) cache.Provider {
 		failingClient := interceptor.NewClient(p.GetClient().(ctrlclient.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+				if _, ok := obj.(*corev1.PersistentVolume); ok {
+					return apierrors.NewInternalError(fmt.Errorf("injected PV read failure"))
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
 			List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
 				if _, ok := list.(*corev1.PersistentVolumeClaimList); ok {
 					return apierrors.NewInternalError(fmt.Errorf("injected PVC list failure"))
@@ -1320,6 +1626,25 @@ func TestMergeVolumeMountsListVolumesError(t *testing.T) {
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
 	assert.Contains(t, apiErr.Message, "Failed to list volumes")
+
+	t.Run("CSI ownership lookup failure rejects creation", func(t *testing.T) {
+		request := models.NewSandboxRequest{
+			TemplateID: "test-template",
+			Metadata: map[string]string{
+				models.ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"test-pv","mountPath":"/data"}]`,
+			},
+		}
+		req := NewRequest(t, nil, request, nil, user)
+		req.Method = http.MethodPost
+		req.URL.Path = "/sandboxes"
+		req.Header.Set(models.HeaderApiKey, user.Key)
+		ctx, apiErr := controller.CheckApiKey(req.Context(), req)
+		require.Nil(t, apiErr)
+		_, apiErr = controller.CreateSandbox(req.WithContext(ctx))
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+		assert.Contains(t, apiErr.Message, "Failed to validate CSI volume ownership")
+	})
 }
 
 func TestBasicSandboxCreateModifier(t *testing.T) {

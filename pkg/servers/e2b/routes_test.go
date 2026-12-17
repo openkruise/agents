@@ -738,6 +738,92 @@ func TestValidateTeamNamespace(t *testing.T) {
 	})
 }
 
+func TestCheckApiKey_CreateDoesNotValidateVolumeOwnership(t *testing.T) {
+	controller, fc, teardown := Setup(t)
+	defer teardown()
+	for _, volume := range []struct {
+		name     string
+		owner    string
+		prebound bool
+	}{
+		{name: "owned", owner: keys.AdminKeyID.String()},
+		{name: "foreign", owner: uuid.NewString()},
+		{name: "foreign-pending", owner: uuid.NewString(), prebound: true},
+	} {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: volume.name, Namespace: "sandbox-system",
+				Annotations: map[string]string{v1alpha1.AnnotationOwner: volume.owner},
+			},
+			Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-" + volume.name},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		if volume.prebound {
+			pvc.Spec.VolumeName = ""
+			pvc.Status.Phase = corev1.ClaimPending
+		}
+		require.NoError(t, fc.Create(t.Context(), pvc))
+		require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-" + volume.name},
+			Spec: corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{
+				Namespace: pvc.Namespace, Name: pvc.Name, UID: pvc.UID,
+			}},
+		}))
+	}
+	require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-standalone"}}))
+	require.NoError(t, fc.Create(t.Context(), &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "volume-template", Namespace: "sandbox-system"}}))
+	for _, path := range []string{"/sandboxes", "/v2/sandboxes", adapters.CustomPrefix + "/api/sandboxes", adapters.CustomPrefix + "/api/v2/sandboxes", "/sandboxes/"} {
+		for _, tt := range []struct {
+			name     string
+			volumeID string
+			denied   bool
+		}{
+			{name: "owned", volumeID: "pv-owned"},
+			{name: "bare PV", volumeID: "pv-standalone", denied: true},
+			{name: "missing volume", volumeID: "pv-missing", denied: true},
+			{name: "foreign", volumeID: "pv-foreign", denied: true},
+			{name: "foreign prebound", volumeID: "pv-foreign-pending", denied: true},
+		} {
+			t.Run(path+"/"+tt.name, func(t *testing.T) {
+				request := models.NewSandboxRequest{
+					TemplateID: "volume-template",
+					Metadata: map[string]string{
+						models.ExtensionKeySandboxName:                   "new-sandbox",
+						models.ExtensionKeyClaimWithCSIMount_MountConfig: fmt.Sprintf(`[{"pvName":%q,"mountPath":"/data"}]`, tt.volumeID),
+					},
+				}
+				req := NewRequest(t, nil, request, nil, adminTestUser())
+				req.Method = http.MethodPost
+				req.URL.Path = path
+				req.Header.Set(models.HeaderApiKey, InitKey)
+				ctx, apiErr := controller.CheckApiKey(req.Context(), req)
+				require.Nil(t, apiErr)
+				_, apiErr = controller.CreateSandbox(req.WithContext(ctx))
+				require.NotNil(t, apiErr)
+				if tt.denied {
+					assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+					assert.Contains(t, apiErr.Message, fmt.Sprintf("volume %q not found", tt.volumeID))
+				} else {
+					assert.Equal(t, "sandbox-name and sandbox-generate-name are only supported for clone", apiErr.Message)
+				}
+			})
+		}
+	}
+	t.Run("subtree route cannot skip CSI authorization", func(t *testing.T) {
+		req := NewRequest(t, nil, models.NewSandboxRequest{
+			TemplateID: "volume-template",
+			Metadata:   map[string]string{models.ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"pv-foreign","mountPath":"/data"}]`},
+		}, nil, adminTestUser())
+		req.Method, req.URL.Path, req.Pattern = http.MethodPost, "/sandboxes/deeper", "POST /sandboxes/"
+		req.Header.Set(models.HeaderApiKey, InitKey)
+		ctx, apiErr := controller.CheckApiKey(req.Context(), req)
+		require.Nil(t, apiErr)
+		_, apiErr = controller.CreateSandbox(req.WithContext(ctx))
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+	})
+}
+
 func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 	controller, fc, teardown := Setup(t)
 	defer teardown()
@@ -825,7 +911,13 @@ func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 			},
 		}
 	}
+	require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-unowned", Namespace: "sandbox-system"},
+		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-unowned"},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}))
 	for _, pv := range []*corev1.PersistentVolume{
+		pvWithClaim("pv-unowned", "sandbox-system", "pvc-unowned"),
 		pvWithClaim("pv-regular-vol", "regular-team", "pvc-regular-user"),
 		pvWithClaim("pv-admin-vol", "sandbox-system", "pvc-admin-user"),
 		{ObjectMeta: metav1.ObjectMeta{Name: "pv-unclaimed"}},
@@ -837,6 +929,7 @@ func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 		name         string
 		apiKeyHeader string
 		volumeID     string
+		method       string
 		expectError  bool
 		expectedCode int
 		expectedMsg  string
@@ -894,6 +987,19 @@ func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 			expectedMsg:  "Volume not found: non-existent-volume",
 		},
 		{
+			name: "unowned volume is readable", apiKeyHeader: InitKey, volumeID: "pv-unowned",
+		},
+		{
+			name: "unowned volume can be deleted", apiKeyHeader: InitKey, volumeID: "pv-unowned", method: http.MethodDelete,
+		},
+		{
+			name: "owned volume can be deleted", apiKeyHeader: InitKey, volumeID: "pv-admin-vol", method: http.MethodDelete,
+		},
+		{
+			name: "foreign-owned volume cannot be deleted", apiKeyHeader: otherAdminKey.Key, volumeID: "pv-admin-vol", method: http.MethodDelete,
+			expectError: true, expectedCode: http.StatusNotFound, expectedMsg: "Volume not found: pv-admin-vol",
+		},
+		{
 			name:         "no volumeID in path - success",
 			apiKeyHeader: regularUser.Key,
 			volumeID:     "",
@@ -903,7 +1009,11 @@ func TestCheckApiKey_VolumeOwnership(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodGet, "http://localhost/test", nil)
+			method := tt.method
+			if method == "" {
+				method = http.MethodGet
+			}
+			req, err := http.NewRequest(method, "http://localhost/test", nil)
 			require.NoError(t, err)
 
 			if tt.apiKeyHeader != "" {

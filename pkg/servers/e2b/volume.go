@@ -314,8 +314,6 @@ func (sc *Controller) GetVolume(r *http.Request) (web.ApiResponse[*models.Volume
 			Message: "Failed to get volume",
 		}
 	}
-	// Infra.GetVolume enforces ownership: a foreign-owned volume yields a nil
-	// result, indistinguishable from missing so callers cannot probe volume IDs.
 	if volumeInfo == nil {
 		return web.ApiResponse[*models.Volume]{}, &web.ApiError{
 			Code:    http.StatusNotFound,
@@ -360,9 +358,7 @@ func (sc *Controller) DeleteVolume(r *http.Request) (web.ApiResponse[struct{}], 
 	if err := sc.manager.DeleteVolume(ctx, namespace, volumeID, user.ID.String()); err != nil {
 		log.Error(err, "Failed to delete volume", "volumeID", volumeID, "namespace", namespace)
 		switch managererrors.GetErrCode(err) {
-		case managererrors.ErrorNotFound, managererrors.ErrorNotAllowed:
-			// Foreign-owned volumes answer like missing ones so deletion
-			// cannot probe other users' volumes.
+		case managererrors.ErrorNotFound:
 			return web.ApiResponse[struct{}]{}, &web.ApiError{
 				Code:    http.StatusNotFound,
 				Message: "Volume not found",
