@@ -188,7 +188,7 @@ func TestResolveTrigger(t *testing.T) {
 }
 
 func TestParametersFrom(t *testing.T) {
-	const prefix = "network.agents.alibabacloud.com/"
+	const prefix = "network.agents.kruise.io/"
 	tests := []struct {
 		name        string
 		annotations map[string]string
@@ -238,10 +238,10 @@ func TestParametersFrom(t *testing.T) {
 	t.Run("multiple accepted prefixes during migration", func(t *testing.T) {
 		annotations := map[string]string{
 			"network.agents.kruise.io/extra-security-group-ids":        "sg-1",
-			"network.agents.alibabacloud.com/extra-security-group-ids": "sg-2",
+			"network.legacy.agents.kruise.io/extra-security-group-ids": "sg-2",
 		}
 		got := ParametersFrom(annotations, nil,
-			"network.agents.kruise.io/", "network.agents.alibabacloud.com/")
+			"network.agents.kruise.io/", "network.legacy.agents.kruise.io/")
 		// The earliest listed prefix wins deterministically; annotations win
 		// over labels within one prefix.
 		assert.Equal(t, map[string]string{"extra-security-group-ids": "sg-1"}, got)
@@ -857,7 +857,7 @@ func TestAdapterConfigSelfHostedService(t *testing.T) {
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: clientKeyDER(t, clientCert)})
 	config := fmt.Sprintf(`
 adapters:
-- name: securitygroup
+- name: default
   provider: SelfHostedService
   selfHostedService:
     service:
@@ -893,7 +893,7 @@ adapters:
 
 	t.Run("missing service identity fails", func(t *testing.T) {
 		cfg := `adapters:
-- name: securitygroup
+- name: default
   provider: SelfHostedService
   selfHostedService:
     service: {namespace: sandbox-system}
@@ -907,7 +907,7 @@ adapters:
 
 	t.Run("invalid scheme fails", func(t *testing.T) {
 		cfg := `adapters:
-- name: securitygroup
+- name: default
   provider: SelfHostedService
   selfHostedService:
     service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443, scheme: ftp}
@@ -921,7 +921,7 @@ adapters:
 
 	t.Run("http scheme without bearer token fails", func(t *testing.T) {
 		cfg := `adapters:
-- name: securitygroup
+- name: default
   provider: SelfHostedService
   selfHostedService:
     service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443, scheme: http}
@@ -935,7 +935,7 @@ adapters:
 
 	t.Run("plain http endpoint is rejected", func(t *testing.T) {
 		cfg := `adapters:
-- name: securitygroup
+- name: default
   endpoint: http://10.0.0.1:8080/api/v1/notify
 `
 		p := filepath.Join(t.TempDir(), "callout.yaml")
@@ -948,7 +948,7 @@ adapters:
 
 func TestAdapterConfigTokenOnly(t *testing.T) {
 	config := `adapters:
-- name: securitygroup
+- name: default
   provider: SelfHostedService
   selfHostedService:
     service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443}
@@ -970,7 +970,7 @@ func TestAdapterConfigTokenOnly(t *testing.T) {
 
 	t.Run("custom keyName", func(t *testing.T) {
 		cfg := `adapters:
-- name: securitygroup
+- name: default
   provider: SelfHostedService
   selfHostedService:
     service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443}
@@ -993,7 +993,7 @@ func TestAdapterConfigTokenOnly(t *testing.T) {
 
 	t.Run("missing key fails", func(t *testing.T) {
 		cfg := `adapters:
-- name: securitygroup
+- name: default
   provider: SelfHostedService
   selfHostedService:
     service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443}
@@ -1015,7 +1015,7 @@ func TestAdapterConfigTokenOnly(t *testing.T) {
 	t.Run("caSecretRef pins the server without client certs", func(t *testing.T) {
 		ca := newTestCA(t)
 		cfg := `adapters:
-- name: securitygroup
+- name: default
   provider: SelfHostedService
   selfHostedService:
     service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443}
@@ -1040,7 +1040,7 @@ func TestAdapterConfigTokenOnly(t *testing.T) {
 
 		t.Run("CA secret missing ca.crt fails", func(t *testing.T) {
 			cfg := `adapters:
-- name: securitygroup
+- name: default
   provider: SelfHostedService
   selfHostedService:
     service: {namespace: sandbox-system, name: external-sandbox-webhook, path: /api/v1/notify, targetPort: 8443}

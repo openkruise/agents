@@ -496,7 +496,7 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 	}
 
 	// External callout gate: the external-sandbox-webhook trigger alone arms
-	// it — the claimed sandbox waits for the securitygroup adapter's
+	// it — the claimed sandbox waits for the well-known adapter's
 	// synchronous approval, mounts or not, mirroring the sandbox controller's
 	// post-recreation gate. Missing registry and unknown adapter are
 	// configuration errors and fail terminally; runtime failures are

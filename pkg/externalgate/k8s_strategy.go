@@ -25,10 +25,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// ExternalSecretRefAllowLabel must be present on Secrets referenced by the
-// external gate config; without it the reference is refused, mirroring the
-// platform's external-secret-service convention.
-const ExternalSecretRefAllowLabel = "agents.alibabacloud.com/allow-external-secret-service-ref"
+// ExternalSecretRefAllowLabel is the label a Secret must carry to be
+// referenced by the external gate config. K8sStrategy enforces it on every
+// Secret read, mirroring the platform's external-secret-service convention;
+// distributions with a different allow-list label override it at init time.
+var ExternalSecretRefAllowLabel = "agents.kruise.io/allow-external-secret-service-ref"
 
 // K8sStrategy implements Strategy over the tenant-cluster
 // client this controller already watches. Endpoint resolution therefore

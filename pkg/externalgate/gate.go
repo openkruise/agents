@@ -49,12 +49,13 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+// DefaultAdapterName is the registry key invoked when a sandbox arms the
+// external gate with the boolean external-sandbox-webhook trigger. It is a
+// variable so a distribution can register its own well-known adapter name at
+// init time; the upstream default is the neutral "default".
+var DefaultAdapterName = "default"
+
 const (
-	// DefaultAdapterName is the registry key invoked when a sandbox arms the
-	// external webhook with the value "true". It is the first (and currently
-	// only) well-known adapter; future multi-adapter selectors replace the
-	// boolean with a name list while "true" keeps meaning this adapter.
-	DefaultAdapterName = "securitygroup"
 	// DefaultMaxInflight bounds concurrent callout invocations across the
 	// process, so a stampede of concurrent sandbox wakes cannot occupy every
 	// reconcile worker or overwhelm the external service.
@@ -116,8 +117,8 @@ func Enabled(key string, annotations, labels map[string]string) bool {
 }
 
 // ResolveTrigger decides which adapter a sandbox asks for, and whether the
-// gate is armed at all. The new boolean trigger keys the well-known
-// securitygroup adapter; the deprecated legacy trigger (its value names the
+// gate is armed at all. The new boolean trigger keys the well-known adapter
+// (DefaultAdapterName); the deprecated legacy trigger (its value names the
 // adapter) keeps pre-existing templates working when the new key is absent.
 func ResolveTrigger(newKey, legacyKey string, annotations, labels map[string]string) (adapterName string, armed bool) {
 	if Enabled(newKey, annotations, labels) {
@@ -285,7 +286,7 @@ type AdapterConfig struct {
 // provides: endpoint resolution for self-hosted services and Secret access
 // for their authentication material, both through the tenant-cluster
 // client. The Secret implementation must enforce the allow-label check
-// (agents.alibabacloud.com/allow-external-secret-service-ref=true);
+// (see ExternalSecretRefAllowLabel);
 // self-hosted secret discovery is refused otherwise.
 type Strategy interface {
 	// ResolveEndpoints returns the ready IPs of the named tenant-cluster
