@@ -359,14 +359,14 @@ func defaultSyncStatusFromPod(
 func (r *commonControl) EnsureSandboxPaused(ctx context.Context, args EnsureFuncArgs) error {
 	// Hibernate persists the sandbox state into a Checkpoint before the pod is
 	// deleted; every other strategy deletes the pod right away. The checkpoint
-	// is executed out of band by the node checkpoint agent, so a cluster
-	// without that agent keeps the pause waiting on CheckpointCreating instead
-	// of silently degrading to Stop and losing the state the user asked to
-	// preserve.
+	// is executed out of band by the node sandbox daemon, so a
+	// cluster without that daemon keeps the pause waiting on CheckpointCreating
+	// instead of silently degrading to Stop and losing the state the user asked
+	// to preserve.
 	if args.Box.Spec.PauseStrategy != nil && args.Box.Spec.PauseStrategy.Type == agentsv1alpha1.PauseStrategyHibernate {
 		return ensureCheckpointPaused(ctx, r.Client, r.checkpointControl, args)
 	}
-	// commonControl only supports the Stop pause strategy.
+	// Every other strategy commonControl supports is Stop.
 	return ensureStopPaused(ctx, r.Client, args, agentsv1alpha1.SandboxPausedReasonStopPauseSucceed, true)
 }
 

@@ -255,8 +255,8 @@ func (c *CheckpointControl) GetCheckpointResumeData(ctx context.Context, box *ag
 				data.PodTemplateDelta = &cpList[i].Status.PodTemplateDelta
 			}
 			if loc := cpList[i].Status.CheckpointLocation; loc != nil &&
-				loc.Type == agentsv1alpha1.CheckpointSourceTypeLocal && loc.Local != nil {
-				data.RestoreNodeName = loc.Local.NodeName
+				loc.Type == agentsv1alpha1.CheckpointSourceTypeNodeLocal && loc.NodeLocal != nil {
+				data.RestoreNodeName = cpList[i].Status.NodeName
 			}
 			return data
 		}

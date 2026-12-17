@@ -871,9 +871,10 @@ func TestGetCheckpointResumeData(t *testing.T) {
 				func() *agentsv1alpha1.Checkpoint {
 					cp := newUpgradeCheckpointTestCP("test-sandbox-local", newCheckpointTestSandbox(), agentsv1alpha1.CheckpointSucceeded)
 					cp.Status.CheckpointId = "cp-id-local"
+					cp.Status.NodeName = "node-1"
 					cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{
-						Type:  agentsv1alpha1.CheckpointSourceTypeLocal,
-						Local: &agentsv1alpha1.LocalCheckpointSource{NodeName: "node-1", Path: "/var/lib/kruise-agents/checkpoints/cp-id-local"},
+						Type:      agentsv1alpha1.CheckpointSourceTypeNodeLocal,
+						NodeLocal: &agentsv1alpha1.NodeLocalCheckpointSource{Path: "cp-id-local"},
 					}
 					return cp
 				}(),
