@@ -51,6 +51,7 @@ import (
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -186,6 +187,7 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 		err = cloneErrorAfterCreate(err, opts.OpenKruise.Name, created)
 	}()
 
+	readyDeadline := time.Now().Add(opts.WaitReadyTimeout)
 	// Step 4: wait for sandbox ready
 	if metrics, err = cloneWaitSandboxReady(ctx, sbx, opts, cache, metrics); err != nil {
 		// Preserve context cancellation / deadline so the outer retry loop can
@@ -213,6 +215,12 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 		return
 	}
 
+	deferred := sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred
+	if deferred {
+		if err = runtime.SetStartupPreparation(ctx, sbx.Sandbox, cache.GetClient(), false); err != nil {
+			return
+		}
+	}
 	// Step 5: re-init runtime
 	if metrics, err = cloneReInitRuntime(ctx, sbx, opts, initRuntimeOpts, metrics, rtOpts...); err != nil {
 		return
@@ -269,9 +277,14 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 		log.Info("csi mount completed", "cost", metrics.CSIMount)
 	}
 
-	startupPublished, err = runtime.DeliverStartupData(ctx, sbx.Sandbox, cache.GetClient(), rtOpts...)
-	if err != nil {
-		return
+	if deferred {
+		if err = runtime.SetStartupPreparation(ctx, sbx.Sandbox, cache.GetClient(), true); err != nil {
+			return
+		}
+		startupPublished, err = runtime.PublishStartupAndWaitForHealth(ctx, sbx.Sandbox, cache.GetClient(), readyDeadline, rtOpts...)
+		if err != nil {
+			return
+		}
 	}
 	cloned = sbx
 	return
@@ -424,7 +437,12 @@ func prepareSandboxFromCheckpoint(ctx context.Context, opts createOptions,
 		if sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred || initRuntimeOpts.SkipInit {
 			// Startup data retained for the clone has not been delivered to it yet.
 			initRuntimeOpts.StartupDelivered = false
+			initRuntimeOpts.StartupHealthPending = false
+			initRuntimeOpts.StartupAttempt = nil
 			initRuntimeOpts.StartupPodUID = ""
+		}
+		if sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred {
+			initRuntimeOpts.StartupAttempt = &runtimeconfig.StartupAttempt{}
 		}
 		sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken] = initRuntimeOpts.AccessToken
 		if !initRuntimeOpts.SkipInit || sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred {
@@ -510,7 +528,11 @@ func cloneReInitRuntime(ctx context.Context, sbx *Sandbox, opts createOptions, i
 	}
 	log.Info("re-init runtime")
 	var err error
-	metrics.InitRuntime, err = runtime.InitRuntime(ctx, sbx.Sandbox, *initRuntimeOpts, sbx.refreshFunc(), rtOpts...)
+	refresh := sbx.refreshFunc()
+	if sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred {
+		refresh = nil // do not retarget an already-bound Deferred preparation
+	}
+	metrics.InitRuntime, err = runtime.InitRuntime(ctx, sbx.Sandbox, *initRuntimeOpts, refresh, rtOpts...)
 	metrics.Total += metrics.InitRuntime
 	if err != nil {
 		log.Error(err, "failed to init runtime")

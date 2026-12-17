@@ -42,6 +42,10 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 	}
 	envDir := corev1.EnvVar{Name: utils.EnvSandboxEnvDir, Value: utils.SandboxEnvClaimDir}
 	sandboxUID := corev1.EnvVar{Name: utils.EnvSandboxUID, Value: "sandbox-uid"}
+	healthProbe := func(option string, command ...string) *corev1.Probe {
+		return execProbe(append([]string{"/bin/bash", utils.RunWithEnvsScript, "--probe", option, "--"}, command...)...)
+	}
+	healthUID := corev1.EnvVar{Name: utils.EnvStartupHealthPodUID, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.uid"}}}
 	legacyUID := corev1.EnvVar{Name: utils.EnvSandboxPodUID, Value: sandboxUID.Value}
 	sidecar := func() corev1.Container {
 		return corev1.Container{
@@ -85,9 +89,9 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 				Name:           "main",
 				Command:        wrapperCommand,
 				Args:           []string{"--", "/app", "--serve", "-c"},
-				Env:            []corev1.EnvVar{{Name: "FOO", Value: "bar"}, envDir, sandboxUID, legacyUID},
+				Env:            []corev1.EnvVar{{Name: "FOO", Value: "bar"}, envDir, sandboxUID, legacyUID, healthUID},
 				StartupProbe:   wrappedProbe("/startup"),
-				ReadinessProbe: wrappedProbe("/ready", "--port", "8080"),
+				ReadinessProbe: healthProbe(utils.StartupHealthReportArg, "/ready", "--port", "8080"),
 				LivenessProbe:  httpProbe(),
 			},
 		},
@@ -154,11 +158,12 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 				StartupProbe: execProbe("/startup"),
 			},
 			wantMain: corev1.Container{
-				Name:         "main",
-				Command:      wrapperCommand,
-				Args:         []string{"--", "/app"},
-				Env:          []corev1.EnvVar{envDir, sandboxUID, legacyUID},
-				StartupProbe: wrappedProbe("/startup"),
+				Name:           "main",
+				Command:        wrapperCommand,
+				Args:           []string{"--", "/app"},
+				Env:            []corev1.EnvVar{envDir, sandboxUID, legacyUID, healthUID},
+				StartupProbe:   wrappedProbe("/startup"),
+				ReadinessProbe: healthProbe(utils.StartupHealthOnceArg, "/startup"),
 			},
 		},
 		{
@@ -166,11 +171,12 @@ func TestWrapMainContainerWithRunWithEnvs(t *testing.T) {
 			mode: agentsv1alpha1.StartupModeDeferred,
 			main: corev1.Container{Name: "main", Command: []string{"/app"}, StartupProbe: wrappedProbe("/startup")},
 			wantMain: corev1.Container{
-				Name:         "main",
-				Command:      wrapperCommand,
-				Args:         []string{"--", "/app"},
-				Env:          []corev1.EnvVar{envDir, sandboxUID, legacyUID},
-				StartupProbe: wrappedProbe("/startup"),
+				Name:           "main",
+				Command:        wrapperCommand,
+				Args:           []string{"--", "/app"},
+				Env:            []corev1.EnvVar{envDir, sandboxUID, legacyUID, healthUID},
+				StartupProbe:   wrappedProbe("/startup"),
+				ReadinessProbe: healthProbe(utils.StartupHealthOnceArg, "/startup"),
 			},
 		},
 	}

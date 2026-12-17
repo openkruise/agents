@@ -532,6 +532,56 @@ done
 		checkSignal(box)
 	}, Entry("with initialization", false), Entry("when initialization is skipped", true))
 
+	DescribeTable("waits for a real application probe after startup publication",
+		func(specCtx SpecContext, cold, startupFallback bool) {
+			ctx = specCtx
+			pool, _ := newPool(agentsv1alpha1.StartupModeDeferred, appCommand("template"), nil, false, func(p *agentsv1alpha1.SandboxSet) {
+				if cold {
+					p.Spec.Replicas = 0
+				}
+				probe := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{
+					"bash", "-c", `test "$VALUE" = claim-value && test -f /tmp/deferred-started && test -f /tmp/allow-app-ready`,
+				}}}, PeriodSeconds: 1, TimeoutSeconds: 2, FailureThreshold: 30}
+				if startupFallback {
+					p.Spec.Template.Spec.Containers[0].StartupProbe = probe
+				} else {
+					p.Spec.Template.Spec.Containers[0].ReadinessProbe = probe
+				}
+			})
+			claim := newClaim(pool, map[string]string{"VALUE": "claim-value"}, nil, false, func(c *agentsv1alpha1.SandboxClaim) {
+				c.Spec.CreateOnNoStock = cold
+			})
+			var box *agentsv1alpha1.Sandbox
+			Eventually(func(g Gomega) {
+				box = nil
+				list := &agentsv1alpha1.SandboxList{}
+				g.Expect(k8sClient.List(ctx, list, client.InNamespace(namespace))).To(Succeed())
+				for i := range list.Items {
+					if list.Items[i].Annotations[agentsv1alpha1.AnnotationOwner] == string(claim.UID) {
+						box = list.Items[i].DeepCopy()
+						break
+					}
+				}
+				g.Expect(box).NotTo(BeNil())
+				request, err := runtimeclient.GetInitRuntimeRequest(box)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(request).NotTo(BeNil())
+				g.Expect(request.StartupDelivered && request.StartupHealthPending).To(BeTrue())
+			}, waitTimeout, pollInterval).Should(Succeed())
+			Consistently(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+				g.Expect(claim.Status.ClaimedReplicas).To(BeZero())
+				g.Expect(claim.Status.Phase).NotTo(Equal(agentsv1alpha1.SandboxClaimPhaseCompleted))
+			}, 3*time.Second, pollInterval).Should(Succeed())
+			output, err := podExec(box, "touch", "/tmp/allow-app-ready")
+			Expect(err).NotTo(HaveOccurred(), output)
+			claimed := waitForClaim(claim)
+			Expect(claimed.UID).To(Equal(box.UID))
+		},
+		Entry("warm claim using readiness", false, false),
+		Entry("cold create using startup fallback", true, true),
+	)
+
 	It("passes exec readiness and liveness before claim then runs both real probes without restart", func(specCtx SpecContext) {
 		ctx = specCtx
 		probeCommand := func(marker string) []string {
@@ -545,7 +595,7 @@ done
 			main.LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: liveness}}, PeriodSeconds: 1, TimeoutSeconds: 2, FailureThreshold: 3}
 		})
 		pod := readyPod(Default, warm)
-		Expect(pod.Spec.Containers[0].ReadinessProbe.Exec.Command).To(Equal(append([]string{"/bin/bash", utils.RunWithEnvsScript, "--probe", "--"}, readiness...)))
+		Expect(pod.Spec.Containers[0].ReadinessProbe.Exec.Command).To(Equal(append([]string{"/bin/bash", utils.RunWithEnvsScript, "--probe", utils.StartupHealthReportArg, "--"}, readiness...)))
 		Expect(pod.Spec.Containers[0].LivenessProbe.Exec.Command).To(Equal(append([]string{"/bin/bash", utils.RunWithEnvsScript, "--probe", "--"}, liveness...)))
 		Consistently(func(g Gomega) {
 			current := readyPod(g, warm)
@@ -1266,44 +1316,15 @@ SCRIPT`)
 			p.Spec.Template.Spec.Containers[0].VolumeMounts = append(p.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "alias", MountPath: "/mnt//envd/claim", ReadOnly: true})
 			p.Spec.Template.Spec.Volumes = append(p.Spec.Template.Spec.Volumes, corev1.Volume{Name: "alias", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
 		}, "nested mount shadows"),
+		Entry("the startup volume must be a per-Pod emptyDir", func(p *agentsv1alpha1.SandboxSet) {
+			p.Spec.Template.Spec.Volumes[0].VolumeSource = corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "startup-volume"},
+			}}
+		}, "per-pod emptyDir"),
 		Entry("Deferred startup requires an agent-runtime", func(p *agentsv1alpha1.SandboxSet) {
 			p.Spec.Runtimes = nil
 		}, "Deferred startup requires agent-runtime"),
 	)
-
-	It("refuses Pod generation for an admitted non-emptyDir startup volume", func(specCtx SpecContext) {
-		ctx = specCtx
-		// The current pool admission validates the mount, not its backing volume type.
-		configMap := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "startup-volume", Namespace: namespace}}
-		Expect(k8sClient.Create(ctx, configMap)).To(Succeed())
-		pool, _ := newPool(agentsv1alpha1.StartupModeDeferred, appCommand("template"), nil, false, func(p *agentsv1alpha1.SandboxSet) {
-			p.Spec.Replicas = 0
-			p.Spec.Template.Spec.Volumes[0].VolumeSource = corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: configMap.Name}}}
-		})
-		Eventually(func(g Gomega) {
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pool), pool)).To(Succeed())
-			pool.Spec.Replicas = 1
-			g.Expect(k8sClient.Update(ctx, pool)).To(Succeed())
-		}, waitTimeout, pollInterval).Should(Succeed())
-		var failed *agentsv1alpha1.Sandbox
-		Eventually(func(g Gomega) {
-			list := &agentsv1alpha1.SandboxList{}
-			g.Expect(k8sClient.List(ctx, list, client.InNamespace(namespace), client.MatchingLabels{agentsv1alpha1.LabelSandboxPool: pool.Name})).To(Succeed())
-			g.Expect(list.Items).NotTo(BeEmpty())
-			failed = list.Items[0].DeepCopy()
-			events := &corev1.EventList{}
-			g.Expect(k8sClient.List(ctx, events, client.InNamespace(namespace))).To(Succeed())
-			g.Expect(events.Items).To(ContainElement(And(
-				WithTransform(func(e corev1.Event) types.UID { return e.InvolvedObject.UID }, Equal(failed.UID)),
-				WithTransform(func(e corev1.Event) string { return e.Reason }, Equal(agentsv1alpha1.SandboxReadyReasonPodCreateFailed)),
-				WithTransform(func(e corev1.Event) string { return e.Message }, ContainSubstring("per-pod emptyDir")),
-			)))
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(failed), &corev1.Pod{}))).To(BeTrue())
-		}, waitTimeout, pollInterval).Should(Succeed())
-		Consistently(func() bool {
-			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(failed), &corev1.Pod{}))
-		}, 3*time.Second, pollInterval).Should(BeTrue())
-	})
 
 	It("rejects an explicitly non-root Deferred pool", func(specCtx SpecContext) {
 		ctx = specCtx
