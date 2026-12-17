@@ -23,7 +23,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
+
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 )
 
@@ -378,67 +380,34 @@ func TestClaimMetrics_MergePickSandboxFailures(t *testing.T) {
 }
 
 func TestReserveFailedSandboxFor_JSON(t *testing.T) {
-	tests := []struct {
-		name       string
-		options    any
-		fieldName  string
-		expectJSON string
+	for _, tt := range []struct {
+		name    string
+		options any
+		want    string
 	}{
+		{name: "claim unset", options: OpenKruiseClaimOptions{}, want: "null"},
 		{
-			name: "claim nil reserve duration keeps explicit null",
-			options: ClaimSandboxOptions{
-				Options: claim.Options{ReserveFailedSandboxFor: nil},
-			},
-			fieldName:  "reserveFailedSandboxFor",
-			expectJSON: `"reserveFailedSandboxFor":null`,
+			name:    "claim forever",
+			options: OpenKruiseClaimOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxForever)},
+			want:    "-1",
 		},
 		{
-			name: "claim reserve forever uses sentinel duration",
-			options: ClaimSandboxOptions{
-				Options: claim.Options{ReserveFailedSandboxFor: durationPtr(consts.ReserveFailedSandboxForever)},
-			},
-			fieldName:  "reserveFailedSandboxFor",
-			expectJSON: `"reserveFailedSandboxFor":-1`,
+			name:    "claim duration in nanoseconds",
+			options: OpenKruiseClaimOptions{ReserveFailedSandboxFor: ptr.To(90 * time.Second)},
+			want:    "90000000000",
 		},
 		{
-			name: "claim reserve positive duration uses nanoseconds",
-			options: ClaimSandboxOptions{
-				Options: claim.Options{ReserveFailedSandboxFor: durationPtr(90 * time.Second)},
-			},
-			fieldName:  "reserveFailedSandboxFor",
-			expectJSON: `"reserveFailedSandboxFor":90000000000`,
+			name:    "clone never",
+			options: OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
+			want:    "0",
 		},
-		{
-			name: "clone reserve never uses sentinel duration",
-			options: CloneSandboxOptions{
-				ReserveFailedSandboxFor: durationPtr(consts.ReserveFailedSandboxNever),
-			},
-			fieldName:  "reserveFailedSandboxFor",
-			expectJSON: `"reserveFailedSandboxFor":0`,
-		},
-	}
-
-	for _, tt := range tests {
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := json.Marshal(tt.options)
-			if err != nil {
-				t.Fatalf("json.Marshal() error = %v", err)
-			}
-			if !strings.Contains(string(got), tt.expectJSON) {
-				t.Fatalf("json output missing %s, got %s", tt.expectJSON, got)
-			}
-
-			var decoded map[string]any
-			if err := json.Unmarshal(got, &decoded); err != nil {
-				t.Fatalf("json.Unmarshal() error = %v", err)
-			}
-			if _, ok := decoded[tt.fieldName]; !ok {
-				t.Fatalf("json output missing field %q: %s", tt.fieldName, got)
-			}
+			data, err := json.Marshal(tt.options)
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(data, &fields))
+			require.Equal(t, tt.want, string(fields["reserveFailedSandboxFor"]))
 		})
 	}
-}
-
-func durationPtr(duration time.Duration) *time.Duration {
-	return &duration
 }

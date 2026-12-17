@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
@@ -66,6 +67,7 @@ func NewInfraBuilder(opts config.SandboxManagerOptions) *InfraBuilder {
 	return &InfraBuilder{
 		instance: &Infra{
 			networkPolicyAnnotations: opts.NetworkPolicyAnnotations,
+			StorageRegistry:          storages.NewStorageProvider(),
 			claimLockChannel:         make(chan struct{}, opts.MaxClaimWorkers),
 			createLimiter:            rate.NewLimiter(rate.Limit(opts.MaxCreateQPS), opts.MaxCreateQPS),
 			sandboxNamespace:         opts.SandboxNamespace,
@@ -113,6 +115,9 @@ type Infra struct {
 
 	networkPolicyAnnotations bool
 
+	// StorageRegistry resolves drivers for CSI mounts before claim attempts.
+	StorageRegistry storages.VolumeMountProviderRegistry
+
 	// For claiming sandbox
 	pickCache        sync.Map
 	claimLockChannel chan struct{}
@@ -148,21 +153,13 @@ func (i *Infra) ClaimSandbox(ctx context.Context, request infra.ClaimSandboxOpti
 	log := klog.FromContext(ctx)
 	metrics := infra.ClaimMetrics{}
 
-	opts, err := claim.ValidateAndInitClaimOptions(request.Options)
+	opts, err := i.claimOptions(ctx, request)
 	if err != nil {
 		log.Error(err, "invalid claim options")
 		// Convert at the Infra boundary so a typed *claim.Error (e.g. resize
 		// validation BadRequest) keeps its code for HTTP status mapping rather
 		// than escaping unclassified and being re-wrapped as Internal upstream.
 		return nil, metrics, buildClaimError(err, nil, nil)
-	}
-	// Overwrite with the Infra-owned runtime TLS bundle so claim
-	// post-processing can resolve the per-sandbox transport; the field is
-	// Infra-owned, see ClaimSandboxOptions.RuntimeTLSBundle.
-	opts.RuntimeTLSBundle = i.RuntimeTLSBundle
-	opts.Modifier, err = i.withNetworkPolicy(opts.Modifier, request.Network)
-	if err != nil {
-		return nil, metrics, err
 	}
 	if request.TemplateBuild != nil {
 		build, source := *request.TemplateBuild, opts.ControlPlaneSource
@@ -275,20 +272,17 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 		return nil, metrics.Summary(), err
 	}
 	log.V(logs.DebugLogLevel).Info("starting clone", "namespace", opts.Namespace, "checkpointID", opts.CheckPointID)
-
-	cloneCtx, cancel := context.WithTimeout(ctx, opts.CloneTimeout)
-	defer cancel()
-
-	// Inject Infra-level limiter so the inner CloneSandbox enforces rate
-	// limiting at the same gate as ClaimSandbox (see newSandboxFromSandboxSet).
-	attemptOpts := opts
-	attemptOpts.CreateLimiter = i.createLimiter
-	// Overwrite with the Infra-owned runtime TLS bundle, mirroring the claim path.
-	attemptOpts.RuntimeTLSBundle = i.RuntimeTLSBundle
-	attemptOpts.Modifier, err = i.withNetworkPolicy(opts.Modifier, opts.Network)
+	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts)
 	if err != nil {
 		return nil, metrics.Summary(), err
 	}
+	network, err := i.prepareNetworkPolicy(opts.Network, opts.OpenKruise.SecurityProfile)
+	if err != nil {
+		return nil, metrics.Summary(), err
+	}
+
+	cloneCtx, cancel := context.WithTimeout(ctx, opts.CloneTimeout)
+	defer cancel()
 
 	metrics.Retries = -1 // starts from 0
 	var clonedSandbox infra.Sandbox
@@ -296,7 +290,7 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	var lastErr error
 	waitErr := wait.ExponentialBackoffWithContext(cloneCtx, createRetryBackoff(), func(context.Context) (bool, error) {
 		metrics.Retries++
-		cloned, tryMetrics, cloneErr := CloneSandbox(cloneCtx, attemptOpts, i.Cache)
+		cloned, tryMetrics, cloneErr := i.cloneSandbox(cloneCtx, opts, mounts, network)
 		metrics.Merge(tryMetrics)
 		if cloneErr == nil {
 			clonedSandbox = cloned

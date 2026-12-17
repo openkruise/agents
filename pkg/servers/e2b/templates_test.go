@@ -601,7 +601,6 @@ func TestListTemplatesUsesCacheProvider(t *testing.T) {
 
 	controller := &Controller{
 		domain:  "example.com",
-		cache:   spyCache,
 		manager: manager,
 	}
 	user := &models.CreatedTeamAPIKey{

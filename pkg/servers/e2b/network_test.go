@@ -513,14 +513,14 @@ func TestUpdateSandboxNetwork_Success(t *testing.T) {
 type commonPolicyBackend struct {
 	infra.Infrastructure
 	sandbox *commonPolicySandbox
-	network *infra.SandboxNetworkOptions
+	network *infra.SandboxNetworkConfig
 	lookups []infra.GetSandboxOptions
 }
 
 func (b *commonPolicyBackend) Build() infra.Infrastructure { return b }
 
 func (b *commonPolicyBackend) ClaimSandbox(ctx context.Context, opts infra.ClaimSandboxOptions) (infra.Sandbox, infra.ClaimMetrics, error) {
-	if opts.Network != nil && opts.Network.SecurityProfile != nil {
+	if opts.OpenKruise.SecurityProfile != nil {
 		return nil, infra.ClaimMetrics{}, managererrors.NewError(managererrors.ErrorBadRequest, "OpenKruise network extensions are not supported by this backend")
 	}
 	b.network = opts.Network
@@ -588,7 +588,7 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 		AllowOut: []string{"example.com"}, DenyOut: []string{"10.0.0.0/8"}, AllowInternetAccess: ptr.To(false),
 	}, backend.sandbox.policy)
 	require.NotNil(t, backend.network)
-	require.Equal(t, backend.sandbox.policy, backend.network.NetworkConfig)
+	require.Equal(t, backend.sandbox.policy, *backend.network)
 	resourceName := backend.sandbox.GetNamespace() + "/" + backend.sandbox.GetName()
 	require.Equal(t, resourceName, created.Body.Metadata[models.MetadataKeySandboxResource])
 	params := map[string]string{"sandboxID": created.Body.SandboxID}

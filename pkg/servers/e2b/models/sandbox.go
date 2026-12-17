@@ -152,7 +152,7 @@ type NewSandboxRequestExtension struct {
 	SkipInitRuntime              bool
 	ReserveFailedSandboxFor      *time.Duration
 	ReservePausedSandboxDuration string
-	CreateOnNoStock              bool
+	CreateOnNoStock              *bool
 	WaitReadySeconds             int
 	TimeoutSeconds               int
 	NeverTimeout                 bool

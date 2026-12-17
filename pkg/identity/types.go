@@ -19,7 +19,11 @@ limitations under the License.
 // an identity provider service that issues tokens via HTTPS (enterprise deployment).
 package identity
 
-import "time"
+import (
+	"time"
+
+	"github.com/openkruise/agents/api/v1alpha1"
+)
 
 // TokenType represents the type of token being requested.
 type TokenType string
@@ -57,10 +61,10 @@ type TokenOptions struct {
 
 const (
 	// SecurityMetadataPrefix is the prefix for all security-related annotations.
-	SecurityMetadataPrefix = "security.agents.kruise.io/"
+	SecurityMetadataPrefix = v1alpha1.SecurityMetadataPrefix
 	// AgentKeyTokenRefreshStatus is the Sandbox Annotation Key,
 	// used to store the JSON serialized result of TokenRefreshStatus.
-	AgentKeyTokenRefreshStatus = SecurityMetadataPrefix + "token-status"
+	AgentKeyTokenRefreshStatus = v1alpha1.AnnotationTokenRefreshStatus
 	// AnnotationAgentName is the sandbox Annotation Key whose presence opts the
 	// sandbox into the identity provider issuance path. Its value carries the
 	// logical agent name that the identity provider uses to mint the security

@@ -430,8 +430,12 @@ func TestTemplateBuildMaterialization(t *testing.T) {
 		{"fresh init", &config.InitRuntimeOptions{AccessToken: "fresh", EnvVars: map[string]string{"NEW": "2"}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := infra.CloneSandboxOptions{TemplateBuild: &b, CheckPointID: b.CheckpointID, InitRuntime: tt.init}
-			sbx, init, err := prepareSandboxFromCheckpoint(t.Context(), opts, v, cp, i.Cache)
+			opts := infra.CloneSandboxOptions{TemplateBuild: &b, CheckPointID: b.CheckpointID}
+			if tt.init != nil {
+				opts.InitRuntime = &infra.InitRuntimeOptions{EnvVars: tt.init.EnvVars}
+				opts.AccessToken = tt.init.AccessToken
+			}
+			sbx, init, err := prepareSandboxFromCheckpoint(t.Context(), opts, v, cp, i.Cache, requestMounts{}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.init, init)
 			assert.NotContains(t, sbx.Labels, v1alpha1.LabelSandboxID)

@@ -517,7 +517,7 @@ func TestEncodeNetworkHeaderRules(t *testing.T) {
 	]`, encoded)
 }
 
-func TestWithNetworkPolicy(t *testing.T) {
+func TestCreateNetworkPolicy(t *testing.T) {
 	const previousProfile = `{"tcpRules":[{"name":"previous","match":[{"ports":[80]}],"action":"Deny"}]}`
 	const previousNetwork = `{"network":{"allowOut":["192.0.2.10"]}}`
 	const previousRules = `[{"name":"previous","match":[{"domains":["api.example.com"]}],"actions":{"block":{"statusCode":403}}}]`
@@ -568,11 +568,11 @@ func TestWithNetworkPolicy(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := &Infra{networkPolicyAnnotations: tt.annotations}
-			network := infra.SandboxNetworkOptions{NetworkConfig: tt.policy}
+			var security *infra.SecurityProfileOptions
 			if tt.profile != nil || tt.rules != nil {
-				network.SecurityProfile = &infra.SecurityProfileOptions{Profile: tt.profile, Rules: tt.rules}
+				security = &infra.SecurityProfileOptions{Profile: tt.profile, Rules: tt.rules}
 			}
-			modifier, err := backend.withNetworkPolicy(nil, &network)
+			policy, err := backend.prepareNetworkPolicy(&tt.policy, security)
 			require.NoError(t, err)
 			sbx := AsSandbox(createTestSandboxWithDefaults("network-policy", "default"), nil)
 			sbx.Spec.Template = &corev1.PodTemplateSpec{}
@@ -582,7 +582,7 @@ func TestWithNetworkPolicy(t *testing.T) {
 				agentsv1alpha1.AnnotationSecurityRules:   previousRules,
 				"example.com/keep":                       "value",
 			}
-			require.NoError(t, modifier(sbx))
+			policy.applyTo(sbx)
 			for _, key := range []string{agentsv1alpha1.AnnotationE2BNetwork, agentsv1alpha1.AnnotationSecurityRules, agentsv1alpha1.AnnotationSecurityProfile} {
 				if want, found := tt.wantPolicy[key]; found {
 					assert.JSONEq(t, want, sbx.Annotations[key])
