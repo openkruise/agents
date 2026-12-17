@@ -176,32 +176,39 @@ func TestEnsureClaimResumesInterruptedStartup(t *testing.T) {
 
 func TestBuildDeferredClaimOptions(t *testing.T) {
 	for _, tt := range []struct {
-		name    string
-		mode    agentsv1alpha1.StartupMode
-		command []string
-		key     string
-		wantErr bool
+		name     string
+		mode     agentsv1alpha1.StartupMode
+		command  []string
+		key      string
+		wantErr  bool
+		wantData bool
 	}{
-		{name: "command-less succeeds", mode: agentsv1alpha1.StartupModeDeferred},
-		{name: "command override", mode: agentsv1alpha1.StartupModeDeferred, command: []string{"printf", "claim"}},
+		{name: "command-less Deferred retains startup data", mode: agentsv1alpha1.StartupModeDeferred, wantData: true},
+		{name: "command override", mode: agentsv1alpha1.StartupModeDeferred, wantData: true, command: []string{"printf", "claim"}},
+		{name: "Immediate skips /init without retaining startup data", mode: agentsv1alpha1.StartupModeImmediate},
 		{name: "immediate rejects command", command: []string{"printf"}, wantErr: true},
 		{name: "reserved env rejected", mode: agentsv1alpha1.StartupModeDeferred, key: "_rwe_cmd_script", wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			claim := &agentsv1alpha1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{UID: "claim-uid"}, Spec: agentsv1alpha1.SandboxClaimSpec{SkipInitRuntime: true, Command: tt.command}}
+			claim := &agentsv1alpha1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{UID: "claim-uid"}, Spec: agentsv1alpha1.SandboxClaimSpec{SkipInitRuntime: true, Command: tt.command, EnvVars: map[string]string{"APP_MODE": "test"}}}
 			if tt.key != "" {
 				claim.Spec.EnvVars = map[string]string{tt.key: "value"}
 			}
-			pool := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool"}, Spec: agentsv1alpha1.SandboxSetSpec{StartupMode: tt.mode}}
+			pool := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool"}, Spec: agentsv1alpha1.SandboxSetSpec{StartupMode: tt.mode, TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "not-looked-up"}}}
 			opts, err := (&commonControl{}).buildClaimOptions(t.Context(), claim, pool)
 			if tt.wantErr {
 				require.ErrorIs(t, err, ErrInvalidClaimSpec)
 				return
 			}
 			require.NoError(t, err)
-			require.NotNil(t, opts.InitRuntime)
-			assert.True(t, opts.InitRuntime.SkipInit)
-			assert.Equal(t, tt.command, opts.InitRuntime.Command)
+			if tt.wantData {
+				require.NotNil(t, opts.InitRuntime)
+				assert.True(t, opts.InitRuntime.SkipInit)
+				assert.Equal(t, tt.command, opts.InitRuntime.Command)
+				assert.Equal(t, claim.Spec.EnvVars, opts.InitRuntime.EnvVars)
+			} else {
+				assert.Nil(t, opts.InitRuntime)
+			}
 		})
 	}
 }

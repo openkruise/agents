@@ -183,12 +183,13 @@ func (r *commonControl) EnsureSandboxRunning(ctx context.Context, args EnsureFun
 	r.syncStatusFromPod(pod, newStatus, true)
 	if pod.Status.Phase == corev1.PodRunning {
 		newStatus.Phase = agentsv1alpha1.SandboxRunning
-		if ready := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady)); ready != nil && ready.Status == metav1.ConditionTrue {
-			_, err := fenceDeferredStartupReady(box, pod, newStatus)
-			if err == nil {
-				err = fenceDeferredStartupHealth(box, newStatus)
+		if ready := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady)); ready != nil && ready.Status == metav1.ConditionTrue && utils.IsClaimedDeferredSandbox(box) {
+			_, err := syncDeferredRuntimeInitialization(box, pod, newStatus)
+			setNotReadyIfRuntimeInitializationPending(newStatus)
+			if err != nil {
+				return 0, err
 			}
-			return 0, err
+			return 0, fenceDeferredStartupHealth(box, newStatus)
 		}
 	}
 
@@ -204,28 +205,32 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 		return 0, nil
 	}
 
-	if box.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred && box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] == agentsv1alpha1.True {
+	claimedDeferred := utils.IsClaimedDeferredSandbox(box)
+	if claimedDeferred {
 		r.syncStatusFromPod(pod, newStatus, false)
 	}
-	initialDelivery, err := fenceDeferredStartupReady(box, pod, newStatus)
+	initialDelivery, err := syncDeferredRuntimeInitialization(box, pod, newStatus)
+	// Withhold Ready before any early return, including an in-place update
+	// still in progress. Initialization must also gate post-resume hooks.
+	initializationPending := setNotReadyIfRuntimeInitializationPending(newStatus)
 	if err != nil {
 		return 0, err
 	}
 	// Claim-time image/resize changes must progress even when the application
 	// has not been released. Leave replay and post-resume ordering unchanged.
-	updatedBeforeDelivery := initialDelivery && !RequiresUpgrade(box)
-	if updatedBeforeDelivery {
+	handleInplace := !RequiresUpgrade(box)
+	if handleInplace && initialDelivery {
 		if done, err := r.handleInplaceUpdateSandbox(ctx, args); err != nil || !done {
 			return 0, err
 		}
 	}
 
-	// Withhold Ready before any runtime call, including failures and waits for
-	// Pod readiness. Initialization must also gate postResume and other hooks.
-	if runtimeInitializationPending(newStatus) {
-		// Initialization and deferred delivery must target the current Pod, not
+	if initializationPending {
+		// Non-Deferred initialization must also target the current Pod, not
 		// the identity retained from before resume.
-		r.syncStatusFromPod(pod, newStatus, false)
+		if !claimedDeferred {
+			r.syncStatusFromPod(pod, newStatus, false)
+		}
 		pCond := utils.GetPodCondition(&pod.Status, corev1.PodReady)
 		if pCond == nil || pCond.Status != corev1.ConditionTrue {
 			klog.FromContext(ctx).Info("Waiting for pod ready before initialization", "sandbox", klog.KObj(box))
@@ -236,7 +241,7 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerAgentRuntimeInit)
 		err := r.initializer.Initialize(ctx, box, newStatus)
 		tracing.EndSpan(ctx, span, err)
-		pending := runtimeInitializationPending(newStatus)
+		pending := setNotReadyIfRuntimeInitializationPending(newStatus)
 		if err != nil {
 			return 0, err
 		}
@@ -264,7 +269,7 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	}
 
 	// Policies outside the full upgrade lifecycle reconcile in-place updates directly.
-	if !updatedBeforeDelivery && !RequiresUpgrade(box) {
+	if handleInplace && !initialDelivery {
 		done, err := r.handleInplaceUpdateSandbox(ctx, args)
 		if err != nil {
 			return 0, err
@@ -289,7 +294,7 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 // fenceDeferredStartupHealth withholds successful delivery accounting without
 // asking the lifecycle initializer to replay an already-published startup.
 func fenceDeferredStartupHealth(box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus) error {
-	if box.Spec.StartupMode != agentsv1alpha1.StartupModeDeferred || box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] != agentsv1alpha1.True {
+	if !utils.IsClaimedDeferredSandbox(box) {
 		return nil
 	}
 	request, err := utilruntime.GetInitRuntimeRequest(box)
@@ -302,10 +307,10 @@ func fenceDeferredStartupHealth(box *agentsv1alpha1.Sandbox, status *agentsv1alp
 	return err
 }
 
-// fenceDeferredStartupReady applies to both the first Running transition and
-// subsequent updates. Its result identifies an unfinished initial delivery.
-func fenceDeferredStartupReady(box *agentsv1alpha1.Sandbox, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) (bool, error) {
-	if box.Spec.StartupMode != agentsv1alpha1.StartupModeDeferred || box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] != agentsv1alpha1.True {
+// syncDeferredRuntimeInitialization records incomplete startup for the current
+// Pod. Its result identifies an unfinished initial delivery rather than replay.
+func syncDeferredRuntimeInitialization(box *agentsv1alpha1.Sandbox, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) (bool, error) {
+	if !utils.IsClaimedDeferredSandbox(box) {
 		return false, nil
 	}
 	request, err := utilruntime.GetInitRuntimeRequest(box)
@@ -318,7 +323,6 @@ func fenceDeferredStartupReady(box *agentsv1alpha1.Sandbox, pod *corev1.Pod, sta
 			Reason:  agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed,
 			Message: utils.TruncateConditionMessage(fmt.Sprintf("Runtime initialization failed: %v", err)), LastTransitionTime: metav1.Now(),
 		})
-		runtimeInitializationPending(status)
 		return false, err
 	}
 	if request.StartupDelivered && request.StartupPodUID == string(pod.UID) {
@@ -331,14 +335,12 @@ func fenceDeferredStartupReady(box *agentsv1alpha1.Sandbox, pod *corev1.Pod, sta
 			Message: "Waiting for deferred startup delivery to the current pod", LastTransitionTime: metav1.Now(),
 		})
 	}
-	runtimeInitializationPending(status)
 	return !request.StartupDelivered, nil
 }
 
-// runtimeInitializationPending holds Ready back when Initialize returned without
-// completing (for example, while the manager finishes deferred startup delivery).
-// Preserve the initializer's reason and message instead of reporting an error.
-func runtimeInitializationPending(newStatus *agentsv1alpha1.SandboxStatus) bool {
+// setNotReadyIfRuntimeInitializationPending withholds Ready, preserving the
+// initialization reason and message, and reports whether it did so.
+func setNotReadyIfRuntimeInitializationPending(newStatus *agentsv1alpha1.SandboxStatus) bool {
 	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 	if cond == nil || cond.Status == metav1.ConditionTrue {
 		return false

@@ -181,8 +181,7 @@ func observeDeferredStartupPod(ctx context.Context, sbx *Sandbox, expected *v1al
 	*observed = true
 	// A freshly claimed wrapper can be newer than the informer. Never
 	// replace its delivery record with the pre-claim warm-stock snapshot.
-	freshEnough := fresh.Generation >= expected.Generation && expectations.IsResourceVersionNewerOrEqual(expected.ResourceVersion, fresh.ResourceVersion)
-	if !freshEnough {
+	if fresh.Generation < expected.Generation || !expectations.IsResourceVersionNewerOrEqual(expected.ResourceVersion, fresh.ResourceVersion) {
 		return false, nil
 	}
 	sbx.Sandbox = fresh.DeepCopy()
@@ -200,33 +199,34 @@ func observeDeferredStartupPod(ctx context.Context, sbx *Sandbox, expected *v1al
 		init := GetSandboxCondition(fresh, v1alpha1.RuntimeInitialized)
 		active = init.Status != metav1.ConditionTrue && init.Reason == "StartupDeliveryPending"
 	}
-	if active && fresh.Spec.StartupMode == v1alpha1.StartupModeDeferred && fresh.Labels[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True &&
-		fresh.DeletionTimestamp.IsZero() &&
-		inplace.Reason != v1alpha1.SandboxInplaceUpdateReasonInplaceUpdating &&
-		(fresh.Spec.ShutdownTime == nil || time.Now().Before(fresh.Spec.ShutdownTime.Time)) {
-		switch inplace.Reason {
-		case v1alpha1.SandboxInplaceUpdateReasonFailed, v1alpha1.SandboxInplaceUpdateReasonUnsupportedResize:
-			return false, fmt.Errorf("sandbox in-place update failed: %s", inplace.Message)
-		}
-		pod := &corev1.Pod{}
-		if err := cache.GetClient().Get(ctx, key, pod); err != nil {
-			if !apierrors.IsNotFound(err) {
-				return false, err
-			}
-		} else if deferredStartupPodReady(fresh, pod, allowUnready) && pod.Labels[v1alpha1.PodLabelTemplateHash] == fresh.Status.UpdateRevision {
-			completed, err := inplaceupdate.IsInplaceUpdateCompleted(ctx, pod)
-			if err != nil {
-				return false, err
-			}
-			if completed {
-				sbx.Status.PodInfo = v1alpha1.PodInfo{PodUID: pod.UID, PodIP: pod.Status.PodIP, NodeName: pod.Spec.NodeName}
-				sbx.Status.SandboxIp = pod.Status.PodIP
-				sbx.Status.NodeName = pod.Spec.NodeName
-				return true, nil
-			}
-		}
+	if !active || !utils.IsClaimedDeferredSandbox(fresh) || !fresh.DeletionTimestamp.IsZero() {
+		return false, nil
 	}
-	return false, nil
+	if fresh.Spec.ShutdownTime != nil && !time.Now().Before(fresh.Spec.ShutdownTime.Time) {
+		return false, nil
+	}
+	switch inplace.Reason {
+	case v1alpha1.SandboxInplaceUpdateReasonInplaceUpdating:
+		return false, nil
+	case v1alpha1.SandboxInplaceUpdateReasonFailed, v1alpha1.SandboxInplaceUpdateReasonUnsupportedResize:
+		return false, fmt.Errorf("sandbox in-place update failed: %s", inplace.Message)
+	}
+
+	pod := &corev1.Pod{}
+	if err := cache.GetClient().Get(ctx, key, pod); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if !deferredStartupPodReady(fresh, pod, allowUnready) || pod.Labels[v1alpha1.PodLabelTemplateHash] != fresh.Status.UpdateRevision {
+		return false, nil
+	}
+	completed, err := inplaceupdate.IsInplaceUpdateCompleted(ctx, pod)
+	if err != nil || !completed {
+		return false, err
+	}
+	sbx.Status.PodInfo = v1alpha1.PodInfo{PodUID: pod.UID, PodIP: pod.Status.PodIP, NodeName: pod.Spec.NodeName}
+	sbx.Status.SandboxIp = pod.Status.PodIP
+	sbx.Status.NodeName = pod.Spec.NodeName
+	return true, nil
 }
 
 func deferredStartupPodReady(box *v1alpha1.Sandbox, pod *corev1.Pod, allowUnready bool) bool {

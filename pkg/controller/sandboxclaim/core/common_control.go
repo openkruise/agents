@@ -527,21 +527,29 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 	return claimengine.ValidateAndInitClaimOptions(opts)
 }
 
-// applyInitRuntimeOptions sets InitRuntime when the claim requires it and the
-// SandboxSet template provides an agent-runtime.
+// applyInitRuntimeOptions keeps Deferred startup data even when /init is skipped.
 func (c *commonControl) applyInitRuntimeOptions(ctx context.Context, opts *claimengine.Options, claim *agentsv1alpha1.SandboxClaim, sandboxSet *agentsv1alpha1.SandboxSet) error {
-	request := &runtimeconfig.InitRuntimeOptions{
-		EnvVars:     claim.Spec.EnvVars,
-		Command:     claim.Spec.Command,
-		AccessToken: opts.AccessToken,
-		SkipInit:    true,
+	deferred := sandboxSet.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred
+	shouldInit := false
+	if !claim.Spec.SkipInitRuntime {
+		var err error
+		shouldInit, err = c.hasClaimAgentRuntime(ctx, claim, sandboxSet)
+		if err != nil {
+			return err
+		}
 	}
-	if sandboxSet.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred {
-		opts.InitRuntime = request
+	if deferred || shouldInit {
+		opts.InitRuntime = &runtimeconfig.InitRuntimeOptions{
+			EnvVars:     claim.Spec.EnvVars,
+			Command:     claim.Spec.Command,
+			AccessToken: opts.AccessToken,
+			SkipInit:    !shouldInit,
+		}
 	}
-	if claim.Spec.SkipInitRuntime {
-		return nil
-	}
+	return nil
+}
+
+func (c *commonControl) hasClaimAgentRuntime(ctx context.Context, claim *agentsv1alpha1.SandboxClaim, sandboxSet *agentsv1alpha1.SandboxSet) (bool, error) {
 	logger := logf.FromContext(ctx).WithValues("SandboxClaim", klog.KObj(claim))
 	hasAgentRuntime := false
 	// Check condition A: Runtimes field contains agent-runtime
@@ -562,7 +570,7 @@ func (c *commonControl) applyInitRuntimeOptions(ctx context.Context, opts *claim
 			} else {
 				logger.Error(err, "failed to get sandbox template for checking agent runtime")
 			}
-			return err
+			return false, err
 		}
 
 		if podTemplateSpec != nil {
@@ -575,14 +583,10 @@ func (c *commonControl) applyInitRuntimeOptions(ctx context.Context, opts *claim
 		}
 	}
 
-	if hasAgentRuntime {
-		request.SkipInit = false
-		opts.InitRuntime = request
-	} else {
-		logger.Error(fmt.Errorf("agent-runtime not configured in SandboxSet"), "SkipInitRuntime is false but no agent-runtime found, skip InitRuntime",
-			"sandboxSet", klog.KObj(sandboxSet), "claim", klog.KObj(claim))
+	if !hasAgentRuntime {
+		logger.Error(fmt.Errorf("agent-runtime not configured in SandboxSet"), "SkipInitRuntime is false but no agent-runtime found, skip InitRuntime")
 	}
-	return nil
+	return hasAgentRuntime, nil
 }
 
 // buildCSIMountOptions generates CSI mount options and storage-auth annotation

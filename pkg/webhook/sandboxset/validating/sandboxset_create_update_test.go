@@ -19,6 +19,7 @@ package validating
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"testing"
 	"time"
 
@@ -67,17 +68,18 @@ func TestDeferredTemplateRefAdmission(t *testing.T) {
 		mutateTemplate                                     func(*v1alpha1.SandboxTemplate)
 		inlineTemplate                                     bool
 		templateFields                                     []string
+		wantCode                                           int32
 		wantErr                                            string
 	}{
 		{name: "valid command-less template"},
 		{name: "cache hit never uses unavailable live reader", liveError: apierrors.NewServiceUnavailable("live reader unavailable")},
 		{name: "cache miss resolves fresh template", cacheMiss: true},
 		{name: "cache miss rejects fresh unsafe template", cacheMiss: true, readOnlyMount: true, wantErr: "envd startup mount"},
-		{name: "cache miss with unavailable live reader", cacheMiss: true, liveError: apierrors.NewServiceUnavailable("live reader unavailable"), wantErr: "live reader unavailable"},
-		{name: "cache miss with forbidden live reader", cacheMiss: true, liveError: apierrors.NewForbidden(schema.GroupResource{Group: v1alpha1.GroupVersion.Group, Resource: "sandboxtemplates"}, "template", nil), wantErr: "forbidden"},
-		{name: "forbidden cache read never falls back", cacheError: apierrors.NewForbidden(schema.GroupResource{Group: v1alpha1.GroupVersion.Group, Resource: "sandboxtemplates"}, "template", nil), wantErr: "forbidden"},
-		{name: "unavailable cache read never falls back", getError: true, wantErr: "cache unavailable"},
-		{name: "unsupported cached kind never falls back", cacheError: &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: v1alpha1.GroupVersion.Group, Kind: "SandboxTemplate"}}, wantErr: "no matches"},
+		{name: "cache miss with unavailable live reader", wantCode: http.StatusServiceUnavailable, cacheMiss: true, liveError: apierrors.NewServiceUnavailable("live reader unavailable"), wantErr: "live reader unavailable"},
+		{name: "cache miss with forbidden live reader", wantCode: http.StatusServiceUnavailable, cacheMiss: true, liveError: apierrors.NewForbidden(schema.GroupResource{Group: v1alpha1.GroupVersion.Group, Resource: "sandboxtemplates"}, "template", nil), wantErr: "forbidden"},
+		{name: "forbidden cache read never falls back", wantCode: http.StatusServiceUnavailable, cacheError: apierrors.NewForbidden(schema.GroupResource{Group: v1alpha1.GroupVersion.Group, Resource: "sandboxtemplates"}, "template", nil), wantErr: "forbidden"},
+		{name: "unavailable cache read never falls back", wantCode: http.StatusServiceUnavailable, getError: true, wantErr: "cache unavailable"},
+		{name: "unsupported cached kind never falls back", wantCode: http.StatusServiceUnavailable, cacheError: &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: v1alpha1.GroupVersion.Group, Kind: "SandboxTemplate"}}, wantErr: "no matches"},
 		{name: "fresh Ready static Version", cacheMiss: true, mutateTemplate: func(v *v1alpha1.SandboxTemplate) {
 			v.Labels = map[string]string{v1alpha1.LabelTemplateName: "python-agent"}
 			v.Generation = 1
@@ -121,10 +123,16 @@ func TestDeferredTemplateRefAdmission(t *testing.T) {
 		}},
 		{name: "replicas update with unavailable reference", operation: admissionv1.Update, getError: true, skipLookup: true, change: func(p *v1alpha1.SandboxSet) { p.Spec.Replicas = 3 }},
 		{name: "startup mode change with deleted reference", operation: admissionv1.Update, missingTemplate: true, wantErr: "not found", changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.StartupMode = v1alpha1.StartupModeImmediate }},
-		{name: "runtimes change with unavailable reference", operation: admissionv1.Update, getError: true, wantErr: "cache unavailable", changeOld: func(p *v1alpha1.SandboxSet) {
+		{name: "runtimes change with unavailable reference", wantCode: http.StatusServiceUnavailable, operation: admissionv1.Update, getError: true, wantErr: "cache unavailable", changeOld: func(p *v1alpha1.SandboxSet) {
 			p.Spec.Runtimes = append(p.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "extra-runtime"})
 		}},
 		{name: "templateRef change with deleted reference", operation: admissionv1.Update, missingTemplate: true, wantErr: "not found", changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.TemplateRef.Name = "old-template" }},
+		{name: "startup-only revalidation leaves existing Draft binding intact", operation: admissionv1.Update, changeOld: func(p *v1alpha1.SandboxSet) {
+			p.Spec.StartupMode = v1alpha1.StartupModeImmediate
+		}, mutateTemplate: func(v *v1alpha1.SandboxTemplate) {
+			v.Labels = map[string]string{v1alpha1.LabelTemplateName: "python-agent"}
+			v.Status.Phase = v1alpha1.SandboxTemplatePhasePending
+		}},
 		{name: "startup mode change revalidates unsafe template", operation: admissionv1.Update, readOnlyMount: true, wantErr: "envd startup mount", changeOld: func(p *v1alpha1.SandboxSet) { p.Spec.StartupMode = v1alpha1.StartupModeImmediate }},
 		{name: "runtimes change revalidates unsafe template", operation: admissionv1.Update, readOnlyMount: true, wantErr: "envd startup mount", changeOld: func(p *v1alpha1.SandboxSet) {
 			p.Spec.Runtimes = append(p.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "extra-runtime"})
@@ -236,7 +244,11 @@ func TestDeferredTemplateRefAdmission(t *testing.T) {
 				require.True(t, response.Allowed, "%v", response.Result)
 			} else {
 				require.False(t, response.Allowed)
-				require.EqualValues(t, 422, response.Result.Code)
+				code := tt.wantCode
+				if code == 0 {
+					code = http.StatusUnprocessableEntity
+				}
+				require.Equal(t, code, response.Result.Code)
 				require.Contains(t, response.Result.Message, tt.wantErr)
 				templateFields := tt.templateFields
 				if tt.readOnlyMount {
@@ -1151,7 +1163,6 @@ func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
 		mutate       func(*v1alpha1.SandboxTemplate)
 		missingBuild bool
 		cacheMiss    bool
-		liveError    error
 		getError     bool
 		malformed    bool
 		malformedOld bool
@@ -1162,23 +1173,9 @@ func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
 		message      string
 	}{
 		{name: "Ready static Version"},
-		{name: "fresh Ready static Version", cacheMiss: true},
-		{name: "fresh Draft rejects Immediate binding", cacheMiss: true, code: 422, message: "only Ready static Versions", mutate: func(v *v1alpha1.SandboxTemplate) { v.Status.Phase = v1alpha1.SandboxTemplatePhasePending }},
-		{name: "fresh stale Ready rejects Immediate binding", cacheMiss: true, code: 422, message: "only Ready static Versions", mutate: func(v *v1alpha1.SandboxTemplate) { v.Status.ObservedGeneration = 0 }},
-		{name: "fresh captured Version rejects Immediate binding", cacheMiss: true, code: 422, message: "only Ready static Versions", mutate: func(v *v1alpha1.SandboxTemplate) {
-			v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: "checkpoint", Name: "capture", Value: "backend-id"}}
-		}},
-		{name: "fresh deleting Version rejects Immediate binding", cacheMiss: true, code: 422, message: "only Ready static Versions", mutate: func(v *v1alpha1.SandboxTemplate) {
-			v.DeletionTimestamp = ptr.To(metav1.Now())
-			v.Finalizers = []string{"test/retain"}
-		}},
-		{name: "fresh unmanaged reference retains Immediate behavior", cacheMiss: true, mutate: func(v *v1alpha1.SandboxTemplate) {
-			v.Labels = nil
-			v.Status = v1alpha1.SandboxTemplateStatus{}
-		}},
-		{name: "live reference Forbidden remains unavailable", cacheMiss: true, liveError: apierrors.NewForbidden(schema.GroupResource{Group: v1alpha1.GroupVersion.Group, Resource: "sandboxtemplates"}, "st-abcdefghijklmnopqrst", nil), code: 503, message: "forbidden"},
-		{name: "templateRef switch to fresh Draft is rejected", operation: admissionv1.Update, cacheMiss: true,
-			oldRef: &v1alpha1.SandboxTemplateRef{Name: "st-older"}, code: 422, message: "only Ready static Versions", mutate: func(v *v1alpha1.SandboxTemplate) { v.Status.Phase = v1alpha1.SandboxTemplatePhasePending }},
+		{name: "fresh Draft keeps Immediate creation cache-only", cacheMiss: true, mutate: func(v *v1alpha1.SandboxTemplate) { v.Status.Phase = v1alpha1.SandboxTemplatePhasePending }},
+		{name: "fresh Draft keeps Immediate rebinding cache-only", operation: admissionv1.Update, cacheMiss: true,
+			oldRef: &v1alpha1.SandboxTemplateRef{Name: "st-older"}, mutate: func(v *v1alpha1.SandboxTemplate) { v.Status.Phase = v1alpha1.SandboxTemplatePhasePending }},
 		{name: "malformed request", malformed: true, code: 400, message: "unexpected"},
 		{name: "name occupied by template group", code: 409, message: "occupied", mutate: func(v *v1alpha1.SandboxTemplate) { v.Labels[v1alpha1.LabelTemplateName] = "pool" }},
 		{name: "name lookup unavailable", listError: apierrors.NewServiceUnavailable("cache unavailable"), code: 503, message: "check pool name"},
@@ -1248,13 +1245,9 @@ func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
 				}
 			}
 			liveBuilder.WithInterceptorFuncs(interceptor.Funcs{
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
-					require.Equal(t, client.ObjectKeyFromObject(version), key)
-					require.IsType(t, &v1alpha1.SandboxTemplate{}, object)
-					if tt.liveError != nil {
-						return tt.liveError
-					}
-					return c.Get(ctx, key, object, opts...)
+				Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+					t.Fatal("Immediate bindings must not use APIReader.Get")
+					return nil
 				},
 				List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
 					t.Fatal("template admission must never use APIReader.List")

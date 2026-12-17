@@ -4165,6 +4165,7 @@ func TestCommonControlEnsureSandboxUpdatedDeferredStartupReadiness(t *testing.T)
 			}
 			recorder := record.NewFakeRecorder(30)
 			calls := 0
+			identitySyncs := 0
 			status := box.Status.DeepCopy()
 			status.Phase = agentsv1alpha1.SandboxRunning
 			utils.SetSandboxCondition(status, metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue, Reason: agentsv1alpha1.SandboxReadyReasonPodReady})
@@ -4178,7 +4179,13 @@ func TestCommonControlEnsureSandboxUpdatedDeferredStartupReadiness(t *testing.T)
 			}
 			control := &commonControl{Client: fc, recorder: recorder,
 				initializer:  &defaultSandboxInitializer{client: fc, apiReader: fc, recorder: recorder},
-				probeManager: NewPodProbeManager(fc, recorder), syncStatusFromPod: defaultCommonSyncStatusFromPod,
+				probeManager: NewPodProbeManager(fc, recorder),
+				syncStatusFromPod: func(pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus, syncReady bool) {
+					if !syncReady {
+						identitySyncs++
+					}
+					defaultCommonSyncStatusFromPod(pod, status, syncReady)
+				},
 				lifecycleHooks: NewLifecycleHookManager(1, func(context.Context, *agentsv1alpha1.Sandbox, *agentsv1alpha1.LifecycleAction) (int32, string, string, error) {
 					calls++
 					return 0, "", "", nil
@@ -4210,6 +4217,7 @@ func TestCommonControlEnsureSandboxUpdatedDeferredStartupReadiness(t *testing.T)
 			}
 			require.NoError(t, err)
 			if tt.claimed && tt.signal != "sandbox-uid" && tt.record == "" {
+				assert.Equal(t, 1, identitySyncs, "sync the current Pod once before initialization waits")
 				assert.Equal(t, time.Second, requeue)
 				assert.Zero(t, calls)
 				init := hookCondition(t, status, agentsv1alpha1.RuntimeInitialized)

@@ -168,7 +168,7 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	sbx = created
 	startupPublished := false
 	defer func() {
-		if !startupPublished && !errors.Is(err, runtime.ErrStartupPublicationUncertain) {
+		if !runtime.StartupPublicationMayHaveSucceeded(startupPublished, err) {
 			err = clearFailedSandbox(ctx, created, err, opts.ReserveFailedSandboxFor, opts.Admission, lockString)
 		}
 		err = cloneErrorAfterCreate(err, opts.Name, created)

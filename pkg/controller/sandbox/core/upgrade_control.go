@@ -428,7 +428,7 @@ func (r *UpgradeControl) handleResuming(ctx context.Context, args EnsureFuncArgs
 		if err := r.initializer.Initialize(ctx, box, newStatus); err != nil {
 			return err
 		}
-		if runtimeInitializationPending(newStatus) {
+		if setNotReadyIfRuntimeInitializationPending(newStatus) {
 			return nil
 		}
 	}
@@ -561,7 +561,7 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 	if err := r.initializer.Initialize(ctx, box, newStatus); err != nil {
 		return false, err
 	}
-	if runtimeInitializationPending(newStatus) {
+	if setNotReadyIfRuntimeInitializationPending(newStatus) {
 		return false, nil
 	}
 

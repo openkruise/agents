@@ -199,6 +199,12 @@ var startupStagePath = regexp.MustCompile(`^/mnt/envd/claim/\.startup-[A-Za-z0-9
 
 var ErrStartupPublicationUncertain = errors.New("startup publication outcome is uncertain")
 
+// StartupPublicationMayHaveSucceeded reports whether release is confirmed or
+// cannot be ruled out, including when recording completion subsequently fails.
+func StartupPublicationMayHaveSucceeded(published bool, err error) bool {
+	return published || errors.Is(err, ErrStartupPublicationUncertain)
+}
+
 const startupPublicationLockBusyExitCode = 75
 
 type startupDeliveryError struct {

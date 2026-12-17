@@ -135,7 +135,7 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 	sbxForInit.Status = *newStatus.DeepCopy()
 
 	var startupRequest *runtimeconfig.InitRuntimeOptions
-	if box.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred && box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] == agentsv1alpha1.True {
+	if utils.IsClaimedDeferredSandbox(box) {
 		var err error
 		startupRequest, err = utilruntime.GetInitRuntimeRequest(box)
 		if err != nil {
@@ -148,27 +148,22 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 			return nil
 		}
 		initCondition := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
-		publicationUncertain := initCondition != nil && initCondition.Reason == startupPublicationUncertainReason
-		deliveryPending := !startupRequest.StartupDelivered || publicationUncertain
+		// An unfinished claim or an unconfirmed replay can still have remote post-processes in flight.
+		var pendingErr error
+		if initCondition != nil && initCondition.Reason == startupPublicationUncertainReason {
+			pendingErr = utilruntime.ErrStartupPublicationUncertain
+		} else if !startupRequest.StartupDelivered {
+			pendingErr = utilruntime.ErrStartupDeliveryPending
+		}
 		published, err := utilruntime.StartupDataPublished(ctx, sbxForInit, rtOpts...)
 		if err != nil {
-			err = fmt.Errorf("failed to verify startup publication: %w", err)
-			if publicationUncertain {
-				err = errors.Join(utilruntime.ErrStartupPublicationUncertain, err)
-			} else if deliveryPending {
-				err = errors.Join(utilruntime.ErrStartupDeliveryPending, err)
-			}
-			return err
+			return errors.Join(pendingErr, fmt.Errorf("failed to verify startup publication: %w", err))
 		}
 		if published {
 			return utilruntime.RecordStartupDelivered(ctx, sbxForInit, client)
 		}
-		// An unfinished claim or an unconfirmed replay can still have remote post-processes in flight.
-		if publicationUncertain {
-			return utilruntime.ErrStartupPublicationUncertain
-		}
-		if deliveryPending {
-			return utilruntime.ErrStartupDeliveryPending
+		if pendingErr != nil {
+			return pendingErr
 		}
 	}
 

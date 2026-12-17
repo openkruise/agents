@@ -725,6 +725,25 @@ func TestStartupDeliveryErrorPreservesClassification(t *testing.T) {
 	}
 }
 
+func TestStartupPublicationMayHaveSucceeded(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		published bool
+		err       error
+		want      bool
+	}{
+		{name: "confirmed publication", published: true, want: true},
+		{name: "completion write failed after publication", published: true, err: errors.New("failed to record completion"), want: true},
+		{name: "unconfirmed publication", err: fmt.Errorf("response lost: %w", ErrStartupPublicationUncertain), want: true},
+		{name: "known pre-publication failure", err: errors.New("failed to stage startup data")},
+		{name: "no publication"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, StartupPublicationMayHaveSucceeded(tt.published, tt.err))
+		})
+	}
+}
+
 func TestStartupDataPublished(t *testing.T) {
 	for _, tt := range []struct {
 		name      string

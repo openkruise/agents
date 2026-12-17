@@ -240,7 +240,7 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	defer func() {
 		freeWorkerOnce()
 		// Never clean up a Sandbox once Deferred startup was published or may have been published.
-		if !startupPublished && !errors.Is(err, runtime.ErrStartupPublicationUncertain) {
+		if !runtime.StartupPublicationMayHaveSucceeded(startupPublished, err) {
 			err = ClearFailedSandbox(ctx, claimed, err, opts.ReserveFailedSandboxFor, opts.Admission, lockString)
 		}
 		if err != nil {
@@ -534,7 +534,7 @@ func runClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 			return false, err
 		}
 		published, err := runtime.PublishStartupAndWaitForHealth(ctx, sbx.Sandbox, cache.GetClient(), readyDeadline, rtOpts...)
-		if err != nil && !published && !errors.Is(err, runtime.ErrStartupPublicationUncertain) && !wait.Interrupted(err) {
+		if err != nil && !runtime.StartupPublicationMayHaveSucceeded(published, err) && !wait.Interrupted(err) {
 			err = RetriableError{Message: fmt.Sprintf("failed to deliver startup data: %v", err), cause: err}
 		}
 		return published, err
@@ -1332,7 +1332,7 @@ func WaitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout tim
 	// Wait for the owned native Pod instead, or recovery would wait for the
 	// readiness condition that only its own delivery can unblock.
 	deferredPending := false
-	if sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred && sbx.Labels[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True {
+	if utils.IsClaimedDeferredSandbox(sbx.Sandbox) {
 		request, readErr := runtime.GetInitRuntimeRequest(sbx.Sandbox)
 		if readErr != nil {
 			return cost, nil, readErr
