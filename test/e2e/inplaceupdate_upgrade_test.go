@@ -518,7 +518,9 @@ var _ = Describe("InplaceUpdate Upgrade via SandboxUpdateOps", func() {
 			Expect(pod.UID).To(Equal(originalPod.UID), "pre-validation must not recreate the Pod")
 			Expect(pod.Spec).To(Equal(originalPod.Spec), "pre-validation must not change the Pod spec")
 		})
+	})
 
+	Context("Covered resource targets", func() {
 		It("should complete when the pod resources cover the requested target", func() {
 			labelValue := fmt.Sprintf("inplace-qos-covered-%d", time.Now().UnixNano())
 			sbx := newInplaceSandbox(fmt.Sprintf("inplace-qos-covered-%d", time.Now().UnixNano()), labelValue)

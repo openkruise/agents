@@ -66,4 +66,4 @@ jobs:
       - name: Run E2E Tests
         run: |
           export KUBECONFIG=/home/runner/.kube/config
-          hack/run-agents-e2e-test.sh --print-info --focus 'Sandbox Upgrade Lifecycle|SandboxUpdateOps E2E'
+          hack/run-agents-e2e-test.sh --print-info --focus 'Sandbox Upgrade Lifecycle|SandboxUpdateOps E2E|InplaceUpdate'

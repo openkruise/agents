@@ -604,7 +604,7 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 
 	Context("Resource overrides and terminal failures", func() {
 		It("should preserve InplaceUpdate success for a covered resource downscale", func() {
-			sbx := newClaimSandbox(fmt.Sprintf("claim-qos-fail-%d", time.Now().UnixNano()))
+			sbx := newClaimSandbox(fmt.Sprintf("claim-qos-covered-%d", time.Now().UnixNano()))
 			// Start Guaranteed: every container (including the sidecar init
 			// container) must have request==limit for both CPU and memory.
 			sbx.Spec.EmbeddedSandboxTemplate.Template.Spec.InitContainers[0].Resources = corev1.ResourceRequirements{
