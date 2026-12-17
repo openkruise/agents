@@ -7341,7 +7341,7 @@ func TestReconcile_SandboxNotFoundCleanup(t *testing.T) {
 	}
 }
 
-func TestReconcile_StatusBoundPodOwnershipMismatch(t *testing.T) {
+func TestReconcile_TerminationPreservesPodWithWrongOwner(t *testing.T) {
 	const (
 		namespace = "default"
 		boxName   = "test-sandbox"
@@ -7440,8 +7440,8 @@ func TestReconcile_StatusBoundPodOwnershipMismatch(t *testing.T) {
 			assert.Nil(t, survivingPod.DeletionTimestamp)
 
 			updatedBox := &agentsv1alpha1.Sandbox{}
-			require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: boxName}, updatedBox))
-			assert.Contains(t, updatedBox.Finalizers, core.SandboxFinalizer)
+			err = fakeClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: boxName}, updatedBox)
+			assert.True(t, apierrors.IsNotFound(err), "Sandbox deletion should finish: %v", err)
 		})
 	}
 }

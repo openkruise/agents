@@ -288,13 +288,20 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// A binding can still point to a Pod that was transferred or whose name
 	// was reused. Pending handles name conflicts explicitly.
 	phase := box.Status.Phase
-	if pod != nil && !metav1.IsControlledBy(pod, box) {
+	if pod != nil && !utils.IsPodOwnedBySandbox(pod, box) {
 		waking := phase == agentsv1alpha1.SandboxPaused && !box.Spec.Paused
 		pausing := box.Spec.Paused && (phase == agentsv1alpha1.SandboxPaused || phase == agentsv1alpha1.SandboxRunning)
-		// Keep handling a same-name ownerless Pod on the legacy pause path.
-		foreignPod := pod.Name != box.Name || metav1.GetControllerOfNoCopy(pod) != nil
-		if waking || phase == agentsv1alpha1.SandboxResuming || phase == agentsv1alpha1.SandboxUpgrading || (pausing && foreignPod) {
+		terminating := !box.DeletionTimestamp.IsZero()
+		hasBinding := box.Status.PodInfo.Name != ""
+		// Keep handling unbound, same-name, ownerless Pods on legacy cleanup paths.
+		foreignPod := hasBinding || metav1.GetControllerOfNoCopy(pod) != nil
+		if waking || phase == agentsv1alpha1.SandboxResuming || phase == agentsv1alpha1.SandboxUpgrading || ((pausing || terminating) && foreignPod) {
 			pod = nil
+		} else if hasBinding && phase != agentsv1alpha1.SandboxPending {
+			logger.Error(fmt.Errorf("Pod %s/%s is not owned by Sandbox UID %s", pod.Namespace, pod.Name, box.UID),
+				"Sandbox status bound pod owner reference no longer belongs to sandbox",
+				"pod", klog.KObj(pod), "podOwner", metav1.GetControllerOf(pod))
+			return reconcile.Result{}, nil
 		}
 	}
 	if pod == nil && podKey.Name != box.Name {
@@ -305,7 +312,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		if client.IgnoreNotFound(getErr) != nil {
 			return reconcile.Result{}, getErr
 		}
-		if getErr == nil && metav1.IsControlledBy(replacement, box) {
+		if getErr == nil && utils.IsPodOwnedBySandbox(replacement, box) {
 			pod = replacement
 		}
 	}

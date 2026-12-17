@@ -586,7 +586,7 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 		if r.deletePodForUpgrade != nil {
 			err = r.deletePodForUpgrade(ctx, box, pod)
 		} else {
-			err = r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID})
+			err = r.Delete(ctx, pod, podDeletePreconditions(pod))
 		}
 		if err != nil {
 			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Delete, pod.Name)

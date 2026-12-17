@@ -3214,6 +3214,8 @@ func TestPodControl_CreatePod_AlreadyExists(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, pod)
 				assert.Equal(t, existingPod.UID, pod.UID)
+				assert.Equal(t, existingPod.Name, pod.Name)
+				assert.Equal(t, existingPod.Name, status.PodInfo.Name)
 			case tt.wantFallback:
 				require.NoError(t, err)
 				assert.Nil(t, pod)
@@ -3225,8 +3227,6 @@ func TestPodControl_CreatePod_AlreadyExists(t *testing.T) {
 			}
 		})
 	}
-	assert.Equal(t, existingPod.Name, pod.Name)
-	assert.Equal(t, existingPod.Name, newStatus.PodInfo.Name)
 }
 
 func TestPodControl_CreatePod_WithSidecarInjection(t *testing.T) {
