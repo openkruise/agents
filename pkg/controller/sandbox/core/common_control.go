@@ -354,12 +354,8 @@ func defaultSyncStatusFromPod(
 }
 
 func (r *commonControl) EnsureSandboxPaused(ctx context.Context, args EnsureFuncArgs) error {
-	// Reclaim pauses exactly like Stop: delete the Pod and keep the Sandbox object.
-	// Neither checkpointing nor an explicit CSI unmount happens here. On-demand
-	// mounts are published by the runtime sidecar from the Sandbox annotation,
-	// which pause does not touch, so they are re-established at their original
-	// paths when the sandbox resumes. Only the condition reason differs, so a
-	// Reclaim pause stays distinguishable from a Stop pause.
+	// Reclaim shares Stop's deletion path. Runtime initialization restores
+	// on-demand mounts from the Sandbox annotations on resume.
 	reason := agentsv1alpha1.SandboxPausedReasonStopPauseSucceed
 	if agentsv1alpha1.PauseStrategyTypeFor(args.Box) == agentsv1alpha1.PauseStrategyReclaim {
 		reason = agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed
@@ -532,10 +528,6 @@ func deleteTerminatingPod(ctx context.Context, cli client.Client, box *agentsv1a
 	}
 	klog.FromContext(ctx).Info("delete pod success", "sandbox", klog.KObj(box))
 	return nil
-}
-
-func (r *commonControl) ReleaseStaleReclaimDonorLock(ctx context.Context, donor *agentsv1alpha1.Sandbox) error {
-	return r.reclaimControl.ReleaseStaleReclaimDonorLock(ctx, donor)
 }
 
 // CommonInPlaceUpdateHandler implements the inplace update handler for common controller

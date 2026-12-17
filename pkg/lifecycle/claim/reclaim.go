@@ -81,16 +81,8 @@ type ReclaimPickResult struct {
 	Pod *corev1.Pod
 }
 
-// PickForReclaim selects and locks a pool sandbox whose Pod can be adopted by a
-// resuming Reclaim sandbox.
-//
-// It is deliberately narrower than TryClaimSandbox: no readiness wait, no quota or
-// admission check, no speculation and no cold-start creation. The resuming sandbox
-// already exists, already passed admission when it was created, and owns its own
-// fallback, so the only work left here is to find a donor and win the lock on it.
-// Selection still goes through the claim machinery — pickCache plus the optimistic
-// lock on the Kubernetes update API — so a donor can never be handed to a resume
-// and to an ordinary claim at the same time.
+// PickForReclaim uses the ordinary claim pick cache and optimistic donor lock.
+// The receiver already passed admission and handles its own cold-start fallback.
 func PickForReclaim(
 	ctx context.Context,
 	opts ReclaimPickOptions,
@@ -221,16 +213,11 @@ func ReclaimDonorRejection(donor *v1alpha1.Sandbox, pool string, runtimes []v1al
 
 // CanAdoptPod checks that the donor still controls a running Pod.
 func CanAdoptPod(donor *v1alpha1.Sandbox, pod *corev1.Pod) bool {
-	return pod != nil && metav1.IsControlledBy(pod, donor) && pod.DeletionTimestamp.IsZero() && pod.Status.Phase == corev1.PodRunning
+	return utils.IsPodOwnedBySandbox(pod, donor) && pod.DeletionTimestamp.IsZero() && pod.Status.Phase == corev1.PodRunning
 }
 
-// runtimeConfigsEqual reports whether two runtime configuration slices request the
-// same set of sidecars. Order is irrelevant: the slice is materialized into the Pod
-// spec, so two sandboxes requesting the same runtimes in a different order produce
-// the same sidecar set. A RuntimeConfig carries only its name, which makes the name
-// set the whole comparison — and the decisive one, because a missing CSI sidecar
-// means no endpoint for the volume re-mount and a missing agent-runtime means
-// nowhere to send the /init handshake.
+// Runtimes are identified by name. A donor must provide the same sidecars
+// for runtime initialization and CSI mounts, regardless of their order.
 func runtimeConfigsEqual(a, b []v1alpha1.RuntimeConfig) bool {
 	if len(a) != len(b) {
 		return false

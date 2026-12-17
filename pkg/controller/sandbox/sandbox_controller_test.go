@@ -871,11 +871,29 @@ func TestSandboxReconciler_Reconcile(t *testing.T) {
 	}
 }
 
-func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
+func newReclaimReconciler(t *testing.T, box *agentsv1alpha1.Sandbox, funcs interceptor.Funcs, others ...client.Object) *SandboxReconciler {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(box).
+		WithObjects(box).WithObjects(others...).WithInterceptorFuncs(funcs).Build()
+	recorder := record.NewFakeRecorder(20)
+	rateLimiter := core.NewRateLimiter()
+	t.Cleanup(func() {
+		core.ResourceVersionExpectations.Delete(box)
+		core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+	})
+	return &SandboxReconciler{
+		Client: cli, recorder: recorder, rateLimiter: rateLimiter,
+		controls: core.NewSandboxControl(core.SandboxControlArgs{
+			Client: cli, Recorder: recorder, RateLimiter: rateLimiter,
+			PodControl: core.NewPodControl(cli, recorder, core.GeneratePodFromSandbox),
+		}),
+	}
+}
 
+func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 	for _, hideConflictFromCache := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cache miss=%t", hideConflictFromCache), func(t *testing.T) {
 			ctx := t.Context()
@@ -896,57 +914,42 @@ func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 			}}
 			key := client.ObjectKeyFromObject(box)
 			req := ctrl.Request{NamespacedName: key}
-			t.Cleanup(func() {
-				core.ResourceVersionExpectations.Delete(box)
-				core.ScaleExpectation.DeleteExpectations(key.String())
-			})
-			apiClient := fake.NewClientBuilder().WithScheme(scheme).
-				WithStatusSubresource(box).WithObjects(box, recipient, conflictingPod).Build()
-			cachedClient := interceptor.NewClient(apiClient, interceptor.Funcs{
+			reconciler := newReclaimReconciler(t, box, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if _, isPod := obj.(*corev1.Pod); hideConflictFromCache && isPod && k == key {
 						return apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, k.Name)
 					}
 					return c.Get(ctx, k, obj, opts...)
 				},
-			})
-			recorder := record.NewFakeRecorder(20)
-			rateLimiter := core.NewRateLimiter()
-			podControl := core.NewPodControl(cachedClient, recorder, core.GeneratePodFromSandbox)
-			reconciler := &SandboxReconciler{
-				Client: cachedClient, recorder: recorder, rateLimiter: rateLimiter,
-				controls: core.NewSandboxControl(core.SandboxControlArgs{
-					Client: cachedClient, Recorder: recorder, RateLimiter: rateLimiter, PodControl: podControl,
-				}),
-			}
+			}, recipient, conflictingPod)
 
 			if hideConflictFromCache {
 				_, err := reconciler.Reconcile(ctx, req)
 				require.ErrorContains(t, err, "read existing Pod")
 				stored := &agentsv1alpha1.Sandbox{}
-				require.NoError(t, apiClient.Get(ctx, key, stored))
+				require.NoError(t, reconciler.Get(ctx, key, stored))
 				require.Empty(t, stored.Status.PodInfo.Name)
 				hideConflictFromCache = false
 			}
 			_, err := reconciler.Reconcile(ctx, req)
 			require.NoError(t, err)
 			stored := &agentsv1alpha1.Sandbox{}
-			require.NoError(t, apiClient.Get(ctx, key, stored))
+			require.NoError(t, reconciler.Get(ctx, key, stored))
 			fallback := "sbx-" + string(box.UID)
 			require.Equal(t, fallback, stored.Status.PodInfo.Name)
 			require.Equal(t, agentsv1alpha1.SandboxPending, stored.Status.Phase)
 			remaining := &corev1.Pod{}
-			require.NoError(t, apiClient.Get(ctx, key, remaining))
+			require.NoError(t, reconciler.Get(ctx, key, remaining))
 			require.True(t, metav1.IsControlledBy(remaining, recipient))
 
 			// Releasing the original name must not change the choice on retry.
-			require.NoError(t, apiClient.Delete(ctx, remaining))
+			require.NoError(t, reconciler.Delete(ctx, remaining))
 			for range 2 {
 				_, err := reconciler.Reconcile(ctx, req)
 				require.NoError(t, err)
 			}
 			pods := &corev1.PodList{}
-			require.NoError(t, apiClient.List(ctx, pods, client.InNamespace(box.Namespace)))
+			require.NoError(t, reconciler.List(ctx, pods, client.InNamespace(box.Namespace)))
 			require.Len(t, pods.Items, 1)
 			assert.Equal(t, fallback, pods.Items[0].Name)
 			assert.True(t, metav1.IsControlledBy(&pods.Items[0], box))
@@ -954,73 +957,48 @@ func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 	}
 }
 
-func TestReconcile_ReclaimDonorReleasesLockWhenReceiverIsGone(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, clientgoscheme.AddToScheme(scheme))
-	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+func TestReconcile_ReclaimDonorLock(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		active bool
+	}{
+		{name: "receiver gone"},
+		{name: "receiver still adopting", active: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			donor := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+				Name: "donor", Namespace: "default", UID: "donor-uid",
+				Annotations: map[string]string{
+					agentsv1alpha1.AnnotationLock:           "receiver-uid",
+					agentsv1alpha1.AnnotationOwner:          "receiver",
+					agentsv1alpha1.AnnotationReclaimDonorOf: "receiver",
+				},
+			}}
+			reconciler := newReclaimReconciler(t, donor, interceptor.Funcs{})
+			if tt.active {
+				receiver := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+					Name: "receiver", Namespace: donor.Namespace, UID: "receiver-uid",
+					Annotations: map[string]string{agentsv1alpha1.AnnotationReclaimAdoptedFrom: `{"donorName":"donor"}`},
+				}}
+				require.NoError(t, reconciler.Create(t.Context(), receiver))
+			}
 
-	lockedDonor := func() *agentsv1alpha1.Sandbox {
-		return &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-			Name: "donor", Namespace: "default", UID: "donor-uid",
-			Annotations: map[string]string{
-				agentsv1alpha1.AnnotationLock:           "receiver-uid",
-				agentsv1alpha1.AnnotationOwner:          "receiver",
-				agentsv1alpha1.AnnotationReclaimDonorOf: "receiver",
-			},
-		}}
+			key := client.ObjectKeyFromObject(donor)
+			result, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			require.Zero(t, result)
+			stored := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, reconciler.Get(t.Context(), key, stored))
+			if tt.active {
+				require.Equal(t, donor.Annotations, stored.Annotations)
+			} else {
+				require.Empty(t, stored.Annotations)
+			}
+		})
 	}
-	build := func(t *testing.T, objs ...client.Object) (*SandboxReconciler, client.Client) {
-		t.Helper()
-		apiClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
-		recorder := record.NewFakeRecorder(20)
-		return &SandboxReconciler{
-			Client: apiClient, recorder: recorder,
-			controls: core.NewSandboxControl(core.SandboxControlArgs{Client: apiClient, Recorder: recorder}),
-		}, apiClient
-	}
-
-	t.Run("receiver gone", func(t *testing.T) {
-		ctx := t.Context()
-		donor := lockedDonor()
-		reconciler, apiClient := build(t, donor)
-
-		result, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(donor)})
-		require.NoError(t, err)
-		require.Zero(t, result)
-
-		stored := &agentsv1alpha1.Sandbox{}
-		require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(donor), stored))
-		require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf])
-		require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationLock])
-		require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationOwner])
-	})
-
-	t.Run("receiver still adopting", func(t *testing.T) {
-		ctx := t.Context()
-		donor := lockedDonor()
-		receiver := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-			Name: "receiver", Namespace: "default", UID: "receiver-uid",
-			Annotations: map[string]string{
-				agentsv1alpha1.AnnotationReclaimAdoptedFrom: `{"donorName":"donor"}`,
-			},
-		}}
-		reconciler, apiClient := build(t, donor, receiver)
-
-		result, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(donor)})
-		require.NoError(t, err)
-		require.Zero(t, result)
-
-		stored := &agentsv1alpha1.Sandbox{}
-		require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(donor), stored))
-		require.Equal(t, "receiver-uid", stored.Annotations[agentsv1alpha1.AnnotationLock])
-		require.Equal(t, "receiver", stored.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf])
-	})
 }
 
 func TestReclaimPausedSandboxPreservesForeignPod(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, clientgoscheme.AddToScheme(scheme))
-	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
 	receiver := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "default", Name: "receiver", UID: "receiver-uid",
@@ -1040,27 +1018,17 @@ func TestReclaimPausedSandboxPreservesForeignPod(t *testing.T) {
 		},
 	}
 	newOwner := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "donor", UID: "new-owner-uid"}}
-	t.Cleanup(func() { core.ResourceVersionExpectations.Delete(receiver) })
 	newPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Namespace: "default", Name: "donor", UID: "new-pod",
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(newOwner, agentsv1alpha1.SandboxControllerKind)},
 	}}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(receiver).WithObjects(receiver, newOwner, newPod).Build()
-	recorder := record.NewFakeRecorder(20)
-	reconciler := &SandboxReconciler{
-		Client: cli, recorder: recorder,
-		controls: core.NewSandboxControl(core.SandboxControlArgs{Client: cli, Recorder: recorder}),
-	}
+	reconciler := newReclaimReconciler(t, receiver, interceptor.Funcs{}, newOwner, newPod)
 	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(receiver)})
 	require.NoError(t, err)
-	require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(newPod), &corev1.Pod{}))
+	require.NoError(t, reconciler.Get(t.Context(), client.ObjectKeyFromObject(newPod), &corev1.Pod{}))
 }
 
 func TestReclaimTerminationDeletesTransferredPodBeforeStatusWrite(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, clientgoscheme.AddToScheme(scheme))
-	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
-
 	service := &agentsv1alpha1.SessionService{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "service", UID: "service-uid"},
 	}
@@ -1094,11 +1062,10 @@ func TestReclaimTerminationDeletesTransferredPodBeforeStatusWrite(t *testing.T) 
 		Namespace: "default", Name: "adopted", UID: "pod-uid", ResourceVersion: "2",
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(receiver, agentsv1alpha1.SandboxControllerKind)},
 	}}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(receiver).WithObjects(service, receiver, donor, pod).Build()
 	deleteErr := fmt.Errorf("injected Pod deletion failure")
 	failDelete := true
 	staleOwner := true
-	c := interceptor.NewClient(cli, interceptor.Funcs{
+	reconciler := newReclaimReconciler(t, receiver, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if err := c.Get(ctx, key, obj, opts...); err != nil {
 				return err
@@ -1115,12 +1082,7 @@ func TestReclaimTerminationDeletesTransferredPodBeforeStatusWrite(t *testing.T) 
 			}
 			return c.Delete(ctx, obj, opts...)
 		},
-	})
-	recorder := record.NewFakeRecorder(20)
-	reconciler := &SandboxReconciler{
-		Client: c, recorder: recorder,
-		controls: core.NewSandboxControl(core.SandboxControlArgs{Client: c, Recorder: recorder}),
-	}
+	}, service, donor, pod)
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(receiver)}
 	_, err := reconciler.Reconcile(t.Context(), req)
 	require.True(t, apierrors.IsConflict(err), "expected conflict while Pod ownership was stale, got %v", err)
@@ -1129,7 +1091,7 @@ func TestReclaimTerminationDeletesTransferredPodBeforeStatusWrite(t *testing.T) 
 	_, err = reconciler.Reconcile(t.Context(), req)
 	require.ErrorIs(t, err, deleteErr)
 	var retained agentsv1alpha1.Sandbox
-	require.NoError(t, cli.Get(t.Context(), req.NamespacedName, &retained))
+	require.NoError(t, reconciler.Get(t.Context(), req.NamespacedName, &retained))
 	require.NotEmpty(t, retained.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
 	require.Contains(t, retained.Finalizers, core.SandboxFinalizer)
 	failDelete = false
@@ -1138,20 +1100,16 @@ func TestReclaimTerminationDeletesTransferredPodBeforeStatusWrite(t *testing.T) 
 		_, err := reconciler.Reconcile(t.Context(), req)
 		require.NoError(t, err)
 	}
-	require.NoError(t, cli.Get(t.Context(), req.NamespacedName, &retained))
+	require.NoError(t, reconciler.Get(t.Context(), req.NamespacedName, &retained))
 	require.Contains(t, retained.Finalizers, sessionbinding.SessionRetentionFinalizer)
 	require.Empty(t, retained.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
 	var remaining corev1.Pod
-	err = cli.Get(t.Context(), client.ObjectKeyFromObject(pod), &remaining)
+	err = reconciler.Get(t.Context(), client.ObjectKeyFromObject(pod), &remaining)
 	require.True(t, apierrors.IsNotFound(err), "expected the adopted pod to be deleted, got %v", err)
 }
 
-func TestReconcile_ReclaimRequeuesWhenPoolIsEmpty(t *testing.T) {
-	ctx := t.Context()
-	scheme := runtime.NewScheme()
-	require.NoError(t, clientgoscheme.AddToScheme(scheme))
-	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
-	box := &agentsv1alpha1.Sandbox{
+func pausedReclaimSandbox() *agentsv1alpha1.Sandbox {
+	return &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "reclaim-empty-pool", Namespace: "default", UID: "reclaim-empty-pool-uid",
 			Labels: map[string]string{agentsv1alpha1.LabelSandboxPool: "pool-a"},
@@ -1169,21 +1127,46 @@ func TestReconcile_ReclaimRequeuesWhenPoolIsEmpty(t *testing.T) {
 			}},
 		},
 	}
-	key := client.ObjectKeyFromObject(box)
-	t.Cleanup(func() {
-		core.ResourceVersionExpectations.Delete(box)
-		core.ScaleExpectation.DeleteExpectations(key.String())
+}
+
+func TestReconcile_RecoversColdPodAfterFailedBindingWrite(t *testing.T) {
+	ctx := t.Context()
+	box := pausedReclaimSandbox()
+	box.Status.PodInfo.Name = "old-donor-pod"
+	delete(box.Labels, agentsv1alpha1.LabelSandboxPool) // Fall back to a cold start immediately.
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
+	writeFailed := false
+	reconciler := newReclaimReconciler(t, box, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if sub == "status" && !writeFailed {
+				writeFailed = true
+				return fmt.Errorf("binding write failed")
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
 	})
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(box).WithObjects(box).Build()
-	recorder := record.NewFakeRecorder(20)
-	rateLimiter := core.NewRateLimiter()
-	reconciler := &SandboxReconciler{
-		Client: cli, recorder: recorder, rateLimiter: rateLimiter,
-		controls: core.NewSandboxControl(core.SandboxControlArgs{
-			Client: cli, Recorder: recorder, RateLimiter: rateLimiter,
-			PodControl: core.NewPodControl(cli, recorder, core.GeneratePodFromSandbox),
-		}),
-	}
+	_, err := reconciler.Reconcile(ctx, req)
+	require.ErrorContains(t, err, "binding write failed")
+	pod := &corev1.Pod{}
+	require.NoError(t, reconciler.Get(ctx, req.NamespacedName, pod))
+	require.True(t, utils.IsPodOwnedBySandbox(pod, box))
+	pod.Status.Phase = corev1.PodRunning
+	require.NoError(t, reconciler.Status().Update(ctx, pod))
+
+	// The retry must find the replacement before waiting for its creation event.
+	result, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Zero(t, result.RequeueAfter)
+	require.NoError(t, reconciler.Get(ctx, req.NamespacedName, box))
+	require.Equal(t, pod.Name, box.Status.PodInfo.Name)
+	require.Equal(t, agentsv1alpha1.SandboxRunning, box.Status.Phase)
+}
+
+func TestReconcile_ReclaimRequeuesWhenPoolIsEmpty(t *testing.T) {
+	ctx := t.Context()
+	box := pausedReclaimSandbox()
+	key := client.ObjectKeyFromObject(box)
+	reconciler := newReclaimReconciler(t, box, interceptor.Funcs{})
 
 	var started metav1.Time
 	for range 2 {
@@ -1191,7 +1174,7 @@ func TestReconcile_ReclaimRequeuesWhenPoolIsEmpty(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, time.Second, result.RequeueAfter)
 		stored := &agentsv1alpha1.Sandbox{}
-		require.NoError(t, cli.Get(ctx, key, stored))
+		require.NoError(t, reconciler.Get(ctx, key, stored))
 		require.Equal(t, agentsv1alpha1.SandboxResuming, stored.Status.Phase)
 		cond := utils.GetSandboxCondition(&stored.Status, string(agentsv1alpha1.SandboxConditionResumed))
 		require.NotNil(t, cond)
@@ -1200,7 +1183,7 @@ func TestReconcile_ReclaimRequeuesWhenPoolIsEmpty(t *testing.T) {
 			started = cond.LastTransitionTime
 		}
 		require.Equal(t, started, cond.LastTransitionTime)
-		require.True(t, apierrors.IsNotFound(cli.Get(ctx, key, &corev1.Pod{})))
+		require.True(t, apierrors.IsNotFound(reconciler.Get(ctx, key, &corev1.Pod{})))
 	}
 }
 
@@ -7341,7 +7324,7 @@ func TestReconcile_SandboxNotFoundCleanup(t *testing.T) {
 	}
 }
 
-func TestReconcile_TerminationPreservesPodWithWrongOwner(t *testing.T) {
+func TestReconcile_StatusBoundPodOwnershipMismatch(t *testing.T) {
 	const (
 		namespace = "default"
 		boxName   = "test-sandbox"

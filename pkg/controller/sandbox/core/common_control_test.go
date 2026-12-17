@@ -1881,13 +1881,15 @@ func TestCommonControl_EnsureSandboxPaused(t *testing.T) {
 	_ = agentsv1alpha1.AddToScheme(scheme)
 
 	tests := []struct {
-		name      string
-		args      EnsureFuncArgs
-		podExists bool
-		wantErr   bool
+		name       string
+		args       EnsureFuncArgs
+		podExists  bool
+		wantErr    bool
+		wantReason string
 	}{
 		{
-			name: "pod does not exist, should mark paused",
+			name:       "pod does not exist, should mark paused",
+			wantReason: agentsv1alpha1.SandboxPausedReasonStopPauseSucceed,
 			args: EnsureFuncArgs{
 				Pod: nil,
 				Box: &agentsv1alpha1.Sandbox{
@@ -2073,6 +2075,19 @@ func TestCommonControl_EnsureSandboxPaused(t *testing.T) {
 			podExists: false,
 			wantErr:   false,
 		},
+		{
+			name: "Reclaim completes after the Pod is gone",
+			args: EnsureFuncArgs{
+				Box: &agentsv1alpha1.Sandbox{
+					ObjectMeta: metav1.ObjectMeta{Name: "reclaim", Namespace: "default", Finalizers: []string{SandboxFinalizer}},
+					Spec:       agentsv1alpha1.SandboxSpec{PauseStrategy: &agentsv1alpha1.PauseStrategy{Type: agentsv1alpha1.PauseStrategyReclaim}},
+				},
+				NewStatus: &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{{
+					Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionFalse,
+				}}},
+			},
+			wantReason: agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed,
+		},
 	}
 
 	for _, tt := range tests {
@@ -2096,6 +2111,13 @@ func TestCommonControl_EnsureSandboxPaused(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Errorf("EnsureSandboxPaused() error = %v, wantErr %v", err, tt.wantErr)
 				return
+			}
+
+			if tt.wantReason != "" {
+				cond := utils.GetSandboxCondition(tt.args.NewStatus, string(agentsv1alpha1.SandboxConditionPaused))
+				require.NotNil(t, cond)
+				assert.Equal(t, metav1.ConditionTrue, cond.Status)
+				assert.Equal(t, tt.wantReason, cond.Reason)
 			}
 
 			// Verify finalizer is present (added by preparePausedPhase before EnsureSandboxPaused)
@@ -2708,7 +2730,6 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 				objects = append(objects, tt.args.Box)
 			}
 			if tt.args.Pod != nil {
-				tt.args.Pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(tt.args.Box, sandboxControllerKind)}
 				objects = append(objects, tt.args.Pod)
 			}
 
@@ -2772,15 +2793,13 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 
 func TestEnsureSandboxTerminatedPreservesTransferredPod(t *testing.T) {
 	ctx := t.Context()
-	scheme := runtime.NewScheme()
-	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	oldOwner := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "donor", UID: "donor-uid"}}
 	newOwner := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "recipient", UID: "recipient-uid"}}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Name: oldOwner.Name, Namespace: "default", UID: "pod-uid",
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(oldOwner, sandboxControllerKind)},
 	}}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+	cli := reclaimTestClient(t, pod)
 	key := client.ObjectKeyFromObject(pod)
 	observed := &corev1.Pod{}
 	require.NoError(t, cli.Get(ctx, key, observed))
@@ -3163,7 +3182,7 @@ func TestPodControl_CreatePod_AlreadyExists(t *testing.T) {
 	_ = agentsv1alpha1.AddToScheme(scheme)
 
 	sandbox := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", UID: "current-uid"},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", UID: types.UID("sandbox-uid-001")},
 		Spec: agentsv1alpha1.SandboxSpec{
 			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
 				Template: &corev1.PodTemplateSpec{
@@ -5233,53 +5252,6 @@ func TestCommonControlEnsureSandboxUpgradedClearsPostResumeMarkerOnSuccess(t *te
 	}
 }
 
-// TestCommonControl_EnsureSandboxPaused_ReclaimReason pins the only observable
-// difference between a Reclaim pause and a Stop pause: the condition reason. Both
-// delete the Pod and keep the Sandbox object, so nothing else may diverge.
-func TestCommonControl_EnsureSandboxPaused_ReclaimReason(t *testing.T) {
-	scheme := runtime.NewScheme()
-	_ = clientgoscheme.AddToScheme(scheme)
-	_ = agentsv1alpha1.AddToScheme(scheme)
-
-	box := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
-		Spec: agentsv1alpha1.SandboxSpec{
-			PauseStrategy: &agentsv1alpha1.PauseStrategy{Type: agentsv1alpha1.PauseStrategyReclaim},
-		},
-	}
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-	recorder := record.NewFakeRecorder(10)
-	control := &commonControl{
-		Client:            fakeClient,
-		recorder:          recorder,
-		podControl:        NewPodControl(fakeClient, recorder, GeneratePodFromSandbox),
-		reclaimControl:    NewReclaimControl(fakeClient, recorder),
-		syncStatusFromPod: defaultCommonSyncStatusFromPod,
-	}
-	newStatus := &agentsv1alpha1.SandboxStatus{
-		Phase: agentsv1alpha1.SandboxPending,
-		Conditions: []metav1.Condition{{
-			Type:               string(agentsv1alpha1.SandboxConditionPaused),
-			Status:             metav1.ConditionFalse,
-			Reason:             agentsv1alpha1.SandboxPausedReasonPending,
-			LastTransitionTime: metav1.Now(),
-		}},
-	}
-
-	if err := control.EnsureSandboxPaused(context.TODO(),
-		EnsureFuncArgs{Pod: nil, Box: box, NewStatus: newStatus}); err != nil {
-		t.Fatalf("EnsureSandboxPaused() unexpected error: %v", err)
-	}
-
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
-	if cond == nil || cond.Status != metav1.ConditionTrue {
-		t.Fatalf("Paused condition = %+v, want True", cond)
-	}
-	if cond.Reason != agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed {
-		t.Errorf("Paused reason = %q, want %q", cond.Reason, agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed)
-	}
-}
-
 // TestCommonControl_handleResume_Reclaim covers the resume-side wiring: a Reclaim
 // sandbox adopts a warm Pod, and only falls back to the ordinary cold start when the
 // pool cannot serve it within the wait window.
@@ -5288,10 +5260,7 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 
 	newControl := func(t *testing.T, objs ...client.Object) (*commonControl, *record.FakeRecorder) {
 		t.Helper()
-		scheme := runtime.NewScheme()
-		_ = clientgoscheme.AddToScheme(scheme)
-		_ = agentsv1alpha1.AddToScheme(scheme)
-		cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&agentsv1alpha1.Sandbox{}).Build()
+		cli := reclaimTestClient(t, objs...)
 		recorder := record.NewFakeRecorder(20)
 		return &commonControl{
 			Client:            cli,
@@ -5316,18 +5285,12 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		control, _ := newControl(t, box, donor, pod)
 		newStatus := box.Status.DeepCopy()
 
-		if err := control.handleResume(context.TODO(),
-			EnsureFuncArgs{Pod: nil, Box: box, NewStatus: newStatus}); err != nil {
-			t.Fatalf("handleResume() unexpected error: %v", err)
-		}
-		if newStatus.PodInfo.Name != pod.Name {
-			t.Errorf("podInfo.name = %q, want the donor pod %q", newStatus.PodInfo.Name, pod.Name)
-		}
+		require.NoError(t, control.handleResume(t.Context(), EnsureFuncArgs{Box: box, NewStatus: newStatus}))
+		require.Equal(t, pod.Name, newStatus.PodInfo.Name)
 		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
-		if cond == nil || cond.Status != metav1.ConditionFalse ||
-			cond.Reason != agentsv1alpha1.SandboxResumeReasonReclaimAdopt {
-			t.Errorf("Resumed condition = %+v, want False/%s", cond, agentsv1alpha1.SandboxResumeReasonReclaimAdopt)
-		}
+		require.NotNil(t, cond)
+		require.Equal(t, metav1.ConditionFalse, cond.Status)
+		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
 		box.Status = *newStatus
 		require.NoError(t, control.Status().Update(t.Context(), box))
 		boundPod := &corev1.Pod{}
@@ -5340,13 +5303,7 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		require.Equal(t, metav1.ConditionTrue, cond.Status)
 		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
 		require.NotNil(t, utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized)))
-		// The cold start must not have run on top of the adoption.
-		created := &corev1.Pod{}
-		err := control.Client.Get(context.TODO(),
-			client.ObjectKey{Namespace: box.Namespace, Name: box.Name}, created)
-		if err == nil {
-			t.Error("a pod named after the sandbox was created, want only the adopted one")
-		}
+		require.True(t, apierrors.IsNotFound(control.Get(t.Context(), client.ObjectKeyFromObject(box), &corev1.Pod{})))
 	})
 
 	t.Run("without stock the resume waits until the deadline before creating", func(t *testing.T) {
@@ -5368,18 +5325,9 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		require.True(t, apierrors.IsNotFound(control.Get(t.Context(), client.ObjectKeyFromObject(box), &corev1.Pod{})))
 		cond.LastTransitionTime = metav1.NewTime(time.Now().Add(-reclaimPoolWait))
 
-		if err := control.handleResume(context.TODO(),
-			EnsureFuncArgs{Pod: nil, Box: box, NewStatus: newStatus}); err != nil {
-			t.Fatalf("handleResume() unexpected error: %v", err)
-		}
-		if events := drainEvents(recorder); !eventsContain(events, agentsv1alpha1.SandboxResumeReasonReclaimTimeout) {
-			t.Error("expected a warning event explaining the cold-start fallback")
-		}
-		created := &corev1.Pod{}
-		if err := control.Client.Get(context.TODO(),
-			client.ObjectKey{Namespace: box.Namespace, Name: box.Name}, created); err != nil {
-			t.Errorf("cold start did not create a pod: %v", err)
-		}
+		require.NoError(t, control.handleResume(t.Context(), EnsureFuncArgs{Box: box, NewStatus: newStatus}))
+		require.True(t, eventsContain(drainEvents(recorder), agentsv1alpha1.SandboxResumeReasonReclaimTimeout))
+		require.NoError(t, control.Get(t.Context(), client.ObjectKeyFromObject(box), &corev1.Pod{}))
 		assert.Equal(t, box.Name, newStatus.PodInfo.Name)
 	})
 
