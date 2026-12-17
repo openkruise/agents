@@ -104,6 +104,16 @@ const (
 	TemplateBuildStateSubmitted = "submitted"
 )
 
+// Security annotations
+const (
+	SecurityMetadataPrefix = "security." + InternalPrefix
+
+	// AnnotationTokenRefreshStatus records token expiration for refresh.
+	AnnotationTokenRefreshStatus = SecurityMetadataPrefix + "token-status"
+	// AnnotationStorageAuth describes the authorization scope of storage mounts.
+	AnnotationStorageAuth = SecurityMetadataPrefix + "storage-auth"
+)
+
 // E2B annotations
 
 const (

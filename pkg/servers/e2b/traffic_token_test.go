@@ -162,7 +162,7 @@ func TestRefreshTrafficAccessToken(t *testing.T) {
 					changeErr = tt.change(ctx, client, sandbox.DeepCopy())
 					if changeErr == nil && tt.wantLookupError != nil {
 						changeErr = wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, time.Second, true, func(ctx context.Context) (bool, error) {
-							_, err := controller.cache.GetClaimedSandbox(ctx, cache.GetClaimedSandboxOptions{SandboxID: sandboxID})
+							_, err := getTestCache(controller).GetClaimedSandbox(ctx, cache.GetClaimedSandboxOptions{SandboxID: sandboxID})
 							return errors.Is(err, tt.wantLookupError), nil
 						})
 					}

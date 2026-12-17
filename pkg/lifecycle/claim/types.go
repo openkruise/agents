@@ -135,10 +135,7 @@ const (
 	LockTypeSpeculate = LockType("speculate")
 )
 
-// Options is the neutral claim request. It is the single definition shared by
-// the sandbox-manager E2B path (via the infra.ClaimSandboxOptions alias) and the
-// independent SandboxClaim controller. Every field type is neutral so this
-// package keeps a closure free of pkg/sandbox-manager/** and pkg/servers/**.
+// Options drives native claim execution for sandboxcr and the SandboxClaim controller.
 type Options struct {
 	Namespace string `json:"namespace,omitempty"`
 	// User specifies the owner of sandbox, Required

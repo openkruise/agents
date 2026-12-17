@@ -174,7 +174,7 @@ var NodePublishVolumeEnricher func(ctx context.Context, mountRequest v1alpha1.CS
 //
 // Returns:
 //   - annotationKey: the annotation key to set on the sandbox (e.g., "security.agents.kruise.io/storage-auth")
-//   - annotationValue: the serialized annotation value (JSON-encoded credential metadata)
+//   - annotationValue: storage authorization metadata safe to expose to the sandbox owner
 //   - err: any error encountered during construction
 var BuildStorageAuthAnnotation func(ctx context.Context, client ctrlclient.Client, mounts []v1alpha1.CSIMountConfig) (annotationKey string, annotationValue string, err error)
 

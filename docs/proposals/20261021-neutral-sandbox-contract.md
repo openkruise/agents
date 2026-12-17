@@ -1,4 +1,30 @@
-# Sandbox lifecycle states
+# Neutral Sandbox contract
+
+## Declarative Claim and Clone
+
+For template and checkpoint creation, E2B sends the requested metadata, lifecycle,
+runtime, mounts and network configuration through Manager. OpenKruise
+claim options carry image and resource overrides alongside pool fallback
+and security profiles. Manager supplies quota admission and, when enabled, a
+short ID generator. Neither callback receives a candidate Sandbox.
+
+The OpenKruise adapter resolves CSI requests and storage authorization
+metadata once before entering the retry loop. It translates the request into native
+options and applies the final ID, deadlines and metadata to each candidate
+before the pool update or cold create. Storage providers must emit only
+public metadata. The usual metadata and list filters apply to storage-auth
+and custom provider keys. E2B rejects user annotations and labels named
+`security.agents.kruise.io/storage-auth` or `security.agents.kruise.io/token-status`.
+Native SandboxClaim still accepts these annotations on the Sandbox but
+omits them when copying claim annotations to the Pod template.
+
+Clone restores the checkpoint security settings and mounts unless an
+explicit JWT setting or a new mount configuration overrides them. A new
+mount's authorization metadata overrides the restored value for the same
+key. The clone receives a fresh runtime access token. The
+existing retry rules for exact names and ambiguous creates still apply.
+
+## Sandbox lifecycle states
 
 The SandboxSet controller, sandbox-manager and gateway share the state values
 in `pkg/sandboxstate`. Go callers using `api/v1alpha1.SandboxStateRunning`

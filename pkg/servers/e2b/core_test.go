@@ -50,7 +50,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/configreload"
@@ -442,9 +441,7 @@ func setupWithInfraCache(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforce
 	require.NoError(t, err)
 	require.NoError(t, sandboxManager.GetInfra().Run(t.Context()))
 
-	controller.cache = cache
 	controller.manager = sandboxManager
-	controller.storageRegistry = storages.NewStorageProvider()
 	controller.registerRoutes()
 
 	require.NoError(t, controller.initKeyStorage(sandboxmanager.SystemKubernetes{
@@ -873,7 +870,7 @@ func CreateSandboxPool(t *testing.T, controller *Controller, name string, availa
 		}
 		CreateSandboxWithStatus(t, fc, sbx)
 	}
-	pool, err := controller.cache.ListSandboxesInPool(t.Context(), infracache.ListSandboxesInPoolOptions{Namespace: ns, Pool: name})
+	pool, err := getTestCache(controller).ListSandboxesInPool(t.Context(), infracache.ListSandboxesInPoolOptions{Namespace: ns, Pool: name})
 	require.NoError(t, err)
 	require.Len(t, pool, available)
 	return func() {
@@ -925,7 +922,7 @@ func CreateClaimedSandboxCR(t *testing.T, controller *Controller, namespace, nam
 	}
 	CreateSandboxWithStatus(t, fc, sbx)
 	sandboxID := fmt.Sprintf("%s--%s", namespace, name)
-	_, err := controller.cache.GetClaimedSandbox(t.Context(), infracache.GetClaimedSandboxOptions{Namespace: namespace, SandboxID: sandboxID})
+	_, err := getTestCache(controller).GetClaimedSandbox(t.Context(), infracache.GetClaimedSandboxOptions{Namespace: namespace, SandboxID: sandboxID})
 	require.NoError(t, err)
 	return sbx
 }
@@ -957,7 +954,7 @@ func CreateCheckpointAndTemplateInNamespace(t *testing.T, controller *Controller
 	require.NoError(t, fc.Status().Update(t.Context(), cp))
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	_, err = controller.cache.GetCheckpoint(ctx, infracache.GetCheckpointOptions{Namespace: namespace, CheckpointID: checkpointID})
+	_, err = getTestCache(controller).GetCheckpoint(ctx, infracache.GetCheckpointOptions{Namespace: namespace, CheckpointID: checkpointID})
 	require.NoError(t, err)
 	return func() {
 		_ = fc.Delete(t.Context(), cp)
@@ -965,8 +962,12 @@ func CreateCheckpointAndTemplateInNamespace(t *testing.T, controller *Controller
 	}
 }
 
+func getTestCache(controller *Controller) infracache.Provider {
+	return controller.manager.GetInfra().GetCache()
+}
+
 func getTestCRClient(controller *Controller) ctrlclient.Client {
-	return controller.manager.GetInfra().GetCache().GetClient()
+	return getTestCache(controller).GetClient()
 }
 
 func GetSandbox(t *testing.T, sandboxID string, c ctrlclient.Client) *agentsv1alpha1.Sandbox {

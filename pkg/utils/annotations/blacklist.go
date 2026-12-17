@@ -29,9 +29,13 @@ import (
 // as the pod template.
 var BlackListPrefix = []string{agentsv1alpha1.E2BPrefix, agentsv1alpha1.InternalPrefix}
 
-// IsBlackListed reports whether the given annotation key matches one of the
-// internal reserved prefixes in BlackListPrefix.
+// IsBlackListed checks user input and propagation to Pod templates.
+// The two exact keys remain visible under the usual E2B response rules.
 func IsBlackListed(key string) bool {
+	switch key {
+	case agentsv1alpha1.AnnotationTokenRefreshStatus, agentsv1alpha1.AnnotationStorageAuth:
+		return true
+	}
 	for _, prefix := range BlackListPrefix {
 		if strings.HasPrefix(key, prefix) {
 			return true
@@ -40,9 +44,7 @@ func IsBlackListed(key string) bool {
 	return false
 }
 
-// FilterBlackListed returns the subset of the given annotations whose keys
-// do not match any internal reserved prefix. It returns nil when no
-// annotation is eligible.
+// FilterBlackListed returns the non-reserved annotations, or nil if none remain.
 func FilterBlackListed(annotations map[string]string) map[string]string {
 	if len(annotations) == 0 {
 		return nil

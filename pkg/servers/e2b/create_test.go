@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -45,20 +46,17 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
+	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
-	"github.com/openkruise/agents/pkg/utils"
-	"github.com/openkruise/agents/pkg/utils/csiutils"
-	"github.com/openkruise/agents/pkg/utils/runtime"
-	testutils "github.com/openkruise/agents/test/utils"
+	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
 type fakeQuotaManager struct {
@@ -130,460 +128,144 @@ func TestResolveServerTimeout(t *testing.T) {
 	}
 }
 
-// TestCsiMountOptionsConfigRecord tests the csiMountOptionsConfigRecord function
-func TestCsiMountOptionsConfigRecord(t *testing.T) {
-	tests := []struct {
-		name                  string
-		request               models.NewSandboxRequest
-		initialAnnotations    map[string]string
-		expectedAnnotationKey string
-		expectedAnnotationVal string
-		shouldSet             bool
+func TestBuildLifecycleOptions(t *testing.T) {
+	for _, tt := range []struct {
+		name                                string
+		autoPause, autoResume, neverTimeout bool
+		retention                           string
+		wantPause, wantShutdown             *time.Duration
 	}{
-		{
-			name: "empty mount configs",
-			request: models.NewSandboxRequest{
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{},
-					},
-				},
-			},
-			shouldSet: false,
-		},
-		{
-			name: "single mount config with all fields",
-			request: models.NewSandboxRequest{
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								MountID:   "mount-123",
-								PvName:    "pv-nas-001",
-								MountPath: "/data",
-								SubPath:   "subdir",
-								ReadOnly:  true,
-							},
-						},
-					},
-				},
-				Metadata: map[string]string{
-					"user-id": "user-456",
-				},
-			},
-			initialAnnotations:    map[string]string{},
-			expectedAnnotationKey: models.ExtensionKeyClaimWithCSIMount_MountConfig,
-			expectedAnnotationVal: `[{"mountID":"mount-123","pvName":"pv-nas-001","mountPath":"/data","subPath":"subdir","readOnly":true}]`,
-			shouldSet:             true,
-		},
-		{
-			name: "multiple mount configs with optional fields omitted",
-			request: models.NewSandboxRequest{
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:    "pv-nas-001",
-								MountPath: "/data",
-							},
-							{
-								PvName:    "pv-oss-002",
-								MountPath: "/models",
-								ReadOnly:  true,
-							},
-						},
-					},
-				},
-			},
-			initialAnnotations:    map[string]string{"existing-key": "existing-val"},
-			expectedAnnotationKey: models.ExtensionKeyClaimWithCSIMount_MountConfig,
-			expectedAnnotationVal: `[{"pvName":"pv-nas-001","mountPath":"/data"},{"pvName":"pv-oss-002","mountPath":"/models","readOnly":true}]`,
-			shouldSet:             true,
-		},
-		{
-			name: "with metadata merging",
-			request: models.NewSandboxRequest{
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:    "pv-test",
-								MountPath: "/workspace",
-							},
-						},
-					},
-				},
-			},
-			initialAnnotations: map[string]string{
-				"old-key": "old-val",
-			},
-			expectedAnnotationKey: models.ExtensionKeyClaimWithCSIMount_MountConfig,
-			expectedAnnotationVal: `[{"pvName":"pv-test","mountPath":"/workspace"}]`,
-			shouldSet:             true,
-		},
-	}
-
-	for _, tt := range tests {
+		{name: "shutdown only", wantShutdown: ptr.To(5 * time.Minute)},
+		{name: "shutdown with wake enabled", autoResume: true, wantShutdown: ptr.To(5 * time.Minute)},
+		{name: "shutdown relative to pause", autoPause: true, retention: "10m",
+			wantPause: ptr.To(5 * time.Minute), wantShutdown: ptr.To(10 * time.Minute)},
+		{name: "wake after auto pause", autoPause: true, autoResume: true, retention: "forever",
+			wantPause: ptr.To(5 * time.Minute), wantShutdown: ptr.To(timeout.ForeverReservePausedSandboxDuration)},
+		{name: "never timeout clears both deadlines", autoPause: true, neverTimeout: true},
+		{name: "never timeout still allows wake", autoPause: true, autoResume: true, neverTimeout: true, retention: "forever"},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			// Create mock sandbox
-			mockSbx := &sandboxcr.Sandbox{
-				Sandbox: &agentsv1alpha1.Sandbox{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:        "test-sandbox",
-						Namespace:   "default",
-						Annotations: tt.initialAnnotations,
-					},
+			opts := buildLifecycleOptions(models.NewSandboxRequest{
+				Timeout:    300,
+				AutoPause:  tt.autoPause,
+				AutoResume: models.SandboxAutoResumeConfig{Enabled: tt.autoResume},
+				Extensions: models.NewSandboxRequestExtension{
+					NeverTimeout:                 tt.neverTimeout,
+					ReservePausedSandboxDuration: tt.retention,
 				},
-			}
-
-			// Create controller instance
-			ctrl := &Controller{}
-
-			// Call the function
-			ctx := context.Background()
-			ctrl.csiMountOptionsConfigRecord(ctx, mockSbx, tt.request)
-
-			// Verify results
-			annotations := mockSbx.GetAnnotations()
-
-			if !tt.shouldSet {
-				// Should not set any annotation when mount configs are empty
-				if len(annotations) != len(tt.initialAnnotations) {
-					t.Errorf("expected no annotations to be added, got %d", len(annotations))
-				}
-				return
-			}
-
-			// Check if expected annotation is set
-			val, exists := annotations[tt.expectedAnnotationKey]
-			if !exists {
-				t.Errorf("expected annotation %q to exist", tt.expectedAnnotationKey)
-				return
-			}
-
-			// Verify the annotation value (parse JSON for comparison to avoid ordering issues)
-			var expectedConfigs, actualConfigs []v1alpha1.CSIMountConfig
-			if err := json.Unmarshal([]byte(tt.expectedAnnotationVal), &expectedConfigs); err != nil {
-				t.Fatalf("failed to unmarshal expected value: %v", err)
-			}
-			if err := json.Unmarshal([]byte(val), &actualConfigs); err != nil {
-				t.Fatalf("failed to unmarshal actual value: %v", err)
-			}
-
-			if !reflect.DeepEqual(expectedConfigs, actualConfigs) {
-				t.Errorf("csi mount config mismatch:\nexpected: %#v\ngot:      %#v", expectedConfigs, actualConfigs)
-			}
-
-			if !reflect.DeepEqual(expectedConfigs, actualConfigs) {
-				t.Errorf("csi mount config mismatch:\nexpected: %#v\ngot:      %#v", expectedConfigs, actualConfigs)
-			}
-
-			// Verify existing annotations are preserved
-			if tt.initialAnnotations != nil {
-				for k, v := range tt.initialAnnotations {
-					if annotations[k] != v {
-						t.Errorf("expected existing annotation %q=%q, got %q", k, v, annotations[k])
-					}
-				}
-			}
+			})
+			assert.Equal(t, &infra.SandboxTimeoutOffsets{PauseAfter: tt.wantPause, ShutdownAfter: tt.wantShutdown}, opts.RelativeTimeout)
+			assert.Equal(t, tt.autoResume, opts.WakeOnIngressTraffic)
+			assert.Equal(t, &tt.retention, opts.PausedRetention)
 		})
 	}
 }
 
-func TestCreateSandboxWithClaim_CSIMount(t *testing.T) {
-	tests := []struct {
-		name               string
-		request            models.NewSandboxRequest
-		expectCSIMount     bool
-		expectedMountCount int
+func TestBuildMountOptions(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		configs []v1alpha1.CSIMountConfig
+		want    []infra.MountConfig
 	}{
+		{name: "no mounts", configs: []v1alpha1.CSIMountConfig{}},
 		{
-			name: "no csi mount configs",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-template",
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{},
-					},
-				},
-			},
-			expectCSIMount: false,
+			name: "mount identity and access options",
+			configs: []v1alpha1.CSIMountConfig{{
+				MountID: "mount-a", PvName: "pv-a", MountPath: "/data", SubPath: "user", ReadOnly: true,
+			}},
+			want: []infra.MountConfig{{
+				MountID: "mount-a", VolumeID: "pv-a", MountPath: "/data", SubPath: "user", ReadOnly: true,
+			}},
 		},
 		{
-			name: "single csi mount config",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-template",
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:    "test-pv",
-								MountPath: "/data",
-								SubPath:   "subdir",
-								ReadOnly:  true,
-							},
-						},
-					},
-				},
+			name: "preserve order and per-mount provider attributes",
+			configs: []v1alpha1.CSIMountConfig{
+				{PvName: "pv-oss", MountPath: "/models", Attributes: map[string]string{"credentialProviderName": "reader", "kmsKeyId": "key"}},
+				{PvName: "pv-nas", MountPath: "/workspace"},
+				{PvName: "pv-bucket", MountPath: "/output", Attributes: map[string]string{"bucketSpace": "results", "bucketSpacePrefix": "job", "region": "cn-hangzhou"}},
 			},
-			expectCSIMount:     true,
-			expectedMountCount: 1,
-		},
-		{
-			name: "multiple csi mount configs",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-template",
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:    "pv-nas-001",
-								MountPath: "/workspace",
-							},
-							{
-								PvName:    "pv-oss-002",
-								MountPath: "/models",
-								ReadOnly:  true,
-							},
-							{
-								PvName:    "pv-disk-003",
-								MountPath: "/storage",
-								SubPath:   "data",
-							},
-						},
-					},
-				},
+			want: []infra.MountConfig{
+				{VolumeID: "pv-oss", MountPath: "/models", Attributes: map[string]string{"credentialProviderName": "reader", "kmsKeyId": "key"}},
+				{VolumeID: "pv-nas", MountPath: "/workspace"},
+				{VolumeID: "pv-bucket", MountPath: "/output", Attributes: map[string]string{"bucketSpace": "results", "bucketSpacePrefix": "job", "region": "cn-hangzhou"}},
 			},
-			expectCSIMount:     true,
-			expectedMountCount: 3,
 		},
-		{
-			name: "csi mount with credentialProviderName attribute for agent-identity storage auth",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-template",
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:     "pv-oss-rrsa",
-								MountPath:  "/data",
-								Attributes: map[string]string{"credentialProviderName": "my-cred-provider"},
-								SubPath:    "user-files",
-							},
-							{
-								PvName:    "pv-nas-normal",
-								MountPath: "/workspace",
-							},
-						},
-					},
-				},
-			},
-			expectCSIMount:     true,
-			expectedMountCount: 2,
-		},
-		{
-			name: "csi mount with kmsKeyId attribute for KMS server-side encryption",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-template",
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:    "pv-oss-kms",
-								MountPath: "/data-encrypted",
-								SubPath:   "user-kms-data",
-								Attributes: map[string]string{
-									"credentialProviderName": "oss-rw",
-									"kmsKeyId":               "cmk-12345",
-								},
-							},
-						},
-					},
-				},
-			},
-			expectCSIMount:     true,
-			expectedMountCount: 1,
-		},
-		{
-			name: "csi mount with bucketSpace attribute for AgenticBucket",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-template",
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:    "pv-oss-agentic",
-								MountPath: "/data",
-								Attributes: map[string]string{
-									"credentialProviderName": "oss-bs-rw",
-									"bucketSpace":            "my-space-xxx-bs-apsr",
-								},
-							},
-						},
-					},
-				},
-			},
-			expectCSIMount:     true,
-			expectedMountCount: 1,
-		},
-		{
-			name: "csi mount with bucketSpacePrefix and region for AgenticBucket",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-template",
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:    "pv-oss-agentic",
-								MountPath: "/data",
-								SubPath:   "user-data",
-								Attributes: map[string]string{
-									"credentialProviderName": "oss-bs-rw",
-									"bucketSpacePrefix":      "sandbox-a",
-									"region":                 "cn-hangzhou",
-								},
-							},
-						},
-					},
-				},
-			},
-			expectCSIMount:     true,
-			expectedMountCount: 1,
-		},
-	}
-
-	for _, tt := range tests {
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			// Verify the request structure is valid
-			if len(tt.request.Extensions.CSIMount.MountConfigs) != tt.expectedMountCount {
-				t.Errorf("expected %d mount configs, got %d", tt.expectedMountCount,
-					len(tt.request.Extensions.CSIMount.MountConfigs))
-			}
-
-			// Check if CSI mount configs are properly set
-			hasCSIMount := len(tt.request.Extensions.CSIMount.MountConfigs) > 0
-			if hasCSIMount != tt.expectCSIMount {
-				t.Errorf("expectCSIMount mismatch: expected %v, got %v", tt.expectCSIMount, hasCSIMount)
-			}
-
-			// Verify Attributes survive JSON marshal/unmarshal round-trip
-			for i, mc := range tt.request.Extensions.CSIMount.MountConfigs {
-				if mc.Attributes == nil {
-					continue
-				}
-				data, err := json.Marshal(mc)
-				if err != nil {
-					t.Fatalf("mount config[%d]: failed to marshal: %v", i, err)
-				}
-				var decoded v1alpha1.CSIMountConfig
-				if err := json.Unmarshal(data, &decoded); err != nil {
-					t.Fatalf("mount config[%d]: failed to unmarshal: %v", i, err)
-				}
-				for k, v := range mc.Attributes {
-					got, ok := decoded.Attributes[k]
-					if !ok {
-						t.Errorf("mount config[%d]: attribute %q lost after JSON round-trip", i, k)
-					} else if got != v {
-						t.Errorf("mount config[%d]: attribute %q = %q, want %q", i, k, got, v)
-					}
-				}
-			}
+			var request models.NewSandboxRequest
+			request.Extensions.CSIMount.MountConfigs = tt.configs
+			assert.Equal(t, tt.want, buildMountOptions(request))
 		})
 	}
 }
 
-func TestCreateSandboxWithClone_CSIMount(t *testing.T) {
-	tests := []struct {
-		name               string
-		request            models.NewSandboxRequest
-		expectCSIMount     bool
-		expectedMountCount int
-		hasInplaceUpdate   bool
+func TestCreateSandboxStorageAuthFailureClassification(t *testing.T) {
+	for _, tt := range []struct {
+		name                                 string
+		hasVolume, skipInit, providerFailure bool
+		wantCode                             int
 	}{
-		{
-			name: "clone with csi mount",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-checkpoint",
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:    "test-pv",
-								MountPath: "/data",
-							},
-						},
-					},
-				},
-			},
-			expectCSIMount:     true,
-			expectedMountCount: 1,
-		},
-		{
-			name: "clone with multiple csi mounts",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-checkpoint",
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:    "pv-1",
-								MountPath: "/mnt/data1",
-							},
-							{
-								PvName:    "pv-2",
-								MountPath: "/mnt/data2",
-								ReadOnly:  true,
-							},
-						},
-					},
-				},
-			},
-			expectCSIMount:     true,
-			expectedMountCount: 2,
-		},
-		{
-			name: "clone with inplace update and csi mount",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-checkpoint",
-				Extensions: models.NewSandboxRequestExtension{
-					InplaceUpdate: models.InplaceUpdateExtension{
-						Image: "new-image",
-					},
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:    "test-pv",
-								MountPath: "/data",
-							},
-						},
-					},
-				},
-			},
-			expectCSIMount:     true,
-			expectedMountCount: 1,
-			hasInplaceUpdate:   true,
-		},
-	}
-
-	for _, tt := range tests {
+		{name: "claim missing volume", wantCode: http.StatusBadRequest},
+		{name: "claim provider error", hasVolume: true, providerFailure: true, wantCode: http.StatusInternalServerError},
+		{name: "missing volume before skip init", skipInit: true, wantCode: http.StatusBadRequest},
+		{name: "provider error before skip init", skipInit: true, hasVolume: true, providerFailure: true, wantCode: http.StatusInternalServerError},
+		{name: "resolved mount requires init", skipInit: true, hasVolume: true, wantCode: http.StatusInternalServerError},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			// Verify the request structure is valid
-			if len(tt.request.Extensions.CSIMount.MountConfigs) != tt.expectedMountCount {
-				t.Errorf("expected %d mount configs, got %d", tt.expectedMountCount,
-					len(tt.request.Extensions.CSIMount.MountConfigs))
+			quotaManager := &fakeQuotaManager{}
+			controller, fc, teardown := SetupWithQuota(t, quotaManager)
+			defer teardown()
+			user := adminTestUser()
+			user.QuotaSpec = quotaSpecForAPIKeyTest(2)
+			const template = "storage-auth-template"
+			defer CreateSandboxPool(t, controller, template, 1)()
+			if tt.hasVolume {
+				createTestCSIVolumes(t, controller, "storage-auth-test-pv")
 			}
+			const secret = "must-not-escape-storage-provider-error"
+			hookCalls := 0
+			setStorageAuthHook(t, func(context.Context, ctrlclient.Client, []v1alpha1.CSIMountConfig) (string, string, error) {
+				hookCalls++
+				if !tt.providerFailure {
+					return "", "", nil
+				}
+				return v1alpha1.AnnotationStorageAuth, secret, errors.New("storage provider unavailable")
+			})
 
-			// Check if CSI mount configs are properly set
-			hasCSIMount := len(tt.request.Extensions.CSIMount.MountConfigs) > 0
-			if hasCSIMount != tt.expectCSIMount {
-				t.Errorf("expectCSIMount mismatch: expected %v, got %v", tt.expectCSIMount, hasCSIMount)
+			metadata := map[string]string{
+				models.ExtensionKeyClaimWithCSIMount_VolumeName: "storage-auth-test-pv",
+				models.ExtensionKeyClaimWithCSIMount_MountPoint: "/data",
 			}
+			if tt.skipInit {
+				metadata[models.ExtensionKeySkipInitRuntime] = "true"
+			}
+			request := models.NewSandboxRequest{TemplateID: template, Metadata: metadata}
+			_, apiErr := controller.CreateSandbox(NewRequest(t, nil, request, nil, user))
+			require.NotNil(t, apiErr)
+			assert.Equal(t, tt.wantCode, apiErr.Code)
+			if tt.hasVolume {
+				assert.Equal(t, 1, hookCalls)
+			} else {
+				assert.Zero(t, hookCalls)
+			}
+			switch {
+			case !tt.hasVolume:
+				assert.Contains(t, apiErr.Message, "storage-auth-test-pv")
+			case tt.providerFailure:
+				assert.Contains(t, apiErr.Message, "storage provider unavailable")
+			default:
+				assert.Contains(t, apiErr.Message, "init runtime is required")
+			}
+			assert.NotContains(t, apiErr.Message, secret)
+			assert.Zero(t, quotaManager.acquireCalls.Load())
+			after := &v1alpha1.SandboxList{}
+			require.NoError(t, fc.List(t.Context(), after))
+			require.Len(t, after.Items, 1, "failure must leave the original pool unclaimed")
+			sbx := after.Items[0]
+			assert.Equal(t, v1alpha1.False, sbx.Labels[v1alpha1.LabelSandboxIsClaimed])
+			assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationOwner])
+			assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationLock])
 
-			// Check inplace update
-			hasInplaceUpdate := tt.request.Extensions.InplaceUpdate.Image != ""
-			if hasInplaceUpdate != tt.hasInplaceUpdate {
-				t.Errorf("hasInplaceUpdate mismatch: expected %v, got %v", tt.hasInplaceUpdate, hasInplaceUpdate)
-			}
 		})
 	}
 }
@@ -660,6 +342,7 @@ func TestCreateSandboxWithClone_InplaceUpdateRejected(t *testing.T) {
 				TemplateID: "test-checkpoint",
 				Extensions: models.NewSandboxRequestExtension{
 					InplaceUpdate: tt.inplace,
+					CSIMount:      models.CSIMountExtension{MountConfigs: []v1alpha1.CSIMountConfig{{PvName: "test-pv", MountPath: "/data"}}},
 				},
 			}
 			user := &models.CreatedTeamAPIKey{ID: uuid.New(), Name: "test-user"}
@@ -735,8 +418,7 @@ func TestCreateSandboxWithClone_Naming(t *testing.T) {
 		{
 			name: "explicit name passes through",
 			ext: models.NewSandboxRequestExtension{
-				Name:            "explicit-sbx",
-				CreateOnNoStock: true,
+				Name: "explicit-sbx",
 			},
 			expectName:         "explicit-sbx",
 			expectGenerateName: "",
@@ -744,8 +426,7 @@ func TestCreateSandboxWithClone_Naming(t *testing.T) {
 		{
 			name: "explicit generateName passes through",
 			ext: models.NewSandboxRequestExtension{
-				GenerateName:    "pool-",
-				CreateOnNoStock: true,
+				GenerateName: "pool-",
 			},
 			expectName:         "",
 			expectGenerateName: "pool-",
@@ -1322,190 +1003,6 @@ func TestMergeVolumeMountsListVolumesError(t *testing.T) {
 	assert.Contains(t, apiErr.Message, "Failed to list volumes")
 }
 
-func TestBasicSandboxCreateModifier(t *testing.T) {
-	tests := []struct {
-		name                   string
-		request                models.NewSandboxRequest
-		initialLabels          map[string]string
-		initialWakeRule        *agentsv1alpha1.IngressTrafficRule
-		maxTimeout             int
-		expectAnnotations      map[string]string
-		expectLabels           map[string]string
-		expectWakeRule         bool
-		expectWakePauseTimeout time.Duration
-	}{
-		{
-			name: "metadata propagated to annotations",
-			request: models.NewSandboxRequest{
-				TemplateID: "t1",
-				Timeout:    300,
-				Metadata:   map[string]string{"user-key": "user-val"},
-			},
-			maxTimeout:        3600,
-			expectAnnotations: map[string]string{"user-key": "user-val"},
-		},
-		{
-			name: "returnPodIP extension sets annotation",
-			request: models.NewSandboxRequest{
-				TemplateID: "t1",
-				Timeout:    300,
-				Extensions: models.NewSandboxRequestExtension{ReturnPodIP: true},
-			},
-			maxTimeout: 3600,
-			expectAnnotations: map[string]string{
-				models.ExtensionKeyReturnPodIP: agentsv1alpha1.True,
-			},
-		},
-		{
-			name: "labels propagated from extensions",
-			request: models.NewSandboxRequest{
-				TemplateID: "t1",
-				Timeout:    300,
-				Extensions: models.NewSandboxRequestExtension{
-					Labels: map[string]string{"env": "test"},
-				},
-			},
-			maxTimeout:   3600,
-			expectLabels: map[string]string{"env": "test"},
-		},
-		{
-			// Auto-pause sandboxes get the request timeout as the wake rule's
-			// PauseTimeout, so a traffic wake re-arms auto-pause with it.
-			name: "autoResume enabled sets wake rule with request timeout",
-			request: models.NewSandboxRequest{
-				TemplateID: "t1",
-				Timeout:    300,
-				AutoPause:  true,
-				AutoResume: models.SandboxAutoResumeConfig{Enabled: true},
-			},
-			maxTimeout:             3600,
-			expectWakeRule:         true,
-			expectWakePauseTimeout: 300 * time.Second,
-		},
-		{
-			// Never-timeout sandboxes never carry a PauseTime, so the wake
-			// rule gets no PauseTimeout and a wake must not re-arm auto-pause.
-			name: "autoResume enabled never-timeout sets wake rule without pause timeout",
-			request: models.NewSandboxRequest{
-				TemplateID: "t1",
-				Timeout:    300,
-				AutoPause:  true,
-				AutoResume: models.SandboxAutoResumeConfig{Enabled: true},
-				Extensions: models.NewSandboxRequestExtension{NeverTimeout: true},
-			},
-			maxTimeout:     3600,
-			expectWakeRule: true,
-		},
-		{
-			// An existing wake rule is replaced by the rule for this request.
-			name: "autoResume enabled replaces an existing wake rule",
-			request: models.NewSandboxRequest{
-				TemplateID: "t1",
-				Timeout:    300,
-				AutoPause:  true,
-				AutoResume: models.SandboxAutoResumeConfig{Enabled: true},
-			},
-			initialWakeRule: &agentsv1alpha1.IngressTrafficRule{
-				PauseTimeout: &metav1.Duration{Duration: 999 * time.Second},
-			},
-			maxTimeout:             3600,
-			expectWakeRule:         true,
-			expectWakePauseTimeout: 300 * time.Second,
-		},
-		{
-			// Shutdown-only lifecycle: the wake rule applies regardless; the
-			// gateway never injects a PauseTime into non-auto-pause sandboxes,
-			// so the rule gets no PauseTimeout.
-			name: "autoResume enabled without auto-pause sets wake rule",
-			request: models.NewSandboxRequest{
-				TemplateID: "t1",
-				Timeout:    300,
-				AutoPause:  false,
-				AutoResume: models.SandboxAutoResumeConfig{Enabled: true},
-			},
-			initialWakeRule: &agentsv1alpha1.IngressTrafficRule{
-				PauseTimeout: &metav1.Duration{Duration: 999 * time.Second},
-			},
-			maxTimeout:     3600,
-			expectWakeRule: true,
-		},
-		{
-			name: "autoResume disabled clears wake rule",
-			request: models.NewSandboxRequest{
-				TemplateID: "t1",
-				Timeout:    300,
-				AutoResume: models.SandboxAutoResumeConfig{Enabled: false},
-			},
-			maxTimeout: 3600,
-		},
-		{
-			// An existing wake rule is removed when this request disables autoResume.
-			name: "autoResume disabled clears an existing wake rule",
-			request: models.NewSandboxRequest{
-				TemplateID: "t1",
-				Timeout:    300,
-				AutoResume: models.SandboxAutoResumeConfig{Enabled: false},
-			},
-			initialWakeRule: &agentsv1alpha1.IngressTrafficRule{
-				PauseTimeout: &metav1.Duration{Duration: 300 * time.Second},
-			},
-			maxTimeout: 3600,
-		},
-		{
-			name: "autoResume absent clears wake rule",
-			request: models.NewSandboxRequest{
-				TemplateID: "t1",
-				Timeout:    300,
-			},
-			maxTimeout: 3600,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mockSbx := &sandboxcr.Sandbox{
-				Sandbox: &agentsv1alpha1.Sandbox{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-sandbox",
-						Namespace: "default",
-						Labels:    tt.initialLabels,
-					},
-				},
-			}
-			if tt.initialWakeRule != nil {
-				mockSbx.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{
-					Resume: &agentsv1alpha1.ResumePolicy{
-						OnIngressTraffic: tt.initialWakeRule,
-					},
-				}
-			}
-
-			c := &Controller{maxTimeout: tt.maxTimeout}
-			c.basicSandboxCreateModifier(context.Background(), mockSbx, tt.request)
-
-			annotations := mockSbx.GetAnnotations()
-			for k, v := range tt.expectAnnotations {
-				got, ok := annotations[k]
-				assert.True(t, ok, "expected annotation %q to exist", k)
-				assert.Equal(t, v, got, "annotation %q value mismatch", k)
-			}
-
-			labels := mockSbx.GetLabels()
-			for k, v := range tt.expectLabels {
-				got, ok := labels[k]
-				assert.True(t, ok, "expected label %q to exist", k)
-				assert.Equal(t, v, got, "label %q value mismatch", k)
-			}
-
-			assert.Equal(t, tt.expectWakeRule, utils.WakeOnIngressTrafficEnabled(mockSbx.Sandbox))
-			if tt.expectWakeRule {
-				assert.Equal(t, tt.expectWakePauseTimeout, utils.WakeOnIngressTrafficPauseTimeout(mockSbx.Sandbox),
-					"the wake rule PauseTimeout must reflect the caller-provided value")
-			}
-		})
-	}
-}
-
 func TestMapInfraErrorToApiError(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -1600,7 +1097,7 @@ func TestCreateSandboxMemoryPersistence(t *testing.T) {
 					box.Spec.PersistentContents = tt.initial
 					require.NoError(t, client.Update(t.Context(), box))
 					require.Eventually(t, func() bool {
-						pool, err := controller.cache.ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{Namespace: Namespace, Pool: templateID})
+						pool, err := getTestCache(controller).ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{Namespace: Namespace, Pool: templateID})
 						return err == nil && len(pool) == 1 && reflect.DeepEqual(pool[0].Spec.PersistentContents, tt.initial)
 					}, time.Second, 10*time.Millisecond)
 				} else {
@@ -1981,7 +1478,7 @@ func createCheckpointTemplateWithLimitsFixture(t *testing.T, controller *Control
 	require.NoError(t, fc.Create(t.Context(), cp))
 	require.NoError(t, fc.Status().Update(t.Context(), cp))
 	require.Eventually(t, func() bool {
-		_, err := controller.cache.GetCheckpoint(t.Context(), cache.GetCheckpointOptions{
+		_, err := getTestCache(controller).GetCheckpoint(t.Context(), cache.GetCheckpointOptions{
 			Namespace:    namespace,
 			CheckpointID: checkpointID,
 		})
@@ -2004,457 +1501,4 @@ func podTemplateWithLimits(cpu, memory string) *corev1.PodTemplateSpec {
 			}},
 		},
 	}
-}
-
-// TestBasicSandboxCreateModifier_PodLabels verifies that basicSandboxCreateModifier
-// propagates request labels to both the Sandbox CR and the pod template, preserves
-// labels that are already there, and never stamps sandbox identity labels: the
-// controller owns LabelSandboxUID and LabelSandboxName on the generated pod, and a
-// sandbox name is not bounded by the 63-character label-value limit.
-func TestBasicSandboxCreateModifier_PodLabels(t *testing.T) {
-	tests := []struct {
-		name              string
-		existingLabels    map[string]string
-		userLabels        map[string]string
-		existingPodLabels map[string]string
-	}{
-		{
-			name:              "accepts omitted request labels",
-			existingLabels:    nil,
-			userLabels:        nil,
-			existingPodLabels: nil,
-		},
-		{
-			name:              "propagates user labels",
-			existingLabels:    nil,
-			userLabels:        map[string]string{"team": "dev", "env": "staging"},
-			existingPodLabels: nil,
-		},
-		{
-			name:              "preserves existing labels",
-			existingLabels:    map[string]string{"existing-cr-label": "value"},
-			userLabels:        map[string]string{"team": "dev"},
-			existingPodLabels: map[string]string{"app": "agent", "version": "v1"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mockSbx := &sandboxcr.Sandbox{
-				Sandbox: &agentsv1alpha1.Sandbox{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-sandbox",
-						Namespace: "default",
-						Labels:    tt.existingLabels,
-					},
-					Spec: agentsv1alpha1.SandboxSpec{},
-				},
-			}
-			// Always initialize Spec.Template so MergePodLabels/SetPodLabels can store labels
-			mockSbx.Spec.Template = &corev1.PodTemplateSpec{}
-			if tt.existingPodLabels != nil {
-				mockSbx.Spec.Template.Labels = tt.existingPodLabels
-			}
-
-			ctrl := &Controller{}
-			request := models.NewSandboxRequest{
-				Extensions: models.NewSandboxRequestExtension{
-					NeverTimeout: true,
-					Labels:       tt.userLabels,
-				},
-			}
-
-			ctrl.basicSandboxCreateModifier(context.Background(), mockSbx, request)
-
-			crLabels := mockSbx.GetLabels()
-			require.NotNil(t, crLabels, "sandbox CR labels should not be nil after modifier")
-			assert.NotContains(t, crLabels, agentsv1alpha1.LabelSandboxName,
-				"LabelSandboxName should not be set on sandbox CR labels")
-
-			// Verify user-provided labels are set on sandbox CR metadata labels
-			for k, v := range tt.userLabels {
-				assert.Equal(t, v, crLabels[k], "user label %q should be on sandbox CR labels", k)
-			}
-
-			// Verify existing CR labels are preserved
-			for k, v := range tt.existingLabels {
-				assert.Equal(t, v, crLabels[k], "existing CR label %q should be preserved", k)
-			}
-
-			podLabels := mockSbx.GetPodLabels()
-			assert.NotContains(t, podLabels, agentsv1alpha1.LabelSandboxName,
-				"LabelSandboxName should not be set on the pod template")
-
-			// Verify user-provided labels are propagated to the pod template
-			for k, v := range tt.userLabels {
-				assert.Equal(t, v, podLabels[k], "user label %q should be propagated to pod template", k)
-			}
-
-			// Verify existing pod template labels are preserved
-			for k, v := range tt.existingPodLabels {
-				assert.Equal(t, v, podLabels[k], "existing pod template label %q should be preserved", k)
-			}
-		})
-	}
-}
-
-func TestInjectStorageAuthAnnotation(t *testing.T) {
-	tests := []struct {
-		name               string
-		initialAnnotations map[string]string
-		key                string
-		value              string
-		expectAnnotation   bool
-		expectedKey        string
-		expectedValue      string
-	}{
-		{
-			name:             "both key and value non-empty injects annotation",
-			key:              "security.agents.kruise.io/storage-auth",
-			value:            `[{"credentialProviderName":"my-provider"}]`,
-			expectAnnotation: true,
-			expectedKey:      "security.agents.kruise.io/storage-auth",
-			expectedValue:    `[{"credentialProviderName":"my-provider"}]`,
-		},
-		{
-			name:             "empty key skips injection",
-			key:              "",
-			value:            `[{"credentialProviderName":"my-provider"}]`,
-			expectAnnotation: false,
-		},
-		{
-			name:             "empty value skips injection",
-			key:              "security.agents.kruise.io/storage-auth",
-			value:            "",
-			expectAnnotation: false,
-		},
-		{
-			name:             "both key and value empty skips injection",
-			key:              "",
-			value:            "",
-			expectAnnotation: false,
-		},
-		{
-			name:               "nil annotations map creates new map and injects",
-			initialAnnotations: nil,
-			key:                "security.agents.kruise.io/storage-auth",
-			value:              `[{"credentialProviderName":"rrsa-provider"}]`,
-			expectAnnotation:   true,
-			expectedKey:        "security.agents.kruise.io/storage-auth",
-			expectedValue:      `[{"credentialProviderName":"rrsa-provider"}]`,
-		},
-		{
-			name:               "existing annotations are preserved",
-			initialAnnotations: map[string]string{"existing-key": "existing-val"},
-			key:                "security.agents.kruise.io/storage-auth",
-			value:              `[{"credentialProviderName":"provider-x"}]`,
-			expectAnnotation:   true,
-			expectedKey:        "security.agents.kruise.io/storage-auth",
-			expectedValue:      `[{"credentialProviderName":"provider-x"}]`,
-		},
-		{
-			name:             "storage-auth with kmsKeyId attribute is injected",
-			key:              "security.agents.kruise.io/storage-auth",
-			value:            `[{"credentialProviderName":"oss-rw","attributes":{"bucket-name":"my-bucket","kms-key-id":"cmk-12345"}}]`,
-			expectAnnotation: true,
-			expectedKey:      "security.agents.kruise.io/storage-auth",
-			expectedValue:    `[{"credentialProviderName":"oss-rw","attributes":{"bucket-name":"my-bucket","kms-key-id":"cmk-12345"}}]`,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mockSbx := &sandboxcr.Sandbox{
-				Sandbox: &agentsv1alpha1.Sandbox{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:        "test-sandbox",
-						Namespace:   "default",
-						Annotations: tt.initialAnnotations,
-					},
-				},
-			}
-
-			ctrl := &Controller{}
-			ctrl.injectStorageAuthAnnotation(mockSbx, tt.key, tt.value)
-
-			annotations := mockSbx.GetAnnotations()
-
-			if !tt.expectAnnotation {
-				// Verify no new annotation was added
-				if tt.initialAnnotations == nil {
-					assert.Nil(t, annotations, "annotations should remain nil when injection is skipped")
-				} else {
-					assert.Equal(t, len(tt.initialAnnotations), len(annotations),
-						"no new annotations should be added when injection is skipped")
-				}
-				return
-			}
-
-			require.NotNil(t, annotations, "annotations should not be nil after injection")
-			val, exists := annotations[tt.expectedKey]
-			assert.True(t, exists, "expected annotation key %q to exist", tt.expectedKey)
-			assert.Equal(t, tt.expectedValue, val, "annotation value mismatch")
-
-			// Verify existing annotations are preserved
-			for k, v := range tt.initialAnnotations {
-				assert.Equal(t, v, annotations[k], "existing annotation %q should be preserved", k)
-			}
-		})
-	}
-}
-
-// TestBuildCSIMountOptions verifies that buildCSIMountOptions correctly handles
-// empty mount configs, errors from CSI mount config building, and successful
-// CSI mount option construction.
-func TestBuildCSIMountOptions(t *testing.T) {
-	controller, fc, teardown := Setup(t)
-	defer teardown()
-
-	// Register a test CSI driver
-	controller.storageRegistry.RegisterProvider("test-csi-driver", &storages.MountProvider{})
-
-	// Create a PersistentVolume with CSI info
-	pv := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "test-build-csi-pv",
-		},
-		Spec: corev1.PersistentVolumeSpec{
-			PersistentVolumeSource: corev1.PersistentVolumeSource{
-				CSI: &corev1.CSIPersistentVolumeSource{
-					Driver:       "test-csi-driver",
-					VolumeHandle: "test-volume-handle",
-				},
-			},
-		},
-	}
-	require.NoError(t, fc.Create(t.Context(), pv))
-
-	tests := []struct {
-		name           string
-		request        models.NewSandboxRequest
-		expectErr      string
-		expectNilMount bool
-		expectDriver   string
-	}{
-		{
-			name: "no mount configs returns nil",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-template",
-			},
-			expectNilMount: true,
-		},
-		{
-			name: "pv not found returns error",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-template",
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:    "non-existent-pv",
-								MountPath: "/mnt/data",
-							},
-						},
-					},
-				},
-			},
-			expectErr: "failed to get persistent volume object by name",
-		},
-		{
-			name: "valid csi mount returns options",
-			request: models.NewSandboxRequest{
-				TemplateID: "test-template",
-				Extensions: models.NewSandboxRequestExtension{
-					CSIMount: models.CSIMountExtension{
-						MountConfigs: []v1alpha1.CSIMountConfig{
-							{
-								PvName:    "test-build-csi-pv",
-								MountPath: "/mnt/data",
-							},
-						},
-					},
-				},
-			},
-			expectNilMount: false,
-			expectDriver:   "test-csi-driver",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			csiMount, err := controller.buildCSIMountOptions(t.Context(), tt.request)
-			if tt.expectErr != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.expectErr)
-				assert.Nil(t, csiMount)
-				return
-			}
-
-			require.NoError(t, err)
-			if tt.expectNilMount {
-				assert.Nil(t, csiMount)
-				return
-			}
-
-			require.NotNil(t, csiMount)
-			require.Len(t, csiMount.MountOptionList, 1)
-			assert.Equal(t, tt.expectDriver, csiMount.MountOptionList[0].Driver)
-			// The resolved mount carries the typed CSI request, not a pre-encoded blob.
-			require.NotNil(t, csiMount.MountOptionList[0].PublishRequest)
-			assert.NotEmpty(t, csiMount.MountOptionList[0].PublishRequest.GetTargetPath())
-		})
-	}
-}
-
-// TestCreateSandboxWithClone_StorageAuthHook verifies that the
-// BuildStorageAuthAnnotation hook is invoked during clone when CSI mounts
-// are present, that errors from the hook yield a 500 response, and that
-// successful hook results inject the annotation onto the sandbox.
-func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
-	controller, fc, teardown := Setup(t)
-	defer teardown()
-
-	server := testutils.NewTestRuntimeServer(testutils.TestRuntimeServerOptions{
-		RunCommandResult:      runtime.RunCommandResult{PID: 1, Exited: true},
-		RunCommandImmediately: true,
-	})
-	t.Cleanup(server.Close)
-
-	// Register a CSI driver and create a PV
-	controller.storageRegistry.RegisterProvider("test-auth-csi-driver", &storages.MountProvider{})
-	pv := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "test-auth-pv",
-		},
-		Spec: corev1.PersistentVolumeSpec{
-			PersistentVolumeSource: corev1.PersistentVolumeSource{
-				CSI: &corev1.CSIPersistentVolumeSource{
-					Driver:       "test-auth-csi-driver",
-					VolumeHandle: "test-auth-volume-handle",
-				},
-			},
-		},
-	}
-	require.NoError(t, fc.Create(t.Context(), pv))
-
-	// Create checkpoint + template for clone
-	cleanupCP := CreateCheckpointAndTemplateInNamespace(
-		t, controller, "team-a", "auth-tmpl", "auth-cp-id",
-		uuid.NewString(), "src-sbx", "2024-07-01T00:00:01Z",
-	)
-	defer cleanupCP()
-
-	user := &models.CreatedTeamAPIKey{
-		ID:   uuid.New(),
-		Name: "auth-team-user",
-		Team: &models.Team{Name: "team-a"},
-	}
-
-	// Simulate the controller publishing a ready Sandbox with a local Runtime.
-	origCreateSandbox := sandboxcr.DefaultCreateSandbox
-	sandboxcr.DefaultCreateSandbox = func(ctx context.Context, sbx *agentsv1alpha1.Sandbox, c ctrlclient.Client) (*agentsv1alpha1.Sandbox, error) {
-		if sbx.Name == "" {
-			sbx.Name = sbx.GenerateName + uuid.NewString()[:8]
-		}
-		sbx.Annotations[agentsv1alpha1.AnnotationRuntimeURL] = server.URL
-		sbx.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken] = runtime.AccessToken
-		created, err := origCreateSandbox(ctx, sbx, c)
-		if err != nil {
-			return nil, err
-		}
-		created.Status = agentsv1alpha1.SandboxStatus{
-			Phase:              agentsv1alpha1.SandboxRunning,
-			ObservedGeneration: created.Generation,
-			Conditions: []metav1.Condition{
-				{
-					Type:   string(agentsv1alpha1.SandboxConditionReady),
-					Status: metav1.ConditionTrue,
-					Reason: agentsv1alpha1.SandboxReadyReasonPodReady,
-				},
-			},
-			PodInfo: agentsv1alpha1.PodInfo{PodIP: "1.2.3.4"},
-		}
-		if err := c.Status().Update(ctx, created); err != nil {
-			return nil, err
-		}
-		return created, nil
-	}
-	t.Cleanup(func() { sandboxcr.DefaultCreateSandbox = origCreateSandbox })
-
-	baseRequest := models.NewSandboxRequest{
-		TemplateID: "auth-cp-id",
-		Timeout:    600,
-		Extensions: models.NewSandboxRequestExtension{
-			CSIMount: models.CSIMountExtension{
-				MountConfigs: []v1alpha1.CSIMountConfig{
-					{
-						PvName:    "test-auth-pv",
-						MountPath: "/mnt/data",
-					},
-				},
-			},
-			CreateOnNoStock: true,
-		},
-	}
-
-	t.Run("hook returns error yields 500", func(t *testing.T) {
-		origHook := csiutils.BuildStorageAuthAnnotation
-		csiutils.BuildStorageAuthAnnotation = func(ctx context.Context, client ctrlclient.Client, mounts []v1alpha1.CSIMountConfig) (string, string, error) {
-			return "", "", fmt.Errorf("mock auth build failure")
-		}
-		t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = origHook })
-
-		_, apiErr := controller.createSandboxWithClone(t.Context(), baseRequest, user, "")
-		require.NotNil(t, apiErr)
-		assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
-		assert.Contains(t, apiErr.Message, "mock auth build failure")
-	})
-
-	t.Run("buildCSIMountOptions error yields 400", func(t *testing.T) {
-		// Use a non-existent PV so buildCSIMountOptions returns an error,
-		// exercising the error-wrapping path in createSandboxWithClone.
-		errRequest := baseRequest
-		errRequest.Extensions.CSIMount.MountConfigs = []v1alpha1.CSIMountConfig{
-			{
-				PvName:    "non-existent-pv",
-				MountPath: "/mnt/data",
-			},
-		}
-
-		_, apiErr := controller.createSandboxWithClone(t.Context(), errRequest, user, "")
-		require.NotNil(t, apiErr)
-		assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-		assert.Contains(t, apiErr.Message, "failed to get persistent volume object by name")
-	})
-
-	const storageAuthKey = "security.agents.kruise.io/storage-auth"
-	readClonedSandbox := func(t *testing.T) *agentsv1alpha1.Sandbox {
-		t.Helper()
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		resp, apiErr := controller.createSandboxWithClone(ctx, baseRequest, user, "")
-		require.Nil(t, apiErr)
-		require.Equal(t, http.StatusCreated, resp.Code)
-		require.NotNil(t, resp.Body)
-		require.NotEmpty(t, resp.Body.SandboxID)
-		return GetSandbox(t, resp.Body.SandboxID, fc)
-	}
-
-	t.Run("hook succeeds injects annotation", func(t *testing.T) {
-		origHook := csiutils.BuildStorageAuthAnnotation
-		csiutils.BuildStorageAuthAnnotation = func(ctx context.Context, client ctrlclient.Client, mounts []v1alpha1.CSIMountConfig) (string, string, error) {
-			return storageAuthKey, `[{"provider":"test"}]`, nil
-		}
-		t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = origHook })
-
-		assert.Equal(t, `[{"provider":"test"}]`, readClonedSandbox(t).Annotations[storageAuthKey])
-	})
-
-	t.Run("hook nil does not inject annotation", func(t *testing.T) {
-		origHook := csiutils.BuildStorageAuthAnnotation
-		csiutils.BuildStorageAuthAnnotation = nil
-		t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = origHook })
-
-		assert.NotContains(t, readClonedSandbox(t).Annotations, storageAuthKey)
-	})
 }

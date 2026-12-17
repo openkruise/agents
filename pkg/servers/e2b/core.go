@@ -31,8 +31,6 @@ import (
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/openkruise/agents/pkg/agent-runtime/storages"
-	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/configreload"
 	"github.com/openkruise/agents/pkg/peersecurity"
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
@@ -67,8 +65,6 @@ type Controller struct {
 	mux                 *http.ServeMux
 	server              *http.Server
 	metricsServer       *http.Server
-	cache               cache.Provider
-	storageRegistry     storages.VolumeMountProviderRegistry
 	teamNamespaceReader client.Reader
 	adapter             *adapters.E2BAdapter
 	manager             *sandboxmanager.SandboxManager
@@ -179,8 +175,6 @@ func (sc *Controller) Init(ctx context.Context) error {
 	}
 
 	sc.manager = sandboxManager
-	sc.cache = sandboxManager.GetInfra().GetCache()
-	sc.storageRegistry = storages.NewStorageProvider()
 	sc.registerRoutes()
 
 	if err := sc.initKeyStorage(sandboxManager.SystemKubernetes()); err != nil {

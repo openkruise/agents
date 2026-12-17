@@ -68,8 +68,8 @@ func TestPrepareSandboxFromCheckpoint_AccessToken(t *testing.T) {
 			for _, name := range []string{"clone-a", "clone-b"} {
 				// When two distinct clones are prepared from the same checkpoint.
 				clone, initRequest, err := prepareSandboxFromCheckpoint(t.Context(), infra.CloneSandboxOptions{
-					Name: name, User: "owner", CheckPointID: checkpoint.Name,
-				}, template, checkpoint, nil)
+					OpenKruise: infra.OpenKruiseCloneOptions{Name: name}, User: "owner", CheckPointID: checkpoint.Name,
+				}, template, checkpoint, nil, requestMounts{}, nil)
 				require.NoError(t, err)
 				require.Equal(t, name, clone.Name)
 				token := utils.GetAccessToken(clone)
