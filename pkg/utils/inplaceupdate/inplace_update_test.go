@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -488,7 +489,7 @@ func TestInPlaceUpdateControl_Update_ConsecutiveRounds(t *testing.T) {
 					completed, err := IsInplaceUpdateCompleted(t.Context(), pod, state)
 					if s.wantTerminal {
 						require.Error(t, err)
-						require.Equal(t, InplaceUpdateResizeFailed, ClassifyError(err))
+						require.Equal(t, InplaceUpdateRejected, ClassifyError(err))
 					} else {
 						require.NoError(t, err)
 					}
@@ -1667,42 +1668,55 @@ func TestInPlaceUpdateControl_Update_ResizeConflictGetFails(t *testing.T) {
 	}
 }
 
-func TestInPlaceUpdateControl_PatchPodResources_Conflict(t *testing.T) {
-	scheme := buildTestScheme(t)
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "c"}},
-		},
+func TestInPlaceUpdateControl_PatchPodResources_ErrorWrapping(t *testing.T) {
+	pods := schema.GroupResource{Resource: "pods"}
+	tests := []struct {
+		name    string
+		err     error
+		wrapped bool
+	}{
+		{name: "conflict is retried", err: apierrors.NewConflict(pods, "p", fmt.Errorf("the object has been modified"))},
+		{name: "throttling is retried", err: apierrors.NewTooManyRequests("slow down", 1)},
+		{name: "server error is retried", err: apierrors.NewInternalError(fmt.Errorf("etcd unavailable"))},
+		{name: "service unavailable is retried", err: apierrors.NewServiceUnavailable("temporary outage")},
+		{name: "timeout is retried", err: apierrors.NewTimeoutError("request timed out", 1)},
+		{name: "context deadline is retried", err: context.DeadlineExceeded},
+		{name: "invalid means unsupported", err: apierrors.NewInvalid(schema.GroupKind{Kind: "Pod"}, "p", nil), wrapped: true},
+		{name: "forbidden means unsupported", err: apierrors.NewForbidden(pods, "p", fmt.Errorf("resources are immutable")), wrapped: true},
+		{name: "bad request means unsupported", err: apierrors.NewBadRequest("feature gate disabled"), wrapped: true},
+		{name: "method not supported means unsupported", err: apierrors.NewMethodNotSupported(pods, "patch"), wrapped: true},
 	}
-	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
-	wrapped := interceptor.NewClient(base, interceptor.Funcs{
-		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch,
-			opts ...client.PatchOption) error {
-			return apierrors.NewConflict(
-				schema.GroupResource{Resource: "pods"}, obj.GetName(),
-				fmt.Errorf("the object has been modified"),
-			)
-		},
-	})
-	ctrl := NewInPlaceUpdateControl(wrapped, nil)
-	require.NoError(t, ctrl.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
-	resizeContainers := []corev1.Container{{
-		Name: "c",
-		Resources: corev1.ResourceRequirements{
-			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
-		},
-	}}
-	err := ctrl.patchPodResources(context.Background(), klog.NewKlogr(), pod, resizeContainers)
-	if err == nil {
-		t.Fatalf("expected error from conflicted patch")
-	}
-	if !apierrors.IsConflict(err) {
-		t.Fatalf("expected a Conflict error to be propagated unwrapped, got %T: %v", err, err)
-	}
-	var resizeErr *ResizeNotSupportedError
-	if errors.As(err, &resizeErr) {
-		t.Fatalf("Conflict must NOT be wrapped as ResizeNotSupportedError")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := buildTestScheme(t)
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "c"}},
+				},
+			}
+			base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+			wrapped := interceptor.NewClient(base, interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch,
+					opts ...client.PatchOption) error {
+					return tt.err
+				},
+			})
+			ctrl := NewInPlaceUpdateControl(wrapped, nil)
+			require.NoError(t, ctrl.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+			resizeContainers := []corev1.Container{{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+				},
+			}}
+			err := ctrl.patchPodResources(context.Background(), klog.NewKlogr(), pod, resizeContainers)
+			require.ErrorIs(t, err, tt.err)
+			var resizeErr *ResizeNotSupportedError
+			// Only a permanent rejection means resize is unsupported; transient
+			// failures stay unwrapped so callers keep retrying them.
+			require.Equal(t, tt.wrapped, errors.As(err, &resizeErr))
+		})
 	}
 }
 
@@ -1872,6 +1886,17 @@ func TestNewInPlaceUpdateControl(t *testing.T) {
 
 func TestInplaceUpdateError(t *testing.T) {
 	cause := fmt.Errorf("underlying failure")
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "pod", cause)
+	unauthorized := apierrors.NewUnauthorized("denied")
+	invalid := apierrors.NewInvalid(schema.GroupKind{Kind: "Pod"}, "pod", nil)
+	badRequest := apierrors.NewBadRequest("invalid request")
+	methodNotSupported := apierrors.NewMethodNotSupported(schema.GroupResource{Resource: "pods"}, "patch")
+	conflict := apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, "pod", cause)
+	throttled := apierrors.NewTooManyRequests("slow down", 1)
+	serverError := apierrors.NewInternalError(cause)
+	unsupportedResize := &ResizeNotSupportedError{Err: forbidden}
+	infeasibleResize := &ResizeInfeasibleError{Err: forbidden}
+	networkError := &net.OpError{Op: "patch", Net: "tcp", Err: cause}
 	tests := []struct {
 		name    string
 		err     error
@@ -1879,15 +1904,30 @@ func TestInplaceUpdateError(t *testing.T) {
 		message string
 		cause   error
 	}{
-		{"empty message", NewError(InplaceUpdateFailed, "", nil), InplaceUpdateFailed, "in-place update failed", nil},
-		{"invalid pod state", NewError(InplaceUpdateInvalidPodState, "invalid state", nil), InplaceUpdateInvalidPodState, "invalid state", nil},
-		{"unsupported change", NewError(InplaceUpdateUnsupportedChange, "immutable change", nil), InplaceUpdateUnsupportedChange, "immutable change", nil},
-		{"QoS rejected", NewError(InplaceUpdateResizeRejected, "QoS changed", nil), InplaceUpdateResizeRejected, "QoS changed", nil},
-		{"resize failed", NewError(InplaceUpdateResizeFailed, "pod resize is deferred", nil), InplaceUpdateResizeFailed, "pod resize is deferred", nil},
-		{"wrapped cause", NewError(InplaceUpdateFailed, "delivery failed", cause), InplaceUpdateFailed, "delivery failed: underlying failure", cause},
-		{"cause without message", NewError(InplaceUpdateFailed, "", cause), InplaceUpdateFailed, "underlying failure", cause},
-		{"unclassified", cause, InplaceUpdateFailed, "underlying failure", nil},
-		{"nil error", nil, InplaceUpdateFailed, "", nil},
+		{"empty message", NewError(InplaceUpdateRetryable, "", nil), InplaceUpdateRetryable, "in-place update failed", nil},
+		{"invalid pod state", NewError(InplaceUpdateRejected, "invalid state", nil), InplaceUpdateRejected, "invalid state", nil},
+		{"unsupported change", NewError(InplaceUpdateRejected, "immutable change", nil), InplaceUpdateRejected, "immutable change", nil},
+		{"QoS rejected", NewError(InplaceUpdateRejected, "QoS changed", nil), InplaceUpdateRejected, "QoS changed", nil},
+		{"resize deferred", NewError(InplaceUpdateRejected, "pod resize is deferred", nil), InplaceUpdateRejected, "pod resize is deferred", nil},
+		{"wrapped cause", NewError(InplaceUpdateRetryable, "delivery failed", cause), InplaceUpdateRetryable, "delivery failed: underlying failure", cause},
+		{"cause without message", NewError(InplaceUpdateRetryable, "", cause), InplaceUpdateRetryable, "underlying failure", cause},
+		{"explicit rejection preserves policy", NewError(InplaceUpdateRejected, "invalid state", context.DeadlineExceeded), InplaceUpdateRejected, "invalid state: context deadline exceeded", context.DeadlineExceeded},
+		{"classified unsupported resize", NewError(InplaceUpdateUnsupportedResize, "delivery failed", unsupportedResize), InplaceUpdateUnsupportedResize, "delivery failed: " + unsupportedResize.Error(), unsupportedResize},
+		{"forbidden", forbidden, InplaceUpdateRejected, forbidden.Error(), nil},
+		{"unauthorized", unauthorized, InplaceUpdateRejected, unauthorized.Error(), nil},
+		{"invalid", invalid, InplaceUpdateRejected, invalid.Error(), nil},
+		{"bad request", badRequest, InplaceUpdateRejected, badRequest.Error(), nil},
+		{"method not supported", methodNotSupported, InplaceUpdateRejected, methodNotSupported.Error(), nil},
+		{"unsupported resize takes precedence over API rejection", unsupportedResize, InplaceUpdateUnsupportedResize, unsupportedResize.Error(), forbidden},
+		{"resize admission rejection", infeasibleResize, InplaceUpdateRejected, infeasibleResize.Error(), forbidden},
+		{"conflict", conflict, InplaceUpdateRetryable, conflict.Error(), nil},
+		{"throttled", throttled, InplaceUpdateRetryable, throttled.Error(), nil},
+		{"server error", serverError, InplaceUpdateRetryable, serverError.Error(), nil},
+		{"timeout", context.DeadlineExceeded, InplaceUpdateRetryable, context.DeadlineExceeded.Error(), nil},
+		{"canceled", context.Canceled, InplaceUpdateRetryable, context.Canceled.Error(), nil},
+		{"network error", networkError, InplaceUpdateRetryable, networkError.Error(), cause},
+		{"unclassified", cause, InplaceUpdateRetryable, "underlying failure", nil},
+		{"nil error", nil, InplaceUpdateRetryable, "", nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3201,8 +3241,8 @@ func Test_checkPodResizeInfeasible(t *testing.T) {
 			if tt.wantErr {
 				var resizeErr *Error
 				require.ErrorAs(t, err, &resizeErr)
-				require.Equal(t, InplaceUpdateResizeFailed, resizeErr.Class)
-				require.Equal(t, InplaceUpdateResizeFailed, ClassifyError(err))
+				require.Equal(t, InplaceUpdateRejected, resizeErr.Class)
+				require.Equal(t, InplaceUpdateRejected, ClassifyError(err))
 				if err == nil {
 					t.Fatalf("expected error containing %q, got nil", tt.errSubstr)
 				}
@@ -3218,8 +3258,8 @@ func Test_checkPodResizeInfeasible(t *testing.T) {
 				require.ErrorAs(t, compatErr, &resizeErr)
 				wrappedErr := fmt.Errorf("observation failed: %w", compatErr)
 				require.ErrorAs(t, wrappedErr, &resizeErr)
-				require.Equal(t, InplaceUpdateResizeFailed, resizeErr.Class)
-				require.Equal(t, InplaceUpdateResizeFailed, ClassifyError(wrappedErr))
+				require.Equal(t, InplaceUpdateRejected, resizeErr.Class)
+				require.Equal(t, InplaceUpdateRejected, ClassifyError(wrappedErr))
 				if tt.wantErr {
 					require.EqualError(t, compatErr, err.Error())
 				} else {

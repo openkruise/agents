@@ -18,7 +18,6 @@ package core
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -26,36 +25,13 @@ import (
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 )
 
 // The shared engine updates Pods and observes completion without accessing Sandbox conditions.
-// inplaceupdate classifies errors; callers own events, terminal failure policy, and final readiness.
+// inplaceupdate classifies retryable and terminal errors; callers own events, conditions, and final readiness.
 // The engine emits MemoryDownscaleSkipped directly as the sole exception.
-
-// inplaceUnderlyingError removes the engine's classification wrapper when a
-// legacy adapter must preserve the underlying error text in a Condition.
-func inplaceUnderlyingError(err error) error {
-	var ie *inplaceupdate.Error
-	if errors.As(err, &ie) && ie.Cause != nil {
-		return ie.Cause
-	}
-	return err
-}
-
-// isTerminalInplaceError classifies write errors for the SUO in-place adapter.
-func isTerminalInplaceError(err error) bool {
-	if inplaceupdate.ClassifyError(err) != inplaceupdate.InplaceUpdateFailed {
-		return true
-	}
-	var resizeErr *inplaceupdate.ResizeNotSupportedError
-	return errors.As(err, &resizeErr) ||
-		apierrors.IsForbidden(err) ||
-		apierrors.IsUnauthorized(err) || apierrors.IsInvalid(err) ||
-		apierrors.IsBadRequest(err) || apierrors.IsMethodNotSupported(err)
-}
 
 // The step remains valid with a non-nil error; Succeeded means observation passed or no write was needed, not Pod Ready.
 type inplaceUpdateStepResult int
@@ -67,9 +43,9 @@ const (
 	// Completion observation passed or nothing needed writing; this does not
 	// imply Pod Ready.
 	inplaceUpdateStepSucceeded
-	// Validation, the resize pre-check, or completion observation reported a
-	// terminal failure for the current update round; the accompanying error
-	// describes the cause.
+	// Validation, the resize pre-check, a permanent write error, or completion
+	// observation reported a terminal failure for the current update round;
+	// the accompanying error describes the cause.
 	inplaceUpdateStepFailed
 )
 
@@ -77,15 +53,15 @@ const (
 // write, so it runs immediately before the update is attempted.
 func validateInplaceUpdate(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) (*inplaceupdate.InPlaceUpdateState, error) {
 	if pod.Labels[agentsv1alpha1.PodLabelTemplateHash] == "" {
-		return nil, inplaceupdate.NewError(inplaceupdate.InplaceUpdateInvalidPodState, "pod has no template-hash label and does not support in-place update", nil)
+		return nil, inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "pod has no template-hash label and does not support in-place update", nil)
 	}
 	_, immutable := HashSandbox(box)
 	if recorded := box.Annotations[agentsv1alpha1.SandboxHashImmutablePart]; recorded != "" && recorded != immutable {
-		return nil, inplaceupdate.NewError(inplaceupdate.InplaceUpdateUnsupportedChange, "in-place update only supports changing container images, resources and template metadata", nil)
+		return nil, inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "in-place update only supports changing container images, resources and template metadata", nil)
 	}
 	state, err := inplaceupdate.GetPodInPlaceUpdateState(pod)
 	if err != nil {
-		return nil, inplaceupdate.NewError(inplaceupdate.InplaceUpdateInvalidPodState, "cannot determine in-place update progress", err)
+		return nil, inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "cannot determine in-place update progress", err)
 	}
 	return state, nil
 }
@@ -129,7 +105,7 @@ func handleInPlaceUpdateCommon(ctx context.Context, control *inplaceupdate.InPla
 		// template resources are already satisfied (e.g. a metadata-only change).
 		if len(inplaceupdate.DefaultBuildResizeContainers(opts)) > 0 {
 			if orig, target, changed := inplaceupdate.CheckResizeQoSChange(box, pod); changed {
-				return inplaceUpdateStepFailed, inplaceupdate.NewError(inplaceupdate.InplaceUpdateResizeRejected,
+				return inplaceUpdateStepFailed, inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected,
 					fmt.Sprintf("resource resize would change QoS class from %s to %s, resize rejected", orig, target), nil)
 			}
 		}
@@ -138,11 +114,14 @@ func handleInPlaceUpdateCommon(ctx context.Context, control *inplaceupdate.InPla
 		patched, err := control.Update(patchCtx, opts)
 		tracing.EndSpan(patchCtx, span, err)
 		if err != nil {
-			var resizeErr *inplaceupdate.ResizeInfeasibleError
-			if errors.As(err, &resizeErr) {
-				return inplaceUpdateStepFailed, inplaceupdate.NewError(inplaceupdate.InplaceUpdateResizeRejected, "cannot deliver in-place update", err)
+			class := inplaceupdate.ClassifyError(err)
+			err = inplaceupdate.NewError(class, "cannot deliver in-place update", err)
+			// Rejected and UnsupportedResize end the round; only Retryable
+			// leaves it in progress for the next reconcile.
+			if class != inplaceupdate.InplaceUpdateRetryable {
+				return inplaceUpdateStepFailed, err
 			}
-			return inplaceUpdateStepInProgress, inplaceupdate.NewError(inplaceupdate.InplaceUpdateFailed, "cannot deliver in-place update", err)
+			return inplaceUpdateStepInProgress, err
 		}
 		// Nothing needed writing: the pod already matches the target, so there is
 		// no later observation to wait for.
@@ -158,7 +137,7 @@ func handleInPlaceUpdateCommon(ctx context.Context, control *inplaceupdate.InPla
 		// an unfinished resize still reports InProgress.
 		patched.DeepCopyInto(pod)
 		if state, err = inplaceupdate.GetPodInPlaceUpdateState(pod); err != nil {
-			return inplaceUpdateStepFailed, inplaceupdate.NewError(inplaceupdate.InplaceUpdateInvalidPodState, "cannot determine in-place update progress", err)
+			return inplaceUpdateStepFailed, inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "cannot determine in-place update progress", err)
 		}
 	}
 

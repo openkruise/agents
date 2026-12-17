@@ -855,11 +855,23 @@ const (
 	SandboxReadyReasonStartContainerFailed = "StartContainerFailed"
 	SandboxReadyReasonPodCreateFailed      = "PodCreateFailed"
 	SandboxReadyReasonUnschedulable        = "Unschedulable"
+	// SandboxReadyReasonInplaceUpdateRejected and SandboxReadyReasonUnsupportedResize
+	// mark terminal in-place update failures during claim delivery, making the Sandbox undeliverable.
+	// They share their values with the corresponding InplaceUpdate reasons.
+	SandboxReadyReasonInplaceUpdateRejected = "InplaceUpdateRejected"
+	SandboxReadyReasonUnsupportedResize     = "UnsupportedResize"
 
 	// SandboxConditionInplaceUpdate Reason
-	SandboxInplaceUpdateReasonInplaceUpdating   = "InplaceUpdating"
-	SandboxInplaceUpdateReasonSucceeded         = "Succeeded"
-	SandboxInplaceUpdateReasonFailed            = "Failed"
+	SandboxInplaceUpdateReasonInplaceUpdating = "InplaceUpdating"
+	SandboxInplaceUpdateReasonSucceeded       = "Succeeded"
+	// SandboxInplaceUpdateReasonInplaceUpdateRejected marks a terminal in-place
+	// update failure, such as a rejected patch, an infeasible resize or a QoS change.
+	SandboxInplaceUpdateReasonInplaceUpdateRejected = "InplaceUpdateRejected"
+	// SandboxInplaceUpdateReasonFailed is a terminal reason written by earlier controllers;
+	// it retains the legacy behavior of not blocking Ready.
+	SandboxInplaceUpdateReasonFailed = "Failed"
+	// SandboxInplaceUpdateReasonUnsupportedResize marks a terminal failure due to unsupported in-place resource resize.
+	// Both new failures and existing conditions with this reason block Ready, making the Sandbox undeliverable.
 	SandboxInplaceUpdateReasonUnsupportedResize = "UnsupportedResize"
 
 	// SandboxConditionUpgrading Reason

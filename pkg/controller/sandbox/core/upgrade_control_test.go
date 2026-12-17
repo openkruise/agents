@@ -1365,17 +1365,16 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 			expectMessage: "cannot deliver in-place update: timeout",
 		},
 		{
-			name: "inplace forbidden write reports each failure with stable message",
+			name: "inplace forbidden write reports each failure with original details",
 			box:  newInplaceBox(), pod: newRunningPod(), initStatus: metav1.ConditionFalse,
 			patchErrors: []error{
 				apierrors.NewForbidden(corev1.Resource("pods"), "test-sandbox", fmt.Errorf("PodSpec diff at resourceVersion=101")),
 				apierrors.NewForbidden(corev1.Resource("pods"), "test-sandbox", fmt.Errorf("PodSpec diff at resourceVersion=202")),
 			},
-			expectReason:  agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed,
-			expectMessage: "cannot deliver in-place update: Forbidden (HTTP 403)",
+			expectReason: agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed,
 		},
 		{
-			name: "inplace invalid write reports each failure with stable fields",
+			name: "inplace invalid write reports each failure with original details",
 			box:  newInplaceBox(), pod: newRunningPod(), initStatus: metav1.ConditionFalse,
 			patchErrors: []error{
 				&apierrors.StatusError{ErrStatus: metav1.Status{
@@ -1391,8 +1390,7 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 					}},
 				}},
 			},
-			expectReason:  agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed,
-			expectMessage: "cannot deliver in-place update: Invalid (HTTP 422); fields: spec.containers[0].image, spec.containers[0].resources",
+			expectReason: agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed,
 		},
 		{
 			name: "inplace metadata written pod loses readiness and blocks initialization and post hook",
@@ -1729,6 +1727,10 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 			}
 			args := EnsureFuncArgs{Pod: tt.pod, Box: tt.box, NewStatus: newStatus}
 			prepareUpgradeStepTest(t, ctrl.Client, args)
+			expectedMessage := tt.expectMessage
+			if len(tt.patchErrors) > 0 && !tt.expectErr {
+				expectedMessage = utils.TruncateConditionMessage("cannot deliver in-place update: " + tt.patchErrors[0].Error())
+			}
 			err := ctrl.EnsureSandboxUpgraded(context.TODO(), args)
 			if (err != nil) != tt.expectErr {
 				t.Fatalf("EnsureSandboxUpgraded() error = %v, wantErr %v", err, tt.expectErr)
@@ -1793,10 +1795,10 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 					t.Errorf("Upgrading message %q does not contain %q", c.Message, tt.expectMsgPart)
 				}
 			}
-			if tt.expectMessage != "" {
+			if expectedMessage != "" {
 				c := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				require.NotNil(t, c)
-				require.Equal(t, tt.expectMessage, c.Message)
+				require.Equal(t, expectedMessage, c.Message)
 			}
 			if tt.expectObservedGen != 0 {
 				c := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
@@ -1833,7 +1835,7 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 				if !tt.expectErr {
 					select {
 					case event := <-recorder.Events:
-						require.Equal(t, "Warning "+agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed+" "+tt.expectMessage, event)
+						require.Equal(t, "Warning "+agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed+" "+expectedMessage, event)
 					default:
 						t.Fatal("terminal write failures must emit a Warning event")
 					}
@@ -1849,11 +1851,16 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 					require.NoError(t, err)
 				}
 				require.Equal(t, 2, patchAttempts)
-				require.Equal(t, previousStatus, newStatus, "dynamic error details must not change the condition for the same target")
+				expectedStatus := previousStatus.DeepCopy()
+				if !tt.expectErr {
+					expectedMessage = utils.TruncateConditionMessage("cannot deliver in-place update: " + tt.patchErrors[1].Error())
+					utils.GetSandboxCondition(expectedStatus, string(agentsv1alpha1.SandboxConditionUpgrading)).Message = expectedMessage
+				}
+				require.Equal(t, expectedStatus, newStatus)
 				if !tt.expectErr {
 					select {
 					case event := <-recorder.Events:
-						require.Equal(t, "Warning "+agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed+" "+tt.expectMessage, event)
+						require.Equal(t, "Warning "+agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed+" "+expectedMessage, event)
 					default:
 						t.Fatal("every terminal write failure must emit a Warning event")
 					}

@@ -255,7 +255,7 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 			// Ready=False/InplaceUpdate conditions set during the update.
 			return 0, nil
 		}
-		if cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate)); cond != nil && cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
+		if isInplaceUpdateDeliveryBlocked(newStatus) {
 			// A terminal update failure stays unready: early-return so that
 			// syncStatusFromPod cannot reopen Ready from the old Pod.
 			return 0, nil
@@ -586,12 +586,21 @@ func isInplaceUpdateTerminal(newStatus *agentsv1alpha1.SandboxStatus) bool {
 		return false
 	}
 	switch cond.Reason {
-	case agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
+	case agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
+		agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
 		agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize,
 		agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded:
 		return true
 	}
 	return false
+}
+
+// isInplaceUpdateDeliveryBlocked reports whether InplaceUpdate records a terminal failure that blocks delivery.
+// Only legacy Failed conditions preserve the behavior of allowing Ready to follow the Pod.
+func isInplaceUpdateDeliveryBlocked(newStatus *agentsv1alpha1.SandboxStatus) bool {
+	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	return cond != nil && (cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected ||
+		cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize)
 }
 
 // handleInplaceUpdateSandbox is the SandboxClaim delivery adapter over the shared
@@ -604,13 +613,19 @@ func (r *commonControl) handleInplaceUpdateSandbox(ctx context.Context, args Ens
 	hashMatched := pod.Labels[agentsv1alpha1.PodLabelTemplateHash] == newStatus.UpdateRevision
 
 	// Preserve terminal outcomes once the pod carries the target revision,
-	// including legacy UnsupportedResize conditions. Current write failures
-	// remain InplaceUpdating and are retried instead.
+	// including legacy Failed and UnsupportedResize conditions. Transient write
+	// failures remain InplaceUpdating and are retried instead.
 	if hashMatched && isInplaceUpdateTerminal(newStatus) {
-		if cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate)); cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
+		// New terminal failures use InplaceUpdateRejected or UnsupportedResize, never Failed.
+		// Both reasons, including existing UnsupportedResize conditions, force Ready=False.
+		// Legacy Failed is retained only to preserve existing Sandboxes' behavior:
+		// the caller continues syncing Ready from the Pod.
+		if isInplaceUpdateDeliveryBlocked(newStatus) {
+			// Ready reasons share their values with the InplaceUpdate reasons.
+			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 			utils.SetSandboxCondition(newStatus, metav1.Condition{
 				Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse,
-				Reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, Message: cond.Message, LastTransitionTime: metav1.Now(),
+				Reason: cond.Reason, Message: cond.Message, LastTransitionTime: metav1.Now(),
 			})
 		}
 		return true, nil
@@ -629,17 +644,21 @@ func (r *commonControl) handleInplaceUpdateSandbox(ctx context.Context, args Ens
 		return true, nil
 
 	case inplaceUpdateStepFailed:
+		logger.Info("in-place update failed", "sandbox", klog.KObj(box), "error", err.Error())
 		msg := err.Error()
-		logger.Info(msg, "sandbox", klog.KObj(box))
 		r.recorder.Eventf(box, corev1.EventTypeWarning, "InplaceUpdateFailed", "%s", msg)
 		msg = utils.TruncateConditionMessage(msg)
+		updateReason, readyReason := agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected
+		if inplaceupdate.ClassifyError(err) == inplaceupdate.InplaceUpdateUnsupportedResize {
+			updateReason, readyReason = agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize, agentsv1alpha1.SandboxReadyReasonUnsupportedResize
+		}
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: metav1.ConditionFalse,
-			Reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, Message: msg, LastTransitionTime: metav1.Now(),
+			Reason: updateReason, Message: msg, LastTransitionTime: metav1.Now(),
 		})
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse,
-			Reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, Message: msg, LastTransitionTime: metav1.Now(),
+			Reason: readyReason, Message: msg, LastTransitionTime: metav1.Now(),
 		})
 		return true, nil
 
@@ -658,7 +677,7 @@ func (r *commonControl) handleInplaceUpdateSandbox(ctx context.Context, args Ens
 		// still serves during an image pull.
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: metav1.ConditionFalse,
-			// Keep write failures non-terminal so the next reconcile can retry.
+			// Keep transient write failures non-terminal so the next reconcile can retry.
 			Reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, Message: msg, LastTransitionTime: metav1.Now(),
 		})
 		utils.SetSandboxCondition(newStatus, metav1.Condition{

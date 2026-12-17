@@ -86,13 +86,21 @@ func assertInplaceConditions(t *testing.T, status *agentsv1alpha1.SandboxStatus,
 		require.Equal(t, metav1.ConditionTrue, condition.Status)
 	} else {
 		require.Equal(t, metav1.ConditionFalse, condition.Status)
-		if reason == agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
-			require.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonFailed, condition.Reason)
+		if isRejectedReason(reason) {
+			// Ready reasons share their values with the InplaceUpdate reasons.
+			require.Equal(t, reason, condition.Reason)
 			require.Equal(t, update.Message, condition.Message)
 		} else {
 			require.Equal(t, agentsv1alpha1.SandboxReadyReasonInplaceUpdating, condition.Reason)
 		}
 	}
+}
+
+// isRejectedReason reports whether reason marks a terminal claim-time failure
+// that keeps the sandbox undeliverable.
+func isRejectedReason(reason string) bool {
+	return reason == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected ||
+		reason == agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize
 }
 
 // Create test event recorder
@@ -498,15 +506,15 @@ func TestHandleInPlaceUpdateCommon_QoSChangeRejected(t *testing.T) {
 	if !result {
 		t.Error("Expected result true (done, no requeue), got false")
 	}
-	assertInplaceConditions(t, newStatus, false, agentsv1alpha1.SandboxInplaceUpdateReasonFailed)
+	assertInplaceConditions(t, newStatus, false, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected)
 
-	// Verify InplaceUpdate condition is set to Failed
+	// Verify InplaceUpdate condition is set to InplaceUpdateRejected
 	var found bool
 	for _, cond := range newStatus.Conditions {
 		if cond.Type == string(agentsv1alpha1.SandboxConditionInplaceUpdate) {
 			found = true
-			if cond.Reason != agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
-				t.Errorf("Expected reason %s, got %s", agentsv1alpha1.SandboxInplaceUpdateReasonFailed, cond.Reason)
+			if cond.Reason != agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected {
+				t.Errorf("Expected reason %s, got %s", agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, cond.Reason)
 			}
 			if cond.Status != metav1.ConditionFalse {
 				t.Errorf("Expected status ConditionFalse, got %s", cond.Status)
@@ -587,12 +595,12 @@ func TestHandleInPlaceUpdateCommon_MemoryDownscaleSkippedAdvisory(t *testing.T) 
 		t.Error("Expected result false (update in progress), got true")
 	}
 
-	// The image rollout must proceed: condition is InplaceUpdating, not Failed.
+	// The image rollout must proceed: condition is InplaceUpdating, not rejected.
 	for _, cond := range newStatus.Conditions {
 		if cond.Type != string(agentsv1alpha1.SandboxConditionInplaceUpdate) {
 			continue
 		}
-		if cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
+		if isRejectedReason(cond.Reason) {
 			t.Errorf("Expected no InplaceUpdate failure, got reason %s message %q", cond.Reason, cond.Message)
 		}
 	}
@@ -610,7 +618,7 @@ func TestHandleInPlaceUpdateCommon_MemoryDownscaleSkippedAdvisory(t *testing.T) 
 	}
 }
 
-func TestHandleInPlaceUpdateCommon_UnsupportedResizeRetried(t *testing.T) {
+func TestHandleInPlaceUpdateCommon_UnsupportedResizeFailsFast(t *testing.T) {
 	ctx := context.Background()
 
 	scheme := runtime.NewScheme()
@@ -652,7 +660,6 @@ func TestHandleInPlaceUpdateCommon_UnsupportedResizeRetried(t *testing.T) {
 
 	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
 	injected := apierrors.NewBadRequest("InPlacePodVerticalScaling feature gate disabled")
-	failWrites := true
 	resourcePatches := 0
 	wrapped := interceptor.NewClient(base, interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object,
@@ -668,9 +675,7 @@ func TestHandleInPlaceUpdateCommon_UnsupportedResizeRetried(t *testing.T) {
 			require.NoError(t, err)
 			if !strings.Contains(string(data), `"metadata"`) {
 				resourcePatches++
-				if failWrites {
-					return injected
-				}
+				return injected
 			}
 			return c.Patch(ctx, obj, patch, opts...)
 		},
@@ -683,53 +688,23 @@ func TestHandleInPlaceUpdateCommon_UnsupportedResizeRetried(t *testing.T) {
 		logger:   logr.Discard(),
 	}
 
-	for attempt := 1; attempt <= 2; attempt++ {
-		before := newStatus.DeepCopy()
-		injected = apierrors.NewBadRequest(fmt.Sprintf("InPlacePodVerticalScaling feature gate disabled, attempt %d", attempt))
-		done, err := runClaimInplaceUpdate(ctx, handler, pod, box, newStatus)
-		require.ErrorIs(t, err, injected)
-		var resizeErr *inplaceupdate.ResizeNotSupportedError
-		require.ErrorAs(t, err, &resizeErr)
-		require.False(t, done)
-		assertInplaceConditions(t, newStatus, false, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating)
-		require.False(t, isInplaceUpdateTerminal(newStatus))
-		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
-		require.Equal(t, "cannot deliver in-place update: in-place pod resize not supported: BadRequest (HTTP 400)", cond.Message)
-		require.Len(t, handler.recorder.(*record.FakeRecorder).Events, 1)
-		if attempt > 1 {
-			require.Equal(t, before, newStatus)
-		}
-		require.Equal(t, attempt, resourcePatches)
-	}
+	// The cluster cannot resize in place, so the round fails terminally instead
+	// of requeueing the rejected resize until the Claim times out.
+	done, err := runClaimInplaceUpdate(ctx, handler, pod, box, newStatus)
+	require.NoError(t, err)
+	require.True(t, done)
+	assertInplaceConditions(t, newStatus, false, agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize)
+	require.True(t, isInplaceUpdateTerminal(newStatus))
+	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	require.Equal(t, "cannot deliver in-place update: in-place pod resize not supported: "+injected.Error(), cond.Message)
+	require.Len(t, handler.recorder.(*record.FakeRecorder).Events, 1)
+	require.Equal(t, 1, resourcePatches)
 
+	// The resize failure blocks the image/metadata patch, so the pod keeps its old spec.
 	current := &corev1.Pod{}
 	require.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(pod), current))
 	require.Equal(t, "old-revision", current.Labels[agentsv1alpha1.PodLabelTemplateHash])
 	require.Equal(t, oldPodSpec, current.Spec)
-
-	failWrites = false
-	done, err := runClaimInplaceUpdate(ctx, handler, current, box, newStatus)
-	require.NoError(t, err)
-	require.False(t, done)
-	assertInplaceConditions(t, newStatus, false, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating)
-	require.Equal(t, 3, resourcePatches)
-	require.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(pod), current))
-	require.Equal(t, "new-revision", current.Labels[agentsv1alpha1.PodLabelTemplateHash])
-	require.Equal(t, newPodSpec, current.Spec)
-	state, err := inplaceupdate.GetPodInPlaceUpdateState(current)
-	require.NoError(t, err)
-	require.NotNil(t, state)
-	require.True(t, state.UpdateResources)
-
-	current.Status.ContainerStatuses = []corev1.ContainerStatus{{
-		Name: "main", Resources: current.Spec.Containers[0].Resources.DeepCopy(),
-	}}
-	done, err = runClaimInplaceUpdate(ctx, handler, current, box, newStatus)
-	require.NoError(t, err)
-	require.True(t, done)
-	// The adapter leaves Ready to syncStatusFromPod, so the gate stays closed here.
-	assertInplaceConditions(t, newStatus, false, agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded)
-	require.Equal(t, 3, resourcePatches)
 }
 
 // On K8s >= 1.36 the PodResizeValidator admission plugin rejects an infeasible
@@ -822,8 +797,8 @@ func TestHandleInPlaceUpdateCommon_ResizeAdmissionRejectionFailFast(t *testing.T
 	if cond == nil {
 		t.Fatal("InplaceUpdate condition not found in status")
 	}
-	if cond.Reason != agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
-		t.Errorf("Expected reason %s, got %s", agentsv1alpha1.SandboxInplaceUpdateReasonFailed, cond.Reason)
+	if cond.Reason != agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected {
+		t.Errorf("Expected reason %s, got %s", agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, cond.Reason)
 	}
 	if !strings.Contains(cond.Message, "infeasible") {
 		t.Errorf("Expected infeasible resize message, got %q", cond.Message)
@@ -831,7 +806,7 @@ func TestHandleInPlaceUpdateCommon_ResizeAdmissionRejectionFailFast(t *testing.T
 	ready := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
 	require.NotNil(t, ready)
 	require.Equal(t, metav1.ConditionFalse, ready.Status)
-	require.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonFailed, ready.Reason)
+	require.Equal(t, agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected, ready.Reason)
 	require.Equal(t, cond.Message, ready.Message)
 
 	// The resize failure blocks the whole in-place update: the image stays old.
@@ -931,14 +906,14 @@ func TestHandleInPlaceUpdateCommon_ResizeInfeasibleFailFast(t *testing.T) {
 	if !result {
 		t.Fatal("Expected result true (done, fail-fast), got false")
 	}
-	assertInplaceConditions(t, newStatus, false, agentsv1alpha1.SandboxInplaceUpdateReasonFailed)
+	assertInplaceConditions(t, newStatus, false, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected)
 
 	var found bool
 	for _, cond := range newStatus.Conditions {
 		if cond.Type == string(agentsv1alpha1.SandboxConditionInplaceUpdate) {
 			found = true
-			if cond.Reason != agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
-				t.Errorf("Expected reason %s, got %s", agentsv1alpha1.SandboxInplaceUpdateReasonFailed, cond.Reason)
+			if cond.Reason != agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected {
+				t.Errorf("Expected reason %s, got %s", agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, cond.Reason)
 			}
 			if cond.Status != metav1.ConditionFalse {
 				t.Errorf("Expected status ConditionFalse, got %s", cond.Status)
@@ -1364,7 +1339,7 @@ func TestHandleInPlaceUpdateCommon_GetPodInPlaceUpdateStateError(t *testing.T) {
 	condition := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	require.NotNil(t, condition)
 	require.Equal(t, metav1.ConditionFalse, condition.Status)
-	require.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonFailed, condition.Reason)
+	require.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, condition.Reason)
 	require.Contains(t, condition.Message, "cannot determine in-place update progress")
 }
 
@@ -1488,7 +1463,7 @@ func TestHandleInPlaceUpdateCommon_StateNotNilNotCompletedTerminalErr(t *testing
 	}
 	update := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	require.NotNil(t, update)
-	require.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonFailed, update.Reason)
+	require.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, update.Reason)
 	require.Contains(t, update.Message, "insufficient cpu")
 	stored := &corev1.Pod{}
 	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(pod), stored))
@@ -1790,9 +1765,8 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChange(t *testing.T) {
 }
 
 func TestHandleInPlaceUpdateCommon_MetadataOnlyChangeWriteFailed(t *testing.T) {
-	// Metadata-only write failures also record conditions, gate Ready, and return the full error for retries.
-	invalid := func(detail string, fields ...string) error {
-		status := metav1.Status{Reason: metav1.StatusReasonInvalid, Code: 422, Message: detail,
+	statusError := func(reason metav1.StatusReason, code int32, detail string, fields ...string) error {
+		status := metav1.Status{Reason: reason, Code: code, Message: detail,
 			Details: &metav1.StatusDetails{}}
 		for _, name := range fields {
 			status.Details.Causes = append(status.Details.Causes, metav1.StatusCause{
@@ -1800,6 +1774,12 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChangeWriteFailed(t *testing.T) {
 			})
 		}
 		return &apierrors.StatusError{ErrStatus: status}
+	}
+	invalid := func(detail string, fields ...string) error {
+		return statusError(metav1.StatusReasonInvalid, 422, detail, fields...)
+	}
+	internal := func(detail string, fields ...string) error {
+		return statusError(metav1.StatusReasonInternalError, 500, detail, fields...)
 	}
 	conflict := func(detail string) error {
 		return apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, "test-pod", fmt.Errorf("%s", detail))
@@ -1815,22 +1795,25 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChangeWriteFailed(t *testing.T) {
 		name                 string
 		first, second        error
 		message, nextMessage string
+		terminal             bool
+		reason               string
 	}{
 		{name: "conflict ignores resourceVersion", first: conflict("resourceVersion=1"), second: conflict("resourceVersion=2"), message: prefix + "Conflict (HTTP 409)"},
-		{name: "forbidden ignores dynamic details", first: forbidden("diff at time=1"), second: forbidden("diff at time=2"), message: prefix + "Forbidden (HTTP 403)"},
-		{name: "unauthorized", first: apierrors.NewUnauthorized("request=1"), second: apierrors.NewUnauthorized("request=2"), message: prefix + "Unauthorized (HTTP 401)"},
-		{name: "bad request", first: apierrors.NewBadRequest("diff=1"), second: apierrors.NewBadRequest("diff=2"), message: prefix + "BadRequest (HTTP 400)"},
-		{name: "invalid sorts and deduplicates fields", first: invalid("PodSpec diff=1", "spec.volumes", "spec.containers", "spec.volumes"), second: invalid("PodSpec diff=2", "spec.containers", "spec.volumes"), message: prefix + "Invalid (HTTP 422); fields: spec.containers, spec.volumes"},
+		{name: "forbidden fails with original details", first: forbidden("diff at time=1"), terminal: true},
+		{name: "long forbidden message is truncated", first: forbidden(strings.Repeat("PodSpec diff; ", utils.MaxConditionMessageLen)), terminal: true},
+		{name: "unauthorized fails", first: apierrors.NewUnauthorized("request=1"), terminal: true},
+		{name: "bad request fails", first: apierrors.NewBadRequest("diff=1"), terminal: true},
+		{name: "invalid fails with original details", first: invalid("PodSpec diff=1", "spec.volumes", "spec.containers", "spec.volumes"), terminal: true},
 		{name: "throttling ignores retryAfter", first: apierrors.NewTooManyRequests("request=1", 1), second: apierrors.NewTooManyRequests("request=2", 30), message: prefix + "TooManyRequests (HTTP 429)"},
-		{name: "wrapped resize failure", first: fmt.Errorf("request=1: %w", &inplaceupdate.ResizeNotSupportedError{Err: forbidden("diff=1")}), second: fmt.Errorf("request=2: %w", &inplaceupdate.ResizeNotSupportedError{Err: forbidden("diff=2")}), message: prefix + "in-place pod resize not supported: Forbidden (HTTP 403)"},
+		{name: "wrapped resize failure fails", first: fmt.Errorf("request=1: %w", &inplaceupdate.ResizeNotSupportedError{Err: forbidden("diff=1")}), terminal: true, reason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize},
 		{name: "timeout preserves error chain", first: context.DeadlineExceeded, second: fmt.Errorf("request=2: %w", context.DeadlineExceeded), message: prefix + "timeout"},
 		{name: "canceled preserves error chain", first: context.Canceled, second: fmt.Errorf("request=2: %w", context.Canceled), message: prefix + "context canceled"},
 		{name: "network timeout ignores endpoints", first: networkError("endpoint=1", true), second: networkError("endpoint=2", true), message: prefix + "network timeout"},
 		{name: "network error ignores endpoints", first: networkError("endpoint=1", false), second: networkError("endpoint=2", false), message: prefix + "network error"},
 		{name: "unknown error never copies raw message", first: fmt.Errorf("unexpected diff=1"), second: fmt.Errorf("unexpected diff=2"), message: prefix + "unexpected error (see controller logs for details)"},
 		{name: "API status without reason or code", first: &apierrors.StatusError{ErrStatus: metav1.Status{Message: "diff=1"}}, second: &apierrors.StatusError{ErrStatus: metav1.Status{Message: "diff=2"}}, message: prefix + "API error"},
-		{name: "changed error category emits again", first: conflict("resourceVersion=1"), second: forbidden("diff=2"), message: prefix + "Conflict (HTTP 409)", nextMessage: prefix + "Forbidden (HTTP 403)"},
-		{name: "changed field emits again", first: invalid("diff=1", "spec.containers"), second: invalid("diff=2", "spec.volumes"), message: prefix + "Invalid (HTTP 422); fields: spec.containers", nextMessage: prefix + "Invalid (HTTP 422); fields: spec.volumes"},
+		{name: "changed error category emits again", first: conflict("resourceVersion=1"), second: apierrors.NewTooManyRequests("request=2", 1), message: prefix + "Conflict (HTTP 409)", nextMessage: prefix + "TooManyRequests (HTTP 429)"},
+		{name: "changed field emits again", first: internal("diff=1", "spec.containers"), second: internal("diff=2", "spec.volumes"), message: prefix + "InternalError (HTTP 500); fields: spec.containers", nextMessage: prefix + "InternalError (HTTP 500); fields: spec.volumes"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1867,6 +1850,24 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChangeWriteFailed(t *testing.T) {
 				recorder: fakeRecorder, logger: logr.Discard(),
 			}
 
+			if tt.terminal {
+				patchErr = tt.first
+				reason := tt.reason
+				if reason == "" {
+					reason = agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected
+				}
+				done, err := runClaimInplaceUpdate(t.Context(), handler, pod, box, newStatus)
+				require.NoError(t, err)
+				require.True(t, done)
+				assertInplaceConditions(t, newStatus, false, reason)
+				require.True(t, isInplaceUpdateTerminal(newStatus))
+				cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+				message := prefix + tt.first.Error()
+				require.Equal(t, utils.TruncateConditionMessage(message), cond.Message)
+				require.Len(t, fakeRecorder.Events, 1)
+				require.Contains(t, <-fakeRecorder.Events, "Warning InplaceUpdateFailed "+message)
+				return
+			}
 			for attempt, cause := range []error{tt.first, tt.second} {
 				// Start each round from a copy of the persisted status to verify deduplication across reconciles.
 				if attempt > 0 {
@@ -2151,12 +2152,34 @@ func TestIsInplaceUpdateTerminal(t *testing.T) {
 			expected: false,
 		},
 		{
-			name: "Failed reason returns true",
+			name: "legacy Failed reason returns true",
 			status: &agentsv1alpha1.SandboxStatus{
 				Conditions: []metav1.Condition{{
 					Type:   string(agentsv1alpha1.SandboxConditionInplaceUpdate),
 					Status: metav1.ConditionFalse,
 					Reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
+				}},
+			},
+			expected: true,
+		},
+		{
+			name: "InplaceUpdateRejected reason returns true",
+			status: &agentsv1alpha1.SandboxStatus{
+				Conditions: []metav1.Condition{{
+					Type:   string(agentsv1alpha1.SandboxConditionInplaceUpdate),
+					Status: metav1.ConditionFalse,
+					Reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
+				}},
+			},
+			expected: true,
+		},
+		{
+			name: "UnsupportedResize reason returns true",
+			status: &agentsv1alpha1.SandboxStatus{
+				Conditions: []metav1.Condition{{
+					Type:   string(agentsv1alpha1.SandboxConditionInplaceUpdate),
+					Status: metav1.ConditionFalse,
+					Reason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize,
 				}},
 			},
 			expected: true,
@@ -2316,30 +2339,33 @@ func TestInplaceEngineSteps(t *testing.T) {
 		{name: "image already applied after write", kind: "image-applied", step: inplaceUpdateStepSucceeded, expectPodVersion: true},
 		{name: "resize delivered", kind: "resize", step: inplaceUpdateStepInProgress, expectPodVersion: true},
 		{name: "resources and image delivered", kind: "combined", step: inplaceUpdateStepInProgress, expectPodVersion: true},
-		{name: "resize fails observation after write", kind: "resize-written-infeasible", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateResizeFailed, hasError: true, terminal: true, expectPodVersion: true},
+		{name: "resize fails observation after write", kind: "resize-written-infeasible", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true, expectPodVersion: true},
 		{name: "metadata with pending image keeps observing", kind: "metadata-pending-image", step: inplaceUpdateStepInProgress},
 		{name: "metadata with pending resources and image keeps observing", kind: "metadata-pending-combined", step: inplaceUpdateStepInProgress},
-		{name: "untracked", kind: "untracked", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateInvalidPodState, hasError: true, terminal: true},
+		{name: "untracked", kind: "untracked", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
 		{name: "injected init container unchanged", kind: "init-injected", step: inplaceUpdateStepSucceeded},
-		{name: "unsupported", kind: "unsupported", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateUnsupportedChange, hasError: true, terminal: true},
-		{name: "corrupted matching revision", kind: "corrupted", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateInvalidPodState, hasError: true, terminal: true},
-		{name: "corrupted old revision", kind: "corrupted-old", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateInvalidPodState, hasError: true, terminal: true},
-		{name: "C1 QoS rejection", kind: "qos", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateResizeRejected, hasError: true, terminal: true},
-		{name: "C2 resize conflict", kind: "resize", writeError: "resize-conflict", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateFailed, hasError: true},
-		{name: "C3 resize success patch conflict", kind: "resize", writeError: "conflict", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateFailed, hasError: true},
+		{name: "unsupported", kind: "unsupported", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
+		{name: "corrupted matching revision", kind: "corrupted", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
+		{name: "corrupted old revision", kind: "corrupted-old", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
+		{name: "C1 QoS rejection", kind: "qos", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
+		{name: "C2 resize conflict", kind: "resize", writeError: "resize-conflict", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateRetryable, hasError: true},
+		{name: "C3 resize success patch conflict", kind: "resize", writeError: "conflict", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateRetryable, hasError: true},
 		{name: "C4 resource wait", kind: "resource-wait", step: inplaceUpdateStepInProgress},
 		{name: "C5 image wait", kind: "image-wait", step: inplaceUpdateStepInProgress},
 		{name: "C6 applied not ready", kind: "not-ready", step: inplaceUpdateStepSucceeded},
 		{name: "C7 applied and ready", kind: "ready", step: inplaceUpdateStepSucceeded},
-		{name: "metadata conflict", kind: "metadata", writeError: "conflict", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateFailed, hasError: true},
-		{name: "metadata timeout", kind: "metadata", writeError: "timeout", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateFailed, hasError: true},
-		{name: "metadata unknown error", kind: "metadata", writeError: "unknown", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateFailed, hasError: true},
-		{name: "metadata forbidden", kind: "metadata", writeError: "forbidden", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateFailed, hasError: true, terminal: true},
-		{name: "image patch forbidden", kind: "image", writeError: "forbidden", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateFailed, hasError: true, terminal: true},
-		{name: "resize unsupported", kind: "resize", writeError: "resize-unsupported", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateFailed, hasError: true, terminal: true},
-		{name: "resize infeasible", kind: "resize-infeasible", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateResizeFailed, hasError: true, terminal: true},
-		{name: "resize deferred", kind: "resize-deferred", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateResizeFailed, hasError: true, terminal: true},
-		{name: "resize apply error", kind: "resize-error", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateResizeFailed, hasError: true, terminal: true},
+		{name: "metadata conflict", kind: "metadata", writeError: "conflict", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateRetryable, hasError: true},
+		{name: "metadata timeout", kind: "metadata", writeError: "timeout", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateRetryable, hasError: true},
+		{name: "metadata unknown error", kind: "metadata", writeError: "unknown", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateRetryable, hasError: true},
+		{name: "metadata forbidden", kind: "metadata", writeError: "forbidden", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
+		{name: "image patch forbidden", kind: "image", writeError: "forbidden", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
+		{name: "resize unsupported", kind: "resize", writeError: "resize-unsupported", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateUnsupportedResize, hasError: true, terminal: true},
+		{name: "resize admission rejected", kind: "resize", writeError: "resize-rejected", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
+		{name: "metadata throttled", kind: "metadata", writeError: "throttled", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateRetryable, hasError: true},
+		{name: "metadata server error", kind: "metadata", writeError: "server-error", step: inplaceUpdateStepInProgress, class: inplaceupdate.InplaceUpdateRetryable, hasError: true},
+		{name: "resize infeasible", kind: "resize-infeasible", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
+		{name: "resize deferred", kind: "resize-deferred", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
+		{name: "resize apply error", kind: "resize-error", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
 		{name: "apply failure", kind: "apply-failure", step: inplaceUpdateStepInProgress},
 		// A metadata-only write on top of an unfinished resize must not report
 		// success before the earlier round is observed complete.
@@ -2451,6 +2477,12 @@ func TestInplaceEngineSteps(t *testing.T) {
 					injected = fmt.Errorf("unknown write outcome")
 				case "resize-unsupported":
 					injected = &inplaceupdate.ResizeNotSupportedError{Err: fmt.Errorf("resize disabled")}
+				case "resize-rejected":
+					injected = &inplaceupdate.ResizeInfeasibleError{Err: apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, pod.Name, fmt.Errorf("node capacity exceeded"))}
+				case "throttled":
+					injected = apierrors.NewTooManyRequests("slow down", 1)
+				case "server-error":
+					injected = apierrors.NewInternalError(fmt.Errorf("server unavailable"))
 				}
 			}
 			failWrites := true
@@ -2478,7 +2510,7 @@ func TestInplaceEngineSteps(t *testing.T) {
 				SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 					require.Equal(t, "resize", sub)
 					resizes++
-					if failWrites && (tt.writeError == "resize-conflict" || tt.writeError == "resize-unsupported") {
+					if failWrites && (tt.writeError == "resize-conflict" || tt.writeError == "resize-unsupported" || tt.writeError == "resize-rejected") {
 						return injected
 					}
 					// The fake client does not implement kubelet resize; only apply the
@@ -2498,7 +2530,7 @@ func TestInplaceEngineSteps(t *testing.T) {
 			if tt.hasError {
 				require.Error(t, err)
 				require.Equal(t, tt.class, inplaceupdate.ClassifyError(err))
-				require.Equal(t, tt.terminal, isTerminalInplaceError(err))
+				require.Equal(t, tt.terminal, step == inplaceUpdateStepFailed)
 				if injected != nil {
 					require.ErrorIs(t, err, injected)
 				}
@@ -2611,34 +2643,37 @@ func TestInplaceEngineSteps(t *testing.T) {
 }
 
 func TestInplaceErrorPolicy(t *testing.T) {
+	admissionRejection := &inplaceupdate.ResizeInfeasibleError{Err: apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "pod", fmt.Errorf("node capacity exceeded"))}
 	tests := []struct {
 		name     string
 		cause    error
 		class    inplaceupdate.ErrorClass
 		terminal bool
 	}{
-		{"conflict", apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, "pod", fmt.Errorf("changed")), inplaceupdate.InplaceUpdateFailed, false},
-		{"throttled", apierrors.NewTooManyRequests("slow down", 1), inplaceupdate.InplaceUpdateFailed, false},
-		{"timeout", context.DeadlineExceeded, inplaceupdate.InplaceUpdateFailed, false},
-		{"unknown", fmt.Errorf("unknown write result"), inplaceupdate.InplaceUpdateFailed, false},
-		{"unauthorized", apierrors.NewUnauthorized("denied"), inplaceupdate.InplaceUpdateFailed, true},
-		{"bad request", apierrors.NewBadRequest("invalid request"), inplaceupdate.InplaceUpdateFailed, true},
-		{"unsupported", apierrors.NewMethodNotSupported(schema.GroupResource{Resource: "pods"}, "patch"), inplaceupdate.InplaceUpdateFailed, true},
-		{"invalid", apierrors.NewInvalid(schema.GroupKind{Kind: "Pod"}, "pod", nil), inplaceupdate.InplaceUpdateFailed, true},
-		{"resize unsupported", &inplaceupdate.ResizeNotSupportedError{Err: fmt.Errorf("unsupported")}, inplaceupdate.InplaceUpdateFailed, true},
-		{"resize infeasible", inplaceupdate.NewError(inplaceupdate.InplaceUpdateResizeFailed, "infeasible", nil), inplaceupdate.InplaceUpdateResizeFailed, true},
-		{"resize failure with unsupported text", inplaceupdate.NewError(inplaceupdate.InplaceUpdateResizeFailed, "in-place pod resize not supported", nil), inplaceupdate.InplaceUpdateResizeFailed, true},
-		{"invalid pod state", inplaceupdate.NewError(inplaceupdate.InplaceUpdateInvalidPodState, "invalid state", nil), inplaceupdate.InplaceUpdateInvalidPodState, true},
-		{"unsupported change", inplaceupdate.NewError(inplaceupdate.InplaceUpdateUnsupportedChange, "immutable change", nil), inplaceupdate.InplaceUpdateUnsupportedChange, true},
-		{"QoS rejected", inplaceupdate.NewError(inplaceupdate.InplaceUpdateResizeRejected, "QoS changed", nil), inplaceupdate.InplaceUpdateResizeRejected, true},
+		{"conflict", apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, "pod", fmt.Errorf("changed")), inplaceupdate.InplaceUpdateRetryable, false},
+		{"throttled", apierrors.NewTooManyRequests("slow down", 1), inplaceupdate.InplaceUpdateRetryable, false},
+		{"timeout", context.DeadlineExceeded, inplaceupdate.InplaceUpdateRetryable, false},
+		{"unknown", fmt.Errorf("unknown write result"), inplaceupdate.InplaceUpdateRetryable, false},
+		{"forbidden", apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "pod", fmt.Errorf("denied")), inplaceupdate.InplaceUpdateRejected, true},
+		{"unauthorized", apierrors.NewUnauthorized("denied"), inplaceupdate.InplaceUpdateRejected, true},
+		{"bad request", apierrors.NewBadRequest("invalid request"), inplaceupdate.InplaceUpdateRejected, true},
+		{"unsupported", apierrors.NewMethodNotSupported(schema.GroupResource{Resource: "pods"}, "patch"), inplaceupdate.InplaceUpdateRejected, true},
+		{"invalid", apierrors.NewInvalid(schema.GroupKind{Kind: "Pod"}, "pod", nil), inplaceupdate.InplaceUpdateRejected, true},
+		{"resize unsupported", &inplaceupdate.ResizeNotSupportedError{Err: apierrors.NewBadRequest("resize disabled")}, inplaceupdate.InplaceUpdateUnsupportedResize, true},
+		{"resize admission rejected", admissionRejection, inplaceupdate.InplaceUpdateRejected, true},
+		{"resize infeasible", inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "infeasible", nil), inplaceupdate.InplaceUpdateRejected, true},
+		{"resize failure with unsupported text", inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "in-place pod resize not supported", nil), inplaceupdate.InplaceUpdateRejected, true},
+		{"invalid pod state", inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "invalid state", nil), inplaceupdate.InplaceUpdateRejected, true},
+		{"unsupported change", inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "immutable change", nil), inplaceupdate.InplaceUpdateRejected, true},
+		{"QoS rejected", inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "QoS changed", nil), inplaceupdate.InplaceUpdateRejected, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := fmt.Errorf("outer context: %w", inplaceupdate.NewError(inplaceupdate.ClassifyError(tt.cause), "delivery", tt.cause))
 			require.ErrorIs(t, err, tt.cause)
-			require.Equal(t, tt.class, inplaceupdate.ClassifyError(err))
-			require.Equal(t, tt.terminal, isTerminalInplaceError(err))
-			require.Equal(t, tt.cause, inplaceUnderlyingError(err))
+			class := inplaceupdate.ClassifyError(err)
+			require.Equal(t, tt.class, class)
+			require.Equal(t, tt.terminal, class != inplaceupdate.InplaceUpdateRetryable)
 		})
 	}
 }

@@ -350,9 +350,9 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 	}
 
 	// waitInplaceUpdateFailed asserts the InplaceUpdate condition reaches a
-	// terminal failure: Status=False, Reason=Failed, Message non-empty.
+	// terminal failure: Status=False, Reason=InplaceUpdateRejected, Message non-empty.
 	// The condition starts as False/InplaceUpdating, so the Eventually must poll
-	// for Reason==Failed, not merely for the condition to be non-nil.
+	// for Reason==InplaceUpdateRejected, not merely for the condition to be non-nil.
 	waitInplaceUpdateFailed := func(sbx *agentsv1alpha1.Sandbox, timeout time.Duration) {
 		Eventually(func() string {
 			cond := getInplaceUpdateCondition(sbx)
@@ -360,7 +360,7 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 				return ""
 			}
 			return cond.Reason
-		}, timeout, time.Second).Should(Equal(agentsv1alpha1.SandboxInplaceUpdateReasonFailed), "InplaceUpdate reason should become Failed")
+		}, timeout, time.Second).Should(Equal(agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected), "InplaceUpdate reason should become InplaceUpdateRejected")
 		cond := getInplaceUpdateCondition(sbx)
 		Expect(cond.Status).To(Equal(metav1.ConditionFalse), "InplaceUpdate should be False")
 		Expect(cond.Message).NotTo(BeEmpty(), "failure must have non-empty message (no silent failure)")
@@ -370,10 +370,10 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 			ready := meta.FindStatusCondition(sbx.Status.Conditions, string(agentsv1alpha1.SandboxConditionReady))
 			g.Expect(failed).NotTo(BeNil())
 			g.Expect(failed.Status).To(Equal(metav1.ConditionFalse))
-			g.Expect(failed.Reason).To(Equal(agentsv1alpha1.SandboxInplaceUpdateReasonFailed))
+			g.Expect(failed.Reason).To(Equal(agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected))
 			g.Expect(ready).NotTo(BeNil())
 			g.Expect(ready.Status).To(Equal(metav1.ConditionFalse), "old PodReady must not reopen readiness after a failure")
-			g.Expect(ready.Reason).To(Equal(agentsv1alpha1.SandboxInplaceUpdateReasonFailed))
+			g.Expect(ready.Reason).To(Equal(agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected))
 			g.Expect(ready.Message).To(Equal(failed.Message))
 		}, 5*time.Second, time.Second).Should(Succeed())
 	}
@@ -946,7 +946,7 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 				}
 			})
 
-			By("Verifying InplaceUpdate condition is Failed (QoS check rejected the whole change)")
+			By("Verifying InplaceUpdate condition is InplaceUpdateRejected (QoS check rejected the whole change)")
 			waitInplaceUpdateFailed(sbx, 3*time.Minute)
 
 			By("Verifying pod image was NOT patched (no partial delivery)")
@@ -980,7 +980,7 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 				spec.Spec.Containers[0].Command = []string{"/bin/bash", "-c", "sleep 3600"}
 			})
 
-			By("Verifying that an invalid command in the combined update makes the entire round Failed/Ready=False")
+			By("Verifying that an invalid command in the combined update makes the entire round InplaceUpdateRejected/Ready=False")
 			waitInplaceUpdateFailed(sbx, 3*time.Minute)
 
 			By("Verifying pod image was NOT patched (no partial delivery)")

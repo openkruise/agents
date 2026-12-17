@@ -2371,6 +2371,21 @@ func TestIsSandboxDefinitiveStartupFailureReason(t *testing.T) {
 			wantFailure: true,
 		},
 		{
+			name:        "in-place update rejected",
+			reason:      agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected,
+			wantFailure: true,
+		},
+		{
+			name:        "unsupported resize",
+			reason:      agentsv1alpha1.SandboxReadyReasonUnsupportedResize,
+			wantFailure: true,
+		},
+		{
+			name:        "in-place updating stays recoverable",
+			reason:      agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+			wantFailure: false,
+		},
+		{
 			name:        "unschedulable stays recoverable",
 			reason:      agentsv1alpha1.SandboxReadyReasonUnschedulable,
 			wantFailure: false,

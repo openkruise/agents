@@ -502,8 +502,9 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 	// expectReason "" means no InplaceUpdate condition may be written. wait
 	// means the adapter reports done=false: EnsureSandboxUpdated must
 	// early-return, leaving Ready=False/InplaceUpdating, the stale ProbeValid
-	// verdict and PodInfo untouched. A Failed target early-returns the same way
+	// verdict and PodInfo untouched. A rejected target early-returns the same way
 	// and keeps Ready=False rather than following the old Pod's readiness.
+	// 只有历史 Failed 保留终态后 Ready 跟随 Pod 的行为。
 	// Otherwise the Running path resumes: the probe manager drops the stale
 	// verdict and identity is synced.
 	tests := []struct {
@@ -522,15 +523,16 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 		{name: "claim metadata succeeds but written pod is no longer ready", claimKind: "metadata", readyAfterPatch: corev1.ConditionFalse, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
 		{name: "claim metadata succeeds and written pod becomes ready", claimKind: "metadata", readyAfterPatch: corev1.ConditionTrue, expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
 		{name: "claim resource downscale remains metadata-only when live resources cover it", claimKind: "qos-downscale", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
-		{name: "claim untracked pod fails and remains unready without requeue", claimKind: "untracked", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, expectEvent: "InplaceUpdateFailed"},
-		{name: "claim corrupted state fails and remains unready without requeue", claimKind: "corrupted", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, expectEvent: "InplaceUpdateFailed"},
-		{name: "claim unsupported template fails and remains unready", claimKind: "unsupported", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, expectEvent: "InplaceUpdateFailed"},
-		{name: "claim terminal failure closes stale readiness without re-evaluation", claimKind: "terminal", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed},
+		{name: "claim untracked pod fails and remains unready without requeue", claimKind: "untracked", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim corrupted state fails and remains unready without requeue", claimKind: "corrupted", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim unsupported template fails and remains unready", claimKind: "unsupported", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim terminal failure closes stale readiness without re-evaluation", claimKind: "terminal", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected},
+		{name: "claim terminal unsupported resize closes stale readiness without re-evaluation", claimKind: "terminal", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize},
 		{name: "claim previous success remains usable", claimKind: "terminal", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
-		{name: "claim terminal unsupported resize is not re-evaluated", claimKind: "terminal", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize},
-		{name: "claim unsupported resize returns an error and keeps readiness closed", claimKind: "resize-unsupported", wantErr: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wait: true, expectEvent: "InplaceUpdateFailed"},
-		{name: "claim infeasible resize fails and remains unready", claimKind: "Infeasible", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, expectEvent: "InplaceUpdateFailed"},
-		{name: "claim deferred resize fails and remains unready", claimKind: "Deferred", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim legacy terminal failure is not re-evaluated and follows the pod", claimKind: "terminal", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed},
+		{name: "claim unsupported resize fails and remains unready", claimKind: "resize-unsupported", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim infeasible resize fails and remains unready", claimKind: "Infeasible", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim deferred resize fails and remains unready", claimKind: "Deferred", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
 		{name: "claim image pending keeps readiness closed", claimKind: "image-pending", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wait: true},
 		{name: "claim delivered image with cleared terminal state closes stale readiness", claimKind: "delivered-image", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wait: true},
 		{name: "claim delivered resize with cleared terminal state closes stale readiness", claimKind: "delivered-resize", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wait: true},
@@ -754,7 +756,7 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 					if tt.expectReason == agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded {
 						priorStatus = metav1.ConditionTrue
 					}
-					if tt.expectReason == agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
+					if isRejectedReason(tt.expectReason) {
 						priorMessage = "previous update failed"
 						utils.SetSandboxCondition(status, metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue, Reason: agentsv1alpha1.SandboxReadyReasonPodReady})
 					}
@@ -824,14 +826,10 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 			if tt.claimKind != "" {
 				status := tt.args.NewStatus
 				if tt.claimKind == "resize-unsupported" {
-					var resizeErr *inplaceupdate.ResizeNotSupportedError
-					require.ErrorAs(t, err, &resizeErr)
-					require.True(t, apierrors.IsForbidden(err))
 					update := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 					require.NotNil(t, update)
-					require.Equal(t, "cannot deliver in-place update: in-place pod resize not supported: Forbidden (HTTP 403)", update.Message)
-					require.ErrorContains(t, err, "resize disabled")
-					require.False(t, isInplaceUpdateTerminal(status))
+					require.Equal(t, "cannot deliver in-place update: in-place pod resize not supported: pods \"test-sandbox\" is forbidden: resize disabled", update.Message)
+					require.True(t, isInplaceUpdateTerminal(status))
 				}
 				if tt.expectReason == "" {
 					require.Nil(t, utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
@@ -862,10 +860,10 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 				}
 				// done=true resumes the Running path: EnsureProbe drops the stale
 				// ProbeValid verdict (no probes configured) and syncStatusFromPod
-				// fills PodInfo. done=false and a Failed target early-return and
+				// fills PodInfo. done=false and a rejected target early-return and
 				// leave both untouched.
 				probe := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionProbeValid))
-				if tt.wait || tt.expectReason == agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
+				if tt.wait || isRejectedReason(tt.expectReason) {
 					require.NotNil(t, probe)
 					require.Equal(t, "OldProbeConfig", probe.Reason)
 					require.Empty(t, status.PodInfo.PodUID)
@@ -888,7 +886,7 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 				}
 				if tt.claimKind == "terminal" {
 					require.Empty(t, events)
-					if tt.expectReason == agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
+					if isRejectedReason(tt.expectReason) {
 						update := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 						require.Equal(t, "previous update failed", update.Message)
 					}
@@ -921,17 +919,20 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 					require.Equal(t, "target", storedPod.Labels[agentsv1alpha1.PodLabelTemplateHash])
 					require.Equal(t, "test:v2", storedPod.Spec.Containers[0].Image)
 				}
-				// Both an in-progress round and a terminal failure must keep the
-				// cache-side readiness wait closed.
+				// An in-progress round keeps the cache-side readiness wait closed
+				// until timeout; a terminal failure ends the wait immediately.
 				produced := tt.args.Box.DeepCopy()
 				produced.Status = *status.DeepCopy()
 				cache, _, err := cachetest.NewTestCache(t, produced)
 				require.NoError(t, err)
 				err = cache.NewSandboxWaitReadyTask(t.Context(), produced).Wait(100 * time.Millisecond)
-				if !tt.expectReady {
-					require.ErrorContains(t, err, "timed out after")
-				} else {
+				switch {
+				case tt.expectReady:
 					require.NoError(t, err)
+				case isRejectedReason(tt.expectReason):
+					require.ErrorContains(t, err, "sandbox startup failed (reason="+tt.expectReason+")")
+				default:
+					require.ErrorContains(t, err, "timed out after")
 				}
 				return
 			}
@@ -1252,9 +1253,9 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 			steps: []step{
 				{
 					name: "command change rejected", target: targets(setImage("test:v2"), setCommand("sleep", "inf")),
-					wantUpdate:  agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
+					wantUpdate:  agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
 					wantMessage: "in-place update only supports changing container images, resources and template metadata",
-					wantReady:   metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
+					wantReady:   metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected,
 					wantEvent: true,
 					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
 						require.Equal(t, "test:v1", pod.Spec.Containers[0].Image)
@@ -1306,16 +1307,16 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 				},
 				{
 					name: "kubelet reports infeasible", kubelet: resizePending(corev1.PodReasonInfeasible, "Node didn't have enough capacity"),
-					wantUpdate:  agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
+					wantUpdate:  agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
 					wantMessage: "pod resize is infeasible: Node didn't have enough capacity",
-					wantReady:   metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
+					wantReady:   metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected,
 					wantEvent: true,
 				},
 				{
 					name:        "terminal failure is not re-evaluated",
-					wantUpdate:  agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
+					wantUpdate:  agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
 					wantMessage: "pod resize is infeasible: Node didn't have enough capacity",
-					wantReady:   metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
+					wantReady:   metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected,
 					wantUnchanged: true,
 				},
 			},
@@ -1353,9 +1354,9 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 			steps: []step{
 				{
 					name: "Guaranteed target rejected", target: setResources(guaranteed),
-					wantUpdate:  agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
+					wantUpdate:  agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
 					wantMessage: "resource resize would change QoS class from Burstable to Guaranteed, resize rejected",
-					wantReady:   metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
+					wantReady:   metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected,
 					wantEvent: true,
 					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
 						require.Equal(t, int64(100), requestCPU(pod))
@@ -1579,7 +1580,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 				switch {
 				case s.wantReady == metav1.ConditionTrue:
 					require.Empty(t, ready.Message)
-				case s.wantReadyReason == agentsv1alpha1.SandboxInplaceUpdateReasonFailed:
+				case isRejectedReason(s.wantReadyReason):
 					require.Equal(t, update.Message, ready.Message)
 				case s.wantUpdate == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating:
 					require.Equal(t, msgIncomplete, ready.Message)

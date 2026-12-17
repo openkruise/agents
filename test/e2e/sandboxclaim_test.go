@@ -780,7 +780,7 @@ var _ = Describe("SandboxClaim", func() {
 				return ""
 			}, time.Minute*2, time.Second).Should(Or(
 				Equal(agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating),
-				Equal(agentsv1alpha1.SandboxInplaceUpdateReasonFailed),
+				Equal(agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected),
 			))
 
 			By("Verifying pod shows image pull failure state")
@@ -887,7 +887,7 @@ var _ = Describe("SandboxClaim", func() {
 				}
 				for _, cond := range sbx.Status.Conditions {
 					if cond.Type == string(agentsv1alpha1.SandboxConditionInplaceUpdate) &&
-						cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
+						cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected {
 						return cond.Message
 					}
 				}
@@ -915,7 +915,7 @@ var _ = Describe("SandboxClaim", func() {
 				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: warmSandboxName, Namespace: namespace}, sbx)).To(Succeed())
 				g.Expect(sbx.Status.Conditions).To(ContainElement(And(
 					HaveField("Type", string(agentsv1alpha1.SandboxConditionReady)),
-					HaveField("Status", metav1.ConditionFalse), HaveField("Reason", agentsv1alpha1.SandboxInplaceUpdateReasonFailed))))
+					HaveField("Status", metav1.ConditionFalse), HaveField("Reason", agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected))))
 			}, 5*time.Second, time.Second).Should(Succeed())
 		})
 
@@ -956,7 +956,7 @@ var _ = Describe("SandboxClaim", func() {
 				}
 				for _, cond := range sbx.Status.Conditions {
 					if cond.Type == string(agentsv1alpha1.SandboxConditionInplaceUpdate) &&
-						cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
+						cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected {
 						return cond.Message
 					}
 				}

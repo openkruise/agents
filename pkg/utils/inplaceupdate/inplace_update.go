@@ -39,10 +39,13 @@ import (
 )
 
 // ResizeNotSupportedError indicates that in-place pod resource resize is not
-// possible on the current cluster. This is returned when both the pods/resize
-// subresource (K8s 1.33+) and the direct spec patch fallback (K8s 1.27-1.32)
-// fail, which typically means the InPlacePodVerticalScaling feature gate is
-// not enabled.
+// possible on the current cluster. This is returned when the pods/resize
+// subresource (K8s 1.33+) is absent and the API server permanently rejects the
+// direct spec patch fallback (K8s 1.27-1.32) as invalid, forbidden, a bad
+// request, or an unsupported method, which typically means the
+// InPlacePodVerticalScaling feature gate is not enabled. Transient failures
+// such as throttling, server errors, or timeouts are returned unwrapped so the
+// caller retries them.
 type ResizeNotSupportedError struct {
 	Err error
 }
@@ -55,8 +58,13 @@ func (e *ResizeNotSupportedError) Unwrap() error {
 	return e.Err
 }
 
-// ResizeInfeasibleError 表示 API server 同步拒绝 resize 请求。
-// 该错误保留 admission 原因，并在任何 image/metadata patch 前终止更新。
+// ResizeInfeasibleError indicates the API server synchronously rejected the
+// resize request itself as infeasible: on K8s >= 1.36 the PodResizeValidator
+// admission plugin rejects a pods/resize patch whose requests exceed the
+// node's allocatable (or whose node cannot resize at all) with a Forbidden
+// error, before the kubelet is ever involved. The resize can never be applied
+// and must not be retried; callers should treat it as terminal. It blocks the
+// whole in-place update: no image/metadata patch is applied.
 type ResizeInfeasibleError struct {
 	Err error
 }
@@ -69,18 +77,51 @@ func (e *ResizeInfeasibleError) Unwrap() error {
 	return e.Err
 }
 
-// ErrorClass identifies the cause of an in-place update failure; callers own terminal policy and readiness.
+// ErrorClass determines whether an in-place update error is retryable or terminal for the current round.
+// Callers map terminal classes to their own conditions and readiness; messages and causes retain failure details.
 type ErrorClass int
 
 const (
-	InplaceUpdateFailed ErrorClass = iota
-	// InplaceUpdateInvalidPodState indicates a missing template-hash label or an unparsable in-place update state.
-	InplaceUpdateInvalidPodState
-	InplaceUpdateUnsupportedChange
-	// InplaceUpdateResizeRejected indicates rejection before writing, including QoS changes and memory downscaling.
-	InplaceUpdateResizeRejected
-	// InplaceUpdateResizeFailed indicates that kubelet cannot apply a resize, including Infeasible, Deferred, and Error.
-	InplaceUpdateResizeFailed
+	// InplaceUpdateRetryable leaves the update in progress so a later reconcile can retry.
+	// This includes conflicts, throttling, timeouts, cancellation, network errors,
+	// transient server errors, and unknown errors without an explicit terminal classification.
+	// Normal observation waits return no error and do not require an ErrorClass.
+	InplaceUpdateRetryable ErrorClass = iota
+
+	// InplaceUpdateRejected ends the current update round in these cases:
+	//   - The Pod has no template-hash label.
+	//   - The Pod's in-place update state annotation cannot be parsed, either
+	//     before an update or from the Pod returned after a successful write.
+	//   - The Sandbox's recorded immutable template hash differs from the current
+	//     template; only container images, resources, and template metadata may change.
+	//   - A resource resize would change the Pod's QoS class.
+	//   - A write returns Forbidden, Unauthorized, Invalid, BadRequest, or
+	//     MethodNotSupported, unless it is wrapped as ResizeNotSupportedError.
+	//   - The pods/resize admission rejects the request as ResizeInfeasibleError:
+	//     Forbidden with a NodeCapacity or UnsupportedPlatform status cause.
+	//   - While resource realization is incomplete, kubelet reports
+	//     PodResizePending=True with Infeasible or Deferred, or
+	//     PodResizeInProgress=True with Error.
+	//   - On older clusters, incomplete resource realization is accompanied by
+	//     status.resize=Infeasible or Deferred.
+	// Deferred may recover at the Kubernetes level, but the current engine policy
+	// ends this round instead of waiting for recovery. Specific reasons remain in
+	// the error message and cause; they do not require separate ErrorClass values.
+	InplaceUpdateRejected
+
+	// InplaceUpdateUnsupportedResize ends the current round for ResizeNotSupportedError
+	// from direct Pod resource patching. The two paths that produce it are:
+	//   - The first pods/resize attempt returns NotFound, then the direct resource
+	//     patch fallback is rejected.
+	//   - An earlier NotFound has enabled cached direct-patch mode, so a later
+	//     resize skips pods/resize and its direct resource patch is rejected.
+	// In both cases, the direct patch must return Invalid, Forbidden, BadRequest,
+	// or MethodNotSupported. Conflicts, throttling, server errors, and timeouts
+	// are not wrapped as ResizeNotSupportedError and remain retryable.
+	// NotFound alone does not establish failure: a successful fallback continues
+	// the update. Resize admission and kubelet feasibility failures belong to
+	// InplaceUpdateRejected, not this class.
+	InplaceUpdateUnsupportedResize
 )
 
 // Error carries the classification, message, and underlying cause of an in-place update failure.
@@ -111,13 +152,26 @@ func NewError(class ErrorClass, msg string, cause error) *Error {
 	return &Error{Class: class, msg: msg, Cause: cause}
 }
 
-// ClassifyError extracts the classification; callers handle unclassified errors as InplaceUpdateFailed.
+// ClassifyError preserves an explicit classification or classifies the underlying error.
+// Resize support failures are distinct from other rejections, even when they wrap the same API status.
+// Conflicts, throttling, timeouts, network errors, and unknown errors remain retryable.
+// A nil error defaults to Retryable; callers must check for an error before applying failure policy.
 func ClassifyError(err error) ErrorClass {
 	var ie *Error
 	if errors.As(err, &ie) {
 		return ie.Class
 	}
-	return InplaceUpdateFailed
+	var unsupportedResize *ResizeNotSupportedError
+	if errors.As(err, &unsupportedResize) {
+		return InplaceUpdateUnsupportedResize
+	}
+	var infeasibleResize *ResizeInfeasibleError
+	if errors.As(err, &infeasibleResize) ||
+		apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) ||
+		apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsMethodNotSupported(err) {
+		return InplaceUpdateRejected
+	}
+	return InplaceUpdateRetryable
 }
 
 const (
@@ -547,8 +601,23 @@ func (c *InPlaceUpdateControl) Update(ctx context.Context, opts InPlaceUpdateOpt
 	logger := logf.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
 
 	current := pod.DeepCopy()
-	// 必须先完成 resize 请求，再下发 image/metadata patch；resize 错误会阻断后续写入。
-	// 写入成功不代表目标已经生效，完成状态由 IsInplaceUpdateCompleted 判断。
+	// In-place update involves two sub-operations:
+	//   1. Resource resize  — adjust compute resources via the pods/resize subresource.
+	//   2. Metadata/image patch — update container images and the pod-template-hash annotation.
+	//
+	// The pod-template-hash annotation is the authoritative signal that the upgrade has completed.
+	// If we patch first and resize subsequently fails, the hash already indicates "upgraded"
+	// while resources remain at old values — an inconsistent state hard to detect and recover.
+	//
+	// Therefore we MUST perform resize first: only after resources are successfully adjusted
+	// do we apply the metadata/image patch to finalize the upgrade.
+	// A resize failure blocks the whole in-place update, including terminal
+	// rejections such as an infeasible resize (ResizeInfeasibleError): the
+	// error is returned before any image/metadata patch so the pod keeps its
+	// consistent old spec, and callers fail fast on the terminal error instead
+	// of retrying the rejected resize forever.
+	// A successful write does not mean the target has taken effect; completion
+	// is observed by IsInplaceUpdateCompleted.
 
 	// Step 1: perform resize (resource adjustment)
 	resizeContainers := c.buildResizeContainers(InPlaceUpdateOptions{
@@ -675,11 +744,15 @@ func (c *InPlaceUpdateControl) resizeContainers(ctx context.Context, logger klog
 func (c *InPlaceUpdateControl) patchPodResources(ctx context.Context, logger klog.Logger, pod *corev1.Pod, resizeContainers []corev1.Container) error {
 	resourcePatch := buildResourcePatch(resizeContainers)
 	if err := c.Patch(ctx, pod, client.RawPatch(types.StrategicMergePatchType, []byte(resourcePatch))); err != nil {
-		if apierrors.IsConflict(err) {
-			logger.Error(err, "direct resource patch conflicted")
-			return err
+		// Only a permanent rejection means the cluster cannot resize in place;
+		// conflicts and transient failures are returned as-is for retry.
+		if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) ||
+			apierrors.IsBadRequest(err) || apierrors.IsMethodNotSupported(err) {
+			logger.Error(err, "direct resource patch rejected, in-place resize not supported")
+			return &ResizeNotSupportedError{Err: err}
 		}
-		return &ResizeNotSupportedError{Err: err}
+		logger.Error(err, "direct resource patch failed")
+		return err
 	}
 	logger.Info("inplace update pod resize succeeded via direct resource patch (K8s < 1.33)")
 	return nil
@@ -796,24 +869,24 @@ func checkPodResizeInfeasible(pod *corev1.Pod) error {
 		switch cond.Type {
 		case corev1.PodResizePending:
 			if cond.Reason == corev1.PodReasonInfeasible {
-				return NewError(InplaceUpdateResizeFailed, fmt.Sprintf("pod resize is infeasible: %s", cond.Message), nil)
+				return NewError(InplaceUpdateRejected, fmt.Sprintf("pod resize is infeasible: %s", cond.Message), nil)
 			}
 			if cond.Reason == corev1.PodReasonDeferred {
-				return NewError(InplaceUpdateResizeFailed, fmt.Sprintf("pod resize is deferred: %s", cond.Message), nil)
+				return NewError(InplaceUpdateRejected, fmt.Sprintf("pod resize is deferred: %s", cond.Message), nil)
 			}
 		case corev1.PodResizeInProgress:
 			if cond.Reason == corev1.PodReasonError {
-				return NewError(InplaceUpdateResizeFailed, fmt.Sprintf("pod resize error: %s", cond.Message), nil)
+				return NewError(InplaceUpdateRejected, fmt.Sprintf("pod resize error: %s", cond.Message), nil)
 			}
 		}
 	}
 	// Fallback compatibility check for older clusters (K8s 1.27-1.32) that still rely on the
 	// deprecated pod.Status.Resize field.
 	if pod.Status.Resize == corev1.PodResizeStatusInfeasible {
-		return NewError(InplaceUpdateResizeFailed, "pod resize is infeasible (status.resize)", nil)
+		return NewError(InplaceUpdateRejected, "pod resize is infeasible (status.resize)", nil)
 	}
 	if pod.Status.Resize == corev1.PodResizeStatusDeferred {
-		return NewError(InplaceUpdateResizeFailed, "pod resize is deferred (status.resize)", nil)
+		return NewError(InplaceUpdateRejected, "pod resize is deferred (status.resize)", nil)
 	}
 	return nil
 }
