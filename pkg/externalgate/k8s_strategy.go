@@ -29,7 +29,7 @@ import (
 // referenced by the external gate config. K8sStrategy enforces it on every
 // Secret read, mirroring the platform's external-secret-service convention;
 // distributions with a different allow-list label override it at init time.
-var ExternalSecretRefAllowLabel = "agents.kruise.io/allow-external-secret-service-ref"
+var ExternalSecretRefAllowLabel = "agents.kruise.io/allow-external-secret-service-ref" // #nosec G101 -- a label key name, not a credential
 
 // K8sStrategy implements Strategy over the tenant-cluster
 // client this controller already watches. Endpoint resolution therefore

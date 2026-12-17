@@ -43,6 +43,7 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
+	"github.com/openkruise/agents/pkg/externalgate"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
@@ -1481,6 +1482,61 @@ func TestPickAnAvailableSandbox_CandidateCompatibilityUsesCandidateSpec(t *testi
 		assert.NotContains(t, err.Error(), "inplace resize")
 		var retriable RetriableError
 		assert.True(t, errors.As(err, &retriable))
+	})
+
+	t.Run("trigger stamped candidate without registry fails before lock", func(t *testing.T) {
+		testInfra, c := setup(t)
+		candidate := newCandidate("stamped-no-registry", oldRevision, "512Mi")
+		candidate.Annotations[v1alpha1.AnnotationExternalSandboxWebhook] = "true"
+		CreateSandboxWithStatus(t, c, candidate)
+		waitPool(t, testInfra, 1)
+
+		opts, err := ValidateAndInitClaimOptions(Options{
+			Namespace: "default",
+			User:      "test-user",
+			Template:  template,
+		})
+		require.NoError(t, err)
+
+		claimed, _, err := TryClaimSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache, make(chan struct{}, 1), nil)
+		require.Error(t, err)
+		assert.Nil(t, claimed)
+		assert.True(t, errors.Is(err, externalgate.ErrRegistryNotConfigured), "missing registry must be terminal")
+		var retriable RetriableError
+		assert.False(t, errors.As(err, &retriable), "configuration error must not be retriable")
+
+		unchanged := &v1alpha1.Sandbox{}
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "stamped-no-registry"}, unchanged))
+		assert.Equal(t, "false", unchanged.Labels[v1alpha1.LabelSandboxIsClaimed], "candidate must not be locked")
+	})
+
+	t.Run("trigger stamped candidate with unknown adapter fails before lock", func(t *testing.T) {
+		testInfra, c := setup(t)
+		candidate := newCandidate("stamped-no-adapter", oldRevision, "512Mi")
+		candidate.Annotations[v1alpha1.AnnotationExternalSandboxWebhook] = "true"
+		CreateSandboxWithStatus(t, c, candidate)
+		waitPool(t, testInfra, 1)
+
+		reg, err := externalgate.NewRegistry([]externalgate.Adapter{{
+			Name: "other-adapter", Endpoint: "https://a.example.com/api",
+		}}, 1, time.Second, nil)
+		require.NoError(t, err)
+		opts, err := ValidateAndInitClaimOptions(Options{
+			Namespace:    "default",
+			User:         "test-user",
+			Template:     template,
+			ExternalGate: reg,
+		})
+		require.NoError(t, err)
+
+		claimed, _, err := TryClaimSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache, make(chan struct{}, 1), nil)
+		require.Error(t, err)
+		assert.Nil(t, claimed)
+		assert.True(t, errors.Is(err, externalgate.ErrAdapterNotFound), "unknown adapter must be terminal")
+
+		unchanged := &v1alpha1.Sandbox{}
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "stamped-no-adapter"}, unchanged))
+		assert.Equal(t, "false", unchanged.Labels[v1alpha1.LabelSandboxIsClaimed], "candidate must not be locked")
 	})
 }
 

@@ -4724,3 +4724,65 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 		})
 	}
 }
+
+func TestCommonControl_EnsureClaimClaiming_GateMisconfiguredCompletesClaim(t *testing.T) {
+	claim := &agentsv1alpha1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-claim-gate-misconfigured",
+			Namespace: "default",
+			UID:       types.UID("test-uid-gate-misconfigured"),
+		},
+		Spec: agentsv1alpha1.SandboxClaimSpec{
+			TemplateName: "test-template",
+			Replicas:     int32Ptr(1),
+		},
+	}
+	sandboxSet := &agentsv1alpha1.SandboxSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
+	}
+	provider, fakeClient, err := cachetest.NewTestCache(t)
+	require.NoError(t, err)
+
+	// A trigger-stamped warm sandbox is picked; with a nil gate the pre-lock
+	// feasibility check fails terminally and the claim completes with the real
+	// configuration reason instead of retrying until ClaimTimeout.
+	warm := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "warm-gate-sbx",
+			Namespace:         "default",
+			Labels:            map[string]string{agentsv1alpha1.LabelSandboxTemplate: "test-template"},
+			Annotations:       map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"},
+			CreationTimestamp: metav1.Now(),
+			OwnerReferences:   []metav1.OwnerReference{*metav1.NewControllerRef(sandboxSet, agentsv1alpha1.SandboxSetControllerKind)},
+		},
+		Status: agentsv1alpha1.SandboxStatus{
+			Phase:      agentsv1alpha1.SandboxRunning,
+			Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}},
+			PodInfo:    agentsv1alpha1.PodInfo{PodIP: "1.2.3.4"},
+		},
+	}
+	require.NoError(t, fakeClient.Create(t.Context(), warm))
+	require.NoError(t, fakeClient.Status().Update(t.Context(), warm))
+	require.Eventually(t, func() bool {
+		objs, err := provider.ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{Pool: "test-template"})
+		return err == nil && len(objs) == 1
+	}, 200*time.Millisecond, 5*time.Millisecond)
+
+	newStatus := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
+	control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), provider, nil, nil)
+
+	strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{
+		Claim:      claim,
+		SandboxSet: sandboxSet,
+		NewStatus:  newStatus,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, NoRequeue(), strategy)
+	assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, newStatus.Phase)
+	assert.Contains(t, newStatus.Message, "callout registry is not configured")
+	assert.Equal(t, int32(0), newStatus.ClaimedReplicas)
+
+	got := &agentsv1alpha1.Sandbox{}
+	require.NoError(t, fakeClient.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "warm-gate-sbx"}, got))
+	assert.Empty(t, got.Annotations[agentsv1alpha1.AnnotationOwner], "misconfigured claim must not lock the instance")
+}

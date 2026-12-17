@@ -24,6 +24,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -39,6 +40,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 )
 
 func newCloneGateTLSServer(t *testing.T, handler http.Handler) (*httptest.Server, []byte) {
@@ -161,5 +163,51 @@ func TestCloneWaitExternalApproval(t *testing.T) {
 		}))
 		require.Error(t, err)
 		assert.ErrorIs(t, err, externalgate.ErrNotApproved)
+	})
+}
+
+func TestGateCloneDeliveryClassification(t *testing.T) {
+	log := klog.Background()
+	armed := func() *agentsv1alpha1.Sandbox {
+		return &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+			Name: "clone-1", Namespace: "default",
+			Annotations: map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"},
+		}}
+	}
+
+	t.Run("missing registry is terminal", func(t *testing.T) {
+		err := gateCloneDelivery(t.Context(), log, nil, armed())
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, externalgate.ErrRegistryNotConfigured))
+		var retriable claim.RetriableError
+		assert.False(t, errors.As(err, &retriable))
+	})
+
+	t.Run("unknown adapter is terminal", func(t *testing.T) {
+		reg, err := externalgate.NewRegistry(nil, 1, time.Second, nil)
+		require.NoError(t, err)
+		err = gateCloneDelivery(t.Context(), log, reg, armed())
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, externalgate.ErrAdapterNotFound))
+		var retriable claim.RetriableError
+		assert.False(t, errors.As(err, &retriable))
+	})
+
+	t.Run("approval failure is retriable", func(t *testing.T) {
+		srv, caPEM := newCloneGateTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"code":40001,"message":"declined","approved":false}`))
+		}))
+		reg, err := externalgate.NewRegistry([]externalgate.Adapter{{
+			Name:       externalgate.DefaultAdapterName,
+			Endpoint:   srv.URL + "/api/v1/notify",
+			CACertPEM:  caPEM,
+			ServerName: "127.0.0.1",
+			Timeout:    5 * time.Second,
+		}}, 1, time.Second, nil)
+		require.NoError(t, err)
+		err = gateCloneDelivery(t.Context(), log, reg, armed())
+		require.Error(t, err)
+		var retriable claim.RetriableError
+		assert.True(t, errors.As(err, &retriable), "declined approval must be retriable")
 	})
 }
