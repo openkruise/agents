@@ -24,15 +24,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -43,32 +40,10 @@ import (
 	"github.com/openkruise/agents/pkg/utils"
 )
 
-func reclaimTestScheme(t *testing.T) *runtime.Scheme {
-	t.Helper()
-	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		t.Fatalf("add client-go scheme: %v", err)
-	}
-	if err := agentsv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add agents scheme: %v", err)
-	}
-	return scheme
-}
-
 func reclaimTestClient(t *testing.T, objects ...client.Object) client.WithWatch {
 	t.Helper()
-	return fake.NewClientBuilder().WithScheme(reclaimTestScheme(t)).
+	return fake.NewClientBuilder().WithScheme(testScheme(t)).
 		WithStatusSubresource(&agentsv1alpha1.Sandbox{}).WithObjects(objects...).Build()
-}
-
-func controllerRef(kind schema.GroupVersionKind, name string, uid types.UID) metav1.OwnerReference {
-	return metav1.OwnerReference{
-		APIVersion: kind.GroupVersion().String(),
-		Kind:       kind.Kind,
-		Name:       name,
-		UID:        uid,
-		Controller: func() *bool { b := true; return &b }(),
-	}
 }
 
 // reclaimDonor builds a warm pool sandbox together with the Pod serving it. The Pod
@@ -85,9 +60,8 @@ func reclaimDonor(runtimes []agentsv1alpha1.RuntimeConfig) (*agentsv1alpha1.Sand
 		},
 		Spec: agentsv1alpha1.SandboxSpec{Runtimes: runtimes},
 	}
-	donor.OwnerReferences = []metav1.OwnerReference{
-		controllerRef(agentsv1alpha1.SandboxSetControllerKind, "pool-a", "sbs-uid"),
-	}
+	pool := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool-a", UID: "sbs-uid"}}
+	donor.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(pool, agentsv1alpha1.SandboxSetControllerKind)}
 	donor.Status.Phase = agentsv1alpha1.SandboxRunning
 	donor.Status.PodInfo = agentsv1alpha1.PodInfo{Name: "donor-pod", PodIP: "10.0.0.9", PodUID: "donor-pod-uid"}
 	donor.Status.Conditions = []metav1.Condition{{
@@ -103,7 +77,7 @@ func reclaimDonor(runtimes []agentsv1alpha1.RuntimeConfig) (*agentsv1alpha1.Sand
 			UID:             "donor-pod-uid",
 			Namespace:       "default",
 			Labels:          map[string]string{agentsv1alpha1.PodLabelTemplateHash: "rev-1"},
-			OwnerReferences: []metav1.OwnerReference{controllerRef(agentsv1alpha1.SandboxControllerKind, "donor", "donor-uid")},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(donor, sandboxControllerKind)},
 		},
 	}
 	pod.Status.Phase = corev1.PodRunning
@@ -634,7 +608,7 @@ func TestReclaimAdoptsPodWithoutLabels(t *testing.T) {
 	require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
 }
 
-func TestReclaimControl_ReleaseStaleReclaimDonorLock(t *testing.T) {
+func TestReleaseStaleReclaimDonorLock(t *testing.T) {
 	for _, tt := range []struct {
 		name                string
 		state               string
@@ -681,8 +655,7 @@ func TestReclaimControl_ReleaseStaleReclaimDonorLock(t *testing.T) {
 			}
 			cli := reclaimTestClient(t, objects...)
 			rec := record.NewFakeRecorder(10)
-			control := NewReclaimControl(interceptor.NewClient(cli, funcs), rec)
-			err := control.ReleaseStaleReclaimDonorLock(ctx, donor)
+			err := ReleaseStaleReclaimDonorLock(ctx, interceptor.NewClient(cli, funcs), rec, donor)
 			if tt.state == "read error" {
 				require.ErrorContains(t, err, "read reclaim receiver")
 			} else {
@@ -712,40 +685,20 @@ func TestReclaimControl_ReleaseStaleReclaimDonorLock(t *testing.T) {
 }
 
 func TestReclaimControl_AdoptPooledPod_DiscardsMalformedMarker(t *testing.T) {
-	runtimes := []agentsv1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
-
-	t.Run("unparsable json", func(t *testing.T) {
-		box := reclaimBox(runtimes, true)
-		metav1.SetMetaDataAnnotation(&box.ObjectMeta, agentsv1alpha1.AnnotationReclaimAdoptedFrom, `{"donorName":`)
-		assertDiscarded(t, box)
-	})
-
-	t.Run("incomplete identities", func(t *testing.T) {
-		box := reclaimBox(runtimes, true)
-		metav1.SetMetaDataAnnotation(&box.ObjectMeta, agentsv1alpha1.AnnotationReclaimAdoptedFrom, `{"donorName":"donor"}`)
-		assertDiscarded(t, box)
-	})
-}
-
-func assertDiscarded(t *testing.T, box *agentsv1alpha1.Sandbox) {
-	t.Helper()
-	scheme := reclaimTestScheme(t)
-	cli := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(box).WithStatusSubresource(box).Build()
-	rec := record.NewFakeRecorder(10)
-	control := NewReclaimControl(cli, rec)
-
-	handled, err := control.AdoptPooledPod(context.Background(), EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
-	require.NoError(t, err)
-	require.False(t, handled)
-
-	stored := &agentsv1alpha1.Sandbox{}
-	require.NoError(t, cli.Get(context.Background(), client.ObjectKeyFromObject(box), stored))
-	require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom], "marker must be discarded")
-	select {
-	case ev := <-rec.Events:
-		assert.Contains(t, ev, agentsv1alpha1.SandboxResumeReasonReclaimFailed)
-	default:
-		t.Fatal("expected a warning event for the discarded marker")
+	for _, marker := range []string{`{"donorName":`, `{"donorName":"donor"}`} {
+		t.Run(marker, func(t *testing.T) {
+			box := reclaimBox(nil, true)
+			metav1.SetMetaDataAnnotation(&box.ObjectMeta, agentsv1alpha1.AnnotationReclaimAdoptedFrom, marker)
+			cli := reclaimTestClient(t, box)
+			rec := record.NewFakeRecorder(10)
+			control := NewReclaimControl(cli, rec)
+			handled, err := control.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
+			require.NoError(t, err)
+			require.False(t, handled)
+			stored := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(box), stored))
+			require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+			require.True(t, eventsContain(drainEvents(rec), agentsv1alpha1.SandboxResumeReasonReclaimFailed))
+		})
 	}
 }

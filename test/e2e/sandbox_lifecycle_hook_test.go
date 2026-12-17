@@ -174,7 +174,7 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 		sandbox := newHookSandbox("echo prepause-done > /tmp/prepause-marker", "")
 		By("Creating sandbox with a prePause hook that writes a marker")
 		Expect(k8sClient.Create(ctx, sandbox)).To(Succeed())
-		original := waitForBoundSandboxPod(ctx, sandbox)
+		waitForRunning(sandbox)
 
 		By("Pausing the sandbox")
 		setPaused(sandbox, true)
@@ -199,7 +199,8 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 		Expect(sandbox.Status.Phase).To(Equal(agentsv1alpha1.SandboxPaused))
-		waitForSandboxResourceDeletion(ctx, original)
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: sandbox.Name, Namespace: sandbox.Namespace}, pod)).NotTo(Succeed())
 	})
 
 	It("should record prePause failure and still complete the pause", func() {

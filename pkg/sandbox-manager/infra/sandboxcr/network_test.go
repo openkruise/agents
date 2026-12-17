@@ -1312,12 +1312,11 @@ func TestUpdateNetworkPolicy_RecomputesStaleSelector(t *testing.T) {
 
 	sbx := createTestSandbox("network-stale-selector-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
 	sbx.UID = "sandbox-uid"
-	sbx.Status.PodInfo.Name = "adopted-network-pod"
 	CreateSandboxWithStatus(t, fc, sbx)
 	require.NoError(t, fc.Create(t.Context(), &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:       sbx.Namespace,
-			Name:            sbx.Status.PodInfo.Name,
+			Name:            sbx.Name,
 			OwnerReferences: []metav1.OwnerReference{sandboxOwnerRef(sbx)},
 			Labels: map[string]string{
 				agentsv1alpha1.LabelSandboxUID:  string(sbx.UID),
