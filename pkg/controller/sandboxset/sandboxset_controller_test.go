@@ -800,6 +800,163 @@ func TestReconcile_CreateObservedAfterListDoesNotDuplicateScaleUp(t *testing.T) 
 	assert.Equal(t, int32(10), gotSbs.Status.Replicas)
 }
 
+func TestReconcile_FastClaimDoesNotDelayReplenishment(t *testing.T) {
+	ctx := t.Context()
+	sbs := getSandboxSet(10)
+	maxUnavailable := intstrutil.FromInt(1)
+	sbs.Spec.ScaleStrategy.MaxUnavailable = &maxUnavailable
+	sbs.Spec.UpdateStrategy.MaxUnavailable = &maxUnavailable
+	k8sClient := fake.NewClientBuilder().WithScheme(testScheme).
+		WithStatusSubresource(&v1alpha1.SandboxSet{}, &v1alpha1.Sandbox{}).
+		WithIndex(&v1alpha1.Sandbox{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*v1alpha1.Sandbox); ok {
+					obj.SetCreationTimestamp(metav1.Now())
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).Build()
+	require.NoError(t, k8sClient.Create(ctx, sbs))
+	r := &Reconciler{
+		Client: k8sClient, Scheme: testScheme, Recorder: record.NewFakeRecorder(100),
+		Codec: serializer.NewCodecFactory(testScheme).LegacyCodec(v1alpha1.SchemeGroupVersion),
+	}
+	prepared, err := r.initNewStatus(ctx, sbs)
+	require.NoError(t, err)
+	sbs.Status = *prepared.status
+	sbs.Status.UpdateRevision = "old-revision"
+	CreateSandboxes(t, createSandboxRequest{createAvailableSandboxes: 9}, sbs, k8sClient)
+	key := GetControllerKey(sbs)
+	scaleUpExpectation.DeleteExpectations(key)
+	scaleDownExpectation.DeleteExpectations(key)
+	t.Cleanup(func() {
+		scaleUpExpectation.DeleteExpectations(key)
+		scaleDownExpectation.DeleteExpectations(key)
+	})
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sbs)}
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	var members v1alpha1.SandboxList
+	require.NoError(t, k8sClient.List(ctx, &members))
+	require.Len(t, members.Items, 10)
+	var created *v1alpha1.Sandbox
+	for i := range members.Items {
+		if members.Items[i].Labels[v1alpha1.LabelTemplateHash] == prepared.status.UpdateRevision {
+			require.Nil(t, created)
+			created = members.Items[i].DeepCopy()
+		}
+	}
+	require.NotNil(t, created)
+	var queue fakePriorityQueue
+	(&SandboxEventHandler{}).Create(ctx, event.CreateEvent{Object: created}, &queue)
+	require.True(t, scaleUpExpectation.GetExpectations(key)[expectations.Create].Has(created.Name))
+	claimed := created.DeepCopy()
+	claimed.OwnerReferences = nil
+	claimed.Labels[v1alpha1.LabelSandboxIsClaimed] = v1alpha1.True
+	claimed.Annotations[v1alpha1.AnnotationOwner] = "claim-user"
+	require.NoError(t, k8sClient.Update(ctx, claimed))
+	(&SandboxEventHandler{}).Update(ctx, event.UpdateEvent{ObjectOld: created, ObjectNew: claimed}, &queue)
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(claimed), claimed))
+	before := claimed.DeepCopy()
+
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.False(t, scaleUpExpectation.GetExpectations(key)[expectations.Create].Has(claimed.Name))
+	require.NoError(t, k8sClient.List(ctx, &members,
+		client.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(sbs.UID)}))
+	require.Len(t, members.Items, 10, "the first reconcile after claim must replenish the pool")
+	for range 2 {
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+	require.NoError(t, k8sClient.List(ctx, &members,
+		client.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(sbs.UID)}))
+	require.Len(t, members.Items, 10, "a fast claim must trigger immediate replenishment without duplicate creates")
+	var current v1alpha1.SandboxSet
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(sbs), &current))
+	require.Equal(t, int32(10), current.Status.Replicas)
+	require.Equal(t, int32(9), current.Status.AvailableReplicas)
+	var after v1alpha1.Sandbox
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(claimed), &after))
+	require.Equal(t, *before, after, "replenishment must not modify or delete the claimed Sandbox")
+}
+
+func TestGroupAllSandboxes_ExpectedCreatesOutsideSnapshot(t *testing.T) {
+	readErr := fmt.Errorf("cache read failed")
+	for _, tt := range []struct {
+		name     string
+		listed   bool
+		missing  bool
+		ownerUID types.UID
+		readErr  error
+		cleared  bool
+	}{
+		{name: "listed create is observed", listed: true, ownerUID: "123456789", cleared: true},
+		{name: "owned create omitted by stale List stays pending", ownerUID: "123456789"},
+		{name: "cache miss stays pending", missing: true},
+		{name: "released create is observed", cleared: true},
+		{name: "transferred create is observed", ownerUID: "other-set-uid", cleared: true},
+		{name: "unexpected Get error is returned", readErr: readErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			sbs := getSandboxSet(1)
+			created := getBaseSandbox(0, "expected-", "revision")
+			created.Status.Phase = v1alpha1.SandboxPending
+			if tt.ownerUID != "" {
+				owner := sbs.DeepCopy()
+				owner.UID = tt.ownerUID
+				created.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(owner, v1alpha1.SandboxSetControllerKind)}
+			}
+			base := NewClient().(client.WithWatch)
+			if !tt.missing {
+				require.NoError(t, base.Create(ctx, created))
+			}
+			gets := 0
+			c := interceptor.NewClient(base, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if err := c.List(ctx, list, opts...); err != nil {
+						return err
+					}
+					if boxes, ok := list.(*v1alpha1.SandboxList); ok && !tt.listed {
+						boxes.Items = nil
+					}
+					return nil
+				},
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					gets++
+					if tt.readErr != nil {
+						return tt.readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			key := GetControllerKey(sbs)
+			scaleUpExpectation.DeleteExpectations(key)
+			scaleDownExpectation.DeleteExpectations(key)
+			t.Cleanup(func() {
+				scaleUpExpectation.DeleteExpectations(key)
+				scaleDownExpectation.DeleteExpectations(key)
+			})
+			scaleUpExpectation.ExpectScale(key, expectations.Create, created.Name)
+			r := &Reconciler{Client: c}
+			_, err := r.groupAllSandboxes(ctx, sbs)
+			if tt.readErr != nil {
+				require.ErrorIs(t, err, tt.readErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, !tt.cleared, scaleUpExpectation.GetExpectations(key)[expectations.Create].Has(created.Name))
+			if tt.listed {
+				require.Zero(t, gets)
+			} else {
+				require.Equal(t, 1, gets)
+			}
+		})
+	}
+}
+
 func TestGroupAllSandboxes_ObservesDeleteExpectationsFromSnapshot(t *testing.T) {
 	utestutils.InitLogOutput()
 	ctx := t.Context()
