@@ -271,27 +271,13 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	}()
 	log.Info("sandbox picked", "sandbox", klog.KObj(sbx.Sandbox), "lockType", lockType)
 
-	// External gate feasibility: when the picked sandbox is stamped with the
-	// external gate trigger, verify the caller can serve it BEFORE modifying
-	// or locking the instance. A missing registry or unknown adapter is a
-	// configuration problem: fail terminally now instead of burning pool
-	// instances one by one on every attempt.
-	if sbx != nil && sbx.Sandbox != nil {
-		if adapterName, armed := externalhook.ResolveTrigger(
-			v1alpha1.AnnotationExternalSandboxWebhook, v1alpha1.AnnotationExternalCallout,
-			sbx.Sandbox.Annotations, sbx.Sandbox.Labels); armed {
-			if opts.ExternalGate == nil {
-				err = fmt.Errorf("%w (%q): sandbox arms the external webhook but no callout registry is configured",
-					externalhook.ErrRegistryNotConfigured, adapterName)
-				log.Error(err, "external gate cannot run for picked sandbox")
-				return
-			}
-			if !opts.ExternalGate.HasAdapter(adapterName) {
-				err = fmt.Errorf("%w: %q", externalhook.ErrAdapterNotFound, adapterName)
-				log.Error(err, "external gate adapter unavailable for picked sandbox")
-				return
-			}
-		}
+	// External webhook feasibility: an armed sandbox needs a registered
+	// approver. Fail terminally before modifying or locking the instance so a
+	// permanent configuration error never burns pool instances.
+	if sbx != nil && sbx.Sandbox != nil && externalhook.Enabled(sbx.Sandbox.Annotations, sbx.Sandbox.Labels) && !externalhook.HasApprover() {
+		err = fmt.Errorf("%w: sandbox %s/%s arms the external webhook", externalhook.ErrMisconfigured, sbx.Namespace, sbx.Name)
+		log.Error(err, "external webhook cannot run for picked sandbox")
+		return
 	}
 
 	if lockType == LockTypeCreate && createLimiter != nil {
@@ -454,6 +440,18 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 		log.Info("runtime inited", "cost", metrics.InitRuntime)
 	}
 
+	// External webhook gate: an armed sandbox waits for the registered
+	// approver's synchronous approval before tokens are delivered and CSI
+	// volumes mount. Misconfiguration is terminal; approval failures are
+	// retriable.
+	if err := externalhook.WaitForApproval(ctx, sbx.Sandbox); err != nil {
+		if errors.Is(err, externalhook.ErrMisconfigured) {
+			return fmt.Errorf("external webhook cannot run: %w", err)
+		}
+		log.Error(err, "external webhook did not approve, claim blocked")
+		return RetriableError{Message: fmt.Sprintf("external webhook failed: %s", err)}
+	}
+
 	// TODO: these post-process steps (security token, access token, CSI mount)
 	// currently run sequentially. Independent steps could be executed in
 	// parallel to reduce the overall claim latency; revisit once the ordering
@@ -493,21 +491,6 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 			sbx.trafficToken = accessResp
 		}
 		metrics.Total += metrics.TrafficToken
-	}
-
-	// External callout gate: the external-sandbox-webhook trigger alone arms
-	// it — the claimed sandbox waits for the well-known adapter's
-	// synchronous approval, mounts or not, mirroring the sandbox controller's
-	// post-recreation gate. Missing registry and unknown adapter are
-	// configuration errors and fail terminally; runtime failures are
-	// retriable so the claim machinery retries while the external task
-	// converges.
-	if err := WaitForExternalApproval(ctx, log, sbx.Sandbox, opts.ExternalGate); err != nil {
-		if errors.Is(err, externalhook.ErrRegistryNotConfigured) || errors.Is(err, externalhook.ErrAdapterNotFound) {
-			return fmt.Errorf("external callout cannot run: %w", err)
-		}
-		log.Error(err, "external callout did not approve, claim blocked")
-		return RetriableError{Message: fmt.Sprintf("external callout failed: %s", err)}
 	}
 
 	if opts.CSIMount != nil {

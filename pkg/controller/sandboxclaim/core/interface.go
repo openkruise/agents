@@ -26,7 +26,6 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
-	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
 )
@@ -81,8 +80,8 @@ type ClaimControl interface {
 // client TLS bundle for reaching TLS-capable agent-runtimes; nil disables
 // runtime TLS for the claim path.
 func NewClaimControl(c client.Client, recorder record.EventRecorder, cache cache.Provider,
-	runtimeTLSBundle *runtimeclient.TLSBundle, externalGateReg *externalhook.Registry) map[string]ClaimControl {
+	runtimeTLSBundle *runtimeclient.TLSBundle) map[string]ClaimControl {
 	controls := map[string]ClaimControl{}
-	controls[core.CommonControlName] = NewCommonControl(c, recorder, cache, runtimeTLSBundle, externalGateReg)
+	controls[core.CommonControlName] = NewCommonControl(c, recorder, cache, runtimeTLSBundle)
 	return controls
 }

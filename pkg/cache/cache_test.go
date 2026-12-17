@@ -614,10 +614,8 @@ func TestCache_CountActiveSandboxes(t *testing.T) {
 	sbx1 := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "sbx-1", Namespace: "default",
-			Annotations: map[string]string{
-				agentsv1alpha1.AnnotationOwner: "user-1",
-			},
-			Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
+			Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: "user-1"},
+			Labels:      map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
 		},
 		Status: agentsv1alpha1.SandboxStatus{
 			Phase: agentsv1alpha1.SandboxRunning,
@@ -630,10 +628,8 @@ func TestCache_CountActiveSandboxes(t *testing.T) {
 	sbx2 := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "sbx-2", Namespace: "default",
-			Annotations: map[string]string{
-				agentsv1alpha1.AnnotationOwner: "user-1",
-			},
-			Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
+			Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: "user-1"},
+			Labels:      map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
 		},
 		Status: agentsv1alpha1.SandboxStatus{
 			Phase: agentsv1alpha1.SandboxRunning,
@@ -657,10 +653,8 @@ func TestCache_CountActiveSandboxes(t *testing.T) {
 	sbx4 := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "sbx-4", Namespace: "default",
-			Annotations: map[string]string{
-				agentsv1alpha1.AnnotationOwner: "user-2",
-			},
-			Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
+			Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: "user-2"},
+			Labels:      map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
 		},
 		Status: agentsv1alpha1.SandboxStatus{
 			Phase: agentsv1alpha1.SandboxRunning,

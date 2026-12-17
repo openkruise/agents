@@ -54,7 +54,6 @@ import (
 	"github.com/openkruise/agents/pkg/controller"
 	sandboxctrl "github.com/openkruise/agents/pkg/controller/sandbox"
 	"github.com/openkruise/agents/pkg/controller/sandboxmetricsgc"
-	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/peers"
 	"github.com/openkruise/agents/pkg/peersecurity"
@@ -103,10 +102,6 @@ func main() {
 	var defaultPersistentContents string
 	var runtimeClientCertDir string
 	var templateBuildTimeout time.Duration
-	var externalCalloutConfigPath string
-	var externalCalloutDynamicConfig string
-	var externalCalloutMaxInflight int64
-	var externalCalloutTimeout time.Duration
 	var peerSelector string
 	var networkInterface string
 	var memberlistBindPort int
@@ -156,21 +151,6 @@ func main() {
 			"When set, the controller reaches TLS-capable agent-runtimes over HTTPS and advertises the runtime "+
 			"HTTPS capability on newly created sandboxes; empty disables both. Set it only after the sidecar "+
 			"injection template already serves HTTPS, since the capability annotation is write-once.")
-
-	flag.StringVar(&externalCalloutConfigPath, "external-callout-config", "",
-		"Path to the external callout adapter config file (YAML/JSON). When set, sandboxes stamped with "+
-			"the external-sandbox-webhook annotation wait for the adapter's synchronous approval before "+
-			"each CSI re-mount; empty disables the gate.")
-	flag.StringVar(&externalCalloutDynamicConfig, "external-callout-dynamic-configmap", "",
-		"Tenant ConfigMap reference (namespace/name:key) holding the external callout adapter registry "+
-			"(dynamicConfig form, TTL re-read). Fill as e.g. sandbox-system/external-sandbox-webhook-adapters:adapters.yaml. "+
-			"The referenced ConfigMap and Secrets are read through the controller's cluster client on every "+
-			"invocation. Used when --external-callout-config is empty.")
-	flag.Int64Var(&externalCalloutMaxInflight, "external-callout-max-inflight", externalhook.DefaultMaxInflight,
-		"Maximum in-flight external callout invocations across the controller. Bounds the reconcile "+
-			"workers a stampede of concurrent sandbox wakes can occupy.")
-	flag.DurationVar(&externalCalloutTimeout, "external-callout-timeout", externalhook.DefaultTimeout,
-		"Default deadline for a single external callout invocation; individual adapters may override it.")
 
 	flag.IntVar(&memberlistBindPort, "memberlist-bind-port", 7946, "Port for memberlist gossip; only used when SandboxRouteSync is enabled; non-positive values use the default.")
 	flag.StringVar(&peerSelector, "peer-selector", defaultPeerSelector, "Label selector of memberlist seed Pods in sandbox-system; only used when SandboxRouteSync is enabled; empty disables sync.")
@@ -444,48 +424,9 @@ func main() {
 		setupLog.Info("runtime client TLS disabled, using legacy plaintext runtime paths")
 	}
 
-	// Load the external callout registry. A configured path must be loadable
-	// now, so a broken config or certificate mount fails fast instead of on
-	// the first gated sandbox re-mount.
-	var externalGateRegistry *externalhook.Registry
-	if externalCalloutConfigPath != "" {
-		strategy := &adapterStrategy{client: mgr.GetClient()}
-		externalGateRegistry, err = externalhook.Load(externalCalloutConfigPath, externalCalloutMaxInflight, externalCalloutTimeout, strategy)
-		if err != nil {
-			setupLog.Error(err, "unable to load external callout registry", "path", externalCalloutConfigPath)
-			os.Exit(1)
-		}
-		setupLog.Info("external callout gate enabled",
-			"path", externalCalloutConfigPath, "adapters", externalGateRegistry.Len(),
-			"maxInflight", externalCalloutMaxInflight, "timeout", externalCalloutTimeout)
-		if ns, name, key, ok := externalGateRegistry.DynamicSource(); ok {
-			setupLog.Info("external callout adapters loaded dynamically from tenant ConfigMap",
-				"configMapRef", ns+"/"+name+":"+key)
-		}
-	} else if externalCalloutDynamicConfig != "" {
-		ref, err := externalhook.ParseConfigMapRef(externalCalloutDynamicConfig)
-		if err != nil {
-			setupLog.Error(err, "invalid --external-callout-dynamic-configmap")
-			os.Exit(1)
-		}
-		strategy := &adapterStrategy{client: mgr.GetClient()}
-		externalGateRegistry, err = externalhook.LoadConfig(externalhook.Config{
-			DynamicConfig: &externalhook.DynamicConfigConfig{ConfigMapRef: *ref},
-		}, externalCalloutMaxInflight, externalCalloutTimeout, strategy)
-		if err != nil {
-			setupLog.Error(err, "unable to load external callout registry", "configMapRef", externalCalloutDynamicConfig)
-			os.Exit(1)
-		}
-		setupLog.Info("external callout gate enabled",
-			"configMapRef", externalCalloutDynamicConfig, "adapters", externalGateRegistry.Len(),
-			"maxInflight", externalCalloutMaxInflight, "timeout", externalCalloutTimeout)
-	} else {
-		setupLog.Info("external callout gate disabled, no --external-callout-config or --external-callout-dynamic-configmap provided")
-	}
-
 	ctx, cancelRun := context.WithCancel(ctrl.SetupSignalHandler())
 	defer cancelRun()
-	deps := controller.Deps{MetricsCleanup: metricsGC, RuntimeTLSBundle: runtimeTLSBundle, TemplateBuildTimeout: templateBuildTimeout, ExternalGate: externalGateRegistry}
+	deps := controller.Deps{MetricsCleanup: metricsGC, RuntimeTLSBundle: runtimeTLSBundle, TemplateBuildTimeout: templateBuildTimeout}
 	var peerManager *peers.MemberlistPeers
 	var peerOutbound *refresh.PeerOutbound
 	if utilfeature.DefaultFeatureGate.Enabled(features.SandboxRouteSyncGate) && peerSelector != "" {

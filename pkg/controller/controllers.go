@@ -31,7 +31,6 @@ import (
 	"github.com/openkruise/agents/pkg/controller/sandboxupdateops"
 	"github.com/openkruise/agents/pkg/controller/securitytokenrefresh"
 	"github.com/openkruise/agents/pkg/controller/sessionservice"
-	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
 )
@@ -44,9 +43,6 @@ type Deps struct {
 	// RuntimeTLSBundle is the client TLS bundle for reaching TLS-capable
 	// agent-runtimes. Nil disables runtime TLS for the whole process.
 	RuntimeTLSBundle *runtimeclient.TLSBundle
-	// Callout is the external callout registry for the sandbox re-mount gate.
-	// Nil disables the gate for the whole process.
-	ExternalGate *externalhook.Registry
 	// SyncRouteWithPeers is an optional route publishing callback; nil disables active sync.
 	SyncRouteWithPeers   func(context.Context, sandboxroute.Route) error
 	TemplateBuildTimeout time.Duration
@@ -54,13 +50,13 @@ type Deps struct {
 
 func SetupWithManager(m manager.Manager, deps Deps) error {
 	sbxMaxPendingTimeout := sandbox.MaxPendingTimeout()
-	if err := sandbox.Add(m, deps.MetricsCleanup, deps.RuntimeTLSBundle, deps.ExternalGate, deps.SyncRouteWithPeers); err != nil {
+	if err := sandbox.Add(m, deps.MetricsCleanup, deps.RuntimeTLSBundle, deps.SyncRouteWithPeers); err != nil {
 		return err
 	}
 	if err := sandboxset.Add(m, sbxMaxPendingTimeout); err != nil {
 		return err
 	}
-	if err := sandboxclaim.Add(m, deps.RuntimeTLSBundle, deps.ExternalGate); err != nil {
+	if err := sandboxclaim.Add(m, deps.RuntimeTLSBundle); err != nil {
 		return err
 	}
 	if err := sandboxupdateops.Add(m); err != nil {

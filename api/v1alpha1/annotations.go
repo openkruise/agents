@@ -19,17 +19,6 @@ package v1alpha1
 const (
 	InternalPrefix = "agents.kruise.io/"
 
-	// NetworkAnnotationPrefix is a tenant-facing key prefix whose values are
-	// forwarded to the external component as request parameters, with the
-	// prefix stripped (e.g.
-	// network.agents.kruise.io/extra-security-group-ids is delivered as
-	// the parameter "extra-security-group-ids"). Tenants write such keys
-	// through SandboxClaim labels/annotations; the claim flow copies them
-	// onto the sandbox and the gate proxies them to the external component.
-	// Deployments may pass additional accepted prefixes to ParametersFrom
-	// during a prefix migration window.
-	NetworkAnnotationPrefix = "network." + InternalPrefix
-
 	AnnotationLock               = InternalPrefix + "lock"
 	AnnotationOwner              = InternalPrefix + "owner"
 	AnnotationClaimTime          = InternalPrefix + "claim-timestamp"

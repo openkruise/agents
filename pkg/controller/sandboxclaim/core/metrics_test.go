@@ -149,7 +149,7 @@ func TestClaimSandboxesRecordsOutcomes(t *testing.T) {
 			if tt.failAfterBinding {
 				claim.Spec.Annotations = map[string]string{agentsv1alpha1.AnnotationRuntimeTLSPort: "49984"}
 			}
-			control := NewCommonControl(fc, record.NewFakeRecorder(10), cache, nil, nil).(*commonControl)
+			control := NewCommonControl(fc, record.NewFakeRecorder(10), cache, nil).(*commonControl)
 			opts, err := control.buildClaimOptions(t.Context(), claim, sbs)
 			require.NoError(t, err)
 			assert.Equal(t, agentsv1alpha1.SandboxSourceK8s, opts.ControlPlaneSource)
@@ -263,7 +263,7 @@ func TestSandboxSetClaimsTotal_Success(t *testing.T) {
 			}
 
 			fakeRecorder := record.NewFakeRecorder(100)
-			control := NewCommonControl(fakeClient, fakeRecorder, cache, nil, nil)
+			control := NewCommonControl(fakeClient, fakeRecorder, cache, nil)
 
 			newStatus := &agentsv1alpha1.SandboxClaimStatus{
 				Phase:           agentsv1alpha1.SandboxClaimPhaseClaiming,
@@ -351,7 +351,7 @@ func TestSandboxSetClaimsTotal_Failed(t *testing.T) {
 			require.NoError(t, err)
 
 			fakeRecorder := record.NewFakeRecorder(100)
-			control := NewCommonControl(fake.NewClientBuilder().WithScheme(scheme).Build(), fakeRecorder, cache, nil, nil)
+			control := NewCommonControl(fake.NewClientBuilder().WithScheme(scheme).Build(), fakeRecorder, cache, nil)
 
 			newStatus := &agentsv1alpha1.SandboxClaimStatus{
 				Phase:           agentsv1alpha1.SandboxClaimPhaseClaiming,
@@ -455,7 +455,7 @@ func TestSandboxClaimExpiredTotal(t *testing.T) {
 			fakeClient := builder.Build()
 
 			fakeRecorder := record.NewFakeRecorder(10)
-			control := NewCommonControl(fakeClient, fakeRecorder, nil, nil, nil)
+			control := NewCommonControl(fakeClient, fakeRecorder, nil, nil)
 
 			newStatus := &agentsv1alpha1.SandboxClaimStatus{
 				Phase:          agentsv1alpha1.SandboxClaimPhaseCompleted,

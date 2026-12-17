@@ -30,7 +30,6 @@ import (
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/identity"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/utils"
 	csimountutils "github.com/openkruise/agents/pkg/utils/csiutils"
 	utilruntime "github.com/openkruise/agents/pkg/utils/runtime"
@@ -48,11 +47,6 @@ type defaultSandboxInitializer struct {
 	// which also keeps it from advertising the capability on new sandboxes (see
 	// PodControl.SetAdvertiseRuntimeTLS).
 	tlsBundle *utilruntime.TLSBundle
-	// callout is the external callout registry assembled at startup; nil
-	// disables the re-mount gate, in which case a sandbox stamped with
-	// the external sandbox webhook fails its initialization instead of silently
-	// skipping the gate.
-	externalGate *externalhook.Registry
 }
 
 func (d *defaultSandboxInitializer) Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) error {
@@ -94,23 +88,16 @@ func (d *defaultSandboxInitializer) doInitialize(ctx context.Context, box *agent
 	if err != nil {
 		return fmt.Errorf("failed to resolve runtime transport: %w", err)
 	}
-	return Initialize(ctx, box, newStatus, d.client, d.apiReader, d.storageRegistry, d.externalGate, rtOpts...)
+	return Initialize(ctx, box, newStatus, d.client, d.apiReader, d.storageRegistry, rtOpts...)
 }
 
 // Initialize performs post-recreation initialization for a sandbox.
 // It sequentially executes:
 //  1. Re-init runtime (if initRuntimeRequest annotation is set)
-//  2. Re-issue the security token (if an identity token is requested)
-//  3. External webhook gate (if the sandbox arms it): the
-//     re-mount below waits for the named adapter's synchronous approval
-//  4. Re-mount CSI storage concurrently (if CSI mount annotations are set)
+//  2. Re-mount CSI storage concurrently (if CSI mount annotations are set)
 //
 // This is the unified initialization logic for all sandboxes after resume or recreate upgrade.
 // Both E2B and SandboxClaim paths rely on this to re-initialize runtime and CSI mounts.
-//
-// calloutReg is the external callout registry assembled at startup; nil
-// disables the gate for sandboxes without the annotation, while a stamped
-// sandbox under a nil registry fails fast.
 //
 // rtOpts selects the runtime transport for this sandbox, applied uniformly to
 // the /init handshake (see InitRuntime), the security-token propagation (see
@@ -120,7 +107,7 @@ func (d *defaultSandboxInitializer) doInitialize(ctx context.Context, box *agent
 // in-container runtime; empty keeps the legacy plaintext paths untouched.
 func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus,
 	client client.Client, apiReader client.Reader, storageRegistry storages.VolumeMountProviderRegistry,
-	externalGateReg *externalhook.Registry, rtOpts ...utilruntime.Option) error {
+	rtOpts ...utilruntime.Option) error {
 	if client == nil || apiReader == nil {
 		return nil
 	}
@@ -138,6 +125,14 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 		return err
 	}
 
+	// External webhook gate: an armed sandbox waits for the registered
+	// approver's synchronous approval before the credential is delivered and
+	// CSI volumes re-mount. Errors ride the normal Initialize error path
+	// (Warning event, RuntimeInitialized=False, retry with backoff).
+	if err := externalhook.WaitForApproval(ctx, box); err != nil {
+		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
+	}
+
 	// Re-issue and propagate the security token before re-mounting CSI storage.
 	// Ordering mirrors the claim flow (InitRuntime -> SecurityToken -> CSIMount):
 	// the freshly recreated runtime holds no token, so the credential must be
@@ -151,15 +146,6 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 	if err != nil {
 		logger.Error(err, "failed to get csi mount request")
 		return fmt.Errorf("failed to get csi mount request: %w", err)
-	}
-
-	// External callout gate: the sandbox annotation alone arms it — whenever
-	// the sandbox is stamped with an external callout adapter, initialization
-	// waits for the adapter's synchronous approval, mounts or not. The gate
-	// sits after mount resolution and before mount execution, so a failed
-	// gate short-circuits before any mount work.
-	if err := waitExternalCallout(ctx, logger, box, externalGateReg); err != nil {
-		return err
 	}
 
 	if len(csiMountConfigRequests) != 0 {
@@ -219,39 +205,14 @@ func reinitRuntime(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.
 	return nil
 }
 
-// waitExternalCallout gates initialization on the external gate. It delegates
-// to the shared claim.WaitForExternalApproval so every gate site resolves the
-// trigger, mints the requestId and logs identically; errors return through
-// the normal Initialize error path (Warning event, RuntimeInitialized=False,
-// retry with backoff) so an unapproved sandbox never reaches ProcessCSIMounts.
-func waitExternalCallout(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.Sandbox, reg *externalhook.Registry) error {
-	return claim.WaitForExternalApproval(ctx, logger, box, reg)
-}
-
-// reinitSecurityToken re-issues and propagates a sandbox's security token during
-// post-resume/recreate initialization. When a sandbox pod is recreated the
-// runtime sidecar starts fresh and no longer holds the token file previously
-// delivered by the identity provider; a long hibernation may additionally have
-// let the token expire. It therefore mints a new token and pushes it to the
-// fresh runtime before any CSI re-mount runs, so agent-identity mounts observe a
-// valid credential.
+// reinitSecurityToken re-issues and propagates the sandbox security token during
+// post-resume/recreate initialization: a recreated runtime sidecar starts without the
+// token file, and a long hibernation may have expired it. It runs before any CSI
+// re-mount so agent-identity mounts observe a valid credential.
 //
-// It delegates to identity.ProcessSandboxToken so the post-resume path shares
-// the exact issue -> propagate -> record implementation used by the claim flow,
-// rather than re-deriving it here.
-//
-// The opt-in gate (IsIDTokenRequested) is checked here before invoking
-// ProcessSandboxToken, mirroring the claim/clone flows so all three call sites
-// share the same explicit gating and keep the community baseline inert for
-// non-identity sandboxes. sbxForInit carries the freshly recreated runtime
-// status so the provider can resolve the runtime URL during propagation, while
-// sharing the original sandbox ObjectMeta (annotations, name), so the opt-in
-// gate and the annotation patch behave identically to operating on the original
-// sandbox.
-//
-// rtOpts is forwarded to ProcessSandboxToken so the credential travels over the
-// transport resolved for this sandbox, exactly like the /init handshake and the
-// CSI re-mount.
+// It checks IsIDTokenRequested and then delegates to identity.ProcessSandboxToken, so
+// all three call sites share the same gating and lifecycle. sbxForInit carries the
+// fresh runtime status but the original ObjectMeta; rtOpts supplies the transport.
 func reinitSecurityToken(ctx context.Context, c client.Client, sbxForInit *agentsv1alpha1.Sandbox,
 	rtOpts ...utilruntime.Option) error {
 	if !identity.IsIDTokenRequested(sbxForInit) {

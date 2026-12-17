@@ -74,7 +74,7 @@ func TestNewCommonControl(t *testing.T) {
 	fakeRecorder := record.NewFakeRecorder(10)
 
 	// NewCommonControl should handle nil cache/client gracefully
-	control := NewCommonControl(fakeClient, fakeRecorder, nil, nil, nil)
+	control := NewCommonControl(fakeClient, fakeRecorder, nil, nil)
 
 	require.NotNil(t, control, "NewCommonControl() returned nil")
 
@@ -141,7 +141,7 @@ func TestNewClaimControl(t *testing.T) {
 
 	fakeRecorder := record.NewFakeRecorder(10)
 
-	controls := NewClaimControl(fakeClient, fakeRecorder, nil, nil, nil)
+	controls := NewClaimControl(fakeClient, fakeRecorder, nil, nil)
 
 	require.NotNil(t, controls, "NewClaimControl() returned nil")
 
@@ -168,7 +168,7 @@ func TestNewClaimControl_ForwardsRuntimeTLSBundle(t *testing.T) {
 
 	bundle := &runtimeclient.TLSBundle{CABundle: []byte("test-ca")}
 
-	controls := NewClaimControl(fakeClient, record.NewFakeRecorder(10), nil, bundle, nil)
+	controls := NewClaimControl(fakeClient, record.NewFakeRecorder(10), nil, bundle)
 
 	control, exists := controls[CommonControlName]
 	require.True(t, exists, "NewClaimControl() missing CommonControlName key")
@@ -184,7 +184,7 @@ func TestCommonControl_BuildClaimOptionsScopesToClaimNamespace(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		Build()
-	control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), nil, nil, nil).(*commonControl)
+	control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), nil, nil).(*commonControl)
 
 	claim := &agentsv1alpha1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -320,7 +320,7 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: tpl.Namespace, UID: "claim-uid"},
 				Spec:       agentsv1alpha1.SandboxClaimSpec{CheckpointName: cp.Name, Annotations: map[string]string{"business": "claim"}, DynamicVolumesMount: tt.mounts},
 			}
-			control := NewCommonControl(cli, record.NewFakeRecorder(10), nil, nil, nil).(*commonControl)
+			control := NewCommonControl(cli, record.NewFakeRecorder(10), nil, nil).(*commonControl)
 			if len(tt.mounts) > 0 {
 				pv := &corev1.PersistentVolume{
 					ObjectMeta: metav1.ObjectMeta{Name: tt.mounts[0].PvName},
@@ -558,7 +558,7 @@ func TestCommonControl_EnsureCheckpointClaim(t *testing.T) {
 					return c.Get(ctx, key, obj, opts...)
 				},
 			})
-			control := NewCommonControl(countingClient, record.NewFakeRecorder(10), testCache, bundle, nil).(*commonControl)
+			control := NewCommonControl(countingClient, record.NewFakeRecorder(10), testCache, bundle).(*commonControl)
 			registry := storages.NewStorageProvider()
 			registry.RegisterProvider(pv.Spec.CSI.Driver, &storages.MountProvider{})
 			control.storageRegistry = registry
@@ -718,7 +718,7 @@ func TestCommonControl_CheckpointClaimCreation(t *testing.T) {
 				},
 			})
 			recorder := record.NewFakeRecorder(10)
-			control := NewCommonControl(controlledClient, recorder, testCache, nil, nil).(*commonControl)
+			control := NewCommonControl(controlledClient, recorder, testCache, nil).(*commonControl)
 			start := metav1.Now()
 			status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
 			strategy, err := control.EnsureClaimClaiming(ctx, ClaimArgs{Claim: claim, NewStatus: status})
@@ -1132,7 +1132,7 @@ func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
 
 			fakeRecorder := record.NewFakeRecorder(100)
 
-			control := NewCommonControl(fakeClient, fakeRecorder, cache, nil, nil)
+			control := NewCommonControl(fakeClient, fakeRecorder, cache, nil)
 
 			args := ClaimArgs{
 				Claim:      tt.claim,
@@ -1244,7 +1244,7 @@ func TestCommonControl_EnsureClaimClaiming_ClaimedGreaterThanZero(t *testing.T) 
 
 	ctx := context.Background()
 	fakeRecorder := record.NewFakeRecorder(100)
-	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil, nil)
+	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil)
 
 	newStatus := &agentsv1alpha1.SandboxClaimStatus{
 		Phase:           agentsv1alpha1.SandboxClaimPhaseClaiming,
@@ -1326,7 +1326,7 @@ func TestCommonControl_EnsureClaimClaiming_ResourceResizeFeatureGatePrecondition
 			Phase: agentsv1alpha1.SandboxClaimPhaseClaiming,
 		}
 
-		control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil, nil)
+		control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil)
 
 		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{
 			Claim:      claim,
@@ -1357,7 +1357,7 @@ func TestCommonControl_EnsureClaimClaiming_ResourceResizeFeatureGatePrecondition
 			Phase: agentsv1alpha1.SandboxClaimPhaseClaiming,
 		}
 
-		control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil, nil)
+		control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil)
 
 		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{
 			Claim:      claim,
@@ -1488,7 +1488,7 @@ func TestCommonControl_EnsureClaimClaiming_ProbePoolReuse(t *testing.T) {
 			require.NoError(t, err)
 
 			newStatus := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
-			control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil, nil)
+			control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil)
 			strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: sbs, NewStatus: newStatus})
 			require.NoError(t, err)
 			if tt.wantRetry {
@@ -1572,7 +1572,7 @@ func TestCommonControl_EnsureClaimClaiming_ResizeIncompatibleSandboxRetries(t *t
 	}, 200*time.Millisecond, 5*time.Millisecond)
 
 	newStatus := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
-	control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), provider, nil, nil)
+	control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), provider, nil)
 
 	strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{
 		Claim:      claim,
@@ -1636,7 +1636,7 @@ func TestCommonControl_EnsureClaimClaiming_InvalidInplaceUpdateResourcesFailsFas
 				},
 			}
 			newStatus := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
-			control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil, nil)
+			control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), cache, nil)
 
 			strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{
 				Claim:      claim,
@@ -1958,7 +1958,7 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 
 			fakeRecorder := record.NewFakeRecorder(10)
 
-			control := NewCommonControl(fakeClient, fakeRecorder, nil, nil, nil)
+			control := NewCommonControl(fakeClient, fakeRecorder, nil, nil)
 
 			args := ClaimArgs{
 				Claim:     tt.claim,
@@ -3318,7 +3318,7 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 			} else {
 				testClient = fakeClient
 			}
-			testControl := NewCommonControl(testClient, fakeRecorder, nil, tt.runtimeTLSBundle, nil).(*commonControl)
+			testControl := NewCommonControl(testClient, fakeRecorder, nil, tt.runtimeTLSBundle).(*commonControl)
 			opts, err := testControl.buildClaimOptions(ctx, tt.claim, tt.sandboxSet)
 			if (err != nil) != tt.expectError {
 				t.Errorf("buildClaimOptions() error = %v, expectError %v", err, tt.expectError)
@@ -3410,7 +3410,7 @@ func TestBuildClaimOptions_CSIMount_ConfigValidation(t *testing.T) {
 	storageRegistry.RegisterProvider("nasplugin.csi.alibabacloud.com", &storages.MountProvider{})
 	storageRegistry.RegisterProvider("ossplugin.csi.alibabacloud.com", &storages.MountProvider{})
 
-	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil, nil)
+	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil)
 	// Inject the storage registry into the control
 	commonControl := control.(*commonControl)
 	commonControl.storageRegistry = storageRegistry
@@ -3834,7 +3834,7 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 	storageRegistry.RegisterProvider("nasplugin.csi.alibabacloud.com", &storages.MountProvider{})
 	storageRegistry.RegisterProvider("ossplugin.csi.alibabacloud.com", &storages.MountProvider{})
 
-	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil, nil)
+	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil)
 	// Inject the storage registry into the control
 	commonControl := control.(*commonControl)
 	commonControl.storageRegistry = storageRegistry
@@ -4723,66 +4723,4 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestCommonControl_EnsureClaimClaiming_GateMisconfiguredCompletesClaim(t *testing.T) {
-	claim := &agentsv1alpha1.SandboxClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-claim-gate-misconfigured",
-			Namespace: "default",
-			UID:       types.UID("test-uid-gate-misconfigured"),
-		},
-		Spec: agentsv1alpha1.SandboxClaimSpec{
-			TemplateName: "test-template",
-			Replicas:     int32Ptr(1),
-		},
-	}
-	sandboxSet := &agentsv1alpha1.SandboxSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
-	}
-	provider, fakeClient, err := cachetest.NewTestCache(t)
-	require.NoError(t, err)
-
-	// A trigger-stamped warm sandbox is picked; with a nil gate the pre-lock
-	// feasibility check fails terminally and the claim completes with the real
-	// configuration reason instead of retrying until ClaimTimeout.
-	warm := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "warm-gate-sbx",
-			Namespace:         "default",
-			Labels:            map[string]string{agentsv1alpha1.LabelSandboxTemplate: "test-template"},
-			Annotations:       map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"},
-			CreationTimestamp: metav1.Now(),
-			OwnerReferences:   []metav1.OwnerReference{*metav1.NewControllerRef(sandboxSet, agentsv1alpha1.SandboxSetControllerKind)},
-		},
-		Status: agentsv1alpha1.SandboxStatus{
-			Phase:      agentsv1alpha1.SandboxRunning,
-			Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}},
-			PodInfo:    agentsv1alpha1.PodInfo{PodIP: "1.2.3.4"},
-		},
-	}
-	require.NoError(t, fakeClient.Create(t.Context(), warm))
-	require.NoError(t, fakeClient.Status().Update(t.Context(), warm))
-	require.Eventually(t, func() bool {
-		objs, err := provider.ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{Pool: "test-template"})
-		return err == nil && len(objs) == 1
-	}, 200*time.Millisecond, 5*time.Millisecond)
-
-	newStatus := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
-	control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), provider, nil, nil)
-
-	strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{
-		Claim:      claim,
-		SandboxSet: sandboxSet,
-		NewStatus:  newStatus,
-	})
-	require.NoError(t, err)
-	assert.Equal(t, NoRequeue(), strategy)
-	assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, newStatus.Phase)
-	assert.Contains(t, newStatus.Message, "callout registry is not configured")
-	assert.Equal(t, int32(0), newStatus.ClaimedReplicas)
-
-	got := &agentsv1alpha1.Sandbox{}
-	require.NoError(t, fakeClient.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "warm-gate-sbx"}, got))
-	assert.Empty(t, got.Annotations[agentsv1alpha1.AnnotationOwner], "misconfigured claim must not lock the instance")
 }

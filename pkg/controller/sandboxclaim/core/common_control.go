@@ -64,15 +64,12 @@ type commonControl struct {
 	// already advertises the capability fails instead of downgrading to
 	// plaintext (see runtime.TransportOptionsFor).
 	runtimeTLSBundle *runtimeclient.TLSBundle
-	// callout is the external callout registry for the claim-time CSI mount
-	// gate; nil keeps legacy behavior for unstamped sandboxes.
-	externalGate *externalhook.Registry
 }
 
 var ErrInvalidClaimSpec = errors.New("invalid SandboxClaim spec")
 
 func NewCommonControl(c client.Client, recorder record.EventRecorder, cache cache.Provider,
-	runtimeTLSBundle *runtimeclient.TLSBundle, externalGateReg *externalhook.Registry) ClaimControl {
+	runtimeTLSBundle *runtimeclient.TLSBundle) ClaimControl {
 	// Note: sandboxClient and cache can be nil for unit tests
 	// In production, SetupWithManager always provides these dependencies
 
@@ -83,7 +80,6 @@ func NewCommonControl(c client.Client, recorder record.EventRecorder, cache cach
 		storageRegistry:  storages.NewStorageProvider(),
 		pickCache:        sync.Map{},
 		runtimeTLSBundle: runtimeTLSBundle,
-		externalGate:     externalGateReg,
 	}
 
 	return control
@@ -181,6 +177,17 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	// Step 8: Perform claim
 	claimed, err := c.claimSandboxes(ctx, claim, sandboxSet, batchSize)
 	if err != nil {
+		if errors.Is(err, externalhook.ErrMisconfigured) {
+			// Terminal configuration error: retrying only burns pool instances
+			// until ClaimTimeout. Complete with the real reason, retaining any
+			// instances this batch already claimed.
+			msg := err.Error()
+			log.Info("External webhook misconfigured, completing claim without retry", "err", err)
+			c.recorder.Event(claim, "Warning", "ExternalWebhookMisconfigured", msg)
+			args.NewStatus.ClaimedReplicas = currentCount + int32(claimed) // #nosec G115 -- K8s object count
+			TransitionToCompleted(args.NewStatus, "ExternalWebhookMisconfigured", msg)
+			return NoRequeue(), nil
+		}
 		if errors.Is(err, ErrInvalidClaimSpec) {
 			// Strip the generic "failed to build claim options" wrapper so users
 			// see the actual validation reason in status and events.
@@ -191,17 +198,6 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 			log.Info("Invalid SandboxClaim spec, completing claim without retry", "err", err)
 			c.recorder.Event(claim, "Warning", "InvalidClaimSpec", msg)
 			TransitionToCompleted(args.NewStatus, "InvalidClaimSpec", msg)
-			return NoRequeue(), nil
-		}
-		if errors.Is(err, externalhook.ErrRegistryNotConfigured) || errors.Is(err, externalhook.ErrAdapterNotFound) {
-			// Terminal configuration errors: retrying only consumes pool
-			// instances until ClaimTimeout. Complete with the real reason,
-			// retaining any instances the same batch already claimed.
-			msg := err.Error()
-			log.Info("External gate misconfigured, completing claim without retry", "err", err)
-			c.recorder.Event(claim, "Warning", "ExternalGateMisconfigured", msg)
-			args.NewStatus.ClaimedReplicas = currentCount + int32(claimed) // #nosec G115 -- K8s object count
-			TransitionToCompleted(args.NewStatus, "ExternalGateMisconfigured", msg)
 			return NoRequeue(), nil
 		}
 		log.Error(err, "Claim attempts completed with errors",
@@ -472,7 +468,6 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 		// Set here because this control bypasses Infrastructure.ClaimSandbox
 		// (see the runtimeTLSBundle field doc).
 		RuntimeTLSBundle: c.runtimeTLSBundle,
-		ExternalGate:     c.externalGate,
 	}
 
 	if claim.Spec.InplaceUpdate != nil {
