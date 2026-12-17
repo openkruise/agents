@@ -40,6 +40,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/revision"
 	template "github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
@@ -204,7 +205,7 @@ func buildRevision(box *api.Sandbox) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("compute build runtime revision: %w", err)
 	}
-	return utils.HashData(revisionData), nil
+	return revision.HashData(revisionData), nil
 }
 
 // executionReady is the reentrant readiness gate: it reports whether the

@@ -40,6 +40,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/utils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
@@ -768,7 +769,7 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 					}
 					utils.SetSandboxCondition(status, metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: priorStatus, Reason: tt.expectReason, Message: priorMessage, ObservedGeneration: box.Generation})
 				}
-				_, immutable := HashSandbox(box)
+				_, immutable := revision.HashPodTemplate(box.Spec.Template)
 				box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = immutable
 				if tt.claimKind == "immutable" {
 					box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = "mismatched-baseline"
@@ -1529,12 +1530,12 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 			box.Spec.UpgradePolicy = nil
 			box.Spec.Template.Spec = *pod.Spec.DeepCopy()
 			box.Generation = 1
-			revision, immutable := HashSandbox(box)
+			initialRevision, immutable := revision.HashPodTemplate(box.Spec.Template)
 			// The immutable hash is recorded once and never refreshed.
 			box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = immutable
-			pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = revision
+			pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = initialRevision
 			status := &agentsv1alpha1.SandboxStatus{
-				Phase: agentsv1alpha1.SandboxRunning, ObservedGeneration: 1, UpdateRevision: revision,
+				Phase: agentsv1alpha1.SandboxRunning, ObservedGeneration: 1, UpdateRevision: initialRevision,
 				Conditions: []metav1.Condition{{
 					Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue,
 					Reason: agentsv1alpha1.SandboxReadyReasonPodReady, LastTransitionTime: readySince,
@@ -1577,7 +1578,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 					s.target(box.Spec.Template)
 					box.Generation++
 					status.ObservedGeneration = box.Generation
-					status.UpdateRevision, _ = HashSandbox(box)
+					status.UpdateRevision, _ = revision.HashPodTemplate(box.Spec.Template)
 					utils.RemoveSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 				}
 				if s.kubelet != nil {
@@ -3560,7 +3561,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceNotDone(t *testing.T) {
 	t.Cleanup(func() { ResourceVersionExpectations.Delete(pod) })
 	box := buildMatchingHashBox(pod.Name, pod.Namespace, *pod.Spec.DeepCopy())
 	box.Spec.Template.Spec.Containers[0].Image = "test:v2"
-	revision, _ := HashSandbox(box)
+	revision, _ := revision.HashPodTemplate(box.Spec.Template)
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
 	recorder := record.NewFakeRecorder(10)
 	control := &commonControl{

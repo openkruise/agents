@@ -38,7 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	sandboxcore "github.com/openkruise/agents/pkg/controller/sandbox/core"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
@@ -1652,7 +1652,7 @@ func TestClassifySandbox_InplaceUpdatePreValidation(t *testing.T) {
 			Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning},
 		}
 		if withHashAnnotation {
-			_, immutableHash := sandboxcore.HashSandbox(sbx)
+			_, immutableHash := revision.HashPodTemplate(sbx.Spec.Template)
 			sbx.Annotations = map[string]string{agentsv1alpha1.SandboxHashImmutablePart: immutableHash}
 		}
 		return sbx

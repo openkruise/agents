@@ -45,6 +45,7 @@ import (
 	"github.com/openkruise/agents/pkg/discovery"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/pausedretention"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
@@ -828,7 +829,7 @@ func (r *SandboxReconciler) addSandboxHashAnnotation(ctx context.Context, box *a
 	if originObj.Annotations == nil {
 		originObj.Annotations = make(map[string]string)
 	}
-	_, hashImmutablePart := core.HashSandbox(box)
+	_, hashImmutablePart := revision.HashPodTemplate(box.Spec.Template)
 	originObj.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = hashImmutablePart
 	patchCtx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerPatchSandbox)
 	err := client.IgnoreNotFound(r.Patch(patchCtx, originObj, patch))
@@ -980,7 +981,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
 
-	hash, _ := core.HashSandbox(box)
+	hash, _ := revision.HashPodTemplate(box.Spec.Template)
 	newStatus.ObservedGeneration = box.Generation
 	newStatus.UpdateRevision = hash
 	if newStatus.Phase == "" {

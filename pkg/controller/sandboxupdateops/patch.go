@@ -30,7 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	sandboxcore "github.com/openkruise/agents/pkg/controller/sandbox/core"
+	"github.com/openkruise/agents/pkg/revision"
 )
 
 // sanitizeTemplatePatch strips explicit nulls for fields a pod template can
@@ -243,9 +243,7 @@ func validateInplaceUpdateFeasible(sbx *agentsv1alpha1.Sandbox, ops *agentsv1alp
 	if annotationHash == "" {
 		return ""
 	}
-	mergedBox := sbx.DeepCopy()
-	mergedBox.Spec.Template = merged
-	if _, immutableHash := sandboxcore.HashSandbox(mergedBox); immutableHash != annotationHash {
+	if _, immutableHash := revision.HashPodTemplate(merged); immutableHash != annotationHash {
 		return "patch modifies fields other than container images, resources, and metadata, which the in-place update path does not support"
 	}
 	return ""

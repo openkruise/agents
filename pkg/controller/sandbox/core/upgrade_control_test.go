@@ -45,6 +45,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
@@ -960,7 +961,7 @@ func TestEnsureSandboxUpgraded(t *testing.T) {
 				box.UID = "hook-retry-box"
 				box.Generation = 2
 				box.Spec.Template.Spec = *pod.Spec.DeepCopy()
-				_, immutableHash := HashSandbox(box)
+				_, immutableHash := revision.HashPodTemplate(box.Spec.Template)
 				box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = immutableHash
 				if hook.pre {
 					box.Spec.Lifecycle.PreUpgrade = preUpgradeHook
@@ -1050,7 +1051,7 @@ func TestEnsureInplaceUpgrade(t *testing.T) {
 			Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate,
 		})
 		// Compute and set the correct immutable hash so inplace update logic proceeds
-		_, hashImmutablePart := HashSandbox(box)
+		_, hashImmutablePart := revision.HashPodTemplate(box.Spec.Template)
 		box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = hashImmutablePart
 		return box
 	}
@@ -1270,7 +1271,7 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 		box := newUpgradeTestSandbox(nil, &agentsv1alpha1.SandboxUpgradePolicy{
 			Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate,
 		})
-		_, h := HashSandbox(box)
+		_, h := revision.HashPodTemplate(box.Spec.Template)
 		box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = h
 		return box
 	}
@@ -1555,7 +1556,7 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 				box.Spec.Template.Spec.Containers[0].Resources = corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
 				}
-				_, h := HashSandbox(box)
+				_, h := revision.HashPodTemplate(box.Spec.Template)
 				box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = h
 				return box
 			}(),
@@ -1892,7 +1893,7 @@ func TestInplaceUpgradeRollbackWhileStuck(t *testing.T) {
 	})
 	// The new SUO rolls the template back to the original image.
 	box.Spec.Template.Spec.Containers[0].Image = "test:v1"
-	_, h := HashSandbox(box)
+	_, h := revision.HashPodTemplate(box.Spec.Template)
 	box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = h
 
 	// The old image was not pulled successfully, the Pod is not Ready yet, and the
@@ -2010,7 +2011,7 @@ func TestInplaceUpgradePatchTransientError(t *testing.T) {
 	box := newUpgradeTestSandbox(nil, &agentsv1alpha1.SandboxUpgradePolicy{
 		Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate,
 	})
-	_, h := HashSandbox(box)
+	_, h := revision.HashPodTemplate(box.Spec.Template)
 	box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = h
 	pod := newRunningPod() // label old-revision != target, image differs from template
 
@@ -2928,7 +2929,7 @@ func TestEnsureSandboxUpgraded_FullFlow(t *testing.T) {
 		f := &flow{initializer: &mockSandboxInitializer{}}
 		f.box = newUpgradeTestSandbox(lifecycle(), &agentsv1alpha1.SandboxUpgradePolicy{Type: policy})
 		f.box.UID = "full-flow-box"
-		_, h := HashSandbox(f.box)
+		_, h := revision.HashPodTemplate(f.box.Spec.Template)
 		f.box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = h
 		f.status = &agentsv1alpha1.SandboxStatus{
 			Phase:          agentsv1alpha1.SandboxUpgrading,

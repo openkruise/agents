@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 )
@@ -448,15 +449,7 @@ func TestHandleInPlaceUpdateCommon_QoSChangeRejected(t *testing.T) {
 		},
 	}
 
-	_, hashWithoutImageAndResource := HashSandbox(&agentsv1alpha1.Sandbox{
-		Spec: agentsv1alpha1.SandboxSpec{
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				Template: &corev1.PodTemplateSpec{
-					Spec: pod.Spec,
-				},
-			},
-		},
-	})
+	_, hashWithoutImageAndResource := revision.HashPodTemplate(&corev1.PodTemplateSpec{Spec: pod.Spec})
 
 	// Sandbox template resizes CPU to 500m/500m → with memory 128Mi/128Mi → all req==lim → Guaranteed
 	box := &agentsv1alpha1.Sandbox{
@@ -868,13 +861,7 @@ func TestHandleInPlaceUpdateCommon_ResizeInfeasibleFailFast(t *testing.T) {
 		},
 	}
 
-	_, hashWithoutImageAndResource := HashSandbox(&agentsv1alpha1.Sandbox{
-		Spec: agentsv1alpha1.SandboxSpec{
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				Template: &corev1.PodTemplateSpec{Spec: pod.Spec},
-			},
-		},
-	})
+	_, hashWithoutImageAndResource := revision.HashPodTemplate(&corev1.PodTemplateSpec{Spec: pod.Spec})
 
 	box := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
@@ -970,13 +957,7 @@ func TestHandleInPlaceUpdateCommon_TerminalFailureNotOverwritten(t *testing.T) {
 		},
 	}
 
-	_, hashWithoutImageAndResource := HashSandbox(&agentsv1alpha1.Sandbox{
-		Spec: agentsv1alpha1.SandboxSpec{
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				Template: &corev1.PodTemplateSpec{Spec: pod.Spec},
-			},
-		},
-	})
+	_, hashWithoutImageAndResource := revision.HashPodTemplate(&corev1.PodTemplateSpec{Spec: pod.Spec})
 
 	box := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1099,16 +1080,8 @@ func TestHandleInPlaceUpdateCommon_InitialState(t *testing.T) {
 // buildMatchingHashBox creates a sandbox with correct hash for the given podSpec
 // so that handleInPlaceUpdateCommon passes the hash-immutable-part check.
 func buildMatchingHashBox(name, ns string, podSpec corev1.PodSpec) *agentsv1alpha1.Sandbox {
-	tmpBox := &agentsv1alpha1.Sandbox{
-		Spec: agentsv1alpha1.SandboxSpec{
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				Template: &corev1.PodTemplateSpec{
-					Spec: podSpec,
-				},
-			},
-		},
-	}
-	_, hashImmutablePart := HashSandbox(tmpBox)
+	template := &corev1.PodTemplateSpec{Spec: podSpec}
+	_, hashImmutablePart := revision.HashPodTemplate(template)
 	return &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
@@ -1119,9 +1092,7 @@ func buildMatchingHashBox(name, ns string, podSpec corev1.PodSpec) *agentsv1alph
 		},
 		Spec: agentsv1alpha1.SandboxSpec{
 			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				Template: &corev1.PodTemplateSpec{
-					Spec: podSpec,
-				},
+				Template: template,
 			},
 		},
 	}
@@ -1712,7 +1683,7 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChange(t *testing.T) {
 	}
 
 	// Compute the new revision hash (includes labels)
-	hash, _ := HashSandbox(box)
+	hash, _ := revision.HashPodTemplate(box.Spec.Template)
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1826,7 +1797,7 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChangeWriteFailed(t *testing.T) {
 			podSpec := corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "nginx:latest"}}}
 			box := buildMatchingHashBox("test-sandbox", "default", podSpec)
 			box.Spec.Template.Labels = map[string]string{"app": "test-app"}
-			hash, _ := HashSandbox(box)
+			hash, _ := revision.HashPodTemplate(box.Spec.Template)
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "test-pod", Namespace: "default",
@@ -1922,7 +1893,7 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChangeWriteFailed(t *testing.T) {
 			require.False(t, done)
 			require.Empty(t, fakeRecorder.Events)
 			box.Spec.Template.Labels["app"] = "retry-app"
-			newStatus.UpdateRevision, _ = HashSandbox(box)
+			newStatus.UpdateRevision, _ = revision.HashPodTemplate(box.Spec.Template)
 			done, err = runClaimInplaceUpdate(t.Context(), handler, pod, box, newStatus)
 			require.ErrorIs(t, err, patchErr)
 			require.False(t, done)
@@ -1933,7 +1904,7 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChangeWriteFailed(t *testing.T) {
 			box.Status = *newStatus.DeepCopy()
 			newStatus = box.Status.DeepCopy()
 			box.Spec.Template.Labels["app"] = "next-app"
-			newStatus.UpdateRevision, _ = HashSandbox(box)
+			newStatus.UpdateRevision, _ = revision.HashPodTemplate(box.Spec.Template)
 			require.NotEqual(t, box.Status.UpdateRevision, newStatus.UpdateRevision)
 			utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 			done, err = runClaimInplaceUpdate(t.Context(), handler, pod, box, newStatus)

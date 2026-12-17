@@ -34,11 +34,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
-func TestHashSandbox(t *testing.T) {
+func TestHashPodTemplate(t *testing.T) {
 	tests := []struct {
 		name                              string
 		sandbox                           *agentsv1alpha1.Sandbox
@@ -225,28 +226,28 @@ func TestHashSandbox(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			hash, hashWithoutImageResources := HashSandbox(tt.sandbox)
+			hash, hashWithoutImageResources := revision.HashPodTemplate(tt.sandbox.Spec.Template)
 
 			// Verify both hashes are not empty
 			if hash == "" {
-				t.Errorf("HashSandbox() returned empty hash")
+				t.Errorf("HashPodTemplate() returned empty hash")
 			}
 			if hashWithoutImageResources == "" {
-				t.Errorf("HashSandbox() returned empty hashWithoutImageResources")
+				t.Errorf("HashPodTemplate() returned empty hashWithoutImageResources")
 			}
 
 			// Verify consistency - same input should always produce same output
-			hash2, hashWithoutImageResources2 := HashSandbox(tt.sandbox)
+			hash2, hashWithoutImageResources2 := revision.HashPodTemplate(tt.sandbox.Spec.Template)
 			if hash != hash2 {
-				t.Errorf("HashSandbox() is not consistent for hash: got %s, want %s", hash, hash2)
+				t.Errorf("HashPodTemplate() is not consistent for hash: got %s, want %s", hash, hash2)
 			}
 			if hashWithoutImageResources != hashWithoutImageResources2 {
-				t.Errorf("HashSandbox() is not consistent for hashWithoutImageResources: got %s, want %s", hashWithoutImageResources, hashWithoutImageResources2)
+				t.Errorf("HashPodTemplate() is not consistent for hashWithoutImageResources: got %s, want %s", hashWithoutImageResources, hashWithoutImageResources2)
 			}
 
 			// Validate that hashes have expected format (from HashData function)
 			if len(hash) < 5 || len(hashWithoutImageResources) < 5 { // Basic length check
-				t.Errorf("HashSandbox() returned hashes that are too short: %s, %s", hash, hashWithoutImageResources)
+				t.Errorf("HashPodTemplate() returned hashes that are too short: %s, %s", hash, hashWithoutImageResources)
 			}
 
 			// Check if the hashes should be different based on the presence of images/resources
@@ -263,7 +264,7 @@ func TestHashSandbox(t *testing.T) {
 	}
 }
 
-func TestHashSandboxWithNilTemplate(t *testing.T) {
+func TestHashPodTemplateWithNilTemplate(t *testing.T) {
 	sandbox := &agentsv1alpha1.Sandbox{
 		Spec: agentsv1alpha1.SandboxSpec{
 			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
@@ -272,7 +273,7 @@ func TestHashSandboxWithNilTemplate(t *testing.T) {
 		},
 	}
 
-	hash, hashWithoutImageResources := HashSandbox(sandbox)
+	hash, hashWithoutImageResources := revision.HashPodTemplate(sandbox.Spec.Template)
 	if hash != "" {
 		t.Fatalf("expected empty hash, got %q", hash)
 	}
@@ -281,7 +282,7 @@ func TestHashSandboxWithNilTemplate(t *testing.T) {
 	}
 }
 
-func TestHashSandboxWithDifferentImages(t *testing.T) {
+func TestHashPodTemplateWithDifferentImages(t *testing.T) {
 	// Test that changing only image results in different full hash but same hash without image/resources
 	sandbox1 := &agentsv1alpha1.Sandbox{
 		Spec: agentsv1alpha1.SandboxSpec{
@@ -317,8 +318,8 @@ func TestHashSandboxWithDifferentImages(t *testing.T) {
 		},
 	}
 
-	hash1, hashWithoutImageResources1 := HashSandbox(sandbox1)
-	hash2, hashWithoutImageResources2 := HashSandbox(sandbox2)
+	hash1, hashWithoutImageResources1 := revision.HashPodTemplate(sandbox1.Spec.Template)
+	hash2, hashWithoutImageResources2 := revision.HashPodTemplate(sandbox2.Spec.Template)
 
 	// Full hashes should be different because images are different
 	if hash1 == hash2 {
@@ -332,7 +333,7 @@ func TestHashSandboxWithDifferentImages(t *testing.T) {
 	}
 }
 
-func TestHashSandboxWithDifferentResources(t *testing.T) {
+func TestHashPodTemplateWithDifferentResources(t *testing.T) {
 	// Test that changing only resources results in different full hash but same hash without image/resources
 	sandbox1 := &agentsv1alpha1.Sandbox{
 		Spec: agentsv1alpha1.SandboxSpec{
@@ -380,8 +381,8 @@ func TestHashSandboxWithDifferentResources(t *testing.T) {
 		},
 	}
 
-	hash1, hashWithoutImageResources1 := HashSandbox(sandbox1)
-	hash2, hashWithoutImageResources2 := HashSandbox(sandbox2)
+	hash1, hashWithoutImageResources1 := revision.HashPodTemplate(sandbox1.Spec.Template)
+	hash2, hashWithoutImageResources2 := revision.HashPodTemplate(sandbox2.Spec.Template)
 
 	// Full hashes should be different because resources are different
 	if hash1 == hash2 {

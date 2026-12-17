@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 	corev1 "k8s.io/api/core/v1"
@@ -59,7 +60,7 @@ func validateInplaceUpdate(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) (*inpla
 	if pod.Labels[agentsv1alpha1.PodLabelTemplateHash] == "" {
 		return nil, inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "pod has no template-hash label and does not support in-place update", nil)
 	}
-	_, immutable := HashSandbox(box)
+	_, immutable := revision.HashPodTemplate(box.Spec.Template)
 	if recorded := box.Annotations[agentsv1alpha1.SandboxHashImmutablePart]; recorded != "" && recorded != immutable {
 		return nil, inplaceupdate.NewError(inplaceupdate.InplaceUpdateRejected, "", errImmutableTemplateMismatch)
 	}

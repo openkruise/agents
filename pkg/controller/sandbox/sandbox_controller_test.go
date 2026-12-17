@@ -51,6 +51,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
@@ -4523,7 +4524,7 @@ func TestCalculateStatus(t *testing.T) {
 		},
 		Status: agentsv1alpha1.SandboxStatus{UpdateRevision: "old-revision", ObservedGeneration: 1},
 	}
-	claimRevision, _ := core.HashSandbox(claimBox)
+	claimRevision, _ := revision.HashPodTemplate(claimBox.Spec.Template)
 	claimPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{agentsv1alpha1.PodLabelTemplateHash: claimRevision}},
 		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
@@ -5717,7 +5718,7 @@ func TestCalculateStatus(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Ensure pod has matching template hash to avoid false upgrade trigger
 			if tt.pod != nil && tt.initStatus != nil && tt.initStatus.Phase == agentsv1alpha1.SandboxRunning {
-				hash, _ := core.HashSandbox(tt.box)
+				hash, _ := revision.HashPodTemplate(tt.box.Spec.Template)
 				if tt.pod.Labels == nil {
 					tt.pod.Labels = map[string]string{}
 				}
@@ -5789,13 +5790,13 @@ func TestCalculateStatus_InstallerUpdateTrigger(t *testing.T) {
 				InstalledPatchVersion: installedVersion,
 			},
 		}
-		hash, _ := core.HashSandbox(box)
+		hash, _ := revision.HashPodTemplate(box.Spec.Template)
 		box.Status.UpdateRevision = hash
 		return box
 	}
 
 	newRunningPodFor := func(box *agentsv1alpha1.Sandbox) *corev1.Pod {
-		hash, _ := core.HashSandbox(box)
+		hash, _ := revision.HashPodTemplate(box.Spec.Template)
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "test-sandbox",
@@ -5982,7 +5983,7 @@ func TestCalculateStatus_InstallerUpdateResetFailedCondition(t *testing.T) {
 				LastTransitionTime: transitionTime,
 			}}
 		}
-		hash, _ := core.HashSandbox(box)
+		hash, _ := revision.HashPodTemplate(box.Spec.Template)
 		box.Status.UpdateRevision = hash
 		return box
 	}
@@ -7656,7 +7657,7 @@ func TestReconcile_InstallerUpdateDeadline(t *testing.T) {
 			if tt.pauseAfter > 0 {
 				sandbox.Spec.PauseTime = &metav1.Time{Time: start.Add(tt.pauseAfter)}
 			}
-			hash, _ := core.HashSandbox(sandbox)
+			hash, _ := revision.HashPodTemplate(sandbox.Spec.Template)
 			sandbox.Status.UpdateRevision = hash
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -7782,7 +7783,7 @@ func TestReconcile_ErrorPath_UpdatesSandboxStatus(t *testing.T) {
 	}
 
 	// Pre-compute hashImmutablePart and set it in the sandbox annotation so inplace update is permitted
-	_, hashImmutablePart := core.HashSandbox(sandbox)
+	_, hashImmutablePart := revision.HashPodTemplate(sandbox.Spec.Template)
 	sandbox.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = hashImmutablePart
 
 	// Pod with old hash label (different from computed) and old image to trigger inplace update patch
@@ -7896,7 +7897,7 @@ func TestReconcile_ErrorPath_StatusUpdateAlsoFails(t *testing.T) {
 		},
 	}
 
-	_, hashImmutablePart := core.HashSandbox(sandbox)
+	_, hashImmutablePart := revision.HashPodTemplate(sandbox.Spec.Template)
 	sandbox.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = hashImmutablePart
 
 	pod := &corev1.Pod{
@@ -8270,7 +8271,7 @@ func TestReconcile_StopPauseResumeFinalizer(t *testing.T) {
 				},
 				Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning},
 			}
-			hash, immutable := core.HashSandbox(box)
+			hash, immutable := revision.HashPodTemplate(box.Spec.Template)
 			box.Status.UpdateRevision = hash
 			box.Annotations = map[string]string{agentsv1alpha1.SandboxHashImmutablePart: immutable}
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: box.Namespace, Name: box.Name}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
@@ -8661,7 +8662,7 @@ func TestUpdateSandboxStatus_Upgrading_RevisionUnchanged_NoReset(t *testing.T) {
 	}
 
 	// Set box.Status.UpdateRevision to the same hash that calculateStatus will compute
-	hash, _ := core.HashSandbox(box)
+	hash, _ := revision.HashPodTemplate(box.Spec.Template)
 	box.Status.UpdateRevision = hash
 
 	initStatus := &agentsv1alpha1.SandboxStatus{
@@ -8776,7 +8777,7 @@ func TestUpdateSandboxStatus_Upgrading_RevisionChanged_ResumeFromFailedStep(t *t
 				},
 			}
 
-			hash, _ := core.HashSandbox(box)
+			hash, _ := revision.HashPodTemplate(box.Spec.Template)
 			if tt.pod != nil {
 				tt.pod = tt.pod.DeepCopy()
 				tt.pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = hash

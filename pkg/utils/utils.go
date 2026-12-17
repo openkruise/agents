@@ -18,7 +18,6 @@ package utils
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -129,15 +128,6 @@ func filterOutCondition(conditions []metav1.Condition, condType string) []metav1
 func DumpJson(o interface{}) string {
 	by, _ := json.Marshal(o)
 	return string(by)
-}
-
-func HashData(by []byte) string {
-	shaSum := sha256.Sum256(by)
-	hexStr := fmt.Sprintf("%x", shaSum)
-	if len(hexStr) > 9 {
-		hexStr = hexStr[:9]
-	}
-	return rand.SafeEncodeString(hexStr)
 }
 
 // RandStringN returns a random string of n lower-case alphanumeric characters.
