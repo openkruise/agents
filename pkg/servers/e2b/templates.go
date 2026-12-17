@@ -131,13 +131,13 @@ func (sc *Controller) GetTemplate(r *http.Request) (web.ApiResponse[*models.Temp
 	log.Info("will get template", "user", user.Name, "userID", user.ID, "templateID", templateID, "namespace", namespace)
 	// Legacy pool names that are not template names keep the existing lookup.
 	if catalogName, apiErr := templateName(templateID); apiErr == nil {
-		opts := sandboxmanager.ResolveTemplateBuildOptions{Namespace: sc.templateNamespace(user), Name: catalogName}
-		build, err := sc.manager.ResolveTemplateBuild(r.Context(), namespace, opts)
+		buildNamespace := sc.templateNamespace(user)
+		build, err := sc.manager.ResolveTemplateBuild(r.Context(), namespace, buildNamespace, catalogName)
 		if err != nil {
 			if errors.GetErrCode(err) == errors.ErrorUnavailable {
 				return response, &web.ApiError{Code: http.StatusInternalServerError, Message: msgTemplateCacheUnavailable}
 			}
-			return response, templateAPIError(r, opts.Namespace, catalogName, err)
+			return response, templateAPIError(r, buildNamespace, catalogName, err)
 		}
 		if build != nil {
 			if !build.ProjectionValid {

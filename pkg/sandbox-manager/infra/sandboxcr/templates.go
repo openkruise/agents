@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
@@ -121,10 +122,11 @@ func latestReservationTime(versions []v1alpha1.SandboxTemplate) time.Time {
 }
 
 func activeTemplateDraft(version *v1alpha1.SandboxTemplate) bool {
-	if version.DeletionTimestamp != nil || sandboxtemplate.IsSubmitted(version) {
-		return false
-	}
-	switch version.Status.Phase {
+	return version.DeletionTimestamp == nil && !sandboxtemplate.IsSubmitted(version) && isActiveDraftPhase(version.Status.Phase)
+}
+
+func isActiveDraftPhase(phase v1alpha1.SandboxTemplateBuildPhase) bool {
+	switch phase {
 	case "", v1alpha1.SandboxTemplatePhasePending, v1alpha1.SandboxTemplatePhaseInitializing:
 		return true
 	default:
@@ -140,7 +142,7 @@ func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTempla
 		}
 		alreadySubmitted := sandboxtemplate.IsSubmitted(version)
 		if !alreadySubmitted {
-			if !activeTemplateDraft(version) {
+			if !isActiveDraftPhase(version.Status.Phase) {
 				return managererrors.NewError(managererrors.ErrorConflict, "template build %s is not an active Draft (%s)", opts.BuildID, version.Status.Phase)
 			}
 			versions, err := i.listTemplateBuilds(ctx, version.Namespace, version.Labels[v1alpha1.LabelTemplateName])
@@ -229,29 +231,22 @@ func matchesReservedRuntimes(reserved []v1alpha1.RuntimeConfig, requested []stri
 // DeleteTemplateBuild requests foreground deletion of the selected Version.
 // Delivered Sandboxes and external SandboxSets are not owned by this Version.
 func (i *Infra) DeleteTemplateBuild(ctx context.Context, build infra.TemplateBuild) error {
-	key := client.ObjectKey{Namespace: build.Namespace, Name: build.BuildID}
-	c := i.Cache.GetClient()
-	err := retryBuildConflict(ctx, templateCacheBackoff, func(ctx context.Context) error {
-		version := &v1alpha1.SandboxTemplate{}
-		if err := c.Get(ctx, key, version); err != nil {
-			return client.IgnoreNotFound(err)
-		}
-		if string(version.UID) != build.UID {
-			return managererrors.NewError(managererrors.ErrorConflict, "template build %s was replaced", key.Name)
-		}
-		if version.DeletionTimestamp != nil {
+	if build.Deleting {
+		return nil // Deletion of this UID was already accepted.
+	}
+	version := &v1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: build.Namespace, Name: build.BuildID}}
+	uid := types.UID(build.UID)
+	err := i.Cache.GetClient().Delete(ctx, version, client.Preconditions{UID: &uid}, client.PropagationPolicy(metav1.DeletePropagationForeground))
+	if err != nil {
+		if apierrors.IsNotFound(err) {
 			return nil
 		}
-		preconditions := client.Preconditions{UID: &version.UID, ResourceVersion: &version.ResourceVersion}
-		if err := c.Delete(ctx, version, preconditions, client.PropagationPolicy(metav1.DeletePropagationForeground)); err != nil {
-			return client.IgnoreNotFound(err)
+		if apierrors.IsConflict(err) {
+			return managererrors.WrapError(managererrors.ErrorConflict, err, "delete template build %s: conflict deleting the selected Version", build.BuildID)
 		}
-		klog.FromContext(ctx).Info("template build deletion accepted", "operation", "delete", "namespace", version.Namespace, "template", version.Labels[v1alpha1.LabelTemplateName], "buildID", version.Name)
-		return nil
-	})
-	if err != nil {
-		return templateError(err, "delete template build %s", key.Name)
+		return templateError(err, "delete template build %s", build.BuildID)
 	}
+	klog.FromContext(ctx).Info("template build deletion accepted", "operation", "delete", "namespace", build.Namespace, "template", build.Name, "buildID", build.BuildID)
 	return nil
 }
 

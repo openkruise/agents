@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -51,13 +52,26 @@ func (i *Infra) PrepareBuildSandboxForUpload(ctx context.Context, namespace, nam
 	err := wait.ExponentialBackoffWithContext(ctx, templateCacheBackoff, func(ctx context.Context) (bool, error) {
 		var err error
 		versions, err = i.listTemplateBuilds(ctx, namespace, name)
-		return len(versions) > 0, err
+		if err != nil {
+			return false, err
+		}
+		// A rebuild's first probe may still see only previously submitted Builds.
+		latest := latestReservationTime(versions)
+		for index := range versions {
+			v := &versions[index]
+			if v.CreationTimestamp.Time.Equal(latest) && (v.DeletionTimestamp != nil || !sandboxtemplate.IsSubmitted(v)) {
+				return true, nil
+			}
+		}
+		return false, nil
 	})
 	if err != nil {
-		if ctx.Err() == nil && wait.Interrupted(err) {
+		if ctx.Err() != nil || !wait.Interrupted(err) {
+			return nil, templateError(err, "find upload Draft for template %s", name)
+		}
+		if len(versions) == 0 {
 			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", name)
 		}
-		return nil, templateError(err, "find upload Draft for template %s", name)
 	}
 
 	newest, err := selectTemplateUploadDraft(versions, name)
@@ -111,13 +125,6 @@ func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTem
 	if _, err := runtime.InitRuntime(ctx, box, runtimeconfig.InitRuntimeOptions{AccessToken: token}, state.read, rtOpts...); err != nil {
 		return nil, templateError(err, "initialize build sandbox %s", state.key.Name)
 	}
-	current, err := state.read(ctx)
-	if err != nil {
-		return nil, templateError(err, "revalidate build sandbox %s", state.key.Name)
-	}
-	if utils.GetAccessToken(current) != token {
-		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "runtime token of build %s has not converged", state.key.Name)
-	}
 	// A newer reservation may have arrived during runtime initialization.
 	// Recheck the active Draft before issuing the upload address.
 	versions, err := i.listTemplateBuilds(ctx, state.key.Namespace, state.templateName)
@@ -125,10 +132,16 @@ func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTem
 		return nil, err
 	}
 	active, err := selectTemplateUploadDraft(versions, state.templateName)
-	if err != nil {
-		return nil, err
-	}
-	if active.Name != state.key.Name || active.UID != state.buildUID {
+	if err != nil || active.Name != state.key.Name || active.UID != state.buildUID {
+		// Preserve NotFound for a removed or deleting reservation, even when a sibling exists.
+		if !slices.ContainsFunc(versions, func(v api.SandboxTemplate) bool {
+			return v.Name == state.key.Name && v.DeletionTimestamp == nil
+		}) {
+			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s not found", state.key.Name)
+		}
+		if err != nil {
+			return nil, err
+		}
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "build %s is no longer the active upload Draft", state.key.Name)
 	}
 	// Verify the execution identity from that same list observation.
@@ -138,6 +151,13 @@ func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTem
 	}
 	if identity["sandboxUID"] != string(state.sandboxUID) || identity["podUID"] != string(state.podUID) {
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "build upload identity changed")
+	}
+	current, err := state.readWorker(ctx, identity)
+	if err != nil {
+		return nil, templateError(err, "revalidate build sandbox %s", state.key.Name)
+	}
+	if utils.GetAccessToken(current) != token {
+		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "runtime token of build %s has not converged", state.key.Name)
 	}
 	return AsSandbox(current, i.Cache), nil
 }
@@ -158,11 +178,15 @@ type templateUploadSandbox struct {
 // materialized it yet. It fails with a conflict as soon as the recorded
 // execution identity or the owner reference stops matching.
 func (s *templateUploadSandbox) read(ctx context.Context) (*api.Sandbox, error) {
-	c := s.infra.Cache.GetClient()
-	version, identity, err := s.pinnedDraft(ctx)
+	_, identity, err := s.pinnedDraft(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return s.readWorker(ctx, identity)
+}
+
+func (s *templateUploadSandbox) readWorker(ctx context.Context, identity map[string]string) (*api.Sandbox, error) {
+	c := s.infra.Cache.GetClient()
 	box := &api.Sandbox{}
 	if err := c.Get(ctx, s.key, box); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -174,7 +198,7 @@ func (s *templateUploadSandbox) read(ctx context.Context) (*api.Sandbox, error) 
 		return nil, err
 	}
 	owner := sandboxtemplate.VersionOwnerReference(box)
-	if owner == nil || owner.UID != version.UID || box.DeletionTimestamp != nil {
+	if owner == nil || owner.UID != s.buildUID || box.DeletionTimestamp != nil {
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "build sandbox ownership changed or sandbox is deleting")
 	}
 	if uploadUIDChanged(s.sandboxUID, box.UID) || uploadUIDChanged(types.UID(identity["sandboxUID"]), box.UID) {
@@ -272,11 +296,14 @@ func uploadUIDChanged(recorded, current types.UID) bool {
 }
 
 func (s *templateUploadSandbox) pinnedDraft(ctx context.Context) (*api.SandboxTemplate, map[string]string, error) {
-	version, err := s.infra.getBuildVersion(ctx, s.key.Namespace, s.templateName, s.key.Name)
-	if err != nil {
-		return nil, nil, err
+	version := &api.SandboxTemplate{}
+	if err := s.infra.Cache.GetClient().Get(ctx, s.key, version); err != nil {
+		return nil, nil, templateError(err, "get template build %s", s.key.Name)
 	}
-	if version.UID != s.buildUID || !activeTemplateDraft(version) {
+	if version.Labels[api.LabelTemplateName] != s.templateName || version.DeletionTimestamp != nil {
+		return nil, nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s not found", s.key.Name)
+	}
+	if version.UID != s.buildUID || sandboxtemplate.IsSubmitted(version) || !isActiveDraftPhase(version.Status.Phase) {
 		return nil, nil, managererrors.NewError(managererrors.ErrorConflict, "build %s is no longer the reserved upload Draft", s.key.Name)
 	}
 	identity, err := parseUploadIdentity(version)

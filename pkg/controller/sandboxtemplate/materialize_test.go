@@ -58,7 +58,6 @@ func TestBuildCOPYCommand(t *testing.T) {
 			require.Equal(t, "root", command.User)
 			require.Equal(t, "/", command.Cwd)
 			require.Contains(t, command.Command, tt.want)
-			require.Contains(t, command.Command, "tar -xzf")
 			require.Contains(t, command.Command, "--keep-directory-symlink --no-overwrite-dir")
 			check := exec.Command("/bin/bash", "-n")
 			check.Stdin = strings.NewReader(command.Command)
@@ -125,17 +124,15 @@ func gnuTarBinary() string {
 	return ""
 }
 
-func writeCopyArchive(t *testing.T, archive string) {
+func writeUncompressedCopyArchive(t *testing.T, archive string) {
 	t.Helper()
 	file, err := os.Create(archive)
 	require.NoError(t, err)
-	compressed := gzip.NewWriter(file)
-	writer := tar.NewWriter(compressed)
+	writer := tar.NewWriter(file)
 	require.NoError(t, writer.WriteHeader(&tar.Header{Name: "tree/file", Mode: 0644, Size: 7}))
 	_, err = writer.Write([]byte("content"))
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
-	require.NoError(t, compressed.Close())
 	require.NoError(t, file.Close())
 }
 
@@ -247,7 +244,7 @@ func TestBuildCOPYOwnerNormalization(t *testing.T) {
 		t.Run(tt.user, func(t *testing.T) {
 			root := t.TempDir()
 			archive := filepath.Join(root, "archive.tar.gz")
-			writeCopyArchive(t, archive)
+			writeUncompressedCopyArchive(t, archive)
 			destination := filepath.Join(root, "destination")
 			hash := strings.Repeat("a", 64)
 			command := materializeCommand(&api.TemplateBuildCopy{FilesHash: hash, Src: "tree/file", Dest: destination, User: tt.user})

@@ -129,28 +129,17 @@ type TemplateEntry struct {
 	BuildCount  int
 }
 
-// ResolveTemplateBuildOptions identifies a template by logical name or pins an exact Build.
-type ResolveTemplateBuildOptions struct {
-	Namespace string
-	Name      string
-	BuildID   string
-}
-
 // ResolveTemplateBuild pins a Build ID or selects the latest-created Ready Build of a template name.
-func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, poolNamespace string, opts ResolveTemplateBuildOptions) (*infra.TemplateBuild, error) {
+func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, poolNamespace, namespace, ref string) (*infra.TemplateBuild, error) {
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
 	var build *infra.TemplateBuild
 	var err error
-	if templateBuildIDPattern.MatchString(opts.Name) {
-		build, err = m.infra.FindReadyTemplateBuild(ctx, opts.Namespace, opts.Name)
+	if templateBuildIDPattern.MatchString(ref) {
+		build, err = m.infra.FindReadyTemplateBuild(ctx, namespace, ref)
 	}
 	if build == nil && err == nil {
-		if opts.BuildID != "" {
-			build, err = m.infra.FindReadyTemplateBuild(ctx, opts.Namespace, opts.BuildID)
-		} else {
-			build, err = m.resolveNamedTemplateBuild(ctx, opts.Namespace, opts.Name)
-		}
+		build, err = m.resolveNamedTemplateBuild(ctx, namespace, ref)
 	}
 	if err != nil && managererrors.GetErrCode(err) != managererrors.ErrorNotFound {
 		return nil, err
@@ -158,7 +147,7 @@ func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, poolNamespace
 	if build == nil && err == nil {
 		return nil, nil
 	}
-	if _, lookupErr := m.checkTemplateNameConflict(ctx, poolNamespace, opts.Name); lookupErr != nil {
+	if _, lookupErr := m.checkTemplateNameConflict(ctx, poolNamespace, ref); lookupErr != nil {
 		return nil, lookupErr
 	}
 	return build, err

@@ -488,8 +488,8 @@ of this state lives on the Version itself; nothing is kept elsewhere.
   execution result.
 - **Who owns the annotations.** The owning use cases and the controller.
   They are not public protocol parameters. Submission and execution
-  identity updates use optimistic locking. Deletion uses UID and
-  resource-version preconditions. Execution identities live on each Version,
+  identity updates use optimistic locking. Explicit deletion targets the
+  selected UID. Draft expiry also checks the resource version. Execution identities live on each Version,
   never in a shared name record.
 
 ### Draft and Build States
@@ -726,7 +726,7 @@ Content-Type: application/json
 | fromImage | Required and nonempty as a valid image reference. The caller's tag or digest is preserved without registry access. Only public, unauthenticated references are supported in this period. The business image must keep running. |
 | fromTemplate | Planned future work. Requests are rejected until it is implemented. |
 | fromImageRegistry | Unsupported. Private registries are not addressed through the submit request; the deferred extension path is `imagePullSecrets` on the Version Pod template. |
-| WORKDIR | Updates the working-directory cursor. A relative path resolves from the cursor's previous value. |
+| WORKDIR | Sets the working directory for subsequent steps. The path must be absolute. |
 | USER | Updates the execution user cursor. |
 | ENV | Updates the environment cursor. Expansion counts against the total recipe budget. |
 | RUN | Appends one command with the current user/cwd/env. |
@@ -1062,8 +1062,9 @@ name is a batch of per-Version cleanups over a snapshot of the group.
    Only the target Version and its children are cleaned; sibling
    Versions are retained.
 3. DELETE T selects the existing Version UID set from the informer and
-   requests foreground deletion of each selected Version using UID and
-   resource-version preconditions. There is no reverse-reference scan,
+   requests foreground deletion of each selected UID directly. Concurrent
+   status or annotation updates do not invalidate the request. A same-name
+   replacement is protected by the UID precondition. There is no reverse-reference scan,
    pre-delete annotation, or deletion rollback. Delivered Sandboxes and
    external SandboxSets have independent lifecycles: their references do
    not prevent deletion, and they are not deleted with the Version.
@@ -1270,7 +1271,7 @@ images are approved before the actual-environment run.
 - Reference blocking, including existing recovery records.
 - Cleanup by owner and target identity rather than historical
   SandboxUID.
-- Confirmed foreground DELETE with UID/resource-version preconditions.
+- Confirmed foreground DELETE with the selected UID, including after a status or annotation change.
 - Empty informer List not proving deletion.
 - Retained artifacts and temporary-Sandbox cleanup.
 

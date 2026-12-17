@@ -134,9 +134,7 @@ func (sc *Controller) resolveCreateSource(ctx context.Context, user *models.Crea
 	log := klog.FromContext(ctx)
 	log.Info("create sandbox request received", "templateID", templateID, "namespace", namespace)
 	// Resolve Builds first so a legacy lookup cannot win a race against a name conflict.
-	build, err := sc.manager.ResolveTemplateBuild(ctx, namespace, sandboxmanager.ResolveTemplateBuildOptions{
-		Namespace: sc.templateNamespace(user), Name: strings.TrimSuffix(templateID, ":default"),
-	})
+	build, err := sc.manager.ResolveTemplateBuild(ctx, namespace, sc.templateNamespace(user), strings.TrimSuffix(templateID, ":default"))
 	if err != nil {
 		return "", nil, mapInfraErrorToApiError(err)
 	}

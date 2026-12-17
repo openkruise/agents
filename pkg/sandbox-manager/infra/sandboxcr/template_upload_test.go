@@ -111,6 +111,33 @@ func TestSelectTemplateUploadDraft(t *testing.T) {
 	}
 }
 
+func TestTemplateUploadAfterReadyBuild(t *testing.T) {
+	i, c := NewTestInfra(t)
+	draft, box, pod := uploadTestObjects()
+	previous := readyBuildVersion()
+	previous.Name, previous.UID = "previous", "previous-uid"
+	previous.CreationTimestamp.Time = draft.CreationTimestamp.Add(-time.Minute)
+	createBuildObject(t, c, previous)
+
+	_, err := i.PrepareBuildSandboxForUpload(t.Context(), previous.Namespace, "app", "test-token")
+	require.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
+
+	box.Annotations[api.AnnotationRuntimeURL], _ = testutils.NewInitRecorder(t, nil)
+	createUploadTestObjects(t, c, draft, box, pod)
+	first := true
+	i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if first {
+			first = false
+			list.(*api.SandboxTemplateList).Items = []api.SandboxTemplate{*previous}
+			return nil
+		}
+		return c.List(ctx, list, opts...)
+	}})
+	worker, err := i.PrepareBuildSandboxForUpload(t.Context(), draft.Namespace, "app", "test-token")
+	require.NoError(t, err)
+	require.Equal(t, draft.Name, worker.GetName())
+}
+
 // changeDuringUpload simulates a controller or client changing the Draft while
 // the runtime processes /init. Load the current revision after identity binding.
 func changeDuringUpload(ctx context.Context, c client.Client, v *api.SandboxTemplate, podKey client.ObjectKey, change string) error {
@@ -157,6 +184,8 @@ func changeDuringUpload(ctx context.Context, c client.Client, v *api.SandboxTemp
 			return err
 		}
 		switch change {
+		case "remove":
+			return c.Delete(ctx, current)
 		case "submit":
 			current.Spec.Template.Spec.Containers[0].Image = "busybox:1.37"
 		case "failed":
@@ -226,6 +255,7 @@ func TestTemplateUploadInitialize(t *testing.T) {
 		{name: "post init pod replacement", mutate: bindNamedPod, afterInit: "pod", code: managererrors.ErrorConflict},
 		{name: "post init pod owner changed", afterInit: "pod-owner", code: managererrors.ErrorConflict},
 		{name: "post init sandbox replacement", afterInit: "sandbox", code: managererrors.ErrorConflict},
+		{name: "post init Draft removed", afterInit: "remove", code: managererrors.ErrorNotFound},
 		{name: "post init submission", afterInit: "submit", code: managererrors.ErrorConflict},
 		{name: "draft failed during init", afterInit: "failed", code: managererrors.ErrorConflict},
 		{name: "newer reservation during init", afterInit: "newer", code: managererrors.ErrorConflict},
@@ -370,6 +400,14 @@ func TestTemplateUploadCancellationAndIdentity(t *testing.T) {
 			}
 			if tt.missingVersion {
 				require.NoError(t, c.Delete(t.Context(), v))
+				reads := 0
+				i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*api.SandboxTemplate); ok {
+						reads++
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}})
+				t.Cleanup(func() { assert.Equal(t, 1, reads, "an observed Draft must not wait for propagation again") })
 			}
 			if tt.replacedPod {
 				i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{

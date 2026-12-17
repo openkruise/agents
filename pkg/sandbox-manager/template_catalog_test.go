@@ -120,28 +120,24 @@ func TestDeleteCatalogTemplateDecisionAndUIDGuard(t *testing.T) {
 	// report a conflict instead of falling back to the legacy pool.
 	pool := &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Namespace: "pools", Name: "app"}}
 	require.NoError(t, c.Create(t.Context(), pool))
-	_, err = m.ResolveTemplateBuild(t.Context(), pool.Namespace, ResolveTemplateBuildOptions{Namespace: v.Namespace, Name: pool.Name})
+	_, err = m.ResolveTemplateBuild(t.Context(), pool.Namespace, v.Namespace, pool.Name)
 	assert.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
 	handled, err := m.DeleteCatalogTemplate(t.Context(), pool.Namespace, v.Namespace, pool.Name)
 	assert.True(t, handled)
 	assert.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
 	require.NoError(t, c.Delete(t.Context(), pool))
 
-	// The selected UID is stale by the time the delete reads the object.
-	interceptCatalogClient(m, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-		if err := c.List(ctx, list, opts...); err != nil {
-			return err
-		}
-		if versions, ok := list.(*v1alpha1.SandboxTemplateList); ok {
-			require.Len(t, versions.Items, 1)
-			versions.Items[0].UID = "previous-uid"
-		}
-		return nil
+	// A replacement at the selected key causes the API server to reject the UID precondition.
+	interceptCatalogClient(m, interceptor.Funcs{Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+		options := (&client.DeleteOptions{}).ApplyOptions(opts)
+		require.NotNil(t, options.Preconditions)
+		require.Equal(t, &v.UID, options.Preconditions.UID)
+		return apierrors.NewConflict(schema.GroupResource{Resource: "sandboxtemplates"}, obj.GetName(), errors.New("UID mismatch"))
 	}})
 	handled, err = m.DeleteCatalogTemplate(t.Context(), "pools", v.Namespace, "app")
 	assert.True(t, handled)
 	assert.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
-	assert.ErrorContains(t, err, "replaced")
+	assert.ErrorContains(t, err, v.Name)
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
 	assert.Nil(t, v.DeletionTimestamp)
 }
@@ -178,11 +174,11 @@ func TestTemplateCatalogReadErrors(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, entries)
 	for _, name := range []string{"app", "st-01234567890123456789"} {
-		build, err := m.ResolveTemplateBuild(ctx, "", ResolveTemplateBuildOptions{Namespace: "sandbox-system", Name: name})
+		build, err := m.ResolveTemplateBuild(ctx, "", "sandbox-system", name)
 		require.NoError(t, err)
 		assert.Nil(t, build)
 		assert.Zero(t, reads)
-		_, err = m.ResolveTemplateBuild(ctx, "pools", ResolveTemplateBuildOptions{Namespace: "builds", Name: name})
+		_, err = m.ResolveTemplateBuild(ctx, "pools", "builds", name)
 		check(err)
 	}
 	_, err = m.ListTemplateCatalog(ctx, "builds")
@@ -244,7 +240,7 @@ func TestTemplateCatalogSelection(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, &entries[0], detail, "list and detail must pick the same default and latest Build")
 			if tt.older == ready || (tt.newer == ready && !tt.deleting) {
-				build, err := m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: "team-a", Name: "app"})
+				build, err := m.ResolveTemplateBuild(t.Context(), "pools", "team-a", "app")
 				require.NoError(t, err)
 				require.NotNil(t, build)
 				assert.Equal(t, tt.want, build.BuildID)
@@ -260,13 +256,12 @@ func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
 	const pin = "st-11111111111111111111"
 	pending := func(v *v1alpha1.SandboxTemplate) { v.Status.Phase = v1alpha1.SandboxTemplatePhasePending }
 	for _, tt := range []struct {
-		name, template, buildID string
-		vanished                bool
-		mutate                  func(*v1alpha1.SandboxTemplate)
+		name, template string
+		vanished       bool
+		mutate         func(*v1alpha1.SandboxTemplate)
 	}{
 		{name: "named", template: "app"},
 		{name: "Build-shaped name", template: pin},
-		{name: "explicit Build ID", template: "app", buildID: pin},
 		{name: "unready exact Build ID", template: pin, mutate: pending},
 		{name: "selected Build no longer Ready", template: "app", mutate: pending},
 		{name: "selected Build disappeared", template: "app", vanished: true},
@@ -304,10 +299,9 @@ func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
 					return err
 				},
 			})
-			opts := ResolveTemplateBuildOptions{Namespace: winner.Namespace, Name: tt.template, BuildID: tt.buildID}
-			build, err := m.ResolveTemplateBuild(t.Context(), "pools", opts)
+			build, err := m.ResolveTemplateBuild(t.Context(), "pools", winner.Namespace, tt.template)
 			assert.Equal(t, 1, gets)
-			if tt.template == pin || tt.buildID != "" {
+			if tt.template == pin {
 				assert.Zero(t, lists)
 			} else {
 				assert.Equal(t, 1, lists)
@@ -335,7 +329,7 @@ func TestTemplateCatalogExistenceAndDetails(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, all, 2, "same logical name in different namespaces must not merge")
 	// An absent exact ID falls through to the logical name.
-	build, err := m.ResolveTemplateBuild(t.Context(), "pools", ResolveTemplateBuildOptions{Namespace: "team-a", Name: name})
+	build, err := m.ResolveTemplateBuild(t.Context(), "pools", "team-a", name)
 	require.NoError(t, err)
 	require.NotNil(t, build)
 	assert.Equal(t, "st-00000000000000000000", build.BuildID)

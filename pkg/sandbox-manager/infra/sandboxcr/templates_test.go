@@ -247,76 +247,79 @@ func draftVersion(name string, created int64) *v1alpha1.SandboxTemplate {
 
 func TestCatalogDeletePreconditions(t *testing.T) {
 	unavailable := errors.New("transport unavailable")
-	notFound := apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxtemplates"}, "build")
 	for _, tt := range []struct {
-		name                     string
-		replace, deleting, stale bool
-		getErr, deleteErr        error
-		code                     managererrors.ErrorCode
-		calls                    int
+		name                                          string
+		missing, replaced, deleting, observedDeleting bool
+		deleteErr                                     error
+		code                                          managererrors.ErrorCode
 	}{
-		{name: "foreground UID RV", calls: 1},
-		{name: "replacement never deleted", replace: true, code: managererrors.ErrorConflict},
-		{name: "already deleting", deleting: true},
-		{name: "already absent", getErr: notFound},
-		{name: "gone before delete", deleteErr: notFound, calls: 1},
-		{name: "read failure", getErr: unavailable, code: managererrors.ErrorUnavailable},
-		{name: "delete failure", deleteErr: unavailable, code: managererrors.ErrorUnavailable, calls: 1},
-		{name: "RV race retries", stale: true, calls: 2},
+		{name: "metadata changed since selection"},
+		{name: "same name replacement", replaced: true, code: managererrors.ErrorConflict},
+		{name: "deletion started after selection", deleting: true},
+		{name: "already deleting at selection", deleting: true, observedDeleting: true},
+		{name: "already absent", missing: true},
+		{name: "delete failure", deleteErr: unavailable, code: managererrors.ErrorUnavailable},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			i, c := NewTestInfra(t)
 			v := readyBuildVersion()
 			v.Finalizers = []string{"keep"}
-			require.NoError(t, c.Create(t.Context(), v))
 			build := templateBuildFromVersion(v)
-			if tt.replace {
-				build.UID = "previous-uid"
+			if tt.replaced {
+				v.UID = "replacement"
 			}
-			if tt.deleting {
-				require.NoError(t, c.Delete(t.Context(), v))
+			if !tt.missing {
+				require.NoError(t, c.Create(t.Context(), v))
+				v.Annotations = map[string]string{"concurrent": "preserved"}
+				require.NoError(t, c.Update(t.Context(), v))
+				if tt.deleting {
+					require.NoError(t, c.Delete(t.Context(), v))
+					if tt.observedDeleting {
+						require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
+						build = templateBuildFromVersion(v)
+					}
+				}
 			}
 			calls := 0
 			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if tt.getErr != nil {
-						return tt.getErr
-					}
-					return c.Get(ctx, key, obj, opts...)
+				Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+					return errors.New("explicit delete must use the selected UID directly")
 				},
 				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					calls++
 					options := (&client.DeleteOptions{}).ApplyOptions(opts)
-					require.Equal(t, &metav1.Preconditions{UID: ptr.To(obj.GetUID()), ResourceVersion: ptr.To(obj.GetResourceVersion())}, options.Preconditions)
+					require.Equal(t, client.ObjectKeyFromObject(v), client.ObjectKeyFromObject(obj))
+					require.Equal(t, &metav1.Preconditions{UID: ptr.To(types.UID(build.UID))}, options.Preconditions)
 					require.Equal(t, ptr.To(metav1.DeletePropagationForeground), options.PropagationPolicy)
+					// The fake client only implements RV preconditions; simulate the API server's UID check.
+					if *options.Preconditions.UID != v.UID {
+						return apierrors.NewConflict(schema.GroupResource{Resource: "sandboxtemplates"}, v.Name, errors.New("UID mismatch"))
+					}
 					if tt.deleteErr != nil {
 						return tt.deleteErr
-					}
-					if tt.stale && calls == 1 {
-						v.Annotations = map[string]string{"concurrent": "preserved"}
-						require.NoError(t, c.Update(ctx, v))
-						return apierrors.NewConflict(schema.GroupResource{Resource: "sandboxtemplates"}, v.Name, errors.New("stale RV"))
 					}
 					return c.Delete(ctx, obj, opts...)
 				},
 			})
 			err := i.DeleteTemplateBuild(t.Context(), build)
-			assert.Equal(t, tt.calls, calls)
+			if tt.observedDeleting {
+				require.Zero(t, calls)
+			} else {
+				require.Equal(t, 1, calls)
+			}
 			if tt.code == "" {
 				require.NoError(t, err)
 			} else {
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 				assert.ErrorContains(t, err, build.BuildID)
-				if tt.code == managererrors.ErrorUnavailable {
-					assert.ErrorIs(t, err, unavailable)
+				if tt.deleteErr != nil {
+					assert.ErrorIs(t, err, tt.deleteErr)
 				}
 			}
-			var stored v1alpha1.SandboxTemplate
-			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), &stored))
-			assert.Equal(t, []string{"keep"}, stored.Finalizers)
-			assert.Equal(t, tt.deleting || (tt.calls > 0 && tt.deleteErr == nil), stored.DeletionTimestamp != nil)
-			if tt.stale {
-				assert.Equal(t, "preserved", stored.Annotations["concurrent"])
+			if !tt.missing {
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
+				assert.Equal(t, tt.code == "", v.DeletionTimestamp != nil)
+				assert.Equal(t, "preserved", v.Annotations["concurrent"])
 			}
 		})
 	}
