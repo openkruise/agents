@@ -96,6 +96,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 		current          bool
 		patchRetry       bool
 		lostPublication  bool
+		lostStatus       bool
 		readFailure      bool
 		delayedClaim     bool
 		redaction        bool
@@ -122,6 +123,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 		{name: "snapshot resume with preserved signal only records the new Pod", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "sandbox-uid"},
 		{name: "published delivery recovers forbidden accounting next round", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "sandbox-uid", patchRetry: true},
 		{name: "replay lost publication response waits across rounds then records", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, lostPublication: true},
+		{name: "replay does not repeat init when publication and status responses are lost", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, lostPublication: true, lostStatus: true},
 		{name: "signal read failure cannot erase unknown publication across rounds", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, lostPublication: true, readFailure: true},
 		{name: "redaction pending forbidden signal body", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, pending: true, fail: true, redaction: true},
 		{name: "redaction pending signal query transport error", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, pending: true, signalQueryError: true, redaction: true},
@@ -473,6 +475,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(persisted), box))
 				status = box.Status.DeepCopy()
 			}
+			initialStatus := status.DeepCopy()
 			err = run()
 			if tt.rawError || tt.prepareFailure {
 				require.Error(t, err)
@@ -624,6 +627,21 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				assert.Equal(t, utilruntime.ErrStartupPublicationUncertain.Error(), condition.Message)
 				firstRound := []string{"GET /files", "POST /init", "prepare", "POST /files", "POST /files", "POST /files", "commit", "GET /files"}
 				assertCalls(firstRound)
+				if tt.lostStatus {
+					// Rebuild from persisted metadata and the replacement Pod, but
+					// discard the status returned by the first reconcile.
+					resumed := &agentsv1alpha1.Sandbox{}
+					require.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(box), resumed))
+					request, err := utilruntime.GetInitRuntimeRequest(resumed)
+					require.NoError(t, err)
+					require.NotNil(t, request)
+					require.Equal(t, "old-uid", request.StartupPodUID)
+					box, status = resumed, initialStatus
+					initializer = &defaultSandboxInitializer{client: cli, apiReader: cli, recorder: recorder}
+					require.NoError(t, run())
+					assertCalls(append(firstRound, "GET /files"))
+					return
+				}
 				assert.Empty(t, apiCalls, "unconfirmed publication must not account delivery")
 				nextRound()
 				expectedCalls := append([]string{}, firstRound...)
