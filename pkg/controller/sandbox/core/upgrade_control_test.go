@@ -1366,9 +1366,10 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 			expectMessage: "cannot deliver in-place update: timeout",
 		},
 		{
-			name: "inplace forbidden write reports each failure with original details",
+			name: "inplace forbidden write reports new failures with original details",
 			box:  newInplaceBox(), pod: newRunningPod(), initStatus: metav1.ConditionFalse,
 			patchErrors: []error{
+				apierrors.NewForbidden(corev1.Resource("pods"), "test-sandbox", fmt.Errorf("PodSpec diff at resourceVersion=101")),
 				apierrors.NewForbidden(corev1.Resource("pods"), "test-sandbox", fmt.Errorf("PodSpec diff at resourceVersion=101")),
 				apierrors.NewForbidden(corev1.Resource("pods"), "test-sandbox", fmt.Errorf("PodSpec diff at resourceVersion=202")),
 			},
@@ -1843,31 +1844,33 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 					}
 				}
 				require.Empty(t, recorder.Events)
-				// Persist the current status, then re-enter the same target with different dynamic error details.
-				previousStatus := newStatus.DeepCopy()
-				tt.box.Status = *previousStatus.DeepCopy()
-				err := ctrl.EnsureSandboxUpgraded(t.Context(), args)
-				if tt.expectErr {
-					require.ErrorIs(t, err, tt.patchErrors[1])
-				} else {
-					require.NoError(t, err)
-				}
-				require.Equal(t, 2, patchAttempts)
-				expectedStatus := previousStatus.DeepCopy()
-				if !tt.expectErr {
-					expectedMessage = utils.TruncateConditionMessage("cannot deliver in-place update: " + tt.patchErrors[1].Error())
-					utils.GetSandboxCondition(expectedStatus, string(agentsv1alpha1.SandboxConditionUpgrading)).Message = expectedMessage
-				}
-				require.Equal(t, expectedStatus, newStatus)
-				if !tt.expectErr {
-					select {
-					case event := <-recorder.Events:
-						require.Equal(t, "Warning "+agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed+" "+expectedMessage, event)
-					default:
-						t.Fatal("every terminal write failure must emit a Warning event")
+				// Persist the current status before retrying the same target.
+				for i, patchErr := range tt.patchErrors[1:] {
+					previousStatus := newStatus.DeepCopy()
+					tt.box.Status = *previousStatus.DeepCopy()
+					err := ctrl.EnsureSandboxUpgraded(t.Context(), args)
+					if tt.expectErr {
+						require.ErrorIs(t, err, patchErr)
+					} else {
+						require.NoError(t, err)
 					}
+					require.Equal(t, i+2, patchAttempts)
+					if !tt.expectErr {
+						previousMessage := expectedMessage
+						expectedMessage = utils.TruncateConditionMessage("cannot deliver in-place update: " + patchErr.Error())
+						utils.GetSandboxCondition(previousStatus, string(agentsv1alpha1.SandboxConditionUpgrading)).Message = expectedMessage
+						if expectedMessage != previousMessage {
+							select {
+							case event := <-recorder.Events:
+								require.Equal(t, "Warning "+agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed+" "+expectedMessage, event)
+							default:
+								t.Fatal("a changed terminal write failure must emit a Warning event")
+							}
+						}
+					}
+					require.Equal(t, previousStatus, newStatus)
+					require.Empty(t, recorder.Events)
 				}
-				require.Empty(t, recorder.Events)
 				require.Zero(t, initializer.called)
 				require.Zero(t, postCalls)
 				stored := &corev1.Pod{}

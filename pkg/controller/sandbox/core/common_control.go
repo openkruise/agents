@@ -633,16 +633,19 @@ func (r *commonControl) handleInplaceUpdateSandbox(ctx context.Context, args Ens
 		return true, nil
 
 	case inplaceUpdateStepFailed:
-		logger.Info("in-place update failed", "sandbox", klog.KObj(box), "error", err.Error())
-		msg := err.Error()
-		r.recorder.Eventf(box, corev1.EventTypeWarning, "InplaceUpdateFailed", "%s", msg)
-		msg = utils.TruncateConditionMessage(msg)
+		failureMessage := err.Error()
+		logger.Info("in-place update failed", "sandbox", klog.KObj(box), "error", failureMessage)
+		msg := utils.TruncateConditionMessage(failureMessage)
 		reason := agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected
 		switch {
 		case errors.Is(err, errImmutableTemplateMismatch):
 			reason = agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch
 		case inplaceupdate.ClassifyError(err) == inplaceupdate.InplaceUpdateUnsupportedResize:
 			reason = agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize
+		}
+		previous := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+		if previous == nil || previous.Status != metav1.ConditionFalse || previous.Reason != reason || previous.Message != msg {
+			r.recorder.Eventf(box, corev1.EventTypeWarning, "InplaceUpdateFailed", "%s", failureMessage)
 		}
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: metav1.ConditionFalse,

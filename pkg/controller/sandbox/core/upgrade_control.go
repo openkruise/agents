@@ -532,12 +532,17 @@ func (r *UpgradeControl) performInplaceUpgrade(ctx context.Context, args EnsureF
 
 	case inplaceUpdateStepFailed:
 		logger.Error(err, "In-place UpgradePod step failed")
+		msg := utils.TruncateConditionMessage(err.Error())
+		reason := agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed
+		report := upgradeCond.Status != metav1.ConditionFalse || upgradeCond.Reason != reason || upgradeCond.Message != msg
 		upgradeCond.Status = metav1.ConditionFalse
-		upgradeCond.Reason = agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed
-		upgradeCond.Message = utils.TruncateConditionMessage(err.Error())
+		upgradeCond.Reason = reason
+		upgradeCond.Message = msg
 		upgradeCond.ObservedGeneration = box.Generation
 		utils.SetSandboxCondition(newStatus, *upgradeCond)
-		r.recordUpgradeEvent(box, corev1.EventTypeWarning, EventUpgradePodFailed, "%s", upgradeCond.Message)
+		if report {
+			r.recordUpgradeEvent(box, corev1.EventTypeWarning, EventUpgradePodFailed, "%s", msg)
+		}
 		return false, nil
 
 	case inplaceUpdateStepInProgress:

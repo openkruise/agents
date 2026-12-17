@@ -1290,10 +1290,14 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 					name: "existing Pod becomes unready", kubelet: podReady(false),
 					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, wantMessage: msgImmutable,
 					wantReady: metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
-					wantEvent: true,
 				},
 				{
 					name: "existing Pod recovers while the target is still rejected", kubelet: podReady(true),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, wantMessage: msgImmutable,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+				{
+					name: "new target reports the same rejection again", target: setLabel("tier", "gold"),
 					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, wantMessage: msgImmutable,
 					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
 					wantEvent: true,
