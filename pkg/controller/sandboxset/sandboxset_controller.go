@@ -543,6 +543,22 @@ func (r *Reconciler) groupAllSandboxes(ctx context.Context, sbs *agentsv1alpha1.
 		}
 		debugLog.Info("sandbox is grouped", "state", state, "reason", reason)
 	}
+	// A fast claim can remove ownership before the List observes a successful create.
+	for _, name := range scaleUpExpectation.GetExpectations(controllerKey)[expectations.Create].List() {
+		if _, exists := observed[name]; exists {
+			continue
+		}
+		var sbx agentsv1alpha1.Sandbox
+		if err := r.Get(ctx, client.ObjectKey{Namespace: sbs.Namespace, Name: name}, &sbx); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return GroupedSandboxes{}, fmt.Errorf("get expected Sandbox %s/%s: %w", sbs.Namespace, name, err)
+		}
+		if owner := metav1.GetControllerOf(&sbx); owner == nil || owner.UID != sbs.UID {
+			scaleUpExpectation.ObserveScale(controllerKey, expectations.Create, name)
+		}
+	}
 	for _, name := range scaleDownExpectation.GetExpectations(controllerKey)[expectations.Delete].List() {
 		if _, exists := observed[name]; !exists {
 			scaleDownExpectation.ObserveScale(controllerKey, expectations.Delete, name)
