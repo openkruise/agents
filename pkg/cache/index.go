@@ -30,6 +30,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
 // Index name constants
@@ -59,6 +60,16 @@ type IndexFunc struct {
 	// skipped if the GVK is reliably absent from API server discovery (e.g.
 	// the corresponding CRD is not installed).
 	OptionalGVK schema.GroupVersionKind
+}
+
+// SandboxManagerTemplateIndex is registered only on the sandbox-manager's
+// cache. The controller already registers it through RegisterFieldIndexes.
+func SandboxManagerTemplateIndex() IndexFunc {
+	return IndexFunc{
+		Obj:       &agentsv1alpha1.SandboxTemplate{},
+		FieldName: fieldindex.IndexNameForTemplateName,
+		Extract:   fieldindex.TemplateNameIndexFunc,
+	}
 }
 
 // GetIndexFuncs defines the shared indexes for AddIndexesToCache and NewTestCache.

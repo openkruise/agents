@@ -147,8 +147,6 @@ type Options struct {
 	Template string `json:"template"`
 	// PrepareNewSandbox supplies a new sandbox instead of selecting from a pool.
 	PrepareNewSandbox func(context.Context) (*Sandbox, error) `json:"-"`
-	// CheckSource revalidates the source around creation, when required by the backend.
-	CheckSource func(context.Context) error `json:"-"`
 	// CandidateCounts is the maximum number of available sandboxes to select from the cache
 	CandidateCounts int               `json:"candidateCounts"`
 	Admission       *SandboxAdmission `json:"-"`

@@ -380,10 +380,6 @@ func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opt
 		})
 	}
 	if lockType == LockTypeCreate {
-		// A refused pre-create check keeps its own retry classification.
-		if errors.Is(err, errSandboxCreateNotAttempted) {
-			return err
-		}
 		return ClassifyCreateError(err, "failed to lock sandbox via create")
 	}
 	if conflict {
@@ -396,11 +392,6 @@ func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opt
 func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType, opts Options,
 	cache infracache.Provider, metrics *Metrics) error {
 	log := klog.FromContext(ctx)
-	if opts.CheckSource != nil {
-		if err := opts.CheckSource(ctx); err != nil {
-			return err
-		}
-	}
 
 	if lockType == LockTypeCreate || lockType == LockTypeSpeculate || opts.InplaceUpdate != nil {
 		log.Info("should wait for sandbox ready", "inplaceUpdate", opts.InplaceUpdate != nil)
@@ -1184,11 +1175,6 @@ func performLockSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, op
 	var updated *v1alpha1.Sandbox
 	var err error
 	if lockType == LockTypeCreate {
-		if opts.CheckSource != nil {
-			if err := opts.CheckSource(ctx); err != nil {
-				return MarkSandboxCreateNotAttempted(err)
-			}
-		}
 		log.Info("locking new sandbox via create", "sandbox", klog.KObj(sbx.Sandbox))
 		updated, err = DefaultCreateSandbox(ctx, sbx.Sandbox, c)
 	} else {

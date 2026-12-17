@@ -17,6 +17,7 @@ limitations under the License.
 package sandboxcr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -130,16 +131,13 @@ func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTem
 	if active.Name != state.key.Name || active.UID != state.buildUID {
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "build %s is no longer the active upload Draft", state.key.Name)
 	}
-	// Fence the same revision that won selection, including its execution identity.
+	// Verify the execution identity from that same list observation.
 	identity, err := parseUploadIdentity(active)
 	if err != nil {
 		return nil, err
 	}
 	if identity["sandboxUID"] != string(state.sandboxUID) || identity["podUID"] != string(state.podUID) {
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "build upload identity changed")
-	}
-	if err := patchBuild(ctx, i.Cache.GetClient(), active, active.DeepCopy()); err != nil {
-		return nil, templateError(err, "fence build upload %s", state.key.Name)
 	}
 	return AsSandbox(current, i.Cache), nil
 }
@@ -189,7 +187,7 @@ func (s *templateUploadSandbox) read(ctx context.Context) (*api.Sandbox, error) 
 	}
 	if s.podUID != "" {
 		pod := &corev1.Pod{}
-		if err := c.Get(ctx, s.key, pod); err != nil {
+		if err := c.Get(ctx, uploadPodKey(box), pod); err != nil {
 			return nil, err
 		}
 		if err := validateUploadPod(box, pod); err != nil {
@@ -209,7 +207,7 @@ func (s *templateUploadSandbox) waitForRunningPod(ctx context.Context) error {
 			return false, err
 		}
 		pod := &corev1.Pod{}
-		if err := s.infra.Cache.GetClient().Get(ctx, s.key, pod); err != nil {
+		if err := s.infra.Cache.GetClient().Get(ctx, uploadPodKey(current), pod); err != nil {
 			if apierrors.IsNotFound(err) {
 				last = "Pod not found"
 				return false, nil
@@ -239,6 +237,10 @@ func (s *templateUploadSandbox) waitForRunningPod(ctx context.Context) error {
 	return err
 }
 
+func uploadPodKey(box *api.Sandbox) client.ObjectKey {
+	return client.ObjectKey{Namespace: box.Namespace, Name: api.PodNameFor(box)}
+}
+
 func uploadPodState(pod *corev1.Pod) string {
 	phase := "Pod " + string(pod.Status.Phase)
 	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
@@ -258,7 +260,7 @@ func validateUploadPod(box *api.Sandbox, pod *corev1.Pod) error {
 	if !metav1.IsControlledBy(pod, box) || pod.UID != box.Status.PodInfo.PodUID {
 		return managererrors.NewError(managererrors.ErrorConflict, "build Pod ownership changed")
 	}
-	if uploadPodStopped(pod) {
+	if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 		return managererrors.NewError(managererrors.ErrorConflict, "build upload Pod was stopped")
 	}
 	return nil
@@ -267,10 +269,6 @@ func validateUploadPod(box *api.Sandbox, pod *corev1.Pod) error {
 // uploadUIDChanged compares a recorded identity only after it has been bound.
 func uploadUIDChanged(recorded, current types.UID) bool {
 	return recorded != "" && recorded != current
-}
-
-func uploadPodStopped(pod *corev1.Pod) bool {
-	return pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded
 }
 
 func (s *templateUploadSandbox) pinnedDraft(ctx context.Context) (*api.SandboxTemplate, map[string]string, error) {
@@ -316,9 +314,7 @@ func (s *templateUploadSandbox) persistRuntimeConfig(ctx context.Context, token 
 		if err != nil {
 			return err
 		}
-		if existing := utils.GetAccessToken(current); existing != "" {
-			token = existing
-		}
+		token = cmp.Or(utils.GetAccessToken(current), token)
 		// #nosec G117 -- the token is deliberately delivered through the Sandbox's runtime-access annotations, the same contract the controller and the claim engine rely on.
 		data, err := json.Marshal(runtimeconfig.InitRuntimeOptions{AccessToken: token})
 		if err != nil {
@@ -329,14 +325,10 @@ func (s *templateUploadSandbox) persistRuntimeConfig(ctx context.Context, token 
 			box = current
 			return nil
 		}
-		desired := current.DeepCopy()
-		metav1.SetMetaDataAnnotation(&desired.ObjectMeta, api.AnnotationRuntimeAccessToken, token)
-		metav1.SetMetaDataAnnotation(&desired.ObjectMeta, api.AnnotationInitRuntimeRequest, string(data))
-		if err := patchBuild(ctx, s.infra.Cache.GetClient(), current, desired); err != nil {
-			return err
-		}
-		box = desired
-		return nil
+		box = current.DeepCopy()
+		metav1.SetMetaDataAnnotation(&box.ObjectMeta, api.AnnotationRuntimeAccessToken, token)
+		metav1.SetMetaDataAnnotation(&box.ObjectMeta, api.AnnotationInitRuntimeRequest, string(data))
+		return patchBuild(ctx, s.infra.Cache.GetClient(), current, box)
 	})
 	return box, token, err
 }

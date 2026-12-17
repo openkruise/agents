@@ -18,7 +18,6 @@ package sandboxcr
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,7 +25,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -35,113 +33,6 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
-
-func TestRetryBuildConflict(t *testing.T) {
-	conflict := apierrors.NewConflict(schema.GroupResource{Resource: "sandboxtemplates"}, "build", errors.New("stale RV"))
-	businessConflict := managererrors.NewError(managererrors.ErrorConflict, "identity changed")
-	for _, tt := range []struct {
-		name  string
-		errs  []error
-		code  managererrors.ErrorCode
-		calls int
-	}{
-		{"retry RV conflict", []error{conflict, nil}, "", 2},
-		{"bounded retries", []error{conflict, conflict}, managererrors.ErrorUnavailable, 2},
-		{"business conflict", []error{businessConflict}, managererrors.ErrorConflict, 1},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			calls := 0
-			err := retryBuildConflict(t.Context(), wait.Backoff{Steps: 2}, func(context.Context) error {
-				calls++
-				return tt.errs[calls-1]
-			})
-			assert.Equal(t, tt.calls, calls)
-			if tt.code == "" {
-				require.NoError(t, err)
-			} else {
-				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
-				assert.ErrorIs(t, err, tt.errs[tt.calls-1])
-			}
-		})
-	}
-}
-
-func TestCatalogDeletePreconditions(t *testing.T) {
-	for _, tt := range []struct {
-		name                              string
-		replace, deleting, missing, stale bool
-		code                              managererrors.ErrorCode
-		calls                             int
-	}{
-		{name: "foreground UID RV", calls: 1},
-		{name: "replacement never deleted", replace: true, code: managererrors.ErrorConflict},
-		{name: "already deleting", deleting: true},
-		{name: "already absent", missing: true},
-		{name: "RV race retries", stale: true, calls: 2},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			i, c := NewTestInfra(t)
-			v := readyBuildVersion()
-			v.Finalizers = []string{"keep"}
-			build := templateBuildFromVersion(v)
-			if tt.replace {
-				v.UID = "replacement"
-			}
-			if !tt.missing {
-				require.NoError(t, c.Create(t.Context(), v))
-				if tt.deleting {
-					require.NoError(t, c.Delete(t.Context(), v))
-				}
-			}
-			calls := 0
-			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
-				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-					calls++
-					options := (&client.DeleteOptions{}).ApplyOptions(opts)
-					require.NotNil(t, options.Preconditions)
-					require.NotNil(t, options.Preconditions.UID)
-					require.NotNil(t, options.Preconditions.ResourceVersion)
-					assert.Equal(t, obj.GetUID(), *options.Preconditions.UID)
-					assert.Equal(t, obj.GetResourceVersion(), *options.Preconditions.ResourceVersion)
-					require.NotNil(t, options.PropagationPolicy)
-					assert.Equal(t, metav1.DeletePropagationForeground, *options.PropagationPolicy)
-					if tt.stale && calls == 1 {
-						current := &v1alpha1.SandboxTemplate{}
-						require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), current))
-						current.Annotations = map[string]string{"concurrent": "preserved"}
-						require.NoError(t, c.Update(ctx, current))
-						return apierrors.NewConflict(schema.GroupResource{Resource: "sandboxtemplates"}, obj.GetName(), errors.New("stale RV"))
-					}
-					return c.Delete(ctx, obj, opts...)
-				},
-			})
-			err := i.DeleteTemplateBuild(t.Context(), build)
-			if tt.code != "" {
-				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
-				assert.ErrorContains(t, err, build.BuildID)
-			} else {
-				require.NoError(t, err)
-				require.NoError(t, i.DeleteTemplateBuild(t.Context(), build))
-			}
-			assert.Equal(t, tt.calls, calls)
-			if tt.missing {
-				return
-			}
-			stored := &v1alpha1.SandboxTemplate{}
-			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), stored))
-			assert.Equal(t, []string{"keep"}, stored.Finalizers)
-			if tt.code != "" {
-				assert.Nil(t, stored.DeletionTimestamp)
-				assert.Equal(t, v.UID, stored.UID)
-			} else {
-				assert.NotNil(t, stored.DeletionTimestamp)
-			}
-			if tt.stale {
-				assert.Equal(t, "preserved", stored.Annotations["concurrent"])
-			}
-		})
-	}
-}
 
 func TestCatalogBuildList(t *testing.T) {
 	i, c := NewTestInfra(t)
@@ -176,9 +67,136 @@ func TestCatalogBuildList(t *testing.T) {
 	assert.Equal(t, []infra.TemplateBuildCandidate{{
 		BuildID: v.Name, UID: string(v.UID), CreatedAt: v.CreationTimestamp.Time, Deliverable: true, CheckpointID: "checkpoint-id",
 	}}, candidates)
-	missingCandidates, err := i.ListTemplateBuildCandidates(t.Context(), v.Namespace, "missing")
-	require.NoError(t, err)
-	assert.Empty(t, missingCandidates)
+	for _, name := range []string{"missing", ""} {
+		missing, err := i.ListTemplateBuildCandidates(t.Context(), v.Namespace, name)
+		require.NoError(t, err)
+		assert.Empty(t, missing, "an empty candidate name must not list all Builds")
+	}
+}
+
+func TestGetAndFindReadyTemplateBuild(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		misses   int
+		readErr  error
+		ordinary bool
+		code     managererrors.ErrorCode
+	}{
+		{name: "ready"},
+		{name: "informer lag", misses: 1},
+		{name: "missing", misses: 100, code: managererrors.ErrorNotFound},
+		{name: "unavailable", readErr: apierrors.NewServiceUnavailable("unavailable"), code: managererrors.ErrorUnavailable},
+		{name: "ordinary template", ordinary: true, code: managererrors.ErrorNotFound},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			i, c := NewTestInfra(t)
+			v := readyBuildVersion()
+			if tt.ordinary {
+				delete(v.Labels, v1alpha1.LabelTemplateName)
+			}
+			createBuildObject(t, c, v)
+			gets := 0
+			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					gets++
+					if tt.readErr != nil {
+						return tt.readErr
+					}
+					if gets <= tt.misses {
+						return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxtemplates"}, key.Name)
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			build, err := i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, Name: "app", BuildID: v.Name})
+			if tt.code != "" {
+				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, v.Name, build.BuildID)
+				assert.Equal(t, tt.misses+1, gets)
+			}
+			// Exact ID lookup never waits for cache propagation, unlike status reads.
+			gets = 0
+			resolved, err := i.FindReadyTemplateBuild(t.Context(), v.Namespace, v.Name)
+			assert.Equal(t, 1, gets)
+			switch {
+			case tt.readErr != nil:
+				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
+			case tt.misses > 0 || tt.ordinary:
+				require.NoError(t, err)
+				assert.Nil(t, resolved)
+			default:
+				require.NoError(t, err)
+				assert.Equal(t, &build, resolved)
+			}
+		})
+	}
+}
+
+func TestTemplateBuildReadiness(t *testing.T) {
+	tests := []struct {
+		name              string
+		mutate            func(*v1alpha1.SandboxTemplate)
+		ready             bool
+		phase, checkpoint string
+	}{
+		{name: "static", ready: true, phase: "Ready"},
+		{name: "accelerated static", mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Spec.ArtifactsAcceleration = &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}
+		}, ready: true, phase: "Ready"},
+		{name: "draft", mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Spec.Template.Spec.Containers[0].Image = ""
+			v.Status.Phase = v1alpha1.SandboxTemplatePhasePending
+		}, phase: "Pending"},
+		{name: "unsubmitted ready", mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Spec.Template.Spec.Containers[0].Image = ""
+		}, phase: "Ready"},
+		{name: "deleting", mutate: func(v *v1alpha1.SandboxTemplate) { now := metav1.Now(); v.DeletionTimestamp = &now }, phase: "Ready"},
+		{name: "pending", mutate: func(v *v1alpha1.SandboxTemplate) { v.Status.Phase = v1alpha1.SandboxTemplatePhasePending }, phase: "Pending"},
+		{name: "stale", mutate: func(v *v1alpha1.SandboxTemplate) { v.Generation++ }},
+		{name: "capture missing", mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
+		}, phase: "Ready"},
+		{name: "capture disabled", mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: false}
+		}, ready: true, phase: "Ready"},
+		{name: "steps missing capture", mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Spec.BuildOptions = &v1alpha1.SandboxTemplateBuildOptions{Steps: []v1alpha1.TemplateBuildStep{{}}}
+		}, phase: "Ready"},
+		{name: "capture", mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "cp-id"}}
+		}, ready: true, phase: "Ready", checkpoint: "cp-id"},
+		{name: "empty capture", mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint}}
+		}, phase: "Ready"},
+		{name: "unknown artifact", mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: "unknown", Value: "other"}}
+		}, phase: "Ready"},
+		{name: "multiple artifacts", mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Value: "cp-id"}, {Type: "unknown"}}
+		}, phase: "Ready", checkpoint: "cp-id"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := readyBuildVersion()
+			v.Status.Conditions = []metav1.Condition{{Type: v1alpha1.SandboxTemplateConditionBuildReady, Message: "diagnostic"}}
+			if tt.mutate != nil {
+				tt.mutate(v)
+			}
+			b := templateBuildFromVersion(v)
+			assert.Equal(t, tt.phase, b.Phase)
+			assert.Equal(t, tt.checkpoint, b.CheckpointID)
+			assert.Equal(t, tt.ready, b.Deliverable)
+			assert.Equal(t, "app", b.Name)
+			assert.Equal(t, string(v.UID), b.UID)
+			if tt.phase == "" {
+				assert.Empty(t, b.Message)
+			} else {
+				assert.Equal(t, "diagnostic", b.Message)
+			}
+		})
+	}
 }
 
 func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
@@ -206,34 +224,53 @@ func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
 	assert.NotNil(t, v.DeletionTimestamp)
 }
 
-func TestCatalogInfrastructureErrors(t *testing.T) {
-	for _, stage := range []string{"get", "delete", "delete notfound"} {
-		t.Run(stage, func(t *testing.T) {
-			i, c := NewTestInfra(t)
-			v := readyBuildVersion()
-			require.NoError(t, c.Create(t.Context(), v))
-			cause := errors.New("transport unavailable")
-			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if stage == "get" {
-						return cause
-					}
-					return c.Get(ctx, key, obj, opts...)
-				},
-				Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
-					if stage == "delete notfound" {
-						return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxtemplates"}, v.Name)
-					}
-					return cause
-				},
-			})
-			err := i.DeleteTemplateBuild(t.Context(), templateBuildFromVersion(v))
-			if stage == "delete notfound" {
+func TestTemplateBuildCheckpoint(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*v1alpha1.Checkpoint, *infra.TemplateBuild)
+	}{
+		{name: "valid"}, {name: "empty id", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { b.CheckpointID = "" }}, {name: "checkpoint id", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { cp.Status.CheckpointId = "other" }}, {name: "missing owner", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { cp.OwnerReferences = nil }}, {name: "owner uid", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { cp.OwnerReferences[0].UID = "other" }}, {name: "deleting", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) {
+			now := metav1.Now()
+			cp.DeletionTimestamp = &now
+		}}, {name: "pending", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { cp.Status.Phase = v1alpha1.CheckpointPending }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v, cp := capturedBuildFixture()
+			b := templateBuildFromVersion(v)
+			if tt.mutate != nil {
+				tt.mutate(cp, &b)
+			}
+			err := validateTemplateBuildCheckpoint(v, &b, cp)
+			if tt.name == "valid" {
 				require.NoError(t, err)
 			} else {
-				assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
-				assert.ErrorIs(t, err, cause)
+				assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 			}
 		})
 	}
+}
+
+func TestCapturedTemplateCheckpointLookup(t *testing.T) {
+	i, c := NewTestInfra(t)
+	v, cp := capturedBuildFixture()
+	createBuildObject(t, c, v)
+	b := templateBuildFromVersion(v)
+	cp.Name = "other"
+	createBuildObject(t, c, cp)
+	opts := infra.CloneSandboxOptions{Namespace: v.Namespace, CheckPointID: b.CheckpointID, TemplateBuild: &b}
+	_, _, _, err := findCheckpointAndTemplateById(t.Context(), opts, i.Cache, CloneAttemptMetrics{})
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err), "a different object with the same backend ID is not the published artifact")
+	cp = cp.DeepCopy()
+	cp.Name, cp.ResourceVersion, cp.UID = "artifact", "", ""
+	createBuildObject(t, c, cp)
+	template, got, _, err := findCheckpointAndTemplateById(t.Context(), opts, i.Cache, CloneAttemptMetrics{})
+	require.NoError(t, err)
+	assert.Equal(t, v.Name, template.Name)
+	assert.Equal(t, "artifact", got.Name)
+
+	v.Status.Artifacts[0].Name = ""
+	require.NoError(t, c.Status().Update(t.Context(), v))
+	_, _, _, err = findCheckpointAndTemplateById(t.Context(), opts, i.Cache, CloneAttemptMetrics{})
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 }

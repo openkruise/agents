@@ -164,9 +164,11 @@ func (i *Infra) ClaimSandbox(ctx context.Context, request infra.ClaimSandboxOpti
 	if err != nil {
 		return nil, metrics, err
 	}
-	// Only sandboxcr interprets the resolved Build and supplies its delivery hooks.
 	if request.TemplateBuild != nil {
-		opts = withBuildClaimHooks(opts, *request.TemplateBuild, i.Cache)
+		build, source := *request.TemplateBuild, opts.ControlPlaneSource
+		opts.PrepareNewSandbox = func(ctx context.Context) (*claim.Sandbox, error) {
+			return newSandboxFromTemplateBuild(ctx, &build, source, i.Cache)
+		}
 	}
 
 	claimCtx, cancel := context.WithTimeout(ctx, opts.ClaimTimeout)

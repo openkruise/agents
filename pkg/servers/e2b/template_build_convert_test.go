@@ -18,7 +18,9 @@ package e2b
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -384,3 +386,101 @@ func runStep(command string) models.TemplateStep {
 }
 
 func strPtr(value string) *string { return &value }
+
+func TestBuildRecipeUploadCopy(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	for _, tt := range []struct {
+		name           string
+		args           []string
+		cwd, user      string
+		dest, copyUser string
+		mode           *int32
+		invalid        bool
+	}{
+		{name: "relative at root", args: []string{"src", "sub"}, dest: "/sub"},
+		{name: "relative trailing slash", args: []string{"src", "sub/"}, cwd: "/app", dest: "/app/sub/"},
+		{name: "absolute trailing slash", args: []string{"src", "/app/"}, dest: "/app/"},
+		{name: "root destination", args: []string{"src", "/"}, dest: "/"},
+		{name: "root relative slash", args: []string{"src", "./"}, dest: "/"},
+		{name: "parent destination", args: []string{"src", "../out/"}, cwd: "/app", dest: "/out/"},
+		{name: "user cursor", args: []string{"src", "/app"}, user: "agent", dest: "/app", copyUser: "agent"},
+		{name: "user override", args: []string{"src", "/app", "root"}, user: "agent", dest: "/app", copyUser: "root"},
+		{name: "empty user fallback", args: []string{"src", "/app", ""}, user: "agent", dest: "/app", copyUser: "agent"},
+		{name: "mode zero", args: []string{"src", "/app", "", "0000"}, dest: "/app", mode: copyMode(0)},
+		{name: "mode full", args: []string{"src", "/app", "root", "07777"}, dest: "/app", copyUser: "root", mode: copyMode(07777)},
+		{name: "mode omitted", args: []string{"src", "/app", "", ""}, dest: "/app"},
+		{name: "glob prefix", args: []string{"./src/**/*.py", "/app/"}, dest: "/app/"},
+		{name: "escaping glob prefix", args: []string{"../*.py", "/app"}, invalid: true},
+		{name: "empty destination", args: []string{"src", ""}, invalid: true},
+		{name: "one arg", args: []string{"src"}, invalid: true},
+		{name: "extra arg", args: []string{"src", "/app", "", "0755", "extra"}, invalid: true},
+		{name: "invalid octal", args: []string{"src", "/app", "", "0888"}, invalid: true},
+		{name: "mode out of range", args: []string{"src", "/app", "", "10000"}, invalid: true},
+		{name: "negative mode", args: []string{"src", "/app", "", "-1"}, invalid: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := models.TemplateBuildStartV2{FromImage: strPtr("busybox:1.37"), Force: true}
+			if tt.cwd != "" {
+				req.Steps = append(req.Steps, models.TemplateStep{Type: "WORKDIR", Args: []string{tt.cwd}})
+			}
+			if tt.user != "" {
+				req.Steps = append(req.Steps, models.TemplateStep{Type: "USER", Args: []string{tt.user}})
+			}
+			req.Steps = append(req.Steps, models.TemplateStep{Type: "COPY", Args: tt.args, FilesHash: hash, Force: true, ForceUpload: true}, runStep("echo next"))
+			converted, apiErr := convertBuildRecipe(req)
+			if tt.invalid {
+				assertTemplateError(t, apiErr, http.StatusBadRequest)
+				assert.Nil(t, converted)
+				return
+			}
+			require.Nil(t, apiErr)
+			require.Len(t, converted.Steps, 2)
+			assert.Equal(t, &sandboxtemplate.BuildCopy{Src: tt.args[0], Dest: tt.dest, User: tt.copyUser, FilesHash: hash, Mode: tt.mode}, converted.Steps[0].Copy)
+			assert.Equal(t, tt.user, converted.Steps[1].Command.User, "COPY override must not change the user cursor")
+		})
+	}
+}
+
+func copyMode(mode int32) *int32 { return &mode }
+
+func TestBuildRecipeUploadEnvironmentSize(t *testing.T) {
+	for _, tt := range []struct {
+		name, key, value string
+		keys, runs       int
+		invalid          bool
+	}{
+		{name: "many valid keys", keys: 300, runs: 2},
+		{name: "empty key", key: "", value: "value", runs: 1, invalid: true},
+		{name: "equals in key", key: "A=B", value: "value", runs: 1, invalid: true},
+		{name: "slash in key", key: "A/B", value: "value", runs: 1, invalid: true},
+		{name: "valid boundary key", key: "_A.1-B", value: "value", runs: 2},
+		{name: "expanded input too large", key: "DATA", value: strings.Repeat("a", maxTemplateRequestBytes/3), runs: 4, invalid: true},
+		{name: "JSON escaping expands input", key: "DATA", value: strings.Repeat("\x00", maxTemplateRequestBytes/5), runs: 1, invalid: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			args := []string{tt.key, tt.value}
+			if tt.keys > 0 {
+				args = nil
+				for i := 0; i < tt.keys; i++ {
+					args = append(args, fmt.Sprintf("KEY_%d", i), "value")
+				}
+			}
+			req := models.TemplateBuildStartV2{FromImage: strPtr("busybox:1.37"), Steps: []models.TemplateStep{{Type: "ENV", Args: args}}}
+			for i := 0; i < tt.runs; i++ {
+				req.Steps = append(req.Steps, runStep("echo snapshot"))
+			}
+			converted, apiErr := convertBuildRecipe(req)
+			if tt.invalid {
+				assertTemplateError(t, apiErr, http.StatusBadRequest)
+				assert.Nil(t, converted)
+				return
+			}
+			require.Nil(t, apiErr)
+			require.Len(t, converted.Steps, tt.runs)
+			key := args[0]
+			converted.Steps[0].Command.Env[key] = "changed"
+			assert.Equal(t, args[1], converted.Steps[1].Command.Env[key])
+			assert.Equal(t, args[1], req.Steps[0].Args[1])
+		})
+	}
+}

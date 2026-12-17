@@ -487,9 +487,9 @@ of this state lives on the Version itself; nothing is kept elsewhere.
 - **Who writes status.** Only the controller, as the asynchronous
   execution result.
 - **Who owns the annotations.** The owning use cases and the controller.
-  They are not public protocol parameters. Conditional writes fence
-  informer views before resource creation, submission, execution,
-  consumption, and deletion. Execution identities live on each Version,
+  They are not public protocol parameters. Submission and execution
+  identity updates use optimistic locking. Deletion uses UID and
+  resource-version preconditions. Execution identities live on each Version,
   never in a shared name record.
 
 ### Draft and Build States
@@ -674,7 +674,10 @@ Content-Type: application/json
    latest creation timestamp for T in the caller's namespace. If the
    group exists but has no such Draft or several are tied, the probe
    returns 409. No cross-Build cache hit is
-   claimed, and successful probes return `present: false`.
+   claimed, and successful probes return `present: false`. After runtime
+   initialization, the probe rechecks the active Draft and execution
+   identity in the cache. An update the informer has yet to observe can
+   race with issuing the upload URL.
 3. The URL identifies the Build route and the blob key. The probe uses
    the same authentication as reservation and submission. When API Key
    authentication is disabled, the anonymous administrator can request
@@ -1013,8 +1016,10 @@ Build ID needs one cached Version lookup. If that lookup finds no Build, a
 Build-shaped reference falls back to the logical name.
 
 Infra carries the resolved Build in its claim and clone options. For static
-Builds, `sandboxcr` supplies `PrepareNewSandbox` and `CheckSource` callbacks
-to the shared claim engine. The engine has no dependency on Build types.
+Builds, `sandboxcr` supplies the `PrepareNewSandbox` callback to the
+shared claim engine. Both delivery paths validate the pinned Version
+against the informer during preparation. If deletion races with creation
+after this check, the in-flight request may still deliver its Sandbox.
 
 1. Request-level initialization, environment variables, identity, dynamic
    mounts, resource overrides, and quota/admission stay in their existing

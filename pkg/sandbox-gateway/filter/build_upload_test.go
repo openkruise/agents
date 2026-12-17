@@ -49,20 +49,17 @@ type uploadTestBuffer struct {
 	data               []byte
 	prependErr         error
 	appendErr          error
-	prependCalls       int
-	appendCalls        int
 }
 
 func (b *uploadTestBuffer) Append(data []byte) error {
-	b.appendCalls++
 	if b.appendErr != nil {
 		return b.appendErr
 	}
 	b.data = append(b.data, data...)
 	return nil
 }
+
 func (b *uploadTestBuffer) Prepend(data []byte) error {
-	b.prependCalls++
 	if b.prependErr != nil {
 		return b.prependErr
 	}
@@ -97,23 +94,20 @@ func uploadFilterFixture(t *testing.T, customized bool) (*sandboxFilter, *mockRe
 	return f, header, callbacks, route
 }
 
-func TestBuildUploadUsesLocalAccessToken(t *testing.T) {
-	f, h, cb, _ := uploadFilterFixture(t, false)
-	require.Equal(t, api.Continue, f.DecodeHeaders(h, false))
-	require.Equal(t, http.MethodPost, h.Method())
-	require.NotEmpty(t, cb.streamInfo.dynamicMetadata.data)
-}
-
 func TestBuildUploadAuthorization(t *testing.T) {
 	query := "build-upload=" + strings.Repeat("a", 64)
 	path := "/files?" + query
 	for _, tt := range []struct {
-		name, reason   string
-		path, method   string
-		headers        http.Header
-		noRuntimeToken bool
-		code           int
+		name, reason            string
+		path, method, state     string
+		headers                 http.Header
+		noRuntimeToken, allowed bool
+		code                    int
 	}{
+		{name: "local access token", allowed: true},
+		{name: "creating", state: sandboxstate.Creating, code: http.StatusBadGateway},
+		{name: "paused", state: sandboxstate.Paused, code: http.StatusBadGateway},
+		{name: "dead", state: sandboxstate.Dead, code: http.StatusBadGateway},
 		{name: "customized wrong runtime port", reason: "method_or_port", path: adapters.CustomPrefix + "/" + uploadRouteID + "/8080" + path},
 		{name: "wrong method", reason: "method_or_port", method: http.MethodPost},
 		{name: "wrong path", reason: "path", path: "/other?" + query},
@@ -143,14 +137,27 @@ func TestBuildUploadAuthorization(t *testing.T) {
 					h.Add(key, value)
 				}
 			}
+			route.State = cmp.Or(tt.state, route.State)
 			if tt.noRuntimeToken {
 				route.AccessToken = ""
 			}
 			route.ResourceVersion = "2"
 			require.Equal(t, sandboxroute.EventResultApplied, registry.GetRegistry().Upsert(route).Result)
-			require.Equal(t, api.LocalReply, f.DecodeHeaders(h, false))
+			status := f.DecodeHeaders(h, false)
+			if tt.allowed {
+				require.Equal(t, api.Continue, status)
+				require.Equal(t, http.MethodPost, h.Method())
+				require.NotEmpty(t, cb.streamInfo.dynamicMetadata.data)
+				return
+			}
+			require.Equal(t, api.LocalReply, status)
 			require.Equal(t, cmp.Or(tt.code, http.StatusForbidden), cb.decoderCallbacks.replyStatusCode)
-			require.Equal(t, "build_upload_rejected_"+tt.reason, cb.decoderCallbacks.replyDetails)
+			detail := "build_upload_rejected_" + tt.reason
+			if tt.state != "" {
+				detail = "sandbox_not_running"
+			}
+			require.Equal(t, detail, cb.decoderCallbacks.replyDetails)
+			require.Empty(t, cb.decoderCallbacks.addedData)
 			require.Nil(t, f.upload)
 			require.Empty(t, cb.streamInfo.dynamicMetadata.data)
 			require.Zero(t, cb.clearRouteCalls)
@@ -229,42 +236,28 @@ func TestBuildUploadMultipartStreams(t *testing.T) {
 				buffer := &uploadTestBuffer{data: append([]byte(nil), chunk...)}
 				end := index == len(tt.chunks)-1 && !tt.trailers
 				require.Equal(t, api.Continue, f.DecodeData(buffer, end))
-				expected := append([]byte(nil), chunk...)
-				if index == 0 {
-					expected = append(append([]byte(nil), f.upload.prefix...), expected...)
-					require.Equal(t, 1, buffer.prependCalls)
-				} else {
-					require.Zero(t, buffer.prependCalls)
-				}
-				if end {
-					expected = append(expected, f.upload.suffix...)
-					require.Equal(t, 1, buffer.appendCalls)
-				} else {
-					require.Zero(t, buffer.appendCalls)
+				if index == 0 && !end && len(chunk) > 0 {
+					// The receiver can already read payload before the last chunk.
+					part, err := multipart.NewReader(bytes.NewReader(buffer.data), boundary).NextPart()
+					require.NoError(t, err)
+					first := make([]byte, len(chunk))
+					_, err = io.ReadFull(part, first)
+					require.NoError(t, err)
+					require.Equal(t, chunk, first)
 					require.False(t, f.upload.finished)
-					if index == 0 && len(chunk) > 0 {
-						// A receiver can read payload before the filter sees the end of the stream.
-						reader := multipart.NewReader(bytes.NewReader(buffer.data), boundary)
-						part, err := reader.NextPart()
-						require.NoError(t, err)
-						var first [1]byte
-						_, err = io.ReadFull(part, first[:])
-						require.NoError(t, err)
-						require.Equal(t, chunk[0], first[0])
-					}
 				}
-				require.Equal(t, expected, buffer.data)
 				_, err = body.Write(buffer.data)
 				require.NoError(t, err)
 			}
 			if tt.trailers {
 				trailers := newMockRequestHeaderMap()
 				trailers.Set("x-checksum", "unchanged")
-				for _, name := range []string{"x-api-key", accessTokenHeader, "authorization", DefaultTrafficAccessTokenHeader, f.config.GetTrafficAccessTokenHeader(), "content-length", "transfer-encoding", "content-encoding", "content-type"} {
+				stripped := []string{"x-api-key", accessTokenHeader, "authorization", DefaultTrafficAccessTokenHeader, f.config.GetTrafficAccessTokenHeader(), "content-length", "transfer-encoding", "content-encoding", "content-type"}
+				for _, name := range stripped {
 					trailers.Set(name, "caller-controlled")
 				}
 				require.Equal(t, api.Continue, f.DecodeTrailers(trailers))
-				for _, name := range []string{"x-api-key", accessTokenHeader, "authorization", DefaultTrafficAccessTokenHeader, f.config.GetTrafficAccessTokenHeader(), "content-length", "transfer-encoding", "content-encoding", "content-type"} {
+				for _, name := range stripped {
 					require.Empty(t, trailers.Values(name), name)
 				}
 				require.Equal(t, api.Continue, f.DecodeTrailers(trailers))
@@ -294,51 +287,27 @@ func TestBuildUploadMultipartStreams(t *testing.T) {
 			empty := &uploadTestBuffer{}
 			require.Equal(t, api.Continue, f.DecodeData(empty, true))
 			require.Empty(t, empty.data)
-			require.Zero(t, empty.prependCalls)
-			require.Zero(t, empty.appendCalls)
 		})
 	}
 }
 
 func TestBuildUploadBufferFailure(t *testing.T) {
-	for _, tt := range []struct {
-		name    string
-		prepend bool
-	}{
-		{name: "prepend", prepend: true},
-		{name: "append"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
+	for _, stage := range []string{"prepend", "append"} {
+		t.Run(stage, func(t *testing.T) {
 			f, h, cb, _ := uploadFilterFixture(t, false)
 			require.Equal(t, api.Continue, f.DecodeHeaders(h, false))
 			buffer := &uploadTestBuffer{data: []byte("archive")}
-			if tt.prepend {
+			if stage == "prepend" {
 				buffer.prependErr = errors.New("prepend failed")
 			} else {
 				buffer.appendErr = errors.New("append failed")
 			}
 			require.Equal(t, api.LocalReply, f.DecodeData(buffer, true))
 			require.Equal(t, http.StatusInternalServerError, cb.decoderCallbacks.replyStatusCode)
-			require.Equal(t, "build_upload_rejected_buffer_"+tt.name, cb.decoderCallbacks.replyDetails)
+			require.Equal(t, "build_upload_rejected_buffer_"+stage, cb.decoderCallbacks.replyDetails)
 			require.False(t, f.upload.finished)
 			require.Empty(t, cb.decoderCallbacks.addedData)
 			require.NotContains(t, cb.decoderCallbacks.replyBody, uploadRuntimeToken)
-		})
-	}
-}
-
-func TestBuildUploadStateAdmission(t *testing.T) {
-	for _, state := range []string{sandboxstate.Creating, sandboxstate.Paused, sandboxstate.Dead} {
-		t.Run(state, func(t *testing.T) {
-			f, h, cb, route := uploadFilterFixture(t, false)
-			route.State = state
-			route.ResourceVersion = "2"
-			require.Equal(t, sandboxroute.EventResultApplied, registry.GetRegistry().Upsert(route).Result)
-			require.Equal(t, api.LocalReply, f.DecodeHeaders(h, true))
-			require.Equal(t, http.StatusBadGateway, cb.decoderCallbacks.replyStatusCode)
-			require.Equal(t, "sandbox_not_running", cb.decoderCallbacks.replyDetails)
-			require.Empty(t, cb.decoderCallbacks.addedData)
-			require.Empty(t, cb.streamInfo.dynamicMetadata.data)
 		})
 	}
 }
@@ -376,8 +345,6 @@ func TestBuildUploadOrdinaryRequestsRemainUnchanged(t *testing.T) {
 					require.Equal(t, api.Continue, f.DecodeData(buffer, false))
 					require.Equal(t, api.Continue, f.DecodeTrailers(nil))
 					require.Equal(t, "unchanged", string(buffer.data))
-					require.Zero(t, buffer.prependCalls)
-					require.Zero(t, buffer.appendCalls)
 					require.Empty(t, cb.decoderCallbacks.addedData)
 					require.Zero(t, cb.clearRouteCalls)
 				})

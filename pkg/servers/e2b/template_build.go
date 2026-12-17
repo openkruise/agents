@@ -17,6 +17,7 @@ limitations under the License.
 package e2b
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,11 +39,10 @@ import (
 	"github.com/openkruise/agents/pkg/utils"
 )
 
-const maxTemplateRequestBytes = 1 << 20
-
 const (
-	msgUserNotFound = "User not found"
-	httpsScheme     = "https"
+	maxTemplateRequestBytes = 1 << 20
+	msgUserNotFound         = "User not found"
+	httpsScheme             = "https"
 	// buildStatusError is the E2B build status reported for a failed build.
 	buildStatusError = "error"
 	// buildStatusWaiting and buildStatusReady are the other E2B build statuses.
@@ -111,14 +111,13 @@ func (sc *Controller) GetTemplateFileUpload(r *http.Request) (web.ApiResponse[mo
 		return response, apiErr
 	}
 	scheme := "http"
-	if r.TLS != nil || r.URL.Scheme == httpsScheme {
-		scheme = httpsScheme
-	}
 	if values := r.Header.Values("X-Forwarded-Proto"); len(values) > 0 {
 		if len(values) != 1 || values[0] != "http" && values[0] != httpsScheme {
 			return response, badRequest("X-Forwarded-Proto must contain one HTTP scheme")
 		}
 		scheme = values[0]
+	} else if r.TLS != nil || r.URL.Scheme == httpsScheme {
+		scheme = httpsScheme
 	}
 	sandboxID, accessToken, err := sc.manager.PrepareTemplateUpload(r.Context(), namespace, name)
 	if err != nil {
@@ -130,6 +129,9 @@ func (sc *Controller) GetTemplateFileUpload(r *http.Request) (web.ApiResponse[mo
 		return response, &web.ApiError{Code: http.StatusInternalServerError, Message: "Cannot resolve upload address"}
 	}
 	endpoint.RawQuery = url.Values{"build-upload": {hash}}.Encode()
+	// TODO: Deduplicate uploads within a Build once the runtime atomically
+	// publishes completed files. Interrupted uploads can leave partial files
+	// at the final path, and filesHash cannot verify the archive bytes.
 	return web.ApiResponse[models.TemplateBuildFileUpload]{
 		Code: http.StatusCreated, Headers: map[string]string{"Cache-Control": "no-store"},
 		Body: models.TemplateBuildFileUpload{Present: false, URL: endpoint.String(), Headers: map[string]string{"X-Access-Token": accessToken}},
@@ -177,9 +179,8 @@ func (sc *Controller) GetTemplateBuildStatus(r *http.Request) (web.ApiResponse[m
 	if apiErr != nil {
 		return response, apiErr
 	}
-	buildID := r.PathValue("buildID")
 	build, err := sc.manager.GetTemplateBuild(r.Context(), infra.GetTemplateBuildOptions{
-		Namespace: namespace, Name: name, BuildID: buildID,
+		Namespace: namespace, Name: name, BuildID: r.PathValue("buildID"),
 	})
 	if err != nil {
 		return response, templateAPIError(r, namespace, name, err)
@@ -205,38 +206,21 @@ func (sc *Controller) templateBuildRequest(r *http.Request) (namespace string, r
 }
 
 func (sc *Controller) templateNamespace(user *models.CreatedTeamAPIKey) string {
-	if namespace := sc.getNamespaceOfUser(user); namespace != "" {
-		return namespace
-	}
-	if sc.mgrOpts.SystemNamespace != "" {
-		return sc.mgrOpts.SystemNamespace
-	}
-	return utils.DefaultSandboxDeployNamespace
+	return cmp.Or(sc.getNamespaceOfUser(user), sc.mgrOpts.SystemNamespace, utils.DefaultSandboxDeployNamespace)
 }
 
-// templateRef validates a template reference: a DNS-label name other than
-// the reserved "tags" and "aliases", plus one optional free-form tag.
-func templateRef(value string) (name, tag string, apiErr *web.ApiError) {
-	name, tag, hasTag := strings.Cut(value, ":")
-	if hasTag && tag == "" {
-		return "", "", badRequest("template tag must not be empty")
-	}
-	if tag == defaultTag {
-		tag = ""
-	}
-	if name == "tags" || name == "aliases" || len(validation.IsDNS1123Label(name)) > 0 {
-		return "", "", badRequest("template name must be a DNS label other than tags and aliases")
-	}
-	return name, tag, nil
-}
-
-// templateName accepts an unqualified name or the implicit default tag.
+// templateName accepts a non-reserved DNS label with an optional default tag.
 func templateName(value string) (string, *web.ApiError) {
-	name, tag, apiErr := templateRef(value)
-	if apiErr == nil && tag != "" {
+	name, tag, hasTag := strings.Cut(value, ":")
+	switch {
+	case hasTag && tag == "":
+		return "", badRequest("template tag must not be empty")
+	case name == "tags" || name == "aliases" || len(validation.IsDNS1123Label(name)) > 0:
+		return "", badRequest("template name must be a DNS label other than tags and aliases")
+	case hasTag && tag != defaultTag:
 		return "", badRequest("only the default tag is supported")
 	}
-	return name, apiErr
+	return name, nil
 }
 
 func templateBuildHeaders(r *http.Request) ([]string, bool, *web.ApiError) {

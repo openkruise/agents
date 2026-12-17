@@ -16,6 +16,12 @@ limitations under the License.
 
 package sandboxtemplate
 
+import (
+	"path"
+	"regexp"
+	"strings"
+)
+
 // BuildStep describes one command or file copy with its effective execution context.
 type BuildStep struct {
 	Command *BuildCommand `json:"command,omitempty"`
@@ -35,4 +41,19 @@ type BuildCopy struct {
 	User      string `json:"user,omitempty"`
 	Mode      *int32 `json:"mode,omitempty"`
 	FilesHash string `json:"filesHash,omitempty"`
+}
+
+var filesHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func ValidFilesHash(value string) bool {
+	return filesHashPattern.MatchString(value)
+}
+
+// ValidCopySource reports whether src is relative to the uploaded build context.
+func ValidCopySource(src string) bool {
+	return src != "" && !path.IsAbs(src) && !strings.HasPrefix(path.Clean(src)+"/", "../")
+}
+
+func BlobPath(filesHash string) string {
+	return "/blobs/" + filesHash + ".tar.gz"
 }

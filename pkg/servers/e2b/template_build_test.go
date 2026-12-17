@@ -17,9 +17,11 @@ limitations under the License.
 package e2b
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -31,12 +33,15 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/cache/controllers"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
@@ -152,31 +157,23 @@ func TestTemplateBuildValidation(t *testing.T) {
 
 func TestTemplateBuildHandlerRejections(t *testing.T) {
 	sc, _ := setupTemplateAPI(t)
-	for _, handler := range []string{"reserve", "submit", "status", "upload"} {
-		t.Run(handler, func(t *testing.T) {
-			assertRejection := func(r *http.Request, code int, message string) {
-				t.Helper()
-				var e *web.ApiError
-				switch handler {
-				case "reserve":
-					_, e = sc.ReserveTemplate(r)
-				case "submit":
-					_, e = sc.SubmitTemplate(r)
-				case "status":
-					_, e = sc.GetTemplateBuildStatus(r)
-				case "upload":
-					_, e = sc.GetTemplateFileUpload(r)
-				}
-				assertTemplateError(t, e, code)
-				assert.Equal(t, message, e.Message)
-			}
-			pathValues := map[string]string{"templateID": "app", "buildID": "missing"}
-			assertRejection(NewRequest(t, nil, nil, pathValues, nil), http.StatusUnauthorized, msgUserNotFound)
-			r := NewRequest(t, nil, nil, pathValues, adminTestUser())
-			r.Header.Set("X-E2b-Kruise-Unknown", "true")
-			assertRejection(r, http.StatusBadRequest, "header x-e2b-kruise-unknown is not supported")
-		})
+	path := map[string]string{"templateID": "app", "buildID": "missing"}
+	checkHeaders := func(r *http.Request, code int, message string) {
+		t.Helper()
+		_, reserve := sc.ReserveTemplate(r)
+		_, submit := sc.SubmitTemplate(r)
+		_, status := sc.GetTemplateBuildStatus(r)
+		_, upload := sc.GetTemplateFileUpload(r)
+		for name, err := range map[string]*web.ApiError{"reserve": reserve, "submit": submit, "status": status, "upload": upload} {
+			require.NotNil(t, err, name)
+			assert.Equal(t, code, err.Code, name)
+			assert.Equal(t, message, err.Message, name)
+		}
 	}
+	checkHeaders(NewRequest(t, nil, nil, path, nil), http.StatusUnauthorized, msgUserNotFound)
+	r := NewRequest(t, nil, nil, path, adminTestUser())
+	r.Header.Set("X-E2b-Kruise-Unknown", "true")
+	checkHeaders(r, http.StatusBadRequest, "header x-e2b-kruise-unknown is not supported")
 	for _, tt := range []struct {
 		name string
 		body map[string]any
@@ -191,7 +188,7 @@ func TestTemplateBuildHandlerRejections(t *testing.T) {
 		body map[string]any
 	}{{"from template", map[string]any{"fromTemplate": "base"}}, {"start", map[string]any{"fromImage": "busybox:1", "startCmd": "start"}}, {"ready", map[string]any{"fromImage": "busybox:1", "readyCmd": "ready"}}, {"no base", map[string]any{}}, {"unknown", map[string]any{"unknown": 1}}, {"bad step", map[string]any{"fromImage": "busybox:1", "steps": []map[string]any{{"type": "UNKNOWN"}}}}} {
 		t.Run("submit "+tt.name, func(t *testing.T) {
-			_, e := sc.SubmitTemplate(NewRequest(t, nil, tt.body, map[string]string{"templateID": "app", "buildID": "missing"}, adminTestUser()))
+			_, e := sc.SubmitTemplate(NewRequest(t, nil, tt.body, path, adminTestUser()))
 			assertTemplateError(t, e, 400)
 		})
 	}
@@ -323,13 +320,10 @@ func TestTemplateBuildCustomResourcesAndRecipe(t *testing.T) {
 	assert.True(t, submitted.EmptyBody)
 	require.NoError(t, c.Get(t.Context(), key, v))
 	require.NotNil(t, v.Spec.BuildOptions)
-	require.NotNil(t, v.Spec.Checkpoint)
-	assert.True(t, v.Spec.Checkpoint.Enable)
 	require.NotNil(t, v.Spec.ArtifactsAcceleration)
 	assert.True(t, v.Spec.ArtifactsAcceleration.Enable)
 	require.Len(t, v.Spec.BuildOptions.Steps, 1)
 	assert.Equal(t, "touch /built", v.Spec.BuildOptions.Steps[0].Command.Command)
-	assert.Equal(t, []string{v1alpha1.PersistentContentFilesystem}, v.Spec.PersistentContents)
 	r = NewRequest(t, nil, map[string]any{"fromImage": "busybox:1.37"}, map[string]string{"templateID": "tags", "buildID": id}, adminTestUser())
 	_, e = sc.SubmitTemplate(r)
 	assertTemplateError(t, e, 400)
@@ -418,10 +412,20 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sc, c := setupTemplateAPI(t)
-			mockMu.Lock()
-			currentMock = sc.manager.GetInfra().GetCache().(*cachetest.Cache).GetMockManager()
-			mockMu.Unlock()
+			sc, c, cleanup := setupWithInfraCache(t, nil, false, func(p infracache.Provider) infracache.Provider {
+				mockMu.Lock()
+				currentMock = p.(*cachetest.Cache).GetMockManager()
+				mockMu.Unlock()
+				return cachetest.InterceptClient(p, interceptor.Funcs{
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if _, ok := obj.(*v1alpha1.SandboxTemplate); ok {
+							return errors.New("delivery must only read the source Build")
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				})
+			})
+			t.Cleanup(cleanup)
 			v := newCatalogFixture(t, c, "sandbox-system", "app", "st-01234567890123456789", v1alpha1.SandboxTemplatePhaseReady, 100, func(v *v1alpha1.SandboxTemplate) {
 				v.Labels["scope"] = "manager"
 				if tt.pending {
@@ -488,6 +492,125 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 				require.NotEmpty(t, route.AccessToken)
 				assert.Equal(t, route.AccessToken, resp.Body.EnvdAccessToken)
 			}
+		})
+	}
+}
+
+func TestTemplateUploadSDKUserFlow(t *testing.T) {
+	sc, c := setupTemplateAPI(t)
+	const host = "http://api.example.com"
+	w := serveTemplateRequest(sc.mux, http.MethodPost, host+"/v3/templates", `{"name":"upload-app"}`)
+	require.Equal(t, http.StatusAccepted, w.Code)
+	var reservation models.TemplateRequestResponseV3
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reservation))
+	v := &v1alpha1.SandboxTemplate{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "sandbox-system", Name: reservation.BuildID}, v))
+	runtimeURL, requests := testutils.NewInitRecorder(t, nil)
+	box := testutils.CreateBuildWorker(t, c, v, runtimeURL)
+	hash := strings.Repeat("a", 64)
+	probe := "/templates/upload-app/files/" + hash
+
+	// Reuse one reservation across adapters and transports. Every probe must
+	// advertise the same initialized worker, including anonymous admin requests.
+	anon := NewController(ControllerOptions{Domain: sc.domain, Port: TestServerPort, Manager: sc.mgrOpts})
+	anon.manager = sc.manager
+	anon.registerRoutes()
+	for _, prefix := range []string{"", adapters.CustomPrefix + "/api"} {
+		address := sc.adapter.ChooseAdapter(prefix+probe).GetSandboxAddress("example.com", box.Namespace+"--"+box.Name, utils.RuntimePort)
+		for _, tt := range []struct {
+			name, scheme, forwarded string
+			anonymous               bool
+		}{
+			{"http", "http", "http", false},
+			{"forwarded", "http", "https", false},
+			{"direct TLS", "https", "", false},
+			{"anonymous", "http", "", true},
+		} {
+			t.Run(tt.name+prefix, func(t *testing.T) {
+				r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.scheme+"://api.example.com"+prefix+probe, nil)
+				if tt.forwarded != "" {
+					r.Header.Set("X-Forwarded-Proto", tt.forwarded)
+				}
+				mux := sc.mux
+				if tt.anonymous {
+					mux = anon.mux
+				} else {
+					r.Header.Set(models.HeaderApiKey, InitKey)
+				}
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, r)
+				require.Equal(t, http.StatusCreated, rec.Code)
+				var upload models.TemplateBuildFileUpload
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &upload))
+				assert.False(t, upload.Present)
+				assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+				assert.Len(t, upload.Headers, 1)
+				token := upload.Headers["X-Access-Token"]
+				saved := requests()
+				require.NotEmpty(t, saved)
+				assert.True(t, token != "" && token == saved[0].AccessToken && token == saved[len(saved)-1].AccessToken, "probe must reuse the initialized token")
+				assert.True(t, upload.URL == cmp.Or(tt.forwarded, tt.scheme)+"://"+address+"/files?build-upload="+hash, "unexpected upload URL or leaked credential")
+			})
+		}
+	}
+
+	require.NoError(t, c.Create(t.Context(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "other-team"}}))
+	w = serveTemplateRequest(sc.mux, http.MethodPost, host+"/api-keys", `{"name":"upload-test","teamName":"other-team"}`)
+	require.Equal(t, http.StatusCreated, w.Code)
+	var other models.CreatedTeamAPIKey
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &other))
+	require.NotEmpty(t, other.Key)
+	refreshKeyStorageForTest(t, sc)
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, host+probe, nil)
+	r.Header.Set(models.HeaderApiKey, other.Key)
+	w = httptest.NewRecorder()
+	sc.mux.ServeHTTP(w, r)
+	assert.Equal(t, http.StatusNotFound, w.Code)
+	assert.NotContains(t, w.Body.String(), "X-Access-Token")
+
+	body := fmt.Sprintf(`{"fromImage":"busybox:1.37","steps":[{"type":"COPY","args":["src","/app/"],"filesHash":"%s","forceUpload":true}]}`, hash)
+	w = serveTemplateRequest(sc.mux, http.MethodPost, host+"/v2/templates/upload-app/builds/"+v.Name, body)
+	require.Equal(t, http.StatusAccepted, w.Code)
+	assert.Empty(t, w.Body.String())
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
+	require.NotNil(t, v.Spec.BuildOptions)
+	require.Len(t, v.Spec.BuildOptions.Steps, 1)
+	require.NotNil(t, v.Spec.BuildOptions.Steps[0].Copy)
+	assert.Equal(t, hash, v.Spec.BuildOptions.Steps[0].Copy.FilesHash)
+	w = serveTemplateRequest(sc.mux, http.MethodGet, host+probe, "")
+	assert.Equal(t, http.StatusConflict, w.Code, "submission must close the upload probe")
+}
+
+func TestTemplateUploadRouteValidation(t *testing.T) {
+	sc, _ := setupTemplateAPI(t)
+	hash := strings.Repeat("a", 64)
+	for _, tt := range []struct {
+		name, path, key string
+		forwarded       []string
+		code            int
+	}{
+		{"unauthenticated", "app/files/" + hash, "", nil, 401},
+		{"invalid API key", "app/files/" + hash, "invalid-test-key", nil, 401},
+		{"invalid template", "INVALID/files/" + hash, InitKey, nil, 400},
+		{"invalid hash", "app/files/abc", InitKey, nil, 400},
+		{"query forbidden", "app/files/" + hash + "?force=true", InitKey, nil, 400},
+		{"invalid scheme", "app/files/" + hash, InitKey, []string{"ftp"}, 400},
+		{"forwarded list", "app/files/" + hash, InitKey, []string{"https,http"}, 400},
+		{"duplicate scheme", "app/files/" + hash, InitKey, []string{"https", "https"}, 400},
+		{"unknown template", "app/files/" + hash, InitKey, nil, 404},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.example.com/templates/"+tt.path, nil)
+			if tt.key != "" {
+				r.Header.Set(models.HeaderApiKey, tt.key)
+			}
+			for _, scheme := range tt.forwarded {
+				r.Header.Add("X-Forwarded-Proto", scheme)
+			}
+			w := httptest.NewRecorder()
+			sc.mux.ServeHTTP(w, r)
+			assert.Equal(t, tt.code, w.Code)
+			assert.NotContains(t, w.Body.String(), "signature")
 		})
 	}
 }

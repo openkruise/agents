@@ -45,7 +45,6 @@ import (
 	"github.com/openkruise/agents/pkg/cache/controllers"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
-	"github.com/openkruise/agents/pkg/utils/fieldindex"
 	"github.com/openkruise/agents/pkg/utils/logs"
 )
 
@@ -268,9 +267,8 @@ func newControllerManager(cfg *rest.Config, scope CacheScope, health *InformerHe
 		return nil, fmt.Errorf("failed to create controller manager: %w", err)
 	}
 
-	// The agent-sandbox-controller installs this index via RegisterFieldIndexes.
-	// Only the sandbox-manager's own cache needs it here.
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &agentsv1alpha1.SandboxTemplate{}, fieldindex.IndexNameForTemplateName, fieldindex.TemplateNameIndexFunc); err != nil {
+	idx := SandboxManagerTemplateIndex()
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), idx.Obj, idx.FieldName, idx.Extract); err != nil {
 		return nil, fmt.Errorf("index SandboxTemplates by name: %w", err)
 	}
 	return mgr, nil

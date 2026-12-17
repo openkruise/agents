@@ -35,7 +35,6 @@ import (
 	"github.com/openkruise/agents/pkg/cache/controllers"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
-	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
 // Cache combines the real cache's wait tasks with immediately consistent fake reads.
@@ -91,9 +90,8 @@ func newTestCache(t *testing.T, notifySandboxStatus bool, initObjs ...ctrlclient
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(agentsv1alpha1.AddToScheme(scheme))
 
-	builder := fake.NewClientBuilder().WithScheme(scheme).
-		WithIndex(&agentsv1alpha1.SandboxTemplate{}, fieldindex.IndexNameForTemplateName, fieldindex.TemplateNameIndexFunc)
-	for _, idx := range cache.GetIndexFuncs() {
+	builder := fake.NewClientBuilder().WithScheme(scheme)
+	for _, idx := range append(cache.GetIndexFuncs(), cache.SandboxManagerTemplateIndex()) {
 		builder = builder.WithIndex(idx.Obj, idx.FieldName, idx.Extract)
 	}
 
