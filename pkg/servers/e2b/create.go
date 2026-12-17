@@ -25,6 +25,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
 	"github.com/openkruise/agents/pkg/utils"
+	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
 )
 
 // noServerTimeout is used when the server should not impose its own deadline on
@@ -362,11 +364,12 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 			}
 		}
 
-		if !ValidateMetadataKey(k) {
-			return request, &web.ApiError{
-				Code:    http.StatusBadRequest,
-				Message: fmt.Sprintf("Forbidden metadata key [%s]: cannot contain prefixes: %v", k, BlackListPrefix),
+		if annotationutils.IsBlackListed(k) {
+			message := fmt.Sprintf("Forbidden metadata key [%s]: reserved for internal use", k)
+			if !ValidateMetadataKey(k) {
+				message = fmt.Sprintf("Forbidden metadata key [%s]: cannot contain prefixes: %v", k, BlackListPrefix)
 			}
+			return request, &web.ApiError{Code: http.StatusBadRequest, Message: message}
 		}
 	}
 
@@ -483,6 +486,11 @@ func resourceQuantityStrings(values corev1.ResourceList) map[string]string {
 	}
 	out := make(map[string]string, len(values))
 	for name, quantity := range values {
+		// DecimalSI has no suffix above Exa. Without an explicit exponent,
+		// Quantity.String would serialize 1000E as "1" instead of "1e21".
+		if _, exponent := quantity.AsCanonicalBytes(nil); exponent > int32(resource.Exa) {
+			quantity.Format = resource.DecimalExponent
+		}
 		out[string(name)] = quantity.String()
 	}
 	return out
