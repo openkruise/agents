@@ -28,8 +28,9 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
-	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/utils"
 	csimountutils "github.com/openkruise/agents/pkg/utils/csiutils"
 	utilruntime "github.com/openkruise/agents/pkg/utils/runtime"
@@ -51,7 +52,7 @@ type defaultSandboxInitializer struct {
 	// disables the re-mount gate, in which case a sandbox stamped with
 	// the external sandbox webhook fails its initialization instead of silently
 	// skipping the gate.
-	externalGate *externalgate.Registry
+	externalGate *externalhook.Registry
 }
 
 func (d *defaultSandboxInitializer) Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) error {
@@ -119,7 +120,7 @@ func (d *defaultSandboxInitializer) doInitialize(ctx context.Context, box *agent
 // in-container runtime; empty keeps the legacy plaintext paths untouched.
 func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus,
 	client client.Client, apiReader client.Reader, storageRegistry storages.VolumeMountProviderRegistry,
-	externalGateReg *externalgate.Registry, rtOpts ...utilruntime.Option) error {
+	externalGateReg *externalhook.Registry, rtOpts ...utilruntime.Option) error {
 	if client == nil || apiReader == nil {
 		return nil
 	}
@@ -218,39 +219,13 @@ func reinitRuntime(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.
 	return nil
 }
 
-// waitExternalCallout gates initialization on the named external callout
-// adapter's synchronous approval, armed by the webhook annotation alone
-// (mounts or not). Sandboxes without any trigger skip the gate entirely,
-// so the legacy path stays byte-for-byte. The deprecated external-callout
-// trigger (its value names the adapter) keeps pre-existing templates
-// working; an unknown name or a nil registry fails with the corresponding
-// sentinel error so the misconfiguration surfaces instead of silently
-// bypassing the gate.
-//
-// Errors return through the normal Initialize error path: the wrapper emits a
-// Warning event, sets RuntimeInitialized=False, and the reconcile callers
-// retry with backoff — an unapproved sandbox never reaches ProcessCSIMounts.
-func waitExternalCallout(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.Sandbox, reg *externalgate.Registry) error {
-	adapterName, armed := externalgate.ResolveTrigger(
-		agentsv1alpha1.AnnotationExternalSandboxWebhook, agentsv1alpha1.AnnotationExternalCallout, box.Annotations, box.Labels)
-	if !armed {
-		return nil
-	}
-	if reg == nil {
-		return fmt.Errorf("%w (%q): sandbox arms the external webhook but no callout registry is configured",
-			externalgate.ErrRegistryNotConfigured, adapterName)
-	}
-	logger.Info("waiting for external webhook approval", "adapter", adapterName)
-	if err := reg.Invoke(ctx, adapterName, externalgate.Request{
-		Name:       box.Name,
-		ID:         string(box.UID),
-		Namespace:  box.Namespace,
-		Parameters: externalgate.ParametersFrom(box.Annotations, box.Labels, agentsv1alpha1.NetworkAnnotationPrefix),
-	}); err != nil {
-		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
-	}
-	logger.Info("external webhook approved", "adapter", adapterName)
-	return nil
+// waitExternalCallout gates initialization on the external gate. It delegates
+// to the shared claim.WaitForExternalApproval so every gate site resolves the
+// trigger, mints the requestId and logs identically; errors return through
+// the normal Initialize error path (Warning event, RuntimeInitialized=False,
+// retry with backoff) so an unapproved sandbox never reaches ProcessCSIMounts.
+func waitExternalCallout(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.Sandbox, reg *externalhook.Registry) error {
+	return claim.WaitForExternalApproval(ctx, logger, box, reg)
 }
 
 // reinitSecurityToken re-issues and propagates a sandbox's security token during

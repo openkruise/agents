@@ -44,7 +44,7 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
-	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
@@ -277,17 +277,17 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	// configuration problem: fail terminally now instead of burning pool
 	// instances one by one on every attempt.
 	if sbx != nil && sbx.Sandbox != nil {
-		if adapterName, armed := externalgate.ResolveTrigger(
+		if adapterName, armed := externalhook.ResolveTrigger(
 			v1alpha1.AnnotationExternalSandboxWebhook, v1alpha1.AnnotationExternalCallout,
 			sbx.Sandbox.Annotations, sbx.Sandbox.Labels); armed {
 			if opts.ExternalGate == nil {
 				err = fmt.Errorf("%w (%q): sandbox arms the external webhook but no callout registry is configured",
-					externalgate.ErrRegistryNotConfigured, adapterName)
+					externalhook.ErrRegistryNotConfigured, adapterName)
 				log.Error(err, "external gate cannot run for picked sandbox")
 				return
 			}
 			if !opts.ExternalGate.HasAdapter(adapterName) {
-				err = fmt.Errorf("%w: %q", externalgate.ErrAdapterNotFound, adapterName)
+				err = fmt.Errorf("%w: %q", externalhook.ErrAdapterNotFound, adapterName)
 				log.Error(err, "external gate adapter unavailable for picked sandbox")
 				return
 			}
@@ -502,8 +502,8 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 	// configuration errors and fail terminally; runtime failures are
 	// retriable so the claim machinery retries while the external task
 	// converges.
-	if err := waitExternalCallout(ctx, log, sbx.Sandbox, opts.ExternalGate); err != nil {
-		if errors.Is(err, externalgate.ErrRegistryNotConfigured) || errors.Is(err, externalgate.ErrAdapterNotFound) {
+	if err := WaitForExternalApproval(ctx, log, sbx.Sandbox, opts.ExternalGate); err != nil {
+		if errors.Is(err, externalhook.ErrRegistryNotConfigured) || errors.Is(err, externalhook.ErrAdapterNotFound) {
 			return fmt.Errorf("external callout cannot run: %w", err)
 		}
 		log.Error(err, "external callout did not approve, claim blocked")

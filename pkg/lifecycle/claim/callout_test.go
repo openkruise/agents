@@ -41,14 +41,14 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/externalhook"
 )
 
 // TestWaitExternalCallout covers the claim-time gate primitive: the webhook
 // trigger (annotation or label) arms it, an unknown adapter or nil registry
 // fails fast, and the adapter's response decides. The external service is a
 // plain HTTP test server; mTLS transport behavior is covered in
-// pkg/externalgate tests.
+// pkg/externalhook tests.
 func TestWaitExternalCallout(t *testing.T) {
 	newBox := func(armed bool, armedByLabel bool, extraAnnotations ...map[string]string) *v1alpha1.Sandbox {
 		annotations := map[string]string{}
@@ -146,14 +146,14 @@ func TestWaitExternalCallout(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			adapterName := tt.adapterName
 			if adapterName == "" {
-				adapterName = externalgate.DefaultAdapterName
+				adapterName = externalhook.DefaultAdapterName
 			}
 			var calls atomic.Int32
 			var mu sync.Mutex
-			var bodies []externalgate.Request
+			var bodies []externalhook.Request
 			srv, caPEM := newGateTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
-				var body externalgate.Request
+				var body externalhook.Request
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					w.WriteHeader(http.StatusBadRequest)
 					return
@@ -173,20 +173,20 @@ func TestWaitExternalCallout(t *testing.T) {
 				}
 			}))
 
-			var reg *externalgate.Registry
+			var reg *externalhook.Registry
 			if !tt.nilRegistry {
 				var err error
-				reg, err = externalgate.NewRegistry([]externalgate.Adapter{{
+				reg, err = externalhook.NewRegistry([]externalhook.Adapter{{
 					Name:       adapterName,
 					Endpoint:   srv.URL + "/api/v1/notify",
 					Timeout:    5 * time.Second,
 					CACertPEM:  caPEM,
 					ServerName: "127.0.0.1",
-				}}, externalgate.DefaultMaxInflight, externalgate.DefaultTimeout, nil)
+				}}, externalhook.DefaultMaxInflight, externalhook.DefaultTimeout, nil)
 				require.NoError(t, err)
 			}
 
-			err := waitExternalCallout(t.Context(), klog.Background(), tt.box, reg)
+			err := WaitForExternalApproval(t.Context(), klog.Background(), tt.box, reg)
 			if tt.expectError != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.expectError)
@@ -195,7 +195,7 @@ func TestWaitExternalCallout(t *testing.T) {
 			}
 			assert.Equal(t, tt.expectCalls, calls.Load())
 			mu.Lock()
-			got := append([]externalgate.Request(nil), bodies...)
+			got := append([]externalhook.Request(nil), bodies...)
 			mu.Unlock()
 			for _, body := range got {
 				assert.Equal(t, "sbx-1", body.Name)

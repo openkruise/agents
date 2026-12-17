@@ -24,40 +24,37 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/externalgate"
+	"github.com/openkruise/agents/pkg/externalhook"
 )
 
-// waitExternalCallout gates the claim on the sandbox's external callout
-// adapter, armed by the external sandbox webhook alone (mounts or not).
-// Sandboxes without any trigger skip the gate entirely, so legacy claims
-// stay byte-for-byte. The deprecated external-callout trigger (its value
-// names the adapter) keeps pre-existing templates working; a nil registry
-// or an unknown adapter name fails with the corresponding sentinel error so
-// callers can classify the misconfiguration instead of silently bypassing
-// the gate.
-//
-// This mirrors pkg/controller/sandbox/core.waitExternalCallout: the claim
-// engine performs the first mount, the sandbox controller performs the
-// post-recreation re-mounts, and both must pass the same gate.
-func waitExternalCallout(ctx context.Context, logger klog.Logger, sbx *v1alpha1.Sandbox, reg *externalgate.Registry) error {
-	adapterName, armed := externalgate.ResolveTrigger(
+// WaitForExternalApproval gates a sandbox on the external callout adapter's
+// synchronous approval, armed by the external sandbox webhook alone (mounts
+// or not). It is the single shared implementation for every gate site: the
+// claim engine (first mount), the sandbox controller (post-recreation
+// re-mounts) and any other caller. Sandboxes without any trigger skip the
+// gate entirely; the deprecated external-callout trigger (its value names
+// the adapter) keeps pre-existing templates working. A nil registry or an
+// unknown adapter fails with the corresponding sentinel error so callers can
+// classify the misconfiguration instead of silently bypassing the gate.
+func WaitForExternalApproval(ctx context.Context, logger klog.Logger, sbx *v1alpha1.Sandbox, reg *externalhook.Registry) error {
+	adapterName, armed := externalhook.ResolveTrigger(
 		v1alpha1.AnnotationExternalSandboxWebhook, v1alpha1.AnnotationExternalCallout, sbx.Annotations, sbx.Labels)
 	if !armed {
 		return nil
 	}
 	if reg == nil {
 		return fmt.Errorf("%w (%q): sandbox arms the external webhook but no callout registry is configured",
-			externalgate.ErrRegistryNotConfigured, adapterName)
+			externalhook.ErrRegistryNotConfigured, adapterName)
 	}
 	requestID := uuid.NewString()
 	logger.Info("waiting for external webhook approval",
 		"adapter", adapterName, "sandbox", sbx.Name, "requestId", requestID)
-	if err := reg.Invoke(ctx, adapterName, externalgate.Request{
+	if err := reg.Invoke(ctx, adapterName, externalhook.Request{
 		Name:       sbx.Name,
 		ID:         string(sbx.UID),
 		Namespace:  sbx.Namespace,
 		RequestID:  requestID,
-		Parameters: externalgate.ParametersFrom(sbx.Annotations, sbx.Labels, v1alpha1.NetworkAnnotationPrefix),
+		Parameters: externalhook.ParametersFrom(sbx.Annotations, sbx.Labels, v1alpha1.NetworkAnnotationPrefix),
 	}); err != nil {
 		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
 	}
