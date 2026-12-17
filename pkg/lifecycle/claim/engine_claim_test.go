@@ -1471,6 +1471,39 @@ func TestPickAnAvailableSandbox_CandidateCompatibilityUsesCandidateSpec(t *testi
 		assert.NotEqual(t, candidate.Name, sbx.GetName())
 	})
 
+	t.Run("command excludes Immediate ready and speculative stock", func(t *testing.T) {
+		testInfra, c := setup(t)
+		poolKey := client.ObjectKey{Namespace: "default", Name: template}
+		pool := &v1alpha1.SandboxSet{}
+		require.NoError(t, c.Get(t.Context(), poolKey, pool))
+		pool.Spec.StartupMode = v1alpha1.StartupModeDeferred
+		require.NoError(t, c.Update(t.Context(), pool))
+		require.Eventually(t, func() bool {
+			p, err := testInfra.Cache.PickSandboxSet(t.Context(), infracache.PickSandboxSetOptions{Namespace: "default", Name: template})
+			return err == nil && p.Spec.StartupMode == v1alpha1.StartupModeDeferred
+		}, time.Second, 5*time.Millisecond)
+		ready := newCandidate("old-ready", oldRevision, "512Mi")
+		creating := newCandidate("old-creating", oldRevision, "512Mi")
+		creating.Status.Phase = v1alpha1.SandboxPending
+		creating.Status.Conditions = nil
+		CreateSandboxWithStatus(t, c, ready)
+		CreateSandboxWithStatus(t, c, creating)
+		waitPool(t, testInfra, 2)
+		opts, err := ValidateAndInitClaimOptions(Options{Namespace: "default", User: "test-user", Template: template,
+			CreateOnNoStock: true, SpeculateCreatingDuration: time.Nanosecond,
+			InitRuntime: &runtimeconfig.InitRuntimeOptions{SkipInit: true, Command: []string{"app"}}})
+		require.NoError(t, err)
+		sbx, method, err := pickAnAvailableSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache)
+		require.NoError(t, err)
+		assert.Equal(t, LockTypeCreate, method)
+		assert.Equal(t, v1alpha1.StartupModeDeferred, sbx.Spec.StartupMode)
+		opts.InitRuntime = nil
+		sbx, method, err = pickAnAvailableSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache)
+		require.NoError(t, err)
+		assert.Equal(t, LockTypeUpdate, method)
+		assert.Equal(t, ready.Name, sbx.Name)
+	})
+
 	t.Run("same-name probe replacement stays within the exact limit", func(t *testing.T) {
 		testInfra, c := setup(t)
 		candidate := newCandidate("old-at-exact-probe-limit", oldRevision, "512Mi")

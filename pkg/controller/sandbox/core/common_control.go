@@ -185,6 +185,9 @@ func (r *commonControl) EnsureSandboxRunning(ctx context.Context, args EnsureFun
 		newStatus.Phase = agentsv1alpha1.SandboxRunning
 		if ready := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady)); ready != nil && ready.Status == metav1.ConditionTrue {
 			_, err := fenceDeferredStartupReady(box, pod, newStatus)
+			if err == nil {
+				err = fenceDeferredStartupHealth(box, newStatus)
+			}
 			return 0, err
 		}
 	}
@@ -280,7 +283,23 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	}
 
 	r.syncStatusFromPod(pod, newStatus, true)
-	return 0, nil
+	return 0, fenceDeferredStartupHealth(box, newStatus)
+}
+
+// fenceDeferredStartupHealth withholds successful delivery accounting without
+// asking the lifecycle initializer to replay an already-published startup.
+func fenceDeferredStartupHealth(box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus) error {
+	if box.Spec.StartupMode != agentsv1alpha1.StartupModeDeferred || box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] != agentsv1alpha1.True {
+		return nil
+	}
+	request, err := utilruntime.GetInitRuntimeRequest(box)
+	if err == nil && request != nil && request.StartupHealthPending {
+		utils.SetSandboxCondition(status, metav1.Condition{
+			Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse,
+			Reason: "StartupHealthPending", Message: "Waiting for post-publication application health", LastTransitionTime: metav1.Now(),
+		})
+	}
+	return err
 }
 
 // fenceDeferredStartupReady applies to both the first Running transition and

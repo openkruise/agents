@@ -100,7 +100,7 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	// Step 2: Get current count from status
 	statusCount := claim.Status.ClaimedReplicas
 
-	waitForCount, err := c.resumeDeferredClaims(ctx, claim, sandboxSet)
+	waitForCount, err := c.resumeDeferredClaims(ctx, claim)
 	if err != nil {
 		return RequeueAfter(ClaimRetryInterval), err
 	}
@@ -633,38 +633,42 @@ func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agent
 }
 
 // resumeDeferredClaims reports whether ownership must settle before any new pick.
-func (c *commonControl) resumeDeferredClaims(ctx context.Context, claim *agentsv1alpha1.SandboxClaim, pool *agentsv1alpha1.SandboxSet) (bool, error) {
+func (c *commonControl) resumeDeferredClaims(ctx context.Context, claim *agentsv1alpha1.SandboxClaim) (bool, error) {
 	boxes, err := c.cache.ListSandboxes(ctx, cache.ListSandboxesOptions{User: string(claim.UID), Namespace: claim.Namespace})
 	if err != nil {
 		return false, err
 	}
-	var opts *claimengine.Options
 	waitForCount := false
 	for _, box := range boxes {
 		state, _ := utils.GetSandboxState(box)
-		if state == sandboxstate.Dead || state == sandboxstate.Expired || box.Spec.StartupMode != agentsv1alpha1.StartupModeDeferred {
+		if box.Spec.StartupMode != agentsv1alpha1.StartupModeDeferred || !box.DeletionTimestamp.IsZero() || state == sandboxstate.Expired {
 			continue
 		}
 		request, err := runtimeclient.GetInitRuntimeRequest(box)
 		if err != nil {
 			return false, err
 		}
-		if request != nil && request.StartupDelivered {
+		if state == sandboxstate.Dead {
+			// A post-publication application failure is not an unallocated slot.
+			// A prepared attempt may also have published before its final write.
+			if request != nil && (request.StartupHealthPending || (!request.StartupDelivered && request.StartupAttempt != nil && request.StartupAttempt.PodUID != "")) {
+				waitForCount = true
+			}
+			continue
+		}
+		if request != nil && request.StartupDelivered && !request.StartupHealthPending {
 			if state == sandboxstate.Provisioning {
 				waitForCount = true
 			}
 			continue
 		}
-		if opts == nil {
-			originalPool := pool.DeepCopy()
-			originalPool.Spec.StartupMode = box.Spec.StartupMode
-			built, err := c.buildClaimOptions(ctx, claim, originalPool)
-			if err != nil {
-				return false, err
-			}
-			opts = &built
+		opts := claimengine.Options{WaitReadyTimeout: claimengine.DefaultWaitReadyTimeout, RuntimeTLSBundle: c.runtimeTLSBundle}
+		if timeout := claim.Spec.WaitReadyTimeout; timeout != nil && timeout.Duration > 0 {
+			opts.WaitReadyTimeout = timeout.Duration
 		}
-		if err := claimengine.ResumeDeferredClaim(ctx, box, *opts, c.cache); err != nil {
+		if err := claimengine.ResumeDeferredClaim(ctx, box, opts, c.cache, func(ctx context.Context, current *agentsv1alpha1.Sandbox) (*runtimeconfig.CSIMountOptions, error) {
+			return runtimeclient.ResolveCSIMountFromAnnotation(ctx, current, c.Client, c.cache, c.storageRegistry)
+		}); err != nil {
 			return false, err
 		}
 		waitForCount = true

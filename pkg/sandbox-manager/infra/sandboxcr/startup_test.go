@@ -17,6 +17,7 @@ limitations under the License.
 package sandboxcr
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -174,8 +175,16 @@ func TestCloneDeferredStartupDelivery(t *testing.T) {
 }
 
 func TestResumeDeferredClaim(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		t.Run(fmt.Sprintf("delivery-fails=%t", fail), func(t *testing.T) {
+	for _, tt := range []struct {
+		name                       string
+		fail, published, preparing bool
+	}{
+		{name: "interrupted before preparation"},
+		{name: "publication fails", fail: true},
+		{name: "publication succeeded but completion was not recorded", published: true, preparing: true},
+		{name: "preparation is uncertain, do not replay", fail: true, preparing: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			const stage = "/mnt/envd/claim/.startup-TEST000000"
 			processServer := testutils.NewTestRuntimeServer(testutils.TestRuntimeServerOptions{
 				RunCommandImmediately: true,
@@ -189,6 +198,14 @@ func TestResumeDeferredClaim(t *testing.T) {
 					processServer.Config.Handler.ServeHTTP(w, r)
 					return
 				}
+				if r.Method == http.MethodGet {
+					if tt.published {
+						_, _ = io.WriteString(w, "sandbox-uid")
+						return
+					}
+					http.NotFound(w, r)
+					return
+				}
 				mu.Lock()
 				defer mu.Unlock()
 				calls++
@@ -200,14 +217,18 @@ func TestResumeDeferredClaim(t *testing.T) {
 					assert.NoError(t, err)
 					assert.Equal(t, "sandbox-uid", string(data), "publication binds the stable Sandbox UID")
 				}
-				if fail {
+				if tt.fail {
 					http.Error(w, "failed", http.StatusForbidden)
 					return
 				}
 				w.WriteHeader(http.StatusNoContent)
 			}))
 			defer server.Close()
-			record, err := json.Marshal(runtimeconfig.InitRuntimeOptions{SkipInit: true})
+			initRequest := runtimeconfig.InitRuntimeOptions{SkipInit: !tt.preparing}
+			if tt.preparing {
+				initRequest.StartupAttempt = &runtimeconfig.StartupAttempt{PodUID: "current-pod-uid"}
+			}
+			record, err := json.Marshal(initRequest)
 			require.NoError(t, err)
 			box := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "claimed", Namespace: "default", UID: "sandbox-uid", Generation: 2, Annotations: map[string]string{
 				v1alpha1.AnnotationRuntimeURL: server.URL, v1alpha1.AnnotationInitRuntimeRequest: string(record),
@@ -227,8 +248,8 @@ func TestResumeDeferredClaim(t *testing.T) {
 			stale := box.DeepCopy()
 			stale.Generation = 1
 			stale.Status.ObservedGeneration = 1
-			err = claimengine.ResumeDeferredClaim(t.Context(), stale, claimengine.Options{WaitReadyTimeout: time.Second}, cache)
-			if fail {
+			err = claimengine.ResumeDeferredClaim(t.Context(), stale, claimengine.Options{WaitReadyTimeout: time.Second}, cache, nil)
+			if tt.fail {
 				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
@@ -237,14 +258,18 @@ func TestResumeDeferredClaim(t *testing.T) {
 			require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(box), stored))
 			request, err := runtime.GetInitRuntimeRequest(stored)
 			require.NoError(t, err)
-			assert.Equal(t, !fail, request.StartupDelivered)
-			if !fail {
+			assert.Equal(t, !tt.fail, request.StartupDelivered)
+			if !tt.fail {
 				assert.Equal(t, "current-pod-uid", request.StartupPodUID)
-				require.NoError(t, claimengine.ResumeDeferredClaim(t.Context(), stored, claimengine.Options{}, cache))
+				require.NoError(t, claimengine.ResumeDeferredClaim(t.Context(), stored, claimengine.Options{}, cache, nil))
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			assert.Equal(t, 1, calls)
+			if tt.preparing {
+				assert.Zero(t, calls, "do not replay publication or initialization")
+			} else {
+				assert.Equal(t, 1, calls)
+			}
 		})
 	}
 }
@@ -255,6 +280,7 @@ func TestWaitForSandboxReadyDeferredStartup(t *testing.T) {
 		mutate     func(*v1alpha1.Sandbox, *corev1.Pod)
 		wantErr    bool
 		snapshotRV string
+		errorText  string
 	}{
 		{name: "owned native Ready bypasses gated Sandbox Ready"},
 		{name: "pre-claim resource version waits", wantErr: true, snapshotRV: "2", mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) { box.ResourceVersion = "1" }},
@@ -264,6 +290,16 @@ func TestWaitForSandboxReadyDeferredStartup(t *testing.T) {
 		{name: "Pod without IP waits", wantErr: true, mutate: func(_ *v1alpha1.Sandbox, pod *corev1.Pod) { pod.Status.PodIP = "" }},
 		{name: "upgrade initialization also avoids circular wait", mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) { box.Status.Phase = v1alpha1.SandboxUpgrading }},
 		{name: "unobserved generation waits", wantErr: true, mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) { box.Status.ObservedGeneration-- }},
+		{name: "old generation failure must not abort", wantErr: true, errorText: "(wait 100ms)", mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) {
+			box.Status.ObservedGeneration--
+			box.Status.Conditions[0].Reason = v1alpha1.SandboxReadyReasonPodCreateFailed
+		}},
+		{name: "transient scheduling failure does not abort", mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) {
+			box.Status.Conditions[0].Reason = v1alpha1.SandboxReadyReasonUnschedulable
+		}},
+		{name: "current generation definitive failure aborts", wantErr: true, errorText: "sandbox startup failed (reason=PodCreateFailed)", mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) {
+			box.Status.Conditions[0].Reason = v1alpha1.SandboxReadyReasonPodCreateFailed
+		}},
 		{name: "successor Sandbox UID rejected", wantErr: true, mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) { box.UID = "successor" }},
 		{name: "unowned Pod rejected", wantErr: true, mutate: func(_ *v1alpha1.Sandbox, pod *corev1.Pod) { pod.OwnerReferences = nil }},
 		{name: "previous Sandbox owner rejected", wantErr: true, mutate: func(_ *v1alpha1.Sandbox, pod *corev1.Pod) { pod.OwnerReferences[0].UID = "old-sandbox" }},
@@ -325,6 +361,9 @@ func TestWaitForSandboxReadyDeferredStartup(t *testing.T) {
 			_, creation, err := waitForSandboxReady(t.Context(), sbx, 100*time.Millisecond, cache, true)
 			if tt.wantErr {
 				require.Error(t, err)
+				if tt.errorText != "" {
+					require.ErrorContains(t, err, tt.errorText)
+				}
 				return
 			}
 			require.NoError(t, err)
@@ -692,7 +731,7 @@ func (rt *startupPublicationRuntime) withCompletionChecks(cache infracache.Provi
 					if strings.Contains(rt.fault, "record-denied") {
 						return apierrors.NewForbidden(v1alpha1.Resource("sandboxes"), box.Name, errors.New("test completion denied"))
 					}
-				} else if box.Annotations[identity.AgentKeyTokenRefreshStatus] != "" {
+				} else if patchData, err := patch.Data(obj); err == nil && bytes.Contains(patchData, []byte(identity.AgentKeyTokenRefreshStatus)) {
 					rt.calls = append(rt.calls, "token-record")
 					assert.Zero(rt.t, rt.published)
 				}

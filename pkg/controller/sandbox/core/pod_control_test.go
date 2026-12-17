@@ -93,7 +93,7 @@ func TestGenerateDeferredPod(t *testing.T) {
 			assert.Equal(t, []string{"--", "/app"}, main.Args)
 			assert.Equal(t, []string{"/runtime-startup"}, main.StartupProbe.Exec.Command)
 			assert.Equal(t, []string{"/runtime-live"}, main.LivenessProbe.Exec.Command)
-			assert.Equal(t, []string{"/bin/bash", utils.RunWithEnvsScript, "--probe", "--", "/app-ready"}, main.ReadinessProbe.Exec.Command)
+			assert.Equal(t, []string{"/bin/bash", utils.RunWithEnvsScript, "--probe", utils.StartupHealthReportArg, "--", "/app-ready"}, main.ReadinessProbe.Exec.Command)
 			require.Len(t, pod.Spec.InitContainers, 2)
 			assert.Equal(t, "envd-scripts", pod.Spec.InitContainers[0].Name)
 			assert.Equal(t, pod.Spec.InitContainers[1].Image, pod.Spec.InitContainers[0].Image)

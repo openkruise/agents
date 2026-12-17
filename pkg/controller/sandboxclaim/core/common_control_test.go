@@ -70,9 +70,11 @@ func TestEnsureClaimResumesInterruptedStartup(t *testing.T) {
 		name               string
 		fail, notReady     bool
 		readyStatusDelayed bool
+		poolDroppedProbe   bool
 	}{
 		{name: "successful recovery"}, {name: "delivery failure", fail: true}, {name: "temporary NotReady", notReady: true},
 		{name: "recovery holds the replica slot before Ready is persisted", readyStatusDelayed: true},
+		{name: "recovery does not revalidate against a pool that removed a probe", poolDroppedProbe: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			processServer := testutils.NewTestRuntimeServer(testutils.TestRuntimeServerOptions{
@@ -84,6 +86,10 @@ func TestEnsureClaimResumesInterruptedStartup(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/files" {
 					processServer.Config.Handler.ServeHTTP(w, r)
+					return
+				}
+				if r.Method == http.MethodGet {
+					http.NotFound(w, r)
 					return
 				}
 				if tt.fail {
@@ -103,6 +109,15 @@ func TestEnsureClaimResumesInterruptedStartup(t *testing.T) {
 			if tt.notReady || tt.readyStatusDelayed {
 				box.Status.Conditions[0].Status = metav1.ConditionFalse
 				box.Status.Conditions[0].Reason = "StartupDeliveryPending"
+			}
+			if tt.poolDroppedProbe {
+				claim.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{Pause: &agentsv1alpha1.PausePolicy{
+					WhenProbedIdleState: &agentsv1alpha1.ProbedIdleStateRule{Probe: "Active"},
+				}}
+				box.Spec.AutoPausePolicy = claim.Spec.AutoPausePolicy.DeepCopy()
+				box.Spec.Probes = []agentsv1alpha1.Probe{{Name: "Active"}}
+				_, validationErr := (&commonControl{}).buildClaimOptions(t.Context(), claim, pool)
+				require.ErrorIs(t, validationErr, ErrInvalidClaimSpec)
 			}
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 				Name: box.Name, Namespace: box.Namespace, UID: box.Status.PodInfo.PodUID,
@@ -4933,4 +4948,49 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeferredCheckpointClaimCanPublishBeforeSandboxReady(t *testing.T) {
+	const stage = "/mnt/envd/claim/.startup-TEST000000"
+	processServer := testutils.NewTestRuntimeServer(testutils.TestRuntimeServerOptions{
+		RunCommandImmediately: true,
+		RunCommandResult:      runtimeclient.RunCommandResult{Exited: true, Stdout: []string{stage + "\n"}},
+	})
+	defer processServer.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/files" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		processServer.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	claim := &agentsv1alpha1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: "default", UID: "claim"},
+		Spec: agentsv1alpha1.SandboxClaimSpec{CheckpointName: "snapshot"}}
+	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "restored", Namespace: claim.Namespace, UID: "box",
+		Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True}, Annotations: map[string]string{
+			agentsv1alpha1.AnnotationOwner: string(claim.UID), agentsv1alpha1.AnnotationRuntimeURL: server.URL,
+			agentsv1alpha1.AnnotationRuntimeAccessToken: runtimeclient.AccessToken,
+			agentsv1alpha1.AnnotationInitRuntimeRequest: `{"skipInit":true,"startupAttempt":{}}`,
+		}}, Spec: agentsv1alpha1.SandboxSpec{StartupMode: agentsv1alpha1.StartupModeDeferred},
+		Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning, PodInfo: agentsv1alpha1.PodInfo{PodUID: "pod"},
+			Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: "StartupDeliveryPending"}}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: box.Name, Namespace: box.Namespace, UID: "pod",
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.GroupVersion.WithKind("Sandbox"))}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+	provider, cli, err := cachetest.NewTestCache(t, box, pod)
+	require.NoError(t, err)
+	control := NewCommonControl(cli, record.NewFakeRecorder(10), provider, nil).(*commonControl)
+	status := &agentsv1alpha1.SandboxClaimStatus{}
+	failure, err := control.observeCheckpointClaimReplicas(t.Context(), ClaimArgs{Claim: claim, NewStatus: status}, []agentsv1alpha1.Sandbox{*box}, 1)
+	require.NoError(t, err)
+	require.Empty(t, failure)
+	assert.Zero(t, status.ClaimedReplicas, "publish before Sandbox Ready, but do not count it before Ready is observed")
+	stored := &agentsv1alpha1.Sandbox{}
+	require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(box), stored))
+	request, err := runtimeclient.GetInitRuntimeRequest(stored)
+	require.NoError(t, err)
+	require.True(t, request.StartupDelivered)
+	assert.NotEmpty(t, stored.Annotations[agentsv1alpha1.AnnotationClaimTime])
 }

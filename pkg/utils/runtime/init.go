@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/logs"
 	"github.com/openkruise/agents/pkg/utils/runtime/config"
 )
@@ -82,6 +83,8 @@ func (i *initAPI) Init(ctx context.Context, opts config.InitRuntimeOptions) erro
 	opts.Command = nil
 	opts.StartupDelivered = false
 	opts.StartupPodUID = ""
+	opts.StartupHealthPending = false
+	opts.StartupAttempt = nil
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(i.r.sbx))
 	transport := i.r.transportLogValues(i.r.sbx)
 	log.Info("init runtime starting", append(transport, "reInit", opts.ReInit)...)
@@ -126,6 +129,12 @@ func GetInitRuntimeRequest(s metav1.Object) (*config.InitRuntimeOptions, error) 
 var ErrStartupDeliveryPending = errors.New("claim startup post-processing is incomplete")
 
 func RecordStartupDelivered(ctx context.Context, box *agentsv1alpha1.Sandbox, c client.Client) error {
+	return recordStartupState(ctx, box, c, nil)
+}
+
+// recordStartupState acknowledges publication or, with a verified container ID,
+// clears the independent post-publication health gate for that same target.
+func recordStartupState(ctx context.Context, box *agentsv1alpha1.Sandbox, c client.Client, healthyContainerID *string) error {
 	if box == nil || box.Status.PodInfo.PodUID == "" {
 		return fmt.Errorf("sandbox has no pod UID for startup completion")
 	}
@@ -152,6 +161,9 @@ func RecordStartupDelivered(ctx context.Context, box *agentsv1alpha1.Sandbox, c 
 		if err := c.Get(ctx, key, current); err != nil {
 			return retryAPIError(fmt.Errorf("read sandbox before recording startup completion: %w", err))
 		}
+		if current.UID == box.UID && !expectations.IsResourceVersionNewerOrEqual(box.ResourceVersion, current.ResourceVersion) {
+			return false, nil
+		}
 		current = current.DeepCopy()
 		pod := &corev1.Pod{}
 		if err := c.Get(ctx, key, pod); err != nil {
@@ -161,35 +173,16 @@ func RecordStartupDelivered(ctx context.Context, box *agentsv1alpha1.Sandbox, c 
 		if current.UID != box.UID || pod.UID != box.Status.PodInfo.PodUID || owner == nil || owner.UID != box.UID {
 			return false, fmt.Errorf("sandbox or pod generation changed during startup delivery")
 		}
-		request, err := GetInitRuntimeRequest(current)
+		request, err := nextStartupRecord(box, current, pod, healthyContainerID)
 		if err != nil {
 			return false, err
 		}
 		if request == nil {
-			return false, fmt.Errorf("claimed Deferred sandbox has no recorded startup data")
-		}
-		if request.StartupDelivered && request.StartupPodUID == string(pod.UID) {
-			// Only completion metadata may differ after a lost response. A changed
-			// startup payload is still a semantic fence, even for the same PodUID.
-			expected, err := GetInitRuntimeRequest(box)
-			if err != nil {
-				return false, err
-			}
-			if expected == nil || expected.SkipInit != request.SkipInit || expected.AccessToken != request.AccessToken ||
-				expected.SkipRefresh != request.SkipRefresh || !maps.Equal(expected.EnvVars, request.EnvVars) ||
-				!slices.Equal(expected.Command, request.Command) {
-				return false, fmt.Errorf("startup request changed during delivery")
-			}
 			box.Annotations = current.Annotations
 			box.ResourceVersion = current.ResourceVersion
 			lastErr = nil
 			return true, nil
 		}
-		if current.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] != box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] {
-			return false, fmt.Errorf("startup request changed during delivery")
-		}
-		request.StartupDelivered = true
-		request.StartupPodUID = string(pod.UID)
 		// #nosec G117 -- Preserve the runtime token only in its existing replay annotation.
 		raw, err := json.Marshal(request)
 		if err != nil {
@@ -209,6 +202,52 @@ func RecordStartupDelivered(ctx context.Context, box *agentsv1alpha1.Sandbox, c 
 		return lastErr
 	}
 	return errors.Join(err, lastErr, ctx.Err())
+}
+
+// nextStartupRecord returns nil when the desired state is already recorded.
+func nextStartupRecord(box, current *agentsv1alpha1.Sandbox, pod *corev1.Pod, healthyContainerID *string) (*config.InitRuntimeOptions, error) {
+	request, err := GetInitRuntimeRequest(current)
+	if err != nil {
+		return nil, err
+	}
+	if request == nil {
+		return nil, fmt.Errorf("claimed Deferred sandbox has no recorded startup data")
+	}
+	if healthyContainerID != nil && !startupHealthTargetMatches(box, current, pod, request, *healthyContainerID) {
+		return nil, fmt.Errorf("startup health target changed before recording success")
+	}
+	if request.StartupDelivered && request.StartupPodUID == string(pod.UID) {
+		// Completion metadata can differ after a lost response, but changes
+		// to the startup payload are still fenced even for the same Pod.
+		expected, err := GetInitRuntimeRequest(box)
+		if err != nil {
+			return nil, err
+		}
+		if !sameStartupRequest(expected, request) {
+			return nil, fmt.Errorf("startup request changed during delivery")
+		}
+		if healthyContainerID == nil || !request.StartupHealthPending {
+			return nil, nil
+		}
+	} else if current.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] != box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] {
+		return nil, fmt.Errorf("startup request changed during delivery")
+	}
+	if !request.StartupDelivered {
+		request.StartupHealthPending, _ = startupHealthProbe(pod)
+	}
+	if healthyContainerID != nil {
+		request.StartupHealthPending = false
+	}
+	request.StartupAttempt = nil
+	request.StartupDelivered = true
+	request.StartupPodUID = string(pod.UID)
+	return request, nil
+}
+
+func sameStartupRequest(expected, current *config.InitRuntimeOptions) bool {
+	return expected != nil && expected.SkipInit == current.SkipInit && expected.AccessToken == current.AccessToken &&
+		expected.SkipRefresh == current.SkipRefresh && maps.Equal(expected.EnvVars, current.EnvVars) &&
+		slices.Equal(expected.Command, current.Command)
 }
 
 // InitRuntime sends an init request to the sandbox runtime sidecar. It is a

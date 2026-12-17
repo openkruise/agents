@@ -532,6 +532,18 @@ remote termination remains unconfirmed, the sandbox stays owned for manual verif
 being deleted or assigned a new shutdown deadline. A current-Pod publication signal permits completion
 bookkeeping to recover without replaying post-processing.
 
+After publishing, Deferred claim/create also waits for application health when the main workload
+container configures an exec `readinessProbe`, or an exec `startupProbe` if no application
+readiness probe is configured. Kubelet executes the real application probe after publication;
+prewarming success, runtime health, and liveness do not count. Startup-only workloads use a
+request-driven readiness hook because kubelet may already have completed the startup probe.
+A configured check that cannot be instrumented fails rather than silently opting out.
+
+Without a qualifying application probe, success only means startup was triggered. A health timeout
+leaves publication and the binding intact; resuming the delivery checks health without re-running
+initialization, token propagation, or CSI mounts. This is initial-delivery behavior; it does not add
+an application-health gate to ordinary lifecycle replay.
+
 #### 3.1. Claim-Level Command Override
 
 A claim may replace the main process argv for its own sandbox. Because the wrapper has not exec'd yet,
