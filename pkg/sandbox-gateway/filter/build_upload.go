@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strings"
 
 	"github.com/envoyproxy/envoy/contrib/golang/common/go/api"
 
@@ -33,10 +34,9 @@ import (
 )
 
 type buildUpload struct {
-	prefix   []byte
-	suffix   []byte
-	started  bool
-	finished bool
+	prefix  []byte
+	suffix  []byte
+	started bool
 }
 
 const buildUploadAPIKeyHeader = "x-api-key"
@@ -45,16 +45,10 @@ func (f *sandboxFilter) startBuildUpload(header api.RequestHeaderMap, route sand
 	if port != utils.RuntimePort || header.Method() != http.MethodPut {
 		return f.rejectBuildUpload(http.StatusForbidden, "method_or_port")
 	}
-	endpoint, err := url.ParseRequestURI(requestPath)
-	if err != nil || endpoint.IsAbs() || endpoint.EscapedPath() != "/files" {
+	hash, ok := strings.CutPrefix(requestPath, "/files?build-upload=")
+	if !ok {
 		return f.rejectBuildUpload(http.StatusForbidden, "path")
 	}
-	query, err := url.ParseQuery(endpoint.RawQuery)
-	hashes := query["build-upload"]
-	if err != nil || len(query) != 1 || len(hashes) != 1 {
-		return f.rejectBuildUpload(http.StatusForbidden, "query")
-	}
-	hash := hashes[0]
 	if !sandboxtemplate.ValidFilesHash(hash) {
 		return f.rejectBuildUpload(http.StatusForbidden, "hash")
 	}
@@ -120,7 +114,7 @@ func (f *sandboxFilter) rejectBuildUpload(code int, reason string) api.StatusTyp
 }
 
 func (f *sandboxFilter) DecodeData(buffer api.BufferInstance, endStream bool) api.StatusType {
-	if f.upload == nil || f.upload.finished {
+	if f.upload == nil {
 		return api.Continue
 	}
 	if !f.upload.started {
@@ -133,31 +127,22 @@ func (f *sandboxFilter) DecodeData(buffer api.BufferInstance, endStream bool) ap
 		if err := buffer.Append(f.upload.suffix); err != nil {
 			return f.rejectBuildUpload(http.StatusInternalServerError, "buffer_append")
 		}
-		f.upload.finished = true
 	}
 	return api.Continue
 }
 
 func (f *sandboxFilter) DecodeTrailers(trailers api.RequestTrailerMap) api.StatusType {
 	if f.upload != nil {
-		if trailers != nil {
-			f.clearBuildUploadHeaders(trailers, accessTokenHeader, "authorization", "content-type")
-		}
+		f.clearBuildUploadHeaders(trailers, accessTokenHeader, "authorization", "content-type")
 		f.finishBuildUpload()
 	}
 	return api.Continue
 }
 
 func (f *sandboxFilter) finishBuildUpload() {
-	if f.upload.finished {
-		return
-	}
-	var data []byte
+	data := f.upload.suffix
 	if !f.upload.started {
-		data = append(data, f.upload.prefix...)
-		f.upload.started = true
+		data = append(f.upload.prefix, f.upload.suffix...)
 	}
-	data = append(data, f.upload.suffix...)
 	f.callbacks.DecoderFilterCallbacks().AddData(data, true)
-	f.upload.finished = true
 }

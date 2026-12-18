@@ -282,9 +282,9 @@ func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxO
 	var err error
 	if build := opts.TemplateBuild; build != nil {
 		log = log.WithValues("buildID", build.BuildID)
-		template, checkpoint, err = getTemplateBuildCheckpoint(ctx, cache.GetClient(), opts)
+		template, checkpoint, err = getTemplateBuildCheckpoint(ctx, cache, opts)
 	} else {
-		template, checkpoint, err = getLegacyCheckpointAndTemplate(ctx, cache, opts.Namespace, opts.CheckPointID)
+		template, checkpoint, err = getLegacyTemplateAndCheckpoint(ctx, cache, opts.Namespace, opts.CheckPointID)
 		// A checkpoint can disappear between the initial lookup and clone.
 		// Preserve NotFound regardless of when it disappears.
 		if errors.Is(err, infracache.ErrCheckpointNotFound) {
@@ -305,7 +305,7 @@ func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxO
 // Legacy checkpoints have a companion SandboxTemplate of the same name.
 // Keep the checkpoint on a failed template lookup so deletion can distinguish
 // a missing companion from a missing checkpoint.
-func getLegacyCheckpointAndTemplate(ctx context.Context, cache infracache.Provider, namespace, checkpointID string) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
+func getLegacyTemplateAndCheckpoint(ctx context.Context, cache infracache.Provider, namespace, checkpointID string) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
 	checkpoint, err := cache.GetCheckpoint(ctx, infracache.GetCheckpointOptions{Namespace: namespace, CheckpointID: checkpointID})
 	if err != nil {
 		return nil, nil, err
@@ -319,7 +319,7 @@ func getLegacyCheckpointAndTemplate(ctx context.Context, cache infracache.Provid
 
 // A missing SandboxTemplate must not prevent deleting its checkpoint.
 func findCheckpointForDelete(ctx context.Context, cache infracache.Provider, namespace, checkpointID string) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
-	template, checkpoint, err := getLegacyCheckpointAndTemplate(ctx, cache, namespace, checkpointID)
+	template, checkpoint, err := getLegacyTemplateAndCheckpoint(ctx, cache, namespace, checkpointID)
 	if checkpoint != nil && apierrors.IsNotFound(err) {
 		klog.FromContext(ctx).Info("sandbox template missing; deleting checkpoint only", "checkpointID", checkpointID, "key", client.ObjectKeyFromObject(checkpoint))
 		return nil, checkpoint, nil

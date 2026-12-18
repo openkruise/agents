@@ -88,6 +88,12 @@ type Provider interface {
 	// Unschedulable pod keeps waiting until the timeout because the
 	// scheduler may still place it.
 	NewSandboxWaitReadyTask(ctx context.Context, sbx *agentsv1alpha1.Sandbox) *cacheutils.WaitTask[*agentsv1alpha1.Sandbox]
+	// NewBuildSandboxReadyTask can wait for creation and reads only the informer.
+	NewBuildSandboxReadyTask(ctx context.Context, sbx *agentsv1alpha1.Sandbox) *cacheutils.WaitTask[*agentsv1alpha1.Sandbox]
+
+	// These lookups briefly wait for the named object to appear in the informer.
+	GetVisibleSandboxTemplate(ctx context.Context, key client.ObjectKey) (*agentsv1alpha1.SandboxTemplate, error)
+	GetVisibleCheckpoint(ctx context.Context, key client.ObjectKey) (*agentsv1alpha1.Checkpoint, error)
 
 	// NewCheckpointTask builds an immutable wait task for a Checkpoint that
 	// succeeds when Status.Phase == CheckpointSucceeded (with non-empty

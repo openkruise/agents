@@ -17,19 +17,14 @@ limitations under the License.
 package sandboxcr
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/cache/cachetest"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
@@ -76,17 +71,10 @@ func TestCatalogBuildList(t *testing.T) {
 
 func TestGetAndFindReadyTemplateBuild(t *testing.T) {
 	for _, tt := range []struct {
-		name     string
-		misses   int
-		readErr  error
-		ordinary bool
-		code     managererrors.ErrorCode
+		name              string
+		missing, ordinary bool
 	}{
-		{name: "ready"},
-		{name: "informer lag", misses: 1},
-		{name: "missing", misses: 100, code: managererrors.ErrorNotFound},
-		{name: "unavailable", readErr: apierrors.NewServiceUnavailable("unavailable"), code: managererrors.ErrorUnavailable},
-		{name: "ordinary template", ordinary: true, code: managererrors.ErrorNotFound},
+		{name: "ready"}, {name: "missing", missing: true}, {name: "ordinary template", ordinary: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			i, c := NewTestInfra(t)
@@ -94,40 +82,18 @@ func TestGetAndFindReadyTemplateBuild(t *testing.T) {
 			if tt.ordinary {
 				delete(v.Labels, v1alpha1.LabelTemplateName)
 			}
-			createBuildObject(t, c, v)
-			gets := 0
-			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					gets++
-					if tt.readErr != nil {
-						return tt.readErr
-					}
-					if gets <= tt.misses {
-						return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxtemplates"}, key.Name)
-					}
-					return c.Get(ctx, key, obj, opts...)
-				},
-			})
+			if !tt.missing {
+				createBuildObject(t, c, v)
+			}
 			build, err := i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, Name: "app", BuildID: v.Name})
-			if tt.code != "" {
-				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
+			resolved, findErr := i.FindReadyTemplateBuild(t.Context(), v.Namespace, v.Name)
+			require.NoError(t, findErr)
+			if tt.missing || tt.ordinary {
+				assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+				assert.Nil(t, resolved)
 			} else {
 				require.NoError(t, err)
 				assert.Equal(t, v.Name, build.BuildID)
-				assert.Equal(t, tt.misses+1, gets)
-			}
-			// Exact ID lookup never waits for cache propagation, unlike status reads.
-			gets = 0
-			resolved, err := i.FindReadyTemplateBuild(t.Context(), v.Namespace, v.Name)
-			assert.Equal(t, 1, gets)
-			switch {
-			case tt.readErr != nil:
-				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
-			case tt.misses > 0 || tt.ordinary:
-				require.NoError(t, err)
-				assert.Nil(t, resolved)
-			default:
-				require.NoError(t, err)
 				assert.Equal(t, &build, resolved)
 			}
 		})

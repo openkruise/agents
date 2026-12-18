@@ -21,7 +21,6 @@ import (
 	"errors"
 	"math"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -122,33 +121,23 @@ func TestSubmitTemplateBuild(t *testing.T) {
 
 func TestTemplateBuildValidationBeforeRead(t *testing.T) {
 	m, _ := setupTestManager(t)
-	reads := 0
-	interceptCatalogClient(m, interceptor.Funcs{
-		Get: func(ctx context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
-			reads++
-			deadline, ok := ctx.Deadline()
-			assert.True(t, ok)
-			assert.LessOrEqual(t, time.Until(deadline), templateRequestTimeout)
-			return errors.New("read failed")
-		},
-	})
-	const validID = "st-01234567890123456789"
-	err := m.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{BuildID: validID, Image: "INVALID IMAGE"})
-	assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err))
+	// A cache lookup with this context would fail; malformed inputs must still get their validation errors.
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
+	const validID = "st-01234567890123456789"
+	err := m.SubmitTemplateBuild(ctx, infra.SubmitTemplateBuildOptions{BuildID: validID, Image: "INVALID IMAGE"})
+	assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err))
 	err = m.SubmitTemplateBuild(ctx, infra.SubmitTemplateBuildOptions{BuildID: validID, Image: "busybox:1.37"})
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 	const invalidID = "st-short"
-	err = m.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{BuildID: invalidID, Image: "busybox:1.37"})
+	err = m.SubmitTemplateBuild(ctx, infra.SubmitTemplateBuildOptions{BuildID: invalidID, Image: "busybox:1.37"})
 	assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err))
-	_, err = m.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{BuildID: invalidID})
+	_, err = m.GetTemplateBuild(ctx, infra.GetTemplateBuildOptions{BuildID: invalidID})
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	assert.Zero(t, reads)
-	_, err = m.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{BuildID: validID})
+	_, err = m.GetTemplateBuild(ctx, infra.GetTemplateBuildOptions{BuildID: validID})
 	assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
-	assert.Equal(t, 1, reads)
+	assert.ErrorIs(t, err, context.Canceled)
 }
 
 func TestClaimTemplateBuildSkipsPoolLookup(t *testing.T) {

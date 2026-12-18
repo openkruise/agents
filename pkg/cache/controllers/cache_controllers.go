@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
+	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/logs"
@@ -140,6 +141,24 @@ func (r *WaitReconciler[T]) loadWaitHook(key string) (*cacheutils.WaitEntry[T], 
 		return nil, false
 	}
 	return entry, true
+}
+
+func NewSandboxTemplate() *agentsv1alpha1.SandboxTemplate {
+	return &agentsv1alpha1.SandboxTemplate{}
+}
+
+// AddSandboxTemplateWaitReconciler enables template visibility waits on the manager cache.
+func AddSandboxTemplateWaitReconciler(mgr manager.Manager, waitHooks *sync.Map) error {
+	r := &WaitReconciler[*agentsv1alpha1.SandboxTemplate]{
+		Client:    mgr.GetClient(),
+		Name:      "SandboxTemplateWait",
+		waitHooks: waitHooks,
+		NewObject: NewSandboxTemplate,
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		For(r.NewObject()).
+		Named("cache-sandboxtemplate-wait-controller").
+		Complete(r)
 }
 
 // CacheControllerHandlers holds references to the custom reconcilers

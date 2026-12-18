@@ -1217,7 +1217,8 @@ images are approved before the actual-environment run.
 
 ### Upload
 
-- Signed UID/Pod/path/expiry scope.
+- Build uploads require a valid blob key and an `X-Access-Token` matching
+  the running Build Sandbox route, even when ordinary traffic authentication is disabled.
 - Runtime and TLS initialization; no credential leakage.
 - Headers, chunks, and trailers; first-byte streaming.
 - Ordinary-request regression.
@@ -1268,7 +1269,8 @@ images are approved before the actual-environment run.
 - Fresh delivery environment and token.
 - Per-Version Ready/deletion gates and UID/resource-version safety.
 - Submission-versus-Draft-expiry conflicts.
-- Reference blocking, including existing recovery records.
+- Deleting a referenced Version succeeds and preserves delivered Sandboxes
+  and external SandboxSets that reference it.
 - Cleanup by owner and target identity rather than historical
   SandboxUID.
 - Confirmed foreground DELETE with the selected UID, including after a status or annotation change.

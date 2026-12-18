@@ -267,11 +267,16 @@ func newControllerManager(cfg *rest.Config, scope CacheScope, health *InformerHe
 		return nil, fmt.Errorf("failed to create controller manager: %w", err)
 	}
 
-	idx := SandboxManagerTemplateIndex()
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), idx.Obj, idx.FieldName, idx.Extract); err != nil {
-		return nil, fmt.Errorf("index SandboxTemplates by name: %w", err)
-	}
 	return mgr, nil
+}
+
+// EnableTemplateBuilds sets up template lookups and waits for sandbox-manager only.
+func (c *Cache) EnableTemplateBuilds() error {
+	idx := SandboxManagerTemplateIndex()
+	if err := c.GetCache().IndexField(context.Background(), idx.Obj, idx.FieldName, idx.Extract); err != nil {
+		return fmt.Errorf("index SandboxTemplates by name: %w", err)
+	}
+	return controllers.AddSandboxTemplateWaitReconciler(c.mgr, c.waitHooks)
 }
 
 // NewCache creates a new Cache instance from a pre-configured controller manager.

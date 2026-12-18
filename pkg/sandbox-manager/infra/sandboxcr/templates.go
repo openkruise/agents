@@ -121,10 +121,6 @@ func latestReservationTime(versions []v1alpha1.SandboxTemplate) time.Time {
 	return latest
 }
 
-func activeTemplateDraft(version *v1alpha1.SandboxTemplate) bool {
-	return version.DeletionTimestamp == nil && !sandboxtemplate.IsSubmitted(version) && isActiveDraftPhase(version.Status.Phase)
-}
-
 func isActiveDraftPhase(phase v1alpha1.SandboxTemplateBuildPhase) bool {
 	switch phase {
 	case "", v1alpha1.SandboxTemplatePhasePending, v1alpha1.SandboxTemplatePhaseInitializing:
@@ -156,21 +152,9 @@ func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTempla
 		if len(opts.Runtimes) > 0 && !matchesReservedRuntimes(version.Spec.Runtimes, opts.Runtimes) {
 			return managererrors.NewError(managererrors.ErrorConflict, "reserved runtimes are immutable")
 		}
-		desired := version.DeepCopy()
-		container := sandboxtemplate.BusinessContainer(desired.Spec.Template)
-		if container == nil {
-			return managererrors.NewError(managererrors.ErrorBadRequest, "template build %s has no %s container", opts.BuildID, sandboxtemplate.BuildContainerName)
-		}
-		container.Image = opts.Image
-		desired.Spec.BuildOptions = templateBuildOptions(opts.Steps)
-		desired.Spec.Checkpoint, desired.Spec.PersistentContents = nil, nil
-		if opts.CaptureFilesystem {
-			desired.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
-			desired.Spec.PersistentContents = []string{v1alpha1.PersistentContentFilesystem}
-		}
-		desired.Spec.ArtifactsAcceleration = nil
-		if opts.AccelerateArtifacts {
-			desired.Spec.ArtifactsAcceleration = &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}
+		desired, err := submittedVersion(version, opts)
+		if err != nil {
+			return err
 		}
 		if alreadySubmitted {
 			// A retried submission is idempotent only for the definition already accepted.
@@ -192,6 +176,26 @@ func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTempla
 		return managererrors.WrapError(managererrors.ErrorUnavailable, err, "template build %s changed during submission", opts.BuildID)
 	}
 	return err
+}
+
+func submittedVersion(version *v1alpha1.SandboxTemplate, opts infra.SubmitTemplateBuildOptions) (*v1alpha1.SandboxTemplate, error) {
+	desired := version.DeepCopy()
+	container := sandboxtemplate.BusinessContainer(desired.Spec.Template)
+	if container == nil {
+		return nil, managererrors.NewError(managererrors.ErrorBadRequest, "template build %s has no %s container", opts.BuildID, sandboxtemplate.BuildContainerName)
+	}
+	container.Image = opts.Image
+	desired.Spec.BuildOptions = templateBuildOptions(opts.Steps)
+	desired.Spec.Checkpoint, desired.Spec.PersistentContents = nil, nil
+	if opts.CaptureFilesystem {
+		desired.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
+		desired.Spec.PersistentContents = []string{v1alpha1.PersistentContentFilesystem}
+	}
+	desired.Spec.ArtifactsAcceleration = nil
+	if opts.AccelerateArtifacts {
+		desired.Spec.ArtifactsAcceleration = &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}
+	}
+	return desired, nil
 }
 
 func templateBuildOptions(steps []sandboxtemplate.BuildStep) *v1alpha1.SandboxTemplateBuildOptions {

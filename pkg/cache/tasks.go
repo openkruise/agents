@@ -17,14 +17,20 @@ limitations under the License.
 package cache
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/cache/controllers"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
@@ -106,31 +112,75 @@ func (c *Cache) NewSandboxResumeTask(ctx context.Context, sbx *agentsv1alpha1.Sa
 	)
 }
 
-// NewSandboxWaitReadyTask builds a WaitTask that encapsulates the readiness check.
-func (c *Cache) NewSandboxWaitReadyTask(ctx context.Context, sbx *agentsv1alpha1.Sandbox) *cacheutils.WaitTask[*agentsv1alpha1.Sandbox] {
-	check := func(s *agentsv1alpha1.Sandbox) (bool, error) {
-		if s.Status.ObservedGeneration != s.Generation {
-			return false, nil
+// readFromCache permits a miss only while waiting for the first observation.
+func readFromCache[T client.Object](c *Cache, newObject func() T) cacheutils.UpdateFunc[T] {
+	return func(ctx context.Context, target T) (T, error) {
+		obj := newObject()
+		err := c.client.Get(ctx, client.ObjectKeyFromObject(target), obj)
+		if apierrors.IsNotFound(err) && target.GetUID() == "" {
+			return target, nil
 		}
-		// Only definitive failures end the wait, including a terminal claim-time
-		// in-place update failure. An Unschedulable reason is transient for this
-		// wait: the scheduler retries the same pod, so it can clear (e.g. once an
-		// unbound PVC binds) and the wait should observe recovery instead of
-		// aborting and forcing a full sandbox recreation.
-		readyCond := utils.GetSandboxCondition(&s.Status, string(agentsv1alpha1.SandboxConditionReady))
-		if readyCond != nil && utils.IsSandboxDefinitiveStartupFailureReason(readyCond.Reason) {
-			return false, fmt.Errorf("sandbox startup failed (reason=%s): %s", readyCond.Reason, readyCond.Message)
-		}
-		inplaceCond := utils.GetSandboxCondition(&s.Status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
-		if inplaceCond != nil && inplaceCond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating {
-			return false, nil
-		}
-		state, _ := utils.GetSandboxState(s)
-		return state == sandboxstate.Running && s.Status.PodInfo.PodIP != "", nil
+		return obj, err
 	}
-	return cacheutils.NewWaitTask[*agentsv1alpha1.Sandbox](
-		ctx, c.waitHooks, cacheutils.WaitActionWaitReady, sbx, c.SandboxUpdateFunc, check,
-	)
+}
+
+// getVisible closes the informer registration race with WaitTask's first read.
+// A final cache Get preserves NotFound when the short visibility window expires.
+func getVisible[T client.Object](ctx context.Context, c *Cache, key client.ObjectKey, action cacheutils.WaitAction, newObject func() T) (T, error) {
+	obj := newObject()
+	if err := ctx.Err(); err != nil {
+		return obj, err
+	}
+	if err := c.client.Get(ctx, key, obj); !apierrors.IsNotFound(err) {
+		return obj, cmp.Or(ctx.Err(), err)
+	}
+	obj.SetNamespace(key.Namespace)
+	obj.SetName(key.Name)
+	task := cacheutils.NewWaitTask(ctx, c.waitHooks, action, obj, readFromCache(c, newObject),
+		func(observed T) (bool, error) { return observed.GetResourceVersion() != "", nil })
+	got, err := task.WaitForObject(obj, 750*time.Millisecond)
+	if errors.Is(err, cacheutils.ErrWaitNotSatisfied) && ctx.Err() == nil {
+		got = obj
+		err = c.client.Get(ctx, key, got)
+	}
+	return got, cmp.Or(ctx.Err(), err)
+}
+
+func (c *Cache) GetVisibleSandboxTemplate(ctx context.Context, key client.ObjectKey) (*agentsv1alpha1.SandboxTemplate, error) {
+	return getVisible(ctx, c, key, cacheutils.WaitActionTemplate, controllers.NewSandboxTemplate)
+}
+
+func (c *Cache) GetVisibleCheckpoint(ctx context.Context, key client.ObjectKey) (*agentsv1alpha1.Checkpoint, error) {
+	return getVisible(ctx, c, key, cacheutils.WaitActionCheckpoint, controllers.NewCheckpoint)
+}
+
+func (c *Cache) NewSandboxWaitReadyTask(ctx context.Context, sbx *agentsv1alpha1.Sandbox) *cacheutils.WaitTask[*agentsv1alpha1.Sandbox] {
+	return cacheutils.NewWaitTask(ctx, c.waitHooks, cacheutils.WaitActionWaitReady, sbx, c.SandboxUpdateFunc, sandboxReady)
+}
+
+func (c *Cache) NewBuildSandboxReadyTask(ctx context.Context, sbx *agentsv1alpha1.Sandbox) *cacheutils.WaitTask[*agentsv1alpha1.Sandbox] {
+	return cacheutils.NewWaitTask(ctx, c.waitHooks, cacheutils.WaitActionWaitReady, sbx, readFromCache(c, controllers.NewSandbox), sandboxReady)
+}
+
+func sandboxReady(s *agentsv1alpha1.Sandbox) (bool, error) {
+	if s.Status.ObservedGeneration != s.Generation {
+		return false, nil
+	}
+	// Only definitive failures end the wait, including a terminal claim-time
+	// in-place update failure. An Unschedulable reason is transient for this
+	// wait: the scheduler retries the same pod, so it can clear (e.g. once an
+	// unbound PVC binds) and the wait should observe recovery instead of
+	// aborting and forcing a full sandbox recreation.
+	readyCond := utils.GetSandboxCondition(&s.Status, string(agentsv1alpha1.SandboxConditionReady))
+	if readyCond != nil && utils.IsSandboxDefinitiveStartupFailureReason(readyCond.Reason) {
+		return false, fmt.Errorf("sandbox startup failed (reason=%s): %s", readyCond.Reason, readyCond.Message)
+	}
+	inplaceCond := utils.GetSandboxCondition(&s.Status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	if inplaceCond != nil && inplaceCond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating {
+		return false, nil
+	}
+	state, _ := utils.GetSandboxState(s)
+	return state == sandboxstate.Running && s.Status.PodInfo.PodIP != "", nil
 }
 
 // NewCheckpointTask builds a WaitTask that succeeds when the checkpoint's

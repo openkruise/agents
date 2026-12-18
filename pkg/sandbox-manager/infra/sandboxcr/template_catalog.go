@@ -19,13 +19,14 @@ package sandboxcr
 import (
 	"context"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
@@ -82,9 +83,9 @@ func (i *Infra) GetTemplateBuild(ctx context.Context, opts infra.GetTemplateBuil
 
 // getBuildVersion reads a non-deleting Build Version, of the named template when name is set.
 func (i *Infra) getBuildVersion(ctx context.Context, namespace, name, buildID string) (*v1alpha1.SandboxTemplate, error) {
-	version := &v1alpha1.SandboxTemplate{}
 	key := client.ObjectKey{Namespace: namespace, Name: buildID}
-	if err := waitForBuildObject(ctx, i.Cache.GetClient(), key, version); err != nil {
+	version, err := i.Cache.GetVisibleSandboxTemplate(ctx, key)
+	if err != nil {
 		return nil, templateError(err, "get template build %s", buildID)
 	}
 	current := version.Labels[v1alpha1.LabelTemplateName]
@@ -92,20 +93,6 @@ func (i *Infra) getBuildVersion(ctx context.Context, namespace, name, buildID st
 		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s not found", buildID)
 	}
 	return version, nil
-}
-
-// waitForBuildObject bridges informer lag and preserves the last NotFound
-// when the retry budget expires. Cancellation still takes precedence.
-func waitForBuildObject(ctx context.Context, c client.Client, key client.ObjectKey, obj client.Object) error {
-	var getErr error
-	err := wait.ExponentialBackoffWithContext(ctx, templateCacheBackoff, func(ctx context.Context) (bool, error) {
-		getErr = c.Get(ctx, key, obj)
-		return getErr == nil, client.IgnoreNotFound(getErr)
-	})
-	if getErr != nil && ctx.Err() == nil {
-		return getErr
-	}
-	return err
 }
 
 func (i *Infra) FindReadyTemplateBuild(ctx context.Context, namespace, buildID string) (*infra.TemplateBuild, error) {
@@ -182,13 +169,7 @@ func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateB
 	if version.Spec.Template != nil {
 		containers := version.Spec.Template.Spec.Containers
 		build.Resources = claim.CalculateResourceFromContainers(containers)
-		if len(containers) == 1 {
-			resources := containers[0].Resources
-			cpu, cpuExact := resources.Requests.Cpu().AsInt64()
-			memory, memoryExact := resources.Requests.Memory().AsInt64()
-			build.ProjectionValid = equality.Semantic.DeepEqual(resources.Requests, resources.Limits) &&
-				cpuExact && memoryExact && cpu > 0 && memory > 0 && memory%(1024*1024) == 0
-		}
+		build.ProjectionValid = supportsCatalogResources(containers)
 	}
 	if version.Status.ObservedGeneration != version.Generation {
 		build.Phase = ""
@@ -201,6 +182,18 @@ func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateB
 		}
 	}
 	return build
+}
+
+// Catalog resource fields describe one container in whole CPUs and MiB.
+func supportsCatalogResources(containers []corev1.Container) bool {
+	if len(containers) != 1 {
+		return false
+	}
+	resources := containers[0].Resources
+	cpu, cpuExact := resources.Requests.Cpu().AsInt64()
+	memory, memoryExact := resources.Requests.Memory().AsInt64()
+	return equality.Semantic.DeepEqual(resources.Requests, resources.Limits) &&
+		cpuExact && cpu > 0 && memoryExact && memory > 0 && memory%(1024*1024) == 0
 }
 
 func templateCheckpointID(version *v1alpha1.SandboxTemplate) string {
@@ -228,22 +221,22 @@ func getPinnedReadyVersion(ctx context.Context, c client.Client, build *infra.Te
 	return version, nil
 }
 
-func getTemplateBuildCheckpoint(ctx context.Context, c client.Client, opts infra.CloneSandboxOptions) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
+func getTemplateBuildCheckpoint(ctx context.Context, cache infracache.Provider, opts infra.CloneSandboxOptions) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
 	// Ready Versions publish the exact Checkpoint resource name.
 	build := opts.TemplateBuild
 	if opts.Namespace != build.Namespace || opts.CheckPointID != build.CheckpointID || build.CheckpointID == "" {
 		return nil, nil, managererrors.NewError(managererrors.ErrorBadRequest, "clone options do not match the resolved template Build")
 	}
-	version, err := getPinnedReadyVersion(ctx, c, build)
+	version, err := getPinnedReadyVersion(ctx, cache.GetClient(), build)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(version.Status.Artifacts) != 1 || version.Status.Artifacts[0].Name == "" {
 		return nil, nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s has no checkpoint artifact", build.BuildID)
 	}
-	cp := &v1alpha1.Checkpoint{}
 	key := client.ObjectKey{Namespace: version.Namespace, Name: version.Status.Artifacts[0].Name}
-	if err := waitForBuildObject(ctx, c, key, cp); err != nil {
+	cp, err := cache.GetVisibleCheckpoint(ctx, key)
+	if err != nil {
 		return nil, nil, templateError(err, "get template build checkpoint %s", key.Name)
 	}
 	if err := validateTemplateBuildCheckpoint(version, build, cp); err != nil {

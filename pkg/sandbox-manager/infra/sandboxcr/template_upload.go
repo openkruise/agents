@@ -35,6 +35,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
+	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
+	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
@@ -48,56 +50,58 @@ func (i *Infra) PrepareBuildSandboxForUpload(ctx context.Context, namespace, nam
 	if namespace == "" || name == "" {
 		return nil, managererrors.NewError(managererrors.ErrorBadRequest, "template namespace and name are required")
 	}
-	var versions []api.SandboxTemplate
+	var draft *api.SandboxTemplate
+	var lastSelectionErr error
 	err := wait.ExponentialBackoffWithContext(ctx, templateCacheBackoff, func(ctx context.Context) (bool, error) {
-		var err error
-		versions, err = i.listTemplateBuilds(ctx, namespace, name)
+		versions, err := i.listTemplateBuilds(ctx, namespace, name)
+		lastSelectionErr = nil
 		if err != nil {
 			return false, err
 		}
-		// A rebuild's first probe may still see only previously submitted Builds.
-		latest := latestReservationTime(versions)
-		for index := range versions {
-			v := &versions[index]
-			if v.CreationTimestamp.Time.Equal(latest) && (v.DeletionTimestamp != nil || !sandboxtemplate.IsSubmitted(v)) {
-				return true, nil
-			}
+		var retryAfterCacheSync bool
+		draft, retryAfterCacheSync, err = selectTemplateUploadDraft(versions, name)
+		if retryAfterCacheSync {
+			lastSelectionErr = err
+			return false, nil
 		}
-		return false, nil
+		return true, err
 	})
 	if err != nil {
-		if ctx.Err() != nil || !wait.Interrupted(err) {
-			return nil, templateError(err, "find upload Draft for template %s", name)
-		}
-		if len(versions) == 0 {
-			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", name)
-		}
+		return nil, templateError(cmp.Or(ctx.Err(), lastSelectionErr, err), "find upload Draft for template %s", name)
 	}
-
-	newest, err := selectTemplateUploadDraft(versions, name)
-	if err != nil {
-		return nil, err
-	}
-	return i.initializeBuildUpload(ctx, newest, token)
+	return i.initializeBuildUpload(ctx, draft, token)
 }
 
-func selectTemplateUploadDraft(versions []api.SandboxTemplate, name string) (*api.SandboxTemplate, error) {
+// Select the single active Draft at the newest reservation time. On error,
+// retryAfterCacheSync distinguishes an empty group or previously submitted
+// builds from a definitive conflict such as two active Drafts tied for newest.
+func selectTemplateUploadDraft(versions []api.SandboxTemplate, name string) (selected *api.SandboxTemplate, retryAfterCacheSync bool, err error) {
+	if len(versions) == 0 {
+		return nil, true, managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", name)
+	}
 	latest := latestReservationTime(versions)
-	var selected *api.SandboxTemplate
+	retryAfterCacheSync = true
 	for index := range versions {
 		v := &versions[index]
-		if !v.CreationTimestamp.Time.Equal(latest) || !activeTemplateDraft(v) {
+		if !v.CreationTimestamp.Time.Equal(latest) {
+			continue
+		}
+		if v.DeletionTimestamp == nil && sandboxtemplate.IsSubmitted(v) {
+			continue
+		}
+		retryAfterCacheSync = false
+		if v.DeletionTimestamp != nil || !isActiveDraftPhase(v.Status.Phase) {
 			continue
 		}
 		if selected != nil {
-			return nil, managererrors.NewError(managererrors.ErrorConflict, "template %s has multiple active Drafts with the newest creation timestamp", name)
+			return nil, false, managererrors.NewError(managererrors.ErrorConflict, "template %s has multiple active Drafts with the newest creation timestamp", name)
 		}
 		selected = v
 	}
 	if selected == nil {
-		return nil, managererrors.NewError(managererrors.ErrorConflict, "template %s has no active upload Draft", name)
+		return nil, retryAfterCacheSync, managererrors.NewError(managererrors.ErrorConflict, "template %s has no active upload Draft", name)
 	}
-	return selected, nil
+	return selected, false, nil
 }
 
 func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTemplate, token string) (infra.Sandbox, error) {
@@ -125,45 +129,49 @@ func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTem
 	if _, err := runtime.InitRuntime(ctx, box, runtimeconfig.InitRuntimeOptions{AccessToken: token}, state.read, rtOpts...); err != nil {
 		return nil, templateError(err, "initialize build sandbox %s", state.key.Name)
 	}
+	return state.uploadTarget(ctx, token)
+}
+
+func (s *templateUploadSandbox) uploadTarget(ctx context.Context, token string) (infra.Sandbox, error) {
 	// A newer reservation may have arrived during runtime initialization.
 	// Recheck the active Draft before issuing the upload address.
-	versions, err := i.listTemplateBuilds(ctx, state.key.Namespace, state.templateName)
+	versions, err := s.infra.listTemplateBuilds(ctx, s.key.Namespace, s.templateName)
 	if err != nil {
 		return nil, err
 	}
-	active, err := selectTemplateUploadDraft(versions, state.templateName)
-	if err != nil || active.Name != state.key.Name || active.UID != state.buildUID {
+	active, _, err := selectTemplateUploadDraft(versions, s.templateName)
+	if err != nil || active.Name != s.key.Name || active.UID != s.buildUID {
 		// Preserve NotFound for a removed or deleting reservation, even when a sibling exists.
 		if !slices.ContainsFunc(versions, func(v api.SandboxTemplate) bool {
-			return v.Name == state.key.Name && v.DeletionTimestamp == nil
+			return v.Name == s.key.Name && v.DeletionTimestamp == nil
 		}) {
-			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s not found", state.key.Name)
+			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s not found", s.key.Name)
 		}
 		if err != nil {
 			return nil, err
 		}
-		return nil, managererrors.NewError(managererrors.ErrorConflict, "build %s is no longer the active upload Draft", state.key.Name)
+		return nil, managererrors.NewError(managererrors.ErrorConflict, "build %s is no longer the active upload Draft", s.key.Name)
 	}
 	// Verify the execution identity from that same list observation.
 	identity, err := parseUploadIdentity(active)
 	if err != nil {
 		return nil, err
 	}
-	if identity["sandboxUID"] != string(state.sandboxUID) || identity["podUID"] != string(state.podUID) {
+	if identity["sandboxUID"] != string(s.sandboxUID) || identity["podUID"] != string(s.podUID) {
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "build upload identity changed")
 	}
-	current, err := state.readWorker(ctx, identity)
+	current, err := s.readWorker(ctx, identity)
 	if err != nil {
-		return nil, templateError(err, "revalidate build sandbox %s", state.key.Name)
+		return nil, templateError(err, "revalidate build sandbox %s", s.key.Name)
 	}
 	if utils.GetAccessToken(current) != token {
-		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "runtime token of build %s has not converged", state.key.Name)
+		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "runtime token of build %s has not converged", s.key.Name)
 	}
-	return AsSandbox(current, i.Cache), nil
+	return AsSandbox(current, s.infra.Cache), nil
 }
 
 // templateUploadSandbox tracks the identity of a build's Sandbox and Pod
-// across polls, so every read can detect replacement or ownership drift.
+// during upload preparation so every read can detect replacement or ownership drift.
 type templateUploadSandbox struct {
 	infra        *Infra
 	key          client.ObjectKey
@@ -204,61 +212,97 @@ func (s *templateUploadSandbox) readWorker(ctx context.Context, identity map[str
 	if uploadUIDChanged(s.sandboxUID, box.UID) || uploadUIDChanged(types.UID(identity["sandboxUID"]), box.UID) {
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "build sandbox identity changed")
 	}
+	// Pin the Sandbox on first observation, even while its Pod is starting.
 	s.sandboxUID = box.UID
 	if uploadUIDChanged(s.podUID, box.Status.PodInfo.PodUID) ||
 		uploadUIDChanged(types.UID(identity["podUID"]), box.Status.PodInfo.PodUID) {
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "build Pod identity changed")
 	}
 	if s.podUID != "" {
-		pod := &corev1.Pod{}
-		if err := c.Get(ctx, uploadPodKey(box), pod); err != nil {
-			return nil, err
-		}
-		if err := validateUploadPod(box, pod); err != nil {
+		if _, err := s.validatedPodUID(ctx, box); err != nil {
 			return nil, err
 		}
 	}
 	return box, nil
 }
 
-// waitForRunningPod also observes Pending Pods before the Sandbox has an IP.
-// Only a ready Sandbox with a matching running Pod can bind the execution worker.
+// Wait on Sandbox events. The controller may not have created the worker yet.
 func (s *templateUploadSandbox) waitForRunningPod(ctx context.Context) error {
-	last := "Sandbox not created"
-	err := wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
-		current, err := s.read(ctx)
-		if err != nil || current == nil {
-			return false, err
+	ctx, cancel := context.WithTimeout(ctx, consts.DefaultWaitReadyTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	box, err := s.read(ctx)
+	if err != nil {
+		return err
+	}
+	if box == nil {
+		box = &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: s.key.Namespace, Name: s.key.Name}}
+	}
+	task := s.infra.Cache.NewBuildSandboxReadyTask(ctx, box)
+	// The upload request owns the deadline, including runtime initialization.
+	ready, err := task.WaitForObject(box, consts.DefaultWaitReadyTimeout)
+	if errors.Is(err, cacheutils.ErrWaitNotSatisfied) {
+		return s.uploadTimeout(ctx, err)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// WaitForObject returns the input pointer on its fast path. After a wait,
+	// re-read the Draft and worker to check for deletion or replacement.
+	if ready != box {
+		current, readErr := s.read(ctx)
+		if readErr != nil {
+			return readErr
 		}
-		pod := &corev1.Pod{}
-		if err := s.infra.Cache.GetClient().Get(ctx, uploadPodKey(current), pod); err != nil {
-			if apierrors.IsNotFound(err) {
-				last = "Pod not found"
-				return false, nil
-			}
-			return false, err
+		if err == nil && (current == nil || ready.UID != current.UID || ready.Status.PodInfo.PodUID != current.Status.PodInfo.PodUID) {
+			return managererrors.NewError(managererrors.ErrorConflict, "build upload identity changed")
 		}
-		last = "waiting for Sandbox readiness"
-		if metav1.IsControlledBy(pod, current) && !uploadUIDChanged(current.Status.PodInfo.PodUID, pod.UID) {
-			last = uploadPodState(pod)
+	}
+	if err != nil {
+		return err
+	}
+
+	// Sandbox and Pod informers may observe the same startup in either order.
+	err = wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
+		uid, err := s.validatedPodUID(ctx, ready)
+		if err == nil {
+			s.podUID = uid
 		}
-		if !utils.IsSandboxReady(current) || current.Status.PodInfo.PodIP == "" {
-			return false, nil
-		}
-		if err := validateUploadPod(current, pod); err != nil {
-			return false, err
-		}
-		if pod.Status.Phase != corev1.PodRunning {
-			return false, nil
-		}
-		s.podUID = pod.UID
-		return true, nil
+		return err == nil, client.IgnoreNotFound(err)
 	})
 	if errors.Is(err, context.DeadlineExceeded) {
-		klog.FromContext(ctx).Info("build upload timed out", "lastObserved", last)
-		return fmt.Errorf("%w (last observed: %s)", err, last)
+		return s.uploadTimeout(ctx, err)
 	}
 	return err
+}
+
+// Only sample the local Pod cache for diagnostics when the wait expires.
+func (s *templateUploadSandbox) uploadTimeout(ctx context.Context, cause error) error {
+	diagCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
+	defer cancel()
+	last := "Sandbox not created"
+	box, err := s.read(diagCtx)
+	if err != nil {
+		return errors.Join(cause, err)
+	}
+	if box != nil {
+		pod := &corev1.Pod{}
+		err := s.infra.Cache.GetClient().Get(diagCtx, uploadPodKey(box), pod)
+		switch {
+		case apierrors.IsNotFound(err):
+			last = "Pod not found"
+		case err != nil:
+			return errors.Join(cause, err)
+		case metav1.IsControlledBy(pod, box) && !uploadUIDChanged(box.Status.PodInfo.PodUID, pod.UID):
+			last = uploadPodState(pod)
+		default:
+			last = "waiting for Sandbox readiness"
+		}
+	}
+	klog.FromContext(ctx).Info("build upload timed out", "lastObserved", last)
+	return fmt.Errorf("%w (last observed: %s)", cause, last)
 }
 
 func uploadPodKey(box *api.Sandbox) client.ObjectKey {
@@ -280,14 +324,18 @@ func uploadPodState(pod *corev1.Pod) string {
 	return phase
 }
 
-func validateUploadPod(box *api.Sandbox, pod *corev1.Pod) error {
+func (s *templateUploadSandbox) validatedPodUID(ctx context.Context, box *api.Sandbox) (types.UID, error) {
+	pod := &corev1.Pod{}
+	if err := s.infra.Cache.GetClient().Get(ctx, uploadPodKey(box), pod); err != nil {
+		return "", err
+	}
 	if !metav1.IsControlledBy(pod, box) || pod.UID != box.Status.PodInfo.PodUID {
-		return managererrors.NewError(managererrors.ErrorConflict, "build Pod ownership changed")
+		return "", managererrors.NewError(managererrors.ErrorConflict, "build Pod ownership changed")
 	}
 	if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
-		return managererrors.NewError(managererrors.ErrorConflict, "build upload Pod was stopped")
+		return "", managererrors.NewError(managererrors.ErrorConflict, "build upload Pod was stopped")
 	}
-	return nil
+	return pod.UID, nil
 }
 
 // uploadUIDChanged compares a recorded identity only after it has been bound.

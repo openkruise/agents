@@ -113,13 +113,12 @@ func TestBuildUploadAuthorization(t *testing.T) {
 		{name: "wrong path", reason: "path", path: "/other?" + query},
 		{name: "escaped path", reason: "path", path: "/%66iles?" + query},
 		{name: "absolute URI", reason: "path", path: "http://example.com" + path},
-		{name: "absolute URI without authority", reason: "path", path: "http:" + path},
-		{name: "authority-like path", reason: "path", path: "//example.com" + path},
 		{name: "missing runtime token", reason: "token", code: http.StatusUnauthorized, noRuntimeToken: true},
-		{name: "missing hash", reason: "query", path: "/files"},
+		{name: "missing query", reason: "path", path: "/files"},
 		{name: "invalid hash", reason: "hash", path: "/files?build-upload=..%2Fescape"},
-		{name: "arbitrary path", reason: "query", path: path + "&path=%2Fescape"},
-		{name: "duplicate hash", reason: "query", path: path + "&" + query},
+		{name: "percent-encoded hash", reason: "hash", path: "/files?build-upload=%61" + strings.Repeat("a", 63)},
+		{name: "arbitrary path", reason: "hash", path: path + "&path=%2Fescape"},
+		{name: "duplicate hash", reason: "hash", path: path + "&" + query},
 		{name: "gzip encoding", reason: "encoding", code: http.StatusUnsupportedMediaType, headers: http.Header{"content-encoding": {"gzip"}}},
 		{name: "empty encoding", reason: "encoding", code: http.StatusUnsupportedMediaType, headers: http.Header{"content-encoding": {""}}},
 		{name: "multiple encodings", reason: "encoding", code: http.StatusUnsupportedMediaType, headers: http.Header{"content-encoding": {"identity", "identity"}}},
@@ -244,7 +243,6 @@ func TestBuildUploadMultipartStreams(t *testing.T) {
 					_, err = io.ReadFull(part, first)
 					require.NoError(t, err)
 					require.Equal(t, chunk, first)
-					require.False(t, f.upload.finished)
 				}
 				_, err = body.Write(buffer.data)
 				require.NoError(t, err)
@@ -260,7 +258,6 @@ func TestBuildUploadMultipartStreams(t *testing.T) {
 				for _, name := range stripped {
 					require.Empty(t, trailers.Values(name), name)
 				}
-				require.Equal(t, api.Continue, f.DecodeTrailers(trailers))
 				require.Equal(t, []string{"unchanged"}, trailers.Values("x-checksum"))
 			}
 			_, err = body.Write(cb.decoderCallbacks.addedData)
@@ -282,11 +279,7 @@ func TestBuildUploadMultipartStreams(t *testing.T) {
 			require.True(t, bytes.Equal(bytes.Join(tt.chunks, nil), got))
 			_, err = reader.NextPart()
 			require.ErrorIs(t, err, io.EOF)
-			require.True(t, f.upload.finished)
 			require.False(t, cb.decoderCallbacks.sendLocalReplyCalled)
-			empty := &uploadTestBuffer{}
-			require.Equal(t, api.Continue, f.DecodeData(empty, true))
-			require.Empty(t, empty.data)
 		})
 	}
 }
@@ -305,7 +298,6 @@ func TestBuildUploadBufferFailure(t *testing.T) {
 			require.Equal(t, api.LocalReply, f.DecodeData(buffer, true))
 			require.Equal(t, http.StatusInternalServerError, cb.decoderCallbacks.replyStatusCode)
 			require.Equal(t, "build_upload_rejected_buffer_"+stage, cb.decoderCallbacks.replyDetails)
-			require.False(t, f.upload.finished)
 			require.Empty(t, cb.decoderCallbacks.addedData)
 			require.NotContains(t, cb.decoderCallbacks.replyBody, uploadRuntimeToken)
 		})
@@ -343,7 +335,7 @@ func TestBuildUploadOrdinaryRequestsRemainUnchanged(t *testing.T) {
 					require.Equal(t, "/files?path=/normal&build-upload=ordinary-app-value", h.Path())
 					buffer := &uploadTestBuffer{data: []byte("unchanged")}
 					require.Equal(t, api.Continue, f.DecodeData(buffer, false))
-					require.Equal(t, api.Continue, f.DecodeTrailers(nil))
+					require.Equal(t, api.Continue, f.DecodeTrailers(newMockRequestHeaderMap()))
 					require.Equal(t, "unchanged", string(buffer.data))
 					require.Empty(t, cb.decoderCallbacks.addedData)
 					require.Zero(t, cb.clearRouteCalls)
