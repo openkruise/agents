@@ -19,54 +19,68 @@ package trafficproxy
 import (
 	"fmt"
 	"regexp"
-	"slices"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-
-	"github.com/openkruise/agents/pkg/utils"
 )
 
 const (
+	DinDAnnotation                     = "traffic.sidecar.agentio.kruise.io/dind"
 	AgentioInitContainerName           = "agentio-init"
 	RerouteVirtualInterfacesAnnotation = "traffic.sidecar.agentio.kruise.io/reroute-virtual-interfaces"
-	KubevirtInterfacesAnnotation       = "traffic.sidecar.agentio.kruise.io/kubevirt-interfaces"
 )
 
 var invalidInterfaceChar = regexp.MustCompile(`[[:space:]/:\x00]`)
 
-// ApplyVirtualInterfaces configures the traffic-proxy template's init container
-// to treat traffic arriving from the selected virtual interfaces as outbound.
-func ApplyVirtualInterfaces(annotations map[string]string, initContainers []corev1.Container) error {
-	// An explicitly empty reroute annotation takes precedence over kubevirt.
-	key := RerouteVirtualInterfacesAnnotation
-	interfaces, ok := annotations[key]
-	if !ok {
-		key = KubevirtInterfacesAnnotation
-		interfaces, ok = annotations[key]
-	}
-	if !ok {
-		return nil
+// ApplyVirtualInterfaces sets Agentio's network initialization environment on
+// the separate agentio-init container or the all-in-one runtime.
+func ApplyVirtualInterfaces(annotations map[string]string, container *corev1.Container) error {
+	var dind bool
+	if value, ok := annotations[DinDAnnotation]; ok {
+		var err error
+		dind, err = strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("%s: %w", DinDAnnotation, err)
+		}
 	}
 
-	init := utils.FindContainer(AgentioInitContainerName, initContainers)
-	if init == nil {
-		return nil
+	interfaces, ok := annotations[RerouteVirtualInterfacesAnnotation]
+	if !ok {
+		if !dind {
+			return nil
+		}
+		interfaces = "docker0,br-*"
 	}
+
+	if dind && strings.Trim(interfaces, ",") == "" {
+		return fmt.Errorf("%s: DinD requires at least one virtual interface", RerouteVirtualInterfacesAnnotation)
+	}
+
 	// Agentio skips empty entries. Linux reserves one of IFNAMSIZ's 16 bytes for NUL.
 	for name := range strings.SplitSeq(interfaces, ",") {
 		if name == "" {
 			continue
 		}
 		if len(name) > 15 || name == "." || name == ".." || invalidInterfaceChar.MatchString(name) {
-			return fmt.Errorf("%s: invalid virtual interface name %q", key, name)
+			return fmt.Errorf("%s: invalid virtual interface name %q", RerouteVirtualInterfacesAnnotation, name)
 		}
 	}
 
-	if i := slices.Index(init.Args, "-k"); i >= 0 && i+1 < len(init.Args) {
-		init.Args[i+1] = interfaces
-	} else {
-		init.Args = append(init.Args, "-k", interfaces)
+	setEnv := func(name, value string) {
+		env := corev1.EnvVar{Name: name, Value: value}
+		for i := range container.Env {
+			if container.Env[i].Name == name {
+				container.Env[i] = env
+				return
+			}
+		}
+		container.Env = append(container.Env, env)
+	}
+	setEnv("AGENTIO_REROUTE_VIRTUAL_INTERFACES", interfaces)
+	if dind {
+		setEnv("AGENTIO_NATIVE_NFTABLES", "true")
+		setEnv("AGENTIO_PRESERVE_VIRTUAL_INTERFACE_LOCAL_TRAFFIC", "true")
 	}
 	return nil
 }

@@ -29,6 +29,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
+	trafficproxy "github.com/openkruise/agents/pkg/utils/sidecarutils/traffic-proxy"
 )
 
 const (
@@ -255,8 +256,19 @@ func injectRuntimeAIO(ctx context.Context, sandbox *agentsv1alpha1.Sandbox, pod 
 		return assembled, fmt.Errorf("%w: pod already defines container %s", ErrRuntimeAIOInjection, ContainerNameRuntimeAgent)
 	}
 
+	for _, runtime := range aioRuntimes {
+		if _, known := runtimeAIOSidecarSpecs[runtime]; known && IsRuntimeEnabled(sandbox, runtime) {
+			assembled.Insert(runtime)
+		}
+	}
+	aio := &config.InitContainers[aioIndex]
+	if assembled.Has(agentsv1alpha1.RuntimeConfigForInjectTrafficProxy) {
+		if err := trafficproxy.ApplyVirtualInterfaces(pod.Annotations, aio); err != nil {
+			return assembled, fmt.Errorf("%w: %w", ErrRuntimeAIOInjection, err)
+		}
+	}
 	services := runtimedServices(sandbox, aioRuntimes)
-	config.InitContainers[aioIndex].Env = setEnabledServicesEnv(config.InitContainers[aioIndex].Env, services)
+	aio.Env = setEnabledServicesEnv(aio.Env, services)
 	if len(pod.Spec.Containers) > 0 {
 		mainContainer := &pod.Spec.Containers[0]
 		setMainContainerConfigWhenInjectRuntimeSidecar(ctx, mainContainer,
@@ -276,11 +288,6 @@ func injectRuntimeAIO(ctx context.Context, sandbox *agentsv1alpha1.Sandbox, pod 
 	applyInjectionTemplate(pod, config)
 	pod.Annotations[AnnotationRuntimedPlugins] = services
 
-	for _, runtime := range aioRuntimes {
-		if _, known := runtimeAIOSidecarSpecs[runtime]; known && IsRuntimeEnabled(sandbox, runtime) {
-			assembled.Insert(runtime)
-		}
-	}
 	// The remaining runtimes are selected explicitly instead of by passing a
 	// sandbox with the taken-over runtimes removed, which would also change
 	// what policy-sensitive code sees.
