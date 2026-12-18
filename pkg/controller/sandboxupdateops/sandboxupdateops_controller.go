@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -54,6 +55,7 @@ var (
 
 const (
 	eventReasonSandboxUpdateOpsPhaseChanged = "SandboxUpdateOpsPhaseChanged"
+	pauseTimeout                            = 5 * time.Minute
 )
 
 func init() {
@@ -160,7 +162,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	// 5. Classify sandbox states
-	updated, failed, updating, candidates, resumeSucceedCandidates, requeueResult := r.classifySandboxes(ctx, sandboxList, ops)
+	updated, failed, updating, pauseFailed, candidates, resumeSucceedCandidates, requeueResult := r.classifySandboxes(ctx, sandboxList, ops)
 	if requeueResult != nil {
 		return *requeueResult, nil
 	}
@@ -168,9 +170,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	total := updated + failed + updating + int32(len(candidates)) // #nosec G115 -- K8s object count
 	newStatus := ops.Status.DeepCopy()
 	newStatus.ObservedGeneration = ops.Generation
-	newStatus.Replicas = total
+	newStatus.Replicas = total + pauseFailed
 	newStatus.UpdatedReplicas = updated
-	newStatus.FailedReplicas = failed
+	newStatus.FailedReplicas = failed + pauseFailed
 	newStatus.UpdatingReplicas = updating
 
 	// sort candidates by name for deterministic upgrade order
@@ -184,7 +186,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		newStatus.Phase = agentsv1alpha1.SandboxUpdateOpsUpdating
 
 	case updated+failed == total && len(candidates) == 0:
-		if failed > 0 {
+		if newStatus.FailedReplicas > 0 {
 			newStatus.Phase = agentsv1alpha1.SandboxUpdateOpsFailed
 		} else {
 			newStatus.Phase = agentsv1alpha1.SandboxUpdateOpsCompleted
@@ -291,7 +293,7 @@ func isStateIncluded(ops *agentsv1alpha1.SandboxUpdateOps, phase agentsv1alpha1.
 	return false
 }
 
-func (r *Reconciler) classifySandboxes(ctx context.Context, sandboxList *agentsv1alpha1.SandboxList, ops *agentsv1alpha1.SandboxUpdateOps) (updated, failed, updating int32, candidates, resumeSucceedCandidates []*agentsv1alpha1.Sandbox, requeueResult *ctrl.Result) {
+func (r *Reconciler) classifySandboxes(ctx context.Context, sandboxList *agentsv1alpha1.SandboxList, ops *agentsv1alpha1.SandboxUpdateOps) (updated, failed, updating, pauseFailed int32, candidates, resumeSucceedCandidates []*agentsv1alpha1.Sandbox, requeueResult *ctrl.Result) {
 	logger := klog.FromContext(ctx).WithValues("ops", klog.KObj(ops))
 	for i := range sandboxList.Items {
 		sbx := &sandboxList.Items[i]
@@ -347,6 +349,10 @@ func (r *Reconciler) classifySandboxes(ctx context.Context, sandboxList *agentsv
 			updating++
 		case sandboxNoNeedUpdate:
 			continue
+		case sandboxPauseTimedOut:
+			pauseFailed++
+			logf.FromContext(ctx).Info("Skipping sandbox upgrade because pause timed out",
+				"ops", klog.KObj(ops), "sandbox", klog.KObj(sbx), "timeout", pauseTimeout)
 		case sandboxCandidate:
 			// upgrade-failed label is cleared during applySandboxPatch
 			candidates = append(candidates, sbx)
@@ -368,6 +374,7 @@ const (
 	sandboxFailed                                  // upgrade failed
 	sandboxNoNeedUpdate                            // template already matches patch, skip entirely
 	sandboxResumeSucceed                           // resume succeeded, ready for template patch (phase 2)
+	sandboxPauseTimedOut                           // pause did not complete before the timeout
 )
 
 func (s sandboxUpdateState) String() string {
@@ -384,6 +391,8 @@ func (s sandboxUpdateState) String() string {
 		return "NoNeedUpdate"
 	case sandboxResumeSucceed:
 		return "ResumeSucceed"
+	case sandboxPauseTimedOut:
+		return "PauseTimedOut"
 	default:
 		return "Unknown"
 	}
@@ -416,13 +425,14 @@ func (r *Reconciler) classifySandbox(ctx context.Context, sbx *agentsv1alpha1.Sa
 			return sandboxNoNeedUpdate
 		}
 		// Only a fully paused sandbox (Paused condition=True with
-		// spec.Paused=true) can enter the two-phase upgrade. Transient
-		// states — pause still in progress, or an un-pause already
-		// requested — are skipped here; the sandbox will be picked up by a
-		// later reconcile once it stabilizes.
+		// spec.Paused=true) can enter the two-phase upgrade.
 		if sbx.Status.Phase == agentsv1alpha1.SandboxPaused {
 			pausedCond := findCondition(sbx.Status.Conditions, string(agentsv1alpha1.SandboxConditionPaused))
 			if pausedCond == nil || pausedCond.Status != metav1.ConditionTrue {
+				if sbx.Spec.Paused && pausedCond != nil && !pausedCond.LastTransitionTime.IsZero() &&
+					time.Since(pausedCond.LastTransitionTime.Time) >= pauseTimeout {
+					return sandboxPauseTimedOut
+				}
 				return sandboxNoNeedUpdate
 			}
 			if !sbx.Spec.Paused {
