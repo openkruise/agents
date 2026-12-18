@@ -973,8 +973,8 @@ func TestReconcile_MatchingTemplateHooks_UpdatesWithoutUpgrade(t *testing.T) {
 					updatedOps := &agentsv1alpha1.SandboxUpdateOps{}
 					require.NoError(t, r.Get(t.Context(), req.NamespacedName, updatedOps))
 					assert.Equal(t, agentsv1alpha1.SandboxUpdateOpsCompleted, updatedOps.Status.Phase)
-					assert.Zero(t, updatedOps.Status.Replicas)
-					assert.Zero(t, updatedOps.Status.UpdatedReplicas)
+					assert.Equal(t, int32(1), updatedOps.Status.Replicas)
+					assert.Equal(t, int32(1), updatedOps.Status.UpdatedReplicas)
 					assert.Zero(t, updatedOps.Status.UpdatingReplicas)
 					require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sbx), updated))
 					assert.Less(t, updated.Status.ObservedGeneration, updated.Generation)
@@ -1040,7 +1040,7 @@ func TestApplySandboxPatch_UpgradeOwnership(t *testing.T) {
 			} else {
 				assert.Equal(t, sbx.Spec.UpgradePolicy, updated.Spec.UpgradePolicy)
 				assert.Equal(t, sbx.Labels, updated.Labels)
-				assert.Equal(t, sandboxNoNeedUpdate, r.classifySandbox(t.Context(), updated, ops))
+				assert.Equal(t, sandboxAlreadyUpdated, r.classifySandbox(t.Context(), updated, ops))
 			}
 		})
 	}
@@ -1103,14 +1103,15 @@ func TestReconcile_MatchingTemplateBatch_RequeuesUntilApplied(t *testing.T) {
 				_, err = r.Reconcile(t.Context(), req)
 				require.NoError(t, err)
 				require.NoError(t, r.Get(t.Context(), req.NamespacedName, updatedOps))
-				assert.Equal(t, int32(1), updatedOps.Status.Replicas)
-				assert.Equal(t, int32(1), updatedOps.Status.UpdatedReplicas)
 				require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(owned), owned))
 				assert.Nil(t, owned.Spec.UpgradePolicy)
-			} else {
-				assert.Zero(t, updatedOps.Status.Replicas)
-				assert.Zero(t, updatedOps.Status.UpdatedReplicas)
 			}
+			wantUpdated := int32(len(sandboxes)) // #nosec G115 -- test fixture count
+			if tt.withUpgrade {
+				wantUpdated++
+			}
+			assert.Equal(t, wantUpdated, updatedOps.Status.Replicas)
+			assert.Equal(t, wantUpdated, updatedOps.Status.UpdatedReplicas)
 			assert.Equal(t, agentsv1alpha1.SandboxUpdateOpsCompleted, updatedOps.Status.Phase)
 		})
 	}

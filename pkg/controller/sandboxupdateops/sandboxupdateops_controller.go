@@ -171,8 +171,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	total := classification.updated + classification.failed + classification.updating + int32(len(candidates)) // #nosec G115 -- K8s object count
 	newStatus := ops.Status.DeepCopy()
 	newStatus.ObservedGeneration = ops.Generation
-	newStatus.Replicas = total + classification.pauseFailed + classification.resumeFailed
-	newStatus.UpdatedReplicas = classification.updated
+	newStatus.Replicas = total + classification.alreadyUpdated + classification.pauseFailed + classification.resumeFailed
+	newStatus.UpdatedReplicas = classification.updated + classification.alreadyUpdated
 	newStatus.FailedReplicas = classification.failed + classification.pauseFailed + classification.resumeFailed
 	newStatus.UpdatingReplicas = classification.updating
 
@@ -305,6 +305,7 @@ func isResumeTimedOut(sbx *agentsv1alpha1.Sandbox) bool {
 
 type sandboxClassification struct {
 	updated                 int32
+	alreadyUpdated          int32
 	failed                  int32
 	updating                int32
 	pauseFailed             int32
@@ -364,6 +365,8 @@ func (r *Reconciler) classifySandboxes(ctx context.Context, sandboxList *agentsv
 		case sandboxUpdated:
 			r.syncSandboxUpgradeState(ctx, sbx, ops, sandboxUpdated)
 			result.updated++
+		case sandboxAlreadyUpdated:
+			result.alreadyUpdated++
 		case sandboxFailed:
 			r.syncSandboxUpgradeState(ctx, sbx, ops, sandboxFailed)
 			result.failed++
@@ -399,7 +402,8 @@ const (
 	sandboxUpdating                                 // upgrading in progress
 	sandboxUpdated                                  // upgrade completed
 	sandboxFailed                                   // upgrade failed
-	sandboxNoNeedUpdate                             // template already matches patch, skip entirely
+	sandboxNoNeedUpdate                             // excluded from upgrade and result counts
+	sandboxAlreadyUpdated                           // target already met without a tracked upgrade
 	sandboxResumeSucceed                            // resume succeeded, ready for template patch (phase 2)
 	sandboxPauseTimedOut                            // pause did not complete before the timeout
 	sandboxResumeTimedOut                           // resume did not complete before the timeout
@@ -417,6 +421,8 @@ func (s sandboxUpdateState) String() string {
 		return "Failed"
 	case sandboxNoNeedUpdate:
 		return "NoNeedUpdate"
+	case sandboxAlreadyUpdated:
+		return "AlreadyUpdated"
 	case sandboxResumeSucceed:
 		return "ResumeSucceed"
 	case sandboxPauseTimedOut:
@@ -447,6 +453,10 @@ func (r *Reconciler) classifySandbox(ctx context.Context, sbx *agentsv1alpha1.Sa
 	if otherOpsName != ops.Name {
 		if isSandboxOpsApplied(sbx, ops) && sbx.Status.Phase != agentsv1alpha1.SandboxUpgrading &&
 			(len(ops.Spec.Patch.Raw) > 0 || sbx.Generation == sbx.Status.ObservedGeneration) {
+			// The resume timeout exception does not bypass the state filter for success reporting.
+			if isStateIncluded(ops, sbx.Status.Phase) {
+				return sandboxAlreadyUpdated
+			}
 			return sandboxNoNeedUpdate
 		}
 		if isResumeTimedOut(sbx) {
