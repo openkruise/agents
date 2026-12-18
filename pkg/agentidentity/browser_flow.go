@@ -38,8 +38,9 @@ import (
 )
 
 const (
-	loginCookiePrefix  = "__Host-kruise-oidc-"
-	githubCookiePrefix = "__Host-kruise-github-"
+	loginCookiePrefix    = "__Host-kruise-oidc-"
+	githubCookiePrefix   = "__Host-kruise-github-"
+	githubCallbackIssuer = "https://github.com/login/oauth"
 )
 
 func (s *resourceService) startBrowser(w http.ResponseWriter, r *http.Request) {
@@ -207,8 +208,8 @@ func (s *resourceService) githubCallback(w http.ResponseWriter, r *http.Request)
 	if !browserHeaders(w, r) {
 		return
 	}
-	query, err := browserQuery(r, "code", "state", "error", "error_description")
-	if err != nil || !validCallbackQuery(query) {
+	query, err := browserQuery(r, "code", "state", "error", "error_description", "iss")
+	if err != nil || !validCallbackQuery(query) || (query.Has("iss") && query.Get("iss") != githubCallbackIssuer) {
 		browserResult(w, http.StatusBadRequest)
 		return
 	}

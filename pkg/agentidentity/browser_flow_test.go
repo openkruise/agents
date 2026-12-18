@@ -263,7 +263,24 @@ func TestBrowserDelegationRequiresMatchingUserAndSingleBoundCallback(t *testing.
 				t.Fatal("OIDC and GitHub must have independent state, PKCE and cookies")
 			}
 			githubChallenge.Store(github.Query().Get("code_challenge"))
-			githubCallback := callback + "?" + url.Values{"code": {githubCode}, "state": {github.Query().Get("state")}}.Encode()
+			const issuer = "https://github.com/login/oauth"
+			callbackQuery := url.Values{"code": {githubCode}, "state": {github.Query().Get("state")}}
+			for _, tc := range []struct {
+				name   string
+				values []string
+			}{
+				{"unexpected issuer", []string{"https://other.example"}},
+				{"duplicate issuer", []string{issuer, issuer}},
+				{"empty issuer", []string{""}},
+			} {
+				callbackQuery["iss"] = tc.values
+				bad := browserFixtureRequest(first, callback+"?"+callbackQuery.Encode(), proof)
+				if bad.Code != http.StatusBadRequest || githubExchanges.Load() != 0 {
+					t.Fatalf("GitHub callback with %s: got HTTP %d; want HTTP 400 without code exchange", tc.name, bad.Code)
+				}
+			}
+			callbackQuery.Set("iss", issuer)
+			githubCallback := callback + "?" + callbackQuery.Encode()
 			wrong := *proof
 			wrong.Value = cookie.Value
 			for _, missingOrWrong := range []*http.Cookie{nil, &wrong} {
