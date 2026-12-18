@@ -4678,9 +4678,6 @@ func TestCommonControl_performRecreateUpgrade_InitializerPath(t *testing.T) {
 				Name:      "test-sandbox",
 				Namespace: "default",
 				UID:       types.UID("pod-uid"),
-				Labels: map[string]string{
-					agentsv1alpha1.PodLabelTemplateHash: "new-rev",
-				},
 				OwnerReferences: []metav1.OwnerReference{{
 					APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
 					Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
@@ -4727,32 +4724,71 @@ func TestCommonControl_performRecreateUpgrade_InitializerPath(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		initErr     error
-		expectError string
-		expectDone  bool
-		notReady    bool
+		name              string
+		initErr           error
+		expectError       string
+		expectDone        bool
+		notReady          bool
+		terminating       bool
+		annotationChanged bool
+		upgradePolicy     agentsv1alpha1.SandboxUpgradePolicyType
+		expectHashRefresh bool
 	}{
 		{
 			name: "container running but pod not ready waits without initialization", notReady: true,
 		},
 		{
-			name:        "initializer succeeds, upgrade completes",
-			initErr:     nil,
-			expectError: "",
-			expectDone:  true,
+			name: "terminating target pod does not refresh the baseline", terminating: true,
 		},
 		{
-			name:        "initializer fails, returns error",
-			initErr:     fmt.Errorf("failed to perform ReCSIMount after resume"),
-			expectError: "failed to perform ReCSIMount after resume",
-			expectDone:  false,
+			name:              "baseline refresh preserves a concurrently written annotation",
+			annotationChanged: true,
+			expectDone:        true,
+			expectHashRefresh: true,
+		},
+		{
+			name:              "initializer succeeds, upgrade completes",
+			expectDone:        true,
+			expectHashRefresh: true,
+		},
+		{
+			name:              "CheckpointRestore refreshes the baseline after replacing the pod",
+			upgradePolicy:     agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore,
+			expectDone:        true,
+			expectHashRefresh: true,
+		},
+		{
+			name:              "initializer fails after the replacement template was applied",
+			initErr:           fmt.Errorf("failed to perform ReCSIMount after resume"),
+			expectError:       "failed to perform ReCSIMount after resume",
+			expectHashRefresh: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+			box := baseSandbox()
+			_, oldHash := revision.HashPodTemplate(box.Spec.Template)
+			box.Annotations = map[string]string{agentsv1alpha1.SandboxHashImmutablePart: oldHash}
+			policy := tt.upgradePolicy
+			if policy == "" {
+				policy = agentsv1alpha1.SandboxUpgradePolicyRecreate
+			}
+			box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: policy}
+			box.Spec.Template.Spec.Containers[0].Command = []string{"new-command"}
+			targetRevision, newHash := revision.HashPodTemplate(box.Spec.Template)
+			require.NotEqual(t, oldHash, newHash)
+
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box).Build()
+			key := client.ObjectKeyFromObject(box)
+			require.NoError(t, fakeClient.Get(t.Context(), key, box))
+			if tt.annotationChanged {
+				latest := box.DeepCopy()
+				latest.Annotations["test.example.com/concurrent"] = "preserved"
+				require.NoError(t, fakeClient.Update(t.Context(), latest))
+				require.NotEqual(t, box.ResourceVersion, latest.ResourceVersion)
+			}
+
 			podCtrl := NewPodControl(fakeClient, record.NewFakeRecorder(10), GeneratePodFromSandbox)
 			checkpointCtrl := NewCheckpointControl(fakeClient, record.NewFakeRecorder(10))
 			initializer := &mockSandboxInitializer{err: tt.initErr}
@@ -4766,35 +4802,49 @@ func TestCommonControl_performRecreateUpgrade_InitializerPath(t *testing.T) {
 				upgradeControl:       NewUpgradeControl(fakeClient, checkpointCtrl, podCtrl, record.NewFakeRecorder(10), NewLifecycleHookFunc(nil), initializer, defaultCommonSyncStatusFromPod, nil, nil),
 			}
 
-			newStatus := &agentsv1alpha1.SandboxStatus{
-				UpdateRevision: "new-rev",
-			}
-
 			pod := readyPod()
+			pod.Labels = map[string]string{agentsv1alpha1.PodLabelTemplateHash: targetRevision}
+			pod.Spec.Containers[0].Command = box.Spec.Template.Spec.Containers[0].Command
 			if tt.notReady {
 				pod.Status.Conditions[0].Status = corev1.ConditionFalse
 			}
-			done, err := control.upgradeControl.performRecreateUpgrade(context.TODO(), EnsureFuncArgs{
+			if tt.terminating {
+				pod.DeletionTimestamp = ptr.To(metav1.Now())
+			}
+			done, err := control.upgradeControl.performRecreateUpgrade(t.Context(), EnsureFuncArgs{
 				Pod:       pod,
-				Box:       baseSandbox(),
-				NewStatus: newStatus,
+				Box:       box,
+				NewStatus: &agentsv1alpha1.SandboxStatus{UpdateRevision: targetRevision},
 			})
 
-			if tt.expectError == "" {
-				require.NoError(t, err)
+			if tt.expectError != "" {
+				require.ErrorContains(t, err, tt.expectError)
 			} else {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.expectError)
+				require.NoError(t, err)
 			}
-
-			if done != tt.expectDone {
-				t.Errorf("expected done=%v, got done=%v", tt.expectDone, done)
-			}
-			if tt.notReady {
+			assert.Equal(t, tt.expectDone, done)
+			if tt.notReady || tt.terminating {
 				require.Zero(t, initializer.called)
 			} else {
 				require.Equal(t, 1, initializer.called)
 			}
+
+			var stored agentsv1alpha1.Sandbox
+			require.NoError(t, fakeClient.Get(t.Context(), key, &stored))
+			if tt.annotationChanged {
+				require.Equal(t, "preserved", stored.Annotations["test.example.com/concurrent"])
+			}
+			if !tt.expectHashRefresh {
+				require.Equal(t, oldHash, stored.Annotations[agentsv1alpha1.SandboxHashImmutablePart])
+				return
+			}
+			require.Equal(t, newHash, stored.Annotations[agentsv1alpha1.SandboxHashImmutablePart])
+			stored.Spec.Template.Spec.Containers[0].Image = "nginx:next"
+			_, err = validateInplaceUpdate(pod, &stored)
+			require.NoError(t, err, "an image-only update after pod replacement must pass immutable validation")
+			stored.Spec.Template.Spec.Containers[0].Command = []string{"unsupported-command"}
+			_, err = validateInplaceUpdate(pod, &stored)
+			require.ErrorIs(t, err, errImmutableTemplateMismatch)
 		})
 	}
 }

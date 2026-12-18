@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
@@ -568,12 +569,13 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 	isCheckpointRestore := box.Spec.UpgradePolicy != nil &&
 		box.Spec.UpgradePolicy.Type == agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore
 
+	if pod != nil && !pod.DeletionTimestamp.IsZero() {
+		logger.Info("Waiting for pod deletion to complete")
+		return false, nil
+	}
+
 	// Step 1: Delete old Pod (has old template hash)
 	if pod != nil && pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != newStatus.UpdateRevision {
-		if !pod.DeletionTimestamp.IsZero() {
-			logger.Info("Waiting for pod deletion to complete")
-			return false, nil
-		}
 		// Delete pod
 		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Delete, pod.Name)
 		var err error
@@ -675,6 +677,9 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 		return false, nil
 	}
 
+	if err := r.refreshSandboxImmutableHash(ctx, box); err != nil {
+		return false, err
+	}
 	r.syncStatusFromPod(pod, newStatus, false)
 
 	// Step 4: Perform post-recreate-upgrade initialization (re-init runtime, re-mount CSI).
@@ -685,6 +690,25 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 	klog.InfoS("UpgradePod step completed, transitioning to PostUpgrade", "sandbox", klog.KObj(box))
 	r.recordUpgradeEvent(box, corev1.EventTypeNormal, EventUpgradePodReplaced, "Pod replaced successfully, proceeding to PostUpgrade")
 	return true, nil
+}
+
+// The baseline represents the template applied to the Ready replacement Pod, not the result of post-recreate hooks.
+func (r *UpgradeControl) refreshSandboxImmutableHash(ctx context.Context, box *agentsv1alpha1.Sandbox) error {
+	_, immutableHash := revision.HashPodTemplate(box.Spec.Template)
+	if immutableHash == "" || box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] == immutableHash {
+		return nil
+	}
+	updated := box.DeepCopy()
+	if updated.Annotations == nil {
+		updated.Annotations = make(map[string]string)
+	}
+	updated.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = immutableHash
+	if err := r.Patch(ctx, updated, client.MergeFrom(box)); err != nil {
+		return fmt.Errorf("refresh immutable template hash after pod replacement: %w", err)
+	}
+	box.ResourceVersion = updated.ResourceVersion
+	box.Annotations = updated.Annotations
+	return nil
 }
 
 // Reserved installer exit codes, part of the installer contract:
