@@ -1,69 +1,17 @@
 name: E2E-Upgrade-1.32
 
 on:
-  push:
-    branches:
-      - master
-      - release-*
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'examples/**'
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'examples/**'
+  schedule:
+    # Daily at 02:00 UTC (10:00 Beijing), on the default branch.
+    - cron: '0 2 * * *'
   workflow_dispatch: {}
 
 # Declare default permissions as read only.
 permissions: read-all
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  # Cancel superseded PR runs; push/dispatch runs get a per-commit group so they always run.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  # Common versions
-  GO_VERSION: '1.26'
-  KIND_VERSION: 'v0.22.0'
-  KIND_IMAGE: 'kindest/node:v1.32.0'
-  KIND_CLUSTER_NAME: 'ci-testing'
-
 jobs:
   sandbox-upgrade:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          submodules: true
-      - name: Setup Go
-        # zizmor: ignore[cache-poisoning] -- E2E validation only; no release artifacts are published.
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-      - name: Setup Kind Cluster
-        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
-        with:
-          node_image: ${{ env.KIND_IMAGE }}
-          cluster_name: ${{ env.KIND_CLUSTER_NAME }}
-          config: ./test/kind-conf.yaml
-          version: ${{ env.KIND_VERSION }}
-      - name: Build image
-        run: |
-          export IMAGE="agent-sandbox-controller:latest"
-          docker build -f dockerfiles/agent-sandbox-controller.Dockerfile  --pull --no-cache . -t $IMAGE
-          kind load docker-image --name=${KIND_CLUSTER_NAME} $IMAGE || { echo >&2 "kind not installed or error loading image: $IMAGE"; exit 1; }
-      - name: Install Kruise Agents
-        run: |
-          CONTROLLER_IMG=agent-sandbox-controller:latest make deploy-agent-sandbox-controller
-          bash hack/wait-agent-sandbox-controller.sh
-      - name: Run E2E Tests
-        run: |
-          export KUBECONFIG=/home/runner/.kube/config
-          hack/run-agents-e2e-test.sh --print-info --focus 'Sandbox Upgrade Lifecycle|SandboxUpdateOps E2E|InplaceUpdate'
+    uses: ./.github/workflows/e2e-upgrade.yaml
+    with:
+      kind_version: 'v0.22.0'
+      kind_image: 'kindest/node:v1.32.0'
