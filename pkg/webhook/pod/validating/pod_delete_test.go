@@ -422,6 +422,75 @@ func TestPodValidatingHandler_Handle(t *testing.T) {
 			username:    "regular-user",
 			expectAllow: true,
 		},
+		{
+			name: "garbage collector user on delete - should allow even when cached sandbox exists",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "sandbox-pod",
+					Namespace: "default",
+					Labels: map[string]string{
+						utils.PodLabelCreatedBy: utils.CreatedBySandbox,
+					},
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: agentsv1alpha1.SchemeGroupVersion.String(),
+							Kind:       "Sandbox",
+							Name:       "sandbox-pod",
+							UID:        "test-uid",
+						},
+					},
+				},
+			},
+			sandbox: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "sandbox-pod",
+					Namespace:         "default",
+					UID:               "test-uid",
+					CreationTimestamp: now,
+				},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxRunning,
+				},
+			},
+			operation:   admissionv1.Delete,
+			username:    garbageCollectorUsername,
+			expectAllow: true,
+		},
+		{
+			name: "garbage collector user on eviction - should deny when sandbox exists",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "sandbox-pod",
+					Namespace: "default",
+					Labels: map[string]string{
+						utils.PodLabelCreatedBy: utils.CreatedBySandbox,
+					},
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: agentsv1alpha1.SchemeGroupVersion.String(),
+							Kind:       "Sandbox",
+							Name:       "sandbox-pod",
+							UID:        "test-uid",
+						},
+					},
+				},
+			},
+			sandbox: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "sandbox-pod",
+					Namespace:         "default",
+					UID:               "test-uid",
+					CreationTimestamp: now,
+				},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxRunning,
+				},
+			},
+			operation:   admissionv1.Create,
+			subResource: "eviction",
+			username:    garbageCollectorUsername,
+			expectAllow: false,
+		},
 		// Eviction test cases
 		{
 			name: "eviction - non-sandbox pod - should allow",

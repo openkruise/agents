@@ -32,7 +32,10 @@ import (
 	"github.com/openkruise/agents/pkg/utils"
 )
 
-const subResourceEviction = "eviction"
+const (
+	subResourceEviction      = "eviction"
+	garbageCollectorUsername = "system:serviceaccount:kube-system:generic-garbage-collector"
+)
 
 type PodValidatingHandler struct {
 	Client  client.Client
@@ -53,6 +56,13 @@ func (h *PodValidatingHandler) Enabled() bool {
 func (h *PodValidatingHandler) Handle(ctx context.Context, req admission.Request) admission.Response {
 	// Allow sandbox controller to delete pods without restriction
 	if req.UserInfo.Username == utils.GetSandboxControllerUsername() {
+		return admission.Allowed("")
+	}
+	// Allow Kubernetes garbage collector to cascade-delete owned pods.
+	// KCM GC verifies owner absence/deletion directly against the API server
+	// before deleting dependents, whereas this webhook's informer cache may lag
+	// behind Sandbox deletion and cause spurious 403 denials and GC throttling.
+	if req.Operation == admissionv1.Delete && req.UserInfo.Username == garbageCollectorUsername {
 		return admission.Allowed("")
 	}
 
