@@ -2637,7 +2637,7 @@ func TestEnsureSandboxUpgraded_BoundPodNameDifferentFromSandbox(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			box := tt.box()
 			pod := newBoundPod()
-			objects := []client.Object{pod.DeepCopy()}
+			objects := []client.Object{box.DeepCopy(), pod.DeepCopy()}
 			if tt.existingCPs != nil {
 				objects = append(objects, tt.existingCPs(box)...)
 			}
