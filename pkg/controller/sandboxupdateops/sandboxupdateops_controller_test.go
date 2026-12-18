@@ -253,7 +253,7 @@ func TestReconcile_AllCompletedToCompleted(t *testing.T) {
 	assert.Nil(t, updatedSbx.Spec.UpgradePolicy)
 }
 
-func TestReconcile_SkipsSandboxWhoseTemplateAlreadyMatchesPatch(t *testing.T) {
+func TestReconcile_CountsSandboxWhoseTemplateAlreadyMatchesPatch(t *testing.T) {
 	ops := newSandboxUpdateOps("test-ops", "default", agentsv1alpha1.SandboxUpdateOpsUpdating, false, nil)
 	ops.Spec.Patch = mustMarshalPatch(corev1.PodTemplateSpec{
 		Spec: corev1.PodSpec{
@@ -268,12 +268,12 @@ func TestReconcile_SkipsSandboxWhoseTemplateAlreadyMatchesPatch(t *testing.T) {
 	})
 	sbx1.Spec.Template.Spec.Containers[0].Image = "busybox:2.0"
 
-	// sbx-2: candidate whose template already matches the patch target — should be skipped entirely
+	// sbx-2: already matches the target before being claimed by this ops.
 	sbx2 := newSandbox("sbx-2", "default", "", agentsv1alpha1.SandboxRunning, nil)
 	sbx2.Spec.Template.Spec.Containers[0].Image = "busybox:2.0"
 
 	// sbx-3: already labeled by ops, Running, no condition, template matches
-	// (in-place update applied without Upgrading condition) — skipped as NoNeedUpdate
+	// (in-place update applied without Upgrading condition).
 	sbx3 := newSandbox("sbx-3", "default", "test-ops", agentsv1alpha1.SandboxRunning, nil)
 	sbx3.Spec.Template.Spec.Containers[0].Image = "busybox:2.0"
 
@@ -287,19 +287,17 @@ func TestReconcile_SkipsSandboxWhoseTemplateAlreadyMatchesPatch(t *testing.T) {
 	updatedOps := &agentsv1alpha1.SandboxUpdateOps{}
 	err = r.Get(context.Background(), types.NamespacedName{Name: "test-ops", Namespace: "default"}, updatedOps)
 	assert.NoError(t, err)
-	// sbx-2 (candidate, template matches) is skipped; sbx-3 (ops-labeled,
-	// every declared change already applied without the upgrade flow) is
-	// counted as updated alongside sbx-1.
 	assert.Equal(t, agentsv1alpha1.SandboxUpdateOpsCompleted, updatedOps.Status.Phase)
-	assert.Equal(t, int32(2), updatedOps.Status.Replicas)
-	assert.Equal(t, int32(2), updatedOps.Status.UpdatedReplicas)
+	assert.Equal(t, int32(3), updatedOps.Status.Replicas)
+	assert.Equal(t, int32(3), updatedOps.Status.UpdatedReplicas)
 	assert.Equal(t, int32(0), updatedOps.Status.UpdatingReplicas)
 
-	// sbx-2 should NOT have been patched (no ops label)
+	// Counting sbx-2 as updated must not claim or patch it.
 	updatedSbx2 := &agentsv1alpha1.Sandbox{}
 	err = r.Get(context.Background(), types.NamespacedName{Name: "sbx-2", Namespace: "default"}, updatedSbx2)
 	assert.NoError(t, err)
 	assert.Empty(t, updatedSbx2.Labels[agentsv1alpha1.LabelSandboxUpdateOps])
+	assert.Equal(t, sbx2.Spec, updatedSbx2.Spec)
 }
 
 func TestReconcile_UpdatingNotSkippedWhenGenerationMismatch(t *testing.T) {
@@ -384,6 +382,99 @@ func TestReconcile_FailedSandboxLeadsToFailed(t *testing.T) {
 	assert.Equal(t, agentsv1alpha1.SandboxUpdateOpsFailed, updatedOps.Status.Phase)
 }
 
+func TestReconcile_PreUpgradeTimeout(t *testing.T) {
+	tests := []struct {
+		name           string
+		reason         string
+		transitionAge  time.Duration
+		includePaused  bool
+		pauseRequested bool
+		resuming       bool
+		matchesTarget  bool
+		withCandidate  bool
+		wantFailed     int32
+	}{
+		{name: "incomplete pause before deadline is skipped", reason: agentsv1alpha1.SandboxPausedReasonCheckpointFailed, transitionAge: time.Minute, includePaused: true, pauseRequested: true},
+		{name: "incomplete pause past deadline fails regardless of reason", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, transitionAge: 6 * time.Minute, includePaused: true, pauseRequested: true, wantFailed: 1},
+		{name: "pause without transition timestamp", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, includePaused: true, pauseRequested: true},
+		{name: "pause was canceled", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, transitionAge: 6 * time.Minute, includePaused: true},
+		{name: "paused phase not selected", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, transitionAge: 6 * time.Minute, pauseRequested: true},
+		{name: "pause timeout does not block another upgrade", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, transitionAge: 6 * time.Minute, includePaused: true, pauseRequested: true, withCandidate: true, wantFailed: 1},
+		{name: "incomplete resume before deadline is skipped", reason: agentsv1alpha1.SandboxResumeReasonCreatePod, transitionAge: time.Minute, resuming: true},
+		{name: "incomplete resume past deadline fails", reason: agentsv1alpha1.SandboxResumeReasonCreatePod, transitionAge: 6 * time.Minute, resuming: true, wantFailed: 1},
+		{name: "resume past deadline with target already met is excluded", reason: agentsv1alpha1.SandboxResumeReasonCreatePod, transitionAge: 6 * time.Minute, resuming: true, matchesTarget: true},
+		{name: "resume without transition timestamp", reason: agentsv1alpha1.SandboxResumeReasonCreatePod, resuming: true},
+		{name: "resume timeout does not block another upgrade", reason: agentsv1alpha1.SandboxResumeReasonCreatePod, transitionAge: 6 * time.Minute, resuming: true, withCandidate: true, wantFailed: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ops := newSandboxUpdateOps("test-ops", "default", agentsv1alpha1.SandboxUpdateOpsUpdating, false, nil)
+			ops.Spec.Patch = mustMarshalPatch(corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox:2.0"}}},
+			})
+			if tt.includePaused {
+				ops.Spec.StateFilter = &agentsv1alpha1.UpgradeStateFilter{States: []agentsv1alpha1.SandboxPhase{
+					agentsv1alpha1.SandboxRunning, agentsv1alpha1.SandboxPaused,
+				}}
+			}
+			phase, condition := agentsv1alpha1.SandboxPaused, agentsv1alpha1.SandboxConditionPaused
+			if tt.resuming {
+				phase, condition = agentsv1alpha1.SandboxResuming, agentsv1alpha1.SandboxConditionResumed
+			}
+			sbx := newSandbox("transitioning-sandbox", "default", "", phase, []metav1.Condition{{
+				Type: string(condition), Status: metav1.ConditionFalse, Reason: tt.reason,
+			}})
+			sbx.Spec.Paused = tt.pauseRequested
+			if tt.matchesTarget {
+				sbx.Spec.Template.Spec.Containers[0].Image = "busybox:2.0"
+			}
+			if tt.transitionAge > 0 {
+				sbx.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-tt.transitionAge))
+			}
+			objects := []runtime.Object{ops, sbx}
+			wantPhase := agentsv1alpha1.SandboxUpdateOpsCompleted
+			wantTotal := tt.wantFailed
+			if tt.wantFailed > 0 {
+				wantPhase = agentsv1alpha1.SandboxUpdateOpsFailed
+			}
+			if tt.withCandidate {
+				candidate := newSandbox("running-sandbox", "default", "", agentsv1alpha1.SandboxRunning, nil)
+				objects = append(objects, candidate)
+				wantTotal++
+				wantPhase = agentsv1alpha1.SandboxUpdateOpsUpdating
+			}
+			r := newTestReconciler(objects...)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+			result, err := r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			assert.Zero(t, result.RequeueAfter)
+
+			gotOps := &agentsv1alpha1.SandboxUpdateOps{}
+			require.NoError(t, r.Get(t.Context(), req.NamespacedName, gotOps))
+			assert.Equal(t, wantPhase, gotOps.Status.Phase)
+			assert.Equal(t, wantTotal, gotOps.Status.Replicas)
+			assert.Equal(t, tt.wantFailed, gotOps.Status.FailedReplicas)
+			assert.Zero(t, gotOps.Status.UpdatedReplicas)
+			assert.Zero(t, gotOps.Status.UpdatingReplicas)
+
+			gotSandbox := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sbx), gotSandbox))
+			assert.Empty(t, gotSandbox.Labels[agentsv1alpha1.LabelSandboxUpdateOps])
+			assert.Equal(t, sbx.Spec, gotSandbox.Spec)
+			if tt.withCandidate {
+				require.NoError(t, r.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "running-sandbox"}, gotSandbox))
+				assert.Equal(t, ops.Name, gotSandbox.Labels[agentsv1alpha1.LabelSandboxUpdateOps])
+			}
+			recorder := r.Recorder.(*record.FakeRecorder)
+			for range len(recorder.Events) {
+				event := <-recorder.Events
+				assert.NotContains(t, event, "SandboxPauseFailed")
+				assert.NotContains(t, event, "SandboxResumeFailed")
+			}
+		})
+	}
+}
+
 func TestReconcile_PausedDoesNotStartNewUpgrades(t *testing.T) {
 	ops := newSandboxUpdateOps("test-ops", "default", agentsv1alpha1.SandboxUpdateOpsUpdating, true, nil)
 	sbx := newSandbox("sbx-1", "default", "", agentsv1alpha1.SandboxRunning, nil)
@@ -437,7 +528,7 @@ func TestClassifySandbox(t *testing.T) {
 			expected: sandboxCandidate,
 		},
 		{
-			name: "no ops label, template matches, Running -> noNeedUpdate",
+			name: "no ops label, template matches, Running -> alreadyUpdated",
 			sandbox: &agentsv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{}},
 				Spec: agentsv1alpha1.SandboxSpec{
@@ -451,10 +542,10 @@ func TestClassifySandbox(t *testing.T) {
 				},
 				Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning},
 			},
-			expected: sandboxNoNeedUpdate,
+			expected: sandboxAlreadyUpdated,
 		},
 		{
-			name: "no ops label, matching template, unobserved generation -> noNeedUpdate",
+			name: "no ops label, matching template, unobserved generation -> alreadyUpdated",
 			sandbox: &agentsv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{}, Generation: 2},
 				Spec: agentsv1alpha1.SandboxSpec{
@@ -468,7 +559,7 @@ func TestClassifySandbox(t *testing.T) {
 				},
 				Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning, ObservedGeneration: 1},
 			},
-			expected: sandboxNoNeedUpdate,
+			expected: sandboxAlreadyUpdated,
 		},
 		{
 			name: "no ops label, matching template, unfinished upgrade -> candidate",
@@ -785,7 +876,7 @@ func TestClassifySandbox_InstallerUpdate(t *testing.T) {
 			expected: sandboxCandidate,
 		},
 		{
-			name: "no ops label, install completed -> noNeedUpdate",
+			name: "no ops label, install completed -> alreadyUpdated",
 			sandbox: &agentsv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{}},
 				Status: agentsv1alpha1.SandboxStatus{
@@ -793,7 +884,7 @@ func TestClassifySandbox_InstallerUpdate(t *testing.T) {
 					InstalledPatchVersion: patchVersion,
 				},
 			},
-			expected: sandboxNoNeedUpdate,
+			expected: sandboxAlreadyUpdated,
 		},
 		{
 			name: "no ops label, different patch version completed -> candidate",
@@ -1099,7 +1190,7 @@ func TestReconcile_SkipsDeletedAndTerminalSandboxes(t *testing.T) {
 }
 
 func TestReconcile_MaxUnavailableLimitsConcurrency(t *testing.T) {
-	maxUnavail := intstrutil.FromInt32(1)
+	maxUnavail := intstrutil.FromString("30%")
 	ops := newSandboxUpdateOps("test-ops", "default", agentsv1alpha1.SandboxUpdateOpsUpdating, false, &maxUnavail)
 	ops.Spec.Patch = mustMarshalPatch(corev1.PodTemplateSpec{
 		Spec: corev1.PodSpec{
@@ -1114,14 +1205,16 @@ func TestReconcile_MaxUnavailableLimitsConcurrency(t *testing.T) {
 	sbxUpdating.Status.ObservedGeneration = 1
 	sbxCandidate1 := newSandbox("sbx-candidate-1", "default", "", agentsv1alpha1.SandboxRunning, nil)
 	sbxCandidate2 := newSandbox("sbx-candidate-2", "default", "", agentsv1alpha1.SandboxRunning, nil)
-	r := newTestReconciler(ops, sbxUpdating, sbxCandidate1, sbxCandidate2)
+	sbxAlreadyUpdated := newSandbox("sbx-already-updated", "default", "", agentsv1alpha1.SandboxRunning, nil)
+	sbxAlreadyUpdated.Spec.Template.Spec.Containers[0].Image = "busybox:2.0"
+	r := newTestReconciler(ops, sbxUpdating, sbxCandidate1, sbxCandidate2, sbxAlreadyUpdated)
 
 	_, err := r.Reconcile(context.Background(), ctrl.Request{
 		NamespacedName: types.NamespacedName{Name: "test-ops", Namespace: "default"},
 	})
 	assert.NoError(t, err)
 
-	// With maxUnavailable=1 and 1 already updating, toUpgrade=0, so no candidates should be patched
+	// The three upgrade targets allow one concurrent upgrade; including the already-updated sandbox would allow two.
 	updatedSbx1 := &agentsv1alpha1.Sandbox{}
 	err = r.Get(context.Background(), types.NamespacedName{Name: "sbx-candidate-1", Namespace: "default"}, updatedSbx1)
 	assert.NoError(t, err)
@@ -1327,7 +1420,7 @@ func TestClassifySandbox_StateFilter(t *testing.T) {
 			expected: sandboxNoNeedUpdate,
 		},
 		{
-			name: "StateFilter=[Running,Paused], Paused phase, template matches -> noNeedUpdate",
+			name: "StateFilter=[Running,Paused], Paused phase, template matches -> alreadyUpdated",
 			sandbox: &agentsv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{}},
 				Spec: agentsv1alpha1.SandboxSpec{
@@ -1346,7 +1439,7 @@ func TestClassifySandbox_StateFilter(t *testing.T) {
 					},
 				},
 			},
-			expected: sandboxNoNeedUpdate,
+			expected: sandboxAlreadyUpdated,
 		},
 		{
 			name: "StateFilter=[Running,Paused], Paused phase, no Paused condition -> noNeedUpdate (not fully paused)",
@@ -3183,7 +3276,7 @@ func TestReconcile_LabeledSandboxInIntermediatePhaseStaysTracked(t *testing.T) {
 		expectedUpdating int32
 	}{
 		{
-			name:             "labeled + Resuming -> stays Updating",
+			name:             "labeled + Resuming past deadline -> stays Updating",
 			opsLabel:         "test-ops",
 			phase:            agentsv1alpha1.SandboxResuming,
 			expectedOpsPhase: agentsv1alpha1.SandboxUpdateOpsUpdating,
@@ -3225,6 +3318,14 @@ func TestReconcile_LabeledSandboxInIntermediatePhaseStaysTracked(t *testing.T) {
 				},
 			})
 			sbx := newSandbox("sbx-1", "default", tt.opsLabel, tt.phase, nil)
+			if tt.opsLabel != "" && tt.phase == agentsv1alpha1.SandboxResuming {
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:               string(agentsv1alpha1.SandboxConditionResumed),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxResumeReasonCreatePod,
+					LastTransitionTime: metav1.NewTime(time.Now().Add(-6 * time.Minute)),
+				}}
+			}
 			r := newTestReconciler(ops, sbx)
 
 			_, err := r.Reconcile(context.Background(), ctrl.Request{
@@ -3238,6 +3339,7 @@ func TestReconcile_LabeledSandboxInIntermediatePhaseStaysTracked(t *testing.T) {
 			assert.Equal(t, tt.expectedOpsPhase, updatedOps.Status.Phase)
 			assert.Equal(t, tt.expectedReplicas, updatedOps.Status.Replicas)
 			assert.Equal(t, tt.expectedUpdating, updatedOps.Status.UpdatingReplicas)
+			assert.Zero(t, updatedOps.Status.FailedReplicas)
 		})
 	}
 }
@@ -3315,7 +3417,7 @@ func TestClassifySandbox_EmptyPatchOperationModes(t *testing.T) {
 		wantUpgrade        sandboxUpdateState
 		wantConfiguration  sandboxUpdateState
 	}{
-		{name: "fresh", phase: agentsv1alpha1.SandboxRunning, observedGeneration: 1, wantUpgrade: sandboxCandidate, wantConfiguration: sandboxNoNeedUpdate},
+		{name: "fresh", phase: agentsv1alpha1.SandboxRunning, observedGeneration: 1, wantUpgrade: sandboxCandidate, wantConfiguration: sandboxAlreadyUpdated},
 		{name: "generation pending", opsLabel: "test-ops", phase: agentsv1alpha1.SandboxUpgrading, observedGeneration: 0, wantUpgrade: sandboxUpdating, wantConfiguration: sandboxUpdating},
 		{name: "running without condition", opsLabel: "test-ops", phase: agentsv1alpha1.SandboxRunning, observedGeneration: 1, wantUpgrade: sandboxResumeSucceed, wantConfiguration: sandboxUpdated},
 		{name: "preUpgrade failure", opsLabel: "test-ops", phase: agentsv1alpha1.SandboxUpgrading, reason: agentsv1alpha1.SandboxUpgradingReasonPreUpgradeFailed, conditionStatus: metav1.ConditionFalse, observedGeneration: 1, wantUpgrade: sandboxFailed, wantConfiguration: sandboxUpdated},

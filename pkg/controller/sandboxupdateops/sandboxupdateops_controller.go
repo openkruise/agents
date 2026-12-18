@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -54,6 +55,7 @@ var (
 
 const (
 	eventReasonSandboxUpdateOpsPhaseChanged = "SandboxUpdateOpsPhaseChanged"
+	pauseResumeTimeout                      = 5 * time.Minute
 )
 
 func init() {
@@ -160,18 +162,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	// 5. Classify sandbox states
-	updated, failed, updating, candidates, resumeSucceedCandidates, requeueResult := r.classifySandboxes(ctx, sandboxList, ops)
-	if requeueResult != nil {
-		return *requeueResult, nil
+	classification := r.classifySandboxes(ctx, sandboxList, ops)
+	if classification.requeueResult != nil {
+		return *classification.requeueResult, nil
 	}
 
-	total := updated + failed + updating + int32(len(candidates)) // #nosec G115 -- K8s object count
+	candidates := classification.candidates
+	total := classification.updated + classification.failed + classification.updating + int32(len(candidates)) // #nosec G115 -- K8s object count
 	newStatus := ops.Status.DeepCopy()
 	newStatus.ObservedGeneration = ops.Generation
-	newStatus.Replicas = total
-	newStatus.UpdatedReplicas = updated
-	newStatus.FailedReplicas = failed
-	newStatus.UpdatingReplicas = updating
+	newStatus.Replicas = total + classification.alreadyUpdated + classification.pauseFailed + classification.resumeFailed
+	newStatus.UpdatedReplicas = classification.updated + classification.alreadyUpdated
+	newStatus.FailedReplicas = classification.failed + classification.pauseFailed + classification.resumeFailed
+	newStatus.UpdatingReplicas = classification.updating
 
 	// sort candidates by name for deterministic upgrade order
 	sort.Slice(candidates, func(i, j int) bool {
@@ -183,8 +186,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	case ops.Status.Phase == "" || ops.Status.Phase == agentsv1alpha1.SandboxUpdateOpsPending:
 		newStatus.Phase = agentsv1alpha1.SandboxUpdateOpsUpdating
 
-	case updated+failed == total && len(candidates) == 0:
-		if failed > 0 {
+	case classification.updated+classification.failed == total && len(candidates) == 0:
+		if newStatus.FailedReplicas > 0 {
 			newStatus.Phase = agentsv1alpha1.SandboxUpdateOpsFailed
 		} else {
 			newStatus.Phase = agentsv1alpha1.SandboxUpdateOpsCompleted
@@ -197,13 +200,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	var patchErr error
 	var requeueConfiguration bool
 	if newStatus.Phase == agentsv1alpha1.SandboxUpdateOpsUpdating && !ops.Spec.Paused {
-		patchErr = r.patchResumeSucceedSandboxes(ctx, resumeSucceedCandidates, ops)
+		patchErr = r.patchResumeSucceedSandboxes(ctx, classification.resumeSucceedCandidates, ops)
 	}
 
 	// Only initiate new upgrades when in Updating phase, not paused, and there are candidates
 	if newStatus.Phase == agentsv1alpha1.SandboxUpdateOpsUpdating && !ops.Spec.Paused && len(candidates) > 0 {
 		maxConcurrent := calculateMaxUnavailable(ops.Spec.UpdateStrategy.MaxUnavailable, total)
-		toUpgrade := int(maxConcurrent) - int(updating) - int(failed)
+		toUpgrade := int(maxConcurrent) - int(classification.updating) - int(classification.failed)
 		if toUpgrade > len(candidates) {
 			toUpgrade = len(candidates)
 		}
@@ -291,7 +294,29 @@ func isStateIncluded(ops *agentsv1alpha1.SandboxUpdateOps, phase agentsv1alpha1.
 	return false
 }
 
-func (r *Reconciler) classifySandboxes(ctx context.Context, sandboxList *agentsv1alpha1.SandboxList, ops *agentsv1alpha1.SandboxUpdateOps) (updated, failed, updating int32, candidates, resumeSucceedCandidates []*agentsv1alpha1.Sandbox, requeueResult *ctrl.Result) {
+func isResumeTimedOut(sbx *agentsv1alpha1.Sandbox) bool {
+	if sbx.Status.Phase != agentsv1alpha1.SandboxResuming || sbx.Spec.Paused {
+		return false
+	}
+	cond := findCondition(sbx.Status.Conditions, string(agentsv1alpha1.SandboxConditionResumed))
+	return cond != nil && cond.Status != metav1.ConditionTrue && !cond.LastTransitionTime.IsZero() &&
+		time.Since(cond.LastTransitionTime.Time) >= pauseResumeTimeout
+}
+
+type sandboxClassification struct {
+	updated                 int32
+	alreadyUpdated          int32
+	failed                  int32
+	updating                int32
+	pauseFailed             int32
+	resumeFailed            int32
+	candidates              []*agentsv1alpha1.Sandbox
+	resumeSucceedCandidates []*agentsv1alpha1.Sandbox
+	requeueResult           *ctrl.Result
+}
+
+func (r *Reconciler) classifySandboxes(ctx context.Context, sandboxList *agentsv1alpha1.SandboxList, ops *agentsv1alpha1.SandboxUpdateOps) sandboxClassification {
+	var result sandboxClassification
 	logger := klog.FromContext(ctx).WithValues("ops", klog.KObj(ops))
 	for i := range sandboxList.Items {
 		sbx := &sandboxList.Items[i]
@@ -308,8 +333,9 @@ func (r *Reconciler) classifySandboxes(ctx context.Context, sandboxList *agentsv
 		// this ops must stay tracked regardless of its phase (e.g. Resuming after
 		// a user un-pause mid two-phase upgrade), otherwise the ops could complete
 		// while the sandbox is still pending its template patch.
+		// Inspect timed-out resumes for failure reporting, not as upgrade candidates.
 		if sbx.Labels[agentsv1alpha1.LabelSandboxUpdateOps] != ops.Name &&
-			!isStateIncluded(ops, sbx.Status.Phase) {
+			!isStateIncluded(ops, sbx.Status.Phase) && !isResumeTimedOut(sbx) {
 			continue
 		}
 
@@ -324,8 +350,8 @@ func (r *Reconciler) classifySandboxes(ctx context.Context, sandboxList *agentsv
 			if unsatisfiedDuration < expectations.ExpectationTimeout {
 				logger.Info("Not satisfied resourceVersion for Sandbox in SandboxUpdateOps, wait for cache event",
 					"sandbox", klog.KObj(sbx))
-				requeueResult = &ctrl.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}
-				return
+				result.requeueResult = &ctrl.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}
+				return result
 			}
 			logger.Info("ResourceVersionExpectations unsatisfied overtime for Sandbox in SandboxUpdateOps, wait for cache event timeout",
 				"sandbox", klog.KObj(sbx), "timeout", unsatisfiedDuration)
@@ -338,36 +364,49 @@ func (r *Reconciler) classifySandboxes(ctx context.Context, sandboxList *agentsv
 		switch category {
 		case sandboxUpdated:
 			r.syncSandboxUpgradeState(ctx, sbx, ops, sandboxUpdated)
-			updated++
+			result.updated++
+		case sandboxAlreadyUpdated:
+			result.alreadyUpdated++
 		case sandboxFailed:
 			r.syncSandboxUpgradeState(ctx, sbx, ops, sandboxFailed)
-			failed++
+			result.failed++
 		case sandboxUpdating:
 			r.syncSandboxUpgradeState(ctx, sbx, ops, sandboxUpdating)
-			updating++
+			result.updating++
 		case sandboxNoNeedUpdate:
 			continue
+		case sandboxPauseTimedOut:
+			result.pauseFailed++
+			logf.FromContext(ctx).Info("Skipping sandbox upgrade because pause timed out",
+				"ops", klog.KObj(ops), "sandbox", klog.KObj(sbx), "timeout", pauseResumeTimeout)
+		case sandboxResumeTimedOut:
+			result.resumeFailed++
+			logf.FromContext(ctx).Info("Skipping sandbox upgrade because resume timed out",
+				"ops", klog.KObj(ops), "sandbox", klog.KObj(sbx), "timeout", pauseResumeTimeout)
 		case sandboxCandidate:
 			// upgrade-failed label is cleared during applySandboxPatch
-			candidates = append(candidates, sbx)
+			result.candidates = append(result.candidates, sbx)
 		case sandboxResumeSucceed:
 			r.syncSandboxUpgradeState(ctx, sbx, ops, sandboxResumeSucceed)
-			updating++
-			resumeSucceedCandidates = append(resumeSucceedCandidates, sbx)
+			result.updating++
+			result.resumeSucceedCandidates = append(result.resumeSucceedCandidates, sbx)
 		}
 	}
-	return
+	return result
 }
 
 type sandboxUpdateState int
 
 const (
-	sandboxCandidate     sandboxUpdateState = iota // not yet started
-	sandboxUpdating                                // upgrading in progress
-	sandboxUpdated                                 // upgrade completed
-	sandboxFailed                                  // upgrade failed
-	sandboxNoNeedUpdate                            // template already matches patch, skip entirely
-	sandboxResumeSucceed                           // resume succeeded, ready for template patch (phase 2)
+	sandboxCandidate      sandboxUpdateState = iota // not yet started
+	sandboxUpdating                                 // upgrading in progress
+	sandboxUpdated                                  // upgrade completed
+	sandboxFailed                                   // upgrade failed
+	sandboxNoNeedUpdate                             // excluded from upgrade and result counts
+	sandboxAlreadyUpdated                           // target already met without a tracked upgrade
+	sandboxResumeSucceed                            // resume succeeded, ready for template patch (phase 2)
+	sandboxPauseTimedOut                            // pause did not complete before the timeout
+	sandboxResumeTimedOut                           // resume did not complete before the timeout
 )
 
 func (s sandboxUpdateState) String() string {
@@ -382,8 +421,14 @@ func (s sandboxUpdateState) String() string {
 		return "Failed"
 	case sandboxNoNeedUpdate:
 		return "NoNeedUpdate"
+	case sandboxAlreadyUpdated:
+		return "AlreadyUpdated"
 	case sandboxResumeSucceed:
 		return "ResumeSucceed"
+	case sandboxPauseTimedOut:
+		return "PauseTimedOut"
+	case sandboxResumeTimedOut:
+		return "ResumeTimedOut"
 	default:
 		return "Unknown"
 	}
@@ -408,7 +453,14 @@ func (r *Reconciler) classifySandbox(ctx context.Context, sbx *agentsv1alpha1.Sa
 	if otherOpsName != ops.Name {
 		if isSandboxOpsApplied(sbx, ops) && sbx.Status.Phase != agentsv1alpha1.SandboxUpgrading &&
 			(len(ops.Spec.Patch.Raw) > 0 || sbx.Generation == sbx.Status.ObservedGeneration) {
+			// The resume timeout exception does not bypass the state filter for success reporting.
+			if isStateIncluded(ops, sbx.Status.Phase) {
+				return sandboxAlreadyUpdated
+			}
 			return sandboxNoNeedUpdate
+		}
+		if isResumeTimedOut(sbx) {
+			return sandboxResumeTimedOut
 		}
 		// Only Running, Upgrading, and explicitly included states are eligible
 		// as new upgrade candidates.
@@ -416,13 +468,14 @@ func (r *Reconciler) classifySandbox(ctx context.Context, sbx *agentsv1alpha1.Sa
 			return sandboxNoNeedUpdate
 		}
 		// Only a fully paused sandbox (Paused condition=True with
-		// spec.Paused=true) can enter the two-phase upgrade. Transient
-		// states — pause still in progress, or an un-pause already
-		// requested — are skipped here; the sandbox will be picked up by a
-		// later reconcile once it stabilizes.
+		// spec.Paused=true) can enter the two-phase upgrade.
 		if sbx.Status.Phase == agentsv1alpha1.SandboxPaused {
 			pausedCond := findCondition(sbx.Status.Conditions, string(agentsv1alpha1.SandboxConditionPaused))
 			if pausedCond == nil || pausedCond.Status != metav1.ConditionTrue {
+				if sbx.Spec.Paused && pausedCond != nil && !pausedCond.LastTransitionTime.IsZero() &&
+					time.Since(pausedCond.LastTransitionTime.Time) >= pauseResumeTimeout {
+					return sandboxPauseTimedOut
+				}
 				return sandboxNoNeedUpdate
 			}
 			if !sbx.Spec.Paused {

@@ -433,8 +433,8 @@ var _ = Describe("SandboxUpdateOps E2E", func() {
 			}
 			Expect(k8sClient.Create(ctx, ops)).To(Succeed())
 			waitOpsPhase(ops, agentsv1alpha1.SandboxUpdateOpsCompleted, time.Minute)
-			Expect(ops.Status.Replicas).To(BeZero())
-			Expect(ops.Status.UpdatedReplicas).To(BeZero())
+			Expect(ops.Status.Replicas).To(Equal(int32(len(sandboxes))))
+			Expect(ops.Status.UpdatedReplicas).To(Equal(int32(len(sandboxes))))
 			Expect(ops.Status.FailedReplicas).To(BeZero())
 			Expect(ops.Status.UpdatingReplicas).To(BeZero())
 
