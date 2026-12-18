@@ -55,6 +55,17 @@ func (m *SandboxManager) CreateTemplateBuild(ctx context.Context, opts infra.Cre
 	if opts.CPUCount <= 0 || opts.MemoryMB <= 0 || opts.MemoryMB > math.MaxInt64/(1024*1024) {
 		return "", managererrors.NewError(managererrors.ErrorBadRequest, "template build CPU and memory must be positive")
 	}
+	opts.BuildSandboxID = ""
+	if m.enableShortID {
+		if m.generateSandboxID == nil {
+			return "", managererrors.NewError(managererrors.ErrorUnavailable, "short sandbox ID generator is not initialized")
+		}
+		id, err := m.generateSandboxID()
+		if err != nil {
+			return "", managererrors.WrapError(managererrors.ErrorUnavailable, err, "generate build sandbox ID")
+		}
+		opts.BuildSandboxID = m.shortIDPrefix + id
+	}
 	opts.BuildID = templatebuild.IDPrefix + utils.RandStringN(templateBuildIDLength)
 	opts.Runtimes = templateRuntimes(opts.Runtimes)
 	if err := provider.CreateTemplateBuild(ctx, opts); err != nil {

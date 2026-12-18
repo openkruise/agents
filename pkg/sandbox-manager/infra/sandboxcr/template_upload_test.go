@@ -139,6 +139,35 @@ func TestTemplateUploadAfterReadyBuild(t *testing.T) {
 	require.Equal(t, draft.Name, route.Name)
 }
 
+func TestTemplateUploadWithStaleCache(t *testing.T) {
+	i, c := NewTestInfra(t)
+	draft, box := uploadTestObjects()
+	box.Annotations[api.AnnotationRuntimeURL], _ = testutils.NewInitRecorder(t, nil)
+	createUploadTestObjects(t, c, draft, box)
+
+	// Both writes succeed, but the informer still returns the pre-patch objects.
+	i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
+		List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, _ ...client.ListOption) error {
+			list.(*api.SandboxTemplateList).Items = []api.SandboxTemplate{*draft}
+			return nil
+		},
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if worker, ok := obj.(*api.Sandbox); ok {
+				box.DeepCopyInto(worker)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	route, err := i.PrepareBuildSandboxForUpload(t.Context(), draft.Namespace, "app", "test-token")
+	require.NoError(t, err)
+	var saved api.Sandbox
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), &saved))
+	require.NotEqual(t, box.ResourceVersion, saved.ResourceVersion)
+	assert.Equal(t, saved.ResourceVersion, route.ResourceVersion)
+	assert.True(t, route.AccessToken != "" && route.AccessToken == utils.GetAccessToken(&saved))
+}
+
 func TestTemplateUploadInitialize(t *testing.T) {
 	type probe struct {
 		version *api.SandboxTemplate
@@ -272,6 +301,10 @@ func TestTemplateUploadChangesDuringInit(t *testing.T) {
 		}, managererrors.ErrorConflict},
 		{"change runtime token", func(w worker) error {
 			w.box.Annotations[api.AnnotationRuntimeAccessToken] = "other-test-token"
+			return w.client.Update(w.ctx, w.box)
+		}, managererrors.ErrorUnavailable},
+		{"clear runtime token", func(w worker) error {
+			delete(w.box.Annotations, api.AnnotationRuntimeAccessToken)
 			return w.client.Update(w.ctx, w.box)
 		}, managererrors.ErrorUnavailable},
 		{"delete Draft", func(w worker) error { return w.client.Delete(w.ctx, w.draft) }, managererrors.ErrorNotFound},

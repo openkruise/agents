@@ -148,6 +148,8 @@ type CreateTemplateBuildOptions struct {
 	CPUCount  int64
 	MemoryMB  int64
 	Runtimes  []string
+	// BuildSandboxID identifies the temporary worker when short IDs are enabled.
+	BuildSandboxID string
 }
 
 type GetTemplateBuildOptions struct {

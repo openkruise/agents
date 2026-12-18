@@ -31,6 +31,7 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/templatebuild"
@@ -101,6 +102,7 @@ func TestCreateTemplateBuild(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 
+	opts.BuildSandboxID = "caller-supplied"
 	first, err := m.CreateTemplateBuild(t.Context(), opts)
 	require.NoError(t, err)
 	second, err := m.CreateTemplateBuild(t.Context(), opts)
@@ -111,6 +113,7 @@ func TestCreateTemplateBuild(t *testing.T) {
 		var v v1alpha1.SandboxTemplate
 		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: id}, &v))
 		assert.Equal(t, []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom"}}, v.Spec.Runtimes)
+		assert.NotContains(t, v.Labels, v1alpha1.LabelSandboxID)
 		assert.Nil(t, v.DeletionTimestamp)
 		assert.Empty(t, v.Status.Phase)
 	}
@@ -143,6 +146,32 @@ func TestPrepareTemplateUpload(t *testing.T) {
 		assert.True(t, token != "" && token == route.AccessToken && token != previous, "each Build publishes its own token")
 		previous = token
 	}
+}
+
+func TestBuildSandboxShortID(t *testing.T) {
+	m, c := setupTestManager(t, config.SandboxManagerOptions{EnableShortSandboxID: true, ShortSandboxIDPrefix: "prod-"})
+	ctx := t.Context()
+	opts := infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 768}
+	id, err := m.CreateTemplateBuild(ctx, opts)
+	require.NoError(t, err)
+	var version v1alpha1.SandboxTemplate
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: id}, &version))
+	const shortID = "prod-aaaaaaaaaaaac"
+	require.Equal(t, shortID, version.Labels[v1alpha1.LabelSandboxID])
+	runtimeURL, _ := testutils.NewInitRecorder(t, nil)
+	testutils.CreateBuildWorker(t, c, &version, runtimeURL)
+	generateErr := errors.New("generator unavailable")
+	m.generateSandboxID = func() (string, error) { return "", generateErr }
+	for range 2 {
+		workerID, _, err := m.PrepareTemplateUpload(ctx, opts.Namespace, opts.Name)
+		require.NoError(t, err)
+		require.Equal(t, shortID, workerID)
+	}
+	route, ok := m.proxy.LoadRoute(shortID)
+	require.True(t, ok)
+	assert.Equal(t, id, route.Name)
+	_, err = m.CreateTemplateBuild(ctx, opts)
+	assert.ErrorIs(t, err, generateErr)
 }
 
 func TestPrepareTemplateUploadTimeout(t *testing.T) {

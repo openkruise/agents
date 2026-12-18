@@ -74,6 +74,7 @@ func TestTemplateScopeLabels(t *testing.T) {
 		{name: "syntax", selector: "scope in (", invalid: true},
 		{name: "unsatisfiable", selector: "scope=a,scope=b", invalid: true},
 		{name: "claimed", selector: v1alpha1.LabelSandboxIsClaimed + "=true", invalid: true},
+		{name: "selector cannot assign worker identity", selector: v1alpha1.LabelSandboxID + "=other", invalid: true},
 		{name: "selector matches template name", selector: v1alpha1.LabelTemplateName + "=app", want: map[string]string{}},
 		{name: "selector requires a different template", selector: v1alpha1.LabelTemplateName + "=other", invalid: true},
 		{name: "selector excludes Version label", selector: "!" + v1alpha1.LabelTemplateName, invalid: true},
@@ -82,7 +83,7 @@ func TestTemplateScopeLabels(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			i := &Infra{sandboxNamespace: tt.namespace, sandboxLabelSelector: tt.selector}
-			got, err := i.templateScopeLabels("default", "app")
+			got, err := i.templateScopeLabels("default", "app", "")
 			if tt.invalid {
 				assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 			} else {
@@ -413,6 +414,7 @@ func TestTemplateBuildSandboxExclusions(t *testing.T) {
 func TestTemplateBuildMaterialization(t *testing.T) {
 	i, _ := NewTestInfra(t)
 	v, cp := capturedBuildFixture()
+	v.Labels[v1alpha1.LabelSandboxID] = "build-aaaaaaaaaaaac"
 	b := templateBuildFromVersion(v)
 	_, err := newSandboxFromTemplateBuild(t.Context(), &b, "", i.Cache)
 	assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err), "captured Builds require clone")
@@ -432,6 +434,7 @@ func TestTemplateBuildMaterialization(t *testing.T) {
 			sbx, init, err := prepareSandboxFromCheckpoint(t.Context(), opts, v, cp, i.Cache)
 			require.NoError(t, err)
 			assert.Equal(t, tt.init, init)
+			assert.NotContains(t, sbx.Labels, v1alpha1.LabelSandboxID)
 			token := sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken]
 			assert.NotEmpty(t, token)
 			assert.NotEqual(t, buildInit.AccessToken, token, "upload credentials must not authorize the delivered Sandbox")

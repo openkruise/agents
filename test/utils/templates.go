@@ -19,6 +19,7 @@ package utils
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -64,6 +65,7 @@ func CreateBuildWorker(t *testing.T, c client.Client, v *api.SandboxTemplate, ru
 	box := &api.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: v.Namespace, Name: v.Name, UID: types.UID(v.Name + "-sandbox"),
+			Labels:          maps.Clone(v.Labels),
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(v, api.SandboxTemplateControllerKind)},
 			Annotations:     map[string]string{api.AnnotationRuntimeURL: runtimeURL},
 		},
@@ -72,6 +74,7 @@ func CreateBuildWorker(t *testing.T, c client.Client, v *api.SandboxTemplate, ru
 			EmbeddedSandboxTemplate: api.EmbeddedSandboxTemplate{Template: v.Spec.Template.DeepCopy()},
 		},
 	}
+	delete(box.Labels, api.LabelTemplateName)
 	box.Spec.Template.Spec.Containers[0].Image = "registry.example/pause:v1"
 	require.NoError(t, c.Create(t.Context(), box))
 	box.Status = api.SandboxStatus{

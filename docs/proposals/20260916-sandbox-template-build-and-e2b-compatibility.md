@@ -286,6 +286,7 @@ owns what.
 | Version name B | The public buildID: `st-` plus 20 lowercase alphanumeric characters, freshly generated for each reservation. |
 | Version UID | Internal only. A fence against deletion and same-name replacement. |
 | Build Sandbox name B | One private execution sandbox, controlled by the Version UID. |
+| Build Sandbox routing ID | With short IDs enabled, Manager assigns one ID at reservation. The Version carries it in the `agents.kruise.io/sandbox-id` label, which the worker inherits. Unlabeled workers use `namespace--name`. Each user delivery gets its own ID. |
 | Build Sandbox UID | Saved on the Version after creation. Never replaced on a cache miss. |
 | Pod UID | Saved when upload or runtime readiness is observed. If it changes, the build is interrupted. |
 | Execution container ID | Saved before provisioning and checked again at capture. A restarted container cannot produce a valid build artifact. |
@@ -687,8 +688,10 @@ Content-Type: application/json
    returns 409. No cross-Build cache hit is
    claimed, and successful probes return `present: false`. After runtime
    initialization, the probe rechecks the active Draft and execution
-   identity in the cache. An update the informer has yet to observe can
-   race with issuing the upload URL.
+   identity in the cache. While the informer catches up, the probe uses
+   the bound UIDs and the newer of the persisted and cached worker
+   observations. The route carries the token and resource version from
+   the same observation. A concurrent change can still race with URL issuance.
 3. The URL identifies the Build route and the blob key. The probe uses
    the same authentication as reservation and submission. When API Key
    authentication is disabled, the anonymous administrator can request

@@ -529,6 +529,7 @@ func cloneTemplateMetadata(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandbo
 		prefix = "sbx-" + strings.TrimPrefix(build.BuildID, templatebuild.IDPrefix)
 		maps.Copy(meta.Labels, tmpl.Labels)
 		delete(meta.Labels, v1alpha1.LabelTemplateName)
+		delete(meta.Labels, sandboxid.LabelKey)
 	}
 	switch {
 	case opts.Name != "":

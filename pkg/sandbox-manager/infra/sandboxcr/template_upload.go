@@ -41,6 +41,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/logs"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
@@ -122,6 +123,7 @@ func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTem
 	if err != nil {
 		return nil, templateError(err, "prepare runtime for build %s", state.key.Name)
 	}
+	state.persistedWorker = box
 	rtOpts, err := runtime.TransportOptionsFor(box, i.RuntimeTLSBundle)
 	if err != nil {
 		return nil, templateError(err, "resolve build runtime transport")
@@ -152,13 +154,11 @@ func (s *templateUploadSandbox) uploadTarget(ctx context.Context, token string) 
 		}
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "build %s is no longer the active upload Draft", s.key.Name)
 	}
-	// Verify the execution identity from that same list observation.
+	// The list may predate bindIdentity. readWorker checks the pinned UIDs
+	// and rejects any non-empty recorded UID that disagrees with the worker.
 	identity, err := parseUploadIdentity(active)
 	if err != nil {
 		return nil, err
-	}
-	if identity["sandboxUID"] != string(s.sandboxUID) || identity["podUID"] != string(s.podUID) {
-		return nil, managererrors.NewError(managererrors.ErrorConflict, "build upload identity changed")
 	}
 	current, err := s.readWorker(ctx, identity)
 	if err != nil {
@@ -182,8 +182,9 @@ type templateUploadSandbox struct {
 	templateName string
 	buildUID     types.UID
 
-	sandboxUID types.UID
-	podUID     types.UID
+	sandboxUID      types.UID
+	podUID          types.UID
+	persistedWorker *api.Sandbox
 }
 
 // read returns the build's Sandbox, or nil while the controller has not
@@ -221,6 +222,11 @@ func (s *templateUploadSandbox) readWorker(ctx context.Context, identity map[str
 	if uploadUIDChanged(s.podUID, box.Status.PodInfo.PodUID) ||
 		uploadUIDChanged(types.UID(identity["podUID"]), box.Status.PodInfo.PodUID) {
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "build Pod identity changed")
+	}
+	// During runtime refresh and route publication the informer may still
+	// be behind our patch. Keep the token and resource version together.
+	if s.persistedWorker != nil && expectations.IsResourceVersionStrictlyNewer(box.ResourceVersion, s.persistedWorker.ResourceVersion) {
+		return s.persistedWorker, nil
 	}
 	return box, nil
 }

@@ -40,6 +40,7 @@ import (
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/templatebuild"
 )
@@ -48,7 +49,7 @@ import (
 var templateCacheBackoff = wait.Backoff{Duration: 50 * time.Millisecond, Factor: 2, Steps: 5}
 
 func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTemplateBuildOptions) error {
-	scope, err := i.templateScopeLabels(opts.Namespace, opts.Name)
+	scope, err := i.templateScopeLabels(opts.Namespace, opts.Name, opts.BuildSandboxID)
 	if err != nil {
 		return err
 	}
@@ -78,7 +79,7 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 }
 
 // templateScopeLabels returns labels for a new Version in the manager's cache scope.
-func (i *Infra) templateScopeLabels(namespace, name string) (map[string]string, error) {
+func (i *Infra) templateScopeLabels(namespace, name, buildSandboxID string) (map[string]string, error) {
 	if i.sandboxNamespace != "" && i.sandboxNamespace != namespace {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "template namespace %s is outside the Sandbox cache scope", namespace)
 	}
@@ -99,6 +100,12 @@ func (i *Infra) templateScopeLabels(namespace, name string) (map[string]string, 
 		}
 	}
 	scope[v1alpha1.LabelTemplateName] = name
+	// Only Manager can assign the worker's ID, even when the selector references it.
+	if buildSandboxID != "" {
+		scope[sandboxid.LabelKey] = buildSandboxID
+	} else {
+		delete(scope, sandboxid.LabelKey)
+	}
 	if !selector.Matches(labels.Set(scope)) || scope[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "Sandbox label selector cannot select template build resources")
 	}
