@@ -2934,10 +2934,10 @@ func TestEnsureSandboxUpgraded_FullFlow(t *testing.T) {
 			Phase:          agentsv1alpha1.SandboxUpgrading,
 			UpdateRevision: "new-revision",
 			SandboxIp:      pod.Status.PodIP,
-			Conditions: []metav1.Condition{{
-				Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionTrue,
-				Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonSucceeded,
-			}},
+			Conditions: []metav1.Condition{
+				{Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionTrue, Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonSucceeded},
+				{Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: metav1.ConditionFalse, Reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected},
+			},
 		}
 		f.ctrl = newTestUpgradeControlForInplace(pod.DeepCopy())
 		f.ctrl.initializer = f.initializer
@@ -3045,12 +3045,22 @@ func TestEnsureSandboxUpgraded_FullFlow(t *testing.T) {
 		assertSucceeded(t, f, "Normal UpgradePodReplaced Pod replaced successfully, proceeding to PostUpgrade")
 		require.Equal(t, "10.0.0.9", f.status.SandboxIp)
 		require.Equal(t, "10.0.0.9", f.postIP, "PostUpgrade must use the new Pod IP")
+		require.Nil(t, utils.GetSandboxCondition(f.status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
 	})
 
 	t.Run("InplaceUpdate", func(t *testing.T) {
+		enableProbeGate(t)
 		pod := newRunningPod()
 		pod.UID = "inplace-pod-uid"
+		pod.Spec.NodeName = "node-1"
 		f := newFlow(t, agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate, pod)
+		f.box.Spec.Probes = []agentsv1alpha1.Probe{{
+			Name: "activity",
+			Probe: corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"echo", "activity"}},
+			}},
+		}}
+		require.NoError(t, f.ctrl.Create(t.Context(), virtualNode(pod.Spec.NodeName)))
 
 		// Round 1: run PreUpgrade and move to Checkpointing without patching the Pod yet.
 		reconcile(t, f, pod)
@@ -3079,6 +3089,29 @@ func TestEnsureSandboxUpgraded_FullFlow(t *testing.T) {
 		assertSucceeded(t, f, "Normal UpgradePodInplaceUpdate Pod updated in place successfully, proceeding to PostUpgrade")
 		require.Equal(t, types.UID("inplace-pod-uid"), f.status.PodInfo.PodUID, "in-place upgrades must preserve the original Pod")
 		require.Equal(t, pod.Status.PodIP, f.postIP)
+
+		// SandboxUpdateOps clears the policy, leaving the template revision unchanged.
+		f.box.Status = *f.status.DeepCopy()
+		f.box.Spec.UpgradePolicy = nil
+		utils.GetPodCondition(&stored.Status, corev1.PodReady).Status = corev1.ConditionFalse
+		probeType := agentsv1alpha1.ProbeConditionType("activity")
+		stored.Status.Conditions = append(stored.Status.Conditions, corev1.PodCondition{
+			Type: corev1.PodConditionType(probeType), Status: corev1.ConditionTrue, Message: "active",
+		})
+		require.NoError(t, f.ctrl.Status().Update(t.Context(), stored))
+		running := &commonControl{
+			Client:               f.ctrl.Client,
+			inplaceUpdateControl: f.ctrl.inplaceUpdateControl,
+			probeManager:         NewPodProbeManager(f.ctrl.Client, f.ctrl.recorder),
+			syncStatusFromPod:    defaultCommonSyncStatusFromPod,
+		}
+		_, err := running.EnsureSandboxUpdated(t.Context(), EnsureFuncArgs{Pod: stored, Box: f.box, NewStatus: f.status})
+		require.NoError(t, err)
+		ready := utils.GetSandboxCondition(f.status, string(agentsv1alpha1.SandboxConditionReady))
+		assert.Equal(t, metav1.ConditionFalse, ready.Status, "Ready must follow the upgraded Pod")
+		probe := utils.GetSandboxCondition(f.status, probeType)
+		require.NotNil(t, probe, "probe results must be synchronized after the policy is cleared")
+		require.Equal(t, "active", probe.Message)
 	})
 }
 
