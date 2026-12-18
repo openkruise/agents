@@ -1341,11 +1341,10 @@ func TestInPlaceUpdateControl_Update_ResizeSubresourceForbidden(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		message string
-		class   ErrorClass
 	}{
-		{name: "admission not ready", message: "not yet ready to handle request", class: InplaceUpdateRetryable},
-		{name: "permission denied", message: `User "controller" cannot patch resource "pods/resize"`, class: InplaceUpdateRejected},
-		{name: "other admission rejection", message: `node "n1" not found`, class: InplaceUpdateRejected},
+		{name: "admission not ready", message: "not yet ready to handle request"},
+		{name: "permission denied", message: `User "controller" cannot patch resource "pods/resize"`},
+		{name: "other admission rejection", message: `node "n1" not found`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -1370,7 +1369,7 @@ func TestInPlaceUpdateControl_Update_ResizeSubresourceForbidden(t *testing.T) {
 			ctrl := NewInPlaceUpdateControl(wrapped, nil)
 			progressed, err := ctrl.Update(ctx, InPlaceUpdateOptions{Box: box, Pod: pod, Revision: "rev"})
 			require.ErrorIs(t, err, forbidden)
-			require.Equal(t, tt.class, ClassifyError(err))
+			require.Equal(t, InplaceUpdateRetryable, ClassifyError(err))
 			require.Nil(t, progressed)
 			require.False(t, ctrl.useDirectResourcePatch.Load())
 			require.Zero(t, patchCalls, "Forbidden must not trigger a direct patch fallback")

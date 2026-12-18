@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync/atomic"
 
 	"github.com/distribution/reference"
@@ -85,7 +84,8 @@ type ErrorClass int
 const (
 	// InplaceUpdateRetryable leaves the update in progress so a later reconcile can retry.
 	// This includes conflicts, throttling, timeouts, cancellation, network errors,
-	// transient server errors, a not-ready pods/resize admission response, and unknown errors without an explicit terminal classification.
+	// transient server errors, Forbidden from pods/resize without a recognized
+	// infeasibility cause, and unknown errors without an explicit terminal classification.
 	// Normal observation waits return no error and do not require an ErrorClass.
 	InplaceUpdateRetryable ErrorClass = iota
 
@@ -692,9 +692,7 @@ const (
 // isResizeAdmissionRejection reports whether err is a synchronous terminal
 // rejection of an infeasible resize by the PodResizeValidator admission plugin
 // (K8s >= 1.36): a Forbidden error carrying a NodeCapacity or
-// UnsupportedPlatform status cause. Transient Forbidden rejections from the
-// same plugin, e.g. "not yet ready to handle request" while its node informer
-// is still syncing, carry no such cause and must be retried by the caller.
+// UnsupportedPlatform status cause.
 func isResizeAdmissionRejection(err error) bool {
 	var statusErr *apierrors.StatusError
 	if !errors.As(err, &statusErr) || statusErr.ErrStatus.Reason != metav1.StatusReasonForbidden {
@@ -732,14 +730,12 @@ func (c *InPlaceUpdateControl) resizeContainers(ctx context.Context, logger klog
 		case isResizeAdmissionRejection(err):
 			// K8s >= 1.36: the PodResizeValidator admission plugin rejects an infeasible
 			// resize synchronously, before the kubelet is involved, so no infeasibility
-			// signal is ever written to the pod status and returning the raw error would
-			// make the reconcile retry forever. The direct spec patch is not a fallback
+			// signal is ever written to the pod status. The direct spec patch is not a fallback
 			// here: from K8s 1.33 the API server only accepts resource changes through
 			// the subresource, so the rejection is terminal.
 			logger.Error(err, "inplace update pod resize rejected as infeasible via resize subresource patch")
 			return &ResizeInfeasibleError{Err: err}
-		case apierrors.IsForbidden(err) && strings.HasSuffix(err.Error(), " is forbidden: not yet ready to handle request"):
-			// PodResizeValidator has not finished syncing its node informer.
+		case apierrors.IsForbidden(err):
 			return NewError(InplaceUpdateRetryable, "", err)
 		default:
 			logger.Error(err, "inplace update pod resize failed via resize subresource patch")
