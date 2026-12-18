@@ -1268,7 +1268,7 @@ func TestInPlaceUpdateControl_Update_ResizeSubresourceInfeasible(t *testing.T) {
 				t.Fatalf("expected wrapped error to be non-nil")
 			}
 			if progressed != nil {
-				t.Fatalf("resize 失败时不应返回写入后的 Pod，也不应下发 image/metadata patch")
+				t.Fatalf("a failed resize must not return a patched Pod or send an image or metadata patch")
 			}
 			if subCalls != 1 {
 				t.Fatalf("expected exactly one resize subresource call, got %d", subCalls)

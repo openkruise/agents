@@ -1598,7 +1598,8 @@ func TestClassifySandbox_InplaceUpdateUsesUpgradingCondition(t *testing.T) {
 			expected: sandboxUpdating,
 		},
 		{
-			// InplaceUpdate condition 不决定升级结果；当前 ops 的全部变更已应用时计为 updated。
+			// The InplaceUpdate condition does not determine the upgrade result.
+			// Count the Sandbox as updated when all changes from this ops are applied.
 			name: "InplaceUpdate condition only, owned template matches -> updated",
 			sandbox: newLabeledSandbox("busybox:2.0", []metav1.Condition{{
 				Type:   string(agentsv1alpha1.SandboxConditionInplaceUpdate),

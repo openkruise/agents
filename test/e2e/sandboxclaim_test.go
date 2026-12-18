@@ -897,19 +897,19 @@ var _ = Describe("SandboxClaim", func() {
 			sbx := &agentsv1alpha1.Sandbox{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: warmSandboxName, Namespace: namespace}, sbx)).To(Succeed())
 			if apiServerMinorVersion() >= 36 {
-				By("验证同步拒绝 resize 后仍保留原 Pod、镜像和资源")
+				By("Verifying that synchronous resize rejection preserves the original Pod, image, and resources")
 				pod := &corev1.Pod{}
 				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: warmSandboxName, Namespace: namespace}, pod)).To(Succeed())
 				Expect(pod.UID).To(Equal(originalPod.UID))
 				Expect(pod.Spec.Containers).To(Equal(originalPod.Spec.Containers))
 			} else {
-				By("验证同一 Pod 运行目标镜像，但已接受的 CPU 目标尚未生效")
+				By("Verifying that the same Pod runs the target image while the accepted CPU resize has not taken effect")
 				pod := waitInplacePodObserved(ctx, sbx, originalPod.UID, map[string]string{"test-container": targetImage}, nil)
 				req := pod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]
 				Expect(req.MilliValue()).To(Equal(int64(999000)))
 				Expect(pod.Status.ContainerStatuses[0].Resources).NotTo(BeNil())
 				actual := pod.Status.ContainerStatuses[0].Resources.Requests[corev1.ResourceCPU]
-				Expect(actual.Cmp(req)).To(BeNumerically("<", 0), "kubelet 不应将不可行的 CPU 目标报告为已生效")
+				Expect(actual.Cmp(req)).To(BeNumerically("<", 0), "kubelet must not report the infeasible CPU target as applied")
 			}
 			Consistently(func(g Gomega) {
 				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: warmSandboxName, Namespace: namespace}, sbx)).To(Succeed())

@@ -213,7 +213,7 @@ func validateInplaceUpdateFeasible(sbx *agentsv1alpha1.Sandbox, ops *agentsv1alp
 	if err != nil {
 		return err.Error()
 	}
-	// SUO 执行器只更新普通容器；不改变公共 hash 与 Claim 的兼容合同。
+	// SUO updates only regular containers. Preserve the shared hash and Claim behavior.
 	if !apiequality.Semantic.DeepEqual(sbx.Spec.Template.Spec.InitContainers, merged.Spec.InitContainers) {
 		return "InplaceUpdate does not support init container changes"
 	}

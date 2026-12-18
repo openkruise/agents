@@ -229,7 +229,8 @@ func TestNewSandboxWaitReadyTask_UnsupportedResize_ReturnsError(t *testing.T) {
 					Status:  metav1.ConditionFalse,
 					Reason:  agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize,
 					Message: "in-place pod resize not supported",
-					// Condition 代际不参与领取门控；仍检查 Sandbox status 的代际。
+					// Claim delivery ignores the condition's observed generation
+					// but still checks the Sandbox status's observed generation.
 					ObservedGeneration: 1,
 				},
 			},
@@ -261,7 +262,8 @@ func TestNewSandboxWaitReadyTask_InplaceGeneration(t *testing.T) {
 		{name: "previous success is deliverable", generation: 1, conditionStatus: metav1.ConditionTrue, reason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
 		{name: "current update still waiting", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wantError: "timed out after"},
 		{name: "current success is deliverable", generation: 2, conditionStatus: metav1.ConditionTrue, reason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
-		// 新失败和历史 UnsupportedResize 均关闭 Ready，等待端立即返回失败。
+		// Both InplaceUpdateRejected and the legacy UnsupportedResize reason
+		// set Ready=False, so the wait fails immediately.
 		{name: "current unsupported resize fails fast", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize, notReady: true, wantError: "sandbox startup failed (reason=UnsupportedResize): QoS rejected"},
 		{name: "previous unsupported resize fails fast", generation: 1, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize, notReady: true, wantError: "sandbox startup failed (reason=UnsupportedResize): QoS rejected"},
 		{name: "unobserved sandbox still waits", generation: 2, conditionStatus: metav1.ConditionTrue, reason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, staleStatus: true, wantError: "timed out after"},
