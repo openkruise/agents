@@ -1057,15 +1057,16 @@ func TestEnsureInplaceUpgrade(t *testing.T) {
 	}
 
 	tests := []struct {
-		name            string
-		pod             *corev1.Pod
-		box             *agentsv1alpha1.Sandbox
-		existingStatus  *agentsv1alpha1.SandboxStatus
-		mockHookFunc    LifecycleHookFunc
-		expectErr       bool
-		expectPhase     agentsv1alpha1.SandboxPhase
-		expectCondition map[string]metav1.ConditionStatus
-		expectMessage   string
+		name             string
+		pod              *corev1.Pod
+		box              *agentsv1alpha1.Sandbox
+		existingStatus   *agentsv1alpha1.SandboxStatus
+		mockHookFunc     LifecycleHookFunc
+		expectErr        bool
+		expectPhase      agentsv1alpha1.SandboxPhase
+		expectCondition  map[string]metav1.ConditionStatus
+		expectMessage    string
+		expectPodCreated bool
 	}{
 		{
 			name: "inplace upgrade - update done transitions to Running",
@@ -1157,7 +1158,8 @@ func TestEnsureInplaceUpgrade(t *testing.T) {
 			mockHookFunc: mockLifecycleHookFunc(0, "", "", nil),
 			expectErr:    false,
 			// Checkpointing → UpgradePod → performRecreateUpgrade creates pod → stays Upgrading
-			expectPhase: agentsv1alpha1.SandboxUpgrading,
+			expectPhase:      agentsv1alpha1.SandboxUpgrading,
+			expectPodCreated: true,
 			expectCondition: map[string]metav1.ConditionStatus{
 				string(agentsv1alpha1.RuntimeInitialized):        metav1.ConditionFalse,
 				string(agentsv1alpha1.SandboxConditionUpgrading): metav1.ConditionFalse,
@@ -1183,7 +1185,8 @@ func TestEnsureInplaceUpgrade(t *testing.T) {
 			mockHookFunc: mockLifecycleHookFunc(0, "", "", nil),
 			expectErr:    false,
 			// performRecreateUpgrade creates pod when pod=nil → stays Upgrading
-			expectPhase: agentsv1alpha1.SandboxUpgrading,
+			expectPhase:      agentsv1alpha1.SandboxUpgrading,
+			expectPodCreated: true,
 			expectCondition: map[string]metav1.ConditionStatus{
 				string(agentsv1alpha1.RuntimeInitialized):        metav1.ConditionFalse,
 				string(agentsv1alpha1.SandboxConditionUpgrading): metav1.ConditionFalse,
@@ -1234,6 +1237,13 @@ func TestEnsureInplaceUpgrade(t *testing.T) {
 					t.Errorf("Expected condition %q status to be %q, got %q (reason: %s, message: %s)",
 						condType, expectedStatus, cond.Status, cond.Reason, cond.Message)
 				}
+			}
+			if tt.expectPodCreated {
+				createdPod := &corev1.Pod{}
+				require.NoError(t, control.Get(t.Context(), client.ObjectKeyFromObject(tt.box), createdPod))
+				require.Equal(t, newStatus.UpdateRevision, createdPod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+				require.NotEmpty(t, createdPod.Spec.Containers)
+				require.Equal(t, tt.box.Spec.Template.Spec.Containers[0].Image, createdPod.Spec.Containers[0].Image)
 			}
 		})
 	}
@@ -2886,20 +2896,6 @@ func TestExecuteUpgradeAction_NilPod(t *testing.T) {
 	result := ctrl.upgradeControl.executeUpgradeAction(context.Background(), nil, box, action)
 	assert.False(t, result.Succeeded)
 	assert.Contains(t, result.Message, "pod not found")
-}
-
-// A direct in-place upgrade call with a missing Pod waits without changing status; the dispatcher recreates missing Pods.
-func TestPerformInplaceUpgrade_NilPod(t *testing.T) {
-	ctrl := newTestUpgradeControlForInplace()
-	box := newUpgradeTestSandbox(nil, &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate})
-	status := &agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxUpgrading, UpdateRevision: "new-revision"}
-	cond := &metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionUpgrading), Status: metav1.ConditionFalse, Reason: agentsv1alpha1.SandboxUpgradingReasonUpgradePod}
-	before := status.DeepCopy()
-	done, err := ctrl.performInplaceUpgrade(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status}, cond)
-	require.NoError(t, err)
-	require.False(t, done)
-	require.Equal(t, before, status)
-	require.Equal(t, agentsv1alpha1.SandboxUpgradingReasonUpgradePod, cond.Reason)
 }
 
 // Recording an event with a nil recorder must not panic.

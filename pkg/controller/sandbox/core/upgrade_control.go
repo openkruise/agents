@@ -507,10 +507,6 @@ func (r *UpgradeControl) executeUpgradePodStep(ctx context.Context, args EnsureF
 func (r *UpgradeControl) performInplaceUpgrade(ctx context.Context, args EnsureFuncArgs, upgradeCond *metav1.Condition) (bool, error) {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
-	if pod == nil {
-		logger.Info("Skipping in-place upgrade because pod is missing")
-		return false, nil
-	}
 
 	step, err := handleInPlaceUpdateCommon(ctx, r.inplaceUpdateControl, r.recorder, pod, box, newStatus.UpdateRevision)
 
