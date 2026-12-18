@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -169,6 +170,88 @@ func TestEnsureClaimResumesInterruptedStartup(t *testing.T) {
 				assert.EqualValues(t, 1, status.ClaimedReplicas)
 				assert.True(t, strategy.Immediate)
 				assertOwned()
+			}
+		})
+	}
+}
+
+// ownershipSnapshotCache lets a test change ownership right after the
+// controller's first ownership read, as an informer would between two reads.
+type ownershipSnapshotCache struct {
+	cache.Provider
+	afterList func()
+	once      sync.Once
+}
+
+func (c *ownershipSnapshotCache) ListSandboxes(ctx context.Context, opts cache.ListSandboxesOptions) ([]*agentsv1alpha1.Sandbox, error) {
+	boxes, err := c.Provider.ListSandboxes(ctx, opts)
+	c.once.Do(c.afterList)
+	return boxes, err
+}
+
+func TestEnsureClaimClaimingCountsOwnershipFromRecoverySnapshot(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		replicas int32
+	}{
+		{name: "a Ready flip after the ownership read is not a deficit", replicas: 1},
+		{name: "a genuine deficit still proceeds to pick in the same pass", replicas: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			claim := &agentsv1alpha1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default", UID: "claim-uid"}, Spec: agentsv1alpha1.SandboxClaimSpec{
+				Replicas: ptr.To(tt.replicas), SkipInitRuntime: true, WaitReadyTimeout: &metav1.Duration{Duration: 50 * time.Millisecond},
+			}}
+			pool := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool"}, Spec: agentsv1alpha1.SandboxSetSpec{StartupMode: agentsv1alpha1.StartupModeDeferred}}
+			box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "owned", Namespace: "default", UID: "box-uid", Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True}, Annotations: map[string]string{
+				agentsv1alpha1.AnnotationOwner:              string(claim.UID),
+				agentsv1alpha1.AnnotationInitRuntimeRequest: `{"skipInit":true,"startupDelivered":true,"startupPodUID":"pod-uid"}`,
+			}}, Spec: agentsv1alpha1.SandboxSpec{StartupMode: agentsv1alpha1.StartupModeDeferred}, Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning, PodInfo: agentsv1alpha1.PodInfo{PodUID: "pod-uid"}, Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}}}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: box.Name, Namespace: box.Namespace, UID: box.Status.PodInfo.PodUID,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.GroupVersion.WithKind("Sandbox"))},
+			}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+			provider, cli, err := cachetest.NewTestCache(t, pool, box, pod)
+			require.NoError(t, err)
+			flipped := &ownershipSnapshotCache{Provider: provider, afterList: func() {
+				// The informer observes A losing Ready after recovery has read it.
+				stored := &agentsv1alpha1.Sandbox{}
+				require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(box), stored))
+				stored.Status.Conditions[0].Status = metav1.ConditionFalse
+				stored.Status.Conditions[0].Reason = "StartupDeliveryPending"
+				require.NoError(t, cli.Status().Update(t.Context(), stored))
+			}}
+			recorder := record.NewFakeRecorder(20)
+			control := NewCommonControl(cli, recorder, flipped, nil).(*commonControl)
+			status := &agentsv1alpha1.SandboxClaimStatus{}
+			strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: pool, NewStatus: status})
+			require.NoError(t, err)
+			owned, err := provider.ListSandboxes(t.Context(), cache.ListSandboxesOptions{User: string(claim.UID), Namespace: claim.Namespace})
+			require.NoError(t, err)
+			ownedUIDs := make([]types.UID, 0, len(owned))
+			for _, item := range owned {
+				ownedUIDs = append(ownedUIDs, item.UID)
+			}
+			assert.Equal(t, []types.UID{box.UID}, ownedUIDs)
+			assert.EqualValues(t, 1, status.ClaimedReplicas)
+			if tt.replicas == 1 {
+				// The delivered instance is counted from the recovery snapshot.
+				assert.True(t, strategy.Immediate)
+				select {
+				case event := <-recorder.Events:
+					assert.Contains(t, event, "ClaimCompleted")
+				default:
+					t.Fatal("the satisfied Claim must complete")
+				}
+			} else {
+				// The pool is empty, so picking reports no stock in this same pass
+				// instead of waiting for ownership that already settled.
+				assert.Equal(t, ClaimRetryInterval, strategy.After)
+				select {
+				case event := <-recorder.Events:
+					assert.Contains(t, event, "NoAvailableSandboxes")
+				default:
+					t.Fatal("a genuine deficit must reach the pick in the same pass")
+				}
 			}
 		})
 	}
