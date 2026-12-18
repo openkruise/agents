@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -943,14 +944,24 @@ func TestCommonControl_EnsureSandboxPaused(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:              "test-sandbox",
 						Namespace:         "default",
+						UID:               types.UID("pod-uid"),
 						DeletionTimestamp: &metav1.Time{Time: metav1.Now().Time},
 						Finalizers:        []string{"fake"},
+						OwnerReferences: []metav1.OwnerReference{{
+							APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
+							Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
+							Name:               "test-sandbox",
+							UID:                types.UID("sandbox-uid"),
+							Controller:         ptr.To(true),
+							BlockOwnerDeletion: ptr.To(true),
+						}},
 					},
 				},
 				Box: &agentsv1alpha1.Sandbox{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:       "test-sandbox",
 						Namespace:  "default",
+						UID:        types.UID("sandbox-uid"),
 						Finalizers: []string{SandboxFinalizer},
 					},
 				},
@@ -981,12 +992,22 @@ func TestCommonControl_EnsureSandboxPaused(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "test-sandbox",
 						Namespace: "default",
+						UID:       types.UID("pod-uid"),
+						OwnerReferences: []metav1.OwnerReference{{
+							APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
+							Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
+							Name:               "test-sandbox",
+							UID:                types.UID("sandbox-uid"),
+							Controller:         ptr.To(true),
+							BlockOwnerDeletion: ptr.To(true),
+						}},
 					},
 				},
 				Box: &agentsv1alpha1.Sandbox{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:       "test-sandbox",
 						Namespace:  "default",
+						UID:        types.UID("sandbox-uid"),
 						Finalizers: []string{SandboxFinalizer},
 					},
 				},
@@ -1172,7 +1193,8 @@ func TestCommonControl_EnsureSandboxResumed(t *testing.T) {
 			podExist: false,
 			wantErr:  false,
 			expectedStatus: &agentsv1alpha1.SandboxStatus{
-				Phase: agentsv1alpha1.SandboxResuming,
+				Phase:   agentsv1alpha1.SandboxResuming,
+				PodInfo: agentsv1alpha1.PodInfo{Name: "test-sandbox"},
 				Conditions: []metav1.Condition{
 					{
 						Type:               string(agentsv1alpha1.SandboxConditionReady),
@@ -1274,6 +1296,11 @@ func TestCommonControl_EnsureSandboxResumed(t *testing.T) {
 			wantErr:  false,
 			expectedStatus: &agentsv1alpha1.SandboxStatus{
 				Phase: agentsv1alpha1.SandboxRunning,
+				PodInfo: agentsv1alpha1.PodInfo{
+					// Recorded from the Pod. For a controller-created Pod this is the
+					// Sandbox name, which is why PodNameFor falls back to it.
+					Name: "test-sandbox",
+				},
 				Conditions: []metav1.Condition{
 					{
 						Type:               string(agentsv1alpha1.SandboxConditionReady),
@@ -1353,6 +1380,7 @@ func TestCommonControl_EnsureSandboxResumed(t *testing.T) {
 				NodeName:  "node-1",
 				SandboxIp: "10.0.0.5",
 				PodInfo: agentsv1alpha1.PodInfo{
+					Name:     "test-sandbox",
 					PodIP:    "10.0.0.5",
 					NodeName: "node-1",
 					PodUID:   "pod-uid-123",
@@ -1427,6 +1455,11 @@ func TestCommonControl_EnsureSandboxResumed(t *testing.T) {
 			wantErr:  false,
 			expectedStatus: &agentsv1alpha1.SandboxStatus{
 				Phase: agentsv1alpha1.SandboxRunning,
+				PodInfo: agentsv1alpha1.PodInfo{
+					// Recorded from the Pod. For a controller-created Pod this is the
+					// Sandbox name, which is why PodNameFor falls back to it.
+					Name: "test-sandbox",
+				},
 				Conditions: []metav1.Condition{
 					{
 						Type:               string(agentsv1alpha1.SandboxConditionReady),
@@ -1505,6 +1538,7 @@ func TestCommonControl_EnsureSandboxResumed(t *testing.T) {
 				NodeName:  "node-2",
 				SandboxIp: "10.0.0.10",
 				PodInfo: agentsv1alpha1.PodInfo{
+					Name:     "test-sandbox",
 					PodIP:    "10.0.0.10",
 					NodeName: "node-2",
 					PodUID:   "pod-uid-456",
@@ -1593,11 +1627,36 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = agentsv1alpha1.AddToScheme(scheme)
 
+	const (
+		sandboxUID = types.UID("sandbox-uid")
+		podUID     = types.UID("pod-uid")
+	)
+	ownedPod := func() *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-sandbox",
+				Namespace: "default",
+				UID:       podUID,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
+					Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
+					Name:               "test-sandbox",
+					UID:                sandboxUID,
+					Controller:         ptr.To(true),
+					BlockOwnerDeletion: ptr.To(true),
+				}},
+			},
+		}
+	}
+
 	tests := []struct {
-		name      string
-		args      EnsureFuncArgs
-		podExists bool
-		wantErr   bool
+		name            string
+		args            EnsureFuncArgs
+		podExists       bool
+		wantErr         bool
+		wantDeleteCalls int
+		wantDeleteUID   types.UID
+		wantFinalizer   bool
 	}{
 		{
 			name: "pod does not exist, should remove finalizer",
@@ -1618,18 +1677,17 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 		{
 			name: "pod exists but being deleted, should wait",
 			args: EnsureFuncArgs{
-				Pod: &corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:              "test-sandbox",
-						Namespace:         "default",
-						DeletionTimestamp: &metav1.Time{Time: metav1.Now().Time},
-						Finalizers:        []string{"fake"},
-					},
-				},
+				Pod: func() *corev1.Pod {
+					p := ownedPod()
+					p.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
+					p.Finalizers = []string{"fake"}
+					return p
+				}(),
 				Box: &agentsv1alpha1.Sandbox{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "test-sandbox",
 						Namespace: "default",
+						UID:       sandboxUID,
 					},
 				},
 				NewStatus: &agentsv1alpha1.SandboxStatus{},
@@ -1638,29 +1696,31 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 			wantErr:   false,
 		},
 		{
-			name: "pod exists, should delete it",
+			name: "pod exists, should delete it with pod UID precondition",
 			args: EnsureFuncArgs{
-				Pod: &corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-sandbox",
-						Namespace: "default",
-					},
-				},
+				Pod: ownedPod(),
 				Box: &agentsv1alpha1.Sandbox{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-sandbox",
-						Namespace: "default",
+						Name:       "test-sandbox",
+						Namespace:  "default",
+						UID:        sandboxUID,
+						Finalizers: []string{SandboxFinalizer},
 					},
 				},
 				NewStatus: &agentsv1alpha1.SandboxStatus{},
 			},
-			podExists: true,
-			wantErr:   false,
+			podExists:       true,
+			wantErr:         false,
+			wantDeleteCalls: 1,
+			wantDeleteUID:   podUID,
+			wantFinalizer:   true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			deleteCalls := 0
+			var deleteUID *types.UID
 			objects := []client.Object{}
 			if tt.args.Box != nil {
 				objects = append(objects, tt.args.Box)
@@ -1669,7 +1729,22 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 				objects = append(objects, tt.args.Pod)
 			}
 
-			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+			fc := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(objects...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						deleteCalls++
+						var deleteOpts client.DeleteOptions
+						for _, opt := range opts {
+							opt.ApplyToDelete(&deleteOpts)
+						}
+						deleteUID = nil
+						if deleteOpts.Preconditions != nil {
+							deleteUID = deleteOpts.Preconditions.UID
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}).Build()
 			control := &commonControl{
 				Client:               fc,
 				recorder:             record.NewFakeRecorder(10),
@@ -1683,6 +1758,12 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 				t.Errorf("EnsureSandboxTerminated() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
+			if deleteCalls != tt.wantDeleteCalls {
+				t.Errorf("Delete calls = %d, want %d", deleteCalls, tt.wantDeleteCalls)
+			}
+			if tt.wantDeleteUID != "" && (deleteUID == nil || *deleteUID != tt.wantDeleteUID) {
+				t.Errorf("Delete precondition UID = %v, want %s", deleteUID, tt.wantDeleteUID)
+			}
 
 			// Verify pod was deleted if it existed initially and wasn't already being deleted
 			if tt.podExists && tt.args.Pod != nil && tt.args.Pod.DeletionTimestamp == nil {
@@ -1690,6 +1771,16 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 				err := fc.Get(context.TODO(), types.NamespacedName{Name: tt.args.Pod.Name, Namespace: tt.args.Pod.Namespace}, pod)
 				if err == nil && pod.DeletionTimestamp.IsZero() {
 					t.Errorf("Expected pod to be deleted, but it still exists")
+				}
+			}
+
+			if tt.args.Box != nil {
+				updated := &agentsv1alpha1.Sandbox{}
+				if getErr := fc.Get(context.TODO(), types.NamespacedName{Name: tt.args.Box.Name, Namespace: tt.args.Box.Namespace}, updated); getErr != nil {
+					t.Fatalf("Failed to get sandbox: %v", getErr)
+				}
+				if got := controllerutil.ContainsFinalizer(updated, SandboxFinalizer); got != tt.wantFinalizer {
+					t.Errorf("ContainsFinalizer = %v, want %v", got, tt.wantFinalizer)
 				}
 			}
 		})
@@ -2061,17 +2152,8 @@ func TestPodControl_CreatePod_AlreadyExists(t *testing.T) {
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = agentsv1alpha1.AddToScheme(scheme)
 
-	existingPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "main", Image: "nginx:latest"}},
-		},
-	}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existingPod).Build()
-	control := NewPodControl(cli, record.NewFakeRecorder(10), GeneratePodFromSandbox)
-
 	sandbox := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", UID: types.UID("sandbox-uid-001")},
 		Spec: agentsv1alpha1.SandboxSpec{
 			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
 				Template: &corev1.PodTemplateSpec{
@@ -2082,9 +2164,24 @@ func TestPodControl_CreatePod_AlreadyExists(t *testing.T) {
 			},
 		},
 	}
+	existingPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "test-sandbox",
+			Namespace:       "default",
+			UID:             types.UID("existing-pod-uid"),
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sandbox, sandboxControllerKind)},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "nginx:latest"}},
+		},
+	}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existingPod).Build()
+	control := NewPodControl(cli, record.NewFakeRecorder(10), GeneratePodFromSandbox)
+
+	newStatus := &agentsv1alpha1.SandboxStatus{UpdateRevision: "rev1"}
 	pod, err := control.CreatePod(context.TODO(), CreatePodArgs{
 		Box:       sandbox,
-		NewStatus: &agentsv1alpha1.SandboxStatus{UpdateRevision: "rev1"},
+		NewStatus: newStatus,
 	})
 	if err != nil {
 		t.Fatalf("CreatePod() should succeed on AlreadyExists, got error = %v", err)
@@ -2092,6 +2189,8 @@ func TestPodControl_CreatePod_AlreadyExists(t *testing.T) {
 	if pod == nil {
 		t.Fatal("expected non-nil pod")
 	}
+	assert.Equal(t, existingPod.Name, pod.Name)
+	assert.Equal(t, existingPod.Name, newStatus.PodInfo.Name)
 }
 
 func TestCommonControl_handleInplaceUpdateSandbox(t *testing.T) {
@@ -3772,9 +3871,18 @@ func TestCommonControl_performRecreateUpgrade_InitializerPath(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "test-sandbox",
 				Namespace: "default",
+				UID:       types.UID("pod-uid"),
 				Labels: map[string]string{
 					agentsv1alpha1.PodLabelTemplateHash: "new-rev",
 				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
+					Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
+					Name:               "test-sandbox",
+					UID:                types.UID("sandbox-uid"),
+					Controller:         ptr.To(true),
+					BlockOwnerDeletion: ptr.To(true),
+				}},
 			},
 			Status: corev1.PodStatus{
 				Phase: corev1.PodRunning,
@@ -3794,6 +3902,7 @@ func TestCommonControl_performRecreateUpgrade_InitializerPath(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "test-sandbox",
 				Namespace: "default",
+				UID:       types.UID("sandbox-uid"),
 			},
 			Spec: agentsv1alpha1.SandboxSpec{
 				EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{

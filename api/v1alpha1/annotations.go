@@ -46,6 +46,14 @@ const (
 	// during the claim flow (JSON format, keys only). Used by the recycle flow to reset metadata.
 	AnnotationUpdatedMetadataInClaim = InternalPrefix + "updated-metadata-in-claim"
 
+	// AnnotationExternalSandboxWebhook arms the external gate: when set to
+	// "true" on a sandbox (via the SandboxTemplate pod template or the
+	// SandboxClaim labels/annotations), the controller synchronously asks the
+	// registered external component for approval before delivering mounts
+	// after pod recreation and during claim post-processing. Absent by
+	// default: sandboxes without it keep the legacy behavior unchanged.
+	AnnotationExternalSandboxWebhook = InternalPrefix + "external-sandbox-webhook"
+
 	AnnotationRuntimeURL         = InternalPrefix + "runtime-url"
 	AnnotationRuntimeAccessToken = InternalPrefix + "runtime-access-token"
 	// AnnotationRuntimeTLSPort advertises the port (e.g. "49984") on which the

@@ -71,6 +71,7 @@ func newUpgradeTestSandbox(lifecycle *agentsv1alpha1.SandboxLifecycle, upgradePo
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-sandbox",
 			Namespace: "default",
+			UID:       types.UID("sandbox-uid-001"),
 			Annotations: map[string]string{
 				agentsv1alpha1.AnnotationRuntimeURL:         "http://10.0.0.1:49983",
 				agentsv1alpha1.AnnotationRuntimeAccessToken: "test-token",
@@ -102,6 +103,15 @@ func newRunningPod() *corev1.Pod {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-sandbox",
 			Namespace: "default",
+			UID:       types.UID("test-pod-uid"),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
+				Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
+				Name:               "test-sandbox",
+				UID:                types.UID("sandbox-uid-001"),
+				Controller:         ptr.To(true),
+				BlockOwnerDeletion: ptr.To(true),
+			}},
 			Labels: map[string]string{
 				agentsv1alpha1.PodLabelTemplateHash: "old-revision",
 			},
@@ -1435,6 +1445,80 @@ func TestPerformRecreateUpgrade_ContainerStatuses(t *testing.T) {
 					t.Errorf("Expected condition %q status %q, got %q", condType, expectedStatus, cond.Status)
 				}
 			}
+		})
+	}
+}
+
+func TestEnsureSandboxUpgraded_BoundPodNameDifferentFromSandbox(t *testing.T) {
+	newBoundPod := func() *corev1.Pod {
+		p := newRunningPod()
+		p.Name = "bound-pod"
+		p.UID = types.UID("bound-pod-uid")
+		p.Labels[agentsv1alpha1.PodLabelTemplateHash] = "new-revision"
+		p.Spec.NodeName = "node-1"
+		p.Status.PodIP = "10.0.0.2"
+		return p
+	}
+	tests := []struct {
+		name        string
+		box         func() *agentsv1alpha1.Sandbox
+		withCPIndex bool
+		existingCPs func(*agentsv1alpha1.Sandbox) []client.Object
+	}{
+		{
+			name: "Recreate",
+			box: func() *agentsv1alpha1.Sandbox {
+				return newUpgradeTestSandbox(nil, nil)
+			},
+		},
+		{
+			name:        "CheckpointRestore",
+			withCPIndex: true,
+			box: func() *agentsv1alpha1.Sandbox {
+				return newCheckpointRestoreSandbox(nil)
+			},
+			existingCPs: func(box *agentsv1alpha1.Sandbox) []client.Object {
+				return []client.Object{newUpgradeCheckpoint("test-sandbox-cp1", box, agentsv1alpha1.CheckpointSucceeded)}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			box := tt.box()
+			pod := newBoundPod()
+			objects := []client.Object{pod.DeepCopy()}
+			if tt.existingCPs != nil {
+				objects = append(objects, tt.existingCPs(box)...)
+			}
+			var control *commonControl
+			if tt.withCPIndex {
+				control = newTestCommonControlWithCheckpointIndex(mockLifecycleHookFunc(0, "", "", nil), objects...)
+			} else {
+				control = newTestCommonControl(mockLifecycleHookFunc(0, "", "", nil), objects...)
+			}
+			newStatus := &agentsv1alpha1.SandboxStatus{
+				Phase:          agentsv1alpha1.SandboxUpgrading,
+				UpdateRevision: "new-revision",
+				Conditions: []metav1.Condition{{
+					Type:               string(agentsv1alpha1.SandboxConditionUpgrading),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
+					LastTransitionTime: metav1.Now(),
+				}},
+			}
+
+			err := control.EnsureSandboxUpgraded(context.Background(), EnsureFuncArgs{
+				Pod:       pod,
+				Box:       box,
+				NewStatus: newStatus,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, agentsv1alpha1.SandboxRunning, newStatus.Phase)
+			assert.Equal(t, "bound-pod", newStatus.PodInfo.Name)
+			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+			require.NotNil(t, cond)
+			assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonSucceeded, cond.Reason)
+			assert.Equal(t, metav1.ConditionTrue, cond.Status)
 		})
 	}
 }

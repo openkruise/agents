@@ -1,15 +1,15 @@
 ---
-title: Opt-in E2B Volume API and Volume Connect
+title: Opt-in E2B Volume API
 authors:
   - "@TBD"
 reviewers:
   - "@TBD"
 creation-date: 2026-12-01
-last-updated: 2026-12-01
+last-updated: 2026-12-14
 status: provisional
 ---
 
-# Opt-in E2B Volume API and Volume Connect
+# Opt-in E2B Volume API
 
 | Metadata | Details |
 |----------|---------|
@@ -20,19 +20,15 @@ status: provisional
 ## Summary
 
 This proposal restores the E2B-compatible volume management endpoints
-(`/volumes`) in sandbox-manager behind a startup flag, adds a custom
-`POST /volumes/connect` endpoint that resolves an existing PersistentVolume
-into an E2B volume reference, and defines how the sandbox creation request
-merges the native `volumeMounts` field with the
+(`/volumes`) in sandbox-manager behind a startup flag and defines how the
+sandbox creation request merges the native `volumeMounts` field with the
 `e2b.agents.kruise.io/csi-volume-config` metadata extension.
 
 ## Motivation
 
 The volume endpoints were implemented but temporarily disabled at route
 registration. Deployments that do not use managed volumes should not expose
-them, while deployments that do need a supported way to reference
-pre-provisioned PVs (for example an existing NAS or OSS PV) without creating
-a PVC through the API.
+them, while deployments that do need them opt in explicitly.
 
 ## Proposal
 
@@ -54,12 +50,10 @@ and the `/kruise/api` customized prefix, guarded by `CheckBusinessReady` and
 | GET | `/volumes` | List the caller's volumes (existing handler). |
 | GET | `/volumes/{volumeID}` | Get a volume by PV name; resolves the display name via the PVC volume-name index. |
 | DELETE | `/volumes/{volumeID}` | Delete the PVC resolved through the volume-name index. |
-| POST | `/volumes/connect` | New: resolve an existing PVC-created volume by PV name. |
 
 The CRUD paths and the `Volume {volumeID, name}` model match the upstream
-E2B OpenAPI specification. `connect` is a kruise custom extension; upstream
-has no equivalent. The model additionally carries a `token` field reserved
-for a volume access credential; it is always empty for now.
+E2B OpenAPI specification. The model additionally carries a `token` field
+reserved for a volume access credential; it is always empty for now.
 
 All volume operations, including the storage-class reads used by create
 validation, are reached through `SandboxManager` delegates
@@ -108,11 +102,11 @@ user ID with the lookup: after resolving the PVC through the volume-name
 index, a PVC owned by someone else yields a nil result with no error and the
 denial is logged; the API layer maps that to `404`, identical to a missing
 volume, preventing enumeration. A PVC without an owner annotation is
-considered unowned and readable/connectable by any authenticated caller;
+considered unowned and readable by any authenticated caller;
 deletion is stricter (see below).
 
 `DELETE /volumes/{volumeID}` resolves the PVC through the same helper and
-deletes it, so get, connect, ownership, and delete all agree on which
+deletes it, so get, ownership, and delete all agree on which
 object a volumeID refers to. Deletion requires an explicit owner match on
 the resolved PVC: a foreign or absent owner is denied and answered with
 the same `404` as a missing volume, so pre-existing unowned claims cannot
@@ -121,33 +115,16 @@ destroy the backing volume and its data). The delete carries UID and
 resourceVersion preconditions so a claim replaced or updated since the
 lookup aborts the delete instead of removing someone else's replacement.
 
-### Volume connect
+### SDK connect semantics
 
-Request body: `{"name": "<pvName>"}`. The handler validates the name as a
-DNS-1123 subdomain and resolves the volume through Infra's `GetVolume`
-(informer-backed PVC volume-name index lookup), sharing the same resolution
-as `GET /volumes/{volumeID}`. It is a pure lookup: no resource is created,
-modified, or ownership-claimed. `GetVolume` itself enforces the ownership
-rule: a foreign-owned volume returns the identical `404` as a
-missing one, so connect discloses neither its existence nor its bound PVC
-name. On success it returns `200` with
-`Volume{volumeID: pvName, name: <bound PVC name>}`; a PV without a bound
-PVC returns `404`, as does a missing PV.
-
-The returned volume name can be used as `volumeMounts[].name` in sandbox
-creation only for API-created volumes owned by the caller; unowned volumes
-pass connect but their names are not resolvable at creation, because the
-owner-indexed volume list excludes them. Mounting goes through the existing
-CSI mount path. `connect` does not inspect the PV phase; whether the volume
-can actually be mounted is decided by the CSI mount flow at sandbox creation.
-
-Known limitation of the existing CSI mount path: it fabricates the CSI
-volume ID from the PV name plus a random suffix instead of sending
-`spec.csi.volumeHandle`, so lookup-driven drivers (e.g. csi-driver-host-path)
-cannot resolve dynamically provisioned volumes. Attribute-driven drivers
-(NAS/OSS/NFS) mount from volume attributes and are unaffected. A TODO in the
-mount provider tracks switching to the volume handle per driver; this
-proposal does not change that behavior.
+The E2B SDK's `Volume.connect(volume_id)` (and `AsyncVolume.connect`) is a
+client-side convenience constructor, not a dedicated server endpoint: it
+calls `GET /volumes/{volumeID}` to fetch the volume's `name` and `token`
+and builds a `Volume` instance from the response; a `404` surfaces as
+`VolumeNotFoundException`. Since `GET /volumes/{volumeID}` already resolves
+a PV name to its bound PVC name with ownership enforcement, the SDK connect
+operation is fully served by the GET endpoint and no custom
+`POST /volumes/connect` route is needed.
 
 ### volumeMounts and csi-volume-config merge
 
@@ -160,7 +137,8 @@ overwrote the converted `volumeMounts` wholesale.
 require the volume **ID** (the underlying PV name). The merge resolves each
 referenced volume name to its volume ID through the caller's PVC-created
 volume list, which only contains `Bound` PVCs. An unknown name — including
-a PVC that is not yet bound — fails the request with `400` ("not found").
+a PVC that is not yet bound, or an unowned PVC excluded from the
+owner-indexed list — fails the request with `400` ("not found").
 The resolution is unconditional: it applies whether or not
 `--e2b-enable-volume-api` is enabled (see Compatibility).
 The merged contract is:
@@ -181,17 +159,19 @@ The merged list feeds the existing claim/clone CSI mount flow and is
 persisted to the `csi-volume-config` annotation, so resume and re-mount
 reuse the same configuration.
 
+Known limitation of the existing CSI mount path: it fabricates the CSI
+volume ID from the PV name plus a random suffix instead of sending
+`spec.csi.volumeHandle`, so lookup-driven drivers (e.g. csi-driver-host-path)
+cannot resolve dynamically provisioned volumes. Attribute-driven drivers
+(NAS/OSS/NFS) mount from volume attributes and are unaffected. A TODO in the
+mount provider tracks switching to the volume handle per driver; this
+proposal does not change that behavior.
+
 ## Security
 
-`connect` performs no writes and grants no ownership; mounting a PV still
-goes through the existing CSI mount path, whose authorization model is
-unchanged. Like the get/delete endpoints, `connect` enforces the ownership
-rule and answers foreign-owned volumes with the same `404` as missing ones,
-so it cannot be used to probe other users' volumes. All volume endpoints
-require API-key authentication when authentication is enabled.
-
-The `{volumeID}` middleware and the `GET`/`connect` handlers authorize
-through the same owner-aware `GetVolume` lookup, and `DELETE` resolves the
+All volume endpoints require API-key authentication when authentication is
+enabled. The `GET` handler authorizes through the owner-aware `GetVolume`
+lookup, and `DELETE` resolves the
 bound PVC through the same volume-name index helper in the caller's
 namespace, so the authorized object and the deleted object are always the
 same PVC. A PV without a matching PVC in the caller's namespace is rejected
@@ -225,7 +205,7 @@ PVC, so a PV without a matching PVC returns `404` on both. `GET /volumes`
 
 ## Test Plan
 
-- Unit tests for `ConnectVolume` (auth, body/name validation, not-found,
+- Unit tests for the volume handlers (auth, validation, not-found,
   success) and route gating on both prefixes.
 - Table tests for storage-class resolution: an empty header resolves the
   default class (most recent when several are default, with the newest
@@ -258,10 +238,10 @@ PVC, so a PV without a matching PVC returns `404` on both. `GET /volumes`
   when enabled.
 - E2E suite `test/e2b/test_volumes.py` (workflow `e2e-e2b-volume.yaml`,
   kind + csi-driver-host-path, manager deployed with
-  `--e2b-enable-volume-api`): create/list/get/connect/delete lifecycle with
+  `--e2b-enable-volume-api`): create/list/get/delete lifecycle with
   PVC/PV state assertions, create-validation `400`s, default-storage-class
   resolution, storage-class annotation defaults, not-found semantics,
-  unowned-PVC connect with delete denial, cross-user `404` isolation, and
+  unowned-PVC read with delete denial, cross-user `404` isolation, and
   flag gating by toggling the deployment argument at runtime. Under `VOLUME_E2E=true` a
   disabled API or a missing hostpath StorageClass fails the suite instead of
   skipping, the declared fixture classes are pinned to their manifest values

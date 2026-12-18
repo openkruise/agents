@@ -324,7 +324,8 @@ func diagnoseSandboxSetUpdate(agentsClient apiv1alpha1.ApiV1alpha1Interface, kub
 			msg := sbx.Status.Message
 			if msg == "" && kubeClient != nil {
 				// Try to get pod status for more details
-				pod, err := kubeClient.CoreV1().Pods(ns).Get(context.TODO(), sbx.Name, metav1.GetOptions{})
+				podName := agentsv1alpha1.PodNameFor(&sbx)
+				pod, err := kubeClient.CoreV1().Pods(ns).Get(context.TODO(), podName, metav1.GetOptions{})
 				if err == nil {
 					for _, cond := range pod.Status.Conditions {
 						if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse {

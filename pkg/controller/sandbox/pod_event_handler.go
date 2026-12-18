@@ -45,7 +45,7 @@ func (e *SandboxPodEventHandler) Create(_ context.Context, evt event.TypedCreate
 	if !isAgentPod(evt.Object) {
 		return
 	}
-	w.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(evt.Object)})
+	w.Add(reconcile.Request{NamespacedName: utils.SandboxKeyForPod(evt.Object)})
 }
 
 func (e *SandboxPodEventHandler) Update(_ context.Context, evt event.TypedUpdateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
@@ -54,11 +54,12 @@ func (e *SandboxPodEventHandler) Update(_ context.Context, evt event.TypedUpdate
 	}
 	oldObj := evt.ObjectOld.(*corev1.Pod)
 	newObj := evt.ObjectNew.(*corev1.Pod)
+	sandboxKey := utils.SandboxKeyForPod(newObj)
 	if oldObj.DeletionTimestamp.IsZero() && !newObj.DeletionTimestamp.IsZero() {
-		core.ScaleExpectation.ObserveScale(utils.GetControllerKey(newObj), expectations.Delete, newObj.GetName())
+		core.ScaleExpectation.ObserveScale(sandboxKey.String(), expectations.Delete, newObj.GetName())
 	}
 	if isActivePodUpdate(oldObj, newObj) {
-		w.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(evt.ObjectNew)})
+		w.Add(reconcile.Request{NamespacedName: sandboxKey})
 	}
 }
 
@@ -66,8 +67,9 @@ func (e *SandboxPodEventHandler) Delete(_ context.Context, evt event.TypedDelete
 	if !isAgentPod(evt.Object) {
 		return
 	}
-	core.ScaleExpectation.ObserveScale(utils.GetControllerKey(evt.Object), expectations.Delete, evt.Object.GetName())
-	w.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(evt.Object)})
+	sandboxKey := utils.SandboxKeyForPod(evt.Object)
+	core.ScaleExpectation.ObserveScale(sandboxKey.String(), expectations.Delete, evt.Object.GetName())
+	w.Add(reconcile.Request{NamespacedName: sandboxKey})
 }
 
 // isAgentPod excludes non-sandbox pods that share the label-filtered Pod cache.

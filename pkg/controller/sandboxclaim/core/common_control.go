@@ -39,6 +39,7 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/controller/sandboxset"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/utils"
@@ -176,6 +177,17 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	// Step 8: Perform claim
 	claimed, err := c.claimSandboxes(ctx, claim, sandboxSet, batchSize)
 	if err != nil {
+		if errors.Is(err, externalhook.ErrMisconfigured) {
+			// Terminal configuration error: retrying only burns pool instances
+			// until ClaimTimeout. Complete with the real reason, retaining any
+			// instances this batch already claimed.
+			msg := err.Error()
+			log.Info("External webhook misconfigured, completing claim without retry", "err", err)
+			c.recorder.Event(claim, "Warning", "ExternalWebhookMisconfigured", msg)
+			args.NewStatus.ClaimedReplicas = currentCount + int32(claimed) // #nosec G115 -- K8s object count
+			TransitionToCompleted(args.NewStatus, "ExternalWebhookMisconfigured", msg)
+			return NoRequeue(), nil
+		}
 		if errors.Is(err, ErrInvalidClaimSpec) {
 			// Strip the generic "failed to build claim options" wrapper so users
 			// see the actual validation reason in status and events.

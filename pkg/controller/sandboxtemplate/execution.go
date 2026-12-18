@@ -441,7 +441,7 @@ func (r *Reconciler) probeExecutionSandbox(ctx context.Context, session *executi
 		return nil, false, err
 	}
 	pod := &corev1.Pod{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: session.namespace, Name: session.versionName}, pod); err != nil {
+	if err := r.Get(ctx, client.ObjectKey{Namespace: session.namespace, Name: api.PodNameFor(box)}, pod); err != nil {
 		if apierrors.IsNotFound(err) {
 			if session.podUID != "" {
 				return nil, false, errExecutionInterrupted
@@ -907,7 +907,7 @@ func buildCheckpoint(version *api.SandboxTemplate, box *api.Sandbox, key client.
 		},
 		Spec: api.CheckpointSpec{
 			SandboxName:        ptr.To(box.Name),
-			PodName:            ptr.To(box.Name),
+			PodName:            ptr.To(api.PodNameFor(box)),
 			Containers:         []string{buildContainerName},
 			KeepRunning:        ptr.To(true),
 			PersistentContents: slices.Clone(version.Spec.PersistentContents),

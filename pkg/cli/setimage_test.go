@@ -19,6 +19,8 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"testing"
 	"time"
 
@@ -368,11 +370,12 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 	}
 
 	tests := []struct {
-		name       string
-		sbs        *agentsv1alpha1.SandboxSet
-		sandboxes  []*agentsv1alpha1.Sandbox
-		pods       []*corev1.Pod
-		expectSkip bool
+		name         string
+		sbs          *agentsv1alpha1.SandboxSet
+		sandboxes    []*agentsv1alpha1.Sandbox
+		pods         []*corev1.Pod
+		expectSkip   bool
+		expectOutput string
 	}{
 		{
 			name: "update complete, skip diagnosis",
@@ -499,6 +502,41 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 			},
 		},
 		{
+			name: "sandbox Pending without message reads the bound pod",
+			sbs: &agentsv1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
+				Spec:       agentsv1alpha1.SandboxSetSpec{Replicas: 3},
+				Status:     agentsv1alpha1.SandboxSetStatus{UpdatedReplicas: 1, AvailableReplicas: 1},
+			},
+			sandboxes: []*agentsv1alpha1.Sandbox{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "sbx-bound",
+						Namespace: "default",
+						Labels:    map[string]string{agentsv1alpha1.LabelSandboxTemplate: "test-sbs"},
+					},
+					Status: agentsv1alpha1.SandboxStatus{
+						Phase:   agentsv1alpha1.SandboxPending,
+						PodInfo: agentsv1alpha1.PodInfo{Name: "bound-pod"},
+					},
+				},
+			},
+			pods: []*corev1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "sbx-bound", Namespace: "default"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "bound-pod", Namespace: "default"},
+					Status: corev1.PodStatus{
+						Conditions: []corev1.PodCondition{
+							{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Message: "0/3 nodes are available: bound pod unschedulable"},
+						},
+					},
+				},
+			},
+			expectOutput: "0/3 nodes are available: bound pod unschedulable",
+		},
+		{
 			name: "sandbox Pending without message, no pod found",
 			sbs: &agentsv1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
@@ -561,7 +599,23 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 			kubeCS := kubernetesfake.NewSimpleClientset(objs...)
 
 			reported := make(map[string]bool)
+			oldStdout := os.Stdout
+			pr, pw, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Stdout = pw
 			diagnoseSandboxSetUpdate(agentsCS.ApiV1alpha1(), kubeCS, "default", tt.sbs, reported)
+			pw.Close()
+			os.Stdout = oldStdout
+			output, err := io.ReadAll(pr)
+			pr.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.expectOutput != "" {
+				assert.Contains(t, string(output), tt.expectOutput)
+			}
 
 			if tt.expectSkip {
 				// When update is complete, the function returns early

@@ -28,6 +28,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/utils"
 	csimountutils "github.com/openkruise/agents/pkg/utils/csiutils"
@@ -122,6 +123,14 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 	// TODO: check whether agent-runtime is available in sandbox, if not, we should just return and skip the initialization
 	if err := reinitRuntime(ctx, logger, box, sbxForInit, rtOpts...); err != nil {
 		return err
+	}
+
+	// External webhook gate: an armed sandbox waits for the registered
+	// approver's synchronous approval before the credential is delivered and
+	// CSI volumes re-mount. Errors ride the normal Initialize error path
+	// (Warning event, RuntimeInitialized=False, retry with backoff).
+	if err := externalhook.WaitForApproval(ctx, box); err != nil {
+		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
 	}
 
 	// Re-issue and propagate the security token before re-mounting CSI storage.

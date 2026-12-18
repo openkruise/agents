@@ -2484,6 +2484,29 @@ func TestCreateCheckPoint(t *testing.T) {
 			},
 		},
 		{
+			name: "checkpoint targets the bound pod name",
+			sandbox: func() *v1alpha1.Sandbox {
+				sbx := newTestSandbox("test-sandbox-bound-pod")
+				sbx.Status.PodInfo.Name = "bound-pod"
+				return sbx
+			}(),
+			cpStatus: v1alpha1.CheckpointStatus{
+				Phase:        v1alpha1.CheckpointSucceeded,
+				CheckpointId: "cp-id-bound-pod",
+			},
+			tmplOverride: tmplOverride{Name: "tmpl-bound-pod", UID: "uid-bound-pod"},
+			opts: infra.CreateCheckpointOptions{
+				WaitSuccessTimeout: 5 * time.Second,
+			},
+			postCheck: func(t *testing.T, id string, c client.Client) {
+				assert.Equal(t, "cp-id-bound-pod", id)
+				var cp v1alpha1.Checkpoint
+				require.NoError(t, c.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "tmpl-bound-pod"}, &cp))
+				require.NotNil(t, cp.Spec.PodName)
+				assert.Equal(t, "bound-pod", *cp.Spec.PodName)
+			},
+		},
+		{
 			name: "checkpoint records the short label identity of the source",
 			sandbox: func() *v1alpha1.Sandbox {
 				sbx := newTestSandbox("test-sandbox-short-id")

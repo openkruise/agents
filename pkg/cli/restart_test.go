@@ -69,6 +69,7 @@ func TestRestartSandbox(t *testing.T) {
 		seedCRRs            []*kruiseappsv1alpha1.ContainerRecreateRequest
 		expectError         string
 		expectCreated       bool
+		expectPodName       string
 		expectContains      []string
 		expectFailurePolicy string
 	}{
@@ -79,6 +80,21 @@ func TestRestartSandbox(t *testing.T) {
 			containers:          []string{"main"},
 			seedSandboxes:       []*agentsv1alpha1.Sandbox{inlineSandbox()},
 			expectCreated:       true,
+			expectContains:      []string{"main"},
+			expectFailurePolicy: "Fail",
+		},
+		{
+			name:        "restart targets the bound pod name",
+			sandboxName: "test-sbx",
+			namespace:   "default",
+			containers:  []string{"main"},
+			seedSandboxes: []*agentsv1alpha1.Sandbox{func() *agentsv1alpha1.Sandbox {
+				sbx := inlineSandbox()
+				sbx.Status.PodInfo.Name = "bound-pod"
+				return sbx
+			}()},
+			expectCreated:       true,
+			expectPodName:       "bound-pod",
 			expectContains:      []string{"main"},
 			expectFailurePolicy: "Fail",
 		},
@@ -280,7 +296,11 @@ func TestRestartSandbox(t *testing.T) {
 
 				created := &list.Items[0]
 				assert.Equal(t, tt.sandboxName+"-restart", created.Name)
-				assert.Equal(t, tt.sandboxName, created.Spec.PodName)
+				wantPodName := tt.sandboxName
+				if tt.expectPodName != "" {
+					wantPodName = tt.expectPodName
+				}
+				assert.Equal(t, wantPodName, created.Spec.PodName)
 
 				var containerNames []string
 				for _, c := range created.Spec.Containers {

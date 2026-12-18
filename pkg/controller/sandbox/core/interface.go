@@ -32,7 +32,7 @@ import (
 )
 
 var (
-	sandboxControllerKind       = agentsv1alpha1.GroupVersion.WithKind("Sandbox")
+	sandboxControllerKind       = agentsv1alpha1.SandboxControllerKind
 	ResourceVersionExpectations = expectations.NewResourceVersionExpectation()
 	ScaleExpectation            = expectations.NewScaleExpectations()
 )
