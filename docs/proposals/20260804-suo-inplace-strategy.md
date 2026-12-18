@@ -287,8 +287,10 @@ old template or removes lifecycle hooks from the Sandbox spec.
   that operation before submitting a replacement SUO. An operator can choose
   `Recreate` instead when Pod replacement is acceptable. Deleting an SUO alone
   is not a rollback, and a new SUO does not guarantee a fresh hook lifecycle.
-  When the target changes, `SandboxUpgradeResumeFromFailedStep` can resume
-  from the failed step rather than starting again at `PreUpgrade`.
+  When the target Pod template changes during an upgrade, the controller can
+  resume from the failed step if the `SandboxUpgradeResumeFromFailedStep`
+  feature gate is enabled (Alpha, enabled by default). If the gate is disabled,
+  the controller starts again at `PreUpgrade`.
 - **Observation limits:** An accepted patch does not guarantee that the kubelet
   or runtime will converge. Recovery from a partial write depends on the
   update state or resize evidence visible to the controller. Pod identity
