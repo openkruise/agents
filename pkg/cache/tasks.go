@@ -128,9 +128,6 @@ func readFromCache[T client.Object](c *Cache, newObject func() T) cacheutils.Upd
 // A final cache Get preserves NotFound when the short visibility window expires.
 func getVisible[T client.Object](ctx context.Context, c *Cache, key client.ObjectKey, action cacheutils.WaitAction, newObject func() T) (T, error) {
 	obj := newObject()
-	if err := ctx.Err(); err != nil {
-		return obj, err
-	}
 	if err := c.client.Get(ctx, key, obj); !apierrors.IsNotFound(err) {
 		return obj, cmp.Or(ctx.Err(), err)
 	}

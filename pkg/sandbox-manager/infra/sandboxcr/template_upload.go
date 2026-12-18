@@ -111,7 +111,7 @@ func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTem
 		templateName: draft.Labels[api.LabelTemplateName], buildUID: draft.UID,
 	}
 	ctx = logs.Extend(ctx, "namespace", state.key.Namespace, "template", state.templateName, "buildID", state.key.Name)
-	if err := state.waitForRunningPod(ctx); err != nil {
+	if err := state.waitForReadySandbox(ctx); err != nil {
 		return nil, templateError(err, "wait for build sandbox %s", state.key.Name)
 	}
 	klog.FromContext(ctx).V(logs.DebugLogLevel).Info("build sandbox ready for upload", "sandboxUID", state.sandboxUID, "podUID", state.podUID, "cost", time.Since(start))
@@ -222,21 +222,11 @@ func (s *templateUploadSandbox) readWorker(ctx context.Context, identity map[str
 		uploadUIDChanged(types.UID(identity["podUID"]), box.Status.PodInfo.PodUID) {
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "build Pod identity changed")
 	}
-	if s.podUID != "" {
-		if _, err := s.validatedPodUID(ctx, box); err != nil {
-			return nil, err
-		}
-	}
 	return box, nil
 }
 
 // Wait on Sandbox events. The controller may not have created the worker yet.
-func (s *templateUploadSandbox) waitForRunningPod(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, consts.DefaultWaitReadyTimeout)
-	defer cancel()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func (s *templateUploadSandbox) waitForReadySandbox(ctx context.Context) error {
 	box, err := s.read(ctx)
 	if err != nil {
 		return err
@@ -248,36 +238,16 @@ func (s *templateUploadSandbox) waitForRunningPod(ctx context.Context) error {
 	// The upload request owns the deadline, including runtime initialization.
 	ready, err := task.WaitForObject(box, consts.DefaultWaitReadyTimeout)
 	if errors.Is(err, cacheutils.ErrWaitNotSatisfied) {
-		return s.uploadTimeout(ctx, err)
+		return s.uploadTimeout(ctx, errors.Join(err, context.DeadlineExceeded))
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	// WaitForObject returns the input pointer on its fast path. After a wait,
-	// re-read the Draft and worker to check for deletion or replacement.
-	if ready != box {
-		current, readErr := s.read(ctx)
-		if readErr != nil {
-			return readErr
-		}
-		if err == nil && (current == nil || ready.UID != current.UID || ready.Status.PodInfo.PodUID != current.Status.PodInfo.PodUID) {
-			return managererrors.NewError(managererrors.ErrorConflict, "build upload identity changed")
-		}
-	}
-	if err != nil {
+	if err := cmp.Or(ctx.Err(), err); err != nil {
 		return err
 	}
-
-	// Sandbox and Pod informers may observe the same startup in either order.
-	err = wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
-		uid, err := s.validatedPodUID(ctx, ready)
-		if err == nil {
-			s.podUID = uid
-		}
-		return err == nil, client.IgnoreNotFound(err)
-	})
-	if errors.Is(err, context.DeadlineExceeded) {
-		return s.uploadTimeout(ctx, err)
+	s.sandboxUID, s.podUID = ready.UID, ready.Status.PodInfo.PodUID
+	// The fast path already checked ownership. After a wake, check the Draft
+	// and the newly observed worker against the UIDs we are about to bind.
+	if ready != box {
+		_, err = s.read(ctx)
 	}
 	return err
 }
@@ -293,7 +263,7 @@ func (s *templateUploadSandbox) uploadTimeout(ctx context.Context, cause error) 
 	}
 	if box != nil {
 		pod := &corev1.Pod{}
-		err := s.infra.Cache.GetClient().Get(diagCtx, uploadPodKey(box), pod)
+		err := s.infra.Cache.GetClient().Get(diagCtx, client.ObjectKey{Namespace: box.Namespace, Name: api.PodNameFor(box)}, pod)
 		switch {
 		case apierrors.IsNotFound(err):
 			last = "Pod not found"
@@ -309,10 +279,6 @@ func (s *templateUploadSandbox) uploadTimeout(ctx context.Context, cause error) 
 	return fmt.Errorf("%w (last observed: %s)", cause, last)
 }
 
-func uploadPodKey(box *api.Sandbox) client.ObjectKey {
-	return client.ObjectKey{Namespace: box.Namespace, Name: api.PodNameFor(box)}
-}
-
 func uploadPodState(pod *corev1.Pod) string {
 	phase := "Pod " + string(pod.Status.Phase)
 	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
@@ -326,20 +292,6 @@ func uploadPodState(pod *corev1.Pod) string {
 		return phase + " (" + cond.Reason + ")"
 	}
 	return phase
-}
-
-func (s *templateUploadSandbox) validatedPodUID(ctx context.Context, box *api.Sandbox) (types.UID, error) {
-	pod := &corev1.Pod{}
-	if err := s.infra.Cache.GetClient().Get(ctx, uploadPodKey(box), pod); err != nil {
-		return "", err
-	}
-	if !metav1.IsControlledBy(pod, box) || pod.UID != box.Status.PodInfo.PodUID {
-		return "", managererrors.NewError(managererrors.ErrorConflict, "build Pod ownership changed")
-	}
-	if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
-		return "", managererrors.NewError(managererrors.ErrorConflict, "build upload Pod was stopped")
-	}
-	return pod.UID, nil
 }
 
 // uploadUIDChanged compares a recorded identity only after it has been bound.

@@ -21,6 +21,8 @@ import (
 	"errors"
 	"math"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -79,6 +81,19 @@ func TestCreateTemplateBuild(t *testing.T) {
 		_, err := m.CreateTemplateBuild(t.Context(), bad)
 		assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err), invalid)
 	}
+	interceptCatalogClient(m, interceptor.Funcs{
+		// The fake client's Create ignores cancellation. Match client-go's preflight check.
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			t.Error("reservation must not scan siblings")
+			return errors.New("unexpected list")
+		},
+	})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	id, err := m.CreateTemplateBuild(ctx, opts)
@@ -86,12 +101,6 @@ func TestCreateTemplateBuild(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 
-	interceptCatalogClient(m, interceptor.Funcs{
-		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
-			t.Error("reservation must not scan siblings")
-			return errors.New("unexpected list")
-		},
-	})
 	first, err := m.CreateTemplateBuild(t.Context(), opts)
 	require.NoError(t, err)
 	second, err := m.CreateTemplateBuild(t.Context(), opts)
@@ -134,6 +143,22 @@ func TestPrepareTemplateUpload(t *testing.T) {
 		assert.True(t, token != "" && token == route.AccessToken && token != previous, "each Build publishes its own token")
 		previous = token
 	}
+}
+
+func TestPrepareTemplateUploadTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _ := setupTestManager(t)
+		_, err := m.CreateTemplateBuild(t.Context(), infra.CreateTemplateBuildOptions{
+			Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 768,
+		})
+		require.NoError(t, err)
+
+		// Leave the worker pending to exercise both the Manager and Infra deadlines.
+		start := time.Now()
+		_, _, err = m.PrepareTemplateUpload(t.Context(), "default", "app")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, 60*time.Second, time.Since(start))
+	})
 }
 
 func TestSubmitTemplateBuild(t *testing.T) {

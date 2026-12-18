@@ -174,6 +174,7 @@ jobs:
         run: make deploy-sandbox-gateway
 
       - name: Run E2E Tests
+        id: e2b-tests
         run: |
           export KUBECONFIG=/home/runner/.kube/config
           export E2B_DOMAIN=localhost
@@ -181,3 +182,7 @@ jobs:
           export TEMPLATE_BUILD_PLACEHOLDER_IMAGE="${CODE_INTERPRETER_IMG}"
           export INPLACE_UPDATE_IMAGE="${INPLACE_UPDATE_IMG}"
           bash hack/run-e2b-e2e-test.sh --e2b-version 2.51.0 --sdk-version 2.10.0 --with-gateway --pytest-extra-args "-s -x"
+
+      - name: Show failed Pod scheduling events
+        if: failure() && steps.e2b-tests.outcome == 'failure'
+        run: kubectl -n sandbox-system get events --field-selector=reason=FailedScheduling --sort-by=.lastTimestamp

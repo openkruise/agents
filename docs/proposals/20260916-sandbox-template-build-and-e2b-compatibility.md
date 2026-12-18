@@ -231,7 +231,7 @@ sequenceDiagram
     Note over C: Draft B events enqueue
     C->>K: materialize Build Sandbox B (same name, ownerRef to B, placeholder image, /blobs emptyDir)
     SDK->>M: GET /templates/{T}/files/{filesHash}
-    M->>K: wait for Sandbox B readiness, verify Pod identity and initialize the runtime
+    M->>K: wait for Sandbox B readiness, bind the Pod UID from its status and initialize the runtime
     M->>M: publish the verified upload route with the runtime token
     M-->>SDK: present false, upload URL, X-Access-Token header
     SDK->>SDK: PUT the archive to the upload URL with X-Access-Token

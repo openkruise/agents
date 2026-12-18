@@ -55,7 +55,7 @@ import (
 	testutils "github.com/openkruise/agents/test/utils"
 )
 
-func uploadTestObjects() (*api.SandboxTemplate, *api.Sandbox, *corev1.Pod) {
+func uploadTestObjects() (*api.SandboxTemplate, *api.Sandbox) {
 	version := readyBuildVersion()
 	version.Spec.Template.Spec.Containers[0].Image = ""
 	version.Status = api.SandboxTemplateStatus{}
@@ -65,14 +65,12 @@ func uploadTestObjects() (*api.SandboxTemplate, *api.Sandbox, *corev1.Pod) {
 	box.UID = "original-sandbox"
 	box.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(version, api.SandboxTemplateControllerKind)}
 	box.Status.PodInfo = api.PodInfo{PodIP: "127.0.0.1", PodUID: "original-pod"}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: box.Namespace, Name: box.Name, UID: box.Status.PodInfo.PodUID,
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, api.GroupVersion.WithKind("Sandbox"))}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1"}}
-	return version, box, pod
+	return version, box
 }
 
-func createUploadTestObjects(t *testing.T, c client.Client, version *api.SandboxTemplate, box *api.Sandbox, pod *corev1.Pod) {
+func createUploadTestObjects(t *testing.T, c client.Client, version *api.SandboxTemplate, box *api.Sandbox) {
 	t.Helper()
-	for _, obj := range []client.Object{version, box, pod} {
+	for _, obj := range []client.Object{version, box} {
 		// Create clears deletionTimestamp. Delete with a finalizer to enter termination.
 		deleting := obj.GetDeletionTimestamp() != nil
 		require.NoError(t, c.Create(t.Context(), obj))
@@ -116,7 +114,7 @@ func TestSelectTemplateUploadDraft(t *testing.T) {
 
 func TestTemplateUploadAfterReadyBuild(t *testing.T) {
 	i, c := NewTestInfra(t)
-	draft, box, pod := uploadTestObjects()
+	draft, box := uploadTestObjects()
 	previous := readyBuildVersion()
 	previous.Name, previous.UID = "previous", "previous-uid"
 	previous.CreationTimestamp.Time = draft.CreationTimestamp.Add(-time.Minute)
@@ -126,7 +124,7 @@ func TestTemplateUploadAfterReadyBuild(t *testing.T) {
 	require.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
 
 	box.Annotations[api.AnnotationRuntimeURL], _ = testutils.NewInitRecorder(t, nil)
-	createUploadTestObjects(t, c, draft, box, pod)
+	createUploadTestObjects(t, c, draft, box)
 	first := true
 	i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 		if first {
@@ -145,12 +143,7 @@ func TestTemplateUploadInitialize(t *testing.T) {
 	type probe struct {
 		version *api.SandboxTemplate
 		box     *api.Sandbox
-		pod     *corev1.Pod
 		draft   *api.SandboxTemplate
-	}
-	bindNamedPod := func(p probe) {
-		p.pod.Name = "bound-pod"
-		p.box.Status.PodInfo.Name = p.pod.Name
 	}
 	deleting := func(obj client.Object) {
 		now := metav1.Now()
@@ -161,20 +154,17 @@ func TestTemplateUploadInitialize(t *testing.T) {
 		name            string
 		conflicts       int
 		sandboxConflict bool
-		terminalPod     corev1.PodPhase
 		runtimeStatus   int
 		mutate          func(probe)
 		code            managererrors.ErrorCode
 	}{
 		{name: "golden"},
-		{name: "bound pod name", mutate: bindNamedPod},
 		{name: "patch conflict retries", conflicts: 1},
 		{name: "sandbox patch conflict retries", conflicts: 1, sandboxConflict: true},
 		{name: "existing token", mutate: func(p probe) { p.box.Annotations[api.AnnotationRuntimeAccessToken] = "existing-test-token" }},
 		{name: "wrong version UID", mutate: func(p probe) { p.draft.UID = "replacement" }, code: managererrors.ErrorConflict},
 		{name: "wrong template name", mutate: func(p probe) { p.draft.Labels[api.LabelTemplateName] = "other" }, code: managererrors.ErrorNotFound},
 		{name: "wrong sandbox owner", mutate: func(p probe) { p.box.OwnerReferences[0].UID = "replacement" }, code: managererrors.ErrorConflict},
-		{name: "wrong pod owner", mutate: func(p probe) { p.pod.OwnerReferences[0].UID = "replacement" }, code: managererrors.ErrorConflict},
 		{name: "replacement pod before probe", mutate: func(p probe) {
 			p.version.Annotations[sandboxtemplate.ExecutionIdentityAnnotation] = `{"podUID":"old-pod"}`
 		}, code: managererrors.ErrorConflict},
@@ -184,9 +174,6 @@ func TestTemplateUploadInitialize(t *testing.T) {
 		{name: "submitted", mutate: func(p probe) { p.version.Spec.Template.Spec.Containers[0].Image = "busybox:1.37" }, code: managererrors.ErrorConflict},
 		{name: "deleting version", mutate: func(p probe) { deleting(p.version) }, code: managererrors.ErrorNotFound},
 		{name: "deleting sandbox", mutate: func(p probe) { deleting(p.box) }, code: managererrors.ErrorConflict},
-		{name: "deleting pod", mutate: func(p probe) { deleting(p.pod) }, code: managererrors.ErrorConflict},
-		{name: "failed pod", terminalPod: corev1.PodFailed, code: managererrors.ErrorConflict},
-		{name: "succeeded pod", terminalPod: corev1.PodSucceeded, code: managererrors.ErrorConflict},
 		{name: "runtime rejects token", runtimeStatus: http.StatusUnauthorized, code: managererrors.ErrorUnavailable},
 		{name: "runtime server failure", runtimeStatus: http.StatusServiceUnavailable, code: managererrors.ErrorUnavailable},
 		{name: "TLS requires bundle", mutate: func(p probe) { p.box.Annotations[api.AnnotationRuntimeTLSPort] = "49984" }, code: managererrors.ErrorUnavailable},
@@ -194,19 +181,16 @@ func TestTemplateUploadInitialize(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			i, c := NewTestInfra(t)
-			v, box, pod := uploadTestObjects()
+			v, box := uploadTestObjects()
 			draft := v.DeepCopy()
 			if tt.mutate != nil {
-				tt.mutate(probe{v, box, pod, draft})
-			}
-			if tt.terminalPod != "" {
-				pod.Status.Phase = tt.terminalPod
+				tt.mutate(probe{v, box, draft})
 			}
 			runtimeURL, initRequests := testutils.NewInitRecorder(t, func(context.Context) int {
 				return cmp.Or(tt.runtimeStatus, http.StatusNoContent)
 			})
 			box.Annotations[api.AnnotationRuntimeURL] = runtimeURL
-			createUploadTestObjects(t, c, v, box, pod)
+			createUploadTestObjects(t, c, v, box)
 			patches := 0
 			if tt.conflicts > 0 {
 				i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
@@ -230,11 +214,6 @@ func TestTemplateUploadInitialize(t *testing.T) {
 				require.Error(t, err)
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
 				assert.Nil(t, route)
-				if tt.terminalPod != "" {
-					assert.Zero(t, len(requests), "terminal Pods must be rejected before runtime initialization")
-					require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
-					assert.JSONEq(t, `{"containerID":"original-container"}`, v.Annotations[sandboxtemplate.ExecutionIdentityAnnotation], "terminal Pods must not bind an execution identity")
-				}
 				return
 			}
 			require.NoError(t, err)
@@ -251,7 +230,7 @@ func TestTemplateUploadInitialize(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "original-container", identity["containerID"])
 			assert.Equal(t, string(box.UID), identity["sandboxUID"])
-			assert.Equal(t, string(pod.UID), identity["podUID"])
+			assert.Equal(t, string(box.Status.PodInfo.PodUID), identity["podUID"])
 			var init runtimeconfig.InitRuntimeOptions
 			require.NoError(t, json.Unmarshal([]byte(box.Annotations[api.AnnotationInitRuntimeRequest]), &init))
 			assert.True(t, init.AccessToken == token, "init annotation must carry the persisted token")
@@ -270,7 +249,6 @@ func TestTemplateUploadChangesDuringInit(t *testing.T) {
 		client client.Client
 		draft  *api.SandboxTemplate
 		box    *api.Sandbox
-		pod    *corev1.Pod
 	}
 	reserve := func(secondsAfter int64, image string) func(worker) error {
 		return func(w worker) error {
@@ -284,16 +262,9 @@ func TestTemplateUploadChangesDuringInit(t *testing.T) {
 		change func(worker) error
 		code   managererrors.ErrorCode
 	}{
-		{"replace Pod", func(w worker) error {
-			if err := w.client.Delete(w.ctx, w.pod); err != nil {
-				return err
-			}
-			w.pod.UID, w.pod.ResourceVersion = "replacement-pod", ""
-			return w.client.Create(w.ctx, w.pod)
-		}, managererrors.ErrorConflict},
-		{"change Pod owner", func(w worker) error {
-			w.pod.OwnerReferences[0].UID = "replacement-owner"
-			return w.client.Update(w.ctx, w.pod)
+		{"replace Pod in Sandbox status", func(w worker) error {
+			w.box.Status.PodInfo.PodUID = "replacement-pod"
+			return w.client.Status().Update(w.ctx, w.box)
 		}, managererrors.ErrorConflict},
 		{"replace Sandbox", func(w worker) error {
 			w.box.UID = "replacement-sandbox"
@@ -323,13 +294,11 @@ func TestTemplateUploadChangesDuringInit(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			i, c := NewTestInfra(t)
-			v, box, pod := uploadTestObjects()
-			pod.Name = "bound-pod"
-			box.Status.PodInfo.Name = pod.Name
+			v, box := uploadTestObjects()
 			runtimeURL, requests := testutils.NewInitRecorder(t, func(ctx context.Context) int {
 				// Load the objects after the upload identity and token have been persisted.
-				w := worker{ctx: ctx, client: c, draft: v.DeepCopy(), box: box.DeepCopy(), pod: pod.DeepCopy()}
-				for _, obj := range []client.Object{w.draft, w.box, w.pod} {
+				w := worker{ctx: ctx, client: c, draft: v.DeepCopy(), box: box.DeepCopy()}
+				for _, obj := range []client.Object{w.draft, w.box} {
 					if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); !assert.NoError(t, err) {
 						return http.StatusInternalServerError
 					}
@@ -340,7 +309,7 @@ func TestTemplateUploadChangesDuringInit(t *testing.T) {
 				return http.StatusNoContent
 			})
 			box.Annotations[api.AnnotationRuntimeURL] = runtimeURL
-			createUploadTestObjects(t, c, v, box, pod)
+			createUploadTestObjects(t, c, v, box)
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
 			result, err := i.initializeBuildUpload(ctx, v, "new-test-token")
@@ -388,12 +357,16 @@ func TestTemplateUploadCancellationAndIdentity(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			i, c := NewTestInfra(t)
-			v, box, pod := uploadTestObjects()
+			v, box := uploadTestObjects()
 			runtimeURL, _ := testutils.NewInitRecorder(t, nil)
 			box.Annotations[api.AnnotationRuntimeURL] = runtimeURL
 			if tt.pending != "" {
 				box.Status.Conditions = nil
-				box.Status.PodInfo = api.PodInfo{}
+				box.Status.PodInfo = api.PodInfo{Name: "bound-pod"}
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+					Name: box.Status.PodInfo.Name, Namespace: box.Namespace,
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, api.GroupVersion.WithKind("Sandbox"))},
+				}}
 				pod.Status.Phase = corev1.PodPending
 				if tt.pending == "Unschedulable" {
 					pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: tt.pending}}
@@ -402,11 +375,13 @@ func TestTemplateUploadCancellationAndIdentity(t *testing.T) {
 						State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: tt.pending, Message: "private registry detail"}},
 					}}
 				}
+				require.NoError(t, c.Create(t.Context(), pod))
+				require.NoError(t, c.Status().Update(t.Context(), pod))
 			}
 			if tt.recordedIdentity {
 				v.Annotations[sandboxtemplate.ExecutionIdentityAnnotation] = `{"sandboxUID":"original-sandbox","podUID":"original-pod"}`
 			}
-			createUploadTestObjects(t, c, v, box, pod)
+			createUploadTestObjects(t, c, v, box)
 			if tt.missingSandbox {
 				require.NoError(t, c.Delete(t.Context(), box))
 			}
@@ -473,48 +448,38 @@ func TestTemplateUploadCancellationAndIdentity(t *testing.T) {
 
 func TestTemplateUploadWaitForWorker(t *testing.T) {
 	for _, tt := range []struct {
-		name     string
-		failed   bool
-		podDelay time.Duration
+		name   string
+		failed bool
 	}{
-		{name: "sandbox created after probe"},
-		{name: "Pod cache lags behind Ready", podDelay: 900 * time.Millisecond},
+		{name: "ready sandbox without a Pod cache entry"},
 		{name: "definitive startup failure", failed: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cache, c, err := cachetest.NewTestCacheWithSandboxStatusNotifications(t)
 				require.NoError(t, err)
-				v, box, pod := uploadTestObjects()
+				v, box := uploadTestObjects()
 				require.NoError(t, c.Create(t.Context(), v))
 				s := &templateUploadSandbox{infra: &Infra{Cache: cache}, key: client.ObjectKeyFromObject(v), templateName: "app", buildUID: v.UID}
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 				defer cancel()
 				done := make(chan error, 1)
-				go func() { done <- s.waitForRunningPod(ctx) }()
+				go func() { done <- s.waitForReadySandbox(ctx) }()
 				synctest.Wait()
 				require.Empty(t, done)
 				require.NoError(t, c.Create(ctx, box))
 				if tt.failed {
 					box.Status.Conditions[0].Status = metav1.ConditionFalse
 					box.Status.Conditions[0].Reason = api.SandboxReadyReasonStartContainerFailed
-				} else if tt.podDelay == 0 {
-					require.NoError(t, c.Create(ctx, pod))
 				}
 				require.NoError(t, c.Status().Update(ctx, box))
 				synctest.Wait()
-				if tt.podDelay > 0 {
-					time.Sleep(tt.podDelay)
-					require.Empty(t, done, "a cache miss must not consume the whole upload budget")
-					require.NoError(t, c.Create(ctx, pod))
-				} else {
-					require.Len(t, done, 1, "the Sandbox event should wake the upload immediately")
-				}
+				require.Len(t, done, 1, "the Sandbox event should wake the upload immediately")
 				if tt.failed {
 					require.ErrorContains(t, <-done, api.SandboxReadyReasonStartContainerFailed)
 				} else {
 					require.NoError(t, <-done)
-					require.Equal(t, pod.UID, s.podUID)
+					require.Equal(t, box.Status.PodInfo.PodUID, s.podUID)
 				}
 			})
 		})
@@ -523,10 +488,10 @@ func TestTemplateUploadWaitForWorker(t *testing.T) {
 
 func TestTemplateUploadConcurrentProbes(t *testing.T) {
 	i, c := NewTestInfra(t)
-	v, box, pod := uploadTestObjects()
+	v, box := uploadTestObjects()
 	runtimeURL, requests := testutils.NewInitRecorder(t, nil)
 	box.Annotations[api.AnnotationRuntimeURL] = runtimeURL
-	createUploadTestObjects(t, c, v, box, pod)
+	createUploadTestObjects(t, c, v, box)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	start := make(chan struct{})
@@ -551,7 +516,7 @@ func TestTemplateUploadConcurrentProbes(t *testing.T) {
 	identity, err := parseUploadIdentity(v)
 	require.NoError(t, err)
 	assert.Equal(t, string(box.UID), identity["sandboxUID"])
-	assert.Equal(t, string(pod.UID), identity["podUID"])
+	assert.Equal(t, string(box.Status.PodInfo.PodUID), identity["podUID"])
 
 	// Once identity and token are bound, another probe requires only reads.
 	i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
@@ -579,7 +544,7 @@ func TestTemplateUploadRuntimeTLS(t *testing.T) {
 	for _, stamped := range []bool{true, false} {
 		t.Run(strconv.FormatBool(stamped), func(t *testing.T) {
 			i, c := NewTestInfra(t)
-			v, box, pod := uploadTestObjects()
+			v, box := uploadTestObjects()
 			var called atomic.Bool
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				called.Store(true)
@@ -606,7 +571,7 @@ func TestTemplateUploadRuntimeTLS(t *testing.T) {
 				// A TLS stamp must override even a stale plaintext runtime URL.
 				box.Annotations[api.AnnotationRuntimeURL] = "http://unreachable.invalid"
 			}
-			createUploadTestObjects(t, c, v, box, pod)
+			createUploadTestObjects(t, c, v, box)
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
 			_, err := i.initializeBuildUpload(ctx, v, "tls-test-token")

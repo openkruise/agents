@@ -77,7 +77,7 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 	return nil
 }
 
-// templateScopeLabels returns Version labels that keep both it and its Build Sandbox in the cache scope.
+// templateScopeLabels returns labels for a new Version in the manager's cache scope.
 func (i *Infra) templateScopeLabels(namespace, name string) (map[string]string, error) {
 	if i.sandboxNamespace != "" && i.sandboxNamespace != namespace {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "template namespace %s is outside the Sandbox cache scope", namespace)
@@ -98,14 +98,9 @@ func (i *Infra) templateScopeLabels(namespace, name string) (map[string]string, 
 			}
 		}
 	}
-	// The controller removes the logical template name from the Sandbox labels.
-	delete(scope, v1alpha1.LabelTemplateName)
+	scope[v1alpha1.LabelTemplateName] = name
 	if !selector.Matches(labels.Set(scope)) || scope[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "Sandbox label selector cannot select template build resources")
-	}
-	scope[v1alpha1.LabelTemplateName] = name
-	if !selector.Matches(labels.Set(scope)) {
-		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "Sandbox label selector cannot select template Versions")
 	}
 	return scope, nil
 }

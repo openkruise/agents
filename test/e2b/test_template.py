@@ -12,6 +12,7 @@ from e2b_code_interpreter import Sandbox
 
 from utils import SDK_REQUEST_TIMEOUT_SECONDS, get_sandbox_cr
 
+BUILD_RESOURCES = {"cpu_count": 1, "memory_mb": 768}
 BUILD_RESULT_PATH = "/tmp/template-result.txt"
 
 
@@ -79,14 +80,21 @@ def _business(containers):
 @pytest.mark.timeout(300)
 def test_template_static_build_and_delivery(template_image, template, sandbox_context):
     name, opts, check_default = template
-    build = Template.build(Template().from_image(template_image), name, cpu_count=1, memory_mb=768, **opts)
+    build = Template.build(Template().from_image(template_image), name, **BUILD_RESOURCES, **opts)
     check_default(build)
 
     sandbox = sandbox_context.add(Sandbox.create(template=name, timeout=300, **opts))
-    business = _business(get_sandbox_cr(sandbox)["spec"]["template"]["spec"]["containers"])
+    cr = get_sandbox_cr(sandbox)
+    business = _business(cr["spec"]["template"]["spec"]["containers"])
     assert business["image"] == template_image
-    assert business["resources"]["requests"]["memory"] == "768Mi"
+    assert business["resources"]["requests"]["memory"] == f"{BUILD_RESOURCES['memory_mb']}Mi"
     assert sandbox.commands.run("echo template-ok").stdout.strip() == "template-ok"
+
+    if os.environ.get("TEMPLATE_BUILD_PLACEHOLDER_IMAGE"):
+        # SDK deletion is asynchronous. Free the single kind worker's CPU before the next Build.
+        sandbox_context.cleanup()
+        _kubectl("wait", "--for=delete", "pod", cr["status"]["podInfo"]["name"],
+                 "-n", cr["metadata"]["namespace"], "--timeout=60s")
 
 
 def _get(namespace, kind, name):
@@ -164,7 +172,7 @@ def test_template_copy_run_with_mock_checkpoint(config, template, tmp_path):
         if entry.message == "All file uploads completed":
             worker = _placeholder_worker(name)
 
-    build = Template.build_in_background(recipe, name, on_build_logs=on_build_logs, **opts)
+    build = Template.build_in_background(recipe, name, on_build_logs=on_build_logs, **BUILD_RESOURCES, **opts)
     assert worker is not None, "SDK did not report upload completion"
     version = worker[0]
     assert version["name"] == build.build_id

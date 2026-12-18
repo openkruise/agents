@@ -28,6 +28,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/templatebuild"
@@ -51,9 +52,6 @@ func (m *SandboxManager) CreateTemplateBuild(ctx context.Context, opts infra.Cre
 	}
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
-	if err := ctx.Err(); err != nil {
-		return "", managererrors.WrapError(managererrors.ErrorUnavailable, err, "create template build: %v", err)
-	}
 	if opts.CPUCount <= 0 || opts.MemoryMB <= 0 || opts.MemoryMB > math.MaxInt64/(1024*1024) {
 		return "", managererrors.NewError(managererrors.ErrorBadRequest, "template build CPU and memory must be positive")
 	}
@@ -107,7 +105,8 @@ func (m *SandboxManager) PrepareTemplateUpload(ctx context.Context, namespace, n
 	if !ok {
 		return "", "", managererrors.ErrTemplateBuildUnsupported
 	}
-	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
+	// Upload preparation includes a cold start of the Build Sandbox.
+	ctx, cancel := context.WithTimeout(ctx, consts.DefaultWaitReadyTimeout)
 	defer cancel()
 	start := time.Now()
 	route, err := provider.PrepareBuildSandboxForUpload(ctx, namespace, name, runtimeconfig.NewDefaultAccessToken())

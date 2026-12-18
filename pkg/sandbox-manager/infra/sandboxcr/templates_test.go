@@ -74,7 +74,8 @@ func TestTemplateScopeLabels(t *testing.T) {
 		{name: "syntax", selector: "scope in (", invalid: true},
 		{name: "unsatisfiable", selector: "scope=a,scope=b", invalid: true},
 		{name: "claimed", selector: v1alpha1.LabelSandboxIsClaimed + "=true", invalid: true},
-		{name: "selector requires Version label", selector: v1alpha1.LabelTemplateName + "=app", invalid: true},
+		{name: "selector matches template name", selector: v1alpha1.LabelTemplateName + "=app", want: map[string]string{}},
+		{name: "selector requires a different template", selector: v1alpha1.LabelTemplateName + "=other", invalid: true},
 		{name: "selector excludes Version label", selector: "!" + v1alpha1.LabelTemplateName, invalid: true},
 		{name: "selector excludes another template", selector: v1alpha1.LabelTemplateName + "!=other", want: map[string]string{}},
 	}
