@@ -36,6 +36,32 @@ import (
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 )
 
+func TestIsSandboxDelivered(t *testing.T) {
+	assert.False(t, IsSandboxDelivered(nil))
+
+	for _, tt := range []struct {
+		name, claimed, method, claimTime string
+		delivered                        bool
+	}{
+		{name: "no claimed label"},
+		{name: "claimed false", claimed: agentsv1alpha1.False},
+		{name: "ordinary claim", claimed: agentsv1alpha1.True, delivered: true},
+		{name: "checkpoint initializing", claimed: agentsv1alpha1.True, method: agentsv1alpha1.ClaimMethodCheckpoint},
+		{name: "checkpoint delivered", claimed: agentsv1alpha1.True, method: agentsv1alpha1.ClaimMethodCheckpoint, claimTime: "2026-12-18T00:00:00Z", delivered: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sandbox := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+				Labels:      map[string]string{agentsv1alpha1.LabelSandboxClaimMethod: tt.method},
+				Annotations: map[string]string{agentsv1alpha1.AnnotationClaimTime: tt.claimTime},
+			}}
+			if tt.claimed != "" {
+				sandbox.Labels[agentsv1alpha1.LabelSandboxIsClaimed] = tt.claimed
+			}
+			assert.Equal(t, tt.delivered, IsSandboxDelivered(sandbox))
+		})
+	}
+}
+
 func TestSetSandboxCondition(t *testing.T) {
 	tests := []struct {
 		name     string

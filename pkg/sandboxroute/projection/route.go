@@ -14,7 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package route
+// Package projection converts Sandbox CR observations to shared route values.
+package projection
 
 import (
 	"errors"

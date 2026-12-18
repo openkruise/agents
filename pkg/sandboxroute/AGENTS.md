@@ -1,7 +1,8 @@
 # Sandbox Route
 
-This package defines the shared, protocol-neutral projection and route-state
-semantics used by manager and gateway processes.
+This package defines the shared, protocol-neutral route model and state
+semantics used by manager and gateway processes. The projection subpackage
+converts OpenKruise Sandbox observations to that model.
 
 ## Local Invariants
 

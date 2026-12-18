@@ -197,7 +197,11 @@ func (s *Service) ResolveRoute(ctx context.Context, uid, sessionID string, port 
 		if port == utils.RuntimePort {
 			result.RuntimeToken, err = resources.servingStore.GetMemberRuntimeToken(ctx, parent, route)
 			if err != nil {
-				return Result{}, mapAllocationError(err)
+				mapped := mapAllocationError(err)
+				if mapped == ErrSessionManagerUnavailable {
+					klog.FromContext(ctx).Error(err, "SessionService runtime credential lookup failed", "namespace", parent.Namespace, "sessionService", parent.Name)
+				}
+				return Result{}, mapped
 			}
 		}
 		return result, nil

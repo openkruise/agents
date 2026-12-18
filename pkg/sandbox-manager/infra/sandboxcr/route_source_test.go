@@ -58,6 +58,30 @@ func TestSandboxGetRouteRequiresDelivery(t *testing.T) {
 	})
 }
 
+func TestSandboxRouteSourceWithdrawsLegacyInventoryRoute(t *testing.T) {
+	provider := &routeEventProvider{}
+	source := &sandboxRouteSource{cache: provider}
+	routes := sandboxroute.NewStore()
+	require.NoError(t, source.Subscribe(t.Context(), func(_ context.Context, event sandboxroute.Event) {
+		require.NotNil(t, event.Delete)
+		routes.Delete(*event.Delete)
+	}))
+
+	sandbox := routeSourceSandbox()
+	delete(sandbox.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
+	legacy := sandboxroute.Route{
+		ID: "legacy-id", Namespace: sandbox.Namespace, Name: sandbox.Name,
+		UID: sandbox.UID, IP: sandbox.Status.PodInfo.PodIP, ResourceVersion: sandbox.ResourceVersion,
+	}
+	routes.Upsert(legacy)
+	_, found := routes.Get(legacy.ID)
+	require.True(t, found)
+
+	provider.handler.OnDelete(sandbox)
+	_, found = routes.Get(legacy.ID)
+	assert.False(t, found)
+}
+
 func TestSandboxRouteSourceSubscribe(t *testing.T) {
 	provider := &routeEventProvider{}
 	source := &sandboxRouteSource{cache: provider}
@@ -74,7 +98,6 @@ func TestSandboxRouteSourceSubscribe(t *testing.T) {
 	for _, labels := range []map[string]string{nil, {agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.False}} {
 		undelivered.Labels = labels
 		provider.handler.OnAdd(undelivered, false)
-		provider.handler.OnDelete(undelivered)
 	}
 	require.Empty(t, events)
 	provider.handler.OnUpdate(undelivered, sandbox)

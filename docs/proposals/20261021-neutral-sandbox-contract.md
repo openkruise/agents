@@ -106,7 +106,7 @@ fence retention period elapses.
 ## Legacy route projection
 
 The shared `pkg/sandboxroute` package owns route values, validation and
-ordering. The OpenKruise projection in `pkg/controller/sandbox/route` is
+ordering. The OpenKruise projection in `pkg/sandboxroute/projection` is
 shared by the native controller, the CR-backed Sandbox infrastructure,
 Gateway and SessionService. It shares native lifecycle and traffic field
 readers with other Sandbox callers through `pkg/sandboxobservation`. The

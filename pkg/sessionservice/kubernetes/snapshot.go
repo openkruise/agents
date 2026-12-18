@@ -27,7 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agents "github.com/openkruise/agents/api/v1alpha1"
-	crroute "github.com/openkruise/agents/pkg/controller/sandbox/route"
+	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	session "github.com/openkruise/agents/pkg/sessionservice"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils/expectations"

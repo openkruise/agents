@@ -33,12 +33,12 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
-	crroute "github.com/openkruise/agents/pkg/controller/sandbox/route"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/jwtauth"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/registry"
 	serving "github.com/openkruise/agents/pkg/sandbox-gateway/sessionservice"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/wake"
 	"github.com/openkruise/agents/pkg/sandboxroute"
+	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -91,10 +91,7 @@ func (h *routeEventHandler) onDelete(ctx context.Context, obj any) {
 		if value == nil || value.ResourceVersion == "" {
 			return
 		}
-		if !utils.IsSandboxDelivered(value) && !utils.IsReservedFailedSandbox(value.Labels) {
-			return
-		}
-		// Normal deletes retain the Kubernetes resource version.
+		// Older peers can publish inventory routes that still need withdrawal.
 		deletion = sandboxroute.Route{
 			Namespace:       value.Namespace,
 			Name:            value.Name,

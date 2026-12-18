@@ -27,7 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	crroute "github.com/openkruise/agents/pkg/controller/sandbox/route"
+	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"

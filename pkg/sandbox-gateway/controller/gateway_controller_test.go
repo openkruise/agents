@@ -126,11 +126,6 @@ func TestRouteEventHandlerObjectLifecycle(t *testing.T) {
 	assert.Equal(t, "10", route.ResourceVersion)
 	assert.True(t, route.RequireTrafficAuth)
 
-	undelivered.ResourceVersion = "11"
-	handler.onDelete(ctx, undelivered)
-	_, found = routeRegistry.Get(id)
-	require.True(t, found, "a delete for an undelivered sandbox must not remove the route")
-
 	updated := sandbox.DeepCopy()
 	updated.ResourceVersion = "11"
 	updated.Status.Phase = agentsv1alpha1.SandboxPaused
@@ -192,6 +187,18 @@ func TestRouteEventHandlerDeletionSignals(t *testing.T) {
 			currentRV: "20",
 			signal: func(handler *routeEventHandler, ctx context.Context, current *agentsv1alpha1.Sandbox) {
 				deleted := current.DeepCopy()
+				deleted.ResourceVersion = "21"
+				handler.onDelete(ctx, deleted)
+			},
+			replayRV: "21",
+			newerRV:  "22",
+		},
+		{
+			name:      "typed delete of undelivered inventory withdraws a legacy route",
+			currentRV: "20",
+			signal: func(handler *routeEventHandler, ctx context.Context, current *agentsv1alpha1.Sandbox) {
+				deleted := current.DeepCopy()
+				delete(deleted.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
 				deleted.ResourceVersion = "21"
 				handler.onDelete(ctx, deleted)
 			},

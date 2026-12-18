@@ -147,7 +147,13 @@ func (s *Store) GetSessionServiceByUID(ctx context.Context, uid string) (session
 // GetMemberRuntimeToken reads credentials only for the same eligible member that was allocated.
 func (s *Store) GetMemberRuntimeToken(ctx context.Context, parent session.SessionService, route sandboxroute.Route) (string, error) {
 	current, err := s.GetSessionService(ctx, parent.Namespace, parent.Name)
-	if err != nil || current.UID != parent.UID || current.Deleting {
+	if err != nil {
+		return "", err
+	}
+	if current.UID != parent.UID {
+		return "", session.ErrSessionServiceNotFound
+	}
+	if current.Deleting {
 		return "", session.ErrSessionServiceUnavailable
 	}
 	var box agents.Sandbox
