@@ -385,17 +385,11 @@ func main() {
 		LeaderElectionID:        "f57b9a68.kruise.io",
 		LeaderElectionNamespace: leaderElectionNamespace,
 		Cache:                   cacheOptions,
-		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
-		// when the Manager ends. This requires the binary to immediately end when the
-		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
-		// speeds up voluntary leader transitions as the new leader don't have to wait
-		// LeaseDuration time first.
-		//
-		// In the default scaffold provided, the program ends immediately after
-		// the manager stops, so would be fine to enable this option. However,
-		// if you are doing or is intended to do any operation such as perform cleanups
-		// after the manager stops then its usage might be unsafe.
-		// LeaderElectionReleaseOnCancel: true,
+		// Release the lease when the manager stops so a new replica does not wait
+		// LeaseDuration before taking over. This is safe because, after mgr.Start
+		// returns, main only stops the controller peers, which run on every replica
+		// regardless of leadership, and then exits.
+		LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
