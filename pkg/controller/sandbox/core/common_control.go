@@ -173,7 +173,7 @@ func (r *commonControl) EnsureSandboxRunning(ctx context.Context, args EnsureFun
 	r.syncStatusFromPod(pod, newStatus, true)
 	if pod.Status.Phase == corev1.PodRunning {
 		newStatus.Phase = agentsv1alpha1.SandboxRunning
-		if ready := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady)); ready != nil && ready.Status == metav1.ConditionTrue && utils.IsClaimedDeferredSandbox(box) {
+		if ready := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionReady)); ready != nil && ready.Status == metav1.ConditionTrue && utils.IsClaimedDeferredSandbox(box) {
 			_, err := syncDeferredRuntimeInitialization(box, pod, newStatus)
 			setNotReadyIfRuntimeInitializationPending(newStatus)
 			if err != nil {

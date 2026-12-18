@@ -51,6 +51,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	e2bmodels "github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/utils"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
@@ -263,7 +264,7 @@ var _ = Describe("Sandbox Deferred Startup", Ordered, Serial, Label("deferred-st
 			readyCount := int32(0)
 			for i := range list.Items {
 				box := &list.Items[i]
-				ready := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionReady))
+				ready := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionReady))
 				if ready != nil && ready.Status == metav1.ConditionTrue && box.Status.PodInfo.PodUID != "" {
 					pod := readyPod(g, box)
 					for _, status := range pod.Status.ContainerStatuses {
@@ -895,7 +896,7 @@ done
 			cleanupSandbox(box)
 			Eventually(func(g Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
-				g.Expect(utils.IsSandboxReady(box)).To(BeTrue())
+				g.Expect(sandboxobservation.Ready(box)).To(BeTrue())
 				readyPod(g, box)
 				g.Expect(box.Labels[agentsv1alpha1.LabelSandboxPool]).To(Equal(pool.Name))
 				g.Expect(box.Labels[agentsv1alpha1.LabelSandboxIsClaimed]).To(Equal(agentsv1alpha1.True))
@@ -1168,7 +1169,7 @@ SCRIPT`)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(request.StartupDelivered).To(BeTrue())
 			g.Expect(request.StartupPodUID).To(Equal(string(pod.UID)))
-			initialized := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
+			initialized := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
 			g.Expect(initialized).NotTo(BeNil())
 			g.Expect(initialized.Status).To(Equal(metav1.ConditionTrue))
 			got, err := podExec(box, "cat", "/mnt/envd/claim/completion-runs")
@@ -1226,11 +1227,11 @@ SCRIPT`)
 			pod := readyPod(g, box)
 			g.Expect(pod.UID).NotTo(Equal(oldPod.UID))
 			newUID = pod.UID
-			condition := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
+			condition := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
 			g.Expect(condition).NotTo(BeNil())
 			g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(Equal("StartupDeliveryPending"))
-			ready := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionReady))
+			ready := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionReady))
 			g.Expect(ready).NotTo(BeNil())
 			g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
 		}, waitTimeout, pollInterval).Should(Succeed())
@@ -1244,7 +1245,7 @@ SCRIPT`)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(request.StartupDelivered).To(BeFalse())
 			g.Expect(request.StartupPodUID).To(Equal(string(oldPod.UID)))
-			condition := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
+			condition := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
 			g.Expect(condition).NotTo(BeNil())
 			g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
 			got, err := podExec(box, "bash", "-c", "test ! -e /tmp/deferred-started && test ! -e /mnt/envd/claim/.env_ready")
@@ -1272,7 +1273,7 @@ SCRIPT`)
 			g.Expect(request.StartupPodUID).To(Equal(string(pod.UID)))
 			g.Expect(request.EnvVars).To(Equal(map[string]string{"VALUE": "generation 'value'\nline"}))
 			g.Expect(request.Command).To(Equal(command))
-			condition := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
+			condition := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
 			g.Expect(condition).NotTo(BeNil())
 			g.Expect(condition.Status).To(Equal(metav1.ConditionTrue))
 		}, waitTimeout, pollInterval).Should(Succeed())
@@ -1437,7 +1438,7 @@ mv -f /usr/bin/flock.e2e /usr/bin/flock`)
 		openGate(box.Name, replacementUID)
 		Eventually(func(g Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
-			condition := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
+			condition := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
 			g.Expect(condition).NotTo(BeNil())
 			g.Expect(condition.Reason).To(Equal("StartupPublicationUncertain"))
 			g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
@@ -1463,7 +1464,7 @@ mv -f /usr/bin/flock.e2e /usr/bin/flock`)
 		}, waitTimeout, pollInterval).Should(Succeed())
 		Eventually(func(g Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
-			condition := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
+			condition := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
 			g.Expect(condition).NotTo(BeNil())
 			g.Expect(condition.Reason).To(Equal("StartupPublicationUncertain"))
 			g.Expect(condition.Message).NotTo(ContainSubstring("csi"), "a prepared replay must not repeat CSI post-processing")
@@ -1607,7 +1608,7 @@ exec tail -f /dev/null`}
 			g.Expect(box.Status.Phase).To(Equal(agentsv1alpha1.SandboxRunning))
 			g.Expect(box.Status.PodInfo.PodUID).NotTo(BeEmpty())
 			g.Expect(box.Status.PodInfo.PodUID).NotTo(Equal(oldUID))
-			condition := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
+			condition := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
 			g.Expect(condition).NotTo(BeNil())
 			g.Expect(condition.Status).To(Equal(metav1.ConditionTrue))
 		}, waitTimeout, pollInterval).Should(Succeed())
@@ -1631,7 +1632,7 @@ exec tail -f /dev/null`}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), pod)).To(Succeed())
 			g.Expect(pod.UID).NotTo(Equal(oldUID))
 			g.Expect(pod.Spec.Containers[0].Image).To(Equal(altImage))
-			condition := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
+			condition := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
 			g.Expect(condition).NotTo(BeNil())
 			g.Expect(condition.Reason).To(Equal(agentsv1alpha1.SandboxUpgradingReasonSucceeded))
 		}, waitTimeout, pollInterval).Should(Succeed())

@@ -69,7 +69,7 @@ func TestDeferredCheckpointStartupInheritance(t *testing.T) {
 	raw, err := json.Marshal(request)
 	require.NoError(t, err)
 	cp := &v1alpha1.Checkpoint{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1alpha1.AnnotationInitRuntimeRequest: string(raw)}}}
-	box, got, err := prepareSandboxFromCheckpoint(t.Context(), infra.CloneSandboxOptions{User: "owner", CheckPointID: "checkpoint"}, template, cp, nil)
+	box, got, err := prepareSandboxFromCheckpoint(t.Context(), createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{User: "owner", Source: "checkpoint"}}, template, cp, nil, requestMounts{}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, v1alpha1.StartupModeDeferred, box.Spec.StartupMode)
 	assert.False(t, got.StartupDelivered)
@@ -80,7 +80,7 @@ func TestDeferredCheckpointStartupInheritance(t *testing.T) {
 	assert.False(t, stored.StartupDelivered)
 	assert.Equal(t, string(raw), cp.Annotations[v1alpha1.AnnotationInitRuntimeRequest])
 	cp.Annotations = nil
-	_, _, err = prepareSandboxFromCheckpoint(t.Context(), infra.CloneSandboxOptions{}, template, cp, nil)
+	_, _, err = prepareSandboxFromCheckpoint(t.Context(), createOptions{}, template, cp, nil, requestMounts{}, nil)
 	require.ErrorContains(t, err, "startup data")
 }
 

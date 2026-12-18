@@ -194,7 +194,7 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 		if startupRequest.StartupDelivered && startupRequest.StartupPodUID == string(sbxForInit.Status.PodInfo.PodUID) {
 			return nil
 		}
-		initCondition := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+		initCondition := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 		// An unfinished claim or an unconfirmed replay can still have remote post-processes in flight.
 		var pendingErr error
 		if initCondition != nil && initCondition.Reason == startupPublicationUncertainReason {

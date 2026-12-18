@@ -193,7 +193,7 @@ func TestEnsureSandboxRunningDeferredFirstReady(t *testing.T) {
 			assert.Equal(t, agentsv1alpha1.SandboxRunning, status.Phase)
 			assert.Equal(t, pod.UID, status.PodInfo.PodUID)
 			assert.Equal(t, pod.Status.PodIP, status.PodInfo.PodIP)
-			assert.Equal(t, !claimed, utils.IsSandboxReady(&agentsv1alpha1.Sandbox{Status: *status}))
+			assert.Equal(t, !claimed, sandboxobservation.Ready(&agentsv1alpha1.Sandbox{Status: *status}))
 		})
 	}
 }
@@ -3658,8 +3658,8 @@ func TestDeferredStartupStartsInplaceUpdateBeforeDelivery(t *testing.T) {
 	assert.Equal(t, "app:v2", updated.Spec.Containers[0].Image)
 	assert.Equal(t, "target-revision", updated.Labels[agentsv1alpha1.PodLabelTemplateHash])
 	assert.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
-		utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate)).Reason)
-	assert.False(t, utils.IsSandboxReady(&agentsv1alpha1.Sandbox{Status: *newStatus}))
+		sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate)).Reason)
+	assert.False(t, sandboxobservation.Ready(&agentsv1alpha1.Sandbox{Status: *newStatus}))
 }
 
 func TestCommonControl_EnsureSandboxUpdated_InplaceNotDone(t *testing.T) {
@@ -5091,7 +5091,7 @@ func TestCommonControlEnsureSandboxUpdatedDeferredStartupReadiness(t *testing.T)
 			if !tt.cold {
 				markResumeSucceeded(box, status)
 			} else {
-				require.Nil(t, utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized)))
+				require.Nil(t, sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized)))
 			}
 			if tt.initDone {
 				utils.SetSandboxCondition(status, metav1.Condition{Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionTrue, Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonSucceeded})

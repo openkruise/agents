@@ -219,7 +219,11 @@ func observeDeferredStartupPod(ctx context.Context, sbx *Sandbox, expected *v1al
 	if !deferredStartupPodReady(fresh, pod, allowUnready) || pod.Labels[v1alpha1.PodLabelTemplateHash] != fresh.Status.UpdateRevision {
 		return false, nil
 	}
-	completed, err := inplaceupdate.IsInplaceUpdateCompleted(ctx, pod)
+	state, err := inplaceupdate.GetPodInPlaceUpdateState(pod)
+	if err != nil {
+		return false, err
+	}
+	completed, err := inplaceupdate.IsInplaceUpdateCompleted(ctx, pod, state)
 	if err != nil || !completed {
 		return false, err
 	}

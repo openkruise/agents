@@ -140,22 +140,23 @@ func TestCloneDeferredStartupDelivery(t *testing.T) {
 				}
 				return created, nil
 			}
-			opts, err := ValidateAndInitCloneOptions(infra.CloneSandboxOptions{
-				User: "owner", Name: "cloned", CheckPointID: "checkpoint", Namespace: "default",
-				WaitReadyTimeout: 3 * time.Second, CloneTimeout: 5 * time.Second, ReserveFailedSandboxFor: tt.reserveFor,
+			opts, err := ValidateAndInitCloneOptions(infra.CreateSandboxOptions{
+				User: "owner", Source: "checkpoint", Namespace: "default",
+				WaitReadyTimeout: 3 * time.Second, CreateTimeout: 5 * time.Second,
+				OpenKruise: infra.OpenKruiseCreateOptions{
+					Name: "cloned", ReserveFailedSandboxFor: tt.reserveFor,
+				},
 			})
 			require.NoError(t, err)
+			var mounts requestMounts
 			if tt.init {
-				opts.CSIMount = rt.withIdentityAndStorage()
-				opts.Modifier = func(box claimengine.Handle) error {
-					annotations := box.GetAnnotations()
-					annotations[identity.AnnotationAgentName] = "test-agent"
-					annotations[identity.AnnotationEnableJwtAuth] = v1alpha1.True
-					box.SetAnnotations(annotations)
-					return nil
+				mounts.options = rt.withIdentityAndStorage()
+				opts.Metadata = map[string]string{
+					identity.AnnotationAgentName:     "test-agent",
+					identity.AnnotationEnableJwtAuth: v1alpha1.True,
 				}
 			}
-			cloned, _, cloneErr := CloneSandbox(t.Context(), opts, provider)
+			cloned, _, cloneErr := (&Infra{Cache: provider}).tryCloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts}, mounts, nil)
 			assert.Equal(t, 1, creates)
 			if tt.cacheMiss {
 				assert.True(t, missed)
@@ -559,16 +560,22 @@ func (rt *startupPublicationRuntime) Start(_ context.Context, req *connect.Reque
 		assert.Equal(rt.t, "5000", req.Header().Get("Connect-Timeout-Ms"))
 		assert.Empty(rt.t, cfg.Envs, "startup payload belongs only in native file uploads")
 		assert.NotContains(rt.t, strings.Join(cfg.Args, " "), "export VALUE=")
-		assert.NotContains(rt.t, strings.Join(cfg.Args, " "), rt.data.Command[len(rt.data.Command)-1])
+		if len(rt.data.Command) > 0 {
+			assert.NotContains(rt.t, strings.Join(cfg.Args, " "), rt.data.Command[len(rt.data.Command)-1])
+		}
 		switch {
 		case strings.Contains(cfg.Args[1], "mktemp -d"):
 			phase, stdout = "prepare", startupPublicationStage+"\n"
 			assert.Equal(rt.t, []string{"/mnt/envd/claim", rt.uid}, cfg.Args[3:])
 		case strings.Contains(cfg.Args[1], "flock -n"):
 			phase = "commit"
-			assert.Equal(rt.t, []string{"/mnt/envd/claim", rt.uid, startupPublicationStage, "1", "1"}, cfg.Args[3:])
+			wantCmd, wantFiles := "1", 3
+			if len(rt.data.Command) == 0 {
+				wantCmd, wantFiles = "0", 2
+			}
+			assert.Equal(rt.t, []string{"/mnt/envd/claim", rt.uid, startupPublicationStage, "1", wantCmd}, cfg.Args[3:])
 			assert.Equal(rt.t, rt.uid, rt.files[startupPublicationStage+"/.env_ready"])
-			assert.Len(rt.t, rt.files, 3, "commit cannot run until all staged data exists")
+			assert.Len(rt.t, rt.files, wantFiles, "commit cannot run until all staged data exists")
 			rt.commits++
 			switch {
 			case rt.fault == "commit-busy":

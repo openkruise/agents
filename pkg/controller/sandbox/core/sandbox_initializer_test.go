@@ -441,7 +441,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 						assertRedacted(err.Error())
 					}
 					if !tt.rawError {
-						condition := utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized))
+						condition := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))
 						require.NotNil(t, condition)
 						assertRedacted(condition.Message)
 					}
@@ -454,7 +454,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				assert.Equal(t, want, calls, "exact calls must exclude repeated init, token, CSI, uploads and processes")
 			}
 			assertCondition := func(reason string, want metav1.ConditionStatus) {
-				condition := utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized))
+				condition := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))
 				require.NotNil(t, condition)
 				assert.Equal(t, want, condition.Status)
 				assert.Equal(t, reason, condition.Reason)
@@ -554,7 +554,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 			if tt.redaction && tt.pending {
 				require.NoError(t, err, "the real wrapper must treat an incomplete claim as pending, not failed")
 				assertCondition("StartupDeliveryPending", metav1.ConditionFalse)
-				condition := utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized))
+				condition := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))
 				message := utilruntime.ErrStartupDeliveryPending.Error()
 				if tt.fail {
 					message += " (HTTP 403)"
@@ -565,7 +565,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				nextRound()
 				require.NoError(t, run())
 				assertCondition("StartupDeliveryPending", metav1.ConditionFalse)
-				assert.Equal(t, message, utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized)).Message)
+				assert.Equal(t, message, sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized)).Message)
 				assertCalls([]string{"GET /files", "GET /files"})
 				assert.Empty(t, apiCalls, "pending recovery must only verify publication")
 				assertUnchanged()
@@ -643,7 +643,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 			if tt.lostPublication {
 				require.NoError(t, err, "wrapper must preserve uncertain publication without returning an error")
 				assertCondition(startupPublicationUncertainReason, metav1.ConditionFalse)
-				condition := utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized))
+				condition := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))
 				assert.Equal(t, utilruntime.ErrStartupPublicationUncertain.Error(), condition.Message)
 				firstRound := []string{"GET /files", "POST /init", "prepare", "POST /files", "POST /files", "POST /files", "commit", "GET /files"}
 				assertCalls(firstRound)
@@ -686,7 +686,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 					}
 					require.NoError(t, run())
 					assertCondition(startupPublicationUncertainReason, metav1.ConditionFalse)
-					condition := utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized))
+					condition := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))
 					assert.Equal(t, utilruntime.ErrStartupPublicationUncertain.Error()+" (HTTP 403)", condition.Message)
 					assert.Empty(t, recorder.Events, "an uncertain publication read failure must not emit a warning")
 					expectedCalls = append(expectedCalls, "GET /files")
@@ -700,7 +700,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				}
 				require.NoError(t, run())
 				assertCondition(startupPublicationUncertainReason, metav1.ConditionFalse)
-				assert.Equal(t, utilruntime.ErrStartupPublicationUncertain.Error(), utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized)).Message)
+				assert.Equal(t, utilruntime.ErrStartupPublicationUncertain.Error(), sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized)).Message)
 				assert.Empty(t, recorder.Events, "unknown publication remains a wait, not a failed initialization")
 				expectedCalls = append(expectedCalls, "GET /files")
 				assertCalls(expectedCalls)

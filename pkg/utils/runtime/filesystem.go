@@ -355,7 +355,7 @@ func (f *filesystemAPI) newFilesRequest(ctx context.Context, method, filePath, u
 		}
 		return nil, nil, nil, fmt.Errorf("failed to build runtime files %s request: %w", operation, err)
 	}
-	if accessToken := utils.GetAccessToken(f.r.sbx); accessToken != "" {
+	if accessToken := sandboxobservation.AccessToken(f.r.sbx); accessToken != "" {
 		httpReq.Header.Set(accessTokenHeader, accessToken)
 	}
 	// The Basic user credential is caller-supplied and sent only when non-empty.

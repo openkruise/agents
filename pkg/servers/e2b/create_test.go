@@ -56,7 +56,10 @@ import (
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
+	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/timeout"
+	testutils "github.com/openkruise/agents/test/utils"
 )
 
 type fakeQuotaManager struct {
@@ -1233,7 +1236,7 @@ func TestCreateSandboxDeferredWithoutInit(t *testing.T) {
 	}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
 	require.NoError(t, cli.Create(t.Context(), pod))
 	require.Eventually(t, func() bool {
-		boxes, err := controller.cache.ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{Namespace: Namespace, Pool: "deferred-pool"})
+		boxes, err := getTestCache(controller).ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{Namespace: Namespace, Pool: "deferred-pool"})
 		return err == nil && len(boxes) == 1 && boxes[0].Status.PodInfo.PodUID == "deferred-pod-uid" && boxes[0].Spec.StartupMode == agentsv1alpha1.StartupModeDeferred
 	}, time.Second, 10*time.Millisecond)
 	createRequest := NewRequest(t, nil, models.NewSandboxRequest{

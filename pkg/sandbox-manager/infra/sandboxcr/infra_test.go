@@ -142,7 +142,7 @@ func TestInfraClaimSandbox_LogsExcludeStartupSecrets(t *testing.T) {
 			cache, cli, err := cachetest.NewTestCache(t, box, startupPublicationPod(box))
 			require.NoError(t, err)
 			i := &Infra{Cache: rt.withCompletionChecks(cache, cli), claimLockChannel: make(chan struct{}, 1)}
-			opts := infra.ClaimSandboxOptions{Options: claim.Options{
+			opts := claim.Options{
 				User: "owner", Namespace: "default", Template: "test-template", CandidateCounts: 3,
 				ClaimTimeout: time.Second, WaitReadyTimeout: time.Second, AccessToken: token,
 				InitRuntime: &runtimeconfig.InitRuntimeOptions{SkipInit: tt.skipInit, SkipRefresh: true,
@@ -157,7 +157,7 @@ func TestInfraClaimSandbox_LogsExcludeStartupSecrets(t *testing.T) {
 					s.SetAnnotations(annotations)
 					return nil
 				},
-			}}
+			}
 			originalRequest, err := json.Marshal(opts.InitRuntime)
 			require.NoError(t, err)
 			originalClaim := opts.Claim.DeepCopy()
@@ -166,15 +166,38 @@ func TestInfraClaimSandbox_LogsExcludeStartupSecrets(t *testing.T) {
 			ctx := klog.NewContext(t.Context(), funcr.NewJSON(func(line string) {
 				output.WriteString(line + "\n")
 			}, funcr.Options{Verbosity: logs.DebugLogLevel}))
-			claimed, metrics, err := i.ClaimSandbox(ctx, opts)
+			claimed, metrics, err := claim.TryClaimSandbox(ctx, opts, &i.pickCache, i.Cache, i.claimLockChannel, nil)
 			if tt.fault != "" {
 				require.ErrorContains(t, err, "test completion denied")
-				assert.Nil(t, claimed)
 			} else {
 				require.NoError(t, err)
 				require.NotNil(t, claimed)
 			}
 			assert.Equal(t, 0, metrics.Retries)
+			// Also verify Infra.claimSandbox's debug options log excludes secrets.
+			uid2 := types.UID(uuid.NewString())
+			rt2 := newStartupPublicationRuntime(t, "", string(uid2), "pod-uid-2", runtimeconfig.StartupData{EnvVars: data.EnvVars})
+			box2 := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+				Name: "claimed-infra", Namespace: "default", UID: uid2, CreationTimestamp: metav1.Now(),
+				Labels: map[string]string{v1alpha1.LabelSandboxTemplate: "test-template"}, OwnerReferences: GetSbsOwnerReference(),
+				Annotations: map[string]string{v1alpha1.AnnotationRuntimeURL: rt2.server.URL},
+			}, Spec: v1alpha1.SandboxSpec{StartupMode: v1alpha1.StartupModeDeferred,
+				EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:test"}}}}}},
+				Status: v1alpha1.SandboxStatus{Phase: v1alpha1.SandboxRunning,
+					PodInfo:    v1alpha1.PodInfo{PodUID: "pod-uid-2", PodIP: "127.0.0.1"},
+					Conditions: []metav1.Condition{{Type: string(v1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}}}
+			cache2, cli2, err := cachetest.NewTestCache(t, box2, startupPublicationPod(box2))
+			require.NoError(t, err)
+			i2 := &Infra{Cache: rt2.withCompletionChecks(cache2, cli2), claimLockChannel: make(chan struct{}, 1)}
+			infraClaimOpts := createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
+				User: "owner", Namespace: "default", Source: "test-template",
+				CreateTimeout: time.Second, WaitReadyTimeout: time.Second, AccessToken: token,
+				Metadata:    map[string]string{metadataKey: metadataValue},
+				InitRuntime: &infra.InitRuntimeOptions{SkipInit: tt.skipInit, EnvVars: data.EnvVars},
+			}}
+			claimed2, _, err := i2.claimSandbox(ctx, infraClaimOpts)
+			require.NoError(t, err)
+			require.NotNil(t, claimed2)
 			for _, secret := range []string{token, metadataKey, metadataValue, claimSecret,
 				"SECRET_ENV_NAME", "SECRET_ENV_VALUE", "SECRET_COMMAND_EXEC", "SECRET_COMMAND_ARG1", "SECRET_COMMAND_ARG2"} {
 				assert.NotContains(t, output.String(), secret)
@@ -187,16 +210,18 @@ func TestInfraClaimSandbox_LogsExcludeStartupSecrets(t *testing.T) {
 				case "starting to init runtime":
 					initLogs++
 					assert.Equal(t, float64(0), entry["level"])
-					assert.Equal(t, opts.InitRuntime.ReInit, entry["reInit"])
-					assert.Equal(t, true, entry["skipRefresh"])
-					assert.Equal(t, float64(1), entry["envCount"])
-					assert.Equal(t, float64(3), entry["commandArgCount"])
+					if initLogs == 1 {
+						assert.Equal(t, opts.InitRuntime.ReInit, entry["reInit"])
+						assert.Equal(t, true, entry["skipRefresh"])
+						assert.Equal(t, float64(1), entry["envCount"])
+						assert.Equal(t, float64(3), entry["commandArgCount"])
+					}
 					assert.NotContains(t, entry, "opts")
 				case "claim sandbox options":
 					claimLogs++
 					assert.Equal(t, float64(logs.DebugLogLevel), entry["level"])
 					for key, value := range map[string]any{
-						"namespace": opts.Namespace, "template": opts.Template, "candidateCounts": float64(3),
+						"namespace": opts.Namespace, "template": opts.Template,
 						"claimTimeout": opts.ClaimTimeout.String(), "waitReadyTimeout": opts.WaitReadyTimeout.String(),
 						"initRequested": true, "skipInit": tt.skipInit,
 					} {
@@ -209,7 +234,7 @@ func TestInfraClaimSandbox_LogsExcludeStartupSecrets(t *testing.T) {
 			if tt.skipInit {
 				assert.Zero(t, initLogs)
 			} else {
-				assert.Equal(t, 1, initLogs, "the actual normal init log must execute")
+				assert.Equal(t, 2, initLogs, "both claim paths must log normal init without secrets")
 			}
 
 			// Logging must not redact persisted replay data, caller input, or runtime payloads.

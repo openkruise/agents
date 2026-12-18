@@ -48,6 +48,7 @@ import (
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
@@ -1425,7 +1426,7 @@ func WaitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout tim
 		err = cache.NewSandboxWaitReadyTask(ctx, sbx.Sandbox).Wait(waitReadyTimeout)
 	}
 	if observeCreation && uid != "" {
-		if err == nil && (!deferredPending || utils.IsSandboxReady(sbx.Sandbox)) {
+		if err == nil && (!deferredPending || sandboxobservation.Ready(sbx.Sandbox)) {
 			// Preserve observed readiness even if subsequent refresh or delivery fails.
 			creation = &SandboxCreationResult{UID: uid, Namespace: sbx.Namespace, Ready: true}
 		}

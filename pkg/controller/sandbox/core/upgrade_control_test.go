@@ -77,7 +77,7 @@ func TestUpgradeControlDeferredStartupPending(t *testing.T) {
 				Labels: map[string]string{agentsv1alpha1.PodLabelTemplateHash: "new-rev"}},
 				Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.2",
 					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
-			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box, pod).Build()
 			recorder := record.NewFakeRecorder(20)
 			calls := 0
 			control := NewUpgradeControl(fc, nil, nil, recorder,
@@ -121,6 +121,7 @@ func TestUpgradeControlDeferredStartupPending(t *testing.T) {
 
 // SandboxUpgradePolicyInplaceUpdate is a test-only constant for InplaceUpdate upgrade policy type.
 const SandboxUpgradePolicyInplaceUpdate agentsv1alpha1.SandboxUpgradePolicyType = "InplaceUpdate"
+
 // mockLifecycleHookFunc creates a mock LifecycleHookFunc for testing.
 func mockLifecycleHookFunc(exitCode int32, stdout, stderr string, err error) LifecycleHookFunc {
 	return func(ctx context.Context, box *agentsv1alpha1.Sandbox, action *agentsv1alpha1.UpgradeAction) (int32, string, string, error) {
