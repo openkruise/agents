@@ -49,19 +49,22 @@ func SetStartupPreparation(ctx context.Context, box *agentsv1alpha1.Sandbox, cli
 
 func setStartupPreparation(ctx context.Context, box *agentsv1alpha1.Sandbox, cli client.Client, prepared bool) (bool, error) {
 	key := client.ObjectKeyFromObject(box)
+	podKey := startupPodKey(box)
 	current := &agentsv1alpha1.Sandbox{}
 	pod := &corev1.Pod{}
 	if err := cli.Get(ctx, key, current); err != nil {
 		return false, err
 	}
-	if err := cli.Get(ctx, key, pod); err != nil {
+	if err := cli.Get(ctx, podKey, pod); err != nil {
 		return false, err
 	}
 	if current.UID == box.UID && !expectations.IsResourceVersionNewerOrEqual(box.ResourceVersion, current.ResourceVersion) {
 		return false, nil // cache has not observed our previous write
 	}
 	owner := metav1.GetControllerOfNoCopy(pod)
-	if current.UID != box.UID || current.Generation != box.Generation || current.Status.ObservedGeneration != current.Generation ||
+	// box carries the status this reconcile derived; current is the persisted
+	// object, whose observed generation may trail by one reconcile.
+	if current.UID != box.UID || current.Generation != box.Generation || box.Status.ObservedGeneration != current.Generation ||
 		current.Status.UpdateRevision != box.Status.UpdateRevision || pod.UID != box.Status.PodInfo.PodUID ||
 		owner == nil || owner.UID != box.UID || !current.DeletionTimestamp.IsZero() || !pod.DeletionTimestamp.IsZero() ||
 		pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != box.Status.UpdateRevision ||
@@ -72,7 +75,8 @@ func setStartupPreparation(ctx context.Context, box *agentsv1alpha1.Sandbox, cli
 	if err != nil {
 		return false, err
 	}
-	if request == nil || request.StartupDelivered {
+	// Delivery recorded on a previous Pod still needs a fenced replay here.
+	if request == nil || (request.StartupDelivered && request.StartupPodUID == string(pod.UID)) {
 		return false, fmt.Errorf("Deferred startup request is missing or already delivered")
 	}
 	if prepared {

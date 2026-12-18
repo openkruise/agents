@@ -215,19 +215,54 @@ sequenceDiagram
 3. **观察再扩大。** 按阶段观察目标等待、发布耗时、发布未知、补账冲突、应用探针不可执行／失败／超时；检查是否有异常增删、重复绑定或 quota 漂移。按 owner/阶段/稳定错误类聚合，不把 UID、nonce 或用户 payload 做指标标签。混合版本未能安全分流时不对相应的 Deferred 池开放新交付。
 4. **回滚以保全现有绑定为先。** 先停止向不兼容路径接新 Deferred 交付，让在途操作完成或保守落在未知状态；保留已绑定对象、封存请求和文件。回滚必须确认旧消费者能安全处理已写记录和已生成 Pod，尤其不能把未知当未发布，或退回以旧 `Ready` 冒充健康成功。若不能安全混跑，限制该池的交付并在确认现场后再恢复，不自动删旧实例或迁移其会话。`Immediate` 池不参加该灰度。
 
-## 9. 失败注入与回归矩阵
+## 9. PR #1251 失败注入与回归矩阵
 
-以下是验收计划，不是已通过的测试。每个用例同时检查 API/Claim 结果、Sandbox 与当前 Pod 的 UID/发布账、应用实际标记或探针执行记录，并统计创建、删除、发布和 admission 释放次数；仅断言 `Ready=True` 不够。可从已有 [Deferred e2e](../../test/e2e/sandboxclaim_deferred_startup_test.go) 扩充，另外为 runtime 文件提交、Pod 物化、候选过滤和错误分类加单元／故障注入测试。
+矩阵按**用户看到的交付结果**和**必须精确控制的失败窗口**组织。不是版本 × 场景的笛卡尔积：社区 Kubernetes 1.32、1.35、1.37 通用工作流跑同一套稳定场景；需要支持 checkpoint/snapshot 或 sandbox-manager 的场景，放到对应拓扑验证，不用 Stop 或独立 Claim 冒充。
 
-| 层级／故障 | 场景 | 必须满足的断言 |
-| --- | --- | --- |
-| 首次交付 e2e | warm claim、预选、冷建、checkpoint clone；env/argv 为空及覆盖模板命令 | 只有 claim/clone 写首次发布；先完成前置，再放行；封存请求与实际应用一致；空请求也放行；clone 不用源 UID 的标记。 |
-| 候选与并发 | 两个请求竞争、缓存落后、旧 revision 与新 revision 混池、旧 wrapper 无埋点 | 锁定只有一个赢家；已有兼容回退不变；不兼容对象不进执行；不能对有效应用探针静默降级。 |
-| 目标围栏 | 同名 Pod 换 UID、旧 owner、旧 `observedGeneration`、IP 重用、目标暂停或删除 | 不向旧目标发布，不认旧结果，不用旧缓存覆写封存请求；变化后的目标不能继承原尝试的回执。 |
-| 原地变更 | claim-time 镜像/resize 仍在进行、已完成、失败或不支持 | 等到实际完成且 revision 匹配再发布；失败明确；旧容器的探针不被采纳。 |
-| 原子提交 | staging 写失败、rename 前崩溃、脚本缺失、并发发布 | wrapper 不消费半成品；确认未发布才走既有安全重试；已发布脚本不被第二次覆盖。 |
-| 不确定提交 | commit 超时仍可能继续、读回报错、响应丢失但 marker 已落盘、CAS 冲突、owner 重启或 Pod 在补账前被替换 | 未知时无删除、释放、重选或重发；确认发布后仅补账；无法证明原完成时不将新 Pod 误交给 replay。 |
-| 探针选择 | readiness 与 startup 同时配置、startup-only、无合格探针、只有 liveness/envd、fallback 与原生 readiness 占位冲突 | readiness 优先且失败不换探针；startup-only 经 synthetic hook 得到新证据；无合格时只触发；无法接线明确报错。 |
-| 收据与 deadline | 预热 Ready、旧 nonce、旧 Pod UID、快照旧回执、迟到成功、命令非零或不可执行、probe timeout、deadline/cancel | 只接受本次发布后的匹配成功；不添加 `pods/exec` 权限；没有符合证据则失败且保留已发布的绑定。 |
-| replay 与 recycle | resume 保留/丢失 marker、新 Pod 的 wrapper 与 Downward API、upgrade、尝试 Deferred 同 Pod recycle | 确认首次已发布才允许 replay；保留的合法标记不二次放行；常规 replay 不新跑首次交付验收；Deferred recycle 被拒。 |
-| 兼容回归 | `Immediate`、独立 Claim 批次与 TTL、quota、身份和 token、CSI 顺序、runtime TLS | `Immediate` 不走 challenge、不改变成功条件；完成 Claim 的 TTL 不删除 Sandbox；已发布失败不被上层清理或补额；既有 API/RBAC 与交付前顺序不变。 |
+- **E2E**：真实集群、controller、runtime 和 kubelet；用 Claim API 触发并观察交付。**注入 E2E**：保留真实 Pod/runtime 或 controller，在指定边界注入故障；逐列写清哪些部分是替身。
+- **定向测试**：fake client、受控 HTTP/进程、脚本测试。精准覆盖 informer、错误码和调用次数；不把它们标成集群 E2E。标有 **缺口** 的场景不计入覆盖。
+- **通过标准**：成功看 Claim 是否真正交付、Sandbox/Pod UID 和 revision、应用首次启动/探针标记；失败看是否在正确阶段终止、是否仍占原槽，以及是否误删/多领/重复执行。`Completed` 可能表示超时，Pod `Ready` 可能仅表示预热门禁已通过，两者都不能单独作为成功依据。
+- 下表“已有/新增”描述测试代码，不是运行结果。R05、R06、H04 三个竞态先以定向测试在原实现上稳定复现，再随修复转绿；对应注入 E2E 与修复一起进入必跑项。
+
+### 9.1 启动契约、兼容性与原评审问题
+
+集群场景名在 [Deferred E2E](../../test/e2e/sandboxclaim_deferred_startup_test.go) 搜索；表中可使用稳定的子串定位。独立 Claim 的共通用例见 [SandboxClaim E2E](../../test/e2e/sandboxclaim_test.go)。
+
+| ID | PR 改动与触发条件 | 必验结果 | 已有证据与缺口 |
+| --- | --- | --- | --- |
+| D01 | `Immediate` 对照；Deferred warm、空池冷建、预选 warm | Immediate 保持原命令、申领前启动，不再加启动侧读；Deferred 申领前不启动，warm 复用 Pod，cold 只创建所需实例 | E2E：`starts an Immediate template before claim`、`claim-time startup`、`cold-creates a Deferred sandbox`；预选及 Immediate 读路径由 E2B/engine 定向测试验，不算本套集群覆盖 |
+| D02 | inline/templateRef、两个池共用一个模板、连续申领；空 env/argv、仅 Args、命令覆盖、`SkipInitRuntime` | 各池和实例的 `.env_ready`、env/argv 隔离；空输入也放行；多行、引号、空参数不变形；跳过 `/init` 不跳过发布，SDK 环境与主进程环境隔离 | E2E：`claim-time startup` 表、`preserves quoted multiline and empty argv`、`keeps launcher environment isolated`、`isolates startup files between consecutive claims`、`keeps two templateRef pools` |
+| D03 | webhook 校验、runtime 提供缺省 `/mnt/envd`；templateRef 查不到/查询错误 | 不接受非 root、只读、非 per-Pod `emptyDir`、嵌套遮蔽或缺 runtime；省略 mount 时由 runtime 正确物化；非法输入和查找失败区分（422/503），只有 cache miss 才走兜底查询 | E2E：`rejects invalid claims`、`rejects invalid Deferred pool configuration`、`rejects an explicitly non-root Deferred pool`；注入 mount 和错误分类看 `TestGenerateDeferredPod`、`TestDeferredTemplateRefAdmission`。**缺口**：真实 admission webhook 的 503 注入 |
+| D04 | `ywExcellent`：恢复未完成交付不额外占槽；两次 ownership 读取之间 A 的 Ready 翻转，或真的少一个 B | 单副本始终只有 A；双副本只有在确实缺槽时才领 B，即使 A 的 Claim 状态尚未记账；同时核对 owner、UID 集合和补领数 | `TestEnsureClaimResumesInterruptedStartup` 覆盖 Ready 写入延迟；E2E `claims three distinct warm replicas` 是正常批次，健康超时用例覆盖已绑定未交付的不补领。**缺口**：单独注入 A 在两次读取之间 `Ready → NotReady`，加反向翻转和两副本真实缺槽对照；不能把正常批次当作该竞态已测 |
+| D05 | `ywExcellent`：claim-time 原地更新，旧 Pod 仍 Ready 但镜像/resize 尚未生效 | 等当前 generation、revision 和真实容器更新完成再发布；同 Pod UID；业务首次启动只能来自目标镜像；失败或不支持不能放行 | 新增 E2E：`launches the application only after a claim-time in-place image update`；`TestDeferredStartupStartsInplaceUpdateBeforeDelivery`、`TestWaitForSandboxReadyDeferredStartup` 精确检查旧 imageID/标签和更新中状态。**缺口**：Deferred 联合 resize 失败的真实集群路径 |
+| D06 | `ywExcellent`：Deferred 不允许旧 Pod 回池；绑定后先 Running 后交付 | 不擦除旧请求后将现有 Pod 给下一租户；首个 Running 不能代替交付门禁；Immediate 对照不变 | `TestDeferredSandboxCannotReturnPreviousDeliveryToPool`、`TestEnsureSandboxRunningDeferredFirstReady`；E2E `passes exec readiness and liveness before claim` 和健康等待覆盖阶段顺序。**缺口**：真实 recycle 请求的 Deferred/Immediate 对照 |
+| D07 | `ywExcellent`：冷建/clone 后首次 informer miss；对象删除或同名替换 | 首次 miss 等到原 UID，不能误重创；真的删除、UID/owner 不匹配或终止中的 Pod 不参与原交付 | `TestCloneDeferredStartupDelivery` 的 `successful create survives the first informer miss`，`TestWaitForSandboxReadyDeferredStartup`、`TestRecordStartupDelivered`。E2E 冷建是无故障对照；Stop 替换 E2E 覆盖新旧 Pod，不模拟 informer miss |
+| D08 | `ywExcellent`：旧 generation 的失败、暂态 `Unschedulable`、当前 generation 的明确终止 | 旧状态不短路；暂态恢复后成功、持续不可调度按 deadline 超时；真实终止失败快速返回；三者不误发布 | `TestWaitForSandboxReadyDeferredStartup`、`TestSandboxReadyFailureMessage`。**缺口**：真实 scheduler 路径，可用专用节点标签先无匹配、观测 `Unschedulable` 再开放；另有始终不开放的超时对照，不复用健康超时用例 |
+| D09 | `ywExcellent`：池已改配置，但原 binding 仍需恢复；Immediate/Deferred 混合库存 | 恢复按已绑定 Sandbox 的封存请求，不按新池重新校验；带命令不领不兼容库存，可按策略冷建；无命令仍兼容合格库存 | `TestEnsureClaimResumesInterruptedStartup` 的 pool probe 改动子例、`TestPickAnAvailableSandbox_CandidateCompatibilityUsesCandidateSpec`；**缺口**：真实池滚动变更形成混合库存，再做带/不带命令及池配置变化后的恢复 |
+| D10 | 交付前置顺序、失败分支、TTL 和上层计费 | `/init` → token/CSI 等前置 → 应用放行；已发布/未知不删除、不释放 admission、不换实例；确认未发布才走既有清理；完成 Claim 的 TTL 不删除已交付 Sandbox | E2E：`deletes a known failed warm Pod`、`preserves a never-timeout claimed sandbox`、Claim TTL 用例；`TestClaimStartupReleaseOrdering`、`TestCloneDeferredStartupDelivery`、`TestClearFailedSandboxDeletionOutcome` 验证调用顺序、保留和释放；本套独立 Claim E2E 不验证 manager quota、token、CSI 或 mTLS 次数 |
+
+### 9.2 发布恢复、生命周期与新增竞态
+
+| ID | 故障时间点与注入方式 | 必验结果 | 已有证据与缺口 |
+| --- | --- | --- | --- |
+| R01 | staging 写失败/脚本缺失、commit 锁被持有；杀死或保留锁持有者 | 不消费半成品；活的 publisher 不被清理；明确失败可仅重试发布；能读回匹配 marker 时只补账 | E2E：`recovers startup publication after killing a lock holder`、`retries only publication after one known exit 42`、`ignores a stale readiness file`；`TestInjectStartupData`、`TestStartupPublicationLock`、`TestStartupCommitRechecksPublishedGeneration` 验调用和原子边界 |
+| R02 | commit 结果未知；read-back 缺失/被拒绝；marker 已落盘但 PATCH 丢失、冲突或被拒绝 | 只有匹配 Sandbox UID 的 marker 能证明已发布；已发布只补账，不重跑 `/init`/token/CSI；未知保留实例，不能转成可删除的失败 | E2E：锁忙保留、`recovers an initial completion record before Stop resume`（重建补账输入）；实际断流/Forbidden/CAS 由 `TestClaimStartupReleaseOrdering`、`TestInitializeDeferredStartup`、`TestRecordStartupDelivered` 精确注入 |
+| R03 | 重启恢复持久 `StartupAttempt` 的不同阶段 | 尚未准备可正常走流程；开始准备但无法核实保留；Prepared 只能在匹配目标上继续发布；已经确认发布只做补账/等待健康 | `TestResumeDeferredClaim`、`TestEnsureClaimResumesInterruptedStartup`；**缺口**：可控 checkpoint 的真实 controller 重启并对子阶段逐一对账，不能用随机 kill 碰窗口 |
+| R04 | Stop/Resume 与 Recreate 更换 Pod；Snapshot 恢复合法 marker；clone 从源快照拿到旧 marker | 保持封存 env/argv；新 Pod 得到独立记账，旧 Pod 回执不覆盖；同 Sandbox 的 Snapshot marker 可用于补账；clone 不接受源 Sandbox UID 的 marker | E2E：`replays claim env and command after Stop pause and resume`、`... after a Recreate upgrade`、`fences delayed startup completion across Stop resume`；Snapshot/clone 定向见 `TestInitializeDeferredStartup`、`TestDeferredCheckpointClaimCanPublishBeforeSandboxReady`、`TestCloneDeferredStartupDelivery`。**缺口**：真实 Snapshot backend 上的 resume 和 clone |
+| **R05** | **晚回执 × 同 Pod 新 revision**：真实 K8s 将 `r1 → r2`，保留同一 Pod UID；再直接调用生产 `RecordStartupDelivered` 模拟旧 writer | 拒绝旧 writer，不设置 `StartupDelivered` 或清除旧 attempt；同时证明新 revision/镜像已生效。**修复**：记账前同时核对 Sandbox generation、`UpdateRevision` 与 Pod 的 template hash，不再只看 Pod UID | **新增注入 E2E**：`rejects delayed startup publication for an older revision on the same Pod`；定向红测 `TestRecordStartupDeliveredRejectsLateRevision`。与 D05 互补：测的是回执记账，不是模拟实际旧运行时的整条提交 RPC |
+| **R06** | **replay commit 未确认 × 状态丢失**：Stop 后 readiness gate 暂扣新 Pod；`flock` 返回 75 并记次数；观察 `StartupPublicationUncertain` 后恢复旧状态，并把 CSI/token 配置改成一旦重放就会失败 | 新 Pod 保留；状态在时只读回不重放。**修复**：Sandbox 控制器的 replay 也写入持久 `StartupAttempt`——`/init`、token、CSI 之前记 `Prepared=false`，之后记 `Prepared=true`；状态丢失后，未完成的 attempt 视为无法核实并保留，已完成的 attempt 只重试幂等的发布（commit 可再来一次），不重跑 `/init`、token、CSI | **新增注入 E2E**：`does not replay an uncertain resume publication after losing the controller status`，用 status PATCH 模拟状态丢失，不停 controller。定向红测 `TestInitializeDeferredStartup/replay does not repeat init when publication and status responses are lost` 实测第二次 `/init`、staging 和 commit；该 fixture 未实测 token 或 CSI 被重复调用 |
+
+### 9.3 Application Health（`zmberg`）
+
+| ID | 路径与故障 | 必验结果 | 已有证据与缺口 |
+| --- | --- | --- | --- |
+| H01 | readiness 优先，startup-only fallback，无合格 probe（liveness-only、runtime TCP 或无 probe） | 有合格应用 probe：release 后必须得到本次成功回执才计入 Claim；无合格 probe：只等 release；liveness 可触发自愈，不作为交付证据 | E2E：`waits for a real application probe`（warm/readiness、cold/startup-only）、`passes exec readiness and liveness before claim`、无 probe 的 `claim-time startup`；`TestWrapMainContainerWithRunWithEnvs`、`TestWaitForDeferredStartupHealth` 精确校验接线和选择；不声明四种 warm/cold × readiness/startup 组合全跑 |
+| H02 | 配置了应用 probe 但无法接线；应用 probe 未通过或超时 | 接线错误明确返回，不能静默退成只发布；有真实发布 marker 后超时，Claim `TimedOut=True` 且不计成功；保留原 owner/UID/发布账，不换实例或重放前置 | 新增 E2E：`retains the original binding and publication after the application health deadline`（默认不保留失败实例策略下，真实 kubelet probe 始终不通过，只启动一次，原绑定仍保留）；接线和 SDK/manager/clone 清理与调用次数由定向测试验，不将此 E2E 算作 manager 端到端演练 |
+| H03 | 旧 nonce、不同 Pod、Snapshot 带旧 receipt，或命令非零/短路/超时 | 预热 Ready 和旧 receipt 都不算健康；只认当前 challenge；未得到匹配成功不能过门禁 | `TestDeferredApplicationProbeReceipt`、`TestWaitForDeferredStartupHealth`；E2E 成功用例在明确开放 probe 前断言未交付。**缺口**：Snapshot 后陈旧 receipt 的真实 backend 路径 |
+| **H04** | **旧健康回执 × 同 Pod 容器重启 × informer 滞后**：代理截住真实 kubelet 的新 receipt；触发 liveness 重启，确认同 UID、不同 `ContainerID`、应用第二次 boot，再给旧视图的 waiter 返回 receipt | 旧容器的成功不得清除 `StartupHealthPending`；没有新容器的匹配证明，不能交付。**修复**：接受回执、清除健康门禁之前，绕过 informer 直读 API server 确认当前运行容器的 `ContainerID` 仍是产生该回执的那个；不一致则等下一轮用新 challenge 重新确认 | **新增注入 E2E**：`rejects a health receipt from before an in-place container restart`，Pod reader 刻意返回旧快照；定向红测 `TestWaitForStartupHealthRejectsReceiptAfterContainerRestart`。与普通同 Pod restart/replay 用例不同，单纯重启不覆盖此窗口 |
+
+### 9.4 执行与验收顺序
+
+1. **先跑定向用例**：R05、R06、H04 曾在旧实现上因“错误接受旧回执”或“确实重复调用”失败，现随修复转绿，作为回归守卫。D04 的受控两次读取应作为 ownership 修复的必测项（重点包括真实缺槽允许补领）。冷建 API 已持久化但丢响应、informer 同时缺失的通用歧义，不由 D04 解决，单独跟踪。
+2. **再跑集群注入与对照**：先聚焦三个 `deferred-startup-race`，确认每条的故障点确实发生；再跑 `Sandbox Deferred Startup` 全套，重点确认 D05/H02 正反例。使用社区分支的 `hack/run-agents-e2e-test.sh --focus 'Sandbox Deferred Startup'`；也可对编译完成的 E2E 测试二进制用 `-ginkgo.label-filter=deferred-startup-race` 做定向运行。
+3. **最后跑通用 CI 与独立拓扑**：相同用例跑社区通用 K8s 矩阵；真实 checkpoint/clone、manager API/quota、scheduler 转圜、混合库存作为明确的后续缺口，不计入当前已覆盖集群场景。报告分开列编译/定向测试/目标集群结果。

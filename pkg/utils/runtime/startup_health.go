@@ -78,19 +78,20 @@ func startupHealthTargetMatches(expected, current *agentsv1alpha1.Sandbox, pod *
 
 // PublishStartupAndWaitForHealth is used by first-delivery owners. The returned
 // publication bit must remain true if only the health gate or bookkeeping fails.
-func PublishStartupAndWaitForHealth(ctx context.Context, box *agentsv1alpha1.Sandbox, cli client.Client, deadline time.Time, rtOpts ...Option) (bool, error) {
+func PublishStartupAndWaitForHealth(ctx context.Context, box *agentsv1alpha1.Sandbox, cli client.Client, live client.Reader, deadline time.Time, rtOpts ...Option) (bool, error) {
 	published, err := DeliverStartupData(ctx, box, cli, rtOpts...)
 	if err != nil || !published {
 		return published, err
 	}
 	healthCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	return true, WaitForStartupHealth(healthCtx, box, cli, rtOpts...)
+	return true, WaitForStartupHealth(healthCtx, box, cli, live, rtOpts...)
 }
 
 // WaitForStartupHealth consumes a fresh kubelet probe receipt for committed
 // startup data. It runs no initialization and does not use Pod Ready as proof.
-func WaitForStartupHealth(ctx context.Context, box *agentsv1alpha1.Sandbox, cli client.Client, rtOpts ...Option) error {
+// live reads bypass the informer before a receipt is accepted.
+func WaitForStartupHealth(ctx context.Context, box *agentsv1alpha1.Sandbox, cli client.Client, live client.Reader, rtOpts ...Option) error {
 	request, err := GetInitRuntimeRequest(box)
 	if err != nil || request == nil || !request.StartupHealthPending {
 		return err
@@ -98,7 +99,7 @@ func WaitForStartupHealth(ctx context.Context, box *agentsv1alpha1.Sandbox, cli 
 	if !request.StartupDelivered || request.StartupPodUID != string(box.Status.PodInfo.PodUID) {
 		return fmt.Errorf("startup health requires confirmed publication on the current Pod")
 	}
-	key := client.ObjectKeyFromObject(box)
+	key := startupPodKey(box)
 	pod := &corev1.Pod{}
 	if err := cli.Get(ctx, key, pod); err != nil {
 		return fmt.Errorf("read Pod for startup health: %w", err)
@@ -140,7 +141,7 @@ func WaitForStartupHealth(ctx context.Context, box *agentsv1alpha1.Sandbox, cli 
 			body, err := fs.ReadFile(ctx, ReadFileRequest{FilePath: utils.SandboxEnvClaimDir + "/.health_receipt", Username: defaultRuntimeFilesUsername,
 				AuthUser: defaultRuntimeFilesUsername, Timeout: 5 * time.Second, MaxBytes: int64(len(challenge))})
 			if err == nil && string(body) == challenge {
-				return recordStartupState(ctx, box, cli, &containerID)
+				return recordStartupState(ctx, box, cli, &containerID, live)
 			}
 			if err != nil && !errors.Is(err, ErrRuntimePathNotFound) && !errors.Is(err, ErrRuntimeFileTooLarge) {
 				var apiErr *APIError
