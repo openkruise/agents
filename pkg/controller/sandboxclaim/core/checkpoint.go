@@ -143,7 +143,9 @@ func (c *commonControl) observeCheckpointClaimReplicas(ctx context.Context, args
 		box := &boxes[i]
 		ResourceVersionExpectations.Observe(box)
 		checkpointClaimCreateExpectations.ObserveScale(claimKey, expectations.Create, box.Name)
-		if box.DeletionTimestamp.IsZero() && !box.Spec.Paused && box.Status.Phase == agentsv1alpha1.SandboxRunning && utils.IsSandboxReady(box) {
+		deferred := box.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred
+		ready := utils.IsSandboxReady(box)
+		if box.DeletionTimestamp.IsZero() && !box.Spec.Paused && box.Status.Phase == agentsv1alpha1.SandboxRunning && (ready || deferred && box.Status.PodInfo.PodUID != "") {
 			if box.Annotations[agentsv1alpha1.AnnotationClaimTime] == "" {
 				if isClaimTimeout(claim, args.NewStatus) {
 					continue
@@ -168,6 +170,11 @@ func (c *commonControl) observeCheckpointClaimReplicas(ctx context.Context, args
 				if err != nil {
 					return "", fmt.Errorf("initialize checkpoint claim replica %s: %w", box.Name, err)
 				}
+			}
+			if deferred && !ready {
+				// The attempt can release the Ready gate, but only a subsequent
+				// observation can count the restored replica as delivered.
+				continue
 			}
 			if args.NewStatus.ClaimedReplicas < desired {
 				args.NewStatus.ClaimedReplicas++
@@ -263,6 +270,15 @@ func (c *commonControl) cleanupCheckpointClaimSandboxes(ctx context.Context, cla
 		if box.Annotations[agentsv1alpha1.AnnotationOwner] != claimKey || !box.DeletionTimestamp.IsZero() || box.Annotations[agentsv1alpha1.AnnotationClaimTime] != "" {
 			continue
 		}
+		if box.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred {
+			req, err := runtimeclient.GetInitRuntimeRequest(box)
+			if err != nil {
+				return NoRequeue(), err
+			}
+			if req != nil && (req.StartupDelivered || req.StartupAttempt == nil || req.StartupAttempt.PodUID != "") {
+				continue
+			}
+		}
 		if claim.Spec.ReserveFailedSandbox {
 			if box.Labels[agentsv1alpha1.LabelSandboxReservedFailed] == agentsv1alpha1.True {
 				continue
@@ -300,6 +316,32 @@ func (c *commonControl) cleanupCheckpointClaimSandboxes(ctx context.Context, cla
 }
 
 func (c *commonControl) initCheckpointClaimSandbox(ctx context.Context, box *agentsv1alpha1.Sandbox) error {
+	if box.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred {
+		// Do not wait for Sandbox Ready, which is gated by this delivery.
+		key := client.ObjectKeyFromObject(box)
+		if err := claimengine.ResumeDeferredClaim(ctx, box, claimengine.Options{RuntimeTLSBundle: c.runtimeTLSBundle}, c.cache,
+			func(ctx context.Context, current *agentsv1alpha1.Sandbox) (*runtimeconfig.CSIMountOptions, error) {
+				return runtimeclient.ResolveCSIMountFromAnnotation(ctx, current, c.Client, c.cache, c.storageRegistry)
+			}); err != nil {
+			return err
+		}
+		// Resume may have changed the annotation and its resourceVersion.
+		current := &agentsv1alpha1.Sandbox{}
+		if err := c.Get(ctx, key, current); err != nil {
+			return err
+		}
+		if current.UID != box.UID {
+			return fmt.Errorf("checkpoint claim Sandbox changed during Deferred startup")
+		}
+		request, err := runtimeclient.GetInitRuntimeRequest(current)
+		if err != nil {
+			return err
+		}
+		if request == nil || !request.StartupDelivered || request.StartupHealthPending {
+			return fmt.Errorf("checkpoint claim Deferred startup is not yet observed as delivered")
+		}
+		return c.recordCheckpointClaimTime(ctx, current)
+	}
 	initRuntime, err := runtimeclient.GetInitRuntimeRequest(box)
 	if err != nil {
 		return err
@@ -316,12 +358,17 @@ func (c *commonControl) initCheckpointClaimSandbox(ctx context.Context, box *age
 	if err := claimengine.RunClaimPostProcesses(ctx, sbx, claimengine.LockTypeUpdate, opts, c.cache, &claimengine.Metrics{}); err != nil {
 		return err
 	}
-	before := sbx.Sandbox.DeepCopy()
-	sbx.Annotations[agentsv1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
-	if err := c.Patch(ctx, sbx.Sandbox, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+	return c.recordCheckpointClaimTime(ctx, sbx.Sandbox)
+}
+
+func (c *commonControl) recordCheckpointClaimTime(ctx context.Context, box *agentsv1alpha1.Sandbox) error {
+	before := box.DeepCopy()
+	box = box.DeepCopy()
+	box.Annotations[agentsv1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
+	if err := c.Patch(ctx, box, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return err
 	}
-	ResourceVersionExpectations.Expect(sbx.Sandbox)
+	ResourceVersionExpectations.Expect(box)
 	return nil
 }
 
@@ -378,7 +425,11 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 		return nil, fmt.Errorf("%w: checkpoint clones with a runtime cannot skip new identity initialization", ErrInvalidClaimSpec)
 	}
 	if hasRuntime {
-		raw, err := json.Marshal(runtimeconfig.InitRuntimeOptions{EnvVars: request.EnvVars, AccessToken: token}) // #nosec G117 -- the init annotation is the designated persistence for the runtime access token
+		init := runtimeconfig.InitRuntimeOptions{EnvVars: request.EnvVars, AccessToken: token}
+		if spec.StartupMode == agentsv1alpha1.StartupModeDeferred {
+			init.StartupAttempt = &runtimeconfig.StartupAttempt{}
+		}
+		raw, err := json.Marshal(init) // #nosec G117 -- the init annotation is the designated persistence for the runtime access token
 		if err != nil {
 			return nil, fmt.Errorf("encode clone init request: %w", err)
 		}

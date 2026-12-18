@@ -492,18 +492,29 @@ func (c *Cache) CountActiveSandboxes(ctx context.Context, opts ListSandboxesOpti
 		if utils.IsReservedFailedSandbox(list.Items[i].Labels) {
 			continue
 		}
-		// Count the instances the claim controller must not replace: one still
-		// coming up (creating), one already serving (running, paused) and the
-		// unclaimed pool stock (available) hold their slot; one past its shutdown
-		// deadline (expired) or a terminal one (dead) leaves it to be refilled.
-		// A claimed instance already running but not ready is provisioning and
-		// does not hold a slot, unlike a pending one, which is creating.
-		switch state, _ := utils.GetSandboxState(&list.Items[i]); state {
-		case sandboxstate.Creating, sandboxstate.Available, sandboxstate.Running, sandboxstate.Paused:
+		if CountsAsActiveSandbox(&list.Items[i]) {
 			cnt++
 		}
 	}
 	return cnt, nil
+}
+
+// CountsAsActiveSandbox reports whether an instance holds a slot the claim
+// controller must not replace: one still coming up (creating), one already
+// serving (running, paused) and the unclaimed pool stock (available). One past
+// its shutdown deadline (expired) or a terminal one (dead) leaves it to be
+// refilled. A claimed instance already running but not ready is provisioning
+// and does not hold a slot, unlike a pending one, which is creating.
+func CountsAsActiveSandbox(box *agentsv1alpha1.Sandbox) bool {
+	if utils.IsReservedFailedSandbox(box.Labels) {
+		return false
+	}
+	state, _ := utils.GetSandboxState(box)
+	switch state {
+	case sandboxstate.Creating, sandboxstate.Available, sandboxstate.Running, sandboxstate.Paused:
+		return true
+	}
+	return false
 }
 
 func (c *Cache) ListLiveSandboxesByOwner(ctx context.Context, owner string) ([]*agentsv1alpha1.Sandbox, error) {

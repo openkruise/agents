@@ -79,6 +79,23 @@ func newTestRecycleControl(t *testing.T, objs []client.Object, recycler SandboxR
 	return control, fakeClient
 }
 
+func TestDeferredSandboxCannotReturnPreviousDeliveryToPool(t *testing.T) {
+	pool := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default", UID: "pool-uid"}}
+	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: pool.Namespace, UID: "sandbox-uid",
+		Labels:      map[string]string{agentsv1alpha1.LabelSandboxPool: pool.Name, agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
+		Annotations: map[string]string{agentsv1alpha1.AnnotationInitRuntimeRequest: `{"command":["claim-A"],"startupDelivered":true}`}},
+		Spec: agentsv1alpha1.SandboxSpec{StartupMode: agentsv1alpha1.StartupModeDeferred}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: box.Name, Namespace: box.Namespace, UID: "pod-uid"}, Status: corev1.PodStatus{
+		Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+	}}
+	control, cli := newTestRecycleControl(t, []client.Object{box, pool, pod}, nil, 0, 0)
+	status := &agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRecycling}
+	_, err := control.ensureSandboxRecycled(t.Context(), EnsureFuncArgs{Box: box, Pod: pod, NewStatus: status})
+	require.NoError(t, err)
+	assert.True(t, apierrors.IsNotFound(cli.Get(t.Context(), client.ObjectKeyFromObject(box), &agentsv1alpha1.Sandbox{})),
+		"the old Sandbox must be removed, not returned to stock for claim B")
+}
+
 func TestEnsureSandboxRecycled(t *testing.T) {
 	fixedShutdownTime := metav1.NewTime(time.Now().Add(3 * time.Minute).Truncate(time.Second))
 	laterClaimShutdownTime := metav1.NewTime(time.Now().Add(2 * time.Hour).Truncate(time.Second))

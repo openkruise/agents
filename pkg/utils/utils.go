@@ -74,6 +74,13 @@ func GetSandboxCondition(status *agentsv1alpha1.SandboxStatus, condType string) 
 	return nil
 }
 
+// IsClaimedDeferredSandbox reports whether the Sandbox snapshot is a claimed
+// Deferred instance. Readiness and startup delivery are separate checks.
+func IsClaimedDeferredSandbox(box *agentsv1alpha1.Sandbox) bool {
+	return box != nil && box.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred &&
+		box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] == agentsv1alpha1.True
+}
+
 // IsSandboxStartupFailureReason reports whether a Sandbox Ready condition
 // reason represents a startup failure, definitive or potentially transient.
 // The SandboxSet startup budget counts these against its availability

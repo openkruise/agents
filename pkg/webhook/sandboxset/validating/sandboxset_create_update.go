@@ -42,13 +42,16 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
+	"github.com/openkruise/agents/pkg/utils/sidecarutils"
 	webhookutils "github.com/openkruise/agents/pkg/webhook/utils"
 )
 
 type SandboxSetValidatingHandler struct {
-	Client  client.Client
-	Decoder admission.Decoder
+	Client    client.Client
+	APIReader client.Reader
+	Decoder   admission.Decoder
 }
 
 // +kubebuilder:webhook:path=/validate-sandboxset,mutating=false,failurePolicy=fail,sideEffects=None,admissionReviewVersions=v1;v1beta1,groups=agents.kruise.io,resources=sandboxsets,verbs=create;update,versions=v1alpha1,name=v-sbs.kb.io
@@ -70,6 +73,16 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 	var errList field.ErrorList
 	errList = append(errList, validateSandboxSetMetadata(obj.ObjectMeta, field.NewPath("metadata"))...)
 	errList = append(errList, validateSandboxSetSpec(obj.Spec, field.NewPath("spec"))...)
+	templateRefChanged := true
+	startupInputsChanged := req.Operation == admissionv1.Create
+	if req.Operation == admissionv1.Update {
+		old := &agentsv1alpha1.SandboxSet{}
+		if err := h.Decoder.DecodeRaw(req.OldObject, old); err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+		templateRefChanged = !equality.Semantic.DeepEqual(old.Spec.TemplateRef, obj.Spec.TemplateRef)
+		startupInputsChanged = templateRefChanged || old.Spec.StartupMode != obj.Spec.StartupMode || !equality.Semantic.DeepEqual(old.Spec.Runtimes, obj.Spec.Runtimes)
+	}
 	if len(errList) > 0 {
 		return admission.Errored(http.StatusUnprocessableEntity, errList.ToAggregate())
 	}
@@ -88,34 +101,67 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 			return admission.Errored(http.StatusConflict, fmt.Errorf("name %q is occupied by template Builds", obj.Name))
 		}
 	}
-	// Only guard binding changes: an already-bound pool must stay manageable
-	// (scaling, relabeling) while its referenced Version is terminating or
-	// temporarily not Ready. The /scale subresource bypasses this webhook, so
-	// the controller-side validateTemplateRef is the steady-state backstop.
-	templateRefChanged := true
-	if req.Operation == admissionv1.Update {
-		old := &agentsv1alpha1.SandboxSet{}
-		if err := h.Decoder.DecodeRaw(req.OldObject, old); err != nil {
-			return admission.Errored(http.StatusBadRequest, err)
-		}
-		templateRefChanged = !equality.Semantic.DeepEqual(old.Spec.TemplateRef, obj.Spec.TemplateRef)
+	checkDeferred := startupInputsChanged && obj.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred && obj.Spec.Template == nil
+	return h.validateReferencedTemplate(ctx, obj, checkDeferred, templateRefChanged)
+}
+
+func (h *SandboxSetValidatingHandler) validateReferencedTemplate(ctx context.Context, obj *agentsv1alpha1.SandboxSet, checkDeferred, checkBinding bool) admission.Response {
+	// Unrelated updates must not depend on an already-bound template still existing.
+	if obj.Spec.TemplateRef == nil || (!checkDeferred && !checkBinding) {
+		return admission.Allowed("")
 	}
-	if obj.Spec.TemplateRef != nil && templateRefChanged {
-		template := &agentsv1alpha1.SandboxTemplate{}
-		err := h.Client.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: obj.Spec.TemplateRef.Name}, template)
-		if err == nil {
-			if sandboxtemplate.IsBuildVersion(template) {
-				if template.DeletionTimestamp != nil || !sandboxtemplate.IsStaticReady(template) {
-					return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(field.NewPath("spec", "templateRef"), "only Ready static Versions can be referenced"))
-				}
-			} else if template.DeletionTimestamp != nil {
-				return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(field.NewPath("spec", "templateRef"), "referenced template is being deleted"))
-			}
-		} else if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
+	template := &agentsv1alpha1.SandboxTemplate{}
+	key := client.ObjectKey{Namespace: obj.Namespace, Name: obj.Spec.TemplateRef.Name}
+	var err error
+	if checkDeferred && h.APIReader != nil {
+		// Validating Deferred startup requires the template contents. A newly
+		// created template may not have reached the cache yet.
+		err = utils.GetFromInformerOrApiServer(ctx, template, key, h.Client, h.APIReader)
+	} else {
+		// Preserve the cache-only behavior of the ordinary binding guard.
+		err = h.Client.Get(ctx, key, template)
+	}
+	refPath := field.NewPath("spec", "templateRef")
+	if err != nil {
+		switch {
+		case !checkDeferred && (apierrors.IsNotFound(err) || meta.IsNoMatchError(err)):
+			return admission.Allowed("")
+		case apierrors.IsNotFound(err):
+			return admission.Errored(http.StatusUnprocessableEntity, field.Invalid(refPath, key.Name, err.Error()))
+		default:
 			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("read referenced template: %w", err))
 		}
 	}
+	if checkDeferred {
+		if errs := validateReferencedDeferredStartup(obj, template, refPath); len(errs) > 0 {
+			return admission.Errored(http.StatusUnprocessableEntity, errs.ToAggregate())
+		}
+	}
+	if checkBinding {
+		// An existing binding can still be managed while its Version is not
+		// Ready or is being deleted. Only apply this guard to new bindings;
+		// controller validation is the steady-state backstop for /scale.
+		if sandboxtemplate.IsBuildVersion(template) {
+			if template.DeletionTimestamp != nil || !sandboxtemplate.IsStaticReady(template) {
+				return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(refPath, "only Ready static Versions can be referenced"))
+			}
+		} else if template.DeletionTimestamp != nil {
+			return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(refPath, "referenced template is being deleted"))
+		}
+	}
 	return admission.Allowed("")
+}
+
+func validateReferencedDeferredStartup(obj *agentsv1alpha1.SandboxSet, template *agentsv1alpha1.SandboxTemplate, refPath *field.Path) field.ErrorList {
+	errs := sidecarutils.ValidateDeferredStartup(obj.Spec.StartupMode, obj.Spec.Runtimes, template.Spec.Template, field.NewPath("spec"))
+	for _, err := range errs {
+		// Referenced template fields are not present in the admitted pool.
+		if err.Field == "spec.template" || strings.HasPrefix(err.Field, "spec.template.") {
+			err.Detail = fmt.Sprintf("referenced SandboxTemplate %s/%s, field %s: %s", template.Namespace, template.Name, err.Field, err.Detail)
+			err.Field = refPath.String()
+		}
+	}
+	return errs
 }
 
 func validateSandboxSetMetadata(metadata metav1.ObjectMeta, fldPath *field.Path) field.ErrorList {
@@ -152,6 +198,7 @@ func validateSandboxSetSpec(spec agentsv1alpha1.SandboxSetSpec, fldPath *field.P
 	}
 
 	if spec.EmbeddedSandboxTemplate.Template != nil {
+		errList = append(errList, sidecarutils.ValidateDeferredStartup(spec.StartupMode, spec.Runtimes, spec.Template, fldPath)...)
 		errList = append(errList, validateLabelsAndAnnotations(spec.Template.ObjectMeta, fldPath.Child("template"))...)
 		errList = append(errList, validateSandboxSetPodTemplateSpec(spec, fldPath)...)
 	}

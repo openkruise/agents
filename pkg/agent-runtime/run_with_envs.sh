@@ -16,14 +16,14 @@
 #
 # Environment (injected by the controller):
 #   SANDBOX_ENV_DIR  directory holding env.sh + .env_ready (default /mnt/envd/claim)
-#   SANDBOX_POD_UID  pod UID (downward API); the readiness signal must carry the
-#                    same value or it is ignored (generation check)
+#   SANDBOX_UID      stable Sandbox UID; the readiness signal must match it
+#   SANDBOX_POD_UID  legacy input used when SANDBOX_UID is not set
 #
 # File protocol (written by the claim-time delivery channel):
 #   $SANDBOX_ENV_DIR/env.sh      `export KEY='value'` lines
 #   $SANDBOX_ENV_DIR/cmd.sh      optional claim command (`exec -- 'arg0' ...`),
 #                                sourced after env.sh in main-command mode
-#   $SANDBOX_ENV_DIR/.env_ready  readiness signal, content = pod UID
+#   $SANDBOX_ENV_DIR/.env_ready  readiness signal, content = Sandbox UID
 #
 # Probe mode semantics: before the signal arrives, probe commands succeed
 # immediately so a pre-warmed (not yet claimed) pod passes its kubelet probes
@@ -40,8 +40,12 @@ _rwe_env_dir="${SANDBOX_ENV_DIR:-/mnt/envd/claim}"
 _rwe_env_script="$_rwe_env_dir/env.sh"
 _rwe_cmd_script="$_rwe_env_dir/cmd.sh"
 _rwe_env_ready="$_rwe_env_dir/.env_ready"
-_rwe_pod_uid="${SANDBOX_POD_UID:-}"
+_rwe_sandbox_uid="${SANDBOX_UID:-${SANDBOX_POD_UID:-}}"
 _rwe_probe=false
+_rwe_health_mode=""
+_rwe_health_uid="${SANDBOX_STARTUP_HEALTH_POD_UID:-}"
+_rwe_health_request="$_rwe_env_dir/.health_request"
+_rwe_health_receipt="$_rwe_env_dir/.health_receipt"
 
 _rwe_usage() {
     echo "Usage: run_with_envs.sh [--probe] -- <cmd> [args...]"
@@ -54,6 +58,10 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --probe)
             _rwe_probe=true
+            shift
+            ;;
+        --report-health|--report-health-once)
+            _rwe_health_mode="$1"
             shift
             ;;
         --)
@@ -72,14 +80,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# _rwe_signal_ready reports whether the readiness signal for THIS pod generation
-# is present: the file must exist and — when the generation uid is injected —
-# its content must match SANDBOX_POD_UID. A stale signal from another
-# generation is treated as not ready.
+# The readiness file belongs to this Sandbox, not the Pod that first ran it.
 _rwe_signal_ready() {
     [ -f "$_rwe_env_ready" ] || return 1
-    if [ -n "$_rwe_pod_uid" ]; then
-        [ "$(cat "$_rwe_env_ready" 2>/dev/null)" = "$_rwe_pod_uid" ] || return 1
+    if [ -n "$_rwe_sandbox_uid" ]; then
+        [ "$(cat "$_rwe_env_ready" 2>/dev/null)" = "$_rwe_sandbox_uid" ] || return 1
     fi
     return 0
 }
@@ -114,6 +119,29 @@ if [ "$_rwe_probe" = "true" ]; then
     # Probe mode: keep the pre-warmed pod healthy before the claim. The real
     # probe command only runs once the env for the current generation is ready.
     _rwe_signal_ready || exit 0
+    if [ -n "$_rwe_health_mode" ]; then
+        # Capture the challenge before running the real probe. A previous
+        # check (including prewarming) cannot acknowledge a newer request.
+        _rwe_challenge="$(cat -- "$_rwe_health_request" 2>/dev/null)"
+        if [[ -n "$_rwe_health_uid" && "$_rwe_challenge" == "$_rwe_health_uid:"* && "${_rwe_challenge#*:}" =~ ^[a-f0-9-]{36}$ ]]; then
+            if [ "$_rwe_health_mode" = "--report-health-once" ] && [ "$(cat -- "$_rwe_health_receipt" 2>/dev/null)" = "$_rwe_challenge" ]; then
+                exit 0
+            fi
+            if ( _rwe_source_env && exec -- "$@" ); then
+                # A complete exact match is the only accepted receipt. Write
+                # atomically so a dying probe cannot leave a success receipt.
+                _rwe_tmp="$(mktemp "$_rwe_env_dir/.health-receipt-XXXXXXXX")" || exit 1
+                if ! printf '%s' "$_rwe_challenge" > "$_rwe_tmp" || [ -d "$_rwe_health_receipt" ] || ! mv -f -- "$_rwe_tmp" "$_rwe_health_receipt"; then
+                    rm -f -- "$_rwe_tmp"
+                    exit 1
+                fi
+                exit 0
+            fi
+            exit 1
+        fi
+        # The startup fallback is only active when a delivery requests it.
+        [ "$_rwe_health_mode" != "--report-health-once" ] || exit 0
+    fi
     _rwe_source_env || exit 1
     exec -- "$@"
 fi
@@ -130,7 +158,7 @@ fi
 # exec resets the traps, so the app keeps default signal handling.
 trap 'exit 143' TERM
 trap 'exit 130' INT
-echo "[run-with-envs] waiting for claim-time env (dir=$_rwe_env_dir, podUID=${_rwe_pod_uid:-unset}) ..."
+echo "[run-with-envs] waiting for claim-time env (dir=$_rwe_env_dir, sandboxUID=${_rwe_sandbox_uid:-unset}) ..."
 while ! _rwe_signal_ready; do
     sleep 1 &
     wait $!

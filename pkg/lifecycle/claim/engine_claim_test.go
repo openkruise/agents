@@ -112,6 +112,47 @@ func newClaimTestInfra(t *testing.T) (*claimTestInfra, client.Client) {
 	return &claimTestInfra{Cache: c, stop: c.Stop}, fc
 }
 
+func TestClaimStartupPersistence(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		mode    v1alpha1.StartupMode
+		data    runtimeconfig.StartupData
+		init    bool
+		wantErr bool
+	}{
+		{name: "command and env survive skipped init", mode: v1alpha1.StartupModeDeferred, data: runtimeconfig.StartupData{Command: []string{"printf", "claim"}, EnvVars: map[string]string{"VALUE": "claim"}}},
+		{name: "empty claim has a durable replay record", mode: v1alpha1.StartupModeDeferred},
+		{name: "env with init", mode: v1alpha1.StartupModeDeferred, init: true, data: runtimeconfig.StartupData{EnvVars: map[string]string{"VALUE": "claim"}}},
+		{name: "Immediate command fails", data: runtimeconfig.StartupData{Command: []string{"true"}}, wantErr: true},
+		{name: "invalid input fails before claim mutation", mode: v1alpha1.StartupModeDeferred, data: runtimeconfig.StartupData{EnvVars: map[string]string{"UID": "1"}}, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			box := &Sandbox{Sandbox: &v1alpha1.Sandbox{Spec: v1alpha1.SandboxSpec{StartupMode: tt.mode,
+				EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Command: []string{"sleep", "infinity"}}}}}},
+			}}}
+			original := box.Sandbox.DeepCopy()
+			opts := Options{InitRuntime: &runtimeconfig.InitRuntimeOptions{
+				EnvVars: tt.data.EnvVars, Command: tt.data.Command, SkipInit: !tt.init,
+			}}
+			err := modifyPickedSandbox(box, LockTypeUpdate, opts)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Equal(t, original, box.Sandbox)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, original.Spec.Template, box.Spec.Template)
+			record, err := runtime.GetInitRuntimeRequest(box.Sandbox)
+			require.NoError(t, err)
+			require.NotNil(t, record)
+			assert.Equal(t, tt.data.Command, record.Command)
+			assert.Equal(t, tt.data.EnvVars, record.EnvVars)
+			assert.Equal(t, !tt.init, record.SkipInit)
+			assert.Equal(t, v1alpha1.True, box.Labels[v1alpha1.LabelSandboxIsClaimed])
+		})
+	}
+}
+
 func TestClearFailedSandboxIgnoresNilSandbox(t *testing.T) {
 	// The old reserveFailedSandbox rejected a non-*Sandbox interface value with
 	// "unsupported sandbox type". The neutral engine takes a concrete *Sandbox,
@@ -1428,6 +1469,39 @@ func TestPickAnAvailableSandbox_CandidateCompatibilityUsesCandidateSpec(t *testi
 		require.NoError(t, err)
 		assert.Equal(t, LockTypeCreate, lockType)
 		assert.NotEqual(t, candidate.Name, sbx.GetName())
+	})
+
+	t.Run("command excludes Immediate ready and speculative stock", func(t *testing.T) {
+		testInfra, c := setup(t)
+		poolKey := client.ObjectKey{Namespace: "default", Name: template}
+		pool := &v1alpha1.SandboxSet{}
+		require.NoError(t, c.Get(t.Context(), poolKey, pool))
+		pool.Spec.StartupMode = v1alpha1.StartupModeDeferred
+		require.NoError(t, c.Update(t.Context(), pool))
+		require.Eventually(t, func() bool {
+			p, err := testInfra.Cache.PickSandboxSet(t.Context(), infracache.PickSandboxSetOptions{Namespace: "default", Name: template})
+			return err == nil && p.Spec.StartupMode == v1alpha1.StartupModeDeferred
+		}, time.Second, 5*time.Millisecond)
+		ready := newCandidate("old-ready", oldRevision, "512Mi")
+		creating := newCandidate("old-creating", oldRevision, "512Mi")
+		creating.Status.Phase = v1alpha1.SandboxPending
+		creating.Status.Conditions = nil
+		CreateSandboxWithStatus(t, c, ready)
+		CreateSandboxWithStatus(t, c, creating)
+		waitPool(t, testInfra, 2)
+		opts, err := ValidateAndInitClaimOptions(Options{Namespace: "default", User: "test-user", Template: template,
+			CreateOnNoStock: true, SpeculateCreatingDuration: time.Nanosecond,
+			InitRuntime: &runtimeconfig.InitRuntimeOptions{SkipInit: true, Command: []string{"app"}}})
+		require.NoError(t, err)
+		sbx, method, err := pickAnAvailableSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache)
+		require.NoError(t, err)
+		assert.Equal(t, LockTypeCreate, method)
+		assert.Equal(t, v1alpha1.StartupModeDeferred, sbx.Spec.StartupMode)
+		opts.InitRuntime = nil
+		sbx, method, err = pickAnAvailableSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache)
+		require.NoError(t, err)
+		assert.Equal(t, LockTypeUpdate, method)
+		assert.Equal(t, ready.Name, sbx.Name)
 	})
 
 	t.Run("same-name probe replacement stays within the exact limit", func(t *testing.T) {

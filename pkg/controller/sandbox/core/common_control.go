@@ -36,6 +36,7 @@ import (
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
+	utilruntime "github.com/openkruise/agents/pkg/utils/runtime"
 )
 
 const CommonControlName = "common"
@@ -182,7 +183,14 @@ func (r *commonControl) EnsureSandboxRunning(ctx context.Context, args EnsureFun
 	r.syncStatusFromPod(pod, newStatus, true)
 	if pod.Status.Phase == corev1.PodRunning {
 		newStatus.Phase = agentsv1alpha1.SandboxRunning
-		return 0, nil
+		if ready := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady)); ready != nil && ready.Status == metav1.ConditionTrue && utils.IsClaimedDeferredSandbox(box) {
+			_, err := syncDeferredRuntimeInitialization(box, pod, newStatus)
+			setNotReadyIfRuntimeInitializationPending(newStatus)
+			if err != nil {
+				return 0, err
+			}
+			return 0, fenceDeferredStartupHealth(box, newStatus)
+		}
 	}
 
 	return 0, nil
@@ -197,9 +205,32 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 		return 0, nil
 	}
 
-	// If RuntimeInitialized is pending (set during resume), wait for Pod Ready then run Initialize.
-	initCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
-	if initCond != nil && initCond.Status != metav1.ConditionTrue {
+	claimedDeferred := utils.IsClaimedDeferredSandbox(box)
+	if claimedDeferred {
+		r.syncStatusFromPod(pod, newStatus, false)
+	}
+	initialDelivery, err := syncDeferredRuntimeInitialization(box, pod, newStatus)
+	// Withhold Ready before any early return, including an in-place update
+	// still in progress. Initialization must also gate post-resume hooks.
+	initializationPending := setNotReadyIfRuntimeInitializationPending(newStatus)
+	if err != nil {
+		return 0, err
+	}
+	// Claim-time image/resize changes must progress even when the application
+	// has not been released. Leave replay and post-resume ordering unchanged.
+	handleInplace := !RequiresUpgrade(box)
+	if handleInplace && initialDelivery {
+		if done, err := r.handleInplaceUpdateSandbox(ctx, args); err != nil || !done {
+			return 0, err
+		}
+	}
+
+	if initializationPending {
+		// Non-Deferred initialization must also target the current Pod, not
+		// the identity retained from before resume.
+		if !claimedDeferred {
+			r.syncStatusFromPod(pod, newStatus, false)
+		}
 		pCond := utils.GetPodCondition(&pod.Status, corev1.PodReady)
 		if pCond == nil || pCond.Status != corev1.ConditionTrue {
 			klog.FromContext(ctx).Info("Waiting for pod ready before initialization", "sandbox", klog.KObj(box))
@@ -210,8 +241,12 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerAgentRuntimeInit)
 		err := r.initializer.Initialize(ctx, box, newStatus)
 		tracing.EndSpan(ctx, span, err)
+		pending := setNotReadyIfRuntimeInitializationPending(newStatus)
 		if err != nil {
 			return 0, err
+		}
+		if pending {
+			return time.Second, nil
 		}
 	}
 
@@ -234,7 +269,7 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	}
 
 	// Policies outside the full upgrade lifecycle reconcile in-place updates directly.
-	if !RequiresUpgrade(box) {
+	if handleInplace && !initialDelivery {
 		done, err := r.handleInplaceUpdateSandbox(ctx, args)
 		if err != nil {
 			return 0, err
@@ -253,7 +288,71 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	}
 
 	r.syncStatusFromPod(pod, newStatus, true)
-	return 0, nil
+	return 0, fenceDeferredStartupHealth(box, newStatus)
+}
+
+// fenceDeferredStartupHealth withholds successful delivery accounting without
+// asking the lifecycle initializer to replay an already-published startup.
+func fenceDeferredStartupHealth(box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus) error {
+	if !utils.IsClaimedDeferredSandbox(box) {
+		return nil
+	}
+	request, err := utilruntime.GetInitRuntimeRequest(box)
+	if err == nil && request != nil && request.StartupHealthPending {
+		utils.SetSandboxCondition(status, metav1.Condition{
+			Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse,
+			Reason: "StartupHealthPending", Message: "Waiting for post-publication application health", LastTransitionTime: metav1.Now(),
+		})
+	}
+	return err
+}
+
+// syncDeferredRuntimeInitialization records incomplete startup for the current
+// Pod. Its result identifies an unfinished initial delivery rather than replay.
+func syncDeferredRuntimeInitialization(box *agentsv1alpha1.Sandbox, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) (bool, error) {
+	if !utils.IsClaimedDeferredSandbox(box) {
+		return false, nil
+	}
+	request, err := utilruntime.GetInitRuntimeRequest(box)
+	if err == nil && request == nil {
+		err = fmt.Errorf("claimed Deferred sandbox has no recorded startup data")
+	}
+	if err != nil {
+		utils.SetSandboxCondition(status, metav1.Condition{
+			Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
+			Reason:  agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed,
+			Message: utils.TruncateConditionMessage(fmt.Sprintf("Runtime initialization failed: %v", err)), LastTransitionTime: metav1.Now(),
+		})
+		return false, err
+	}
+	if request.StartupDelivered && request.StartupPodUID == string(pod.UID) {
+		return false, nil
+	}
+	if condition := utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized)); condition == nil || condition.Status == metav1.ConditionTrue {
+		utils.SetSandboxCondition(status, metav1.Condition{
+			Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
+			Reason:  agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+			Message: "Waiting for deferred startup delivery to the current pod", LastTransitionTime: metav1.Now(),
+		})
+	}
+	return !request.StartupDelivered, nil
+}
+
+// setNotReadyIfRuntimeInitializationPending withholds Ready, preserving the
+// initialization reason and message, and reports whether it did so.
+func setNotReadyIfRuntimeInitializationPending(newStatus *agentsv1alpha1.SandboxStatus) bool {
+	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+	if cond == nil || cond.Status == metav1.ConditionTrue {
+		return false
+	}
+	utils.SetSandboxCondition(newStatus, metav1.Condition{
+		Type:               string(agentsv1alpha1.SandboxConditionReady),
+		Status:             metav1.ConditionFalse,
+		Reason:             cond.Reason,
+		Message:            cond.Message,
+		LastTransitionTime: metav1.Now(),
+	})
+	return true
 }
 
 // defaultSyncStatusFromPod is the default implementation of syncStatusFromPod.

@@ -90,7 +90,7 @@ func ValidateAndInitClaimOptions(opts Options) (Options, error) {
 	}
 	if opts.CSIMount != nil {
 		// for csi mount, init runtime is required
-		if opts.InitRuntime == nil {
+		if opts.InitRuntime == nil || opts.InitRuntime.SkipInit {
 			return Options{}, fmt.Errorf("init runtime is required when csi mount is specified")
 		}
 		if err := EnforceCSIMountLimit(opts.CSIMount); err != nil {
@@ -236,9 +236,13 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 
 	var pickedSandboxKey string
 	var lockString string
+	startupPublished := false
 	defer func() {
 		freeWorkerOnce()
-		err = ClearFailedSandbox(ctx, claimed, err, opts.ReserveFailedSandboxFor, opts.Admission, lockString)
+		// Never clean up a Sandbox once Deferred startup was published or may have been published.
+		if !runtime.StartupPublicationMayHaveSucceeded(startupPublished, err) {
+			err = ClearFailedSandbox(ctx, claimed, err, opts.ReserveFailedSandboxFor, opts.Admission, lockString)
+		}
 		if err != nil {
 			key := pickedSandboxKey
 			if claimed == nil {
@@ -326,8 +330,9 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	}()
 	freeWorkerOnce() // free worker early
 
-	// Step 3: Built-in post processes. The locked sandbox must be always returned to be cleared properly.
-	err = RunClaimPostProcesses(ctx, sbx, lockType, opts, cache, &metrics)
+	// Step 3: Built-in post processes. Return the locked sandbox for cleanup
+	// unless Deferred startup has already been published successfully.
+	startupPublished, err = runClaimPostProcesses(ctx, sbx, lockType, opts, cache, &metrics)
 	return
 }
 
@@ -391,9 +396,17 @@ func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opt
 
 func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType, opts Options,
 	cache infracache.Provider, metrics *Metrics) error {
+	_, err := runClaimPostProcesses(ctx, sbx, lockType, opts, cache, metrics)
+	return err
+}
+
+func runClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType, opts Options,
+	cache infracache.Provider, metrics *Metrics) (bool, error) {
 	log := klog.FromContext(ctx)
 
-	if lockType == LockTypeCreate || lockType == LockTypeSpeculate || opts.InplaceUpdate != nil {
+	deferred := sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred
+	readyDeadline := time.Now().Add(opts.WaitReadyTimeout)
+	if lockType == LockTypeCreate || lockType == LockTypeSpeculate || opts.InplaceUpdate != nil || deferred {
 		log.Info("should wait for sandbox ready", "inplaceUpdate", opts.InplaceUpdate != nil)
 		var err error
 		var creation *SandboxCreationResult
@@ -405,9 +418,9 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 		if err != nil {
 			log.Error(err, "failed to wait for sandbox ready", "cost", metrics.WaitReady)
 			if wait.Interrupted(err) {
-				return err
+				return false, err
 			}
-			return RetriableError{Message: fmt.Sprintf("failed to wait for sandbox ready: %s", err), cause: err}
+			return false, RetriableError{Message: fmt.Sprintf("failed to wait for sandbox ready: %s", err), cause: err}
 		}
 		log.Info("sandbox is ready", "cost", metrics.WaitReady)
 	}
@@ -425,16 +438,27 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 	rtOpts, err := runtime.TransportOptionsFor(sbx.Sandbox, opts.RuntimeTLSBundle)
 	if err != nil {
 		log.Error(err, "failed to resolve runtime transport")
-		return err
+		return false, err
 	}
 
-	if opts.InitRuntime != nil {
-		log.Info("starting to init runtime", "hasAccessToken", opts.InitRuntime.AccessToken != "")
+	if deferred {
+		if err := runtime.SetStartupPreparation(ctx, sbx.Sandbox, cache.GetClient(), false); err != nil {
+			return false, err
+		}
+	}
+	if opts.InitRuntime != nil && !opts.InitRuntime.SkipInit {
+		log.Info("starting to init runtime", "reInit", opts.InitRuntime.ReInit, "skipRefresh", opts.InitRuntime.SkipRefresh,
+			"envCount", len(opts.InitRuntime.EnvVars), "commandArgCount", len(opts.InitRuntime.Command))
 		var err error
-		metrics.InitRuntime, err = runtime.InitRuntime(ctx, sbx.Sandbox, *opts.InitRuntime, sbx.RefreshFunc(), rtOpts...)
+		refresh := sbx.RefreshFunc()
+		if deferred {
+			// A retry must not silently switch to a replacement Pod.
+			refresh = nil
+		}
+		metrics.InitRuntime, err = runtime.InitRuntime(ctx, sbx.Sandbox, *opts.InitRuntime, refresh, rtOpts...)
 		if err != nil {
 			log.Error(err, "failed to init runtime")
-			return RetriableError{Message: fmt.Sprintf("failed to init runtime: %s", err)}
+			return false, RetriableError{Message: fmt.Sprintf("failed to init runtime: %s", err)}
 		}
 		metrics.Total += metrics.InitRuntime
 		log.Info("runtime inited", "cost", metrics.InitRuntime)
@@ -446,10 +470,10 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 	// retriable.
 	if err := externalhook.WaitForApproval(ctx, sbx.Sandbox); err != nil {
 		if errors.Is(err, externalhook.ErrMisconfigured) {
-			return fmt.Errorf("external webhook cannot run: %w", err)
+			return false, fmt.Errorf("external webhook cannot run: %w", err)
 		}
 		log.Error(err, "external webhook did not approve, claim blocked")
-		return RetriableError{Message: fmt.Sprintf("external webhook failed: %s", err)}
+		return false, RetriableError{Message: fmt.Sprintf("external webhook failed: %s", err)}
 	}
 
 	// TODO: these post-process steps (security token, access token, CSI mount)
@@ -468,7 +492,7 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 		// the /init handshake and the CSI mounts use.
 		metrics.SecurityToken, err = identity.ProcessSandboxToken(ctx, cache.GetClient(), sbx.Sandbox, rtOpts...)
 		if err != nil {
-			return RetriableError{Message: fmt.Sprintf("failed to process security token: %s", err)}
+			return false, RetriableError{Message: fmt.Sprintf("failed to process security token: %s", err)}
 		}
 		metrics.Total += metrics.SecurityToken
 	}
@@ -485,7 +509,7 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 		})
 		metrics.TrafficToken = time.Since(start)
 		if err != nil {
-			return RetriableError{Message: err.Error()}
+			return false, RetriableError{Message: err.Error()}
 		}
 		if accessResp != nil {
 			sbx.trafficToken = accessResp
@@ -499,13 +523,23 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 		metrics.CSIMount, err = TraceCSIMounts(ctx, sbx.Sandbox, *opts.CSIMount, rtOpts...)
 		if err != nil {
 			log.Error(err, "failed to perform csi mount")
-			return fmt.Errorf("failed to perform csi mount: %s", err)
+			return false, fmt.Errorf("failed to perform csi mount: %s", err)
 		}
 		metrics.Total += metrics.CSIMount
 		log.Info("csi mount completed", "cost", metrics.CSIMount)
 	}
 
-	return nil
+	if deferred {
+		if err := runtime.SetStartupPreparation(ctx, sbx.Sandbox, cache.GetClient(), true); err != nil {
+			return false, err
+		}
+		published, err := runtime.PublishStartupAndWaitForHealth(ctx, sbx.Sandbox, cache.GetClient(), cache.GetAPIReader(), readyDeadline, rtOpts...)
+		if err != nil && !runtime.StartupPublicationMayHaveSucceeded(published, err) && !wait.Interrupted(err) {
+			err = RetriableError{Message: fmt.Sprintf("failed to deliver startup data: %v", err), cause: err}
+		}
+		return published, err
+	}
+	return false, nil
 }
 
 // ClearFailedSandbox cleans up (or reserves) a failed sandbox according to
@@ -643,6 +677,9 @@ func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.M
 			if opts.SpeculateCreatingDuration == 0 || len(speculatingCandidates) >= cnt {
 				break
 			}
+		}
+		if opts.InitRuntime != nil && len(opts.InitRuntime.Command) > 0 && obj.Spec.StartupMode != v1alpha1.StartupModeDeferred {
+			continue
 		}
 		if !expectations.ResourceVersionExpectationSatisfied(obj) {
 			log.Info("skip out-dated sandbox cache", "sandbox", klog.KObj(obj))
@@ -1040,6 +1077,18 @@ func claimMethodForLock(lockType LockType) (string, error) {
 // modifyPickedSandbox applies the claim-time mutations to a sandbox returned by
 // pickAnAvailableSandbox. It must not be called directly.
 func modifyPickedSandbox(sbx *Sandbox, lockType LockType, opts Options) error {
+	data := runtimeconfig.StartupData{}
+	if opts.InitRuntime != nil {
+		data.EnvVars, data.Command = opts.InitRuntime.EnvVars, opts.InitRuntime.Command
+	}
+	if sbx.Spec.StartupMode != v1alpha1.StartupModeDeferred && len(data.Command) > 0 {
+		return NewError(CodeBadRequest, "claim command requires startupMode=Deferred")
+	}
+	if sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred {
+		if err := runtime.ValidateStartupData(data); err != nil {
+			return NewError(CodeBadRequest, "invalid startup data: %v", err)
+		}
+	}
 	claimMethod, err := claimMethodForLock(lockType)
 	if err != nil {
 		return err
@@ -1094,9 +1143,18 @@ func modifyPickedSandbox(sbx *Sandbox, lockType LockType, opts Options) error {
 	}
 	annotations[v1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
 
-	// record init config into annotation
-	if opts.InitRuntime != nil {
-		initRuntimeJSON, err := json.Marshal(opts.InitRuntime)
+	initRequest := opts.InitRuntime
+	if initRequest == nil && sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred {
+		initRequest = &runtimeconfig.InitRuntimeOptions{SkipInit: true, AccessToken: opts.AccessToken}
+	}
+	if initRequest != nil && sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred {
+		request := *initRequest
+		request.StartupAttempt = &runtimeconfig.StartupAttempt{}
+		initRequest = &request
+	}
+	if initRequest != nil && (!initRequest.SkipInit || sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred) {
+		// #nosec G117 -- Preserve the runtime token only in its existing replay annotation.
+		initRuntimeJSON, err := json.Marshal(initRequest)
 		if err != nil {
 			return fmt.Errorf("failed to marshal init runtime options: %w", err)
 		}
@@ -1270,9 +1328,24 @@ func WaitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout tim
 	}()
 	log.Info("waiting for sandbox ready", "timeout", waitReadyTimeout)
 	uid := string(sbx.UID)
-	err = cache.NewSandboxWaitReadyTask(ctx, sbx.Sandbox).Wait(waitReadyTimeout)
+	// Deferred startup delivery is itself a prerequisite for Sandbox Ready.
+	// Wait for the owned native Pod instead, or recovery would wait for the
+	// readiness condition that only its own delivery can unblock.
+	deferredPending := false
+	if utils.IsClaimedDeferredSandbox(sbx.Sandbox) {
+		request, readErr := runtime.GetInitRuntimeRequest(sbx.Sandbox)
+		if readErr != nil {
+			return cost, nil, readErr
+		}
+		deferredPending = request != nil && !request.StartupDelivered
+	}
+	if deferredPending {
+		err = waitForDeferredStartupPod(ctx, sbx, waitReadyTimeout, cache, observeCreation, false)
+	} else {
+		err = cache.NewSandboxWaitReadyTask(ctx, sbx.Sandbox).Wait(waitReadyTimeout)
+	}
 	if observeCreation && uid != "" {
-		if err == nil {
+		if err == nil && (!deferredPending || utils.IsSandboxReady(sbx.Sandbox)) {
 			// Preserve observed readiness even if subsequent refresh or delivery fails.
 			creation = &SandboxCreationResult{UID: uid, Namespace: sbx.Namespace, Ready: true}
 		}
@@ -1294,11 +1367,18 @@ func WaitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout tim
 		log.Error(err, "failed to wait for sandbox ready")
 		var waitErr *cacheutils.WaitNotSatisfiedError
 		if errors.As(err, &waitErr) {
-			if refreshErr := sbx.InplaceRefresh(ctx, true); refreshErr != nil {
-				log.Error(refreshErr, "failed to refresh sandbox for ready failure diagnosis")
+			if !deferredPending {
+				if refreshErr := sbx.InplaceRefresh(ctx, true); refreshErr != nil {
+					log.Error(refreshErr, "failed to refresh sandbox for ready failure diagnosis")
+				}
 			}
 			err = WrapError(CodeInternal, err, "%s (wait %s). Check the sandbox status before retrying", sandboxReadyFailureMessage(sbx.Sandbox), waitErr.Timeout)
 		}
+		return
+	}
+	// The native-Pod path already refreshed a private snapshot from the
+	// informer and synchronized its current Pod identity.
+	if deferredPending {
 		return
 	}
 	// Use deepcopy to avoid data race

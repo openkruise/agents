@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -62,7 +63,238 @@ import (
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/sidecarutils"
+	testutils "github.com/openkruise/agents/test/utils"
 )
+
+func TestEnsureClaimResumesInterruptedStartup(t *testing.T) {
+	for _, tt := range []struct {
+		name               string
+		fail, notReady     bool
+		readyStatusDelayed bool
+		poolDroppedProbe   bool
+	}{
+		{name: "successful recovery"}, {name: "delivery failure", fail: true}, {name: "temporary NotReady", notReady: true},
+		{name: "recovery holds the replica slot before Ready is persisted", readyStatusDelayed: true},
+		{name: "recovery does not revalidate against a pool that removed a probe", poolDroppedProbe: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			processServer := testutils.NewTestRuntimeServer(testutils.TestRuntimeServerOptions{
+				RunCommandImmediately: true,
+				RunCommandResult: runtimeclient.RunCommandResult{Exited: true,
+					Stdout: []string{"/mnt/envd/claim/.startup-TEST000000\n"}},
+			})
+			defer processServer.Close()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/files" {
+					processServer.Config.Handler.ServeHTTP(w, r)
+					return
+				}
+				if r.Method == http.MethodGet {
+					http.NotFound(w, r)
+					return
+				}
+				if tt.fail {
+					http.Error(w, "failed", http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			claim := &agentsv1alpha1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default", UID: "claim-uid"}, Spec: agentsv1alpha1.SandboxClaimSpec{SkipInitRuntime: true, WaitReadyTimeout: &metav1.Duration{Duration: 50 * time.Millisecond}}}
+			pool := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool"}, Spec: agentsv1alpha1.SandboxSetSpec{StartupMode: agentsv1alpha1.StartupModeDeferred}}
+			box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "owned", Namespace: "default", UID: "box-uid", Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True}, Annotations: map[string]string{
+				agentsv1alpha1.AnnotationOwner: string(claim.UID), agentsv1alpha1.AnnotationRuntimeURL: server.URL,
+				agentsv1alpha1.AnnotationRuntimeAccessToken: runtimeclient.AccessToken,
+				agentsv1alpha1.AnnotationInitRuntimeRequest: `{"skipInit":true}`,
+			}}, Spec: agentsv1alpha1.SandboxSpec{StartupMode: agentsv1alpha1.StartupModeDeferred}, Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning, PodInfo: agentsv1alpha1.PodInfo{PodUID: "pod-uid", PodIP: "127.0.0.1"}, Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}}}
+			if tt.notReady || tt.readyStatusDelayed {
+				box.Status.Conditions[0].Status = metav1.ConditionFalse
+				box.Status.Conditions[0].Reason = "StartupDeliveryPending"
+			}
+			if tt.poolDroppedProbe {
+				claim.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{Pause: &agentsv1alpha1.PausePolicy{
+					WhenProbedIdleState: &agentsv1alpha1.ProbedIdleStateRule{Probe: "Active"},
+				}}
+				box.Spec.AutoPausePolicy = claim.Spec.AutoPausePolicy.DeepCopy()
+				box.Spec.Probes = []agentsv1alpha1.Probe{{Name: "Active"}}
+				_, validationErr := (&commonControl{}).buildClaimOptions(t.Context(), claim, pool)
+				require.ErrorIs(t, validationErr, ErrInvalidClaimSpec)
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: box.Name, Namespace: box.Namespace, UID: box.Status.PodInfo.PodUID,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.GroupVersion.WithKind("Sandbox"))},
+			}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+			if tt.notReady {
+				pod.Status.Conditions[0].Status = corev1.ConditionFalse
+			}
+			spare := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "spare", Namespace: box.Namespace, UID: "spare-uid",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, agentsv1alpha1.SandboxSetControllerKind)},
+				Labels:          map[string]string{agentsv1alpha1.LabelSandboxPool: pool.Name, agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.False}},
+				Spec: box.Spec, Status: *box.Status.DeepCopy()}
+			spare.Status.Conditions[0].Status = metav1.ConditionTrue
+			provider, cli, err := cachetest.NewTestCache(t, box, pod, spare)
+			require.NoError(t, err)
+			control := NewCommonControl(cli, record.NewFakeRecorder(20), provider, nil).(*commonControl)
+			status := &agentsv1alpha1.SandboxClaimStatus{}
+			strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: pool, NewStatus: status})
+			if tt.fail || tt.notReady {
+				require.Error(t, err)
+				assert.Zero(t, status.ClaimedReplicas)
+				assert.False(t, strategy.Immediate)
+			} else {
+				require.NoError(t, err)
+				assert.Zero(t, status.ClaimedReplicas)
+				assert.False(t, strategy.Immediate)
+				assertOwned := func() *agentsv1alpha1.Sandbox {
+					owned, err := provider.ListSandboxes(t.Context(), cache.ListSandboxesOptions{User: string(claim.UID), Namespace: claim.Namespace})
+					require.NoError(t, err)
+					require.Len(t, owned, 1)
+					require.Equal(t, box.UID, owned[0].UID)
+					request, err := runtimeclient.GetInitRuntimeRequest(owned[0])
+					require.NoError(t, err)
+					require.True(t, request.StartupDelivered)
+					return owned[0]
+				}
+				stored := assertOwned()
+				if tt.readyStatusDelayed {
+					strategy, err = control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: pool, NewStatus: status})
+					require.NoError(t, err)
+					assert.Zero(t, status.ClaimedReplicas)
+					assert.False(t, strategy.Immediate)
+					stored = assertOwned().DeepCopy()
+					stored.Status.Conditions[0].Status = metav1.ConditionTrue
+					require.NoError(t, cli.Status().Update(t.Context(), stored))
+				}
+				strategy, err = control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: pool, NewStatus: status})
+				require.NoError(t, err)
+				assert.EqualValues(t, 1, status.ClaimedReplicas)
+				assert.True(t, strategy.Immediate)
+				assertOwned()
+			}
+		})
+	}
+}
+
+// ownershipSnapshotCache lets a test change ownership right after the
+// controller's first ownership read, as an informer would between two reads.
+type ownershipSnapshotCache struct {
+	cache.Provider
+	afterList func()
+	once      sync.Once
+}
+
+func (c *ownershipSnapshotCache) ListSandboxes(ctx context.Context, opts cache.ListSandboxesOptions) ([]*agentsv1alpha1.Sandbox, error) {
+	boxes, err := c.Provider.ListSandboxes(ctx, opts)
+	c.once.Do(c.afterList)
+	return boxes, err
+}
+
+func TestEnsureClaimClaimingCountsOwnershipFromRecoverySnapshot(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		replicas int32
+	}{
+		{name: "a Ready flip after the ownership read is not a deficit", replicas: 1},
+		{name: "a genuine deficit still proceeds to pick in the same pass", replicas: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			claim := &agentsv1alpha1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default", UID: "claim-uid"}, Spec: agentsv1alpha1.SandboxClaimSpec{
+				Replicas: ptr.To(tt.replicas), SkipInitRuntime: true, WaitReadyTimeout: &metav1.Duration{Duration: 50 * time.Millisecond},
+			}}
+			pool := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool"}, Spec: agentsv1alpha1.SandboxSetSpec{StartupMode: agentsv1alpha1.StartupModeDeferred}}
+			box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "owned", Namespace: "default", UID: "box-uid", Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True}, Annotations: map[string]string{
+				agentsv1alpha1.AnnotationOwner:              string(claim.UID),
+				agentsv1alpha1.AnnotationInitRuntimeRequest: `{"skipInit":true,"startupDelivered":true,"startupPodUID":"pod-uid"}`,
+			}}, Spec: agentsv1alpha1.SandboxSpec{StartupMode: agentsv1alpha1.StartupModeDeferred}, Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning, PodInfo: agentsv1alpha1.PodInfo{PodUID: "pod-uid"}, Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}}}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: box.Name, Namespace: box.Namespace, UID: box.Status.PodInfo.PodUID,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.GroupVersion.WithKind("Sandbox"))},
+			}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+			provider, cli, err := cachetest.NewTestCache(t, pool, box, pod)
+			require.NoError(t, err)
+			flipped := &ownershipSnapshotCache{Provider: provider, afterList: func() {
+				// The informer observes A losing Ready after recovery has read it.
+				stored := &agentsv1alpha1.Sandbox{}
+				require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(box), stored))
+				stored.Status.Conditions[0].Status = metav1.ConditionFalse
+				stored.Status.Conditions[0].Reason = "StartupDeliveryPending"
+				require.NoError(t, cli.Status().Update(t.Context(), stored))
+			}}
+			recorder := record.NewFakeRecorder(20)
+			control := NewCommonControl(cli, recorder, flipped, nil).(*commonControl)
+			status := &agentsv1alpha1.SandboxClaimStatus{}
+			strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: pool, NewStatus: status})
+			require.NoError(t, err)
+			owned, err := provider.ListSandboxes(t.Context(), cache.ListSandboxesOptions{User: string(claim.UID), Namespace: claim.Namespace})
+			require.NoError(t, err)
+			ownedUIDs := make([]types.UID, 0, len(owned))
+			for _, item := range owned {
+				ownedUIDs = append(ownedUIDs, item.UID)
+			}
+			assert.Equal(t, []types.UID{box.UID}, ownedUIDs)
+			assert.EqualValues(t, 1, status.ClaimedReplicas)
+			if tt.replicas == 1 {
+				// The delivered instance is counted from the recovery snapshot.
+				assert.True(t, strategy.Immediate)
+				select {
+				case event := <-recorder.Events:
+					assert.Contains(t, event, "ClaimCompleted")
+				default:
+					t.Fatal("the satisfied Claim must complete")
+				}
+			} else {
+				// The pool is empty, so picking reports no stock in this same pass
+				// instead of waiting for ownership that already settled.
+				assert.Equal(t, ClaimRetryInterval, strategy.After)
+				select {
+				case event := <-recorder.Events:
+					assert.Contains(t, event, "NoAvailableSandboxes")
+				default:
+					t.Fatal("a genuine deficit must reach the pick in the same pass")
+				}
+			}
+		})
+	}
+}
+
+func TestBuildDeferredClaimOptions(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		mode     agentsv1alpha1.StartupMode
+		command  []string
+		key      string
+		wantErr  bool
+		wantData bool
+	}{
+		{name: "command-less Deferred retains startup data", mode: agentsv1alpha1.StartupModeDeferred, wantData: true},
+		{name: "command override", mode: agentsv1alpha1.StartupModeDeferred, wantData: true, command: []string{"printf", "claim"}},
+		{name: "Immediate skips /init without retaining startup data", mode: agentsv1alpha1.StartupModeImmediate},
+		{name: "immediate rejects command", command: []string{"printf"}, wantErr: true},
+		{name: "reserved env rejected", mode: agentsv1alpha1.StartupModeDeferred, key: "_rwe_cmd_script", wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			claim := &agentsv1alpha1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{UID: "claim-uid"}, Spec: agentsv1alpha1.SandboxClaimSpec{SkipInitRuntime: true, Command: tt.command, EnvVars: map[string]string{"APP_MODE": "test"}}}
+			if tt.key != "" {
+				claim.Spec.EnvVars = map[string]string{tt.key: "value"}
+			}
+			pool := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool"}, Spec: agentsv1alpha1.SandboxSetSpec{StartupMode: tt.mode, TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "not-looked-up"}}}
+			opts, err := (&commonControl{}).buildClaimOptions(t.Context(), claim, pool)
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrInvalidClaimSpec)
+				return
+			}
+			require.NoError(t, err)
+			if tt.wantData {
+				require.NotNil(t, opts.InitRuntime)
+				assert.True(t, opts.InitRuntime.SkipInit)
+				assert.Equal(t, tt.command, opts.InitRuntime.Command)
+				assert.Equal(t, claim.Spec.EnvVars, opts.InitRuntime.EnvVars)
+			} else {
+				assert.Nil(t, opts.InitRuntime)
+			}
+		})
+	}
+}
 
 func TestNewCommonControl(t *testing.T) {
 	scheme := runtime.NewScheme()
@@ -4806,4 +5038,49 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeferredCheckpointClaimCanPublishBeforeSandboxReady(t *testing.T) {
+	const stage = "/mnt/envd/claim/.startup-TEST000000"
+	processServer := testutils.NewTestRuntimeServer(testutils.TestRuntimeServerOptions{
+		RunCommandImmediately: true,
+		RunCommandResult:      runtimeclient.RunCommandResult{Exited: true, Stdout: []string{stage + "\n"}},
+	})
+	defer processServer.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/files" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		processServer.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	claim := &agentsv1alpha1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: "default", UID: "claim"},
+		Spec: agentsv1alpha1.SandboxClaimSpec{CheckpointName: "snapshot"}}
+	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "restored", Namespace: claim.Namespace, UID: "box",
+		Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True}, Annotations: map[string]string{
+			agentsv1alpha1.AnnotationOwner: string(claim.UID), agentsv1alpha1.AnnotationRuntimeURL: server.URL,
+			agentsv1alpha1.AnnotationRuntimeAccessToken: runtimeclient.AccessToken,
+			agentsv1alpha1.AnnotationInitRuntimeRequest: `{"skipInit":true,"startupAttempt":{}}`,
+		}}, Spec: agentsv1alpha1.SandboxSpec{StartupMode: agentsv1alpha1.StartupModeDeferred},
+		Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning, PodInfo: agentsv1alpha1.PodInfo{PodUID: "pod"},
+			Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: "StartupDeliveryPending"}}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: box.Name, Namespace: box.Namespace, UID: "pod",
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.GroupVersion.WithKind("Sandbox"))}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+	provider, cli, err := cachetest.NewTestCache(t, box, pod)
+	require.NoError(t, err)
+	control := NewCommonControl(cli, record.NewFakeRecorder(10), provider, nil).(*commonControl)
+	status := &agentsv1alpha1.SandboxClaimStatus{}
+	failure, err := control.observeCheckpointClaimReplicas(t.Context(), ClaimArgs{Claim: claim, NewStatus: status}, []agentsv1alpha1.Sandbox{*box}, 1)
+	require.NoError(t, err)
+	require.Empty(t, failure)
+	assert.Zero(t, status.ClaimedReplicas, "publish before Sandbox Ready, but do not count it before Ready is observed")
+	stored := &agentsv1alpha1.Sandbox{}
+	require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(box), stored))
+	request, err := runtimeclient.GetInitRuntimeRequest(stored)
+	require.NoError(t, err)
+	require.True(t, request.StartupDelivered)
+	assert.NotEmpty(t, stored.Annotations[agentsv1alpha1.AnnotationClaimTime])
 }

@@ -42,6 +42,7 @@ import (
 	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
 	"github.com/openkruise/agents/pkg/utils/csiutils"
@@ -99,10 +100,21 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	// Step 2: Get current count from status
 	statusCount := claim.Status.ClaimedReplicas
 
-	// Step 3: Recovery logic - query actual count to prevent loss
-	// This handles edge cases:
-	// - Controller crashes after claiming but before status update
-	// - Status update fails due to network issues
+	// Recovery and counting share one ownership snapshot. A delivered Sandbox
+	// whose Ready is not yet persisted is neither recovered nor counted as a
+	// deficit in this pass; reading twice would let it change state in between.
+	actualCount, waitForCount, err := c.resumeDeferredClaims(ctx, claim)
+	if err != nil {
+		return RequeueAfter(ClaimRetryInterval), err
+	}
+	if waitForCount {
+		// The completion annotation and Sandbox Ready are written separately.
+		// Do not pick more stock until the recovered ownership can be counted.
+		return RequeueAfter(ClaimRetryInterval), nil
+	}
+
+	// Step 3: The snapshot count also recovers ownership after a crash between
+	// claiming and the Claim status update, or after a failed status update.
 	// TODO: Known edge case - if the following sequence happens:
 	//   1. Sandboxes are successfully claimed
 	//   2. Controller crashes before status update
@@ -110,10 +122,6 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	//   4. Controller restarts
 	//   Then the controller will create new sandboxes to reach the desired replicas,
 	//   even though the user intentionally deleted them, it's an extremely rare case.
-	actualCount, err := c.countClaimedSandboxes(ctx, claim)
-	if err != nil {
-		return NoRequeue(), fmt.Errorf("failed to count claimed sandboxes: %w", err)
-	}
 
 	// Step 4: Use max(statusCount, actualCount) to get current count
 	currentCount := statusCount
@@ -158,7 +166,7 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	// ClaimTimeout with a misleading NoAvailableSandboxes event. Only
 	// sandbox-independent rules are checked here; revision-dependent checks
 	// (memory downscale, QoS class change) run per candidate in
-	// sandboxcr.preCheckCandidate.
+	// the neutral claim engine.
 	if claim.Spec.InplaceUpdate != nil && claim.Spec.InplaceUpdate.Resources != nil {
 		res := claim.Spec.InplaceUpdate.Resources
 		if err := claimengine.ValidateResizeResources(res.Requests, res.Limits); err != nil {
@@ -349,9 +357,21 @@ func validateClaimReservedIdentityKeys(claim *agentsv1alpha1.SandboxClaim) error
 	return nil
 }
 
+func validateClaimOverrides(claim *agentsv1alpha1.SandboxClaim, sandboxSet *agentsv1alpha1.SandboxSet) error {
+	if sandboxSet.Spec.StartupMode != agentsv1alpha1.StartupModeDeferred && len(claim.Spec.Command) > 0 {
+		return fmt.Errorf("%w: spec.command requires startupMode=Deferred", ErrInvalidClaimSpec)
+	}
+	if sandboxSet.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred {
+		if err := runtimeclient.ValidateStartupData(runtimeconfig.StartupData{EnvVars: claim.Spec.EnvVars, Command: claim.Spec.Command}); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidClaimSpec, err)
+		}
+	}
+	return validateClaimReservedIdentityKeys(claim)
+}
+
 // buildClaimOptions constructs claim.Options for TryClaimSandbox
 func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1alpha1.SandboxClaim, sandboxSet *agentsv1alpha1.SandboxSet) (claimengine.Options, error) {
-	if err := validateClaimReservedIdentityKeys(claim); err != nil {
+	if err := validateClaimOverrides(claim, sandboxSet); err != nil {
 		return claimengine.Options{}, err
 	}
 	// finalProbes is the effective probe set the policy is validated against:
@@ -504,12 +524,29 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 	return claimengine.ValidateAndInitClaimOptions(opts)
 }
 
-// applyInitRuntimeOptions sets InitRuntime when the claim requires it and the
-// SandboxSet template provides an agent-runtime.
+// applyInitRuntimeOptions keeps Deferred startup data even when /init is skipped.
 func (c *commonControl) applyInitRuntimeOptions(ctx context.Context, opts *claimengine.Options, claim *agentsv1alpha1.SandboxClaim, sandboxSet *agentsv1alpha1.SandboxSet) error {
-	if claim.Spec.SkipInitRuntime {
-		return nil
+	deferred := sandboxSet.Spec.StartupMode == agentsv1alpha1.StartupModeDeferred
+	shouldInit := false
+	if !claim.Spec.SkipInitRuntime {
+		var err error
+		shouldInit, err = c.hasClaimAgentRuntime(ctx, claim, sandboxSet)
+		if err != nil {
+			return err
+		}
 	}
+	if deferred || shouldInit {
+		opts.InitRuntime = &runtimeconfig.InitRuntimeOptions{
+			EnvVars:     claim.Spec.EnvVars,
+			Command:     claim.Spec.Command,
+			AccessToken: opts.AccessToken,
+			SkipInit:    !shouldInit,
+		}
+	}
+	return nil
+}
+
+func (c *commonControl) hasClaimAgentRuntime(ctx context.Context, claim *agentsv1alpha1.SandboxClaim, sandboxSet *agentsv1alpha1.SandboxSet) (bool, error) {
 	logger := logf.FromContext(ctx).WithValues("SandboxClaim", klog.KObj(claim))
 	hasAgentRuntime := false
 	// Check condition A: Runtimes field contains agent-runtime
@@ -530,7 +567,7 @@ func (c *commonControl) applyInitRuntimeOptions(ctx context.Context, opts *claim
 			} else {
 				logger.Error(err, "failed to get sandbox template for checking agent runtime")
 			}
-			return err
+			return false, err
 		}
 
 		if podTemplateSpec != nil {
@@ -543,16 +580,10 @@ func (c *commonControl) applyInitRuntimeOptions(ctx context.Context, opts *claim
 		}
 	}
 
-	if hasAgentRuntime {
-		opts.InitRuntime = &runtimeconfig.InitRuntimeOptions{
-			EnvVars:     claim.Spec.EnvVars,
-			AccessToken: opts.AccessToken,
-		}
-	} else {
-		logger.Error(fmt.Errorf("agent-runtime not configured in SandboxSet"), "SkipInitRuntime is false but no agent-runtime found, skip InitRuntime",
-			"sandboxSet", klog.KObj(sandboxSet), "claim", klog.KObj(claim))
+	if !hasAgentRuntime {
+		logger.Error(fmt.Errorf("agent-runtime not configured in SandboxSet"), "SkipInitRuntime is false but no agent-runtime found, skip InitRuntime")
 	}
-	return nil
+	return hasAgentRuntime, nil
 }
 
 // buildCSIMountOptions generates CSI mount options and storage-auth annotation
@@ -602,10 +633,51 @@ func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agent
 	return opts, storageAuthKey, storageAuthValue, nil
 }
 
-// countClaimedSandboxes counts active sandboxes claimed by this claim.
-func (c *commonControl) countClaimedSandboxes(ctx context.Context, claim *agentsv1alpha1.SandboxClaim) (int32, error) {
-	return c.cache.CountActiveSandboxes(ctx, cache.ListSandboxesOptions{
-		User:      string(claim.UID),
-		Namespace: claim.Namespace,
-	})
+// resumeDeferredClaims settles interrupted Deferred deliveries and counts the
+// slots this Claim already holds from the same ownership snapshot.
+func (c *commonControl) resumeDeferredClaims(ctx context.Context, claim *agentsv1alpha1.SandboxClaim) (int32, bool, error) {
+	boxes, err := c.cache.ListSandboxes(ctx, cache.ListSandboxesOptions{User: string(claim.UID), Namespace: claim.Namespace})
+	if err != nil {
+		return 0, false, err
+	}
+	var active int32
+	waitForCount := false
+	for _, box := range boxes {
+		if cache.CountsAsActiveSandbox(box) {
+			active++
+		}
+		state, _ := utils.GetSandboxState(box)
+		if box.Spec.StartupMode != agentsv1alpha1.StartupModeDeferred || !box.DeletionTimestamp.IsZero() || state == sandboxstate.Expired {
+			continue
+		}
+		request, err := runtimeclient.GetInitRuntimeRequest(box)
+		if err != nil {
+			return 0, false, err
+		}
+		if state == sandboxstate.Dead {
+			// A post-publication application failure is not an unallocated slot.
+			// A prepared attempt may also have published before its final write.
+			if request != nil && (request.StartupHealthPending || (!request.StartupDelivered && request.StartupAttempt != nil && request.StartupAttempt.PodUID != "")) {
+				waitForCount = true
+			}
+			continue
+		}
+		if request != nil && request.StartupDelivered && !request.StartupHealthPending {
+			if state == sandboxstate.Provisioning {
+				waitForCount = true
+			}
+			continue
+		}
+		opts := claimengine.Options{WaitReadyTimeout: claimengine.DefaultWaitReadyTimeout, RuntimeTLSBundle: c.runtimeTLSBundle}
+		if timeout := claim.Spec.WaitReadyTimeout; timeout != nil && timeout.Duration > 0 {
+			opts.WaitReadyTimeout = timeout.Duration
+		}
+		if err := claimengine.ResumeDeferredClaim(ctx, box, opts, c.cache, func(ctx context.Context, current *agentsv1alpha1.Sandbox) (*runtimeconfig.CSIMountOptions, error) {
+			return runtimeclient.ResolveCSIMountFromAnnotation(ctx, current, c.Client, c.cache, c.storageRegistry)
+		}); err != nil {
+			return 0, false, err
+		}
+		waitForCount = true
+	}
+	return active, waitForCount, nil
 }

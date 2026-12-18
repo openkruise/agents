@@ -16,7 +16,11 @@ package core
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,7 +45,9 @@ import (
 	"github.com/openkruise/agents/pkg/utils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
+	utilruntime "github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/sidecarutils"
+	testutils "github.com/openkruise/agents/test/utils"
 )
 
 func defaultCommonSyncStatusFromPod(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus, syncReadyCondition bool) {
@@ -159,6 +165,30 @@ func TestDefaultSyncStatusFromPodReadyTransitionTime(t *testing.T) {
 				assert.False(t, condition.LastTransitionTime.Time.Before(before), "fallback timestamp must be from this reconciliation")
 				assert.False(t, condition.LastTransitionTime.Time.After(after), "fallback timestamp must not be in the future")
 			}
+		})
+	}
+}
+
+func TestEnsureSandboxRunningDeferredFirstReady(t *testing.T) {
+	for _, claimed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("claimed=%t", claimed), func(t *testing.T) {
+			box := &agentsv1alpha1.Sandbox{Spec: agentsv1alpha1.SandboxSpec{StartupMode: agentsv1alpha1.StartupModeDeferred}}
+			if claimed {
+				box.Labels = map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True}
+				box.Annotations = map[string]string{agentsv1alpha1.AnnotationInitRuntimeRequest: `{"skipInit":true}`}
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod-uid"}, Status: corev1.PodStatus{
+				Phase: corev1.PodRunning, PodIP: "127.0.0.1",
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			}}
+			status := &agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxPending}
+			control := &commonControl{syncStatusFromPod: defaultCommonSyncStatusFromPod}
+			_, err := control.EnsureSandboxRunning(t.Context(), EnsureFuncArgs{Box: box, Pod: pod, NewStatus: status})
+			require.NoError(t, err)
+			assert.Equal(t, agentsv1alpha1.SandboxRunning, status.Phase)
+			assert.Equal(t, pod.UID, status.PodInfo.PodUID)
+			assert.Equal(t, pod.Status.PodIP, status.PodInfo.PodIP)
+			assert.Equal(t, !claimed, utils.IsSandboxReady(&agentsv1alpha1.Sandbox{Status: *status}))
 		})
 	}
 }
@@ -2733,6 +2763,38 @@ func TestNewCommonControl(t *testing.T) {
 	}
 }
 
+func TestDeferredStartupStartsInplaceUpdateBeforeDelivery(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "default",
+		Labels:      map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
+		Annotations: map[string]string{agentsv1alpha1.AnnotationInitRuntimeRequest: `{"skipInit":true}`}},
+		Spec: agentsv1alpha1.SandboxSpec{StartupMode: agentsv1alpha1.StartupModeDeferred, EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v2"}}}},
+		}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: box.Name, Namespace: box.Namespace, UID: "pod-uid",
+		Labels: map[string]string{agentsv1alpha1.PodLabelTemplateHash: "old-revision"}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.2",
+			Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "main", Image: "app:v1", ImageID: "old-image-id"}},
+		}}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+	control := &commonControl{Client: cli, recorder: record.NewFakeRecorder(10), syncStatusFromPod: defaultCommonSyncStatusFromPod,
+		inplaceUpdateControl: inplaceupdate.NewInPlaceUpdateControl(cli, inplaceupdate.DefaultGeneratePatchBodyFunc)}
+	newStatus := &agentsv1alpha1.SandboxStatus{UpdateRevision: "target-revision"}
+	_, err := control.EnsureSandboxUpdated(t.Context(), EnsureFuncArgs{Box: box, Pod: pod, NewStatus: newStatus})
+	require.NoError(t, err)
+	updated := &corev1.Pod{}
+	require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(pod), updated))
+	assert.Equal(t, "app:v2", updated.Spec.Containers[0].Image)
+	assert.Equal(t, "target-revision", updated.Labels[agentsv1alpha1.PodLabelTemplateHash])
+	assert.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+		utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate)).Reason)
+	assert.False(t, utils.IsSandboxReady(&agentsv1alpha1.Sandbox{Status: *newStatus}))
+}
+
 func TestCommonControl_EnsureSandboxUpdated_InplaceNotDone(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
@@ -3857,6 +3919,12 @@ type mockSandboxInitializer struct {
 func (m *mockSandboxInitializer) Initialize(_ context.Context, _ *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) error {
 	m.called++
 	m.initializedStatus = newStatus.DeepCopy()
+	if m.err == nil {
+		utils.SetSandboxCondition(newStatus, metav1.Condition{
+			Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionTrue,
+			Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonSucceeded,
+		})
+	}
 	return m.err
 }
 
@@ -3972,6 +4040,263 @@ func TestCommonControl_performRecreateUpgrade_InitializerPath(t *testing.T) {
 			if done != tt.expectDone {
 				t.Errorf("expected done=%v, got done=%v", tt.expectDone, done)
 			}
+		})
+	}
+}
+
+func TestCommonControlEnsureSandboxUpdatedDeferredStartupReadiness(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		mode        agentsv1alpha1.StartupMode
+		claimed     bool
+		cold        bool
+		signal      string
+		record      string
+		missing     bool
+		initDone    bool
+		readFailure bool
+		expectError string
+		stopResume  bool
+		replay      bool
+	}{
+		{name: "cold Immediate", cold: true},
+		{name: "unclaimed Deferred warm stock", mode: agentsv1alpha1.StartupModeDeferred},
+		{name: "claimed Deferred recovery", mode: agentsv1alpha1.StartupModeDeferred, claimed: true},
+		{name: "initial claim without publication", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true},
+		{name: "initial clone without publication", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true},
+		{name: "initial claim already published", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true, signal: "sandbox-uid"},
+		{name: "initial clone already published", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true, signal: "sandbox-uid"},
+		{name: "initial claim stale publication", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true, signal: "source-sandbox-uid"},
+		{name: "completed current pod with stale status", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true, record: `{"startupDelivered":true,"startupPodUID":"current-pod"}`},
+		{name: "completed old pod replays without init condition", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true, replay: true,
+			record: `{"accessToken":"test-token","startupDelivered":true,"startupPodUID":"old-pod"}`},
+		{name: "true init condition cannot bypass replacement delivery", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true, initDone: true, replay: true,
+			record: `{"accessToken":"test-token","startupDelivered":true,"startupPodUID":"old-pod"}`},
+		{name: "true init condition cannot bypass unfinished delivery", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true, initDone: true},
+		{name: "missing record fails closed", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true, missing: true, expectError: "no recorded startup data"},
+		{name: "invalid record fails closed", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true, record: "invalid", expectError: "failed to unmarshal"},
+		{name: "publication read failure preserves pending and blocks Ready", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true, readFailure: true},
+		{name: "failed original completion recovers before Stop and resume", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, cold: true, signal: "sandbox-uid", stopResume: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const stage = utils.SandboxEnvClaimDir + "/.startup-TEST000000"
+			runtimeServer := testutils.NewTestRuntimeServer(testutils.TestRuntimeServerOptions{
+				RunCommandImmediately: true,
+				RunCommandResult:      utilruntime.RunCommandResult{Exited: true, Stdout: []string{stage + "\n"}},
+			})
+			defer runtimeServer.Close()
+			var mu sync.Mutex
+			var paths []string
+			files := map[string]string{}
+			signal := tt.signal
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				paths = append(paths, r.URL.Path)
+				if r.URL.Path != "/files" {
+					runtimeServer.Config.Handler.ServeHTTP(w, r)
+					return
+				}
+				if r.Method == http.MethodGet {
+					assert.Equal(t, utils.SandboxEnvClaimDir+"/.env_ready", r.URL.Query().Get("path"))
+					if tt.readFailure {
+						http.Error(w, "publication unavailable", http.StatusForbidden)
+						return
+					}
+					if signal == "" {
+						http.NotFound(w, r)
+						return
+					}
+					_, err := io.WriteString(w, signal)
+					assert.NoError(t, err)
+					return
+				}
+				file, _, err := r.FormFile("file")
+				if !assert.NoError(t, err) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				defer file.Close()
+				data, err := io.ReadAll(file)
+				assert.NoError(t, err)
+				files[r.URL.Query().Get("path")] = string(data)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			raw := tt.record
+			if raw == "" {
+				raw = `{"skipInit":true}`
+				if tt.claimed {
+					raw = `{"accessToken":"test-token","envVars":{"VALUE":"claim"},"command":["echo","claim"]}`
+				}
+			}
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "default", UID: "sandbox-uid", Generation: 2,
+					Annotations: map[string]string{agentsv1alpha1.AnnotationInitRuntimeRequest: raw, agentsv1alpha1.AnnotationRuntimeURL: server.URL,
+						agentsv1alpha1.AnnotationRuntimeAccessToken: "test-token"}},
+				Spec: agentsv1alpha1.SandboxSpec{StartupMode: tt.mode,
+					UpgradePolicy: &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate},
+					Lifecycle:     &agentsv1alpha1.SandboxLifecycle{PostResume: &agentsv1alpha1.LifecycleAction{Exec: &corev1.ExecAction{Command: []string{"restore"}}}}},
+				Status: agentsv1alpha1.SandboxStatus{PodInfo: agentsv1alpha1.PodInfo{PodUID: "old-pod", PodIP: "10.0.0.1"}},
+			}
+			if tt.missing {
+				delete(box.Annotations, agentsv1alpha1.AnnotationInitRuntimeRequest)
+			}
+			if tt.claimed {
+				box.Labels = map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True}
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: box.Name, Namespace: box.Namespace, UID: "current-pod",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.GroupVersion.WithKind("Sandbox"))}},
+				Spec: corev1.PodSpec{NodeName: "node"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.2",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+			failCompletion := tt.stopResume
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(realNode("node"), box, pod).
+				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if failCompletion {
+						return apierrors.NewForbidden(agentsv1alpha1.GroupVersion.WithResource("sandboxes").GroupResource(), obj.GetName(), fmt.Errorf("completion patch failed"))
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				}}).Build()
+			if tt.stopResume {
+				originalDelivery := box.DeepCopy()
+				originalDelivery.Status.PodInfo.PodUID = pod.UID
+				require.ErrorContains(t, utilruntime.RecordStartupDelivered(t.Context(), originalDelivery, fc), "completion patch failed")
+				failCompletion = false
+			}
+			recorder := record.NewFakeRecorder(30)
+			calls := 0
+			identitySyncs := 0
+			status := box.Status.DeepCopy()
+			status.Phase = agentsv1alpha1.SandboxRunning
+			// calculateStatus stamps these before any control runs.
+			status.ObservedGeneration = box.Generation
+			utils.SetSandboxCondition(status, metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue, Reason: agentsv1alpha1.SandboxReadyReasonPodReady})
+			if !tt.cold {
+				markResumeSucceeded(box, status)
+			} else {
+				require.Nil(t, utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized)))
+			}
+			if tt.initDone {
+				utils.SetSandboxCondition(status, metav1.Condition{Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionTrue, Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonSucceeded})
+			}
+			control := &commonControl{Client: fc, recorder: recorder,
+				initializer:  &defaultSandboxInitializer{client: fc, apiReader: fc, recorder: recorder},
+				probeManager: NewPodProbeManager(fc, recorder),
+				syncStatusFromPod: func(pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus, syncReady bool) {
+					if !syncReady {
+						identitySyncs++
+					}
+					defaultCommonSyncStatusFromPod(pod, status, syncReady)
+				},
+				lifecycleHooks: NewLifecycleHookManager(1, func(context.Context, *agentsv1alpha1.Sandbox, *agentsv1alpha1.LifecycleAction) (int32, string, string, error) {
+					calls++
+					return 0, "", "", nil
+				}, recorder),
+			}
+			args := EnsureFuncArgs{Pod: pod, Box: box, NewStatus: status}
+			requeue, err := control.EnsureSandboxUpdated(t.Context(), args)
+			if tt.expectError != "" {
+				require.ErrorContains(t, err, tt.expectError)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, pod.UID, status.PodInfo.PodUID)
+			assert.Equal(t, pod.Status.PodIP, status.PodInfo.PodIP)
+			mu.Lock()
+			if tt.replay {
+				assert.Contains(t, paths, "/init")
+				assert.Equal(t, string(box.UID), files[stage+"/.env_ready"])
+			} else {
+				assert.NotContains(t, paths, "/init", "initial post-processing must never be repeated")
+				assert.Empty(t, files)
+			}
+			mu.Unlock()
+			if tt.expectError != "" {
+				require.ErrorContains(t, err, tt.expectError)
+				assert.Zero(t, calls)
+				init := hookCondition(t, status, agentsv1alpha1.RuntimeInitialized)
+				assert.Equal(t, metav1.ConditionFalse, init.Status)
+				assert.Equal(t, agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed, init.Reason)
+				ready := hookCondition(t, status, agentsv1alpha1.SandboxConditionReady)
+				assert.Equal(t, metav1.ConditionFalse, ready.Status)
+				assert.Equal(t, init.Message, ready.Message)
+				return
+			}
+			require.NoError(t, err)
+			if tt.claimed && tt.signal != "sandbox-uid" && tt.record == "" {
+				assert.Equal(t, 1, identitySyncs, "sync the current Pod once before initialization waits")
+				assert.Equal(t, time.Second, requeue)
+				assert.Zero(t, calls)
+				init := hookCondition(t, status, agentsv1alpha1.RuntimeInitialized)
+				assert.Equal(t, metav1.ConditionFalse, init.Status)
+				assert.Equal(t, "StartupDeliveryPending", init.Reason)
+				if tt.readFailure {
+					assert.Contains(t, init.Message, utilruntime.ErrStartupDeliveryPending.Error())
+					assert.Contains(t, init.Message, "403")
+				}
+				ready := hookCondition(t, status, agentsv1alpha1.SandboxConditionReady)
+				assert.Equal(t, metav1.ConditionFalse, ready.Status)
+				assert.Equal(t, init.Reason, ready.Reason)
+				assert.Equal(t, init.Message, ready.Message)
+				if !tt.cold {
+					assert.Equal(t, agentsv1alpha1.SandboxLifecycleHookReasonPending, hookCondition(t, status, agentsv1alpha1.SandboxConditionPostResumeHook).Reason)
+				}
+				assert.Empty(t, recorder.Events, "waiting must not emit warning events")
+				// Model the manager completing its original post-processing.
+				box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = `{"startupDelivered":true,"startupPodUID":"current-pod"}`
+				requeue, err = control.EnsureSandboxUpdated(t.Context(), args)
+				require.NoError(t, err)
+				assert.Zero(t, requeue)
+				assert.Equal(t, metav1.ConditionTrue, hookCondition(t, status, agentsv1alpha1.RuntimeInitialized).Status)
+			}
+			assert.Equal(t, metav1.ConditionTrue, hookCondition(t, status, agentsv1alpha1.SandboxConditionReady).Status)
+			if tt.cold {
+				assert.Zero(t, calls, "initial delivery must not run postResume")
+			} else {
+				assert.Equal(t, 1, calls)
+			}
+			if tt.signal == "sandbox-uid" || tt.replay {
+				require.NoError(t, fc.Get(t.Context(), client.ObjectKeyFromObject(box), box))
+				request, err := utilruntime.GetInitRuntimeRequest(box)
+				require.NoError(t, err)
+				require.NotNil(t, request)
+				assert.True(t, request.StartupDelivered)
+				assert.Equal(t, string(pod.UID), request.StartupPodUID)
+			}
+			if !tt.stopResume {
+				return
+			}
+			// Stop removes the only native signal; the persisted completion must
+			// permit re-init and replay on the next Pod, rather than stranding it.
+			require.NoError(t, control.EnsureSandboxPaused(t.Context(), args))
+			mu.Lock()
+			signal = ""
+			paths = nil
+			mu.Unlock()
+			pod = pod.DeepCopy()
+			pod.UID = "resumed-pod"
+			pod.ResourceVersion = ""
+			require.NoError(t, fc.Create(t.Context(), pod))
+			args.Pod = pod
+			require.NoError(t, control.EnsureSandboxResumed(t.Context(), args))
+			requeue, err = control.EnsureSandboxUpdated(t.Context(), args)
+			require.NoError(t, err)
+			assert.Zero(t, requeue)
+			assert.Equal(t, 1, calls)
+			assert.Equal(t, metav1.ConditionTrue, hookCondition(t, status, agentsv1alpha1.RuntimeInitialized).Status)
+			assert.Equal(t, metav1.ConditionTrue, hookCondition(t, status, agentsv1alpha1.SandboxConditionReady).Status)
+			mu.Lock()
+			assert.Contains(t, paths, "/init")
+			assert.Equal(t, string(box.UID), files[stage+"/.env_ready"])
+			assert.Contains(t, files[stage+"/env.sh"], "export VALUE='claim'")
+			assert.Contains(t, files[stage+"/cmd.sh"], "exec -- 'echo' 'claim'")
+			mu.Unlock()
+			require.NoError(t, fc.Get(t.Context(), client.ObjectKeyFromObject(box), box))
+			request, err := utilruntime.GetInitRuntimeRequest(box)
+			require.NoError(t, err)
+			require.NotNil(t, request)
+			assert.True(t, request.StartupDelivered)
+			assert.Equal(t, "resumed-pod", request.StartupPodUID)
 		})
 	}
 }

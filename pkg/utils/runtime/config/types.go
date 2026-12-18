@@ -24,11 +24,33 @@ import (
 	"github.com/google/uuid"
 )
 
+type StartupData struct {
+	EnvVars map[string]string `json:"envVars,omitempty"`
+	Command []string          `json:"command,omitempty"`
+}
+
 type InitRuntimeOptions struct {
-	EnvVars     map[string]string `json:"envVars,omitempty"`
-	AccessToken string            `json:"accessToken,omitempty"`
-	ReInit      bool              `json:"-"`
-	SkipRefresh bool              `json:"skipRefresh,omitempty"`
+	EnvVars map[string]string `json:"envVars,omitempty"`
+	Command []string          `json:"command,omitempty"`
+	// SkipInit preserves startup data without replaying a skipped /init handshake.
+	SkipInit bool `json:"skipInit,omitempty"`
+	// StartupDelivered distinguishes a completed claim from an interrupted post-process.
+	StartupDelivered bool   `json:"startupDelivered,omitempty"`
+	StartupPodUID    string `json:"startupPodUID,omitempty"`
+	// StartupHealthPending is separate from publication and is used only for initial Deferred delivery.
+	StartupHealthPending bool            `json:"startupHealthPending,omitempty"`
+	StartupAttempt       *StartupAttempt `json:"startupAttempt,omitempty"`
+	AccessToken          string          `json:"accessToken,omitempty"`
+	ReInit               bool            `json:"-"`
+	SkipRefresh          bool            `json:"skipRefresh,omitempty"`
+}
+
+// StartupAttempt fences Deferred preparation to one Pod and revision. An empty
+// attempt opt-ins a newly bound delivery before any preparation has begun.
+type StartupAttempt struct {
+	PodUID   string `json:"podUID,omitempty"`
+	Revision string `json:"revision,omitempty"`
+	Prepared bool   `json:"prepared,omitempty"`
 }
 
 // NewDefaultAccessToken generates a default access token using UUID.
