@@ -56,6 +56,15 @@ func TestEnabled(t *testing.T) {
 	assert.False(t, Enabled(map[string]string{"other": "x"}, nil))
 }
 
+func TestHasApprover(t *testing.T) {
+	Register(nil)
+	t.Cleanup(func() { Register(nil) })
+	assert.False(t, HasApprover())
+
+	Register(&fakeApprover{})
+	assert.True(t, HasApprover())
+}
+
 func TestWaitForApproval(t *testing.T) {
 	Register(nil)
 	t.Cleanup(func() { Register(nil) })

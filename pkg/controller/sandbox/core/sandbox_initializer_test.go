@@ -17,8 +17,10 @@ limitations under the License.
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -40,6 +42,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/utils"
 	utilruntime "github.com/openkruise/agents/pkg/utils/runtime"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
@@ -554,6 +557,74 @@ func TestInitialize_InitTransportDispatch(t *testing.T) {
 			assert.Equal(t, map[string]string{"VAR1": "val1"}, gotInit.EnvVars)
 		})
 	}
+}
+
+type fakeGateApprover struct {
+	err    error
+	called int
+	got    *agentsv1alpha1.Sandbox
+}
+
+func (f *fakeGateApprover) Approve(_ context.Context, sbx *agentsv1alpha1.Sandbox) error {
+	f.called++
+	f.got = sbx
+	return f.err
+}
+
+func TestInitialize_ExternalWebhookGate(t *testing.T) {
+	utestutils.InitLogOutput()
+	externalhook.Register(nil)
+	t.Cleanup(func() { externalhook.Register(nil) })
+
+	newArmedBox := func() *agentsv1alpha1.Sandbox {
+		return &agentsv1alpha1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-sandbox-external-webhook",
+				Namespace: "default",
+				Annotations: map[string]string{
+					agentsv1alpha1.AnnotationExternalSandboxWebhook: "true",
+				},
+			},
+		}
+	}
+	newClient := func() client.Client {
+		return fake.NewClientBuilder().WithScheme(scheme).Build()
+	}
+
+	t.Run("armed without registered approver fails closed", func(t *testing.T) {
+		fc := newClient()
+		err := Initialize(t.Context(), newArmedBox(), &agentsv1alpha1.SandboxStatus{}, fc, fc, storages.NewStorageProvider())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, externalhook.ErrMisconfigured)
+		assert.Contains(t, err.Error(), "external webhook did not approve sandbox")
+	})
+
+	t.Run("approver rejection blocks initialization", func(t *testing.T) {
+		decline := errors.New("declined by external system")
+		fa := &fakeGateApprover{err: decline}
+		externalhook.Register(fa)
+		t.Cleanup(func() { externalhook.Register(nil) })
+
+		fc := newClient()
+		box := newArmedBox()
+		err := Initialize(t.Context(), box, &agentsv1alpha1.SandboxStatus{}, fc, fc, storages.NewStorageProvider())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, decline)
+		assert.Equal(t, 1, fa.called)
+		assert.Same(t, box, fa.got)
+	})
+
+	t.Run("approved sandbox proceeds", func(t *testing.T) {
+		fa := &fakeGateApprover{}
+		externalhook.Register(fa)
+		t.Cleanup(func() { externalhook.Register(nil) })
+
+		fc := newClient()
+		box := newArmedBox()
+		require.NoError(t, Initialize(t.Context(), box, &agentsv1alpha1.SandboxStatus{}, fc, fc, storages.NewStorageProvider()))
+		assert.Equal(t, 1, fa.called)
+		assert.Same(t, box, fa.got)
+	})
 }
 
 func TestDefaultSandboxInitializer(t *testing.T) {
