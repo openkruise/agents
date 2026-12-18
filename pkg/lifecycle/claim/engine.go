@@ -44,6 +44,7 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
@@ -270,6 +271,15 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	}()
 	log.Info("sandbox picked", "sandbox", klog.KObj(sbx.Sandbox), "lockType", lockType)
 
+	// External webhook feasibility: an armed sandbox needs a registered
+	// approver. Fail terminally before modifying or locking the instance so a
+	// permanent configuration error never burns pool instances.
+	if sbx != nil && sbx.Sandbox != nil && externalhook.Enabled(sbx.Sandbox.Annotations, sbx.Sandbox.Labels) && !externalhook.HasApprover() {
+		err = fmt.Errorf("%w: sandbox %s/%s arms the external webhook", externalhook.ErrMisconfigured, sbx.Namespace, sbx.Name)
+		log.Error(err, "external webhook cannot run for picked sandbox")
+		return
+	}
+
 	if lockType == LockTypeCreate && createLimiter != nil {
 		if !createLimiter.Allow() {
 			err = NoAvailableError(opts.Template, "sandbox creation is not allowed by rate limiter")
@@ -428,6 +438,18 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 		}
 		metrics.Total += metrics.InitRuntime
 		log.Info("runtime inited", "cost", metrics.InitRuntime)
+	}
+
+	// External webhook gate: an armed sandbox waits for the registered
+	// approver's synchronous approval before tokens are delivered and CSI
+	// volumes mount. Misconfiguration is terminal; approval failures are
+	// retriable.
+	if err := externalhook.WaitForApproval(ctx, sbx.Sandbox); err != nil {
+		if errors.Is(err, externalhook.ErrMisconfigured) {
+			return fmt.Errorf("external webhook cannot run: %w", err)
+		}
+		log.Error(err, "external webhook did not approve, claim blocked")
+		return RetriableError{Message: fmt.Sprintf("external webhook failed: %s", err)}
 	}
 
 	// TODO: these post-process steps (security token, access token, CSI mount)

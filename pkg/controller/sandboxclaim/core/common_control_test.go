@@ -53,6 +53,7 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
@@ -1369,6 +1370,88 @@ func TestCommonControl_EnsureClaimClaiming_ResourceResizeFeatureGatePrecondition
 		assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseClaiming, newStatus.Phase)
 		assert.Equal(t, int32(0), newStatus.ClaimedReplicas)
 	})
+}
+
+func TestCommonControl_EnsureClaimClaiming_ExternalWebhookMisconfigured(t *testing.T) {
+	externalhook.Register(nil)
+	t.Cleanup(func() { externalhook.Register(nil) })
+
+	const sbsName = "gate-template"
+	sbsUID := types.UID("gate-sbs-uid")
+	true_ := true
+
+	sandboxSet := &agentsv1alpha1.SandboxSet{
+		ObjectMeta: metav1.ObjectMeta{Name: sbsName, Namespace: "default", UID: sbsUID},
+	}
+	armedSandbox := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "armed-sbx-1",
+			Namespace:         "default",
+			CreationTimestamp: metav1.Now(),
+			Annotations: map[string]string{
+				agentsv1alpha1.AnnotationExternalSandboxWebhook: "true",
+			},
+			Labels: map[string]string{agentsv1alpha1.LabelSandboxTemplate: sbsName},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: agentsv1alpha1.GroupVersion.String(),
+				Kind:       "SandboxSet",
+				Name:       sbsName,
+				UID:        sbsUID,
+				Controller: &true_,
+			}},
+		},
+		Status: agentsv1alpha1.SandboxStatus{
+			Phase: agentsv1alpha1.SandboxRunning,
+			Conditions: []metav1.Condition{{
+				Type:   string(agentsv1alpha1.SandboxConditionReady),
+				Status: metav1.ConditionTrue,
+			}},
+			PodInfo: agentsv1alpha1.PodInfo{PodIP: "10.0.0.1"},
+		},
+	}
+	claim := &agentsv1alpha1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "armed-claim",
+			Namespace: "default",
+			UID:       types.UID("armed-claim-uid"),
+		},
+		Spec: agentsv1alpha1.SandboxClaimSpec{
+			TemplateName:    sbsName,
+			Replicas:        int32Ptr(1),
+			SkipInitRuntime: true,
+		},
+	}
+
+	cache, fakeClient, err := cachetest.NewTestCache(t, claim, sandboxSet, armedSandbox)
+	require.NoError(t, err)
+
+	fakeRecorder := record.NewFakeRecorder(10)
+	control := NewCommonControl(fakeClient, fakeRecorder, cache, nil)
+	newStatus := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
+
+	strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{
+		Claim:      claim,
+		SandboxSet: sandboxSet,
+		NewStatus:  newStatus,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, NoRequeue(), strategy)
+	assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, newStatus.Phase)
+	assert.Equal(t, int32(0), newStatus.ClaimedReplicas)
+	assert.Contains(t, newStatus.Message, "external webhook")
+	cond := GetClaimCondition(newStatus, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+	require.NotNil(t, cond)
+	assert.Equal(t, "ExternalWebhookMisconfigured", cond.Reason)
+	select {
+	case event := <-fakeRecorder.Events:
+		assert.Contains(t, event, "Warning ExternalWebhookMisconfigured")
+	default:
+		t.Fatal("expected ExternalWebhookMisconfigured warning event")
+	}
+
+	got := &agentsv1alpha1.Sandbox{}
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(armedSandbox), got))
+	assert.NotEqual(t, agentsv1alpha1.True, got.Labels[agentsv1alpha1.LabelSandboxIsClaimed])
 }
 
 func TestCommonControl_EnsureClaimClaiming_ProbePoolReuse(t *testing.T) {
