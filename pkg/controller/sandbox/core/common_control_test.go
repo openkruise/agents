@@ -4168,6 +4168,8 @@ func TestCommonControlEnsureSandboxUpdatedDeferredStartupReadiness(t *testing.T)
 			identitySyncs := 0
 			status := box.Status.DeepCopy()
 			status.Phase = agentsv1alpha1.SandboxRunning
+			// calculateStatus stamps these before any control runs.
+			status.ObservedGeneration = box.Generation
 			utils.SetSandboxCondition(status, metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue, Reason: agentsv1alpha1.SandboxReadyReasonPodReady})
 			if !tt.cold {
 				markResumeSucceeded(box, status)
@@ -4193,6 +4195,11 @@ func TestCommonControlEnsureSandboxUpdatedDeferredStartupReadiness(t *testing.T)
 			}
 			args := EnsureFuncArgs{Pod: pod, Box: box, NewStatus: status}
 			requeue, err := control.EnsureSandboxUpdated(t.Context(), args)
+			if tt.expectError != "" {
+				require.ErrorContains(t, err, tt.expectError)
+			} else {
+				require.NoError(t, err)
+			}
 			assert.Equal(t, pod.UID, status.PodInfo.PodUID)
 			assert.Equal(t, pod.Status.PodIP, status.PodInfo.PodIP)
 			mu.Lock()

@@ -149,7 +149,7 @@ func TestWaitForStartupHealthRejectsReceiptAfterContainerRestart(t *testing.T) {
 		}
 		return c.Get(ctx, key, obj, opts...)
 	}})
-	healthErr := WaitForStartupHealth(ctx, box, cached)
+	healthErr := WaitForStartupHealth(ctx, box, cached, apiClient)
 	mu.Lock()
 	restartObserved, fixtureErr := restarted, updateError
 	mu.Unlock()

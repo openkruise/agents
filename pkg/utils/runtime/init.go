@@ -129,16 +129,25 @@ func GetInitRuntimeRequest(s metav1.Object) (*config.InitRuntimeOptions, error) 
 var ErrStartupDeliveryPending = errors.New("claim startup post-processing is incomplete")
 
 func RecordStartupDelivered(ctx context.Context, box *agentsv1alpha1.Sandbox, c client.Client) error {
-	return recordStartupState(ctx, box, c, nil)
+	return recordStartupState(ctx, box, c, nil, nil)
+}
+
+// startupPodKey resolves the bound Pod; the Pod may not be named after the Sandbox.
+func startupPodKey(box *agentsv1alpha1.Sandbox) client.ObjectKey {
+	return client.ObjectKey{Namespace: box.Namespace, Name: agentsv1alpha1.PodNameFor(box)}
 }
 
 // recordStartupState acknowledges publication or, with a verified container ID,
 // clears the independent post-publication health gate for that same target.
-func recordStartupState(ctx context.Context, box *agentsv1alpha1.Sandbox, c client.Client, healthyContainerID *string) error {
+// live bypasses the informer: a receipt is trusted only while the API server
+// still reports the container that produced it, since a restarted container
+// can answer for a challenge issued to the previous one.
+func recordStartupState(ctx context.Context, box *agentsv1alpha1.Sandbox, c client.Client, healthyContainerID *string, live client.Reader) error {
 	if box == nil || box.Status.PodInfo.PodUID == "" {
 		return fmt.Errorf("sandbox has no pod UID for startup completion")
 	}
 	key := client.ObjectKeyFromObject(box)
+	podKey := startupPodKey(box)
 	var lastErr error
 	// A transport failure may have committed the patch. Re-read and validate the
 	// same delivery on every attempt instead of issuing a blind second write.
@@ -166,12 +175,23 @@ func recordStartupState(ctx context.Context, box *agentsv1alpha1.Sandbox, c clie
 		}
 		current = current.DeepCopy()
 		pod := &corev1.Pod{}
-		if err := c.Get(ctx, key, pod); err != nil {
+		if err := c.Get(ctx, podKey, pod); err != nil {
 			return retryAPIError(fmt.Errorf("read pod before recording startup completion: %w", err))
 		}
 		owner := metav1.GetControllerOfNoCopy(pod)
-		if current.UID != box.UID || pod.UID != box.Status.PodInfo.PodUID || owner == nil || owner.UID != box.UID {
+		if current.UID != box.UID || pod.UID != box.Status.PodInfo.PodUID || owner == nil || owner.UID != box.UID ||
+			current.Generation != box.Generation || current.Status.UpdateRevision != box.Status.UpdateRevision ||
+			pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != box.Status.UpdateRevision {
 			return false, fmt.Errorf("sandbox or pod generation changed during startup delivery")
+		}
+		if healthyContainerID != nil {
+			running := &corev1.Pod{}
+			if err := live.Get(ctx, podKey, running); err != nil {
+				return retryAPIError(fmt.Errorf("read running pod before recording startup health: %w", err))
+			}
+			if running.UID != pod.UID || startupHealthContainerID(running) != *healthyContainerID {
+				return false, fmt.Errorf("startup health target changed before recording success")
+			}
 		}
 		request, err := nextStartupRecord(box, current, pod, healthyContainerID)
 		if err != nil {

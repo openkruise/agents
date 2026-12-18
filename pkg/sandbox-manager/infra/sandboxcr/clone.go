@@ -268,7 +268,7 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 		if err = runtime.SetStartupPreparation(ctx, sbx.Sandbox, cache.GetClient(), true); err != nil {
 			return
 		}
-		startupPublished, err = runtime.PublishStartupAndWaitForHealth(ctx, sbx.Sandbox, cache.GetClient(), readyDeadline, rtOpts...)
+		startupPublished, err = runtime.PublishStartupAndWaitForHealth(ctx, sbx.Sandbox, cache.GetClient(), cache.GetAPIReader(), readyDeadline, rtOpts...)
 		if err != nil {
 			return
 		}

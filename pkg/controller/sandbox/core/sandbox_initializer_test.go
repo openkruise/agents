@@ -413,7 +413,11 @@ func TestInitializeDeferredStartup(t *testing.T) {
 					return c.Get(ctx, key, obj, opts...)
 				},
 				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-					apiCalls = append(apiCalls, "patch sandbox")
+					if data, err := patch.Data(obj); err == nil && strings.Contains(string(data), "startupAttempt") {
+						apiCalls = append(apiCalls, "record attempt")
+					} else {
+						apiCalls = append(apiCalls, "patch sandbox")
+					}
 					if forbidPatch {
 						return apierrors.NewForbidden(schema.GroupResource{Group: agentsv1alpha1.GroupVersion.Group, Resource: "sandboxes"}, obj.GetName(), errors.New("accounting denied"))
 					}
@@ -453,10 +457,21 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				assert.Equal(t, want, condition.Status)
 				assert.Equal(t, reason, condition.Reason)
 			}
+			withoutAttempt := func(raw string) string {
+				request, err := utilruntime.GetInitRuntimeRequest(&agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{agentsv1alpha1.AnnotationInitRuntimeRequest: raw}}})
+				require.NoError(t, err)
+				if request != nil {
+					request.StartupAttempt = nil
+				}
+				normalized, err := json.Marshal(request)
+				require.NoError(t, err)
+				return string(normalized)
+			}
+			preparationCalls := []string{"get sandbox", "get pod", "record attempt", "get sandbox", "get pod", "record attempt"}
 			assertUnchanged := func() *agentsv1alpha1.Sandbox {
 				persisted := &agentsv1alpha1.Sandbox{}
 				require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(box), persisted))
-				assert.Equal(t, string(raw), persisted.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest], "failed/unconfirmed delivery must leave the old completion record unchanged")
+				assert.Equal(t, withoutAttempt(string(raw)), withoutAttempt(persisted.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest]), "failed/unconfirmed delivery must leave the old completion record unchanged")
 				assert.Equal(t, storedBox.UID, persisted.UID)
 				assert.Equal(t, accessToken, persisted.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken])
 				return persisted
@@ -525,7 +540,12 @@ func TestInitializeDeferredStartup(t *testing.T) {
 						assertCalls([]string{"GET /files", "POST /init", "prepare", "POST /files", "POST /files", "POST /files", "commit", "GET /files"})
 					}
 				}
-				assert.Empty(t, apiCalls)
+				// Replay records its attempt even when publication fails.
+				if tt.lostPublication || tt.prepareFailure {
+					assert.Equal(t, preparationCalls, apiCalls)
+				} else {
+					assert.Empty(t, apiCalls)
+				}
 				assertUnchanged()
 				return
 			}
@@ -583,7 +603,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				assertCondition(agentsv1alpha1.SandboxConditionRuntimeInitReasonSucceeded, metav1.ConditionTrue)
 				wantCalls := []string{"GET /files", "GET /files", "POST /init", "prepare", "POST /files", "POST /files", "POST /files", "commit", "cleanup"}
 				assertCalls(wantCalls)
-				wantAPICalls := []string{"get sandbox", "get pod", "patch sandbox"}
+				wantAPICalls := append(append([]string{}, preparationCalls...), "get sandbox", "get pod", "patch sandbox")
 				assert.Equal(t, wantAPICalls, apiCalls)
 
 				persisted := &agentsv1alpha1.Sandbox{}
@@ -634,13 +654,17 @@ func TestInitializeDeferredStartup(t *testing.T) {
 					require.NoError(t, err)
 					require.NotNil(t, request)
 					require.Equal(t, "old-uid", request.StartupPodUID)
+					poisonPostprocessing(resumed)
+					require.NoError(t, base.Update(ctx, resumed))
 					box, status = resumed, initialStatus
 					initializer = &defaultSandboxInitializer{client: cli, apiReader: cli, recorder: recorder}
 					require.NoError(t, run())
-					assertCalls(append(firstRound, "GET /files"))
+					assertCondition(startupPublicationUncertainReason, metav1.ConditionFalse)
+					assertCalls(append(firstRound, "GET /files", "prepare", "POST /files", "POST /files", "POST /files", "commit", "GET /files"))
+					assert.Equal(t, preparationCalls, apiCalls, "only publication may be retried after the attempt was prepared")
 					return
 				}
-				assert.Empty(t, apiCalls, "unconfirmed publication must not account delivery")
+				assert.Equal(t, preparationCalls, apiCalls, "unconfirmed publication must not account delivery")
 				nextRound()
 				expectedCalls := append([]string{}, firstRound...)
 				if tt.readFailure {
@@ -665,7 +689,8 @@ func TestInitializeDeferredStartup(t *testing.T) {
 					assert.Empty(t, recorder.Events, "an uncertain publication read failure must not emit a warning")
 					expectedCalls = append(expectedCalls, "GET /files")
 					assertCalls(expectedCalls)
-					assert.Empty(t, apiCalls)
+
+					assert.Equal(t, preparationCalls, apiCalls)
 					nextRound()
 					mu.Lock()
 					readDenied = false
@@ -677,7 +702,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				assert.Empty(t, recorder.Events, "unknown publication remains a wait, not a failed initialization")
 				expectedCalls = append(expectedCalls, "GET /files")
 				assertCalls(expectedCalls)
-				assert.Empty(t, apiCalls, "uncertain replay may only verify publication")
+				assert.Equal(t, preparationCalls, apiCalls, "uncertain replay may only verify publication")
 				nextRound()
 				mu.Lock()
 				require.True(t, publicationAttempted)
@@ -688,7 +713,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				assertCondition(agentsv1alpha1.SandboxConditionRuntimeInitReasonSucceeded, metav1.ConditionTrue)
 				expectedCalls = append(expectedCalls, "GET /files")
 				assertCalls(expectedCalls)
-				assert.Equal(t, []string{"get sandbox", "get pod", "patch sandbox"}, apiCalls, "visible publication must only record completion")
+				assert.Equal(t, append(append([]string{}, preparationCalls...), "get sandbox", "get pod", "patch sandbox"), apiCalls, "visible publication must only record completion")
 			}
 			mu.Lock()
 			defer mu.Unlock()
@@ -753,7 +778,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 					}
 					wantCalls = append(wantCalls, "POST /files", "commit", "cleanup")
 					assert.Equal(t, wantCalls, calls)
-					assert.Equal(t, []string{"get sandbox", "get pod", "patch sandbox"}, apiCalls)
+					assert.Equal(t, append(append([]string{}, preparationCalls...), "get sandbox", "get pod", "patch sandbox"), apiCalls)
 				}
 				if tt.empty {
 					assert.Len(t, files, 1)

@@ -31,6 +31,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/distribution/reference"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -168,6 +169,15 @@ var _ = Describe("Sandbox Deferred Startup", Ordered, Serial, Label("deferred-st
 		}
 		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))).To(Succeed())
 	})
+
+	expectImage := func(g Gomega, want, got string) {
+		normalize := func(image string) string {
+			named, err := reference.ParseNormalizedNamed(image)
+			g.Expect(err).NotTo(HaveOccurred())
+			return named.String()
+		}
+		g.Expect(normalize(got)).To(Equal(normalize(want)))
+	}
 
 	podExec := func(box *agentsv1alpha1.Sandbox, argv ...string) (string, error) {
 		callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -1288,7 +1298,7 @@ SCRIPT`)
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(warm), warm)).To(Succeed())
 			pod := readyPod(g, warm)
 			g.Expect(pod.UID).To(Equal(oldPod.UID))
-			g.Expect(pod.Status.ContainerStatuses[0].Image).To(Equal(altImage))
+			expectImage(g, altImage, pod.Status.ContainerStatuses[0].Image)
 			g.Expect(warm.Status.ObservedGeneration).To(Equal(warm.Generation))
 			g.Expect(pod.Labels[agentsv1alpha1.PodLabelTemplateHash]).To(Equal(warm.Status.UpdateRevision))
 			g.Expect(warm.Labels[agentsv1alpha1.LabelSandboxClaimName]).To(Equal(claim.Name))
@@ -1344,7 +1354,7 @@ SCRIPT`)
 			pod := readyPod(g, box)
 			g.Expect(pod.UID).To(Equal(oldPod.UID))
 			g.Expect(pod.Labels[agentsv1alpha1.PodLabelTemplateHash]).To(Equal(box.Status.UpdateRevision))
-			g.Expect(pod.Status.ContainerStatuses[0].Image).To(Equal(altImage))
+			expectImage(g, altImage, pod.Status.ContainerStatuses[0].Image)
 		}, waitTimeout, pollInterval).Should(Succeed())
 
 		Expect(runtimeclient.RecordStartupDelivered(ctx, oldAttempt, k8sClient)).To(HaveOccurred(), "an old revision must not acknowledge startup on the same Pod UID")
@@ -1437,6 +1447,8 @@ mv -f /usr/bin/flock.e2e /usr/bin/flock`)
 		}, waitTimeout, pollInterval).Should(Succeed())
 
 		By("Restoring pre-attempt status to model a restart before status was saved")
+		// Any repeat of token or CSI post-processing now fails loudly: only the
+		// idempotent publication may be retried on the prepared replacement Pod.
 		Eventually(func(g Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
 			before := box.DeepCopy()
@@ -1445,16 +1457,20 @@ mv -f /usr/bin/flock.e2e /usr/bin/flock`)
 				Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, LastTransitionTime: metav1.Now(),
 			})
 			g.Expect(k8sClient.Status().Patch(ctx, box, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+			before = box.DeepCopy()
+			box.Annotations[agentsv1alpha1.AnnotationCSIVolumeConfig] = "invalid-csi-request"
+			g.Expect(k8sClient.Patch(ctx, box, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))).To(Succeed())
 		}, waitTimeout, pollInterval).Should(Succeed())
 		Eventually(func(g Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
 			condition := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
 			g.Expect(condition).NotTo(BeNil())
 			g.Expect(condition.Reason).To(Equal("StartupPublicationUncertain"))
+			g.Expect(condition.Message).NotTo(ContainSubstring("csi"), "a prepared replay must not repeat CSI post-processing")
+			out, err := podExec(box, "cat", callLog)
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(out).To(Equal("commit\ncommit\n"), "only publication is retried; /init, token and CSI are not")
 		}, waitTimeout, pollInterval).Should(Succeed(), "the controller must reconcile the replacement Pod again")
-		out, err := podExec(box, "cat", callLog)
-		Expect(err).NotTo(HaveOccurred(), out)
-		Expect(out).To(Equal("commit\n"), "an unconfirmed replay must not start a second publication")
 	})
 
 	It("rejects a health receipt from before an in-place container restart", Label("deferred-startup-race"), func(specCtx SpecContext) {
@@ -1539,7 +1555,7 @@ exec tail -f /dev/null`}
 		healthCtx, cancel := context.WithTimeout(ctx, 55*time.Second)
 		defer cancel()
 		healthResult := make(chan error, 1)
-		go func() { healthResult <- runtimeclient.WaitForStartupHealth(healthCtx, target, stale) }()
+		go func() { healthResult <- runtimeclient.WaitForStartupHealth(healthCtx, target, stale, k8sClient) }()
 		Eventually(captured, 15*time.Second).Should(BeClosed(), "kubelet must produce a fresh receipt before the restart")
 
 		By("Restarting the application before exposing the captured receipt")

@@ -87,7 +87,7 @@ func resumeDeferredStartupOnPod(ctx context.Context, sbx *Sandbox, opts Options,
 		return err
 	}
 	if request.StartupDelivered && request.StartupPodUID == string(sbx.Status.PodInfo.PodUID) {
-		return runtime.WaitForStartupHealth(ctx, sbx.Sandbox, cache.GetClient(), rtOpts...)
+		return runtime.WaitForStartupHealth(ctx, sbx.Sandbox, cache.GetClient(), cache.GetAPIReader(), rtOpts...)
 	}
 	attempt := request.StartupAttempt
 	if request.StartupDelivered || attempt == nil || attempt.PodUID != "" {
@@ -99,7 +99,7 @@ func resumeDeferredStartupOnPod(ctx context.Context, sbx *Sandbox, opts Options,
 			if err := runtime.RecordStartupDelivered(ctx, sbx.Sandbox, cache.GetClient()); err != nil {
 				return err
 			}
-			return runtime.WaitForStartupHealth(ctx, sbx.Sandbox, cache.GetClient(), rtOpts...)
+			return runtime.WaitForStartupHealth(ctx, sbx.Sandbox, cache.GetClient(), cache.GetAPIReader(), rtOpts...)
 		}
 	}
 	if attempt != nil && attempt.PodUID != "" && !request.StartupDelivered {
@@ -109,7 +109,7 @@ func resumeDeferredStartupOnPod(ctx context.Context, sbx *Sandbox, opts Options,
 		if _, err := runtime.DeliverStartupData(ctx, sbx.Sandbox, cache.GetClient(), rtOpts...); err != nil {
 			return err
 		}
-		return runtime.WaitForStartupHealth(ctx, sbx.Sandbox, cache.GetClient(), rtOpts...)
+		return runtime.WaitForStartupHealth(ctx, sbx.Sandbox, cache.GetClient(), cache.GetAPIReader(), rtOpts...)
 	}
 	if request.StartupDelivered || GetSandboxCondition(sbx.Sandbox, v1alpha1.RuntimeInitialized).Reason == "StartupPublicationUncertain" {
 		return runtime.ErrStartupPublicationUncertain

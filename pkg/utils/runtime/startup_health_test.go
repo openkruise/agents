@@ -142,7 +142,7 @@ func TestWaitForDeferredStartupHealth(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), budget)
 			defer cancel()
-			err := WaitForStartupHealth(ctx, box, cli)
+			err := WaitForStartupHealth(ctx, box, cli, cli)
 			if tt.probe && !tt.pass {
 				require.Error(t, err)
 			} else {

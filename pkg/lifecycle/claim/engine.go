@@ -470,10 +470,10 @@ func runClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 	// retriable.
 	if err := externalhook.WaitForApproval(ctx, sbx.Sandbox); err != nil {
 		if errors.Is(err, externalhook.ErrMisconfigured) {
-			return fmt.Errorf("external webhook cannot run: %w", err)
+			return false, fmt.Errorf("external webhook cannot run: %w", err)
 		}
 		log.Error(err, "external webhook did not approve, claim blocked")
-		return RetriableError{Message: fmt.Sprintf("external webhook failed: %s", err)}
+		return false, RetriableError{Message: fmt.Sprintf("external webhook failed: %s", err)}
 	}
 
 	// TODO: these post-process steps (security token, access token, CSI mount)
@@ -533,7 +533,7 @@ func runClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 		if err := runtime.SetStartupPreparation(ctx, sbx.Sandbox, cache.GetClient(), true); err != nil {
 			return false, err
 		}
-		published, err := runtime.PublishStartupAndWaitForHealth(ctx, sbx.Sandbox, cache.GetClient(), readyDeadline, rtOpts...)
+		published, err := runtime.PublishStartupAndWaitForHealth(ctx, sbx.Sandbox, cache.GetClient(), cache.GetAPIReader(), readyDeadline, rtOpts...)
 		if err != nil && !runtime.StartupPublicationMayHaveSucceeded(published, err) && !wait.Interrupted(err) {
 			err = RetriableError{Message: fmt.Sprintf("failed to deliver startup data: %v", err), cause: err}
 		}
