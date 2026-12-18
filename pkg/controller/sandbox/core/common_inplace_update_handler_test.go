@@ -685,7 +685,7 @@ func TestHandleInPlaceUpdateCommon_UnsupportedResizeFailsFast(t *testing.T) {
 	}
 
 	// The cluster cannot resize in place, so the round fails terminally instead
-	// of requeueing the rejected resize until the Claim times out.
+	// of requeuing the rejected resize until the Claim times out.
 	done, err := runClaimInplaceUpdate(ctx, handler, pod, box, newStatus)
 	require.NoError(t, err)
 	require.True(t, done)

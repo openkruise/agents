@@ -81,26 +81,6 @@ func isPauseResumeOnly(ops *agentsv1alpha1.SandboxUpdateOps) bool {
 		ops.Spec.Lifecycle.PreUpgrade == nil && ops.Spec.Lifecycle.PostUpgrade == nil
 }
 
-// mergeTemplateWithPatch applies the ops patch (Strategic Merge Patch) to the
-// sandbox's current template and returns the merged result. Raw JSON bytes are
-// used directly to preserve $patch directives (e.g. "$patch": "delete") that
-// would be lost if unmarshalled into a typed Go struct first.
-func mergeTemplateWithPatch(sbx *agentsv1alpha1.Sandbox, ops *agentsv1alpha1.SandboxUpdateOps) (*v1.PodTemplateSpec, error) {
-	originalBytes, err := json.Marshal(sbx.Spec.Template)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal original template: %w", err)
-	}
-	mergedBytes, err := strategicpatch.StrategicMergePatch(originalBytes, sanitizeTemplatePatch(ops.Spec.Patch.Raw), &v1.PodTemplateSpec{})
-	if err != nil {
-		return nil, fmt.Errorf("failed to apply strategic merge patch: %w", err)
-	}
-	merged := &v1.PodTemplateSpec{}
-	if err := json.Unmarshal(mergedBytes, merged); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal merged template: %w", err)
-	}
-	return merged, nil
-}
-
 // isSandboxTemplateMatchPatch checks whether the sandbox template already matches
 // the patch target. If applying the SMP produces no change, the sandbox is already
 // up-to-date and should be skipped entirely (no patch, no counting).

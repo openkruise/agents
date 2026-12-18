@@ -927,10 +927,11 @@ var _ = Describe("SandboxClaim", func() {
 					Namespace: namespace,
 				},
 				Spec: agentsv1alpha1.SandboxClaimSpec{
-					TemplateName:    sandboxSet.Name,
-					Replicas:        ptr.To(int32(1)),
-					SkipInitRuntime: true,
-					ClaimTimeout:    &metav1.Duration{Duration: 30 * time.Second},
+					TemplateName:         sandboxSet.Name,
+					Replicas:             ptr.To(int32(1)),
+					SkipInitRuntime:      true,
+					ReserveFailedSandbox: true, // Keep the original Sandbox and Pod available for assertions.
+					ClaimTimeout:         &metav1.Duration{Duration: 30 * time.Second},
 					WaitReadyTimeout: &metav1.Duration{
 						Duration: 2 * time.Minute,
 					},
@@ -946,22 +947,19 @@ var _ = Describe("SandboxClaim", func() {
 			defer func() { _ = k8sClient.Delete(ctx, infeasibleClaim) }()
 
 			By("Verifying sandbox InplaceUpdate condition reports infeasible resize failure")
-			Eventually(func() string {
+			Eventually(func(g Gomega) {
 				sbx := &agentsv1alpha1.Sandbox{}
-				if err := k8sClient.Get(ctx, types.NamespacedName{
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{
 					Name:      warmSandboxName,
 					Namespace: namespace,
-				}, sbx); err != nil {
-					return ""
-				}
-				for _, cond := range sbx.Status.Conditions {
-					if cond.Type == string(agentsv1alpha1.SandboxConditionInplaceUpdate) &&
-						cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected {
-						return cond.Message
-					}
-				}
-				return ""
-			}, time.Minute*3, time.Second).Should(ContainSubstring("infeasible"))
+				}, sbx)).To(Succeed())
+				g.Expect(sbx.Status.Conditions).To(ContainElement(And(
+					HaveField("Type", string(agentsv1alpha1.SandboxConditionInplaceUpdate)),
+					HaveField("Status", metav1.ConditionFalse),
+					HaveField("Reason", agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected),
+					HaveField("Message", ContainSubstring("infeasible")),
+				)))
+			}, time.Minute*3, time.Second).Should(Succeed())
 
 			By("Verifying pod CPU reflects the resize API behavior for an infeasible request")
 			pod := &corev1.Pod{}

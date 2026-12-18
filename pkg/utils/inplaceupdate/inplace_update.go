@@ -325,24 +325,7 @@ func DefaultGeneratePatchBodyFunc(opts InPlaceUpdateOptions) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		// A new target replaces only observations rewritten in this round; retain other unapplied changes in the new state.
-		if previous != nil {
-			if previous.UpdateResources && !isPodResourceResizeCompleted(pod) {
-				state.UpdateResources = true
-			}
-			if previous.UpdateImages {
-				for name, before := range previous.LastContainerStatuses {
-					if _, replaced := state.LastContainerStatuses[name]; replaced {
-						continue
-					}
-					current, found := originStatus[name]
-					if !found || !isContainerImageUpdateCompleted(current, before) {
-						state.LastContainerStatuses[name] = before
-						state.UpdateImages = true
-					}
-				}
-			}
-		}
+		retainPendingUpdateObservations(state, previous, pod, originStatus)
 		annotationsPatch[PodAnnotationInPlaceUpdateStateKey] = utils.DumpJson(state)
 	}
 	for k, v := range extensionAnnotations {
@@ -380,6 +363,28 @@ func DefaultGeneratePatchBodyFunc(opts InPlaceUpdateOptions) (string, error) {
 		}
 	}
 	return utils.DumpJson(patch), nil
+}
+
+// A new target replaces only observations rewritten in this round; retain other unapplied changes in the new state.
+func retainPendingUpdateObservations(state, previous *InPlaceUpdateState, pod *corev1.Pod, originStatus map[string]corev1.ContainerStatus) {
+	if previous == nil {
+		return
+	}
+	if previous.UpdateResources && !isPodResourceResizeCompleted(pod) {
+		state.UpdateResources = true
+	}
+	if previous.UpdateImages {
+		for name, before := range previous.LastContainerStatuses {
+			if _, replaced := state.LastContainerStatuses[name]; replaced {
+				continue
+			}
+			current, found := originStatus[name]
+			if !found || !isContainerImageUpdateCompleted(current, before) {
+				state.LastContainerStatuses[name] = before
+				state.UpdateImages = true
+			}
+		}
+	}
 }
 
 // buildContainerResourcesMap builds a map from template containers.
