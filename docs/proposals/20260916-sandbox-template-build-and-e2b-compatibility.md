@@ -231,9 +231,8 @@ sequenceDiagram
     Note over C: Draft B events enqueue
     C->>K: materialize Build Sandbox B (same name, ownerRef to B, placeholder image, /blobs emptyDir)
     SDK->>M: GET /templates/{T}/files/{filesHash}
-    loop until Sandbox B is Ready
-        M->>K: get Sandbox B / Pod B
-    end
+    M->>K: wait for Sandbox B readiness, verify Pod identity and initialize the runtime
+    M->>M: publish the verified upload route with the runtime token
     M-->>SDK: present false, upload URL, X-Access-Token header
     SDK->>SDK: PUT the archive to the upload URL with X-Access-Token
     Note over M: the gateway verifies the current Build route token and streams POST multipart to the runtime, landing at /blobs/{filesHash}.tar.gz
@@ -256,8 +255,20 @@ sequenceDiagram
 | Sandbox controller | Pod creation, runtime injection, in-place updates, and normal Sandbox lifecycle. |
 | Checkpoint provider | Captures and restores the declared business-container contents through the Checkpoint resource contract. |
 
-The build controller orchestrates Checkpoint resources; it does not
-implement the capture backend. A captured build therefore requires a
+Template Builds are optional on each backend. Manager uses the selected
+backend for ordinary templates and checkpoints even when it does not
+implement `infra.TemplateBuildProvider`. In that case, Build-specific
+requests (reserve, submit, upload preparation and status) return 400 with
+an explicit unsupported message. If the backend implements the capability,
+lookup errors propagate and the existing name conflict rules apply.
+
+The shared `templatebuild` package defines progress states and steps.
+`sandboxcr` translates between these values and Kubernetes resources and
+returns the verified upload route. Manager publishes that route and E2B
+formats the upload URL and headers.
+
+The build controller orchestrates Checkpoint resources without implementing
+the capture backend. A captured build therefore requires a
 separately installed Checkpoint provider. If the provider is missing, the
 build cannot publish Ready, and it still burns no more than its total
 build budget.

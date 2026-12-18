@@ -31,8 +31,11 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
+
+var _ infra.TemplateBuildProvider = (*Infra)(nil)
 
 // A scoped cache rejects reads in other namespaces. Discovery should see no
 // Builds there, while an unscoped list still covers all watched namespaces.
@@ -138,20 +141,28 @@ func (i *Infra) ListTemplateBuildCandidates(ctx context.Context, namespace, name
 	return candidates, nil
 }
 
-// buildReadiness distinguishes a submitted definition from one ready for delivery.
-func buildReadiness(version *v1alpha1.SandboxTemplate) (submitted, deliverable bool) {
-	submitted = sandboxtemplate.IsSubmitted(version)
-	if !submitted || version.DeletionTimestamp != nil || version.Status.Phase != v1alpha1.SandboxTemplatePhaseReady ||
-		version.Status.ObservedGeneration != version.Generation {
-		return submitted, false
+// buildReadiness keeps progress separate from the eligibility of the published artifacts.
+func buildReadiness(version *v1alpha1.SandboxTemplate) (templatebuild.State, bool) {
+	phase := version.Status.Phase
+	switch {
+	case version.Status.ObservedGeneration != version.Generation:
+		return templatebuild.Pending, false
+	case phase == v1alpha1.SandboxTemplatePhaseFailed:
+		return templatebuild.Failed, false
+	case phase == "" || phase == v1alpha1.SandboxTemplatePhasePending || !sandboxtemplate.IsSubmitted(version):
+		return templatebuild.Pending, false
+	case phase != v1alpha1.SandboxTemplatePhaseReady:
+		return templatebuild.Running, false
+	case version.DeletionTimestamp != nil:
+		return templatebuild.Ready, false
 	}
 	artifacts := version.Status.Artifacts
 	if len(artifacts) == 0 {
 		// Captured definitions must not cold-start from their pre-provisioning image.
 		cp, opts := version.Spec.Checkpoint, version.Spec.BuildOptions
-		return true, (cp == nil || !cp.Enable) && (opts == nil || len(opts.Steps) == 0)
+		return templatebuild.Ready, (cp == nil || !cp.Enable) && (opts == nil || len(opts.Steps) == 0)
 	}
-	return true, len(artifacts) == 1 && artifacts[0].Type == v1alpha1.SandboxTemplateArtifactCheckpoint && artifacts[0].Value != ""
+	return templatebuild.Ready, len(artifacts) == 1 && artifacts[0].Type == v1alpha1.SandboxTemplateArtifactCheckpoint && artifacts[0].Value != ""
 }
 
 func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateBuild {
@@ -161,22 +172,22 @@ func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateB
 		BuildID:      version.Name,
 		UID:          string(version.UID),
 		CheckpointID: templateCheckpointID(version),
-		Phase:        string(version.Status.Phase),
 		Deleting:     version.DeletionTimestamp != nil,
 		CreatedAt:    version.CreationTimestamp.Time,
 	}
-	build.Submitted, build.Deliverable = buildReadiness(version)
+	build.State, build.Deliverable = buildReadiness(version)
 	if version.Spec.Template != nil {
 		containers := version.Spec.Template.Spec.Containers
 		build.Resources = claim.CalculateResourceFromContainers(containers)
 		build.ProjectionValid = supportsCatalogResources(containers)
 	}
 	if version.Status.ObservedGeneration != version.Generation {
-		build.Phase = ""
-	} else if condition := meta.FindStatusCondition(version.Status.Conditions, v1alpha1.SandboxTemplateConditionBuildReady); condition != nil {
+		return build
+	}
+	if condition := meta.FindStatusCondition(version.Status.Conditions, v1alpha1.SandboxTemplateConditionBuildReady); condition != nil {
 		build.Message = condition.Message
 		build.LastTransitionTime = condition.LastTransitionTime.Time
-		if !condition.LastTransitionTime.IsZero() && (build.Phase == string(v1alpha1.SandboxTemplatePhaseReady) || build.Phase == string(v1alpha1.SandboxTemplatePhaseFailed)) {
+		if !condition.LastTransitionTime.IsZero() && (build.State == templatebuild.Ready || build.State == templatebuild.Failed) {
 			finishedAt := build.LastTransitionTime
 			build.FinishedAt = &finishedAt
 		}

@@ -29,7 +29,7 @@ import (
 	"github.com/envoyproxy/envoy/contrib/golang/common/go/api"
 
 	"github.com/openkruise/agents/pkg/sandboxroute"
-	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -49,7 +49,7 @@ func (f *sandboxFilter) startBuildUpload(header api.RequestHeaderMap, route sand
 	if !ok {
 		return f.rejectBuildUpload(http.StatusForbidden, "path")
 	}
-	if !sandboxtemplate.ValidFilesHash(hash) {
+	if !templatebuild.ValidFilesHash(hash) {
 		return f.rejectBuildUpload(http.StatusForbidden, "hash")
 	}
 	// Build uploads always require the route's token, even when ordinary
@@ -68,7 +68,7 @@ func (f *sandboxFilter) startBuildUpload(header api.RequestHeaderMap, route sand
 
 	var framing bytes.Buffer
 	writer := multipart.NewWriter(&framing)
-	if _, err := writer.CreateFormFile("file", path.Base(sandboxtemplate.BlobPath(hash))); err != nil {
+	if _, err := writer.CreateFormFile("file", path.Base(templatebuild.BlobPath(hash))); err != nil {
 		return f.rejectBuildUpload(http.StatusInternalServerError, "multipart_prefix")
 	}
 	prefixLength := framing.Len()
@@ -81,7 +81,7 @@ func (f *sandboxFilter) startBuildUpload(header api.RequestHeaderMap, route sand
 		suffix: append([]byte(nil), framing.Bytes()[prefixLength:]...),
 	}
 	header.Set(":method", http.MethodPost)
-	header.Set(":path", "/files?"+url.Values{"path": {sandboxtemplate.BlobPath(hash)}, "username": {"root"}}.Encode())
+	header.Set(":path", "/files?"+url.Values{"path": {templatebuild.BlobPath(hash)}, "username": {"root"}}.Encode())
 	header.Set("content-type", writer.FormDataContentType())
 	f.clearBuildUploadHeaders(header)
 	header.Set("authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("root:")))

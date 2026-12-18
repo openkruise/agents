@@ -42,6 +42,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/templatebuild"
 )
 
 func createBuildObject(t *testing.T, c client.Client, obj client.Object) {
@@ -185,9 +186,9 @@ func TestSubmitTemplateBuild(t *testing.T) {
 			v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
 			o := infra.SubmitTemplateBuildOptions{
 				Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: "busybox:1.37",
-				Steps: []sandboxtemplate.BuildStep{
-					{Command: &sandboxtemplate.BuildCommand{Command: "echo ready", User: "worker", Cwd: "/work", Env: map[string]string{"A": "1"}}},
-					{Copy: &sandboxtemplate.BuildCopy{Src: "src", Dest: "/work/", User: "worker", Mode: ptr.To(int32(0755)), FilesHash: strings.Repeat("a", 64)}},
+				Steps: []templatebuild.Step{
+					{Command: &templatebuild.Command{Command: "echo ready", User: "worker", Cwd: "/work", Env: map[string]string{"A": "1"}}},
+					{Copy: &templatebuild.Copy{Src: "src", Dest: "/work/", User: "worker", Mode: ptr.To(int32(0755)), FilesHash: strings.Repeat("a", 64)}},
 				},
 				CaptureFilesystem: true, AccelerateArtifacts: true,
 			}

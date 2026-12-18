@@ -37,6 +37,9 @@ const (
 // ErrTemplateCacheUnavailable identifies a missing template cache without exposing backend errors.
 var ErrTemplateCacheUnavailable = NewError(ErrorUnavailable, "template cache unavailable")
 
+// ErrTemplateBuildUnsupported distinguishes a missing backend capability from a failed lookup.
+var ErrTemplateBuildUnsupported = NewError(ErrorBadRequest, "template builds are not supported by this backend")
+
 type Error struct {
 	Code    ErrorCode
 	Message string

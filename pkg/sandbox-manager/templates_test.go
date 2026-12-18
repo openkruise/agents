@@ -31,9 +31,44 @@ import (
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
-	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	testutils "github.com/openkruise/agents/test/utils"
 )
+
+func TestTemplatesWithoutBuildSupport(t *testing.T) {
+	m, c := setupTestManager(t)
+	ctx := t.Context()
+	const id = "st-01234567890123456789"
+	createCatalogVersion(t, c, testutils.NewTemplateVersion("default", "app", id, v1alpha1.SandboxTemplatePhaseReady, 100))
+	// Expose only ordinary Sandbox operations, even though the underlying store has a Build.
+	m.infra = struct{ infra.Infrastructure }{m.infra}
+	for _, ref := range []string{"app", id} {
+		build, err := m.ResolveTemplateBuild(ctx, "default", "default", ref)
+		require.NoError(t, err)
+		assert.Nil(t, build)
+	}
+	entries, err := m.ListTemplateCatalog(ctx, "default")
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+	entry, err := m.GetCatalogEntry(ctx, "default", "default", "app")
+	require.NoError(t, err)
+	assert.Nil(t, entry)
+	exists, err := m.TemplateExists(ctx, "default", "app")
+	require.NoError(t, err)
+	assert.False(t, exists)
+	handled, err := m.DeleteCatalogTemplate(ctx, "default", "default", "app")
+	require.NoError(t, err)
+	assert.False(t, handled)
+
+	_, err = m.CreateTemplateBuild(ctx, infra.CreateTemplateBuildOptions{CPUCount: 1, MemoryMB: 768})
+	assert.ErrorIs(t, err, managererrors.ErrTemplateBuildUnsupported)
+	err = m.SubmitTemplateBuild(ctx, infra.SubmitTemplateBuildOptions{BuildID: id, Image: "busybox:1.37"})
+	assert.ErrorIs(t, err, managererrors.ErrTemplateBuildUnsupported)
+	_, err = m.GetTemplateBuild(ctx, infra.GetTemplateBuildOptions{BuildID: id})
+	assert.ErrorIs(t, err, managererrors.ErrTemplateBuildUnsupported)
+	_, _, err = m.PrepareTemplateUpload(ctx, "default", "app")
+	assert.ErrorIs(t, err, managererrors.ErrTemplateBuildUnsupported)
+}
 
 func TestCreateTemplateBuild(t *testing.T) {
 	m, c := setupTestManager(t)
@@ -110,7 +145,7 @@ func TestSubmitTemplateBuild(t *testing.T) {
 		submit := infra.SubmitTemplateBuildOptions{Namespace: opts.Namespace, Name: opts.Name, BuildID: id,
 			Image: "busybox:1.37", Runtimes: []string{"custom", "custom"}, CaptureFilesystem: !capture}
 		if capture {
-			submit.Steps = []sandboxtemplate.BuildStep{{Command: &sandboxtemplate.BuildCommand{Command: "echo ready"}}}
+			submit.Steps = []templatebuild.Step{{Command: &templatebuild.Command{Command: "echo ready"}}}
 		}
 		require.NoError(t, m.SubmitTemplateBuild(t.Context(), submit))
 		var v v1alpha1.SandboxTemplate

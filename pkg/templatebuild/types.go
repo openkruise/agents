@@ -14,7 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package sandboxtemplate
+// Package templatebuild defines backend-independent Build observations and instructions.
+package templatebuild
 
 import (
 	"path"
@@ -22,20 +23,33 @@ import (
 	"strings"
 )
 
-// BuildStep describes one command or file copy with its effective execution context.
-type BuildStep struct {
-	Command *BuildCommand `json:"command,omitempty"`
-	Copy    *BuildCopy    `json:"copy,omitempty"`
+// IDPrefix starts every generated template Build ID.
+const IDPrefix = "st-"
+
+// State describes progress. A Ready Build may still be ineligible for delivery.
+type State uint8
+
+const (
+	Pending State = iota
+	Running
+	Ready
+	Failed
+)
+
+// Step describes one command or file copy with its effective execution context.
+type Step struct {
+	Command *Command `json:"command,omitempty"`
+	Copy    *Copy    `json:"copy,omitempty"`
 }
 
-type BuildCommand struct {
+type Command struct {
 	Command string            `json:"command"`
 	User    string            `json:"user,omitempty"`
 	Cwd     string            `json:"cwd,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
 }
 
-type BuildCopy struct {
+type Copy struct {
 	Src       string `json:"src"`
 	Dest      string `json:"dest"`
 	User      string `json:"user,omitempty"`

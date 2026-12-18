@@ -27,6 +27,7 @@ import (
 	"github.com/openkruise/agents/api/v1alpha1"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/templatebuild"
 )
 
 func TestCatalogBuildList(t *testing.T) {
@@ -102,46 +103,54 @@ func TestGetAndFindReadyTemplateBuild(t *testing.T) {
 
 func TestTemplateBuildReadiness(t *testing.T) {
 	tests := []struct {
-		name              string
-		mutate            func(*v1alpha1.SandboxTemplate)
-		ready             bool
-		phase, checkpoint string
+		name       string
+		mutate     func(*v1alpha1.SandboxTemplate)
+		ready      bool
+		state      templatebuild.State
+		checkpoint string
 	}{
-		{name: "static", ready: true, phase: "Ready"},
+		{name: "static", ready: true, state: templatebuild.Ready},
 		{name: "accelerated static", mutate: func(v *v1alpha1.SandboxTemplate) {
 			v.Spec.ArtifactsAcceleration = &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}
-		}, ready: true, phase: "Ready"},
+		}, ready: true, state: templatebuild.Ready},
 		{name: "draft", mutate: func(v *v1alpha1.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers[0].Image = ""
 			v.Status.Phase = v1alpha1.SandboxTemplatePhasePending
-		}, phase: "Pending"},
+		}, state: templatebuild.Pending},
 		{name: "unsubmitted ready", mutate: func(v *v1alpha1.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers[0].Image = ""
-		}, phase: "Ready"},
-		{name: "deleting", mutate: func(v *v1alpha1.SandboxTemplate) { now := metav1.Now(); v.DeletionTimestamp = &now }, phase: "Ready"},
-		{name: "pending", mutate: func(v *v1alpha1.SandboxTemplate) { v.Status.Phase = v1alpha1.SandboxTemplatePhasePending }, phase: "Pending"},
+		}, state: templatebuild.Pending},
+		{name: "failed draft", mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Spec.Template.Spec.Containers[0].Image = ""
+			v.Status.Phase = v1alpha1.SandboxTemplatePhaseFailed
+		}, state: templatebuild.Failed},
+		{name: "initializing", mutate: func(v *v1alpha1.SandboxTemplate) {
+			v.Status.Phase = v1alpha1.SandboxTemplatePhaseInitializing
+		}, state: templatebuild.Running},
+		{name: "deleting", mutate: func(v *v1alpha1.SandboxTemplate) { now := metav1.Now(); v.DeletionTimestamp = &now }, state: templatebuild.Ready},
+		{name: "pending", mutate: func(v *v1alpha1.SandboxTemplate) { v.Status.Phase = v1alpha1.SandboxTemplatePhasePending }, state: templatebuild.Pending},
 		{name: "stale", mutate: func(v *v1alpha1.SandboxTemplate) { v.Generation++ }},
 		{name: "capture missing", mutate: func(v *v1alpha1.SandboxTemplate) {
 			v.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
-		}, phase: "Ready"},
+		}, state: templatebuild.Ready},
 		{name: "capture disabled", mutate: func(v *v1alpha1.SandboxTemplate) {
 			v.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: false}
-		}, ready: true, phase: "Ready"},
+		}, ready: true, state: templatebuild.Ready},
 		{name: "steps missing capture", mutate: func(v *v1alpha1.SandboxTemplate) {
 			v.Spec.BuildOptions = &v1alpha1.SandboxTemplateBuildOptions{Steps: []v1alpha1.TemplateBuildStep{{}}}
-		}, phase: "Ready"},
+		}, state: templatebuild.Ready},
 		{name: "capture", mutate: func(v *v1alpha1.SandboxTemplate) {
 			v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "cp-id"}}
-		}, ready: true, phase: "Ready", checkpoint: "cp-id"},
+		}, ready: true, state: templatebuild.Ready, checkpoint: "cp-id"},
 		{name: "empty capture", mutate: func(v *v1alpha1.SandboxTemplate) {
 			v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint}}
-		}, phase: "Ready"},
+		}, state: templatebuild.Ready},
 		{name: "unknown artifact", mutate: func(v *v1alpha1.SandboxTemplate) {
 			v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: "unknown", Value: "other"}}
-		}, phase: "Ready"},
+		}, state: templatebuild.Ready},
 		{name: "multiple artifacts", mutate: func(v *v1alpha1.SandboxTemplate) {
 			v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Value: "cp-id"}, {Type: "unknown"}}
-		}, phase: "Ready", checkpoint: "cp-id"},
+		}, state: templatebuild.Ready, checkpoint: "cp-id"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -151,12 +160,12 @@ func TestTemplateBuildReadiness(t *testing.T) {
 				tt.mutate(v)
 			}
 			b := templateBuildFromVersion(v)
-			assert.Equal(t, tt.phase, b.Phase)
+			assert.Equal(t, tt.state, b.State)
 			assert.Equal(t, tt.checkpoint, b.CheckpointID)
 			assert.Equal(t, tt.ready, b.Deliverable)
 			assert.Equal(t, "app", b.Name)
 			assert.Equal(t, string(v.UID), b.UID)
-			if tt.phase == "" {
+			if v.Generation != v.Status.ObservedGeneration {
 				assert.Empty(t, b.Message)
 			} else {
 				assert.Equal(t, "diagnostic", b.Message)

@@ -47,6 +47,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
@@ -525,7 +526,7 @@ func cloneTemplateMetadata(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandbo
 	templateName, prefix := tmpl.Name, opts.CheckPointID
 	if build := opts.TemplateBuild; build != nil {
 		templateName = build.Name
-		prefix = "sbx-" + strings.TrimPrefix(build.BuildID, sandboxtemplate.BuildIDPrefix)
+		prefix = "sbx-" + strings.TrimPrefix(build.BuildID, templatebuild.IDPrefix)
 		maps.Copy(meta.Labels, tmpl.Labels)
 		delete(meta.Labels, v1alpha1.LabelTemplateName)
 	}

@@ -44,9 +44,6 @@ func BusinessContainer(template *corev1.PodTemplateSpec) *corev1.Container {
 // worker on the Version, in the E2B key domain.
 const ExecutionIdentityAnnotation = api.E2BPrefix + "template-execution-identity"
 
-// BuildIDPrefix starts every generated template Build ID.
-const BuildIDPrefix = "st-"
-
 func IsBuildVersion(v *api.SandboxTemplate) bool {
 	return v != nil && v.Labels[api.LabelTemplateName] != ""
 }

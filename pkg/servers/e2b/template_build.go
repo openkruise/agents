@@ -33,9 +33,9 @@ import (
 
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
-	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -103,7 +103,7 @@ func (sc *Controller) GetTemplateFileUpload(r *http.Request) (web.ApiResponse[mo
 		return response, apiErr
 	}
 	hash := r.PathValue("hash")
-	if !sandboxtemplate.ValidFilesHash(hash) || r.URL.RawQuery != "" {
+	if !templatebuild.ValidFilesHash(hash) || r.URL.RawQuery != "" {
 		return response, badRequest("files hash must contain 64 lowercase hexadecimal characters and query parameters are not supported")
 	}
 	domain, apiErr := sc.resolveSandboxDomain(r)

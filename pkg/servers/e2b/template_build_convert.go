@@ -29,16 +29,16 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 
-	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
+	"github.com/openkruise/agents/pkg/templatebuild"
 )
 
 // convertedBuild is the protocol-neutral recipe submitted to Manager. Image
 // is always non-empty.
 type convertedBuild struct {
 	Image string
-	Steps []sandboxtemplate.BuildStep
+	Steps []templatebuild.Step
 }
 
 // buildCursor is the effective WORKDIR, USER, and ENV context of the E2B DSL.
@@ -101,13 +101,13 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 			if expandedBytes > maxTemplateRequestBytes {
 				return nil, badRequest("expanded build input exceeds the size limit")
 			}
-			converted.Steps = append(converted.Steps, sandboxtemplate.BuildStep{Command: ptr.To(cursor.command(step.Args[0], user))})
+			converted.Steps = append(converted.Steps, templatebuild.Step{Command: ptr.To(cursor.command(step.Args[0], user))})
 		case "COPY":
 			if len(step.Args) < 2 || len(step.Args) > 4 ||
-				!sandboxtemplate.ValidCopySource(step.Args[0]) || step.Args[1] == "" {
+				!templatebuild.ValidCopySource(step.Args[0]) || step.Args[1] == "" {
 				return nil, badRequest("steps[%d].args must carry [relative source, destination, user?, octal mode?]", i)
 			}
-			if !sandboxtemplate.ValidFilesHash(step.FilesHash) {
+			if !templatebuild.ValidFilesHash(step.FilesHash) {
 				return nil, badRequest("steps[%d].filesHash must contain 64 lowercase hexadecimal characters", i)
 			}
 			user := cursor.user
@@ -121,7 +121,7 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 					dest += "/"
 				}
 			}
-			copy := &sandboxtemplate.BuildCopy{Src: step.Args[0], Dest: dest, User: user, FilesHash: step.FilesHash}
+			copy := &templatebuild.Copy{Src: step.Args[0], Dest: dest, User: user, FilesHash: step.FilesHash}
 			if len(step.Args) == 4 && step.Args[3] != "" {
 				mode, err := strconv.ParseUint(step.Args[3], 8, 12)
 				if err != nil {
@@ -133,7 +133,7 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 			if expandedBytes > maxTemplateRequestBytes {
 				return nil, badRequest("expanded build input exceeds the size limit")
 			}
-			converted.Steps = append(converted.Steps, sandboxtemplate.BuildStep{Copy: copy})
+			converted.Steps = append(converted.Steps, templatebuild.Step{Copy: copy})
 		case "WORKDIR":
 			if len(step.Args) != 1 || !path.IsAbs(step.Args[0]) {
 				return nil, badRequest("steps[%d].args must carry one absolute path", i)
@@ -182,8 +182,8 @@ func convertBuildBase(fromImage, fromTemplate *string) (string, *web.ApiError) {
 	return *fromImage, nil
 }
 
-func (c *buildCursor) command(command, user string) sandboxtemplate.BuildCommand {
-	folded := sandboxtemplate.BuildCommand{
+func (c *buildCursor) command(command, user string) templatebuild.Command {
+	folded := templatebuild.Command{
 		Command: command,
 		User:    user,
 		Cwd:     c.cwd,

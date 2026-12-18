@@ -38,7 +38,7 @@ import (
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/logs"
@@ -46,7 +46,7 @@ import (
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
-func (i *Infra) PrepareBuildSandboxForUpload(ctx context.Context, namespace, name, token string) (infra.Sandbox, error) {
+func (i *Infra) PrepareBuildSandboxForUpload(ctx context.Context, namespace, name, token string) (*sandboxroute.Route, error) {
 	if namespace == "" || name == "" {
 		return nil, managererrors.NewError(managererrors.ErrorBadRequest, "template namespace and name are required")
 	}
@@ -104,7 +104,7 @@ func selectTemplateUploadDraft(versions []api.SandboxTemplate, name string) (sel
 	return selected, false, nil
 }
 
-func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTemplate, token string) (infra.Sandbox, error) {
+func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTemplate, token string) (*sandboxroute.Route, error) {
 	start := time.Now()
 	state := &templateUploadSandbox{
 		infra: i, key: client.ObjectKeyFromObject(draft),
@@ -132,7 +132,7 @@ func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTem
 	return state.uploadTarget(ctx, token)
 }
 
-func (s *templateUploadSandbox) uploadTarget(ctx context.Context, token string) (infra.Sandbox, error) {
+func (s *templateUploadSandbox) uploadTarget(ctx context.Context, token string) (*sandboxroute.Route, error) {
 	// A newer reservation may have arrived during runtime initialization.
 	// Recheck the active Draft before issuing the upload address.
 	versions, err := s.infra.listTemplateBuilds(ctx, s.key.Namespace, s.templateName)
@@ -164,10 +164,14 @@ func (s *templateUploadSandbox) uploadTarget(ctx context.Context, token string) 
 	if err != nil {
 		return nil, templateError(err, "revalidate build sandbox %s", s.key.Name)
 	}
-	if utils.GetAccessToken(current) != token {
+	route, err := sandboxroute.RouteFromSandbox(current)
+	if err != nil {
+		return nil, managererrors.WrapError(managererrors.ErrorUnavailable, err, "prepare build upload route")
+	}
+	if route.AccessToken != token {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "runtime token of build %s has not converged", s.key.Name)
 	}
-	return AsSandbox(current, s.infra.Cache), nil
+	return &route, nil
 }
 
 // templateUploadSandbox tracks the identity of a build's Sandbox and Pod

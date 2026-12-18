@@ -28,12 +28,12 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
-	"github.com/openkruise/agents/api/v1alpha1"
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	"github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/utils/pagination"
 )
 
@@ -360,12 +360,12 @@ func catalogTemplateInfo(build infra.TemplateBuild, count int) *models.TemplateI
 }
 
 func catalogBuildStatus(build infra.TemplateBuild) string {
-	switch {
-	case build.Phase == string(v1alpha1.SandboxTemplatePhaseFailed):
+	switch build.State {
+	case templatebuild.Failed:
 		return buildStatusError
-	case !build.Submitted, build.Phase == "", build.Phase == string(v1alpha1.SandboxTemplatePhasePending):
+	case templatebuild.Pending:
 		return buildStatusWaiting
-	case build.Phase == string(v1alpha1.SandboxTemplatePhaseReady):
+	case templatebuild.Ready:
 		return buildStatusReady
 	default:
 		return "building"

@@ -136,9 +136,9 @@ func TestTemplateUploadAfterReadyBuild(t *testing.T) {
 		}
 		return c.List(ctx, list, opts...)
 	}})
-	worker, err := i.PrepareBuildSandboxForUpload(t.Context(), draft.Namespace, "app", "test-token")
+	route, err := i.PrepareBuildSandboxForUpload(t.Context(), draft.Namespace, "app", "test-token")
 	require.NoError(t, err)
-	require.Equal(t, draft.Name, worker.GetName())
+	require.Equal(t, draft.Name, route.Name)
 }
 
 func TestTemplateUploadInitialize(t *testing.T) {
@@ -224,12 +224,12 @@ func TestTemplateUploadInitialize(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			result, err := i.initializeBuildUpload(ctx, draft, "new-test-token")
+			route, err := i.initializeBuildUpload(ctx, draft, "new-test-token")
 			requests := initRequests()
 			if tt.code != "" {
 				require.Error(t, err)
 				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
-				assert.Nil(t, result)
+				assert.Nil(t, route)
 				if tt.terminalPod != "" {
 					assert.Zero(t, len(requests), "terminal Pods must be rejected before runtime initialization")
 					require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
@@ -238,7 +238,7 @@ func TestTemplateUploadInitialize(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.NotNil(t, result)
+			require.NotNil(t, route)
 			require.Equal(t, 1, len(requests))
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), box))
 			token := utils.GetAccessToken(box)
@@ -255,8 +255,6 @@ func TestTemplateUploadInitialize(t *testing.T) {
 			var init runtimeconfig.InitRuntimeOptions
 			require.NoError(t, json.Unmarshal([]byte(box.Annotations[api.AnnotationInitRuntimeRequest]), &init))
 			assert.True(t, init.AccessToken == token, "init annotation must carry the persisted token")
-			route, err := result.GetRoute(ctx)
-			require.NoError(t, err)
 			assert.True(t, route.AccessToken == token, "route must carry the persisted token")
 			assert.Equal(t, box.UID, route.UID)
 			if tt.conflicts > 0 {

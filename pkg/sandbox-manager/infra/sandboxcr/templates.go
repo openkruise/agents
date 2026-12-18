@@ -41,6 +41,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/templatebuild"
 )
 
 // templateCacheBackoff bridges informer lag for a Build queried right after its creation.
@@ -198,7 +199,7 @@ func submittedVersion(version *v1alpha1.SandboxTemplate, opts infra.SubmitTempla
 	return desired, nil
 }
 
-func templateBuildOptions(steps []sandboxtemplate.BuildStep) *v1alpha1.SandboxTemplateBuildOptions {
+func templateBuildOptions(steps []templatebuild.Step) *v1alpha1.SandboxTemplateBuildOptions {
 	if len(steps) == 0 {
 		return nil
 	}

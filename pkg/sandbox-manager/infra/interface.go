@@ -251,6 +251,28 @@ var ErrSandboxNotFound = errors.New("sandbox not found")
 // preserve their underlying cause when wrapping this sentinel.
 var ErrSandboxIDAmbiguous = errors.New("sandbox ID is ambiguous")
 
+// TemplateBuildProvider is an optional capability of the selected Infrastructure.
+// Backends without it still support ordinary templates and checkpoints. Once
+// advertised, lookup failures are errors and must not trigger legacy fallback.
+type TemplateBuildProvider interface {
+	CreateTemplateBuild(ctx context.Context, opts CreateTemplateBuildOptions) error
+	GetTemplateBuild(ctx context.Context, opts GetTemplateBuildOptions) (TemplateBuild, error)
+	SubmitTemplateBuild(ctx context.Context, opts SubmitTemplateBuildOptions) error
+	// FindReadyTemplateBuild looks up one Build by ID. It returns nil for an
+	// absent Build and a not-found error for an existing, undeliverable Build.
+	FindReadyTemplateBuild(ctx context.Context, namespace, buildID string) (*TemplateBuild, error)
+	// ListTemplateBuildCandidates returns lightweight observations for all Builds
+	// of the named template, including Builds that cannot be delivered.
+	ListTemplateBuildCandidates(ctx context.Context, namespace, name string) ([]TemplateBuildCandidate, error)
+	// PrepareBuildSandboxForUpload returns the active Draft's verified route,
+	// including the runtime token that authorizes uploads.
+	PrepareBuildSandboxForUpload(ctx context.Context, namespace, name, token string) (*sandboxroute.Route, error)
+	// ListTemplateBuilds enumerates Build Versions, optionally restricted to a logical template name.
+	ListTemplateBuilds(ctx context.Context, namespace, name string) ([]TemplateBuild, error)
+	// DeleteTemplateBuild requests deletion of the selected Build UID.
+	DeleteTemplateBuild(ctx context.Context, build TemplateBuild) error
+}
+
 type Infrastructure interface {
 	Run(ctx context.Context) error // Starts the infrastructure
 	Stop(ctx context.Context)      // Stops the infrastructure
@@ -273,22 +295,6 @@ type Infrastructure interface {
 	SelectSucceededCheckpoints(ctx context.Context, opts SelectSucceededCheckpointsOptions) ([]CheckpointInfo, error)
 	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions) (Sandbox, ClaimMetrics, error)
 	CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (Sandbox, CloneMetrics, error)
-	CreateTemplateBuild(ctx context.Context, opts CreateTemplateBuildOptions) error
-	GetTemplateBuild(ctx context.Context, opts GetTemplateBuildOptions) (TemplateBuild, error)
-	SubmitTemplateBuild(ctx context.Context, opts SubmitTemplateBuildOptions) error
-	// FindReadyTemplateBuild looks up one Build by ID. It returns nil for an
-	// absent Build and a not-found error for an existing, undeliverable Build.
-	FindReadyTemplateBuild(ctx context.Context, namespace, buildID string) (*TemplateBuild, error)
-	// ListTemplateBuildCandidates returns lightweight observations for all Builds
-	// of the named template, including Builds that cannot be delivered.
-	ListTemplateBuildCandidates(ctx context.Context, namespace, name string) ([]TemplateBuildCandidate, error)
-	// PrepareBuildSandboxForUpload selects the template name's active Draft, waits for
-	// its placeholder sandbox, binds its execution identity, and prepares its runtime token.
-	PrepareBuildSandboxForUpload(ctx context.Context, namespace, name, token string) (Sandbox, error)
-	// ListTemplateBuilds enumerates Build Versions, optionally restricted to a logical template name.
-	ListTemplateBuilds(ctx context.Context, namespace, name string) ([]TemplateBuild, error)
-	// DeleteTemplateBuild requests deletion of the selected Build UID.
-	DeleteTemplateBuild(ctx context.Context, build TemplateBuild) error
 	DeleteCheckpoint(ctx context.Context, opts DeleteCheckpointOptions) error
 	CreateVolume(ctx context.Context, opts CreateVolumeOptions) (*VolumeInfo, error)
 	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]*VolumeInfo, error)

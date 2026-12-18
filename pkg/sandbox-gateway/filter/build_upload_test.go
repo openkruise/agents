@@ -39,8 +39,8 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-gateway/registry"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
-	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -209,7 +209,7 @@ func TestBuildUploadMultipartStreams(t *testing.T) {
 			endpoint, err := url.ParseRequestURI(h.Path())
 			require.NoError(t, err)
 			require.Equal(t, "/files", endpoint.Path)
-			require.Equal(t, url.Values{"path": {sandboxtemplate.BlobPath(strings.Repeat("a", 64))}, "username": {"root"}}, endpoint.Query())
+			require.Equal(t, url.Values{"path": {templatebuild.BlobPath(strings.Repeat("a", 64))}, "username": {"root"}}, endpoint.Query())
 			require.NotContains(t, h.Path(), "signature")
 			for _, key := range []string{"content-length", "transfer-encoding", "content-encoding", "x-api-key", DefaultTrafficAccessTokenHeader, f.config.GetTrafficAccessTokenHeader()} {
 				require.Empty(t, h.Values(key), key)

@@ -41,6 +41,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	webhookutils "github.com/openkruise/agents/pkg/webhook/utils"
 )
 
@@ -242,7 +243,7 @@ func validateBuildOptions(spec agentsv1alpha1.SandboxTemplateSpec) field.ErrorLi
 // 64-character lowercase hex digest.
 func validateCopyStep(copy *agentsv1alpha1.TemplateBuildCopy, stepPath *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	if !sandboxtemplate.ValidCopySource(copy.Src) {
+	if !templatebuild.ValidCopySource(copy.Src) {
 		errs = append(errs, field.Invalid(stepPath.Child("copy", "src"), copy.Src, "must remain inside the build context"))
 	}
 	if !path.IsAbs(copy.Dest) {
@@ -250,7 +251,7 @@ func validateCopyStep(copy *agentsv1alpha1.TemplateBuildCopy, stepPath *field.Pa
 	}
 	if copy.FilesHash == "" {
 		errs = append(errs, field.Required(stepPath.Child("copy", "filesHash"), "filesHash is required"))
-	} else if !sandboxtemplate.ValidFilesHash(copy.FilesHash) {
+	} else if !templatebuild.ValidFilesHash(copy.FilesHash) {
 		errs = append(errs, field.Invalid(stepPath.Child("copy", "filesHash"), copy.FilesHash, "must be a 64-character lowercase hex digest"))
 	}
 	return errs

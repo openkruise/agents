@@ -26,8 +26,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
+	"github.com/openkruise/agents/pkg/templatebuild"
 )
 
 // Captured from e2b Python SDK 2.56.0 Template.to_json(). It pins the actual
@@ -74,13 +74,13 @@ func TestConvertBuildRecipeSDK256WireFixture(t *testing.T) {
 			expected: &convertedBuild{
 				Image: "python:3.12-slim",
 				Steps: expectedBuildSteps(
-					sandboxtemplate.BuildCommand{
+					templatebuild.Command{
 						Command: "python -m pip install numpy && python -m pip install pandas",
 						User:    "agent",
 						Cwd:     "/app",
 						Env:     map[string]string{"MODE": "build", "PORT": "8080"},
 					},
-					sandboxtemplate.BuildCommand{
+					templatebuild.Command{
 						Command: "echo forced",
 						User:    "root",
 						Cwd:     "/app",
@@ -99,7 +99,7 @@ func TestConvertBuildRecipeSDK256WireFixture(t *testing.T) {
 			fixture: sdk256GlobalForceRecipe,
 			expected: &convertedBuild{
 				Image: "python:3.12-slim",
-				Steps: expectedBuildSteps(sandboxtemplate.BuildCommand{Command: "echo hello"}),
+				Steps: expectedBuildSteps(templatebuild.Command{Command: "echo hello"}),
 			},
 			check: func(t *testing.T, request models.TemplateBuildStartV2) {
 				assert.True(t, request.Force)
@@ -160,8 +160,8 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
 				Steps: expectedBuildSteps(
-					sandboxtemplate.BuildCommand{Command: "echo default", User: "agent", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
-					sandboxtemplate.BuildCommand{Command: "apt-get update", User: "root", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
+					templatebuild.Command{Command: "echo default", User: "agent", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
+					templatebuild.Command{Command: "apt-get update", User: "root", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
 				),
 			},
 		},
@@ -179,8 +179,8 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
 				Steps: expectedBuildSteps(
-					sandboxtemplate.BuildCommand{Command: "echo build", Env: map[string]string{"MODE": "build"}},
-					sandboxtemplate.BuildCommand{Command: "echo run", Env: map[string]string{"MODE": "run"}},
+					templatebuild.Command{Command: "echo build", Env: map[string]string{"MODE": "build"}},
+					templatebuild.Command{Command: "echo run", Env: map[string]string{"MODE": "run"}},
 				),
 			},
 		},
@@ -197,7 +197,7 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			},
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
-				Steps: expectedBuildSteps(sandboxtemplate.BuildCommand{Command: "prepare"}),
+				Steps: expectedBuildSteps(templatebuild.Command{Command: "prepare"}),
 			},
 		},
 	}
@@ -373,8 +373,8 @@ func TestConvertBuildRecipeRejects(t *testing.T) {
 	}
 }
 
-func expectedBuildSteps(commands ...sandboxtemplate.BuildCommand) []sandboxtemplate.BuildStep {
-	steps := make([]sandboxtemplate.BuildStep, len(commands))
+func expectedBuildSteps(commands ...templatebuild.Command) []templatebuild.Step {
+	steps := make([]templatebuild.Step, len(commands))
 	for i := range commands {
 		steps[i].Command = &commands[i]
 	}
@@ -435,7 +435,7 @@ func TestBuildRecipeUploadCopy(t *testing.T) {
 			}
 			require.Nil(t, apiErr)
 			require.Len(t, converted.Steps, 2)
-			assert.Equal(t, &sandboxtemplate.BuildCopy{Src: tt.args[0], Dest: tt.dest, User: tt.copyUser, FilesHash: hash, Mode: tt.mode}, converted.Steps[0].Copy)
+			assert.Equal(t, &templatebuild.Copy{Src: tt.args[0], Dest: tt.dest, User: tt.copyUser, FilesHash: hash, Mode: tt.mode}, converted.Steps[0].Copy)
 			assert.Equal(t, tt.user, converted.Steps[1].Command.User, "COPY override must not change the user cursor")
 		})
 	}

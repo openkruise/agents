@@ -23,7 +23,7 @@ import (
 
 	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
-	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
@@ -119,18 +119,16 @@ type TemplateBuild struct {
 	Name    string
 	BuildID string
 	// UID distinguishes a Build from a later Build that reuses its ID.
-	UID string
-	// Submitted reports that the build definition has been accepted.
-	Submitted bool
+	UID   string
+	State templatebuild.State
 	// Deliverable reflects the backend's published-build eligibility check.
 	Deliverable bool
-	Phase       string
 	Message     string
 	// LastTransitionTime is the timestamp of the observed build condition.
 	LastTransitionTime time.Time
 	// CheckpointID restores a captured Build and is empty for a static definition.
 	CheckpointID string
-	// Deleting reports that Kubernetes deletion has been requested.
+	// Deleting reports that deletion has been requested.
 	Deleting bool
 	// CreatedAt orders Build projections for catalogs.
 	CreatedAt time.Time
@@ -166,7 +164,7 @@ type SubmitTemplateBuildOptions struct {
 	BuildID             string
 	Image               string
 	Runtimes            []string
-	Steps               []sandboxtemplate.BuildStep
+	Steps               []templatebuild.Step
 	CaptureFilesystem   bool
 	AccelerateArtifacts bool
 }
