@@ -481,11 +481,13 @@ func TestTemplateUploadCancellationAndIdentity(t *testing.T) {
 
 func TestTemplateUploadWaitForWorker(t *testing.T) {
 	for _, tt := range []struct {
-		name   string
-		failed bool
+		name             string
+		failed           bool
+		submitDuringWait bool
 	}{
 		{name: "ready sandbox without a Pod cache entry"},
 		{name: "definitive startup failure", failed: true},
+		{name: "Draft submitted during wait preserves timeout", submitDuringWait: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -500,6 +502,14 @@ func TestTemplateUploadWaitForWorker(t *testing.T) {
 				go func() { done <- s.waitForReadySandbox(ctx) }()
 				synctest.Wait()
 				require.Empty(t, done)
+				if tt.submitDuringWait {
+					v.Spec.Template.Spec.Containers[0].Image = "busybox:1.37"
+					require.NoError(t, c.Update(ctx, v))
+					err := <-done
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.ErrorContains(t, err, "Sandbox not created")
+					return
+				}
 				require.NoError(t, c.Create(ctx, box))
 				if tt.failed {
 					box.Status.Conditions[0].Status = metav1.ConditionFalse

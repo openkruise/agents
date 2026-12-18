@@ -1,4 +1,4 @@
-"""Exercise static template delivery and COPY/RUN builds through the E2B SDK."""
+"""Exercise template delivery, supersession and COPY/RUN builds through the E2B SDK."""
 import json
 import os
 import subprocess
@@ -7,13 +7,14 @@ import uuid
 
 import pytest
 import requests
-from e2b import Template
+from e2b import BuildInfo, Template
 from e2b_code_interpreter import Sandbox
 
-from utils import SDK_REQUEST_TIMEOUT_SECONDS, get_sandbox_cr
+from utils import SANDBOX_ID_LABEL, SDK_REQUEST_TIMEOUT_SECONDS, get_sandbox_cr
 
 BUILD_RESOURCES = {"cpu_count": 1, "memory_mb": 768}
 BUILD_RESULT_PATH = "/tmp/template-result.txt"
+TEMPLATE_NAME_LABEL = "e2b.agents.kruise.io/template-name"
 
 
 def _kubectl(*args):
@@ -46,20 +47,31 @@ def template_image(config, request):
 
 
 @pytest.fixture
-def template(config, sandbox_context, request, template_image):
+def template_api(config, sandbox_context):
+    # The SDK combines reservation and submission and cannot submit an existing Draft.
+    headers = {"X-API-Key": config.api_key, "x-request-id": sandbox_context.request_id}
+
+    def send(method, path, expected, **kwargs):
+        response = requests.request(method, config.api_url.rstrip("/") + path, headers=headers,
+                                    timeout=SDK_REQUEST_TIMEOUT_SECONDS, **kwargs)
+        assert response.status_code == expected, response.text if not response.ok else path
+        return response
+
+    return send
+
+
+@pytest.fixture
+def template(config, sandbox_context, request, template_image, template_api):
     name = f"e2e-template-{uuid.uuid4().hex[:16]}"
     sandbox_context.add_log_grep(name)
     headers = {"x-request-id": sandbox_context.request_id}
     opts = {"headers": headers, "request_timeout": SDK_REQUEST_TIMEOUT_SECONDS}
-    rest = {"headers": {"X-API-Key": config.api_key, **headers}, "timeout": SDK_REQUEST_TIMEOUT_SECONDS}
-    url = config.api_url.rstrip("/")
 
     def check_default(build):
         assert build.template_id == name
         sandbox_context.add_log_grep(build.build_id)
         # Pinned SDKs lack get_info, and newer ones parse defaultBuild.buildID as a UUID.
-        detail = requests.get(f"{url}/v2/templates/{name}", **rest)
-        assert detail.status_code == 200, detail.text
+        detail = template_api("GET", f"/v2/templates/{name}", 200)
         assert detail.json()["defaultBuild"]["buildID"] == build.build_id
 
     yield name, opts, check_default
@@ -69,8 +81,10 @@ def template(config, sandbox_context, request, template_image):
     if hasattr(Template, "delete"):
         assert Template.delete(name, **opts)
     else:
-        response = requests.delete(f"{url}/templates/{name}", **rest)
-        assert response.status_code == 204, response.text
+        template_api("DELETE", f"/templates/{name}", 204)
+    if os.environ.get("TEMPLATE_BUILD_PLACEHOLDER_IMAGE"):
+        # Foreground deletion also releases the unsubmitted Draft's worker.
+        _kubectl("wait", "--for=delete", "sandboxtemplates", "-A", "-l", f"{TEMPLATE_NAME_LABEL}={name}", "--timeout=60s")
 
 
 def _business(containers):
@@ -78,23 +92,73 @@ def _business(containers):
 
 
 @pytest.mark.timeout(300)
-def test_template_static_build_and_delivery(template_image, template, sandbox_context):
+def test_template_static_build_and_delivery(config, template_image, template, sandbox_context):
+    """Rebuilding switches the default without invalidating the original Build ID."""
     name, opts, check_default = template
-    build = Template.build(Template().from_image(template_image), name, **BUILD_RESOURCES, **opts)
-    check_default(build)
+    updated_image = config.images.inplace_update
+    assert updated_image != template_image
+    first = Template.build(Template().from_image(template_image), name, **BUILD_RESOURCES, **opts)
+    check_default(first)
+    time.sleep(1)  # Kubernetes reservation timestamps have second precision.
+    second = Template.build(Template().from_image(updated_image), name, **BUILD_RESOURCES, **opts)
+    check_default(second)
 
-    sandbox = sandbox_context.add(Sandbox.create(template=name, timeout=300, **opts))
-    cr = get_sandbox_cr(sandbox)
-    business = _business(cr["spec"]["template"]["spec"]["containers"])
-    assert business["image"] == template_image
-    assert business["resources"]["requests"]["memory"] == f"{BUILD_RESOURCES['memory_mb']}Mi"
-    assert sandbox.commands.run("echo template-ok").stdout.strip() == "template-ok"
+    for ref, image in [(name, updated_image), (first.build_id, template_image)]:
+        sandbox = sandbox_context.add(Sandbox.create(template=ref, timeout=300, **opts))
+        cr = get_sandbox_cr(sandbox)
+        business = _business(cr["spec"]["template"]["spec"]["containers"])
+        assert business["image"] == image
+        assert business["resources"]["requests"]["memory"] == f"{BUILD_RESOURCES['memory_mb']}Mi"
+        assert sandbox.commands.run("echo template-ok").stdout.strip() == "template-ok"
 
-    if os.environ.get("TEMPLATE_BUILD_PLACEHOLDER_IMAGE"):
-        # SDK deletion is asynchronous. Free the single kind worker's CPU before the next Build.
+        # SDK deletion is asynchronous. Free the kind worker's CPU before the next cold start.
         sandbox_context.cleanup()
         _kubectl("wait", "--for=delete", "pod", cr["status"]["podInfo"]["name"],
                  "-n", cr["metadata"]["namespace"], "--timeout=60s")
+
+
+def test_template_superseded_draft(template, template_api, template_image):
+    name, opts, check_default = template
+
+    def reserve():
+        body = {"name": name, "cpuCount": BUILD_RESOURCES["cpu_count"], "memoryMB": BUILD_RESOURCES["memory_mb"]}
+        draft = template_api("POST", "/v3/templates", 202, json=body).json()
+        build = BuildInfo(template_id=name, build_id=draft["buildID"], name=name, alias=name)
+        # Wait for the reservation to be visible before testing selection by name.
+        assert Template.get_build_status(build, **opts).status == "waiting"
+        return build
+
+    older = reserve()
+    time.sleep(1)  # Avoid a same-second tie between reservations.
+    newer = reserve()
+    submit = f"/v2/templates/{name}/builds"
+    recipe = {"fromImage": template_image}
+    rejected = template_api("POST", f"{submit}/{older.build_id}", 409, json=recipe)
+    assert "superseded by a newer reservation" in rejected.text
+
+    probe = f"/templates/{name}/files/{'a' * 64}"
+    if os.environ.get("TEMPLATE_BUILD_PLACEHOLDER_IMAGE"):
+        upload_url = template_api("GET", probe, 201).json()["url"]
+        meta = next(v["metadata"] for v in _versions(name) if v["metadata"]["name"] == newer.build_id)
+        worker_id = meta["labels"].get(SANDBOX_ID_LABEL, f"{meta['namespace']}--{newer.build_id}")
+        assert worker_id in upload_url
+
+    template_api("POST", f"{submit}/{newer.build_id}", 202, json=recipe)
+    _wait_ready(newer, opts)
+    check_default(newer)
+    # Once the newest Draft is submitted, uploads must not fall back to the older one.
+    assert "no active upload Draft" in template_api("GET", probe, 409).text
+
+
+def _wait_ready(build, opts):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        status = Template.get_build_status(build, **opts)
+        assert status.status != "error", status.reason
+        if status.status == "ready":
+            return
+        time.sleep(1)
+    pytest.fail(f"Build {build.build_id} timed out waiting for Ready")
 
 
 def _get(namespace, kind, name):
@@ -105,9 +169,13 @@ def _check_owner(meta, version):
     assert any(ref.get("controller") and ref["uid"] == version["uid"] for ref in meta["ownerReferences"])
 
 
+def _versions(name):
+    selector = f"{TEMPLATE_NAME_LABEL}={name}"
+    return json.loads(_kubectl("get", "sandboxtemplates", "-A", "-l", selector, "-o", "json"))["items"]
+
+
 def _placeholder_worker(name):
-    selector = f"e2b.agents.kruise.io/template-name={name}"
-    (version,) = json.loads(_kubectl("get", "sandboxtemplates", "-A", "-l", selector, "-o", "json"))["items"]
+    (version,) = _versions(name)
     meta = version["metadata"]
     box = _get(meta["namespace"], "sandbox", meta["name"])
     _check_owner(box["metadata"], meta)
@@ -152,7 +220,8 @@ def _mock_checkpoint(cp, worker, expected_content):
 
 @pytest.mark.skipif(not os.environ.get("TEMPLATE_BUILD_PLACEHOLDER_IMAGE"),
                     reason="requires the Build Sandbox placeholder image and standalone gateway")
-def test_template_copy_run_with_mock_checkpoint(config, template, tmp_path):
+def test_template_copy_run_with_mock_checkpoint(config, template, tmp_path, template_image):
+    """A submitted build can finish after a newer build without reclaiming the default."""
     name, opts, check_default = template
     assert config.images.inplace_update != os.environ["TEMPLATE_BUILD_PLACEHOLDER_IMAGE"]
     (tmp_path / "input.txt").write_text(name)
@@ -178,22 +247,22 @@ def test_template_copy_run_with_mock_checkpoint(config, template, tmp_path):
     assert version["name"] == build.build_id
     namespace = version["namespace"]
     checkpoint = f"{build.build_id}-checkpoint"
-    checkpoint_id = None
+    time.sleep(1)  # Keep the next reservation in a later second even on fast workers.
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         status = Template.get_build_status(build, **opts)
         assert status.status != "error", status.reason
-        if status.status == "ready":
+        if _kubectl("get", "checkpoint", checkpoint, "-n", namespace, "--ignore-not-found", "-o", "name"):
             break
-        if not checkpoint_id:
-            raw = _kubectl("get", "checkpoint", checkpoint, "-n", namespace, "--ignore-not-found", "-o", "json")
-            if raw.strip():
-                checkpoint_id = _mock_checkpoint(json.loads(raw), worker, name)
         time.sleep(1)
     else:
-        pytest.fail(f"Build {build.build_id} timed out waiting for {'Ready' if checkpoint_id else checkpoint}")
+        pytest.fail(f"Build {build.build_id} timed out waiting for checkpoint")
 
-    assert checkpoint_id
+    # The pending checkpoint keeps the first build in flight until the second is Ready.
+    newer = Template.build(Template().from_image(template_image), name, **BUILD_RESOURCES, **opts)
+    check_default(newer)
+    checkpoint_id = _mock_checkpoint(_get(namespace, "checkpoint", checkpoint), worker, name)
+    _wait_ready(build, opts)
     ready = _get(namespace, "sandboxtemplate", build.build_id)
     assert ready["status"]["artifacts"] == [{"type": "checkpoint", "name": checkpoint, "value": checkpoint_id}]
-    check_default(build)
+    check_default(newer)

@@ -250,26 +250,19 @@ func (s *templateUploadSandbox) waitForReadySandbox(ctx context.Context) error {
 		return err
 	}
 	s.sandboxUID, s.podUID = ready.UID, ready.Status.PodInfo.PodUID
-	// The fast path already checked ownership. After a wake, check the Draft
-	// and the newly observed worker against the UIDs we are about to bind.
-	if ready != box {
-		_, err = s.read(ctx)
-	}
-	return err
+	return nil
 }
 
-// Only sample the local Pod cache for diagnostics when the wait expires.
+// Sample the caches without revalidating the Draft after the wait has expired.
 func (s *templateUploadSandbox) uploadTimeout(ctx context.Context, cause error) error {
 	diagCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
 	defer cancel()
+	c := s.infra.Cache.GetClient()
 	last := "Sandbox not created"
-	box, err := s.read(diagCtx)
-	if err != nil {
-		return errors.Join(cause, err)
-	}
-	if box != nil {
+	box := &api.Sandbox{}
+	if err := c.Get(diagCtx, s.key, box); err == nil {
 		pod := &corev1.Pod{}
-		err := s.infra.Cache.GetClient().Get(diagCtx, client.ObjectKey{Namespace: box.Namespace, Name: api.PodNameFor(box)}, pod)
+		err := c.Get(diagCtx, client.ObjectKey{Namespace: box.Namespace, Name: api.PodNameFor(box)}, pod)
 		switch {
 		case apierrors.IsNotFound(err):
 			last = "Pod not found"
@@ -280,6 +273,8 @@ func (s *templateUploadSandbox) uploadTimeout(ctx context.Context, cause error) 
 		default:
 			last = "waiting for Sandbox readiness"
 		}
+	} else if !apierrors.IsNotFound(err) {
+		return errors.Join(cause, err)
 	}
 	klog.FromContext(ctx).Info("build upload timed out", "lastObserved", last)
 	return fmt.Errorf("%w (last observed: %s)", cause, last)
