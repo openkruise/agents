@@ -218,9 +218,27 @@ var _ = Describe("InplaceUpdate Claim Path (SandboxClaim delivery)", func() {
 					Template: &corev1.PodTemplateSpec{
 						Spec: corev1.PodSpec{
 							InitContainers: []corev1.Container{{
-								Name:    "runtime",
-								Image:   "openkruise/agent-runtime:v0.2.0",
-								Command: []string{"sh", "/workspace/entrypoint.sh"},
+								Name:  "runtime",
+								Image: "openkruise/agent-runtime:v0.2.0",
+								// Wait for the artifact copy to finish before starting the main container.
+								// Do not overwrite the artifacts if the sidecar restarts.
+								Command: []string{"sh", "-ec", `
+if [ ! -f "$ENVD_DIR/.artifacts-ready" ]; then
+    cp /workspace/envd /workspace/envd-run.sh "$ENVD_DIR/"
+    chmod +x "$ENVD_DIR/envd" "$ENVD_DIR/envd-run.sh"
+    touch "$ENVD_DIR/.artifacts-ready"
+fi
+exec sleep inf
+`},
+								StartupProbe: &corev1.Probe{
+									ProbeHandler: corev1.ProbeHandler{
+										Exec: &corev1.ExecAction{
+											Command: []string{"sh", "-c", `test -f "$ENVD_DIR/.artifacts-ready"`},
+										},
+									},
+									FailureThreshold: 20,
+									PeriodSeconds:    1,
+								},
 								VolumeMounts: []corev1.VolumeMount{
 									{Name: "envd-volume", MountPath: "/mnt/envd"},
 								},
