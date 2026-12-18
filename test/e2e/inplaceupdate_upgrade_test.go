@@ -25,6 +25,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -432,23 +433,21 @@ var _ = Describe("InplaceUpdate Upgrade via SandboxUpdateOps", func() {
 			Expect(ops.Status.UpdatedReplicas).To(Equal(int32(1)))
 			Expect(ops.Status.FailedReplicas).To(BeZero())
 
-			By("Verifying that the Sandbox returns to Running with Upgrading=Succeeded and Ready=True")
-			waitSandboxRunning(sbx)
-			upgradeCond := getUpgradingCondition(sbx)
-			Expect(upgradeCond).NotTo(BeNil())
-			Expect(upgradeCond.Status).To(Equal(metav1.ConditionTrue))
-			Expect(upgradeCond.Reason).To(Equal(agentsv1alpha1.SandboxUpgradingReasonSucceeded))
-			var readyCond *metav1.Condition
-			for i := range sbx.Status.Conditions {
-				if sbx.Status.Conditions[i].Type == string(agentsv1alpha1.SandboxConditionReady) {
-					readyCond = &sbx.Status.Conditions[i]
-				}
-			}
-			Expect(readyCond).NotTo(BeNil())
-			Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
-
-			By("Verifying that the Pod with the same UID actually runs the target image and SandboxIp matches the Pod IP")
+			By("Verifying that the Pod with the same UID actually runs the target image")
 			pod := waitInplacePodObserved(ctx, sbx, originalPod.UID, map[string]string{"test-container": updateImage}, nil)
+
+			By("Waiting for the upgraded Sandbox to be Running and Ready")
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sbx), sbx)).To(Succeed())
+				g.Expect(sbx.Status.Phase).To(Equal(agentsv1alpha1.SandboxRunning))
+				upgradeCond := meta.FindStatusCondition(sbx.Status.Conditions, string(agentsv1alpha1.SandboxConditionUpgrading))
+				g.Expect(upgradeCond).NotTo(BeNil())
+				g.Expect(upgradeCond.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(upgradeCond.Reason).To(Equal(agentsv1alpha1.SandboxUpgradingReasonSucceeded))
+				readyCond := meta.FindStatusCondition(sbx.Status.Conditions, string(agentsv1alpha1.SandboxConditionReady))
+				g.Expect(readyCond).NotTo(BeNil())
+				g.Expect(readyCond.Status).To(Equal(metav1.ConditionTrue), "Ready reason=%s: %s", readyCond.Reason, readyCond.Message)
+			}, 3*time.Minute, time.Second).Should(Succeed())
 			Expect(sbx.Status.SandboxIp).To(Equal(pod.Status.PodIP))
 
 			By("Verifying in-place update and upgrade success events without replacement or hook failure events")
