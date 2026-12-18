@@ -505,6 +505,7 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 		expectRV       bool
 		expectAPICalls int64
 		replaced       bool
+		checkpoint     bool
 	}{
 		{
 			name:           "newer route refreshes by cached object key",
@@ -518,6 +519,20 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			cacheRV:        "10",
 			expectRV:       true,
 			expectAPICalls: 1,
+		},
+		{
+			name:           "newer route refreshes a checkpoint informer hit before delivery",
+			cacheRV:        "10",
+			routeRV:        "20",
+			expectAPICalls: 1,
+			checkpoint:     true,
+		},
+		{
+			name:           "unsatisfied version expectation refreshes a checkpoint informer hit before delivery",
+			cacheRV:        "10",
+			expectRV:       true,
+			expectAPICalls: 1,
+			checkpoint:     true,
 		},
 		{
 			name:           "equal route resource version uses cache",
@@ -543,6 +558,11 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			}
 			cacheSbx := apiSbx.DeepCopy()
 			cacheSbx.ResourceVersion = tt.cacheRV
+			if tt.checkpoint {
+				cacheSbx.Labels[v1alpha1.LabelSandboxClaimMethod] = v1alpha1.ClaimMethodCheckpoint
+				apiSbx.Labels[v1alpha1.LabelSandboxClaimMethod] = v1alpha1.ClaimMethodCheckpoint
+				apiSbx.Annotations[v1alpha1.AnnotationClaimTime] = "2026-12-18T00:00:00Z"
+			}
 			if tt.replaced {
 				apiSbx.UID = "replacement"
 			}

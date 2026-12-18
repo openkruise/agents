@@ -118,6 +118,13 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 		{name: "missing runtime member preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "missing", status: 502},
 		{name: "replaced runtime member preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "replaced", status: 502},
 		{name: "runtime member read failure preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "failed", status: 503},
+		{name: "runtime credential parent disappears", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "parent missing", status: 404},
+		{name: "runtime credential parent read fails", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "parent failed", status: 503},
+		{name: "runtime credential parent is replaced", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "parent replaced", status: 404},
+		{name: "JWT runtime member namespace changed", supplied: known, present: true, seed: true, memberJWT: true, memberRead: "wrong namespace", status: 502},
+		{name: "JWT runtime member name changed", supplied: known, present: true, seed: true, memberJWT: true, memberRead: "wrong name", status: 502},
+		{name: "JWT runtime member UID label changed", supplied: known, present: true, seed: true, memberJWT: true, memberRead: "wrong UID label", status: 502},
+		{name: "JWT runtime member owner UID changed", supplied: known, present: true, seed: true, memberJWT: true, memberRead: "wrong owner UID", status: 502},
 		{name: "cookie reused", cookies: []string{"kruise-agent-session-id=" + known}, seed: true},
 		{name: "invalid cookie creates", cookies: []string{"kruise-agent-session-id=short"}},
 		{name: "malformed cookie creates", cookies: []string{`kruise-agent-session-id="unterminated`}},
@@ -164,9 +171,23 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 				}
 			}
 			if tt.memberRead != "" {
+				parentReads := 0
 				hooks.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if err := c.Get(ctx, key, obj, opts...); err != nil {
 						return err
+					}
+					if parent, ok := obj.(*agents.SessionService); ok {
+						parentReads++
+						if parentReads == 2 { // The first keyed read is the allocation snapshot.
+							switch tt.memberRead {
+							case "parent missing":
+								return apierrors.NewNotFound(agents.GroupVersion.WithResource("sessionservices").GroupResource(), key.Name)
+							case "parent failed":
+								return fmt.Errorf("parent read failed")
+							case "parent replaced":
+								parent.UID = "replacement"
+							}
+						}
 					}
 					if box, ok := obj.(*agents.Sandbox); ok {
 						switch tt.memberRead {
@@ -174,6 +195,14 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 							return apierrors.NewNotFound(agents.GroupVersion.WithResource("sandboxes").GroupResource(), key.Name)
 						case "replaced":
 							box.UID = "other"
+						case "wrong namespace":
+							box.Namespace = "other"
+						case "wrong name":
+							box.Name = "other"
+						case "wrong UID label":
+							box.Labels[sessionbinding.SessionServiceUIDLabel] = "other"
+						case "wrong owner UID":
+							box.OwnerReferences[0].UID = "other"
 						case "failed":
 							return fmt.Errorf("member read failed")
 						}

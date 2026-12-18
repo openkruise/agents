@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package route
+package projection
 
 import (
 	"testing"
@@ -119,4 +119,37 @@ func TestFromSandboxRejectsInvalidInput(t *testing.T) {
 	require.ErrorContains(t, err, "sandbox is nil")
 	_, err = FromSandbox(&agentsv1alpha1.Sandbox{})
 	require.ErrorContains(t, err, "namespace and name must not be empty")
+}
+
+func TestFromSandboxTemplateBuild(t *testing.T) {
+	version := &agentsv1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Name: "version", UID: "version-uid"}}
+	buildOwner := *metav1.NewControllerRef(version, agentsv1alpha1.SandboxTemplateControllerKind)
+	nonController := buildOwner
+	nonController.Controller = nil
+	unrelatedController := buildOwner
+	unrelatedController.Kind = "SandboxSet"
+
+	tests := []struct {
+		name      string
+		id        string
+		owners    []metav1.OwnerReference
+		wantBuild bool
+	}{
+		{name: "controller template owner", id: "opaque-id", owners: []metav1.OwnerReference{buildOwner}, wantBuild: true},
+		{name: "non-controller template owner", id: "opaque-id", owners: []metav1.OwnerReference{nonController}},
+		{name: "build-looking ID alone", id: "st-build"},
+		{name: "unrelated controller", id: "opaque-id", owners: []metav1.OwnerReference{unrelatedController}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sandbox := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "ns", Name: "worker", UID: "worker-uid", ResourceVersion: "7",
+				Labels: map[string]string{sandboxid.LabelKey: tt.id}, OwnerReferences: tt.owners,
+			}}
+			route, err := FromSandbox(sandbox)
+			require.NoError(t, err)
+			assert.Equal(t, tt.id, route.ID)
+			assert.Equal(t, tt.wantBuild, route.TemplateBuild)
+		})
+	}
 }

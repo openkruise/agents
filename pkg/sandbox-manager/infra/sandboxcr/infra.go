@@ -513,10 +513,6 @@ func (i *Infra) readClaimedSandbox(ctx context.Context, opts infra.GetSandboxOpt
 	if utils.IsReservedFailedSandbox(got.Labels) {
 		return fmt.Errorf("%w: sandbox %s is reserved after failure", infra.ErrSandboxNotFound, opts.SandboxID)
 	}
-	if !utils.IsSandboxDelivered(got) {
-		return fmt.Errorf("%w: sandbox %s has not been delivered", infra.ErrSandboxNotFound, opts.SandboxID)
-	}
-
 	lookup.sandbox = got
 	lookup.observeRoute(i.Routes, opts.SandboxID)
 	return nil
@@ -652,6 +648,9 @@ func (i *Infra) getSandboxObservation(ctx context.Context, opts infra.GetSandbox
 	}
 
 	if !isSandboxStale(ctx, lookup) {
+		if !utils.IsSandboxDelivered(lookup.sandbox) {
+			return nil, fmt.Errorf("%w: sandbox %s has not been delivered", infra.ErrSandboxNotFound, opts.SandboxID)
+		}
 		return lookup.sandbox, nil
 	}
 

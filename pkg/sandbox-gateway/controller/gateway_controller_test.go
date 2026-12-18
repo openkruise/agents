@@ -126,11 +126,6 @@ func TestRouteEventHandlerObjectLifecycle(t *testing.T) {
 	assert.Equal(t, "10", route.ResourceVersion)
 	assert.True(t, route.RequireTrafficAuth)
 
-	undelivered.ResourceVersion = "11"
-	handler.onDelete(ctx, undelivered)
-	_, found = routeRegistry.Get(id)
-	require.True(t, found, "a delete for an undelivered sandbox must not remove the route")
-
 	updated := sandbox.DeepCopy()
 	updated.ResourceVersion = "11"
 	updated.Status.Phase = agentsv1alpha1.SandboxPaused
@@ -139,6 +134,15 @@ func TestRouteEventHandlerObjectLifecycle(t *testing.T) {
 	require.True(t, found)
 	assert.Equal(t, "11", route.ResourceVersion)
 	assert.Equal(t, sandboxstate.Paused, route.State)
+
+	build := testSandbox("ns", "build", "worker-uid", "12", "opaque-build-id")
+	delete(build.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
+	version := &agentsv1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Name: "version", UID: "version-uid"}}
+	build.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(version, agentsv1alpha1.SandboxTemplateControllerKind)}
+	handler.onObject(ctx, build)
+	uploadRoute, found := routeRegistry.Get("opaque-build-id")
+	require.True(t, found, "the informer must restore an upload route for a build worker")
+	assert.True(t, uploadRoute.TemplateBuild)
 }
 
 func TestRouteEventHandlerDeletionSignals(t *testing.T) {
@@ -192,6 +196,18 @@ func TestRouteEventHandlerDeletionSignals(t *testing.T) {
 			currentRV: "20",
 			signal: func(handler *routeEventHandler, ctx context.Context, current *agentsv1alpha1.Sandbox) {
 				deleted := current.DeepCopy()
+				deleted.ResourceVersion = "21"
+				handler.onDelete(ctx, deleted)
+			},
+			replayRV: "21",
+			newerRV:  "22",
+		},
+		{
+			name:      "typed delete of undelivered inventory withdraws a legacy route",
+			currentRV: "20",
+			signal: func(handler *routeEventHandler, ctx context.Context, current *agentsv1alpha1.Sandbox) {
+				deleted := current.DeepCopy()
+				delete(deleted.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
 				deleted.ResourceVersion = "21"
 				handler.onDelete(ctx, deleted)
 			},

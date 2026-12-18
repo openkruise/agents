@@ -26,8 +26,8 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
-	crroute "github.com/openkruise/agents/pkg/controller/sandbox/route"
 	"github.com/openkruise/agents/pkg/sandboxroute"
+	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 )
@@ -109,9 +109,7 @@ func (s *sandboxRouteSource) handleDeleteEvent(
 		if value == nil || value.ResourceVersion == "" {
 			return
 		}
-		if !utils.IsSandboxDelivered(value) && !utils.IsReservedFailedSandbox(value.Labels) {
-			return
-		}
+		// Older peers can publish inventory routes that still need withdrawal.
 		handler(ctx, sandboxroute.Event{Delete: &sandboxroute.Route{
 			Namespace:       value.Namespace,
 			Name:            value.Name,
