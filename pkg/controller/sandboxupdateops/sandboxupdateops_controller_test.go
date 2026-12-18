@@ -384,22 +384,27 @@ func TestReconcile_FailedSandboxLeadsToFailed(t *testing.T) {
 	assert.Equal(t, agentsv1alpha1.SandboxUpdateOpsFailed, updatedOps.Status.Phase)
 }
 
-func TestReconcile_PauseTimeout(t *testing.T) {
+func TestReconcile_PreUpgradeTimeout(t *testing.T) {
 	tests := []struct {
 		name           string
 		reason         string
-		pauseAge       time.Duration
+		transitionAge  time.Duration
 		includePaused  bool
 		pauseRequested bool
+		resuming       bool
 		withCandidate  bool
 		wantFailed     int32
 	}{
-		{name: "incomplete pause before deadline is skipped", reason: agentsv1alpha1.SandboxPausedReasonCheckpointFailed, pauseAge: time.Minute, includePaused: true, pauseRequested: true},
-		{name: "incomplete pause past deadline fails regardless of reason", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, pauseAge: 6 * time.Minute, includePaused: true, pauseRequested: true, wantFailed: 1},
-		{name: "no transition timestamp", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, includePaused: true, pauseRequested: true},
-		{name: "pause was canceled", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, pauseAge: 6 * time.Minute, includePaused: true},
-		{name: "paused phase not selected", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, pauseAge: 6 * time.Minute, pauseRequested: true},
-		{name: "pause timeout does not block another upgrade", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, pauseAge: 6 * time.Minute, includePaused: true, pauseRequested: true, withCandidate: true, wantFailed: 1},
+		{name: "incomplete pause before deadline is skipped", reason: agentsv1alpha1.SandboxPausedReasonCheckpointFailed, transitionAge: time.Minute, includePaused: true, pauseRequested: true},
+		{name: "incomplete pause past deadline fails regardless of reason", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, transitionAge: 6 * time.Minute, includePaused: true, pauseRequested: true, wantFailed: 1},
+		{name: "pause without transition timestamp", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, includePaused: true, pauseRequested: true},
+		{name: "pause was canceled", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, transitionAge: 6 * time.Minute, includePaused: true},
+		{name: "paused phase not selected", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, transitionAge: 6 * time.Minute, pauseRequested: true},
+		{name: "pause timeout does not block another upgrade", reason: agentsv1alpha1.SandboxPausedReasonCheckpointCreating, transitionAge: 6 * time.Minute, includePaused: true, pauseRequested: true, withCandidate: true, wantFailed: 1},
+		{name: "incomplete resume before deadline is skipped", reason: agentsv1alpha1.SandboxResumeReasonCreatePod, transitionAge: time.Minute, resuming: true},
+		{name: "incomplete resume past deadline fails", reason: agentsv1alpha1.SandboxResumeReasonCreatePod, transitionAge: 6 * time.Minute, resuming: true, wantFailed: 1},
+		{name: "resume without transition timestamp", reason: agentsv1alpha1.SandboxResumeReasonCreatePod, resuming: true},
+		{name: "resume timeout does not block another upgrade", reason: agentsv1alpha1.SandboxResumeReasonCreatePod, transitionAge: 6 * time.Minute, resuming: true, withCandidate: true, wantFailed: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -412,15 +417,18 @@ func TestReconcile_PauseTimeout(t *testing.T) {
 					agentsv1alpha1.SandboxRunning, agentsv1alpha1.SandboxPaused,
 				}}
 			}
-			paused := newSandbox("paused-sandbox", "default", "", agentsv1alpha1.SandboxPaused, []metav1.Condition{{
-				Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionFalse,
-				Reason: tt.reason, Message: "pause condition detail",
-			}})
-			paused.Spec.Paused = tt.pauseRequested
-			if tt.pauseAge > 0 {
-				paused.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-tt.pauseAge))
+			phase, condition := agentsv1alpha1.SandboxPaused, agentsv1alpha1.SandboxConditionPaused
+			if tt.resuming {
+				phase, condition = agentsv1alpha1.SandboxResuming, agentsv1alpha1.SandboxConditionResumed
 			}
-			objects := []runtime.Object{ops, paused}
+			sbx := newSandbox("transitioning-sandbox", "default", "", phase, []metav1.Condition{{
+				Type: string(condition), Status: metav1.ConditionFalse, Reason: tt.reason,
+			}})
+			sbx.Spec.Paused = tt.pauseRequested
+			if tt.transitionAge > 0 {
+				sbx.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-tt.transitionAge))
+			}
+			objects := []runtime.Object{ops, sbx}
 			wantPhase := agentsv1alpha1.SandboxUpdateOpsCompleted
 			wantTotal := tt.wantFailed
 			if tt.wantFailed > 0 {
@@ -446,16 +454,18 @@ func TestReconcile_PauseTimeout(t *testing.T) {
 			assert.Zero(t, gotOps.Status.UpdatingReplicas)
 
 			gotSandbox := &agentsv1alpha1.Sandbox{}
-			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(paused), gotSandbox))
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sbx), gotSandbox))
 			assert.Empty(t, gotSandbox.Labels[agentsv1alpha1.LabelSandboxUpdateOps])
-			assert.Equal(t, paused.Spec, gotSandbox.Spec)
+			assert.Equal(t, sbx.Spec, gotSandbox.Spec)
 			if tt.withCandidate {
 				require.NoError(t, r.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "running-sandbox"}, gotSandbox))
 				assert.Equal(t, ops.Name, gotSandbox.Labels[agentsv1alpha1.LabelSandboxUpdateOps])
 			}
 			recorder := r.Recorder.(*record.FakeRecorder)
 			for range len(recorder.Events) {
-				assert.NotContains(t, <-recorder.Events, "SandboxPauseFailed")
+				event := <-recorder.Events
+				assert.NotContains(t, event, "SandboxPauseFailed")
+				assert.NotContains(t, event, "SandboxResumeFailed")
 			}
 		})
 	}
@@ -3260,7 +3270,7 @@ func TestReconcile_LabeledSandboxInIntermediatePhaseStaysTracked(t *testing.T) {
 		expectedUpdating int32
 	}{
 		{
-			name:             "labeled + Resuming -> stays Updating",
+			name:             "labeled + Resuming past deadline -> stays Updating",
 			opsLabel:         "test-ops",
 			phase:            agentsv1alpha1.SandboxResuming,
 			expectedOpsPhase: agentsv1alpha1.SandboxUpdateOpsUpdating,
@@ -3302,6 +3312,14 @@ func TestReconcile_LabeledSandboxInIntermediatePhaseStaysTracked(t *testing.T) {
 				},
 			})
 			sbx := newSandbox("sbx-1", "default", tt.opsLabel, tt.phase, nil)
+			if tt.opsLabel != "" && tt.phase == agentsv1alpha1.SandboxResuming {
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:               string(agentsv1alpha1.SandboxConditionResumed),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxResumeReasonCreatePod,
+					LastTransitionTime: metav1.NewTime(time.Now().Add(-6 * time.Minute)),
+				}}
+			}
 			r := newTestReconciler(ops, sbx)
 
 			_, err := r.Reconcile(context.Background(), ctrl.Request{
@@ -3315,6 +3333,7 @@ func TestReconcile_LabeledSandboxInIntermediatePhaseStaysTracked(t *testing.T) {
 			assert.Equal(t, tt.expectedOpsPhase, updatedOps.Status.Phase)
 			assert.Equal(t, tt.expectedReplicas, updatedOps.Status.Replicas)
 			assert.Equal(t, tt.expectedUpdating, updatedOps.Status.UpdatingReplicas)
+			assert.Zero(t, updatedOps.Status.FailedReplicas)
 		})
 	}
 }
