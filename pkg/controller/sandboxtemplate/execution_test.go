@@ -80,6 +80,9 @@ func executionFixture(t *testing.T) (*Reconciler, *api.SandboxTemplate, *api.San
 		Spec:       api.SandboxSpec{EmbeddedSandboxTemplate: api.EmbeddedSandboxTemplate{Template: version.Spec.Template.DeepCopy()}, Runtimes: version.Spec.Runtimes, PersistentContents: version.Spec.PersistentContents},
 		Status:     api.SandboxStatus{Phase: api.SandboxRunning, ObservedGeneration: 1, PodInfo: api.PodInfo{PodIP: "127.0.0.1", PodUID: "pod-uid"}, Conditions: []metav1.Condition{{Type: string(api.SandboxConditionReady), Status: metav1.ConditionTrue}}},
 	}
+	box.Status.Conditions = append(box.Status.Conditions, metav1.Condition{
+		Type: string(api.SandboxConditionInplaceUpdate), Status: metav1.ConditionTrue, Reason: api.SandboxInplaceUpdateReasonSucceeded,
+	})
 	// The gate's image binding wrote the runtime annotations before the
 	// sandbox converged; a converged fixture carries them.
 	initData, err := json.Marshal(runtimeconfig.InitRuntimeOptions{AccessToken: "test-token"})
@@ -813,6 +816,8 @@ func TestBuildCaptureBoundaries(t *testing.T) {
 				checkpoint.Annotations[api.AnnotationInitRuntimeRequest] = "changed"
 				require.NoError(t, r.Update(t.Context(), checkpoint))
 			case "container restarted":
+				currentBox.Status.Conditions[0].Status = metav1.ConditionFalse
+				require.NoError(t, r.Status().Update(t.Context(), currentBox))
 				pod.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
 				require.NoError(t, r.Status().Update(t.Context(), pod))
 			case "budget expired":
@@ -839,15 +844,36 @@ func TestBuildCaptureBoundaries(t *testing.T) {
 }
 
 func TestBuildImageConvergence(t *testing.T) {
-	for _, mode := range []string{"old container", "changed image", "terminated container", "terminated original container", "corrupt update state", "update in progress"} {
+	for _, tt := range []struct {
+		name   string
+		mutate func(*api.SandboxStatus)
+	}{
+		{"stale generation", func(s *api.SandboxStatus) { s.ObservedGeneration-- }},
+		{"old revision", func(s *api.SandboxStatus) { s.UpdateRevision = "old" }},
+		{"not running", func(s *api.SandboxStatus) { s.Phase = api.SandboxPending }},
+		{"not ready", func(s *api.SandboxStatus) { s.Conditions[0].Status = metav1.ConditionFalse }},
+		{"update in progress", func(s *api.SandboxStatus) { s.Conditions[1].Status = metav1.ConditionFalse }},
+		{"missing success reason", func(s *api.SandboxStatus) { s.Conditions[1].Reason = "" }},
+		{"missing update condition", func(s *api.SandboxStatus) { s.Conditions = s.Conditions[:1] }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, version, box, _ := executionFixture(t)
+			tt.mutate(&box.Status)
+			require.NoError(t, r.Status().Update(t.Context(), box))
+			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), failGetFor(&corev1.Pod{}, errors.New("unexpected Pod read")))
+			session, _, err := r.executionReady(t.Context(), version)
+			require.NoError(t, err)
+			require.Nil(t, session)
+		})
+	}
+
+	for _, mode := range []string{"changed image", "terminated container", "terminated original container", "corrupt update state"} {
 		t.Run(mode, func(t *testing.T) {
 			r, version, box, pod := executionFixture(t)
 			status := &pod.Status.ContainerStatuses[0]
 			oldImageID := status.ImageID
 			status.ContainerID = "containerd://replacement"
 			switch mode {
-			case "old container":
-				status.ContainerID = "containerd://original"
 			case "changed image":
 				oldImageID = "sha256:" + strings.Repeat("b", 64)
 			case "terminated container", "terminated original container":
@@ -953,20 +979,6 @@ func TestExecutionGate(t *testing.T) {
 		default:
 			t.Fatal("expected an image-upgrading event on the Version")
 		}
-	})
-	t.Run("terminated old container mid transition waits", func(t *testing.T) {
-		r, version, _, pod := executionFixture(t)
-		state, err := json.Marshal(inplaceupdate.InPlaceUpdateState{UpdateImages: true, LastContainerStatuses: map[string]inplaceupdate.InPlaceUpdateContainerStatus{"business": {ImageID: pod.Status.ContainerStatuses[0].ImageID}}})
-		require.NoError(t, err)
-		pod.Annotations = map[string]string{inplaceupdate.PodAnnotationInPlaceUpdateStateKey: string(state)}
-		desired := pod.Status.DeepCopy()
-		pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}
-		require.NoError(t, r.Update(t.Context(), pod))
-		pod.Status = *desired
-		require.NoError(t, r.Status().Update(t.Context(), pod))
-		session, _, err := r.executionReady(t.Context(), version)
-		require.NoError(t, err)
-		require.Nil(t, session)
 	})
 	t.Run("missing sandbox with recorded identity interrupts", func(t *testing.T) {
 		r, version, box, _ := executionFixture(t)

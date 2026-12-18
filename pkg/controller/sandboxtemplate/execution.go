@@ -422,13 +422,16 @@ func (r *Reconciler) readExecutionSandbox(ctx context.Context, session *executio
 	return box, nil
 }
 
-// probeExecutionSandbox reports the provisioned Sandbox once its business
-// container runs the expected image revision; executionContainerReady
-// defines when that readiness is reached.
+// probeExecutionSandbox waits for the Sandbox controller to confirm the image
+// revision. Once bound, detect container loss even while Ready is false.
 func (r *Reconciler) probeExecutionSandbox(ctx context.Context, session *executionSession, image, revision string) (*api.Sandbox, bool, error) {
 	box, err := r.readExecutionSandbox(ctx, session)
 	if err != nil {
 		return nil, false, err
+	}
+	converged := revisionConverged(box, image, revision)
+	if !converged && session.containerID == "" {
+		return nil, false, nil
 	}
 	pod := &corev1.Pod{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: session.namespace, Name: api.PodNameFor(box)}, pod); err != nil {
@@ -451,7 +454,7 @@ func (r *Reconciler) probeExecutionSandbox(ctx context.Context, session *executi
 		if container.Name != buildContainerName {
 			continue
 		}
-		ready, err := executionContainerReady(ctx, session, pod, box, &container, image, revision)
+		ready, err := executionContainerReady(session, pod, box, &container, converged)
 		if err != nil || !ready {
 			return nil, false, err
 		}
@@ -460,19 +463,13 @@ func (r *Reconciler) probeExecutionSandbox(ctx context.Context, session *executi
 	return nil, false, nil
 }
 
-// executionContainerReady reports whether the business container is usable
-// for the build, recording the session identity. The image transition's
-// progress is derived from durable state, so the check survives a
-// reconcile restart without session memory.
-func executionContainerReady(ctx context.Context, session *executionSession, pod *corev1.Pod, box *api.Sandbox, container *corev1.ContainerStatus, image, revision string) (bool, error) {
-	// The image transition window spans the image patch and the first
-	// binding of the replacement container.
-	transitioning := image != "" && session.containerID == ""
+// executionContainerReady binds the first execution container and detects later restarts.
+func executionContainerReady(session *executionSession, pod *corev1.Pod, box *api.Sandbox, container *corev1.ContainerStatus, converged bool) (bool, error) {
 	if container.State.Terminated != nil {
 		// A pending in-place update that still records this container's
 		// image means the old container is being replaced; any other
 		// terminated container is the workload dying without a restart.
-		if transitioning && terminatedOldContainer(pod, container) {
+		if session.containerID == "" && terminatedOldContainer(pod, container) {
 			return false, nil
 		}
 		return false, errExecutionInterrupted
@@ -480,24 +477,14 @@ func executionContainerReady(ctx context.Context, session *executionSession, pod
 	if session.containerID != "" && container.ContainerID != "" && session.containerID != container.ContainerID {
 		return false, errExecutionInterrupted
 	}
-	// A Ready container is running with its ID, and the sandbox's Ready
-	// condition is synced in the same status write that records the pod
-	// info, so these three checks subsume the raw field guards.
-	if !container.Ready || !utils.IsSandboxReady(box) || box.Status.PodInfo.PodUID != pod.UID {
+	// Bind only the Ready container in the Pod observed by the Sandbox controller.
+	if !converged || !container.Ready || box.Status.PodInfo.PodUID != pod.UID {
 		return false, nil
 	}
-	if image != "" {
-		if !revisionConverged(pod, box, container, image, revision) {
-			return false, nil
-		}
-		// A malformed in-place state is a hard fence: IsInplaceUpdateCompleted
-		// leaves decoding to its caller, so decode it here.
-		state, err := inplaceupdate.GetPodInPlaceUpdateState(pod)
-		if err != nil {
+	if session.containerID == "" {
+		// Check the observed Pod state once before binding the execution container.
+		if _, err := inplaceupdate.GetPodInPlaceUpdateState(pod); err != nil {
 			return false, fmt.Errorf("decode execution pod in-place update state: %w", errors.Join(errExecutionInterrupted, err))
-		}
-		if completed, err := inplaceupdate.IsInplaceUpdateCompleted(ctx, pod, state); err != nil || !completed {
-			return false, err
 		}
 		session.containerID = container.ContainerID
 	}
@@ -518,19 +505,16 @@ func terminatedOldContainer(pod *corev1.Pod, container *corev1.ContainerStatus) 
 	return ok && container.ImageID != "" && container.ImageID == last.ImageID
 }
 
-// revisionConverged reports whether the pod and the Sandbox carry the
-// requested image revision: the spec runs the image, the pod template hash
-// and the Sandbox update revision match it, and the Sandbox has observed
-// its current generation. The caller only asks once an image is set.
-func revisionConverged(pod *corev1.Pod, box *api.Sandbox, container *corev1.ContainerStatus, image, revision string) bool {
-	found := false
-	for _, spec := range pod.Spec.Containers {
-		if spec.Name == container.Name && spec.Image == image {
-			found = true
-		}
-	}
-	return found && pod.Labels[api.PodLabelTemplateHash] == revision &&
-		box.Status.ObservedGeneration >= box.Generation && box.Status.UpdateRevision == revision
+func revisionConverged(box *api.Sandbox, image, revision string) bool {
+	container := template.BusinessContainer(box.Spec.Template)
+	return container != nil && container.Image == image &&
+		box.Status.ObservedGeneration == box.Generation && box.Status.UpdateRevision == revision &&
+		box.Status.Phase == api.SandboxRunning && utils.IsSandboxReady(box) && inplaceUpdateSucceeded(box)
+}
+
+func inplaceUpdateSucceeded(box *api.Sandbox) bool {
+	update := meta.FindStatusCondition(box.Status.Conditions, string(api.SandboxConditionInplaceUpdate))
+	return update != nil && update.Status == metav1.ConditionTrue && update.Reason == api.SandboxInplaceUpdateReasonSucceeded
 }
 
 func (r *Reconciler) waitExecutionSandboxReady(ctx context.Context, session *executionSession, image, revision string) (*api.Sandbox, error) {

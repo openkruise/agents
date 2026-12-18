@@ -144,11 +144,8 @@ func managedVersionEvents() predicate.Funcs {
 // acts on out of the watch: the spec (generation), deletion, the
 // annotations carrying the runtime endpoint and tokens, and the status
 // fields the readiness gate derives from — phase, pod info, revisions, and
-// the Ready and InplaceUpdate conditions compared by Status only. The
-// InplaceUpdate condition stays as a wake although the gate reads
-// completion from the Pod: it is the owning controller's completion write
-// and the last event of an image transition. Create, Delete, and Generic
-// events pass through; the owner handler already gates admission.
+// the Ready and InplaceUpdate conditions. The Sandbox controller publishes
+// completion with InplaceUpdate=True and reason Succeeded.
 func managedSandboxEvents() predicate.Funcs {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
@@ -165,14 +162,12 @@ func managedSandboxEvents() predicate.Funcs {
 				return true
 			}
 			return !sameConditionStatus(old.Status.Conditions, current.Status.Conditions, string(api.SandboxConditionReady)) ||
-				!sameConditionStatus(old.Status.Conditions, current.Status.Conditions, string(api.SandboxConditionInplaceUpdate))
+				inplaceUpdateSucceeded(old) != inplaceUpdateSucceeded(current)
 		},
 	}
 }
 
-// sameConditionStatus compares one condition's presence and Status across
-// two condition lists; Reason and Message changes alone never wake the
-// controller.
+// sameConditionStatus compares the presence and Status of the Ready condition.
 func sameConditionStatus(old, current []metav1.Condition, conditionType string) bool {
 	oldCondition, currentCondition := meta.FindStatusCondition(old, conditionType), meta.FindStatusCondition(current, conditionType)
 	if oldCondition == nil || currentCondition == nil {

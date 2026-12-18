@@ -815,8 +815,9 @@ when a replica dies, and what is allowed to be retried.
 3. **Reentrant pre-execution waits.** Before the first `Running` write,
    sandbox binding, business-image binding, and image convergence are
    reentrant: each reconcile re-derives them from the durable execution
-   identity annotation and the live Sandbox and Pod, and returns without
-   holding the worker when they are unmet. Owned Sandbox events requeue
+   identity annotation and Sandbox status. The controller reads the Pod
+   to bind the execution container once the Sandbox reports completion.
+   Each pending reconcile releases its worker. Owned Sandbox events requeue
    the reconcile on the fast path, and a single scheduled wake at the
    Version-lifetime deadline (`--template-build-timeout` from
    `metadata.creationTimestamp`) fires the gate timeout if no event ever
@@ -847,8 +848,8 @@ when a replica dies, and what is allowed to be retried.
    is the only status writer, so its own status writes never wake it. A
    Sandbox Update enqueues only when the fields the readiness gate
    consumes changed (spec, deletion, runtime annotations, phase, pod
-   info, revisions, and the Ready and InplaceUpdate conditions compared
-   by status), and a Checkpoint Update enqueues only when the capture
+   info, revisions, Ready status, and whether InplaceUpdate succeeded),
+   and a Checkpoint Update enqueues only when the capture
    result changed (spec, deletion, initialization annotations, phase,
    message, backend ID, observed generation).
 6. **Cancellation.** Target Version deletion, expiry, or replacement,
@@ -918,8 +919,8 @@ Version definition finalized
   -> observe original Sandbox and Pod identities
   -> persist original Pod UID
   -> patch business image + capture scope on the same Sandbox
-  -> wait for expected Sandbox revision and actual Pod in-place completion
-  -> verify changed container identity and bind the execution container ID
+  -> wait for the Sandbox controller to confirm the submitted revision
+  -> verify the Pod UID and bind the execution container ID
   -> initialize runtime
   -> execute steps serially
   -> persist provisioned result
@@ -932,16 +933,13 @@ Version definition finalized
 2. Only the business image changes. The Pod UID and the `/blobs` emptyDir
    must stay unchanged. A replacement Pod invalidates uploads and
    interrupts execution.
-3. Sandbox Ready plus a new Pod spec image is not enough. Before
-   provisioning, the controller also checks the actual Pod template
-   revision, the in-place update state, the business container's
-   Running/Ready state, and the container identity. Equivalent image
-   references may retain ImageID; the generic completion check accepts a
-   replaced ContainerID only when the running image matches the requested
-   reference.
-4. A terminal Pod or container, or a later container restart, is detected
-   even while Sandbox Ready has not yet converged. Capture must use the
-   same execution container that ran the steps.
+3. The Sandbox controller verifies the Pod revision and in-place update.
+   The build controller waits for the requested business image, the current
+   observed generation, the expected update revision, phase `Running`,
+   `Ready=True`, and `InplaceUpdate=True` with reason `Succeeded`.
+4. The build controller then reads the Pod and binds the ready business
+   container. Before every step and capture it checks the Pod UID and
+   container ID, detecting restarts even while Sandbox Ready is false.
 
 ### RUN and COPY
 
@@ -1248,8 +1246,7 @@ images are approved before the actual-environment run.
 ### Image convergence
 
 - Same Pod and emptyDir; actual in-place completion.
-- Equivalent image references retaining ImageID with verified ContainerID
-  replacement.
+- The first Pod read follows confirmation of the requested Sandbox revision.
 - Stale Ready/spec combinations; terminal containers; new container IDs;
   identity loss.
 

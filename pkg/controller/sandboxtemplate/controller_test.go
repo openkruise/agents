@@ -510,7 +510,7 @@ func TestManagedSandboxEvents(t *testing.T) {
 		}, want: true},
 		{name: "ready condition removal enqueues", mutate: func(b *api.Sandbox) { b.Status.Conditions = nil }, want: true},
 		{name: "inplace update completion enqueues", mutate: func(b *api.Sandbox) {
-			b.Status.Conditions = append(b.Status.Conditions, metav1.Condition{Type: string(api.SandboxConditionInplaceUpdate), Status: metav1.ConditionTrue})
+			b.Status.Conditions = append(b.Status.Conditions, metav1.Condition{Type: string(api.SandboxConditionInplaceUpdate), Status: metav1.ConditionTrue, Reason: api.SandboxInplaceUpdateReasonSucceeded})
 		}, want: true},
 		{name: "message-only edits do not enqueue", mutate: func(b *api.Sandbox) { b.Status.Message = "progressing" }},
 		{name: "node fields do not enqueue", mutate: func(b *api.Sandbox) {
