@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 
 	"github.com/distribution/reference"
@@ -84,7 +85,7 @@ type ErrorClass int
 const (
 	// InplaceUpdateRetryable leaves the update in progress so a later reconcile can retry.
 	// This includes conflicts, throttling, timeouts, cancellation, network errors,
-	// transient server errors, and unknown errors without an explicit terminal classification.
+	// transient server errors, a not-ready pods/resize admission response, and unknown errors without an explicit terminal classification.
 	// Normal observation waits return no error and do not require an ErrorClass.
 	InplaceUpdateRetryable ErrorClass = iota
 
@@ -96,7 +97,7 @@ const (
 	//     template; only container images, resources, and template metadata may change.
 	//   - A resource resize would change the Pod's QoS class.
 	//   - A write returns Forbidden, Unauthorized, Invalid, BadRequest, or
-	//     MethodNotSupported, unless it is wrapped as ResizeNotSupportedError.
+	//     MethodNotSupported, unless it is explicitly classified otherwise.
 	//   - The pods/resize admission rejects the request as ResizeInfeasibleError:
 	//     Forbidden with a NodeCapacity or UnsupportedPlatform status cause.
 	//   - While resource realization is incomplete, kubelet reports
@@ -737,6 +738,9 @@ func (c *InPlaceUpdateControl) resizeContainers(ctx context.Context, logger klog
 			// the subresource, so the rejection is terminal.
 			logger.Error(err, "inplace update pod resize rejected as infeasible via resize subresource patch")
 			return &ResizeInfeasibleError{Err: err}
+		case apierrors.IsForbidden(err) && strings.HasSuffix(err.Error(), " is forbidden: not yet ready to handle request"):
+			// PodResizeValidator has not finished syncing its node informer.
+			return NewError(InplaceUpdateRetryable, "", err)
 		default:
 			logger.Error(err, "inplace update pod resize failed via resize subresource patch")
 			return err

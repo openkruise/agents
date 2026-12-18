@@ -1306,11 +1306,7 @@ func TestInPlaceUpdateControl_Update_ResizeSubresourceInfeasible(t *testing.T) {
 	}
 }
 
-// Transient Forbidden rejections from the PodResizeValidator admission plugin
-// (e.g. "not yet ready to handle request" while its node informer syncs) carry
-// no terminal cause and must be returned for the reconcile to retry, without
-// falling back to the direct patch.
-func TestInPlaceUpdateControl_Update_ResizeSubresourceTransientForbiddenRetried(t *testing.T) {
+func TestInPlaceUpdateControl_Update_ResizeSubresourceForbidden(t *testing.T) {
 	scheme := buildTestScheme(t)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"},
@@ -1342,54 +1338,48 @@ func TestInPlaceUpdateControl_Update_ResizeSubresourceTransientForbiddenRetried(
 		},
 	}
 
-	patchCalls := 0
-	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
-	wrapped := interceptor.NewClient(base, interceptor.Funcs{
-		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object,
-			patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			if sub == "resize" {
-				return apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, obj.GetName(),
-					fmt.Errorf("not yet ready to handle request"))
-			}
-			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
-		},
-		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch,
-			opts ...client.PatchOption) error {
-			patchCalls++
-			return c.Patch(ctx, obj, patch, opts...)
-		},
-	})
+	for _, tt := range []struct {
+		name    string
+		message string
+		class   ErrorClass
+	}{
+		{name: "admission not ready", message: "not yet ready to handle request", class: InplaceUpdateRetryable},
+		{name: "permission denied", message: `User "controller" cannot patch resource "pods/resize"`, class: InplaceUpdateRejected},
+		{name: "other admission rejection", message: `node "n1" not found`, class: InplaceUpdateRejected},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, pod.Name, errors.New(tt.message))
+			patchCalls := 0
+			base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+			wrapped := interceptor.NewClient(base, interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object,
+					patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if sub == "resize" {
+						return forbidden
+					}
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				},
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch,
+					opts ...client.PatchOption) error {
+					patchCalls++
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			})
 
-	ctrl := NewInPlaceUpdateControl(wrapped, nil)
-	progressed, err := ctrl.Update(context.Background(), InPlaceUpdateOptions{
-		Box:      box,
-		Pod:      pod,
-		Revision: "rev",
-	})
-	if err == nil {
-		t.Fatalf("expected the transient Forbidden error to be returned for retry")
-	}
-	if !strings.Contains(err.Error(), "not yet ready to handle request") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if progressed != nil {
-		t.Fatalf("resize 在 patch 前失败时不应返回写入后的 Pod")
-	}
-	if ctrl.useDirectResourcePatch.Load() {
-		t.Fatalf("useDirectResourcePatch should not flip on a transient Forbidden")
-	}
-	if patchCalls != 0 {
-		t.Fatalf("expected no direct patch fallback, got %d Patch calls", patchCalls)
-	}
+			ctrl := NewInPlaceUpdateControl(wrapped, nil)
+			progressed, err := ctrl.Update(ctx, InPlaceUpdateOptions{Box: box, Pod: pod, Revision: "rev"})
+			require.ErrorIs(t, err, forbidden)
+			require.Equal(t, tt.class, ClassifyError(err))
+			require.Nil(t, progressed)
+			require.False(t, ctrl.useDirectResourcePatch.Load())
+			require.Zero(t, patchCalls, "Forbidden must not trigger a direct patch fallback")
 
-	updated := &corev1.Pod{}
-	if err := ctrl.Get(context.Background(),
-		types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, updated); err != nil {
-		t.Fatalf("get pod: %v", err)
-	}
-	cpuReq := updated.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]
-	if cpuReq.MilliValue() != 100 {
-		t.Fatalf("pod resources must be unchanged, got cpu request=%dm", cpuReq.MilliValue())
+			updated := &corev1.Pod{}
+			require.NoError(t, ctrl.Get(ctx, client.ObjectKeyFromObject(pod), updated))
+			cpuReq := updated.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]
+			require.EqualValues(t, 100, cpuReq.MilliValue(), "pod resources must be unchanged")
+		})
 	}
 }
 
