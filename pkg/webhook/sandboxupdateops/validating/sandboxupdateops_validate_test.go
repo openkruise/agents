@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -769,4 +770,260 @@ func TestUpdate_InstallerUnchangedAllowed(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreate_PatchValidation(t *testing.T) {
+	marshaled := mustMarshalPatch(corev1.PodTemplateSpec{
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "nginx:1.27"}}},
+	})
+	// A patch generated the way kubectl generates one, from an old and a new
+	// template. It uses $setElementOrder and $deleteFromPrimitiveList for
+	// lists that the patch itself does not carry.
+	twoWay := func() string {
+		oldTmpl := corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{Finalizers: []string{"a", "b", "c"}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "main", Image: "nginx:1.27", Args: []string{"--x", "--debug"}},
+				{Name: "sidecar", Image: "envoy:v1"},
+			}},
+		}
+		newTmpl := oldTmpl.DeepCopy()
+		newTmpl.Finalizers = []string{"a", "b"}
+		newTmpl.Spec.Containers[0].Args = []string{"--x"}
+		newTmpl.Spec.Containers[1].Image = "envoy:v2"
+		oldRaw, err := json.Marshal(oldTmpl)
+		require.NoError(t, err)
+		newRaw, err := json.Marshal(newTmpl)
+		require.NoError(t, err)
+		patch, err := strategicpatch.CreateTwoWayMergePatch(oldRaw, newRaw, &corev1.PodTemplateSpec{})
+		require.NoError(t, err)
+		return string(patch)
+	}()
+	tests := []struct {
+		name     string
+		strategy v1alpha1.SandboxUpdateOpsStrategyType
+		patch    string
+		allowed  bool
+		want     string
+	}{
+		{
+			name:    "container image patch allowed",
+			patch:   `{"spec":{"containers":[{"name":"main","image":"nginx:1.27"}]}}`,
+			allowed: true,
+		},
+		{
+			name:    "metadata only patch allowed",
+			patch:   `{"metadata":{"annotations":{"foo":"bar"},"labels":{"app":"x"}}}`,
+			allowed: true,
+		},
+		{
+			name: "patch directives allowed",
+			patch: `{"spec":{"containers":[{"name":"main","image":"nginx:1.27","volumeMounts":[` +
+				`{"$patch":"delete","mountPath":"/mnt/v2"},{"name":"v3","mountPath":"/mnt/v3"}]}],` +
+				`"$setElementOrder/containers":[{"name":"main"}],` +
+				`"volumes":[{"$patch":"delete","name":"v2"},{"name":"v3","emptyDir":{}}]}}`,
+			allowed: true,
+		},
+		{
+			name:    "replace directive allowed",
+			patch:   `{"metadata":{"labels":{"$patch":"replace","app":"x"}}}`,
+			allowed: true,
+		},
+		{
+			name:    "okactl create suo patch allowed",
+			patch:   `{"spec":{"containers":[{"image":"nginx:1.27","name":"main"},{"image":"envoy:v1","name":"proxy"}]}}`,
+			allowed: true,
+		},
+		{
+			name:    "retainKeys and deleteFromPrimitiveList allowed",
+			patch:   `{"spec":{"containers":[{"name":"main","$deleteFromPrimitiveList/args":["--debug"]}],"volumes":[{"name":"v1","$retainKeys":["name","emptyDir"],"emptyDir":{}}]}}`,
+			allowed: true,
+		},
+		{
+			name:    "marshaled PodTemplateSpec allowed",
+			patch:   string(marshaled.Raw),
+			allowed: true,
+		},
+		{
+			name:    "two way merge patch allowed",
+			patch:   twoWay,
+			allowed: true,
+		},
+		{
+			name:    "map delete directive allowed",
+			patch:   `{"metadata":{"annotations":{"$patch":"delete"}}}`,
+			allowed: true,
+		},
+		{
+			name:    "volume deleted and added again allowed",
+			patch:   `{"spec":{"volumes":[{"$patch":"delete","name":"v1"},{"name":"v1","emptyDir":{}}]}}`,
+			allowed: true,
+		},
+		{
+			name:     "checkpoint restore element order with image field allowed",
+			strategy: v1alpha1.SandboxUpdateOpsStrategyCheckpointRestore,
+			patch:    `{"spec":{"$setElementOrder/containers":[{"name":"main","image":"nginx:1.27"}]}}`,
+			allowed:  true,
+		},
+		{
+			name:    "empty element order allowed",
+			patch:   `{"spec":{"$setElementOrder/containers":[]},"metadata":{"$setElementOrder/finalizers":[]}}`,
+			allowed: true,
+		},
+		{
+			name:    "element order without the list allowed",
+			patch:   `{"spec":{"$setElementOrder/containers":[{"name":"main"},{"name":"sidecar"}]}}`,
+			allowed: true,
+		},
+		{
+			name:    "list replace directive allowed",
+			patch:   `{"spec":{"containers":[{"$patch":"replace"},{"name":"main","image":"nginx:1.27"}]}}`,
+			allowed: true,
+		},
+		{
+			name: "ports quantities and large integers allowed",
+			patch: `{"spec":{"activeDeadlineSeconds":9007199254740993,"containers":[{"name":"main",` +
+				`"readinessProbe":{"httpGet":{"port":"http"}},"livenessProbe":{"tcpSocket":{"port":8080}},` +
+				`"resources":{"requests":{"cpu":1,"memory":"128Mi"}}}]}}`,
+			allowed: true,
+		},
+		{
+			name:    "explicit null allowed",
+			patch:   `{"metadata":{"annotations":null},"spec":{"containers":[{"name":"main","image":"nginx:1.27"}]}}`,
+			allowed: true,
+		},
+		{
+			name:     "checkpoint restore env patch allowed",
+			strategy: v1alpha1.SandboxUpdateOpsStrategyCheckpointRestore,
+			patch:    `{"spec":{"containers":[{"name":"main","env":[{"name":"FOO","value":"bar"}]}]}}`,
+			allowed:  true,
+		},
+		{
+			name:  "patch nested under spec.template rejected",
+			patch: `{"spec":{"template":{"spec":{"containers":[{"name":"main","image":"nginx:1.27"}]}}}}`,
+			want:  `unknown field "spec.template"`,
+		},
+		{
+			name:  "misspelled container field rejected",
+			patch: `{"spec":{"containers":[{"name":"main","imagee":"nginx:1.27"}]}}`,
+			want:  `unknown field "spec.containers[0].imagee"`,
+		},
+		{
+			name:  "wrong type rejected",
+			patch: `{"spec":{"containers":"nginx:1.27"}}`,
+			want:  "cannot unmarshal string",
+		},
+		{
+			name:  "non object patch rejected",
+			patch: `["nginx:1.27"]`,
+			want:  "patch must be a JSON object",
+		},
+		{
+			name:  "unknown patch type rejected",
+			patch: `{"spec":{"containers":[{"name":"main","$patch":"bogus"}]}}`,
+			want:  "unknown patch type: bogus",
+		},
+		{
+			name:  "field with wrong case rejected",
+			patch: `{"spec":{"containers":[{"name":"main","Image":"nginx:1.27"}]}}`,
+			want:  `unknown field "spec.containers[0].Image"`,
+		},
+		{
+			name:  "unknown dollar key rejected",
+			patch: `{"spec":{"containers":[{"name":"main","$imagee":"nginx:1.27"}]}}`,
+			want:  `unknown field "spec.containers[0].$imagee"`,
+		},
+		{
+			name:  "container without merge key rejected",
+			patch: `{"spec":{"containers":[{"image":"nginx:1.27"}]}}`,
+			want:  "does not contain declared merge key: name",
+		},
+		{
+			name:  "delete directive without merge key rejected",
+			patch: `{"spec":{"volumes":[{"$patch":"delete"}]}}`,
+			want:  "does not contain declared merge key: name",
+		},
+		{
+			name:  "delete from primitive list on object list rejected",
+			patch: `{"spec":{"$deleteFromPrimitiveList/containers":["main"]}}`,
+			want:  "cannot unmarshal string",
+		},
+		{
+			name:  "retain keys with objects rejected",
+			patch: `{"spec":{"$retainKeys":[{"a":1}]}}`,
+			want:  "spec.$retainKeys[0]: must be a string",
+		},
+		{
+			name:  "element order with mixed values rejected",
+			patch: `{"metadata":{"finalizers":["f9"],"$setElementOrder/finalizers":["f9",{"a":1}]}}`,
+			want:  "cannot unmarshal object",
+		},
+		{
+			name:  "element order with objects for a string list rejected",
+			patch: `{"metadata":{"finalizers":[],"$setElementOrder/finalizers":[{"a":1}]}}`,
+			want:  "cannot unmarshal object",
+		},
+		{
+			name:  "first invalid value reported in key order",
+			patch: `{"spec":{"volumes":[null],"containers":[null]}}`,
+			want:  "spec.containers[0]: list element must not be null",
+		},
+		{
+			name:  "null list element rejected",
+			patch: `{"spec":{"containers":[null]}}`,
+			want:  "spec.containers[0]: list element must not be null",
+		},
+		{
+			name:  "objects in delete from primitive list rejected",
+			patch: `{"spec":{"containers":[{"name":"main"}],"$deleteFromPrimitiveList/containers":[{"name":"main","image":"nginx:1.27"}]}}`,
+			want:  "spec.$deleteFromPrimitiveList/containers[0]: must be a string, number or boolean",
+		},
+		{
+			name:  "element order without merge key rejected",
+			patch: `{"spec":{"$setElementOrder/containers":[{"image":"nginx:1.27"}]}}`,
+			want:  "does not contain declared merge key: name",
+		},
+		{
+			name:  "delete from primitive list for unknown list rejected",
+			patch: `{"spec":{"containers":[{"name":"main","$deleteFromPrimitiveList/argz":["a"]}]}}`,
+			want:  `unknown field "spec.containers[0].argz"`,
+		},
+		{
+			name:  "several unknown fields reported together",
+			patch: `{"apiVersion":"v1","spec":{"containers":[{"name":"main","imagee":"nginx:1.27"}]}}`,
+			want:  `unknown field "apiVersion"; unknown field "spec.containers[0].imagee"`,
+		},
+		{
+			name:  "element order for unknown list rejected",
+			patch: `{"spec":{"$setElementOrder/containerz":[{"name":"main"}],"containers":[{"name":"main","image":"nginx:1.27"}]}}`,
+			want:  `unknown field "spec.containerz"`,
+		},
+		{
+			name:     "checkpoint restore with invalid patch rejected",
+			strategy: v1alpha1.SandboxUpdateOpsStrategyCheckpointRestore,
+			patch:    `{"spec":{"containers":"nginx:1.27"}}`,
+			want:     "strategic merge patch of the sandbox spec.template",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			obj := validOps()
+			obj.Spec.UpdateStrategy.Type = tt.strategy
+			obj.Spec.Patch = runtime.RawExtension{Raw: []byte(tt.patch)}
+			resp := newTestHandler().Handle(t.Context(), makeCreateRequest(t, obj))
+			if tt.allowed {
+				require.True(t, resp.Allowed, resp.Result)
+				return
+			}
+			require.False(t, resp.Allowed)
+			require.Contains(t, resp.Result.Message, tt.want)
+		})
+	}
+}
+
+func TestTryStrategicMerge_RecoversPanic(t *testing.T) {
+	// The strategic merge panics on $retainKeys values that are not strings.
+	// The webhook rejects them earlier; this checks the last line of defense.
+	err := tryStrategicMerge([]byte(`{"spec":{}}`), []byte(`{"spec":{"$retainKeys":[{"a":1}]}}`))
+	require.ErrorContains(t, err, "cannot apply patch")
 }
