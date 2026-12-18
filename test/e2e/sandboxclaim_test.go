@@ -19,6 +19,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1040,21 +1041,6 @@ var _ = Describe("SandboxClaim", func() {
 				return sidecarSet.Status.AvailableReplicas
 			}, time.Minute*2, time.Second).Should(Equal(int32(1)))
 
-			By("Getting warm sandbox name")
-			var sidecarWarmName string
-			Eventually(func() int {
-				sandboxList := &agentsv1alpha1.SandboxList{}
-				if err := k8sClient.List(ctx, sandboxList, client.InNamespace(namespace), client.MatchingLabels{
-					agentsv1alpha1.LabelSandboxPool: sidecarSet.Name,
-				}); err != nil {
-					return 0
-				}
-				if len(sandboxList.Items) == 1 {
-					sidecarWarmName = sandboxList.Items[0].Name
-				}
-				return len(sandboxList.Items)
-			}, time.Minute, time.Second).Should(Equal(1))
-
 			By("Creating a claim that resizes CPU to 1000m")
 			sidecarClaim := &agentsv1alpha1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{
@@ -1079,47 +1065,45 @@ var _ = Describe("SandboxClaim", func() {
 			Expect(k8sClient.Create(ctx, sidecarClaim)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, sidecarClaim) }()
 
-			By("Verifying claim completes")
-			Eventually(func() agentsv1alpha1.SandboxClaimPhase {
-				_ = k8sClient.Get(ctx, types.NamespacedName{
-					Name:      sidecarClaim.Name,
-					Namespace: sidecarClaim.Namespace,
-				}, sidecarClaim)
-				return sidecarClaim.Status.Phase
-			}, time.Minute*3, time.Second).Should(Equal(agentsv1alpha1.SandboxClaimPhaseCompleted))
+			By("Verifying the claim delivers one sandbox")
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sidecarClaim), sidecarClaim)).To(Succeed())
+				g.Expect(sidecarClaim.Status.Phase).To(Equal(agentsv1alpha1.SandboxClaimPhaseCompleted))
+			}, time.Minute*3, time.Second).Should(Succeed())
+			Expect(sidecarClaim.Status.ClaimedReplicas).To(Equal(int32(1)))
 
-			By("Verifying main container CPU spec is resized (req=1000m, lim=1000m)")
-			Eventually(func() int64 {
-				pod := &corev1.Pod{}
-				if err := k8sClient.Get(ctx, types.NamespacedName{
-					Name:      sidecarWarmName,
-					Namespace: namespace,
-				}, pod); err != nil || len(pod.Spec.Containers) < 2 {
-					return -1
-				}
-				cpuReq := pod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]
-				return cpuReq.MilliValue()
-			}, time.Minute*2, time.Second).Should(Equal(int64(1000)))
-
+			By("Getting the delivered Pod, not a warm candidate the claim may have retried")
+			claimedSandboxes, err := listClaimedSandboxes(ctx, sidecarClaim)
+			Expect(err).NotTo(HaveOccurred())
+			claimedSandboxes = slices.DeleteFunc(claimedSandboxes, func(sbx agentsv1alpha1.Sandbox) bool {
+				return !sbx.DeletionTimestamp.IsZero()
+			})
+			Expect(claimedSandboxes).To(HaveLen(1))
+			claimed := &claimedSandboxes[0]
 			pod := &corev1.Pod{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name:      sidecarWarmName,
-				Namespace: namespace,
+				Name:      agentsv1alpha1.PodNameFor(claimed),
+				Namespace: claimed.Namespace,
 			}, pod)).To(Succeed())
-			mainSpec := pod.Spec.Containers[0].Resources
-			cpuLim := mainSpec.Limits[corev1.ResourceCPU]
-			Expect(cpuLim.MilliValue()).To(Equal(int64(1000)))
+			Expect(pod.UID).To(Equal(claimed.Status.PodInfo.PodUID))
 
-			By("Verifying main container status resources reflect the resize (if populated by kubelet)")
-			if len(pod.Status.ContainerStatuses) > 0 && pod.Status.ContainerStatuses[0].Resources != nil {
-				cpuReq, ok := pod.Status.ContainerStatuses[0].Resources.Requests[corev1.ResourceCPU]
-				if ok {
-					Expect(cpuReq.MilliValue()).To(Equal(int64(1000)))
-				}
-			}
+			By("Verifying the main container CPU resize is already applied at delivery")
+			Expect(pod.Spec.Containers).To(HaveLen(2))
+			main := pod.Spec.Containers[0]
+			Expect(main.Name).To(Equal("main"))
+			cpuReq := main.Resources.Requests[corev1.ResourceCPU]
+			cpuLim := main.Resources.Limits[corev1.ResourceCPU]
+			Expect(cpuReq.MilliValue()).To(Equal(int64(1000)))
+			Expect(cpuLim.MilliValue()).To(Equal(int64(1000)))
+			var mainStatus corev1.ContainerStatus
+			Expect(pod.Status.ContainerStatuses).To(ContainElement(HaveField("Name", main.Name), &mainStatus))
+			Expect(mainStatus.Resources).NotTo(BeNil())
+			actualReq := mainStatus.Resources.Requests[corev1.ResourceCPU]
+			actualLim := mainStatus.Resources.Limits[corev1.ResourceCPU]
+			Expect(actualReq.MilliValue()).To(Equal(int64(1000)))
+			Expect(actualLim.MilliValue()).To(Equal(int64(1000)))
 
 			By("Verifying sidecar container CPU remains unchanged")
-			Expect(pod.Spec.Containers).To(HaveLen(2))
 			sidecar := pod.Spec.Containers[1]
 			Expect(sidecar.Name).To(Equal("sidecar"))
 			Expect(sidecar.Resources.Requests[corev1.ResourceCPU]).To(Equal(resource.MustParse("100m")))

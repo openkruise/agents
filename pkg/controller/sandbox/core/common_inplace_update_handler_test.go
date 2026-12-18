@@ -2452,7 +2452,9 @@ func TestInplaceEngineSteps(t *testing.T) {
 				case "resize-unsupported":
 					injected = &inplaceupdate.ResizeNotSupportedError{Err: fmt.Errorf("resize disabled")}
 				case "resize-rejected":
-					injected = &inplaceupdate.ResizeInfeasibleError{Err: apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, pod.Name, fmt.Errorf("node capacity exceeded"))}
+					forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, pod.Name, fmt.Errorf("node capacity exceeded"))
+					forbidden.ErrStatus.Details.Causes = []metav1.StatusCause{{Type: "NodeCapacity", Message: "node capacity exceeded"}}
+					injected = forbidden
 				case "throttled":
 					injected = apierrors.NewTooManyRequests("slow down", 1)
 				case "server-error":
