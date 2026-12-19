@@ -151,6 +151,11 @@ func testAIORuntimes() []string {
 }
 
 func TestInjectSandboxRuntimes_RuntimeInjectionProfile(t *testing.T) {
+	const (
+		rerouteEnv  = "AGENTIO_REROUTE_VIRTUAL_INTERFACES"
+		nativeEnv   = "AGENTIO_NATIVE_NFTABLES"
+		preserveEnv = "AGENTIO_PRESERVE_VIRTUAL_INTERFACE_LOCAL_TRAFFIC"
+	)
 	agentRuntime := agentsv1alpha1.RuntimeConfigForInjectAgentRuntime
 	csi := agentsv1alpha1.RuntimeConfigForInjectCsiMount
 	trafficProxy := agentsv1alpha1.RuntimeConfigForInjectTrafficProxy
@@ -182,10 +187,11 @@ func TestInjectSandboxRuntimes_RuntimeInjectionProfile(t *testing.T) {
 		setup         func(t *testing.T)
 		wantErr       error
 		// wantErrContains is checked when the error has no sentinel to match.
-		wantErrContains string
-		wantServices    string
-		wantInit        []string // name=image of the init containers, in order
-		validate        func(t *testing.T, pod *corev1.Pod)
+		wantErrContains  string
+		wantServices     string
+		wantInterfaceEnv []corev1.EnvVar
+		wantInit         []string // name=image of the init containers, in order
+		validate         func(t *testing.T, pod *corev1.Pod)
 	}{
 		{
 			name:         "new pod selects all-in-one",
@@ -418,6 +424,65 @@ func TestInjectSandboxRuntimes_RuntimeInjectionProfile(t *testing.T) {
 			},
 		},
 		{
+			name:           "all-in-one traffic-proxy receives DinD defaults",
+			runtimes:       []string{agentRuntime, trafficProxy},
+			podAnnotations: map[string]string{trafficproxy.DinDAnnotation: "true"},
+			defaultData:    aioTemplates,
+			wantServices:   "agent-runtime,traffic-proxy",
+			wantInit:       aioInit,
+			wantInterfaceEnv: []corev1.EnvVar{
+				{Name: rerouteEnv, Value: "docker0,br-*"},
+				{Name: nativeEnv, Value: "true"},
+				{Name: preserveEnv, Value: "true"},
+			},
+		},
+		{
+			name:     "all-in-one DinD replaces template values with explicit interfaces",
+			runtimes: []string{agentRuntime, trafficProxy},
+			podAnnotations: map[string]string{
+				trafficproxy.DinDAnnotation:                     "true",
+				trafficproxy.RerouteVirtualInterfacesAnnotation: "lab-*",
+			},
+			defaultData: legacyTemplatesWith(map[string]string{
+				KeyRuntimeAIOInjectionConfig: strings.Replace(testRuntimeAIOTemplate, `"env": [{"name": "RUNTIMED_ENABLED_SERVICES"`,
+					`"env": [
+						{"name":"AGENTIO_REROUTE_VIRTUAL_INTERFACES","value":"docker0"},
+						{"name":"AGENTIO_NATIVE_NFTABLES","value":"false"},
+						{"name":"RUNTIMED_ENABLED_SERVICES"`, 1),
+			}),
+			wantServices: "agent-runtime,traffic-proxy",
+			wantInit:     aioInit,
+			wantInterfaceEnv: []corev1.EnvVar{
+				{Name: rerouteEnv, Value: "lab-*"},
+				{Name: nativeEnv, Value: "true"},
+				{Name: preserveEnv, Value: "true"},
+			},
+		},
+		{
+			name:             "all-in-one forwards just the interface list without DinD",
+			runtimes:         []string{agentRuntime, trafficProxy},
+			podAnnotations:   map[string]string{trafficproxy.RerouteVirtualInterfacesAnnotation: "tap0"},
+			defaultData:      aioTemplates,
+			wantServices:     "agent-runtime,traffic-proxy",
+			wantInit:         aioInit,
+			wantInterfaceEnv: []corev1.EnvVar{{Name: rerouteEnv, Value: "tap0"}},
+		},
+		{
+			name:            "all-in-one rejects an explicitly empty DinD interface list",
+			runtimes:        []string{agentRuntime, trafficProxy},
+			podAnnotations:  map[string]string{trafficproxy.DinDAnnotation: "true", trafficproxy.RerouteVirtualInterfacesAnnotation: ""},
+			defaultData:     aioTemplates,
+			wantErrContains: trafficproxy.RerouteVirtualInterfacesAnnotation,
+		},
+		{
+			name:           "all-in-one ignores DinD without traffic-proxy",
+			runtimes:       []string{agentRuntime},
+			podAnnotations: map[string]string{trafficproxy.DinDAnnotation: "true"},
+			defaultData:    aioTemplates,
+			wantServices:   "agent-runtime",
+			wantInit:       aioInit,
+		},
+		{
 			name:         "traffic-proxy runs as a service of the all-in-one container",
 			runtimes:     []string{agentRuntime, trafficProxy},
 			defaultData:  aioTemplates,
@@ -457,12 +522,13 @@ func TestInjectSandboxRuntimes_RuntimeInjectionProfile(t *testing.T) {
 			wantErrContains: "injection template my-runtime not found",
 		},
 		{
-			name:         "runtime excluded from the all-in-one list keeps its own template",
-			runtimes:     []string{agentRuntime, trafficProxy},
-			defaultData:  aioTemplates,
-			aioRuntimes:  []string{agentRuntime},
-			wantServices: "agent-runtime",
-			wantInit:     []string{"agent-runtime=runtimed:aio", "istio-init=proxy:legacy"},
+			name:           "runtime excluded from the all-in-one list keeps its own template",
+			podAnnotations: map[string]string{trafficproxy.DinDAnnotation: "true"},
+			runtimes:       []string{agentRuntime, trafficProxy},
+			defaultData:    aioTemplates,
+			aioRuntimes:    []string{agentRuntime},
+			wantServices:   "agent-runtime",
+			wantInit:       []string{"agent-runtime=runtimed:aio", "istio-init=proxy:legacy"},
 		},
 		{
 			name:        "all-in-one list without agent-runtime keeps legacy",
@@ -707,6 +773,18 @@ func TestInjectSandboxRuntimes_RuntimeInjectionProfile(t *testing.T) {
 
 			if got := pod.Annotations[AnnotationRuntimedPlugins]; got != tt.wantServices {
 				t.Errorf("services = %q, want %q", got, tt.wantServices)
+			}
+			var gotInterfaceEnv []corev1.EnvVar
+			if aio := runtimeAIOContainerIndex(pod.Spec.InitContainers); aio >= 0 {
+				for _, env := range pod.Spec.InitContainers[aio].Env {
+					switch env.Name {
+					case rerouteEnv, nativeEnv, preserveEnv:
+						gotInterfaceEnv = append(gotInterfaceEnv, env)
+					}
+				}
+			}
+			if !slices.Equal(gotInterfaceEnv, tt.wantInterfaceEnv) {
+				t.Errorf("all-in-one interface env = %v, want %v", gotInterfaceEnv, tt.wantInterfaceEnv)
 			}
 			var gotInit []string
 			for _, c := range pod.Spec.InitContainers {

@@ -1787,61 +1787,130 @@ func TestDoSidecarInjectionConflicts(t *testing.T) {
 
 func TestDoSidecarInjectionVirtualInterfaces(t *testing.T) {
 	const (
-		reroute  = trafficproxy.RerouteVirtualInterfacesAnnotation
-		kubevirt = trafficproxy.KubevirtInterfacesAnnotation
-		proxy    = `{"initContainers":[
+		dind        = trafficproxy.DinDAnnotation
+		rerouteEnv  = "AGENTIO_REROUTE_VIRTUAL_INTERFACES"
+		nativeEnv   = "AGENTIO_NATIVE_NFTABLES"
+		preserveEnv = "AGENTIO_PRESERVE_VIRTUAL_INTERFACE_LOCAL_TRAFFIC"
+		reroute     = trafficproxy.RerouteVirtualInterfacesAnnotation
+		proxy       = `{"initContainers":[
 			{"name":"` + trafficproxy.AgentioInitContainerName + `","args":["proxy-init","-i","*"]},
 			{"name":"traffic-proxy","args":["proxy","ztunnel"]}
 		]}`
 		legacy = `{"initContainers":[{"name":"` + trafficproxy.AgentioInitContainerName + `","args":["istio-iptables"]}]}`
 	)
+	dindEnv := func(interfaces string) []corev1.EnvVar {
+		return []corev1.EnvVar{
+			{Name: rerouteEnv, Value: interfaces},
+			{Name: nativeEnv, Value: "true"},
+			{Name: preserveEnv, Value: "true"},
+		}
+	}
 	tests := []struct {
 		name        string
 		annotations map[string]string
 		template    string
-		wantArgs    []string
+		wantEnv     []corev1.EnvVar
 		wantErr     string
 	}{
 		{
 			name:     "no annotation keeps the template",
 			template: proxy,
-			wantArgs: []string{"proxy-init", "-i", "*"},
 		},
 		{
-			name:        "reroute takes precedence and keeps the list in one argument",
-			annotations: map[string]string{reroute: "tap0,tap1", kubevirt: "net0"},
+			name:        "DinD selects Docker bridges and preserves local TCP",
+			annotations: map[string]string{dind: "true"},
 			template:    proxy,
-			wantArgs:    []string{"proxy-init", "-i", "*", "-k", "tap0,tap1"},
+			wantEnv:     dindEnv("docker0,br-*"),
 		},
 		{
-			name:        "explicit empty reroute overrides kubevirt",
-			annotations: map[string]string{reroute: "", kubevirt: "bad/name"},
+			name:        "DinD replaces template env and preserves explicit arguments",
+			annotations: map[string]string{dind: "true", reroute: "docker0,lab-*"},
+			template: `{"initContainers":[{"name":"agentio-init","args":["proxy-init","-k","tap0"],"env":[
+				{"name":"AGENTIO_NATIVE_NFTABLES","value":"false"},
+				{"name":"AGENTIO_REDIRECT_DNS","value":"true"},
+				{"name":"AGENTIO_REROUTE_VIRTUAL_INTERFACES","value":"tap0"}
+			]}]}`,
+			wantEnv: []corev1.EnvVar{
+				{Name: nativeEnv, Value: "true"},
+				{Name: "AGENTIO_REDIRECT_DNS", Value: "true"},
+				{Name: rerouteEnv, Value: "docker0,lab-*"},
+				{Name: preserveEnv, Value: "true"},
+			},
+		},
+		{
+			name:        "DinD supports the plus suffix",
+			annotations: map[string]string{dind: "true", reroute: "bridge+"},
 			template:    proxy,
-			wantArgs:    []string{"proxy-init", "-i", "*", "-k", ""},
+			wantEnv:     dindEnv("bridge+"),
 		},
 		{
-			name:        "kubevirt applies when reroute is absent",
-			annotations: map[string]string{kubevirt: "net0"},
-			template:    legacy,
-			wantArgs:    []string{"istio-iptables", "-k", "net0"},
+			name:        "disabled DinD preserves the existing virtual interface behavior",
+			annotations: map[string]string{dind: "false", reroute: "tap0"},
+			template:    proxy,
+			wantEnv:     []corev1.EnvVar{{Name: rerouteEnv, Value: "tap0"}},
+		},
+		{
+			name:        "invalid DinD boolean",
+			annotations: map[string]string{dind: "maybe"},
+			template:    proxy,
+			wantErr:     dind,
+		},
+		{
+			name: "DinD ignores standalone Agentio injector annotations",
+			annotations: map[string]string{
+				dind: "true",
+				"traffic.sidecar.agentio.kruise.io/native-nftables": "false",
+				"sidecar.agentio.kruise.io/interception-mode":       "NONE",
+			},
+			template: proxy,
+			wantEnv:  dindEnv("docker0,br-*"),
+		},
+		{
+			name:        "DinD rejects an explicit empty interface list",
+			annotations: map[string]string{dind: "true", reroute: ""},
+			template:    proxy,
+			wantErr:     reroute,
+		},
+		{
+			name:        "DinD delegates wildcard syntax to proxy-init",
+			annotations: map[string]string{dind: "true", reroute: "docker0,*"},
+			template:    proxy,
+			wantEnv:     dindEnv("docker0,*"),
+		},
+		{
+			name:        "DinD leaves templates without agentio-init unchanged",
+			annotations: map[string]string{dind: "true"},
+			template:    `{"initContainers":[{"name":"istio-init","args":["istio-iptables"]}]}`,
+		},
+		{
+			name:        "reroute sets only the interface list",
+			annotations: map[string]string{reroute: "tap0,tap1"},
+			template:    proxy,
+			wantEnv:     []corev1.EnvVar{{Name: rerouteEnv, Value: "tap0,tap1"}},
+		},
+		{
+			name:        "explicit empty reroute clears the interface list",
+			annotations: map[string]string{reroute: ""},
+			template:    proxy,
+			wantEnv:     []corev1.EnvVar{{Name: rerouteEnv, Value: ""}},
 		},
 		{
 			name:        "preserves interface prefixes, empty entries and a 15-byte name",
 			annotations: map[string]string{reroute: "tap+,tap*,,eth0.1234567890"},
 			template:    proxy,
-			wantArgs:    []string{"proxy-init", "-i", "*", "-k", "tap+,tap*,,eth0.1234567890"},
+			wantEnv:     []corev1.EnvVar{{Name: rerouteEnv, Value: "tap+,tap*,,eth0.1234567890"}},
 		},
 		{
 			name:        "reports the invalid entry in a list",
-			annotations: map[string]string{reroute: "tap0,bad/name", kubevirt: "tap1"},
+			annotations: map[string]string{reroute: "tap0,bad/name"},
 			template:    proxy,
 			wantErr:     reroute + `: invalid virtual interface name "bad/name"`,
 		},
 		{
-			name:        "rejects whitespace in kubevirt",
-			annotations: map[string]string{kubevirt: "tap 0"},
+			name:        "rejects whitespace in the interface name",
+			annotations: map[string]string{reroute: "tap 0"},
 			template:    legacy,
-			wantErr:     kubevirt + `: invalid virtual interface name "tap 0"`,
+			wantErr:     reroute + `: invalid virtual interface name "tap 0"`,
 		},
 		{
 			name:        "limits names by bytes",
@@ -1874,19 +1943,11 @@ func TestDoSidecarInjectionVirtualInterfaces(t *testing.T) {
 				"traffic.sidecar.istio.io/kubevirtInterfaces": "net0",
 			},
 			template: legacy,
-			wantArgs: []string{"istio-iptables"},
-		},
-		{
-			name:        "reroute replaces the template value on agentio-init",
-			annotations: map[string]string{reroute: "net0"},
-			template:    `{"initContainers":[{"name":"` + trafficproxy.AgentioInitContainerName + `","args":["istio-iptables","-k","tap0","-i","*"]}]}`,
-			wantArgs:    []string{"istio-iptables", "-k", "net0", "-i", "*"},
 		},
 		{
 			name:        "skips validation without agentio-init",
 			annotations: map[string]string{reroute: "bad/name"},
 			template:    `{"initContainers":[{"name":"istio-init","args":["istio-iptables"]}]}`,
-			wantArgs:    []string{"istio-iptables"},
 		},
 	}
 	for _, tt := range tests {
@@ -1908,11 +1969,21 @@ func TestDoSidecarInjectionVirtualInterfaces(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := pod.Spec.InitContainers[0].Args; !reflect.DeepEqual(got, tt.wantArgs) {
-				t.Errorf("init args = %q, want %q", got, tt.wantArgs)
+			if got := pod.Spec.InitContainers[0].Env; !reflect.DeepEqual(got, tt.wantEnv) {
+				t.Errorf("init env = %v, want %v", got, tt.wantEnv)
 			}
-			if tt.template == proxy && !reflect.DeepEqual(pod.Spec.InitContainers[1].Args, []string{"proxy", "ztunnel"}) {
-				t.Errorf("traffic-proxy args changed to %q", pod.Spec.InitContainers[1].Args)
+			template, err := parseInjectConfig(t.Context(), KEY_TRAFFIC_PROXY_INJECTION_CONFIG, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, original := range template.InitContainers {
+				got := pod.Spec.InitContainers[i]
+				if !reflect.DeepEqual(got.Args, original.Args) {
+					t.Errorf("%s args changed to %q", got.Name, got.Args)
+				}
+				if original.Name != trafficproxy.AgentioInitContainerName && !reflect.DeepEqual(got.Env, original.Env) {
+					t.Errorf("%s env changed to %v", got.Name, got.Env)
+				}
 			}
 		})
 	}

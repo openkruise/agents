@@ -29,6 +29,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/utils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	trafficproxy "github.com/openkruise/agents/pkg/utils/sidecarutils/traffic-proxy"
 )
@@ -154,8 +155,10 @@ func injectRuntimeSidecars(ctx context.Context, sandbox *agentsv1alpha1.Sandbox,
 			return injectedRuntimes, fmt.Errorf("failed to inject runtime %s: %v", runtime, conflictErr)
 		}
 		if runtime == agentsv1alpha1.RuntimeConfigForInjectTrafficProxy {
-			if err := trafficproxy.ApplyVirtualInterfaces(pod.Annotations, runtimeInjectConfig.InitContainers); err != nil {
-				return injectedRuntimes, fmt.Errorf("failed to inject runtime %s: %w", runtime, err)
+			if init := utils.FindContainer(trafficproxy.AgentioInitContainerName, runtimeInjectConfig.InitContainers); init != nil {
+				if err := trafficproxy.ApplyVirtualInterfaces(pod.Annotations, init); err != nil {
+					return injectedRuntimes, fmt.Errorf("failed to inject runtime %s: %w", runtime, err)
+				}
 			}
 		}
 		injectedRuntimes.Insert(runtime)
