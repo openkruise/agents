@@ -1,0 +1,12 @@
+{
+  "name": "@deepseek-ai/dsh-subprocess-oka",
+  "version": "0.0.1",
+  "type": "module",
+  "main": "index.js",
+  "exports": { ".": "./index.js", "./package.json": "./package.json" },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-subprocess": "0.2.2-rc.5",
+    "e2b": "2.50.0"
+  }
+}
