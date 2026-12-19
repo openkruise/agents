@@ -285,3 +285,117 @@ func TestStorageProvider_RWMutex(t *testing.T) {
 		assert.Equal(t, provider2, p2)
 	})
 }
+
+// The hook must run after every generic registration and win driver-name
+// collisions regardless of the order of initializeProviderFuncs.
+func TestStorageProvider_initializeProviders(t *testing.T) {
+	originalFuncs := initializeProviderFuncs
+	originalHook := initializeSpecificProviders
+	t.Cleanup(func() {
+		initializeProviderFuncs = originalFuncs
+		initializeSpecificProviders = originalHook
+	})
+
+	testCases := []struct {
+		name          string
+		genericOrder  []string
+		hook          func(*StorageProvider, *[]string)
+		wantOrder     []string
+		wantProviders map[string]string
+	}{
+		{
+			name:         "nil hook keeps generic registrations",
+			genericOrder: []string{"driver-a", "driver-b"},
+			wantOrder:    []string{"generic:driver-a", "generic:driver-b"},
+			wantProviders: map[string]string{
+				"driver-a": "generic:driver-a",
+				"driver-b": "generic:driver-b",
+			},
+		},
+		{
+			name:         "hook runs once after all generic registrations",
+			genericOrder: []string{"driver-a", "driver-b"},
+			hook: func(sp *StorageProvider, order *[]string) {
+				*order = append(*order, "hook")
+				sp.RegisterProvider("driver-c", &MockVolumeMountProvider{driverName: "hook:driver-c"})
+			},
+			wantOrder: []string{"generic:driver-a", "generic:driver-b", "hook"},
+			wantProviders: map[string]string{
+				"driver-a": "generic:driver-a",
+				"driver-b": "generic:driver-b",
+				"driver-c": "hook:driver-c",
+			},
+		},
+		{
+			name:         "hook overrides a generic registration listed last",
+			genericOrder: []string{"driver-b", "driver-a"},
+			hook: func(sp *StorageProvider, order *[]string) {
+				*order = append(*order, "hook")
+				sp.RegisterProvider("driver-a", &MockVolumeMountProvider{driverName: "hook:driver-a"})
+			},
+			wantOrder: []string{"generic:driver-b", "generic:driver-a", "hook"},
+			wantProviders: map[string]string{
+				"driver-a": "hook:driver-a",
+				"driver-b": "generic:driver-b",
+			},
+		},
+		{
+			name:         "hook observes generic registrations",
+			genericOrder: []string{"driver-a"},
+			hook: func(sp *StorageProvider, order *[]string) {
+				if sp.IsSupported("driver-a") {
+					*order = append(*order, "hook-saw-driver-a")
+				}
+			},
+			wantOrder: []string{"generic:driver-a", "hook-saw-driver-a"},
+			wantProviders: map[string]string{
+				"driver-a": "generic:driver-a",
+			},
+		},
+		{
+			name: "hook alone with no generic registrations",
+			hook: func(sp *StorageProvider, order *[]string) {
+				*order = append(*order, "hook")
+				sp.RegisterProvider("driver-a", &MockVolumeMountProvider{driverName: "hook:driver-a"})
+			},
+			wantOrder: []string{"hook"},
+			wantProviders: map[string]string{
+				"driver-a": "hook:driver-a",
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var order []string
+			genericFunc := func(driver string) initProviderFunc {
+				return func(sp *StorageProvider) {
+					order = append(order, "generic:"+driver)
+					sp.RegisterProvider(driver, &MockVolumeMountProvider{driverName: "generic:" + driver})
+				}
+			}
+			initializeProviderFuncs = nil
+			for _, driver := range tc.genericOrder {
+				initializeProviderFuncs = append(initializeProviderFuncs, genericFunc(driver))
+			}
+			if tc.hook != nil {
+				hook := tc.hook
+				initializeSpecificProviders = func(sp *StorageProvider) { hook(sp, &order) }
+			} else {
+				initializeSpecificProviders = nil
+			}
+
+			registry := NewStorageProvider().(*StorageProvider)
+
+			assert.Equal(t, tc.wantOrder, order)
+			require.Len(t, registry.providers, len(tc.wantProviders))
+			for driver, marker := range tc.wantProviders {
+				provider, exists := registry.GetProvider(driver)
+				require.True(t, exists, "driver %s should be registered", driver)
+				mock, ok := provider.(*MockVolumeMountProvider)
+				require.True(t, ok, "driver %s should hold the test mock provider", driver)
+				assert.Equal(t, marker, mock.driverName)
+			}
+		})
+	}
+}
