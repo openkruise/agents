@@ -35,6 +35,7 @@ import (
 )
 
 type TestRuntimeServerOptions struct {
+	OnStart               func(*process.ProcessConfig)
 	RunCommandResult      runtime.RunCommandResult
 	RunCommandImmediately bool
 	RunCommandError       *string
@@ -103,6 +104,7 @@ func NewTestRuntimeServer(opts TestRuntimeServerOptions) *httptest.Server {
 	})
 
 	service := &TestProcessService{
+		onStart:     opts.OnStart,
 		responses:   testResponses,
 		immediately: opts.RunCommandImmediately,
 		accessToken: runtime.AccessToken,
@@ -157,6 +159,7 @@ func NewTestRuntimeServer(opts TestRuntimeServerOptions) *httptest.Server {
 }
 
 type TestProcessService struct {
+	onStart     func(*process.ProcessConfig)
 	responses   []process.StartResponse
 	immediately bool
 	mu          sync.RWMutex
@@ -186,6 +189,9 @@ func (s *TestProcessService) Connect(context.Context, *connect.Request[process.C
 func (s *TestProcessService) Start(_ context.Context, req *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
 	if req.Header().Get("X-Access-Token") != s.GetAccessToken() {
 		return connect.NewError(connect.CodeUnauthenticated, nil)
+	}
+	if s.onStart != nil {
+		s.onStart(req.Msg.GetProcess())
 	}
 	start := time.Now()
 	for i := range s.responses[:len(s.responses)-1] {

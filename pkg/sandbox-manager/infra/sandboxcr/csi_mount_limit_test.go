@@ -34,7 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/openkruise/agents/api/v1alpha1"
-	infracache "github.com/openkruise/agents/pkg/cache"
+	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
@@ -100,29 +100,52 @@ func TestValidateAndInitClaimOptions_CSIMountLimit(t *testing.T) {
 	}
 }
 
+func createTestMountVolume(t *testing.T, backend *Infra) {
+	t.Helper()
+	backend.StorageRegistry.RegisterProvider("test-driver", &storages.MountProvider{})
+	require.NoError(t, backend.Cache.GetClient().Create(t.Context(), &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-volume"},
+		Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{
+			CSI: &corev1.CSIPersistentVolumeSource{Driver: "test-driver", VolumeHandle: "test-volume"},
+		}},
+	}))
+}
+
+func cloneTestMounts(t *testing.T, backend *Infra, count int) []infra.MountConfig {
+	t.Helper()
+	if count == 0 {
+		return nil
+	}
+	createTestMountVolume(t, backend)
+	mounts := make([]infra.MountConfig, 0, count)
+	for index := range count {
+		mounts = append(mounts, infra.MountConfig{VolumeID: "test-volume", MountPath: fmt.Sprintf("/mnt/data-%d", index)})
+	}
+	return mounts
+}
+
 func TestCloneSandbox_CSIMountLimit(t *testing.T) {
 	withCSIMountCountLimit(t, 10)
 
 	tests := []struct {
-		name       string
-		request    *config.CSIMountOptions
-		annoCount  int
-		annoRaw    string
-		wantCreate bool
-		wantErr    string
-		wantCode   managererrors.ErrorCode
+		name         string
+		requestCount int
+		annoRaw      string
+		wantCreate   bool
+		wantErr      string
+		wantCode     managererrors.ErrorCode
 	}{
 		{
-			name:     "request 11 rejected before create",
-			request:  csiMountOptionsWithCount(11),
-			wantErr:  "CSI mounts",
-			wantCode: managererrors.ErrorBadRequest,
+			name:         "request 11 rejected before create",
+			requestCount: 11,
+			wantErr:      "CSI mounts",
+			wantCode:     managererrors.ErrorBadRequest,
 		},
 		{
-			name:       "request 3 overrides checkpoint 11",
-			request:    csiMountOptionsWithCount(3),
-			annoCount:  11,
-			wantCreate: true,
+			name:         "request 3 overrides checkpoint 11",
+			requestCount: 3,
+			annoRaw:      csiMountConfigAnnotation(t, 11),
+			wantCreate:   true,
 		},
 		{
 			name:    "unparsable checkpoint annotation rejected before create",
@@ -137,13 +160,12 @@ func TestCloneSandbox_CSIMountLimit(t *testing.T) {
 				MaxClaimWorkers: 1,
 				MaxCreateQPS:    1000,
 			})
-			// Each case builds a fresh NewTestInfra, so a constant ID cannot collide.
 			const checkpointID = "csi-mnt-lim"
-			raw := tt.annoRaw
-			if tt.annoCount > 0 {
-				raw = csiMountConfigAnnotation(t, tt.annoCount)
+			var annotations map[string]string
+			if tt.annoRaw != "" {
+				annotations = map[string]string{v1alpha1.AnnotationCSIVolumeConfig: tt.annoRaw}
 			}
-			createCloneCheckpointWithCSIConfig(t, fc, testInfra.Cache, checkpointID, raw)
+			createCloneTestSource(t, fc, testInfra.Cache, newCloneTestTemplate(checkpointID), annotations)
 
 			var created atomic.Int32
 			origCreateSandbox := DefaultCreateSandbox
@@ -153,16 +175,13 @@ func TestCloneSandbox_CSIMountLimit(t *testing.T) {
 			}
 			t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
-			opts, err := ValidateAndInitCloneOptions(infra.CloneSandboxOptions{
+			sbx, _, err := testInfra.CloneSandbox(t.Context(), infra.CloneSandboxOptions{
 				User:             "test-user",
 				CheckPointID:     checkpointID,
 				WaitReadyTimeout: 20 * time.Millisecond,
 				CloneTimeout:     time.Second,
-				CSIMount:         tt.request,
+				Mounts:           cloneTestMounts(t, testInfra, tt.requestCount),
 			})
-			require.NoError(t, err)
-
-			sbx, _, err := testInfra.CloneSandbox(t.Context(), opts)
 			require.Error(t, err)
 			assert.Nil(t, sbx)
 			if tt.wantCreate {
@@ -178,45 +197,4 @@ func TestCloneSandbox_CSIMountLimit(t *testing.T) {
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
-}
-
-func createCloneCheckpointWithCSIConfig(t *testing.T, c client.Client, cache infracache.Provider, checkpointID, raw string) {
-	t.Helper()
-	sbt := &v1alpha1.SandboxTemplate{
-		ObjectMeta: metav1.ObjectMeta{Name: checkpointID, Namespace: "default"},
-		Spec: v1alpha1.SandboxTemplateSpec{
-			Template: &corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "main", Image: "test-image"}},
-				},
-			},
-		},
-	}
-	require.NoError(t, c.Create(t.Context(), sbt))
-
-	cp := &v1alpha1.Checkpoint{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      checkpointID,
-			Namespace: "default",
-			Labels: map[string]string{
-				v1alpha1.LabelSandboxTemplate: checkpointID,
-			},
-			Annotations: map[string]string{},
-		},
-		Status: v1alpha1.CheckpointStatus{CheckpointId: checkpointID},
-	}
-	if raw != "" {
-		cp.Annotations[v1alpha1.AnnotationCSIVolumeConfig] = raw
-	}
-	require.NoError(t, c.Create(t.Context(), cp))
-	require.Eventually(t, func() bool {
-		got, err := cache.GetCheckpoint(t.Context(), infracache.GetCheckpointOptions{CheckpointID: checkpointID})
-		if err != nil {
-			return false
-		}
-		if raw == "" {
-			return true
-		}
-		return got.GetAnnotations()[v1alpha1.AnnotationCSIVolumeConfig] == raw
-	}, time.Second, 10*time.Millisecond)
 }

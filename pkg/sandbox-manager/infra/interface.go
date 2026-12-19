@@ -206,13 +206,6 @@ type SecurityProfileOptions struct {
 	Rules *string
 }
 
-// SandboxNetworkOptions contains the network configuration and optional native
-// security inputs for claiming or cloning a sandbox.
-type SandboxNetworkOptions struct {
-	NetworkConfig   SandboxNetworkConfig
-	SecurityProfile *SecurityProfileOptions
-}
-
 var (
 	ErrNetworkHeadersWithInlineRules   = errors.New("network header rules conflict with inline security rules")
 	ErrNetworkHeadersWithInlineProfile = errors.New("network header rules conflict with an inline security profile")

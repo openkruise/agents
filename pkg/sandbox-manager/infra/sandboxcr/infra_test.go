@@ -25,7 +25,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/uuid"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	"github.com/stretchr/testify/assert"
@@ -911,21 +910,8 @@ func TestInfra_CloneSandboxRetriesWaitReadyFailure(t *testing.T) {
 			firstSandboxName = created.Name
 			return created, nil
 		}
-		created.Status = v1alpha1.SandboxStatus{
-			Phase:              v1alpha1.SandboxRunning,
-			ObservedGeneration: created.Generation,
-			Conditions: []metav1.Condition{
-				{
-					Type:   string(v1alpha1.SandboxConditionReady),
-					Status: metav1.ConditionTrue,
-					Reason: v1alpha1.SandboxReadyReasonPodReady,
-				},
-			},
-			PodInfo: v1alpha1.PodInfo{
-				PodIP: "1.2.3.4",
-			},
-		}
-		return created, c.Status().Update(ctx, created)
+		markSandboxReadyForTest(t, ctx, c, created, "1.2.3.4")
+		return created, nil
 	}
 	t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
@@ -936,8 +922,8 @@ func TestInfra_CloneSandboxRetriesWaitReadyFailure(t *testing.T) {
 		// 5s allows the second attempt to run after the 1s exponential
 		// backoff initial wait, while the first attempt fails fast on
 		// WaitReady (20ms).
-		CloneTimeout:            5 * time.Second,
-		ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever),
+		CloneTimeout: 5 * time.Second,
+		OpenKruise:   infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
 	}
 	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
 	require.NoError(t, err)
@@ -994,8 +980,8 @@ func TestInfra_CloneSandboxDoesNotRetryCreateFailure(t *testing.T) {
 				// 8s accommodates exponential backoff (1s, 2s, 4s) so
 				// transient retries succeed and the always-failing case
 				// still hits the deadline after multiple attempts.
-				CloneTimeout:            8 * time.Second,
-				ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever),
+				CloneTimeout: 8 * time.Second,
+				OpenKruise:   infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
 			}
 			sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
 			require.Error(t, err)
@@ -1039,21 +1025,8 @@ func TestInfra_CloneSandboxDoesNotRetryCSIMountFailure(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		created.Status = v1alpha1.SandboxStatus{
-			Phase:              v1alpha1.SandboxRunning,
-			ObservedGeneration: created.Generation,
-			Conditions: []metav1.Condition{
-				{
-					Type:   string(v1alpha1.SandboxConditionReady),
-					Status: metav1.ConditionTrue,
-					Reason: v1alpha1.SandboxReadyReasonPodReady,
-				},
-			},
-			PodInfo: v1alpha1.PodInfo{
-				PodIP: "1.2.3.4",
-			},
-		}
-		return created, c.Status().Update(ctx, created)
+		markSandboxReadyForTest(t, ctx, c, created, "1.2.3.4")
+		return created, nil
 	}
 	t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
@@ -1062,14 +1035,7 @@ func TestInfra_CloneSandboxDoesNotRetryCSIMountFailure(t *testing.T) {
 		CheckPointID:     checkpointID,
 		WaitReadyTimeout: 30 * time.Second,
 		CloneTimeout:     300 * time.Millisecond,
-		CSIMount: &config.CSIMountOptions{
-			MountOptionList: []config.MountConfig{
-				{
-					Driver:         "test-driver",
-					PublishRequest: &csi.NodePublishVolumeRequest{VolumeId: "test-volume", TargetPath: "/mnt/data"},
-				},
-			},
-		},
+		Mounts:           cloneTestMounts(t, infraInstance, 1),
 	}
 	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
 	require.Error(t, err)

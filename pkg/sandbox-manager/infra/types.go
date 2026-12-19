@@ -19,11 +19,7 @@ package infra
 import (
 	"time"
 
-	"golang.org/x/time/rate"
-
 	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
-	"github.com/openkruise/agents/pkg/sandbox-manager/config"
-	"github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
@@ -62,46 +58,164 @@ type SaveTimeoutOptions struct {
 	ExtraAnnotations map[string]string
 }
 
-// ClaimSandboxOptions adds network policy to the shared claim options.
-// Its Modifier takes a claim.Handle for mutations in the shared claim flow.
-type ClaimSandboxOptions struct {
-	claim.Options
-	Network *SandboxNetworkOptions `json:"-"`
+// SandboxTimeoutOffsets describes lifecycle deadlines relative to each backend
+// attempt. A nil offset clears its deadline. Negative offsets are invalid.
+// A zero offset places the deadline at its anchor.
+type SandboxTimeoutOffsets struct {
+	// PauseAfter is relative to the start of the attempt.
+	PauseAfter *time.Duration
+	// ShutdownAfter is relative to the normalized pause deadline when PauseAfter
+	// is set, or to the start of the attempt otherwise.
+	ShutdownAfter *time.Duration
 }
 
-type CloneSandboxOptions struct {
-	Namespace        string                       `json:"namespace,omitempty"`
-	User             string                       `json:"user"`
-	CheckPointID     string                       `json:"checkPointID"`
-	Admission        *SandboxAdmission            `json:"-"`
-	WaitReadyTimeout time.Duration                `json:"waitReadyTimeout"`
-	CloneTimeout     time.Duration                `json:"cloneTimeout"`
-	CSIMount         *config.CSIMountOptions      `json:"CSIMount"`
-	Modifier         func(sbx claim.Handle) error `json:"-"`
-	Network          *SandboxNetworkOptions       `json:"-"`
-	CreateLimiter    *rate.Limiter                `json:"-"`
-	// MemoryPersistence overrides memory persistence for this Sandbox; nil inherits its current setting.
-	MemoryPersistence *bool `json:"memoryPersistence,omitempty"`
-	// See ReserveFailedSandboxFor on ClaimSandboxOptions.
+// InitRuntimeOptions configures the runtime initialization handshake. It
+// carries only the neutral initialization inputs; the read/refresh policy
+// before a runtime retry stays with the executing process.
+type InitRuntimeOptions struct {
+	EnvVars map[string]string
+}
+
+// InplaceUpdateOptions overrides the OpenKruise template image or resources.
+// Resource values are exact canonical quantity strings.
+type InplaceUpdateOptions struct {
+	Image    string
+	Requests map[string]string
+	Limits   map[string]string
+}
+
+// MountConfig identifies a volume by its backend ID. The backend interprets
+// Attributes and prepares the mount.
+type MountConfig struct {
+	MountID    string
+	VolumeID   string
+	MountPath  string
+	SubPath    string
+	ReadOnly   bool
+	Attributes map[string]string
+}
+
+// LifecycleOptions specifies the deadlines and wake policy of a new delivery.
+// Nil RelativeTimeout inherits template deadlines. An empty pair clears both.
+type LifecycleOptions struct {
+	RelativeTimeout *SandboxTimeoutOffsets
+	PausedRetention *string
+	// A traffic wake re-arms auto-pause only when PauseAfter is set and positive.
+	WakeOnIngressTraffic bool
+}
+
+// OpenKruiseClaimOptions carries published OpenKruise-specific claim choices.
+// Only the OpenKruise implementation reads them.
+type OpenKruiseClaimOptions struct {
+	InplaceUpdate *InplaceUpdateOptions
+	// CreateOnNoStock creates an instance from the template when no stock is
+	// available. Nil means enabled, matching the published default.
+	CreateOnNoStock *bool
+	// ReturnSandboxIP opts the new instance into returning its IP.
+	ReturnSandboxIP bool
+	// ReserveFailedSandboxFor controls OpenKruise failed-instance handling for
+	// this attempt. Nil adopts the backend default.
+	//   nil                         — backend default
+	//   negative                    — reserve forever
+	//   positive                    — reserve for that duration, then delete
+	//   zero                        — delete immediately
 	ReserveFailedSandboxFor *time.Duration `json:"reserveFailedSandboxFor"`
-	// Name sets ObjectMeta.Name on the cloned sandbox (exact name).
-	// Mutually exclusive with GenerateName.
-	Name string `json:"name,omitempty"`
-	// GenerateName sets ObjectMeta.GenerateName on the cloned sandbox (prefix).
-	// Mutually exclusive with Name.
-	GenerateName string `json:"generateName,omitempty"`
-	// RuntimeTLSBundle is the client TLS bundle used to reach a TLS-capable
-	// agent-runtime during clone post-processing (re-init handshake and CSI
-	// mounts). Unconditionally overwritten by the Infrastructure implementation
-	// like CreateLimiter, so a value set by an API caller is discarded; nil
-	// means this process is not configured for runtime TLS.
-	RuntimeTLSBundle *runtime.TLSBundle `json:"-"`
-	// TrafficAccessTokenValidity is Manager-owned issuance policy. API callers
-	// cannot override it because SandboxManager replaces it before delegation.
-	TrafficAccessTokenValidity time.Duration `json:"-"`
-	// ControlPlaneSource is the control plane that drives this clone. See the
-	// field of the same name on ClaimSandboxOptions.
-	ControlPlaneSource string `json:"controlPlaneSource,omitempty"`
+	// Labels propagates user labels onto the Sandbox CR and its Pod template.
+	// It is the OpenKruise labels feature; Metadata instead carries neutral
+	// user key/value data. Nil means no labels.
+	Labels          map[string]string
+	SecurityProfile *SecurityProfileOptions `json:"-"`
+}
+
+// ClaimSandboxOptions is the declarative claim input. It describes goals and
+// constraints only; the backend never passes a candidate to the caller.
+type ClaimSandboxOptions struct {
+	Namespace string
+	// ControlPlaneSource identifies the control plane handling this claim for
+	// operation metrics. The caller that owns the operation sets this value.
+	ControlPlaneSource string
+	// User specifies the owner of the sandbox. Required.
+	User string
+	// Template specifies the template name to claim from. Required.
+	Template string
+	// Admission optionally reserves quota before persistence.
+	Admission *SandboxAdmission `json:"-"`
+	// Metadata carries user-visible key/value data propagated to the instance.
+	// The implementation maps it onto its own backend storage; callers never
+	// receive a mutable backend object. Protected identity and credential keys
+	// are rejected by the implementation.
+	Metadata map[string]string     `json:"-"`
+	Network  *SandboxNetworkConfig `json:"-"`
+	// Lifecycle carries timeout, retention and wake policy for this request.
+	Lifecycle LifecycleOptions
+	// InitRuntime initializes the agent runtime. Nil skips initialization.
+	InitRuntime *InitRuntimeOptions `json:"-"`
+	// AccessToken is persisted even when runtime initialization is skipped.
+	AccessToken string `json:"-"`
+	// MemoryPersistence overrides memory persistence; nil inherits the source.
+	MemoryPersistence *bool
+	// Mounts requests volume mounts. Nil means none.
+	Mounts []MountConfig `json:"-"`
+	// ClaimTimeout bounds the whole claim operation.
+	ClaimTimeout time.Duration
+	// WaitReadyTimeout bounds the ready wait.
+	WaitReadyTimeout time.Duration
+	// GenerateID supplies the final public ID for this attempt. Nil means the
+	// claim must use the name-derived legacy ID. The capability never receives
+	// a candidate object.
+	GenerateID func() (string, error) `json:"-"`
+	// OpenKruise carries OpenKruise-specific choices.
+	OpenKruise OpenKruiseClaimOptions
+	// TrafficAccessTokenValidity is Manager-owned issuance policy.
+	TrafficAccessTokenValidity time.Duration
+}
+
+// OpenKruiseCloneOptions carries published OpenKruise-specific clone choices.
+// Name and GenerateName remain mutually exclusive; only Clone accepts them.
+type OpenKruiseCloneOptions struct {
+	Name         string
+	GenerateName string
+	// ReturnSandboxIP mirrors OpenKruiseClaimOptions.
+	ReturnSandboxIP bool
+	// ReserveFailedSandboxFor mirrors OpenKruiseClaimOptions.
+	ReserveFailedSandboxFor *time.Duration `json:"reserveFailedSandboxFor"`
+	// Labels mirrors OpenKruiseClaimOptions.Labels.
+	Labels          map[string]string
+	SecurityProfile *SecurityProfileOptions `json:"-"`
+}
+
+// CloneSandboxOptions is the declarative clone input.
+type CloneSandboxOptions struct {
+	Namespace    string
+	User         string
+	CheckPointID string
+	Admission    *SandboxAdmission `json:"-"`
+	// ControlPlaneSource identifies the control plane handling this clone.
+	ControlPlaneSource string
+	// Metadata carries user-visible key/value data propagated to the instance.
+	// The implementation maps it onto its own backend storage; callers never
+	// receive a mutable backend object. Protected identity and credential keys
+	// are rejected by the implementation.
+	Metadata map[string]string     `json:"-"`
+	Network  *SandboxNetworkConfig `json:"-"`
+	// Lifecycle carries timeout, retention and wake policy for this request.
+	Lifecycle LifecycleOptions
+	// Mounts requests volume mounts. Nil means none.
+	Mounts []MountConfig `json:"-"`
+	// WaitReadyTimeout bounds the ready wait.
+	WaitReadyTimeout time.Duration
+	// CloneTimeout bounds the whole clone operation.
+	CloneTimeout time.Duration
+	// MemoryPersistence overrides memory persistence; nil inherits the
+	// checkpoint/template value.
+	MemoryPersistence *bool
+	// GenerateID supplies the final public ID for this attempt. Nil means the
+	// name-derived legacy ID.
+	GenerateID func() (string, error) `json:"-"`
+	// OpenKruise carries OpenKruise-specific choices.
+	OpenKruise OpenKruiseCloneOptions
+	// TrafficAccessTokenValidity is Manager-owned issuance policy.
+	TrafficAccessTokenValidity time.Duration
 }
 
 type CreateCheckpointOptions struct {

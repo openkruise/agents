@@ -45,7 +45,6 @@ func TestParseExtensions(t *testing.T) {
 			metadata: nil,
 			wantErr:  false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 		},
@@ -54,7 +53,6 @@ func TestParseExtensions(t *testing.T) {
 			metadata: map[string]string{},
 			wantErr:  false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 		},
@@ -62,7 +60,6 @@ func TestParseExtensions(t *testing.T) {
 			name:     "reserve paused sandbox defaults when metadata absent",
 			metadata: map[string]string{},
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 		},
@@ -72,7 +69,6 @@ func TestParseExtensions(t *testing.T) {
 				ExtensionKeyReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 		},
@@ -82,7 +78,6 @@ func TestParseExtensions(t *testing.T) {
 				ExtensionKeyReservePausedSandboxDuration: "240h",
 			},
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: "240h",
 			},
 		},
@@ -101,7 +96,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 				InplaceUpdate: InplaceUpdateExtension{
 					Image: "nginx:latest",
@@ -115,7 +109,7 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
+				CreateOnNoStock:              ptr.To(true),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 		},
@@ -126,6 +120,7 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
+				CreateOnNoStock:              ptr.To(false),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 		},
@@ -136,7 +131,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReserveFailedSandboxFor:      ptr.To(consts.ReserveFailedSandboxNever),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
@@ -148,7 +142,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReserveFailedSandboxFor:      ptr.To(consts.ReserveFailedSandboxForever),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
@@ -160,7 +153,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReserveFailedSandboxFor:      ptr.To(10 * time.Minute),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
@@ -172,7 +164,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReserveFailedSandboxFor:      ptr.To(consts.ReserveFailedSandboxNever),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
@@ -200,7 +191,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReserveFailedSandboxFor:      ptr.To(consts.ReserveFailedSandboxForever),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
@@ -213,7 +203,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReserveFailedSandboxFor:      ptr.To(consts.ReserveFailedSandboxNever),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
@@ -225,7 +214,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 				ReturnPodIP:                  true,
 			},
@@ -237,7 +225,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 		},
@@ -262,7 +249,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 				WaitReadySeconds:             1234,
 			},
@@ -277,7 +263,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 				InplaceUpdate: InplaceUpdateExtension{
 					Resources: &InplaceUpdateResourcesExtension{
@@ -301,7 +286,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 				InplaceUpdate: InplaceUpdateExtension{
 					Resources: &InplaceUpdateResourcesExtension{
@@ -333,7 +317,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 				CSIMount: CSIMountExtension{
 					MountConfigs: []v1alpha1.CSIMountConfig{
@@ -382,7 +365,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 				CSIMount: CSIMountExtension{
 					MountConfigs: []v1alpha1.CSIMountConfig{
@@ -404,7 +386,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 				CSIMount: CSIMountExtension{
 					MountConfigs: []v1alpha1.CSIMountConfig{
@@ -426,7 +407,6 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				CreateOnNoStock:              true,
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 				CSIMount: CSIMountExtension{
 					MountConfigs: []v1alpha1.CSIMountConfig{

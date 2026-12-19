@@ -24,11 +24,12 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/pausedretention"
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
@@ -37,8 +38,7 @@ import (
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
 	"github.com/openkruise/agents/pkg/utils"
-	"github.com/openkruise/agents/pkg/utils/csiutils"
-	"github.com/openkruise/agents/pkg/utils/timeout"
+	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
 )
 
 // noServerTimeout is used when the server should not impose its own deadline on
@@ -193,71 +193,40 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 	log := klog.FromContext(ctx)
 	claimStart := time.Now()
 
-	// storageAuthAnnotation holds the annotation key-value pair built by the
-	// BuildStorageAuthAnnotation hook (populated later, captured by reference).
-	var storageAuthKey, storageAuthValue string
-
 	infraOpts := infra.ClaimSandboxOptions{
-		Options: claim.Options{
-			Namespace:         sc.getNamespaceOfUser(user),
-			Template:          request.TemplateID,
-			User:              user.ID.String(),
-			ClaimTimeout:      resolveServerTimeout(request.Extensions.TimeoutSeconds),
-			MemoryPersistence: request.AutoPauseMemory,
-			AccessToken:       config.NewDefaultAccessToken(),
-			Modifier: func(sbx claim.Handle) error {
-				sc.basicSandboxCreateModifier(ctx, sbx, request)
-				sc.csiMountOptionsConfigRecord(ctx, sbx, request)
-				sc.injectStorageAuthAnnotation(sbx, storageAuthKey, storageAuthValue)
-				return nil
-			},
-			ReserveFailedSandboxFor: request.Extensions.ReserveFailedSandboxFor,
+		Namespace:         sc.getNamespaceOfUser(user),
+		Template:          request.TemplateID,
+		User:              user.ID.String(),
+		AccessToken:       config.NewDefaultAccessToken(),
+		ClaimTimeout:      resolveServerTimeout(request.Extensions.TimeoutSeconds),
+		MemoryPersistence: request.AutoPauseMemory,
+		Metadata:          request.Metadata,
+		Network:           buildCreateNetworkOptions(request),
+		Lifecycle:         buildLifecycleOptions(request),
+		Mounts:            buildMountOptions(request),
+		OpenKruise: infra.OpenKruiseClaimOptions{
 			CreateOnNoStock:         request.Extensions.CreateOnNoStock,
+			ReturnSandboxIP:         request.Extensions.ReturnPodIP,
+			ReserveFailedSandboxFor: request.Extensions.ReserveFailedSandboxFor,
+			Labels:                  request.Extensions.Labels,
+			SecurityProfile:         buildSecurityProfileOptions(request),
 		},
-		Network: buildCreateNetworkOptions(request),
 	}
 
 	if !request.Extensions.SkipInitRuntime {
-		infraOpts.InitRuntime = &config.InitRuntimeOptions{
-			EnvVars:     request.EnvVars,
-			AccessToken: infraOpts.AccessToken,
-		}
+		infraOpts.InitRuntime = &infra.InitRuntimeOptions{EnvVars: request.EnvVars}
 	}
 
 	if extension := request.Extensions.InplaceUpdate; extension.Image != "" || extension.Resources != nil {
-		infraOpts.InplaceUpdate = &config.InplaceUpdateOptions{
-			Image: extension.Image,
+		update := &infra.InplaceUpdateOptions{Image: extension.Image}
+		if extension.Resources != nil {
+			update.Requests = resourceQuantityStrings(extension.Resources.Requests)
+			update.Limits = resourceQuantityStrings(extension.Resources.Limits)
 		}
-		if extension.Resources != nil && (len(extension.Resources.Requests) > 0 || len(extension.Resources.Limits) > 0) {
-			infraOpts.InplaceUpdate.Resources = &config.InplaceUpdateResourcesOptions{
-				Requests: extension.Resources.Requests,
-				Limits:   extension.Resources.Limits,
-			}
-		}
+		infraOpts.OpenKruise.InplaceUpdate = update
 	}
 
 	infraOpts.WaitReadyTimeout = resolveServerTimeout(request.Extensions.WaitReadySeconds)
-
-	csiMount, err := sc.buildCSIMountOptions(ctx, request)
-	if err != nil {
-		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
-			Code:    http.StatusBadRequest,
-			Message: err.Error(),
-		}
-	}
-	infraOpts.CSIMount = csiMount
-
-	if csiMount != nil && csiutils.BuildStorageAuthAnnotation != nil {
-		var authErr error
-		storageAuthKey, storageAuthValue, authErr = csiutils.BuildStorageAuthAnnotation(ctx, sc.cache.GetClient(), request.Extensions.CSIMount.MountConfigs)
-		if authErr != nil {
-			log.Error(authErr, "failed to build storage auth annotation")
-			return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
-				Code:    http.StatusInternalServerError,
-				Message: authErr.Error(),
-			}
-		}
-	}
 
 	opts := sandboxmanager.ClaimSandboxOptions{
 		Infra: infraOpts,
@@ -289,64 +258,26 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 		}
 	}
 
-	// storageAuthKey/Value holds the annotation key-value pair built by the
-	// BuildStorageAuthAnnotation hook (populated later, captured by reference).
-	var storageAuthKey, storageAuthValue string
-
 	infraOpts := infra.CloneSandboxOptions{
 		Namespace:         sc.getNamespaceOfUser(user),
 		User:              user.ID.String(),
 		CheckPointID:      request.TemplateID,
 		CloneTimeout:      resolveServerTimeout(request.Extensions.TimeoutSeconds),
 		MemoryPersistence: request.AutoPauseMemory,
-		Modifier: func(sbx claim.Handle) error {
-			sc.basicSandboxCreateModifier(ctx, sbx, request)
-			sc.injectStorageAuthAnnotation(sbx, storageAuthKey, storageAuthValue)
-			return nil
+		Metadata:          request.Metadata,
+		Network:           buildCreateNetworkOptions(request),
+		Lifecycle:         buildLifecycleOptions(request),
+		Mounts:            buildMountOptions(request),
+		OpenKruise: infra.OpenKruiseCloneOptions{
+			Name:                    request.Extensions.Name,
+			GenerateName:            request.Extensions.GenerateName,
+			ReturnSandboxIP:         request.Extensions.ReturnPodIP,
+			ReserveFailedSandboxFor: request.Extensions.ReserveFailedSandboxFor,
+			Labels:                  request.Extensions.Labels,
+			SecurityProfile:         buildSecurityProfileOptions(request),
 		},
-		ReserveFailedSandboxFor: request.Extensions.ReserveFailedSandboxFor,
-		Name:                    request.Extensions.Name,
-		GenerateName:            request.Extensions.GenerateName,
-		Network:                 buildCreateNetworkOptions(request),
 	}
 	infraOpts.WaitReadyTimeout = resolveServerTimeout(request.Extensions.WaitReadySeconds)
-
-	csiMount, err := sc.buildCSIMountOptions(ctx, request)
-	if err != nil {
-		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
-			Code:    http.StatusBadRequest,
-			Message: err.Error(),
-		}
-	}
-
-	// Persist the user-provided CSI mount config as raw JSON. During clone this
-	// lets the request-supplied csi mount config take precedence over the
-	// csi-volume-config restored from the checkpoint (see
-	// prepareSandboxFromCheckpoint), keeping the persisted annotation consistent
-	// with the mount actually performed so later re-mounts reuse the same config.
-	if csiMount != nil {
-		csiMountConfigRaw, err := json.Marshal(request.Extensions.CSIMount.MountConfigs)
-		if err != nil {
-			return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
-				Code:    http.StatusInternalServerError,
-				Message: fmt.Sprintf("failed to marshal csi mount config: %s", err.Error()),
-			}
-		}
-		csiMount.MountOptionListRaw = string(csiMountConfigRaw)
-	}
-	infraOpts.CSIMount = csiMount
-
-	if csiMount != nil && csiutils.BuildStorageAuthAnnotation != nil {
-		var authErr error
-		storageAuthKey, storageAuthValue, authErr = csiutils.BuildStorageAuthAnnotation(ctx, sc.cache.GetClient(), request.Extensions.CSIMount.MountConfigs)
-		if authErr != nil {
-			log.Error(authErr, "failed to build storage auth annotation")
-			return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
-				Code:    http.StatusInternalServerError,
-				Message: authErr.Error(),
-			}
-		}
-	}
 
 	opts := sandboxmanager.CloneSandboxOptions{
 		Infra: infraOpts,
@@ -403,11 +334,12 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 			}
 		}
 
-		if !ValidateMetadataKey(k) {
-			return request, &web.ApiError{
-				Code:    http.StatusBadRequest,
-				Message: fmt.Sprintf("Forbidden metadata key [%s]: cannot contain prefixes: %v", k, BlackListPrefix),
+		if annotationutils.IsBlackListed(k) {
+			message := fmt.Sprintf("Forbidden metadata key [%s]: reserved for internal use", k)
+			if !ValidateMetadataKey(k) {
+				message = fmt.Sprintf("Forbidden metadata key [%s]: cannot contain prefixes: %v", k, BlackListPrefix)
 			}
+			return request, &web.ApiError{Code: http.StatusBadRequest, Message: message}
 		}
 	}
 
@@ -442,26 +374,24 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 	return request, nil
 }
 
-func buildCreateNetworkOptions(request models.NewSandboxRequest) *infra.SandboxNetworkOptions {
-	extensions := request.Extensions
-	// Keep empty options so delivery records annotation mode for later updates.
-	options := &infra.SandboxNetworkOptions{
-		NetworkConfig: infra.SandboxNetworkConfig{
-			AllowInternetAccess: request.AllowInternetAccess,
-			HeaderRules:         extensions.NetworkHeaderRules,
-		},
+func buildCreateNetworkOptions(request models.NewSandboxRequest) *infra.SandboxNetworkConfig {
+	options := &infra.SandboxNetworkConfig{
+		AllowInternetAccess: request.AllowInternetAccess,
+		HeaderRules:         request.Extensions.NetworkHeaderRules,
 	}
 	if network := request.Network; network != nil {
-		options.NetworkConfig.AllowOut = network.AllowOut
-		options.NetworkConfig.DenyOut = network.DenyOut
-	}
-	if extensions.SecurityProfile != nil || extensions.SecurityRules != nil {
-		options.SecurityProfile = &infra.SecurityProfileOptions{
-			Profile: extensions.SecurityProfile,
-			Rules:   extensions.SecurityRules,
-		}
+		options.AllowOut = network.AllowOut
+		options.DenyOut = network.DenyOut
 	}
 	return options
+}
+
+func buildSecurityProfileOptions(request models.NewSandboxRequest) *infra.SecurityProfileOptions {
+	extensions := request.Extensions
+	if extensions.SecurityProfile == nil && extensions.SecurityRules == nil {
+		return nil
+	}
+	return &infra.SecurityProfileOptions{Profile: extensions.SecurityProfile, Rules: extensions.SecurityRules}
 }
 
 // takeMetadataValue distinguishes an absent extension from an explicitly empty one.
@@ -474,85 +404,66 @@ func takeMetadataValue(metadata map[string]string, key string) *string {
 	return &value
 }
 
-func (sc *Controller) basicSandboxCreateModifier(ctx context.Context, sbx claim.Handle, request models.NewSandboxRequest) {
-	log := klog.FromContext(ctx)
-	annotations := sbx.GetAnnotations()
-	// E2B-managed sandboxes persist paused-retention preference so later timeout
-	// writes and controller auto-pause use the same policy. never-timeout keeps
-	// deadline fields empty; the annotation is only policy state.
-	now := time.Now()
-	timeoutOptions := timeout.Options{}
+// buildLifecycleOptions maps the public timeout, paused-retention and
+// auto-resume inputs onto neutral lifecycle values. Relative deadlines are
+// resolved by the backend for each attempt; never-timeout clears both offsets.
+func buildLifecycleOptions(request models.NewSandboxRequest) infra.LifecycleOptions {
+	retentionValue := request.Extensions.ReservePausedSandboxDuration
+	relative := &infra.SandboxTimeoutOffsets{}
 	if !request.Extensions.NeverTimeout {
-		retention, _ := pausedretention.ParseReservePausedSandboxDuration(request.Extensions.ReservePausedSandboxDuration)
-		timeoutOptions = computeTimeoutOptions(request.AutoPause, now, request.Timeout, retention)
-	}
-	sbx.SetTimeout(timeoutOptions)
-	log.Info("timeout options calculated", "options", timeoutOptions)
-
-	// propagate annotations to sandbox
-	if annotations == nil {
-		annotations = make(map[string]string)
-	}
-	annotations[agentsv1alpha1.AnnotationReservePausedSandboxDuration] = request.Extensions.ReservePausedSandboxDuration
-	for k, v := range request.Metadata {
-		annotations[k] = v
-	}
-	if request.Extensions.ReturnPodIP {
-		annotations[models.ExtensionKeyReturnPodIP] = agentsv1alpha1.True
-	}
-	if request.AutoResume.Enabled {
-		// The re-armed pause timeout only feeds the fresh PauseTime that the
-		// gateway wake path writes for auto-pause sandboxes; shutdown-only
-		// and never-timeout sandboxes never carry a PauseTime, so leave it
-		// unset for them: their wakes must not re-arm auto-pause.
-		var pauseTimeout time.Duration
-		if request.AutoPause && !request.Extensions.NeverTimeout && request.Timeout > 0 {
-			pauseTimeout = time.Duration(request.Timeout) * time.Second
+		timeoutAfter := time.Duration(request.Timeout) * time.Second
+		if request.AutoPause {
+			retention, _ := pausedretention.ParseReservePausedSandboxDuration(retentionValue)
+			relative.PauseAfter = &timeoutAfter
+			relative.ShutdownAfter = &retention
+		} else {
+			relative.ShutdownAfter = &timeoutAfter
 		}
-		sbx.EnableWakeOnIngressTraffic(pauseTimeout)
-	} else {
-		// This delivery does not enable wake-on-ingress traffic.
-		sbx.ClearWakeOnIngressTraffic()
 	}
-	sbx.SetAnnotations(annotations)
-
-	// propagate labels to sandbox metadata (does not affect pod template hash)
-	labels := sbx.GetLabels()
-	if labels == nil {
-		labels = make(map[string]string)
+	return infra.LifecycleOptions{
+		RelativeTimeout:      relative,
+		PausedRetention:      &retentionValue,
+		WakeOnIngressTraffic: request.AutoResume.Enabled,
 	}
-	for k, v := range request.Extensions.Labels {
-		labels[k] = v
-	}
-
-	sbx.SetLabels(labels)
-
-	// Propagate request labels to the pod template metadata. This ensures the
-	// sandbox hash includes the labels, and the controller patches the pod metadata
-	// directly for metadata-only changes (no image/resources) without setting the
-	// InplaceUpdate condition.
-	claim.MergePodLabels(sbx, request.Extensions.Labels)
 }
 
-func (sc *Controller) csiMountOptionsConfigRecord(ctx context.Context, sbx claim.Handle, request models.NewSandboxRequest) {
-	log := klog.FromContext(ctx)
-	// fetch the csi mount config from request
-	if len(request.Extensions.CSIMount.MountConfigs) == 0 {
-		return
+// buildMountOptions maps the public CSI mount configuration onto neutral mount
+// intents. Resolution and the storage authorization hook run in sandboxcr.
+func buildMountOptions(request models.NewSandboxRequest) []infra.MountConfig {
+	configs := request.Extensions.CSIMount.MountConfigs
+	if len(configs) == 0 {
+		return nil
 	}
-	// marshal the csi mount confit to json
-	csiMountConfigRaw, err := json.Marshal(request.Extensions.CSIMount.MountConfigs)
-	if err != nil {
-		log.Info("failed to marshal csi mount config", err)
-		return
+	mounts := make([]infra.MountConfig, 0, len(configs))
+	for _, mountConfig := range configs {
+		mounts = append(mounts, infra.MountConfig{
+			MountID:    mountConfig.MountID,
+			VolumeID:   mountConfig.PvName,
+			MountPath:  mountConfig.MountPath,
+			SubPath:    mountConfig.SubPath,
+			ReadOnly:   mountConfig.ReadOnly,
+			Attributes: mountConfig.Attributes,
+		})
 	}
-	annotations := sbx.GetAnnotations()
-	if annotations == nil {
-		annotations = make(map[string]string)
+	return mounts
+}
+
+// resourceQuantityStrings converts native quantities to exact canonical
+// strings for the OpenKruise claim options.
+func resourceQuantityStrings(values corev1.ResourceList) map[string]string {
+	if len(values) == 0 {
+		return nil
 	}
-	// record the csi mount config to annotation
-	annotations[models.ExtensionKeyClaimWithCSIMount_MountConfig] = string(csiMountConfigRaw)
-	sbx.SetAnnotations(annotations)
+	out := make(map[string]string, len(values))
+	for name, quantity := range values {
+		// DecimalSI has no suffix above Exa. Without an explicit exponent,
+		// Quantity.String would serialize 1000E as "1" instead of "1e21".
+		if _, exponent := quantity.AsCanonicalBytes(nil); exponent > int32(resource.Exa) {
+			quantity.Format = resource.DecimalExponent
+		}
+		out[string(name)] = quantity.String()
+	}
+	return out
 }
 
 // mergeVolumeMounts resolves each volumeMount's volume name to its volume ID
@@ -624,43 +535,4 @@ func (sc *Controller) mergeVolumeMounts(ctx context.Context, request *models.New
 		})
 	}
 	return nil
-}
-
-// buildCSIMountOptions builds CSI mount options from the request's CSI mount
-// configurations. Returns nil if no mounts are configured.
-func (sc *Controller) buildCSIMountOptions(ctx context.Context, request models.NewSandboxRequest) (*config.CSIMountOptions, error) {
-	if len(request.Extensions.CSIMount.MountConfigs) == 0 {
-		return nil, nil
-	}
-
-	csiMountOptions := make([]config.MountConfig, 0, len(request.Extensions.CSIMount.MountConfigs))
-	csiClient := csiutils.NewCSIMountHandler(sc.cache.GetClient(), sc.cache.GetAPIReader(), sc.storageRegistry, utils.DefaultSandboxDeployNamespace)
-	for _, mountConfig := range request.Extensions.CSIMount.MountConfigs {
-		driverName, publishRequest, err := csiClient.GenerateNodePublishVolumeRequest(ctx, mountConfig)
-		if err != nil {
-			return nil, err
-		}
-		csiMountOptions = append(csiMountOptions, config.MountConfig{
-			Driver:         driverName,
-			PublishRequest: publishRequest,
-		})
-	}
-
-	return &config.CSIMountOptions{
-		MountOptionList: csiMountOptions,
-	}, nil
-}
-
-// injectStorageAuthAnnotation injects the storage-auth annotation into the sandbox
-// when enterprise agent-identity credential metadata is available.
-func (sc *Controller) injectStorageAuthAnnotation(sbx claim.Handle, key, value string) {
-	if key == "" || value == "" {
-		return
-	}
-	annotations := sbx.GetAnnotations()
-	if annotations == nil {
-		annotations = make(map[string]string)
-	}
-	annotations[key] = value
-	sbx.SetAnnotations(annotations)
 }
