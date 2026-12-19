@@ -98,6 +98,7 @@ func TestCacheLookupWait(t *testing.T) {
 		name string
 		// kind restricts shared-window mechanics cases to one lookup.
 		kind      string
+		noWait    bool
 		visibleAt time.Duration
 		namespace string
 		deadline  time.Duration
@@ -109,6 +110,9 @@ func TestCacheLookupWait(t *testing.T) {
 		finish    func(context.CancelFunc) error
 	}{
 		{name: "already visible", duration: 0},
+		{name: "immediate miss", noWait: true, visibleAt: -1, wantMiss: true},
+		{name: "immediate read failure", noWait: true, readErr: readFailure, wantErr: readFailure},
+		{name: "cancel during immediate read", noWait: true, finish: func(cancel context.CancelFunc) error { cancel(); return nil }, wantErr: context.Canceled},
 		{name: "delayed visibility", visibleAt: 1050 * time.Millisecond, duration: 1100 * time.Millisecond},
 		{name: "last part of window", kind: "template", visibleAt: 4950 * time.Millisecond, duration: 5 * time.Second, finish: func(context.CancelFunc) error { return nil }},
 		{name: "already expired", kind: "template", deadline: -1, wantErr: context.DeadlineExceeded},
@@ -147,7 +151,7 @@ func TestCacheLookupWait(t *testing.T) {
 					c, store := newIndexedLookupTestCache(t, interceptor.Funcs{
 						List: func(ctx context.Context, inner client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 							calls++
-							// The final check uses the caller context rather than the poll context.
+							// Immediate and final checks use the caller context.
 							if tt.finish != nil {
 								if ctx != parentCtx {
 									return inner.List(ctx, list, opts...)
@@ -181,9 +185,9 @@ func TestCacheLookupWait(t *testing.T) {
 					var got client.Object
 					var err error
 					if kind == "checkpoint" {
-						got, err = c.GetCheckpoint(ctx, GetCheckpointOptions{Namespace: "team-a", CheckpointID: "template"})
+						got, err = c.GetCheckpoint(ctx, GetCheckpointOptions{Namespace: "team-a", CheckpointID: "template", NoWait: tt.noWait})
 					} else {
-						got, err = c.PickSandboxSet(ctx, PickSandboxSetOptions{Namespace: "team-a", Name: "template"})
+						got, err = c.PickSandboxSet(ctx, PickSandboxSetOptions{Namespace: "team-a", Name: "template", NoWait: tt.noWait})
 					}
 					if tt.wantErr != nil {
 						require.ErrorIs(t, err, tt.wantErr)

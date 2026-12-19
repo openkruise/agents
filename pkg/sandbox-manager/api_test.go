@@ -30,6 +30,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -59,6 +63,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxroute/refresh"
 	"github.com/openkruise/agents/pkg/sandboxstate"
+	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/pagination"
@@ -2762,12 +2767,25 @@ func TestSandboxManagerSyncRouteErrors(t *testing.T) {
 
 	t.Run("projection error is returned", func(t *testing.T) {
 		manager, _ := setupTestManager(t)
+		recorder := tracetest.NewSpanRecorder()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+		previous := otel.GetTracerProvider()
+		otel.SetTracerProvider(tp)
+		t.Cleanup(func() {
+			otel.SetTracerProvider(previous)
+			assert.NoError(t, tp.Shutdown(context.Background()))
+		})
 		invalid := getSandboxForApiTest("sync-invalid")
 
 		err := manager.syncRoute(t.Context(), sandboxcr.AsSandbox(invalid, nil))
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "UID must not be empty")
+		spans := recorder.Ended()
+		require.Len(t, spans, 1)
+		assert.Equal(t, tracing.SpanProxySyncRoute, spans[0].Name())
+		assert.Equal(t, codes.Error, spans[0].Status().Code)
+		assert.Equal(t, err.Error(), spans[0].Status().Description)
 	})
 
 	t.Run("peer sync failure is returned after the local route is set", func(t *testing.T) {

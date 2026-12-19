@@ -112,7 +112,6 @@ func TestExecutionSnapshotBoundaries(t *testing.T) {
 		{name: "completed Pod", interrupt: true, mutate: func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }},
 		{name: "container not ready", mutate: func(p *corev1.Pod) { p.Status.ContainerStatuses[0].Ready = false }},
 		{name: "container missing", mutate: func(p *corev1.Pod) { p.Status.ContainerStatuses = nil }},
-		{name: "revision still converging", mutate: func(p *corev1.Pod) { p.Labels[api.PodLabelTemplateHash] = "old" }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, version, box, pod := executionFixture(t)

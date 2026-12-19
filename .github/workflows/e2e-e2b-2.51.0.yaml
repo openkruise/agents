@@ -79,13 +79,14 @@ jobs:
           swap-storage: false
 
       - name: Cache Docker images
+        id: docker-images
         # zizmor: ignore[cache-poisoning] -- E2E validation only; no release artifacts are published.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/docker-images
-          key: ${{ runner.os }}-docker-${{ env.CODE_INTERPRETER_IMG }}
+          key: ${{ runner.os }}-docker-${{ env.CODE_INTERPRETER_IMG }}-${{ hashFiles('test/e2b/assets/Dockerfile') }}
           restore-keys: |
-            ${{ runner.os }}-docker-
+            ${{ runner.os }}-docker-${{ env.CODE_INTERPRETER_IMG }}
 
       - name: Load cached external images
         run: |
@@ -102,7 +103,8 @@ jobs:
 
       - name: Load cached inplace update images
         run: |
-          if [ -f /tmp/docker-images/inplace-update.tar ]; then
+          # A partial cache hit only guarantees the base image.
+          if [ "${{ steps.docker-images.outputs.cache-hit }}" = "true" ] && [ -f /tmp/docker-images/inplace-update.tar ]; then
             echo "Using cached inplace-update image"
             docker load -i /tmp/docker-images/inplace-update.tar
           else
@@ -161,6 +163,18 @@ jobs:
 
       - name: Install Kruise Agents
         run: |
+          cat >> config/default/image_patch.yaml <<EOF
+          - op: add
+            path: /spec/template/spec/containers/0/args/-
+            value: --sandboxtemplate-placeholder-image=${CODE_INTERPRETER_IMG}
+          EOF
+          # Leave room for two 1-CPU Draft workers on the single kind node.
+          # This workflow routes traffic through the standalone gateway.
+          cat >> config/sandbox-manager/configuration_patch.yaml <<EOF
+          - op: replace
+            path: /spec/template/spec/containers/1/resources/requests/cpu
+            value: 100m
+          EOF
           make deploy-agent-sandbox-controller
           make deploy-sandbox-manager
           bash hack/wait-agent-sandbox-controller.sh
@@ -169,9 +183,15 @@ jobs:
         run: make deploy-sandbox-gateway
 
       - name: Run E2E Tests
+        id: e2b-tests
         run: |
           export KUBECONFIG=/home/runner/.kube/config
           export E2B_DOMAIN=localhost
           export E2B_API_KEY=some-api-key
+          export TEMPLATE_BUILD_PLACEHOLDER_IMAGE="${CODE_INTERPRETER_IMG}"
           export INPLACE_UPDATE_IMAGE="${INPLACE_UPDATE_IMG}"
           bash hack/run-e2b-e2e-test.sh --e2b-version 2.51.0 --sdk-version 2.10.0 --with-gateway --pytest-extra-args "-s -x"
+
+      - name: Show Pod events on E2E failure
+        if: failure() && steps.e2b-tests.outcome == 'failure'
+        run: kubectl -n sandbox-system get events --field-selector=involvedObject.kind=Pod --sort-by=.lastTimestamp

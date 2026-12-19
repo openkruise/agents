@@ -66,6 +66,7 @@ type sandboxFilter struct {
 	config         *Config
 	adapter        *adapters.E2BAdapter
 	jwtAuthManager JWTAuthManager
+	upload         *buildUpload
 
 	// Async wake completion state. Protected by mu.
 	mu         sync.Mutex
@@ -91,16 +92,14 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 	if err != nil {
 		logger.Debug("Adapter could not extract sandbox info, continuing",
 			zap.String("authority", parsed.Authority),
-			zap.String("path", parsed.Path),
+			zap.String("path", strings.SplitN(parsed.Path, "?", 2)[0]),
 			zap.Error(err))
 		return api.Continue
 	}
 
 	log := logger.With(zap.String("sandboxID", sandboxID))
 
-	log.Debug("DecodeHeaders: adapter mapped request",
-		zap.Int("sandboxPort", sandboxPort),
-		zap.Any("extraHeaders", extraHeaders))
+	log.Debug("DecodeHeaders: adapter mapped request", zap.Int("sandboxPort", sandboxPort))
 
 	// Look up the pod IP from registry. Readiness is read separately from the
 	// route lookup, so a concurrent SetReady may flip between the two. ready
@@ -134,6 +133,13 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 
 	// Authenticate the request before any state/wake handling so that
 	// paused sandboxes are not woken by unauthorized requests.
+	requestPath := parsed.Path
+	if rewritten, ok := extraHeaders[":path"]; ok {
+		requestPath = rewritten
+	}
+	if route.TemplateBuild {
+		return f.startBuildUpload(header, route, sandboxPort, requestPath, endStream)
+	}
 	if status := f.authenticate(header, route); status != api.Continue {
 		return status
 	}
@@ -162,14 +168,7 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 		}
 		// Not running and not wakeable -> 502 (existing behavior)
 		log.Warn("Sandbox is not ready for traffic", zap.String("state", route.State))
-		f.callbacks.DecoderFilterCallbacks().SendLocalReply(
-			502,
-			"healthy sandbox not found: "+sandboxID,
-			nil,
-			-1,
-			"sandbox_not_running",
-		)
-		return api.LocalReply
+		return f.rejectSandboxNotRunning(sandboxID)
 	}
 
 	// Apply extra headers from the adapter (e.g., :path rewrite for kruise custom protocol)
@@ -179,6 +178,11 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 
 	f.applyUpstreamOverrides(route, sandboxPort)
 	return api.Continue
+}
+
+func (f *sandboxFilter) rejectSandboxNotRunning(sandboxID string) api.StatusType {
+	f.callbacks.DecoderFilterCallbacks().SendLocalReply(502, "healthy sandbox not found: "+sandboxID, nil, -1, "sandbox_not_running")
+	return api.LocalReply
 }
 
 // applyUpstreamOverrides routes the request to the sandbox upstream: it sets

@@ -206,13 +206,19 @@ func (m *mockRequestHeaderMap) GetAllHeaders() map[string][]string {
 	return result
 }
 
-func (m *mockRequestHeaderMap) Scheme() string   { return "http" }
-func (m *mockRequestHeaderMap) Method() string   { return "GET" }
-func (m *mockRequestHeaderMap) Host() string     { return "localhost" }
-func (m *mockRequestHeaderMap) Path() string     { return "/" }
-func (m *mockRequestHeaderMap) SetMethod(string) {}
-func (m *mockRequestHeaderMap) SetHost(string)   {}
-func (m *mockRequestHeaderMap) SetPath(string)   {}
+func (m *mockRequestHeaderMap) Scheme() string          { return "http" }
+func (m *mockRequestHeaderMap) Host() string            { return "localhost" }
+func (m *mockRequestHeaderMap) Path() string            { return "/" }
+func (m *mockRequestHeaderMap) SetMethod(method string) { m.Set(":method", method) }
+func (m *mockRequestHeaderMap) SetHost(string)          {}
+func (m *mockRequestHeaderMap) SetPath(string)          {}
+
+func (m *mockRequestHeaderMap) Method() string {
+	if method, ok := m.headers[":method"]; ok {
+		return method
+	}
+	return http.MethodGet
+}
 
 // mockRequestHeaderMapWithHost extends mockRequestHeaderMap to allow custom Host() value
 type mockRequestHeaderMapWithHost struct {
@@ -264,6 +270,9 @@ func (m *mockRequestHeaderMapCustom) Host() string {
 }
 
 func (m *mockRequestHeaderMapCustom) Path() string {
+	if path, ok := m.headers[":path"]; ok {
+		return path
+	}
 	if m.pathValue != "" {
 		return m.pathValue
 	}
@@ -421,8 +430,10 @@ type mockDecoderFilterCallbacks struct {
 	replyDetails         string
 	replyHeaders         map[string][]string
 
-	continueCalled bool
-	continueStatus api.StatusType
+	continueCalled   bool
+	continueStatus   api.StatusType
+	addedData        []byte
+	addDataStreaming []bool
 
 	// done is signalled when Continue or SendLocalReply is called,
 	// allowing tests to synchronize with async wake goroutines.
@@ -459,7 +470,10 @@ func (m *mockDecoderFilterCallbacks) SendLocalReply(responseCode int, bodyText s
 
 func (m *mockDecoderFilterCallbacks) RecoverPanic() {}
 
-func (m *mockDecoderFilterCallbacks) AddData(data []byte, isStreaming bool) {}
+func (m *mockDecoderFilterCallbacks) AddData(data []byte, isStreaming bool) {
+	m.addedData = append(m.addedData, data...)
+	m.addDataStreaming = append(m.addDataStreaming, isStreaming)
+}
 
 func (m *mockDecoderFilterCallbacks) InjectData(data []byte) {}
 

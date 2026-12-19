@@ -18,6 +18,7 @@ package cache
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -27,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
 
 // recordingCache records IndexField calls; any other ctrlcache.Cache method
@@ -40,15 +42,6 @@ type recordingCache struct {
 func (r *recordingCache) IndexField(_ context.Context, _ client.Object, field string, _ client.IndexerFunc) error {
 	r.fields = append(r.fields, field)
 	return nil
-}
-
-func containsField(fields []string, field string) bool {
-	for _, f := range fields {
-		if f == field {
-			return true
-		}
-	}
-	return false
 }
 
 func TestGetIndexFuncs_OptionalGVK(t *testing.T) {
@@ -110,11 +103,14 @@ func TestAddIndexesToCache(t *testing.T) {
 			if err := AddIndexesToCache(c, tt.sandboxOnly); err != nil {
 				t.Fatalf("AddIndexesToCache() error = %v", err)
 			}
+			if slices.Contains(c.fields, fieldindex.IndexNameForTemplateName) {
+				t.Error("shared cache must leave the template name index to the controller's RegisterFieldIndexes")
+			}
 			if len(c.fields) != len(tt.wantFields) {
 				t.Fatalf("registered fields = %v, want %v", c.fields, tt.wantFields)
 			}
 			for _, want := range tt.wantFields {
-				if !containsField(c.fields, want) {
+				if !slices.Contains(c.fields, want) {
 					t.Errorf("registered fields = %v, missing %q", c.fields, want)
 				}
 			}

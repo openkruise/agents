@@ -23,6 +23,7 @@ import (
 
 	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
@@ -49,6 +50,7 @@ const (
 // TemplateInfo is the neutral template view used by the management API. It
 // carries business values only; backend objects stay inside the implementation.
 type TemplateInfo struct {
+	Namespace   string
 	Name        string
 	CPUMilli    int64
 	MemoryMB    int64
@@ -62,11 +64,13 @@ type SaveTimeoutOptions struct {
 	ExtraAnnotations map[string]string
 }
 
-// ClaimSandboxOptions adds network policy to the shared claim options.
+// ClaimSandboxOptions adds the resolved Build and network policy to the shared claim options.
 // Its Modifier takes a claim.Handle for mutations in the shared claim flow.
 type ClaimSandboxOptions struct {
 	claim.Options
-	Network *SandboxNetworkOptions `json:"-"`
+	// TemplateBuild cold-starts a static Ready Build instead of using a pool.
+	TemplateBuild *TemplateBuild         `json:"-"`
+	Network       *SandboxNetworkOptions `json:"-"`
 }
 
 type CloneSandboxOptions struct {
@@ -102,6 +106,79 @@ type CloneSandboxOptions struct {
 	// ControlPlaneSource is the control plane that drives this clone. See the
 	// field of the same name on ClaimSandboxOptions.
 	ControlPlaneSource string `json:"controlPlaneSource,omitempty"`
+	// TemplateBuild restores a captured template Build whose Version is the restore definition.
+	TemplateBuild *TemplateBuild `json:"-"`
+	// InitRuntime replaces the runtime initialization recorded by the checkpoint.
+	InitRuntime *config.InitRuntimeOptions `json:"-"`
+}
+
+// TemplateBuild identifies a resolved build without backend clients or callbacks.
+type TemplateBuild struct {
+	Namespace string
+	// Name is the logical template name shared by independent Builds.
+	Name    string
+	BuildID string
+	// UID distinguishes a Build from a later Build that reuses its ID.
+	UID   string
+	State templatebuild.State
+	// Deliverable reflects the backend's published-build eligibility check.
+	Deliverable bool
+	Message     string
+	// LastTransitionTime is the timestamp of the observed build condition.
+	LastTransitionTime time.Time
+	// CheckpointID restores a captured Build and is empty for a static definition.
+	CheckpointID string
+	// Deleting reports that deletion has been requested.
+	Deleting bool
+	// CreatedAt orders Build projections for catalogs.
+	CreatedAt time.Time
+	// FinishedAt is the terminal BuildReady condition transition time;
+	// nil while the Build is unfinished or no transition is recorded.
+	FinishedAt *time.Time
+	// Resources is the build's declared envelope, projected by catalogs.
+	Resources SandboxResource
+	// ProjectionValid marks a Build whose Version can back a catalog entry.
+	ProjectionValid bool
+}
+
+type CreateTemplateBuildOptions struct {
+	Namespace string
+	Name      string
+	BuildID   string
+	CPUCount  int64
+	MemoryMB  int64
+	Runtimes  []string
+	// BuildSandboxID identifies the temporary worker when short IDs are enabled.
+	BuildSandboxID string
+}
+
+type GetTemplateBuildOptions struct {
+	Namespace string
+	// Name, when set, must match the Build's template name.
+	Name    string
+	BuildID string
+}
+
+type SubmitTemplateBuildOptions struct {
+	Namespace string
+	// Name, when set, must match the Build's template name.
+	Name                string
+	BuildID             string
+	Image               string
+	Runtimes            []string
+	Steps               []templatebuild.Step
+	CaptureFilesystem   bool
+	AccelerateArtifacts bool
+}
+
+// TemplateBuildCandidate carries the ordering and identity of a Build for delivery.
+type TemplateBuildCandidate struct {
+	BuildID     string
+	UID         string
+	CreatedAt   time.Time
+	Deliverable bool
+	// CheckpointID is set for deliverable captured Builds.
+	CheckpointID string
 }
 
 type CreateCheckpointOptions struct {

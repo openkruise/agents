@@ -98,6 +98,15 @@ func (c *quotaInitCache) NewSandboxResumeTask(context.Context, *agentsv1alpha1.S
 func (c *quotaInitCache) NewSandboxWaitReadyTask(context.Context, *agentsv1alpha1.Sandbox) *cacheutils.WaitTask[*agentsv1alpha1.Sandbox] {
 	return nil
 }
+func (c *quotaInitCache) NewBuildSandboxReadyTask(context.Context, *agentsv1alpha1.Sandbox) *cacheutils.WaitTask[*agentsv1alpha1.Sandbox] {
+	return nil
+}
+func (c *quotaInitCache) GetVisibleSandboxTemplate(context.Context, ctrlclient.ObjectKey) (*agentsv1alpha1.SandboxTemplate, error) {
+	return nil, nil
+}
+func (c *quotaInitCache) GetVisibleCheckpoint(context.Context, ctrlclient.ObjectKey) (*agentsv1alpha1.Checkpoint, error) {
+	return nil, nil
+}
 func (c *quotaInitCache) NewCheckpointTask(context.Context, *agentsv1alpha1.Checkpoint) *cacheutils.WaitTask[*agentsv1alpha1.Checkpoint] {
 	return nil
 }

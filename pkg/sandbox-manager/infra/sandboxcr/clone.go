@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -44,6 +46,8 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
@@ -268,30 +272,28 @@ func cloneErrorAfterCreate(err error, name string, created *Sandbox) error {
 	return err
 }
 
-// findCheckpointAndTemplateById reads the checkpoint from the cache. Only the
-// associated template lookup can fall back to the API server.
+// findCheckpointAndTemplateById reads a Build artifact or a legacy checkpoint
+// from the cache. The legacy companion template lookup can use the API server.
 func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider, metrics CloneAttemptMetrics) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, CloneAttemptMetrics, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "1.findCheckpointAndTemplate")
 	start := time.Now()
 
-	checkpoint, err := cache.GetCheckpoint(ctx, infracache.GetCheckpointOptions{Namespace: opts.Namespace, CheckpointID: opts.CheckPointID})
-	if err != nil {
-		log.Error(err, "checkpoint lookup failed")
+	var template *v1alpha1.SandboxTemplate
+	var checkpoint *v1alpha1.Checkpoint
+	var err error
+	if build := opts.TemplateBuild; build != nil {
+		log = log.WithValues("buildID", build.BuildID)
+		template, checkpoint, err = getTemplateBuildCheckpoint(ctx, cache, opts)
+	} else {
+		template, checkpoint, err = getLegacyTemplateAndCheckpoint(ctx, cache, opts.Namespace, opts.CheckPointID)
 		// A checkpoint can disappear between the initial lookup and clone.
 		// Preserve NotFound regardless of when it disappears.
 		if errors.Is(err, infracache.ErrCheckpointNotFound) {
-			return nil, nil, metrics, managererrors.WrapError(managererrors.ErrorNotFound, err, "checkpoint %s not found", opts.CheckPointID)
+			err = managererrors.WrapError(managererrors.ErrorNotFound, err, "checkpoint %s not found", opts.CheckPointID)
 		}
-		return nil, nil, metrics, err
 	}
-
-	// Try to get template from cache first
-
-	key := client.ObjectKey{Namespace: checkpoint.Namespace, Name: checkpoint.Name}
-	template := &v1alpha1.SandboxTemplate{}
-	err = utils.GetFromInformerOrApiServer(ctx, template, key, cache.GetClient(), cache.GetAPIReader())
 	if err != nil {
-		log.Error(err, "failed to get sandbox template", "key", key)
+		log.Error(err, "checkpoint and template lookup failed")
 		return nil, nil, metrics, err
 	}
 
@@ -301,19 +303,26 @@ func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxO
 	return template, checkpoint, metrics, nil
 }
 
-// A missing SandboxTemplate must not prevent deleting its checkpoint.
-func findCheckpointForDelete(ctx context.Context, cache infracache.Provider, namespace, checkpointID string) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
-	log := klog.FromContext(ctx).WithValues("checkpointID", checkpointID, "namespace", namespace)
+// Legacy checkpoints have a companion SandboxTemplate of the same name.
+// Keep the checkpoint on a failed template lookup so deletion can distinguish
+// a missing companion from a missing checkpoint.
+func getLegacyTemplateAndCheckpoint(ctx context.Context, cache infracache.Provider, namespace, checkpointID string) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
 	checkpoint, err := cache.GetCheckpoint(ctx, infracache.GetCheckpointOptions{Namespace: namespace, CheckpointID: checkpointID})
 	if err != nil {
 		return nil, nil, err
 	}
-
-	key := client.ObjectKey{Namespace: checkpoint.Namespace, Name: checkpoint.Name}
 	template := &v1alpha1.SandboxTemplate{}
-	err = utils.GetFromInformerOrApiServer(ctx, template, key, cache.GetClient(), cache.GetAPIReader())
-	if apierrors.IsNotFound(err) {
-		log.Info("sandbox template missing; deleting checkpoint only", "key", key)
+	if err := utils.GetFromInformerOrApiServer(ctx, template, client.ObjectKeyFromObject(checkpoint), cache.GetClient(), cache.GetAPIReader()); err != nil {
+		return nil, checkpoint, err
+	}
+	return template, checkpoint, nil
+}
+
+// A missing SandboxTemplate must not prevent deleting its checkpoint.
+func findCheckpointForDelete(ctx context.Context, cache infracache.Provider, namespace, checkpointID string) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
+	template, checkpoint, err := getLegacyTemplateAndCheckpoint(ctx, cache, namespace, checkpointID)
+	if checkpoint != nil && apierrors.IsNotFound(err) {
+		klog.FromContext(ctx).Info("sandbox template missing; deleting checkpoint only", "checkpointID", checkpointID, "key", client.ObjectKeyFromObject(checkpoint))
 		return nil, checkpoint, nil
 	}
 	if err != nil {
@@ -362,9 +371,27 @@ func waitCloneCreateLimiter(ctx context.Context, opts infra.CloneSandboxOptions,
 	return metrics, nil
 }
 
+func cloneRuntimeOptions(cp *v1alpha1.Checkpoint, override *config.InitRuntimeOptions) (*config.InitRuntimeOptions, error) {
+	if override != nil {
+		opts := *override
+		return &opts, nil
+	}
+	// Never replay a Build uploader's runtime credentials into a delivered Sandbox.
+	if sandboxtemplate.VersionOwnerReference(cp) != nil {
+		return nil, nil
+	}
+	opts, err := runtime.GetInitRuntimeRequest(cp)
+	if err != nil || opts == nil {
+		return nil, err
+	}
+	// A legacy clone inherits the recorded settings with a fresh runtime token.
+	opts.AccessToken = config.NewDefaultAccessToken()
+	return opts, nil
+}
+
 func prepareSandboxFromCheckpoint(ctx context.Context, opts infra.CloneSandboxOptions, tmpl *v1alpha1.SandboxTemplate, cp *v1alpha1.Checkpoint, cache infracache.Provider) (*Sandbox, *config.InitRuntimeOptions, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "3.prepareSandboxFromCheckpoint")
-	initRuntimeOpts, err := runtime.GetInitRuntimeRequest(cp)
+	initRuntimeOpts, err := cloneRuntimeOptions(cp, opts.InitRuntime)
 	if err != nil {
 		log.Error(err, "failed to get init runtime request")
 		return nil, nil, err
@@ -374,16 +401,12 @@ func prepareSandboxFromCheckpoint(ctx context.Context, opts infra.CloneSandboxOp
 		return nil, nil, fmt.Errorf("failed to modify cloned sandbox: %w", err)
 	}
 	if initRuntimeOpts != nil {
-		// A fork is a new delivery: mint a fresh envd access token instead of
-		// reusing the source token recorded in the checkpoint, and persist the
-		// rotated token so later resume/recreate re-init cycles reuse it.
-		initRuntimeOpts.AccessToken = config.NewDefaultAccessToken()
-		initRuntimeRequest, marshalErr := json.Marshal(initRuntimeOpts) // #nosec G117 -- the init annotation is the designated persistence for the envd token, same as claim
-		if marshalErr != nil {
-			return nil, nil, fmt.Errorf("failed to marshal init runtime request: %w", marshalErr)
+		marshaled, err := json.Marshal(initRuntimeOpts) // #nosec G117 -- the init annotation is the designated persistence for the envd token, same as claim
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to marshal init runtime request: %w", err)
 		}
 		sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken] = initRuntimeOpts.AccessToken
-		sbx.Annotations[v1alpha1.AnnotationInitRuntimeRequest] = string(initRuntimeRequest)
+		sbx.Annotations[v1alpha1.AnnotationInitRuntimeRequest] = string(marshaled)
 	} else {
 		sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken] = config.NewDefaultAccessToken()
 	}
@@ -492,6 +515,34 @@ func stripPodIdentityLabels(tmpl *corev1.PodTemplateSpec) {
 	}
 }
 
+// cloneTemplateMetadata derives the initial metadata and the logical template
+// name. The annotation keeps the concrete Version name for Build deliveries.
+func cloneTemplateMetadata(opts infra.CloneSandboxOptions, tmpl *v1alpha1.SandboxTemplate) (metav1.ObjectMeta, string) {
+	meta := metav1.ObjectMeta{
+		Namespace:   tmpl.Namespace,
+		Labels:      map[string]string{},
+		Annotations: map[string]string{},
+	}
+	templateName, prefix := tmpl.Name, opts.CheckPointID
+	if build := opts.TemplateBuild; build != nil {
+		templateName = build.Name
+		prefix = "sbx-" + strings.TrimPrefix(build.BuildID, templatebuild.IDPrefix)
+		maps.Copy(meta.Labels, tmpl.Labels)
+		delete(meta.Labels, v1alpha1.LabelTemplateName)
+		delete(meta.Labels, sandboxid.LabelKey)
+	}
+	switch {
+	case opts.Name != "":
+		meta.Name = opts.Name
+	case opts.GenerateName != "":
+		meta.GenerateName = opts.GenerateName
+	default:
+		// Derive the prefix from the source ID to bound repeated clone names.
+		meta.GenerateName = prefix + "-"
+	}
+	return meta, templateName
+}
+
 // newSandboxFromTemplate returns a Sandbox object whose annotations and labels are not nil.
 func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.SandboxTemplate, cache infracache.Provider) (*Sandbox, error) {
 	tmplCopy := tmpl.DeepCopy()
@@ -500,20 +551,7 @@ func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandb
 	// server could persist an unresolved (empty) sandbox name there. The
 	// sandbox controller stamps the clone's own identity when creating the Pod.
 	stripPodIdentityLabels(tmplCopy.Spec.Template)
-	meta := metav1.ObjectMeta{
-		Namespace:   tmplCopy.Namespace,
-		Labels:      map[string]string{},
-		Annotations: map[string]string{},
-	}
-	switch {
-	case opts.Name != "":
-		meta.Name = opts.Name
-	case opts.GenerateName != "":
-		meta.GenerateName = opts.GenerateName
-	default:
-		// Use checkpoint id as the prefix to avoid name length explosion caused by repeated checkpoints.
-		meta.GenerateName = opts.CheckPointID + "-"
-	}
+	meta, templateName := cloneTemplateMetadata(opts, tmplCopy)
 	sbx := AsSandbox(&v1alpha1.Sandbox{
 		ObjectMeta: meta,
 		Spec: v1alpha1.SandboxSpec{
@@ -540,7 +578,7 @@ func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandb
 	setMemoryPersistence(sbx, opts.MemoryPersistence)
 	labels := sbx.GetLabels()
 	delete(labels, v1alpha1.LabelSandboxClaimMethod)
-	labels[v1alpha1.LabelSandboxTemplate] = tmplCopy.Name
+	labels[v1alpha1.LabelSandboxTemplate] = templateName
 	labels[v1alpha1.LabelSandboxIsClaimed] = v1alpha1.True
 	// A clone is delivered straight to its caller, so the cloning control plane owns
 	// the new instance and exposes its operation metrics.
@@ -551,7 +589,9 @@ func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandb
 	annotations[v1alpha1.AnnotationOwner] = opts.User
 	annotations[v1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
 	annotations[v1alpha1.AnnotationSandboxTemplate] = tmplCopy.Name
-	annotations[v1alpha1.AnnotationRestoreFrom] = opts.CheckPointID
+	if opts.CheckPointID != "" {
+		annotations[v1alpha1.AnnotationRestoreFrom] = opts.CheckPointID
+	}
 	sbx.SetAnnotations(annotations)
 
 	return sbx, nil

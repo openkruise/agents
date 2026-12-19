@@ -31,11 +31,11 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
+	template "github.com/openkruise/agents/pkg/sandboxtemplate"
 )
 
 // buildSandboxImage is the placeholder image a materialized Build Sandbox
-// runs before submission. An empty value leaves materialization to the
-// manager-side creation of the build sandbox.
+// runs before submission. An empty value disables build sandbox materialization.
 var buildSandboxImage string
 
 // eventCreateBuildSandboxFailed is the Warning event reason for a failed
@@ -44,7 +44,7 @@ const eventCreateBuildSandboxFailed = "CreateBuildSandboxFailed"
 
 func init() {
 	flag.StringVar(&buildSandboxImage, "sandboxtemplate-placeholder-image", buildSandboxImage,
-		"Placeholder image for controller-materialized template Build Sandboxes, by tag or digest; empty leaves materialization to the manager-side creation")
+		"Placeholder image for template Build Sandboxes, by tag or digest; required for independent template builds")
 }
 
 // validateBuildSandboxImage rejects an unparsable image reference at
@@ -77,7 +77,7 @@ func (r *Reconciler) ensureBuildSandbox(ctx context.Context, version *api.Sandbo
 	} else if !apierrors.IsNotFound(err) {
 		return false, err
 	}
-	if identity.PodUID != "" || buildSandboxImage == "" || businessContainer(version.Spec.Template) == nil {
+	if identity.PodUID != "" || buildSandboxImage == "" || template.BusinessContainer(version.Spec.Template) == nil {
 		return false, nil
 	}
 	if err := r.Create(ctx, buildSandboxFor(version)); err != nil {
@@ -102,7 +102,7 @@ func (r *Reconciler) ensureBuildSandbox(ctx context.Context, version *api.Sandbo
 func buildSandboxFor(version *api.SandboxTemplate) *api.Sandbox {
 	labels := maps.Clone(version.Labels)
 	delete(labels, api.LabelTemplateName)
-	container := *businessContainer(version.Spec.Template).DeepCopy()
+	container := *template.BusinessContainer(version.Spec.Template).DeepCopy()
 	container.Image = buildSandboxImage
 	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: "blobs", MountPath: "/blobs"})
 	return &api.Sandbox{

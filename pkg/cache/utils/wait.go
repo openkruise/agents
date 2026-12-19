@@ -36,6 +36,7 @@ const (
 	WaitActionPause      WaitAction = "Pause"
 	WaitActionWaitReady  WaitAction = "WaitReady"
 	WaitActionCheckpoint WaitAction = "Checkpoint"
+	WaitActionTemplate   WaitAction = "SandboxTemplate"
 	WaitActionPVCBind    WaitAction = "PVCBind"
 )
 
