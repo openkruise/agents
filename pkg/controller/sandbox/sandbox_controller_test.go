@@ -6650,15 +6650,20 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 	}
 
 	tests := []struct {
-		name               string
-		sandbox            *agentsv1alpha1.Sandbox
-		pod                *corev1.Pod
-		setupRL            func(rl *core.RateLimiter)
-		expectRequeueAfter bool
-		timerAfter         time.Duration
-		pauseTimer         bool
-		wantRequeueAfter   time.Duration
-		wantErr            bool
+		name    string
+		sandbox *agentsv1alpha1.Sandbox
+		pod     *corev1.Pod
+		setupRL func(rl *core.RateLimiter)
+		// deletedSandboxes are reconciled before sandbox; they are absent from the client.
+		deletedSandboxes      []types.NamespacedName
+		remainingPod          *corev1.Pod
+		deletedSandboxReadErr error
+		wantPodCreated        bool
+		expectRequeueAfter    bool
+		timerAfter            time.Duration
+		pauseTimer            bool
+		wantRequeueAfter      time.Duration
+		wantErr               bool
 	}{
 		{
 			name:               "normal pending sandbox with count exceeding threshold - should requeue",
@@ -6701,6 +6706,58 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 			timerAfter:         600 * time.Second,
 			pauseTimer:         true,
 			wantRequeueAfter:   3 * time.Second,
+		},
+		{
+			name: "normal pending sandbox proceeds once tracked high-priority sandboxes are deleted",
+			sandbox: func() *agentsv1alpha1.Sandbox {
+				box := rateLimitedSandbox.DeepCopy()
+				box.Name = "normal-sandbox-after-delete"
+				return box
+			}(),
+			setupRL: exceedPriorityThreshold,
+			deletedSandboxes: func() []types.NamespacedName {
+				var names []types.NamespacedName
+				for i := 0; i <= core.PrioritySandboxThreshold(); i++ {
+					names = append(names, types.NamespacedName{Namespace: "ns", Name: fmt.Sprintf("hp-%d", i)})
+				}
+				return names
+			}(),
+			expectRequeueAfter: false,
+			wantPodCreated:     true,
+			wantErr:            false,
+		},
+		{
+			name:             "deleted high-priority sandbox is forgotten while its Pod remains",
+			sandbox:          rateLimitedSandbox.DeepCopy(),
+			setupRL:          exceedPriorityThreshold,
+			deletedSandboxes: []types.NamespacedName{{Namespace: "ns", Name: "hp-0"}},
+			remainingPod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "hp-0"},
+			},
+			wantPodCreated: true,
+		},
+		{
+			name:                  "Sandbox read error retains high-priority tracking",
+			sandbox:               rateLimitedSandbox.DeepCopy(),
+			setupRL:               exceedPriorityThreshold,
+			deletedSandboxes:      []types.NamespacedName{{Namespace: "ns", Name: "hp-0"}},
+			deletedSandboxReadErr: apierrors.NewServiceUnavailable("Sandbox read temporarily unavailable"),
+			expectRequeueAfter:    true,
+			wantRequeueAfter:      3 * time.Second,
+		},
+		{
+			// The high-priority hp-0 was deleted and a normal sandbox reused its
+			// name before the NotFound reconcile could forget it.
+			name: "normal pending sandbox reusing a tracked high-priority name proceeds",
+			sandbox: func() *agentsv1alpha1.Sandbox {
+				box := rateLimitedSandbox.DeepCopy()
+				box.Namespace = "ns"
+				box.Name = "hp-0"
+				return box
+			}(),
+			setupRL:            exceedPriorityThreshold,
+			expectRequeueAfter: false,
+			wantPodCreated:     true,
 		},
 		{
 			name: "normal pending sandbox with count below threshold - should proceed",
@@ -6836,13 +6893,30 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 			if tt.pod != nil {
 				objects = append(objects, tt.pod)
 			}
+			if tt.remainingPod != nil {
+				objects = append(objects, tt.remainingPod)
+			}
 
 			fakeRecorder := record.NewFakeRecorder(100)
-			fakeClient := fake.NewClientBuilder().
+			builder := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithStatusSubresource(&agentsv1alpha1.Sandbox{}).
-				WithObjects(objects...).
-				Build()
+				WithObjects(objects...)
+			if tt.deletedSandboxReadErr != nil {
+				builder.WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*agentsv1alpha1.Sandbox); ok {
+							for _, name := range tt.deletedSandboxes {
+								if key == name {
+									return tt.deletedSandboxReadErr
+								}
+							}
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+			}
+			fakeClient := builder.Build()
 			rl := core.NewRateLimiter()
 			if tt.setupRL != nil {
 				tt.setupRL(rl)
@@ -6858,6 +6932,16 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 				}),
 				checkpointControl: core.NewCheckpointControl(fakeClient, fakeRecorder),
 				rateLimiter:       rl,
+				metricsCleanup:    &fakeEnqueuer{},
+			}
+
+			for _, name := range tt.deletedSandboxes {
+				_, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: name})
+				require.ErrorIs(t, err, tt.deletedSandboxReadErr)
+			}
+			if tt.remainingPod != nil {
+				require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(tt.remainingPod), &corev1.Pod{}),
+					"forgetting a missing Sandbox must not require its Pod to be deleted")
 			}
 
 			req := ctrl.Request{
@@ -6891,6 +6975,12 @@ func TestSandboxReconciler_Reconcile_RateLimitFeatureGate(t *testing.T) {
 				}
 				// The retry must come from rate limiting, before Pod creation.
 				assert.True(t, apierrors.IsNotFound(fakeClient.Get(context.Background(), req.NamespacedName, &corev1.Pod{})))
+			}
+			if tt.wantPodCreated {
+				pod := &corev1.Pod{}
+				require.NoError(t, fakeClient.Get(context.Background(), req.NamespacedName, pod),
+					"normal sandbox Pod must be created after stale high-priority entries are forgotten")
+				require.True(t, metav1.IsControlledBy(pod, tt.sandbox))
 			}
 		})
 	}
@@ -8923,6 +9013,7 @@ func TestReconcile_NotFoundEnqueuesAsyncCleanup(t *testing.T) {
 	r := &SandboxReconciler{
 		Client:         cli,
 		Scheme:         scheme,
+		rateLimiter:    core.NewRateLimiter(),
 		metricsCleanup: enq,
 	}
 
