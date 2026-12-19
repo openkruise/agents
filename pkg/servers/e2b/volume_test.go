@@ -202,6 +202,26 @@ func TestCreateVolume(t *testing.T) {
 			errorCode:   http.StatusBadRequest,
 		},
 		{
+			name: "creating a foreign-owned volume is forbidden",
+			setupReq: func(t *testing.T) *http.Request {
+				require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "test-volume-foreign", Namespace: "sandbox-system",
+						Annotations: map[string]string{v1alpha1.AnnotationOwner: "other-user"},
+					},
+					Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-test-volume-foreign"},
+					Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+				}))
+				req := NewRequest(t, nil, models.NewVolumeRequest{Name: "test-volume-foreign"}, nil, user)
+				req.Header.Set(models.ExtensionHeaderVolumeSize, "1Gi")
+				req.Header.Set(models.ExtensionHeaderVolumeStorageClass, "standard")
+				req.Header.Set(models.ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
+				return req
+			},
+			expectError: "Permission denied",
+			errorCode:   http.StatusForbidden,
+		},
+		{
 			name: "invalid volume name too long",
 			setupReq: func(t *testing.T) *http.Request {
 				req := NewRequest(t, nil, models.NewVolumeRequest{
@@ -227,7 +247,11 @@ func TestCreateVolume(t *testing.T) {
 				if tt.errorCode != 0 {
 					assert.Equal(t, tt.errorCode, apiErr.Code)
 				}
-				assert.Contains(t, apiErr.Message, tt.expectError)
+				if tt.errorCode == http.StatusNotFound {
+					assert.Equal(t, tt.expectError, apiErr.Message)
+				} else {
+					assert.Contains(t, apiErr.Message, tt.expectError)
+				}
 			} else {
 				require.Nil(t, apiErr, "unexpected error: %v", apiErr)
 				require.NotNil(t, resp.Body, "response body should not be nil")
@@ -397,7 +421,11 @@ func TestListVolumes(t *testing.T) {
 				if tt.errorCode != 0 {
 					assert.Equal(t, tt.errorCode, apiErr.Code)
 				}
-				assert.Contains(t, apiErr.Message, tt.expectError)
+				if tt.errorCode == http.StatusNotFound {
+					assert.Equal(t, tt.expectError, apiErr.Message)
+				} else {
+					assert.Contains(t, apiErr.Message, tt.expectError)
+				}
 			} else {
 				require.Nil(t, apiErr, "unexpected error: %v", apiErr)
 				assert.NotNil(t, resp.Body, "response body should not be nil")
@@ -431,6 +459,20 @@ func TestGetVolume(t *testing.T) {
 		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	require.NoError(t, fc.Create(t.Context(), pvcGetBound))
+	for _, volume := range []struct {
+		name  string
+		owner string
+	}{
+		{name: "foreign", owner: "other-user"},
+		{name: "unowned"},
+	} {
+		pvc := pvcGetBound.DeepCopy()
+		pvc.Name = "pvc-get-" + volume.name
+		pvc.ResourceVersion = ""
+		pvc.Annotations = map[string]string{v1alpha1.AnnotationOwner: volume.owner}
+		pvc.Spec.VolumeName = "pv-get-" + volume.name
+		require.NoError(t, fc.Create(t.Context(), pvc))
+	}
 	pvGetBound := &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "pv-get-bound"},
 		Spec: corev1.PersistentVolumeSpec{
@@ -483,6 +525,22 @@ func TestGetVolume(t *testing.T) {
 			errorCode:   http.StatusNotFound,
 		},
 		{
+			name: "foreign volume is hidden without middleware",
+			setupReq: func(t *testing.T) *http.Request {
+				return NewRequest(t, nil, nil, map[string]string{"volumeID": "pv-get-foreign"}, user)
+			},
+			expectError: "Volume not found",
+			errorCode:   http.StatusNotFound,
+		},
+		{
+			name: "unowned volume is readable",
+			setupReq: func(t *testing.T) *http.Request {
+				return NewRequest(t, nil, nil, map[string]string{"volumeID": "pv-get-unowned"}, user)
+			},
+			wantName:     "pvc-get-unowned",
+			wantVolumeID: "pv-get-unowned",
+		},
+		{
 			name: "bound PVC returns its name",
 			setupReq: func(t *testing.T) *http.Request {
 				return NewRequest(t, nil, nil, map[string]string{
@@ -514,7 +572,11 @@ func TestGetVolume(t *testing.T) {
 				if tt.errorCode != 0 {
 					assert.Equal(t, tt.errorCode, apiErr.Code)
 				}
-				assert.Contains(t, apiErr.Message, tt.expectError)
+				if tt.errorCode == http.StatusNotFound {
+					assert.Equal(t, tt.expectError, apiErr.Message)
+				} else {
+					assert.Contains(t, apiErr.Message, tt.expectError)
+				}
 			} else {
 				require.Nil(t, apiErr, "unexpected error: %v", apiErr)
 				require.NotNil(t, resp.Body, "response body should not be nil")
@@ -594,7 +656,7 @@ func TestDeleteVolume(t *testing.T) {
 			errorCode:   http.StatusNotFound,
 		},
 		{
-			name: "unowned volume answers like missing",
+			name: "unowned volume can be deleted",
 			setupReq: func(t *testing.T) *http.Request {
 				fc := getTestCRClient(controller)
 				require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
@@ -609,8 +671,6 @@ func TestDeleteVolume(t *testing.T) {
 					"volumeID": "pv-del-unowned",
 				}, user)
 			},
-			expectError: "Volume not found",
-			errorCode:   http.StatusNotFound,
 		},
 	}
 
@@ -624,7 +684,11 @@ func TestDeleteVolume(t *testing.T) {
 				if tt.errorCode != 0 {
 					assert.Equal(t, tt.errorCode, apiErr.Code)
 				}
-				assert.Contains(t, apiErr.Message, tt.expectError)
+				if tt.errorCode == http.StatusNotFound {
+					assert.Equal(t, tt.expectError, apiErr.Message)
+				} else {
+					assert.Contains(t, apiErr.Message, tt.expectError)
+				}
 			} else {
 				require.Nil(t, apiErr, "unexpected error: %v", apiErr)
 				assert.Equal(t, http.StatusNoContent, resp.Code)

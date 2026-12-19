@@ -103,6 +103,13 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	if mergeErr := sc.mergeVolumeMounts(ctx, &request, user); mergeErr != nil {
 		return web.ApiResponse[*models.Sandbox]{}, mergeErr
 	}
+	volumeIDs := make([]string, 0, len(request.Extensions.CSIMount.MountConfigs))
+	for _, mount := range request.Extensions.CSIMount.MountConfigs {
+		volumeIDs = append(volumeIDs, mount.PvName)
+	}
+	if err := sc.manager.ValidateVolumeMountOwners(ctx, volumeIDs, user.ID.String()); err != nil {
+		return web.ApiResponse[*models.Sandbox]{}, mapInfraErrorToApiError(err)
+	}
 	domain, apiErr := sc.resolveSandboxDomain(r)
 	if apiErr != nil {
 		return web.ApiResponse[*models.Sandbox]{}, apiErr

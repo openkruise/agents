@@ -209,10 +209,6 @@ func (sc *Controller) CheckApiKey(ctx context.Context, r *http.Request) (context
 		if namespace == "" {
 			namespace = sc.mgrOpts.SystemNamespace
 		}
-		// GetVolume enforces the ownership rule: a missing volume yields an
-		// ErrorNotFound, and a foreign-owned volume yields a nil result with
-		// the denial logged by Infra. Both map to the same not-found response
-		// so authenticated callers cannot probe which volume IDs exist.
 		volume, err := sc.manager.GetVolume(ctx, namespace, volumeID, user.ID.String())
 		if err != nil || volume == nil {
 			if err != nil && managererrors.GetErrCode(err) != managererrors.ErrorNotFound {

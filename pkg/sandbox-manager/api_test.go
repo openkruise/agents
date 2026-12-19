@@ -143,6 +143,78 @@ func setupTestManager(t *testing.T, opts ...config.SandboxManagerOptions) (*Sand
 	return manager, fc
 }
 
+func TestSandboxManagerVolumeLookupAndBinding(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		owner      string
+		prebound   bool
+		ownerError errors.ErrorCode
+	}{
+		{name: "owned", owner: "user"},
+		{name: "unowned"},
+		{name: "foreign", owner: "other", ownerError: errors.ErrorBadRequest},
+		{name: "prebound", owner: "user", prebound: true, ownerError: errors.ErrorBadRequest},
+		{name: "foreign prebound", owner: "other", prebound: true, ownerError: errors.ErrorBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			manager, fc := setupTestManager(t)
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "volume", Namespace: "sandbox-system",
+					Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: tt.owner},
+				},
+				Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-volume"},
+				Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+			}
+			if tt.prebound {
+				pvc.Spec.VolumeName = ""
+				pvc.Status.Phase = corev1.ClaimPending
+			}
+			require.NoError(t, fc.Create(t.Context(), pvc))
+			require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pv-volume"},
+				Spec: corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{
+					Namespace: pvc.Namespace, Name: pvc.Name, UID: pvc.UID,
+				}},
+			}))
+			volume, err := manager.GetVolume(t.Context(), pvc.Namespace, "pv-volume", "user")
+			if tt.owner != "" && tt.owner != "user" {
+				assert.Nil(t, volume)
+			} else {
+				require.NotNil(t, volume)
+				assert.Equal(t, tt.owner, volume.Owner)
+			}
+			if tt.ownerError != "" {
+				require.Error(t, err)
+				assert.Equal(t, errors.ErrorNotFound, errors.GetErrCode(err))
+			} else {
+				require.NoError(t, err)
+			}
+			ownerErr := manager.ValidateVolumeMountOwners(t.Context(), []string{"pv-volume"}, "user")
+			if tt.ownerError != "" {
+				require.Error(t, ownerErr)
+				assert.Equal(t, tt.ownerError, errors.GetErrCode(ownerErr))
+			} else {
+				require.NoError(t, ownerErr)
+			}
+			require.NoError(t, manager.ValidateVolumeMountOwners(t.Context(), nil, "user"))
+			missing, missingErr := manager.GetVolume(t.Context(), pvc.Namespace, "pv-missing", "user")
+			assert.Nil(t, missing)
+			assert.Equal(t, errors.ErrorNotFound, errors.GetErrCode(missingErr))
+			missingErr = manager.ValidateVolumeMountOwners(t.Context(), []string{"pv-missing"}, "user")
+			assert.Equal(t, errors.ErrorBadRequest, errors.GetErrCode(missingErr))
+			err = manager.DeleteVolume(t.Context(), pvc.Namespace, "pv-volume", "user")
+			if tt.ownerError != "" {
+				require.Error(t, err)
+				require.NoError(t, fc.Get(t.Context(), ctrlclient.ObjectKeyFromObject(pvc), &corev1.PersistentVolumeClaim{}))
+			} else {
+				require.NoError(t, err)
+				assert.True(t, apierrors.IsNotFound(fc.Get(t.Context(), ctrlclient.ObjectKeyFromObject(pvc), &corev1.PersistentVolumeClaim{})))
+			}
+		})
+	}
+}
+
 func CreateSandboxWithStatus(t *testing.T, client ctrlclient.Client, sbx *agentsv1alpha1.Sandbox) {
 	t.Helper()
 	ctx := t.Context()
