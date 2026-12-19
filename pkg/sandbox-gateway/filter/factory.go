@@ -17,6 +17,8 @@ limitations under the License.
 package filter
 
 import (
+	"strings"
+
 	"github.com/envoyproxy/envoy/contrib/golang/common/go/api"
 	serving "github.com/openkruise/agents/pkg/sandbox-gateway/sessionservice"
 )
@@ -42,7 +44,8 @@ func (f *routingFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 	authority := f.config.Adapter.ParseRequest(headers).Authority
 	// Explicit Sandbox headers retain E2B routing and authentication, regardless
 	// of whether the gateway is reached through a Kubernetes Service hostname.
-	_, sandboxHeaderPresent := headers[f.config.GetSandboxHeaderName()]
+	// Envoy delivers header names in lowercase.
+	_, sandboxHeaderPresent := headers[strings.ToLower(f.config.GetSandboxHeaderName())]
 	if _, _, matched, _ := serving.ParseAuthority(authority); matched && !sandboxHeaderPresent && f.config.servingService != nil {
 		f.StreamFilter = &sessionServiceFilter{
 			callbacks:      f.callbacks,

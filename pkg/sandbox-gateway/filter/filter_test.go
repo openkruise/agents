@@ -893,6 +893,7 @@ func TestFilterFactory(t *testing.T) {
 		{name: "service host with E2B header", host: "sandbox-gateway.gateway-system.svc.cluster.local", headerPresent: true},
 		{name: "sessionservice host with E2B header", host: "svc-8080-550e8400-e29b-41d4-a716-446655440000.example.com", headerPresent: true},
 		{name: "custom E2B header", host: "sandbox-gateway.gateway-system.svc.cluster.local", sandboxHeader: "custom-sandbox-id", headerPresent: true},
+		{name: "mixed-case custom E2B header on sessionservice host", host: "svc-8080-550e8400-e29b-41d4-a716-446655440000.example.com", sandboxHeader: "X-Sandbox-ID", headerPresent: true},
 		{name: "empty E2B header", host: "sandbox-gateway.gateway-system.svc.cluster.local", headerPresent: true, emptyHeader: true},
 		{name: "authorized E2B header", host: "sandbox-gateway.gateway-system.svc.cluster.local", headerPresent: true, authorized: true},
 	} {
@@ -914,10 +915,13 @@ func TestFilterFactory(t *testing.T) {
 			dispatcher, ok := filter.(*routingFilter)
 			require.True(t, ok)
 			header := newHostHeader(tt.host)
+			// Envoy delivers header names in lowercase, whatever the case of
+			// the configured name.
+			sandboxHeader := strings.ToLower(config.GetSandboxHeaderName())
 			if tt.headerPresent {
-				header.Set(config.GetSandboxHeaderName(), "test--sandbox")
+				header.Set(sandboxHeader, "test--sandbox")
 				if tt.emptyHeader {
-					header.Set(config.GetSandboxHeaderName(), "")
+					header.Set(sandboxHeader, "")
 				}
 			}
 			if tt.authorized {
