@@ -948,6 +948,33 @@ func TestSetConditions(t *testing.T) {
 	}
 }
 
+// A spec edit that changes no condition (for example maxReplicas 20 to 21 on a
+// healthy autoscaler) must still move every condition to the new generation,
+// otherwise `kubectl wait --for=condition=...` ignores them.
+func TestSetConditions_SpecEditKeepsConditionsCurrent(t *testing.T) {
+	r := &Reconciler{}
+	pa := &agentsv1alpha1.PoolAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Generation: 1},
+		Spec:       agentsv1alpha1.PoolAutoscalerSpec{MinReplicas: 1, MaxReplicas: 20},
+	}
+	r.setConditions(pa, 5, false, "", "", false)
+	require.Len(t, pa.Status.Conditions, 3)
+	transitions := map[string]metav1.Time{}
+	for _, c := range pa.Status.Conditions {
+		transitions[c.Type] = c.LastTransitionTime
+	}
+
+	pa.Generation = 2
+	pa.Spec.MaxReplicas = 21
+	r.setConditions(pa, 5, false, "", "", false)
+
+	require.Len(t, pa.Status.Conditions, 3)
+	for _, c := range pa.Status.Conditions {
+		assert.Equal(t, int64(2), c.ObservedGeneration, "condition %s observedGeneration", c.Type)
+		assert.Equal(t, transitions[c.Type], c.LastTransitionTime, "condition %s did not change state", c.Type)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // setCondition tests
 // ---------------------------------------------------------------------------
@@ -1058,6 +1085,37 @@ func TestSetCondition(t *testing.T) {
 
 		assert.Len(t, pa.Status.Conditions, 1)
 		// Everything should remain unchanged
+		assert.Equal(t, oldTime, pa.Status.Conditions[0].LastTransitionTime)
+	})
+
+	t.Run("existing condition same status reason and message - observedGeneration follows the new generation", func(t *testing.T) {
+		oldTime := metav1.NewTime(time.Now().Add(-1 * time.Hour))
+		pa := &agentsv1alpha1.PoolAutoscaler{
+			Status: agentsv1alpha1.PoolAutoscalerStatus{
+				Conditions: []metav1.Condition{
+					{
+						Type:               "AbleToScale",
+						Status:             metav1.ConditionTrue,
+						Reason:             "ReadyToScale",
+						Message:            "same message",
+						ObservedGeneration: 1,
+						LastTransitionTime: oldTime,
+					},
+				},
+			},
+		}
+		setCondition(pa, metav1.Condition{
+			Type:               "AbleToScale",
+			Status:             metav1.ConditionTrue,
+			Reason:             "ReadyToScale",
+			Message:            "same message",
+			ObservedGeneration: 2,
+			LastTransitionTime: metav1.Now(),
+		})
+
+		assert.Len(t, pa.Status.Conditions, 1)
+		assert.Equal(t, int64(2), pa.Status.Conditions[0].ObservedGeneration)
+		// Nothing but the generation moved: the transition time is still the old one
 		assert.Equal(t, oldTime, pa.Status.Conditions[0].LastTransitionTime)
 	})
 }
