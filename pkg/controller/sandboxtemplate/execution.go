@@ -40,6 +40,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/revision"
 	template "github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
@@ -204,7 +205,7 @@ func buildRevision(box *api.Sandbox) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("compute build runtime revision: %w", err)
 	}
-	return utils.HashData(revisionData), nil
+	return revision.HashData(revisionData), nil
 }
 
 // executionReady is the reentrant readiness gate: it reports whether the
@@ -501,11 +502,12 @@ func executionContainerReady(ctx context.Context, session *executionSession, pod
 			return false, nil
 		}
 		// A malformed in-place state is a hard fence: IsInplaceUpdateCompleted
-		// treats an undecodable state as complete, so decode it here.
-		if _, err := inplaceupdate.GetPodInPlaceUpdateState(pod); err != nil {
+		// leaves decoding to its caller, so decode it here.
+		state, err := inplaceupdate.GetPodInPlaceUpdateState(pod)
+		if err != nil {
 			return false, fmt.Errorf("decode execution pod in-place update state: %w", errors.Join(errExecutionInterrupted, err))
 		}
-		if completed, err := inplaceupdate.IsInplaceUpdateCompleted(ctx, pod); err != nil || !completed {
+		if completed, err := inplaceupdate.IsInplaceUpdateCompleted(ctx, pod, state); err != nil || !completed {
 			return false, err
 		}
 		session.containerID = container.ContainerID

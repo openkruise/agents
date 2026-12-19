@@ -18,10 +18,15 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
@@ -117,7 +122,7 @@ func NewCommonControl(args SandboxControlArgs) SandboxControl {
 			defaultSyncStatusFromPod(pod, newStatus, syncReadyCondition, classifyStartupFailure)
 		},
 	}
-	control.upgradeControl = NewUpgradeControl(args.Client, args.CheckpointControl, args.PodControl, args.Recorder, lifecycleHookFunc, initializer, control.syncStatusFromPod, control.handleResume)
+	control.upgradeControl = NewUpgradeControl(args.Client, args.CheckpointControl, args.PodControl, args.Recorder, lifecycleHookFunc, initializer, control.syncStatusFromPod, control.handleResume, control.inplaceUpdateControl)
 	return control
 }
 
@@ -233,8 +238,13 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 		// and publishes Ready in the same reconcile.
 	}
 
-	// Policies outside the full upgrade lifecycle reconcile in-place updates directly.
-	if !RequiresUpgrade(box) {
+	// Sandboxes without an upgrade policy apply template changes in place
+	// directly from the Running phase, without entering the upgrade lifecycle
+	// (PreUpgrade -> UpgradePod -> PostUpgrade). This is the SandboxClaim
+	// delivery path: the sandbox must stay Running so the claim can be served.
+	// Every explicit upgrade policy — including InplaceUpdate and InstallerUpdate —
+	// is excluded here because it runs through the Upgrading phase instead.
+	if !RequiresUpgradeSandbox(box) {
 		done, err := r.handleInplaceUpdateSandbox(ctx, args)
 		if err != nil {
 			return 0, err
@@ -245,14 +255,19 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 			// Ready=False/InplaceUpdate conditions set during the update.
 			return 0, nil
 		}
+		if isInplaceUpdateDeliveryBlocked(newStatus) {
+			// A delivery-blocking failure stays unready: early-return so that
+			// syncStatusFromPod cannot reopen Ready from the old Pod.
+			return 0, nil
+		}
 	}
+	r.syncStatusFromPod(pod, newStatus, true)
+
 	// Ensure probe configurations are valid and take effect on the pod.
 	if err := r.probeManager.EnsureProbe(ctx, box, pod, newStatus); err != nil {
 		klog.ErrorS(err, "failed to ensure pod probe", "sandbox", klog.KObj(box))
 		return 0, err
 	}
-
-	r.syncStatusFromPod(pod, newStatus, true)
 	return 0, nil
 }
 
@@ -475,11 +490,206 @@ func (r *commonControl) EnsureSandboxTerminated(ctx context.Context, args Ensure
 	return nil
 }
 
+// CommonInPlaceUpdateHandler implements the inplace update handler for common controller
+type CommonInPlaceUpdateHandler struct {
+	control  *inplaceupdate.InPlaceUpdateControl
+	recorder record.EventRecorder
+}
+
+func (h *CommonInPlaceUpdateHandler) GetInPlaceUpdateControl() *inplaceupdate.InPlaceUpdateControl {
+	return h.control
+}
+
+func (h *CommonInPlaceUpdateHandler) GetRecorder() record.EventRecorder {
+	return h.recorder
+}
+
+func podIsReady(pod *corev1.Pod) bool {
+	if pod == nil || !pod.DeletionTimestamp.IsZero() {
+		return false
+	}
+	cond := utils.GetPodCondition(&pod.Status, corev1.PodReady)
+	return cond != nil && cond.Status == corev1.ConditionTrue
+}
+
+func inplaceWaitMessage(pod *corev1.Pod) string {
+	if pod == nil {
+		return "waiting for Pod"
+	}
+	if msg := describeInplaceWaitReason(pod); msg != "" {
+		return utils.TruncateConditionMessage(msg)
+	}
+	for _, cond := range pod.Status.Conditions {
+		if (cond.Type == corev1.PodResizePending || cond.Type == corev1.PodResizeInProgress) && cond.Status == corev1.ConditionTrue {
+			return utils.TruncateConditionMessage(fmt.Sprintf("waiting for resource resize: %s: %s", cond.Reason, cond.Message))
+		}
+	}
+	return "waiting for target configuration and Pod readiness"
+}
+
+// inplaceWriteErrorMessage extracts stable error categories and fields; Reconcile logs the full error.
+func inplaceWriteErrorMessage(err error) string {
+	operation := "cannot deliver in-place update"
+	var resizeErr *inplaceupdate.ResizeNotSupportedError
+	if errors.As(err, &resizeErr) {
+		operation += ": in-place pod resize not supported"
+	}
+
+	var apiStatus apierrors.APIStatus
+	if errors.As(err, &apiStatus) {
+		// K8s API errors can embed full PodSpec diffs that are too verbose for conditions.
+		status := apiStatus.Status()
+		reason := string(status.Reason)
+		if reason == "" {
+			reason = "API error"
+		}
+		msg := operation + ": " + reason
+		if status.Code > 0 {
+			msg += fmt.Sprintf(" (HTTP %d)", status.Code)
+		}
+		if status.Details != nil {
+			var fields []string
+			for _, cause := range status.Details.Causes {
+				if cause.Field != "" {
+					fields = append(fields, cause.Field)
+				}
+			}
+			slices.Sort(fields)
+			fields = slices.Compact(fields)
+			if len(fields) > 0 {
+				msg += "; fields: " + strings.Join(fields, ", ")
+			}
+		}
+		return msg
+	}
+	if errors.Is(err, context.Canceled) {
+		return operation + ": context canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return operation + ": timeout"
+	}
+	var networkErr net.Error
+	if errors.As(err, &networkErr) {
+		if networkErr.Timeout() {
+			return operation + ": network timeout"
+		}
+		return operation + ": network error"
+	}
+	return operation + ": unexpected error (see controller logs for details)"
+}
+
+// isInplaceUpdateTerminal returns true if the InplaceUpdate condition has already
+// reached a terminal state that should not be re-evaluated.
+func isInplaceUpdateTerminal(newStatus *agentsv1alpha1.SandboxStatus) bool {
+	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	if cond == nil {
+		return false
+	}
+	switch cond.Reason {
+	case agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
+		agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch,
+		agentsv1alpha1.SandboxInplaceUpdateReasonFailed,
+		agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize,
+		agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded:
+		return true
+	}
+	return false
+}
+
+// isInplaceUpdateDeliveryBlocked reports whether InplaceUpdate records a terminal failure that blocks delivery.
+// Immutable template mismatches and legacy Failed conditions leave Ready to Pod synchronization.
+func isInplaceUpdateDeliveryBlocked(newStatus *agentsv1alpha1.SandboxStatus) bool {
+	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	return cond != nil && (cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected ||
+		cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize)
+}
+
+// handleInplaceUpdateSandbox is the SandboxClaim delivery adapter over the shared
+// in-place engine. The latest target may supersede an earlier in-place round;
+// a terminal condition is preserved once the Pod carries the target revision.
+// The caller skips probe and status synchronization only for delivery-blocking failures.
 func (r *commonControl) handleInplaceUpdateSandbox(ctx context.Context, args EnsureFuncArgs) (done bool, err error) {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
-	handler := &CommonInPlaceUpdateHandler{
-		control:  r.inplaceUpdateControl,
-		recorder: r.recorder,
+	logger := klog.FromContext(ctx)
+	hashMatched := pod.Labels[agentsv1alpha1.PodLabelTemplateHash] == newStatus.UpdateRevision
+
+	// Preserve terminal outcomes once the pod carries the target revision,
+	// including legacy Failed and UnsupportedResize conditions. Transient write
+	// failures remain InplaceUpdating and are retried instead.
+	if hashMatched && isInplaceUpdateTerminal(newStatus) {
+		return true, nil
 	}
-	return handleInPlaceUpdateCommon(ctx, handler, pod, box, newStatus)
+
+	result, err := handleInPlaceUpdateCommon(ctx, r.inplaceUpdateControl, r.recorder, pod, box, newStatus.UpdateRevision)
+	switch result {
+	case inplaceUpdateStepSucceeded:
+		// Record completion only; Ready follows the Pod's readiness in the
+		// caller's syncStatusFromPod, since a completed update does not imply
+		// the Pod is ready yet.
+		utils.SetSandboxCondition(newStatus, metav1.Condition{
+			Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: metav1.ConditionTrue,
+			Reason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, Message: "in-place update completed successfully", LastTransitionTime: metav1.Now(),
+		})
+		return true, nil
+
+	case inplaceUpdateStepFailed:
+		failureMessage := err.Error()
+		logger.Info("in-place update failed", "sandbox", klog.KObj(box), "error", failureMessage)
+		msg := utils.TruncateConditionMessage(failureMessage)
+		reason := agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected
+		switch {
+		case errors.Is(err, errImmutableTemplateMismatch):
+			reason = agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch
+		case inplaceupdate.ClassifyError(err) == inplaceupdate.InplaceUpdateUnsupportedResize:
+			reason = agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize
+		}
+		previous := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+		if previous == nil || previous.Status != metav1.ConditionFalse || previous.Reason != reason || previous.Message != msg {
+			r.recorder.Eventf(box, corev1.EventTypeWarning, "InplaceUpdateFailed", "%s", failureMessage)
+		}
+		utils.SetSandboxCondition(newStatus, metav1.Condition{
+			Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: metav1.ConditionFalse,
+			Reason: reason, Message: msg, LastTransitionTime: metav1.Now(),
+		})
+		ready := metav1.Condition{
+			Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse,
+			Reason: reason, Message: msg, LastTransitionTime: metav1.Now(),
+		}
+		if reason == agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch {
+			// Pod sync preserves the Ready reason when the Pod stays unready.
+			// Clear any gate left by an earlier update so it cannot fail the Claim.
+			ready.Reason = agentsv1alpha1.SandboxReadyReasonPodReady
+			ready.Message = ""
+		}
+		utils.SetSandboxCondition(newStatus, ready)
+		return true, nil
+
+	case inplaceUpdateStepInProgress:
+		msg := ""
+		report := false
+		if err != nil {
+			msg = utils.TruncateConditionMessage(inplaceWriteErrorMessage(err))
+			// Compare the condition before writing; calculateStatus clears the old condition for a new target.
+			previous := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+			report = previous == nil || previous.Status != metav1.ConditionFalse ||
+				previous.Reason != agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating || previous.Message != msg
+		}
+		// Preserve the legacy Claim contract: an in-place update that still needs
+		// observation gates Ready until it completes, even when the old container
+		// still serves during an image pull.
+		utils.SetSandboxCondition(newStatus, metav1.Condition{
+			Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: metav1.ConditionFalse,
+			// Keep transient write failures non-terminal so the next reconcile can retry.
+			Reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, Message: msg, LastTransitionTime: metav1.Now(),
+		})
+		utils.SetSandboxCondition(newStatus, metav1.Condition{
+			Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse,
+			Reason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating, Message: "inplace update is incompleted", LastTransitionTime: metav1.Now(),
+		})
+		if report {
+			r.recorder.Eventf(box, corev1.EventTypeWarning, "InplaceUpdateFailed", "%s", msg)
+		}
+		return false, err
+	}
+	return false, err
 }

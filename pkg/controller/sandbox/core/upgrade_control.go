@@ -17,7 +17,6 @@ limitations under the License.
 package core
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -30,15 +29,16 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
+	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 )
 
 // Event reasons for upgrade lifecycle transitions.
@@ -47,6 +47,7 @@ const (
 	EventUpgradeResumed           = "UpgradeResumed"
 	EventUpgradePreUpgradeFailed  = "PreUpgradeFailed"
 	EventUpgradePodReplaced       = "UpgradePodReplaced"
+	EventUpgradePodInplaceUpdate  = "UpgradePodInplaceUpdate"
 	EventUpgradePodFailed         = "UpgradePodFailed"
 	EventUpgradePostUpgradeFailed = "PostUpgradeFailed"
 	EventUpgradeSucceeded         = "UpgradeSucceeded"
@@ -69,6 +70,8 @@ type UpgradeControl struct {
 	resumeFunc        ResumeFunc
 	// deletePodForUpgrade optionally replaces old-Pod deletion; nil keeps the default client operation.
 	deletePodForUpgrade func(context.Context, *agentsv1alpha1.Sandbox, *corev1.Pod) error
+	// The in-place policy reports only Upgrading; Ready follows the shared lifecycle without writing the Claim InplaceUpdate condition.
+	inplaceUpdateControl *inplaceupdate.InPlaceUpdateControl
 }
 
 // NewUpgradeControl creates a new UpgradeControl.
@@ -84,16 +87,18 @@ func NewUpgradeControl(
 	initializer SandboxInitializer,
 	syncStatusFromPod func(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus, syncReadyCondition bool),
 	resumeFunc ResumeFunc,
+	inplaceUpdateControl *inplaceupdate.InPlaceUpdateControl,
 ) *UpgradeControl {
 	return &UpgradeControl{
-		Client:            cli,
-		checkpointControl: checkpointControl,
-		podControl:        podControl,
-		recorder:          recorder,
-		lifecycleHookFunc: lifecycleHookFunc,
-		initializer:       initializer,
-		syncStatusFromPod: syncStatusFromPod,
-		resumeFunc:        resumeFunc,
+		Client:               cli,
+		checkpointControl:    checkpointControl,
+		podControl:           podControl,
+		recorder:             recorder,
+		lifecycleHookFunc:    lifecycleHookFunc,
+		initializer:          initializer,
+		syncStatusFromPod:    syncStatusFromPod,
+		resumeFunc:           resumeFunc,
+		inplaceUpdateControl: inplaceUpdateControl,
 	}
 }
 
@@ -106,13 +111,34 @@ func (r *UpgradeControl) recordUpgradeEvent(box *agentsv1alpha1.Sandbox, eventTy
 	r.recorder.Eventf(box, eventType, reason, messageFmt, args...)
 }
 
-func RequiresUpgrade(box *agentsv1alpha1.Sandbox) bool {
-	return RequiresPodReplacementUpgrade(box) || RequiresInstallerUpgrade(box)
+// RequiresUpgradeSandbox returns true when the sandbox's upgrade policy drives the
+// sandbox through the Upgrading phase and its lifecycle state machine
+// (PreUpgrade → Checkpointing → UpgradePod → PostUpgrade).
+//
+// All explicit upgrade policies, including InplaceUpdate, enter the shared upgrade lifecycle.
+// Claim updates without an upgrade policy remain in Running.
+func RequiresUpgradeSandbox(box *agentsv1alpha1.Sandbox) bool {
+	if box.Spec.UpgradePolicy == nil {
+		return false
+	}
+	switch box.Spec.UpgradePolicy.Type {
+	case agentsv1alpha1.SandboxUpgradePolicyRecreate,
+		agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore,
+		agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate,
+		agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate:
+		return true
+	}
+	return false
 }
 
 // RequiresPodReplacementUpgrade returns true when the sandbox's upgrade policy
-// requires pod replacement (Recreate or CheckpointRestore). These policies enter
-// the full upgrade lifecycle (PreUpgrade → Checkpointing → UpgradePod → PostUpgrade).
+// requires pod replacement (Recreate or CheckpointRestore). These policies
+// delete the old pod and create a new one during the UpgradePod step.
+//
+// InplaceUpdate and InstallerUpdate are deliberately excluded: they also run the
+// upgrade lifecycle, but patch the existing pod instead of replacing it. Use
+// RequiresUpgradeSandbox to decide whether the sandbox enters the Upgrading
+// phase at all.
 func RequiresPodReplacementUpgrade(box *agentsv1alpha1.Sandbox) bool {
 	return box.Spec.UpgradePolicy != nil &&
 		(box.Spec.UpgradePolicy.Type == agentsv1alpha1.SandboxUpgradePolicyRecreate ||
@@ -125,7 +151,24 @@ func RequiresInstallerUpgrade(box *agentsv1alpha1.Sandbox) bool {
 		box.Spec.UpgradePolicy.Type == agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate
 }
 
-// EnsureSandboxUpgraded keeps installer failures terminal while replacement stages can fall through and retry.
+// RequiresInplaceUpgrade returns true when the sandbox's upgrade policy performs
+// the UpgradePod step by patching the existing pod in place.
+func RequiresInplaceUpgrade(box *agentsv1alpha1.Sandbox) bool {
+	return box.Spec.UpgradePolicy != nil &&
+		box.Spec.UpgradePolicy.Type == agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate
+}
+
+// EnsureSandboxUpgraded drives the sandbox upgrade state machine and keeps
+// installer failures terminal while replacement stages can fall through and retry.
+//
+// The state transitions are:
+//
+//	Resuming → ResumeSucceed → PreUpgrade → Checkpointing → UpgradePod → PostUpgrade → Succeeded
+//
+// Each reconcile cycle processes exactly one state and returns nil so the
+// controller can persist the updated condition before re-entering the next
+// state. Failed states (PreUpgradeFailed, CheckpointFailed, UpgradePodFailed,
+// PostUpgradeFailed) are retried on subsequent reconciles.
 func (r *UpgradeControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureFuncArgs) (retErr error) {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
@@ -299,28 +342,17 @@ func (r *UpgradeControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureF
 		utils.SetSandboxCondition(newStatus, *upgradeCond)
 		fallthrough
 	case agentsv1alpha1.SandboxUpgradingReasonUpgradePod, agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed:
-		done, err := r.performRecreateUpgrade(ctx, args)
+		done, err := r.executeUpgradePodStep(ctx, args, upgradeCond)
 		if err != nil {
-			logger.Error(err, "UpgradePod step failed")
-			return err
-		} else if !done {
-			logger.Info("UpgradePod step in progress")
-			return nil // upgrade in progress
-		}
-
-		logger.Info("UpgradePod step completed, transitioning to PostUpgrade")
-		r.recordUpgradeEvent(box, corev1.EventTypeNormal, EventUpgradePodReplaced, "Pod replaced successfully, proceeding to PostUpgrade")
-
-		// Re-fetch the Pod after recreate upgrade, since the old pod object is stale (deleted and replaced).
-		// Use the name of the Pod that passed the readiness check in this reconcile: it can
-		// differ from the Sandbox name when the Sandbox is bound to an alternately named Pod.
-		podName := cmp.Or(newStatus.PodInfo.Name, agentsv1alpha1.PodNameFor(box))
-		var freshPod corev1.Pod
-		if err := r.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: podName}, &freshPod); err != nil {
-			logger.Error(err, "Failed to re-fetch pod after recreate upgrade", "podName", podName)
 			return err
 		}
-		pod = &freshPod
+		if !done {
+			return nil // upgrade in progress, or a terminal failure was recorded
+		}
+
+		// Applying the target template supersedes the previous Claim's in-place outcome.
+		utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+		upgradeCond = utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 
 		// UpgradePod step completed
 		upgradeCond.Reason = agentsv1alpha1.SandboxUpgradingReasonPostUpgrade
@@ -443,6 +475,90 @@ func (r *UpgradeControl) handleResuming(ctx context.Context, args EnsureFuncArgs
 	return nil
 }
 
+// executeUpgradePodStep runs the UpgradePod step with the strategy selected by
+// the sandbox's upgrade policy: patching the pod in place, or replacing it.
+//
+// It returns done=false when the caller must stop this reconcile — either
+// because the upgrade is still in progress, or because a terminal failure was
+// already recorded on the Upgrading condition. On success, args.Pod is the pod
+// to use for the following PostUpgrade step.
+func (r *UpgradeControl) executeUpgradePodStep(ctx context.Context, args EnsureFuncArgs, upgradeCond *metav1.Condition) (bool, error) {
+	box := args.Box
+	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
+	inplaceUpgrade := args.Pod != nil && RequiresInplaceUpgrade(box)
+	var (
+		done bool
+		err  error
+	)
+	if inplaceUpgrade {
+		done, err = r.performInplaceUpgrade(ctx, args, upgradeCond)
+	} else {
+		done, err = r.performRecreateUpgrade(ctx, args)
+	}
+	if err != nil {
+		logger.Error(err, "UpgradePod step failed")
+		return false, err
+	} else if !done {
+		logger.Info("UpgradePod step in progress")
+		return false, nil
+	}
+	return true, nil
+}
+
+// performInplaceUpgrade handles the three in-place upgrade outcomes, conditions, readiness, initialization, and events.
+// The write response updates args.Pod; waiting or a recorded terminal failure returns done=false.
+// A new target can correct an unfinished image target; earlier failures or an unready Pod do not block delivery.
+func (r *UpgradeControl) performInplaceUpgrade(ctx context.Context, args EnsureFuncArgs, upgradeCond *metav1.Condition) (bool, error) {
+	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
+	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
+
+	step, err := handleInPlaceUpdateCommon(ctx, r.inplaceUpdateControl, r.recorder, pod, box, newStatus.UpdateRevision)
+
+	switch step {
+	case inplaceUpdateStepSucceeded:
+		// Configuration completion does not imply Pod Ready; readiness gates initialization and PostUpgrade.
+		if !podIsReady(pod) {
+			upgradeCond.Message = utils.TruncateConditionMessage(inplaceWaitMessage(pod))
+			utils.SetSandboxCondition(newStatus, *upgradeCond)
+			return false, nil
+		}
+		r.syncStatusFromPod(pod, newStatus, false)
+		// Initialize after the in-place upgrade completes; only successful initialization allows PostUpgrade.
+		if err := r.initializer.Initialize(ctx, box, newStatus); err != nil {
+			return false, err
+		}
+		logger.Info("In-place UpgradePod step completed, transitioning to PostUpgrade")
+		r.recordUpgradeEvent(box, corev1.EventTypeNormal, EventUpgradePodInplaceUpdate, "Pod updated in place successfully, proceeding to PostUpgrade")
+		return true, nil
+
+	case inplaceUpdateStepFailed:
+		logger.Error(err, "In-place UpgradePod step failed")
+		msg := utils.TruncateConditionMessage(err.Error())
+		reason := agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed
+		report := upgradeCond.Status != metav1.ConditionFalse || upgradeCond.Reason != reason || upgradeCond.Message != msg
+		upgradeCond.Status = metav1.ConditionFalse
+		upgradeCond.Reason = reason
+		upgradeCond.Message = msg
+		upgradeCond.ObservedGeneration = box.Generation
+		utils.SetSandboxCondition(newStatus, *upgradeCond)
+		if report {
+			r.recordUpgradeEvent(box, corev1.EventTypeWarning, EventUpgradePodFailed, "%s", msg)
+		}
+		return false, nil
+
+	case inplaceUpdateStepInProgress:
+		msg := inplaceWaitMessage(pod)
+		if err != nil {
+			// Reuse the stable summary for transient write errors.
+			msg = inplaceWriteErrorMessage(err)
+		}
+		upgradeCond.Message = utils.TruncateConditionMessage(msg)
+		utils.SetSandboxCondition(newStatus, *upgradeCond)
+		return false, err
+	}
+	return false, err
+}
+
 // performRecreateUpgrade handles the Recreate upgrade step (delete old pod + create new pod).
 // For CheckpointRestore policy, it passes the checkpoint ID so the new pod
 // restores its writable layer from the checkpoint.
@@ -453,12 +569,13 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 	isCheckpointRestore := box.Spec.UpgradePolicy != nil &&
 		box.Spec.UpgradePolicy.Type == agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore
 
+	if pod != nil && !pod.DeletionTimestamp.IsZero() {
+		logger.Info("Waiting for pod deletion to complete")
+		return false, nil
+	}
+
 	// Step 1: Delete old Pod (has old template hash)
 	if pod != nil && pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != newStatus.UpdateRevision {
-		if !pod.DeletionTimestamp.IsZero() {
-			logger.Info("Waiting for pod deletion to complete")
-			return false, nil
-		}
 		// Delete pod
 		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Delete, pod.Name)
 		var err error
@@ -510,6 +627,14 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 			logger.Error(err, "Failed to create new pod for upgrade")
 			return false, err
 		}
+		// The replacement Pod is not initialized; do not retain the missing Pod's successful initialization status.
+		utils.SetSandboxCondition(newStatus, metav1.Condition{
+			Type:               string(agentsv1alpha1.RuntimeInitialized),
+			Status:             metav1.ConditionFalse,
+			Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+			Message:            "Waiting for pod ready before initialization",
+			LastTransitionTime: metav1.Now(),
+		})
 		if newPod != nil {
 			logger.Info("New pod created for upgrade", "pod", klog.KObj(newPod))
 		}
@@ -552,6 +677,9 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 		return false, nil
 	}
 
+	if err := r.refreshSandboxImmutableHash(ctx, box); err != nil {
+		return false, err
+	}
 	r.syncStatusFromPod(pod, newStatus, false)
 
 	// Step 4: Perform post-recreate-upgrade initialization (re-init runtime, re-mount CSI).
@@ -559,7 +687,28 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 		return false, err
 	}
 
+	klog.InfoS("UpgradePod step completed, transitioning to PostUpgrade", "sandbox", klog.KObj(box))
+	r.recordUpgradeEvent(box, corev1.EventTypeNormal, EventUpgradePodReplaced, "Pod replaced successfully, proceeding to PostUpgrade")
 	return true, nil
+}
+
+// The baseline represents the template applied to the Ready replacement Pod, not the result of post-recreate hooks.
+func (r *UpgradeControl) refreshSandboxImmutableHash(ctx context.Context, box *agentsv1alpha1.Sandbox) error {
+	_, immutableHash := revision.HashPodTemplate(box.Spec.Template)
+	if immutableHash == "" || box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] == immutableHash {
+		return nil
+	}
+	updated := box.DeepCopy()
+	if updated.Annotations == nil {
+		updated.Annotations = make(map[string]string)
+	}
+	updated.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = immutableHash
+	if err := r.Patch(ctx, updated, client.MergeFrom(box)); err != nil {
+		return fmt.Errorf("refresh immutable template hash after pod replacement: %w", err)
+	}
+	box.ResourceVersion = updated.ResourceVersion
+	box.Annotations = updated.Annotations
+	return nil
 }
 
 // Reserved installer exit codes, part of the installer contract:

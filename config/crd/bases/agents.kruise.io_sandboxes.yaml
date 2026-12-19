@@ -1120,10 +1120,11 @@ spec:
                     description: |-
                       Type specifies the upgrade policy type.
                       When empty (default), upgrading is disabled.
-                      Supported values: Recreate, CheckpointRestore, InstallerUpdate.
+                      Supported values: Recreate, CheckpointRestore, InplaceUpdate, InstallerUpdate.
                     enum:
                     - Recreate
                     - CheckpointRestore
+                    - InplaceUpdate
                     - InstallerUpdate
                     type: string
                 type: object

@@ -32,6 +32,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	_ "github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 )
@@ -846,7 +847,7 @@ func TestHashData(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := HashData(tt.input)
+			result := revision.HashData(tt.input)
 
 			if tt.expectNonEmpty && result == "" {
 				t.Errorf("HashData() returned empty string")
@@ -859,7 +860,7 @@ func TestHashData(t *testing.T) {
 
 			// Verify determinism
 			if tt.expectDeterministic {
-				result2 := HashData(tt.input)
+				result2 := revision.HashData(tt.input)
 				if result != result2 {
 					t.Errorf("HashData() not deterministic: %s != %s", result, result2)
 				}
@@ -869,8 +870,8 @@ func TestHashData(t *testing.T) {
 
 	// Test that different inputs produce different hashes
 	t.Run("different inputs produce different hashes", func(t *testing.T) {
-		hash1 := HashData([]byte("input1"))
-		hash2 := HashData([]byte("input2"))
+		hash1 := revision.HashData([]byte("input1"))
+		hash2 := revision.HashData([]byte("input2"))
 		if hash1 == hash2 {
 			t.Errorf("HashData() produced same hash for different inputs")
 		}
@@ -2369,6 +2370,21 @@ func TestIsSandboxDefinitiveStartupFailureReason(t *testing.T) {
 			name:        "pod create failed",
 			reason:      agentsv1alpha1.SandboxReadyReasonPodCreateFailed,
 			wantFailure: true,
+		},
+		{
+			name:        "in-place update rejected",
+			reason:      agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected,
+			wantFailure: true,
+		},
+		{
+			name:        "unsupported resize",
+			reason:      agentsv1alpha1.SandboxReadyReasonUnsupportedResize,
+			wantFailure: true,
+		},
+		{
+			name:        "in-place updating stays recoverable",
+			reason:      agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+			wantFailure: false,
 		},
 		{
 			name:        "unschedulable stays recoverable",

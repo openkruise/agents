@@ -45,6 +45,7 @@ import (
 	"github.com/openkruise/agents/pkg/discovery"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/pausedretention"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
@@ -319,6 +320,20 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		// return a far-future requeueAfter, deferring a pending wake to the next
 		// informer resync), retry shortly so the cache has time to catch up.
 		return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, nil
+	}
+
+	if pod != nil {
+		core.ResourceVersionExpectations.Observe(pod)
+		if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(pod); !isSatisfied {
+			if unsatisfiedDuration < expectations.ExpectationTimeout {
+				klog.FromContext(ctx).Info("Not satisfied resourceVersion for Pod, wait for cache event", "pod", klog.KObj(pod))
+				return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, nil
+			}
+			klog.FromContext(ctx).Info("ResourceVersionExpectations unsatisfied overtime for Pod, wait for cache event timeout", "pod", klog.KObj(pod), "timeout", unsatisfiedDuration)
+			core.ResourceVersionExpectations.Delete(pod)
+			// Do not continue with a known-stale cached Pod; requeue briefly before reading it again.
+			return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, nil
+		}
 	}
 
 	defer func() {
@@ -814,7 +829,7 @@ func (r *SandboxReconciler) addSandboxHashAnnotation(ctx context.Context, box *a
 	if originObj.Annotations == nil {
 		originObj.Annotations = make(map[string]string)
 	}
-	_, hashImmutablePart := core.HashSandbox(box)
+	_, hashImmutablePart := revision.HashPodTemplate(box.Spec.Template)
 	originObj.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = hashImmutablePart
 	patchCtx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerPatchSandbox)
 	err := client.IgnoreNotFound(r.Patch(patchCtx, originObj, patch))
@@ -966,7 +981,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
 
-	hash, _ := core.HashSandbox(box)
+	hash, _ := revision.HashPodTemplate(box.Spec.Template)
 	newStatus.ObservedGeneration = box.Generation
 	newStatus.UpdateRevision = hash
 	if newStatus.Phase == "" {
@@ -1016,8 +1031,8 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 			return newStatus, true
 		}
 
-		// If a pod template change requires a recreate upgrade, transition to Upgrading first;
-		// otherwise, if the sandbox is paused, transition to Paused.
+		// If a pod template change requires the upgrade lifecycle, transition to Upgrading
+		// first; otherwise, if the sandbox is paused, transition to Paused.
 		// To prevent loss of state information, the state immediately before Paused must currently be Running.
 		// Note: upgrade detection takes priority over spec.paused for all sandboxes. A user
 		// pausing a running sandbox with a pending template change will see it upgrade first
@@ -1028,7 +1043,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 			box.Spec.UpgradePolicy.PatchVersion != box.Status.InstalledPatchVersion
 		if requiresInstall ||
 			(newStatus.UpdateRevision != box.Status.UpdateRevision &&
-				core.RequiresPodReplacementUpgrade(box)) {
+				(core.RequiresPodReplacementUpgrade(box) || core.RequiresInplaceUpgrade(box))) {
 			if requiresInstall {
 				logger.Info("Detected installer upgrade trigger",
 					"patchVersion", box.Spec.UpgradePolicy.PatchVersion,
@@ -1146,6 +1161,12 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 				utils.SetSandboxCondition(newStatus, *upgradeCond)
 			}
 		}
+	}
+	// When the revision changes and the sandbox is not upgraded through an
+	// UpgradePolicy, the InplaceUpdate condition left by the previous round must
+	// be cleared, otherwise the new round may reuse its terminal state.
+	if newStatus.UpdateRevision != box.Status.UpdateRevision && !core.RequiresUpgradeSandbox(box) {
+		utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	}
 	return newStatus, false
 }

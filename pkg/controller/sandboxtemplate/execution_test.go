@@ -50,7 +50,7 @@ import (
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 	"github.com/openkruise/agents/proto/envd/process"
 	"github.com/openkruise/agents/proto/envd/process/processconnect"
@@ -87,7 +87,7 @@ func executionFixture(t *testing.T) (*Reconciler, *api.SandboxTemplate, *api.San
 	box.Annotations = map[string]string{api.AnnotationRuntimeAccessToken: "test-token", api.AnnotationInitRuntimeRequest: string(initData)}
 	data, err := json.Marshal(*box.Spec.Template)
 	require.NoError(t, err)
-	box.Status.UpdateRevision = utils.HashData(data)
+	box.Status.UpdateRevision = revision.HashData(data)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: version.Namespace, Name: version.Name, UID: "pod-uid", Labels: map[string]string{api.PodLabelTemplateHash: box.Status.UpdateRevision}, OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Sandbox", Name: box.Name, UID: box.UID, Controller: ptr.To(true)}}},
 		Spec:       box.Spec.Template.Spec,

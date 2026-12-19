@@ -186,6 +186,16 @@ const (
 	// layer of containers whose image is unchanged during the upgrade.
 	SandboxUpgradePolicyCheckpointRestore SandboxUpgradePolicyType = "CheckpointRestore"
 
+	// SandboxUpgradePolicyInplaceUpdate means sandbox will be updated by patching the
+	// existing pod in place (container images and/or resources) without replacing it.
+	// Unlike Recreate and CheckpointRestore it keeps the pod, but it still drives the
+	// sandbox through the Upgrading phase and its lifecycle state machine so that the
+	// upgrade is observable and lifecycle hooks apply.
+	//
+	// Note this differs from the policy-less in-place update used on the SandboxClaim
+	// path, which keeps the sandbox in Running so that the claim can be delivered.
+	SandboxUpgradePolicyInplaceUpdate SandboxUpgradePolicyType = "InplaceUpdate"
+
 	// SandboxUpgradePolicyInstallerUpdate means the sandbox will be updated by
 	// running an injected ephemeral installer container against the live Pod. The
 	// Pod is not replaced and container images are not changed.
@@ -199,8 +209,8 @@ const (
 type SandboxUpgradePolicy struct {
 	// Type specifies the upgrade policy type.
 	// When empty (default), upgrading is disabled.
-	// Supported values: Recreate, CheckpointRestore, InstallerUpdate.
-	// +kubebuilder:validation:Enum=Recreate;CheckpointRestore;InstallerUpdate
+	// Supported values: Recreate, CheckpointRestore, InplaceUpdate, InstallerUpdate.
+	// +kubebuilder:validation:Enum=Recreate;CheckpointRestore;InplaceUpdate;InstallerUpdate
 	// +optional
 	Type SandboxUpgradePolicyType `json:"type,omitempty"`
 
@@ -845,11 +855,26 @@ const (
 	SandboxReadyReasonStartContainerFailed = "StartContainerFailed"
 	SandboxReadyReasonPodCreateFailed      = "PodCreateFailed"
 	SandboxReadyReasonUnschedulable        = "Unschedulable"
+	// SandboxReadyReasonInplaceUpdateRejected and SandboxReadyReasonUnsupportedResize
+	// mark terminal in-place update failures during claim delivery, making the Sandbox undeliverable.
+	// They share their values with the corresponding InplaceUpdate reasons.
+	SandboxReadyReasonInplaceUpdateRejected = "InplaceUpdateRejected"
+	SandboxReadyReasonUnsupportedResize     = "UnsupportedResize"
 
 	// SandboxConditionInplaceUpdate Reason
-	SandboxInplaceUpdateReasonInplaceUpdating   = "InplaceUpdating"
-	SandboxInplaceUpdateReasonSucceeded         = "Succeeded"
-	SandboxInplaceUpdateReasonFailed            = "Failed"
+	SandboxInplaceUpdateReasonInplaceUpdating = "InplaceUpdating"
+	SandboxInplaceUpdateReasonSucceeded       = "Succeeded"
+	// SandboxInplaceUpdateReasonInplaceUpdateRejected marks a terminal in-place
+	// update failure, such as a rejected patch, an infeasible resize or a QoS change.
+	SandboxInplaceUpdateReasonInplaceUpdateRejected = "InplaceUpdateRejected"
+	// SandboxInplaceUpdateReasonImmutableTemplateMismatch marks an immutable template
+	// hash mismatch on the Claim path. The target is rejected, but Ready follows the existing Pod.
+	SandboxInplaceUpdateReasonImmutableTemplateMismatch = "ImmutableTemplateMismatch"
+	// SandboxInplaceUpdateReasonFailed is a terminal reason written by earlier controllers;
+	// it retains the legacy behavior of not blocking Ready.
+	SandboxInplaceUpdateReasonFailed = "Failed"
+	// SandboxInplaceUpdateReasonUnsupportedResize marks a terminal failure due to unsupported in-place resource resize.
+	// Both new failures and existing conditions with this reason block Ready, making the Sandbox undeliverable.
 	SandboxInplaceUpdateReasonUnsupportedResize = "UnsupportedResize"
 
 	// SandboxConditionUpgrading Reason

@@ -19,6 +19,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -780,7 +781,7 @@ var _ = Describe("SandboxClaim", func() {
 				return ""
 			}, time.Minute*2, time.Second).Should(Or(
 				Equal(agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating),
-				Equal(agentsv1alpha1.SandboxInplaceUpdateReasonFailed),
+				Equal(agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected),
 			))
 
 			By("Verifying pod shows image pull failure state")
@@ -833,8 +834,10 @@ var _ = Describe("SandboxClaim", func() {
 			}, time.Minute, 2*time.Second).Should(BeTrue())
 		})
 
-		It("should still claim sandbox when CPU resize is infeasible", func() {
+		It("should not deliver a sandbox when CPU resize is infeasible", func() {
 			const targetImage = "nginx:stable-alpine3.20"
+			originalPod := &corev1.Pod{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: warmSandboxName, Namespace: namespace}, originalPod)).To(Succeed())
 			By("Creating a SandboxClaim with valid image and infeasible CPU resize target")
 			sandboxClaim = &agentsv1alpha1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{
@@ -842,10 +845,11 @@ var _ = Describe("SandboxClaim", func() {
 					Namespace: namespace,
 				},
 				Spec: agentsv1alpha1.SandboxClaimSpec{
-					TemplateName:    sandboxSet.Name,
-					Replicas:        ptr.To(int32(1)),
-					SkipInitRuntime: true,
-					ClaimTimeout:    &metav1.Duration{Duration: 45 * time.Second},
+					TemplateName:         sandboxSet.Name,
+					Replicas:             ptr.To(int32(1)),
+					SkipInitRuntime:      true,
+					ReserveFailedSandbox: true, // Preserve the failed attempt for assertions before namespace cleanup.
+					ClaimTimeout:         &metav1.Duration{Duration: 45 * time.Second},
 					WaitReadyTimeout: &metav1.Duration{
 						Duration: 3 * time.Minute,
 					},
@@ -860,15 +864,18 @@ var _ = Describe("SandboxClaim", func() {
 			}
 			Expect(k8sClient.Create(ctx, sandboxClaim)).To(Succeed())
 
-			By("Verifying claim completes and one sandbox is claimed")
-			Eventually(func() agentsv1alpha1.SandboxClaimPhase {
-				_ = k8sClient.Get(ctx, types.NamespacedName{
+			By("Verifying claim times out without delivering the failed update")
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{
 					Name:      sandboxClaim.Name,
 					Namespace: sandboxClaim.Namespace,
-				}, sandboxClaim)
-				return sandboxClaim.Status.Phase
-			}, time.Minute*4, time.Second).Should(Equal(agentsv1alpha1.SandboxClaimPhaseCompleted))
-			Expect(sandboxClaim.Status.ClaimedReplicas).To(Equal(int32(1)))
+				}, sandboxClaim)).To(Succeed())
+				g.Expect(sandboxClaim.Status.Phase).To(Equal(agentsv1alpha1.SandboxClaimPhaseCompleted))
+			}, time.Minute*4, time.Second).Should(Succeed())
+			Expect(sandboxClaim.Status.ClaimedReplicas).To(BeZero())
+			Expect(sandboxClaim.Status.Conditions).To(ContainElement(And(
+				HaveField("Type", string(agentsv1alpha1.SandboxClaimConditionTimedOut)),
+				HaveField("Status", metav1.ConditionTrue), HaveField("Reason", "ClaimTimeoutReached"))))
 
 			By("Verifying Sandbox InplaceUpdate condition reports infeasible CPU resize failure")
 			Eventually(func() string {
@@ -881,37 +888,36 @@ var _ = Describe("SandboxClaim", func() {
 				}
 				for _, cond := range sbx.Status.Conditions {
 					if cond.Type == string(agentsv1alpha1.SandboxConditionInplaceUpdate) &&
-						cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
+						cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected {
 						return cond.Message
 					}
 				}
 				return ""
 			}, time.Minute*4, time.Second).Should(ContainSubstring("infeasible"))
 
-			By("Verifying pod spec reflects the resize API behavior for an infeasible request")
-			Eventually(func() bool {
+			sbx := &agentsv1alpha1.Sandbox{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: warmSandboxName, Namespace: namespace}, sbx)).To(Succeed())
+			if apiServerMinorVersion() >= 36 {
+				By("Verifying that synchronous resize rejection preserves the original Pod, image, and resources")
 				pod := &corev1.Pod{}
-				if err := k8sClient.Get(ctx, types.NamespacedName{
-					Name:      warmSandboxName,
-					Namespace: namespace,
-				}, pod); err != nil || len(pod.Spec.Containers) == 0 {
-					return false
-				}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: warmSandboxName, Namespace: namespace}, pod)).To(Succeed())
+				Expect(pod.UID).To(Equal(originalPod.UID))
+				Expect(pod.Spec.Containers).To(Equal(originalPod.Spec.Containers))
+			} else {
+				By("Verifying that the same Pod runs the target image while the accepted CPU resize has not taken effect")
+				pod := waitInplacePodObserved(ctx, sbx, originalPod.UID, map[string]string{"test-container": targetImage}, nil)
 				req := pod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]
-				if apiServerMinorVersion() >= 36 {
-					// From K8s 1.36 the PodResizeValidator admission plugin rejects
-					// the infeasible resize synchronously and the resize failure
-					// blocks the whole in-place update: the pod keeps the pool's
-					// original image and CPU request.
-					return pod.Spec.Containers[0].Image == "nginx:stable-alpine3.23" &&
-						req.MilliValue() == int64(250)
-				}
-				// On K8s <= 1.35 the resize API accepts the request and the image
-				// update proceeds; the kubelet reports the resize as Infeasible
-				// in pod status, so the pod spec shows the requested CPU.
-				return pod.Spec.Containers[0].Image == targetImage &&
-					req.MilliValue() == int64(999000)
-			}, time.Minute*4, time.Second).Should(BeTrue())
+				Expect(req.MilliValue()).To(Equal(int64(999000)))
+				Expect(pod.Status.ContainerStatuses[0].Resources).NotTo(BeNil())
+				actual := pod.Status.ContainerStatuses[0].Resources.Requests[corev1.ResourceCPU]
+				Expect(actual.Cmp(req)).To(BeNumerically("<", 0), "kubelet must not report the infeasible CPU target as applied")
+			}
+			Consistently(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: warmSandboxName, Namespace: namespace}, sbx)).To(Succeed())
+				g.Expect(sbx.Status.Conditions).To(ContainElement(And(
+					HaveField("Type", string(agentsv1alpha1.SandboxConditionReady)),
+					HaveField("Status", metav1.ConditionFalse), HaveField("Reason", agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected))))
+			}, 5*time.Second, time.Second).Should(Succeed())
 		})
 
 		It("should fail fast when CPU resize is infeasible (exceeds node capacity)", func() {
@@ -922,10 +928,11 @@ var _ = Describe("SandboxClaim", func() {
 					Namespace: namespace,
 				},
 				Spec: agentsv1alpha1.SandboxClaimSpec{
-					TemplateName:    sandboxSet.Name,
-					Replicas:        ptr.To(int32(1)),
-					SkipInitRuntime: true,
-					ClaimTimeout:    &metav1.Duration{Duration: 30 * time.Second},
+					TemplateName:         sandboxSet.Name,
+					Replicas:             ptr.To(int32(1)),
+					SkipInitRuntime:      true,
+					ReserveFailedSandbox: true, // Keep the original Sandbox and Pod available for assertions.
+					ClaimTimeout:         &metav1.Duration{Duration: 30 * time.Second},
 					WaitReadyTimeout: &metav1.Duration{
 						Duration: 2 * time.Minute,
 					},
@@ -941,22 +948,19 @@ var _ = Describe("SandboxClaim", func() {
 			defer func() { _ = k8sClient.Delete(ctx, infeasibleClaim) }()
 
 			By("Verifying sandbox InplaceUpdate condition reports infeasible resize failure")
-			Eventually(func() string {
+			Eventually(func(g Gomega) {
 				sbx := &agentsv1alpha1.Sandbox{}
-				if err := k8sClient.Get(ctx, types.NamespacedName{
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{
 					Name:      warmSandboxName,
 					Namespace: namespace,
-				}, sbx); err != nil {
-					return ""
-				}
-				for _, cond := range sbx.Status.Conditions {
-					if cond.Type == string(agentsv1alpha1.SandboxConditionInplaceUpdate) &&
-						cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonFailed {
-						return cond.Message
-					}
-				}
-				return ""
-			}, time.Minute*3, time.Second).Should(ContainSubstring("infeasible"))
+				}, sbx)).To(Succeed())
+				g.Expect(sbx.Status.Conditions).To(ContainElement(And(
+					HaveField("Type", string(agentsv1alpha1.SandboxConditionInplaceUpdate)),
+					HaveField("Status", metav1.ConditionFalse),
+					HaveField("Reason", agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected),
+					HaveField("Message", ContainSubstring("infeasible")),
+				)))
+			}, time.Minute*3, time.Second).Should(Succeed())
 
 			By("Verifying pod CPU reflects the resize API behavior for an infeasible request")
 			pod := &corev1.Pod{}
@@ -1037,21 +1041,6 @@ var _ = Describe("SandboxClaim", func() {
 				return sidecarSet.Status.AvailableReplicas
 			}, time.Minute*2, time.Second).Should(Equal(int32(1)))
 
-			By("Getting warm sandbox name")
-			var sidecarWarmName string
-			Eventually(func() int {
-				sandboxList := &agentsv1alpha1.SandboxList{}
-				if err := k8sClient.List(ctx, sandboxList, client.InNamespace(namespace), client.MatchingLabels{
-					agentsv1alpha1.LabelSandboxPool: sidecarSet.Name,
-				}); err != nil {
-					return 0
-				}
-				if len(sandboxList.Items) == 1 {
-					sidecarWarmName = sandboxList.Items[0].Name
-				}
-				return len(sandboxList.Items)
-			}, time.Minute, time.Second).Should(Equal(1))
-
 			By("Creating a claim that resizes CPU to 1000m")
 			sidecarClaim := &agentsv1alpha1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{
@@ -1076,47 +1065,45 @@ var _ = Describe("SandboxClaim", func() {
 			Expect(k8sClient.Create(ctx, sidecarClaim)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, sidecarClaim) }()
 
-			By("Verifying claim completes")
-			Eventually(func() agentsv1alpha1.SandboxClaimPhase {
-				_ = k8sClient.Get(ctx, types.NamespacedName{
-					Name:      sidecarClaim.Name,
-					Namespace: sidecarClaim.Namespace,
-				}, sidecarClaim)
-				return sidecarClaim.Status.Phase
-			}, time.Minute*3, time.Second).Should(Equal(agentsv1alpha1.SandboxClaimPhaseCompleted))
+			By("Verifying the claim delivers one sandbox")
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sidecarClaim), sidecarClaim)).To(Succeed())
+				g.Expect(sidecarClaim.Status.Phase).To(Equal(agentsv1alpha1.SandboxClaimPhaseCompleted))
+			}, time.Minute*3, time.Second).Should(Succeed())
+			Expect(sidecarClaim.Status.ClaimedReplicas).To(Equal(int32(1)))
 
-			By("Verifying main container CPU spec is resized (req=1000m, lim=1000m)")
-			Eventually(func() int64 {
-				pod := &corev1.Pod{}
-				if err := k8sClient.Get(ctx, types.NamespacedName{
-					Name:      sidecarWarmName,
-					Namespace: namespace,
-				}, pod); err != nil || len(pod.Spec.Containers) < 2 {
-					return -1
-				}
-				cpuReq := pod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]
-				return cpuReq.MilliValue()
-			}, time.Minute*2, time.Second).Should(Equal(int64(1000)))
-
+			By("Getting the delivered Pod, not a warm candidate the claim may have retried")
+			claimedSandboxes, err := listClaimedSandboxes(ctx, sidecarClaim)
+			Expect(err).NotTo(HaveOccurred())
+			claimedSandboxes = slices.DeleteFunc(claimedSandboxes, func(sbx agentsv1alpha1.Sandbox) bool {
+				return !sbx.DeletionTimestamp.IsZero()
+			})
+			Expect(claimedSandboxes).To(HaveLen(1))
+			claimed := &claimedSandboxes[0]
 			pod := &corev1.Pod{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name:      sidecarWarmName,
-				Namespace: namespace,
+				Name:      agentsv1alpha1.PodNameFor(claimed),
+				Namespace: claimed.Namespace,
 			}, pod)).To(Succeed())
-			mainSpec := pod.Spec.Containers[0].Resources
-			cpuLim := mainSpec.Limits[corev1.ResourceCPU]
-			Expect(cpuLim.MilliValue()).To(Equal(int64(1000)))
+			Expect(pod.UID).To(Equal(claimed.Status.PodInfo.PodUID))
 
-			By("Verifying main container status resources reflect the resize (if populated by kubelet)")
-			if len(pod.Status.ContainerStatuses) > 0 && pod.Status.ContainerStatuses[0].Resources != nil {
-				cpuReq, ok := pod.Status.ContainerStatuses[0].Resources.Requests[corev1.ResourceCPU]
-				if ok {
-					Expect(cpuReq.MilliValue()).To(Equal(int64(1000)))
-				}
-			}
+			By("Verifying the main container CPU resize is already applied at delivery")
+			Expect(pod.Spec.Containers).To(HaveLen(2))
+			main := pod.Spec.Containers[0]
+			Expect(main.Name).To(Equal("main"))
+			cpuReq := main.Resources.Requests[corev1.ResourceCPU]
+			cpuLim := main.Resources.Limits[corev1.ResourceCPU]
+			Expect(cpuReq.MilliValue()).To(Equal(int64(1000)))
+			Expect(cpuLim.MilliValue()).To(Equal(int64(1000)))
+			var mainStatus corev1.ContainerStatus
+			Expect(pod.Status.ContainerStatuses).To(ContainElement(HaveField("Name", main.Name), &mainStatus))
+			Expect(mainStatus.Resources).NotTo(BeNil())
+			actualReq := mainStatus.Resources.Requests[corev1.ResourceCPU]
+			actualLim := mainStatus.Resources.Limits[corev1.ResourceCPU]
+			Expect(actualReq.MilliValue()).To(Equal(int64(1000)))
+			Expect(actualLim.MilliValue()).To(Equal(int64(1000)))
 
 			By("Verifying sidecar container CPU remains unchanged")
-			Expect(pod.Spec.Containers).To(HaveLen(2))
 			sidecar := pod.Spec.Containers[1]
 			Expect(sidecar.Name).To(Equal("sidecar"))
 			Expect(sidecar.Resources.Requests[corev1.ResourceCPU]).To(Equal(resource.MustParse("100m")))

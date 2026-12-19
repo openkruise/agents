@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	"github.com/distribution/reference"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -38,10 +39,13 @@ import (
 )
 
 // ResizeNotSupportedError indicates that in-place pod resource resize is not
-// possible on the current cluster. This is returned when both the pods/resize
-// subresource (K8s 1.33+) and the direct spec patch fallback (K8s 1.27-1.32)
-// fail, which typically means the InPlacePodVerticalScaling feature gate is
-// not enabled.
+// possible on the current cluster. This is returned when the pods/resize
+// subresource (K8s 1.33+) is absent and the API server permanently rejects the
+// direct spec patch fallback (K8s 1.27-1.32) as invalid, forbidden, a bad
+// request, or an unsupported method, which typically means the
+// InPlacePodVerticalScaling feature gate is not enabled. Transient failures
+// such as throttling, server errors, or timeouts are returned unwrapped so the
+// caller retries them.
 type ResizeNotSupportedError struct {
 	Err error
 }
@@ -73,6 +77,104 @@ func (e *ResizeInfeasibleError) Unwrap() error {
 	return e.Err
 }
 
+// ErrorClass determines whether an in-place update error is retryable or terminal for the current round.
+// Callers map terminal classes to their own conditions and readiness; messages and causes retain failure details.
+type ErrorClass int
+
+const (
+	// InplaceUpdateRetryable leaves the update in progress so a later reconcile can retry.
+	// This includes conflicts, throttling, timeouts, cancellation, network errors,
+	// transient server errors, Forbidden from pods/resize without a recognized
+	// infeasibility cause, and unknown errors without an explicit terminal classification.
+	// Normal observation waits return no error and do not require an ErrorClass.
+	InplaceUpdateRetryable ErrorClass = iota
+
+	// InplaceUpdateRejected ends the current update round in these cases:
+	//   - The Pod has no template-hash label.
+	//   - The Pod's in-place update state annotation cannot be parsed, either
+	//     before an update or from the Pod returned after a successful write.
+	//   - The Sandbox's recorded immutable template hash differs from the current
+	//     template; only container images, resources, and template metadata may change.
+	//   - A resource resize would change the Pod's QoS class.
+	//   - A write returns Forbidden, Unauthorized, Invalid, BadRequest, or
+	//     MethodNotSupported, unless it is explicitly classified otherwise.
+	//   - The pods/resize admission rejects the request as ResizeInfeasibleError:
+	//     Forbidden with a NodeCapacity or UnsupportedPlatform status cause.
+	//   - While resource realization is incomplete, kubelet reports
+	//     PodResizePending=True with Infeasible or Deferred, or
+	//     PodResizeInProgress=True with Error.
+	//   - On older clusters, incomplete resource realization is accompanied by
+	//     status.resize=Infeasible or Deferred.
+	// Deferred may recover at the Kubernetes level, but the current engine policy
+	// ends this round instead of waiting for recovery. Specific reasons remain in
+	// the error message and cause; they do not require separate ErrorClass values.
+	InplaceUpdateRejected
+
+	// InplaceUpdateUnsupportedResize ends the current round for ResizeNotSupportedError
+	// from direct Pod resource patching. The two paths that produce it are:
+	//   - The first pods/resize attempt returns NotFound, then the direct resource
+	//     patch fallback is rejected.
+	//   - An earlier NotFound has enabled cached direct-patch mode, so a later
+	//     resize skips pods/resize and its direct resource patch is rejected.
+	// In both cases, the direct patch must return Invalid, Forbidden, BadRequest,
+	// or MethodNotSupported. Conflicts, throttling, server errors, and timeouts
+	// are not wrapped as ResizeNotSupportedError and remain retryable.
+	// NotFound alone does not establish failure: a successful fallback continues
+	// the update. Resize admission and kubelet feasibility failures belong to
+	// InplaceUpdateRejected, not this class.
+	InplaceUpdateUnsupportedResize
+)
+
+// Error carries the classification, message, and underlying cause of an in-place update failure.
+// The underlying cause is accessible through Unwrap, errors.Is, and errors.As.
+type Error struct {
+	Class ErrorClass
+	Cause error
+	msg   string
+}
+
+func (e *Error) Error() string {
+	switch {
+	case e.msg != "" && e.Cause != nil:
+		return e.msg + ": " + e.Cause.Error()
+	case e.msg != "":
+		return e.msg
+	case e.Cause != nil:
+		return e.Cause.Error()
+	}
+	return "in-place update failed"
+}
+
+func (e *Error) Unwrap() error { return e.Cause }
+
+// NewError creates a classified error; cause is nil when there is no underlying cause.
+// An empty msg preserves the underlying cause's original message.
+func NewError(class ErrorClass, msg string, cause error) *Error {
+	return &Error{Class: class, msg: msg, Cause: cause}
+}
+
+// ClassifyError preserves an explicit classification or classifies the underlying error.
+// Resize support failures are distinct from other rejections, even when they wrap the same API status.
+// Conflicts, throttling, timeouts, network errors, and unknown errors remain retryable.
+// A nil error defaults to Retryable; callers must check for an error before applying failure policy.
+func ClassifyError(err error) ErrorClass {
+	var ie *Error
+	if errors.As(err, &ie) {
+		return ie.Class
+	}
+	var unsupportedResize *ResizeNotSupportedError
+	if errors.As(err, &unsupportedResize) {
+		return InplaceUpdateUnsupportedResize
+	}
+	var infeasibleResize *ResizeInfeasibleError
+	if errors.As(err, &infeasibleResize) ||
+		apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) ||
+		apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsMethodNotSupported(err) {
+		return InplaceUpdateRejected
+	}
+	return InplaceUpdateRetryable
+}
+
 const (
 	// PodAnnotationInPlaceUpdateStateKey records the state of inplace-update.
 	// The value of annotation is InPlaceUpdateState.
@@ -101,7 +203,8 @@ type InPlaceUpdateState struct {
 // InPlaceUpdateContainerStatus records the statuses of the container that are mainly used
 // to determine whether the InPlaceUpdate is completed.
 type InPlaceUpdateContainerStatus struct {
-	ImageID string `json:"imageID,omitempty"`
+	ImageID     string `json:"imageID,omitempty"`
+	TargetImage string `json:"targetImage,omitempty"`
 }
 
 func GetPodInPlaceUpdateState(pod *corev1.Pod) (*InPlaceUpdateState, error) {
@@ -124,12 +227,12 @@ type InPlaceUpdateOptions struct {
 	Pod      *corev1.Pod
 	// for future extensions of pod update behavior
 	ExtensionAnnotations map[string]string
-	// ResourceUpdateRequired reports whether this update successfully issued a
-	// resource resize that must be observed in container status.
+	// ResourceUpdateRequired means resource realization still needs to be observed; it does not
+	// mean this call must write resources again.
 	ResourceUpdateRequired bool
 }
 
-type GeneratePatchBodyFunc func(opts InPlaceUpdateOptions) string
+type GeneratePatchBodyFunc func(opts InPlaceUpdateOptions) (string, error)
 
 type InPlaceUpdateControl struct {
 	client.Client
@@ -148,7 +251,7 @@ func NewInPlaceUpdateControl(c client.Client, patchFunc GeneratePatchBodyFunc) *
 	return control
 }
 
-func (c *InPlaceUpdateControl) generatePatchBody(opts InPlaceUpdateOptions) string {
+func (c *InPlaceUpdateControl) generatePatchBody(opts InPlaceUpdateOptions) (string, error) {
 	if c.generatePatchBodyFunc == nil {
 		return DefaultGeneratePatchBodyFunc(opts)
 	}
@@ -159,7 +262,7 @@ func (c *InPlaceUpdateControl) buildResizeContainers(opts InPlaceUpdateOptions) 
 	return DefaultBuildResizeContainers(opts)
 }
 
-func DefaultGeneratePatchBodyFunc(opts InPlaceUpdateOptions) string {
+func DefaultGeneratePatchBodyFunc(opts InPlaceUpdateOptions) (string, error) {
 	box, pod, revision, extensionAnnotations := opts.Box, opts.Pod, opts.Revision, opts.ExtensionAnnotations
 	state := &InPlaceUpdateState{
 		Revision:              revision,
@@ -177,10 +280,10 @@ func DefaultGeneratePatchBodyFunc(opts InPlaceUpdateOptions) string {
 		obj := box.Spec.Template.Spec.Containers[i]
 		originContainers[obj.Name] = obj
 	}
-	// container.name -> imageId
-	originStatus := map[string]string{}
+	// Container status records new image baselines and preserves unfinished observations of earlier image updates.
+	originStatus := map[string]corev1.ContainerStatus{}
 	for _, status := range pod.Status.ContainerStatuses {
-		originStatus[status.Name] = status.ImageID
+		originStatus[status.Name] = status
 	}
 
 	if box.Spec.Template != nil {
@@ -212,11 +315,18 @@ func DefaultGeneratePatchBodyFunc(opts InPlaceUpdateOptions) string {
 		patchContainer.Image = origin.Image
 		patchSpec.Containers = append(patchSpec.Containers, patchContainer)
 		state.UpdateImages = true
-		imageId := originStatus[container.Name]
-		state.LastContainerStatuses[container.Name] = InPlaceUpdateContainerStatus{ImageID: imageId}
+		state.LastContainerStatuses[container.Name] = InPlaceUpdateContainerStatus{
+			ImageID:     originStatus[container.Name].ImageID,
+			TargetImage: origin.Image,
+		}
 	}
 	annotationsPatch := map[string]string{}
 	if state.UpdateImages || state.UpdateResources {
+		previous, err := GetPodInPlaceUpdateState(pod)
+		if err != nil {
+			return "", err
+		}
+		retainPendingUpdateObservations(state, previous, pod, originStatus)
 		annotationsPatch[PodAnnotationInPlaceUpdateStateKey] = utils.DumpJson(state)
 	}
 	for k, v := range extensionAnnotations {
@@ -236,7 +346,7 @@ func DefaultGeneratePatchBodyFunc(opts InPlaceUpdateOptions) string {
 	}
 
 	if len(labelsPatch) == 0 && len(annotationsPatch) == 0 && len(patchSpec.Containers) == 0 {
-		return ""
+		return "", nil
 	}
 	metadataPatch := map[string]any{}
 	if len(labelsPatch) > 0 {
@@ -253,7 +363,29 @@ func DefaultGeneratePatchBodyFunc(opts InPlaceUpdateOptions) string {
 			"containers": patchSpec.Containers,
 		}
 	}
-	return utils.DumpJson(patch)
+	return utils.DumpJson(patch), nil
+}
+
+// A new target replaces only observations rewritten in this round; retain other unapplied changes in the new state.
+func retainPendingUpdateObservations(state, previous *InPlaceUpdateState, pod *corev1.Pod, originStatus map[string]corev1.ContainerStatus) {
+	if previous == nil {
+		return
+	}
+	if previous.UpdateResources && !isPodResourceResizeCompleted(pod) {
+		state.UpdateResources = true
+	}
+	if previous.UpdateImages {
+		for name, before := range previous.LastContainerStatuses {
+			if _, replaced := state.LastContainerStatuses[name]; replaced {
+				continue
+			}
+			current, found := originStatus[name]
+			if !found || !isContainerImageUpdateCompleted(current, before) {
+				state.LastContainerStatuses[name] = before
+				state.UpdateImages = true
+			}
+		}
+	}
 }
 
 // buildContainerResourcesMap builds a map from template containers.
@@ -302,26 +434,19 @@ func DefaultBuildResizeContainers(opts InPlaceUpdateOptions) []corev1.Container 
 	return resizeContainers
 }
 
-// buildResourcePatch converts desired resize containers into a strategic merge patch
-// used by both the pods/resize subresource and the direct pod patch fallback.
-func buildResourcePatch(resizeContainers []corev1.Container) string {
-	type containerPatch struct {
-		Name      string                      `json:"name"`
-		Resources corev1.ResourceRequirements `json:"resources"`
-	}
-	var containers []containerPatch
+// Resource writes carry only the target resources, not the other required fields of Container.
+func resourceContainersPatch(resizeContainers []corev1.Container) []map[string]any {
+	containers := make([]map[string]any, 0, len(resizeContainers))
 	for _, c := range resizeContainers {
-		containers = append(containers, containerPatch{
-			Name:      c.Name,
-			Resources: c.Resources,
-		})
+		// Encode only the resource fields, to avoid the required image field of Container leaking
+		// into the resize request.
+		containers = append(containers, map[string]any{"name": c.Name, "resources": c.Resources})
 	}
-	patch := map[string]any{
-		"spec": map[string]any{
-			"containers": containers,
-		},
-	}
-	return utils.DumpJson(patch)
+	return containers
+}
+
+func buildResourcePatch(resizeContainers []corev1.Container) string {
+	return utils.DumpJson(map[string]any{"spec": map[string]any{"containers": resourceContainersPatch(resizeContainers)}})
 }
 
 // CheckResizeQoSChange checks if applying the sandbox template resources to the pod
@@ -334,10 +459,10 @@ func CheckResizeQoSChange(box *agentsv1alpha1.Sandbox, pod *corev1.Pod) (orig, u
 	orig = computeQoSClass(pod)
 
 	afterPod := pod.DeepCopy()
-	templateContainers := buildContainerResourcesMap(box.Spec.Template.Spec.Containers)
+	changes := buildContainerResourcesMap(box.Spec.Template.Spec.Containers)
 	for i := range afterPod.Spec.Containers {
-		if tmpl, ok := templateContainers[afterPod.Spec.Containers[i].Name]; ok {
-			afterPod.Spec.Containers[i].Resources = tmpl.Resources
+		if change, ok := changes[afterPod.Spec.Containers[i].Name]; ok {
+			afterPod.Spec.Containers[i].Resources = change.Resources
 		}
 	}
 	updated = computeQoSClass(afterPod)
@@ -474,7 +599,10 @@ func computeQoSClass(pod *corev1.Pod) corev1.PodQOSClass {
 	return corev1.PodQOSBurstable
 }
 
-func (c *InPlaceUpdateControl) Update(ctx context.Context, opts InPlaceUpdateOptions) (bool, error) {
+// Update delivers the target to the pod and returns the pod as last written, so
+// the caller can observe completion against what was actually delivered. It
+// returns nil when nothing needed writing.
+func (c *InPlaceUpdateControl) Update(ctx context.Context, opts InPlaceUpdateOptions) (*corev1.Pod, error) {
 	box, pod, revision := opts.Box, opts.Pod, opts.Revision
 	logger := logf.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
 
@@ -494,6 +622,8 @@ func (c *InPlaceUpdateControl) Update(ctx context.Context, opts InPlaceUpdateOpt
 	// error is returned before any image/metadata patch so the pod keeps its
 	// consistent old spec, and callers fail fast on the terminal error instead
 	// of retrying the rejected resize forever.
+	// A successful write does not mean the target has taken effect; completion
+	// is observed by IsInplaceUpdateCompleted.
 
 	// Step 1: perform resize (resource adjustment)
 	resizeContainers := c.buildResizeContainers(InPlaceUpdateOptions{
@@ -523,27 +653,31 @@ func (c *InPlaceUpdateControl) Update(ctx context.Context, opts InPlaceUpdateOpt
 			logger.V(5).Info("inplace update pod resize conflict, retrying with latest resourceVersion", "resourceVersion", current.ResourceVersion)
 			return err
 		}); err != nil {
-			return false, err
+			return nil, err
 		}
 	}
 
 	// Step 2: perform patch (image + metadata finalization)
 	patchOpts := opts
 	patchOpts.Pod = current
-	patchOpts.ResourceUpdateRequired = resourceUpdateRequired
-	patchBody := c.generatePatchBody(patchOpts)
+	// After a successful resize but a failed state write, retries have no resource write diff; restore resource observation nonetheless.
+	patchOpts.ResourceUpdateRequired = resourceUpdateRequired || hasPendingResourceResize(current)
+	patchBody, err := c.generatePatchBody(patchOpts)
+	if err != nil {
+		return nil, err
+	}
 	if patchBody != "" {
 		if err := c.Patch(ctx, current, client.RawPatch(types.StrategicMergePatchType, []byte(patchBody))); err != nil {
 			logger.Error(err, "inplace update pod patch failed")
-			return false, err
+			return nil, err
 		}
 	}
 
 	if patchBody == "" && len(resizeContainers) == 0 {
-		return false, nil
+		return nil, nil
 	}
 	logger.Info("inplace update pod success", "revision", revision, "patchBody", patchBody, "hasResizeContainers", len(resizeContainers) > 0)
-	return true, nil
+	return current, nil
 }
 
 // Causes attached by the PodResizeValidator admission plugin (K8s >= 1.36) to
@@ -558,9 +692,7 @@ const (
 // isResizeAdmissionRejection reports whether err is a synchronous terminal
 // rejection of an infeasible resize by the PodResizeValidator admission plugin
 // (K8s >= 1.36): a Forbidden error carrying a NodeCapacity or
-// UnsupportedPlatform status cause. Transient Forbidden rejections from the
-// same plugin, e.g. "not yet ready to handle request" while its node informer
-// is still syncing, carry no such cause and must be retried by the caller.
+// UnsupportedPlatform status cause.
 func isResizeAdmissionRejection(err error) bool {
 	var statusErr *apierrors.StatusError
 	if !errors.As(err, &statusErr) || statusErr.ErrStatus.Reason != metav1.StatusReasonForbidden {
@@ -598,12 +730,13 @@ func (c *InPlaceUpdateControl) resizeContainers(ctx context.Context, logger klog
 		case isResizeAdmissionRejection(err):
 			// K8s >= 1.36: the PodResizeValidator admission plugin rejects an infeasible
 			// resize synchronously, before the kubelet is involved, so no infeasibility
-			// signal is ever written to the pod status and returning the raw error would
-			// make the reconcile retry forever. The direct spec patch is not a fallback
+			// signal is ever written to the pod status. The direct spec patch is not a fallback
 			// here: from K8s 1.33 the API server only accepts resource changes through
 			// the subresource, so the rejection is terminal.
 			logger.Error(err, "inplace update pod resize rejected as infeasible via resize subresource patch")
 			return &ResizeInfeasibleError{Err: err}
+		case apierrors.IsForbidden(err):
+			return NewError(InplaceUpdateRetryable, "", err)
 		default:
 			logger.Error(err, "inplace update pod resize failed via resize subresource patch")
 			return err
@@ -616,69 +749,85 @@ func (c *InPlaceUpdateControl) resizeContainers(ctx context.Context, logger klog
 func (c *InPlaceUpdateControl) patchPodResources(ctx context.Context, logger klog.Logger, pod *corev1.Pod, resizeContainers []corev1.Container) error {
 	resourcePatch := buildResourcePatch(resizeContainers)
 	if err := c.Patch(ctx, pod, client.RawPatch(types.StrategicMergePatchType, []byte(resourcePatch))); err != nil {
-		if apierrors.IsConflict(err) {
-			logger.Error(err, "direct resource patch conflicted")
-			return err
+		// Only a permanent rejection means the cluster cannot resize in place;
+		// conflicts and transient failures are returned as-is for retry.
+		if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) ||
+			apierrors.IsBadRequest(err) || apierrors.IsMethodNotSupported(err) {
+			logger.Error(err, "direct resource patch rejected, in-place resize not supported")
+			return &ResizeNotSupportedError{Err: err}
 		}
-		logger.Error(err, "direct resource patch failed, in-place resize not supported")
-		return &ResizeNotSupportedError{Err: err}
+		logger.Error(err, "direct resource patch failed")
+		return err
 	}
 	logger.Info("inplace update pod resize succeeded via direct resource patch (K8s < 1.33)")
 	return nil
 }
 
-// IsInplaceUpdateCompleted checks whether an in-place update has finished.
-// Returns (true, nil) when all changes are applied.
-// Returns (false, nil) when the update is still in progress.
-// Returns (false, err) when a terminal failure is detected (e.g., resize infeasible)
-// and the caller should fail fast instead of retrying.
-func IsInplaceUpdateCompleted(ctx context.Context, pod *corev1.Pod) (bool, error) {
+// IsInplaceUpdateCompleted checks whether an in-place update has completed
+// using the caller-parsed state. A missing state is complete; Ready remains an
+// adapter responsibility.
+func IsInplaceUpdateCompleted(ctx context.Context, pod *corev1.Pod, state *InPlaceUpdateState) (bool, error) {
 	logger := logf.FromContext(ctx).WithValues("pod", klog.KObj(pod))
 
-	state, err := GetPodInPlaceUpdateState(pod)
-	if state == nil || err != nil {
+	// State may be nil for new pods already at the target revision or metadata-only
+	// updates without prior in-place state. No image or resource update needs to be
+	// observed; this does not imply Pod Ready. Annotation parse errors are handled
+	// by the caller before checking completion.
+	if state == nil {
 		return true, nil
 	}
-	if state.UpdateImages {
-		if !isPodImageUpdateCompleted(pod, state) {
-			logger.Info("pod container image inplace update is not completed yet")
-			return false, nil
-		}
+	if state.UpdateImages && !isPodImageUpdateCompleted(pod, state) {
+		logger.Info("pod container image inplace update is not completed yet")
+		return false, nil
 	}
-	if state.UpdateResources {
-		if !isPodResourceResizeCompleted(pod) {
-			if terminalErr := checkPodResizeInfeasible(pod); terminalErr != nil {
-				return false, terminalErr
-			}
-			logger.Info("pod resize resources are not applied yet")
-			return false, nil
+	if state.UpdateResources && !isPodResourceResizeCompleted(pod) {
+		if terminalErr := checkPodResizeInfeasible(pod); terminalErr != nil {
+			return false, terminalErr
 		}
+		logger.Info("pod resize resources are not applied yet")
+		return false, nil
 	}
 	return true, nil
 }
 
-// isPodImageUpdateCompleted checks whether image updates have been applied by comparing
-// each container's current ImageID against the ImageID recorded before the update.
-// Returns true if all containers have a new (different) ImageID.
 func isPodImageUpdateCompleted(pod *corev1.Pod, state *InPlaceUpdateState) bool {
-	currentImageIDs := make(map[string]string, len(pod.Status.ContainerStatuses))
+	statuses := make(map[string]corev1.ContainerStatus, len(pod.Status.ContainerStatuses))
 	for _, status := range pod.Status.ContainerStatuses {
-		currentImageIDs[status.Name] = status.ImageID
+		statuses[status.Name] = status
 	}
-	for name, lastStatus := range state.LastContainerStatuses {
-		if curID, ok := currentImageIDs[name]; !ok || curID == lastStatus.ImageID {
+	for name, previous := range state.LastContainerStatuses {
+		current, ok := statuses[name]
+		if !ok || !isContainerImageUpdateCompleted(current, previous) {
 			return false
 		}
 	}
 	return true
 }
 
+func isContainerImageUpdateCompleted(current corev1.ContainerStatus, previous InPlaceUpdateContainerStatus) bool {
+	if previous.TargetImage != "" {
+		return current.State.Running != nil && sameImageReference(current.Image, previous.TargetImage)
+	}
+	return current.ImageID != previous.ImageID
+}
+
+func sameImageReference(a, b string) bool {
+	if a == b {
+		return true
+	}
+	first, err := reference.ParseNormalizedNamed(a)
+	if err != nil {
+		return false
+	}
+	second, err := reference.ParseNormalizedNamed(b)
+	return err == nil && reference.TagNameOnly(first).String() == reference.TagNameOnly(second).String()
+}
+
 // isPodResourceResizeCompleted checks whether the in-place resource resize has been
 // fully applied by the kubelet. It compares each container's spec resources against
 // the actual resources reported in status.containerStatuses[].resources, returning
-// true only when all containers' status resources match their spec.
+// true only when all containers' status resources cover their spec.
 func isPodResourceResizeCompleted(pod *corev1.Pod) bool {
-	// container name -> container status
 	statusMap := make(map[string]*corev1.ContainerStatus, len(pod.Status.ContainerStatuses))
 	for i := range pod.Status.ContainerStatuses {
 		statusMap[pod.Status.ContainerStatuses[i].Name] = &pod.Status.ContainerStatuses[i]
@@ -686,22 +835,41 @@ func isPodResourceResizeCompleted(pod *corev1.Pod) bool {
 	for i := range pod.Spec.Containers {
 		c := &pod.Spec.Containers[i]
 		status, ok := statusMap[c.Name]
-		if !ok || status.Resources == nil {
-			return false
-		}
-		if !IsResourceSatisfied(c.Resources, *status.Resources) {
+		if !ok || status.Resources == nil || !IsResourceSatisfied(c.Resources, *status.Resources) {
 			return false
 		}
 	}
 	return true
 }
 
-// checkPodResizeInfeasible inspects the pod's resize-related conditions and
-// the (deprecated) Resize status field to detect terminal resize failures.
-// It returns a non-nil error describing the failure when:
-//   - PodResizePending condition is True with reason Infeasible or Deferred
-//   - PodResizeInProgress condition is True with reason Error
-//   - pod.Status.Resize is Infeasible or Deferred (deprecated field, kept for compat)
+// hasPendingResourceResize restores resource observation from kubelet status when state is missing.
+// Missing Resources alone does not imply a resize; avoid blocking metadata-only updates when resource status reporting is unsupported.
+func hasPendingResourceResize(pod *corev1.Pod) bool {
+	if isPodResourceResizeCompleted(pod) {
+		return false
+	}
+	if pod.Status.Resize != "" {
+		return true
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Status == corev1.ConditionTrue && (cond.Type == corev1.PodResizePending || cond.Type == corev1.PodResizeInProgress) {
+			return true
+		}
+	}
+	for _, container := range pod.Spec.Containers {
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.Name != container.Name {
+				continue
+			}
+			if status.Resources != nil && !IsResourceSatisfied(container.Resources, *status.Resources) {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
 func checkPodResizeInfeasible(pod *corev1.Pod) error {
 	for _, cond := range pod.Status.Conditions {
 		if cond.Status != corev1.ConditionTrue {
@@ -710,29 +878,24 @@ func checkPodResizeInfeasible(pod *corev1.Pod) error {
 		switch cond.Type {
 		case corev1.PodResizePending:
 			if cond.Reason == corev1.PodReasonInfeasible {
-				return fmt.Errorf("pod resize is infeasible: %s", cond.Message)
+				return NewError(InplaceUpdateRejected, fmt.Sprintf("pod resize is infeasible: %s", cond.Message), nil)
 			}
 			if cond.Reason == corev1.PodReasonDeferred {
-				// Deferred means the resize fits the node in theory but cannot
-				// be granted right now (e.g. other pods are consuming the
-				// resources). For sandbox workloads we treat this as a terminal
-				// failure so the caller can react quickly (reschedule, alert,
-				// etc.) instead of waiting indefinitely for resources to free up.
-				return fmt.Errorf("pod resize is deferred: %s", cond.Message)
+				return NewError(InplaceUpdateRejected, fmt.Sprintf("pod resize is deferred: %s", cond.Message), nil)
 			}
 		case corev1.PodResizeInProgress:
 			if cond.Reason == corev1.PodReasonError {
-				return fmt.Errorf("pod resize error: %s", cond.Message)
+				return NewError(InplaceUpdateRejected, fmt.Sprintf("pod resize error: %s", cond.Message), nil)
 			}
 		}
 	}
-	// Fallback compatibility check for older clusters (K8s 1.27-1.32) that
-	// still rely on the deprecated pod.Status.Resize field.
+	// Fallback compatibility check for older clusters (K8s 1.27-1.32) that still rely on the
+	// deprecated pod.Status.Resize field.
 	if pod.Status.Resize == corev1.PodResizeStatusInfeasible {
-		return fmt.Errorf("pod resize is infeasible (status.resize)")
+		return NewError(InplaceUpdateRejected, "pod resize is infeasible (status.resize)", nil)
 	}
 	if pod.Status.Resize == corev1.PodResizeStatusDeferred {
-		return fmt.Errorf("pod resize is deferred (status.resize)")
+		return NewError(InplaceUpdateRejected, "pod resize is deferred (status.resize)", nil)
 	}
 	return nil
 }

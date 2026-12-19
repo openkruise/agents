@@ -210,7 +210,7 @@ func TestNewSandboxWaitReadyTask_PodCreateFailed_ReturnsError(t *testing.T) {
 	assert.Contains(t, err.Error(), "ResourceQuotaExceeded: quota exhausted")
 }
 
-func TestNewSandboxWaitReadyTask_UnsupportedResize_ReturnsReadyWhenSandboxUsable(t *testing.T) {
+func TestNewSandboxWaitReadyTask_UnsupportedResize_ReturnsError(t *testing.T) {
 	sbx := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sbx-wait-3", Generation: 1},
 		Status: agentsv1alpha1.SandboxStatus{
@@ -219,15 +219,19 @@ func TestNewSandboxWaitReadyTask_UnsupportedResize_ReturnsReadyWhenSandboxUsable
 			PodInfo:            agentsv1alpha1.PodInfo{PodIP: "10.0.0.3"},
 			Conditions: []metav1.Condition{
 				{
-					Type:   string(agentsv1alpha1.SandboxConditionReady),
-					Status: metav1.ConditionTrue,
-					Reason: agentsv1alpha1.SandboxReadyReasonPodReady,
+					Type:    string(agentsv1alpha1.SandboxConditionReady),
+					Status:  metav1.ConditionFalse,
+					Reason:  agentsv1alpha1.SandboxReadyReasonUnsupportedResize,
+					Message: "in-place pod resize not supported",
 				},
 				{
 					Type:    string(agentsv1alpha1.SandboxConditionInplaceUpdate),
 					Status:  metav1.ConditionFalse,
 					Reason:  agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize,
 					Message: "in-place pod resize not supported",
+					// Claim delivery ignores the condition's observed generation
+					// but still checks the Sandbox status's observed generation.
+					ObservedGeneration: 1,
 				},
 			},
 		},
@@ -235,7 +239,76 @@ func TestNewSandboxWaitReadyTask_UnsupportedResize_ReturnsReadyWhenSandboxUsable
 	c, _, err := cachetest.NewTestCache(t, sbx)
 	require.NoError(t, err)
 	task := c.NewSandboxWaitReadyTask(context.Background(), sbx)
-	assert.NoError(t, task.Wait(100*time.Millisecond))
+	require.ErrorContains(t, task.Wait(100*time.Millisecond), "sandbox startup failed (reason=UnsupportedResize): in-place pod resize not supported")
+}
+
+func TestNewSandboxWaitReadyTask_InplaceGeneration(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		generation      int64
+		conditionStatus metav1.ConditionStatus
+		reason          string
+		upgrade         bool
+		staleStatus     bool
+		notReady        bool
+		wantError       string
+	}{
+		// The claim path pairs a rejected in-place update with a Ready reason of the
+		// same value, so the wait ends immediately with the real cause instead of timing out.
+		{name: "current rejected fails fast", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, notReady: true, wantError: "sandbox startup failed (reason=InplaceUpdateRejected): QoS rejected"},
+		{name: "previous rejected fails fast", generation: 1, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, notReady: true, wantError: "sandbox startup failed (reason=InplaceUpdateRejected): QoS rejected"},
+		// A legacy Failed reason does not gate Ready, so a ready Pod stays deliverable.
+		{name: "legacy failed with ready pod is deliverable", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed},
+		{name: "previous success is deliverable", generation: 1, conditionStatus: metav1.ConditionTrue, reason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
+		{name: "current update still waiting", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wantError: "timed out after"},
+		{name: "current success is deliverable", generation: 2, conditionStatus: metav1.ConditionTrue, reason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
+		// Both InplaceUpdateRejected and the legacy UnsupportedResize reason
+		// set Ready=False, so the wait fails immediately.
+		{name: "current unsupported resize fails fast", generation: 2, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize, notReady: true, wantError: "sandbox startup failed (reason=UnsupportedResize): QoS rejected"},
+		{name: "previous unsupported resize fails fast", generation: 1, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize, notReady: true, wantError: "sandbox startup failed (reason=UnsupportedResize): QoS rejected"},
+		{name: "unobserved sandbox still waits", generation: 2, conditionStatus: metav1.ConditionTrue, reason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, staleStatus: true, wantError: "timed out after"},
+		{name: "upgrade does not bypass inplace updating", generation: 1, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, upgrade: true, wantError: "timed out after"},
+		{name: "explicit upgrade ignores old claim failure", generation: 1, conditionStatus: metav1.ConditionFalse, reason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed, upgrade: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// The wait gates on Sandbox readiness; the InplaceUpdate condition only
+			// holds the wait while its reason is InplaceUpdating.
+			sbx := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "claim-generation", Generation: 2},
+				Status: agentsv1alpha1.SandboxStatus{
+					ObservedGeneration: 2, Phase: agentsv1alpha1.SandboxRunning,
+					PodInfo: agentsv1alpha1.PodInfo{PodIP: "10.0.0.1"},
+					Conditions: []metav1.Condition{
+						{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue, Reason: agentsv1alpha1.SandboxReadyReasonPodReady},
+						{Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: tt.conditionStatus, Reason: tt.reason, Message: "QoS rejected", ObservedGeneration: tt.generation},
+					},
+				},
+			}
+			if tt.staleStatus {
+				sbx.Status.ObservedGeneration--
+			}
+			if tt.notReady {
+				// Mirror the claim adapter, which writes Ready=False with the same
+				// reason and message as the rejected in-place update.
+				sbx.Status.Conditions[0] = metav1.Condition{
+					Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse,
+					Reason: tt.reason, Message: "QoS rejected",
+				}
+			}
+			if tt.upgrade {
+				sbx.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate}
+			}
+			c, _, err := cachetest.NewTestCache(t, sbx)
+			require.NoError(t, err)
+			task := c.NewSandboxWaitReadyTask(t.Context(), sbx)
+			err = task.Wait(100 * time.Millisecond)
+			if tt.wantError != "" {
+				require.ErrorContains(t, err, tt.wantError)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestNewCheckpointTask_Succeeded(t *testing.T) {

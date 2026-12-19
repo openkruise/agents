@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,7 +38,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/utils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
@@ -491,15 +494,53 @@ func TestCommonControl_EnsureSandboxRunning(t *testing.T) {
 }
 
 func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
+	enableProbeGate(t)
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = agentsv1alpha1.AddToScheme(scheme)
 
+	// Claim cases exercise the SandboxClaim delivery path (no UpgradePolicy).
+	// expectReason "" means no InplaceUpdate condition may be written. wait
+	// means the adapter reports done=false: EnsureSandboxUpdated must
+	// early-return, leaving Ready=False/InplaceUpdating, the stale ProbeValid
+	// verdict and PodInfo untouched. Delivery-blocking failures also return early.
+	// Immutable template mismatches and legacy Failed conditions resume the
+	// Running path: the stale probe verdict is dropped and Pod status is synced.
 	tests := []struct {
-		name    string
-		args    EnsureFuncArgs
-		wantErr bool
+		name             string
+		args             EnsureFuncArgs
+		wantErr          bool
+		claimKind        string
+		expectReason     string
+		expectReady      bool
+		wait             bool
+		expectEvent      string
+		priorReadyReason string
+		readyAfterPatch  corev1.ConditionStatus
 	}{
+		{name: "claim no-op reports success and resumes status sync", claimKind: "noop", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
+		{name: "claim metadata patches pod and reports success", claimKind: "metadata", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
+		{name: "claim metadata succeeds but written pod is no longer ready", claimKind: "metadata", readyAfterPatch: corev1.ConditionFalse, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
+		{name: "claim metadata succeeds and written pod becomes ready", claimKind: "metadata", readyAfterPatch: corev1.ConditionTrue, expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
+		{name: "claim resource downscale remains metadata-only when live resources cover it", claimKind: "qos-downscale", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
+		{name: "claim untracked pod fails and remains unready without requeue", claimKind: "untracked", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim corrupted state fails and remains unready without requeue", claimKind: "corrupted", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim immutable mismatch keeps a ready Pod deliverable", claimKind: "immutable", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim immutable mismatch waits for an unready Pod instead of failing fast", claimKind: "immutable", priorReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim terminal failure preserves unready status without re-evaluation", claimKind: "terminal", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected},
+		{name: "claim terminal unsupported resize preserves unready status without re-evaluation", claimKind: "terminal", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize},
+		{name: "claim recorded unsupported resize does not rewrite legacy readiness", claimKind: "terminal", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize},
+		{name: "claim previous success remains usable", claimKind: "terminal", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded},
+		{name: "claim legacy terminal failure is not re-evaluated and follows the pod", claimKind: "terminal", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonFailed},
+		{name: "claim recorded immutable mismatch is not re-evaluated for a matching revision", claimKind: "terminal", expectReady: true, expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch},
+		{name: "claim unsupported resize fails and remains unready", claimKind: "resize-unsupported", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim infeasible resize fails and remains unready", claimKind: "Infeasible", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim deferred resize fails and remains unready", claimKind: "Deferred", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, expectEvent: "InplaceUpdateFailed"},
+		{name: "claim image pending keeps readiness closed", claimKind: "image-pending", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wait: true},
+		{name: "claim delivered image with cleared terminal state closes stale readiness", claimKind: "delivered-image", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wait: true},
+		{name: "claim delivered resize with cleared terminal state closes stale readiness", claimKind: "delivered-resize", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wait: true},
+		{name: "claim completed old record accepts new target", claimKind: "old-complete", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wait: true},
+		{name: "claim pending old record accepts new target", claimKind: "old-pending", expectReason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wait: true},
 		{
 			name: "pod does not exist, should set failed phase",
 			args: EnsureFuncArgs{
@@ -635,19 +676,155 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.claimKind != "" {
+				pod := newRunningPod()
+				pod.UID = "claim-pod"
+				pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = "target"
+				box := newUpgradeTestSandbox(nil, nil)
+				box.Spec.UpgradePolicy = nil
+				box.Spec.Template.Spec = *pod.Spec.DeepCopy()
+				box.Generation = 2
+				status := &agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning, ObservedGeneration: 2, UpdateRevision: "target",
+					PodInfo: agentsv1alpha1.PodInfo{PodIP: pod.Status.PodIP},
+					Conditions: []metav1.Condition{
+						{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating},
+						{Type: string(agentsv1alpha1.SandboxConditionProbeValid), Status: metav1.ConditionFalse, Reason: "OldProbeConfig"},
+					},
+				}
+				switch tt.claimKind {
+				case "metadata":
+					pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = "old"
+					box.Spec.Template.Labels = map[string]string{"claim-metadata": "new"}
+					if tt.readyAfterPatch == corev1.ConditionTrue {
+						pod.Status.Conditions[0].Status = corev1.ConditionFalse
+					}
+				case "qos-downscale":
+					pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = "old"
+					pod.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("500m"),
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("500m"),
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+					}
+					box.Spec.Template.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")},
+						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+					}
+				case "untracked":
+					delete(pod.Labels, agentsv1alpha1.PodLabelTemplateHash)
+				case "corrupted":
+					pod.Annotations = map[string]string{inplaceupdate.PodAnnotationInPlaceUpdateStateKey: "{broken"}
+				case "resize-unsupported", "Infeasible", "Deferred":
+					pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}
+					box.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}
+					if tt.claimKind == "resize-unsupported" {
+						pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = "old"
+					} else {
+						pod.Status.ContainerStatuses[0].Resources = pod.Spec.Containers[0].Resources.DeepCopy()
+						pod.Spec.Containers[0].Resources = *box.Spec.Template.Spec.Containers[0].Resources.DeepCopy()
+						pod.Annotations = map[string]string{inplaceupdate.PodAnnotationInPlaceUpdateStateKey: `{"revision":"target","updateResources":true}`}
+						pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.PodResizePending, Status: corev1.ConditionTrue, Reason: tt.claimKind})
+					}
+				case "delivered-image", "delivered-resize":
+					// Simulate a delivered new target with the old terminal condition cleared but Ready still True from the previous round.
+					utils.SetSandboxCondition(status, metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue})
+					if tt.claimKind == "delivered-image" {
+						pod.Spec.Containers[0].Image = "test:v2"
+						box.Spec.Template.Spec.Containers[0].Image = "test:v2"
+						pod.Annotations = map[string]string{inplaceupdate.PodAnnotationInPlaceUpdateStateKey: `{"revision":"target","updateImages":true,"lastContainerStatuses":{"sandbox":{"imageID":"img-old","targetImage":"test:v2"}}}`}
+					} else {
+						pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}
+						box.Spec.Template.Spec.Containers[0].Resources = *pod.Spec.Containers[0].Resources.DeepCopy()
+						pod.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}}
+						pod.Annotations = map[string]string{inplaceupdate.PodAnnotationInPlaceUpdateStateKey: `{"revision":"target","updateResources":true}`}
+					}
+				case "image-pending", "old-complete", "old-pending":
+					pod.Annotations = map[string]string{inplaceupdate.PodAnnotationInPlaceUpdateStateKey: `{"revision":"old","updateImages":true,"lastContainerStatuses":{"sandbox":{"imageID":"img-old"}}}`}
+					if tt.claimKind != "image-pending" {
+						pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = "old"
+						box.Spec.Template.Spec.Containers[0].Image = "test:v2"
+					}
+					if tt.claimKind == "old-complete" {
+						pod.Status.ContainerStatuses[0].ImageID = "img-new"
+					}
+				}
+				if tt.claimKind == "terminal" {
+					box.Status.UpdateRevision = "target"
+					priorStatus := metav1.ConditionFalse
+					priorMessage := ""
+					if tt.expectReason == agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded {
+						priorStatus = metav1.ConditionTrue
+					}
+					if isRejectedReason(tt.expectReason) {
+						priorMessage = "previous update failed"
+						ready := metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: tt.expectReason, Message: priorMessage}
+						if tt.expectReady {
+							ready.Status, ready.Reason, ready.Message = metav1.ConditionTrue, agentsv1alpha1.SandboxReadyReasonPodReady, ""
+						}
+						utils.SetSandboxCondition(status, ready)
+					}
+					utils.SetSandboxCondition(status, metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: priorStatus, Reason: tt.expectReason, Message: priorMessage, ObservedGeneration: box.Generation})
+				}
+				_, immutable := revision.HashPodTemplate(box.Spec.Template)
+				box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = immutable
+				if tt.claimKind == "immutable" {
+					box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = "mismatched-baseline"
+					if tt.priorReadyReason != "" {
+						podReady := utils.GetPodCondition(&pod.Status, corev1.PodReady)
+						podReady.Status = corev1.ConditionFalse
+						podReady.Message = "containers with unready status: [sandbox]"
+						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						ready.Reason, ready.Message = tt.priorReadyReason, "previous update failed"
+					}
+				}
+				tt.args = EnsureFuncArgs{Pod: pod, Box: box, NewStatus: status}
+			} else if tt.args.Pod != nil {
+				// Status-sync cases observe a tracked Pod at the current revision.
+				tt.args.Pod.Labels = map[string]string{agentsv1alpha1.PodLabelTemplateHash: "current-revision"}
+				tt.args.NewStatus.UpdateRevision = "current-revision"
+			}
 			fc := fake.NewClientBuilder().WithScheme(scheme).Build()
 			// EnsureProbe resolves the pod's node to pick the probe delivery
 			// mechanism, so the node the table places the pod on must exist.
 			require.NoError(t, fc.Create(context.TODO(), realNode("node-1")))
+			if tt.claimKind == "resize-unsupported" {
+				fc = interceptor.NewClient(fc, interceptor.Funcs{
+					SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+						return apierrors.NewNotFound(corev1.Resource("pods/resize"), "test-sandbox")
+					},
+					Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+						return apierrors.NewForbidden(corev1.Resource("pods"), "test-sandbox", fmt.Errorf("resize disabled"))
+					},
+				})
+			}
 			if tt.args.Pod != nil {
 				err := fc.Create(context.TODO(), tt.args.Pod)
 				if err != nil {
 					t.Fatalf("create pod failed: %s", err.Error())
 				}
 			}
+			if tt.readyAfterPatch != "" {
+				fc = interceptor.NewClient(fc, interceptor.Funcs{
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if _, ok := obj.(*corev1.Pod); ok {
+							latest := &corev1.Pod{}
+							require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), latest))
+							latest.Status.Conditions[0].Status = tt.readyAfterPatch
+							latest.Status.PodIP = "10.0.0.2"
+							require.NoError(t, c.Status().Update(ctx, latest))
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				})
+			}
+			recorder := record.NewFakeRecorder(20)
 			control := &commonControl{
 				Client:               fc,
-				recorder:             record.NewFakeRecorder(10),
+				recorder:             recorder,
 				inplaceUpdateControl: inplaceupdate.NewInPlaceUpdateControl(fc, inplaceupdate.DefaultGeneratePatchBodyFunc),
 				podControl:           NewPodControl(fc, record.NewFakeRecorder(10), GeneratePodFromSandbox),
 				probeManager:         NewPodProbeManager(fc, record.NewFakeRecorder(10)),
@@ -660,6 +837,124 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 				return
 			}
 
+			if tt.claimKind != "" {
+				status := tt.args.NewStatus
+				if tt.claimKind == "resize-unsupported" {
+					update := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+					require.NotNil(t, update)
+					require.Equal(t, "cannot deliver in-place update: in-place pod resize not supported: pods \"test-sandbox\" is forbidden: resize disabled", update.Message)
+					require.True(t, isInplaceUpdateTerminal(status))
+				}
+				if tt.expectReason == "" {
+					require.Nil(t, utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
+					ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+					require.NotNil(t, ready)
+					if tt.expectReady {
+						require.Equal(t, metav1.ConditionTrue, ready.Status)
+					} else {
+						require.Equal(t, metav1.ConditionFalse, ready.Status)
+						require.Equal(t, agentsv1alpha1.SandboxReadyReasonInplaceUpdating, ready.Reason)
+					}
+				} else {
+					assertInplaceConditions(t, status, tt.expectReady, tt.expectReason)
+					if tt.claimKind == "immutable" {
+						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						require.Equal(t, agentsv1alpha1.SandboxReadyReasonPodReady, ready.Reason)
+						require.Empty(t, ready.Message)
+					}
+					if tt.expectReason == agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded {
+						update := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+						if tt.claimKind == "terminal" {
+							require.Empty(t, update.Message)
+						} else {
+							require.Equal(t, "in-place update completed successfully", update.Message)
+							// syncStatusFromPod derives Ready from the written Pod; Succeeded does not guarantee readiness.
+							ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+							if tt.expectReady {
+								require.Equal(t, agentsv1alpha1.SandboxReadyReasonPodReady, ready.Reason)
+							}
+							require.Empty(t, ready.Message)
+						}
+					}
+				}
+				// done=true resumes the Running path: EnsureProbe drops the stale
+				// ProbeValid verdict (no probes configured) and syncStatusFromPod
+				// fills PodInfo. An unfinished or delivery-blocking update returns
+				// early and leaves both untouched.
+				probe := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionProbeValid))
+				if tt.wait || isRejectedReason(tt.expectReason) {
+					require.NotNil(t, probe)
+					require.Equal(t, "OldProbeConfig", probe.Reason)
+					require.Empty(t, status.PodInfo.PodUID)
+				} else {
+					require.Nil(t, probe)
+					require.Equal(t, tt.args.Pod.UID, status.PodInfo.PodUID)
+					require.Equal(t, tt.args.Pod.Status.PodIP, status.SandboxIp)
+				}
+				var events []string
+				for drained := false; !drained; {
+					select {
+					case event := <-recorder.Events:
+						events = append(events, event)
+					default:
+						drained = true
+					}
+				}
+				if tt.expectEvent != "" {
+					require.Contains(t, strings.Join(events, "\n"), tt.expectEvent)
+				}
+				if tt.claimKind == "terminal" {
+					require.Empty(t, events)
+					if isRejectedReason(tt.expectReason) {
+						update := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+						require.Equal(t, "previous update failed", update.Message)
+					}
+					before := status.DeepCopy()
+					_, err := control.EnsureSandboxUpdated(t.Context(), tt.args)
+					require.NoError(t, err)
+					require.Equal(t, before, status)
+					require.Empty(t, recorder.Events)
+				}
+				storedPod := &corev1.Pod{}
+				require.NoError(t, fc.Get(t.Context(), client.ObjectKeyFromObject(tt.args.Pod), storedPod))
+				require.Equal(t, types.UID("claim-pod"), storedPod.UID)
+				if tt.readyAfterPatch != "" {
+					require.Equal(t, storedPod, tt.args.Pod, "subsequent Claim steps must use the written Pod")
+					require.Equal(t, tt.readyAfterPatch, utils.GetPodCondition(&tt.args.Pod.Status, corev1.PodReady).Status)
+					require.Equal(t, "10.0.0.2", status.SandboxIp)
+					require.Equal(t, "10.0.0.2", status.PodInfo.PodIP)
+				}
+				switch tt.claimKind {
+				case "metadata":
+					require.Equal(t, "new", storedPod.Labels["claim-metadata"])
+					require.Equal(t, "target", storedPod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+				case "qos-downscale":
+					request := storedPod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]
+					limit := storedPod.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU]
+					require.Equal(t, int64(500), request.MilliValue())
+					require.Equal(t, int64(500), limit.MilliValue())
+				case "old-complete", "old-pending":
+					// The latest template supersedes the earlier in-place target.
+					require.Equal(t, "target", storedPod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+					require.Equal(t, "test:v2", storedPod.Spec.Containers[0].Image)
+				}
+				// Only delivery-blocking failures end the readiness wait immediately.
+				// Otherwise, an unready Pod with no startup error waits until timeout.
+				produced := tt.args.Box.DeepCopy()
+				produced.Status = *status.DeepCopy()
+				cache, _, err := cachetest.NewTestCache(t, produced)
+				require.NoError(t, err)
+				err = cache.NewSandboxWaitReadyTask(t.Context(), produced).Wait(100 * time.Millisecond)
+				switch {
+				case tt.expectReady:
+					require.NoError(t, err)
+				case isRejectedReason(tt.expectReason):
+					require.ErrorContains(t, err, "sandbox startup failed (reason="+tt.expectReason+")")
+				default:
+					require.ErrorContains(t, err, "timed out after")
+				}
+				return
+			}
 			if tt.args.Pod == nil {
 				if tt.args.NewStatus.Phase != agentsv1alpha1.SandboxFailed {
 					t.Errorf("Expected sandbox phase to be Failed, got %v", tt.args.NewStatus.Phase)
@@ -679,6 +974,680 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 				}
 				if tt.args.NewStatus.PodInfo.NodeName != tt.args.Pod.Spec.NodeName {
 					t.Errorf("Expected PodInfo.NodeName to be %s, got %s", tt.args.Pod.Spec.NodeName, tt.args.NewStatus.PodInfo.NodeName)
+				}
+			}
+		})
+	}
+}
+
+// TestCommonControl_EnsureSandboxUpdated_InplaceRounds drives the SandboxClaim
+// in-place path through consecutive reconciles. Before each reconcile a step
+// may accept a new target the way calculateStatus does, let the kubelet act on
+// the Pod, and inject Pod write failures; the stored Pod is re-read every time
+// so each reconcile observes what the previous one delivered.
+func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
+	enableProbeGate(t)
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	const (
+		msgSucceeded   = "in-place update completed successfully"
+		msgWriteFailed = "cannot deliver in-place update: InternalError (HTTP 500)"
+		msgIncomplete  = "inplace update is incompleted"
+		msgImmutable   = "in-place update only supports changing container images, resources and template metadata"
+	)
+	readySince := metav1.NewTime(time.Unix(1000, 0))
+
+	burstable := func(cpu string) corev1.ResourceRequirements {
+		return corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu), corev1.ResourceMemory: resource.MustParse("128Mi")},
+			Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("256Mi")},
+		}
+	}
+	guaranteed := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("256Mi")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("256Mi")},
+	}
+
+	// Template changes accepted as a new target.
+	setLabel := func(key, value string) func(*corev1.PodTemplateSpec) {
+		return func(tpl *corev1.PodTemplateSpec) {
+			if tpl.Labels == nil {
+				tpl.Labels = map[string]string{}
+			}
+			tpl.Labels[key] = value
+		}
+	}
+	setImage := func(image string) func(*corev1.PodTemplateSpec) {
+		return func(tpl *corev1.PodTemplateSpec) { tpl.Spec.Containers[0].Image = image }
+	}
+	setResources := func(res corev1.ResourceRequirements) func(*corev1.PodTemplateSpec) {
+		return func(tpl *corev1.PodTemplateSpec) { tpl.Spec.Containers[0].Resources = *res.DeepCopy() }
+	}
+	setCommand := func(cmd ...string) func(*corev1.PodTemplateSpec) {
+		return func(tpl *corev1.PodTemplateSpec) { tpl.Spec.Containers[0].Command = cmd }
+	}
+	targets := func(fns ...func(*corev1.PodTemplateSpec)) func(*corev1.PodTemplateSpec) {
+		return func(tpl *corev1.PodTemplateSpec) {
+			for _, fn := range fns {
+				fn(tpl)
+			}
+		}
+	}
+
+	// Kubelet actions written through the Pod status subresource.
+	runImage := func(image, imageID string) func(*corev1.Pod) {
+		return func(pod *corev1.Pod) {
+			cs := &pod.Status.ContainerStatuses[0]
+			cs.Image, cs.ImageID = image, imageID
+			cs.State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+		}
+	}
+	waitImage := func(image, reason string) func(*corev1.Pod) {
+		return func(pod *corev1.Pod) {
+			cs := &pod.Status.ContainerStatuses[0]
+			cs.Image = image
+			cs.State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: "pulling " + image}}
+		}
+	}
+	applyResources := func(pod *corev1.Pod) {
+		pod.Status.ContainerStatuses[0].Resources = pod.Spec.Containers[0].Resources.DeepCopy()
+	}
+	resizePending := func(reason, message string) func(*corev1.Pod) {
+		return func(pod *corev1.Pod) {
+			pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+				Type: corev1.PodResizePending, Status: corev1.ConditionTrue, Reason: reason, Message: message,
+			})
+		}
+	}
+	podReady := func(ready bool) func(*corev1.Pod) {
+		return func(pod *corev1.Pod) {
+			cond := utils.GetPodCondition(&pod.Status, corev1.PodReady)
+			cond.Status, cond.Message = corev1.ConditionTrue, ""
+			if !ready {
+				cond.Status, cond.Message = corev1.ConditionFalse, "containers with unready status: [sandbox]"
+			}
+			cond.LastTransitionTime = metav1.NewTime(time.Unix(2000, 0))
+		}
+	}
+	kubelet := func(fns ...func(*corev1.Pod)) func(*corev1.Pod) {
+		return func(pod *corev1.Pod) {
+			for _, fn := range fns {
+				fn(pod)
+			}
+		}
+	}
+
+	podState := func(t *testing.T, pod *corev1.Pod) *inplaceupdate.InPlaceUpdateState {
+		t.Helper()
+		state, err := inplaceupdate.GetPodInPlaceUpdateState(pod)
+		require.NoError(t, err)
+		return state
+	}
+	requestCPU := func(pod *corev1.Pod) int64 {
+		q := pod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]
+		return q.MilliValue()
+	}
+
+	type step struct {
+		name    string
+		target  func(*corev1.PodTemplateSpec)
+		kubelet func(*corev1.Pod)
+		// fault is "patch" for the metadata/image Pod patch or "resize" for the
+		// pods/resize subresource; the write fails with HTTP 500.
+		fault           string
+		wantErr         bool
+		wantUpdate      string
+		wantMessage     string
+		wantReady       metav1.ConditionStatus
+		wantReadyReason string
+		wantEvent       bool
+		// wantUnchanged requires the reconcile to leave the status untouched.
+		wantUnchanged bool
+		check         func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus)
+	}
+	cases := []struct {
+		name  string
+		steps []step
+	}{
+		{
+			name: "metadata-only change keeps Ready true",
+			steps: []step{
+				{
+					name: "label delivered", target: setLabel("tier", "gold"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, "gold", pod.Labels["tier"])
+						require.Equal(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+						require.Nil(t, podState(t, pod))
+						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						require.True(t, ready.LastTransitionTime.Equal(&readySince), "Ready must not transition")
+					},
+				},
+				{
+					name:       "repeated reconcile is a no-op",
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+					wantUnchanged: true,
+				},
+			},
+		},
+		{
+			name: "metadata-only write failure closes Ready until a retry succeeds",
+			steps: []step{
+				{
+					name: "patch fails", target: setLabel("tier", "gold"), fault: "patch", wantErr: true,
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wantMessage: msgWriteFailed,
+					wantReady: metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					wantEvent: true,
+					check: func(t *testing.T, pod *corev1.Pod, _ *agentsv1alpha1.SandboxStatus) {
+						require.Empty(t, pod.Labels["tier"])
+					},
+				},
+				{
+					name: "same failure is neither rewritten nor reported again", fault: "patch", wantErr: true,
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wantMessage: msgWriteFailed,
+					wantReady: metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					wantUnchanged: true,
+				},
+				{
+					name:       "retry delivers and reopens Ready",
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, "gold", pod.Labels["tier"])
+						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						require.True(t, ready.LastTransitionTime.Equal(&readySince), "Ready follows the Pod transition time")
+					},
+				},
+			},
+		},
+		{
+			name: "metadata-only change on an unready Pod follows Pod readiness",
+			steps: []step{
+				{
+					name: "delivered while Pod unready", target: setLabel("tier", "gold"), kubelet: podReady(false),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+				{
+					name: "Pod becomes ready", kubelet: podReady(true),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "metadata-only target keeps an unfinished resize in progress",
+			steps: []step{
+				{
+					name: "resize delivered", target: setResources(burstable("200m")),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "label target before kubelet applies resize", target: setLabel("tier", "gold"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, "gold", pod.Labels["tier"])
+						require.Equal(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+						require.True(t, podState(t, pod).UpdateResources, "metadata-only write keeps the earlier resize observation")
+					},
+				},
+				{
+					name: "kubelet applies resize", kubelet: applyResources,
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "image update waits for the new container and then Pod readiness",
+			steps: []step{
+				{
+					name: "image delivered", target: setImage("test:v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, "test:v2", pod.Spec.Containers[0].Image)
+						require.Equal(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+						state := podState(t, pod)
+						require.True(t, state.UpdateImages)
+						require.Equal(t, inplaceupdate.InPlaceUpdateContainerStatus{ImageID: "img-old", TargetImage: "test:v2"}, state.LastContainerStatuses["sandbox"])
+					},
+				},
+				{
+					name: "image pull back-off stays in progress silently", kubelet: kubelet(waitImage("test:v2", "ImagePullBackOff"), podReady(false)),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					wantUnchanged: true,
+				},
+				{
+					name: "new container runs but Pod is not ready", kubelet: runImage("test:v2", "img-v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					check: func(t *testing.T, _ *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
+						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						require.Equal(t, msgIncomplete, ready.Message)
+					},
+				},
+				{
+					name: "Pod becomes ready", kubelet: podReady(true),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "image write failure is retried",
+			steps: []step{
+				{
+					name: "patch fails", target: setImage("test:v2"), fault: "patch", wantErr: true,
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wantMessage: msgWriteFailed,
+					wantReady: metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					wantEvent: true,
+					check: func(t *testing.T, pod *corev1.Pod, _ *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, "test:v1", pod.Spec.Containers[0].Image)
+					},
+				},
+				{
+					name:       "retry delivers the image",
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					check: func(t *testing.T, pod *corev1.Pod, _ *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, "test:v2", pod.Spec.Containers[0].Image)
+					},
+				},
+				{
+					name: "new container runs", kubelet: runImage("test:v2", "img-v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "immutable mismatch rejects the entire target without gating Ready",
+			steps: []step{
+				{
+					name: "command change rejected", target: targets(setImage("test:v2"), setResources(burstable("200m")), setCommand("sleep", "inf")),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, wantMessage: msgImmutable,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+					wantEvent: true,
+					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, "test:v1", pod.Spec.Containers[0].Image)
+						require.Equal(t, int64(100), requestCPU(pod))
+						require.Empty(t, pod.Spec.Containers[0].Command)
+						require.NotEqual(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+						require.Equal(t, pod.UID, status.PodInfo.PodUID)
+						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						require.True(t, ready.LastTransitionTime.Equal(&readySince), "Ready must not transition")
+					},
+				},
+				{
+					name: "existing Pod becomes unready", kubelet: podReady(false),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, wantMessage: msgImmutable,
+					wantReady: metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+				{
+					name: "existing Pod recovers while the target is still rejected", kubelet: podReady(true),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, wantMessage: msgImmutable,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+				{
+					name: "new target reports the same rejection again", target: setLabel("tier", "gold"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonImmutableTemplateMismatch, wantMessage: msgImmutable,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+					wantEvent: true,
+				},
+				{
+					name: "target corrected to an image-only change", target: targets(setCommand(), setResources(burstable("100m"))),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "new container runs", kubelet: runImage("test:v2", "img-v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "resource update waits for the kubelet to apply the resize",
+			steps: []step{
+				{
+					name: "resize delivered", target: setResources(burstable("200m")),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, int64(200), requestCPU(pod))
+						require.Equal(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+						state := podState(t, pod)
+						require.True(t, state.UpdateResources)
+						require.False(t, state.UpdateImages)
+					},
+				},
+				{
+					name: "kubelet applies resize", kubelet: applyResources,
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "infeasible resize fails terminally",
+			steps: []step{
+				{
+					name: "resize delivered", target: setResources(burstable("200m")),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "kubelet reports infeasible", kubelet: resizePending(corev1.PodReasonInfeasible, "Node didn't have enough capacity"),
+					wantUpdate:  agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
+					wantMessage: "pod resize is infeasible: Node didn't have enough capacity",
+					wantReady:   metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected,
+					wantEvent: true,
+				},
+				{
+					name:        "terminal failure is not re-evaluated",
+					wantUpdate:  agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
+					wantMessage: "pod resize is infeasible: Node didn't have enough capacity",
+					wantReady:   metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected,
+					wantUnchanged: true,
+				},
+			},
+		},
+		{
+			name: "resize write failure is retried",
+			steps: []step{
+				{
+					name: "resize fails", target: setResources(burstable("200m")), fault: "resize", wantErr: true,
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, wantMessage: msgWriteFailed,
+					wantReady: metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					wantEvent: true,
+					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, int64(100), requestCPU(pod))
+						require.NotEqual(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+					},
+				},
+				{
+					name:       "retry delivers the resize",
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					check: func(t *testing.T, pod *corev1.Pod, _ *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, int64(200), requestCPU(pod))
+					},
+				},
+				{
+					name: "kubelet applies resize", kubelet: applyResources,
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "QoS changing resize is rejected until a compatible target arrives",
+			steps: []step{
+				{
+					name: "Guaranteed target rejected", target: setResources(guaranteed),
+					wantUpdate:  agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
+					wantMessage: "resource resize would change QoS class from Burstable to Guaranteed, resize rejected",
+					wantReady:   metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected,
+					wantEvent: true,
+					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, int64(100), requestCPU(pod))
+						require.NotEqual(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+					},
+				},
+				{
+					name: "Burstable target delivered", target: setResources(burstable("200m")),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "kubelet applies resize", kubelet: applyResources,
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "image and resource update completes only when both are observed",
+			steps: []step{
+				{
+					name: "image and resize delivered", target: targets(setImage("test:v2"), setResources(burstable("200m"))),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					check: func(t *testing.T, pod *corev1.Pod, _ *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, "test:v2", pod.Spec.Containers[0].Image)
+						require.Equal(t, int64(200), requestCPU(pod))
+						state := podState(t, pod)
+						require.True(t, state.UpdateImages)
+						require.True(t, state.UpdateResources)
+					},
+				},
+				{
+					name: "resize applied but old container still runs", kubelet: applyResources,
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					wantUnchanged: true,
+				},
+				{
+					name: "new container runs", kubelet: runImage("test:v2", "img-v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "newer image target supersedes an unfinished image update",
+			steps: []step{
+				{
+					name: "v2 delivered", target: setImage("test:v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "v3 delivered before v2 runs", target: setImage("test:v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, "test:v3", pod.Spec.Containers[0].Image)
+						require.Equal(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+						require.Equal(t, "test:v3", podState(t, pod).LastContainerStatuses["sandbox"].TargetImage)
+					},
+				},
+				{
+					name: "superseded v2 container does not complete the round", kubelet: runImage("test:v2", "img-v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					wantUnchanged: true,
+				},
+				{
+					name: "v3 container runs", kubelet: runImage("test:v3", "img-v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "new target after a completed round closes Ready again",
+			steps: []step{
+				{
+					name: "v2 delivered", target: setImage("test:v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "v2 container runs", kubelet: runImage("test:v2", "img-v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+				{
+					name: "v3 delivered", target: setImage("test:v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					check: func(t *testing.T, pod *corev1.Pod, _ *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, inplaceupdate.InPlaceUpdateContainerStatus{ImageID: "img-v2", TargetImage: "test:v3"}, podState(t, pod).LastContainerStatuses["sandbox"])
+					},
+				},
+				{
+					name: "v3 container runs", kubelet: runImage("test:v3", "img-v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "rollback to the running image completes immediately",
+			steps: []step{
+				{
+					name: "v2 delivered", target: setImage("test:v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "rolled back to v1 before v2 runs", target: setImage("test:v1"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
+						require.Equal(t, "test:v1", pod.Spec.Containers[0].Image)
+						require.Equal(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			pod := newRunningPod()
+			pod.UID = "claim-pod"
+			pod.Spec.Containers[0].Resources = burstable("100m")
+			pod.Status.ContainerStatuses[0].Resources = pod.Spec.Containers[0].Resources.DeepCopy()
+			pod.Status.Conditions[0].LastTransitionTime = readySince
+			box := newUpgradeTestSandbox(nil, nil)
+			box.Spec.UpgradePolicy = nil
+			box.Spec.Template.Spec = *pod.Spec.DeepCopy()
+			box.Generation = 1
+			initialRevision, immutable := revision.HashPodTemplate(box.Spec.Template)
+			// The immutable hash is recorded once and never refreshed.
+			box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = immutable
+			pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = initialRevision
+			status := &agentsv1alpha1.SandboxStatus{
+				Phase: agentsv1alpha1.SandboxRunning, ObservedGeneration: 1, UpdateRevision: initialRevision,
+				Conditions: []metav1.Condition{{
+					Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue,
+					Reason: agentsv1alpha1.SandboxReadyReasonPodReady, LastTransitionTime: readySince,
+				}},
+			}
+
+			base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(realNode("node-1"), pod).Build()
+			key := client.ObjectKeyFromObject(pod)
+			t.Cleanup(func() { ResourceVersionExpectations.Delete(pod) })
+			fault := ""
+			fc := interceptor.NewClient(base, interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, isPod := obj.(*corev1.Pod); isPod && fault == "patch" {
+						return apierrors.NewInternalError(fmt.Errorf("simulated pod patch failure"))
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if subResource == "resize" && fault == "resize" {
+						return apierrors.NewInternalError(fmt.Errorf("simulated pod resize failure"))
+					}
+					return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+				},
+			})
+			recorder := record.NewFakeRecorder(20)
+			control := &commonControl{
+				Client:               fc,
+				recorder:             recorder,
+				inplaceUpdateControl: inplaceupdate.NewInPlaceUpdateControl(fc, inplaceupdate.DefaultGeneratePatchBodyFunc),
+				podControl:           NewPodControl(fc, record.NewFakeRecorder(10), GeneratePodFromSandbox),
+				probeManager:         NewPodProbeManager(fc, record.NewFakeRecorder(10)),
+				syncStatusFromPod:    defaultCommonSyncStatusFromPod,
+			}
+
+			for i, s := range tc.steps {
+				t.Logf("step %d: %s", i, s.name)
+				if s.target != nil {
+					// Mirror calculateStatus accepting a new target on the Claim
+					// path: a new revision drops the previous round's outcome.
+					s.target(box.Spec.Template)
+					box.Generation++
+					status.ObservedGeneration = box.Generation
+					status.UpdateRevision, _ = revision.HashPodTemplate(box.Spec.Template)
+					utils.RemoveSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+				}
+				if s.kubelet != nil {
+					live := &corev1.Pod{}
+					require.NoError(t, base.Get(ctx, key, live))
+					s.kubelet(live)
+					require.NoError(t, base.Status().Update(ctx, live))
+				}
+				fault = s.fault
+				current := &corev1.Pod{}
+				require.NoError(t, base.Get(ctx, key, current))
+				before := status.DeepCopy()
+
+				_, err := control.EnsureSandboxUpdated(ctx, EnsureFuncArgs{Pod: current, Box: box, NewStatus: status})
+				if s.wantErr {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+
+				update := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+				require.NotNil(t, update)
+				require.Equal(t, s.wantUpdate, update.Reason)
+				require.Equal(t, s.wantMessage, update.Message)
+				wantUpdateStatus := metav1.ConditionFalse
+				if s.wantUpdate == agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded {
+					wantUpdateStatus = metav1.ConditionTrue
+				}
+				require.Equal(t, wantUpdateStatus, update.Status)
+				ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+				require.NotNil(t, ready)
+				require.Equal(t, s.wantReady, ready.Status)
+				require.Equal(t, s.wantReadyReason, ready.Reason)
+				switch {
+				case s.wantReady == metav1.ConditionTrue:
+					require.Empty(t, ready.Message)
+				case isRejectedReason(s.wantReadyReason):
+					require.Equal(t, update.Message, ready.Message)
+				case s.wantUpdate == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating:
+					require.Equal(t, msgIncomplete, ready.Message)
+				}
+				if s.wantUnchanged {
+					require.Equal(t, before, status)
+				}
+
+				var events []string
+				for drained := false; !drained; {
+					select {
+					case event := <-recorder.Events:
+						events = append(events, event)
+					default:
+						drained = true
+					}
+				}
+				if s.wantEvent {
+					require.Len(t, events, 1)
+					require.Contains(t, events[0], "InplaceUpdateFailed")
+				} else {
+					require.Empty(t, events)
+				}
+
+				if s.check != nil {
+					stored := &corev1.Pod{}
+					require.NoError(t, base.Get(ctx, key, stored))
+					s.check(t, stored, status)
 				}
 			}
 		})
@@ -853,14 +1822,19 @@ func TestCommonControl_EnsureSandboxUpdated_InitializePath(t *testing.T) {
 				syncStatusFromPod:    defaultCommonSyncStatusFromPod,
 			}
 
+			pod := tt.pod.DeepCopy()
+			pod.Labels = map[string]string{agentsv1alpha1.PodLabelTemplateHash: "current-revision"}
+			box := baseSandbox.DeepCopy()
+			box.Spec.Template = &corev1.PodTemplateSpec{Spec: *pod.Spec.DeepCopy()}
 			newStatus := &agentsv1alpha1.SandboxStatus{
-				Phase:      agentsv1alpha1.SandboxRunning,
-				Conditions: append([]metav1.Condition{}, tt.conditions...),
+				Phase:          agentsv1alpha1.SandboxRunning,
+				UpdateRevision: "current-revision",
+				Conditions:     append([]metav1.Condition{}, tt.conditions...),
 			}
 
 			_, err := control.EnsureSandboxUpdated(context.TODO(), EnsureFuncArgs{
-				Pod:       tt.pod,
-				Box:       baseSandbox.DeepCopy(),
+				Pod:       pod,
+				Box:       box,
 				NewStatus: newStatus,
 			})
 
@@ -2193,157 +3167,6 @@ func TestPodControl_CreatePod_AlreadyExists(t *testing.T) {
 	assert.Equal(t, existingPod.Name, newStatus.PodInfo.Name)
 }
 
-func TestCommonControl_handleInplaceUpdateSandbox(t *testing.T) {
-	scheme := runtime.NewScheme()
-	_ = clientgoscheme.AddToScheme(scheme)
-	_ = agentsv1alpha1.AddToScheme(scheme)
-
-	control := &commonControl{
-		Client:   fake.NewClientBuilder().WithScheme(scheme).Build(),
-		recorder: record.NewFakeRecorder(10),
-	}
-	control.inplaceUpdateControl = inplaceupdate.NewInPlaceUpdateControl(control.Client, inplaceupdate.DefaultGeneratePatchBodyFunc)
-	control.podControl = NewPodControl(control.Client, record.NewFakeRecorder(10), GeneratePodFromSandbox)
-
-	// Test case 1: Pod doesn't have template hash label
-	sandbox1 := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-sandbox",
-			Namespace: "default",
-		},
-		Spec: agentsv1alpha1.SandboxSpec{
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				Template: &corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						Containers: []corev1.Container{
-							{
-								Name:  "test-container",
-								Image: "nginx:latest",
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	pod1 := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-sandbox",
-			Namespace: "default",
-			Labels:    map[string]string{}, // No template hash label
-		},
-	}
-
-	args1 := EnsureFuncArgs{
-		Pod:       pod1,
-		Box:       sandbox1,
-		NewStatus: &agentsv1alpha1.SandboxStatus{},
-	}
-
-	done, err := control.handleInplaceUpdateSandbox(context.TODO(), args1)
-	if err != nil {
-		t.Fatalf("handleInplaceUpdateSandbox() error = %v", err)
-	}
-	if !done {
-		t.Errorf("Expected done to be true when pod doesn't have template hash label")
-	}
-
-	// Test case 2: Hash mismatch
-	sandbox2 := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-sandbox",
-			Namespace: "default",
-			Annotations: map[string]string{
-				agentsv1alpha1.SandboxHashImmutablePart: "different-hash",
-			},
-		},
-		Spec: agentsv1alpha1.SandboxSpec{
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				Template: &corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						Containers: []corev1.Container{
-							{
-								Name:  "test-container",
-								Image: "nginx:latest",
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	pod2 := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-sandbox",
-			Namespace: "default",
-			Labels:    map[string]string{agentsv1alpha1.PodLabelTemplateHash: "old-revision"},
-		},
-	}
-
-	args2 := EnsureFuncArgs{
-		Pod:       pod2,
-		Box:       sandbox2,
-		NewStatus: &agentsv1alpha1.SandboxStatus{UpdateRevision: "new-revision"},
-	}
-
-	done, err = control.handleInplaceUpdateSandbox(context.TODO(), args2)
-	if err != nil {
-		t.Fatalf("handleInplaceUpdateSandbox() error = %v", err)
-	}
-	if !done {
-		t.Errorf("Expected done to be true when hash mismatch occurs")
-	}
-
-	// Test case 3: Revision consistent and inplace update completed
-	sandbox3 := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-sandbox",
-			Namespace: "default",
-			Annotations: map[string]string{
-				agentsv1alpha1.SandboxHashImmutablePart: "same-hash",
-			},
-		},
-		Spec: agentsv1alpha1.SandboxSpec{
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				Template: &corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						Containers: []corev1.Container{
-							{
-								Name:  "test-container",
-								Image: "nginx:latest",
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	pod3 := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-sandbox",
-			Namespace: "default",
-			Labels:    map[string]string{agentsv1alpha1.PodLabelTemplateHash: "same-revision"},
-		},
-	}
-
-	args3 := EnsureFuncArgs{
-		Pod:       pod3,
-		Box:       sandbox3,
-		NewStatus: &agentsv1alpha1.SandboxStatus{UpdateRevision: "same-revision"},
-	}
-
-	done, err = control.handleInplaceUpdateSandbox(context.TODO(), args3)
-	if err != nil {
-		t.Fatalf("handleInplaceUpdateSandbox() error = %v", err)
-	}
-	if !done {
-		t.Errorf("Expected done to be true when revision is consistent and inplace update is completed")
-	}
-}
-
 func TestPodControl_CreatePod_WithSidecarInjection(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
@@ -2735,62 +3558,45 @@ func TestNewCommonControl(t *testing.T) {
 
 func TestCommonControl_EnsureSandboxUpdated_InplaceNotDone(t *testing.T) {
 	scheme := runtime.NewScheme()
-	_ = clientgoscheme.AddToScheme(scheme)
-	_ = agentsv1alpha1.AddToScheme(scheme)
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
 
-	box := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-sandbox",
-			Namespace: "default",
-			Annotations: map[string]string{
-				agentsv1alpha1.SandboxHashImmutablePart: "hash-a",
-			},
-		},
-		Spec: agentsv1alpha1.SandboxSpec{
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				Template: &corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						Containers: []corev1.Container{{Name: "test", Image: "nginx:v2"}},
-					},
-				},
-			},
-		},
-	}
-
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-sandbox",
-			Namespace: "default",
-			Labels: map[string]string{
-				agentsv1alpha1.PodLabelTemplateHash: "old-rev",
-			},
-		},
-		Status: corev1.PodStatus{
-			PodIP: "10.0.0.2",
-		},
-	}
-
+	pod := newRunningPod()
+	t.Cleanup(func() { ResourceVersionExpectations.Delete(pod) })
+	box := buildMatchingHashBox(pod.Name, pod.Namespace, *pod.Spec.DeepCopy())
+	box.Spec.Template.Spec.Containers[0].Image = "test:v2"
+	revision, _ := revision.HashPodTemplate(box.Spec.Template)
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+	recorder := record.NewFakeRecorder(10)
 	control := &commonControl{
 		Client:               fakeClient,
-		recorder:             record.NewFakeRecorder(10),
+		recorder:             recorder,
 		inplaceUpdateControl: inplaceupdate.NewInPlaceUpdateControl(fakeClient, inplaceupdate.DefaultGeneratePatchBodyFunc),
-		podControl:           NewPodControl(fakeClient, record.NewFakeRecorder(10), GeneratePodFromSandbox),
+		probeManager:         NewPodProbeManager(fakeClient, recorder),
 		syncStatusFromPod:    defaultCommonSyncStatusFromPod,
 	}
-
 	newStatus := &agentsv1alpha1.SandboxStatus{
-		UpdateRevision: "new-rev",
+		Phase:          agentsv1alpha1.SandboxRunning,
+		UpdateRevision: revision,
+		SandboxIp:      "previous-ip",
+		Conditions: []metav1.Condition{
+			{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue, Reason: agentsv1alpha1.SandboxReadyReasonPodReady},
+			{Type: string(agentsv1alpha1.SandboxConditionProbeValid), Status: metav1.ConditionFalse, Reason: "OldProbeConfig"},
+		},
 	}
 
-	_, err := control.EnsureSandboxUpdated(context.TODO(), EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus})
-	if err != nil {
-		t.Fatalf("EnsureSandboxUpdated() unexpected error: %v", err)
-	}
-	// handleInplaceUpdateSandbox with hash mismatch returns (done=true, nil), so status gets synced
-	if newStatus.SandboxIp != "10.0.0.2" {
-		t.Errorf("Expected SandboxIp '10.0.0.2', got %s", newStatus.SandboxIp)
-	}
+	_, err := control.EnsureSandboxUpdated(t.Context(), EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus})
+	require.NoError(t, err)
+	// Delivering an image without kubelet completion must skip probe and status synchronization.
+	assertInplaceConditions(t, newStatus, false, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating)
+	require.Equal(t, agentsv1alpha1.SandboxRunning, newStatus.Phase)
+	require.Equal(t, "previous-ip", newStatus.SandboxIp)
+	require.Empty(t, newStatus.PodInfo)
+	require.Equal(t, "OldProbeConfig", utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid)).Reason)
+	require.Equal(t, revision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+	require.Equal(t, "test:v2", pod.Spec.Containers[0].Image)
+	require.Equal(t, "test:v1", pod.Status.ContainerStatuses[0].Image)
+	require.Empty(t, recorder.Events)
 }
 
 func TestCommonControl_EnsureSandboxResumed_TerminatingPod(t *testing.T) {
@@ -3180,7 +3986,7 @@ func TestCommonControl_performRecreateUpgrade_PodTerminating(t *testing.T) {
 		podControl:           podCtrl,
 		checkpointControl:    checkpointCtrl,
 		initializer:          initializer,
-		upgradeControl:       NewUpgradeControl(fakeClient, checkpointCtrl, podCtrl, record.NewFakeRecorder(10), NewLifecycleHookFunc(nil), initializer, defaultCommonSyncStatusFromPod, nil),
+		upgradeControl:       NewUpgradeControl(fakeClient, checkpointCtrl, podCtrl, record.NewFakeRecorder(10), NewLifecycleHookFunc(nil), initializer, defaultCommonSyncStatusFromPod, nil, nil),
 	}
 
 	newStatus := &agentsv1alpha1.SandboxStatus{
@@ -3241,7 +4047,7 @@ func TestCommonControl_performRecreateUpgrade_NewPodNotReady(t *testing.T) {
 		podControl:           podCtrl,
 		checkpointControl:    checkpointCtrl,
 		initializer:          initializer,
-		upgradeControl:       NewUpgradeControl(fakeClient, checkpointCtrl, podCtrl, record.NewFakeRecorder(10), NewLifecycleHookFunc(nil), initializer, defaultCommonSyncStatusFromPod, nil),
+		upgradeControl:       NewUpgradeControl(fakeClient, checkpointCtrl, podCtrl, record.NewFakeRecorder(10), NewLifecycleHookFunc(nil), initializer, defaultCommonSyncStatusFromPod, nil, nil),
 	}
 
 	newStatus := &agentsv1alpha1.SandboxStatus{
@@ -3486,7 +4292,7 @@ func TestCommonControl_performRecreateUpgrade_PodReadyFalse(t *testing.T) {
 		podControl:           podCtrl,
 		checkpointControl:    checkpointCtrl,
 		initializer:          initializer,
-		upgradeControl:       NewUpgradeControl(fakeClient, checkpointCtrl, podCtrl, record.NewFakeRecorder(10), NewLifecycleHookFunc(nil), initializer, defaultCommonSyncStatusFromPod, nil),
+		upgradeControl:       NewUpgradeControl(fakeClient, checkpointCtrl, podCtrl, record.NewFakeRecorder(10), NewLifecycleHookFunc(nil), initializer, defaultCommonSyncStatusFromPod, nil, nil),
 	}
 
 	newStatus := &agentsv1alpha1.SandboxStatus{
@@ -3865,16 +4671,13 @@ func TestCommonControl_performRecreateUpgrade_InitializerPath(t *testing.T) {
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = agentsv1alpha1.AddToScheme(scheme)
 
-	// readyPod returns a pod that matches the target revision and has PodReady=True.
+	// The recreate path requires PodReady before initialization, not just a Running container.
 	readyPod := func() *corev1.Pod {
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "test-sandbox",
 				Namespace: "default",
 				UID:       types.UID("pod-uid"),
-				Labels: map[string]string{
-					agentsv1alpha1.PodLabelTemplateHash: "new-rev",
-				},
 				OwnerReferences: []metav1.OwnerReference{{
 					APIVersion:         agentsv1alpha1.SchemeGroupVersion.String(),
 					Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
@@ -3890,9 +4693,13 @@ func TestCommonControl_performRecreateUpgrade_InitializerPath(t *testing.T) {
 				Conditions: []corev1.PodCondition{
 					{Type: corev1.PodReady, Status: corev1.ConditionTrue},
 				},
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: "test", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+				},
 			},
 			Spec: corev1.PodSpec{
-				NodeName: "node-1",
+				NodeName:   "node-1",
+				Containers: []corev1.Container{{Name: "test", Image: "nginx"}},
 			},
 		}
 	}
@@ -3917,28 +4724,71 @@ func TestCommonControl_performRecreateUpgrade_InitializerPath(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		initErr     error
-		expectError string
-		expectDone  bool
+		name              string
+		initErr           error
+		expectError       string
+		expectDone        bool
+		notReady          bool
+		terminating       bool
+		annotationChanged bool
+		upgradePolicy     agentsv1alpha1.SandboxUpgradePolicyType
+		expectHashRefresh bool
 	}{
 		{
-			name:        "initializer succeeds, upgrade completes",
-			initErr:     nil,
-			expectError: "",
-			expectDone:  true,
+			name: "container running but pod not ready waits without initialization", notReady: true,
 		},
 		{
-			name:        "initializer fails, returns error",
-			initErr:     fmt.Errorf("failed to perform ReCSIMount after resume"),
-			expectError: "failed to perform ReCSIMount after resume",
-			expectDone:  false,
+			name: "terminating target pod does not refresh the baseline", terminating: true,
+		},
+		{
+			name:              "baseline refresh preserves a concurrently written annotation",
+			annotationChanged: true,
+			expectDone:        true,
+			expectHashRefresh: true,
+		},
+		{
+			name:              "initializer succeeds, upgrade completes",
+			expectDone:        true,
+			expectHashRefresh: true,
+		},
+		{
+			name:              "CheckpointRestore refreshes the baseline after replacing the pod",
+			upgradePolicy:     agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore,
+			expectDone:        true,
+			expectHashRefresh: true,
+		},
+		{
+			name:              "initializer fails after the replacement template was applied",
+			initErr:           fmt.Errorf("failed to perform ReCSIMount after resume"),
+			expectError:       "failed to perform ReCSIMount after resume",
+			expectHashRefresh: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+			box := baseSandbox()
+			_, oldHash := revision.HashPodTemplate(box.Spec.Template)
+			box.Annotations = map[string]string{agentsv1alpha1.SandboxHashImmutablePart: oldHash}
+			policy := tt.upgradePolicy
+			if policy == "" {
+				policy = agentsv1alpha1.SandboxUpgradePolicyRecreate
+			}
+			box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: policy}
+			box.Spec.Template.Spec.Containers[0].Command = []string{"new-command"}
+			targetRevision, newHash := revision.HashPodTemplate(box.Spec.Template)
+			require.NotEqual(t, oldHash, newHash)
+
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box).Build()
+			key := client.ObjectKeyFromObject(box)
+			require.NoError(t, fakeClient.Get(t.Context(), key, box))
+			if tt.annotationChanged {
+				latest := box.DeepCopy()
+				latest.Annotations["test.example.com/concurrent"] = "preserved"
+				require.NoError(t, fakeClient.Update(t.Context(), latest))
+				require.NotEqual(t, box.ResourceVersion, latest.ResourceVersion)
+			}
+
 			podCtrl := NewPodControl(fakeClient, record.NewFakeRecorder(10), GeneratePodFromSandbox)
 			checkpointCtrl := NewCheckpointControl(fakeClient, record.NewFakeRecorder(10))
 			initializer := &mockSandboxInitializer{err: tt.initErr}
@@ -3949,29 +4799,52 @@ func TestCommonControl_performRecreateUpgrade_InitializerPath(t *testing.T) {
 				podControl:           podCtrl,
 				checkpointControl:    checkpointCtrl,
 				initializer:          initializer,
-				upgradeControl:       NewUpgradeControl(fakeClient, checkpointCtrl, podCtrl, record.NewFakeRecorder(10), NewLifecycleHookFunc(nil), initializer, defaultCommonSyncStatusFromPod, nil),
+				upgradeControl:       NewUpgradeControl(fakeClient, checkpointCtrl, podCtrl, record.NewFakeRecorder(10), NewLifecycleHookFunc(nil), initializer, defaultCommonSyncStatusFromPod, nil, nil),
 			}
 
-			newStatus := &agentsv1alpha1.SandboxStatus{
-				UpdateRevision: "new-rev",
+			pod := readyPod()
+			pod.Labels = map[string]string{agentsv1alpha1.PodLabelTemplateHash: targetRevision}
+			pod.Spec.Containers[0].Command = box.Spec.Template.Spec.Containers[0].Command
+			if tt.notReady {
+				pod.Status.Conditions[0].Status = corev1.ConditionFalse
 			}
-
-			done, err := control.upgradeControl.performRecreateUpgrade(context.TODO(), EnsureFuncArgs{
-				Pod:       readyPod(),
-				Box:       baseSandbox(),
-				NewStatus: newStatus,
+			if tt.terminating {
+				pod.DeletionTimestamp = ptr.To(metav1.Now())
+			}
+			done, err := control.upgradeControl.performRecreateUpgrade(t.Context(), EnsureFuncArgs{
+				Pod:       pod,
+				Box:       box,
+				NewStatus: &agentsv1alpha1.SandboxStatus{UpdateRevision: targetRevision},
 			})
 
-			if tt.expectError == "" {
-				require.NoError(t, err)
+			if tt.expectError != "" {
+				require.ErrorContains(t, err, tt.expectError)
 			} else {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.expectError)
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.expectDone, done)
+			if tt.notReady || tt.terminating {
+				require.Zero(t, initializer.called)
+			} else {
+				require.Equal(t, 1, initializer.called)
 			}
 
-			if done != tt.expectDone {
-				t.Errorf("expected done=%v, got done=%v", tt.expectDone, done)
+			var stored agentsv1alpha1.Sandbox
+			require.NoError(t, fakeClient.Get(t.Context(), key, &stored))
+			if tt.annotationChanged {
+				require.Equal(t, "preserved", stored.Annotations["test.example.com/concurrent"])
 			}
+			if !tt.expectHashRefresh {
+				require.Equal(t, oldHash, stored.Annotations[agentsv1alpha1.SandboxHashImmutablePart])
+				return
+			}
+			require.Equal(t, newHash, stored.Annotations[agentsv1alpha1.SandboxHashImmutablePart])
+			stored.Spec.Template.Spec.Containers[0].Image = "nginx:next"
+			_, err = validateInplaceUpdate(pod, &stored)
+			require.NoError(t, err, "an image-only update after pod replacement must pass immutable validation")
+			stored.Spec.Template.Spec.Containers[0].Command = []string{"unsupported-command"}
+			_, err = validateInplaceUpdate(pod, &stored)
+			require.ErrorIs(t, err, errImmutableTemplateMismatch)
 		})
 	}
 }

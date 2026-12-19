@@ -18,7 +18,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -33,35 +32,6 @@ import (
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 )
-
-// HashSandbox calculates the hash value using sandbox.spec.template
-func HashSandbox(box *agentsv1alpha1.Sandbox) (string, string) {
-	if box.Spec.Template == nil {
-		return "", ""
-	}
-
-	// hash using sandbox.spec.template
-	by, _ := json.Marshal(*box.Spec.Template)
-	hash := utils.HashData(by)
-
-	// hash using sandbox.spec.template without image and resources
-	tempClone := box.Spec.Template.DeepCopy()
-	tempClone.Labels = nil
-	tempClone.Annotations = nil
-	for i := range tempClone.Spec.Containers {
-		container := &tempClone.Spec.Containers[i]
-		container.Image = ""
-		container.Resources = corev1.ResourceRequirements{}
-	}
-	for i := range tempClone.Spec.InitContainers {
-		container := &tempClone.Spec.InitContainers[i]
-		container.Image = ""
-		container.Resources = corev1.ResourceRequirements{}
-	}
-	by, _ = json.Marshal(*tempClone)
-	hashImmutablePart := utils.HashData(by)
-	return hash, hashImmutablePart
-}
 
 // GeneratePVCName generates a persistent volume claim name from template name and sandbox name
 func GeneratePVCName(templateName, sandboxName string) (string, error) {
