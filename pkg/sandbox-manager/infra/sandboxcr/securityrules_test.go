@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/utils/network"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -253,6 +254,115 @@ func TestParseInlineSecurityRules_JSON(t *testing.T) {
 			name:        "invalid regex in queryParam match rejected",
 			raw:         `[{"name":"r1","match":[{"domains":["a.example.com"],"queryParams":[{"name":"q","value":"[","type":"Regex"}]}],"actions":{"block":{}}}]`,
 			expectError: "does not compile",
+		},
+		{
+			name:        "empty path match value rejected",
+			raw:         `[{"name":"r1","match":[{"domains":["a.example.com"],"paths":[{"type":"Prefix"}]}],"actions":{"block":{}}}]`,
+			expectError: "paths[0].value is required",
+		},
+		{
+			name: "path match value over limit rejected",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"],"paths":[{"value":"/` +
+				strings.Repeat("p", maxPathMatchValueLength) + `"}]}],"actions":{"block":{}}}]`,
+			expectError: "paths[0]: value exceeds 256 characters",
+		},
+		{
+			name: "path match value at limit accepted",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"],"paths":[{"value":"/` +
+				strings.Repeat("p", maxPathMatchValueLength-1) + `"}]}],"actions":{"block":{}}}]`,
+		},
+		{
+			name: "multi-byte path match value at limit accepted",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"],"paths":[{"value":"/` +
+				strings.Repeat("é", maxPathMatchValueLength-1) + `"}]}],"actions":{"block":{}}}]`,
+		},
+		{
+			name: "multi-byte queryParam match value at limit accepted",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"],"queryParams":[{"name":"q","value":"` +
+				strings.Repeat("é", maxStringMatchValueLength) + `"}]}],"actions":{"block":{}}}]`,
+		},
+		{
+			name:        "non-ASCII header match name rejected as invalid",
+			raw:         `[{"name":"r1","match":[{"domains":["a.example.com"],"headers":[{"name":"` + strings.Repeat("é", 129) + `","value":"1"}]}],"actions":{"block":{}}}]`,
+			expectError: "headers[0]: header name \"",
+		},
+		{
+			name: "header match name over limit rejected",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"],"headers":[{"name":"` +
+				strings.Repeat("h", network.MaxHeaderNameLength+1) + `","value":"1"}]}],"actions":{"block":{}}}]`,
+			expectError: "headers[0]: header name exceeds 256 characters",
+		},
+		{
+			name: "header match name and value at limit accepted",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"],"headers":[{"name":"` +
+				strings.Repeat("h", network.MaxHeaderNameLength) + `","value":"` +
+				strings.Repeat("v", maxStringMatchValueLength) + `"}]}],"actions":{"block":{}}}]`,
+		},
+		{
+			name: "multi-byte header match value at limit accepted",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"],"headers":[{"name":"x-a","value":"` +
+				strings.Repeat("é", maxStringMatchValueLength) + `"}]}],"actions":{"block":{}}}]`,
+		},
+		{
+			name: "header match value over limit rejected",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"],"headers":[{"name":"x-a","value":"` +
+				strings.Repeat("v", maxStringMatchValueLength+1) + `"}]}],"actions":{"block":{}}}]`,
+			expectError: "headers[0]: value exceeds 512 characters",
+		},
+		{
+			name:        "empty queryParam match name rejected",
+			raw:         `[{"name":"r1","match":[{"domains":["a.example.com"],"queryParams":[{"value":"1"}]}],"actions":{"block":{}}}]`,
+			expectError: "queryParams[0]: name \"\" is invalid",
+		},
+		{
+			name:        "queryParam match name with invalid character rejected",
+			raw:         `[{"name":"r1","match":[{"domains":["a.example.com"],"queryParams":[{"name":"q a","value":"1"}]}],"actions":{"block":{}}}]`,
+			expectError: "queryParams[0]: name \"q a\" is invalid",
+		},
+		{
+			name: "queryParam match name over limit rejected",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"],"queryParams":[{"name":"` +
+				strings.Repeat("q", maxQueryParamNameLength+1) + `","value":"1"}]}],"actions":{"block":{}}}]`,
+			expectError: "queryParams[0]: name exceeds 256 characters",
+		},
+		{
+			name:        "empty queryParam match value rejected",
+			raw:         `[{"name":"r1","match":[{"domains":["a.example.com"],"queryParams":[{"name":"q"}]}],"actions":{"block":{}}}]`,
+			expectError: "queryParams[0]: value is required",
+		},
+		{
+			name: "queryParam match value over limit rejected",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"],"queryParams":[{"name":"q","value":"` +
+				strings.Repeat("v", maxStringMatchValueLength+1) + `"}]}],"actions":{"block":{}}}]`,
+			expectError: "queryParams[0]: value exceeds 512 characters",
+		},
+		{
+			name: "queryParam match name and value at limit accepted",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"],"queryParams":[{"name":"` +
+				strings.Repeat("q", maxQueryParamNameLength) + `","value":"` +
+				strings.Repeat("v", maxStringMatchValueLength) + `"}]}],"actions":{"block":{}}}]`,
+		},
+		{
+			name: "queryParam match with CRD-allowed name characters accepted",
+			raw:  `[{"name":"r1","match":[{"domains":["a.example.com"],"queryParams":[{"name":"filter[a.b]","value":"1"}]}],"actions":{"block":{}}}]`,
+		},
+		{
+			name: "header set and remove names at limit accepted",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"]}],` +
+				`"actions":{"headerManipulation":{"set":[{"name":"` + strings.Repeat("s", network.MaxHeaderNameLength) + `","value":"1"}],` +
+				`"remove":["` + strings.Repeat("r", network.MaxHeaderNameLength) + `"]}}}]`,
+		},
+		{
+			name: "header set name over limit rejected",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"]}],` +
+				`"actions":{"headerManipulation":{"set":[{"name":"` + strings.Repeat("h", network.MaxHeaderNameLength+1) + `","value":"1"}]}}}]`,
+			expectError: "set[0]: header name exceeds 256 characters",
+		},
+		{
+			name: "header remove name over limit rejected",
+			raw: `[{"name":"r1","match":[{"domains":["a.example.com"]}],` +
+				`"actions":{"headerManipulation":{"remove":["` + strings.Repeat("h", network.MaxHeaderNameLength+1) + `"]}}}]`,
+			expectError: "remove[0]: header name exceeds 256 characters",
 		},
 	}
 

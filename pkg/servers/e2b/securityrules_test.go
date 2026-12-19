@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -29,6 +30,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
+	"github.com/openkruise/agents/pkg/utils/network"
 )
 
 // validInlineRulesJSON is the minimal accepted inline security-rules payload.
@@ -140,6 +142,13 @@ func TestResolveSecurityRules_NetworkRules(t *testing.T) {
 				"api.example.com": {{Transform: &models.SandboxNetworkTransform{Headers: map[string]string{"X A": "1"}}}},
 			},
 			expectError: "header name",
+		},
+		{
+			name: "header name over limit rejected",
+			rules: map[string][]models.SandboxNetworkRule{
+				"api.example.com": {{Transform: &models.SandboxNetworkTransform{Headers: map[string]string{strings.Repeat("h", network.MaxHeaderNameLength+1): "1"}}}},
+			},
+			expectError: "header name exceeds 256 characters",
 		},
 	}
 
