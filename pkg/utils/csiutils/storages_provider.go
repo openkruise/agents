@@ -47,6 +47,9 @@ type CSIMountHandler struct {
 }
 
 func NewCSIMountHandler(client ctrlclient.Client, apiReader ctrlclient.Reader, storageRegistry storages.VolumeMountProviderRegistry, systemNamespace string) *CSIMountHandler {
+	if systemNamespace == "" {
+		systemNamespace = utils.DefaultSandboxDeployNamespace
+	}
 	return &CSIMountHandler{
 		client:          client,
 		apiReader:       apiReader,
@@ -94,7 +97,7 @@ func (h *CSIMountHandler) GenerateNodePublishVolumeRequest(ctx context.Context, 
 		nodePublishSecretRef := persistentVolumeObj.Spec.CSI.NodePublishSecretRef
 		secretNamespace := nodePublishSecretRef.Namespace
 		if secretNamespace == "" {
-			secretNamespace = utils.DefaultSandboxDeployNamespace
+			secretNamespace = h.systemNamespace
 		} else if secretNamespace != h.systemNamespace {
 			return "", nil, fmt.Errorf("invalid node publish secret ref namespace: %s, expected: %s", secretNamespace, h.systemNamespace)
 		}

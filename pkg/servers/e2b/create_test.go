@@ -2229,12 +2229,38 @@ func TestBuildCSIMountOptions(t *testing.T) {
 	}
 	require.NoError(t, fc.Create(t.Context(), pv))
 
+	for _, namespace := range []string{utils.DefaultSandboxDeployNamespace, "custom-system", "other-system"} {
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-csi-secret", Namespace: namespace},
+			Data:       map[string][]byte{"key": []byte(namespace)},
+		}
+		require.NoError(t, fc.Create(t.Context(), secret))
+
+		secretPV := pv.DeepCopy()
+		secretPV.Name += "-" + namespace
+		secretPV.ResourceVersion = ""
+		secretPV.Spec.CSI.NodePublishSecretRef = &corev1.SecretReference{
+			Name:      secret.Name,
+			Namespace: namespace,
+		}
+		require.NoError(t, fc.Create(t.Context(), secretPV))
+	}
+
+	pvWithEmptySecretNamespace := pv.DeepCopy()
+	pvWithEmptySecretNamespace.Name += "-empty-secret-namespace"
+	pvWithEmptySecretNamespace.ResourceVersion = ""
+	pvWithEmptySecretNamespace.Spec.CSI.NodePublishSecretRef = &corev1.SecretReference{Name: "test-csi-secret"}
+	require.NoError(t, fc.Create(t.Context(), pvWithEmptySecretNamespace))
+
 	tests := []struct {
-		name           string
-		request        models.NewSandboxRequest
-		expectErr      string
-		expectNilMount bool
-		expectDriver   string
+		name                 string
+		request              models.NewSandboxRequest
+		systemNamespace      string
+		secretNamespace      string
+		emptySecretNamespace bool
+		expectErr            string
+		expectNilMount       bool
+		expectDriver         string
 	}{
 		{
 			name: "no mount configs returns nil",
@@ -2278,10 +2304,62 @@ func TestBuildCSIMountOptions(t *testing.T) {
 			expectNilMount: false,
 			expectDriver:   "test-csi-driver",
 		},
+		{
+			name:            "secret in default system namespace",
+			systemNamespace: utils.DefaultSandboxDeployNamespace,
+			secretNamespace: utils.DefaultSandboxDeployNamespace,
+			expectDriver:    "test-csi-driver",
+		},
+		{
+			name:            "unset system namespace uses default namespace",
+			secretNamespace: utils.DefaultSandboxDeployNamespace,
+			expectDriver:    "test-csi-driver",
+		},
+		{
+			name:                 "unset system and secret namespaces use default namespace",
+			secretNamespace:      utils.DefaultSandboxDeployNamespace,
+			emptySecretNamespace: true,
+			expectDriver:         "test-csi-driver",
+		},
+		{
+			name:            "secret in configured system namespace",
+			systemNamespace: "custom-system",
+			secretNamespace: "custom-system",
+			expectDriver:    "test-csi-driver",
+		},
+		{
+			name:                 "empty secret namespace uses configured system namespace",
+			systemNamespace:      "custom-system",
+			secretNamespace:      "custom-system",
+			emptySecretNamespace: true,
+			expectDriver:         "test-csi-driver",
+		},
+		{
+			name:            "secret outside configured system namespace is rejected",
+			systemNamespace: "custom-system",
+			secretNamespace: "other-system",
+			expectErr:       "invalid node publish secret ref namespace: other-system, expected: custom-system",
+		},
+		{
+			name:            "default namespace secret is rejected when system namespace is customized",
+			systemNamespace: "custom-system",
+			secretNamespace: utils.DefaultSandboxDeployNamespace,
+			expectErr:       "invalid node publish secret ref namespace: sandbox-system, expected: custom-system",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			controller.mgrOpts.SystemNamespace = tt.systemNamespace
+			if tt.secretNamespace != "" {
+				pvName := pv.Name + "-" + tt.secretNamespace
+				if tt.emptySecretNamespace {
+					pvName = pvWithEmptySecretNamespace.Name
+				}
+				tt.request.Extensions.CSIMount.MountConfigs = []v1alpha1.CSIMountConfig{
+					{PvName: pvName, MountPath: "/mnt/data"},
+				}
+			}
 			csiMount, err := controller.buildCSIMountOptions(t.Context(), tt.request)
 			if tt.expectErr != "" {
 				require.Error(t, err)
@@ -2302,6 +2380,9 @@ func TestBuildCSIMountOptions(t *testing.T) {
 			// The resolved mount carries the typed CSI request, not a pre-encoded blob.
 			require.NotNil(t, csiMount.MountOptionList[0].PublishRequest)
 			assert.NotEmpty(t, csiMount.MountOptionList[0].PublishRequest.GetTargetPath())
+			if tt.secretNamespace != "" {
+				assert.Equal(t, map[string]string{"key": tt.secretNamespace}, csiMount.MountOptionList[0].PublishRequest.Secrets)
+			}
 		})
 	}
 }
