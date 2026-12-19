@@ -640,8 +640,11 @@ func setCondition(pa *agentsv1alpha1.PoolAutoscaler, condition metav1.Condition)
 		if c.Type == condition.Type {
 			if c.Status != condition.Status {
 				pa.Status.Conditions[i] = condition
-			} else if c.Reason != condition.Reason || c.Message != condition.Message {
-				// Status unchanged but reason/message differs — update without bumping LastTransitionTime
+			} else {
+				// Status unchanged: keep LastTransitionTime. Reason and message may
+				// still differ, and ObservedGeneration must always follow the
+				// generation just handled, even when nothing else changed, or
+				// kubectl wait ignores the condition after a spec edit.
 				pa.Status.Conditions[i].Reason = condition.Reason
 				pa.Status.Conditions[i].Message = condition.Message
 				pa.Status.Conditions[i].ObservedGeneration = condition.ObservedGeneration
