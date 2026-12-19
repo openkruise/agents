@@ -5,7 +5,7 @@ authors:
 reviewers:
   - "@TBD"
 creation-date: 2026-12-09
-last-updated: 2026-12-17
+last-updated: 2026-12-19
 status: implementable
 see-also:
   - "/docs/proposals/20260626-sandbox-auto-pause.md"
@@ -221,7 +221,7 @@ Pod binding and the count in the same status update.
 | `ReclaimDrift` | Adopted a donor Pod whose template hash differs from the expected revision. |
 | `ReclaimNoStock` | Waiting for a usable donor, or falling back immediately if the pool label is missing. |
 | `ReclaimTimeout` | The pool wait expired and the controller started cold creation. |
-| `ReclaimFailed` | Adoption was refused for a reason that will not fix itself, e.g. the Sandbox still carries `volumeClaimTemplates`. |
+| `ReclaimFailed` | The controller detected incompatible storage, a missing required approver, or a terminal Pod during resume. |
 
 ### Pause flow
 
@@ -249,9 +249,16 @@ it emits a warning and immediately creates a Pod from the Sandbox template.
 
 **2. Filter candidates.** A donor must be an available, unclaimed, unlocked
 member of the original SandboxSet. Its Pod must be running, controlled by
-the donor and free of a deletion timestamp. The runtime sets must match so
-the adopted Pod can serve the runtime handshake and CSI mounts. A different
-template revision is allowed and recorded on adoption.
+the donor and free of a deletion timestamp. The runtime sets must match.
+The Pod must carry a template hash. A different revision is allowed and
+recorded on adoption. For automatic in-place updates, skip donors that
+would need a resize that changes the Pod's QoS class.
+
+Initialization evaluates external approval on the receiver. A donor that
+requires approval is eligible only if the receiver also requires it. A
+receiver with no registered approver for a required check fails before
+taking a donor. Approval runs after runtime initialization and before
+token delivery and CSI mounts.
 
 Selection then goes through the existing claim machinery — pick-cache slot plus the
 optimistic lock — so a donor can never be handed to a resume and to an ordinary claim at

@@ -280,6 +280,9 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		// created), not an error to surface to the workqueue.
 		pod, err = nil, nil
 	}
+	// Keep the observed version even if ownership filtering hides the Pod
+	// from lifecycle operations. A stale read cannot establish that it is gone.
+	cachedPod := pod
 	// A binding can still point to a Pod that was transferred or whose name
 	// was reused. Pending handles name conflicts explicitly.
 	phase := box.Status.Phase
@@ -325,7 +328,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	}
 
 	logger.Info("Began to process Sandbox for reconcile")
-	if result, wait := r.waitForExpectations(ctx, logger, box, pod); wait {
+	if result, wait := r.waitForExpectations(logger, box, pod, cachedPod); wait {
 		return result, nil
 	}
 
@@ -440,7 +443,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 // waitForExpectations gates the reconcile on scale and resourceVersion
 // expectations. A true wait return means the caller must return the result
 // and wait for cache events (or a short retry when the cache is known stale).
-func (r *SandboxReconciler) waitForExpectations(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) (reconcile.Result, bool) {
+func (r *SandboxReconciler) waitForExpectations(logger klog.Logger, box *agentsv1alpha1.Sandbox, pod, cachedPod *corev1.Pod) (reconcile.Result, bool) {
 	if pod != nil {
 		core.ScaleExpectation.ObserveScale(utils.GetControllerKey(box), expectations.Create, pod.Name)
 	}
@@ -468,15 +471,15 @@ func (r *SandboxReconciler) waitForExpectations(ctx context.Context, logger klog
 		return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, true
 	}
 
-	if pod != nil {
-		core.ResourceVersionExpectations.Observe(pod)
-		if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(pod); !isSatisfied {
+	if observed := cmp.Or(pod, cachedPod); observed != nil {
+		core.ResourceVersionExpectations.Observe(observed)
+		if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(observed); !isSatisfied {
 			if unsatisfiedDuration < expectations.ExpectationTimeout {
-				klog.FromContext(ctx).Info("Not satisfied resourceVersion for Pod, wait for cache event", "pod", klog.KObj(pod))
+				logger.Info("Not satisfied resourceVersion for Pod, wait for cache event", "pod", klog.KObj(observed))
 				return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, true
 			}
-			klog.FromContext(ctx).Info("ResourceVersionExpectations unsatisfied overtime for Pod, wait for cache event timeout", "pod", klog.KObj(pod), "timeout", unsatisfiedDuration)
-			core.ResourceVersionExpectations.Delete(pod)
+			logger.Info("ResourceVersionExpectations unsatisfied overtime for Pod, wait for cache event timeout", "pod", klog.KObj(observed), "timeout", unsatisfiedDuration)
+			core.ResourceVersionExpectations.Delete(observed)
 			// Do not continue with a known-stale cached Pod; requeue briefly before reading it again.
 			return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, true
 		}

@@ -7495,6 +7495,7 @@ func TestReconcile_ResourceVersionExpectations(t *testing.T) {
 		name          string
 		target        string
 		podVersion    string
+		boundPodName  string
 		phase         agentsv1alpha1.SandboxPhase
 		metadataOnly  bool
 		recreated     bool
@@ -7504,6 +7505,7 @@ func TestReconcile_ResourceVersionExpectations(t *testing.T) {
 		{name: "Sandbox cache stale", target: "sandbox", expectBlocked: true},
 		{name: "Claim Pod cache stale", target: "pod", podVersion: "10", phase: agentsv1alpha1.SandboxRunning, expectBlocked: true},
 		{name: "SUO Pod cache stale", target: "pod", podVersion: "10", phase: agentsv1alpha1.SandboxUpgrading, expectBlocked: true},
+		{name: "SUO adopted Pod cache stale", target: "pod", podVersion: "10", boundPodName: "adopted-pod", phase: agentsv1alpha1.SandboxUpgrading, expectBlocked: true},
 		{name: "metadata-only still respects pending Pod version", target: "pod", podVersion: "10", metadataOnly: true, expectBlocked: true},
 		{name: "Pod cache reaches written version", target: "pod", podVersion: "20"},
 		{name: "Pod cache exceeds written version", target: "pod", podVersion: "21"},
@@ -7531,6 +7533,11 @@ func TestReconcile_ResourceVersionExpectations(t *testing.T) {
 					Labels: map[string]string{agentsv1alpha1.PodLabelTemplateHash: "old"}},
 				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "nginx:1",
 					Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}}}}},
+			}
+			if tt.boundPodName != "" {
+				pod.Name = tt.boundPodName
+				pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.SandboxControllerKind)}
+				box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
 			}
 			if tt.metadataOnly {
 				box.Spec.Template.Spec = *pod.Spec.DeepCopy()
