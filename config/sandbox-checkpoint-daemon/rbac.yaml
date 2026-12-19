@@ -1,0 +1,52 @@
+# Permissions for the sandbox checkpoint daemon.
+#
+# Declared with the component rather than generated into controller-role,
+# because the daemon is a separate failure domain from
+# daemon-sandbox-controller: it runs on every node with access to the CRI
+# socket, so it must not inherit the controller's permissions or lend it
+# these. Same approach as config/daemon-identity-provider/rbac.yaml.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sandbox-checkpoint-daemon
+  labels:
+    component: sandbox-checkpoint-daemon
+    app.kubernetes.io/name: sandbox-checkpoint-daemon
+rules:
+  # The daemon claims a Checkpoint, writes its status and holds a finalizer
+  # while the artifacts exist on the node. The patch verb on checkpoints is
+  # what the finalizer add/remove uses.
+  - apiGroups: ["agents.kruise.io"]
+    resources: ["checkpoints"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["agents.kruise.io"]
+    resources: ["checkpoints/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["agents.kruise.io"]
+    resources: ["checkpoints/finalizers"]
+    verbs: ["update"]
+  # Sandboxes supply the template the pod template delta is computed against.
+  - apiGroups: ["agents.kruise.io"]
+    resources: ["sandboxes"]
+    verbs: ["get", "list", "watch"]
+  # Pods resolve the checkpoint target and its runtime class. The informer is
+  # restricted to this node at runtime, but RBAC cannot express that.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sandbox-checkpoint-daemon
+  labels:
+    component: sandbox-checkpoint-daemon
+    app.kubernetes.io/name: sandbox-checkpoint-daemon
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: sandbox-checkpoint-daemon
+subjects:
+  - kind: ServiceAccount
+    name: sandbox-checkpoint-daemon
+    namespace: sandbox-system
