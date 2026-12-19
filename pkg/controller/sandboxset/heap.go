@@ -23,8 +23,13 @@ import (
 )
 
 // oldestFirst is the less function for sorting sandboxes by creation time ascending (oldest first).
+// Creation timestamps have one-second resolution and the cache lists sandboxes in no fixed order,
+// so ties are broken by name to keep the choice deterministic.
 func oldestFirst(i, j *agentsv1alpha1.Sandbox) bool {
-	return i.CreationTimestamp.Before(&j.CreationTimestamp)
+	if !i.CreationTimestamp.Equal(&j.CreationTimestamp) {
+		return i.CreationTimestamp.Before(&j.CreationTimestamp)
+	}
+	return i.Name < j.Name
 }
 
 // findOldestSandboxes finds the k "smallest" sandboxes according to less from the list without
