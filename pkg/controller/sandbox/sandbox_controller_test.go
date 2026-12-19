@@ -7752,6 +7752,289 @@ func TestReconcile_InstallerUpdateDeadline(t *testing.T) {
 	}
 }
 
+// TestReconcile_UpgradeResumeFinalizesResume verifies that resuming a paused
+// sandbox inside an upgrade runs the same cleanup as a direct resume: the
+// probe state of the pod the pause deleted and the pause finalizer are removed
+// together with the Paused condition.
+func TestReconcile_UpgradeResumeFinalizesResume(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	staleProbeTime := metav1.NewTime(now.Add(-time.Hour))
+	probeCondType := agentsv1alpha1.ProbeConditionPrefix + "activity"
+	unrelatedFinalizer := "example.com/cleanup"
+	sandbox := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "upgrade-resume-sandbox",
+			Namespace:  "default",
+			Finalizers: []string{core.SandboxFinalizer, unrelatedFinalizer},
+		},
+		Spec: agentsv1alpha1.SandboxSpec{
+			UpgradePolicy: &agentsv1alpha1.SandboxUpgradePolicy{
+				Type: agentsv1alpha1.SandboxUpgradePolicyRecreate,
+			},
+			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+				Template: &corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "sandbox", Image: "test:v1"}},
+					},
+				},
+			},
+		},
+		Status: agentsv1alpha1.SandboxStatus{
+			Phase: agentsv1alpha1.SandboxUpgrading,
+			Conditions: []metav1.Condition{
+				{
+					Type:               string(agentsv1alpha1.SandboxConditionUpgrading),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxUpgradingReasonResuming,
+					LastTransitionTime: now,
+				},
+				{
+					Type:               string(agentsv1alpha1.SandboxConditionPaused),
+					Status:             metav1.ConditionTrue,
+					Reason:             agentsv1alpha1.SandboxPausedReasonStopPauseSucceed,
+					LastTransitionTime: now,
+				},
+				{
+					Type:               probeCondType,
+					Status:             metav1.ConditionTrue,
+					Reason:             "idle",
+					Message:            "idle",
+					LastTransitionTime: staleProbeTime,
+				},
+			},
+			Schedules: []agentsv1alpha1.Schedule{{
+				Reason:         agentsv1alpha1.ScheduleReasonProbedSchedule,
+				NextPauseTime:  &staleProbeTime,
+				NextResumeTime: &staleProbeTime,
+			}},
+		},
+	}
+	tests := []struct {
+		name           string
+		podReady       corev1.ConditionStatus
+		upgradePolicy  agentsv1alpha1.SandboxUpgradePolicyType
+		runningUpgrade bool
+		autoPause      bool
+		// alreadyResumed starts from a later reconcile that waits in
+		// ResumeSucceed: the Paused condition is gone and the probe state
+		// belongs to the resumed pod.
+		alreadyResumed bool
+		wantReason     string
+		wantFinalized  bool
+	}{
+		{
+			name:          "resume succeeded: probe state and pause finalizer are removed",
+			podReady:      corev1.ConditionTrue,
+			wantReason:    agentsv1alpha1.SandboxUpgradingReasonResumeSucceed,
+			wantFinalized: true,
+		},
+		{
+			name:          "checkpoint restore resume succeeded: probe state and pause finalizer are removed",
+			podReady:      corev1.ConditionTrue,
+			upgradePolicy: agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore,
+			wantReason:    agentsv1alpha1.SandboxUpgradingReasonResumeSucceed,
+			wantFinalized: true,
+		},
+		{
+			name:          "installer update resume succeeded: probe state and pause finalizer are removed",
+			podReady:      corev1.ConditionTrue,
+			upgradePolicy: agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate,
+			wantReason:    agentsv1alpha1.SandboxUpgradingReasonResumeSucceed,
+			wantFinalized: true,
+		},
+		{
+			name:          "resume succeeded with auto-pause: expired idle result cannot pause the new pod",
+			podReady:      corev1.ConditionTrue,
+			autoPause:     true,
+			wantReason:    agentsv1alpha1.SandboxUpgradingReasonResumeSucceed,
+			wantFinalized: true,
+		},
+		{
+			name:       "resume still waiting for pod ready: nothing is removed",
+			podReady:   corev1.ConditionFalse,
+			wantReason: agentsv1alpha1.SandboxUpgradingReasonResuming,
+		},
+		{
+			name:           "running sandbox with stale Paused entering upgrade: probe state and finalizer are kept",
+			podReady:       corev1.ConditionTrue,
+			runningUpgrade: true,
+		},
+		{
+			name:           "later reconcile waiting in ResumeSucceed: probe state and finalizer are kept",
+			podReady:       corev1.ConditionTrue,
+			alreadyResumed: true,
+			wantReason:     agentsv1alpha1.SandboxUpgradingReasonResumeSucceed,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			box := sandbox.DeepCopy()
+			// The Pod is resolved through its owner reference, which needs a
+			// Sandbox UID. A UID per row keeps resource-version expectations,
+			// which are keyed by UID, from leaking between rows.
+			box.UID = types.UID(tt.name)
+			t.Cleanup(func() { core.ResourceVersionExpectations.Delete(box) })
+			if tt.upgradePolicy != "" {
+				box.Spec.UpgradePolicy.Type = tt.upgradePolicy
+			}
+			if tt.upgradePolicy == agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate {
+				box.Spec.UpgradePolicy.PatchVersion = "v2"
+				box.Spec.UpgradePolicy.Installer = &agentsv1alpha1.InstallerSpec{Image: "installer:v2"}
+				box.Status.UpgradingPatchVersion = "v2"
+			}
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.AutoPauseControllerGate, tt.autoPause)
+			if tt.autoPause {
+				probeBox := makeProbeSandbox(box.Name, box.Status.Phase)
+				box.Spec.Probes = probeBox.Spec.Probes
+				box.Spec.AutoPausePolicy = probeBox.Spec.AutoPausePolicy
+				box.Spec.AutoPausePolicy.Pause.WhenProbedIdleState.MessageRegex = "^idle$"
+			}
+			// Expectations are package-global and keyed by the Sandbox; drop
+			// them so one row cannot gate the reconcile of the next.
+			t.Cleanup(func() { core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box)) })
+			// The template has not changed since the upgrade started.
+			box.Status.UpdateRevision, _ = core.HashSandbox(box)
+			podLabels := map[string]string{}
+			if tt.runningUpgrade {
+				// A Running sandbox whose Pod has an old template hash enters
+				// Upgrading. calculateStatus drops its stale Paused condition,
+				// but the upgrade never passes through ResumeSucceed.
+				box.Status.Phase = agentsv1alpha1.SandboxRunning
+				box.Status.UpdateRevision = "old-hash"
+				box.Status.Conditions = []metav1.Condition{
+					*utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused)),
+					*utils.GetSandboxCondition(&box.Status, probeCondType),
+				}
+				podLabels[agentsv1alpha1.PodLabelTemplateHash] = "old-hash"
+			}
+			if tt.alreadyResumed {
+				box.Annotations = map[string]string{agentsv1alpha1.AnnotationUpgradeResumeTrigger: agentsv1alpha1.True}
+				box.Status.Conditions = []metav1.Condition{
+					{
+						Type:               string(agentsv1alpha1.SandboxConditionUpgrading),
+						Status:             metav1.ConditionFalse,
+						Reason:             agentsv1alpha1.SandboxUpgradingReasonResumeSucceed,
+						LastTransitionTime: now,
+					},
+					*utils.GetSandboxCondition(&box.Status, probeCondType),
+				}
+			}
+			unrelatedCond := metav1.Condition{
+				Type:               "ExternalReady",
+				Status:             metav1.ConditionTrue,
+				Reason:             "Ready",
+				LastTransitionTime: now,
+			}
+			box.Status.Conditions = append(box.Status.Conditions, unrelatedCond)
+			wantProbeCond := *utils.GetSandboxCondition(&box.Status, probeCondType)
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      box.Name,
+					Namespace: box.Namespace,
+					Labels:    podLabels,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: agentsv1alpha1.SchemeGroupVersion.String(),
+						Kind:       agentsv1alpha1.SandboxControllerKind.Kind,
+						Name:       box.Name,
+						UID:        box.UID,
+						Controller: ptr.To(true),
+					}},
+				},
+				Spec: corev1.PodSpec{
+					NodeName:   "node-1",
+					Containers: []corev1.Container{{Name: "sandbox", Image: "test:v1"}},
+				},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					PodIP: "10.0.0.2",
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.PodReady, Status: tt.podReady, LastTransitionTime: now},
+					},
+				},
+			}
+
+			fakeRecorder := record.NewFakeRecorder(100)
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: pod.Spec.NodeName}}
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&agentsv1alpha1.Sandbox{}).WithObjects(box, pod, node).Build()
+			rl := core.NewRateLimiter()
+			reconciler := &SandboxReconciler{
+				Client:   fakeClient,
+				Scheme:   scheme,
+				recorder: fakeRecorder,
+				controls: core.NewSandboxControl(core.SandboxControlArgs{
+					Client:      fakeClient,
+					Recorder:    fakeRecorder,
+					RateLimiter: rl,
+					PodControl:  core.NewPodControl(fakeClient, fakeRecorder, core.GeneratePodFromSandbox),
+				}),
+				checkpointControl: core.NewCheckpointControl(fakeClient, fakeRecorder),
+				rateLimiter:       rl,
+			}
+
+			_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)})
+			require.NoError(t, err)
+
+			got := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(box), got))
+			probeCond := utils.GetSandboxCondition(&got.Status, probeCondType)
+			require.Len(t, got.Status.Schedules, 1)
+			assert.Equal(t, agentsv1alpha1.ScheduleReasonProbedSchedule, got.Status.Schedules[0].Reason)
+			assert.Equal(t, &unrelatedCond, utils.GetSandboxCondition(&got.Status, unrelatedCond.Type), "unrelated condition must be kept")
+			assert.Contains(t, got.Finalizers, unrelatedFinalizer, "unrelated finalizer must be kept")
+			if tt.runningUpgrade {
+				require.Equal(t, agentsv1alpha1.SandboxUpgrading, got.Status.Phase)
+				assert.Equal(t, &wantProbeCond, probeCond, "probe condition of the live pod must be kept")
+				assert.Equal(t, sandbox.Status.Schedules, got.Status.Schedules, "schedule times must be kept")
+				assert.Contains(t, got.Finalizers, core.SandboxFinalizer, "finalizer must be kept")
+				return
+			}
+			upgradeCond := utils.GetSandboxCondition(&got.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
+			require.NotNil(t, upgradeCond)
+			require.Equal(t, tt.wantReason, upgradeCond.Reason)
+			pausedCond := utils.GetSandboxCondition(&got.Status, string(agentsv1alpha1.SandboxConditionPaused))
+			if tt.wantFinalized {
+				assert.Nil(t, pausedCond, "Paused condition must be removed")
+				assert.Nil(t, probeCond, "probe condition of the deleted pod must be removed")
+				assert.Nil(t, got.Status.Schedules[0].NextPauseTime, "probe-driven pause time must be cleared")
+				assert.Nil(t, got.Status.Schedules[0].NextResumeTime, "probe-driven resume time must be cleared")
+				assert.NotContains(t, got.Finalizers, core.SandboxFinalizer, "pause finalizer must be removed")
+				if tt.autoPause {
+					// With no phase-two template patch or resume trigger, the next
+					// reconcile abandons the upgrade and evaluates auto-pause in Running.
+					_, err = reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)})
+					require.NoError(t, err)
+					require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(box), got))
+					require.Equal(t, agentsv1alpha1.SandboxRunning, got.Status.Phase)
+					assert.False(t, got.Spec.Paused, "expired idle state from the deleted pod must not trigger auto-pause")
+					assert.Nil(t, utils.GetSandboxCondition(&got.Status, probeCondType))
+
+					// A Running reconcile mirrors the new pod's missing probe as
+					// Unknown; that is still insufficient to decide to pause.
+					_, err = reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)})
+					require.NoError(t, err)
+					require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(box), got))
+					assert.False(t, got.Spec.Paused, "wait for a usable probe result from the new pod")
+					probeCond = utils.GetSandboxCondition(&got.Status, probeCondType)
+					require.NotNil(t, probeCond)
+					assert.Equal(t, metav1.ConditionUnknown, probeCond.Status)
+					assert.Nil(t, findSchedule(&got.Status, agentsv1alpha1.ScheduleReasonProbedIdle))
+				}
+				return
+			}
+			if !tt.alreadyResumed {
+				assert.NotNil(t, pausedCond, "Paused condition must be kept while resuming")
+			}
+			assert.Equal(t, &wantProbeCond, probeCond, "probe condition must be kept")
+			assert.Equal(t, sandbox.Status.Schedules, got.Status.Schedules, "schedule times must be kept")
+			assert.Contains(t, got.Finalizers, core.SandboxFinalizer, "finalizer must be kept")
+		})
+	}
+}
+
 // TestReconcile_ErrorPath_UpdatesSandboxStatus tests that when EnsureSandboxUpdated returns an error,
 // the error path persists sandbox status via updateSandboxStatus before returning the error.
 func TestReconcile_ErrorPath_UpdatesSandboxStatus(t *testing.T) {
