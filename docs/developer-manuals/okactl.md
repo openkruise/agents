@@ -253,6 +253,13 @@ okactl create suo -l <key=value> <container=image> [container=image ...] [flags]
 - The selector supports full Kubernetes label selector syntax, including `key=value`,
   `key!=value`, `key in (v1,v2)`, and `!key`
 - Image arguments must be in `container=image` format
+- Each container must exist in `spec.template.spec.containers` of every matched sandbox
+  that the SandboxUpdateOps can update; otherwise the command fails with
+  `container "<name>" not found in sandbox "<sandbox>"` and no SandboxUpdateOps is created.
+  A matched sandbox that uses `templateRef` instead of an inline `spec.template` also
+  fails the command. Matched sandboxes that are being deleted, are `Succeeded` or
+  `Failed`, or are controlled by a SandboxSet are not checked, because the
+  SandboxUpdateOps never updates them
 
 ### Examples
 
