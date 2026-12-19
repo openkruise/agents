@@ -277,6 +277,9 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		// created), not an error to surface to the workqueue.
 		pod, err = nil, nil
 	}
+	// Keep the observed version even if ownership filtering hides the Pod
+	// from lifecycle operations. A stale read cannot establish that it is gone.
+	cachedPod := pod
 	// A binding can still point to a Pod that was transferred or whose name
 	// was reused. Pending handles name conflicts explicitly.
 	phase := box.Status.Phase
@@ -349,15 +352,15 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, nil
 	}
 
-	if pod != nil {
-		core.ResourceVersionExpectations.Observe(pod)
-		if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(pod); !isSatisfied {
+	if observed := cmp.Or(pod, cachedPod); observed != nil {
+		core.ResourceVersionExpectations.Observe(observed)
+		if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(observed); !isSatisfied {
 			if unsatisfiedDuration < expectations.ExpectationTimeout {
-				klog.FromContext(ctx).Info("Not satisfied resourceVersion for Pod, wait for cache event", "pod", klog.KObj(pod))
+				klog.FromContext(ctx).Info("Not satisfied resourceVersion for Pod, wait for cache event", "pod", klog.KObj(observed))
 				return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, nil
 			}
-			klog.FromContext(ctx).Info("ResourceVersionExpectations unsatisfied overtime for Pod, wait for cache event timeout", "pod", klog.KObj(pod), "timeout", unsatisfiedDuration)
-			core.ResourceVersionExpectations.Delete(pod)
+			klog.FromContext(ctx).Info("ResourceVersionExpectations unsatisfied overtime for Pod, wait for cache event timeout", "pod", klog.KObj(observed), "timeout", unsatisfiedDuration)
+			core.ResourceVersionExpectations.Delete(observed)
 			// Do not continue with a known-stale cached Pod; requeue briefly before reading it again.
 			return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, nil
 		}

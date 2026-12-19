@@ -393,8 +393,8 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 
 	reclaim := agentsv1alpha1.PauseStrategyTypeFor(box) == agentsv1alpha1.PauseStrategyReclaim
 	resumed := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
-	if pod != nil && metav1.IsControlledBy(pod, box) && (reclaim || isReclaimAdoptionCondition(resumed)) &&
-		UpdateStatusIfPodCompleted(pod, newStatus) {
+	reclaimResume := reclaim || isReclaimAdoptionCondition(resumed)
+	if reclaimResume && utils.IsPodOwnedBySandbox(pod, box) && UpdateStatusIfPodCompleted(pod, newStatus) {
 		setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimFailed, newStatus.Message, time.Now())
 		utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 		return nil
@@ -412,6 +412,11 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 
 	// when pod is running, transition sandbox from resuming to running
 	if pod.Status.Phase == corev1.PodRunning && isContainersConsistent(ctx, pod, box) {
+		// A replacement Pod starts a new delivery even when the template
+		// revision is unchanged. A previous resize rejection must not block Ready.
+		if reclaimResume {
+			utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+		}
 		// Unconditionally set Resumed=True (instead of flipping an existing
 		// False) so the upgrade Resuming stage works even when Resumed was
 		// not pre-seeded.

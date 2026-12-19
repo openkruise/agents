@@ -39,6 +39,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/utils"
@@ -5281,19 +5282,35 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		donor, pod := reclaimDonor(runtimes)
 		box := reclaimBox(runtimes, true)
 		coldStartTemplate(box)
-		control, _ := newControl(t, box, donor, pod)
+		// The previous Pod failed delivery at the same template revision.
+		box.Status.Conditions = append(box.Status.Conditions, metav1.Condition{
+			Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: metav1.ConditionFalse,
+			Reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
+		})
+		box.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = "true"
+		metav1.SetMetaDataAnnotation(&donor.ObjectMeta, agentsv1alpha1.AnnotationExternalSandboxWebhook, "true")
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		approver := &fakeGateApprover{err: fmt.Errorf("approval pending")}
+		externalhook.Register(approver)
+		t.Cleanup(func() { externalhook.Register(nil) })
+		cli := reclaimTestClient(t, box, donor, pod)
+		recorder := record.NewFakeRecorder(20)
+		control := NewCommonControl(SandboxControlArgs{
+			Client: cli, APIReader: cli, Recorder: recorder,
+			PodControl: NewPodControl(cli, recorder, GeneratePodFromSandbox),
+		})
 		newStatus := box.Status.DeepCopy()
 
-		require.NoError(t, control.handleResume(t.Context(), EnsureFuncArgs{Box: box, NewStatus: newStatus}))
+		require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: box, NewStatus: newStatus}))
 		require.Equal(t, pod.Name, newStatus.PodInfo.Name)
 		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 		require.NotNil(t, cond)
 		require.Equal(t, metav1.ConditionFalse, cond.Status)
 		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
 		box.Status = *newStatus
-		require.NoError(t, control.Status().Update(t.Context(), box))
+		require.NoError(t, cli.Status().Update(t.Context(), box))
 		boundPod := &corev1.Pod{}
-		require.NoError(t, control.Get(t.Context(), client.ObjectKeyFromObject(pod), boundPod))
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(pod), boundPod))
 		newStatus = box.Status.DeepCopy()
 		require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Pod: boundPod, Box: box, NewStatus: newStatus}))
 		require.Equal(t, agentsv1alpha1.SandboxRunning, newStatus.Phase)
@@ -5302,7 +5319,27 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		require.Equal(t, metav1.ConditionTrue, cond.Status)
 		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
 		require.NotNil(t, utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized)))
-		require.True(t, apierrors.IsNotFound(control.Get(t.Context(), client.ObjectKeyFromObject(box), &corev1.Pod{})))
+		require.True(t, apierrors.IsNotFound(cli.Get(t.Context(), client.ObjectKeyFromObject(box), &corev1.Pod{})))
+
+		// Approval runs during initialization, with the new binding on the receiver.
+		require.Zero(t, approver.called)
+		box.Status = *newStatus
+		args := EnsureFuncArgs{Pod: boundPod, Box: box, NewStatus: box.Status.DeepCopy()}
+		_, err := control.EnsureSandboxUpdated(t.Context(), args)
+		require.ErrorIs(t, err, approver.err)
+		require.NotNil(t, approver.got)
+		require.Equal(t, box.UID, approver.got.UID)
+		require.Equal(t, pod.UID, approver.got.Status.PodInfo.PodUID)
+		box.Status = *args.NewStatus
+		require.False(t, utils.IsSandboxReady(box))
+
+		approver.err = nil
+		args.NewStatus = box.Status.DeepCopy()
+		_, err = control.EnsureSandboxUpdated(t.Context(), args)
+		require.NoError(t, err)
+		box.Status = *args.NewStatus
+		require.True(t, utils.IsSandboxReady(box))
+		require.EqualValues(t, 1, box.Status.ReclaimCount)
 	})
 
 	t.Run("without stock the resume waits until the deadline before creating", func(t *testing.T) {
