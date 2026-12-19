@@ -682,6 +682,80 @@ func TestExecutionStatusPreservesKnownResult(t *testing.T) {
 	require.Equal(t, terminal, current.Status)
 }
 
+func TestExecutionStaleViewOfTerminalBuildCleansUp(t *testing.T) {
+	deleteErr := errors.New("build Sandbox deletion unavailable")
+	for _, tt := range []struct {
+		name      string
+		phase     api.SandboxTemplateBuildPhase
+		reason    string
+		deleteErr error
+	}{
+		{name: "Failed", phase: api.SandboxTemplatePhaseFailed, reason: buildReasonExecutionFailed},
+		{name: "Ready retains capture", phase: api.SandboxTemplatePhaseReady, reason: buildReasonCaptured},
+		{name: "Failed without BuildReady", phase: api.SandboxTemplatePhaseFailed},
+		{name: "Failed deletion retries", phase: api.SandboxTemplatePhaseFailed, reason: buildReasonExecutionFailed, deleteErr: deleteErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, version, box, _ := executionFixture(t)
+			version.Status = api.SandboxTemplateStatus{Phase: api.SandboxTemplatePhaseBuilding, ObservedGeneration: version.Generation, Conditions: []metav1.Condition{{Type: buildReadyCondition, Status: metav1.ConditionFalse, Reason: buildReasonRunning, ObservedGeneration: version.Generation, LastTransitionTime: metav1.Now()}}}
+			require.NoError(t, r.Status().Update(t.Context(), version))
+			stale := version.DeepCopy()
+			version.Status.Phase = tt.phase
+			if tt.reason == "" {
+				version.Status.Conditions = nil
+			} else {
+				version.Status.Conditions[0].Reason = tt.reason
+			}
+			var checkpoint *api.Checkpoint
+			if tt.phase == api.SandboxTemplatePhaseReady {
+				version.Status.Conditions[0].Status = metav1.ConditionTrue
+				checkpoint = &api.Checkpoint{
+					ObjectMeta: metav1.ObjectMeta{Name: version.Name + "-checkpoint", Namespace: version.Namespace, UID: "checkpoint-uid", OwnerReferences: box.OwnerReferences},
+					Status:     api.CheckpointStatus{Phase: api.CheckpointSucceeded, CheckpointId: "backend-snapshot"},
+				}
+				require.NoError(t, r.Create(t.Context(), checkpoint))
+				version.Status.Artifacts = []api.SandboxTemplateArtifact{{Type: api.SandboxTemplateArtifactCheckpoint, Name: checkpoint.Name, Value: checkpoint.Status.CheckpointId}}
+			}
+			require.NoError(t, r.Status().Update(t.Context(), version))
+			terminal := version.Status.DeepCopy()
+			if tt.deleteErr != nil {
+				// Fail only the first DELETE so the next reconcile can retry.
+				failed := false
+				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*api.Sandbox); ok && !failed {
+						failed = true
+						return tt.deleteErr
+					}
+					return c.Delete(ctx, obj, opts...)
+				}})
+			}
+			// The live build is terminal, but this reconcile still sees Running.
+			// Status writes do not wake the controller, so it must release the
+			// build Sandbox here while preserving the published result.
+			_, err := r.reconcileBuild(t.Context(), stale)
+			if tt.deleteErr != nil {
+				require.ErrorIs(t, err, tt.deleteErr)
+				require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(box), &api.Sandbox{}))
+				current := &api.SandboxTemplate{}
+				require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
+				require.Equal(t, *terminal, current.Status)
+				_, err = r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)})
+			}
+			require.NoError(t, err)
+			current := &api.SandboxTemplate{}
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
+			require.Equal(t, *terminal, current.Status)
+			if checkpoint != nil {
+				captured := &api.Checkpoint{}
+				require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(checkpoint), captured))
+				require.Equal(t, checkpoint.Status, captured.Status)
+				require.Nil(t, captured.DeletionTimestamp)
+			}
+			require.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(box), &api.Sandbox{})), "build sandbox must be deleted")
+		})
+	}
+}
+
 func TestExecutionStatusRetriesMetadataConflict(t *testing.T) {
 	for _, tt := range []struct {
 		name      string

@@ -294,6 +294,12 @@ func (r *Reconciler) runBuild(ctx context.Context, version *api.SandboxTemplate,
 			// a previous execution keeps its result; only an actively
 			// Running build gets marked Interrupted.
 			if condition := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition); condition == nil || condition.Reason != buildReasonRunning {
+				// The live Version may already be terminal while this
+				// reconcile started from a stale view; its status writes do
+				// not wake the controller, so release the build resources now.
+				if buildTerminal(version) {
+					return r.cleanupBuild(ctx, version)
+				}
 				return ctrl.Result{}, nil
 			}
 			finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
