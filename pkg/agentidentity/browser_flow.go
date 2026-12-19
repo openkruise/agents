@@ -250,7 +250,8 @@ func (s *resourceService) githubCallback(w http.ResponseWriter, r *http.Request)
 		browserResult(w, http.StatusBadRequest)
 		return
 	}
-	if err := s.completeGitHub(ctx, claimed, access, query.Get("code")); err != nil {
+	if stage, err := s.completeGitHub(ctx, claimed, access, query.Get("code")); err != nil {
+		klog.InfoS("[DEBUG-github-delegation] GitHub authorization failed", "requestID", requestID, "stage", stage, "reason", githubAuthorizationFailureReason(err))
 		browserResult(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -258,34 +259,34 @@ func (s *resourceService) githubCallback(w http.ResponseWriter, r *http.Request)
 	browserResult(w, http.StatusOK)
 }
 
-func (s *resourceService) completeGitHub(ctx context.Context, session *delegation.Session, access resourceAccess, code string) error {
+func (s *resourceService) completeGitHub(ctx context.Context, session *delegation.Session, access resourceAccess, code string) (string, error) {
 	key := delegation.DelegationKey{
 		Namespace: session.Key.Namespace, AgentIdentity: session.AgentIdentity, CredentialProvider: session.CredentialProvider,
 		UserIssuer: session.UserIssuer, UserSubject: session.UserSubject,
 	}
 	previous, err := s.delegations.Get(ctx, key)
 	if err != nil && !errors.Is(err, delegation.ErrNotFound) {
-		return err
+		return "read_delegation", err
 	}
 	if session.Expired(time.Now()) {
-		return delegation.ErrExpired
+		return "exchange_code", delegation.ErrExpired
 	}
 	token, err := access.provider.ExchangeGitHubCode(ctx, s.github, code, authzcode.Verifier(session.Verifier))
 	if err != nil {
-		return err
+		return "exchange_code", err
 	}
 	probe, err := s.probeGitHub(ctx, token.AccessToken)
 	if err != nil {
-		return err
+		return "probe_github_user", err
 	}
 	if !scopesFit(session.Scopes, probe.scopes) || !tokenScopesFit(token, session.Scopes) {
-		return credential.ErrScopeNotAllowed
+		return "check_scopes", credential.ErrScopeNotAllowed
 	}
 	if _, err := s.sessionAccess(ctx, session); err != nil {
-		return err
+		return "recheck_access", err
 	}
 	if session.Expired(time.Now()) {
-		return delegation.ErrExpired
+		return "write_delegation", delegation.ErrExpired
 	}
 	record := &delegation.Delegation{
 		Key: key, AgentIdentityUID: session.AgentIdentityUID, ProviderUID: session.ProviderUID, ProviderConfig: session.ProviderConfig,
@@ -297,7 +298,29 @@ func (s *resourceService) completeGitHub(ctx context.Context, session *delegatio
 	}
 	// A concurrent authorization or refresh wins. Never redeem the code again
 	// or overwrite a credential based on a version read after the exchange.
-	return s.delegations.Put(ctx, record)
+	if err := s.delegations.Put(ctx, record); err != nil {
+		return "write_delegation", err
+	}
+	return "", nil
+}
+
+func githubAuthorizationFailureReason(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, delegation.ErrExpired):
+		return "session_expired"
+	case errors.Is(err, delegation.ErrConflict):
+		return "storage_conflict"
+	case errors.Is(err, credential.ErrScopeNotAllowed):
+		return "scope_not_allowed"
+	case errors.Is(err, credential.ErrGitHubUnavailable):
+		return "github_unavailable"
+	default:
+		return "operation_failed"
+	}
 }
 
 func tokenScopesFit(token *oauth2.Token, requested []string) bool {
