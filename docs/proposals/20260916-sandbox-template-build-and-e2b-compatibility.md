@@ -827,10 +827,12 @@ when a replica dies, and what is allowed to be retried.
    arrives — a sandbox that does not converge in time fails with reason
    `Timeout`. Transient gate errors, such as a failed self-heal create or
    a failed read, return as reconcile errors and retry with backoff under
-   the same Version-lifetime bound; only confirmed failures — identity
-   loss, a terminal sandbox, a missing business container — write the
-   terminal Failed result. The transition evidence is durable: a
-   terminated container is the old one being replaced only while a
+   the same Version-lifetime bound. Identity loss, a terminal Sandbox, or a
+   missing business container ends the Build. If the Sandbox reports a
+   definitive startup failure for the submitted image revision, the Build
+   fails immediately with `ExecutionFailed`. The message includes the
+   failure reason from the Sandbox Ready condition.
+   A terminated container is the old one being replaced only while a
    pending in-place update still records its image; any other terminated
    container is the workload dying. The execution budget still starts at
    the first `Running` write, so only real execution consumes it.
@@ -851,9 +853,9 @@ when a replica dies, and what is allowed to be retried.
    is the only status writer, so its own status writes never wake it. A
    Sandbox Update enqueues only when the fields the readiness gate
    consumes changed (spec, deletion, runtime annotations, phase, pod
-   info, revisions, Ready status, and whether InplaceUpdate succeeded),
-   and a Checkpoint Update enqueues only when the capture
-   result changed (spec, deletion, initialization annotations, phase,
+   info, revisions, Ready status, definitive startup failure reason, and
+   whether InplaceUpdate succeeded). A Checkpoint Update enqueues only
+   when the capture result changed (spec, deletion, initialization annotations, phase,
    message, backend ID, observed generation).
 6. **Cancellation.** Target Version deletion, expiry, or replacement,
    and process shutdown cancel the in-flight execution. The next step

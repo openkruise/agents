@@ -55,7 +55,10 @@ const (
 	buildRootUser       = "root"
 )
 
-var errExecutionInterrupted = errors.New("build execution identity changed or is being deleted")
+var (
+	errExecutionInterrupted = errors.New("build execution identity changed or is being deleted")
+	errBuildSandboxFailed   = errors.New("build sandbox startup failed")
+)
 
 const executionIdentityAnnotation = template.ExecutionIdentityAnnotation
 
@@ -109,6 +112,9 @@ func (r *Reconciler) reconcileBuild(ctx context.Context, version *api.SandboxTem
 	// The Version lifetime bounds them.
 	session, box, err := r.executionReady(ctx, version)
 	if err != nil {
+		if errors.Is(err, errBuildSandboxFailed) {
+			return ctrl.Result{}, r.failBuild(ctx, version, buildReasonExecutionFailed, err.Error())
+		}
 		// Confirmed failures write the terminal result; transient errors —
 		// a failed self-heal create, a failed read — retry with backoff,
 		// bounded by the same Version lifetime as the waiting gate.
@@ -429,8 +435,14 @@ func (r *Reconciler) probeExecutionSandbox(ctx context.Context, session *executi
 	if err != nil {
 		return nil, false, err
 	}
-	converged := revisionConverged(box, image, revision)
+	revisionMatches := matchesBuildRevision(box, image, revision)
+	readyStatus, failure := buildSandboxReadiness(box)
+	converged := revisionMatches && box.Status.Phase == api.SandboxRunning &&
+		readyStatus == metav1.ConditionTrue && inplaceUpdateSucceeded(box)
 	if !converged && session.containerID == "" {
+		if revisionMatches && failure != "" {
+			return nil, false, fmt.Errorf("%w: %s", errBuildSandboxFailed, failure)
+		}
 		return nil, false, nil
 	}
 	pod := &corev1.Pod{}
@@ -505,11 +517,22 @@ func terminatedOldContainer(pod *corev1.Pod, container *corev1.ContainerStatus) 
 	return ok && container.ImageID != "" && container.ImageID == last.ImageID
 }
 
-func revisionConverged(box *api.Sandbox, image, revision string) bool {
+func matchesBuildRevision(box *api.Sandbox, image, revision string) bool {
 	container := template.BusinessContainer(box.Spec.Template)
 	return container != nil && container.Image == image &&
-		box.Status.ObservedGeneration == box.Generation && box.Status.UpdateRevision == revision &&
-		box.Status.Phase == api.SandboxRunning && utils.IsSandboxReady(box) && inplaceUpdateSucceeded(box)
+		box.Status.ObservedGeneration == box.Generation && box.Status.UpdateRevision == revision
+}
+
+// Only definitive startup failures end the wait for the submitted image.
+func buildSandboxReadiness(box *api.Sandbox) (status metav1.ConditionStatus, failureReason string) {
+	ready := meta.FindStatusCondition(box.Status.Conditions, string(api.SandboxConditionReady))
+	if ready == nil {
+		return "", ""
+	}
+	if ready.Status == metav1.ConditionFalse && utils.IsSandboxDefinitiveStartupFailureReason(ready.Reason) {
+		return ready.Status, ready.Reason
+	}
+	return ready.Status, ""
 }
 
 func inplaceUpdateSucceeded(box *api.Sandbox) bool {

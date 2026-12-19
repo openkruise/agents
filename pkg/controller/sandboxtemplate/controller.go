@@ -24,7 +24,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -161,19 +160,13 @@ func managedSandboxEvents() predicate.Funcs {
 				!equality.Semantic.DeepEqual(old.Status.PodInfo, current.Status.PodInfo) {
 				return true
 			}
-			return !sameConditionStatus(old.Status.Conditions, current.Status.Conditions, string(api.SandboxConditionReady)) ||
+			// A rejected update can change only the reason while Ready stays false.
+			oldReady, oldFailure := buildSandboxReadiness(old)
+			ready, failure := buildSandboxReadiness(current)
+			return oldReady != ready || oldFailure != failure ||
 				inplaceUpdateSucceeded(old) != inplaceUpdateSucceeded(current)
 		},
 	}
-}
-
-// sameConditionStatus compares the presence and Status of the Ready condition.
-func sameConditionStatus(old, current []metav1.Condition, conditionType string) bool {
-	oldCondition, currentCondition := meta.FindStatusCondition(old, conditionType), meta.FindStatusCondition(current, conditionType)
-	if oldCondition == nil || currentCondition == nil {
-		return oldCondition == nil && currentCondition == nil
-	}
-	return oldCondition.Status == currentCondition.Status
 }
 
 // managedCheckpointEvents keeps only the Checkpoint changes the build

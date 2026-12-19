@@ -480,7 +480,7 @@ func TestManagedSandboxEvents(t *testing.T) {
 				PodInfo:            api.PodInfo{PodIP: "10.0.0.1", PodUID: "pod-uid"},
 				UpdateRevision:     "rev-1",
 				ObservedGeneration: 1,
-				Conditions:         []metav1.Condition{{Type: string(api.SandboxConditionReady), Status: metav1.ConditionTrue}},
+				Conditions:         []metav1.Condition{{Type: string(api.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: api.SandboxReadyReasonInplaceUpdating}},
 			},
 		}
 		for _, m := range mutate {
@@ -506,7 +506,10 @@ func TestManagedSandboxEvents(t *testing.T) {
 		{name: "update revision enqueues", mutate: func(b *api.Sandbox) { b.Status.UpdateRevision = "rev-2" }, want: true},
 		{name: "observed generation enqueues", mutate: func(b *api.Sandbox) { b.Status.ObservedGeneration = 2 }, want: true},
 		{name: "ready condition flip enqueues", mutate: func(b *api.Sandbox) {
-			b.Status.Conditions[0].Status = metav1.ConditionFalse
+			b.Status.Conditions[0].Status = metav1.ConditionTrue
+		}, want: true},
+		{name: "update rejected while still unready enqueues", mutate: func(b *api.Sandbox) {
+			b.Status.Conditions[0].Reason = api.SandboxReadyReasonInplaceUpdateRejected
 		}, want: true},
 		{name: "ready condition removal enqueues", mutate: func(b *api.Sandbox) { b.Status.Conditions = nil }, want: true},
 		{name: "inplace update completion enqueues", mutate: func(b *api.Sandbox) {
@@ -516,8 +519,8 @@ func TestManagedSandboxEvents(t *testing.T) {
 		{name: "node fields do not enqueue", mutate: func(b *api.Sandbox) {
 			b.Status.NodeName, b.Status.SandboxIp = "node-1", "10.0.0.2"
 		}},
-		{name: "ready condition reason edits do not enqueue", mutate: func(b *api.Sandbox) {
-			b.Status.Conditions[0].Reason, b.Status.Conditions[0].Message = "StartupFailed", "waiting"
+		{name: "transient ready reason edits do not enqueue", mutate: func(b *api.Sandbox) {
+			b.Status.Conditions[0].Reason, b.Status.Conditions[0].Message = api.SandboxReadyReasonUnschedulable, "waiting"
 		}},
 		{name: "unrelated conditions do not enqueue", mutate: func(b *api.Sandbox) {
 			b.Status.Conditions = append(b.Status.Conditions, metav1.Condition{Type: "Unrelated", Status: metav1.ConditionTrue})

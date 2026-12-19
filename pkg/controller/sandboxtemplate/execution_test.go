@@ -844,14 +844,42 @@ func TestBuildCaptureBoundaries(t *testing.T) {
 }
 
 func TestBuildImageConvergence(t *testing.T) {
+	for _, reason := range []string{api.SandboxReadyReasonInplaceUpdateRejected, api.SandboxReadyReasonUnsupportedResize} {
+		t.Run(reason, func(t *testing.T) {
+			r, version, box, _ := executionFixture(t)
+			for i := range box.Status.Conditions {
+				box.Status.Conditions[i].Status, box.Status.Conditions[i].Reason = metav1.ConditionFalse, reason
+			}
+			require.NoError(t, r.Status().Update(t.Context(), box))
+			_, err := r.reconcileBuild(t.Context(), version)
+			require.ErrorContains(t, err, reason)
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), version))
+			require.Equal(t, api.SandboxTemplatePhaseFailed, version.Status.Phase)
+			condition := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
+			require.NotNil(t, condition)
+			require.Equal(t, buildReasonExecutionFailed, condition.Reason)
+			require.Contains(t, condition.Message, reason)
+		})
+	}
+
 	for _, tt := range []struct {
 		name   string
 		mutate func(*api.SandboxStatus)
 	}{
 		{"stale generation", func(s *api.SandboxStatus) { s.ObservedGeneration-- }},
 		{"old revision", func(s *api.SandboxStatus) { s.UpdateRevision = "old" }},
+		{"stale rejection", func(s *api.SandboxStatus) {
+			s.ObservedGeneration--
+			s.Conditions[0].Status, s.Conditions[0].Reason = metav1.ConditionFalse, api.SandboxReadyReasonInplaceUpdateRejected
+		}},
+		{"rejected prior revision", func(s *api.SandboxStatus) {
+			s.UpdateRevision = "old"
+			s.Conditions[0].Status, s.Conditions[0].Reason = metav1.ConditionFalse, api.SandboxReadyReasonInplaceUpdateRejected
+		}},
 		{"not running", func(s *api.SandboxStatus) { s.Phase = api.SandboxPending }},
-		{"not ready", func(s *api.SandboxStatus) { s.Conditions[0].Status = metav1.ConditionFalse }},
+		{"unschedulable", func(s *api.SandboxStatus) {
+			s.Conditions[0].Status, s.Conditions[0].Reason = metav1.ConditionFalse, api.SandboxReadyReasonUnschedulable
+		}},
 		{"update in progress", func(s *api.SandboxStatus) { s.Conditions[1].Status = metav1.ConditionFalse }},
 		{"missing success reason", func(s *api.SandboxStatus) { s.Conditions[1].Reason = "" }},
 		{"missing update condition", func(s *api.SandboxStatus) { s.Conditions = s.Conditions[:1] }},
