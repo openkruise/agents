@@ -26,10 +26,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"k8s.io/klog/v2"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
@@ -41,7 +41,20 @@ type ListSandboxesRequest struct {
 	States    []string          `json:"state,omitempty"`
 	NextToken string            `json:"nextToken,omitempty"` // not implemented
 	Limit     int               `json:"limit,omitempty"`
+	// The following fields are parsed from URL query parameters or are internal
+	// flags; they are not part of the JSON request body.
+	// Order is the effective sort direction: the explicit order query value, or
+	// the direction stamped in NextToken when order is omitted.
+	Order           string    `json:"-"`
+	Template        string    `json:"-"`
+	StartedAfter    time.Time `json:"-"`
+	HasStartedAfter bool      `json:"-"`
 }
+
+const (
+	sandboxListOrderAsc  = "asc"
+	sandboxListOrderDesc = "desc"
+)
 
 // ListSandboxes returns a list of all created sandboxes (allocated pods) This API is not ready now.
 func (sc *Controller) ListSandboxes(r *http.Request) (web.ApiResponse[[]*models.Sandbox], *web.ApiError) {
@@ -68,12 +81,12 @@ func (sc *Controller) ListSandboxes(r *http.Request) (web.ApiResponse[[]*models.
 		Namespace: sc.getNamespaceOfUser(user),
 		User:      user.ID.String(),
 	}, &pagination.Paginator[infra.Sandbox]{
-		Limit:     request.Limit,
-		NextToken: request.NextToken,
-		Filter:    getListFilter(request),
-		GetKey: func(sbx infra.Sandbox) string {
-			return sbx.GetAnnotations()[agentsv1alpha1.AnnotationClaimTime]
-		},
+		Limit:              request.Limit,
+		NextToken:          request.NextToken,
+		NormalizeCursorKey: normalizeListCursorTimeKey,
+		Descending:         request.Order != sandboxListOrderAsc,
+		Filter:             getListFilter(request),
+		GetKey:             sandboxClaimSortKey,
 		GetUniqueKey: func(sbx infra.Sandbox) string {
 			return sbx.GetSandboxID()
 		},
@@ -123,16 +136,66 @@ func parseListSandboxesRequest(r *http.Request) (ListSandboxesRequest, *web.ApiE
 				request.States = append(request.States, state)
 			}
 		case "nextToken":
-			request.NextToken = values[0]
+			nextToken, ok := singleQueryValue(values)
+			if !ok {
+				return request, &web.ApiError{
+					Code:    http.StatusBadRequest,
+					Message: "Invalid nextToken: must be a single non-empty value",
+				}
+			}
+			request.NextToken = nextToken
 		case "limit":
-			limit, err := strconv.Atoi(values[0])
+			raw, ok := singleQueryValue(values)
+			if !ok {
+				return request, &web.ApiError{
+					Code:    http.StatusBadRequest,
+					Message: fmt.Sprintf("Invalid limit: must be a single value between %d and %d", models.MinListLimit, models.MaxListLimit),
+				}
+			}
+			limit, err := strconv.Atoi(raw)
 			if err != nil || limit < models.MinListLimit || limit > models.MaxListLimit {
 				return request, &web.ApiError{
 					Code:    http.StatusBadRequest,
-					Message: fmt.Sprintf("Invalid limit: %v, must be between %d and %d", values[0], models.MinListLimit, models.MaxListLimit),
+					Message: fmt.Sprintf("Invalid limit: %v, must be between %d and %d", raw, models.MinListLimit, models.MaxListLimit),
 				}
 			}
 			request.Limit = limit
+		case "order":
+			order, ok := singleQueryValue(values)
+			if !ok || (order != sandboxListOrderAsc && order != sandboxListOrderDesc) {
+				return request, &web.ApiError{
+					Code:    http.StatusBadRequest,
+					Message: "Invalid order: must be a single value of asc or desc",
+				}
+			}
+			request.Order = order
+		case "template":
+			template, ok := singleQueryValue(values)
+			template = strings.ToLower(strings.TrimSpace(template))
+			if !ok || template == "" {
+				return request, &web.ApiError{
+					Code:    http.StatusBadRequest,
+					Message: "Invalid template: must be a single non-empty value",
+				}
+			}
+			if strings.Contains(template, ":") {
+				return request, &web.ApiError{
+					Code:    http.StatusBadRequest,
+					Message: "Invalid template: tags are not supported",
+				}
+			}
+			request.Template = template
+		case "startedAfter":
+			raw, ok := singleQueryValue(values)
+			if !ok {
+				return request, invalidStartedAfter()
+			}
+			startedAfter, err := time.Parse(time.RFC3339, raw)
+			if err != nil {
+				return request, invalidStartedAfter()
+			}
+			request.StartedAfter = startedAfter
+			request.HasStartedAfter = true
 		case "metadata":
 			if len(values) > 0 && values[0] != "" {
 				decodedStr, err := url.QueryUnescape(values[0])
@@ -178,7 +241,61 @@ func parseListSandboxesRequest(r *http.Request) (ListSandboxesRequest, *web.ApiE
 			request.Metadata[key] = values[0]
 		}
 	}
+	// Legacy tokens were issued in ascending order. Default to newest first
+	// only on a first page and keep subsequent pages in the cursor's order.
+	cursorOrder := sandboxListOrderDesc
+	if request.NextToken != "" && !pagination.CursorOrder(request.NextToken, false) {
+		cursorOrder = sandboxListOrderAsc
+	}
+	if request.Order == "" {
+		request.Order = cursorOrder
+	} else if request.NextToken != "" && request.Order != cursorOrder {
+		return request, &web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: "Invalid nextToken: cursor was issued for a different sort order",
+		}
+	}
 	return request, nil
+}
+
+// singleQueryValue reports whether a query parameter has exactly one non-empty value.
+func singleQueryValue(values []string) (string, bool) {
+	if len(values) != 1 || values[0] == "" {
+		return "", false
+	}
+	return values[0], true
+}
+
+func invalidStartedAfter() *web.ApiError {
+	return &web.ApiError{
+		Code:    http.StatusBadRequest,
+		Message: "Invalid startedAfter: must be a single RFC3339 timestamp",
+	}
+}
+
+const listCursorTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
+// Old sandbox and snapshot cursors used RFC3339 keys that may lack fractional
+// digits or be in a different time zone. Compare them at the same precision
+// and in the same time zone as the current list keys.
+func normalizeListCursorTimeKey(key string) string {
+	timestamp, err := time.Parse(time.RFC3339Nano, key)
+	if err != nil {
+		return key
+	}
+	return timestamp.UTC().Format(listCursorTimeLayout)
+}
+
+// sandboxClaimSortKey uses fixed-width UTC fractional seconds so lexical order
+// matches time order, including mixed second and subsecond precision.
+// Missing or unparsable claim times return an empty key, which excludes the
+// sandbox from paginated results.
+func sandboxClaimSortKey(sbx infra.Sandbox) string {
+	claimTime, err := sbx.GetClaimTime()
+	if err != nil || claimTime.IsZero() {
+		return ""
+	}
+	return claimTime.UTC().Format(listCursorTimeLayout)
 }
 
 func getListFilter(request ListSandboxesRequest) func(sbx infra.Sandbox) bool {
@@ -192,6 +309,15 @@ func getListFilter(request ListSandboxesRequest) func(sbx infra.Sandbox) bool {
 		}
 		if !slices.Contains(request.States, e2bSandboxState(state)) {
 			return false
+		}
+		if request.Template != "" && sbx.GetTemplate() != request.Template {
+			return false
+		}
+		if request.HasStartedAfter {
+			claimTime, err := sbx.GetClaimTime()
+			if err != nil || claimTime.Before(request.StartedAfter) {
+				return false
+			}
 		}
 		if len(request.Metadata) > 0 {
 			for key, value := range request.Metadata {
@@ -216,7 +342,7 @@ func (sc *Controller) ListSnapshots(r *http.Request) (web.ApiResponse[[]*models.
 
 	// Parse query parameters
 	limit := models.MaxListLimit
-	var nextTokenParam, sandboxID string
+	var nextTokenParam, sandboxID, name string
 	for key, values := range r.URL.Query() {
 		if len(values) == 0 {
 			continue
@@ -235,11 +361,13 @@ func (sc *Controller) ListSnapshots(r *http.Request) (web.ApiResponse[[]*models.
 			nextTokenParam = values[0]
 		case "sandboxID":
 			sandboxID = values[0]
+		case "name":
+			name = values[0]
 		}
 	}
 
 	log.Info("will list snapshots",
-		"user", user.Name, "userID", user.ID, "limit", limit, "sandboxID", sandboxID, "nextToken", nextTokenParam)
+		"user", user.Name, "userID", user.ID, "limit", limit, "sandboxID", sandboxID, "name", name, "nextToken", nextTokenParam)
 
 	// Build filter function
 	filter := func(cp infra.CheckpointInfo) bool {
@@ -249,11 +377,18 @@ func (sc *Controller) ListSnapshots(r *http.Request) (web.ApiResponse[[]*models.
 		return true
 	}
 
-	checkpoints, nextToken, err := sc.listCheckpointsForUser(r.Context(), user, limit, nextTokenParam, filter)
+	checkpoints, nextToken, err := sc.listCheckpointsForUser(r.Context(), user, name, limit, nextTokenParam, filter)
 	if err != nil {
 		return web.ApiResponse[[]*models.Snapshot]{}, &web.ApiError{
 			Code:    http.StatusNotFound,
 			Message: fmt.Sprintf("Failed to list snapshots: %v", err),
+		}
+	}
+	if name != "" {
+		// known-limit: the newest informer-visible match may lag other replicas.
+		// Strongly consistent aliases require a separate versioned binding.
+		if len(checkpoints) > 0 {
+			checkpoints = checkpoints[len(checkpoints)-1:]
 		}
 	}
 
@@ -267,9 +402,13 @@ func (sc *Controller) ListSnapshots(r *http.Request) (web.ApiResponse[[]*models.
 	// Convert CheckpointInfo to Snapshot
 	snapshots := make([]*models.Snapshot, 0, len(checkpoints))
 	for _, cp := range checkpoints {
+		names := []string{}
+		if cp.Alias != "" {
+			names = []string{cp.Alias}
+		}
 		snapshots = append(snapshots, &models.Snapshot{
 			SnapshotID: cp.CheckpointID,
-			Names:      []string{},
+			Names:      names,
 		})
 	}
 
@@ -279,13 +418,21 @@ func (sc *Controller) ListSnapshots(r *http.Request) (web.ApiResponse[[]*models.
 	}, nil
 }
 
-func (sc *Controller) listCheckpointsForUser(ctx context.Context, user *models.CreatedTeamAPIKey, limit int, nextTokenParam string, filter func(cp infra.CheckpointInfo) bool) ([]infra.CheckpointInfo, string, error) {
+// listCheckpointsForUser lists the user's checkpoints, paginated ascending.
+// A named query instead pulls all matching checkpoints without pagination,
+// so the caller can select the newest visible checkpoint with that alias.
+func (sc *Controller) listCheckpointsForUser(ctx context.Context, user *models.CreatedTeamAPIKey, name string, limit int, nextTokenParam string, filter func(cp infra.CheckpointInfo) bool) ([]infra.CheckpointInfo, string, error) {
+	if name != "" {
+		limit, nextTokenParam = 0, ""
+	}
 	return sc.manager.ListCheckpoints(ctx, infra.SelectSucceededCheckpointsOptions{
 		Namespace: sc.getNamespaceOfUser(user),
 		User:      user.ID.String(),
+		Alias:     name,
 	}, &pagination.Paginator[infra.CheckpointInfo]{
-		Limit:     limit,
-		NextToken: nextTokenParam,
+		Limit:              limit,
+		NextToken:          nextTokenParam,
+		NormalizeCursorKey: normalizeListCursorTimeKey,
 		GetKey: func(cp infra.CheckpointInfo) string {
 			return cp.CreationTimestamp // Sort by creation timestamp
 		},
