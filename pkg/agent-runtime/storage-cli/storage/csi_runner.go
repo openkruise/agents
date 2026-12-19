@@ -26,8 +26,10 @@ import (
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/openkruise/agents/pkg/utils/logs"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // nodePublishVolumeTimeout is the upper bound for a single CSI mount RPC.
@@ -45,27 +47,20 @@ var newClientFn = func(socketPath string) (csi.NodeClient, io.Closer, error) {
 // issues a NodePublishVolume RPC. It is the default mount implementation
 // shared by all Provider implementations that follow the kubelet CSI socket
 // layout (CsiSocketDir/<driver>/CsiSocketFile).
-//
-// debug controls whether the full PublishContext (which may contain credentials
-// such as AK/SK or tokens) is included in the log output. Pass true only in
-// non-production environments for troubleshooting.
-func RunNodePublishVolume(ctx context.Context, driver string, req *csi.NodePublishVolumeRequest, debug bool) error {
+func RunNodePublishVolume(ctx context.Context, driver string, req *csi.NodePublishVolumeRequest) error {
 	socketPath := path.Join(CsiSocketDir, driver, CsiSocketFile)
 	client, closer, err := newClientFn(socketPath)
 	if err != nil {
-		return fmt.Errorf("create CSI client for driver %q: %w", driver, err)
+		return fmt.Errorf("create CSI client for driver %q: %w", logs.SanitizeValue(driver), err)
 	}
 	defer closer.Close()
 
-	// Log non-sensitive request fields at info level.
-	// PublishContext is intentionally omitted here because CSI plugins may
-	// embed credentials (AK/SK, tokens) inside it. Pass debug=true to include
-	// the full context for troubleshooting in non-production environments.
+	// Log non-sensitive request fields at info level. PublishContext is
+	// intentionally omitted because CSI plugins may embed credentials (AK/SK,
+	// tokens) inside it.
 	log.Printf("Sending NodePublishVolume request: driver=%s volumeId=%s stagingTargetPath=%s targetPath=%s readonly=%v",
-		driver, req.VolumeId, req.StagingTargetPath, req.TargetPath, req.Readonly)
-	if debug {
-		log.Printf("[DEBUG] NodePublishVolume publishContext: driver=%s publishContext=%v", driver, req.PublishContext)
-	}
+		logs.SanitizeValue(driver), logs.SanitizeValue(req.VolumeId), logs.SanitizeValue(req.StagingTargetPath),
+		logs.SanitizeValue(req.TargetPath), req.Readonly)
 
 	callCtx, cancel := context.WithTimeout(ctx, nodePublishVolumeTimeout)
 	defer cancel()
@@ -73,9 +68,16 @@ func RunNodePublishVolume(ctx context.Context, driver string, req *csi.NodePubli
 	start := time.Now()
 	resp, err := client.NodePublishVolume(callCtx, req, grpc.WaitForReady(true))
 	if err != nil {
-		return fmt.Errorf("NodePublishVolume failed for driver %q: %w", driver, err)
+		// A plugin may echo credentials or whole requests in its diagnostic
+		// text; retain only the status error so callers can classify with
+		// errors.Is / errors.As and status.Code stays meaningful, while
+		// trusted driver logs hold the plugin's own details.
+		return status.Error(status.Code(err), fmt.Sprintf(
+			"NodePublishVolume failed for driver %q; inspect trusted driver logs for details",
+			logs.SanitizeValue(driver)))
 	}
-	log.Printf("NodePublishVolume succeeded: driver=%s resp=%v costMs=%d", driver, resp, time.Since(start).Milliseconds())
+	log.Printf("NodePublishVolume succeeded: driver=%s resp=%s costMs=%d",
+		logs.SanitizeValue(driver), logs.SanitizeValue(resp.String()), time.Since(start).Milliseconds())
 	return nil
 }
 

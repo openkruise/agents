@@ -11,9 +11,9 @@ envd startup wrapper.
   access modes. Do not weaken either source.
 - Storage CLI providers register under a unique CSI driver name during
   startup; lookup and driver listing remain concurrency-safe.
-- Provider validation must not mutate its request. Never log Secrets. Omit
-  credential-bearing publish context from normal logs; expose it only through
-  the CLI's explicit non-production debug mode.
+- Provider validation must not mutate its request. Never log Secrets or
+  credential-bearing publish context; mount diagnostics surface only
+  sanitized, non-credential fields.
 - Keep internal mount resolution separate from the user-visible target so
   storage providers preserve stable mount behavior.
 - The runtime launcher preserves user argument boundaries and does not
