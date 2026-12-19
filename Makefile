@@ -1,7 +1,5 @@
 # Variables
 BINARY_NAME=sandbox-manager
-GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
-GOLANGCI_LINT_VERSION ?= v2.13.2
 ## Location to install dependencies to
 LOCALBIN ?= $(shell pwd)/bin
 $(LOCALBIN):
@@ -284,6 +282,15 @@ KUSTOMIZE_VERSION ?= v5.6.0
 ENVTEST_VERSION ?= $(shell go list -m -f "{{ .Version }}" sigs.k8s.io/controller-runtime | awk -F'[v.]' '{printf "release-%d.%d", $$2, $$3}')
 #ENVTEST_K8S_VERSION is the version of Kubernetes to use for setting up ENVTEST binaries (i.e. 1.31)
 ENVTEST_K8S_VERSION ?= $(shell go list -m -f "{{ .Version }}" k8s.io/api | awk -F'[v.]' '{printf "1.%d", $$3}')
+# Single source of truth for the golangci-lint version: CI resolves it through
+# the golangci-lint-version target below rather than pinning a second copy in
+# the workflow. Two independent pins are what let the Makefile and CI drift to
+# different versions in the first place.
+GOLANGCI_LINT_VERSION ?= v2.13.2
+
+.PHONY: golangci-lint-version
+golangci-lint-version: ## Print the pinned golangci-lint version for CI to reuse.
+	@echo $(GOLANGCI_LINT_VERSION)
 
 # Run tests
 # -p 1 runs test binaries serially: pkg/proxy, pkg/sandbox-manager and
