@@ -2397,6 +2397,38 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 		},
 	}
 
+	for _, operation := range []string{"claim", "clone"} {
+		t.Run(operation+" forwards explicit authorization and propagates merge failure", func(t *testing.T) {
+			origBuild, origMerge := csiutils.BuildStorageAuthAnnotation, csiutils.MergeStorageAuthAnnotation
+			t.Cleanup(func() {
+				csiutils.BuildStorageAuthAnnotation, csiutils.MergeStorageAuthAnnotation = origBuild, origMerge
+			})
+			buildCalls, mergeCalls := 0, 0
+			csiutils.BuildStorageAuthAnnotation = func(context.Context, ctrlclient.Client, []v1alpha1.CSIMountConfig) (string, string, error) {
+				buildCalls++
+				return "test-authorization", "generated", nil
+			}
+			csiutils.MergeStorageAuthAnnotation = func(explicit, generated string) (string, error) {
+				mergeCalls++
+				require.Equal(t, "explicit", explicit)
+				require.Equal(t, "generated", generated)
+				return "", fmt.Errorf("authorization merge failed")
+			}
+			request := baseRequest
+			request.Metadata = map[string]string{"test-authorization": "explicit"}
+			create := controller.createSandboxWithClone
+			if operation == "claim" {
+				create = controller.createSandboxWithClaim
+			}
+			_, apiErr := create(t.Context(), request, user, "")
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+			assert.Contains(t, apiErr.Message, "authorization merge failed")
+			assert.Equal(t, 1, buildCalls)
+			assert.Equal(t, 1, mergeCalls)
+		})
+	}
+
 	t.Run("hook returns error yields 500", func(t *testing.T) {
 		origHook := csiutils.BuildStorageAuthAnnotation
 		csiutils.BuildStorageAuthAnnotation = func(ctx context.Context, client ctrlclient.Client, mounts []v1alpha1.CSIMountConfig) (string, string, error) {
@@ -2428,11 +2460,11 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 	})
 
 	const storageAuthKey = "security.agents.kruise.io/storage-auth"
-	readClonedSandbox := func(t *testing.T) *agentsv1alpha1.Sandbox {
+	readClonedSandbox := func(t *testing.T, request models.NewSandboxRequest) *agentsv1alpha1.Sandbox {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		resp, apiErr := controller.createSandboxWithClone(ctx, baseRequest, user, "")
+		resp, apiErr := controller.createSandboxWithClone(ctx, request, user, "")
 		require.Nil(t, apiErr)
 		require.Equal(t, http.StatusCreated, resp.Code)
 		require.NotNil(t, resp.Body)
@@ -2447,7 +2479,31 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 		}
 		t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = origHook })
 
-		assert.Equal(t, `[{"provider":"test"}]`, readClonedSandbox(t).Annotations[storageAuthKey])
+		assert.Equal(t, `[{"provider":"test"}]`, readClonedSandbox(t, baseRequest).Annotations[storageAuthKey])
+	})
+
+	t.Run("merge explicit authorization once per clone", func(t *testing.T) {
+		buildCalls, mergeCalls := 0, 0
+		originalMerge := csiutils.MergeStorageAuthAnnotation
+		csiutils.MergeStorageAuthAnnotation = func(explicit, generated string) (string, error) {
+			mergeCalls++
+			require.Equal(t, "explicit-auth", explicit)
+			require.Equal(t, `[{"provider":"test"}]`, generated)
+			return "merged-auth", nil
+		}
+		t.Cleanup(func() { csiutils.MergeStorageAuthAnnotation = originalMerge })
+		request := baseRequest
+		request.Metadata = map[string]string{storageAuthKey: "explicit-auth"}
+		origHook := csiutils.BuildStorageAuthAnnotation
+		csiutils.BuildStorageAuthAnnotation = func(ctx context.Context, client ctrlclient.Client, mounts []v1alpha1.CSIMountConfig) (string, string, error) {
+			buildCalls++
+			return storageAuthKey, `[{"provider":"test"}]`, nil
+		}
+		t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = origHook })
+
+		assert.Equal(t, "merged-auth", readClonedSandbox(t, request).Annotations[storageAuthKey])
+		assert.Equal(t, 1, buildCalls)
+		assert.Equal(t, 1, mergeCalls)
 	})
 
 	t.Run("hook nil does not inject annotation", func(t *testing.T) {
@@ -2455,6 +2511,6 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 		csiutils.BuildStorageAuthAnnotation = nil
 		t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = origHook })
 
-		assert.NotContains(t, readClonedSandbox(t).Annotations, storageAuthKey)
+		assert.NotContains(t, readClonedSandbox(t, baseRequest).Annotations, storageAuthKey)
 	})
 }

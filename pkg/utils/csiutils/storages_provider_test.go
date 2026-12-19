@@ -35,6 +35,49 @@ import (
 	"github.com/openkruise/agents/pkg/utils"
 )
 
+func TestBuildRequestStorageAuthAnnotation(t *testing.T) {
+	origBuild, origMerge := BuildStorageAuthAnnotation, MergeStorageAuthAnnotation
+	t.Cleanup(func() { BuildStorageAuthAnnotation, MergeStorageAuthAnnotation = origBuild, origMerge })
+	for _, tt := range []struct {
+		name           string
+		build, merge   bool
+		explicit, want string
+		mergeError     bool
+	}{
+		{"community default", false, false, "explicit", "", false},
+		{"nil merge retains generated", true, false, "explicit", "generated", false},
+		{"no explicit retains generated", true, true, "", "generated", false},
+		{"request metadata is merged", true, true, "explicit", "merged", false},
+		{"merge failure propagates", true, true, "explicit", "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			BuildStorageAuthAnnotation, MergeStorageAuthAnnotation = nil, nil
+			if tt.build {
+				BuildStorageAuthAnnotation = func(context.Context, client.Client, []v1alpha1.CSIMountConfig) (string, string, error) {
+					return "auth", "generated", nil
+				}
+			}
+			if tt.merge {
+				MergeStorageAuthAnnotation = func(explicit, generated string) (string, error) {
+					assert.Equal(t, "explicit", explicit)
+					assert.Equal(t, "generated", generated)
+					if tt.mergeError {
+						return "", fmt.Errorf("invalid explicit metadata")
+					}
+					return "merged", nil
+				}
+			}
+			_, got, err := BuildRequestStorageAuthAnnotation(t.Context(), nil, nil, map[string]string{"auth": tt.explicit})
+			if tt.mergeError {
+				require.ErrorContains(t, err, "invalid explicit metadata")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestController_generateNodePublishVolumeRequest(t *testing.T) {
 	newSecret := func(name, namespace string) *corev1.Secret {
 		return &corev1.Secret{
@@ -1056,6 +1099,7 @@ func TestGenerateNodePublishVolumeRequest_Attributes(t *testing.T) {
 
 	tests := []struct {
 		name              string
+		driver            string
 		pvAttributes      map[string]string
 		claimAttributes   map[string]string
 		subPath           string
@@ -1063,6 +1107,13 @@ func TestGenerateNodePublishVolumeRequest_Attributes(t *testing.T) {
 		wantVolumeContext map[string]string
 		wantError         string
 	}{
+		{
+			name:              "customfuse combines opaque PV and mount attributes",
+			driver:            "customfuseplugin.csi.alibabacloud.com",
+			pvAttributes:      map[string]string{"backend": "sshfs", "remote": "default-host:/data", "pv-only": "preserved"},
+			claimAttributes:   map[string]string{"remote": "tenant-host:/data", "custom-option": "value", "optional": ""},
+			wantVolumeContext: map[string]string{"backend": "sshfs", "remote": "tenant-host:/data", "pv-only": "preserved", "custom-option": "value", "optional": ""},
+		},
 		{
 			name: "passes arbitrary attributes and overrides PV defaults",
 			pvAttributes: map[string]string{
@@ -1140,12 +1191,16 @@ func TestGenerateNodePublishVolumeRequest_Attributes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			driver := tt.driver
+			if driver == "" {
+				driver = driverName
+			}
 			pv := &corev1.PersistentVolume{
 				ObjectMeta: metav1.ObjectMeta{Name: pvName},
 				Spec: corev1.PersistentVolumeSpec{
 					PersistentVolumeSource: corev1.PersistentVolumeSource{
 						CSI: &corev1.CSIPersistentVolumeSource{
-							Driver:           driverName,
+							Driver:           driver,
 							VolumeAttributes: maps.Clone(tt.pvAttributes),
 						},
 					},
@@ -1155,8 +1210,8 @@ func TestGenerateNodePublishVolumeRequest_Attributes(t *testing.T) {
 			require.NoError(t, err)
 
 			registry := &mockStorageProviderRegistry{
-				supportedDrivers: map[string]bool{driverName: true},
-				providers:        map[string]storages.VolumeMountProvider{driverName: &storages.MountProvider{}},
+				supportedDrivers: map[string]bool{driver: true},
+				providers:        map[string]storages.VolumeMountProvider{driver: &storages.MountProvider{}},
 			}
 			handler := NewCSIMountHandler(cache.GetClient(), cache.GetAPIReader(), registry, utils.DefaultSandboxDeployNamespace)
 
