@@ -167,6 +167,101 @@ func TestCreateVolume(t *testing.T) {
 		assert.Contains(t, err.Error(), "was not bound within 100ms")
 		assert.Contains(t, err.Error(), "Check its binding status")
 	})
+
+	tests := []struct {
+		name             string
+		replace          bool
+		owner            string
+		expectError      string
+		expectNotAllowed bool
+	}{
+		{name: "bound PVC keeps its UID and owner", owner: "user-1"},
+		{name: "bound PVC replaced by same owner", replace: true, owner: "user-1", expectError: "was replaced while waiting for binding"},
+		{name: "bound PVC replaced by another owner", replace: true, owner: "other-user", expectError: "was replaced while waiting for binding"},
+		{name: "bound PVC owner changed", owner: "other-user", expectError: "owned by another user", expectNotAllowed: true},
+		{name: "bound PVC owner annotation cleared", owner: "", expectError: "owned by another user", expectNotAllowed: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "waiting-volume",
+					Namespace:   "sandbox-system",
+					UID:         "uid-original",
+					Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: "user-1"},
+				},
+				Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-original"},
+				Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
+			}
+			c, fakeClient, err := cachetest.NewTestCache(t, pvc)
+			require.NoError(t, err)
+
+			reads := 0
+			racingClient := interceptor.NewClient(fakeClient.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					current, ok := obj.(*corev1.PersistentVolumeClaim)
+					if !ok {
+						return nil
+					}
+					reads++
+					switch reads {
+					case 1:
+						// Bind after the ownership check reads the pending PVC.
+						bound := current.DeepCopy()
+						bound.Status.Phase = corev1.ClaimBound
+						return c.Status().Update(ctx, bound)
+					case 2:
+						// The wait has finished; change the PVC before the final read.
+						changed := current.DeepCopy()
+						changed.Annotations[agentsv1alpha1.AnnotationOwner] = tt.owner
+						if tt.replace {
+							if err := c.Delete(ctx, current); err != nil {
+								return err
+							}
+							changed.UID = "uid-replacement"
+							changed.ResourceVersion = ""
+							changed.Spec.VolumeName = "pv-replacement"
+							if err := c.Create(ctx, changed); err != nil {
+								return err
+							}
+						} else if tt.owner != "user-1" {
+							if err := c.Update(ctx, changed); err != nil {
+								return err
+							}
+						}
+						return c.Get(ctx, key, obj, opts...)
+					}
+					return nil
+				},
+			})
+			i := &Infra{Cache: &apiReaderOverrideCache{Provider: c, client: racingClient}}
+			info, err := i.CreateVolume(t.Context(), infra.CreateVolumeOptions{
+				Namespace:        pvc.Namespace,
+				Name:             pvc.Name,
+				UserID:           "user-1",
+				StorageSize:      resource.MustParse("1Gi"),
+				StorageClass:     "standard",
+				AccessMode:       "ReadWriteOnce",
+				WaitBoundTimeout: time.Second,
+			})
+			require.Equal(t, 2, reads)
+			if tt.expectError != "" {
+				require.ErrorContains(t, err, tt.expectError)
+				assert.Nil(t, info)
+				if tt.expectNotAllowed {
+					assert.Equal(t, managererrors.ErrorNotAllowed, managererrors.GetErrCode(err))
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, info)
+			assert.Equal(t, pvc.Name, info.Name)
+			assert.Equal(t, "pv-original", info.VolumeID)
+		})
+	}
 }
 
 func TestGetVolume(t *testing.T) {

@@ -110,6 +110,13 @@ func (i *Infra) CreateVolume(ctx context.Context, opts infra.CreateVolumeOptions
 		log.Error(err, "Failed to get bound PVC", "name", opts.Name, "namespace", opts.Namespace)
 		return nil, fmt.Errorf("failed to get bound PVC: %w", err)
 	}
+	// The PVC may have been replaced or re-owned after the wait completed.
+	if boundPVC.UID != pvc.UID {
+		return nil, fmt.Errorf("PVC %s/%s was replaced while waiting for binding", opts.Namespace, opts.Name)
+	}
+	if owner := boundPVC.GetAnnotations()[agentsv1alpha1.AnnotationOwner]; owner != opts.UserID {
+		return nil, managererrors.NewError(managererrors.ErrorNotAllowed, "volume %s is owned by another user", opts.Name)
+	}
 
 	log.Info("Volume created and bound", "name", boundPVC.Name, "namespace", opts.Namespace, "volumeID", boundPVC.Spec.VolumeName)
 
