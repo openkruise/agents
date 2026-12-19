@@ -261,6 +261,10 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
+	if box.DeletionTimestamp.IsZero() && box.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf] != "" {
+		// Only the receiver may finish the transfer while its marker is present.
+		return reconcile.Result{}, core.ReleaseStaleReclaimDonorLock(ctx, r.Client, r.recorder, box)
+	}
 
 	// fetch pod
 	pod := &corev1.Pod{}
@@ -273,13 +277,39 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		// created), not an error to surface to the workqueue.
 		pod, err = nil, nil
 	}
-	if pod != nil && box.Status.PodInfo.Name != "" && !utils.IsPodOwnedBySandbox(pod, box) {
-		logger.Error(
-			fmt.Errorf("pod %s/%s is not owned by sandbox %s/%s", pod.Namespace, pod.Name, box.Namespace, box.Name),
-			"Sandbox status bound pod owner reference no longer belongs to sandbox",
-			"sandboxUID", box.UID,
-			"pod", klog.KObj(pod), "podOwner", metav1.GetControllerOf(pod))
-		return reconcile.Result{}, nil
+	// Keep the observed version even if ownership filtering hides the Pod
+	// from lifecycle operations. A stale read cannot establish that it is gone.
+	cachedPod := pod
+	// A binding can still point to a Pod that was transferred or whose name
+	// was reused. Pending handles name conflicts explicitly.
+	phase := box.Status.Phase
+	if pod != nil && !utils.IsPodOwnedBySandbox(pod, box) {
+		waking := phase == agentsv1alpha1.SandboxPaused && !box.Spec.Paused
+		pausing := box.Spec.Paused && (phase == agentsv1alpha1.SandboxPaused || phase == agentsv1alpha1.SandboxRunning)
+		terminating := !box.DeletionTimestamp.IsZero()
+		hasBinding := box.Status.PodInfo.Name != ""
+		// Keep handling unbound, same-name, ownerless Pods on legacy cleanup paths.
+		foreignPod := hasBinding || metav1.GetControllerOfNoCopy(pod) != nil
+		if waking || phase == agentsv1alpha1.SandboxResuming || phase == agentsv1alpha1.SandboxUpgrading || ((pausing || terminating) && foreignPod) {
+			pod = nil
+		} else if hasBinding && phase != agentsv1alpha1.SandboxPending {
+			logger.Error(fmt.Errorf("Pod %s/%s is not owned by Sandbox UID %s", pod.Namespace, pod.Name, box.UID),
+				"Sandbox status bound pod owner reference no longer belongs to sandbox",
+				"pod", klog.KObj(pod), "podOwner", metav1.GetControllerOf(pod))
+			return reconcile.Result{}, nil
+		}
+	}
+	if pod == nil && podKey.Name != box.Name {
+		// A cold replacement may already exist if its status update failed.
+		// Recover it by owner before trying to create or adopt another Pod.
+		replacement := &corev1.Pod{}
+		getErr := r.Get(ctx, req.NamespacedName, replacement)
+		if client.IgnoreNotFound(getErr) != nil {
+			return reconcile.Result{}, getErr
+		}
+		if getErr == nil && utils.IsPodOwnedBySandbox(replacement, box) {
+			pod = replacement
+		}
 	}
 	// Record sandbox lifecycle metrics on every reconcile
 	recordSandboxMetrics(box, pod)
@@ -322,15 +352,15 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, nil
 	}
 
-	if pod != nil {
-		core.ResourceVersionExpectations.Observe(pod)
-		if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(pod); !isSatisfied {
+	if observed := cmp.Or(pod, cachedPod); observed != nil {
+		core.ResourceVersionExpectations.Observe(observed)
+		if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(observed); !isSatisfied {
 			if unsatisfiedDuration < expectations.ExpectationTimeout {
-				klog.FromContext(ctx).Info("Not satisfied resourceVersion for Pod, wait for cache event", "pod", klog.KObj(pod))
+				klog.FromContext(ctx).Info("Not satisfied resourceVersion for Pod, wait for cache event", "pod", klog.KObj(observed))
 				return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, nil
 			}
-			klog.FromContext(ctx).Info("ResourceVersionExpectations unsatisfied overtime for Pod, wait for cache event timeout", "pod", klog.KObj(pod), "timeout", unsatisfiedDuration)
-			core.ResourceVersionExpectations.Delete(pod)
+			klog.FromContext(ctx).Info("ResourceVersionExpectations unsatisfied overtime for Pod, wait for cache event timeout", "pod", klog.KObj(observed), "timeout", unsatisfiedDuration)
+			core.ResourceVersionExpectations.Delete(observed)
 			// Do not continue with a known-stale cached Pod; requeue briefly before reading it again.
 			return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, nil
 		}
@@ -527,6 +557,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	if newStatus.Phase != phaseBefore {
 		logger.Info("Sandbox phase finished", "phase", string(phaseBefore), "nextPhase", string(newStatus.Phase))
 	}
+	requeueAfter = earlierRequeue(requeueAfter, core.ReclaimResumeRequeueAfter(box, newStatus, time.Now()))
 
 	// Handle auto-pause policy (probe-driven pause/resume decisions).
 	// Evaluated after calculateStatus and Ensure* so that probe conditions
@@ -746,7 +777,7 @@ func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.Ens
 	// A retained Sandbox may outlive its Pod. Start runtime cleanup even if
 	// looking up the SessionService or repairing retention metadata fails.
 	if pod != nil {
-		recordEvent := pod.DeletionTimestamp.IsZero()
+		recordEvent := metav1.IsControlledBy(pod, box) && pod.DeletionTimestamp.IsZero()
 		if err := r.getControl(pod).EnsureSandboxTerminated(ctx, args); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -990,15 +1021,11 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 
 	switch newStatus.Phase {
 	case agentsv1alpha1.SandboxPending:
-		// A leftover pod from a previous sandbox generation with the same name
-		// (issue #756) must not drive status: treat it as absent so its terminal
-		// phase cannot complete the new sandbox.
-		if pod != nil {
-			if _, stale := core.StaleSandboxPodOwner(pod, box); stale {
-				pod = nil
-			}
+		// Only this Sandbox's active Pod can drive startup status (issue #756).
+		if pod != nil && (!metav1.IsControlledBy(pod, box) || !pod.DeletionTimestamp.IsZero()) {
+			pod = nil
 		}
-		updateStatusIfPodCompleted(pod, newStatus)
+		core.UpdateStatusIfPodCompleted(pod, newStatus)
 		if isSandboxCompletedPhase(newStatus.Phase) {
 			return newStatus, true
 		}
@@ -1010,7 +1037,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 		// This prevents the sandbox from getting stuck in Failed with dirty
 		// claim metadata when the Pod dies between claim-release and the next reconcile.
 		if isRecycleTriggered(box) {
-			if hasPVCVolumes(box) {
+			if core.HasPVCVolumes(box) {
 				r.rejectRecycle(ctx, box, newStatus, "recycle is not supported for sandboxes with persistent volume claims")
 			} else {
 				logger.Info("Detected recycle trigger")
@@ -1025,7 +1052,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 			newStatus.Phase = agentsv1alpha1.SandboxFailed
 			newStatus.Message = "Pod Not Found"
 		} else {
-			updateStatusIfPodCompleted(pod, newStatus)
+			core.UpdateStatusIfPodCompleted(pod, newStatus)
 		}
 		if isSandboxCompletedPhase(newStatus.Phase) {
 			return newStatus, true
@@ -1178,22 +1205,6 @@ func isRecycleTriggered(box *agentsv1alpha1.Sandbox) bool {
 		box.Annotations[agentsv1alpha1.AnnotationCleanupEnabled] == agentsv1alpha1.True
 }
 
-// hasPVCVolumes returns true if the sandbox has VolumeClaimTemplates or its pod
-// template references any PersistentVolumeClaim volumes.
-func hasPVCVolumes(box *agentsv1alpha1.Sandbox) bool {
-	if len(box.Spec.VolumeClaimTemplates) > 0 {
-		return true
-	}
-	if box.Spec.Template != nil {
-		for _, vol := range box.Spec.Template.Spec.Volumes {
-			if vol.PersistentVolumeClaim != nil {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // rejectRecycle sets a Recycling condition with reason RecycleRejected and records a
 // Warning event. The sandbox stays in its current phase (Running or Paused).
 // The msg parameter provides the specific rejection reason.
@@ -1247,19 +1258,6 @@ func determineUpgradeResumeReason(
 		return agentsv1alpha1.SandboxUpgradingReasonUpgradePod
 	default:
 		return agentsv1alpha1.SandboxUpgradingReasonPreUpgrade
-	}
-}
-
-func updateStatusIfPodCompleted(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus) {
-	if pod == nil || !pod.DeletionTimestamp.IsZero() {
-		return
-	}
-	if pod.Status.Phase == corev1.PodSucceeded {
-		newStatus.Phase = agentsv1alpha1.SandboxSucceeded
-		newStatus.Message = "Pod status phase is Succeeded"
-	} else if pod.Status.Phase == corev1.PodFailed {
-		newStatus.Phase = agentsv1alpha1.SandboxFailed
-		newStatus.Message = "Pod status phase is Failed"
 	}
 }
 

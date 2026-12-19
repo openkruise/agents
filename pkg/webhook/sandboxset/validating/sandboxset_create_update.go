@@ -164,6 +164,12 @@ func validateSandboxSetSpec(spec agentsv1alpha1.SandboxSetSpec, fldPath *field.P
 	errList = append(errList, autopause.ValidateProbes(spec.Probes, fldPath.Child("probes"))...)
 	errList = append(errList, autopause.ValidateAutoPausePolicy(spec.AutoPausePolicy, spec.Probes, fldPath.Child("autoPausePolicy"))...)
 
+	// A Reclaim pool is defined here, so the combinations it cannot honor are
+	// rejected here rather than later, when every Sandbox the pool creates fails
+	// its own admission.
+	errList = append(errList, webhookutils.ValidateReclaimPauseStrategy(spec.PauseStrategy,
+		len(spec.VolumeClaimTemplates), spec.Template, spec.PersistentContents, fldPath)...)
+
 	return errList
 }
 

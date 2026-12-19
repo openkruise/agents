@@ -25,12 +25,14 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
@@ -613,96 +615,110 @@ var _ = Describe("Sandbox", func() {
 		})
 	})
 
-	Context("pod delete protection", func() {
-		It("should deny direct pod deletion when sandbox exists", func() {
-			By("Creating a new Sandbox")
-			Expect(k8sClient.Create(ctx, sandbox)).To(Succeed())
+	Context("Reclaim recovery", func() {
+		resume := func() {
+			sandbox.Spec.Paused = false
+			Expect(updateSandboxSpec(ctx, sandbox)).To(Succeed())
+		}
 
-			By("Waiting for sandbox to reach Running phase")
-			Eventually(func() agentsv1alpha1.SandboxPhase {
-				_ = k8sClient.Get(ctx, types.NamespacedName{
-					Name:      sandbox.Name,
-					Namespace: sandbox.Namespace,
-				}, sandbox)
-				return sandbox.Status.Phase
-			}, time.Second*60, time.Millisecond*500).Should(Equal(agentsv1alpha1.SandboxRunning))
+		adopt := func() *corev1.Pod {
+			pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
+			donor, donorPod := waitForReclaimDonor(ctx, pool, "")
+			resume()
+			adopted := waitForBoundSandboxPod(ctx, sandbox)
+			Expect(adopted.Name).NotTo(Equal(sandbox.Name))
+			Expect(adopted.UID).To(Equal(donorPod.UID))
+			waitForSandboxResourceDeletion(ctx, donor)
+			return adopted
+		}
 
-			By("Getting the associated pod")
-			pod := &corev1.Pod{}
-			Eventually(func() error {
-				return k8sClient.Get(ctx, types.NamespacedName{
-					Name:      sandbox.Name,
-					Namespace: sandbox.Namespace,
-				}, pod)
-			}, time.Second*30, time.Millisecond*500).Should(Succeed())
+		It("cold-starts after an empty pool reaches its reclaim timeout", func() {
+			_, original := claimAndPauseForReclaim(ctx, sandbox, 0)
+			resume()
+			waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionResumed, metav1.ConditionFalse,
+				agentsv1alpha1.SandboxResumeReasonReclaimNoStock)
+			replacement := waitForBoundSandboxPod(ctx, sandbox)
+			Expect(replacement.UID).NotTo(Equal(original.UID))
+			Expect(sandbox.Status.ReclaimCount).To(BeZero())
+			Eventually(func(g Gomega) {
+				events := &corev1.EventList{}
+				g.Expect(k8sClient.List(ctx, events, client.InNamespace(sandbox.Namespace))).To(Succeed())
+				g.Expect(events.Items).To(ContainElement(And(
+					HaveField("InvolvedObject.UID", sandbox.UID),
+					HaveField("Reason", agentsv1alpha1.SandboxResumeReasonReclaimTimeout),
+				)))
+			}, 30*time.Second, time.Second).Should(Succeed())
+		})
 
-			By("Verifying pod has sandbox owner reference")
-			Expect(pod.Labels[utils.PodLabelCreatedBy]).To(Equal(utils.CreatedBySandbox))
-			hasSandboxOwner := false
-			for _, ownerRef := range pod.OwnerReferences {
-				if ownerRef.Kind == "Sandbox" {
-					hasSandboxOwner = true
-					break
-				}
-			}
-			Expect(hasSandboxOwner).To(BeTrue())
+		It("adopts a warm Pod when its donor becomes available during the wait", func() {
+			pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
+			donor, donorPod := waitForReclaimDonor(ctx, pool, "")
+			// Hold the only warm donor so the retry does not depend on Pod startup time.
+			before := donor.DeepCopy()
+			metav1.SetMetaDataAnnotation(&donor.ObjectMeta, agentsv1alpha1.AnnotationLock, "other-claim")
+			Expect(k8sClient.Patch(ctx, donor, client.MergeFrom(before))).To(Succeed())
+			resume()
+			waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionResumed, metav1.ConditionFalse,
+				agentsv1alpha1.SandboxResumeReasonReclaimNoStock)
 
-			By("Attempting to delete pod directly - should be denied by webhook")
-			err := k8sClient.Delete(ctx, pod)
-			// The webhook should deny the deletion, so we expect an error
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("cannot delete"))
-			Expect(err.Error()).To(ContainSubstring("corresponding sandbox"))
+			before = donor.DeepCopy()
+			delete(donor.Annotations, agentsv1alpha1.AnnotationLock)
+			Expect(k8sClient.Patch(ctx, donor, client.MergeFrom(before))).To(Succeed())
+			adopted := waitForBoundSandboxPod(ctx, sandbox)
+			Expect(adopted.UID).To(Equal(donorPod.UID))
+			Expect(sandbox.Status.ReclaimCount).To(Equal(int32(1)))
+		})
 
-			By("Verifying pod still exists after failed deletion")
-			podAfterDelete := &corev1.Pod{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name:      sandbox.Name,
-				Namespace: sandbox.Namespace,
-			}, podAfterDelete)).To(Succeed())
-
-			By("Attempting to evict pod directly - should be denied by webhook")
-			eviction := &policyv1.Eviction{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      sandbox.Name,
-					Namespace: sandbox.Namespace,
+		It("protects an adopted Pod and cold-starts a Sandbox whose name it occupies", func() {
+			adopted := adopt()
+			occupant := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Namespace: sandbox.Namespace, Name: adopted.Name},
+				Spec: agentsv1alpha1.SandboxSpec{
+					EmbeddedSandboxTemplate: *sandbox.Spec.EmbeddedSandboxTemplate.DeepCopy(),
 				},
 			}
-			evictionErr := clientset.CoreV1().Pods(sandbox.Namespace).EvictV1(ctx, eviction)
-			Expect(evictionErr).To(HaveOccurred())
-			Expect(evictionErr.Error()).To(ContainSubstring("cannot delete/evict"))
-			Expect(evictionErr.Error()).To(ContainSubstring("corresponding sandbox exists"))
+			Expect(k8sClient.Create(ctx, occupant)).To(Succeed())
+			DeferCleanup(func() error { return client.IgnoreNotFound(k8sClient.Delete(ctx, occupant)) })
+			replacement := waitForBoundSandboxPod(ctx, occupant)
+			Expect(replacement.Name).To(Equal("sbx-" + string(occupant.UID)))
+			Expect(replacement.UID).NotTo(Equal(adopted.UID))
 
-			By("Verifying pod still exists after failed eviction")
-			podAfterEviction := &corev1.Pod{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name:      sandbox.Name,
-				Namespace: sandbox.Namespace,
-			}, podAfterEviction)).To(Succeed())
-
-			By("Deleting sandbox should succeed and cascade delete pod")
+			assertSandboxPodDeleteProtection(ctx, sandbox, adopted)
+			current := &corev1.Pod{}
 			Expect(k8sClient.Delete(ctx, sandbox)).To(Succeed())
+			waitForSandboxResourceDeletion(ctx, sandbox)
+			waitForSandboxResourceDeletion(ctx, adopted)
+			Expect(k8sClient.Get(ctx, sandboxPodKey(occupant), current)).To(Succeed())
+			Expect(current.UID).To(Equal(replacement.UID))
+		})
 
-			By("Verifying sandbox and pod are both deleted")
-			Eventually(func() bool {
-				err := k8sClient.Get(ctx, types.NamespacedName{
-					Name:      sandbox.Name,
-					Namespace: sandbox.Namespace,
-				}, &agentsv1alpha1.Sandbox{})
-				return err != nil
-			}, time.Second*60, time.Millisecond*500).Should(BeTrue())
-
-			By("Verifying pod is also deleted after sandbox deletion")
-			Eventually(func() bool {
-				err := k8sClient.Get(ctx, types.NamespacedName{
-					Name:      sandbox.Name,
-					Namespace: sandbox.Namespace,
-				}, &corev1.Pod{})
-				return err != nil
-			}, time.Second*30, time.Millisecond*500).Should(BeTrue())
+		It("recreates the actual bound Pod during an upgrade after adoption", func() {
+			adopted := adopt()
+			sandbox.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate}
+			sandbox.Spec.Template.Spec.Containers[0].Image = updateImage
+			Expect(updateSandboxSpec(ctx, sandbox)).To(Succeed())
+			waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionUpgrading, metav1.ConditionTrue,
+				agentsv1alpha1.SandboxUpgradingReasonSucceeded)
+			waitForSandboxResourceDeletion(ctx, adopted)
+			replacement := waitForBoundSandboxPod(ctx, sandbox)
+			Expect(replacement.UID).NotTo(Equal(adopted.UID))
+			Expect(replacement.Spec.Containers).To(ContainElement(And(
+				HaveField("Name", "test-container"), HaveField("Image", updateImage),
+			)))
 		})
 	})
 
+	Context("pod delete protection", func() {
+		It("should deny direct pod deletion when sandbox exists", func() {
+			Expect(k8sClient.Create(ctx, sandbox)).To(Succeed())
+			pod := waitForBoundSandboxPod(ctx, sandbox)
+			assertSandboxPodDeleteProtection(ctx, sandbox, pod)
+
+			Expect(k8sClient.Delete(ctx, sandbox)).To(Succeed())
+			waitForSandboxResourceDeletion(ctx, sandbox)
+			waitForSandboxResourceDeletion(ctx, pod)
+		})
+	})
 })
 
 func createNamespace(ctx context.Context) string {
@@ -736,4 +752,124 @@ func updateSandboxSpec(ctx context.Context, sandbox *agentsv1alpha1.Sandbox) err
 		return k8sClient.Update(ctx, latestSandbox)
 	})
 	return err
+}
+
+func sandboxPodKey(box *agentsv1alpha1.Sandbox) client.ObjectKey {
+	return client.ObjectKey{Namespace: box.Namespace, Name: agentsv1alpha1.PodNameFor(box)}
+}
+
+func assertSandboxPodDeleteProtection(ctx context.Context, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
+	Expect(pod.Labels[utils.PodLabelCreatedBy]).To(Equal(utils.CreatedBySandbox))
+	Expect(k8sClient.Delete(ctx, pod)).To(MatchError(ContainSubstring("cannot delete/evict")))
+	eviction := &policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace}}
+	Expect(clientset.CoreV1().Pods(pod.Namespace).EvictV1(ctx, eviction)).To(
+		MatchError(ContainSubstring("corresponding sandbox exists")))
+	current := &corev1.Pod{}
+	Expect(k8sClient.Get(ctx, sandboxPodKey(box), current)).To(Succeed())
+	Expect(current.UID).To(Equal(pod.UID))
+	Expect(metav1.IsControlledBy(current, box)).To(BeTrue())
+}
+
+// claimAndPauseForReclaim replaces the fixture with a real claimed Sandbox.
+// Both the pause strategy and the origin pool must come from the SandboxSet.
+func claimAndPauseForReclaim(ctx context.Context, box *agentsv1alpha1.Sandbox, replicas int32) (*agentsv1alpha1.SandboxSet, *corev1.Pod) {
+	GinkgoHelper()
+	pool := &agentsv1alpha1.SandboxSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "reclaim-pool", Namespace: box.Namespace},
+		Spec: agentsv1alpha1.SandboxSetSpec{
+			Replicas:                replicas,
+			EmbeddedSandboxTemplate: *box.Spec.EmbeddedSandboxTemplate.DeepCopy(),
+			Lifecycle:               box.Spec.Lifecycle,
+			Runtimes:                box.Spec.Runtimes,
+			PauseStrategy:           &agentsv1alpha1.PauseStrategy{Type: agentsv1alpha1.PauseStrategyReclaim},
+		},
+	}
+	Expect(k8sClient.Create(ctx, pool)).To(Succeed())
+	DeferCleanup(func() error { return client.IgnoreNotFound(k8sClient.Delete(ctx, pool)) })
+	if replicas > 0 {
+		waitForReclaimDonor(ctx, pool, "")
+	}
+
+	By("Claiming one Sandbox from the original pool")
+	claim := &agentsv1alpha1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "reclaim-claim", Namespace: pool.Namespace},
+		Spec: agentsv1alpha1.SandboxClaimSpec{
+			TemplateName:     pool.Name,
+			CreateOnNoStock:  replicas == 0,
+			SkipInitRuntime:  len(box.Spec.Template.Spec.InitContainers) == 0,
+			WaitReadyTimeout: &metav1.Duration{Duration: time.Minute},
+		},
+	}
+	Expect(k8sClient.Create(ctx, claim)).To(Succeed())
+	DeferCleanup(func() error { return client.IgnoreNotFound(k8sClient.Delete(ctx, claim)) })
+	Eventually(func(g Gomega) {
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+		g.Expect(claim.Status.Phase).To(Equal(agentsv1alpha1.SandboxClaimPhaseCompleted))
+	}, 2*time.Minute, time.Second).Should(Succeed())
+	Expect(claim.Status.ClaimedReplicas).To(Equal(int32(1)), claim.Status.Message)
+	claimed := &agentsv1alpha1.SandboxList{}
+	Expect(k8sClient.List(ctx, claimed, client.InNamespace(pool.Namespace),
+		client.MatchingLabels{agentsv1alpha1.LabelSandboxClaimName: claim.Name})).To(Succeed())
+	Expect(claimed.Items).To(HaveLen(1))
+	*box = claimed.Items[0]
+	Expect(box.Labels[agentsv1alpha1.LabelSandboxPool]).To(Equal(pool.Name))
+	Expect(agentsv1alpha1.PauseStrategyTypeFor(box)).To(Equal(agentsv1alpha1.PauseStrategyReclaim))
+	original := waitForBoundSandboxPod(ctx, box)
+	uid := box.UID
+
+	By("Pausing the claimed Sandbox and removing its original Pod")
+	box.Spec.Paused = true
+	Expect(updateSandboxSpec(ctx, box)).To(Succeed())
+	waitForReclaimCondition(ctx, box, agentsv1alpha1.SandboxConditionPaused, metav1.ConditionTrue,
+		agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed)
+	waitForSandboxResourceDeletion(ctx, original)
+	Expect(box.UID).To(Equal(uid))
+	return pool, original
+}
+
+func waitForReclaimDonor(ctx context.Context, pool *agentsv1alpha1.SandboxSet, previousUID types.UID) (*agentsv1alpha1.Sandbox, *corev1.Pod) {
+	donor := &agentsv1alpha1.Sandbox{}
+	Eventually(func(g Gomega) {
+		members := &agentsv1alpha1.SandboxList{}
+		g.Expect(k8sClient.List(ctx, members, client.InNamespace(pool.Namespace),
+			client.MatchingLabels{agentsv1alpha1.LabelSandboxPool: pool.Name, agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.False})).To(Succeed())
+		g.Expect(members.Items).To(HaveLen(1))
+		*donor = members.Items[0]
+		g.Expect(metav1.IsControlledBy(donor, pool)).To(BeTrue())
+		g.Expect(donor.UID).NotTo(Equal(previousUID))
+		g.Expect(donor.DeletionTimestamp.IsZero()).To(BeTrue())
+	}, 2*time.Minute, time.Second).Should(Succeed())
+	return donor, waitForBoundSandboxPod(ctx, donor)
+}
+
+func waitForBoundSandboxPod(ctx context.Context, box *agentsv1alpha1.Sandbox) *corev1.Pod {
+	pod := &corev1.Pod{}
+	Eventually(func(g Gomega) {
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
+		g.Expect(box.Status.Phase).To(Equal(agentsv1alpha1.SandboxRunning))
+		g.Expect(utils.IsSandboxReady(box)).To(BeTrue())
+		g.Expect(box.Status.PodInfo.Name).NotTo(BeEmpty())
+		g.Expect(k8sClient.Get(ctx, sandboxPodKey(box), pod)).To(Succeed())
+		g.Expect(pod.UID).To(Equal(box.Status.PodInfo.PodUID))
+		g.Expect(metav1.IsControlledBy(pod, box)).To(BeTrue())
+		g.Expect(pod.DeletionTimestamp.IsZero()).To(BeTrue())
+	}, 3*time.Minute, time.Second).Should(Succeed())
+	return pod
+}
+
+func waitForReclaimCondition(ctx context.Context, box *agentsv1alpha1.Sandbox, kind agentsv1alpha1.SandboxConditionType, status metav1.ConditionStatus, reason string) {
+	Eventually(func(g Gomega) {
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
+		condition := utils.GetSandboxCondition(&box.Status, string(kind))
+		g.Expect(condition).NotTo(BeNil())
+		g.Expect(condition.Status).To(Equal(status))
+		g.Expect(condition.Reason).To(Equal(reason))
+	}, time.Minute, 500*time.Millisecond).Should(Succeed())
+}
+
+func waitForSandboxResourceDeletion(ctx context.Context, obj client.Object) {
+	key := client.ObjectKeyFromObject(obj)
+	Eventually(func() bool {
+		return apierrors.IsNotFound(k8sClient.Get(ctx, key, obj.DeepCopyObject().(client.Object)))
+	}, time.Minute, 500*time.Millisecond).Should(BeTrue(), "expected %s to be deleted", key)
 }

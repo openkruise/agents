@@ -439,8 +439,12 @@ spec:
                     enum:
                     - Stop
                     - Hibernate
+                    - Reclaim
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: hibernateStrategy is only valid with type=Hibernate
+                  rule: '!has(self.type) || self.type != ''Reclaim'' || !has(self.hibernateStrategy)'
               pauseTime:
                 description: PauseTime - Absolute time when the sandbox will be paused
                   automatically.
@@ -1139,6 +1143,12 @@ spec:
             x-kubernetes-validations:
             - message: spec.template is required
               rule: has(self.template)
+            - message: 'pauseStrategy.type=Reclaim cannot preserve memory or ip: the
+                Pod is dropped on pause and a donor Pod from the pool has neither
+                the original memory image nor the original IP'
+              rule: '!has(self.pauseStrategy) || !has(self.pauseStrategy.type) ||
+                self.pauseStrategy.type != ''Reclaim'' || !has(self.persistentContents)
+                || !self.persistentContents.exists(c, c == ''memory'' || c == ''ip'')'
           status:
             description: status defines the observed state of Sandbox
             properties:
@@ -1265,6 +1275,12 @@ spec:
                     description: PodUID is pod uid.
                     type: string
                 type: object
+              reclaimCount:
+                description: |-
+                  ReclaimCount records the number of times this sandbox resumed by adopting
+                  a warm Pod from the pool under the Reclaim pause strategy.
+                format: int32
+                type: integer
               recycledCount:
                 description: RecycledCount records the number of times this sandbox
                   has been recycled.
