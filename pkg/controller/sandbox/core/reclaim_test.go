@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -36,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/externalhook"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/utils"
 )
@@ -195,6 +197,21 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		require.True(t, eventsContain(drainEvents(recorder), agentsv1alpha1.SandboxResumeReasonReclaimNoStock))
 	})
 
+	t.Run("missing approver leaves the donor available", func(t *testing.T) {
+		box := reclaimBox(runtimes, true)
+		box.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = "true"
+		donor, pod := reclaimDonor(runtimes)
+		cli := reclaimTestClient(t, box, donor, pod)
+		control := NewReclaimControl(cli, record.NewFakeRecorder(10))
+		status := box.Status.DeepCopy()
+		_, err := control.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status})
+		require.ErrorIs(t, err, externalhook.ErrMisconfigured)
+		require.Empty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(donor), donor))
+		require.Empty(t, donor.Annotations[agentsv1alpha1.AnnotationLock])
+		require.Zero(t, status.ReclaimCount)
+	})
+
 	t.Run("an incompatible donor leaves the resume waiting", func(t *testing.T) {
 		// The donor lacks the CSI runtime, so it cannot serve the original sandbox's
 		// on-demand mounts and must not be adopted.
@@ -337,6 +354,9 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		{"Pod disappeared", nil},
 		{"origin pool changed", func(box *agentsv1alpha1.Sandbox) {
 			box.Labels[agentsv1alpha1.LabelSandboxPool] = "pool-b"
+		}},
+		{"receiver now requires an unavailable approver", func(box *agentsv1alpha1.Sandbox) {
+			box.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = "true"
 		}},
 		{"runtime changed", func(box *agentsv1alpha1.Sandbox) { box.Spec.Runtimes = nil }},
 	} {
@@ -591,21 +611,39 @@ func TestReclaimAdoptAfterTimeoutSkipsPoolLookup(t *testing.T) {
 	require.True(t, eventsContain(drainEvents(recorder), agentsv1alpha1.SandboxResumeReasonReclaimTimeout))
 }
 
-func TestReclaimAdoptsPodWithoutLabels(t *testing.T) {
-	box := reclaimBox(nil, true)
-	donor, pod := reclaimDonor(nil)
-	pod.Labels = nil
-	cli := reclaimTestClient(t, box, donor, pod)
-	control := NewReclaimControl(cli, record.NewFakeRecorder(20))
-	status := box.Status.DeepCopy()
-	handled, err := control.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status})
-	require.NoError(t, err)
-	require.True(t, handled)
-	require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
-	require.Equal(t, box.Name, pod.Labels[agentsv1alpha1.LabelSandboxName])
-	cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed))
-	require.NotNil(t, cond)
-	require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
+func TestReclaimSkipsUndeliverablePod(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		setup func(*agentsv1alpha1.Sandbox, *corev1.Pod)
+	}{
+		{"missing template hash", func(_ *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
+			delete(pod.Labels, agentsv1alpha1.PodLabelTemplateHash)
+		}},
+		{"resize changes QoS", func(box *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = "rev-2"
+			pod.Spec.Containers = []corev1.Container{{Name: "main", Image: "busybox"}}
+			box.Spec.Template = &corev1.PodTemplateSpec{Spec: *pod.Spec.DeepCopy()}
+			box.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			box := reclaimBox(nil, true)
+			donor, pod := reclaimDonor(nil)
+			tt.setup(box, pod)
+			cli := reclaimTestClient(t, box, donor, pod)
+			control := NewReclaimControl(cli, record.NewFakeRecorder(20))
+			status := box.Status.DeepCopy()
+			handled, err := control.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status})
+			require.NoError(t, err)
+			require.True(t, handled)
+			require.Zero(t, status.ReclaimCount)
+			require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, status.Conditions[0].Reason)
+			require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(donor), donor))
+			require.Empty(t, donor.Annotations[agentsv1alpha1.AnnotationLock])
+			require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+			require.True(t, utils.IsPodOwnedBySandbox(pod, donor))
+		})
+	}
 }
 
 func TestReleaseStaleReclaimDonorLock(t *testing.T) {

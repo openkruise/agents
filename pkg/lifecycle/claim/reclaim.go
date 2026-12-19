@@ -30,8 +30,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 	"github.com/openkruise/agents/pkg/utils/logs"
 )
 
@@ -48,26 +50,17 @@ const (
 	ReclaimRejectNotAvailable     = "not_available"
 	ReclaimRejectRuntimesMismatch = "runtimes_mismatch"
 	ReclaimRejectNotRunning       = "not_running"
+	ReclaimRejectApprovalRequired = "approval_required"
+	ReclaimRejectUntracked        = "missing_template_hash"
+	ReclaimRejectResizeQoS        = "resize_changes_qos"
 )
 
 // ReclaimPickOptions describes one pool acquisition performed when a sandbox
 // paused with the Reclaim strategy resumes.
 type ReclaimPickOptions struct {
-	// Namespace of the resuming sandbox; donors are picked from the same one.
-	Namespace string
-	// Pool is the SandboxSet name the donor must belong to.
-	Pool string
-	// User and LockString stamp the donor through utils.LockSandbox so no other
-	// claimer can pick it between selection and adoption.
-	User       string
-	LockString string
+	Receiver *v1alpha1.Sandbox
 	// Prepare durably records the selected identities before the donor is locked.
 	Prepare func(context.Context, *ReclaimPickResult) error
-	// Runtimes is the resuming sandbox's spec.runtimes. Equality is a hard
-	// predicate: a donor without the CSI sidecar offers no endpoint for the
-	// volume re-mount, and a donor without agent-runtime leaves the /init
-	// handshake nowhere to go.
-	Runtimes []v1alpha1.RuntimeConfig
 }
 
 // ReclaimPickResult is the outcome of a successful acquisition.
@@ -89,13 +82,15 @@ func PickForReclaim(
 	pickCache *sync.Map,
 	cli client.Client,
 ) (*ReclaimPickResult, error) {
-	if opts.Pool == "" {
+	receiver := opts.Receiver
+	if receiver == nil || receiver.Labels[v1alpha1.LabelSandboxPool] == "" {
 		return nil, fmt.Errorf("reclaim pool is empty")
 	}
+	pool := receiver.Labels[v1alpha1.LabelSandboxPool]
 	donors := &v1alpha1.SandboxList{}
-	if err := cli.List(ctx, donors, client.InNamespace(opts.Namespace),
-		client.MatchingLabels{v1alpha1.LabelSandboxPool: opts.Pool}); err != nil {
-		return nil, fmt.Errorf("failed to list sandboxes in pool %s: %w", opts.Pool, err)
+	if err := cli.List(ctx, donors, client.InNamespace(receiver.Namespace),
+		client.MatchingLabels{v1alpha1.LabelSandboxPool: pool}); err != nil {
+		return nil, fmt.Errorf("failed to list sandboxes in pool %s: %w", pool, err)
 	}
 
 	log := klog.FromContext(ctx).V(logs.DebugLogLevel)
@@ -105,7 +100,7 @@ func PickForReclaim(
 	var eligible []*v1alpha1.Sandbox
 	for i := range donors.Items {
 		donor := &donors.Items[i]
-		if donor.Name == opts.User {
+		if donor.Name == receiver.Name {
 			continue
 		}
 		reason, err := checkReclaimCandidate(ctx, cli, opts, donor)
@@ -132,7 +127,7 @@ func PickForReclaim(
 	if err := cli.Get(ctx, podKey, pod); err != nil {
 		return nil, fmt.Errorf("failed to read selected donor pod %s: %w", podKey, err)
 	}
-	if !CanAdoptPod(picked, pod) {
+	if ReclaimPodRejection(picked, receiver, pod) != "" {
 		return nil, fmt.Errorf("%w: donor pod %s changed", ErrNoReclaimCandidate, podKey)
 	}
 	result := &ReclaimPickResult{Donor: picked, Pod: pod}
@@ -142,7 +137,7 @@ func PickForReclaim(
 		}
 	}
 
-	if err := LockReclaimDonor(ctx, cli, picked, opts.LockString, opts.User); err != nil {
+	if err := LockReclaimDonor(ctx, cli, picked, string(receiver.UID), receiver.Name); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -168,13 +163,11 @@ func checkReclaimCandidate(
 	opts ReclaimPickOptions,
 	donor *v1alpha1.Sandbox,
 ) (string, error) {
-	// Reuse the ordinary claim pre-check: it rejects a donor already locked by
-	// somebody else, one with a missing creation timestamp (a stale cache entry)
-	// and one that cannot be resized in place.
+	// The ordinary pre-check filters locked donors and incomplete cache entries.
 	if err := preCheckCandidate(donor, nil); err != nil {
 		return ReclaimRejectLocked, nil
 	}
-	if reason := ReclaimDonorRejection(donor, opts.Pool, opts.Runtimes); reason != "" {
+	if reason := ReclaimDonorRejection(donor, opts.Receiver); reason != "" {
 		return reason, nil
 	}
 
@@ -186,34 +179,56 @@ func checkReclaimCandidate(
 		}
 		return "", fmt.Errorf("failed to read donor pod %s: %w", podKey, err)
 	}
-	if !CanAdoptPod(donor, pod) {
-		return ReclaimRejectNotRunning, nil
-	}
-	return "", nil
+	return ReclaimPodRejection(donor, opts.Receiver, pod), nil
 }
 
 // ReclaimDonorRejection checks the donor before selection and before completing
 // a saved transfer. The caller checks the lock since a retry may already hold it.
-func ReclaimDonorRejection(donor *v1alpha1.Sandbox, pool string, runtimes []v1alpha1.RuntimeConfig) string {
+func ReclaimDonorRejection(donor, receiver *v1alpha1.Sandbox) string {
 	if donor.Labels[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True {
 		return ReclaimRejectClaimed
 	}
 	if state, _ := utils.GetSandboxState(donor); state != sandboxstate.Available {
 		return ReclaimRejectNotAvailable
 	}
+	pool := receiver.Labels[v1alpha1.LabelSandboxPool]
 	owner := metav1.GetControllerOfNoCopy(donor)
 	if pool == "" || donor.Labels[v1alpha1.LabelSandboxPool] != pool || owner == nil || owner.Name != pool {
 		return ReclaimRejectNotAvailable
 	}
-	if !runtimeConfigsEqual(donor.Spec.Runtimes, runtimes) {
+	// Initialization checks the receiver's metadata. A pool rollout must
+	// not let an unarmed receiver consume a Pod that requires approval.
+	if externalhook.Enabled(donor.Annotations, donor.Labels) && !externalhook.Enabled(receiver.Annotations, receiver.Labels) {
+		return ReclaimRejectApprovalRequired
+	}
+	if !runtimeConfigsEqual(donor.Spec.Runtimes, receiver.Spec.Runtimes) {
 		return ReclaimRejectRuntimesMismatch
 	}
 	return ""
 }
 
-// CanAdoptPod checks that the donor still controls a running Pod.
-func CanAdoptPod(donor *v1alpha1.Sandbox, pod *corev1.Pod) bool {
-	return utils.IsPodOwnedBySandbox(pod, donor) && pod.DeletionTimestamp.IsZero() && pod.Status.Phase == corev1.PodRunning
+// ReclaimPodRejection is shared by selection, the final read and transfer recovery.
+func ReclaimPodRejection(donor, receiver *v1alpha1.Sandbox, pod *corev1.Pod) string {
+	if !utils.IsPodOwnedBySandbox(pod, donor) || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
+		return ReclaimRejectNotRunning
+	}
+	// The in-place engine requires a template hash even when no update is needed.
+	revision := pod.Labels[v1alpha1.PodLabelTemplateHash]
+	if revision == "" {
+		return ReclaimRejectUntracked
+	}
+	// Only policy-less Sandboxes reconcile drift automatically in Running.
+	policy := receiver.Spec.UpgradePolicy
+	if revision == receiver.Status.UpdateRevision || (policy != nil && policy.Type != "") {
+		return ""
+	}
+	opts := inplaceupdate.InPlaceUpdateOptions{Box: receiver, Pod: pod}
+	if len(inplaceupdate.DefaultBuildResizeContainers(opts)) > 0 {
+		if _, _, changed := inplaceupdate.CheckResizeQoSChange(receiver, pod); changed {
+			return ReclaimRejectResizeQoS
+		}
+	}
+	return ""
 }
 
 // Runtimes are identified by name. A donor must provide the same sidecars

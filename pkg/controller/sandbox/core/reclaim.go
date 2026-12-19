@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/externalhook"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/utils"
 )
@@ -92,6 +93,11 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 	}
 	now := time.Now()
 	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+	// Keep inventory available while the receiver cannot pass initialization.
+	if missingReclaimApprover(box) {
+		setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimFailed, externalhook.ErrMisconfigured.Error(), now)
+		return false, externalhook.ErrMisconfigured
+	}
 	if reclaimWaitRemaining(cond, now) <= 0 {
 		reason := agentsv1alpha1.SandboxResumeReasonReclaimTimeout
 		message := fmt.Sprintf("no usable donor pod within %s, falling back to creating a pod", reclaimPoolWait)
@@ -103,11 +109,7 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 	}
 
 	result, err := claimengine.PickForReclaim(ctx, claimengine.ReclaimPickOptions{
-		Namespace:  box.Namespace,
-		Pool:       pool,
-		User:       box.Name,
-		LockString: string(box.UID),
-		Runtimes:   box.Spec.Runtimes,
+		Receiver: box,
 		Prepare: func(ctx context.Context, result *claimengine.ReclaimPickResult) error {
 			return r.markAdoptingFrom(ctx, box, result.Donor, result.Pod)
 		},
@@ -123,6 +125,10 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 	}
 
 	return r.adoptDonorPod(ctx, args, result.Donor, result.Pod)
+}
+
+func missingReclaimApprover(box *agentsv1alpha1.Sandbox) bool {
+	return externalhook.Enabled(box.Annotations, box.Labels) && !externalhook.HasApprover()
 }
 
 // ReclaimResumeRequeueAfter schedules another pool check while a resume is
@@ -272,11 +278,10 @@ func (r *ReclaimControl) resumeAdoption(ctx context.Context, args EnsureFuncArgs
 		}
 	}
 
-	pool := box.Labels[agentsv1alpha1.LabelSandboxPool]
-	cancel := deleting || agentsv1alpha1.PauseStrategyTypeFor(box) != agentsv1alpha1.PauseStrategyReclaim || HasPVCVolumes(box) ||
-		(adoption.Generation != 0 && adoption.Generation != box.Generation)
-	if cancel || donor == nil || claimengine.ReclaimDonorRejection(donor, pool, box.Spec.Runtimes) != "" ||
-		!claimengine.CanAdoptPod(donor, pod) {
+	cancel := deleting || agentsv1alpha1.PauseStrategyTypeFor(box) != agentsv1alpha1.PauseStrategyReclaim ||
+		HasPVCVolumes(box) || missingReclaimApprover(box) || (adoption.Generation != 0 && adoption.Generation != box.Generation)
+	if cancel || donor == nil || claimengine.ReclaimDonorRejection(donor, box) != "" ||
+		claimengine.ReclaimPodRejection(donor, box, pod) != "" {
 		return false, r.releaseAdoption(ctx, box, donor)
 	}
 	locked, err := r.ensureDonorLocked(ctx, box, donor)

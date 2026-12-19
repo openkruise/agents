@@ -66,6 +66,7 @@ func availableDonor(runtimes []v1alpha1.RuntimeConfig) (*v1alpha1.Sandbox, *core
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: donor.Status.PodInfo.Name, Namespace: donor.Namespace,
+			Labels:          map[string]string{v1alpha1.PodLabelTemplateHash: "donor-revision"},
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(donor, v1alpha1.SandboxControllerKind)},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
@@ -73,17 +74,24 @@ func availableDonor(runtimes []v1alpha1.RuntimeConfig) (*v1alpha1.Sandbox, *core
 	return donor, pod
 }
 
-func TestPickForReclaim(t *testing.T) {
-	opts := ReclaimPickOptions{
-		Namespace: "default", Pool: "pool-a", User: "my-box", LockString: "my-box-uid",
-		Runtimes: []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}},
+func reclaimReceiver() *v1alpha1.Sandbox {
+	return &v1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "my-box", Namespace: "default", UID: "my-box-uid",
+			Labels: map[string]string{v1alpha1.LabelSandboxPool: "pool-a"},
+		},
+		Spec: v1alpha1.SandboxSpec{Runtimes: []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}},
 	}
+}
+
+func TestPickForReclaim(t *testing.T) {
 	t.Run("locks the donor and returns its pod", func(t *testing.T) {
-		donor, pod := availableDonor(opts.Runtimes)
+		receiver := reclaimReceiver()
+		donor, pod := availableDonor(receiver.Spec.Runtimes)
 		cli := reclaimTestClient(t, donor, pod)
 		pickCache := &sync.Map{}
 		prepared := false
-		request := opts
+		request := ReclaimPickOptions{Receiver: receiver}
 		request.Prepare = func(ctx context.Context, picked *ReclaimPickResult) error {
 			current := &v1alpha1.Sandbox{}
 			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(picked.Donor), current))
@@ -101,13 +109,15 @@ func TestPickForReclaim(t *testing.T) {
 
 		locked := &v1alpha1.Sandbox{}
 		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(donor), locked))
-		require.Equal(t, opts.LockString, locked.Annotations[v1alpha1.AnnotationLock])
-		require.Equal(t, opts.User, locked.Annotations[v1alpha1.AnnotationOwner])
-		require.Equal(t, opts.User, locked.Annotations[v1alpha1.AnnotationReclaimDonorOf])
+		require.Equal(t, string(receiver.UID), locked.Annotations[v1alpha1.AnnotationLock])
+		require.Equal(t, receiver.Name, locked.Annotations[v1alpha1.AnnotationOwner])
+		require.Equal(t, receiver.Name, locked.Annotations[v1alpha1.AnnotationReclaimDonorOf])
 	})
 
 	t.Run("empty pool name is rejected up front", func(t *testing.T) {
-		_, err := PickForReclaim(t.Context(), ReclaimPickOptions{Namespace: opts.Namespace}, &sync.Map{}, reclaimTestClient(t))
+		receiver := reclaimReceiver()
+		delete(receiver.Labels, v1alpha1.LabelSandboxPool)
+		_, err := PickForReclaim(t.Context(), ReclaimPickOptions{Receiver: receiver}, &sync.Map{}, reclaimTestClient(t))
 		require.ErrorContains(t, err, "reclaim pool is empty")
 	})
 }
@@ -140,10 +150,7 @@ func TestRuntimeConfigsEqual(t *testing.T) {
 
 // Check the specific rejection and the no-stock result visible to the caller.
 func TestCheckReclaimCandidate(t *testing.T) {
-	opts := ReclaimPickOptions{
-		Namespace: "default", Pool: "pool-a",
-		Runtimes: []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}},
-	}
+	opts := ReclaimPickOptions{Receiver: reclaimReceiver()}
 	for _, tt := range []struct {
 		name   string
 		reason string
@@ -164,6 +171,9 @@ func TestCheckReclaimCandidate(t *testing.T) {
 		{"different sidecars", ReclaimRejectRuntimesMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			donor.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
 		}},
+		{"pool now requires approval", ReclaimRejectApprovalRequired, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
+			donor.Labels[v1alpha1.AnnotationExternalSandboxWebhook] = "true"
+		}},
 		{"bound Pod is missing", ReclaimRejectNotRunning, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			donor.Status.PodInfo.Name = "missing"
 		}},
@@ -175,7 +185,7 @@ func TestCheckReclaimCandidate(t *testing.T) {
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			donor, pod := availableDonor(opts.Runtimes)
+			donor, pod := availableDonor(opts.Receiver.Spec.Runtimes)
 			tt.change(donor, pod)
 			cli := reclaimTestClient(t, donor, pod)
 			reason, err := checkReclaimCandidate(t.Context(), cli, opts, donor)
@@ -189,7 +199,7 @@ func TestCheckReclaimCandidate(t *testing.T) {
 
 // Transient failures must release the pick slot and stay distinguishable from an empty pool.
 func TestPickForReclaim_APIFailures(t *testing.T) {
-	opts := ReclaimPickOptions{Namespace: "default", Pool: "pool-a", User: "my-box", LockString: "box-uid"}
+	opts := ReclaimPickOptions{Receiver: reclaimReceiver()}
 	failure := errors.New("API unavailable")
 	failPodRead := func(n int) interceptor.Funcs {
 		reads := 0
@@ -224,7 +234,7 @@ func TestPickForReclaim_APIFailures(t *testing.T) {
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			donor, pod := availableDonor(opts.Runtimes)
+			donor, pod := availableDonor(opts.Receiver.Spec.Runtimes)
 			base := reclaimTestClient(t, donor, pod)
 			pickCache := &sync.Map{}
 			_, err := PickForReclaim(t.Context(), opts, pickCache, interceptor.NewClient(base, tt.fail))
