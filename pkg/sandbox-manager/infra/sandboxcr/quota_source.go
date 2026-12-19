@@ -126,7 +126,7 @@ func sandboxFromQuotaEvent(obj any, deleted bool) *v1alpha1.Sandbox {
 }
 
 func quotaSnapshotFromSandbox(sbx *v1alpha1.Sandbox) (infra.QuotaSandboxSnapshot, bool) {
-	if sbx == nil {
+	if !utils.IsSandboxDelivered(sbx) {
 		return infra.QuotaSandboxSnapshot{}, false
 	}
 	live := utils.IsLiveForQuota(sbx)

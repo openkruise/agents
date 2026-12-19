@@ -59,6 +59,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
+	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/utils/network"
@@ -536,13 +537,13 @@ func (i hookInfra) Stop(ctx context.Context) {
 	i.Infrastructure.Stop(ctx)
 }
 
-func (hookInfra) GetSandboxRouteSource() infra.SandboxRouteSource {
+func (hookInfra) GetSandboxRouteSource() sandboxroute.Source {
 	return noOpSandboxRouteSource{}
 }
 
 type noOpSandboxRouteSource struct{}
 
-func (noOpSandboxRouteSource) Subscribe(context.Context, infra.SandboxRouteEventHandler) error {
+func (noOpSandboxRouteSource) Subscribe(context.Context, sandboxroute.EventHandler) error {
 	return nil
 }
 

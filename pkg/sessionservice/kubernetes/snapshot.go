@@ -27,7 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agents "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/sandboxroute"
+	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	session "github.com/openkruise/agents/pkg/sessionservice"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils/expectations"
@@ -60,7 +60,7 @@ func (s *Store) snapshot(ctx context.Context, serving session.SessionService) (s
 			klog.FromContext(ctx).Info("Skipping member with invalid Session bindings", "sandbox", klog.KObj(box), "error", err)
 			continue
 		}
-		route, err := sandboxroute.RouteFromSandbox(box)
+		route, err := crroute.FromSandbox(box)
 		if err != nil {
 			return session.SessionServiceSnapshot{}, nil, fmt.Errorf("%w: member route: %v", session.ErrSessionServiceUnavailable, err)
 		}

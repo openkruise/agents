@@ -47,6 +47,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 )
 
@@ -226,6 +227,9 @@ func (b *SandboxManagerBuilder) Build() (*SandboxManager, error) {
 		return nil, errors.NewError(errors.ErrorInternal, "failed to get infra builder: %v", err)
 	}
 	b.instance.infra = builder.Build()
+	if b.instance.infra == nil {
+		return nil, errors.NewError(errors.ErrorInternal, "sandbox infrastructure is not configured")
+	}
 	routeSource := b.instance.infra.GetSandboxRouteSource()
 	if routeSource == nil {
 		return nil, errors.NewError(errors.ErrorInternal, "sandbox route source is not configured")
@@ -298,7 +302,7 @@ type SandboxManager struct {
 	systemCluster cluster.Cluster // Owned by Manager when using a custom Infra.
 	systemCancel  context.CancelFunc
 
-	routeSource infra.SandboxRouteSource
+	routeSource sandboxroute.Source
 
 	systemNamespace   string
 	enableShortID     bool

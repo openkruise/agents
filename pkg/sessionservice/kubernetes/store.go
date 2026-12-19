@@ -29,8 +29,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agents "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxroute"
+	"github.com/openkruise/agents/pkg/sandboxstate"
 	session "github.com/openkruise/agents/pkg/sessionservice"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
+	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
@@ -140,6 +144,42 @@ func (s *Store) GetSessionServiceByUID(ctx context.Context, uid string) (session
 	return servingValue(&list.Items[0]), nil
 }
 
+// GetMemberRuntimeToken reads credentials only for the same eligible member that was allocated.
+func (s *Store) GetMemberRuntimeToken(ctx context.Context, parent session.SessionService, route sandboxroute.Route) (string, error) {
+	current, err := s.GetSessionService(ctx, parent.Namespace, parent.Name)
+	if err != nil {
+		return "", err
+	}
+	if current.UID != parent.UID {
+		return "", session.ErrSessionServiceNotFound
+	}
+	if current.Deleting {
+		return "", session.ErrSessionServiceUnavailable
+	}
+	var box agents.Sandbox
+	key := client.ObjectKey{Namespace: route.Namespace, Name: route.Name}
+	if err := s.client.Get(ctx, key, &box); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", &session.Error{Reason: "BoundSandboxUnavailable", Cause: err}
+		}
+		return "", fmt.Errorf("lookup bound Sandbox: %w", err)
+	}
+	state, _ := utils.GetSandboxState(&box)
+	if route.UID == "" || box.UID != route.UID || !ownedMember(current, &box) ||
+		sandboxid.Resolve(&box) != route.ID || route.IP == "" || box.Status.PodInfo.PodIP != route.IP ||
+		state != sandboxstate.Running {
+		return "", &session.Error{Reason: "BoundSandboxUnavailable"}
+	}
+	return utils.GetAccessToken(&box), nil
+}
+
+func ownedMember(parent session.SessionService, box *agents.Sandbox) bool {
+	owner := metav1.GetControllerOf(box)
+	return box.Namespace == parent.Namespace && box.Labels[sessionbinding.SessionServiceUIDLabel] == parent.UID &&
+		owner != nil && string(owner.UID) == parent.UID && owner.Name == parent.Name &&
+		owner.Kind == "SessionService" && owner.APIVersion == agents.GroupVersion.String()
+}
+
 // membersForParent reads members of an already validated parent snapshot.
 func (s *Store) membersForParent(ctx context.Context, parent *agents.SessionService) ([]*agents.Sandbox, error) {
 	serving := servingValue(parent)
@@ -151,8 +191,7 @@ func (s *Store) membersForParent(ctx context.Context, parent *agents.SessionServ
 	currentUIDs := make(map[types.UID]struct{}, len(list.Items))
 	for i := range list.Items {
 		box := &list.Items[i]
-		owner := metav1.GetControllerOf(box)
-		if owner == nil || string(owner.UID) != serving.UID || owner.Name != serving.Name || owner.Kind != "SessionService" || owner.APIVersion != agents.GroupVersion.String() {
+		if !ownedMember(serving, box) {
 			continue
 		}
 		out = append(out, box)

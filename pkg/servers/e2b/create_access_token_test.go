@@ -27,10 +27,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/sandboxroute"
+	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
-	"github.com/openkruise/agents/pkg/utils"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
@@ -77,8 +76,7 @@ func TestCreateSandboxWithClaim_AccessToken(t *testing.T) {
 				require.NotEqual(t, previousToken, token)
 				previousToken = token
 				sbx := GetSandbox(t, resp.Body.SandboxID, client)
-				require.Equal(t, token, utils.GetAccessToken(sbx))
-				route, err := sandboxroute.RouteFromSandbox(sbx)
+				route, err := crroute.FromSandbox(sbx)
 				require.NoError(t, err)
 				require.Equal(t, token, route.AccessToken)
 				require.Equal(t, sandboxstate.Running, route.State)

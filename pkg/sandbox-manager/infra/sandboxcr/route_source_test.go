@@ -29,140 +29,189 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxroute"
 )
 
-func TestSandboxRouteSourceSubscribe(t *testing.T) {
-	managerCache, _, err := cachetest.NewTestCache(t)
+func TestSandboxGetRouteRequiresDelivery(t *testing.T) {
+	sandbox := routeSourceSandbox()
+	adapter := AsSandbox(sandbox, nil)
+	_, err := adapter.GetRoute(t.Context())
 	require.NoError(t, err)
-	provider := &routeEventProvider{Provider: managerCache, registration: &routeEventRegistration{}}
+	delete(sandbox.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
+	_, err = adapter.GetRoute(t.Context())
+	require.ErrorContains(t, err, "undelivered sandbox")
+
+	t.Run("check the refreshed observation", func(t *testing.T) {
+		delivered := routeSourceSandbox()
+		newer := delivered.DeepCopy()
+		newer.ResourceVersion = "11"
+		delete(newer.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
+		newer.Labels[agentsv1alpha1.LabelSandboxReservedFailed] = agentsv1alpha1.True
+		provider, _, err := cachetest.NewTestCache(t, newer)
+		require.NoError(t, err)
+
+		adapter := AsSandbox(delivered, provider)
+		adapter.routeNeedsRefresh = true
+		_, err = adapter.GetRoute(t.Context())
+		require.ErrorContains(t, err, "undelivered sandbox")
+		assert.Equal(t, newer.ResourceVersion, adapter.ResourceVersion)
+	})
+}
+
+func TestSandboxRouteSourceWithdrawsLegacyInventoryRoute(t *testing.T) {
+	provider := &routeEventProvider{}
+	source := &sandboxRouteSource{cache: provider}
+	routes := sandboxroute.NewStore()
+	require.NoError(t, source.Subscribe(t.Context(), func(_ context.Context, event sandboxroute.Event) {
+		require.NotNil(t, event.Delete)
+		routes.Delete(*event.Delete)
+	}))
+
+	sandbox := routeSourceSandbox()
+	delete(sandbox.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
+	legacy := sandboxroute.Route{
+		ID: "legacy-id", Namespace: sandbox.Namespace, Name: sandbox.Name,
+		UID: sandbox.UID, IP: sandbox.Status.PodInfo.PodIP, ResourceVersion: sandbox.ResourceVersion,
+	}
+	routes.Upsert(legacy)
+	_, found := routes.Get(legacy.ID)
+	require.True(t, found)
+
+	provider.handler.OnDelete(sandbox)
+	_, found = routes.Get(legacy.ID)
+	assert.False(t, found)
+}
+
+func TestSandboxRouteSourceSubscribe(t *testing.T) {
+	provider := &routeEventProvider{}
 	source := &sandboxRouteSource{cache: provider}
 
-	var events []infra.SandboxRouteEvent
-	err = source.Subscribe(t.Context(), func(_ context.Context, event infra.SandboxRouteEvent) {
+	var events []sandboxroute.Event
+	err := source.Subscribe(t.Context(), func(_ context.Context, event sandboxroute.Event) {
 		events = append(events, event)
 	})
 	require.NoError(t, err)
 	require.NotNil(t, provider.handler)
 
 	sandbox := routeSourceSandbox()
-	provider.handler.OnAdd(sandbox, false)
+	undelivered := sandbox.DeepCopy()
+	for _, labels := range []map[string]string{nil, {agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.False}} {
+		undelivered.Labels = labels
+		provider.handler.OnAdd(undelivered, false)
+	}
+	require.Empty(t, events)
+	provider.handler.OnUpdate(undelivered, sandbox)
 	require.Len(t, events, 1)
-	require.NotNil(t, events[0].Sandbox)
-	assert.Equal(t, "10.0.0.1", events[0].Sandbox.GetIP())
+	require.NotNil(t, events[0].Upsert)
+	assert.Equal(t, "10.0.0.1", events[0].Upsert.IP)
 
 	updated := sandbox.DeepCopy()
 	updated.ResourceVersion = "11"
 	provider.handler.OnUpdate(sandbox, updated)
 	require.Len(t, events, 2)
-	assert.Equal(t, "11", events[1].Sandbox.GetResourceVersion())
+	require.NotNil(t, events[1].Upsert)
+	assert.Equal(t, "11", events[1].Upsert.ResourceVersion)
 
-	provider.handler.OnDelete(updated)
+	terminating := updated.DeepCopy()
+	terminating.ResourceVersion = "12"
+	now := metav1.Now()
+	terminating.DeletionTimestamp = &now
+	provider.handler.OnUpdate(updated, terminating)
 	require.Len(t, events, 3)
-	require.NotNil(t, events[2].Delete)
-	assert.Equal(t, "team-a", events[2].Delete.Namespace)
-	assert.Equal(t, "sandbox-a", events[2].Delete.Name)
-	assert.Equal(t, "11", events[2].Delete.ResourceVersion)
+	provider.handler.OnDelete(terminating)
+	deletion := sandboxroute.Event{Delete: &sandboxroute.Route{
+		Namespace: "team-a", Name: "sandbox-a", ResourceVersion: "12",
+	}}
+	assert.Equal(t, []sandboxroute.Event{deletion, deletion}, events[2:])
 
-	// A sandbox retained after a failure must not stay routable.
 	reserved := sandbox.DeepCopy()
-	reserved.ResourceVersion = "12"
+	reserved.ResourceVersion = "13"
 	reserved.Labels = map[string]string{agentsv1alpha1.LabelSandboxReservedFailed: agentsv1alpha1.True}
 	provider.handler.OnUpdate(updated, reserved)
-	require.Len(t, events, 4)
-	require.Nil(t, events[3].Sandbox)
-	require.NotNil(t, events[3].Delete)
-	assert.Equal(t, "12", events[3].Delete.ResourceVersion)
+	provider.handler.OnDelete(reserved)
+	reservedDeletion := sandboxroute.Event{Delete: &sandboxroute.Route{
+		Namespace: "team-a", Name: "sandbox-a", ResourceVersion: "13",
+	}}
+	assert.Equal(t, []sandboxroute.Event{reservedDeletion, reservedDeletion}, events[4:])
 }
 
 func TestSandboxRouteSourceEventValidation(t *testing.T) {
+	invalid := routeSourceSandbox()
+	invalid.UID = ""
+	reservedWithoutVersion := routeSourceSandbox()
+	reservedWithoutVersion.ResourceVersion = ""
+	reservedWithoutVersion.Labels = map[string]string{agentsv1alpha1.LabelSandboxReservedFailed: agentsv1alpha1.True}
 	tests := []struct {
-		name string
-		emit func(source *sandboxRouteSource, handler infra.SandboxRouteEventHandler)
-		// expectDelete asserts one RV-less delete event; otherwise no event at all.
-		expectDelete bool
+		name     string
+		obj      any
+		deleting bool
+		want     []sandboxroute.Event
 	}{
 		{
-			name: "tombstone key without namespace is discarded",
-			emit: func(source *sandboxRouteSource, handler infra.SandboxRouteEventHandler) {
-				source.handleDeleteEvent(context.Background(), handler, toolscache.DeletedFinalStateUnknown{Key: "invalid"})
-			},
+			name:     "tombstone key without namespace is discarded",
+			obj:      toolscache.DeletedFinalStateUnknown{Key: "invalid"},
+			deleting: true,
 		},
 		{
-			name: "tombstone key that fails parsing is discarded",
-			emit: func(source *sandboxRouteSource, handler infra.SandboxRouteEventHandler) {
-				source.handleDeleteEvent(context.Background(), handler, toolscache.DeletedFinalStateUnknown{Key: "a/b/c"})
-			},
+			name:     "tombstone key that fails parsing is discarded",
+			obj:      toolscache.DeletedFinalStateUnknown{Key: "a/b/c"},
+			deleting: true,
 		},
 		{
-			name: "unknown delete object type is discarded",
-			emit: func(source *sandboxRouteSource, handler infra.SandboxRouteEventHandler) {
-				source.handleDeleteEvent(context.Background(), handler, "not-a-sandbox")
-			},
+			name:     "unknown delete object type is discarded",
+			obj:      "not-a-sandbox",
+			deleting: true,
 		},
+		{name: "non-sandbox object event is discarded", obj: "not-a-sandbox"},
+		{name: "nil sandbox object event is discarded", obj: (*agentsv1alpha1.Sandbox)(nil)},
+		{name: "nil sandbox delete event is discarded", obj: (*agentsv1alpha1.Sandbox)(nil), deleting: true},
+		{name: "retained failure without version does not emit a deletion", obj: reservedWithoutVersion},
+		{name: "retained failure delete without version is discarded", obj: reservedWithoutVersion, deleting: true},
+		{name: "sandbox with invalid route is discarded", obj: invalid},
 		{
-			name: "non-sandbox object event is discarded",
-			emit: func(source *sandboxRouteSource, handler infra.SandboxRouteEventHandler) {
-				source.handleObjectEvent(context.Background(), handler, "not-a-sandbox")
-			},
-		},
-		{
-			name: "key-only tombstone emits an RV-less delete",
-			emit: func(source *sandboxRouteSource, handler infra.SandboxRouteEventHandler) {
-				source.handleDeleteEvent(context.Background(), handler, toolscache.DeletedFinalStateUnknown{
-					Key: "team-a/sandbox-a",
-				})
-			},
-			expectDelete: true,
+			name:     "key-only tombstone emits an RV-less delete",
+			obj:      toolscache.DeletedFinalStateUnknown{Key: "team-a/sandbox-a"},
+			deleting: true,
+			want:     []sandboxroute.Event{{Delete: &sandboxroute.Route{Namespace: "team-a", Name: "sandbox-a"}}},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			managerCache, _, err := cachetest.NewTestCache(t)
-			require.NoError(t, err)
-			source := &sandboxRouteSource{cache: managerCache}
-			var events []infra.SandboxRouteEvent
-
-			tt.emit(source, func(_ context.Context, event infra.SandboxRouteEvent) {
+			source := &sandboxRouteSource{}
+			var events []sandboxroute.Event
+			handle := func(_ context.Context, event sandboxroute.Event) {
 				events = append(events, event)
-			})
-
-			if !tt.expectDelete {
-				assert.Empty(t, events)
-				return
 			}
-			require.Len(t, events, 1)
-			require.NotNil(t, events[0].Delete)
-			assert.Equal(t, "team-a", events[0].Delete.Namespace)
-			assert.Equal(t, "sandbox-a", events[0].Delete.Name)
-			assert.Empty(t, events[0].Delete.ResourceVersion)
+			if tt.deleting {
+				source.handleDeleteEvent(t.Context(), handle, tt.obj)
+			} else {
+				source.handleObjectEvent(t.Context(), handle, tt.obj)
+			}
+			assert.Equal(t, tt.want, events)
 		})
 	}
 }
 
 func TestSandboxRouteSourceSubscribeValidation(t *testing.T) {
-	managerCache, _, err := cachetest.NewTestCache(t)
-	require.NoError(t, err)
-	handler := func(context.Context, infra.SandboxRouteEvent) {}
+	handler := func(context.Context, sandboxroute.Event) {}
 
-	err = (&sandboxRouteSource{cache: managerCache}).Subscribe(t.Context(), nil)
-	require.Error(t, err)
+	err := (&sandboxRouteSource{cache: &routeEventProvider{}}).Subscribe(t.Context(), nil)
+	require.ErrorContains(t, err, "handler must not be nil")
 
 	err = (&sandboxRouteSource{}).Subscribe(t.Context(), handler)
-	require.Error(t, err)
+	require.ErrorContains(t, err, "route cache is not configured")
 
 	expected := errors.New("registration failed")
-	provider := &routeEventProvider{Provider: managerCache, err: expected}
+	provider := &routeEventProvider{err: expected}
 	err = (&sandboxRouteSource{cache: provider}).Subscribe(t.Context(), handler)
 	require.ErrorIs(t, err, expected)
 }
 
 type routeEventProvider struct {
 	cache.Provider
-	handler      toolscache.ResourceEventHandler
-	registration *routeEventRegistration
-	err          error
+	handler toolscache.ResourceEventHandler
+	err     error
 }
 
 func (p *routeEventProvider) AddSandboxEventHandler(
@@ -173,17 +222,7 @@ func (p *routeEventProvider) AddSandboxEventHandler(
 		return nil, p.err
 	}
 	p.handler = handler
-	return p.registration, nil
-}
-
-type routeEventRegistration struct{}
-
-func (r *routeEventRegistration) HasSynced() bool {
-	return true
-}
-
-func (r *routeEventRegistration) Remove() error {
-	return nil
+	return nil, nil
 }
 
 func routeSourceSandbox() *agentsv1alpha1.Sandbox {
@@ -193,6 +232,7 @@ func routeSourceSandbox() *agentsv1alpha1.Sandbox {
 			Name:            "sandbox-a",
 			UID:             "uid-a",
 			ResourceVersion: "10",
+			Labels:          map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
 		},
 		Status: agentsv1alpha1.SandboxStatus{
 			Phase:   agentsv1alpha1.SandboxRunning,

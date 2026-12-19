@@ -72,6 +72,7 @@ func TestControllerStartupWaitsForInitialSandboxRoutes(t *testing.T) {
 			sandbox := &agentsv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "team-a", Name: "sandbox-a", UID: "uid-a", ResourceVersion: "10",
+					Labels:      map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
 					Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: "owner-a"},
 				},
 				Status: agentsv1alpha1.SandboxStatus{

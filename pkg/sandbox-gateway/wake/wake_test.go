@@ -37,6 +37,8 @@ import (
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/registry"
+	"github.com/openkruise/agents/pkg/sandboxroute"
+	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
@@ -170,6 +172,33 @@ func newPausedSandbox(name, namespace string, shutdownTime *metav1.Time) *agents
 		},
 	}
 	return sbx
+}
+
+func TestWakeSkipsUndeliveredSandboxWithOldRoute(t *testing.T) {
+	sbx := newPausedSandbox("unlabeled", "default", nil)
+	delete(sbx.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
+	sbx.ResourceVersion = "10"
+	cacheProvider, fc, err := cachetest.NewTestCache(t, sbx)
+	require.NoError(t, err)
+
+	oldRoute, err := crroute.FromSandbox(sbx)
+	require.NoError(t, err)
+	routes := registry.NewRegistry()
+	require.Equal(t, sandboxroute.EventResultApplied, routes.Upsert(oldRoute).Result)
+	previousRegistry := registry.GetRegistry
+	registry.GetRegistry = func() *registry.Registry { return routes }
+	t.Cleanup(func() { registry.GetRegistry = previousRegistry })
+
+	waker := &Waker{cache: cacheProvider}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	require.ErrorContains(t, waker.Wake(ctx, sbx.Namespace, sbx.Name), "undelivered sandbox")
+	var observed agentsv1alpha1.Sandbox
+	require.NoError(t, fc.Get(t.Context(), ctrl.ObjectKeyFromObject(sbx), &observed))
+	assert.True(t, observed.Spec.Paused)
+	currentRoute, found := routes.Get(oldRoute.ID)
+	require.True(t, found)
+	assert.Equal(t, oldRoute, currentRoute)
 }
 
 func TestWake(t *testing.T) {

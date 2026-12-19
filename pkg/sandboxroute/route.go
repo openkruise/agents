@@ -17,17 +17,12 @@ limitations under the License.
 package sandboxroute
 
 import (
-	"errors"
 	"fmt"
 
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/resourceversion"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/identity"
-	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxstate"
-	"github.com/openkruise/agents/pkg/utils"
 )
 
 // Route represents one sandbox routing rule.
@@ -66,7 +61,8 @@ func (r Route) ObjectKey() (types.NamespacedName, bool) {
 	return types.NamespacedName{Namespace: r.Namespace, Name: r.Name}, true
 }
 
-func (r Route) validate() error {
+// Validate checks the identity and resource version required by a route upsert.
+func (r Route) Validate() error {
 	if r.Namespace == "" || r.Name == "" {
 		return fmt.Errorf("route namespace and name must not be empty")
 	}
@@ -90,43 +86,4 @@ func validateResourceVersion(rv string) error {
 	// without imposing a resource-version length limit.
 	_, err := resourceversion.CompareResourceVersion(rv, rv)
 	return err
-}
-
-// RouteFromSandbox constructs a Route from a Sandbox CR. ID, access-token,
-// and traffic-auth derivation are centralized here so every component
-// projects routes with identical compatibility policy.
-func RouteFromSandbox(sandbox *agentsv1alpha1.Sandbox) (Route, error) {
-	if sandbox == nil {
-		return Route{}, errors.New("project route: sandbox is nil")
-	}
-
-	ip := sandbox.Status.PodInfo.PodIP
-	// known-limit: Legacy peers route any Running payload. The legacy Route
-	// projects addressless observations as Creating until the Record/peer
-	// migration can publish lifecycle and address eligibility separately.
-	state := sandboxstate.Creating
-	if utils.IsReservedFailedSandbox(sandbox.Labels) {
-		state = sandboxstate.Dead
-	} else if ip != "" {
-		state, _ = utils.GetSandboxState(sandbox)
-	}
-	annotations := sandbox.GetAnnotations()
-
-	route := Route{
-		IP:                 ip,
-		ID:                 sandboxid.Resolve(sandbox),
-		Namespace:          sandbox.Namespace,
-		Name:               sandbox.Name,
-		UID:                sandbox.UID,
-		Owner:              annotations[agentsv1alpha1.AnnotationOwner],
-		State:              state,
-		ResourceVersion:    sandbox.ResourceVersion,
-		AccessToken:        utils.GetAccessToken(sandbox),
-		RequireTrafficAuth: identity.IsAccessTokenRequested(sandbox),
-		WakeOnTraffic:      utils.WakeOnIngressTrafficEnabled(sandbox),
-	}
-	if err := route.validate(); err != nil {
-		return Route{}, err
-	}
-	return route, nil
 }

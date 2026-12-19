@@ -26,8 +26,8 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxroute"
+	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -35,15 +35,15 @@ type sandboxRouteSource struct {
 	cache cache.Provider
 }
 
-var _ infra.SandboxRouteSource = (*sandboxRouteSource)(nil)
+var _ sandboxroute.Source = (*sandboxRouteSource)(nil)
 
-func (i *Infra) GetSandboxRouteSource() infra.SandboxRouteSource {
+func (i *Infra) GetSandboxRouteSource() sandboxroute.Source {
 	return &sandboxRouteSource{cache: i.Cache}
 }
 
 func (s *sandboxRouteSource) Subscribe(
 	ctx context.Context,
-	handler infra.SandboxRouteEventHandler,
+	handler sandboxroute.EventHandler,
 ) error {
 	if handler == nil {
 		return fmt.Errorf("sandbox route event handler must not be nil")
@@ -71,11 +71,11 @@ func (s *sandboxRouteSource) Subscribe(
 
 func (s *sandboxRouteSource) handleObjectEvent(
 	ctx context.Context,
-	handler infra.SandboxRouteEventHandler,
+	handler sandboxroute.EventHandler,
 	obj any,
 ) {
 	sandbox, ok := obj.(*agentsv1alpha1.Sandbox)
-	if !ok {
+	if !ok || sandbox == nil {
 		klog.FromContext(ctx).Error(
 			nil,
 			"discarding unexpected sandbox route informer object",
@@ -83,28 +83,33 @@ func (s *sandboxRouteSource) handleObjectEvent(
 		)
 		return
 	}
-	if utils.IsReservedFailedSandbox(sandbox.Labels) {
-		// A retained failure sandbox must not stay routable, so emit an
-		// authoritative deletion that removes a route published before the
-		// retention label and fences older observations.
-		handler(ctx, infra.SandboxRouteEvent{Delete: &sandboxroute.Route{
-			Namespace:       sandbox.Namespace,
-			Name:            sandbox.Name,
-			ResourceVersion: sandbox.ResourceVersion,
-		}})
+	if sandbox.DeletionTimestamp != nil || utils.IsReservedFailedSandbox(sandbox.Labels) {
+		s.handleDeleteEvent(ctx, handler, sandbox)
 		return
 	}
-	handler(ctx, infra.SandboxRouteEvent{Sandbox: AsSandbox(sandbox, s.cache)})
+	if !utils.IsSandboxDelivered(sandbox) {
+		return
+	}
+	route, err := crroute.FromSandbox(sandbox)
+	if err != nil {
+		klog.FromContext(ctx).Error(err, "failed to project manager route", "sandbox", klog.KObj(sandbox))
+		return
+	}
+	handler(ctx, sandboxroute.Event{Upsert: &route})
 }
 
 func (s *sandboxRouteSource) handleDeleteEvent(
 	ctx context.Context,
-	handler infra.SandboxRouteEventHandler,
+	handler sandboxroute.EventHandler,
 	obj any,
 ) {
 	switch value := obj.(type) {
 	case *agentsv1alpha1.Sandbox:
-		handler(ctx, infra.SandboxRouteEvent{Delete: &sandboxroute.Route{
+		if value == nil || value.ResourceVersion == "" {
+			return
+		}
+		// Older peers can publish inventory routes that still need withdrawal.
+		handler(ctx, sandboxroute.Event{Delete: &sandboxroute.Route{
 			Namespace:       value.Namespace,
 			Name:            value.Name,
 			ResourceVersion: value.ResourceVersion,
@@ -115,7 +120,7 @@ func (s *sandboxRouteSource) handleDeleteEvent(
 			klog.FromContext(ctx).Error(err, "discarding invalid sandbox route tombstone")
 			return
 		}
-		handler(ctx, infra.SandboxRouteEvent{Delete: &sandboxroute.Route{
+		handler(ctx, sandboxroute.Event{Delete: &sandboxroute.Route{
 			Namespace: key.Namespace,
 			Name:      key.Name,
 		}})
