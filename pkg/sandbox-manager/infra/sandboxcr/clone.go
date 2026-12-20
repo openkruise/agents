@@ -585,7 +585,7 @@ func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandb
 	inputs := createInputs{
 		metadata:        opts.Metadata,
 		labels:          opts.OpenKruise.Labels,
-		returnSandboxIP: opts.OpenKruise.ReturnSandboxIP,
+		returnSandboxIP: opts.ReturnSandboxIP,
 		lifecycle:       opts.Lifecycle,
 		generateID:      opts.GenerateID,
 	}

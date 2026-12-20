@@ -113,8 +113,6 @@ type OpenKruiseClaimOptions struct {
 	// CreateOnNoStock creates an instance from the template when no stock is
 	// available. Nil means enabled, matching the published default.
 	CreateOnNoStock *bool
-	// ReturnSandboxIP opts the new instance into returning its IP.
-	ReturnSandboxIP bool
 	// ReserveFailedSandboxFor controls OpenKruise failed-instance handling for
 	// this attempt. Nil adopts the backend default.
 	//   nil                         — backend default
@@ -150,6 +148,8 @@ type ClaimSandboxOptions struct {
 	// are rejected by the implementation.
 	Metadata map[string]string     `json:"-"`
 	Network  *SandboxNetworkConfig `json:"-"`
+	// ReturnSandboxIP asks the backend to record that the caller wants the new instance's IP.
+	ReturnSandboxIP bool
 	// Lifecycle carries timeout, retention and wake policy for this request.
 	Lifecycle LifecycleOptions
 	// InitRuntime initializes the agent runtime. Nil skips initialization.
@@ -160,7 +160,7 @@ type ClaimSandboxOptions struct {
 	MemoryPersistence *bool
 	// Mounts requests volume mounts. Nil means none.
 	Mounts []MountConfig `json:"-"`
-	// ClaimTimeout bounds the whole claim operation.
+	// ClaimTimeout bounds claim attempts and retries after request preparation.
 	ClaimTimeout time.Duration
 	// WaitReadyTimeout bounds the ready wait.
 	WaitReadyTimeout time.Duration
@@ -179,8 +179,6 @@ type ClaimSandboxOptions struct {
 type OpenKruiseCloneOptions struct {
 	Name         string
 	GenerateName string
-	// ReturnSandboxIP mirrors OpenKruiseClaimOptions.
-	ReturnSandboxIP bool
 	// ReserveFailedSandboxFor mirrors OpenKruiseClaimOptions.
 	ReserveFailedSandboxFor *time.Duration `json:"reserveFailedSandboxFor"`
 	// Labels mirrors OpenKruiseClaimOptions.Labels.
@@ -208,13 +206,15 @@ type CloneSandboxOptions struct {
 	// are rejected by the implementation.
 	Metadata map[string]string     `json:"-"`
 	Network  *SandboxNetworkConfig `json:"-"`
+	// ReturnSandboxIP mirrors ClaimSandboxOptions.ReturnSandboxIP.
+	ReturnSandboxIP bool
 	// Lifecycle carries timeout, retention and wake policy for this request.
 	Lifecycle LifecycleOptions
 	// Mounts requests volume mounts. Nil means none.
 	Mounts []MountConfig `json:"-"`
 	// WaitReadyTimeout bounds the ready wait.
 	WaitReadyTimeout time.Duration
-	// CloneTimeout bounds the whole clone operation.
+	// CloneTimeout starts after request mount resolution and includes network policy preparation.
 	CloneTimeout time.Duration
 	// MemoryPersistence overrides memory persistence; nil inherits the
 	// checkpoint/template value.

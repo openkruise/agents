@@ -35,8 +35,6 @@ import (
 	timeoututils "github.com/openkruise/agents/pkg/utils/timeout"
 )
 
-const AnnotationReturnSandboxIP = v1alpha1.E2BPrefix + "return-sandbox-ip"
-
 type createInputs struct {
 	metadata        map[string]string
 	labels          map[string]string
@@ -71,7 +69,7 @@ func applyCreateInputs(sbx claim.Handle, inputs createInputs) error {
 	}
 	maps.Copy(annotations, inputs.metadata)
 	if inputs.returnSandboxIP {
-		annotations[AnnotationReturnSandboxIP] = v1alpha1.True
+		annotations[v1alpha1.AnnotationReturnSandboxIP] = v1alpha1.True
 	}
 	if retention := inputs.lifecycle.PausedRetention; retention != nil {
 		annotations[v1alpha1.AnnotationReservePausedSandboxDuration] = *retention

@@ -65,7 +65,7 @@ const (
 	ExtensionKeyReservePausedSandboxDuration  = v1alpha1.E2BPrefix + "reserve-paused-sandbox-duration"
 	ExtensionKeyCreateOnNoStock               = v1alpha1.E2BPrefix + "create-on-no-stock"
 	ExtensionKeyNeverTimeout                  = v1alpha1.E2BPrefix + "never-timeout"
-	ExtensionKeyReturnPodIP                   = v1alpha1.E2BPrefix + "return-sandbox-ip"
+	ExtensionKeyReturnPodIP                   = v1alpha1.AnnotationReturnSandboxIP
 	MetadataKeyPodIP                          = v1alpha1.E2BPrefix + "sandbox-ip"
 	MetadataKeySandboxResource                = v1alpha1.E2BPrefix + "sandbox-resource"
 	ExtensionKeySandboxName                   = v1alpha1.E2BPrefix + "sandbox-name"

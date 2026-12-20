@@ -276,13 +276,14 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	if err != nil {
 		return nil, metrics.Summary(), err
 	}
+
+	cloneCtx, cancel := context.WithTimeout(ctx, opts.CloneTimeout)
+	defer cancel()
+
 	network, err := i.prepareNetworkPolicy(opts.Network, opts.OpenKruise.SecurityProfile)
 	if err != nil {
 		return nil, metrics.Summary(), err
 	}
-
-	cloneCtx, cancel := context.WithTimeout(ctx, opts.CloneTimeout)
-	defer cancel()
 
 	metrics.Retries = -1 // starts from 0
 	var clonedSandbox infra.Sandbox
