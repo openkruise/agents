@@ -116,12 +116,11 @@ func TestDeleteCatalogTemplateDecisionAndUIDGuard(t *testing.T) {
 
 	v := testutils.NewTemplateVersion("team-a", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhasePending, 100)
 	createCatalogVersion(t, c, v)
-	// A pending Build still owns its name. Both lookup and deletion must
-	// report a conflict instead of falling back to the legacy pool.
+	// An unready group blocks fallback. Deletion still checks for conflicts.
 	pool := &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Namespace: "pools", Name: "app"}}
 	require.NoError(t, c.Create(t.Context(), pool))
-	_, err = m.ResolveTemplateBuild(t.Context(), pool.Namespace, v.Namespace, pool.Name)
-	assert.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
+	_, err = m.ResolveTemplateBuild(t.Context(), v.Namespace, pool.Name)
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	handled, err := m.DeleteCatalogTemplate(t.Context(), pool.Namespace, v.Namespace, pool.Name)
 	assert.True(t, handled)
 	assert.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
@@ -174,11 +173,11 @@ func TestTemplateCatalogReadErrors(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, entries)
 	for _, name := range []string{"app", "st-01234567890123456789"} {
-		build, err := m.ResolveTemplateBuild(ctx, "", "sandbox-system", name)
+		build, err := m.ResolveTemplateBuild(ctx, "sandbox-system", name)
 		require.NoError(t, err)
 		assert.Nil(t, build)
 		assert.Zero(t, reads)
-		_, err = m.ResolveTemplateBuild(ctx, "pools", "builds", name)
+		_, err = m.ResolveTemplateBuild(ctx, "builds", name)
 		check(err)
 	}
 	_, err = m.ListTemplateCatalog(ctx, "builds")
@@ -240,7 +239,7 @@ func TestTemplateCatalogSelection(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, &entries[0], detail, "list and detail must pick the same default and latest Build")
 			if tt.older == ready || (tt.newer == ready && !tt.deleting) {
-				build, err := m.ResolveTemplateBuild(t.Context(), "pools", "team-a", "app")
+				build, err := m.ResolveTemplateBuild(t.Context(), "team-a", "app")
 				require.NoError(t, err)
 				require.NotNil(t, build)
 				assert.Equal(t, tt.want, build.BuildID)
@@ -299,7 +298,7 @@ func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
 					return err
 				},
 			})
-			build, err := m.ResolveTemplateBuild(t.Context(), "pools", winner.Namespace, tt.template)
+			build, err := m.ResolveTemplateBuild(t.Context(), winner.Namespace, tt.template)
 			assert.Equal(t, 1, gets)
 			if tt.template == pin {
 				assert.Zero(t, lists)
@@ -329,7 +328,7 @@ func TestTemplateCatalogExistenceAndDetails(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, all, 2, "same logical name in different namespaces must not merge")
 	// An absent exact ID falls through to the logical name.
-	build, err := m.ResolveTemplateBuild(t.Context(), "pools", "team-a", name)
+	build, err := m.ResolveTemplateBuild(t.Context(), "team-a", name)
 	require.NoError(t, err)
 	require.NotNil(t, build)
 	assert.Equal(t, "st-00000000000000000000", build.BuildID)

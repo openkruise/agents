@@ -46,7 +46,7 @@ func TestTemplatesWithoutBuildSupport(t *testing.T) {
 	// Expose only ordinary Sandbox operations, even though the underlying store has a Build.
 	m.infra = struct{ infra.Infrastructure }{m.infra}
 	for _, ref := range []string{"app", id} {
-		build, err := m.ResolveTemplateBuild(ctx, "default", "default", ref)
+		build, err := m.ResolveTemplateBuild(ctx, "default", ref)
 		require.NoError(t, err)
 		assert.Nil(t, build)
 	}

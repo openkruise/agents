@@ -159,31 +159,21 @@ type TemplateEntry struct {
 }
 
 // ResolveTemplateBuild pins a Build ID or selects the latest-created Ready Build of a template name.
-func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, poolNamespace, namespace, ref string) (*infra.TemplateBuild, error) {
+// A nil result without an error lets the caller fall back to a legacy source.
+func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, ref string) (*infra.TemplateBuild, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
-	var build *infra.TemplateBuild
-	var err error
 	if templateBuildIDPattern.MatchString(ref) {
-		build, err = provider.FindReadyTemplateBuild(ctx, namespace, ref)
+		build, err := provider.FindReadyTemplateBuild(ctx, namespace, ref)
+		if build != nil || err != nil {
+			return build, err
+		}
 	}
-	if build == nil && err == nil {
-		build, err = resolveNamedTemplateBuild(ctx, provider, namespace, ref)
-	}
-	if err != nil && managererrors.GetErrCode(err) != managererrors.ErrorNotFound {
-		return nil, err
-	}
-	if build == nil && err == nil {
-		return nil, nil
-	}
-	if _, lookupErr := m.checkTemplateNameConflict(ctx, poolNamespace, ref); lookupErr != nil {
-		return nil, lookupErr
-	}
-	return build, err
+	return resolveNamedTemplateBuild(ctx, provider, namespace, ref)
 }
 
 func resolveNamedTemplateBuild(ctx context.Context, provider infra.TemplateBuildProvider, namespace, name string) (*infra.TemplateBuild, error) {

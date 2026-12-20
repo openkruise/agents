@@ -132,7 +132,7 @@ func (sc *Controller) GetTemplate(r *http.Request) (web.ApiResponse[*models.Temp
 	// Legacy pool names that are not template names keep the existing lookup.
 	if catalogName, apiErr := templateName(templateID); apiErr == nil {
 		buildNamespace := sc.templateNamespace(user)
-		build, err := sc.manager.ResolveTemplateBuild(r.Context(), namespace, buildNamespace, catalogName)
+		build, err := sc.manager.ResolveTemplateBuild(r.Context(), buildNamespace, catalogName)
 		if err != nil {
 			if errors.GetErrCode(err) == errors.ErrorUnavailable {
 				return response, &web.ApiError{Code: http.StatusInternalServerError, Message: msgTemplateCacheUnavailable}

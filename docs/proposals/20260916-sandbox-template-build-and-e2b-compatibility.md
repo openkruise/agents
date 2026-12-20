@@ -260,7 +260,7 @@ backend for ordinary templates and checkpoints even when it does not
 implement `infra.TemplateBuildProvider`. In that case, Build-specific
 requests (reserve, submit, upload preparation and status) return 400 with
 an explicit unsupported message. If the backend implements the capability,
-lookup errors propagate and the existing name conflict rules apply.
+lookup errors propagate to the caller.
 
 The shared `templatebuild` package defines progress states and steps.
 `sandboxcr` translates between these values and Kubernetes resources and
@@ -294,10 +294,10 @@ owns what.
 | Delivered Sandbox name | Instances default to `sbx-{B without the leading st-}-{5-character apiserver suffix}`. Explicit clone names or prefixes win. |
 | Checkpoint backend ID | The restore lookup key, resolved from a successful Checkpoint status. |
 
-- **Name collisions are rejected.** T must not collide with a SandboxSet
-  or Checkpoint name in the same namespace. Reservation and SandboxSet
-  admission check both directions against the namespace-scoped Version
-  labels. A collision is never resolved by implicit precedence.
+- **Name collisions.** Use distinct names for template groups, SandboxSets,
+  and Checkpoints. Build admission rejects a name occupied by a SandboxSet
+  or Checkpoint in the same namespace. SandboxSet admission checks the
+  template-name label on existing Versions.
 - **Reserved names.** The names `tags` and `aliases` are reserved: the
   former answers the tag routes, and the latter keeps
   `/templates/{T}/tags` addressable beside `/templates/aliases/{alias}`.
@@ -769,7 +769,7 @@ Content-Type: application/json
 | Failed | Status reports error with a sanitized reason and, where available, the confirmed failed-step index. |
 | Superseded Draft | Status remains waiting and submission returns 409 until deletion starts. Then both return 404. Upload probes never fall back past a newer observed Version. |
 | No Ready Version during creation | The same create-path not-found response as a missing template. |
-| Ambiguous resource name, or changed submitted input | 409. |
+| Name conflict during admission, V2 detail lookup or deletion, or a changed submission | 409. |
 | Malformed Build ID | Submission returns 400. Status returns 404. Neither operation waits for the cache. |
 | Unsupported workload projection | Both template lists skip the affected group before pagination. Detail requests that need the unsupported projection return 400. |
 | Other bad protocol input | 400. |
@@ -1011,6 +1011,10 @@ status:
 `status.checkpointId`. Neither identifier is an OCI image.
 
 ### Instance Creation
+
+Sandbox creation and V1 template details share the same Build lookup.
+They consult legacy sources only when no Build or group matches. A group
+without a Ready Build returns 400 on creation and 404 on V1 detail lookup.
 
 | Resolved input | Delivery |
 | --- | --- |

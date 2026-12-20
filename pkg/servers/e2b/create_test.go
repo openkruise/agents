@@ -1651,10 +1651,7 @@ func TestCreateSandboxWaitsForEitherSource(t *testing.T) {
 		status        int
 		message       string
 	}{
-		{name: "ready build without legacy sources", build: true, status: 400, message: claimMessage},
-		{name: "build and pool conflict", build: true, template: true, status: 409, message: `Conflict: template name "create-source" is ambiguous`},
-		{name: "build and snapshot conflict", build: true, checkpoint: true, status: 409, message: `Conflict: template name "create-source" is ambiguous`},
-		{name: "build conflict check fails", build: true, checkpointErr: fmt.Errorf("checkpoint cache unavailable"), status: 500, message: "checkpoint cache unavailable"},
+		{name: "ready build skips both legacy lookups", build: true, block: true, status: 400, message: claimMessage},
 		{name: "visible snapshot", checkpoint: true, status: 400, message: cloneMessage},
 		{name: "visible template", template: true, status: 400, message: claimMessage},
 		{name: "delayed snapshot with template read error", checkpoint: true, templateErr: fmt.Errorf("template cache unavailable"), visibleAt: 250 * time.Millisecond, elapsed: 300 * time.Millisecond, status: 400, message: cloneMessage},

@@ -404,11 +404,15 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 		claim.DefaultCreateSandbox = claimOriginal
 	})
 	tests := []struct {
-		name                                    string
-		captured, pin, pending, ambiguous, skip bool
-		status                                  int
+		name                                   string
+		captured, pin, pending, withPool, skip bool
 	}{
-		{name: "static latest", status: 201}, {name: "static pinned", pin: true, status: 201}, {name: "capture", captured: true, status: 201}, {name: "capture skip init", captured: true, skip: true, status: 201}, {name: "not ready", pending: true, status: 400}, {name: "ambiguous", ambiguous: true, status: 409},
+		{name: "static latest"},
+		{name: "static pinned", pin: true},
+		{name: "capture", captured: true},
+		{name: "capture skip init", captured: true, skip: true},
+		{name: "not ready", pending: true},
+		{name: "static build with existing pool", withPool: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -440,7 +444,7 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 				require.NoError(t, c.Create(t.Context(), cp))
 				require.NoError(t, c.Status().Update(t.Context(), cp))
 			}
-			if tt.ambiguous {
+			if tt.withPool {
 				defer CreateSandboxPool(t, sc, "app", 0, CreateSandboxPoolOptions{Namespace: v.Namespace})()
 			}
 			id := "app:default"
@@ -458,8 +462,8 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 				"metadata":              metadata,
 				"allow_internet_access": false,
 			}, nil, adminTestUser()))
-			if tt.status != 201 {
-				assertTemplateError(t, e, tt.status)
+			if tt.pending {
+				assertTemplateError(t, e, http.StatusBadRequest)
 				return
 			}
 			require.Nil(t, e)

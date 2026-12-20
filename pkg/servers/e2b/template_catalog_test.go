@@ -185,7 +185,7 @@ func TestTemplateCatalogLegacyAmbiguity(t *testing.T) {
 	for _, kind := range []string{"pool", "checkpoint"} {
 		t.Run(kind, func(t *testing.T) {
 			sc, c := setupTemplateAPI(t)
-			// A name collision takes precedence even when the Build isn't Ready.
+			// V1 resolves only Ready Builds. V2 details and deletion still check for conflicts.
 			v := newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhasePending, 100, nil)
 			if kind == "pool" {
 				defer CreateSandboxPool(t, sc, "app", 0)()
@@ -193,7 +193,7 @@ func TestTemplateCatalogLegacyAmbiguity(t *testing.T) {
 				defer CreateCheckpointAndTemplateInNamespace(t, sc, Namespace, "legacy", "app", adminTestUser().ID.String(), "box", "2026-11-21T00:00:00Z")()
 			}
 			_, apiErr := sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app"}, adminTestUser()))
-			assertTemplateError(t, apiErr, 409)
+			assertTemplateError(t, apiErr, 404)
 			_, apiErr = sc.GetTemplateV2(NewRequest(t, nil, nil, map[string]string{"templateID": "app"}, adminTestUser()))
 			assertTemplateError(t, apiErr, 409)
 			_, apiErr = sc.DeleteTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app"}, adminTestUser()))
