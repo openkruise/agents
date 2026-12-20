@@ -2,7 +2,7 @@ set -euo pipefail
 temp=$(mktemp -d /tmp/template-copy.XXXXXXXX)
 trap 'chmod -R u+rwx -- "$temp" || printf "%s\n" "COPY cleanup could not reset temporary directory permissions" >&2; rm -rf -- "$temp"' EXIT
 mkdir -p -- "$temp/unpack"
-tar -xzf "$archive" -C "$temp/unpack"
+tar -xf "$archive" -C "$temp/unpack"
 sourcePath="$temp/unpack$sourcePrefix"
 if [[ "$owner" != *:* ]]; then
     owner="$owner:"

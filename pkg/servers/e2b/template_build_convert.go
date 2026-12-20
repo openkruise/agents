@@ -18,23 +18,27 @@ package e2b
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
+	"github.com/openkruise/agents/pkg/templatebuild"
 )
 
 // convertedBuild is the protocol-neutral recipe submitted to Manager. Image
 // is always non-empty.
 type convertedBuild struct {
-	Image        string
-	BuildOptions agentsv1alpha1.SandboxTemplateBuildOptions
+	Image string
+	Steps []templatebuild.Step
 }
 
 // buildCursor is the effective WORKDIR, USER, and ENV context of the E2B DSL.
@@ -64,8 +68,16 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 		return nil, apiErr
 	}
 
+	if req.StartCmd != nil {
+		return nil, badRequest("startCmd is not supported")
+	}
+	if req.ReadyCmd != nil {
+		return nil, badRequest("readyCmd is not supported")
+	}
+
 	converted := &convertedBuild{Image: image}
 	cursor := &buildCursor{env: map[string]string{}}
+	expandedBytes := 0
 	for i, step := range req.Steps {
 		switch step.Type {
 		case "RUN":
@@ -82,7 +94,46 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 				}
 				user = step.Args[1]
 			}
-			converted.BuildOptions.Steps = append(converted.BuildOptions.Steps, agentsv1alpha1.TemplateBuildStep{Command: ptr.To(cursor.command(step.Args[0], user))})
+			expandedBytes += len(step.Args[0]) + len(user) + len(cursor.cwd)
+			for key, value := range cursor.env {
+				expandedBytes += len(key) + len(value)
+			}
+			if expandedBytes > maxTemplateRequestBytes {
+				return nil, badRequest("expanded build input exceeds the size limit")
+			}
+			converted.Steps = append(converted.Steps, templatebuild.Step{Command: ptr.To(cursor.command(step.Args[0], user))})
+		case "COPY":
+			if len(step.Args) < 2 || len(step.Args) > 4 ||
+				!templatebuild.ValidCopySource(step.Args[0]) || step.Args[1] == "" {
+				return nil, badRequest("steps[%d].args must carry [relative source, destination, user?, octal mode?]", i)
+			}
+			if !templatebuild.ValidFilesHash(step.FilesHash) {
+				return nil, badRequest("steps[%d].filesHash must contain 64 lowercase hexadecimal characters", i)
+			}
+			user := cursor.user
+			if len(step.Args) >= 3 && step.Args[2] != "" {
+				user = step.Args[2]
+			}
+			dest := step.Args[1]
+			if !path.IsAbs(dest) {
+				dest = path.Join("/", cursor.cwd, dest)
+				if strings.HasSuffix(step.Args[1], "/") && !strings.HasSuffix(dest, "/") {
+					dest += "/"
+				}
+			}
+			copy := &templatebuild.Copy{Src: step.Args[0], Dest: dest, User: user, FilesHash: step.FilesHash}
+			if len(step.Args) == 4 && step.Args[3] != "" {
+				mode, err := strconv.ParseUint(step.Args[3], 8, 12)
+				if err != nil {
+					return nil, badRequest("steps[%d].args mode must be an octal permission value", i)
+				}
+				copy.Mode = ptr.To(int32(mode))
+			}
+			expandedBytes += len(copy.Src) + len(copy.Dest) + len(copy.User) + len(copy.FilesHash)
+			if expandedBytes > maxTemplateRequestBytes {
+				return nil, badRequest("expanded build input exceeds the size limit")
+			}
+			converted.Steps = append(converted.Steps, templatebuild.Step{Copy: copy})
 		case "WORKDIR":
 			if len(step.Args) != 1 || !path.IsAbs(step.Args[0]) {
 				return nil, badRequest("steps[%d].args must carry one absolute path", i)
@@ -98,6 +149,9 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 				return nil, badRequest("steps[%d].args must be key/value pairs", i)
 			}
 			for j := 0; j < len(step.Args); j += 2 {
+				if len(validation.IsEnvVarName(step.Args[j])) > 0 {
+					return nil, badRequest("steps[%d].args contains an invalid environment key", i)
+				}
 				cursor.env[step.Args[j]] = step.Args[j+1]
 			}
 		default:
@@ -105,11 +159,12 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 		}
 	}
 
-	if req.StartCmd != nil {
-		return nil, badRequest("startCmd is not supported")
+	data, err := json.Marshal(converted)
+	if err != nil {
+		return nil, badRequest("cannot encode build input: %v", err)
 	}
-	if req.ReadyCmd != nil {
-		return nil, badRequest("readyCmd is not supported")
+	if len(data) > maxTemplateRequestBytes {
+		return nil, badRequest("expanded build input exceeds the size limit")
 	}
 	return converted, nil
 }
@@ -118,26 +173,23 @@ func convertBuildBase(fromImage, fromTemplate *string) (string, *web.ApiError) {
 	if fromTemplate != nil {
 		return "", badRequest("fromTemplate is not supported")
 	}
-	if fromImage != nil && strings.TrimSpace(*fromImage) == "" {
-		return "", badRequest("fromImage must not be empty")
-	}
 	if fromImage == nil {
 		return "", badRequest("fromImage is required")
+	}
+	if strings.TrimSpace(*fromImage) == "" {
+		return "", badRequest("fromImage must not be empty")
 	}
 	return *fromImage, nil
 }
 
-func (c *buildCursor) command(command, user string) agentsv1alpha1.TemplateBuildCommand {
-	folded := agentsv1alpha1.TemplateBuildCommand{
+func (c *buildCursor) command(command, user string) templatebuild.Command {
+	folded := templatebuild.Command{
 		Command: command,
 		User:    user,
 		Cwd:     c.cwd,
 	}
 	if len(c.env) > 0 {
-		folded.Env = make(map[string]string, len(c.env))
-		for key, value := range c.env {
-			folded.Env[key] = value
-		}
+		folded.Env = maps.Clone(c.env)
 	}
 	return folded
 }

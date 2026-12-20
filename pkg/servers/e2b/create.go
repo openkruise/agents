@@ -107,20 +107,18 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	if apiErr != nil {
 		return web.ApiResponse[*models.Sandbox]{}, apiErr
 	}
-	namespace := sc.getNamespaceOfUser(user)
 	templateID := request.TemplateID
-	log.Info("create sandbox request received", "templateID", templateID, "namespace", namespace)
-	source, apiErr := sc.resolveCreateSource(ctx, namespace, templateID)
+	source, build, apiErr := sc.resolveCreateSource(ctx, user, templateID)
 	if apiErr != nil {
 		return web.ApiResponse[*models.Sandbox]{}, apiErr
 	}
 	switch source {
 	case createSourceTemplate:
-		log.Info("infra has template, will create sandbox with claim", "templateID", templateID)
-		return sc.createSandboxWithClaim(ctx, request, user, domain)
+		log.Info("creating sandbox with claim", "templateID", templateID)
+		return sc.createSandboxWithClaim(ctx, request, user, domain, build)
 	case createSourceCheckpoint:
-		log.Info("infra has checkpoint, will create sandbox with clone", "templateID", templateID)
-		return sc.createSandboxWithClone(ctx, request, user, domain)
+		log.Info("creating sandbox with clone", "templateID", templateID)
+		return sc.createSandboxWithClone(ctx, request, user, domain, build)
 	}
 	return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
 		Code:    http.StatusBadRequest,
@@ -128,10 +126,29 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	}
 }
 
-func (sc *Controller) resolveCreateSource(ctx context.Context, namespace, templateID string) (string, *web.ApiError) {
+func (sc *Controller) resolveCreateSource(ctx context.Context, user *models.CreatedTeamAPIKey, templateID string) (string, *infra.TemplateBuild, *web.ApiError) {
 	if err := ctx.Err(); err != nil {
-		return "", &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
+		return "", nil, &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
 	}
+	namespace := sc.getNamespaceOfUser(user)
+	log := klog.FromContext(ctx)
+	log.Info("create sandbox request received", "templateID", templateID, "namespace", namespace)
+	build, err := sc.manager.ResolveTemplateBuild(ctx, sc.templateNamespace(user), strings.TrimSuffix(templateID, ":default"))
+	if err != nil {
+		return "", nil, mapInfraErrorToApiError(err)
+	}
+	if build == nil {
+		source, apiErr := sc.resolveLegacyCreateSource(ctx, namespace, templateID)
+		return source, nil, apiErr
+	}
+	log.Info("resolved template build for sandbox creation", "namespace", build.Namespace, "template", build.Name, "buildID", build.BuildID, "captured", build.CheckpointID != "")
+	if build.CheckpointID != "" {
+		return createSourceCheckpoint, build, nil
+	}
+	return createSourceTemplate, build, nil
+}
+
+func (sc *Controller) resolveLegacyCreateSource(ctx context.Context, namespace, templateID string) (string, *web.ApiError) {
 	lookupCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Leave room for the final probe after the cache's five-second visibility window.
@@ -183,7 +200,7 @@ func (sc *Controller) resolveCreateSource(ctx context.Context, namespace, templa
 	return "", lookupErr
 }
 
-func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models.NewSandboxRequest, user *models.CreatedTeamAPIKey, domain string) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
+func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models.NewSandboxRequest, user *models.CreatedTeamAPIKey, domain string, build *infra.TemplateBuild) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
 	if request.Extensions.Name != "" || request.Extensions.GenerateName != "" {
 		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
 			Code:    http.StatusBadRequest,
@@ -214,7 +231,11 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 			ReserveFailedSandboxFor: request.Extensions.ReserveFailedSandboxFor,
 			CreateOnNoStock:         request.Extensions.CreateOnNoStock,
 		},
-		Network: buildCreateNetworkOptions(request),
+		Network:       buildCreateNetworkOptions(request),
+		TemplateBuild: build,
+	}
+	if build != nil {
+		infraOpts.Namespace = build.Namespace
 	}
 
 	if !request.Extensions.SkipInitRuntime {
@@ -278,7 +299,7 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 	}, nil
 }
 
-func (sc *Controller) createSandboxWithClone(ctx context.Context, request models.NewSandboxRequest, user *models.CreatedTeamAPIKey, domain string) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
+func (sc *Controller) createSandboxWithClone(ctx context.Context, request models.NewSandboxRequest, user *models.CreatedTeamAPIKey, domain string, build *infra.TemplateBuild) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
 	log := klog.FromContext(ctx)
 	start := time.Now()
 
@@ -297,6 +318,7 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 		Namespace:         sc.getNamespaceOfUser(user),
 		User:              user.ID.String(),
 		CheckPointID:      request.TemplateID,
+		TemplateBuild:     build,
 		CloneTimeout:      resolveServerTimeout(request.Extensions.TimeoutSeconds),
 		MemoryPersistence: request.AutoPauseMemory,
 		Modifier: func(sbx claim.Handle) error {
@@ -348,6 +370,13 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 		}
 	}
 
+	if build != nil {
+		infraOpts.Namespace = build.Namespace
+		infraOpts.CheckPointID = build.CheckpointID
+		if !request.Extensions.SkipInitRuntime {
+			infraOpts.InitRuntime = &config.InitRuntimeOptions{EnvVars: request.EnvVars, AccessToken: config.NewDefaultAccessToken()}
+		}
+	}
 	opts := sandboxmanager.CloneSandboxOptions{
 		Infra: infraOpts,
 		Quota: user.QuotaSpec.DeepCopy(),

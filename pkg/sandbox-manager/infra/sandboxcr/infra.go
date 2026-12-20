@@ -37,6 +37,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/logs"
@@ -67,6 +68,8 @@ func NewInfraBuilder(opts config.SandboxManagerOptions) *InfraBuilder {
 			networkPolicyAnnotations: opts.NetworkPolicyAnnotations,
 			claimLockChannel:         make(chan struct{}, opts.MaxClaimWorkers),
 			createLimiter:            rate.NewLimiter(rate.Limit(opts.MaxCreateQPS), opts.MaxCreateQPS),
+			sandboxNamespace:         opts.SandboxNamespace,
+			sandboxLabelSelector:     opts.SandboxLabelSelector,
 		},
 	}
 }
@@ -114,6 +117,10 @@ type Infra struct {
 	pickCache        sync.Map
 	claimLockChannel chan struct{}
 	createLimiter    *rate.Limiter
+
+	// Cache scope that Manager-created template Build resources must match.
+	sandboxNamespace     string
+	sandboxLabelSelector string
 }
 
 func (i *Infra) Run(ctx context.Context) error {
@@ -156,6 +163,12 @@ func (i *Infra) ClaimSandbox(ctx context.Context, request infra.ClaimSandboxOpti
 	opts.Modifier, err = i.withNetworkPolicy(opts.Modifier, request.Network)
 	if err != nil {
 		return nil, metrics, err
+	}
+	if request.TemplateBuild != nil {
+		build, source := *request.TemplateBuild, opts.ControlPlaneSource
+		opts.PrepareNewSandbox = func(ctx context.Context) (*claim.Sandbox, error) {
+			return newSandboxFromTemplateBuild(ctx, &build, source, i.Cache)
+		}
 	}
 
 	claimCtx, cancel := context.WithTimeout(ctx, opts.ClaimTimeout)
@@ -381,7 +394,7 @@ func (i *Infra) GetCache() cache.Provider {
 }
 
 func (i *Infra) HasTemplate(ctx context.Context, opts infra.HasTemplateOptions) (bool, error) {
-	_, err := i.Cache.PickSandboxSet(ctx, cache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: opts.Name})
+	_, err := i.Cache.PickSandboxSet(ctx, cache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: opts.Name, NoWait: opts.NoWait})
 	if errors.Is(err, cache.ErrSandboxSetNotFound) {
 		return false, nil
 	}
@@ -389,7 +402,7 @@ func (i *Infra) HasTemplate(ctx context.Context, opts infra.HasTemplateOptions) 
 }
 
 func (i *Infra) HasCheckpoint(ctx context.Context, opts infra.HasCheckpointOptions) (bool, error) {
-	_, err := i.Cache.GetCheckpoint(ctx, cache.GetCheckpointOptions{Namespace: opts.Namespace, CheckpointID: opts.CheckpointID})
+	_, err := i.Cache.GetCheckpoint(ctx, cache.GetCheckpointOptions{Namespace: opts.Namespace, CheckpointID: opts.CheckpointID, NoWait: opts.NoWait})
 	if errors.Is(err, cache.ErrCheckpointNotFound) {
 		return false, nil
 	}
@@ -428,6 +441,7 @@ func (i *Infra) GetTemplate(ctx context.Context, namespace, name string) (infra.
 func templateInfoOf(tmpl *v1alpha1.SandboxSet) infra.TemplateInfo {
 	resource := templateResourceFromSandboxSet(tmpl)
 	return infra.TemplateInfo{
+		Namespace:   tmpl.Namespace,
 		Name:        tmpl.Name,
 		CPUMilli:    resource.CPUMilli,
 		MemoryMB:    resource.MemoryMB,
@@ -451,7 +465,7 @@ func (i *Infra) SelectSandboxes(ctx context.Context, opts infra.SelectSandboxesO
 func (i *Infra) asSandboxes(objects []*v1alpha1.Sandbox) []infra.Sandbox {
 	var sandboxes = make([]infra.Sandbox, 0, len(objects))
 	for _, obj := range objects {
-		if !expectations.ResourceVersionExpectationSatisfied(obj) {
+		if sandboxtemplate.VersionOwnerReference(obj) != nil || !expectations.ResourceVersionExpectationSatisfied(obj) {
 			continue
 		}
 		sandboxes = append(sandboxes, AsSandbox(obj, i.Cache))

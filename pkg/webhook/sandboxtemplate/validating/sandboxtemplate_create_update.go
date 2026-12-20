@@ -41,6 +41,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	webhookutils "github.com/openkruise/agents/pkg/webhook/utils"
 )
 
@@ -242,7 +243,7 @@ func validateBuildOptions(spec agentsv1alpha1.SandboxTemplateSpec) field.ErrorLi
 // 64-character lowercase hex digest.
 func validateCopyStep(copy *agentsv1alpha1.TemplateBuildCopy, stepPath *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	if !copySourceInContext(copy.Src) {
+	if !templatebuild.ValidCopySource(copy.Src) {
 		errs = append(errs, field.Invalid(stepPath.Child("copy", "src"), copy.Src, "must remain inside the build context"))
 	}
 	if !path.IsAbs(copy.Dest) {
@@ -250,35 +251,10 @@ func validateCopyStep(copy *agentsv1alpha1.TemplateBuildCopy, stepPath *field.Pa
 	}
 	if copy.FilesHash == "" {
 		errs = append(errs, field.Required(stepPath.Child("copy", "filesHash"), "filesHash is required"))
-	} else if !isLowercaseHexDigest(copy.FilesHash) {
+	} else if !templatebuild.ValidFilesHash(copy.FilesHash) {
 		errs = append(errs, field.Invalid(stepPath.Child("copy", "filesHash"), copy.FilesHash, "must be a 64-character lowercase hex digest"))
 	}
 	return errs
-}
-
-// copySourceInContext reports whether a COPY source stays inside the
-// build context: non-empty, relative, and free of ".." escapes.
-func copySourceInContext(src string) bool {
-	if src == "" || path.IsAbs(src) {
-		return false
-	}
-	clean := path.Clean(src)
-	return clean != ".." && !strings.HasPrefix(clean, "../")
-}
-
-// isLowercaseHexDigest reports whether value is the 64-character lowercase
-// hex digest the build executor requires of an archive key, so malformed
-// input is rejected at admission instead of failing the immutable build.
-func isLowercaseHexDigest(value string) bool {
-	if len(value) != 64 {
-		return false
-	}
-	for _, c := range value {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 func validateSandboxTemplateMetadata(metadata metav1.ObjectMeta, fldPath *field.Path) field.ErrorList {

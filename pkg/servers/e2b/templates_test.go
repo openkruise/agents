@@ -169,6 +169,26 @@ func TestDeleteTemplate(t *testing.T) {
 			expectStatus: http.StatusNoContent,
 		},
 		{
+			name:          "legacy non-DNS checkpoint ID",
+			templateID:    "legacy.checkpoint",
+			setupTemplate: true,
+			user:          user,
+			expectStatus:  http.StatusNoContent,
+		},
+		{
+			name:         "legacy non-DNS missing ID remains idempotent",
+			templateID:   "missing.checkpoint",
+			user:         user,
+			expectStatus: http.StatusNoContent,
+		},
+		{
+			name:          "reserved catalog name remains legacy checkpoint",
+			templateID:    "tags",
+			setupTemplate: true,
+			user:          user,
+			expectStatus:  http.StatusNoContent,
+		},
+		{
 			name:          "template not found",
 			templateID:    "test-tmpl-not-found",
 			setupTemplate: false,

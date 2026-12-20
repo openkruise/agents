@@ -107,6 +107,7 @@ func TestEnsureBuildSandbox(t *testing.T) {
 func TestBuildSandboxEnvelope(t *testing.T) {
 	withPlaceholderImage(t)
 	version := modelFixtures()
+	version.Labels[api.LabelSandboxID] = "build-aaaaaaaaaaaac"
 	r := modelReconciler(t, version)
 	present, err := r.ensureBuildSandbox(t.Context(), version)
 	require.NoError(t, err)
@@ -116,6 +117,7 @@ func TestBuildSandboxEnvelope(t *testing.T) {
 	require.Equal(t, version.Namespace, box.Namespace)
 	require.Equal(t, version.Name, box.Name)
 	require.Empty(t, box.Labels[api.LabelTemplateName])
+	require.Equal(t, version.Labels[api.LabelSandboxID], box.Labels[api.LabelSandboxID])
 	owner := metav1.GetControllerOfNoCopy(box)
 	require.NotNil(t, owner)
 	require.Equal(t, api.SandboxTemplateControllerKind.Kind, owner.Kind)

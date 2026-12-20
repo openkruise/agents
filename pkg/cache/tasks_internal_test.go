@@ -18,6 +18,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -113,6 +114,74 @@ func newCheckpointUpdateFuncTestClient(t *testing.T, objects ...ctrlclient.Objec
 	scheme := runtime.NewScheme()
 	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
 	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+}
+
+func TestSandboxTemplateVisibility(t *testing.T) {
+	readFailure := errors.New("cache read failed")
+	for _, tt := range []struct {
+		name                           string
+		alreadyVisible, notify, cancel bool
+		readErr                        error
+		wantReads                      int
+	}{
+		{name: "cache hit", alreadyVisible: true, wantReads: 1},
+		{name: "cache failure", readErr: readFailure, wantReads: 1},
+		{name: "creation notification", notify: true, wantReads: 2},
+		{name: "visible on final read", wantReads: 3},
+		{name: "canceled while waiting", cancel: true, wantReads: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				reads := 0
+				c, store := newIndexedLookupTestCache(t, interceptor.Funcs{Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+					reads++
+					if tt.readErr != nil {
+						return tt.readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}})
+				c.waitHooks = &sync.Map{}
+				target := &agentsv1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: "team", Name: "build"}}
+				if tt.alreadyVisible {
+					require.NoError(t, store.Create(ctx, target))
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, err := c.GetVisibleSandboxTemplate(ctx, ctrlclient.ObjectKeyFromObject(target))
+					done <- err
+				}()
+				synctest.Wait()
+				key := cacheutils.WaitHookKey(target)
+				switch {
+				case tt.alreadyVisible, tt.readErr != nil:
+					require.Len(t, done, 1)
+				case tt.cancel:
+					cancel()
+				default:
+					require.Empty(t, done)
+					require.NoError(t, store.Create(ctx, target))
+					if tt.notify {
+						entry, ok := c.waitHooks.Load(key)
+						require.True(t, ok)
+						entry.(*cacheutils.WaitEntry[*agentsv1alpha1.SandboxTemplate]).Observe(target)
+						synctest.Wait()
+						require.Len(t, done, 1)
+					}
+				}
+				err := <-done
+				if tt.cancel {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					require.ErrorIs(t, err, tt.readErr)
+				}
+				require.Equal(t, tt.wantReads, reads)
+				_, ok := c.waitHooks.Load(key)
+				require.False(t, ok)
+			})
+		})
+	}
 }
 
 // An unschedulable sandbox must not end the wait-ready task: the scheduler

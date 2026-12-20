@@ -55,7 +55,10 @@ const (
 	buildRootUser       = "root"
 )
 
-var errExecutionInterrupted = errors.New("build execution identity changed or is being deleted")
+var (
+	errExecutionInterrupted = errors.New("build execution identity changed or is being deleted")
+	errBuildSandboxFailed   = errors.New("build sandbox startup failed")
+)
 
 const executionIdentityAnnotation = template.ExecutionIdentityAnnotation
 
@@ -91,17 +94,6 @@ type executionSession struct {
 	containerID string
 }
 
-func businessContainer(template *corev1.PodTemplateSpec) *corev1.Container {
-	if template != nil {
-		for i := range template.Spec.Containers {
-			if template.Spec.Containers[i].Name == buildContainerName {
-				return &template.Spec.Containers[i]
-			}
-		}
-	}
-	return nil
-}
-
 func (r *Reconciler) reconcileBuild(ctx context.Context, version *api.SandboxTemplate) (ctrl.Result, error) {
 	condition := meta.FindStatusCondition(version.Status.Conditions, buildReadyCondition)
 	if condition != nil && condition.Reason == buildReasonProvisioned {
@@ -110,7 +102,7 @@ func (r *Reconciler) reconcileBuild(ctx context.Context, version *api.SandboxTem
 	if condition != nil && !time.Now().Before(r.buildDeadline(condition)) {
 		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonTimeout, "The total build execution budget expired.")
 	}
-	if businessContainer(version.Spec.Template) == nil {
+	if template.BusinessContainer(version.Spec.Template) == nil {
 		return ctrl.Result{}, r.failBuild(ctx, version, buildReasonInvalidDefinition, "The business runtime container is missing.")
 	}
 	// The pre-execution waits — sandbox binding, image binding, and image
@@ -120,6 +112,9 @@ func (r *Reconciler) reconcileBuild(ctx context.Context, version *api.SandboxTem
 	// The Version lifetime bounds them.
 	session, box, err := r.executionReady(ctx, version)
 	if err != nil {
+		if errors.Is(err, errBuildSandboxFailed) {
+			return ctrl.Result{}, r.failBuild(ctx, version, buildReasonExecutionFailed, err.Error())
+		}
 		// Confirmed failures write the terminal result; transient errors —
 		// a failed self-heal create, a failed read — retry with backoff,
 		// bounded by the same Version lifetime as the waiting gate.
@@ -251,7 +246,7 @@ func (r *Reconciler) executionReady(ctx context.Context, version *api.SandboxTem
 		return nil, nil, errExecutionInterrupted
 	}
 	session.sandboxUID = box.UID
-	container, definition := businessContainer(box.Spec.Template), businessContainer(version.Spec.Template)
+	container, definition := template.BusinessContainer(box.Spec.Template), template.BusinessContainer(version.Spec.Template)
 	if container == nil || definition == nil {
 		return nil, nil, errExecutionInterrupted
 	}
@@ -433,13 +428,22 @@ func (r *Reconciler) readExecutionSandbox(ctx context.Context, session *executio
 	return box, nil
 }
 
-// probeExecutionSandbox reports the provisioned Sandbox once its business
-// container runs the expected image revision; executionContainerReady
-// defines when that readiness is reached.
+// probeExecutionSandbox waits for the Sandbox controller to confirm the image
+// revision. Once bound, detect container loss even while Ready is false.
 func (r *Reconciler) probeExecutionSandbox(ctx context.Context, session *executionSession, image, revision string) (*api.Sandbox, bool, error) {
 	box, err := r.readExecutionSandbox(ctx, session)
 	if err != nil {
 		return nil, false, err
+	}
+	revisionMatches := matchesBuildRevision(box, image, revision)
+	readyStatus, failure := buildSandboxReadiness(box)
+	converged := revisionMatches && box.Status.Phase == api.SandboxRunning &&
+		readyStatus == metav1.ConditionTrue && inplaceUpdateSucceeded(box)
+	if !converged && session.containerID == "" {
+		if revisionMatches && failure != "" {
+			return nil, false, fmt.Errorf("%w: %s", errBuildSandboxFailed, failure)
+		}
+		return nil, false, nil
 	}
 	pod := &corev1.Pod{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: session.namespace, Name: api.PodNameFor(box)}, pod); err != nil {
@@ -462,7 +466,7 @@ func (r *Reconciler) probeExecutionSandbox(ctx context.Context, session *executi
 		if container.Name != buildContainerName {
 			continue
 		}
-		ready, err := executionContainerReady(ctx, session, pod, box, &container, image, revision)
+		ready, err := executionContainerReady(session, pod, box, &container, converged)
 		if err != nil || !ready {
 			return nil, false, err
 		}
@@ -471,19 +475,13 @@ func (r *Reconciler) probeExecutionSandbox(ctx context.Context, session *executi
 	return nil, false, nil
 }
 
-// executionContainerReady reports whether the business container is usable
-// for the build, recording the session identity. The image transition's
-// progress is derived from durable state, so the check survives a
-// reconcile restart without session memory.
-func executionContainerReady(ctx context.Context, session *executionSession, pod *corev1.Pod, box *api.Sandbox, container *corev1.ContainerStatus, image, revision string) (bool, error) {
-	// The image transition window spans the image patch and the first
-	// binding of the replacement container.
-	transitioning := image != "" && session.containerID == ""
+// executionContainerReady binds the first execution container and detects later restarts.
+func executionContainerReady(session *executionSession, pod *corev1.Pod, box *api.Sandbox, container *corev1.ContainerStatus, converged bool) (bool, error) {
 	if container.State.Terminated != nil {
 		// A pending in-place update that still records this container's
 		// image means the old container is being replaced; any other
 		// terminated container is the workload dying without a restart.
-		if transitioning && terminatedOldContainer(pod, container) {
+		if session.containerID == "" && terminatedOldContainer(pod, container) {
 			return false, nil
 		}
 		return false, errExecutionInterrupted
@@ -491,24 +489,14 @@ func executionContainerReady(ctx context.Context, session *executionSession, pod
 	if session.containerID != "" && container.ContainerID != "" && session.containerID != container.ContainerID {
 		return false, errExecutionInterrupted
 	}
-	// A Ready container is running with its ID, and the sandbox's Ready
-	// condition is synced in the same status write that records the pod
-	// info, so these three checks subsume the raw field guards.
-	if !container.Ready || !utils.IsSandboxReady(box) || box.Status.PodInfo.PodUID != pod.UID {
+	// Bind only the Ready container in the Pod observed by the Sandbox controller.
+	if !converged || !container.Ready || box.Status.PodInfo.PodUID != pod.UID {
 		return false, nil
 	}
-	if image != "" {
-		if !revisionConverged(pod, box, container, image, revision) {
-			return false, nil
-		}
-		// A malformed in-place state is a hard fence: IsInplaceUpdateCompleted
-		// leaves decoding to its caller, so decode it here.
-		state, err := inplaceupdate.GetPodInPlaceUpdateState(pod)
-		if err != nil {
+	if session.containerID == "" {
+		// Check the observed Pod state once before binding the execution container.
+		if _, err := inplaceupdate.GetPodInPlaceUpdateState(pod); err != nil {
 			return false, fmt.Errorf("decode execution pod in-place update state: %w", errors.Join(errExecutionInterrupted, err))
-		}
-		if completed, err := inplaceupdate.IsInplaceUpdateCompleted(ctx, pod, state); err != nil || !completed {
-			return false, err
 		}
 		session.containerID = container.ContainerID
 	}
@@ -529,19 +517,27 @@ func terminatedOldContainer(pod *corev1.Pod, container *corev1.ContainerStatus) 
 	return ok && container.ImageID != "" && container.ImageID == last.ImageID
 }
 
-// revisionConverged reports whether the pod and the Sandbox carry the
-// requested image revision: the spec runs the image, the pod template hash
-// and the Sandbox update revision match it, and the Sandbox has observed
-// its current generation. The caller only asks once an image is set.
-func revisionConverged(pod *corev1.Pod, box *api.Sandbox, container *corev1.ContainerStatus, image, revision string) bool {
-	found := false
-	for _, spec := range pod.Spec.Containers {
-		if spec.Name == container.Name && spec.Image == image {
-			found = true
-		}
+func matchesBuildRevision(box *api.Sandbox, image, revision string) bool {
+	container := template.BusinessContainer(box.Spec.Template)
+	return container != nil && container.Image == image &&
+		box.Status.ObservedGeneration == box.Generation && box.Status.UpdateRevision == revision
+}
+
+// Only definitive startup failures end the wait for the submitted image.
+func buildSandboxReadiness(box *api.Sandbox) (status metav1.ConditionStatus, failureReason string) {
+	ready := meta.FindStatusCondition(box.Status.Conditions, string(api.SandboxConditionReady))
+	if ready == nil {
+		return "", ""
 	}
-	return found && pod.Labels[api.PodLabelTemplateHash] == revision &&
-		box.Status.ObservedGeneration >= box.Generation && box.Status.UpdateRevision == revision
+	if ready.Status == metav1.ConditionFalse && utils.IsSandboxDefinitiveStartupFailureReason(ready.Reason) {
+		return ready.Status, ready.Reason
+	}
+	return ready.Status, ""
+}
+
+func inplaceUpdateSucceeded(box *api.Sandbox) bool {
+	update := meta.FindStatusCondition(box.Status.Conditions, string(api.SandboxConditionInplaceUpdate))
+	return update != nil && update.Status == metav1.ConditionTrue && update.Reason == api.SandboxInplaceUpdateReasonSucceeded
 }
 
 func (r *Reconciler) waitExecutionSandboxReady(ctx context.Context, session *executionSession, image, revision string) (*api.Sandbox, error) {
@@ -611,7 +607,7 @@ func (r *Reconciler) bindBuildRuntime(ctx context.Context, session *executionSes
 		if err != nil {
 			return false, err
 		}
-		container, definition := businessContainer(current.Spec.Template), businessContainer(version.Spec.Template)
+		container, definition := template.BusinessContainer(current.Spec.Template), template.BusinessContainer(version.Spec.Template)
 		if container == nil || definition == nil {
 			return false, errExecutionInterrupted
 		}
@@ -649,7 +645,7 @@ func (r *Reconciler) bindBuildRuntime(ctx context.Context, session *executionSes
 
 func (r *Reconciler) executeSteps(ctx context.Context, session *executionSession, version *api.SandboxTemplate, box *api.Sandbox) error {
 	logger := logf.FromContext(ctx).WithValues("sandbox", client.ObjectKey{Namespace: session.namespace, Name: session.versionName})
-	image := businessContainer(box.Spec.Template).Image
+	image := template.BusinessContainer(box.Spec.Template).Image
 	revision, err := buildRevision(box)
 	if err != nil {
 		return err
@@ -789,7 +785,7 @@ func (r *Reconciler) runCapture(ctx context.Context, version *api.SandboxTemplat
 		logf.FromContext(ctx).Info("waiting for recorded build execution identity")
 		return ctrl.Result{RequeueAfter: retryInterval}, nil
 	}
-	definition := businessContainer(version.Spec.Template)
+	definition := template.BusinessContainer(version.Spec.Template)
 	if definition == nil {
 		return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonCaptureConflict, "The business runtime definition is missing.")
 	}
@@ -801,7 +797,7 @@ func (r *Reconciler) runCapture(ctx context.Context, version *api.SandboxTemplat
 		}
 		return ctrl.Result{}, err
 	}
-	if businessContainer(box.Spec.Template) == nil {
+	if template.BusinessContainer(box.Spec.Template) == nil {
 		return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonCaptureConflict, "The provisioned business runtime is missing.")
 	}
 	revision, err := buildRevision(box)

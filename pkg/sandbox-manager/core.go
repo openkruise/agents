@@ -116,6 +116,9 @@ func (b *SandboxManagerBuilder) WithSandboxInfra() *SandboxManagerBuilder {
 		if err != nil {
 			return nil, err
 		}
+		if err := cache.EnableTemplateBuilds(); err != nil {
+			return nil, err
+		}
 		if b.opts.EnableVolumeAPI {
 			cache.WithVolumeInformers()
 		}

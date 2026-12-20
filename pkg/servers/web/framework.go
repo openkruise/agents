@@ -35,9 +35,10 @@ type Handler[T any] func(r *http.Request) (response ApiResponse[T], err *ApiErro
 type MiddleWare func(ctx context.Context, r *http.Request) (context.Context, *ApiError)
 
 type ApiResponse[T any] struct {
-	Code    int
-	Headers map[string]string
-	Body    T
+	Code      int
+	Headers   map[string]string
+	Body      T
+	EmptyBody bool
 }
 
 type ApiError struct {
@@ -65,11 +66,11 @@ func RegisterRoute[T any](handle func(string, http.Handler), method, path string
 		pattern = pattern[:len(pattern)-1]
 	}
 	handleFunc := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		written := false
+		written, emptyBody := false, false
 		safeWriteJson := func(ctx context.Context, w http.ResponseWriter, code, defaultCode int, body any, headers map[string]string, requestID string) {
 			if !written {
 				written = true
-				writeJson(ctx, w, code, defaultCode, body, headers, requestID)
+				writeJson(ctx, w, code, defaultCode, body, headers, requestID, emptyBody)
 			}
 		}
 		requestID := r.Header.Get("X-Request-ID")
@@ -171,6 +172,7 @@ func RegisterRoute[T any](handle func(string, http.Handler), method, path string
 			safeWriteJson(ctx, w, err.Code, http.StatusInternalServerError, err, err.Headers, requestID)
 		} else {
 			log.Info("API Success", "path", r.URL.Path, "cost", time.Since(start))
+			emptyBody = resp.EmptyBody
 			safeWriteJson(ctx, w, resp.Code, http.StatusOK, resp.Body, resp.Headers, requestID)
 		}
 	})
@@ -178,7 +180,7 @@ func RegisterRoute[T any](handle func(string, http.Handler), method, path string
 	handle(pattern+"/{$}", handleFunc)
 }
 
-func writeJson(ctx context.Context, w http.ResponseWriter, code, defaultCode int, body any, headers map[string]string, requestID string) {
+func writeJson(ctx context.Context, w http.ResponseWriter, code, defaultCode int, body any, headers map[string]string, requestID string, emptyBody bool) {
 	log := klog.FromContext(ctx).V(logs.DebugLogLevel)
 	if code == 0 {
 		code = defaultCode
@@ -194,7 +196,7 @@ func writeJson(ctx context.Context, w http.ResponseWriter, code, defaultCode int
 		w.Header().Set(k, v)
 	}
 	w.WriteHeader(code)
-	if code == http.StatusNoContent {
+	if code == http.StatusNoContent || emptyBody {
 		return
 	}
 	if jsonErr := json.NewEncoder(w).Encode(body); jsonErr != nil {

@@ -167,7 +167,7 @@ func main() {
 	pflag.IntVar(&e2bMaxTimeout, "e2b-max-timeout", models.DefaultMaxTimeout, "E2B maximum timeout in seconds")
 	pflag.BoolVar(&e2bNetworkAnnotation, "e2b-network-annotation", false,
 		"Persist network policies for new E2B sandboxes as annotations. Requires Agentio Sandbox policy discovery and outbound traffic through the Agentio egress gateway.")
-	pflag.BoolVar(&enableShortSandboxID, "enable-short-sandbox-id", false, "Assign short IDs to successfully claimed or cloned Sandboxes")
+	pflag.BoolVar(&enableShortSandboxID, "enable-short-sandbox-id", false, "Assign short IDs to Build Sandboxes and to each claimed or cloned Sandbox")
 	pflag.BoolVar(&enableDeprecatedResponseMetrics, "enable-deprecated-response-metrics", true,
 		"Deprecated: keep recording and exposing sandbox_claim_creation_responses and the legacy "+
 			"sandbox_{pause,resume,delete}_responses counters, which have migrated to sandbox_claim_total and "+

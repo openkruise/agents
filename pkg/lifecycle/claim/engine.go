@@ -605,6 +605,13 @@ func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.M
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
+	if opts.PrepareNewSandbox != nil {
+		sbx, err := opts.PrepareNewSandbox(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		return sbx, LockTypeCreate, nil
+	}
 	objects, err := cache.ListSandboxesInPool(ctx, infracache.ListSandboxesInPoolOptions{Namespace: opts.Namespace, Pool: template})
 	if err != nil {
 		return nil, "", err

@@ -1,0 +1,471 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package sandboxcr
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/cache/cachetest"
+	"github.com/openkruise/agents/pkg/sandbox-manager/config"
+	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
+	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/templatebuild"
+)
+
+func createBuildObject(t *testing.T, c client.Client, obj client.Object) {
+	t.Helper()
+	require.NoError(t, c.Create(t.Context(), obj))
+	require.NoError(t, c.Status().Update(t.Context(), obj))
+}
+
+func readyBuildVersion() *v1alpha1.SandboxTemplate {
+	return &v1alpha1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "st-01234567890123456789", UID: types.UID("version-uid"), Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(100, 0)), Labels: map[string]string{v1alpha1.LabelTemplateName: "app", "scope": "manager"}},
+		Spec:       v1alpha1.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: sandboxtemplate.BuildContainerName, Image: "busybox:1.37"}}}}},
+		Status:     v1alpha1.SandboxTemplateStatus{Phase: v1alpha1.SandboxTemplatePhaseReady, ObservedGeneration: 1},
+	}
+}
+
+func TestTemplateScopeLabels(t *testing.T) {
+	tests := []struct {
+		name, namespace, selector string
+		want                      map[string]string
+		invalid                   bool
+	}{
+		{name: "empty", want: map[string]string{}},
+		{name: "equal and exists", selector: "scope=manager,enabled", want: map[string]string{"scope": "manager", "enabled": "true"}},
+		{name: "in", selector: "scope in (b,a)", want: map[string]string{"scope": "a"}},
+		{name: "double equals", selector: "scope==manager", want: map[string]string{"scope": "manager"}},
+		{name: "negative", selector: "scope!=other,!disabled", want: map[string]string{}},
+		{name: "namespace", namespace: "other", invalid: true},
+		{name: "syntax", selector: "scope in (", invalid: true},
+		{name: "unsatisfiable", selector: "scope=a,scope=b", invalid: true},
+		{name: "claimed", selector: v1alpha1.LabelSandboxIsClaimed + "=true", invalid: true},
+		{name: "selector cannot assign worker identity", selector: v1alpha1.LabelSandboxID + "=other", invalid: true},
+		{name: "selector matches template name", selector: v1alpha1.LabelTemplateName + "=app", want: map[string]string{}},
+		{name: "selector requires a different template", selector: v1alpha1.LabelTemplateName + "=other", invalid: true},
+		{name: "selector excludes Version label", selector: "!" + v1alpha1.LabelTemplateName, invalid: true},
+		{name: "selector excludes another template", selector: v1alpha1.LabelTemplateName + "!=other", want: map[string]string{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			i := &Infra{sandboxNamespace: tt.namespace, sandboxLabelSelector: tt.selector}
+			got, err := i.templateScopeLabels("default", "app", "")
+			if tt.invalid {
+				assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
+			} else {
+				require.NoError(t, err)
+				tt.want[v1alpha1.LabelTemplateName] = "app"
+				assert.Equal(t, tt.want, got)
+			}
+		})
+	}
+}
+
+func TestCreateTemplateBuild(t *testing.T) {
+	i, c := NewTestInfra(t)
+	i.sandboxLabelSelector = "scope=manager"
+	opts := infra.CreateTemplateBuildOptions{
+		Namespace: "default", Name: "app", BuildID: "st-reserved",
+		CPUCount: 2, MemoryMB: 1536, Runtimes: []string{"agent-runtime"},
+	}
+	ctx := t.Context()
+	require.NoError(t, i.CreateTemplateBuild(ctx, opts))
+	var v v1alpha1.SandboxTemplate
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: opts.BuildID}, &v))
+	assert.Equal(t, "manager", v.Labels["scope"])
+	assert.Equal(t, opts.Name, v.Labels[v1alpha1.LabelTemplateName])
+	assert.Equal(t, v1alpha1.SandboxTemplateBackendKubernetes, v.Spec.Backend)
+	require.Len(t, v.Spec.Template.Spec.Containers, 1)
+	container := v.Spec.Template.Spec.Containers[0]
+	assert.Empty(t, container.Image)
+	assert.Equal(t, opts.CPUCount, container.Resources.Requests.Cpu().Value())
+	assert.Equal(t, opts.MemoryMB*1024*1024, container.Resources.Requests.Memory().Value())
+	assert.Equal(t, container.Resources.Requests, container.Resources.Limits)
+	assert.Equal(t, []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}, v.Spec.Runtimes)
+	var boxes v1alpha1.SandboxList
+	require.NoError(t, c.List(ctx, &boxes))
+	assert.Empty(t, boxes.Items, "only the build controller materializes the Sandbox")
+
+	// Exercise the real AlreadyExists response from the fake client.
+	assert.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(i.CreateTemplateBuild(ctx, opts)))
+	i.sandboxNamespace = "elsewhere"
+	assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(i.CreateTemplateBuild(ctx, opts)))
+}
+
+func TestSubmitTemplateBuild(t *testing.T) {
+	wantSteps := []v1alpha1.TemplateBuildStep{
+		{Command: &v1alpha1.TemplateBuildCommand{Command: "echo ready", User: "worker", Cwd: "/work", Env: map[string]string{"A": "1"}}},
+		{Copy: &v1alpha1.TemplateBuildCopy{Src: "src", Dest: "/work/", User: "worker", Mode: ptr.To(int32(0755)), FilesHash: strings.Repeat("a", 64)}},
+	}
+	submitted := draftVersion("submitted", 200)
+	submitted.Spec.Template.Spec.Containers[0].Image = "busybox:1.37"
+	tests := []struct {
+		name      string
+		sibling   *v1alpha1.SandboxTemplate
+		phase     v1alpha1.SandboxTemplateBuildPhase
+		mutate    func(*v1alpha1.SandboxTemplate, *infra.SubmitTemplateBuildOptions)
+		patchErr  error
+		conflicts int
+		code      managererrors.ErrorCode
+	}{
+		{name: "accept"},
+		{name: "newer draft", sibling: draftVersion("newer", 200), code: managererrors.ErrorConflict},
+		{name: "newer submitted sibling", sibling: submitted, code: managererrors.ErrorConflict},
+		{name: "same timestamp", sibling: draftVersion("other", 100)},
+		{name: "terminal failed draft", phase: v1alpha1.SandboxTemplatePhaseFailed, code: managererrors.ErrorConflict},
+		{name: "unexpected ready draft", phase: v1alpha1.SandboxTemplatePhaseReady, code: managererrors.ErrorConflict},
+		{name: "initializing draft", phase: v1alpha1.SandboxTemplatePhaseInitializing},
+		{name: "idempotent despite newer reservation", sibling: draftVersion("newer", 200), mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
+			v.Spec.Template.Spec.Containers[0].Image = o.Image
+			v.Spec.Runtimes = append(v.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "custom"})
+			o.Runtimes = []string{"custom", "agent-runtime"}
+			v.Spec.BuildOptions = &v1alpha1.SandboxTemplateBuildOptions{Steps: wantSteps}
+			v.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
+			v.Spec.ArtifactsAcceleration = &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}
+			v.Spec.PersistentContents = []string{v1alpha1.PersistentContentFilesystem}
+		}},
+		{name: "different definition", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
+			v.Spec.Template.Spec.Containers[0].Image = "other:1"
+		}, code: managererrors.ErrorConflict},
+		{name: "runtime mismatch", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) { o.Runtimes = []string{"other"} }, code: managererrors.ErrorConflict},
+		{name: "runtime missing", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
+			v.Spec.Runtimes = append(v.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "custom"})
+			o.Runtimes = []string{"agent-runtime"}
+		}, code: managererrors.ErrorConflict},
+		{name: "runtime multiplicity changed", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
+			v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom"}, {Name: "custom"}}
+			o.Runtimes = []string{"custom", "agent-runtime", "agent-runtime"}
+		}, code: managererrors.ErrorConflict},
+		{name: "matching runtimes", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
+			o.Runtimes = []string{"agent-runtime"}
+		}},
+		{name: "nil pod", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) { v.Spec.Template = nil }, code: managererrors.ErrorBadRequest},
+		{name: "missing container", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
+			v.Spec.Template.Spec.Containers[0].Name = "other"
+		}, code: managererrors.ErrorBadRequest},
+		{name: "conflict retry", conflicts: 1}, {name: "conflict exhausted", conflicts: 100, code: managererrors.ErrorUnavailable},
+		{name: "write failure", patchErr: apierrors.NewServiceUnavailable("unavailable"), code: managererrors.ErrorUnavailable},
+		{name: "wrong template", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) { o.Name = "other" }, code: managererrors.ErrorNotFound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			i, c := NewTestInfra(t)
+			v := draftVersion("st-01234567890123456789", 100)
+			v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
+			o := infra.SubmitTemplateBuildOptions{
+				Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: "busybox:1.37",
+				Steps: []templatebuild.Step{
+					{Command: &templatebuild.Command{Command: "echo ready", User: "worker", Cwd: "/work", Env: map[string]string{"A": "1"}}},
+					{Copy: &templatebuild.Copy{Src: "src", Dest: "/work/", User: "worker", Mode: ptr.To(int32(0755)), FilesHash: strings.Repeat("a", 64)}},
+				},
+				CaptureFilesystem: true, AccelerateArtifacts: true,
+			}
+			if tt.mutate != nil {
+				tt.mutate(v, &o)
+			}
+			v.Status.Phase = tt.phase
+			createBuildObject(t, c, v)
+			if tt.sibling != nil {
+				require.NoError(t, c.Create(t.Context(), tt.sibling))
+			}
+			calls := 0
+			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+				calls++
+				if calls <= tt.conflicts {
+					return apierrors.NewConflict(schema.GroupResource{Resource: "sandboxtemplates"}, v.Name, errors.New("changed"))
+				}
+				if tt.patchErr != nil {
+					return tt.patchErr
+				}
+				return c.Patch(ctx, obj, p, opts...)
+			}})
+			err := i.SubmitTemplateBuild(t.Context(), o)
+			if tt.code != "" {
+				require.Error(t, err)
+				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
+				return
+			}
+			require.NoError(t, err)
+			var got v1alpha1.SandboxTemplate
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), &got))
+			assert.Equal(t, o.Image, got.Spec.Template.Spec.Containers[0].Image)
+			assert.Equal(t, v.Spec.Runtimes, got.Spec.Runtimes)
+			assert.Equal(t, &v1alpha1.SandboxTemplateBuildOptions{Steps: wantSteps}, got.Spec.BuildOptions)
+			assert.Equal(t, &v1alpha1.CheckpointStrategy{Enable: true}, got.Spec.Checkpoint)
+			assert.Equal(t, &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}, got.Spec.ArtifactsAcceleration)
+			assert.Equal(t, []string{v1alpha1.PersistentContentFilesystem}, got.Spec.PersistentContents)
+			if sandboxtemplate.IsSubmitted(v) {
+				assert.Zero(t, calls)
+			}
+			if tt.conflicts > 0 {
+				assert.Equal(t, tt.conflicts+1, calls)
+			}
+		})
+	}
+}
+
+func draftVersion(name string, created int64) *v1alpha1.SandboxTemplate {
+	v := readyBuildVersion()
+	v.Name = name
+	v.UID = types.UID(name + "-uid")
+	v.CreationTimestamp = metav1.NewTime(time.Unix(created, 0))
+	v.Status = v1alpha1.SandboxTemplateStatus{}
+	v.Spec.Template.Spec.Containers[0].Image = ""
+	return v
+}
+
+func TestCatalogDeletePreconditions(t *testing.T) {
+	unavailable := errors.New("transport unavailable")
+	for _, tt := range []struct {
+		name                                          string
+		missing, replaced, deleting, observedDeleting bool
+		deleteErr                                     error
+		code                                          managererrors.ErrorCode
+	}{
+		{name: "metadata changed since selection"},
+		{name: "same name replacement", replaced: true, code: managererrors.ErrorConflict},
+		{name: "deletion started after selection", deleting: true},
+		{name: "already deleting at selection", deleting: true, observedDeleting: true},
+		{name: "already absent", missing: true},
+		{name: "delete failure", deleteErr: unavailable, code: managererrors.ErrorUnavailable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			i, c := NewTestInfra(t)
+			v := readyBuildVersion()
+			v.Finalizers = []string{"keep"}
+			build := templateBuildFromVersion(v)
+			if tt.replaced {
+				v.UID = "replacement"
+			}
+			if !tt.missing {
+				require.NoError(t, c.Create(t.Context(), v))
+				v.Annotations = map[string]string{"concurrent": "preserved"}
+				require.NoError(t, c.Update(t.Context(), v))
+				if tt.deleting {
+					require.NoError(t, c.Delete(t.Context(), v))
+					if tt.observedDeleting {
+						require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
+						build = templateBuildFromVersion(v)
+					}
+				}
+			}
+			calls := 0
+			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
+				Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+					return errors.New("explicit delete must use the selected UID directly")
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					calls++
+					options := (&client.DeleteOptions{}).ApplyOptions(opts)
+					require.Equal(t, client.ObjectKeyFromObject(v), client.ObjectKeyFromObject(obj))
+					require.Equal(t, &metav1.Preconditions{UID: ptr.To(types.UID(build.UID))}, options.Preconditions)
+					require.Equal(t, ptr.To(metav1.DeletePropagationForeground), options.PropagationPolicy)
+					// The fake client only implements RV preconditions; simulate the API server's UID check.
+					if *options.Preconditions.UID != v.UID {
+						return apierrors.NewConflict(schema.GroupResource{Resource: "sandboxtemplates"}, v.Name, errors.New("UID mismatch"))
+					}
+					if tt.deleteErr != nil {
+						return tt.deleteErr
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+			err := i.DeleteTemplateBuild(t.Context(), build)
+			if tt.observedDeleting {
+				require.Zero(t, calls)
+			} else {
+				require.Equal(t, 1, calls)
+			}
+			if tt.code == "" {
+				require.NoError(t, err)
+			} else {
+				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
+				assert.ErrorContains(t, err, build.BuildID)
+				if tt.deleteErr != nil {
+					assert.ErrorIs(t, err, tt.deleteErr)
+				}
+			}
+			if !tt.missing {
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
+				assert.Equal(t, tt.code == "", v.DeletionTimestamp != nil)
+				assert.Equal(t, "preserved", v.Annotations["concurrent"])
+			}
+		})
+	}
+}
+
+func TestRetryBuildConflict(t *testing.T) {
+	conflict := apierrors.NewConflict(schema.GroupResource{Resource: "sandboxtemplates"}, "build", errors.New("stale RV"))
+	businessConflict := managererrors.NewError(managererrors.ErrorConflict, "identity changed")
+	for _, tt := range []struct {
+		name  string
+		errs  []error
+		code  managererrors.ErrorCode
+		calls int
+	}{
+		{"retry RV conflict", []error{conflict, nil}, "", 2},
+		{"bounded retries", []error{conflict, conflict}, managererrors.ErrorUnavailable, 2},
+		{"business conflict", []error{businessConflict}, managererrors.ErrorConflict, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			err := retryBuildConflict(t.Context(), wait.Backoff{Steps: 2}, func(context.Context) error {
+				calls++
+				return tt.errs[calls-1]
+			})
+			assert.Equal(t, tt.calls, calls)
+			if tt.code == "" {
+				require.NoError(t, err)
+			} else {
+				assert.Equal(t, tt.code, managererrors.GetErrCode(err))
+				assert.ErrorIs(t, err, tt.errs[tt.calls-1])
+			}
+		})
+	}
+}
+
+func TestPinnedTemplateBuildValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		mutate func(*infra.TemplateBuild)
+	}{
+		{"stale generation", nil},
+		{"missing version", func(b *infra.TemplateBuild) { b.BuildID = "missing" }},
+		{"uid changed", func(b *infra.TemplateBuild) { b.UID = "other" }},
+		{"name changed", func(b *infra.TemplateBuild) { b.Name = "other" }},
+		{"artifact changed", func(b *infra.TemplateBuild) { b.CheckpointID = "other" }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			i, c := NewTestInfra(t)
+			v := readyBuildVersion()
+			createBuildObject(t, c, v)
+			b := templateBuildFromVersion(v)
+			if tt.mutate != nil {
+				tt.mutate(&b)
+			} else {
+				v.Generation++
+				require.NoError(t, c.Update(t.Context(), v))
+			}
+			_, err := getPinnedReadyVersion(t.Context(), i.Cache.GetClient(), &b)
+			assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+		})
+	}
+}
+
+func capturedBuildFixture() (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint) {
+	v := readyBuildVersion()
+	v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "cp-id"}}
+	return v, &v1alpha1.Checkpoint{
+		ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: "artifact", UID: "cp-uid", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(v, v1alpha1.SandboxTemplateControllerKind)}},
+		Status:     v1alpha1.CheckpointStatus{CheckpointId: "cp-id", Phase: v1alpha1.CheckpointSucceeded},
+	}
+}
+
+func TestTemplateBuildSandboxExclusions(t *testing.T) {
+	i, _ := NewTestInfra(t)
+	v := readyBuildVersion()
+	reserved := createTestSandbox("reserved", "user", v1alpha1.SandboxRunning, true)
+	reserved.UID = "reserved-uid"
+	reserved.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(v, v1alpha1.SandboxTemplateControllerKind)}
+	delivered := createTestSandbox("delivered", "user", v1alpha1.SandboxRunning, true)
+	delivered.UID = "delivered-uid"
+	got := i.asSandboxes([]*v1alpha1.Sandbox{reserved, delivered})
+	require.Len(t, got, 1)
+	_, ok := quotaSnapshotFromSandbox(reserved)
+	assert.False(t, ok)
+	_, ok = quotaSnapshotFromSandbox(delivered)
+	assert.True(t, ok)
+}
+
+func TestTemplateBuildMaterialization(t *testing.T) {
+	i, _ := NewTestInfra(t)
+	v, cp := capturedBuildFixture()
+	v.Labels[v1alpha1.LabelSandboxID] = "build-aaaaaaaaaaaac"
+	b := templateBuildFromVersion(v)
+	_, err := newSandboxFromTemplateBuild(t.Context(), &b, "", i.Cache)
+	assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err), "captured Builds require clone")
+	buildInit := config.InitRuntimeOptions{AccessToken: "build-runtime-token", EnvVars: map[string]string{"BUILD": "1"}}
+	raw, err := json.Marshal(buildInit)
+	require.NoError(t, err)
+	cp.Annotations = map[string]string{v1alpha1.AnnotationInitRuntimeRequest: string(raw)}
+	for _, tt := range []struct {
+		name string
+		init *config.InitRuntimeOptions
+	}{
+		{"skip init", nil},
+		{"fresh init", &config.InitRuntimeOptions{AccessToken: "fresh", EnvVars: map[string]string{"NEW": "2"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := infra.CloneSandboxOptions{TemplateBuild: &b, CheckPointID: b.CheckpointID, InitRuntime: tt.init}
+			sbx, init, err := prepareSandboxFromCheckpoint(t.Context(), opts, v, cp, i.Cache)
+			require.NoError(t, err)
+			assert.Equal(t, tt.init, init)
+			assert.NotContains(t, sbx.Labels, v1alpha1.LabelSandboxID)
+			token := sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken]
+			assert.NotEmpty(t, token)
+			assert.NotEqual(t, buildInit.AccessToken, token, "upload credentials must not authorize the delivered Sandbox")
+			if tt.init == nil {
+				assert.NotContains(t, sbx.Annotations, v1alpha1.AnnotationInitRuntimeRequest)
+				return
+			}
+			var saved config.InitRuntimeOptions
+			require.NoError(t, json.Unmarshal([]byte(sbx.Annotations[v1alpha1.AnnotationInitRuntimeRequest]), &saved))
+			assert.Equal(t, *tt.init, saved)
+			assert.Equal(t, tt.init.AccessToken, token)
+		})
+	}
+}
+
+func TestTemplateError(t *testing.T) {
+	gr := schema.GroupResource{Resource: "sandboxtemplates"}
+	tests := []struct {
+		name string
+		err  error
+		code managererrors.ErrorCode
+	}{
+		{"not found", apierrors.NewNotFound(gr, "v"), managererrors.ErrorNotFound}, {"exists", apierrors.NewAlreadyExists(gr, "v"), managererrors.ErrorConflict}, {"conflict", apierrors.NewConflict(gr, "v", errors.New("changed")), managererrors.ErrorConflict}, {"bad request", apierrors.NewBadRequest("invalid"), managererrors.ErrorBadRequest}, {"invalid", apierrors.NewInvalid(v1alpha1.SandboxTemplateControllerKind.GroupKind(), "v", nil), managererrors.ErrorBadRequest}, {"unavailable", errors.New("transport"), managererrors.ErrorUnavailable},
+		{"classified conflict", managererrors.NewError(managererrors.ErrorConflict, "identity changed"), managererrors.ErrorConflict},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := templateError(tt.err, "operation %s", "v")
+			assert.Equal(t, tt.code, managererrors.GetErrCode(err))
+			assert.ErrorIs(t, err, tt.err)
+			assert.Contains(t, err.Error(), "operation v")
+		})
+	}
+}

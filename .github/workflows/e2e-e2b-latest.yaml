@@ -87,13 +87,14 @@ jobs:
           swap-storage: false
 
       - name: Cache Docker images
+        id: docker-images
         # zizmor: ignore[cache-poisoning] -- E2E validation only; no release artifacts are published.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/docker-images
-          key: ${{ runner.os }}-docker-${{ env.CODE_INTERPRETER_IMG }}
+          key: ${{ runner.os }}-docker-${{ env.CODE_INTERPRETER_IMG }}-${{ hashFiles('test/e2b/assets/Dockerfile') }}
           restore-keys: |
-            ${{ runner.os }}-docker-
+            ${{ runner.os }}-docker-${{ env.CODE_INTERPRETER_IMG }}
 
       - name: Load cached external images
         run: |
@@ -110,7 +111,8 @@ jobs:
 
       - name: Load cached inplace update images
         run: |
-          if [ -f /tmp/docker-images/inplace-update.tar ]; then
+          # A partial cache hit only guarantees the base image.
+          if [ "${{ steps.docker-images.outputs.cache-hit }}" = "true" ] && [ -f /tmp/docker-images/inplace-update.tar ]; then
             echo "Using cached inplace-update image"
             docker load -i /tmp/docker-images/inplace-update.tar
           else

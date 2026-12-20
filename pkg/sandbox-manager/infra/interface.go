@@ -109,11 +109,13 @@ type ResumeOptions struct {
 type HasTemplateOptions struct {
 	Namespace string
 	Name      string
+	NoWait    bool
 }
 
 type HasCheckpointOptions struct {
 	Namespace    string
 	CheckpointID string
+	NoWait       bool
 }
 
 type GetSandboxOptions struct {
@@ -249,12 +251,34 @@ var ErrSandboxNotFound = errors.New("sandbox not found")
 // preserve their underlying cause when wrapping this sentinel.
 var ErrSandboxIDAmbiguous = errors.New("sandbox ID is ambiguous")
 
+// TemplateBuildProvider is an optional capability of the selected Infrastructure.
+// Backends without it still support ordinary templates and checkpoints. Once
+// advertised, lookup failures are errors and must not trigger legacy fallback.
+type TemplateBuildProvider interface {
+	CreateTemplateBuild(ctx context.Context, opts CreateTemplateBuildOptions) error
+	GetTemplateBuild(ctx context.Context, opts GetTemplateBuildOptions) (TemplateBuild, error)
+	SubmitTemplateBuild(ctx context.Context, opts SubmitTemplateBuildOptions) error
+	// FindReadyTemplateBuild looks up one Build by ID. It returns nil for an
+	// absent Build and a not-found error for an existing, undeliverable Build.
+	FindReadyTemplateBuild(ctx context.Context, namespace, buildID string) (*TemplateBuild, error)
+	// ListTemplateBuildCandidates returns lightweight observations for all Builds
+	// of the named template, including Builds that cannot be delivered.
+	ListTemplateBuildCandidates(ctx context.Context, namespace, name string) ([]TemplateBuildCandidate, error)
+	// PrepareBuildSandboxForUpload returns the active Draft's verified route,
+	// including the runtime token that authorizes uploads.
+	PrepareBuildSandboxForUpload(ctx context.Context, namespace, name, token string) (*sandboxroute.Route, error)
+	// ListTemplateBuilds enumerates Build Versions, optionally restricted to a logical template name.
+	ListTemplateBuilds(ctx context.Context, namespace, name string) ([]TemplateBuild, error)
+	// DeleteTemplateBuild requests deletion of the selected Build UID.
+	DeleteTemplateBuild(ctx context.Context, build TemplateBuild) error
+}
+
 type Infrastructure interface {
 	Run(ctx context.Context) error // Starts the infrastructure
 	Stop(ctx context.Context)      // Stops the infrastructure
-	// HasTemplate may wait for backend visibility and must honor ctx cancellation.
+	// HasTemplate may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
 	HasTemplate(ctx context.Context, opts HasTemplateOptions) (bool, error)
-	// HasCheckpoint may wait for backend visibility and must honor ctx cancellation.
+	// HasCheckpoint may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
 	HasCheckpoint(ctx context.Context, opts HasCheckpointOptions) (bool, error)
 	GetCache() cache.Provider // Get the CacheProvider for the infra
 	GetSandboxRouteSource() SandboxRouteSource

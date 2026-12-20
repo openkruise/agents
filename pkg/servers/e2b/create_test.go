@@ -618,7 +618,7 @@ func TestCreateSandboxWithClaim_NamingExtensionRejected(t *testing.T) {
 
 			var apiErr *web.ApiError
 			require.NotPanics(t, func() {
-				_, apiErr = ctrl.createSandboxWithClaim(context.Background(), request, user, "")
+				_, apiErr = ctrl.createSandboxWithClaim(context.Background(), request, user, "", nil)
 			})
 			require.NotNil(t, apiErr)
 			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
@@ -664,7 +664,7 @@ func TestCreateSandboxWithClone_InplaceUpdateRejected(t *testing.T) {
 			}
 			user := &models.CreatedTeamAPIKey{ID: uuid.New(), Name: "test-user"}
 
-			_, apiErr := ctrl.createSandboxWithClone(context.Background(), request, user, "")
+			_, apiErr := ctrl.createSandboxWithClone(context.Background(), request, user, "", nil)
 			require.NotNil(t, apiErr)
 			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
 			assert.Contains(t, apiErr.Message, tt.expectError)
@@ -761,7 +761,7 @@ func TestCreateSandboxWithClone_Naming(t *testing.T) {
 				Timeout:    600,
 				Extensions: tt.ext,
 			}
-			_, apiErr := controller.createSandboxWithClone(t.Context(), request, user, "")
+			_, apiErr := controller.createSandboxWithClone(t.Context(), request, user, "", nil)
 			require.Nil(t, apiErr)
 			assert.Equal(t, tt.expectName, capturedName, "ObjectMeta.Name should reflect Extensions.Name")
 			assert.Equal(t, tt.expectGenerateName, capturedGenerateName, "ObjectMeta.GenerateName should reflect Extensions.GenerateName")
@@ -1639,6 +1639,7 @@ func TestCreateSandboxWaitsForEitherSource(t *testing.T) {
 	const claimMessage = "sandbox-name and sandbox-generate-name are only supported for clone"
 	for _, tt := range []struct {
 		name          string
+		build         bool
 		template      bool
 		checkpoint    bool
 		templateErr   error
@@ -1650,6 +1651,7 @@ func TestCreateSandboxWaitsForEitherSource(t *testing.T) {
 		status        int
 		message       string
 	}{
+		{name: "ready build skips both legacy lookups", build: true, block: true, status: 400, message: claimMessage},
 		{name: "visible snapshot", checkpoint: true, status: 400, message: cloneMessage},
 		{name: "visible template", template: true, status: 400, message: claimMessage},
 		{name: "delayed snapshot with template read error", checkpoint: true, templateErr: fmt.Errorf("template cache unavailable"), visibleAt: 250 * time.Millisecond, elapsed: 300 * time.Millisecond, status: 400, message: cloneMessage},
@@ -1672,6 +1674,9 @@ func TestCreateSandboxWaitsForEitherSource(t *testing.T) {
 			instance.Cache = &templateLookupTestCache{
 				Provider: instance.Cache.(*cachetest.Cache).Cache, templateErr: tt.templateErr, checkpointErr: tt.checkpointErr,
 				block: tt.block,
+			}
+			if tt.build {
+				newCatalogFixture(t, client, controller.templateNamespace(adminTestUser()), templateID, "st-01234567890123456789", v1alpha1.SandboxTemplatePhaseReady, 100, nil)
 			}
 			synctest.Test(t, func(t *testing.T) {
 				publish := func() {
@@ -2404,7 +2409,7 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 		}
 		t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = origHook })
 
-		_, apiErr := controller.createSandboxWithClone(t.Context(), baseRequest, user, "")
+		_, apiErr := controller.createSandboxWithClone(t.Context(), baseRequest, user, "", nil)
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
 		assert.Contains(t, apiErr.Message, "mock auth build failure")
@@ -2421,7 +2426,7 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 			},
 		}
 
-		_, apiErr := controller.createSandboxWithClone(t.Context(), errRequest, user, "")
+		_, apiErr := controller.createSandboxWithClone(t.Context(), errRequest, user, "", nil)
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusBadRequest, apiErr.Code)
 		assert.Contains(t, apiErr.Message, "failed to get persistent volume object by name")
@@ -2432,7 +2437,7 @@ func TestCreateSandboxWithClone_StorageAuthHook(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		resp, apiErr := controller.createSandboxWithClone(ctx, baseRequest, user, "")
+		resp, apiErr := controller.createSandboxWithClone(ctx, baseRequest, user, "", nil)
 		require.Nil(t, apiErr)
 		require.Equal(t, http.StatusCreated, resp.Code)
 		require.NotNil(t, resp.Body)

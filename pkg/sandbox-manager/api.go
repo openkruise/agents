@@ -25,6 +25,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -135,17 +136,19 @@ func (m *SandboxManager) ClaimSandbox(ctx context.Context, opts ClaimSandboxOpti
 	// sandbox-manager handles every instance it claims, so it owns their metrics.
 	infraOpts.ControlPlaneSource = v1alpha1.SandboxSourceE2B
 
-	hasTemplate, err := m.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: infraOpts.Namespace, Name: infraOpts.Template})
-	if err != nil {
-		log.Error(err, "failed to check template existence", "template", infraOpts.Template)
-		incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
-		return nil, managererrors.WrapError(managererrors.ErrorInternal, err, "failed to check template %s", infraOpts.Template)
-	}
-	if !hasTemplate {
-		// A failure before binding only feeds the legacy request metric; it produces no
-		// instance claim event.
-		incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
-		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", infraOpts.Template)
+	if infraOpts.TemplateBuild == nil {
+		hasTemplate, err := m.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: infraOpts.Namespace, Name: infraOpts.Template})
+		if err != nil {
+			log.Error(err, "failed to check template existence", "template", infraOpts.Template)
+			incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
+			return nil, managererrors.WrapError(managererrors.ErrorInternal, err, "failed to check template %s", infraOpts.Template)
+		}
+		if !hasTemplate {
+			// A failure before binding only feeds the legacy request metric; it produces no
+			// instance claim event.
+			incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
+			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", infraOpts.Template)
+		}
 	}
 	sandbox, claimMetrics, err := m.infra.ClaimSandbox(ctx, infraOpts)
 	recordSandboxCreations(claimMetrics.CreationResults)
@@ -355,33 +358,37 @@ func (m *SandboxManager) ListStorageClasses(ctx context.Context) (*storagev1.Sto
 	return m.infra.ListStorageClasses(ctx)
 }
 
-// syncRoute syncs the sandbox route with peers.
-// Peer fanout ignores client cancellation because bounded retries and Sandbox
-// informers make it a short, best-effort operation.
 func (m *SandboxManager) syncRoute(ctx context.Context, sbx infra.Sandbox) (err error) {
 	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanProxySyncRoute)
 	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
 	// evaluate err while still nil and record every failure as success.
 	defer func() { tracing.EndSpan(ctx, span, err) }()
-	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(sbx))
 	route, err := sbx.GetRoute(ctx)
 	if err != nil {
 		return err
 	}
+	return m.publishRoute(ctx, route)
+}
+
+// Peer fanout ignores client cancellation because bounded retries and Sandbox
+// informers make it a short, best-effort operation.
+func (m *SandboxManager) publishRoute(ctx context.Context, route sandboxroute.Route) error {
+	span := trace.SpanFromContext(ctx)
+	log := klog.FromContext(ctx).WithValues("sandbox", klog.KRef(route.Namespace, route.Name))
 	start := time.Now()
 	span.SetAttributes(attribute.String(tracing.AttrRouteID, route.ID))
 	result := m.proxy.SetRoute(route)
 	sandboxroute.LogMutation(log, "upsert", route, result)
-	err = m.proxy.SyncRouteWithPeers(context.WithoutCancel(ctx), route)
+	err := m.proxy.SyncRouteWithPeers(context.WithoutCancel(ctx), route)
 	duration := time.Since(start).Seconds()
 	span.SetAttributes(attribute.Bool(tracing.AttrPeersSynced, err == nil))
 	if err != nil {
 		log.Error(err, "failed to sync route with peers")
-		sandboxRouteSyncTotal.WithLabelValues(sbx.GetNamespace(), "sync_with_peers", metricResultFailure).Inc()
+		sandboxRouteSyncTotal.WithLabelValues(route.Namespace, "sync_with_peers", metricResultFailure).Inc()
 		return err
 	}
-	sandboxRouteSyncDuration.WithLabelValues(sbx.GetNamespace(), "sync_with_peers").Observe(duration)
-	sandboxRouteSyncTotal.WithLabelValues(sbx.GetNamespace(), "sync_with_peers", metricResultSuccess).Inc()
+	sandboxRouteSyncDuration.WithLabelValues(route.Namespace, "sync_with_peers").Observe(duration)
+	sandboxRouteSyncTotal.WithLabelValues(route.Namespace, "sync_with_peers", metricResultSuccess).Inc()
 	log.Info("route synced with peers", "cost", time.Since(start), "route", route)
 	return nil
 }
