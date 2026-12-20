@@ -20,7 +20,6 @@ concurrency:
 env:
   # Common versions
   GO_VERSION: '1.26'
-  GOLANGCI_VERSION: 'v2.13.2'
   DOCKER_BUILDX_VERSION: 'v0.4.2'
 
   # Common users. We can't run a step 'if secrets.AWS_USR != ""' but we can run
@@ -72,6 +71,15 @@ jobs:
           path: ~/go/pkg/mod
           key: ${{ runner.os }}-go-${{ github.ref }}-${{ hashFiles('**/go.sum') }}
           restore-keys: ${{ runner.os }}-go-${{ github.ref }}-
+      - name: Resolve golangci-lint Version
+        # Read the pin from the Makefile so this workflow and `make lint` cannot
+        # drift to different binaries. Must run after Setup Go: parsing the
+        # Makefile shells out to `go env`. Assign before echoing so `bash -e`
+        # fails the step if make fails; inside an echo argument the failure
+        # would be swallowed and the version would silently be empty.
+        run: |
+          v=$(make -s golangci-lint-version)
+          echo "GOLANGCI_VERSION=$v" >> "$GITHUB_ENV"
       - name: Code generate
         run: |
           make generate
