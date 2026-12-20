@@ -663,7 +663,7 @@ func (sc *Controller) buildCSIMountOptions(ctx context.Context, request models.N
 	}
 
 	csiMountOptions := make([]config.MountConfig, 0, len(request.Extensions.CSIMount.MountConfigs))
-	csiClient := csiutils.NewCSIMountHandler(sc.cache.GetClient(), sc.cache.GetAPIReader(), sc.storageRegistry, utils.DefaultSandboxDeployNamespace)
+	csiClient := csiutils.NewCSIMountHandler(sc.cache.GetClient(), sc.cache.GetAPIReader(), sc.storageRegistry, sc.mgrOpts.SystemNamespace)
 	for _, mountConfig := range request.Extensions.CSIMount.MountConfigs {
 		driverName, publishRequest, err := csiClient.GenerateNodePublishVolumeRequest(ctx, mountConfig)
 		if err != nil {
