@@ -593,13 +593,8 @@ func getPickFailureKey(sbx *v1alpha1.Sandbox) string {
 	return getPickKey(sbx)
 }
 
-// TODO: reduce this function's cyclomatic complexity by extracting the
-// per-candidate classification loop into a helper. Deferred so this relocation
-// PR stays a near-pure move; tracked for a follow-up cleanup.
-//
-//nolint:gocyclo // Selecting a claimable sandbox classifies pool candidates across many independent dimensions (stock, revision match, state, resize compatibility, required probes, speculation) whose branches are evaluated together against a single candidate list.
 func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cache infracache.Provider) (*Sandbox, LockType, error) {
-	template, cnt := opts.Template, opts.CandidateCounts
+	template := opts.Template
 	ctx = logs.Extend(ctx, "action", "pickAnAvailableSandbox")
 	log := klog.FromContext(ctx).WithValues("template", template).V(logs.DebugLogLevel)
 	if err := ctx.Err(); err != nil {
@@ -630,105 +625,19 @@ func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.M
 		updateRevision = sbs.Status.UpdateRevision
 	}
 
-	// Select available and speculated candidates. Track the resize-incompatible
-	// skip reason so it can be surfaced when nothing else is available; resize
-	// skips never terminate the claim because the pool changes over time.
-	availableCandidates := make([]*v1alpha1.Sandbox, 0, cnt)
-	speculatingCandidates := make([]*v1alpha1.Sandbox, 0, cnt)
-	var resizeSkipReason error
-	var probeUpdateSkips probeUpdateSkipTally
 	// The claim-required probes derive from the claim's auto-pause policy minus
 	// the probes the claim itself carries: candidates do not need to pre-declare
 	// those, they are merged onto the picked sandbox at claim time.
 	requiredProbeNames := autopause.RequiredProbeNames(opts.AutoPausePolicy, opts.Probes)
-	missingProbeNames := make(map[string]struct{})
-	for _, obj := range objects {
-		if err := ctx.Err(); err != nil {
-			return nil, "", err
-		}
-		if len(availableCandidates) >= cnt {
-			if opts.SpeculateCreatingDuration == 0 || len(speculatingCandidates) >= cnt {
-				break
-			}
-		}
-		if !expectations.ResourceVersionExpectationSatisfied(obj) {
-			log.Info("skip out-dated sandbox cache", "sandbox", klog.KObj(obj))
-			continue
-		}
-		if checkErr := preCheckCandidate(obj, opts.InplaceUpdate); checkErr != nil {
-			log.Error(checkErr, "skip invalid sandbox", "sandbox", klog.KObj(obj), "resourceVersion", obj.GetResourceVersion())
-			var resizeIncompatible *candidateResizeIncompatibleError
-			if errors.As(checkErr, &resizeIncompatible) {
-				resizeSkipReason = checkErr
-			}
-			continue
-		}
-		if missing := missingRequiredProbeNames(obj.Spec.Probes, requiredProbeNames); len(missing) > 0 {
-			for _, name := range missing {
-				missingProbeNames[name] = struct{}{}
-			}
-			log.Info("skip sandbox without claim-required probes", "sandbox", klog.KObj(obj), "missingProbes", missing)
-			continue
-		}
-		// Old candidates may have more probes than the current SandboxSet.
-		// Only merge to count when the combined lengths could exceed the limit.
-		if len(obj.Spec.Probes)+len(opts.Probes) > autopause.MaxSandboxProbes && len(autopause.MergeProbes(obj.Spec.Probes, opts.Probes)) > autopause.MaxSandboxProbes {
-			log.Info("skip sandbox whose merged probes exceed the limit", "sandbox", klog.KObj(obj))
-			continue
-		}
-		if len(opts.Probes) > 0 {
-			if checkErr := checkCandidateProbeUpdates(ctx, obj, opts.ProbeUpdatesEnabled, cache.GetClient()); checkErr != nil {
-				if err := ctx.Err(); err != nil {
-					return nil, "", err
-				}
-				if errors.Is(checkErr, context.Canceled) || errors.Is(checkErr, context.DeadlineExceeded) {
-					return nil, "", checkErr
-				}
-				probeUpdateSkips.add(checkErr)
-				log.Info("skip sandbox that cannot update probes", "sandbox", klog.KObj(obj), "reason", checkErr)
-				continue
-			}
-		}
-		state, _ := utils.GetSandboxState(obj)
-		switch state {
-		case sandboxstate.Available:
-			if len(availableCandidates) >= cnt {
-				continue
-			}
-			if obj.Status.PodInfo.PodIP == "" {
-				log.Info("skip available sandbox without podIP", "sandbox", klog.KObj(obj))
-				continue
-			}
-			availableCandidates = append(availableCandidates, obj)
-		case sandboxstate.Creating:
-			if opts.SpeculateCreatingDuration == 0 || len(speculatingCandidates) >= cnt {
-				continue
-			}
-			creationDuration := time.Since(obj.CreationTimestamp.Time)
-			if creationDuration >= opts.SpeculateCreatingDuration {
-				speculatingCandidates = append(speculatingCandidates, obj)
-			}
-		}
+	sel, err := collectCandidates(ctx, opts, objects, requiredProbeNames, cache, log)
+	if err != nil {
+		return nil, "", err
 	}
-	log.Info("candidates collected", "available", len(availableCandidates), "speculating", len(speculatingCandidates))
+	log.Info("candidates collected", "available", len(sel.available), "speculating", len(sel.speculating))
 
-	// Split available candidates into updated (current revision) and old groups.
-	// Try updated candidates first to reduce conflicts with SandboxSet rolling update
-	// which targets old-version sandboxes.
-	var updatedCandidates, oldCandidates []*v1alpha1.Sandbox
-	if updateRevision != "" {
-		updatedCandidates = make([]*v1alpha1.Sandbox, 0, len(availableCandidates))
-		oldCandidates = make([]*v1alpha1.Sandbox, 0, len(availableCandidates))
-		for _, c := range availableCandidates {
-			if c.Labels[v1alpha1.LabelTemplateHash] == updateRevision {
-				updatedCandidates = append(updatedCandidates, c)
-			} else {
-				oldCandidates = append(oldCandidates, c)
-			}
-		}
-	} else {
-		updatedCandidates = availableCandidates
-	}
+	// Try updated candidates first to reduce conflicts with SandboxSet rolling
+	// update which targets old-version sandboxes.
+	updatedCandidates, oldCandidates := splitCandidatesByRevision(sel.available, updateRevision)
 
 	// Step 1: try to pick from updated (newest version) candidates first
 	log.Info("picking from available candidates", "updated", len(updatedCandidates), "old", len(oldCandidates))
@@ -746,7 +655,7 @@ func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.M
 	// Step 2: select from speculated candidates
 	if opts.SpeculateCreatingDuration > 0 {
 		log.Info("picking from speculated candidates")
-		sbx, pickErr = pickFromCandidates(ctx, speculatingCandidates, pickCache)
+		sbx, pickErr = pickFromCandidates(ctx, sel.speculating, pickCache)
 		if pickErr == nil {
 			log.Info("will speculate creating sandbox", "sandbox", klog.KObj(sbx))
 			return NewSandbox(sbx, cache), LockTypeSpeculate, nil
@@ -758,24 +667,145 @@ func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.M
 		log.Info("will create a new sandbox")
 		return newSandboxFromSandboxSet(ctx, opts, cache)
 	}
-	if resizeSkipReason != nil && len(availableCandidates) == 0 && len(speculatingCandidates) == 0 {
-		// Keep the error retriable: the pool changes over time (rollout, scale-up).
-		log.Info("no candidate compatible with inplace resize", "reason", resizeSkipReason)
-		return nil, "", NoAvailableError(template, fmt.Sprintf("no candidate compatible with inplace resize: %v", resizeSkipReason))
+	return nil, "", sel.pickFailureError(log, template, requiredProbeNames, pickErr)
+}
+
+// candidateSelection holds the classified pool candidates plus the skip
+// diagnostics surfaced when nothing is pickable.
+type candidateSelection struct {
+	available         []*v1alpha1.Sandbox
+	speculating       []*v1alpha1.Sandbox
+	resizeSkipReason  error
+	probeUpdateSkips  probeUpdateSkipTally
+	missingProbeNames map[string]struct{}
+}
+
+// collectCandidates classifies pool candidates into available and speculated
+// groups. It tracks the resize-incompatible skip reason so it can be surfaced
+// when nothing else is available; resize skips never terminate the claim
+// because the pool changes over time.
+func collectCandidates(ctx context.Context, opts Options, objects []*v1alpha1.Sandbox, requiredProbeNames []string, cache infracache.Provider, log klog.Logger) (candidateSelection, error) {
+	cnt := opts.CandidateCounts
+	sel := candidateSelection{
+		available:         make([]*v1alpha1.Sandbox, 0, cnt),
+		speculating:       make([]*v1alpha1.Sandbox, 0, cnt),
+		missingProbeNames: make(map[string]struct{}),
 	}
-	if len(missingProbeNames) > 0 && len(availableCandidates) == 0 && len(speculatingCandidates) == 0 {
-		missing := make([]string, 0, len(missingProbeNames))
+	for _, obj := range objects {
+		if err := ctx.Err(); err != nil {
+			return candidateSelection{}, err
+		}
+		if len(sel.available) >= cnt {
+			if opts.SpeculateCreatingDuration == 0 || len(sel.speculating) >= cnt {
+				break
+			}
+		}
+		if !expectations.ResourceVersionExpectationSatisfied(obj) {
+			log.Info("skip out-dated sandbox cache", "sandbox", klog.KObj(obj))
+			continue
+		}
+		if checkErr := preCheckCandidate(obj, opts.InplaceUpdate); checkErr != nil {
+			log.Error(checkErr, "skip invalid sandbox", "sandbox", klog.KObj(obj), "resourceVersion", obj.GetResourceVersion())
+			var resizeIncompatible *candidateResizeIncompatibleError
+			if errors.As(checkErr, &resizeIncompatible) {
+				sel.resizeSkipReason = checkErr
+			}
+			continue
+		}
+		if missing := missingRequiredProbeNames(obj.Spec.Probes, requiredProbeNames); len(missing) > 0 {
+			for _, name := range missing {
+				sel.missingProbeNames[name] = struct{}{}
+			}
+			log.Info("skip sandbox without claim-required probes", "sandbox", klog.KObj(obj), "missingProbes", missing)
+			continue
+		}
+		// Old candidates may have more probes than the current SandboxSet.
+		// Only merge to count when the combined lengths could exceed the limit.
+		if len(obj.Spec.Probes)+len(opts.Probes) > autopause.MaxSandboxProbes && len(autopause.MergeProbes(obj.Spec.Probes, opts.Probes)) > autopause.MaxSandboxProbes {
+			log.Info("skip sandbox whose merged probes exceed the limit", "sandbox", klog.KObj(obj))
+			continue
+		}
+		if len(opts.Probes) > 0 {
+			if checkErr := checkCandidateProbeUpdates(ctx, obj, opts.ProbeUpdatesEnabled, cache.GetClient()); checkErr != nil {
+				if err := ctx.Err(); err != nil {
+					return candidateSelection{}, err
+				}
+				if errors.Is(checkErr, context.Canceled) || errors.Is(checkErr, context.DeadlineExceeded) {
+					return candidateSelection{}, checkErr
+				}
+				sel.probeUpdateSkips.add(checkErr)
+				log.Info("skip sandbox that cannot update probes", "sandbox", klog.KObj(obj), "reason", checkErr)
+				continue
+			}
+		}
+		state, _ := utils.GetSandboxState(obj)
+		switch state {
+		case sandboxstate.Available:
+			if len(sel.available) >= cnt {
+				continue
+			}
+			if obj.Status.PodInfo.PodIP == "" {
+				log.Info("skip available sandbox without podIP", "sandbox", klog.KObj(obj))
+				continue
+			}
+			sel.available = append(sel.available, obj)
+		case sandboxstate.Creating:
+			if opts.SpeculateCreatingDuration == 0 || len(sel.speculating) >= cnt {
+				continue
+			}
+			creationDuration := time.Since(obj.CreationTimestamp.Time)
+			if creationDuration >= opts.SpeculateCreatingDuration {
+				sel.speculating = append(sel.speculating, obj)
+			}
+		}
+	}
+	return sel, nil
+}
+
+// splitCandidatesByRevision splits available candidates into updated (current
+// revision) and old groups. An empty updateRevision treats every candidate as
+// updated.
+func splitCandidatesByRevision(available []*v1alpha1.Sandbox, updateRevision string) (updated, old []*v1alpha1.Sandbox) {
+	if updateRevision == "" {
+		return available, nil
+	}
+	updated = make([]*v1alpha1.Sandbox, 0, len(available))
+	old = make([]*v1alpha1.Sandbox, 0, len(available))
+	for _, c := range available {
+		if c.Labels[v1alpha1.LabelTemplateHash] == updateRevision {
+			updated = append(updated, c)
+		} else {
+			old = append(old, c)
+		}
+	}
+	return updated, old
+}
+
+// pickFailureError explains why no candidate could be picked. When every
+// candidate was skipped it prefers the most specific skip diagnostic over the
+// generic pick error; otherwise it reports the pick error itself.
+func (s candidateSelection) pickFailureError(log klog.Logger, template string, requiredProbeNames []string, pickErr error) error {
+	if len(s.available) > 0 || len(s.speculating) > 0 {
+		return NoAvailableError(template, pickErr.Error())
+	}
+	if s.resizeSkipReason != nil {
+		// Keep the error retriable: the pool changes over time (rollout, scale-up).
+		log.Info("no candidate compatible with inplace resize", "reason", s.resizeSkipReason)
+		return NoAvailableError(template, fmt.Sprintf("no candidate compatible with inplace resize: %v", s.resizeSkipReason))
+	}
+	if len(s.missingProbeNames) > 0 {
+		missing := make([]string, 0, len(s.missingProbeNames))
 		for _, name := range requiredProbeNames {
-			if _, ok := missingProbeNames[name]; ok {
+			if _, ok := s.missingProbeNames[name]; ok {
 				missing = append(missing, name)
 			}
 		}
-		return nil, "", NoAvailableError(template, fmt.Sprintf("no candidate declares required probes %v", missing))
+		return NoAvailableError(template, fmt.Sprintf("no candidate declares required probes %v", missing))
 	}
-	if !probeUpdateSkips.empty() && len(availableCandidates) == 0 && len(speculatingCandidates) == 0 {
-		return nil, "", NoAvailableError(template, "no candidate supports probe updates: "+probeUpdateSkips.Error())
+	if !s.probeUpdateSkips.empty() {
+		return NoAvailableError(template, "no candidate supports probe updates: "+s.probeUpdateSkips.Error())
 	}
-	return nil, "", NoAvailableError(template, pickErr.Error())
+	return NoAvailableError(template, pickErr.Error())
 }
 
 // probeUpdateSkipKind classifies why a pool candidate cannot receive claim probes.

@@ -61,6 +61,7 @@ import (
 	timeoututils "github.com/openkruise/agents/pkg/utils/timeout"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func init() {
@@ -245,7 +246,6 @@ type SandboxReconciler struct {
 // +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps.kruise.io,resources=podprobemarkers,verbs=get;list;watch;create;update;patch;delete
 
-//nolint:gocyclo // This function handles multiple reconciliation scenarios which require branching logic
 func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (crl ctrl.Result, err error) {
 	// Fetch the sandbox instance first: the name of the Pod serving a Sandbox is
 	// only knowable from the Sandbox's own recorded pointer, so the Pod lookup has
@@ -298,60 +298,11 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	}
 
 	logger.Info("Began to process Sandbox for reconcile")
-	if pod != nil {
-		core.ScaleExpectation.ObserveScale(utils.GetControllerKey(box), expectations.Create, pod.Name)
-	}
-	if isSatisfied, unsatisfiedDuration, _ := core.ScaleExpectation.SatisfiedExpectations(utils.GetControllerKey(box)); !isSatisfied {
-		if unsatisfiedDuration < expectations.ExpectationTimeout {
-			logger.Info("Not satisfied ScaleExpectation for Sandbox, wait for cache event")
-			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, nil
-		}
-		logger.Info("ScaleExpectation unsatisfied overtime for Sandbox, wait for cache event timeout", "timeout", unsatisfiedDuration)
-		core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
-	}
-	// If resourceVersion expectations have not satisfied yet, just skip this reconcile
-	core.ResourceVersionExpectations.Observe(box)
-	if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(box); !isSatisfied {
-		if unsatisfiedDuration < expectations.ExpectationTimeout {
-			logger.Info("Not satisfied resourceVersion for Sandbox, wait for cache event")
-			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, nil
-		}
-		logger.Info("ResourceVersionExpectations unsatisfied overtime for Sandbox, wait for cache event timeout", "timeout", unsatisfiedDuration)
-		core.ResourceVersionExpectations.Delete(box)
-		// The cache is known to be stale relative to our last write. Rather than
-		// reconcile against it (which can compute a no-op transition and then
-		// return a far-future requeueAfter, deferring a pending wake to the next
-		// informer resync), retry shortly so the cache has time to catch up.
-		return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, nil
+	if result, wait := r.waitForExpectations(ctx, box, pod); wait {
+		return result, nil
 	}
 
-	if pod != nil {
-		core.ResourceVersionExpectations.Observe(pod)
-		if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(pod); !isSatisfied {
-			if unsatisfiedDuration < expectations.ExpectationTimeout {
-				klog.FromContext(ctx).Info("Not satisfied resourceVersion for Pod, wait for cache event", "pod", klog.KObj(pod))
-				return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, nil
-			}
-			klog.FromContext(ctx).Info("ResourceVersionExpectations unsatisfied overtime for Pod, wait for cache event timeout", "pod", klog.KObj(pod), "timeout", unsatisfiedDuration)
-			core.ResourceVersionExpectations.Delete(pod)
-			// Do not continue with a known-stale cached Pod; requeue briefly before reading it again.
-			return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, nil
-		}
-	}
-
-	defer func() {
-		if !utilfeature.DefaultFeatureGate.Enabled(features.SandboxCreatePodRateLimitGate) ||
-			!core.IsHighPrioritySandbox(ctx, box) || err != nil {
-			return
-		}
-
-		// At this point, the sandbox status may have changed, so we need to process it
-		if inCreatingTrack := r.rateLimiter.UpdateRateLimiter(box); inCreatingTrack {
-			requeueDuration := box.CreationTimestamp.Time.Add(time.Duration(core.MaxSandboxCreateDelay()) * time.Second).Sub(time.Now())
-			// Keep an earlier requeue, such as a ShutdownTime or PauseTime deadline.
-			crl.RequeueAfter = earlierRequeue(crl.RequeueAfter, requeueDuration)
-		}
-	}()
+	defer func() { r.applyCreationRateLimitRequeue(ctx, box, &crl, err) }()
 
 	newStatus := box.Status.DeepCopy()
 	if box.Annotations == nil {
@@ -365,25 +316,8 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// span this early does not produce noise.
 	ctx, reconcileSpan := tracing.StartReconcileSpan(ctx, box)
 	reconcileSpan.SetAttributes(attribute.String(tracing.AttrSandboxPhase, string(box.Status.Phase)))
-	// Record condition values at the start of this Reconcile iteration so
-	// the before->after transition is visible when comparing this span with
-	// the child updateSandboxStatus span.
-	for _, cond := range box.Status.Conditions {
-		reconcileSpan.SetAttributes(attribute.String(
-			tracing.AttrConditionPrefix+cond.Type,
-			fmt.Sprintf("%s:%s", cond.Status, cond.Reason),
-		))
-	}
-	if traceID := tracing.TraceIDFromContext(ctx); traceID != "" {
-		logValues := []any{tracing.TraceIDLogKey, traceID}
-		// Surface the user operation that started this trace (propagated via
-		// baggage in the CR annotation) so logs can be filtered by operation.
-		if op := tracing.TraceOperationFromContext(ctx); op != "" {
-			logValues = append(logValues, tracing.TraceOperationLogKey, op)
-		}
-		logger = logger.WithValues(logValues...)
-		ctx = klog.NewContext(ctx, logger)
-	}
+	ctx = annotateReconcileSpan(ctx, box, reconcileSpan)
+	logger = klog.FromContext(ctx)
 	// End the Reconcile span with the final Reconcile error via defer: a
 	// failing iteration is marked failed and always retained even when the
 	// error path is not wrapped in its own child span. Keep the closure: a
@@ -395,14 +329,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 
 	// ensure sandbox terminating
 	if !box.DeletionTimestamp.IsZero() {
-		if box.Status.Phase != agentsv1alpha1.SandboxFailed && box.Status.Phase != agentsv1alpha1.SandboxSucceeded {
-			logger.Info("Sandbox Delete started", "previousPhase", string(box.Status.Phase))
-		}
-		result, termErr := r.handleTerminating(ctx, args)
-		if termErr == nil {
-			logger.Info("Sandbox Delete finished")
-		}
-		return result, termErr
+		return r.reconcileTerminating(ctx, args)
 	}
 
 	// Process VolumeClaimTemplates for persistent data recovery during sleep/wake operations
@@ -445,81 +372,16 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 
 	phaseBefore := newStatus.Phase
 
-	switch newStatus.Phase {
-	case agentsv1alpha1.SandboxPending:
-		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxRunning)
-		// Keep the ShutdownTime/PauseTime requeue: a Pod that stays Pending
-		// (e.g. unschedulable) sends no further events.
-		runningRequeue, runningErr := r.getControl(args.Pod).EnsureSandboxRunning(ctx, args)
-		requeueAfter = earlierRequeue(requeueAfter, runningRequeue)
-		err = runningErr
-		tracing.EndSpan(ctx, span, err)
-	case agentsv1alpha1.SandboxRunning:
-		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxUpdated)
-		updatedRequeue, updateErr := r.getControl(args.Pod).EnsureSandboxUpdated(ctx, args)
-		requeueAfter = earlierRequeue(requeueAfter, updatedRequeue)
-		err = updateErr
-		tracing.EndSpan(ctx, span, err)
-	case agentsv1alpha1.SandboxPaused:
-		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxPaused)
+	var earlyResult *reconcile.Result
+	var endPhaseSpan func(error)
+	requeueAfter, earlyResult, endPhaseSpan, err = r.ensurePhase(ctx, args, newStatus.Phase, requeueAfter)
+	if endPhaseSpan != nil {
 		// The closure captures err via the named return variable so every exit
-		// path — early return, break, or fallthrough — ends the span exactly
-		// once with the final error.
-		defer func() { tracing.EndSpan(ctx, span, err) }()
-		// A zero requeue means the pre-pause gates are clear: the pause may
-		// proceed to EnsureSandboxPaused, which is idempotent for a pause an
-		// earlier controller already completed.
-		requeue, prepareErr := r.preparePausedPhase(ctx, args)
-		if prepareErr != nil {
-			err = prepareErr
-			return reconcile.Result{}, prepareErr
-		}
-		if requeue > 0 {
-			requeueAfter = earlierRequeue(requeueAfter, requeue)
-			break
-		}
-		// Once the pre-pause checkpoint gate and the PrePause hook are done (or
-		// the pause was already completed by an earlier controller, which
-		// preparePausedPhase short-circuits without executing the hook),
-		// EnsureSandboxPaused drives the pause state machine to completion
-		// (Paused reaches Status=True once the pod is fully deleted for Stop, or
-		// once pod deletion is accepted for checkpoint-based pauses) and is
-		// idempotent once pause finishes.
-		err = r.getControl(args.Pod).EnsureSandboxPaused(ctx, args)
-	case agentsv1alpha1.SandboxResuming:
-		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxResumed)
-		// Once the resume succeeds, run the common resume finalization: drop
-		// the Paused condition and remove the pause finalizer.
-		err = r.getControl(args.Pod).EnsureSandboxResumed(ctx, args)
-		resumedCond := sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionResumed))
-		if err == nil && resumedCond != nil && resumedCond.Status == metav1.ConditionTrue {
-			r.finalizeResumePhase(ctx, args)
-		}
-		tracing.EndSpan(ctx, span, err)
-	case agentsv1alpha1.SandboxUpgrading:
-		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxUpgraded)
-		err = r.getControl(args.Pod).EnsureSandboxUpgraded(ctx, args)
-		tracing.EndSpan(ctx, span, err)
-		if deadline := core.InstallerUpgradeDeadline(box, newStatus); !deadline.IsZero() {
-			requeueAfter = earlierRequeue(requeueAfter, max(time.Until(deadline), time.Millisecond))
-			if err != nil {
-				// Controller-runtime ignores RequeueAfter on errors, so schedule bounded retries explicitly.
-				logger.Error(err, "installer upgrade will retry before its deadline")
-				requeueAfter = earlierRequeue(requeueAfter, time.Second)
-				err = nil
-			}
-		}
-	case agentsv1alpha1.SandboxRecycling:
-		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxRecycled)
-		var recycleRequeue time.Duration
-		recycleRequeue, err = r.getControl(args.Pod).EnsureSandboxRecycled(ctx, args)
-		// Keep the timer requeue from checkTimers: a retained failed recycle
-		// waits for its ShutdownTime while EnsureSandboxRecycled returns 0.
-		requeueAfter = earlierRequeue(requeueAfter, recycleRequeue)
-		tracing.EndSpan(ctx, span, err)
-	default:
-		logger.Info("sandbox status phase is invalid", "phase", box.Status.Phase)
-		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		// path ends the Paused span exactly once with the final error.
+		defer func() { endPhaseSpan(err) }()
+	}
+	if earlyResult != nil {
+		return *earlyResult, err
 	}
 	if err != nil {
 		if retErr := r.updateSandboxStatus(ctx, *newStatus, box); retErr != nil {
@@ -540,12 +402,193 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if autoPauseRequeue > 0 && (requeueAfter == 0 || autoPauseRequeue < requeueAfter) {
-			requeueAfter = autoPauseRequeue
+		if autoPauseRequeue > 0 {
+			requeueAfter = earlierRequeue(requeueAfter, autoPauseRequeue)
 		}
 	}
 
 	return ctrl.Result{RequeueAfter: requeueAfter}, r.updateSandboxStatus(ctx, *newStatus, box)
+}
+
+// waitForExpectations gates the reconcile on scale and resourceVersion
+// expectations. A true wait return means the caller must return the result
+// and wait for cache events (or a short retry when the cache is known stale).
+func (r *SandboxReconciler) waitForExpectations(ctx context.Context, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) (reconcile.Result, bool) {
+	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
+	if pod != nil {
+		core.ScaleExpectation.ObserveScale(utils.GetControllerKey(box), expectations.Create, pod.Name)
+	}
+	if isSatisfied, unsatisfiedDuration, _ := core.ScaleExpectation.SatisfiedExpectations(utils.GetControllerKey(box)); !isSatisfied {
+		if unsatisfiedDuration < expectations.ExpectationTimeout {
+			logger.Info("Not satisfied ScaleExpectation for Sandbox, wait for cache event")
+			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, true
+		}
+		logger.Info("ScaleExpectation unsatisfied overtime for Sandbox, wait for cache event timeout", "timeout", unsatisfiedDuration)
+		core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+	}
+	// If resourceVersion expectations have not satisfied yet, just skip this reconcile
+	core.ResourceVersionExpectations.Observe(box)
+	if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(box); !isSatisfied {
+		if unsatisfiedDuration < expectations.ExpectationTimeout {
+			logger.Info("Not satisfied resourceVersion for Sandbox, wait for cache event")
+			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, true
+		}
+		logger.Info("ResourceVersionExpectations unsatisfied overtime for Sandbox, wait for cache event timeout", "timeout", unsatisfiedDuration)
+		core.ResourceVersionExpectations.Delete(box)
+		// The cache is known to be stale relative to our last write. Rather than
+		// reconcile against it (which can compute a no-op transition and then
+		// return a far-future requeueAfter, deferring a pending wake to the next
+		// informer resync), retry shortly so the cache has time to catch up.
+		return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, true
+	}
+
+	if pod != nil {
+		core.ResourceVersionExpectations.Observe(pod)
+		if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(pod); !isSatisfied {
+			if unsatisfiedDuration < expectations.ExpectationTimeout {
+				klog.FromContext(ctx).Info("Not satisfied resourceVersion for Pod, wait for cache event", "pod", klog.KObj(pod))
+				return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, true
+			}
+			klog.FromContext(ctx).Info("ResourceVersionExpectations unsatisfied overtime for Pod, wait for cache event timeout", "pod", klog.KObj(pod), "timeout", unsatisfiedDuration)
+			core.ResourceVersionExpectations.Delete(pod)
+			// Do not continue with a known-stale cached Pod; requeue briefly before reading it again.
+			return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, true
+		}
+	}
+	return reconcile.Result{}, false
+}
+
+// applyCreationRateLimitRequeue extends the requeue for high-priority sandboxes
+// still tracked by the creation rate limiter. It runs deferred with the final
+// reconcile error: a failed iteration must not consume rate-limit budget.
+func (r *SandboxReconciler) applyCreationRateLimitRequeue(ctx context.Context, box *agentsv1alpha1.Sandbox, crl *ctrl.Result, err error) {
+	if !utilfeature.DefaultFeatureGate.Enabled(features.SandboxCreatePodRateLimitGate) ||
+		!core.IsHighPrioritySandbox(ctx, box) || err != nil {
+		return
+	}
+
+	// At this point, the sandbox status may have changed, so we need to process it
+	if inCreatingTrack := r.rateLimiter.UpdateRateLimiter(box); inCreatingTrack {
+		requeueDuration := box.CreationTimestamp.Time.Add(time.Duration(core.MaxSandboxCreateDelay()) * time.Second).Sub(time.Now())
+		// Keep an earlier requeue, such as a ShutdownTime or PauseTime deadline.
+		crl.RequeueAfter = earlierRequeue(crl.RequeueAfter, requeueDuration)
+	}
+}
+
+// annotateReconcileSpan records condition values at the start of this Reconcile
+// iteration so the before->after transition is visible when comparing this span
+// with the child updateSandboxStatus span. It returns a context whose logger
+// carries the trace ID and, when present, the user operation that started the
+// trace (propagated via baggage in the CR annotation) so logs can be filtered
+// by operation.
+func annotateReconcileSpan(ctx context.Context, box *agentsv1alpha1.Sandbox, span trace.Span) context.Context {
+	for _, cond := range box.Status.Conditions {
+		span.SetAttributes(attribute.String(
+			tracing.AttrConditionPrefix+cond.Type,
+			fmt.Sprintf("%s:%s", cond.Status, cond.Reason),
+		))
+	}
+	if traceID := tracing.TraceIDFromContext(ctx); traceID != "" {
+		logValues := []any{tracing.TraceIDLogKey, traceID}
+		if op := tracing.TraceOperationFromContext(ctx); op != "" {
+			logValues = append(logValues, tracing.TraceOperationLogKey, op)
+		}
+		ctx = klog.NewContext(ctx, klog.FromContext(ctx).WithValues(logValues...))
+	}
+	return ctx
+}
+
+// reconcileTerminating drives deletion of a sandbox whose DeletionTimestamp is
+// set, logging the start and successful finish of the delete flow.
+func (r *SandboxReconciler) reconcileTerminating(ctx context.Context, args core.EnsureFuncArgs) (ctrl.Result, error) {
+	box := args.Box
+	logger := klog.FromContext(ctx)
+	if box.Status.Phase != agentsv1alpha1.SandboxFailed && box.Status.Phase != agentsv1alpha1.SandboxSucceeded {
+		logger.Info("Sandbox Delete started", "previousPhase", string(box.Status.Phase))
+	}
+	result, termErr := r.handleTerminating(ctx, args)
+	if termErr == nil {
+		logger.Info("Sandbox Delete finished")
+	}
+	return result, termErr
+}
+
+// ensurePhase runs the phase-specific Ensure* control for the calculated status
+// phase and returns the merged requeue delay. A non-nil result means the caller
+// must return it directly without persisting status. A non-nil endSpan must be
+// deferred with the caller's final reconcile error: the Paused span deliberately
+// records the outcome of the whole iteration, including the final status write.
+func (r *SandboxReconciler) ensurePhase(ctx context.Context, args core.EnsureFuncArgs, phase agentsv1alpha1.SandboxPhase, requeueAfter time.Duration) (time.Duration, *reconcile.Result, func(error), error) {
+	switch phase {
+	case agentsv1alpha1.SandboxPending:
+		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxRunning)
+		// Keep the ShutdownTime/PauseTime requeue: a Pod that stays Pending
+		// (e.g. unschedulable) sends no further events.
+		runningRequeue, runningErr := r.getControl(args.Pod).EnsureSandboxRunning(ctx, args)
+		tracing.EndSpan(ctx, span, runningErr)
+		return earlierRequeue(requeueAfter, runningRequeue), nil, nil, runningErr
+	case agentsv1alpha1.SandboxRunning:
+		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxUpdated)
+		updatedRequeue, updateErr := r.getControl(args.Pod).EnsureSandboxUpdated(ctx, args)
+		tracing.EndSpan(ctx, span, updateErr)
+		return earlierRequeue(requeueAfter, updatedRequeue), nil, nil, updateErr
+	case agentsv1alpha1.SandboxPaused:
+		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxPaused)
+		endSpan := func(err error) { tracing.EndSpan(ctx, span, err) }
+		// A zero requeue means the pre-pause gates are clear: the pause may
+		// proceed to EnsureSandboxPaused, which is idempotent for a pause an
+		// earlier controller already completed.
+		requeue, prepareErr := r.preparePausedPhase(ctx, args)
+		if prepareErr != nil {
+			return 0, &reconcile.Result{}, endSpan, prepareErr
+		}
+		if requeue > 0 {
+			return earlierRequeue(requeueAfter, requeue), nil, endSpan, nil
+		}
+		// Once the pre-pause checkpoint gate and the PrePause hook are done (or
+		// the pause was already completed by an earlier controller, which
+		// preparePausedPhase short-circuits without executing the hook),
+		// EnsureSandboxPaused drives the pause state machine to completion
+		// (Paused reaches Status=True once the pod is fully deleted for Stop, or
+		// once pod deletion is accepted for checkpoint-based pauses) and is
+		// idempotent once pause finishes.
+		return requeueAfter, nil, endSpan, r.getControl(args.Pod).EnsureSandboxPaused(ctx, args)
+	case agentsv1alpha1.SandboxResuming:
+		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxResumed)
+		// Once the resume succeeds, run the common resume finalization: drop
+		// the Paused condition and remove the pause finalizer.
+		resumeErr := r.getControl(args.Pod).EnsureSandboxResumed(ctx, args)
+		resumedCond := sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionResumed))
+		if resumeErr == nil && resumedCond != nil && resumedCond.Status == metav1.ConditionTrue {
+			r.finalizeResumePhase(ctx, args)
+		}
+		tracing.EndSpan(ctx, span, resumeErr)
+		return requeueAfter, nil, nil, resumeErr
+	case agentsv1alpha1.SandboxUpgrading:
+		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxUpgraded)
+		upgradeErr := r.getControl(args.Pod).EnsureSandboxUpgraded(ctx, args)
+		tracing.EndSpan(ctx, span, upgradeErr)
+		if deadline := core.InstallerUpgradeDeadline(args.Box, args.NewStatus); !deadline.IsZero() {
+			requeueAfter = earlierRequeue(requeueAfter, max(time.Until(deadline), time.Millisecond))
+			if upgradeErr != nil {
+				// Controller-runtime ignores RequeueAfter on errors, so schedule bounded retries explicitly.
+				klog.FromContext(ctx).Error(upgradeErr, "installer upgrade will retry before its deadline")
+				requeueAfter = earlierRequeue(requeueAfter, time.Second)
+				upgradeErr = nil
+			}
+		}
+		return requeueAfter, nil, nil, upgradeErr
+	case agentsv1alpha1.SandboxRecycling:
+		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxRecycled)
+		recycleRequeue, recycleErr := r.getControl(args.Pod).EnsureSandboxRecycled(ctx, args)
+		tracing.EndSpan(ctx, span, recycleErr)
+		// Keep the timer requeue from checkTimers: a retained failed recycle
+		// waits for its ShutdownTime while EnsureSandboxRecycled returns 0.
+		return earlierRequeue(requeueAfter, recycleRequeue), nil, nil, recycleErr
+	default:
+		klog.FromContext(ctx).Info("sandbox status phase is invalid", "phase", args.Box.Status.Phase)
+		return 0, &reconcile.Result{RequeueAfter: requeueAfter}, nil, nil
+	}
 }
 
 func earlierRequeue(current, candidate time.Duration) time.Duration {

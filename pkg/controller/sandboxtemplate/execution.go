@@ -827,19 +827,12 @@ func (r *Reconciler) runCapture(ctx context.Context, version *api.SandboxTemplat
 	}
 	key := buildCheckpointKey(version)
 	expected := buildCheckpoint(version, box, key)
-	checkpoint := &api.Checkpoint{}
-	if err := r.Get(captureCtx, key, checkpoint); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
-		}
-		checkpoint = expected.DeepCopy()
-		if err := r.Create(captureCtx, checkpoint); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				return ctrl.Result{RequeueAfter: retryInterval}, nil
-			}
-			return ctrl.Result{}, fmt.Errorf("create build checkpoint: %w", err)
-		}
-		logf.FromContext(ctx).Info("build checkpoint created", "checkpoint", key)
+	checkpoint, requeue, err := r.ensureBuildCheckpoint(captureCtx, expected, key)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if requeue != nil {
+		return *requeue, nil
 	}
 	// A deleting Checkpoint is not a conflict: once it is gone the next
 	// reconcile recreates it and capture retries within the budget.
@@ -860,24 +853,52 @@ func (r *Reconciler) runCapture(ctx context.Context, version *api.SandboxTemplat
 		captureErr := fmt.Errorf("checkpoint %s failed: %s", key, checkpoint.Status.Message)
 		return ctrl.Result{}, errors.Join(captureErr, r.failBuild(finishCtx, version, buildReasonCaptureFailed, captureFailureMessage(checkpoint.Status.Message)))
 	case api.CheckpointSucceeded:
-		if checkpoint.Status.CheckpointId == "" {
-			return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonCaptureFailed, "The completed checkpoint has no backend identity.")
-		}
-		before := version.DeepCopy()
-		version.Status.Artifacts = []api.SandboxTemplateArtifact{{Type: api.SandboxTemplateArtifactCheckpoint, Name: checkpoint.Name, Value: checkpoint.Status.CheckpointId}}
-		version.Status.Phase = api.SandboxTemplatePhaseReady
-		version.Status.ObservedGeneration = version.Generation
-		meta.SetStatusCondition(&version.Status.Conditions, metav1.Condition{Type: buildReadyCondition, Status: metav1.ConditionTrue, Reason: buildReasonCaptured, Message: "Build execution and artifact capture completed.", ObservedGeneration: version.Generation})
-		if err := r.Status().Patch(finishCtx, version, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-			return ctrl.Result{}, fmt.Errorf("publish captured build result: %w", err)
-		}
-		r.recordBuildResultEvent(version, api.SandboxTemplatePhaseReady, buildReasonCaptured, "Build execution and artifact capture completed.")
-		logf.FromContext(ctx).Info("build ready", "checkpoint", key, "captureEnabled", true)
-		return r.cleanupBuild(ctx, version)
+		return r.publishCapturedBuild(ctx, finishCtx, version, checkpoint, key)
 	default:
 		logf.FromContext(ctx).Info("waiting for checkpoint capture", "checkpoint", key, "phase", checkpoint.Status.Phase)
 		return ctrl.Result{RequeueAfter: time.Until(deadline)}, nil
 	}
+}
+
+// ensureBuildCheckpoint fetches the Version-owned capture Checkpoint, creating
+// it from expected when absent. A non-nil result means the caller must requeue:
+// a concurrent create won the race and the next reconcile reads the winner.
+func (r *Reconciler) ensureBuildCheckpoint(ctx context.Context, expected *api.Checkpoint, key client.ObjectKey) (*api.Checkpoint, *ctrl.Result, error) {
+	checkpoint := &api.Checkpoint{}
+	if err := r.Get(ctx, key, checkpoint); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return nil, nil, err
+		}
+		checkpoint = expected.DeepCopy()
+		if err := r.Create(ctx, checkpoint); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				return nil, &ctrl.Result{RequeueAfter: retryInterval}, nil
+			}
+			return nil, nil, fmt.Errorf("create build checkpoint: %w", err)
+		}
+		logf.FromContext(ctx).Info("build checkpoint created", "checkpoint", key)
+	}
+	return checkpoint, nil, nil
+}
+
+// publishCapturedBuild records the checkpoint artifact on the Version, marks it
+// Ready, and cleans up the build resources. Terminal writes use finishCtx so
+// they outlive a canceled reconcile.
+func (r *Reconciler) publishCapturedBuild(ctx, finishCtx context.Context, version *api.SandboxTemplate, checkpoint *api.Checkpoint, key client.ObjectKey) (ctrl.Result, error) {
+	if checkpoint.Status.CheckpointId == "" {
+		return ctrl.Result{}, r.failBuild(finishCtx, version, buildReasonCaptureFailed, "The completed checkpoint has no backend identity.")
+	}
+	before := version.DeepCopy()
+	version.Status.Artifacts = []api.SandboxTemplateArtifact{{Type: api.SandboxTemplateArtifactCheckpoint, Name: checkpoint.Name, Value: checkpoint.Status.CheckpointId}}
+	version.Status.Phase = api.SandboxTemplatePhaseReady
+	version.Status.ObservedGeneration = version.Generation
+	meta.SetStatusCondition(&version.Status.Conditions, metav1.Condition{Type: buildReadyCondition, Status: metav1.ConditionTrue, Reason: buildReasonCaptured, Message: "Build execution and artifact capture completed.", ObservedGeneration: version.Generation})
+	if err := r.Status().Patch(finishCtx, version, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return ctrl.Result{}, fmt.Errorf("publish captured build result: %w", err)
+	}
+	r.recordBuildResultEvent(version, api.SandboxTemplatePhaseReady, buildReasonCaptured, "Build execution and artifact capture completed.")
+	logf.FromContext(ctx).Info("build ready", "checkpoint", key, "captureEnabled", true)
+	return r.cleanupBuild(ctx, version)
 }
 
 // buildCheckpoint derives the capture Checkpoint the Version owns: the

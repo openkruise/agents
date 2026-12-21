@@ -109,20 +109,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	// 2. Check if another SandboxUpdateOps in the same namespace is already Updating
-	// TODO: This is a short-term solution to prevent concurrent ops in the same namespace.
-	//  A more robust approach would be using a webhook to reject creation when an active ops exists,
-	//  or implementing a queue/priority-based scheduling mechanism.
-	opsList := &agentsv1alpha1.SandboxUpdateOpsList{}
-	if err := r.List(ctx, opsList, client.InNamespace(ops.Namespace), client.UnsafeDisableDeepCopy); err != nil {
+	if active, err := r.anotherOpsUpdating(ctx, ops); err != nil {
 		return ctrl.Result{}, err
-	}
-	for i := range opsList.Items {
-		other := &opsList.Items[i]
-		if other.Name != ops.Name && other.Status.Phase == agentsv1alpha1.SandboxUpdateOpsUpdating {
-			klog.InfoS("Another SandboxUpdateOps is already updating, skipping this one",
-				"current", klog.KObj(ops), "active", klog.KObj(other))
-			return ctrl.Result{}, nil
-		}
+	} else if active {
+		return ctrl.Result{}, nil
 	}
 
 	// 3. Handle deletion: clean up sandbox labels
@@ -194,37 +184,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// Process phase 2: patch template for ResumeSucceed sandboxes (no concurrency
 	// limit). These sandboxes already resumed with the OLD template and just need
 	// the template patch + annotation removal to proceed with the actual upgrade.
+	// New upgrades start only in Updating phase, not paused, with candidates left.
 	var patchErr error
 	var requeueConfiguration bool
 	if newStatus.Phase == agentsv1alpha1.SandboxUpdateOpsUpdating && !ops.Spec.Paused {
 		patchErr = r.patchResumeSucceedSandboxes(ctx, resumeSucceedCandidates, ops)
-	}
-
-	// Only initiate new upgrades when in Updating phase, not paused, and there are candidates
-	if newStatus.Phase == agentsv1alpha1.SandboxUpdateOpsUpdating && !ops.Spec.Paused && len(candidates) > 0 {
-		maxConcurrent := calculateMaxUnavailable(ops.Spec.UpdateStrategy.MaxUnavailable, total)
-		toUpgrade := int(maxConcurrent) - int(updating) - int(failed)
-		if toUpgrade > len(candidates) {
-			toUpgrade = len(candidates)
-		}
-		for i := 0; i < toUpgrade; i++ {
-			klog.InfoS("Applying patch to sandbox", "sandbox", klog.KObj(candidates[i]), "ops", klog.KObj(ops))
-
-			unclaimedConfig, err := r.applySandboxPatch(ctx, candidates[i], ops)
-			if err != nil {
-				klog.ErrorS(err, "Failed to apply patch to sandbox",
-					"sandbox", klog.KObj(candidates[i]), "ops", klog.KObj(ops))
-				r.Recorder.Eventf(ops, v1.EventTypeWarning, "PatchFailed",
-					"Failed to patch sandbox %s: %v", candidates[i].Name, err)
-				if patchErr == nil {
-					patchErr = err
-				}
-			} else {
-				r.Recorder.Eventf(ops, v1.EventTypeNormal, "SandboxUpgrading",
-					"Upgrading sandbox %s", candidates[i].Name)
-				if unclaimedConfig {
-					requeueConfiguration = true
-				}
+		if len(candidates) > 0 {
+			var upgradeErr error
+			upgradeErr, requeueConfiguration = r.startCandidateUpgrades(ctx, ops, candidates, updating, failed, total)
+			if patchErr == nil {
+				patchErr = upgradeErr
 			}
 		}
 	}
@@ -241,6 +210,63 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	return ctrl.Result{}, nil
+}
+
+// anotherOpsUpdating reports whether a different SandboxUpdateOps in the same
+// namespace is already Updating.
+// TODO: This is a short-term solution to prevent concurrent ops in the same namespace.
+//
+//	A more robust approach would be using a webhook to reject creation when an active ops exists,
+//	or implementing a queue/priority-based scheduling mechanism.
+func (r *Reconciler) anotherOpsUpdating(ctx context.Context, ops *agentsv1alpha1.SandboxUpdateOps) (bool, error) {
+	opsList := &agentsv1alpha1.SandboxUpdateOpsList{}
+	if err := r.List(ctx, opsList, client.InNamespace(ops.Namespace), client.UnsafeDisableDeepCopy); err != nil {
+		return false, err
+	}
+	for i := range opsList.Items {
+		other := &opsList.Items[i]
+		if other.Name != ops.Name && other.Status.Phase == agentsv1alpha1.SandboxUpdateOpsUpdating {
+			klog.InfoS("Another SandboxUpdateOps is already updating, skipping this one",
+				"current", klog.KObj(ops), "active", klog.KObj(other))
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// startCandidateUpgrades patches up to maxUnavailable-minus-in-progress
+// candidates, accounting for in-progress and failed updates. It returns the
+// first patch error and whether an unclaimed configuration update needs a
+// timed requeue.
+func (r *Reconciler) startCandidateUpgrades(ctx context.Context, ops *agentsv1alpha1.SandboxUpdateOps, candidates []*agentsv1alpha1.Sandbox, updating, failed, total int32) (error, bool) {
+	maxConcurrent := calculateMaxUnavailable(ops.Spec.UpdateStrategy.MaxUnavailable, total)
+	toUpgrade := int(maxConcurrent) - int(updating) - int(failed)
+	if toUpgrade > len(candidates) {
+		toUpgrade = len(candidates)
+	}
+	var patchErr error
+	var requeueConfiguration bool
+	for i := 0; i < toUpgrade; i++ {
+		klog.InfoS("Applying patch to sandbox", "sandbox", klog.KObj(candidates[i]), "ops", klog.KObj(ops))
+
+		unclaimedConfig, err := r.applySandboxPatch(ctx, candidates[i], ops)
+		if err != nil {
+			klog.ErrorS(err, "Failed to apply patch to sandbox",
+				"sandbox", klog.KObj(candidates[i]), "ops", klog.KObj(ops))
+			r.Recorder.Eventf(ops, v1.EventTypeWarning, "PatchFailed",
+				"Failed to patch sandbox %s: %v", candidates[i].Name, err)
+			if patchErr == nil {
+				patchErr = err
+			}
+		} else {
+			r.Recorder.Eventf(ops, v1.EventTypeNormal, "SandboxUpgrading",
+				"Upgrading sandbox %s", candidates[i].Name)
+			if unclaimedConfig {
+				requeueConfiguration = true
+			}
+		}
+	}
+	return patchErr, requeueConfiguration
 }
 
 // patchResumeSucceedSandboxes applies template patches (phase 2) to sandboxes
