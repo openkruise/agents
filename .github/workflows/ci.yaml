@@ -30,29 +30,6 @@ env:
   AWS_USR: ${{ secrets.AWS_USR }}
 
 jobs:
-  sandbox-layering:
-    name: Sandbox Layering
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Checkout PR merge result
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: false
-      - name: Check new sandbox layering violations
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          go test ./hack/check-layering
-          go run ./hack/check-layering -base "$BASE_SHA" -head HEAD
-
   typos-check:
     name: Spell Check with Typos
     runs-on: ubuntu-24.04

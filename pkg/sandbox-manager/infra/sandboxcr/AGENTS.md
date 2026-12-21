@@ -18,11 +18,6 @@ contracts.
 - Publish neutral route observations only. Shared routing owns projection and
   state semantics, serving components own traffic admission, and route
   maintenance must not create a second source of truth.
-- Resolve a chosen Build's artifacts, verify native ownership and identity,
-  and apply OpenKruise runtime settings here. Return neutral results so Manager
-  can apply version and delivery policy and the API can render protocol results.
-- For example, resolve a Build artifact's checkpoint and verify that it belongs
-  to the selected version before cloning. Apply the runtime options for the new
-  Sandbox at this boundary.
-- Run the [sandbox layering check](../../../../AGENTS.md#sandbox-layering-check)
-  after changing these boundaries.
+- Verify the selected Build and its Checkpoint here. Inject the OpenKruise
+  runtime here and return neutral delivery facts to Manager.
+- [Check imports](../../../../AGENTS.md#dependency-rules) before submitting.

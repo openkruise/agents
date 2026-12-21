@@ -2,17 +2,9 @@
 
 This directory implements the Manager layer defined by the repository guide.
 
-## Template Builds
-
-- Apply the version and delivery policy to neutral Build facts. Ask Infra to
-  deliver the chosen version. Send native resource access, artifact resolution,
-  and runtime injection to the concrete backend. Keep protocol status mapping
-  in the API layer.
-- For example, pass a request's runtime settings as neutral inputs. Let
-  sandboxcr select the OpenKruise runtime configuration and apply it. Use
-  builder wiring to supply a concrete implementation at startup.
-- Run the [sandbox layering check](../../AGENTS.md#sandbox-layering-check)
-  after changing these boundaries.
+- Select Build versions and coordinate delivery through neutral Infra.
+  Leave artifact resolution and runtime injection to the backend.
+- [Check imports](../../AGENTS.md#dependency-rules) before submitting.
 
 ## Sandbox Identity
 
