@@ -49,6 +49,7 @@ out unnecessary detail.
 
 ### Code Readability
 - [ ] Clear names, simple control flow, and focused responsibilities make the code easy to understand
+- [ ] No TOCTOU over-defense; skip double checks when a later authoritative check exists and the security model holds
 
 ### Operability
 - [ ] Clear logs, errors, configuration, and recovery behavior make the code easy to operate and troubleshoot
@@ -71,6 +72,7 @@ out unnecessary detail.
 - [ ] Proper controller-runtime patterns
 - [ ] Correct CRD type definitions in `api/v1alpha1/`
 - [ ] Proper use of `Expectations` for slow informer cache issues
+- [ ] No stale informer reads after an apiserver write; use the object returned by the write for follow-up writes or critical judgements
 - [ ] `ctx.Done()` checks in retry/long-running operations
 - [ ] Proper retry logic before returning errors
 
