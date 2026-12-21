@@ -19,7 +19,7 @@ concurrency:
 
 env:
   # Common versions
-  GO_VERSION: '1.26'
+  GO_VERSION: '1.26.12'
   GOLANGCI_VERSION: 'v2.13.2'
   DOCKER_BUILDX_VERSION: 'v0.4.2'
 

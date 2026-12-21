@@ -27,7 +27,7 @@ concurrency:
 
 env:
   # Common versions
-  GO_VERSION: '1.26'
+  GO_VERSION: '1.26.12'
   KIND_VERSION: 'v0.33.0'
   # Cover the 1.33-1.35 resize behavior window: the pods/resize subresource
   # exists, but the API server still accepts an infeasible resize and the
