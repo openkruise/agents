@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -263,10 +264,12 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		}
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
-	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
-	if box.DeletionTimestamp.IsZero() && box.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf] != "" {
-		// Only the receiver may finish the transfer while its marker is present.
-		return reconcile.Result{}, core.ReleaseStaleReclaimDonorLock(ctx, r.Client, r.recorder, box)
+	logger := logf.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
+	if box.DeletionTimestamp.IsZero() && box.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf] != "" &&
+		box.Annotations[agentsv1alpha1.AnnotationLock] != "" && sandboxobservation.ControlledBySandboxSet(box) &&
+		box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] != agentsv1alpha1.True {
+		after, err := core.ReleaseStaleReclaimDonorLock(ctx, r.Client, r.recorder, box)
+		return reconcile.Result{RequeueAfter: after}, err
 	}
 
 	// fetch pod
@@ -1104,7 +1107,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 		// This prevents the sandbox from getting stuck in Failed with dirty
 		// claim metadata when the Pod dies between claim-release and the next reconcile.
 		if isRecycleTriggered(box) {
-			if core.HasPVCVolumes(box) {
+			if utils.SandboxHasPVCVolumes(box) {
 				r.rejectRecycle(ctx, box, newStatus, "recycle is not supported for sandboxes with persistent volume claims")
 			} else {
 				logger.Info("Detected recycle trigger")

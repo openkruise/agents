@@ -48,11 +48,6 @@ func GetControllerKey(obj client.Object) string {
 	return types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}.String()
 }
 
-// HasPVCVolumes reports whether a Sandbox uses generated or existing PVCs.
-func HasPVCVolumes(box *agentsv1alpha1.Sandbox) bool {
-	return len(box.Spec.VolumeClaimTemplates) > 0 || utils.PodTemplateHasPVC(box.Spec.Template)
-}
-
 // ensureStopPaused handles the Stop pause strategy: directly delete the pod.
 // waitForPodDeletion controls whether to wait until the Pod object is gone;
 // otherwise, a successful deletion request completes the pause.
@@ -153,7 +148,7 @@ func ensureCheckpointPaused(
 // is the hand-off signal EnsureSandboxUpdated reacts to.
 func markResumeSucceeded(box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) {
 	reason, message := agentsv1alpha1.SandboxResumeReasonResumePod, ""
-	if cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed)); isReclaimAdoptionCondition(cond) {
+	if cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed)); isReclaimAdoptionCondition(cond) {
 		reason, message = cond.Reason, cond.Message
 	}
 	utils.SetSandboxCondition(newStatus, metav1.Condition{

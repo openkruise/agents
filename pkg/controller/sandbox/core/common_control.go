@@ -173,7 +173,7 @@ func (r *commonControl) EnsureSandboxRunning(ctx context.Context, args EnsureFun
 	}
 
 	if !metav1.IsControlledBy(pod, box) {
-		if selected, err := r.podControl.selectFallbackPodName(ctx, box, newStatus, pod); selected || err != nil {
+		if selected, err := r.podControl.recordFallbackPodName(ctx, box, newStatus, pod); selected || err != nil {
 			return 0, err
 		}
 		// A Pod left behind by a previous generation releases the name when GC
@@ -354,6 +354,11 @@ func defaultSyncStatusFromPod(
 }
 
 func (r *commonControl) EnsureSandboxPaused(ctx context.Context, args EnsureFuncArgs) error {
+	// A new pause can interrupt adoption before the first resume status write.
+	if marker := args.Box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]; marker != "" {
+		_, err := r.reclaimControl.resumeAdoption(ctx, args, marker)
+		return err
+	}
 	// Reclaim shares Stop's deletion path. Runtime initialization restores
 	// on-demand mounts from the Sandbox annotations on resume.
 	reason := agentsv1alpha1.SandboxPausedReasonStopPauseSucceed
@@ -393,7 +398,7 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 	}
 
 	reclaim := agentsv1alpha1.PauseStrategyTypeFor(box) == agentsv1alpha1.PauseStrategyReclaim
-	resumed := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+	resumed := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 	reclaimResume := reclaim || isReclaimAdoptionCondition(resumed)
 	if reclaimResume && utils.IsPodOwnedBySandbox(pod, box) && UpdateStatusIfPodCompleted(pod, newStatus) {
 		setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimFailed, newStatus.Message, time.Now())

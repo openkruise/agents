@@ -26,9 +26,8 @@ const (
 	AnnotationSandboxTemplate = InternalPrefix + "sandbox-template"
 	// AnnotationReclaimAdoptedFrom is stamped on the resuming Sandbox before its
 	// donor Pod is patched, and removed once the donor Sandbox object is deleted.
-	// Its value is the donor Sandbox name. A crash in between leaves the marker
-	// behind so the next reconcile can finish or unwind the adoption; the donor is
-	// only touched while it still names the resuming Sandbox as its lock owner.
+	// Its JSON value records donor and Pod names and UIDs plus the receiver's
+	// generation so retries can detect replacements and finish or unwind the transfer.
 	AnnotationReclaimAdoptedFrom = InternalPrefix + "reclaim-adopted-from"
 	// AnnotationReclaimDonorOf is stamped on the donor Sandbox at lock time so a
 	// concurrent pool reconcile can tell a Pod that is mid-adoption apart from an

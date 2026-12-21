@@ -45,22 +45,27 @@ var ErrNoReclaimCandidate = errors.New("no reclaim candidate available in pool")
 // Reclaim rejection reasons. They are stable because they are logged and
 // exported as the reason a donor was skipped.
 const (
-	ReclaimRejectLocked           = "locked"
-	ReclaimRejectClaimed          = "claimed"
-	ReclaimRejectNotAvailable     = "not_available"
-	ReclaimRejectRuntimesMismatch = "runtimes_mismatch"
-	ReclaimRejectNotRunning       = "not_running"
-	ReclaimRejectApprovalRequired = "approval_required"
-	ReclaimRejectUntracked        = "missing_template_hash"
-	ReclaimRejectResizeQoS        = "resize_changes_qos"
+	ReclaimRejectPrecheckFailed      = "precheck_failed"
+	ReclaimRejectPVCVolumes          = "pvc_volumes"
+	ReclaimRejectLocked              = "locked"
+	ReclaimRejectClaimed             = "claimed"
+	ReclaimRejectNotAvailable        = "not_available"
+	ReclaimRejectRuntimesMismatch    = "runtimes_mismatch"
+	ReclaimRejectNotRunning          = "not_running"
+	ReclaimRejectApprovalRequired    = "approval_required"
+	ReclaimRejectMissingTemplateHash = "missing_template_hash"
+	ReclaimRejectImageMismatch       = "image_mismatch"
+	ReclaimRejectResizeQoS           = "resize_changes_qos"
 )
 
 // ReclaimPickOptions describes one pool acquisition performed when a sandbox
 // paused with the Reclaim strategy resumes.
 type ReclaimPickOptions struct {
 	Receiver *v1alpha1.Sandbox
-	// Prepare durably records the selected identities before the donor is locked.
-	Prepare func(context.Context, *ReclaimPickResult) error
+	// TargetRevision includes template changes made together with the resume request.
+	TargetRevision string
+	// BeforeLock durably records the selected identities before the donor is locked.
+	BeforeLock func(context.Context, *ReclaimPickResult) error
 }
 
 // ReclaimPickResult is the outcome of a successful acquisition.
@@ -75,7 +80,7 @@ type ReclaimPickResult struct {
 }
 
 // PickForReclaim uses the ordinary claim pick cache and optimistic donor lock.
-// The receiver already passed admission and handles its own cold-start fallback.
+// The caller supplies a receiver with a pool label and handles cold-start fallback.
 func PickForReclaim(
 	ctx context.Context,
 	opts ReclaimPickOptions,
@@ -83,9 +88,6 @@ func PickForReclaim(
 	cli client.Client,
 ) (*ReclaimPickResult, error) {
 	receiver := opts.Receiver
-	if receiver == nil || receiver.Labels[v1alpha1.LabelSandboxPool] == "" {
-		return nil, fmt.Errorf("reclaim pool is empty")
-	}
 	pool := receiver.Labels[v1alpha1.LabelSandboxPool]
 	donors := &v1alpha1.SandboxList{}
 	if err := cli.List(ctx, donors, client.InNamespace(receiver.Namespace),
@@ -99,6 +101,9 @@ func PickForReclaim(
 	// the eligible list is all it needs. The winner's Pod is re-read below.
 	var eligible []*v1alpha1.Sandbox
 	for i := range donors.Items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		donor := &donors.Items[i]
 		if donor.Name == receiver.Name {
 			continue
@@ -116,6 +121,9 @@ func PickForReclaim(
 
 	picked, err := pickFromCandidates(ctx, eligible, pickCache)
 	if err != nil {
+		if canceled := ctx.Err(); canceled != nil {
+			return nil, canceled
+		}
 		// Either every candidate was filtered out or all of them are being taken by
 		// concurrent pickers. Both mean the pool cannot serve this resume right now.
 		return nil, fmt.Errorf("%w: %v", ErrNoReclaimCandidate, err)
@@ -127,12 +135,12 @@ func PickForReclaim(
 	if err := cli.Get(ctx, podKey, pod); err != nil {
 		return nil, fmt.Errorf("failed to read selected donor pod %s: %w", podKey, err)
 	}
-	if ReclaimPodRejection(picked, receiver, pod) != "" {
+	if ReclaimPodRejection(picked, receiver, pod, opts.TargetRevision) != "" {
 		return nil, fmt.Errorf("%w: donor pod %s changed", ErrNoReclaimCandidate, podKey)
 	}
 	result := &ReclaimPickResult{Donor: picked, Pod: pod}
-	if opts.Prepare != nil {
-		if err := opts.Prepare(ctx, result); err != nil {
+	if opts.BeforeLock != nil {
+		if err := opts.BeforeLock(ctx, result); err != nil {
 			return nil, err
 		}
 	}
@@ -165,7 +173,10 @@ func checkReclaimCandidate(
 ) (string, error) {
 	// The ordinary pre-check filters locked donors and incomplete cache entries.
 	if err := preCheckCandidate(donor, nil); err != nil {
-		return ReclaimRejectLocked, nil
+		if donor.Annotations[v1alpha1.AnnotationLock] != "" {
+			return ReclaimRejectLocked, nil
+		}
+		return ReclaimRejectPrecheckFailed, nil
 	}
 	if reason := ReclaimDonorRejection(donor, opts.Receiver); reason != "" {
 		return reason, nil
@@ -179,7 +190,7 @@ func checkReclaimCandidate(
 		}
 		return "", fmt.Errorf("failed to read donor pod %s: %w", podKey, err)
 	}
-	return ReclaimPodRejection(donor, opts.Receiver, pod), nil
+	return ReclaimPodRejection(donor, opts.Receiver, pod, opts.TargetRevision), nil
 }
 
 // ReclaimDonorRejection checks the donor before selection and before completing
@@ -196,31 +207,49 @@ func ReclaimDonorRejection(donor, receiver *v1alpha1.Sandbox) string {
 	if pool == "" || donor.Labels[v1alpha1.LabelSandboxPool] != pool || owner == nil || owner.Name != pool {
 		return ReclaimRejectNotAvailable
 	}
+	if utils.SandboxHasPVCVolumes(donor) {
+		return ReclaimRejectPVCVolumes
+	}
 	// Initialization checks the receiver's metadata. A pool rollout must
 	// not let an unarmed receiver consume a Pod that requires approval.
 	if externalhook.Enabled(donor.Annotations, donor.Labels) && !externalhook.Enabled(receiver.Annotations, receiver.Labels) {
 		return ReclaimRejectApprovalRequired
 	}
-	if !runtimeConfigsEqual(donor.Spec.Runtimes, receiver.Spec.Runtimes) {
+	// Initialization uses the receiver's transport to reach the donor's runtime.
+	if donor.Annotations[v1alpha1.AnnotationRuntimeTLSPort] != receiver.Annotations[v1alpha1.AnnotationRuntimeTLSPort] ||
+		!runtimeConfigsEqual(donor.Spec.Runtimes, receiver.Spec.Runtimes) {
 		return ReclaimRejectRuntimesMismatch
 	}
 	return ""
 }
 
 // ReclaimPodRejection is shared by selection, the final read and transfer recovery.
-func ReclaimPodRejection(donor, receiver *v1alpha1.Sandbox, pod *corev1.Pod) string {
+func ReclaimPodRejection(donor, receiver *v1alpha1.Sandbox, pod *corev1.Pod, targetRevision string) string {
 	if !utils.IsPodOwnedBySandbox(pod, donor) || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
 		return ReclaimRejectNotRunning
+	}
+	// A Pod may have acquired a PVC during admission, independently of the donor template.
+	if utils.PodVolumesHavePVC(pod.Spec.Volumes) {
+		return ReclaimRejectPVCVolumes
 	}
 	// The in-place engine requires a template hash even when no update is needed.
 	revision := pod.Labels[v1alpha1.PodLabelTemplateHash]
 	if revision == "" {
-		return ReclaimRejectUntracked
+		return ReclaimRejectMissingTemplateHash
 	}
 	// Only policy-less Sandboxes reconcile drift automatically in Running.
 	policy := receiver.Spec.UpgradePolicy
-	if revision == receiver.Status.UpdateRevision || (policy != nil && policy.Type != "") {
+	if revision == targetRevision || (policy != nil && policy.Type != "") {
 		return ""
+	}
+	// Automatic image updates would restart containers after initialization and PostResume.
+	if template := receiver.Spec.Template; template != nil {
+		for i := range template.Spec.Containers {
+			want := &template.Spec.Containers[i]
+			if got := utils.FindContainer(want.Name, pod.Spec.Containers); got != nil && got.Image != want.Image {
+				return ReclaimRejectImageMismatch
+			}
+		}
 	}
 	opts := inplaceupdate.InPlaceUpdateOptions{Box: receiver, Pod: pod}
 	if len(inplaceupdate.DefaultBuildResizeContainers(opts)) > 0 {

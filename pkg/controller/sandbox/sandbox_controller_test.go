@@ -959,11 +959,13 @@ func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 
 func TestReconcile_ReclaimDonorLock(t *testing.T) {
 	for _, tt := range []struct {
-		name   string
-		active bool
+		name                        string
+		active, claimed, standalone bool
 	}{
 		{name: "receiver gone"},
 		{name: "receiver still adopting", active: true},
+		{name: "ordinary claim", claimed: true},
+		{name: "standalone sandbox", standalone: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			donor := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
@@ -974,11 +976,23 @@ func TestReconcile_ReclaimDonorLock(t *testing.T) {
 					agentsv1alpha1.AnnotationReclaimDonorOf: "receiver",
 				},
 			}}
-			reconciler := newReclaimReconciler(t, donor, interceptor.Funcs{})
+			if !tt.standalone {
+				pool := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool", UID: "pool-uid"}}
+				donor.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(pool, agentsv1alpha1.SandboxSetControllerKind)}
+			}
+			if tt.claimed {
+				donor.Labels = map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True}
+				utils.LockSandbox(donor, "claim-lock", "user-a")
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: donor.Name, Namespace: donor.Namespace, UID: "pod-uid",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(donor, agentsv1alpha1.SandboxControllerKind)},
+			}}
+			reconciler := newReclaimReconciler(t, donor, interceptor.Funcs{}, pod)
 			if tt.active {
 				receiver := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
 					Name: "receiver", Namespace: donor.Namespace, UID: "receiver-uid",
-					Annotations: map[string]string{agentsv1alpha1.AnnotationReclaimAdoptedFrom: `{"donorName":"donor"}`},
+					Annotations: map[string]string{agentsv1alpha1.AnnotationReclaimAdoptedFrom: `{"donorName":"donor","donorUID":"donor-uid","podName":"donor","podUID":"pod-uid"}`},
 				}}
 				require.NoError(t, reconciler.Create(t.Context(), receiver))
 			}
@@ -986,10 +1000,14 @@ func TestReconcile_ReclaimDonorLock(t *testing.T) {
 			key := client.ObjectKeyFromObject(donor)
 			result, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
 			require.NoError(t, err)
-			require.Zero(t, result)
+			if tt.active {
+				require.Equal(t, time.Minute, result.RequeueAfter)
+			} else {
+				require.Zero(t, result)
+			}
 			stored := &agentsv1alpha1.Sandbox{}
 			require.NoError(t, reconciler.Get(t.Context(), key, stored))
-			if tt.active {
+			if tt.active || tt.claimed || tt.standalone {
 				require.Equal(t, donor.Annotations, stored.Annotations)
 			} else {
 				require.Empty(t, stored.Annotations)
@@ -1176,7 +1194,7 @@ func TestReconcile_ReclaimRequeuesWhenPoolIsEmpty(t *testing.T) {
 		stored := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, reconciler.Get(ctx, key, stored))
 		require.Equal(t, agentsv1alpha1.SandboxResuming, stored.Status.Phase)
-		cond := utils.GetSandboxCondition(&stored.Status, string(agentsv1alpha1.SandboxConditionResumed))
+		cond := sandboxobservation.Condition(&stored.Status, string(agentsv1alpha1.SandboxConditionResumed))
 		require.NotNil(t, cond)
 		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, cond.Reason)
 		if started.IsZero() {
@@ -9340,7 +9358,7 @@ func TestReconcile_NotFoundEnqueuesAsyncCleanup(t *testing.T) {
 		"detecting a deleted Sandbox CR must not increment sandbox_delete_total")
 }
 
-func TestHasPVCVolumes(t *testing.T) {
+func TestSandboxHasPVCVolumes(t *testing.T) {
 	tests := []struct {
 		name     string
 		box      *agentsv1alpha1.Sandbox
@@ -9441,7 +9459,7 @@ func TestHasPVCVolumes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, core.HasPVCVolumes(tt.box))
+			assert.Equal(t, tt.expected, utils.SandboxHasPVCVolumes(tt.box))
 		})
 	}
 }

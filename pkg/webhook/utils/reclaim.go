@@ -76,7 +76,7 @@ func ValidateReclaimPauseStrategy(
 	}
 	if pauseStrategy.HibernateStrategy != nil {
 		errList = append(errList, field.Forbidden(fldPath.Child("pauseStrategy", "hibernateStrategy"),
-			"hibernateStrategy is only valid with pauseStrategy.type=Hibernate"))
+			"hibernateStrategy is not valid with pauseStrategy.type=Reclaim"))
 	}
 	return errList
 }

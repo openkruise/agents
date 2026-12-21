@@ -2115,7 +2115,7 @@ func TestCommonControl_EnsureSandboxPaused(t *testing.T) {
 			}
 
 			if tt.wantReason != "" {
-				cond := utils.GetSandboxCondition(tt.args.NewStatus, string(agentsv1alpha1.SandboxConditionPaused))
+				cond := sandboxobservation.Condition(tt.args.NewStatus, string(agentsv1alpha1.SandboxConditionPaused))
 				require.NotNil(t, cond)
 				assert.Equal(t, metav1.ConditionTrue, cond.Status)
 				assert.Equal(t, tt.wantReason, cond.Reason)
@@ -5304,7 +5304,7 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 
 		require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: box, NewStatus: newStatus}))
 		require.Equal(t, pod.Name, newStatus.PodInfo.Name)
-		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+		cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 		require.NotNil(t, cond)
 		require.Equal(t, metav1.ConditionFalse, cond.Status)
 		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
@@ -5315,11 +5315,11 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		newStatus = box.Status.DeepCopy()
 		require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Pod: boundPod, Box: box, NewStatus: newStatus}))
 		require.Equal(t, agentsv1alpha1.SandboxRunning, newStatus.Phase)
-		cond = utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+		cond = sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 		require.NotNil(t, cond)
 		require.Equal(t, metav1.ConditionTrue, cond.Status)
 		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
-		require.NotNil(t, utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized)))
+		require.NotNil(t, sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized)))
 		require.True(t, apierrors.IsNotFound(cli.Get(t.Context(), client.ObjectKeyFromObject(box), &corev1.Pod{})))
 
 		// Approval runs during initialization, with the new binding on the receiver.
@@ -5332,14 +5332,14 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		require.Equal(t, box.UID, approver.got.UID)
 		require.Equal(t, pod.UID, approver.got.Status.PodInfo.PodUID)
 		box.Status = *args.NewStatus
-		require.False(t, utils.IsSandboxReady(box))
+		require.False(t, sandboxobservation.Ready(box))
 
 		approver.err = nil
 		args.NewStatus = box.Status.DeepCopy()
 		_, err = control.EnsureSandboxUpdated(t.Context(), args)
 		require.NoError(t, err)
 		box.Status = *args.NewStatus
-		require.True(t, utils.IsSandboxReady(box))
+		require.True(t, sandboxobservation.Ready(box))
 		require.EqualValues(t, 1, box.Status.ReclaimCount)
 	})
 
@@ -5353,7 +5353,7 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		newStatus := box.Status.DeepCopy()
 
 		require.NoError(t, control.handleResume(t.Context(), EnsureFuncArgs{Box: box, NewStatus: newStatus}))
-		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+		cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 		require.NotNil(t, cond)
 		require.Equal(t, metav1.ConditionFalse, cond.Status)
 		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, cond.Reason)
@@ -5367,6 +5367,38 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		require.NoError(t, control.Get(t.Context(), client.ObjectKeyFromObject(box), &corev1.Pod{}))
 		assert.Equal(t, box.Name, newStatus.PodInfo.Name)
 	})
+
+	for _, transferred := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paused again before binding was persisted/transferred=%t", transferred), func(t *testing.T) {
+			ctx := t.Context()
+			box := reclaimBox(nil, true)
+			box.Spec.Paused = true
+			box.Status.Phase = agentsv1alpha1.SandboxPaused
+			box.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue}}
+			donor, pod := reclaimDonor(nil)
+			seedReclaimAdoption(t, box, donor, pod)
+			lockReclaimDonor(box, donor)
+			if transferred {
+				pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}
+			}
+			control, _ := newControl(t, box, donor, pod)
+			args := EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()}
+			require.NoError(t, control.EnsureSandboxPaused(ctx, args))
+			err := control.Get(ctx, client.ObjectKeyFromObject(donor), donor)
+			if transferred {
+				require.True(t, apierrors.IsNotFound(err))
+				require.True(t, apierrors.IsNotFound(control.Get(ctx, client.ObjectKeyFromObject(pod), pod)))
+				require.NoError(t, control.EnsureSandboxPaused(ctx, args))
+			} else {
+				require.NoError(t, err)
+				require.Empty(t, donor.Annotations[agentsv1alpha1.AnnotationLock])
+				require.NoError(t, control.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+				require.True(t, utils.IsPodOwnedBySandbox(pod, donor))
+			}
+			require.Empty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+			require.Zero(t, args.NewStatus.ReclaimCount)
+		})
+	}
 
 	t.Run("uses replenished stock before the deadline", func(t *testing.T) {
 		box := reclaimBox(nil, true)
@@ -5397,7 +5429,7 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 			status := box.Status.DeepCopy()
 			require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status, Pod: pod}))
 			require.Equal(t, tt.sandboxPhase, status.Phase)
-			cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed))
+			cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionResumed))
 			require.NotNil(t, cond)
 			require.Equal(t, metav1.ConditionFalse, cond.Status)
 			require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimFailed, cond.Reason)

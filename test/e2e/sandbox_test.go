@@ -859,7 +859,7 @@ func waitForBoundSandboxPod(ctx context.Context, box *agentsv1alpha1.Sandbox) *c
 	Eventually(func(g Gomega) {
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
 		g.Expect(box.Status.Phase).To(Equal(agentsv1alpha1.SandboxRunning))
-		g.Expect(utils.IsSandboxReady(box)).To(BeTrue())
+		g.Expect(sandboxobservation.Ready(box)).To(BeTrue())
 		g.Expect(box.Status.PodInfo.Name).NotTo(BeEmpty())
 		g.Expect(k8sClient.Get(ctx, sandboxPodKey(box), pod)).To(Succeed())
 		g.Expect(pod.UID).To(Equal(box.Status.PodInfo.PodUID))
@@ -872,7 +872,7 @@ func waitForBoundSandboxPod(ctx context.Context, box *agentsv1alpha1.Sandbox) *c
 func waitForReclaimCondition(ctx context.Context, box *agentsv1alpha1.Sandbox, kind agentsv1alpha1.SandboxConditionType, status metav1.ConditionStatus, reason string) {
 	Eventually(func(g Gomega) {
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
-		condition := utils.GetSandboxCondition(&box.Status, string(kind))
+		condition := sandboxobservation.Condition(&box.Status, string(kind))
 		g.Expect(condition).NotTo(BeNil())
 		g.Expect(condition.Status).To(Equal(status))
 		g.Expect(condition.Reason).To(Equal(reason))

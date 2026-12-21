@@ -331,7 +331,7 @@ const (
 // PauseStrategy configures how a sandbox is paused when spec.paused is true.
 //
 // Guard the optional type so an untyped strategy still defaults to Stop.
-// +kubebuilder:validation:XValidation:rule="!has(self.type) || self.type != 'Reclaim' || !has(self.hibernateStrategy)",message="hibernateStrategy is only valid with type=Hibernate"
+// +kubebuilder:validation:XValidation:rule="!has(self.type) || self.type != 'Reclaim' || !has(self.hibernateStrategy)",message="hibernateStrategy is not valid with pauseStrategy.type=Reclaim"
 type PauseStrategy struct {
 	// Type selects the pause mechanism.
 	// +optional
