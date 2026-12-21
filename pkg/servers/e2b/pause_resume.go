@@ -29,12 +29,11 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
-	"github.com/openkruise/agents/api/v1alpha1"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/pausedretention"
+	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
-	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
@@ -70,7 +69,7 @@ func (sc *Controller) PauseSandbox(r *http.Request) (web.ApiResponse[struct{}], 
 			Message: fmt.Sprintf("Failed to pause sandbox: %v", err),
 		}, sbx)
 	}
-	log.Info("sandbox paused", "timeout", sbx.GetTimeout())
+	log.Info("sandbox paused")
 	return web.ApiResponse[struct{}]{
 		Code: http.StatusNoContent,
 	}, nil
@@ -101,44 +100,32 @@ func resumeSandboxErrorCode(err error) int {
 	return http.StatusInternalServerError
 }
 
-func resolvePersistedPauseRetention(ctx context.Context, sandboxID string, annotations map[string]string) (time.Duration, *string) {
-	log := klog.FromContext(ctx).WithValues("sandboxID", sandboxID)
-	retention, managed, err := pausedretention.ResolveReservePausedSandboxDurationAnnotation(annotations)
-	if err != nil {
-		log.Error(err, "invalid persisted reserve paused sandbox annotation, using default and backfilling default",
-			"annotation", v1alpha1.AnnotationReservePausedSandboxDuration,
-			"value", annotations[v1alpha1.AnnotationReservePausedSandboxDuration])
-		return timeout.ForeverReservePausedSandboxDuration, ptr.To(timeout.ReservePausedSandboxDurationForeverValue)
-	}
-	if managed {
-		return retention, nil
+func resolvePersistedPauseRetention(ctx context.Context, info infra.SandboxInfo) (time.Duration, *string) {
+	if info.PausedRetention != "" {
+		retention, err := pausedretention.ParseReservePausedSandboxDuration(info.PausedRetention)
+		if err == nil {
+			return retention, nil
+		}
+		klog.FromContext(ctx).Error(err, "invalid persisted paused retention, using default", "sandboxID", info.ID)
 	}
 	return timeout.ForeverReservePausedSandboxDuration, ptr.To(timeout.ReservePausedSandboxDurationForeverValue)
 }
 
-func reservePausedForAnnotations(value *string) map[string]string {
-	if value == nil {
-		return nil
-	}
-	return map[string]string{
-		v1alpha1.AnnotationReservePausedSandboxDuration: *value,
-	}
-}
-
 // buildPauseOptions builds pause options.
 // Retention is resolved with priority: request header > sandbox annotation > default.
-func buildPauseOptions(ctx context.Context, sbx infra.Sandbox, now time.Time, headerRetention *time.Duration, headerReservePausedFor *string) infra.PauseOptions {
+func buildPauseOptions(ctx context.Context, sbx *sandboxmanager.SandboxView, now time.Time, headerRetention *time.Duration, headerReservePausedFor *string) infra.PauseOptions {
+	info := sbx.Info()
 	var retention time.Duration
 	reservePausedFor := headerReservePausedFor
 	if headerRetention != nil {
 		retention = *headerRetention
 	} else {
-		retention, reservePausedFor = resolvePersistedPauseRetention(ctx, sbx.GetSandboxID(), sbx.GetAnnotations())
+		retention, reservePausedFor = resolvePersistedPauseRetention(ctx, info)
 	}
-	timeoutOpts := buildPauseTimeoutOptions(sbx.GetTimeout(), now, retention)
+	timeoutOpts := buildPauseTimeoutOptions(timeout.Options{ShutdownTime: info.ShutdownTime, PauseTime: info.PauseTime}, now, retention)
 	return infra.PauseOptions{
-		Timeout:          &timeoutOpts,
-		ExtraAnnotations: reservePausedForAnnotations(reservePausedFor),
+		Timeout:         &timeoutOpts,
+		PausedRetention: reservePausedFor,
 	}
 }
 
@@ -186,20 +173,22 @@ func (sc *Controller) ResumeSandbox(r *http.Request) (web.ApiResponse[struct{}],
 	if apiErr != nil {
 		return web.ApiResponse[struct{}]{}, apiErr
 	}
-	autoPause, currentEndAt := ParseTimeout(sbx)
-	state, _ := sbx.GetState()
+	info := sbx.Info()
+	autoPause, currentEndAt := ParseTimeout(info)
+	hasDeadline := !currentEndAt.IsZero()
 
-	effectiveTimeout := sc.getEffectivePauseTimeSeconds(log, request.TimeoutSeconds, true, !currentEndAt.IsZero())
-	resumeOpts := sc.buildResumeOpts(ctx, sbx, autoPause, time.Now(), effectiveTimeout, !currentEndAt.IsZero())
+	effectiveTimeout := sc.getEffectivePauseTimeSeconds(log, request.TimeoutSeconds, true, hasDeadline)
+	resumeOpts := buildResumeOpts(ctx, info, autoPause, time.Now(), effectiveTimeout, hasDeadline)
 	log.Info("resuming sandbox")
-	if err := sc.manager.ResumeSandbox(ctx, sbx, resumeOpts); err != nil {
+	resumed, err := sc.manager.ResumeSandbox(ctx, sbx, resumeOpts)
+	if err != nil {
 		return web.ApiResponse[struct{}]{}, withSandboxResourceContext(&web.ApiError{
 			Code:    resumeSandboxErrorCode(err),
 			Message: fmt.Sprintf("Failed to resume sandbox: %v", err),
 		}, sbx)
 	}
 
-	if apiErr := sc.updateConnectTimeout(ctx, sbx, effectiveTimeout, state, autoPause, currentEndAt); apiErr != nil {
+	if _, apiErr := sc.updateConnectTimeout(ctx, resumed, effectiveTimeout, info.State, autoPause, currentEndAt); apiErr != nil {
 		return web.ApiResponse[struct{}]{}, withSandboxResourceContext(apiErr, sbx)
 	}
 
@@ -242,12 +231,16 @@ func computeTimeoutOptions(autoPause bool, now time.Time, timeoutSeconds int, pa
 	}
 }
 
-func (sc *Controller) buildSetTimeoutOptions(ctx context.Context, sbx infra.Sandbox, autoPause bool, now time.Time, timeoutSeconds int) (timeout.Options, map[string]string) {
+func buildSetTimeoutOptions(ctx context.Context, info infra.SandboxInfo, autoPause bool, now time.Time, timeoutSeconds int) infra.SaveTimeoutOptions {
+	var retention time.Duration
+	var reservePausedFor *string
 	if autoPause {
-		retention, reservePausedFor := resolvePersistedPauseRetention(ctx, sbx.GetSandboxID(), sbx.GetAnnotations())
-		return computeTimeoutOptions(true, now, timeoutSeconds, retention), reservePausedForAnnotations(reservePausedFor)
+		retention, reservePausedFor = resolvePersistedPauseRetention(ctx, info)
 	}
-	return computeTimeoutOptions(false, now, timeoutSeconds, 0), nil
+	return infra.SaveTimeoutOptions{
+		Timeout:         computeTimeoutOptions(autoPause, now, timeoutSeconds, retention),
+		PausedRetention: reservePausedFor,
+	}
 }
 
 // buildResumeOpts builds ResumeOptions whose placeholder Timeout is written
@@ -256,14 +249,12 @@ func (sc *Controller) buildSetTimeoutOptions(ctx context.Context, sbx infra.Sand
 // not convert them into timed sandboxes. The placeholder uses E2B-resolved
 // paused retention for timeout math, but ResumeOptions never carries annotation
 // backfill.
-func (sc *Controller) buildResumeOpts(ctx context.Context, sbx infra.Sandbox, autoPause bool, now time.Time, effectiveTimeout int, hasDeadline bool) infra.ResumeOptions {
+func buildResumeOpts(ctx context.Context, info infra.SandboxInfo, autoPause bool, now time.Time, effectiveTimeout int, hasDeadline bool) infra.ResumeOptions {
 	if !hasDeadline {
 		return infra.ResumeOptions{}
 	}
-	placeholder, _ := sc.buildSetTimeoutOptions(ctx, sbx, autoPause, now, effectiveTimeout)
-	return infra.ResumeOptions{
-		Timeout: &placeholder,
-	}
+	placeholder := buildSetTimeoutOptions(ctx, info, autoPause, now, effectiveTimeout).Timeout
+	return infra.ResumeOptions{Timeout: &placeholder}
 }
 
 // ConnectSandbox serves POST /sandboxes/{sandboxID}/connect. timeout is required.
@@ -308,19 +299,22 @@ func (sc *Controller) connectSandbox(r *http.Request, request models.SetTimeoutR
 	// updateConnectTimeout applies to sandboxes that were already running,
 	// while Paused→resume requests apply the requested timeout (post-floor)
 	// atomically inside Resume.
-	state, pauseResumeReason := sbx.GetState()
-	autoPause, currentEndAt := ParseTimeout(sbx)
+	info := sbx.Info()
+	state, pauseResumeReason := info.State, info.Reason
+	autoPause, currentEndAt := ParseTimeout(info)
+	hasDeadline := !currentEndAt.IsZero()
 
 	paused := state == sandboxstate.Paused
-	effectiveTimeout := sc.getEffectivePauseTimeSeconds(log, request.TimeoutSeconds, paused, !currentEndAt.IsZero())
+	effectiveTimeout := sc.getEffectivePauseTimeSeconds(log, request.TimeoutSeconds, paused, hasDeadline)
 
 	// Step 1: Resume the sandbox if it is paused, atomically writing the
 	// placeholder timeout for timed sandboxes.
 	statusCode := http.StatusOK
 	if paused {
 		log.Info("sandbox is paused, will resume it", "reason", pauseResumeReason)
-		resumeOpts := sc.buildResumeOpts(ctx, sbx, autoPause, time.Now(), effectiveTimeout, !currentEndAt.IsZero())
-		if err := sc.manager.ResumeSandbox(ctx, sbx, resumeOpts); err != nil {
+		resumeOpts := buildResumeOpts(ctx, info, autoPause, time.Now(), effectiveTimeout, hasDeadline)
+		resumed, err := sc.manager.ResumeSandbox(ctx, sbx, resumeOpts)
+		if err != nil {
 			log.Error(err, "failed to resume sandbox")
 			code := http.StatusInternalServerError
 			if managererrors.GetErrCode(err) == managererrors.ErrorConflict {
@@ -331,24 +325,24 @@ func (sc *Controller) connectSandbox(r *http.Request, request models.SetTimeoutR
 				Message: fmt.Sprintf("Failed to resume sandbox: %v", err),
 			}, sbx)
 		}
+		sbx = resumed
 		statusCode = http.StatusCreated
-		log.Info("sandbox resumed", "timeout", sbx.GetTimeout())
+		log.Info("sandbox resumed")
 	} else {
 		log.Info("sandbox is not paused, skip resuming", "state", state, "reason", pauseResumeReason)
 	}
 
 	// Step 2: Update the sandbox timeout with the effective (post-floor) value.
 	log.Info("updating sandbox timeout")
-	if err := sc.updateConnectTimeout(ctx, sbx, effectiveTimeout, state, autoPause, currentEndAt); err != nil {
-		log.Error(err, "failed to update sandbox timeout")
-		return web.ApiResponse[*models.Sandbox]{}, withSandboxResourceContext(err, sbx)
+	updated, apiErr := sc.updateConnectTimeout(ctx, sbx, effectiveTimeout, state, autoPause, currentEndAt)
+	if apiErr != nil {
+		log.Error(apiErr, "failed to update sandbox timeout")
+		return web.ApiResponse[*models.Sandbox]{}, withSandboxResourceContext(apiErr, sbx)
 	}
 	log.Info("sandbox timeout updated")
-	body := sc.convertToE2BSandbox(sbx, sandboxobservation.AccessToken(sbx), domain)
-
 	return web.ApiResponse[*models.Sandbox]{
 		Code: statusCode,
-		Body: body,
+		Body: sc.convertToE2BSandbox(updated.Info(), updated.Credentials(), domain),
 	}, nil
 }
 
@@ -420,28 +414,29 @@ func parseConnectSandboxV2Request(r *http.Request, maxTimeout int) (models.SetTi
 // ExtendOnly so the placeholder written by Resume() naturally extends to the
 // post-Resume value, and concurrent-writer races resolve to the longer
 // timeout. Short-circuits for never-timeout sandboxes.
-func (sc *Controller) updateConnectTimeout(ctx context.Context, sbx infra.Sandbox, timeoutSeconds int, preConnectState string, autoPause bool, currentEndAt time.Time) *web.ApiError {
+func (sc *Controller) updateConnectTimeout(ctx context.Context, sbx *sandboxmanager.SandboxView, timeoutSeconds int, preConnectState string, autoPause bool, currentEndAt time.Time) (*sandboxmanager.SandboxView, *web.ApiError) {
 	log := klog.FromContext(ctx).WithValues("sandboxID", sbx.GetSandboxID())
 
 	if currentEndAt.IsZero() {
 		log.Info("skip resetting timeout for never-timeout sandbox")
-		return nil
+		return sbx, nil
 	}
 
 	now := time.Now()
-	opts, extraAnnotations := sc.buildSetTimeoutOptions(ctx, sbx, autoPause, now, timeoutSeconds)
+	opts := buildSetTimeoutOptions(ctx, sbx.Info(), autoPause, now, timeoutSeconds)
 
-	log.Info("saving timeout to sandbox", "timeout", opts, "currentEndAt", currentEndAt,
+	log.Info("saving timeout to sandbox", "timeout", opts.Timeout, "currentEndAt", currentEndAt,
 		"requestedEndAt", TimeAfterSeconds(now, timeoutSeconds), "requestedTimeoutSeconds", timeoutSeconds,
 		"policy", timeout.UpdatePolicyExtendOnly, "preConnectState", preConnectState)
-	result, err := sbx.SaveTimeoutWithPolicy(ctx, infra.SaveTimeoutOptions{
-		Timeout:          opts,
-		ExtraAnnotations: extraAnnotations,
-	}, timeout.UpdatePolicyExtendOnly)
+	updated, result, err := sc.manager.SaveTimeout(ctx, sbx, opts, timeout.UpdatePolicyExtendOnly)
 	if err != nil {
-		return &web.ApiError{
-			Message: fmt.Sprintf("Failed to set sandbox timeout: %v", err),
+		// Keep the legacy zero JSON code for ordinary write failures. The
+		// web layer defaults the HTTP status to 500.
+		apiErr := &web.ApiError{Message: fmt.Sprintf("Failed to set sandbox timeout: %v", err)}
+		if managererrors.GetErrCode(err) == managererrors.ErrorConflict {
+			apiErr.Code = http.StatusConflict
 		}
+		return nil, apiErr
 	}
 	if !result.Updated {
 		log.Info("skip resetting timeout according to ExtendOnly policy",
@@ -450,5 +445,5 @@ func (sc *Controller) updateConnectTimeout(ctx context.Context, sbx infra.Sandbo
 	} else {
 		log.Info("timeout updated", "requestedTimeoutSeconds", timeoutSeconds)
 	}
-	return nil
+	return updated, nil
 }

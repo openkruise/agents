@@ -399,7 +399,7 @@ func TestSandbox_Pause(t *testing.T) {
 	}
 }
 
-func TestSandbox_PauseWritesExtraAnnotationsWhenUpdateWins(t *testing.T) {
+func TestSandbox_PauseWritesRetentionWhenUpdateWins(t *testing.T) {
 	tests := []struct {
 		name         string
 		reserveValue string
@@ -450,10 +450,8 @@ func TestSandbox_PauseWritesExtraAnnotationsWhenUpdateWins(t *testing.T) {
 			pauseCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			require.NoError(t, s.Pause(pauseCtx, infra.PauseOptions{
-				Timeout: &timeout.Options{ShutdownTime: now.Add(time.Hour)},
-				ExtraAnnotations: map[string]string{
-					v1alpha1.AnnotationReservePausedSandboxDuration: tt.reserveValue,
-				},
+				Timeout:         &timeout.Options{ShutdownTime: now.Add(time.Hour)},
+				PausedRetention: &tt.reserveValue,
 			}))
 
 			var updated v1alpha1.Sandbox
@@ -478,9 +476,7 @@ func TestSandbox_PauseSkipsSideEffectsWhenLatestAlreadyPaused(t *testing.T) {
 					ShutdownTime: time.Now().Add(3 * time.Hour),
 					PauseTime:    time.Now().Add(90 * time.Minute),
 				},
-				ExtraAnnotations: map[string]string{
-					v1alpha1.AnnotationReservePausedSandboxDuration: value,
-				},
+				PausedRetention: &value,
 			},
 		},
 	}

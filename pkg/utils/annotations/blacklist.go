@@ -30,12 +30,18 @@ import (
 var BlackListPrefix = []string{agentsv1alpha1.E2BPrefix, agentsv1alpha1.InternalPrefix}
 
 // IsBlackListed checks user input and propagation to Pod templates.
-// The two exact keys remain visible under the usual E2B response rules.
+// Public metadata projections omit only prefix-reserved keys; the two exact
+// keys remain visible under the public metadata contract.
 func IsBlackListed(key string) bool {
 	switch key {
 	case agentsv1alpha1.AnnotationTokenRefreshStatus, agentsv1alpha1.AnnotationStorageAuth:
 		return true
 	}
+	return HasBlackListedPrefix(key)
+}
+
+// HasBlackListedPrefix identifies internal metadata excluded from public views.
+func HasBlackListedPrefix(key string) bool {
 	for _, prefix := range BlackListPrefix {
 		if strings.HasPrefix(key, prefix) {
 			return true

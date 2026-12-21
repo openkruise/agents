@@ -29,7 +29,7 @@ import (
 
 	"k8s.io/klog/v2"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
@@ -64,19 +64,15 @@ func (sc *Controller) ListSandboxes(r *http.Request) (web.ApiResponse[[]*models.
 
 	log.Info("will list sandboxes", "user", user.Name, "userID", user.ID, "request", request)
 
-	sandboxes, nextToken, err := sc.manager.ListSandboxes(r.Context(), infra.SelectSandboxesOptions{
-		Namespace: sc.getNamespaceOfUser(user),
-		User:      user.ID.String(),
-	}, &pagination.Paginator[infra.Sandbox]{
+	sandboxes, nextToken, err := sc.manager.ListSandboxes(r.Context(), sandboxmanager.ListSandboxesOptions{
+		Scope: infra.SelectSandboxesOptions{
+			Namespace: sc.getNamespaceOfUser(user),
+			User:      user.ID.String(),
+		},
 		Limit:     request.Limit,
 		NextToken: request.NextToken,
-		Filter:    getListFilter(request),
-		GetKey: func(sbx infra.Sandbox) string {
-			return sbx.GetAnnotations()[agentsv1alpha1.AnnotationClaimTime]
-		},
-		GetUniqueKey: func(sbx infra.Sandbox) string {
-			return sbx.GetSandboxID()
-		},
+		States:    listSandboxStates(request.States),
+		Metadata:  request.Metadata,
 	})
 	var headers map[string]string
 	if nextToken != "" {
@@ -86,14 +82,14 @@ func (sc *Controller) ListSandboxes(r *http.Request) (web.ApiResponse[[]*models.
 	}
 	if err != nil {
 		return web.ApiResponse[[]*models.Sandbox]{}, &web.ApiError{
-			Code:    http.StatusNotFound,
+			Code:    getSandboxErrorCode(err),
 			Message: fmt.Sprintf("Failed to list sandboxes: %v", err),
 		}
 	}
 
 	e2bSandboxes := make([]*models.Sandbox, 0, len(sandboxes))
 	for _, sbx := range sandboxes {
-		e2bSandboxes = append(e2bSandboxes, sc.convertToE2BSandbox(sbx, "", domain))
+		e2bSandboxes = append(e2bSandboxes, sc.convertToE2BSandbox(sbx, infra.SandboxCredentials{}, domain))
 	}
 	return web.ApiResponse[[]*models.Sandbox]{
 		Headers: headers,
@@ -152,12 +148,10 @@ func parseListSandboxesRequest(r *http.Request) (ListSandboxesRequest, *web.ApiE
 					if len(kv) == 2 {
 						key := kv[0]
 						value := kv[1]
-						for _, prefix := range BlackListPrefix {
-							if strings.HasPrefix(key, prefix) {
-								return request, &web.ApiError{
-									Code:    http.StatusBadRequest,
-									Message: fmt.Sprintf("Forbidden metadata key: %v", key),
-								}
+						if !ValidateMetadataKey(key) {
+							return request, &web.ApiError{
+								Code:    http.StatusBadRequest,
+								Message: fmt.Sprintf("Forbidden metadata key: %v", key),
 							}
 						}
 						request.Metadata[key] = value
@@ -167,12 +161,10 @@ func parseListSandboxesRequest(r *http.Request) (ListSandboxesRequest, *web.ApiE
 
 		default:
 			// metadata
-			for _, prefix := range BlackListPrefix {
-				if strings.HasPrefix(key, prefix) {
-					return request, &web.ApiError{
-						Code:    http.StatusBadRequest,
-						Message: fmt.Sprintf("Forbidden metadata key: %v", key),
-					}
+			if !ValidateMetadataKey(key) {
+				return request, &web.ApiError{
+					Code:    http.StatusBadRequest,
+					Message: fmt.Sprintf("Forbidden metadata key: %v", key),
 				}
 			}
 			request.Metadata[key] = values[0]
@@ -181,27 +173,17 @@ func parseListSandboxesRequest(r *http.Request) (ListSandboxesRequest, *web.ApiE
 	return request, nil
 }
 
-func getListFilter(request ListSandboxesRequest) func(sbx infra.Sandbox) bool {
-	if len(request.States) == 0 {
-		request.States = []string{models.SandboxStateRunning, models.SandboxStatePaused}
+func listSandboxStates(states []string) []string {
+	if len(states) == 0 {
+		return managedSandboxStates
 	}
-	return func(sbx infra.Sandbox) bool {
-		state, _ := sbx.GetState()
-		if !slices.Contains(managedSandboxStates, state) {
-			return false
+	var allowed []string
+	for _, state := range managedSandboxStates {
+		if slices.Contains(states, e2bSandboxState(state)) {
+			allowed = append(allowed, state)
 		}
-		if !slices.Contains(request.States, e2bSandboxState(state)) {
-			return false
-		}
-		if len(request.Metadata) > 0 {
-			for key, value := range request.Metadata {
-				if sbx.GetAnnotations()[key] != value {
-					return false
-				}
-			}
-		}
-		return true
 	}
+	return allowed
 }
 
 // ListSnapshots returns a list of all snapshots for the user

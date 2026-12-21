@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
@@ -33,8 +34,10 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
+	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
@@ -55,6 +58,7 @@ type ModifierFunc = claim.ModifierFunc
 type Sandbox struct {
 	*agentsv1alpha1.Sandbox
 	Cache           cache.Provider
+	infra           *Infra // bound by GetSandbox for scoped token revalidation
 	storageRegistry storages.VolumeMountProviderRegistry
 	// trafficToken holds the access token response minted for accessing this
 	// sandbox through the sandbox gateway. It is transient and per-operation: set
@@ -177,10 +181,26 @@ func (s *Sandbox) refreshFromAPIReader(ctx context.Context) error {
 	return nil
 }
 
-// Kill delegates to the neutral engine, whose DefaultDeleteSandbox hook tests
-// override to intercept deletion.
-func (s *Sandbox) Kill(ctx context.Context) error {
-	return claim.Kill(ctx, s.Cache, s.Sandbox)
+// Kill uses the pre-delete observation for best-effort route withdrawal.
+func (s *Sandbox) Kill(ctx context.Context) (*sandboxroute.Route, error) {
+	if err := claim.Kill(ctx, s.Cache, s.Sandbox); err != nil {
+		return nil, err
+	}
+	if s.ResourceVersion == "" {
+		return nil, nil
+	}
+	return &sandboxroute.Route{
+		ID: s.GetSandboxID(), Namespace: s.Namespace, Name: s.Name,
+		UID: s.UID, ResourceVersion: s.ResourceVersion, State: sandboxstate.Dead,
+	}, nil
+}
+
+// A replacement at the same location cannot serve the original request.
+func sandboxInstanceError(err error) error {
+	if apierrors.IsNotFound(err) || errors.Is(err, claim.ErrSandboxIdentityChanged) {
+		return fmt.Errorf("%w: %w", infra.ErrSandboxNotFound, err)
+	}
+	return err
 }
 
 // GetTrafficAccessToken returns the transient access token minted during claim or clone
@@ -207,8 +227,10 @@ func setTimeout(sbx *agentsv1alpha1.Sandbox, opts timeout.Options) {
 	claim.ApplyTimeout(sbx, opts)
 }
 
-func mergeExtraAnnotations(sbx *agentsv1alpha1.Sandbox, annotations map[string]string) {
-	claim.MergeExtraAnnotations(sbx, annotations)
+func setPausedRetention(sbx *agentsv1alpha1.Sandbox, value *string) {
+	if value != nil {
+		claim.MergeExtraAnnotations(sbx, map[string]string{agentsv1alpha1.AnnotationReservePausedSandboxDuration: *value})
+	}
 }
 
 func (s *Sandbox) SetTimeout(opts timeout.Options) {
@@ -240,11 +262,6 @@ func (s *Sandbox) SetPodAnnotations(annotations map[string]string) {
 	claim.SetPodAnnotations(s.Sandbox, annotations)
 }
 
-// SetImage sets the image of the first container
-func (s *Sandbox) SetImage(image string) { claim.SetImage(s.Sandbox, image) }
-
-func (s *Sandbox) GetImage() string { return claim.GetImage(s.Sandbox) }
-
 // SaveTimeoutWithPolicy updates timeout with given policy. Available timeout update policies:
 //   - Always: overwrite timeout whenever the requested value differs from current.
 //   - ExtendOnly: only extend to a later effective end time.
@@ -253,6 +270,12 @@ func (s *Sandbox) SaveTimeoutWithPolicy(ctx context.Context, opts infra.SaveTime
 	result := infra.TimeoutUpdateResult{}
 
 	updated, err := s.retryUpdate(ctx, func(sbx *agentsv1alpha1.Sandbox) (bool, error) {
+		if sandboxobservation.IsReservedFailedSandbox(sbx.Labels) {
+			return false, infra.ErrSandboxNotFound
+		}
+		if state, _ := utils.GetSandboxState(sbx); state != sandboxstate.Running {
+			return false, managererrors.NewError(managererrors.ErrorConflict, "sandbox %s is not running", sandboxid.Resolve(sbx))
+		}
 		current := timeout.GetTimeoutFromSandbox(sbx)
 		log.Info("data fetched before saving timeout", "current", current)
 
@@ -270,12 +293,12 @@ func (s *Sandbox) SaveTimeoutWithPolicy(ctx context.Context, opts infra.SaveTime
 			return false, nil
 		}
 		setTimeout(sbx, opts.Timeout)
-		mergeExtraAnnotations(sbx, opts.ExtraAnnotations)
+		setPausedRetention(sbx, opts.PausedRetention)
 		return true, nil
 	})
 	if err != nil {
 		log.Error(err, "failed to update sandbox timeout after retries")
-		return infra.TimeoutUpdateResult{}, err
+		return infra.TimeoutUpdateResult{}, sandboxInstanceError(err)
 	}
 	result.Updated = updated
 
@@ -341,7 +364,7 @@ func (s *Sandbox) Pause(ctx context.Context, opts infra.PauseOptions) (err error
 				setTimeout(sbx, *opts.Timeout)
 			}
 		}
-		mergeExtraAnnotations(sbx, opts.ExtraAnnotations)
+		setPausedRetention(sbx, opts.PausedRetention)
 		return true, nil
 	})
 	if err != nil {

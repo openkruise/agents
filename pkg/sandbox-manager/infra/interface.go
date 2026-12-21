@@ -23,7 +23,6 @@ import (
 
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/openkruise/agents/pkg/cache"
 	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
@@ -72,8 +71,8 @@ type TimeoutUpdateResult struct {
 }
 
 type PauseOptions struct {
-	Timeout          *timeout.Options
-	ExtraAnnotations map[string]string
+	Timeout         *timeout.Options
+	PausedRetention *string
 }
 
 // ResumeOptions configures a Resume operation.
@@ -104,13 +103,11 @@ type GetSandboxOptions struct {
 	SandboxID string
 }
 
-// IssueTrafficAccessTokenOptions binds issuance to the Sandbox returned by
-// the original authorized lookup. Within that lookup's namespace scope, Infra
-// verifies the same instance before and after issuance and passes each
-// observation to Validate for the Manager's policy checks.
+// IssueTrafficAccessTokenOptions provides the original lookup scope and the
+// Manager's read-only policy check. The backend verifies the bound instance
+// and calls Validate before and after issuance.
 type IssueTrafficAccessTokenOptions struct {
-	Sandbox           Sandbox
-	Namespace         string
+	Group             string
 	RequestedValidity time.Duration
 	Validate          func(Sandbox) error
 }
@@ -250,13 +247,16 @@ type Infrastructure interface {
 	HasCheckpoint(ctx context.Context, opts HasCheckpointOptions) (bool, error)
 	GetCache() cache.Provider // Get the CacheProvider for the infra
 	GetSandboxRouteSource() sandboxroute.Source
+	// SelectSandboxes returns sandboxes in the requested scope. If distinct
+	// instances in that scope share a public ID, return ErrSandboxIDAmbiguous
+	// instead of returning either instance. Check before Manager filters or
+	// paginates the results.
 	SelectSandboxes(ctx context.Context, opts SelectSandboxesOptions) ([]Sandbox, error)
 	// GetSandbox looks up a claimed sandbox. Implementations may poll or fall
 	// back while ctx is live; callers must pass a context with a deadline.
 	// A definitive miss must be reported as ErrSandboxNotFound; any other
 	// failure keeps its own error so callers can tell "absent" from "unknown".
 	GetSandbox(ctx context.Context, opts GetSandboxOptions) (Sandbox, error)
-	IssueTrafficAccessToken(ctx context.Context, opts IssueTrafficAccessTokenOptions) (TrafficAccessToken, error)
 	ListTemplates(ctx context.Context, namespace string) ([]TemplateInfo, error)
 	// GetTemplate reports ErrorNotFound only when the backend determines the template is absent.
 	GetTemplate(ctx context.Context, namespace, name string) (TemplateInfo, error)
@@ -279,61 +279,49 @@ type Infrastructure interface {
 	ListStorageClasses(ctx context.Context) (*storagev1.StorageClassList, error)
 }
 
+// Sandbox exposes reads and operations of a bound instance to Manager.
 type Sandbox interface {
-	metav1.Object                                         // For K8s object metadata access
-	Pause(ctx context.Context, opts PauseOptions) error   // Pause a Sandbox
-	Resume(ctx context.Context, opts ResumeOptions) error // Resume a paused Sandbox
-	GetIP() string
-	// GetState returns a pkg/sandboxstate value and a backend diagnostic reason.
-	GetState() (string, string)
-	// GetSandboxID returns the label-aware public Sandbox ID: the short ID from
-	// the sandbox-id label when assigned, otherwise the legacy namespace--name form.
-	GetSandboxID() string
+	// Describe returns a detached observation. Filtering and sorting only need
+	// individual fields, so they can run before building the page's results.
+	Describe() SandboxInfo
+	// Credentials reads the same observation without issuing or refreshing tokens.
+	Credentials() SandboxCredentials
+	// ClaimTimeKey returns the raw persisted claim-time string used as a
+	// pagination sort key; unlike SandboxInfo.ClaimTime, it is not parsed.
+	ClaimTimeKey() string
+	// MatchesMetadata reports whether the instance matches a metadata filter.
+	// Each backend defines matching against its persisted metadata; the
+	// OpenKruise compatibility behavior is annotation-only and treats a
+	// missing key as an empty value. This is not the same projection as
+	// SandboxInfo.Metadata.
+	MatchesMetadata(map[string]string) bool
 	GetOwner() string
-	// GetQuotaAllocationID returns the bound instance's persisted quota ID, or an empty string if absent.
+	GetGroup() string
+	GetName() string
+	GetSandboxID() string
+	// GetQuotaAllocationID returns the persisted quota ID, or an empty string if absent.
 	GetQuotaAllocationID() string
-	// GetRoute returns a route observation for the bound instance.
 	GetRoute(ctx context.Context) (sandboxroute.Route, error)
-	GetTemplate() string          // Get the template name of the Sandbox
-	GetResource() SandboxResource // Get the CPU / Memory requirements of the Sandbox
-	// GetTrafficAccessToken returns the access token minted for accessing this
-	// sandbox through the sandbox gateway. It is a transient, per-operation value
-	// carried in memory (never persisted to the CR); it is empty unless the
-	// sandbox opted into access-token issuance during claim or clone.
-	GetTrafficAccessToken() string
-	// GetTrafficAccessTokenExpiration returns the expiration time (RFC3339) of
-	// the traffic access token minted during claim or clone. Like
-	// GetTrafficAccessToken, it is a transient, per-operation value carried in
-	// memory; it is empty unless the sandbox opted into access-token issuance.
-	GetTrafficAccessTokenExpiration() string
-	SetImage(image string)
-	GetImage() string
-	SetPodLabels(labels map[string]string)
-	GetPodLabels() map[string]string
-	SetPodAnnotations(annotations map[string]string)
-	GetPodAnnotations() map[string]string
-	SetTimeout(opts timeout.Options)
-	// EnableWakeOnIngressTraffic arms the wake-on-ingress-traffic resume rule
-	// on the sandbox spec. A positive pauseTimeout becomes the rule's
-	// PauseTimeout so a traffic wake re-arms auto-pause with it; a
-	// non-positive pauseTimeout leaves PauseTimeout unset and the wake does
-	// not re-arm auto-pause.
-	EnableWakeOnIngressTraffic(pauseTimeout time.Duration)
-	// ClearWakeOnIngressTraffic removes the wake-on-ingress-traffic resume
-	// rule and prunes now-empty parent policy nodes so a pooled spec stays
-	// byte-identical to a fresh one.
-	ClearWakeOnIngressTraffic()
+	GetState() (string, string)
+	RequiresTrafficAccessToken() bool
+	// IssueTrafficAccessToken issues a token for the bound instance. OpenKruise
+	// requires a handle returned by Infrastructure.GetSandbox with the original
+	// lookup scope passed in opts.Group, including when that scope is empty.
+	IssueTrafficAccessToken(ctx context.Context, opts IssueTrafficAccessTokenOptions) (TrafficAccessToken, error)
+	Pause(ctx context.Context, opts PauseOptions) error
+	// Resume leaves the handle bound to the observation that confirmed success,
+	// including when the instance was already resumed. Describe and Credentials
+	// both read that observation.
+	Resume(ctx context.Context, opts ResumeOptions) error
+	// SaveTimeoutWithPolicy only updates a running instance, including on retries.
+	// On success, Describe and Credentials read the same observation: the write
+	// result, or the observation used to decide that no update was needed.
 	SaveTimeoutWithPolicy(ctx context.Context, opts SaveTimeoutOptions, policy timeout.UpdatePolicy) (TimeoutUpdateResult, error)
-	GetTimeout() timeout.Options
-	GetClaimTime() (time.Time, error)
-	Kill(ctx context.Context) error                                    // Delete the Sandbox resource
-	CSIMount(ctx context.Context, driver string, request string) error // request is string config for csi.NodePublishVolumeRequest
+	// Kill returns an optional versioned route withdrawal after an accepted deletion.
+	Kill(ctx context.Context) (*sandboxroute.Route, error)
 	CreateCheckpoint(ctx context.Context, opts CreateCheckpointOptions) (string, error)
-	// CreateNetworkPolicy completes network policy installation for a new sandbox.
 	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
-	// UpdateNetworkPolicy replaces destination lists and updates header rules when supplied.
 	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
-	// SelectNetworkPolicy returns the sandbox's current outbound destinations.
 	SelectNetworkPolicy(ctx context.Context) (*SandboxNetworkConfig, error)
 }
 

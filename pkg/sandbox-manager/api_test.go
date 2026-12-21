@@ -83,6 +83,14 @@ func GetSbsOwnerReference() []metav1.OwnerReference {
 	return []metav1.OwnerReference{*metav1.NewControllerRef(sbs, agentsv1alpha1.SandboxSetControllerKind)}
 }
 
+func readSandboxForView(t *testing.T, client ctrlclient.Client, view *SandboxView) *agentsv1alpha1.Sandbox {
+	t.Helper()
+	var stored agentsv1alpha1.Sandbox
+	key := ctrlclient.ObjectKey{Namespace: view.GetGroup(), Name: view.GetName()}
+	require.NoError(t, client.Get(t.Context(), key, &stored), "read Sandbox %s", key)
+	return &stored
+}
+
 func getSandboxForApiTest(name string, mutators ...func(*agentsv1alpha1.Sandbox)) *agentsv1alpha1.Sandbox {
 	sbx := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
@@ -243,7 +251,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		templateLookupErr error
 		expectError       string
 		expectedErrorCode errors.ErrorCode
-		postCheck         func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx infra.Sandbox)
+		postCheck         func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx *SandboxView)
 		errorCheck        func(t *testing.T, client ctrlclient.Client)
 	}{
 		{
@@ -296,8 +304,8 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			templateSetup: map[string]int{
 				"exist-1": 1,
 			},
-			postCheck: func(t *testing.T, _ *SandboxManager, _ ctrlclient.Client, sbx infra.Sandbox) {
-				opts := sbx.GetTimeout()
+			postCheck: func(t *testing.T, _ *SandboxManager, _ ctrlclient.Client, sbx *SandboxView) {
+				opts := sbx.Info()
 				assert.WithinDuration(t, time.Now().Add(time.Minute), opts.PauseTime, 2*time.Second)
 				assert.Equal(t, 10*time.Minute, opts.ShutdownTime.Sub(opts.PauseTime))
 			},
@@ -327,8 +335,9 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			templateSetup: map[string]int{
 				"exist-1": 1,
 			},
-			postCheck: func(t *testing.T, _ *SandboxManager, _ ctrlclient.Client, sbx infra.Sandbox) {
-				assert.Equal(t, "new-image", sbx.GetImage())
+			postCheck: func(t *testing.T, _ *SandboxManager, client ctrlclient.Client, sbx *SandboxView) {
+				persisted := readSandboxForView(t, client, sbx)
+				assert.Equal(t, "new-image", persisted.Spec.Template.Spec.Containers[0].Image)
 			},
 		},
 		{
@@ -363,8 +372,9 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			templateSetup: map[string]int{
 				"exist-1": 1,
 			},
-			postCheck: func(t *testing.T, _ *SandboxManager, _ ctrlclient.Client, sbx infra.Sandbox) {
-				labels := sbx.GetPodLabels()
+			postCheck: func(t *testing.T, _ *SandboxManager, client ctrlclient.Client, sbx *SandboxView) {
+				persisted := readSandboxForView(t, client, sbx)
+				labels := persisted.Spec.Template.Labels
 				assert.Equal(t, "test-app", labels["app"], "pod label app should be set via MergePodLabels")
 				assert.Equal(t, "prod", labels["env"], "pod label env should be set via MergePodLabels")
 			},
@@ -376,12 +386,11 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				Template: "legacy-pool",
 			},
 			templateSetup: map[string]int{"legacy-pool": 1},
-			postCheck: func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx infra.Sandbox) {
-				legacyID := sandboxid.Legacy(sbx.GetNamespace(), sbx.GetName())
+			postCheck: func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx *SandboxView) {
+				legacyID := sandboxid.Legacy(sbx.GetGroup(), sbx.GetName())
 				assert.Equal(t, legacyID, sbx.GetSandboxID())
-				assert.Empty(t, sbx.GetLabels()[agentsv1alpha1.LabelSandboxID])
-				persisted := &agentsv1alpha1.Sandbox{}
-				require.NoError(t, client.Get(t.Context(), types.NamespacedName{Namespace: sbx.GetNamespace(), Name: sbx.GetName()}, persisted))
+
+				persisted := readSandboxForView(t, client, sbx)
 				assert.Empty(t, persisted.Labels[agentsv1alpha1.LabelSandboxID])
 			},
 		},
@@ -395,11 +404,10 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			prepareSandbox: func(sandbox *agentsv1alpha1.Sandbox) {
 				sandbox.Labels[agentsv1alpha1.LabelSandboxID] = "existing-short-id"
 			},
-			postCheck: func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx infra.Sandbox) {
-				legacyID := sandboxid.Legacy(sbx.GetNamespace(), sbx.GetName())
+			postCheck: func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx *SandboxView) {
+				legacyID := sandboxid.Legacy(sbx.GetGroup(), sbx.GetName())
 				assert.Equal(t, legacyID, sbx.GetSandboxID())
-				persisted := &agentsv1alpha1.Sandbox{}
-				require.NoError(t, client.Get(t.Context(), types.NamespacedName{Namespace: sbx.GetNamespace(), Name: sbx.GetName()}, persisted))
+				persisted := readSandboxForView(t, client, sbx)
 				assert.Empty(t, persisted.Labels[agentsv1alpha1.LabelSandboxID])
 				route, ok := manager.proxy.LoadRoute(legacyID)
 				require.True(t, ok)
@@ -424,22 +432,21 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				sandbox.UID = types.UID("123e4567-e89b-12d3-a456-426614174000")
 				sandbox.Labels[agentsv1alpha1.LabelSandboxID] = "caller-supplied-id"
 			},
-			postCheck: func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx infra.Sandbox) {
+			postCheck: func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx *SandboxView) {
 				expectedID := "claim-aaaaaaaaaaaac"
-				assert.Equal(t, expectedID, sbx.GetLabels()[agentsv1alpha1.LabelSandboxID])
-				assert.Equal(t, "requested", sbx.GetLabels()["test.example/label"])
+
+				assert.Equal(t, "requested", sbx.Info().Metadata["test.example/label"])
 				assert.Equal(t, expectedID, sbx.GetSandboxID())
 
-				persisted := &agentsv1alpha1.Sandbox{}
-				require.NoError(t, client.Get(t.Context(), types.NamespacedName{Namespace: sbx.GetNamespace(), Name: sbx.GetName()}, persisted))
+				persisted := readSandboxForView(t, client, sbx)
 				assert.Equal(t, expectedID, persisted.Labels[agentsv1alpha1.LabelSandboxID])
 				assert.Equal(t, "requested", persisted.Labels["test.example/label"])
 
 				route, ok := manager.proxy.LoadRoute(expectedID)
 				require.True(t, ok)
 				assert.Equal(t, expectedID, route.ID)
-				assert.Equal(t, sbx.GetUID(), route.UID)
-				legacyID := sandboxid.Legacy(sbx.GetNamespace(), sbx.GetName())
+				assert.Equal(t, persisted.UID, route.UID)
+				legacyID := sandboxid.Legacy(sbx.GetGroup(), sbx.GetName())
 				_, legacyPresent := manager.proxy.LoadRoute(legacyID)
 				assert.False(t, legacyPresent)
 				_, callerIDPresent := manager.proxy.LoadRoute("caller-supplied-id")
@@ -596,7 +603,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				infraInstance.Cache = &erroringTemplateLookupCache{Provider: original, err: tt.templateLookupErr}
 				t.Cleanup(func() { infraInstance.Cache = original })
 			}
-			var claimed infra.Sandbox
+			var claimed *SandboxView
 			var claimErr error
 			namespace := tt.opts.Namespace
 			if namespace == "" {
@@ -693,10 +700,13 @@ func TestSandboxManager_NamespaceAwareSandboxOptions(t *testing.T) {
 	sandboxes := []*agentsv1alpha1.Sandbox{
 		{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:        "sandbox-a",
-				Namespace:   "team-a",
-				Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: testUser},
-				Labels:      map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
+				Name:      "sandbox-a",
+				Namespace: "team-a",
+				Annotations: map[string]string{
+					agentsv1alpha1.AnnotationOwner:     testUser,
+					agentsv1alpha1.AnnotationClaimTime: "2026-01-01T00:00:00Z",
+				},
+				Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
 			},
 			Status: agentsv1alpha1.SandboxStatus{
 				Phase:      agentsv1alpha1.SandboxRunning,
@@ -706,10 +716,13 @@ func TestSandboxManager_NamespaceAwareSandboxOptions(t *testing.T) {
 		},
 		{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:        "sandbox-b",
-				Namespace:   "team-b",
-				Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: testUser},
-				Labels:      map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
+				Name:      "sandbox-b",
+				Namespace: "team-b",
+				Annotations: map[string]string{
+					agentsv1alpha1.AnnotationOwner:     testUser,
+					agentsv1alpha1.AnnotationClaimTime: "2026-01-01T00:00:00Z",
+				},
+				Labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
 			},
 			Status: agentsv1alpha1.SandboxStatus{
 				Phase:      agentsv1alpha1.SandboxRunning,
@@ -722,21 +735,20 @@ func TestSandboxManager_NamespaceAwareSandboxOptions(t *testing.T) {
 		CreateSandboxWithStatus(t, client, sbx)
 	}
 
-	list, _, err := manager.ListSandboxes(t.Context(), infra.SelectSandboxesOptions{
-		Namespace: "team-a",
-		User:      testUser,
-	}, nil)
+	list, _, err := manager.ListSandboxes(t.Context(), ListSandboxesOptions{
+		Scope: infra.SelectSandboxesOptions{Namespace: "team-a", User: testUser},
+	})
 	require.NoError(t, err)
 	require.Len(t, list, 1)
-	assert.Equal(t, "team-a", list[0].GetNamespace())
-	assert.Equal(t, "sandbox-a", list[0].GetName())
+	assert.Equal(t, "team-a", list[0].Group)
+	assert.Equal(t, "sandbox-a", list[0].Name)
 
 	got, err := manager.GetSandbox(t.Context(), testUser, []string{sandboxstate.Running, sandboxstate.Paused}, infra.GetSandboxOptions{
 		Namespace: "team-b",
 		SandboxID: sandboxid.Resolve(sandboxes[1]),
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "team-b", got.GetNamespace())
+	assert.Equal(t, "team-b", got.GetGroup())
 	assert.Equal(t, "sandbox-b", got.GetName())
 
 	getCtx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
@@ -750,6 +762,33 @@ func TestSandboxManager_NamespaceAwareSandboxOptions(t *testing.T) {
 	// must classify as NotFound rather than as an inconclusive lookup that only
 	// exhausted the bounded propagation wait.
 	assert.Equal(t, errors.ErrorNotFound, errors.GetErrCode(err))
+}
+
+func TestSandboxViewKeepsOneObservation(t *testing.T) {
+	manager := &SandboxManager{}
+	backend := sandboxcr.AsSandbox(getSandboxForApiTest("view", func(sbx *agentsv1alpha1.Sandbox) {
+		sbx.Annotations["app"] = "original"
+		sbx.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken] = "authorized"
+		sbx.Labels[agentsv1alpha1.LabelSandboxClaimMethod] = "original"
+	}), nil)
+	view := manager.wrapSandboxView(backend)
+
+	// Both the backend handle and an API-owned copy may change after the view
+	// was captured, without changing the observations behind that authority.
+	backend.Annotations["app"] = "replaced"
+	backend.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken] = "changed"
+	backend.Labels[agentsv1alpha1.LabelSandboxClaimMethod] = "replaced"
+	copy := view.Info()
+	copy.Metadata["app"] = "changed"
+	copy.OpenKruise.ClaimMethod = "changed"
+
+	info := view.Info()
+	assert.Equal(t, "original", info.Metadata["app"])
+	assert.Equal(t, "authorized", view.Credentials().RuntimeAccessToken)
+	assert.NotContains(t, info.Metadata, agentsv1alpha1.AnnotationRuntimeAccessToken)
+	assert.Equal(t, "original", info.OpenKruise.ClaimMethod)
+	_, err := (&SandboxManager{}).sandboxHandle(view)
+	require.Error(t, err)
 }
 
 func TestSandboxManager_GetSandbox(t *testing.T) {
@@ -1039,7 +1078,7 @@ func TestSandboxManager_GetSandboxExpectedStates(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.injectCacheErr != nil {
-				infraInstance, ok := manager.GetInfra().(*sandboxcr.Infra)
+				infraInstance, ok := manager.infra.(*sandboxcr.Infra)
 				require.True(t, ok)
 				original := infraInstance.Cache
 				infraInstance.Cache = &erroringClaimedSandboxCache{Provider: original, err: tt.injectCacheErr}
@@ -1126,7 +1165,7 @@ func TestSandboxManager_PauseSandbox(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			manager, client := setupTestManager(t)
-			mgr := manager.GetInfra().GetCache().(*cachetest.Cache).GetMockManager()
+			mgr := manager.infra.(*sandboxcr.Infra).Cache.(*cachetest.Cache).GetMockManager()
 
 			sandbox := getSandboxForApiTest(tt.name)
 			tt.initSandbox(sandbox)
@@ -1257,7 +1296,7 @@ func TestSandboxManager_ResumeSandbox(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			manager, client := setupTestManager(t)
-			mgr := manager.GetInfra().GetCache().(*cachetest.Cache).GetMockManager()
+			mgr := manager.infra.(*sandboxcr.Infra).Cache.(*cachetest.Cache).GetMockManager()
 
 			sandbox := getSandboxForApiTest(tt.name)
 			tt.initSandbox(sandbox)
@@ -1274,7 +1313,7 @@ func TestSandboxManager_ResumeSandbox(t *testing.T) {
 			}
 
 			// Set initial route in proxy
-			initialRoute, err := sbx.GetRoute(t.Context())
+			initialRoute, err := sbx.handle.GetRoute(t.Context())
 			require.NoError(t, err)
 			manager.proxy.SetRoute(initialRoute)
 
@@ -1301,7 +1340,7 @@ func TestSandboxManager_ResumeSandbox(t *testing.T) {
 				})
 			}
 
-			err = manager.ResumeSandbox(t.Context(), sbx, infra.ResumeOptions{})
+			_, err = manager.ResumeSandbox(t.Context(), sbx, infra.ResumeOptions{})
 
 			if tt.expectError {
 				assert.Error(t, err)
@@ -1345,7 +1384,7 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 		preexistingSandboxName string
 		expectError            string
 		expectedErrorCode      errors.ErrorCode
-		postCheck              func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx infra.Sandbox)
+		postCheck              func(t *testing.T, manager *SandboxManager, sbx *SandboxView, persisted *agentsv1alpha1.Sandbox)
 		errorCheck             func(t *testing.T, client ctrlclient.Client)
 		useSynctest            bool
 	}{
@@ -1363,19 +1402,15 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 			sbxOverride:    sbxOverride{Name: "test-sandbox-clone-success"},
 			createdUID:     types.UID("123e4567-e89b-12d3-a456-426614174001"),
 			setupResources: true,
-			postCheck: func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx infra.Sandbox) {
+			postCheck: func(t *testing.T, manager *SandboxManager, sbx *SandboxView, persisted *agentsv1alpha1.Sandbox) {
 				expectedID := "clone-aaaaaaaaaaaac"
-				assert.Equal(t, expectedID, sbx.GetLabels()[agentsv1alpha1.LabelSandboxID])
 				assert.Equal(t, expectedID, sbx.GetSandboxID())
-
-				persisted := &agentsv1alpha1.Sandbox{}
-				require.NoError(t, client.Get(t.Context(), types.NamespacedName{Namespace: sbx.GetNamespace(), Name: sbx.GetName()}, persisted))
 				assert.Equal(t, expectedID, persisted.Labels[agentsv1alpha1.LabelSandboxID])
 				route, ok := manager.proxy.LoadRoute(expectedID)
 				require.True(t, ok)
 				assert.Equal(t, expectedID, route.ID)
-				assert.Equal(t, sbx.GetUID(), route.UID)
-				_, legacyPresent := manager.proxy.LoadRoute(sandboxid.Legacy(sbx.GetNamespace(), sbx.GetName()))
+				assert.Equal(t, persisted.UID, route.UID)
+				_, legacyPresent := manager.proxy.LoadRoute(sandboxid.Legacy(sbx.GetGroup(), sbx.GetName()))
 				assert.False(t, legacyPresent)
 			},
 		},
@@ -1536,7 +1571,7 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 			// Call CloneSandbox
 			claimBefore := resultCounterSum(t, sandboxClaimTotal, "default", "success") + resultCounterSum(t, sandboxClaimTotal, "", "failure") + resultCounterSum(t, sandboxClaimTotal, "default", "failure")
 			creationBefore := resultCounterSum(t, sandboxCreateTotal, "default", "success")
-			var sbx infra.Sandbox
+			var sbx *SandboxView
 			var err error
 			if tt.useSynctest {
 				synctest.Test(t, func(t *testing.T) {
@@ -1563,11 +1598,12 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				require.NotNil(t, sbx)
-				assert.Equal(t, user, sbx.GetAnnotations()[agentsv1alpha1.AnnotationOwner])
-				assert.Equal(t, checkpointID, sbx.GetLabels()[agentsv1alpha1.LabelSandboxTemplate])
-				assert.Equal(t, "true", sbx.GetLabels()[agentsv1alpha1.LabelSandboxIsClaimed])
+				persisted := readSandboxForView(t, client, sbx)
+				assert.Equal(t, user, persisted.Annotations[agentsv1alpha1.AnnotationOwner])
+				assert.Equal(t, checkpointID, persisted.Labels[agentsv1alpha1.LabelSandboxTemplate])
+				assert.Equal(t, "true", persisted.Labels[agentsv1alpha1.LabelSandboxIsClaimed])
 				if tt.postCheck != nil {
-					tt.postCheck(t, manager, client, sbx)
+					tt.postCheck(t, manager, sbx, persisted)
 				}
 			}
 		})
@@ -1659,19 +1695,79 @@ func TestSandboxManager_GetOwnerOfSandbox(t *testing.T) {
 	}
 }
 
+type failingSandboxList struct {
+	infra.Infrastructure
+	err error
+}
+
+func (f failingSandboxList) SelectSandboxes(context.Context, infra.SelectSandboxesOptions) ([]infra.Sandbox, error) {
+	return nil, f.err
+}
+
+func TestSandboxManager_ListErrorDisclosure(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cause       error
+		wantCode    errors.ErrorCode
+		wantDetails bool
+	}{
+		{name: "read failed", cause: context.DeadlineExceeded, wantCode: errors.ErrorNotFound, wantDetails: true},
+		{name: "identity conflict", cause: fmt.Errorf("internal candidate: %w", infra.ErrSandboxIDAmbiguous), wantCode: errors.ErrorInternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := SandboxManager{infra: failingSandboxList{err: tc.cause}}
+			_, _, err := m.ListSandboxes(t.Context(), ListSandboxesOptions{})
+			require.ErrorIs(t, err, tc.cause)
+			assert.Equal(t, tc.wantCode, errors.GetErrCode(err))
+			assert.Equal(t, tc.wantDetails, strings.Contains(err.Error(), tc.cause.Error()))
+		})
+	}
+}
+
+type observedSandboxList struct {
+	infra.Infrastructure
+	described *[]string
+}
+
+func (l observedSandboxList) SelectSandboxes(ctx context.Context, opts infra.SelectSandboxesOptions) ([]infra.Sandbox, error) {
+	items, err := l.Infrastructure.SelectSandboxes(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	for i, item := range items {
+		items[i] = sandboxListObservation{Sandbox: item, described: l.described}
+	}
+	return items, nil
+}
+
+type sandboxListObservation struct {
+	infra.Sandbox
+	described *[]string
+}
+
+func (s sandboxListObservation) Describe() infra.SandboxInfo {
+	*s.described = append(*s.described, s.GetName())
+	return s.Sandbox.Describe()
+}
+
+func (sandboxListObservation) Credentials() infra.SandboxCredentials {
+	panic("listing must not read sandbox credentials")
+}
+
 func TestSandboxManager_ListSandboxes(t *testing.T) {
 	testutils.InitLogOutput()
 	manager, client := setupTestManager(t)
 
-	// Create 4 sandboxes with names that sort alphabetically
-	sandboxNames := []string{"aaa-sandbox", "bbb-sandbox", "ccc-sandbox", "ddd-sandbox"}
-	for _, name := range sandboxNames {
+	const firstKey = "2026-01-01T00:00:00Z"
+	const laterKey = "2026-01-02T00:00:00Z"
+	for name, key := range map[string]string{"aaa-sandbox": laterKey, "bbb-sandbox": firstKey, "ccc-sandbox": firstKey, "no-key": ""} {
 		sbx := &agentsv1alpha1.Sandbox{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
 				Namespace: "default",
 				Annotations: map[string]string{
-					agentsv1alpha1.AnnotationOwner: testUser,
+					agentsv1alpha1.AnnotationOwner:     testUser,
+					agentsv1alpha1.AnnotationClaimTime: key,
 				},
 				Labels: map[string]string{
 					agentsv1alpha1.LabelSandboxIsClaimed: "true",
@@ -1694,37 +1790,45 @@ func TestSandboxManager_ListSandboxes(t *testing.T) {
 		CreateSandboxWithStatus(t, client, sbx)
 	}
 
-	t.Run("without paginator", func(t *testing.T) {
-		sandboxes, nextToken, err := manager.ListSandboxes(t.Context(), infra.SelectSandboxesOptions{User: testUser}, nil)
-
-		assert.NoError(t, err)
-		assert.Empty(t, nextToken, "nextToken should be empty when paginator is nil")
-		assert.Len(t, sandboxes, len(sandboxNames), "should return all sandboxes")
+	var described []string
+	manager.infra = observedSandboxList{Infrastructure: manager.infra, described: &described}
+	scope := infra.SelectSandboxesOptions{User: testUser}
+	t.Run("unlimited with fixed ordering", func(t *testing.T) {
+		page, nextToken, err := manager.ListSandboxes(t.Context(), ListSandboxesOptions{Scope: scope})
+		require.NoError(t, err)
+		require.Empty(t, nextToken)
+		require.Len(t, page, 3)
+		assert.Equal(t, []string{"bbb-sandbox", "ccc-sandbox", "aaa-sandbox"}, described)
 	})
 
-	t.Run("with paginator", func(t *testing.T) {
-		paginator := &pagination.Paginator[infra.Sandbox]{
-			Limit: 2, // Limit to 2 items per page, so 4 sandboxes will produce nextToken
-			GetKey: func(sbx infra.Sandbox) string {
-				return sbx.GetName()
-			},
-			Filter: func(sbx infra.Sandbox) bool {
-				return true
-			},
-		}
+	t.Run("stable cursor projects only the current page", func(t *testing.T) {
+		described = nil
+		page, nextToken, err := manager.ListSandboxes(t.Context(), ListSandboxesOptions{Scope: scope, Limit: 1})
 
-		sandboxes, nextToken, err := manager.ListSandboxes(t.Context(), infra.SelectSandboxesOptions{User: testUser}, paginator)
+		require.NoError(t, err)
+		require.Len(t, page, 1)
+		assert.Equal(t, "bbb-sandbox", page[0].Name)
+		assert.Equal(t, []string{"bbb-sandbox"}, described)
+		require.True(t, pagination.ValidStableToken(nextToken))
+		described = nil
+		page, nextToken, err = manager.ListSandboxes(t.Context(), ListSandboxesOptions{Scope: scope, Limit: 2, NextToken: nextToken})
 
-		assert.NoError(t, err)
-		assert.Len(t, sandboxes, 2, "should return limited number of sandboxes")
-		assert.NotEmpty(t, nextToken, "nextToken should not be empty when there are more items")
+		require.NoError(t, err)
+		require.Len(t, page, 2)
+		assert.Equal(t, "ccc-sandbox", page[0].Name)
+		assert.Equal(t, "aaa-sandbox", page[1].Name)
+		assert.Empty(t, nextToken)
+		assert.Equal(t, []string{"ccc-sandbox", "aaa-sandbox"}, described)
+	})
 
-		// Verify sandboxes are sorted by name
-		assert.Equal(t, "aaa-sandbox", sandboxes[0].GetName(), "first sandbox should be aaa-sandbox")
-		assert.Equal(t, "bbb-sandbox", sandboxes[1].GetName(), "second sandbox should be bbb-sandbox")
-
-		// Verify nextToken is the key of the last item
-		assert.Equal(t, "bbb-sandbox", nextToken, "nextToken should be the name of the last returned sandbox")
+	t.Run("legacy timestamp cursor skips all entries at that time", func(t *testing.T) {
+		described = nil
+		page, nextToken, err := manager.ListSandboxes(t.Context(), ListSandboxesOptions{Scope: scope, Limit: 2, NextToken: firstKey})
+		require.NoError(t, err)
+		require.Len(t, page, 1)
+		assert.Equal(t, "aaa-sandbox", page[0].Name)
+		assert.Empty(t, nextToken)
+		assert.Equal(t, []string{"aaa-sandbox"}, described)
 	})
 }
 
@@ -1820,7 +1924,7 @@ func TestSandboxManager_DeleteSandbox(t *testing.T) {
 			}
 
 			// Set initial route
-			initialRoute, err := sbx.GetRoute(t.Context())
+			initialRoute, err := sbx.handle.GetRoute(t.Context())
 			require.NoError(t, err)
 			manager.proxy.SetRoute(initialRoute)
 
@@ -2318,16 +2422,17 @@ func TestSandboxManager_deleteRouteAndSync(t *testing.T) {
 			require.NoError(t, err)
 
 			if tt.setRouteInProxy {
-				initialRoute, err := sbx.GetRoute(t.Context())
+				initialRoute, err := sbx.handle.GetRoute(t.Context())
 				require.NoError(t, err)
 				manager.proxy.SetRoute(initialRoute)
 				_, ok := manager.proxy.LoadRoute(sbx.GetSandboxID())
 				require.True(t, ok, "route should exist before deleteRouteAndSync")
 			}
 
-			assert.NotPanics(t, func() {
-				manager.deleteRouteAndSync(t.Context(), sbx)
-			})
+			deletion, err := sbx.handle.Kill(t.Context())
+			require.NoError(t, err)
+			require.NotNil(t, deletion)
+			manager.deleteRouteAndSync(t.Context(), *deletion)
 
 			_, ok := manager.proxy.LoadRoute(sbx.GetSandboxID())
 			assert.False(t, ok, "route should not exist after deleteRouteAndSync")
@@ -2357,30 +2462,148 @@ func (f *fakeManagerQuota) Cleanup(_ context.Context, _ string) error {
 	return nil
 }
 
-type failedNetworkPolicySandbox struct{ infra.Sandbox }
+// Return the observation from the create write while the informer already
+// holds a newer status. Policy installation reads the real Sandbox backend.
+type createdSandboxInfra struct {
+	infra.Infrastructure
+	created infra.Sandbox
+}
 
-func (failedNetworkPolicySandbox) CreateNetworkPolicy(context.Context, infra.SandboxNetworkConfig) error {
-	return fmt.Errorf("policy write failed")
+func (createdSandboxInfra) HasTemplate(context.Context, infra.HasTemplateOptions) (bool, error) {
+	return true, nil
+}
+
+func (i createdSandboxInfra) ClaimSandbox(context.Context, infra.ClaimSandboxOptions) (infra.Sandbox, infra.ClaimMetrics, error) {
+	return i.created, infra.ClaimMetrics{}, nil
+}
+
+func (i createdSandboxInfra) CloneSandbox(context.Context, infra.CloneSandboxOptions) (infra.Sandbox, infra.CloneMetrics, error) {
+	return i.created, infra.CloneMetrics{}, nil
+}
+
+func TestCreateViewMatchesRouteAfterNetworkRefresh(t *testing.T) {
+	for _, operation := range []string{"claim", "clone"} {
+		t.Run(operation, func(t *testing.T) {
+			manager, client := setupTestManager(t)
+			sbx := getSandboxForApiTest(operation)
+			CreateSandboxWithStatus(t, client, sbx)
+			created := sandboxcr.AsSandbox(sbx.DeepCopy(), manager.infra.(*sandboxcr.Infra).Cache)
+			manager.infra = createdSandboxInfra{Infrastructure: manager.infra, created: created}
+			sbx.Status.PodInfo.PodIP = "10.0.0.42"
+			require.NoError(t, client.Status().Update(t.Context(), sbx))
+
+			network := &infra.SandboxNetworkConfig{AllowOut: []string{"example.org"}}
+			var view *SandboxView
+			var err error
+			if operation == "claim" {
+				view, err = manager.ClaimSandbox(t.Context(), ClaimSandboxOptions{Infra: infra.ClaimSandboxOptions{User: testUser, Network: network}})
+			} else {
+				view, err = manager.CloneSandbox(t.Context(), CloneSandboxOptions{Infra: infra.CloneSandboxOptions{User: testUser, Network: network}})
+			}
+			require.NoError(t, err)
+			route, ok := manager.proxy.LoadRoute(view.GetSandboxID())
+			require.True(t, ok)
+			require.Equal(t, sbx.ResourceVersion, route.ResourceVersion)
+			require.Equal(t, sbx.Status.PodInfo.PodIP, route.IP)
+			require.Equal(t, route.IP, view.Info().IP)
+		})
+	}
+}
+
+type failedNetworkPolicySandbox struct {
+	infra.Sandbox
+	installErr error
+}
+
+func (s failedNetworkPolicySandbox) CreateNetworkPolicy(context.Context, infra.SandboxNetworkConfig) error {
+	return s.installErr
+}
+
+func (failedNetworkPolicySandbox) Describe() infra.SandboxInfo {
+	panic("failed creation must not capture a view")
+}
+
+func (failedNetworkPolicySandbox) Credentials() infra.SandboxCredentials {
+	panic("failed creation must not read credentials")
 }
 
 func TestNetworkPolicyFailureDeletesSandboxAndReleasesQuota(t *testing.T) {
-	mgr, client := setupTestManager(t)
-	q := &fakeManagerQuota{}
-	mgr.quota = q
-	sbx := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-		Namespace: "default", Name: "policy-failure", UID: "policy-failure-uid",
-		Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: "owner", agentsv1alpha1.AnnotationLock: "reserved"},
-	}}
-	require.NoError(t, client.Create(t.Context(), sbx))
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	err := mgr.installNetworkPolicy(ctx, DeleteSandboxOptions{
-		Sandbox: failedNetworkPolicySandbox{sandboxcr.AsSandbox(sbx, mgr.infra.GetCache())}, User: "owner",
-		Quota: &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{{Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeRunning, Limit: 1}}},
-	}, &infra.SandboxNetworkConfig{})
-	require.ErrorContains(t, err, "policy write failed; clean up sandbox: true")
-	require.True(t, apierrors.IsNotFound(client.Get(t.Context(), ctrlclient.ObjectKeyFromObject(sbx), sbx)))
-	require.Equal(t, quota.ReleaseRequest{User: "owner", LockString: "reserved"}, q.lastRelease)
+	for _, tc := range []struct {
+		name, operation string
+		noWithdrawal    bool
+		rejectDelete    bool
+	}{
+		{name: "claim withdraws route", operation: "claim"},
+		{name: "clone releases quota without withdrawal", operation: "clone", noWithdrawal: true},
+		{name: "clone with rejected delete retains route and quota", operation: "clone", rejectDelete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, client := setupTestManager(t)
+			q := &fakeManagerQuota{}
+			mgr.quota = q
+			sbx := getSandboxForApiTest("policy-failure", func(s *agentsv1alpha1.Sandbox) {
+				s.Annotations[agentsv1alpha1.AnnotationLock] = "reserved"
+			})
+			CreateSandboxWithStatus(t, client, sbx)
+			provider := mgr.infra.(*sandboxcr.Infra).Cache
+			bound := sbx.DeepCopy()
+			if tc.noWithdrawal {
+				bound.ResourceVersion = ""
+			}
+			deleteCalls := 0
+			wrapped := interceptor.NewClient(client.(ctrlclient.WithWatch), interceptor.Funcs{
+				Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+					deleteCalls++
+					require.NoError(t, ctx.Err(), "cleanup should outlive the canceled request")
+					deadline, ok := ctx.Deadline()
+					require.True(t, ok)
+					require.LessOrEqual(t, time.Until(deadline), 30*time.Second)
+					if tc.rejectDelete {
+						return assert.AnError
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+			if !tc.noWithdrawal {
+				route, err := sandboxcr.AsSandbox(sbx, provider).GetRoute(t.Context())
+				require.NoError(t, err)
+				mgr.proxy.SetRoute(route)
+			}
+			installErr := fmt.Errorf("policy write failed")
+			sandbox := failedNetworkPolicySandbox{sandboxcr.AsSandbox(bound, deleteTestCache{Provider: provider, client: wrapped}), installErr}
+			mgr.infra = createdSandboxInfra{Infrastructure: mgr.infra, created: sandbox}
+			spec := &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{{Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeRunning, Limit: 1}}}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			network := &infra.SandboxNetworkConfig{}
+			var view *SandboxView
+			var err error
+			if tc.operation == "claim" {
+				view, err = mgr.ClaimSandbox(ctx, ClaimSandboxOptions{Infra: infra.ClaimSandboxOptions{User: testUser, Network: network}, Quota: spec})
+			} else {
+				view, err = mgr.CloneSandbox(ctx, CloneSandboxOptions{Infra: infra.CloneSandboxOptions{User: testUser, Network: network}, Quota: spec})
+			}
+			require.Nil(t, view)
+			require.ErrorIs(t, err, installErr)
+			require.Equal(t, errors.ErrorInternal, errors.GetErrCode(err))
+			var networkErr *errors.SandboxNetworkInstallError
+			require.ErrorAs(t, err, &networkErr)
+			require.Equal(t, sbx.Namespace, networkErr.Group)
+			require.Equal(t, sbx.Name, networkErr.Name)
+			require.ErrorContains(t, err, fmt.Sprintf("policy write failed; clean up sandbox: %t", !tc.rejectDelete))
+			require.Equal(t, 1, deleteCalls)
+			_, routePresent := mgr.proxy.LoadRoute(sandboxid.Resolve(sbx))
+			require.Equal(t, tc.rejectDelete, routePresent)
+			getErr := client.Get(t.Context(), ctrlclient.ObjectKeyFromObject(sbx), &agentsv1alpha1.Sandbox{})
+			if tc.rejectDelete {
+				require.NoError(t, getErr)
+				require.Empty(t, q.lastRelease)
+			} else {
+				require.True(t, apierrors.IsNotFound(getErr), "sandbox lookup after cleanup: %v", getErr)
+				require.Equal(t, quota.ReleaseRequest{User: testUser, LockString: "reserved"}, q.lastRelease)
+			}
+		})
+	}
 }
 
 func TestSandboxManagerQuotaAdmission(t *testing.T) {
@@ -2446,7 +2669,7 @@ func TestSandboxManagerReleaseQuotaAfterDelete(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	initialRoute, err := sbx.GetRoute(t.Context())
+	initialRoute, err := sbx.handle.GetRoute(t.Context())
 	require.NoError(t, err)
 	manager.proxy.SetRoute(initialRoute)
 
@@ -2486,11 +2709,7 @@ func TestSandboxManagerReleaseQuotaAfterDeleteGuards(t *testing.T) {
 				}
 			})
 
-			manager.releaseQuotaAfterDelete(t.Context(), DeleteSandboxOptions{
-				Sandbox: sandboxcr.AsSandbox(sandbox, nil),
-				User:    testUser,
-				Quota:   limitedSpec,
-			})
+			manager.releaseQuotaAfterDelete(t.Context(), sandboxcr.AsSandbox(sandbox, nil), testUser, limitedSpec)
 
 			if tt.expectRelease {
 				assert.Equal(t, testUser, quotaMgr.lastRelease.User)
@@ -2549,7 +2768,7 @@ func TestSandboxManagerDeleteSandbox(t *testing.T) {
 					return c.Delete(ctx, obj, opts...)
 				},
 			})
-			sbx := sandboxcr.AsSandbox(box, deleteTestCache{Provider: manager.infra.GetCache(), client: wrapped})
+			sbx := sandboxcr.AsSandbox(box, deleteTestCache{Provider: manager.infra.(*sandboxcr.Infra).Cache, client: wrapped})
 			route, err := sbx.GetRoute(t.Context())
 			require.NoError(t, err)
 			if tt.newerRoute {
@@ -2559,7 +2778,7 @@ func TestSandboxManagerDeleteSandbox(t *testing.T) {
 			limited := &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{
 				{Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeRunning, Limit: 1},
 			}}
-			err = manager.DeleteSandbox(t.Context(), DeleteSandboxOptions{Sandbox: deletionOnlySandbox{sbx}, User: testUser, Quota: limited})
+			err = manager.DeleteSandbox(t.Context(), DeleteSandboxOptions{Sandbox: manager.wrapSandboxView(deletionOnlySandbox{sbx}), User: testUser, Quota: limited})
 			require.Equal(t, 1, deleteCalls)
 			_, present := manager.proxy.LoadRoute(route.ID)
 			if tt.rejectDelete {
@@ -2597,11 +2816,11 @@ func TestSandboxManagerDeleteSandboxInjectsTraceContext(t *testing.T) {
 			return c.Patch(ctx, obj, patch, opts...)
 		},
 	})
-	sbx := sandboxcr.AsSandbox(box, deleteTestCache{Provider: manager.infra.GetCache(), client: wrapped})
+	sbx := sandboxcr.AsSandbox(box, deleteTestCache{Provider: manager.infra.(*sandboxcr.Infra).Cache, client: wrapped})
 	ctx := trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{
 		TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2},
 	}))
-	require.NoError(t, manager.DeleteSandbox(ctx, DeleteSandboxOptions{Sandbox: sbx, User: testUser}))
+	require.NoError(t, manager.DeleteSandbox(ctx, DeleteSandboxOptions{Sandbox: manager.wrapSandboxView(sbx), User: testUser}))
 	require.True(t, patched)
 	require.True(t, apierrors.IsNotFound(fc.Get(t.Context(), ctrlclient.ObjectKeyFromObject(box), &agentsv1alpha1.Sandbox{})))
 }
@@ -2683,21 +2902,23 @@ func TestSandboxManagerPauseResumeRouteConfirmation(t *testing.T) {
 		{
 			name: "resume confirms route after request cancellation",
 			operate: func(manager *SandboxManager, ctx context.Context, sbx infra.Sandbox) error {
-				return manager.ResumeSandbox(ctx, sbx, infra.ResumeOptions{})
+				_, err := manager.ResumeSandbox(ctx, manager.wrapSandboxView(sbx), infra.ResumeOptions{})
+				return err
 			},
 			wantPublished: true,
 		},
 		{
 			name: "pause confirms route after request cancellation",
 			operate: func(manager *SandboxManager, ctx context.Context, sbx infra.Sandbox) error {
-				return manager.PauseSandbox(ctx, sbx, infra.PauseOptions{})
+				return manager.PauseSandbox(ctx, manager.wrapSandboxView(sbx), infra.PauseOptions{})
 			},
 			wantPublished: true,
 		},
 		{
 			name: "cancelled request does not bypass failed route confirmation",
 			operate: func(manager *SandboxManager, ctx context.Context, sbx infra.Sandbox) error {
-				return manager.ResumeSandbox(ctx, sbx, infra.ResumeOptions{})
+				_, err := manager.ResumeSandbox(ctx, manager.wrapSandboxView(sbx), infra.ResumeOptions{})
+				return err
 			},
 			routeErr: claim.ErrSandboxIdentityChanged,
 		},
@@ -2745,10 +2966,11 @@ func TestSandboxManagerSyncRouteErrors(t *testing.T) {
 	t.Run("failed route lookup stops publication without failing a completed resume", func(t *testing.T) {
 		manager, _ := setupTestManager(t)
 		sbx := sandboxcr.AsSandbox(getSandboxForApiTest("resume-route-unavailable"), nil)
-		require.NoError(t, manager.ResumeSandbox(t.Context(), &routeAfterPauseResumeSandbox{
+		_, err := manager.ResumeSandbox(t.Context(), manager.wrapSandboxView(&routeAfterPauseResumeSandbox{
 			Sandbox:  sbx,
 			routeErr: claim.ErrSandboxIdentityChanged,
-		}, infra.ResumeOptions{}))
+		}), infra.ResumeOptions{})
+		require.NoError(t, err)
 		_, present := manager.proxy.LoadRoute(sbx.GetSandboxID())
 		require.False(t, present)
 	})

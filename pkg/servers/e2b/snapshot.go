@@ -68,7 +68,7 @@ func (sc *Controller) CreateSnapshot(r *http.Request) (web.ApiResponse[*models.S
 	if request.Extensions.TTL != nil {
 		span.SetAttributes(attribute.String(tracing.AttrSnapshotTTL, *request.Extensions.TTL))
 	}
-	checkpointID, err := sbx.CreateCheckpoint(ctx, infra.CreateCheckpointOptions{
+	checkpointID, err := sc.manager.CreateCheckpoint(ctx, sbx, infra.CreateCheckpointOptions{
 		KeepRunning:        request.Extensions.KeepRunning,
 		TTL:                request.Extensions.TTL,
 		PersistentContents: request.Extensions.PersistentContents,
@@ -76,13 +76,13 @@ func (sc *Controller) CreateSnapshot(r *http.Request) (web.ApiResponse[*models.S
 	})
 	if err != nil {
 		log.Error(err, "failed to create checkpoint")
-		snapshotTotal.WithLabelValues(sbx.GetNamespace(), "failure").Inc()
+		snapshotTotal.WithLabelValues(sbx.GetGroup(), "failure").Inc()
 		return web.ApiResponse[*models.Snapshot]{}, withSandboxResourceContext(&web.ApiError{
 			Message: err.Error(),
 		}, sbx)
 	}
-	snapshotDuration.WithLabelValues(sbx.GetNamespace()).Observe(time.Since(start).Seconds())
-	snapshotTotal.WithLabelValues(sbx.GetNamespace(), "success").Inc()
+	snapshotDuration.WithLabelValues(sbx.GetGroup()).Observe(time.Since(start).Seconds())
+	snapshotTotal.WithLabelValues(sbx.GetGroup(), "success").Inc()
 	return web.ApiResponse[*models.Snapshot]{
 		Code: http.StatusCreated,
 		Body: &models.Snapshot{

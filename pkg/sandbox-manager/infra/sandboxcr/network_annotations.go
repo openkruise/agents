@@ -231,11 +231,12 @@ func (s *Sandbox) updateNetworkPolicyAnnotation(ctx context.Context, policy infr
 	if err != nil {
 		return err
 	}
-	return s.updateAnnotationValue(ctx, agentsv1alpha1.AnnotationE2BNetwork, func(currentValue string) (string, error) {
+	const key = agentsv1alpha1.AnnotationE2BNetwork
+	return s.updateAnnotationValue(ctx, key, func(annotations map[string]string) (string, error) {
 		next := annotation
 		if policy.HeaderRules == nil {
 			var current networkPolicyAnnotation
-			if err := json.Unmarshal([]byte(currentValue), &current); err != nil {
+			if err := json.Unmarshal([]byte(annotations[key]), &current); err != nil {
 				return "", fmt.Errorf("decode sandbox network policy: %w", err)
 			}
 			next.Network.Rules = current.Network.Rules

@@ -35,6 +35,7 @@ import (
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 )
 
@@ -589,7 +590,7 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	}, backend.sandbox.policy)
 	require.NotNil(t, backend.network)
 	require.Equal(t, backend.sandbox.policy, *backend.network)
-	resourceName := backend.sandbox.GetNamespace() + "/" + backend.sandbox.GetName()
+	resourceName := backend.sandbox.GetGroup() + "/" + backend.sandbox.GetName()
 	require.Equal(t, resourceName, created.Body.Metadata[models.MetadataKeySandboxResource])
 	params := map[string]string{"sandboxID": created.Body.SandboxID}
 
@@ -612,10 +613,16 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	require.Nil(t, apiErr)
 	require.Equal(t, map[string]map[string]string{}, backend.sandbox.policy.HeaderRules)
 
+	backend.sandbox.writeErr = managererrors.NewError(managererrors.ErrorConflict, "sandbox is provisioning")
+	_, apiErr = ctrl.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{}`), params, user))
+	require.NotNil(t, apiErr)
+	require.Equal(t, http.StatusConflict, apiErr.Code)
+
 	backend.sandbox.writeErr = fmt.Errorf("policy store unavailable")
 	_, apiErr = ctrl.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{}`), params, user))
 	require.NotNil(t, apiErr)
 	require.Equal(t, http.StatusInternalServerError, apiErr.Code)
+	require.Contains(t, apiErr.Message, "policy store unavailable")
 	require.Contains(t, apiErr.Message, "sandboxResource="+resourceName)
 
 	backend.sandbox.writeErr = fmt.Errorf("policy update: %w", infra.ErrSandboxNotFound)
@@ -630,6 +637,66 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	require.NotNil(t, apiErr)
 	require.Equal(t, http.StatusBadRequest, apiErr.Code)
 	require.Contains(t, apiErr.Message, "OpenKruise network extensions are not supported")
+}
+
+type policyFailureBackend struct {
+	infra.Infrastructure
+	sandbox infra.Sandbox
+	err     error
+}
+
+func (b *policyFailureBackend) Build() infra.Infrastructure { return b }
+
+func (*policyFailureBackend) HasTemplate(context.Context, infra.HasTemplateOptions) (bool, error) {
+	return true, nil
+}
+
+func (b *policyFailureBackend) ClaimSandbox(context.Context, infra.ClaimSandboxOptions) (infra.Sandbox, infra.ClaimMetrics, error) {
+	return b.sandbox, infra.ClaimMetrics{}, b.err
+}
+
+func (b *policyFailureBackend) CloneSandbox(context.Context, infra.CloneSandboxOptions) (infra.Sandbox, infra.CloneMetrics, error) {
+	return b.sandbox, infra.CloneMetrics{}, b.err
+}
+
+func TestE2BCreateNetworkFailureResourceContext(t *testing.T) {
+	fixture, _, teardown := Setup(t)
+	defer teardown()
+	user := adminTestUser()
+	for _, tc := range []struct {
+		name, wantMessage                 string
+		clone, rejectDelete, earlyFailure bool
+	}{
+		{name: "claim", wantMessage: "Internal: failed to create network policy: policy store unavailable; clean up sandbox: true; sandboxResource=" + Namespace + "/claim"},
+		{name: "clone", clone: true, rejectDelete: true, wantMessage: "Internal: failed to create network policy: policy store unavailable; clean up sandbox: false; sandboxResource=" + Namespace + "/clone"},
+		{name: "failure before delivery", earlyFailure: true, wantMessage: "Internal: failed to claim sandbox: allocation failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &policyFailureBackend{Infrastructure: fixture.manager.GetInfra()}
+			if tc.earlyFailure {
+				backend.err = fmt.Errorf("allocation failed")
+			} else {
+				sbx := CreateClaimedSandboxCR(t, fixture, Namespace, tc.name, "template", user.ID.String(), nil).DeepCopy()
+				if tc.rejectDelete {
+					sbx.UID = "" // Kill refuses to delete without an instance UID.
+				}
+				backend.sandbox = &commonPolicySandbox{Sandbox: sandboxcr.AsSandbox(sbx, getTestCache(fixture)), writeErr: fmt.Errorf("policy store unavailable")}
+			}
+			manager, err := sandboxmanager.NewSandboxManagerBuilder(fixture.mgrOpts).
+				WithCustomInfra(func() (infra.Builder, error) { return backend, nil }).Build()
+			require.NoError(t, err)
+			ctrl := &Controller{manager: manager}
+			request := models.NewSandboxRequest{TemplateID: "template"}
+			create := ctrl.createSandboxWithClaim
+			if tc.clone {
+				create = ctrl.createSandboxWithClone
+			}
+			_, apiErr := create(t.Context(), request, user, fixture.domain, nil)
+			require.NotNil(t, apiErr)
+			require.Equal(t, http.StatusInternalServerError, apiErr.Code)
+			require.Equal(t, tc.wantMessage, apiErr.Message)
+		})
+	}
 }
 
 func TestE2BNetworkLegacyRejectsWildcardAllowOut(t *testing.T) {

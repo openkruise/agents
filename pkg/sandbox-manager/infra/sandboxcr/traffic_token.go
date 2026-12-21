@@ -35,27 +35,34 @@ const trafficTokenRevalidateTimeout = 2 * time.Second
 // IssueTrafficAccessToken issues a token for the current Sandbox
 // observation. The signed token binds the Sandbox ID and UID, which the gateway
 // checks against the selected route.
-func (i *Infra) IssueTrafficAccessToken(ctx context.Context, opts infra.IssueTrafficAccessTokenOptions) (infra.TrafficAccessToken, error) {
-	if opts.Sandbox == nil {
-		return infra.TrafficAccessToken{}, fmt.Errorf("authorized sandbox is required")
+func (s *Sandbox) IssueTrafficAccessToken(ctx context.Context, opts infra.IssueTrafficAccessTokenOptions) (infra.TrafficAccessToken, error) {
+	if s.infra == nil {
+		return infra.TrafficAccessToken{}, fmt.Errorf("sandbox lookup is required")
 	}
 	if opts.Validate == nil {
 		return infra.TrafficAccessToken{}, fmt.Errorf("traffic token validator is required")
 	}
-	sandboxID := opts.Sandbox.GetSandboxID()
-	namespace, name, uid := opts.Sandbox.GetNamespace(), opts.Sandbox.GetName(), opts.Sandbox.GetUID()
-	validate := func(observed *v1alpha1.Sandbox) error {
-		if observed.Namespace != namespace || observed.Name != name || observed.UID != uid || sandboxid.Resolve(observed) != sandboxID {
-			return managererrors.NewError(managererrors.ErrorUnavailable, "sandbox %s changed during traffic access token issuance", sandboxID)
+	sandboxID := s.GetSandboxID()
+	namespace, name, uid := s.Namespace, s.Name, s.UID
+	if uid == "" {
+		return infra.TrafficAccessToken{}, managererrors.NewError(managererrors.ErrorUnavailable, "sandbox %s has no instance ID", sandboxID)
+	}
+	lookupOpts := infra.GetSandboxOptions{Namespace: opts.Group, SandboxID: sandboxID}
+	lookupValidated := func(ctx context.Context) (*v1alpha1.Sandbox, error) {
+		observed, err := s.infra.getSandboxObservation(ctx, lookupOpts)
+		if err != nil {
+			return nil, err
 		}
-		return opts.Validate(AsSandbox(observed, i.Cache))
+		if observed.Namespace != namespace || observed.Name != name || observed.UID != uid || sandboxid.Resolve(observed) != sandboxID {
+			return nil, managererrors.NewError(managererrors.ErrorUnavailable, "sandbox %s changed during traffic access token issuance", sandboxID)
+		}
+		if err := opts.Validate(AsSandbox(observed, s.Cache)); err != nil {
+			return nil, err
+		}
+		return observed, nil
 	}
-	lookupOpts := infra.GetSandboxOptions{Namespace: opts.Namespace, SandboxID: sandboxID}
-	initial, err := i.getSandboxObservation(ctx, lookupOpts)
+	initial, err := lookupValidated(ctx)
 	if err != nil {
-		return infra.TrafficAccessToken{}, err
-	}
-	if err := validate(initial); err != nil {
 		return infra.TrafficAccessToken{}, err
 	}
 
@@ -70,10 +77,7 @@ func (i *Infra) IssueTrafficAccessToken(ctx context.Context, opts infra.IssueTra
 	// would otherwise keep polling the informer cache until that budget runs out.
 	revalidateCtx, cancelRevalidate := context.WithTimeout(ctx, trafficTokenRevalidateTimeout)
 	defer cancelRevalidate()
-	fresh, err := i.getSandboxObservation(revalidateCtx, lookupOpts)
-	if err == nil {
-		err = validate(fresh)
-	}
+	_, err = lookupValidated(revalidateCtx)
 	revalidationErr := revalidateCtx.Err()
 	// The caller can be canceled before cancellation reaches revalidateCtx.
 	if callerErr := ctx.Err(); callerErr != nil {

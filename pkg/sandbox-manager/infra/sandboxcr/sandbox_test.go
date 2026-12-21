@@ -48,6 +48,9 @@ import (
 	"github.com/openkruise/agents/pkg/cache/controllers"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
+	"github.com/openkruise/agents/pkg/sandboxroute"
+	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/timeout"
@@ -132,40 +135,46 @@ func TestSetMemoryPersistence(t *testing.T) {
 }
 
 func TestSandbox_SaveTimeoutWithPolicy(t *testing.T) {
-	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	base := time.Now().Truncate(time.Second)
+	short := timeout.Options{ShutdownTime: base.Add(10 * time.Minute)}
+	long := timeout.Options{ShutdownTime: base.Add(20 * time.Minute)}
+	shortAutoPause := timeout.Options{PauseTime: short.ShutdownTime, ShutdownTime: base.Add(time.Hour)}
+	longAutoPause := timeout.Options{PauseTime: long.ShutdownTime, ShutdownTime: base.Add(2 * time.Hour)}
+	const retentionKey = v1alpha1.AnnotationReservePausedSandboxDuration
 
 	tests := []struct {
-		name          string
-		current       timeout.Options
-		requested     timeout.Options
-		policy        timeout.UpdatePolicy
-		expectUpdated bool
-		expectTimeout timeout.Options
-		expectError   string
+		name               string
+		current            timeout.Options
+		requested          timeout.Options
+		policy             timeout.UpdatePolicy
+		initialRetention   string
+		requestedRetention *string
+		wantRetention      string
+		expectUpdated      bool
+		expectTimeout      timeout.Options
+		expectError        string
 	}{
 		{
-			name: "always updates when requested timeout differs",
-			current: timeout.Options{
-				ShutdownTime: base.Add(10 * time.Minute),
-			},
-			requested: timeout.Options{
-				ShutdownTime: base.Add(20 * time.Minute),
-			},
-			policy:        timeout.UpdatePolicyAlways,
-			expectUpdated: true,
-			expectTimeout: timeout.Options{ShutdownTime: base.Add(20 * time.Minute)},
+			name:    "always updates deadline and stores new retention",
+			current: short, requested: long, policy: timeout.UpdatePolicyAlways,
+			requestedRetention: ptr.To("30m"), wantRetention: "30m",
+			expectUpdated: true, expectTimeout: long,
 		},
 		{
-			name: "always skips when requested timeout matches current",
-			current: timeout.Options{
-				ShutdownTime: base.Add(10 * time.Minute),
-			},
-			requested: timeout.Options{
-				ShutdownTime: base.Add(10 * time.Minute),
-			},
-			policy:        timeout.UpdatePolicyAlways,
-			expectUpdated: false,
-			expectTimeout: timeout.Options{ShutdownTime: base.Add(10 * time.Minute)},
+			name:    "always updates deadline and replaces existing retention",
+			current: short, requested: long, policy: timeout.UpdatePolicyAlways,
+			initialRetention: "10m", requestedRetention: ptr.To("30m"), wantRetention: "30m",
+			expectUpdated: true, expectTimeout: long,
+		},
+		{
+			name:    "equal deadline skips the write without backfilling retention",
+			current: short, requested: short, policy: timeout.UpdatePolicyAlways,
+			requestedRetention: ptr.To("30m"), expectTimeout: short,
+		},
+		{
+			name:    "extend only rejects a shorter auto-pause deadline without backfilling retention",
+			current: longAutoPause, requested: shortAutoPause, policy: timeout.UpdatePolicyExtendOnly,
+			requestedRetention: ptr.To("30m"), expectTimeout: longAutoPause,
 		},
 		{
 			name: "extend only updates when requested timeout extends current timeout",
@@ -213,6 +222,9 @@ func TestSandbox_SaveTimeoutWithPolicy(t *testing.T) {
 
 			sbx := createTestSandboxWithDefaults("test-sandbox", "default")
 			setTimeout(sbx, tt.current)
+			if tt.initialRetention != "" {
+				sbx.Annotations = map[string]string{retentionKey: tt.initialRetention}
+			}
 			CreateSandboxWithStatus(t, fc, sbx)
 
 			var sandbox infra.Sandbox
@@ -226,129 +238,25 @@ func TestSandbox_SaveTimeoutWithPolicy(t *testing.T) {
 			}, time.Second, 10*time.Millisecond)
 
 			result, err := sandbox.SaveTimeoutWithPolicy(t.Context(), infra.SaveTimeoutOptions{
-				Timeout: tt.requested,
+				Timeout:         tt.requested,
+				PausedRetention: tt.requestedRetention,
 			}, tt.policy)
 			if tt.expectError != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.expectError)
+				require.ErrorContains(t, err, tt.expectError)
 			} else {
 				require.NoError(t, err)
 				assert.Equal(t, tt.expectUpdated, result.Updated)
-				assert.True(t, timeout.Equal(tt.expectTimeout, sandbox.GetTimeout()))
+				info := sandbox.Describe()
+				assert.True(t, timeout.Equal(tt.expectTimeout, timeout.Options{ShutdownTime: info.ShutdownTime, PauseTime: info.PauseTime}))
 			}
 
 			var updated v1alpha1.Sandbox
-			require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Namespace: sbx.Namespace, Name: sbx.Name}, &updated))
+			require.NoError(t, fc.Get(t.Context(), client.ObjectKeyFromObject(sbx), &updated))
 			assert.True(t, timeout.Equal(tt.expectTimeout, timeout.GetTimeoutFromSandbox(&updated)))
-		})
-	}
-}
-
-const testRetentionAnnotation = "example.openkruise.io/retention"
-
-func TestSandbox_SaveTimeoutWithPolicyExtraAnnotations(t *testing.T) {
-	base := time.Date(2026, 6, 11, 10, 0, 0, 0, time.UTC)
-	tests := []struct {
-		name              string
-		current           timeout.Options
-		requested         timeout.Options
-		policy            timeout.UpdatePolicy
-		initialAnnotation string
-		extraAnnotations  map[string]string
-		expectUpdated     bool
-		expectValue       string
-		expectValueSet    bool
-	}{
-		{
-			name:             "always accepted writes extra annotation",
-			current:          timeout.Options{ShutdownTime: base.Add(time.Hour)},
-			requested:        timeout.Options{ShutdownTime: base.Add(2 * time.Hour)},
-			policy:           timeout.UpdatePolicyAlways,
-			extraAnnotations: map[string]string{testRetentionAnnotation: "30m"},
-			expectUpdated:    true,
-			expectValue:      "30m",
-			expectValueSet:   true,
-		},
-		{
-			name:              "always accepted overwrites existing annotation",
-			current:           timeout.Options{ShutdownTime: base.Add(time.Hour)},
-			requested:         timeout.Options{ShutdownTime: base.Add(2 * time.Hour)},
-			policy:            timeout.UpdatePolicyAlways,
-			initialAnnotation: "10m",
-			extraAnnotations:  map[string]string{testRetentionAnnotation: "30m"},
-			expectUpdated:     true,
-			expectValue:       "30m",
-			expectValueSet:    true,
-		},
-		{
-			name:             "extend only skip does not backfill extra annotation",
-			current:          timeout.Options{PauseTime: base.Add(2 * time.Hour), ShutdownTime: base.Add(3 * time.Hour)},
-			requested:        timeout.Options{PauseTime: base.Add(time.Hour), ShutdownTime: base.Add(2 * time.Hour)},
-			policy:           timeout.UpdatePolicyExtendOnly,
-			extraAnnotations: map[string]string{testRetentionAnnotation: "30m"},
-			expectUpdated:    false,
-			expectValueSet:   false,
-		},
-		{
-			name:             "always skip on equal timeout does not backfill extra annotation",
-			current:          timeout.Options{ShutdownTime: base.Add(time.Hour)},
-			requested:        timeout.Options{ShutdownTime: base.Add(time.Hour)},
-			policy:           timeout.UpdatePolicyAlways,
-			extraAnnotations: map[string]string{testRetentionAnnotation: "30m"},
-			expectUpdated:    false,
-			expectValueSet:   false,
-		},
-		{
-			name:             "always accepted writes multiple annotations",
-			current:          timeout.Options{ShutdownTime: base.Add(time.Hour)},
-			requested:        timeout.Options{ShutdownTime: base.Add(2 * time.Hour)},
-			policy:           timeout.UpdatePolicyAlways,
-			extraAnnotations: map[string]string{testRetentionAnnotation: "30m", "example.openkruise.io/extra": "yes"},
-			expectUpdated:    true,
-			expectValue:      "30m",
-			expectValueSet:   true,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			infraInstance, fc := NewTestInfra(t)
-			sbx := createTestSandboxWithDefaults("test-sandbox", "default")
-			setTimeout(sbx, tt.current)
-			if tt.initialAnnotation != "" {
-				if sbx.Annotations == nil {
-					sbx.Annotations = map[string]string{}
-				}
-				sbx.Annotations[testRetentionAnnotation] = tt.initialAnnotation
-			}
-			CreateSandboxWithStatus(t, fc, sbx)
-
-			var sandbox infra.Sandbox
-			require.Eventually(t, func() bool {
-				var err error
-				sandbox, err = infraInstance.GetSandbox(t.Context(), infra.GetSandboxOptions{
-					SandboxID: sandboxid.Resolve(sbx),
-					Namespace: sbx.Namespace,
-				})
-				return err == nil
-			}, time.Second, 10*time.Millisecond)
-
-			result, err := sandbox.SaveTimeoutWithPolicy(t.Context(), infra.SaveTimeoutOptions{
-				Timeout:          tt.requested,
-				ExtraAnnotations: tt.extraAnnotations,
-			}, tt.policy)
-			require.NoError(t, err)
-			assert.Equal(t, tt.expectUpdated, result.Updated)
-
-			var updated v1alpha1.Sandbox
-			require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Namespace: sbx.Namespace, Name: sbx.Name}, &updated))
-			gotValue, gotSet := updated.Annotations[testRetentionAnnotation]
-			assert.Equal(t, tt.expectValueSet, gotSet)
-			if tt.expectValueSet {
-				assert.Equal(t, tt.expectValue, gotValue)
-			}
-			// Verify multi-annotation merging when applicable
-			if _, hasExtra := tt.extraAnnotations["example.openkruise.io/extra"]; hasExtra && tt.expectUpdated {
-				assert.Equal(t, "yes", updated.Annotations["example.openkruise.io/extra"])
+			if tt.wantRetention == "" {
+				assert.NotContains(t, updated.Annotations, retentionKey)
+			} else {
+				assert.Equal(t, tt.wantRetention, updated.Annotations[retentionKey])
 			}
 		})
 	}
@@ -397,7 +305,7 @@ func TestSandbox_SaveTimeoutWithPolicy_OnConflict(t *testing.T) {
 
 	infraImpl := newInfraWithCache(t, testCache, fc)
 
-	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	base := time.Now().Truncate(time.Second)
 	current := timeout.Options{ShutdownTime: base.Add(10 * time.Minute)}
 	requested := timeout.Options{ShutdownTime: base.Add(20 * time.Minute)}
 
@@ -458,8 +366,8 @@ func TestSandbox_SaveTimeoutWithPolicy_OnConflict(t *testing.T) {
 	}
 	assert.Equal(t, 1, updatedCount)
 	assert.Equal(t, int32(2), interceptedUpdates.Load())
-	assert.True(t, timeout.Equal(requested, sandboxA.GetTimeout()))
-	assert.True(t, timeout.Equal(requested, sandboxB.GetTimeout()))
+	assert.True(t, timeout.Equal(requested, sandboxA.(*Sandbox).GetTimeout()))
+	assert.True(t, timeout.Equal(requested, sandboxB.(*Sandbox).GetTimeout()))
 
 	var updated v1alpha1.Sandbox
 	require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Namespace: sbx.Namespace, Name: sbx.Name}, &updated))
@@ -734,6 +642,41 @@ func TestSandbox_retryUpdate_ConflictRefreshesFromAPIReader(t *testing.T) {
 	var stored v1alpha1.Sandbox
 	require.NoError(t, fc.Get(t.Context(), key, &stored))
 	assert.False(t, stored.Spec.Paused)
+}
+
+func TestSandbox_SaveTimeoutWithPolicyPreservesConcurrentPause(t *testing.T) {
+	sbx := createTestSandboxWithDefaults("test-sandbox", "default")
+	sbx.UID = "original"
+	sbx.ResourceVersion = "1000"
+	now := time.Now().Truncate(time.Second)
+	sbx.Spec.ShutdownTime = &metav1.Time{Time: now.Add(time.Hour)}
+	pausedDeadline := &metav1.Time{Time: now.Add(2 * time.Hour)}
+
+	var attempts int
+	testCache, stored := newRetryUpdateTestCache(t, sbx, sbx.DeepCopy(), func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		attempts++
+		if attempts == 1 {
+			paused := &v1alpha1.Sandbox{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), paused))
+			paused.Spec.Paused = true
+			paused.Spec.ShutdownTime = pausedDeadline
+			require.NoError(t, c.Update(ctx, paused))
+		}
+		return c.Update(ctx, obj, opts...)
+	})
+
+	s := AsSandbox(sbx.DeepCopy(), testCache)
+	result, err := s.SaveTimeoutWithPolicy(t.Context(), infra.SaveTimeoutOptions{
+		Timeout:         timeout.Options{ShutdownTime: now.Add(3 * time.Hour)},
+		PausedRetention: ptr.To("forever"),
+	}, timeout.UpdatePolicyAlways)
+	require.ErrorContains(t, err, "is not running")
+	assert.False(t, result.Updated)
+	assert.Equal(t, 1, attempts)
+	paused := &v1alpha1.Sandbox{}
+	require.NoError(t, stored.Get(t.Context(), client.ObjectKeyFromObject(sbx), paused))
+	assert.True(t, paused.Spec.Paused)
+	assert.True(t, pausedDeadline.Equal(paused.Spec.ShutdownTime))
 }
 
 func TestSandbox_GetSandboxID(t *testing.T) {
@@ -1045,10 +988,12 @@ func TestSandbox_Kill(t *testing.T) {
 		name            string
 		hasDeletionTime bool
 		missingUID      bool
+		missingVersion  bool
 	}{
 		{name: "normal deletion"},
 		{name: "already marked for deletion", hasDeletionTime: true},
 		{name: "missing UID", missingUID: true},
+		{name: "missing resource version", missingVersion: true},
 	}
 
 	for _, tt := range tests {
@@ -1076,15 +1021,28 @@ func TestSandbox_Kill(t *testing.T) {
 				sandbox.UID = ""
 			}
 
-			err = AsSandbox(sandbox, cache).Kill(t.Context())
+			if tt.missingVersion {
+				sandbox.ResourceVersion = ""
+			}
+			bound := AsSandbox(sandbox, cache)
+			deletion, err := bound.Kill(t.Context())
 			var stored v1alpha1.Sandbox
 			getErr := fc.Get(t.Context(), client.ObjectKeyFromObject(sandbox), &stored)
 			if tt.missingUID {
 				require.ErrorContains(t, err, "missing UID")
+				require.Nil(t, deletion)
 				require.NoError(t, getErr)
 				return
 			}
 			require.NoError(t, err)
+			if tt.missingVersion {
+				require.Nil(t, deletion)
+			} else {
+				require.Equal(t, &sandboxroute.Route{
+					ID: bound.GetSandboxID(), Namespace: sandbox.Namespace, Name: sandbox.Name,
+					UID: sandbox.UID, ResourceVersion: sandbox.ResourceVersion, State: sandboxstate.Dead,
+				}, deletion)
+			}
 			if !tt.hasDeletionTime {
 				assert.True(t, apierrors.IsNotFound(getErr))
 			}
@@ -1136,47 +1094,22 @@ func TestSandbox_GetTimeout(t *testing.T) {
 	}
 }
 
-func TestSandbox_SetImageAndGetImage(t *testing.T) {
-	t.Run("set and get image with template", func(t *testing.T) {
-		s := &Sandbox{
-			Sandbox: &v1alpha1.Sandbox{
-				Spec: v1alpha1.SandboxSpec{
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						Template: &corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{
-									{
-										Name:  "app",
-										Image: "nginx:old",
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		}
-
-		s.SetImage("nginx:new")
-		assert.Equal(t, "nginx:new", s.GetImage())
-	})
-
-	t.Run("set and get image with nil template", func(t *testing.T) {
-		s := &Sandbox{
-			Sandbox: &v1alpha1.Sandbox{
-				Spec: v1alpha1.SandboxSpec{
-					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-						Template: nil,
-					},
-				},
-			},
-		}
-
-		assert.NotPanics(t, func() {
-			s.SetImage("nginx:new")
-		})
-		assert.Equal(t, "", s.GetImage())
-	})
+func TestSandbox_SaveTimeoutWithPolicyRejectsFailedDelivery(t *testing.T) {
+	original := createTestSandboxWithDefaults("retained", "default")
+	original.UID = "original"
+	original.ResourceVersion = "1"
+	current := original.DeepCopy()
+	current.Labels[v1alpha1.LabelSandboxReservedFailed] = v1alpha1.True
+	current.ResourceVersion = "2"
+	testCache, fc := newRetryUpdateTestCache(t, current, original, nil)
+	s := AsSandbox(original, testCache)
+	_, err := s.SaveTimeoutWithPolicy(t.Context(), infra.SaveTimeoutOptions{
+		Timeout: timeout.Options{ShutdownTime: time.Now().Add(time.Hour)},
+	}, timeout.UpdatePolicyExtendOnly)
+	require.ErrorIs(t, err, infra.ErrSandboxNotFound)
+	var stored v1alpha1.Sandbox
+	require.NoError(t, fc.Get(t.Context(), client.ObjectKeyFromObject(current), &stored))
+	assert.Nil(t, stored.Spec.ShutdownTime)
 }
 
 func TestSandbox_SetTimeout(t *testing.T) {
@@ -1240,6 +1173,21 @@ func getTimeFromMetaTime(t *metav1.Time) time.Time {
 }
 
 func TestSandbox_WakeOnIngressTraffic(t *testing.T) {
+	t.Run("only a relative pause deadline re-arms auto-pause", func(t *testing.T) {
+		s := &Sandbox{Sandbox: &v1alpha1.Sandbox{}}
+		opts := infra.LifecycleOptions{
+			WakeOnIngressTraffic: true,
+			RelativeTimeout:      &infra.SandboxTimeoutOffsets{PauseAfter: ptr.To(time.Minute)},
+		}
+		applyLifecycleOptions(s, opts)
+		require.Equal(t, time.Minute, utils.WakeOnIngressTrafficPauseTimeout(s.Sandbox))
+
+		opts.RelativeTimeout = &infra.SandboxTimeoutOffsets{ShutdownAfter: ptr.To(time.Hour)}
+		applyLifecycleOptions(s, opts)
+		require.True(t, sandboxobservation.WakeOnIngressTrafficEnabled(s.Sandbox))
+		require.Zero(t, utils.WakeOnIngressTrafficPauseTimeout(s.Sandbox))
+	})
+
 	wakeRule := func(timeout time.Duration) *v1alpha1.IngressTrafficRule {
 		rule := &v1alpha1.IngressTrafficRule{}
 		if timeout > 0 {
@@ -1343,6 +1291,61 @@ func TestSandbox_WakeOnIngressTraffic(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSandboxDescribeMetadata(t *testing.T) {
+	const customStorageKey = "example.com/storage"
+	sbx := createTestSandboxWithDefaults("sandbox-a", "team-a")
+	sbx.Labels["example.com/shared"] = "label"
+	sbx.Labels["tier"] = "prod"
+	sbx.Labels[v1alpha1.LabelSandboxID] = "public-id"
+	sbx.Annotations = map[string]string{
+		"example.com/shared":                  "annotation",
+		customStorageKey:                      "plugin metadata",
+		v1alpha1.AnnotationStorageAuth:        "storage metadata",
+		v1alpha1.AnnotationOwner:              "owner",
+		v1alpha1.AnnotationRuntimeAccessToken: "runtime-token",
+	}
+	sandbox := AsSandbox(sbx, nil)
+	info := sandbox.Describe()
+	assert.Equal(t, "public-id", info.ID)
+	assert.False(t, sandbox.MatchesMetadata(map[string]string{"tier": "prod"}))
+	assert.True(t, sandbox.MatchesMetadata(map[string]string{"tier": ""}))
+	assert.True(t, sandbox.MatchesMetadata(map[string]string{"example.com/shared": "annotation"}))
+	assert.False(t, sandbox.MatchesMetadata(map[string]string{"example.com/shared": "label"}))
+	assert.False(t, sandbox.MatchesMetadata(map[string]string{v1alpha1.AnnotationOwner: "owner"}))
+	assert.Equal(t, "runtime-token", sandbox.Credentials().RuntimeAccessToken)
+	assert.Equal(t, map[string]string{
+		"tier":                         "prod",
+		"example.com/shared":           "annotation",
+		customStorageKey:               "plugin metadata",
+		v1alpha1.AnnotationStorageAuth: "storage metadata",
+	}, info.Metadata)
+
+	info.Metadata["example.com/shared"] = "edited"
+	delete(info.Metadata, v1alpha1.AnnotationStorageAuth)
+	assert.Equal(t, "annotation", sandbox.Describe().Metadata["example.com/shared"])
+	assert.Equal(t, "storage metadata", sandbox.Describe().Metadata[v1alpha1.AnnotationStorageAuth])
+}
+
+func TestSandboxDescribePreservesPaginationKey(t *testing.T) {
+	for _, raw := range []string{"2026-12-08T12:00:00.154+08:00", "legacy-unknown"} {
+		t.Run(raw, func(t *testing.T) {
+			box := &v1alpha1.Sandbox{}
+			box.Annotations = map[string]string{v1alpha1.AnnotationClaimTime: raw}
+			sandbox := AsSandbox(box, nil)
+			info := sandbox.Describe()
+			assert.Equal(t, raw, sandbox.ClaimTimeKey())
+			if raw == "legacy-unknown" {
+				assert.True(t, info.ClaimTime.IsZero())
+				return
+			}
+			assert.False(t, info.ClaimTime.IsZero())
+			assert.Equal(t, 154000000, info.ClaimTime.Nanosecond())
+			_, offset := info.ClaimTime.Zone()
+			assert.Equal(t, 8*60*60, offset)
+		})
+	}
 }
 
 func TestSandbox_GetClaimTime(t *testing.T) {

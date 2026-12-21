@@ -61,23 +61,25 @@ func (m *SandboxManager) issueTrafficAccessToken(ctx context.Context, opts Refre
 		return infra.TrafficAccessToken{}, managererrors.NewError(managererrors.ErrorBadRequest, "sandbox ID is required")
 	}
 
-	sandbox, err := m.GetSandbox(ctx, opts.User, nil, infra.GetSandboxOptions{
+	sandbox, err := m.getSandbox(ctx, opts.User, nil, infra.GetSandboxOptions{
 		Namespace: opts.Namespace,
 		SandboxID: opts.SandboxID,
 	})
 	if err != nil {
 		return infra.TrafficAccessToken{}, err
 	}
-	if err := validateTrafficTokenSandbox(ctx, sandbox, opts.User); err != nil {
+	if err := validateTrafficTokenSandbox(sandbox, opts.User); err != nil {
 		return infra.TrafficAccessToken{}, err
 	}
 	if m.trafficTokenSingleflight == nil {
 		return infra.TrafficAccessToken{}, managererrors.NewError(managererrors.ErrorInternal, "traffic access token singleflight is not configured")
 	}
 
-	// Share issuance for the same public Sandbox ID within the caller's
-	// authorization scope.
-	key := trafficTokenFlightKey{namespace: opts.Namespace, sandboxID: opts.SandboxID, user: opts.User}
+	key := trafficTokenFlightKey{
+		scope:     opts.Namespace,
+		sandboxID: opts.SandboxID,
+		user:      opts.User,
+	}
 	flight, leader := m.trafficTokenSingleflight.acquire(key)
 	if leader {
 		// The result is shared with every waiter, so one HTTP client's
@@ -112,12 +114,11 @@ func (m *SandboxManager) issueTrafficAccessToken(ctx context.Context, opts Refre
 					}
 				}()
 
-				result, issueErr = m.infra.IssueTrafficAccessToken(issueCtx, infra.IssueTrafficAccessTokenOptions{
-					Sandbox:           sandbox,
-					Namespace:         opts.Namespace,
+				result, issueErr = sandbox.IssueTrafficAccessToken(issueCtx, infra.IssueTrafficAccessTokenOptions{
+					Group:             opts.Namespace,
 					RequestedValidity: m.trafficTokenOptions.RequestedValidity,
 					Validate: func(observed infra.Sandbox) error {
-						return validateTrafficTokenSandbox(issueCtx, observed, opts.User)
+						return validateTrafficTokenSandbox(observed, opts.User)
 					},
 				})
 				if issueErr != nil && managererrors.GetErrCode(issueErr) == managererrors.ErrorUnknown {
@@ -270,19 +271,15 @@ func (l *trafficTokenIssueLifecycle) stop(ctx context.Context) error {
 	}
 }
 
-func validateTrafficTokenSandbox(ctx context.Context, sandbox infra.Sandbox, user string) error {
-	route, err := sandbox.GetRoute(ctx)
-	if err != nil {
-		return managererrors.NewError(managererrors.ErrorUnavailable, "failed to resolve sandbox route: %v", err)
-	}
-	if route.Owner != user {
+func validateTrafficTokenSandbox(sandbox infra.Sandbox, user string) error {
+	if sandbox.GetOwner() != user {
 		return managererrors.NewError(managererrors.ErrorNotAllowed, "sandbox %s is not owned", sandbox.GetSandboxID())
 	}
 	state, reason := sandbox.GetState()
 	if state != sandboxstate.Running && state != sandboxstate.Paused {
 		return managererrors.NewError(managererrors.ErrorConflict, "sandbox %s cannot refresh traffic access token in state %s (%s)", sandbox.GetSandboxID(), state, reason)
 	}
-	if !route.RequireTrafficAuth {
+	if !sandbox.RequiresTrafficAccessToken() {
 		return managererrors.NewError(managererrors.ErrorConflict, "sandbox %s does not enable traffic JWT authentication", sandbox.GetSandboxID())
 	}
 	return nil
@@ -294,12 +291,9 @@ type trafficTokenFlight struct {
 	err    error
 }
 
-// trafficTokenFlightKey is the coalescing identity of an issuance: the
-// namespace scope, the public Sandbox ID and the caller. It is separate from
-// RefreshTrafficAccessTokenOptions so a request-only field added there cannot
-// change which issuances share a result.
+// Each manager owns its flights for the backend configured on that manager.
 type trafficTokenFlightKey struct {
-	namespace string
+	scope     string
 	sandboxID string
 	user      string
 }

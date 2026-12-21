@@ -19,6 +19,7 @@ package e2b
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -35,7 +36,6 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
-	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
@@ -73,6 +73,15 @@ func mapInfraErrorToApiError(err error) *web.ApiError {
 		// ErrorInternal, ErrorUnknown, or untyped errors (e.g., retry exhausted) → 500
 		return &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
 	}
+}
+
+func mapSandboxCreateError(err error) *web.ApiError {
+	apiErr := mapInfraErrorToApiError(err)
+	var installErr *managererrors.SandboxNetworkInstallError
+	if errors.As(err, &installErr) {
+		return appendSandboxResource(apiErr, installErr.Group, installErr.Name)
+	}
+	return apiErr
 }
 
 // resolveServerTimeout maps an extension-provided seconds value to a server-side
@@ -257,14 +266,14 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 	sbx, err := sc.manager.ClaimSandbox(ctx, opts)
 	if err != nil {
 		log.Error(err, "sandbox creation failed")
-		return web.ApiResponse[*models.Sandbox]{}, withSandboxResourceContext(mapInfraErrorToApiError(err), sbx)
+		return web.ApiResponse[*models.Sandbox]{}, mapSandboxCreateError(err)
 	}
-	log.Info("sandbox created", "id", sbx.GetSandboxID(), "sbx", klog.KObj(sbx),
-		"resourceVersion", sbx.GetResourceVersion(), "totalCost", time.Since(claimStart))
+	log.Info("sandbox created", "id", sbx.GetSandboxID(), "group", sbx.GetGroup(), "name", sbx.GetName(),
+		"totalCost", time.Since(claimStart))
 
 	return web.ApiResponse[*models.Sandbox]{
 		Code: http.StatusCreated,
-		Body: sc.convertToE2BSandbox(sbx, infraOpts.AccessToken, domain),
+		Body: sc.convertToE2BSandbox(sbx.Info(), sbx.Credentials(), domain),
 	}, nil
 }
 
@@ -317,14 +326,15 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 	sbx, err := sc.manager.CloneSandbox(ctx, opts)
 	if err != nil {
 		log.Error(err, "sandbox clone failed")
-		return web.ApiResponse[*models.Sandbox]{}, withSandboxResourceContext(mapInfraErrorToApiError(err), sbx)
+		return web.ApiResponse[*models.Sandbox]{}, mapSandboxCreateError(err)
 	}
-	log.Info("sandbox cloned", "id", sbx.GetSandboxID(), "sbx", klog.KObj(sbx),
-		"resourceVersion", sbx.GetResourceVersion(), "totalCost", time.Since(start))
+	log.Info("sandbox cloned", "id", sbx.GetSandboxID(), "group", sbx.GetGroup(), "name", sbx.GetName(),
+		"totalCost", time.Since(start))
+	info := sbx.Info()
 
 	return web.ApiResponse[*models.Sandbox]{
 		Code: http.StatusCreated,
-		Body: sc.convertToE2BSandbox(sbx, sandboxobservation.AccessToken(sbx), domain),
+		Body: sc.convertToE2BSandbox(info, sbx.Credentials(), domain),
 	}, nil
 }
 

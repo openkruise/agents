@@ -363,68 +363,60 @@ func TestSetSandboxTimeoutStillShortensRunningSandbox(t *testing.T) {
 // shorter requested value does NOT shrink the deadline — the ExtendOnly
 // policy (now the only post-Resume policy) preserves the longer timeout.
 func TestResumeSandboxExtendOnlyPreventsStaleConnectTimeout(t *testing.T) {
-	tests := []struct {
-		name                  string
-		templateName          string
-		initialTimeoutSeconds int
-		resumeTimeoutSeconds  int
-		connectTimeoutSeconds int
-	}{
-		{
-			name:                  "stale paused connect does not shorten timeout set by resume",
-			templateName:          "test-resume-sandbox-stale-connect-timeout",
-			initialTimeoutSeconds: 600,
-			resumeTimeoutSeconds:  900,
-			connectTimeoutSeconds: 300,
-		},
-	}
+	const (
+		templateName          = "test-resume-sandbox-stale-connect-timeout"
+		resumeTimeoutSeconds  = 900
+		connectTimeoutSeconds = 300
+	)
+	controller, fc, teardown := Setup(t)
+	defer teardown()
+	user := adminTestUser()
+	cleanup := CreateSandboxPool(t, controller, templateName, 1)
+	createResp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+		TemplateID: templateName,
+		Timeout:    600,
+		Metadata:   map[string]string{models.ExtensionKeySkipInitRuntime: v1alpha1.True},
+	}, nil, user))
+	require.Nil(t, apiErr)
+	id := createResp.Body.SandboxID
+	pauseSandboxHelper(t, controller, fc, id, false, false, user)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			controller, fc, teardown := Setup(t)
-			defer teardown()
-			user := adminTestUser()
+	req := NewRequest(t, nil, models.SetTimeoutRequest{TimeoutSeconds: resumeTimeoutSeconds}, map[string]string{"sandboxID": id}, user)
+	ctx := req.Context()
+	simulateSandboxUpdate(t, fc, id, func(sbx *v1alpha1.Sandbox) bool {
+		return !sbx.Spec.Paused
+	}, DoSetSandboxStatus(v1alpha1.SandboxRunning, metav1.ConditionFalse, metav1.ConditionTrue))
+	beforeResume := time.Now()
+	_, apiErr = controller.ResumeSandbox(req)
+	require.Nil(t, apiErr)
 
-			cleanup := CreateSandboxPool(t, controller, tt.templateName, 1)
-			defer cleanup()
+	resumed := GetSandbox(t, id, fc)
+	require.NotNil(t, resumed.Spec.ShutdownTime)
+	assert.WithinDuration(t, beforeResume.Add(resumeTimeoutSeconds*time.Second), resumed.Spec.ShutdownTime.Time, 5*time.Second)
+	view, apiErr := controller.getSandboxOfUser(ctx, id, claimedSandboxStates)
+	require.Nil(t, apiErr)
 
-			createResp, err := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
-				TemplateID: tt.templateName,
-				Timeout:    tt.initialTimeoutSeconds,
-				Metadata: map[string]string{
-					models.ExtensionKeySkipInitRuntime: v1alpha1.True,
-				},
-			}, nil, user))
-			require.Nil(t, err)
+	_, apiErr = controller.updateConnectTimeout(ctx, view, connectTimeoutSeconds, sandboxstate.Paused, false, resumed.Spec.ShutdownTime.Time)
+	require.Nil(t, apiErr)
+	retained := GetSandbox(t, id, fc)
+	require.NotNil(t, retained.Spec.ShutdownTime)
+	assert.True(t, retained.Spec.ShutdownTime.Equal(resumed.Spec.ShutdownTime), "a stale connect must not shorten the resumed deadline")
+	deadline := retained.Spec.ShutdownTime.Time
 
-			pauseSandboxHelper(t, controller, fc, createResp.Body.SandboxID, false, false, user)
+	// A pause that wins after lookup owns the new retention deadline.
+	paused := retained.DeepCopy()
+	paused.Spec.Paused = true
+	paused.Spec.ShutdownTime = &metav1.Time{Time: time.Now().Add(time.Minute).Truncate(time.Second)}
+	require.NoError(t, fc.Update(t.Context(), paused))
+	_, apiErr = controller.updateConnectTimeout(ctx, view, connectTimeoutSeconds, sandboxstate.Running, false, deadline)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusConflict, apiErr.Code)
+	assert.True(t, GetSandbox(t, id, fc).Spec.ShutdownTime.Equal(paused.Spec.ShutdownTime))
 
-			req := NewRequest(t, nil, models.SetTimeoutRequest{
-				TimeoutSeconds: tt.resumeTimeoutSeconds,
-			}, map[string]string{
-				"sandboxID": createResp.Body.SandboxID,
-			}, user)
-
-			simulateSandboxUpdate(t, fc, createResp.Body.SandboxID, func(sbx *v1alpha1.Sandbox) bool {
-				return sbx.Spec.Paused == false
-			}, DoSetSandboxStatus(v1alpha1.SandboxRunning, metav1.ConditionFalse, metav1.ConditionTrue))
-			beforeFirstCall := time.Now()
-			_, apiErr := controller.ResumeSandbox(req)
-			require.Nil(t, apiErr)
-
-			afterFirstCall := GetSandbox(t, createResp.Body.SandboxID, fc)
-			require.NotNil(t, afterFirstCall.Spec.ShutdownTime)
-			assert.WithinDuration(t, beforeFirstCall.Add(time.Duration(tt.resumeTimeoutSeconds)*time.Second), afterFirstCall.Spec.ShutdownTime.Time, 5*time.Second)
-
-			wrapped, getErr := controller.getSandboxOfUser(req.Context(), createResp.Body.SandboxID, claimedSandboxStates)
-			require.Nil(t, getErr)
-			errResp := controller.updateConnectTimeout(req.Context(), wrapped, tt.connectTimeoutSeconds,
-				sandboxstate.Paused, false, afterFirstCall.Spec.ShutdownTime.Time)
-			require.Nil(t, errResp)
-
-			afterSecondCall := GetSandbox(t, createResp.Body.SandboxID, fc)
-			require.NotNil(t, afterSecondCall.Spec.ShutdownTime)
-			assert.WithinDuration(t, afterFirstCall.Spec.ShutdownTime.Time, afterSecondCall.Spec.ShutdownTime.Time, 5*time.Second)
-		})
-	}
+	// The lookup succeeded, but the instance disappeared before renewal.
+	cleanup()
+	_, apiErr = controller.updateConnectTimeout(ctx, view, connectTimeoutSeconds, sandboxstate.Running, false, deadline)
+	require.NotNil(t, apiErr)
+	assert.Zero(t, apiErr.Code, "web defaults the HTTP status to 500 without rewriting the JSON code")
+	assert.Contains(t, apiErr.Message, fmt.Sprintf("%q not found", retained.Name))
 }

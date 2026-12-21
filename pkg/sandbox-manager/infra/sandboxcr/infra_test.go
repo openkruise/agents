@@ -193,7 +193,7 @@ func TestInfra_SelectSandboxesWithOptions_NamespaceScoped(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	assert.Equal(t, "sandbox-a", result[0].GetName())
-	assert.Equal(t, "team-a", result[0].GetNamespace())
+	assert.Equal(t, "team-a", result[0].GetGroup())
 }
 
 func TestInfra_SelectSandboxesWithOptions_WithoutUserReturnsNamespaceScopedResults(t *testing.T) {
@@ -210,6 +210,30 @@ func TestInfra_SelectSandboxesWithOptions_WithoutUserReturnsNamespaceScopedResul
 	})
 	require.NoError(t, err)
 	require.Len(t, result, 2)
+}
+
+func TestInfra_SelectSandboxesRejectsDuplicateID(t *testing.T) {
+	first := createTestSandbox("sandbox-a", "user", v1alpha1.SandboxRunning, true)
+	first.UID = "original"
+	first.Labels[v1alpha1.LabelSandboxID] = "shared-id"
+	second := first.DeepCopy()
+	second.Name = "sandbox-b"
+	second.UID = "other"
+	managerCache, _, err := cachetest.NewTestCache(t, first, second)
+	require.NoError(t, err)
+
+	result, err := (&Infra{Cache: managerCache}).SelectSandboxes(t.Context(), infra.SelectSandboxesOptions{User: "user"})
+	require.ErrorIs(t, err, infra.ErrSandboxIDAmbiguous)
+	assert.Empty(t, result)
+
+	// A pending write can make the cached fields stale, but not the instance ID.
+	pending := first.DeepCopy()
+	pending.ResourceVersion = "9999"
+	expectations.ResourceVersionExpectationExpect(pending)
+	t.Cleanup(func() { expectations.ResourceVersionExpectationDelete(pending) })
+	result, err = (&Infra{Cache: managerCache}).SelectSandboxes(t.Context(), infra.SelectSandboxesOptions{User: "user"})
+	require.ErrorIs(t, err, infra.ErrSandboxIDAmbiguous)
+	assert.Empty(t, result)
 }
 
 func TestInfra_GetSandbox(t *testing.T) {
@@ -343,7 +367,7 @@ func TestInfra_GetClaimedSandboxWithOptions_NamespaceScoped(t *testing.T) {
 		SandboxID: sandboxID,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "team-a", got.GetNamespace())
+	assert.Equal(t, "team-a", got.GetGroup())
 	assert.Equal(t, "sandbox-a", got.GetName())
 
 	got, err = infraInstance.GetSandbox(t.Context(), infra.GetSandboxOptions{
@@ -491,7 +515,7 @@ func TestInfra_GetSandbox_RetainsRouteRVObservedBeforePoll(t *testing.T) {
 
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	assert.Equal(t, "20", got.GetResourceVersion())
+	assert.Equal(t, "20", got.(*Sandbox).ResourceVersion)
 	assert.Equal(t, int64(2), retryCache.getCalls.Load())
 	assert.Equal(t, int64(1), stub.getCalls.Load())
 }
@@ -594,7 +618,7 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NotNil(t, got)
-			assert.Equal(t, "20", got.GetResourceVersion())
+			assert.Equal(t, "20", got.(*Sandbox).ResourceVersion)
 		})
 	}
 }
@@ -947,10 +971,11 @@ func TestInfra_CloneSandbox(t *testing.T) {
 	// Verify results
 	require.NoError(t, err)
 	require.NotNil(t, sbx)
-	assert.Equal(t, user, sbx.GetAnnotations()[v1alpha1.AnnotationOwner])
-	assert.Equal(t, checkpointID, sbx.GetLabels()[v1alpha1.LabelSandboxTemplate])
-	assert.Equal(t, "true", sbx.GetLabels()[v1alpha1.LabelSandboxIsClaimed])
-	assert.NotEmpty(t, sbx.GetAnnotations()[v1alpha1.AnnotationClaimTime])
+	native := sbx.(*Sandbox)
+	assert.Equal(t, user, native.Annotations[v1alpha1.AnnotationOwner])
+	assert.Equal(t, checkpointID, native.Labels[v1alpha1.LabelSandboxTemplate])
+	assert.Equal(t, "true", native.Labels[v1alpha1.LabelSandboxIsClaimed])
+	assert.NotEmpty(t, native.Annotations[v1alpha1.AnnotationClaimTime])
 
 	assert.Greater(t, metrics.Total, time.Duration(0))
 }

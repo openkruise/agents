@@ -25,6 +25,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -90,6 +91,17 @@ func newTestCache(t *testing.T, notifySandboxStatus bool, initObjs ...ctrlclient
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(agentsv1alpha1.AddToScheme(scheme))
 
+	// The fake client assigns resource versions but no UIDs. Policy updates
+	// and conditional deletes require the identity of the created policy.
+	hooks := interceptor.Funcs{
+		Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
+			if policy, ok := obj.(*agentsv1alpha1.TrafficPolicy); ok && policy.UID == "" {
+				policy.UID = uuid.NewUUID()
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}
+
 	builder := fake.NewClientBuilder().WithScheme(scheme)
 	for _, idx := range append(cache.GetIndexFuncs(), cache.SandboxManagerTemplateIndex()) {
 		builder = builder.WithIndex(idx.Obj, idx.FieldName, idx.Extract)
@@ -108,24 +120,22 @@ func newTestCache(t *testing.T, notifySandboxStatus bool, initObjs ...ctrlclient
 	}
 	var c *cache.Cache
 	if notifySandboxStatus {
-		builder.WithInterceptorFuncs(interceptor.Funcs{
-			SubResourceUpdate: func(ctx context.Context, client ctrlclient.Client, name string, obj ctrlclient.Object, opts ...ctrlclient.SubResourceUpdateOption) error {
-				if err := client.SubResource(name).Update(ctx, obj, opts...); err != nil {
-					return err
+		hooks.SubResourceUpdate = func(ctx context.Context, client ctrlclient.Client, name string, obj ctrlclient.Object, opts ...ctrlclient.SubResourceUpdateOption) error {
+			if err := client.SubResource(name).Update(ctx, obj, opts...); err != nil {
+				return err
+			}
+			if sandbox, ok := obj.(*agentsv1alpha1.Sandbox); ok && name == "status" {
+				// Like the informer, deliver the persisted version to current
+				// waiters. Later waiters read it on their first check.
+				expectations.ResourceVersionExpectationObserve(sandbox)
+				if entry, ok := c.GetWaitHooks().Load(cacheutils.WaitHookKey(sandbox)); ok {
+					entry.(*cacheutils.WaitEntry[*agentsv1alpha1.Sandbox]).Observe(sandbox.DeepCopy())
 				}
-				if sandbox, ok := obj.(*agentsv1alpha1.Sandbox); ok && name == "status" {
-					// Like the informer, deliver the persisted version to current
-					// waiters. Later waiters read it on their first check.
-					expectations.ResourceVersionExpectationObserve(sandbox)
-					if entry, ok := c.GetWaitHooks().Load(cacheutils.WaitHookKey(sandbox)); ok {
-						entry.(*cacheutils.WaitEntry[*agentsv1alpha1.Sandbox]).Observe(sandbox.DeepCopy())
-					}
-				}
-				return nil
-			},
-		})
+			}
+			return nil
+		}
 	}
-	fakeClient := builder.Build()
+	fakeClient := builder.WithInterceptorFuncs(hooks).Build()
 	mgrBuilder, err := controllers.NewMockManagerBuilder(t)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create mock manager builder: %w", err)

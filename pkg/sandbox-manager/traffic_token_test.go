@@ -135,6 +135,7 @@ func TestSandboxManagerRefreshTrafficAccessToken(t *testing.T) {
 		{name: "paused sandbox", mutate: func(s *v1alpha1.Sandbox) { s.Status.Phase = v1alpha1.SandboxPaused }, expectCalls: 1},
 		{name: "owner mismatch", user: "other", expectCode: managererrors.ErrorNotAllowed},
 		{name: "JWT disabled", mutate: func(s *v1alpha1.Sandbox) { delete(s.Annotations, identity.AnnotationEnableJwtAuth) }, expectCode: managererrors.ErrorConflict},
+		{name: "provisioning", mutate: func(s *v1alpha1.Sandbox) { s.Status.Conditions = nil }, expectCode: managererrors.ErrorConflict},
 		{name: "unsupported state", mutate: func(s *v1alpha1.Sandbox) { s.Status.Phase = v1alpha1.SandboxFailed }, expectCode: managererrors.ErrorConflict},
 		{name: "provider unavailable", providerError: providerErr, retryOnError: true, expectCode: managererrors.ErrorUnavailable, expectCalls: 2},
 		{name: "issuance lifecycle stopped", stopped: true, expectCode: managererrors.ErrorUnavailable},
@@ -198,54 +199,6 @@ func TestSandboxManagerRefreshTrafficAccessToken(t *testing.T) {
 			assert.Equal(t, tt.expectCalls, registered.Load())
 		})
 	}
-}
-
-type trafficTokenInfraBeforeIssue struct {
-	infra.Infrastructure
-	beforeIssue func(context.Context) error
-}
-
-func (i trafficTokenInfraBeforeIssue) IssueTrafficAccessToken(ctx context.Context, opts infra.IssueTrafficAccessTokenOptions) (infra.TrafficAccessToken, error) {
-	if err := i.beforeIssue(ctx); err != nil {
-		return infra.TrafficAccessToken{}, err
-	}
-	return i.Infrastructure.IssueTrafficAccessToken(ctx, opts)
-}
-
-func TestSandboxManagerRefreshTrafficAccessTokenRejectsReplacementBeforeIssue(t *testing.T) {
-	manager, client := setupTestManager(t, config.SandboxManagerOptions{})
-	manager.trafficTokenOptions = identity.TokenOptions{RequestedValidity: time.Hour}
-	manager.trafficTokenSingleflight = newTrafficTokenSingleflight()
-	sandbox := getSandboxForApiTest("replaced-before-issue")
-	sandbox.UID = "original-uid"
-	sandbox.Annotations[identity.AnnotationEnableJwtAuth] = v1alpha1.True
-	sandbox.Status.Conditions = []metav1.Condition{{Type: string(v1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}
-	CreateSandboxWithStatus(t, client, sandbox)
-	replacement := sandbox.DeepCopy()
-	replacement.UID = "replacement-uid"
-	replacement.ResourceVersion = ""
-	require.NotEqual(t, sandbox.UID, replacement.UID)
-	require.Equal(t, sandboxid.Resolve(sandbox), sandboxid.Resolve(replacement))
-
-	manager.infra = trafficTokenInfraBeforeIssue{Infrastructure: manager.infra, beforeIssue: func(ctx context.Context) error {
-		if err := client.Delete(ctx, sandbox); err != nil {
-			return err
-		}
-		if err := client.Create(ctx, replacement); err != nil {
-			return err
-		}
-		replacement.Status = sandbox.Status
-		return client.Status().Update(ctx, replacement)
-	}}
-	provider := &trafficTokenTestProvider{}
-	identity.RegisterProvider(provider)
-	t.Cleanup(func() { identity.RegisterProvider(identity.NewDefaultIdentityProvider()) })
-
-	result, err := manager.RefreshTrafficAccessToken(t.Context(), RefreshTrafficAccessTokenOptions{SandboxID: sandboxid.Resolve(sandbox), User: testUser})
-	require.ErrorContains(t, err, "changed during traffic access token issuance")
-	assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
-	assert.Empty(t, result)
-	assert.Zero(t, provider.calls.Load())
 }
 
 func TestSandboxManagerRefreshTrafficAccessTokenDoesNotReuseCompletedToken(t *testing.T) {
@@ -569,19 +522,19 @@ func TestSandboxManagerTrafficAccessTokenSingleflightIsPerSandbox(t *testing.T) 
 
 func TestTrafficTokenSingleflight(t *testing.T) {
 	singleflight := newTrafficTokenSingleflight()
-	key := trafficTokenFlightKey{namespace: "default", sandboxID: "sandbox-a", user: "owner"}
+	key := trafficTokenFlightKey{scope: "default", sandboxID: "sandbox-a", user: "owner"}
 	flight, leader := singleflight.acquire(key)
 	assert.True(t, leader)
 	joined, leader := singleflight.acquire(key)
 	assert.False(t, leader)
 	assert.Same(t, flight, joined)
-	otherNamespace := key
-	otherNamespace.namespace = "another"
+	otherScope := key
+	otherScope.scope = ""
 	otherUser := key
 	otherUser.user = "another-owner"
 	otherSandbox := key
 	otherSandbox.sandboxID = "sandbox-b"
-	for _, other := range []trafficTokenFlightKey{otherNamespace, otherUser, otherSandbox} {
+	for _, other := range []trafficTokenFlightKey{otherScope, otherUser, otherSandbox} {
 		separate, leader := singleflight.acquire(other)
 		require.True(t, leader)
 		singleflight.complete(other, separate, infra.TrafficAccessToken{}, nil)

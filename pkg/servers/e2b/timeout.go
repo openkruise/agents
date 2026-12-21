@@ -24,7 +24,6 @@ import (
 
 	"k8s.io/klog/v2"
 
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
@@ -71,18 +70,16 @@ func (sc *Controller) setSandboxTimeout(r *http.Request) *web.ApiError {
 		}, sbx)
 	}
 
-	autoPause, timeout := ParseTimeout(sbx)
-	if !timeout.IsZero() {
-		opts, extraAnnotations := sc.buildSetTimeoutOptions(ctx, sbx, autoPause, now, request.TimeoutSeconds)
-		if _, err := sbx.SaveTimeoutWithPolicy(ctx, infra.SaveTimeoutOptions{
-			Timeout:          opts,
-			ExtraAnnotations: extraAnnotations,
-		}, timeoututils.UpdatePolicyAlways); err != nil {
+	info := sbx.Info()
+	autoPause, endAt := ParseTimeout(info)
+	if !endAt.IsZero() {
+		opts := buildSetTimeoutOptions(ctx, info, autoPause, now, request.TimeoutSeconds)
+		if _, _, err := sc.manager.SaveTimeout(ctx, sbx, opts, timeoututils.UpdatePolicyAlways); err != nil {
 			return withSandboxResourceContext(&web.ApiError{
 				Message: fmt.Sprintf("Failed to set sandbox timeout: %v", err),
 			}, sbx)
 		}
-		log.Info("set sandbox timeout success", "id", id, "timeout", request.TimeoutSeconds, "options", opts)
+		log.Info("set sandbox timeout success", "id", id, "timeout", request.TimeoutSeconds, "options", opts.Timeout)
 	} else {
 		log.Info("skip set sandbox timeout")
 	}

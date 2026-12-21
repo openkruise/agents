@@ -227,8 +227,9 @@ func TestCreateSnapshot(t *testing.T) {
 			name: "checkpoint creation failed",
 			setupCtx: func(ctx context.Context) context.Context {
 				ctx = context.WithValue(ctx, cpStatusKey{}, v1alpha1.CheckpointStatus{
-					Phase:   v1alpha1.CheckpointFailed,
-					Message: "disk full",
+					Phase:        v1alpha1.CheckpointFailed,
+					CheckpointId: "cp-failed",
+					Message:      "disk full",
 				})
 				ctx = context.WithValue(ctx, tmplOverrideKey{}, tmplOverride{Name: "tmpl-failed", UID: "uid-failed"})
 				return ctx
@@ -242,7 +243,7 @@ func TestCreateSnapshot(t *testing.T) {
 			},
 			getSandbox:     claimSandbox,
 			errorCode:      0,
-			errorMsg:       "failed",
+			errorMsg:       "disk full",
 			expectResource: true,
 		},
 		{
@@ -305,12 +306,8 @@ func TestCreateSnapshot(t *testing.T) {
 
 			if tt.errorMsg != "" {
 				require.NotNil(t, apiErr, "expected error but got nil")
-				if tt.errorCode != 0 {
-					assert.Equal(t, tt.errorCode, apiErr.Code)
-				}
-				if tt.errorMsg != "" {
-					assert.Contains(t, apiErr.Message, tt.errorMsg)
-				}
+				assert.Equal(t, tt.errorCode, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tt.errorMsg)
 				if tt.expectResource {
 					assert.Contains(t, apiErr.Message, "sandboxResource=")
 				} else {

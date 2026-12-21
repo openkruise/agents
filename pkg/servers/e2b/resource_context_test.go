@@ -20,35 +20,37 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/openkruise/agents/pkg/servers/web"
 )
 
 func TestWithSandboxResourceContext(t *testing.T) {
 	tests := []struct {
-		name        string
-		apiErr      *web.ApiError
-		sandbox     metav1.Object
-		expectNil   bool
-		expectError string
+		name    string
+		apiErr  *web.ApiError
+		missing bool
+		want    *web.ApiError
 	}{
-		{name: "nil error remains nil", sandbox: &metav1.ObjectMeta{}, expectNil: true},
-		{name: "nil sandbox does not disclose context", apiErr: &web.ApiError{Message: "failed"}, expectError: "failed"},
-		{name: "authorized resource is appended", apiErr: &web.ApiError{Code: 500, Message: "failed"}, sandbox: &metav1.ObjectMeta{Namespace: "team-a", Name: "sandbox-a"}, expectError: "failed; sandboxResource=team-a/sandbox-a"},
-		{name: "existing context is not duplicated", apiErr: &web.ApiError{Message: "failed; sandboxResource=team-a/sandbox-a"}, sandbox: &metav1.ObjectMeta{Namespace: "team-a", Name: "sandbox-a"}, expectError: "failed; sandboxResource=team-a/sandbox-a"},
-		{name: "prefix-overlapping resource is still appended", apiErr: &web.ApiError{Message: "failed; sandboxResource=team-a/sandbox-a-2"}, sandbox: &metav1.ObjectMeta{Namespace: "team-a", Name: "sandbox-a"}, expectError: "failed; sandboxResource=team-a/sandbox-a-2; sandboxResource=team-a/sandbox-a"},
-		{name: "empty message gets the resource", apiErr: &web.ApiError{}, sandbox: &metav1.ObjectMeta{Namespace: "team-a", Name: "sandbox-a"}, expectError: "sandboxResource=team-a/sandbox-a"},
+		{name: "nil error remains nil"},
+		{name: "nil sandbox does not disclose context", missing: true,
+			apiErr: &web.ApiError{Message: "failed"}, want: &web.ApiError{Message: "failed"}},
+		{name: "authorized resource is appended", apiErr: &web.ApiError{Code: 500, Message: "failed"},
+			want: &web.ApiError{Code: 500, Message: "failed; sandboxResource=team-a/sandbox-a"}},
+		{name: "existing context is not duplicated", apiErr: &web.ApiError{Message: "failed; sandboxResource=team-a/sandbox-a"},
+			want: &web.ApiError{Message: "failed; sandboxResource=team-a/sandbox-a"}},
+		{name: "prefix-overlapping resource is still appended", apiErr: &web.ApiError{Message: "failed; sandboxResource=team-a/sandbox-a-2"},
+			want: &web.ApiError{Message: "failed; sandboxResource=team-a/sandbox-a-2; sandboxResource=team-a/sandbox-a"}},
+		{name: "empty message gets the resource", apiErr: &web.ApiError{},
+			want: &web.ApiError{Message: "sandboxResource=team-a/sandbox-a"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := withSandboxResourceContext(tt.apiErr, tt.sandbox)
-			if tt.expectNil {
-				assert.Nil(t, got)
+			if tt.missing {
+				assert.Equal(t, tt.want, withSandboxResourceContext(tt.apiErr, nil))
 				return
 			}
-			assert.Equal(t, tt.expectError, got.Message)
+			assert.Equal(t, tt.want, appendSandboxResource(tt.apiErr, "team-a", "sandbox-a"))
 		})
 	}
 }

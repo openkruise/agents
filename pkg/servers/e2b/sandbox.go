@@ -28,6 +28,7 @@ import (
 	"k8s.io/klog/v2"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxstate"
@@ -53,7 +54,7 @@ var (
 	deletableSandboxStates = append([]string{sandboxstate.Expired}, managedSandboxStates...)
 )
 
-func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, expectedStates []string) (infra.Sandbox, *web.ApiError) {
+func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, expectedStates []string) (*sandboxmanager.SandboxView, *web.ApiError) {
 	log := klog.FromContext(ctx).WithValues("sandboxID", sandboxID)
 	log.Info("getting sandbox of user")
 	user := GetUserFromContext(ctx)
@@ -76,7 +77,7 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 			Message: fmt.Sprintf("Cannot get sandbox %s: %v", sandboxID, err),
 		}
 	}
-	log.Info("sandbox found", "sandbox", klog.KObj(sbx))
+	log.Info("sandbox found", "sandbox", klog.KRef(sbx.GetGroup(), sbx.GetName()))
 	return sbx, nil
 }
 
@@ -109,58 +110,39 @@ func (sc *Controller) getNamespaceOfUser(user *models.CreatedTeamAPIKey) string 
 	return team.Name
 }
 
-func (sc *Controller) convertToE2BSandbox(sbx infra.Sandbox, accessToken, domain string) *models.Sandbox {
+func (sc *Controller) convertToE2BSandbox(info infra.SandboxInfo, credentials infra.SandboxCredentials, domain string) *models.Sandbox {
 	sandbox := &models.Sandbox{
-		SandboxID:       sbx.GetSandboxID(),
-		TemplateID:      sbx.GetTemplate(),
-		Domain:          domain,
-		EnvdVersion:     envdVersion,
-		EnvdAccessToken: accessToken,
-		// TrafficAccessToken is the transient access token minted during claim or
-		// clone; it is empty unless the sandbox opted into access-token issuance, so
-		// omitempty hides it on paths (list, etc.) that carry no token.
-		TrafficAccessToken:           sbx.GetTrafficAccessToken(),
-		TrafficAccessTokenExpiration: sbx.GetTrafficAccessTokenExpiration(),
+		SandboxID:                    info.ID,
+		TemplateID:                   info.Template,
+		Domain:                       domain,
+		EnvdVersion:                  envdVersion,
+		EnvdAccessToken:              credentials.RuntimeAccessToken,
+		TrafficAccessToken:           credentials.TrafficAccessToken,
+		TrafficAccessTokenExpiration: credentials.TrafficAccessTokenExpiration,
+		State:                        e2bSandboxState(info.State),
 	}
-	state, _ := sbx.GetState()
-	sandbox.State = e2bSandboxState(state)
-	annotations := sbx.GetAnnotations()
-	labels := sbx.GetLabels()
-
-	sandbox.Metadata = make(map[string]string, len(annotations)+len(labels))
-
-	// try to read labels as metadata for backward compatibility
-	for key, val := range labels {
-		if ValidateMetadataKey(key) {
-			sandbox.Metadata[key] = val
+	sandbox.Metadata = info.Metadata
+	if sandbox.Metadata == nil {
+		sandbox.Metadata = make(map[string]string)
+	}
+	if openKruise := info.OpenKruise; openKruise != nil {
+		if openKruise.ClaimMethod != "" {
+			sandbox.Metadata[agentsv1alpha1.LabelSandboxClaimMethod] = openKruise.ClaimMethod
 		}
-	}
-
-	for key, val := range annotations {
-		if ValidateMetadataKey(key) {
-			sandbox.Metadata[key] = val
-		}
-	}
-	if claimMethod, ok := labels[agentsv1alpha1.LabelSandboxClaimMethod]; ok {
-		sandbox.Metadata[agentsv1alpha1.LabelSandboxClaimMethod] = claimMethod
-	}
-	if annotations[models.ExtensionKeyReturnPodIP] == agentsv1alpha1.True {
-		if ip := sbx.GetIP(); ip != "" {
-			sandbox.Metadata[models.MetadataKeyPodIP] = ip
+		if openKruise.ReturnSandboxIP && info.IP != "" {
+			sandbox.Metadata[models.MetadataKeyPodIP] = info.IP
 		}
 	}
 	// Write protected resource context last so persisted metadata cannot spoof it.
-	sandbox.Metadata[models.MetadataKeySandboxResource] = fmt.Sprintf("%s/%s", sbx.GetNamespace(), sbx.GetName())
+	sandbox.Metadata[models.MetadataKeySandboxResource] = fmt.Sprintf("%s/%s", info.Group, info.Name)
 
-	claimTime, err := sbx.GetClaimTime()
-	if err != nil {
-		sandbox.StartedAt = "<unknown>"
-	} else {
-		sandbox.StartedAt = claimTime.Format(time.RFC3339)
+	sandbox.StartedAt = "<unknown>"
+	if !info.ClaimTime.IsZero() {
+		sandbox.StartedAt = info.ClaimTime.Format(time.RFC3339)
 	}
-	_, endAt := ParseTimeout(sbx)
+	_, endAt := ParseTimeout(info)
 	sandbox.EndAt = endAt.Format(time.RFC3339)
-	sandbox.CPUCount, sandbox.MemoryMB, sandbox.DiskSizeMB = e2bResource(sbx.GetResource())
+	sandbox.CPUCount, sandbox.MemoryMB, sandbox.DiskSizeMB = e2bResource(info.Resource)
 	return sandbox
 }
 
@@ -198,8 +180,7 @@ func ValidateMetadataKey(key string) bool {
 	return true
 }
 
-func ParseTimeout(sbx infra.Sandbox) (autoPause bool, timeoutAt time.Time) {
-	timeout := sbx.GetTimeout()
+func ParseTimeout(timeout infra.SandboxInfo) (autoPause bool, timeoutAt time.Time) {
 	if timeout.PauseTime.IsZero() {
 		return false, timeout.ShutdownTime
 	}
