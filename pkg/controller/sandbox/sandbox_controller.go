@@ -298,7 +298,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	}
 
 	logger.Info("Began to process Sandbox for reconcile")
-	if result, wait := r.waitForExpectations(ctx, box, pod); wait {
+	if result, wait := r.waitForExpectations(ctx, logger, box, pod); wait {
 		return result, nil
 	}
 
@@ -328,7 +328,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 
 	// ensure sandbox terminating
 	if !box.DeletionTimestamp.IsZero() {
-		return r.reconcileTerminating(ctx, args)
+		return r.reconcileTerminating(ctx, logger, args)
 	}
 
 	// Process VolumeClaimTemplates for persistent data recovery during sleep/wake operations
@@ -373,7 +373,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 
 	var earlyResult *reconcile.Result
 	var endPhaseSpan func(error)
-	requeueAfter, earlyResult, endPhaseSpan, err = r.ensurePhase(ctx, args, newStatus.Phase, requeueAfter)
+	requeueAfter, earlyResult, endPhaseSpan, err = r.ensurePhase(ctx, logger, args, newStatus.Phase, requeueAfter)
 	if endPhaseSpan != nil {
 		// The closure captures err via the named return variable so every exit
 		// path ends the Paused span exactly once with the final error.
@@ -412,8 +412,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 // waitForExpectations gates the reconcile on scale and resourceVersion
 // expectations. A true wait return means the caller must return the result
 // and wait for cache events (or a short retry when the cache is known stale).
-func (r *SandboxReconciler) waitForExpectations(ctx context.Context, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) (reconcile.Result, bool) {
-	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
+func (r *SandboxReconciler) waitForExpectations(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) (reconcile.Result, bool) {
 	if pod != nil {
 		core.ScaleExpectation.ObserveScale(utils.GetControllerKey(box), expectations.Create, pod.Name)
 	}
@@ -501,9 +500,8 @@ func annotateReconcileSpan(ctx context.Context, logger klog.Logger, box *agentsv
 
 // reconcileTerminating drives deletion of a sandbox whose DeletionTimestamp is
 // set, logging the start and successful finish of the delete flow.
-func (r *SandboxReconciler) reconcileTerminating(ctx context.Context, args core.EnsureFuncArgs) (ctrl.Result, error) {
+func (r *SandboxReconciler) reconcileTerminating(ctx context.Context, logger klog.Logger, args core.EnsureFuncArgs) (ctrl.Result, error) {
 	box := args.Box
-	logger := klog.FromContext(ctx)
 	if box.Status.Phase != agentsv1alpha1.SandboxFailed && box.Status.Phase != agentsv1alpha1.SandboxSucceeded {
 		logger.Info("Sandbox Delete started", "previousPhase", string(box.Status.Phase))
 	}
@@ -519,7 +517,7 @@ func (r *SandboxReconciler) reconcileTerminating(ctx context.Context, args core.
 // must return it directly without persisting status. A non-nil endSpan must be
 // deferred with the caller's final reconcile error: the Paused span deliberately
 // records the outcome of the whole iteration, including the final status write.
-func (r *SandboxReconciler) ensurePhase(ctx context.Context, args core.EnsureFuncArgs, phase agentsv1alpha1.SandboxPhase, requeueAfter time.Duration) (time.Duration, *reconcile.Result, func(error), error) {
+func (r *SandboxReconciler) ensurePhase(ctx context.Context, logger klog.Logger, args core.EnsureFuncArgs, phase agentsv1alpha1.SandboxPhase, requeueAfter time.Duration) (time.Duration, *reconcile.Result, func(error), error) {
 	switch phase {
 	case agentsv1alpha1.SandboxPending:
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxRunning)
@@ -573,7 +571,7 @@ func (r *SandboxReconciler) ensurePhase(ctx context.Context, args core.EnsureFun
 			requeueAfter = earlierRequeue(requeueAfter, max(time.Until(deadline), time.Millisecond))
 			if upgradeErr != nil {
 				// Controller-runtime ignores RequeueAfter on errors, so schedule bounded retries explicitly.
-				klog.FromContext(ctx).Error(upgradeErr, "installer upgrade will retry before its deadline")
+				logger.Error(upgradeErr, "installer upgrade will retry before its deadline")
 				requeueAfter = earlierRequeue(requeueAfter, time.Second)
 				upgradeErr = nil
 			}
@@ -587,7 +585,7 @@ func (r *SandboxReconciler) ensurePhase(ctx context.Context, args core.EnsureFun
 		// waits for its ShutdownTime while EnsureSandboxRecycled returns 0.
 		return earlierRequeue(requeueAfter, recycleRequeue), nil, nil, recycleErr
 	default:
-		klog.FromContext(ctx).Info("sandbox status phase is invalid", "phase", args.Box.Status.Phase)
+		logger.Info("sandbox status phase is invalid", "phase", args.Box.Status.Phase)
 		return 0, &reconcile.Result{RequeueAfter: requeueAfter}, nil, nil
 	}
 }
