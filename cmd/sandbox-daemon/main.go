@@ -67,7 +67,7 @@ func main() {
 	flag.StringVar(&opts.CRIEndpoint, "cri-endpoint", "unix:///run/containerd/containerd.sock",
 		"The unix socket of the node's container runtime.")
 	flag.StringVar(&opts.CheckpointRoot, "checkpoint-root", sandboxdaemon.DefaultCheckpointRoot,
-		"The node-local directory the daemon writes checkpoint artifacts into. It must be the same "+
+		"The directory the daemon writes checkpoint artifacts into. It must be the same "+
 			"path inside the container and on the host, because the path is handed to the runtime.")
 	flag.StringVar(&opts.SharedStorage, "shared-storage", "",
 		"Identifies the shared filesystem mounted at --checkpoint-root on every checkpoint node "+

@@ -1510,17 +1510,17 @@ func TestMarkCheckpointInUse(t *testing.T) {
 		{
 			name:           "adds the mark next to the agent finalizer",
 			stored:         newSharedCheckpointTestCP("cp-1", box),
-			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointInUseFinalizer},
+			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointArtifactsFinalizer},
 		},
 		{
 			name:           "already marked checkpoint stays marked",
-			stored:         newSharedCheckpointTestCP("cp-1", box, agentsv1alpha1.CheckpointInUseFinalizer),
-			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointInUseFinalizer},
+			stored:         newSharedCheckpointTestCP("cp-1", box, agentsv1alpha1.CheckpointArtifactsFinalizer),
+			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointArtifactsFinalizer},
 		},
 		{
 			name:           "stale copy carrying the mark is a conflict",
 			stored:         newSharedCheckpointTestCP("cp-1", box),
-			cached:         newSharedCheckpointTestCP("cp-1", box, agentsv1alpha1.CheckpointInUseFinalizer),
+			cached:         newSharedCheckpointTestCP("cp-1", box, agentsv1alpha1.CheckpointArtifactsFinalizer),
 			wantErr:        true,
 			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer},
 		},
@@ -1568,7 +1568,7 @@ func TestReleaseCheckpointsInUse(t *testing.T) {
 
 	// deleting is a checkpoint the resume already deleted, which the in-use
 	// mark keeps around until the restored pod is gone.
-	deleting := newSharedCheckpointTestCP("cp-deleting", box, agentsv1alpha1.CheckpointInUseFinalizer)
+	deleting := newSharedCheckpointTestCP("cp-deleting", box, agentsv1alpha1.CheckpointArtifactsFinalizer)
 	deleting.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
 
 	tests := []struct {
@@ -1582,7 +1582,7 @@ func TestReleaseCheckpointsInUse(t *testing.T) {
 		{
 			name: "releases every marked checkpoint of the sandbox, deleting ones included",
 			objs: []client.Object{
-				newSharedCheckpointTestCP("cp-live", box, agentsv1alpha1.CheckpointInUseFinalizer),
+				newSharedCheckpointTestCP("cp-live", box, agentsv1alpha1.CheckpointArtifactsFinalizer),
 				deleting,
 				newSharedCheckpointTestCP("cp-unmarked", box),
 			},
@@ -1590,13 +1590,13 @@ func TestReleaseCheckpointsInUse(t *testing.T) {
 		{
 			name: "leaves the checkpoints of other sandboxes alone",
 			objs: []client.Object{
-				newSharedCheckpointTestCP("cp-other", other, agentsv1alpha1.CheckpointInUseFinalizer),
+				newSharedCheckpointTestCP("cp-other", other, agentsv1alpha1.CheckpointArtifactsFinalizer),
 			},
 			wantInUse: []string{"cp-other"},
 		},
 		{
 			name: "checkpoint gone before the release is not an error",
-			objs: []client.Object{newSharedCheckpointTestCP("cp-live", box, agentsv1alpha1.CheckpointInUseFinalizer)},
+			objs: []client.Object{newSharedCheckpointTestCP("cp-live", box, agentsv1alpha1.CheckpointArtifactsFinalizer)},
 			funcs: interceptor.Funcs{Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
 				return errors.NewNotFound(schema.GroupResource{Group: "agents.kruise.io", Resource: "checkpoints"}, obj.GetName())
 			}},
@@ -1604,7 +1604,7 @@ func TestReleaseCheckpointsInUse(t *testing.T) {
 		},
 		{
 			name: "patch error is returned",
-			objs: []client.Object{newSharedCheckpointTestCP("cp-live", box, agentsv1alpha1.CheckpointInUseFinalizer)},
+			objs: []client.Object{newSharedCheckpointTestCP("cp-live", box, agentsv1alpha1.CheckpointArtifactsFinalizer)},
 			funcs: interceptor.Funcs{Patch: func(_ context.Context, _ client.WithWatch, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
 				return fmt.Errorf("patch forbidden")
 			}},
@@ -1643,7 +1643,7 @@ func TestReleaseCheckpointsInUse(t *testing.T) {
 				for _, name := range tt.wantInUse {
 					wantInUse = wantInUse || name == o.GetName()
 				}
-				assert.Equal(t, wantInUse, controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointInUseFinalizer), "checkpoint %s in use", o.GetName())
+				assert.Equal(t, wantInUse, controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointArtifactsFinalizer), "checkpoint %s in use", o.GetName())
 			}
 		})
 	}

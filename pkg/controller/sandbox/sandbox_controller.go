@@ -270,8 +270,19 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 			// A resumed sandbox has no finalizer, so the checkpoint its pod
 			// was restored from may still be marked in use when the sandbox
 			// is gone. The pod's deletion event brings its name back here.
-			if pod == nil && r.releaseCheckpointsInUse {
-				return reconcile.Result{}, r.checkpointControl.ReleaseCheckpointsInUse(ctx, req.Namespace, req.Name)
+			// The Sandbox is fetched first, so the pod has to be looked up
+			// here: a pod that outlived its Sandbox still maps the artifacts.
+			if r.releaseCheckpointsInUse {
+				orphan := &corev1.Pod{}
+				key := types.NamespacedName{Namespace: req.Namespace, Name: agentsv1alpha1.PodNameFor(box)}
+				switch err := r.Get(ctx, key, orphan); {
+				case err == nil:
+					// The pod is still there; keep the mark until it is gone.
+				case errors.IsNotFound(err):
+					return reconcile.Result{}, r.checkpointControl.ReleaseCheckpointsInUse(ctx, req.Namespace, req.Name)
+				default:
+					return reconcile.Result{}, err
+				}
 			}
 		}
 		return reconcile.Result{}, client.IgnoreNotFound(err)
@@ -320,14 +331,8 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		return ctrl.Result{}, err
 	}
 
-	// Both expectations are satisfied here, so a missing pod is really gone
-	// rather than not yet observed, and no pod can still use the checkpoints
-	// it was restored from.
-	if observed == nil && r.releaseCheckpointsInUse {
-		if err := r.checkpointControl.ReleaseCheckpointsInUse(ctx, box.Namespace, box.Name); err != nil {
-			klog.FromContext(ctx).Error(err, "failed to release checkpoints in use", "sandbox", klog.KObj(box))
-			return reconcile.Result{}, err
-		}
+	if err := r.releaseCheckpointsAfterPodGone(ctx, box, observed); err != nil {
+		return reconcile.Result{}, err
 	}
 
 	// ensure sandbox terminating
@@ -1567,4 +1572,18 @@ func (r *SandboxReconciler) resolveRetentionAnnotationOrDefault(ctx context.Cont
 		"annotation", agentsv1alpha1.AnnotationReservePausedSandboxDuration,
 		"value", raw)
 	return timeoututils.ForeverReservePausedSandboxDuration, true
+}
+
+// releaseCheckpointsAfterPodGone releases the in-use marks once both expectations
+// are satisfied and the pod is really gone rather than not yet observed, so no pod
+// can still be reading the checkpoints it was restored from.
+func (r *SandboxReconciler) releaseCheckpointsAfterPodGone(ctx context.Context, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
+	if pod != nil || !r.releaseCheckpointsInUse {
+		return nil
+	}
+	if err := r.checkpointControl.ReleaseCheckpointsInUse(ctx, box.Namespace, box.Name); err != nil {
+		klog.FromContext(ctx).Error(err, "failed to release checkpoints in use", "sandbox", klog.KObj(box))
+		return err
+	}
+	return nil
 }

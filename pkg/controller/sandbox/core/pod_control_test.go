@@ -996,7 +996,7 @@ func TestCreatePodRestoresSharedCheckpoint(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NoError(t, getPodErr)
-			assert.Equal(t, []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointInUseFinalizer}, got.Finalizers)
+			assert.Equal(t, []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointArtifactsFinalizer}, got.Finalizers)
 			assert.Equal(t, "cp-id", created.Annotations[annotationKey])
 			// Any checkpoint node may host the pod, so it is not pinned.
 			assert.Empty(t, created.Spec.NodeName)

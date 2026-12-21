@@ -97,7 +97,7 @@ spec:
         # the host's mount namespace. In shared storage mode use
         # `type: Directory` instead so the root is never created on the local
         # disk; the shared filesystem must be mounted on the host before the
-        # agent starts.
+        # daemon starts.
         - name: checkpoint-root
           hostPath:
             path: /var/lib/kruise-agents/checkpoints

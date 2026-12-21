@@ -261,8 +261,8 @@ func (c *CheckpointControl) GetCheckpointResumeData(ctx context.Context, box *ag
 			}
 			if loc := cpList[i].Status.CheckpointLocation; loc != nil {
 				switch {
-				case loc.Type == agentsv1alpha1.CheckpointSourceTypeLocal && loc.Local != nil:
-					data.RestoreNodeName = loc.Local.NodeName
+				case loc.Type == agentsv1alpha1.CheckpointSourceTypeNodeLocal && loc.NodeLocal != nil:
+					data.RestoreNodeName = cpList[i].Status.NodeName
 				case loc.Type == agentsv1alpha1.CheckpointSourceTypeRemote && loc.Remote != nil:
 					// The list does not deep copy, and the pod creation
 					// patches this object.
@@ -285,7 +285,7 @@ func (c *CheckpointControl) GetCheckpointResumeData(ctx context.Context, box *ag
 // only the resource version tells the two apart.
 func markCheckpointInUse(ctx context.Context, cli client.Client, cp *agentsv1alpha1.Checkpoint) error {
 	patched := cp.DeepCopy()
-	controllerutil.AddFinalizer(patched, agentsv1alpha1.CheckpointInUseFinalizer)
+	controllerutil.AddFinalizer(patched, agentsv1alpha1.CheckpointArtifactsFinalizer)
 	if err := cli.Patch(ctx, patched, client.MergeFromWithOptions(cp, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("failed to mark checkpoint %s in use: %w", cp.Name, err)
 	}
@@ -312,11 +312,11 @@ func (c *CheckpointControl) ReleaseCheckpointsInUse(ctx context.Context, namespa
 	}
 	for i := range cpList.Items {
 		cp := &cpList.Items[i]
-		if !controllerutil.ContainsFinalizer(cp, agentsv1alpha1.CheckpointInUseFinalizer) {
+		if !controllerutil.ContainsFinalizer(cp, agentsv1alpha1.CheckpointArtifactsFinalizer) {
 			continue
 		}
 		patched := cp.DeepCopy()
-		controllerutil.RemoveFinalizer(patched, agentsv1alpha1.CheckpointInUseFinalizer)
+		controllerutil.RemoveFinalizer(patched, agentsv1alpha1.CheckpointArtifactsFinalizer)
 		if err := c.Patch(ctx, patched, client.MergeFromWithOptions(cp, client.MergeFromWithOptimisticLock{})); client.IgnoreNotFound(err) != nil {
 			return fmt.Errorf("failed to release checkpoint %s: %w", cp.Name, err)
 		}
