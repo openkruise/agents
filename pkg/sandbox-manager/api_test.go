@@ -60,6 +60,7 @@ import (
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxroute"
+	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxroute/refresh"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/tracing"
@@ -2707,7 +2708,7 @@ func TestSandboxManagerPauseResumeRouteConfirmation(t *testing.T) {
 				s.UID = "uid-route-confirmation"
 				s.ResourceVersion = "10"
 			})
-			route, err := sandboxroute.RouteFromSandbox(box)
+			route, err := crroute.FromSandbox(box)
 			require.NoError(t, err)
 			requestCtx, cancel := context.WithCancel(context.WithValue(t.Context(), contextKey{}, contextValue))
 			defer cancel()

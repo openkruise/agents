@@ -104,58 +104,50 @@ func NewTestInfra(t *testing.T, opts ...config.SandboxManagerOptions) (*Infra, c
 
 func TestInfra_SelectSandboxes(t *testing.T) {
 	utestutils.InitLogOutput()
+	unlabeled := createTestSandbox("unlabeled", "user1", v1alpha1.SandboxRunning, true)
+	delete(unlabeled.Labels, v1alpha1.LabelSandboxIsClaimed)
+	pool := createTestSandbox("pool", "user1", v1alpha1.SandboxRunning, true)
+	pool.Labels[v1alpha1.LabelSandboxIsClaimed] = v1alpha1.False
 	tests := []struct {
 		name        string
-		sandboxes   []*v1alpha1.Sandbox
+		sandboxes   []client.Object
 		user        string
 		expectNames []string
-		expectCount int
 	}{
 		{
 			name: "select all sandboxes for user",
-			sandboxes: []*v1alpha1.Sandbox{
+			sandboxes: []client.Object{
 				createTestSandbox("sandbox-1", "user1", v1alpha1.SandboxRunning, true),
 				createTestSandbox("sandbox-2", "user1", v1alpha1.SandboxRunning, true),
 				createTestSandbox("sandbox-3", "user2", v1alpha1.SandboxRunning, true),
+				unlabeled,
+				pool,
 			},
 			user:        "user1",
 			expectNames: []string{"sandbox-1", "sandbox-2"},
 		},
 		{
 			name: "select with no matching user",
-			sandboxes: []*v1alpha1.Sandbox{
+			sandboxes: []client.Object{
 				createTestSandbox("sandbox-1", "user1", v1alpha1.SandboxRunning, true),
 				createTestSandbox("sandbox-2", "user1", v1alpha1.SandboxRunning, true),
 			},
-			user:        "user2",
-			expectNames: []string{},
+			user: "user2",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.expectCount == 0 {
-				tt.expectCount = len(tt.expectNames)
-			}
-
-			infraInstance, c := NewTestInfra(t)
-
-			for _, sbx := range tt.sandboxes {
-				CreateSandboxWithStatus(t, c, sbx)
-			}
-			time.Sleep(50 * time.Millisecond)
-
-			// Test SelectSandboxes
+			managerCache, _, err := cachetest.NewTestCache(t, tt.sandboxes...)
+			require.NoError(t, err)
+			infraInstance := &Infra{Cache: managerCache}
 			result, err := infraInstance.SelectSandboxes(t.Context(), infra.SelectSandboxesOptions{User: tt.user})
-			assert.NoError(t, err)
-			assert.Len(t, result, tt.expectCount)
-			if len(tt.expectNames) > 0 {
-				var gotNames []string
-				for _, sandbox := range result {
-					gotNames = append(gotNames, sandbox.GetName())
-				}
-				assert.ElementsMatch(t, tt.expectNames, gotNames)
+			require.NoError(t, err)
+			var gotNames []string
+			for _, sandbox := range result {
+				gotNames = append(gotNames, sandbox.GetName())
 			}
+			assert.ElementsMatch(t, tt.expectNames, gotNames)
 		})
 	}
 }
@@ -281,6 +273,51 @@ func TestInfra_GetSandbox(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInfra_CheckpointClaimBecomesVisibleOnDelivery(t *testing.T) {
+	box := makeClaimedSandbox("team-a", "checkpoint-replica", "10.0.0.1")
+	box.ResourceVersion = "10"
+	box.Labels[v1alpha1.LabelSandboxClaimMethod] = v1alpha1.ClaimMethodCheckpoint
+	box.Labels[v1alpha1.LabelSandboxSource] = v1alpha1.SandboxSourceK8s
+	box.Annotations[v1alpha1.AnnotationLock] = "checkpoint-lock"
+	provider, fakeClient, err := cachetest.NewTestCache(t, box)
+	require.NoError(t, err)
+
+	id := sandboxid.Resolve(box)
+	instance := &Infra{Cache: provider, Routes: stubRouteReader{id: box.ResourceVersion}}
+	lookup := infra.GetSandboxOptions{Namespace: box.Namespace, SandboxID: id}
+	owner := box.Annotations[v1alpha1.AnnotationOwner]
+	selection := infra.SelectSandboxesOptions{Namespace: box.Namespace, User: owner}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	_, err = instance.GetSandbox(ctx, lookup)
+	require.ErrorIs(t, err, infra.ErrSandboxNotFound)
+	sandboxes, err := instance.SelectSandboxes(ctx, selection)
+	require.NoError(t, err)
+	require.Empty(t, sandboxes)
+	quota, err := instance.ListLiveQuotaSandboxesByOwner(ctx, owner)
+	require.NoError(t, err)
+	require.Empty(t, quota)
+	_, err = AsSandbox(box, provider).GetRoute(ctx)
+	require.ErrorContains(t, err, "undelivered sandbox")
+
+	box.Annotations[v1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
+	require.NoError(t, fakeClient.Update(ctx, box))
+	delivered, err := instance.GetSandbox(ctx, lookup)
+	require.NoError(t, err)
+	route, err := delivered.GetRoute(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, id, route.ID)
+	assert.Equal(t, box.ResourceVersion, route.ResourceVersion)
+	sandboxes, err = instance.SelectSandboxes(ctx, selection)
+	require.NoError(t, err)
+	require.Len(t, sandboxes, 1)
+	quota, err = instance.ListLiveQuotaSandboxesByOwner(ctx, owner)
+	require.NoError(t, err)
+	require.Len(t, quota, 1)
+	assert.Equal(t, "checkpoint-lock", quota[0].LockString)
 }
 
 func TestInfra_GetClaimedSandboxWithOptions_NamespaceScoped(t *testing.T) {
@@ -468,6 +505,7 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 		expectRV       bool
 		expectAPICalls int64
 		replaced       bool
+		checkpoint     bool
 	}{
 		{
 			name:           "newer route refreshes by cached object key",
@@ -481,6 +519,20 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			cacheRV:        "10",
 			expectRV:       true,
 			expectAPICalls: 1,
+		},
+		{
+			name:           "newer route refreshes a checkpoint informer hit before delivery",
+			cacheRV:        "10",
+			routeRV:        "20",
+			expectAPICalls: 1,
+			checkpoint:     true,
+		},
+		{
+			name:           "unsatisfied version expectation refreshes a checkpoint informer hit before delivery",
+			cacheRV:        "10",
+			expectRV:       true,
+			expectAPICalls: 1,
+			checkpoint:     true,
 		},
 		{
 			name:           "equal route resource version uses cache",
@@ -506,6 +558,11 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			}
 			cacheSbx := apiSbx.DeepCopy()
 			cacheSbx.ResourceVersion = tt.cacheRV
+			if tt.checkpoint {
+				cacheSbx.Labels[v1alpha1.LabelSandboxClaimMethod] = v1alpha1.ClaimMethodCheckpoint
+				apiSbx.Labels[v1alpha1.LabelSandboxClaimMethod] = v1alpha1.ClaimMethodCheckpoint
+				apiSbx.Annotations[v1alpha1.AnnotationClaimTime] = "2026-12-18T00:00:00Z"
+			}
 			if tt.replaced {
 				apiSbx.UID = "replacement"
 			}
@@ -554,6 +611,14 @@ func TestInfra_GetClaimedSandbox_StaleCacheFallback_APIReaderRequiresClaimedLabe
 		{
 			name:   "claimed label false",
 			labels: map[string]string{v1alpha1.LabelSandboxIsClaimed: v1alpha1.False},
+		},
+		{
+			name: "checkpoint restore has not completed delivery",
+			labels: map[string]string{
+				v1alpha1.LabelSandboxIsClaimed:   v1alpha1.True,
+				v1alpha1.LabelSandboxClaimMethod: v1alpha1.ClaimMethodCheckpoint,
+				v1alpha1.LabelSandboxSource:      v1alpha1.SandboxSourceK8s,
+			},
 		},
 		{
 			name: "resolved ID no longer matches request",

@@ -101,3 +101,45 @@ Namespaces and, in Secret storage mode, Secrets in the system
 namespace. A startup failure is returned to the caller. An unexpected cache
 exit after the startup check terminates the process, as for the shared
 controller manager.
+
+## Service visibility during a rolling upgrade
+
+Service queries, route publishers and quota observations include OpenKruise
+Sandboxes marked as delivered. Native Checkpoint claims set the claimed label
+at creation and record the claim timestamp after runtime initialization and
+mounts. Their replicas become visible when that timestamp is persisted. A
+Sandbox retained after failure can withdraw an older route using its resource
+key and version, even when it lacks the delivery mark. SessionService uses
+its own verified member lookup for the runtime credential. If the bound
+member is gone or no longer eligible, Gateway returns
+`502 BoundSandboxUnavailable` and preserves the session binding. Service
+unavailability or a failed backend read returns `503 SessionManagerUnavailable`.
+
+Sandboxes controlled by a SandboxTemplate Version still publish the template
+build route for authenticated context uploads. They stay outside service lists
+and quota accounting.
+
+The OpenKruise adapter projects delivered observations into the existing
+`sandboxroute.Route` model before publishing them to Manager. Manager wires the
+route source separately from the Sandbox business interfaces. Peer refresh
+continues to use the existing route format and deletion watermarks.
+Traffic-triggered wake checks delivery before resuming and again before
+projecting the refreshed route.
+
+Upgrade the Controller first, then Manager and Gateway. Once the last old
+route publisher has stopped and its in-flight peer refresh requests have
+drained, roll any Manager and Gateway receivers that ran during the overlap
+to rebuild their in-memory routes. Wait for initial informer synchronization
+before verifying visibility. Active entries do not expire when the deletion
+fence retention period elapses.
+
+## Legacy route projection
+
+The shared `pkg/sandboxroute` package owns route values, validation and
+ordering. The OpenKruise projection in `pkg/sandboxroute/projection` is
+shared by the native controller, the CR-backed Sandbox infrastructure,
+Gateway and SessionService. It shares native lifecycle and traffic field
+readers with other Sandbox callers through `pkg/sandboxobservation`. The
+projection's dependencies exclude caches, Controller reconciliation, feature
+gates and Manager. Manager subscribes to route events and reads the projected
+routes through the Infra contract.

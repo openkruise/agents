@@ -37,6 +37,7 @@ import (
 	session "github.com/openkruise/agents/pkg/sessionservice"
 	"github.com/openkruise/agents/pkg/sessionservice/allocator"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
+	"github.com/openkruise/agents/pkg/utils"
 )
 
 const SessionHeader = "x-kruise-agent-session-id"
@@ -96,8 +97,13 @@ func ParseAuthority(authority string) (uid string, port int, matched bool, err e
 	return uid, port, true, nil
 }
 
+type servingStore interface {
+	session.Store
+	GetMemberRuntimeToken(context.Context, session.SessionService, sandboxroute.Route) (string, error)
+}
+
 type servingResources struct {
-	servingStore session.Store
+	servingStore servingStore
 	allocator    *allocator.Allocator
 }
 
@@ -121,7 +127,7 @@ func randomSessionID() (string, error) {
 }
 
 // Configure installs the Store once at the Gateway composition boundary.
-func (s *Service) Configure(store session.Store) error {
+func (s *Service) Configure(store servingStore) error {
 	if store == nil {
 		return errNilStore
 	}
@@ -138,6 +144,8 @@ func (s *Service) Stop() { s.resources.Store(nil) }
 type Result struct {
 	sandboxroute.Route
 	SessionID string
+	// RuntimeToken is private to the runtime port forwarding path.
+	RuntimeToken string `json:"-"`
 }
 
 // ResolveRoute resolves SessionService traffic before allocating a Session. A policy
@@ -185,7 +193,18 @@ func (s *Service) ResolveRoute(ctx context.Context, uid, sessionID string, port 
 		if err != nil {
 			return Result{}, err
 		}
-		return Result{Route: route, SessionID: sessionID}, nil
+		result := Result{Route: route, SessionID: sessionID}
+		if port == utils.RuntimePort {
+			result.RuntimeToken, err = resources.servingStore.GetMemberRuntimeToken(ctx, parent, route)
+			if err != nil {
+				mapped := mapAllocationError(err)
+				if mapped == ErrSessionManagerUnavailable {
+					klog.FromContext(ctx).Error(err, "SessionService runtime credential lookup failed", "namespace", parent.Namespace, "sessionService", parent.Name)
+				}
+				return Result{}, mapped
+			}
+		}
+		return result, nil
 	}
 }
 

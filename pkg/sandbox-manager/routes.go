@@ -19,44 +19,23 @@ package sandbox_manager
 import (
 	"context"
 
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 )
 
-func (m *SandboxManager) handleSandboxRouteEvent(ctx context.Context, event infra.SandboxRouteEvent) {
+func (m *SandboxManager) handleSandboxRouteEvent(ctx context.Context, event sandboxroute.Event) {
 	log := klog.FromContext(ctx)
 	if event.Delete != nil {
 		result := m.proxy.Delete(*event.Delete)
 		sandboxroute.LogMutation(log, "delete", *event.Delete, result)
 		return
 	}
-	if event.Sandbox == nil {
+	if event.Upsert == nil {
 		log.Error(nil, "discarding empty manager route event")
 		return
 	}
-
-	key := types.NamespacedName{
-		Namespace: event.Sandbox.GetNamespace(),
-		Name:      event.Sandbox.GetName(),
-	}
-	deletion := sandboxroute.Route{
-		Namespace:       key.Namespace,
-		Name:            key.Name,
-		ResourceVersion: event.Sandbox.GetResourceVersion(),
-	}
-	if event.Sandbox.GetDeletionTimestamp() != nil {
-		result := m.proxy.Delete(deletion)
-		sandboxroute.LogMutation(log, "delete", deletion, result)
-		return
-	}
-	route, err := event.Sandbox.GetRoute(ctx)
-	if err != nil {
-		log.Error(err, "failed to project manager route", "namespace", key.Namespace, "name", key.Name)
-		return
-	}
+	route := *event.Upsert
 	result := m.proxy.SetRoute(route)
 	sandboxroute.LogMutation(log, "upsert", route, result)
 }

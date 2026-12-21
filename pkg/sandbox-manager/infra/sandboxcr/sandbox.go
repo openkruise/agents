@@ -34,6 +34,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxroute"
+	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
@@ -91,7 +92,10 @@ func (s *Sandbox) GetRoute(ctx context.Context) (sandboxroute.Route, error) {
 		}
 		s.routeNeedsRefresh = false
 	}
-	return sandboxroute.RouteFromSandbox(s.Sandbox)
+	if !utils.IsSandboxDelivered(s.Sandbox) {
+		return sandboxroute.Route{}, fmt.Errorf("cannot project a route for an undelivered sandbox")
+	}
+	return crroute.FromSandbox(s.Sandbox)
 }
 
 func (s *Sandbox) GetTemplate() string {

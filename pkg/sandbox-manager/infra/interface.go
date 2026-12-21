@@ -44,25 +44,6 @@ type QuotaSandboxSourceProvider interface {
 	GetQuotaSandboxSource() QuotaSandboxSource
 }
 
-// SandboxRouteEvent carries one Sandbox observation or deletion. Normal
-// deletions include their Kubernetes resource version; an empty deletion
-// resource version is reserved for DeletedFinalStateUnknown.
-type SandboxRouteEvent struct {
-	Sandbox Sandbox
-	Delete  *sandboxroute.Route
-}
-
-// SandboxRouteEventHandler consumes one neutral Sandbox informer event.
-type SandboxRouteEventHandler func(context.Context, SandboxRouteEvent)
-
-// SandboxRouteSource hides backend-specific informer registration. Sources
-// emit only Sandboxes within their configured observation scope, leaving
-// projection and route mutation in Manager. A subscription lives for the
-// process lifetime.
-type SandboxRouteSource interface {
-	Subscribe(context.Context, SandboxRouteEventHandler) error
-}
-
 type QuotaSandboxSource interface {
 	ListLiveQuotaSandboxesByOwner(context.Context, string) ([]QuotaSandboxSnapshot, error)
 	Subscribe(context.Context, func(QuotaSandboxEvent)) (QuotaSandboxSubscription, error)
@@ -224,12 +205,6 @@ type Builder interface {
 	Build() Infrastructure
 }
 
-// RouteReader exposes local route state needed to detect an informer
-// cache hit that lags a previously observed routing event.
-type RouteReader interface {
-	LoadRoute(sandboxID string) (sandboxroute.Route, bool)
-}
-
 // ErrSandboxNotFound reports that a claimed sandbox definitively does not
 // exist. It is the boundary contract of Infrastructure.GetSandbox: callers
 // classify a lookup failure with errors.Is against this sentinel, so an
@@ -274,7 +249,7 @@ type Infrastructure interface {
 	// HasCheckpoint may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
 	HasCheckpoint(ctx context.Context, opts HasCheckpointOptions) (bool, error)
 	GetCache() cache.Provider // Get the CacheProvider for the infra
-	GetSandboxRouteSource() SandboxRouteSource
+	GetSandboxRouteSource() sandboxroute.Source
 	SelectSandboxes(ctx context.Context, opts SelectSandboxesOptions) ([]Sandbox, error)
 	// GetSandbox looks up a claimed sandbox. Implementations may poll or fall
 	// back while ctx is live; callers must pass a context with a deadline.
