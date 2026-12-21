@@ -34,10 +34,10 @@ import (
 	"github.com/openkruise/agents/pkg/pausedretention"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
-	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
@@ -344,7 +344,7 @@ func (sc *Controller) connectSandbox(r *http.Request, request models.SetTimeoutR
 		return web.ApiResponse[*models.Sandbox]{}, withSandboxResourceContext(err, sbx)
 	}
 	log.Info("sandbox timeout updated")
-	body := sc.convertToE2BSandbox(sbx, utils.GetAccessToken(sbx), domain)
+	body := sc.convertToE2BSandbox(sbx, sandboxobservation.AccessToken(sbx), domain)
 
 	return web.ApiResponse[*models.Sandbox]{
 		Code: statusCode,

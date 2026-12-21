@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
@@ -211,7 +212,7 @@ func TestCreatePod(t *testing.T) {
 			// Condition assertion
 			if tt.expectCond {
 				require.NotNil(t, tt.newStatus, "NewStatus should not be nil when expecting condition")
-				cond := utils.GetSandboxCondition(tt.newStatus, string(agentsv1alpha1.SandboxConditionReady))
+				cond := sandboxobservation.Condition(tt.newStatus, string(agentsv1alpha1.SandboxConditionReady))
 				require.NotNil(t, cond, "expected Ready condition to be set")
 				assert.Equal(t, metav1.ConditionFalse, cond.Status)
 				assert.Equal(t, tt.expectReason, cond.Reason)
@@ -219,7 +220,7 @@ func TestCreatePod(t *testing.T) {
 					assert.Contains(t, cond.Message, tt.expectMessage)
 				}
 			} else {
-				cond := utils.GetSandboxCondition(tt.newStatus, string(agentsv1alpha1.SandboxConditionReady))
+				cond := sandboxobservation.Condition(tt.newStatus, string(agentsv1alpha1.SandboxConditionReady))
 				assert.Nil(t, cond, "did not expect Ready condition to be set")
 			}
 

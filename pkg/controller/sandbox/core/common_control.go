@@ -38,6 +38,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
@@ -203,7 +204,7 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	}
 
 	// If RuntimeInitialized is pending (set during resume), wait for Pod Ready then run Initialize.
-	initCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+	initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 	if initCond != nil && initCond.Status != metav1.ConditionTrue {
 		pCond := utils.GetPodCondition(&pod.Status, corev1.PodReady)
 		if pCond == nil || pCond.Status != corev1.ConditionTrue {
@@ -227,7 +228,7 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	// and a hook attempt against a not-ready pod only fails terminally within
 	// the single-attempt policy — the same recovery a transient mid-run pod
 	// failure produces, so a separate recheck adds no protection.
-	if postResumeCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook)); postResumeCond != nil {
+	if postResumeCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook)); postResumeCond != nil {
 		if progress := r.lifecycleHooks.reconcilePostResume(ctx, box, pod, newStatus); !progress.Terminal {
 			// The only non-terminal outcome is a busy execution slot: hold Ready
 			// back while the hook remains pending and retry with its delay.
@@ -295,7 +296,7 @@ func defaultSyncStatusFromPod(
 		return
 	}
 	pCond := utils.GetPodCondition(&pod.Status, corev1.PodReady)
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
 	reason, message, failed := "", "", false
 	if normalizePodStartupFailure != nil {
 		reason, message, failed = normalizePodStartupFailure(pod)
@@ -357,7 +358,7 @@ func (r *commonControl) EnsureSandboxResumed(ctx context.Context, args EnsureFun
 		return err
 	}
 	pod, _, newStatus := args.Pod, args.Box, args.NewStatus
-	resumedCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+	resumedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 	if pod != nil && resumedCond != nil && resumedCond.Status == metav1.ConditionTrue {
 		newStatus.Phase = agentsv1alpha1.SandboxRunning
 		r.syncStatusFromPod(pod, newStatus, false)
@@ -451,7 +452,7 @@ func (r *commonControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureFu
 	// Running path does not pick it up. An abandoned upgrade keeps the marker
 	// and the normal Running path executes the hook.
 	if args.NewStatus.Phase == agentsv1alpha1.SandboxRunning {
-		upgradeCond := utils.GetSandboxCondition(args.NewStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+		upgradeCond := sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 		if upgradeCond != nil && upgradeCond.Reason == agentsv1alpha1.SandboxUpgradingReasonSucceeded {
 			r.lifecycleHooks.ClearActivePostResume(args.Box, args.NewStatus)
 		}
@@ -581,7 +582,7 @@ func inplaceWriteErrorMessage(err error) string {
 // isInplaceUpdateTerminal returns true if the InplaceUpdate condition has already
 // reached a terminal state that should not be re-evaluated.
 func isInplaceUpdateTerminal(newStatus *agentsv1alpha1.SandboxStatus) bool {
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	if cond == nil {
 		return false
 	}
@@ -599,7 +600,7 @@ func isInplaceUpdateTerminal(newStatus *agentsv1alpha1.SandboxStatus) bool {
 // isInplaceUpdateDeliveryBlocked reports whether InplaceUpdate records a terminal failure that blocks delivery.
 // Immutable template mismatches and legacy Failed conditions leave Ready to Pod synchronization.
 func isInplaceUpdateDeliveryBlocked(newStatus *agentsv1alpha1.SandboxStatus) bool {
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	return cond != nil && (cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected ||
 		cond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize)
 }
@@ -643,7 +644,7 @@ func (r *commonControl) handleInplaceUpdateSandbox(ctx context.Context, args Ens
 		case inplaceupdate.ClassifyError(err) == inplaceupdate.InplaceUpdateUnsupportedResize:
 			reason = agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize
 		}
-		previous := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+		previous := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 		if previous == nil || previous.Status != metav1.ConditionFalse || previous.Reason != reason || previous.Message != msg {
 			r.recorder.Eventf(box, corev1.EventTypeWarning, "InplaceUpdateFailed", "%s", failureMessage)
 		}
@@ -670,7 +671,7 @@ func (r *commonControl) handleInplaceUpdateSandbox(ctx context.Context, args Ens
 		if err != nil {
 			msg = utils.TruncateConditionMessage(inplaceWriteErrorMessage(err))
 			// Compare the condition before writing; calculateStatus clears the old condition for a new target.
-			previous := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+			previous := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 			report = previous == nil || previous.Status != metav1.ConditionFalse ||
 				previous.Reason != agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating || previous.Message != msg
 		}

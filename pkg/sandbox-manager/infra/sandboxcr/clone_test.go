@@ -54,6 +54,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/utils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
@@ -341,7 +342,7 @@ func TestNewSandboxFromTemplate_NamingAndClaimIsolation(t *testing.T) {
 			assert.Equal(t, "demo", sbx.Labels["app"])
 			assert.Equal(t, "demo", sbx.GetPodLabels()["app"])
 			assert.Equal(t, "yes", sbx.GetPodLabels()["preserve"])
-			assert.Equal(t, tt.opts.Lifecycle.WakeOnIngressTraffic, utils.WakeOnIngressTrafficEnabled(sbx.Sandbox))
+			assert.Equal(t, tt.opts.Lifecycle.WakeOnIngressTraffic, sandboxobservation.WakeOnIngressTrafficEnabled(sbx.Sandbox))
 			assert.Equal(t, tt.wantWakeTimeout, utils.WakeOnIngressTrafficPauseTimeout(sbx.Sandbox))
 		})
 	}

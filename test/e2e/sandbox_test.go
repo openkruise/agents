@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -161,7 +162,7 @@ var _ = Describe("Sandbox", func() {
 			Expect(sandbox.Status.NodeName).NotTo(BeEmpty())
 
 			By("Verifying sandbox ready condition is set")
-			readyCondition := utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
+			readyCondition := sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
 			Expect(readyCondition).NotTo(BeNil())
 			Expect(readyCondition.Status).To(Equal(metav1.ConditionTrue))
 		})
@@ -492,7 +493,7 @@ var _ = Describe("Sandbox", func() {
 					Name:      sandbox.Name,
 					Namespace: sandbox.Namespace,
 				}, sandbox)
-				cond := utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
+				cond := sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
 				g.Expect(cond).NotTo(BeNil())
 				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 				g.Expect(cond.Reason).To(Equal(agentsv1alpha1.SandboxReadyReasonPodCreateFailed))
@@ -589,7 +590,7 @@ var _ = Describe("Sandbox", func() {
 					Name:      sandbox.Name,
 					Namespace: sandbox.Namespace,
 				}, sandbox)
-				condition := utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
+				condition := sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
 				if condition.Status != metav1.ConditionTrue {
 					klog.InfoS("fetch sandbox pod status", "status", utils.DumpJson(pod.Status))
 				}

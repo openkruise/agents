@@ -34,6 +34,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	agentsruntime "github.com/openkruise/agents/pkg/utils/runtime"
 )
@@ -100,7 +101,7 @@ func (r *SandboxRecycleControl) ensureSandboxRecycled(ctx context.Context, args 
 	// that still fails would report the same failure on every reconcile, with a
 	// duplicate Warning event, an overwritten condition and, with
 	// cleanup-retain-on-failure, a ShutdownTime pushed later each time.
-	if cond := utils.GetSandboxCondition(args.NewStatus, string(agentsv1alpha1.SandboxConditionRecycling)); cond != nil {
+	if cond := sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionRecycling)); cond != nil {
 		switch cond.Reason {
 		case agentsv1alpha1.SandboxRecyclingReasonSucceeded:
 			return 0, nil
@@ -133,7 +134,7 @@ func (r *SandboxRecycleControl) doRecycle(ctx context.Context, args EnsureFuncAr
 		return 0, err
 	}
 
-	recycleCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionRecycling))
+	recycleCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionRecycling))
 	if recycleCond == nil {
 		recycleCond = &metav1.Condition{
 			Type:               string(agentsv1alpha1.SandboxConditionRecycling),

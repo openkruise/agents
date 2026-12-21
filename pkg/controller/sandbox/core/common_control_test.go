@@ -41,6 +41,7 @@ import (
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/revision"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
@@ -150,7 +151,7 @@ func TestDefaultSyncStatusFromPodReadyTransitionTime(t *testing.T) {
 			defaultSyncStatusFromPod(pod, status, true, normalize)
 			after := time.Now()
 
-			condition := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+			condition := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 			require.NotNil(t, condition)
 			assert.Equal(t, tt.wantStatus, condition.Status)
 			assert.Equal(t, wantReason, condition.Reason)
@@ -777,7 +778,7 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 						podReady := utils.GetPodCondition(&pod.Status, corev1.PodReady)
 						podReady.Status = corev1.ConditionFalse
 						podReady.Message = "containers with unready status: [sandbox]"
-						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						ready := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 						ready.Reason, ready.Message = tt.priorReadyReason, "previous update failed"
 					}
 				}
@@ -840,14 +841,14 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 			if tt.claimKind != "" {
 				status := tt.args.NewStatus
 				if tt.claimKind == "resize-unsupported" {
-					update := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+					update := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 					require.NotNil(t, update)
 					require.Equal(t, "cannot deliver in-place update: in-place pod resize not supported: pods \"test-sandbox\" is forbidden: resize disabled", update.Message)
 					require.True(t, isInplaceUpdateTerminal(status))
 				}
 				if tt.expectReason == "" {
-					require.Nil(t, utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
-					ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+					require.Nil(t, sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
+					ready := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 					require.NotNil(t, ready)
 					if tt.expectReady {
 						require.Equal(t, metav1.ConditionTrue, ready.Status)
@@ -858,18 +859,18 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 				} else {
 					assertInplaceConditions(t, status, tt.expectReady, tt.expectReason)
 					if tt.claimKind == "immutable" {
-						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						ready := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 						require.Equal(t, agentsv1alpha1.SandboxReadyReasonPodReady, ready.Reason)
 						require.Empty(t, ready.Message)
 					}
 					if tt.expectReason == agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded {
-						update := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+						update := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 						if tt.claimKind == "terminal" {
 							require.Empty(t, update.Message)
 						} else {
 							require.Equal(t, "in-place update completed successfully", update.Message)
 							// syncStatusFromPod derives Ready from the written Pod; Succeeded does not guarantee readiness.
-							ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+							ready := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 							if tt.expectReady {
 								require.Equal(t, agentsv1alpha1.SandboxReadyReasonPodReady, ready.Reason)
 							}
@@ -881,7 +882,7 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 				// ProbeValid verdict (no probes configured) and syncStatusFromPod
 				// fills PodInfo. An unfinished or delivery-blocking update returns
 				// early and leaves both untouched.
-				probe := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionProbeValid))
+				probe := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionProbeValid))
 				if tt.wait || isRejectedReason(tt.expectReason) {
 					require.NotNil(t, probe)
 					require.Equal(t, "OldProbeConfig", probe.Reason)
@@ -906,7 +907,7 @@ func TestCommonControl_EnsureSandboxUpdated(t *testing.T) {
 				if tt.claimKind == "terminal" {
 					require.Empty(t, events)
 					if isRejectedReason(tt.expectReason) {
-						update := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+						update := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 						require.Equal(t, "previous update failed", update.Message)
 					}
 					before := status.DeepCopy()
@@ -1122,7 +1123,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 						require.Equal(t, "gold", pod.Labels["tier"])
 						require.Equal(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
 						require.Nil(t, podState(t, pod))
-						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						ready := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 						require.True(t, ready.LastTransitionTime.Equal(&readySince), "Ready must not transition")
 					},
 				},
@@ -1158,7 +1159,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
 					check: func(t *testing.T, pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
 						require.Equal(t, "gold", pod.Labels["tier"])
-						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						ready := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 						require.True(t, ready.LastTransitionTime.Equal(&readySince), "Ready follows the Pod transition time")
 					},
 				},
@@ -1230,7 +1231,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
 					wantReady: metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
 					check: func(t *testing.T, _ *corev1.Pod, status *agentsv1alpha1.SandboxStatus) {
-						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						ready := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 						require.Equal(t, msgIncomplete, ready.Message)
 					},
 				},
@@ -1282,7 +1283,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 						require.Empty(t, pod.Spec.Containers[0].Command)
 						require.NotEqual(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
 						require.Equal(t, pod.UID, status.PodInfo.PodUID)
-						ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+						ready := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 						require.True(t, ready.LastTransitionTime.Equal(&readySince), "Ready must not transition")
 					},
 				},
@@ -1603,7 +1604,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 					require.NoError(t, err)
 				}
 
-				update := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+				update := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 				require.NotNil(t, update)
 				require.Equal(t, s.wantUpdate, update.Reason)
 				require.Equal(t, s.wantMessage, update.Message)
@@ -1612,7 +1613,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 					wantUpdateStatus = metav1.ConditionTrue
 				}
 				require.Equal(t, wantUpdateStatus, update.Status)
-				ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+				ready := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 				require.NotNil(t, ready)
 				require.Equal(t, s.wantReady, ready.Status)
 				require.Equal(t, s.wantReadyReason, ready.Reason)
@@ -1845,14 +1846,14 @@ func TestCommonControl_EnsureSandboxUpdated_InitializePath(t *testing.T) {
 			}
 			require.NoError(t, err)
 
-			readyCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
+			readyCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
 			require.NotNil(t, readyCond, "expected Ready condition to exist")
 			if readyCond.Status != tt.expectReady {
 				t.Errorf("expected Ready=%s, got %s", tt.expectReady, readyCond.Status)
 			}
 
 			if tt.expectInitDone {
-				initCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+				initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 				require.NotNil(t, initCond, "expected RuntimeInitialized condition to exist")
 			}
 
@@ -3074,7 +3075,7 @@ func TestPodControl_CreatePod_WithCheckpointDelta(t *testing.T) {
 				})
 				require.NoError(t, err)
 			}
-			assert.Nil(t, utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized)))
+			assert.Nil(t, sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized)))
 			for k, v := range tt.expectLabels {
 				assert.Equal(t, v, pod.Labels[k])
 			}
@@ -3592,7 +3593,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceNotDone(t *testing.T) {
 	require.Equal(t, agentsv1alpha1.SandboxRunning, newStatus.Phase)
 	require.Equal(t, "previous-ip", newStatus.SandboxIp)
 	require.Empty(t, newStatus.PodInfo)
-	require.Equal(t, "OldProbeConfig", utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid)).Reason)
+	require.Equal(t, "OldProbeConfig", sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid)).Reason)
 	require.Equal(t, revision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
 	require.Equal(t, "test:v2", pod.Spec.Containers[0].Image)
 	require.Equal(t, "test:v1", pod.Status.ContainerStatuses[0].Image)
@@ -3699,7 +3700,7 @@ func TestCommonControl_EnsureSandboxResumed_SetResumedCondition(t *testing.T) {
 	}
 
 	// Pod is Pending, so resumed condition stays False and phase stays Resuming
-	resumedCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+	resumedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 	if resumedCond == nil {
 		t.Fatal("Expected Resumed condition to exist")
 	}
@@ -3794,7 +3795,7 @@ func TestCommonControl_EnsureSandboxResumed_LegacyBackfill(t *testing.T) {
 				t.Fatalf("expected phase Running, got %s", newStatus.Phase)
 			}
 
-			initCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+			initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 			if initCond == nil {
 				t.Fatal("expected RuntimeInitialized condition to exist")
 			}
@@ -3863,7 +3864,7 @@ func TestCommonControl_EnsureSandboxPaused_FinalizerPatchError(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Paused condition should be True with StopPauseSucceed reason
-	pausedCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+	pausedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 	assert.NotNil(t, pausedCond)
 	assert.Equal(t, metav1.ConditionTrue, pausedCond.Status)
 	assert.Equal(t, agentsv1alpha1.SandboxPausedReasonStopPauseSucceed, pausedCond.Reason)
@@ -3935,7 +3936,7 @@ func TestCommonControl_EnsureSandboxPaused_AlreadyPaused(t *testing.T) {
 		t.Errorf("EnsureSandboxPaused() unexpected error: %v", err)
 	}
 
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 	if cond == nil || cond.Status != metav1.ConditionTrue {
 		t.Error("Expected Paused condition to remain True")
 	}
@@ -4639,7 +4640,7 @@ func TestCommonControl_EnsureSandboxResumed_InitContainerInconsistent(t *testing
 				assert.Equal(t, agentsv1alpha1.PodInfo{}, newStatus.PodInfo, "PodInfo should not be set when containers are inconsistent")
 			}
 
-			initCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+			initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 			if tt.expectInitCon {
 				if initCond == nil {
 					t.Error("expected RuntimeInitialized condition to be set, but it was not")
@@ -4954,7 +4955,7 @@ func TestCommonControlEnsureSandboxUpdatedDoesNotRunPostResumeOnInitialCreate(t 
 	_, err := control.EnsureSandboxUpdated(t.Context(), EnsureFuncArgs{Pod: pod, Box: box, NewStatus: status})
 	require.NoError(t, err)
 	assert.Zero(t, calls)
-	assert.Nil(t, utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook)))
+	assert.Nil(t, sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook)))
 	assert.Equal(t, metav1.ConditionTrue, hookCondition(t, status, agentsv1alpha1.SandboxConditionReady).Status)
 }
 
@@ -5079,10 +5080,10 @@ func TestMarkResumeSucceededSeedsPostResumeMarker(t *testing.T) {
 			markResumeSucceeded(box, status)
 
 			assert.Equal(t, metav1.ConditionTrue,
-				utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed)).Status)
+				sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionResumed)).Status)
 			assert.Equal(t, metav1.ConditionFalse,
-				utils.GetSandboxCondition(status, string(agentsv1alpha1.RuntimeInitialized)).Status)
-			marker := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook))
+				sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized)).Status)
+			marker := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook))
 			if tt.expectAbsent {
 				assert.Nil(t, marker)
 			} else {
@@ -5160,7 +5161,7 @@ func TestCommonControlEnsureSandboxUpgradedClearsPostResumeMarkerOnSuccess(t *te
 			}
 			require.NoError(t, control.EnsureSandboxUpgraded(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status}))
 
-			marker := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook))
+			marker := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook))
 			if tt.expectAbsent {
 				assert.Nil(t, marker)
 			} else {

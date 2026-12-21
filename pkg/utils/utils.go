@@ -48,7 +48,7 @@ func TruncateConditionMessage(msg string) string {
 }
 
 func SetSandboxCondition(status *agentsv1alpha1.SandboxStatus, condition metav1.Condition) {
-	currentCond := GetSandboxCondition(status, condition.Type)
+	currentCond := sandboxobservation.Condition(status, condition.Type)
 	if currentCond != nil && currentCond.Status == condition.Status && currentCond.Reason == condition.Reason &&
 		currentCond.Message == condition.Message {
 		return
@@ -62,10 +62,6 @@ func SetSandboxCondition(status *agentsv1alpha1.SandboxStatus, condition metav1.
 	currentCond.Status = condition.Status
 	currentCond.Reason = condition.Reason
 	currentCond.Message = condition.Message
-}
-
-func GetSandboxCondition(status *agentsv1alpha1.SandboxStatus, condType string) *metav1.Condition {
-	return sandboxobservation.Condition(status, condType)
 }
 
 // IsSandboxStartupFailureReason reports whether a Sandbox Ready condition
@@ -250,17 +246,6 @@ func GetSandboxState(sbx *agentsv1alpha1.Sandbox) (state string, reason string) 
 	return sandboxobservation.LifecycleState(sbx, nowFunc())
 }
 
-func IsControlledBySandboxSet(sbx *agentsv1alpha1.Sandbox) bool {
-	return sandboxobservation.ControlledBySandboxSet(sbx)
-}
-
-// GetAccessToken resolves the agent-runtime access token from object annotations, falling back
-// to the legacy envd annotation key for backwards compatibility. Accepts metav1.Object so that
-// it works for both Sandbox and SandboxClaim objects.
-func GetAccessToken(obj metav1.Object) string {
-	return sandboxobservation.AccessToken(obj)
-}
-
 // IsSandboxDelivered reports whether the Sandbox has been persisted as a service instance.
 func IsSandboxDelivered(sbx *agentsv1alpha1.Sandbox) bool {
 	if sbx == nil || sbx.Labels[agentsv1alpha1.LabelSandboxIsClaimed] != agentsv1alpha1.True {
@@ -269,14 +254,6 @@ func IsSandboxDelivered(sbx *agentsv1alpha1.Sandbox) bool {
 	// Native Checkpoint claims set the claimed label before runtime initialization.
 	return sbx.Labels[agentsv1alpha1.LabelSandboxClaimMethod] != agentsv1alpha1.ClaimMethodCheckpoint ||
 		sbx.Annotations[agentsv1alpha1.AnnotationClaimTime] != ""
-}
-
-func IsSandboxReady(sbx *agentsv1alpha1.Sandbox) bool {
-	return sandboxobservation.Ready(sbx)
-}
-
-func IsReservedFailedSandbox(labels map[string]string) bool {
-	return sandboxobservation.IsReservedFailedSandbox(labels)
 }
 
 // IsLiveForQuota reports whether sbx should still occupy API-key quota.
@@ -305,7 +282,7 @@ func IsSandboxPausable(sbx *agentsv1alpha1.Sandbox) (bool, string) {
 	if reason := pauseResumeConflict(sbx); reason != "" {
 		return false, reason
 	}
-	if IsControlledBySandboxSet(sbx) {
+	if sandboxobservation.ControlledBySandboxSet(sbx) {
 		state, _ := GetSandboxState(sbx)
 		switch state {
 		case sandboxstate.Available, sandboxstate.Creating:
@@ -316,7 +293,7 @@ func IsSandboxPausable(sbx *agentsv1alpha1.Sandbox) (bool, string) {
 	case agentsv1alpha1.SandboxPaused:
 		return true, "SandboxIsPaused"
 	case agentsv1alpha1.SandboxRunning:
-		if IsSandboxReady(sbx) {
+		if sandboxobservation.Ready(sbx) {
 			return true, "SandboxIsRunningAndReady"
 		}
 		// Running-but-not-ready claimed sandboxes are reported as provisioning by
@@ -344,7 +321,7 @@ func IsSandboxResumable(sbx *agentsv1alpha1.Sandbox) (bool, string) {
 	default:
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxPaused {
-		pauseCond := GetSandboxCondition(&sbx.Status, string(agentsv1alpha1.SandboxConditionPaused))
+		pauseCond := sandboxobservation.Condition(&sbx.Status, string(agentsv1alpha1.SandboxConditionPaused))
 		paused := pauseCond != nil && pauseCond.Status == metav1.ConditionTrue
 		if paused {
 			return true, "SandboxIsPaused"
@@ -352,12 +329,6 @@ func IsSandboxResumable(sbx *agentsv1alpha1.Sandbox) (bool, string) {
 		return false, "SandboxIsPausing"
 	}
 	return false, "SandboxPhaseNotAllowed"
-}
-
-// WakeOnIngressTrafficEnabled reports whether the sandbox opted into
-// wake-on-traffic via its spec.
-func WakeOnIngressTrafficEnabled(sbx *agentsv1alpha1.Sandbox) bool {
-	return sandboxobservation.WakeOnIngressTrafficEnabled(sbx)
 }
 
 // WakeOnIngressTrafficPauseTimeout returns the auto-pause timeout to re-arm
@@ -378,7 +349,7 @@ func WakeOnIngressTrafficPauseTimeout(sbx *agentsv1alpha1.Sandbox) time.Duration
 // must match, and an entry matches when all of its header conditions do.
 // headerValues returns every value of the named (lower-cased) request header.
 // A sandbox without the rule or without matches accepts every request;
-// enablement is checked separately by WakeOnIngressTrafficEnabled.
+// enablement is checked separately by sandboxobservation.WakeOnIngressTrafficEnabled.
 func WakeOnIngressTrafficRequestMatches(sbx *agentsv1alpha1.Sandbox, headerValues func(name string) []string) bool {
 	if sbx == nil || sbx.Spec.AutoPausePolicy == nil || sbx.Spec.AutoPausePolicy.Resume == nil {
 		return true

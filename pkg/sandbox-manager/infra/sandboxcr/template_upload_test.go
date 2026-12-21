@@ -48,8 +48,8 @@ import (
 	api "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
-	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 	testutils "github.com/openkruise/agents/test/utils"
@@ -165,7 +165,7 @@ func TestTemplateUploadWithStaleCache(t *testing.T) {
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), &saved))
 	require.NotEqual(t, box.ResourceVersion, saved.ResourceVersion)
 	assert.Equal(t, saved.ResourceVersion, route.ResourceVersion)
-	assert.True(t, route.AccessToken != "" && route.AccessToken == utils.GetAccessToken(&saved))
+	assert.True(t, route.AccessToken != "" && route.AccessToken == sandboxobservation.AccessToken(&saved))
 }
 
 func TestTemplateUploadInitialize(t *testing.T) {
@@ -249,7 +249,7 @@ func TestTemplateUploadInitialize(t *testing.T) {
 			require.NotNil(t, route)
 			require.Equal(t, 1, len(requests))
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), box))
-			token := utils.GetAccessToken(box)
+			token := sandboxobservation.AccessToken(box)
 			assert.NotEmpty(t, token)
 			assert.True(t, requests[0].AccessToken == token, "runtime body must carry the persisted token")
 			assert.False(t, requests[0].ReInit)
@@ -554,7 +554,7 @@ func TestTemplateUploadConcurrentProbes(t *testing.T) {
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), box))
 	saved := requests()
 	require.Equal(t, 2, len(saved))
-	assert.True(t, saved[0].AccessToken == saved[1].AccessToken && saved[0].AccessToken == utils.GetAccessToken(box), "concurrent probes must converge on one persisted token")
+	assert.True(t, saved[0].AccessToken == saved[1].AccessToken && saved[0].AccessToken == sandboxobservation.AccessToken(box), "concurrent probes must converge on one persisted token")
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
 	identity, err := parseUploadIdentity(v)
 	require.NoError(t, err)

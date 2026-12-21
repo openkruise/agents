@@ -29,6 +29,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/logs"
@@ -115,7 +116,7 @@ func isSandboxClaimed(sbx *agentsv1alpha1.Sandbox) bool {
 		return true
 	}
 	// Check if the owner reference is not SandboxSet (claimed sandboxes have ownerRef removed)
-	if !utils.IsControlledBySandboxSet(sbx) {
+	if !sandboxobservation.ControlledBySandboxSet(sbx) {
 		return true
 	}
 	return false

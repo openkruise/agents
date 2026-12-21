@@ -41,6 +41,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/revision"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 )
@@ -73,7 +74,7 @@ func runClaimInplaceUpdate(ctx context.Context, handler InPlaceUpdateHandler, po
 
 func assertInplaceConditions(t *testing.T, status *agentsv1alpha1.SandboxStatus, ready bool, reason string) {
 	t.Helper()
-	update := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	update := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	require.NotNil(t, update)
 	require.Equal(t, reason, update.Reason)
 	if reason == agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded {
@@ -81,7 +82,7 @@ func assertInplaceConditions(t *testing.T, status *agentsv1alpha1.SandboxStatus,
 	} else {
 		require.Equal(t, metav1.ConditionFalse, update.Status)
 	}
-	condition := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+	condition := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 	require.NotNil(t, condition)
 	if ready {
 		require.Equal(t, metav1.ConditionTrue, condition.Status)
@@ -691,7 +692,7 @@ func TestHandleInPlaceUpdateCommon_UnsupportedResizeFailsFast(t *testing.T) {
 	require.True(t, done)
 	assertInplaceConditions(t, newStatus, false, agentsv1alpha1.SandboxInplaceUpdateReasonUnsupportedResize)
 	require.True(t, isInplaceUpdateTerminal(newStatus))
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	require.Equal(t, "cannot deliver in-place update: in-place pod resize not supported: "+injected.Error(), cond.Message)
 	require.Len(t, handler.recorder.(*record.FakeRecorder).Events, 1)
 	require.Equal(t, 1, resourcePatches)
@@ -799,7 +800,7 @@ func TestHandleInPlaceUpdateCommon_ResizeAdmissionRejectionFailFast(t *testing.T
 	if !strings.Contains(cond.Message, "infeasible") {
 		t.Errorf("Expected infeasible resize message, got %q", cond.Message)
 	}
-	ready := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
+	ready := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
 	require.NotNil(t, ready)
 	require.Equal(t, metav1.ConditionFalse, ready.Status)
 	require.Equal(t, agentsv1alpha1.SandboxReadyReasonInplaceUpdateRejected, ready.Reason)
@@ -1310,7 +1311,7 @@ func TestHandleInPlaceUpdateCommon_GetPodInPlaceUpdateStateError(t *testing.T) {
 	result, err := runClaimInplaceUpdate(ctx, handler, pod, box, newStatus)
 	require.NoError(t, err)
 	require.True(t, result, "corrupt in-place update state must fail terminally without retries")
-	condition := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	condition := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	require.NotNil(t, condition)
 	require.Equal(t, metav1.ConditionFalse, condition.Status)
 	require.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, condition.Reason)
@@ -1435,7 +1436,7 @@ func TestHandleInPlaceUpdateCommon_StateNotNilNotCompletedTerminalErr(t *testing
 	if !result {
 		t.Error("Expected result true (terminal failure), got false")
 	}
-	update := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	update := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	require.NotNil(t, update)
 	require.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected, update.Reason)
 	require.Contains(t, update.Message, "insufficient cpu")
@@ -1654,9 +1655,9 @@ func TestHandleInPlaceUpdateCommon_NoChangeReturnsTrue(t *testing.T) {
 	}
 	// The adapter leaves Ready to syncStatusFromPod, so the gate stays closed here.
 	assertInplaceConditions(t, newStatus, false, agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded)
-	update := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	update := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	require.Equal(t, "in-place update completed successfully", update.Message)
-	ready := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
+	ready := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
 	require.Equal(t, "inplace update is incompleted", ready.Message)
 }
 
@@ -1717,13 +1718,13 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChange(t *testing.T) {
 		t.Error("Expected result true (metadata patched directly), got false")
 	}
 
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	require.NotNil(t, cond)
 	require.Equal(t, metav1.ConditionTrue, cond.Status)
 	require.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, cond.Reason)
 	require.Equal(t, "in-place update completed successfully", cond.Message)
 	// Ready is owned by syncStatusFromPod, not by the adapter.
-	require.Nil(t, utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady)))
+	require.Nil(t, sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionReady)))
 
 	// Verify the pod was actually patched: template hash label should match new revision
 	updatedPod := &corev1.Pod{}
@@ -1835,7 +1836,7 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChangeWriteFailed(t *testing.T) {
 				require.True(t, done)
 				assertInplaceConditions(t, newStatus, false, reason)
 				require.True(t, isInplaceUpdateTerminal(newStatus))
-				cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+				cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 				message := prefix + tt.first.Error()
 				require.Equal(t, utils.TruncateConditionMessage(message), cond.Message)
 				require.Len(t, fakeRecorder.Events, 1)
@@ -1856,13 +1857,13 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChangeWriteFailed(t *testing.T) {
 				require.False(t, done)
 				assertInplaceConditions(t, newStatus, false, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating)
 				require.False(t, isInplaceUpdateTerminal(newStatus))
-				cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+				cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 				message := tt.message
 				if attempt > 0 && tt.nextMessage != "" {
 					message = tt.nextMessage
 				}
 				require.Equal(t, message, cond.Message)
-				ready := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
+				ready := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
 				require.Equal(t, agentsv1alpha1.SandboxReadyReasonInplaceUpdating, ready.Reason)
 				if attempt == 0 || tt.nextMessage != "" {
 					require.Len(t, fakeRecorder.Events, 1)
@@ -1872,7 +1873,7 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChangeWriteFailed(t *testing.T) {
 					require.Empty(t, fakeRecorder.Events)
 				}
 				if attempt > 0 {
-					previous := utils.GetSandboxCondition(before, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+					previous := sandboxobservation.Condition(before, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 					require.Equal(t, previous.LastTransitionTime, cond.LastTransitionTime)
 				}
 			}
@@ -1882,7 +1883,7 @@ func TestHandleInPlaceUpdateCommon_MetadataOnlyChangeWriteFailed(t *testing.T) {
 			done, err := runClaimInplaceUpdate(t.Context(), handler, pod, box, newStatus)
 			require.NoError(t, err)
 			require.False(t, done)
-			require.Empty(t, utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate)).Message)
+			require.Empty(t, sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate)).Message)
 			require.Empty(t, fakeRecorder.Events)
 			box.Status = *newStatus.DeepCopy()
 			newStatus = box.Status.DeepCopy()

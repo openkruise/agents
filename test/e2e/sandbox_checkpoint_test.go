@@ -33,7 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 )
 
 // detectCheckpointGateEnabled probes the cluster to determine whether the
@@ -151,7 +151,7 @@ func simulateCheckpointFailed(ctx context.Context, cp *agentsv1alpha1.Checkpoint
 }
 
 func getPausedCondition(sandbox *agentsv1alpha1.Sandbox) *metav1.Condition {
-	return utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionPaused))
+	return sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionPaused))
 }
 
 func getSandbox(ctx context.Context, nn types.NamespacedName) *agentsv1alpha1.Sandbox {

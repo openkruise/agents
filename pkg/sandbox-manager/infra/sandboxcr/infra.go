@@ -38,6 +38,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
@@ -510,7 +511,7 @@ func (i *Infra) readClaimedSandbox(ctx context.Context, opts infra.GetSandboxOpt
 		}
 		return err
 	}
-	if utils.IsReservedFailedSandbox(got.Labels) {
+	if sandboxobservation.IsReservedFailedSandbox(got.Labels) {
 		return fmt.Errorf("%w: sandbox %s is reserved after failure", infra.ErrSandboxNotFound, opts.SandboxID)
 	}
 	lookup.sandbox = got
@@ -615,7 +616,7 @@ func (i *Infra) getSandboxFromAPIReader(ctx context.Context, original *v1alpha1.
 	if sandboxid.Resolve(fresh) != sandboxID {
 		return nil, fmt.Errorf("%w: %s", cache.ErrSandboxNotFound, sandboxID)
 	}
-	if utils.IsReservedFailedSandbox(fresh.Labels) {
+	if sandboxobservation.IsReservedFailedSandbox(fresh.Labels) {
 		return nil, fmt.Errorf("%w: %s", cache.ErrSandboxNotFound, sandboxID)
 	}
 	if err := claim.VerifySandboxIdentity(original, fresh); err != nil {

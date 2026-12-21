@@ -36,6 +36,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/revision"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
@@ -184,13 +185,13 @@ func (r *UpgradeControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureF
 		Message:            "sandbox is upgrading",
 		LastTransitionTime: metav1.Now(),
 	})
-	upgradeCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+	upgradeCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 	// First entry — if the sandbox was paused, start with Resuming to ensure it is
 	// woken up before proceeding with the upgrade lifecycle. Otherwise start at
 	// PreUpgrade directly.
 	if upgradeCond == nil {
 		initialReason := agentsv1alpha1.SandboxUpgradingReasonPreUpgrade
-		if pausedCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused)); pausedCond != nil {
+		if pausedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused)); pausedCond != nil {
 			initialReason = agentsv1alpha1.SandboxUpgradingReasonResuming
 		} else if isInstallerUpdate && box.Annotations[agentsv1alpha1.AnnotationUpgradeResumeTrigger] == agentsv1alpha1.True {
 			initialReason = agentsv1alpha1.SandboxUpgradingReasonResumeSucceed
@@ -202,7 +203,7 @@ func (r *UpgradeControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureF
 			LastTransitionTime: metav1.Now(),
 		}
 		utils.SetSandboxCondition(newStatus, *upgradeCond)
-		upgradeCond = utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+		upgradeCond = sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 	}
 
 	switch upgradeCond.Reason {
@@ -352,7 +353,7 @@ func (r *UpgradeControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureF
 
 		// Applying the target template supersedes the previous Claim's in-place outcome.
 		utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
-		upgradeCond = utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+		upgradeCond = sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 
 		// UpgradePod step completed
 		upgradeCond.Reason = agentsv1alpha1.SandboxUpgradingReasonPostUpgrade
@@ -415,7 +416,7 @@ func (r *UpgradeControl) handleResuming(ctx context.Context, args EnsureFuncArgs
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
 	// The sandbox was paused — resume it before proceeding with the upgrade.
-	pausedCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+	pausedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 	if pausedCond == nil || pausedCond.Status == metav1.ConditionFalse {
 		// Sandbox is still pausing (or pause condition missing), wait for it to complete.
 		logger.Info("Sandbox is still pausing, waiting before upgrade")
@@ -433,7 +434,7 @@ func (r *UpgradeControl) handleResuming(ctx context.Context, args EnsureFuncArgs
 		return err
 	}
 	// Check if resume succeeded by looking at the Resumed condition.
-	resumedCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+	resumedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 	if resumedCond == nil || resumedCond.Status != metav1.ConditionTrue {
 		logger.Info("Sandbox resume in progress, waiting before upgrade")
 		return nil
@@ -643,7 +644,7 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 
 	// Step 3: Wait for new Pod to be running and ready
 	pCond := utils.GetPodCondition(&pod.Status, corev1.PodReady)
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 	if pCond == nil || pCond.Status != corev1.ConditionTrue {
 		logger.Info("Waiting for new pod to be ready")
 		for _, cStatus := range pod.Status.ContainerStatuses {
@@ -730,7 +731,7 @@ func InstallerUpgradeDeadline(box *agentsv1alpha1.Sandbox, status *agentsv1alpha
 		policy.Type != agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate || policy.Installer == nil {
 		return time.Time{}
 	}
-	cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
+	cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
 	if cond == nil || cond.Reason != agentsv1alpha1.SandboxUpgradingReasonInstalling ||
 		cond.Status != metav1.ConditionFalse || cond.LastTransitionTime.IsZero() {
 		return time.Time{}

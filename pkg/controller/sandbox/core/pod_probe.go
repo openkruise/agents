@@ -38,6 +38,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	kruiseappsv1alpha1 "github.com/openkruise/kruise-api/apps/v1alpha1"
@@ -230,7 +231,7 @@ func (m *PodProbeManager) validate(ctx context.Context, box *agentsv1alpha1.Sand
 	if len(errs) > 0 {
 		klog.FromContext(ctx).Error(errs.ToAggregate(), "probe validation failed")
 		// Only emit Event on the first transition to invalid, not on every reconcile.
-		existingCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid))
+		existingCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid))
 		if existingCond == nil || existingCond.Status != metav1.ConditionFalse {
 			m.recorder.Eventf(box, corev1.EventTypeWarning, "ProbeValidationFailed", "probe validation failed: %v", errs.ToAggregate())
 		}
@@ -243,7 +244,7 @@ func (m *PodProbeManager) validate(ctx context.Context, box *agentsv1alpha1.Sand
 		})
 		return len(probeErrs) == 0
 	}
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid))
 	if cond == nil || cond.Status != metav1.ConditionTrue {
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type:               string(agentsv1alpha1.SandboxConditionProbeValid),
@@ -460,7 +461,7 @@ func (m *PodProbeManager) syncConditions(box *agentsv1alpha1.Sandbox, pod *corev
 		podCond := findPodCondition(pod, condType)
 		if podCond == nil {
 			// Case 1: New probe — pod condition not yet available, set Unknown if not already set.
-			existing := utils.GetSandboxCondition(newStatus, condType)
+			existing := sandboxobservation.Condition(newStatus, condType)
 			if existing == nil {
 				utils.SetSandboxCondition(newStatus, metav1.Condition{
 					Type:               condType,
@@ -476,7 +477,7 @@ func (m *PodProbeManager) syncConditions(box *agentsv1alpha1.Sandbox, pod *corev
 		// Case 3: Normal sync from pod condition. For a claimed pool Sandbox,
 		// clamp the first effective transition to claim time so probe history
 		// accumulated while warming cannot consume the idle threshold.
-		existing := utils.GetSandboxCondition(newStatus, condType)
+		existing := sandboxobservation.Condition(newStatus, condType)
 		transition := probeTransitionTime(existing, podCond)
 		transition = effectiveProbeTransitionTime(box, existing, transition)
 		// SetSandboxCondition is idempotent — it skips if status/reason/message all match.
@@ -492,7 +493,7 @@ func (m *PodProbeManager) syncConditions(box *agentsv1alpha1.Sandbox, pod *corev
 		// auto-pause thresholds to measure from the right moment.
 		// SetSandboxCondition refreshes the timestamp only on a Status change, so
 		// mirror the Pod condition here instead.
-		if cond := utils.GetSandboxCondition(newStatus, condType); cond != nil {
+		if cond := sandboxobservation.Condition(newStatus, condType); cond != nil {
 			cond.LastTransitionTime = transition
 		}
 	}

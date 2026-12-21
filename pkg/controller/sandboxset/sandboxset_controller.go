@@ -44,6 +44,7 @@ import (
 	"github.com/openkruise/agents/pkg/discovery"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/lifecycle/pool"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
@@ -338,7 +339,7 @@ func scaleDownPriority(sbx *agentsv1alpha1.Sandbox) int {
 	if sbx.Status.Phase == agentsv1alpha1.SandboxPending {
 		return 0
 	}
-	ready := utils.IsSandboxReady(sbx)
+	ready := sandboxobservation.Ready(sbx)
 	if !ready {
 		return 2 // Running but not Ready
 	}

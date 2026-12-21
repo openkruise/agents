@@ -31,6 +31,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/uuid"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
@@ -135,7 +136,7 @@ func simulateInplaceUpdateController(ctx context.Context, c client.Client) {
 				}
 				for i := range sbxList.Items {
 					sbx := &sbxList.Items[i]
-					inplaceCond := pkgutils.GetSandboxCondition(&sbx.Status, string(v1alpha1.SandboxConditionInplaceUpdate))
+					inplaceCond := sandboxobservation.Condition(&sbx.Status, string(v1alpha1.SandboxConditionInplaceUpdate))
 					if inplaceCond == nil || inplaceCond.Status != metav1.ConditionTrue {
 						// Fetch the latest resource version before updating
 						// status, since the fake client's Status().Update()

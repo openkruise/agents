@@ -40,6 +40,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	kruiseappsv1alpha1 "github.com/openkruise/kruise-api/apps/v1alpha1"
@@ -599,7 +600,7 @@ func TestEnsureProbe_KruiseGateDisabledDoesNotAccessPodProbeMarker(t *testing.T)
 	assert.Equal(t, `[{"name":"stale"}]`, updated.Annotations[agentsv1alpha1.AnnotationPodProbe],
 		"the annotation is inert on a real node, so it must not cost a Patch")
 
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.ProbeConditionType("activity")))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.ProbeConditionType("activity")))
 	require.NotNil(t, cond, "probe condition should mirror as pending")
 	assert.Equal(t, metav1.ConditionUnknown, cond.Status)
 	assert.Equal(t, agentsv1alpha1.ProbeReasonPending, cond.Reason)
@@ -1130,9 +1131,9 @@ func TestEnsureProbe_DanglingPolicyClearsStaleState(t *testing.T) {
 	assert.Equal(t, `[{"name":"activity"}]`, updated.Annotations[agentsv1alpha1.AnnotationPodProbe],
 		"the annotation is the platform's creation-time input and is never rewritten")
 
-	assert.Nil(t, utils.GetSandboxCondition(newStatus, condType), "stale probe condition should be removed")
+	assert.Nil(t, sandboxobservation.Condition(newStatus, condType), "stale probe condition should be removed")
 
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid))
 	require.NotNil(t, cond)
 	assert.Equal(t, metav1.ConditionFalse, cond.Status, "the dangling policy is still reported as invalid")
 }
@@ -1204,7 +1205,7 @@ func TestEnsureProbe_UnclaimedPoolSandboxHoldsResults(t *testing.T) {
 	manager := NewPodProbeManager(fakeClient, record.NewFakeRecorder(10))
 	require.NoError(t, manager.EnsureProbe(context.Background(), box, pod, newStatus))
 
-	assert.Nil(t, utils.GetSandboxCondition(newStatus, condType), "warm-up result should be cleared and not mirrored")
+	assert.Nil(t, sandboxobservation.Condition(newStatus, condType), "warm-up result should be cleared and not mirrored")
 	for i := range newStatus.Schedules {
 		assert.Nil(t, newStatus.Schedules[i].NextPauseTime)
 		assert.Nil(t, newStatus.Schedules[i].NextResumeTime)
@@ -1337,7 +1338,7 @@ func TestValidateProbeConfiguration(t *testing.T) {
 
 			assert.Equal(t, tt.expectProbesUsable, manager.validate(context.Background(), box, newStatus))
 
-			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid))
+			cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid))
 			if tt.expectCondition == "" {
 				assert.Nil(t, cond)
 				return
@@ -1714,12 +1715,12 @@ func TestSyncConditions(t *testing.T) {
 
 			if tt.wantCondCnt == 0 {
 				if tt.wantCondAbsent != "" {
-					cond := utils.GetSandboxCondition(newStatus, tt.wantCondAbsent)
+					cond := sandboxobservation.Condition(newStatus, tt.wantCondAbsent)
 					assert.Nil(t, cond)
 				}
 				return
 			}
-			cond := utils.GetSandboxCondition(newStatus, condType)
+			cond := sandboxobservation.Condition(newStatus, condType)
 			assert.NotNil(t, cond)
 			assert.Equal(t, tt.wantStatus, cond.Status)
 			assert.Equal(t, tt.wantReason, cond.Reason)

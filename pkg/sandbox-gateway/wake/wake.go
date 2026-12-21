@@ -34,6 +34,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-gateway/server"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/timeout"
@@ -104,7 +105,7 @@ func (w *Waker) WakeEnabled(ctx context.Context, namespace, name string) bool {
 		}
 		return false
 	}
-	return utils.WakeOnIngressTrafficEnabled(&sbx)
+	return sandboxobservation.WakeOnIngressTrafficEnabled(&sbx)
 }
 
 // RequestMatches checks the informer cache for the request matchers of the

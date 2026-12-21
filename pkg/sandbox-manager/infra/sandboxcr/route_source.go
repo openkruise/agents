@@ -26,6 +26,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
@@ -84,7 +85,7 @@ func (s *sandboxRouteSource) handleObjectEvent(
 		)
 		return
 	}
-	if sandbox.DeletionTimestamp != nil || utils.IsReservedFailedSandbox(sandbox.Labels) {
+	if sandbox.DeletionTimestamp != nil || sandboxobservation.IsReservedFailedSandbox(sandbox.Labels) {
 		s.handleDeleteEvent(ctx, handler, sandbox)
 		return
 	}

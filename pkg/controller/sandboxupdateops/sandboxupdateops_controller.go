@@ -40,7 +40,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/discovery"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
@@ -314,7 +314,7 @@ func (r *Reconciler) classifySandboxes(ctx context.Context, sandboxList *agentsv
 		}
 
 		// Skip sandboxes controlled by SandboxSet (pool sandboxes, not intended for update)
-		if utils.IsControlledBySandboxSet(sbx) {
+		if sandboxobservation.ControlledBySandboxSet(sbx) {
 			continue
 		}
 

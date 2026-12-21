@@ -46,6 +46,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/revision"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
@@ -895,7 +896,7 @@ func TestEnsureSandboxUpgraded(t *testing.T) {
 				return
 			}
 			if tt.expectNoUpgrading {
-				assert.Nil(t, utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading)), "Upgrading condition should be removed")
+				assert.Nil(t, sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading)), "Upgrading condition should be removed")
 			}
 
 			// Check phase
@@ -905,7 +906,7 @@ func TestEnsureSandboxUpgraded(t *testing.T) {
 
 			// Check conditions
 			for condType, expectedStatus := range tt.expectCondition {
-				cond := utils.GetSandboxCondition(newStatus, condType)
+				cond := sandboxobservation.Condition(newStatus, condType)
 				if cond == nil {
 					t.Errorf("Expected condition %q to exist, but it was not found", condType)
 					continue
@@ -917,7 +918,7 @@ func TestEnsureSandboxUpgraded(t *testing.T) {
 			}
 
 			if tt.expectReason != "" {
-				cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+				cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				require.NotNil(t, cond)
 				assert.Equal(t, tt.expectReason, cond.Reason)
 			}
@@ -925,7 +926,7 @@ func TestEnsureSandboxUpgraded(t *testing.T) {
 			// For upgrade in-progress tests (pod nil with UpgradePod reason), verify Upgrading condition is preserved
 			if tt.name == "upgrade completed cleans up conditions (pod nil)" ||
 				tt.name == "upgrade completed cleans up conditions (with pod present for pod info)" {
-				upgradingCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+				upgradingCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				if upgradingCond == nil {
 					t.Errorf("Expected Upgrading condition to exist during in-progress upgrade, but it was removed")
 				}
@@ -996,14 +997,14 @@ func TestEnsureSandboxUpgraded(t *testing.T) {
 					box.Status = *status.DeepCopy()
 					require.NoError(t, control.EnsureSandboxUpgraded(t.Context(), args))
 					require.Equal(t, min(attempt, 3), calls)
-					cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
+					cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
 					require.NotNil(t, cond)
 					require.EqualValues(t, 1, cond.ObservedGeneration)
 					if attempt <= 2 {
 						require.Equal(t, hook.reason, cond.Reason)
 						require.Equal(t, "hook failed with exit code 1, stderr: still failing, stdout: ", cond.Message)
 						require.Equal(t, agentsv1alpha1.SandboxUpgrading, status.Phase)
-						require.Equal(t, metav1.ConditionFalse, utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady)).Status)
+						require.Equal(t, metav1.ConditionFalse, sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady)).Status)
 						select {
 						case event := <-events:
 							require.Equal(t, fmt.Sprintf("Warning %s %s failed: %s", hook.reason, hook.name, cond.Message), event)
@@ -1024,7 +1025,7 @@ func TestEnsureSandboxUpgraded(t *testing.T) {
 					}
 					require.Empty(t, cond.Message)
 					require.Equal(t, agentsv1alpha1.SandboxRunning, status.Phase)
-					require.Equal(t, metav1.ConditionTrue, utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady)).Status)
+					require.Equal(t, metav1.ConditionTrue, sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady)).Status)
 					var recorded []string
 					for len(events) > 0 {
 						recorded = append(recorded, <-events)
@@ -1228,7 +1229,7 @@ func TestEnsureInplaceUpgrade(t *testing.T) {
 			}
 
 			for condType, expectedStatus := range tt.expectCondition {
-				cond := utils.GetSandboxCondition(newStatus, condType)
+				cond := sandboxobservation.Condition(newStatus, condType)
 				if cond == nil {
 					t.Errorf("Expected condition %q to exist, but it was not found", condType)
 					continue
@@ -1321,7 +1322,7 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 		}
 	}
 	condReason := func(s *agentsv1alpha1.SandboxStatus) string {
-		c := utils.GetSandboxCondition(s, string(agentsv1alpha1.SandboxConditionUpgrading))
+		c := sandboxobservation.Condition(s, string(agentsv1alpha1.SandboxConditionUpgrading))
 		if c == nil {
 			return ""
 		}
@@ -1756,12 +1757,12 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 			}
 			if tt.createErr != nil {
 				require.ErrorIs(t, err, tt.createErr)
-				initCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+				initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 				require.NotNil(t, initCond)
 				require.Equal(t, tt.initStatus, initCond.Status, "create failures must not reset initialization status")
 			}
 			if tt.expectInitPending {
-				initCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+				initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 				require.NotNil(t, initCond)
 				require.Equal(t, metav1.ConditionFalse, initCond.Status)
 				require.Equal(t, agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, initCond.Reason)
@@ -1781,7 +1782,7 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 					require.Empty(t, newStatus.PodInfo.PodIP)
 				}
 			}
-			ready := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
+			ready := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
 			require.NotNil(t, ready)
 			if tt.expectPhase == agentsv1alpha1.SandboxRunning {
 				require.Equal(t, 1, postCalls)
@@ -1803,18 +1804,18 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 				t.Errorf("Upgrading reason = %q, want %q", condReason(newStatus), tt.expectReason)
 			}
 			if tt.expectMsgPart != "" {
-				c := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+				c := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				if c == nil || !strings.Contains(c.Message, tt.expectMsgPart) {
 					t.Errorf("Upgrading message %q does not contain %q", c.Message, tt.expectMsgPart)
 				}
 			}
 			if expectedMessage != "" {
-				c := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+				c := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				require.NotNil(t, c)
 				require.Equal(t, expectedMessage, c.Message)
 			}
 			if tt.expectObservedGen != 0 {
-				c := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+				c := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				require.NotNil(t, c)
 				require.Equal(t, tt.expectObservedGen, c.ObservedGeneration)
 			}
@@ -1868,7 +1869,7 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 					if !tt.expectErr {
 						previousMessage := expectedMessage
 						expectedMessage = utils.TruncateConditionMessage("cannot deliver in-place update: " + patchErr.Error())
-						utils.GetSandboxCondition(previousStatus, string(agentsv1alpha1.SandboxConditionUpgrading)).Message = expectedMessage
+						sandboxobservation.Condition(previousStatus, string(agentsv1alpha1.SandboxConditionUpgrading)).Message = expectedMessage
 						if expectedMessage != previousMessage {
 							select {
 							case event := <-recorder.Events:
@@ -1890,7 +1891,7 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 			}
 			// Contract check: the upgrade path never writes the InplaceUpdate
 			// condition; the outcome lives only on the Upgrading condition.
-			if c := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate)); c != nil {
+			if c := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate)); c != nil {
 				t.Errorf("unexpected InplaceUpdate condition on the upgrade path: %+v", c)
 			}
 		})
@@ -1963,7 +1964,7 @@ func TestInplaceUpgradeRollbackWhileStuck(t *testing.T) {
 
 	// Delivery does not mean it took effect; the real backoff reason is still
 	// written into Message.
-	c := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+	c := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 	if assert.NotNil(t, c) {
 		assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonUpgradePod, c.Reason)
 		assert.Contains(t, c.Message, "ImagePullBackOff", "the wait reason must be surfaced on the Upgrading condition")
@@ -1993,11 +1994,11 @@ func TestInplaceUpgradeRollbackWhileStuck(t *testing.T) {
 			}
 			status := newStatus.DeepCopy()
 			require.NoError(t, ctrl.EnsureSandboxUpgraded(t.Context(), EnsureFuncArgs{Pod: observedPod, Box: box, NewStatus: status}))
-			upgradeCond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
-			readyCond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+			upgradeCond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
+			readyCond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 			require.NotNil(t, upgradeCond)
 			require.NotNil(t, readyCond)
-			require.Nil(t, utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
+			require.Nil(t, sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
 			if tt.wantSucceeded {
 				require.Equal(t, agentsv1alpha1.SandboxRunning, status.Phase)
 				require.Equal(t, agentsv1alpha1.SandboxUpgradingReasonSucceeded, upgradeCond.Reason)
@@ -2058,7 +2059,7 @@ func TestInplaceUpgradePatchTransientError(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "simulated transient patch error")
 	// The step is not marked as terminally failed: the retry may still succeed.
-	c := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+	c := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 	if assert.NotNil(t, c) {
 		assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonUpgradePod, c.Reason)
 		assert.Equal(t, "cannot deliver in-place update: unexpected error (see controller logs for details)", c.Message)
@@ -2336,7 +2337,7 @@ func TestEnsureSandboxUpgraded_CheckpointRestore(t *testing.T) {
 			}
 
 			if tt.expectReason != "" {
-				cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+				cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				if cond == nil {
 					t.Errorf("Expected Upgrading condition to exist")
 				} else if cond.Reason != tt.expectReason {
@@ -2345,7 +2346,7 @@ func TestEnsureSandboxUpgraded_CheckpointRestore(t *testing.T) {
 			}
 
 			for condType, expectedStatus := range tt.expectCondition {
-				cond := utils.GetSandboxCondition(newStatus, condType)
+				cond := sandboxobservation.Condition(newStatus, condType)
 				if cond == nil {
 					t.Errorf("Expected condition %q to exist", condType)
 					continue
@@ -2568,7 +2569,7 @@ func TestPerformRecreateUpgrade_ContainerStatuses(t *testing.T) {
 			}
 
 			if tt.expectReason != "" {
-				cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+				cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				if cond == nil {
 					t.Errorf("Expected Upgrading condition to exist")
 				} else if cond.Reason != tt.expectReason {
@@ -2577,7 +2578,7 @@ func TestPerformRecreateUpgrade_ContainerStatuses(t *testing.T) {
 			}
 
 			for condType, expectedStatus := range tt.expectCondition {
-				cond := utils.GetSandboxCondition(newStatus, condType)
+				cond := sandboxobservation.Condition(newStatus, condType)
 				if cond == nil {
 					t.Errorf("Expected condition %q to exist", condType)
 					continue
@@ -2597,7 +2598,7 @@ func TestPerformRecreateUpgrade_ContainerStatuses(t *testing.T) {
 					message = "container sandbox: terminated with exit code 1 - Error"
 					eventMessage = "Container sandbox terminated with exit code 1 - Error"
 				}
-				require.Equal(t, message, utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading)).Message)
+				require.Equal(t, message, sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading)).Message)
 				select {
 				case event := <-events:
 					require.Equal(t, "Warning UpgradePodFailed "+eventMessage, event)
@@ -2676,7 +2677,7 @@ func TestEnsureSandboxUpgraded_BoundPodNameDifferentFromSandbox(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, agentsv1alpha1.SandboxRunning, newStatus.Phase)
 			assert.Equal(t, "bound-pod", newStatus.PodInfo.Name)
-			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+			cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 			require.NotNil(t, cond)
 			assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonSucceeded, cond.Reason)
 			assert.Equal(t, metav1.ConditionTrue, cond.Status)
@@ -2962,7 +2963,7 @@ func TestEnsureSandboxUpgraded_FullFlow(t *testing.T) {
 		require.NoError(t, f.ctrl.EnsureSandboxUpgraded(t.Context(), EnsureFuncArgs{Pod: pod, Box: f.box, NewStatus: f.status}))
 	}
 	upgradingReason := func(f *flow) string {
-		c := utils.GetSandboxCondition(f.status, string(agentsv1alpha1.SandboxConditionUpgrading))
+		c := sandboxobservation.Condition(f.status, string(agentsv1alpha1.SandboxConditionUpgrading))
 		require.NotNil(t, c)
 		return c.Reason
 	}
@@ -2976,12 +2977,12 @@ func TestEnsureSandboxUpgraded_FullFlow(t *testing.T) {
 	}
 	assertSucceeded := func(t *testing.T, f *flow, podEvent string) {
 		require.Equal(t, agentsv1alpha1.SandboxRunning, f.status.Phase)
-		c := utils.GetSandboxCondition(f.status, string(agentsv1alpha1.SandboxConditionUpgrading))
+		c := sandboxobservation.Condition(f.status, string(agentsv1alpha1.SandboxConditionUpgrading))
 		require.NotNil(t, c)
 		require.Equal(t, agentsv1alpha1.SandboxUpgradingReasonSucceeded, c.Reason)
 		require.Equal(t, metav1.ConditionTrue, c.Status)
 		require.Empty(t, c.Message)
-		ready := utils.GetSandboxCondition(f.status, string(agentsv1alpha1.SandboxConditionReady))
+		ready := sandboxobservation.Condition(f.status, string(agentsv1alpha1.SandboxConditionReady))
 		require.Equal(t, metav1.ConditionTrue, ready.Status)
 		require.Equal(t, agentsv1alpha1.SandboxReadyReasonPodReady, ready.Reason)
 		require.Equal(t, 1, f.preCalls)
@@ -2992,7 +2993,7 @@ func TestEnsureSandboxUpgraded_FullFlow(t *testing.T) {
 	assertWaiting := func(t *testing.T, f *flow) {
 		require.Equal(t, agentsv1alpha1.SandboxUpgrading, f.status.Phase)
 		require.Equal(t, agentsv1alpha1.SandboxUpgradingReasonUpgradePod, upgradingReason(f))
-		ready := utils.GetSandboxCondition(f.status, string(agentsv1alpha1.SandboxConditionReady))
+		ready := sandboxobservation.Condition(f.status, string(agentsv1alpha1.SandboxConditionReady))
 		require.Equal(t, metav1.ConditionFalse, ready.Status)
 		require.Zero(t, f.postCalls)
 		require.Zero(t, f.initializer.called)
@@ -3022,7 +3023,7 @@ func TestEnsureSandboxUpgraded_FullFlow(t *testing.T) {
 		// Round 3: recreate the missing Pod at the target revision and reset initialization to Pending.
 		reconcile(t, f, nil)
 		assertWaiting(t, f)
-		initCond := utils.GetSandboxCondition(f.status, string(agentsv1alpha1.RuntimeInitialized))
+		initCond := sandboxobservation.Condition(f.status, string(agentsv1alpha1.RuntimeInitialized))
 		require.Equal(t, metav1.ConditionFalse, initCond.Status)
 		require.Equal(t, agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, initCond.Reason)
 		newPod := &corev1.Pod{}
@@ -3045,7 +3046,7 @@ func TestEnsureSandboxUpgraded_FullFlow(t *testing.T) {
 		assertSucceeded(t, f, "Normal UpgradePodReplaced Pod replaced successfully, proceeding to PostUpgrade")
 		require.Equal(t, "10.0.0.9", f.status.SandboxIp)
 		require.Equal(t, "10.0.0.9", f.postIP, "PostUpgrade must use the new Pod IP")
-		require.Nil(t, utils.GetSandboxCondition(f.status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
+		require.Nil(t, sandboxobservation.Condition(f.status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
 	})
 
 	t.Run("InplaceUpdate", func(t *testing.T) {
@@ -3107,9 +3108,9 @@ func TestEnsureSandboxUpgraded_FullFlow(t *testing.T) {
 		}
 		_, err := running.EnsureSandboxUpdated(t.Context(), EnsureFuncArgs{Pod: stored, Box: f.box, NewStatus: f.status})
 		require.NoError(t, err)
-		ready := utils.GetSandboxCondition(f.status, string(agentsv1alpha1.SandboxConditionReady))
+		ready := sandboxobservation.Condition(f.status, string(agentsv1alpha1.SandboxConditionReady))
 		assert.Equal(t, metav1.ConditionFalse, ready.Status, "Ready must follow the upgraded Pod")
-		probe := utils.GetSandboxCondition(f.status, probeType)
+		probe := sandboxobservation.Condition(f.status, probeType)
 		require.NotNil(t, probe, "probe results must be synchronized after the policy is cleared")
 		require.Equal(t, "active", probe.Message)
 	})
@@ -3709,7 +3710,7 @@ func TestEnsureSandboxUpgraded_Resuming(t *testing.T) {
 				assert.Equal(t, newPodIP, init.initializedStatus.SandboxIp, "SandboxIp passed to Initialize")
 				assert.Equal(t, newPodIP, init.initializedStatus.PodInfo.PodIP, "PodInfo.PodIP passed to Initialize")
 				assert.Equal(t, newPodUID, init.initializedStatus.PodInfo.PodUID, "PodInfo.PodUID passed to Initialize")
-				atInit := utils.GetSandboxCondition(init.initializedStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+				atInit := sandboxobservation.Condition(init.initializedStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				require.NotNil(t, atInit)
 				assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonResuming, atInit.Reason)
 				assert.Equal(t, newPodIP, newStatus.SandboxIp, "SandboxIp in newStatus")
@@ -3720,7 +3721,7 @@ func TestEnsureSandboxUpgraded_Resuming(t *testing.T) {
 				t.Error("expected Initialize NOT to be called, but it was")
 			}
 
-			upgradingCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+			upgradingCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 			if upgradingCond == nil {
 				t.Error("expected Upgrading condition to exist")
 			} else {
@@ -3735,10 +3736,10 @@ func TestEnsureSandboxUpgraded_Resuming(t *testing.T) {
 			}
 			assert.Equal(t, tt.expectEvents, recorded, "upgrade events")
 
-			pausedCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+			pausedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 			if tt.expectPausedRemoved {
 				assert.Nil(t, pausedCond, "Paused condition should be removed")
-			} else if utils.GetSandboxCondition(tt.existingStatus, string(agentsv1alpha1.SandboxConditionPaused)) != nil {
+			} else if sandboxobservation.Condition(tt.existingStatus, string(agentsv1alpha1.SandboxConditionPaused)) != nil {
 				assert.NotNil(t, pausedCond, "Paused condition should be kept until resume succeeds")
 			}
 		})
@@ -4824,14 +4825,14 @@ func TestEnsureSandboxUpgraded_InstallerUpdate(t *testing.T) {
 				}
 				args := EnsureFuncArgs{Pod: newInstallerRunningPod(), Box: box, NewStatus: newStatus}
 				require.NoError(t, control.EnsureSandboxUpgraded(t.Context(), args))
-				cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+				cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				require.NotNil(t, cond)
 				assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonResumeSucceed, cond.Reason)
 				assert.Zero(t, *patchCalls)
 
 				delete(box.Annotations, agentsv1alpha1.AnnotationUpgradeResumeTrigger)
 				require.NoError(t, control.EnsureSandboxUpgraded(t.Context(), args))
-				cond = utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+				cond = sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				require.NotNil(t, cond)
 				assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonPreUpgrade, cond.Reason)
 				assert.Zero(t, *patchCalls)
@@ -4850,7 +4851,7 @@ func TestEnsureSandboxUpgraded_InstallerUpdate(t *testing.T) {
 			Pod: newInstallerRunningPod(), Box: box, NewStatus: newStatus,
 		})
 		assert.NoError(t, err)
-		assert.Nil(t, utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading)))
+		assert.Nil(t, sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading)))
 		assert.Equal(t, agentsv1alpha1.SandboxRunning, newStatus.Phase)
 	})
 
@@ -4863,7 +4864,7 @@ func TestEnsureSandboxUpgraded_InstallerUpdate(t *testing.T) {
 			Pod: newInstallerRunningPod(), Box: box, NewStatus: newStatus,
 		})
 		assert.NoError(t, err)
-		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+		cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 		require.NotNil(t, cond)
 		assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonInstalling, cond.Reason)
 	})
@@ -4883,7 +4884,7 @@ func TestEnsureSandboxUpgraded_InstallerUpdate(t *testing.T) {
 		require.NoError(t, control.EnsureSandboxUpgraded(t.Context(), EnsureFuncArgs{
 			Pod: newInstallerRunningPod(), Box: box, NewStatus: newStatus,
 		}))
-		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+		cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 		require.NotNil(t, cond)
 		assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonInstalling, cond.Reason)
 		assert.False(t, hookFinishedAt.IsZero())
@@ -4913,7 +4914,7 @@ func TestEnsureSandboxUpgraded_InstallerUpdate(t *testing.T) {
 			Pod: pod, Box: box, NewStatus: newStatus,
 		})
 		assert.NoError(t, err)
-		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+		cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 		require.NotNil(t, cond)
 		assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonPostUpgrade, cond.Reason)
 		assert.Equal(t, "ops-uid-1", newStatus.UpgradingPatchVersion)
@@ -4943,7 +4944,7 @@ func TestEnsureSandboxUpgraded_InstallerUpdate(t *testing.T) {
 			Pod: pod, Box: box, NewStatus: newStatus,
 		})
 		assert.NoError(t, err)
-		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+		cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 		require.NotNil(t, cond)
 		assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonInstallingFailed, cond.Reason)
 		assert.Contains(t, cond.Message, "boom")
@@ -4960,7 +4961,7 @@ func TestEnsureSandboxUpgraded_InstallerUpdate(t *testing.T) {
 			Pod: newInstallerRunningPod(), Box: box, NewStatus: newStatus,
 		})
 		assert.NoError(t, err)
-		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+		cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 		require.NotNil(t, cond)
 		assert.Equal(t, metav1.ConditionTrue, cond.Status)
 		assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonSucceeded, cond.Reason)

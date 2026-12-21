@@ -27,7 +27,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/features"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 )
 
@@ -169,7 +169,7 @@ func isCreatingSandbox(box *agentsv1alpha1.Sandbox) bool {
 		box.Status.Phase == agentsv1alpha1.SandboxSucceeded || box.Status.Phase == agentsv1alpha1.SandboxFailed {
 		return false
 	}
-	cond := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionReady))
+	cond := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionReady))
 	if box.Status.Phase == agentsv1alpha1.SandboxRunning && cond != nil && cond.Status == metav1.ConditionTrue {
 		return false
 	}

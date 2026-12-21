@@ -35,6 +35,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/revision"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 )
@@ -831,7 +832,7 @@ func TestEnsureStopPaused(t *testing.T) {
 			waitForPodDeletion: true,
 			wantPaused:         true,
 			validate: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
-				cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPaused))
+				cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPaused))
 				if cond == nil {
 					t.Fatal("Paused condition should exist")
 				}
@@ -852,7 +853,7 @@ func TestEnsureStopPaused(t *testing.T) {
 			}),
 			wantDeleteCalls: 0,
 			validate: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
-				cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPaused))
+				cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPaused))
 				if cond == nil || cond.Status != metav1.ConditionFalse {
 					t.Errorf("Expected Paused condition to stay False while waiting, got %v", cond)
 				}
@@ -868,7 +869,7 @@ func TestEnsureStopPaused(t *testing.T) {
 			wantPodGone:           true,
 			wantDeleteExpectation: true,
 			validate: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
-				cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPaused))
+				cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPaused))
 				if cond == nil || cond.Status != metav1.ConditionFalse {
 					t.Errorf("Expected Paused condition to stay False until the pod is gone, got %v", cond)
 				}
@@ -988,7 +989,7 @@ func TestEnsureStopPaused(t *testing.T) {
 			if tt.wantDeleteUID != "" && (deleteUID == nil || *deleteUID != tt.wantDeleteUID) {
 				t.Errorf("Delete precondition UID = %v, want %s", deleteUID, tt.wantDeleteUID)
 			}
-			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+			cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 			if cond == nil {
 				t.Fatal("Paused condition should exist")
 			}
@@ -1081,7 +1082,7 @@ func TestEnsureStopPausedLastTransitionTime(t *testing.T) {
 				t.Fatalf("ensureStopPaused() unexpected error = %v", err)
 			}
 
-			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+			cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 			if cond == nil {
 				t.Fatal("Paused condition should exist")
 			}
@@ -1202,7 +1203,7 @@ func TestEnsureCheckpointPaused(t *testing.T) {
 				t.Fatalf("ensureCheckpointPaused() error = %v", err)
 			}
 
-			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+			cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 			if cond == nil {
 				t.Fatal("Paused condition should exist")
 			}

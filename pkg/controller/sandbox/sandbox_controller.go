@@ -46,6 +46,7 @@ import (
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/pausedretention"
 	"github.com/openkruise/agents/pkg/revision"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxstate"
@@ -490,7 +491,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		// Once the resume succeeds, run the common resume finalization: drop
 		// the Paused condition and remove the pause finalizer.
 		err = r.getControl(args.Pod).EnsureSandboxResumed(ctx, args)
-		resumedCond := utils.GetSandboxCondition(args.NewStatus, string(agentsv1alpha1.SandboxConditionResumed))
+		resumedCond := sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionResumed))
 		if err == nil && resumedCond != nil && resumedCond.Status == metav1.ConditionTrue {
 			r.finalizeResumePhase(ctx, args)
 		}
@@ -569,7 +570,7 @@ func earlierRequeue(current, candidate time.Duration) time.Duration {
 func (r *SandboxReconciler) preparePausedPhase(ctx context.Context, args core.EnsureFuncArgs) (time.Duration, error) {
 	box, newStatus := args.Box, args.NewStatus
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 	if cond == nil {
 		// Add finalizer on first entry into paused state to ensure
 		// controller-mediated cleanup if the sandbox is deleted while paused.
@@ -590,7 +591,7 @@ func (r *SandboxReconciler) preparePausedPhase(ctx context.Context, args core.En
 		logger.Info("Paused condition initialized")
 	}
 	// The paused phase sets condition ready to false.
-	if rCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady)); rCond != nil && rCond.Status == metav1.ConditionTrue {
+	if rCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionReady)); rCond != nil && rCond.Status == metav1.ConditionTrue {
 		rCond.Status = metav1.ConditionFalse
 		rCond.LastTransitionTime = metav1.Now()
 		utils.SetSandboxCondition(newStatus, *rCond)
@@ -743,7 +744,7 @@ func sandboxRouteDeletion(box *agentsv1alpha1.Sandbox) sandboxroute.Route {
 
 func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.EnsureFuncArgs) (ctrl.Result, error) {
 	pod, box, _ := args.Pod, args.Box, args.NewStatus
-	reservedFailed := utils.IsReservedFailedSandbox(box.Labels)
+	reservedFailed := sandboxobservation.IsReservedFailedSandbox(box.Labels)
 	if r.syncRouteWithPeers != nil && (reservedFailed || utils.IsSandboxDelivered(box) || sandboxtemplate.VersionOwnerReference(box) != nil) {
 		// Use the observed deleting object and its RV; NotFound carries no version evidence and must not fabricate a deletion fence.
 		route := sandboxRouteDeletion(box)
@@ -922,7 +923,7 @@ func (r *SandboxReconciler) updateSandboxStatus(ctx context.Context, newStatus a
 		return err
 	}
 	core.ResourceVersionExpectations.Expect(rcvObject)
-	reservedFailed := utils.IsReservedFailedSandbox(rcvObject.Labels)
+	reservedFailed := sandboxobservation.IsReservedFailedSandbox(rcvObject.Labels)
 	if r.syncRouteWithPeers != nil && (reservedFailed || utils.IsSandboxDelivered(rcvObject) || sandboxtemplate.VersionOwnerReference(rcvObject) != nil) {
 		newRoute := sandboxRouteDeletion(rcvObject)
 		var routeErr error
@@ -1098,7 +1099,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 			r.rejectRecycle(ctx, box, newStatus, "recycle is not supported in Paused state")
 		}
 
-		cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+		cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 		// When pause has completed successfully, check for resume first so
 		// that an explicit un-pause takes priority over upgrade. Only when
 		// the sandbox is still paused do we check for the upgrade trigger
@@ -1149,7 +1150,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 		if core.RequiresInstallerUpgrade(box) {
 			if policy := box.Spec.UpgradePolicy; policy.PatchVersion != "" &&
 				policy.PatchVersion != newStatus.UpgradingPatchVersion {
-				upgradeCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+				upgradeCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				if upgradeCond == nil {
 					newStatus.UpgradingPatchVersion = policy.PatchVersion
 					return newStatus, true
@@ -1172,7 +1173,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 		} else if newStatus.UpdateRevision != box.Status.UpdateRevision {
 			// This indicates the podTemplate has changed again during an ongoing upgrade.
 			// Determine the resume step after the desired template changes during an ongoing upgrade.
-			upgradeCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+			upgradeCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 			if upgradeCond != nil {
 				resumeReason := determineUpgradeResumeReason(pod, newStatus, upgradeCond)
 				logger.Info("podTemplate changed during upgrade, resetting condition Upgrading reason",
@@ -1224,7 +1225,7 @@ func hasPVCVolumes(box *agentsv1alpha1.Sandbox) bool {
 func (r *SandboxReconciler) rejectRecycle(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus, msg string) {
 	// Avoid duplicate events if the condition is already set to RecycleRejected
 	// with the same message.
-	if existing := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionRecycling)); existing != nil &&
+	if existing := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionRecycling)); existing != nil &&
 		existing.Reason == agentsv1alpha1.SandboxRecyclingReasonRejected && existing.Message == msg {
 		return
 	}
@@ -1369,7 +1370,7 @@ func (r *SandboxReconciler) checkTimers(ctx context.Context, box *agentsv1alpha1
 	// handleRecycleFailed be processed. Using != avoids needing to update
 	// this check when new in-progress reasons are added in the future.
 	if box.Status.Phase == agentsv1alpha1.SandboxRecycling {
-		recycleCond := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionRecycling))
+		recycleCond := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionRecycling))
 		if recycleCond == nil ||
 			(recycleCond.Reason != agentsv1alpha1.SandboxRecyclingReasonFailed &&
 				recycleCond.Reason != agentsv1alpha1.SandboxRecyclingReasonTimeout) {
