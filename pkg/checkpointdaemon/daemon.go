@@ -25,8 +25,8 @@ limitations under the License.
 // at the same path on every checkpoint node. The dump still runs on the node
 // of the target Pod, but a successful Checkpoint is published as a Remote
 // checkpoint source, so the restored Pod may land on any checkpoint node and
-// any agent sharing the storage may reclaim the artifacts.
-package checkpointagent
+// any daemon sharing the storage may reclaim the artifacts.
+package checkpointdaemon
 
 import (
 	"context"
@@ -81,7 +81,7 @@ type Options struct {
 	CheckpointTimeout time.Duration
 	// SharedStorage, when set, declares CheckpointRoot a shared filesystem
 	// mounted by every checkpoint node, and identifies that storage as the
-	// Endpoint of the Remote checkpoint sources this agent publishes. Agents
+	// Endpoint of the Remote checkpoint sources this daemon publishes. Agents
 	// sharing one storage must use the same value and the same root.
 	SharedStorage string
 }
@@ -303,9 +303,9 @@ func (r *Reconciler) recordDumpOutcome(ctx context.Context, cp *agentsv1alpha1.C
 
 // reconcileDeleting removes the artifacts this node owns and releases the
 // finalizer. A Checkpoint whose location points at another node is left
-// alone — that node's agent holds the same finalizer and owns the cleanup.
-// A Checkpoint on the shared storage of this agent is reclaimed by whichever
-// sharing agent gets there first, but only once the Sandbox controller has
+// alone — that node's daemon holds the same finalizer and owns the cleanup.
+// A Checkpoint on the shared storage of this daemon is reclaimed by whichever
+// sharing daemon gets there first, but only once the Sandbox controller has
 // released it: a Pod restored from it maps the memory file for the whole life
 // of its VM, and on a network filesystem a file removed by another node does
 // not survive through that mapping.
@@ -316,7 +316,7 @@ func (r *Reconciler) reconcileDeleting(ctx context.Context, cp *agentsv1alpha1.C
 	artifactID := cp.Status.CheckpointId
 	switch {
 	case r.isSharedCheckpoint(cp):
-		if controllerutil.ContainsFinalizer(cp, agentsv1alpha1.CheckpointInUseFinalizer) {
+		if controllerutil.ContainsFinalizer(cp, agentsv1alpha1.CheckpointArtifactsFinalizer) {
 			// Releasing the in-use finalizer is an update event, which
 			// brings the Checkpoint back here.
 			logf.FromContext(ctx).V(4).Info("shared checkpoint is still in use, keeping its artifacts", "checkpoint", klogName(cp))
@@ -324,7 +324,7 @@ func (r *Reconciler) reconcileDeleting(ctx context.Context, cp *agentsv1alpha1.C
 		}
 		artifactID = cp.Status.CheckpointLocation.Remote.Path
 	case cp.Status.CheckpointLocation != nil && !r.ownsCheckpoint(cp):
-		// A finalizer without a location can only come from this agent
+		// A finalizer without a location can only come from this daemon
 		// crashing between taking the finalizer and its first write, so
 		// there is nothing on disk and the finalizer is still ours to
 		// release.
@@ -420,7 +420,7 @@ func (r *Reconciler) ownsCheckpoint(cp *agentsv1alpha1.Checkpoint) bool {
 }
 
 // isSharedCheckpoint reports whether the Checkpoint's artifacts live on the
-// shared storage this agent mounts.
+// shared storage this daemon mounts.
 func (r *Reconciler) isSharedCheckpoint(cp *agentsv1alpha1.Checkpoint) bool {
 	loc := cp.Status.CheckpointLocation
 	return r.opts.SharedStorage != "" && loc != nil &&

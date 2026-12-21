@@ -25,7 +25,7 @@ spec:
       # an daemon, regardless of the taints it carries.
       tolerations:
         - operator: Exists
-      # Restrict the agent to the nodes whose runtime implements the CRI
+      # Restrict the daemon to the nodes whose runtime implements the CRI
       # CheckpointPod RPC. In shared storage mode the Sandbox controller also
       # pins pods restored from a shared checkpoint to nodes carrying this
       # label, so only label nodes that have the shared filesystem mounted.
@@ -93,7 +93,7 @@ spec:
         # the host's mount namespace. In shared storage mode use
         # `type: Directory` instead so the root is never created on the local
         # disk; the shared filesystem must be mounted on the host before the
-        # agent starts.
+        # daemon starts.
         - name: checkpoint-root
           hostPath:
             path: /var/lib/kruise-agents/checkpoints

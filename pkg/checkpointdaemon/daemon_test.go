@@ -815,7 +815,7 @@ func TestAddRejectsMissingNodeName(t *testing.T) {
 
 const testSharedStorage = "nas-1"
 
-// remoteSource is the status location a sharing agent publishes once a dump
+// remoteSource is the status location a sharing daemon publishes once a dump
 // on the shared storage succeeds.
 func remoteSource(endpoint, path string) *agentsv1alpha1.CheckpointSource {
 	return &agentsv1alpha1.CheckpointSource{
@@ -842,7 +842,7 @@ func TestReconcileSharedStorage(t *testing.T) {
 	tests := []struct {
 		name string
 		cp   *agentsv1alpha1.Checkpoint
-		// sharedStorage is the agent's --shared-storage; empty runs it in
+		// sharedStorage is the daemon's --shared-storage; empty runs it in
 		// node-local mode.
 		sharedStorage string
 		seedDir       bool
@@ -861,7 +861,8 @@ func TestReconcileSharedStorage(t *testing.T) {
 				cp.Finalizers = []string{agentsv1alpha1.CheckpointFinalizer}
 				cp.Status.Phase = agentsv1alpha1.CheckpointCreating
 				cp.Status.CheckpointId = testCheckpointA
-				cp.Status.CheckpointLocation = localSource(testNodeName, filepath.Join("/does-not-matter", testCheckpointA))
+				cp.Status.NodeName = testNodeName
+				cp.Status.CheckpointLocation = localSource(testCheckpointA)
 				return cp
 			}(),
 			sharedStorage: testSharedStorage,
@@ -878,7 +879,7 @@ func TestReconcileSharedStorage(t *testing.T) {
 		},
 		{
 			name:          "shared checkpoint in use keeps its artifacts",
-			cp:            deleting(remoteSource(testSharedStorage, testCheckpointA), agentsv1alpha1.CheckpointInUseFinalizer),
+			cp:            deleting(remoteSource(testSharedStorage, testCheckpointA), agentsv1alpha1.CheckpointArtifactsFinalizer),
 			sharedStorage: testSharedStorage,
 			seedDir:       true,
 			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
@@ -888,9 +889,9 @@ func TestReconcileSharedStorage(t *testing.T) {
 			wantDirExists: true,
 		},
 		{
-			// The dump ran on another node, which any sharing agent can
+			// The dump ran on another node, which any sharing daemon can
 			// clean up after.
-			name:          "released shared checkpoint is reclaimed by any sharing agent",
+			name:          "released shared checkpoint is reclaimed by any sharing daemon",
 			cp:            deleting(remoteSource(testSharedStorage, testCheckpointA)),
 			sharedStorage: testSharedStorage,
 			seedDir:       true,
@@ -907,7 +908,7 @@ func TestReconcileSharedStorage(t *testing.T) {
 			wantDirExists: true,
 		},
 		{
-			name:          "node-local agent leaves a shared checkpoint alone",
+			name:          "node-local daemon leaves a shared checkpoint alone",
 			cp:            deleting(remoteSource(testSharedStorage, testCheckpointA)),
 			seedDir:       true,
 			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
@@ -964,7 +965,7 @@ func TestReconcileSharedStorage(t *testing.T) {
 				if has := controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointFinalizer); has != tt.wantFinalizer {
 					t.Errorf("has finalizer = %v, want %v", has, tt.wantFinalizer)
 				}
-				if has := controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointInUseFinalizer); has != tt.wantInUse {
+				if has := controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointArtifactsFinalizer); has != tt.wantInUse {
 					t.Errorf("has in-use finalizer = %v, want %v", has, tt.wantInUse)
 				}
 			}
