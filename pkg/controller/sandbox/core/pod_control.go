@@ -278,7 +278,14 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 	ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerCreatePod)
 	err = c.Create(ctx, pod)
 	if err != nil {
-		ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
+		// A Create whose outcome is unknown may still have persisted the Pod.
+		// Clearing the expectation here would let the next reconcile see no Pod
+		// and release the checkpoint's restore claim while that Pod maps the
+		// artifacts. Keep the expectation for those errors and let the informer
+		// or the expectation timeout settle it.
+		if !unknownCreateOutcome(err) {
+			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
+		}
 		if errors.IsAlreadyExists(err) {
 			// TODO: Handle same-name Pod creation conflicts. For now, temporarily
 			// treat AlreadyExists as idempotent success and ignore collisions with
@@ -527,4 +534,12 @@ func generateBasePodFromSandbox(ctx context.Context, args PodGenerateArgs) (*cor
 	}
 
 	return pod, nil
+}
+
+// unknownCreateOutcome reports whether a Create error leaves it unclear whether
+// the API server persisted the object. Timeouts and server-side timeouts are the
+// cases where the write may have landed; a rejection (invalid, quota, forbidden)
+// definitively did not.
+func unknownCreateOutcome(err error) bool {
+	return errors.IsTimeout(err) || errors.IsServerTimeout(err) || errors.IsTooManyRequests(err)
 }

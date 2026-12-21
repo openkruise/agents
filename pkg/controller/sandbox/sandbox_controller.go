@@ -587,7 +587,13 @@ func (r *SandboxReconciler) ensurePhase(ctx context.Context, logger klog.Logger,
 		resumeErr := r.getControl(args.Pod).EnsureSandboxResumed(ctx, args)
 		resumedCond := sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionResumed))
 		if resumeErr == nil && resumedCond != nil && resumedCond.Status == metav1.ConditionTrue {
-			r.finalizeResumePhase(ctx, args)
+			// Retirement must succeed before the resume is finalised: finishing
+			// here with an old Succeeded checkpoint still present would restore
+			// that stale state on the next pause.
+			if finErr := r.finalizeResumePhase(ctx, args); finErr != nil {
+				tracing.EndSpan(ctx, span, finErr)
+				return requeueAfter, nil, nil, finErr
+			}
 		}
 		tracing.EndSpan(ctx, span, resumeErr)
 		return requeueAfter, nil, nil, resumeErr
@@ -797,7 +803,7 @@ func (r *SandboxReconciler) waitForExistingCheckpoint(ctx context.Context, args 
 // logged but does not block the resume, because EnsureSandboxTerminated
 // removes the finalizer as a fallback when the sandbox is deleted, and a
 // checkpoint left behind is reclaimed by the sandbox's owner reference.
-func (r *SandboxReconciler) finalizeResumePhase(ctx context.Context, args core.EnsureFuncArgs) {
+func (r *SandboxReconciler) finalizeResumePhase(ctx context.Context, args core.EnsureFuncArgs) error {
 	box, newStatus := args.Box, args.NewStatus
 	utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 	resetProbeDrivenState(newStatus)
@@ -805,16 +811,22 @@ func (r *SandboxReconciler) finalizeResumePhase(ctx context.Context, args core.E
 	// reclaim here. Scoping the cleanup to that strategy keeps checkpoints a
 	// sandbox owns for any other reason out of the resume path.
 	if box.Spec.PauseStrategy != nil && box.Spec.PauseStrategy.Type == agentsv1alpha1.PauseStrategyHibernate {
-		r.checkpointControl.CleanupCheckpoints(ctx, box)
+		// Retirement must succeed before the resume is finalised: finishing here
+		// with an old Succeeded checkpoint still present would restore that stale
+		// state on the next pause. Returning the error requeues the reconcile.
+		if err := r.checkpointControl.CleanupCheckpoints(ctx, box); err != nil {
+			return err
+		}
 	}
 	if !controllerutil.ContainsFinalizer(box, core.SandboxFinalizer) {
-		return
+		return nil
 	}
 	if _, err := utils.PatchFinalizer(ctx, r.Client, box, utils.RemoveFinalizerOpType, core.SandboxFinalizer); err != nil {
 		klog.FromContext(ctx).Error(err, "failed to remove finalizer after resume, proceeding anyway", "sandbox", klog.KObj(box))
-		return
+		return nil
 	}
 	klog.FromContext(ctx).Info("Removed finalizer after resume", "sandbox", klog.KObj(box))
+	return nil
 }
 
 func sandboxRouteDeletion(box *agentsv1alpha1.Sandbox) sandboxroute.Route {

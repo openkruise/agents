@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	corev1 "k8s.io/api/core/v1"
@@ -67,17 +68,25 @@ type fakeRuntime struct {
 	checkpointReqs      []*runtimeapi.CheckpointPodRequest
 	containerStatusReqs []*runtimeapi.ContainerStatusRequest
 	containerStatusErr  error
+
+	listHadDeadline bool
 }
 
-func (f *fakeRuntime) ListPodSandbox(_ context.Context, in *runtimeapi.ListPodSandboxRequest, _ ...grpc.CallOption) (*runtimeapi.ListPodSandboxResponse, error) {
+func (f *fakeRuntime) ListPodSandbox(ctx context.Context, in *runtimeapi.ListPodSandboxRequest, _ ...grpc.CallOption) (*runtimeapi.ListPodSandboxResponse, error) {
 	f.sandboxReqs = append(f.sandboxReqs, in)
+	if _, ok := ctx.Deadline(); ok {
+		f.listHadDeadline = true
+	}
 	if f.listSandboxErr != nil {
 		return nil, f.listSandboxErr
 	}
 	return &runtimeapi.ListPodSandboxResponse{Items: f.sandboxes}, nil
 }
 
-func (f *fakeRuntime) ListContainers(_ context.Context, in *runtimeapi.ListContainersRequest, _ ...grpc.CallOption) (*runtimeapi.ListContainersResponse, error) {
+func (f *fakeRuntime) ListContainers(ctx context.Context, in *runtimeapi.ListContainersRequest, _ ...grpc.CallOption) (*runtimeapi.ListContainersResponse, error) {
+	if _, ok := ctx.Deadline(); ok {
+		f.listHadDeadline = true
+	}
 	f.containerReqs = append(f.containerReqs, in)
 	if f.listContainersErr != nil {
 		return nil, f.listContainersErr
@@ -1087,5 +1096,79 @@ func TestCollectContainerImagesSkipsStatusError(t *testing.T) {
 	got := r.collectContainerImages(context.Background(), []string{"ctr-main"})
 	if len(got) != 0 {
 		t.Fatalf("expected 0 images on status error, got %d", len(got))
+	}
+}
+
+// A CR deleted between the read and the finalizer patch must not lead to a dump:
+// PatchFinalizer ignores NotFound, so without an explicit liveness check the
+// daemon would write artifacts no CR owns any more.
+func TestExecuteCheckpointStopsWhenCheckpointDisappeared(t *testing.T) {
+	rt := readyRuntime()
+	r := &Reconciler{
+		Client:  fake.NewClientBuilder().WithScheme(agentTestScheme(t)).Build(),
+		runtime: rt,
+		opts:    Options{NodeName: testNodeName, CheckpointRoot: t.TempDir(), CheckpointTimeout: time.Minute},
+	}
+	cp := newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)
+	cp.Status.Phase = agentsv1alpha1.CheckpointCreating
+	cp.Status.CheckpointId = testCheckpointA
+	cp.Status.NodeName = testNodeName
+	cp.Status.CheckpointLocation = localSource(testCheckpointA)
+
+	if err := r.executeCheckpoint(context.TODO(), cp); err != nil {
+		t.Fatalf("executeCheckpoint() error = %v, want nil when the CR is gone", err)
+	}
+	if len(rt.checkpointReqs) != 0 {
+		t.Errorf("CheckpointPod called %d times for a deleted Checkpoint, want 0", len(rt.checkpointReqs))
+	}
+}
+
+// The two CRI List calls must run under the same deadline as CheckpointPod,
+// otherwise a hang there blocks the daemon's only worker without any bound.
+func TestExecuteCheckpointBoundsListCalls(t *testing.T) {
+	rt := readyRuntime()
+	dir := t.TempDir()
+	r := &Reconciler{
+		Client: fake.NewClientBuilder().WithScheme(agentTestScheme(t)).
+			WithObjects(newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory), newAgentTestSandbox(), newAgentTestPod()).
+			WithStatusSubresource(&agentsv1alpha1.Checkpoint{}).Build(),
+		runtime: rt,
+		opts:    Options{NodeName: testNodeName, CheckpointRoot: dir, CheckpointTimeout: time.Minute},
+	}
+	cp := newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)
+	cp.Finalizers = []string{agentsv1alpha1.CheckpointFinalizer}
+	cp.Status.Phase = agentsv1alpha1.CheckpointCreating
+	cp.Status.CheckpointId = testCheckpointA
+	cp.Status.NodeName = testNodeName
+	cp.Status.CheckpointLocation = localSource(testCheckpointA)
+	r.Client = fake.NewClientBuilder().WithScheme(agentTestScheme(t)).
+		WithObjects(cp, newAgentTestSandbox(), newAgentTestPod()).
+		WithStatusSubresource(&agentsv1alpha1.Checkpoint{}).Build()
+	_ = r.executeCheckpoint(context.TODO(), cp)
+	if !rt.listHadDeadline {
+		t.Error("CRI List calls ran without a deadline; a hang would block the daemon's only worker")
+	}
+}
+
+// A Checkpoint event arriving before the Pod informer sees its target must be
+// retried: this controller does not watch Pods, so nothing else wakes it up.
+func TestReconcileRetriesWhenPodNotObservedYet(t *testing.T) {
+	r := &Reconciler{
+		Client: fake.NewClientBuilder().WithScheme(agentTestScheme(t)).
+			WithObjects(newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)).
+			WithStatusSubresource(&agentsv1alpha1.Checkpoint{}).Build(),
+		runtime: readyRuntime(),
+		opts:    Options{NodeName: testNodeName, CheckpointRoot: t.TempDir(), CheckpointTimeout: time.Minute},
+	}
+	cp := newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)
+	cp.CreationTimestamp = metav1.Now()
+	r.Client = fake.NewClientBuilder().WithScheme(agentTestScheme(t)).
+		WithObjects(cp).WithStatusSubresource(&agentsv1alpha1.Checkpoint{}).Build()
+	res, err := r.Reconcile(context.TODO(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cp)})
+	if err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Error("Reconcile() did not requeue for an unobserved target Pod; the Checkpoint would stay unclaimed")
 	}
 }

@@ -162,7 +162,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		return ctrl.Result{}, r.executeCheckpoint(ctx, cp)
 	default:
-		return ctrl.Result{}, r.claimCheckpoint(ctx, cp)
+		requeue, err := r.claimCheckpoint(ctx, cp)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if requeue {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		return ctrl.Result{}, nil
 	}
 }
 
@@ -172,31 +179,39 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 // restarts mid-dump finds the Checkpoint in Creating with its own node in the
 // location and resumes from there, whereas a dump that ran before the
 // location was published could leave artifacts nobody owns.
-func (r *Reconciler) claimCheckpoint(ctx context.Context, cp *agentsv1alpha1.Checkpoint) error {
+func (r *Reconciler) claimCheckpoint(ctx context.Context, cp *agentsv1alpha1.Checkpoint) (bool, error) {
 	log := logf.FromContext(ctx)
 	pod, err := r.resolvePod(ctx, cp)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if pod == nil {
+		// The Checkpoint event can arrive before the Pod informer sees its target,
+		// and this controller does not watch Pods, so nothing would wake it up
+		// again. Retry for a bounded window instead of waiting for an unrelated
+		// event or the resync; past that window the target really is elsewhere.
+		if time.Since(cp.CreationTimestamp.Time) < r.opts.CheckpointTimeout {
+			log.V(4).Info("checkpoint target pod not observed yet, retrying", "checkpoint", klogName(cp))
+			return true, nil
+		}
 		log.V(4).Info("checkpoint target pod is not on this node, skipping", "checkpoint", klogName(cp))
-		return nil
+		return false, nil
 	}
 	if !r.runtimeClassEligible(pod) {
 		log.V(4).Info("checkpoint target pod runtime class is not checkpointable, skipping",
 			"checkpoint", klogName(cp), "pod", pod.Name, "runtimeClass", pod.Spec.RuntimeClassName)
-		return nil
+		return false, nil
 	}
 
 	// A pod-info-only checkpoint records no container state, so there is
 	// nothing to dump, nothing on disk to reclaim, and no finalizer to hold.
 	if agentsv1alpha1.IsPodInfoOnlyCheckpoint(cp) {
-		return r.markSucceeded(ctx, cp, pod)
+		return false, r.markSucceeded(ctx, cp, pod)
 	}
 
 	path, err := r.checkpointPath(checkpointIDFor(cp))
 	if err != nil {
-		return r.markFailed(ctx, cp, err)
+		return false, r.markFailed(ctx, cp, err)
 	}
 	cp.Status.Phase = agentsv1alpha1.CheckpointCreating
 	cp.Status.CheckpointId = checkpointIDFor(cp)
@@ -208,10 +223,10 @@ func (r *Reconciler) claimCheckpoint(ctx context.Context, cp *agentsv1alpha1.Che
 	cp.Status.Message = fmt.Sprintf("Checkpointing pod %s on node %s", pod.Name, r.opts.NodeName)
 	cp.Status.ObservedGeneration = cp.Generation
 	if err := r.Status().Update(ctx, cp); err != nil {
-		return fmt.Errorf("failed to claim checkpoint: %w", err)
+		return false, fmt.Errorf("failed to claim checkpoint: %w", err)
 	}
 	log.Info("claimed checkpoint", "checkpoint", klogName(cp), "pod", pod.Name, "path", path)
-	return nil
+	return false, nil
 }
 
 // executeCheckpoint dumps the target Pod through the CRI and records the
@@ -237,6 +252,20 @@ func (r *Reconciler) executeCheckpoint(ctx context.Context, cp *agentsv1alpha1.C
 	}
 	cp = patched.(*agentsv1alpha1.Checkpoint)
 
+	// PatchFinalizer ignores NotFound, so a CR deleted between the read above and
+	// the patch returns success without a finalizer being held. Confirm the CR is
+	// still there before touching disk or the runtime: a dump taken without a CR
+	// has no owner left to reclaim it. The shared helper is deliberately unchanged
+	// — other controllers rely on its NotFound tolerance.
+	live := &agentsv1alpha1.Checkpoint{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(cp), live); err != nil {
+		if apierrors.IsNotFound(err) {
+			logf.FromContext(ctx).V(4).Info("checkpoint disappeared before its dump started, skipping", "checkpoint", klogName(cp))
+			return nil
+		}
+		return err
+	}
+
 	pod, err := r.resolvePod(ctx, cp)
 	if err != nil {
 		return err
@@ -253,19 +282,23 @@ func (r *Reconciler) executeCheckpoint(ctx context.Context, cp *agentsv1alpha1.C
 		return r.markFailed(ctx, cp, err)
 	}
 
-	sandboxID, err := resolvePodSandboxID(ctx, r.runtime, string(pod.UID))
+	// One deadline covers the whole RPC sequence. The two List calls used to run
+	// on the plain context, so a hang there blocked the agent's only worker,
+	// including cleanup, with no bound at all.
+	rpcCtx, cancel := context.WithTimeout(ctx, r.opts.CheckpointTimeout)
+	defer cancel()
+
+	sandboxID, err := resolvePodSandboxID(rpcCtx, r.runtime, string(pod.UID))
 	if err != nil {
 		return r.markFailed(ctx, cp, err)
 	}
-	containerIDs, err := resolveContainerIDs(ctx, r.runtime, sandboxID, cp.Spec.Containers)
+	containerIDs, err := resolveContainerIDs(rpcCtx, r.runtime, sandboxID, cp.Spec.Containers)
 	if err != nil {
 		return r.markFailed(ctx, cp, err)
 	}
 
 	log.Info("checkpointing pod", "checkpoint", klogName(cp), "pod", pod.Name,
 		"podSandboxID", sandboxID, "containers", len(containerIDs), "path", path)
-	rpcCtx, cancel := context.WithTimeout(ctx, r.opts.CheckpointTimeout)
-	defer cancel()
 	_, err = r.runtime.CheckpointPod(rpcCtx, &runtimeapi.CheckpointPodRequest{
 		PodSandboxId: sandboxID,
 		OutputPath:   path,

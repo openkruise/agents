@@ -385,7 +385,9 @@ func (r *UpgradeControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureF
 
 		// For CheckpointRestore, clean up checkpoint CRs after the entire upgrade succeeds.
 		if isCheckpointRestore {
-			r.checkpointControl.CleanupCheckpoints(ctx, box)
+			if err := r.checkpointControl.CleanupCheckpoints(ctx, box); err != nil {
+				return err
+			}
 		}
 
 		logger.Info("postUpgrade completed, transitioning to Succeeded")
@@ -438,6 +440,19 @@ func (r *UpgradeControl) handleResuming(ctx context.Context, args EnsureFuncArgs
 	if resumedCond == nil || resumedCond.Status != metav1.ConditionTrue {
 		logger.Info("Sandbox resume in progress, waiting before upgrade")
 		return nil
+	}
+	isCheckpointRestore := box.Spec.UpgradePolicy != nil &&
+		box.Spec.UpgradePolicy.Type == agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore
+	// This internal resume does not go through finalizeResumePhase, so the
+	// checkpoint it consumed would otherwise survive: EnsureCheckpointForUpgrade
+	// then reuses it instead of taking a fresh dump, and deleting the Pod loses
+	// every change made since that resume. Retire it here. Artifacts a running
+	// Pod still maps stay alive behind the artifacts finalizer, so this only
+	// retires the record, not the data.
+	if isCheckpointRestore {
+		if err := r.checkpointControl.CleanupCheckpoints(ctx, box); err != nil {
+			return err
+		}
 	}
 	// pod may be nil here if resumeFunc just created it but the local
 	// args.Pod copy is stale. Re-fetch is not needed — the controller will
