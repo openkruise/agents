@@ -201,6 +201,17 @@ func TestChatAuthorizationResumesOriginalTurn(t *testing.T) {
 	if turnID == "" || !strings.Contains(pending, launch) || modelCalls.Load() != 1 || githubCalls.Load() != 0 {
 		t.Fatal("turn must show its authorization link before GitHub or the model follow-up")
 	}
+	if !strings.Contains(pending, `data-turn="`+turnID+`"`) || !strings.Contains(pending, `src="/authorization-popup.js"`) {
+		t.Fatal("pending turn must enable the popup and associate it with the original turn")
+	}
+	pendingHeaders := request(http.MethodGet, "/", "").Header()
+	if !strings.Contains(pendingHeaders.Get("Content-Security-Policy"), "script-src 'self'") || pendingHeaders.Get("Referrer-Policy") != "no-referrer" {
+		t.Fatal("pending page must permit its own script without sending a referrer")
+	}
+	script := request(http.MethodGet, "/authorization-popup.js", "")
+	if script.Code != http.StatusOK || !strings.HasPrefix(script.Header().Get("Content-Type"), "text/javascript") || script.Body.String() != authorizationPopup {
+		t.Fatal("same-origin popup script is not available")
+	}
 	resp, err := tlsServer.Client().Get(launch)
 	if err != nil {
 		t.Fatal(err)
@@ -212,8 +223,13 @@ func TestChatAuthorizationResumesOriginalTurn(t *testing.T) {
 	if !strings.Contains(finished, "请求 ID：<code>"+turnID+"</code>") || !strings.Contains(finished, "GitHub 工具返回：<code>fixture-octocat</code>") || strings.Contains(finished, launch) || exchanges.Load() != 1 || modelCalls.Load() != 2 || githubCalls.Load() != 1 {
 		t.Fatal("authorization must resume the original turn and deliver the actual tool result exactly once")
 	}
+	if strings.Contains(finished, `/authorization-popup.js`) {
+		t.Fatal("a completed authorization must not open another popup")
+	}
 	post(plain)
-	waitForPage("Agent：Hello!")
+	if strings.Contains(waitForPage("Agent：Hello!"), `/authorization-popup.js`) {
+		t.Fatal("an ordinary reply must not enable the popup")
+	}
 	if exchanges.Load() != 1 || modelCalls.Load() != 3 || githubCalls.Load() != 1 {
 		t.Fatal("a plain model reply must not request credentials or call GitHub")
 	}

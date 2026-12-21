@@ -249,12 +249,56 @@ var chatPage = template.Must(template.New("chat").Parse(`<!doctype html>
 <button>发送</button></form>{{end}}
 {{if .Turn.ID}}<p>请求 ID：<code>{{.Turn.ID}}</code></p><p>你：{{.Turn.Prompt}}</p>{{end}}
 {{if .Message}}<p role="status">{{.Message}}</p>{{end}}
-{{if .URL}}<p><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">完成 GitHub 授权</a></p>{{end}}
+{{if .URL}}
+<details open id="github-authorization" data-turn="{{.Turn.ID}}">
+<summary>未看到授权窗口？</summary>
+<p><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">完成 GitHub 授权</a></p>
+</details>
+<script src="/authorization-popup.js" defer></script>
+{{end}}
 {{if .Turn.GitHubLogin}}<p>GitHub 工具返回：<code>{{.Turn.GitHubLogin}}</code></p>{{end}}
 {{if .Turn.Reply}}<p>Agent：{{.Turn.Reply}}</p>{{end}}
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>退出当前应用会话</button></form>
 {{else}}<a href="/login">使用 Keycloak 登录</a>{{end}}
 </body></html>`))
+
+// authorizationPopup opens at most one window per turn across status-page refreshes.
+const authorizationPopup = `(() => {
+  const fallback = document.getElementById('github-authorization');
+  if (!fallback || !fallback.dataset.turn) return;
+  const link = fallback.querySelector('a');
+  if (!link || link.protocol !== 'https:') return;
+  const key = 'github-chat-agent.authorization-popup';
+  const turn = fallback.dataset.turn;
+  let popup;
+  try {
+    const state = sessionStorage.getItem(key);
+    if (state === 'opened:' + turn) {
+      fallback.open = false;
+      return;
+    }
+    if (state === 'attempted:' + turn) return;
+    sessionStorage.setItem(key, 'attempted:' + turn);
+    popup = window.open('about:blank', '_blank', 'popup,width=600,height=760');
+    if (!popup) return;
+    // Sever the opener before entering the external authorization flow.
+    popup.opener = null;
+    popup.location.replace(link.href);
+  } catch {
+    if (popup) popup.close();
+    return;
+  }
+  sessionStorage.setItem(key, 'opened:' + turn);
+  fallback.open = false;
+})();
+`
+
+func serveAuthorizationPopup(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	if _, err := w.Write([]byte(authorizationPopup)); err != nil {
+		klog.V(4).InfoS("Authorization popup script could not be written")
+	}
+}
 
 func (a *app) chatHome(w http.ResponseWriter, r *http.Request) {
 	view := struct {
@@ -266,6 +310,10 @@ func (a *app) chatHome(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		view.CSRF, view.Message, view.URL, view.Busy, view.Turn = s.csrf, s.message, s.authorizationURL, s.busy, s.turn
 		a.mu.Unlock()
+	}
+	if view.URL != "" {
+		w.Header().Set("Content-Security-Policy", w.Header().Get("Content-Security-Policy")+"; script-src 'self'")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := chatPage.Execute(w, view); err != nil {

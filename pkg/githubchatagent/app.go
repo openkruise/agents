@@ -201,6 +201,7 @@ func (a *app) maintainSessions() {
 func (a *app) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", a.chatHome)
+	mux.HandleFunc("GET /authorization-popup.js", serveAuthorizationPopup)
 	mux.HandleFunc("GET /login", a.startLogin)
 	mux.HandleFunc("GET /oidc/callback", a.callback)
 	mux.HandleFunc("POST /chat", a.chat)
