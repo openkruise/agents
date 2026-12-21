@@ -625,6 +625,34 @@ func TestInitialize_ExternalWebhookGate(t *testing.T) {
 		assert.Equal(t, 1, fa.called)
 		assert.Same(t, box, fa.got)
 	})
+
+	t.Run("approval blocks runtime re-init before access token delivery", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer srv.Close()
+
+		decline := errors.New("denied before runtime re-init")
+		fa := &fakeGateApprover{err: decline}
+		externalhook.Register(fa)
+		t.Cleanup(func() { externalhook.Register(nil) })
+
+		fc := newClient()
+		box := newArmedBox()
+		initJSON, err := json.Marshal(runtimeconfig.InitRuntimeOptions{AccessToken: "secret-token"})
+		require.NoError(t, err)
+		box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = string(initJSON)
+		box.Annotations[agentsv1alpha1.AnnotationRuntimeURL] = srv.URL
+		box.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken] = "secret-token"
+
+		err = Initialize(t.Context(), box, &agentsv1alpha1.SandboxStatus{}, fc, fc, storages.NewStorageProvider())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, decline)
+		assert.Equal(t, 1, fa.called)
+		assert.Zero(t, hits.Load(), "runtime /init must not be called before approval")
+	})
 }
 
 func TestDefaultSandboxInitializer(t *testing.T) {

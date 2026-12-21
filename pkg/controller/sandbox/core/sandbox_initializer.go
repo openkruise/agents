@@ -119,18 +119,18 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 		Status:     *newStatus,
 	}
 
+	// External webhook gate: an armed sandbox waits for the registered
+	// approver's synchronous approval before runtime re-initialization
+	// delivers credentials and before CSI volumes re-mount. Errors ride the
+	// normal Initialize error path.
+	if err := externalhook.WaitForApproval(ctx, box); err != nil {
+		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
+	}
+
 	// Re-init runtime
 	// TODO: check whether agent-runtime is available in sandbox, if not, we should just return and skip the initialization
 	if err := reinitRuntime(ctx, logger, box, sbxForInit, rtOpts...); err != nil {
 		return err
-	}
-
-	// External webhook gate: an armed sandbox waits for the registered
-	// approver's synchronous approval before the credential is delivered and
-	// CSI volumes re-mount. Errors ride the normal Initialize error path
-	// (Warning event, RuntimeInitialized=False, retry with backoff).
-	if err := externalhook.WaitForApproval(ctx, box); err != nil {
-		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
 	}
 
 	// Re-issue and propagate the security token before re-mounting CSI storage.

@@ -122,7 +122,7 @@ func validateCheckpointClaimSpec(claim *agentsv1alpha1.SandboxClaim, desired int
 	if claim.UID == "" || claim.Spec.TemplateName != "" || claim.Spec.InplaceUpdate != nil || len(claim.Spec.Command) > 0 {
 		return errors.New("checkpoint claims require a UID, exactly one source, and cannot use inplaceUpdate or command")
 	}
-	if err := validateClaimReservedIdentityKeys(claim); err != nil {
+	if err := validateClaimReservedKeys(claim); err != nil {
 		return err
 	}
 	if errs := content.IsLabelValue(claim.Name); len(errs) > 0 {
@@ -369,6 +369,11 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 
 	annotations := map[string]string{agentsv1alpha1.SandboxAnnotationPriority: "100"}
 	maps.Copy(annotations, request.Annotations)
+	if trigger, ok := spec.Template.Annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook]; ok {
+		if _, overridden := annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook]; !overridden {
+			annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook] = trigger
+		}
+	}
 	annotations[agentsv1alpha1.AnnotationCheckpointName] = cp.Name
 	delete(annotations, agentsv1alpha1.AnnotationClaimTime)
 	annotations[agentsv1alpha1.AnnotationSandboxTemplate] = templateName
@@ -410,6 +415,11 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 	labels := maps.Clone(request.Labels)
 	if labels == nil {
 		labels = map[string]string{}
+	}
+	if trigger, ok := spec.Template.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook]; ok {
+		if _, overridden := labels[agentsv1alpha1.AnnotationExternalSandboxWebhook]; !overridden {
+			labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = trigger
+		}
 	}
 	labels[agentsv1alpha1.LabelSandboxClaimName] = claim.Name
 	labels[agentsv1alpha1.LabelSandboxIsClaimed] = agentsv1alpha1.True
