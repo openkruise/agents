@@ -66,9 +66,14 @@ func main() {
 			"which the DaemonSet populates from spec.nodeName.")
 	flag.StringVar(&opts.CRIEndpoint, "cri-endpoint", "unix:///run/containerd/containerd.sock",
 		"The unix socket of the node's container runtime.")
-	flag.StringVar(&opts.CheckpointRoot, "checkpoint-root", checkpointdaemon.DefaultCheckpointRoot,
-		"The node-local directory the daemon writes checkpoint artifacts into. It must be the same "+
+	flag.StringVar(&opts.CheckpointRoot, "checkpoint-root", checkpointagent.DefaultCheckpointRoot,
+		"The directory the agent writes checkpoint artifacts into. It must be the same "+
 			"path inside the container and on the host, because the path is handed to the runtime.")
+	flag.StringVar(&opts.SharedStorage, "shared-storage", "",
+		"Identifies the shared filesystem mounted at --checkpoint-root on every checkpoint node "+
+			"(for example the NAS export). When set, the root must already exist, and succeeded "+
+			"checkpoints are published as Remote checkpoints restorable on any checkpoint node. "+
+			"Empty keeps checkpoints on the node's local disk.")
 	flag.StringVar(&runtimeClasses, "runtime-classes", "",
 		"Comma-separated list of RuntimeClass names whose Pods may be checkpointed. "+
 			"Empty allows every Pod on the node, which is only safe when every runtime on the node "+
@@ -138,7 +143,7 @@ func main() {
 	setupLog.Info("starting node sandbox daemon",
 		"node", opts.NodeName, "criEndpoint", opts.CRIEndpoint,
 		"checkpointRoot", opts.CheckpointRoot, "runtimeClasses", opts.RuntimeClasses,
-		"checkpointTimeout", opts.CheckpointTimeout.String())
+		"checkpointTimeout", opts.CheckpointTimeout.String(), "sharedStorage", opts.SharedStorage)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)

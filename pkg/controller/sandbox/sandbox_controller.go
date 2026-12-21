@@ -206,6 +206,9 @@ func Add(mgr manager.Manager, metricsCleanup Enqueuer, runtimeTLSBundle *runtime
 		lifecycleHooks: lifecycleHooks,
 		metricsCleanup: metricsCleanup,
 		recorder:       recorder,
+		// Only a controller that writes the checkpoint ID annotation restores
+		// shared checkpoints, so only it can have marked one in use.
+		releaseCheckpointsInUse: checkpointIDAnnotationKey != "",
 
 		syncRouteWithPeers: syncRouteWithPeers,
 	}).SetupWithManager(mgr)
@@ -227,13 +230,16 @@ type SandboxReconciler struct {
 	metricsCleanup    Enqueuer
 	recorder          record.EventRecorder
 	messageRegexCache compiledMessageRegexCache
+	// releaseCheckpointsInUse enables releasing the shared checkpoints a
+	// sandbox's pod was restored from once that pod is gone.
+	releaseCheckpointsInUse bool
 
 	syncRouteWithPeers func(context.Context, sandboxroute.Route) error
 }
 
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxtemplates,verbs=get;list;watch
-// +kubebuilder:rbac:groups=agents.kruise.io,resources=checkpoints,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=agents.kruise.io,resources=checkpoints,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=trafficpolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes/finalizers,verbs=update
@@ -261,6 +267,12 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 			forgetSandboxCreationResult(req.Namespace, req.Name)
 			r.rateLimiter.Forget(req.Namespace, req.Name)
 			r.metricsCleanup.Enqueue(req.NamespacedName.Namespace, req.NamespacedName.Name)
+			// A resumed sandbox has no finalizer, so the checkpoint its pod
+			// was restored from may still be marked in use when the sandbox
+			// is gone. The pod's deletion event brings its name back here.
+			if pod == nil && r.releaseCheckpointsInUse {
+				return reconcile.Result{}, r.checkpointControl.ReleaseCheckpointsInUse(ctx, req.Namespace, req.Name)
+			}
 		}
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
@@ -324,6 +336,16 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// direct defer tracing.EndSpan(ctx, reconcileSpan, err) would evaluate err
 	// while still nil and record every failed Reconcile as successful.
 	defer func() { tracing.EndSpan(ctx, reconcileSpan, err) }()
+
+	// Both expectations are satisfied here, so a missing pod is really gone
+	// rather than not yet observed, and no pod can still use the checkpoints
+	// it was restored from.
+	if pod == nil && r.releaseCheckpointsInUse {
+		if err := r.checkpointControl.ReleaseCheckpointsInUse(ctx, box.Namespace, box.Name); err != nil {
+			klog.FromContext(ctx).Error(err, "failed to release checkpoints in use", "sandbox", klog.KObj(box))
+			return reconcile.Result{}, err
+		}
+	}
 
 	args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus}
 

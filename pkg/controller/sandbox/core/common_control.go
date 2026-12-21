@@ -390,7 +390,8 @@ func (r *commonControl) EnsureSandboxResumed(ctx context.Context, args EnsureFun
 // recorded at pause time: the pod template delta restores the spec drift, the
 // checkpoint ID tells the runtime what to restore from, and a node-local
 // checkpoint additionally pins the pod back to the node holding its
-// artifacts. Paused-condition and finalizer cleanup happen in the
+// artifacts, while a shared one restricts it to the nodes mounting the shared
+// storage. Paused-condition and finalizer cleanup happen in the
 // controller's finalizeResumePhase once Resumed=True.
 func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) error {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
@@ -408,6 +409,7 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 			createArgs.PodTemplateDelta = resume.PodTemplateDelta
 			createArgs.CheckpointID = resume.CheckpointID
 			createArgs.RestoreNodeName = resume.RestoreNodeName
+			createArgs.SharedCheckpoint = resume.SharedCheckpoint
 		}
 		_, err := r.podControl.CreatePod(ctx, createArgs)
 		return err

@@ -633,6 +633,7 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 			// A node-local checkpoint is only readable on the node that wrote
 			// it, so the upgraded pod has to be scheduled back there.
 			createArgs.RestoreNodeName = resume.RestoreNodeName
+			createArgs.SharedCheckpoint = resume.SharedCheckpoint
 		}
 		newPod, err := r.podControl.CreatePod(ctx, createArgs)
 		if err != nil {

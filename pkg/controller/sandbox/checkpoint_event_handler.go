@@ -44,9 +44,16 @@ func (e *CheckpointEventHandler) Create(_ context.Context, evt event.TypedCreate
 }
 
 func (e *CheckpointEventHandler) Update(_ context.Context, evt event.TypedUpdateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	_, req := checkpointOwnerKey(evt.ObjectNew)
-	if req.Name == "" {
+	key, req := checkpointOwnerKey(evt.ObjectNew)
+	if key == "" {
 		return
+	}
+	// A deleted Checkpoint may stay around for as long as its finalizers are
+	// held, the in-use one for the whole life of the pod restored from it.
+	// Deletion is what the expectation waits for, and the Sandbox controller
+	// already ignores deleting Checkpoints, so observe it right away.
+	if evt.ObjectOld.GetDeletionTimestamp().IsZero() && !evt.ObjectNew.GetDeletionTimestamp().IsZero() {
+		core.ScaleExpectation.ObserveScale(key, expectations.Delete, evt.ObjectNew.GetName())
 	}
 	w.Add(req)
 }

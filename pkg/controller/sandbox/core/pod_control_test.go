@@ -874,3 +874,141 @@ func TestCreatePodPinsRestoreNode(t *testing.T) {
 		})
 	}
 }
+
+// TestCreatePodRestoresSharedCheckpoint verifies the pod creation for a
+// checkpoint on shared storage: the pod is restricted to the checkpoint nodes
+// in every required term, the checkpoint is marked in use before the pod
+// exists, and any failure on the way leaves neither a pod nor a mark behind.
+func TestCreatePodRestoresSharedCheckpoint(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = agentsv1alpha1.AddToScheme(scheme)
+
+	const annotationKey = "example.com/checkpoint-id"
+	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", UID: "sandbox-uid"}}
+	newCheckpoint := func() *agentsv1alpha1.Checkpoint {
+		return &agentsv1alpha1.Checkpoint{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "test-sandbox-cp",
+				Namespace:  "default",
+				Finalizers: []string{agentsv1alpha1.CheckpointFinalizer},
+			},
+			Status: agentsv1alpha1.CheckpointStatus{
+				Phase:        agentsv1alpha1.CheckpointSucceeded,
+				CheckpointId: "cp-id",
+				CheckpointLocation: &agentsv1alpha1.CheckpointSource{
+					Type:   agentsv1alpha1.CheckpointSourceTypeRemote,
+					Remote: &agentsv1alpha1.RemoteCheckpointSource{Endpoint: "nas-1", Path: "cp-id"},
+				},
+			},
+		}
+	}
+	checkpointNodeRequirement := corev1.NodeSelectorRequirement{
+		Key:      agentsv1alpha1.CheckpointNodeLabel,
+		Operator: corev1.NodeSelectorOpIn,
+		Values:   []string{"true"},
+	}
+	zoneTerm := func(zone string) corev1.NodeSelectorTerm {
+		return corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{{
+			Key:      "topology.kubernetes.io/zone",
+			Operator: corev1.NodeSelectorOpIn,
+			Values:   []string{zone},
+		}}}
+	}
+
+	tests := []struct {
+		name          string
+		annotationKey string
+		affinity      *corev1.Affinity
+		// staleCheckpoint hands CreatePod a copy older than the stored one.
+		staleCheckpoint bool
+		wantErr         bool
+		wantTerms       int
+	}{
+		{
+			name:          "pod without affinity is restricted to the checkpoint nodes",
+			annotationKey: annotationKey,
+			wantTerms:     1,
+		},
+		{
+			name:          "every existing required term is narrowed",
+			annotationKey: annotationKey,
+			affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{zoneTerm("zone-a"), zoneTerm("zone-b")},
+				},
+			}},
+			wantTerms: 2,
+		},
+		{
+			// Without the annotation the runtime would cold-start the pod
+			// and silently lose the checkpointed state.
+			name:    "controller without the checkpoint id annotation key refuses",
+			wantErr: true,
+		},
+		{
+			name:            "stale checkpoint fails the creation",
+			annotationKey:   annotationKey,
+			staleCheckpoint: true,
+			wantErr:         true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stored := newCheckpoint()
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).Build()
+			generate := func(ctx context.Context, args PodGenerateArgs) (*corev1.Pod, error) {
+				pod, err := simplePodGenFunc(ctx, args)
+				if err != nil {
+					return nil, err
+				}
+				pod.Spec.Affinity = tt.affinity.DeepCopy()
+				return pod, nil
+			}
+			podControl := NewPodControl(fc, record.NewFakeRecorder(10), generate)
+			podControl.SetCheckpointIDAnnotationKey(tt.annotationKey)
+
+			cp := &agentsv1alpha1.Checkpoint{}
+			require.NoError(t, fc.Get(context.TODO(), client.ObjectKeyFromObject(stored), cp))
+			if tt.staleCheckpoint {
+				cp.ResourceVersion = "1"
+			}
+
+			pod, err := podControl.CreatePod(context.TODO(), CreatePodArgs{
+				Box:              box.DeepCopy(),
+				NewStatus:        &agentsv1alpha1.SandboxStatus{},
+				IsResume:         true,
+				CheckpointID:     "cp-id",
+				SharedCheckpoint: cp,
+			})
+
+			got := &agentsv1alpha1.Checkpoint{}
+			require.NoError(t, fc.Get(context.TODO(), client.ObjectKeyFromObject(stored), got))
+			created := &corev1.Pod{}
+			getPodErr := fc.Get(context.TODO(), client.ObjectKeyFromObject(box), created)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Nil(t, pod)
+				assert.True(t, apierrors.IsNotFound(getPodErr), "no pod must be created, get error = %v", getPodErr)
+				assert.Equal(t, []string{agentsv1alpha1.CheckpointFinalizer}, got.Finalizers)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, getPodErr)
+			assert.Equal(t, []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointInUseFinalizer}, got.Finalizers)
+			assert.Equal(t, "cp-id", created.Annotations[annotationKey])
+			// Any checkpoint node may host the pod, so it is not pinned.
+			assert.Empty(t, created.Spec.NodeName)
+			require.NotNil(t, created.Spec.Affinity)
+			require.NotNil(t, created.Spec.Affinity.NodeAffinity)
+			selector := created.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+			require.NotNil(t, selector)
+			require.Len(t, selector.NodeSelectorTerms, tt.wantTerms)
+			for i, term := range selector.NodeSelectorTerms {
+				assert.Contains(t, term.MatchExpressions, checkpointNodeRequirement, "term %d must be narrowed to the checkpoint nodes", i)
+				assert.Empty(t, term.MatchFields, "term %d must not pin a node", i)
+			}
+		})
+	}
+}
