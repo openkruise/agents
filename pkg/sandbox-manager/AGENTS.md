@@ -2,6 +2,9 @@
 
 This directory implements the Manager layer defined by the repository guide.
 
+- Select Build versions and coordinate delivery through neutral Infra.
+  Leave artifact resolution and runtime injection to the backend.
+
 ## Sandbox Identity
 
 - A Sandbox ID identifies one user delivery. When short-ID assignment is

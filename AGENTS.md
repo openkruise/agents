@@ -53,6 +53,7 @@ This file contains repository-wide rules.
 
 - The Infra layer is `pkg/sandbox-manager/infra/**`. It owns Sandbox backend
   infrastructure, not every Kubernetes operation used by sandbox-manager.
+- Keep the root Infra contract free of native objects, clients and caches.
 - Concrete Kubernetes implementations of Sandbox infrastructure capabilities
   and their clients, caches, reads, and writes belong in implementation
   subpackages such as `infra/sandboxcr`.

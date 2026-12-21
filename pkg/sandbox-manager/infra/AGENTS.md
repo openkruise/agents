@@ -12,3 +12,5 @@ This directory defines protocol-neutral Sandbox backend contracts.
 - Template names and checkpoint IDs are expected to be distinct within a lookup
   scope. The lookup methods do not validate overlap between these identifiers.
 - Keep observability data implementation-neutral and safe to serialize.
+- Expose Build readiness and version references. Keep native artifacts in
+  the backend and selection policy in Manager.

@@ -18,3 +18,5 @@ contracts.
 - Publish neutral route observations only. Shared routing owns projection and
   state semantics, serving components own traffic admission, and route
   maintenance must not create a second source of truth.
+- Verify the selected Build and its Checkpoint here. Inject the OpenKruise
+  runtime here and return neutral delivery facts to Manager.

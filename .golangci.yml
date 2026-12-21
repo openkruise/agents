@@ -33,6 +33,54 @@ linters:
       # dependency closure is checked by the "Verify controller dependency
       # boundary" step in .github/workflows/ci.yaml.
       rules:
+        sandbox-control-plane:
+          files: ["**/pkg/servers/**", "**/pkg/sandbox-manager/**", "!$test"]
+          deny:
+            - pkg: "github.com/openkruise/agents/pkg/features"
+              desc: "Controller feature gates belong in the independent operator"
+            - pkg: "github.com/openkruise/agents/pkg/controller"
+              desc: "Move shared logic out of the Controller into a neutral package"
+        sandbox-manager:
+          files: ["**/pkg/sandbox-manager/**", "!$test"]
+          deny:
+            - pkg: "github.com/openkruise/agents/pkg/servers"
+              desc: "Keep protocol behavior in the API layer"
+        sandbox-backend:
+          # Concrete backends and the Manager startup builder wire native dependencies.
+          files:
+            - "**/pkg/servers/**"
+            - "**/pkg/sandbox-manager/**"
+            - "!**/pkg/sandbox-manager/infra/sandboxcr/**"
+            - "!**/pkg/sandbox-manager/core.go"
+            - "!$test"
+          list-mode: lax
+          allow: ["github.com/openkruise/agents/pkg/sandbox-manager/infra/id$"]
+          deny:
+            - pkg: "github.com/openkruise/agents/pkg/sandbox-manager/infra/"
+              desc: "Use the neutral Infra contract instead of a concrete backend"
+            - pkg: "github.com/openkruise/agents/api/v1alpha1"
+              desc: "Keep Sandbox CRD types in concrete Infra"
+            - pkg: "github.com/openkruise/agents/client"
+              desc: "Keep native Sandbox clients in concrete Infra"
+            - pkg: "github.com/openkruise/agents/pkg/cache"
+              desc: "Keep Sandbox cache access in concrete Infra"
+            - pkg: "github.com/openkruise/agents/pkg/sandboxtemplate"
+              desc: "Resolve native template artifacts in concrete Infra"
+        sandbox-infra-contract:
+          files: ["**/pkg/sandbox-manager/infra/*.go", "**/pkg/sandbox-manager/infra/id/**", "!$test"]
+          deny:
+            - pkg: "github.com/openkruise/agents/pkg/sandbox-manager/clients"
+              desc: "Keep native clients out of the neutral contract"
+            - pkg: "k8s.io/api/"
+              desc: "Expose neutral values instead of Kubernetes objects"
+            - pkg: "k8s.io/apimachinery/pkg/apis/"
+              desc: "Keep Kubernetes API metadata in concrete Infra"
+            - pkg: "k8s.io/apimachinery/pkg/runtime$"
+              desc: "Keep Kubernetes runtime objects in concrete Infra"
+            - pkg: "k8s.io/client-go/"
+              desc: "Keep Kubernetes clients in concrete Infra"
+            - pkg: "sigs.k8s.io/controller-runtime"
+              desc: "Keep Kubernetes clients and caches in concrete Infra"
         controller-dependencies:
           files:
             - "**/cmd/agent-sandbox-controller/**"
