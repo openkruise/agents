@@ -4,7 +4,6 @@ This directory implements the Manager layer defined by the repository guide.
 
 - Select Build versions and coordinate delivery through neutral Infra.
   Leave artifact resolution and runtime injection to the backend.
-- [Check imports](../../AGENTS.md#dependency-rules) before submitting.
 
 ## Sandbox Identity
 

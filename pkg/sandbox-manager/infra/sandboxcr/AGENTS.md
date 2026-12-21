@@ -20,4 +20,3 @@ contracts.
   maintenance must not create a second source of truth.
 - Verify the selected Build and its Checkpoint here. Inject the OpenKruise
   runtime here and return neutral delivery facts to Manager.
-- [Check imports](../../../../AGENTS.md#dependency-rules) before submitting.

@@ -14,4 +14,3 @@ This directory defines protocol-neutral Sandbox backend contracts.
 - Keep observability data implementation-neutral and safe to serialize.
 - Expose Build readiness and version references. Keep native artifacts in
   the backend and selection policy in Manager.
-- [Check imports](../../../AGENTS.md#dependency-rules) before submitting.

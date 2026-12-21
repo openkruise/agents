@@ -5,7 +5,6 @@ behavior and delegates protocol-independent use cases to Manager.
 
 - Translate Build requests and responses here. Let Manager select the Build
   and delivery path. Never infer it from a backend Checkpoint ID.
-- [Check imports](../../../AGENTS.md#dependency-rules) before submitting.
 
 ## Protocol Contract
 

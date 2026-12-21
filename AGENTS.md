@@ -99,10 +99,6 @@ This file contains repository-wide rules.
 - Shared packages must stay policy-neutral and must not import domain-specific
   packages merely to make reuse convenient.
 
-- Check new imports with `golangci-lint run --enable-only depguard --new-from-rev=upstream/master ./...`.
-  CI checks imports on changed lines. Review uses of existing dependencies
-  separately, including Build selection in Manager and runtime injection in Infra.
-
 ## Development
 
 - Follow standard Go idioms. Run `gofmt -w` on changed Go files.
