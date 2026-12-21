@@ -438,10 +438,7 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 			}
 			sbx.SetPodLabels(labels)
 
-			// propagate user annotations to podtemplate. Keys with internal
-			// reserved prefixes (annotationutils.BlackListPrefix) are filtered
-			// out so propagated annotations cannot interfere with the sandbox
-			// controller itself.
+			// Only propagate non-reserved user annotations to the Pod template.
 			claimengine.MergePodAnnotations(sbx, annotationutils.FilterBlackListed(claim.Spec.Annotations))
 
 			if claim.Spec.PauseTime != nil || claim.Spec.ShutdownTime != nil {

@@ -131,7 +131,7 @@ func (m *SandboxManager) ClaimSandbox(ctx context.Context, opts ClaimSandboxOpti
 	log := klog.FromContext(ctx)
 	infraOpts := opts.Infra
 	infraOpts.Admission = m.quotaAdmission(infraOpts.User, opts.Quota)
-	infraOpts.Modifier = withSandboxIDAssignment(infraOpts.Modifier, m.enableShortID, m.shortIDPrefix, m.generateSandboxID)
+	infraOpts.GenerateID = m.identityGenerator()
 	infraOpts.TrafficAccessTokenValidity = m.trafficTokenOptions.RequestedValidity
 	// sandbox-manager handles every instance it claims, so it owns their metrics.
 	infraOpts.ControlPlaneSource = v1alpha1.SandboxSourceE2B
@@ -193,7 +193,7 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 	log := klog.FromContext(ctx)
 	infraOpts := opts.Infra
 	infraOpts.Admission = m.quotaAdmission(infraOpts.User, opts.Quota)
-	infraOpts.Modifier = withSandboxIDAssignment(infraOpts.Modifier, m.enableShortID, m.shortIDPrefix, m.generateSandboxID)
+	infraOpts.GenerateID = m.identityGenerator()
 	infraOpts.TrafficAccessTokenValidity = m.trafficTokenOptions.RequestedValidity
 	// sandbox-manager handles every instance it clones, so it owns their metrics.
 	infraOpts.ControlPlaneSource = v1alpha1.SandboxSourceE2B
@@ -224,11 +224,11 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 	return sandbox, nil
 }
 
-func (m *SandboxManager) installNetworkPolicy(ctx context.Context, opts DeleteSandboxOptions, network *infra.SandboxNetworkOptions) error {
+func (m *SandboxManager) installNetworkPolicy(ctx context.Context, opts DeleteSandboxOptions, network *infra.SandboxNetworkConfig) error {
 	if network == nil {
 		return nil
 	}
-	if err := opts.Sandbox.CreateNetworkPolicy(ctx, network.NetworkConfig); err != nil {
+	if err := opts.Sandbox.CreateNetworkPolicy(ctx, *network); err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		cleanupErr := m.DeleteSandbox(cleanupCtx, opts)

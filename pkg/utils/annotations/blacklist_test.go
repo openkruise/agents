@@ -46,10 +46,14 @@ func TestIsBlackListed(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "security prefix is allowed since it does not match internal prefix literally",
+			name: "agent name is allowed",
 			key:  "security.agents.kruise.io/agent-name",
 			want: false,
 		},
+		{name: "token status is reserved", key: agentsv1alpha1.AnnotationTokenRefreshStatus, want: true},
+		{name: "storage auth is reserved", key: agentsv1alpha1.AnnotationStorageAuth, want: true},
+		{name: "storage auth suffix is allowed", key: agentsv1alpha1.AnnotationStorageAuth + "-extra"},
+		{name: "JWT preference is allowed", key: agentsv1alpha1.SecurityMetadataPrefix + "enable-jwt-auth"},
 		{
 			name: "internal prefix without trailing path is allowed",
 			key:  "agents.kruise.io",

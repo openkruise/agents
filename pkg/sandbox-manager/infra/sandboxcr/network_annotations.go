@@ -127,8 +127,7 @@ func encodeHeaderRules(headers map[string]map[string]string) (string, error) {
 	return encodeInlineRules(rules)
 }
 
-func (i *Infra) networkAnnotations(network infra.SandboxNetworkOptions) (map[string]string, error) {
-	policy := network.NetworkConfig
+func (i *Infra) networkAnnotations(policy infra.SandboxNetworkConfig, security *infra.SecurityProfileOptions) (map[string]string, error) {
 	if !i.networkPolicyAnnotations {
 		if err := validateTrafficPolicyAllowOut(policy.AllowOut); err != nil {
 			return nil, err
@@ -137,8 +136,8 @@ func (i *Infra) networkAnnotations(network infra.SandboxNetworkOptions) (map[str
 	var profile string
 	var rules []agentsv1alpha1.SecurityRule
 	var err error
-	if network.SecurityProfile != nil {
-		profile, rules, err = i.parseSecurityProfileOptions(*network.SecurityProfile, policy.HeaderRules != nil)
+	if security != nil {
+		profile, rules, err = i.parseSecurityProfileOptions(*security, policy.HeaderRules != nil)
 		if err != nil {
 			return nil, err
 		}
@@ -178,12 +177,21 @@ func (i *Infra) networkAnnotations(network infra.SandboxNetworkOptions) (map[str
 	}, nil
 }
 
-// withNetworkPolicy applies the policy in the claim or clone's existing persistence step.
-func (i *Infra) withNetworkPolicy(modifier func(claim.Handle) error, network *infra.SandboxNetworkOptions) (func(claim.Handle) error, error) {
+// Resolve the policy once and apply it to each candidate before persistence.
+type createNetworkPolicy struct {
+	annotations   map[string]string
+	allowInternet string
+}
+
+func (i *Infra) prepareNetworkPolicy(network *infra.SandboxNetworkConfig, security *infra.SecurityProfileOptions) (*createNetworkPolicy, error) {
 	if network == nil {
-		return modifier, nil
+		// Annotation mode must record the backend even for an empty policy.
+		if security == nil && !i.networkPolicyAnnotations {
+			return nil, nil
+		}
+		network = &infra.SandboxNetworkConfig{}
 	}
-	policyAnnotations, err := i.networkAnnotations(*network)
+	policyAnnotations, err := i.networkAnnotations(*network, security)
 	if err != nil {
 		if managererrors.GetErrCode(err) == managererrors.ErrorUnknown {
 			err = managererrors.WrapError(managererrors.ErrorBadRequest, err, "%s", err)
@@ -191,37 +199,27 @@ func (i *Infra) withNetworkPolicy(modifier func(claim.Handle) error, network *in
 		return nil, err
 	}
 	allowInternet := agentsv1alpha1.True
-	if allowed := network.NetworkConfig.AllowInternetAccess; !i.networkPolicyAnnotations && allowed != nil && !*allowed {
+	if allowed := network.AllowInternetAccess; !i.networkPolicyAnnotations && allowed != nil && !*allowed {
 		allowInternet = agentsv1alpha1.False
 	}
-	return func(sbx claim.Handle) error {
-		if modifier != nil {
-			if err := modifier(sbx); err != nil {
-				return err
-			}
-		}
-		annotations := sbx.GetAnnotations()
-		if annotations == nil {
-			annotations = make(map[string]string)
-		}
-		for key, value := range policyAnnotations {
-			if value == "" {
-				delete(annotations, key)
-			} else {
-				annotations[key] = value
-			}
-		}
-		sbx.SetAnnotations(annotations)
+	return &createNetworkPolicy{annotations: policyAnnotations, allowInternet: allowInternet}, nil
+}
 
-		labels := sbx.GetLabels()
-		if labels == nil {
-			labels = make(map[string]string)
+// applyCreateInputs has initialized the candidate's annotations and labels.
+func (p *createNetworkPolicy) applyTo(sbx claim.Handle) {
+	if p == nil {
+		return
+	}
+	annotations := sbx.GetAnnotations()
+	for key, value := range p.annotations {
+		if value == "" {
+			delete(annotations, key)
+		} else {
+			annotations[key] = value
 		}
-		labels[agentsv1alpha1.LabelAllowInternetAccess] = allowInternet
-		sbx.SetLabels(labels)
-		claim.MergePodLabels(sbx, map[string]string{agentsv1alpha1.LabelAllowInternetAccess: allowInternet})
-		return nil
-	}, nil
+	}
+	sbx.GetLabels()[agentsv1alpha1.LabelAllowInternetAccess] = p.allowInternet
+	claim.MergePodLabels(sbx, map[string]string{agentsv1alpha1.LabelAllowInternetAccess: p.allowInternet})
 }
 
 func (s *Sandbox) updateNetworkPolicyAnnotation(ctx context.Context, policy infra.SandboxNetworkConfig) error {

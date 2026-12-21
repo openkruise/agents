@@ -112,6 +112,16 @@ const (
 	TemplateBuildStateSubmitted = "submitted"
 )
 
+// Security annotations
+const (
+	SecurityMetadataPrefix = "security." + InternalPrefix
+
+	// AnnotationTokenRefreshStatus records token expiration for refresh.
+	AnnotationTokenRefreshStatus = SecurityMetadataPrefix + "token-status"
+	// AnnotationStorageAuth describes the authorization scope of storage mounts.
+	AnnotationStorageAuth = SecurityMetadataPrefix + "storage-auth"
+)
+
 // E2B annotations
 
 const (
@@ -119,6 +129,8 @@ const (
 
 	AnnotationEnvdAccessToken = E2BPrefix + "envd-access-token"
 	AnnotationEnvdURL         = E2BPrefix + "envd-url"
+	// AnnotationReturnSandboxIP opts a Sandbox into returning its IP at creation.
+	AnnotationReturnSandboxIP = E2BPrefix + "return-sandbox-ip"
 	// AnnotationCSIVolumeConfig is the annotation key for CSI mount configuration.
 	AnnotationCSIVolumeConfig = E2BPrefix + "csi-volume-config"
 	// MetadataKeySecurityRules is the reserved E2B metadata key for the legacy

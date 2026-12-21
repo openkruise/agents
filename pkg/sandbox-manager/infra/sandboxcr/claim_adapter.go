@@ -18,19 +18,120 @@ package sandboxcr
 
 import (
 	"context"
+	"maps"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/utils/ptr"
 
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
-// The authoritative claim engine now lives in pkg/lifecycle/claim so the
-// independent Sandbox controller can reuse it without depending on
-// sandbox-manager. The clone path stays in sandboxcr and reaches the engine
-// through these thin adapters, which preserve the sandboxcr-local name its
-// tests override (DefaultCreateSandbox) and translate between the fat
-// *sandboxcr.Sandbox and the neutral *claim.Sandbox view.
+// claimOptions resolves request-scoped inputs once. Only the native engine
+// sees the modifier, which runs on each hot or cold candidate before binding.
+func (i *Infra) claimOptions(ctx context.Context, opts infra.ClaimSandboxOptions) (claim.Options, error) {
+	if err := validateLifecycleTimeout(opts.Lifecycle.RelativeTimeout); err != nil {
+		return claim.Options{}, err
+	}
+	if err := validateUserMetadata(opts.Metadata, opts.OpenKruise.Labels); err != nil {
+		return claim.Options{}, err
+	}
+	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts)
+	if err != nil {
+		return claim.Options{}, err
+	}
+	inplace, err := nativeInplaceUpdate(opts.OpenKruise.InplaceUpdate)
+	if err != nil {
+		return claim.Options{}, err
+	}
+	var initRuntime *config.InitRuntimeOptions
+	if opts.InitRuntime != nil {
+		initRuntime = &config.InitRuntimeOptions{
+			EnvVars:     maps.Clone(opts.InitRuntime.EnvVars),
+			AccessToken: opts.AccessToken,
+		}
+	}
+	native, err := claim.ValidateAndInitClaimOptions(claim.Options{
+		RuntimeTLSBundle:           i.RuntimeTLSBundle,
+		CSIMount:                   mounts.options,
+		Namespace:                  opts.Namespace,
+		User:                       opts.User,
+		Template:                   opts.Template,
+		ControlPlaneSource:         opts.ControlPlaneSource,
+		Admission:                  opts.Admission,
+		ReserveFailedSandboxFor:    opts.OpenKruise.ReserveFailedSandboxFor,
+		InplaceUpdate:              inplace,
+		InitRuntime:                initRuntime,
+		AccessToken:                opts.AccessToken,
+		MemoryPersistence:          opts.MemoryPersistence,
+		ClaimTimeout:               opts.ClaimTimeout,
+		WaitReadyTimeout:           opts.WaitReadyTimeout,
+		CreateOnNoStock:            ptr.Deref(opts.OpenKruise.CreateOnNoStock, true),
+		TrafficAccessTokenValidity: opts.TrafficAccessTokenValidity,
+	})
+	if err != nil {
+		return claim.Options{}, err
+	}
+	network, err := i.prepareNetworkPolicy(opts.Network, opts.OpenKruise.SecurityProfile)
+	if err != nil {
+		return claim.Options{}, err
+	}
+	inputs := createInputs{
+		metadata:        opts.Metadata,
+		labels:          opts.OpenKruise.Labels,
+		returnSandboxIP: opts.ReturnSandboxIP,
+		lifecycle:       opts.Lifecycle,
+		generateID:      opts.GenerateID,
+	}
+	native.Modifier = func(candidate claim.Handle) error {
+		if err := applyCreateInputs(candidate, inputs); err != nil {
+			return err
+		}
+		mounts.applyStorageAuth(candidate.GetAnnotations())
+		network.applyTo(candidate)
+		return nil
+	}
+	return native, nil
+}
+
+func nativeInplaceUpdate(opts *infra.InplaceUpdateOptions) (*claim.InplaceUpdateOptions, error) {
+	if opts == nil {
+		return nil, nil
+	}
+	requests, err := parseQuantityMap(opts.Requests)
+	if err != nil {
+		return nil, err
+	}
+	limits, err := parseQuantityMap(opts.Limits)
+	if err != nil {
+		return nil, err
+	}
+	out := &claim.InplaceUpdateOptions{Image: opts.Image}
+	if len(requests) > 0 || len(limits) > 0 {
+		out.Resources = &claim.InplaceUpdateResourcesOptions{Requests: requests, Limits: limits}
+	}
+	return out, nil
+}
+
+func parseQuantityMap(values map[string]string) (corev1.ResourceList, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	out := make(corev1.ResourceList, len(values))
+	for name, value := range values {
+		quantity, err := resource.ParseQuantity(value)
+		if err != nil {
+			return nil, managererrors.NewError(managererrors.ErrorBadRequest, "invalid resource %s quantity %q: %v", name, value, err)
+		}
+		out[corev1.ResourceName(name)] = quantity
+	}
+	return out, nil
+}
 
 // DefaultCreateSandbox is the clone-path create hook. Tests override it to
 // intercept creation.

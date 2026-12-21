@@ -65,7 +65,7 @@ const (
 	ExtensionKeyReservePausedSandboxDuration  = v1alpha1.E2BPrefix + "reserve-paused-sandbox-duration"
 	ExtensionKeyCreateOnNoStock               = v1alpha1.E2BPrefix + "create-on-no-stock"
 	ExtensionKeyNeverTimeout                  = v1alpha1.E2BPrefix + "never-timeout"
-	ExtensionKeyReturnPodIP                   = v1alpha1.E2BPrefix + "return-sandbox-ip"
+	ExtensionKeyReturnPodIP                   = v1alpha1.AnnotationReturnSandboxIP
 	MetadataKeyPodIP                          = v1alpha1.E2BPrefix + "sandbox-ip"
 	MetadataKeySandboxResource                = v1alpha1.E2BPrefix + "sandbox-resource"
 	ExtensionKeySandboxName                   = v1alpha1.E2BPrefix + "sandbox-name"
@@ -141,7 +141,9 @@ func (r *NewSandboxRequest) parseCommonExtensions() error {
 	if err != nil {
 		return err
 	}
-	r.Extensions.CreateOnNoStock = r.Metadata[ExtensionKeyCreateOnNoStock] != v1alpha1.False
+	if value, ok := r.Metadata[ExtensionKeyCreateOnNoStock]; ok {
+		r.Extensions.CreateOnNoStock = ptr.To(value != v1alpha1.False)
+	}
 	r.Extensions.NeverTimeout = r.Metadata[ExtensionKeyNeverTimeout] == v1alpha1.True
 	r.Extensions.ReturnPodIP = r.Metadata[ExtensionKeyReturnPodIP] == v1alpha1.True
 	delete(r.Metadata, ExtensionKeySkipInitRuntime)

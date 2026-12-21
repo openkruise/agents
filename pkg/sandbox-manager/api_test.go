@@ -37,7 +37,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -68,7 +67,6 @@ import (
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/pagination"
 	"github.com/openkruise/agents/pkg/utils/testutils"
-	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
 var testUser = "test-user"
@@ -231,11 +229,11 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 	// Keep it enabled here so this table continues to protect that wiring.
 	deprecatedEnabled := deprecatedResponseMetricsEnabled.Swap(true)
 	t.Cleanup(func() { deprecatedResponseMetricsEnabled.Store(deprecatedEnabled) })
-	now := time.Now()
 	username := "test-user"
 	tests := []struct {
 		name              string
-		opts              claim.Options
+		opts              infra.ClaimSandboxOptions
+		coldStart         bool
 		managerOptions    config.SandboxManagerOptions
 		templateSetup     map[string]int
 		prepareSandbox    func(*agentsv1alpha1.Sandbox)
@@ -248,12 +246,13 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 	}{
 		{
 			name:          "cold start counts one Claim and one new instance",
-			opts:          claim.Options{User: username, Template: "cold-start", CreateOnNoStock: true},
+			coldStart:     true,
+			opts:          infra.ClaimSandboxOptions{User: username, Template: "cold-start"},
 			templateSetup: map[string]int{"cold-start": 0},
 		},
 		{
 			name: "Non-existent template should return error",
-			opts: claim.Options{
+			opts: infra.ClaimSandboxOptions{
 				User:     username,
 				Template: "non-existent-template",
 			},
@@ -262,7 +261,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Template lookup failure should return internal error without claiming",
-			opts: claim.Options{
+			opts: infra.ClaimSandboxOptions{
 				User:      username,
 				Namespace: "team-a",
 				Template:  "lookup-error-template",
@@ -273,7 +272,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "No user",
-			opts: claim.Options{
+			opts: infra.ClaimSandboxOptions{
 				Template: "exist-1",
 			},
 			templateSetup: map[string]int{
@@ -284,31 +283,29 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Claim with timeout",
-			opts: claim.Options{
+			opts: infra.ClaimSandboxOptions{
 				User:     username,
 				Template: "exist-1",
-				Modifier: func(sandbox claim.Handle) error {
-					sandbox.SetTimeout(timeout.Options{
-						ShutdownTime: now.Add(time.Second),
-						PauseTime:    now.Add(time.Second),
-					})
-					return nil
-				},
+				Lifecycle: infra.LifecycleOptions{RelativeTimeout: &infra.SandboxTimeoutOffsets{
+					PauseAfter:    ptr.To(time.Minute),
+					ShutdownAfter: ptr.To(10 * time.Minute),
+				}},
 			},
 			templateSetup: map[string]int{
 				"exist-1": 1,
 			},
 			postCheck: func(t *testing.T, _ *SandboxManager, _ ctrlclient.Client, sbx infra.Sandbox) {
 				opts := sbx.GetTimeout()
-				assert.WithinDuration(t, now.Add(time.Second), opts.ShutdownTime, 2*time.Second)
-				assert.WithinDuration(t, now.Add(time.Second), opts.PauseTime, 2*time.Second)
+				assert.WithinDuration(t, time.Now().Add(time.Minute), opts.PauseTime, 2*time.Second)
+				assert.Equal(t, 10*time.Minute, opts.ShutdownTime.Sub(opts.PauseTime))
 			},
 		},
 		{
 			name: "Claim failed with no stock",
-			opts: claim.Options{
-				User:     username,
-				Template: "exist-1",
+			opts: infra.ClaimSandboxOptions{
+				OpenKruise: infra.OpenKruiseClaimOptions{CreateOnNoStock: ptr.To(false)},
+				User:       username,
+				Template:   "exist-1",
 			},
 			templateSetup: map[string]int{
 				"exist-1": 0,
@@ -318,11 +315,11 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Claim with inplace update",
-			opts: claim.Options{
+			opts: infra.ClaimSandboxOptions{
 				User:     username,
 				Template: "exist-1",
-				InplaceUpdate: &config.InplaceUpdateOptions{
-					Image: "new-image",
+				OpenKruise: infra.OpenKruiseClaimOptions{
+					InplaceUpdate: &infra.InplaceUpdateOptions{Image: "new-image"},
 				},
 			},
 			templateSetup: map[string]int{
@@ -334,13 +331,13 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Inplace resize request exceeding limit is BadRequest",
-			opts: claim.Options{
+			opts: infra.ClaimSandboxOptions{
 				User:     username,
 				Template: "exist-1",
-				InplaceUpdate: &config.InplaceUpdateOptions{
-					Resources: &config.InplaceUpdateResourcesOptions{
-						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
-						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				OpenKruise: infra.OpenKruiseClaimOptions{
+					InplaceUpdate: &infra.InplaceUpdateOptions{
+						Requests: map[string]string{"cpu": "2"},
+						Limits:   map[string]string{"cpu": "1"},
 					},
 				},
 			},
@@ -351,21 +348,15 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			expectedErrorCode: errors.ErrorBadRequest,
 		},
 		{
-			// Metadata-only change: labels are propagated via Modifier (MergePodLabels),
+			// Metadata-only change: sandboxcr propagates labels to the pod,
 			// without InplaceUpdate. The controller patches pod metadata directly
 			// without setting the InplaceUpdate condition, so no simulation goroutine
 			// is needed and the claim should succeed quickly.
 			name: "Claim with metadata-only labels (no inplace update)",
-			opts: claim.Options{
-				User:     username,
-				Template: "exist-1",
-				Modifier: func(sbx claim.Handle) error {
-					claim.MergePodLabels(sbx, map[string]string{
-						"app": "test-app",
-						"env": "prod",
-					})
-					return nil
-				},
+			opts: infra.ClaimSandboxOptions{
+				User:       username,
+				Template:   "exist-1",
+				OpenKruise: infra.OpenKruiseClaimOptions{Labels: map[string]string{"app": "test-app", "env": "prod"}},
 			},
 			templateSetup: map[string]int{
 				"exist-1": 1,
@@ -378,7 +369,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Assignment disabled keeps unmarked pooled sandbox legacy",
-			opts: claim.Options{
+			opts: infra.ClaimSandboxOptions{
 				User:     username,
 				Template: "legacy-pool",
 			},
@@ -394,7 +385,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Assignment disabled clears a pre-existing sandbox ID label",
-			opts: claim.Options{
+			opts: infra.ClaimSandboxOptions{
 				User:     username,
 				Template: "prelabeled-pool",
 			},
@@ -421,15 +412,10 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				EnableShortSandboxID: true,
 				ShortSandboxIDPrefix: "claim-",
 			},
-			opts: claim.Options{
-				User:     username,
-				Template: "short-id-pool",
-				Modifier: func(sandbox claim.Handle) error {
-					labels := sandbox.GetLabels()
-					labels["test.example/modifier"] = "applied-before-assignment"
-					sandbox.SetLabels(labels)
-					return nil
-				},
+			opts: infra.ClaimSandboxOptions{
+				User:       username,
+				Template:   "short-id-pool",
+				OpenKruise: infra.OpenKruiseClaimOptions{Labels: map[string]string{"test.example/label": "requested"}},
 			},
 			templateSetup: map[string]int{"short-id-pool": 1},
 			prepareSandbox: func(sandbox *agentsv1alpha1.Sandbox) {
@@ -439,13 +425,13 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			postCheck: func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx infra.Sandbox) {
 				expectedID := "claim-aaaaaaaaaaaac"
 				assert.Equal(t, expectedID, sbx.GetLabels()[agentsv1alpha1.LabelSandboxID])
-				assert.Equal(t, "applied-before-assignment", sbx.GetLabels()["test.example/modifier"])
+				assert.Equal(t, "requested", sbx.GetLabels()["test.example/label"])
 				assert.Equal(t, expectedID, sbx.GetSandboxID())
 
 				persisted := &agentsv1alpha1.Sandbox{}
 				require.NoError(t, client.Get(t.Context(), types.NamespacedName{Namespace: sbx.GetNamespace(), Name: sbx.GetName()}, persisted))
 				assert.Equal(t, expectedID, persisted.Labels[agentsv1alpha1.LabelSandboxID])
-				assert.Equal(t, "applied-before-assignment", persisted.Labels["test.example/modifier"])
+				assert.Equal(t, "requested", persisted.Labels["test.example/label"])
 
 				route, ok := manager.proxy.LoadRoute(expectedID)
 				require.True(t, ok)
@@ -461,7 +447,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		{
 			name:           "generator failure prevents any pooled sandbox write",
 			managerOptions: config.SandboxManagerOptions{EnableShortSandboxID: true},
-			opts: claim.Options{
+			opts: infra.ClaimSandboxOptions{
 				User:     username,
 				Template: "failed-generator-pool",
 			},
@@ -485,7 +471,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			if tt.generatorError != nil {
 				manager.generateSandboxID = func() (string, error) { return "", tt.generatorError }
 			}
-			if tt.opts.CreateOnNoStock {
+			if tt.coldStart {
 				originalCreate := claim.DefaultCreateSandbox
 				claim.DefaultCreateSandbox = func(ctx context.Context, sbx *agentsv1alpha1.Sandbox, c ctrlclient.Client) (*agentsv1alpha1.Sandbox, error) {
 					sbx.Name = "cold-start-" + uuid.NewString()
@@ -511,7 +497,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 						Namespace: "default",
 					},
 				}
-				if tt.opts.CreateOnNoStock {
+				if tt.coldStart {
 					sbs.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "test-image"}}}}
 				}
 				err := client.Create(t.Context(), sbs)
@@ -595,7 +581,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 					break
 				}
 			}
-			if tt.opts.InplaceUpdate != nil && hasAvailable {
+			if tt.opts.OpenKruise.InplaceUpdate != nil && hasAvailable {
 				tt.opts.ClaimTimeout = 2 * time.Second
 				simulateInplaceUpdateControllerForApiTest(t.Context(), client)
 			} else {
@@ -625,18 +611,18 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				failureBefore := resultCounterSum(t, sandboxClaimTotal, namespace, "failure")
 				creationBefore := resultCounterSum(t, sandboxCreateTotal, namespace, "success")
 				claimType := agentsv1alpha1.ClaimMethodHotStart
-				if tt.opts.CreateOnNoStock {
+				if tt.coldStart {
 					claimType = agentsv1alpha1.ClaimMethodColdStart
 				}
 				histogramBefore := managerHistogram(t, sandboxClaimDuration, namespace, "success", claimType).GetSampleCount()
 				wantRequestCounts := resultCounterSums(t, sandboxClaimCreationResponses)
 				got, err := manager.ClaimSandbox(t.Context(), ClaimSandboxOptions{
-					Infra: infra.ClaimSandboxOptions{Options: tt.opts},
+					Infra: tt.opts,
 				})
 				wantSuccess, wantFailure, wantCreation := successBefore, failureBefore, creationBefore
 				if err == nil {
 					wantSuccess++
-					if tt.opts.CreateOnNoStock {
+					if tt.coldStart {
 						wantCreation++
 					}
 				}
@@ -1410,7 +1396,7 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 				Namespace:        "default",
 				User:             user,
 				CheckPointID:     checkpointID,
-				Name:             "existing-sandbox",
+				OpenKruise:       infra.OpenKruiseCloneOptions{Name: "existing-sandbox"},
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			setupResources:         true,
@@ -1422,10 +1408,10 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 			name:           "short ID generation failure happens before clone create",
 			managerOptions: config.SandboxManagerOptions{EnableShortSandboxID: true},
 			opts: infra.CloneSandboxOptions{
-				User:                    user,
-				CheckPointID:            checkpointID,
-				WaitReadyTimeout:        30 * time.Second,
-				ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever),
+				User:             user,
+				CheckPointID:     checkpointID,
+				WaitReadyTimeout: 30 * time.Second,
+				OpenKruise:       infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
 			},
 			generatorError:    fmt.Errorf("generate clone ID"),
 			sbxOverride:       sbxOverride{Name: "failed-short-id-clone"},
@@ -2389,7 +2375,7 @@ func TestNetworkPolicyFailureDeletesSandboxAndReleasesQuota(t *testing.T) {
 	err := mgr.installNetworkPolicy(ctx, DeleteSandboxOptions{
 		Sandbox: failedNetworkPolicySandbox{sandboxcr.AsSandbox(sbx, mgr.infra.GetCache())}, User: "owner",
 		Quota: &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{{Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeRunning, Limit: 1}}},
-	}, &infra.SandboxNetworkOptions{})
+	}, &infra.SandboxNetworkConfig{})
 	require.ErrorContains(t, err, "policy write failed; clean up sandbox: true")
 	require.True(t, apierrors.IsNotFound(client.Get(t.Context(), ctrlclient.ObjectKeyFromObject(sbx), sbx)))
 	require.Equal(t, quota.ReleaseRequest{User: "owner", LockString: "reserved"}, q.lastRelease)

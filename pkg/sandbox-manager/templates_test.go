@@ -30,7 +30,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
@@ -232,7 +231,9 @@ func TestTemplateBuildValidationBeforeRead(t *testing.T) {
 func TestClaimTemplateBuildSkipsPoolLookup(t *testing.T) {
 	m, _ := setupTestManager(t)
 	_, err := m.ClaimSandbox(t.Context(), ClaimSandboxOptions{Infra: infra.ClaimSandboxOptions{
-		Options:       claim.Options{Namespace: "default", Template: "app", User: "user"},
+		Namespace:     "default",
+		Template:      "app",
+		User:          "user",
 		TemplateBuild: &infra.TemplateBuild{Namespace: "default", BuildID: "missing", Name: "app"},
 	}})
 	require.Error(t, err)

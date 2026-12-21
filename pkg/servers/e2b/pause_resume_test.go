@@ -347,8 +347,8 @@ func TestPauseSandboxConflict(t *testing.T) {
 		{
 			name: "active resume wait returns conflict",
 			prepare: func(t *testing.T, controller *Controller, sandboxID string) func() {
-				sbx := GetSandbox(t, sandboxID, controller.cache.GetClient())
-				task, err := controller.cache.NewSandboxResumeTask(t.Context(), sbx)
+				sbx := GetSandbox(t, sandboxID, getTestCache(controller).GetClient())
+				task, err := getTestCache(controller).NewSandboxResumeTask(t.Context(), sbx)
 				require.NoError(t, err)
 				return task.Release
 			},
@@ -433,7 +433,7 @@ func waitForResumeUpdate(controller *Controller) WhenFunc {
 		if sbx.Spec.Paused {
 			return false
 		}
-		cache, ok := controller.cache.(waitHooksCache)
+		cache, ok := getTestCache(controller).(waitHooksCache)
 		if !ok || cache.GetWaitHooks() == nil {
 			return false
 		}

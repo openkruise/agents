@@ -439,7 +439,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		name          string
 		available     int
 		infraOptions  config.SandboxManagerOptions
-		options       claim.Options
+		options       infra.ClaimSandboxOptions
 		preProcess    func(t *testing.T, infra *Infra)
 		claimCtx      func(parent context.Context) context.Context
 		preModifier   func(sbx *v1alpha1.Sandbox, infra *Infra)
@@ -452,7 +452,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "claim syncs owner to pod label",
 			available: 2,
-			options: claim.Options{
+			options: infra.ClaimSandboxOptions{
 				User:     user,
 				Template: existTemplate,
 			},
@@ -464,7 +464,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "claim with no template",
 			available: 1,
-			options: claim.Options{
+			options: infra.ClaimSandboxOptions{
 				User: user,
 			},
 			expectError: "template is required",
@@ -472,7 +472,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "claim with no user",
 			available: 1,
-			options: claim.Options{
+			options: infra.ClaimSandboxOptions{
 				Template: existTemplate,
 			},
 			expectError: "user is required",
@@ -480,7 +480,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "claim with invalid owner label value",
 			available: 1,
-			options: claim.Options{
+			options: infra.ClaimSandboxOptions{
 				User:     "invalid owner",
 				Template: existTemplate,
 			},
@@ -489,24 +489,20 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "claim with no available pods",
 			available: 0,
-			options: claim.Options{
-				User:     user,
-				Template: existTemplate,
+			options: infra.ClaimSandboxOptions{
+				OpenKruise: infra.OpenKruiseClaimOptions{CreateOnNoStock: ptr.To(false)},
+				User:       user,
+				Template:   existTemplate,
 			},
 			expectError: "no stock",
 		},
 		{
-			name:      "claim with modifier",
+			name:      "claim with metadata",
 			available: 2,
-			options: claim.Options{
+			options: infra.ClaimSandboxOptions{
 				User:     user,
 				Template: existTemplate,
-				Modifier: func(sbx claim.Handle) error {
-					sbx.SetAnnotations(map[string]string{
-						"test-annotation": "test-value",
-					})
-					return nil
-				},
+				Metadata: map[string]string{"test-annotation": "test-value"},
 			},
 			postCheck: func(t *testing.T, sbx infra.Sandbox) {
 				assert.Equal(t, "test-value", sbx.GetAnnotations()["test-annotation"])
@@ -515,9 +511,10 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "all locked",
 			available: 10,
-			options: claim.Options{
-				User:     user,
-				Template: existTemplate,
+			options: infra.ClaimSandboxOptions{
+				OpenKruise: infra.OpenKruiseClaimOptions{CreateOnNoStock: ptr.To(false)},
+				User:       user,
+				Template:   existTemplate,
 			},
 			preModifier: func(sbx *v1alpha1.Sandbox, infra *Infra) {
 				sbx.Annotations[v1alpha1.AnnotationLock] = "XX"
@@ -527,11 +524,11 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "claim with inplace update",
 			available: 1,
-			options: claim.Options{
+			options: infra.ClaimSandboxOptions{
 				User:     user,
 				Template: existTemplate,
-				InplaceUpdate: &config.InplaceUpdateOptions{
-					Image: "new-image",
+				OpenKruise: infra.OpenKruiseClaimOptions{
+					InplaceUpdate: &infra.InplaceUpdateOptions{Image: "new-image"},
 				},
 			},
 			postCheck: func(t *testing.T, sbx infra.Sandbox) {
@@ -543,19 +540,13 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "claim with resource resize",
 			available: 1,
-			options: claim.Options{
+			options: infra.ClaimSandboxOptions{
 				User:     user,
 				Template: existTemplate,
-				InplaceUpdate: &config.InplaceUpdateOptions{
-					Resources: &config.InplaceUpdateResourcesOptions{
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("1"),
-							corev1.ResourceMemory: resource.MustParse("768Mi"),
-						},
-						Limits: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("1"),
-							corev1.ResourceMemory: resource.MustParse("768Mi"),
-						},
+				OpenKruise: infra.OpenKruiseClaimOptions{
+					InplaceUpdate: &infra.InplaceUpdateOptions{
+						Requests: map[string]string{"cpu": "1", "memory": "768Mi"},
+						Limits:   map[string]string{"cpu": "1", "memory": "768Mi"},
 					},
 				},
 			},
@@ -586,15 +577,13 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "claim with qos breaking resource resize rejected",
 			available: 1,
-			options: claim.Options{
+			options: infra.ClaimSandboxOptions{
 				User:     user,
 				Template: existTemplate,
-				InplaceUpdate: &config.InplaceUpdateOptions{
-					Resources: &config.InplaceUpdateResourcesOptions{
-						Limits: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("1"),
-							corev1.ResourceMemory: resource.MustParse("1Gi"),
-						},
+				OpenKruise: infra.OpenKruiseClaimOptions{
+					CreateOnNoStock: ptr.To(false),
+					InplaceUpdate: &infra.InplaceUpdateOptions{
+						Limits: map[string]string{"cpu": "1", "memory": "1Gi"},
 					},
 				},
 			},
@@ -617,19 +606,14 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "claim with csi mount",
 			available: 1,
-			options: claim.Options{
+			options: infra.ClaimSandboxOptions{
 				User:         user,
 				Template:     existTemplate,
 				ClaimTimeout: 500 * time.Millisecond,
-				InitRuntime:  &config.InitRuntimeOptions{},
-				CSIMount: &config.CSIMountOptions{
-					MountOptionList: []config.MountConfig{
-						{
-							PublishRequest: &csi.NodePublishVolumeRequest{VolumeId: "test-volume", TargetPath: "/mnt/data"},
-						},
-					},
-				},
+				InitRuntime:  &infra.InitRuntimeOptions{},
+				Mounts:       []infra.MountConfig{{VolumeID: "test-volume", MountPath: "/mnt/data"}},
 			},
+			preProcess: createTestMountVolume,
 			preModifier: func(sbx *v1alpha1.Sandbox, infra *Infra) {
 				sbx.Annotations[v1alpha1.AnnotationRuntimeURL] = server.URL
 				sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken] = runtime.AccessToken
@@ -638,15 +622,17 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 				metrics := GetMetricsFromSandbox(t, sbx)
 				assert.Greater(t, metrics.InitRuntime, time.Duration(0))
 				assert.Greater(t, metrics.CSIMount, time.Duration(0))
+				assert.JSONEq(t, `[{"pvName":"test-volume","mountPath":"/mnt/data"}]`, sbx.GetAnnotations()[v1alpha1.AnnotationCSIVolumeConfig])
 				assert.Equal(t, server.URL, sbx.GetAnnotations()[v1alpha1.AnnotationRuntimeURL])
 			},
 		},
 		{
 			name:      "claim with out-dated cache",
 			available: 1,
-			options: claim.Options{
-				User:     user,
-				Template: existTemplate,
+			options: infra.ClaimSandboxOptions{
+				OpenKruise: infra.OpenKruiseClaimOptions{CreateOnNoStock: ptr.To(false)},
+				User:       user,
+				Template:   existTemplate,
 			},
 			preModifier: func(sbx *v1alpha1.Sandbox, infra *Infra) {
 				sbx.UID = types.UID(uuid.NewString())
@@ -659,7 +645,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "candidate picked by another request",
 			available: 10,
-			options: claim.Options{
+			options: infra.ClaimSandboxOptions{
 				User:     user,
 				Template: existTemplate,
 			},
@@ -676,9 +662,10 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "all candidate are picked",
 			available: 2,
-			options: claim.Options{
-				User:     user,
-				Template: existTemplate,
+			options: infra.ClaimSandboxOptions{
+				OpenKruise: infra.OpenKruiseClaimOptions{CreateOnNoStock: ptr.To(false)},
+				User:       user,
+				Template:   existTemplate,
 			},
 			preModifier: func(sbx *v1alpha1.Sandbox, infra *Infra) {
 				infra.pickCache.Store(client.ObjectKeyFromObject(sbx).String(), struct{}{})
@@ -688,10 +675,9 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "create on no stock",
 			available: 0,
-			options: claim.Options{
-				User:            user,
-				Template:        existTemplate,
-				CreateOnNoStock: true,
+			options: infra.ClaimSandboxOptions{
+				User:     user,
+				Template: existTemplate,
 			},
 			preProcess: func(t *testing.T, infra *Infra) {
 				sbs := v1alpha1.SandboxSet{
@@ -714,10 +700,9 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "create on no stock without sandboxset honors claim deadline",
 			available: 0,
-			options: claim.Options{
-				User:            user,
-				Template:        existTemplate,
-				CreateOnNoStock: true,
+			options: infra.ClaimSandboxOptions{
+				User:     user,
+				Template: existTemplate,
 			},
 			expectError: "cannot create new sandbox",
 			expectCause: context.DeadlineExceeded,
@@ -725,12 +710,11 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		{
 			name:      "create on no stock with inplace update",
 			available: 0,
-			options: claim.Options{
-				User:            user,
-				Template:        existTemplate,
-				CreateOnNoStock: true,
-				InplaceUpdate: &config.InplaceUpdateOptions{
-					Image: "new-image",
+			options: infra.ClaimSandboxOptions{
+				User:     user,
+				Template: existTemplate,
+				OpenKruise: infra.OpenKruiseClaimOptions{
+					InplaceUpdate: &infra.InplaceUpdateOptions{Image: "new-image"},
 				},
 			},
 			preProcess: func(t *testing.T, infra *Infra) {
@@ -758,7 +742,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 			preProcess: func(t *testing.T, infra *Infra) {
 				infra.claimLockChannel <- struct{}{}
 			},
-			options: claim.Options{
+			options: infra.ClaimSandboxOptions{
 				User:     user,
 				Template: existTemplate,
 			},
@@ -769,7 +753,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.options.ClaimTimeout <= 0 {
-				if tt.options.InplaceUpdate != nil && tt.available > 0 {
+				if tt.options.OpenKruise.InplaceUpdate != nil && tt.available > 0 {
 					tt.options.ClaimTimeout = 2 * time.Second
 				} else {
 					tt.options.ClaimTimeout = 50 * time.Millisecond
@@ -828,7 +812,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 			// For tests with InplaceUpdate and available sandboxes (LockTypeUpdate),
 			// simulate the controller processing the in-place update by setting
 			// the InplaceUpdate condition to True/Succeeded.
-			if tt.options.InplaceUpdate != nil && tt.available > 0 {
+			if tt.options.OpenKruise.InplaceUpdate != nil && tt.available > 0 {
 				// Register available sandboxes as wait reconcile keys so the
 				// mock manager's wait simulation goroutine (500ms tick) will
 				// periodically reconcile them and resolve wait entries once
@@ -851,8 +835,8 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 			if tt.claimCtx != nil {
 				claimCtx = tt.claimCtx(t.Context())
 			}
-			sbx, metrics, err := testInfra.ClaimSandbox(claimCtx, infra.ClaimSandboxOptions{Options: tt.options})
-			if err == nil && tt.options.CreateOnNoStock && tt.available == 0 {
+			sbx, metrics, err := testInfra.ClaimSandbox(claimCtx, tt.options)
+			if err == nil && tt.available == 0 {
 				require.Equal(t, []infra.SandboxCreationResult{{UID: string(sbx.GetUID()), Namespace: sbx.GetNamespace(), Ready: true}}, metrics.CreationResults)
 			} else {
 				assert.Empty(t, metrics.CreationResults, "pool hits and pre-create failures produce no creation outcomes")
@@ -1735,12 +1719,9 @@ func TestInfraClaimSandboxReturnsErrorWhenLockContextCanceled(t *testing.T) {
 			require.NoError(t, fc.Create(t.Context(), sbs))
 
 			got, metrics, err := testInfra.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{
-				Options: claim.Options{
-					User:            user,
-					Template:        existTemplate,
-					CreateOnNoStock: true,
-					ClaimTimeout:    100 * time.Millisecond,
-				},
+				User:         user,
+				Template:     existTemplate,
+				ClaimTimeout: 100 * time.Millisecond,
 			})
 
 			require.Nil(t, got)
@@ -2053,10 +2034,10 @@ func TestTryClaimSandbox_ModifierErrorStopsBeforeLock(t *testing.T) {
 	assert.Empty(t, persisted.Annotations[v1alpha1.AnnotationOwner])
 }
 
-func TestInfraClaimSandbox_ModifierErrorDoesNotRetryCreate(t *testing.T) {
-	const expectError = "modifier rejected new sandbox"
+func TestInfraClaimSandbox_IDErrorDoesNotRetryCreate(t *testing.T) {
+	const expectError = "generator rejected new sandbox"
 	testInfra, fc := NewTestInfra(t, config.SandboxManagerOptions{})
-	const template = "modifier-error-create"
+	const template = "generator-error-create"
 	require.NoError(t, fc.Create(t.Context(), sandboxSetForTest(template, "default")))
 	require.Eventually(t, func() bool {
 		_, err := testInfra.Cache.PickSandboxSet(t.Context(), infracache.PickSandboxSetOptions{
@@ -2074,32 +2055,29 @@ func TestInfraClaimSandbox_ModifierErrorDoesNotRetryCreate(t *testing.T) {
 	}
 	t.Cleanup(func() { claim.DefaultCreateSandbox = origCreateSandbox })
 
-	modifierErr := errors.New(expectError)
-	modifierCalls := 0
+	generatorErr := errors.New(expectError)
+	generatorCalls := 0
 	admissionCalls := 0
 	claimed, metrics, err := testInfra.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{
-		Options: claim.Options{
-			User:            "test-user",
-			Template:        template,
-			CreateOnNoStock: true,
-			ClaimTimeout:    time.Second,
-			Modifier: func(claim.Handle) error {
-				modifierCalls++
-				return modifierErr
-			},
-			Admission: &infra.SandboxAdmission{
-				Acquire: func(context.Context, string, infra.SandboxResource) error {
-					admissionCalls++
-					return nil
-				},
+		User:         "test-user",
+		Template:     template,
+		ClaimTimeout: time.Second,
+		GenerateID: func() (string, error) {
+			generatorCalls++
+			return "", generatorErr
+		},
+		Admission: &infra.SandboxAdmission{
+			Acquire: func(context.Context, string, infra.SandboxResource) error {
+				admissionCalls++
+				return nil
 			},
 		},
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), expectError)
-	assert.ErrorIs(t, err, modifierErr)
+	assert.ErrorIs(t, err, generatorErr)
 	assert.Nil(t, claimed)
-	assert.Equal(t, 1, modifierCalls)
+	assert.Equal(t, 1, generatorCalls)
 	assert.Zero(t, admissionCalls)
 	assert.Zero(t, createCalls)
 	assert.Zero(t, metrics.Retries)
@@ -2160,12 +2138,12 @@ func TestTryClaimSandbox_AdmissionDeniedReturnsPooledSandbox(t *testing.T) {
 func TestTryClaimSandbox_ReleasesAdmissionOnRejectedLockWrite(t *testing.T) {
 	tests := []struct {
 		name      string
-		setup     func(t *testing.T, admission *infra.SandboxAdmission) (*Infra, claim.Options)
+		setup     func(t *testing.T) (*Infra, string)
 		expectErr string
 	}{
 		{
 			name: "create bad request releases admission",
-			setup: func(t *testing.T, admission *infra.SandboxAdmission) (*Infra, claim.Options) {
+			setup: func(t *testing.T) (*Infra, string) {
 				testInfra, fc := NewTestInfra(t)
 				template := "create-rejected-template"
 				sbs := sandboxSetForTest(template, "default")
@@ -2184,20 +2162,13 @@ func TestTryClaimSandbox_ReleasesAdmissionOnRejectedLockWrite(t *testing.T) {
 				}
 				t.Cleanup(func() { claim.DefaultCreateSandbox = origCreateSandbox })
 
-				opts, err := claim.ValidateAndInitClaimOptions(claim.Options{
-					User:            "test-user",
-					Template:        template,
-					CreateOnNoStock: true,
-					Admission:       admission,
-				})
-				require.NoError(t, err)
-				return testInfra, opts
+				return testInfra, template
 			},
 			expectErr: "sandbox create rejected",
 		},
 		{
 			name: "update bad request releases admission",
-			setup: func(t *testing.T, admission *infra.SandboxAdmission) (*Infra, claim.Options) {
+			setup: func(t *testing.T) (*Infra, string) {
 				scheme := k8sruntime.NewScheme()
 				utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 				utilruntime.Must(v1alpha1.AddToScheme(scheme))
@@ -2231,13 +2202,7 @@ func TestTryClaimSandbox_ReleasesAdmissionOnRejectedLockWrite(t *testing.T) {
 					sbx.Name = "update-rejected-sbx"
 				})
 
-				opts, err := claim.ValidateAndInitClaimOptions(claim.Options{
-					User:      "test-user",
-					Template:  template,
-					Admission: admission,
-				})
-				require.NoError(t, err)
-				return testInfra, opts
+				return testInfra, template
 			},
 			expectErr: "sandbox update rejected for update-rejected-sbx",
 		},
@@ -2258,9 +2223,12 @@ func TestTryClaimSandbox_ReleasesAdmissionOnRejectedLockWrite(t *testing.T) {
 					return nil
 				},
 			}
-			testInfra, opts := tt.setup(t, admission)
-
-			claimed, _, err := testInfra.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{Options: opts})
+			testInfra, template := tt.setup(t)
+			claimed, _, err := testInfra.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{
+				User:      "test-user",
+				Template:  template,
+				Admission: admission,
+			})
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.expectErr)
 			assert.Nil(t, claimed)
@@ -2436,14 +2404,11 @@ func TestClaimSandbox_WaitReadyError(t *testing.T) {
 				}
 
 				claimed, metrics, err := backend.ClaimSandbox(ctx, infra.ClaimSandboxOptions{
-					Options: claim.Options{
-						User:                    "test-user",
-						Template:                sbs.Name,
-						CreateOnNoStock:         true,
-						ClaimTimeout:            time.Minute,
-						WaitReadyTimeout:        20 * time.Millisecond,
-						ReserveFailedSandboxFor: ptr.To(time.Duration(0)),
-					},
+					User:             "test-user",
+					Template:         sbs.Name,
+					ClaimTimeout:     time.Minute,
+					WaitReadyTimeout: 20 * time.Millisecond,
+					OpenKruise:       infra.OpenKruiseClaimOptions{ReserveFailedSandboxFor: ptr.To(time.Duration(0))},
 				})
 				require.Error(t, err)
 				assert.Nil(t, claimed)
@@ -2575,18 +2540,16 @@ func TestClaimSandbox_CreateOnNoStockWaitReadyFailure(t *testing.T) {
 			}
 			t.Cleanup(func() { claim.DefaultCreateSandbox = origCreateSandbox })
 
-			opts, err := claim.ValidateAndInitClaimOptions(claim.Options{
-				User:                    "test-user",
-				Template:                sbs.Name,
-				CreateOnNoStock:         true,
-				Admission:               admission,
-				ClaimTimeout:            500 * time.Millisecond,
-				WaitReadyTimeout:        20 * time.Millisecond,
-				ReserveFailedSandboxFor: ptr.To(tt.reserveFor),
-			})
-			require.NoError(t, err)
+			opts := infra.ClaimSandboxOptions{
+				User:             "test-user",
+				Template:         sbs.Name,
+				Admission:        admission,
+				ClaimTimeout:     500 * time.Millisecond,
+				WaitReadyTimeout: 20 * time.Millisecond,
+				OpenKruise:       infra.OpenKruiseClaimOptions{ReserveFailedSandboxFor: ptr.To(tt.reserveFor)},
+			}
 
-			claimed, metrics, err := testInfra.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{Options: opts})
+			claimed, metrics, err := testInfra.ClaimSandbox(t.Context(), opts)
 			var wantResults []infra.SandboxCreationResult
 			if tt.failedFirst {
 				wantResults = append(wantResults, infra.SandboxCreationResult{UID: createdUIDs[0], Namespace: "default"})
@@ -2662,17 +2625,15 @@ func TestClaimSandbox_CreateOnNoStockAmbiguousCreateFailureRetainsAdmissionAndSt
 	}
 	t.Cleanup(func() { claim.DefaultCreateSandbox = origCreateSandbox })
 
-	opts, err := claim.ValidateAndInitClaimOptions(claim.Options{
+	opts := infra.ClaimSandboxOptions{
 		User:             "test-user",
 		Template:         sbs.Name,
-		CreateOnNoStock:  true,
 		Admission:        admission,
 		ClaimTimeout:     500 * time.Millisecond,
 		WaitReadyTimeout: 20 * time.Millisecond,
-	})
-	require.NoError(t, err)
+	}
 
-	claimed, metrics, err := testInfra.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{Options: opts})
+	claimed, metrics, err := testInfra.ClaimSandbox(t.Context(), opts)
 	require.Error(t, err)
 	assert.Empty(t, metrics.CreationResults, "unknown Create responses must not imply instance startup failure")
 	assert.Nil(t, claimed)
@@ -2802,14 +2763,11 @@ func TestClaimSandboxMemoryPersistenceIsPersistedPerCreate(t *testing.T) {
 	t.Cleanup(func() { claim.DefaultCreateSandbox = origCreateSandbox })
 
 	claimed, _, err := testInfra.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{
-		Options: claim.Options{
-			User:              "test-user",
-			Template:          template,
-			CreateOnNoStock:   true,
-			MemoryPersistence: ptr.To(false),
-			WaitReadyTimeout:  time.Second,
-			ClaimTimeout:      time.Second,
-		},
+		User:              "test-user",
+		Template:          template,
+		MemoryPersistence: ptr.To(false),
+		WaitReadyTimeout:  time.Second,
+		ClaimTimeout:      time.Second,
 	})
 	require.NoError(t, err)
 	require.NotNil(t, claimed)
@@ -2827,15 +2785,16 @@ func TestInfraClaimSandboxAggregatesPickSandboxFailuresInError(t *testing.T) {
 	utestutils.InitLogOutput()
 	tests := []struct {
 		name        string
-		options     claim.Options
+		options     infra.ClaimSandboxOptions
 		expectKey   string
 		expectError string
 	}{
 		{
 			name: "aggregates repeated no stock retries",
-			options: claim.Options{
-				User:     "test-user",
-				Template: "test-template",
+			options: infra.ClaimSandboxOptions{
+				User:       "test-user",
+				Template:   "test-template",
+				OpenKruise: infra.OpenKruiseClaimOptions{CreateOnNoStock: ptr.To(false)},
 				// 5s allows multiple retries with the 1s exponential backoff
 				// (attempts at ~0s, ~1s, ~3s) so PickSandboxFailures.Count > 1.
 				ClaimTimeout: 5 * time.Second,
@@ -2848,7 +2807,7 @@ func TestInfraClaimSandboxAggregatesPickSandboxFailuresInError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			testInfra, _ := NewTestInfra(t)
-			_, metrics, err := testInfra.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{Options: tt.options})
+			_, metrics, err := testInfra.ClaimSandbox(t.Context(), tt.options)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.expectError)
 			assert.Len(t, metrics.PickSandboxFailures, 1)
@@ -2878,11 +2837,10 @@ func TestInfraClaimSandboxContextCancelInterruptsBackoff(t *testing.T) {
 	// then the loop would sleep CreateRetryInterval (1s) before retrying; the
 	// 100ms ClaimTimeout must cut that sleep short.
 	_, metrics, err := testInfra.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{
-		Options: claim.Options{
-			User:         "test-user",
-			Template:     "test-template",
-			ClaimTimeout: 100 * time.Millisecond,
-		},
+		User:         "test-user",
+		Template:     "test-template",
+		OpenKruise:   infra.OpenKruiseClaimOptions{CreateOnNoStock: ptr.To(false)},
+		ClaimTimeout: 100 * time.Millisecond,
 	})
 	elapsed := time.Since(start)
 
@@ -2896,7 +2854,7 @@ func TestInfra_ClaimSandboxWithNamespace(t *testing.T) {
 	tests := []struct {
 		name      string
 		setup     func(t *testing.T, c client.Client)
-		options   claim.Options
+		options   infra.ClaimSandboxOptions
 		postCheck func(t *testing.T, sbx infra.Sandbox)
 	}{
 		{
@@ -2937,7 +2895,7 @@ func TestInfra_ClaimSandboxWithNamespace(t *testing.T) {
 					require.NoError(t, c.Create(t.Context(), sandboxSetForTest("shared-template", namespace)))
 				}
 			},
-			options: claim.Options{
+			options: infra.ClaimSandboxOptions{
 				Namespace:    "team-a",
 				User:         "test-user",
 				Template:     "shared-template",
@@ -2970,12 +2928,11 @@ func TestInfra_ClaimSandboxWithNamespace(t *testing.T) {
 					require.NoError(t, c.Create(t.Context(), sbs))
 				}
 			},
-			options: claim.Options{
-				Namespace:       "team-b",
-				User:            "test-user",
-				Template:        "shared-template",
-				CreateOnNoStock: true,
-				ClaimTimeout:    500 * time.Millisecond,
+			options: infra.ClaimSandboxOptions{
+				Namespace:    "team-b",
+				User:         "test-user",
+				Template:     "shared-template",
+				ClaimTimeout: 500 * time.Millisecond,
 			},
 			postCheck: func(t *testing.T, sbx infra.Sandbox) {
 				assert.Equal(t, "team-b", sbx.GetNamespace())
@@ -3007,7 +2964,7 @@ func TestInfra_ClaimSandboxWithNamespace(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			testInfra, fc := NewTestInfra(t)
 			tt.setup(t, fc)
-			sbx, _, err := testInfra.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{Options: tt.options})
+			sbx, _, err := testInfra.ClaimSandbox(t.Context(), tt.options)
 			require.NoError(t, err)
 			tt.postCheck(t, sbx)
 		})
@@ -3153,15 +3110,13 @@ func TestPickAnAvailableSandbox_PrefersMatchingRevision(t *testing.T) {
 			}, 200*time.Millisecond, 5*time.Millisecond)
 
 			// Claim a sandbox
-			opts := claim.Options{
+			opts := infra.ClaimSandboxOptions{
 				User:         "test-user",
 				Template:     template,
 				ClaimTimeout: 100 * time.Millisecond,
 			}
-			opts, err = claim.ValidateAndInitClaimOptions(opts)
-			require.NoError(t, err)
 
-			sbx, _, claimErr := testInfra.ClaimSandbox(t.Context(), infra.ClaimSandboxOptions{Options: opts})
+			sbx, _, claimErr := testInfra.ClaimSandbox(t.Context(), opts)
 			require.NoError(t, claimErr)
 			require.NotNil(t, sbx)
 

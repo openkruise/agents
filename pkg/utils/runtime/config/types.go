@@ -83,9 +83,8 @@ type mountConfigView struct {
 // losslessly as protobuf JSON. What reaches encoding/json here is therefore not
 // a wire payload but a log line — klog serializes any value that is neither a
 // fmt.Stringer nor a logr.Marshaler with encoding/json (see
-// klog/internal/serialize.formatAsJSON), and sandbox-manager logs whole option
-// structs that contain this one (infra.ClaimSandboxOptions,
-// infra.CloneSandboxOptions), where the nested Stringer is never consulted.
+// klog/internal/serialize.formatAsJSON). When logging a parent struct, the
+// nested Stringer is never consulted.
 // Encoding the CSI request there would write the volume Secrets to the log in
 // clear text, so the JSON form is redacted exactly like String.
 //

@@ -68,7 +68,13 @@ func ValidateAndInitCloneOptions(opts infra.CloneSandboxOptions) (infra.CloneSan
 	if opts.CheckPointID == "" {
 		return infra.CloneSandboxOptions{}, fmt.Errorf("checkpoint id is required")
 	}
-	if opts.Name != "" && opts.GenerateName != "" {
+	if err := validateUserMetadata(opts.Metadata, opts.OpenKruise.Labels); err != nil {
+		return infra.CloneSandboxOptions{}, err
+	}
+	if err := validateLifecycleTimeout(opts.Lifecycle.RelativeTimeout); err != nil {
+		return infra.CloneSandboxOptions{}, err
+	}
+	if opts.OpenKruise.Name != "" && opts.OpenKruise.GenerateName != "" {
 		return infra.CloneSandboxOptions{}, fmt.Errorf("name and generateName are mutually exclusive")
 	}
 	if opts.WaitReadyTimeout <= 0 {
@@ -77,8 +83,8 @@ func ValidateAndInitCloneOptions(opts infra.CloneSandboxOptions) (infra.CloneSan
 	if opts.CloneTimeout <= 0 {
 		opts.CloneTimeout = DefaultCloneTimeout
 	}
-	if opts.ReserveFailedSandboxFor == nil {
-		opts.ReserveFailedSandboxFor = ptr.To(claim.DefaultReserveFailedSandboxFor)
+	if opts.OpenKruise.ReserveFailedSandboxFor == nil {
+		opts.OpenKruise.ReserveFailedSandboxFor = ptr.To(claim.DefaultReserveFailedSandboxFor)
 	}
 	return opts, nil
 }
@@ -90,7 +96,8 @@ func ValidateAndInitCheckpointOptions(opts infra.CreateCheckpointOptions) infra.
 	return opts
 }
 
-func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider) (cloned infra.Sandbox, metrics CloneAttemptMetrics, err error) {
+func (i *Infra) cloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions,
+	mounts requestMounts, network *createNetworkPolicy) (cloned infra.Sandbox, metrics CloneAttemptMetrics, err error) {
 	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanInfraCloneSandbox,
 		attribute.String(tracing.AttrCloneCheckpointID, opts.CheckPointID),
 	)
@@ -98,6 +105,7 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	// evaluate err while still nil and record every failure as success.
 	defer func() { tracing.EndSpan(ctx, span, err) }()
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID)
+	cache := i.Cache
 
 	select {
 	case <-ctx.Done():
@@ -117,13 +125,13 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	// gates both claim and clone create traffic. Unlike newSandboxFromSandboxSet
 	// (which uses Allow() and fails fast with a retriable error), clone blocks
 	// here because the lookup above already proved this attempt is worth doing.
-	if metrics, err = waitCloneCreateLimiter(ctx, opts, metrics); err != nil {
+	if metrics, err = i.waitCloneCreateLimiter(ctx, opts.CheckPointID, metrics); err != nil {
 		return nil, metrics, err
 	}
 
 	// Step 3: create new sandbox from checkpoint. A write with an unknown
 	// outcome may already have persisted this attempt and must stop retries.
-	sbx, initRuntimeOpts, err := prepareSandboxFromCheckpoint(ctx, opts, tmpl, cp, cache)
+	sbx, initRuntimeOpts, err := prepareSandboxFromCheckpoint(ctx, opts, tmpl, cp, cache, mounts, network)
 	if err != nil {
 		return nil, metrics, err
 	}
@@ -132,16 +140,17 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	// checkpoint. The limit check and the csi-mount step both act on this
 	// single resolved result so they can never count different mount sets, and
 	// an unparsable or unresolvable config fails fast before create.
-	if opts.CSIMount == nil {
-		opts.CSIMount, err = runtime.ResolveCSIMountFromAnnotation(ctx, sbx.Sandbox, sbx.Cache.GetClient(), sbx.Cache, sbx.storageRegistry)
+	csiMount := mounts.options
+	if csiMount == nil {
+		csiMount, err = runtime.ResolveCSIMountFromAnnotation(ctx, sbx.Sandbox, sbx.Cache.GetClient(), sbx.Cache, sbx.storageRegistry)
 		if err != nil {
 			return nil, metrics, err
 		}
 	}
-	if err = claim.EnforceCSIMountLimit(opts.CSIMount); err != nil {
+	if err = claim.EnforceCSIMountLimit(csiMount); err != nil {
 		log.Error(err, "CSI mount limit exceeded",
 			"limit", claim.CSIMountCountLimit,
-			"count", len(opts.CSIMount.MountOptionList))
+			"count", len(csiMount.MountOptionList))
 		return nil, metrics, err
 	}
 	lockString := utils.NewLockString()
@@ -163,15 +172,15 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 			claim.ReleaseAdmission(ctx, opts.Admission, lockString)
 		}
 		// Preserve the explicit-name collision mapping in buildCloneError.
-		if opts.Name != "" && apierrors.IsAlreadyExists(err) {
+		if opts.OpenKruise.Name != "" && apierrors.IsAlreadyExists(err) {
 			return nil, metrics, err
 		}
 		return nil, metrics, classifyCreateError(err, "failed to create sandbox from checkpoint")
 	}
 	sbx = created
 	defer func() {
-		err = clearFailedSandbox(ctx, created, err, opts.ReserveFailedSandboxFor, opts.Admission, lockString)
-		err = cloneErrorAfterCreate(err, opts.Name, created)
+		err = clearFailedSandbox(ctx, created, err, opts.OpenKruise.ReserveFailedSandboxFor, opts.Admission, lockString)
+		err = cloneErrorAfterCreate(err, opts.OpenKruise.Name, created)
 	}()
 
 	// Step 4: wait for sandbox ready
@@ -194,7 +203,7 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	// TLS-only runtime. A resolution failure means the sandbox declares the TLS
 	// capability while this manager cannot honor it, which is a configuration
 	// error: surface it instead of silently downgrading to plaintext.
-	rtOpts, rtErr := runtime.TransportOptionsFor(sbx.Sandbox, opts.RuntimeTLSBundle)
+	rtOpts, rtErr := runtime.TransportOptionsFor(sbx.Sandbox, i.RuntimeTLSBundle)
 	if rtErr != nil {
 		log.Error(rtErr, "failed to resolve runtime transport")
 		err = rtErr
@@ -244,10 +253,10 @@ func CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions, cache inf
 	}
 
 	// Step 8: csi mount
-	// opts.CSIMount was resolved once before create; only the mount happens here.
-	if opts.CSIMount != nil {
+	// csiMount was resolved once before create; only the mount happens here.
+	if csiMount != nil {
 		log.Info("starting to perform csi mount")
-		metrics.CSIMount, err = traceCSIMounts(ctx, sbx.Sandbox, *opts.CSIMount, rtOpts...)
+		metrics.CSIMount, err = traceCSIMounts(ctx, sbx.Sandbox, *csiMount, rtOpts...)
 		metrics.Total += metrics.CSIMount
 		if err != nil {
 			log.Error(err, "failed to perform csi mount")
@@ -331,20 +340,20 @@ func findCheckpointForDelete(ctx context.Context, cache infracache.Provider, nam
 	return template, checkpoint, nil
 }
 
-// waitCloneCreateLimiter blocks on opts.CreateLimiter (when set) and records
+// waitCloneCreateLimiter blocks on i.createLimiter (when set) and records
 // the wait cost in metrics so callers see it under metrics.Wait / metrics.Total.
 // The limiter itself is the same Infra.createLimiter used by
 // newSandboxFromSandboxSet, so claim and clone share one rate-limit choke
 // point; the gating style differs (blocking Wait here vs non-blocking Allow
 // there) and callers should not assume identical back-pressure semantics.
-func waitCloneCreateLimiter(ctx context.Context, opts infra.CloneSandboxOptions, metrics CloneAttemptMetrics) (CloneAttemptMetrics, error) {
-	if opts.CreateLimiter == nil {
+func (i *Infra) waitCloneCreateLimiter(ctx context.Context, checkpointID string, metrics CloneAttemptMetrics) (CloneAttemptMetrics, error) {
+	if i.createLimiter == nil {
 		return metrics, nil
 	}
-	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "2.waitCreateLimiter")
+	log := klog.FromContext(ctx).WithValues("checkpointID", checkpointID, "step", "2.waitCreateLimiter")
 	log.Info("waiting for create sandbox limiter")
 	start := time.Now()
-	waitErr := opts.CreateLimiter.Wait(ctx)
+	waitErr := i.createLimiter.Wait(ctx)
 	cost := time.Since(start)
 	metrics.Wait += cost
 	metrics.Total += cost
@@ -371,10 +380,9 @@ func waitCloneCreateLimiter(ctx context.Context, opts infra.CloneSandboxOptions,
 	return metrics, nil
 }
 
-func cloneRuntimeOptions(cp *v1alpha1.Checkpoint, override *config.InitRuntimeOptions) (*config.InitRuntimeOptions, error) {
+func cloneRuntimeOptions(cp *v1alpha1.Checkpoint, override *infra.InitRuntimeOptions, accessToken string) (*config.InitRuntimeOptions, error) {
 	if override != nil {
-		opts := *override
-		return &opts, nil
+		return &config.InitRuntimeOptions{EnvVars: maps.Clone(override.EnvVars), AccessToken: accessToken}, nil
 	}
 	// Never replay a Build uploader's runtime credentials into a delivered Sandbox.
 	if sandboxtemplate.VersionOwnerReference(cp) != nil {
@@ -389,9 +397,11 @@ func cloneRuntimeOptions(cp *v1alpha1.Checkpoint, override *config.InitRuntimeOp
 	return opts, nil
 }
 
-func prepareSandboxFromCheckpoint(ctx context.Context, opts infra.CloneSandboxOptions, tmpl *v1alpha1.SandboxTemplate, cp *v1alpha1.Checkpoint, cache infracache.Provider) (*Sandbox, *config.InitRuntimeOptions, error) {
+func prepareSandboxFromCheckpoint(ctx context.Context, opts infra.CloneSandboxOptions,
+	tmpl *v1alpha1.SandboxTemplate, cp *v1alpha1.Checkpoint, cache infracache.Provider,
+	mounts requestMounts, network *createNetworkPolicy) (*Sandbox, *config.InitRuntimeOptions, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "3.prepareSandboxFromCheckpoint")
-	initRuntimeOpts, err := cloneRuntimeOptions(cp, opts.InitRuntime)
+	initRuntimeOpts, err := cloneRuntimeOptions(cp, opts.InitRuntime, opts.AccessToken)
 	if err != nil {
 		log.Error(err, "failed to get init runtime request")
 		return nil, nil, err
@@ -410,7 +420,8 @@ func prepareSandboxFromCheckpoint(ctx context.Context, opts infra.CloneSandboxOp
 	} else {
 		sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken] = config.NewDefaultAccessToken()
 	}
-	requestJWTAuth, requestJWTAuthProvided := sbx.Annotations[identity.AnnotationEnableJwtAuth]
+	network.applyTo(sbx)
+	requestJWTAuth, requestJWTAuthProvided := opts.Metadata[identity.AnnotationEnableJwtAuth]
 	RestoreAnnotationsFromCheckpoint(cp, sbx.Sandbox)
 	// Explicit clone settings take precedence over values restored from the checkpoint.
 	if requestJWTAuthProvided {
@@ -421,8 +432,9 @@ func prepareSandboxFromCheckpoint(ctx context.Context, opts infra.CloneSandboxOp
 	// keeps the persisted annotation consistent with the mount performed in the
 	// csi-mount step, so later re-mounts (resume / in-place update / pod
 	// recreation) reuse the user-provided config instead of the checkpoint one.
-	if opts.CSIMount != nil && opts.CSIMount.MountOptionListRaw != "" {
-		sbx.Annotations[v1alpha1.AnnotationCSIVolumeConfig] = opts.CSIMount.MountOptionListRaw
+	if mounts.options != nil && mounts.options.MountOptionListRaw != "" {
+		sbx.Annotations[v1alpha1.AnnotationCSIVolumeConfig] = mounts.options.MountOptionListRaw
+		mounts.applyStorageAuth(sbx.Annotations)
 	}
 	DefaultPostProcessClonedSandbox(sbx.Sandbox)
 	delete(sbx.Labels, v1alpha1.LabelSandboxClaimMethod)
@@ -532,10 +544,10 @@ func cloneTemplateMetadata(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandbo
 		delete(meta.Labels, sandboxid.LabelKey)
 	}
 	switch {
-	case opts.Name != "":
-		meta.Name = opts.Name
-	case opts.GenerateName != "":
-		meta.GenerateName = opts.GenerateName
+	case opts.OpenKruise.Name != "":
+		meta.Name = opts.OpenKruise.Name
+	case opts.OpenKruise.GenerateName != "":
+		meta.GenerateName = opts.OpenKruise.GenerateName
 	default:
 		// Derive the prefix from the source ID to bound repeated clone names.
 		meta.GenerateName = prefix + "-"
@@ -570,10 +582,15 @@ func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandb
 			},
 		},
 	}, cache)
-	if opts.Modifier != nil {
-		if err := opts.Modifier(sbx); err != nil {
-			return nil, claim.TerminalMutationError{Stage: "modifier", Err: err}
-		}
+	inputs := createInputs{
+		metadata:        opts.Metadata,
+		labels:          opts.OpenKruise.Labels,
+		returnSandboxIP: opts.ReturnSandboxIP,
+		lifecycle:       opts.Lifecycle,
+		generateID:      opts.GenerateID,
+	}
+	if err := applyCreateInputs(sbx, inputs); err != nil {
+		return nil, claim.TerminalMutationError{Stage: "assign clone identity", Err: err}
 	}
 	setMemoryPersistence(sbx, opts.MemoryPersistence)
 	labels := sbx.GetLabels()

@@ -18,6 +18,7 @@ package e2b
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -29,9 +30,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/protoadapt"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -55,8 +59,10 @@ import (
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
+	"github.com/openkruise/agents/pkg/utils/csiutils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/pkg/utils/timeout"
+	"github.com/openkruise/agents/proto/envd/process"
 	testutils "github.com/openkruise/agents/test/utils"
 )
 
@@ -70,12 +76,35 @@ func imageChecker(image string, controller *Controller) func(t *testing.T, resp 
 	}
 }
 
+func createTestCSIVolumes(t *testing.T, controller *Controller, names ...string) {
+	t.Helper()
+	const driver = "test-csi-driver"
+	controller.manager.GetInfra().(*sandboxcr.Infra).StorageRegistry.RegisterProvider(driver, &storages.MountProvider{})
+	for _, name := range names {
+		require.NoError(t, getTestCRClient(controller).Create(t.Context(), &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: driver, VolumeHandle: name + "-handle"},
+			}},
+		}))
+	}
+}
+
+func setStorageAuthHook(t *testing.T, hook func(context.Context, ctrlclient.Client, []v1alpha1.CSIMountConfig) (string, string, error)) {
+	t.Helper()
+	original := csiutils.BuildStorageAuthAnnotation
+	csiutils.BuildStorageAuthAnnotation = hook
+	t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = original })
+}
+
 func TestCreateSandbox(t *testing.T) {
 	controller, fc, teardown := Setup(t)
 	defer teardown()
 
 	// Create test runtime server for InitRuntime
+	var command atomic.Pointer[process.ProcessConfig]
 	opts := testutils.TestRuntimeServerOptions{
+		OnStart: command.Store,
 		RunCommandResult: runtime.RunCommandResult{
 			PID:    1,
 			Exited: true,
@@ -85,6 +114,7 @@ func TestCreateSandbox(t *testing.T) {
 	server := testutils.NewTestRuntimeServer(opts)
 	defer server.Close()
 
+	const mountConfig = `[{"pvName":"test-csi-pv","mountPath":"/mnt/data","subPath":"team","readOnly":true,"attributes":{"region":"cn-hangzhou"}}]`
 	templateName := "test-template"
 	tests := []struct {
 		name        string
@@ -93,7 +123,7 @@ func TestCreateSandbox(t *testing.T) {
 		request     models.NewSandboxRequest
 		expectError *web.ApiError
 		postCheck   func(t *testing.T, resp *models.Sandbox)
-		setup       func(t *testing.T, controller *Controller, fc ctrlclient.Client)
+		setup       func(t *testing.T)
 	}{
 		{
 			name:      "success",
@@ -339,31 +369,40 @@ func TestCreateSandbox(t *testing.T) {
 			request: models.NewSandboxRequest{
 				TemplateID: templateName,
 				Metadata: map[string]string{
-					models.ExtensionKeyClaimWithCSIMount_VolumeName: "test-csi-pv",
-					models.ExtensionKeyClaimWithCSIMount_MountPoint: "/mnt/data",
-					models.ExtensionKeyClaimTimeout:                 "10", // CSI mount needs more time
+					models.ExtensionKeyClaimWithCSIMount_MountConfig: mountConfig,
+					models.ExtensionKeyClaimTimeout:                  "10", // CSI mount needs more time
 				},
 			},
-			setup: func(t *testing.T, controller *Controller, fc ctrlclient.Client) {
-				// Register a test CSI driver in the storage registry
-				controller.storageRegistry.RegisterProvider("test-csi-driver", &storages.MountProvider{})
-
-				// Create a PersistentVolume with CSI info
-				pv := &corev1.PersistentVolume{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "test-csi-pv",
-					},
-					Spec: corev1.PersistentVolumeSpec{
-						PersistentVolumeSource: corev1.PersistentVolumeSource{
-							CSI: &corev1.CSIPersistentVolumeSource{
-								Driver:       "test-csi-driver",
-								VolumeHandle: "test-volume-handle",
-							},
-						},
-					},
-				}
-				err := fc.Create(t.Context(), pv)
+			setup: func(t *testing.T) {
+				command.Store(nil)
+				createTestCSIVolumes(t, controller, "test-csi-pv")
+				setStorageAuthHook(t, func(_ context.Context, _ ctrlclient.Client, mounts []v1alpha1.CSIMountConfig) (string, string, error) {
+					assert.Equal(t, []v1alpha1.CSIMountConfig{{
+						PvName: "test-csi-pv", MountPath: "/mnt/data", SubPath: "team", ReadOnly: true,
+						Attributes: map[string]string{"region": "cn-hangzhou"},
+					}}, mounts)
+					return "provider.example/auth", "mount-scope", nil
+				})
+			},
+			postCheck: func(t *testing.T, resp *models.Sandbox) {
+				sbx := GetSandbox(t, resp.SandboxID, fc)
+				assert.JSONEq(t, mountConfig, sbx.Annotations[v1alpha1.AnnotationCSIVolumeConfig])
+				args := command.Load().GetArgs()
+				require.Len(t, args, 5)
+				require.Equal(t, []string{"mount", "--driver", "test-csi-driver", "--config"}, args[:4])
+				raw, err := base64.StdEncoding.DecodeString(args[4])
 				require.NoError(t, err)
+				publish := &csi.NodePublishVolumeRequest{}
+				require.NoError(t, proto.Unmarshal(raw, protoadapt.MessageV2Of(publish)))
+				assert.Equal(t, "/mnt/data", publish.TargetPath)
+				assert.True(t, publish.Readonly)
+				assert.Equal(t, "/team", publish.VolumeContext["path"])
+				assert.Equal(t, "cn-hangzhou", publish.VolumeContext["region"])
+
+				assert.Equal(t, "mount-scope", sbx.Annotations["provider.example/auth"])
+				assert.Equal(t, "mount-scope", resp.Metadata["provider.example/auth"])
+				filter := getListFilter(ListSandboxesRequest{Metadata: map[string]string{"provider.example/auth": "mount-scope"}})
+				assert.True(t, filter(sandboxcr.AsSandbox(sbx, getTestCache(controller))))
 			},
 		},
 		{
@@ -478,7 +517,7 @@ func TestCreateSandbox(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.setup != nil {
-				tt.setup(t, controller, fc)
+				tt.setup(t)
 			}
 			var user *models.CreatedTeamAPIKey
 			if tt.userName != "" {
@@ -493,7 +532,7 @@ func TestCreateSandbox(t *testing.T) {
 				AccessToken: runtime.AccessToken,
 			})
 			require.Eventually(t, func() bool {
-				list, err := controller.cache.ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{
+				list, err := getTestCache(controller).ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{
 					Pool: templateName,
 				})
 				return err == nil && len(list) == tt.available
@@ -511,10 +550,8 @@ func TestCreateSandbox(t *testing.T) {
 			resp, apiError := controller.CreateSandbox(NewRequest(t, nil, tt.request, nil, user))
 			if tt.expectError != nil {
 				require.NotNil(t, apiError)
-				if apiError != nil {
-					assert.Equal(t, tt.expectError.Code, apiError.Code)
-					assert.Contains(t, apiError.Message, tt.expectError.Message)
-				}
+				assert.Equal(t, tt.expectError.Code, apiError.Code)
+				assert.Contains(t, apiError.Message, tt.expectError.Message)
 			} else {
 				require.Nil(t, apiError)
 				sbx := resp.Body
@@ -1061,70 +1098,8 @@ func TestPausedSandboxRetentionLifecycle(t *testing.T) {
 
 // CreateCheckpointAndTemplate creates a Checkpoint with associated SandboxTemplate for clone tests
 func CreateCheckpointAndTemplate(t *testing.T, controller *Controller, checkpointID string) func() {
-	tmpl := v1alpha1.EmbeddedSandboxTemplate{
-		Template: &corev1.PodTemplateSpec{
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{
-					{
-						Name:  "main",
-						Image: "checkpoint-image",
-					},
-				},
-			},
-		},
-	}
-
-	// Create SandboxTemplate
-	sbt := &v1alpha1.SandboxTemplate{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      checkpointID,
-			Namespace: Namespace,
-			UID:       types.UID(uuid.NewString()),
-		},
-		Spec: v1alpha1.SandboxTemplateSpec{
-			Template: tmpl.Template,
-		},
-	}
-	// Use the controller-runtime client (CacheV2's fake client) for all CRD operations
-	fc := getTestCRClient(controller)
-	err := fc.Create(t.Context(), sbt)
-	require.NoError(t, err)
-	// Wait for SandboxTemplate to be cached
-	require.Eventually(t, func() bool {
-		got := &v1alpha1.SandboxTemplate{}
-		return fc.Get(t.Context(), ctrlclient.ObjectKey{Namespace: Namespace, Name: checkpointID}, got) == nil
-	}, time.Second, 10*time.Millisecond)
-
-	// Create Checkpoint with template label
-	cp := &v1alpha1.Checkpoint{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      checkpointID,
-			Namespace: Namespace,
-			Labels: map[string]string{
-				v1alpha1.LabelSandboxTemplate: checkpointID,
-			},
-		},
-		Status: v1alpha1.CheckpointStatus{
-			CheckpointId: checkpointID,
-		},
-	}
-	err = fc.Create(t.Context(), cp)
-	require.NoError(t, err)
-	// UpdateStatus is required because Kubernetes API ignores Status field during Create
-	err = fc.Status().Update(t.Context(), cp)
-	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		ok, err := controller.manager.HasCheckpoint(t.Context(), infra.HasCheckpointOptions{
-			CheckpointID: checkpointID,
-		})
-		assert.NoError(t, err)
-		return ok
-	}, time.Second, 10*time.Millisecond)
-
-	return func() {
-		_ = fc.Delete(t.Context(), sbt)
-		_ = fc.Delete(t.Context(), cp)
-	}
+	t.Helper()
+	return CreateCheckpointAndTemplateWithAnnotations(t, controller, checkpointID, nil)
 }
 
 // CreateCheckpointAndTemplateWithAnnotations creates a Checkpoint with associated SandboxTemplate.
@@ -1199,10 +1174,8 @@ func CreateCheckpointAndTemplateWithAnnotations(t *testing.T, controller *Contro
 	}
 }
 
-func TestCloneSandbox(t *testing.T) {
-	controller, fc, teardown := Setup(t)
-	defer teardown()
-
+func setupCloneRuntime(t *testing.T) {
+	t.Helper()
 	// Create test runtime server for InitRuntime
 	runtimeOpts := testutils.TestRuntimeServerOptions{
 		RunCommandResult: runtime.RunCommandResult{
@@ -1212,7 +1185,7 @@ func TestCloneSandbox(t *testing.T) {
 		RunCommandImmediately: true,
 	}
 	server := testutils.NewTestRuntimeServer(runtimeOpts)
-	defer server.Close()
+	t.Cleanup(server.Close)
 
 	// Decorator: DefaultCreateSandbox - set sandbox ready after creation
 	origCreateSandbox := sandboxcr.DefaultCreateSandbox
@@ -1261,7 +1234,23 @@ func TestCloneSandbox(t *testing.T) {
 		return created, nil
 	}
 
+}
+
+func TestCloneSandbox(t *testing.T) {
+	controller, fc, teardown := Setup(t)
+	defer teardown()
+	setupCloneRuntime(t)
+
 	checkpointID := "test-checkpoint-001"
+	mountRequest := func(volume string) models.NewSandboxRequest {
+		return models.NewSandboxRequest{
+			TemplateID: checkpointID,
+			Metadata: map[string]string{
+				models.ExtensionKeyClaimWithCSIMount_VolumeName: volume,
+				models.ExtensionKeyClaimWithCSIMount_MountPoint: "/mnt/data",
+			},
+		}
+	}
 	user := &models.CreatedTeamAPIKey{
 		ID:   keys.AdminKeyID,
 		Key:  InitKey,
@@ -1274,7 +1263,7 @@ func TestCloneSandbox(t *testing.T) {
 		checkpointAnnotations map[string]string
 		expectError           *web.ApiError
 		postCheck             func(t *testing.T, resp *models.Sandbox, controller *Controller)
-		setup                 func(t *testing.T, controller *Controller, fc ctrlclient.Client)
+		setup                 func(t *testing.T)
 	}{
 		{
 			name: "clone success",
@@ -1314,7 +1303,7 @@ func TestCloneSandbox(t *testing.T) {
 			checkpointAnnotations: map[string]string{
 				identity.AnnotationEnableJwtAuth: v1alpha1.True,
 			},
-			setup: func(t *testing.T, _ *Controller, _ ctrlclient.Client) {
+			setup: func(t *testing.T) {
 				identity.RegisterProvider(identity.NewDefaultIdentityProvider())
 				t.Cleanup(func() { identity.RegisterProvider(identity.NewDefaultIdentityProvider()) })
 			},
@@ -1440,48 +1429,57 @@ func TestCloneSandbox(t *testing.T) {
 			},
 		},
 		{
-			name: "clone with csi mount pv not found",
-			request: models.NewSandboxRequest{
-				TemplateID: checkpointID,
-				Metadata: map[string]string{
-					models.ExtensionKeyClaimWithCSIMount_VolumeName: "non-existent-pv",
-					models.ExtensionKeyClaimWithCSIMount_MountPoint: "/mnt/data",
-				},
-			},
+			name:    "clone with csi mount pv not found",
+			request: mountRequest("non-existent-pv"),
 			expectError: &web.ApiError{
 				Code:    http.StatusBadRequest,
 				Message: "failed to get persistent volume object by name",
 			},
 		},
 		{
-			name: "clone with csi mount success",
-			request: models.NewSandboxRequest{
-				TemplateID: checkpointID,
-				Metadata: map[string]string{
-					models.ExtensionKeyClaimWithCSIMount_VolumeName: "test-clone-csi-pv",
-					models.ExtensionKeyClaimWithCSIMount_MountPoint: "/mnt/data",
-				},
+			name:    "clone with csi mount provider error",
+			request: mountRequest("provider-error-pv"),
+			setup: func(t *testing.T) {
+				createTestCSIVolumes(t, controller, "provider-error-pv")
+				setStorageAuthHook(t, func(context.Context, ctrlclient.Client, []v1alpha1.CSIMountConfig) (string, string, error) {
+					return "", "", errors.New("storage provider unavailable")
+				})
 			},
-			setup: func(t *testing.T, controller *Controller, fc ctrlclient.Client) {
-				// Register a test CSI driver in the storage registry
-				controller.storageRegistry.RegisterProvider("test-clone-csi-driver", &storages.MountProvider{})
-
-				// Create a PersistentVolume with CSI info
-				pv := &corev1.PersistentVolume{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "test-clone-csi-pv",
-					},
-					Spec: corev1.PersistentVolumeSpec{
-						PersistentVolumeSource: corev1.PersistentVolumeSource{
-							CSI: &corev1.CSIPersistentVolumeSource{
-								Driver:       "test-clone-csi-driver",
-								VolumeHandle: "test-clone-volume-handle",
-							},
-						},
-					},
-				}
-				err := fc.Create(t.Context(), pv)
-				require.NoError(t, err)
+			expectError: &web.ApiError{Code: http.StatusInternalServerError, Message: "storage provider unavailable"},
+		},
+		{
+			name:    "clone with csi mount without storage auth hook",
+			request: mountRequest("no-hook-pv"),
+			setup: func(t *testing.T) {
+				createTestCSIVolumes(t, controller, "no-hook-pv")
+				setStorageAuthHook(t, nil)
+			},
+			postCheck: func(t *testing.T, resp *models.Sandbox, controller *Controller) {
+				sbx := GetSandbox(t, resp.SandboxID, fc)
+				assert.NotContains(t, sbx.Annotations, v1alpha1.AnnotationStorageAuth)
+			},
+		},
+		{
+			name: "clone with csi mount success",
+			checkpointAnnotations: map[string]string{
+				v1alpha1.AnnotationStorageAuth:     "old-mount-scope",
+				v1alpha1.AnnotationCSIVolumeConfig: `[{"pvName":"missing-old-volume","mountPath":"/old"}]`,
+			},
+			request: mountRequest("test-clone-csi-pv"),
+			setup: func(t *testing.T) {
+				createTestCSIVolumes(t, controller, "test-clone-csi-pv")
+				setStorageAuthHook(t, func(_ context.Context, _ ctrlclient.Client, mounts []v1alpha1.CSIMountConfig) (string, string, error) {
+					assert.Equal(t, []v1alpha1.CSIMountConfig{{PvName: "test-clone-csi-pv", MountPath: "/mnt/data"}}, mounts)
+					return v1alpha1.AnnotationStorageAuth, "new-mount-scope", nil
+				})
+			},
+			postCheck: func(t *testing.T, resp *models.Sandbox, controller *Controller) {
+				sbx := GetSandbox(t, resp.SandboxID, fc)
+				assert.JSONEq(t, `[{"pvName":"test-clone-csi-pv","mountPath":"/mnt/data"}]`, sbx.Annotations[v1alpha1.AnnotationCSIVolumeConfig])
+				assert.Equal(t, "new-mount-scope", sbx.Annotations[v1alpha1.AnnotationStorageAuth])
+				assert.Equal(t, "new-mount-scope", resp.Metadata[v1alpha1.AnnotationStorageAuth])
+				filter := getListFilter(ListSandboxesRequest{Metadata: map[string]string{v1alpha1.AnnotationStorageAuth: "new-mount-scope"}})
+				assert.True(t, filter(sandboxcr.AsSandbox(sbx, getTestCache(controller))))
 			},
 		},
 		{
@@ -1503,15 +1501,9 @@ func TestCloneSandbox(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.setup != nil {
-				tt.setup(t, controller, fc)
+				tt.setup(t)
 			}
-			var cleanup func()
-			if tt.checkpointAnnotations != nil {
-				cleanup = CreateCheckpointAndTemplateWithAnnotations(t, controller, checkpointID, tt.checkpointAnnotations)
-			} else {
-				cleanup = CreateCheckpointAndTemplate(t, controller, checkpointID)
-			}
-			defer cleanup()
+			defer CreateCheckpointAndTemplateWithAnnotations(t, controller, checkpointID, tt.checkpointAnnotations)()
 
 			now := time.Now()
 			if tt.request.Metadata == nil {
@@ -1521,12 +1513,12 @@ func TestCloneSandbox(t *testing.T) {
 			resp, apiError := controller.CreateSandbox(NewRequest(t, nil, tt.request, nil, user))
 			if tt.expectError != nil {
 				require.NotNil(t, apiError)
-				if apiError != nil {
-					assert.Equal(t, tt.expectError.Code, apiError.Code)
-					assert.Contains(t, apiError.Message, tt.expectError.Message)
-				}
+				assert.Equal(t, tt.expectError.Code, apiError.Code)
+				assert.Contains(t, apiError.Message, tt.expectError.Message)
 			} else {
 				require.Nil(t, apiError)
+				require.Equal(t, http.StatusCreated, resp.Code)
+				require.NotNil(t, resp.Body)
 				defer func() {
 					_, deleteErr := controller.DeleteSandbox(NewRequest(t, nil, nil, map[string]string{
 						"sandboxID": resp.Body.SandboxID,
@@ -1575,61 +1567,9 @@ func TestCloneSandbox(t *testing.T) {
 }
 
 func TestCloneSandboxWithCSIMountFromCheckpointAnnotation(t *testing.T) {
-	controller, fc, teardown := Setup(t)
+	controller, _, teardown := Setup(t)
 	defer teardown()
-
-	// Create test runtime server for InitRuntime
-	runtimeOpts := testutils.TestRuntimeServerOptions{
-		RunCommandResult: runtime.RunCommandResult{
-			PID:    1,
-			Exited: true,
-		},
-		RunCommandImmediately: true,
-	}
-	server := testutils.NewTestRuntimeServer(runtimeOpts)
-	defer server.Close()
-
-	// Decorator: DefaultCreateSandbox - set sandbox ready after creation
-	origCreateSandbox := sandboxcr.DefaultCreateSandbox
-	t.Cleanup(func() { sandboxcr.DefaultCreateSandbox = origCreateSandbox })
-	sandboxcr.DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, client ctrlclient.Client) (*v1alpha1.Sandbox, error) {
-		// FakeClient does not set server-assigned fields.
-		if sbx.UID == "" {
-			sbx.UID = types.UID(uuid.NewString())
-		}
-		if sbx.Name == "" && sbx.GenerateName != "" {
-			sbx.Name = sbx.GenerateName + rand.String(5)
-		}
-		if sbx.Annotations == nil {
-			sbx.Annotations = map[string]string{}
-		}
-		sbx.Annotations[v1alpha1.AnnotationRuntimeURL] = server.URL
-		sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken] = runtime.AccessToken
-
-		created, err := origCreateSandbox(ctx, sbx, client)
-		if err != nil {
-			return nil, err
-		}
-		created.Status = v1alpha1.SandboxStatus{
-			Phase:              v1alpha1.SandboxRunning,
-			ObservedGeneration: created.Generation,
-			Conditions: []metav1.Condition{
-				{
-					Type:               string(v1alpha1.SandboxConditionReady),
-					Status:             metav1.ConditionTrue,
-					LastTransitionTime: metav1.Now(),
-					Reason:             "Ready",
-				},
-			},
-			PodInfo: v1alpha1.PodInfo{
-				PodIP: "1.2.3.4",
-			},
-		}
-		if err = client.Status().Update(ctx, created); err != nil {
-			return nil, err
-		}
-		return created, nil
-	}
+	setupCloneRuntime(t)
 
 	user := &models.CreatedTeamAPIKey{
 		ID:   keys.AdminKeyID,
@@ -1641,10 +1581,8 @@ func TestCloneSandboxWithCSIMountFromCheckpointAnnotation(t *testing.T) {
 		name                  string
 		checkpointID          string
 		checkpointAnnotations map[string]string
-		request               models.NewSandboxRequest
-		expectError           *web.ApiError
-		setup                 func(t *testing.T, controller *Controller, c ctrlclient.Client)
-		postCheck             func(t *testing.T, resp *models.Sandbox, controller *Controller)
+		wantError             string
+		volumes               []string
 	}{
 		{
 			name:         "clone fail with csi mount config from checkpoint annotation - driver not supported in sandbox",
@@ -1652,29 +1590,8 @@ func TestCloneSandboxWithCSIMountFromCheckpointAnnotation(t *testing.T) {
 			checkpointAnnotations: map[string]string{
 				models.ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"pv-nas-001","mountPath":"/data","subPath":"subdir","readOnly":true}]`,
 			},
-			request: models.NewSandboxRequest{
-				Timeout: 300,
-			},
-			setup: func(t *testing.T, controller *Controller, c ctrlclient.Client) {
-				controller.storageRegistry.RegisterProvider("test-csi-driver-from-cp", &storages.MountProvider{})
-				pv := &corev1.PersistentVolume{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "pv-nas-001",
-					},
-					Spec: corev1.PersistentVolumeSpec{
-						PersistentVolumeSource: corev1.PersistentVolumeSource{
-							CSI: &corev1.CSIPersistentVolumeSource{
-								Driver:       "test-csi-driver-from-cp",
-								VolumeHandle: "test-volume-handle-001",
-							},
-						},
-					},
-				}
-				require.NoError(t, c.Create(t.Context(), pv))
-			},
-			expectError: &web.ApiError{
-				Message: "not supported in current environment",
-			},
+			volumes:   []string{"pv-nas-001"},
+			wantError: "not supported in current environment",
 		},
 		{
 			name:         "clone fail with multiple csi mount configs from checkpoint annotation - driver not supported in sandbox",
@@ -1682,31 +1599,8 @@ func TestCloneSandboxWithCSIMountFromCheckpointAnnotation(t *testing.T) {
 			checkpointAnnotations: map[string]string{
 				models.ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"pv-multi-1","mountPath":"/data1"},{"pvName":"pv-multi-2","mountPath":"/data2","readOnly":true}]`,
 			},
-			request: models.NewSandboxRequest{
-				Timeout: 300,
-			},
-			setup: func(t *testing.T, controller *Controller, c ctrlclient.Client) {
-				controller.storageRegistry.RegisterProvider("test-multi-driver", &storages.MountProvider{})
-				for _, pvName := range []string{"pv-multi-1", "pv-multi-2"} {
-					pv := &corev1.PersistentVolume{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: pvName,
-						},
-						Spec: corev1.PersistentVolumeSpec{
-							PersistentVolumeSource: corev1.PersistentVolumeSource{
-								CSI: &corev1.CSIPersistentVolumeSource{
-									Driver:       "test-multi-driver",
-									VolumeHandle: pvName + "-handle",
-								},
-							},
-						},
-					}
-					require.NoError(t, c.Create(t.Context(), pv))
-				}
-			},
-			expectError: &web.ApiError{
-				Message: "not supported in current environment",
-			},
+			volumes:   []string{"pv-multi-1", "pv-multi-2"},
+			wantError: "not supported in current environment",
 		},
 		{
 			name:         "clone fail with invalid csi mount json in checkpoint annotation",
@@ -1714,12 +1608,7 @@ func TestCloneSandboxWithCSIMountFromCheckpointAnnotation(t *testing.T) {
 			checkpointAnnotations: map[string]string{
 				models.ExtensionKeyClaimWithCSIMount_MountConfig: "not-valid-json",
 			},
-			request: models.NewSandboxRequest{
-				Timeout: 300,
-			},
-			expectError: &web.ApiError{
-				Message: "failed to parse csi mount config from annotation",
-			},
+			wantError: "failed to parse csi mount config from annotation",
 		},
 		{
 			name:         "clone success with no csi mount annotation in checkpoint",
@@ -1727,39 +1616,27 @@ func TestCloneSandboxWithCSIMountFromCheckpointAnnotation(t *testing.T) {
 			checkpointAnnotations: map[string]string{
 				"some-other-annotation": "value",
 			},
-			request: models.NewSandboxRequest{
-				Timeout: 300,
-			},
 		},
 		{
 			name:                  "clone success with empty checkpoint annotations",
 			checkpointID:          "cp-empty-annotations",
 			checkpointAnnotations: nil,
-			request: models.NewSandboxRequest{
-				Timeout: 300,
-			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.setup != nil {
-				tt.setup(t, controller, fc)
+			if len(tt.volumes) > 0 {
+				createTestCSIVolumes(t, controller, tt.volumes...)
 			}
-			tt.request.TemplateID = tt.checkpointID
+			request := models.NewSandboxRequest{TemplateID: tt.checkpointID, Timeout: 300}
 			cleanup := CreateCheckpointAndTemplateWithAnnotations(t, controller, tt.checkpointID, tt.checkpointAnnotations)
 			defer cleanup()
 
-			if tt.request.Metadata == nil {
-				tt.request.Metadata = make(map[string]string)
-			}
-
-			resp, apiError := controller.CreateSandbox(NewRequest(t, nil, tt.request, nil, user))
-			if tt.expectError != nil {
+			resp, apiError := controller.CreateSandbox(NewRequest(t, nil, request, nil, user))
+			if tt.wantError != "" {
 				require.NotNil(t, apiError)
-				if apiError != nil {
-					assert.Contains(t, apiError.Message, tt.expectError.Message)
-				}
+				assert.Contains(t, apiError.Message, tt.wantError)
 			} else {
 				require.Nil(t, apiError)
 				defer func() {
@@ -1772,10 +1649,6 @@ func TestCloneSandboxWithCSIMountFromCheckpointAnnotation(t *testing.T) {
 				assert.NotEmpty(t, sbx.SandboxID)
 				assert.True(t, strings.HasPrefix(sbx.SandboxID, Namespace+"--"))
 				assert.Equal(t, models.SandboxStateRunning, sbx.State)
-
-				if tt.postCheck != nil {
-					tt.postCheck(t, sbx, controller)
-				}
 			}
 		})
 	}
@@ -2530,7 +2403,7 @@ func TestReservedFailedProvisioningSandboxKeepsNotFound(t *testing.T) {
 	UpdateSandboxWhen(t, fc, sandboxID, Immediately, DoSetSandboxStatus(v1alpha1.SandboxRunning, "", metav1.ConditionFalse))
 	// The retention label only takes effect once the informer observes it.
 	require.Eventually(t, func() bool {
-		observed, err := controller.cache.GetClaimedSandbox(t.Context(), cache.GetClaimedSandboxOptions{SandboxID: sandboxID})
+		observed, err := getTestCache(controller).GetClaimedSandbox(t.Context(), cache.GetClaimedSandboxOptions{SandboxID: sandboxID})
 		return err == nil && observed.Labels[v1alpha1.LabelSandboxReservedFailed] == v1alpha1.True
 	}, time.Second, 10*time.Millisecond)
 
@@ -3207,7 +3080,7 @@ func TestSandboxLookupIdentityFault(t *testing.T) {
 					require.NoError(t, fc.Update(t.Context(), candidate))
 				}
 				require.Eventually(t, func() bool {
-					_, err := controller.cache.GetClaimedSandbox(t.Context(), cache.GetClaimedSandboxOptions{Namespace: "default", SandboxID: sandboxID})
+					_, err := getTestCache(controller).GetClaimedSandbox(t.Context(), cache.GetClaimedSandboxOptions{Namespace: "default", SandboxID: sandboxID})
 					return errors.Is(err, cache.ErrSandboxIDAmbiguous)
 				}, time.Second, 10*time.Millisecond)
 			}
