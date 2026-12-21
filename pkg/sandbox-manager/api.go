@@ -167,7 +167,6 @@ func (m *SandboxManager) ClaimSandbox(ctx context.Context, opts ClaimSandboxOpti
 		incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
 		return nil, err
 	}
-	view := m.wrapSandboxView(sandbox)
 
 	// Success: Record metrics
 	incClaimRequestResult(sandbox.GetGroup(), metricResultSuccess)
@@ -181,7 +180,7 @@ func (m *SandboxManager) ClaimSandbox(ctx context.Context, opts ClaimSandboxOpti
 	if err = m.syncRoute(ctx, sandbox); err != nil {
 		log.Error(err, "failed to sync route with peers after claim")
 	}
-	return view, nil
+	return m.wrapSandboxView(sandbox), nil
 }
 
 func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (_ *SandboxView, err error) {
@@ -209,7 +208,6 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 		sandboxCloneTotal.WithLabelValues(infraOpts.Namespace, metricResultFailure).Inc()
 		return nil, err
 	}
-	view := m.wrapSandboxView(sandbox)
 
 	// Clone-specific metrics
 	sandboxCloneDuration.WithLabelValues(sandbox.GetGroup()).Observe(cloneMetrics.Total.Seconds())
@@ -221,7 +219,7 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 	if err = m.syncRoute(ctx, sandbox); err != nil {
 		log.Error(err, "failed to sync route with peers after clone")
 	}
-	return view, nil
+	return m.wrapSandboxView(sandbox), nil
 }
 
 // Install the policy before capturing a view: installation can refresh the bound
