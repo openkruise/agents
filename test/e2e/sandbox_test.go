@@ -681,6 +681,47 @@ var _ = Describe("Sandbox", func() {
 			Expect(sandbox.Status.ReclaimCount).To(Equal(int32(1)))
 		})
 
+		DescribeTable("preserves a drifted donor when the policy requires replacement", func(policy agentsv1alpha1.SandboxUpgradePolicyType) {
+			pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
+			donor, warm := waitForReclaimDonor(ctx, pool, "")
+			sandbox.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: policy}
+			sandbox.Spec.Template.Spec.Containers[0].Image = updateImage
+			resume()
+			replacement := waitForBoundSandboxPod(ctx, sandbox)
+			Expect(replacement.UID).NotTo(Equal(warm.UID))
+			Expect(replacement.Spec.Containers[0].Image).To(Equal(updateImage))
+			Expect(sandbox.Status.ReclaimCount).To(BeZero())
+			Expect(waitForBoundSandboxPod(ctx, donor).UID).To(Equal(warm.UID))
+			Expect(donor.Annotations).NotTo(HaveKey(agentsv1alpha1.AnnotationLock))
+		},
+			Entry("Recreate", agentsv1alpha1.SandboxUpgradePolicyRecreate),
+			Entry("CheckpointRestore", agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore),
+		)
+
+		It("falls back to a cold Pod after an infeasible resize without consuming more stock", func() {
+			// Keep the QoS class Burstable so the resize reaches the API server or kubelet.
+			sandbox.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}
+			pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
+			donor, warm := waitForReclaimDonor(ctx, pool, "")
+			sandbox.Spec.Template.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("999")
+			resume()
+			waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionResumed, metav1.ConditionFalse,
+				agentsv1alpha1.SandboxResumeReasonReclaimColdStart)
+			waitForSandboxResourceDeletion(ctx, warm)
+			// The deliberately oversized cold Pod cannot schedule on the test cluster.
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sandbox), sandbox)).To(Succeed())
+				g.Expect(sandbox.Status.PodInfo.Name).To(Equal(sandbox.Name))
+				g.Expect(sandbox.Status.ReclaimCount).To(BeZero())
+				cold := &corev1.Pod{}
+				g.Expect(k8sClient.Get(ctx, sandboxPodKey(sandbox), cold)).To(Succeed())
+				g.Expect(metav1.IsControlledBy(cold, sandbox)).To(BeTrue())
+				g.Expect(cold.Spec.Containers[0].Resources.Requests.Cpu().String()).To(Equal("999"))
+			}, time.Minute, time.Second).Should(Succeed())
+			_, next := waitForReclaimDonor(ctx, pool, donor.UID)
+			Expect(next.UID).NotTo(Equal(warm.UID))
+		})
+
 		It("protects an adopted Pod and cold-starts a Sandbox whose name it occupies", func() {
 			adopted := adopt()
 			occupant := &agentsv1alpha1.Sandbox{

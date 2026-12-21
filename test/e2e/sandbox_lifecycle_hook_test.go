@@ -266,7 +266,7 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 		Expect(cond.Reason).To(Equal(agentsv1alpha1.SandboxLifecycleHookReasonSucceeded))
 	})
 
-	It("should resume by adopting a warm Pod and run postResume on that Pod", func() {
+	DescribeTable("Reclaim runs postResume on the delivered Pod", func(changeImage bool) {
 		const marker = "/tmp/reclaim-post-resume"
 		sandbox := newHookSandbox("", "echo reclaim-ready > "+marker)
 		pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
@@ -274,8 +274,18 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 		donor, donorPod := waitForReclaimDonor(ctx, pool, "")
 
 		By("Resuming on the already running donor Pod")
-		setPaused(sandbox, false)
+		if changeImage {
+			sandbox.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate}
+			sandbox.Spec.Template.Spec.Containers[0].Image = "centos:8"
+		}
+		sandbox.Spec.Paused = false
+		Expect(updateSandboxSpec(ctx, sandbox)).To(Succeed())
 		adopted := waitForBoundSandboxPod(ctx, sandbox)
+		if changeImage {
+			Expect(adopted.Status.ContainerStatuses).To(ContainElement(And(
+				HaveField("Name", "test-container"), HaveField("Image", ContainSubstring("centos:8")),
+			)))
+		}
 		Expect(sandbox.UID).To(Equal(sandboxUID))
 		Expect(adopted.Name).To(Equal(donorPod.Name))
 		Expect(adopted.Name).NotTo(Equal(sandbox.Name))
@@ -295,7 +305,10 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 		waitForSandboxResourceDeletion(ctx, donor)
 		_, replenished := waitForReclaimDonor(ctx, pool, donor.UID)
 		Expect(replenished.UID).NotTo(Equal(adopted.UID))
-	})
+	},
+		Entry("with the original image", false),
+		Entry("after updating the donor image in place", true),
+	)
 
 	It("should publish Ready after a failed postResume (completion-gated, not success-gated)", func() {
 		sandbox := newHookSandbox("", "exit 1")

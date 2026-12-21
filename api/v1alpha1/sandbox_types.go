@@ -962,6 +962,8 @@ const (
 	SandboxResumeReasonReclaimNoStock = "ReclaimNoStock"
 	// SandboxResumeReasonReclaimFailed marks a resume whose adoption failed for a non-stock reason.
 	SandboxResumeReasonReclaimFailed = "ReclaimFailed"
+	// SandboxResumeReasonReclaimColdStart skips further pool picks after an adopted Pod cannot be delivered.
+	SandboxResumeReasonReclaimColdStart = "ReclaimColdStart"
 	// SandboxResumeReasonReclaimTimeout marks a cold start after the pool wait expired.
 	SandboxResumeReasonReclaimTimeout = "ReclaimTimeout"
 	// SandboxResumeReasonReclaimDrift marks a successful adoption from a donor Pod
