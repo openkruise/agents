@@ -162,6 +162,19 @@ func LockReclaimDonor(ctx context.Context, cli client.Client, donor *v1alpha1.Sa
 	return nil
 }
 
+// UnlockReclaimDonor reverses LockReclaimDonor after the caller verifies Pod ownership.
+// It returns false without an error if the donor was already deleted.
+func UnlockReclaimDonor(ctx context.Context, cli client.Client, donor *v1alpha1.Sandbox) (bool, error) {
+	delete(donor.Annotations, v1alpha1.AnnotationLock)
+	delete(donor.Annotations, v1alpha1.AnnotationOwner)
+	delete(donor.Annotations, v1alpha1.AnnotationReclaimDonorOf)
+	err := cli.Update(ctx, donor)
+	if client.IgnoreNotFound(err) != nil {
+		return false, fmt.Errorf("release reclaim donor %s: %w", klog.KObj(donor), err)
+	}
+	return err == nil, nil
+}
+
 // checkReclaimCandidate returns a non-empty rejection reason when the donor cannot
 // be adopted. A returned error is always a real API failure, never a rejection, so
 // the caller keeps scanning candidates only for the former.
@@ -204,7 +217,7 @@ func ReclaimDonorRejection(donor, receiver *v1alpha1.Sandbox) string {
 	}
 	pool := receiver.Labels[v1alpha1.LabelSandboxPool]
 	owner := metav1.GetControllerOfNoCopy(donor)
-	if pool == "" || donor.Labels[v1alpha1.LabelSandboxPool] != pool || owner == nil || owner.Name != pool {
+	if donor.Labels[v1alpha1.LabelSandboxPool] != pool || owner == nil || owner.Name != pool {
 		return ReclaimRejectNotAvailable
 	}
 	if utils.SandboxHasPVCVolumes(donor) {
