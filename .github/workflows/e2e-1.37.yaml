@@ -27,7 +27,7 @@ concurrency:
 
 env:
   # Common versions
-  GO_VERSION: '1.26'
+  GO_VERSION: '1.26.12'
   # kind < v0.33.0 renders its kubeadm config from the v1beta3 template, which
   # Kubernetes 1.37's kubeadm no longer decodes. v0.33.0 is also the first
   # release that pre-builds the v1.37.0 node image.
