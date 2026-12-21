@@ -405,6 +405,12 @@ func (r *commonControl) resumePod(ctx context.Context, args EnsureFuncArgs) erro
 			createArgs.CheckpointID = resume.CheckpointID
 			createArgs.RestoreNodeName = resume.RestoreNodeName
 			createArgs.SharedCheckpoint = resume.SharedCheckpoint
+			if createArgs.SharedCheckpoint != nil {
+				// The restore claim is recorded under the pod's name before
+				// Create, so that name has to be known up front. A generated
+				// name only exists after Create returns.
+				createArgs.GenerateName = ""
+			}
 		}
 		_, err := r.podControl.CreatePod(ctx, createArgs)
 		return err

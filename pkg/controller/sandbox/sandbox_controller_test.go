@@ -10649,6 +10649,9 @@ func TestReconcile_ReleasesCheckpointsInUse(t *testing.T) {
 				rateLimiter:             rl,
 				metricsCleanup:          &fakeEnqueuer{},
 				releaseCheckpointsInUse: !tt.disabled,
+				// The release path confirms the pod is gone against the API
+				// server; the fake client stands in for that reader here.
+				apiReader: fakeClient,
 			}
 			key := utils.GetControllerKey(newSandbox())
 			core.ScaleExpectation.DeleteExpectations(key)
