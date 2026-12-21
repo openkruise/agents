@@ -19,6 +19,7 @@ package claim
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 
@@ -45,33 +46,26 @@ func reclaimTestClient(t *testing.T, objects ...client.Object) client.WithWatch 
 		WithStatusSubresource(&v1alpha1.Sandbox{}).Build()
 }
 
-func availableDonor(runtimes []v1alpha1.RuntimeConfig) (*v1alpha1.Sandbox, *corev1.Pod) {
-	pool := &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool-a", UID: "sbs-uid"}}
-	donor := &v1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "donor", Namespace: "default", UID: "donor-uid",
-			CreationTimestamp: metav1.Now(),
-			Labels:            map[string]string{v1alpha1.LabelSandboxPool: pool.Name},
-			OwnerReferences:   []metav1.OwnerReference{*metav1.NewControllerRef(pool, v1alpha1.SandboxSetControllerKind)},
-		},
-		Spec: v1alpha1.SandboxSpec{Runtimes: runtimes},
-		Status: v1alpha1.SandboxStatus{
-			Phase:   v1alpha1.SandboxRunning,
-			PodInfo: v1alpha1.PodInfo{Name: "donor-pod", PodIP: "10.0.0.1"},
-			Conditions: []metav1.Condition{{
-				Type: string(v1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue,
-				Reason: "Ready", LastTransitionTime: metav1.Now(),
-			}},
-		},
-	}
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: donor.Status.PodInfo.Name, Namespace: donor.Namespace,
-			Labels:          map[string]string{v1alpha1.PodLabelTemplateHash: "donor-revision"},
-			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(donor, v1alpha1.SandboxControllerKind)},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+func reclaimCandidate(receiver *v1alpha1.Sandbox) (*v1alpha1.Sandbox, *corev1.Pod) {
+	pool := &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: receiver.Labels[v1alpha1.LabelSandboxPool], UID: "sbs-uid"}}
+	donor := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+		Name: "donor", Namespace: receiver.Namespace, UID: "donor-uid", CreationTimestamp: metav1.Now(),
+		Labels:          map[string]string{v1alpha1.LabelSandboxPool: pool.Name},
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, v1alpha1.SandboxSetControllerKind)},
+	}}
+	donor.Spec.Runtimes = slices.Clone(receiver.Spec.Runtimes)
+	donor.Status.Phase = v1alpha1.SandboxRunning
+	donor.Status.PodInfo = v1alpha1.PodInfo{Name: "donor-pod", PodIP: "10.0.0.1"}
+	donor.Status.Conditions = []metav1.Condition{{
+		Type: string(v1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue,
+		Reason: "Ready", LastTransitionTime: metav1.Now(),
+	}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: donor.Status.PodInfo.Name, Namespace: donor.Namespace,
+		Labels:          map[string]string{v1alpha1.PodLabelTemplateHash: "donor-revision"},
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(donor, v1alpha1.SandboxControllerKind)},
+	}}
+	pod.Status.Phase = corev1.PodRunning
 	return donor, pod
 }
 
@@ -88,7 +82,7 @@ func reclaimReceiver() *v1alpha1.Sandbox {
 func TestPickForReclaim(t *testing.T) {
 	t.Run("locks the donor and returns its pod", func(t *testing.T) {
 		receiver := reclaimReceiver()
-		donor, pod := availableDonor(receiver.Spec.Runtimes)
+		donor, pod := reclaimCandidate(receiver)
 		cli := reclaimTestClient(t, donor, pod)
 		pickCache := &sync.Map{}
 		prepared := false
@@ -117,7 +111,7 @@ func TestPickForReclaim(t *testing.T) {
 
 	t.Run("cancellation during selection is not a stock shortage", func(t *testing.T) {
 		receiver := reclaimReceiver()
-		donor, pod := availableDonor(receiver.Spec.Runtimes)
+		donor, pod := reclaimCandidate(receiver)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		cli := interceptor.NewClient(reclaimTestClient(t, donor, pod), interceptor.Funcs{
@@ -133,27 +127,23 @@ func TestPickForReclaim(t *testing.T) {
 }
 
 func TestRuntimeConfigsEqual(t *testing.T) {
-	tests := []struct {
+	csi := []v1alpha1.RuntimeConfig{{Name: "csi"}}
+	both := []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
+	proxy := []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "traffic-proxy"}}
+	for _, tt := range []struct {
 		name string
 		a, b []v1alpha1.RuntimeConfig
 		want bool
 	}{
 		{"both empty", nil, nil, true},
-		{"same order", []v1alpha1.RuntimeConfig{{Name: "csi"}}, []v1alpha1.RuntimeConfig{{Name: "csi"}}, true},
-		{"different order", []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}},
-			[]v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "csi"}}, true},
-		{"missing sidecar", []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}},
-			[]v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}, false},
-		{"extra sidecar", []v1alpha1.RuntimeConfig{{Name: "csi"}},
-			[]v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "traffic-proxy"}}, false},
-		{"same size different name", []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}},
-			[]v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "traffic-proxy"}}, false},
-	}
-	for _, tt := range tests {
+		{"same order", csi, csi, true},
+		{"different order", both, []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "csi"}}, true},
+		{"missing sidecar", both, both[1:], false},
+		{"extra sidecar", csi, proxy, false},
+		{"same size different name", both, proxy, false},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := runtimeConfigsEqual(tt.a, tt.b); got != tt.want {
-				t.Errorf("runtimeConfigsEqual() = %v, want %v", got, tt.want)
-			}
+			require.Equal(t, tt.want, runtimeConfigsEqual(tt.a, tt.b))
 		})
 	}
 }
@@ -226,7 +216,7 @@ func TestCheckReclaimCandidate(t *testing.T) {
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			donor, pod := availableDonor(opts.Receiver.Spec.Runtimes)
+			donor, pod := reclaimCandidate(opts.Receiver)
 			tt.change(donor, pod)
 			cli := reclaimTestClient(t, donor, pod)
 			reason, err := checkReclaimCandidate(t.Context(), cli, opts, donor)
@@ -280,7 +270,7 @@ func TestPickForReclaim_APIFailures(t *testing.T) {
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			donor, pod := availableDonor(opts.Receiver.Spec.Runtimes)
+			donor, pod := reclaimCandidate(opts.Receiver)
 			base := reclaimTestClient(t, donor, pod)
 			pickCache := &sync.Map{}
 			_, err := PickForReclaim(t.Context(), opts, pickCache, interceptor.NewClient(base, tt.fail))

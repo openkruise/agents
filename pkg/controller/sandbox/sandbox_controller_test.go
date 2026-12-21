@@ -893,25 +893,31 @@ func newReclaimReconciler(t *testing.T, box *agentsv1alpha1.Sandbox, funcs inter
 	}
 }
 
+func reclaimTestSandbox(name string) *agentsv1alpha1.Sandbox {
+	return &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Namespace: "default", UID: types.UID(name + "-uid"),
+	}}
+}
+
+func reclaimTestPod(owner *agentsv1alpha1.Sandbox, name string) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Namespace: owner.Namespace, UID: "pod-uid",
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(owner, agentsv1alpha1.SandboxControllerKind)},
+	}}
+}
+
+func reclaimTestTemplate() *corev1.PodTemplateSpec {
+	return &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox"}}}}
+}
+
 func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 	for _, hideConflictFromCache := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cache miss=%t", hideConflictFromCache), func(t *testing.T) {
 			ctx := t.Context()
-			box := &agentsv1alpha1.Sandbox{
-				ObjectMeta: metav1.ObjectMeta{Name: "cold-start", Namespace: "default", UID: "cold-start-uid"},
-				Spec: agentsv1alpha1.SandboxSpec{EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-					Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-						Containers: []corev1.Container{{Name: "main", Image: "busybox"}},
-					}},
-				}},
-			}
-			recipient := &agentsv1alpha1.Sandbox{
-				ObjectMeta: metav1.ObjectMeta{Name: "recipient", Namespace: box.Namespace, UID: "recipient-uid"},
-			}
-			conflictingPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-				Name: box.Name, Namespace: box.Namespace,
-				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(recipient, agentsv1alpha1.SandboxControllerKind)},
-			}}
+			box := reclaimTestSandbox("cold-start")
+			box.Spec.Template = reclaimTestTemplate()
+			recipient := reclaimTestSandbox("recipient")
+			conflictingPod := reclaimTestPod(recipient, box.Name)
 			key := client.ObjectKeyFromObject(box)
 			req := ctrl.Request{NamespacedName: key}
 			reconciler := newReclaimReconciler(t, box, interceptor.Funcs{
@@ -923,17 +929,16 @@ func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 				},
 			}, recipient, conflictingPod)
 
+			stored := &agentsv1alpha1.Sandbox{}
 			if hideConflictFromCache {
 				_, err := reconciler.Reconcile(ctx, req)
 				require.ErrorContains(t, err, "read existing Pod")
-				stored := &agentsv1alpha1.Sandbox{}
 				require.NoError(t, reconciler.Get(ctx, key, stored))
 				require.Empty(t, stored.Status.PodInfo.Name)
 				hideConflictFromCache = false
 			}
 			_, err := reconciler.Reconcile(ctx, req)
 			require.NoError(t, err)
-			stored := &agentsv1alpha1.Sandbox{}
 			require.NoError(t, reconciler.Get(ctx, key, stored))
 			fallback := "sbx-" + string(box.UID)
 			require.Equal(t, fallback, stored.Status.PodInfo.Name)
@@ -968,14 +973,9 @@ func TestReconcile_ReclaimDonorLock(t *testing.T) {
 		{name: "standalone sandbox", standalone: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			donor := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-				Name: "donor", Namespace: "default", UID: "donor-uid",
-				Annotations: map[string]string{
-					agentsv1alpha1.AnnotationLock:           "receiver-uid",
-					agentsv1alpha1.AnnotationOwner:          "receiver",
-					agentsv1alpha1.AnnotationReclaimDonorOf: "receiver",
-				},
-			}}
+			donor := reclaimTestSandbox("donor")
+			utils.LockSandbox(donor, "receiver-uid", "receiver")
+			donor.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf] = "receiver"
 			if !tt.standalone {
 				pool := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool", UID: "pool-uid"}}
 				donor.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(pool, agentsv1alpha1.SandboxSetControllerKind)}
@@ -984,16 +984,10 @@ func TestReconcile_ReclaimDonorLock(t *testing.T) {
 				donor.Labels = map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True}
 				utils.LockSandbox(donor, "claim-lock", "user-a")
 			}
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-				Name: donor.Name, Namespace: donor.Namespace, UID: "pod-uid",
-				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(donor, agentsv1alpha1.SandboxControllerKind)},
-			}}
-			reconciler := newReclaimReconciler(t, donor, interceptor.Funcs{}, pod)
+			reconciler := newReclaimReconciler(t, donor, interceptor.Funcs{}, reclaimTestPod(donor, donor.Name))
 			if tt.active {
-				receiver := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-					Name: "receiver", Namespace: donor.Namespace, UID: "receiver-uid",
-					Annotations: map[string]string{agentsv1alpha1.AnnotationReclaimAdoptedFrom: `{"donorName":"donor","donorUID":"donor-uid","podName":"donor","podUID":"pod-uid"}`},
-				}}
+				receiver := reclaimTestSandbox("receiver")
+				receiver.Annotations = map[string]string{agentsv1alpha1.AnnotationReclaimAdoptedFrom: `{"donorName":"donor","donorUID":"donor-uid","podName":"donor","podUID":"pod-uid"}`}
 				require.NoError(t, reconciler.Create(t.Context(), receiver))
 			}
 
@@ -1017,29 +1011,13 @@ func TestReconcile_ReclaimDonorLock(t *testing.T) {
 }
 
 func TestReclaimPausedSandboxPreservesForeignPod(t *testing.T) {
-	receiver := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "default", Name: "receiver", UID: "receiver-uid",
-			Annotations: map[string]string{agentsv1alpha1.SandboxHashImmutablePart: "existing"},
-		},
-		Spec: agentsv1alpha1.SandboxSpec{
-			Paused:        true,
-			PauseStrategy: &agentsv1alpha1.PauseStrategy{Type: agentsv1alpha1.PauseStrategyReclaim},
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "main", Image: "busybox"}},
-			}}},
-		},
-		Status: agentsv1alpha1.SandboxStatus{
-			Phase:      agentsv1alpha1.SandboxPaused,
-			PodInfo:    agentsv1alpha1.PodInfo{Name: "donor", PodUID: "old-pod"},
-			Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue}},
-		},
-	}
-	newOwner := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "donor", UID: "new-owner-uid"}}
-	newPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Namespace: "default", Name: "donor", UID: "new-pod",
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(newOwner, agentsv1alpha1.SandboxControllerKind)},
-	}}
+	receiver := pausedReclaimSandbox()
+	receiver.Spec.Paused = true
+	receiver.Annotations = map[string]string{agentsv1alpha1.SandboxHashImmutablePart: "existing"}
+	receiver.Status.PodInfo = agentsv1alpha1.PodInfo{Name: "donor", PodUID: "old-pod"}
+	newOwner := reclaimTestSandbox("donor")
+	newOwner.UID = "new-owner-uid"
+	newPod := reclaimTestPod(newOwner, newOwner.Name)
 	reconciler := newReclaimReconciler(t, receiver, interceptor.Funcs{}, newOwner, newPod)
 	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(receiver)})
 	require.NoError(t, err)
@@ -1051,35 +1029,21 @@ func TestReclaimTerminationDeletesTransferredPodBeforeStatusWrite(t *testing.T) 
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "service", UID: "service-uid"},
 	}
 	now := metav1.Now()
-	receiver := &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "default", Name: "receiver", UID: "receiver-uid",
-			DeletionTimestamp: &now,
-			Finalizers:        []string{core.SandboxFinalizer, sessionbinding.SessionRetentionFinalizer},
-			OwnerReferences:   []metav1.OwnerReference{*metav1.NewControllerRef(service, agentsv1alpha1.GroupVersion.WithKind("SessionService"))},
-			Labels:            map[string]string{sessionbinding.SessionServiceUIDLabel: string(service.UID)},
-			Annotations: map[string]string{
-				agentsv1alpha1.AnnotationReclaimAdoptedFrom: `{"donorName":"donor","donorUID":"donor-uid","podName":"adopted","podUID":"pod-uid"}`,
-			},
-		},
-		Spec: agentsv1alpha1.SandboxSpec{
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "main", Image: "busybox"}},
-			}}},
-		},
-		Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxResuming},
+	receiver := reclaimTestSandbox("receiver")
+	receiver.DeletionTimestamp = &now
+	receiver.Finalizers = []string{core.SandboxFinalizer, sessionbinding.SessionRetentionFinalizer}
+	receiver.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(service, agentsv1alpha1.GroupVersion.WithKind("SessionService"))}
+	receiver.Labels = map[string]string{sessionbinding.SessionServiceUIDLabel: string(service.UID)}
+	receiver.Annotations = map[string]string{
+		agentsv1alpha1.AnnotationReclaimAdoptedFrom: `{"donorName":"donor","donorUID":"donor-uid","podName":"adopted","podUID":"pod-uid"}`,
 	}
-	donor := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-		Namespace: "default", Name: "donor", UID: "donor-uid",
-		Annotations: map[string]string{
-			agentsv1alpha1.AnnotationReclaimDonorOf: receiver.Name,
-			agentsv1alpha1.AnnotationLock:           string(receiver.UID),
-		},
-	}}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Namespace: "default", Name: "adopted", UID: "pod-uid", ResourceVersion: "2",
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(receiver, agentsv1alpha1.SandboxControllerKind)},
-	}}
+	receiver.Spec.Template = reclaimTestTemplate()
+	receiver.Status.Phase = agentsv1alpha1.SandboxResuming
+	donor := reclaimTestSandbox("donor")
+	utils.LockSandbox(donor, string(receiver.UID), receiver.Name)
+	donor.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf] = receiver.Name
+	pod := reclaimTestPod(receiver, "adopted")
+	pod.ResourceVersion = "2"
 	deleteErr := fmt.Errorf("injected Pod deletion failure")
 	failDelete := true
 	staleOwner := true
@@ -1127,24 +1091,15 @@ func TestReclaimTerminationDeletesTransferredPodBeforeStatusWrite(t *testing.T) 
 }
 
 func pausedReclaimSandbox() *agentsv1alpha1.Sandbox {
-	return &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "reclaim-empty-pool", Namespace: "default", UID: "reclaim-empty-pool-uid",
-			Labels: map[string]string{agentsv1alpha1.LabelSandboxPool: "pool-a"},
-		},
-		Spec: agentsv1alpha1.SandboxSpec{
-			PauseStrategy: &agentsv1alpha1.PauseStrategy{Type: agentsv1alpha1.PauseStrategyReclaim},
-			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-				Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox"}}}},
-			},
-		},
-		Status: agentsv1alpha1.SandboxStatus{
-			Phase: agentsv1alpha1.SandboxPaused,
-			Conditions: []metav1.Condition{{
-				Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue,
-			}},
-		},
-	}
+	box := reclaimTestSandbox("receiver")
+	box.Labels = map[string]string{agentsv1alpha1.LabelSandboxPool: "pool-a"}
+	box.Spec.PauseStrategy = &agentsv1alpha1.PauseStrategy{Type: agentsv1alpha1.PauseStrategyReclaim}
+	box.Spec.Template = reclaimTestTemplate()
+	box.Status.Phase = agentsv1alpha1.SandboxPaused
+	box.Status.Conditions = []metav1.Condition{{
+		Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue,
+	}}
+	return box
 }
 
 func TestReconcile_RecoversColdPodAfterFailedBindingWrite(t *testing.T) {

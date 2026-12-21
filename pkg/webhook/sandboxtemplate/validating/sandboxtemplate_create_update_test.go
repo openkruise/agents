@@ -72,12 +72,23 @@ func TestSandboxTemplateValidatingHandler_Handle(t *testing.T) {
 	err := v1alpha1.AddToScheme(scheme.Scheme)
 	require.NoError(t, err)
 
-	claimTemplate := minimalPodTemplate()
-	claimTemplate.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "data-vol", MountPath: "/data"}}
-	directPVC := claimTemplate.DeepCopy()
-	directPVC.Spec.Volumes = []corev1.Volume{{
-		Name: "data-vol",
-		VolumeSource: corev1.VolumeSource{
+	withClaim := &v1alpha1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-sbt", Namespace: "default"},
+		Spec: v1alpha1.SandboxTemplateSpec{
+			Template: minimalPodTemplate(),
+			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{
+				ObjectMeta: metav1.ObjectMeta{Name: "data-vol"},
+				Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}},
+			}},
+		},
+	}
+	withClaim.Spec.Template.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "data-vol", MountPath: "/data"}}
+	reclaimWithClaim := withClaim.DeepCopy()
+	reclaimWithClaim.Spec.PauseStrategy = &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyReclaim}
+	reclaimWithPVC := reclaimWithClaim.DeepCopy()
+	reclaimWithPVC.Spec.VolumeClaimTemplates = nil
+	reclaimWithPVC.Spec.Template.Spec.Volumes = []corev1.Volume{{
+		Name: "data-vol", VolumeSource: corev1.VolumeSource{
 			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "existing-data"},
 		},
 	}}
@@ -152,92 +163,21 @@ func TestSandboxTemplateValidatingHandler_Handle(t *testing.T) {
 			errorMessage: "subdomain must consist of lower case alphanumeric characters, '-' or '.'",
 		},
 		{
-			name: "Valid SandboxTemplate With VolumeClaimTemplate",
-			sandboxTemplate: &v1alpha1.SandboxTemplate{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-sbt",
-					Namespace: "default",
-				},
-				Spec: v1alpha1.SandboxTemplateSpec{
-					Template: claimTemplate,
-					VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
-						{
-							ObjectMeta: metav1.ObjectMeta{
-								Name: "data-vol",
-							},
-							Spec: corev1.PersistentVolumeClaimSpec{
-								AccessModes: []corev1.PersistentVolumeAccessMode{
-									corev1.ReadWriteOnce,
-								},
-							},
-						},
-					},
-				},
-			},
-			expectAllow: true,
-			expectError: false,
+			name:            "Valid SandboxTemplate With VolumeClaimTemplate",
+			sandboxTemplate: withClaim,
+			expectAllow:     true,
 		},
 		{
-			name: "Reclaim pause strategy with VolumeClaimTemplate",
-			sandboxTemplate: &v1alpha1.SandboxTemplate{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-sbt",
-					Namespace: "default",
-				},
-				Spec: v1alpha1.SandboxTemplateSpec{
-					PauseStrategy: &v1alpha1.PauseStrategy{
-						Type: v1alpha1.PauseStrategyReclaim,
-					},
-					Template: &corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{
-							RestartPolicy:                 corev1.RestartPolicyAlways,
-							DNSPolicy:                     corev1.DNSClusterFirst,
-							TerminationGracePeriodSeconds: new(int64),
-							Containers: []corev1.Container{
-								{
-									Name:                     "test",
-									Image:                    "nginx:latest",
-									ImagePullPolicy:          corev1.PullAlways,
-									TerminationMessagePolicy: corev1.TerminationMessageReadFile,
-									VolumeMounts: []corev1.VolumeMount{
-										{
-											Name:      "data-vol",
-											MountPath: "/data",
-										},
-									},
-								},
-							},
-						},
-					},
-					VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
-						{
-							ObjectMeta: metav1.ObjectMeta{
-								Name: "data-vol",
-							},
-							Spec: corev1.PersistentVolumeClaimSpec{
-								AccessModes: []corev1.PersistentVolumeAccessMode{
-									corev1.ReadWriteOnce,
-								},
-							},
-						},
-					},
-				},
-			},
-			expectAllow:  false,
-			expectError:  true,
-			errorMessage: "pauseStrategy.type=Reclaim resumes by adopting a warm Pod from the pool",
+			name:            "Reclaim pause strategy with VolumeClaimTemplate",
+			sandboxTemplate: reclaimWithClaim,
+			expectError:     true,
+			errorMessage:    "pauseStrategy.type=Reclaim resumes by adopting a warm Pod from the pool",
 		},
 		{
-			name: "Reclaim pause strategy with a direct PVC reference",
-			sandboxTemplate: &v1alpha1.SandboxTemplate{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-sbt", Namespace: "default"},
-				Spec: v1alpha1.SandboxTemplateSpec{
-					PauseStrategy: &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyReclaim},
-					Template:      directPVC,
-				},
-			},
-			expectError:  true,
-			errorMessage: "spec.template.spec.volumes",
+			name:            "Reclaim pause strategy with a direct PVC reference",
+			sandboxTemplate: reclaimWithPVC,
+			expectError:     true,
+			errorMessage:    "spec.template.spec.volumes",
 		},
 		{
 			name: "Label with internal prefix",
