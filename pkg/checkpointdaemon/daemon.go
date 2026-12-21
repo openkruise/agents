@@ -284,7 +284,33 @@ func (r *Reconciler) executeCheckpoint(ctx context.Context, cp *agentsv1alpha1.C
 	}
 
 	r.dumps.Store(cp.UID, dumpOutcome{})
+	cp.Status.ContainerImages = r.collectContainerImages(ctx, containerIDs)
 	return r.markSucceeded(ctx, cp, pod)
+}
+
+// collectContainerImages records each checkpointed container's pullable image
+// reference and config digest, so an operator can tell which images a checkpoint
+// was taken from. It records provenance only: nothing here pulls an image or
+// gates a restore. It uses ContainerStatus.ImageRef (the repo digest, pullable);
+// ListContainers.ImageRef is only the platform config digest and cannot be pulled.
+// Best-effort: a missing status is logged and skipped, leaving restore to fail
+// clearly later rather than discarding a successful dump.
+func (r *Reconciler) collectContainerImages(ctx context.Context, containerIDs []string) []agentsv1alpha1.ContainerImage {
+	images := make([]agentsv1alpha1.ContainerImage, 0, len(containerIDs))
+	for _, id := range containerIDs {
+		resp, err := r.runtime.ContainerStatus(ctx, &runtimeapi.ContainerStatusRequest{ContainerId: id})
+		if err != nil {
+			logf.FromContext(ctx).Error(err, "failed to get container status for image record", "containerID", id)
+			continue
+		}
+		st := resp.GetStatus()
+		images = append(images, agentsv1alpha1.ContainerImage{
+			Name:     st.GetMetadata().GetName(),
+			ImageRef: st.GetImageRef(),
+			ImageID:  st.GetImageId(),
+		})
+	}
+	return images
 }
 
 // recordDumpOutcome records the outcome of a dump this process already ran.
@@ -297,6 +323,16 @@ func (r *Reconciler) recordDumpOutcome(ctx context.Context, cp *agentsv1alpha1.C
 	pod, err := r.resolvePod(ctx, cp)
 	if err != nil {
 		return err
+	}
+	// A crash between recording the dump outcome and persisting status can leave
+	// ContainerImages empty; re-collect best-effort so the provenance record is
+	// not lost. It is still only a record: nothing here pulls or gates.
+	if len(cp.Status.ContainerImages) == 0 && pod != nil {
+		if sandboxID, err := resolvePodSandboxID(ctx, r.runtime, string(pod.UID)); err == nil {
+			if ids, err := resolveContainerIDs(ctx, r.runtime, sandboxID, cp.Spec.Containers); err == nil {
+				cp.Status.ContainerImages = r.collectContainerImages(ctx, ids)
+			}
+		}
 	}
 	return r.markSucceeded(ctx, cp, pod)
 }

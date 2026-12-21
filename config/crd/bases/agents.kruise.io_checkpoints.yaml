@@ -199,6 +199,34 @@ spec:
                   - type
                   type: object
                 type: array
+              containerImages:
+                description: |-
+                  ContainerImages records the resolved image reference and config digest of
+                  each checkpointed container, so an operator can tell which images a
+                  checkpoint was taken from. It is a record, not a restore prerequisite:
+                  nothing here pulls an image or gates a restore.
+                  ImageRef is the pullable repo-digest reference (CRI ContainerStatus.ImageRef);
+                  ImageID is the platform-specific config digest.
+                items:
+                  description: ContainerImage identifies the image a checkpointed
+                    container was running.
+                  properties:
+                    imageID:
+                      description: ImageID is the platform-specific image config digest,
+                        from CRI ContainerStatus.ImageID.
+                      type: string
+                    imageRef:
+                      description: |-
+                        ImageRef is the pullable repo-digest reference (name@sha256:...), from CRI
+                        ContainerStatus.ImageRef. Recorded for provenance; nothing pulls it.
+                      type: string
+                    name:
+                      description: Name is the container name, matching CheckpointSpec.Containers.
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
               message:
                 description: message
                 type: string
