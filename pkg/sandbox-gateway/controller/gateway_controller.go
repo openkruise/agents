@@ -37,6 +37,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-gateway/registry"
 	serving "github.com/openkruise/agents/pkg/sandbox-gateway/sessionservice"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/wake"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
@@ -69,7 +70,7 @@ func (h *routeEventHandler) onObject(ctx context.Context, obj any) {
 		return
 	}
 
-	if sandbox.DeletionTimestamp != nil || utils.IsReservedFailedSandbox(sandbox.Labels) {
+	if sandbox.DeletionTimestamp != nil || sandboxobservation.IsReservedFailedSandbox(sandbox.Labels) {
 		h.onDelete(ctx, sandbox)
 		return
 	}

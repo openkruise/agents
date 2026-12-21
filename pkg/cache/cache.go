@@ -43,6 +43,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache/controllers"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/logs"
@@ -485,7 +486,7 @@ func (c *Cache) ListSandboxes(ctx context.Context, opts ListSandboxesOptions) ([
 	}
 	result := make([]*agentsv1alpha1.Sandbox, 0, len(list.Items))
 	for i := range list.Items {
-		if utils.IsReservedFailedSandbox(list.Items[i].Labels) {
+		if sandboxobservation.IsReservedFailedSandbox(list.Items[i].Labels) {
 			continue
 		}
 		result = append(result, &list.Items[i])
@@ -500,7 +501,7 @@ func (c *Cache) CountActiveSandboxes(ctx context.Context, opts ListSandboxesOpti
 	}
 	var cnt int32
 	for i := range list.Items {
-		if utils.IsReservedFailedSandbox(list.Items[i].Labels) {
+		if sandboxobservation.IsReservedFailedSandbox(list.Items[i].Labels) {
 			continue
 		}
 		// Count the instances the claim controller must not replace: one still

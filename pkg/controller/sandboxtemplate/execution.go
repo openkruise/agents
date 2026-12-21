@@ -41,6 +41,7 @@ import (
 
 	api "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/revision"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	template "github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
@@ -615,7 +616,7 @@ func (r *Reconciler) bindBuildRuntime(ctx context.Context, session *executionSes
 		if current.Annotations == nil {
 			current.Annotations = map[string]string{}
 		}
-		if existing := utils.GetAccessToken(current); existing != "" {
+		if existing := sandboxobservation.AccessToken(current); existing != "" {
 			token = existing
 		}
 		initData, err := json.Marshal(runtimeconfig.InitRuntimeOptions{AccessToken: token}) //nolint:gosec // the token must reach the build sandbox runtime
@@ -659,7 +660,7 @@ func (r *Reconciler) executeSteps(ctx context.Context, session *executionSession
 		return r.waitExecutionSandboxReady(ctx, session, image, revision)
 	}
 	logger.Info("build runtime initializing")
-	if _, err := runtimeclient.InitRuntime(ctx, box, runtimeconfig.InitRuntimeOptions{AccessToken: utils.GetAccessToken(box)}, refresh, rtOpts...); err != nil {
+	if _, err := runtimeclient.InitRuntime(ctx, box, runtimeconfig.InitRuntimeOptions{AccessToken: sandboxobservation.AccessToken(box)}, refresh, rtOpts...); err != nil {
 		return fmt.Errorf("initialize build runtime: %w", err)
 	}
 	var steps []api.TemplateBuildStep

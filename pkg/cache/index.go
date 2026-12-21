@@ -28,6 +28,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/discovery"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
@@ -85,7 +86,7 @@ func GetIndexFuncs() []IndexFunc {
 				}
 				state, _ := utils.GetSandboxState(sbx)
 				if state == sandboxstate.Available ||
-					(state == sandboxstate.Creating && utils.IsControlledBySandboxSet(sbx)) {
+					(state == sandboxstate.Creating && sandboxobservation.ControlledBySandboxSet(sbx)) {
 					tmpl := utils.GetTemplateFromSandbox(sbx)
 					if tmpl != "" {
 						return []string{tmpl}

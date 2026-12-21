@@ -39,6 +39,7 @@ import (
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/features"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
@@ -143,7 +144,7 @@ func (c *commonControl) observeCheckpointClaimReplicas(ctx context.Context, args
 		box := &boxes[i]
 		ResourceVersionExpectations.Observe(box)
 		checkpointClaimCreateExpectations.ObserveScale(claimKey, expectations.Create, box.Name)
-		if box.DeletionTimestamp.IsZero() && !box.Spec.Paused && box.Status.Phase == agentsv1alpha1.SandboxRunning && utils.IsSandboxReady(box) {
+		if box.DeletionTimestamp.IsZero() && !box.Spec.Paused && box.Status.Phase == agentsv1alpha1.SandboxRunning && sandboxobservation.Ready(box) {
 			if box.Annotations[agentsv1alpha1.AnnotationClaimTime] == "" {
 				if isClaimTimeout(claim, args.NewStatus) {
 					continue

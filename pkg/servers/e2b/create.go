@@ -35,9 +35,9 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
-	"github.com/openkruise/agents/pkg/utils"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
 )
 
@@ -324,7 +324,7 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 
 	return web.ApiResponse[*models.Sandbox]{
 		Code: http.StatusCreated,
-		Body: sc.convertToE2BSandbox(sbx, utils.GetAccessToken(sbx), domain),
+		Body: sc.convertToE2BSandbox(sbx, sandboxobservation.AccessToken(sbx), domain),
 	}, nil
 }
 

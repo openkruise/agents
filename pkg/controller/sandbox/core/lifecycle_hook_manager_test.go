@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -46,7 +47,7 @@ func lifecycleHookTestSandbox() *agentsv1alpha1.Sandbox {
 
 func hookCondition(t *testing.T, status *agentsv1alpha1.SandboxStatus, conditionType agentsv1alpha1.SandboxConditionType) *metav1.Condition {
 	t.Helper()
-	cond := utils.GetSandboxCondition(status, string(conditionType))
+	cond := sandboxobservation.Condition(status, string(conditionType))
 	require.NotNil(t, cond)
 	return cond
 }
@@ -76,7 +77,7 @@ func TestLifecycleHookManagerBeginPrePause(t *testing.T) {
 
 			assert.Equal(t, agentsv1alpha1.SandboxLifecycleHookReasonPending,
 				hookCondition(t, status, agentsv1alpha1.SandboxConditionPrePauseHook).Reason)
-			postResumeCond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook))
+			postResumeCond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook))
 			if tt.expectPostResumeKept {
 				require.NotNil(t, postResumeCond)
 				assert.Equal(t, tt.postResumeReason, postResumeCond.Reason)
@@ -116,7 +117,7 @@ func TestLifecycleHookManagerClearActivePostResume(t *testing.T) {
 
 			manager.ClearActivePostResume(box, status)
 
-			cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook))
+			cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook))
 			if tt.expectKept {
 				require.NotNil(t, cond)
 				assert.Equal(t, tt.reason, cond.Reason)
@@ -168,7 +169,7 @@ func TestLifecycleHookManagerRemovedActionClearsProgress(t *testing.T) {
 	progress := manager.ReconcilePrePause(t.Context(), box, &corev1.Pod{}, status)
 	assert.True(t, progress.Terminal)
 	assert.True(t, progress.ConditionChanged)
-	assert.Nil(t, utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPrePauseHook)))
+	assert.Nil(t, sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPrePauseHook)))
 }
 
 func TestLifecycleHookFailureSummary(t *testing.T) {

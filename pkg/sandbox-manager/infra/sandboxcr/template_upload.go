@@ -38,6 +38,7 @@ import (
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
@@ -347,7 +348,7 @@ func (s *templateUploadSandbox) persistRuntimeConfig(ctx context.Context, token 
 		if err != nil {
 			return err
 		}
-		token = cmp.Or(utils.GetAccessToken(current), token)
+		token = cmp.Or(sandboxobservation.AccessToken(current), token)
 		// #nosec G117 -- the token is deliberately delivered through the Sandbox's runtime-access annotations, the same contract the controller and the claim engine rely on.
 		data, err := json.Marshal(runtimeconfig.InitRuntimeOptions{AccessToken: token})
 		if err != nil {

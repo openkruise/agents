@@ -37,7 +37,7 @@ import (
 	"k8s.io/klog/v2"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils/logs"
 	"github.com/openkruise/agents/proto/envd/filesystem"
 	"github.com/openkruise/agents/proto/envd/filesystem/filesystemconnect"
@@ -129,7 +129,7 @@ type filesystemAPI struct {
 // WriteFileArgs are the arguments accepted by WriteFileWithRuntime.
 type WriteFileArgs struct {
 	// Sbx is the target sandbox. Its annotations supply the runtime URL and access token,
-	// resolved via GetRuntimeURL / GetAccessToken.
+	// resolved via GetRuntimeURL and sandboxobservation.AccessToken.
 	Sbx *agentsv1alpha1.Sandbox
 	// FilePath is the absolute file path inside the sandbox runtime where Content will be
 	// materialized. The parent directory must already exist on the runtime side.
@@ -260,7 +260,7 @@ func (f *filesystemAPI) Write(ctx context.Context, req WriteFileRequest) (WriteF
 		return WriteFileResult{}, fmt.Errorf("failed to build runtime files write request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", contentType)
-	if accessToken := utils.GetAccessToken(sbx); accessToken != "" {
+	if accessToken := sandboxobservation.AccessToken(sbx); accessToken != "" {
 		httpReq.Header.Set(accessTokenHeader, accessToken)
 	}
 	// The Basic user credential is caller-supplied: it is sent only when
@@ -358,7 +358,7 @@ const defaultRuntimeFilesystemTimeout = 10 * time.Second
 // ListDirArgs are the arguments accepted by ListDirWithRuntime.
 type ListDirArgs struct {
 	// Sbx is the target sandbox. Its annotations supply the runtime URL and
-	// access token, resolved via GetRuntimeURL / GetAccessToken.
+	// access token, resolved via GetRuntimeURL and sandboxobservation.AccessToken.
 	Sbx *agentsv1alpha1.Sandbox
 	// Path is the directory to list inside the sandbox.
 	Path string
@@ -532,7 +532,7 @@ func (f *filesystemAPI) newCall(ctx context.Context, path, authUser string,
 
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, timeout)
 	callCtx, callInfo := connect.NewClientContext(ctxWithTimeout)
-	if token := utils.GetAccessToken(sbx); token != "" {
+	if token := sandboxobservation.AccessToken(sbx); token != "" {
 		callInfo.RequestHeader().Set(accessTokenHeader, token)
 	}
 	callInfo.RequestHeader().Set("Authorization", basicAuthHeader(authUser))

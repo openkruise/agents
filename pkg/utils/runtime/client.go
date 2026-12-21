@@ -33,7 +33,7 @@ import (
 	"k8s.io/klog/v2"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils/logs"
 )
 
@@ -493,7 +493,7 @@ func (r *runtimeClient) call(ctx context.Context, method, path string, reqBody, 
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		if token := utils.GetAccessToken(sbx); token != "" {
+		if token := sandboxobservation.AccessToken(sbx); token != "" {
 			req.Header.Set(accessTokenHeader, token)
 		}
 		// Basic user credential is caller-supplied (WithAuthUser); absent by default.

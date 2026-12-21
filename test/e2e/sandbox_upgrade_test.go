@@ -31,7 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 )
 
 var _ = Describe("Sandbox Upgrade Lifecycle", func() {
@@ -218,7 +218,7 @@ var _ = Describe("Sandbox Upgrade Lifecycle", func() {
 			Name:      sandbox.Name,
 			Namespace: sandbox.Namespace,
 		}, sandbox)
-		return utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
+		return sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
 	}
 
 	It("should fail preUpgrade hook and block upgrade", func() {
@@ -290,12 +290,12 @@ var _ = Describe("Sandbox Upgrade Lifecycle", func() {
 		}, time.Minute*3, time.Millisecond*500).Should(Equal(agentsv1alpha1.SandboxRunning))
 
 		By("Verifying Ready condition is True after recovery")
-		readyCond := utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
+		readyCond := sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
 		Expect(readyCond).NotTo(BeNil())
 		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
 
 		By("Verifying Upgrading condition is Succeeded after recovery")
-		upgradeCond := utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
+		upgradeCond := sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
 		Expect(upgradeCond).NotTo(BeNil())
 		Expect(upgradeCond.Status).To(Equal(metav1.ConditionTrue))
 		Expect(upgradeCond.Reason).To(Equal(agentsv1alpha1.SandboxUpgradingReasonSucceeded))
@@ -373,7 +373,7 @@ var _ = Describe("Sandbox Upgrade Lifecycle", func() {
 		}, time.Minute*3, time.Millisecond*500).Should(Equal(agentsv1alpha1.SandboxRunning))
 
 		By("Verifying Ready condition is True after recovery")
-		readyCond := utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
+		readyCond := sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
 		Expect(readyCond).NotTo(BeNil())
 		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
 
@@ -558,12 +558,12 @@ var _ = Describe("Sandbox Upgrade Lifecycle", func() {
 		}, time.Minute*3, time.Millisecond*500).Should(Equal(agentsv1alpha1.SandboxRunning))
 
 		By("Verifying Ready condition is True")
-		readyCond := utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
+		readyCond := sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
 		Expect(readyCond).NotTo(BeNil())
 		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
 
 		By("Verifying Upgrading condition is Succeeded")
-		upgradeCond := utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
+		upgradeCond := sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
 		Expect(upgradeCond).NotTo(BeNil())
 		Expect(upgradeCond.Status).To(Equal(metav1.ConditionTrue))
 		Expect(upgradeCond.Reason).To(Equal(agentsv1alpha1.SandboxUpgradingReasonSucceeded))

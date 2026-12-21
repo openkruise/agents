@@ -34,7 +34,7 @@ import (
 	kruiseappsv1alpha1 "github.com/openkruise/kruise-api/apps/v1alpha1"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 )
 
 const (
@@ -434,7 +434,7 @@ func probeResult(ctx context.Context, nn types.NamespacedName, name, probeName s
 	if err := k8sClient.Get(ctx, nn, sbx); err != nil {
 		return ""
 	}
-	cond := utils.GetSandboxCondition(&sbx.Status, agentsv1alpha1.ProbeConditionType(probeName))
+	cond := sandboxobservation.Condition(&sbx.Status, agentsv1alpha1.ProbeConditionType(probeName))
 	if cond == nil {
 		return ""
 	}

@@ -32,6 +32,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache/controllers"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
 )
@@ -79,7 +80,7 @@ func (c *Cache) NewSandboxPauseTask(ctx context.Context, sbx *agentsv1alpha1.San
 				Reason:  reason,
 			}
 		}
-		cond := utils.GetSandboxCondition(&s.Status, string(agentsv1alpha1.SandboxConditionPaused))
+		cond := sandboxobservation.Condition(&s.Status, string(agentsv1alpha1.SandboxConditionPaused))
 		if cond == nil {
 			return false, nil
 		}
@@ -101,7 +102,7 @@ func (c *Cache) NewSandboxResumeTask(ctx context.Context, sbx *agentsv1alpha1.Sa
 		if resumable, reason := utils.IsSandboxResumable(s); !resumable {
 			return false, fmt.Errorf("sandbox %s/%s is not resumable, reason: %s", s.Namespace, s.Name, reason)
 		}
-		cond := utils.GetSandboxCondition(&s.Status, string(agentsv1alpha1.SandboxConditionReady))
+		cond := sandboxobservation.Condition(&s.Status, string(agentsv1alpha1.SandboxConditionReady))
 		if cond == nil {
 			return false, nil
 		}
@@ -168,11 +169,11 @@ func sandboxReady(s *agentsv1alpha1.Sandbox) (bool, error) {
 	// wait: the scheduler retries the same pod, so it can clear (e.g. once an
 	// unbound PVC binds) and the wait should observe recovery instead of
 	// aborting and forcing a full sandbox recreation.
-	readyCond := utils.GetSandboxCondition(&s.Status, string(agentsv1alpha1.SandboxConditionReady))
+	readyCond := sandboxobservation.Condition(&s.Status, string(agentsv1alpha1.SandboxConditionReady))
 	if readyCond != nil && utils.IsSandboxDefinitiveStartupFailureReason(readyCond.Reason) {
 		return false, fmt.Errorf("sandbox startup failed (reason=%s): %s", readyCond.Reason, readyCond.Message)
 	}
-	inplaceCond := utils.GetSandboxCondition(&s.Status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	inplaceCond := sandboxobservation.Condition(&s.Status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	if inplaceCond != nil && inplaceCond.Reason == agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating {
 		return false, nil
 	}

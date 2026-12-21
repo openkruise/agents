@@ -43,7 +43,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/externalhook"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	utilruntime "github.com/openkruise/agents/pkg/utils/runtime"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 	utestutils "github.com/openkruise/agents/pkg/utils/testutils"
@@ -735,7 +735,7 @@ func TestDefaultSandboxInitializer(t *testing.T) {
 				assert.NoError(t, err)
 			}
 
-			initCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+			initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 			require.NotNil(t, initCond, "expected RuntimeInitialized condition to be set")
 			assert.Equal(t, tt.expectInitCondition, initCond.Status)
 			assert.Equal(t, tt.expectInitReason, initCond.Reason)

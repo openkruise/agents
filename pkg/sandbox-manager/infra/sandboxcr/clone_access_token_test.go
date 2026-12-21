@@ -27,7 +27,7 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
@@ -72,7 +72,7 @@ func TestPrepareSandboxFromCheckpoint_AccessToken(t *testing.T) {
 				}, template, checkpoint, nil, requestMounts{}, nil)
 				require.NoError(t, err)
 				require.Equal(t, name, clone.Name)
-				token := utils.GetAccessToken(clone)
+				token := sandboxobservation.AccessToken(clone)
 				_, err = uuid.Parse(token)
 				require.NoError(t, err)
 

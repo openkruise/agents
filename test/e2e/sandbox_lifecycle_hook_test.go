@@ -29,7 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 )
 
 var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
@@ -150,7 +150,7 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 	waitForPauseCompleted := func(sandbox *agentsv1alpha1.Sandbox) {
 		Eventually(func() bool {
 			_ = k8sClient.Get(ctx, types.NamespacedName{Name: sandbox.Name, Namespace: sandbox.Namespace}, sandbox)
-			cond := utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionPaused))
+			cond := sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionPaused))
 			return cond != nil && cond.Status == metav1.ConditionTrue
 		}, time.Minute*3, time.Second).Should(BeTrue(), func() string {
 			return fmt.Sprintf("sandbox %s did not complete pause; phase=%s", sandbox.Name, sandbox.Status.Phase)
@@ -160,13 +160,13 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 	waitForReady := func(sandbox *agentsv1alpha1.Sandbox) {
 		Eventually(func() bool {
 			_ = k8sClient.Get(ctx, types.NamespacedName{Name: sandbox.Name, Namespace: sandbox.Namespace}, sandbox)
-			cond := utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
+			cond := sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
 			return cond != nil && cond.Status == metav1.ConditionTrue
 		}, time.Minute*3, time.Second).Should(BeTrue())
 	}
 
 	hookCondition := func(sandbox *agentsv1alpha1.Sandbox, condType agentsv1alpha1.SandboxConditionType) *metav1.Condition {
-		return utils.GetSandboxCondition(&sandbox.Status, string(condType))
+		return sandboxobservation.Condition(&sandbox.Status, string(condType))
 	}
 
 	It("should run prePause before pod deletion and keep the result observable", func() {
@@ -294,7 +294,7 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 		cond := hookCondition(sandbox, agentsv1alpha1.SandboxConditionPostResumeHook)
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Reason).To(Equal(agentsv1alpha1.SandboxLifecycleHookReasonFailed))
-		readyCond := utils.GetSandboxCondition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
+		readyCond := sandboxobservation.Condition(&sandbox.Status, string(agentsv1alpha1.SandboxConditionReady))
 		Expect(readyCond).NotTo(BeNil())
 		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
 	})

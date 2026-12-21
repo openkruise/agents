@@ -59,6 +59,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxroute/refresh"
@@ -182,7 +183,7 @@ func simulateInplaceUpdateControllerForApiTest(ctx context.Context, c ctrlclient
 			}
 			for i := range sbxList.Items {
 				sbx := &sbxList.Items[i]
-				inplaceCond := utils.GetSandboxCondition(&sbx.Status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+				inplaceCond := sandboxobservation.Condition(&sbx.Status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 				if inplaceCond == nil || inplaceCond.Status != metav1.ConditionTrue {
 					// Fetch the latest resource version before updating
 					// status, since the fake client's Status().Update()

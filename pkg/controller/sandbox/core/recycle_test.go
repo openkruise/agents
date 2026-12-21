@@ -39,6 +39,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	agentsruntime "github.com/openkruise/agents/pkg/utils/runtime"
 )
@@ -1320,7 +1321,7 @@ func TestEnsureSandboxRecycled(t *testing.T) {
 				assert.Greater(t, requeue, time.Duration(0))
 			}
 
-			cond := utils.GetSandboxCondition(tt.newStatus, string(agentsv1alpha1.SandboxConditionRecycling))
+			cond := sandboxobservation.Condition(tt.newStatus, string(agentsv1alpha1.SandboxConditionRecycling))
 			if tt.expectCondReason != "" {
 				require.NotNil(t, cond)
 				assert.Equal(t, tt.expectCondReason, cond.Reason)
@@ -1747,7 +1748,7 @@ func TestResetSandboxForPool(t *testing.T) {
 			// the pool: the next claim may serve a delivery that never
 			// enabled autoResume. Probe-driven rules are template/operator
 			// declared and survive; empty parents are pruned.
-			assert.False(t, utils.WakeOnIngressTrafficEnabled(updated))
+			assert.False(t, sandboxobservation.WakeOnIngressTrafficEnabled(updated))
 			if tt.expectAutoPausePolicy != nil {
 				assert.Equal(t, tt.expectAutoPausePolicy, updated.Spec.AutoPausePolicy)
 			} else {
@@ -2339,7 +2340,7 @@ func TestHandleRecycleFailed(t *testing.T) {
 
 			assert.Equal(t, tt.expectRequeue, requeue)
 
-			cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionRecycling))
+			cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionRecycling))
 			require.NotNil(t, cond)
 			assert.Equal(t, tt.expectCondReason, cond.Reason)
 
@@ -2447,8 +2448,8 @@ func TestHandleRecycleGracePeriodClearsLifecycleHookState(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, requeue)
 	assert.Equal(t, agentsv1alpha1.SandboxRunning, newStatus.Phase)
-	assert.Nil(t, utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPrePauseHook)))
-	assert.Nil(t, utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook)))
+	assert.Nil(t, sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPrePauseHook)))
+	assert.Nil(t, sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook)))
 
 	updated := &agentsv1alpha1.Sandbox{}
 	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(box), updated))

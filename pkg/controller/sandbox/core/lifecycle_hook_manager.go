@@ -29,6 +29,7 @@ import (
 	"k8s.io/klog/v2"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 )
@@ -88,7 +89,7 @@ func (m *LifecycleHookManager) ClearActivePostResume(box *agentsv1alpha1.Sandbox
 	if m == nil || box == nil || status == nil {
 		return
 	}
-	cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook))
+	cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook))
 	if cond == nil || lifecycleHookConditionTerminal(cond) {
 		return
 	}
@@ -121,7 +122,7 @@ func (m *LifecycleHookManager) reconcile(ctx context.Context, kind lifecycleHook
 	}
 
 	conditionType := lifecycleHookConditionType(kind)
-	if lifecycleHookConditionTerminal(utils.GetSandboxCondition(newStatus, string(conditionType))) {
+	if lifecycleHookConditionTerminal(sandboxobservation.Condition(newStatus, string(conditionType))) {
 		return LifecycleHookProgress{Terminal: true}
 	}
 
@@ -194,7 +195,7 @@ func (m *LifecycleHookManager) removeCondition(box *agentsv1alpha1.Sandbox, stat
 		return false
 	}
 	conditionType := string(lifecycleHookConditionType(kind))
-	changed := utils.GetSandboxCondition(status, conditionType) != nil
+	changed := sandboxobservation.Condition(status, conditionType) != nil
 	utils.RemoveSandboxCondition(status, conditionType)
 	return changed
 }

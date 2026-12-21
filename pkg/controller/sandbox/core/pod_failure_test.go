@@ -24,7 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 )
 
 func TestClassifyStartupFailure(t *testing.T) {
@@ -242,7 +242,7 @@ func TestDefaultSyncStatusFromPodStartupFailure(t *testing.T) {
 
 			defaultSyncStatusFromPod(pod, status, true, classifyStartupFailure)
 
-			condition := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+			condition := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 			assert.Equal(t, tt.expectReason, condition.Reason)
 			assert.Equal(t, tt.expectMessage, condition.Message)
 		})

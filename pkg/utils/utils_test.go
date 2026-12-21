@@ -33,6 +33,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	_ "github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/revision"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 )
@@ -316,7 +317,7 @@ func TestGetSandboxCondition(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := GetSandboxCondition(status, tt.condType)
+			result := sandboxobservation.Condition(status, tt.condType)
 			if tt.expected == nil {
 				if result != nil {
 					t.Errorf("Expected nil, got %v", result)
@@ -1519,9 +1520,9 @@ func TestIsControlledBySandboxCR(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := IsControlledBySandboxSet(tt.sandbox)
+			result := sandboxobservation.ControlledBySandboxSet(tt.sandbox)
 			if result != tt.expected {
-				t.Errorf("IsControlledBySandboxSet() = %v, want %v", result, tt.expected)
+				t.Errorf("sandboxobservation.ControlledBySandboxSet() = %v, want %v", result, tt.expected)
 			}
 		})
 	}
@@ -1561,7 +1562,7 @@ func TestIsReservedFailedSandbox(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expect, IsReservedFailedSandbox(tt.labels))
+			assert.Equal(t, tt.expect, sandboxobservation.IsReservedFailedSandbox(tt.labels))
 		})
 	}
 }
@@ -1864,7 +1865,7 @@ func TestGetAccessToken(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, GetAccessToken(tt.obj))
+			assert.Equal(t, tt.expected, sandboxobservation.AccessToken(tt.obj))
 		})
 	}
 }
@@ -2050,7 +2051,7 @@ func TestWakeOnIngressTraffic(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.wantEnabled, WakeOnIngressTrafficEnabled(tt.sandbox))
+			assert.Equal(t, tt.wantEnabled, sandboxobservation.WakeOnIngressTrafficEnabled(tt.sandbox))
 			assert.Equal(t, tt.wantTimeout, WakeOnIngressTrafficPauseTimeout(tt.sandbox))
 		})
 	}

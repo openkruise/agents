@@ -29,10 +29,10 @@ import (
 	"k8s.io/klog/v2"
 
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
-	"github.com/openkruise/agents/pkg/utils"
 )
 
 // DescribeSandbox returns details of a specific sandbox
@@ -51,7 +51,7 @@ func (sc *Controller) DescribeSandbox(r *http.Request) (web.ApiResponse[*models.
 		return web.ApiResponse[*models.Sandbox]{}, apiErr
 	}
 
-	sandbox := sc.convertToE2BSandbox(sbx, utils.GetAccessToken(sbx), domain)
+	sandbox := sc.convertToE2BSandbox(sbx, sandboxobservation.AccessToken(sbx), domain)
 
 	// Query current network CRs and populate allowOut/denyOut.
 	// Errors are logged but do not fail the describe request.

@@ -24,7 +24,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/identity"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 )
 
 // needsRefreshPredicate filters Sandbox events down to the subset that this controller
@@ -117,7 +117,7 @@ func hasServingRuntime(obj client.Object) bool {
 	if box.Status.Phase != agentsv1alpha1.SandboxRunning {
 		return false
 	}
-	cond := utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
+	cond := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
 	return cond == nil || cond.Status == metav1.ConditionTrue
 }
 

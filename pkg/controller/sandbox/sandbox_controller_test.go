@@ -52,6 +52,7 @@ import (
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/revision"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxstate"
@@ -2262,7 +2263,7 @@ func TestSandboxReconciler_preparePausedPhase(t *testing.T) {
 			// configured, so a non-zero requeue mirrors the old wait boolean.
 			assert.Equal(t, tt.wantWait, requeue > 0)
 
-			paused := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+			paused := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 			require.NotNil(t, paused)
 			assert.Equal(t, tt.wantPaused.Status, paused.Status)
 			assert.Equal(t, tt.wantPaused.Reason, paused.Reason)
@@ -2278,7 +2279,7 @@ func TestSandboxReconciler_preparePausedPhase(t *testing.T) {
 			}
 
 			if tt.wantReady != nil {
-				ready := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
+				ready := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionReady))
 				require.NotNil(t, ready)
 				assert.Equal(t, tt.wantReady.Status, ready.Status)
 				assert.Equal(t, tt.wantReady.Reason, ready.Reason)
@@ -2395,12 +2396,12 @@ func TestSandboxReconciler_ReconcileWaitsForInProgressCheckpoint(t *testing.T) {
 
 			updatedBox := &agentsv1alpha1.Sandbox{}
 			require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(box), updatedBox))
-			paused := utils.GetSandboxCondition(&updatedBox.Status, string(agentsv1alpha1.SandboxConditionPaused))
+			paused := sandboxobservation.Condition(&updatedBox.Status, string(agentsv1alpha1.SandboxConditionPaused))
 			require.NotNil(t, paused)
 			assert.Equal(t, metav1.ConditionFalse, paused.Status)
 			assert.Equal(t, agentsv1alpha1.SandboxPausedReasonWaitingForExistingCheckpoint, paused.Reason)
 			assert.Equal(t, "Pause is waiting for existing checkpoint existing-checkpoint to complete (phase: Creating)", paused.Message)
-			ready := utils.GetSandboxCondition(&updatedBox.Status, string(agentsv1alpha1.SandboxConditionReady))
+			ready := sandboxobservation.Condition(&updatedBox.Status, string(agentsv1alpha1.SandboxConditionReady))
 			require.NotNil(t, ready)
 			assert.Equal(t, metav1.ConditionFalse, ready.Status)
 
@@ -2507,10 +2508,10 @@ func TestSandboxReconciler_finalizeResumePhase(t *testing.T) {
 
 			reconciler.finalizeResumePhase(context.Background(), core.EnsureFuncArgs{Box: box, NewStatus: newStatus})
 
-			assert.Nil(t, utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused)), "expected Paused condition to be removed")
-			assert.NotNil(t, utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed)), "expected Resumed condition to be preserved")
-			assert.Nil(t, utils.GetSandboxCondition(newStatus, agentsv1alpha1.ProbeConditionPrefix+"Active"), "expected stale Active probe condition to be removed")
-			assert.Nil(t, utils.GetSandboxCondition(newStatus, agentsv1alpha1.ProbeConditionPrefix+"Cron"), "expected stale Cron probe condition to be removed")
+			assert.Nil(t, sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused)), "expected Paused condition to be removed")
+			assert.NotNil(t, sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed)), "expected Resumed condition to be preserved")
+			assert.Nil(t, sandboxobservation.Condition(newStatus, agentsv1alpha1.ProbeConditionPrefix+"Active"), "expected stale Active probe condition to be removed")
+			assert.Nil(t, sandboxobservation.Condition(newStatus, agentsv1alpha1.ProbeConditionPrefix+"Cron"), "expected stale Cron probe condition to be removed")
 			// The entries have to survive so the status patch still carries the
 			// schedules field: an emptied slice is omitted by omitempty and JSON
 			// Merge Patch would leave the stale times in etcd.
@@ -2911,7 +2912,7 @@ func TestSandboxReconciler_RetainedRecycleFailureShutdownRequeue(t *testing.T) {
 				rateLimiter:       rl,
 			}
 
-			originalCondition := *utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionRecycling))
+			originalCondition := *sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionRecycling))
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
 			for attempt := 1; attempt <= 2; attempt++ {
 				before := time.Now()
@@ -2928,7 +2929,7 @@ func TestSandboxReconciler_RetainedRecycleFailureShutdownRequeue(t *testing.T) {
 				require.NoError(t, cli.Get(context.Background(), req.NamespacedName, updated))
 				require.NotNil(t, updated.Spec.ShutdownTime)
 				assert.True(t, shutdownTime.Equal(updated.Spec.ShutdownTime), "ShutdownTime moved: %v -> %v", shutdownTime, updated.Spec.ShutdownTime)
-				cond := utils.GetSandboxCondition(&updated.Status, string(agentsv1alpha1.SandboxConditionRecycling))
+				cond := sandboxobservation.Condition(&updated.Status, string(agentsv1alpha1.SandboxConditionRecycling))
 				require.NotNil(t, cond)
 				assert.Equal(t, originalCondition, *cond, "reconcile %d changed the recycle condition", attempt)
 				assert.Empty(t, fakeRecorder.Events, "reconcile %d emitted an event", attempt)
@@ -4585,7 +4586,7 @@ func TestCalculateStatus(t *testing.T) {
 	}
 	expectClaimReset := func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
 		require.Equal(t, claimRevision, status.UpdateRevision)
-		require.Nil(t, utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
+		require.Nil(t, sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
 	}
 	unchangedClaimBox := claimBox.DeepCopy()
 	unchangedClaimBox.Status.UpdateRevision = claimRevision
@@ -4626,10 +4627,10 @@ func TestCalculateStatus(t *testing.T) {
 			pod:  claimPod, box: unchangedClaimBox, initStatus: unchangedClaimStatus,
 			expectedPhase: agentsv1alpha1.SandboxRunning,
 			checkConditions: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
-				cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+				cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 				require.NotNil(t, cond)
 				require.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, cond.Reason)
-				ready := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionReady))
+				ready := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionReady))
 				require.NotNil(t, ready)
 				require.Equal(t, metav1.ConditionTrue, ready.Status)
 			},
@@ -4640,7 +4641,7 @@ func TestCalculateStatus(t *testing.T) {
 			expectedPhase: agentsv1alpha1.SandboxPaused,
 			checkConditions: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
 				require.Equal(t, "old-revision", status.UpdateRevision)
-				cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+				cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 				require.NotNil(t, cond)
 				require.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, cond.Reason)
 			},
@@ -4999,7 +5000,7 @@ func TestCalculateStatus(t *testing.T) {
 				// Paused condition must be preserved — the Resuming stage reads
 				// its reason to dispatch the matching resume strategy. It is
 				// removed only after resume succeeds.
-				pausedCond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPaused))
+				pausedCond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPaused))
 				require.NotNil(t, pausedCond, "Paused condition should be preserved when entering Resuming")
 				// Should add resumed condition with false status
 				found := false
@@ -5171,11 +5172,11 @@ func TestCalculateStatus(t *testing.T) {
 			checkConditions: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
 				// Upgrading condition should be removed so the upgrade flow
 				// starts fresh from the Resuming stage.
-				upgradingCond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
+				upgradingCond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
 				assert.Nil(t, upgradingCond, "Upgrading condition should be removed when resume trigger fires")
 				// Paused condition must be preserved — the upgrade Resuming stage
 				// relies on it to decide whether to wake the sandbox first.
-				pausedCond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPaused))
+				pausedCond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPaused))
 				require.NotNil(t, pausedCond, "Paused condition should be preserved")
 				assert.Equal(t, metav1.ConditionTrue, pausedCond.Status)
 			},
@@ -5226,9 +5227,9 @@ func TestCalculateStatus(t *testing.T) {
 				// Un-pause takes priority over the resume trigger annotation.
 				// The Paused condition is preserved so the Resuming stage can
 				// dispatch the matching resume strategy from its reason.
-				pausedCond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPaused))
+				pausedCond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPaused))
 				require.NotNil(t, pausedCond, "Paused condition should be preserved when un-pausing")
-				resumedCond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed))
+				resumedCond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionResumed))
 				require.NotNil(t, resumedCond, "Resumed condition should be added")
 				assert.Equal(t, metav1.ConditionFalse, resumedCond.Status)
 			},
@@ -5454,7 +5455,7 @@ func TestCalculateStatus(t *testing.T) {
 			checkConditions: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
 				// The upgrade path does not touch the claim's InplaceUpdate condition,
 				// so a leftover condition should remain as is.
-				require.NotNil(t, utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
+				require.NotNil(t, sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate)))
 			},
 		},
 		{
@@ -5636,7 +5637,7 @@ func TestCalculateStatus(t *testing.T) {
 			expectedPhase:     agentsv1alpha1.SandboxRunning,
 			expectedShouldReq: false,
 			checkConditions: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
-				cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionRecycling))
+				cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionRecycling))
 				require.NotNil(t, cond, "Cleaning condition should be set")
 				assert.Equal(t, metav1.ConditionFalse, cond.Status)
 				assert.Equal(t, agentsv1alpha1.SandboxRecyclingReasonRejected, cond.Reason)
@@ -5688,7 +5689,7 @@ func TestCalculateStatus(t *testing.T) {
 			expectedPhase:     agentsv1alpha1.SandboxRunning,
 			expectedShouldReq: false,
 			checkConditions: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
-				cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionRecycling))
+				cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionRecycling))
 				require.NotNil(t, cond, "Cleaning condition should be set")
 				assert.Equal(t, metav1.ConditionFalse, cond.Status)
 				assert.Equal(t, agentsv1alpha1.SandboxRecyclingReasonRejected, cond.Reason)
@@ -5736,7 +5737,7 @@ func TestCalculateStatus(t *testing.T) {
 			expectedPhase:     agentsv1alpha1.SandboxPaused,
 			expectedShouldReq: false,
 			checkConditions: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
-				cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionRecycling))
+				cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionRecycling))
 				require.NotNil(t, cond, "Cleaning condition should be set")
 				assert.Equal(t, metav1.ConditionFalse, cond.Status)
 				assert.Equal(t, agentsv1alpha1.SandboxRecyclingReasonRejected, cond.Reason)
@@ -5957,7 +5958,7 @@ func TestCalculateStatus_InstallerUpdateTrigger(t *testing.T) {
 			assert.Equal(t, tt.expectedShouldRequeue, shouldRequeue)
 			assert.Equal(t, tt.expectedUpgradingVersion, newStatus.UpgradingPatchVersion)
 			assert.Equal(t, tt.box.Status.InstalledPatchVersion, newStatus.InstalledPatchVersion)
-			upgradeCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+			upgradeCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 			if tt.expectCondGone {
 				assert.Nil(t, upgradeCond, "Upgrading condition must be removed on a fresh installer trigger")
 			} else if tt.expectPauseStable {
@@ -5970,14 +5971,14 @@ func TestCalculateStatus_InstallerUpdateTrigger(t *testing.T) {
 				newStatus, shouldRequeue = reconciler.calculateStatus(t.Context(), args)
 				assert.Equal(t, agentsv1alpha1.SandboxPaused, newStatus.Phase)
 				assert.False(t, shouldRequeue)
-				upgradeCond = utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+				upgradeCond = sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 				require.NotNil(t, upgradeCond)
 				assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonSucceeded, upgradeCond.Reason)
 			} else if upgradeCond != nil {
 				assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonInstallingFailed, upgradeCond.Reason)
 			}
 			if tt.box.Status.Phase == agentsv1alpha1.SandboxPaused {
-				pausedCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+				pausedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 				require.NotNil(t, pausedCond)
 				assert.Equal(t, metav1.ConditionTrue, pausedCond.Status)
 			}
@@ -6118,7 +6119,7 @@ func TestCalculateStatus_InstallerUpdateResetFailedCondition(t *testing.T) {
 			assert.Equal(t, tt.expectedUpgradingVersion, newStatus.UpgradingPatchVersion)
 			assert.Equal(t, tt.box.Status.InstalledPatchVersion, newStatus.InstalledPatchVersion)
 
-			upgradeCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+			upgradeCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 			if tt.expectedReason == "" {
 				assert.Nil(t, upgradeCond)
 			} else {
@@ -7772,7 +7773,7 @@ func TestReconcile_InstallerUpdateDeadline(t *testing.T) {
 			}
 			updated := &agentsv1alpha1.Sandbox{}
 			require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(sandbox), updated))
-			cond := utils.GetSandboxCondition(&updated.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
+			cond := sandboxobservation.Condition(&updated.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
 			require.NotNil(t, cond)
 			assert.Equal(t, tt.wantReason, cond.Reason)
 			if tt.firstEntry {
@@ -7786,7 +7787,7 @@ func TestReconcile_InstallerUpdateDeadline(t *testing.T) {
 			if tt.wantReason == agentsv1alpha1.SandboxUpgradingReasonPostUpgrade {
 				assert.Equal(t, "ops-uid-1", updated.Status.InstalledPatchVersion)
 			}
-			readyCond := utils.GetSandboxCondition(&updated.Status, string(agentsv1alpha1.SandboxConditionReady))
+			readyCond := sandboxobservation.Condition(&updated.Status, string(agentsv1alpha1.SandboxConditionReady))
 			require.NotNil(t, readyCond)
 			assert.Equal(t, metav1.ConditionFalse, readyCond.Status)
 		})
@@ -7896,12 +7897,12 @@ func TestReconcile_ErrorPath_UpdatesSandboxStatus(t *testing.T) {
 	// retried write succeeds.
 	stored := &agentsv1alpha1.Sandbox{}
 	require.NoError(t, fakeClient.Get(t.Context(), req.NamespacedName, stored))
-	cond := utils.GetSandboxCondition(&stored.Status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	cond := sandboxobservation.Condition(&stored.Status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	require.NotNil(t, cond)
 	require.Equal(t, metav1.ConditionFalse, cond.Status)
 	require.Equal(t, agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating, cond.Reason)
 	require.Equal(t, "cannot deliver in-place update: unexpected error (see controller logs for details)", cond.Message)
-	ready := utils.GetSandboxCondition(&stored.Status, string(agentsv1alpha1.SandboxConditionReady))
+	ready := sandboxobservation.Condition(&stored.Status, string(agentsv1alpha1.SandboxConditionReady))
 	require.NotNil(t, ready)
 	require.Equal(t, metav1.ConditionFalse, ready.Status)
 	require.Equal(t, agentsv1alpha1.SandboxReadyReasonInplaceUpdating, ready.Reason)
@@ -8328,12 +8329,12 @@ func TestReconcile_StopPauseResumeFinalizer(t *testing.T) {
 							Status agentsv1alpha1.SandboxStatus `json:"status"`
 						}
 						require.NoError(t, json.Unmarshal(data, &body))
-						paused := utils.GetSandboxCondition(&body.Status, string(agentsv1alpha1.SandboxConditionPaused))
+						paused := sandboxobservation.Condition(&body.Status, string(agentsv1alpha1.SandboxConditionPaused))
 						if pauseFailure && paused != nil && paused.Status == metav1.ConditionTrue {
 							pauseFailure = false
 							return fmt.Errorf("pause status unavailable")
 						}
-						resumed := utils.GetSandboxCondition(&body.Status, string(agentsv1alpha1.SandboxConditionResumed))
+						resumed := sandboxobservation.Condition(&body.Status, string(agentsv1alpha1.SandboxConditionResumed))
 						if resumeFailure && resumed != nil && resumed.Status == metav1.ConditionTrue {
 							resumeFailure = false
 							return fmt.Errorf("resume status unavailable")
@@ -8410,16 +8411,16 @@ func TestReconcile_StopPauseResumeFinalizer(t *testing.T) {
 			require.Equal(t, 1, statusWrites)
 			require.Contains(t, box.Finalizers, core.SandboxFinalizer)
 			require.Equal(t, agentsv1alpha1.SandboxPaused, box.Status.Phase)
-			require.Equal(t, metav1.ConditionFalse, utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused)).Status)
+			require.Equal(t, metav1.ConditionFalse, sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused)).Status)
 			require.True(t, apierrors.IsNotFound(cli.Get(ctx, req.NamespacedName, &corev1.Pod{})))
 			require.Equal(t, float64(0), counterValue(t, sandboxPauseTotal, box.Namespace, metricResultSuccess))
 			if tt.failPauseCompletion {
 				step(true)
-				require.Equal(t, metav1.ConditionFalse, utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused)).Status)
+				require.Equal(t, metav1.ConditionFalse, sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused)).Status)
 				require.Equal(t, float64(0), counterValue(t, sandboxPauseTotal, box.Namespace, metricResultSuccess))
 			}
 			step(false) // observes the deleted Pod and commits pause completion
-			require.Equal(t, metav1.ConditionTrue, utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused)).Status)
+			require.Equal(t, metav1.ConditionTrue, sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused)).Status)
 			require.Equal(t, float64(1), counterValue(t, sandboxPauseTotal, box.Namespace, metricResultSuccess))
 			require.Equal(t, uint64(1), histogramSampleCount(t, sandboxPauseDuration, box.Namespace))
 			step(false) // a settled Paused sandbox must not count pause again
@@ -8445,7 +8446,7 @@ func TestReconcile_StopPauseResumeFinalizer(t *testing.T) {
 			step(false)
 			require.Equal(t, statusWritesBefore+1, statusWrites)
 			require.Equal(t, agentsv1alpha1.SandboxRunning, box.Status.Phase)
-			require.Nil(t, utils.GetSandboxCondition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused)))
+			require.Nil(t, sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused)))
 			require.Equal(t, float64(1), counterValue(t, sandboxResumeTotal, box.Namespace, metricResultSuccess))
 			require.Equal(t, uint64(1), histogramSampleCount(t, sandboxResumeDuration, box.Namespace))
 			if tt.failFinalizerRemove {
@@ -8672,7 +8673,7 @@ func TestUpdateSandboxStatus_Upgrading_RevisionChanged_ResetsToPreUpgrade(t *tes
 
 	// The computed hash from box.Spec should differ from "old-revision",
 	// so the upgrade lifecycle should be reset to PreUpgrade.
-	upgradeCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+	upgradeCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 	if upgradeCond == nil {
 		t.Fatal("Expected Upgrading condition to exist")
 	}
@@ -8735,7 +8736,7 @@ func TestUpdateSandboxStatus_Upgrading_RevisionUnchanged_NoReset(t *testing.T) {
 	newStatus, _ := reconciler.calculateStatus(context.Background(), args)
 
 	// Revision unchanged, so the condition should NOT be reset
-	upgradeCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+	upgradeCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 	if upgradeCond == nil {
 		t.Fatal("Expected Upgrading condition to exist")
 	}
@@ -8851,7 +8852,7 @@ func TestUpdateSandboxStatus_Upgrading_RevisionChanged_ResumeFromFailedStep(t *t
 				checkpointControl: core.NewCheckpointControl(fakeClient, record.NewFakeRecorder(10)),
 			}
 			newStatus, _ := reconciler.calculateStatus(context.Background(), args)
-			upgradeCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+			upgradeCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 			if upgradeCond == nil {
 				t.Fatal("Expected Upgrading condition to exist")
 			}
@@ -8922,7 +8923,7 @@ func TestUpdateSandboxStatus_Upgrading_RevisionChanged_FeatureGateDisabled_Reset
 		checkpointControl: core.NewCheckpointControl(fakeClient, record.NewFakeRecorder(10)),
 	}
 	newStatus, _ := reconciler.calculateStatus(context.Background(), args)
-	upgradeCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
+	upgradeCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 	if upgradeCond == nil {
 		t.Fatal("Expected Upgrading condition to exist")
 	}
@@ -9116,7 +9117,7 @@ func TestRejectCleanup(t *testing.T) {
 
 		r.rejectRecycle(context.Background(), box, status, "test reason")
 
-		cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionRecycling))
+		cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionRecycling))
 		require.NotNil(t, cond)
 		assert.Equal(t, metav1.ConditionFalse, cond.Status)
 		assert.Equal(t, agentsv1alpha1.SandboxRecyclingReasonRejected, cond.Reason)
@@ -9140,7 +9141,7 @@ func TestRejectCleanup(t *testing.T) {
 			r.rejectRecycle(context.Background(), box, status, "test reason")
 		})
 
-		cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionRecycling))
+		cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionRecycling))
 		require.NotNil(t, cond)
 		assert.Equal(t, agentsv1alpha1.SandboxRecyclingReasonRejected, cond.Reason)
 	})
@@ -9179,7 +9180,7 @@ func TestRejectCleanup(t *testing.T) {
 		r.rejectRecycle(context.Background(), box, status, "reason A")
 		r.rejectRecycle(context.Background(), box, status, "reason B")
 
-		cond := utils.GetSandboxCondition(status, string(agentsv1alpha1.SandboxConditionRecycling))
+		cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionRecycling))
 		require.NotNil(t, cond)
 		assert.Equal(t, "reason B", cond.Message)
 
@@ -9367,11 +9368,11 @@ func TestSandboxReconcilerPrePauseCompletesBeforePodDeletion(t *testing.T) {
 		}
 		latest := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, cli.Get(t.Context(), req.NamespacedName, latest))
-		paused := utils.GetSandboxCondition(&latest.Status, string(agentsv1alpha1.SandboxConditionPaused))
+		paused := sandboxobservation.Condition(&latest.Status, string(agentsv1alpha1.SandboxConditionPaused))
 		if paused != nil && paused.Status == metav1.ConditionTrue {
 			assert.Equal(t, 1, calls)
 			assert.Equal(t, agentsv1alpha1.SandboxLifecycleHookReasonSucceeded,
-				utils.GetSandboxCondition(&latest.Status, string(agentsv1alpha1.SandboxConditionPrePauseHook)).Reason)
+				sandboxobservation.Condition(&latest.Status, string(agentsv1alpha1.SandboxConditionPrePauseHook)).Reason)
 			assert.Error(t, cli.Get(t.Context(), req.NamespacedName, &corev1.Pod{}))
 			return
 		}
@@ -9442,12 +9443,12 @@ func TestSandboxReconcilerPrePauseFailurePassesThroughAndStaysObservable(t *test
 		}
 		latest := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, cli.Get(t.Context(), req.NamespacedName, latest))
-		paused := utils.GetSandboxCondition(&latest.Status, string(agentsv1alpha1.SandboxConditionPaused))
+		paused := sandboxobservation.Condition(&latest.Status, string(agentsv1alpha1.SandboxConditionPaused))
 		if paused != nil && paused.Status == metav1.ConditionTrue {
 			// Single attempt: the failing hook executed exactly once and its
 			// terminal Failed result stays observable after pause completion.
 			assert.Equal(t, 1, calls)
-			hookCond := utils.GetSandboxCondition(&latest.Status, string(agentsv1alpha1.SandboxConditionPrePauseHook))
+			hookCond := sandboxobservation.Condition(&latest.Status, string(agentsv1alpha1.SandboxConditionPrePauseHook))
 			require.NotNil(t, hookCond)
 			assert.Equal(t, agentsv1alpha1.SandboxLifecycleHookReasonFailed, hookCond.Reason)
 			assert.Contains(t, hookCond.Message, "lifecycle transition continues")
@@ -9531,7 +9532,7 @@ func TestSandboxReconcilerDoesNotRunPrePauseForCompletedPause(t *testing.T) {
 	latest := &agentsv1alpha1.Sandbox{}
 	require.NoError(t, cli.Get(t.Context(), req.NamespacedName, latest))
 	assert.Zero(t, calls)
-	assert.Nil(t, utils.GetSandboxCondition(&latest.Status, string(agentsv1alpha1.SandboxConditionPrePauseHook)))
+	assert.Nil(t, sandboxobservation.Condition(&latest.Status, string(agentsv1alpha1.SandboxConditionPrePauseHook)))
 }
 
 // A sandbox that another actor already removed must not turn the shutdown

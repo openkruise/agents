@@ -30,7 +30,7 @@ import (
 	"k8s.io/klog/v2"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils/logs"
 	"github.com/openkruise/agents/proto/envd/process"
 	"github.com/openkruise/agents/proto/envd/process/processconnect"
@@ -178,7 +178,7 @@ func (p *processAPI) Run(ctx context.Context, req RunCommandRequest) (RunCommand
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	clientContext, callInfo := connect.NewClientContext(ctxWithTimeout)
-	callInfo.RequestHeader().Set(accessTokenHeader, utils.GetAccessToken(sbx))
+	callInfo.RequestHeader().Set(accessTokenHeader, sandboxobservation.AccessToken(sbx))
 	// The Basic user credential is caller-supplied: it is sent only when
 	// req.AuthUser expresses a user identity for the runtime to resolve.
 	if req.AuthUser != "" {

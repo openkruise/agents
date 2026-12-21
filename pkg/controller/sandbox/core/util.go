@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 )
@@ -60,7 +61,7 @@ func ensureStopPaused(
 	waitForPodDeletion bool,
 ) error {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 	if pod != nil {
 		if pod.DeletionTimestamp.IsZero() {
 			key := GetControllerKey(box)
@@ -117,7 +118,7 @@ func ensureCheckpointPaused(
 	args EnsureFuncArgs,
 ) error {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
-	cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+	cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 	// Ensure checkpoint is completed before proceeding to pod deletion.
 	// The scope is derived from sandbox.spec.persistentContents: requested
 	// dump contents (filesystem/memory) are passed through and podInfo is

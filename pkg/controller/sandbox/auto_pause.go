@@ -33,6 +33,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/pausedretention"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 )
@@ -171,7 +172,7 @@ func (r *SandboxReconciler) handleAutoPause(
 			}
 		}
 		if resumeTime == nil {
-			pausedCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+			pausedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 			if pausedCond == nil || pausedCond.Status != metav1.ConditionTrue {
 				// Pause completion can remove the Pod before the Paused condition is
 				// persisted. Poll until the state settles so a schedule written by the
@@ -270,7 +271,7 @@ func (r *SandboxReconciler) calculatePauseTime(
 	// to pause on a policy the user has not finished fixing is the conservative
 	// answer. The cost is that an error confined to the resume rule also holds
 	// off the pause rule. Resume is left alone — see handleAutoPause.
-	if cond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid)); cond != nil && cond.Status == metav1.ConditionFalse {
+	if cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionProbeValid)); cond != nil && cond.Status == metav1.ConditionFalse {
 		logger.V(3).Info("auto-pause: probe configuration invalid, fail-closed", "reason", cond.Reason)
 		return nil
 	}
@@ -305,7 +306,7 @@ func (r *SandboxReconciler) calculatePauseTime(
 	}
 
 	condType := agentsv1alpha1.ProbeConditionType(rule.Probe)
-	cond := utils.GetSandboxCondition(newStatus, condType)
+	cond := sandboxobservation.Condition(newStatus, condType)
 	if cond == nil {
 		// Probe condition not yet available
 		logger.V(3).Info("auto-pause: probe condition not found", "probe", rule.Probe)
@@ -387,7 +388,7 @@ func scheduleProbeHealthy(box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.Sa
 	if rule.Probe == "" {
 		return false
 	}
-	cond := utils.GetSandboxCondition(status, agentsv1alpha1.ProbeConditionType(rule.Probe))
+	cond := sandboxobservation.Condition(status, agentsv1alpha1.ProbeConditionType(rule.Probe))
 	return cond != nil && cond.Status == metav1.ConditionTrue
 }
 
@@ -436,7 +437,7 @@ func (r *SandboxReconciler) calculateResumeTime(
 		return nil
 	}
 	condType := agentsv1alpha1.ProbeConditionType(rule.Probe)
-	cond := utils.GetSandboxCondition(newStatus, condType)
+	cond := sandboxobservation.Condition(newStatus, condType)
 	if cond == nil || cond.Status != metav1.ConditionTrue {
 		logger.V(3).Info("auto-pause: resume probe condition not available or not true", "probe", rule.Probe)
 		return nil
@@ -604,7 +605,7 @@ func (r *SandboxReconciler) tryResume(
 	// just when Spec.Paused or Phase says Paused — those reflect intent, not
 	// the actual pause state. Otherwise the resume time is stale and no
 	// state transition is needed.
-	pausedCond := utils.GetSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
+	pausedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 	if pausedCond == nil || pausedCond.Status != metav1.ConditionTrue {
 		klog.FromContext(ctx).Info("auto-pause: resume time reached but sandbox not paused, waiting", "sandbox", klog.KObj(box))
 		return defaultAutoPauseRequeueInterval, nil

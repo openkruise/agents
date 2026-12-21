@@ -30,6 +30,7 @@ import (
 
 	agents "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	session "github.com/openkruise/agents/pkg/sessionservice"
@@ -170,7 +171,7 @@ func (s *Store) GetMemberRuntimeToken(ctx context.Context, parent session.Sessio
 		state != sandboxstate.Running {
 		return "", &session.Error{Reason: "BoundSandboxUnavailable"}
 	}
-	return utils.GetAccessToken(&box), nil
+	return sandboxobservation.AccessToken(&box), nil
 }
 
 func ownedMember(parent session.SessionService, box *agents.Sandbox) bool {
