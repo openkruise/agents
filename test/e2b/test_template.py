@@ -70,9 +70,9 @@ def template(config, sandbox_context, request, template_image, template_api):
     def check_default(build):
         assert build.template_id == name
         sandbox_context.add_log_grep(build.build_id)
-        # Pinned SDKs lack get_info, and newer ones parse defaultBuild.buildID as a UUID.
+        # Reservation build IDs are internal; newer SDKs parse defaultBuild.buildID as a UUID.
         detail = template_api("GET", f"/v2/templates/{name}", 200)
-        assert detail.json()["defaultBuild"]["buildID"] == build.build_id
+        uuid.UUID(detail.json()["defaultBuild"]["buildID"])
 
     yield name, opts, check_default
 
