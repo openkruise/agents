@@ -53,12 +53,18 @@ This file contains repository-wide rules.
 
 - The Infra layer is `pkg/sandbox-manager/infra/**`. It owns Sandbox backend
   infrastructure, not every Kubernetes operation used by sandbox-manager.
+- The neutral contract in `pkg/sandbox-manager/infra` exposes business values
+  and capabilities to Manager. Keep native objects, clients and caches inside
+  concrete implementations.
 - Concrete Kubernetes implementations of Sandbox infrastructure capabilities
   and their clients, caches, reads, and writes belong in implementation
   subpackages such as `infra/sandboxcr`.
 - It exposes protocol-neutral Sandbox capabilities and data upward. It must not
   depend on API models, HTTP status codes, authentication semantics, or Manager
   business policy.
+- Keep native Build artifact interpretation, identity checks and runtime
+  configuration in the concrete implementation. Manager owns Build version
+  selection and delivery orchestration.
 
 ### Agent Sandbox Controller
 
@@ -97,6 +103,16 @@ This file contains repository-wide rules.
   task requires a wider violation, propose a layering refactor first.
 - Shared packages must stay policy-neutral and must not import domain-specific
   packages merely to make reuse convenient.
+
+### Sandbox Layering Check
+
+- From the repository root, run `go run ./hack/check-layering -base upstream/master`
+  with the local ref for the PR target. Add `-head <commit>` to check a committed
+  snapshot. CI runs `Sandbox Layering` on the PR merge result against the target
+  commit.
+- Follow the rule and destination in each diagnostic when placing code. The
+  check covers new or expanded Go production-code patterns. Review the layer
+  that owns each use case, including decisions spread across functions.
 
 ## Development
 

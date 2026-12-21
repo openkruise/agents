@@ -3,6 +3,17 @@
 This directory implements the E2B-compatible API layer. It owns protocol
 behavior and delegates protocol-independent use cases to Manager.
 
+## Template Builds
+
+- Translate the requested template reference and request settings into Manager
+  inputs. Let Manager choose the Build version and orchestrate delivery. Pass
+  neutral values through when rendering a response.
+- For example, a snapshot response can use the public ID in
+  `infra.CheckpointInfo.CheckpointID`. A Build's checkpoint artifact belongs
+  to concrete Infra and the resulting claim or clone decision belongs to Manager.
+- Run the [sandbox layering check](../../../AGENTS.md#sandbox-layering-check)
+  after changing these boundaries.
+
 ## Protocol Contract
 
 - Before changing endpoints, status codes, request/response fields, or
