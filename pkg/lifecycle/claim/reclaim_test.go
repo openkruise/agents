@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -92,7 +93,7 @@ func TestPickForReclaim(t *testing.T) {
 		pickCache := &sync.Map{}
 		prepared := false
 		request := ReclaimPickOptions{Receiver: receiver}
-		request.Prepare = func(ctx context.Context, picked *ReclaimPickResult) error {
+		request.BeforeLock = func(ctx context.Context, picked *ReclaimPickResult) error {
 			current := &v1alpha1.Sandbox{}
 			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(picked.Donor), current))
 			require.Empty(t, current.Annotations[v1alpha1.AnnotationLock])
@@ -114,11 +115,20 @@ func TestPickForReclaim(t *testing.T) {
 		require.Equal(t, receiver.Name, locked.Annotations[v1alpha1.AnnotationReclaimDonorOf])
 	})
 
-	t.Run("empty pool name is rejected up front", func(t *testing.T) {
+	t.Run("cancellation during selection is not a stock shortage", func(t *testing.T) {
 		receiver := reclaimReceiver()
-		delete(receiver.Labels, v1alpha1.LabelSandboxPool)
-		_, err := PickForReclaim(t.Context(), ReclaimPickOptions{Receiver: receiver}, &sync.Map{}, reclaimTestClient(t))
-		require.ErrorContains(t, err, "reclaim pool is empty")
+		donor, pod := availableDonor(receiver.Spec.Runtimes)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cli := interceptor.NewClient(reclaimTestClient(t, donor, pod), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				defer cancel()
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		_, err := PickForReclaim(ctx, ReclaimPickOptions{Receiver: receiver}, &sync.Map{}, cli)
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotErrorIs(t, err, ErrNoReclaimCandidate)
 	})
 }
 
@@ -148,14 +158,45 @@ func TestRuntimeConfigsEqual(t *testing.T) {
 	}
 }
 
-// Check the specific rejection and the no-stock result visible to the caller.
+// Exercise both the candidate reason and the result visible to the caller.
 func TestCheckReclaimCandidate(t *testing.T) {
-	opts := ReclaimPickOptions{Receiver: reclaimReceiver()}
+	receiver := reclaimReceiver()
+	receiver.Status.UpdateRevision = "receiver-revision"
+	receiver.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+		Name: "main", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")}},
+	}}}}
+	opts := ReclaimPickOptions{Receiver: receiver, TargetRevision: receiver.Status.UpdateRevision}
 	for _, tt := range []struct {
 		name   string
 		reason string
 		change func(*v1alpha1.Sandbox, *corev1.Pod)
 	}{
+		{"matching revision", "", func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Labels[v1alpha1.PodLabelTemplateHash] = receiver.Status.UpdateRevision
+		}},
+		{"compatible revision drift", "", func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Spec = *receiver.Spec.Template.Spec.DeepCopy()
+		}},
+		{"runtime TLS mismatch", ReclaimRejectRuntimesMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
+			metav1.SetMetaDataAnnotation(&donor.ObjectMeta, v1alpha1.AnnotationRuntimeTLSPort, "49984")
+		}},
+		{"resize changes QoS", ReclaimRejectResizeQoS, func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Spec.Containers = []corev1.Container{{Name: "main"}}
+		}},
+		{"missing template hash", ReclaimRejectMissingTemplateHash, func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
+			delete(pod.Labels, v1alpha1.PodLabelTemplateHash)
+		}},
+		{"missing creation timestamp", ReclaimRejectPrecheckFailed, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
+			donor.CreationTimestamp = metav1.Time{}
+		}},
+		{"donor generates a PVC", ReclaimRejectPVCVolumes, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
+			donor.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}}
+		}},
+		{"Pod has a PVC", ReclaimRejectPVCVolumes, func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Spec.Volumes = []corev1.Volume{{
+				Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+			}}
+		}},
 		{"locked by another claimer", ReclaimRejectLocked, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			utils.LockSandbox(donor, "other-lock", "other-user")
 		}},
@@ -191,7 +232,12 @@ func TestCheckReclaimCandidate(t *testing.T) {
 			reason, err := checkReclaimCandidate(t.Context(), cli, opts, donor)
 			require.NoError(t, err)
 			require.Equal(t, tt.reason, reason)
-			_, err = PickForReclaim(t.Context(), opts, &sync.Map{}, cli)
+			picked, err := PickForReclaim(t.Context(), opts, &sync.Map{}, cli)
+			if tt.reason == "" {
+				require.NoError(t, err)
+				require.Equal(t, pod.Name, picked.Pod.Name)
+				return
+			}
 			require.ErrorIs(t, err, ErrNoReclaimCandidate)
 		})
 	}

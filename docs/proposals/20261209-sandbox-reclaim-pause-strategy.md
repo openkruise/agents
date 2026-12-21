@@ -249,10 +249,13 @@ it emits a warning and immediately creates a Pod from the Sandbox template.
 
 **2. Filter candidates.** A donor must be an available, unclaimed, unlocked
 member of the original SandboxSet. Its Pod must be running, controlled by
-the donor and free of a deletion timestamp. The runtime sets must match.
+the donor and free of a deletion timestamp. The runtime sets and advertised
+runtime TLS ports must match.
+Selection and recovery skip donors whose Sandbox or actual Pod uses PVCs.
 The Pod must carry a template hash. A different revision is allowed and
 recorded on adoption. For automatic in-place updates, skip donors that
-would need a resize that changes the Pod's QoS class.
+would need a QoS class change or an image replacement. Replacing the image
+after initialization and PostResume would restart the initialized container.
 
 Initialization evaluates external approval on the receiver. A donor that
 requires approval is eligible only if the receiver also requires it. A
@@ -268,13 +271,15 @@ sandbox already exists, already passed admission, and owns its own fallback.
 
 **3. Adopt** in the order shown above. Persist the marker before locking the donor so a
 retry can find either object. Use one version-checked patch to update Pod ownership and
-identity labels. After the transfer, write the binding and reclaim count in the same
+identity labels, including the receiver's user owner label. After the
+transfer, write the binding and reclaim count in the same
 status update. A later reconcile verifies the persisted binding before deleting the donor
 with `PropagationPolicy: Orphan` and clearing the marker.
 
 **4. Do not initialize in the same reconcile.** Return and let the next reconcile observe
 the Pod through the normal path, which already calls `Initialize` after a Pod
-recreation. Adoption stays a pure ownership transfer.
+recreation. For idle probes, count time on the adopted Pod from the successful
+resume at the earliest, excluding idle time accumulated in the pool.
 
 ### Storage re-mount
 
@@ -323,13 +328,16 @@ binding in persisted Sandbox status.
 | Pod belongs to the receiver, binding is present | Delete the recorded donor and clear the marker. The ordinary resume path initializes the bound Pod. |
 | Donor or Pod name now resolves to an object with a different UID | Leave the replacement alone. |
 
-If the receiver starts deleting, release a lock for a Pod still owned by the donor. If the
-Pod already belongs to the receiver, finish donor cleanup and let receiver deletion
-handle its Pod. If the receiver object itself is gone — a force delete can bypass its
-finalizers mid-adoption — or it no longer carries a marker, the donor's own reconcile
-releases the lock and emits a warning event, so a lost receiver cannot wedge a donor out
-of the pool. A malformed marker on the receiver is discarded with a warning event instead
-of erroring forever; the donor-side release then converges on the same unlocked state.
+If the receiver is deleted or paused again before the binding is saved, use
+the marker to release the donor or remove the transferred Pod. Keep the marker
+until the transferred Pod disappears. The donor rechecks an active lock after one minute
+because receiver events do not enqueue the donor. If the receiver disappears
+or its marker no longer identifies this donor, the donor cleans up the stale lock.
+
+Both cleanup paths verify the Pod resource version before returning the donor
+to the pool. A conflict preserves the lock for retry. If the Pod is gone,
+terminating or no longer owned by the donor, the controller orphan-deletes
+the donor so the pool can replenish it.
 
 ### Admission rules
 
@@ -340,7 +348,8 @@ in `volumeClaimTemplates`, so CEL cannot type-check a rule that reads that field
 
 | Configuration with `Reclaim` | Enforcement |
 | --- | --- |
-| Volume claim templates or PVCs in the inline Pod template | Rejected by both webhooks. The controller falls back to cold creation if it encounters either on a Sandbox. |
+| Volume claim templates or PVCs in the inline Pod template | Rejected by both webhooks. A receiver with PVC volumes falls back to cold creation. |
+| PVCs in a referenced Pod template | Checked when the pool binds the template or enables Reclaim. Later template changes are covered by the controller checks. |
 | `persistentContents` includes `memory` or `ip` | Rejected by both webhooks and the CEL rule on `SandboxSpec`. |
 | `hibernateStrategy` is present | Rejected by both webhooks and the CEL rule on `PauseStrategy`. |
 | No pool label | The controller emits a warning and immediately starts cold creation. |

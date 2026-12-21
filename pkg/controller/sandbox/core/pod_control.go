@@ -292,21 +292,21 @@ func (c *PodControl) resolvePodCreateConflict(ctx context.Context, args CreatePo
 	if existing.DeletionTimestamp.IsZero() && utils.IsPodOwnedBySandbox(existing, args.Box) {
 		return existing, nil
 	}
-	if selected, err := c.selectFallbackPodName(ctx, args.Box, args.NewStatus, existing); err != nil || selected {
+	if selected, err := c.recordFallbackPodName(ctx, args.Box, args.NewStatus, existing); err != nil || selected {
 		return nil, err
 	}
 	return nil, fmt.Errorf("waiting for Pod name %s to become available: %w", key, createErr)
 }
 
-// selectFallbackPodName records a stable name when the default Pod still
+// recordFallbackPodName records a stable name when the default Pod still
 // belongs to another live Sandbox. A prior generation or a deleting Pod can
 // release the original name through normal deletion.
-func (c *PodControl) selectFallbackPodName(ctx context.Context, box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus, pod *corev1.Pod) (bool, error) {
+func (c *PodControl) recordFallbackPodName(ctx context.Context, box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus, pod *corev1.Pod) (bool, error) {
 	if status == nil || pod.Name != box.Name || !pod.DeletionTimestamp.IsZero() {
 		return false, nil
 	}
 	ref := utils.GetSandboxControllerOwnerReference(pod)
-	if ref == nil || ref.Name == box.Name || ref.UID == box.UID {
+	if ref == nil || ref.Name == box.Name {
 		return false, nil
 	}
 	owner := &agentsv1alpha1.Sandbox{}

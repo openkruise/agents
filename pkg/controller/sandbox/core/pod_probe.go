@@ -453,6 +453,7 @@ func (m *PodProbeManager) isVirtualNode(ctx context.Context, nodeName string) (b
 //  2. Probe removed from spec: remove the corresponding condition.
 //  3. Normal case: sync the pod condition (status/reason/message) to sandbox.
 func (m *PodProbeManager) syncConditions(box *agentsv1alpha1.Sandbox, pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus) {
+	resumed := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 	expectedConds := make(map[string]bool)
 	for _, probe := range box.Spec.Probes {
 		condType := agentsv1alpha1.ProbeConditionType(probe.Name)
@@ -480,6 +481,10 @@ func (m *PodProbeManager) syncConditions(box *agentsv1alpha1.Sandbox, pod *corev
 		existing := sandboxobservation.Condition(newStatus, condType)
 		transition := probeTransitionTime(existing, podCond)
 		transition = effectiveProbeTransitionTime(box, existing, transition)
+		// A warm Pod can have been idle since before this Sandbox resumed.
+		if isReclaimAdoptionCondition(resumed) && resumed.Status == metav1.ConditionTrue && transition.Before(&resumed.LastTransitionTime) {
+			transition = resumed.LastTransitionTime
+		}
 		// SetSandboxCondition is idempotent — it skips if status/reason/message all match.
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type:               condType,

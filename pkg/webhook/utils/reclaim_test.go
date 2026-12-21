@@ -48,6 +48,9 @@ func TestValidateReclaimPauseStrategy(t *testing.T) {
 	}{
 		{"nil strategy is accepted", nil, len(onePVC), []string{"memory"}, nil},
 		{"stop keeps PVCs and memory", stop, len(onePVC), []string{"memory", "ip"}, nil},
+		{"stop accepts an unused hibernate strategy", &agentsv1alpha1.PauseStrategy{
+			Type: agentsv1alpha1.PauseStrategyStop, HibernateStrategy: hibernate.HibernateStrategy,
+		}, 0, nil, nil},
 		{"hibernate keeps its own strategy", hibernate, 0, []string{"memory"}, nil},
 		{"reclaim without PVCs or state", reclaim, 0, []string{"filesystem"}, nil},
 		{"reclaim rejects PVC templates", reclaim, len(onePVC), nil,
@@ -77,6 +80,9 @@ func TestValidateReclaimPauseStrategy(t *testing.T) {
 					len(got), got.ToAggregate(), len(tt.wantFields))
 			}
 			for i, want := range tt.wantFields {
+				if want == "spec.pauseStrategy.hibernateStrategy" && got[i].Detail != "hibernateStrategy is not valid with pauseStrategy.type=Reclaim" {
+					t.Errorf("unexpected hibernateStrategy error: %s", got[i].Detail)
+				}
 				if got[i].Field != want {
 					t.Errorf("error[%d].Field = %q, want %q", i, got[i].Field, want)
 				}

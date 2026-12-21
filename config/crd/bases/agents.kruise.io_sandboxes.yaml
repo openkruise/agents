@@ -443,7 +443,7 @@ spec:
                     type: string
                 type: object
                 x-kubernetes-validations:
-                - message: hibernateStrategy is only valid with type=Hibernate
+                - message: hibernateStrategy is not valid with pauseStrategy.type=Reclaim
                   rule: '!has(self.type) || self.type != ''Reclaim'' || !has(self.hibernateStrategy)'
               pauseTime:
                 description: PauseTime - Absolute time when the sandbox will be paused

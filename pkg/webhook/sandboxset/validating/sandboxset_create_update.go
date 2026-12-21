@@ -42,6 +42,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
 	webhookutils "github.com/openkruise/agents/pkg/webhook/utils"
 )
@@ -93,22 +94,30 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 	// temporarily not Ready. The /scale subresource bypasses this webhook, so
 	// the controller-side validateTemplateRef is the steady-state backstop.
 	templateRefChanged := true
+	checkReclaimPVC := obj.Spec.PauseStrategy != nil && obj.Spec.PauseStrategy.Type == agentsv1alpha1.PauseStrategyReclaim
 	if req.Operation == admissionv1.Update {
 		old := &agentsv1alpha1.SandboxSet{}
 		if err := h.Decoder.DecodeRaw(req.OldObject, old); err != nil {
 			return admission.Errored(http.StatusBadRequest, err)
 		}
 		templateRefChanged = !equality.Semantic.DeepEqual(old.Spec.TemplateRef, obj.Spec.TemplateRef)
+		// Enabling Reclaim also changes volume compatibility for an existing reference.
+		checkReclaimPVC = checkReclaimPVC && (templateRefChanged || old.Spec.PauseStrategy == nil ||
+			old.Spec.PauseStrategy.Type != agentsv1alpha1.PauseStrategyReclaim)
 	}
-	if obj.Spec.TemplateRef != nil && templateRefChanged {
+	if obj.Spec.TemplateRef != nil && (templateRefChanged || checkReclaimPVC) {
 		template := &agentsv1alpha1.SandboxTemplate{}
 		err := h.Client.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: obj.Spec.TemplateRef.Name}, template)
 		if err == nil {
-			if sandboxtemplate.IsBuildVersion(template) {
+			if checkReclaimPVC && utils.PodTemplateHasPVC(template.Spec.Template) {
+				return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(field.NewPath("spec", "templateRef"),
+					"pauseStrategy.type=Reclaim cannot use a template with PVC volumes"))
+			}
+			if templateRefChanged && sandboxtemplate.IsBuildVersion(template) {
 				if template.DeletionTimestamp != nil || !sandboxtemplate.IsStaticReady(template) {
 					return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(field.NewPath("spec", "templateRef"), "only Ready static Versions can be referenced"))
 				}
-			} else if template.DeletionTimestamp != nil {
+			} else if templateRefChanged && template.DeletionTimestamp != nil {
 				return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(field.NewPath("spec", "templateRef"), "referenced template is being deleted"))
 			}
 		} else if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
