@@ -26,6 +26,7 @@ import (
 
 	"google.golang.org/grpc"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -809,5 +810,223 @@ func TestAddRejectsMissingNodeName(t *testing.T) {
 	// precondition that needs no node is exercised here.
 	if err := Add(nil, Options{}); err == nil {
 		t.Error("expected Add to reject an empty node name")
+	}
+}
+
+const testSharedStorage = "nas-1"
+
+// remoteSource is the status location a sharing agent publishes once a dump
+// on the shared storage succeeds.
+func remoteSource(endpoint, path string) *agentsv1alpha1.CheckpointSource {
+	return &agentsv1alpha1.CheckpointSource{
+		Type:   agentsv1alpha1.CheckpointSourceTypeRemote,
+		Remote: &agentsv1alpha1.RemoteCheckpointSource{Endpoint: endpoint, Path: path},
+	}
+}
+
+func TestReconcileSharedStorage(t *testing.T) {
+	scheme := agentTestScheme(t)
+
+	// deleting returns a succeeded checkpoint on the given location that the
+	// Sandbox controller has deleted.
+	deleting := func(loc *agentsv1alpha1.CheckpointSource, finalizers ...string) *agentsv1alpha1.Checkpoint {
+		cp := newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)
+		cp.Finalizers = append([]string{agentsv1alpha1.CheckpointFinalizer}, finalizers...)
+		cp.Status.Phase = agentsv1alpha1.CheckpointSucceeded
+		cp.Status.CheckpointId = testCheckpointA
+		cp.Status.CheckpointLocation = loc
+		cp.DeletionTimestamp = ptr.To(metav1.Now())
+		return cp
+	}
+
+	tests := []struct {
+		name string
+		cp   *agentsv1alpha1.Checkpoint
+		// sharedStorage is the agent's --shared-storage; empty runs it in
+		// node-local mode.
+		sharedStorage string
+		seedDir       bool
+
+		wantPhase     agentsv1alpha1.CheckpointPhase
+		wantLocation  *agentsv1alpha1.CheckpointSource
+		wantFinalizer bool
+		wantInUse     bool
+		wantDirExists bool
+		wantGone      bool
+	}{
+		{
+			name: "successful dump is published as a remote location",
+			cp: func() *agentsv1alpha1.Checkpoint {
+				cp := newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)
+				cp.Finalizers = []string{agentsv1alpha1.CheckpointFinalizer}
+				cp.Status.Phase = agentsv1alpha1.CheckpointCreating
+				cp.Status.CheckpointId = testCheckpointA
+				cp.Status.CheckpointLocation = localSource(testNodeName, filepath.Join("/does-not-matter", testCheckpointA))
+				return cp
+			}(),
+			sharedStorage: testSharedStorage,
+			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
+			wantLocation:  remoteSource(testSharedStorage, testCheckpointA),
+			wantFinalizer: true,
+			wantDirExists: true,
+		},
+		{
+			name:          "pod-info-only checkpoint publishes no location",
+			cp:            newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentPodInfo),
+			sharedStorage: testSharedStorage,
+			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
+		},
+		{
+			name:          "shared checkpoint in use keeps its artifacts",
+			cp:            deleting(remoteSource(testSharedStorage, testCheckpointA), agentsv1alpha1.CheckpointInUseFinalizer),
+			sharedStorage: testSharedStorage,
+			seedDir:       true,
+			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
+			wantLocation:  remoteSource(testSharedStorage, testCheckpointA),
+			wantFinalizer: true,
+			wantInUse:     true,
+			wantDirExists: true,
+		},
+		{
+			// The dump ran on another node, which any sharing agent can
+			// clean up after.
+			name:          "released shared checkpoint is reclaimed by any sharing agent",
+			cp:            deleting(remoteSource(testSharedStorage, testCheckpointA)),
+			sharedStorage: testSharedStorage,
+			seedDir:       true,
+			wantGone:      true,
+		},
+		{
+			name:          "checkpoint on another shared storage is left alone",
+			cp:            deleting(remoteSource("nas-2", testCheckpointA)),
+			sharedStorage: testSharedStorage,
+			seedDir:       true,
+			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
+			wantLocation:  remoteSource("nas-2", testCheckpointA),
+			wantFinalizer: true,
+			wantDirExists: true,
+		},
+		{
+			name:          "node-local agent leaves a shared checkpoint alone",
+			cp:            deleting(remoteSource(testSharedStorage, testCheckpointA)),
+			seedDir:       true,
+			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
+			wantLocation:  remoteSource(testSharedStorage, testCheckpointA),
+			wantFinalizer: true,
+			wantDirExists: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			if tt.seedDir {
+				if err := os.MkdirAll(filepath.Join(root, testCheckpointA), 0o700); err != nil {
+					t.Fatalf("failed to seed checkpoint directory: %v", err)
+				}
+			}
+			fc := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(tt.cp, newAgentTestSandbox(), newAgentTestPod()).
+				WithStatusSubresource(&agentsv1alpha1.Checkpoint{}).Build()
+			r := &Reconciler{
+				Client:  fc,
+				runtime: readyRuntime(),
+				opts: Options{
+					NodeName:          testNodeName,
+					CheckpointRoot:    root,
+					RuntimeClasses:    []string{testRuntimeCls},
+					CheckpointTimeout: DefaultCheckpointTimeout,
+					SharedStorage:     tt.sharedStorage,
+				},
+			}
+
+			key := types.NamespacedName{Namespace: tt.cp.Namespace, Name: tt.cp.Name}
+			if _, err := r.Reconcile(context.TODO(), ctrl.Request{NamespacedName: key}); err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+
+			got := &agentsv1alpha1.Checkpoint{}
+			getErr := fc.Get(context.TODO(), key, got)
+			if tt.wantGone {
+				if getErr == nil {
+					t.Errorf("expected checkpoint to be collected, finalizers = %v", got.Finalizers)
+				}
+			} else {
+				if getErr != nil {
+					t.Fatalf("failed to get checkpoint: %v", getErr)
+				}
+				if got.Status.Phase != tt.wantPhase {
+					t.Errorf("phase = %q, want %q (message %q)", got.Status.Phase, tt.wantPhase, got.Status.Message)
+				}
+				if !equality.Semantic.DeepEqual(got.Status.CheckpointLocation, tt.wantLocation) {
+					t.Errorf("checkpointLocation = %+v, want %+v", got.Status.CheckpointLocation, tt.wantLocation)
+				}
+				if has := controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointFinalizer); has != tt.wantFinalizer {
+					t.Errorf("has finalizer = %v, want %v", has, tt.wantFinalizer)
+				}
+				if has := controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointInUseFinalizer); has != tt.wantInUse {
+					t.Errorf("has in-use finalizer = %v, want %v", has, tt.wantInUse)
+				}
+			}
+			if _, statErr := os.Stat(filepath.Join(root, testCheckpointA)); (statErr == nil) != tt.wantDirExists {
+				t.Errorf("checkpoint directory exists = %v, want %v", statErr == nil, tt.wantDirExists)
+			}
+		})
+	}
+}
+
+func TestEnsureCheckpointRoot(t *testing.T) {
+	tests := []struct {
+		name          string
+		sharedStorage string
+		// prepare returns the checkpoint root under the given temp dir.
+		prepare       func(t *testing.T, dir string) string
+		wantErr       bool
+		wantDirExists bool
+	}{
+		{
+			name:          "node-local root is created on demand",
+			prepare:       func(_ *testing.T, dir string) string { return filepath.Join(dir, "a", "b") },
+			wantDirExists: true,
+		},
+		{
+			name:          "shared root that exists is used as is",
+			sharedStorage: testSharedStorage,
+			prepare:       func(_ *testing.T, dir string) string { return dir },
+			wantDirExists: true,
+		},
+		{
+			// A missing mount must not turn into a local directory.
+			name:          "missing shared root is rejected, not created",
+			sharedStorage: testSharedStorage,
+			prepare:       func(_ *testing.T, dir string) string { return filepath.Join(dir, "missing") },
+			wantErr:       true,
+		},
+		{
+			name:          "shared root that is a file is rejected",
+			sharedStorage: testSharedStorage,
+			prepare: func(t *testing.T, dir string) string {
+				path := filepath.Join(dir, "file")
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatalf("failed to seed the checkpoint root: %v", err)
+				}
+				return path
+			},
+			wantErr:       true,
+			wantDirExists: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := tt.prepare(t, t.TempDir())
+			err := ensureCheckpointRoot(Options{CheckpointRoot: root, SharedStorage: tt.sharedStorage})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ensureCheckpointRoot() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			info, statErr := os.Stat(root)
+			if isDir := statErr == nil && info.IsDir(); isDir != tt.wantDirExists {
+				t.Errorf("checkpoint root is a directory = %v, want %v", isDir, tt.wantDirExists)
+			}
+		})
 	}
 }

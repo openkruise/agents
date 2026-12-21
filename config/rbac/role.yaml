@@ -67,6 +67,7 @@ rules:
   - delete
   - get
   - list
+  - patch
   - watch
 - apiGroups:
   - agents.kruise.io
