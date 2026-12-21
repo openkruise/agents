@@ -83,6 +83,7 @@ func TestPickForReclaim(t *testing.T) {
 	t.Run("locks the donor and returns its pod", func(t *testing.T) {
 		receiver := reclaimReceiver()
 		donor, pod := reclaimCandidate(receiver)
+		donor.Annotations = map[string]string{"example.com/keep": "original"}
 		cli := reclaimTestClient(t, donor, pod)
 		pickCache := &sync.Map{}
 		prepared := false
@@ -107,6 +108,13 @@ func TestPickForReclaim(t *testing.T) {
 		require.Equal(t, string(receiver.UID), locked.Annotations[v1alpha1.AnnotationLock])
 		require.Equal(t, receiver.Name, locked.Annotations[v1alpha1.AnnotationOwner])
 		require.Equal(t, receiver.Name, locked.Annotations[v1alpha1.AnnotationReclaimDonorOf])
+
+		released, err := UnlockReclaimDonor(t.Context(), cli, locked)
+		require.NoError(t, err)
+		require.True(t, released)
+		unlocked := &v1alpha1.Sandbox{}
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(donor), unlocked))
+		require.Equal(t, donor.Annotations, unlocked.Annotations)
 	})
 
 	t.Run("cancellation during selection is not a stock shortage", func(t *testing.T) {

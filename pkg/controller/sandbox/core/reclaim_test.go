@@ -31,7 +31,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -190,6 +189,9 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), adoptedPod))
 	})
 
+	removePool := func(box *agentsv1alpha1.Sandbox) {
+		delete(box.Labels, agentsv1alpha1.LabelSandboxPool)
+	}
 	requireApprover := func(box *agentsv1alpha1.Sandbox) {
 		box.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = "true"
 	}
@@ -200,11 +202,8 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		wantErr   error
 		wantEvent string
 	}{
-		{name: "no origin pool falls back immediately",
-			wantEvent: agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
-			setup: func(box *agentsv1alpha1.Sandbox) {
-				delete(box.Labels, agentsv1alpha1.LabelSandboxPool)
-			}},
+		{name: "no origin pool falls back immediately", setup: removePool, wantEvent: agentsv1alpha1.SandboxResumeReasonReclaimNoStock},
+		{name: "releases the saved donor when the pool label is removed", setup: removePool, retry: true},
 		{name: "missing approver leaves the donor available", setup: requireApprover, wantErr: externalhook.ErrMisconfigured},
 		{name: "a non-reclaim sandbox is never adopted", setup: func(box *agentsv1alpha1.Sandbox) {
 			box.Spec.PauseStrategy.Type = agentsv1alpha1.PauseStrategyStop
@@ -607,9 +606,8 @@ func TestReclaimSkipsUndeliverablePod(t *testing.T) {
 
 func TestReleaseStaleReclaimDonorLock(t *testing.T) {
 	for _, tt := range []struct {
-		name                string
-		state               string
-		keepLock, wantEvent bool
+		name, state                    string
+		keepLock, donorGone, wantEvent bool
 	}{
 		{name: "receiver gone", state: "gone", wantEvent: true},
 		{name: "receiver recreated", state: "replaced"},
@@ -619,7 +617,9 @@ func TestReleaseStaleReclaimDonorLock(t *testing.T) {
 		{name: "receiver deleting", state: "deleting", keepLock: true},
 		{name: "receiver without marker", state: "unmarked"},
 		{name: "receiver read failure", state: "read error", keepLock: true},
-		{name: "donor deleted mid-release", state: "donor gone"},
+		{name: "donor deleted mid-release", state: "gone", donorGone: true},
+		{name: "donor already deleted before retirement", state: "transferred", donorGone: true},
+		{name: "Pod disappears during ownership verification", state: "pod gone", wantEvent: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -647,17 +647,21 @@ func TestReleaseStaleReclaimDonorLock(t *testing.T) {
 				funcs.Get = func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 					return errors.New("cache unavailable")
 				}
-			case "donor gone":
-				funcs.Update = func(ctx context.Context, cli client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
-					require.NoError(t, cli.Delete(ctx, obj))
-					return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxes"}, obj.GetName())
+			case "pod gone":
+				funcs.Patch = func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					require.NoError(t, c.Delete(ctx, obj))
+					return c.Patch(ctx, obj, patch, opts...)
 				}
 			}
 			objects := []client.Object{donor, pod}
-			if tt.state != "gone" && tt.state != "donor gone" && tt.state != "transferred" {
+			if tt.state != "gone" && tt.state != "pod gone" && tt.state != "transferred" {
 				objects = append(objects, receiver)
 			}
 			cli := reclaimTestClient(t, objects...)
+			if tt.donorGone {
+				// The receiver deleted the donor after the controller observed it.
+				require.NoError(t, cli.Delete(ctx, donor))
+			}
 			rec := record.NewFakeRecorder(10)
 			_, err := ReleaseStaleReclaimDonorLock(ctx, interceptor.NewClient(cli, funcs), rec, donor)
 			if tt.state == "read error" {
@@ -673,9 +677,8 @@ func TestReleaseStaleReclaimDonorLock(t *testing.T) {
 				require.True(t, apierrors.IsNotFound(err))
 				require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), pod))
 				require.True(t, utils.IsPodOwnedBySandbox(pod, receiver))
-			case tt.state == "donor gone":
+			case tt.donorGone || tt.state == "pod gone":
 				require.True(t, apierrors.IsNotFound(err))
-				require.Empty(t, recordedReclaimEvents(rec))
 			case tt.keepLock:
 				require.NoError(t, err)
 				require.Equal(t, originalAnnotations, stored.Annotations)
@@ -684,9 +687,11 @@ func TestReleaseStaleReclaimDonorLock(t *testing.T) {
 				require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationLock])
 				require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationOwner])
 				require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf])
-				if tt.wantEvent {
-					require.Contains(t, recordedReclaimEvents(rec), "released reclaim lock")
-				}
+			}
+			if tt.donorGone {
+				require.Empty(t, recordedReclaimEvents(rec))
+			} else if tt.wantEvent {
+				require.Contains(t, recordedReclaimEvents(rec), "released reclaim lock")
 			}
 		})
 	}
