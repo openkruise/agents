@@ -1245,6 +1245,8 @@ func TestCloneSandbox(t *testing.T) {
 			},
 		}
 	}
+	explicitRequest := mountRequest("explicit-auth-pv")
+	explicitRequest.Metadata["provider.example/auth"] = "explicit"
 	user := &models.CreatedTeamAPIKey{
 		ID:   keys.AdminKeyID,
 		Key:  InitKey,
@@ -1255,6 +1257,7 @@ func TestCloneSandbox(t *testing.T) {
 		name                  string
 		request               models.NewSandboxRequest
 		checkpointAnnotations map[string]string
+		metadataOverrides     map[string]string
 		expectError           *web.ApiError
 		postCheck             func(t *testing.T, resp *models.Sandbox, controller *Controller)
 		setup                 func(t *testing.T)
@@ -1458,6 +1461,26 @@ func TestCloneSandbox(t *testing.T) {
 			},
 		},
 		{
+			name:              "clone with csi mount merges provider authorization once",
+			request:           explicitRequest,
+			metadataOverrides: map[string]string{"provider.example/auth": "explicit+generated"},
+			setup: func(t *testing.T) {
+				createTestCSIVolumes(t, controller, "explicit-auth-pv")
+				setStorageAuthHook(t, func(context.Context, ctrlclient.Client, []v1alpha1.CSIMountConfig) (string, string, error) {
+					return "provider.example/auth", "generated", nil
+				})
+				original := csiutils.MergeStorageAuthAnnotation
+				calls := 0
+				t.Cleanup(func() { csiutils.MergeStorageAuthAnnotation = original; assert.Equal(t, 1, calls) })
+				csiutils.MergeStorageAuthAnnotation = func(explicit, generated string) (string, error) {
+					calls++
+					return explicit + "+" + generated, nil
+				}
+			},
+			postCheck: func(t *testing.T, resp *models.Sandbox, controller *Controller) {
+				assert.Equal(t, "explicit+generated", GetSandbox(t, resp.SandboxID, fc).Annotations["provider.example/auth"])
+			},
+		}, {
 			name: "clone with csi mount success",
 			checkpointAnnotations: map[string]string{
 				v1alpha1.AnnotationStorageAuth:     "old-mount-scope",
@@ -1531,6 +1554,9 @@ func TestCloneSandbox(t *testing.T) {
 				for k, v := range tt.request.Metadata {
 					if !ValidateMetadataKey(k) {
 						continue
+					}
+					if merged, ok := tt.metadataOverrides[k]; ok {
+						v = merged
 					}
 					assert.Equal(t, v, sbx.Metadata[k], fmt.Sprintf("metadata key: %s", k))
 				}

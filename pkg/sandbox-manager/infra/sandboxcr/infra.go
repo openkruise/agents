@@ -294,7 +294,7 @@ func (i *Infra) cloneSandbox(ctx context.Context, opts createOptions) (*Sandbox,
 		return nil, metrics, err
 	}
 	log.V(logs.DebugLogLevel).Info("starting clone", "namespace", opts.Namespace, "checkpointID", opts.Source)
-	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts)
+	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts, opts.Metadata)
 	if err != nil {
 		return nil, metrics, err
 	}

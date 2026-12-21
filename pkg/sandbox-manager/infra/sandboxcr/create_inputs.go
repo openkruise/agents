@@ -146,7 +146,7 @@ func (mounts requestMounts) applyStorageAuth(annotations map[string]string) {
 	}
 }
 
-func (i *Infra) resolveRequestMounts(ctx context.Context, mounts []infra.MountConfig) (requestMounts, error) {
+func (i *Infra) resolveRequestMounts(ctx context.Context, mounts []infra.MountConfig, metadata map[string]string) (requestMounts, error) {
 	if len(mounts) == 0 {
 		return requestMounts{}, nil
 	}
@@ -176,7 +176,7 @@ func (i *Infra) resolveRequestMounts(ctx context.Context, mounts []infra.MountCo
 	}
 	resolved := requestMounts{options: options}
 	if csiutils.BuildStorageAuthAnnotation != nil {
-		resolved.authKey, resolved.authValue, err = csiutils.BuildStorageAuthAnnotation(ctx, i.Cache.GetClient(), configs)
+		resolved.authKey, resolved.authValue, err = csiutils.BuildRequestStorageAuthAnnotation(ctx, i.Cache.GetClient(), configs, metadata)
 		if err != nil {
 			return requestMounts{}, managererrors.WrapError(managererrors.ErrorInternal, err, "%s", err)
 		}
