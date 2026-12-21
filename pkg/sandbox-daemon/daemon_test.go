@@ -62,9 +62,11 @@ type fakeRuntime struct {
 	listContainersErr error
 	checkpointErr     error
 
-	sandboxReqs    []*runtimeapi.ListPodSandboxRequest
-	containerReqs  []*runtimeapi.ListContainersRequest
-	checkpointReqs []*runtimeapi.CheckpointPodRequest
+	sandboxReqs         []*runtimeapi.ListPodSandboxRequest
+	containerReqs       []*runtimeapi.ListContainersRequest
+	checkpointReqs      []*runtimeapi.CheckpointPodRequest
+	containerStatusReqs []*runtimeapi.ContainerStatusRequest
+	containerStatusErr  error
 }
 
 func (f *fakeRuntime) ListPodSandbox(_ context.Context, in *runtimeapi.ListPodSandboxRequest, _ ...grpc.CallOption) (*runtimeapi.ListPodSandboxResponse, error) {
@@ -89,6 +91,24 @@ func (f *fakeRuntime) CheckpointPod(_ context.Context, in *runtimeapi.Checkpoint
 		return nil, f.checkpointErr
 	}
 	return &runtimeapi.CheckpointPodResponse{}, nil
+}
+
+func (f *fakeRuntime) ContainerStatus(_ context.Context, in *runtimeapi.ContainerStatusRequest, _ ...grpc.CallOption) (*runtimeapi.ContainerStatusResponse, error) {
+	f.containerStatusReqs = append(f.containerStatusReqs, in)
+	if f.containerStatusErr != nil {
+		return nil, f.containerStatusErr
+	}
+	for _, c := range f.containers {
+		if c.GetId() == in.GetContainerId() {
+			return &runtimeapi.ContainerStatusResponse{Status: &runtimeapi.ContainerStatus{
+				Id:       c.GetId(),
+				Metadata: c.GetMetadata(),
+				ImageRef: c.GetImageRef(),
+				ImageId:  c.GetImageId(),
+			}}, nil
+		}
+	}
+	return &runtimeapi.ContainerStatusResponse{Status: &runtimeapi.ContainerStatus{Id: in.GetContainerId()}}, nil
 }
 
 // readyRuntime is a runtime holding one ready sandbox with two running
@@ -1032,5 +1052,40 @@ func TestEnsureCheckpointRoot(t *testing.T) {
 				t.Errorf("checkpoint root is a directory = %v, want %v", isDir, tt.wantDirExists)
 			}
 		})
+	}
+}
+
+func TestCollectContainerImages(t *testing.T) {
+	fake := &fakeRuntime{
+		containers: []*runtimeapi.Container{
+			{Id: "ctr-main", Metadata: &runtimeapi.ContainerMetadata{Name: "main"}, ImageRef: "repo/ubuntu@sha256:repodigest", ImageId: "sha256:configdigest"},
+			{Id: "ctr-side", Metadata: &runtimeapi.ContainerMetadata{Name: "side"}, ImageRef: "repo/side@sha256:side digest", ImageId: "sha256:sideconfig"},
+		},
+	}
+	r := &Reconciler{runtime: fake}
+	got := r.collectContainerImages(context.Background(), []string{"ctr-main", "ctr-side"})
+	if len(got) != 2 {
+		t.Fatalf("expected 2 container images, got %d", len(got))
+	}
+	if got[0].Name != "main" || got[0].ImageRef != "repo/ubuntu@sha256:repodigest" || got[0].ImageID != "sha256:configdigest" {
+		t.Errorf("main image mismatch: %+v", got[0])
+	}
+	if got[1].Name != "side" || got[1].ImageID != "sha256:sideconfig" {
+		t.Errorf("side image mismatch: %+v", got[1])
+	}
+	if len(fake.containerStatusReqs) != 2 {
+		t.Errorf("expected 2 ContainerStatus calls, got %d", len(fake.containerStatusReqs))
+	}
+}
+
+func TestCollectContainerImagesSkipsStatusError(t *testing.T) {
+	fake := &fakeRuntime{
+		containers:         []*runtimeapi.Container{{Id: "ctr-main", Metadata: &runtimeapi.ContainerMetadata{Name: "main"}}},
+		containerStatusErr: errors.New("status unavailable"),
+	}
+	r := &Reconciler{runtime: fake}
+	got := r.collectContainerImages(context.Background(), []string{"ctr-main"})
+	if len(got) != 0 {
+		t.Fatalf("expected 0 images on status error, got %d", len(got))
 	}
 }

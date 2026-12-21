@@ -38,6 +38,7 @@ type runtimeService interface {
 	ListPodSandbox(ctx context.Context, in *runtimeapi.ListPodSandboxRequest, opts ...grpc.CallOption) (*runtimeapi.ListPodSandboxResponse, error)
 	ListContainers(ctx context.Context, in *runtimeapi.ListContainersRequest, opts ...grpc.CallOption) (*runtimeapi.ListContainersResponse, error)
 	CheckpointPod(ctx context.Context, in *runtimeapi.CheckpointPodRequest, opts ...grpc.CallOption) (*runtimeapi.CheckpointPodResponse, error)
+	ContainerStatus(ctx context.Context, in *runtimeapi.ContainerStatusRequest, opts ...grpc.CallOption) (*runtimeapi.ContainerStatusResponse, error)
 }
 
 // dialRuntimeService connects to the CRI runtime service at endpoint, which
