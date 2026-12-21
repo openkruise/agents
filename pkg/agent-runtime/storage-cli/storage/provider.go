@@ -44,10 +44,7 @@ type Provider interface {
 	// Mount performs the driver-specific mount. The default open-source
 	// implementation forwards to the CSI plugin via NodePublishVolume; see
 	// RunNodePublishVolume.
-	//
-	// debug controls whether sensitive fields (e.g. PublishContext) are included
-	// in log output. Pass true only in non-production environments.
-	Mount(ctx context.Context, req *csi.NodePublishVolumeRequest, debug bool) error
+	Mount(ctx context.Context, req *csi.NodePublishVolumeRequest) error
 
 	// Unmount performs the driver-specific unmount. Drivers that have not
 	// implemented unmount yet may return nil.
