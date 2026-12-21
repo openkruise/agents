@@ -85,3 +85,23 @@ func TestPodNameFor(t *testing.T) {
 		})
 	}
 }
+
+func TestPauseStrategyTypeFor(t *testing.T) {
+	tests := []struct {
+		name string
+		box  *Sandbox
+		want PauseStrategyType
+	}{
+		{"nil sandbox", nil, PauseStrategyStop},
+		{"no strategy", &Sandbox{}, PauseStrategyStop},
+		{"untyped strategy", &Sandbox{Spec: SandboxSpec{PauseStrategy: &PauseStrategy{}}}, PauseStrategyStop},
+		{"stop", &Sandbox{Spec: SandboxSpec{PauseStrategy: &PauseStrategy{Type: PauseStrategyStop}}}, PauseStrategyStop},
+		{"hibernate", &Sandbox{Spec: SandboxSpec{PauseStrategy: &PauseStrategy{Type: PauseStrategyHibernate}}}, PauseStrategyHibernate},
+		{"reclaim", &Sandbox{Spec: SandboxSpec{PauseStrategy: &PauseStrategy{Type: PauseStrategyReclaim}}}, PauseStrategyReclaim},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, PauseStrategyTypeFor(tt.box))
+		})
+	}
+}
