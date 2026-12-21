@@ -82,8 +82,8 @@ OpenAPI specification as follows. The E2B project is the team here.
 | `name` | `NewSecret` | `Secret` | `NewSecret.name`, `Secret.name` | Required on create. 1–128 characters, `^[a-zA-Z0-9_-]+$`, lowercased by the server, unique within the team. A lowercased name that starts with `sec_` is rejected with 400. Cannot be changed. |
 | `value` | `NewSecret`, `SecretUpdate` | never | `NewSecret.value`, `SecretUpdate.value` | Required on create. At most 16 KiB. Not returned by any endpoint. |
 | `metadata` | `NewSecret`, `SecretUpdate` | `Secret` | `SecretMetadata` | Optional on write; always present in a response and `{}` when empty. At most 32 entries, keys up to 128 bytes, values up to 1024 bytes and 8192 bytes in total. On update an omitted field keeps its current value and `"metadata": {}` clears it. |
-| `currentVersion` | none | `Secret` | `Secret.currentVersion` | int64. Starts at 1 and is incremented only when the value changes. |
-| `createdAt`, `updatedAt` | none | `Secret` | `date-time` fields of the same names | UTC, second precision. |
+| `currentVersion` | none | `Secret` | `Secret.currentVersion` | int64. Starts at 1 and is incremented by every successful update that carries `value`, whether or not the new value differs. A metadata-only update leaves it unchanged. |
+| `createdAt`, `updatedAt` | none | `Secret` | `date-time` fields of the same names | UTC, second precision. `updatedAt` is refreshed by every successful update, including a metadata-only one. |
 | `randomizedPlaceholder` | `NewSecret` | `Secret` | Boolean field of the same name | Optional, default false. Cannot be changed. |
 | `placeholder` | none | `Secret` | `Secret.placeholder` | Derived from the name or the randomized placeholder, see below. Returned by create and list, by get unless `includePlaceholder=false`, and never by update. |
 | `limit`, `nextToken` | list query | none | `paginationLimit`, `paginationNextToken` | `limit` is 1–100, default 100. An invalid value returns 400. |
@@ -154,7 +154,7 @@ Each secret is one Kubernetes Secret object in the namespace given by
 | `agents.kruise.io/e2b-secret-id` | `secretID` | sandbox-manager, Agentio | `sec_` plus 16 hex characters. |
 | `agents.kruise.io/e2b-secret-team` | Owner scope; the E2B project | sandbox-manager, Agentio | `Team.Name`; `admin` for the admin team. |
 | `agents.kruise.io/e2b-secret-name` | `name` | sandbox-manager, Agentio | Canonical lowercase name. |
-| `agents.kruise.io/e2b-secret-randomized-placeholder` | `randomizedPlaceholder`, `placeholder` | sandbox-manager, Agentio | Present only when `randomizedPlaceholder` is enabled. |
+| `agents.kruise.io/e2b-secret-randomized-placeholder` | `randomizedPlaceholder`, `placeholder` | sandbox-manager, Agentio | The full placeholder, `${e2b.secrets.v2.<random>}`. Present only when `randomizedPlaceholder` is enabled. |
 | `agents.kruise.io/e2b-secret-metadata` | `metadata` | sandbox-manager | Metadata JSON. |
 | `agents.kruise.io/e2b-secret-version` | `currentVersion` | sandbox-manager | Decimal integer. |
 | `agents.kruise.io/e2b-secret-created-at` | `createdAt` | sandbox-manager | UTC, second precision, `time.RFC3339`. |
