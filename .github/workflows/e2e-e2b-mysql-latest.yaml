@@ -109,9 +109,11 @@ jobs:
           fi
 
       - name: Load cached inplace update images
+        env:
+          CACHE_HIT: ${{ steps.docker-images.outputs.cache-hit }}
         run: |
           # A partial cache hit only guarantees the base image.
-          if [ "${{ steps.docker-images.outputs.cache-hit }}" = "true" ] && [ -f /tmp/docker-images/inplace-update.tar ]; then
+          if [ "$CACHE_HIT" = "true" ] && [ -f /tmp/docker-images/inplace-update.tar ]; then
             echo "Using cached inplace-update image"
             docker load -i /tmp/docker-images/inplace-update.tar
           else

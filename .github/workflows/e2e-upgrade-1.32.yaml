@@ -11,7 +11,7 @@ permissions: read-all
 
 jobs:
   sandbox-upgrade:
-    uses: ./.github/workflows/e2e-upgrade.yaml
+    uses: $/.github/workflows/e2e-upgrade.yaml
     with:
       kind_version: 'v0.22.0'
       kind_image: 'kindest/node:v1.32.0'

@@ -28,7 +28,7 @@ concurrency:
 jobs:
   sandbox-upgrade:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/e2e-upgrade.yaml
+    uses: $/.github/workflows/e2e-upgrade.yaml
     with:
       kind_version: 'v0.33.0'
       kind_image: 'kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5'
