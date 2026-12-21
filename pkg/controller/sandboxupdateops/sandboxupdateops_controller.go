@@ -191,7 +191,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		patchErr = r.patchResumeSucceedSandboxes(ctx, resumeSucceedCandidates, ops)
 		if len(candidates) > 0 {
 			var upgradeErr error
-			upgradeErr, requeueConfiguration = r.startCandidateUpgrades(ctx, ops, candidates, updating, failed, total)
+			requeueConfiguration, upgradeErr = r.startCandidateUpgrades(ctx, ops, candidates, updating, failed, total)
 			if patchErr == nil {
 				patchErr = upgradeErr
 			}
@@ -235,10 +235,10 @@ func (r *Reconciler) anotherOpsUpdating(ctx context.Context, ops *agentsv1alpha1
 }
 
 // startCandidateUpgrades patches up to maxUnavailable-minus-in-progress
-// candidates, accounting for in-progress and failed updates. It returns the
-// first patch error and whether an unclaimed configuration update needs a
-// timed requeue.
-func (r *Reconciler) startCandidateUpgrades(ctx context.Context, ops *agentsv1alpha1.SandboxUpdateOps, candidates []*agentsv1alpha1.Sandbox, updating, failed, total int32) (error, bool) {
+// candidates, accounting for in-progress and failed updates. It returns
+// whether an unclaimed configuration update needs a timed requeue and the
+// first patch error.
+func (r *Reconciler) startCandidateUpgrades(ctx context.Context, ops *agentsv1alpha1.SandboxUpdateOps, candidates []*agentsv1alpha1.Sandbox, updating, failed, total int32) (bool, error) {
 	maxConcurrent := calculateMaxUnavailable(ops.Spec.UpdateStrategy.MaxUnavailable, total)
 	toUpgrade := int(maxConcurrent) - int(updating) - int(failed)
 	if toUpgrade > len(candidates) {
@@ -266,7 +266,7 @@ func (r *Reconciler) startCandidateUpgrades(ctx context.Context, ops *agentsv1al
 			}
 		}
 	}
-	return patchErr, requeueConfiguration
+	return requeueConfiguration, patchErr
 }
 
 // patchResumeSucceedSandboxes applies template patches (phase 2) to sandboxes

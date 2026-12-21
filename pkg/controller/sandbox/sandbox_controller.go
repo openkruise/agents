@@ -316,8 +316,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// span this early does not produce noise.
 	ctx, reconcileSpan := tracing.StartReconcileSpan(ctx, box)
 	reconcileSpan.SetAttributes(attribute.String(tracing.AttrSandboxPhase, string(box.Status.Phase)))
-	ctx = annotateReconcileSpan(ctx, box, reconcileSpan)
-	logger = klog.FromContext(ctx)
+	ctx, logger = annotateReconcileSpan(ctx, logger, box, reconcileSpan)
 	// End the Reconcile span with the final Reconcile error via defer: a
 	// failing iteration is marked failed and always retained even when the
 	// error path is not wrapped in its own child span. Keep the closure: a
@@ -477,11 +476,12 @@ func (r *SandboxReconciler) applyCreationRateLimitRequeue(ctx context.Context, b
 
 // annotateReconcileSpan records condition values at the start of this Reconcile
 // iteration so the before->after transition is visible when comparing this span
-// with the child updateSandboxStatus span. It returns a context whose logger
-// carries the trace ID and, when present, the user operation that started the
-// trace (propagated via baggage in the CR annotation) so logs can be filtered
-// by operation.
-func annotateReconcileSpan(ctx context.Context, box *agentsv1alpha1.Sandbox, span trace.Span) context.Context {
+// with the child updateSandboxStatus span. It extends the given logger (which
+// keeps its sandbox key-value) with the trace ID and, when present, the user
+// operation that started the trace (propagated via baggage in the CR
+// annotation) so logs can be filtered by operation, and returns the context
+// carrying that logger.
+func annotateReconcileSpan(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.Sandbox, span trace.Span) (context.Context, klog.Logger) {
 	for _, cond := range box.Status.Conditions {
 		span.SetAttributes(attribute.String(
 			tracing.AttrConditionPrefix+cond.Type,
@@ -493,9 +493,10 @@ func annotateReconcileSpan(ctx context.Context, box *agentsv1alpha1.Sandbox, spa
 		if op := tracing.TraceOperationFromContext(ctx); op != "" {
 			logValues = append(logValues, tracing.TraceOperationLogKey, op)
 		}
-		ctx = klog.NewContext(ctx, klog.FromContext(ctx).WithValues(logValues...))
+		logger = logger.WithValues(logValues...)
+		ctx = klog.NewContext(ctx, logger)
 	}
-	return ctx
+	return ctx, logger
 }
 
 // reconcileTerminating drives deletion of a sandbox whose DeletionTimestamp is
