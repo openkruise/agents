@@ -75,7 +75,10 @@ flowchart TD
     C -->|No pool, receiver PVCs or timeout| E[Create Pod from receiver template]
     B -->|Transferred| F[Persist binding and clean up donor]
     D --> F
-    F --> G[Initialize and restore mounts]
+    F --> I[Align configuration in place and wait for Pod Ready]
+    I -->|Success| G[Initialize and restore mounts]
+    I -->|Incompatible| J[Persist cold fallback and remove the adopted Pod]
+    J --> E
     E --> G
     G --> H[Run PostResume and publish readiness]
 ```
@@ -91,9 +94,12 @@ selection and recovery check donor compatibility.
 - Runtime names and advertised TLS ports must match. If the donor requires
   external approval, the receiver must also require it. A missing required
   approver blocks resume before the controller takes a donor.
-- Compare the Pod hash with the **current** target revision. Drift is allowed.
-  For automatic in-place updates, skip candidates that would change QoS or
-  restart a container by replacing its image after initialization and PostResume.
+- Compare the Pod hash with the current target revision. `Recreate` and
+  `CheckpointRestore` require a match. With no upgrade policy, `InplaceUpdate`
+  or `InstallerUpdate`, a different revision is eligible if the immutable
+  template fields, init containers and non-resizable resources match.
+  Skip memory downscales, requests above retained limits and changes to
+  the live Pod's QoS class.
 
 The controller retries once per second for up to five seconds after
 `Resumed` transitions to false. This deadline survives restarts.
@@ -110,17 +116,17 @@ propagate to the caller.
    concurrent claims and resumes.
 3. In one optimistic patch, transfer the Pod controller reference, stamp the
    receiver identity and copy the user's owner label from its template.
-4. Persist `status.podInfo` and increment `status.reclaimCount` in one status
-   write. A later reconcile verifies the binding, deletes the locked donor
-   with orphan propagation and UID/version preconditions, then clears the marker.
+4. Persist `status.podInfo`. A later reconcile verifies the binding, deletes
+   the locked donor with orphan propagation and UID/version preconditions,
+   then clears the marker.
 
 | State observed after interruption | Recovery |
 | --- | --- |
 | Pod still belongs to the recorded donor | Revalidate eligibility and acquire or resume the lock. Cancel if the receiver changed or another claimant won. |
-| Receiver owns the Pod but the binding is missing | Publish the binding and count before deleting the donor. |
-| Receiver already recorded the binding | Finish cleanup without incrementing the count again. |
+| Receiver owns the Pod but the binding is missing | Publish the binding before deleting the donor. |
+| Receiver already recorded the binding | Finish cleanup and resume delivery on that Pod. If the validated target changed, cold-start from the new template. |
 | A name resolves to a different UID | Leave the replacement untouched. |
-| Receiver pauses again or starts deleting | Release an untransferred donor. For a transferred Pod, remove it and keep the marker until it disappears. |
+| Receiver pauses again or starts deleting | Release an untransferred donor or remove the transferred Pod. Keep an outstanding marker until that Pod disappears. |
 | Malformed marker | Emit a warning and discard the marker. |
 
 Receiver events do not enqueue the donor. A donor with a matching marker
@@ -141,6 +147,19 @@ generation of the same Sandbox still waits for garbage collection.
 
 ### Delivery and observability
 
+During resume the controller reuses the in-place engine to apply regular
+container images, resources and template metadata before runtime initialization
+and PostResume. It leaves the upgrade policy and upgrade hooks alone. This
+step does not reinstall software from an earlier InstallerUpdate. After the
+update completes and the bound Pod is Ready, one status write sets
+`Resumed=True` and increments `status.reclaimCount` exactly once.
+
+Transient failures retry on the same Pod. A terminal incompatibility, such
+as an infeasible resize, sets `Resumed=False` with reason `ReclaimColdStart`.
+Persist that decision before deleting the bound Pod by UID. Skip pool selection
+for the remainder of this resume. A cold start never increments the count.
+Permission and configuration errors remain visible to the caller.
+
 After the runtime handshake and required approval, both paths deliver fresh
 credentials and restore the mounts recorded in the receiver's
 `e2b.agents.kruise.io/csi-volume-config` annotation at their original paths.
@@ -159,7 +178,7 @@ reports incompatible storage, missing approval configuration or a terminal Pod.
 | --- | --- |
 | D1. Select in the controller | CR updates and ingress wakes share the claim engine's lock without repeating quota or admission checks. |
 | D2. Orphan-delete the donor | The receiver already exists. The SandboxSet replenishes the slot and the transferred Pod survives. |
-| D3. Allow revision drift | The owner's label alone can change the template hash. |
+| D3. Allow compatible revision drift | The owner's label alone can change the template hash. Policies that require Pod replacement accept only matching revisions. |
 | D4. Bound the wait | Allow brief replenishment while leaving time for cold creation on traffic-driven wakes. |
 | D5. Share mount cleanup | A separate CSI reset could race normal Pod teardown. |
 | D6. Resolve names centrally | Upgrades and deletion must target the bound Pod even after name reuse. |
@@ -194,8 +213,9 @@ kubectl get sandbox -A -o json \
 - Unit and admission tests cover strategy defaults, PVC restrictions,
   compatibility, selection errors, competing locks, interrupted transfers,
   name reuse, idle timing and timeout fallback. Verify CRD installation with envtest.
-- E2E cases cover warm adoption, replenishment, PostResume on the bound Pod,
-  temporary and persistent shortages, Pod protection and upgrades.
+- E2E cases cover warm adoption, replenishment, image updates before PostResume,
+  rejection of drift under replacement policies, cold fallback after an infeasible
+  resize, inventory shortages, Pod protection and upgrades.
 - Follow up with concurrent wakes against one donor, pool rollouts and a
   NAS-backed mount restored at the same path. Compare ingress wake latency
   against `Stop` on the same template.

@@ -31,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,6 +43,7 @@ import (
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 )
 
 func reclaimTestClient(t *testing.T, objects ...client.Object) client.WithWatch {
@@ -79,6 +81,7 @@ func reclaimObjects() (box, donor *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, agentsv1alpha1.SandboxSetControllerKind)},
 	}}
 	donor.Spec.Runtimes = slices.Clone(box.Spec.Runtimes)
+	donor.Spec.Template = box.Spec.Template.DeepCopy()
 	donor.Status.Phase = agentsv1alpha1.SandboxRunning
 	donor.Status.Conditions = []metav1.Condition{{
 		Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue,
@@ -114,8 +117,8 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		ctx := t.Context()
 		box, donor, pod := reclaimObjects()
 		box.Generation = 1
-		box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate}
-		// An explicit upgrade policy skips automatic image and label updates.
+		box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate}
+		// The receiver's owner label must be present even before the image update.
 		box.Spec.Template.Labels = map[string]string{agentsv1alpha1.AnnotationOwner: "user-a"}
 		box.Spec.Template.Spec.Containers[0].Image = "app:v1"
 		pod.Spec.Containers[0].Image = "app:v2"
@@ -137,7 +140,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		require.Equal(t, string(box.UID), adoptedPod.Labels[agentsv1alpha1.LabelSandboxUID])
 		require.Equal(t, pod.Name, newStatus.PodInfo.Name)
 		require.Equal(t, pod.Status.PodIP, newStatus.PodInfo.PodIP)
-		require.EqualValues(t, 1, newStatus.ReclaimCount)
+		require.Zero(t, newStatus.ReclaimCount)
 		cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 		require.NotNil(t, cond)
 		require.Equal(t, metav1.ConditionFalse, cond.Status)
@@ -175,17 +178,19 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		require.True(t, handled)
 		require.Equal(t, newStatus.PodInfo, recovered.PodInfo)
 		require.Equal(t, newStatus.ReclaimCount, recovered.ReclaimCount)
+		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimColdStart, recovered.Conditions[0].Reason,
+			"the receiver changed before its binding was persisted")
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(donor), &agentsv1alpha1.Sandbox{}))
 
 		stored.Status = *recovered
 		require.NoError(t, cli.Status().Update(ctx, stored))
 		handled, err = control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: stored, NewStatus: stored.Status.DeepCopy(), Pod: adoptedPod})
 		require.NoError(t, err)
-		require.False(t, handled, "ordinary resume can now finish")
+		require.False(t, handled, "the recorded fallback can now proceed")
 		require.True(t, apierrors.IsNotFound(cli.Get(ctx, client.ObjectKeyFromObject(donor), &agentsv1alpha1.Sandbox{})))
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), stored))
 		require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
-		require.EqualValues(t, 1, stored.Status.ReclaimCount)
+		require.Zero(t, stored.Status.ReclaimCount, "binding recovery alone must not count a resume")
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), adoptedPod))
 	})
 
@@ -466,7 +471,7 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 					box.Finalizers = []string{SandboxFinalizer}
 				} else {
 					box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
-					box.Status.ReclaimCount = 1
+					box.Status.ReclaimCount = 2 // Prior successful resumes.
 				}
 			case "cancelled":
 				lockReclaimDonor(box, donor)
@@ -536,6 +541,47 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 	}
 }
 
+func TestReclaimUpdateFailure(t *testing.T) {
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "pod", errors.New("denied"))
+	for _, tt := range []struct {
+		name     string
+		err      error
+		fallback bool
+	}{
+		{"transient write", apierrors.NewTooManyRequests("try again", 1), false},
+		{"permission denied", forbidden, false},
+		{"malformed patch", apierrors.NewBadRequest("invalid patch"), false},
+		{"resize denied", &inplaceupdate.ResizeNotSupportedError{Err: forbidden}, false},
+		{"resize unsupported", &inplaceupdate.ResizeNotSupportedError{Err: apierrors.NewBadRequest("resize disabled")}, true},
+		{"resize infeasible", &inplaceupdate.ResizeInfeasibleError{Err: forbidden}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			box, _, pod := reclaimObjects()
+			pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}
+			box.Status.Conditions[0].Reason = agentsv1alpha1.SandboxResumeReasonReclaimDrift
+			box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
+			pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = "old"
+			cli := interceptor.NewClient(reclaimTestClient(t, box, pod), interceptor.Funcs{
+				Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+					return tt.err
+				},
+			})
+			control := NewCommonControl(SandboxControlArgs{Client: cli, Recorder: record.NewFakeRecorder(10)})
+			status := box.Status.DeepCopy()
+			err := control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: box, Pod: pod, NewStatus: status})
+			if tt.fallback {
+				require.NoError(t, err)
+				require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimColdStart, status.Conditions[0].Reason)
+			} else {
+				require.ErrorIs(t, err, tt.err)
+				require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimDrift, status.Conditions[0].Reason)
+			}
+			require.Equal(t, agentsv1alpha1.SandboxResuming, status.Phase)
+			require.Zero(t, status.ReclaimCount)
+		})
+	}
+}
+
 func TestReclaimAdoptAfterTimeoutSkipsPoolLookup(t *testing.T) {
 	box := reclaimBox()
 	sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed)).LastTransitionTime =
@@ -572,8 +618,39 @@ func TestReclaimSkipsUndeliverablePod(t *testing.T) {
 		{"runtime TLS port differs", func(_, donor *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
 			metav1.SetMetaDataAnnotation(&donor.ObjectMeta, agentsv1alpha1.AnnotationRuntimeTLSPort, "49984")
 		}},
-		{"automatic image replacement", func(box, _ *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
-			box.Spec.Template.Spec.Containers[0].Image = "busybox:stable"
+		{"Recreate revision drift", func(box, _ *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
+			box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate}
+		}},
+		{"CheckpointRestore revision drift", func(box, _ *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
+			box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore}
+		}},
+		{"immutable environment", func(box, _ *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
+			box.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "STAGE", Value: "prod"}}
+		}},
+		{"init image changes", func(box, donor *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
+			donor.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: "init", Image: "init:v1"}}
+			box.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: "init", Image: "init:v2"}}
+		}},
+		{"non-resizable storage", func(box, donor *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("1Gi")}
+			donor.Spec.Template.Spec.Containers[0].Resources = pod.Spec.Containers[0].Resources
+			box.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("2Gi")}
+		}},
+		{"CPU request exceeds retained donor limit", func(box, _ *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}
+			pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("300m")}
+			box.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("400m")}
+		}},
+		{"retained limit would make the merged Pod Guaranteed", func(box, _ *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
+				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
+			}
+			box.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")}
+		}},
+		{"memory downscale", func(box, _ *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
+			box.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("64Mi")}
+			pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")}
 		}},
 		{"resize changes QoS", func(box, _ *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
 			box.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")}

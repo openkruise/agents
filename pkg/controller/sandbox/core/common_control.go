@@ -369,6 +369,18 @@ func (r *commonControl) EnsureSandboxPaused(ctx context.Context, args EnsureFunc
 }
 
 func (r *commonControl) EnsureSandboxResumed(ctx context.Context, args EnsureFuncArgs) error {
+	// A second pause cancels ordinary Reclaim delivery. Persist Pending before
+	// cleanup so a quick wake cannot reuse a partially updated Pod. Upgrades
+	// call handleResume directly and can resume with spec.paused still true.
+	if args.Box.Spec.Paused && agentsv1alpha1.PauseStrategyTypeFor(args.Box) == agentsv1alpha1.PauseStrategyReclaim {
+		args.NewStatus.Phase = agentsv1alpha1.SandboxPaused
+		utils.RemoveSandboxCondition(args.NewStatus, string(agentsv1alpha1.SandboxConditionResumed))
+		utils.SetSandboxCondition(args.NewStatus, metav1.Condition{
+			Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionFalse,
+			Reason: agentsv1alpha1.SandboxPausedReasonPending, LastTransitionTime: metav1.Now(),
+		})
+		return nil
+	}
 	if err := r.handleResume(ctx, args); err != nil {
 		return err
 	}
@@ -385,29 +397,45 @@ func (r *commonControl) EnsureSandboxResumed(ctx context.Context, args EnsureFun
 // The caller transitions to Running once Resumed becomes True.
 func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) error {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
+	resumed := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+	adopted := isReclaimAdoptionCondition(resumed)
+	// The binding and validated target were persisted together. Detect changes
+	// before donor cleanup, since even a failed cleanup can write the new status.
+	if adopted && box.Status.UpdateRevision != newStatus.UpdateRevision {
+		r.reclaimControl.fallbackToColdStart(args, "target changed after adoption")
+		return nil
+	}
 	// Adoption cleanup can still be pending after the bound Pod becomes visible.
 	if box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] != "" {
 		if handled, err := r.reclaimControl.AdoptPooledPod(ctx, args); err != nil || handled {
 			return err
 		}
 	}
-	// Consider the scenario where a pod is paused and immediately resumed,
-	// pod phase may be Running, but the actual state could be Terminating.
+	reclaim := agentsv1alpha1.PauseStrategyTypeFor(box) == agentsv1alpha1.PauseStrategyReclaim
+	coldStart := resumed != nil && resumed.Reason == agentsv1alpha1.SandboxResumeReasonReclaimColdStart
+	// Only delete the failed adoption after its fallback decision is durable.
+	// A cold replacement can already exist if its binding write failed.
+	if coldStart && pod != nil && pod.UID == box.Status.PodInfo.PodUID {
+		return r.reclaimControl.removeAdoptedPod(ctx, box, pod)
+	}
+	// A Pod from the previous stage may still be terminating on an immediate resume.
 	if pod != nil && !pod.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("the pods created in the previous stage are still in the terminating state")
 	}
 
-	reclaim := agentsv1alpha1.PauseStrategyTypeFor(box) == agentsv1alpha1.PauseStrategyReclaim
-	resumed := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
-	reclaimResume := reclaim || isReclaimAdoptionCondition(resumed)
+	reclaimResume := reclaim || adopted || coldStart
 	if reclaimResume && utils.IsPodOwnedBySandbox(pod, box) && UpdateStatusIfPodCompleted(pod, newStatus) {
 		setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimFailed, newStatus.Message, time.Now())
 		utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 		return nil
 	}
 
+	if adopted && !reclaimTargetMatches(args) {
+		r.reclaimControl.fallbackToColdStart(args, "adopted Pod or validated target changed during resume")
+		return nil
+	}
 	if pod == nil {
-		if reclaim {
+		if reclaim && !coldStart {
 			if handled, err := r.reclaimControl.AdoptPooledPod(ctx, args); err != nil || handled {
 				return err
 			}
@@ -418,6 +446,14 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 
 	// when pod is running, transition sandbox from resuming to running
 	if pod.Status.Phase == corev1.PodRunning && isContainersConsistent(ctx, pod, box) {
+		if adopted && resumed.Status == metav1.ConditionFalse {
+			ready, err := r.prepareAdoptedPod(ctx, args)
+			if err != nil || !ready {
+				return err
+			}
+			// Persist the count and Resumed=True together, once per successful handoff.
+			newStatus.ReclaimCount++
+		}
 		// A replacement Pod starts a new delivery even when the template
 		// revision is unchanged. A previous resize rejection must not block Ready.
 		if reclaimResume {

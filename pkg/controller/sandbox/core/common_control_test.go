@@ -5262,6 +5262,7 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 
 	t.Run("adopts a warm pod instead of creating one", func(t *testing.T) {
 		box, donor, pod := reclaimObjects()
+		box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate}
 		// The previous Pod failed delivery at the same template revision.
 		box.Status.Conditions = append(box.Status.Conditions, metav1.Condition{
 			Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: metav1.ConditionFalse,
@@ -5282,6 +5283,7 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		require.NotNil(t, cond)
 		require.Equal(t, metav1.ConditionFalse, cond.Status)
 		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
+		require.Zero(t, newStatus.ReclaimCount)
 		box.Status = *newStatus
 		require.NoError(t, cli.Status().Update(t.Context(), box))
 		boundPod := &corev1.Pod{}
@@ -5316,6 +5318,58 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		require.True(t, sandboxobservation.Ready(box))
 		require.EqualValues(t, 1, box.Status.ReclaimCount)
 	})
+
+	for _, policy := range []agentsv1alpha1.SandboxUpgradePolicyType{"", agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate, agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate} {
+		t.Run("aligns the adopted Pod before initialization/policy="+string(policy), func(t *testing.T) {
+			ctx := t.Context()
+			box, donor, pod := reclaimObjects()
+			if policy != "" {
+				box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: policy}
+			}
+			if policy == agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate {
+				box.Spec.UpgradePolicy.Installer = &agentsv1alpha1.InstallerSpec{Image: "installer:v1"}
+				box.Spec.UpgradePolicy.PatchVersion = "v1"
+				box.Status.InstalledPatchVersion = "v1"
+			}
+			box.Status.ReclaimCount = 2
+			box.Spec.Template.Spec.Containers[0].Image = "app:v2"
+			box.Spec.Lifecycle = &agentsv1alpha1.SandboxLifecycle{PostResume: &agentsv1alpha1.LifecycleAction{Exec: &corev1.ExecAction{Command: []string{"restore"}}}}
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Image: "busybox", ImageID: "old"}}
+			t.Cleanup(func() { ResourceVersionExpectations.Delete(pod) })
+			control, cli, _ := newControl(t, box, donor, pod)
+			args := EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()}
+			args.NewStatus.UpdateRevision = "rev-2"
+			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
+			require.Equal(t, pod.UID, args.NewStatus.PodInfo.PodUID)
+			box.Status = *args.NewStatus
+			require.NoError(t, cli.Status().Update(ctx, box))
+
+			// The Pod hash advances on patch, before the new image is running.
+			for range 2 {
+				require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+				args.Pod, args.NewStatus = pod, box.Status.DeepCopy()
+				require.NoError(t, control.EnsureSandboxResumed(ctx, args))
+				require.Equal(t, "app:v2", pod.Spec.Containers[0].Image)
+				require.Equal(t, agentsv1alpha1.SandboxResuming, args.NewStatus.Phase)
+				require.EqualValues(t, 2, args.NewStatus.ReclaimCount)
+				require.Nil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.RuntimeInitialized)))
+				require.Nil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook)))
+				box.Status = *args.NewStatus
+			}
+			pod.Status.ContainerStatuses[0].Image = "app:v2"
+			pod.Status.ContainerStatuses[0].State.Running = &corev1.ContainerStateRunning{}
+			pod.Status.Conditions[0].Status = corev1.ConditionFalse
+			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
+			require.EqualValues(t, 2, args.NewStatus.ReclaimCount)
+			pod.Status.Conditions[0].Status = corev1.ConditionTrue
+			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
+			require.Equal(t, agentsv1alpha1.SandboxRunning, args.NewStatus.Phase)
+			require.NotNil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook)))
+			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
+			require.EqualValues(t, 3, args.NewStatus.ReclaimCount)
+		})
+	}
 
 	t.Run("without stock the resume waits until the deadline before creating", func(t *testing.T) {
 		// No runtimes here: their sidecar injection templates are not registered in a

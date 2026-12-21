@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -54,6 +55,7 @@ func reclaimCandidate(receiver *v1alpha1.Sandbox) (*v1alpha1.Sandbox, *corev1.Po
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, v1alpha1.SandboxSetControllerKind)},
 	}}
 	donor.Spec.Runtimes = slices.Clone(receiver.Spec.Runtimes)
+	donor.Spec.Template = receiver.Spec.Template.DeepCopy()
 	donor.Status.Phase = v1alpha1.SandboxRunning
 	donor.Status.PodInfo = v1alpha1.PodInfo{Name: "donor-pod", PodIP: "10.0.0.1"}
 	donor.Status.Conditions = []metav1.Condition{{
@@ -87,7 +89,7 @@ func TestPickForReclaim(t *testing.T) {
 		cli := reclaimTestClient(t, donor, pod)
 		pickCache := &sync.Map{}
 		prepared := false
-		request := ReclaimPickOptions{Receiver: receiver}
+		request := ReclaimPickOptions{Receiver: receiver, TargetRevision: "donor-revision"}
 		request.BeforeLock = func(ctx context.Context, picked *ReclaimPickResult) error {
 			current := &v1alpha1.Sandbox{}
 			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(picked.Donor), current))
@@ -128,7 +130,7 @@ func TestPickForReclaim(t *testing.T) {
 				return c.Get(ctx, key, obj, opts...)
 			},
 		})
-		_, err := PickForReclaim(ctx, ReclaimPickOptions{Receiver: receiver}, &sync.Map{}, cli)
+		_, err := PickForReclaim(ctx, ReclaimPickOptions{Receiver: receiver, TargetRevision: "donor-revision"}, &sync.Map{}, cli)
 		require.ErrorIs(t, err, context.Canceled)
 		require.NotErrorIs(t, err, ErrNoReclaimCandidate)
 	})
@@ -164,6 +166,7 @@ func TestCheckReclaimCandidate(t *testing.T) {
 		Name: "main", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")}},
 	}}}}
 	opts := ReclaimPickOptions{Receiver: receiver, TargetRevision: receiver.Status.UpdateRevision}
+	_, opts.InPlaceImmutableHash = revision.HashPodTemplate(receiver.Spec.Template)
 	for _, tt := range []struct {
 		name   string
 		reason string
@@ -174,6 +177,13 @@ func TestCheckReclaimCandidate(t *testing.T) {
 		}},
 		{"compatible revision drift", "", func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
 			pod.Spec = *receiver.Spec.Template.Spec.DeepCopy()
+		}},
+		{"compatible CPU increase", "", func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Spec = *receiver.Spec.Template.Spec.DeepCopy()
+			pod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("100m")
+		}},
+		{"incompatible recorded template", ReclaimRejectImmutableMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
+			metav1.SetMetaDataAnnotation(&donor.ObjectMeta, v1alpha1.SandboxHashImmutablePart, "other")
 		}},
 		{"runtime TLS mismatch", ReclaimRejectRuntimesMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			metav1.SetMetaDataAnnotation(&donor.ObjectMeta, v1alpha1.AnnotationRuntimeTLSPort, "49984")
@@ -243,7 +253,7 @@ func TestCheckReclaimCandidate(t *testing.T) {
 
 // Transient failures must release the pick slot and stay distinguishable from an empty pool.
 func TestPickForReclaim_APIFailures(t *testing.T) {
-	opts := ReclaimPickOptions{Receiver: reclaimReceiver()}
+	opts := ReclaimPickOptions{Receiver: reclaimReceiver(), TargetRevision: "donor-revision"}
 	failure := errors.New("API unavailable")
 	failPodRead := func(n int) interceptor.Funcs {
 		reads := 0
