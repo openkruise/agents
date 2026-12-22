@@ -37,6 +37,19 @@ import (
 // the configuration. Callers treat it as terminal instead of retrying.
 var ErrMisconfigured = errors.New("external webhook approver is not configured")
 
+// ErrRejected reports an explicit, definitive refusal from the external
+// webhook (for example an approval response with approved=false). Claims
+// complete terminally with ExternalWebhookRejected; sandbox initialization
+// marks RuntimeInitialized=False with ExternalWebhookRejected and stops
+// retrying until the sandbox is recreated or reset.
+var ErrRejected = errors.New("external webhook rejected the request")
+
+// ErrInvalidMetadata reports sandbox metadata rejected by the registered
+// MetadataValidator (for example oversized network parameters). Claims
+// complete terminally with ExternalWebhookInvalidMetadata rather than being
+// classified as platform misconfiguration.
+var ErrInvalidMetadata = errors.New("external webhook metadata is invalid")
+
 // Approver is the external webhook implementation supplied by the
 // distribution. Approve blocks until the external system decides and returns
 // nil only when the operation is approved; any error blocks the gated step.
@@ -49,7 +62,40 @@ type Approver interface {
 var (
 	approverMu sync.RWMutex
 	approver   Approver
+
+	metadataValidatorMu sync.RWMutex
+	metadataValidator   MetadataValidator
 )
+
+// MetadataValidator validates distribution-specific sandbox metadata (for
+// example bounded network parameters) before a claim locks a pool instance.
+// It is optional: the community build registers none.
+type MetadataValidator func(annotations, labels map[string]string) error
+
+// RegisterMetadataValidator installs the process-wide metadata validator.
+func RegisterMetadataValidator(v MetadataValidator) {
+	metadataValidatorMu.Lock()
+	metadataValidator = v
+	metadataValidatorMu.Unlock()
+}
+
+// HasMetadataValidator reports whether a metadata validator is registered.
+func HasMetadataValidator() bool {
+	metadataValidatorMu.RLock()
+	defer metadataValidatorMu.RUnlock()
+	return metadataValidator != nil
+}
+
+// ValidateMetadata runs the registered metadata validator, if any.
+func ValidateMetadata(annotations, labels map[string]string) error {
+	metadataValidatorMu.RLock()
+	v := metadataValidator
+	metadataValidatorMu.RUnlock()
+	if v == nil {
+		return nil
+	}
+	return v(annotations, labels)
+}
 
 // Register installs the process-wide approver implementation.
 func Register(a Approver) {

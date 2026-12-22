@@ -45,6 +45,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
@@ -1338,6 +1339,7 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 		expectPhase     agentsv1alpha1.SandboxPhase
 		expectMsgPart   string
 		initStatus      metav1.ConditionStatus
+		initReason      string
 		initErr         error
 		initCalls       int
 		denyPodGet      bool
@@ -1523,6 +1525,36 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 			box:  newInplaceBox(), pod: newTargetRevisionPod(""),
 			initStatus: metav1.ConditionFalse, initCalls: 1,
 			initErr: fmt.Errorf("runtime init failed"), expectErr: true,
+			expectReason: agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
+		},
+		{
+			name: "inplace external webhook rejection stops retrying",
+			box:  newInplaceBox(), pod: newTargetRevisionPod(""),
+			initStatus: metav1.ConditionFalse, initCalls: 1,
+			initErr: fmt.Errorf("%w: declined", externalhook.ErrRejected), expectErr: false,
+			expectReason: agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
+		},
+		{
+			name: "recreate external webhook rejection stops retrying",
+			box:  newUpgradeTestSandbox(nil, nil), pod: newTargetRevisionPod(""),
+			initStatus: metav1.ConditionFalse, initCalls: 1,
+			initErr: fmt.Errorf("%w: declined", externalhook.ErrRejected), expectErr: false,
+			expectReason: agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
+		},
+		{
+			name: "inplace terminal ExternalWebhookRejected skips initialization",
+			box:  newInplaceBox(), pod: newTargetRevisionPod(""),
+			initStatus: metav1.ConditionFalse,
+			initReason: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected,
+			initCalls:  0, expectErr: false,
+			expectReason: agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
+		},
+		{
+			name: "recreate terminal ExternalWebhookRejected skips initialization",
+			box:  newUpgradeTestSandbox(nil, nil), pod: newTargetRevisionPod(""),
+			initStatus: metav1.ConditionFalse,
+			initReason: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected,
+			initCalls:  0, expectErr: false,
 			expectReason: agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
 		},
 		{
@@ -1737,7 +1769,11 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 				newStatus.Conditions[0].Message = "previous UpgradePod failure"
 			}
 			if tt.initStatus != "" {
-				utils.SetSandboxCondition(newStatus, metav1.Condition{Type: string(agentsv1alpha1.RuntimeInitialized), Status: tt.initStatus, Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonPending})
+				reason := agentsv1alpha1.SandboxConditionRuntimeInitReasonPending
+				if tt.initReason != "" {
+					reason = tt.initReason
+				}
+				utils.SetSandboxCondition(newStatus, metav1.Condition{Type: string(agentsv1alpha1.RuntimeInitialized), Status: tt.initStatus, Reason: reason})
 			}
 			args := EnsureFuncArgs{Pod: tt.pod, Box: tt.box, NewStatus: newStatus}
 			prepareUpgradeStepTest(t, ctrl.Client, args)
@@ -1749,7 +1785,7 @@ func TestExecuteUpgradePodStep_Branches(t *testing.T) {
 			if (err != nil) != tt.expectErr {
 				t.Fatalf("EnsureSandboxUpgraded() error = %v, wantErr %v", err, tt.expectErr)
 			}
-			if tt.initErr != nil {
+			if tt.initErr != nil && tt.expectErr {
 				require.ErrorIs(t, err, tt.initErr)
 			}
 			if len(tt.patchErrors) > 0 && tt.expectErr {
@@ -3559,6 +3595,48 @@ func TestEnsureSandboxUpgraded_Resuming(t *testing.T) {
 			expectEvents:       []string{resumingEvent},
 		},
 		{
+			name: "Resuming with Paused=True, Resumed=True, PodReady=True, webhook rejection stops retrying",
+			pod:  readyPod(),
+			box:  boxWithPreUpgrade(),
+			existingStatus: &agentsv1alpha1.SandboxStatus{
+				Phase:     agentsv1alpha1.SandboxUpgrading,
+				SandboxIp: oldPodIP,
+				PodInfo: agentsv1alpha1.PodInfo{
+					PodIP:  oldPodIP,
+					PodUID: types.UID("old-pod-uid"),
+				},
+				Conditions: []metav1.Condition{resumingCond, pausedTrueCond, resumedTrueCond},
+			},
+			resumeSetResumed:   true,
+			expectResumeCalled: true,
+			initErr:            fmt.Errorf("%w: declined", externalhook.ErrRejected),
+			expectInitCalled:   true,
+			expectErr:          false,
+			expectReason:       agentsv1alpha1.SandboxUpgradingReasonResuming,
+			expectMessage:      resumeWaitMessage,
+			expectEvents:       []string{resumingEvent},
+		},
+		{
+			name: "Resuming with terminal ExternalWebhookRejected skips initialization",
+			pod:  readyPod(),
+			box:  boxWithPreUpgrade(),
+			existingStatus: &agentsv1alpha1.SandboxStatus{
+				Phase: agentsv1alpha1.SandboxUpgrading,
+				Conditions: []metav1.Condition{resumingCond, pausedTrueCond, resumedTrueCond, {
+					Type:   string(agentsv1alpha1.RuntimeInitialized),
+					Status: metav1.ConditionFalse,
+					Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected,
+				}},
+			},
+			resumeSetResumed:   true,
+			expectResumeCalled: true,
+			expectInitCalled:   false,
+			expectErr:          false,
+			expectReason:       agentsv1alpha1.SandboxUpgradingReasonResuming,
+			expectMessage:      resumeWaitMessage,
+			expectEvents:       []string{resumingEvent},
+		},
+		{
 			name: "Resuming with Paused=True, Resumed=True, PodReady=True, Initialize succeeds - transitions to ResumeSucceed and removes Paused",
 			pod:  readyPod(),
 			box:  boxWithPreUpgrade(),
@@ -3693,7 +3771,7 @@ func TestEnsureSandboxUpgraded_Resuming(t *testing.T) {
 			if (err != nil) != tt.expectErr {
 				t.Errorf("EnsureSandboxUpgraded() error = %v, wantErr %v", err, tt.expectErr)
 			}
-			if tt.initErr != nil {
+			if tt.initErr != nil && tt.expectErr {
 				require.ErrorIs(t, err, tt.initErr)
 			}
 

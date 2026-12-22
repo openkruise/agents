@@ -21,10 +21,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
@@ -177,15 +179,27 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	// Step 8: Perform claim
 	claimed, err := c.claimSandboxes(ctx, claim, sandboxSet, batchSize)
 	if err != nil {
-		if errors.Is(err, externalhook.ErrMisconfigured) {
-			// Terminal configuration error: retrying only burns pool instances
-			// until ClaimTimeout. Complete with the real reason, retaining any
-			// instances this batch already claimed.
+		if errors.Is(err, externalhook.ErrMisconfigured) || errors.Is(err, externalhook.ErrRejected) || errors.Is(err, externalhook.ErrInvalidMetadata) {
+			// Terminal configuration error, invalid gate metadata, or definitive
+			// external refusal: retrying only burns pool instances until ClaimTimeout.
+			// Complete with the real reason, retaining any instances this batch
+			// already claimed.
+			reason := "ExternalWebhookMisconfigured"
+			switch {
+			case errors.Is(err, externalhook.ErrInvalidMetadata):
+				reason = "ExternalWebhookInvalidMetadata"
+			case errors.Is(err, externalhook.ErrRejected):
+				reason = "ExternalWebhookRejected"
+			}
 			msg := err.Error()
-			log.Info("External webhook misconfigured, completing claim without retry", "err", err)
-			c.recorder.Event(claim, "Warning", "ExternalWebhookMisconfigured", msg)
+			log.Info("External webhook terminal failure, completing claim without retry", "reason", reason, "err", err)
+			c.recorder.Event(claim, "Warning", reason, msg)
 			args.NewStatus.ClaimedReplicas = currentCount + int32(claimed) // #nosec G115 -- K8s object count
-			TransitionToCompleted(args.NewStatus, "ExternalWebhookMisconfigured", msg)
+			TransitionToCompleted(args.NewStatus, reason, msg)
+			if claimed > 0 {
+				sandboxset.IncSandboxesClaimedTotal(sandboxSet.Namespace, sandboxSet.Name, claimed)
+			}
+			sandboxSetClaimsTotal.WithLabelValues(claim.Namespace, "failed").Inc()
 			return NoRequeue(), nil
 		}
 		if errors.Is(err, ErrInvalidClaimSpec) {
@@ -334,9 +348,9 @@ func (c *commonControl) claimSandboxes(ctx context.Context, claim *agentsv1alpha
 	return claimedCount, err
 }
 
-// validateClaimReservedIdentityKeys rejects claim specs that set system-owned
-// sandbox identity keys.
-func validateClaimReservedIdentityKeys(claim *agentsv1alpha1.SandboxClaim) error {
+// validateClaimReservedKeys rejects claim specs that set system-owned
+// sandbox identity keys or try to disable the external webhook trigger.
+func validateClaimReservedKeys(claim *agentsv1alpha1.SandboxClaim) error {
 	if _, exists := claim.Spec.Annotations[agentsv1alpha1.AnnotationSandboxTemplate]; exists {
 		return fmt.Errorf("%w: baseline template annotation is system-owned", ErrInvalidClaimSpec)
 	}
@@ -346,12 +360,54 @@ func validateClaimReservedIdentityKeys(claim *agentsv1alpha1.SandboxClaim) error
 	if _, exists := claim.Spec.Annotations[agentsv1alpha1.AnnotationSandboxID]; exists {
 		return fmt.Errorf("%w: annotation %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.AnnotationSandboxID)
 	}
+	// A claim may arm the gate by setting the external webhook trigger to
+	// "true", but any other value (including false) is rejected so a claim
+	// cannot disable a template-armed gate.
+	for _, metadata := range []struct {
+		kind   string
+		values map[string]string
+	}{
+		{kind: "annotation", values: claim.Spec.Annotations},
+		{kind: "label", values: claim.Spec.Labels},
+	} {
+		if value, exists := metadata.values[agentsv1alpha1.AnnotationExternalSandboxWebhook]; exists && !strings.EqualFold(value, "true") {
+			return fmt.Errorf("%w: %s %q may only be set to \"true\" by SandboxClaim", ErrInvalidClaimSpec, metadata.kind, agentsv1alpha1.AnnotationExternalSandboxWebhook)
+		}
+	}
+	return nil
+}
+
+// resolveTemplate resolves an inline or referenced SandboxTemplate for the
+// pool, returning nil when the SandboxSet carries neither.
+func (c *commonControl) resolveTemplate(ctx context.Context, sandboxSet *agentsv1alpha1.SandboxSet) (*corev1.PodTemplateSpec, error) {
+	if sandboxSet == nil {
+		return nil, nil
+	}
+	if sandboxSet.Spec.TemplateRef != nil && c.Client == nil {
+		return nil, fmt.Errorf("cannot resolve sandbox template %q: client is not configured", sandboxSet.Spec.TemplateRef.Name)
+	}
+	return utils.GetTemplateSpec(ctx, c.Client, sandboxSet.Namespace, &sandboxSet.Spec)
+}
+
+// validateExternalWebhookMetadata validates claim-armed gate metadata before
+// option construction. Template-armed candidates are validated per candidate in
+// the claim engine once the candidate's own metadata is known.
+func (c *commonControl) validateExternalWebhookMetadata(claim *agentsv1alpha1.SandboxClaim) error {
+	if !externalhook.HasMetadataValidator() || !externalhook.Enabled(claim.Spec.Annotations, claim.Spec.Labels) {
+		return nil
+	}
+	if err := externalhook.ValidateMetadata(claim.Spec.Annotations, claim.Spec.Labels); err != nil {
+		return fmt.Errorf("%w: %w: %v", ErrInvalidClaimSpec, externalhook.ErrInvalidMetadata, err)
+	}
 	return nil
 }
 
 // buildClaimOptions constructs claim.Options for TryClaimSandbox
 func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1alpha1.SandboxClaim, sandboxSet *agentsv1alpha1.SandboxSet) (claimengine.Options, error) {
-	if err := validateClaimReservedIdentityKeys(claim); err != nil {
+	if err := validateClaimReservedKeys(claim); err != nil {
+		return claimengine.Options{}, err
+	}
+	if err := c.validateExternalWebhookMetadata(claim); err != nil {
 		return claimengine.Options{}, err
 	}
 	// finalProbes is the effective probe set the policy is validated against:
@@ -528,7 +584,7 @@ func (c *commonControl) applyInitRuntimeOptions(ctx context.Context, opts *claim
 	// templates name it "runtime", while the injected runtime sidecar is named
 	// "agent-runtime".
 	if !hasAgentRuntime {
-		podTemplateSpec, err := utils.GetTemplateSpec(ctx, c.Client, sandboxSet.Namespace, &sandboxSet.Spec)
+		podTemplateSpec, err := c.resolveTemplate(ctx, sandboxSet)
 		if err != nil {
 			if sandboxSet.Spec.TemplateRef != nil {
 				logger.Error(err, "failed to get sandbox template for checking agent runtime", "template", sandboxSet.Spec.TemplateRef.Name)

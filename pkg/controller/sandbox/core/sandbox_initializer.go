@@ -18,6 +18,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +31,7 @@ import (
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	csimountutils "github.com/openkruise/agents/pkg/utils/csiutils"
 	utilruntime "github.com/openkruise/agents/pkg/utils/runtime"
@@ -55,10 +57,14 @@ func (d *defaultSandboxInitializer) Initialize(ctx context.Context, box *agentsv
 		klog.FromContext(ctx).Error(err, "post-resume/upgrade initialization failed", "sandbox", klog.KObj(box))
 		d.recorder.Event(box, corev1.EventTypeWarning, string(agentsv1alpha1.RuntimeInitialized),
 			fmt.Sprintf("Failed to perform initialization: %v", err))
+		reason := agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed
+		if errors.Is(err, externalhook.ErrRejected) {
+			reason = agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected
+		}
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type:               string(agentsv1alpha1.RuntimeInitialized),
 			Status:             metav1.ConditionFalse,
-			Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed,
+			Reason:             reason,
 			Message:            utils.TruncateConditionMessage(fmt.Sprintf("Runtime initialization failed: %v", err)),
 			LastTransitionTime: metav1.Now(),
 		})
@@ -91,6 +97,35 @@ func (d *defaultSandboxInitializer) doInitialize(ctx context.Context, box *agent
 	return Initialize(ctx, box, newStatus, d.client, d.apiReader, d.storageRegistry, rtOpts...)
 }
 
+// runtimeInitExternalWebhookRejected reports whether initialization was
+// already stopped by a definitive external webhook refusal.
+func runtimeInitExternalWebhookRejected(status *agentsv1alpha1.SandboxStatus) bool {
+	if status == nil {
+		return false
+	}
+	cond := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))
+	return cond != nil && cond.Status == metav1.ConditionFalse &&
+		cond.Reason == agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected
+}
+
+// initializeRuntimeUnlessRejected runs initializer unless the sandbox already
+// stopped initialization on an external webhook refusal. A refusal returned by
+// this call is converted to terminal stop=true so shared and upgrade paths do
+// not keep retrying the external service.
+func initializeRuntimeUnlessRejected(ctx context.Context, initializer SandboxInitializer,
+	box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) (stopped bool, err error) {
+	if runtimeInitExternalWebhookRejected(newStatus) {
+		return true, nil
+	}
+	if err := initializer.Initialize(ctx, box, newStatus); err != nil {
+		if errors.Is(err, externalhook.ErrRejected) || runtimeInitExternalWebhookRejected(newStatus) {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, nil
+}
+
 // Initialize performs post-recreation initialization for a sandbox.
 // It sequentially executes:
 //  1. Re-init runtime (if initRuntimeRequest annotation is set)
@@ -119,18 +154,18 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 		Status:     *newStatus,
 	}
 
+	// External webhook gate: an armed sandbox waits for the registered
+	// approver's synchronous approval before runtime re-initialization
+	// delivers credentials and before CSI volumes re-mount. Errors ride the
+	// normal Initialize error path.
+	if err := externalhook.WaitForApproval(ctx, box); err != nil {
+		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
+	}
+
 	// Re-init runtime
 	// TODO: check whether agent-runtime is available in sandbox, if not, we should just return and skip the initialization
 	if err := reinitRuntime(ctx, logger, box, sbxForInit, rtOpts...); err != nil {
 		return err
-	}
-
-	// External webhook gate: an armed sandbox waits for the registered
-	// approver's synchronous approval before the credential is delivered and
-	// CSI volumes re-mount. Errors ride the normal Initialize error path
-	// (Warning event, RuntimeInitialized=False, retry with backoff).
-	if err := externalhook.WaitForApproval(ctx, box); err != nil {
-		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
 	}
 
 	// Re-issue and propagate the security token before re-mounting CSI storage.

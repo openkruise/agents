@@ -100,3 +100,25 @@ func TestWaitForApproval(t *testing.T) {
 		assert.True(t, errors.Is(err, want))
 	})
 }
+
+func TestMetadataValidator(t *testing.T) {
+	RegisterMetadataValidator(nil)
+	t.Cleanup(func() { RegisterMetadataValidator(nil) })
+	assert.False(t, HasMetadataValidator())
+	require.NoError(t, ValidateMetadata(map[string]string{"k": "v"}, nil))
+
+	called := false
+	RegisterMetadataValidator(func(annotations, labels map[string]string) error {
+		called = true
+		if annotations["bad"] != "" {
+			return errors.New("invalid metadata")
+		}
+		return nil
+	})
+	assert.True(t, HasMetadataValidator())
+	require.NoError(t, ValidateMetadata(nil, nil))
+	require.True(t, called)
+	err := ValidateMetadata(map[string]string{"bad": "x"}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid metadata")
+}
