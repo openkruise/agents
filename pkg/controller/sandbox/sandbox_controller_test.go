@@ -27,8 +27,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -40,6 +46,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -57,6 +64,7 @@ import (
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
+	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
@@ -9556,4 +9564,109 @@ func TestDeleteExpiredSandboxIgnoresNotFound(t *testing.T) {
 	r := &SandboxReconciler{Client: cli, Scheme: scheme}
 
 	require.NoError(t, r.deleteExpiredSandbox(context.Background(), box))
+}
+
+func TestAnnotateReconcileSpan(t *testing.T) {
+	prevTP := otel.GetTracerProvider()
+	prevProp := otel.GetTextMapPropagator()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevTP)
+		otel.SetTextMapPropagator(prevProp)
+	})
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSpanProcessor(recorder),
+	)
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	tests := []struct {
+		name      string
+		traced    bool
+		operation string
+	}{
+		{name: "no trace keeps logger and context unchanged"},
+		{name: "trace appends traceID once and keeps sandbox key", traced: true},
+		{name: "trace appends operation and keeps sandbox key", traced: true, operation: "pause"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", UID: "test-uid"},
+				Status: agentsv1alpha1.SandboxStatus{
+					Conditions: []metav1.Condition{{
+						Type:   string(agentsv1alpha1.SandboxConditionReady),
+						Status: metav1.ConditionTrue,
+						Reason: "AllReady",
+					}},
+				},
+			}
+			ctx := t.Context()
+			if tt.traced {
+				parentCtx, parentSpan := tp.Tracer("test").Start(ctx, "manager.CreateSandbox")
+				if tt.operation != "" {
+					parentCtx = tracing.WithTraceOperation(parentCtx, tt.operation)
+				}
+				box.Annotations = tracing.InjectTraceContext(parentCtx, map[string]string{})
+				parentSpan.End()
+			}
+			spanCtx, span := tracing.StartReconcileSpan(ctx, box)
+
+			var lines []string
+			logger := funcr.New(func(_, line string) { lines = append(lines, line) }, funcr.Options{}).
+				WithValues("sandbox", klog.KObj(box))
+			returnedCtx, returnedLogger := annotateReconcileSpan(spanCtx, logger, box, span)
+
+			returnedLogger.Info("probe")
+			line := lines[len(lines)-1]
+			assert.Contains(t, line, `"sandbox"=`)
+			assert.Contains(t, line, `"name"="test-sandbox"`)
+			assert.Contains(t, line, `"namespace"="default"`)
+
+			traceID := tracing.TraceIDFromContext(spanCtx)
+			if !tt.traced {
+				assert.Empty(t, traceID)
+				assert.NotContains(t, line, tracing.TraceIDLogKey)
+				assert.Equal(t, spanCtx, returnedCtx)
+			} else {
+				require.NotEmpty(t, traceID)
+				// The sandbox-scoped logger keeps its sandbox key and gains the
+				// trace key exactly once.
+				assert.Equal(t, 1, strings.Count(line, tracing.TraceIDLogKey))
+				assert.Contains(t, line, traceID)
+				if tt.operation != "" {
+					assert.Contains(t, line, tracing.TraceOperationLogKey)
+					assert.Contains(t, line, tt.operation)
+				}
+				// The returned context carries the same enriched logger for
+				// downstream klog.FromContext callers.
+				klog.FromContext(returnedCtx).Info("ctx-probe")
+				ctxLine := lines[len(lines)-1]
+				assert.Contains(t, ctxLine, traceID)
+				assert.Contains(t, ctxLine, `"name"="test-sandbox"`)
+				assert.Equal(t, 1, strings.Count(ctxLine, tracing.TraceIDLogKey))
+			}
+
+			span.End()
+			if tt.traced {
+				ended := recorder.Ended()
+				require.NotEmpty(t, ended)
+				var condAttr *attribute.KeyValue
+				for i := range ended[len(ended)-1].Attributes() {
+					kv := ended[len(ended)-1].Attributes()[i]
+					if string(kv.Key) == tracing.AttrConditionPrefix+string(agentsv1alpha1.SandboxConditionReady) {
+						condAttr = &kv
+						break
+					}
+				}
+				require.NotNil(t, condAttr, "condition attribute must be recorded on the span")
+				assert.Equal(t, "True:AllReady", condAttr.Value.AsString())
+			}
+		})
+	}
 }

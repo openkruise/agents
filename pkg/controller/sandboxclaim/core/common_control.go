@@ -393,65 +393,7 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 		ProbeUpdatesEnabled: utilfeature.DefaultFeatureGate.Enabled(features.AutoPauseControllerGate) &&
 			utilfeature.DefaultFeatureGate.Enabled(features.KruiseIntegrationGate),
 		Modifier: func(sbx claimengine.Handle) error {
-			// propagate annotations to sandbox
-			if len(claim.Spec.Annotations) > 0 {
-				annotations := sbx.GetAnnotations()
-				if annotations == nil {
-					annotations = make(map[string]string)
-				}
-				for k, v := range claim.Spec.Annotations {
-					annotations[k] = v
-				}
-				sbx.SetAnnotations(annotations)
-			}
-
-			// inject storage-auth annotation for agent-identity storage mounts
-			if storageAuthKey != "" && storageAuthValue != "" {
-				annotations := sbx.GetAnnotations()
-				if annotations == nil {
-					annotations = make(map[string]string)
-				}
-				annotations[storageAuthKey] = storageAuthValue
-				sbx.SetAnnotations(annotations)
-			}
-
-			// propagate labels to sandbox
-			labels := sbx.GetLabels()
-			if labels == nil {
-				labels = make(map[string]string)
-			}
-			labels[agentsv1alpha1.LabelSandboxClaimName] = claim.Name
-
-			for k, v := range claim.Spec.Labels {
-				labels[k] = v
-			}
-			sbx.SetLabels(labels)
-
-			// propagate labels to podtemplate
-			labels = sbx.GetPodLabels()
-			if labels == nil {
-				labels = make(map[string]string)
-			}
-
-			for k, v := range claim.Spec.Labels {
-				labels[k] = v
-			}
-			sbx.SetPodLabels(labels)
-
-			// Only propagate non-reserved user annotations to the Pod template.
-			claimengine.MergePodAnnotations(sbx, annotationutils.FilterBlackListed(claim.Spec.Annotations))
-
-			if claim.Spec.PauseTime != nil || claim.Spec.ShutdownTime != nil {
-				to := timeout.Options{}
-				if claim.Spec.PauseTime != nil {
-					to.PauseTime = claim.Spec.PauseTime.Time
-				}
-				if claim.Spec.ShutdownTime != nil {
-					to.ShutdownTime = claim.Spec.ShutdownTime.Time
-				}
-				sbx.SetTimeout(to)
-			}
-			return nil
+			return applyClaimMetadata(sbx, claim, &storageAuthKey, &storageAuthValue)
 		},
 		AutoPausePolicy:         claim.Spec.AutoPausePolicy,
 		Probes:                  claim.Spec.Probes,
@@ -499,6 +441,72 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 	}
 
 	return claimengine.ValidateAndInitClaimOptions(opts)
+}
+
+// applyClaimMetadata propagates the claim's annotations, labels, and timeouts
+// onto a claimed sandbox handle. storageAuthKey/Value are read through pointers
+// at modifier time: the BuildStorageAuthAnnotation hook populates them after
+// the options (and this closure) are constructed.
+func applyClaimMetadata(sbx claimengine.Handle, claim *agentsv1alpha1.SandboxClaim, storageAuthKey, storageAuthValue *string) error {
+	// propagate annotations to sandbox
+	if len(claim.Spec.Annotations) > 0 {
+		annotations := sbx.GetAnnotations()
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		for k, v := range claim.Spec.Annotations {
+			annotations[k] = v
+		}
+		sbx.SetAnnotations(annotations)
+	}
+
+	// inject storage-auth annotation for agent-identity storage mounts
+	if *storageAuthKey != "" && *storageAuthValue != "" {
+		annotations := sbx.GetAnnotations()
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		annotations[*storageAuthKey] = *storageAuthValue
+		sbx.SetAnnotations(annotations)
+	}
+
+	// propagate labels to sandbox
+	labels := sbx.GetLabels()
+	if labels == nil {
+		labels = make(map[string]string)
+	}
+	labels[agentsv1alpha1.LabelSandboxClaimName] = claim.Name
+
+	for k, v := range claim.Spec.Labels {
+		labels[k] = v
+	}
+	sbx.SetLabels(labels)
+
+	// propagate labels to podtemplate
+	labels = sbx.GetPodLabels()
+	if labels == nil {
+		labels = make(map[string]string)
+	}
+
+	for k, v := range claim.Spec.Labels {
+		labels[k] = v
+	}
+	sbx.SetPodLabels(labels)
+
+	// Only propagate non-reserved user annotations to the Pod template.
+	claimengine.MergePodAnnotations(sbx, annotationutils.FilterBlackListed(claim.Spec.Annotations))
+
+	if claim.Spec.PauseTime != nil || claim.Spec.ShutdownTime != nil {
+		to := timeout.Options{}
+		if claim.Spec.PauseTime != nil {
+			to.PauseTime = claim.Spec.PauseTime.Time
+		}
+		if claim.Spec.ShutdownTime != nil {
+			to.ShutdownTime = claim.Spec.ShutdownTime.Time
+		}
+		sbx.SetTimeout(to)
+	}
+	return nil
 }
 
 // applyInitRuntimeOptions sets InitRuntime when the claim requires it and the
