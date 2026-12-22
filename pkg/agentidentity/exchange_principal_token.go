@@ -128,14 +128,14 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 	rawAgentToken, err := requestBearerToken(r)
 	if err != nil {
 		klog.V(4).InfoS("ExchangePrincipalToken rejected: missing or malformed Authorization header")
-		writeError(w, http.StatusUnauthorized, "missing or malformed bearer token")
+		writePrincipalTokenUnauthorized(w, "missing or malformed bearer token")
 		return
 	}
 
 	agentClaims, err := h.issuer.VerifyAgentToken(rawAgentToken)
 	if err != nil {
 		klog.V(4).InfoS("ExchangePrincipalToken rejected: agent token did not verify", "requestID", requestID)
-		writeError(w, http.StatusUnauthorized, "invalid agent token")
+		writePrincipalTokenUnauthorized(w, "invalid agent token")
 		return
 	}
 	namespace, agentIdentityName, sandboxUID := agentClaims.Namespace, agentClaims.AgentIdentityName, agentClaims.SandboxUID
@@ -158,7 +158,7 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 
 	if _, err := validateActiveWorkload(ctx, h.reader, binding); err != nil {
 		if errors.Is(err, errInactiveWorkload) {
-			writeError(w, http.StatusUnauthorized, "sandbox identity is no longer active")
+			writePrincipalTokenUnauthorized(w, "sandbox identity is no longer active")
 		} else {
 			klog.ErrorS(err, "ExchangePrincipalToken: could not read workload", "requestID", requestID)
 			writeError(w, http.StatusInternalServerError, "internal error")
@@ -262,7 +262,7 @@ func writeIDTokenFailure(w http.ResponseWriter, err error, namespace, agentIdent
 	case errors.Is(err, errIDTokenRejected):
 		klog.V(4).InfoS("ExchangePrincipalToken rejected: ID token did not verify",
 			"namespace", namespace, "agentIdentity", agentIdentityName, "requestID", w.Header().Get("X-Request-ID"))
-		writeError(w, http.StatusUnauthorized, "invalid ID token")
+		writePrincipalTokenUnauthorized(w, "invalid ID token")
 	case errors.Is(err, errAuthConfigNotReady):
 		klog.InfoS("ExchangePrincipalToken rejected: the ID token's authentication config is not ready",
 			"namespace", namespace, "agentIdentity", agentIdentityName, "requestID", w.Header().Get("X-Request-ID"))
@@ -310,9 +310,17 @@ func bearerToken(header string) (string, error) {
 
 // writeError writes a fixed, non-sensitive error message as the JSON body.
 func writeError(w http.ResponseWriter, status int, message string) {
+	writeErrorAtLevel(w, status, message, 2)
+}
+
+func writePrincipalTokenUnauthorized(w http.ResponseWriter, message string) {
+	writeErrorAtLevel(w, http.StatusUnauthorized, message, 0)
+}
+
+func writeErrorAtLevel(w http.ResponseWriter, status int, message string, level klog.Level) {
 	requestID := w.Header().Get("X-Request-ID")
 	reason := strings.ReplaceAll(strings.ToLower(message), " ", "_")
-	klog.V(2).InfoS("Identity request rejected", "requestID", requestID, "status", status, "reason", reason)
+	klog.V(level).InfoS("Identity request rejected", "requestID", requestID, "status", status, "reason", reason)
 	writeJSONResponse(w, status, identityapi.ErrorResponse{Error: message, Reason: reason, RequestID: requestID})
 }
 
