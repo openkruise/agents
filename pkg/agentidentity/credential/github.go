@@ -18,13 +18,17 @@ package credential
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/oauth2"
 
@@ -86,11 +90,76 @@ func (p *Provider) ExchangeGitHubCode(ctx context.Context, outbound *http.Client
 		return nil, ErrGitHubUnavailable
 	}
 	cfg := p.githubFlowConfig(nil)
-	token, err := cfg.Exchange(context.WithValue(ctx, oauth2.HTTPClient, outbound), code, oauth2.VerifierOption(string(verifier)))
+	client := *outbound
+	transport := &githubExchangeTransport{base: client.Transport}
+	if transport.base == nil {
+		transport.base = http.DefaultTransport
+	}
+	client.Transport = transport
+	started := time.Now()
+	token, err := cfg.Exchange(context.WithValue(ctx, oauth2.HTTPClient, &client), code, oauth2.VerifierOption(string(verifier)))
 	if err != nil || token == nil || token.AccessToken == "" || !strings.EqualFold(token.Type(), "Bearer") {
-		return nil, ErrGitHubUnavailable
+		return nil, &GitHubCodeExchangeError{
+			Reason: githubCodeExchangeFailure(err), HTTPStatus: transport.status, Elapsed: time.Since(started),
+		}
 	}
 	return token, nil
+}
+
+// GitHubCodeExchangeError contains only diagnostic fields safe to log.
+// Never retain the upstream error, which may include OAuth credentials.
+type GitHubCodeExchangeError struct {
+	Reason     string
+	HTTPStatus int
+	Elapsed    time.Duration
+}
+
+func (*GitHubCodeExchangeError) Error() string { return ErrGitHubUnavailable.Error() }
+func (*GitHubCodeExchangeError) Unwrap() error { return ErrGitHubUnavailable }
+
+func githubCodeExchangeFailure(err error) string {
+	var retrieve *oauth2.RetrieveError
+	var requestErr *url.Error
+	var networkErr net.Error
+	var dnsErr *net.DNSError
+	var certErr *tls.CertificateVerificationError
+	switch {
+	case errors.As(err, &retrieve):
+		switch retrieve.ErrorCode {
+		case "incorrect_client_credentials", "redirect_uri_mismatch", "bad_verification_code", "unverified_user_email":
+			return retrieve.ErrorCode
+		case "":
+			return "upstream_http_error"
+		default:
+			return "oauth_error"
+		}
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &networkErr) && networkErr.Timeout():
+		return "timeout"
+	case errors.As(err, &dnsErr):
+		return "dns_error"
+	case errors.As(err, &certErr):
+		return "tls_certificate_error"
+	case errors.As(err, &requestErr):
+		return "transport_error"
+	default:
+		return "invalid_token_response"
+	}
+}
+
+// githubExchangeTransport captures the status even when oauth2 cannot parse the response.
+type githubExchangeTransport struct {
+	base   http.RoundTripper
+	status int
+}
+
+func (t *githubExchangeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	res, err := t.base.RoundTrip(req)
+	if res != nil {
+		t.status = res.StatusCode
+	}
+	return res, err
 }
 
 func (p *Provider) githubFlowConfig(scopes []string) *oauth2.Config {

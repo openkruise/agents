@@ -85,7 +85,15 @@ func (s *resourceService) githubCallback(w http.ResponseWriter, r *http.Request)
 	outcome := delegation.StatusFailed
 	defer func() { s.finishAuthorization(r.Context(), id, claimed, outcome) }()
 	if stage, err := s.completeGitHub(ctx, claimed, access, query.Get("code")); err != nil {
-		klog.InfoS("GitHub authorization failed", "requestID", id, "stage", stage, "reason", githubAuthorizationFailureReason(err))
+		fields := []any{"requestID", id, "stage", stage, "reason", githubAuthorizationFailureReason(err)}
+		var exchangeErr *credential.GitHubCodeExchangeError
+		if errors.As(err, &exchangeErr) {
+			fields = append(fields, "exchangeFailure", exchangeErr.Reason, "exchangeDurationMs", exchangeErr.Elapsed.Milliseconds())
+			if exchangeErr.HTTPStatus != 0 {
+				fields = append(fields, "upstreamHTTPStatus", exchangeErr.HTTPStatus)
+			}
+		}
+		klog.InfoS("GitHub authorization failed", fields...)
 		browserResult(w, http.StatusServiceUnavailable)
 		return
 	}
