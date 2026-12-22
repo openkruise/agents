@@ -266,7 +266,7 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 		Expect(cond.Reason).To(Equal(agentsv1alpha1.SandboxLifecycleHookReasonSucceeded))
 	})
 
-	DescribeTable("Reclaim runs postResume on the delivered Pod", func(changeImage bool) {
+	DescribeTable("Reclaim runs postResume on the delivered Pod", func(changeReceiverImage bool) {
 		const marker = "/tmp/reclaim-post-resume"
 		sandbox := newHookSandbox("", "echo reclaim-ready > "+marker)
 		pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
@@ -274,18 +274,21 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 		donor, donorPod := waitForReclaimDonor(ctx, pool, "")
 
 		By("Resuming on the already running donor Pod")
-		if changeImage {
+		if changeReceiverImage {
 			sandbox.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate}
 			sandbox.Spec.Template.Spec.Containers[0].Image = "centos:8"
 		}
 		sandbox.Spec.Paused = false
 		Expect(updateSandboxSpec(ctx, sandbox)).To(Succeed())
 		adopted := waitForBoundSandboxPod(ctx, sandbox)
-		if changeImage {
-			Expect(adopted.Status.ContainerStatuses).To(ContainElement(And(
-				HaveField("Name", "test-container"), HaveField("Image", ContainSubstring("centos:8")),
-			)))
-		}
+		Expect(sandbox.Spec.Template.Spec.Containers[0].Image).To(Equal(donor.Spec.Template.Spec.Containers[0].Image))
+		var original corev1.ContainerStatus
+		Expect(donorPod.Status.ContainerStatuses).To(ContainElement(HaveField("Name", "test-container"), &original))
+		Expect(original.ContainerID).NotTo(BeEmpty())
+		Expect(adopted.Status.ContainerStatuses).To(ContainElement(And(
+			HaveField("Name", original.Name), HaveField("ContainerID", original.ContainerID),
+			HaveField("RestartCount", original.RestartCount),
+		)))
 		Expect(sandbox.UID).To(Equal(sandboxUID))
 		Expect(adopted.Name).To(Equal(donorPod.Name))
 		Expect(adopted.Name).NotTo(Equal(sandbox.Name))
@@ -307,7 +310,7 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 		Expect(replenished.UID).NotTo(Equal(adopted.UID))
 	},
 		Entry("with the original image", false),
-		Entry("after updating the donor image in place", true),
+		Entry("with a different receiver image and InplaceUpdate policy", true),
 	)
 
 	It("should publish Ready after a failed postResume (completion-gated, not success-gated)", func() {

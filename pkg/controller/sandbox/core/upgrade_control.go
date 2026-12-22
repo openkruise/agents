@@ -433,9 +433,6 @@ func (r *UpgradeControl) handleResuming(ctx context.Context, args EnsureFuncArgs
 	if err := r.resumeFunc(ctx, args); err != nil {
 		return err
 	}
-	if newStatus.Phase == agentsv1alpha1.SandboxFailed || newStatus.Phase == agentsv1alpha1.SandboxSucceeded {
-		return nil
-	}
 	// Check if resume succeeded by looking at the Resumed condition.
 	resumedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 	if resumedCond == nil || resumedCond.Status != metav1.ConditionTrue {

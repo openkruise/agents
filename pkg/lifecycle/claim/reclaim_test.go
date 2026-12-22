@@ -25,7 +25,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -57,6 +56,7 @@ func reclaimCandidate(receiver *v1alpha1.Sandbox) (*v1alpha1.Sandbox, *corev1.Po
 	donor.Spec.Runtimes = slices.Clone(receiver.Spec.Runtimes)
 	donor.Spec.Template = receiver.Spec.Template.DeepCopy()
 	donor.Status.Phase = v1alpha1.SandboxRunning
+	donor.Status.UpdateRevision, _ = revision.HashPodTemplate(donor.Spec.Template)
 	donor.Status.PodInfo = v1alpha1.PodInfo{Name: "donor-pod", PodIP: "10.0.0.1"}
 	donor.Status.Conditions = []metav1.Condition{{
 		Type: string(v1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue,
@@ -64,7 +64,7 @@ func reclaimCandidate(receiver *v1alpha1.Sandbox) (*v1alpha1.Sandbox, *corev1.Po
 	}}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Name: donor.Status.PodInfo.Name, Namespace: donor.Namespace,
-		Labels:          map[string]string{v1alpha1.PodLabelTemplateHash: "donor-revision"},
+		Labels:          map[string]string{v1alpha1.PodLabelTemplateHash: donor.Status.UpdateRevision},
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(donor, v1alpha1.SandboxControllerKind)},
 	}}
 	pod.Status.Phase = corev1.PodRunning
@@ -77,7 +77,12 @@ func reclaimReceiver() *v1alpha1.Sandbox {
 			Name: "my-box", Namespace: "default", UID: "my-box-uid",
 			Labels: map[string]string{v1alpha1.LabelSandboxPool: "pool-a"},
 		},
-		Spec: v1alpha1.SandboxSpec{Runtimes: []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}},
+		Spec: v1alpha1.SandboxSpec{
+			Runtimes: []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}},
+			EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{Template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}},
+			}},
+		},
 	}
 }
 
@@ -89,7 +94,7 @@ func TestPickForReclaim(t *testing.T) {
 		cli := reclaimTestClient(t, donor, pod)
 		pickCache := &sync.Map{}
 		prepared := false
-		request := ReclaimPickOptions{Receiver: receiver, TargetRevision: "donor-revision"}
+		request := ReclaimPickOptions{Receiver: receiver}
 		request.BeforeLock = func(ctx context.Context, picked *ReclaimPickResult) error {
 			current := &v1alpha1.Sandbox{}
 			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(picked.Donor), current))
@@ -130,7 +135,7 @@ func TestPickForReclaim(t *testing.T) {
 				return c.Get(ctx, key, obj, opts...)
 			},
 		})
-		_, err := PickForReclaim(ctx, ReclaimPickOptions{Receiver: receiver, TargetRevision: "donor-revision"}, &sync.Map{}, cli)
+		_, err := PickForReclaim(ctx, ReclaimPickOptions{Receiver: receiver}, &sync.Map{}, cli)
 		require.ErrorIs(t, err, context.Canceled)
 		require.NotErrorIs(t, err, ErrNoReclaimCandidate)
 	})
@@ -161,29 +166,23 @@ func TestRuntimeConfigsEqual(t *testing.T) {
 // Exercise both the candidate reason and the result visible to the caller.
 func TestCheckReclaimCandidate(t *testing.T) {
 	receiver := reclaimReceiver()
-	receiver.Status.UpdateRevision = "receiver-revision"
-	receiver.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
-		Name: "main", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")}},
-	}}}}
-	opts := ReclaimPickOptions{Receiver: receiver, TargetRevision: receiver.Status.UpdateRevision}
-	_, opts.InPlaceImmutableHash = revision.HashPodTemplate(receiver.Spec.Template)
+	receiver.Status.UpdateRevision, _ = revision.HashPodTemplate(receiver.Spec.Template)
+	opts := ReclaimPickOptions{Receiver: receiver}
 	for _, tt := range []struct {
 		name   string
 		reason string
 		change func(*v1alpha1.Sandbox, *corev1.Pod)
 	}{
-		{"matching revision", "", func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
-			pod.Labels[v1alpha1.PodLabelTemplateHash] = receiver.Status.UpdateRevision
+		{"different receiver revision", "", func(donor *v1alpha1.Sandbox, pod *corev1.Pod) {
+			donor.Spec.Template.Spec.Containers[0].Image = "app:v2"
+			donor.Status.UpdateRevision, _ = revision.HashPodTemplate(donor.Spec.Template)
+			pod.Labels[v1alpha1.PodLabelTemplateHash] = donor.Status.UpdateRevision
 		}},
-		{"compatible revision drift", "", func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
-			pod.Spec = *receiver.Spec.Template.Spec.DeepCopy()
+		{"missing donor template", ReclaimRejectRevisionMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
+			donor.Spec.Template = nil
 		}},
-		{"compatible CPU increase", "", func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
-			pod.Spec = *receiver.Spec.Template.Spec.DeepCopy()
-			pod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("100m")
-		}},
-		{"incompatible recorded template", ReclaimRejectImmutableMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
-			metav1.SetMetaDataAnnotation(&donor.ObjectMeta, v1alpha1.SandboxHashImmutablePart, "other")
+		{"donor update pending", ReclaimRejectRevisionMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
+			donor.Generation++
 		}},
 		{"probe updates disabled", ReclaimRejectProbesMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			donor.Spec.Probes = []v1alpha1.Probe{{Name: "idle"}}
@@ -192,8 +191,8 @@ func TestCheckReclaimCandidate(t *testing.T) {
 		{"runtime TLS mismatch", ReclaimRejectRuntimesMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			metav1.SetMetaDataAnnotation(&donor.ObjectMeta, v1alpha1.AnnotationRuntimeTLSPort, "49984")
 		}},
-		{"resize changes QoS", ReclaimRejectResizeQoS, func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
-			pod.Spec.Containers = []corev1.Container{{Name: "main"}}
+		{"Pod does not match its own donor", ReclaimRejectRevisionMismatch, func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Labels[v1alpha1.PodLabelTemplateHash] = "stale"
 		}},
 		{"missing template hash", ReclaimRejectMissingTemplateHash, func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
 			delete(pod.Labels, v1alpha1.PodLabelTemplateHash)
@@ -257,7 +256,7 @@ func TestCheckReclaimCandidate(t *testing.T) {
 
 // Transient failures must release the pick slot and stay distinguishable from an empty pool.
 func TestPickForReclaim_APIFailures(t *testing.T) {
-	opts := ReclaimPickOptions{Receiver: reclaimReceiver(), TargetRevision: "donor-revision"}
+	opts := ReclaimPickOptions{Receiver: reclaimReceiver()}
 	failure := errors.New("API unavailable")
 	failPodRead := func(n int) interceptor.Funcs {
 		reads := 0

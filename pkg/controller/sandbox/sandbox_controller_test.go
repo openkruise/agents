@@ -69,7 +69,6 @@ import (
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
-	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
@@ -1150,7 +1149,7 @@ func pendingReclaimDelivery() (*agentsv1alpha1.Sandbox, *corev1.Pod) {
 	warm := reclaimTestPod(box, "warm-pod")
 	box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: warm.Name, PodUID: warm.UID}
 	warm.Spec = *box.Spec.Template.Spec.DeepCopy()
-	warm.Labels = map[string]string{agentsv1alpha1.PodLabelTemplateHash: "donor-revision"}
+	warm.Labels = map[string]string{agentsv1alpha1.PodLabelTemplateHash: hash}
 	warm.Status.Phase = corev1.PodRunning
 	warm.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 	return box, warm
@@ -1165,9 +1164,6 @@ func TestReconcile_ReclaimInterruptedDelivery(t *testing.T) {
 		{"init container changed before donor cleanup", func(box *agentsv1alpha1.Sandbox) {
 			box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] = `{"donorName":"donor","donorUID":"donor-uid","podName":"warm-pod","podUID":"pod-uid"}`
 			box.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: "init", Image: "init:v2"}}
-		}},
-		{"replacement policy selected", func(box *agentsv1alpha1.Sandbox) {
-			box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate}
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1193,21 +1189,17 @@ func TestReconcile_ReclaimInterruptedDelivery(t *testing.T) {
 			}
 			require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimColdStart, sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed)).Reason)
 			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(warm), warm))
-			require.Equal(t, "donor-revision", warm.Labels[agentsv1alpha1.PodLabelTemplateHash])
-			if box.Spec.UpgradePolicy == nil {
-				require.NotEmpty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom], "persist cold start before cleanup")
-			}
+			require.NotEqual(t, box.Status.UpdateRevision, warm.Labels[agentsv1alpha1.PodLabelTemplateHash])
+			require.NotEmpty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom], "persist cold start before cleanup")
 		})
 	}
 }
 
-func TestReconcile_ReclaimColdStartAfterFailedResize(t *testing.T) {
+func TestReconcile_ReclaimColdStartAfterPodRevisionChange(t *testing.T) {
 	ctx := t.Context()
 	box, warm := pendingReclaimDelivery()
 	box.Status.ReclaimCount = 1
-	warm.Labels[agentsv1alpha1.PodLabelTemplateHash] = box.Status.UpdateRevision
-	warm.Annotations = map[string]string{inplaceupdate.PodAnnotationInPlaceUpdateStateKey: `{"updateResources":true}`}
-	warm.Status.Resize = corev1.PodResizeStatusInfeasible
+	warm.Labels[agentsv1alpha1.PodLabelTemplateHash] = "unexpected-revision"
 
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
 	failStatus := true
