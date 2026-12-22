@@ -130,7 +130,11 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 }
 
 func reclaimPickOptions(args EnsureFuncArgs) claimengine.ReclaimPickOptions {
-	opts := claimengine.ReclaimPickOptions{Receiver: args.Box, TargetRevision: args.NewStatus.UpdateRevision}
+	opts := claimengine.ReclaimPickOptions{
+		Receiver:            args.Box,
+		TargetRevision:      args.NewStatus.UpdateRevision,
+		ProbeUpdatesEnabled: probeFeatureEnabled() && kruiseIntegrationEnabled(),
+	}
 	// Recreate and CheckpointRestore would need a replacement Pod to apply drift.
 	// Other policies can reuse the in-place engine during resume.
 	if !RequiresPodReplacementUpgrade(args.Box) {
@@ -141,6 +145,42 @@ func reclaimPickOptions(args EnsureFuncArgs) claimengine.ReclaimPickOptions {
 
 func missingReclaimApprover(receiver *agentsv1alpha1.Sandbox) bool {
 	return externalhook.Enabled(receiver.Annotations, receiver.Labels) && !externalhook.HasApprover()
+}
+
+func canReclaimFromPool(box *agentsv1alpha1.Sandbox) bool {
+	return agentsv1alpha1.PauseStrategyTypeFor(box) == agentsv1alpha1.PauseStrategyReclaim &&
+		box.Labels[agentsv1alpha1.LabelSandboxPool] != "" && !utils.SandboxHasPVCVolumes(box)
+}
+
+// IsReclaimWake identifies a direct wake from the initial unpause through
+// delivery. Background upgrades, pool polling and cold starts share normal priority.
+func IsReclaimWake(box *agentsv1alpha1.Sandbox) bool {
+	if box.Spec.Paused || !box.DeletionTimestamp.IsZero() || !canReclaimFromPool(box) {
+		return false
+	}
+	status := &box.Status
+	resumed := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionResumed))
+	switch status.Phase {
+	case agentsv1alpha1.SandboxPaused:
+		// The first event arrives before calculateStatus enters Resuming.
+		paused := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPaused))
+		return paused != nil && paused.Status == metav1.ConditionTrue
+	case agentsv1alpha1.SandboxResuming:
+		if resumed != nil && resumed.Reason == agentsv1alpha1.SandboxResumeReasonReclaimColdStart {
+			return false // The marker can outlive the fallback decision.
+		}
+		return isReclaimAdoptionCondition(resumed) || box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] != "" ||
+			(resumed != nil && resumed.Reason == agentsv1alpha1.SandboxResumeReasonCreatePod)
+	case agentsv1alpha1.SandboxRunning:
+		if !isReclaimAdoptionCondition(resumed) || resumed.Status != metav1.ConditionTrue || sandboxobservation.Ready(box) {
+			return false
+		}
+		init := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))
+		hook := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook))
+		return (init != nil && init.Reason == agentsv1alpha1.SandboxConditionRuntimeInitReasonPending) ||
+			(hook != nil && hook.Reason == agentsv1alpha1.SandboxLifecycleHookReasonPending)
+	}
+	return false
 }
 
 // ReclaimResumeRequeueAfter schedules another pool check while a resume is
@@ -156,8 +196,7 @@ func ReclaimResumeRequeueAfter(receiver *agentsv1alpha1.Sandbox, status *agentsv
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentsv1alpha1.SandboxResumeReasonReclaimNoStock {
 		return 0
 	}
-	if agentsv1alpha1.PauseStrategyTypeFor(receiver) != agentsv1alpha1.PauseStrategyReclaim ||
-		receiver.Labels[agentsv1alpha1.LabelSandboxPool] == "" || utils.SandboxHasPVCVolumes(receiver) {
+	if !canReclaimFromPool(receiver) {
 		return 0
 	}
 	return min(time.Second, max(time.Millisecond, reclaimWaitRemaining(cond, now)))
@@ -356,10 +395,17 @@ func (r *ReclaimControl) resumeAdoption(ctx context.Context, args EnsureFuncArgs
 		return pod.DeletionTimestamp.IsZero() && (args.Pod == nil || args.Pod.UID != pod.UID), nil
 	}
 
-	cancel := stopping || changed || agentsv1alpha1.PauseStrategyTypeFor(receiver) != agentsv1alpha1.PauseStrategyReclaim ||
+	cancel := stopping || changed || donor == nil || agentsv1alpha1.PauseStrategyTypeFor(receiver) != agentsv1alpha1.PauseStrategyReclaim ||
 		utils.SandboxHasPVCVolumes(receiver) || missingReclaimApprover(receiver)
-	if cancel || donor == nil || claimengine.ReclaimDonorRejection(donor, receiver) != "" ||
-		reclaimPickOptions(args).PodRejection(donor, pod) != "" {
+	if !cancel {
+		opts := reclaimPickOptions(args)
+		reason, err := opts.CheckDonor(ctx, r.Client, donor)
+		if err != nil {
+			return false, err
+		}
+		cancel = reason != "" || opts.PodRejection(donor, pod) != ""
+	}
+	if cancel {
 		if err := r.finishAdoption(ctx, donor, receiver, pod); err != nil {
 			return false, err
 		}

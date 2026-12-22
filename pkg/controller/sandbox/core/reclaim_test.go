@@ -309,6 +309,52 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		})
 	}
 
+	idleProbe := func(cmd string) []agentsv1alpha1.Probe {
+		return []agentsv1alpha1.Probe{{Name: "idle", Probe: corev1.Probe{
+			ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{cmd}}},
+		}}}
+	}
+	for _, tt := range []struct {
+		name   string
+		node   string
+		probes []agentsv1alpha1.Probe
+		adopt  bool
+	}{
+		{"identical probes on virtual node", "vk", idleProbe("check-idle"), true},
+		{"missing probe on virtual node", "vk", nil, false},
+		{"different command on virtual node", "vk", idleProbe("pool-idle"), false},
+		{"missing node cannot confirm probe update support", "gone", nil, false},
+		{"different command on real node", "worker", idleProbe("pool-idle"), true},
+	} {
+		for _, retry := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/retry=%t", tt.name, retry), func(t *testing.T) {
+				enableProbeGate(t)
+				enableKruiseGate(t)
+				box, donor, pod := reclaimObjects()
+				// Probes may differ even with identical Pod template hashes.
+				box.Spec.Probes, donor.Spec.Probes = idleProbe("check-idle"), tt.probes
+				donor.Status.NodeName, pod.Spec.NodeName = tt.node, tt.node
+				if retry {
+					seedReclaimAdoption(t, box, donor, pod)
+					lockReclaimDonor(box, donor)
+				}
+				cli := reclaimTestClient(t, box, donor, pod, virtualNode("vk"), realNode("worker"))
+				status := box.Status.DeepCopy()
+				control := NewReclaimControl(cli, record.NewFakeRecorder(10))
+				handled, err := control.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status})
+				require.NoError(t, err)
+				require.Equal(t, !retry || tt.adopt, handled)
+				if !tt.adopt {
+					requireNoAdoption(t, cli, box, donor, pod, status)
+					return
+				}
+				require.Equal(t, pod.UID, status.PodInfo.PodUID)
+				require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+				require.True(t, utils.IsPodOwnedBySandbox(pod, box))
+			})
+		}
+	}
+
 	t.Run("a competing donor lock wins over a saved marker", func(t *testing.T) {
 		ctx := t.Context()
 		box, donor, pod := reclaimObjects()
@@ -448,6 +494,7 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 		{name: "pool listing", fail: "list", message: "failed to list sandboxes in pool"},
 		{name: "initial lock", fail: "update", message: "failed to lock reclaim donor", marker: true},
 		{name: "recovery lock", stage: "marked", fail: "update", message: "failed to lock reclaim donor", marker: true},
+		{name: "recovery probe node read", stage: "locked", fail: "get node", message: "cannot determine probe update support", marker: true, locked: true},
 		{name: "recovery donor read", stage: "marked", fail: "get donor", message: "read reclaim donor", marker: true},
 		{name: "recovery Pod read", stage: "marked", fail: "get pod", message: "read reclaim pod", marker: true},
 		{name: "donor unlock", stage: "cancelled", fail: "update", message: "release reclaim donor", marker: true, locked: true},
@@ -473,6 +520,12 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 					box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
 					box.Status.ReclaimCount = 2 // Prior successful resumes.
 				}
+			case "locked":
+				enableProbeGate(t)
+				enableKruiseGate(t)
+				box.Spec.Probes = []agentsv1alpha1.Probe{{Name: "idle"}}
+				donor.Status.NodeName = "worker"
+				lockReclaimDonor(box, donor)
 			case "cancelled":
 				lockReclaimDonor(box, donor)
 				box.Spec.PauseStrategy.Type = agentsv1alpha1.PauseStrategyStop
@@ -488,9 +541,10 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 					}
 					return c.Patch(ctx, obj, patch, opts...)
 				}
-			case "get donor", "get pod":
+			case "get donor", "get pod", "get node":
 				fail.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if (tt.fail == "get donor" && key.Name == donor.Name) || (tt.fail == "get pod" && key.Name == pod.Name) {
+					if (tt.fail == "get donor" && key.Name == donor.Name) || (tt.fail == "get pod" && key.Name == pod.Name) ||
+						(tt.fail == "get node" && key.Name == donor.Status.NodeName) {
 						return errBoom
 					}
 					return c.Get(ctx, key, obj, opts...)

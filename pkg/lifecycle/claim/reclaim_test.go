@@ -185,6 +185,10 @@ func TestCheckReclaimCandidate(t *testing.T) {
 		{"incompatible recorded template", ReclaimRejectImmutableMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			metav1.SetMetaDataAnnotation(&donor.ObjectMeta, v1alpha1.SandboxHashImmutablePart, "other")
 		}},
+		{"probe updates disabled", ReclaimRejectProbesMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
+			donor.Spec.Probes = []v1alpha1.Probe{{Name: "idle"}}
+			donor.Status.NodeName = "worker"
+		}},
 		{"runtime TLS mismatch", ReclaimRejectRuntimesMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			metav1.SetMetaDataAnnotation(&donor.ObjectMeta, v1alpha1.AnnotationRuntimeTLSPort, "49984")
 		}},
