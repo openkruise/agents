@@ -31,6 +31,7 @@ import (
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	csimountutils "github.com/openkruise/agents/pkg/utils/csiutils"
 	utilruntime "github.com/openkruise/agents/pkg/utils/runtime"
@@ -94,6 +95,35 @@ func (d *defaultSandboxInitializer) doInitialize(ctx context.Context, box *agent
 		return fmt.Errorf("failed to resolve runtime transport: %w", err)
 	}
 	return Initialize(ctx, box, newStatus, d.client, d.apiReader, d.storageRegistry, rtOpts...)
+}
+
+// runtimeInitExternalWebhookRejected reports whether initialization was
+// already stopped by a definitive external webhook refusal.
+func runtimeInitExternalWebhookRejected(status *agentsv1alpha1.SandboxStatus) bool {
+	if status == nil {
+		return false
+	}
+	cond := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))
+	return cond != nil && cond.Status == metav1.ConditionFalse &&
+		cond.Reason == agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected
+}
+
+// initializeRuntimeUnlessRejected runs initializer unless the sandbox already
+// stopped initialization on an external webhook refusal. A refusal returned by
+// this call is converted to terminal stop=true so shared and upgrade paths do
+// not keep retrying the external service.
+func initializeRuntimeUnlessRejected(ctx context.Context, initializer SandboxInitializer,
+	box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) (stopped bool, err error) {
+	if runtimeInitExternalWebhookRejected(newStatus) {
+		return true, nil
+	}
+	if err := initializer.Initialize(ctx, box, newStatus); err != nil {
+		if errors.Is(err, externalhook.ErrRejected) || runtimeInitExternalWebhookRejected(newStatus) {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, nil
 }
 
 // Initialize performs post-recreation initialization for a sandbox.

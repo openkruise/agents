@@ -206,7 +206,7 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	// If RuntimeInitialized is pending (set during resume), wait for Pod Ready then run Initialize.
 	initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 	if initCond != nil && initCond.Status != metav1.ConditionTrue {
-		if initCond.Reason == agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected {
+		if runtimeInitExternalWebhookRejected(newStatus) {
 			// A definitive external refusal is terminal for this initialization;
 			// do not hammer the external service or reopen Ready on every reconcile.
 			return 0, nil
@@ -219,10 +219,13 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 		// Trace the initialization so its latency is observable in Jaeger;
 		// the writes it performs are tracked by the write-tracking client.
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerAgentRuntimeInit)
-		err := r.initializer.Initialize(ctx, box, newStatus)
+		stopped, err := initializeRuntimeUnlessRejected(ctx, r.initializer, box, newStatus)
 		tracing.EndSpan(ctx, span, err)
 		if err != nil {
 			return 0, err
+		}
+		if stopped {
+			return 0, nil
 		}
 	}
 

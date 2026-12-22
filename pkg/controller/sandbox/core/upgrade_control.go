@@ -458,8 +458,12 @@ func (r *UpgradeControl) handleResuming(ctx context.Context, args EnsureFuncArgs
 	r.syncStatusFromPod(pod, newStatus, false)
 	// Installer PostUpgrade hooks use the resumed Pod rather than an initialized replacement.
 	if hasUpgradeAction(box, true) || (RequiresInstallerUpgrade(box) && hasUpgradeAction(box, false)) {
-		if err := r.initializer.Initialize(ctx, box, newStatus); err != nil {
+		stopped, err := initializeRuntimeUnlessRejected(ctx, r.initializer, box, newStatus)
+		if err != nil {
 			return err
+		}
+		if stopped {
+			return nil
 		}
 	}
 	// ResumeSucceed advances installer upgrades directly; replacement upgrades wait for a template patch.
@@ -525,8 +529,12 @@ func (r *UpgradeControl) performInplaceUpgrade(ctx context.Context, args EnsureF
 		}
 		r.syncStatusFromPod(pod, newStatus, false)
 		// Initialize after the in-place upgrade completes; only successful initialization allows PostUpgrade.
-		if err := r.initializer.Initialize(ctx, box, newStatus); err != nil {
-			return false, err
+		stopped, initErr := initializeRuntimeUnlessRejected(ctx, r.initializer, box, newStatus)
+		if initErr != nil {
+			return false, initErr
+		}
+		if stopped {
+			return false, nil
 		}
 		logger.Info("In-place UpgradePod step completed, transitioning to PostUpgrade")
 		r.recordUpgradeEvent(box, corev1.EventTypeNormal, EventUpgradePodInplaceUpdate, "Pod updated in place successfully, proceeding to PostUpgrade")
@@ -684,8 +692,12 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 	r.syncStatusFromPod(pod, newStatus, false)
 
 	// Step 4: Perform post-recreate-upgrade initialization (re-init runtime, re-mount CSI).
-	if err := r.initializer.Initialize(ctx, box, newStatus); err != nil {
-		return false, err
+	stopped, initErr := initializeRuntimeUnlessRejected(ctx, r.initializer, box, newStatus)
+	if initErr != nil {
+		return false, initErr
+	}
+	if stopped {
+		return false, nil
 	}
 
 	klog.InfoS("UpgradePod step completed, transitioning to PostUpgrade", "sandbox", klog.KObj(box))
