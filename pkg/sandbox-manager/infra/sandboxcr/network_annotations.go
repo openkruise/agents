@@ -232,7 +232,7 @@ func (s *Sandbox) updateNetworkPolicyAnnotation(ctx context.Context, policy infr
 		return err
 	}
 	const key = agentsv1alpha1.AnnotationE2BNetwork
-	return s.updateAnnotationValue(ctx, key, func(annotations map[string]string) (string, error) {
+	return s.updateNetworkAnnotationValue(ctx, key, func(annotations map[string]string) (string, error) {
 		next := annotation
 		if policy.HeaderRules == nil {
 			var current networkPolicyAnnotation

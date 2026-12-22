@@ -771,7 +771,7 @@ func TestSandboxViewKeepsOneObservation(t *testing.T) {
 		sbx.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken] = "authorized"
 		sbx.Labels[agentsv1alpha1.LabelSandboxClaimMethod] = "original"
 	}), nil)
-	view := manager.wrapSandboxView(backend)
+	view := manager.newSandboxView(backend)
 
 	// Both the backend handle and an API-owned copy may change after the view
 	// was captured, without changing the observations behind that authority.
@@ -787,7 +787,7 @@ func TestSandboxViewKeepsOneObservation(t *testing.T) {
 	assert.Equal(t, "authorized", view.Credentials().RuntimeAccessToken)
 	assert.NotContains(t, info.Metadata, agentsv1alpha1.AnnotationRuntimeAccessToken)
 	assert.Equal(t, "original", info.OpenKruise.ClaimMethod)
-	_, err := (&SandboxManager{}).sandboxHandle(view)
+	_, err := (&SandboxManager{}).boundHandle(view)
 	require.Error(t, err)
 }
 
@@ -2778,7 +2778,7 @@ func TestSandboxManagerDeleteSandbox(t *testing.T) {
 			limited := &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{
 				{Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeRunning, Limit: 1},
 			}}
-			err = manager.DeleteSandbox(t.Context(), DeleteSandboxOptions{Sandbox: manager.wrapSandboxView(deletionOnlySandbox{sbx}), User: testUser, Quota: limited})
+			err = manager.DeleteSandbox(t.Context(), DeleteSandboxOptions{Sandbox: manager.newSandboxView(deletionOnlySandbox{sbx}), User: testUser, Quota: limited})
 			require.Equal(t, 1, deleteCalls)
 			_, present := manager.proxy.LoadRoute(route.ID)
 			if tt.rejectDelete {
@@ -2820,7 +2820,7 @@ func TestSandboxManagerDeleteSandboxInjectsTraceContext(t *testing.T) {
 	ctx := trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{
 		TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2},
 	}))
-	require.NoError(t, manager.DeleteSandbox(ctx, DeleteSandboxOptions{Sandbox: manager.wrapSandboxView(sbx), User: testUser}))
+	require.NoError(t, manager.DeleteSandbox(ctx, DeleteSandboxOptions{Sandbox: manager.newSandboxView(sbx), User: testUser}))
 	require.True(t, patched)
 	require.True(t, apierrors.IsNotFound(fc.Get(t.Context(), ctrlclient.ObjectKeyFromObject(box), &agentsv1alpha1.Sandbox{})))
 }
@@ -2902,7 +2902,7 @@ func TestSandboxManagerPauseResumeRouteConfirmation(t *testing.T) {
 		{
 			name: "resume confirms route after request cancellation",
 			operate: func(manager *SandboxManager, ctx context.Context, sbx infra.Sandbox) error {
-				_, err := manager.ResumeSandbox(ctx, manager.wrapSandboxView(sbx), infra.ResumeOptions{})
+				_, err := manager.ResumeSandbox(ctx, manager.newSandboxView(sbx), infra.ResumeOptions{})
 				return err
 			},
 			wantPublished: true,
@@ -2910,14 +2910,14 @@ func TestSandboxManagerPauseResumeRouteConfirmation(t *testing.T) {
 		{
 			name: "pause confirms route after request cancellation",
 			operate: func(manager *SandboxManager, ctx context.Context, sbx infra.Sandbox) error {
-				return manager.PauseSandbox(ctx, manager.wrapSandboxView(sbx), infra.PauseOptions{})
+				return manager.PauseSandbox(ctx, manager.newSandboxView(sbx), infra.PauseOptions{})
 			},
 			wantPublished: true,
 		},
 		{
 			name: "cancelled request does not bypass failed route confirmation",
 			operate: func(manager *SandboxManager, ctx context.Context, sbx infra.Sandbox) error {
-				_, err := manager.ResumeSandbox(ctx, manager.wrapSandboxView(sbx), infra.ResumeOptions{})
+				_, err := manager.ResumeSandbox(ctx, manager.newSandboxView(sbx), infra.ResumeOptions{})
 				return err
 			},
 			routeErr: claim.ErrSandboxIdentityChanged,
@@ -2966,7 +2966,7 @@ func TestSandboxManagerSyncRouteErrors(t *testing.T) {
 	t.Run("failed route lookup stops publication without failing a completed resume", func(t *testing.T) {
 		manager, _ := setupTestManager(t)
 		sbx := sandboxcr.AsSandbox(getSandboxForApiTest("resume-route-unavailable"), nil)
-		_, err := manager.ResumeSandbox(t.Context(), manager.wrapSandboxView(&routeAfterPauseResumeSandbox{
+		_, err := manager.ResumeSandbox(t.Context(), manager.newSandboxView(&routeAfterPauseResumeSandbox{
 			Sandbox:  sbx,
 			routeErr: claim.ErrSandboxIdentityChanged,
 		}), infra.ResumeOptions{})

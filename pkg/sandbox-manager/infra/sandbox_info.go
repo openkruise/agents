@@ -20,24 +20,39 @@ import "time"
 
 // SandboxInfo contains the business values of one backend observation.
 type SandboxInfo struct {
-	ID           string
-	Group        string
-	Name         string
-	State        string
-	Reason       string
-	IP           string
-	Template     string
-	Resource     SandboxResource
+	// ID is the opaque public Sandbox ID. Its contract requires global uniqueness
+	// and immutability from first publication.
+	ID string
+	// Group is the backend's tenant scope. OpenKruise uses the Kubernetes namespace.
+	Group string
+	// Name is the backend instance name within Group.
+	Name string
+	// State is a value from pkg/sandboxstate.
+	State string
+	// Reason is the backend's diagnostic detail for State, if available.
+	Reason string
+	// IP is the observed instance IP, if available.
+	IP string
+	// Template is the name of the template used to deliver the instance.
+	Template string
+	// Resource describes the instance's CPU, memory, and disk.
+	Resource SandboxResource
+	// ShutdownTime is the reclaim deadline. Zero means no shutdown deadline.
 	ShutdownTime time.Time
-	PauseTime    time.Time
-	ClaimTime    time.Time
+	// PauseTime is the auto-pause deadline. Zero means no auto-pause deadline.
+	PauseTime time.Time
+	// ClaimTime is the parsed delivery time. Zero means that time is unavailable.
+	ClaimTime time.Time
 	// Metadata carries the backend's public, user-visible key/value data for
 	// this observation. Internal keys are omitted and no protocol wire fields
 	// are included; API layers map it to their own response models and add
 	// protocol-specific entries.
-	Metadata        map[string]string
+	Metadata map[string]string
+	// PausedRetention is the raw persisted setting, such as "30m" or "forever".
+	// An empty value means the setting is unset.
 	PausedRetention string
-	OpenKruise      *OpenKruiseSandboxInfo
+	// OpenKruise contains backend-specific results and is nil for other backends.
+	OpenKruise *OpenKruiseSandboxInfo
 }
 
 // SandboxCredentials carries sensitive values from an authorized observation.

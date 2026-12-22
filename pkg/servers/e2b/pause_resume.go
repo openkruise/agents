@@ -428,7 +428,7 @@ func (sc *Controller) updateConnectTimeout(ctx context.Context, sbx *sandboxmana
 	log.Info("saving timeout to sandbox", "timeout", opts.Timeout, "currentEndAt", currentEndAt,
 		"requestedEndAt", TimeAfterSeconds(now, timeoutSeconds), "requestedTimeoutSeconds", timeoutSeconds,
 		"policy", timeout.UpdatePolicyExtendOnly, "preConnectState", preConnectState)
-	updated, result, err := sc.manager.SaveTimeout(ctx, sbx, opts, timeout.UpdatePolicyExtendOnly)
+	updated, result, err := sc.manager.SaveTimeoutWithPolicy(ctx, sbx, opts, timeout.UpdatePolicyExtendOnly)
 	if err != nil {
 		// Keep the legacy zero JSON code for ordinary write failures. The
 		// web layer defaults the HTTP status to 500.

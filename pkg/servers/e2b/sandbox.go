@@ -180,11 +180,11 @@ func ValidateMetadataKey(key string) bool {
 	return true
 }
 
-func ParseTimeout(timeout infra.SandboxInfo) (autoPause bool, timeoutAt time.Time) {
-	if timeout.PauseTime.IsZero() {
-		return false, timeout.ShutdownTime
+func ParseTimeout(info infra.SandboxInfo) (autoPause bool, timeoutAt time.Time) {
+	if info.PauseTime.IsZero() {
+		return false, info.ShutdownTime
 	}
-	return true, timeout.PauseTime
+	return true, info.PauseTime
 }
 
 // resolveSandboxDomain maps adapter domain-resolution errors to the E2B HTTP

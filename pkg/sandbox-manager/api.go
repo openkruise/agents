@@ -180,7 +180,7 @@ func (m *SandboxManager) ClaimSandbox(ctx context.Context, opts ClaimSandboxOpti
 	if err = m.syncRoute(ctx, sandbox); err != nil {
 		log.Error(err, "failed to sync route with peers after claim")
 	}
-	return m.wrapSandboxView(sandbox), nil
+	return m.newSandboxView(sandbox), nil
 }
 
 func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (_ *SandboxView, err error) {
@@ -219,7 +219,7 @@ func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOpti
 	if err = m.syncRoute(ctx, sandbox); err != nil {
 		log.Error(err, "failed to sync route with peers after clone")
 	}
-	return m.wrapSandboxView(sandbox), nil
+	return m.newSandboxView(sandbox), nil
 }
 
 // Install the policy before capturing a view: installation can refresh the bound
@@ -260,7 +260,7 @@ func (m *SandboxManager) GetSandbox(ctx context.Context, user string, expectedSt
 	if err != nil {
 		return nil, err
 	}
-	return m.wrapSandboxView(sbx), nil
+	return m.newSandboxView(sbx), nil
 }
 
 func (m *SandboxManager) getSandbox(ctx context.Context, user string, expectedStates []string, opts infra.GetSandboxOptions) (infra.Sandbox, error) {
@@ -484,7 +484,7 @@ func (m *SandboxManager) runPauseResume(ctx context.Context, sbx infra.Sandbox, 
 
 // PauseSandbox pauses a sandbox and syncs route with peers
 func (m *SandboxManager) PauseSandbox(ctx context.Context, view *SandboxView, opts infra.PauseOptions) error {
-	sbx, err := m.sandboxHandle(view)
+	sbx, err := m.boundHandle(view)
 	if err != nil {
 		return err
 	}
@@ -500,7 +500,7 @@ func (m *SandboxManager) PauseSandbox(ctx context.Context, view *SandboxView, op
 
 // ResumeSandbox resumes a sandbox and syncs route with peers
 func (m *SandboxManager) ResumeSandbox(ctx context.Context, view *SandboxView, opts infra.ResumeOptions) (*SandboxView, error) {
-	sbx, err := m.sandboxHandle(view)
+	sbx, err := m.boundHandle(view)
 	if err != nil {
 		return nil, err
 	}
@@ -515,11 +515,11 @@ func (m *SandboxManager) ResumeSandbox(ctx context.Context, view *SandboxView, o
 	if err != nil {
 		return nil, err
 	}
-	return m.wrapSandboxView(sbx), nil
+	return m.newSandboxView(sbx), nil
 }
 
-func (m *SandboxManager) SaveTimeout(ctx context.Context, view *SandboxView, opts infra.SaveTimeoutOptions, policy timeout.UpdatePolicy) (*SandboxView, infra.TimeoutUpdateResult, error) {
-	sbx, err := m.sandboxHandle(view)
+func (m *SandboxManager) SaveTimeoutWithPolicy(ctx context.Context, view *SandboxView, opts infra.SaveTimeoutOptions, policy timeout.UpdatePolicy) (*SandboxView, infra.TimeoutUpdateResult, error) {
+	sbx, err := m.boundHandle(view)
 	if err != nil {
 		return nil, infra.TimeoutUpdateResult{}, err
 	}
@@ -530,19 +530,19 @@ func (m *SandboxManager) SaveTimeout(ctx context.Context, view *SandboxView, opt
 		}
 		return nil, infra.TimeoutUpdateResult{}, err
 	}
-	return m.wrapSandboxView(sbx), result, nil
+	return m.newSandboxView(sbx), result, nil
 }
 
 func (m *SandboxManager) CreateCheckpoint(ctx context.Context, view *SandboxView, opts infra.CreateCheckpointOptions) (string, error) {
-	sbx, err := m.sandboxHandle(view)
+	sbx, err := m.boundHandle(view)
 	if err != nil {
 		return "", err
 	}
 	return sbx.CreateCheckpoint(ctx, opts)
 }
 
-func (m *SandboxManager) UpdateSandboxNetwork(ctx context.Context, view *SandboxView, network infra.SandboxNetworkConfig) error {
-	sbx, err := m.sandboxHandle(view)
+func (m *SandboxManager) UpdateNetworkPolicy(ctx context.Context, view *SandboxView, network infra.SandboxNetworkConfig) error {
+	sbx, err := m.boundHandle(view)
 	if err != nil {
 		return err
 	}
@@ -550,7 +550,7 @@ func (m *SandboxManager) UpdateSandboxNetwork(ctx context.Context, view *Sandbox
 }
 
 func (m *SandboxManager) SelectNetworkPolicy(ctx context.Context, view *SandboxView) (*infra.SandboxNetworkConfig, error) {
-	sbx, err := m.sandboxHandle(view)
+	sbx, err := m.boundHandle(view)
 	if err != nil {
 		return nil, err
 	}
@@ -558,16 +558,16 @@ func (m *SandboxManager) SelectNetworkPolicy(ctx context.Context, view *SandboxV
 }
 
 // deleteRouteAndSync attempts to remove the current local route and syncs the deletion with peers.
-func (m *SandboxManager) deleteRouteAndSync(ctx context.Context, deletion sandboxroute.Route) {
+func (m *SandboxManager) deleteRouteAndSync(ctx context.Context, withdrawal sandboxroute.Route) {
 	log := klog.FromContext(ctx)
-	result := m.proxy.Delete(deletion)
-	sandboxroute.LogMutation(log, "delete", deletion, result)
+	result := m.proxy.Delete(withdrawal)
+	sandboxroute.LogMutation(log, "delete", withdrawal, result)
 	if result.Result == sandboxroute.EventResultInvalid {
 		return
 	}
 	// Peer fanout is detached from the request ctx so client cancellation does
 	// not abort this bounded, best-effort dead-route push.
-	if err := m.proxy.SyncRouteWithPeers(context.WithoutCancel(ctx), deletion); err != nil {
+	if err := m.proxy.SyncRouteWithPeers(context.WithoutCancel(ctx), withdrawal); err != nil {
 		log.Error(err, "failed to sync route with peers")
 	}
 }
@@ -575,7 +575,7 @@ func (m *SandboxManager) deleteRouteAndSync(ctx context.Context, deletion sandbo
 // DeleteSandbox deletes a sandbox and syncs route with peers.
 // Quota is released after the deletion is accepted.
 func (m *SandboxManager) DeleteSandbox(ctx context.Context, opts DeleteSandboxOptions) error {
-	sbx, err := m.sandboxHandle(opts.Sandbox)
+	sbx, err := m.boundHandle(opts.Sandbox)
 	if err != nil {
 		return err
 	}
@@ -590,7 +590,7 @@ func (m *SandboxManager) deleteSandbox(ctx context.Context, sbx infra.Sandbox, u
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KRef(sbx.GetGroup(), sbx.GetName()))
 
 	start := time.Now()
-	deletion, err := sbx.Kill(ctx)
+	withdrawal, err := sbx.Kill(ctx)
 	if err != nil {
 		log.Error(err, "failed to delete sandbox")
 		incResult(sandboxDeleteTotal, sandboxDeleteResponses, sbx.GetGroup(), metricResultFailure)
@@ -600,8 +600,8 @@ func (m *SandboxManager) deleteSandbox(ctx context.Context, sbx infra.Sandbox, u
 	sandboxDeleteDuration.WithLabelValues(sbx.GetGroup()).Observe(time.Since(start).Seconds())
 	log.Info("sandbox deleted")
 
-	if deletion != nil {
-		m.deleteRouteAndSync(ctx, *deletion)
+	if withdrawal != nil {
+		m.deleteRouteAndSync(ctx, *withdrawal)
 	}
 	m.releaseQuotaAfterDelete(ctx, sbx, user, spec)
 	return nil

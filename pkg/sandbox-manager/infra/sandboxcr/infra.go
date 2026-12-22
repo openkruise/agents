@@ -474,6 +474,10 @@ func (i *Infra) SelectSandboxes(ctx context.Context, opts infra.SelectSandboxesO
 		id := sandboxid.Resolve(obj)
 		if previous := byID[id]; previous != nil {
 			if err := claim.VerifySandboxIdentity(previous, obj); err != nil {
+				klog.FromContext(ctx).Error(err, "conflicting sandbox ID in list",
+					"sandboxID", id,
+					"firstSandbox", klog.KObj(previous), "firstUID", previous.UID,
+					"secondSandbox", klog.KObj(obj), "secondUID", obj.UID)
 				return nil, fmt.Errorf("%w: %w", infra.ErrSandboxIDAmbiguous, err)
 			}
 			continue
@@ -650,7 +654,7 @@ func (i *Infra) GetSandbox(ctx context.Context, opts infra.GetSandboxOptions) (i
 		return nil, err
 	}
 	bound := AsSandbox(sandbox, i.Cache)
-	bound.infra = i
+	bound.boundInfra = i
 	return bound, nil
 }
 

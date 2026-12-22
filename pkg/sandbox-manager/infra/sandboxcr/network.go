@@ -203,7 +203,7 @@ func verifyNetworkBackendUnchanged(original, current *agentsv1alpha1.Sandbox) er
 
 // Only updates require a live instance. Initial installation can run before
 // readiness, and Describe can read the policy while provisioning.
-func requireNetworkUpdateState(sbx *agentsv1alpha1.Sandbox) error {
+func checkNetworkUpdateState(sbx *agentsv1alpha1.Sandbox) error {
 	// A failed delivery can be retained while the runtime is still ready.
 	if sandboxobservation.IsReservedFailedSandbox(sbx.Labels) {
 		return infra.ErrSandboxNotFound
@@ -238,7 +238,7 @@ func (s *Sandbox) CreateNetworkPolicy(ctx context.Context, netConfig infra.Sandb
 func (s *Sandbox) UpdateNetworkPolicy(ctx context.Context, netConfig infra.SandboxNetworkConfig) error {
 	annotations := s.GetAnnotations()
 	if _, annotated := annotations[agentsv1alpha1.AnnotationE2BNetwork]; annotated {
-		return networkUpdateError(s.updateNetworkPolicyAnnotation(ctx, netConfig), "Failed to update network")
+		return wrapNetworkUpdateError(s.updateNetworkPolicyAnnotation(ctx, netConfig), "Failed to update network")
 	}
 	if err := validateTrafficPolicyAllowOut(netConfig.AllowOut); err != nil {
 		return err
@@ -254,20 +254,20 @@ func (s *Sandbox) UpdateNetworkPolicy(ctx context.Context, netConfig infra.Sandb
 			return managererrors.WrapError(managererrors.ErrorBadRequest, err, "%s", err)
 		}
 	}
-	policies, err := s.trafficPolicies(ctx)
+	policies, err := s.listOwnedTrafficPolicies(ctx)
 	if err != nil {
-		return networkUpdateError(err, "Failed to list traffic policies")
+		return wrapNetworkUpdateError(err, "Failed to list traffic policies")
 	}
 	if netConfig.HeaderRules != nil {
 		// Persist the new header rules before widening destination access.
 		if err := s.updateSecurityRules(ctx, rulesJSON); err != nil {
-			return networkUpdateError(err, "Failed to update security rules")
+			return wrapNetworkUpdateError(err, "Failed to update security rules")
 		}
 	}
-	return networkUpdateError(s.applyTrafficPolicy(ctx, netConfig, policies, true), "Failed to update network")
+	return wrapNetworkUpdateError(s.applyTrafficPolicy(ctx, netConfig, policies, true), "Failed to update network")
 }
 
-func networkUpdateError(err error, message string) error {
+func wrapNetworkUpdateError(err error, message string) error {
 	if err == nil || managererrors.GetErrCode(err) != managererrors.ErrorUnknown {
 		return err
 	}
@@ -277,7 +277,7 @@ func networkUpdateError(err error, message string) error {
 
 // The public ID is a lookup index, not proof of ownership. Verify every
 // match before selecting a policy or removing duplicates.
-func (s *Sandbox) trafficPolicies(ctx context.Context) ([]agentsv1alpha1.TrafficPolicy, error) {
+func (s *Sandbox) listOwnedTrafficPolicies(ctx context.Context) ([]agentsv1alpha1.TrafficPolicy, error) {
 	tpList := &agentsv1alpha1.TrafficPolicyList{}
 	if err := s.Cache.GetClient().List(ctx, tpList,
 		client.InNamespace(s.Namespace),
@@ -299,10 +299,10 @@ func (s *Sandbox) trafficPolicies(ctx context.Context) ([]agentsv1alpha1.Traffic
 func (s *Sandbox) refreshForTrafficPolicy(ctx context.Context) error {
 	latest := &agentsv1alpha1.Sandbox{}
 	if err := s.Cache.GetClient().Get(ctx, client.ObjectKeyFromObject(s.Sandbox), latest); err != nil {
-		return sandboxInstanceError(err)
+		return mapSandboxInstanceError(err)
 	}
 	if err := claim.VerifySandboxIdentity(s.Sandbox, latest); err != nil {
-		return sandboxInstanceError(err)
+		return mapSandboxInstanceError(err)
 	}
 	if !expectations.IsResourceVersionStrictlyNewer(s.ResourceVersion, latest.ResourceVersion) {
 		return nil
@@ -321,7 +321,7 @@ func (s *Sandbox) applyTrafficPolicy(ctx context.Context, netConfig infra.Sandbo
 		return err
 	}
 	if updating {
-		if err := requireNetworkUpdateState(s.Sandbox); err != nil {
+		if err := checkNetworkUpdateState(s.Sandbox); err != nil {
 			return err
 		}
 	} else if s.DeletionTimestamp != nil {
@@ -347,17 +347,17 @@ func (s *Sandbox) applyTrafficPolicy(ctx context.Context, netConfig infra.Sandbo
 
 		// Unsafe cache lists share nested fields. Change only the spec and
 		// return conflicts to the caller instead of replaying a stale policy.
-		base := policies[0]
-		existing := base.DeepCopy()
-		existing.Spec = newTP.Spec
+		original := policies[0]
+		updated := original.DeepCopy()
+		updated.Spec = newTP.Spec
 		// Omit UID only from the comparison copy so the merge patch carries
 		// the original UID as well as the resource version precondition.
-		base.UID = ""
-		patch := client.MergeFromWithOptions(&base, client.MergeFromWithOptimisticLock{})
-		if err := k8sClient.Patch(ctx, existing, patch); err != nil {
-			return fmt.Errorf("failed to update TrafficPolicy %s: %w", existing.Name, err)
+		original.UID = ""
+		patch := client.MergeFromWithOptions(&original, client.MergeFromWithOptimisticLock{})
+		if err := k8sClient.Patch(ctx, updated, patch); err != nil {
+			return fmt.Errorf("failed to update TrafficPolicy %s: %w", updated.Name, err)
 		}
-		log.Info("TrafficPolicy updated", "name", existing.Name)
+		log.Info("TrafficPolicy updated", "name", updated.Name)
 		policies = policies[1:]
 	}
 	// Remove duplicates, or all policies when destinations were cleared.
@@ -378,7 +378,7 @@ func (s *Sandbox) applyTrafficPolicy(ctx context.Context, netConfig infra.Sandbo
 // annotation. An empty value removes the annotation. The write goes through
 // retryUpdate so a concurrent controller write cannot drop it.
 func (s *Sandbox) updateSecurityRules(ctx context.Context, rulesJSON string) error {
-	err := s.updateAnnotationValue(ctx, agentsv1alpha1.AnnotationSecurityRules, func(annotations map[string]string) (string, error) {
+	err := s.updateNetworkAnnotationValue(ctx, agentsv1alpha1.AnnotationSecurityRules, func(annotations map[string]string) (string, error) {
 		if rulesJSON != "" && annotations[agentsv1alpha1.AnnotationSecurityProfile] != "" {
 			return "", errLegacyNetworkHeadersWithProfile
 		}
@@ -390,13 +390,13 @@ func (s *Sandbox) updateSecurityRules(ctx context.Context, rulesJSON string) err
 	return nil
 }
 
-// updateAnnotationValue computes the new value from the sandbox's annotations on each attempt.
-func (s *Sandbox) updateAnnotationValue(ctx context.Context, key string, edit func(annotations map[string]string) (string, error)) error {
+// updateNetworkAnnotationValue computes the new value from the sandbox's annotations on each attempt.
+func (s *Sandbox) updateNetworkAnnotationValue(ctx context.Context, key string, edit func(annotations map[string]string) (string, error)) error {
 	_, err := s.retryUpdate(ctx, func(sbx *agentsv1alpha1.Sandbox) (bool, error) {
 		if err := verifyNetworkBackendUnchanged(s.Sandbox, sbx); err != nil {
 			return false, err
 		}
-		if err := requireNetworkUpdateState(sbx); err != nil {
+		if err := checkNetworkUpdateState(sbx); err != nil {
 			return false, err
 		}
 		current, exists := sbx.Annotations[key]
@@ -417,7 +417,7 @@ func (s *Sandbox) updateAnnotationValue(ctx context.Context, key string, edit fu
 		sbx.Annotations[key] = next
 		return true, nil
 	})
-	return sandboxInstanceError(err)
+	return mapSandboxInstanceError(err)
 }
 
 // SelectNetworkPolicy reads outbound destinations from the sandbox's recorded backend.
@@ -436,7 +436,7 @@ func (s *Sandbox) SelectNetworkPolicy(ctx context.Context) (*infra.SandboxNetwor
 	config := &infra.SandboxNetworkConfig{}
 
 	// Read TrafficPolicy to extract allowOut (CIDRs + FQDNs) and denyOut (CIDRs)
-	policies, err := s.trafficPolicies(ctx)
+	policies, err := s.listOwnedTrafficPolicies(ctx)
 	if err != nil {
 		return nil, err
 	}

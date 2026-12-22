@@ -36,7 +36,7 @@ const trafficTokenRevalidateTimeout = 2 * time.Second
 // observation. The signed token binds the Sandbox ID and UID, which the gateway
 // checks against the selected route.
 func (s *Sandbox) IssueTrafficAccessToken(ctx context.Context, opts infra.IssueTrafficAccessTokenOptions) (infra.TrafficAccessToken, error) {
-	if s.infra == nil {
+	if s.boundInfra == nil {
 		return infra.TrafficAccessToken{}, fmt.Errorf("sandbox lookup is required")
 	}
 	if opts.Validate == nil {
@@ -49,7 +49,7 @@ func (s *Sandbox) IssueTrafficAccessToken(ctx context.Context, opts infra.IssueT
 	}
 	lookupOpts := infra.GetSandboxOptions{Namespace: opts.Group, SandboxID: sandboxID}
 	lookupValidated := func(ctx context.Context) (*v1alpha1.Sandbox, error) {
-		observed, err := s.infra.getSandboxObservation(ctx, lookupOpts)
+		observed, err := s.boundInfra.getSandboxObservation(ctx, lookupOpts)
 		if err != nil {
 			return nil, err
 		}

@@ -107,6 +107,7 @@ type GetSandboxOptions struct {
 // Manager's read-only policy check. The backend verifies the bound instance
 // and calls Validate before and after issuance.
 type IssueTrafficAccessTokenOptions struct {
+	// Group is the tenant scope used for the original instance lookup.
 	Group             string
 	RequestedValidity time.Duration
 	Validate          func(Sandbox) error
@@ -295,19 +296,27 @@ type Sandbox interface {
 	// missing key as an empty value. This is not the same projection as
 	// SandboxInfo.Metadata.
 	MatchesMetadata(map[string]string) bool
+	// GetOwner returns the owning user ID.
 	GetOwner() string
+	// GetGroup returns the backend's tenant scope, such as the OpenKruise namespace.
 	GetGroup() string
+	// GetName returns the backend instance name within the group.
 	GetName() string
+	// GetSandboxID returns the public ID of the bound instance.
 	GetSandboxID() string
 	// GetQuotaAllocationID returns the persisted quota ID, or an empty string if absent.
 	GetQuotaAllocationID() string
+	// GetRoute returns a route observation for the bound instance.
 	GetRoute(ctx context.Context) (sandboxroute.Route, error)
+	// GetState returns a pkg/sandboxstate value and a backend diagnostic reason.
 	GetState() (string, string)
+	// RequiresTrafficAccessToken reports whether the instance requires a traffic access token.
 	RequiresTrafficAccessToken() bool
 	// IssueTrafficAccessToken issues a token for the bound instance. OpenKruise
 	// requires a handle returned by Infrastructure.GetSandbox with the original
 	// lookup scope passed in opts.Group, including when that scope is empty.
 	IssueTrafficAccessToken(ctx context.Context, opts IssueTrafficAccessTokenOptions) (TrafficAccessToken, error)
+	// Pause pauses the bound instance.
 	Pause(ctx context.Context, opts PauseOptions) error
 	// Resume leaves the handle bound to the observation that confirmed success,
 	// including when the instance was already resumed. Describe and Credentials
@@ -319,9 +328,13 @@ type Sandbox interface {
 	SaveTimeoutWithPolicy(ctx context.Context, opts SaveTimeoutOptions, policy timeout.UpdatePolicy) (TimeoutUpdateResult, error)
 	// Kill returns an optional versioned route withdrawal after an accepted deletion.
 	Kill(ctx context.Context) (*sandboxroute.Route, error)
+	// CreateCheckpoint creates a checkpoint of the bound instance and returns its ID.
 	CreateCheckpoint(ctx context.Context, opts CreateCheckpointOptions) (string, error)
+	// CreateNetworkPolicy completes network policy installation for a new sandbox.
 	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
+	// UpdateNetworkPolicy replaces destination lists and updates header rules when supplied.
 	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
+	// SelectNetworkPolicy returns the sandbox's current outbound destinations.
 	SelectNetworkPolicy(ctx context.Context) (*SandboxNetworkConfig, error)
 }
 

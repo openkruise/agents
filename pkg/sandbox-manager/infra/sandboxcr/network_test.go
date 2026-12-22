@@ -838,7 +838,7 @@ func TestUpdateNetworkAnnotationValue(t *testing.T) {
 
 			sandbox := AsSandbox(authorized, testCache)
 			var seen []string
-			err := sandbox.updateAnnotationValue(t.Context(), annotation, func(annotations map[string]string) (string, error) {
+			err := sandbox.updateNetworkAnnotationValue(t.Context(), annotation, func(annotations map[string]string) (string, error) {
 				current := annotations[annotation]
 				seen = append(seen, current)
 				return tt.edit(current)

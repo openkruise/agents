@@ -32,7 +32,7 @@ type SandboxView struct {
 	manager     *SandboxManager
 }
 
-func (m *SandboxManager) wrapSandboxView(sandbox infra.Sandbox) *SandboxView {
+func (m *SandboxManager) newSandboxView(sandbox infra.Sandbox) *SandboxView {
 	return &SandboxView{
 		info:        sandbox.Describe(),
 		credentials: sandbox.Credentials(),
@@ -59,7 +59,7 @@ func (v *SandboxView) GetName() string            { return v.info.Name }
 func (v *SandboxView) GetSandboxID() string       { return v.info.ID }
 func (v *SandboxView) GetState() (string, string) { return v.info.State, v.info.Reason }
 
-func (m *SandboxManager) sandboxHandle(view *SandboxView) (infra.Sandbox, error) {
+func (m *SandboxManager) boundHandle(view *SandboxView) (infra.Sandbox, error) {
 	if view == nil || view.handle == nil || view.manager != m {
 		return nil, managererrors.NewError(managererrors.ErrorNotAllowed, "sandbox operation requires a view from this manager")
 	}

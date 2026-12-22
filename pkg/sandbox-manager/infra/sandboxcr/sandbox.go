@@ -58,7 +58,7 @@ type ModifierFunc = claim.ModifierFunc
 type Sandbox struct {
 	*agentsv1alpha1.Sandbox
 	Cache           cache.Provider
-	infra           *Infra // bound by GetSandbox for scoped token revalidation
+	boundInfra      *Infra // bound by GetSandbox for scoped token revalidation
 	storageRegistry storages.VolumeMountProviderRegistry
 	// trafficToken holds the access token response minted for accessing this
 	// sandbox through the sandbox gateway. It is transient and per-operation: set
@@ -196,7 +196,7 @@ func (s *Sandbox) Kill(ctx context.Context) (*sandboxroute.Route, error) {
 }
 
 // A replacement at the same location cannot serve the original request.
-func sandboxInstanceError(err error) error {
+func mapSandboxInstanceError(err error) error {
 	if apierrors.IsNotFound(err) || errors.Is(err, claim.ErrSandboxIdentityChanged) {
 		return fmt.Errorf("%w: %w", infra.ErrSandboxNotFound, err)
 	}
@@ -298,7 +298,7 @@ func (s *Sandbox) SaveTimeoutWithPolicy(ctx context.Context, opts infra.SaveTime
 	})
 	if err != nil {
 		log.Error(err, "failed to update sandbox timeout after retries")
-		return infra.TimeoutUpdateResult{}, sandboxInstanceError(err)
+		return infra.TimeoutUpdateResult{}, mapSandboxInstanceError(err)
 	}
 	result.Updated = updated
 

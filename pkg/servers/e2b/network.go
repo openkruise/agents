@@ -138,7 +138,7 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 	if apiErr != nil {
 		return web.ApiResponse[struct{}]{}, apiErr
 	}
-	if err := sc.manager.UpdateSandboxNetwork(ctx, sbx, policy); err != nil {
+	if err := sc.manager.UpdateNetworkPolicy(ctx, sbx, policy); err != nil {
 		if errors.Is(err, infra.ErrSandboxNotFound) {
 			return web.ApiResponse[struct{}]{}, &web.ApiError{
 				Code:    http.StatusNotFound,

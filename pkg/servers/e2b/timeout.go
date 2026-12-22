@@ -74,7 +74,7 @@ func (sc *Controller) setSandboxTimeout(r *http.Request) *web.ApiError {
 	autoPause, endAt := ParseTimeout(info)
 	if !endAt.IsZero() {
 		opts := buildSetTimeoutOptions(ctx, info, autoPause, now, request.TimeoutSeconds)
-		if _, _, err := sc.manager.SaveTimeout(ctx, sbx, opts, timeoututils.UpdatePolicyAlways); err != nil {
+		if _, _, err := sc.manager.SaveTimeoutWithPolicy(ctx, sbx, opts, timeoututils.UpdatePolicyAlways); err != nil {
 			return withSandboxResourceContext(&web.ApiError{
 				Message: fmt.Sprintf("Failed to set sandbox timeout: %v", err),
 			}, sbx)
