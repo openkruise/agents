@@ -252,7 +252,8 @@ func TestTemplateV2DetailAndList(t *testing.T) {
 	require.Nil(t, err)
 	require.Equal(t, "building", detail.Body.BuildStatus)
 	require.NotNil(t, detail.Body.DefaultBuild)
-	assert.Equal(t, older, detail.Body.DefaultBuild.BuildID)
+	_, parseErr := uuid.Parse(detail.Body.DefaultBuild.BuildID)
+	require.NoError(t, parseErr)
 	assert.Equal(t, "ready", detail.Body.DefaultBuild.Status)
 	assert.Equal(t, envdVersion, detail.Body.DefaultBuild.EnvdVersion)
 	assert.Equal(t, 2, detail.Body.BuildCount)
@@ -294,9 +295,40 @@ func TestTemplateV2DetailAndList(t *testing.T) {
 	detail, err = sc.GetTemplateV2(req("app", nil))
 	require.Nil(t, err)
 	require.NotNil(t, detail.Body.DefaultBuild)
-	assert.Equal(t, older, detail.Body.DefaultBuild.BuildID)
+	_, parseErr = uuid.Parse(detail.Body.DefaultBuild.BuildID)
+	require.NoError(t, parseErr)
 	require.NoError(t, c.Delete(t.Context(), ready))
 	detail, err = sc.GetTemplateV2(req("app", nil))
 	require.Nil(t, err)
 	assert.Nil(t, detail.Body.DefaultBuild)
+}
+
+func TestTemplateV2DefaultBuildIDIsUUID(t *testing.T) {
+	sc, c := setupTemplateAPI(t)
+	newCatalogFixture(t, c, "sandbox-system", "catalog", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100, nil)
+	newCatalogFixture(t, c, "sandbox-system", "other", "st-11111111111111111111", v1alpha1.SandboxTemplatePhaseReady, 200, nil)
+	defer CreateSandboxPool(t, sc, "legacy-pool", 0)()
+
+	defaultBuildID := func(name string) uuid.UUID {
+		t.Helper()
+		rec := serveTemplateRequest(sc.mux, http.MethodGet, "/v2/templates/"+name, "")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var body struct {
+			DefaultBuild *struct {
+				BuildID string `json:"buildID"`
+			} `json:"defaultBuild"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		require.NotNil(t, body.DefaultBuild)
+		id, err := uuid.Parse(body.DefaultBuild.BuildID)
+		require.NoError(t, err, "defaultBuild.buildID %q must be a UUID", body.DefaultBuild.BuildID)
+		return id
+	}
+
+	catalogID := defaultBuildID("catalog")
+	assert.Equal(t, catalogID, defaultBuildID("catalog"), "the same build must keep the same UUID")
+	assert.NotEqual(t, catalogID, defaultBuildID("other"))
+	legacyID := defaultBuildID("legacy-pool")
+	assert.NotEqual(t, catalogID, legacyID)
+	assert.Equal(t, legacyID, defaultBuildID("legacy-pool"))
 }
