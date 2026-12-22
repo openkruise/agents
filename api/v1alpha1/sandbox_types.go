@@ -308,8 +308,10 @@ const (
 	PauseStrategyHibernate PauseStrategyType = "Hibernate"
 	// PauseStrategyReclaim deletes the Pod immediately, like Stop, but keeps the
 	// Sandbox object. Resume tries a warm Pod from the original SandboxSet
-	// and falls back to cold creation if stock is unavailable. A donor may
-	// have a different template revision. Its name is in status.podInfo.name.
+	// and falls back to cold creation if stock is unavailable. Warm adoption
+	// replaces spec.template with the selected donor's template, keeping
+	// the receiver's owner and internet-access labels. The adopted Pod keeps
+	// its name, recorded in status.podInfo.name.
 	//
 	// Because adoption reuses an existing Pod spec, a Reclaim sandbox cannot
 	// carry PVC-backed volumes: pod.spec.volumes is immutable, so the volume

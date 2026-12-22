@@ -32,10 +32,8 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/externalhook"
-	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
-	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 	"github.com/openkruise/agents/pkg/utils/logs"
 )
 
@@ -58,20 +56,12 @@ const (
 	ReclaimRejectApprovalRequired    = "approval_required"
 	ReclaimRejectMissingTemplateHash = "missing_template_hash"
 	ReclaimRejectRevisionMismatch    = "revision_mismatch"
-	ReclaimRejectImmutableMismatch   = "immutable_template_mismatch"
-	ReclaimRejectResizeIncompatible  = "resize_incompatible"
-	ReclaimRejectResizeQoS           = "resize_changes_qos"
 )
 
 // ReclaimPickOptions describes one pool acquisition performed when a sandbox
 // paused with the Reclaim strategy resumes.
 type ReclaimPickOptions struct {
 	Receiver *v1alpha1.Sandbox
-	// TargetRevision includes template changes made together with the resume request.
-	TargetRevision string
-	// InPlaceImmutableHash permits revision drift only for compatible templates.
-	// An empty value requires an exact revision match.
-	InPlaceImmutableHash string
 	// ProbeUpdatesEnabled allows changing probes on eligible real nodes.
 	ProbeUpdatesEnabled bool
 	// BeforeLock durably records the selected identities before the donor is locked.
@@ -268,91 +258,22 @@ func (opts ReclaimPickOptions) PodRejection(donor *v1alpha1.Sandbox, pod *corev1
 	if utils.PodVolumesHavePVC(pod.Spec.Volumes) {
 		return ReclaimRejectPVCVolumes
 	}
-	// The in-place engine requires a template hash even when no update is needed.
+	// A pool rollout can rename the container targeted by a retained probe.
+	for _, probe := range opts.Receiver.Spec.Probes {
+		if probe.ContainerName != "" && utils.FindContainer(probe.ContainerName, pod.Spec.Containers) == nil {
+			return ReclaimRejectProbesMismatch
+		}
+	}
+	// Copy only a template the donor has already applied to this Pod.
+	// The receiver's previous revision and upgrade policy do not constrain it.
 	hash := pod.Labels[v1alpha1.PodLabelTemplateHash]
 	if hash == "" {
 		return ReclaimRejectMissingTemplateHash
 	}
-	if hash == opts.TargetRevision {
-		return ""
-	}
-	if opts.InPlaceImmutableHash == "" {
+	if donor.Spec.Template == nil || donor.Status.ObservedGeneration != donor.Generation || hash != donor.Status.UpdateRevision {
 		return ReclaimRejectRevisionMismatch
 	}
-
-	// Compare templates, excluding injected sidecars. The immutable hash also
-	// excludes init images and resources, which the engine cannot update.
-	receiver := opts.Receiver
-	immutable := donor.Annotations[v1alpha1.SandboxHashImmutablePart]
-	if immutable == "" {
-		_, immutable = revision.HashPodTemplate(donor.Spec.Template)
-	}
-	if immutable != opts.InPlaceImmutableHash || donor.Spec.Template == nil || receiver.Spec.Template == nil ||
-		!apiequality.Semantic.DeepEqual(donor.Spec.Template.Spec.InitContainers, receiver.Spec.Template.Spec.InitContainers) {
-		return ReclaimRejectImmutableMismatch
-	}
-	// The engine patches only existing regular containers and CPU/memory.
-	for i := range receiver.Spec.Template.Spec.Containers {
-		target := &receiver.Spec.Template.Spec.Containers[i]
-		source := utils.FindContainer(target.Name, donor.Spec.Template.Spec.Containers)
-		live := utils.FindContainer(target.Name, pod.Spec.Containers)
-		if source == nil || live == nil || !apiequality.Semantic.DeepEqual(fixedResources(source), fixedResources(target)) {
-			return ReclaimRejectImmutableMismatch
-		}
-	}
-	return reclaimResizeRejection(receiver, pod)
-}
-
-func reclaimResizeRejection(receiver *v1alpha1.Sandbox, pod *corev1.Pod) string {
-	if err := inplaceupdate.CheckMemoryDownscale(receiver, pod); err != nil {
-		return ReclaimRejectResizeIncompatible
-	}
-	changes := inplaceupdate.DefaultBuildResizeContainers(inplaceupdate.InPlaceUpdateOptions{Box: receiver, Pod: pod})
-	if len(changes) == 0 {
-		return ""
-	}
-	// Check both the engine's target and the effective strategic merge. The
-	// latter retains requests and limits omitted from the receiver template.
-	if _, _, changed := inplaceupdate.CheckResizeQoSChange(receiver, pod); changed {
-		return ReclaimRejectResizeQoS
-	}
-	for i := range changes {
-		c := &changes[i]
-		live := utils.FindContainer(c.Name, pod.Spec.Containers)
-		c.Resources.Requests = mergedResizeResources(live.Resources.Requests, c.Resources.Requests)
-		c.Resources.Limits = mergedResizeResources(live.Resources.Limits, c.Resources.Limits)
-		if err := ValidateResizeResources(c.Resources.Requests, c.Resources.Limits); err != nil {
-			return ReclaimRejectResizeIncompatible
-		}
-	}
-	merged := &v1alpha1.Sandbox{}
-	merged.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: changes}}
-	if _, _, changed := inplaceupdate.CheckResizeQoSChange(merged, pod); changed {
-		return ReclaimRejectResizeQoS
-	}
 	return ""
-}
-
-func mergedResizeResources(current, patch corev1.ResourceList) corev1.ResourceList {
-	merged := corev1.ResourceList{}
-	for name := range supportedResizeResources {
-		if value, ok := patch[name]; ok {
-			merged[name] = value
-		} else if value, ok := current[name]; ok {
-			merged[name] = value
-		}
-	}
-	return merged
-}
-
-// The immutable hash excludes all resources, including storage and resource claims.
-func fixedResources(container *corev1.Container) *corev1.ResourceRequirements {
-	fixed := container.Resources.DeepCopy()
-	for name := range supportedResizeResources {
-		delete(fixed.Requests, name)
-		delete(fixed.Limits, name)
-	}
-	return fixed
 }
 
 // Runtimes are identified by name. A donor must provide the same sidecars

@@ -277,6 +277,14 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	return 0, nil
 }
 
+// An adopted Pod retains its name. Always publish the actual binding.
+func podInfoFor(pod *corev1.Pod) agentsv1alpha1.PodInfo {
+	return agentsv1alpha1.PodInfo{
+		Name: pod.Name, PodUID: pod.UID,
+		PodIP: pod.Status.PodIP, NodeName: pod.Spec.NodeName,
+	}
+}
+
 // defaultSyncStatusFromPod is the default implementation of syncStatusFromPod.
 // It synchronizes Pod identity and, when requested, normalizes Ready failures
 // through the controller-specific startup failure normalizer.
@@ -288,15 +296,7 @@ func defaultSyncStatusFromPod(
 ) {
 	newStatus.NodeName = pod.Spec.NodeName
 	newStatus.SandboxIp = pod.Status.PodIP
-	newStatus.PodInfo = agentsv1alpha1.PodInfo{
-		// Recorded from the Pod rather than derived from the Sandbox name so that
-		// PodNameFor stays correct for a Sandbox bound to a Pod it does not own by
-		// name. For controller-created Pods the two are the same value.
-		Name:     pod.Name,
-		PodIP:    pod.Status.PodIP,
-		NodeName: pod.Spec.NodeName,
-		PodUID:   pod.UID,
-	}
+	newStatus.PodInfo = podInfoFor(pod)
 	if !syncReadyCondition {
 		return
 	}
@@ -370,7 +370,7 @@ func (r *commonControl) EnsureSandboxPaused(ctx context.Context, args EnsureFunc
 
 func (r *commonControl) EnsureSandboxResumed(ctx context.Context, args EnsureFuncArgs) error {
 	// A second pause cancels ordinary Reclaim delivery. Persist Pending before
-	// cleanup so a quick wake cannot reuse a partially updated Pod. Upgrades
+	// cleanup so a quick wake cannot reuse a partially delivered Pod. Upgrades
 	// call handleResume directly and can resume with spec.paused still true.
 	if args.Box.Spec.Paused && agentsv1alpha1.PauseStrategyTypeFor(args.Box) == agentsv1alpha1.PauseStrategyReclaim {
 		args.NewStatus.Phase = agentsv1alpha1.SandboxPaused
@@ -399,8 +399,8 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	resumed := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 	adopted := isReclaimAdoptionCondition(resumed)
-	// The binding and validated target were persisted together. Detect changes
-	// before donor cleanup, since even a failed cleanup can write the new status.
+	// The receiver template and binding were aligned at adoption. Respect
+	// a subsequent template edit even if donor cleanup has to retry.
 	if adopted && box.Status.UpdateRevision != newStatus.UpdateRevision {
 		r.reclaimControl.fallbackToColdStart(args, "target changed after adoption")
 		return nil
@@ -430,8 +430,8 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 		return nil
 	}
 
-	if adopted && !reclaimTargetMatches(args) {
-		r.reclaimControl.fallbackToColdStart(args, "adopted Pod or validated target changed during resume")
+	if adopted && (pod == nil || pod.UID != box.Status.PodInfo.PodUID || pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != newStatus.UpdateRevision) {
+		r.reclaimControl.fallbackToColdStart(args, "adopted Pod or its revision changed during resume")
 		return nil
 	}
 	if pod == nil {
@@ -447,15 +447,13 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 	// when pod is running, transition sandbox from resuming to running
 	if pod.Status.Phase == corev1.PodRunning && isContainersConsistent(ctx, pod, box) {
 		if adopted && resumed.Status == metav1.ConditionFalse {
-			ready, err := r.prepareAdoptedPod(ctx, args)
-			if err != nil || !ready {
-				return err
+			if !podIsReady(pod) {
+				return nil
 			}
 			// Persist the count and Resumed=True together, once per successful handoff.
 			newStatus.ReclaimCount++
 		}
-		// A replacement Pod starts a new delivery even when the template
-		// revision is unchanged. A previous resize rejection must not block Ready.
+		// A previous delivery's in-place update result does not apply to this Pod.
 		if reclaimResume {
 			utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 		}

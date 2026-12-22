@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 )
@@ -681,46 +683,48 @@ var _ = Describe("Sandbox", func() {
 			Expect(sandbox.Status.ReclaimCount).To(Equal(int32(1)))
 		})
 
-		DescribeTable("preserves a drifted donor when the policy requires replacement", func(policy agentsv1alpha1.SandboxUpgradePolicyType) {
+		DescribeTable("refreshes the receiver from a rolled pool without updating the Pod", func(policy agentsv1alpha1.SandboxUpgradePolicyType, recoverTransfer bool) {
 			pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
-			donor, warm := waitForReclaimDonor(ctx, pool, "")
-			sandbox.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: policy}
-			sandbox.Spec.Template.Spec.Containers[0].Image = updateImage
-			resume()
-			replacement := waitForBoundSandboxPod(ctx, sandbox)
-			Expect(replacement.UID).NotTo(Equal(warm.UID))
-			Expect(replacement.Spec.Containers[0].Image).To(Equal(updateImage))
-			Expect(sandbox.Status.ReclaimCount).To(BeZero())
-			Expect(waitForBoundSandboxPod(ctx, donor).UID).To(Equal(warm.UID))
-			Expect(donor.Annotations).NotTo(HaveKey(agentsv1alpha1.AnnotationLock))
-		},
-			Entry("Recreate", agentsv1alpha1.SandboxUpgradePolicyRecreate),
-			Entry("CheckpointRestore", agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore),
-		)
+			old, _ := waitForReclaimDonor(ctx, pool, "")
+			before := pool.DeepCopy()
+			main := &pool.Spec.Template.Spec.Containers[0]
+			main.Image = updateImage
+			main.Env = []corev1.EnvVar{{Name: "POOL_VERSION", Value: "v2"}}
+			main.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}
+			Expect(k8sClient.Patch(ctx, pool, client.MergeFrom(before))).To(Succeed())
+			donor, warm := waitForReclaimDonor(ctx, pool, old.UID)
+			Expect(warm.Spec.Containers[0].Image).To(Equal(updateImage))
+			Expect(sandbox.Spec.Template.Spec.Containers[0].Image).To(Equal(initialImage))
 
-		It("falls back to a cold Pod after an infeasible resize without consuming more stock", func() {
-			// Keep the QoS class Burstable so the resize reaches the API server or kubelet.
-			sandbox.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}
-			pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
-			donor, warm := waitForReclaimDonor(ctx, pool, "")
-			sandbox.Spec.Template.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("999")
-			resume()
-			waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionResumed, metav1.ConditionFalse,
-				agentsv1alpha1.SandboxResumeReasonReclaimColdStart)
-			waitForSandboxResourceDeletion(ctx, warm)
-			// The deliberately oversized cold Pod cannot schedule on the test cluster.
-			Eventually(func(g Gomega) {
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sandbox), sandbox)).To(Succeed())
-				g.Expect(sandbox.Status.PodInfo.Name).To(Equal(sandbox.Name))
-				g.Expect(sandbox.Status.ReclaimCount).To(BeZero())
-				cold := &corev1.Pod{}
-				g.Expect(k8sClient.Get(ctx, sandboxPodKey(sandbox), cold)).To(Succeed())
-				g.Expect(metav1.IsControlledBy(cold, sandbox)).To(BeTrue())
-				g.Expect(cold.Spec.Containers[0].Resources.Requests.Cpu().String()).To(Equal("999"))
-			}, time.Minute, time.Second).Should(Succeed())
-			_, next := waitForReclaimDonor(ctx, pool, donor.UID)
-			Expect(next.UID).NotTo(Equal(warm.UID))
-		})
+			original := sandbox.DeepCopy()
+			sandbox.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: policy}
+			sandbox.Spec.Paused = false
+			if recoverTransfer {
+				By("Resuming from the marker written before the donor lock")
+				marker, err := json.Marshal(map[string]any{
+					"donorName": donor.Name, "donorUID": donor.UID, "podName": warm.Name, "podUID": warm.UID,
+					"generation": sandbox.Generation + 1,
+				})
+				Expect(err).NotTo(HaveOccurred())
+				metav1.SetMetaDataAnnotation(&sandbox.ObjectMeta, agentsv1alpha1.AnnotationReclaimAdoptedFrom, string(marker))
+			}
+			Expect(k8sClient.Patch(ctx, sandbox, client.MergeFrom(original))).To(Succeed())
+			adopted := waitForBoundSandboxPod(ctx, sandbox)
+			Expect(adopted.UID).To(Equal(warm.UID))
+			Expect(adopted.Spec.Containers).To(Equal(warm.Spec.Containers))
+			Expect(sandbox.Spec.Template.Spec).To(Equal(donor.Spec.Template.Spec))
+			Expect(sandbox.Spec.UpgradePolicy.Type).To(Equal(policy))
+			hash, immutable := revision.HashPodTemplate(sandbox.Spec.Template)
+			Expect(sandbox.Status.UpdateRevision).To(Equal(hash))
+			Expect(adopted.Labels[agentsv1alpha1.PodLabelTemplateHash]).To(Equal(hash))
+			Expect(sandbox.Annotations[agentsv1alpha1.SandboxHashImmutablePart]).To(Equal(immutable))
+			Expect(sandbox.Status.ReclaimCount).To(Equal(int32(1)))
+			Expect(sandbox.Annotations).NotTo(HaveKey(agentsv1alpha1.AnnotationReclaimAdoptedFrom))
+			waitForSandboxResourceDeletion(ctx, donor)
+		},
+			Entry("on first adoption with Recreate", agentsv1alpha1.SandboxUpgradePolicyRecreate, false),
+			Entry("on transfer recovery with CheckpointRestore", agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore, true),
+		)
 
 		It("protects an adopted Pod and cold-starts a Sandbox whose name it occupies", func() {
 			adopted := adopt()

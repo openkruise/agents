@@ -41,7 +41,6 @@ import (
 	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
-	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 )
 
 // Keep the pool wait short enough to leave time for a cold start on traffic-driven wakes.
@@ -78,7 +77,7 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 	if marker := receiver.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]; marker != "" {
 		return r.resumeAdoption(ctx, args, marker)
 	}
-	if agentsv1alpha1.PauseStrategyTypeFor(receiver) != agentsv1alpha1.PauseStrategyReclaim {
+	if !isDirectReclaimResume(receiver, newStatus) {
 		return false, nil
 	}
 	// Adoption cannot attach claims to the donor Pod's immutable volumes.
@@ -111,7 +110,7 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 		return false, nil
 	}
 
-	opts := reclaimPickOptions(args)
+	opts := reclaimPickOptions(receiver)
 	opts.BeforeLock = func(ctx context.Context, result *claimengine.ReclaimPickResult) error {
 		return r.markAdoptingFrom(ctx, result.Donor, receiver, result.Pod)
 	}
@@ -129,18 +128,19 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 	return r.adoptDonorPod(ctx, args, result.Donor, result.Pod)
 }
 
-func reclaimPickOptions(args EnsureFuncArgs) claimengine.ReclaimPickOptions {
-	opts := claimengine.ReclaimPickOptions{
-		Receiver:            args.Box,
-		TargetRevision:      args.NewStatus.UpdateRevision,
+// SandboxUpdateOps must resume the previous template before applying its
+// patch. Adopting the target version here could skip the upgrade hooks.
+func isDirectReclaimResume(box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus) bool {
+	return status.Phase == agentsv1alpha1.SandboxResuming &&
+		box.Annotations[agentsv1alpha1.AnnotationUpgradeResumeTrigger] != agentsv1alpha1.True &&
+		agentsv1alpha1.PauseStrategyTypeFor(box) == agentsv1alpha1.PauseStrategyReclaim
+}
+
+func reclaimPickOptions(receiver *agentsv1alpha1.Sandbox) claimengine.ReclaimPickOptions {
+	return claimengine.ReclaimPickOptions{
+		Receiver:            receiver,
 		ProbeUpdatesEnabled: probeFeatureEnabled() && kruiseIntegrationEnabled(),
 	}
-	// Recreate and CheckpointRestore would need a replacement Pod to apply drift.
-	// Other policies can reuse the in-place engine during resume.
-	if !RequiresPodReplacementUpgrade(args.Box) {
-		_, opts.InPlaceImmutableHash = revision.HashPodTemplate(args.Box.Spec.Template)
-	}
-	return opts
 }
 
 func missingReclaimApprover(receiver *agentsv1alpha1.Sandbox) bool {
@@ -154,18 +154,12 @@ func missingReclaimApprover(receiver *agentsv1alpha1.Sandbox) bool {
 // ReclaimResumeRequeueAfter schedules another pool check while a resume is
 // waiting for stock. Pool members' watch events enqueue their own Sandboxes.
 func ReclaimResumeRequeueAfter(receiver *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus, now time.Time) time.Duration {
-	if status.Phase != agentsv1alpha1.SandboxResuming {
-		upgrade := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
-		if status.Phase != agentsv1alpha1.SandboxUpgrading || upgrade == nil || upgrade.Reason != agentsv1alpha1.SandboxUpgradingReasonResuming {
-			return 0
-		}
+	if !isDirectReclaimResume(receiver, status) ||
+		receiver.Labels[agentsv1alpha1.LabelSandboxPool] == "" || utils.SandboxHasPVCVolumes(receiver) {
+		return 0
 	}
 	cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionResumed))
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentsv1alpha1.SandboxResumeReasonReclaimNoStock {
-		return 0
-	}
-	if agentsv1alpha1.PauseStrategyTypeFor(receiver) != agentsv1alpha1.PauseStrategyReclaim ||
-		receiver.Labels[agentsv1alpha1.LabelSandboxPool] == "" || utils.SandboxHasPVCVolumes(receiver) {
 		return 0
 	}
 	return min(time.Second, max(time.Millisecond, reclaimWaitRemaining(cond, now)))
@@ -199,18 +193,70 @@ func (r *ReclaimControl) markAdoptingFrom(ctx context.Context, donor, receiver *
 	if err != nil {
 		return fmt.Errorf("encode reclaim adoption marker: %w", err)
 	}
-	patch := client.MergeFromWithOptions(receiver.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	metav1.SetMetaDataAnnotation(&receiver.ObjectMeta, agentsv1alpha1.AnnotationReclaimAdoptedFrom, string(marker))
-	if err := r.Client.Patch(ctx, receiver, patch); err != nil {
-		return fmt.Errorf("failed to mark reclaim adoption on %s: %w", klog.KObj(receiver), err)
+	updated := receiver.DeepCopy()
+	metav1.SetMetaDataAnnotation(&updated.ObjectMeta, agentsv1alpha1.AnnotationReclaimAdoptedFrom, string(marker))
+	return r.patchReceiver(ctx, receiver, updated, "mark reclaim adoption")
+}
+
+func (r *ReclaimControl) clearAdoptionMarker(ctx context.Context, receiver *agentsv1alpha1.Sandbox) error {
+	updated := receiver.DeepCopy()
+	delete(updated.Annotations, agentsv1alpha1.AnnotationReclaimAdoptedFrom)
+	return r.patchReceiver(ctx, receiver, updated, "clear reclaim marker")
+}
+
+// Each write uses the version returned by the previous successful patch.
+func (r *ReclaimControl) patchReceiver(ctx context.Context, receiver, updated *agentsv1alpha1.Sandbox, action string) error {
+	if err := r.Patch(ctx, updated, client.MergeFromWithOptions(receiver, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("failed to %s on %s: %w", action, klog.KObj(receiver), err)
 	}
+	*receiver = *updated
 	return nil
 }
 
-// adoptDonorPod transfers a locked donor's Pod and records the new binding
-// only after the ownership change succeeds.
+// Claim ownership and network access must survive both the handoff and
+// a later Pod recreation from the refreshed template.
+func stampReclaimLabels(meta *metav1.ObjectMeta, receiver *agentsv1alpha1.Sandbox) {
+	for _, key := range []string{agentsv1alpha1.AnnotationOwner, agentsv1alpha1.LabelAllowInternetAccess} {
+		if value, ok := claimengine.GetPodLabels(receiver)[key]; ok {
+			metav1.SetMetaDataLabel(meta, key, value)
+		} else {
+			delete(meta.Labels, key)
+		}
+	}
+}
+
+// adoptDonorPod also resumes a transfer interrupted between the Pod and
+// Sandbox writes. Never copy the live Pod spec with injected runtime state.
 func (r *ReclaimControl) adoptDonorPod(ctx context.Context, args EnsureFuncArgs, donor *agentsv1alpha1.Sandbox, pod *corev1.Pod) (bool, error) {
 	receiver := args.Box
+	template := donor.Spec.Template.DeepCopy()
+	stampReclaimLabels(&template.ObjectMeta, receiver)
+	hash, immutable := revision.HashPodTemplate(template)
+	if !utils.IsPodOwnedBySandbox(pod, receiver) {
+		if err := r.transferPod(ctx, donor, receiver, pod, hash); err != nil {
+			return false, err
+		}
+	} else if pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != hash {
+		return r.cancelTransferredPod(args, pod)
+	}
+
+	// Write the template only after the ownership change succeeds. Keep the
+	// marker until the status binding is durable.
+	if args.NewStatus.UpdateRevision != hash || receiver.Annotations[agentsv1alpha1.SandboxHashImmutablePart] != immutable {
+		updated := receiver.DeepCopy()
+		updated.Spec.Template = template
+		metav1.SetMetaDataAnnotation(&updated.ObjectMeta, agentsv1alpha1.SandboxHashImmutablePart, immutable)
+		if err := r.patchReceiver(ctx, receiver, updated, "refresh reclaim template"); err != nil {
+			return false, err
+		}
+	}
+	r.recordAdoption(receiver, args.NewStatus, pod)
+	args.NewStatus.UpdateRevision = hash
+	args.NewStatus.ObservedGeneration = receiver.Generation
+	return true, nil
+}
+
+func (r *ReclaimControl) transferPod(ctx context.Context, donor, receiver *agentsv1alpha1.Sandbox, pod *corev1.Pod, hash string) error {
 	orig := pod.DeepCopy()
 	// The donor's controller reference must go first, otherwise
 	// SetControllerReference refuses to install a second one.
@@ -218,71 +264,37 @@ func (r *ReclaimControl) adoptDonorPod(ctx context.Context, args EnsureFuncArgs,
 		return ref.UID == donor.UID
 	})
 	if err := controllerutil.SetControllerReference(receiver, pod, r.Client.Scheme()); err != nil {
-		return false, fmt.Errorf("failed to set controller reference on adopted pod %s: %w", klog.KObj(pod), err)
+		return fmt.Errorf("failed to set controller reference on adopted pod %s: %w", klog.KObj(pod), err)
 	}
 	stampSandboxPodIdentity(pod, receiver)
-	// Claim stores the user identity in the template label, independently of the Sandbox name.
-	if owner, ok := claimengine.GetPodLabels(receiver)[agentsv1alpha1.AnnotationOwner]; ok {
-		pod.Labels[agentsv1alpha1.AnnotationOwner] = owner
-	} else {
-		delete(pod.Labels, agentsv1alpha1.AnnotationOwner)
-	}
+	pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = hash
+	stampReclaimLabels(&pod.ObjectMeta, receiver)
 	metav1.SetMetaDataAnnotation(&pod.ObjectMeta, agentsv1alpha1.AnnotationOwner, receiver.Name)
 	if err := r.Client.Patch(ctx, pod, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
-		return false, fmt.Errorf("failed to reparent adopted pod %s: %w", klog.KObj(pod), err)
+		return fmt.Errorf("failed to reparent adopted pod %s: %w", klog.KObj(pod), err)
 	}
-	r.recordAdoption(receiver, args.NewStatus, pod)
+	return nil
+}
+
+// Preserve the binding so the fallback can delete only the transferred Pod.
+func (r *ReclaimControl) cancelTransferredPod(args EnsureFuncArgs, pod *corev1.Pod) (bool, error) {
+	args.NewStatus.PodInfo = podInfoFor(pod)
+	r.fallbackToColdStart(args, "template changed or donor lost before the adopted Pod binding was saved")
 	return true, nil
 }
 
 // recordAdoption publishes the binding and leaves ordinary resume to initialize
 // the runtime, remount storage, and run the post-resume hook.
 func (r *ReclaimControl) recordAdoption(receiver *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus, pod *corev1.Pod) {
-	status.PodInfo = agentsv1alpha1.PodInfo{
-		Name:     pod.Name,
-		PodIP:    pod.Status.PodIP,
-		NodeName: pod.Spec.NodeName,
-		PodUID:   pod.UID,
-	}
+	status.PodInfo = podInfoFor(pod)
 	reason := agentsv1alpha1.SandboxResumeReasonReclaimAdopt
 	message := fmt.Sprintf("adopted pod %s from the pool", pod.Name)
-	if revision := pod.Labels[agentsv1alpha1.PodLabelTemplateHash]; revision != "" &&
-		status.UpdateRevision != "" && revision != status.UpdateRevision {
+	if previous := receiver.Status.UpdateRevision; previous != "" && previous != pod.Labels[agentsv1alpha1.PodLabelTemplateHash] {
 		reason = agentsv1alpha1.SandboxResumeReasonReclaimDrift
-		message = fmt.Sprintf("adopted pod %s from the pool with drift: [revision]", pod.Name)
+		message = fmt.Sprintf("adopted pod %s from a different pool revision", pod.Name)
 	}
 	setReclaimResumeCondition(status, reason, message, time.Now())
 	r.recorder.Eventf(receiver, corev1.EventTypeNormal, reason, "%s", message)
-}
-
-// A replacement policy may have been selected after the Pod was bound.
-func reclaimTargetMatches(args EnsureFuncArgs) bool {
-	receiver, pod := args.Box, args.Pod
-	if pod == nil || pod.UID != receiver.Status.PodInfo.PodUID {
-		return false
-	}
-	return !RequiresPodReplacementUpgrade(receiver) || pod.Labels[agentsv1alpha1.PodLabelTemplateHash] == args.NewStatus.UpdateRevision
-}
-
-// Reconcile the bound Pod before initialization or PostResume can run on the
-// old image. A matching hash can still have an in-flight update to observe.
-func (r *commonControl) prepareAdoptedPod(ctx context.Context, args EnsureFuncArgs) (bool, error) {
-	pod, receiver, status := args.Pod, args.Box, args.NewStatus
-	step, err := handleInPlaceUpdateCommon(ctx, r.inplaceUpdateControl, r.recorder, pod, receiver, status.UpdateRevision)
-	if step != inplaceUpdateStepFailed {
-		return step == inplaceUpdateStepSucceeded && podIsReady(pod), err
-	}
-
-	if !reclaimNeedsColdStart(err) {
-		return false, err
-	}
-	message := err.Error()
-	var apiStatus apierrors.APIStatus
-	if errors.As(err, &apiStatus) {
-		message = inplaceWriteErrorMessage(err)
-	}
-	r.reclaimControl.fallbackToColdStart(args, utils.TruncateConditionMessage(message))
-	return false, nil
 }
 
 func (r *ReclaimControl) removeAdoptedPod(ctx context.Context, receiver *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
@@ -295,21 +307,6 @@ func (r *ReclaimControl) removeAdoptedPod(ctx context.Context, receiver *agentsv
 func (r *ReclaimControl) fallbackToColdStart(args EnsureFuncArgs, message string) {
 	setReclaimResumeCondition(args.NewStatus, agentsv1alpha1.SandboxResumeReasonReclaimColdStart, message, time.Now())
 	r.recorder.Event(args.Box, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimColdStart, message)
-}
-
-// Admission can report an infeasible resize as Forbidden. Preserve ordinary
-// permission errors and malformed configuration for the caller to diagnose.
-func reclaimNeedsColdStart(err error) bool {
-	var infeasible *inplaceupdate.ResizeInfeasibleError
-	if errors.As(err, &infeasible) || errors.Is(err, errImmutableTemplateMismatch) {
-		return true
-	}
-	if inplaceupdate.ClassifyError(err) == inplaceupdate.InplaceUpdateUnsupportedResize {
-		return !apierrors.IsForbidden(err) && !apierrors.IsUnauthorized(err)
-	}
-	// Local incompatibilities and kubelet resize rejections have no underlying API error.
-	var rejected *inplaceupdate.Error
-	return errors.As(err, &rejected) && rejected.Class == inplaceupdate.InplaceUpdateRejected && rejected.Cause == nil
 }
 
 func decodeAdoptionMarker(marker string) (reclaimAdoption, bool) {
@@ -335,56 +332,50 @@ func (r *ReclaimControl) resumeAdoption(ctx context.Context, args EnsureFuncArgs
 		return false, err
 	}
 
-	// Use the phase because upgrades can resume a Pod while spec.paused is true.
+	// Save the binding before releasing the donor unless the receiver is
+	// stopping. An upgrade can resume a Pod while spec.paused is still true.
 	stopping := !receiver.DeletionTimestamp.IsZero() || args.NewStatus.Phase == agentsv1alpha1.SandboxPaused
 	changed := adoption.Generation != 0 && adoption.Generation != receiver.Generation
-	if utils.IsPodOwnedBySandbox(pod, receiver) {
-		// A failed status write leaves the marker and donor intact. Publish
-		// the binding before removing the donor, unless the Pod must be removed.
-		bound := receiver.Status.PodInfo.Name == pod.Name && receiver.Status.PodInfo.PodUID == pod.UID
-		if !stopping && !bound && pod.DeletionTimestamp.IsZero() {
+	owned := utils.IsPodOwnedBySandbox(pod, receiver)
+	locked := holdsReclaimLock(donor, receiver)
+	binding := receiver.Status.PodInfo
+	bound := binding.Name == adoption.PodName && binding.PodUID == adoption.PodUID
+	if owned && !stopping && !bound && pod.DeletionTimestamp.IsZero() {
+		// Our own template patch may advance generation before a failed status write.
+		if args.NewStatus.UpdateRevision == pod.Labels[agentsv1alpha1.PodLabelTemplateHash] {
 			r.recordAdoption(receiver, args.NewStatus, pod)
-			if changed {
-				r.fallbackToColdStart(args, "receiver changed before the adopted Pod binding was saved")
-			}
 			return true, nil
 		}
-		if err := r.finishAdoption(ctx, donor, receiver, pod); err != nil {
-			return false, err
+		if changed || !locked || donor.Spec.Template == nil {
+			return r.cancelTransferredPod(args, pod)
 		}
-		if stopping {
-			// The marker may be the only record of the transferred Pod until it is gone.
-			return true, r.removeAdoptedPod(ctx, receiver, pod)
-		}
-		if err := r.clearAdoptionMarker(ctx, receiver); err != nil {
-			return false, err
-		}
-		// If the Pod was found after the reconciler's lookup, let the marker
-		// update trigger another pass before considering a new Pod.
-		return pod.DeletionTimestamp.IsZero() && (args.Pod == nil || args.Pod.UID != pod.UID), nil
+		return r.adoptDonorPod(ctx, args, donor, pod)
 	}
-
-	cancel := stopping || changed || donor == nil || agentsv1alpha1.PauseStrategyTypeFor(receiver) != agentsv1alpha1.PauseStrategyReclaim ||
-		utils.SandboxHasPVCVolumes(receiver) || missingReclaimApprover(receiver)
-	if !cancel {
-		opts := reclaimPickOptions(args)
-		reason, err := opts.CheckDonor(ctx, r.Client, donor)
+	if !owned && !stopping && !changed && donor != nil {
+		ok, err := r.revalidateAndLockDonor(ctx, args, donor, pod)
 		if err != nil {
 			return false, err
 		}
-		cancel = reason != "" || opts.PodRejection(donor, pod) != ""
+		if ok {
+			return r.adoptDonorPod(ctx, args, donor, pod)
+		}
 	}
-	if cancel {
-		if err := r.finishAdoption(ctx, donor, receiver, pod); err != nil {
+
+	// Completion and cancellation both release only this receiver's lock.
+	if locked && donor.DeletionTimestamp.IsZero() {
+		if _, err := releaseReclaimDonor(ctx, r.Client, donor, pod); err != nil {
 			return false, err
 		}
-		return false, r.clearAdoptionMarker(ctx, receiver)
 	}
-	locked, err := r.ensureDonorLocked(ctx, donor, receiver)
-	if err != nil || !locked {
+	if owned && stopping {
+		// The marker may be the only record of the transferred Pod until it is gone.
+		return true, r.removeAdoptedPod(ctx, receiver, pod)
+	}
+	if err := r.clearAdoptionMarker(ctx, receiver); err != nil {
 		return false, err
 	}
-	return r.adoptDonorPod(ctx, args, donor, pod)
+	// Let the marker update trigger another pass if the first lookup missed the Pod.
+	return owned && pod.DeletionTimestamp.IsZero() && (args.Pod == nil || args.Pod.UID != pod.UID), nil
 }
 
 // Resolve both identities independently: the transferred Pod can outlive its donor.
@@ -407,41 +398,28 @@ func (r *ReclaimControl) resolveAdoptionTargets(ctx context.Context, receiver *a
 	return donor, pod, nil
 }
 
-// ensureDonorLocked takes the reclaim lock on the donor unless this Sandbox
-// already holds it. A donor any other writer has touched since the pick is
-// released from the adoption: the marker is cleared and the resume picks
-// again, so false is returned without an error.
-func (r *ReclaimControl) ensureDonorLocked(ctx context.Context, donor, receiver *agentsv1alpha1.Sandbox) (bool, error) {
-	if holdsReclaimLock(donor, receiver) {
-		return true, nil
+// Revalidate a saved selection and acquire its lock if the first attempt
+// stopped before locking. Never replace a competing claim's lock.
+func (r *ReclaimControl) revalidateAndLockDonor(ctx context.Context, args EnsureFuncArgs, donor *agentsv1alpha1.Sandbox, pod *corev1.Pod) (bool, error) {
+	receiver := args.Box
+	if !isDirectReclaimResume(receiver, args.NewStatus) || utils.SandboxHasPVCVolumes(receiver) || missingReclaimApprover(receiver) {
+		return false, nil
+	}
+	opts := reclaimPickOptions(receiver)
+	reason, err := opts.CheckDonor(ctx, r.Client, donor)
+	if err != nil || reason != "" || opts.PodRejection(donor, pod) != "" {
+		return false, err
 	}
 	if donor.Annotations[agentsv1alpha1.AnnotationLock] != "" {
-		return false, r.clearAdoptionMarker(ctx, receiver)
+		return holdsReclaimLock(donor, receiver), nil
 	}
-	err := claimengine.LockReclaimDonor(ctx, r.Client, donor, string(receiver.UID), receiver.Name)
+	err = claimengine.LockReclaimDonor(ctx, r.Client, donor, string(receiver.UID), receiver.Name)
 	return err == nil, err
 }
 
 func holdsReclaimLock(donor, receiver *agentsv1alpha1.Sandbox) bool {
 	return donor != nil && donor.Annotations[agentsv1alpha1.AnnotationLock] == string(receiver.UID) &&
 		donor.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf] == receiver.Name
-}
-
-func (r *ReclaimControl) finishAdoption(ctx context.Context, donor, receiver *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
-	if !holdsReclaimLock(donor, receiver) || !donor.DeletionTimestamp.IsZero() {
-		return nil
-	}
-	_, err := releaseReclaimDonor(ctx, r.Client, donor, pod)
-	return err
-}
-
-func (r *ReclaimControl) clearAdoptionMarker(ctx context.Context, receiver *agentsv1alpha1.Sandbox) error {
-	patch := client.MergeFromWithOptions(receiver.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	delete(receiver.Annotations, agentsv1alpha1.AnnotationReclaimAdoptedFrom)
-	if err := r.Client.Patch(ctx, receiver, patch); err != nil {
-		return fmt.Errorf("failed to clear reclaim marker on %s: %w", klog.KObj(receiver), err)
-	}
-	return nil
 }
 
 // releaseReclaimDonor reports whether this call unlocked or retired the donor.

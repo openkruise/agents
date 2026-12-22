@@ -24,29 +24,9 @@ import (
 	"github.com/openkruise/agents/pkg/utils"
 )
 
-// reclaimIncompatibleContents are the persistentContents values a Reclaim pause
-// strategy cannot honor. The Pod is dropped on pause and the resume adopts a donor
-// Pod from the pool, which carries neither the original memory image nor the
-// original IP; "filesystem" is fine because it is exactly what the on-demand CSI
-// re-mount restores.
-var reclaimIncompatibleContents = map[string]struct{}{
-	"memory": {},
-	"ip":     {},
-}
-
-// ValidateReclaimPauseStrategy rejects the combinations a Reclaim pause strategy
-// cannot honor once the sandbox resumes.
-//
-// These checks live in a webhook rather than in CEL on the CRD because
-// volumeClaimTemplates is emitted by controller-gen with
-// x-kubernetes-preserve-unknown-fields and no declared type, and the API server's
-// CEL compiler refuses to resolve an untyped field — a rule mentioning it makes the
-// whole CRD uninstallable. The equivalent persistentContents rule is also expressed
-// as CEL on SandboxSpec, and is repeated here so a pool is rejected when it is
-// defined rather than later, when each Sandbox it creates fails to be admitted.
-//
-// fldPath is the path of the spec being validated; the reported errors point at the
-// offending sibling fields.
+// ValidateReclaimPauseStrategy rejects incompatible fields on a pool or template
+// before it creates a Sandbox. CEL on SandboxSpec covers persistentContents,
+// but cannot inspect the untyped volumeClaimTemplates field.
 func ValidateReclaimPauseStrategy(
 	pauseStrategy *agentsv1alpha1.PauseStrategy,
 	volumeClaimTemplateCount int,
@@ -68,7 +48,7 @@ func ValidateReclaimPauseStrategy(
 			"pauseStrategy.type=Reclaim cannot reattach PVC volumes to an adopted Pod"))
 	}
 	for _, content := range persistentContents {
-		if _, ok := reclaimIncompatibleContents[content]; ok {
+		if content == "memory" || content == "ip" {
 			errList = append(errList, field.Forbidden(fldPath.Child("persistentContents"),
 				"pauseStrategy.type=Reclaim cannot preserve "+content+": the Pod is dropped on pause and a donor Pod from the pool has neither the original memory image nor the original IP"))
 			break

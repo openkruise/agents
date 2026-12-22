@@ -5319,8 +5319,11 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		require.EqualValues(t, 1, box.Status.ReclaimCount)
 	})
 
-	for _, policy := range []agentsv1alpha1.SandboxUpgradePolicyType{"", agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate, agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate} {
-		t.Run("aligns the adopted Pod before initialization/policy="+string(policy), func(t *testing.T) {
+	for _, policy := range []agentsv1alpha1.SandboxUpgradePolicyType{
+		"", agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate, agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate,
+		agentsv1alpha1.SandboxUpgradePolicyRecreate, agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore,
+	} {
+		t.Run("uses the donor template without upgrading the Pod/policy="+string(policy), func(t *testing.T) {
 			ctx := t.Context()
 			box, donor, pod := reclaimObjects()
 			if policy != "" {
@@ -5332,36 +5335,40 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 				box.Status.InstalledPatchVersion = "v1"
 			}
 			box.Status.ReclaimCount = 2
-			box.Spec.Template.Spec.Containers[0].Image = "app:v2"
+			box.Spec.Template.Spec.Containers[0].Image = "app:old"
+			box.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "OLD", Value: "true"}}
+			box.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+			box.Annotations = map[string]string{}
+			box.Status.UpdateRevision, box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = revision.HashPodTemplate(box.Spec.Template)
 			box.Spec.Lifecycle = &agentsv1alpha1.SandboxLifecycle{PostResume: &agentsv1alpha1.LifecycleAction{Exec: &corev1.ExecAction{Command: []string{"restore"}}}}
 			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Image: "busybox", ImageID: "old"}}
-			t.Cleanup(func() { ResourceVersionExpectations.Delete(pod) })
 			control, cli, _ := newControl(t, box, donor, pod)
 			args := EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()}
-			args.NewStatus.UpdateRevision = "rev-2"
 			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
 			require.Equal(t, pod.UID, args.NewStatus.PodInfo.PodUID)
+			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), box))
+			require.Equal(t, donor.Spec.Template, box.Spec.Template)
+			hash, immutable := revision.HashPodTemplate(box.Spec.Template)
+			require.Equal(t, hash, args.NewStatus.UpdateRevision)
+			require.Equal(t, immutable, box.Annotations[agentsv1alpha1.SandboxHashImmutablePart])
+			require.NotNil(t, box.Spec.Lifecycle.PostResume)
+			if policy != "" {
+				require.Equal(t, policy, box.Spec.UpgradePolicy.Type)
+			}
 			box.Status = *args.NewStatus
 			require.NoError(t, cli.Status().Update(ctx, box))
+			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+			require.Equal(t, donor.Spec.Template.Spec, pod.Spec)
+			require.Equal(t, hash, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+			require.NotContains(t, pod.Annotations, inplaceupdate.PodAnnotationInPlaceUpdateStateKey)
 
-			// The Pod hash advances on patch, before the new image is running.
-			for range 2 {
-				require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), pod))
-				args.Pod, args.NewStatus = pod, box.Status.DeepCopy()
-				require.NoError(t, control.EnsureSandboxResumed(ctx, args))
-				require.Equal(t, "app:v2", pod.Spec.Containers[0].Image)
-				require.Equal(t, agentsv1alpha1.SandboxResuming, args.NewStatus.Phase)
-				require.EqualValues(t, 2, args.NewStatus.ReclaimCount)
-				require.Nil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.RuntimeInitialized)))
-				require.Nil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook)))
-				box.Status = *args.NewStatus
-			}
-			pod.Status.ContainerStatuses[0].Image = "app:v2"
-			pod.Status.ContainerStatuses[0].State.Running = &corev1.ContainerStateRunning{}
+			args.Pod, args.NewStatus = pod, box.Status.DeepCopy()
 			pod.Status.Conditions[0].Status = corev1.ConditionFalse
 			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
+			require.Equal(t, agentsv1alpha1.SandboxResuming, args.NewStatus.Phase)
 			require.EqualValues(t, 2, args.NewStatus.ReclaimCount)
+			require.Nil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.RuntimeInitialized)))
+			require.Nil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook)))
 			pod.Status.Conditions[0].Status = corev1.ConditionTrue
 			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
 			require.Equal(t, agentsv1alpha1.SandboxRunning, args.NewStatus.Phase)
@@ -5370,6 +5377,29 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 			require.EqualValues(t, 3, args.NewStatus.ReclaimCount)
 		})
 	}
+
+	t.Run("upgrade trigger resumes the previous template before applying the update", func(t *testing.T) {
+		ctx := t.Context()
+		box, donor, warm := reclaimObjects()
+		box.Spec.Runtimes, donor.Spec.Runtimes = nil, nil
+		t.Cleanup(func() { ScaleExpectation.DeleteExpectations(GetControllerKey(box)) })
+		box.Spec.Paused = true
+		box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate}
+		box.Annotations = map[string]string{agentsv1alpha1.AnnotationUpgradeResumeTrigger: agentsv1alpha1.True}
+		box.Spec.Template.Spec.Containers[0].Image = "app:old"
+		box.Status.UpdateRevision, _ = revision.HashPodTemplate(box.Spec.Template)
+		box.Status.Phase = agentsv1alpha1.SandboxUpgrading
+		box.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue}}
+		control, cli, _ := newControl(t, box, donor, warm)
+		status := box.Status.DeepCopy()
+		require.NoError(t, control.EnsureSandboxUpgraded(ctx, EnsureFuncArgs{Box: box, NewStatus: status}))
+		require.Equal(t, "app:old", box.Spec.Template.Spec.Containers[0].Image)
+		cold := &corev1.Pod{}
+		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), cold))
+		require.Equal(t, "app:old", cold.Spec.Containers[0].Image)
+		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(warm), warm))
+		require.True(t, utils.IsPodOwnedBySandbox(warm, donor))
+	})
 
 	t.Run("without stock the resume waits until the deadline before creating", func(t *testing.T) {
 		// No runtimes here: their sidecar injection templates are not registered in a
