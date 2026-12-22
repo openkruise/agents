@@ -32,6 +32,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -670,6 +671,31 @@ func TestReconciler_SetupWithManager(t *testing.T) {
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		t.Fatalf("Reconciler.SetupWithManager: unexpected error: %v", err)
+	}
+}
+
+func TestSandboxClaimUpdateKeepsExpectationForStaleReconcile(t *testing.T) {
+	stale := &agentsv1alpha1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{UID: "stale-reconcile", ResourceVersion: "10"},
+	}
+	updated := stale.DeepCopy()
+	updated.ResourceVersion = "11"
+	updated.Status.Phase = agentsv1alpha1.SandboxClaimPhaseClaiming
+	updated.Status.ClaimedReplicas = 1
+
+	expectations := core.ResourceVersionExpectations
+	expectations.Expect(updated)
+	t.Cleanup(func() { expectations.Delete(updated) })
+
+	// A reconcile has already read stale when the watch delivers updated.
+	if !sandboxClaimEventPredicate().Update(event.UpdateEvent{ObjectOld: stale, ObjectNew: updated}) {
+		t.Fatal("the status update must enqueue another reconcile")
+	}
+	if satisfied, _ := expectations.IsSatisfied(stale); satisfied {
+		t.Fatal("the watch update let a stale reconcile proceed with zero claimed replicas")
+	}
+	if satisfied, _ := expectations.IsSatisfied(updated); !satisfied {
+		t.Fatal("a reconcile reading the updated claim must be allowed to proceed")
 	}
 }
 

@@ -35,7 +35,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -125,8 +124,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// Record sandbox claim lifecycle metrics on every reconcile
 	recordSandboxClaimMetrics(claim)
 
-	// Check resourceVersion expectations
-	core.ResourceVersionExpectations.Observe(claim)
+	// Only the snapshot used by this reconcile may satisfy the expectation.
 	if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(claim); !isSatisfied {
 		if unsatisfiedDuration < expectations.ExpectationTimeout {
 			logger.Info("Not satisfied resourceVersion for SandboxClaim, wait for cache event")
@@ -279,16 +277,16 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("sandboxclaim-controller").
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentReconciles}).
-		For(&agentsv1alpha1.SandboxClaim{}).
-		Watches(&agentsv1alpha1.SandboxClaim{}, &handler.EnqueueRequestForObject{}, builder.WithPredicates(predicate.Funcs{
-			UpdateFunc: func(e event.UpdateEvent) bool {
-				core.ResourceVersionExpectations.Observe(e.ObjectNew)
-				return true
-			},
-			DeleteFunc: func(e event.DeleteEvent) bool {
-				core.ResourceVersionExpectations.Delete(e.Object)
-				return false
-			},
-		})).
+		For(&agentsv1alpha1.SandboxClaim{}, builder.WithPredicates(sandboxClaimEventPredicate())).
 		Complete(r)
+}
+
+func sandboxClaimEventPredicate() predicate.Funcs {
+	// Updates only enqueue: an in-flight reconcile may already hold an older snapshot.
+	return predicate.Funcs{
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			core.ResourceVersionExpectations.Delete(e.Object)
+			return true
+		},
+	}
 }
