@@ -213,6 +213,15 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 		return r.cleanupBuild(ctx, v)
 	}
 	if !template.IsSubmitted(v) {
+		// The lifetime is checked before the Build Sandbox is materialized, so a
+		// Draft whose sandbox cannot be created still expires.
+		remaining := time.Until(v.CreationTimestamp.Add(r.Options.Timeout))
+		if remaining <= 0 {
+			r.Recorder.Eventf(v, corev1.EventTypeNormal, eventDraftExpired, "The draft was not submitted within the Version lifetime and is being deleted.")
+			// Deletion events requeue the reconcile while the request is pending.
+			_, err := r.requestDeletion(ctx, v, metav1.DeletePropagationForeground)
+			return ctrl.Result{}, err
+		}
 		// Materialize the Build Sandbox before the client uploads the build
 		// context: the upload address points at this same-named sandbox.
 		sandboxPresent, err := r.ensureBuildSandbox(ctx, v)
@@ -223,14 +232,7 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 		if sandboxPresent {
 			phase = api.SandboxTemplatePhaseInitializing
 		}
-		remaining := time.Until(v.CreationTimestamp.Add(r.Options.Timeout))
-		if remaining > 0 {
-			return requeueAfter(remaining, r.setPhase(ctx, v, phase))
-		}
-		r.Recorder.Eventf(v, corev1.EventTypeNormal, eventDraftExpired, "The draft was not submitted within the Version lifetime and is being deleted.")
-		// Deletion events requeue the reconcile while the request is pending.
-		_, err = r.requestDeletion(ctx, v, metav1.DeletePropagationForeground)
-		return ctrl.Result{}, err
+		return requeueAfter(remaining, r.setPhase(ctx, v, phase))
 	}
 	if (v.Spec.BuildOptions != nil && len(v.Spec.BuildOptions.Steps) > 0) || (v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable) {
 		return r.reconcileBuild(ctx, v)
