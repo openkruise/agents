@@ -556,7 +556,7 @@ func (r *Reconciler) groupAllSandboxes(ctx context.Context, sbs *agentsv1alpha1.
 			}
 			return GroupedSandboxes{}, fmt.Errorf("get expected Sandbox %s/%s: %w", sbs.Namespace, name, err)
 		}
-		if owner := metav1.GetControllerOf(&sbx); owner == nil || owner.UID != sbs.UID {
+		if owner := metav1.GetControllerOfNoCopy(&sbx); owner == nil || owner.UID != sbs.UID {
 			scaleUpExpectation.ObserveScale(controllerKey, expectations.Create, name)
 		}
 	}
