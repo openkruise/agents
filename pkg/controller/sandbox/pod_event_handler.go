@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -39,16 +40,35 @@ import (
 // When CachePodLabelSelector feature gate is enabled, the informer cache is already
 // filtered by label selector so all events are guaranteed to be agent-related pods.
 // When disabled, annotation-based filtering is applied to skip unrelated pods.
-type SandboxPodEventHandler struct{}
+type SandboxPodEventHandler struct {
+	cache client.Reader
+}
 
-func (e *SandboxPodEventHandler) Create(_ context.Context, evt event.TypedCreateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+// Pod events can drive a wake independently of Sandbox updates. A cache miss
+// or a stale owner must still enqueue the original key at normal priority.
+func (e *SandboxPodEventHandler) enqueue(ctx context.Context, pod client.Object, key client.ObjectKey, w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	if ref := utils.GetSandboxControllerOwnerReference(pod); ref != nil && e.cache != nil {
+		box := &agentsv1alpha1.Sandbox{}
+		if err := e.cache.Get(ctx, key, box, client.UnsafeDisableDeepCopy); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				logf.FromContext(ctx).Error(err, "Failed to read cached Sandbox for queue priority", "sandbox", key)
+			}
+		} else if box.UID == ref.UID {
+			enqueueSandbox(w, box)
+			return
+		}
+	}
+	w.Add(reconcile.Request{NamespacedName: key})
+}
+
+func (e *SandboxPodEventHandler) Create(ctx context.Context, evt event.TypedCreateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	if !isAgentPod(evt.Object) {
 		return
 	}
-	w.Add(reconcile.Request{NamespacedName: utils.SandboxKeyForPod(evt.Object)})
+	e.enqueue(ctx, evt.Object, utils.SandboxKeyForPod(evt.Object), w)
 }
 
-func (e *SandboxPodEventHandler) Update(_ context.Context, evt event.TypedUpdateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+func (e *SandboxPodEventHandler) Update(ctx context.Context, evt event.TypedUpdateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	if !isAgentPod(evt.ObjectNew) {
 		return
 	}
@@ -59,18 +79,18 @@ func (e *SandboxPodEventHandler) Update(_ context.Context, evt event.TypedUpdate
 		core.ScaleExpectation.ObserveScale(sandboxKey.String(), expectations.Delete, newObj.GetName())
 	}
 	if isActivePodUpdate(oldObj, newObj) {
-		w.Add(reconcile.Request{NamespacedName: sandboxKey})
+		e.enqueue(ctx, newObj, sandboxKey, w)
 	}
 }
 
-func (e *SandboxPodEventHandler) Delete(_ context.Context, evt event.TypedDeleteEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+func (e *SandboxPodEventHandler) Delete(ctx context.Context, evt event.TypedDeleteEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	if !isAgentPod(evt.Object) {
 		return
 	}
 	core.ResourceVersionExpectations.Delete(evt.Object)
 	sandboxKey := utils.SandboxKeyForPod(evt.Object)
 	core.ScaleExpectation.ObserveScale(sandboxKey.String(), expectations.Delete, evt.Object.GetName())
-	w.Add(reconcile.Request{NamespacedName: sandboxKey})
+	e.enqueue(ctx, evt.Object, sandboxKey, w)
 }
 
 // isAgentPod excludes non-sandbox pods that share the label-filtered Pod cache.

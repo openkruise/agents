@@ -53,6 +53,7 @@ const (
 	ReclaimRejectClaimed             = "claimed"
 	ReclaimRejectNotAvailable        = "not_available"
 	ReclaimRejectRuntimesMismatch    = "runtimes_mismatch"
+	ReclaimRejectProbesMismatch      = "probes_mismatch"
 	ReclaimRejectNotRunning          = "not_running"
 	ReclaimRejectApprovalRequired    = "approval_required"
 	ReclaimRejectMissingTemplateHash = "missing_template_hash"
@@ -71,6 +72,8 @@ type ReclaimPickOptions struct {
 	// InPlaceImmutableHash permits revision drift only for compatible templates.
 	// An empty value requires an exact revision match.
 	InPlaceImmutableHash string
+	// ProbeUpdatesEnabled allows changing probes on eligible real nodes.
+	ProbeUpdatesEnabled bool
 	// BeforeLock durably records the selected identities before the donor is locked.
 	BeforeLock func(context.Context, *ReclaimPickResult) error
 }
@@ -183,8 +186,7 @@ func UnlockReclaimDonor(ctx context.Context, cli client.Client, donor *v1alpha1.
 }
 
 // checkReclaimCandidate returns a non-empty rejection reason when the donor cannot
-// be adopted. A returned error is always a real API failure, never a rejection, so
-// the caller keeps scanning candidates only for the former.
+// be adopted. API failures stop the scan and are retried by the caller.
 func checkReclaimCandidate(
 	ctx context.Context,
 	cli client.Client,
@@ -198,8 +200,8 @@ func checkReclaimCandidate(
 		}
 		return ReclaimRejectPrecheckFailed, nil
 	}
-	if reason := ReclaimDonorRejection(donor, opts.Receiver); reason != "" {
-		return reason, nil
+	if reason, err := opts.CheckDonor(ctx, cli, donor); err != nil || reason != "" {
+		return reason, err
 	}
 
 	pod := &corev1.Pod{}
@@ -213,34 +215,48 @@ func checkReclaimCandidate(
 	return opts.PodRejection(donor, pod), nil
 }
 
-// ReclaimDonorRejection checks the donor before selection and before completing
-// a saved transfer. The caller checks the lock since a retry may already hold it.
-func ReclaimDonorRejection(donor, receiver *v1alpha1.Sandbox) string {
+// CheckDonor checks initial selection and saved transfers. The caller checks
+// the lock since a retry may already hold it.
+func (opts ReclaimPickOptions) CheckDonor(ctx context.Context, cli client.Client, donor *v1alpha1.Sandbox) (string, error) {
+	receiver := opts.Receiver
 	if donor.Labels[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True {
-		return ReclaimRejectClaimed
+		return ReclaimRejectClaimed, nil
 	}
 	if state, _ := utils.GetSandboxState(donor); state != sandboxstate.Available {
-		return ReclaimRejectNotAvailable
+		return ReclaimRejectNotAvailable, nil
 	}
 	pool := receiver.Labels[v1alpha1.LabelSandboxPool]
 	owner := metav1.GetControllerOfNoCopy(donor)
 	if donor.Labels[v1alpha1.LabelSandboxPool] != pool || owner == nil || owner.Name != pool {
-		return ReclaimRejectNotAvailable
+		return ReclaimRejectNotAvailable, nil
 	}
 	if utils.SandboxHasPVCVolumes(donor) {
-		return ReclaimRejectPVCVolumes
+		return ReclaimRejectPVCVolumes, nil
 	}
 	// Initialization checks the receiver's metadata. A pool rollout must
 	// not let an unarmed receiver consume a Pod that requires approval.
 	if externalhook.Enabled(donor.Annotations, donor.Labels) && !externalhook.Enabled(receiver.Annotations, receiver.Labels) {
-		return ReclaimRejectApprovalRequired
+		return ReclaimRejectApprovalRequired, nil
 	}
 	// Initialization uses the receiver's transport to reach the donor's runtime.
 	if donor.Annotations[v1alpha1.AnnotationRuntimeTLSPort] != receiver.Annotations[v1alpha1.AnnotationRuntimeTLSPort] ||
 		!runtimeConfigsEqual(donor.Spec.Runtimes, receiver.Spec.Runtimes) {
-		return ReclaimRejectRuntimesMismatch
+		return ReclaimRejectRuntimesMismatch, nil
 	}
-	return ""
+	// Probes are outside the Pod template hash. Only changes need a node
+	// that can apply the receiver's probes to an existing Pod.
+	if !apiequality.Semantic.DeepEqual(donor.Spec.Probes, receiver.Spec.Probes) {
+		if err := checkCandidateProbeUpdates(ctx, donor, opts.ProbeUpdatesEnabled, cli); err != nil {
+			// A missing node disqualifies the donor. Other read failures must
+			// keep any saved transfer intact for retry.
+			var skip *probeUpdateSkipError
+			if !errors.As(err, &skip) || client.IgnoreNotFound(skip.cause) != nil {
+				return "", err
+			}
+			return ReclaimRejectProbesMismatch, nil
+		}
+	}
+	return "", nil
 }
 
 // PodRejection is shared by selection, the final read and transfer recovery.

@@ -745,20 +745,28 @@ var _ = Describe("Sandbox", func() {
 			Expect(current.UID).To(Equal(replacement.UID))
 		})
 
-		It("recreates the actual bound Pod during an upgrade after adoption", func() {
+		DescribeTable("upgrades the actual bound Pod after adoption", func(policy agentsv1alpha1.SandboxUpgradePolicyType) {
 			adopted := adopt()
-			sandbox.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate}
+			sandbox.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: policy}
 			sandbox.Spec.Template.Spec.Containers[0].Image = updateImage
 			Expect(updateSandboxSpec(ctx, sandbox)).To(Succeed())
 			waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionUpgrading, metav1.ConditionTrue,
 				agentsv1alpha1.SandboxUpgradingReasonSucceeded)
-			waitForSandboxResourceDeletion(ctx, adopted)
-			replacement := waitForBoundSandboxPod(ctx, sandbox)
-			Expect(replacement.UID).NotTo(Equal(adopted.UID))
-			Expect(replacement.Spec.Containers).To(ContainElement(And(
+			upgraded := waitForBoundSandboxPod(ctx, sandbox)
+			if policy == agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate {
+				Expect(upgraded.Name).To(Equal(adopted.Name))
+				Expect(upgraded.UID).To(Equal(adopted.UID))
+			} else {
+				waitForSandboxResourceDeletion(ctx, adopted)
+				Expect(upgraded.UID).NotTo(Equal(adopted.UID))
+			}
+			Expect(upgraded.Spec.Containers).To(ContainElement(And(
 				HaveField("Name", "test-container"), HaveField("Image", updateImage),
 			)))
-		})
+		},
+			Entry("Recreate replaces the adopted Pod", agentsv1alpha1.SandboxUpgradePolicyRecreate),
+			Entry("InplaceUpdate preserves the adopted Pod", agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate),
+		)
 	})
 
 	Context("pod delete protection", func() {

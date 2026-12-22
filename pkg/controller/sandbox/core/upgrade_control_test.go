@@ -1045,18 +1045,16 @@ func TestEnsureSandboxUpgraded(t *testing.T) {
 	}
 }
 
-func TestEnsureInplaceUpgrade(t *testing.T) {
-	// Build a sandbox with correct immutable hash for inplace update tests
-	newInplaceSandbox := func() *agentsv1alpha1.Sandbox {
-		box := newUpgradeTestSandbox(nil, &agentsv1alpha1.SandboxUpgradePolicy{
-			Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate,
-		})
-		// Compute and set the correct immutable hash so inplace update logic proceeds
-		_, hashImmutablePart := revision.HashPodTemplate(box.Spec.Template)
-		box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = hashImmutablePart
-		return box
-	}
+func newInplaceSandbox() *agentsv1alpha1.Sandbox {
+	box := newUpgradeTestSandbox(nil, &agentsv1alpha1.SandboxUpgradePolicy{
+		Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate,
+	})
+	// Use the template's immutable hash so the in-place update can proceed.
+	_, box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = revision.HashPodTemplate(box.Spec.Template)
+	return box
+}
 
+func TestEnsureInplaceUpgrade(t *testing.T) {
 	tests := []struct {
 		name             string
 		pod              *corev1.Pod
@@ -2616,7 +2614,6 @@ func TestEnsureSandboxUpgraded_BoundPodNameDifferentFromSandbox(t *testing.T) {
 		p := newRunningPod()
 		p.Name = "bound-pod"
 		p.UID = types.UID("bound-pod-uid")
-		p.Labels[agentsv1alpha1.PodLabelTemplateHash] = "new-revision"
 		p.Spec.NodeName = "node-1"
 		p.Status.PodIP = "10.0.0.2"
 		return p
@@ -2627,6 +2624,7 @@ func TestEnsureSandboxUpgraded_BoundPodNameDifferentFromSandbox(t *testing.T) {
 		withCPIndex bool
 		existingCPs func(*agentsv1alpha1.Sandbox) []client.Object
 	}{
+		{name: "InplaceUpdate", box: newInplaceSandbox},
 		{
 			name: "Recreate",
 			box: func() *agentsv1alpha1.Sandbox {
@@ -2648,6 +2646,11 @@ func TestEnsureSandboxUpgraded_BoundPodNameDifferentFromSandbox(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			box := tt.box()
 			pod := newBoundPod()
+			box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
+			inPlace := box.Spec.UpgradePolicy.Type == agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate
+			if !inPlace {
+				pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = "new-revision"
+			}
 			objects := []client.Object{box.DeepCopy(), pod.DeepCopy()}
 			if tt.existingCPs != nil {
 				objects = append(objects, tt.existingCPs(box)...)
@@ -2669,14 +2672,27 @@ func TestEnsureSandboxUpgraded_BoundPodNameDifferentFromSandbox(t *testing.T) {
 				}},
 			}
 
-			err := control.EnsureSandboxUpgraded(context.Background(), EnsureFuncArgs{
-				Pod:       pod,
-				Box:       box,
-				NewStatus: newStatus,
-			})
-			require.NoError(t, err)
+			args := EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus}
+			require.NoError(t, control.EnsureSandboxUpgraded(t.Context(), args))
+			if inPlace {
+				t.Cleanup(func() { ResourceVersionExpectations.Delete(pod) })
+				require.Equal(t, agentsv1alpha1.SandboxUpgrading, newStatus.Phase)
+				// Read the actual patch from the bound Pod before simulating kubelet completion.
+				key := client.ObjectKey{Namespace: box.Namespace, Name: agentsv1alpha1.PodNameFor(box)}
+				require.NotEqual(t, box.Name, key.Name)
+				patched := &corev1.Pod{}
+				require.NoError(t, control.Get(t.Context(), key, patched))
+				require.Equal(t, box.Status.PodInfo.PodUID, patched.UID)
+				require.Equal(t, box.Spec.Template.Spec.Containers[0].Image, patched.Spec.Containers[0].Image)
+				patched.Status.ContainerStatuses[0].Image = patched.Spec.Containers[0].Image
+				patched.Status.ContainerStatuses[0].ImageID = "img-new"
+				require.NoError(t, control.Status().Update(t.Context(), patched))
+				args.Pod = patched
+				require.NoError(t, control.EnsureSandboxUpgraded(t.Context(), args))
+			}
 			assert.Equal(t, agentsv1alpha1.SandboxRunning, newStatus.Phase)
 			assert.Equal(t, "bound-pod", newStatus.PodInfo.Name)
+			assert.Equal(t, box.Status.PodInfo.PodUID, newStatus.PodInfo.PodUID)
 			cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 			require.NotNil(t, cond)
 			assert.Equal(t, agentsv1alpha1.SandboxUpgradingReasonSucceeded, cond.Reason)

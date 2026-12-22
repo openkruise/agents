@@ -31,6 +31,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -69,6 +70,64 @@ func TestSandboxEventHandler_Update(t *testing.T) {
 	item, _ := q.Get()
 	assert.Equal(t, types.NamespacedName{Namespace: "ns-update", Name: "sbx-update"}, item.NamespacedName)
 	q.Done(item)
+}
+
+func TestSandboxEventHandler_ReclaimPriority(t *testing.T) {
+	q := priorityqueue.New[reconcile.Request]("")
+	defer q.ShutDown()
+	h := &SandboxEventHandler{}
+	box := pausedReclaimSandbox()
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(box)}
+	// A normal enqueue from For(Sandbox) must not mask the first wake.
+	h.Create(t.Context(), event.CreateEvent{Object: reclaimTestSandbox("bulk")}, q)
+	q.Add(req)
+	h.Update(t.Context(), event.UpdateEvent{ObjectNew: box}, q)
+	item, priority, _ := q.GetWithPriority()
+	q.Done(item)
+	require.Equal(t, req, item)
+	require.Positive(t, priority)
+	require.Equal(t, 1, q.Len())
+	item, priority, _ = q.GetWithPriority()
+	q.Done(item)
+	require.Equal(t, "bulk", item.Name)
+	require.Zero(t, priority)
+
+	for _, tc := range []struct {
+		name     string
+		phase    agentsv1alpha1.SandboxPhase
+		reason   string
+		pending  agentsv1alpha1.SandboxConditionType
+		wantHigh bool
+	}{
+		{"initial retry", agentsv1alpha1.SandboxResuming, agentsv1alpha1.SandboxResumeReasonCreatePod, "", true},
+		{"adopting", agentsv1alpha1.SandboxResuming, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, "", true},
+		{"no stock", agentsv1alpha1.SandboxResuming, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, "", false},
+		{"cold start", agentsv1alpha1.SandboxResuming, agentsv1alpha1.SandboxResumeReasonReclaimColdStart, "", false},
+		{"batch upgrade", agentsv1alpha1.SandboxUpgrading, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, "", false},
+		{"initializing", agentsv1alpha1.SandboxRunning, agentsv1alpha1.SandboxResumeReasonReclaimDrift, agentsv1alpha1.RuntimeInitialized, true},
+		{"post resume", agentsv1alpha1.SandboxRunning, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, agentsv1alpha1.SandboxConditionPostResumeHook, true},
+		{"cold initialization", agentsv1alpha1.SandboxRunning, agentsv1alpha1.SandboxResumeReasonResumePod, agentsv1alpha1.RuntimeInitialized, false},
+		{"delivered", agentsv1alpha1.SandboxRunning, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resumed := metav1.Condition{Type: string(agentsv1alpha1.SandboxConditionResumed), Status: metav1.ConditionFalse, Reason: tc.reason}
+			if tc.phase == agentsv1alpha1.SandboxRunning {
+				resumed.Status = metav1.ConditionTrue
+			}
+			sb := box.DeepCopy()
+			sb.Status.Phase = tc.phase
+			sb.Status.Conditions = []metav1.Condition{resumed}
+			if tc.pending != "" {
+				sb.Status.Conditions = append(sb.Status.Conditions, metav1.Condition{Type: string(tc.pending), Status: metav1.ConditionFalse, Reason: "Pending"})
+			}
+			h.Create(t.Context(), event.CreateEvent{Object: sb}, q)
+			require.Equal(t, 1, q.Len())
+			key, got, _ := q.GetWithPriority()
+			q.Done(key)
+			assert.Equal(t, req, key)
+			assert.Equal(t, tc.wantHigh, got > 0)
+		})
+	}
 }
 
 func TestSandboxEventHandler_Delete(t *testing.T) {

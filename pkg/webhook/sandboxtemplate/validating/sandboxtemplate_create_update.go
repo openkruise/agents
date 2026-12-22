@@ -72,10 +72,17 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 			return admission.Errored(http.StatusBadRequest, err)
 		}
 		errs = validateManagedUpdate(old, obj)
+		// Ordinary templates skip full validation on update, but changes to
+		// their spec must obey the same Reclaim rules as creation.
+		ordinary := !sandboxtemplate.IsBuildVersion(old)
+		specChanged := req.SubResource != "status" && !equality.Semantic.DeepEqual(old.Spec, obj.Spec)
+		if ordinary && specChanged {
+			errs = append(errs, validateTemplateReclaim(obj.Spec, field.NewPath("spec"))...)
+		}
 		if len(errs) > 0 {
 			return admission.Errored(http.StatusUnprocessableEntity, errs.ToAggregate())
 		}
-		if !sandboxtemplate.IsBuildVersion(old) || req.SubResource == "status" || sandboxtemplate.IsSubmitted(old) || equality.Semantic.DeepEqual(old.Spec, obj.Spec) {
+		if ordinary || !specChanged || sandboxtemplate.IsSubmitted(old) {
 			return admission.Allowed("")
 		}
 	}
@@ -289,15 +296,18 @@ func validateLabelsAndAnnotations(metadata metav1.ObjectMeta, fldPath *field.Pat
 	return errList
 }
 
+// A template used to create Sandboxes directly must satisfy the same
+// Reclaim constraints as a SandboxSet.
+func validateTemplateReclaim(spec agentsv1alpha1.SandboxTemplateSpec, fldPath *field.Path) field.ErrorList {
+	return webhookutils.ValidateReclaimPauseStrategy(spec.PauseStrategy,
+		len(spec.VolumeClaimTemplates), spec.Template, spec.PersistentContents, fldPath)
+}
+
 func validateSandboxTemplateSpec(spec agentsv1alpha1.SandboxTemplateSpec, fldPath *field.Path) field.ErrorList {
 	var errList field.ErrorList
 	errList = append(errList, autopause.ValidateProbes(spec.Probes, fldPath.Child("probes"))...)
 	errList = append(errList, autopause.ValidateAutoPausePolicy(spec.AutoPausePolicy, spec.Probes, fldPath.Child("autoPausePolicy"))...)
-	// A template that creates Sandboxes directly must satisfy the same Reclaim
-	// combinations the SandboxSet webhook rejects; otherwise only the
-	// controller's cold-start degradation would catch them.
-	errList = append(errList, webhookutils.ValidateReclaimPauseStrategy(spec.PauseStrategy,
-		len(spec.VolumeClaimTemplates), spec.Template, spec.PersistentContents, fldPath)...)
+	errList = append(errList, validateTemplateReclaim(spec, fldPath)...)
 	if spec.Template == nil {
 		return append(errList, field.Required(fldPath.Child("template"), "template is required"))
 	}
