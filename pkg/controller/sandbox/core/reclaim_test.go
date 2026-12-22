@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 
@@ -41,62 +40,13 @@ import (
 	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
+	testutils "github.com/openkruise/agents/test/utils"
 )
 
 func reclaimTestClient(t *testing.T, objects ...client.Object) client.WithWatch {
 	t.Helper()
 	return fake.NewClientBuilder().WithScheme(testScheme(t)).
 		WithStatusSubresource(&agentsv1alpha1.Sandbox{}).WithObjects(objects...).Build()
-}
-
-func reclaimBox() *agentsv1alpha1.Sandbox {
-	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-		Name: "my-box", Namespace: "default", UID: "box-uid",
-		Labels: map[string]string{agentsv1alpha1.LabelSandboxPool: "pool-a"},
-	}}
-	box.Spec.PauseStrategy = &agentsv1alpha1.PauseStrategy{Type: agentsv1alpha1.PauseStrategyReclaim}
-	box.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-		Containers: []corev1.Container{{Name: "main", Image: "busybox"}},
-	}}
-	box.Status.Phase = agentsv1alpha1.SandboxResuming
-	box.Status.UpdateRevision, _ = revision.HashPodTemplate(box.Spec.Template)
-	box.Status.Conditions = []metav1.Condition{{
-		Type: string(agentsv1alpha1.SandboxConditionResumed), Status: metav1.ConditionFalse,
-		Reason: agentsv1alpha1.SandboxResumeReasonCreatePod, LastTransitionTime: metav1.Now(),
-	}}
-	return box
-}
-
-// Keep all three names distinct so every test exercises the recorded Pod binding.
-func reclaimObjects() (box, donor *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
-	box = reclaimBox()
-	box.Spec.Runtimes = []agentsv1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
-	pool := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool-a", UID: "sbs-uid"}}
-	donor = &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-		Name: "donor", Namespace: box.Namespace, UID: "donor-uid", CreationTimestamp: metav1.Now(),
-		Labels:          map[string]string{agentsv1alpha1.LabelSandboxPool: pool.Name},
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, agentsv1alpha1.SandboxSetControllerKind)},
-	}}
-	donor.Spec.Runtimes = slices.Clone(box.Spec.Runtimes)
-	donor.Spec.Template = box.Spec.Template.DeepCopy()
-	donor.Status.Phase = agentsv1alpha1.SandboxRunning
-	donor.Status.UpdateRevision = box.Status.UpdateRevision
-	donor.Status.Conditions = []metav1.Condition{{
-		Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue,
-		Reason: "Ready", LastTransitionTime: metav1.Now(),
-	}}
-	pod = &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "donor-pod", Namespace: box.Namespace, UID: "donor-pod-uid",
-			Labels:          map[string]string{agentsv1alpha1.PodLabelTemplateHash: box.Status.UpdateRevision},
-			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(donor, sandboxControllerKind)},
-		},
-		Spec: *box.Spec.Template.Spec.DeepCopy(),
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.9",
-			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
-	}
-	donor.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodIP: pod.Status.PodIP, PodUID: pod.UID}
-	return box, donor, pod
 }
 
 func reclaimIdleProbe(cmd string) []agentsv1alpha1.Probe {
@@ -120,7 +70,7 @@ func lockReclaimDonor(box, donor *agentsv1alpha1.Sandbox) {
 func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 	t.Run("recovers the transferred pod before deleting the donor", func(t *testing.T) {
 		ctx := t.Context()
-		box, donor, pod := reclaimObjects()
+		box, donor, pod := testutils.NewReclaimHandoff()
 		box.Generation = 1
 		box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate}
 		box.Spec.Template.Labels = map[string]string{agentsv1alpha1.AnnotationOwner: "user-a", agentsv1alpha1.LabelAllowInternetAccess: "false"}
@@ -299,6 +249,11 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), adoptedPod))
 	})
 
+	malformed := func(marker string) func(*agentsv1alpha1.Sandbox) {
+		return func(box *agentsv1alpha1.Sandbox) {
+			metav1.SetMetaDataAnnotation(&box.ObjectMeta, agentsv1alpha1.AnnotationReclaimAdoptedFrom, marker)
+		}
+	}
 	removePool := func(box *agentsv1alpha1.Sandbox) {
 		delete(box.Labels, agentsv1alpha1.LabelSandboxPool)
 	}
@@ -312,6 +267,10 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		wantErr   error
 		wantEvent string
 	}{
+		{name: "bare donor name", setup: malformed("donor"), wantEvent: agentsv1alpha1.SandboxResumeReasonReclaimFailed},
+		{name: "malformed marker", setup: malformed(`{"donorName":`), wantEvent: agentsv1alpha1.SandboxResumeReasonReclaimFailed},
+		{name: "missing identities", setup: malformed(`{"donorName":"donor"}`), wantEvent: agentsv1alpha1.SandboxResumeReasonReclaimFailed},
+		{name: "missing donor name", setup: malformed(`{"donorUID":"donor-uid","podName":"warm-pod","podUID":"pod-uid"}`), wantEvent: agentsv1alpha1.SandboxResumeReasonReclaimFailed},
 		{name: "no origin pool falls back immediately", setup: removePool, wantEvent: agentsv1alpha1.SandboxResumeReasonReclaimNoStock},
 		{name: "releases the saved donor when the pool label is removed", setup: removePool, retry: true},
 		{name: "missing approver leaves the donor available", setup: requireApprover, wantErr: externalhook.ErrMisconfigured},
@@ -337,7 +296,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			box, donor, pod := reclaimObjects()
+			box, donor, pod := testutils.NewReclaimHandoff()
 			if tt.retry {
 				seedReclaimAdoption(t, box, donor, pod)
 				lockReclaimDonor(box, donor)
@@ -358,7 +317,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 
 	t.Run("a competing donor lock wins over a saved marker", func(t *testing.T) {
 		ctx := t.Context()
-		box, donor, pod := reclaimObjects()
+		box, donor, pod := testutils.NewReclaimHandoff()
 		seedReclaimAdoption(t, box, donor, pod)
 		utils.LockSandbox(donor, "competing-lock", "competing-owner")
 		cli := reclaimTestClient(t, box, donor, pod)
@@ -377,7 +336,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 	})
 
 	t.Run("releases the saved donor when Pod disappeared", func(t *testing.T) {
-		box, donor, pod := reclaimObjects()
+		box, donor, pod := testutils.NewReclaimHandoff()
 		seedReclaimAdoption(t, box, donor, pod)
 		lockReclaimDonor(box, donor)
 		cli := reclaimTestClient(t, box, donor)
@@ -392,7 +351,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 
 	t.Run("keeps a new donor with a reused name", func(t *testing.T) {
 		ctx := t.Context()
-		box, donor, pod := reclaimObjects()
+		box, donor, pod := testutils.NewReclaimHandoff()
 		seedReclaimAdoption(t, box, donor, pod)
 		pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}
 		box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
@@ -465,7 +424,7 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
-			box, donor, pod := reclaimObjects()
+			box, donor, pod := testutils.NewReclaimHandoff()
 			if tt.stage != "" {
 				seedReclaimAdoption(t, box, donor, pod)
 			}
@@ -578,7 +537,7 @@ func TestReclaimDonorEligibility(t *testing.T) {
 	for _, injected := range []bool{false, true} {
 		t.Run(fmt.Sprintf("inline delivery with virtual Pod probe injected=%t", injected), func(t *testing.T) {
 			ctx := t.Context()
-			receiver, donor, pod := reclaimObjects()
+			receiver, donor, pod := testutils.NewReclaimHandoff()
 			probes("vk", "", "check-idle")(receiver, donor, pod)
 			if injected {
 				pod.Annotations = map[string]string{agentsv1alpha1.AnnotationPodProbe: buildPodProbeAnnotation(donor, pod)}
@@ -640,7 +599,7 @@ func TestReclaimDonorEligibility(t *testing.T) {
 		for _, stage := range []string{"fresh", "marked", "locked"} {
 			t.Run(tt.name+"/"+stage, func(t *testing.T) {
 				ctx := t.Context()
-				box, donor, pod := reclaimObjects()
+				box, donor, pod := testutils.NewReclaimHandoff()
 				tt.setup(box, donor, pod)
 				if stage != "fresh" {
 					seedReclaimAdoption(t, box, donor, pod)
@@ -711,7 +670,7 @@ func TestReleaseStaleReclaimDonorLock(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
-			receiver, donor, pod := reclaimObjects()
+			receiver, donor, pod := testutils.NewReclaimHandoff()
 			lockReclaimDonor(receiver, donor)
 			seedReclaimAdoption(t, receiver, donor, pod)
 			originalAnnotations := donor.DeepCopy().Annotations
@@ -781,28 +740,6 @@ func TestReleaseStaleReclaimDonorLock(t *testing.T) {
 			} else if tt.wantEvent {
 				require.Contains(t, recordedReclaimEvents(rec), "released reclaim lock")
 			}
-		})
-	}
-}
-
-func TestReclaimControl_AdoptPooledPod_DiscardsMalformedMarker(t *testing.T) {
-	for _, marker := range []string{
-		"donor", `{"donorName":`, `{"donorName":"donor"}`,
-		`{"donorUID":"donor-uid","podName":"donor-pod","podUID":"pod-uid"}`,
-	} {
-		t.Run(marker, func(t *testing.T) {
-			box := reclaimBox()
-			metav1.SetMetaDataAnnotation(&box.ObjectMeta, agentsv1alpha1.AnnotationReclaimAdoptedFrom, marker)
-			cli := reclaimTestClient(t, box)
-			rec := record.NewFakeRecorder(10)
-			control := NewReclaimControl(cli, rec)
-			handled, err := control.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
-			require.NoError(t, err)
-			require.False(t, handled)
-			stored := &agentsv1alpha1.Sandbox{}
-			require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(box), stored))
-			require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
-			require.Contains(t, recordedReclaimEvents(rec), agentsv1alpha1.SandboxResumeReasonReclaimFailed)
 		})
 	}
 }

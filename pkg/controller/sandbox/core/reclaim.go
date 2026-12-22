@@ -43,6 +43,8 @@ import (
 	"github.com/openkruise/agents/pkg/utils"
 )
 
+const reclaimPodReadyTimeout = 15 * time.Second
+
 // ReclaimControl adopts a warm Pod from the Sandbox's original SandboxSet.
 // The donor Pod keeps its name, so consumers resolve it through PodNameFor.
 type ReclaimControl struct {
@@ -77,7 +79,7 @@ func (args *EnsureFuncArgs) AdvanceReclaim(receiver *agentsv1alpha1.Sandbox) boo
 	if args.Pod == nil {
 		binding := receiver.Status.PodInfo
 		marker := receiver.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]
-		if !isDirectReclaimResume(receiver, &receiver.Status) || marker == "" ||
+		if !isDirectReclaimResume(receiver, &receiver.Status) ||
 			marker != args.Box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] ||
 			binding.Name != h.Pod.Name || binding.PodUID != h.Pod.UID || !utils.IsPodOwnedBySandbox(h.Pod, receiver) {
 			return false
@@ -94,10 +96,8 @@ func (args *EnsureFuncArgs) AdvanceReclaim(receiver *agentsv1alpha1.Sandbox) boo
 	return true
 }
 
-// AdoptPooledPod returns true while processing a handoff. With no candidate
-// it returns false so the caller can create a Pod in this reconcile.
-// Persist the marker, lock the donor, transfer the Pod and publish its binding.
-// Delete the donor and remove the marker only after the binding is durable.
+// AdoptPooledPod handles a saved transfer first. If no donor is available,
+// return false so the caller can cold-start in this reconcile.
 func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs) (bool, error) {
 	receiver, newStatus := args.Box, args.NewStatus
 	if marker := receiver.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]; marker != "" {
@@ -113,8 +113,7 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 		return false, nil
 	}
 
-	pool := receiver.Labels[agentsv1alpha1.LabelSandboxPool]
-	if pool == "" {
+	if receiver.Labels[agentsv1alpha1.LabelSandboxPool] == "" {
 		r.recorder.Eventf(receiver, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
 			"no pool configured for reclaim")
 		return false, nil
@@ -129,13 +128,13 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 		return r.markAdoptingFrom(ctx, result.Donor, receiver, result.Pod)
 	}
 	result, err := claimengine.PickForReclaim(ctx, opts, &r.pickCache, r.Client)
-	if errors.Is(err, claimengine.ErrNoReclaimCandidate) {
+	switch {
+	case errors.Is(err, claimengine.ErrNoReclaimCandidate):
 		const message = "no usable donor in the pool, creating a Pod instead"
 		setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, message)
 		r.recorder.Event(receiver, corev1.EventTypeNormal, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, message)
 		return false, nil
-	}
-	if err != nil {
+	case err != nil:
 		return false, err
 	}
 	logReclaimHandoff(ctx, "Locked Reclaim donor", receiver, result.Donor.Name, podInfoFor(result.Pod))
@@ -311,8 +310,20 @@ func (r *ReclaimControl) recordAdoption(receiver *agentsv1alpha1.Sandbox, status
 		reason = agentsv1alpha1.SandboxResumeReasonReclaimDrift
 		message = fmt.Sprintf("adopted pod %s from a different pool revision", pod.Name)
 	}
+	// Start the readiness window with this binding. SetSandboxCondition
+	// otherwise keeps the timestamp of an earlier Resumed=False attempt.
+	utils.RemoveSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed))
 	setReclaimResumeCondition(status, reason, message)
 	r.recorder.Eventf(receiver, corev1.EventTypeNormal, reason, "%s", message)
+}
+
+// ReclaimReadyDeadline returns the persisted binding's deadline only while
+// the adopted Pod is waiting for readiness. A ready Pod always wins.
+func ReclaimReadyDeadline(pod *corev1.Pod, resumed *metav1.Condition) time.Time {
+	if !isReclaimAdoptionCondition(resumed) || resumed.Status != metav1.ConditionFalse || pod == nil || podIsReady(pod) {
+		return time.Time{}
+	}
+	return resumed.LastTransitionTime.Add(reclaimPodReadyTimeout)
 }
 
 func (r *ReclaimControl) removeAdoptedPod(ctx context.Context, receiver *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
@@ -328,11 +339,9 @@ func (r *ReclaimControl) fallbackToColdStart(args EnsureFuncArgs, message string
 }
 
 func decodeAdoptionMarker(marker string) (reclaimAdoption, bool) {
-	var adoption reclaimAdoption
-	if err := json.Unmarshal([]byte(marker), &adoption); err != nil {
-		return reclaimAdoption{}, false
-	}
-	return adoption, adoption.DonorName != "" && adoption.DonorUID != "" && adoption.PodName != "" && adoption.PodUID != ""
+	var a reclaimAdoption
+	err := json.Unmarshal([]byte(marker), &a)
+	return a, err == nil && a.DonorName != "" && a.DonorUID != "" && a.PodName != "" && a.PodUID != ""
 }
 
 func (r *ReclaimControl) resumeAdoption(ctx context.Context, args EnsureFuncArgs, marker string) (bool, error) {
@@ -361,11 +370,9 @@ func (r *ReclaimControl) resumeAdoption(ctx context.Context, args EnsureFuncArgs
 		return r.recoverBinding(ctx, args, donor, pod, changed)
 	}
 	if !owned && !stopping && !changed && donor != nil {
-		ok, err := r.revalidateAndLockDonor(ctx, args, donor, pod)
-		if err != nil {
+		if ok, err := r.revalidateAndLockDonor(ctx, args, donor, pod); err != nil {
 			return false, err
-		}
-		if ok {
+		} else if ok {
 			return r.adoptDonorPod(ctx, args, donor, pod)
 		}
 	}
@@ -459,7 +466,7 @@ func (r *ReclaimControl) revalidateAndLockDonor(ctx context.Context, args Ensure
 	if donor.Annotations[agentsv1alpha1.AnnotationLock] != "" {
 		return holdsReclaimLock(donor, receiver), nil
 	}
-	if err := claimengine.LockReclaimDonor(ctx, r.Client, donor, string(receiver.UID), receiver.Name); err != nil {
+	if err := claimengine.LockReclaimDonor(ctx, r.Client, donor, receiver); err != nil {
 		return false, err
 	}
 	logReclaimHandoff(ctx, "Locked Reclaim donor", receiver, donor.Name, podInfoFor(pod))

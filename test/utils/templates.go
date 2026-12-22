@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
@@ -124,4 +125,49 @@ func NewInitRecorder(t *testing.T, onInit func(context.Context) int) (url string
 		defer mu.Unlock()
 		return slices.Clone(received)
 	}
+}
+
+// NewReclaimHandoff builds a resuming receiver and a compatible donor.
+// The three distinct names make accidental lookups by Sandbox name visible.
+func NewReclaimHandoff() (receiver, donor *api.Sandbox, pod *corev1.Pod) {
+	pool := &api.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool-a", Namespace: "default", UID: "pool-uid"}}
+	receiver = &api.Sandbox{ObjectMeta: metav1.ObjectMeta{
+		Name: "receiver", Namespace: pool.Namespace, UID: "receiver-uid",
+		Labels: map[string]string{api.LabelSandboxPool: pool.Name},
+	}}
+	receiver.Spec.PauseStrategy = &api.PauseStrategy{Type: api.PauseStrategyReclaim}
+	receiver.Spec.Runtimes = []api.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
+	receiver.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "main", Image: "busybox"}},
+	}}
+	receiver.Status.Phase = api.SandboxResuming
+	receiver.Status.UpdateRevision, _ = revision.HashPodTemplate(receiver.Spec.Template)
+	receiver.Status.Conditions = []metav1.Condition{{
+		Type: string(api.SandboxConditionResumed), Status: metav1.ConditionFalse, Reason: api.SandboxResumeReasonCreatePod,
+	}}
+
+	donor = &api.Sandbox{ObjectMeta: metav1.ObjectMeta{
+		Name: "donor", Namespace: pool.Namespace, UID: "donor-uid", CreationTimestamp: metav1.Now(),
+		Labels:          maps.Clone(receiver.Labels),
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, api.SandboxSetControllerKind)},
+	}}
+	donor.Spec.Runtimes = slices.Clone(receiver.Spec.Runtimes)
+	donor.Spec.Template = receiver.Spec.Template.DeepCopy()
+	donor.Status.Phase = api.SandboxRunning
+	donor.Status.UpdateRevision = receiver.Status.UpdateRevision
+	donor.Status.Conditions = []metav1.Condition{{
+		Type: string(api.SandboxConditionReady), Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now(),
+	}}
+	pod = &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "warm-pod", Namespace: pool.Namespace, UID: "pod-uid",
+			Labels:          map[string]string{api.PodLabelTemplateHash: donor.Status.UpdateRevision},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(donor, api.SandboxControllerKind)},
+		},
+		Spec: *donor.Spec.Template.Spec.DeepCopy(),
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.9",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+	}
+	donor.Status.PodInfo = api.PodInfo{Name: pod.Name, PodIP: pod.Status.PodIP, PodUID: pod.UID}
+	return receiver, donor, pod
 }

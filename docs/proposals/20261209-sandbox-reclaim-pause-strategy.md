@@ -18,37 +18,42 @@ see-also:
 
 ## Summary
 
-Use `spec.pauseStrategy.type: Reclaim` on a Sandbox or SandboxSet to reduce
-wake latency. Pausing deletes the Pod. A direct wake can reuse a running Pod
-from the same pool, avoiding scheduling, image pulls and container startup.
+Set `spec.pauseStrategy.type: Reclaim` to wake a Sandbox with an existing
+Pod from its SandboxSet. Pause runs PrePause and deletes the Pod as Stop
+does. Once the Pod disappears, the controller reports `ReclaimPauseSucceed`.
+There is no extra CSI unmount signal.
 
-The paused Sandbox (receiver) keeps its identity, policies and CSI mounts.
-The selected pool member (donor) supplies the Pod and its template, including
-the image, resources, environment and command. **Warm adoption replaces
-previous Pod template overrides**, except for the receiver's owner and
-internet-access labels. It also uses the donor's writable filesystem, memory
-and IP. Use `Stop` to keep the original template or `Hibernate` for checkpoint
-restore. Existing strategies remain unchanged.
+The paused Sandbox (receiver) keeps its identity, policies and CSI configuration.
+The pool member (donor) supplies its running Pod, memory, writable filesystem
+and IP. **The donor's template replaces the receiver's template overrides**,
+including image, resources, environment and command. The receiver keeps its
+owner and internet-access labels. Stop and Hibernate retain their existing behavior.
 
 ## Proposal
 
-### Admission rules
+### Admission and selection
 
-SandboxSet, SandboxTemplate and SessionService webhooks reject Reclaim with PVCs,
-`persistentContents` containing `memory` or `ip`, or a `hibernateStrategy`.
-SandboxSpec and PauseStrategy CEL rules also reject incompatible state and
-hibernation settings. CEL cannot inspect the untyped `volumeClaimTemplates`.
-For a template reference, check PVCs on creation, reference changes and
-when enabling Reclaim. The SandboxSet controller checks the resolved template
-again before rollout and creation, reporting PVC conflicts on the pool.
-Cold creation through Claim uses the same check. Resume also checks storage
-to cover direct Sandbox edits.
+SandboxSet, SandboxTemplate and SessionService webhooks reject PVCs, memory or
+IP persistence and hibernation options with Reclaim. CEL enforces the state and
+hibernation rules but cannot inspect the untyped `volumeClaimTemplates` field.
+SandboxSet admission checks referenced templates for PVCs on create, reference
+change or enabling Reclaim. Rollout and creation recheck the resolved template
+and report incompatibilities on the pool. Claim also checks before cold creation.
 
-### Pause and resume
+Direct and ingress wakes use the existing Claim lock and compete for available
+members of the same namespace and `agents.kruise.io/sandbox-pool`. Quota,
+autoscaling and recycle behavior stay unchanged. During rollout either revision
+is eligible under any upgrade policy. SandboxUpdateOps still wakes the previous
+template first and applies the requested patch through the upgrade lifecycle.
 
-Pause runs the usual PrePause hook and the `Stop` deletion path. Once the
-Pod is gone, the controller reports `Paused=True` with `ReclaimPauseSucceed`.
-Reclaim sends no additional CSI unmount signal.
+Selection and recovery require an available, unclaimed donor with a running,
+Ready Pod it owns. The Pod must have no deletion timestamp and match the donor's
+observed revision. Check both templates and the Pod for PVCs. Runtimes and TLS
+ports must match. Preserve approval requirements and verify probe targets.
+Probe changes require Claim's dynamic update support. Virtual nodes read probes
+at creation.
+
+### Transfer and delivery
 
 ```mermaid
 flowchart TD
@@ -62,63 +67,41 @@ flowchart TD
     F --> I[Clean up donor and check Pod readiness]
     I -->|Ready| K[Persist Resumed and increment reclaimCount]
     K --> G[Initialize and restore mounts]
-    I -->|Binding or template changed| J[Persist cold fallback and remove the adopted Pod]
+    I -->|Binding changed, incompatible Pod or readiness timeout| J[Persist cold fallback and remove the adopted Pod]
     J --> E
     E --> G
     G --> H[Run PostResume and publish readiness]
 ```
 
-The `agents.kruise.io/sandbox-pool` label names the original SandboxSet in
-the same namespace. Select an available, unclaimed, unlocked member. During
-a rollout, old and new versions can coexist. Initial selection and recovery
-both check the following conditions.
+A direct wake can complete in one reconcile using the API server's write responses.
 
-- Before transfer, the donor must own a running, Ready Pod with no deletion
-  timestamp. Its hash must match the donor's observed template revision.
-  Reject PVCs on either the donor template or the live Pod.
-- Matching runtimes and TLS ports. If the donor requires external approval,
-  the receiver must also require it. A missing approver blocks adoption.
-- Valid probe targets. Changing probes requires the same dynamic update
-  support as Claim. Virtual nodes read probes only at Pod creation.
+1. Use Claim's pick cache and recheck the selected Pod. Save the donor and Pod
+   names and UIDs plus the receiver generation in `agents.kruise.io/reclaim-adopted-from`.
+2. Lock the donor with the receiver UID and record its name in
+   `agents.kruise.io/reclaim-donor-of`. Transfer Pod ownership, identity labels,
+   access settings and template hash in one metadata patch. Keep the Pod spec intact.
+3. Update the receiver template and immutable hash. Save `status.updateRevision`
+   and `status.podInfo` together before deleting the locked donor with orphan
+   propagation and UID/version preconditions. Clear the transfer marker.
+4. When the Pod is Ready, set `Resumed=True` and increment `status.reclaimCount`
+   once in a version-checked write. A conflict leaves the receiver in `Resuming`.
+   A cold start never increments the count.
 
-A missing pool label, a receiver PVC or `ErrNoReclaimCandidate` starts cold
-creation in the same reconcile. The controller does not wait for replenishment.
-API errors and cancellation propagate to the caller. A saved transfer takes
-precedence over a new selection, even after a long retry delay.
+If the bound Pod loses readiness, requeue for 15 seconds after the binding
+timestamp saved with `Resumed=False`. Retries keep this deadline. A Ready Pod
+proceeds immediately, even on a late check. Otherwise, at expiry persist
+`ReclaimColdStart` before deleting the bound Pod by UID and creating a replacement.
 
-Direct wakes use the same rules for all upgrade policies. SandboxUpdateOps
-first creates a Pod from the previous template so its upgrade hooks can run.
-It applies the requested patch in phase two.
+Both paths then initialize the runtime, wait for required approval, issue
+credentials, restore mounts from `e2b.agents.kruise.io/csi-volume-config` and run
+PostResume before publishing Ready. These steps have no Reclaim deadline. Idle
+time in the pool does not count toward auto-pause.
 
-### Transfer and recovery
+### Recovery
 
-1. Select a candidate through the claim engine's pick cache and recheck the
-   selected Pod. On the receiver, write `agents.kruise.io/reclaim-adopted-from`
-   with donor and Pod names, UIDs and the receiver generation.
-2. Lock the donor with the receiver UID and record the receiver name in
-   `agents.kruise.io/reclaim-donor-of`. The version-checked update arbitrates
-   concurrent claims and resumes.
-3. Copy the donor's `spec.template` and retain the receiver's owner and
-   internet-access labels. In one optimistic metadata patch, transfer the
-   Pod controller reference and stamp the receiver identity, access labels
-   and resulting Pod template hash. The Pod spec stays unchanged.
-4. Patch the receiver's `spec.template` and immutable hash with a resource
-   version check. Publish `status.updateRevision` and `status.podInfo` together.
-   Only after this write succeeds, delete the locked donor with orphan
-   propagation and UID/version preconditions, then clear the marker.
-
-A direct wake can reach Ready in one reconcile. After binding, the controller
-uses the locked donor, transferred Pod and receiver returned by the API server
-to finish cleanup and confirm resume. After persisting `Resumed=True` and
-`reclaimCount`, it can run initialization and PostResume immediately. Each new
-reconcile waits for the cache to observe the receiver and Pod versions written
-during transfer. An owner change enqueues the receiver even if the Pod template
-hash stays the same.
-
-A failed write, a new receiver generation, pause or deletion stops inline
-progress. Retries resolve the recorded identities again. Pod readiness and
-hook retries follow the existing resume rules. Cold starts and upgrades keep
-their existing scheduling.
+A failed write, new generation, pause or deletion interrupts inline progress.
+Retries wait for cached receiver and Pod versions to catch up and resolve saved
+identities before selecting again. API errors and cancellation propagate.
 
 | State observed after interruption | Recovery |
 | --- | --- |
@@ -131,49 +114,29 @@ their existing scheduling.
 | Receiver pauses again or starts deleting | Release an untransferred donor or remove the transferred Pod. Keep an outstanding marker until that Pod disappears. |
 | Malformed marker | Emit a warning and discard the marker. |
 
-Receiver events do not enqueue the donor. A donor with a matching marker
-rechecks the lock after one minute. If the receiver disappears or
-moves on, the donor cleans up its own lock. Both cleanup paths verify the
-Pod resource version before unlocking. A conflict preserves the lock for
-retry. A missing, terminating or transferred Pod causes the controller to
-retire the donor so a stale Ready condition cannot allow another claim.
+The donor rechecks a matching lock after one minute because receiver events
+do not enqueue it. If the receiver disappears or moves on, verify the Pod's
+resource version before unlocking. Retry conflicts with the lock intact.
+Retire donors whose Pod is missing, terminating or transferred.
 
-### The name binding
+### Pod identity and observability
 
-An adopted Pod keeps its name. Consumers use [`PodNameFor`](https://github.com/openkruise/agents/pull/1356)
-to resolve `status.podInfo.name`, defaulting to the Sandbox name. Pod events
-follow the controller owner reference. If another live Sandbox owns the
-default Pod name, the controller verifies its UID and records
-`sbx-<sandbox UID>` before creating a Pod. Retries keep that name. A previous
-generation of the same Sandbox still waits for garbage collection.
-
-### Delivery and observability
-
-Reclaim leaves the container running. Later upgrades use the refreshed
-template as their baseline. When the bound Pod is Ready, a version-checked
-status write sets `Resumed=True` and increments `status.reclaimCount` once.
-A conflict leaves the receiver in `Resuming` for revalidation. A cold start
-never increments the count.
-
-Both paths restore runtime settings, wait for any required approval, issue
-credentials and remount storage from the receiver's
-`e2b.agents.kruise.io/csi-volume-config` annotation. PostResume runs before
-Sandbox Ready. Time idle in the pool does not count toward auto-pause.
+An adopted Pod keeps its name. [PodNameFor](https://github.com/openkruise/agents/pull/1356)
+uses `status.podInfo.name` with the Sandbox name as the default. Owner changes
+enqueue the receiver even if the template hash stays the same. If another live
+Sandbox owns the default name, verify its UID and persist `sbx-<sandbox UID>`
+across retries. A prior generation of the same Sandbox still waits for GC.
 
 | Condition or event reason | Meaning |
 | --- | --- |
 | `ReclaimAdopt` / `ReclaimDrift` | Adopted the same / a different template revision. |
-| `ReclaimNoStock` | No usable donor or no pool. Cold creation starts immediately. |
-| `ReclaimColdStart` | Binding or template changed. Persist the decision before deleting the adopted Pod by UID and skip further picks. |
-| `ReclaimFailed` | Incompatible storage, missing approval configuration or a terminal Pod. |
+| `ReclaimNoStock` | No pool or eligible donor. Start cold creation in the same reconcile. |
+| `ReclaimColdStart` | Binding changed, Pod is incompatible or readiness timed out. Skip further pool picks. |
+| `ReclaimFailed` | Receiver PVCs cause immediate cold creation. Missing approval configuration blocks adoption. A terminal Pod ends resume. |
 
 The controller logs each successful donor lock, Pod ownership transfer and
 receiver binding write with `pool`, `receiver`, `donor`, `pod` and `podUID`.
 The binding log follows the successful status patch.
-
-Direct and ingress wakes compete with ordinary claims for available replicas.
-The controller uses the same claim lock for both triggers. It does not repeat
-claim quota checks or change pool autoscaling and recycle behavior.
 
 ## Compatibility and rollback
 
@@ -199,8 +162,8 @@ kubectl get sandbox -A -o json \
 
 - Unit and admission tests cover strategy defaults, PVC restrictions,
   compatibility, selection errors, competing locks, single-reconcile delivery
-  with a stale cache, interrupted transfers, name reuse, idle timing and
-  immediate cold fallback. Verify CRD installation with envtest.
+  with a stale cache, interrupted transfers, name reuse, idle timing,
+  readiness recovery, timeout and immediate cold fallback. Verify CRD installation with envtest.
 - E2E cases cover pool rollouts, first adoption, marker recovery, PostResume
   on the same container, replenishment, inventory shortages, Pod protection
   and later upgrades.

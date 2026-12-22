@@ -184,9 +184,9 @@ func isReclaimAdoptionCondition(cond *metav1.Condition) bool {
 		cond.Reason == agentsv1alpha1.SandboxResumeReasonReclaimDrift)
 }
 
-// UpdateStatusIfPodCompleted records the outcome of a terminal Pod.
+// UpdateStatusIfPodCompleted records the outcome of an observed, non-terminating Pod.
 func UpdateStatusIfPodCompleted(pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) bool {
-	if pod == nil || !pod.DeletionTimestamp.IsZero() {
+	if !pod.DeletionTimestamp.IsZero() {
 		return false
 	}
 	switch pod.Status.Phase {
