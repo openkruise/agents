@@ -10,6 +10,10 @@ on:
         required: true
         type: string
 
+# Declare default permissions as read only.
+permissions:
+  contents: read
+
 env:
   GO_VERSION: '1.26.12'
   KIND_CLUSTER_NAME: 'ci-testing'
