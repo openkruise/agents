@@ -18,10 +18,9 @@ package agentidentity
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -34,229 +33,171 @@ import (
 	"github.com/openkruise/agents/pkg/agentidentity/credential"
 	"github.com/openkruise/agents/pkg/identity/authzcode"
 	"github.com/openkruise/agents/pkg/identity/delegation"
+	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 )
 
 const (
-	loginCookiePrefix    = "__Host-kruise-oidc-"
-	githubCookiePrefix   = "__Host-kruise-github-"
 	githubCallbackIssuer = "https://github.com/login/oauth"
+	maxGitHubCodeSize    = 1024
+	maxCompletionSize    = 6144
 )
 
-func (s *resourceService) startBrowser(w http.ResponseWriter, r *http.Request) {
-	if !browserHeaders(w, r) {
-		return
-	}
-	query, err := browserQuery(r, "launch")
-	if err != nil || !validOAuthState(query.Get("launch")) {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	now := time.Now()
-	launch := authzcode.State(query.Get("launch"))
-	pending, err := s.sessions.FindPendingByLaunch(r.Context(), launch, now)
-	if err != nil {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	if _, err := s.sessionAccess(r.Context(), pending); err != nil {
-		browserResult(w, http.StatusForbidden)
-		return
-	}
-	if pending.BrowserDigest != "" {
-		proof := readBrowserProof(r, githubCookiePrefix+pending.Key.StateDigest)
-		if !authzcode.StateDigest(pending.BrowserDigest).Matches(proof) {
-			browserResult(w, http.StatusForbidden)
-			return
-		}
-		browserRedirect(w, pending.AuthorizationURL)
-		return
-	}
-	idp := s.browser[pending.UserIssuer]
-	if idp == nil {
-		browserResult(w, http.StatusServiceUnavailable)
-		return
-	}
-	doc, err := idp.discover(r.Context())
-	if err != nil {
-		browserResult(w, http.StatusServiceUnavailable)
-		return
-	}
-	state, digest, err := authzcode.NewState()
-	if err != nil {
-		browserResult(w, http.StatusServiceUnavailable)
-		return
-	}
-	proof, proofDigest, err := authzcode.NewState()
-	if err != nil {
-		browserResult(w, http.StatusServiceUnavailable)
-		return
-	}
-	nonce, _, err := authzcode.NewState()
-	if err != nil {
-		browserResult(w, http.StatusServiceUnavailable)
-		return
-	}
-	verifier, _, err := authzcode.NewVerifier()
-	if err != nil {
-		browserResult(w, http.StatusServiceUnavailable)
-		return
-	}
-	login := &delegation.Session{
-		Key:           delegation.SessionKey{Namespace: pending.Key.Namespace, StateDigest: string(digest)},
-		AgentIdentity: pending.AgentIdentity, CredentialProvider: pending.CredentialProvider, ProviderUID: pending.ProviderUID,
-		UserIssuer: pending.UserIssuer, UserSubject: pending.UserSubject, CreatedAt: now, ExpiresAt: pending.ExpiresAt,
-		ProviderConfig: idp.browserFingerprint(doc), ParentLaunch: string(launch), LoginNonce: string(nonce),
-		BrowserDigest: string(proofDigest), Verifier: string(verifier),
-	}
-	if err := s.sessions.Create(r.Context(), login); err != nil {
-		browserResult(w, http.StatusServiceUnavailable)
-		return
-	}
-	setBrowserCookie(w, loginCookiePrefix+string(digest), proof, login.ExpiresAt)
-	browserRedirect(w, idp.oauth(doc).AuthCodeURL(string(state), oauth2.S256ChallengeOption(string(verifier)), oauth2.SetAuthURLParam("nonce", string(nonce))))
+var errInvalidCallbackQuery = errors.New("invalid OAuth callback query")
+
+type githubCompletion struct {
+	Code      string    `json:"code"`
+	Version   string    `json:"version"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
-func (s *resourceService) browserCallback(w http.ResponseWriter, r *http.Request) {
-	if !browserHeaders(w, r) {
-		return
-	}
-	query, err := browserQuery(r, "code", "state", "error", "error_description", "iss", "session_state")
-	if err != nil || !validCallbackQuery(query) {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	digest := string(authzcode.State(query.Get("state")).Digest())
-	cookie := loginCookiePrefix + digest
-	proof := readBrowserProof(r, cookie)
-	if proof == "" {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
-	defer cancel()
-	key, err := s.sessions.ResolveStateDigest(ctx, digest)
-	if err != nil || key.Slot != "" {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	login, err := s.sessions.Get(ctx, key)
-	if err != nil || login.ParentLaunch == "" || login.LoginNonce == "" || !authzcode.StateDigest(login.BrowserDigest).Matches(proof) {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	if supplied := query.Get("iss"); supplied != "" && supplied != login.UserIssuer {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	idp := s.browser[login.UserIssuer]
-	if idp == nil {
-		browserResult(w, http.StatusServiceUnavailable)
-		return
-	}
-	pending, err := s.sessions.FindPendingByLaunch(ctx, authzcode.State(login.ParentLaunch), time.Now())
-	if err != nil || pending.UserIssuer != login.UserIssuer || pending.UserSubject != login.UserSubject {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	if _, err := s.sessionAccess(ctx, pending); err != nil {
-		browserResult(w, http.StatusForbidden)
-		return
-	}
-	claimed, err := s.sessions.BeginExchange(ctx, key, time.Now())
-	if err != nil {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	setBrowserCookie(w, cookie, "", time.Time{})
-	outcome := delegation.StatusFailed
-	defer func() { s.finishBrowser(r.Context(), w.Header().Get("X-Request-ID"), claimed, outcome) }()
-	if query.Get("error") != "" {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	doc, err := idp.discover(ctx)
-	if err != nil || idp.browserFingerprint(doc) != claimed.ProviderConfig {
-		browserResult(w, http.StatusServiceUnavailable)
-		return
-	}
-	subject, err := idp.verifyCode(ctx, doc, query.Get("code"), authzcode.Verifier(claimed.Verifier), claimed.LoginNonce)
-	if err != nil || subject != pending.UserSubject {
-		browserResult(w, http.StatusForbidden)
-		return
-	}
-	if _, err := s.sessionAccess(ctx, pending); err != nil {
-		browserResult(w, http.StatusForbidden)
-		return
-	}
-	githubProof, _, err := authzcode.NewState()
-	if err != nil {
-		browserResult(w, http.StatusServiceUnavailable)
-		return
-	}
-	bound, err := s.sessions.BindBrowser(ctx, pending.Key, pending.Version, githubProof, time.Now())
-	if err != nil {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	outcome = delegation.StatusCompleted
-	setBrowserCookie(w, githubCookiePrefix+bound.Key.StateDigest, githubProof, bound.ExpiresAt)
-	browserRedirect(w, bound.AuthorizationURL)
+func (s *resourceService) completionContext(principalID, digest string) []string {
+	return []string{"github-authorization-completion-v1", s.publicURL, s.completionURL, principalID, digest}
 }
 
 func (s *resourceService) githubCallback(w http.ResponseWriter, r *http.Request) {
-	if !browserHeaders(w, r) {
+	setRequestID(w)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		browserResult(w, http.StatusMethodNotAllowed)
 		return
 	}
 	query, err := browserQuery(r, "code", "state", "error", "error_description", "iss")
-	if err != nil || !validCallbackQuery(query) || (query.Has("iss") && query.Get("iss") != githubCallbackIssuer) {
+	if err != nil || !validCallbackQuery(query) || (query.Has("iss") && query.Get("iss") != githubCallbackIssuer) || query.Has("error") {
 		browserResult(w, http.StatusBadRequest)
 		return
 	}
 	digest := string(authzcode.State(query.Get("state")).Digest())
-	cookie := githubCookiePrefix + digest
-	proof := readBrowserProof(r, cookie)
-	if proof == "" {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	pending, err := s.pendingGitHubCallback(ctx, digest)
+	if err != nil {
 		browserResult(w, http.StatusBadRequest)
+		return
+	}
+	if _, err := s.sessionAccess(ctx, pending); err != nil {
+		browserResult(w, http.StatusForbidden)
+		return
+	}
+	now := time.Now()
+	if pending.Expired(now) {
+		browserResult(w, http.StatusBadRequest)
+		return
+	}
+	expires := now.Add(time.Minute)
+	if pending.ExpiresAt.Before(expires) {
+		expires = pending.ExpiresAt
+	}
+	payload, err := json.Marshal(githubCompletion{Code: query.Get("code"), Version: pending.Version, ExpiresAt: expires})
+	if err != nil {
+		browserResult(w, http.StatusServiceUnavailable)
+		return
+	}
+	sealed, err := s.completionKeys.Seal(payload, s.completionContext(pending.PrincipalID, digest)...)
+	if err != nil {
+		browserResult(w, http.StatusServiceUnavailable)
+		return
+	}
+	completion := base64.RawURLEncoding.EncodeToString(sealed)
+	if len(completion) > maxCompletionSize {
+		browserResult(w, http.StatusBadRequest)
+		return
+	}
+	// The destination is validated at startup, never supplied by the caller.
+	params := url.Values{"state": {query.Get("state")}, "completion": {completion}}
+	w.Header().Set("Location", s.completionURL+"?"+params.Encode())
+	w.WriteHeader(http.StatusSeeOther)
+}
+
+func (s *resourceService) pendingGitHubCallback(ctx context.Context, digest string) (*delegation.Session, error) {
+	if s.completionURL == "" || s.completionKeys == nil {
+		return nil, errAuthorizationCompletionNotConfigured
+	}
+	key, err := s.sessions.ResolveStateDigest(ctx, digest)
+	if err != nil || key.Slot == "" {
+		return nil, delegation.ErrNotPending
+	}
+	pending, err := s.sessions.Get(ctx, key)
+	if err != nil || pending.Status != delegation.StatusPending || pending.Expired(time.Now()) ||
+		pending.PrincipalID == "" || pending.CompletionURL != s.completionURL {
+		return nil, delegation.ErrNotPending
+	}
+	return pending, nil
+}
+
+func (s *resourceService) completeAuthorization(w http.ResponseWriter, r *http.Request) {
+	id := setRequestID(w)
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	raw, err := requestBearerToken(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "missing or malformed bearer token")
+		return
+	}
+	principal, err := s.issuer.VerifyPrincipalToken(raw)
+	if err != nil || !time.Now().Before(principal.ExpiresAt) {
+		writeError(w, http.StatusUnauthorized, "invalid or expired principal token")
+		return
+	}
+	var req identityapi.CompleteResourceOAuth2AuthorizationRequest
+	if err := decodeJSONRequest(w, r, 8<<10, map[string]any{"state": &req.State, "completion": &req.Completion}); err != nil ||
+		!validOAuthState(string(req.State)) || req.Completion == "" || len(req.Completion) > maxCompletionSize || s.completionKeys == nil {
+		writeError(w, http.StatusBadRequest, "invalid authorization completion")
+		return
+	}
+	digest := string(authzcode.State(req.State).Digest())
+	sealed, err := base64.RawURLEncoding.Strict().DecodeString(string(req.Completion))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid authorization completion")
+		return
+	}
+	payload, err := s.completionKeys.Open(sealed, s.completionContext(principal.ID, digest)...)
+	var completion githubCompletion
+	if err != nil || json.Unmarshal(payload, &completion) != nil || completion.Code == "" || len(completion.Code) > maxGitHubCodeSize ||
+		completion.Version == "" || !time.Now().Before(completion.ExpiresAt) {
+		writeError(w, http.StatusBadRequest, "invalid authorization completion")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	key, err := s.sessions.ResolveStateDigest(ctx, digest)
-	if err != nil || key.Slot == "" {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	pending, err := s.sessions.Get(ctx, key)
-	if err != nil || pending.Expired(time.Now()) || !authzcode.StateDigest(pending.BrowserDigest).Matches(proof) {
-		browserResult(w, http.StatusBadRequest)
+	pending, err := s.pendingGitHubCallback(ctx, digest)
+	if err != nil || pending.Version != completion.Version || pending.PrincipalID != principal.ID ||
+		pending.UserIssuer != principal.UserIssuer || pending.UserSubject != principal.UserSubject ||
+		pending.Key.Namespace != principal.Agent.Namespace || pending.AgentIdentity != principal.Agent.AgentIdentityName || pending.SandboxUID != principal.Agent.SandboxUID {
+		writeError(w, http.StatusBadRequest, "invalid authorization completion")
 		return
 	}
 	access, err := s.sessionAccess(ctx, pending)
 	if err != nil {
-		browserResult(w, http.StatusForbidden)
+		writeResourceError(w, err)
 		return
 	}
-	claimed, err := s.sessions.BeginBoundExchange(ctx, key, pending.Version, proof, time.Now())
+	now := time.Now()
+	if !now.Before(completion.ExpiresAt) || !now.Before(principal.ExpiresAt) {
+		writeError(w, http.StatusBadRequest, "invalid authorization completion")
+		return
+	}
+	claimed, err := s.sessions.BeginCompletionExchange(ctx, pending.Key, pending.Version, s.completionURL, now)
 	if err != nil {
-		browserResult(w, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid authorization completion")
 		return
 	}
-	setBrowserCookie(w, cookie, "", time.Time{})
-	requestID := w.Header().Get("X-Request-ID")
 	outcome := delegation.StatusFailed
-	defer func() { s.finishBrowser(r.Context(), requestID, claimed, outcome) }()
-	if query.Get("error") != "" {
-		browserResult(w, http.StatusBadRequest)
-		return
-	}
-	if stage, err := s.completeGitHub(ctx, claimed, access, query.Get("code")); err != nil {
-		klog.InfoS("[DEBUG-github-delegation] GitHub authorization failed", "requestID", requestID, "stage", stage, "reason", githubAuthorizationFailureReason(err))
-		browserResult(w, http.StatusServiceUnavailable)
+	defer func() { s.finishAuthorization(r.Context(), id, claimed, outcome) }()
+	if stage, err := s.completeGitHub(ctx, claimed, access, completion.Code); err != nil {
+		klog.InfoS("GitHub authorization failed", "requestID", id, "stage", stage, "reason", githubAuthorizationFailureReason(err))
+		writeError(w, http.StatusServiceUnavailable, "GitHub authorization could not be completed")
 		return
 	}
 	outcome = delegation.StatusCompleted
-	browserResult(w, http.StatusOK)
+	writeJSONResponse(w, http.StatusOK, identityapi.CompleteResourceOAuth2AuthorizationResponse{RequestID: id})
 }
 
 func (s *resourceService) completeGitHub(ctx context.Context, session *delegation.Session, access resourceAccess, code string) (string, error) {
@@ -346,70 +287,43 @@ func (s *resourceService) sessionAccess(ctx context.Context, session *delegation
 	return access, nil
 }
 
-func (s *resourceService) finishBrowser(ctx context.Context, requestID string, session *delegation.Session, outcome delegation.SessionStatus) {
+func (s *resourceService) finishAuthorization(ctx context.Context, requestID string, session *delegation.Session, outcome delegation.SessionStatus) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	for {
 		err := s.sessions.Finish(ctx, session, outcome)
 		if !errors.Is(err, delegation.ErrConflict) {
-			klog.InfoS("Browser authorization ended", "requestID", requestID, "result", outcome, "cleaned", err == nil)
+			klog.InfoS("GitHub authorization ended", "requestID", requestID, "result", outcome, "cleaned", err == nil)
 			return
 		}
 		select {
 		case <-ctx.Done():
-			klog.InfoS("Browser authorization ended", "requestID", requestID, "result", outcome, "cleaned", false)
+			klog.InfoS("GitHub authorization ended", "requestID", requestID, "result", outcome, "cleaned", false)
 			return
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
 }
 
-func (c *browserClient) browserFingerprint(doc browserDiscovery) string {
-	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%q/%q/%q/%q/%q/%q", c.issuer, c.config.ClientID, c.config.RedirectURL, doc.AuthURL, doc.TokenURL, doc.JWKSURI)))
-}
-
-func browserHeaders(w http.ResponseWriter, r *http.Request) bool {
-	setRequestID(w)
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		browserResult(w, http.StatusMethodNotAllowed)
-		return false
-	}
-	return true
-}
-
 func browserResult(w http.ResponseWriter, status int) {
-	message := "Authorization could not be completed. Return to the application."
-	if status == http.StatusOK {
-		message = "Authorization completed. Return to the application."
-	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(status)
-	if _, err := w.Write([]byte(message)); err != nil {
+	if _, err := w.Write([]byte("Authorization could not be completed. Return to the application.")); err != nil {
 		klog.V(4).InfoS("Browser response could not be written", "requestID", w.Header().Get("X-Request-ID"))
 	}
 }
 
-func browserRedirect(w http.ResponseWriter, location string) {
-	w.Header().Set("Location", location)
-	w.WriteHeader(http.StatusSeeOther)
-}
-
 func browserQuery(r *http.Request, allowed ...string) (url.Values, error) {
 	if len(r.URL.RawQuery) > 8<<10 {
-		return nil, errBrowserIdentity
+		return nil, errInvalidCallbackQuery
 	}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		return nil, errBrowserIdentity
+		return nil, errInvalidCallbackQuery
 	}
 	for key, values := range query {
 		if !slices.Contains(allowed, key) || len(values) != 1 || values[0] == "" {
-			return nil, errBrowserIdentity
+			return nil, errInvalidCallbackQuery
 		}
 	}
 	return query, nil
@@ -425,22 +339,5 @@ func validOAuthState(value string) bool {
 
 func validCallbackQuery(query url.Values) bool {
 	return validOAuthState(query.Get("state")) && (query.Has("code") != query.Has("error")) &&
-		(!query.Has("error_description") || query.Has("error"))
-}
-
-func readBrowserProof(r *http.Request, name string) authzcode.State {
-	cookies := r.CookiesNamed(name)
-	if len(cookies) != 1 || !validOAuthState(cookies[0].Value) {
-		return ""
-	}
-	return authzcode.State(cookies[0].Value)
-}
-
-func setBrowserCookie(w http.ResponseWriter, name string, value authzcode.State, expires time.Time) {
-	cookie := &http.Cookie{Name: name, Value: string(value), Expires: expires.UTC(), Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode}
-	if value == "" {
-		cookie.Expires = time.Unix(1, 0).UTC()
-		cookie.MaxAge = -1
-	}
-	http.SetCookie(w, cookie)
+		len(query.Get("code")) <= maxGitHubCodeSize && (!query.Has("error_description") || query.Has("error"))
 }

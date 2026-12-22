@@ -48,12 +48,14 @@ spec:
             # - --controlplane-tls-cert-file=/etc/agent-identity/control-plane/tls.crt
             # - --controlplane-tls-key-file=/etc/agent-identity/control-plane/tls.key
             # - --controlplane-client-ca-file=/etc/agent-identity/control-plane/client-ca.crt
-            # GitHub delegation needs isolated key files and a browser client
-            # configuration for each trusted Keycloak issuer. Configure the
-            # browser redirect as https://identity.example.com/oauth2/browser-callback.
+            # GitHub delegation needs isolated key files and the application's
+            # fixed HTTPS completion URL. The GitHub OAuth App callback remains
+            # https://identity.example.com/oauth2/callback.
             # Each keyring has an "active" file beside one file per key ID.
             # - --credential-storage-namespace=agent-identity-credentials
             # - --encryption-key-dir=/etc/agent-identity/encryption
+            # - --authorization-completion-url=https://chat.example.com/github/authorization-complete
+            # Optional for private OIDC discovery and JWKS, not for the GitHub browser flow.
             # - --browser-oidc-config-file=/etc/agent-identity/browser/clients.json
             # ExchangePrincipalToken is opt-in on a key set of its own, laid
             # out the same way. It seals the user's identity inside every

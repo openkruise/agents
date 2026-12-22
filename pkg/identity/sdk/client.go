@@ -164,6 +164,7 @@ type pendingAuthorization struct {
 	key       principalKey
 	digest    [sha256.Size]byte
 	expiresAt time.Time
+	state     [sha256.Size]byte
 	request   identityapi.GetResourceOAuth2TokenRequest
 }
 
@@ -237,6 +238,10 @@ func (c *Client) GetResourceOAuth2Token(ctx context.Context, provider string, sc
 				result.pending = &pendingAuthorization{
 					key: key, digest: sha256.Sum256([]byte(principal)), expiresAt: *result.ExpiresAt,
 					request: identityapi.GetResourceOAuth2TokenRequest{CredentialProviderName: provider, RequestedScopes: slices.Clone(scopes)},
+				}
+				u, _ := url.Parse(string(result.AuthorizationURL)) // getResource already validated the URL.
+				if q, err := url.ParseQuery(u.RawQuery); err == nil && len(q["state"]) == 1 && q.Get("state") != "" {
+					result.pending.state = sha256.Sum256([]byte(q.Get("state")))
 				}
 			}
 			return result, nil
@@ -312,6 +317,55 @@ func (c *Client) principal(ctx context.Context, key principalKey, idToken, agent
 	}
 }
 
+// CompleteResourceOAuth2Authorization submits a browser continuation from the
+// application's backend. Keep required server-side and use the same authenticated
+// session and SDK client that started the request. Completion never mints a token.
+func (c *Client) CompleteResourceOAuth2Authorization(ctx context.Context, required *ResourceResult, state, completion identityapi.Sensitive) error {
+	if required == nil || required.Kind != AuthorizationRequired || !required.pending.matchesSession(ctx) {
+		return errors.New("completion requires the original authorization result and user session")
+	}
+	pending := required.pending
+	if state == "" || sha256.Sum256([]byte(state)) != pending.state || completion == "" || len(completion) > 6144 {
+		return errors.New("invalid authorization completion")
+	}
+	ctx, cancel := context.WithDeadline(ctx, pending.expiresAt)
+	defer cancel()
+	if err := waitContextError(ctx, pending.expiresAt); err != nil {
+		return err
+	}
+	principal, err := c.originalPrincipal(pending)
+	if err != nil {
+		return err
+	}
+	var reply identityapi.CompleteResourceOAuth2AuthorizationResponse
+	if err := c.post(ctx, identityapi.CompleteResourceOAuth2AuthorizationPath, principal,
+		identityapi.CompleteResourceOAuth2AuthorizationRequest{State: state, Completion: completion}, &reply); err != nil {
+		return err
+	}
+	if reply.RequestID == "" {
+		return errors.New("identity service returned an invalid completion result")
+	}
+	return nil
+}
+
+func (p *pendingAuthorization) matchesSession(ctx context.Context) bool {
+	session, ok := ctx.Value(userSessionKey{}).(UserSession)
+	return p != nil && ok && p.key.session == sha256.Sum256([]byte(session.ID)) && p.key.user == sha256.Sum256([]byte(session.IDToken))
+}
+
+func (c *Client) originalPrincipal(p *pendingAuthorization) (identityapi.Sensitive, error) {
+	c.mu.Lock()
+	var cached identityapi.ExchangePrincipalTokenResponse
+	if record := c.cache[p.key]; record != nil {
+		cached = *record
+	}
+	c.mu.Unlock()
+	if cached.PrincipalToken == "" || !cached.ExpiresAt.After(time.Now()) || sha256.Sum256([]byte(cached.PrincipalToken)) != p.digest {
+		return "", errors.New("original Principal Token is unavailable; start a new resource request")
+	}
+	return cached.PrincipalToken, nil
+}
+
 // WaitForResourceOAuth2Token polls with the same Principal Token that created
 // required. Use the original result, session, provider and scopes. If the
 // principal is no longer available, start a new request explicitly.
@@ -329,9 +383,7 @@ func (c *Client) WaitForResourceOAuth2Token(ctx context.Context, provider string
 	if err := waitContextError(ctx, deadline); err != nil {
 		return nil, err
 	}
-	session, ok := ctx.Value(userSessionKey{}).(UserSession)
-	if pending == nil || !ok || pending.key.session != sha256.Sum256([]byte(session.ID)) ||
-		pending.key.user != sha256.Sum256([]byte(session.IDToken)) || provider != pending.request.CredentialProviderName ||
+	if !pending.matchesSession(ctx) || provider != pending.request.CredentialProviderName ||
 		!slices.Equal(scopes, pending.request.RequestedScopes) {
 		return nil, errors.New("wait requires the original authorization result, user session, provider and scopes")
 	}
@@ -347,17 +399,11 @@ func (c *Client) WaitForResourceOAuth2Token(ctx context.Context, provider string
 		if err := waitContextError(ctx, deadline); err != nil {
 			return nil, err
 		}
-		c.mu.Lock()
-		var cached identityapi.ExchangePrincipalTokenResponse
-		if record := c.cache[pending.key]; record != nil {
-			cached = *record
+		principal, err := c.originalPrincipal(pending)
+		if err != nil {
+			return nil, err
 		}
-		c.mu.Unlock()
-		if cached.PrincipalToken == "" || !cached.ExpiresAt.After(time.Now()) ||
-			sha256.Sum256([]byte(cached.PrincipalToken)) != pending.digest {
-			return nil, errors.New("original Principal Token is unavailable; start a new resource request")
-		}
-		result, err := c.getResource(ctx, cached.PrincipalToken, pending.request)
+		result, err := c.getResource(ctx, principal, pending.request)
 		if err == nil {
 			if result.Kind == TokenReady {
 				return result, nil

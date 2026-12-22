@@ -95,8 +95,10 @@ type IssuerConfig struct {
 	ControlPlaneTLSKeyFile   string
 	ControlPlaneClientCAFile string
 
-	// BrowserOIDCConfigFile and CredentialStorageNamespace enable GitHub 3LO.
-	BrowserOIDCConfigFile      string
+	// BrowserOIDCConfigFile supplies the private OIDC issuer network policy.
+	BrowserOIDCConfigFile string
+	// AuthorizationCompletionURL is the fixed HTTPS destination on the Agent application.
+	AuthorizationCompletionURL string
 	CredentialStorageNamespace string
 	CredentialKeyring          *aead.Keyring
 }
@@ -128,10 +130,10 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		cfg.ControlPlaneTLSCertFile == "" || cfg.ControlPlaneTLSKeyFile == "" || cfg.ControlPlaneClientCAFile == "") {
 		return nil, errors.New("control plane issuance requires a signing key, bind address, server certificate/key and client CA")
 	}
-	resources := cfg.BrowserOIDCConfigFile != "" || cfg.CredentialStorageNamespace != ""
-	if resources && (cfg.BrowserOIDCConfigFile == "" || cfg.CredentialStorageNamespace == "" ||
+	resources := cfg.AuthorizationCompletionURL != "" || cfg.CredentialStorageNamespace != ""
+	if resources && (cfg.AuthorizationCompletionURL == "" || cfg.CredentialStorageNamespace == "" ||
 		cfg.CredentialKeyring == nil || cfg.UserInfoKeyring == nil || cfg.SigningKeyFile == "") {
-		return nil, errors.New("GitHub delegation requires a browser OIDC configuration, storage namespace, credential keys and principal token issuance")
+		return nil, errors.New("GitHub delegation requires an application completion URL, storage namespace, credential keys and principal token issuance")
 	}
 	if cfg.SigningKeyFile == "" {
 		klog.InfoS("Token issuance is disabled: no signing key configured")
@@ -200,7 +202,12 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		if err != nil {
 			return nil, fmt.Errorf("configure resource delegation: %w", err)
 		}
-		exchange.browser = resource.browser
+	}
+	if exchange != nil && cfg.BrowserOIDCConfigFile != "" {
+		exchange.browser, err = loadOIDCVerificationClients(cfg.BrowserOIDCConfigFile)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var exchangeHandler http.Handler
 	if exchange != nil {
@@ -355,8 +362,7 @@ func issuerMux(issuer *jwtissuer.Issuer, exchange http.Handler, resources ...*re
 	if len(resources) != 0 && resources[0] != nil {
 		s := resources[0]
 		mux.HandleFunc(identityapi.GetResourceOAuth2TokenPath, s.getResource)
-		mux.HandleFunc(browserStartPath, s.startBrowser)
-		mux.HandleFunc(browserCallbackPath, s.browserCallback)
+		mux.HandleFunc(identityapi.CompleteResourceOAuth2AuthorizationPath, s.completeAuthorization)
 		mux.HandleFunc(securityv1alpha1.CallbackPath, s.githubCallback)
 	}
 	return mux, nil
@@ -368,9 +374,9 @@ func addResourceService(mgr ctrl.Manager, cfg IssuerConfig, issuer *jwtissuer.Is
 		return nil, errors.New("GitHub delegation requires an HTTPS origin as the public issuer URL")
 	}
 	origin := u.Scheme + "://" + u.Host
-	browser, err := loadBrowserClients(cfg.BrowserOIDCConfigFile, origin+browserCallbackPath)
-	if err != nil {
-		return nil, err
+	completion, err := parseOAuthURL(cfg.AuthorizationCompletionURL)
+	if err != nil || completion.Path == "" || completion.Path == "/" {
+		return nil, errors.New("authorization completion URL must be a fixed HTTPS application endpoint")
 	}
 	c := mgr.GetClient()
 	sessions, err := delegation.NewSecretSessionStore(c, cfg.CredentialKeyring, cfg.CredentialStorageNamespace)
@@ -384,7 +390,7 @@ func addResourceService(mgr ctrl.Manager, cfg IssuerConfig, issuer *jwtissuer.Is
 	github := oauthOutbound([]string{"github.com:443", "api.github.com:443"}, nil)
 	service := &resourceService{
 		reader: c, issuer: issuer, authorizer: authorization.New(c), sessions: sessions, delegations: records,
-		browser: browser, publicURL: origin, github: github, probes: make(map[[32]byte]githubProbe),
+		completionURL: completion.String(), completionKeys: cfg.CredentialKeyring, publicURL: origin, github: github, probes: make(map[[32]byte]githubProbe),
 		refresher: credential.NewGitHubRefresher(c, records, github),
 	}
 	providerChanged := make(chan struct{}, 1)

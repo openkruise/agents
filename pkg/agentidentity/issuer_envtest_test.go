@@ -125,7 +125,8 @@ func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
 	require(t, err)
 	port := freePort(t)
 	_, err = AddIssuer(mgr, IssuerConfig{IssuerURL: fmt.Sprintf("https://127.0.0.1:%d", port), SigningKeyFile: signing, TLSCertFile: cert, TLSKeyFile: key,
-		BindAddress: fmt.Sprintf("127.0.0.1:%d", port), UserInfoKeyring: keys, CredentialKeyring: keys, CredentialStorageNamespace: "credential-storage", BrowserOIDCConfigFile: browserFile})
+		BindAddress: fmt.Sprintf("127.0.0.1:%d", port), UserInfoKeyring: keys, CredentialKeyring: keys, CredentialStorageNamespace: "credential-storage", BrowserOIDCConfigFile: browserFile,
+		AuthorizationCompletionURL: "https://chat.example/github/authorization-complete"})
 	require(t, err)
 	managerCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)

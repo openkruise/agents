@@ -92,31 +92,22 @@ Browser               Agent App                 Keycloak             identity pr
    |                       |                         |                         |                      |
 11.|<-- URL / UI event ----|                         |                         |                      |
    |                       |                         |                         |                      |
-12.|-- Open /oauth2/start ----------------------------------------------------->|                      |
-   |<-- Redirect for Keycloak browser confirmation ---------------------------|                      |
-   |-- Confirm browser identity ------------------->|                         |                      |
-   |<-- Redirect to /oauth2/browser-callback --------|                         |                      |
-   |-- OIDC code, state and login cookie ------------------------------------->|                      |
-   |<-- GitHub redirect with a new browser-binding cookie --------------------|                      |
-   |--------------------------------------------------------------------------------------------->|
-   |                                 Sign in to GitHub and authorize                              |
-   |                       |                         |                         |                      |
+12.|-- Open GitHub authorization URL directly ----------------------------------------------------->|
+   |                                 Choose a GitHub account and authorize                           |
 13.|<================================ GitHub returns HTTP 302 ======================================|
-   | Location: https://identity.example.com/oauth2/callback?code=...&state=...                      |
-   |                       |                         |                         |                      |
-14.|-------------------------------------------------------------------------->|                      |
-   | Browser automatically sends GET callback(code, state)                    |                      |
-   |                       |                         |                         |                      |
-15.|                       |                         |                         |-- Exchange code ---->|
-   |                       |                         |                         |<-- GitHub Token ------|
-   |                       |                         |                         |                      |
-16.|<----------------------- HTTP 200: Authorization complete; close page -----|                      |
-   |                       |                         |                         |                      |
-17.|                       |---------------- Retry resource request ---------------->|                      |
+14.|-- GET /oauth2/callback (code, state) ------------------------------------->|                      |
+   |<-- HTTP 303 to fixed Agent App URL (state, encrypted completion) ---------|                      |
+15.|-- GET completion ---->|                         |                         |                      |
+   |                       | Verify original login session and turn            |                      |
+16.|                       |-- Complete authorization with original Principal >|                      |
+   |                       |                         |                         |-- Exchange code ---->|
+   |                       |                         |                         |<-- GitHub token(s) ---|
+   |                       |                         |                         | Encrypt and store   |
+17.|                       |---------------- Retry resource request --------->|                      |
    |                       |<--------------- TokenReady -----------------------|                      |
 ```
 
-The GitHub redirect and browser callback are separate HTTP actions. GitHub returns `302 + Location` to the browser, which then automatically sends a new `GET` request to the fixed callback endpoint. GitHub does not call the callback directly from its server. The callback only exchanges the code, persists the delegation, and returns an HTTP 200 result page. It does not redirect to or notify the Agent. Background retries independently observe the delegation state and remain invisible to the user.
+The GitHub redirect and browser callback are separate HTTP actions. The browser follows GitHub's redirect to the identity service, then follows the identity service's redirect to the fixed application completion URL. The application verifies the existing login session and submits the encrypted continuation from its backend. Only that backend request can trigger an exchange. Background retries observe the resulting delegation without another click or Keycloak round trip.
 
 ## 4. Identity and token model
 
@@ -373,8 +364,8 @@ Background retries must:
 A session stores at least:
 
 ```text
-state and launch digests, encrypted authorization and launch URLs
-PKCE verifier and browser proof digest
+state digest, encrypted GitHub authorization URL and application completion URL
+PKCE verifier
 namespace and Principal jti
 AgentIdentity name and UID
 Sandbox name and UID
@@ -393,21 +384,18 @@ https://identity.example.com/oauth2/callback
 
 The pending slot binds a single Principal issuance; the standing delegation uses the exact user issuer and subject instead of that issuance's `jti`. Both come from the verified Principal Token, never from callback parameters.
 
-The public authorization link opens `/oauth2/start`. The identity service uses its own Keycloak client and validates the returned code, state, nonce, PKCE, and login cookie at `/oauth2/browser-callback`. Its verified `iss` and `sub` must exactly match the original user; the Agent login client and the browser confirmation client must receive comparable subjects from Keycloak. It then binds the pending slot to a new browser proof before redirecting to GitHub. The GitHub callback requires its own high-entropy, short-lived state and its own Secure, HttpOnly, SameSite=Lax cookie. The server indexes state by digest; reusable URLs containing sensitive values are stored only in the encrypted payload.
+The authorization link opens GitHub directly. The user selects a GitHub account at authorization time; there is no prerequisite account mapping and no second Keycloak login. The identity service neither sets nor reads an authorization cookie. It indexes the high-entropy GitHub `state` by digest and stores the authorization URL and PKCE verifier in the encrypted session.
 
-Callback state machine:
+The GitHub callback validates the pending attempt and returns a `303` redirect to the exact HTTPS address in `--authorization-completion-url`. It sends `state` and a short-lived authenticated-encryption envelope, not the raw authorization code. The envelope binds the code and session version to the state digest, the original Principal issuance, and the completion destination. The application uses only its own existing login session to look up the pending result for the original turn. The backend submits the continuation with the original Principal Token; it must not mint a replacement token or look up a pending result in another session.
 
 ```text
-Pending
-  --Confirm OIDC user and bind browser--> Pending (bound)
-  --Validate GitHub state and cookie, then claim with CAS--> Exchanging
-  --Code exchange and encrypted persistence succeed--> Completed
-  --User denial or exchange failure--> Failed
+Pending -- public GitHub callback issues continuation --> Pending
+Pending -- authenticated completion claims with CAS --> Exchanging
+Exchanging -- exchange and encrypted persistence succeed --> Completed
+Exchanging -- exchange or persistence fails --> Failed
 ```
 
-Only an unexpired, browser-bound `Pending` session can transition to `Exchanging`. A replay must not call the GitHub token endpoint again. Before exchange and again before persisting credentials, the service rechecks workload, Agent permissions, Provider identity and configuration, scopes, and expiry.
-
-On success, the callback returns a short `200 OK` result page that states, "Authorization complete. This page can be closed." The page must not contain tokens, the Authorization Code, the original `state`, or internal errors. It does not accept a client-provided redirect destination and does not redirect to or notify the Agent application.
+Only an unexpired `Pending` session can transition to `Exchanging`. A rejected callback or completion does not redeem the code. Replays and concurrent completions must not call the GitHub token endpoint again. Before exchange and again before persisting credentials, the service rechecks workload, Agent permissions, Provider identity and configuration, scopes, and pending-session expiry.
 
 ### 6.5 Token refresh and invalidation
 
@@ -420,7 +408,7 @@ Every delegation read checks the state, scopes, and Access Token expiration:
 
 ## 7. Service API contract
 
-The token endpoints use HTTPS with `Content-Type: application/json`. Responses carry `request_id` and `X-Request-ID`; timestamps use UTC RFC 3339. The public listener serves discovery, JWKS, the two Agent token APIs, and the browser endpoints. The control-plane listener serves only `IssueAgentToken`.
+The token endpoints use HTTPS with `Content-Type: application/json`. Responses carry `request_id` and `X-Request-ID`; timestamps use UTC RFC 3339. The public listener serves discovery, JWKS, Principal exchange, resource lookup, the GitHub callback, and the backend completion endpoint. The control-plane listener serves only `IssueAgentToken`.
 
 ### 7.1 Sensitive fields
 
@@ -451,7 +439,7 @@ The server sets the Principal Token `aud` claim to `credential-provider`; caller
 A successful response contains `request_id` and exactly one of:
 
 - `ready`: `access_token`, `token_type`, `expires_at` (or `null` if GitHub supplied no expiry), and `granted_scopes`.
-- `authorization_required`: `authorization_url` on the identity service's public origin and `expires_at`.
+- `authorization_required`: `authorization_url` at `https://github.com/login/oauth/authorize` with state and S256 PKCE, and `expires_at`.
 
 If `requested_scopes` is omitted, the Provider's `defaultScopes` apply. Explicit scopes must be a subset, and the service will not return a token whose grants exceed the request.
 
@@ -462,7 +450,11 @@ GET /oauth2/callback?code=...&state=...
 GET /oauth2/callback?error=...&error_description=...&state=...
 ```
 
-GitHub's callback requires the browser-binding cookie established by `/oauth2/start` and `/oauth2/browser-callback`. It restores the session using `state`, claims it with CAS, exchanges the code, and persists the encrypted result. It does not accept namespace, Provider, Principal, Agent, or Sandbox query parameters.
+The callback accepts the optional GitHub issuer `iss` only if it is `https://github.com/login/oauth`. It neither expects a cookie nor exchanges the code. A successful response is `303 See Other` to the configured app completion URL with `state` and encrypted `completion`. A caller cannot supply a destination or namespace, Provider, Principal, Agent, or Sandbox parameters.
+
+#### CompleteResourceOAuth2Authorization
+
+`POST /oauth2/complete-resource-oauth2-authorization` is a backend request with JSON fields `state` and `completion`, and `Authorization: Bearer <original-principal-token>`. The app must verify the same authenticated session and pending turn before making this request. The service authenticates the envelope and atomically claims the session before exchanging the GitHub code. `200 OK` returns only `request_id`; the app obtains the Access Token through the original resource polling flow. Invalid, expired, or replayed continuations are rejected without exchanging the code.
 
 ### 7.6 Error semantics
 
@@ -511,7 +503,7 @@ Every read is still authorized against the current Principal Token and the lates
 
 The initial implementation persists OAuth sessions and user delegations in Kubernetes Secrets:
 
-- Sessions and delegations use separate Secrets with stable types and labels. Non-sensitive ownership annotations retain the exact Provider namespace, name, and immutable UID for cleanup, including names too long for a label. Browser login records retain the pending attempt's Provider UID.
+- Sessions and delegations use separate Secrets with stable types and labels. Non-sensitive ownership annotations retain the exact Provider namespace, name, and immutable UID for cleanup, including names too long for a label. Pending sessions retain the attempt's Provider UID.
 - Tokens, PKCE verifiers, and external account identifiers are encrypted with authenticated encryption with associated data (AEAD) before storage.
 - Distinct credential and Principal userinfo keyrings are loaded from protected files. Their keys must not be stored with the encrypted credential Secrets or mounted into Sandboxes.
 - Ciphertext records include `key_id`, nonce, algorithm, and schema version.
@@ -541,7 +533,7 @@ The implementation must satisfy these security requirements:
 5. Never write tokens, codes, complete `state` values, verifiers, or Client Secrets to logs, status, or events.
 6. Never return Refresh Tokens to Sandboxes.
 7. Isolate delegations by namespace, exact user issuer and subject recovered from `userinfo`, and AgentIdentity; require exact CredentialProvider authorization. Neither per-token `sub` nor `jti` is the standing delegation key.
-8. Obtain OIDC endpoints from trusted configuration. Agent ID Token discovery and JWKS, browser OIDC, and GitHub requests enforce HTTPS, destination validation, egress restrictions, and response size limits. A private Keycloak deployment requires its exact issuer and explicit `privateCIDRs` in the operator-managed `--browser-oidc-config-file`; its discovery and JWKS endpoints use the issuer's HTTPS host and port. The initial GitHub integration requires the fixed GitHub OAuth and API endpoints.
+8. Obtain OIDC endpoints from trusted configuration. Requests for OIDC discovery, JWKS, and GitHub endpoints enforce HTTPS, destination validation, egress restrictions, and response size limits. A private Keycloak deployment requires its exact issuer and explicit `privateCIDRs` in the operator-managed `--browser-oidc-config-file`; its discovery and JWKS endpoints use the issuer's HTTPS host and port. The initial GitHub integration requires the fixed GitHub OAuth and API endpoints.
 9. Use atomic state transitions and concurrency control for token storage updates.
 10. Generate audit records without sensitive values for all issuance, exchange, authorization, refresh, and invalidation operations.
 

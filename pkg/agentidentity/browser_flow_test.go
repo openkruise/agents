@@ -17,7 +17,9 @@ limitations under the License.
 package agentidentity
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,14 +27,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	jose "github.com/go-jose/go-jose/v4"
-	"github.com/go-jose/go-jose/v4/jwt"
-	"golang.org/x/oauth2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -44,14 +42,12 @@ import (
 	"github.com/openkruise/agents/pkg/identity/authzcode"
 	"github.com/openkruise/agents/pkg/identity/delegation"
 	"github.com/openkruise/agents/pkg/identity/identityapi"
-	"github.com/openkruise/agents/pkg/identity/oidc"
 )
 
-func TestBrowserDelegationRequiresMatchingUserAndSingleBoundCallback(t *testing.T) {
+func TestGitHubDelegationRequiresOriginalPrincipalAndSingleCompletion(t *testing.T) {
 	const origin = "https://issuer.example"
 	const callback = origin + securityv1alpha1.CallbackPath
-	const browserID = "identity-browser"
-	const kid = "browser-key"
+	const completionURL = "https://chat.example/github/authorization-complete"
 	const githubAccess = "fixture-github-access"
 	const githubRefresh = "fixture-github-refresh"
 	const githubCode = "fixture-github-code"
@@ -73,34 +69,13 @@ func TestBrowserDelegationRequiresMatchingUserAndSingleBoundCallback(t *testing.
 		},
 	})
 	storeKeys := userInfoKeyringForTest(t)
-
-	idpKey := mustIDTokenKey(t)
-	idpDoc := browserDiscovery{
-		Issuer: exchangeTestIDPIssuer, AuthURL: exchangeTestIDPIssuer + "/authorize",
-		TokenURL: exchangeTestIDPIssuer + "/token", JWKSURI: exchangeTestIDPIssuer + "/keys",
-	}
-	type codeResponse struct{ token, challenge string }
-	var codes sync.Map
-	var oidcExchanges, githubExchanges, githubProbeStatus atomic.Int32
+	var githubExchanges, githubProbeStatus atomic.Int32
 	var githubChallenge atomic.Value
 	var delayProbe atomic.Bool
 	probeStarted, releaseProbe := make(chan struct{}), make(chan struct{})
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Host + r.URL.Path {
-		case "idp.example.com" + oidc.WellKnownPath:
-			encodeBrowserFixture(t, w, idpDoc)
-		case "idp.example.com/keys":
-			encodeBrowserFixture(t, w, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{publicJWKFor(kid, idpKey.Public())}})
-		case "idp.example.com/token":
-			oidcExchanges.Add(1)
-			raw, ok := codes.Load(r.FormValue("code"))
-			if !ok || r.Method != http.MethodPost || r.FormValue("redirect_uri") != origin+browserCallbackPath ||
-				string(authzcode.Verifier(r.FormValue("code_verifier")).Challenge()) != raw.(codeResponse).challenge {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			encodeBrowserFixture(t, w, map[string]string{"access_token": "unused", "token_type": "Bearer", "id_token": raw.(codeResponse).token})
 		case "github.com/login/oauth/access_token":
 			githubExchanges.Add(1)
 			if r.Method != http.MethodPost || r.FormValue("code") != githubCode || r.FormValue("redirect_uri") != callback ||
@@ -149,40 +124,39 @@ func TestBrowserDelegationRequiresMatchingUserAndSingleBoundCallback(t *testing.
 	local, err := url.Parse(upstream.URL)
 	require(t, err)
 	outbound := &http.Client{Transport: browserFixtureTransport{local: local.Host, base: upstream.Client().Transport}}
-	resetProbes := make(map[http.Handler]func())
+	sessions, err := delegation.NewSecretSessionStore(kube, storeKeys, "storage")
+	require(t, err)
+	records, err := delegation.NewSecretDelegationStore(kube, storeKeys, "storage")
+	require(t, err)
+	services := make(map[http.Handler]*resourceService)
 	newReplica := func() http.Handler {
-		sessions, err := delegation.NewSecretSessionStore(kube, storeKeys, "storage")
-		require(t, err)
-		records, err := delegation.NewSecretDelegationStore(kube, storeKeys, "storage")
-		require(t, err)
-		keys := newJWKSCache()
-		keys.httpClient = outbound
 		svc := &resourceService{
 			reader: kube, issuer: fixture.issuer, authorizer: authorization.New(kube), sessions: sessions, delegations: records,
 			refresher: credential.NewGitHubRefresher(kube, records, outbound), publicURL: origin, github: outbound,
-			probes: make(map[[32]byte]githubProbe), browser: map[string]*browserClient{exchangeTestIDPIssuer: {
-				issuer: exchangeTestIDPIssuer, address: "idp.example.com:443", client: outbound, keys: keys,
-				config: &oauth2.Config{ClientID: browserID, ClientSecret: "fixture-secret", RedirectURL: origin + browserCallbackPath, Scopes: []string{"openid"}},
-			}},
+			probes: make(map[[32]byte]githubProbe), completionURL: completionURL, completionKeys: storeKeys,
 		}
 		mux, err := issuerMux(fixture.issuer, fixture.handler, svc)
 		require(t, err)
-		resetProbes[mux] = svc.clearProbes
+		services[mux] = svc
 		return mux
 	}
 	first, second := newReplica(), newReplica()
-	exchange := postExchange(first, "Bearer "+fixture.rawAgentToken, idTokenRequestBody(fixture))
-	if exchange.Code != http.StatusOK {
-		t.Fatalf("principal exchange: got HTTP %d", exchange.Code)
+	issuePrincipal := func() string {
+		exchange := postExchange(first, "Bearer "+fixture.rawAgentToken, idTokenRequestBody(fixture))
+		if exchange.Code != http.StatusOK {
+			t.Fatalf("principal exchange: got HTTP %d", exchange.Code)
+		}
+		var principal identityapi.ExchangePrincipalTokenResponse
+		require(t, json.Unmarshal(exchange.Body.Bytes(), &principal))
+		return string(principal.PrincipalToken)
 	}
-	var principal identityapi.ExchangePrincipalTokenResponse
-	require(t, json.Unmarshal(exchange.Body.Bytes(), &principal))
+	principal := issuePrincipal()
 	resource := func(replica http.Handler, scope string, want int) identityapi.GetResourceOAuth2TokenResponse {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodPost, identityapi.GetResourceOAuth2TokenPath,
 			strings.NewReader(`{"credential_provider_name":"github","requested_scopes":["`+scope+`"]}`))
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Authorization", "Bearer "+string(principal.PrincipalToken))
+		r.Header.Set("Authorization", "Bearer "+principal)
 		w := httptest.NewRecorder()
 		replica.ServeHTTP(w, r)
 		if w.Code != want {
@@ -202,123 +176,126 @@ func TestBrowserDelegationRequiresMatchingUserAndSingleBoundCallback(t *testing.
 	if pending.Ready != nil || pending.AuthorizationRequired == nil {
 		t.Fatal("expected an authorization link")
 	}
-	launch := string(pending.AuthorizationRequired.AuthorizationURL)
-	if !strings.HasPrefix(launch, origin+browserStartPath+"?") {
-		t.Fatal("authorization link did not lead to browser identity verification")
+	link := pending.AuthorizationRequired.AuthorizationURL
+	github, err := url.Parse(string(link))
+	require(t, err)
+	q := github.Query()
+	state := q.Get("state")
+	if github.Scheme != "https" || github.Host != "github.com" || github.Path != "/login/oauth/authorize" ||
+		q.Get("redirect_uri") != callback || !validOAuthState(state) || q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" {
+		t.Fatal("expected a direct GitHub authorization link with state and S256 PKCE")
 	}
+	githubChallenge.Store(q.Get("code_challenge"))
 	other := resource(second, "repo:status", http.StatusOK)
-	if other.AuthorizationRequired == nil || other.AuthorizationRequired.AuthorizationURL != pending.AuthorizationRequired.AuthorizationURL {
+	if other.AuthorizationRequired == nil || other.AuthorizationRequired.AuthorizationURL != link {
 		t.Fatal("same principal did not receive the same link on the second replica")
 	}
-
-	for _, tt := range []struct {
-		name, sub string
-		badNonce  bool
-		want      int
-	}{{"different user", "another-user", false, http.StatusForbidden}, {"different nonce", exchangeTestSubject, true, http.StatusForbidden},
-		{"matching user", exchangeTestSubject, false, http.StatusSeeOther}} {
-		t.Run(tt.name, func(t *testing.T) {
-			start := browserFixtureRequest(first, launch, nil)
-			location, cookie := browserFixtureRedirect(t, start, idpDoc.AuthURL)
-			q := location.Query()
-			nonce := q.Get("nonce")
-			if nonce == "" || q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" {
-				t.Fatal("browser login did not request nonce and S256 PKCE")
-			}
-			if tt.badNonce {
-				nonce = "not-the-login-nonce"
-			}
-			signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: idpKey}, (&jose.SignerOptions{}).WithHeader("kid", kid))
-			require(t, err)
-			now := time.Now()
-			raw, err := jwt.Signed(signer).Claims(struct {
-				jwt.Claims
-				Nonce string `json:"nonce"`
-			}{
-				Claims: jwt.Claims{
-					Issuer: exchangeTestIDPIssuer, Subject: tt.sub, Audience: jwt.Audience{browserID},
-					IssuedAt: jwt.NewNumericDate(now), Expiry: jwt.NewNumericDate(now.Add(time.Minute)),
-				},
-				Nonce: nonce,
-			}).Serialize()
-			require(t, err)
-			code := q.Get("state")
-			codes.Store(code, codeResponse{raw, q.Get("code_challenge")})
-			loginCallback := origin + browserCallbackPath + "?" + url.Values{"code": {code}, "state": {q.Get("state")}, "iss": {exchangeTestIDPIssuer}}.Encode()
-			if bad := browserFixtureRequest(second, loginCallback, nil); bad.Code != http.StatusBadRequest {
-				t.Fatalf("Keycloak callback without its cookie: got HTTP %d", bad.Code)
-			}
-			login := browserFixtureRequest(second, loginCallback, cookie)
-			if login.Code != tt.want {
-				t.Fatalf("Keycloak callback: got HTTP %d, want %d", login.Code, tt.want)
-			}
-			if tt.want != http.StatusSeeOther {
-				if login.Header().Get("Location") != "" || githubExchanges.Load() != 0 {
-					t.Fatal("unverified browser progressed toward GitHub")
-				}
-				return
-			}
-			github, proof := browserFixtureRedirect(t, login, "https://github.com/login/oauth/authorize")
-			if github.Query().Get("state") == q.Get("state") || github.Query().Get("code_challenge") == q.Get("code_challenge") || proof.Name == cookie.Name {
-				t.Fatal("OIDC and GitHub must have independent state, PKCE and cookies")
-			}
-			githubChallenge.Store(github.Query().Get("code_challenge"))
-			const issuer = "https://github.com/login/oauth"
-			callbackQuery := url.Values{"code": {githubCode}, "state": {github.Query().Get("state")}}
-			for _, tc := range []struct {
-				name   string
-				values []string
-			}{
-				{"unexpected issuer", []string{"https://other.example"}},
-				{"duplicate issuer", []string{issuer, issuer}},
-				{"empty issuer", []string{""}},
-			} {
-				callbackQuery["iss"] = tc.values
-				bad := browserFixtureRequest(first, callback+"?"+callbackQuery.Encode(), proof)
-				if bad.Code != http.StatusBadRequest || githubExchanges.Load() != 0 {
-					t.Fatalf("GitHub callback with %s: got HTTP %d; want HTTP 400 without code exchange", tc.name, bad.Code)
-				}
-			}
-			callbackQuery.Set("iss", issuer)
-			githubCallback := callback + "?" + callbackQuery.Encode()
-			wrong := *proof
-			wrong.Value = cookie.Value
-			for _, missingOrWrong := range []*http.Cookie{nil, &wrong} {
-				bad := browserFixtureRequest(first, githubCallback, missingOrWrong)
-				if bad.Code != http.StatusBadRequest || githubExchanges.Load() != 0 {
-					t.Fatal("GitHub callback without its browser proof must not redeem the code")
-				}
-			}
-			results := make(chan *httptest.ResponseRecorder, 2)
-			for _, replica := range []http.Handler{first, second} {
-				go func() { results <- browserFixtureRequest(replica, githubCallback, proof) }()
-			}
-			var success int
-			for range 2 {
-				result := <-results
-				switch result.Code {
-				case http.StatusOK:
-					success++
-				case http.StatusBadRequest:
-				default:
-					t.Errorf("unexpected GitHub callback HTTP %d", result.Code)
-				}
-				if result.Header().Get("Cache-Control") != "no-store" || result.Header().Get("Referrer-Policy") != "no-referrer" {
-					t.Error("callback did not set privacy headers")
-				}
-				for _, sensitive := range []string{githubCode, githubAccess, githubRefresh, github.Query().Get("state")} {
-					if strings.Contains(result.Body.String(), sensitive) {
-						t.Error("callback exposed OAuth material")
-					}
-				}
-			}
-			if success != 1 || githubExchanges.Load() != 1 {
-				t.Fatalf("callbacks succeeded %d times, exchanged %d times; want one of each", success, githubExchanges.Load())
+	for _, path := range []string{"/oauth2/start", "/oauth2/browser-callback"} {
+		if got := browserFixtureRequest(first, origin+path); got.Code != http.StatusNotFound {
+			t.Fatalf("retired browser route returned HTTP %d", got.Code)
+		}
+	}
+	callbackQuery := url.Values{"code": {githubCode}, "state": {state}}
+	for _, values := range [][]string{{"https://other.example"}, {githubCallbackIssuer, githubCallbackIssuer}, {""}} {
+		callbackQuery["iss"] = values
+		if got := browserFixtureRequest(first, callback+"?"+callbackQuery.Encode()); got.Code != http.StatusBadRequest || githubExchanges.Load() != 0 {
+			t.Fatalf("invalid callback issuer: HTTP %d or unexpected exchange", got.Code)
+		}
+	}
+	callbackQuery.Set("iss", githubCallbackIssuer)
+	result := browserFixtureRequest(second, callback+"?"+callbackQuery.Encode())
+	location, err := url.Parse(result.Header().Get("Location"))
+	require(t, err)
+	continuation := location.Query().Get("completion")
+	if result.Code != http.StatusSeeOther || location.Scheme+"://"+location.Host+location.Path != completionURL ||
+		location.Query().Get("state") != state || continuation == "" || len(location.Query()) != 2 ||
+		result.Header().Get("Set-Cookie") != "" || result.Header().Get("Cache-Control") != "no-store" ||
+		result.Header().Get("Referrer-Policy") != "no-referrer" || githubExchanges.Load() != 0 {
+		t.Fatal("callback did not redirect privately to the fixed completion URL without exchange")
+	}
+	for _, sensitive := range []string{githubCode, githubAccess, githubRefresh} {
+		if strings.Contains(result.Header().Get("Location"), sensitive) || strings.Contains(result.Body.String(), sensitive) {
+			t.Fatal("callback exposed raw OAuth material")
+		}
+	}
+	verified, err := fixture.issuer.VerifyPrincipalToken(principal)
+	require(t, err)
+	digest := string(authzcode.State(state).Digest())
+	key, err := sessions.ResolveStateDigest(t.Context(), digest)
+	require(t, err)
+	session, err := sessions.Get(t.Context(), key)
+	require(t, err)
+	payload, err := json.Marshal(githubCompletion{Code: githubCode, Version: session.Version, ExpiresAt: time.Now().Add(-time.Second)})
+	require(t, err)
+	sealed, err := storeKeys.Seal(payload, services[first].completionContext(verified.ID, digest)...)
+	require(t, err)
+	wrongState, _, err := authzcode.NewState()
+	require(t, err)
+	tampered, err := base64.RawURLEncoding.DecodeString(continuation)
+	require(t, err)
+	tampered[len(tampered)-1] ^= 1
+	complete := func(replica http.Handler, token, state, continuation string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(identityapi.CompleteResourceOAuth2AuthorizationRequest{State: identityapi.Sensitive(state), Completion: identityapi.Sensitive(continuation)})
+		r := httptest.NewRequest(http.MethodPost, identityapi.CompleteResourceOAuth2AuthorizationPath, bytes.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		replica.ServeHTTP(w, r)
+		return w
+	}
+	for _, tc := range []struct {
+		name, token, state, continuation string
+		want                             int
+	}{
+		{"missing principal", "", state, continuation, http.StatusUnauthorized},
+		{"different issuance for the same user", issuePrincipal(), state, continuation, http.StatusBadRequest},
+		{"different state", principal, string(wrongState), continuation, http.StatusBadRequest},
+		{"tampered continuation", principal, state, base64.RawURLEncoding.EncodeToString(tampered), http.StatusBadRequest},
+		{"expired continuation", principal, state, base64.RawURLEncoding.EncodeToString(sealed), http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := complete(first, tc.token, tc.state, tc.continuation); got.Code != tc.want || githubExchanges.Load() != 0 {
+				t.Fatalf("invalid completion: HTTP %d, want %d without exchange", got.Code, tc.want)
 			}
 		})
 	}
-	if oidcExchanges.Load() != 3 {
-		t.Fatalf("got %d Keycloak redemptions, want three", oidcExchanges.Load())
+	delegationKey := delegation.DelegationKey{Namespace: session.Key.Namespace, UserIssuer: session.UserIssuer,
+		UserSubject: session.UserSubject, AgentIdentity: session.AgentIdentity, CredentialProvider: session.CredentialProvider}
+	if _, err := records.Get(t.Context(), delegationKey); !errors.Is(err, delegation.ErrNotFound) {
+		t.Fatal("stored credentials before successful completion")
+	}
+	results := make(chan *httptest.ResponseRecorder, 2)
+	for _, replica := range []http.Handler{first, second} {
+		go func() { results <- complete(replica, principal, state, continuation) }()
+	}
+	var successes int
+	for range 2 {
+		got := <-results
+		switch got.Code {
+		case http.StatusOK:
+			successes++
+		case http.StatusBadRequest:
+		default:
+			t.Errorf("unexpected completion HTTP %d", got.Code)
+		}
+		for _, sensitive := range []string{githubCode, githubAccess, githubRefresh, state, continuation} {
+			if strings.Contains(got.Body.String(), sensitive) {
+				t.Error("completion response exposed OAuth material")
+			}
+		}
+	}
+	if got := complete(first, principal, state, continuation); got.Code != http.StatusBadRequest || successes != 1 || githubExchanges.Load() != 1 {
+		t.Fatalf("expected one successful completion and exchange; got %d successes and %d exchanges", successes, githubExchanges.Load())
+	}
+	if _, err := sessions.Get(t.Context(), key); !errors.Is(err, delegation.ErrNotFound) {
+		t.Fatal("completed authorization session was not removed")
+	}
+	record, err := records.Get(t.Context(), delegationKey)
+	require(t, err)
+	if record.RefreshToken != githubRefresh {
+		t.Fatal("GitHub refresh token was not saved")
 	}
 	ready := resource(first, "repo:status", http.StatusOK)
 	if ready.Ready == nil || ready.AuthorizationRequired != nil || ready.Ready.AccessToken != githubAccess {
@@ -330,7 +307,7 @@ func TestBrowserDelegationRequiresMatchingUserAndSingleBoundCallback(t *testing.
 		r := httptest.NewRequest(http.MethodPost, identityapi.GetResourceOAuth2TokenPath,
 			strings.NewReader(`{"credential_provider_name":"github","requested_scopes":["repo:status"]}`))
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Authorization", "Bearer "+string(principal.PrincipalToken))
+		r.Header.Set("Authorization", "Bearer "+principal)
 		result := make(chan *httptest.ResponseRecorder, 1)
 		go func() {
 			w := httptest.NewRecorder()
@@ -343,7 +320,7 @@ func TestBrowserDelegationRequiresMatchingUserAndSingleBoundCallback(t *testing.
 			close(releaseProbe)
 			t.Fatal("GitHub probe did not start")
 		}
-		resetProbes[replica]()
+		services[replica].clearProbes()
 		close(releaseProbe)
 		select {
 		case w := <-result:
@@ -366,7 +343,6 @@ func TestBrowserDelegationRequiresMatchingUserAndSingleBoundCallback(t *testing.
 		{"connection closed", -1},
 	} {
 		t.Run("temporary GitHub probe failure/"+tc.name, func(t *testing.T) {
-			// Use a fresh replica so the previous successful probe cannot mask an outage.
 			replica := newReplica()
 			githubProbeStatus.Store(tc.status)
 			resource(replica, "repo:status", http.StatusServiceUnavailable)
@@ -390,20 +366,19 @@ func TestBrowserDelegationRequiresMatchingUserAndSingleBoundCallback(t *testing.
 		}
 	})
 	beforeDeletion := resource(second, "repo:status", http.StatusOK)
-	oldLaunch := string(beforeDeletion.AuthorizationRequired.AuthorizationURL)
-	loginStart := browserFixtureRequest(first, oldLaunch, nil)
-	loginLocation, _ := browserFixtureRedirect(t, loginStart, idpDoc.AuthURL)
-	sessions, err := delegation.NewSecretSessionStore(kube, storeKeys, "storage")
+	oldLink := beforeDeletion.AuthorizationRequired.AuthorizationURL
+	oldURL, err := url.Parse(string(oldLink))
 	require(t, err)
-	loginKey, err := sessions.ResolveStateDigest(t.Context(), string(authzcode.State(loginLocation.Query().Get("state")).Digest()))
+	callbackQuery.Set("state", oldURL.Query().Get("state"))
+	oldKey, err := sessions.ResolveStateDigest(t.Context(), string(authzcode.State(callbackQuery.Get("state")).Digest()))
 	require(t, err)
 	require(t, kube.Delete(t.Context(), provider))
 	resource(second, "repo:status", http.StatusNotFound)
 	newProvider := provider.DeepCopy()
 	newProvider.UID, newProvider.ResourceVersion = "replacement-provider-uid", ""
 	require(t, kube.Create(t.Context(), newProvider))
-	if stale := browserFixtureRequest(first, oldLaunch, nil); stale.Code != http.StatusForbidden {
-		t.Fatalf("old authorization link accepted the same-name replacement: HTTP %d", stale.Code)
+	if stale := browserFixtureRequest(first, callback+"?"+callbackQuery.Encode()); stale.Code != http.StatusForbidden {
+		t.Fatalf("old authorization accepted the same-name replacement: HTTP %d", stale.Code)
 	}
 	orphaned := func(ctx context.Context, namespace, name, uid string) (bool, error) {
 		var current securityv1alpha1.CredentialProvider
@@ -415,20 +390,20 @@ func TestBrowserDelegationRequiresMatchingUserAndSingleBoundCallback(t *testing.
 	}
 	removed, err := sessions.SweepOrphanedProviders(t.Context(), orphaned)
 	require(t, err)
-	if removed != 2 {
-		t.Fatalf("removed %d sessions, want the pending attempt and browser login", removed)
+	if removed != 1 {
+		t.Fatalf("removed %d sessions, want the pending attempt", removed)
 	}
-	if _, err := sessions.Get(t.Context(), loginKey); !errors.Is(err, delegation.ErrNotFound) {
-		t.Fatal("orphaned browser login survived")
+	if _, err := sessions.Get(t.Context(), oldKey); !errors.Is(err, delegation.ErrNotFound) {
+		t.Fatal("orphaned authorization session survived")
 	}
 	fresh := resource(second, "repo:status", http.StatusOK)
-	if fresh.Ready != nil || fresh.AuthorizationRequired == nil || string(fresh.AuthorizationRequired.AuthorizationURL) == oldLaunch {
+	if fresh.Ready != nil || fresh.AuthorizationRequired == nil || fresh.AuthorizationRequired.AuthorizationURL == oldLink {
 		t.Fatal("replacement Provider did not require an independent new authorization")
 	}
 }
 
-// browserFixtureTransport sends only the fixture's OAuth hosts to a real TLS
-// server, keeping the original Host for assertions without external requests.
+// browserFixtureTransport sends OAuth fixture traffic to a local TLS server
+// while preserving the original Host for assertions.
 type browserFixtureTransport struct {
 	local string
 	base  http.RoundTripper
@@ -447,35 +422,9 @@ func encodeBrowserFixture(t *testing.T, w io.Writer, value any) {
 	}
 }
 
-func browserFixtureRequest(mux http.Handler, address string, cookie *http.Cookie) *httptest.ResponseRecorder {
+func browserFixtureRequest(mux http.Handler, address string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodGet, address, nil)
-	if cookie != nil {
-		r.AddCookie(cookie)
-	}
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, r)
 	return w
-}
-
-func browserFixtureRedirect(t *testing.T, recorder *httptest.ResponseRecorder, target string) (*url.URL, *http.Cookie) {
-	t.Helper()
-	if recorder.Code != http.StatusSeeOther {
-		t.Fatalf("browser redirect: got HTTP %d", recorder.Code)
-	}
-	u, err := url.Parse(recorder.Header().Get("Location"))
-	require(t, err)
-	if u.Scheme+"://"+u.Host+u.Path != target {
-		t.Fatal("browser redirect had unexpected destination")
-	}
-	for _, cookie := range recorder.Result().Cookies() {
-		if cookie.MaxAge < 0 {
-			continue
-		}
-		if !strings.HasPrefix(cookie.Name, "__Host-") || !cookie.Secure || !cookie.HttpOnly || cookie.Path != "/" || cookie.Domain != "" || cookie.SameSite != http.SameSiteLaxMode {
-			t.Fatal("browser proof cookie was not protected")
-		}
-		return u, cookie
-	}
-	t.Fatal("browser redirect was missing its proof cookie")
-	return nil, nil
 }
