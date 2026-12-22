@@ -241,11 +241,14 @@ func TestIdentityChainAgainstARealAPIServer(t *testing.T) {
 			func(condition *metav1.Condition) bool { return condition.Status == metav1.ConditionTrue },
 			"Ready=True")
 
-		if resolved.Status.Issuer != c.issuerURL {
-			t.Errorf("status.issuer is %q, want %q", resolved.Status.Issuer, c.issuerURL)
+		if resolved.Status.JWT == nil {
+			t.Fatal("status.jwt is missing on a Ready config")
 		}
-		if want := c.issuerURL + jwtissuer.JWKSPath; resolved.Status.JWKSURI != want {
-			t.Errorf("status.jwksUri is %q, want %q", resolved.Status.JWKSURI, want)
+		if resolved.Status.JWT.Issuer != c.issuerURL {
+			t.Errorf("status.jwt.issuer is %q, want %q", resolved.Status.JWT.Issuer, c.issuerURL)
+		}
+		if want := c.issuerURL + jwtissuer.JWKSPath; resolved.Status.JWT.JWKSURI != want {
+			t.Errorf("status.jwt.jwksUri is %q, want %q", resolved.Status.JWT.JWKSURI, want)
 		}
 		if resolved.Status.ObservedGeneration != resolved.Generation {
 			t.Errorf("observedGeneration is %d, want %d",
@@ -373,8 +376,8 @@ func TestIdentityChainAgainstARealAPIServer(t *testing.T) {
 			},
 			"Ready=False with reason "+reasonDiscoveryFailed)
 
-		if observed.Status.Issuer != "" {
-			t.Errorf("status.issuer is %q on a failed config, want it cleared", observed.Status.Issuer)
+		if observed.Status.JWT != nil {
+			t.Errorf("status.jwt is %+v on a failed config, want it unset", observed.Status.JWT)
 		}
 	})
 

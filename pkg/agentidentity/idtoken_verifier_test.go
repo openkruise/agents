@@ -45,7 +45,7 @@ import (
 )
 
 // startJWKSServer serves a real JWKS document over HTTP, standing in for an
-// external IdP's JWKS endpoint. The verifier trusts whatever Status.JWKSURI
+// external IdP's JWKS endpoint. The verifier trusts whatever Status.JWT.JWKSURI
 // names, which production only ever populates with an HTTPS URL already
 // validated by the AgentAuthenticationConfig controller; a plain httptest
 // server is enough to exercise verifyIDToken's own logic without also
@@ -122,8 +122,8 @@ func signIDTokenWith(t *testing.T, alg jose.SignatureAlgorithm, key crypto.Signe
 }
 
 // resolvedAuthConfig builds an AgentAuthenticationConfig as the controller
-// would leave it once discovery succeeded: Ready, with Status.Issuer and
-// Status.JWKSURI populated and the spec's allowed audience recorded.
+// would leave it once discovery succeeded: Ready, with Status.JWT populated
+// and the spec's allowed audience recorded.
 func resolvedAuthConfig(name, issuer, jwksURI string, allowedAudience ...string) *securityv1alpha1.AgentAuthenticationConfig {
 	return &securityv1alpha1.AgentAuthenticationConfig{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Generation: 1},
@@ -136,8 +136,10 @@ func resolvedAuthConfig(name, issuer, jwksURI string, allowedAudience ...string)
 		},
 		Status: securityv1alpha1.AgentAuthenticationConfigStatus{
 			ObservedGeneration: 1,
-			Issuer:             issuer,
-			JWKSURI:            jwksURI,
+			JWT: &securityv1alpha1.JWTAuthenticationStatus{
+				Issuer:  issuer,
+				JWKSURI: jwksURI,
+			},
 			Conditions: []metav1.Condition{{
 				Type:               securityv1alpha1.ConditionReady,
 				Status:             metav1.ConditionTrue,

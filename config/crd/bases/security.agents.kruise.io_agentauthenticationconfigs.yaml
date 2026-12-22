@@ -19,7 +19,7 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .status.issuer
+    - jsonPath: .status.jwt.issuer
       name: Issuer
       type: string
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
@@ -159,15 +159,21 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              issuer:
+              jwt:
                 description: |-
-                  Issuer is the issuer identifier read from the discovery document. It is
-                  resolved rather than configured, and an ID token must match it exactly.
-                type: string
-              jwksUri:
-                description: JWKSURI is the key set location read from the discovery
-                  document.
-                type: string
+                  JWT holds the discovery results for a JWT issuer. It is unset when
+                  discovery has not succeeded for the observed generation.
+                properties:
+                  issuer:
+                    description: |-
+                      Issuer is the issuer identifier read from the discovery document. It is
+                      resolved rather than configured, and an ID token must match it exactly.
+                    type: string
+                  jwksUri:
+                    description: JWKSURI is the key set location read from the discovery
+                      document.
+                    type: string
+                type: object
               observedGeneration:
                 description: |-
                   ObservedGeneration is the most recent generation observed by the

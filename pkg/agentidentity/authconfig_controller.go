@@ -176,11 +176,14 @@ func (r *AuthConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	original := config.DeepCopy()
 	config.Status.ObservedGeneration = config.Generation
-	// Status is only overwritten on success. Keeping the last good values
-	// through a transient outage would be misleading, so they are cleared
-	// whenever the current generation is not resolved.
-	config.Status.Issuer = resolved.Issuer
-	config.Status.JWKSURI = resolved.JWKSURI
+	// Clear any previous resolution when the current generation cannot be resolved.
+	config.Status.JWT = nil
+	if ready.Status == metav1.ConditionTrue {
+		config.Status.JWT = &securityv1alpha1.JWTAuthenticationStatus{
+			Issuer:  resolved.Issuer,
+			JWKSURI: resolved.JWKSURI,
+		}
+	}
 	apiMeta.SetStatusCondition(&config.Status.Conditions, ready)
 
 	if !reflect.DeepEqual(original.Status, config.Status) {
@@ -210,11 +213,10 @@ func (r *AuthConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 // successfully, so discovery can be skipped.
 //
 // Every part of the recorded state has to agree with the spec in front of us:
-// the status generation, the condition's own generation, a True status, and a
-// non-empty issuer. A mismatch in any of them means what is recorded describes
-// a different spec, or a failure, and discovery runs again.
+// the status generation, the condition's own generation, a True status, and
+// a non-empty issuer in the JWT status.
 func alreadyResolved(config *securityv1alpha1.AgentAuthenticationConfig) bool {
-	if config.Status.ObservedGeneration != config.Generation || config.Status.Issuer == "" {
+	if config.Status.ObservedGeneration != config.Generation || config.Status.JWT == nil || config.Status.JWT.Issuer == "" {
 		return false
 	}
 	ready := apiMeta.FindStatusCondition(config.Status.Conditions, securityv1alpha1.ConditionReady)
