@@ -179,13 +179,16 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	// Step 8: Perform claim
 	claimed, err := c.claimSandboxes(ctx, claim, sandboxSet, batchSize)
 	if err != nil {
-		if errors.Is(err, externalhook.ErrMisconfigured) || errors.Is(err, externalhook.ErrRejected) {
-			// Terminal configuration error or definitive external refusal:
-			// retrying only burns pool instances until ClaimTimeout. Complete
-			// with the real reason, retaining any instances this batch already
-			// claimed.
+		if errors.Is(err, externalhook.ErrMisconfigured) || errors.Is(err, externalhook.ErrRejected) || errors.Is(err, externalhook.ErrInvalidMetadata) {
+			// Terminal configuration error, invalid gate metadata, or definitive
+			// external refusal: retrying only burns pool instances until ClaimTimeout.
+			// Complete with the real reason, retaining any instances this batch
+			// already claimed.
 			reason := "ExternalWebhookMisconfigured"
-			if errors.Is(err, externalhook.ErrRejected) {
+			switch {
+			case errors.Is(err, externalhook.ErrInvalidMetadata):
+				reason = "ExternalWebhookInvalidMetadata"
+			case errors.Is(err, externalhook.ErrRejected):
 				reason = "ExternalWebhookRejected"
 			}
 			msg := err.Error()
@@ -386,38 +389,15 @@ func (c *commonControl) resolveTemplate(ctx context.Context, sandboxSet *agentsv
 	return utils.GetTemplateSpec(ctx, c.Client, sandboxSet.Namespace, &sandboxSet.Spec)
 }
 
-// validateExternalWebhookMetadata runs the registered gate metadata validator
-// against the metadata that will be merged onto the claimed sandbox before a
-// pool instance is locked, so invalid parameters cannot burn a warm instance.
-func (c *commonControl) validateExternalWebhookMetadata(ctx context.Context, claim *agentsv1alpha1.SandboxClaim, sandboxSet *agentsv1alpha1.SandboxSet) error {
-	if !externalhook.HasMetadataValidator() {
+// validateExternalWebhookMetadata validates claim-armed gate metadata before
+// option construction. Template-armed candidates are validated per candidate in
+// the claim engine once the candidate's own metadata is known.
+func (c *commonControl) validateExternalWebhookMetadata(claim *agentsv1alpha1.SandboxClaim) error {
+	if !externalhook.HasMetadataValidator() || !externalhook.Enabled(claim.Spec.Annotations, claim.Spec.Labels) {
 		return nil
 	}
-	template, err := c.resolveTemplate(ctx, sandboxSet)
-	if err != nil {
-		return err
-	}
-	annotations := map[string]string{}
-	labels := map[string]string{}
-	if template != nil {
-		for k, v := range template.Annotations {
-			annotations[k] = v
-		}
-		for k, v := range template.Labels {
-			labels[k] = v
-		}
-	}
-	if !externalhook.Enabled(claim.Spec.Annotations, claim.Spec.Labels) && !externalhook.Enabled(annotations, labels) {
-		return nil
-	}
-	for k, v := range claim.Spec.Annotations {
-		annotations[k] = v
-	}
-	for k, v := range claim.Spec.Labels {
-		labels[k] = v
-	}
-	if err := externalhook.ValidateMetadata(annotations, labels); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidClaimSpec, err)
+	if err := externalhook.ValidateMetadata(claim.Spec.Annotations, claim.Spec.Labels); err != nil {
+		return fmt.Errorf("%w: %w: %v", ErrInvalidClaimSpec, externalhook.ErrInvalidMetadata, err)
 	}
 	return nil
 }
@@ -427,7 +407,7 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 	if err := validateClaimReservedKeys(claim); err != nil {
 		return claimengine.Options{}, err
 	}
-	if err := c.validateExternalWebhookMetadata(ctx, claim, sandboxSet); err != nil {
+	if err := c.validateExternalWebhookMetadata(claim); err != nil {
 		return claimengine.Options{}, err
 	}
 	// finalProbes is the effective probe set the policy is validated against:

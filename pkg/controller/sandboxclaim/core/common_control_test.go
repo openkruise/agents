@@ -1497,7 +1497,7 @@ func TestCommonControl_BuildClaimOptionsPreLockExternalWebhookMetadata(t *testin
 			wantValidatorCall: true,
 		},
 		{
-			name: "template-armed claim bad metadata rejected before lock",
+			name: "template-armed claim without claim trigger skips early metadata validation",
 			claim: &agentsv1alpha1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default", UID: "uid"},
 				Spec: agentsv1alpha1.SandboxClaimSpec{
@@ -1514,8 +1514,8 @@ func TestCommonControl_BuildClaimOptionsPreLockExternalWebhookMetadata(t *testin
 					}},
 				}},
 			},
-			wantErr:           true,
-			wantValidatorCall: true,
+			wantErr:           false,
+			wantValidatorCall: false,
 		},
 		{
 			name: "unarmed claim skips metadata validation",
@@ -1554,6 +1554,7 @@ func TestCommonControl_BuildClaimOptionsPreLockExternalWebhookMetadata(t *testin
 			if tt.wantErr {
 				require.Error(t, err)
 				assert.ErrorIs(t, err, ErrInvalidClaimSpec)
+				assert.ErrorIs(t, err, externalhook.ErrInvalidMetadata)
 				assert.Contains(t, err.Error(), "bad gate parameters")
 			} else {
 				require.NoError(t, err)
@@ -1574,9 +1575,8 @@ func TestCommonControl_BuildClaimOptionsTemplateRefErrorPropagates(t *testing.T)
 	claim := &agentsv1alpha1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default", UID: "uid"},
 		Spec: agentsv1alpha1.SandboxClaimSpec{
-			TemplateName:    "pool",
-			SkipInitRuntime: true,
-			Annotations:     map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"},
+			TemplateName: "pool",
+			Annotations:  map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"},
 		},
 	}
 	sandboxSet := &agentsv1alpha1.SandboxSet{
@@ -1741,6 +1741,84 @@ func TestCommonControl_EnsureClaimClaiming_ExternalWebhookRejected(t *testing.T)
 		assert.Contains(t, event, "Warning ExternalWebhookRejected")
 	default:
 		t.Fatal("expected ExternalWebhookRejected warning event")
+	}
+}
+
+func TestCommonControl_EnsureClaimClaiming_ExternalWebhookInvalidMetadata(t *testing.T) {
+	externalhook.Register(rejectingGateApprover{})
+	t.Cleanup(func() { externalhook.Register(nil) })
+	externalhook.RegisterMetadataValidator(func(annotations, labels map[string]string) error {
+		if annotations["network.agents.alibabacloud.com/bad"] != "" {
+			return fmt.Errorf("bad gate parameters")
+		}
+		return nil
+	})
+	t.Cleanup(func() { externalhook.RegisterMetadataValidator(nil) })
+
+	const sbsName = "invalid-metadata-template"
+	sbsUID := types.UID("invalid-metadata-sbs-uid")
+	true_ := true
+	sandboxSet := &agentsv1alpha1.SandboxSet{
+		ObjectMeta: metav1.ObjectMeta{Name: sbsName, Namespace: "default", UID: sbsUID},
+		Spec: agentsv1alpha1.SandboxSetSpec{EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+			Template: &corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+				agentsv1alpha1.AnnotationExternalSandboxWebhook: "true",
+			}}},
+		}},
+	}
+	armedSandbox := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "invalid-metadata-sbx-1",
+			Namespace:         "default",
+			CreationTimestamp: metav1.Now(),
+			Annotations: map[string]string{
+				agentsv1alpha1.AnnotationExternalSandboxWebhook: "true",
+				"network.agents.alibabacloud.com/bad":           "x",
+			},
+			Labels: map[string]string{agentsv1alpha1.LabelSandboxTemplate: sbsName},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: agentsv1alpha1.GroupVersion.String(),
+				Kind:       "SandboxSet",
+				Name:       sbsName,
+				UID:        sbsUID,
+				Controller: &true_,
+			}},
+		},
+		Status: agentsv1alpha1.SandboxStatus{
+			Phase: agentsv1alpha1.SandboxRunning,
+			Conditions: []metav1.Condition{{
+				Type:   string(agentsv1alpha1.SandboxConditionReady),
+				Status: metav1.ConditionTrue,
+			}},
+			PodInfo: agentsv1alpha1.PodInfo{PodIP: "10.0.0.1"},
+		},
+	}
+	claim := &agentsv1alpha1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "invalid-metadata-claim", Namespace: "default", UID: types.UID("invalid-metadata-claim-uid")},
+		Spec: agentsv1alpha1.SandboxClaimSpec{
+			TemplateName:    sbsName,
+			Replicas:        int32Ptr(1),
+			SkipInitRuntime: true,
+		},
+	}
+	poolCache, fakeClient, err := cachetest.NewTestCache(t, claim, sandboxSet, armedSandbox)
+	require.NoError(t, err)
+	recorder := record.NewFakeRecorder(10)
+	control := NewCommonControl(fakeClient, recorder, poolCache, nil)
+	status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
+
+	strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: sandboxSet, NewStatus: status})
+	require.NoError(t, err)
+	assert.Equal(t, NoRequeue(), strategy)
+	assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+	cond := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+	require.NotNil(t, cond)
+	assert.Equal(t, "ExternalWebhookInvalidMetadata", cond.Reason)
+	select {
+	case event := <-recorder.Events:
+		assert.Contains(t, event, "Warning ExternalWebhookInvalidMetadata")
+	default:
+		t.Fatal("expected ExternalWebhookInvalidMetadata warning event")
 	}
 }
 

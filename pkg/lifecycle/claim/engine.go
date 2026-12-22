@@ -272,23 +272,12 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	log.Info("sandbox picked", "sandbox", klog.KObj(sbx.Sandbox), "lockType", lockType)
 
 	// External webhook feasibility: an armed sandbox needs a registered
-	// approver and valid parameters. Check the merged candidate + current
-	// template + claim metadata before modifying or locking the instance so a
-	// permanent configuration error never burns pool instances, and so a
-	// template-armed gate cannot be bypassed by an old-revision candidate that
-	// predates the trigger annotation.
-	var templateGateArmed bool
+	// approver and valid parameters. Gate enforcement follows the candidate's
+	// own metadata (plus claim overrides), matching the SandboxSet revision
+	// rollout semantics; check before modifying or locking so a permanent
+	// configuration error never burns pool instances.
 	if sbx != nil && sbx.Sandbox != nil {
-		templateGateArmed, err = poolTemplateExternalWebhookArmed(ctx, cache, opts.Namespace, opts.Template)
-		if err != nil {
-			err = fmt.Errorf("resolve pool template for external webhook: %w", err)
-			log.Error(err, "external webhook cannot run for picked sandbox")
-			return
-		}
 		annotations, labels := mergedExternalWebhookMetadata(sbx.Sandbox, opts.Claim)
-		if templateGateArmed {
-			annotations = withExternalWebhookTrigger(annotations)
-		}
 		if externalhook.Enabled(annotations, labels) {
 			if !externalhook.HasApprover() {
 				err = fmt.Errorf("%w: sandbox %s/%s arms the external webhook", externalhook.ErrMisconfigured, sbx.Namespace, sbx.Name)
@@ -296,7 +285,7 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 				return
 			}
 			if metaErr := externalhook.ValidateMetadata(annotations, labels); metaErr != nil {
-				err = fmt.Errorf("%w: sandbox %s/%s has invalid external webhook metadata: %v", externalhook.ErrMisconfigured, sbx.Namespace, sbx.Name, metaErr)
+				err = fmt.Errorf("%w: sandbox %s/%s has invalid external webhook metadata: %v", externalhook.ErrInvalidMetadata, sbx.Namespace, sbx.Name, metaErr)
 				log.Error(err, "external webhook cannot run for picked sandbox")
 				return
 			}
@@ -315,11 +304,6 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 		log.Error(err, "failed to modify picked sandbox")
 		err = fmt.Errorf("failed to modify picked sandbox: %w", err)
 		return
-	}
-	if templateGateArmed && sbx != nil && sbx.Sandbox != nil {
-		// Old-revision candidates predate the template trigger annotation; stamp
-		// the effective trigger before locking so WaitForApproval enforces the gate.
-		stampExternalWebhookTrigger(sbx.Sandbox)
 	}
 
 	claimMethod := sbx.Labels[v1alpha1.LabelSandboxClaimMethod]
@@ -415,53 +399,6 @@ func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opt
 	}
 	// Non-conflict update errors: keep raw (already stops retry loop)
 	return err
-}
-
-// poolTemplateExternalWebhookArmed reports whether the current SandboxSet pod
-// template arms the external webhook gate. Missing SandboxSets resolve as
-// unarmed to preserve legacy claim paths that have no pool template object.
-func poolTemplateExternalWebhookArmed(ctx context.Context, cache infracache.Provider, namespace, name string) (bool, error) {
-	if cache == nil {
-		return false, nil
-	}
-	sbs, err := cache.PickSandboxSet(ctx, infracache.PickSandboxSetOptions{Namespace: namespace, Name: name})
-	if err != nil {
-		if errors.Is(err, infracache.ErrSandboxSetNotFound) {
-			return false, nil
-		}
-		return false, fmt.Errorf("pick sandboxset %s/%s: %w", namespace, name, err)
-	}
-	if sbs == nil {
-		return false, nil
-	}
-	template := sbs.Spec.Template
-	if template == nil && sbs.Spec.TemplateRef != nil {
-		ref := &v1alpha1.SandboxTemplate{}
-		if err := cache.GetClient().Get(ctx, client.ObjectKey{Namespace: sbs.Namespace, Name: sbs.Spec.TemplateRef.Name}, ref); err != nil {
-			return false, fmt.Errorf("get sandbox template %s/%s: %w", sbs.Namespace, sbs.Spec.TemplateRef.Name, err)
-		}
-		template = ref.Spec.Template
-	}
-	if template == nil {
-		return false, nil
-	}
-	return externalhook.Enabled(template.Annotations, template.Labels), nil
-}
-
-func withExternalWebhookTrigger(annotations map[string]string) map[string]string {
-	out := make(map[string]string, len(annotations)+1)
-	for k, v := range annotations {
-		out[k] = v
-	}
-	out[v1alpha1.AnnotationExternalSandboxWebhook] = "true"
-	return out
-}
-
-func stampExternalWebhookTrigger(sbx *v1alpha1.Sandbox) {
-	if sbx.Annotations == nil {
-		sbx.Annotations = map[string]string{}
-	}
-	sbx.Annotations[v1alpha1.AnnotationExternalSandboxWebhook] = "true"
 }
 
 // mergedExternalWebhookMetadata returns the metadata that modifyPickedSandbox

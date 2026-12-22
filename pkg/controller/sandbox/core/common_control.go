@@ -206,6 +206,11 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	// If RuntimeInitialized is pending (set during resume), wait for Pod Ready then run Initialize.
 	initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 	if initCond != nil && initCond.Status != metav1.ConditionTrue {
+		if initCond.Reason == agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected {
+			// A definitive external refusal is terminal for this initialization;
+			// do not hammer the external service or reopen Ready on every reconcile.
+			return 0, nil
+		}
 		pCond := utils.GetPodCondition(&pod.Status, corev1.PodReady)
 		if pCond == nil || pCond.Status != corev1.ConditionTrue {
 			klog.FromContext(ctx).Info("Waiting for pod ready before initialization", "sandbox", klog.KObj(box))

@@ -18,6 +18,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -55,10 +56,14 @@ func (d *defaultSandboxInitializer) Initialize(ctx context.Context, box *agentsv
 		klog.FromContext(ctx).Error(err, "post-resume/upgrade initialization failed", "sandbox", klog.KObj(box))
 		d.recorder.Event(box, corev1.EventTypeWarning, string(agentsv1alpha1.RuntimeInitialized),
 			fmt.Sprintf("Failed to perform initialization: %v", err))
+		reason := agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed
+		if errors.Is(err, externalhook.ErrRejected) {
+			reason = agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected
+		}
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type:               string(agentsv1alpha1.RuntimeInitialized),
 			Status:             metav1.ConditionFalse,
-			Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed,
+			Reason:             reason,
 			Message:            utils.TruncateConditionMessage(fmt.Sprintf("Runtime initialization failed: %v", err)),
 			LastTransitionTime: metav1.Now(),
 		})

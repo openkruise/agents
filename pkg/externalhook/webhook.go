@@ -38,10 +38,17 @@ import (
 var ErrMisconfigured = errors.New("external webhook approver is not configured")
 
 // ErrRejected reports an explicit, definitive refusal from the external
-// webhook (for example an approval response with approved=false). Callers
-// treat it as a terminal failure for the current claim/initialization instead
-// of retrying and switching pool candidates.
+// webhook (for example an approval response with approved=false). Claims
+// complete terminally with ExternalWebhookRejected; sandbox initialization
+// marks RuntimeInitialized=False with ExternalWebhookRejected and stops
+// retrying until the sandbox is recreated or reset.
 var ErrRejected = errors.New("external webhook rejected the request")
+
+// ErrInvalidMetadata reports sandbox metadata rejected by the registered
+// MetadataValidator (for example oversized network parameters). Claims
+// complete terminally with ExternalWebhookInvalidMetadata rather than being
+// classified as platform misconfiguration.
+var ErrInvalidMetadata = errors.New("external webhook metadata is invalid")
 
 // Approver is the external webhook implementation supplied by the
 // distribution. Approve blocks until the external system decides and returns

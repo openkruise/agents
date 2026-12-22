@@ -211,7 +211,8 @@ func TestTryClaimSandbox_ExternalWebhookMergedMetadataPreLock(t *testing.T) {
 	claimed, _, err := TryClaimSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache, make(chan struct{}, 1), nil)
 	require.Error(t, err)
 	assert.Nil(t, claimed)
-	assert.ErrorIs(t, err, externalhook.ErrMisconfigured)
+	assert.ErrorIs(t, err, externalhook.ErrInvalidMetadata)
+	assert.False(t, errors.Is(err, externalhook.ErrMisconfigured))
 	assert.Contains(t, err.Error(), "invalid external webhook metadata")
 	assert.False(t, modified, "invalid merged metadata must fail before the modifier")
 
@@ -221,9 +222,9 @@ func TestTryClaimSandbox_ExternalWebhookMergedMetadataPreLock(t *testing.T) {
 	assert.NotEqual(t, v1alpha1.True, unchanged.Labels[v1alpha1.LabelSandboxIsClaimed])
 }
 
-func TestTryClaimSandbox_TemplateArmedOldRevisionEnforcesGate(t *testing.T) {
+func TestTryClaimSandbox_TemplateArmedRevisionRollout(t *testing.T) {
 	const template = "gate-template"
-	setup := func(t *testing.T) (*claimTestInfra, client.Client, *v1alpha1.Sandbox) {
+	setup := func(t *testing.T, revision string, armed bool) (*claimTestInfra, client.Client, *v1alpha1.Sandbox) {
 		t.Helper()
 		testInfra, c := newClaimTestInfra(t)
 		controller := true
@@ -240,12 +241,12 @@ func TestTryClaimSandbox_TemplateArmedOldRevisionEnforcesGate(t *testing.T) {
 		require.NoError(t, c.Status().Update(t.Context(), sbs))
 
 		sbx := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-			Name:              "old-pool-sandbox",
+			Name:              "pool-sandbox",
 			Namespace:         "default",
 			CreationTimestamp: metav1.Now(),
 			Labels: map[string]string{
 				v1alpha1.LabelSandboxTemplate: template,
-				v1alpha1.LabelTemplateHash:    "old-rev",
+				v1alpha1.LabelTemplateHash:    revision,
 			},
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: v1alpha1.GroupVersion.String(),
@@ -255,6 +256,9 @@ func TestTryClaimSandbox_TemplateArmedOldRevisionEnforcesGate(t *testing.T) {
 				Controller: &controller,
 			}},
 		}}
+		if armed {
+			sbx.Annotations = map[string]string{v1alpha1.AnnotationExternalSandboxWebhook: "true"}
+		}
 		sbx.Status = v1alpha1.SandboxStatus{
 			Phase: v1alpha1.SandboxRunning,
 			Conditions: []metav1.Condition{{
@@ -274,10 +278,25 @@ func TestTryClaimSandbox_TemplateArmedOldRevisionEnforcesGate(t *testing.T) {
 		return testInfra, c, sbx
 	}
 
-	t.Run("missing approver fails before lock", func(t *testing.T) {
+	t.Run("old revision candidate without trigger is claimed ungated", func(t *testing.T) {
+		fa := &fakeGateApprover{}
+		externalhook.Register(fa)
+		t.Cleanup(func() { externalhook.Register(nil) })
+		testInfra, _, _ := setup(t, "old-rev", false)
+		opts, err := ValidateAndInitClaimOptions(Options{Namespace: "default", User: "test-user", Template: template})
+		require.NoError(t, err)
+
+		claimed, _, err := TryClaimSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache, make(chan struct{}, 1), nil)
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		assert.Zero(t, fa.called, "old-revision candidate follows its own metadata, not the live template")
+		assert.Empty(t, claimed.Annotations[v1alpha1.AnnotationExternalSandboxWebhook])
+	})
+
+	t.Run("new revision candidate with trigger is gated", func(t *testing.T) {
 		externalhook.Register(nil)
 		t.Cleanup(func() { externalhook.Register(nil) })
-		testInfra, c, sbx := setup(t)
+		testInfra, c, sbx := setup(t, "new-rev", true)
 		opts, err := ValidateAndInitClaimOptions(Options{Namespace: "default", User: "test-user", Template: template})
 		require.NoError(t, err)
 
@@ -289,23 +308,6 @@ func TestTryClaimSandbox_TemplateArmedOldRevisionEnforcesGate(t *testing.T) {
 		require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(sbx), unchanged))
 		assert.Empty(t, unchanged.Annotations[v1alpha1.AnnotationLock])
 		assert.NotEqual(t, v1alpha1.True, unchanged.Labels[v1alpha1.LabelSandboxIsClaimed])
-		assert.Empty(t, unchanged.Annotations[v1alpha1.AnnotationExternalSandboxWebhook])
-	})
-
-	t.Run("approver receives stamped trigger", func(t *testing.T) {
-		fa := &fakeGateApprover{}
-		externalhook.Register(fa)
-		t.Cleanup(func() { externalhook.Register(nil) })
-		testInfra, _, _ := setup(t)
-		opts, err := ValidateAndInitClaimOptions(Options{Namespace: "default", User: "test-user", Template: template})
-		require.NoError(t, err)
-
-		claimed, _, err := TryClaimSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache, make(chan struct{}, 1), nil)
-		require.NoError(t, err)
-		require.NotNil(t, claimed)
-		assert.Equal(t, 1, fa.called)
-		require.NotNil(t, fa.got)
-		assert.Equal(t, "true", fa.got.Annotations[v1alpha1.AnnotationExternalSandboxWebhook])
 	})
 }
 
