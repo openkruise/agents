@@ -7,9 +7,12 @@ This directory implements the Manager layer defined by the repository guide.
 
 ## Sandbox Identity
 
-- A Sandbox ID identifies one user delivery. When short-ID assignment is
-  enabled, each Claim or Clone delivery gets a new ID. Keep assignment
-  policy in Manager while shared primitives and Infra remain policy-neutral.
+- Use the public Sandbox ID as the instance identity in Manager business
+  logic. Keep workarounds for OpenKruise's legacy ID reuse out of Manager,
+  neutral Infra contracts and other backends.
+- When short-ID assignment is enabled, each Claim or Clone delivery gets a
+  new ID. Keep assignment policy in Manager while shared primitives and Infra
+  remain policy-neutral.
 
 ## Route Orchestration
 

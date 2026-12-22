@@ -19,6 +19,7 @@ package e2b
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -133,7 +134,7 @@ func TestConvertToE2BSandboxPodIPMetadata(t *testing.T) {
 				},
 			}
 
-			got := (&Controller{}).convertToE2BSandbox(sbx, "", "")
+			got := (&Controller{}).convertToE2BSandbox(sbx.Describe(), infra.SandboxCredentials{}, "")
 			value, exists := got.Metadata[models.MetadataKeyPodIP]
 			assert.Equal(t, tt.expectValue != "", exists)
 			if exists {
@@ -152,6 +153,7 @@ func TestConvertToE2BSandboxClaimMethodMetadata(t *testing.T) {
 		wantPresent bool
 	}{
 		{name: "label exposed", labels: map[string]string{agentsv1alpha1.LabelSandboxClaimMethod: agentsv1alpha1.ClaimMethodHotStart}, wantValue: agentsv1alpha1.ClaimMethodHotStart, wantPresent: true},
+		{name: "empty label is omitted", labels: map[string]string{agentsv1alpha1.LabelSandboxClaimMethod: ""}},
 		{name: "missing label", annotations: map[string]string{"user-key": "user-value"}},
 		{
 			name: "annotation cannot override label",
@@ -181,13 +183,26 @@ func TestConvertToE2BSandboxClaimMethodMetadata(t *testing.T) {
 				},
 			}}
 
-			got := (&Controller{}).convertToE2BSandbox(sbx, "", "")
+			got := (&Controller{}).convertToE2BSandbox(sbx.Describe(), infra.SandboxCredentials{}, "")
 			value, present := got.Metadata[agentsv1alpha1.LabelSandboxClaimMethod]
 			assert.Equal(t, tt.wantPresent, present)
 			if tt.wantPresent {
 				assert.Equal(t, tt.wantValue, value)
 			}
 		})
+	}
+}
+
+func TestConvertToE2BSandboxClaimTime(t *testing.T) {
+	for _, tt := range []struct{ raw, want string }{
+		{"2026-12-08T12:00:00.154+08:00", "2026-12-08T12:00:00+08:00"},
+		{"0001-01-01T00:00:00Z", "<unknown>"},
+		{"invalid", "<unknown>"},
+	} {
+		sbx := &sandboxcr.Sandbox{Sandbox: &agentsv1alpha1.Sandbox{}}
+		sbx.Annotations = map[string]string{agentsv1alpha1.AnnotationClaimTime: tt.raw}
+		got := (&Controller{}).convertToE2BSandbox(sbx.Describe(), infra.SandboxCredentials{}, "")
+		assert.Equal(t, tt.want, got.StartedAt, "claim time %q", tt.raw)
 	}
 }
 
@@ -294,17 +309,16 @@ func TestConvertToE2BSandboxStateMapping(t *testing.T) {
 		},
 	}
 
-	listed := getListFilter(ListSandboxesRequest{})
-	listedAsRunning := getListFilter(ListSandboxesRequest{States: []string{models.SandboxStateRunning}})
-	listedAsPaused := getListFilter(ListSandboxesRequest{States: []string{models.SandboxStatePaused}})
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sbx := &sandboxcr.Sandbox{Sandbox: tt.sandbox}
-			got := (&Controller{}).convertToE2BSandbox(sbx, "", "")
+			info := sbx.Describe()
+			got := (&Controller{}).convertToE2BSandbox(info, infra.SandboxCredentials{}, "")
 			assert.Equal(t, tt.wantState, got.State)
-			assert.Equal(t, tt.wantListed, listed(sbx))
-			assert.Equal(t, tt.wantListed && tt.wantState == models.SandboxStateRunning, listedAsRunning(sbx))
-			assert.Equal(t, tt.wantListed && tt.wantState == models.SandboxStatePaused, listedAsPaused(sbx))
+			assert.Equal(t, tt.wantListed, slices.Contains(listSandboxStates(nil), info.State))
+			assert.Equal(t, tt.wantListed, slices.Contains(listSandboxStates([]string{models.SandboxStateRunning, models.SandboxStatePaused}), info.State))
+			assert.Equal(t, tt.wantListed && tt.wantState == models.SandboxStateRunning, slices.Contains(listSandboxStates([]string{models.SandboxStateRunning}), info.State))
+			assert.Equal(t, tt.wantListed && tt.wantState == models.SandboxStatePaused, slices.Contains(listSandboxStates([]string{models.SandboxStatePaused}), info.State))
 		})
 	}
 }
@@ -350,7 +364,7 @@ func TestConvertToE2BSandboxIdentityMetadata(t *testing.T) {
 				Annotations: tt.annotations,
 			}}}
 
-			got := (&Controller{}).convertToE2BSandbox(sbx, "", "")
+			got := (&Controller{}).convertToE2BSandbox(sbx.Describe(), infra.SandboxCredentials{}, "")
 			assert.Equal(t, tt.expectID, got.SandboxID)
 			assert.Equal(t, "team-a/sandbox-a", got.Metadata[models.MetadataKeySandboxResource])
 		})

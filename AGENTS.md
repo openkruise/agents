@@ -13,6 +13,14 @@ This file contains repository-wide rules.
 
 ### Sandbox-manager Runtime Contract
 
+- Each Sandbox instance has one opaque public Sandbox ID, globally unique
+  across all backends and tenants. It is immutable from first publication
+  and must never be reused, even after deletion.
+- OpenKruise's legacy `namespace--name` scheme violates this contract. Recreating
+  a Sandbox under the same name in the same namespace repeats the ID. The
+  standard short-ID generator fixes this by assigning a fresh ID per delivery.
+  The legacy scheme remains only for compatibility. Users who retain it bear
+  the consequences of ID reuse.
 - Preserve underlying error detail in sandbox-manager error messages within
   established public error categories, status mappings, and authorization-gated
   disclosure rules.

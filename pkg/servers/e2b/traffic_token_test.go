@@ -101,6 +101,33 @@ func TestRefreshTrafficAccessToken(t *testing.T) {
 			wantMessage: "Traffic access token issuer is unavailable",
 		},
 		{
+			name: "owner changes during issuance",
+			change: func(ctx context.Context, client ctrlclient.Client, sbx *v1alpha1.Sandbox) error {
+				sbx.Annotations[v1alpha1.AnnotationOwner] = "another-owner"
+				return client.Update(ctx, sbx)
+			},
+			wantStatus:  http.StatusNotFound,
+			wantMessage: "Sandbox not found",
+		},
+		{
+			name: "sandbox becomes provisioning during issuance",
+			change: func(ctx context.Context, client ctrlclient.Client, sbx *v1alpha1.Sandbox) error {
+				sbx.Status.Conditions[0].Status = metav1.ConditionFalse
+				return client.Status().Update(ctx, sbx)
+			},
+			wantStatus:  http.StatusConflict,
+			wantMessage: "Sandbox cannot refresh its traffic access token",
+		},
+		{
+			name: "sandbox reserved after failure during issuance",
+			change: func(ctx context.Context, client ctrlclient.Client, sbx *v1alpha1.Sandbox) error {
+				sbx.Labels[v1alpha1.LabelSandboxReservedFailed] = v1alpha1.True
+				return client.Update(ctx, sbx)
+			},
+			wantStatus:  http.StatusNotFound,
+			wantMessage: "Sandbox not found",
+		},
+		{
 			name: "traffic JWT disabled during issuance",
 			change: func(ctx context.Context, client ctrlclient.Client, sbx *v1alpha1.Sandbox) error {
 				delete(sbx.Annotations, identity.AnnotationEnableJwtAuth)

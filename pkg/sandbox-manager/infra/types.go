@@ -56,8 +56,8 @@ type TemplateInfo struct {
 }
 
 type SaveTimeoutOptions struct {
-	Timeout          timeout.Options
-	ExtraAnnotations map[string]string
+	Timeout         timeout.Options
+	PausedRetention *string
 }
 
 // SandboxTimeoutOffsets describes lifecycle deadlines relative to each backend
@@ -164,9 +164,8 @@ type ClaimSandboxOptions struct {
 	ClaimTimeout time.Duration
 	// WaitReadyTimeout bounds the ready wait.
 	WaitReadyTimeout time.Duration
-	// GenerateID supplies the final public ID for this attempt. Nil means the
-	// claim must use the name-derived legacy ID. The capability never receives
-	// a candidate object.
+	// GenerateID supplies a fresh public ID for each persistence attempt.
+	// When nil, the backend determines the final ID.
 	GenerateID func() (string, error) `json:"-"`
 	// OpenKruise carries OpenKruise-specific choices.
 	OpenKruise OpenKruiseClaimOptions
@@ -219,8 +218,8 @@ type CloneSandboxOptions struct {
 	// MemoryPersistence overrides memory persistence; nil inherits the
 	// checkpoint/template value.
 	MemoryPersistence *bool
-	// GenerateID supplies the final public ID for this attempt. Nil means the
-	// name-derived legacy ID.
+	// GenerateID supplies a fresh public ID for each persistence attempt.
+	// When nil, the backend determines the final ID.
 	GenerateID func() (string, error) `json:"-"`
 	// OpenKruise carries OpenKruise-specific choices.
 	OpenKruise OpenKruiseCloneOptions

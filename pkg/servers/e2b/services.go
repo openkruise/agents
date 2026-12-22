@@ -29,7 +29,6 @@ import (
 	"k8s.io/klog/v2"
 
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
-	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
@@ -51,11 +50,12 @@ func (sc *Controller) DescribeSandbox(r *http.Request) (web.ApiResponse[*models.
 		return web.ApiResponse[*models.Sandbox]{}, apiErr
 	}
 
-	sandbox := sc.convertToE2BSandbox(sbx, sandboxobservation.AccessToken(sbx), domain)
+	info := sbx.Info()
+	sandbox := sc.convertToE2BSandbox(info, sbx.Credentials(), domain)
 
 	// Query current network CRs and populate allowOut/denyOut.
 	// Errors are logged but do not fail the describe request.
-	if netConfig, netErr := sbx.SelectNetworkPolicy(r.Context()); netErr != nil {
+	if netConfig, netErr := sc.manager.SelectNetworkPolicy(r.Context(), sbx); netErr != nil {
 		log.Error(netErr, "failed to query network config", "id", id)
 	} else if netConfig != nil {
 		sandbox.Network = &models.SandboxNetworkConfig{
@@ -166,12 +166,13 @@ func (sc *Controller) BrowserUse(r *http.Request) (web.ApiResponse[*browserHandS
 	}
 	// Only a ready, running instance may be connected; a paused one passes the
 	// live lookup but is rejected here.
-	if state, _ := sbx.GetState(); state != sandboxstate.Running {
+	info := sbx.Info()
+	if info.State != sandboxstate.Running {
 		return web.ApiResponse[*browserHandShake]{}, withSandboxResourceContext(&web.ApiError{
 			Message: fmt.Sprintf("Failed to proxy request to sandbox port %d: sandbox is not running", cdpPort),
 		}, sbx)
 	}
-	endpoint, err := connectionAddress(sbx.GetIP(), cdpPort)
+	endpoint, err := connectionAddress(info.IP, cdpPort)
 	if err != nil {
 		return web.ApiResponse[*browserHandShake]{}, withSandboxResourceContext(&web.ApiError{
 			Message: fmt.Sprintf("Failed to proxy request to sandbox port %d: %v", cdpPort, err),

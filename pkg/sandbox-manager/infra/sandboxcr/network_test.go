@@ -37,6 +37,8 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/stretchr/testify/assert"
@@ -347,6 +349,7 @@ func TestCreateSelectNetworkPolicy_RoundTrip(t *testing.T) {
 			infraInstance, fc := NewTestInfra(t)
 
 			sbx := createTestSandbox("network-rt-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
+			sbx.UID = "sandbox-uid"
 			CreateSandboxWithStatus(t, fc, sbx)
 
 			// Wait for cache to sync
@@ -382,6 +385,7 @@ func TestUpdateSelectNetworkPolicy_RoundTrip(t *testing.T) {
 
 	// This existing sandbox still uses TrafficPolicy after the default changes.
 	sbx := createTestSandbox("network-update-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
+	sbx.UID = "sandbox-uid"
 	CreateSandboxWithStatus(t, fc, sbx)
 
 	var sandbox infra.Sandbox
@@ -476,6 +480,7 @@ func TestUpdateSelectNetworkPolicy_RoundTrip(t *testing.T) {
 func TestUpdateSelectNetworkPolicy_ExistingAnnotation(t *testing.T) {
 	infraInstance, fc := NewTestInfra(t)
 	sbx := createTestSandbox("existing-network-annotation", "test-user", agentsv1alpha1.SandboxRunning, true)
+	sbx.UID = "sandbox-uid"
 	// The current default is legacy, but this sandbox was delivered in annotation mode.
 	sbx.Annotations[agentsv1alpha1.AnnotationE2BNetwork] = `{"network":{"allowOut":["192.0.2.10"]}}`
 	CreateSandboxWithStatus(t, fc, sbx)
@@ -490,6 +495,9 @@ func TestUpdateSelectNetworkPolicy_ExistingAnnotation(t *testing.T) {
 		return err == nil
 	}, time.Second, 10*time.Millisecond)
 
+	// Describe reads the policy from the same observation as the other fields.
+	sbx.Annotations[agentsv1alpha1.AnnotationE2BNetwork] = `{"network":{"allowOut":["192.0.2.11"]}}`
+	require.NoError(t, fc.Update(t.Context(), sbx))
 	network, err := sandbox.SelectNetworkPolicy(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, &infra.SandboxNetworkConfig{AllowOut: []string{"192.0.2.10"}}, network)
@@ -612,6 +620,7 @@ func TestUpdateSecurityRules(t *testing.T) {
 	infraInstance, fc := NewTestInfra(t)
 
 	sbx := createTestSandbox("security-rules-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
+	sbx.UID = "sandbox-uid"
 	CreateSandboxWithStatus(t, fc, sbx)
 
 	var sandbox *Sandbox
@@ -655,7 +664,74 @@ func TestUpdateSecurityRules(t *testing.T) {
 	require.NoError(t, sandbox.updateSecurityRules(t.Context(), ""))
 }
 
-func TestUpdateAnnotationValue(t *testing.T) {
+func TestNetworkUpdateRechecksAnnotationsOnConflict(t *testing.T) {
+	const profile = `{"tcpRules":[{"name":"deny-ssh","match":[{"ports":[22]}],"action":"Deny"}]}`
+	tests := []struct {
+		name, annotation string
+		before, after    string
+		policy           infra.SandboxNetworkConfig
+		wantErr          error
+		wantMessage      string
+	}{
+		{
+			name: "inline profile added", annotation: agentsv1alpha1.AnnotationSecurityProfile,
+			after: profile, wantErr: infra.ErrNetworkHeadersWithInlineProfile,
+			policy: infra.SandboxNetworkConfig{
+				AllowOut:    []string{"api.example.com"},
+				HeaderRules: map[string]map[string]string{"api.example.com": {"x-test": "updated"}},
+			},
+		},
+		{
+			name: "recorded backend changed", annotation: agentsv1alpha1.AnnotationE2BNetwork,
+			before: `{"network":{}}`, wantMessage: "network backend changed",
+			policy: infra.SandboxNetworkConfig{AllowOut: []string{"8.8.8.8"}, HeaderRules: map[string]map[string]string{}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sbx := createTestSandbox("network-conflict", "owner", agentsv1alpha1.SandboxRunning, true)
+			sbx.UID, sbx.ResourceVersion = "sandbox-uid", "1"
+			if tt.before != "" {
+				sbx.Annotations[tt.annotation] = tt.before
+			}
+			authorized := sbx.DeepCopy()
+			key := ctrlclient.ObjectKeyFromObject(sbx)
+			testCache, fc := newRetryUpdateTestCache(t, sbx, authorized, func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.UpdateOption) error {
+				var latest agentsv1alpha1.Sandbox
+				require.NoError(t, c.Get(ctx, key, &latest))
+				if latest.Annotations[tt.annotation] != tt.after {
+					if tt.after == "" {
+						delete(latest.Annotations, tt.annotation)
+					} else {
+						latest.Annotations[tt.annotation] = tt.after
+					}
+					require.NoError(t, c.Update(ctx, &latest))
+				}
+				return c.Update(ctx, obj, opts...)
+			})
+
+			err := AsSandbox(authorized, testCache).UpdateNetworkPolicy(t.Context(), tt.policy)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.ErrorContains(t, err, tt.wantMessage)
+			}
+			var stored agentsv1alpha1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), key, &stored))
+			if tt.after == "" {
+				assert.NotContains(t, stored.Annotations, tt.annotation)
+			} else {
+				assert.Equal(t, tt.after, stored.Annotations[tt.annotation])
+			}
+			assert.NotContains(t, stored.Annotations, agentsv1alpha1.AnnotationSecurityRules)
+			var policies agentsv1alpha1.TrafficPolicyList
+			require.NoError(t, fc.List(t.Context(), &policies))
+			assert.Empty(t, policies.Items)
+		})
+	}
+}
+
+func TestUpdateNetworkAnnotationValue(t *testing.T) {
 	const annotation = agentsv1alpha1.AnnotationE2BNetwork
 	const otherAnnotation = "example.com/other"
 	editErr := errors.New("edit failed")
@@ -762,7 +838,8 @@ func TestUpdateAnnotationValue(t *testing.T) {
 
 			sandbox := AsSandbox(authorized, testCache)
 			var seen []string
-			err := sandbox.updateAnnotationValue(t.Context(), annotation, func(current string) (string, error) {
+			err := sandbox.updateNetworkAnnotationValue(t.Context(), annotation, func(annotations map[string]string) (string, error) {
+				current := annotations[annotation]
 				seen = append(seen, current)
 				return tt.edit(current)
 			})
@@ -826,6 +903,7 @@ func TestUpdateNetworkPolicy_CreateWhenNoExisting(t *testing.T) {
 			infraInstance, fc := NewTestInfra(t)
 
 			sbx := createTestSandbox("network-update-create-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
+			sbx.UID = "sandbox-uid"
 			CreateSandboxWithStatus(t, fc, sbx)
 
 			var sandbox infra.Sandbox
@@ -860,6 +938,7 @@ func TestUpdateNetworkPolicy_PreservesExternalAnnotations(t *testing.T) {
 	infraInstance, fc := NewTestInfra(t)
 
 	sbx := createTestSandbox("network-annotation-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
+	sbx.UID = "sandbox-uid"
 	CreateSandboxWithStatus(t, fc, sbx)
 
 	var sandbox infra.Sandbox
@@ -923,12 +1002,155 @@ func TestUpdateNetworkPolicy_PreservesExternalAnnotations(t *testing.T) {
 	assert.ElementsMatch(t, []string{"10.0.0.0/8"}, result.DenyOut)
 }
 
+func TestNetworkUpdateRechecksState(t *testing.T) {
+	for _, tt := range []struct {
+		name                 string
+		annotation, reserved bool
+	}{
+		{name: "annotation expired", annotation: true},
+		{name: "traffic policy expired"},
+		{name: "annotation reserved after failure", annotation: true, reserved: true},
+		{name: "traffic policy reserved after failure", reserved: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sbx := createTestSandbox("network-update", "owner", agentsv1alpha1.SandboxRunning, true)
+			sbx.UID = "sandbox-uid"
+			sbx.ResourceVersion = "1"
+			if tt.annotation {
+				sbx.Annotations[agentsv1alpha1.AnnotationE2BNetwork] = `{"network":{}}`
+			}
+			authorized := sbx.DeepCopy()
+			invalidate := func(current *agentsv1alpha1.Sandbox) {
+				if tt.reserved {
+					current.Labels[agentsv1alpha1.LabelSandboxReservedFailed] = agentsv1alpha1.True
+				} else {
+					current.Spec.ShutdownTime = ptr.To(metav1.NewTime(time.Now().Add(-time.Minute)))
+				}
+			}
+			if !tt.annotation {
+				invalidate(sbx)
+				sbx.ResourceVersion = "2"
+			}
+			testCache, fc := newRetryUpdateTestCache(t, sbx, authorized, func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.UpdateOption) error {
+				// Force a conflict on the first annotation write after authorization.
+				if obj.GetResourceVersion() == authorized.ResourceVersion {
+					var latest agentsv1alpha1.Sandbox
+					require.NoError(t, c.Get(ctx, ctrlclient.ObjectKeyFromObject(obj), &latest))
+					invalidate(&latest)
+					require.NoError(t, c.Update(ctx, &latest))
+				}
+				return c.Update(ctx, obj, opts...)
+			})
+			err := AsSandbox(authorized, testCache).UpdateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{AllowOut: []string{"8.8.8.8"}})
+			require.ErrorIs(t, err, infra.ErrSandboxNotFound)
+			var stored agentsv1alpha1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), ctrlclient.ObjectKeyFromObject(sbx), &stored))
+			assert.Equal(t, sbx.Annotations, stored.Annotations)
+			var policies agentsv1alpha1.TrafficPolicyList
+			require.NoError(t, fc.List(t.Context(), &policies))
+			assert.Empty(t, policies.Items)
+		})
+	}
+}
+
+func TestNetworkPolicyRejectsForeignObjects(t *testing.T) {
+	for _, kind := range []string{"Sandbox", "Pod", "TrafficPolicy"} {
+		t.Run(kind, func(t *testing.T) {
+			backend, fc := NewTestInfra(t)
+			original := createTestSandbox("network-owner", "owner", agentsv1alpha1.SandboxRunning, true)
+			original.UID = "original"
+			current := original.DeepCopy()
+			if kind == "Sandbox" {
+				current.UID = "replacement"
+			}
+			CreateSandboxWithStatus(t, fc, current)
+			s := AsSandbox(original, backend.Cache)
+			foreign := sandboxOwnerRef(original)
+			foreign.UID = "foreign"
+			policy := infra.SandboxNetworkConfig{AllowOut: []string{"8.8.8.8"}}
+
+			if kind == "Pod" {
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+					Name: original.Name, Namespace: original.Namespace,
+					OwnerReferences: []metav1.OwnerReference{foreign},
+				}}
+				require.NoError(t, fc.Create(t.Context(), pod))
+			}
+			if kind == "TrafficPolicy" {
+				tp := buildTrafficPolicy([]string{"1.2.3.4/32"}, nil, nil, original.Namespace, s.GetSandboxID(), original, metav1.LabelSelector{})
+				tp.OwnerReferences = []metav1.OwnerReference{foreign}
+				require.NoError(t, fc.Create(t.Context(), tp))
+			} else {
+				require.ErrorIs(t, s.CreateNetworkPolicy(t.Context(), policy), claim.ErrSandboxIdentityChanged)
+			}
+			require.ErrorIs(t, s.UpdateNetworkPolicy(t.Context(), policy), claim.ErrSandboxIdentityChanged)
+			if kind != "Pod" {
+				require.ErrorIs(t, s.UpdateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{}), claim.ErrSandboxIdentityChanged)
+			}
+			selected, err := s.SelectNetworkPolicy(t.Context())
+			require.Nil(t, selected)
+			var stored agentsv1alpha1.TrafficPolicyList
+			require.NoError(t, fc.List(t.Context(), &stored))
+			if kind == "TrafficPolicy" {
+				require.ErrorIs(t, err, claim.ErrSandboxIdentityChanged)
+				require.Len(t, stored.Items, 1)
+				assert.Equal(t, foreign, stored.Items[0].OwnerReferences[0])
+				assert.Equal(t, "1.2.3.4/32", stored.Items[0].Spec.Egress.Rules[0].To[0].CIDR)
+			} else {
+				require.NoError(t, err)
+				assert.Empty(t, stored.Items)
+			}
+		})
+	}
+}
+
+func TestTrafficPolicyWriteConflict(t *testing.T) {
+	for _, clear := range []bool{true, false} {
+		t.Run(fmt.Sprintf("clear=%t", clear), func(t *testing.T) {
+			_, fc := NewTestInfra(t)
+			sbx := createTestSandbox("network-conflict", "owner", agentsv1alpha1.SandboxRunning, true)
+			sbx.UID = "sandbox-uid"
+			CreateSandboxWithStatus(t, fc, sbx)
+			tp := buildTrafficPolicy([]string{"1.2.3.4/32"}, nil, nil, sbx.Namespace, sandboxid.Resolve(sbx), sbx, metav1.LabelSelector{})
+			tp.UID = "policy-uid"
+			require.NoError(t, fc.Create(t.Context(), tp))
+			conflicting := interceptor.NewClient(fc.(ctrlclient.WithWatch), interceptor.Funcs{
+				List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+					require.NoError(t, c.List(ctx, list, opts...))
+					tp.Spec.Priority++
+					return c.Update(ctx, tp)
+				},
+				Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+					options := (&ctrlclient.DeleteOptions{}).ApplyOptions(opts)
+					require.NotNil(t, options.Preconditions)
+					require.Equal(t, &tp.UID, options.Preconditions.UID)
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+			s := AsSandbox(sbx, staticClientProvider{client: conflicting})
+			var policy infra.SandboxNetworkConfig
+			if !clear {
+				policy.AllowOut = []string{"8.8.8.8"}
+			}
+			err := s.UpdateNetworkPolicy(t.Context(), policy)
+			require.True(t, apierrors.IsConflict(err), "expected a version conflict, got %v", err)
+			assert.Equal(t, managererrors.ErrorInternal, managererrors.GetErrCode(err))
+			var stored agentsv1alpha1.TrafficPolicy
+			require.NoError(t, fc.Get(t.Context(), ctrlclient.ObjectKeyFromObject(tp), &stored))
+			require.Equal(t, tp.Spec, stored.Spec)
+		})
+	}
+}
+
 func TestUpdateNetworkPolicyKeepsCachedFieldsReadOnly(t *testing.T) {
 	for _, failPatch := range []bool{false, true} {
 		t.Run(fmt.Sprintf("patch_failure=%t", failPatch), func(t *testing.T) {
 			sbx := createTestSandbox("network-readonly", "test-user", agentsv1alpha1.SandboxRunning, true)
+			sbx.UID = "sandbox-uid"
 			cached := buildTrafficPolicy([]string{"1.2.3.4/32"}, nil, nil, sbx.Namespace, sandboxid.Resolve(sbx), sbx, metav1.LabelSelector{})
 			cached.Name = "cached-policy"
+			cached.UID = "cached-uid"
+			cached.ResourceVersion = "9"
 			cached.Annotations["external"] = "preserved"
 			before := cached.DeepCopy()
 			scheme := runtime.NewScheme()
@@ -936,7 +1158,7 @@ func TestUpdateNetworkPolicyKeepsCachedFieldsReadOnly(t *testing.T) {
 			require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
 			patchErr := fmt.Errorf("injected patch failure")
 			patched := false
-			fc := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sbx).WithInterceptorFuncs(interceptor.Funcs{
 				List: func(_ context.Context, _ ctrlclient.WithWatch, list ctrlclient.ObjectList, _ ...ctrlclient.ListOption) error {
 					// Unsafe cache lists shallow-copy items, retaining shared maps.
 					list.(*agentsv1alpha1.TrafficPolicyList).Items = []agentsv1alpha1.TrafficPolicy{*cached}
@@ -947,6 +1169,8 @@ func TestUpdateNetworkPolicyKeepsCachedFieldsReadOnly(t *testing.T) {
 					data, err := patch.Data(obj)
 					require.NoError(t, err)
 					assert.Contains(t, string(data), "8.8.8.8/32")
+					assert.Contains(t, string(data), `"resourceVersion":"9"`)
+					assert.Contains(t, string(data), `"uid":"cached-uid"`)
 					assert.Equal(t, "preserved", obj.GetAnnotations()["external"])
 					// The client owns its request/response object and can update it.
 					obj.GetAnnotations()["client-response"] = "updated"
@@ -1059,6 +1283,25 @@ func TestTrafficPolicySelectorForPod(t *testing.T) {
 	}
 }
 
+func TestTrafficPolicySelectorIgnoresStalePodUID(t *testing.T) {
+	backend, fc := NewTestInfra(t)
+	sbx := createTestSandbox("recreated", "owner", agentsv1alpha1.SandboxRunning, true)
+	sbx.UID = "new-uid"
+	CreateSandboxWithStatus(t, fc, sbx)
+	old := sandboxOwnerRef(sbx)
+	old.UID = "old-uid"
+	require.NoError(t, fc.Create(t.Context(), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: sbx.Namespace, Name: sbx.Name,
+		OwnerReferences: []metav1.OwnerReference{old},
+		Labels:          map[string]string{agentsv1alpha1.LabelSandboxUID: string(old.UID)},
+	}}))
+	require.NoError(t, AsSandbox(sbx, backend.Cache).CreateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{AllowOut: []string{"example.com"}}))
+	var policies agentsv1alpha1.TrafficPolicyList
+	require.NoError(t, fc.List(t.Context(), &policies))
+	require.Len(t, policies.Items, 1)
+	assert.Equal(t, map[string]string{agentsv1alpha1.LabelSandboxUID: string(sbx.UID)}, policies.Items[0].Spec.Selector.MatchLabels)
+}
+
 // TestUpdateNetworkPolicy_RecomputesStaleSelector verifies that reconciling a
 // TrafficPolicy whose recorded selector no longer describes the pod converges
 // back to the derived one. The selector is derived from the pod's identity
@@ -1068,11 +1311,13 @@ func TestUpdateNetworkPolicy_RecomputesStaleSelector(t *testing.T) {
 	infraInstance, fc := NewTestInfra(t)
 
 	sbx := createTestSandbox("network-stale-selector-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
+	sbx.UID = "sandbox-uid"
 	CreateSandboxWithStatus(t, fc, sbx)
 	require.NoError(t, fc.Create(t.Context(), &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: sbx.Namespace,
-			Name:      sbx.Name,
+			Namespace:       sbx.Namespace,
+			Name:            sbx.Name,
+			OwnerReferences: []metav1.OwnerReference{sandboxOwnerRef(sbx)},
 			Labels: map[string]string{
 				agentsv1alpha1.LabelSandboxUID:  string(sbx.UID),
 				agentsv1alpha1.LabelSandboxName: sbx.Name,
@@ -1178,15 +1423,53 @@ func TestTrafficPolicySelector_UsesBoundPodName(t *testing.T) {
 			Labels:    map[string]string{agentsv1alpha1.LabelSandboxName: sbx.Name},
 		}},
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-			Namespace: sbx.Namespace,
-			Name:      "bound-pod",
-			Labels:    map[string]string{agentsv1alpha1.LabelSandboxUID: string(sbx.UID)},
+			Namespace:       sbx.Namespace,
+			Name:            "bound-pod",
+			OwnerReferences: []metav1.OwnerReference{sandboxOwnerRef(sbx)},
+			Labels:          map[string]string{agentsv1alpha1.LabelSandboxUID: string(sbx.UID)},
 		}},
 	).Build()
 
 	selector, err := (&Sandbox{Sandbox: sbx}).trafficPolicySelector(t.Context(), fc)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{agentsv1alpha1.LabelSandboxUID: string(sbx.UID)}, selector.MatchLabels)
+}
+
+// TestCreateNetworkPolicyRefreshesBeforeSelector verifies the selector and
+// TrafficPolicy are derived from the refreshed Sandbox observation rather than
+// a stale wrapper snapshot.
+func TestCreateNetworkPolicyRefreshesBeforeSelector(t *testing.T) {
+	original := createTestSandbox("refresh-first-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
+	original.UID = "sandbox-uid"
+	original.ResourceVersion = "1"
+	latest := original.DeepCopy()
+	latest.ResourceVersion = "2"
+	latest.Status.PodInfo.Name = "bound-pod"
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+	var created *agentsv1alpha1.TrafficPolicy
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		latest,
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace:       original.Namespace,
+			Name:            "bound-pod",
+			OwnerReferences: []metav1.OwnerReference{sandboxOwnerRef(original)},
+			Labels:          map[string]string{agentsv1alpha1.LabelSandboxUID: string(original.UID)},
+		}},
+	).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(_ context.Context, _ ctrlclient.WithWatch, obj ctrlclient.Object, _ ...ctrlclient.CreateOption) error {
+			created = obj.(*agentsv1alpha1.TrafficPolicy).DeepCopy()
+			return nil
+		},
+	}).Build()
+	s := &Sandbox{Sandbox: original, Cache: staticClientProvider{client: fc}}
+
+	require.NoError(t, s.CreateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{AllowOut: []string{"1.2.3.4"}}))
+	require.NotNil(t, created)
+	assert.Equal(t, map[string]string{agentsv1alpha1.LabelSandboxUID: string(original.UID)}, created.Spec.Selector.MatchLabels)
+	assert.Equal(t, "2", s.ResourceVersion)
 }
 
 // TestTrafficPolicySelector_PodGetError covers the non-NotFound branch: a pod
@@ -1208,6 +1491,8 @@ func TestCreateNetworkPolicy_PodGetError(t *testing.T) {
 		Sandbox: createTestSandbox("create-err-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true),
 		Cache:   staticClientProvider{client: newPodGetErrClient(t)},
 	}
+	sbx.UID = "sandbox-uid"
+	require.NoError(t, sbx.Cache.GetClient().Create(t.Context(), sbx.Sandbox))
 
 	err := sbx.CreateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{AllowOut: []string{"1.2.3.4"}})
 	require.Error(t, err)
@@ -1221,6 +1506,8 @@ func TestUpdateNetworkPolicy_PodGetError(t *testing.T) {
 		Sandbox: createTestSandbox("update-err-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true),
 		Cache:   staticClientProvider{client: newPodGetErrClient(t)},
 	}
+	sbx.UID = "sandbox-uid"
+	require.NoError(t, sbx.Cache.GetClient().Create(t.Context(), sbx.Sandbox))
 
 	err := sbx.UpdateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{AllowOut: []string{"1.2.3.4"}})
 	require.Error(t, err)

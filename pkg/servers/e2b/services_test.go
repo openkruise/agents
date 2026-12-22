@@ -68,11 +68,8 @@ import (
 
 func imageChecker(image string, controller *Controller) func(t *testing.T, resp *models.Sandbox) {
 	return func(t *testing.T, resp *models.Sandbox) {
-		sbx, err := controller.manager.GetSandbox(t.Context(), keys.AdminKeyID.String(), []string{sandboxstate.Running, sandboxstate.Paused}, infra.GetSandboxOptions{
-			SandboxID: resp.SandboxID,
-		})
-		assert.NoError(t, err)
-		assert.Equal(t, image, sbx.GetImage())
+		sbx := GetSandbox(t, resp.SandboxID, getTestCRClient(controller))
+		assert.Equal(t, image, claim.GetImage(sbx))
 	}
 }
 
@@ -297,7 +294,9 @@ func TestCreateSandbox(t *testing.T) {
 					SandboxID: resp.SandboxID,
 				})
 				assert.NoError(t, err)
-				assert.Equal(t, timeout.Options{}, sbx.GetTimeout())
+				info := sbx.Info()
+				assert.True(t, info.ShutdownTime.IsZero())
+				assert.True(t, info.PauseTime.IsZero())
 			},
 		},
 		{
@@ -401,8 +400,7 @@ func TestCreateSandbox(t *testing.T) {
 
 				assert.Equal(t, "mount-scope", sbx.Annotations["provider.example/auth"])
 				assert.Equal(t, "mount-scope", resp.Metadata["provider.example/auth"])
-				filter := getListFilter(ListSandboxesRequest{Metadata: map[string]string{"provider.example/auth": "mount-scope"}})
-				assert.True(t, filter(sandboxcr.AsSandbox(sbx, getTestCache(controller))))
+				assert.True(t, sandboxcr.AsSandbox(sbx, getTestCache(controller)).MatchesMetadata(map[string]string{"provider.example/auth": "mount-scope"}))
 			},
 		},
 		{
@@ -430,14 +428,10 @@ func TestCreateSandbox(t *testing.T) {
 
 				assert.NotContains(t, sbx.Spec.Template.Labels, "regular-metadata-key")
 
-				sandboxFromManager, err := controller.manager.GetSandbox(t.Context(), keys.AdminKeyID.String(), []string{sandboxstate.Running, sandboxstate.Paused}, infra.GetSandboxOptions{
-					SandboxID: resp.SandboxID,
-				})
-				assert.NoError(t, err)
-				assert.NotNil(t, sandboxFromManager.GetPodLabels())
-				assert.Equal(t, "my-app", sandboxFromManager.GetPodLabels()["app"])
-				assert.Equal(t, "test", sandboxFromManager.GetPodLabels()["environment"])
-				assert.Equal(t, "backend", sandboxFromManager.GetPodLabels()["team"])
+				podLabels := claim.GetPodLabels(sbx)
+				assert.Equal(t, "my-app", podLabels["app"])
+				assert.Equal(t, "test", podLabels["environment"])
+				assert.Equal(t, "backend", podLabels["team"])
 			},
 		},
 		{
@@ -1317,9 +1311,10 @@ func TestCloneSandbox(t *testing.T) {
 					SandboxID: resp.SandboxID,
 				})
 				require.NoError(t, err)
-				assert.Empty(t, persisted.GetTrafficAccessToken())
-				assert.Empty(t, persisted.GetTrafficAccessTokenExpiration())
-				for _, value := range persisted.GetAnnotations() {
+				credentials := persisted.Credentials()
+				assert.Empty(t, credentials.TrafficAccessToken)
+				assert.Empty(t, credentials.TrafficAccessTokenExpiration)
+				for _, value := range GetSandbox(t, resp.SandboxID, getTestCRClient(controller)).Annotations {
 					assert.NotEqual(t, resp.TrafficAccessToken, value)
 					assert.NotEqual(t, resp.TrafficAccessTokenExpiration, value)
 				}
@@ -1368,7 +1363,9 @@ func TestCloneSandbox(t *testing.T) {
 					SandboxID: resp.SandboxID,
 				})
 				assert.NoError(t, err)
-				assert.Equal(t, timeout.Options{}, sbx.GetTimeout())
+				info := sbx.Info()
+				assert.True(t, info.ShutdownTime.IsZero())
+				assert.True(t, info.PauseTime.IsZero())
 			},
 		},
 		{
@@ -1384,8 +1381,9 @@ func TestCloneSandbox(t *testing.T) {
 				})
 				assert.NoError(t, err)
 				// When autoPause is true, both ShutdownTime and PauseTime should be set
-				assert.NotNil(t, sbx.GetTimeout().ShutdownTime)
-				assert.NotNil(t, sbx.GetTimeout().PauseTime)
+				info := sbx.Info()
+				assert.False(t, info.ShutdownTime.IsZero())
+				assert.False(t, info.PauseTime.IsZero())
 			},
 		},
 		{
@@ -1478,8 +1476,7 @@ func TestCloneSandbox(t *testing.T) {
 				assert.JSONEq(t, `[{"pvName":"test-clone-csi-pv","mountPath":"/mnt/data"}]`, sbx.Annotations[v1alpha1.AnnotationCSIVolumeConfig])
 				assert.Equal(t, "new-mount-scope", sbx.Annotations[v1alpha1.AnnotationStorageAuth])
 				assert.Equal(t, "new-mount-scope", resp.Metadata[v1alpha1.AnnotationStorageAuth])
-				filter := getListFilter(ListSandboxesRequest{Metadata: map[string]string{v1alpha1.AnnotationStorageAuth: "new-mount-scope"}})
-				assert.True(t, filter(sandboxcr.AsSandbox(sbx, getTestCache(controller))))
+				assert.True(t, sandboxcr.AsSandbox(sbx, getTestCache(controller)).MatchesMetadata(map[string]string{v1alpha1.AnnotationStorageAuth: "new-mount-scope"}))
 			},
 		},
 		{

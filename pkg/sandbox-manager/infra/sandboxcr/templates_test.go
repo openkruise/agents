@@ -41,6 +41,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/templatebuild"
 )
@@ -396,15 +397,35 @@ func capturedBuildFixture() (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint) {
 }
 
 func TestTemplateBuildSandboxExclusions(t *testing.T) {
-	i, _ := NewTestInfra(t)
+	i, c := NewTestInfra(t)
 	v := readyBuildVersion()
 	reserved := createTestSandbox("reserved", "user", v1alpha1.SandboxRunning, true)
 	reserved.UID = "reserved-uid"
 	reserved.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(v, v1alpha1.SandboxTemplateControllerKind)}
 	delivered := createTestSandbox("delivered", "user", v1alpha1.SandboxRunning, true)
 	delivered.UID = "delivered-uid"
-	got := i.asSandboxes([]*v1alpha1.Sandbox{reserved, delivered})
+	CreateSandboxWithStatus(t, c, reserved)
+	CreateSandboxWithStatus(t, c, delivered)
+	got, err := i.SelectSandboxes(t.Context(), infra.SelectSandboxesOptions{User: "user"})
+	require.NoError(t, err)
 	require.Len(t, got, 1)
+	assert.Equal(t, delivered.Name, got[0].GetName())
+
+	opts := infra.GetSandboxOptions{Namespace: reserved.Namespace, SandboxID: sandboxid.Resolve(reserved)}
+	_, err = i.GetSandbox(t.Context(), opts)
+	assert.ErrorIs(t, err, infra.ErrSandboxNotFound)
+
+	// Only the fresh observation identifies the template build.
+	stale := reserved.DeepCopy()
+	stale.OwnerReferences = nil
+	stale.ResourceVersion = "10"
+	reserved.ResourceVersion = "20"
+	fallback, reader := newInfraWithRetryingCache(&retryingClaimedSandboxCache{sandbox: stale, succeedAfter: 1}, reserved)
+	setRouteResourceVersion(fallback, opts.SandboxID, reserved.ResourceVersion)
+	_, err = fallback.GetSandbox(t.Context(), opts)
+	assert.Equal(t, int64(1), reader.getCalls.Load())
+	assert.ErrorIs(t, err, infra.ErrSandboxNotFound)
+
 	_, ok := quotaSnapshotFromSandbox(reserved)
 	assert.False(t, ok)
 	_, ok = quotaSnapshotFromSandbox(delivered)

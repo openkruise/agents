@@ -321,7 +321,7 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 		log.Error(finalErr, "failed to clone sandbox", "metrics", metrics.String())
 		return nil, metrics.Summary(), buildCloneError(finalErr)
 	}
-	log.Info("sandbox cloned", "sandbox", klog.KObj(clonedSandbox), "metrics", metrics.String())
+	log.Info("sandbox cloned", "sandbox", klog.KRef(clonedSandbox.GetGroup(), clonedSandbox.GetName()), "metrics", metrics.String())
 	return clonedSandbox, metrics.Summary(), nil
 }
 
@@ -449,6 +449,12 @@ func templateInfoOf(tmpl *v1alpha1.SandboxSet) infra.TemplateInfo {
 	}
 }
 
+// isDeliveredSandboxInstance excludes template build sandboxes from both
+// inventory and instance lookup, even if they carry delivery markers.
+func isDeliveredSandboxInstance(sbx *v1alpha1.Sandbox) bool {
+	return utils.IsSandboxDelivered(sbx) && sandboxtemplate.VersionOwnerReference(sbx) == nil
+}
+
 func (i *Infra) SelectSandboxes(ctx context.Context, opts infra.SelectSandboxesOptions) ([]infra.Sandbox, error) {
 	objects, err := i.Cache.ListSandboxes(ctx, cache.ListSandboxesOptions{
 		Namespace: opts.Namespace,
@@ -457,18 +463,32 @@ func (i *Infra) SelectSandboxes(ctx context.Context, opts infra.SelectSandboxesO
 	if err != nil {
 		return nil, err
 	}
-	return i.asSandboxes(objects), nil
-}
-
-func (i *Infra) asSandboxes(objects []*v1alpha1.Sandbox) []infra.Sandbox {
-	var sandboxes = make([]infra.Sandbox, 0, len(objects))
+	// Detect conflicts within this scoped read before filtering or pagination
+	// in Manager can hide one of the two instances.
+	byID := make(map[string]*v1alpha1.Sandbox, len(objects))
+	sandboxes := make([]infra.Sandbox, 0, len(objects))
 	for _, obj := range objects {
-		if !utils.IsSandboxDelivered(obj) || sandboxtemplate.VersionOwnerReference(obj) != nil || !expectations.ResourceVersionExpectationSatisfied(obj) {
+		if !isDeliveredSandboxInstance(obj) {
+			continue
+		}
+		id := sandboxid.Resolve(obj)
+		if previous := byID[id]; previous != nil {
+			if err := claim.VerifySandboxIdentity(previous, obj); err != nil {
+				klog.FromContext(ctx).Error(err, "conflicting sandbox ID in list",
+					"sandboxID", id,
+					"firstSandbox", klog.KObj(previous), "firstUID", previous.UID,
+					"secondSandbox", klog.KObj(obj), "secondUID", obj.UID)
+				return nil, fmt.Errorf("%w: %w", infra.ErrSandboxIDAmbiguous, err)
+			}
+			continue
+		}
+		byID[id] = obj
+		if !expectations.ResourceVersionExpectationSatisfied(obj) {
 			continue
 		}
 		sandboxes = append(sandboxes, AsSandbox(obj, i.Cache))
 	}
-	return sandboxes
+	return sandboxes, nil
 }
 
 func (i *Infra) SelectSucceededCheckpoints(ctx context.Context, opts infra.SelectSucceededCheckpointsOptions) ([]infra.CheckpointInfo, error) {
@@ -610,13 +630,7 @@ func (i *Infra) getSandboxFromAPIReader(ctx context.Context, original *v1alpha1.
 		}
 		return nil, err
 	}
-	if !utils.IsSandboxDelivered(fresh) {
-		return nil, fmt.Errorf("%w: %s", cache.ErrSandboxNotFound, sandboxID)
-	}
-	if sandboxid.Resolve(fresh) != sandboxID {
-		return nil, fmt.Errorf("%w: %s", cache.ErrSandboxNotFound, sandboxID)
-	}
-	if sandboxobservation.IsReservedFailedSandbox(fresh.Labels) {
+	if !isDeliveredSandboxInstance(fresh) || sandboxid.Resolve(fresh) != sandboxID || sandboxobservation.IsReservedFailedSandbox(fresh.Labels) {
 		return nil, fmt.Errorf("%w: %s", cache.ErrSandboxNotFound, sandboxID)
 	}
 	if err := claim.VerifySandboxIdentity(original, fresh); err != nil {
@@ -639,7 +653,9 @@ func (i *Infra) GetSandbox(ctx context.Context, opts infra.GetSandboxOptions) (i
 		}
 		return nil, err
 	}
-	return AsSandbox(sandbox, i.Cache), nil
+	bound := AsSandbox(sandbox, i.Cache)
+	bound.boundInfra = i
+	return bound, nil
 }
 
 func (i *Infra) getSandboxObservation(ctx context.Context, opts infra.GetSandboxOptions) (*v1alpha1.Sandbox, error) {
@@ -649,7 +665,7 @@ func (i *Infra) getSandboxObservation(ctx context.Context, opts infra.GetSandbox
 	}
 
 	if !isSandboxStale(ctx, lookup) {
-		if !utils.IsSandboxDelivered(lookup.sandbox) {
+		if !isDeliveredSandboxInstance(lookup.sandbox) {
 			return nil, fmt.Errorf("%w: sandbox %s has not been delivered", infra.ErrSandboxNotFound, opts.SandboxID)
 		}
 		return lookup.sandbox, nil

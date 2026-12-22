@@ -170,7 +170,7 @@ func simulateInplaceUpdateController(ctx context.Context, c client.Client) {
 
 var metricsAnnotationKey = v1alpha1.InternalPrefix + "metrics"
 
-func GetMetricsFromSandbox(t *testing.T, sbx infra.Sandbox) infra.ClaimMetrics {
+func GetMetricsFromSandbox(t *testing.T, sbx *Sandbox) infra.ClaimMetrics {
 	ms := sbx.GetAnnotations()[metricsAnnotationKey]
 	metrics := infra.ClaimMetrics{}
 	require.NoError(t, json.Unmarshal([]byte(ms), &metrics))
@@ -444,7 +444,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 		preProcess    func(t *testing.T, infra *Infra)
 		claimCtx      func(parent context.Context) context.Context
 		preModifier   func(sbx *v1alpha1.Sandbox, infra *Infra)
-		postCheck     func(t *testing.T, sbx infra.Sandbox)
+		postCheck     func(t *testing.T, sbx *Sandbox)
 		expectError   string
 		expectCause   error
 		expectRetries *int
@@ -457,7 +457,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 				User:     user,
 				Template: existTemplate,
 			},
-			postCheck: func(t *testing.T, sbx infra.Sandbox) {
+			postCheck: func(t *testing.T, sbx *Sandbox) {
 				assert.Equal(t, user, sbx.GetPodLabels()[v1alpha1.AnnotationOwner])
 				assert.Equal(t, v1alpha1.ClaimMethodHotStart, sbx.GetLabels()[v1alpha1.LabelSandboxClaimMethod])
 			},
@@ -505,7 +505,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 				Template: existTemplate,
 				Metadata: map[string]string{"test-annotation": "test-value"},
 			},
-			postCheck: func(t *testing.T, sbx infra.Sandbox) {
+			postCheck: func(t *testing.T, sbx *Sandbox) {
 				assert.Equal(t, "test-value", sbx.GetAnnotations()["test-annotation"])
 			},
 		},
@@ -532,8 +532,8 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 					InplaceUpdate: &infra.InplaceUpdateOptions{Image: "new-image"},
 				},
 			},
-			postCheck: func(t *testing.T, sbx infra.Sandbox) {
-				assert.Equal(t, "new-image", sbx.(*Sandbox).Spec.Template.Spec.Containers[0].Image)
+			postCheck: func(t *testing.T, sbx *Sandbox) {
+				assert.Equal(t, "new-image", sbx.Spec.Template.Spec.Containers[0].Image)
 				metrics := GetMetricsFromSandbox(t, sbx)
 				assert.Greater(t, metrics.WaitReady, time.Duration(0))
 			},
@@ -565,10 +565,10 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 					},
 				}
 			},
-			postCheck: func(t *testing.T, sbx infra.Sandbox) {
+			postCheck: func(t *testing.T, sbx *Sandbox) {
 				metrics := GetMetricsFromSandbox(t, sbx)
 				assert.Greater(t, metrics.WaitReady, time.Duration(0))
-				container := sbx.(*Sandbox).Spec.Template.Spec.Containers[0]
+				container := sbx.Spec.Template.Spec.Containers[0]
 				assert.Equal(t, resource.MustParse("1"), container.Resources.Requests[corev1.ResourceCPU])
 				assert.Equal(t, resource.MustParse("768Mi"), container.Resources.Requests[corev1.ResourceMemory])
 				assert.Equal(t, resource.MustParse("1"), container.Resources.Limits[corev1.ResourceCPU])
@@ -619,7 +619,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 				sbx.Annotations[v1alpha1.AnnotationRuntimeURL] = server.URL
 				sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken] = runtime.AccessToken
 			},
-			postCheck: func(t *testing.T, sbx infra.Sandbox) {
+			postCheck: func(t *testing.T, sbx *Sandbox) {
 				metrics := GetMetricsFromSandbox(t, sbx)
 				assert.Greater(t, metrics.InitRuntime, time.Duration(0))
 				assert.Greater(t, metrics.CSIMount, time.Duration(0))
@@ -656,7 +656,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 				}
 				infra.pickCache.Store(client.ObjectKeyFromObject(sbx).String(), struct{}{})
 			},
-			postCheck: func(t *testing.T, sbx infra.Sandbox) {
+			postCheck: func(t *testing.T, sbx *Sandbox) {
 				assert.Equal(t, "sbx-3", sbx.GetName())
 			},
 		},
@@ -693,8 +693,8 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 				err := infra.Cache.GetClient().Create(t.Context(), &sbs)
 				require.NoError(t, err)
 			},
-			postCheck: func(t *testing.T, sbx infra.Sandbox) {
-				assert.Equal(t, tmpl.Template.Spec.Containers[0].Name, sbx.(*Sandbox).Spec.Template.Spec.Containers[0].Name)
+			postCheck: func(t *testing.T, sbx *Sandbox) {
+				assert.Equal(t, tmpl.Template.Spec.Containers[0].Name, sbx.Spec.Template.Spec.Containers[0].Name)
 				assert.Equal(t, v1alpha1.ClaimMethodColdStart, sbx.GetLabels()[v1alpha1.LabelSandboxClaimMethod])
 			},
 		},
@@ -731,8 +731,8 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 				err := infra.Cache.GetClient().Create(t.Context(), &sbs)
 				require.NoError(t, err)
 			},
-			postCheck: func(t *testing.T, sbx infra.Sandbox) {
-				assert.Equal(t, "new-image", sbx.(*Sandbox).Spec.Template.Spec.Containers[0].Image)
+			postCheck: func(t *testing.T, sbx *Sandbox) {
+				assert.Equal(t, "new-image", sbx.Spec.Template.Spec.Containers[0].Image)
 			},
 		},
 		{
@@ -838,7 +838,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 			}
 			sbx, metrics, err := testInfra.ClaimSandbox(claimCtx, tt.options)
 			if err == nil && tt.available == 0 {
-				require.Equal(t, []infra.SandboxCreationResult{{UID: string(sbx.GetUID()), Namespace: sbx.GetNamespace(), Ready: true}}, metrics.CreationResults)
+				require.Equal(t, []infra.SandboxCreationResult{{UID: string(sbx.(*Sandbox).UID), Namespace: sbx.GetGroup(), Ready: true}}, metrics.CreationResults)
 			} else {
 				assert.Empty(t, metrics.CreationResults, "pool hits and pre-create failures produce no creation outcomes")
 			}
@@ -860,25 +860,26 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 				require.NotNil(t, sbx)
 				require.Len(t, metrics.ClaimResults, 1)
 				result := metrics.ClaimResults[0]
-				assert.Equal(t, string(sbx.GetUID()), result.UID)
+				assert.Equal(t, string(sbx.(*Sandbox).UID), result.UID)
 				assert.Equal(t, sandboxmetrics.ClaimResultSuccess, result.Result)
-				assert.Equal(t, sbx.GetLabels()[v1alpha1.LabelSandboxClaimMethod], result.Method)
-				assert.Equal(t, sbx.GetNamespace(), result.Namespace)
+				assert.Equal(t, sbx.Describe().OpenKruise.ClaimMethod, result.Method)
+				assert.Equal(t, sbx.GetGroup(), result.Namespace)
 				assert.GreaterOrEqual(t, result.Duration, time.Duration(0))
 				persisted := &v1alpha1.Sandbox{}
-				require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: sbx.GetNamespace(), Name: sbx.GetName()}, persisted))
+				require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: sbx.GetGroup(), Name: sbx.GetName()}, persisted))
 				assert.Equal(t, ControlPlaneSourceOrDefault(tt.options.ControlPlaneSource), persisted.Labels[v1alpha1.LabelSandboxSource])
-				annotations := sbx.GetAnnotations()
+				native := sbx.(*Sandbox)
+				annotations := native.GetAnnotations()
 				assert.NotEmpty(t, annotations[v1alpha1.AnnotationLock])
 				assert.Equal(t, tt.options.User, annotations[v1alpha1.AnnotationOwner])
 				metricsStr, err := json.Marshal(metrics)
 				require.NoError(t, err)
 				annotations[metricsAnnotationKey] = string(metricsStr)
-				sbx.SetAnnotations(annotations)
+				native.SetAnnotations(annotations)
 				if tt.postCheck != nil {
-					tt.postCheck(t, sbx)
+					tt.postCheck(t, native)
 				}
-				_, ok := testInfra.pickCache.Load(client.ObjectKeyFromObject(sbx.(*Sandbox).Sandbox).String())
+				_, ok := testInfra.pickCache.Load(client.ObjectKeyFromObject(native.Sandbox).String())
 				assert.False(t, ok)
 			}
 		})
@@ -2588,7 +2589,7 @@ func TestClaimSandbox_CreateOnNoStockWaitReadyFailure(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NotNil(t, claimed)
-			assert.Equal(t, attempts[1], claimed.GetAnnotations()[v1alpha1.AnnotationLock])
+			assert.Equal(t, attempts[1], claimed.GetQuotaAllocationID())
 		})
 	}
 }
@@ -2856,7 +2857,7 @@ func TestInfra_ClaimSandboxWithNamespace(t *testing.T) {
 		name      string
 		setup     func(t *testing.T, c client.Client)
 		options   infra.ClaimSandboxOptions
-		postCheck func(t *testing.T, sbx infra.Sandbox)
+		postCheck func(t *testing.T, sbx *Sandbox)
 	}{
 		{
 			name: "claims available sandbox only from requested namespace",
@@ -2902,8 +2903,8 @@ func TestInfra_ClaimSandboxWithNamespace(t *testing.T) {
 				Template:     "shared-template",
 				ClaimTimeout: 100 * time.Millisecond,
 			},
-			postCheck: func(t *testing.T, sbx infra.Sandbox) {
-				assert.Equal(t, "team-a", sbx.GetNamespace())
+			postCheck: func(t *testing.T, sbx *Sandbox) {
+				assert.Equal(t, "team-a", sbx.GetGroup())
 				assert.Equal(t, "team-a-sandbox", sbx.GetName())
 			},
 		},
@@ -2935,9 +2936,9 @@ func TestInfra_ClaimSandboxWithNamespace(t *testing.T) {
 				Template:     "shared-template",
 				ClaimTimeout: 500 * time.Millisecond,
 			},
-			postCheck: func(t *testing.T, sbx infra.Sandbox) {
-				assert.Equal(t, "team-b", sbx.GetNamespace())
-				assert.Equal(t, "team-b-image", sbx.GetImage())
+			postCheck: func(t *testing.T, sbx *Sandbox) {
+				assert.Equal(t, "team-b", sbx.GetGroup())
+				assert.Equal(t, "team-b-image", sbx.Spec.Template.Spec.Containers[0].Image)
 			},
 		},
 	}
@@ -2967,7 +2968,7 @@ func TestInfra_ClaimSandboxWithNamespace(t *testing.T) {
 			tt.setup(t, fc)
 			sbx, _, err := testInfra.ClaimSandbox(t.Context(), tt.options)
 			require.NoError(t, err)
-			tt.postCheck(t, sbx)
+			tt.postCheck(t, sbx.(*Sandbox))
 		})
 	}
 }
@@ -3121,7 +3122,7 @@ func TestPickAnAvailableSandbox_PrefersMatchingRevision(t *testing.T) {
 			require.NoError(t, claimErr)
 			require.NotNil(t, sbx)
 
-			hash := sbx.GetLabels()[v1alpha1.LabelTemplateHash]
+			hash := sbx.(*Sandbox).Labels[v1alpha1.LabelTemplateHash]
 			if tt.expectMatching {
 				assert.Equal(t, updateRevision, hash, "should prefer sandbox with matching template hash")
 			} else {

@@ -44,11 +44,12 @@ func TestListSandboxes(t *testing.T) {
 	defer teardown()
 	user := adminTestUser()
 	tests := []struct {
-		name           string
-		createRequests []models.NewSandboxRequest // use metadata key "state" to control sandbox state, default running
-		queryParams    map[string]string
-		expectListed   func(sandbox *models.Sandbox) bool
-		expectError    *web.ApiError
+		name             string
+		createRequests   []models.NewSandboxRequest // use metadata key "state" to control sandbox state, default running
+		queryParams      map[string]string
+		expectListed     func(sandbox *models.Sandbox) bool
+		assertFirstStage bool
+		expectError      *web.ApiError
 	}{
 		{
 			name: "list by metadata",
@@ -71,6 +72,29 @@ func TestListSandboxes(t *testing.T) {
 			},
 			expectListed: func(sbx *models.Sandbox) bool {
 				return sbx.Metadata["testKey"] == "value1"
+			},
+		},
+		{
+			name: "missing annotation matches empty filter while labels remain visible",
+			createRequests: []models.NewSandboxRequest{
+				{
+					TemplateID: templateName,
+					Metadata: map[string]string{
+						models.E2BLabelPrefix + "stage": "production",
+					},
+				},
+				{
+					TemplateID: templateName,
+					Metadata: map[string]string{
+						models.E2BLabelPrefix + "stage": "production",
+						"stage":                         "development",
+					},
+				},
+			},
+			queryParams:      map[string]string{"metadata": "stage="},
+			assertFirstStage: true,
+			expectListed: func(sbx *models.Sandbox) bool {
+				return sbx.Metadata["stage"] == "production"
 			},
 		},
 		{
@@ -227,6 +251,11 @@ func TestListSandboxes(t *testing.T) {
 			} else {
 				assert.Nil(t, apiError)
 				list := resp.Body
+				if tt.assertFirstStage {
+					require.Len(t, list, 1)
+					assert.Equal(t, createdRequests[0].PathValue("sandboxID"), list[0].SandboxID)
+					assert.Equal(t, "production", list[0].Metadata["stage"])
+				}
 				var gotListed []models.Sandbox
 				for _, sandbox := range list {
 					gotListed = append(gotListed, *sandbox)
@@ -264,6 +293,34 @@ func TestParseListSandboxesRequestRejectsClaimMethodMetadata(t *testing.T) {
 			require.NotNil(t, apiErr)
 			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
 			assert.Contains(t, apiErr.Message, "Forbidden metadata key")
+		})
+	}
+}
+
+func TestListSandboxesRejectsConflictingIDsBeforePagination(t *testing.T) {
+	controller, fc, teardown := Setup(t)
+	defer teardown()
+	user := adminTestUser()
+	for _, name := range []string{"first", "second"} {
+		sbx := CreateClaimedSandboxCR(t, controller, Namespace, name, "test-template", user.ID.String(), nil)
+		sbx.Labels[agentsv1alpha1.LabelSandboxID] = "duplicate-id"
+		require.NoError(t, fc.Update(t.Context(), sbx))
+	}
+
+	for _, tc := range []struct {
+		name  string
+		query map[string]string
+	}{
+		{name: "small page", query: map[string]string{"limit": "1"}},
+		{name: "both candidates filtered out", query: map[string]string{"limit": "1", "state": "paused", "metadata": "app=missing"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, apiErr := controller.ListSandboxes(NewRequest(t, tc.query, nil, nil, user))
+			require.NotNil(t, apiErr)
+			require.Equal(t, http.StatusInternalServerError, apiErr.Code)
+			require.NotContains(t, apiErr.Message, "duplicate-id")
+			require.Empty(t, resp.Body)
+			require.Empty(t, resp.Headers)
 		})
 	}
 }

@@ -26,16 +26,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
+	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
@@ -89,6 +92,17 @@ func TestPauseSandbox(t *testing.T) {
 	assert.NoError(t, parseErr)
 	expectEndAt := start.Add(timeoututils.ForeverReservePausedSandboxDuration)
 	assert.WithinDuration(t, expectEndAt, endAt, 5*time.Second, "expect end at: %s, but got %s", expectEndAt, endAt)
+}
+
+func TestEmptyPausedRetentionUsesDefault(t *testing.T) {
+	sbx := &sandboxcr.Sandbox{Sandbox: &agentsv1alpha1.Sandbox{}}
+	sbx.Annotations = map[string]string{agentsv1alpha1.AnnotationReservePausedSandboxDuration: ""}
+	var logs strings.Builder
+	ctx := klog.NewContext(t.Context(), funcr.New(func(_, msg string) { logs.WriteString(msg) }, funcr.Options{}))
+	retention, backfill := resolvePersistedPauseRetention(ctx, sbx.Describe())
+	assert.Equal(t, timeoututils.ForeverReservePausedSandboxDuration, retention)
+	assert.Equal(t, ptr.To(timeoututils.ReservePausedSandboxDurationForeverValue), backfill)
+	assert.Empty(t, logs.String())
 }
 
 func TestPauseSandboxManualRetention(t *testing.T) {
@@ -1350,13 +1364,13 @@ func TestUpdateConnectTimeout(t *testing.T) {
 			require.Nil(t, apiErr)
 			require.NotNil(t, sbx)
 
-			_, currentEndAt := ParseTimeout(sbx)
+			_, currentEndAt := ParseTimeout(sbx.Info())
 			if tt.neverTimeout {
 				currentEndAt = time.Time{}
 			}
 
 			beforeCall := time.Now()
-			result := controller.updateConnectTimeout(req.Context(), sbx, tt.timeoutSeconds,
+			_, result := controller.updateConnectTimeout(req.Context(), sbx, tt.timeoutSeconds,
 				tt.preConnectState, tt.autoPause, currentEndAt)
 			require.Nil(t, result)
 

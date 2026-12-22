@@ -19,7 +19,6 @@ package sandboxcr
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -35,6 +34,10 @@ import (
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
+	"github.com/openkruise/agents/pkg/sandboxstate"
+	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/network"
 )
 
@@ -75,10 +78,8 @@ func trafficPolicySelectorForPod(sandbox *agentsv1alpha1.Sandbox, pod *corev1.Po
 		agentsv1alpha1.LabelSandboxUID: string(sandbox.UID),
 	}}
 	if pod != nil {
-		// Presence, not value, is the test: byUID carries sandbox.UID, so a stale
-		// terminating pod left by a prior same-name Sandbox still resolves to the
-		// current UID, whereas comparing the label value would fall back to the
-		// name selector and transiently match the old pod.
+		// A stale same-name Pod can still carry its old UID. Select only
+		// the authorized Sandbox UID, never the value observed on that Pod.
 		if _, ok := pod.Labels[agentsv1alpha1.LabelSandboxUID]; ok {
 			return byUID
 		}
@@ -101,6 +102,11 @@ func (s *Sandbox) trafficPolicySelector(ctx context.Context, c client.Client) (m
 	err := c.Get(ctx, client.ObjectKey{Namespace: s.Namespace, Name: podName}, pod)
 	switch {
 	case err == nil:
+		// Only the name-based fallback needs a matching Pod owner. A UID
+		// selector cannot match an older instance with a different UID.
+		if _, byUID := pod.Labels[agentsv1alpha1.LabelSandboxUID]; !byUID && !utils.IsPodOwnedBySandbox(pod, s.Sandbox) {
+			return metav1.LabelSelector{}, fmt.Errorf("pod %s/%s: %w", s.Namespace, podName, claim.ErrSandboxIdentityChanged)
+		}
 	case apierrors.IsNotFound(err):
 		pod = nil
 	default:
@@ -184,6 +190,35 @@ func validateTrafficPolicyAllowOut(allowOut []string) error {
 	return nil
 }
 
+// verifyNetworkBackendUnchanged rejects a write when the recorded network
+// backend changed for the same Sandbox instance.
+func verifyNetworkBackendUnchanged(original, current *agentsv1alpha1.Sandbox) error {
+	_, annotated := original.Annotations[agentsv1alpha1.AnnotationE2BNetwork]
+	_, stillAnnotated := current.Annotations[agentsv1alpha1.AnnotationE2BNetwork]
+	if annotated != stillAnnotated {
+		return fmt.Errorf("sandbox network backend changed")
+	}
+	return nil
+}
+
+// Only updates require a live instance. Initial installation can run before
+// readiness, and Describe can read the policy while provisioning.
+func checkNetworkUpdateState(sbx *agentsv1alpha1.Sandbox) error {
+	// A failed delivery can be retained while the runtime is still ready.
+	if sandboxobservation.IsReservedFailedSandbox(sbx.Labels) {
+		return infra.ErrSandboxNotFound
+	}
+	state, _ := utils.GetSandboxState(sbx)
+	switch state {
+	case sandboxstate.Running, sandboxstate.Paused:
+		return nil
+	case sandboxstate.Provisioning:
+		return managererrors.NewError(managererrors.ErrorConflict, "sandbox is provisioning")
+	default:
+		return infra.ErrSandboxNotFound
+	}
+}
+
 // CreateNetworkPolicy installs the policy for a sandbox using the legacy backend.
 // Annotation-backed policies are already persisted when the sandbox is delivered.
 func (s *Sandbox) CreateNetworkPolicy(ctx context.Context, netConfig infra.SandboxNetworkConfig) error {
@@ -196,131 +231,143 @@ func (s *Sandbox) CreateNetworkPolicy(ctx context.Context, netConfig infra.Sandb
 	if len(netConfig.AllowOut) == 0 && len(netConfig.DenyOut) == 0 {
 		return nil
 	}
-	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(s))
-	k8sClient := s.Cache.GetClient()
-	sandboxID := s.GetSandboxID()
-	namespace := s.GetNamespace()
-
-	allowCIDRs, allowDomains := network.SplitAllowOut(netConfig.AllowOut)
-
-	tp := buildTrafficPolicy(allowCIDRs, allowDomains, netConfig.DenyOut, namespace, sandboxID, s.Sandbox, metav1.LabelSelector{})
-	if tp != nil {
-		// Resolve the selector only when there is a policy to write: doing so reads
-		// the pod, and that read must not be able to fail a call that ends up with
-		// nothing to select for.
-		selector, err := s.trafficPolicySelector(ctx, k8sClient)
-		if err != nil {
-			return err
-		}
-		tp.Spec.Selector = selector
-
-		if err := k8sClient.Create(ctx, tp); err != nil {
-			log.Error(err, "failed to create TrafficPolicy for sandbox")
-			return fmt.Errorf("failed to create TrafficPolicy: %w", err)
-		}
-		log.Info("TrafficPolicy created", "name", tp.Name)
-	}
-
-	return nil
+	return s.applyTrafficPolicy(ctx, netConfig, nil, false)
 }
 
 // UpdateNetworkPolicy uses the backend recorded on the sandbox at delivery.
 func (s *Sandbox) UpdateNetworkPolicy(ctx context.Context, netConfig infra.SandboxNetworkConfig) error {
 	annotations := s.GetAnnotations()
 	if _, annotated := annotations[agentsv1alpha1.AnnotationE2BNetwork]; annotated {
-		return s.updateNetworkPolicyAnnotation(ctx, netConfig)
+		return wrapNetworkUpdateError(s.updateNetworkPolicyAnnotation(ctx, netConfig), "Failed to update network")
 	}
 	if err := validateTrafficPolicyAllowOut(netConfig.AllowOut); err != nil {
 		return err
 	}
-	if netConfig.HeaderRules != nil {
-		if len(netConfig.HeaderRules) > 0 && annotations[agentsv1alpha1.AnnotationSecurityProfile] != "" {
+	var rulesJSON string
+	if len(netConfig.HeaderRules) > 0 {
+		if annotations[agentsv1alpha1.AnnotationSecurityProfile] != "" {
 			return errLegacyNetworkHeadersWithProfile
 		}
-		rulesJSON, err := encodeHeaderRules(netConfig.HeaderRules)
+		var err error
+		rulesJSON, err = encodeHeaderRules(netConfig.HeaderRules)
 		if err != nil {
 			return managererrors.WrapError(managererrors.ErrorBadRequest, err, "%s", err)
 		}
+	}
+	policies, err := s.listOwnedTrafficPolicies(ctx)
+	if err != nil {
+		return wrapNetworkUpdateError(err, "Failed to list traffic policies")
+	}
+	if netConfig.HeaderRules != nil {
 		// Persist the new header rules before widening destination access.
 		if err := s.updateSecurityRules(ctx, rulesJSON); err != nil {
-			return managererrors.WrapError(managererrors.ErrorInternal, err, "Failed to update security rules: %v", err)
+			return wrapNetworkUpdateError(err, "Failed to update security rules")
 		}
 	}
-	if err := s.updateTrafficPolicy(ctx, netConfig); err != nil {
-		return managererrors.WrapError(managererrors.ErrorInternal, err, "Failed to update network: %v", err)
+	return wrapNetworkUpdateError(s.applyTrafficPolicy(ctx, netConfig, policies, true), "Failed to update network")
+}
+
+func wrapNetworkUpdateError(err error, message string) error {
+	if err == nil || managererrors.GetErrCode(err) != managererrors.ErrorUnknown {
+		return err
 	}
+	// Preserve the write error mapping for TrafficPolicy version conflicts.
+	return managererrors.WrapError(managererrors.ErrorInternal, err, "%s: %v", message, err)
+}
+
+// The public ID is a lookup index, not proof of ownership. Verify every
+// match before selecting a policy or removing duplicates.
+func (s *Sandbox) listOwnedTrafficPolicies(ctx context.Context) ([]agentsv1alpha1.TrafficPolicy, error) {
+	tpList := &agentsv1alpha1.TrafficPolicyList{}
+	if err := s.Cache.GetClient().List(ctx, tpList,
+		client.InNamespace(s.Namespace),
+		client.MatchingFields{cache.IndexTrafficPolicySandboxID: s.GetSandboxID()},
+	); err != nil {
+		return nil, fmt.Errorf("failed to list TrafficPolicies: %w", err)
+	}
+	for i := range tpList.Items {
+		tp := &tpList.Items[i]
+		if !metav1.IsControlledBy(tp, s.Sandbox) {
+			return nil, fmt.Errorf("TrafficPolicy %s: %w", tp.Name, claim.ErrSandboxIdentityChanged)
+		}
+	}
+	return tpList.Items, nil
+}
+
+// TrafficPolicy writes cannot use the Sandbox version as a precondition.
+// Recheck the original instance without rolling back a newer header update.
+func (s *Sandbox) refreshForTrafficPolicy(ctx context.Context) error {
+	latest := &agentsv1alpha1.Sandbox{}
+	if err := s.Cache.GetClient().Get(ctx, client.ObjectKeyFromObject(s.Sandbox), latest); err != nil {
+		return mapSandboxInstanceError(err)
+	}
+	if err := claim.VerifySandboxIdentity(s.Sandbox, latest); err != nil {
+		return mapSandboxInstanceError(err)
+	}
+	if !expectations.IsResourceVersionStrictlyNewer(s.ResourceVersion, latest.ResourceVersion) {
+		return nil
+	}
+	if err := verifyNetworkBackendUnchanged(s.Sandbox, latest); err != nil {
+		return err
+	}
+	s.Sandbox = latest
 	return nil
 }
 
-func (s *Sandbox) updateTrafficPolicy(ctx context.Context, netConfig infra.SandboxNetworkConfig) error {
+func (s *Sandbox) applyTrafficPolicy(ctx context.Context, netConfig infra.SandboxNetworkConfig, policies []agentsv1alpha1.TrafficPolicy, updating bool) error {
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(s))
 	k8sClient := s.Cache.GetClient()
-	sandboxID := s.GetSandboxID()
-	namespace := s.GetNamespace()
-
-	allowCIDRs, allowDomains := network.SplitAllowOut(netConfig.AllowOut)
-
-	// --- Reconcile TrafficPolicy ---
-	tpList := &agentsv1alpha1.TrafficPolicyList{}
-	if err := k8sClient.List(ctx, tpList,
-		client.InNamespace(namespace),
-		client.MatchingFields{cache.IndexTrafficPolicySandboxID: sandboxID},
-	); err != nil {
-		return fmt.Errorf("failed to list TrafficPolicies: %w", err)
+	if err := s.refreshForTrafficPolicy(ctx); err != nil {
+		return err
 	}
-
-	newTP := buildTrafficPolicy(allowCIDRs, allowDomains, netConfig.DenyOut, namespace, sandboxID, s.Sandbox, metav1.LabelSelector{})
+	if updating {
+		if err := checkNetworkUpdateState(s.Sandbox); err != nil {
+			return err
+		}
+	} else if s.DeletionTimestamp != nil {
+		return infra.ErrSandboxNotFound
+	}
+	allowCIDRs, allowDomains := network.SplitAllowOut(netConfig.AllowOut)
+	newTP := buildTrafficPolicy(allowCIDRs, allowDomains, netConfig.DenyOut, s.Namespace, s.GetSandboxID(), s.Sandbox, metav1.LabelSelector{})
 	if newTP != nil {
-		// Resolve the selector only when there is a policy to write. The delete
-		// branch below does not use it, so a transient pod-read failure must not
-		// block removing a TrafficPolicy whose rules have all been cleared.
+		// Resolve the selector only for writes: a Pod read error must not
+		// block deletion when all destination rules were cleared.
 		selector, err := s.trafficPolicySelector(ctx, k8sClient)
 		if err != nil {
 			return err
 		}
 		newTP.Spec.Selector = selector
-	}
+		if len(policies) == 0 {
+			if err := k8sClient.Create(ctx, newTP); err != nil {
+				return fmt.Errorf("failed to create TrafficPolicy: %w", err)
+			}
+			log.Info("TrafficPolicy created", "name", newTP.Name)
+			return nil
+		}
 
-	if newTP == nil {
-		// No network rules needed, delete existing CRs
-		for i := range tpList.Items {
-			tp := &tpList.Items[i]
-			if err := client.IgnoreNotFound(k8sClient.Delete(ctx, tp)); err != nil {
-				log.Error(err, "failed to delete TrafficPolicy", "name", tp.Name)
-			} else {
-				log.Info("TrafficPolicy deleted", "name", tp.Name)
-			}
+		// Unsafe cache lists share nested fields. Change only the spec and
+		// return conflicts to the caller instead of replaying a stale policy.
+		original := policies[0]
+		updated := original.DeepCopy()
+		updated.Spec = newTP.Spec
+		// Omit UID only from the comparison copy so the merge patch carries
+		// the original UID as well as the resource version precondition.
+		original.UID = ""
+		patch := client.MergeFromWithOptions(&original, client.MergeFromWithOptimisticLock{})
+		if err := k8sClient.Patch(ctx, updated, patch); err != nil {
+			return fmt.Errorf("failed to update TrafficPolicy %s: %w", updated.Name, err)
 		}
-	} else if len(tpList.Items) > 0 {
-		// Update existing TrafficPolicy using merge patch to preserve external annotations.
-		base := &tpList.Items[0]
-		// Unsafe cache lists copy item structs but share nested maps and slices.
-		existing := base.DeepCopy()
-		existing.Spec = newTP.Spec
-		existing.OwnerReferences = newTP.OwnerReferences
-		if existing.Annotations == nil {
-			existing.Annotations = map[string]string{}
+		log.Info("TrafficPolicy updated", "name", updated.Name)
+		policies = policies[1:]
+	}
+	// Remove duplicates, or all policies when destinations were cleared.
+	for i := range policies {
+		tp := &policies[i]
+		preconditions := client.Preconditions{UID: &tp.UID, ResourceVersion: &tp.ResourceVersion}
+		if err := client.IgnoreNotFound(k8sClient.Delete(ctx, tp, preconditions)); err != nil {
+			return fmt.Errorf("failed to delete TrafficPolicy %s: %w", tp.Name, err)
 		}
-		for k, v := range newTP.Annotations {
-			existing.Annotations[k] = v
-		}
-		if err := k8sClient.Patch(ctx, existing, client.MergeFrom(base)); err != nil {
-			return fmt.Errorf("failed to update TrafficPolicy %s: %w", existing.Name, err)
-		}
-		log.Info("TrafficPolicy updated", "name", existing.Name)
-		// Delete any extra TrafficPolicies (shouldn't happen, but clean up)
-		for i := 1; i < len(tpList.Items); i++ {
-			tp := &tpList.Items[i]
-			if err := client.IgnoreNotFound(k8sClient.Delete(ctx, tp)); err != nil {
-				log.Error(err, "failed to delete extra TrafficPolicy", "name", tp.Name)
-			}
-		}
-	} else {
-		// No existing TrafficPolicy, create new one
-		if err := k8sClient.Create(ctx, newTP); err != nil {
-			return fmt.Errorf("failed to create TrafficPolicy: %w", err)
-		}
-		log.Info("TrafficPolicy created", "name", newTP.Name)
+		log.Info("TrafficPolicy deleted", "name", tp.Name)
 	}
 
 	log.Info("network CRs reconciled")
@@ -331,7 +378,10 @@ func (s *Sandbox) updateTrafficPolicy(ctx context.Context, netConfig infra.Sandb
 // annotation. An empty value removes the annotation. The write goes through
 // retryUpdate so a concurrent controller write cannot drop it.
 func (s *Sandbox) updateSecurityRules(ctx context.Context, rulesJSON string) error {
-	err := s.updateAnnotationValue(ctx, agentsv1alpha1.AnnotationSecurityRules, func(string) (string, error) {
+	err := s.updateNetworkAnnotationValue(ctx, agentsv1alpha1.AnnotationSecurityRules, func(annotations map[string]string) (string, error) {
+		if rulesJSON != "" && annotations[agentsv1alpha1.AnnotationSecurityProfile] != "" {
+			return "", errLegacyNetworkHeadersWithProfile
+		}
 		return rulesJSON, nil
 	})
 	if err != nil {
@@ -340,11 +390,17 @@ func (s *Sandbox) updateSecurityRules(ctx context.Context, rulesJSON string) err
 	return nil
 }
 
-// updateAnnotationValue reapplies edit to the latest version of the same sandbox on conflict.
-func (s *Sandbox) updateAnnotationValue(ctx context.Context, key string, edit func(current string) (string, error)) error {
+// updateNetworkAnnotationValue computes the new value from the sandbox's annotations on each attempt.
+func (s *Sandbox) updateNetworkAnnotationValue(ctx context.Context, key string, edit func(annotations map[string]string) (string, error)) error {
 	_, err := s.retryUpdate(ctx, func(sbx *agentsv1alpha1.Sandbox) (bool, error) {
+		if err := verifyNetworkBackendUnchanged(s.Sandbox, sbx); err != nil {
+			return false, err
+		}
+		if err := checkNetworkUpdateState(sbx); err != nil {
+			return false, err
+		}
 		current, exists := sbx.Annotations[key]
-		next, err := edit(current)
+		next, err := edit(sbx.Annotations)
 		if err != nil {
 			return false, err
 		}
@@ -361,10 +417,7 @@ func (s *Sandbox) updateAnnotationValue(ctx context.Context, key string, edit fu
 		sbx.Annotations[key] = next
 		return true, nil
 	})
-	if apierrors.IsNotFound(err) || errors.Is(err, claim.ErrSandboxIdentityChanged) {
-		return fmt.Errorf("%w: %w", infra.ErrSandboxNotFound, err)
-	}
-	return err
+	return mapSandboxInstanceError(err)
 }
 
 // SelectNetworkPolicy reads outbound destinations from the sandbox's recorded backend.
@@ -380,30 +433,18 @@ func (s *Sandbox) SelectNetworkPolicy(ctx context.Context) (*infra.SandboxNetwor
 		return &infra.SandboxNetworkConfig{AllowOut: policy.Network.AllowOut, DenyOut: policy.Network.DenyOut}, nil
 	}
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(s))
-	k8sClient := s.Cache.GetClient()
-	sandboxID := s.GetSandboxID()
-	namespace := s.GetNamespace()
-
 	config := &infra.SandboxNetworkConfig{}
 
 	// Read TrafficPolicy to extract allowOut (CIDRs + FQDNs) and denyOut (CIDRs)
-	tpList := &agentsv1alpha1.TrafficPolicyList{}
-	if err := k8sClient.List(ctx, tpList,
-		client.InNamespace(namespace),
-		client.MatchingFields{cache.IndexTrafficPolicySandboxID: sandboxID},
-	); err != nil {
-		return nil, fmt.Errorf("failed to list TrafficPolicies: %w", err)
+	policies, err := s.listOwnedTrafficPolicies(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if len(tpList.Items) == 0 {
+	if len(policies) == 0 || policies[0].Spec.Egress == nil {
 		log.Info("no network CRs found for sandbox")
 		return nil, nil
 	}
-	tp := &tpList.Items[0]
-	if tp.Spec.Egress == nil {
-		log.Info("no network CRs found for sandbox")
-		return nil, nil
-	}
-	for _, rule := range tp.Spec.Egress.Rules {
+	for _, rule := range policies[0].Spec.Egress.Rules {
 		switch rule.Action {
 		case agentsv1alpha1.RuleActionAllow:
 			for _, peer := range rule.To {

@@ -24,6 +24,42 @@ mount's authorization metadata overrides the restored value for the same
 key. The clone receives a fresh runtime access token. The
 existing retry rules for exact names and ambiguous creates still apply.
 
+## Sandbox views and operations
+
+Manager returns a `SandboxView` for each authorized Sandbox. Its `Info()`
+method returns a copy of one observation. `Credentials()` reads the runtime
+and traffic credentials from that observation without issuing tokens.
+The API passes the view back to the same Manager for lifecycle operations.
+Resume and timeout updates return a new view. If network policy installation
+fails after Claim or Clone, Manager attempts to delete the bound instance and
+returns its resource location with the error, not a view. Cleanup shares the
+normal deletion path. After an accepted deletion, the backend may return a
+versioned route withdrawal. Missing route data does not prevent quota release.
+
+For E2B List, the API maps protocol states to internal states and passes the
+query criteria to Manager. The backend checks for conflicting public IDs in
+the requested scope before Manager filters and paginates the candidates.
+Pagination uses the original claim-time key and the public ID as a tiebreaker.
+Manager builds full observations only for the requested page and does not
+read credentials when listing. OpenKruise matches annotations only, treating
+a missing annotation as an empty value. The response includes public labels
+with annotations taking precedence.
+
+`SandboxInfo.Metadata` carries the backend's public, user-visible key/value
+data for one observation, with internal keys omitted and no protocol wire
+fields. API layers map it to their response models and add protocol-specific
+entries.
+For the OpenKruise backend, public labels and annotations are merged with
+annotations taking precedence. The E2B List metadata filter remains a separate
+backend compatibility rule over persisted annotations only; it is not
+evaluated against the merged response metadata.
+
+OpenKruise checks the original UID and the operation's preconditions when
+retrying a write. A timeout update cannot overwrite a concurrent pause's
+retention deadline. Snapshot creation requires a running Sandbox at lookup.
+If a pause races with the snapshot, Manager reports success only after the
+Checkpoint succeeds and provides a snapshot ID.
+
 ## Sandbox lifecycle states
 
 The SandboxSet controller, sandbox-manager and gateway share the state values
@@ -66,8 +102,8 @@ source validation, ordering, delete fences and general duplicate-ID protection.
 
 ## Traffic token refresh
 
-The Manager authorizes the refresh and passes the original Sandbox handle to
-Infra. OpenKruise repeats the scoped public ID lookup before and after calling
+The Manager authorizes each refresh and calls the bound Sandbox handle.
+OpenKruise repeats the scoped public ID lookup before and after calling
 the issuer. Each observation must match the authorized instance's namespace,
 name, UID and public ID and pass the Manager's owner, lifecycle and traffic JWT
 checks.
@@ -75,8 +111,19 @@ checks.
 The post-issuance observation and validation have a two-second deadline. The
 refresh also fails if the caller's issuance context ends or the token expires
 during that check. An ambiguous public ID found during either check follows the
-lookup fault mapping above. Concurrent refreshes share an issuance when they
-carry the same namespace scope, public ID and user.
+lookup fault mapping above. Within one backend, concurrent refreshes for the
+same scope, public ID and user share one issuance. The backend checks the
+original instance for that issuance. Waiters rely on public ID uniqueness.
+
+## Network policy
+
+Updates require a running or paused Sandbox and use the network mode
+recorded at delivery. Omitted header rules
+preserve existing assignments. An empty set clears them. In TrafficPolicy
+mode, the backend applies header changes before widening destination access.
+It verifies ownership and uses UID and resource version preconditions when
+updating or deleting policies. Manager captures the view after installation
+so the response and route reflect the same observation.
 
 ## System Kubernetes dependencies
 

@@ -69,6 +69,16 @@ func (t *Error) Unwrap() error {
 	return t.cause
 }
 
+// SandboxNetworkInstallError identifies the delivered instance whose network setup failed.
+type SandboxNetworkInstallError struct {
+	Group string
+	Name  string
+	Err   *Error
+}
+
+func (e *SandboxNetworkInstallError) Error() string { return e.Err.Error() }
+func (e *SandboxNetworkInstallError) Unwrap() error { return e.Err }
+
 func GetErrCode(err error) ErrorCode {
 	var innerErr = &Error{}
 	ok := errors.As(err, &innerErr)

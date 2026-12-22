@@ -196,7 +196,7 @@ func TestNewSandboxFromTemplate_DeepCopiesTemplate(t *testing.T) {
 			name: "pod template labels are decoupled from source template",
 			mutate: func(sbx *Sandbox) {
 				sbx.SetPodLabels(map[string]string{"mutated": "true"})
-				sbx.SetImage("nginx:new")
+				claim.SetImage(sbx.Sandbox, "nginx:new")
 			},
 			verifyInitial: func(t *testing.T, tmpl *v1alpha1.SandboxTemplate) {
 				require.NotNil(t, tmpl.Spec.Template)
@@ -1454,7 +1454,7 @@ func TestCloneSandbox_GeneratesLockStringPerAttemptWithoutQuota(t *testing.T) {
 		cloned, _, err := testInfra.cloneSandbox(t.Context(), opts, requestMounts{}, nil)
 		require.NoError(t, err)
 		persisted := &v1alpha1.Sandbox{}
-		require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: cloned.GetNamespace(), Name: cloned.GetName()}, persisted))
+		require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: cloned.GetGroup(), Name: cloned.GetName()}, persisted))
 		lock := persisted.Annotations[v1alpha1.AnnotationLock]
 		_, parseErr := uuid.Parse(lock)
 		require.NoError(t, parseErr)
@@ -1537,7 +1537,7 @@ func TestCloneSandbox(t *testing.T) {
 		sbxOverride           sbxOverride
 		checkpointAnnotations map[string]string
 		preProcess            func(t *testing.T, cache infracache.Provider, c client.Client)
-		postCheck             func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics)
+		postCheck             func(t *testing.T, sbx *Sandbox, metrics CloneAttemptMetrics)
 		expectError           string
 		expectedErrorCode     managererrors.ErrorCode
 		expectTerminal        bool
@@ -1560,7 +1560,7 @@ func TestCloneSandbox(t *testing.T) {
 				RunCommandImmediately: true,
 			},
 			sbxOverride: sbxOverride{Name: "test-sandbox-clone-1"},
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
+			postCheck: func(t *testing.T, sbx *Sandbox, metrics CloneAttemptMetrics) {
 				assert.NotNil(t, sbx)
 				assert.Equal(t, user, sbx.GetAnnotations()[v1alpha1.AnnotationOwner])
 				assert.Equal(t, checkpointID, sbx.GetLabels()[v1alpha1.LabelSandboxTemplate])
@@ -1590,7 +1590,7 @@ func TestCloneSandbox(t *testing.T) {
 				RunCommandImmediately: true,
 			},
 			sbxOverride: sbxOverride{Name: "test-sandbox-clone-2"},
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
+			postCheck: func(t *testing.T, sbx *Sandbox, metrics CloneAttemptMetrics) {
 				assert.Equal(t, "custom-value", sbx.GetAnnotations()["custom-annotation"])
 				assert.Equal(t, user, sbx.GetAnnotations()[v1alpha1.AnnotationOwner])
 			},
@@ -1618,7 +1618,7 @@ func TestCloneSandbox(t *testing.T) {
 				InitErrCode:           0,
 			},
 			sbxOverride: sbxOverride{Name: "test-sandbox-clone-3"},
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
+			postCheck: func(t *testing.T, sbx *Sandbox, metrics CloneAttemptMetrics) {
 				assert.NotNil(t, sbx)
 				assert.GreaterOrEqual(t, metrics.InitRuntime, time.Duration(0))
 				// The fork must not reuse the source token from the checkpoint.
@@ -1820,7 +1820,7 @@ func TestCloneSandbox(t *testing.T) {
 			// The rotated token minted at prepare time is installed by /init and
 			// already stamped on the clone, so no access-token override is needed.
 			sbxOverride: sbxOverride{Name: "test-sandbox-csi-mount-1"},
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
+			postCheck: func(t *testing.T, sbx *Sandbox, metrics CloneAttemptMetrics) {
 				assert.NotNil(t, sbx)
 				assert.Greater(t, metrics.InitRuntime, time.Duration(0), "InitRuntime metric should be greater than 0")
 				assert.Greater(t, metrics.CSIMount, time.Duration(0), "CSIMount metric should be greater than 0")
@@ -1906,7 +1906,7 @@ func TestCloneSandbox(t *testing.T) {
 			checkpointAnnotations: map[string]string{
 				"some-other-annotation": "value",
 			},
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
+			postCheck: func(t *testing.T, sbx *Sandbox, metrics CloneAttemptMetrics) {
 				assert.NotNil(t, sbx)
 				// No CSI mount should have happened
 				assert.Equal(t, time.Duration(0), metrics.CSIMount)
@@ -2062,7 +2062,7 @@ func TestCloneSandbox(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, sbx)
 				if tt.postCheck != nil {
-					tt.postCheck(t, sbx, metrics)
+					tt.postCheck(t, sbx.(*Sandbox), metrics)
 				}
 			}
 		})
@@ -3090,7 +3090,7 @@ func TestCloneSandboxAdmissionUsesPersistedLockString(t *testing.T) {
 	require.NotNil(t, sbx)
 	acquired := quota.acquireCalls()
 	require.Len(t, acquired, 1)
-	assert.Equal(t, acquired[0], sbx.GetAnnotations()[v1alpha1.AnnotationLock])
+	assert.Equal(t, acquired[0], sbx.GetQuotaAllocationID())
 }
 
 //goland:noinspection GoDeprecation
@@ -3111,7 +3111,7 @@ func TestCloneSandbox_SecurityToken(t *testing.T) {
 		mockProvider *mockIdentityProvider
 		addAgentName bool
 		expectError  string
-		postCheck    func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics)
+		postCheck    func(t *testing.T, sbx *Sandbox, metrics CloneAttemptMetrics)
 	}{
 		{
 			name: "issue security token success and propagate",
@@ -3124,7 +3124,7 @@ func TestCloneSandbox_SecurityToken(t *testing.T) {
 				},
 			},
 			addAgentName: true,
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
+			postCheck: func(t *testing.T, sbx *Sandbox, metrics CloneAttemptMetrics) {
 				annotations := sbx.GetAnnotations()
 				// SecurityToken metrics should be recorded
 				assert.Greater(t, metrics.SecurityToken, time.Duration(0))
@@ -3175,7 +3175,7 @@ func TestCloneSandbox_SecurityToken(t *testing.T) {
 				},
 			},
 			addAgentName: false,
-			postCheck: func(t *testing.T, sbx infra.Sandbox, metrics CloneAttemptMetrics) {
+			postCheck: func(t *testing.T, sbx *Sandbox, metrics CloneAttemptMetrics) {
 				annotations := sbx.GetAnnotations()
 				assert.Empty(t, annotations[identity.AgentKeyTokenRefreshStatus],
 					"TokenRefreshStatus annotation must NOT be written when the provider branch is skipped")
@@ -3302,7 +3302,7 @@ func TestCloneSandbox_SecurityToken(t *testing.T) {
 			}
 
 			if tt.postCheck != nil {
-				tt.postCheck(t, sbx, metrics)
+				tt.postCheck(t, sbx.(*Sandbox), metrics)
 			}
 		})
 	}
@@ -3430,20 +3430,21 @@ func TestCloneSandbox_TrafficAccessToken(t *testing.T) {
 			require.NoError(t, cloneErr)
 			require.NotNil(t, sbx)
 			assert.Equal(t, tt.expectToken, providerCalled)
+			credentials := sbx.Credentials()
 			if tt.expectToken {
-				assert.Equal(t, "clone-traffic-token", sbx.GetTrafficAccessToken())
-				assert.Equal(t, expiration, sbx.GetTrafficAccessTokenExpiration())
+				assert.Equal(t, "clone-traffic-token", credentials.TrafficAccessToken)
+				assert.Equal(t, expiration, credentials.TrafficAccessTokenExpiration)
 				assert.Greater(t, metrics.TrafficToken, time.Duration(0))
 			} else {
-				assert.Empty(t, sbx.GetTrafficAccessToken())
-				assert.Empty(t, sbx.GetTrafficAccessTokenExpiration())
+				assert.Empty(t, credentials.TrafficAccessToken)
+				assert.Empty(t, credentials.TrafficAccessTokenExpiration)
 				assert.Zero(t, metrics.TrafficToken)
 			}
 			stored := &v1alpha1.Sandbox{}
 			require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: sandboxName}, stored))
 			for _, value := range stored.Annotations {
-				assert.NotEqual(t, sbx.GetTrafficAccessToken(), value)
-				assert.NotEqual(t, sbx.GetTrafficAccessTokenExpiration(), value)
+				assert.NotEqual(t, credentials.TrafficAccessToken, value)
+				assert.NotEqual(t, credentials.TrafficAccessTokenExpiration, value)
 			}
 		})
 	}

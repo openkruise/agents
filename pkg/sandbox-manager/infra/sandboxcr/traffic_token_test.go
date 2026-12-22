@@ -37,22 +37,26 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxid"
 )
 
-func TestInfraIssueTrafficAccessToken(t *testing.T) {
+func TestSandboxIssueTrafficAccessToken(t *testing.T) {
 	expiration := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
 	rootErr := errors.New("provider unavailable")
 	tests := []struct {
 		name                string
+		group               string
 		providerError       error
 		validateError       error
 		missingSandbox      bool
+		replacedSandbox     bool
 		expectError         string
 		expectErrorIs       error
 		expectProviderCalls int
 		expectValidateCalls int
 	}{
-		{name: "success", expectProviderCalls: 1, expectValidateCalls: 2},
+		{name: "success", group: "default", expectProviderCalls: 1, expectValidateCalls: 2},
+		{name: "other group does not see the sandbox", group: "other", expectError: infra.ErrSandboxNotFound.Error(), expectErrorIs: infra.ErrSandboxNotFound},
 		{name: "provider failure is returned", providerError: rootErr, expectError: rootErr.Error(), expectProviderCalls: 1, expectValidateCalls: 1},
 		{name: "policy rejection prevents issuance", validateError: errors.New("not authorized"), expectError: "not authorized", expectValidateCalls: 1},
+		{name: "replacement before signing is rejected", replacedSandbox: true, expectError: "changed during traffic access token issuance"},
 		{name: "lookup miss is translated", missingSandbox: true, expectError: infra.ErrSandboxNotFound.Error(), expectErrorIs: infra.ErrSandboxNotFound},
 	}
 
@@ -64,7 +68,12 @@ func TestInfraIssueTrafficAccessToken(t *testing.T) {
 			sandbox.Annotations[identity.AnnotationEnableJwtAuth] = v1alpha1.True
 			sandboxID := sandboxid.Resolve(sandbox)
 			if !tt.missingSandbox {
-				CreateSandboxWithStatus(t, cachedClient, sandbox)
+				observed := sandbox
+				if tt.replacedSandbox {
+					observed = sandbox.DeepCopy()
+					observed.UID = "replacement"
+				}
+				CreateSandboxWithStatus(t, cachedClient, observed)
 				require.Eventually(t, func() bool {
 					_, err := infraInstance.Cache.GetClaimedSandbox(t.Context(), infracache.GetClaimedSandboxOptions{SandboxID: sandboxID})
 					return err == nil
@@ -85,8 +94,9 @@ func TestInfraIssueTrafficAccessToken(t *testing.T) {
 			t.Cleanup(func() { identity.RegisterProvider(identity.NewDefaultIdentityProvider()) })
 
 			validateCalls := 0
-			result, err := infraInstance.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
-				Sandbox:           AsSandbox(sandbox, infraInstance.Cache),
+			bound := &Sandbox{Sandbox: sandbox, Cache: infraInstance.Cache, boundInfra: infraInstance}
+			result, err := bound.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
+				Group:             tt.group,
 				RequestedValidity: time.Hour,
 				Validate: func(infra.Sandbox) error {
 					validateCalls++
@@ -116,26 +126,27 @@ func TestInfraIssueTrafficAccessToken(t *testing.T) {
 	}
 }
 
-func TestInfraIssueTrafficAccessTokenValidation(t *testing.T) {
-	infraInstance := &Infra{}
+func TestSandboxIssueTrafficAccessTokenValidation(t *testing.T) {
 	tests := []struct {
 		name        string
+		infra       *Infra
 		opts        infra.IssueTrafficAccessTokenOptions
 		expectError string
 	}{
-		{name: "authorized sandbox is required", expectError: "authorized sandbox is required"},
-		{name: "validator is required", opts: infra.IssueTrafficAccessTokenOptions{Sandbox: AsSandbox(makeClaimedSandbox("default", "sandbox", ""), nil)}, expectError: "validator is required"},
+		{name: "sandbox lookup is checked before the validator", expectError: "sandbox lookup is required"},
+		{name: "sandbox lookup is required with a validator", opts: infra.IssueTrafficAccessTokenOptions{Validate: func(infra.Sandbox) error { return nil }}, expectError: "sandbox lookup is required"},
+		{name: "validator is required", infra: &Infra{}, expectError: "validator is required"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := infraInstance.IssueTrafficAccessToken(t.Context(), tt.opts)
-			require.Error(t, err)
-			assert.ErrorContains(t, err, tt.expectError)
+			sandbox := &Sandbox{Sandbox: makeClaimedSandbox("default", "sandbox", ""), boundInfra: tt.infra}
+			_, err := sandbox.IssueTrafficAccessToken(t.Context(), tt.opts)
+			require.ErrorContains(t, err, tt.expectError)
 		})
 	}
 }
 
-func TestInfraIssueTrafficAccessTokenRejectsReplacementOnRevalidationFallback(t *testing.T) {
+func TestSandboxIssueTrafficAccessTokenRejectsReplacementOnRevalidationFallback(t *testing.T) {
 	original := makeClaimedSandbox("default", "traffic-token", "10.0.0.1")
 	original.ResourceVersion = "10"
 	original.Annotations[identity.AnnotationEnableJwtAuth] = v1alpha1.True
@@ -151,8 +162,8 @@ func TestInfraIssueTrafficAccessTokenRejectsReplacementOnRevalidationFallback(t 
 	}})
 	t.Cleanup(func() { identity.RegisterProvider(identity.NewDefaultIdentityProvider()) })
 
-	result, err := infraInstance.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
-		Sandbox:  AsSandbox(original, cache),
+	bound := &Sandbox{Sandbox: original, Cache: cache, boundInfra: infraInstance}
+	result, err := bound.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
 		Validate: func(infra.Sandbox) error { return nil },
 	})
 	require.ErrorIs(t, err, claim.ErrSandboxIdentityChanged)
@@ -161,12 +172,12 @@ func TestInfraIssueTrafficAccessTokenRejectsReplacementOnRevalidationFallback(t 
 	require.Equal(t, int64(1), reader.getCalls.Load())
 }
 
-func TestInfraIssueTrafficAccessTokenRevalidationIsBounded(t *testing.T) {
+func TestSandboxIssueTrafficAccessTokenRevalidationIsBounded(t *testing.T) {
 	const signedToken = "signed-token"
-	// newVanishingSandboxInfra returns an Infra whose informer lookup sees the
+	// newVanishingSandbox returns a bound Sandbox whose informer lookup sees the
 	// Sandbox until the provider runs, then keeps a route for it so the
 	// revalidation lookup polls instead of failing fast.
-	newVanishingSandboxInfra := func(t *testing.T) (*Infra, *Sandbox) {
+	newVanishingSandbox := func(t *testing.T) *Sandbox {
 		t.Helper()
 		sandbox := makeClaimedSandbox("default", "revalidation-timeout", "10.0.0.1")
 		// Match the retained route version so the initial observation stays on the
@@ -179,16 +190,15 @@ func TestInfraIssueTrafficAccessTokenRevalidationIsBounded(t *testing.T) {
 		}})
 		t.Cleanup(func() { identity.RegisterProvider(identity.NewDefaultIdentityProvider()) })
 		sandboxID := sandboxid.Resolve(sandbox)
-		return &Infra{Cache: cached, Routes: stubRouteReader{sandboxID: "10"}}, AsSandbox(sandbox, cached)
+		return &Sandbox{Sandbox: sandbox, Cache: cached, boundInfra: &Infra{Cache: cached, Routes: stubRouteReader{sandboxID: "10"}}}
 	}
 
 	t.Run("revalidation deadline fails the refresh", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			infraInstance, sandbox := newVanishingSandboxInfra(t)
+			sandbox := newVanishingSandbox(t)
 
 			start := time.Now()
-			result, err := infraInstance.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
-				Sandbox:  sandbox,
+			result, err := sandbox.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
 				Validate: func(infra.Sandbox) error { return nil },
 			})
 			require.ErrorContains(t, err, "revalidating sandbox "+sandbox.GetSandboxID()+" after traffic access token issuance timed out")
@@ -203,12 +213,11 @@ func TestInfraIssueTrafficAccessTokenRevalidationIsBounded(t *testing.T) {
 
 	t.Run("caller deadline wins when it is shorter", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			infraInstance, sandbox := newVanishingSandboxInfra(t)
+			sandbox := newVanishingSandbox(t)
 			callerCtx, cancel := context.WithTimeout(t.Context(), trafficTokenRevalidateTimeout/2)
 			defer cancel()
 
-			result, err := infraInstance.IssueTrafficAccessToken(callerCtx, infra.IssueTrafficAccessTokenOptions{
-				Sandbox:  sandbox,
+			result, err := sandbox.IssueTrafficAccessToken(callerCtx, infra.IssueTrafficAccessTokenOptions{
 				Validate: func(infra.Sandbox) error { return nil },
 			})
 			// A caller that ran out of budget keeps its own error instead of
@@ -220,7 +229,7 @@ func TestInfraIssueTrafficAccessTokenRevalidationIsBounded(t *testing.T) {
 	})
 }
 
-func TestInfraIssueTrafficAccessTokenRejectsContextEndDuringValidation(t *testing.T) {
+func TestSandboxIssueTrafficAccessTokenRejectsContextEndDuringValidation(t *testing.T) {
 	tests := []struct {
 		name           string
 		callerDeadline time.Duration
@@ -236,7 +245,7 @@ func TestInfraIssueTrafficAccessTokenRejectsContextEndDuringValidation(t *testin
 			synctest.Test(t, func(t *testing.T) {
 				sandbox := makeClaimedSandbox("default", "validation-timeout", "10.0.0.1")
 				cached := &retryingClaimedSandboxCache{sandbox: sandbox, succeedAfter: 1}
-				infraInstance := &Infra{Cache: cached}
+				bound := &Sandbox{Sandbox: sandbox, Cache: cached, boundInfra: &Infra{Cache: cached}}
 				const signedToken = "signed-token"
 				identity.RegisterProvider(&mockIdentityProvider{issueTokenWithOptsFunc: func(context.Context, *v1alpha1.Sandbox, identity.TokenOptions) (*identity.TokenResponse, error) {
 					return &identity.TokenResponse{AccessToken: signedToken, AccessTokenExpiration: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}, nil
@@ -252,8 +261,7 @@ func TestInfraIssueTrafficAccessTokenRejectsContextEndDuringValidation(t *testin
 				}
 
 				validateCalls := 0
-				result, err := infraInstance.IssueTrafficAccessToken(callerCtx, infra.IssueTrafficAccessTokenOptions{
-					Sandbox: AsSandbox(sandbox, cached),
+				result, err := bound.IssueTrafficAccessToken(callerCtx, infra.IssueTrafficAccessTokenOptions{
 					Validate: func(infra.Sandbox) error {
 						validateCalls++
 						if validateCalls == 2 {
@@ -284,12 +292,12 @@ func TestInfraIssueTrafficAccessTokenRejectsContextEndDuringValidation(t *testin
 	}
 }
 
-func TestInfraIssueTrafficAccessTokenExpiresDuringRevalidation(t *testing.T) {
+func TestSandboxIssueTrafficAccessTokenExpiresDuringRevalidation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sandbox := makeClaimedSandbox("default", "revalidation-expiry", "10.0.0.1")
 		cached, _, err := cachetest.NewTestCache(t, sandbox)
 		require.NoError(t, err)
-		infraInstance := &Infra{Cache: cached}
+		bound := &Sandbox{Sandbox: sandbox, Cache: cached, boundInfra: &Infra{Cache: cached}}
 		expiresAt := time.Now().Add(time.Second).UTC().Truncate(time.Second)
 		const signedToken = "signed-token"
 		identity.RegisterProvider(&mockIdentityProvider{issueTokenWithOptsFunc: func(context.Context, *v1alpha1.Sandbox, identity.TokenOptions) (*identity.TokenResponse, error) {
@@ -298,8 +306,7 @@ func TestInfraIssueTrafficAccessTokenExpiresDuringRevalidation(t *testing.T) {
 		t.Cleanup(func() { identity.RegisterProvider(identity.NewDefaultIdentityProvider()) })
 
 		validateCalls := 0
-		result, err := infraInstance.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
-			Sandbox: AsSandbox(sandbox, cached),
+		result, err := bound.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
 			Validate: func(infra.Sandbox) error {
 				validateCalls++
 				if validateCalls == 2 {
