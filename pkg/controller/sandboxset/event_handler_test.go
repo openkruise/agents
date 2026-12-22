@@ -153,11 +153,10 @@ func TestSandboxEventHandler_Create(t *testing.T) {
 			satisfied, _, _ := scaleUpExpectation.SatisfiedExpectations(controllerKey)
 			if tt.shouldAddToQueue {
 				assert.Equal(t, controllerKey, queue.request.String())
-				assert.True(t, satisfied)
 			} else {
 				assert.Equal(t, "/", queue.request.String())
-				assert.NotEqual(t, tt.hasExpectation, satisfied)
 			}
+			assert.Equal(t, !tt.hasExpectation, satisfied)
 		})
 	}
 }
@@ -380,11 +379,10 @@ func TestSandboxEventHandler_Delete(t *testing.T) {
 			satisfied, _, _ := scaleDownExpectation.SatisfiedExpectations(controllerKey)
 			if tt.shouldAddToQueue {
 				assert.Equal(t, controllerKey, queue.request.String())
-				assert.True(t, satisfied)
 			} else {
 				assert.Equal(t, "/", queue.request.String())
-				assert.NotEqual(t, tt.hasExpectation, satisfied)
 			}
+			assert.Equal(t, !tt.hasExpectation, satisfied)
 		})
 	}
 }
