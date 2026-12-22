@@ -20,29 +20,15 @@ import (
 	"context"
 
 	"k8s.io/client-go/util/workqueue"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
 )
-
-const reclaimWakePriority = 1
-
-func enqueueSandbox(w workqueue.TypedRateLimitingInterface[reconcile.Request], box *agentsv1alpha1.Sandbox) {
-	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(box)}
-	if q, ok := w.(priorityqueue.PriorityQueue[reconcile.Request]); ok && core.IsReclaimWake(box) {
-		q.AddWithOpts(priorityqueue.AddOpts{Priority: ptr.To(reclaimWakePriority)}, req)
-		return
-	}
-	w.Add(req)
-}
 
 // SandboxEventHandler watches Sandbox CRs. Create and Update enqueue the
 // sandbox for reconciliation like handler.EnqueueRequestForObject would; Delete
@@ -55,11 +41,11 @@ func enqueueSandbox(w workqueue.TypedRateLimitingInterface[reconcile.Request], b
 type SandboxEventHandler struct{}
 
 func (e *SandboxEventHandler) Create(_ context.Context, evt event.TypedCreateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	enqueueSandbox(w, evt.Object.(*agentsv1alpha1.Sandbox))
+	w.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(evt.Object)})
 }
 
 func (e *SandboxEventHandler) Update(_ context.Context, evt event.TypedUpdateEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	enqueueSandbox(w, evt.ObjectNew.(*agentsv1alpha1.Sandbox))
+	w.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(evt.ObjectNew)})
 }
 
 func (e *SandboxEventHandler) Delete(_ context.Context, evt event.TypedDeleteEvent[client.Object], w workqueue.TypedRateLimitingInterface[reconcile.Request]) {

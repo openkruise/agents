@@ -147,41 +147,9 @@ func missingReclaimApprover(receiver *agentsv1alpha1.Sandbox) bool {
 	return externalhook.Enabled(receiver.Annotations, receiver.Labels) && !externalhook.HasApprover()
 }
 
-func canReclaimFromPool(box *agentsv1alpha1.Sandbox) bool {
-	return agentsv1alpha1.PauseStrategyTypeFor(box) == agentsv1alpha1.PauseStrategyReclaim &&
-		box.Labels[agentsv1alpha1.LabelSandboxPool] != "" && !utils.SandboxHasPVCVolumes(box)
-}
-
-// IsReclaimWake identifies a direct wake from the initial unpause through
-// delivery. Background upgrades, pool polling and cold starts share normal priority.
-func IsReclaimWake(box *agentsv1alpha1.Sandbox) bool {
-	if box.Spec.Paused || !box.DeletionTimestamp.IsZero() || !canReclaimFromPool(box) {
-		return false
-	}
-	status := &box.Status
-	resumed := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionResumed))
-	switch status.Phase {
-	case agentsv1alpha1.SandboxPaused:
-		// The first event arrives before calculateStatus enters Resuming.
-		paused := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPaused))
-		return paused != nil && paused.Status == metav1.ConditionTrue
-	case agentsv1alpha1.SandboxResuming:
-		if resumed != nil && resumed.Reason == agentsv1alpha1.SandboxResumeReasonReclaimColdStart {
-			return false // The marker can outlive the fallback decision.
-		}
-		return isReclaimAdoptionCondition(resumed) || box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] != "" ||
-			(resumed != nil && resumed.Reason == agentsv1alpha1.SandboxResumeReasonCreatePod)
-	case agentsv1alpha1.SandboxRunning:
-		if !isReclaimAdoptionCondition(resumed) || resumed.Status != metav1.ConditionTrue || sandboxobservation.Ready(box) {
-			return false
-		}
-		init := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))
-		hook := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionPostResumeHook))
-		return (init != nil && init.Reason == agentsv1alpha1.SandboxConditionRuntimeInitReasonPending) ||
-			(hook != nil && hook.Reason == agentsv1alpha1.SandboxLifecycleHookReasonPending)
-	}
-	return false
-}
+// TODO: Evaluate higher queue priority for direct Reclaim wakes across Sandbox
+// events, Pod events and retries. Measure p99 wake latency and pool refill
+// throughput under bulk creation before enabling it.
 
 // ReclaimResumeRequeueAfter schedules another pool check while a resume is
 // waiting for stock. Pool members' watch events enqueue their own Sandboxes.
@@ -196,7 +164,8 @@ func ReclaimResumeRequeueAfter(receiver *agentsv1alpha1.Sandbox, status *agentsv
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentsv1alpha1.SandboxResumeReasonReclaimNoStock {
 		return 0
 	}
-	if !canReclaimFromPool(receiver) {
+	if agentsv1alpha1.PauseStrategyTypeFor(receiver) != agentsv1alpha1.PauseStrategyReclaim ||
+		receiver.Labels[agentsv1alpha1.LabelSandboxPool] == "" || utils.SandboxHasPVCVolumes(receiver) {
 		return 0
 	}
 	return min(time.Second, max(time.Millisecond, reclaimWaitRemaining(cond, now)))

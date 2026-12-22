@@ -33,7 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -266,16 +265,6 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
 	logger := logf.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
-	// Retries inherit the popped priority. Use the persisted status to drop it
-	// on fallback, pool polling and timers scheduled after delivery.
-	defer func() {
-		if (err != nil || crl.RequeueAfter > 0) && agentsv1alpha1.PauseStrategyTypeFor(box) == agentsv1alpha1.PauseStrategyReclaim {
-			crl.Priority = ptr.To(0)
-			if core.IsReclaimWake(box) {
-				*crl.Priority = reclaimWakePriority
-			}
-		}
-	}()
 	if box.DeletionTimestamp.IsZero() && box.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf] != "" &&
 		box.Annotations[agentsv1alpha1.AnnotationLock] != "" && sandboxobservation.ControlledBySandboxSet(box) &&
 		box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] != agentsv1alpha1.True {
@@ -1349,7 +1338,7 @@ func (r *SandboxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&agentsv1alpha1.Sandbox{}).
 		Named("sandbox-controller").
 		Watches(&agentsv1alpha1.Sandbox{}, &SandboxEventHandler{}).
-		Watches(&corev1.Pod{}, &SandboxPodEventHandler{cache: mgr.GetCache()}).
+		Watches(&corev1.Pod{}, &SandboxPodEventHandler{}).
 		Watches(&agentsv1alpha1.Checkpoint{}, &CheckpointEventHandler{})
 	if discovery.DiscoverGVK(agentsv1alpha1.GroupVersion.WithKind("SessionService")) {
 		b = b.Watches(&agentsv1alpha1.SessionService{}, r.sessionServiceDeletionHandler())
