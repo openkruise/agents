@@ -425,7 +425,7 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 
 	reclaimResume := reclaim || adopted || coldStart
 	if reclaimResume && utils.IsPodOwnedBySandbox(pod, box) && UpdateStatusIfPodCompleted(pod, newStatus) {
-		setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimFailed, newStatus.Message, time.Now())
+		setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimFailed, newStatus.Message)
 		utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 		return nil
 	}
@@ -433,6 +433,14 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 	if adopted && (pod == nil || pod.UID != box.Status.PodInfo.PodUID || pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != newStatus.UpdateRevision) {
 		r.reclaimControl.fallbackToColdStart(args, "adopted Pod or its revision changed during resume")
 		return nil
+	}
+	// Matching Sandbox specs do not guarantee the Pod started with the
+	// requested probes. Check the transferred Pod on both delivery paths.
+	pendingAdoption := adopted && resumed.Status == metav1.ConditionFalse
+	if pendingAdoption {
+		if canceled, err := r.reclaimControl.cancelIncompatibleTransfer(ctx, args, pod); err != nil || canceled {
+			return err
+		}
 	}
 	if pod == nil {
 		if reclaim && !coldStart {
@@ -446,7 +454,7 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 
 	// when pod is running, transition sandbox from resuming to running
 	if pod.Status.Phase == corev1.PodRunning && isContainersConsistent(ctx, pod, box) {
-		if adopted && resumed.Status == metav1.ConditionFalse {
+		if pendingAdoption {
 			if !podIsReady(pod) {
 				return nil
 			}
@@ -538,8 +546,10 @@ func (r *commonControl) EnsureSandboxTerminated(ctx context.Context, args Ensure
 	}
 	// A Pod owned by another controller is not ours to delete. An ownerless
 	// leftover stays deletable, matching the historical delete-by-name cleanup.
-	if pod != nil && !metav1.IsControlledBy(pod, box) && metav1.GetControllerOf(pod) != nil {
-		pod = nil
+	if pod != nil {
+		if ref := metav1.GetControllerOfNoCopy(pod); ref != nil && ref.UID != box.UID {
+			pod = nil
+		}
 	}
 	var err error
 	if pod == nil {

@@ -53,6 +53,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -886,9 +887,9 @@ func newReclaimReconciler(t *testing.T, box *agentsv1alpha1.Sandbox, funcs inter
 		core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
 	})
 	return &SandboxReconciler{
-		Client: cli, recorder: recorder, rateLimiter: rateLimiter,
+		Client: cli, Scheme: scheme, recorder: recorder, rateLimiter: rateLimiter,
 		controls: core.NewSandboxControl(core.SandboxControlArgs{
-			Client: cli, Recorder: recorder, RateLimiter: rateLimiter,
+			Client: cli, APIReader: cli, Recorder: recorder, RateLimiter: rateLimiter,
 			PodControl: core.NewPodControl(cli, recorder, core.GeneratePodFromSandbox),
 		}),
 	}
@@ -1103,24 +1104,225 @@ func pausedReclaimSandbox() *agentsv1alpha1.Sandbox {
 	return box
 }
 
+func failStatusWrite(n int) interceptor.Funcs {
+	return interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if sub == "status" {
+				n--
+				if n == 0 {
+					return fmt.Errorf("status write failed")
+				}
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	}
+}
+
+func TestReconcile_ReclaimHandoff(t *testing.T) {
+	for _, tt := range []struct {
+		name                  string
+		marked                bool
+		failAt                int
+		cancelAfterBinding    bool
+		pauseDuringBinding    bool
+		pvcDuringConfirmation bool
+	}{
+		{name: "ready in one reconcile"},
+		{name: "pause during binding", pauseDuringBinding: true},
+		{name: "cancel after binding", cancelAfterBinding: true},
+		{name: "add PVC before resume confirmation", pvcDuringConfirmation: true},
+		{name: "retry binding", failAt: 1},
+		{name: "retry binding after saved marker", marked: true, failAt: 1},
+		{name: "retry resume confirmation", failAt: 2},
+		{name: "retry ready", failAt: 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			box := pausedReclaimSandbox()
+			box.Finalizers = []string{core.SandboxFinalizer}
+			box.Spec.ShutdownTime = ptr.To(metav1.NewTime(time.Now().Add(time.Hour)))
+			_, immutable := revision.HashPodTemplate(box.Spec.Template)
+			box.Annotations = map[string]string{agentsv1alpha1.SandboxHashImmutablePart: immutable}
+			pool := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool-a", UID: "pool-uid"}}
+			donor := reclaimTestSandbox("donor")
+			donor.CreationTimestamp = metav1.Now()
+			donor.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(pool, agentsv1alpha1.SandboxSetControllerKind)}
+			donor.Labels = map[string]string{agentsv1alpha1.LabelSandboxPool: pool.Name}
+			donor.Spec.Template = box.Spec.Template.DeepCopy()
+			donor.Spec.Template.Spec.Containers[0].Image = "busybox:v2"
+			hash, _ := revision.HashPodTemplate(donor.Spec.Template)
+			donor.Status.Phase = agentsv1alpha1.SandboxRunning
+			donor.Status.UpdateRevision = hash
+			donor.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}
+			pod := reclaimTestPod(donor, "warm-pod")
+			pod.Spec = *donor.Spec.Template.Spec.DeepCopy()
+			donor.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
+			pod.Labels = map[string]string{agentsv1alpha1.PodLabelTemplateHash: hash}
+			pod.Status.Phase = corev1.PodRunning
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			t.Cleanup(func() { core.ResourceVersionExpectations.Delete(pod) })
+			if tt.marked {
+				box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] = `{"donorName":"donor","donorUID":"donor-uid","podName":"warm-pod","podUID":"pod-uid"}`
+			}
+
+			var steps []string
+			ctx := logf.IntoContext(t.Context(), funcr.NewJSON(func(line string) {
+				var entry map[string]any
+				require.NoError(t, json.Unmarshal([]byte(line), &entry))
+				if entry["podUID"] != string(pod.UID) {
+					return
+				}
+				for key, name := range map[string]string{"receiver": box.Name, "donor": donor.Name, "pod": pod.Name} {
+					require.Equal(t, map[string]any{"name": name, "namespace": box.Namespace}, entry[key])
+				}
+				require.Equal(t, pool.Name, entry["pool"])
+				steps = append(steps, entry["msg"].(string))
+			}, funcr.Options{}))
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			funcs := interceptor.Funcs{}
+			var writes []*agentsv1alpha1.Sandbox
+			first := true
+			if tt.failAt > 0 {
+				funcs = failStatusWrite(tt.failAt)
+			} else {
+				funcs.SubResourcePatch = func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if (tt.pauseDuringBinding && len(writes) == 0) || (tt.pvcDuringConfirmation && first && len(writes) == 1) {
+						require.NoError(t, c.Get(ctx, req.NamespacedName, box))
+						if tt.pauseDuringBinding {
+							box.Spec.Paused = true
+						} else {
+							box.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}}
+						}
+						box.Generation++
+						require.NoError(t, c.Update(ctx, box))
+					}
+					if err := c.SubResource(sub).Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					writes = append(writes, obj.(*agentsv1alpha1.Sandbox).DeepCopy())
+					if tt.cancelAfterBinding {
+						cancel()
+					}
+					return nil
+				}
+			}
+			// The two informers can observe the transfer in either order.
+			stale := false
+			funcs.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if stale {
+					if sb, ok := obj.(*agentsv1alpha1.Sandbox); ok && tt.failAt == 1 && key == req.NamespacedName {
+						box.DeepCopyInto(sb)
+						return nil
+					}
+					if cached, ok := obj.(*corev1.Pod); ok && tt.failAt != 1 && key.Name == pod.Name {
+						pod.DeepCopyInto(cached)
+						return nil
+					}
+				}
+				if first && len(writes) > 0 && (key.Name == donor.Name || key.Name == pod.Name) {
+					return fmt.Errorf("cache has not observed transfer of %s", key)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			}
+			r := newReclaimReconciler(t, box, funcs, donor, pod)
+			waitForCache := func() {
+				t.Helper()
+				stale = true
+				result, err := r.Reconcile(ctx, req)
+				stale = false
+				require.NoError(t, err)
+				require.Positive(t, result.RequeueAfter)
+				require.LessOrEqual(t, result.RequeueAfter, expectations.ExpectationTimeout)
+			}
+			result, err := r.Reconcile(ctx, req)
+			first = false
+			switch {
+			case tt.pvcDuringConfirmation:
+				require.True(t, apierrors.IsConflict(err), "expected a conflict on resume confirmation, got %v", err)
+				require.NoError(t, r.Get(ctx, req.NamespacedName, box))
+				require.Equal(t, agentsv1alpha1.SandboxResuming, box.Status.Phase)
+				_, err = r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, r.Get(ctx, req.NamespacedName, box))
+				require.Zero(t, box.Status.ReclaimCount)
+				require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimColdStart, sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed)).Reason)
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+				return
+			case tt.cancelAfterBinding:
+				require.ErrorIs(t, err, context.Canceled)
+				require.Len(t, writes, 1)
+				require.NotEmpty(t, writes[0].Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+				return
+			case tt.failAt > 0:
+				require.ErrorContains(t, err, "status write failed")
+				if tt.failAt == 1 {
+					require.Equal(t, []string{"Locked Reclaim donor", "Transferred Reclaim Pod ownership"}, steps)
+					require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(donor), donor))
+				}
+				waitForCache()
+				// A retry can need separate passes for binding, resume and initialization.
+				for range 3 {
+					_, err = r.Reconcile(ctx, req)
+					require.NoError(t, err)
+					require.NoError(t, r.Get(ctx, req.NamespacedName, box))
+					if sandboxobservation.Ready(box) {
+						break
+					}
+				}
+			default:
+				require.NoError(t, err)
+				require.NotEmpty(t, writes)
+				require.Equal(t, pod.UID, writes[0].Status.PodInfo.PodUID)
+				require.Zero(t, writes[0].Status.ReclaimCount)
+				if tt.pauseDuringBinding {
+					require.Len(t, writes, 1)
+					require.NoError(t, r.Get(ctx, req.NamespacedName, box))
+					require.NotEmpty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+					return
+				}
+				require.Len(t, writes, 3)
+				require.Positive(t, result.RequeueAfter, "keep the shutdown timer")
+				satisfied, _ := core.ResourceVersionExpectations.IsSatisfied(writes[1])
+				require.False(t, satisfied, "a cached intermediate status must still wait for the last write")
+				require.EqualValues(t, 1, writes[1].Status.ReclaimCount)
+				require.Equal(t, metav1.ConditionFalse, sandboxobservation.Condition(&writes[1].Status, string(agentsv1alpha1.RuntimeInitialized)).Status)
+			}
+			require.Equal(t, []string{"Locked Reclaim donor", "Transferred Reclaim Pod ownership", "Saved Reclaim Pod binding"}, steps)
+			require.NoError(t, r.Get(ctx, req.NamespacedName, box))
+			require.True(t, sandboxobservation.Ready(box))
+			require.EqualValues(t, 1, box.Status.ReclaimCount)
+			require.Equal(t, hash, box.Status.UpdateRevision)
+			require.Empty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+			require.Empty(t, box.Finalizers)
+			require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(donor), donor)))
+			pods := &corev1.PodList{}
+			require.NoError(t, r.List(ctx, pods))
+			require.Len(t, pods.Items, 1)
+			require.Equal(t, pod.UID, pods.Items[0].UID)
+			if tt.failAt == 0 {
+				// A pause can arrive as soon as Ready is published, before the owner change is visible.
+				box.Spec.Paused = true
+				require.NoError(t, r.Update(ctx, box))
+				waitForCache()
+				_, err = r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, r.Get(ctx, req.NamespacedName, box))
+				require.Equal(t, agentsv1alpha1.SandboxPaused, box.Status.Phase)
+				require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(pod), pod)))
+			}
+		})
+	}
+}
+
 func TestReconcile_RecoversColdPodAfterFailedBindingWrite(t *testing.T) {
 	ctx := t.Context()
 	box := pausedReclaimSandbox()
 	box.Status.PodInfo.Name = "old-donor-pod"
-	delete(box.Labels, agentsv1alpha1.LabelSandboxPool) // Fall back to a cold start immediately.
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
-	writeFailed := false
-	reconciler := newReclaimReconciler(t, box, interceptor.Funcs{
-		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			if sub == "status" && !writeFailed {
-				writeFailed = true
-				return fmt.Errorf("binding write failed")
-			}
-			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
-		},
-	})
+	reconciler := newReclaimReconciler(t, box, failStatusWrite(1))
 	_, err := reconciler.Reconcile(ctx, req)
-	require.ErrorContains(t, err, "binding write failed")
+	require.ErrorContains(t, err, "status write failed")
 	pod := &corev1.Pod{}
 	require.NoError(t, reconciler.Get(ctx, req.NamespacedName, pod))
 	require.True(t, utils.IsPodOwnedBySandbox(pod, box))
@@ -1242,29 +1444,20 @@ func TestReconcile_ReclaimColdStartAfterPodRevisionChange(t *testing.T) {
 	require.EqualValues(t, 1, box.Status.ReclaimCount)
 }
 
-func TestReconcile_ReclaimRequeuesWhenPoolIsEmpty(t *testing.T) {
+func TestReconcile_ReclaimColdStartsWithoutPolling(t *testing.T) {
 	ctx := t.Context()
 	box := pausedReclaimSandbox()
 	key := client.ObjectKeyFromObject(box)
-	reconciler := newReclaimReconciler(t, box, interceptor.Funcs{})
-
-	var started metav1.Time
-	for range 2 {
-		result, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-		require.NoError(t, err)
-		require.Equal(t, time.Second, result.RequeueAfter)
-		stored := &agentsv1alpha1.Sandbox{}
-		require.NoError(t, reconciler.Get(ctx, key, stored))
-		require.Equal(t, agentsv1alpha1.SandboxResuming, stored.Status.Phase)
-		cond := sandboxobservation.Condition(&stored.Status, string(agentsv1alpha1.SandboxConditionResumed))
-		require.NotNil(t, cond)
-		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, cond.Reason)
-		if started.IsZero() {
-			started = cond.LastTransitionTime
-		}
-		require.Equal(t, started, cond.LastTransitionTime)
-		require.True(t, apierrors.IsNotFound(reconciler.Get(ctx, key, &corev1.Pod{})))
-	}
+	r := newReclaimReconciler(t, box, interceptor.Funcs{})
+	result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.Zero(t, result.RequeueAfter)
+	require.NoError(t, r.Get(ctx, key, box))
+	require.Equal(t, agentsv1alpha1.SandboxResuming, box.Status.Phase)
+	cond := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed))
+	require.NotNil(t, cond)
+	require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, cond.Reason)
+	require.NoError(t, r.Get(ctx, key, &corev1.Pod{}))
 }
 
 func TestSandboxReconciler_updateSandboxStatus(t *testing.T) {

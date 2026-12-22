@@ -5401,28 +5401,19 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		require.True(t, utils.IsPodOwnedBySandbox(warm, donor))
 	})
 
-	t.Run("without stock the resume waits until the deadline before creating", func(t *testing.T) {
-		// No runtimes here: their sidecar injection templates are not registered in a
-		// unit test, and the fallback needs none of them to be observable.
+	t.Run("no stock creates the cold Pod in the same resume call", func(t *testing.T) {
 		box := reclaimBox()
 		box.Status.PodInfo.Name = "previous-donor-pod"
+		t.Cleanup(func() { ScaleExpectation.DeleteExpectations(GetControllerKey(box)) })
 		control, cli, recorder := newControl(t, box)
-		newStatus := box.Status.DeepCopy()
-
-		require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: box, NewStatus: newStatus}))
-		cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
-		require.NotNil(t, cond)
-		require.Equal(t, metav1.ConditionFalse, cond.Status)
-		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, cond.Reason)
-		require.NotContains(t, recordedReclaimEvents(recorder), agentsv1alpha1.SandboxResumeReasonReclaimNoStock)
-		require.Equal(t, box.Status.Conditions[0].LastTransitionTime, cond.LastTransitionTime)
-		require.True(t, apierrors.IsNotFound(cli.Get(t.Context(), client.ObjectKeyFromObject(box), &corev1.Pod{})))
-		cond.LastTransitionTime = metav1.NewTime(time.Now().Add(-reclaimPoolWait))
-
-		require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: box, NewStatus: newStatus}))
-		require.Contains(t, recordedReclaimEvents(recorder), agentsv1alpha1.SandboxResumeReasonReclaimTimeout)
-		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(box), &corev1.Pod{}))
-		assert.Equal(t, box.Name, newStatus.PodInfo.Name)
+		status := box.Status.DeepCopy()
+		require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status}))
+		pod := &corev1.Pod{}
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(box), pod))
+		require.True(t, utils.IsPodOwnedBySandbox(pod, box))
+		require.Equal(t, pod.Name, status.PodInfo.Name)
+		require.Zero(t, status.ReclaimCount)
+		require.Contains(t, recordedReclaimEvents(recorder), agentsv1alpha1.SandboxResumeReasonReclaimNoStock)
 	})
 
 	for _, transferred := range []bool{false, true} {
@@ -5456,9 +5447,9 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		})
 	}
 
-	t.Run("uses replenished stock before the deadline", func(t *testing.T) {
+	t.Run("a delayed API retry can still adopt a donor", func(t *testing.T) {
 		box, donor, pod := reclaimObjects()
-		box.Status.Conditions[0].Reason = agentsv1alpha1.SandboxResumeReasonReclaimNoStock
+		box.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Minute))
 		control, _, _ := newControl(t, box, donor, pod)
 		status := box.Status.DeepCopy()
 		require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status}))

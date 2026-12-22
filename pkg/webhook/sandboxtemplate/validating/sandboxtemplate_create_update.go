@@ -82,7 +82,7 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 		if len(errs) > 0 {
 			return admission.Errored(http.StatusUnprocessableEntity, errs.ToAggregate())
 		}
-		if ordinary || !specChanged || sandboxtemplate.IsSubmitted(old) {
+		if ordinary || !specChanged {
 			return admission.Allowed("")
 		}
 	}

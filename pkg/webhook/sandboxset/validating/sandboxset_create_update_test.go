@@ -958,6 +958,8 @@ func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
 			strategy: reclaim, mutate: withPVC, code: 422, message: "spec.templateRef"},
 		{name: "enabling Reclaim from the default strategy", operation: admissionv1.Update, strategy: reclaim,
 			mutate: withPVC, code: 422, message: "spec.templateRef"},
+		{name: "enabling Reclaim on an unchanged reference skips readiness checks", operation: admissionv1.Update, strategy: reclaim,
+			mutate: func(v *v1alpha1.SandboxTemplate) { v.Status.Phase = v1alpha1.SandboxTemplatePhasePending }},
 		{name: "an unrelated Reclaim update skips the template read", operation: admissionv1.Update, strategy: reclaim, oldStrategy: reclaim, getError: true},
 		{name: "malformed request", malformed: true, code: 400, message: "unexpected"},
 		{name: "name occupied by template group", code: 409, message: "occupied", mutate: func(v *v1alpha1.SandboxTemplate) { v.Labels[v1alpha1.LabelTemplateName] = "pool" }},
