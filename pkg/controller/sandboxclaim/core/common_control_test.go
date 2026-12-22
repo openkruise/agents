@@ -2103,15 +2103,25 @@ func TestCommonControl_EnsureClaimCompleted_TTLDeletesOnlyTheExpiredClaim(t *tes
 			// The cached claim, as the reconciler sees it when the TTL fires.
 			cached := &agentsv1alpha1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "default",
-					UID:       "expired-uid",
+					Name:       "test-claim",
+					Namespace:  "default",
+					UID:        "expired-uid",
+					Generation: 2,
 				},
 				Spec: agentsv1alpha1.SandboxClaimSpec{
 					TemplateName:      "test-template",
 					TTLAfterCompleted: &metav1.Duration{Duration: 5 * time.Second},
 				},
+				Status: agentsv1alpha1.SandboxClaimStatus{
+					ObservedGeneration: 1,
+					Phase:              agentsv1alpha1.SandboxClaimPhaseCompleted,
+					CompletionTime:     &pastTime,
+				},
 			}
+			// The spec was edited after the last status write, so the reconciler has a
+			// changed status to write.
+			newStatus := cached.Status.DeepCopy()
+			newStatus.ObservedGeneration = cached.Generation
 			stored := cached.DeepCopy()
 			stored.UID = tt.storedUID
 
@@ -2138,11 +2148,8 @@ func TestCommonControl_EnsureClaimCompleted_TTLDeletesOnlyTheExpiredClaim(t *tes
 
 			control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), nil, nil)
 			strategy, err := control.EnsureClaimCompleted(context.Background(), ClaimArgs{
-				Claim: cached,
-				NewStatus: &agentsv1alpha1.SandboxClaimStatus{
-					Phase:          agentsv1alpha1.SandboxClaimPhaseCompleted,
-					CompletionTime: &pastTime,
-				},
+				Claim:     cached,
+				NewStatus: newStatus,
 			})
 
 			require.NoError(t, err)
@@ -2155,6 +2162,7 @@ func TestCommonControl_EnsureClaimCompleted_TTLDeletesOnlyTheExpiredClaim(t *tes
 			} else {
 				require.NoError(t, err, "the new claim with the same name must not be deleted")
 				assert.Equal(t, tt.storedUID, got.UID)
+				assert.Equal(t, cached.Status, *newStatus, "the controller must have no status change to write to the new claim")
 			}
 			assert.Equal(t, tt.expectedCount, testutil.ToFloat64(sandboxClaimExpiredTotal.WithLabelValues("default")))
 		})

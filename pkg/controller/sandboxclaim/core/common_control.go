@@ -266,6 +266,9 @@ func (c *commonControl) EnsureClaimCompleted(ctx context.Context, args ClaimArgs
 				// has its name. Leave the new claim alone.
 				if apierrors.IsConflict(err) {
 					log.Info("SandboxClaim was replaced by a new claim with the same name, skipping TTL deletion")
+					// The controller writes a changed status by name, which would mark the new
+					// claim as completed. Leave no change to write.
+					claim.Status.DeepCopyInto(args.NewStatus)
 					return NoRequeue(), nil
 				}
 				log.Error(err, "failed to delete SandboxClaim")
