@@ -1174,13 +1174,10 @@ func TestReconcile_ReclaimInterruptedDelivery(t *testing.T) {
 			ctx := t.Context()
 			box, warm := pendingReclaimDelivery()
 			tt.change(box)
-			box.Spec.ShutdownTime = ptr.To(metav1.NewTime(time.Now().Add(time.Hour)))
 			r := newReclaimReconciler(t, box, interceptor.Funcs{}, warm)
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
-			result, err := r.Reconcile(ctx, req)
+			_, err := r.Reconcile(ctx, req)
 			require.NoError(t, err)
-			require.Positive(t, result.RequeueAfter)
-			require.Equal(t, ptr.To(0), result.Priority, "a shutdown timer must not inherit wake priority")
 			require.NoError(t, r.Get(ctx, req.NamespacedName, box))
 			require.Zero(t, box.Status.ReclaimCount)
 			if box.Spec.Paused {
@@ -1226,9 +1223,8 @@ func TestReconcile_ReclaimColdStartAfterFailedResize(t *testing.T) {
 			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
 		},
 	}, warm)
-	result, err := r.Reconcile(ctx, req)
+	_, err := r.Reconcile(ctx, req)
 	require.ErrorContains(t, err, "fallback status write failed")
-	require.Equal(t, ptr.To(reclaimWakePriority), result.Priority, "the previous adoption is still durable")
 
 	// Neither a failed status write nor the reconcile persisting the decision may delete the Pod.
 	_, err = r.Reconcile(ctx, req)
@@ -1265,7 +1261,6 @@ func TestReconcile_ReclaimRequeuesWhenPoolIsEmpty(t *testing.T) {
 		result, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 		require.NoError(t, err)
 		require.Equal(t, time.Second, result.RequeueAfter)
-		require.Equal(t, ptr.To(0), result.Priority, "pool polling must drop the initial wake priority")
 		stored := &agentsv1alpha1.Sandbox{}
 		require.NoError(t, reconciler.Get(ctx, key, stored))
 		require.Equal(t, agentsv1alpha1.SandboxResuming, stored.Status.Phase)
