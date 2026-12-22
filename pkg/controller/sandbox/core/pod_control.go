@@ -331,10 +331,7 @@ func fallbackPodName(box *agentsv1alpha1.Sandbox) string {
 // stampSandboxPodIdentity replaces labels inherited from a template or donor.
 // A Sandbox name may exceed the label-value limit, while its UID always fits.
 func stampSandboxPodIdentity(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) {
-	if pod.Labels == nil {
-		pod.Labels = map[string]string{}
-	}
-	pod.Labels[agentsv1alpha1.LabelSandboxUID] = string(box.UID)
+	metav1.SetMetaDataLabel(&pod.ObjectMeta, agentsv1alpha1.LabelSandboxUID, string(box.UID))
 	if len(validation.IsValidLabelValue(box.Name)) == 0 {
 		pod.Labels[agentsv1alpha1.LabelSandboxName] = box.Name
 	} else {

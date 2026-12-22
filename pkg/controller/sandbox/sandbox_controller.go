@@ -466,11 +466,10 @@ func (r *SandboxReconciler) resolveSandboxPod(ctx context.Context, box *agentsv1
 		// A cold replacement may already exist if its status update failed.
 		// Recover it by owner before trying to create or adopt another Pod.
 		replacement := &corev1.Pod{}
-		getErr := r.Get(ctx, client.ObjectKeyFromObject(box), replacement)
-		if client.IgnoreNotFound(getErr) != nil {
-			return nil, false, getErr
+		if err := r.Get(ctx, client.ObjectKeyFromObject(box), replacement); err != nil {
+			return nil, false, client.IgnoreNotFound(err)
 		}
-		if getErr == nil && utils.IsPodOwnedBySandbox(replacement, box) {
+		if utils.IsPodOwnedBySandbox(replacement, box) {
 			pod = replacement
 		}
 	}
@@ -481,47 +480,42 @@ func (r *SandboxReconciler) resolveSandboxPod(ctx context.Context, box *agentsv1
 // expectations. A true wait return means the caller must return the result
 // and wait for cache events (or a short retry when the cache is known stale).
 func (r *SandboxReconciler) waitForExpectations(logger klog.Logger, box *agentsv1alpha1.Sandbox, pod, cachedPod *corev1.Pod) (reconcile.Result, bool) {
+	key := utils.GetControllerKey(box)
 	if pod != nil {
-		core.ScaleExpectation.ObserveScale(utils.GetControllerKey(box), expectations.Create, pod.Name)
+		core.ScaleExpectation.ObserveScale(key, expectations.Create, pod.Name)
 	}
-	if isSatisfied, unsatisfiedDuration, _ := core.ScaleExpectation.SatisfiedExpectations(utils.GetControllerKey(box)); !isSatisfied {
+	if isSatisfied, unsatisfiedDuration, _ := core.ScaleExpectation.SatisfiedExpectations(key); !isSatisfied {
 		if unsatisfiedDuration < expectations.ExpectationTimeout {
 			logger.Info("Not satisfied ScaleExpectation for Sandbox, wait for cache event")
 			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, true
 		}
 		logger.Info("ScaleExpectation unsatisfied overtime for Sandbox, wait for cache event timeout", "timeout", unsatisfiedDuration)
-		core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+		core.ScaleExpectation.DeleteExpectations(key)
 	}
-	// If resourceVersion expectations have not satisfied yet, just skip this reconcile
-	core.ResourceVersionExpectations.Observe(box)
-	if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(box); !isSatisfied {
-		if unsatisfiedDuration < expectations.ExpectationTimeout {
-			logger.Info("Not satisfied resourceVersion for Sandbox, wait for cache event")
-			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, true
-		}
-		logger.Info("ResourceVersionExpectations unsatisfied overtime for Sandbox, wait for cache event timeout", "timeout", unsatisfiedDuration)
-		core.ResourceVersionExpectations.Delete(box)
-		// The cache is known to be stale relative to our last write. Rather than
-		// reconcile against it (which can compute a no-op transition and then
-		// return a far-future requeueAfter, deferring a pending wake to the next
-		// informer resync), retry shortly so the cache has time to catch up.
-		return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, true
+	if result, wait := waitForResourceVersion(logger, box); wait {
+		return result, true
 	}
-
 	if observed := cmp.Or(pod, cachedPod); observed != nil {
-		core.ResourceVersionExpectations.Observe(observed)
-		if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(observed); !isSatisfied {
-			if unsatisfiedDuration < expectations.ExpectationTimeout {
-				logger.Info("Not satisfied resourceVersion for Pod, wait for cache event", "pod", klog.KObj(observed))
-				return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, true
-			}
-			logger.Info("ResourceVersionExpectations unsatisfied overtime for Pod, wait for cache event timeout", "pod", klog.KObj(observed), "timeout", unsatisfiedDuration)
-			core.ResourceVersionExpectations.Delete(observed)
-			// Do not continue with a known-stale cached Pod; requeue briefly before reading it again.
-			return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, true
-		}
+		return waitForResourceVersion(logger, observed)
 	}
 	return reconcile.Result{}, false
+}
+
+func waitForResourceVersion(logger klog.Logger, obj client.Object) (reconcile.Result, bool) {
+	// IsSatisfied also clears the expectation once the informer catches up.
+	satisfied, elapsed := core.ResourceVersionExpectations.IsSatisfied(obj)
+	if satisfied {
+		return reconcile.Result{}, false
+	}
+	if remaining := expectations.ExpectationTimeout - elapsed; remaining > 0 {
+		logger.Info("Waiting for cached resource version", "object", klog.KObj(obj), "remaining", remaining)
+		return reconcile.Result{RequeueAfter: remaining}, true
+	}
+	// A timeout still leaves a stale object. Retry soon so a no-op transition
+	// cannot defer a pending wake until a distant timer or informer resync.
+	logger.Info("Timed out waiting for cached resource version", "object", klog.KObj(obj), "elapsed", elapsed)
+	core.ResourceVersionExpectations.Delete(obj)
+	return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, true
 }
 
 // applyCreationRateLimitRequeue extends the requeue for high-priority sandboxes
@@ -628,6 +622,9 @@ func (r *SandboxReconciler) ensurePhase(ctx context.Context, logger klog.Logger,
 		resumedCond := sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionResumed))
 		if resumeErr == nil && resumedCond != nil && resumedCond.Status == metav1.ConditionTrue {
 			r.finalizeResumePhase(ctx, args)
+		} else if deadline := core.ReclaimReadyDeadline(args.Pod, resumedCond); !deadline.IsZero() {
+			// A persistently unready Pod may produce no more events.
+			requeueAfter = earlierRequeue(requeueAfter, max(time.Until(deadline), time.Millisecond))
 		}
 		tracing.EndSpan(ctx, span, resumeErr)
 		return requeueAfter, nil, nil, resumeErr
@@ -1142,10 +1139,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 	switch newStatus.Phase {
 	case agentsv1alpha1.SandboxPending:
 		// Only this Sandbox's active Pod can drive startup status (issue #756).
-		if pod != nil && metav1.IsControlledBy(pod, box) {
-			core.UpdateStatusIfPodCompleted(pod, newStatus)
-		}
-		if isSandboxCompletedPhase(newStatus.Phase) {
+		if pod != nil && metav1.IsControlledBy(pod, box) && core.UpdateStatusIfPodCompleted(pod, newStatus) {
 			return newStatus, true
 		}
 	case agentsv1alpha1.SandboxRunning:
@@ -1170,10 +1164,9 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 		if pod == nil || !pod.DeletionTimestamp.IsZero() {
 			newStatus.Phase = agentsv1alpha1.SandboxFailed
 			newStatus.Message = "Pod Not Found"
-		} else {
-			core.UpdateStatusIfPodCompleted(pod, newStatus)
+			return newStatus, true
 		}
-		if isSandboxCompletedPhase(newStatus.Phase) {
+		if core.UpdateStatusIfPodCompleted(pod, newStatus) {
 			return newStatus, true
 		}
 

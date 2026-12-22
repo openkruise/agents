@@ -57,8 +57,7 @@ const (
 	ReclaimRejectRevisionMismatch    = "revision_mismatch"
 )
 
-// ReclaimPickOptions describes one pool acquisition performed when a sandbox
-// paused with the Reclaim strategy resumes.
+// ReclaimPickOptions describes a direct wake from a pool.
 type ReclaimPickOptions struct {
 	Receiver *v1alpha1.Sandbox
 	// ProbeUpdatesEnabled allows changing probes on eligible real nodes.
@@ -67,25 +66,16 @@ type ReclaimPickOptions struct {
 	BeforeLock func(context.Context, *ReclaimPickResult) error
 }
 
-// ReclaimPickResult is the outcome of a successful acquisition.
+// ReclaimPickResult pairs the donor with the Pod version used for the
+// ownership patch. The controller orphan-deletes the donor after binding.
 type ReclaimPickResult struct {
-	// Donor is the locked pool sandbox whose Pod will be adopted. Its object is
-	// deleted with the Orphan propagation policy once the Pod has been
-	// re-parented, so the Pod survives and the pool scales back up.
 	Donor *v1alpha1.Sandbox
-	// Pod is the donor's Pod. Its resource version fences the later ownership
-	// change against updates after selection.
-	Pod *corev1.Pod
+	Pod   *corev1.Pod
 }
 
 // PickForReclaim uses the ordinary claim pick cache and optimistic donor lock.
 // The caller supplies a receiver with a pool label and handles cold-start fallback.
-func PickForReclaim(
-	ctx context.Context,
-	opts ReclaimPickOptions,
-	pickCache *sync.Map,
-	cli client.Client,
-) (*ReclaimPickResult, error) {
+func PickForReclaim(ctx context.Context, opts ReclaimPickOptions, pickCache *sync.Map, cli client.Client) (*ReclaimPickResult, error) {
 	receiver := opts.Receiver
 	pool := receiver.Labels[v1alpha1.LabelSandboxPool]
 	donors := &v1alpha1.SandboxList{}
@@ -96,8 +86,7 @@ func PickForReclaim(
 
 	log := klog.FromContext(ctx).V(logs.DebugLogLevel)
 
-	// pickFromCandidates owns the pickCache slot and the random start offset, so
-	// the eligible list is all it needs. The winner's Pod is re-read below.
+	// Re-read the winner's Pod after pickFromCandidates reserves its cache slot.
 	var eligible []*v1alpha1.Sandbox
 	for i := range donors.Items {
 		if err := ctx.Err(); err != nil {
@@ -107,7 +96,7 @@ func PickForReclaim(
 		if donor.Name == receiver.Name {
 			continue
 		}
-		reason, err := checkReclaimCandidate(ctx, cli, opts, donor)
+		reason, err := opts.checkCandidate(ctx, cli, donor)
 		if err != nil {
 			return nil, err
 		}
@@ -123,8 +112,7 @@ func PickForReclaim(
 		if canceled := ctx.Err(); canceled != nil {
 			return nil, canceled
 		}
-		// Either every candidate was filtered out or all of them are being taken by
-		// concurrent pickers. Both mean the pool cannot serve this resume right now.
+		// Filtered and concurrently reserved donors are both unavailable.
 		return nil, fmt.Errorf("%w: %v", ErrNoReclaimCandidate, err)
 	}
 	defer pickCache.Delete(getPickKey(picked))
@@ -144,7 +132,7 @@ func PickForReclaim(
 		}
 	}
 
-	if err := LockReclaimDonor(ctx, cli, picked, string(receiver.UID), receiver.Name); err != nil {
+	if err := LockReclaimDonor(ctx, cli, picked, receiver); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -152,9 +140,9 @@ func PickForReclaim(
 
 // LockReclaimDonor uses the observed resource version to exclude competing
 // claimers. The donor remains owned by its pool until adoption deletes it.
-func LockReclaimDonor(ctx context.Context, cli client.Client, donor *v1alpha1.Sandbox, lock, receiver string) error {
-	utils.LockSandbox(donor, lock, receiver)
-	metav1.SetMetaDataAnnotation(&donor.ObjectMeta, v1alpha1.AnnotationReclaimDonorOf, receiver)
+func LockReclaimDonor(ctx context.Context, cli client.Client, donor, receiver *v1alpha1.Sandbox) error {
+	utils.LockSandbox(donor, string(receiver.UID), receiver.Name)
+	metav1.SetMetaDataAnnotation(&donor.ObjectMeta, v1alpha1.AnnotationReclaimDonorOf, receiver.Name)
 	if err := cli.Update(ctx, donor); err != nil {
 		return fmt.Errorf("failed to lock reclaim donor %s: %w", klog.KObj(donor), err)
 	}
@@ -174,14 +162,8 @@ func UnlockReclaimDonor(ctx context.Context, cli client.Client, donor *v1alpha1.
 	return err == nil, nil
 }
 
-// checkReclaimCandidate returns a non-empty rejection reason when the donor cannot
-// be adopted. API failures stop the scan and are retried by the caller.
-func checkReclaimCandidate(
-	ctx context.Context,
-	cli client.Client,
-	opts ReclaimPickOptions,
-	donor *v1alpha1.Sandbox,
-) (string, error) {
+// checkCandidate skips ineligible donors and propagates API failures for retry.
+func (opts ReclaimPickOptions) checkCandidate(ctx context.Context, cli client.Client, donor *v1alpha1.Sandbox) (string, error) {
 	// The ordinary pre-check filters locked donors and incomplete cache entries.
 	if err := preCheckCandidate(donor, nil); err != nil {
 		if donor.Annotations[v1alpha1.AnnotationLock] != "" {
@@ -215,8 +197,8 @@ func (opts ReclaimPickOptions) CheckDonor(ctx context.Context, cli client.Client
 		return ReclaimRejectNotAvailable, nil
 	}
 	pool := receiver.Labels[v1alpha1.LabelSandboxPool]
-	owner := metav1.GetControllerOfNoCopy(donor)
-	if donor.Labels[v1alpha1.LabelSandboxPool] != pool || owner == nil || owner.Name != pool {
+	// Available implies a SandboxSet controller reference.
+	if donor.Labels[v1alpha1.LabelSandboxPool] != pool || metav1.GetControllerOfNoCopy(donor).Name != pool {
 		return ReclaimRejectNotAvailable, nil
 	}
 	if utils.SandboxHasPVCVolumes(donor) {
@@ -306,9 +288,9 @@ func runtimeConfigsEqual(a, b []v1alpha1.RuntimeConfig) bool {
 		return false
 	}
 	names := func(in []v1alpha1.RuntimeConfig) []string {
-		out := make([]string, 0, len(in))
-		for _, r := range in {
-			out = append(out, r.Name)
+		out := make([]string, len(in))
+		for i := range in {
+			out[i] = in[i].Name
 		}
 		slices.Sort(out)
 		return out

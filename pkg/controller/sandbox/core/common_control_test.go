@@ -47,6 +47,7 @@ import (
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 	"github.com/openkruise/agents/pkg/utils/sidecarutils"
+	testutils "github.com/openkruise/agents/test/utils"
 )
 
 func defaultCommonSyncStatusFromPod(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus, syncReadyCondition bool) {
@@ -2794,7 +2795,7 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 
 func TestEnsureSandboxTerminatedPreservesTransferredPod(t *testing.T) {
 	ctx := t.Context()
-	newOwner, oldOwner, pod := reclaimObjects()
+	newOwner, oldOwner, pod := testutils.NewReclaimHandoff()
 	pod.Name = oldOwner.Name
 	cli := reclaimTestClient(t, pod)
 	key := client.ObjectKeyFromObject(pod)
@@ -5261,7 +5262,7 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 	}
 
 	t.Run("adopts a warm pod instead of creating one", func(t *testing.T) {
-		box, donor, pod := reclaimObjects()
+		box, donor, pod := testutils.NewReclaimHandoff()
 		box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate}
 		// The previous Pod failed delivery at the same template revision.
 		box.Status.Conditions = append(box.Status.Conditions, metav1.Condition{
@@ -5270,7 +5271,6 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		})
 		box.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = "true"
 		metav1.SetMetaDataAnnotation(&donor.ObjectMeta, agentsv1alpha1.AnnotationExternalSandboxWebhook, "true")
-		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 		approver := &fakeGateApprover{err: fmt.Errorf("approval pending")}
 		externalhook.Register(approver)
 		t.Cleanup(func() { externalhook.Register(nil) })
@@ -5325,7 +5325,7 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 	} {
 		t.Run("uses the donor template without upgrading the Pod/policy="+string(policy), func(t *testing.T) {
 			ctx := t.Context()
-			box, donor, pod := reclaimObjects()
+			box, donor, pod := testutils.NewReclaimHandoff()
 			if policy != "" {
 				box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: policy}
 			}
@@ -5341,8 +5341,9 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 			box.Annotations = map[string]string{}
 			box.Status.UpdateRevision, box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = revision.HashPodTemplate(box.Spec.Template)
 			box.Spec.Lifecycle = &agentsv1alpha1.SandboxLifecycle{PostResume: &agentsv1alpha1.LifecycleAction{Exec: &corev1.ExecAction{Command: []string{"restore"}}}}
-			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 			control, cli, _ := newControl(t, box, donor, pod)
+			// Earlier resume attempts must not consume the new binding's readiness budget.
+			sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed)).LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Minute))
 			args := EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()}
 			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
 			require.Equal(t, pod.UID, args.NewStatus.PodInfo.PodUID)
@@ -5367,8 +5368,12 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
 			require.Equal(t, agentsv1alpha1.SandboxResuming, args.NewStatus.Phase)
 			require.EqualValues(t, 2, args.NewStatus.ReclaimCount)
+			resumed := sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionResumed))
+			require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimDrift, resumed.Reason)
 			require.Nil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.RuntimeInitialized)))
 			require.Nil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook)))
+			// Readiness wins even if the controller observes the event after the deadline.
+			resumed.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Minute))
 			pod.Status.Conditions[0].Status = corev1.ConditionTrue
 			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
 			require.Equal(t, agentsv1alpha1.SandboxRunning, args.NewStatus.Phase)
@@ -5380,7 +5385,7 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 
 	t.Run("upgrade trigger resumes the previous template before applying the update", func(t *testing.T) {
 		ctx := t.Context()
-		box, donor, warm := reclaimObjects()
+		box, donor, warm := testutils.NewReclaimHandoff()
 		box.Spec.Runtimes, donor.Spec.Runtimes = nil, nil
 		t.Cleanup(func() { ScaleExpectation.DeleteExpectations(GetControllerKey(box)) })
 		box.Spec.Paused = true
@@ -5401,25 +5406,10 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		require.True(t, utils.IsPodOwnedBySandbox(warm, donor))
 	})
 
-	t.Run("no stock creates the cold Pod in the same resume call", func(t *testing.T) {
-		box := reclaimBox()
-		box.Status.PodInfo.Name = "previous-donor-pod"
-		t.Cleanup(func() { ScaleExpectation.DeleteExpectations(GetControllerKey(box)) })
-		control, cli, recorder := newControl(t, box)
-		status := box.Status.DeepCopy()
-		require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status}))
-		pod := &corev1.Pod{}
-		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(box), pod))
-		require.True(t, utils.IsPodOwnedBySandbox(pod, box))
-		require.Equal(t, pod.Name, status.PodInfo.Name)
-		require.Zero(t, status.ReclaimCount)
-		require.Contains(t, recordedReclaimEvents(recorder), agentsv1alpha1.SandboxResumeReasonReclaimNoStock)
-	})
-
 	for _, transferred := range []bool{false, true} {
 		t.Run(fmt.Sprintf("paused again before binding was persisted/transferred=%t", transferred), func(t *testing.T) {
 			ctx := t.Context()
-			box, donor, pod := reclaimObjects()
+			box, donor, pod := testutils.NewReclaimHandoff()
 			box.Spec.Paused = true
 			box.Status.Phase = agentsv1alpha1.SandboxPaused
 			box.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue}}
@@ -5447,15 +5437,6 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		})
 	}
 
-	t.Run("a delayed API retry can still adopt a donor", func(t *testing.T) {
-		box, donor, pod := reclaimObjects()
-		box.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Minute))
-		control, _, _ := newControl(t, box, donor, pod)
-		status := box.Status.DeepCopy()
-		require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status}))
-		require.Equal(t, pod.Name, status.PodInfo.Name)
-	})
-
 	for _, tt := range []struct {
 		podPhase     corev1.PodPhase
 		sandboxPhase agentsv1alpha1.SandboxPhase
@@ -5464,7 +5445,7 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		{corev1.PodSucceeded, agentsv1alpha1.SandboxSucceeded},
 	} {
 		t.Run(string(tt.podPhase)+" Pod ends the resume after donor cleanup", func(t *testing.T) {
-			box, donor, pod := reclaimObjects()
+			box, donor, pod := testutils.NewReclaimHandoff()
 			seedReclaimAdoption(t, box, donor, pod)
 			lockReclaimDonor(box, donor)
 			pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}

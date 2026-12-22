@@ -441,6 +441,12 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 		if canceled, err := r.reclaimControl.cancelIncompatibleTransfer(ctx, args, pod); err != nil || canceled {
 			return err
 		}
+		if deadline := ReclaimReadyDeadline(pod, resumed); !deadline.IsZero() {
+			if !time.Now().Before(deadline) {
+				r.reclaimControl.fallbackToColdStart(args, fmt.Sprintf("adopted Pod %s was not ready within %s of binding", pod.Name, reclaimPodReadyTimeout))
+			}
+			return nil
+		}
 	}
 	if pod == nil {
 		if reclaim && !coldStart {
@@ -452,24 +458,18 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 		return err
 	}
 
-	// when pod is running, transition sandbox from resuming to running
-	if pod.Status.Phase == corev1.PodRunning && isContainersConsistent(ctx, pod, box) {
-		if pendingAdoption {
-			if !podIsReady(pod) {
-				return nil
-			}
-			// Persist the count and Resumed=True together, once per successful handoff.
-			newStatus.ReclaimCount++
-		}
-		// A previous delivery's in-place update result does not apply to this Pod.
-		if reclaimResume {
-			utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
-		}
-		// Unconditionally set Resumed=True (instead of flipping an existing
-		// False) so the upgrade Resuming stage works even when Resumed was
-		// not pre-seeded.
-		markResumeSucceeded(box, newStatus)
+	if pod.Status.Phase != corev1.PodRunning || !isContainersConsistent(ctx, pod, box) {
+		return nil
 	}
+	if pendingAdoption {
+		// Commit the count with Resumed=True once per successful handoff.
+		newStatus.ReclaimCount++
+	}
+	if reclaimResume {
+		// The previous delivery's in-place result does not apply to this Pod.
+		utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	}
+	markResumeSucceeded(box, newStatus)
 	return nil
 }
 
