@@ -81,6 +81,9 @@ func (r *RateLimiter) getRateLimitDuration(ctx context.Context, pod *corev1.Pod,
 		// Only rate-limit normal sandbox Pod creation
 		return 0, false
 	}
+	// A normal sandbox is never tracked. Drop an entry left by a deleted
+	// high-priority sandbox with the same name whose NotFound reconcile was skipped.
+	r.Forget(box.Namespace, box.Name)
 
 	count := r.getPrioritySandboxTrackCount()
 	// Normal sandboxes exceeding maxCreateSandboxDelay are no longer blocked from creation
@@ -138,6 +141,15 @@ func (r *RateLimiter) UpdateRateLimiter(box *agentsv1alpha1.Sandbox) bool {
 		r.mu.Unlock()
 	}
 	return inCreatingTrack
+}
+
+// Forget stops tracking the named sandbox. UpdateRateLimiter only untracks a sandbox
+// it can still read, so a creating high-priority sandbox that is deleted would
+// otherwise stay tracked and keep delaying normal sandbox creation.
+func (r *RateLimiter) Forget(namespace, name string) {
+	r.mu.Lock()
+	delete(r.highPrioritySandboxTrack, fmt.Sprintf("%s/%s", namespace, name))
+	r.mu.Unlock()
 }
 
 func (r *RateLimiter) getPrioritySandboxTrackCount() int {
