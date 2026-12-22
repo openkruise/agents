@@ -52,10 +52,9 @@ func (s *SecretSessionStore) AcquirePending(ctx context.Context, candidate Sessi
 	}); err != nil {
 		return nil, err
 	}
-	legacy := candidate.CompletionURL == ""
 	if candidate.Verifier == "" || candidate.AuthorizationURL == "" ||
-		(legacy && (candidate.LaunchDigest == "" || candidate.LaunchURL == "")) ||
-		(!legacy && (candidate.LaunchDigest != "" || candidate.LaunchURL != "")) ||
+		(!candidate.DirectCallback && (candidate.LaunchDigest == "" || candidate.LaunchURL == "")) ||
+		(candidate.DirectCallback && (candidate.LaunchDigest != "" || candidate.LaunchURL != "")) ||
 		candidate.AgentIdentityUID == "" || candidate.ProviderUID == "" || candidate.ProviderConfig == "" ||
 		candidate.PrincipalID == "" || candidate.SandboxUID == "" || candidate.SandboxName == "" ||
 		candidate.RedirectURI == "" || !candidate.ExpiresAt.After(now) {
@@ -66,9 +65,9 @@ func (s *SecretSessionStore) AcquirePending(ctx context.Context, candidate Sessi
 	candidate.Scopes = slices.Compact(candidate.Scopes)
 	parts := []string{"pending-slot-v2", candidate.Key.Namespace, candidate.UserIssuer, candidate.UserSubject,
 		candidate.PrincipalID, candidate.AgentIdentity, candidate.SandboxUID, candidate.CredentialProvider}
-	if !legacy {
-		parts[0] = "pending-slot-v3"
-		parts = append(parts, candidate.CompletionURL)
+	if candidate.DirectCallback {
+		// Do not reuse links issued under the previous callback contract.
+		parts[0] = "pending-slot-v4"
 	}
 	candidate.Key.Slot = digestOf(append(parts, candidate.Scopes...)...)
 	candidate.BrowserDigest = ""
@@ -198,5 +197,5 @@ func (s *SecretSessionStore) BeginBoundExchange(ctx context.Context, key Session
 	if key.Slot == "" || version == "" || proof == "" {
 		return nil, ErrNotPending
 	}
-	return s.beginExchange(ctx, key, now, version, string(proof), "")
+	return s.beginExchange(ctx, key, now, version, string(proof))
 }

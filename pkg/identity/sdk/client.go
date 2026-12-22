@@ -164,7 +164,6 @@ type pendingAuthorization struct {
 	key       principalKey
 	digest    [sha256.Size]byte
 	expiresAt time.Time
-	state     [sha256.Size]byte
 	request   identityapi.GetResourceOAuth2TokenRequest
 }
 
@@ -239,10 +238,6 @@ func (c *Client) GetResourceOAuth2Token(ctx context.Context, provider string, sc
 					key: key, digest: sha256.Sum256([]byte(principal)), expiresAt: *result.ExpiresAt,
 					request: identityapi.GetResourceOAuth2TokenRequest{CredentialProviderName: provider, RequestedScopes: slices.Clone(scopes)},
 				}
-				u, _ := url.Parse(string(result.AuthorizationURL)) // getResource already validated the URL.
-				if q, err := url.ParseQuery(u.RawQuery); err == nil && len(q["state"]) == 1 && q.Get("state") != "" {
-					result.pending.state = sha256.Sum256([]byte(q.Get("state")))
-				}
 			}
 			return result, nil
 		}
@@ -315,37 +310,6 @@ func (c *Client) principal(ctx context.Context, key principalKey, idToken, agent
 		}
 		return result.Val.(identityapi.Sensitive), nil
 	}
-}
-
-// CompleteResourceOAuth2Authorization submits a browser continuation from the
-// application's backend. Keep required server-side and use the same authenticated
-// session and SDK client that started the request. Completion never mints a token.
-func (c *Client) CompleteResourceOAuth2Authorization(ctx context.Context, required *ResourceResult, state, completion identityapi.Sensitive) error {
-	if required == nil || required.Kind != AuthorizationRequired || !required.pending.matchesSession(ctx) {
-		return errors.New("completion requires the original authorization result and user session")
-	}
-	pending := required.pending
-	if state == "" || sha256.Sum256([]byte(state)) != pending.state || completion == "" || len(completion) > 6144 {
-		return errors.New("invalid authorization completion")
-	}
-	ctx, cancel := context.WithDeadline(ctx, pending.expiresAt)
-	defer cancel()
-	if err := waitContextError(ctx, pending.expiresAt); err != nil {
-		return err
-	}
-	principal, err := c.originalPrincipal(pending)
-	if err != nil {
-		return err
-	}
-	var reply identityapi.CompleteResourceOAuth2AuthorizationResponse
-	if err := c.post(ctx, identityapi.CompleteResourceOAuth2AuthorizationPath, principal,
-		identityapi.CompleteResourceOAuth2AuthorizationRequest{State: state, Completion: completion}, &reply); err != nil {
-		return err
-	}
-	if reply.RequestID == "" {
-		return errors.New("identity service returned an invalid completion result")
-	}
-	return nil
 }
 
 func (p *pendingAuthorization) matchesSession(ctx context.Context) bool {

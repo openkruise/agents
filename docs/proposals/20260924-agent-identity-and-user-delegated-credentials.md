@@ -96,18 +96,16 @@ Browser               Agent App                 Keycloak             identity pr
    |                                 Choose a GitHub account and authorize                           |
 13.|<================================ GitHub returns HTTP 302 ======================================|
 14.|-- GET /oauth2/callback (code, state) ------------------------------------->|                      |
-   |<-- HTTP 303 to fixed Agent App URL (state, encrypted completion) ---------|                      |
-15.|-- GET completion ---->|                         |                         |                      |
-   |                       | Verify original login session and turn            |                      |
-16.|                       |-- Complete authorization with original Principal >|                      |
+15.|                       |                         |                         | Claim session once   |
    |                       |                         |                         |-- Exchange code ---->|
    |                       |                         |                         |<-- GitHub token(s) ---|
-   |                       |                         |                         | Encrypt and store   |
+   |                       |                         |                         | Verify and store     |
+16.|<-- HTTP 200: authorization succeeded; try to close popup ------------------|                      |
 17.|                       |---------------- Retry resource request --------->|                      |
    |                       |<--------------- TokenReady -----------------------|                      |
 ```
 
-The GitHub redirect and browser callback are separate HTTP actions. The browser follows GitHub's redirect to the identity service, then follows the identity service's redirect to the fixed application completion URL. The application verifies the existing login session and submits the encrypted continuation from its backend. Only that backend request can trigger an exchange. Background retries observe the resulting delegation without another click or Keycloak round trip.
+The browser follows GitHub's redirect to the identity service, which claims the pending session, exchanges the code, and saves the delegation before showing success. The popup does not return to the Agent application. The Agent keeps its original login session and uses the same resource request in the background, without another click or Keycloak round trip.
 
 ## 4. Identity and token model
 
@@ -364,7 +362,7 @@ Background retries must:
 A session stores at least:
 
 ```text
-state digest, encrypted GitHub authorization URL and application completion URL
+state digest and encrypted GitHub authorization URL
 PKCE verifier
 namespace and Principal jti
 AgentIdentity name and UID
@@ -386,16 +384,15 @@ The pending slot binds a single Principal issuance; the standing delegation uses
 
 The authorization link opens GitHub directly. The user selects a GitHub account at authorization time; there is no prerequisite account mapping and no second Keycloak login. The identity service neither sets nor reads an authorization cookie. It indexes the high-entropy GitHub `state` by digest and stores the authorization URL and PKCE verifier in the encrypted session.
 
-The GitHub callback validates the pending attempt and returns a `303` redirect to the exact HTTPS address in `--authorization-completion-url`. It sends `state` and a short-lived authenticated-encryption envelope, not the raw authorization code. The envelope binds the code and session version to the state digest, the original Principal issuance, and the completion destination. The application uses only its own existing login session to look up the pending result for the original turn. The backend submits the continuation with the original Principal Token; it must not mint a replacement token or look up a pending result in another session.
+The GitHub callback finds the pending attempt by `state` digest, claims it with compare-and-swap (CAS), and exchanges the code using the stored PKCE verifier. The application is not involved in the callback. The service uses the original platform identity in the stored attempt; it does not verify the current browser against the app's login session. Treat the authorization link as sensitive and do not share it: if another person opens it and authorizes, their GitHub account is bound to the original requester's delegation.
 
 ```text
-Pending -- public GitHub callback issues continuation --> Pending
-Pending -- authenticated completion claims with CAS --> Exchanging
+Pending -- GitHub callback claims with CAS --> Exchanging
 Exchanging -- exchange and encrypted persistence succeed --> Completed
 Exchanging -- exchange or persistence fails --> Failed
 ```
 
-Only an unexpired `Pending` session can transition to `Exchanging`. A rejected callback or completion does not redeem the code. Replays and concurrent completions must not call the GitHub token endpoint again. Before exchange and again before persisting credentials, the service rechecks workload, Agent permissions, Provider identity and configuration, scopes, and pending-session expiry.
+Only an unexpired `Pending` session created for the direct callback can transition to `Exchanging` through that callback. Rejected callbacks and replays do not redeem the code. Before exchange and again before persisting credentials, the service rechecks workload, Agent permissions, Provider identity and configuration, scopes, and pending-session expiry. Links issued under the previous callback contract must be requested again; existing delegations do not need migration.
 
 ### 6.5 Token refresh and invalidation
 
@@ -408,7 +405,7 @@ Every delegation read checks the state, scopes, and Access Token expiration:
 
 ## 7. Service API contract
 
-The token endpoints use HTTPS with `Content-Type: application/json`. Responses carry `request_id` and `X-Request-ID`; timestamps use UTC RFC 3339. The public listener serves discovery, JWKS, Principal exchange, resource lookup, the GitHub callback, and the backend completion endpoint. The control-plane listener serves only `IssueAgentToken`.
+The token endpoints use HTTPS with `Content-Type: application/json`. Responses carry `request_id` and `X-Request-ID`; timestamps use UTC RFC 3339. The public listener serves discovery, JWKS, Principal exchange, resource lookup, and the GitHub callback. The control-plane listener serves only `IssueAgentToken`.
 
 ### 7.1 Sensitive fields
 
@@ -450,11 +447,9 @@ GET /oauth2/callback?code=...&state=...
 GET /oauth2/callback?error=...&error_description=...&state=...
 ```
 
-The callback accepts the optional GitHub issuer `iss` only if it is `https://github.com/login/oauth`. It neither expects a cookie nor exchanges the code. A successful response is `303 See Other` to the configured app completion URL with `state` and encrypted `completion`. A caller cannot supply a destination or namespace, Provider, Principal, Agent, or Sandbox parameters.
+The callback accepts the optional GitHub issuer `iss` only if it is `https://github.com/login/oauth`. It requires neither a cookie nor a bearer token. A caller cannot supply a destination or namespace, Provider, Principal, Agent, or Sandbox parameters.
 
-#### CompleteResourceOAuth2Authorization
-
-`POST /oauth2/complete-resource-oauth2-authorization` is a backend request with JSON fields `state` and `completion`, and `Authorization: Bearer <original-principal-token>`. The app must verify the same authenticated session and pending turn before making this request. The service authenticates the envelope and atomically claims the session before exchanging the GitHub code. `200 OK` returns only `request_id`; the app obtains the Access Token through the original resource polling flow. Invalid, expired, or replayed continuations are rejected without exchanging the code.
+Only after the delegation is saved does the callback return a `200 OK` HTML confirmation that attempts to close the popup and offers manual closure. An invalid callback, GitHub denial, or exchange or persistence failure returns a browser-readable message without closing the window. Neither result redirects to the app or contains OAuth material. There is no separate completion endpoint or failure status in the resource API. The original resource request continues to poll for `ready` and may time out if authorization does not succeed.
 
 ### 7.6 Error semantics
 

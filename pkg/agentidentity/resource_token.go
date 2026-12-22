@@ -35,7 +35,6 @@ import (
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	"github.com/openkruise/agents/pkg/agentidentity/authorization"
 	"github.com/openkruise/agents/pkg/agentidentity/credential"
-	"github.com/openkruise/agents/pkg/identity/aead"
 	"github.com/openkruise/agents/pkg/identity/authzcode"
 	"github.com/openkruise/agents/pkg/identity/delegation"
 	"github.com/openkruise/agents/pkg/identity/identityapi"
@@ -44,22 +43,19 @@ import (
 
 var errResourceDenied = errors.New("provider access denied")
 var errAgentNotReady = errors.New("agent identity not ready")
-var errAuthorizationCompletionNotConfigured = errors.New("authorization completion not configured")
 
 type resourceService struct {
-	reader         client.Reader
-	issuer         *jwtissuer.Issuer
-	authorizer     *authorization.Authorizer
-	sessions       *delegation.SecretSessionStore
-	delegations    *delegation.SecretDelegationStore
-	refresher      *credential.Refresher
-	completionURL  string
-	completionKeys *aead.Keyring
-	publicURL      string
-	github         *http.Client
-	probeMu        sync.Mutex
-	probes         map[[sha256.Size]byte]githubProbe
-	probeEpoch     uint64
+	reader      client.Reader
+	issuer      *jwtissuer.Issuer
+	authorizer  *authorization.Authorizer
+	sessions    *delegation.SecretSessionStore
+	delegations *delegation.SecretDelegationStore
+	refresher   *credential.Refresher
+	publicURL   string
+	github      *http.Client
+	probeMu     sync.Mutex
+	probes      map[[sha256.Size]byte]githubProbe
+	probeEpoch  uint64
 }
 
 type githubProbe struct {
@@ -199,9 +195,6 @@ func (s *resourceService) getResource(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *resourceService) pendingResource(ctx context.Context, key delegation.DelegationKey, p *jwtissuer.VerifiedPrincipal, access resourceAccess) (*delegation.Session, error) {
-	if s.completionURL == "" || s.completionKeys == nil {
-		return nil, errAuthorizationCompletionNotConfigured
-	}
 	now := time.Now()
 	expires := authzcode.Expiry(now, 0)
 	if p.ExpiresAt.Before(expires) {
@@ -221,7 +214,7 @@ func (s *resourceService) pendingResource(ctx context.Context, key delegation.De
 		UserIssuer: key.UserIssuer, UserSubject: key.UserSubject, PrincipalID: p.ID,
 		CredentialProvider: key.CredentialProvider, ProviderUID: access.providerUID, ProviderConfig: access.config,
 		Scopes: access.scopes, RedirectURI: access.callback, CreatedAt: now, ExpiresAt: expires, Verifier: string(verifier),
-		AuthorizationURL: access.provider.GitHubAuthorizationURL(state, verifier, access.scopes), CompletionURL: s.completionURL,
+		AuthorizationURL: access.provider.GitHubAuthorizationURL(state, verifier, access.scopes), DirectCallback: true,
 	}, now)
 }
 
@@ -359,7 +352,7 @@ func writeResourceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "requested scope is not allowed")
 	case errors.Is(err, credential.ErrProviderNotFound):
 		writeError(w, http.StatusNotFound, "provider not found")
-	case errors.Is(err, credential.ErrProviderNotReady), errors.Is(err, errAgentNotReady), errors.Is(err, errAuthConfigNotReady), errors.Is(err, errAuthorizationCompletionNotConfigured):
+	case errors.Is(err, credential.ErrProviderNotReady), errors.Is(err, errAgentNotReady), errors.Is(err, errAuthConfigNotReady):
 		writeError(w, http.StatusPreconditionFailed, "resource authorization is not configured or ready")
 	default:
 		writeError(w, http.StatusServiceUnavailable, "resource credential unavailable")

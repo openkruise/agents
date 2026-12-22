@@ -54,7 +54,6 @@ spec:
             # Each keyring has an "active" file beside one file per key ID.
             # - --credential-storage-namespace=agent-identity-credentials
             # - --encryption-key-dir=/etc/agent-identity/encryption
-            # - --authorization-completion-url=https://chat.example.com/github/authorization-complete
             # Optional for private OIDC discovery and JWKS, not for the GitHub browser flow.
             # - --browser-oidc-config-file=/etc/agent-identity/browser/clients.json
             # ExchangePrincipalToken is opt-in on a key set of its own, laid

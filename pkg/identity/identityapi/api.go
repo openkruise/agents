@@ -24,11 +24,10 @@ import (
 )
 
 const (
-	IssueAgentTokenPath                     = "/oauth2/issue-agent-token"
-	ExchangePrincipalTokenPath              = "/oauth2/exchange-principal-token"
-	GetResourceOAuth2TokenPath              = "/oauth2/get-resource-oauth2-token"
-	CompleteResourceOAuth2AuthorizationPath = "/oauth2/complete-resource-oauth2-authorization"
-	AgentTokenFile                          = "/var/opt/sandbox/agent-token"
+	IssueAgentTokenPath        = "/oauth2/issue-agent-token"
+	ExchangePrincipalTokenPath = "/oauth2/exchange-principal-token"
+	GetResourceOAuth2TokenPath = "/oauth2/get-resource-oauth2-token"
+	AgentTokenFile             = "/var/opt/sandbox/agent-token"
 )
 
 // Sensitive is serialized on the wire but never formatted as its value.
@@ -77,15 +76,6 @@ type GetResourceOAuth2TokenResponse struct {
 	Ready                 *OAuth2TokenReady            `json:"ready,omitempty"`
 	AuthorizationRequired *OAuth2AuthorizationRequired `json:"authorization_required,omitempty"`
 	RequestID             string                       `json:"request_id"`
-}
-
-type CompleteResourceOAuth2AuthorizationRequest struct {
-	State      Sensitive `json:"state"`
-	Completion Sensitive `json:"completion"`
-}
-
-type CompleteResourceOAuth2AuthorizationResponse struct {
-	RequestID string `json:"request_id"`
 }
 
 type OAuth2TokenReady struct {

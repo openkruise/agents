@@ -151,7 +151,7 @@ type Session struct {
 	ProviderConfig     string
 	PrincipalID        string `json:"-"`
 	AuthorizationURL   string `json:"-"`
-	CompletionURL      string `json:"-"`
+	DirectCallback     bool   `json:"-"`
 	LaunchURL          string `json:"-"`
 	LaunchDigest       string `json:"-"`
 	BrowserDigest      string `json:"-"`

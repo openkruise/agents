@@ -97,7 +97,6 @@ func main() {
 			"--encryption-key-dir. Empty disables ExchangePrincipalToken.")
 	flag.StringVar(&issuerCfg.CredentialStorageNamespace, "credential-storage-namespace", "", "Namespace for encrypted OAuth sessions and delegations.")
 	flag.StringVar(&issuerCfg.BrowserOIDCConfigFile, "browser-oidc-config-file", "", "JSON network policy for trusted private OIDC issuers used to verify user ID tokens.")
-	flag.StringVar(&issuerCfg.AuthorizationCompletionURL, "authorization-completion-url", "", "Fixed HTTPS application URL that confirms the original session after GitHub authorization.")
 
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)

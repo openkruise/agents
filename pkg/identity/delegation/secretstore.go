@@ -212,7 +212,7 @@ type sessionPayload struct {
 	ProviderConfig     string    `json:"providerConfig,omitempty"`
 	PrincipalID        string    `json:"principalId,omitempty"`
 	AuthorizationURL   string    `json:"authorizationUrl,omitempty"`
-	CompletionURL      string    `json:"completionUrl,omitempty"`
+	DirectCallback     bool      `json:"directCallback,omitempty"`
 	LaunchURL          string    `json:"launchUrl,omitempty"`
 	LaunchDigest       string    `json:"launchDigest,omitempty"`
 	BrowserDigest      string    `json:"browserDigest,omitempty"`
@@ -377,7 +377,7 @@ func sessionToPayload(session *Session) sessionPayload {
 		ProviderConfig:   session.ProviderConfig,
 		PrincipalID:      session.PrincipalID,
 		AuthorizationURL: session.AuthorizationURL,
-		CompletionURL:    session.CompletionURL,
+		DirectCallback:   session.DirectCallback,
 		LaunchURL:        session.LaunchURL,
 		LaunchDigest:     session.LaunchDigest,
 		BrowserDigest:    session.BrowserDigest,
@@ -500,19 +500,18 @@ func (s *SecretSessionStore) BeginExchange(ctx context.Context, key SessionKey, 
 	if key.Slot != "" {
 		return nil, ErrNotPending
 	}
-	return s.beginExchange(ctx, key, now, "", "", "")
+	return s.beginExchange(ctx, key, now, "", "")
 }
 
-// BeginCompletionExchange claims a pending attempt after the caller has verified
-// its authenticated completion and checked that it matches the session version.
-func (s *SecretSessionStore) BeginCompletionExchange(ctx context.Context, key SessionKey, version, completionURL string, now time.Time) (*Session, error) {
-	if key.Slot == "" || version == "" || completionURL == "" {
+// BeginCallbackExchange claims the exact direct-callback attempt that the caller validated.
+func (s *SecretSessionStore) BeginCallbackExchange(ctx context.Context, key SessionKey, version string, now time.Time) (*Session, error) {
+	if key.Slot == "" || key.StateDigest == "" || version == "" {
 		return nil, ErrNotPending
 	}
-	return s.beginExchange(ctx, key, now, version, "", completionURL)
+	return s.beginExchange(ctx, key, now, version, "")
 }
 
-func (s *SecretSessionStore) beginExchange(ctx context.Context, key SessionKey, now time.Time, version, browserProof, completionURL string) (*Session, error) {
+func (s *SecretSessionStore) beginExchange(ctx context.Context, key SessionKey, now time.Time, version, browserProof string) (*Session, error) {
 	if err := validateSessionKey(key); err != nil {
 		return nil, err
 	}
@@ -530,8 +529,8 @@ func (s *SecretSessionStore) beginExchange(ctx context.Context, key SessionKey, 
 		return nil, ErrNotPending
 	}
 	if key.Slot != "" {
-		if secret.ResourceVersion != version || payload.CompletionURL != completionURL ||
-			(completionURL == "" && !authzcode.StateDigest(payload.BrowserDigest).Matches(authzcode.State(browserProof))) {
+		if secret.ResourceVersion != version || payload.DirectCallback != (browserProof == "") ||
+			(!payload.DirectCallback && !authzcode.StateDigest(payload.BrowserDigest).Matches(authzcode.State(browserProof))) {
 			return nil, ErrNotPending
 		}
 	}
@@ -736,7 +735,7 @@ func sessionFrom(key SessionKey, version string, payload sessionPayload) *Sessio
 		ProviderConfig:     payload.ProviderConfig,
 		PrincipalID:        payload.PrincipalID,
 		AuthorizationURL:   payload.AuthorizationURL,
-		CompletionURL:      payload.CompletionURL,
+		DirectCallback:     payload.DirectCallback,
 		LaunchURL:          payload.LaunchURL,
 		LaunchDigest:       payload.LaunchDigest,
 		BrowserDigest:      payload.BrowserDigest,

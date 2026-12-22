@@ -17,9 +17,7 @@ limitations under the License.
 package agentidentity
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -44,13 +42,13 @@ import (
 	"github.com/openkruise/agents/pkg/identity/identityapi"
 )
 
-func TestGitHubDelegationRequiresOriginalPrincipalAndSingleCompletion(t *testing.T) {
+func TestGitHubCallbackCompletesDelegationForResourcePolling(t *testing.T) {
 	const origin = "https://issuer.example"
 	const callback = origin + securityv1alpha1.CallbackPath
-	const completionURL = "https://chat.example/github/authorization-complete"
 	const githubAccess = "fixture-github-access"
 	const githubRefresh = "fixture-github-refresh"
 	const githubCode = "fixture-github-code"
+	const rejectedCode = "fixture-rejected-code"
 	provider := reconcileProvider(t, credentialProvider(origin), clientSecret("fixture-secret"))
 	provider.UID = "provider-uid"
 	subject := readyIdentity(exchangeTestIdentity, "idp")
@@ -61,7 +59,7 @@ func TestGitHubDelegationRequiresOriginalPrincipalAndSingleCompletion(t *testing
 	fixture := newExchangeFixture(t, subject, role, agentRoleBinding("delegates", role.Name, subject.Name), provider, clientSecret("fixture-secret"))
 	kube := interceptor.NewClient(fixture.handler.reader.(client.WithWatch), interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-			// fake client 不分配 API Server 的 UID，只为存储测试补齐它。
+			// The fake client does not assign Secret UIDs.
 			if _, ok := obj.(*corev1.Secret); ok && obj.GetUID() == "" {
 				obj.SetUID("fixture-record-uid")
 			}
@@ -71,24 +69,38 @@ func TestGitHubDelegationRequiresOriginalPrincipalAndSingleCompletion(t *testing
 	storeKeys := userInfoKeyringForTest(t)
 	var githubExchanges, githubProbeStatus atomic.Int32
 	var githubChallenge atomic.Value
-	var delayProbe atomic.Bool
-	probeStarted, releaseProbe := make(chan struct{}), make(chan struct{})
+	type probePause struct{ started, release chan struct{} }
+	var nextProbe atomic.Pointer[probePause]
+	pauseNextProbe := func() *probePause {
+		pause := &probePause{started: make(chan struct{}), release: make(chan struct{})}
+		nextProbe.Store(pause)
+		return pause
+	}
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Host + r.URL.Path {
 		case "github.com/login/oauth/access_token":
 			githubExchanges.Add(1)
-			if r.Method != http.MethodPost || r.FormValue("code") != githubCode || r.FormValue("redirect_uri") != callback ||
+			if r.Method != http.MethodPost || r.FormValue("redirect_uri") != callback ||
 				string(authzcode.Verifier(r.FormValue("code_verifier")).Challenge()) != githubChallenge.Load() {
+				t.Error("unexpected token exchange parameters")
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			encodeBrowserFixture(t, w, map[string]string{"access_token": githubAccess, "refresh_token": githubRefresh, "token_type": "Bearer", "scope": "repo:status"})
+			switch r.FormValue("code") {
+			case rejectedCode:
+				encodeBrowserFixture(t, w, map[string]string{"error": "bad_verification_code", "error_description": rejectedCode})
+			case githubCode:
+				encodeBrowserFixture(t, w, map[string]string{"access_token": githubAccess, "refresh_token": githubRefresh, "token_type": "Bearer", "scope": "repo:status"})
+			default:
+				t.Error("unexpected authorization code")
+				w.WriteHeader(http.StatusBadRequest)
+			}
 		case "api.github.com/user":
-			if delayProbe.CompareAndSwap(true, false) {
-				close(probeStarted)
+			if pause := nextProbe.Swap(nil); pause != nil {
+				close(pause.started)
 				select {
-				case <-releaseProbe:
+				case <-pause.release:
 				case <-r.Context().Done():
 					return
 				}
@@ -133,7 +145,7 @@ func TestGitHubDelegationRequiresOriginalPrincipalAndSingleCompletion(t *testing
 		svc := &resourceService{
 			reader: kube, issuer: fixture.issuer, authorizer: authorization.New(kube), sessions: sessions, delegations: records,
 			refresher: credential.NewGitHubRefresher(kube, records, outbound), publicURL: origin, github: outbound,
-			probes: make(map[[32]byte]githubProbe), completionURL: completionURL, completionKeys: storeKeys,
+			probes: make(map[[32]byte]githubProbe),
 		}
 		mux, err := issuerMux(fixture.issuer, fixture.handler, svc)
 		require(t, err)
@@ -195,6 +207,11 @@ func TestGitHubDelegationRequiresOriginalPrincipalAndSingleCompletion(t *testing
 			t.Fatalf("retired browser route returned HTTP %d", got.Code)
 		}
 	}
+	retired := httptest.NewRecorder()
+	first.ServeHTTP(retired, httptest.NewRequest(http.MethodPost, origin+"/oauth2/complete-resource-oauth2-authorization", nil))
+	if retired.Code != http.StatusNotFound {
+		t.Fatalf("retired completion route returned HTTP %d", retired.Code)
+	}
 	callbackQuery := url.Values{"code": {githubCode}, "state": {state}}
 	for _, values := range [][]string{{"https://other.example"}, {githubCallbackIssuer, githubCallbackIssuer}, {""}} {
 		callbackQuery["iss"] = values
@@ -203,91 +220,58 @@ func TestGitHubDelegationRequiresOriginalPrincipalAndSingleCompletion(t *testing
 		}
 	}
 	callbackQuery.Set("iss", githubCallbackIssuer)
-	result := browserFixtureRequest(second, callback+"?"+callbackQuery.Encode())
-	location, err := url.Parse(result.Header().Get("Location"))
+	wrongState, _, err := authzcode.NewState()
 	require(t, err)
-	continuation := location.Query().Get("completion")
-	if result.Code != http.StatusSeeOther || location.Scheme+"://"+location.Host+location.Path != completionURL ||
-		location.Query().Get("state") != state || continuation == "" || len(location.Query()) != 2 ||
-		result.Header().Get("Set-Cookie") != "" || result.Header().Get("Cache-Control") != "no-store" ||
-		result.Header().Get("Referrer-Policy") != "no-referrer" || githubExchanges.Load() != 0 {
-		t.Fatal("callback did not redirect privately to the fixed completion URL without exchange")
+	callbackQuery.Set("state", string(wrongState))
+	if got := browserFixtureRequest(first, callback+"?"+callbackQuery.Encode()); got.Code != http.StatusBadRequest || githubExchanges.Load() != 0 {
+		t.Fatalf("unknown callback state: HTTP %d or unexpected exchange", got.Code)
 	}
-	for _, sensitive := range []string{githubCode, githubAccess, githubRefresh} {
-		if strings.Contains(result.Header().Get("Location"), sensitive) || strings.Contains(result.Body.String(), sensitive) {
-			t.Fatal("callback exposed raw OAuth material")
-		}
-	}
-	verified, err := fixture.issuer.VerifyPrincipalToken(principal)
-	require(t, err)
-	digest := string(authzcode.State(state).Digest())
-	key, err := sessions.ResolveStateDigest(t.Context(), digest)
+	callbackQuery.Set("state", state)
+	key, err := sessions.ResolveStateDigest(t.Context(), string(authzcode.State(state).Digest()))
 	require(t, err)
 	session, err := sessions.Get(t.Context(), key)
 	require(t, err)
-	payload, err := json.Marshal(githubCompletion{Code: githubCode, Version: session.Version, ExpiresAt: time.Now().Add(-time.Second)})
-	require(t, err)
-	sealed, err := storeKeys.Seal(payload, services[first].completionContext(verified.ID, digest)...)
-	require(t, err)
-	wrongState, _, err := authzcode.NewState()
-	require(t, err)
-	tampered, err := base64.RawURLEncoding.DecodeString(continuation)
-	require(t, err)
-	tampered[len(tampered)-1] ^= 1
-	complete := func(replica http.Handler, token, state, continuation string) *httptest.ResponseRecorder {
-		body, _ := json.Marshal(identityapi.CompleteResourceOAuth2AuthorizationRequest{State: identityapi.Sensitive(state), Completion: identityapi.Sensitive(continuation)})
-		r := httptest.NewRequest(http.MethodPost, identityapi.CompleteResourceOAuth2AuthorizationPath, bytes.NewReader(body))
-		r.Header.Set("Content-Type", "application/json")
-		if token != "" {
-			r.Header.Set("Authorization", "Bearer "+token)
-		}
-		w := httptest.NewRecorder()
-		replica.ServeHTTP(w, r)
-		return w
-	}
-	for _, tc := range []struct {
-		name, token, state, continuation string
-		want                             int
-	}{
-		{"missing principal", "", state, continuation, http.StatusUnauthorized},
-		{"different issuance for the same user", issuePrincipal(), state, continuation, http.StatusBadRequest},
-		{"different state", principal, string(wrongState), continuation, http.StatusBadRequest},
-		{"tampered continuation", principal, state, base64.RawURLEncoding.EncodeToString(tampered), http.StatusBadRequest},
-		{"expired continuation", principal, state, base64.RawURLEncoding.EncodeToString(sealed), http.StatusBadRequest},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := complete(first, tc.token, tc.state, tc.continuation); got.Code != tc.want || githubExchanges.Load() != 0 {
-				t.Fatalf("invalid completion: HTTP %d, want %d without exchange", got.Code, tc.want)
-			}
-		})
-	}
 	delegationKey := delegation.DelegationKey{Namespace: session.Key.Namespace, UserIssuer: session.UserIssuer,
 		UserSubject: session.UserSubject, AgentIdentity: session.AgentIdentity, CredentialProvider: session.CredentialProvider}
-	if _, err := records.Get(t.Context(), delegationKey); !errors.Is(err, delegation.ErrNotFound) {
-		t.Fatal("stored credentials before successful completion")
+	address := callback + "?" + callbackQuery.Encode()
+	pause := pauseNextProbe()
+	result := make(chan *httptest.ResponseRecorder, 1)
+	go func() { result <- browserFixtureRequest(second, address) }()
+	select {
+	case <-pause.started:
+	case <-time.After(5 * time.Second):
+		close(pause.release)
+		t.Fatal("GitHub callback did not exchange directly")
 	}
-	results := make(chan *httptest.ResponseRecorder, 2)
-	for _, replica := range []http.Handler{first, second} {
-		go func() { results <- complete(replica, principal, state, continuation) }()
-	}
-	var successes int
-	for range 2 {
-		got := <-results
-		switch got.Code {
-		case http.StatusOK:
-			successes++
-		case http.StatusBadRequest:
-		default:
-			t.Errorf("unexpected completion HTTP %d", got.Code)
+	t.Run("poll and repeat callback while exchanging", func(t *testing.T) {
+		waiting := resource(first, "repo:status", http.StatusOK)
+		if waiting.Ready != nil || waiting.AuthorizationRequired == nil || waiting.AuthorizationRequired.AuthorizationURL != link {
+			t.Fatal("polling while exchanging did not return the original authorization link")
 		}
-		for _, sensitive := range []string{githubCode, githubAccess, githubRefresh, state, continuation} {
-			if strings.Contains(got.Body.String(), sensitive) {
-				t.Error("completion response exposed OAuth material")
+		if got := browserFixtureRequest(first, address); got.Code != http.StatusBadRequest || githubExchanges.Load() != 1 {
+			t.Fatalf("concurrent callback: HTTP %d or repeated exchange", got.Code)
+		}
+	})
+	close(pause.release)
+	select {
+	case got := <-result:
+		body := got.Body.String()
+		if got.Code != http.StatusOK || got.Header().Get("Location") != "" || got.Header().Get("Set-Cookie") != "" ||
+			got.Header().Get("Cache-Control") != "no-store" || got.Header().Get("Referrer-Policy") != "no-referrer" ||
+			!strings.HasPrefix(got.Header().Get("Content-Type"), "text/html") ||
+			!strings.Contains(body, "GitHub 授权完成") || !strings.Contains(body, "window.close()") {
+			t.Fatalf("callback did not return the local success page: HTTP %d", got.Code)
+		}
+		for _, sensitive := range []string{githubCode, githubAccess, githubRefresh, state} {
+			if strings.Contains(body, sensitive) {
+				t.Error("callback response exposed OAuth material")
 			}
 		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("GitHub callback did not finish")
 	}
-	if got := complete(first, principal, state, continuation); got.Code != http.StatusBadRequest || successes != 1 || githubExchanges.Load() != 1 {
-		t.Fatalf("expected one successful completion and exchange; got %d successes and %d exchanges", successes, githubExchanges.Load())
+	if got := browserFixtureRequest(first, address); got.Code != http.StatusBadRequest || githubExchanges.Load() != 1 {
+		t.Fatalf("replayed callback: HTTP %d or repeated exchange", got.Code)
 	}
 	if _, err := sessions.Get(t.Context(), key); !errors.Is(err, delegation.ErrNotFound) {
 		t.Fatal("completed authorization session was not removed")
@@ -303,7 +287,7 @@ func TestGitHubDelegationRequiresOriginalPrincipalAndSingleCompletion(t *testing
 	}
 	t.Run("probe completed after cache invalidation is not reused", func(t *testing.T) {
 		replica := newReplica()
-		delayProbe.Store(true)
+		pause := pauseNextProbe()
 		r := httptest.NewRequest(http.MethodPost, identityapi.GetResourceOAuth2TokenPath,
 			strings.NewReader(`{"credential_provider_name":"github","requested_scopes":["repo:status"]}`))
 		r.Header.Set("Content-Type", "application/json")
@@ -315,13 +299,13 @@ func TestGitHubDelegationRequiresOriginalPrincipalAndSingleCompletion(t *testing
 			result <- w
 		}()
 		select {
-		case <-probeStarted:
+		case <-pause.started:
 		case <-time.After(5 * time.Second):
-			close(releaseProbe)
+			close(pause.release)
 			t.Fatal("GitHub probe did not start")
 		}
 		services[replica].clearProbes()
-		close(releaseProbe)
+		close(pause.release)
 		select {
 		case w := <-result:
 			if w.Code != http.StatusOK {
@@ -365,7 +349,28 @@ func TestGitHubDelegationRequiresOriginalPrincipalAndSingleCompletion(t *testing
 			t.Fatal("revoked delegation was reused by another replica")
 		}
 	})
+	failedAttempt := resource(second, "repo:status", http.StatusOK)
+	if failedAttempt.AuthorizationRequired == nil || failedAttempt.Ready != nil {
+		t.Fatal("expected an authorization link for the failed exchange scenario")
+	}
+	failedURL, err := url.Parse(string(failedAttempt.AuthorizationRequired.AuthorizationURL))
+	require(t, err)
+	githubChallenge.Store(failedURL.Query().Get("code_challenge"))
+	failureQuery := url.Values{"code": {rejectedCode}, "state": {failedURL.Query().Get("state")}}
+	failureAddress := callback + "?" + failureQuery.Encode()
+	failed := browserFixtureRequest(first, failureAddress)
+	if body := failed.Body.String(); failed.Code != http.StatusServiceUnavailable || githubExchanges.Load() != 2 ||
+		failed.Header().Get("Location") != "" || !strings.Contains(body, "GitHub 授权未完成") ||
+		strings.Contains(body, "window.close()") || strings.Contains(body, rejectedCode) {
+		t.Fatalf("callback did not show a safe failure response: HTTP %d", failed.Code)
+	}
+	if got := browserFixtureRequest(second, failureAddress); got.Code != http.StatusBadRequest || githubExchanges.Load() != 2 {
+		t.Fatalf("failed callback replay: HTTP %d or repeated exchange", got.Code)
+	}
 	beforeDeletion := resource(second, "repo:status", http.StatusOK)
+	if beforeDeletion.Ready != nil || beforeDeletion.AuthorizationRequired == nil || beforeDeletion.AuthorizationRequired.AuthorizationURL == failedAttempt.AuthorizationRequired.AuthorizationURL {
+		t.Fatal("failed exchange did not leave the resource requiring a fresh authorization")
+	}
 	oldLink := beforeDeletion.AuthorizationRequired.AuthorizationURL
 	oldURL, err := url.Parse(string(oldLink))
 	require(t, err)
