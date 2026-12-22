@@ -33,9 +33,23 @@ func NewStorageProvider() VolumeMountProviderRegistry {
 	return registry
 }
 
+// initializeSpecificProviders is the injection point for driver-specific
+// registrations that must run after the generic ones. It stays nil in community
+// builds, where initializeProviders only runs the generic registrations;
+// enterprise code assigns it from a same-package inner_*.go init().
+var initializeSpecificProviders func(*StorageProvider)
+
 func (isp *StorageProvider) initializeProviders() {
 	for _, fn := range initializeProviderFuncs {
 		fn(isp)
+	}
+	// Driver-specific providers run after the generic registrations, in this
+	// explicit call order rather than in init-append order: init order across
+	// files is a build-tool convention (file name order), not a language
+	// guarantee, and a generic registration landing last would silently
+	// downgrade a specialized provider.
+	if initializeSpecificProviders != nil {
+		initializeSpecificProviders(isp)
 	}
 }
 
