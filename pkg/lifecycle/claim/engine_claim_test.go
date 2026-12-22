@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -44,6 +45,7 @@ import (
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/sandboxstate"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 	utestutils "github.com/openkruise/agents/pkg/utils/testutils"
@@ -2457,6 +2459,170 @@ func TestSandboxReadyFailureReason(t *testing.T) {
 			readyCond := metav1.Condition{Reason: tt.readyReason, Message: tt.readyMessage}
 			inplaceCond := metav1.Condition{Reason: tt.inplaceReason}
 			assert.Equal(t, tt.want, sandboxReadyFailureReason(sbx, tt.state, readyCond, inplaceCond))
+		})
+	}
+}
+
+func TestCollectCandidates(t *testing.T) {
+	utestutils.InitLogOutput()
+
+	template := "test-collect-candidates-template"
+	newCandidate := func(name string, mutate func(*v1alpha1.Sandbox)) *v1alpha1.Sandbox {
+		sbx := &v1alpha1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				// The fake client does not assign UIDs; resourceVersion
+				// expectations key on UID, so set one explicitly.
+				UID: types.UID(name),
+				Labels: map[string]string{
+					v1alpha1.LabelSandboxTemplate:  template,
+					v1alpha1.LabelSandboxIsClaimed: "false",
+				},
+				CreationTimestamp: metav1.Now(),
+				OwnerReferences:   GetSbsOwnerReference(),
+			},
+			Status: v1alpha1.SandboxStatus{
+				Phase:      v1alpha1.SandboxRunning,
+				Conditions: []metav1.Condition{{Type: string(v1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}},
+				PodInfo:    v1alpha1.PodInfo{PodIP: "1.2.3.4"},
+			},
+		}
+		if mutate != nil {
+			mutate(sbx)
+		}
+		return sbx
+	}
+	withoutPodIP := func(sbx *v1alpha1.Sandbox) { sbx.Status.PodInfo.PodIP = "" }
+	notReady := func(sbx *v1alpha1.Sandbox) { sbx.Status.Conditions = nil }
+
+	tests := []struct {
+		name             string
+		candidates       []*v1alpha1.Sandbox
+		speculate        time.Duration
+		cancelContext    bool
+		staleResourceVer bool
+		wantAvailable    int
+		wantSpeculating  int
+		wantErr          error
+	}{
+		{
+			name:          "canceled context aborts collection",
+			candidates:    []*v1alpha1.Sandbox{newCandidate("available-1", nil)},
+			cancelContext: true,
+			wantErr:       context.Canceled,
+		},
+		{
+			name: "available quota full with speculation disabled stops scanning",
+			candidates: []*v1alpha1.Sandbox{
+				newCandidate("available-1", nil),
+				newCandidate("available-2", nil),
+			},
+			wantAvailable: 1,
+		},
+		{
+			name:             "out-dated resourceVersion cache is skipped",
+			candidates:       []*v1alpha1.Sandbox{newCandidate("available-1", nil)},
+			staleResourceVer: true,
+		},
+		{
+			name:       "available candidate without podIP is skipped",
+			candidates: []*v1alpha1.Sandbox{newCandidate("available-1", withoutPodIP)},
+		},
+		{
+			name: "available quota full with speculation enabled keeps scanning creating candidates",
+			candidates: []*v1alpha1.Sandbox{
+				newCandidate("available-1", nil),
+				newCandidate("available-2", nil),
+				newCandidate("creating-1", notReady),
+			},
+			speculate:       time.Nanosecond,
+			wantAvailable:   1,
+			wantSpeculating: 1,
+		},
+		{
+			name: "speculating quota full skips further creating candidates",
+			candidates: []*v1alpha1.Sandbox{
+				newCandidate("creating-1", notReady),
+				newCandidate("creating-2", notReady),
+			},
+			speculate:       time.Nanosecond,
+			wantSpeculating: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testInfra, c := newClaimTestInfra(t)
+			for _, sbx := range tt.candidates {
+				CreateSandboxWithStatus(t, c, sbx)
+			}
+			var objects []*v1alpha1.Sandbox
+			require.Eventually(t, func() bool {
+				objs, err := testInfra.Cache.ListSandboxesInPool(t.Context(), infracache.ListSandboxesInPoolOptions{Namespace: "default", Pool: template})
+				if err != nil || len(objs) != len(tt.candidates) {
+					return false
+				}
+				objects = objs
+				return true
+			}, time.Second, 5*time.Millisecond)
+
+			opts, err := ValidateAndInitClaimOptions(Options{
+				Namespace:                 "default",
+				User:                      "test-user",
+				Template:                  template,
+				CandidateCounts:           1,
+				SpeculateCreatingDuration: tt.speculate,
+			})
+			require.NoError(t, err)
+
+			if tt.staleResourceVer {
+				// Expect a newer resourceVersion than the cache currently holds so
+				// the candidate is treated as an out-dated cache entry.
+				newer := objects[0].DeepCopy()
+				newer.ResourceVersion = "999999999"
+				expectations.ResourceVersionExpectationExpect(newer)
+				t.Cleanup(func() { expectations.ResourceVersionExpectationDelete(objects[0]) })
+			}
+
+			ctx := t.Context()
+			if tt.cancelContext {
+				canceled, cancel := context.WithCancel(t.Context())
+				cancel()
+				ctx = canceled
+			}
+			sel, err := collectCandidates(ctx, opts, objects, nil, testInfra.Cache, klog.Background())
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Empty(t, sel.available)
+				assert.Empty(t, sel.speculating)
+				return
+			}
+			require.NoError(t, err)
+			assert.Len(t, sel.available, tt.wantAvailable)
+			assert.Len(t, sel.speculating, tt.wantSpeculating)
+		})
+	}
+}
+
+func TestPickFailureError(t *testing.T) {
+	pickErr := errors.New("candidates locked by concurrent claims")
+	sbx := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "candidate", Namespace: "default"}}
+	tests := []struct {
+		name string
+		sel  candidateSelection
+	}{
+		{name: "available candidates present", sel: candidateSelection{available: []*v1alpha1.Sandbox{sbx}}},
+		{name: "speculating candidates present", sel: candidateSelection{speculating: []*v1alpha1.Sandbox{sbx}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.sel.pickFailureError(klog.Background(), "test-template", nil, pickErr)
+			require.Error(t, err)
+			// Candidates existed but could not be locked: surface the pick error
+			// itself, not a skip diagnostic.
+			assert.Contains(t, err.Error(), pickErr.Error())
+			var retriable RetriableError
+			assert.ErrorAs(t, err, &retriable)
 		})
 	}
 }
