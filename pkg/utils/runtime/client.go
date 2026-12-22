@@ -155,7 +155,16 @@ func WithTLS(m TLSBundle) Option {
 
 // WithRequiredTLS refuses plaintext and redirects for sensitive runtime calls.
 func WithRequiredTLS() Option {
-	return func(rc *runtimeClient) { rc.requireTLS = true }
+	return func(rc *runtimeClient) {
+		rc.requireTLS = true
+		rc.rejectRedirects = true
+	}
+}
+
+// WithNoRedirects prevents credentials from being forwarded on redirects without
+// changing the selected transport.
+func WithNoRedirects() Option {
+	return func(rc *runtimeClient) { rc.rejectRedirects = true }
 }
 
 // WithAuthority overrides the TLS authority (SNI + certificate-verification
@@ -216,6 +225,7 @@ type runtimeClient struct {
 	// permanent error instead of retrying.
 	tlsEnabled      bool
 	requireTLS      bool
+	rejectRedirects bool
 	tlsBundle       *TLSBundle
 	authority       string
 	tlsPort         int
@@ -307,9 +317,11 @@ func (r *runtimeClient) resolveTransport(sbx *agentsv1alpha1.Sandbox, plainClien
 	client := plainClient
 	if dialIP := r.dialIPFor(sbx); dialIP != "" {
 		client = &http.Client{Transport: newPinnedTransport(dialIP, r.tlsPort, r.tlsClientConfig.Clone())}
-		if r.requireTLS {
-			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		}
+	}
+	if r.rejectRedirects {
+		copyClient := *client
+		copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &copyClient
 	}
 	return base, client, nil
 }

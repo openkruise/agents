@@ -432,9 +432,6 @@ func main() {
 	if err != nil {
 		klog.Fatalf("Failed to configure agent token issuer: %v", err)
 	}
-	if tokenIssuer != nil && runtimeTLSBundle == nil {
-		klog.Fatalf("Agent token delivery requires --runtime-client-cert-secret")
-	}
 
 	var keyCfg *keys.Config
 	if e2bEnableAuth {

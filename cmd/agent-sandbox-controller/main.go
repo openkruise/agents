@@ -433,10 +433,6 @@ func main() {
 		setupLog.Error(err, "unable to configure agent token issuer")
 		os.Exit(1)
 	}
-	if tokenIssuer != nil && runtimeTLSBundle == nil {
-		setupLog.Error(errors.New("missing runtime TLS configuration"), "agent token delivery requires --runtime-client-cert-dir")
-		os.Exit(1)
-	}
 	identity.RegisterAgentTokenIssuer(tokenIssuer)
 
 	ctx, cancelRun := context.WithCancel(ctrl.SetupSignalHandler())

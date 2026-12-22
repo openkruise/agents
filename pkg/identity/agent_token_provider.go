@@ -99,7 +99,11 @@ func (p *agentTokenProvider) PropagateSecurityToken(ctx context.Context, sbx *ag
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	opts = append(append([]agentsruntime.Option(nil), opts...), agentsruntime.WithRequiredTLS())
+	deliveryOption := agentsruntime.WithNoRedirects()
+	if sbx.GetAnnotations()[agentsv1alpha1.AnnotationRuntimeTLSPort] != "" {
+		deliveryOption = agentsruntime.WithRequiredTLS()
+	}
+	opts = append(append([]agentsruntime.Option(nil), opts...), deliveryOption)
 	runtime := agentsruntime.NewRuntime(sbx, opts...)
 	target := identityapi.AgentTokenFile
 	staged := path.Join(path.Dir(target), ".agent-token-"+rand.Text())

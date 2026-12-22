@@ -434,7 +434,7 @@ Request: `namespace`, `sandbox_name`, `sandbox_uid`.
 
 Response: `agent_token`, `expires_at`, `request_id`.
 
-The server verifies the UID against the informer-observed Sandbox and derives the AgentIdentity from its opt-in annotation. The default Agent Token lifetime is one hour. The control plane delivers the token through the TLS runtime API to `/var/opt/sandbox/agent-token` and records expiry only after a successful atomic replacement. This replacement does not by itself establish that a checkpoint or restored memory contains no previously issued credential.
+服务端通过 informer 观察到的 Sandbox 验证 UID，并从显式启用身份的注解推导 AgentIdentity。Agent Token 默认有效期为一小时。控制面通过 Sandbox 已配置的 runtime API 将 Token 投递到 `/var/opt/sandbox/agent-token`，仅在原子替换成功后记录有效期。签发通道必须使用专用控制面 mTLS；投递通道独立选择传输方式：既有 envd 可以使用 HTTP，声明 runtime TLS 的 Sandbox 必须使用有效的 TLS 配置，不得降级。runtime TLS 可以只验证服务端，只有 runtime 要求客户端证书时才需要 mTLS。投递请求不得跟随重定向。选择 HTTP 时，部署方承担凭据明文传输的风险，应限制 runtime 的网络可达性。Web Agent 与身份服务的 HTTPS 交换不依赖 runtime mTLS。文件替换本身不保证 checkpoint 或恢复内存不包含先前签发的凭据。
 
 ### 7.3 ExchangePrincipalToken
 
