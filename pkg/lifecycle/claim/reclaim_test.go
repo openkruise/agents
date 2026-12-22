@@ -68,6 +68,7 @@ func reclaimCandidate(receiver *v1alpha1.Sandbox) (*v1alpha1.Sandbox, *corev1.Po
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(donor, v1alpha1.SandboxControllerKind)},
 	}}
 	pod.Status.Phase = corev1.PodRunning
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 	return donor, pod
 }
 
@@ -229,6 +230,12 @@ func TestCheckReclaimCandidate(t *testing.T) {
 		{"bound Pod is missing", ReclaimRejectNotRunning, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			donor.Status.PodInfo.Name = "missing"
 		}},
+		{"no PodReady observation", ReclaimRejectNotAvailable, func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Status.Conditions = nil
+		}},
+		{"PodReady unknown", ReclaimRejectNotAvailable, func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Status.Conditions[0].Status = corev1.ConditionUnknown
+		}},
 		{"Pod still starting", ReclaimRejectNotRunning, func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
 			pod.Status.Phase = corev1.PodPending
 		}},
@@ -258,33 +265,42 @@ func TestCheckReclaimCandidate(t *testing.T) {
 func TestPickForReclaim_APIFailures(t *testing.T) {
 	opts := ReclaimPickOptions{Receiver: reclaimReceiver()}
 	failure := errors.New("API unavailable")
-	failPodRead := func(n int) interceptor.Funcs {
+	onPodRead := func(n int, action func(*corev1.Pod) error) interceptor.Funcs {
 		reads := 0
 		return interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, options ...client.GetOption) error {
-				if _, ok := obj.(*corev1.Pod); ok {
+				if err := c.Get(ctx, key, obj, options...); err != nil {
+					return err
+				}
+				if pod, ok := obj.(*corev1.Pod); ok {
 					reads++
 					if reads == n {
-						return failure
+						return action(pod)
 					}
 				}
-				return c.Get(ctx, key, obj, options...)
+				return nil
 			},
 		}
 	}
+	failRead := func(*corev1.Pod) error { return failure }
 	for _, tt := range []struct {
 		name    string
 		message string
+		wantErr error
 		fail    interceptor.Funcs
 	}{
-		{"list", "failed to list sandboxes in pool", interceptor.Funcs{
+		{"list", "failed to list sandboxes in pool", failure, interceptor.Funcs{
 			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
 				return failure
 			},
 		}},
-		{"candidate read", "failed to read donor pod", failPodRead(1)},
-		{"selected Pod read", "failed to read selected donor pod", failPodRead(2)},
-		{"lock", "failed to lock reclaim donor", interceptor.Funcs{
+		{"candidate read", "failed to read donor pod", failure, onPodRead(1, failRead)},
+		{"selected Pod read", "failed to read selected donor pod", failure, onPodRead(2, failRead)},
+		{"Pod loses readiness before the final read", "changed", ErrNoReclaimCandidate, onPodRead(2, func(pod *corev1.Pod) error {
+			pod.Status.Conditions[0].Status = corev1.ConditionFalse
+			return nil
+		})},
+		{"lock", "failed to lock reclaim donor", failure, interceptor.Funcs{
 			Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
 				return failure
 			},
@@ -295,9 +311,11 @@ func TestPickForReclaim_APIFailures(t *testing.T) {
 			base := reclaimTestClient(t, donor, pod)
 			pickCache := &sync.Map{}
 			_, err := PickForReclaim(t.Context(), opts, pickCache, interceptor.NewClient(base, tt.fail))
-			require.ErrorIs(t, err, failure)
+			require.ErrorIs(t, err, tt.wantErr)
 			require.ErrorContains(t, err, tt.message)
-			require.NotErrorIs(t, err, ErrNoReclaimCandidate)
+			if tt.wantErr == failure {
+				require.NotErrorIs(t, err, ErrNoReclaimCandidate)
+			}
 			_, loaded := pickCache.Load(getPickKey(donor))
 			require.False(t, loaded)
 			current := &v1alpha1.Sandbox{}

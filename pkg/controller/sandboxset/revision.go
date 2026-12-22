@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 )
 
@@ -60,8 +61,8 @@ func (r *Reconciler) buildSandboxTemplateSpec(ctx context.Context, sbs *agentsv1
 		if err := r.validateTemplateRef(ctx, tpl); err != nil {
 			return nil, err
 		}
-		if tpl.Spec.Template == nil {
-			return nil, fmt.Errorf("sandbox template %s/%s has no pod template", sbs.Namespace, sbs.Spec.TemplateRef.Name)
+		if err := pool.ValidateResolvedTemplate(sbs, tpl); err != nil {
+			return nil, err
 		}
 		return &agentsv1alpha1.SandboxTemplateSpec{
 			Template:             tpl.Spec.Template.DeepCopy(),

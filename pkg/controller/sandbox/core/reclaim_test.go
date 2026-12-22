@@ -20,10 +20,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -91,11 +91,18 @@ func reclaimObjects() (box, donor *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
 			Labels:          map[string]string{agentsv1alpha1.PodLabelTemplateHash: box.Status.UpdateRevision},
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(donor, sandboxControllerKind)},
 		},
-		Spec:   *box.Spec.Template.Spec.DeepCopy(),
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.9"},
+		Spec: *box.Spec.Template.Spec.DeepCopy(),
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.9",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
 	}
 	donor.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodIP: pod.Status.PodIP, PodUID: pod.UID}
 	return box, donor, pod
+}
+
+func reclaimIdleProbe(cmd string) []agentsv1alpha1.Probe {
+	return []agentsv1alpha1.Probe{{Name: "idle", Probe: corev1.Probe{
+		ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{cmd}}},
+	}}}
 }
 
 func seedReclaimAdoption(t *testing.T, box, donor *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
@@ -182,25 +189,89 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimDrift, resynced.Conditions[0].Reason)
 		require.Zero(t, resynced.ReclaimCount)
 
+		// Neither PVC templates nor probes participate in the Pod template hash.
+		for _, tc := range []struct {
+			name, node string
+			pvc        bool
+			want       string
+		}{
+			{"new PVC", "worker", true, agentsv1alpha1.SandboxResumeReasonReclaimColdStart},
+			{"new probe on virtual node", "vk", false, agentsv1alpha1.SandboxResumeReasonReclaimColdStart},
+			{"new probe on real node", "worker", false, agentsv1alpha1.SandboxResumeReasonReclaimDrift},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				enableProbeGate(t)
+				enableKruiseGate(t)
+				receiver, live := stored.DeepCopy(), adoptedPod.DeepCopy()
+				receiver.Generation++
+				live.Spec.NodeName = tc.node
+				if tc.pvc {
+					receiver.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}}
+				} else {
+					receiver.Spec.Probes = reclaimIdleProbe("check-idle")
+				}
+				c := reclaimTestClient(t, receiver, live, virtualNode("vk"), realNode("worker"))
+				status := receiver.Status.DeepCopy()
+				status.UpdateRevision, _ = revision.HashPodTemplate(receiver.Spec.Template)
+				rc := NewReclaimControl(c, record.NewFakeRecorder(10))
+				handled, err := rc.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: receiver, NewStatus: status})
+				require.NoError(t, err)
+				require.True(t, handled)
+				require.Equal(t, tc.want, status.Conditions[0].Reason)
+				require.Equal(t, live.UID, status.PodInfo.PodUID)
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(live), live), "preserve Pod until status is saved")
+
+				// The binding write may have succeeded concurrently with the same spec edit.
+				receiver.Status = *resynced.DeepCopy()
+				require.NoError(t, c.Status().Update(t.Context(), receiver))
+				status = receiver.Status.DeepCopy()
+				status.ObservedGeneration = receiver.Generation
+				ctrl := NewCommonControl(SandboxControlArgs{Client: c, Recorder: rc.recorder})
+				require.NoError(t, ctrl.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: receiver, Pod: live, NewStatus: status}))
+				require.Equal(t, tc.want, status.Conditions[0].Reason)
+				if tc.want == agentsv1alpha1.SandboxResumeReasonReclaimColdStart {
+					require.Zero(t, status.ReclaimCount)
+				} else {
+					require.EqualValues(t, 1, status.ReclaimCount)
+				}
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(live), live))
+			})
+		}
+
 		// A concurrent user edit must not be overwritten during recovery.
 		stored.Spec.Template.Spec.Containers[0].Image = "user:changed"
 		stored.Generation++
 		require.NoError(t, cli.Update(ctx, stored))
-		stale := interceptor.NewClient(cli, interceptor.Funcs{
-			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if cached, ok := obj.(*corev1.Pod); ok {
-					pod.DeepCopyInto(cached)
-					return nil
-				}
-				return c.Get(ctx, key, obj, opts...)
-			},
-		})
-		_, err = NewReclaimControl(stale, control.recorder).AdoptPooledPod(ctx, EnsureFuncArgs{Box: stored, NewStatus: stored.Status.DeepCopy()})
-		require.True(t, apierrors.IsConflict(err), "expected stale Pod conflict, got %v", err)
+		for _, state := range []string{"locked", "terminating", "gone"} {
+			t.Run("stale Pod owner and donor "+state, func(t *testing.T) {
+				stale := interceptor.NewClient(cli, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if cached, ok := obj.(*corev1.Pod); ok {
+							pod.DeepCopyInto(cached)
+							return nil
+						}
+						if state == "gone" {
+							return apierrors.NewNotFound(agentsv1alpha1.GroupVersion.WithResource("sandboxes").GroupResource(), key.Name)
+						}
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						if state == "terminating" {
+							now := metav1.Now()
+							obj.SetDeletionTimestamp(&now)
+						}
+						return nil
+					},
+				})
+				rc := NewReclaimControl(stale, control.recorder)
+				_, err := rc.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: stored, NewStatus: stored.Status.DeepCopy()})
+				require.True(t, apierrors.IsConflict(err), "expected stale Pod conflict, got %v", err)
+				require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), stored))
+				require.NotEmpty(t, stored.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+			})
+		}
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(donor), donor))
 		require.True(t, holdsReclaimLock(donor, stored))
-		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), stored))
-		require.NotEmpty(t, stored.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
 
 		recovered := stored.Status.DeepCopy()
 		recovered.UpdateRevision, _ = revision.HashPodTemplate(stored.Spec.Template)
@@ -278,7 +349,6 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 			handled, err := NewReclaimControl(cli, rec).AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status})
 			require.ErrorIs(t, err, tt.wantErr)
 			require.False(t, handled)
-			require.Zero(t, ReclaimResumeRequeueAfter(box, status, time.Now()))
 			if tt.wantEvent != "" {
 				require.Contains(t, recordedReclaimEvents(rec), tt.wantEvent)
 			}
@@ -341,43 +411,6 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 	})
 }
 
-func TestReclaimResumeRequeueAfter(t *testing.T) {
-	now := time.Unix(1_000, 0)
-	tests := []struct {
-		name        string
-		elapsed     time.Duration
-		upgrade     bool
-		resumed     bool
-		noTimestamp bool
-		want        time.Duration
-	}{
-		{name: "checks periodically", want: time.Second},
-		{name: "checks at the remaining deadline", elapsed: reclaimPoolWait - 500*time.Millisecond, want: 500 * time.Millisecond},
-		{name: "checks promptly if the deadline passed during reconcile", elapsed: reclaimPoolWait, want: time.Millisecond},
-		{name: "upgrade resumes the previous template without polling", upgrade: true},
-		{name: "does not poll after successful resume", resumed: true},
-		{name: "waits when the transition timestamp is missing", noTimestamp: true, want: time.Second},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			box := reclaimBox()
-			cond := &box.Status.Conditions[0]
-			cond.Reason = agentsv1alpha1.SandboxResumeReasonReclaimNoStock
-			cond.LastTransitionTime = metav1.NewTime(now.Add(-tt.elapsed))
-			if tt.noTimestamp {
-				cond.LastTransitionTime = metav1.Time{}
-			}
-			if tt.resumed {
-				cond.Status = metav1.ConditionTrue
-			}
-			if tt.upgrade {
-				box.Status.Phase = agentsv1alpha1.SandboxUpgrading
-			}
-			require.Equal(t, tt.want, ReclaimResumeRequeueAfter(box, &box.Status, now))
-		})
-	}
-}
-
 func recordedReclaimEvents(rec *record.FakeRecorder) string {
 	var events []string
 	for len(rec.Events) > 0 {
@@ -421,6 +454,7 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 		{name: "pool listing", fail: "list", message: "failed to list sandboxes in pool"},
 		{name: "initial lock", fail: "update", message: "failed to lock reclaim donor", marker: true},
 		{name: "recovery lock", stage: "marked", fail: "update", message: "failed to lock reclaim donor", marker: true},
+		{name: "transferred Pod probe node read", stage: "transferred", fail: "get node", message: "cannot determine probe update support", marker: true, locked: true},
 		{name: "recovery probe node read", stage: "locked", fail: "get node", message: "cannot determine probe update support", marker: true, locked: true},
 		{name: "recovery donor read", stage: "marked", fail: "get donor", message: "read reclaim donor", marker: true},
 		{name: "recovery Pod read", stage: "marked", fail: "get pod", message: "read reclaim pod", marker: true},
@@ -447,11 +481,15 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 					box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
 					box.Status.ReclaimCount = 2 // Prior successful resumes.
 				}
-			case "locked":
+			case "locked", "transferred":
 				enableProbeGate(t)
 				enableKruiseGate(t)
 				box.Spec.Probes = []agentsv1alpha1.Probe{{Name: "idle"}}
 				donor.Status.NodeName = "worker"
+				if tt.stage == "transferred" {
+					pod.Spec.NodeName = donor.Status.NodeName
+					pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}
+				}
 				lockReclaimDonor(box, donor)
 			case "cancelled":
 				lockReclaimDonor(box, donor)
@@ -523,43 +561,43 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 	}
 }
 
-func TestReclaimAdoptAfterTimeoutSkipsPoolLookup(t *testing.T) {
-	box := reclaimBox()
-	sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed)).LastTransitionTime =
-		metav1.NewTime(time.Now().Add(-time.Hour))
-	cli := interceptor.NewClient(reclaimTestClient(t, box), interceptor.Funcs{
-		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
-			t.Fatal("timeout fallback must not read the pool")
-			return nil
-		},
-	})
-	recorder := record.NewFakeRecorder(20)
-	control := NewReclaimControl(cli, recorder)
-	status := box.Status.DeepCopy()
-	handled, err := control.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status})
-	require.NoError(t, err)
-	require.False(t, handled)
-	require.Contains(t, recordedReclaimEvents(recorder), agentsv1alpha1.SandboxResumeReasonReclaimTimeout)
-}
-
 // Exercise the same selection rules before and after a donor lock is saved.
 func TestReclaimDonorEligibility(t *testing.T) {
 	enableProbeGate(t)
 	enableKruiseGate(t)
-	idleProbe := func(cmd string) []agentsv1alpha1.Probe {
-		return []agentsv1alpha1.Probe{{Name: "idle", Probe: corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{cmd}}},
-		}}}
-	}
 	probes := func(node, container, command string) func(*agentsv1alpha1.Sandbox, *agentsv1alpha1.Sandbox, *corev1.Pod) {
 		return func(box, donor *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
-			box.Spec.Probes = idleProbe("check-idle")
+			box.Spec.Probes = reclaimIdleProbe("check-idle")
 			box.Spec.Probes[0].ContainerName = container
 			if command != "" {
-				donor.Spec.Probes = idleProbe(command)
+				donor.Spec.Probes = reclaimIdleProbe(command)
 			}
 			donor.Status.NodeName, pod.Spec.NodeName = node, node
 		}
+	}
+	for _, injected := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inline delivery with virtual Pod probe injected=%t", injected), func(t *testing.T) {
+			ctx := t.Context()
+			receiver, donor, pod := reclaimObjects()
+			probes("vk", "", "check-idle")(receiver, donor, pod)
+			if injected {
+				pod.Annotations = map[string]string{agentsv1alpha1.AnnotationPodProbe: buildPodProbeAnnotation(donor, pod)}
+			}
+			cli := reclaimTestClient(t, receiver, donor, pod, virtualNode("vk"))
+			control := NewCommonControl(SandboxControlArgs{Client: cli, Recorder: record.NewFakeRecorder(10)})
+			args := EnsureFuncArgs{Box: receiver, NewStatus: receiver.Status.DeepCopy(), Reclaim: &claimengine.ReclaimPickResult{}}
+			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
+			receiver.Status = *args.NewStatus
+			require.NoError(t, cli.Status().Update(ctx, receiver))
+			require.True(t, args.AdvanceReclaim(receiver))
+			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
+			if injected {
+				require.EqualValues(t, 1, args.NewStatus.ReclaimCount)
+			} else {
+				require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimColdStart, args.NewStatus.Conditions[0].Reason)
+				require.Zero(t, args.NewStatus.ReclaimCount)
+			}
+		})
 	}
 	for _, tt := range []struct {
 		name  string
@@ -582,6 +620,9 @@ func TestReclaimDonorEligibility(t *testing.T) {
 		}},
 		{"Pod carries a PVC", false, func(_, _ *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
 			pod.Spec.Volumes = reclaimPVCVolumes()
+		}},
+		{"Pod not ready despite ready donor", false, func(_, _ *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
+			pod.Status.Conditions[0].Status = corev1.ConditionFalse
 		}},
 		{"missing template hash", false, func(_, _ *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
 			delete(pod.Labels, agentsv1alpha1.PodLabelTemplateHash)
@@ -622,7 +663,7 @@ func TestReclaimDonorEligibility(t *testing.T) {
 				control := NewReclaimControl(cli, record.NewFakeRecorder(10))
 				handled, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: status})
 				require.NoError(t, err)
-				require.Equal(t, stage == "fresh" || tt.adopt, handled)
+				require.Equal(t, tt.adopt, handled)
 				if !tt.adopt {
 					if stage == "fresh" {
 						require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, status.Conditions[0].Reason)

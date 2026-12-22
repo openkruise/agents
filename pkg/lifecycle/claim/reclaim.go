@@ -37,9 +37,8 @@ import (
 	"github.com/openkruise/agents/pkg/utils/logs"
 )
 
-// ErrNoReclaimCandidate reports that the pool held no sandbox whose Pod could be
-// adopted. The controller retries until the pool wait expires. API failures
-// must stay distinguishable from that no-stock path.
+// ErrNoReclaimCandidate triggers immediate cold creation. API errors and
+// cancellation must remain distinguishable so the controller can retry.
 var ErrNoReclaimCandidate = errors.New("no reclaim candidate available in pool")
 
 // Reclaim rejection reasons. They are stable because they are logged and
@@ -236,17 +235,34 @@ func (opts ReclaimPickOptions) CheckDonor(ctx context.Context, cli client.Client
 	// Probes are outside the Pod template hash. Only changes need a node
 	// that can apply the receiver's probes to an existing Pod.
 	if !apiequality.Semantic.DeepEqual(donor.Spec.Probes, receiver.Spec.Probes) {
-		if err := checkCandidateProbeUpdates(ctx, donor, opts.ProbeUpdatesEnabled, cli); err != nil {
-			// A missing node disqualifies the donor. Other read failures must
-			// keep any saved transfer intact for retry.
-			var skip *probeUpdateSkipError
-			if !errors.As(err, &skip) || client.IgnoreNotFound(skip.cause) != nil {
-				return "", err
-			}
-			return ReclaimRejectProbesMismatch, nil
-		}
+		return opts.checkProbeUpdates(ctx, cli, donor.Status.NodeName)
 	}
 	return "", nil
+}
+
+func (opts ReclaimPickOptions) checkProbeUpdates(ctx context.Context, cli client.Client, nodeName string) (string, error) {
+	if err := checkCandidateProbeUpdates(ctx, nodeName, opts.ProbeUpdatesEnabled, cli); err != nil {
+		// A missing node disqualifies the donor. Other read failures must
+		// keep any saved transfer intact for retry.
+		var skip *probeUpdateSkipError
+		if !errors.As(err, &skip) || client.IgnoreNotFound(skip.cause) != nil {
+			return "", err
+		}
+		return ReclaimRejectProbesMismatch, nil
+	}
+	return "", nil
+}
+
+// CheckTransferredPod rechecks compatibility after ownership has moved.
+// Readiness at this point is handled by the normal resume path.
+func (opts ReclaimPickOptions) CheckTransferredPod(ctx context.Context, cli client.Client, pod *corev1.Pod, probesMatch bool) (string, error) {
+	if utils.SandboxHasPVCVolumes(opts.Receiver) {
+		return ReclaimRejectPVCVolumes, nil
+	}
+	if reason := opts.podSpecRejection(pod); reason != "" || probesMatch {
+		return reason, nil
+	}
+	return opts.checkProbeUpdates(ctx, cli, pod.Spec.NodeName)
 }
 
 // PodRejection is shared by selection, the final read and transfer recovery.
@@ -254,15 +270,8 @@ func (opts ReclaimPickOptions) PodRejection(donor *v1alpha1.Sandbox, pod *corev1
 	if !utils.IsPodOwnedBySandbox(pod, donor) || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
 		return ReclaimRejectNotRunning
 	}
-	// A Pod may have acquired a PVC during admission, independently of the donor template.
-	if utils.PodVolumesHavePVC(pod.Spec.Volumes) {
-		return ReclaimRejectPVCVolumes
-	}
-	// A pool rollout can rename the container targeted by a retained probe.
-	for _, probe := range opts.Receiver.Spec.Probes {
-		if probe.ContainerName != "" && utils.FindContainer(probe.ContainerName, pod.Spec.Containers) == nil {
-			return ReclaimRejectProbesMismatch
-		}
+	if ready := utils.GetPodCondition(&pod.Status, corev1.PodReady); ready == nil || ready.Status != corev1.ConditionTrue {
+		return ReclaimRejectNotAvailable
 	}
 	// Copy only a template the donor has already applied to this Pod.
 	// The receiver's previous revision and upgrade policy do not constrain it.
@@ -272,6 +281,20 @@ func (opts ReclaimPickOptions) PodRejection(donor *v1alpha1.Sandbox, pod *corev1
 	}
 	if donor.Spec.Template == nil || donor.Status.ObservedGeneration != donor.Generation || hash != donor.Status.UpdateRevision {
 		return ReclaimRejectRevisionMismatch
+	}
+	return opts.podSpecRejection(pod)
+}
+
+func (opts ReclaimPickOptions) podSpecRejection(pod *corev1.Pod) string {
+	// A Pod may have acquired a PVC during admission, independently of the donor template.
+	if utils.PodVolumesHavePVC(pod.Spec.Volumes) {
+		return ReclaimRejectPVCVolumes
+	}
+	// A pool rollout can rename the container targeted by a retained probe.
+	for _, probe := range opts.Receiver.Spec.Probes {
+		if probe.ContainerName != "" && utils.FindContainer(probe.ContainerName, pod.Spec.Containers) == nil {
+			return ReclaimRejectProbesMismatch
+		}
 	}
 	return ""
 }

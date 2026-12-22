@@ -58,7 +58,8 @@ func (e *SandboxPodEventHandler) Update(_ context.Context, evt event.TypedUpdate
 	if oldObj.DeletionTimestamp.IsZero() && !newObj.DeletionTimestamp.IsZero() {
 		core.ScaleExpectation.ObserveScale(sandboxKey.String(), expectations.Delete, newObj.GetName())
 	}
-	if isActivePodUpdate(oldObj, newObj) {
+	// A Reclaim transfer can change only the owner, leaving the template hash unchanged.
+	if isActivePodUpdate(oldObj, newObj) || utils.SandboxKeyForPod(oldObj) != sandboxKey {
 		w.Add(reconcile.Request{NamespacedName: sandboxKey})
 	}
 }

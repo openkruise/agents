@@ -646,42 +646,39 @@ var _ = Describe("Sandbox", func() {
 			return adopted
 		}
 
-		It("cold-starts after an empty pool reaches its reclaim timeout", func() {
-			_, original := claimAndPauseForReclaim(ctx, sandbox, 0)
+		DescribeTable("cold-starts when no donor is available at resume", func(replicas int32) {
+			pool, original := claimAndPauseForReclaim(ctx, sandbox, replicas)
+			var donor *agentsv1alpha1.Sandbox
+			if replicas > 0 {
+				donor, _ = waitForReclaimDonor(ctx, pool, "")
+				before := donor.DeepCopy()
+				metav1.SetMetaDataAnnotation(&donor.ObjectMeta, agentsv1alpha1.AnnotationLock, "other-claim")
+				Expect(k8sClient.Patch(ctx, donor, client.MergeFrom(before))).To(Succeed())
+			}
+
 			resume()
-			waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionResumed, metav1.ConditionFalse,
-				agentsv1alpha1.SandboxResumeReasonReclaimNoStock)
 			replacement := waitForBoundSandboxPod(ctx, sandbox)
 			Expect(replacement.UID).NotTo(Equal(original.UID))
+			Expect(replacement.Name).To(Equal(sandbox.Name))
 			Expect(sandbox.Status.ReclaimCount).To(BeZero())
+			Expect(sandbox.Annotations).NotTo(HaveKey(agentsv1alpha1.AnnotationReclaimAdoptedFrom))
+			if donor != nil {
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(donor), donor)).To(Succeed())
+				Expect(donor.Annotations[agentsv1alpha1.AnnotationLock]).To(Equal("other-claim"))
+			}
+			// The cold Pod can reach Ready before the test observes Resumed=False.
 			Eventually(func(g Gomega) {
 				events := &corev1.EventList{}
 				g.Expect(k8sClient.List(ctx, events, client.InNamespace(sandbox.Namespace))).To(Succeed())
 				g.Expect(events.Items).To(ContainElement(And(
 					HaveField("InvolvedObject.UID", sandbox.UID),
-					HaveField("Reason", agentsv1alpha1.SandboxResumeReasonReclaimTimeout),
+					HaveField("Reason", agentsv1alpha1.SandboxResumeReasonReclaimNoStock),
 				)))
 			}, 30*time.Second, time.Second).Should(Succeed())
-		})
-
-		It("adopts a warm Pod when its donor becomes available during the wait", func() {
-			pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
-			donor, donorPod := waitForReclaimDonor(ctx, pool, "")
-			// Hold the only warm donor so the retry does not depend on Pod startup time.
-			before := donor.DeepCopy()
-			metav1.SetMetaDataAnnotation(&donor.ObjectMeta, agentsv1alpha1.AnnotationLock, "other-claim")
-			Expect(k8sClient.Patch(ctx, donor, client.MergeFrom(before))).To(Succeed())
-			resume()
-			waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionResumed, metav1.ConditionFalse,
-				agentsv1alpha1.SandboxResumeReasonReclaimNoStock)
-
-			before = donor.DeepCopy()
-			delete(donor.Annotations, agentsv1alpha1.AnnotationLock)
-			Expect(k8sClient.Patch(ctx, donor, client.MergeFrom(before))).To(Succeed())
-			adopted := waitForBoundSandboxPod(ctx, sandbox)
-			Expect(adopted.UID).To(Equal(donorPod.UID))
-			Expect(sandbox.Status.ReclaimCount).To(Equal(int32(1)))
-		})
+		},
+			Entry("empty pool", int32(0)),
+			Entry("only donor locked by another claim", int32(1)),
+		)
 
 		DescribeTable("refreshes the receiver from a rolled pool without updating the Pod", func(policy agentsv1alpha1.SandboxUpgradePolicyType, recoverTransfer bool) {
 			pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
