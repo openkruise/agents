@@ -132,11 +132,12 @@ opt-in per PR: add the **`test/e2e-full`** label to trigger it immediately. It k
 on subsequent pushes while the label is present, and the label also runs it on draft PRs.
 Recommended for changes touching key storage or quota.
 
-The remaining suites run nightly on master and on pushes to `release-*` branches, not on
-PRs: [E2E-1.32](.github/workflows/e2e-1.32.yaml) (05:00 UTC),
-[E2E-1.35](.github/workflows/e2e-1.35.yaml) (05:30 UTC),
-[E2B SDK v2.7.0 / e2b v2.24.0](.github/workflows/e2e-e2b-2.24.0.yaml) (03:00 UTC), and the
-MySQL key storage suite (04:00 UTC). The 1.32/1.35 upgrade suites run nightly at 02:00 UTC.
+The older pinned-version suites run nightly on master and on pushes to `release-*` branches,
+not on PRs: [E2E-1.32](.github/workflows/e2e-1.32.yaml) (05:00 UTC),
+[E2E-1.35](.github/workflows/e2e-1.35.yaml) (05:30 UTC), and
+[E2B SDK v2.7.0 / e2b v2.24.0](.github/workflows/e2e-e2b-2.24.0.yaml) (03:00 UTC). The MySQL
+key storage suite also runs nightly at 04:00 UTC. The 1.32/1.35 upgrade suites run nightly
+at 02:00 UTC.
 The [E2B-latest suite](.github/workflows/e2e-e2b-latest.yaml) (baseline
 gateway, auth disabled, quota fault profiles, peer mTLS) runs nightly at 02:00 UTC only; to run
 its full matrix against your branch before merging, use **Run workflow** on that workflow's
