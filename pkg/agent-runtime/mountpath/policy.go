@@ -53,8 +53,9 @@ type Policy struct {
 
 	// Allow lists protected paths this deployment tolerates mounting over. An
 	// entry names the protected path itself, not a descendant: protection is
-	// checked with overlap, so mounting /home/user remains refused while /home
-	// is still protected. Symlink aliases are matched by their resolved path.
+	// checked with overlap, so mounting /srv/app/conf remains refused while
+	// /srv/app is still protected. Symlink aliases are matched by their
+	// resolved path.
 	Allow []string
 
 	// allowSet holds the lexical and resolved forms of Allow. It is built by
@@ -348,13 +349,10 @@ func isCoreProtected(pathValue string) bool {
 	return false
 }
 
-// descendantTolerantDirs are the roots below which the runtime or the workload
-// creates its own nested directories, so a volume must stay able to attach to a
-// subdirectory there while the root itself and every ancestor that would shadow
-// it stay refused. /root, /run and /var/run hold runtime-created directories;
-// /home holds the sandbox user's working data. Keep this list as small as
-// possible: every entry weakens the protected-directory boundary for a whole
-// subtree.
+// descendantTolerantDirs are protected roots that refuse a mount on themselves
+// or on a shadowing ancestor but accept mounts on subdirectories, where the
+// runtime or workload keeps its own data. Keep this list minimal: every entry
+// weakens the protected-directory boundary for a whole subtree.
 var descendantTolerantDirs = []string{
 	"/home",
 	"/root",
@@ -362,19 +360,10 @@ var descendantTolerantDirs = []string{
 	"/var/run",
 }
 
-// toleratesDescendants reports whether a protected directory matching pathValue
-// refuses only a mount on the directory itself or on an ancestor that would
-// shadow it, accepting mounts on subdirectories beneath it.
-//
-// Only the roots in descendantTolerantDirs tolerate descendants. Every other
-// protected directory keeps full descendant coverage: CSI runtime paths
-// (/run/csi, /var/run/csi), kernel interfaces
-// (/sys, /dev), configuration (/etc), and executable or library directories
-// (/bin, /usr/bin, /usr/lib, ...) all refuse subdirectory mounts such as
-// /run/csi/mounts or /etc/ssl. Deployment-added core directories are excluded
-// as well: a downstream build that registers an entry inherits the strict
-// coverage its registration always provided. Widening descendantTolerantDirs
-// weakens the security boundary and needs an explicit security review.
+// toleratesDescendants reports whether a protected directory refuses only
+// itself and shadowing ancestors. Only descendantTolerantDirs entries qualify;
+// every other entry, including deployment additions, keeps strict descendant
+// coverage. Widening the list weakens the boundary and needs security review.
 func toleratesDescendants(pathValue string) bool {
 	for _, dir := range descendantTolerantDirs {
 		if pathValue == filepath.Clean(dir) {
