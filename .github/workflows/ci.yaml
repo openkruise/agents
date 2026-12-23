@@ -5,7 +5,14 @@ on:
     branches:
       - master
       - release-*
-  pull_request: { }
+    paths-ignore:
+      - '.agents/**'
+      - 'AGENTS.md'
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.agents/**'
   workflow_dispatch: { }
 
 # Declare default permissions as read only.
