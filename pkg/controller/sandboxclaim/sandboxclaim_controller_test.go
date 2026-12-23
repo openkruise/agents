@@ -722,7 +722,7 @@ func TestReconciler_Reconcile_StaleClaim(t *testing.T) {
 				WithInterceptorFuncs(interceptor.Funcs{
 					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 						if _, ok := obj.(*agentsv1alpha1.SandboxSet); ok && firstReconcile && !tt.recreate {
-							t.Fatal("stale reconcile looked up the SandboxSet before requeueing")
+							t.Fatal("stale reconcile looked up the SandboxSet before requeuing")
 						}
 						if err := c.Get(ctx, key, obj, opts...); err != nil {
 							return err
