@@ -59,7 +59,7 @@ func main() {
 	var metricsAddr, probeAddr string
 	var enableLeaderElection bool
 	var issuerCfg agentidentity.IssuerConfig
-	var encryptionKeyDir, userInfoKeyDir string
+	var encryptionKeyDir, userInfoKeyDir, agentEnvKeyDir string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
@@ -89,6 +89,12 @@ func main() {
 	flag.StringVar(&issuerCfg.ControlPlaneTLSCertFile, "controlplane-tls-cert-file", "", "Serving certificate for control plane issuance.")
 	flag.StringVar(&issuerCfg.ControlPlaneTLSKeyFile, "controlplane-tls-key-file", "", "Serving private key for control plane issuance.")
 	flag.StringVar(&issuerCfg.ControlPlaneClientCAFile, "controlplane-client-ca-file", "", "Dedicated CA for control plane client certificates.")
+	flag.StringVar(&issuerCfg.AdminServiceAccountAudience, "controlplane-service-account-audience", "", "Required audience in projected ServiceAccount tokens for the control plane listener.")
+	flag.Func("controlplane-admin-service-account", "Allowed ServiceAccount in namespace/name form. Repeat for each caller.", func(account string) error {
+		issuerCfg.AdminServiceAccounts = append(issuerCfg.AdminServiceAccounts, account)
+		return nil
+	})
+	flag.StringVar(&agentEnvKeyDir, "agent-envinfo-key-dir", "", "Separate keyring directory for the encrypted Agent Token envInfo claim.")
 	flag.StringVar(&encryptionKeyDir, "encryption-key-dir", "",
 		"Directory of root keys sealing persisted credential records, one file per key ID "+
 			"alongside an \"active\" file naming which of them seals. Empty disables credential storage.")
@@ -167,6 +173,13 @@ func main() {
 	}
 	if issuerCfg.CredentialKeyring != nil {
 		setupLog.Info("credential encryption keys loaded", "activeKeyID", issuerCfg.CredentialKeyring.ActiveKeyID())
+	}
+	if agentEnvKeyDir != "" {
+		issuerCfg.AgentEnvKeyring, err = aead.LoadKeyringFromDir(agentEnvKeyDir)
+		if err != nil {
+			setupLog.Error(err, "unable to load the Agent Token envInfo keys")
+			os.Exit(1)
+		}
 	}
 	if _, err := agentidentity.AddIssuer(mgr, issuerCfg); err != nil {
 		setupLog.Error(err, "unable to add the token issuer")

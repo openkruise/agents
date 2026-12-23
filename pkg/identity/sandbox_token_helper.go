@@ -114,10 +114,20 @@ func ExtractSecurityMetadataFromMap(in map[string]string) map[string]string {
 // persisting the returned TokenResponse into the appropriate place
 // (e.g. ClaimSandboxOptions, sandbox annotations, or runtime credentials).
 func IssueSandboxToken(ctx context.Context, sbx *agentsv1alpha1.Sandbox) (*TokenResponse, error) {
+	return issueSandboxToken(ctx, sbx, false)
+}
+
+// RenewSandboxToken prefers renewing a locally held pair for the current Pod.
+// Providers that do not support renewal still issue a fresh token.
+func RenewSandboxToken(ctx context.Context, sbx *agentsv1alpha1.Sandbox) (*TokenResponse, error) {
+	return issueSandboxToken(ctx, sbx, true)
+}
+
+func issueSandboxToken(ctx context.Context, sbx *agentsv1alpha1.Sandbox, renew bool) (*TokenResponse, error) {
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(sbx), "action", "IssueSandboxToken")
 	start := time.Now()
 
-	tokenResp, err := IssueToken(ctx, sbx, TokenOptions{Kind: TokenKindIDToken})
+	tokenResp, err := IssueToken(ctx, sbx, TokenOptions{Kind: TokenKindIDToken, renewAgentToken: renew})
 	cost := time.Since(start)
 	if err != nil {
 		log.Error(err, "failed to issue sandbox security token", "cost", cost)

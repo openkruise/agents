@@ -57,6 +57,8 @@ const (
 type TokenOptions struct {
 	Kind              TokenKind
 	RequestedValidity time.Duration
+	// renewAgentToken is set only by the periodic security-token refresh path.
+	renewAgentToken bool
 }
 
 const (

@@ -17,6 +17,7 @@ limitations under the License.
 package agentidentity
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
@@ -24,16 +25,19 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 
+	authv1 "k8s.io/api/authentication/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	agenttoken "github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 )
@@ -56,77 +60,182 @@ func isControlPlanePeer(state *tls.ConnectionState) bool {
 	}
 }
 
-func issueAgentTokenHandler(reader client.Reader, issuer *jwtissuer.Issuer) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := setRequestID(w)
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+type agentTokenHandler struct {
+	client   client.Client
+	issuer   *jwtissuer.Issuer
+	audience string
+	admins   map[string]struct{}
+}
+
+func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	id := setRequestID(w)
+	if r.URL.Path != identityapi.AgentTokenPath {
+		writeAgentTokenError(w, http.StatusNotFound, "NotFound", "unknown path")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAgentTokenError(w, http.StatusMethodNotAllowed, "InvalidMethod", "method not allowed")
+		return
+	}
+	if !isControlPlanePeer(r.TLS) {
+		writeAgentTokenError(w, http.StatusForbidden, "NoPermission", "untrusted control plane identity")
+		return
+	}
+	actions := r.Header.Values(identityapi.ActionHeader)
+	if len(actions) != 1 || (actions[0] != identityapi.GetIdentityTokenAction && actions[0] != identityapi.RefreshTokenAction) {
+		writeAgentTokenError(w, http.StatusBadRequest, "InvalidParameter", "invalid action")
+		return
+	}
+	if !h.authorize(w, r) {
+		return
+	}
+	if actions[0] == identityapi.RefreshTokenAction {
+		h.refresh(w, r)
+		return
+	}
+	var body identityapi.IssueAgentTokenRequest
+	if err := decodeJSONRequest(w, r, 4096, map[string]any{
+		"tokenType": &body.TokenType, "agent": &body.Agent, "sandbox": &body.Sandbox,
+	}); err != nil || !validIssueRequest(body) {
+		writeAgentTokenError(w, http.StatusBadRequest, "InvalidParameter", "invalid agent or sandbox reference")
+		return
+	}
+	var agent securityv1alpha1.AgentIdentity
+	if err := h.client.Get(r.Context(), client.ObjectKey{Namespace: body.Agent.Namespace, Name: body.Agent.AgentName}, &agent); err != nil {
+		if apierrors.IsNotFound(err) {
+			writeAgentTokenError(w, http.StatusNotFound, "NotFound", "agent identity not found")
 			return
 		}
-		if !isControlPlanePeer(r.TLS) {
-			writeError(w, http.StatusForbidden, "untrusted control plane identity")
-			return
-		}
-		var body identityapi.IssueAgentTokenRequest
-		if err := decodeJSONRequest(w, r, 4096, map[string]any{
-			"namespace": &body.Namespace, "sandbox_name": &body.SandboxName, "sandbox_uid": &body.SandboxUID,
-		}); err != nil || len(validation.IsDNS1123Label(body.Namespace)) != 0 ||
-			len(validation.IsDNS1123Subdomain(body.SandboxName)) != 0 || body.SandboxUID == "" {
-			writeError(w, http.StatusBadRequest, "invalid sandbox reference")
-			return
-		}
-		ctx := r.Context()
-		var sbx agentsv1alpha1.Sandbox
-		if err := reader.Get(ctx, client.ObjectKey{Namespace: body.Namespace, Name: body.SandboxName}, &sbx); err != nil {
-			if !apierrors.IsNotFound(err) {
-				klog.ErrorS(err, "Unable to read Sandbox for token issuance", "requestID", id)
+		klog.ErrorS(err, "Unable to read AgentIdentity for token issuance", "requestID", id)
+		writeAgentTokenError(w, http.StatusServiceUnavailable, "ServiceUnavailable", "agent identity unavailable")
+		return
+	}
+	if !isAgentIdentityReady(&agent) {
+		writeAgentTokenError(w, http.StatusPreconditionFailed, "FailedPrecondition", "agent identity is not ready")
+		return
+	}
+	podUID, err := issuingPodUID(r.Context(), h.client, body.Sandbox)
+	if err != nil {
+		writeIssuingPodError(w, err)
+		return
+	}
+	result, err := h.issuer.IssueAgentTokenPair(body, podUID)
+	if err != nil {
+		klog.ErrorS(err, "Unable to sign agent token", "requestID", id)
+		writeAgentTokenError(w, http.StatusInternalServerError, "InternalError", "internal error")
+		return
+	}
+	klog.InfoS("Issued agent token", "requestID", id, "sandbox", body.Sandbox.SandboxName, "sandboxUID", body.Sandbox.SandboxUID)
+	result.RequestID = id
+	writeJSONResponse(w, http.StatusOK, result)
+}
+
+func (h agentTokenHandler) authorize(w http.ResponseWriter, r *http.Request) bool {
+	token, err := requestBearerToken(r)
+	if err != nil {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeAgentTokenError(w, http.StatusUnauthorized, "Unauthorized", "missing or malformed bearer token")
+		return false
+	}
+	review := &authv1.TokenReview{Spec: authv1.TokenReviewSpec{Token: token, Audiences: []string{h.audience}}}
+	if err := h.client.Create(r.Context(), review); err != nil {
+		// Do not log the review or upstream error: a diagnostic may echo the credential.
+		writeAgentTokenError(w, http.StatusServiceUnavailable, "ServiceUnavailable", "service account authentication unavailable")
+		return false
+	}
+	if !review.Status.Authenticated || review.Status.Error != "" || !slices.Contains(review.Status.Audiences, h.audience) ||
+		len(review.Status.User.Extra["authentication.kubernetes.io/pod-uid"]) != 1 {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeAgentTokenError(w, http.StatusUnauthorized, "Unauthorized", "invalid service account token")
+		return false
+	}
+	if _, ok := h.admins[review.Status.User.Username]; !ok {
+		writeAgentTokenError(w, http.StatusForbidden, "NoPermission", "service account is not authorized to issue agent tokens")
+		return false
+	}
+	return true
+}
+
+func validIssueRequest(req identityapi.IssueAgentTokenRequest) bool {
+	return req.TokenType == identityapi.AgentTokenType && req.Agent.Namespace == req.Sandbox.PodNamespace &&
+		len(validation.IsDNS1123Label(req.Agent.Namespace)) == 0 &&
+		len(validation.IsDNS1123Subdomain(req.Agent.AgentName)) == 0 &&
+		len(validation.IsDNS1123Subdomain(req.Sandbox.PodName)) == 0 &&
+		len(validation.IsDNS1123Subdomain(req.Sandbox.SandboxName)) == 0 &&
+		req.Sandbox.SandboxUID != "" && req.Sandbox.SandboxID != ""
+}
+
+func issuingPodMetadata() *metav1.PartialObjectMetadata {
+	pod := &metav1.PartialObjectMetadata{}
+	pod.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "Pod"})
+	return pod
+}
+
+var errInvalidIssuingPod = errors.New("pod does not match the sandbox instance")
+
+func issuingPodUID(ctx context.Context, reader client.Reader, sandbox identityapi.SandboxReference) (string, error) {
+	pod := issuingPodMetadata()
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: sandbox.PodNamespace, Name: sandbox.PodName}, pod); err != nil {
+		return "", err
+	}
+	if pod.UID != "" && pod.DeletionTimestamp.IsZero() {
+		for _, owner := range pod.OwnerReferences {
+			groupVersion, err := schema.ParseGroupVersion(owner.APIVersion)
+			if err == nil && groupVersion.Group == agentsv1alpha1.GroupVersion.Group && owner.Kind == "Sandbox" &&
+				owner.Name == sandbox.SandboxName && string(owner.UID) == sandbox.SandboxUID && owner.Controller != nil && *owner.Controller {
+				return string(pod.UID), nil
 			}
-			writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
-			return
 		}
-		if string(sbx.UID) != body.SandboxUID || !isLiveWorkload(&sbx) || !agenttoken.IsIDTokenRequested(&sbx) {
-			writeError(w, http.StatusPreconditionFailed, "sandbox cannot receive an agent token")
-			return
+	}
+	return "", errInvalidIssuingPod
+}
+
+func writeIssuingPodError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errInvalidIssuingPod) {
+		writeAgentTokenError(w, http.StatusPreconditionFailed, "FailedPrecondition", "pod does not match the sandbox instance")
+		return
+	}
+	if !apierrors.IsNotFound(err) {
+		klog.ErrorS(err, "Unable to read Pod metadata for agent token", "requestID", w.Header().Get("X-Request-ID"))
+	}
+	writeAgentTokenError(w, http.StatusServiceUnavailable, "ServiceUnavailable", "pod metadata unavailable")
+}
+
+func (h agentTokenHandler) refresh(w http.ResponseWriter, r *http.Request) {
+	var body identityapi.RefreshAgentTokenRequest
+	if err := decodeJSONRequest(w, r, 64<<10, map[string]any{
+		"accessToken": &body.AccessToken, "refreshToken": &body.RefreshToken,
+	}); err != nil || body.AccessToken == "" || body.RefreshToken == "" {
+		writeAgentTokenError(w, http.StatusBadRequest, "InvalidParameter", "both tokens are required")
+		return
+	}
+	var podErr error
+	result, err := h.issuer.RefreshAgentTokenPair(body, func(ref identityapi.SandboxReference, uid string) error {
+		var actual string
+		actual, podErr = issuingPodUID(r.Context(), h.client, ref)
+		if podErr == nil && actual != uid {
+			podErr = errInvalidIssuingPod
 		}
-		switch sbx.Status.Phase {
-		case "", agentsv1alpha1.SandboxPending, agentsv1alpha1.SandboxRunning,
-			agentsv1alpha1.SandboxResuming, agentsv1alpha1.SandboxUpgrading:
-		default:
-			writeError(w, http.StatusPreconditionFailed, "sandbox cannot receive an agent token")
-			return
-		}
-		if sbx.Spec.Paused {
-			writeError(w, http.StatusPreconditionFailed, "sandbox is paused")
-			return
-		}
-		agentName := sbx.Annotations[agenttoken.AnnotationAgentName]
-		var agent securityv1alpha1.AgentIdentity
-		if err := reader.Get(ctx, client.ObjectKey{Namespace: sbx.Namespace, Name: agentName}, &agent); err != nil {
-			if apierrors.IsNotFound(err) {
-				writeError(w, http.StatusNotFound, "agent identity not found")
-				return
-			}
-			klog.ErrorS(err, "Unable to read AgentIdentity for token issuance", "requestID", id)
-			writeError(w, http.StatusServiceUnavailable, "agent identity unavailable")
-			return
-		}
-		if !isAgentIdentityReady(&agent) {
-			writeError(w, http.StatusPreconditionFailed, "agent identity is not ready")
-			return
-		}
-		token, expiry, err := issuer.IssueAgentToken(jwtissuer.AgentBinding{
-			Namespace: sbx.Namespace, AgentIdentityName: agentName, SandboxUID: string(sbx.UID),
-		}, 0)
-		if err != nil {
-			klog.ErrorS(err, "Unable to sign agent token", "requestID", id)
-			writeError(w, http.StatusInternalServerError, "internal error")
-			return
-		}
-		klog.InfoS("Issued agent token", "requestID", id, "sandbox", klog.KObj(&sbx), "sandboxUID", sbx.UID)
-		writeJSONResponse(w, http.StatusOK, identityapi.IssueAgentTokenResponse{
-			AgentToken: identityapi.Sensitive(token), ExpiresAt: expiry.UTC(), RequestID: id,
-		})
+		return podErr
+	})
+	switch {
+	case errors.Is(err, jwtissuer.ErrAgentTokenPairRejected):
+		writeAgentTokenError(w, http.StatusUnauthorized, "Unauthorized", "invalid or expired token pair")
+	case podErr != nil:
+		writeIssuingPodError(w, podErr)
+	case err != nil:
+		klog.ErrorS(err, "Unable to refresh agent token", "requestID", w.Header().Get("X-Request-ID"))
+		writeAgentTokenError(w, http.StatusInternalServerError, "InternalError", "internal error")
+	default:
+		result.RequestID = w.Header().Get("X-Request-ID")
+		writeJSONResponse(w, http.StatusOK, result)
+	}
+}
+
+func writeAgentTokenError(w http.ResponseWriter, status int, code, message string) {
+	writeJSONResponse(w, status, identityapi.AgentTokenErrorResponse{
+		RequestID: w.Header().Get("X-Request-ID"), Code: code, Message: message,
 	})
 }
 

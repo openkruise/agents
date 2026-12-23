@@ -119,7 +119,7 @@ The browser follows GitHub's redirect to the identity service, which claims the 
 | GitHub Refresh Token | GitHub, optional | credential provider | Refreshes the GitHub Access Token |
 | Sandbox Gateway Access Token | identity provider | Sandbox caller | Accesses Sandbox Gateway; unrelated to GitHub tokens |
 
-An Agent Token must bind trusted Sandbox information. Typical claims include `namespace`, `agent_identity_name`, and the immutable `sandbox_uid`. The control plane derives these values from the Sandbox and AgentIdentity. Requesters cannot self-assert them.
+An Agent Token must bind trusted Sandbox information. The authenticated control-plane caller supplies the AgentIdentity reference and Sandbox identity, and the issuer verifies the Pod owner and seals the workload binding in `envInfo`. Sandbox applications cannot assert those values themselves.
 
 A Principal Token records a verified association between one user and one Agent. It does not record that the user has authorized any particular Provider: Provider authorization, Agent RBAC, and scopes are checked separately on every request.
 
@@ -405,21 +405,22 @@ Every delegation read checks the state, scopes, and Access Token expiration:
 
 ## 7. Service API contract
 
-The token endpoints use HTTPS with `Content-Type: application/json`. Responses carry `request_id` and `X-Request-ID`; timestamps use UTC RFC 3339. The public listener serves discovery, JWKS, Principal exchange, resource lookup, and the GitHub callback. The control-plane listener serves only `IssueAgentToken`.
+The token endpoints use HTTPS with `Content-Type: application/json`. The control-plane token responses use `requestId`; the public JSON endpoints retain `request_id`. Token endpoints also return `X-Request-ID`, and timestamps use UTC RFC 3339. The public listener serves discovery, JWKS, Principal exchange, resource lookup, and the GitHub callback. The control-plane listener serves only Agent Token issuance and renewal.
 
 ### 7.1 Sensitive fields
 
 Go wire models wrap token and authorization URL fields in `identityapi.Sensitive` to redact formatted and structured logs. JSON intentionally carries the actual value on the wire: never log request or response bodies, bearer headers, cookies, callback query strings, or redirect locations. Responses containing credentials or authorization links are not cacheable.
 
-### 7.2 IssueAgentToken
+### 7.2 Issue and refresh Agent Tokens
 
-`POST /oauth2/issue-agent-token` requires a certificate signed by the dedicated control-plane client CA and exactly one URI SAN: `spiffe://agents.kruise.io/control-plane/sandbox-manager` or `spiffe://agents.kruise.io/control-plane/agent-sandbox-controller`. The endpoint does not accept a ServiceAccount bearer token.
+Use `POST /` with `X-Api-Action-Name: GetIdentityToken` or `RefreshToken`. The community listener requires both a certificate from the dedicated control-plane client CA with exactly one URI SAN (`spiffe://agents.kruise.io/control-plane/sandbox-manager` or `spiffe://agents.kruise.io/control-plane/agent-sandbox-controller`) and a projected, Pod-bound ServiceAccount Bearer token with the configured audience and an explicitly allowlisted ServiceAccount. Configure `--controlplane-service-account-audience`, `--controlplane-admin-service-account`, and a separate `--agent-envinfo-key-dir` on the Provider. Mount the projected token in the control-plane caller and set `--agent-token-issuer-bearer-token-file`; the client rereads it on each request.
 
-Request: `namespace`, `sandbox_name`, `sandbox_uid`.
+- `GetIdentityToken`: `tokenType: "Agent"`, `agent` (`namespace`, `agentName`), and `sandbox` (`podNamespace`, `podName`, `sandboxId`, `sandboxName`, `sandboxUid`). The server checks AgentIdentity readiness and compares the Sandbox name and UID with the Pod controller owner reference, without reading the Sandbox CR or requiring the Pod to be Ready. The Pod UID comes from Kubernetes.
+- `RefreshToken`: `accessToken` and `refreshToken`. The server verifies both tokens and rechecks the Pod owner and UID before returning a new pair. The default community lifetime is one hour for each token. The controller caches pairs in memory only and requests a new pair when the matching cached pair is unavailable or expired.
 
-Response: `agent_token`, `expires_at`, `request_id`.
+Both actions return HTTP 200 with `requestId`, `accessToken`, `accessTokenExpiration`, `refreshToken`, `refreshTokenExpiration`, and `sandboxClientId`. Errors carry `requestId`, `code`, `message`, and optional `reason`. New Access Tokens bind a SPIFFE subject and authenticated, encrypted `envInfo` to the Sandbox and Pod instance; issuer and keys remain independent of the managed Provider.
 
-The server verifies the UID against the informer-observed Sandbox and derives the AgentIdentity from its opt-in annotation. The default Agent Token lifetime is one hour. The control plane delivers the token through the TLS runtime API to `/var/opt/sandbox/agent-token` and records expiry only after a successful atomic replacement. This replacement does not by itself establish that a checkpoint or restored memory contains no previously issued credential.
+Only the Access Token is delivered through the TLS runtime API to `/var/opt/sandbox/agent-token`, and expiry is recorded only after a successful atomic replacement. Pod metadata is an informer snapshot, not an immediate revocation guarantee. Principal exchange and resource access retain their existing Sandbox checks. Upgrade the community control-plane caller and Provider together: the old issuance endpoint is removed, but old Agent Tokens can still be verified for Principal exchange until expiry.
 
 ### 7.3 ExchangePrincipalToken
 

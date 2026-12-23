@@ -25,11 +25,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/wait"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -90,10 +92,13 @@ type IssuerConfig struct {
 	UserInfoKeyring *aead.Keyring
 
 	// ControlPlaneBindAddress opts into a separate listener for issuance.
-	ControlPlaneBindAddress  string
-	ControlPlaneTLSCertFile  string
-	ControlPlaneTLSKeyFile   string
-	ControlPlaneClientCAFile string
+	ControlPlaneBindAddress     string
+	ControlPlaneTLSCertFile     string
+	ControlPlaneTLSKeyFile      string
+	ControlPlaneClientCAFile    string
+	AdminServiceAccountAudience string
+	AdminServiceAccounts        []string
+	AgentEnvKeyring             *aead.Keyring
 
 	// BrowserOIDCConfigFile supplies the private OIDC issuer network policy.
 	BrowserOIDCConfigFile      string
@@ -124,9 +129,22 @@ func AddIssuer(mgr ctrl.Manager, cfg IssuerConfig) (*jwtissuer.Issuer, error) {
 func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwtissuer.Issuer, error) {
 	controlPlane := cfg.ControlPlaneBindAddress != "" || cfg.ControlPlaneTLSCertFile != "" ||
 		cfg.ControlPlaneTLSKeyFile != "" || cfg.ControlPlaneClientCAFile != ""
-	if controlPlane && (cfg.SigningKeyFile == "" || cfg.ControlPlaneBindAddress == "" ||
-		cfg.ControlPlaneTLSCertFile == "" || cfg.ControlPlaneTLSKeyFile == "" || cfg.ControlPlaneClientCAFile == "") {
-		return nil, errors.New("control plane issuance requires a signing key, bind address, server certificate/key and client CA")
+	admins := make(map[string]struct{}, len(cfg.AdminServiceAccounts))
+	if controlPlane {
+		if cfg.SigningKeyFile == "" || cfg.ControlPlaneBindAddress == "" || cfg.ControlPlaneTLSCertFile == "" ||
+			cfg.ControlPlaneTLSKeyFile == "" || cfg.ControlPlaneClientCAFile == "" {
+			return nil, errors.New("control plane issuance requires a signing key, bind address, server certificate/key and client CA")
+		}
+		if cfg.AgentEnvKeyring == nil || strings.TrimSpace(cfg.AdminServiceAccountAudience) == "" || len(cfg.AdminServiceAccounts) == 0 {
+			return nil, errors.New("control plane issuance requires an envInfo keyring, ServiceAccount audience and admin allowlist")
+		}
+		for _, account := range cfg.AdminServiceAccounts {
+			namespace, name, ok := strings.Cut(account, "/")
+			if !ok || len(validation.IsDNS1123Label(namespace)) != 0 || len(validation.IsDNS1123Subdomain(name)) != 0 {
+				return nil, errors.New("admin ServiceAccount must be in namespace/name form")
+			}
+			admins["system:serviceaccount:"+namespace+":"+name] = struct{}{}
+		}
 	}
 	resources := cfg.CredentialStorageNamespace != ""
 	if resources && (cfg.CredentialKeyring == nil || cfg.UserInfoKeyring == nil || cfg.SigningKeyFile == "") {
@@ -167,12 +185,15 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 	if cfg.UserInfoKeyring != nil {
 		opts = append(opts, jwtissuer.WithUserInfoKeyring(cfg.UserInfoKeyring))
 	}
+	if cfg.AgentEnvKeyring != nil {
+		opts = append(opts, jwtissuer.WithAgentEnvKeyring(cfg.AgentEnvKeyring))
+	}
 	issuer, err := jwtissuer.New(cfg.IssuerURL, signingKey, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("build issuer: %w", err)
 	}
 
-	if controlPlane || cfg.UserInfoKeyring != nil {
+	if cfg.UserInfoKeyring != nil {
 		if err := mgr.GetFieldIndexer().IndexField(context.Background(), &agentsv1alpha1.Sandbox{}, sandboxUIDIndex, indexSandboxUID); err != nil {
 			return nil, fmt.Errorf("index Sandbox UID: %w", err)
 		}
@@ -217,6 +238,9 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 
 	if controlPlane || cfg.UserInfoKeyring != nil {
 		objects := []client.Object{&securityv1alpha1.AgentIdentity{}}
+		if controlPlane {
+			objects = append(objects, issuingPodMetadata())
+		}
 		if cfg.UserInfoKeyring != nil {
 			objects = append(objects, &securityv1alpha1.AgentRole{}, &securityv1alpha1.AgentAuthenticationConfig{})
 		}
@@ -259,10 +283,9 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		if !roots.AppendCertsFromPEM(ca) {
 			return nil, errors.New("control plane client CA contains no PEM certificates")
 		}
-		mux := http.NewServeMux()
-		mux.Handle(identityapi.IssueAgentTokenPath, issueAgentTokenHandler(mgr.GetClient(), issuer))
+		controlPlaneHandler := agentTokenHandler{client: mgr.GetClient(), issuer: issuer, audience: cfg.AdminServiceAccountAudience, admins: admins}
 		closeControlPlane, err = addIssuerListener(mgr, cfg.ControlPlaneBindAddress, cfg.ControlPlaneTLSCertFile,
-			cfg.ControlPlaneTLSKeyFile, mux, roots)
+			cfg.ControlPlaneTLSKeyFile, controlPlaneHandler, roots)
 		if err != nil {
 			return nil, fmt.Errorf("configure control plane issuer: %w", err)
 		}

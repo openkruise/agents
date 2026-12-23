@@ -27,6 +27,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/issuerclient"
+	"github.com/openkruise/agents/pkg/sandboxid"
 	agentsruntime "github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/proto/envd/process"
 )
@@ -49,12 +50,22 @@ func (p *agentTokenProvider) IssueToken(ctx context.Context, sbx *agentsv1alpha1
 		return p.fallback.IssueToken(ctx, sbx, opts)
 	}
 	resp, err := p.issuer.Issue(ctx, identityapi.IssueAgentTokenRequest{
-		Namespace: sbx.Namespace, SandboxName: sbx.Name, SandboxUID: string(sbx.UID),
-	})
+		TokenType: identityapi.AgentTokenType,
+		Agent: identityapi.AgentReference{
+			Namespace: sbx.Namespace, AgentName: sbx.Annotations[AnnotationAgentName],
+		},
+		Sandbox: identityapi.SandboxReference{
+			PodNamespace: sbx.Namespace, PodName: agentsv1alpha1.PodNameFor(sbx),
+			SandboxID: sandboxid.Resolve(sbx), SandboxName: sbx.Name, SandboxUID: string(sbx.UID),
+		},
+	}, string(sbx.Status.PodInfo.PodUID), opts.renewAgentToken)
 	if err != nil {
 		return nil, err
 	}
-	return &TokenResponse{AccessToken: string(resp.AgentToken), AccessTokenExpiration: resp.ExpiresAt.UTC().Format(time.RFC3339), RequestID: resp.RequestID}, nil
+	return &TokenResponse{
+		RequestID: resp.RequestID, AccessToken: string(resp.AccessToken), SandboxClientID: resp.SandboxClientID,
+		AccessTokenExpiration: resp.AccessTokenExpiration.UTC().Format(time.RFC3339),
+	}, nil
 }
 
 const trustedTokenParent = `

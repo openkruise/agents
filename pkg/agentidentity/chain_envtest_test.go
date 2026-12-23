@@ -17,6 +17,7 @@ limitations under the License.
 package agentidentity
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -45,6 +46,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	testrequire "github.com/stretchr/testify/require"
+	authv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -62,7 +64,6 @@ import (
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	agenttoken "github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 	"github.com/openkruise/agents/pkg/identity/oidc"
@@ -446,18 +447,55 @@ func TestIdentityChainAgainstARealAPIServer(t *testing.T) {
 	})
 }
 
+const (
+	chainAdminNamespace = "default"
+	chainAdminAccount   = "agent-sandbox-controller"
+	chainAdminAudience  = "agent-identity-provider"
+)
+
 func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, namespace, agent string) {
 	t.Helper()
-	makeSandbox := func(name string, paused bool) *agentsv1alpha1.Sandbox {
-		sandbox := &agentsv1alpha1.Sandbox{
-			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, Annotations: map[string]string{agenttoken.AnnotationAgentName: agent}},
-			Spec:       agentsv1alpha1.SandboxSpec{Paused: paused},
-		}
-		testrequire.NoError(t, c.client.Create(ctx, sandbox))
-		return sandbox
+	makeAccount := func(ns, name string) *corev1.ServiceAccount {
+		sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+		testrequire.NoError(t, c.client.Create(ctx, sa))
+		return sa
 	}
-	first, second, paused := makeSandbox("original", false), makeSandbox("clone", false), makeSandbox("paused", true)
-	testrequire.NotEqual(t, first.UID, second.UID)
+	makePod := func(name string, sa *corev1.ServiceAccount, owners ...metav1.OwnerReference) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sa.Namespace, Name: name, OwnerReferences: owners},
+			Spec: corev1.PodSpec{
+				ServiceAccountName: sa.Name,
+				Containers:         []corev1.Container{{Name: "workload", Image: "example.invalid/workload"}},
+			},
+		}
+		testrequire.NoError(t, c.client.Create(ctx, pod))
+		return pod
+	}
+	mintBearer := func(sa *corev1.ServiceAccount, pod *corev1.Pod, audience string) string {
+		token := &authv1.TokenRequest{Spec: authv1.TokenRequestSpec{Audiences: []string{audience}, ExpirationSeconds: ptr.To(int64(600))}}
+		if pod != nil {
+			token.Spec.BoundObjectRef = &authv1.BoundObjectReference{APIVersion: "v1", Kind: "Pod", Name: pod.Name, UID: pod.UID}
+		}
+		testrequire.NoError(t, c.client.SubResource("token").Create(ctx, sa, token))
+		testrequire.NotEmpty(t, token.Status.Token)
+		return token.Status.Token
+	}
+	adminSA := makeAccount(chainAdminNamespace, chainAdminAccount)
+	adminPod := makePod(chainAdminAccount, adminSA)
+	admin := mintBearer(adminSA, adminPod, chainAdminAudience)
+	otherAudience := mintBearer(adminSA, adminPod, "other-audience")
+	unbound := mintBearer(adminSA, nil, chainAdminAudience)
+	workloadSA := makeAccount(namespace, "ordinary")
+
+	owner := metav1.OwnerReference{APIVersion: agentsv1alpha1.GroupVersion.String(), Kind: "Sandbox", Name: "original", UID: "original-sandbox-uid", Controller: ptr.To(true)}
+	// The fixture deliberately creates no Sandbox CR, and no kubelet makes the Pod Ready.
+	first := makePod("original-pod", workloadSA, owner)
+	ordinary := mintBearer(workloadSA, first, chainAdminAudience)
+	request := identityapi.IssueAgentTokenRequest{
+		TokenType: identityapi.AgentTokenType,
+		Agent:     identityapi.AgentReference{Namespace: namespace, AgentName: agent},
+		Sandbox:   identityapi.SandboxReference{PodNamespace: namespace, PodName: first.Name, SandboxID: "sbx-original", SandboxName: owner.Name, SandboxUID: string(owner.UID)},
+	}
 
 	mtlsClient := func(cert tls.Certificate) *http.Client {
 		transport := c.trusting.Transport.(*http.Transport).Clone()
@@ -467,26 +505,29 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 		t.Cleanup(transport.CloseIdleConnections)
 		return &http.Client{Transport: transport, Timeout: c.trusting.Timeout}
 	}
-	post := func(ctx context.Context, hc *http.Client, origin string, sandbox *agentsv1alpha1.Sandbox, uid types.UID) (*http.Response, error) {
+	post := func(ctx context.Context, hc *http.Client, origin, action, bearer string, payload any) (*http.Response, error) {
 		t.Helper()
-		body, err := json.Marshal(identityapi.IssueAgentTokenRequest{
-			Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(uid),
-		})
-		testrequire.NoError(t, err)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+identityapi.IssueAgentTokenPath, strings.NewReader(string(body)))
-		testrequire.NoError(t, err)
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+identityapi.AgentTokenPath, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(identityapi.ActionHeader, action)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
 		return hc.Do(req)
 	}
-	check := func(resp *http.Response, status int) {
-		t.Helper()
-		testrequire.NoError(t, resp.Body.Close())
-		testrequire.Equal(t, status, resp.StatusCode)
-	}
-	poll := func(hc *http.Client, sandbox *agentsv1alpha1.Sandbox, status int, issued *identityapi.IssueAgentTokenResponse) {
+	manager := mtlsClient(c.clientCert(t, controlPlaneURI+"sandbox-manager"))
+	controller := mtlsClient(c.clientCert(t, controlPlaneURI+"agent-sandbox-controller"))
+	issue := func(hc *http.Client) (issued identityapi.IssueAgentTokenResponse) {
 		t.Helper()
 		testrequire.NoError(t, wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
-			resp, err := post(ctx, hc, c.controlPlaneURL, sandbox, sandbox.UID)
+			resp, err := post(ctx, hc, c.controlPlaneURL, identityapi.GetIdentityTokenAction, admin, request)
 			if err != nil {
 				return false, err
 			}
@@ -494,50 +535,99 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 			if resp.StatusCode == http.StatusServiceUnavailable {
 				return false, nil
 			}
-			testrequire.Equal(t, status, resp.StatusCode)
-			if issued != nil {
-				testrequire.NoError(t, json.NewDecoder(resp.Body).Decode(issued))
-				testrequire.NotEmpty(t, issued.RequestID)
-				testrequire.Equal(t, resp.Header.Get("X-Request-ID"), issued.RequestID)
-			}
+			testrequire.Equal(t, http.StatusOK, resp.StatusCode)
+			testrequire.NoError(t, json.NewDecoder(resp.Body).Decode(&issued))
+			testrequire.NotEmpty(t, issued.RequestID)
+			testrequire.Equal(t, resp.Header.Get("X-Request-ID"), issued.RequestID)
 			return true, nil
 		}))
+		return issued
 	}
-	manager := mtlsClient(c.clientCert(t, controlPlaneURI+"sandbox-manager"))
-	controller := mtlsClient(c.clientCert(t, controlPlaneURI+"agent-sandbox-controller"))
-	for _, pair := range []struct {
-		client  *http.Client
-		sandbox *agentsv1alpha1.Sandbox
-	}{{manager, first}, {controller, second}} {
-		var issued identityapi.IssueAgentTokenResponse
-		poll(pair.client, pair.sandbox, http.StatusOK, &issued)
-		claims, err := c.issuer.VerifyAgentToken(string(issued.AgentToken))
-		testrequire.NoError(t, err)
-		testrequire.Equal(t, namespace, claims.Namespace)
-		testrequire.Equal(t, agent, claims.AgentIdentityName)
-		testrequire.Equal(t, string(pair.sandbox.UID), claims.SandboxUID)
+	issued, independent := issue(controller), issue(manager)
+	claims, err := c.issuer.VerifyAgentToken(string(issued.AccessToken))
+	testrequire.NoError(t, err)
+	testrequire.Equal(t, namespace, claims.Namespace)
+	testrequire.Equal(t, agent, claims.AgentIdentityName)
+	testrequire.Equal(t, string(owner.UID), claims.SandboxUID)
+	testrequire.Equal(t, "spiffe://agentidentity.openkruise.io/ns/"+namespace+"/agent/"+agent+"/sandbox/"+owner.Name, claims.Subject)
+	testrequire.NotEqual(t, independent.SandboxClientID, issued.SandboxClientID)
+
+	refresh := identityapi.RefreshAgentTokenRequest{AccessToken: issued.AccessToken, RefreshToken: issued.RefreshToken}
+	response, err := post(ctx, controller, c.controlPlaneURL, identityapi.RefreshTokenAction, admin, refresh)
+	testrequire.NoError(t, err)
+	testrequire.Equal(t, http.StatusOK, response.StatusCode)
+	var renewed identityapi.IssueAgentTokenResponse
+	decodeErr := json.NewDecoder(response.Body).Decode(&renewed)
+	testrequire.NoError(t, response.Body.Close())
+	testrequire.NoError(t, decodeErr)
+	testrequire.Equal(t, issued.SandboxClientID, renewed.SandboxClientID)
+	testrequire.True(t, renewed.AccessToken != issued.AccessToken)
+	_, err = c.issuer.VerifyAgentToken(string(renewed.AccessToken))
+	testrequire.NoError(t, err)
+
+	wrongUID, wrongName := request, request
+	wrongUID.Sandbox.SandboxUID = "another-uid"
+	wrongName.Sandbox.SandboxName = "another-sandbox"
+	_, untrustedCert := localClientCA(t)
+	for _, tc := range []struct {
+		name, bearer, action string
+		hc                   *http.Client
+		body                 any
+		status               int
+	}{
+		{"no client certificate", admin, identityapi.GetIdentityTokenAction, c.trusting, request, 0},
+		{"untrusted client certificate", admin, identityapi.GetIdentityTokenAction, mtlsClient(untrustedCert(t, controlPlaneURI+"sandbox-manager")), request, 0},
+		{"wrong client certificate identity", admin, identityapi.GetIdentityTokenAction, mtlsClient(c.clientCert(t, controlPlaneURI+"other")), request, http.StatusForbidden},
+		{"no bearer", "", identityapi.GetIdentityTokenAction, controller, request, http.StatusUnauthorized},
+		{"wrong audience", otherAudience, identityapi.GetIdentityTokenAction, controller, request, http.StatusUnauthorized},
+		{"unbound service account", unbound, identityapi.GetIdentityTokenAction, controller, request, http.StatusUnauthorized},
+		{"ordinary service account", ordinary, identityapi.GetIdentityTokenAction, controller, request, http.StatusForbidden},
+		{"wrong owner UID", admin, identityapi.GetIdentityTokenAction, controller, wrongUID, http.StatusPreconditionFailed},
+		{"wrong owner name", admin, identityapi.GetIdentityTokenAction, controller, wrongName, http.StatusPreconditionFailed},
+		{"mismatched refresh pair", admin, identityapi.RefreshTokenAction, controller, identityapi.RefreshAgentTokenRequest{AccessToken: issued.AccessToken, RefreshToken: independent.RefreshToken}, http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := post(ctx, tc.hc, c.controlPlaneURL, tc.action, tc.bearer, tc.body)
+			if tc.status == 0 {
+				testrequire.Nil(t, resp)
+				testrequire.Error(t, err)
+				return
+			}
+			testrequire.NoError(t, err)
+			defer func() { testrequire.NoError(t, resp.Body.Close()) }()
+			testrequire.Equal(t, tc.status, resp.StatusCode)
+			var failure identityapi.AgentTokenErrorResponse
+			testrequire.NoError(t, json.NewDecoder(resp.Body).Decode(&failure))
+			testrequire.NotEmpty(t, failure.Code)
+			testrequire.NotEmpty(t, failure.RequestID)
+			testrequire.Equal(t, resp.Header.Get("X-Request-ID"), failure.RequestID)
+		})
 	}
 
-	resp, err := post(ctx, c.trusting, c.controlPlaneURL, first, first.UID)
-	testrequire.Error(t, err)
-	testrequire.Nil(t, resp)
-	_, untrustedCert := localClientCA(t)
-	resp, err = post(ctx, mtlsClient(untrustedCert(t, controlPlaneURI+"sandbox-manager")), c.controlPlaneURL, first, first.UID)
-	testrequire.Error(t, err)
-	testrequire.Nil(t, resp)
-	resp, err = post(ctx, mtlsClient(c.clientCert(t, controlPlaneURI+"other")), c.controlPlaneURL, first, first.UID)
+	testrequire.NoError(t, c.client.Delete(ctx, first, client.GracePeriodSeconds(0)))
+	replacement := makePod(first.Name, workloadSA, owner)
+	testrequire.NotEqual(t, first.UID, replacement.UID)
+	testrequire.NoError(t, wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		resp, err := post(ctx, controller, c.controlPlaneURL, identityapi.RefreshTokenAction, admin, refresh)
+		if err != nil {
+			return false, err
+		}
+		defer func() { testrequire.NoError(t, resp.Body.Close()) }()
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusServiceUnavailable {
+			return false, nil
+		}
+		testrequire.Equal(t, http.StatusPreconditionFailed, resp.StatusCode)
+		return true, nil
+	}))
+
+	resp, err := post(ctx, c.trusting, c.issuerURL, identityapi.GetIdentityTokenAction, "", request)
 	testrequire.NoError(t, err)
-	check(resp, http.StatusForbidden)
-	resp, err = post(ctx, manager, c.controlPlaneURL, second, first.UID)
-	testrequire.NoError(t, err)
-	check(resp, http.StatusPreconditionFailed)
-	poll(manager, paused, http.StatusPreconditionFailed, nil)
-	resp, err = post(ctx, c.trusting, c.issuerURL, first, first.UID)
-	testrequire.NoError(t, err)
-	check(resp, http.StatusNotFound)
+	testrequire.NoError(t, resp.Body.Close())
+	testrequire.Equal(t, http.StatusNotFound, resp.StatusCode)
 	resp, err = manager.Get(c.controlPlaneURL + jwtissuer.DiscoveryPath)
 	testrequire.NoError(t, err)
-	check(resp, http.StatusNotFound)
+	testrequire.NoError(t, resp.Body.Close())
+	testrequire.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
 
 // startChain boots the API server, installs the CRDs, and starts a manager
@@ -598,15 +688,18 @@ func startChain(t *testing.T, ctx context.Context) *chain {
 	}
 
 	issuer, err := AddIssuer(mgr, IssuerConfig{
-		IssuerURL:                issuerURL,
-		SigningKeyFile:           signingKeyFile,
-		TLSCertFile:              certFile,
-		TLSKeyFile:               keyFile,
-		BindAddress:              fmt.Sprintf("127.0.0.1:%d", port),
-		ControlPlaneBindAddress:  controlAddress,
-		ControlPlaneTLSCertFile:  certFile,
-		ControlPlaneTLSKeyFile:   keyFile,
-		ControlPlaneClientCAFile: caFile,
+		IssuerURL:                   issuerURL,
+		SigningKeyFile:              signingKeyFile,
+		TLSCertFile:                 certFile,
+		TLSKeyFile:                  keyFile,
+		BindAddress:                 fmt.Sprintf("127.0.0.1:%d", port),
+		ControlPlaneBindAddress:     controlAddress,
+		ControlPlaneTLSCertFile:     certFile,
+		ControlPlaneTLSKeyFile:      keyFile,
+		ControlPlaneClientCAFile:    caFile,
+		AdminServiceAccountAudience: chainAdminAudience,
+		AdminServiceAccounts:        []string{chainAdminNamespace + "/" + chainAdminAccount},
+		AgentEnvKeyring:             userInfoKeyringForTest(t),
 	})
 	if err != nil {
 		t.Fatalf("add the issuer: %v", err)

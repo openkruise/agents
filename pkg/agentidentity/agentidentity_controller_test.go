@@ -578,6 +578,7 @@ func newTestManager(t *testing.T) ctrl.Manager {
 		mapper.Add(securityv1alpha1.GroupVersion.WithKind(kind), apiMeta.RESTScopeNamespace)
 	}
 	mapper.Add(agentsv1alpha1.GroupVersion.WithKind("Sandbox"), apiMeta.RESTScopeNamespace)
+	mapper.Add(issuingPodMetadata().GroupVersionKind(), apiMeta.RESTScopeNamespace)
 	return newTestManagerWithMapper(t, mapper)
 }
 

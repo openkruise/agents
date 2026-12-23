@@ -627,6 +627,9 @@ func TestAddIssuerFailsOnAnOccupiedPort(t *testing.T) {
 		require(t, unoccupied.Close())
 		cfg.ControlPlaneTLSCertFile, cfg.ControlPlaneTLSKeyFile = certFile, keyFile
 		cfg.ControlPlaneClientCAFile = certFile
+		cfg.AgentEnvKeyring = userInfoKeyringForTest(t)
+		cfg.AdminServiceAccountAudience = "agent-identity-provider"
+		cfg.AdminServiceAccounts = []string{"sandbox-system/agent-sandbox-controller"}
 		checkOccupied(t, cfg)
 		rebound, err := net.Listen("tcp", cfg.ControlPlaneBindAddress)
 		if err != nil {

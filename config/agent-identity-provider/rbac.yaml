@@ -12,6 +12,14 @@ metadata:
     component: agent-identity-provider
     app.kubernetes.io/name: agent-identity-provider
 rules:
+  # Agent Token issuance watches only Pod metadata, and authenticates via TokenReview.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  # Sandbox permissions remain for Principal Token exchange and delegation.
   - apiGroups: ["agents.kruise.io"]
     resources: ["sandboxes"]
     verbs: ["get", "list", "watch"]
