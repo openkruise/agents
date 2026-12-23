@@ -339,6 +339,30 @@ func (r *ReclaimControl) recordAdoptionBinding(receiver *agentsv1alpha1.Sandbox,
 	r.recorder.Eventf(receiver, corev1.EventTypeNormal, reason, "%s", message)
 }
 
+// checkAdoptedPodForResume verifies the binding and handles waiting or falling
+// back before the caller completes the resume.
+func (r *ReclaimControl) checkAdoptedPodForResume(ctx context.Context, args EnsureFuncArgs, resumed *metav1.Condition) (bool, error) {
+	pod := args.Pod
+	if pod == nil || pod.UID != args.Box.Status.PodInfo.PodUID || pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != args.NewStatus.UpdateRevision {
+		r.fallbackToColdStart(args, "adopted Pod or its revision changed during resume")
+		return false, nil
+	}
+	if resumed.Status != metav1.ConditionFalse {
+		return true, nil
+	}
+	// Check the actual probes for both fresh and recovered transfers.
+	if canceled, err := r.cancelIncompatibleTransfer(ctx, args, pod); err != nil || canceled {
+		return false, err
+	}
+	if deadline := ReclaimReadyDeadline(pod, resumed); !deadline.IsZero() {
+		if !time.Now().Before(deadline) {
+			r.fallbackToColdStart(args, fmt.Sprintf("adopted Pod %s was not ready within %s of binding", pod.Name, reclaimPodReadyTimeout))
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
 // ReclaimReadyDeadline returns the persisted binding's deadline only while
 // the adopted Pod is waiting for readiness. A ready Pod always wins.
 func ReclaimReadyDeadline(pod *corev1.Pod, resumed *metav1.Condition) time.Time {

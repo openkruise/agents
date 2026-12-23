@@ -430,22 +430,9 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 		return nil
 	}
 
-	if adopted && (pod == nil || pod.UID != box.Status.PodInfo.PodUID || pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != newStatus.UpdateRevision) {
-		r.reclaimControl.fallbackToColdStart(args, "adopted Pod or its revision changed during resume")
-		return nil
-	}
-	// Matching Sandbox specs do not guarantee the Pod started with the
-	// requested probes. Check the transferred Pod on both delivery paths.
-	pendingAdoption := adopted && resumed.Status == metav1.ConditionFalse
-	if pendingAdoption {
-		if canceled, err := r.reclaimControl.cancelIncompatibleTransfer(ctx, args, pod); err != nil || canceled {
+	if adopted {
+		if canResume, err := r.reclaimControl.checkAdoptedPodForResume(ctx, args, resumed); err != nil || !canResume {
 			return err
-		}
-		if deadline := ReclaimReadyDeadline(pod, resumed); !deadline.IsZero() {
-			if !time.Now().Before(deadline) {
-				r.reclaimControl.fallbackToColdStart(args, fmt.Sprintf("adopted Pod %s was not ready within %s of binding", pod.Name, reclaimPodReadyTimeout))
-			}
-			return nil
 		}
 	}
 	if pod == nil {
@@ -461,7 +448,7 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 	if pod.Status.Phase != corev1.PodRunning || !isContainersConsistent(ctx, pod, box) {
 		return nil
 	}
-	if pendingAdoption {
+	if adopted && resumed.Status == metav1.ConditionFalse {
 		// Commit the count with Resumed=True once per successful handoff.
 		newStatus.ReclaimCount++
 	}
