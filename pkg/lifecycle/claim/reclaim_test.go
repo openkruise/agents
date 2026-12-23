@@ -173,6 +173,12 @@ func TestCheckReclaimCandidate(t *testing.T) {
 		{"not available", ReclaimRejectNotAvailable, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			donor.Status.Conditions = nil
 		}},
+		{"pool ownership restored before recycle completes", ReclaimRejectNotAvailable, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
+			donor.Status.Phase = v1alpha1.SandboxRecycling
+		}},
+		{"ready after recycle", ReclaimRejectNotAvailable, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
+			donor.Status.RecycledCount = 1
+		}},
 		{"orphaned pool member", ReclaimRejectNotAvailable, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			donor.OwnerReferences = nil
 		}},
@@ -206,7 +212,7 @@ func TestCheckReclaimCandidate(t *testing.T) {
 			opts := ReclaimPickOptions{Receiver: receiver}
 			tt.change(donor, pod)
 			cli := reclaimTestClient(t, donor, pod)
-			reason, err := opts.checkCandidate(t.Context(), cli, donor)
+			reason, err := opts.candidateRejectReason(t.Context(), cli, donor)
 			require.NoError(t, err)
 			require.Equal(t, tt.reason, reason)
 			picked, err := PickForReclaim(t.Context(), opts, &sync.Map{}, cli)

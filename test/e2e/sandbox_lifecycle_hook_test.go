@@ -268,7 +268,8 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 
 	DescribeTable("Reclaim runs postResume on the delivered Pod", func(changeReceiverImage bool) {
 		const marker = "/tmp/reclaim-post-resume"
-		sandbox := newHookSandbox("", "echo reclaim-ready > "+marker)
+		// PostResume runs through envd after /init has restored the claim's envVars.
+		sandbox := newHookSandbox("", `echo "$RECLAIM_MESSAGE" > `+marker)
 		pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
 		sandboxUID := sandbox.UID
 		donor, donorPod := waitForReclaimDonor(ctx, pool, "")
@@ -281,6 +282,7 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 		sandbox.Spec.Paused = false
 		Expect(updateSandboxSpec(ctx, sandbox)).To(Succeed())
 		adopted := waitForBoundSandboxPod(ctx, sandbox)
+		expectReclaimMetadata(sandbox, adopted)
 		Expect(sandbox.Spec.Template.Spec.Containers[0].Image).To(Equal(donor.Spec.Template.Spec.Containers[0].Image))
 		var original corev1.ContainerStatus
 		Expect(donorPod.Status.ContainerStatuses).To(ContainElement(HaveField("Name", "test-container"), &original))

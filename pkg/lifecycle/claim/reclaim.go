@@ -96,7 +96,7 @@ func PickForReclaim(ctx context.Context, opts ReclaimPickOptions, pickCache *syn
 		if donor.Name == receiver.Name {
 			continue
 		}
-		reason, err := opts.checkCandidate(ctx, cli, donor)
+		reason, err := opts.candidateRejectReason(ctx, cli, donor)
 		if err != nil {
 			return nil, err
 		}
@@ -122,7 +122,7 @@ func PickForReclaim(ctx context.Context, opts ReclaimPickOptions, pickCache *syn
 	if err := cli.Get(ctx, podKey, pod); err != nil {
 		return nil, fmt.Errorf("failed to read selected donor pod %s: %w", podKey, err)
 	}
-	if opts.PodRejection(picked, pod) != "" {
+	if opts.PodRejectReason(picked, pod) != "" {
 		return nil, fmt.Errorf("%w: donor pod %s changed", ErrNoReclaimCandidate, podKey)
 	}
 	result := &ReclaimPickResult{Donor: picked, Pod: pod}
@@ -162,8 +162,8 @@ func UnlockReclaimDonor(ctx context.Context, cli client.Client, donor *v1alpha1.
 	return err == nil, nil
 }
 
-// checkCandidate skips ineligible donors and propagates API failures for retry.
-func (opts ReclaimPickOptions) checkCandidate(ctx context.Context, cli client.Client, donor *v1alpha1.Sandbox) (string, error) {
+// candidateRejectReason checks a pool member and its Pod before selection.
+func (opts ReclaimPickOptions) candidateRejectReason(ctx context.Context, cli client.Client, donor *v1alpha1.Sandbox) (string, error) {
 	// The ordinary pre-check filters locked donors and incomplete cache entries.
 	if err := preCheckCandidate(donor, nil); err != nil {
 		if donor.Annotations[v1alpha1.AnnotationLock] != "" {
@@ -171,7 +171,7 @@ func (opts ReclaimPickOptions) checkCandidate(ctx context.Context, cli client.Cl
 		}
 		return ReclaimRejectPrecheckFailed, nil
 	}
-	if reason, err := opts.CheckDonor(ctx, cli, donor); err != nil || reason != "" {
+	if reason, err := opts.DonorRejectReason(ctx, cli, donor); err != nil || reason != "" {
 		return reason, err
 	}
 
@@ -183,15 +183,22 @@ func (opts ReclaimPickOptions) checkCandidate(ctx context.Context, cli client.Cl
 		}
 		return "", fmt.Errorf("failed to read donor pod %s: %w", podKey, err)
 	}
-	return opts.PodRejection(donor, pod), nil
+	return opts.PodRejectReason(donor, pod), nil
 }
 
-// CheckDonor checks initial selection and saved transfers. The caller checks
-// the lock since a retry may already hold it.
-func (opts ReclaimPickOptions) CheckDonor(ctx context.Context, cli client.Client, donor *v1alpha1.Sandbox) (string, error) {
+// DonorRejectReason returns "" for an eligible donor, a ReclaimReject* reason
+// to skip it, or an error to retry. The caller checks the lock because a
+// resumed transfer may already hold it.
+func (opts ReclaimPickOptions) DonorRejectReason(ctx context.Context, cli client.Client, donor *v1alpha1.Sandbox) (string, error) {
 	receiver := opts.Receiver
 	if donor.Labels[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True {
 		return ReclaimRejectClaimed, nil
+	}
+	// Recycle restores pool ownership before it increments RecycledCount.
+	// TODO: Allow recycled donors once Recycle clears the previous claim's
+	// labels and annotations from both the Pod and its template.
+	if donor.Status.Phase == v1alpha1.SandboxRecycling || donor.Status.RecycledCount > 0 {
+		return ReclaimRejectNotAvailable, nil
 	}
 	if state, _ := utils.GetSandboxState(donor); state != sandboxstate.Available {
 		return ReclaimRejectNotAvailable, nil
@@ -217,12 +224,12 @@ func (opts ReclaimPickOptions) CheckDonor(ctx context.Context, cli client.Client
 	// Probes are outside the Pod template hash. Only changes need a node
 	// that can apply the receiver's probes to an existing Pod.
 	if !apiequality.Semantic.DeepEqual(donor.Spec.Probes, receiver.Spec.Probes) {
-		return opts.checkProbeUpdates(ctx, cli, donor.Status.NodeName)
+		return opts.probeUpdatesRejectReason(ctx, cli, donor.Status.NodeName)
 	}
 	return "", nil
 }
 
-func (opts ReclaimPickOptions) checkProbeUpdates(ctx context.Context, cli client.Client, nodeName string) (string, error) {
+func (opts ReclaimPickOptions) probeUpdatesRejectReason(ctx context.Context, cli client.Client, nodeName string) (string, error) {
 	if err := checkCandidateProbeUpdates(ctx, nodeName, opts.ProbeUpdatesEnabled, cli); err != nil {
 		// A missing node disqualifies the donor. Other read failures must
 		// keep any saved transfer intact for retry.
@@ -235,20 +242,21 @@ func (opts ReclaimPickOptions) checkProbeUpdates(ctx context.Context, cli client
 	return "", nil
 }
 
-// CheckTransferredPod rechecks compatibility after ownership has moved.
-// Readiness at this point is handled by the normal resume path.
-func (opts ReclaimPickOptions) CheckTransferredPod(ctx context.Context, cli client.Client, pod *corev1.Pod, probesMatch bool) (string, error) {
+// TransferredPodRejectReason returns "" for a compatible Pod, a ReclaimReject*
+// reason for cold fallback, or an error to retry. Resume handles readiness.
+func (opts ReclaimPickOptions) TransferredPodRejectReason(ctx context.Context, cli client.Client, pod *corev1.Pod, probesMatch bool) (string, error) {
 	if utils.SandboxHasPVCVolumes(opts.Receiver) {
 		return ReclaimRejectPVCVolumes, nil
 	}
-	if reason := opts.podSpecRejection(pod); reason != "" || probesMatch {
+	if reason := opts.podSpecRejectReason(pod); reason != "" || probesMatch {
 		return reason, nil
 	}
-	return opts.checkProbeUpdates(ctx, cli, pod.Spec.NodeName)
+	return opts.probeUpdatesRejectReason(ctx, cli, pod.Spec.NodeName)
 }
 
-// PodRejection is shared by selection, the final read and transfer recovery.
-func (opts ReclaimPickOptions) PodRejection(donor *v1alpha1.Sandbox, pod *corev1.Pod) string {
+// PodRejectReason returns "" for an eligible donor Pod or a ReclaimReject*
+// reason to skip it during selection, the final read or recovery.
+func (opts ReclaimPickOptions) PodRejectReason(donor *v1alpha1.Sandbox, pod *corev1.Pod) string {
 	if !utils.IsPodOwnedBySandbox(pod, donor) || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
 		return ReclaimRejectNotRunning
 	}
@@ -264,10 +272,10 @@ func (opts ReclaimPickOptions) PodRejection(donor *v1alpha1.Sandbox, pod *corev1
 	if donor.Spec.Template == nil || donor.Status.ObservedGeneration != donor.Generation || hash != donor.Status.UpdateRevision {
 		return ReclaimRejectRevisionMismatch
 	}
-	return opts.podSpecRejection(pod)
+	return opts.podSpecRejectReason(pod)
 }
 
-func (opts ReclaimPickOptions) podSpecRejection(pod *corev1.Pod) string {
+func (opts ReclaimPickOptions) podSpecRejectReason(pod *corev1.Pod) string {
 	// A Pod may have acquired a PVC during admission, independently of the donor template.
 	if utils.PodVolumesHavePVC(pod.Spec.Volumes) {
 		return ReclaimRejectPVCVolumes

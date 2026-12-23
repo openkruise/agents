@@ -44,6 +44,10 @@ type EnsureFuncArgs struct {
 	NewStatus *agentsv1alpha1.SandboxStatus
 	// Reclaim carries the locked donor and transferred Pod only within this reconcile.
 	Reclaim *claimengine.ReclaimPickResult
+	// Reuse the marker lookup during recovery, including a missing or replaced Pod.
+	checkedMarker string
+	markerPod     *corev1.Pod
+	claimKeys     *agentsv1alpha1.UpdatedMetadataInClaim
 }
 
 type SandboxControl interface {

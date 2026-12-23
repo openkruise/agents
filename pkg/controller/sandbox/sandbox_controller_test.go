@@ -1144,13 +1144,24 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			box := pausedReclaimSandbox()
+			box.Generation = 1
 			box.Finalizers = []string{core.SandboxFinalizer}
 			box.Spec.ShutdownTime = ptr.To(metav1.NewTime(time.Now().Add(time.Hour)))
 			_, donor, pod := testutils.NewReclaimHandoff()
 			donor.Spec.Runtimes = nil
 			box.Spec.Template.Spec.Containers[0].Image = "busybox:old"
+			box.Labels["team"] = "alpha"
+			box.Spec.Template.Labels = map[string]string{"team": "alpha"}
+			box.Spec.Template.Annotations = map[string]string{"note": "from-claim"}
 			_, immutable := revision.HashPodTemplate(box.Spec.Template)
-			box.Annotations = map[string]string{agentsv1alpha1.SandboxHashImmutablePart: immutable}
+			runtimeURL, inits := testutils.NewInitRecorder(t, nil)
+			box.Annotations = map[string]string{
+				agentsv1alpha1.SandboxHashImmutablePart:         immutable,
+				agentsv1alpha1.AnnotationRuntimeURL:             runtimeURL,
+				agentsv1alpha1.AnnotationInitRuntimeRequest:     `{"envVars":{"CLAIM_ENV":"from-claim"}}`,
+				agentsv1alpha1.AnnotationUpdatedMetadataInClaim: `{"labels":["team"],"annotations":["note"]}`,
+				"note": "from-claim",
+			}
 			t.Cleanup(func() { core.ResourceVersionExpectations.Delete(pod) })
 			if tt.marked {
 				box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] = `{"donorName":"donor","donorUID":"donor-uid","podName":"warm-pod","podUID":"pod-uid"}`
@@ -1200,17 +1211,19 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 				}
 			}
 			// The two informers can observe the transfer in either order.
-			stale := false
+			var stale client.Object
+			podReads := 0
 			funcs.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if stale {
-					if sb, ok := obj.(*agentsv1alpha1.Sandbox); ok && tt.failAt == 1 && key == req.NamespacedName {
-						box.DeepCopyInto(sb)
-						return nil
-					}
-					if cached, ok := obj.(*corev1.Pod); ok && tt.failAt != 1 && key.Name == pod.Name {
-						pod.DeepCopyInto(cached)
-						return nil
-					}
+				if key.Name == pod.Name {
+					podReads++
+				}
+				if sb, ok := obj.(*agentsv1alpha1.Sandbox); ok && stale == box && key == req.NamespacedName {
+					box.DeepCopyInto(sb)
+					return nil
+				}
+				if cached, ok := obj.(*corev1.Pod); ok && stale == pod && key.Name == pod.Name {
+					pod.DeepCopyInto(cached)
+					return nil
 				}
 				if first && len(writes) > 0 && (key.Name == donor.Name || key.Name == pod.Name) {
 					return fmt.Errorf("cache has not observed transfer of %s", key)
@@ -1218,17 +1231,22 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 				return c.Get(ctx, key, obj, opts...)
 			}
 			r := newReclaimReconciler(t, box, funcs, donor, pod)
-			waitForCache := func() {
+			waitForCache := func(lagging client.Object) {
 				t.Helper()
-				stale = true
+				stale = lagging
 				result, err := r.Reconcile(ctx, req)
-				stale = false
+				stale = nil
 				require.NoError(t, err)
 				require.Positive(t, result.RequeueAfter)
 				require.LessOrEqual(t, result.RequeueAfter, expectations.ExpectationTimeout)
 			}
 			result, err := r.Reconcile(ctx, req)
 			first = false
+			if tt.marked {
+				require.Equal(t, 1, podReads, "reuse the Pod read for the saved selection")
+			} else {
+				require.Equal(t, 2, podReads, "only the candidate scan and final check read the Pod")
+			}
 			if tt.failAt == 0 {
 				require.NotEmpty(t, writes)
 				require.Equal(t, pod.UID, writes[0].Status.PodInfo.PodUID)
@@ -1260,11 +1278,26 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 				if tt.failAt == 1 {
 					require.Equal(t, []string{"Locked Reclaim donor", "Transferred Reclaim Pod ownership"}, steps)
 					require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(donor), donor))
+					waitForCache(box)
+
+					// The receiver cache has caught up, but only the marker names the Pod.
+					require.NoError(t, r.Get(ctx, req.NamespacedName, box))
+					require.Empty(t, box.Status.PodInfo.Name)
+					require.NotEmpty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+					if !tt.marked {
+						// Model the generation bump from the receiver template patch.
+						box.Generation++
+						require.NoError(t, r.Update(ctx, box))
+					}
 				}
-				waitForCache()
+				waitForCache(pod)
 				// A retry can need separate passes for binding, resume and initialization.
-				for range 3 {
+				for step := range 3 {
+					podReads = 0
 					reconcileAndRead(t, ctx, r, box)
+					if tt.failAt == 1 && step == 0 {
+						require.Equal(t, 1, podReads, "reuse the marker Pod checked at the gate")
+					}
 					if sandboxobservation.Ready(box) {
 						break
 					}
@@ -1281,8 +1314,15 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 			require.Equal(t, []string{"Locked Reclaim donor", "Transferred Reclaim Pod ownership", "Saved Reclaim Pod binding"}, steps)
 			require.NoError(t, r.Get(ctx, req.NamespacedName, box))
 			require.True(t, sandboxobservation.Ready(box))
+			requests := inits()
+			require.NotEmpty(t, requests)
+			for _, request := range requests {
+				require.Equal(t, "from-claim", request.EnvVars["CLAIM_ENV"])
+			}
 			require.EqualValues(t, 1, box.Status.ReclaimCount)
-			require.Equal(t, donor.Status.UpdateRevision, box.Status.UpdateRevision)
+			require.Equal(t, donor.Spec.Template.Spec, box.Spec.Template.Spec)
+			hash, _ := revision.HashPodTemplate(box.Spec.Template)
+			require.Equal(t, hash, box.Status.UpdateRevision)
 			require.Empty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
 			require.Empty(t, box.Finalizers)
 			require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(donor), donor)))
@@ -1290,11 +1330,16 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 			require.NoError(t, r.List(ctx, pods))
 			require.Len(t, pods.Items, 1)
 			require.Equal(t, pod.UID, pods.Items[0].UID)
+			require.Equal(t, hash, pods.Items[0].Labels[agentsv1alpha1.PodLabelTemplateHash])
+			for _, meta := range []*metav1.ObjectMeta{&box.ObjectMeta, &box.Spec.Template.ObjectMeta, &pods.Items[0].ObjectMeta} {
+				require.Equal(t, "alpha", meta.Labels["team"])
+				require.Equal(t, "from-claim", meta.Annotations["note"])
+			}
 			if tt.failAt == 0 {
 				// A pause can arrive as soon as Ready is published, before the owner change is visible.
 				box.Spec.Paused = true
 				require.NoError(t, r.Update(ctx, box))
-				waitForCache()
+				waitForCache(pod)
 				reconcileAndRead(t, ctx, r, box)
 				require.Equal(t, agentsv1alpha1.SandboxPaused, box.Status.Phase)
 				require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(pod), pod)))

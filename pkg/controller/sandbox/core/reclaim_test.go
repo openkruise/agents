@@ -73,7 +73,21 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		box, donor, pod := testutils.NewReclaimHandoff()
 		box.Generation = 1
 		box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate}
-		box.Spec.Template.Labels = map[string]string{agentsv1alpha1.AnnotationOwner: "user-a", agentsv1alpha1.LabelAllowInternetAccess: "false"}
+		box.Spec.Template.Labels = map[string]string{
+			agentsv1alpha1.AnnotationOwner: "user-a", agentsv1alpha1.LabelAllowInternetAccess: "false",
+			"team": "alpha", "release": "old", "empty": "", agentsv1alpha1.LabelSandboxUID: "stale",
+		}
+		box.Spec.Template.Annotations = map[string]string{"note": "from-claim", "old-only": "old", agentsv1alpha1.AnnotationStorageAuth: "private"}
+		keys, err := json.Marshal(claimengine.BuildUserMetadataKeys(
+			map[string]string{"team": "alpha", "empty": "", agentsv1alpha1.LabelSandboxUID: "stale"},
+			map[string]string{"note": "from-claim", agentsv1alpha1.AnnotationStorageAuth: "private"}))
+		require.NoError(t, err)
+		box.Annotations = map[string]string{agentsv1alpha1.AnnotationUpdatedMetadataInClaim: string(keys)}
+		donor.Spec.Template.Labels = map[string]string{"team": "pool", "release": "new"}
+		donor.Spec.Template.Annotations = map[string]string{"note": "pool", "pool-only": "new"}
+		donor.Status.UpdateRevision, _ = revision.HashPodTemplate(donor.Spec.Template)
+		pod.Labels = map[string]string{"team": "pool", "release": "new", agentsv1alpha1.PodLabelTemplateHash: donor.Status.UpdateRevision}
+		pod.Annotations = map[string]string{"note": "pool", "pool-only": "new", "injected": "live"}
 		box.Spec.Template.Spec.Containers[0].Image = "app:v1"
 		box.Status.UpdateRevision, _ = revision.HashPodTemplate(box.Spec.Template)
 		cli := reclaimTestClient(t, box, donor, pod)
@@ -90,7 +104,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 				return c.Patch(ctx, obj, patch, opts...)
 			},
 		})
-		_, err := NewReclaimControl(fail, control.recorder).AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
+		_, err = NewReclaimControl(fail, control.recorder).AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()})
 		require.ErrorContains(t, err, "template patch failed")
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), box))
 		require.Equal(t, "app:v1", box.Spec.Template.Spec.Containers[0].Image)
@@ -127,6 +141,20 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		require.Equal(t, donor.Spec.Template.Spec, stored.Spec.Template.Spec)
 		require.Equal(t, "user-a", stored.Spec.Template.Labels[agentsv1alpha1.AnnotationOwner])
 		require.Equal(t, "false", stored.Spec.Template.Labels[agentsv1alpha1.LabelAllowInternetAccess])
+		for _, meta := range []*metav1.ObjectMeta{&stored.Spec.Template.ObjectMeta, &adoptedPod.ObjectMeta} {
+			require.Equal(t, "alpha", meta.Labels["team"])
+			require.Contains(t, meta.Labels, "empty")
+			require.Equal(t, "new", meta.Labels["release"])
+			require.Equal(t, "from-claim", meta.Annotations["note"])
+			require.Equal(t, "new", meta.Annotations["pool-only"])
+			require.NotContains(t, meta.Annotations, "old-only")
+			require.NotContains(t, meta.Annotations, agentsv1alpha1.AnnotationStorageAuth)
+		}
+		require.Equal(t, "live", adoptedPod.Annotations["injected"])
+		require.NotContains(t, stored.Spec.Template.Annotations, "injected")
+		require.NotContains(t, stored.Spec.Template.Labels, agentsv1alpha1.LabelSandboxUID)
+		hash, _ := revision.HashPodTemplate(stored.Spec.Template)
+		require.Equal(t, hash, newStatus.UpdateRevision)
 		// Fake clients do not bump generation on spec writes. Simulate the
 		// apiserver and lose the binding write after the template patch.
 		stored.Generation++
@@ -247,6 +275,16 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
 		require.Zero(t, stored.Status.ReclaimCount, "binding recovery alone must not count a resume")
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), adoptedPod))
+	})
+
+	t.Run("invalid claim metadata fails before locking a donor", func(t *testing.T) {
+		box, donor, pod := testutils.NewReclaimHandoff()
+		box.Annotations = map[string]string{agentsv1alpha1.AnnotationUpdatedMetadataInClaim: "{"}
+		cli := reclaimTestClient(t, box, donor, pod)
+		status := box.Status.DeepCopy()
+		_, err := NewReclaimControl(cli, record.NewFakeRecorder(1)).AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status})
+		require.ErrorContains(t, err, "decode claim metadata keys")
+		requireNoAdoption(t, cli, box, donor, pod, status)
 	})
 
 	malformed := func(marker string) func(*agentsv1alpha1.Sandbox) {
@@ -574,6 +612,16 @@ func TestReclaimDonorEligibility(t *testing.T) {
 		{"missing node", false, probes("gone", "", "")},
 		{"different command on real node", true, probes("worker", "main", "pool-idle")},
 		{"missing probe target on real node", false, probes("worker", "old-main", "pool-idle")},
+		{"recycled donor retains previous claim metadata", false, func(_, donor *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
+			donor.Status.RecycledCount = 1
+			donor.Spec.Template.Annotations = map[string]string{"note": "previous-claim"}
+			donor.Status.UpdateRevision, _ = revision.HashPodTemplate(donor.Spec.Template)
+			pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = donor.Status.UpdateRevision
+			pod.Annotations = map[string]string{"note": "previous-claim"}
+		}},
+		{"pool ownership restored before recycle status", false, func(_, donor *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
+			donor.Status.Phase = agentsv1alpha1.SandboxRecycling
+		}},
 		{"donor declares a claim template", false, func(_, donor *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
 			donor.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}}
 		}},
@@ -651,7 +699,7 @@ func TestReclaimDonorEligibility(t *testing.T) {
 	}
 }
 
-func TestReleaseStaleReclaimDonorLock(t *testing.T) {
+func TestReconcileReclaimDonorLock(t *testing.T) {
 	for _, tt := range []struct {
 		name, state                    string
 		keepLock, donorGone, wantEvent bool
@@ -710,7 +758,7 @@ func TestReleaseStaleReclaimDonorLock(t *testing.T) {
 				require.NoError(t, cli.Delete(ctx, donor))
 			}
 			rec := record.NewFakeRecorder(10)
-			_, err := ReleaseStaleReclaimDonorLock(ctx, interceptor.NewClient(cli, funcs), rec, donor)
+			_, err := ReconcileReclaimDonorLock(ctx, interceptor.NewClient(cli, funcs), rec, donor)
 			if tt.state == "read error" {
 				require.ErrorContains(t, err, "read reclaim receiver")
 			} else {
