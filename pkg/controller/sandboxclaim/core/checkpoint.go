@@ -430,6 +430,8 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 // restore Sandbox will carry: claim metadata plus the recovery template's
 // external webhook trigger only when the claim does not override it. Other
 // template metadata stays in spec.Template and is never read by the gate.
+// spec must come from BuildSandboxSpecFromCheckpoint, which guarantees a
+// non-nil Template.
 func checkpointWebhookMetadata(claim *agentsv1alpha1.SandboxClaim, spec *agentsv1alpha1.SandboxSpec) (map[string]string, map[string]string) {
 	annotations := maps.Clone(claim.Spec.Annotations)
 	if annotations == nil {
@@ -438,9 +440,6 @@ func checkpointWebhookMetadata(claim *agentsv1alpha1.SandboxClaim, spec *agentsv
 	labels := maps.Clone(claim.Spec.Labels)
 	if labels == nil {
 		labels = map[string]string{}
-	}
-	if spec == nil || spec.Template == nil {
-		return annotations, labels
 	}
 	if trigger, ok := spec.Template.Annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook]; ok {
 		if _, overridden := annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook]; !overridden {
