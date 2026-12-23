@@ -281,6 +281,36 @@ func ProtectedDirsWithPolicy(policy *Policy) []string {
 	return dirs
 }
 
+// standardExecutableDirs are the default executable lookup directories. The
+// actual process PATH is layered on top by Validate.
+var standardExecutableDirs = []string{
+	"/bin",
+	"/sbin",
+	"/usr/bin",
+	"/usr/sbin",
+	"/usr/local/bin",
+	"/usr/local/sbin",
+}
+
+// protectedSystemDirs contains root-owned paths that must not be shadowed by a
+// user-visible mount. Keep the CSI runtime paths and mount root reserved here.
+var protectedSystemDirs = []string{
+	"/mnt/envd",
+	"/run/csi", // Includes the CSI sockets and the default mount-root.
+	"/var/run/csi",
+	"/etc",
+	"/lib",
+	"/lib64",
+	"/usr/lib",
+	"/usr/lib64",
+	"/dev",
+	"/sys",
+	"/root",
+	"/home",
+	"/boot",
+	"/var/run",
+}
+
 // baselineProtectedDirs returns a fresh copy of the community baseline plus the
 // downstream-added entries that every caller must see. The deployment additions
 // in common are layered on top by that package.

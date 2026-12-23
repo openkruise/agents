@@ -41,34 +41,6 @@ var ErrMountPathUnverifiable = errors.New("mount path could not be verified")
 // stderr that may contain user-controlled paths.
 const UnsafePathExitCode = 64
 
-var standardExecutableDirs = []string{
-	"/bin",
-	"/sbin",
-	"/usr/bin",
-	"/usr/sbin",
-	"/usr/local/bin",
-	"/usr/local/sbin",
-}
-
-// protectedSystemDirs contains root-owned paths that must not be shadowed by a
-// user-visible mount. Keep the CSI runtime paths and mount root reserved here.
-var protectedSystemDirs = []string{
-	"/mnt/envd",
-	"/run/csi", // Includes the CSI sockets and the default mount-root.
-	"/var/run/csi",
-	"/etc",
-	"/lib",
-	"/lib64",
-	"/usr/lib",
-	"/usr/lib64",
-	"/dev",
-	"/sys",
-	"/root",
-	"/home",
-	"/boot",
-	"/var/run",
-}
-
 // Validate rejects a user-visible mount path that overlaps a protected system
 // path or a directory used for executable lookup. pathEnv must come from the
 // process that runs in the target container, never from the request being
