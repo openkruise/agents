@@ -44,7 +44,15 @@ import (
 
 const controlPlaneURI = "spiffe://agents.kruise.io/control-plane/"
 
-func isControlPlanePeer(state *tls.ConnectionState) bool {
+type agentTokenHandler struct {
+	client   client.Client
+	issuer   *jwtissuer.Issuer
+	mtlsOnly bool
+	audience string
+	admins   map[string]struct{}
+}
+
+func (h agentTokenHandler) acceptsControlPlanePeer(state *tls.ConnectionState) bool {
 	if state == nil || len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 {
 		return false
 	}
@@ -53,18 +61,13 @@ func isControlPlanePeer(state *tls.ConnectionState) bool {
 		return false
 	}
 	switch uris[0].String() {
-	case controlPlaneURI + "sandbox-manager", controlPlaneURI + "agent-sandbox-controller":
+	case controlPlaneURI + "agent-sandbox-controller":
 		return true
+	case controlPlaneURI + "sandbox-manager":
+		return !h.mtlsOnly
 	default:
 		return false
 	}
-}
-
-type agentTokenHandler struct {
-	client   client.Client
-	issuer   *jwtissuer.Issuer
-	audience string
-	admins   map[string]struct{}
 }
 
 func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -78,7 +81,7 @@ func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeAgentTokenError(w, http.StatusMethodNotAllowed, "InvalidMethod", "method not allowed")
 		return
 	}
-	if !isControlPlanePeer(r.TLS) {
+	if !h.acceptsControlPlanePeer(r.TLS) {
 		writeAgentTokenError(w, http.StatusForbidden, "NoPermission", "untrusted control plane identity")
 		return
 	}
@@ -87,7 +90,7 @@ func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeAgentTokenError(w, http.StatusBadRequest, "InvalidParameter", "invalid action")
 		return
 	}
-	if !h.authorize(w, r) {
+	if !h.mtlsOnly && !h.authorize(w, r) {
 		return
 	}
 	if actions[0] == identityapi.RefreshTokenAction {

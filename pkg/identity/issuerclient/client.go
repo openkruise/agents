@@ -54,7 +54,7 @@ func (c *Config) BindFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.CAFile, "agent-token-issuer-ca-file", c.CAFile, "CA bundle for the Agent Token issuer server certificate")
 	fs.StringVar(&c.CertFile, "agent-token-issuer-client-cert-file", c.CertFile, "Dedicated control-plane client certificate for the Agent Token issuer")
 	fs.StringVar(&c.KeyFile, "agent-token-issuer-client-key-file", c.KeyFile, "Private key for the Agent Token issuer client certificate")
-	fs.StringVar(&c.BearerTokenFile, "agent-token-issuer-bearer-token-file", c.BearerTokenFile, "Projected control-plane ServiceAccount token for the Agent Token issuer")
+	fs.StringVar(&c.BearerTokenFile, "agent-token-issuer-bearer-token-file", c.BearerTokenFile, "Projected control-plane ServiceAccount token file; omit only for an issuer explicitly configured for mTLS-only authentication")
 }
 
 type Client struct {
@@ -80,11 +80,13 @@ func New(c Config) (*Client, error) {
 		(u.EscapedPath() != "" && u.EscapedPath() != "/") || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
 		return nil, fmt.Errorf("agent token issuer URL must be an HTTPS origin")
 	}
-	if c.CAFile == "" || c.CertFile == "" || c.KeyFile == "" || c.BearerTokenFile == "" {
-		return nil, fmt.Errorf("agent token issuer requires dedicated TLS files and a projected ServiceAccount token file")
+	if c.CAFile == "" || c.CertFile == "" || c.KeyFile == "" {
+		return nil, fmt.Errorf("agent token issuer requires dedicated TLS files")
 	}
-	if _, err := readBearer(c.BearerTokenFile); err != nil {
-		return nil, err
+	if c.BearerTokenFile != "" {
+		if _, err := readBearer(c.BearerTokenFile); err != nil {
+			return nil, err
+		}
 	}
 	tlsCfg, err := transport.TLSConfigFor(&transport.Config{TLS: transport.TLSConfig{
 		CAFile: c.CAFile, CertFile: c.CertFile, KeyFile: c.KeyFile,
@@ -201,12 +203,14 @@ func (c *Client) request(ctx context.Context, action string, body []byte) (ident
 	if err != nil {
 		return result, 0, fmt.Errorf("build agent token issuer request: %w", err)
 	}
-	// Reopen the projected file so kubelet can rotate its short-lived credential.
-	bearer, err := readBearer(c.bearerTokenFile)
-	if err != nil {
-		return result, 0, err
+	if c.bearerTokenFile != "" {
+		// Reopen the projected file so kubelet can rotate its short-lived credential.
+		bearer, err := readBearer(c.bearerTokenFile)
+		if err != nil {
+			return result, 0, err
+		}
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set(identityapi.ActionHeader, action)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)

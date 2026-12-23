@@ -89,6 +89,8 @@ func main() {
 	flag.StringVar(&issuerCfg.ControlPlaneTLSCertFile, "controlplane-tls-cert-file", "", "Serving certificate for control plane issuance.")
 	flag.StringVar(&issuerCfg.ControlPlaneTLSKeyFile, "controlplane-tls-key-file", "", "Serving private key for control plane issuance.")
 	flag.StringVar(&issuerCfg.ControlPlaneClientCAFile, "controlplane-client-ca-file", "", "Dedicated CA for control plane client certificates.")
+	flag.BoolVar(&issuerCfg.ControlPlaneMTLSOnly, "controlplane-mtls-only", false,
+		"Authorize only the dedicated Controller certificate identity without ServiceAccount TokenReview. Do not combine with ServiceAccount authentication flags.")
 	flag.StringVar(&issuerCfg.AdminServiceAccountAudience, "controlplane-service-account-audience", "", "Required audience in projected ServiceAccount tokens for the control plane listener.")
 	flag.Func("controlplane-admin-service-account", "Allowed ServiceAccount in namespace/name form. Repeat for each caller.", func(account string) error {
 		issuerCfg.AdminServiceAccounts = append(issuerCfg.AdminServiceAccounts, account)

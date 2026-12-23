@@ -65,6 +65,7 @@ import (
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/identity/identityapi"
+	"github.com/openkruise/agents/pkg/identity/issuerclient"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 	"github.com/openkruise/agents/pkg/identity/oidc"
 )
@@ -81,6 +82,7 @@ type chain struct {
 	// production has one, which is why discovery needs a client injected here.
 	trusting        *http.Client
 	controlPlaneURL string
+	serverCAFile    string
 	clientCert      func(*testing.T, string) tls.Certificate
 }
 
@@ -98,7 +100,7 @@ func TestIdentityChainAgainstARealAPIServer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	c := startChain(t, ctx)
+	c := startChain(t, ctx, false)
 
 	t.Run("discovery advertises the configured issuer", func(t *testing.T) {
 		var document struct {
@@ -630,9 +632,90 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 	testrequire.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
 
+func TestControlPlaneMTLSOnlyAgainstARealAPIServer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	c := startChain(t, ctx, true)
+	namespace := createNamespace(t, ctx, c, "mtls-only")
+	config := &securityv1alpha1.AgentAuthenticationConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "local-idp", Namespace: namespace},
+		Spec: securityv1alpha1.AgentAuthenticationConfigSpec{
+			Type: "jwt",
+			JWT: &securityv1alpha1.JWTAuthentication{
+				DiscoveryURL:    c.issuerURL + jwtissuer.DiscoveryPath,
+				AllowedAudience: []string{jwtissuer.AgentTokenAudience},
+			},
+		},
+	}
+	testrequire.NoError(t, c.client.Create(ctx, config))
+	agent := &securityv1alpha1.AgentIdentity{
+		ObjectMeta: metav1.ObjectMeta{Name: "checkout-agent", Namespace: namespace},
+		Spec: securityv1alpha1.AgentIdentitySpec{
+			AuthenticationRefs: []securityv1alpha1.AuthenticationConfigReference{{
+				APIGroup: securityv1alpha1.GroupVersion.Group,
+				Kind:     "AgentAuthenticationConfig",
+				Name:     config.Name,
+			}},
+		},
+	}
+	testrequire.NoError(t, c.client.Create(ctx, agent))
+	awaitCondition(t, ctx, c.client, client.ObjectKeyFromObject(agent), agent,
+		func() []metav1.Condition { return agent.Status.Conditions },
+		func(condition *metav1.Condition) bool { return condition.Status == metav1.ConditionTrue }, "Ready=True")
+
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "workload"}}
+	testrequire.NoError(t, c.client.Create(ctx, sa))
+	owner := metav1.OwnerReference{APIVersion: agentsv1alpha1.GroupVersion.String(), Kind: "Sandbox", Name: "original", UID: "original-sandbox-uid", Controller: ptr.To(true)}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "original-pod", OwnerReferences: []metav1.OwnerReference{owner}},
+		Spec: corev1.PodSpec{
+			ServiceAccountName: sa.Name,
+			Containers:         []corev1.Container{{Name: "workload", Image: "example.invalid/workload"}},
+		},
+	}
+	testrequire.NoError(t, c.client.Create(ctx, pod))
+	request := identityapi.IssueAgentTokenRequest{
+		TokenType: identityapi.AgentTokenType,
+		Agent:     identityapi.AgentReference{Namespace: namespace, AgentName: agent.Name},
+		Sandbox:   identityapi.SandboxReference{PodNamespace: namespace, PodName: pod.Name, SandboxID: "sbx-original", SandboxName: owner.Name, SandboxUID: string(owner.UID)},
+	}
+
+	for _, tc := range []struct {
+		identity string
+		wantErr  string
+	}{
+		{identity: "agent-sandbox-controller"},
+		{identity: "sandbox-manager", wantErr: "HTTP 403"},
+	} {
+		t.Run(tc.identity, func(t *testing.T) {
+			cert := c.clientCert(t, controlPlaneURI+tc.identity)
+			keyDER, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+			testrequire.NoError(t, err)
+			dir := t.TempDir()
+			cfg := issuerclient.Config{
+				URL: c.controlPlaneURL, CAFile: c.serverCAFile,
+				CertFile: filepath.Join(dir, "tls.crt"), KeyFile: filepath.Join(dir, "tls.key"),
+			}
+			testrequire.NoError(t, os.WriteFile(cfg.CertFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), 0o600))
+			testrequire.NoError(t, os.WriteFile(cfg.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600))
+			caller, err := issuerclient.New(cfg)
+			testrequire.NoError(t, err)
+			issued, err := caller.Issue(ctx, request, string(pod.UID), false)
+			if tc.wantErr != "" {
+				testrequire.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			testrequire.NoError(t, err)
+			renewed, err := caller.Issue(ctx, request, string(pod.UID), true)
+			testrequire.NoError(t, err)
+			testrequire.Equal(t, issued.SandboxClientID, renewed.SandboxClientID, "renewal must not issue a fresh binding")
+		})
+	}
+}
+
 // startChain boots the API server, installs the CRDs, and starts a manager
 // running the issuer and both controllers against it.
-func startChain(t *testing.T, ctx context.Context) *chain {
+func startChain(t *testing.T, ctx context.Context, mtlsOnly bool) *chain {
 	t.Helper()
 
 	ctrl.SetLogger(klog.Background())
@@ -687,20 +770,24 @@ func startChain(t *testing.T, ctx context.Context) *chain {
 		t.Fatalf("build manager: %v", err)
 	}
 
-	issuer, err := AddIssuer(mgr, IssuerConfig{
-		IssuerURL:                   issuerURL,
-		SigningKeyFile:              signingKeyFile,
-		TLSCertFile:                 certFile,
-		TLSKeyFile:                  keyFile,
-		BindAddress:                 fmt.Sprintf("127.0.0.1:%d", port),
-		ControlPlaneBindAddress:     controlAddress,
-		ControlPlaneTLSCertFile:     certFile,
-		ControlPlaneTLSKeyFile:      keyFile,
-		ControlPlaneClientCAFile:    caFile,
-		AdminServiceAccountAudience: chainAdminAudience,
-		AdminServiceAccounts:        []string{chainAdminNamespace + "/" + chainAdminAccount},
-		AgentEnvKeyring:             userInfoKeyringForTest(t),
-	})
+	issuerCfg := IssuerConfig{
+		IssuerURL:                issuerURL,
+		SigningKeyFile:           signingKeyFile,
+		TLSCertFile:              certFile,
+		TLSKeyFile:               keyFile,
+		BindAddress:              fmt.Sprintf("127.0.0.1:%d", port),
+		ControlPlaneBindAddress:  controlAddress,
+		ControlPlaneTLSCertFile:  certFile,
+		ControlPlaneTLSKeyFile:   keyFile,
+		ControlPlaneClientCAFile: caFile,
+		ControlPlaneMTLSOnly:     mtlsOnly,
+		AgentEnvKeyring:          userInfoKeyringForTest(t),
+	}
+	if !mtlsOnly {
+		issuerCfg.AdminServiceAccountAudience = chainAdminAudience
+		issuerCfg.AdminServiceAccounts = []string{chainAdminNamespace + "/" + chainAdminAccount}
+	}
+	issuer, err := AddIssuer(mgr, issuerCfg)
 	if err != nil {
 		t.Fatalf("add the issuer: %v", err)
 	}
@@ -758,7 +845,7 @@ func startChain(t *testing.T, ctx context.Context) *chain {
 
 	fixture := &chain{
 		client: c, issuer: issuer, issuerURL: issuerURL, keyID: keyID, trusting: trusting,
-		controlPlaneURL: "https://" + controlAddress, clientCert: issueClientCert,
+		controlPlaneURL: "https://" + controlAddress, serverCAFile: certFile, clientCert: issueClientCert,
 	}
 	waitForEndpoint(t, fixture, issuerURL+jwtissuer.DiscoveryPath)
 	return fixture
