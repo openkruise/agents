@@ -117,32 +117,24 @@ resolution and certificates.
 ### E2E tests in CI
 
 Every PR runs the CI checks (spell check, lint, unit tests), except PRs that only touch
-documentation (`docs/**`, `**/*.md`) or agent instructions (`.agents/**`, `AGENTS.md`).
-Non-draft PRs additionally run the Kubernetes E2E suites (1.37 / upgrade-1.37, Kruise
-integration, tracing, okactl), the
-[E2B SDK v2.10.0 / e2b v2.51.0](.github/workflows/e2e-e2b-2.51.0.yaml) compatibility suite,
-and the [sandbox-gateway security](.github/workflows/e2e-sandbox-gateway-security.yaml)
-suite (UUID auth, JWT auth with and without UUID baseline, runtime mTLS).
-Documentation-only changes (`docs/**`, `**/*.md`, `examples/**`, `.agents/**`) skip the E2E
-workflows, and draft PRs skip them until marked ready for review. Pushing a new commit
-cancels the PR's superseded runs.
+documentation or agent-instruction files. Non-draft PRs additionally run the core E2E
+suites: Kubernetes lifecycle and upgrade coverage on the latest supported version, Kruise
+integration, tracing, okactl, the latest pinned E2B SDK compatibility suite, and
+sandbox-gateway security (UUID auth, JWT auth with and without UUID baseline, runtime
+mTLS). Documentation-only changes skip the E2E workflows, and draft PRs skip them until
+marked ready for review. Pushing a new commit cancels the PR's superseded runs. The volume
+API suite runs only when volume-related code or test paths change.
 
-The [E2B SDK with MySQL key storage](.github/workflows/e2e-e2b-mysql-latest.yaml) suite is
-opt-in per PR: add the **`test/e2e-full`** label to trigger it immediately. It keeps running
-on subsequent pushes while the label is present, and the label also runs it on draft PRs.
-Recommended for changes touching key storage or quota.
+Heavier suites are opt-in per PR via the **`test/e2e-full`** label (currently the E2B SDK
+suite with MySQL key storage): adding the label triggers them immediately, they keep
+running on subsequent pushes while the label is present, and the label also runs them on
+draft PRs. Recommended for changes touching key storage or quota.
 
-The older pinned-version suites run nightly on master and on pushes to `release-*` branches,
-not on PRs: [E2E-1.32](.github/workflows/e2e-1.32.yaml) (05:00 UTC),
-[E2E-1.35](.github/workflows/e2e-1.35.yaml) (05:30 UTC), and
-[E2B SDK v2.7.0 / e2b v2.24.0](.github/workflows/e2e-e2b-2.24.0.yaml) (03:00 UTC). The MySQL
-key storage suite also runs nightly at 04:00 UTC. The 1.32/1.35 upgrade suites run nightly
-at 02:00 UTC.
-The [E2B-latest suite](.github/workflows/e2e-e2b-latest.yaml) (baseline
-gateway, auth disabled, quota fault profiles, peer mTLS) runs nightly at 02:00 UTC only; to run
-its full matrix against your branch before merging, use **Run workflow** on that workflow's
-Actions page. Any suite can be run on demand from the Actions tab via
-**Run workflow** (`workflow_dispatch`).
+Suites covering older pinned Kubernetes or E2B SDK versions, the E2B-latest full-matrix
+suite (baseline gateway, auth disabled, quota fault profiles, peer mTLS), and the MySQL
+key storage suite also run nightly on master rather than on every PR; most of them keep
+post-merge coverage on pushes to `release-*` branches. Any suite can be run on demand
+against your branch from the Actions tab via **Run workflow** (`workflow_dispatch`).
 
 ## Proposals
 
