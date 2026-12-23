@@ -459,6 +459,7 @@ func TestTemplateBuildMaterialization(t *testing.T) {
 			sbx, init, err := prepareSandboxFromCheckpoint(t.Context(), opts, v, cp, i.Cache, requestMounts{}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.init, init)
+			assert.Equal(t, v.Name, sbx.Annotations[v1alpha1.AnnotationSandboxTemplate])
 			assert.NotContains(t, sbx.Labels, v1alpha1.LabelSandboxID)
 			token := sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken]
 			assert.NotEmpty(t, token)
