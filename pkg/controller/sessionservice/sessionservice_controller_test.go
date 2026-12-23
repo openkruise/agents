@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -146,6 +147,31 @@ func reconcile(t *testing.T, r *Reconciler, parent *agents.SessionService) ctrl.
 		t.Fatal(err)
 	}
 	return result
+}
+
+func TestSessionServiceAccessTokenLifecycle(t *testing.T) {
+	parent := serving(0)
+	parent.Annotations = map[string]string{"example.org/note": "keep"}
+	c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).Build()
+	r := NewReconciler(c)
+	reconcileRolling(t, r, parent)
+	token := parent.Annotations[sessionbinding.AccessTokenAnnotation]
+	require.NoError(t, uuid.Validate(token))
+	require.Equal(t, "keep", parent.Annotations["example.org/note"])
+	for _, replicas := range []int32{1, 0} {
+		parent.Spec.Replicas = &replicas
+		parent.Spec.Template.Spec.Containers[0].Image += "-new"
+		require.NoError(t, c.Update(t.Context(), parent))
+		reconcileRolling(t, r, parent)
+		require.Equal(t, token, parent.Annotations[sessionbinding.AccessTokenAnnotation])
+	}
+	require.NoError(t, c.Delete(t.Context(), parent))
+	recreated := serving(0)
+	recreated.UID = "new-service"
+	require.NoError(t, c.Create(t.Context(), recreated))
+	reconcileRolling(t, r, recreated)
+	require.NoError(t, uuid.Validate(recreated.Annotations[sessionbinding.AccessTokenAnnotation]))
+	require.NotEqual(t, token, recreated.Annotations[sessionbinding.AccessTokenAnnotation])
 }
 
 func TestEffectiveMembers(t *testing.T) {

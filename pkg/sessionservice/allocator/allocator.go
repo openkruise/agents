@@ -136,16 +136,22 @@ func allocationRoute(member session.SessionServiceMember) sandboxroute.Route {
 // Create applies affinity and capacity to a newly generated Session identity.
 // Any uncertain write pins this operation to verifying the original target.
 func (a *Allocator) Create(ctx context.Context, parent session.SessionService, sessionID string) (sandboxroute.Route, error) {
-	return a.allocate(ctx, parent, sessionID, true)
+	return a.CreateWithRouteFilter(ctx, parent, sessionID, nil)
+}
+
+// CreateWithRouteFilter checks route eligibility on each fresh snapshot before
+// committing a new binding. Existing bindings are never moved by this filter.
+func (a *Allocator) CreateWithRouteFilter(ctx context.Context, parent session.SessionService, sessionID string, eligible func(sandboxroute.Route) bool) (sandboxroute.Route, error) {
+	return a.allocate(ctx, parent, sessionID, true, eligible)
 }
 
 // Resolve never creates a missing binding or initiates migration. It waits for
 // an already Moving binding within the caller's allocation budget.
 func (a *Allocator) Resolve(ctx context.Context, parent session.SessionService, sessionID string) (sandboxroute.Route, error) {
-	return a.allocate(ctx, parent, sessionID, false)
+	return a.allocate(ctx, parent, sessionID, false, nil)
 }
 
-func (a *Allocator) allocate(ctx context.Context, parent session.SessionService, sessionID string, mayCreate bool) (sandboxroute.Route, error) {
+func (a *Allocator) allocate(ctx context.Context, parent session.SessionService, sessionID string, mayCreate bool, routeEligible func(sandboxroute.Route) bool) (sandboxroute.Route, error) {
 	if !sessionbinding.ValidSessionID(sessionID) {
 		return sandboxroute.Route{}, session.ErrInvalidSession
 	}
@@ -205,7 +211,7 @@ func (a *Allocator) allocate(ctx context.Context, parent session.SessionService,
 			}
 			// A capacity rejection retries another observed member. Success or an
 			// unknown result pins subsequent observations to the selected target.
-			target, err := selectAllocationMember(snapshot, storageFull)
+			target, err := selectAllocationMember(snapshot, storageFull, routeEligible)
 			if err != nil {
 				return sandboxroute.Route{}, err
 			}
@@ -343,7 +349,7 @@ func validateAllocationSessionService(current, admitted session.SessionService, 
 
 // Least-session selection counts every durable record. Lowering the user
 // limit never evicts existing Sessions; encoding enforces platform budgets.
-func selectAllocationMember(snapshot session.SessionServiceSnapshot, storageFull map[string]string) (session.SessionServiceMember, error) {
+func selectAllocationMember(snapshot session.SessionServiceSnapshot, storageFull map[string]string, routeEligible func(sandboxroute.Route) bool) (session.SessionServiceMember, error) {
 	eligible := []session.SessionServiceMember{}
 	hasHealthyMember := false
 	limit := snapshot.SessionService.MaxSessions
@@ -352,6 +358,9 @@ func selectAllocationMember(snapshot session.SessionServiceSnapshot, storageFull
 	}
 	for _, member := range snapshot.Members {
 		if member.Draining || !servingMemberAvailable(member) {
+			continue
+		}
+		if routeEligible != nil && !routeEligible(member.Route) {
 			continue
 		}
 		hasHealthyMember = true
@@ -376,5 +385,8 @@ func selectAllocationMember(snapshot session.SessionServiceSnapshot, storageFull
 
 // Controller status and unrelated metadata updates do not change admission.
 func sameAdmissionPolicy(current, admitted session.SessionService) bool {
-	return current.UID == admitted.UID && current.Namespace == admitted.Namespace && current.Name == admitted.Name && current.Affinity == admitted.Affinity && current.MaxSessions == admitted.MaxSessions && current.ExpireAfterCreation == admitted.ExpireAfterCreation && slices.Equal(current.Ports, admitted.Ports)
+	return current.UID == admitted.UID && current.Namespace == admitted.Namespace && current.Name == admitted.Name &&
+		current.Affinity == admitted.Affinity && current.MaxSessions == admitted.MaxSessions &&
+		current.ExpireAfterCreation == admitted.ExpireAfterCreation && slices.Equal(current.Ports, admitted.Ports) &&
+		current.AccessTokenHash == admitted.AccessTokenHash
 }

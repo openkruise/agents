@@ -59,9 +59,8 @@ type Config struct {
 	HostHeaderName string `json:"host-header-name,omitempty"`
 	// DefaultPort is the default port if not specified
 	DefaultPort string `json:"default-port,omitempty"`
-	// EnableAuth enables the UUID access-token baseline for routes that have not
-	// opted into JWT enforcement. When disabled (default), those routes skip token
-	// validation for backward compatibility.
+	// EnableAuth requires a UUID for SessionServices and for direct Sandbox
+	// routes that have not opted into JWT enforcement. Disabled by default.
 	EnableAuth bool `json:"enable-auth,omitempty"`
 	// EnableJWTAuth initializes the process-wide JWT capability, which enforces
 	// JWT verification on the routes that opt in through the Sandbox annotation.

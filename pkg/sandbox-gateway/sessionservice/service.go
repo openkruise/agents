@@ -20,6 +20,8 @@ package sessionservice
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"net"
@@ -99,7 +101,7 @@ func ParseAuthority(authority string) (uid string, port int, matched bool, err e
 
 type servingStore interface {
 	session.Store
-	GetMemberRuntimeToken(context.Context, session.SessionService, sandboxroute.Route) (string, error)
+	GetMemberRuntimeToken(context.Context, session.SessionService, sandboxroute.Route, bool) (string, error)
 }
 
 type servingResources struct {
@@ -144,17 +146,28 @@ func (s *Service) Stop() { s.resources.Store(nil) }
 type Result struct {
 	sandboxroute.Route
 	SessionID string
-	// RuntimeToken is private to the runtime port forwarding path.
+	// RuntimeToken is the selected member's credential for upstream forwarding only.
 	RuntimeToken string `json:"-"`
 }
 
-// ResolveRoute resolves SessionService traffic before allocating a Session. A policy
-// change before any binding write restarts admission within the same budget.
-func (s *Service) ResolveRoute(ctx context.Context, uid, sessionID string, port int) (Result, error) {
-	if sessionID != "" && !sessionbinding.ValidSessionID(sessionID) {
-		return Result{}, ErrInvalidSessionID
-	}
-	if port < 1 || port > 65535 {
+// Request carries one stream's routing inputs. EnableAuth comes exclusively
+// from Gateway configuration, independent of the credentials sent by a caller.
+type Request struct {
+	UID                string
+	Port               int
+	SessionID          string
+	DuplicateSessionID bool
+	EnableAuth         bool
+	AccessToken        string `json:"-"`
+}
+
+func (req Request) ValidSession() bool {
+	return !req.DuplicateSessionID && (req.SessionID == "" || sessionbinding.ValidSessionID(req.SessionID))
+}
+
+// ResolveRoute repeats authentication if policy changes before a binding write.
+func (s *Service) ResolveRoute(ctx context.Context, req Request) (Result, error) {
+	if req.Port < 1 || req.Port > 65535 {
 		return Result{}, ErrInvalidRequest
 	}
 	resources := s.resources.Load()
@@ -163,14 +176,27 @@ func (s *Service) ResolveRoute(ctx context.Context, uid, sessionID string, port 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	sessionID := req.SessionID
 	creating := sessionID == ""
 	for {
 		if err := ctx.Err(); err != nil {
 			return Result{}, ErrSessionManagerUnavailable
 		}
-		parent, err := s.resolveSessionService(ctx, resources.servingStore, uid, port)
+		parent, err := s.resolveSessionService(ctx, resources.servingStore, req.UID, req.Port)
 		if err != nil {
 			return Result{}, err
+		}
+		if req.EnableAuth {
+			if parent.AccessTokenHash == [sha256.Size]byte{} {
+				return Result{}, ErrServiceCredentialUnavailable
+			}
+			digest := sha256.Sum256([]byte(req.AccessToken))
+			if subtle.ConstantTimeCompare(digest[:], parent.AccessTokenHash[:]) != 1 {
+				return Result{}, ErrUnauthorized
+			}
+		}
+		if !req.ValidSession() {
+			return Result{}, ErrInvalidSessionID
 		}
 		if creating && sessionID == "" {
 			var generationErr error
@@ -179,7 +205,7 @@ func (s *Service) ResolveRoute(ctx context.Context, uid, sessionID string, port 
 				return Result{}, ErrSessionManagerUnavailable
 			}
 		}
-		route, err := allocateSession(ctx, resources.allocator, parent, sessionID, creating)
+		route, err := allocateSession(ctx, resources.allocator, parent, sessionID, creating, req)
 		if errors.Is(err, session.ErrPolicyChanged) {
 			timer := time.NewTimer(20 * time.Millisecond)
 			select {
@@ -193,15 +219,25 @@ func (s *Service) ResolveRoute(ctx context.Context, uid, sessionID string, port 
 		if err != nil {
 			return Result{}, err
 		}
+		if net.ParseIP(route.IP) == nil {
+			if req.EnableAuth {
+				return Result{}, ErrBoundSandboxUnavailable
+			}
+			return Result{}, ErrSessionManagerUnavailable
+		}
 		result := Result{Route: route, SessionID: sessionID}
-		if port == utils.RuntimePort {
-			result.RuntimeToken, err = resources.servingStore.GetMemberRuntimeToken(ctx, parent, route)
+		if req.EnableAuth || req.Port == utils.RuntimePort {
+			allowLegacyEnvd := !req.EnableAuth && req.Port == utils.RuntimePort
+			result.RuntimeToken, err = resources.servingStore.GetMemberRuntimeToken(ctx, parent, route, allowLegacyEnvd)
 			if err != nil {
 				mapped := mapAllocationError(err)
 				if mapped == ErrSessionManagerUnavailable {
-					klog.FromContext(ctx).Error(err, "SessionService runtime credential lookup failed", "namespace", parent.Namespace, "sessionService", parent.Name)
+					klog.FromContext(ctx).Error(err, "SessionService member credential lookup failed", "namespace", parent.Namespace, "sessionService", parent.Name)
 				}
 				return Result{}, mapped
+			}
+			if req.EnableAuth && !req.validMemberToken(result.RuntimeToken) {
+				return Result{}, ErrBoundSandboxUnavailable
 			}
 		}
 		return result, nil
@@ -225,12 +261,27 @@ func (s *Service) resolveSessionService(ctx context.Context, store session.Store
 	return session.SessionService{}, ErrPortNotAllowed
 }
 
-// allocateSession receives the current SessionService policy.
-func allocateSession(ctx context.Context, sessionAllocator *allocator.Allocator, parent session.SessionService, sessionID string, creating bool) (sandboxroute.Route, error) {
+func (req Request) validMemberToken(token string) bool {
+	return token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(req.AccessToken)) != 1
+}
+
+func allocateSession(ctx context.Context, sessionAllocator *allocator.Allocator, parent session.SessionService, sessionID string, creating bool, req Request) (sandboxroute.Route, error) {
 	var route sandboxroute.Route
 	var err error
 	if creating {
-		route, err = sessionAllocator.Create(ctx, parent, sessionID)
+		// A failed first request cannot return its Session ID. Avoid consuming
+		// capacity on members already known to lack a usable credential.
+		// Existing bindings, including BestEffort migrations, belong to the
+		// controller, which cannot see this Gateway's enable-auth setting.
+		// Upgrade all members before enabling auth. If a migration lands on a
+		// legacy member, fail closed above instead of creating a second binding.
+		var eligible func(sandboxroute.Route) bool
+		if req.EnableAuth {
+			eligible = func(route sandboxroute.Route) bool {
+				return req.validMemberToken(route.AccessToken) && net.ParseIP(route.IP) != nil
+			}
+		}
+		route, err = sessionAllocator.CreateWithRouteFilter(ctx, parent, sessionID, eligible)
 	} else {
 		route, err = sessionAllocator.Resolve(ctx, parent, sessionID)
 	}
@@ -244,7 +295,7 @@ func allocateSession(ctx context.Context, sessionAllocator *allocator.Allocator,
 		klog.FromContext(ctx).Error(err, "SessionService allocation failed", "namespace", parent.Namespace, "sessionService", parent.Name, "sessionID", sessionID)
 		return sandboxroute.Route{}, mapAllocationError(err)
 	}
-	if ctx.Err() != nil || net.ParseIP(route.IP) == nil {
+	if ctx.Err() != nil {
 		return sandboxroute.Route{}, ErrSessionManagerUnavailable
 	}
 	return route, nil

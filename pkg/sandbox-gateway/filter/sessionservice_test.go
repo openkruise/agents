@@ -55,6 +55,8 @@ func newTestSessionServiceFilter(cfg *Config) (*sessionServiceFilter, *mockFilte
 
 type servingResponseHeader struct{ mockRequestHeaderMap }
 
+const serviceToken = "9e1cdf43-14c3-4ffe-bbcb-935e56f278fc"
+
 func (h *servingResponseHeader) Status() (int, bool) { return 500, true }
 
 func localSessionServiceFixture(t *testing.T, memberJWT bool, hooks interceptor.Funcs, sessionIDs ...string) *serving.Service {
@@ -63,6 +65,7 @@ func localSessionServiceFixture(t *testing.T, memberJWT bool, hooks interceptor.
 	require.NoError(t, agents.AddToScheme(scheme))
 	parent := &agents.SessionService{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "demo", UID: "550e8400-e29b-41d4-a716-446655440000"}, Spec: agents.SessionServiceSpec{Ports: []int32{8080, 49983}}}
 	box := &agents.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "sandbox-a", UID: "sandbox-uid", Labels: map[string]string{sessionbinding.SessionServiceUIDLabel: "550e8400-e29b-41d4-a716-446655440000"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, agents.GroupVersion.WithKind("SessionService"))}}, Status: agents.SandboxStatus{Phase: agents.SandboxRunning, PodInfo: agents.PodInfo{PodIP: "::1"}, Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}}}
+	parent.Annotations = map[string]string{sessionbinding.AccessTokenAnnotation: serviceToken}
 	box.Annotations = map[string]string{agents.AnnotationRuntimeAccessToken: "runtime-secret"}
 	if memberJWT {
 		box.Annotations[identity.AnnotationEnableJwtAuth] = agents.True
@@ -101,7 +104,20 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 		memberJWT                bool
 		notReady                 bool
 		memberRead               string
+		tokens                   []string
 	}{
+		{name: "missing TA on create", tokens: []string{}, status: 401},
+		{name: "authenticate before invalid session", tokens: []string{}, present: true, supplied: "short", status: 401},
+		{name: "authenticate before duplicate session", tokens: []string{}, present: true, supplied: known, duplicate: true, status: 401},
+		{name: "empty TA on reuse", tokens: []string{""}, supplied: known, present: true, seed: true, status: 401},
+		{name: "wrong TA on create", tokens: []string{"wrong"}, status: 401},
+		{name: "another service TA with header", tokens: []string{"70cfff2d-0360-467f-9f3c-e9f88be4a922"}, supplied: known, present: true, seed: true, status: 401},
+		{name: "missing TA with cookie", tokens: []string{}, cookies: []string{sessionCookieName + "=" + known}, seed: true, status: 401},
+		{name: "repeated TA with cookie", tokens: []string{serviceToken, serviceToken}, cookies: []string{sessionCookieName + "=" + known}, seed: true, status: 401},
+		{name: "merged TA on create", tokens: []string{serviceToken + "," + serviceToken}, status: 401},
+		{name: "member missing token", supplied: known, present: true, seed: true, memberRead: "no token", status: 502},
+		{name: "legacy envd token is not a service member token", supplied: known, present: true, seed: true, memberRead: "legacy token", status: 502},
+		{name: "member reuses TA", supplied: known, present: true, seed: true, memberRead: "same token", status: 502},
 		{name: "absent creates"},
 		{name: "empty creates", present: true},
 		{name: "known session on JWT member", supplied: known, present: true, seed: true, memberJWT: true},
@@ -191,6 +207,13 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 					}
 					if box, ok := obj.(*agents.Sandbox); ok {
 						switch tt.memberRead {
+						case "no token":
+							delete(box.Annotations, agents.AnnotationRuntimeAccessToken)
+						case "legacy token":
+							delete(box.Annotations, agents.AnnotationRuntimeAccessToken)
+							box.Annotations[agents.AnnotationEnvdAccessToken] = "legacy-envd-token"
+						case "same token":
+							box.Annotations[agents.AnnotationRuntimeAccessToken] = serviceToken
 						case "missing":
 							return apierrors.NewNotFound(agents.GroupVersion.WithResource("sandboxes").GroupResource(), key.Name)
 						case "replaced":
@@ -224,8 +247,12 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 			if tt.missingParent {
 				header = newHostHeader("svc-49983-650e8400-e29b-41d4-a716-446655440000.example.com")
 			}
-			header.Set(accessTokenHeader, "wrong-caller-token")
-			// No SessionService traffic token is required.
+			if tt.tokens == nil {
+				header.Set(accessTokenHeader, serviceToken)
+			}
+			for _, token := range tt.tokens {
+				header.Add(accessTokenHeader, token)
+			}
 			if tt.present {
 				header.Set(serving.SessionHeader, tt.supplied)
 			}
@@ -238,11 +265,7 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 			}
 			outcome := filter.DecodeHeaders(request, true)
 			f := filter.(*routingFilter).StreamFilter.(*sessionServiceFilter)
-			if tt.status == 400 {
-				require.Equal(t, api.LocalReply, outcome)
-			} else {
-				require.Equal(t, api.Running, outcome)
-			}
+			require.Equal(t, api.Running, outcome)
 			select {
 			case <-cb.decoderCallbacks.done:
 			case <-time.After(3 * time.Second):
@@ -251,6 +274,8 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 			if tt.status != 0 {
 				require.Equal(t, tt.status, cb.decoderCallbacks.replyStatusCode)
 				require.False(t, cb.decoderCallbacks.continueCalled)
+				require.Empty(t, cb.streamInfo.dynamicMetadata.data)
+				require.NotContains(t, cb.decoderCallbacks.replyBody, serviceToken)
 				require.Zero(t, patches)
 				require.Empty(t, f.servingSession)
 				require.Equal(t, []string{"no-store"}, cb.decoderCallbacks.replyHeaders["cache-control"])
@@ -277,8 +302,7 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 			assert.Equal(t, "[::1]:49983", cb.streamInfo.dynamicMetadata.data["envoy.lb.original_dst"]["host"])
 			assert.Equal(t, true, cb.streamInfo.dynamicMetadata.data[runtimeMTLSMetadataNamespace][runtimeMTLSMetadataKey])
 			assert.Equal(t, 1, cb.clearRouteCalls)
-			token, _ := header.Get(accessTokenHeader)
-			assert.Equal(t, "runtime-secret", token)
+			assert.Equal(t, []string{"runtime-secret"}, header.Values(accessTokenHeader))
 			confirmed, _ := header.Get(serving.SessionHeader)
 			require.True(t, sessionbinding.ValidSessionID(confirmed))
 			if tt.seed && !tt.forceNew {
@@ -395,28 +419,46 @@ func TestSessionServiceForwardedAccessToken(t *testing.T) {
 		port    int
 		want    string
 		wantSet bool
+		missing bool
+		legacy  bool
 	}{
 		{name: "business port keeps caller token", port: 8080, want: callerToken, wantSet: true},
-		{name: "runtime without a credential drops caller token", port: 49983},
+		{name: "runtime replaces caller token", port: 49983, want: "runtime-secret", wantSet: true},
+		{name: "runtime without a credential drops caller token", port: 49983, missing: true},
+		{name: "runtime retains legacy envd fallback without auth", port: 49983, legacy: true, want: "legacy-envd-token", wantSet: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			hooks := interceptor.Funcs{}
-			if tt.port == 49983 {
+			if tt.missing || tt.legacy {
 				hooks.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if err := c.Get(ctx, key, obj, opts...); err != nil {
 						return err
 					}
 					if box, ok := obj.(*agents.Sandbox); ok {
 						delete(box.Annotations, agents.AnnotationRuntimeAccessToken)
+						if tt.legacy {
+							box.Annotations[agents.AnnotationEnvdAccessToken] = "legacy-envd-token"
+						}
 					}
 					return nil
 				}
 			}
-			f, cb := newTestSessionServiceFilter(DefaultConfig())
-			f.servingService = localSessionServiceFixture(t, false, hooks, known)
-			header := newMockRequestHeaderMap()
+			activateTestRegistry(useTestRegistry(t))
+			cfg := NewFilterConfig(DefaultConfig())
+			cfg.servingService = localSessionServiceFixture(t, false, hooks, known)
+			cb := newMockFilterCallbackHandler()
+			cb.decoderCallbacks.done = make(chan struct{}, 1)
+			filter := FilterFactory(cfg, cb)
+			defer filter.OnDestroy(api.Normal)
+			header := newHostHeader(fmt.Sprintf("svc-%d-550e8400-e29b-41d4-a716-446655440000.example.com", tt.port))
+			header.Set(serving.SessionHeader, known)
 			header.Set(accessTokenHeader, callerToken)
-			f.servingAndContinue(t.Context(), header, "550e8400-e29b-41d4-a716-446655440000", known, tt.port)
+			require.Equal(t, api.Running, filter.DecodeHeaders(header, true))
+			select {
+			case <-cb.decoderCallbacks.done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("no SessionService response")
+			}
 			require.True(t, cb.decoderCallbacks.continueCalled)
 			value, ok := header.Get(accessTokenHeader)
 			assert.Equal(t, tt.wantSet, ok)
@@ -446,9 +488,14 @@ func TestSessionServiceRuntimeCredentialMemberChanged(t *testing.T) {
 			}}
 			const known = "Ab_9012345678901234567"
 			service := localSessionServiceFixture(t, false, hooks, known)
-			_, err := service.ResolveRoute(t.Context(), "550e8400-e29b-41d4-a716-446655440000", known, 49983)
+			req := serving.Request{UID: "550e8400-e29b-41d4-a716-446655440000", SessionID: known, Port: 49983}
+			_, err := service.ResolveRoute(t.Context(), req)
 			require.ErrorIs(t, err, serving.ErrBoundSandboxUnavailable)
-			result, err := service.ResolveRoute(t.Context(), "550e8400-e29b-41d4-a716-446655440000", known, 8080)
+			req.Port, req.EnableAuth, req.AccessToken = 8080, true, serviceToken
+			_, err = service.ResolveRoute(t.Context(), req)
+			require.ErrorIs(t, err, serving.ErrBoundSandboxUnavailable)
+			req.EnableAuth = false
+			result, err := service.ResolveRoute(t.Context(), req)
 			require.NoError(t, err, "business ports do not need the credential lookup")
 			assert.Empty(t, result.RuntimeToken)
 		})
@@ -481,19 +528,21 @@ func TestSessionServiceFactoryWaitsForControllerRebinding(t *testing.T) {
 	require.NoError(t, appsv1.AddToScheme(scheme))
 	replicas := int32(2)
 	parent := &agents.SessionService{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "demo", UID: "550e8400-e29b-41d4-a716-446655440000", Generation: 1}, Spec: agents.SessionServiceSpec{
-		Replicas: &replicas, Ports: []int32{8080}, SessionPolicy: agents.SessionServiceSessionPolicy{Affinity: "BestEffort"},
+		Replicas: &replicas, Ports: []int32{8080, 49983}, SessionPolicy: agents.SessionServiceSessionPolicy{Affinity: "BestEffort"},
 		SandboxTemplateSpec: agents.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "example:latest"}}}}},
 	}}
 	source := &agents.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "source", UID: "source-uid", Labels: map[string]string{sessionbinding.SessionServiceUIDLabel: string(parent.UID)}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, agents.GroupVersion.WithKind("SessionService"))}}, Status: agents.SandboxStatus{Phase: agents.SandboxRunning, PodInfo: agents.PodInfo{PodIP: "10.0.0.1"}}}
 	source.Finalizers = []string{sessionbinding.SessionRetentionFinalizer}
-	record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z", Phase: sessionbinding.Moving}
+	record := sessionbinding.Record{CreatedAt: "2026-11-18T10:00:00Z"}
 	var err error
 	source.Annotations, err = sessionbinding.Encode(nil, sessionbinding.Bindings{sid: record})
 	require.NoError(t, err)
+	source.Annotations[agents.AnnotationRuntimeAccessToken] = "member-one"
+	source.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
 	target := source.DeepCopy()
-	target.Name, target.UID, target.Annotations = "target", "target-uid", nil
+	target.Name, target.UID = "target", "target-uid"
+	target.Annotations = map[string]string{agents.AnnotationRuntimeAccessToken: "member-two"}
 	target.Status.PodInfo.PodIP = "10.0.0.2"
-	target.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithIndex(&agents.SessionService{}, kubernetes.SessionServiceUIDIndex, func(obj client.Object) []string { return []string{string(obj.GetUID())} }).WithStatusSubresource(parent).WithObjects(parent).
 		WithIndex(&agents.Sandbox{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
 		WithIndex(&appsv1.ControllerRevision{}, "sessionServiceUID", func(obj client.Object) []string {
@@ -519,15 +568,59 @@ func TestSessionServiceFactoryWaitsForControllerRebinding(t *testing.T) {
 	})
 	service := serving.NewService()
 	require.NoError(t, service.Configure(kubernetes.NewStore(c, func() bool { return true })))
-	putTestRoute(t, reg, "test--target", sandboxroute.Route{UID: "target-uid", Namespace: "test", Name: "target", IP: "10.0.0.2", State: "running", ResourceVersion: "1"})
+	ta := parent.Annotations[sessionbinding.AccessTokenAnnotation]
+	require.NotEmpty(t, ta)
 	cfg := NewFilterConfig(DefaultConfig())
+	cfg.EnableAuth = true
 	cfg.servingService = service
+	checkPorts := func(member *agents.Sandbox) {
+		t.Helper()
+		id := "test--" + member.Name
+		token := member.Annotations[agents.AnnotationRuntimeAccessToken]
+		putTestRoute(t, reg, id, sandboxroute.Route{UID: member.UID, Namespace: member.Namespace, Name: member.Name,
+			IP: member.Status.PodInfo.PodIP, State: "running", AccessToken: token})
+		for _, port := range []string{"8080", "49983"} {
+			direct := newSandboxHeader(id)
+			direct.Set(cfg.GetSandboxPortHeader(), port)
+			direct.Set(accessTokenHeader, token)
+			callbacks := newMockFilterCallbackHandler()
+			require.Equal(t, api.Continue, FilterFactory(cfg, callbacks).DecodeHeaders(direct, true))
+			wantHost := member.Status.PodInfo.PodIP + ":" + port
+			require.Equal(t, wantHost, callbacks.streamInfo.dynamicMetadata.data["envoy.lb.original_dst"]["host"])
+			require.Equal(t, []string{token}, direct.Values(accessTokenHeader))
+
+			request := newHostHeader("svc-" + port + "-" + string(parent.UID) + ".example.com")
+			request.Set(serving.SessionHeader, sid)
+			request.Set(accessTokenHeader, ta)
+			callbacks = newMockFilterCallbackHandler()
+			callbacks.decoderCallbacks.done = make(chan struct{}, 1)
+			filter := FilterFactory(cfg, callbacks)
+			require.Equal(t, api.Running, filter.DecodeHeaders(request, true))
+			select {
+			case <-callbacks.decoderCallbacks.done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("no SessionService response")
+			}
+			filter.OnDestroy(api.Normal)
+			require.True(t, callbacks.decoderCallbacks.continueCalled)
+			require.Equal(t, wantHost, callbacks.streamInfo.dynamicMetadata.data["envoy.lb.original_dst"]["host"])
+			require.Equal(t, []string{token}, request.Values(accessTokenHeader))
+			require.Equal(t, []string{sid}, request.Values(serving.SessionHeader))
+		}
+	}
+	checkPorts(source)
+	record.Phase = sessionbinding.Moving
+	source.Annotations, err = sessionbinding.Encode(source.Annotations, sessionbinding.Bindings{sid: record})
+	require.NoError(t, err)
+	source.Status.Conditions = nil
+	require.NoError(t, c.Update(t.Context(), source))
 	cb := newMockFilterCallbackHandler()
 	cb.decoderCallbacks.done = make(chan struct{}, 1)
 	filter := FilterFactory(cfg, cb)
 	defer filter.OnDestroy(api.Normal)
 	header := newHostHeader("svc-8080-550e8400-e29b-41d4-a716-446655440000.example.com")
 	header.Set(serving.SessionHeader, sid)
+	header.Set(accessTokenHeader, ta)
 	started := time.Now()
 	require.Equal(t, api.Running, filter.DecodeHeaders(header, true))
 	// Keep the same request pending beyond the former outer two-second timeout.
@@ -550,6 +643,8 @@ func TestSessionServiceFactoryWaitsForControllerRebinding(t *testing.T) {
 	require.False(t, cb.decoderCallbacks.sendLocalReplyCalled)
 	require.Less(t, time.Since(started), 10*time.Second)
 	require.Equal(t, "10.0.0.2:8080", cb.streamInfo.dynamicMetadata.data["envoy.lb.original_dst"]["host"])
+	require.Equal(t, []string{"member-two"}, header.Values(accessTokenHeader))
+	checkPorts(target)
 	actual, _ := header.Get(serving.SessionHeader)
 	require.Equal(t, sid, actual)
 	var current agents.Sandbox

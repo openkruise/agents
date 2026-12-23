@@ -20,6 +20,7 @@ package sessionservice
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 
 	"github.com/openkruise/agents/pkg/sandboxroute"
@@ -47,6 +48,8 @@ type SessionService struct {
 	MaxSessions                   int
 
 	ExpireAfterCreation string
+	// Keep the plaintext service credential out of allocator snapshots.
+	AccessTokenHash [sha256.Size]byte `json:"-"`
 }
 
 // SessionServiceMember is one complete, versioned binding observation. Backend metadata

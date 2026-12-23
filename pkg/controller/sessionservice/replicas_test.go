@@ -28,6 +28,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -146,10 +147,15 @@ func TestInitialRevisionAndTemplateCopy(t *testing.T) {
 	if len(members.Items) != 2 {
 		t.Fatalf("created %d members", len(members.Items))
 	}
+	var previousToken string
 	for _, sbx := range members.Items {
-		if !maps.Equal(sbx.Annotations, memberAnnotations) || !maps.Equal(sbx.Spec.Template.Annotations, templateAnnotations) {
-			t.Fatalf("member annotations must preserve the template and initialize only bindings: sandbox=%v template=%v", sbx.Annotations, sbx.Spec.Template.Annotations)
-		}
+		token := sbx.Annotations[agents.AnnotationRuntimeAccessToken]
+		require.NoError(t, uuid.Validate(token))
+		require.NotEqual(t, previousToken, token)
+		previousToken = token
+		memberAnnotations[agents.AnnotationRuntimeAccessToken] = token
+		require.Equal(t, memberAnnotations, sbx.Annotations)
+		require.Equal(t, templateAnnotations, sbx.Spec.Template.Annotations)
 		if sbx.Spec.Template.Labels[sessionbinding.SessionServiceUIDLabel] != string(parent.UID) || sbx.Labels[sessionbinding.SessionServiceRevisionLabel] == "" || sbx.Spec.StartupMode != parent.Spec.StartupMode || sbx.Spec.PauseStrategy.Type != agents.PauseStrategyStop || len(sbx.Spec.Runtimes) != 1 || len(sbx.Spec.PersistentContents) != 1 {
 			t.Fatalf("bad member: %+v", sbx)
 		}
@@ -226,6 +232,51 @@ func TestInitialRevisionAndTemplateCopy(t *testing.T) {
 			if !reflect.DeepEqual(before, &parent.Spec.SandboxTemplateSpec) {
 				t.Fatal("member mutation changed SessionService creation input")
 			}
+		})
+	}
+}
+
+func TestMemberCredentialsFromTemplate(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		withRuntime bool
+		malformed   bool
+	}{
+		{name: "business only"},
+		{name: "agent-runtime without exposed runtime port", withRuntime: true},
+		{name: "malformed init request is discarded", withRuntime: true, malformed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := serving(1)
+			parent.Annotations = map[string]string{sessionbinding.AccessTokenAnnotation: "parent-token"}
+			parent.Spec.Template.Annotations = map[string]string{
+				sessionbinding.AccessTokenAnnotation: "parent-token",
+				agents.AnnotationRuntimeAccessToken:  "shared-token",
+				agents.AnnotationEnvdAccessToken:     "legacy-token",
+				agents.AnnotationRuntimeURL:          "http://old.example.org",
+				agents.AnnotationEnvdURL:             "http://legacy.example.org",
+				agents.AnnotationRuntimeTLSPort:      "",
+				agents.AnnotationInitRuntimeRequest:  `{"accessToken":"shared-token","envVars":{"APP_MODE":"test"}}`,
+			}
+			if tt.withRuntime {
+				parent.Spec.Runtimes = []agents.RuntimeConfig{{Name: agents.RuntimeConfigForInjectAgentRuntime}}
+			}
+			if tt.malformed {
+				parent.Spec.Template.Annotations[agents.AnnotationInitRuntimeRequest] = "{"
+			}
+			before := parent.DeepCopy()
+			sbx := newMember(parent, "revision")
+			require.Equal(t, before, parent)
+			require.Equal(t, parent.Spec.Runtimes, sbx.Spec.Runtimes)
+			require.Empty(t, sbx.Spec.Template.Annotations)
+			require.NotContains(t, sbx.Annotations, agents.AnnotationInitRuntimeRequest)
+			require.NotContains(t, sbx.Annotations, sessionbinding.AccessTokenAnnotation)
+			require.NotContains(t, sbx.Annotations, agents.AnnotationEnvdAccessToken)
+			require.NotContains(t, sbx.Annotations, agents.AnnotationRuntimeURL)
+			require.NotContains(t, sbx.Annotations, agents.AnnotationEnvdURL)
+			require.NotContains(t, sbx.Annotations, agents.AnnotationRuntimeTLSPort)
+			token := sbx.Annotations[agents.AnnotationRuntimeAccessToken]
+			require.NoError(t, uuid.Validate(token))
 		})
 	}
 }

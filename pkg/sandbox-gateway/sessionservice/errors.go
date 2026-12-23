@@ -52,6 +52,9 @@ var (
 	// generic body as ErrInvalidRequest.
 	ErrInvalidSessionID = &Error{http.StatusBadRequest, "InvalidSessionID"}
 
+	ErrUnauthorized                 = &Error{http.StatusUnauthorized, "Unauthorized"}
+	ErrServiceCredentialUnavailable = &Error{http.StatusServiceUnavailable, "ServiceCredentialUnavailable"}
+
 	// ErrPortNotAllowed means the requested port is absent from spec.ports.
 	ErrPortNotAllowed = &Error{http.StatusForbidden, "PortNotAllowed"}
 

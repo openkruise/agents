@@ -45,6 +45,7 @@ import (
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
 // reconcileReplicas owns revisions, creation and retirement intent. It never
@@ -301,12 +302,24 @@ func newMember(parent *agents.SessionService, revision string) *agents.Sandbox {
 	}
 	template.Labels[sessionbinding.SessionServiceUIDLabel] = string(parent.UID)
 	template.Labels[sessionbinding.SessionServiceRevisionLabel] = revision
+	// Credentials and runtime destinations belong to one member. Never inherit
+	// them from a copied template or expose them through Pod annotations.
+	delete(template.Annotations, sessionbinding.AccessTokenAnnotation)
+	delete(template.Annotations, agents.AnnotationRuntimeAccessToken)
+	delete(template.Annotations, agents.AnnotationEnvdAccessToken)
+	delete(template.Annotations, agents.AnnotationInitRuntimeRequest)
+	delete(template.Annotations, agents.AnnotationRuntimeURL)
+	delete(template.Annotations, agents.AnnotationEnvdURL)
+	// PodControl stamps the TLS capability for the new Pod before creation.
+	delete(template.Annotations, agents.AnnotationRuntimeTLSPort)
 	annotations := maps.Clone(template.Annotations)
 	if annotations == nil {
 		annotations = map[string]string{}
 	}
 	annotations[sessionbinding.BindingsAnnotation] = "{}"
 	delete(annotations, sessionbinding.StateAnnotation)
+	// The Gateway needs a per-member token even when no runtime is injected.
+	annotations[agents.AnnotationRuntimeAccessToken] = runtimeconfig.NewDefaultAccessToken()
 	return &agents.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName:    memberPrefix(parent),

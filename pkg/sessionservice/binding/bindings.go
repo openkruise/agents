@@ -29,6 +29,8 @@ import (
 )
 
 const (
+	// AccessTokenAnnotation belongs to the parent only, never to its members.
+	AccessTokenAnnotation       = "agents.kruise.io/access-token"
 	SessionServiceUIDLabel      = "agents.kruise.io/session-service-uid"
 	SessionServiceRevisionLabel = "agents.kruise.io/session-service-revision"
 	BindingsAnnotation          = "agents.kruise.io/session-bindings"
