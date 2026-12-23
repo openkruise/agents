@@ -243,15 +243,21 @@ func TestCLIExitCodeContract(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cmd := exec.Command(binary, tt.args...)
 			output, err := cmd.CombinedOutput()
-			if err == nil {
-				t.Fatalf("Expected the CLI to exit non-zero, output: %s", output)
-			}
-			var exitErr *exec.ExitError
-			if !errors.As(err, &exitErr) {
-				t.Fatalf("Expected an exit failure, got: %v", err)
-			}
-			if code := exitErr.ExitCode(); code != tt.wantCode {
-				t.Fatalf("exit code = %d, want %d, output: %s", code, tt.wantCode, output)
+			if tt.wantCode == 0 {
+				if err != nil {
+					t.Fatalf("Expected the CLI to succeed, got: %v, output: %s", err, output)
+				}
+			} else {
+				if err == nil {
+					t.Fatalf("Expected the CLI to exit non-zero, output: %s", output)
+				}
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) {
+					t.Fatalf("Expected an exit failure, got: %v", err)
+				}
+				if code := exitErr.ExitCode(); code != tt.wantCode {
+					t.Fatalf("exit code = %d, want %d, output: %s", code, tt.wantCode, output)
+				}
 			}
 			if tt.wantStderr != "" && !strings.Contains(string(output), tt.wantStderr) {
 				t.Fatalf("Expected stderr to contain %q, got: %s", tt.wantStderr, output)
