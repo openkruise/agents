@@ -2,22 +2,21 @@ name: E2E for sandbox-gateway security
 
 on:
   push:
-    # Release branches keep post-merge coverage; schedules fire only from master.
     branches:
+      - master
       - release-*
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
       - 'examples/**'
-  schedule:
-    # Nightly at 04:30 UTC, staggered after the E2B-latest suite (02:00).
-    - cron: '30 4 * * *'
+      - '.agents/**'
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
       - 'examples/**'
+      - '.agents/**'
   workflow_dispatch: { }
 
 permissions: read-all
@@ -43,9 +42,7 @@ env:
 
 jobs:
   sandbox-gateway-security:
-    # Per-PR runs are opt-in via the test/e2e-full label, which also overrides
-    # draft status; nightly and manual runs always execute.
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'test/e2e-full')
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
