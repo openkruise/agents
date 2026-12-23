@@ -176,21 +176,21 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	remaining := desiredReplicas - currentCount
 	batchSize := min(int(remaining), MaxClaimBatchSize)
 
-	// Step 8: Perform claim
-	claimed, err := c.claimSandboxes(ctx, claim, sandboxSet, batchSize)
+	// Step 8: Perform claim, bounded by the claim timeout so a slow external
+	// approval cannot hold a reconcile worker and locked sandbox past ClaimTimeout.
+	claimStart := time.Now()
+	if args.NewStatus.ClaimStartTime != nil && !args.NewStatus.ClaimStartTime.IsZero() {
+		claimStart = args.NewStatus.ClaimStartTime.Time
+	}
+	claimCtx, cancel := context.WithDeadline(ctx, claimStart.Add(claimTimeoutDuration(claim)))
+	claimed, err := c.claimSandboxes(claimCtx, claim, sandboxSet, batchSize)
+	cancel()
 	if err != nil {
-		if errors.Is(err, externalhook.ErrMisconfigured) || errors.Is(err, externalhook.ErrRejected) || errors.Is(err, externalhook.ErrInvalidMetadata) {
+		if reason := externalWebhookTerminalReason(err); reason != "" {
 			// Terminal configuration error, invalid gate metadata, or definitive
 			// external refusal: retrying only burns pool instances until ClaimTimeout.
 			// Complete with the real reason, retaining any instances this batch
 			// already claimed.
-			reason := "ExternalWebhookMisconfigured"
-			switch {
-			case errors.Is(err, externalhook.ErrInvalidMetadata):
-				reason = "ExternalWebhookInvalidMetadata"
-			case errors.Is(err, externalhook.ErrRejected):
-				reason = "ExternalWebhookRejected"
-			}
 			msg := err.Error()
 			log.Info("External webhook terminal failure, completing claim without retry", "reason", reason, "err", err)
 			c.recorder.Event(claim, "Warning", reason, msg)
@@ -201,6 +201,13 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 			}
 			sandboxSetClaimsTotal.WithLabelValues(claim.Namespace, "failed").Inc()
 			return NoRequeue(), nil
+		}
+		if errors.Is(claimCtx.Err(), context.DeadlineExceeded) {
+			elapsed := time.Since(claimStart)
+			log.Info("Claim timeout reached while claiming sandboxes", "elapsed", elapsed, "err", err)
+			args.NewStatus.ClaimedReplicas = currentCount + int32(claimed) // #nosec G115 -- K8s object count
+			transitionToCompletedWithTimeout(args.NewStatus, elapsed, claim)
+			return RequeueImmediately(), nil
 		}
 		if errors.Is(err, ErrInvalidClaimSpec) {
 			// Strip the generic "failed to build claim options" wrapper so users
@@ -346,6 +353,27 @@ func (c *commonControl) claimSandboxes(ctx context.Context, claim *agentsv1alpha
 	}
 
 	return claimedCount, err
+}
+
+func claimTimeoutDuration(claim *agentsv1alpha1.SandboxClaim) time.Duration {
+	if claim != nil && claim.Spec.ClaimTimeout != nil && claim.Spec.ClaimTimeout.Duration > 0 {
+		return claim.Spec.ClaimTimeout.Duration
+	}
+	return claimengine.DefaultClaimTimeout
+}
+
+// externalWebhookTerminalReason maps the external gate terminal errors onto
+// their claim completion reasons.
+func externalWebhookTerminalReason(err error) string {
+	switch {
+	case errors.Is(err, externalhook.ErrInvalidMetadata):
+		return "ExternalWebhookInvalidMetadata"
+	case errors.Is(err, externalhook.ErrRejected):
+		return "ExternalWebhookRejected"
+	case errors.Is(err, externalhook.ErrMisconfigured):
+		return "ExternalWebhookMisconfigured"
+	}
+	return ""
 }
 
 // validateClaimReservedKeys rejects claim specs that set system-owned
