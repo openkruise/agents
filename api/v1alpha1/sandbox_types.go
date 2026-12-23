@@ -57,14 +57,8 @@ const (
 // Only Sandbox requires an inline template; the shared field remains optional to support SandboxSet templateRef.
 // +kubebuilder:validation:XValidation:rule="has(self.template)",message="spec.template is required"
 //
-// The volumeClaimTemplates rejection the Reclaim strategy needs cannot live here:
-// controller-gen emits that field with x-kubernetes-preserve-unknown-fields and no
-// declared type, and the API server's CEL compiler refuses to resolve an untyped
-// field, so any rule mentioning it fails CRD installation. It is enforced in the
-// SandboxSet and SandboxTemplate validating webhooks instead, which is also where a
-// Reclaim pool is actually defined, and ReclaimControl refuses to adopt for a
-// sandbox that still carries PVC templates so a directly-created Sandbox degrades
-// to a cold start rather than resuming onto a Pod that can never mount its volumes.
+// CEL cannot validate Reclaim's PVC restriction because volumeClaimTemplates is
+// untyped. The SandboxSet and SandboxTemplate validating webhooks enforce it.
 // +kubebuilder:validation:XValidation:rule="!has(self.pauseStrategy) || !has(self.pauseStrategy.type) || self.pauseStrategy.type != 'Reclaim' || !has(self.persistentContents) || !self.persistentContents.exists(c, c == 'memory' || c == 'ip')",message="pauseStrategy.type=Reclaim cannot preserve memory or ip: the Pod is dropped on pause and a donor Pod from the pool has neither the original memory image nor the original IP"
 type SandboxSpec struct {
 	// Paused indicates whether pause the sandbox pod.
