@@ -528,6 +528,11 @@ func TestCreateSandbox_SecurityProfile(t *testing.T) {
 		{name: "invalid CIDR", profile: `{"tcpRules":[{"name":"deny","match":[{"cidrs":["bad"]}],"action":"Deny"}]}`, wantMessage: "invalid IP or CIDR"},
 		{name: "invalid port", profile: `{"tcpRules":[{"name":"deny","match":[{"ports":[0]}],"action":"Deny"}]}`, wantMessage: "outside 1-65535"},
 		{name: "null match", profile: `{"tcpRules":[{"name":"allow","match":[null],"action":"Allow"}]}`, wantMessage: "expected an object"},
+		{name: "inline FQDN", profile: `{"tcpRules":[{"name":"allow","match":[{"fqdns":["db.example.com"]}],"action":"Allow"}]}`, wantMessage: `unknown field "fqdns"`},
+		{name: "inline service", profile: `{"tcpRules":[{"name":"allow","match":[{"services":[{"name":"db"}]}],"action":"Allow"}]}`, wantMessage: `unknown field "services"`},
+		{name: "inline workload", profile: `{"tcpRules":[{"name":"allow","match":[{"workloads":[{"namespace":"ns","selector":{"app":"db"}}]}],"action":"Allow"}]}`, wantMessage: `unknown field "workloads"`},
+		{name: "empty inline services", profile: `{"tcpRules":[{"name":"allow","match":[{"services":[]}],"action":"Allow"}]}`, wantMessage: `unknown field "services"`},
+		{name: "null inline workloads", profile: `{"tcpRules":[{"name":"allow","match":[{"workloads":null}],"action":"Allow"}]}`, wantMessage: `unknown field "workloads"`},
 		{name: "duplicate name", profile: `{"tcpRules":[{"name":"same","match":[{}],"action":"Allow"},{"name":"same","match":[{}],"action":"Deny"}]}`, wantMessage: "duplicate name"},
 	}
 	for _, tt := range tests {

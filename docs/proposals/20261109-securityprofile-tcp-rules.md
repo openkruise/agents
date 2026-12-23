@@ -15,10 +15,28 @@ egress, and UDP semantics.
 ## API and evaluation
 
 `tcpRules` is an ordered list of named rules. Each rule has one or more `match`
-entries and a required `action`, either `Allow` or `Deny`. Match entries are ORed;
-CIDRs and ports within an entry are ANDed, with entries within each field ORed.
-Omitted CIDRs or ports match any address or port. An empty match entry matches
+entries and a required `action`, either `Allow` or `Deny`. A rule matches if any
+entry matches both the destination address and port. An empty entry matches
 all destinations.
+
+Each entry combines addresses from four optional lists. The destination can
+match an address from any list.
+
+- `cidrs` accepts IPv4 and IPv6 addresses and networks. A single address is
+  equivalent to an IPv4 `/32` or IPv6 `/128` prefix. Consumers validate the syntax.
+- `fqdns` uses the IP addresses that DNS returns for exact names. Other names
+  that share these addresses can also match. Use application rules to check
+  the HTTP host or TLS SNI.
+- `services` includes each Service's primary ClusterIP and EndpointSlice IPs.
+  The namespace defaults to the profile's namespace or the root namespace for
+  a GlobalSecurityProfile.
+- `workloads` selects Pod IPs by namespace and labels.
+
+An entry without address conditions matches any address. A configured target
+that resolves to no addresses contributes nothing to either an Allow or a Deny
+rule. If no configured target yields an address, the entry matches nothing.
+An omitted or empty `ports` list matches any port. Otherwise the destination
+port must appear in the list. Service port mappings do not change this check.
 
 1. Select applicable profiles using their existing namespace, selector, and
    priority ordering. Both rule chains follow that same profile order.
@@ -79,12 +97,38 @@ spec:
 The TCP catch-all denies remaining IPv4 connections, including unmatched TLS
 with valid SNI. Explicitly permitted HTTPS requests skip it.
 
+## Example with dynamic destinations
+
+The following rules allow connections on port 5432 to a database Service,
+matching Pods, or the current DNS addresses of `db.example.com`.
+
+```yaml
+tcpRules:
+- name: allow-databases
+  match:
+  - services:
+    - name: database
+    workloads:
+    - namespace: data
+      selector:
+        app: postgres
+    fqdns: ["db.example.com"]
+    ports: [5432]
+  action: Allow
+- name: deny-rest
+  match: [{}]
+  action: Deny
+```
+
+If DNS returns no addresses, the Service and Pod addresses can still match.
+If all three lists yield no addresses, evaluation continues to `deny-rest`.
+
 ## Compatibility and scope
 
-The new field is optional; profiles without TCP rules retain their existing
-behavior. Action values follow existing capitalized Kubernetes API enums.
-This change adds Go types, generated schemas, and documentation only. Enforcement
-is provided by a supporting gateway implementation. It adds no Sandbox field,
-annotation, controller behavior, or TrafficPolicy changes.
+Profiles that use only `cidrs` and `ports` retain their existing behavior.
+Sandbox annotations continue to support only these two TCP match fields.
+The gateway enforces the rules. TrafficPolicy behavior stays the same.
 
-`tcpRules.match.cidrs` accepts individual IPv4/IPv6 addresses as well as CIDRs. A single address is equivalent to an IPv4 `/32` or IPv6 `/128` prefix. Address syntax is validated by gateway consumers; the CRD preserves both forms without a CIDR-only format constraint.
+Update the CRDs and consumers before using dynamic destinations. An older
+schema can drop unknown fields and an older consumer can ignore them. Either
+can leave an entry with no address conditions, which matches any address.

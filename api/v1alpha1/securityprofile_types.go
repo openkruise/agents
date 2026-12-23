@@ -976,8 +976,8 @@ type TCPRule struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name"`
-	// Match lists alternative conditions. Entries are ORed; fields within
-	// an entry are ANDed. An empty entry matches every destination.
+	// Match lists alternative conditions. Each entry matches a destination
+	// address and port. An empty entry matches every destination.
 	// +kubebuilder:validation:MinItems=1
 	Match []TCPMatch `json:"match"`
 	// Action is required and has no default. Allow permits the destination;
@@ -986,12 +986,30 @@ type TCPRule struct {
 }
 
 // TCPMatch matches a forwarding destination IP address and port.
+// CIDRs, FQDNs, Services and Workloads contribute addresses to a single set.
+// Omitting all address conditions matches any address. A configured target
+// that resolves to no addresses matches nothing. The port must also match.
+// Sandbox annotations support only CIDRs and Ports.
 type TCPMatch struct {
 	// CIDRs lists IPv4 or IPv6 addresses or networks. A single address matches
-	// only that address (IPv4 /32 or IPv6 /128). Entries are ORed; an omitted
-	// or empty list matches any address. Consumers validate address syntax.
+	// only that address (IPv4 /32 or IPv6 /128). Consumers validate address syntax.
 	// +optional
 	CIDRs []string `json:"cidrs,omitempty"`
+	// FQDNs lists exact DNS names whose resolved IP addresses match.
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	FQDNs []string `json:"fqdns,omitempty"`
+	// Services selects Service and endpoint IP addresses. The namespace defaults
+	// to the profile namespace or the root namespace for global profiles.
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	Services []TrafficPolicyServiceRef `json:"services,omitempty"`
+	// Workloads selects Pod IP addresses by namespace and labels.
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	Workloads []TrafficPolicyWorkloadRef `json:"workloads,omitempty"`
 	// Ports lists destination ports. Entries are ORed. An omitted or empty
 	// list matches any port.
 	// +optional

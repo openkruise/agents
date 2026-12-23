@@ -1469,19 +1469,31 @@ spec:
                       type: string
                     match:
                       description: |-
-                        Match lists alternative conditions. Entries are ORed; fields within
-                        an entry are ANDed. An empty entry matches every destination.
+                        Match lists alternative conditions. Each entry matches a destination
+                        address and port. An empty entry matches every destination.
                       items:
-                        description: TCPMatch matches a forwarding destination IP
-                          address and port.
+                        description: |-
+                          TCPMatch matches a forwarding destination IP address and port.
+                          CIDRs, FQDNs, Services and Workloads contribute addresses to a single set.
+                          Omitting all address conditions matches any address. A configured target
+                          that resolves to no addresses matches nothing. The port must also match.
+                          Sandbox annotations support only CIDRs and Ports.
                         properties:
                           cidrs:
                             description: |-
                               CIDRs lists IPv4 or IPv6 addresses or networks. A single address matches
-                              only that address (IPv4 /32 or IPv6 /128). Entries are ORed; an omitted
-                              or empty list matches any address. Consumers validate address syntax.
+                              only that address (IPv4 /32 or IPv6 /128). Consumers validate address syntax.
                             items:
                               type: string
+                            type: array
+                          fqdns:
+                            description: FQDNs lists exact DNS names whose resolved
+                              IP addresses match.
+                            items:
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            minItems: 1
                             type: array
                           ports:
                             description: |-
@@ -1492,6 +1504,57 @@ spec:
                               maximum: 65535
                               minimum: 1
                               type: integer
+                            type: array
+                          services:
+                            description: |-
+                              Services selects Service and endpoint IP addresses. The namespace defaults
+                              to the profile namespace or the root namespace for global profiles.
+                            items:
+                              description: |-
+                                TrafficPolicyServiceRef references a Kubernetes Service by name and
+                                optional namespace.
+                              properties:
+                                name:
+                                  description: Name is the Service resource name.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                                namespace:
+                                  description: |-
+                                    Namespace defaults to the enclosing resource's namespace for namespaced
+                                    resources and the root namespace for global resources.
+                                  maxLength: 63
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            minItems: 1
+                            type: array
+                          workloads:
+                            description: Workloads selects Pod IP addresses by namespace
+                              and labels.
+                            items:
+                              description: TrafficPolicyWorkloadRef selects Pod IP
+                                addresses by namespace and labels.
+                              properties:
+                                namespace:
+                                  description: Namespace of the target pods.
+                                  maxLength: 63
+                                  minLength: 1
+                                  type: string
+                                selector:
+                                  additionalProperties:
+                                    type: string
+                                  description: Selector is a label selector that matches
+                                    the target pods.
+                                  maxProperties: 10
+                                  type: object
+                              required:
+                              - namespace
+                              - selector
+                              type: object
+                            minItems: 1
                             type: array
                         type: object
                       minItems: 1

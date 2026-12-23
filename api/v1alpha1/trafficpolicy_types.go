@@ -33,16 +33,15 @@ const (
 )
 
 // TrafficPolicyServiceRef references a Kubernetes Service by name and
-// optional namespace. When Namespace is omitted, the Service is looked up
-// in the same namespace as the TrafficPolicy.
+// optional namespace.
 type TrafficPolicyServiceRef struct {
 	// Name is the Service resource name.
 	//
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name"`
-	// Namespace is the namespace of the target Service. When omitted, defaults
-	// to the namespace of the enclosing TrafficPolicy.
+	// Namespace defaults to the enclosing resource's namespace for namespaced
+	// resources and the root namespace for global resources.
 	//
 	// +optional
 	// +kubebuilder:validation:MinLength=1
@@ -50,8 +49,7 @@ type TrafficPolicyServiceRef struct {
 	Namespace string `json:"namespace,omitempty"`
 }
 
-// TrafficPolicyWorkloadRef selects pods by namespace and label selector.
-// The IP addresses of all matching pods are collected into the IPSet.
+// TrafficPolicyWorkloadRef selects Pod IP addresses by namespace and labels.
 type TrafficPolicyWorkloadRef struct {
 	// Namespace of the target pods.
 	//

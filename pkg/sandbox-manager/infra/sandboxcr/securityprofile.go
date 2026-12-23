@@ -33,9 +33,22 @@ import (
 
 type inlineSecurityProfile struct {
 	Rules    []agentsv1alpha1.SecurityRule         `json:"rules,omitempty"`
-	TCPRules []agentsv1alpha1.TCPRule              `json:"tcpRules,omitempty"`
+	TCPRules []inlineTCPRule                       `json:"tcpRules,omitempty"`
 	Inputs   []agentsv1alpha1.SecurityProfileInput `json:"inputs,omitempty"`
 	Audit    []agentsv1alpha1.AuditAction          `json:"audit,omitempty"`
+}
+
+// Inline profiles support only static destinations. Keep the wire type
+// separate so the strict decoder rejects CRD-only match fields.
+type inlineTCPRule struct {
+	Name   string                       `json:"name"`
+	Match  []*inlineTCPMatch            `json:"match"`
+	Action agentsv1alpha1.TCPActionType `json:"action"`
+}
+
+type inlineTCPMatch struct {
+	CIDRs []string `json:"cidrs,omitempty"`
+	Ports []int32  `json:"ports,omitempty"`
 }
 
 func (i *Infra) parseSecurityProfileOptions(native infra.SecurityProfileOptions, headerRulesProvided bool) (string, []agentsv1alpha1.SecurityRule, error) {
@@ -121,25 +134,6 @@ func parseInlineSecurityProfile(raw string) (string, error) {
 	if err := validateInlineTCPRules(profile.TCPRules); err != nil {
 		return "", err
 	}
-	// encoding/json decodes null into a zero TCPMatch, which means match all.
-	// Check the wire value before persisting a profile containing an explicit null.
-	if len(profile.TCPRules) > 0 && strings.Contains(raw, "null") {
-		var wire struct {
-			TCPRules []struct {
-				Match []*struct{} `json:"match"`
-			} `json:"tcpRules"`
-		}
-		if err := json.Unmarshal([]byte(raw), &wire); err != nil {
-			return "", fmt.Errorf("invalid tcpRules: %w", err)
-		}
-		for i, rule := range wire.TCPRules {
-			for j, match := range rule.Match {
-				if match == nil {
-					return "", fmt.Errorf("tcpRules[%d].match[%d]: expected an object", i, j)
-				}
-			}
-		}
-	}
 	encoded, err := json.Marshal(profile)
 	if err != nil {
 		return "", fmt.Errorf("encode profile: %w", err)
@@ -150,7 +144,7 @@ func parseInlineSecurityProfile(raw string) (string, error) {
 	return string(encoded), nil
 }
 
-func validateInlineTCPRules(rules []agentsv1alpha1.TCPRule) error {
+func validateInlineTCPRules(rules []inlineTCPRule) error {
 	if len(rules) > maxSecurityRules {
 		return fmt.Errorf("tcpRules: at most %d rules are allowed", maxSecurityRules)
 	}
@@ -170,6 +164,9 @@ func validateInlineTCPRules(rules []agentsv1alpha1.TCPRule) error {
 			return fmt.Errorf("tcpRules[%d]: match must contain at least one clause", i)
 		}
 		for j, match := range rule.Match {
+			if match == nil {
+				return fmt.Errorf("tcpRules[%d].match[%d]: expected an object", i, j)
+			}
 			for _, value := range match.CIDRs {
 				if !isValidTCPDestination(value) {
 					return fmt.Errorf("tcpRules[%d].match[%d]: invalid IP or CIDR %q", i, j, value)

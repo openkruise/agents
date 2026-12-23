@@ -111,8 +111,8 @@ spec:
                                     type: string
                                   namespace:
                                     description: |-
-                                      Namespace is the namespace of the target Service. When omitted, defaults
-                                      to the namespace of the enclosing TrafficPolicy.
+                                      Namespace defaults to the enclosing resource's namespace for namespaced
+                                      resources and the root namespace for global resources.
                                     maxLength: 63
                                     minLength: 1
                                     type: string
@@ -222,8 +222,8 @@ spec:
                                     type: string
                                   namespace:
                                     description: |-
-                                      Namespace is the namespace of the target Service. When omitted, defaults
-                                      to the namespace of the enclosing TrafficPolicy.
+                                      Namespace defaults to the enclosing resource's namespace for namespaced
+                                      resources and the root namespace for global resources.
                                     maxLength: 63
                                     minLength: 1
                                     type: string
@@ -318,8 +318,8 @@ spec:
                                     type: string
                                   namespace:
                                     description: |-
-                                      Namespace is the namespace of the target Service. When omitted, defaults
-                                      to the namespace of the enclosing TrafficPolicy.
+                                      Namespace defaults to the enclosing resource's namespace for namespaced
+                                      resources and the root namespace for global resources.
                                     maxLength: 63
                                     minLength: 1
                                     type: string
@@ -429,8 +429,8 @@ spec:
                                     type: string
                                   namespace:
                                     description: |-
-                                      Namespace is the namespace of the target Service. When omitted, defaults
-                                      to the namespace of the enclosing TrafficPolicy.
+                                      Namespace defaults to the enclosing resource's namespace for namespaced
+                                      resources and the root namespace for global resources.
                                     maxLength: 63
                                     minLength: 1
                                     type: string
