@@ -50,6 +50,13 @@ var ErrRejected = errors.New("external webhook rejected the request")
 // classified as platform misconfiguration.
 var ErrInvalidMetadata = errors.New("external webhook metadata is invalid")
 
+// Distribution-supplied approvers typically discover self-hosted webhook
+// Services and their backing Pods through Kubernetes Endpoints and
+// EndpointSlices. The generated controller ClusterRole therefore grants read
+// access to both even though the community build ships no concrete Approver.
+// +kubebuilder:rbac:groups=core,resources=endpoints,verbs=get;list;watch
+// +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
+
 // Approver is the external webhook implementation supplied by the
 // distribution. Approve blocks until the external system decides and returns
 // nil only when the operation is approved; any error blocks the gated step.

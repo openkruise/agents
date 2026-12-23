@@ -37,6 +37,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/cache"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
@@ -81,7 +82,7 @@ func (c *commonControl) ensureCheckpointClaim(ctx context.Context, args ClaimArg
 	}
 	failed, err := c.observeCheckpointClaimReplicas(ctx, args, list.Items, desired)
 	if err != nil {
-		return NoRequeue(), err
+		return c.completeCheckpointWebhookFailure(args, err)
 	}
 	if args.NewStatus.ClaimedReplicas == desired {
 		transitionToCompletedWithSuccess(args.NewStatus, claim)
@@ -210,6 +211,9 @@ func (c *commonControl) createCheckpointClaimReplicas(ctx context.Context, args 
 		}
 		return NoRequeue(), err
 	}
+	if err := validateCheckpointWebhookMetadata(claim, spec); err != nil {
+		return c.completeCheckpointWebhookFailure(args, err)
+	}
 
 	for created := 0; created < batchSize; created++ {
 		if err := ctx.Err(); err != nil {
@@ -333,6 +337,7 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 		return nil, fmt.Errorf("%w: recovery template name cannot be used as a delivery label: %v", ErrInvalidClaimSpec, errs)
 	}
 	request := claim.Spec.DeepCopy()
+	webhookAnnotations, webhookLabels := checkpointWebhookMetadata(claim, spec)
 	mounts := request.DynamicVolumesMount
 	if len(request.Runtimes) > 0 && !reflect.DeepEqual(request.Runtimes, spec.Runtimes) {
 		return nil, fmt.Errorf("%w: runtime overrides incompatible with the fixed injection delta are not supported", ErrInvalidClaimSpec)
@@ -368,12 +373,7 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 	maps.Copy(spec.Template.Annotations, annotationutils.FilterBlackListed(request.Annotations))
 
 	annotations := map[string]string{agentsv1alpha1.SandboxAnnotationPriority: "100"}
-	maps.Copy(annotations, request.Annotations)
-	if trigger, ok := spec.Template.Annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook]; ok {
-		if _, overridden := annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook]; !overridden {
-			annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook] = trigger
-		}
-	}
+	maps.Copy(annotations, webhookAnnotations)
 	annotations[agentsv1alpha1.AnnotationCheckpointName] = cp.Name
 	delete(annotations, agentsv1alpha1.AnnotationClaimTime)
 	annotations[agentsv1alpha1.AnnotationSandboxTemplate] = templateName
@@ -412,15 +412,7 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 		}
 		annotations[agentsv1alpha1.AnnotationUpdatedMetadataInClaim] = string(raw)
 	}
-	labels := maps.Clone(request.Labels)
-	if labels == nil {
-		labels = map[string]string{}
-	}
-	if trigger, ok := spec.Template.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook]; ok {
-		if _, overridden := labels[agentsv1alpha1.AnnotationExternalSandboxWebhook]; !overridden {
-			labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = trigger
-		}
-	}
+	labels := webhookLabels
 	labels[agentsv1alpha1.LabelSandboxClaimName] = claim.Name
 	labels[agentsv1alpha1.LabelSandboxIsClaimed] = agentsv1alpha1.True
 	labels[agentsv1alpha1.LabelSandboxClaimMethod] = agentsv1alpha1.ClaimMethodCheckpoint
@@ -432,6 +424,67 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 	}
 	utils.LockSandbox(box, utils.NewLockString(), string(claim.UID))
 	return box, nil
+}
+
+// checkpointWebhookMetadata returns the effective top-level gate metadata a
+// restore Sandbox will carry: claim metadata plus the recovery template's
+// external webhook trigger only when the claim does not override it. Other
+// template metadata stays in spec.Template and is never read by the gate.
+// spec must come from BuildSandboxSpecFromCheckpoint, which guarantees a
+// non-nil Template.
+func checkpointWebhookMetadata(claim *agentsv1alpha1.SandboxClaim, spec *agentsv1alpha1.SandboxSpec) (map[string]string, map[string]string) {
+	annotations := maps.Clone(claim.Spec.Annotations)
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	labels := maps.Clone(claim.Spec.Labels)
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	if trigger, ok := spec.Template.Annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook]; ok {
+		if _, overridden := annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook]; !overridden {
+			annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook] = trigger
+		}
+	}
+	if trigger, ok := spec.Template.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook]; ok {
+		if _, overridden := labels[agentsv1alpha1.AnnotationExternalSandboxWebhook]; !overridden {
+			labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = trigger
+		}
+	}
+	return annotations, labels
+}
+
+// validateCheckpointWebhookMetadata mirrors the claim pre-lock gate checks
+// for checkpoint restores before any restore Sandbox is created, using the
+// same effective metadata helper as buildCheckpointClaimSandbox.
+func validateCheckpointWebhookMetadata(claim *agentsv1alpha1.SandboxClaim, spec *agentsv1alpha1.SandboxSpec) error {
+	annotations, labels := checkpointWebhookMetadata(claim, spec)
+	if !externalhook.Enabled(annotations, labels) {
+		return nil
+	}
+	if !externalhook.HasApprover() {
+		return fmt.Errorf("%w: checkpoint claim %s/%s arms the external webhook", externalhook.ErrMisconfigured, claim.Namespace, claim.Name)
+	}
+	if err := externalhook.ValidateMetadata(annotations, labels); err != nil {
+		return fmt.Errorf("%w: checkpoint claim %s/%s has invalid external webhook metadata: %v",
+			externalhook.ErrInvalidMetadata, claim.Namespace, claim.Name, err)
+	}
+	return nil
+}
+
+// completeCheckpointWebhookFailure converts external-webhook terminal errors
+// into completed Claim status/events instead of retrying until ClaimTimeout.
+func (c *commonControl) completeCheckpointWebhookFailure(args ClaimArgs, err error) (RequeueStrategy, error) {
+	reason := externalWebhookTerminalReason(err)
+	if reason == "" {
+		return NoRequeue(), err
+	}
+	message := err.Error()
+	TransitionToCompleted(args.NewStatus, reason, message)
+	if c.recorder != nil {
+		c.recorder.Event(args.Claim, corev1.EventTypeWarning, reason, message)
+	}
+	return RequeueImmediately(), nil
 }
 
 func checkpointHasAgentRuntime(spec *agentsv1alpha1.SandboxSpec) bool {
