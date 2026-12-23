@@ -219,7 +219,7 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 		// Trace the initialization so its latency is observable in Jaeger;
 		// the writes it performs are tracked by the write-tracking client.
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerAgentRuntimeInit)
-		stopped, err := initializeRuntimeUnlessRejected(ctx, r.initializer, box, newStatus)
+		stopped, err := initializeRuntimeUnlessTerminal(ctx, r.initializer, box, newStatus)
 		tracing.EndSpan(ctx, span, err)
 		if err != nil {
 			return 0, err

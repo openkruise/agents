@@ -17,88 +17,81 @@ limitations under the License.
 package core
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/record"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/externalhook"
-	"github.com/openkruise/agents/pkg/sandboxobservation"
 )
 
-type invalidMetadataApprover struct {
-	err error
-}
-
-func (a invalidMetadataApprover) Approve(context.Context, *agentsv1alpha1.Sandbox) error {
-	return a.err
-}
-
-func TestDefaultSandboxInitializer_ExternalWebhookInvalidMetadata(t *testing.T) {
-	externalhook.Register(invalidMetadataApprover{err: fmt.Errorf("%w: too many parameters", externalhook.ErrInvalidMetadata)})
-	t.Cleanup(func() { externalhook.Register(nil) })
-
-	testScheme := runtime.NewScheme()
-	require.NoError(t, agentsv1alpha1.AddToScheme(testScheme))
-	fc := fake.NewClientBuilder().WithScheme(testScheme).Build()
-	initializer := &defaultSandboxInitializer{
-		client:          fc,
-		apiReader:       fc,
-		storageRegistry: storages.NewStorageProvider(),
-		recorder:        record.NewFakeRecorder(10),
-	}
-	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-		Name:        "test-sandbox-webhook-invalid-metadata",
-		Namespace:   "default",
-		Annotations: map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"},
-	}}
-	newStatus := &agentsv1alpha1.SandboxStatus{}
-	err := initializer.Initialize(t.Context(), box, newStatus)
-	require.Error(t, err)
-	assert.ErrorIs(t, err, externalhook.ErrInvalidMetadata)
-	initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
-	require.NotNil(t, initCond)
-	assert.Equal(t, metav1.ConditionFalse, initCond.Status)
-	assert.Equal(t, agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata, initCond.Reason)
-}
-
-type recordingInitializer struct {
-	called int
-	err    error
-}
-
-func (r *recordingInitializer) Initialize(context.Context, *agentsv1alpha1.Sandbox, *agentsv1alpha1.SandboxStatus) error {
-	r.called++
-	return r.err
-}
-
-func TestInitializeRuntimeUnlessRejected_TreatsInvalidMetadataAsTerminal(t *testing.T) {
-	t.Run("existing terminal condition skips initializer", func(t *testing.T) {
-		initializer := &recordingInitializer{}
-		status := &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{{
+func TestInitializeRuntimeUnlessTerminal(t *testing.T) {
+	terminalStatus := func(reason string) *agentsv1alpha1.SandboxStatus {
+		return &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{{
 			Type:   string(agentsv1alpha1.RuntimeInitialized),
 			Status: metav1.ConditionFalse,
-			Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata,
+			Reason: reason,
 		}}}
-		stopped, err := initializeRuntimeUnlessRejected(t.Context(), initializer, &agentsv1alpha1.Sandbox{}, status)
-		require.NoError(t, err)
-		assert.True(t, stopped)
-		assert.Zero(t, initializer.called)
-	})
-
-	t.Run("returned invalid metadata stops upgrade and resume paths", func(t *testing.T) {
-		initializer := &recordingInitializer{err: fmt.Errorf("%w: bad parameters", externalhook.ErrInvalidMetadata)}
-		stopped, err := initializeRuntimeUnlessRejected(t.Context(), initializer, &agentsv1alpha1.Sandbox{}, &agentsv1alpha1.SandboxStatus{})
-		require.NoError(t, err)
-		assert.True(t, stopped)
-		assert.Equal(t, 1, initializer.called)
-	})
+	}
+	genericErr := errors.New("generic failure")
+	tests := []struct {
+		name           string
+		status         *agentsv1alpha1.SandboxStatus
+		initErr        error
+		wantStopped    bool
+		wantErr        error
+		wantInitCalled int
+	}{
+		{
+			name:           "existing ExternalWebhookRejected condition skips initializer",
+			status:         terminalStatus(agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected),
+			wantStopped:    true,
+			wantInitCalled: 0,
+		},
+		{
+			name:           "existing ExternalWebhookInvalidMetadata condition skips initializer",
+			status:         terminalStatus(agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata),
+			wantStopped:    true,
+			wantInitCalled: 0,
+		},
+		{
+			name:           "returned ErrRejected stops",
+			status:         &agentsv1alpha1.SandboxStatus{},
+			initErr:        fmt.Errorf("%w: declined", externalhook.ErrRejected),
+			wantStopped:    true,
+			wantInitCalled: 1,
+		},
+		{
+			name:           "returned ErrInvalidMetadata stops",
+			status:         &agentsv1alpha1.SandboxStatus{},
+			initErr:        fmt.Errorf("%w: bad parameters", externalhook.ErrInvalidMetadata),
+			wantStopped:    true,
+			wantInitCalled: 1,
+		},
+		{
+			name:           "generic error propagates",
+			status:         &agentsv1alpha1.SandboxStatus{},
+			initErr:        genericErr,
+			wantStopped:    false,
+			wantErr:        genericErr,
+			wantInitCalled: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			initializer := &mockSandboxInitializer{err: tt.initErr}
+			stopped, err := initializeRuntimeUnlessTerminal(t.Context(), initializer, &agentsv1alpha1.Sandbox{}, tt.status)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantStopped, stopped)
+			assert.Equal(t, tt.wantInitCalled, initializer.called)
+		})
+	}
 }

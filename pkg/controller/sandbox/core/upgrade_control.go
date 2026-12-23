@@ -458,7 +458,7 @@ func (r *UpgradeControl) handleResuming(ctx context.Context, args EnsureFuncArgs
 	r.syncStatusFromPod(pod, newStatus, false)
 	// Installer PostUpgrade hooks use the resumed Pod rather than an initialized replacement.
 	if hasUpgradeAction(box, true) || (RequiresInstallerUpgrade(box) && hasUpgradeAction(box, false)) {
-		stopped, err := initializeRuntimeUnlessRejected(ctx, r.initializer, box, newStatus)
+		stopped, err := initializeRuntimeUnlessTerminal(ctx, r.initializer, box, newStatus)
 		if err != nil {
 			return err
 		}
@@ -529,7 +529,7 @@ func (r *UpgradeControl) performInplaceUpgrade(ctx context.Context, args EnsureF
 		}
 		r.syncStatusFromPod(pod, newStatus, false)
 		// Initialize after the in-place upgrade completes; only successful initialization allows PostUpgrade.
-		stopped, initErr := initializeRuntimeUnlessRejected(ctx, r.initializer, box, newStatus)
+		stopped, initErr := initializeRuntimeUnlessTerminal(ctx, r.initializer, box, newStatus)
 		if initErr != nil {
 			return false, initErr
 		}
@@ -692,7 +692,7 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 	r.syncStatusFromPod(pod, newStatus, false)
 
 	// Step 4: Perform post-recreate-upgrade initialization (re-init runtime, re-mount CSI).
-	stopped, initErr := initializeRuntimeUnlessRejected(ctx, r.initializer, box, newStatus)
+	stopped, initErr := initializeRuntimeUnlessTerminal(ctx, r.initializer, box, newStatus)
 	if initErr != nil {
 		return false, initErr
 	}

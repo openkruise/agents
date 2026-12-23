@@ -119,12 +119,12 @@ func runtimeInitExternalWebhookTerminal(status *agentsv1alpha1.SandboxStatus) bo
 	return false
 }
 
-// initializeRuntimeUnlessRejected runs initializer unless the sandbox already
+// initializeRuntimeUnlessTerminal runs initializer unless the sandbox already
 // stopped initialization on a terminal external webhook outcome (refusal or
 // invalid metadata). Such an outcome returned by this call is converted to
 // stop=true so shared and upgrade paths do not keep retrying the external
 // service.
-func initializeRuntimeUnlessRejected(ctx context.Context, initializer SandboxInitializer,
+func initializeRuntimeUnlessTerminal(ctx context.Context, initializer SandboxInitializer,
 	box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) (stopped bool, err error) {
 	if runtimeInitExternalWebhookTerminal(newStatus) {
 		return true, nil
