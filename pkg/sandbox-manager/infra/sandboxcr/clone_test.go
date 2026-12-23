@@ -1563,6 +1563,11 @@ func TestCloneSandbox(t *testing.T) {
 			postCheck: func(t *testing.T, sbx *Sandbox, metrics CloneAttemptMetrics) {
 				assert.NotNil(t, sbx)
 				assert.Equal(t, user, sbx.GetAnnotations()[v1alpha1.AnnotationOwner])
+				assert.NotContains(t, sbx.GetAnnotations(), v1alpha1.AnnotationSandboxTemplate)
+				assert.Equal(t, checkpointID, sbx.GetAnnotations()[v1alpha1.AnnotationRestoreFrom])
+				require.NotNil(t, sbx.Spec.Template)
+				require.Len(t, sbx.Spec.Template.Spec.Containers, 1)
+				assert.Equal(t, "test-image", sbx.Spec.Template.Spec.Containers[0].Image)
 				assert.Equal(t, checkpointID, sbx.GetLabels()[v1alpha1.LabelSandboxTemplate])
 				assert.Equal(t, "true", sbx.GetLabels()[v1alpha1.LabelSandboxIsClaimed])
 				assert.NotContains(t, sbx.GetLabels(), v1alpha1.LabelSandboxClaimMethod)

@@ -423,6 +423,16 @@ func prepareSandboxFromCheckpoint(ctx context.Context, opts infra.CloneSandboxOp
 	network.applyTo(sbx)
 	requestJWTAuth, requestJWTAuthProvided := opts.Metadata[identity.AnnotationEnableJwtAuth]
 	RestoreAnnotationsFromCheckpoint(cp, sbx.Sandbox)
+
+	// A direct snapshot ID (TemplateBuild == nil) uses the Checkpoint's same-named
+	// companion SandboxTemplate to populate the clone's inline template. Do not
+	// record the companion as the baseline: deleting the Checkpoint also deletes it.
+	// A template name or Build ID that resolves to a Build Version with a Checkpoint
+	// (TemplateBuild != nil) uses that Version as the baseline. Keep its reference.
+	if opts.TemplateBuild == nil {
+		delete(sbx.Annotations, v1alpha1.AnnotationSandboxTemplate)
+	}
+
 	// Explicit clone settings take precedence over values restored from the checkpoint.
 	if requestJWTAuthProvided {
 		sbx.Annotations[identity.AnnotationEnableJwtAuth] = requestJWTAuth
