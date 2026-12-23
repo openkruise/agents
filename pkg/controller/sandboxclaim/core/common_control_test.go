@@ -1922,6 +1922,33 @@ func TestCommonControl_CheckpointClaimWebhookGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("template-only metadata is not rejected by the restore precheck", func(t *testing.T) {
+		externalhook.Register(rejectingGateApprover{})
+		t.Cleanup(func() { externalhook.Register(nil) })
+		externalhook.RegisterMetadataValidator(func(annotations, labels map[string]string) error {
+			if annotations["network.agents.alibabacloud.com/bad"] != "" {
+				return fmt.Errorf("bad gate parameters")
+			}
+			return nil
+		})
+		t.Cleanup(func() { externalhook.RegisterMetadataValidator(nil) })
+		armed := tpl(true)
+		armed.Spec.Template.Annotations["network.agents.alibabacloud.com/bad"] = "x"
+		armed.Spec.Template.Labels = map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"}
+		claim := newClaim()
+		control, cli, _ := run(t, claim, newCheckpoint(), armed)
+		status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
+		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
+		require.NoError(t, err)
+		assert.Equal(t, RequeueAfter(ClaimRetryInterval), strategy)
+		assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseClaiming, status.Phase)
+		boxes := &agentsv1alpha1.SandboxList{}
+		require.NoError(t, cli.List(t.Context(), boxes))
+		require.Len(t, boxes.Items, 1, "effective restore metadata must mirror the builder")
+		assert.Equal(t, "true", boxes.Items[0].Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook])
+		assert.Equal(t, "true", boxes.Items[0].Annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook])
+	})
+
 	t.Run("runtime webhook rejection completes the claim", func(t *testing.T) {
 		externalhook.Register(rejectingGateApprover{})
 		t.Cleanup(func() { externalhook.Register(nil) })
@@ -2000,6 +2027,63 @@ func TestCommonControl_EnsureClaimClaiming_ClaimTimeoutBoundsWebhookWait(t *test
 	cond := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionTimedOut))
 	require.NotNil(t, cond)
 	assert.Equal(t, "ClaimTimeoutReached", cond.Reason)
+}
+
+func TestCommonControl_EnsureClaimClaiming_ClaimTimeoutContract(t *testing.T) {
+	newControl := func(t *testing.T, claim *agentsv1alpha1.SandboxClaim) (*commonControl, *agentsv1alpha1.SandboxSet) {
+		t.Helper()
+		sbs := &agentsv1alpha1.SandboxSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "timeout-contract-template", Namespace: "default", UID: types.UID("timeout-contract-sbs-uid")},
+		}
+		cacheProvider, cli, err := cachetest.NewTestCache(t, claim, sbs)
+		require.NoError(t, err)
+		return NewCommonControl(cli, record.NewFakeRecorder(10), cacheProvider, nil).(*commonControl), sbs
+	}
+	start := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	newStatus := func() *agentsv1alpha1.SandboxClaimStatus {
+		return &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
+	}
+
+	t.Run("nil ClaimTimeout keeps waiting for pool stock", func(t *testing.T) {
+		claim := &agentsv1alpha1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "nil-timeout-claim", Namespace: "default", UID: types.UID("nil-timeout-claim-uid")},
+			Spec: agentsv1alpha1.SandboxClaimSpec{
+				TemplateName:    "timeout-contract-template",
+				Replicas:        ptr.To(int32(1)),
+				CreateOnNoStock: false,
+				SkipInitRuntime: true,
+			},
+		}
+		control, sbs := newControl(t, claim)
+		status := newStatus()
+		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: sbs, NewStatus: status})
+		require.NoError(t, err)
+		assert.Equal(t, RequeueAfter(ClaimRetryInterval), strategy)
+		assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseClaiming, status.Phase)
+		assert.Equal(t, int32(0), status.ClaimedReplicas)
+		assert.Nil(t, GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionTimedOut)))
+	})
+
+	t.Run("expired explicit timeout does not mask invalid claim spec", func(t *testing.T) {
+		claim := &agentsv1alpha1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "invalid-after-timeout-claim", Namespace: "default", UID: types.UID("invalid-after-timeout-claim-uid")},
+			Spec: agentsv1alpha1.SandboxClaimSpec{
+				TemplateName: "timeout-contract-template",
+				Replicas:     ptr.To(int32(1)),
+				ClaimTimeout: &metav1.Duration{Duration: time.Minute},
+				Labels:       map[string]string{agentsv1alpha1.LabelSandboxID: "spoofed-id"},
+			},
+		}
+		control, sbs := newControl(t, claim)
+		status := newStatus()
+		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: sbs, NewStatus: status})
+		require.NoError(t, err)
+		assert.Equal(t, NoRequeue(), strategy)
+		assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+		cond := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+		require.NotNil(t, cond)
+		assert.Equal(t, "InvalidClaimSpec", cond.Reason)
+	})
 }
 
 func TestCommonControl_EnsureClaimClaiming_ProbePoolReuse(t *testing.T) {

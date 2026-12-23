@@ -176,13 +176,21 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	remaining := desiredReplicas - currentCount
 	batchSize := min(int(remaining), MaxClaimBatchSize)
 
-	// Step 8: Perform claim, bounded by the claim timeout so a slow external
-	// approval cannot hold a reconcile worker and locked sandbox past ClaimTimeout.
+	// Step 8: Perform claim, bounded by an explicit ClaimTimeout so a slow
+	// external approval cannot hold a reconcile worker and locked sandbox past
+	// the user-configured deadline. A nil ClaimTimeout keeps the established
+	// contract of waiting for pool stock indefinitely.
 	claimStart := time.Now()
 	if args.NewStatus.ClaimStartTime != nil && !args.NewStatus.ClaimStartTime.IsZero() {
 		claimStart = args.NewStatus.ClaimStartTime.Time
 	}
-	claimCtx, cancel := context.WithDeadline(ctx, claimStart.Add(claimTimeoutDuration(claim)))
+	hasClaimDeadline := claim.Spec.ClaimTimeout != nil && claim.Spec.ClaimTimeout.Duration > 0 &&
+		args.NewStatus.ClaimStartTime != nil && !args.NewStatus.ClaimStartTime.IsZero()
+	claimCtx := ctx
+	cancel := func() {}
+	if hasClaimDeadline {
+		claimCtx, cancel = context.WithDeadline(ctx, claimStart.Add(claim.Spec.ClaimTimeout.Duration))
+	}
 	claimed, err := c.claimSandboxes(claimCtx, claim, sandboxSet, batchSize)
 	cancel()
 	if err != nil {
@@ -202,16 +210,11 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 			sandboxSetClaimsTotal.WithLabelValues(claim.Namespace, "failed").Inc()
 			return NoRequeue(), nil
 		}
-		if errors.Is(claimCtx.Err(), context.DeadlineExceeded) {
-			elapsed := time.Since(claimStart)
-			log.Info("Claim timeout reached while claiming sandboxes", "elapsed", elapsed, "err", err)
-			args.NewStatus.ClaimedReplicas = currentCount + int32(claimed) // #nosec G115 -- K8s object count
-			transitionToCompletedWithTimeout(args.NewStatus, elapsed, claim)
-			return RequeueImmediately(), nil
-		}
 		if errors.Is(err, ErrInvalidClaimSpec) {
 			// Strip the generic "failed to build claim options" wrapper so users
-			// see the actual validation reason in status and events.
+			// see the actual validation reason in status and events. This must be
+			// checked before the timeout branch: an already-expired deadline must
+			// not mask invalid input as ClaimTimeoutReached.
 			msg := err.Error()
 			if inner := errors.Unwrap(err); inner != nil {
 				msg = inner.Error()
@@ -220,6 +223,13 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 			c.recorder.Event(claim, "Warning", "InvalidClaimSpec", msg)
 			TransitionToCompleted(args.NewStatus, "InvalidClaimSpec", msg)
 			return NoRequeue(), nil
+		}
+		if hasClaimDeadline && errors.Is(claimCtx.Err(), context.DeadlineExceeded) {
+			elapsed := time.Since(claimStart)
+			log.Info("Claim timeout reached while claiming sandboxes", "elapsed", elapsed, "err", err)
+			args.NewStatus.ClaimedReplicas = currentCount + int32(claimed) // #nosec G115 -- K8s object count
+			transitionToCompletedWithTimeout(args.NewStatus, elapsed, claim)
+			return RequeueImmediately(), nil
 		}
 		log.Error(err, "Claim attempts completed with errors",
 			"claimed", claimed, "attempted", batchSize)
@@ -353,13 +363,6 @@ func (c *commonControl) claimSandboxes(ctx context.Context, claim *agentsv1alpha
 	}
 
 	return claimedCount, err
-}
-
-func claimTimeoutDuration(claim *agentsv1alpha1.SandboxClaim) time.Duration {
-	if claim != nil && claim.Spec.ClaimTimeout != nil && claim.Spec.ClaimTimeout.Duration > 0 {
-		return claim.Spec.ClaimTimeout.Duration
-	}
-	return claimengine.DefaultClaimTimeout
 }
 
 // externalWebhookTerminalReason maps the external gate terminal errors onto

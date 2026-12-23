@@ -337,6 +337,7 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 		return nil, fmt.Errorf("%w: recovery template name cannot be used as a delivery label: %v", ErrInvalidClaimSpec, errs)
 	}
 	request := claim.Spec.DeepCopy()
+	webhookAnnotations, webhookLabels := checkpointWebhookMetadata(claim, spec)
 	mounts := request.DynamicVolumesMount
 	if len(request.Runtimes) > 0 && !reflect.DeepEqual(request.Runtimes, spec.Runtimes) {
 		return nil, fmt.Errorf("%w: runtime overrides incompatible with the fixed injection delta are not supported", ErrInvalidClaimSpec)
@@ -372,12 +373,7 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 	maps.Copy(spec.Template.Annotations, annotationutils.FilterBlackListed(request.Annotations))
 
 	annotations := map[string]string{agentsv1alpha1.SandboxAnnotationPriority: "100"}
-	maps.Copy(annotations, request.Annotations)
-	if trigger, ok := spec.Template.Annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook]; ok {
-		if _, overridden := annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook]; !overridden {
-			annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook] = trigger
-		}
-	}
+	maps.Copy(annotations, webhookAnnotations)
 	annotations[agentsv1alpha1.AnnotationCheckpointName] = cp.Name
 	delete(annotations, agentsv1alpha1.AnnotationClaimTime)
 	annotations[agentsv1alpha1.AnnotationSandboxTemplate] = templateName
@@ -416,15 +412,7 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 		}
 		annotations[agentsv1alpha1.AnnotationUpdatedMetadataInClaim] = string(raw)
 	}
-	labels := maps.Clone(request.Labels)
-	if labels == nil {
-		labels = map[string]string{}
-	}
-	if trigger, ok := spec.Template.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook]; ok {
-		if _, overridden := labels[agentsv1alpha1.AnnotationExternalSandboxWebhook]; !overridden {
-			labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = trigger
-		}
-	}
+	labels := webhookLabels
 	labels[agentsv1alpha1.LabelSandboxClaimName] = claim.Name
 	labels[agentsv1alpha1.LabelSandboxIsClaimed] = agentsv1alpha1.True
 	labels[agentsv1alpha1.LabelSandboxClaimMethod] = agentsv1alpha1.ClaimMethodCheckpoint
@@ -438,26 +426,40 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 	return box, nil
 }
 
+// checkpointWebhookMetadata returns the effective top-level gate metadata a
+// restore Sandbox will carry: claim metadata plus the recovery template's
+// external webhook trigger only when the claim does not override it. Other
+// template metadata stays in spec.Template and is never read by the gate.
+func checkpointWebhookMetadata(claim *agentsv1alpha1.SandboxClaim, spec *agentsv1alpha1.SandboxSpec) (map[string]string, map[string]string) {
+	annotations := maps.Clone(claim.Spec.Annotations)
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	labels := maps.Clone(claim.Spec.Labels)
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	if spec == nil || spec.Template == nil {
+		return annotations, labels
+	}
+	if trigger, ok := spec.Template.Annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook]; ok {
+		if _, overridden := annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook]; !overridden {
+			annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook] = trigger
+		}
+	}
+	if trigger, ok := spec.Template.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook]; ok {
+		if _, overridden := labels[agentsv1alpha1.AnnotationExternalSandboxWebhook]; !overridden {
+			labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = trigger
+		}
+	}
+	return annotations, labels
+}
+
 // validateCheckpointWebhookMetadata mirrors the claim pre-lock gate checks
-// for checkpoint restores before any restore Sandbox is created. Effective
-// metadata merges the recovery template with the claim overrides.
+// for checkpoint restores before any restore Sandbox is created, using the
+// same effective metadata helper as buildCheckpointClaimSandbox.
 func validateCheckpointWebhookMetadata(claim *agentsv1alpha1.SandboxClaim, spec *agentsv1alpha1.SandboxSpec) error {
-	annotations := map[string]string{}
-	labels := map[string]string{}
-	if spec != nil && spec.Template != nil {
-		for k, v := range spec.Template.Annotations {
-			annotations[k] = v
-		}
-		for k, v := range spec.Template.Labels {
-			labels[k] = v
-		}
-	}
-	for k, v := range claim.Spec.Annotations {
-		annotations[k] = v
-	}
-	for k, v := range claim.Spec.Labels {
-		labels[k] = v
-	}
+	annotations, labels := checkpointWebhookMetadata(claim, spec)
 	if !externalhook.Enabled(annotations, labels) {
 		return nil
 	}
