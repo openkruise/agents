@@ -25,10 +25,8 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"slices"
 	"strings"
 
-	authv1 "k8s.io/api/authentication/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -45,29 +43,16 @@ import (
 const controlPlaneURI = "spiffe://agents.kruise.io/control-plane/"
 
 type agentTokenHandler struct {
-	client   client.Client
-	issuer   *jwtissuer.Issuer
-	mtlsOnly bool
-	audience string
-	admins   map[string]struct{}
+	client client.Client
+	issuer *jwtissuer.Issuer
 }
 
-func (h agentTokenHandler) acceptsControlPlanePeer(state *tls.ConnectionState) bool {
+func acceptsControlPlanePeer(state *tls.ConnectionState) bool {
 	if state == nil || len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 {
 		return false
 	}
 	uris := state.PeerCertificates[0].URIs
-	if len(uris) != 1 {
-		return false
-	}
-	switch uris[0].String() {
-	case controlPlaneURI + "agent-sandbox-controller":
-		return true
-	case controlPlaneURI + "sandbox-manager":
-		return !h.mtlsOnly
-	default:
-		return false
-	}
+	return len(uris) == 1 && uris[0].String() == controlPlaneURI+"agent-sandbox-controller"
 }
 
 func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -81,16 +66,13 @@ func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeAgentTokenError(w, http.StatusMethodNotAllowed, "InvalidMethod", "method not allowed")
 		return
 	}
-	if !h.acceptsControlPlanePeer(r.TLS) {
+	if !acceptsControlPlanePeer(r.TLS) {
 		writeAgentTokenError(w, http.StatusForbidden, "NoPermission", "untrusted control plane identity")
 		return
 	}
 	actions := r.Header.Values(identityapi.ActionHeader)
 	if len(actions) != 1 || (actions[0] != identityapi.GetIdentityTokenAction && actions[0] != identityapi.RefreshTokenAction) {
 		writeAgentTokenError(w, http.StatusBadRequest, "InvalidParameter", "invalid action")
-		return
-	}
-	if !h.mtlsOnly && !h.authorize(w, r) {
 		return
 	}
 	if actions[0] == identityapi.RefreshTokenAction {
@@ -132,32 +114,6 @@ func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	klog.InfoS("Issued agent token", "requestID", id, "sandbox", body.Sandbox.SandboxName, "sandboxUID", body.Sandbox.SandboxUID)
 	result.RequestID = id
 	writeJSONResponse(w, http.StatusOK, result)
-}
-
-func (h agentTokenHandler) authorize(w http.ResponseWriter, r *http.Request) bool {
-	token, err := requestBearerToken(r)
-	if err != nil {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		writeAgentTokenError(w, http.StatusUnauthorized, "Unauthorized", "missing or malformed bearer token")
-		return false
-	}
-	review := &authv1.TokenReview{Spec: authv1.TokenReviewSpec{Token: token, Audiences: []string{h.audience}}}
-	if err := h.client.Create(r.Context(), review); err != nil {
-		// Do not log the review or upstream error: a diagnostic may echo the credential.
-		writeAgentTokenError(w, http.StatusServiceUnavailable, "ServiceUnavailable", "service account authentication unavailable")
-		return false
-	}
-	if !review.Status.Authenticated || review.Status.Error != "" || !slices.Contains(review.Status.Audiences, h.audience) ||
-		len(review.Status.User.Extra["authentication.kubernetes.io/pod-uid"]) != 1 {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		writeAgentTokenError(w, http.StatusUnauthorized, "Unauthorized", "invalid service account token")
-		return false
-	}
-	if _, ok := h.admins[review.Status.User.Username]; !ok {
-		writeAgentTokenError(w, http.StatusForbidden, "NoPermission", "service account is not authorized to issue agent tokens")
-		return false
-	}
-	return true
 }
 
 func validIssueRequest(req identityapi.IssueAgentTokenRequest) bool {

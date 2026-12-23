@@ -37,7 +37,7 @@ The initial scope covers Keycloak user login, Agent Tokens, Principal Tokens, an
 | Participant | Responsibility |
 |---|---|
 | Keycloak | Authenticates end users and issues OIDC ID Tokens |
-| sandbox-manager / agent-sandbox-controller | Requests, propagates, and refreshes Agent Tokens based on Sandboxes and AgentIdentities |
+| agent-sandbox-controller | Requests, propagates, and refreshes Agent Tokens based on Sandboxes and AgentIdentities when using the community Provider |
 | Agent application | Maintains user sessions, calls the identity SDK, presents authorization pages, and retries in the background |
 | agent-identity-provider | Verifies identities, issues Principal Tokens, and enforces Agent RBAC |
 | credential provider | Manages OAuth sessions, third-party delegations, token refresh, and invalidation |
@@ -413,10 +413,9 @@ Go wire models wrap token and authorization URL fields in `identityapi.Sensitive
 
 ### 7.2 Issue and refresh Agent Tokens
 
-Use `POST /` with `X-Api-Action-Name: GetIdentityToken` or `RefreshToken`. The community listener always requires a certificate from the dedicated control-plane client CA with exactly one authorized URI SAN, and a separate `--agent-envinfo-key-dir` on the Provider.
+Use `POST /` with `X-Api-Action-Name: GetIdentityToken` or `RefreshToken`. The community listener requires a certificate from the dedicated control-plane client CA with exactly one URI SAN: `spiffe://agents.kruise.io/control-plane/agent-sandbox-controller`. The sandbox-manager certificate is not authorized. Configure a separate `--agent-envinfo-key-dir` on the Provider.
 
-- **Default:** The `spiffe://agents.kruise.io/control-plane/sandbox-manager` and `spiffe://agents.kruise.io/control-plane/agent-sandbox-controller` certificate identities are allowed. Both also require a projected, Pod-bound ServiceAccount Bearer token with the configured audience and an explicitly allowlisted ServiceAccount. Set `--controlplane-service-account-audience` and `--controlplane-admin-service-account` on the Provider, and `--agent-token-issuer-bearer-token-file` on the caller. The client rereads that file on each request.
-- **Community mTLS-only:** Set `--controlplane-mtls-only` on the Provider instead of the two ServiceAccount flags. Only `spiffe://agents.kruise.io/control-plane/agent-sandbox-controller` is authorized. Omit the projected Bearer token and its file flag on the Controller. The Provider does not call `TokenReview` in this mode, but still validates the AgentIdentity and Pod on the same paths as in the default mode. This mode relies entirely on the dedicated CA and Controller private key to authorize the caller. It does not change the managed Provider's Bearer requirement.
+The community listener does not require a ServiceAccount Bearer token. When upgrading the Provider, remove `--controlplane-mtls-only`, `--controlplane-service-account-audience`, and `--controlplane-admin-service-account` from its arguments if present. The managed Provider's Bearer requirement is unchanged.
 
 - `GetIdentityToken`: `tokenType: "Agent"`, `agent` (`namespace`, `agentName`), and `sandbox` (`podNamespace`, `podName`, `sandboxId`, `sandboxName`, `sandboxUid`). The server checks AgentIdentity readiness and compares the Sandbox name and UID with the Pod controller owner reference, without reading the Sandbox CR or requiring the Pod to be Ready. The Pod UID comes from Kubernetes.
 - `RefreshToken`: `accessToken` and `refreshToken`. The server verifies both tokens and rechecks the Pod owner and UID before returning a new pair. The default community lifetime is one hour for each token. The controller caches pairs in memory only and requests a new pair when the matching cached pair is unavailable or expired.
@@ -566,7 +565,7 @@ Recommended implementation phases:
 4. Production readiness: refresh, delegation invalidation, concurrency control, key rotation, auditing, and high availability.
 5. Extensions: GitLab, Google, and Slack support, plus external Store or Vault adapters.
 
-Recommended deployment order: install CRDs, webhooks, and RBAC; deploy the identity provider and its signing and encryption keys; create all five CR types and wait until they are Ready; configure sandbox-manager and controller clients; enable AgentIdentity for a small traffic slice; and finally enable the production callback for the GitHub OAuth App.
+Recommended deployment order: install CRDs, webhooks, and RBAC; deploy the identity provider and its signing and encryption keys; create all five CR types and wait until they are Ready; configure the controller's mTLS client for Agent Token issuance; enable AgentIdentity for a small traffic slice; and finally enable the production callback for the GitHub OAuth App.
 
 ## 12. Testing and acceptance
 
