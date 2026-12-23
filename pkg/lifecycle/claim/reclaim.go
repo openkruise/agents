@@ -43,6 +43,8 @@ var ErrNoReclaimCandidate = errors.New("no reclaim candidate available in pool")
 
 // Reclaim rejection reasons. They are stable because they are logged and
 // exported as the reason a donor was skipped.
+// Eligibility helpers return "" when the candidate passes or a reason when
+// a check rejects it. A non-nil error takes precedence and signals a retry.
 const (
 	ReclaimRejectPrecheckFailed      = "precheck_failed"
 	ReclaimRejectPVCVolumes          = "pvc_volumes"
@@ -186,9 +188,8 @@ func (opts ReclaimPickOptions) candidateRejectReason(ctx context.Context, cli cl
 	return opts.PodRejectReason(donor, pod), nil
 }
 
-// DonorRejectReason returns "" for an eligible donor, a ReclaimReject* reason
-// to skip it, or an error to retry. The caller checks the lock because a
-// resumed transfer may already hold it.
+// DonorRejectReason checks donor eligibility. The caller checks the lock
+// because a resumed transfer may already hold it.
 func (opts ReclaimPickOptions) DonorRejectReason(ctx context.Context, cli client.Client, donor *v1alpha1.Sandbox) (string, error) {
 	receiver := opts.Receiver
 	if donor.Labels[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True {
@@ -242,8 +243,8 @@ func (opts ReclaimPickOptions) probeUpdatesRejectReason(ctx context.Context, cli
 	return "", nil
 }
 
-// TransferredPodRejectReason returns "" for a compatible Pod, a ReclaimReject*
-// reason for cold fallback, or an error to retry. Resume handles readiness.
+// TransferredPodRejectReason checks compatibility after Pod ownership transfer.
+// A rejection reason triggers a cold start. Resume handles Pod readiness.
 func (opts ReclaimPickOptions) TransferredPodRejectReason(ctx context.Context, cli client.Client, pod *corev1.Pod, probesMatch bool) (string, error) {
 	if utils.SandboxHasPVCVolumes(opts.Receiver) {
 		return ReclaimRejectPVCVolumes, nil
@@ -254,8 +255,7 @@ func (opts ReclaimPickOptions) TransferredPodRejectReason(ctx context.Context, c
 	return opts.probeUpdatesRejectReason(ctx, cli, pod.Spec.NodeName)
 }
 
-// PodRejectReason returns "" for an eligible donor Pod or a ReclaimReject*
-// reason to skip it during selection, the final read or recovery.
+// PodRejectReason checks the donor Pod during selection, the final read, and recovery.
 func (opts ReclaimPickOptions) PodRejectReason(donor *v1alpha1.Sandbox, pod *corev1.Pod) string {
 	if !utils.IsPodOwnedBySandbox(pod, donor) || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
 		return ReclaimRejectNotRunning
