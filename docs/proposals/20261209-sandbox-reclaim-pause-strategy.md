@@ -26,8 +26,20 @@ There is no extra CSI unmount signal.
 The paused Sandbox (receiver) keeps its identity, policies and CSI configuration.
 The pool member (donor) supplies its running Pod, memory, writable filesystem
 and IP. **The donor's template replaces the receiver's template overrides**,
-including image, resources, environment and command. The receiver keeps its
-owner and internet-access labels. Stop and Hibernate retain their existing behavior.
+including image, resources, container environment and command. Stop and
+Hibernate retain their existing behavior.
+
+Claim labels and non-reserved Pod annotations take precedence over donor
+defaults. The controller uses the keys in `agents.kruise.io/updated-metadata-in-claim`
+to copy the receiver's template values before computing the revision. The
+ownership patch applies the same overrides to the Pod. The receiver keeps
+its owner and internet-access labels. E2B extension labels also survive the
+transfer. Ordinary E2B metadata stays on the Sandbox.
+
+With runtime initialization enabled, the receiver's `init-runtime-request`
+annotation supplies the original `envVars` to envd via `/init` before PostResume.
+These variables apply to new processes started through envd. The existing
+container process keeps its startup environment.
 
 ## Proposal
 
@@ -40,16 +52,24 @@ SandboxSet admission checks referenced templates for PVCs on create, reference
 change or enabling Reclaim. Rollout and creation recheck the resolved template
 and report incompatibilities on the pool. Claim also checks before cold creation.
 
-Direct and ingress wakes use the existing Claim lock and compete for available
-members of the same namespace and `agents.kruise.io/sandbox-pool`. Quota,
-autoscaling and recycle behavior stay unchanged. During rollout either revision
-is eligible under any upgrade policy. SandboxUpdateOps still wakes the previous
-template first and applies the requested patch through the upgrade lifecycle.
+Direct and ingress wakes use the existing Claim lock. Reclaim selects donors
+in the receiver's namespace using its `agents.kruise.io/sandbox-pool` label.
+Quota, autoscaling and recycle behavior stay unchanged. During rollout either
+revision is eligible under any upgrade policy. SandboxUpdateOps still wakes the
+previous template first and applies the requested patch through the upgrade lifecycle.
 
-Selection and recovery require an available, unclaimed donor with a running,
-Ready Pod it owns. The Pod must have no deletion timestamp and match the donor's
-observed revision. Check both templates and the Pod for PVCs. Runtimes and TLS
-ports must match. Preserve approval requirements and verify probe targets.
+Reclaim skips donors with `status.phase=Recycling` or `status.recycledCount > 0`
+during selection and recovery. Both checks matter because Recycle restores
+pool ownership before incrementing the count. Recycle clears user metadata
+on the Sandbox but can leave it on the Pod and its template. Recycled donors
+can become eligible again once Recycle clears the previous claim's labels and
+annotations from both. If no eligible donor remains, cold creation starts
+immediately.
+
+An eligible donor must be available, unclaimed and own a running, Ready Pod.
+The Pod must have no deletion timestamp and match the donor's observed revision.
+Check both templates and the Pod for PVCs. Runtimes and TLS ports must match.
+Preserve approval requirements and verify probe targets.
 Probe changes require Claim's dynamic update support. Virtual nodes read probes
 at creation.
 
@@ -161,12 +181,13 @@ kubectl get sandbox -A -o json \
 ## Test plan
 
 - Unit and admission tests cover strategy defaults, PVC restrictions,
-  compatibility, selection errors, competing locks, single-reconcile delivery
-  with a stale cache, interrupted transfers, name reuse, idle timing,
-  readiness recovery, timeout and immediate cold fallback. Verify CRD installation with envtest.
+  donor exclusion during and after recycle, selection errors, competing locks,
+  single-reconcile delivery with a stale cache, interrupted transfers, name reuse,
+  probe compatibility, idle timing, readiness recovery, timeout and immediate
+  cold fallback. Verify CRD installation with envtest.
 - E2E cases cover pool rollouts, first adoption, marker recovery, PostResume
-  on the same container, replenishment, inventory shortages, Pod protection
-  and later upgrades.
+  on the same container with restored claim variables, metadata across
+  adoption and upgrades, replenishment, inventory shortages and Pod protection.
 - Follow up with concurrent wakes against one donor and a
   NAS-backed mount restored at the same path. Compare ingress wake latency
   against `Stop` on the same template.

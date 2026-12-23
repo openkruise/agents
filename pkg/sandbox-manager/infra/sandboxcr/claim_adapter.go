@@ -56,6 +56,7 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.ClaimSandboxOptions
 			AccessToken: opts.AccessToken,
 		}
 	}
+	// Only extension labels propagate to Pods. E2B metadata stays on the Sandbox.
 	native, err := claim.ValidateAndInitClaimOptions(claim.Options{
 		RuntimeTLSBundle:           i.RuntimeTLSBundle,
 		CSIMount:                   mounts.options,
@@ -63,6 +64,7 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.ClaimSandboxOptions
 		User:                       opts.User,
 		Template:                   opts.Template,
 		ControlPlaneSource:         opts.ControlPlaneSource,
+		UserMetadataKeys:           claim.BuildUserMetadataKeys(opts.OpenKruise.Labels, nil),
 		Admission:                  opts.Admission,
 		ReserveFailedSandboxFor:    opts.OpenKruise.ReserveFailedSandboxFor,
 		InplaceUpdate:              inplace,

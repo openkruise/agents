@@ -188,10 +188,8 @@ type Options struct {
 	// A creating sandbox lasts for SpeculateCreatingDuration may be picked as a candidate when no available ones in SandboxSets.
 	// Set to 0 to disable speculation feature
 	SpeculateCreatingDuration time.Duration `json:"speculateCreatingDuration"`
-	// UserMetadataKeys records the keys of user-specified labels/annotations
-	// added during claim (from SandboxClaim.Spec). Only the independent Sandbox
-	// controller consumes it, through the cleanup flow that returns the sandbox
-	// to the pool.
+	// UserMetadataKeys tracks claim overrides so the controller can preserve
+	// Pod metadata on Reclaim and clear user metadata on recycle.
 	UserMetadataKeys *v1alpha1.UpdatedMetadataInClaim `json:"-"`
 	// Claim is the SandboxClaim that triggers this claim. May be nil for
 	// non-CRD paths such as the E2B API. IdentityProvider implementations must

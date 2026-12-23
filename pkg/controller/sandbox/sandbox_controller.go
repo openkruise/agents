@@ -269,7 +269,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	if box.DeletionTimestamp.IsZero() && box.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf] != "" &&
 		box.Annotations[agentsv1alpha1.AnnotationLock] != "" && sandboxobservation.ControlledBySandboxSet(box) &&
 		box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] != agentsv1alpha1.True {
-		after, err := core.ReleaseStaleReclaimDonorLock(ctx, r.Client, r.recorder, box)
+		after, err := core.ReconcileReclaimDonorLock(ctx, r.Client, r.recorder, box)
 		return reconcile.Result{RequeueAfter: after}, err
 	}
 
@@ -314,6 +314,15 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		return reconcile.Result{}, nil
 	}
 
+	args := core.EnsureFuncArgs{Pod: pod, Box: box}
+	if markerPod, err := args.LoadUnboundReclaimPod(ctx, r.Client); err != nil {
+		return ctrl.Result{}, err
+	} else if markerPod != nil {
+		if result, wait := waitForResourceVersion(logger, markerPod); wait {
+			return result, nil
+		}
+	}
+
 	defer func() { r.applyCreationRateLimitRequeue(ctx, box, &crl, err) }()
 
 	if box.Annotations == nil {
@@ -337,7 +346,8 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 
 	// ensure sandbox terminating
 	if !box.DeletionTimestamp.IsZero() {
-		return r.reconcileTerminating(ctx, logger, core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: box.Status.DeepCopy()})
+		args.NewStatus = box.Status.DeepCopy()
+		return r.reconcileTerminating(ctx, logger, args)
 	}
 
 	// Process VolumeClaimTemplates for persistent data recovery during sleep/wake operations
@@ -356,7 +366,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		return reconcile.Result{}, err
 	}
 
-	args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: box.Status.DeepCopy()}
+	args.Box, args.NewStatus = box, box.Status.DeepCopy()
 	if pod == nil && agentsv1alpha1.PauseStrategyTypeFor(box) == agentsv1alpha1.PauseStrategyReclaim {
 		args.Reclaim = &claimengine.ReclaimPickResult{}
 	}

@@ -356,7 +356,7 @@ func defaultSyncStatusFromPod(
 func (r *commonControl) EnsureSandboxPaused(ctx context.Context, args EnsureFuncArgs) error {
 	// A new pause can interrupt adoption before the first resume status write.
 	if marker := args.Box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]; marker != "" {
-		_, err := r.reclaimControl.resumeAdoption(ctx, args, marker)
+		_, err := r.reclaimControl.continueAdoption(ctx, args, marker)
 		return err
 	}
 	// Reclaim shares Stop's deletion path. Runtime initialization restores
@@ -540,7 +540,7 @@ func (r *commonControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureFu
 func (r *commonControl) EnsureSandboxTerminated(ctx context.Context, args EnsureFuncArgs) error {
 	pod, box, _ := args.Pod, args.Box, args.NewStatus
 	if marker := box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]; marker != "" {
-		if pending, err := r.reclaimControl.resumeAdoption(ctx, args, marker); err != nil || pending {
+		if pending, err := r.reclaimControl.continueAdoption(ctx, args, marker); err != nil || pending {
 			return err
 		}
 	}
@@ -569,10 +569,10 @@ func (r *commonControl) EnsureSandboxTerminated(ctx context.Context, args Ensure
 		return nil
 	}
 
-	return deleteTerminatingPod(ctx, r.Client, box, pod)
+	return deleteSandboxPod(ctx, r.Client, box, pod)
 }
 
-func deleteTerminatingPod(ctx context.Context, cli client.Client, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
+func deleteSandboxPod(ctx context.Context, cli client.Client, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
 	ctx, deleteSpan := tracing.StartControllerSpan(ctx, tracing.SpanControllerDeletePod)
 	err := client.IgnoreNotFound(cli.Delete(ctx, pod, podDeletePreconditions(pod)))
 	tracing.EndSpan(ctx, deleteSpan, err)

@@ -658,6 +658,7 @@ var _ = Describe("Sandbox", func() {
 
 			resume()
 			replacement := waitForBoundSandboxPod(ctx, sandbox)
+			expectReclaimMetadata(sandbox, replacement)
 			Expect(replacement.UID).NotTo(Equal(original.UID))
 			Expect(replacement.Name).To(Equal(sandbox.Name))
 			Expect(sandbox.Status.ReclaimCount).To(BeZero())
@@ -708,6 +709,7 @@ var _ = Describe("Sandbox", func() {
 			Expect(k8sClient.Patch(ctx, sandbox, client.MergeFrom(original))).To(Succeed())
 			adopted := waitForBoundSandboxPod(ctx, sandbox)
 			Expect(adopted.UID).To(Equal(warm.UID))
+			expectReclaimMetadata(sandbox, adopted)
 			Expect(adopted.Spec.Containers).To(Equal(warm.Spec.Containers))
 			Expect(sandbox.Spec.Template.Spec).To(Equal(donor.Spec.Template.Spec))
 			Expect(sandbox.Spec.UpgradePolicy.Type).To(Equal(policy))
@@ -754,6 +756,7 @@ var _ = Describe("Sandbox", func() {
 			waitForReclaimCondition(ctx, sandbox, agentsv1alpha1.SandboxConditionUpgrading, metav1.ConditionTrue,
 				agentsv1alpha1.SandboxUpgradingReasonSucceeded)
 			upgraded := waitForBoundSandboxPod(ctx, sandbox)
+			expectReclaimMetadata(sandbox, upgraded)
 			if policy == agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate {
 				Expect(upgraded.Name).To(Equal(adopted.Name))
 				Expect(upgraded.UID).To(Equal(adopted.UID))
@@ -832,6 +835,14 @@ func assertSandboxPodDeleteProtection(ctx context.Context, box *agentsv1alpha1.S
 	Expect(metav1.IsControlledBy(current, box)).To(BeTrue())
 }
 
+func expectReclaimMetadata(box *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
+	GinkgoHelper()
+	for _, meta := range []*metav1.ObjectMeta{&box.ObjectMeta, &box.Spec.Template.ObjectMeta, &pod.ObjectMeta} {
+		Expect(meta.Labels).To(HaveKeyWithValue("example.com/team", "alpha"))
+		Expect(meta.Annotations).To(HaveKeyWithValue("example.com/note", "from-claim"))
+	}
+}
+
 // claimAndPauseForReclaim replaces the fixture with a real claimed Sandbox.
 // Both the pause strategy and the origin pool must come from the SandboxSet.
 func claimAndPauseForReclaim(ctx context.Context, box *agentsv1alpha1.Sandbox, replicas int32) (*agentsv1alpha1.SandboxSet, *corev1.Pod) {
@@ -857,10 +868,15 @@ func claimAndPauseForReclaim(ctx context.Context, box *agentsv1alpha1.Sandbox, r
 		ObjectMeta: metav1.ObjectMeta{Name: "reclaim-claim", Namespace: pool.Namespace},
 		Spec: agentsv1alpha1.SandboxClaimSpec{
 			TemplateName:     pool.Name,
+			Labels:           map[string]string{"example.com/team": "alpha"},
+			Annotations:      map[string]string{"example.com/note": "from-claim"},
 			CreateOnNoStock:  replicas == 0,
 			SkipInitRuntime:  len(box.Spec.Template.Spec.InitContainers) == 0,
 			WaitReadyTimeout: &metav1.Duration{Duration: time.Minute},
 		},
+	}
+	if !claim.Spec.SkipInitRuntime {
+		claim.Spec.EnvVars = map[string]string{"RECLAIM_MESSAGE": "reclaim-ready"}
 	}
 	Expect(k8sClient.Create(ctx, claim)).To(Succeed())
 	DeferCleanup(func() error { return client.IgnoreNotFound(k8sClient.Delete(ctx, claim)) })
