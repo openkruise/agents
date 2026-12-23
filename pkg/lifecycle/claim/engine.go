@@ -272,10 +272,11 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	log.Info("sandbox picked", "sandbox", klog.KObj(sbx.Sandbox), "lockType", lockType)
 
 	// External webhook feasibility: an armed sandbox needs a registered
-	// approver and valid parameters. Gate enforcement follows the candidate's
+	// approver, valid parameters, and (when the approver implements Reservist)
+	// an available capacity reservation. Gate enforcement follows the candidate's
 	// own metadata (plus claim overrides), matching the SandboxSet revision
-	// rollout semantics; check before modifying or locking so a permanent
-	// configuration error never burns pool instances.
+	// rollout semantics; check before modifying or locking so configuration
+	// errors and capacity limits never burn pool instances.
 	if sbx != nil && sbx.Sandbox != nil {
 		annotations, labels := mergedExternalWebhookMetadata(sbx.Sandbox, opts.Claim)
 		if externalhook.Enabled(annotations, labels) {
@@ -289,6 +290,18 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 				log.Error(err, "external webhook cannot run for picked sandbox")
 				return
 			}
+			var release func()
+			ctx, release, err = externalhook.Reserve(ctx)
+			if err != nil {
+				if errors.Is(err, externalhook.ErrMisconfigured) || errors.Is(err, externalhook.ErrInvalidMetadata) {
+					log.Error(err, "external webhook cannot reserve capacity for picked sandbox")
+					return
+				}
+				err = RetriableError{Message: fmt.Sprintf("external webhook capacity unavailable: %s", err), cause: err}
+				log.Error(err, "external webhook capacity unavailable, retrying without locking sandbox")
+				return
+			}
+			defer release()
 		}
 	}
 

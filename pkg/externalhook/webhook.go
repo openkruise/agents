@@ -68,6 +68,15 @@ type Approver interface {
 	Approve(ctx context.Context, sandbox *v1alpha1.Sandbox) error
 }
 
+// Reservist is an optional interface an Approver may implement to reserve
+// capacity before a claim modifies and locks a pool sandbox. Reserve returns a
+// context carrying the reservation to Approve and a release function the
+// caller must invoke when the claim attempt ends. Returning an error means no
+// sandbox was locked and the caller may retry safely.
+type Reservist interface {
+	Reserve(ctx context.Context) (context.Context, func(), error)
+}
+
 var (
 	approverMu sync.RWMutex
 	approver   Approver
@@ -104,6 +113,18 @@ func ValidateMetadata(annotations, labels map[string]string) error {
 		return nil
 	}
 	return v(annotations, labels)
+}
+
+// Reserve calls the registered Approver's Reserve method when it implements
+// Reservist. Without a reservist it returns ctx unchanged with a no-op release.
+func Reserve(ctx context.Context) (context.Context, func(), error) {
+	approverMu.RLock()
+	a := approver
+	approverMu.RUnlock()
+	if r, ok := a.(Reservist); ok {
+		return r.Reserve(ctx)
+	}
+	return ctx, func() {}, nil
 }
 
 // Register installs the process-wide approver implementation.

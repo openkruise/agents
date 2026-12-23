@@ -51,6 +51,29 @@ func (f *fakeGateApprover) Approve(_ context.Context, sbx *v1alpha1.Sandbox) err
 	return f.err
 }
 
+type reservingGateApprover struct {
+	reserveCtx      context.Context
+	reserveErr      error
+	releaseErr      error
+	released        int
+	approveCalls    int
+	approveReserved bool
+}
+
+func (f *reservingGateApprover) Reserve(ctx context.Context) (context.Context, func(), error) {
+	if f.reserveErr != nil {
+		return ctx, nil, f.reserveErr
+	}
+	f.reserveCtx = context.WithValue(ctx, "reserved", true)
+	return f.reserveCtx, func() { f.released++ }, nil
+}
+
+func (f *reservingGateApprover) Approve(ctx context.Context, _ *v1alpha1.Sandbox) error {
+	f.approveCalls++
+	f.approveReserved = ctx.Value("reserved") == true
+	return nil
+}
+
 func newArmedSandbox(name, namespace string) *v1alpha1.Sandbox {
 	return &v1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
@@ -220,6 +243,65 @@ func TestTryClaimSandbox_ExternalWebhookMergedMetadataPreLock(t *testing.T) {
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(sbx), unchanged))
 	assert.Empty(t, unchanged.Annotations[v1alpha1.AnnotationLock])
 	assert.NotEqual(t, v1alpha1.True, unchanged.Labels[v1alpha1.LabelSandboxIsClaimed])
+}
+
+func TestTryClaimSandbox_ExternalWebhookPreLockReservation(t *testing.T) {
+	t.Cleanup(func() { externalhook.Register(nil) })
+	const template = "gate-template"
+
+	t.Run("capacity error fails retriably before lock and preserves pool instance", func(t *testing.T) {
+		busy := errors.New("in-flight limit reached")
+		ra := &reservingGateApprover{reserveErr: busy}
+		externalhook.Register(ra)
+		sbx := newArmedSandbox("pool-sandbox-busy", "default")
+		testInfra, c := setupWebhookClaimPool(t, template, sbx)
+
+		modified := false
+		opts, err := ValidateAndInitClaimOptions(Options{
+			Namespace: "default",
+			User:      "test-user",
+			Template:  template,
+			Modifier: func(Handle) error {
+				modified = true
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		claimed, _, err := TryClaimSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache, make(chan struct{}, 1), nil)
+		require.Error(t, err)
+		assert.Nil(t, claimed)
+		var retriable RetriableError
+		require.ErrorAs(t, err, &retriable)
+		assert.ErrorIs(t, err, busy)
+		assert.False(t, modified, "capacity failure must abort before locking or mutating the sandbox")
+		assert.Zero(t, ra.approveCalls)
+		assert.Zero(t, ra.released)
+
+		unchanged := &v1alpha1.Sandbox{}
+		require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(sbx), unchanged))
+		assert.Empty(t, unchanged.Annotations[v1alpha1.AnnotationLock])
+		assert.NotEqual(t, v1alpha1.True, unchanged.Labels[v1alpha1.LabelSandboxIsClaimed])
+	})
+
+	t.Run("successful reservation is passed to Approve and released after the attempt", func(t *testing.T) {
+		ra := &reservingGateApprover{}
+		externalhook.Register(ra)
+		sbx := newArmedSandbox("pool-sandbox-reserved", "default")
+		testInfra, _ := setupWebhookClaimPool(t, template, sbx)
+
+		opts, err := ValidateAndInitClaimOptions(Options{
+			Namespace: "default",
+			User:      "test-user",
+			Template:  template,
+		})
+		require.NoError(t, err)
+		claimed, _, err := TryClaimSandbox(t.Context(), opts, &testInfra.pickCache, testInfra.Cache, make(chan struct{}, 1), nil)
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		assert.Equal(t, 1, ra.approveCalls)
+		assert.True(t, ra.approveReserved)
+		assert.Equal(t, 1, ra.released)
+	})
 }
 
 func TestTryClaimSandbox_TemplateArmedRevisionRollout(t *testing.T) {
