@@ -47,7 +47,9 @@ var ErrRejected = errors.New("external webhook rejected the request")
 // ErrInvalidMetadata reports sandbox metadata rejected by the registered
 // MetadataValidator (for example oversized network parameters). Claims
 // complete terminally with ExternalWebhookInvalidMetadata rather than being
-// classified as platform misconfiguration.
+// classified as platform misconfiguration. Sandbox initialization marks
+// RuntimeInitialized=False with ExternalWebhookInvalidMetadata and stops
+// retrying until the sandbox is recreated or a resume resets the condition.
 var ErrInvalidMetadata = errors.New("external webhook metadata is invalid")
 
 // Distribution-supplied approvers typically discover self-hosted webhook
