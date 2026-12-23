@@ -58,8 +58,11 @@ func (d *defaultSandboxInitializer) Initialize(ctx context.Context, box *agentsv
 		d.recorder.Event(box, corev1.EventTypeWarning, string(agentsv1alpha1.RuntimeInitialized),
 			fmt.Sprintf("Failed to perform initialization: %v", err))
 		reason := agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed
-		if errors.Is(err, externalhook.ErrRejected) {
+		switch {
+		case errors.Is(err, externalhook.ErrRejected):
 			reason = agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected
+		case errors.Is(err, externalhook.ErrInvalidMetadata):
+			reason = agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata
 		}
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type:               string(agentsv1alpha1.RuntimeInitialized),
@@ -97,28 +100,38 @@ func (d *defaultSandboxInitializer) doInitialize(ctx context.Context, box *agent
 	return Initialize(ctx, box, newStatus, d.client, d.apiReader, d.storageRegistry, rtOpts...)
 }
 
-// runtimeInitExternalWebhookRejected reports whether initialization was
-// already stopped by a definitive external webhook refusal.
-func runtimeInitExternalWebhookRejected(status *agentsv1alpha1.SandboxStatus) bool {
+// runtimeInitExternalWebhookTerminal reports whether initialization was
+// already stopped by a definitive external webhook outcome: an explicit
+// refusal or invalid tenant metadata.
+func runtimeInitExternalWebhookTerminal(status *agentsv1alpha1.SandboxStatus) bool {
 	if status == nil {
 		return false
 	}
 	cond := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))
-	return cond != nil && cond.Status == metav1.ConditionFalse &&
-		cond.Reason == agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected
+	if cond == nil || cond.Status != metav1.ConditionFalse {
+		return false
+	}
+	switch cond.Reason {
+	case agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected,
+		agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata:
+		return true
+	}
+	return false
 }
 
 // initializeRuntimeUnlessRejected runs initializer unless the sandbox already
-// stopped initialization on an external webhook refusal. A refusal returned by
-// this call is converted to terminal stop=true so shared and upgrade paths do
-// not keep retrying the external service.
+// stopped initialization on a terminal external webhook outcome (refusal or
+// invalid metadata). Such an outcome returned by this call is converted to
+// stop=true so shared and upgrade paths do not keep retrying the external
+// service.
 func initializeRuntimeUnlessRejected(ctx context.Context, initializer SandboxInitializer,
 	box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) (stopped bool, err error) {
-	if runtimeInitExternalWebhookRejected(newStatus) {
+	if runtimeInitExternalWebhookTerminal(newStatus) {
 		return true, nil
 	}
 	if err := initializer.Initialize(ctx, box, newStatus); err != nil {
-		if errors.Is(err, externalhook.ErrRejected) || runtimeInitExternalWebhookRejected(newStatus) {
+		if errors.Is(err, externalhook.ErrRejected) || errors.Is(err, externalhook.ErrInvalidMetadata) ||
+			runtimeInitExternalWebhookTerminal(newStatus) {
 			return true, nil
 		}
 		return false, err
