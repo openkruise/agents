@@ -39,8 +39,11 @@ import (
 )
 
 const (
-	issueTimeout     = 10 * time.Second
-	maxResponseBytes = 64 << 10
+	issueTimeout         = 10 * time.Second
+	maxResponseBytes     = 64 << 10
+	managedActionHeader  = "X-Api-Action-Name"
+	managedIssueAction   = "GetIdentityToken"
+	managedRefreshAction = "RefreshToken"
 )
 
 // Config uses certificates dedicated to the issuer connection. A zero Config
@@ -54,11 +57,11 @@ func (c *Config) BindFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.CAFile, "agent-token-issuer-ca-file", c.CAFile, "CA bundle for the Agent Token issuer server certificate")
 	fs.StringVar(&c.CertFile, "agent-token-issuer-client-cert-file", c.CertFile, "Dedicated control-plane client certificate for the Agent Token issuer")
 	fs.StringVar(&c.KeyFile, "agent-token-issuer-client-key-file", c.KeyFile, "Private key for the Agent Token issuer client certificate")
-	fs.StringVar(&c.BearerTokenFile, "agent-token-issuer-bearer-token-file", c.BearerTokenFile, "Projected control-plane ServiceAccount token file; omit only for an issuer explicitly configured for mTLS-only authentication")
+	fs.StringVar(&c.BearerTokenFile, "agent-token-issuer-bearer-token-file", c.BearerTokenFile, "Projected control-plane ServiceAccount token file for the managed Agent Token issuer; omit for the mTLS-only community issuer")
 }
 
 type Client struct {
-	endpoint        string
+	origin          string
 	http            *http.Client
 	bearerTokenFile string
 	pairs           *ttlcache.Cache[workloadKey, identityapi.IssueAgentTokenResponse]
@@ -118,12 +121,12 @@ func New(c Config) (*Client, error) {
 			MaxIdleConnsPerHost: 8, MaxResponseHeaderBytes: 32 << 10,
 		},
 	}
-	u.Path, u.RawPath = identityapi.AgentTokenPath, ""
+	u.Path, u.RawPath = "", ""
 	pairs := ttlcache.New(
 		ttlcache.WithCapacity[workloadKey, identityapi.IssueAgentTokenResponse](maxCachedPairs),
 		ttlcache.WithDisableTouchOnHit[workloadKey, identityapi.IssueAgentTokenResponse](),
 	)
-	return &Client{endpoint: u.String(), http: h, bearerTokenFile: c.BearerTokenFile, pairs: pairs}, nil
+	return &Client{origin: u.String(), http: h, bearerTokenFile: c.BearerTokenFile, pairs: pairs}, nil
 }
 
 // Issue requests a fresh binding, or renews an existing binding when called by
@@ -135,7 +138,7 @@ func (c *Client) Issue(ctx context.Context, binding identityapi.IssueAgentTokenR
 	if renew && podUID != "" {
 		if cached := c.pairs.Get(key); cached != nil {
 			pair := cached.Value()
-			result, status, err := c.call(ctx, identityapi.RefreshTokenAction, identityapi.RefreshAgentTokenRequest{
+			result, status, err := c.call(ctx, identityapi.RefreshAgentTokenPath, managedRefreshAction, identityapi.RefreshAgentTokenRequest{
 				AccessToken: pair.AccessToken, RefreshToken: pair.RefreshToken,
 			})
 			if err == nil {
@@ -147,7 +150,7 @@ func (c *Client) Issue(ctx context.Context, binding identityapi.IssueAgentTokenR
 			}
 		}
 	}
-	result, _, err := c.call(ctx, identityapi.GetIdentityTokenAction, binding)
+	result, _, err := c.call(ctx, identityapi.IssueAgentTokenPath, managedIssueAction, binding)
 	if err == nil && podUID != "" {
 		c.cachePair(key, result)
 	}
@@ -163,7 +166,7 @@ func (c *Client) cachePair(key workloadKey, pair identityapi.IssueAgentTokenResp
 	}
 }
 
-func (c *Client) call(ctx context.Context, action string, request any) (identityapi.IssueAgentTokenResponse, int, error) {
+func (c *Client) call(ctx context.Context, path, managedAction string, request any) (identityapi.IssueAgentTokenResponse, int, error) {
 	var result identityapi.IssueAgentTokenResponse
 	body, err := json.Marshal(request)
 	if err != nil {
@@ -171,7 +174,7 @@ func (c *Client) call(ctx context.Context, action string, request any) (identity
 	}
 	// The informer may lag Pod creation. Retry only temporary unavailability.
 	for attempt := 0; ; attempt++ {
-		result, status, err := c.request(ctx, action, body)
+		result, status, err := c.request(ctx, path, managedAction, body)
 		if status != http.StatusServiceUnavailable || attempt == 3 {
 			return result, status, err
 		}
@@ -197,9 +200,12 @@ func readBearer(path string) (string, error) {
 	return token, nil
 }
 
-func (c *Client) request(ctx context.Context, action string, body []byte) (identityapi.IssueAgentTokenResponse, int, error) {
+func (c *Client) request(ctx context.Context, path, managedAction string, body []byte) (identityapi.IssueAgentTokenResponse, int, error) {
 	var result identityapi.IssueAgentTokenResponse
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if c.bearerTokenFile != "" {
+		path = "/"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.origin+path, bytes.NewReader(body))
 	if err != nil {
 		return result, 0, fmt.Errorf("build agent token issuer request: %w", err)
 	}
@@ -210,8 +216,8 @@ func (c *Client) request(ctx context.Context, action string, body []byte) (ident
 			return result, 0, err
 		}
 		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set(managedActionHeader, managedAction)
 	}
-	req.Header.Set(identityapi.ActionHeader, action)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {

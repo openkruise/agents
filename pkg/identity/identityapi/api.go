@@ -24,10 +24,8 @@ import (
 )
 
 const (
-	AgentTokenPath             = "/"
-	ActionHeader               = "X-Api-Action-Name"
-	GetIdentityTokenAction     = "GetIdentityToken"
-	RefreshTokenAction         = "RefreshToken"
+	IssueAgentTokenPath        = "/agent-tokens"
+	RefreshAgentTokenPath      = "/agent-tokens/refresh"
 	AgentTokenType             = "Agent"
 	ExchangePrincipalTokenPath = "/oauth2/exchange-principal-token"
 	GetResourceOAuth2TokenPath = "/oauth2/get-resource-oauth2-token"

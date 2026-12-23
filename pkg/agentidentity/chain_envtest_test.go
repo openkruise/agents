@@ -480,25 +480,25 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 		t.Cleanup(transport.CloseIdleConnections)
 		return &http.Client{Transport: transport, Timeout: c.trusting.Timeout}
 	}
-	post := func(ctx context.Context, hc *http.Client, origin, action string, payload any) (*http.Response, error) {
+	post := func(ctx context.Context, hc *http.Client, origin, path string, payload any) (*http.Response, error) {
 		t.Helper()
 		body, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+identityapi.AgentTokenPath, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+path, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set(identityapi.ActionHeader, action)
 		return hc.Do(req)
 	}
 	controller := mtlsClient(c.clientCert(t, controlPlaneURI+"agent-sandbox-controller"))
+	const issuePath, refreshPath = "/agent-tokens", "/agent-tokens/refresh"
 	issue := func() (issued identityapi.IssueAgentTokenResponse) {
 		t.Helper()
 		testrequire.NoError(t, wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
-			resp, err := post(ctx, controller, c.controlPlaneURL, identityapi.GetIdentityTokenAction, request)
+			resp, err := post(ctx, controller, c.controlPlaneURL, issuePath, request)
 			if err != nil {
 				return false, err
 			}
@@ -524,7 +524,7 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 	testrequire.NotEqual(t, independent.SandboxClientID, issued.SandboxClientID)
 
 	refresh := identityapi.RefreshAgentTokenRequest{AccessToken: issued.AccessToken, RefreshToken: issued.RefreshToken}
-	response, err := post(ctx, controller, c.controlPlaneURL, identityapi.RefreshTokenAction, refresh)
+	response, err := post(ctx, controller, c.controlPlaneURL, refreshPath, refresh)
 	testrequire.NoError(t, err)
 	testrequire.Equal(t, http.StatusOK, response.StatusCode)
 	var renewed identityapi.IssueAgentTokenResponse
@@ -541,20 +541,21 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 	wrongName.Sandbox.SandboxName = "another-sandbox"
 	_, untrustedCert := localClientCA(t)
 	for _, tc := range []struct {
-		name, action string
-		hc           *http.Client
-		body         any
-		status       int
+		name, path string
+		hc         *http.Client
+		body       any
+		status     int
 	}{
-		{"no client certificate", identityapi.GetIdentityTokenAction, c.trusting, request, 0},
-		{"untrusted client certificate", identityapi.GetIdentityTokenAction, mtlsClient(untrustedCert(t, controlPlaneURI+"agent-sandbox-controller")), request, 0},
-		{"wrong client certificate identity", identityapi.GetIdentityTokenAction, mtlsClient(c.clientCert(t, controlPlaneURI+"other")), request, http.StatusForbidden},
-		{"wrong owner UID", identityapi.GetIdentityTokenAction, controller, wrongUID, http.StatusPreconditionFailed},
-		{"wrong owner name", identityapi.GetIdentityTokenAction, controller, wrongName, http.StatusPreconditionFailed},
-		{"mismatched refresh pair", identityapi.RefreshTokenAction, controller, identityapi.RefreshAgentTokenRequest{AccessToken: issued.AccessToken, RefreshToken: independent.RefreshToken}, http.StatusUnauthorized},
+		{"old root path is not served", "/", controller, request, http.StatusNotFound},
+		{"no client certificate", issuePath, c.trusting, request, 0},
+		{"untrusted client certificate", issuePath, mtlsClient(untrustedCert(t, controlPlaneURI+"agent-sandbox-controller")), request, 0},
+		{"wrong client certificate identity", issuePath, mtlsClient(c.clientCert(t, controlPlaneURI+"other")), request, http.StatusForbidden},
+		{"wrong owner UID", issuePath, controller, wrongUID, http.StatusPreconditionFailed},
+		{"wrong owner name", issuePath, controller, wrongName, http.StatusPreconditionFailed},
+		{"mismatched refresh pair", refreshPath, controller, identityapi.RefreshAgentTokenRequest{AccessToken: issued.AccessToken, RefreshToken: independent.RefreshToken}, http.StatusUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, err := post(ctx, tc.hc, c.controlPlaneURL, tc.action, tc.body)
+			resp, err := post(ctx, tc.hc, c.controlPlaneURL, tc.path, tc.body)
 			if tc.status == 0 {
 				testrequire.Nil(t, resp)
 				testrequire.Error(t, err)
@@ -575,7 +576,7 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 	replacement := makePod(first.Name)
 	testrequire.NotEqual(t, first.UID, replacement.UID)
 	testrequire.NoError(t, wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
-		resp, err := post(ctx, controller, c.controlPlaneURL, identityapi.RefreshTokenAction, refresh)
+		resp, err := post(ctx, controller, c.controlPlaneURL, refreshPath, refresh)
 		if err != nil {
 			return false, err
 		}
@@ -587,7 +588,7 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 		return true, nil
 	}))
 
-	resp, err := post(ctx, c.trusting, c.issuerURL, identityapi.GetIdentityTokenAction, request)
+	resp, err := post(ctx, c.trusting, c.issuerURL, issuePath, request)
 	testrequire.NoError(t, err)
 	testrequire.NoError(t, resp.Body.Close())
 	testrequire.Equal(t, http.StatusNotFound, resp.StatusCode)

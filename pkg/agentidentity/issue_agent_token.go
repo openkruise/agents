@@ -57,7 +57,7 @@ func acceptsControlPlanePeer(state *tls.ConnectionState) bool {
 
 func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := setRequestID(w)
-	if r.URL.Path != identityapi.AgentTokenPath {
+	if r.URL.Path != identityapi.IssueAgentTokenPath && r.URL.Path != identityapi.RefreshAgentTokenPath {
 		writeAgentTokenError(w, http.StatusNotFound, "NotFound", "unknown path")
 		return
 	}
@@ -70,12 +70,7 @@ func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeAgentTokenError(w, http.StatusForbidden, "NoPermission", "untrusted control plane identity")
 		return
 	}
-	actions := r.Header.Values(identityapi.ActionHeader)
-	if len(actions) != 1 || (actions[0] != identityapi.GetIdentityTokenAction && actions[0] != identityapi.RefreshTokenAction) {
-		writeAgentTokenError(w, http.StatusBadRequest, "InvalidParameter", "invalid action")
-		return
-	}
-	if actions[0] == identityapi.RefreshTokenAction {
+	if r.URL.Path == identityapi.RefreshAgentTokenPath {
 		h.refresh(w, r)
 		return
 	}
