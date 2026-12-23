@@ -32,6 +32,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -674,28 +675,124 @@ func TestReconciler_SetupWithManager(t *testing.T) {
 	}
 }
 
-func TestSandboxClaimUpdateKeepsExpectationForStaleReconcile(t *testing.T) {
-	stale := &agentsv1alpha1.SandboxClaim{
-		ObjectMeta: metav1.ObjectMeta{UID: "stale-reconcile", ResourceVersion: "10"},
-	}
-	updated := stale.DeepCopy()
-	updated.ResourceVersion = "11"
-	updated.Status.Phase = agentsv1alpha1.SandboxClaimPhaseClaiming
-	updated.Status.ClaimedReplicas = 1
+func TestReconciler_Reconcile_StaleClaim(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		recreate bool
+	}{
+		{name: "update waits for the new snapshot"},
+		{name: "delete and recreate rejects the old status write", recreate: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			if err := agentsv1alpha1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			claim := &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default", Name: "stale-claim", UID: "old-claim", ResourceVersion: "10",
+				},
+				Spec: agentsv1alpha1.SandboxClaimSpec{TemplateName: "pool", Replicas: int32Ptr(1)},
+				Status: agentsv1alpha1.SandboxClaimStatus{
+					Phase: agentsv1alpha1.SandboxClaimPhaseClaiming,
+				},
+			}
+			if tt.recreate {
+				claim.Status.ClaimedReplicas = 1
+			}
+			sandboxSet := &agentsv1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Namespace: claim.Namespace, Name: claim.Spec.TemplateName},
+			}
+			replacement := &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Namespace: claim.Namespace, Name: claim.Name, UID: "new-claim"},
+				Spec:       claim.Spec,
+			}
+			expectations := core.ResourceVersionExpectations
+			t.Cleanup(func() {
+				expectations.Delete(claim)
+				expectations.Delete(replacement)
+			})
 
-	expectations := core.ResourceVersionExpectations
-	expectations.Expect(updated)
-	t.Cleanup(func() { expectations.Delete(updated) })
+			firstReconcile := true
+			deliveredEvent := false
+			predicate := sandboxClaimEventPredicate()
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(claim, sandboxSet).WithStatusSubresource(claim).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*agentsv1alpha1.SandboxSet); ok && firstReconcile && !tt.recreate {
+							t.Fatal("stale reconcile looked up the SandboxSet before requeueing")
+						}
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						stale, ok := obj.(*agentsv1alpha1.SandboxClaim)
+						if !ok || deliveredEvent {
+							return nil
+						}
 
-	// A reconcile has already read stale when the watch delivers updated.
-	if !sandboxClaimEventPredicate().Update(event.UpdateEvent{ObjectOld: stale, ObjectNew: updated}) {
-		t.Fatal("the status update must enqueue another reconcile")
-	}
-	if satisfied, _ := expectations.IsSatisfied(stale); satisfied {
-		t.Fatal("the watch update let a stale reconcile proceed with zero claimed replicas")
-	}
-	if satisfied, _ := expectations.IsSatisfied(updated); !satisfied {
-		t.Fatal("a reconcile reading the updated claim must be allowed to proceed")
+						// Advance the stored Claim and deliver the watch event after capturing the stale read.
+						updated := stale.DeepCopy()
+						updated.Status.ClaimedReplicas = 1
+						updated.Status.Message = "Claiming sandboxes: 1/1 claimed"
+						if err := c.Status().Update(ctx, updated); err != nil {
+							t.Fatalf("update stored claim: %v", err)
+						}
+						expectations.Expect(updated)
+						if tt.recreate {
+							if err := c.Delete(ctx, updated); err != nil {
+								t.Fatalf("delete old claim: %v", err)
+							}
+							if err := c.Create(ctx, replacement); err != nil {
+								t.Fatalf("recreate claim: %v", err)
+							}
+							deliveredEvent = predicate.Delete(event.DeleteEvent{Object: updated})
+						} else {
+							deliveredEvent = predicate.Update(event.UpdateEvent{ObjectOld: stale, ObjectNew: updated})
+						}
+						if !deliveredEvent {
+							t.Fatal("the watch event must enqueue another reconcile")
+						}
+						return nil
+					},
+				}).Build()
+			r := &Reconciler{Client: fakeClient, Scheme: scheme}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+
+			result, err := r.Reconcile(ctx, req)
+			firstReconcile = false
+			if tt.recreate {
+				if !apierrors.IsConflict(err) {
+					t.Fatalf("stale reconcile error = %v, want conflict", err)
+				}
+			} else {
+				if err != nil || result.RequeueAfter <= 0 {
+					t.Fatalf("stale reconcile = %v, %v, want delayed requeue", result, err)
+				}
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("reconcile updated claim: %v", err)
+				}
+			}
+
+			live := &agentsv1alpha1.SandboxClaim{}
+			if err := fakeClient.Get(ctx, req.NamespacedName, live); err != nil {
+				t.Fatal(err)
+			}
+			if tt.recreate {
+				if live.UID != replacement.UID || live.Status.Phase != "" || live.Status.ClaimedReplicas != 0 || live.Status.CompletionTime != nil {
+					t.Fatalf("replacement claim must keep its initial status, got UID %s, status %+v", live.UID, live.Status)
+				}
+				return
+			}
+			if live.Status.Phase != agentsv1alpha1.SandboxClaimPhaseCompleted || live.Status.ClaimedReplicas != 1 {
+				t.Fatalf("updated claim phase = %s, claimed replicas = %d, want Completed with 1 replica", live.Status.Phase, live.Status.ClaimedReplicas)
+			}
+			condition := core.GetClaimCondition(&live.Status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+			if condition == nil || condition.Reason != "AllReplicasClaimed" {
+				t.Fatalf("updated claim Completed condition = %v, want AllReplicasClaimed", condition)
+			}
+		})
 	}
 }
 

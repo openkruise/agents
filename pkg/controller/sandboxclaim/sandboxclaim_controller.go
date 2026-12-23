@@ -245,9 +245,14 @@ func (r *Reconciler) updateClaimStatus(ctx context.Context, newStatus agentsv1al
 		return nil
 	}
 
-	// Use strategic patch for status update
-	by, _ := json.Marshal(newStatus)
-	patchStatus := fmt.Sprintf(`{"status":%s}`, string(by))
+	// Reject stale writes, including writes to a claim recreated under the same name.
+	patchStatus, err := json.Marshal(map[string]any{
+		"metadata": map[string]string{"resourceVersion": claim.ResourceVersion},
+		"status":   newStatus,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal SandboxClaim status patch: %w", err)
+	}
 	rcvObject := &agentsv1alpha1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: claim.Namespace,
@@ -255,9 +260,11 @@ func (r *Reconciler) updateClaimStatus(ctx context.Context, newStatus agentsv1al
 		},
 	}
 
-	err := r.Status().Patch(ctx, rcvObject, client.RawPatch(types.MergePatchType, []byte(patchStatus)))
-	if err = client.IgnoreNotFound(err); err != nil {
-		logger.Error(err, "update sandboxclaim status failed", "patchStatus", patchStatus)
+	if err := r.Status().Patch(ctx, rcvObject, client.RawPatch(types.MergePatchType, patchStatus)); err != nil {
+		if errors.IsNotFound(err) {
+			return nil
+		}
+		logger.Error(err, "update sandboxclaim status failed", "patchStatus", string(patchStatus))
 		return err
 	}
 
