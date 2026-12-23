@@ -121,7 +121,9 @@ func TestValidate(t *testing.T) {
 		{name: "subdirectory below /usr/lib stays refused", path: "/usr/lib/subdir", pathEnv: customBin, wantError: true},
 		{name: "subdirectory below /boot stays refused", path: "/boot/grub", pathEnv: customBin, wantError: true},
 		{name: "ancestor of /mnt/envd stays refused", path: "/mnt", pathEnv: customBin, wantError: true},
-		{name: "subdirectory below /home stays refused", path: "/home/user/data", pathEnv: customBin, wantError: true},
+		{name: "/home itself stays refused", path: "/home", pathEnv: customBin, wantError: true},
+		{name: "subdirectory below /home", path: "/home/user/data", pathEnv: customBin},
+		{name: "user data below /home", path: "/home/teleagent/.data", pathEnv: customBin},
 		{name: "custom PATH directory", path: customBin, pathEnv: customBin, wantError: true},
 		{name: "below custom PATH directory", path: filepath.Join(customBin, "plugins"), pathEnv: customBin, wantError: true},
 		{name: "ancestor of custom PATH directory", path: filepath.Dir(customBin), pathEnv: customBin, wantError: true},
@@ -350,7 +352,9 @@ func TestProtectedPathConflict(t *testing.T) {
 		{name: "subdirectory below tolerant directory", path: "/root/agentcore/agent"},
 		{name: "subdirectory below /var/run", path: "/var/run/agentcore/sandbox"},
 		{name: "ancestor that would shadow tolerant directory", path: "/var", wantProtected: "/var/run"},
-		{name: "subdirectory below strict protected directory", path: "/home/user/data", wantProtected: "/home"},
+		{name: "user data root itself", path: "/home", wantProtected: "/home"},
+		{name: "subdirectory below /home", path: "/home/teleagent/.data"},
+		{name: "subdirectory below strict protected directory", path: "/srv/app/conf", wantProtected: "/srv/app"},
 		// The mode is derived from the entry's path text: a symlink alias of a
 		// tolerant directory is treated with strict coverage (fail-closed).
 		{name: "symlink alias of a tolerant directory stays strict", path: "/data/root/x", wantProtected: "/data/root"},

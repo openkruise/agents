@@ -118,7 +118,8 @@ func ValidateWithPolicy(pathValue, pathEnv string, policy *Policy) error {
 			// A descendant-tolerant protected directory refuses a mount on
 			// itself or on an ancestor that would shadow it, while a
 			// subdirectory beneath it stays attachable: the runtime creates
-			// its own nested directories under /root, /run and /var/run.
+			// its own nested directories under /root, /run and /var/run, and
+			// the workload mounts its data under /home.
 			if isWithin(entry.path, cleanPath) || isWithin(entry.path, resolvedPath) {
 				return unsafePathError(pathValue, fmt.Sprintf("path would shadow protected directory %q", entry.path))
 			}

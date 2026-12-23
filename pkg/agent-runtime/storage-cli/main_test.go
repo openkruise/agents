@@ -215,6 +215,17 @@ func TestCLIExitCodeContract(t *testing.T) {
 			wantStderr: "Validate mount path failed",
 		},
 		{
+			name:     "validate-mount-path allows a path below /home",
+			args:     []string{"validate-mount-path", "--path", "/home/teleagent/.data"},
+			wantCode: 0,
+		},
+		{
+			name:       "validate-mount-path refuses /home itself with exit 64",
+			args:       []string{"validate-mount-path", "--path", "/home"},
+			wantCode:   64,
+			wantStderr: "Validate mount path failed",
+		},
+		{
 			name:       "unmount stays an explicit unsupported failure",
 			args:       []string{"unmount"},
 			wantCode:   1,
@@ -929,6 +940,24 @@ func TestRunValidateMountPath(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "Validate mount path failed") {
 		t.Fatalf("error = %q, want it to name the validation failure", err)
+	}
+	if code := exitCodeFromError(t, err); code != 64 {
+		t.Fatalf("exit code = %d, want 64 (err: %v)", code, err)
+	}
+}
+
+// TestRunValidateMountPathHomeDescendantTolerance pins the /home policy the
+// workload relies on: data below /home prechecks cleanly, while /home itself
+// stays refused with the unsafe-path exit code.
+func TestRunValidateMountPathHomeDescendantTolerance(t *testing.T) {
+	withMountEnv(t, "", "")
+
+	if err := runValidateMountPath("/home/teleagent/.data"); err != nil {
+		t.Fatalf("runValidateMountPath(/home/teleagent/.data) error = %v, want nil", err)
+	}
+	err := runValidateMountPath("/home")
+	if err == nil {
+		t.Fatal("expected /home itself to be refused")
 	}
 	if code := exitCodeFromError(t, err); code != 64 {
 		t.Fatalf("exit code = %d, want 64 (err: %v)", code, err)

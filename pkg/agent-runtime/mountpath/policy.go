@@ -348,11 +348,15 @@ func isCoreProtected(pathValue string) bool {
 	return false
 }
 
-// descendantTolerantDirs are the runtime attach roots under which the runtime
-// creates its own nested directories, so volumes must stay able to attach to
-// a subdirectory there. Keep this list as small as possible: every entry
-// weakens the protected-directory boundary for a whole subtree.
+// descendantTolerantDirs are the roots below which the runtime or the workload
+// creates its own nested directories, so a volume must stay able to attach to a
+// subdirectory there while the root itself and every ancestor that would shadow
+// it stay refused. /root, /run and /var/run hold runtime-created directories;
+// /home holds the sandbox user's working data. Keep this list as small as
+// possible: every entry weakens the protected-directory boundary for a whole
+// subtree.
 var descendantTolerantDirs = []string{
+	"/home",
 	"/root",
 	"/run",
 	"/var/run",
@@ -362,9 +366,9 @@ var descendantTolerantDirs = []string{
 // refuses only a mount on the directory itself or on an ancestor that would
 // shadow it, accepting mounts on subdirectories beneath it.
 //
-// Only the runtime attach roots in descendantTolerantDirs tolerate
-// descendants. Every other protected directory keeps full descendant
-// coverage: CSI runtime paths (/run/csi, /var/run/csi), kernel interfaces
+// Only the roots in descendantTolerantDirs tolerate descendants. Every other
+// protected directory keeps full descendant coverage: CSI runtime paths
+// (/run/csi, /var/run/csi), kernel interfaces
 // (/sys, /dev), configuration (/etc), and executable or library directories
 // (/bin, /usr/bin, /usr/lib, ...) all refuse subdirectory mounts such as
 // /run/csi/mounts or /etc/ssl. Deployment-added core directories are excluded
