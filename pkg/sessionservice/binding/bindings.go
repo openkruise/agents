@@ -30,7 +30,7 @@ import (
 
 const (
 	// AccessTokenAnnotation belongs to the parent only, never to its members.
-	AccessTokenAnnotation       = "agents.kruise.io/access-token"
+	AccessTokenAnnotation       = "agents.kruise.io/access-token" // #nosec G101 -- Kubernetes annotation key. The controller generates the token at runtime.
 	SessionServiceUIDLabel      = "agents.kruise.io/session-service-uid"
 	SessionServiceRevisionLabel = "agents.kruise.io/session-service-revision"
 	BindingsAnnotation          = "agents.kruise.io/session-bindings"
