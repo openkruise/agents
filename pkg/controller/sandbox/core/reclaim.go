@@ -25,6 +25,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -132,8 +133,11 @@ func (r *commonControl) reclaimResume(ctx context.Context, args EnsureFuncArgs) 
 			return nil
 		}
 	}
-	if done, err := r.resumePod(ctx, args); err != nil || !done {
+	if err := r.resumePod(ctx, args); err != nil {
 		return err
+	}
+	if !meta.IsStatusConditionTrue(status.Conditions, string(agentsv1alpha1.SandboxConditionResumed)) {
+		return nil
 	}
 	if adopted {
 		status.ReclaimCount++
