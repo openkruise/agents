@@ -207,6 +207,8 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 			"reclaim cannot adopt a pooled pod with PVC volumes, creating a pod instead")
 		return false, nil
 	case receiver.Labels[agentsv1alpha1.LabelSandboxPool] == "":
+		logf.FromContext(ctx).Info("No pool configured for Reclaim, falling back to cold start",
+			"receiver", klog.KObj(receiver), "reason", agentsv1alpha1.SandboxResumeReasonReclaimNoStock)
 		r.recorder.Eventf(receiver, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
 			"no pool configured for reclaim")
 		return false, nil
@@ -223,6 +225,9 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 	switch {
 	case errors.Is(err, claimengine.ErrNoReclaimCandidate):
 		const message = "no usable donor in the pool, creating a Pod instead"
+		logf.FromContext(ctx).Info("No available Reclaim donor, falling back to cold start",
+			"pool", receiver.Labels[agentsv1alpha1.LabelSandboxPool], "receiver", klog.KObj(receiver),
+			"reason", agentsv1alpha1.SandboxResumeReasonReclaimNoStock, "detail", err.Error())
 		setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, message)
 		r.recorder.Event(receiver, corev1.EventTypeNormal, agentsv1alpha1.SandboxResumeReasonReclaimNoStock, message)
 		return false, nil

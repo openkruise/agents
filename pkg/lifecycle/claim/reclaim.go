@@ -88,7 +88,7 @@ func PickForReclaim(ctx context.Context, opts ReclaimPickOptions, pickCache *syn
 		return nil, fmt.Errorf("failed to list sandboxes in pool %s: %w", pool, err)
 	}
 
-	log := klog.FromContext(ctx).V(logs.DebugLogLevel)
+	log := klog.FromContext(ctx).WithValues("pool", pool, "receiver", klog.KObj(receiver))
 
 	var eligible []*v1alpha1.Sandbox
 	for i := range donors.Items {
@@ -104,7 +104,7 @@ func PickForReclaim(ctx context.Context, opts ReclaimPickOptions, pickCache *syn
 			return nil, err
 		}
 		if reason != "" {
-			log.Info("reclaim candidate rejected", "donor", klog.KObj(donor), "reason", reason)
+			log.V(logs.DebugLogLevel).Info("reclaim candidate rejected", "donor", klog.KObj(donor), "reason", reason)
 			continue
 		}
 		eligible = append(eligible, donor)
@@ -112,11 +112,18 @@ func PickForReclaim(ctx context.Context, opts ReclaimPickOptions, pickCache *syn
 
 	const maxLockAttempts = 3
 	var lastConflict error
-	for range maxLockAttempts {
+	var lastPick *ReclaimPickResult
+	for attempt := 1; attempt <= maxLockAttempts; attempt++ {
 		picked, err := pickFromCandidates(ctx, eligible, pickCache)
 		if err != nil {
 			// After a conflict the receiver has a marker to recover. Do not cold-start.
-			return nil, cmp.Or(ctx.Err(), lastConflict, fmt.Errorf("%w: %v", ErrNoReclaimCandidate, err))
+			canceled := ctx.Err()
+			if lastConflict != nil && canceled == nil {
+				log.Info("No remaining Reclaim candidate after donor lock conflict",
+					"donor", klog.KObj(lastPick.Donor), "pod", klog.KObj(lastPick.Pod), "podUID", lastPick.Pod.UID,
+					"attempts", attempt-1, "maxAttempts", maxLockAttempts)
+			}
+			return nil, cmp.Or(canceled, lastConflict, fmt.Errorf("%w: %v", ErrNoReclaimCandidate, err))
 		}
 		// Hold each slot until this round ends so we never retry the same donor.
 		defer pickCache.Delete(getPickKey(picked))
@@ -136,16 +143,25 @@ func PickForReclaim(ctx context.Context, opts ReclaimPickOptions, pickCache *syn
 			}
 		}
 
+		if lastPick != nil {
+			log.Info("Retrying Reclaim with another donor after lock conflict",
+				"previousDonor", klog.KObj(lastPick.Donor), "previousPod", klog.KObj(lastPick.Pod), "previousPodUID", lastPick.Pod.UID,
+				"donor", klog.KObj(picked), "pod", klog.KObj(pod), "podUID", pod.UID,
+				"attempt", attempt, "maxAttempts", maxLockAttempts)
+		}
 		err = LockReclaimDonor(ctx, cli, picked, receiver)
 		switch {
 		case err == nil:
 			return result, nil
 		case apierrors.IsConflict(err):
-			lastConflict = err
+			lastConflict, lastPick = err, result
 		default:
 			return nil, err
 		}
 	}
+	log.Info("Reclaim donor lock attempts exhausted after consecutive conflicts",
+		"donor", klog.KObj(lastPick.Donor), "pod", klog.KObj(lastPick.Pod), "podUID", lastPick.Pod.UID,
+		"attempts", maxLockAttempts, "maxAttempts", maxLockAttempts)
 	return nil, lastConflict
 }
 
