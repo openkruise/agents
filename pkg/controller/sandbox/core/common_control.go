@@ -344,7 +344,7 @@ func (r *commonControl) EnsureSandboxResumed(ctx context.Context, args EnsureFun
 	if err := r.handleResume(ctx, args); err != nil {
 		return err
 	}
-	pod, newStatus := args.Pod, args.NewStatus
+	pod, _, newStatus := args.Pod, args.Box, args.NewStatus
 	resumedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 	if pod != nil && resumedCond != nil && resumedCond.Status == metav1.ConditionTrue {
 		newStatus.Phase = agentsv1alpha1.SandboxRunning
@@ -359,25 +359,31 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 	if args.isReclaimResume() {
 		return r.reclaimResume(ctx, args)
 	}
-	_, err := r.resumePod(ctx, args)
-	return err
+	return r.resumePod(ctx, args)
 }
 
-// resumePod returns true when this call has confirmed Resumed.
-func (r *commonControl) resumePod(ctx context.Context, args EnsureFuncArgs) (bool, error) {
+func (r *commonControl) resumePod(ctx context.Context, args EnsureFuncArgs) error {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
+	// Consider the scenario where a pod is paused and immediately resumed,
+	// pod phase may be Running, but the actual state could be Terminating.
+	if pod != nil && !pod.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("the pods created in the previous stage are still in the terminating state")
+	}
+
+	// first create pod
 	if pod == nil {
 		_, err := r.podControl.CreatePod(ctx, CreatePodArgs{Box: box, NewStatus: newStatus, IsResume: true, GenerateName: args.GenerateName})
-		return false, err
+		return err
 	}
-	if !pod.DeletionTimestamp.IsZero() {
-		return false, fmt.Errorf("the pods created in the previous stage are still in the terminating state")
+
+	// when pod is running, transition sandbox from resuming to running
+	if pod.Status.Phase == corev1.PodRunning && isContainersConsistent(ctx, pod, box) {
+		// Unconditionally set Resumed=True (instead of flipping an existing
+		// False) so the upgrade Resuming stage works even when Resumed was
+		// not pre-seeded.
+		markResumeSucceeded(box, newStatus)
 	}
-	if pod.Status.Phase != corev1.PodRunning || !isContainersConsistent(ctx, pod, box) {
-		return false, nil
-	}
-	markResumeSucceeded(box, newStatus)
-	return true, nil
+	return nil
 }
 
 // isContainersConsistent verifies that every init container's image in pod.Spec
