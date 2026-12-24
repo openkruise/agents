@@ -45,6 +45,7 @@ import (
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
 // reconcileReplicas owns revisions, creation and retirement intent. It never
@@ -307,6 +308,8 @@ func newMember(parent *agents.SessionService, revision string) *agents.Sandbox {
 	}
 	annotations[sessionbinding.BindingsAnnotation] = "{}"
 	delete(annotations, sessionbinding.StateAnnotation)
+	// The Gateway needs a per-member token even when no runtime is injected.
+	annotations[agents.AnnotationRuntimeAccessToken] = runtimeconfig.NewDefaultAccessToken()
 	return &agents.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName:    memberPrefix(parent),

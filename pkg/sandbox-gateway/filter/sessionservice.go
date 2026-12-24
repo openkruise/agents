@@ -80,7 +80,14 @@ func (f *sessionServiceFilter) DecodeHeaders(header api.RequestHeaderMap, endStr
 		f.sendError(serving.ErrInvalidRequest)
 		return api.LocalReply
 	}
-	if sessionCount > 1 || sessionID != "" && !sessionbinding.ValidSessionID(sessionID) {
+	req := serving.Request{UID: uid, Port: port, SessionID: sessionID, DuplicateSessionID: sessionCount > 1, EnableAuth: f.config.EnableAuth}
+	if req.EnableAuth {
+		// Take a single value before yielding the stream. Missing or repeated
+		// headers leave the credential empty and still require authentication.
+		if tokens := header.Values(accessTokenHeader); len(tokens) == 1 {
+			req.AccessToken = tokens[0]
+		}
+	} else if !req.ValidSession() {
 		f.sendError(serving.ErrInvalidSessionID)
 		return api.LocalReply
 	}
@@ -89,14 +96,14 @@ func (f *sessionServiceFilter) DecodeHeaders(header api.RequestHeaderMap, endStr
 	if sessionCount == 0 {
 		request := http.Request{Header: cookies}
 		if cookie, err := request.Cookie(sessionCookieName); err == nil && sessionbinding.ValidSessionID(cookie.Value) {
-			sessionID = cookie.Value
+			req.SessionID = cookie.Value
 			f.sessionFromCookie = true
 		}
 	}
-	return f.decodeSessionService(header, uid, sessionID, port)
+	return f.decodeSessionService(header, req)
 }
 
-func (f *sessionServiceFilter) decodeSessionService(header api.RequestHeaderMap, uid, sessionID string, port int) api.StatusType {
+func (f *sessionServiceFilter) decodeSessionService(header api.RequestHeaderMap, req serving.Request) api.StatusType {
 	if !registry.GetRegistry().Ready() || f.servingService == nil {
 		f.sendError(serving.ErrSessionManagerUnavailable)
 		return api.LocalReply
@@ -112,20 +119,20 @@ func (f *sessionServiceFilter) decodeSessionService(header api.RequestHeaderMap,
 	f.mu.Unlock()
 	go func() {
 		defer cancel()
-		f.servingAndContinue(ctx, header, uid, sessionID, port)
+		f.servingAndContinue(ctx, header, req)
 	}()
 	return api.Running
 }
 
-func (f *sessionServiceFilter) servingAndContinue(ctx context.Context, header api.RequestHeaderMap, uid, sessionID string, port int) {
+func (f *sessionServiceFilter) servingAndContinue(ctx context.Context, header api.RequestHeaderMap, req serving.Request) {
 	defer func() {
 		if recovered := recover(); recovered != nil && !isEnvoyStreamGonePanic(recovered) {
 			klog.FromContext(ctx).Error(fmt.Errorf("panic of type %T", recovered), "SessionService allocation panicked",
-				"sessionServiceUID", uid, "sessionID", sessionID)
+				"sessionServiceUID", req.UID)
 			f.sendError(serving.ErrSessionManagerUnavailable)
 		}
 	}()
-	result, err := f.servingService.ResolveRoute(ctx, uid, sessionID, port)
+	result, err := f.servingService.ResolveRoute(ctx, req)
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return
 	}
@@ -138,10 +145,8 @@ func (f *sessionServiceFilter) servingAndContinue(ctx context.Context, header ap
 		}
 		return
 	}
-	// SessionService domains currently allow unauthenticated access to owned members.
-	// The member runtime credential remains separate from domain authentication.
-	f.completeWithContinue(result.Route, port, func() {
-		if port == utils.RuntimePort {
+	f.completeWithContinue(result.Route, req.Port, func() {
+		if req.EnableAuth || req.Port == utils.RuntimePort {
 			setSessionServiceRuntimeToken(header, result.RuntimeToken)
 		}
 		header.Set(serving.SessionHeader, result.SessionID)
@@ -171,8 +176,8 @@ func (f *sessionServiceFilter) EncodeHeaders(header api.ResponseHeaderMap, endSt
 
 // setSessionServiceRuntimeToken runs inside the guarded completion callback.
 func setSessionServiceRuntimeToken(header api.RequestHeaderMap, token string) {
+	header.Del(accessTokenHeader)
 	if token == "" {
-		header.Del(accessTokenHeader)
 		return
 	}
 	header.Set(accessTokenHeader, token)
@@ -246,7 +251,7 @@ func (f *sessionServiceFilter) setUpstreamMetadata(route sandboxroute.Route, san
 				return
 			}
 			logger.Error("panic before SessionService allocation continue",
-				zap.String("sandboxID", route.ID), zap.Any("recover", r))
+				zap.String("sandboxID", route.ID), zap.String("panicType", fmt.Sprintf("%T", r)))
 			if f.abortCompletion(false) {
 				f.sendError(serving.ErrSessionManagerUnavailable)
 			}
