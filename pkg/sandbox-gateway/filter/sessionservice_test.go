@@ -138,8 +138,6 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 		{name: "runtime credential parent disappears", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "parent missing", status: 404},
 		{name: "runtime credential parent read fails", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "parent failed", status: 503},
 		{name: "runtime credential parent is replaced", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "parent replaced", status: 404},
-		{name: "JWT runtime member namespace changed", supplied: known, present: true, seed: true, memberJWT: true, memberRead: "wrong namespace", status: 502},
-		{name: "JWT runtime member name changed", supplied: known, present: true, seed: true, memberJWT: true, memberRead: "wrong name", status: 502},
 		{name: "JWT runtime member UID label changed", supplied: known, present: true, seed: true, memberJWT: true, memberRead: "wrong UID label", status: 502},
 		{name: "JWT runtime member owner UID changed", supplied: known, present: true, seed: true, memberJWT: true, memberRead: "wrong owner UID", status: 502},
 		{name: "cookie reused", cookies: []string{"kruise-agent-session-id=" + known}, seed: true},
@@ -221,10 +219,6 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 							return apierrors.NewNotFound(agents.GroupVersion.WithResource("sandboxes").GroupResource(), key.Name)
 						case "replaced":
 							box.UID = "other"
-						case "wrong namespace":
-							box.Namespace = "other"
-						case "wrong name":
-							box.Name = "other"
 						case "wrong UID label":
 							box.Labels[sessionbinding.SessionServiceUIDLabel] = "other"
 						case "wrong owner UID":

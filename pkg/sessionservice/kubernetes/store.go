@@ -182,7 +182,7 @@ func (s *Store) GetMemberRuntimeToken(ctx context.Context, parent session.Sessio
 		return "", fmt.Errorf("lookup bound Sandbox: %w", err)
 	}
 	state, _ := utils.GetSandboxState(&box)
-	if route.UID == "" || box.UID != route.UID || box.Name != route.Name || box.Namespace != route.Namespace || !ownedMember(current, &box) ||
+	if route.UID == "" || box.UID != route.UID || !ownedMember(current, &box) ||
 		sandboxid.Resolve(&box) != route.ID || route.IP == "" || box.Status.PodInfo.PodIP != route.IP ||
 		state != sandboxstate.Running {
 		return "", &session.Error{Reason: "BoundSandboxUnavailable"}
