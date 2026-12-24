@@ -19,6 +19,7 @@ package validating
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +51,26 @@ func newExecProbe(name string, command ...string) v1alpha1.Probe {
 		Probe: corev1.Probe{
 			ProbeHandler: corev1.ProbeHandler{
 				Exec: &corev1.ExecAction{Command: command},
+			},
+		},
+	}
+}
+
+// minimalPodTemplate builds a pod template that passes the unrelated template
+// validations, so a case can fail only on what it is testing.
+func minimalPodTemplate() *corev1.PodTemplateSpec {
+	return &corev1.PodTemplateSpec{
+		Spec: corev1.PodSpec{
+			RestartPolicy:                 corev1.RestartPolicyAlways,
+			DNSPolicy:                     corev1.DNSClusterFirst,
+			TerminationGracePeriodSeconds: new(int64),
+			Containers: []corev1.Container{
+				{
+					Name:                     "test",
+					Image:                    "nginx:latest",
+					ImagePullPolicy:          corev1.PullAlways,
+					TerminationMessagePolicy: corev1.TerminationMessageReadFile,
+				},
 			},
 		},
 	}
@@ -866,6 +887,101 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 			expectAllow:  false,
 			expectError:  true,
 			errorMessage: "must reference a probe name defined in spec.probes",
+		},
+		{
+			name: "Inline name leaves no room for revision suffix",
+			sandboxSet: &v1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      strings.Repeat("a", 53),
+					Namespace: "default",
+				},
+				Spec: v1alpha1.SandboxSetSpec{
+					Replicas:                1,
+					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{Template: minimalPodTemplate()},
+				},
+			},
+			expectAllow:  false,
+			expectError:  true,
+			errorMessage: "must be at most 52 characters with an inline template",
+		},
+		{
+			name: "Inline name at revision suffix limit",
+			sandboxSet: &v1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      strings.Repeat("a", 52),
+					Namespace: "default",
+				},
+				Spec: v1alpha1.SandboxSetSpec{
+					Replicas:                1,
+					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{Template: minimalPodTemplate()},
+				},
+			},
+			expectAllow: true,
+		},
+		{
+			// The apiserver generates the name from generateName before
+			// validating admission: a 58-char prefix plus the 5-char suffix
+			// exceeds the inline revision-suffix budget.
+			name: "Generated inline name exceeds revision suffix budget",
+			sandboxSet: &v1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{
+					GenerateName: strings.Repeat("a", 58),
+					Name:         strings.Repeat("a", 58) + "abcde",
+					Namespace:    "default",
+				},
+				Spec: v1alpha1.SandboxSetSpec{
+					Replicas:                1,
+					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{Template: minimalPodTemplate()},
+				},
+			},
+			expectAllow:  false,
+			expectError:  true,
+			errorMessage: "must be at most 52 characters with an inline template",
+		},
+		{
+			name: "TemplateRef name at label value limit",
+			sandboxSet: &v1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      strings.Repeat("a", 63),
+					Namespace: "default",
+				},
+				Spec: v1alpha1.SandboxSetSpec{
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
+				},
+			},
+			expectAllow: true,
+		},
+		{
+			name: "TemplateRef name exceeds label value length",
+			sandboxSet: &v1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      strings.Repeat("a", 64),
+					Namespace: "default",
+				},
+				Spec: v1alpha1.SandboxSetSpec{
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
+				},
+			},
+			expectAllow:  false,
+			expectError:  true,
+			errorMessage: "must be no more than 63 bytes",
+		},
+		{
+			name:      "Existing long name stays updatable",
+			operation: admissionv1.Update,
+			sandboxSet: &v1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      strings.Repeat("a", 64),
+					Namespace: "default",
+				},
+				Spec: v1alpha1.SandboxSetSpec{
+					Replicas:                1,
+					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{Template: minimalPodTemplate()},
+				},
+			},
+			expectAllow: true,
 		},
 	}
 
