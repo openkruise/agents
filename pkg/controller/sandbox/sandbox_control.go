@@ -75,11 +75,10 @@ func (r *SandboxReconciler) resolveSandboxPod(ctx context.Context, args *core.En
 		return pod, nil, nil // Leave another owner's Pod alone during cleanup.
 	case !creating:
 		return pod, &ctrl.Result{}, nil
-	case pod.Name == box.Name:
-		args.GenerateName, err = r.podNamePrefix(ctx, box, pod, owner)
-		if err != nil || !starting || args.GenerateName != "" {
-			return pod, nil, err
-		}
+	case pod.Name == box.Name && utils.IsSandboxOwnerReference(owner) && owner.Name != box.Name && pod.DeletionTimestamp.IsZero():
+		// A transferred Pod keeps its name even after its owner changes.
+		args.GenerateName = cmp.Or(box.GenerateName, utils.GenerateSandboxName(box.Name))
+	case starting && pod.Name == box.Name:
 		// A previous generation's delete event requeues this Sandbox (#756).
 		if owner != nil && owner.Name == box.Name {
 			r.recorder.Eventf(box, corev1.EventTypeWarning, "PodOwnerMismatch", "waiting for Pod %s to be garbage collected", pod.Name)
@@ -96,19 +95,4 @@ func (r *SandboxReconciler) lookupPod(ctx context.Context, namespace, name strin
 		return nil, client.IgnoreNotFound(err)
 	}
 	return pod, nil
-}
-
-// Only another live Sandbox can permanently occupy the default name.
-func (r *SandboxReconciler) podNamePrefix(ctx context.Context, box *agentsv1alpha1.Sandbox, pod *corev1.Pod, ref *metav1.OwnerReference) (string, error) {
-	if !utils.IsSandboxOwnerReference(ref) || ref.Name == box.Name || !pod.DeletionTimestamp.IsZero() {
-		return "", nil
-	}
-	owner := &agentsv1alpha1.Sandbox{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: ref.Name}, owner); err != nil {
-		return "", client.IgnoreNotFound(err)
-	}
-	if owner.UID != ref.UID || !owner.DeletionTimestamp.IsZero() {
-		return "", nil
-	}
-	return cmp.Or(box.GenerateName, utils.GenerateSandboxName(box.Name)), nil
 }

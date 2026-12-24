@@ -1091,8 +1091,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 
 	switch newStatus.Phase {
 	case agentsv1alpha1.SandboxPending:
-		// Only this Sandbox's active Pod can drive startup status (issue #756).
-		if pod != nil && metav1.IsControlledBy(pod, box) && core.UpdateStatusIfPodCompleted(pod, newStatus) {
+		if core.UpdateStatusIfPodCompleted(pod, newStatus) {
 			return newStatus, true
 		}
 	case agentsv1alpha1.SandboxRunning:

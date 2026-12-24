@@ -169,10 +169,6 @@ func (r *commonControl) EnsureSandboxRunning(ctx context.Context, args EnsureFun
 		return 0, err
 	}
 
-	if !pod.DeletionTimestamp.IsZero() {
-		return 0, nil
-	}
-
 	r.syncStatusFromPod(pod, newStatus, true)
 	if pod.Status.Phase == corev1.PodRunning {
 		newStatus.Phase = agentsv1alpha1.SandboxRunning

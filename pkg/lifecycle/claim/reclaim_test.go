@@ -99,28 +99,6 @@ func TestPickForReclaim(t *testing.T) {
 	})
 }
 
-func TestRuntimeConfigsEqual(t *testing.T) {
-	csi := []v1alpha1.RuntimeConfig{{Name: "csi"}}
-	both := []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "agent-runtime"}}
-	proxy := []v1alpha1.RuntimeConfig{{Name: "csi"}, {Name: "traffic-proxy"}}
-	for _, tt := range []struct {
-		name string
-		a, b []v1alpha1.RuntimeConfig
-		want bool
-	}{
-		{"both empty", nil, nil, true},
-		{"same order", csi, csi, true},
-		{"different order", both, []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "csi"}}, true},
-		{"missing sidecar", both, both[1:], false},
-		{"extra sidecar", csi, proxy, false},
-		{"same size different name", both, proxy, false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, runtimeConfigsEqual(tt.a, tt.b))
-		})
-	}
-}
-
 // Exercise both the candidate reason and the result visible to the caller.
 func TestCheckReclaimCandidate(t *testing.T) {
 	for _, tt := range []struct {
@@ -185,8 +163,14 @@ func TestCheckReclaimCandidate(t *testing.T) {
 		{"mislabeled member of another pool", ReclaimRejectNotAvailable, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			donor.OwnerReferences[0].Name = "pool-b"
 		}},
+		{"different runtime order", "", func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
+			donor.Spec.Runtimes[0], donor.Spec.Runtimes[1] = donor.Spec.Runtimes[1], donor.Spec.Runtimes[0]
+		}},
 		{"different sidecars", ReclaimRejectRuntimesMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
-			donor.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
+			donor.Spec.Runtimes[0].Name = "traffic-proxy"
+		}},
+		{"extra sidecar", ReclaimRejectRuntimesMismatch, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
+			donor.Spec.Runtimes = append(donor.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "traffic-proxy"})
 		}},
 		{"pool now requires approval", ReclaimRejectApprovalRequired, func(donor *v1alpha1.Sandbox, _ *corev1.Pod) {
 			donor.Labels[v1alpha1.AnnotationExternalSandboxWebhook] = "true"

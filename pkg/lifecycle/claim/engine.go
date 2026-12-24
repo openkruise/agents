@@ -845,12 +845,7 @@ type probeUpdateSkipTally struct {
 	unread      int
 }
 
-func (t *probeUpdateSkipTally) add(err error) {
-	var skip *probeUpdateSkipError
-	if !errors.As(err, &skip) {
-		t.unread++
-		return
-	}
+func (t *probeUpdateSkipTally) add(skip *probeUpdateSkipError) {
 	switch skip.kind {
 	case probeUpdateSkipDisabled:
 		t.disabled++
@@ -886,7 +881,7 @@ func (t *probeUpdateSkipTally) Error() string {
 
 // checkCandidateProbeUpdates rejects pool candidates whose existing Pods cannot
 // receive claim probes. Node reads use the caller's informer-backed client.
-func checkCandidateProbeUpdates(ctx context.Context, nodeName string, enabled bool, c client.Client) error {
+func checkCandidateProbeUpdates(ctx context.Context, nodeName string, enabled bool, c client.Client) *probeUpdateSkipError {
 	if !enabled {
 		return &probeUpdateSkipError{kind: probeUpdateSkipDisabled, msg: "probe updates are disabled"}
 	}

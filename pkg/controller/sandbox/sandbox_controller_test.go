@@ -953,6 +953,7 @@ func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 			miss := tt.cacheMiss
 			var created string
 			funcs.Get = func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				require.NotEqual(t, recipient.Name, k.Name, "the Pod controller reference is sufficient")
 				if _, ok := obj.(*corev1.Pod); ok && miss && (k == key || k.Name == created) {
 					return apierrors.NewNotFound(corev1.Resource("pods"), k.Name)
 				}
@@ -972,7 +973,7 @@ func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 				created = pod.Name
 				return nil
 			}
-			r := newReclaimReconciler(t, box, funcs, recipient, other)
+			r := newReclaimReconciler(t, box, funcs, other)
 			if miss {
 				_, err := r.Reconcile(ctx, req)
 				require.ErrorContains(t, err, "read existing Pod")
@@ -998,19 +999,21 @@ func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 			}
 			require.NotEmpty(t, created)
 			require.Equal(t, created, box.Status.PodInfo.Name)
-			require.EqualValues(t, "generated-uid", box.Status.PodInfo.PodUID)
 			require.Zero(t, reconcileAndRead(t, ctx, r, box).RequeueAfter)
+			require.EqualValues(t, "generated-uid", box.Status.PodInfo.PodUID)
 			require.Empty(t, core.ScaleExpectation.GetExpectations(utils.GetControllerKey(box)))
 		})
 	}
 
 	recipient := reclaimTestSandbox("recipient")
+	previous := metav1.NewControllerRef(reclaimTestSandbox("cold-start"), agentsv1alpha1.SandboxControllerKind)
 	for _, tt := range []struct {
-		name      string
-		owner     *metav1.OwnerReference
-		waitForGC bool
+		name  string
+		owner *metav1.OwnerReference
+		phase corev1.PodPhase
 	}{
-		{name: "previous generation", owner: metav1.NewControllerRef(reclaimTestSandbox("cold-start"), agentsv1alpha1.SandboxControllerKind), waitForGC: true},
+		{name: "previous generation", owner: previous},
+		{name: "terminal Pod from previous generation", owner: previous, phase: corev1.PodFailed},
 		{name: "ownerless Pod"},
 		{name: "another API group", owner: metav1.NewControllerRef(recipient, schema.GroupVersionKind{Group: "other.io", Version: "v1", Kind: "Sandbox"})},
 		{name: "another controller", owner: metav1.NewControllerRef(recipient, schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "ReplicaSet"})},
@@ -1021,7 +1024,7 @@ func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 			box.UID, box.Spec.Template = "current-uid", reclaimTestTemplate()
 			box.Spec.ShutdownTime = ptr.To(metav1.NewTime(time.Now().Add(2 * time.Minute)))
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: box.Namespace, Name: box.Name, UID: "occupied"}}
-			pod.Status.Phase = corev1.PodRunning
+			pod.Status.Phase = cmp.Or(tt.phase, corev1.PodRunning)
 			if tt.owner != nil {
 				pod.OwnerReferences = []metav1.OwnerReference{*tt.owner}
 			}
@@ -1030,7 +1033,7 @@ func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 			result := reconcileAndRead(t, ctx, r, box)
 			require.Equal(t, agentsv1alpha1.SandboxPending, box.Status.Phase)
 			require.Empty(t, box.Status.PodInfo.Name)
-			if tt.waitForGC {
+			if tt.owner == previous {
 				require.LessOrEqual(t, result.RequeueAfter, box.Spec.ShutdownTime.Sub(before))
 				require.GreaterOrEqual(t, result.RequeueAfter, time.Until(box.Spec.ShutdownTime.Time))
 			} else {
@@ -6088,48 +6091,6 @@ func TestCalculateStatus(t *testing.T) {
 			expectedShouldReq: true,
 		},
 		{
-			name: "pending phase with terminal pod owned by previous sandbox generation should stay pending",
-			pod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-sandbox",
-					Namespace: "default",
-					OwnerReferences: []metav1.OwnerReference{
-						{
-							APIVersion: agentsv1alpha1.SchemeGroupVersion.String(),
-							Kind:       "Sandbox",
-							Name:       "test-sandbox",
-							UID:        "old-uid",
-						},
-					},
-				},
-				Status: corev1.PodStatus{
-					Phase: corev1.PodFailed,
-				},
-			},
-			box: &agentsv1alpha1.Sandbox{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "test-sandbox",
-					Namespace:  "default",
-					UID:        "current-uid",
-					Generation: 1,
-				},
-				Spec: agentsv1alpha1.SandboxSpec{
-					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
-						Template: &corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{{Name: "test", Image: "nginx"}},
-							},
-						},
-					},
-				},
-			},
-			initStatus: &agentsv1alpha1.SandboxStatus{
-				Phase: agentsv1alpha1.SandboxPending,
-			},
-			expectedPhase:     agentsv1alpha1.SandboxPending,
-			expectedShouldReq: false,
-		},
-		{
 			name: "running phase with hash mismatch and recreate policy should transition to upgrading and remove upgrading condition",
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -6554,9 +6515,6 @@ func TestCalculateStatus(t *testing.T) {
 				}
 			}
 
-			if tt.pod != nil && len(tt.pod.OwnerReferences) == 0 {
-				tt.pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(tt.box, agentsv1alpha1.SandboxControllerKind)}
-			}
 			args := core.EnsureFuncArgs{
 				Pod:       tt.pod,
 				Box:       tt.box,

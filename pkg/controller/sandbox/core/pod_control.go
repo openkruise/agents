@@ -268,9 +268,6 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 	}
 	if args.NewStatus != nil {
 		args.NewStatus.PodInfo.Name = pod.Name
-		if args.GenerateName != "" && args.NewStatus.Phase == agentsv1alpha1.SandboxPending {
-			args.NewStatus.PodInfo.PodUID = pod.UID
-		}
 	}
 	kvs := []any{"sandbox", klog.KObj(box), "pod", klog.KObj(pod)}
 	if klog.V(5).Enabled() {
