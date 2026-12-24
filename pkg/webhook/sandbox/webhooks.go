@@ -35,7 +35,6 @@ func GetHandlerGetters() []types.HandlerGetter {
 		},
 		func(mgr manager.Manager) types.Handler {
 			return &validating.SandboxValidatingHandler{
-				Client:  mgr.GetClient(),
 				Decoder: admission.NewDecoder(mgr.GetScheme()),
 			}
 		},
