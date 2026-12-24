@@ -45,7 +45,6 @@ import (
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	"github.com/openkruise/agents/pkg/discovery"
 	"github.com/openkruise/agents/pkg/features"
-	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/pausedretention"
 	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
@@ -285,19 +284,16 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		// created), not an error to surface to the workqueue.
 		cachedPod, err = nil, nil
 	}
-	pod, skip, err := r.resolveSandboxPod(ctx, box, cachedPod)
+	args := core.EnsureFuncArgs{Box: box}
+	pod, stop, err := r.resolveSandboxPod(ctx, &args, cachedPod)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
+	args.Pod = pod
 	// Record sandbox lifecycle metrics on every reconcile
 	recordSandboxMetrics(box, pod)
 
-	if box.Spec.Template == nil {
-		if !box.DeletionTimestamp.IsZero() {
-			newStatus := box.Status.DeepCopy()
-			args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus}
-			return r.handleTerminating(ctx, args)
-		}
+	if box.Spec.Template == nil && box.DeletionTimestamp.IsZero() {
 		logger.Info("sandbox template is nil, and ignore")
 		return reconcile.Result{}, nil
 	}
@@ -306,16 +302,11 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	if result, wait := r.waitForExpectations(logger, box, pod, cachedPod); wait {
 		return result, nil
 	}
-	// A stale owner can be the result of a transfer still reaching the Pod cache.
-	if skip {
-		logger.Error(fmt.Errorf("Pod %s/%s is not owned by Sandbox UID %s", cachedPod.Namespace, cachedPod.Name, box.UID),
-			"Sandbox status bound pod owner reference no longer belongs to sandbox",
-			"pod", klog.KObj(cachedPod), "podOwner", metav1.GetControllerOfNoCopy(cachedPod))
-		return reconcile.Result{}, nil
+	if stop != nil {
+		return *stop, nil
 	}
 
-	args := core.EnsureFuncArgs{Pod: pod, Box: box}
-	if markerPod, err := args.LoadUnboundReclaimPod(ctx, r.Client); err != nil {
+	if markerPod, err := args.PrepareReclaim(ctx, r.Client); err != nil {
 		return ctrl.Result{}, err
 	} else if markerPod != nil {
 		if result, wait := waitForResourceVersion(logger, markerPod); wait {
@@ -344,6 +335,10 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// while still nil and record every failed Reconcile as successful.
 	defer func() { tracing.EndSpan(ctx, reconcileSpan, err) }()
 
+	if pending, err := args.CancelInterruptedReclaim(ctx, r.Client, r.recorder); err != nil || pending {
+		return ctrl.Result{}, err
+	}
+
 	// ensure sandbox terminating
 	if !box.DeletionTimestamp.IsZero() {
 		args.NewStatus = box.Status.DeepCopy()
@@ -367,9 +362,6 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	}
 
 	args.Box, args.NewStatus = box, box.Status.DeepCopy()
-	if pod == nil && agentsv1alpha1.PauseStrategyTypeFor(box) == agentsv1alpha1.PauseStrategyReclaim {
-		args.Reclaim = &claimengine.ReclaimPickResult{}
-	}
 	// Expectations protect reads from the informer. Only a fresh Reclaim
 	// transfer can continue here, using the objects returned by our writes.
 	for {
@@ -453,37 +445,82 @@ func (r *SandboxReconciler) reconcilePhase(ctx context.Context, logger klog.Logg
 	return ctrl.Result{RequeueAfter: requeueAfter}, saved, err
 }
 
-// resolveSandboxPod selects the Pod for lifecycle operations. Skip this
-// reconcile if an unexpected owner invalidates an active binding.
-func (r *SandboxReconciler) resolveSandboxPod(ctx context.Context, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) (resolved *corev1.Pod, skip bool, err error) {
-	// A binding can still point to a Pod that was transferred or whose name
-	// was reused. Pending handles name conflicts explicitly.
-	phase := box.Status.Phase
-	if pod != nil && !utils.IsPodOwnedBySandbox(pod, box) {
-		waking := phase == agentsv1alpha1.SandboxPaused && !box.Spec.Paused
-		pausing := box.Spec.Paused && (phase == agentsv1alpha1.SandboxPaused || phase == agentsv1alpha1.SandboxRunning)
-		terminating := !box.DeletionTimestamp.IsZero()
-		hasBinding := box.Status.PodInfo.Name != ""
-		// Keep handling unbound, same-name, ownerless Pods on legacy cleanup paths.
-		foreignPod := hasBinding || metav1.GetControllerOfNoCopy(pod) != nil
-		if waking || phase == agentsv1alpha1.SandboxResuming || phase == agentsv1alpha1.SandboxUpgrading || ((pausing || terminating) && foreignPod) {
-			pod = nil
-		} else if hasBinding && phase != agentsv1alpha1.SandboxPending {
-			return nil, true, nil
-		}
+// resolveSandboxPod passes only the current Sandbox's Pod to lifecycle handlers.
+// Keep the legacy same-name lookup for unbound Pods without a controller.
+func (r *SandboxReconciler) resolveSandboxPod(ctx context.Context, args *core.EnsureFuncArgs, pod *corev1.Pod) (*corev1.Pod, *ctrl.Result, error) {
+	box := args.Box
+	if utils.IsPodOwnedBySandbox(pod, box) {
+		return pod, nil, nil
 	}
-	if pod == nil && agentsv1alpha1.PodNameFor(box) != box.Name {
-		// A cold replacement may already exist if its status update failed.
-		// Recover it by owner before trying to create or adopt another Pod.
+
+	// A cold replacement can exist before its binding is durable. At most
+	// one Create is outstanding. Use its assigned name while waiting for status.
+	expected, _ := core.ScaleExpectation.GetExpectations(utils.GetControllerKey(box))[expectations.Create].PopAny()
+	name := cmp.Or(expected, box.Name)
+	if name != agentsv1alpha1.PodNameFor(box) {
 		replacement := &corev1.Pod{}
-		if err := r.Get(ctx, client.ObjectKeyFromObject(box), replacement); err != nil {
-			return nil, false, client.IgnoreNotFound(err)
-		}
-		if utils.IsPodOwnedBySandbox(replacement, box) {
-			pod = replacement
+		if err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, replacement); err == nil {
+			if utils.IsPodOwnedBySandbox(replacement, box) {
+				return replacement, nil, nil
+			}
+			if name == box.Name {
+				pod = replacement
+			}
+		} else if !errors.IsNotFound(err) {
+			return nil, nil, err
 		}
 	}
-	return pod, false, nil
+	if pod == nil {
+		return nil, nil, nil
+	}
+	phase := box.Status.Phase
+	starting := phase == "" || phase == agentsv1alpha1.SandboxPending
+	waking := phase == agentsv1alpha1.SandboxPaused && !box.Spec.Paused
+	creating := starting || waking || phase == agentsv1alpha1.SandboxResuming || phase == agentsv1alpha1.SandboxUpgrading
+	owner := metav1.GetControllerOfNoCopy(pod)
+	if owner == nil && box.Status.PodInfo.Name == "" && (!creating || !box.DeletionTimestamp.IsZero()) {
+		return pod, nil, nil
+	}
+	if !box.DeletionTimestamp.IsZero() || (box.Spec.Paused && !creating) {
+		return nil, nil, nil
+	}
+	if !creating {
+		logf.FromContext(ctx).Info("Ignoring Pod with unexpected owner", "pod", klog.KObj(pod), "owner", owner)
+		return nil, &ctrl.Result{}, nil
+	}
+	if pod.Name != box.Name || owner == nil {
+		return nil, nil, nil
+	}
+	prefix, err := r.podNamePrefix(ctx, box, pod, owner)
+	if err != nil {
+		return nil, nil, err
+	}
+	args.GenerateName = prefix
+	if !starting || prefix != "" {
+		return nil, nil, nil
+	}
+	r.recorder.Eventf(box, corev1.EventTypeWarning, "PodOwnerMismatch",
+		"waiting for pod name %s to become available to sandbox uid %s", pod.Name, box.UID)
+	// A prior generation's delete event requeues this Sandbox (#756).
+	if owner.Name == box.Name {
+		return nil, &ctrl.Result{}, nil
+	}
+	return nil, &ctrl.Result{RequeueAfter: time.Second}, nil
+}
+
+// Only a different live Sandbox can keep the default Pod name indefinitely.
+func (r *SandboxReconciler) podNamePrefix(ctx context.Context, box *agentsv1alpha1.Sandbox, pod *corev1.Pod, ref *metav1.OwnerReference) (string, error) {
+	if !utils.IsSandboxOwnerReference(ref) || ref.Name == box.Name || !pod.DeletionTimestamp.IsZero() {
+		return "", nil
+	}
+	owner := &agentsv1alpha1.Sandbox{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: ref.Name}, owner); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	if owner.UID != ref.UID || !owner.DeletionTimestamp.IsZero() {
+		return "", nil
+	}
+	return cmp.Or(box.GenerateName, utils.GenerateSandboxName(box.Name)), nil
 }
 
 // waitForExpectations gates the reconcile on scale and resourceVersion
@@ -491,10 +528,14 @@ func (r *SandboxReconciler) resolveSandboxPod(ctx context.Context, box *agentsv1
 // and wait for cache events (or a short retry when the cache is known stale).
 func (r *SandboxReconciler) waitForExpectations(logger klog.Logger, box *agentsv1alpha1.Sandbox, pod, cachedPod *corev1.Pod) (reconcile.Result, bool) {
 	key := utils.GetControllerKey(box)
-	if pod != nil {
+	// Keep the assigned name across repeated status failures until the informer
+	// observes the binding. A recovered Pod can proceed with that write.
+	recovering := pod != nil && pod.Name != agentsv1alpha1.PodNameFor(box) && pod.GenerateName != ""
+	if pod != nil && !recovering {
 		core.ScaleExpectation.ObserveScale(key, expectations.Create, pod.Name)
 	}
-	if isSatisfied, unsatisfiedDuration, _ := core.ScaleExpectation.SatisfiedExpectations(key); !isSatisfied {
+	if isSatisfied, unsatisfiedDuration, pending := core.ScaleExpectation.SatisfiedExpectations(key); !isSatisfied &&
+		!(recovering && slices.Contains(pending[expectations.Create], pod.Name)) {
 		if unsatisfiedDuration < expectations.ExpectationTimeout {
 			logger.Info("Not satisfied ScaleExpectation for Sandbox, wait for cache event")
 			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, true
@@ -625,6 +666,17 @@ func (r *SandboxReconciler) ensurePhase(ctx context.Context, logger klog.Logger,
 		// idempotent once pause finishes.
 		return requeueAfter, nil, endSpan, r.getControl(args.Pod).EnsureSandboxPaused(ctx, args)
 	case agentsv1alpha1.SandboxResuming:
+		if args.Box.Spec.Paused && agentsv1alpha1.PauseStrategyTypeFor(args.Box) == agentsv1alpha1.PauseStrategyReclaim {
+			// Persist cancellation before cleanup so an immediate wake still waits for deletion.
+			newStatus := args.NewStatus
+			newStatus.Phase = agentsv1alpha1.SandboxPaused
+			utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+			utils.SetSandboxCondition(newStatus, metav1.Condition{
+				Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionFalse,
+				Reason: agentsv1alpha1.SandboxPausedReasonPending, LastTransitionTime: metav1.Now(),
+			})
+			return requeueAfter, nil, nil, nil
+		}
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxResumed)
 		// Once the resume succeeds, run the common resume finalization: drop
 		// the Paused condition and remove the pause finalizer.

@@ -728,7 +728,7 @@ var _ = Describe("Sandbox", func() {
 		It("protects an adopted Pod and cold-starts a Sandbox whose name it occupies", func() {
 			adopted := adopt()
 			occupant := &agentsv1alpha1.Sandbox{
-				ObjectMeta: metav1.ObjectMeta{Namespace: sandbox.Namespace, Name: adopted.Name},
+				ObjectMeta: metav1.ObjectMeta{Namespace: sandbox.Namespace, Name: adopted.Name, GenerateName: "reclaim-collision-"},
 				Spec: agentsv1alpha1.SandboxSpec{
 					EmbeddedSandboxTemplate: *sandbox.Spec.EmbeddedSandboxTemplate.DeepCopy(),
 				},
@@ -736,7 +736,8 @@ var _ = Describe("Sandbox", func() {
 			Expect(k8sClient.Create(ctx, occupant)).To(Succeed())
 			DeferCleanup(func() error { return client.IgnoreNotFound(k8sClient.Delete(ctx, occupant)) })
 			replacement := waitForBoundSandboxPod(ctx, occupant)
-			Expect(replacement.Name).To(Equal("sbx-" + string(occupant.UID)))
+			Expect(replacement.Name).To(HavePrefix(occupant.GenerateName))
+			Expect(replacement.GenerateName).To(Equal(occupant.GenerateName))
 			Expect(replacement.UID).NotTo(Equal(adopted.UID))
 
 			assertSandboxPodDeleteProtection(ctx, sandbox, adopted)

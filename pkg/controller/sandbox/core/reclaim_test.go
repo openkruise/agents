@@ -257,19 +257,18 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		handled, err := NewReclaimControl(cli, rec).AdoptPooledPod(ctx, EnsureFuncArgs{Box: stored, NewStatus: recovered})
 		require.NoError(t, err)
 		require.True(t, handled)
-		require.Len(t, rec.Events, 1, "cancelled delivery must not emit a successful adoption event")
-		require.Contains(t, <-rec.Events, agentsv1alpha1.SandboxResumeReasonReclaimColdStart)
 		require.Equal(t, newStatus.PodInfo, recovered.PodInfo)
-		require.Equal(t, newStatus.ReclaimCount, recovered.ReclaimCount)
-		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimColdStart, recovered.Conditions[0].Reason,
-			"the receiver changed before its binding was persisted")
+		require.Zero(t, recovered.ReclaimCount)
+		require.Equal(t, adoptedPod.Labels[agentsv1alpha1.PodLabelTemplateHash], recovered.UpdateRevision)
+		require.Equal(t, "user:changed", stored.Spec.Template.Spec.Containers[0].Image)
+		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimDrift, recovered.Conditions[0].Reason)
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(donor), &agentsv1alpha1.Sandbox{}))
 
 		stored.Status = *recovered
 		require.NoError(t, cli.Status().Update(ctx, stored))
 		handled, err = control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: stored, NewStatus: stored.Status.DeepCopy(), Pod: adoptedPod})
 		require.NoError(t, err)
-		require.False(t, handled, "the recorded fallback can now proceed")
+		require.False(t, handled, "the recovered binding can now proceed")
 		require.True(t, apierrors.IsNotFound(cli.Get(ctx, client.ObjectKeyFromObject(donor), &agentsv1alpha1.Sandbox{})))
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), stored))
 		require.Empty(t, stored.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
@@ -582,7 +581,7 @@ func TestReclaimDonorEligibility(t *testing.T) {
 			}
 			cli := reclaimTestClient(t, receiver, donor, pod, virtualNode("vk"))
 			control := NewCommonControl(SandboxControlArgs{Client: cli, Recorder: record.NewFakeRecorder(10)})
-			args := EnsureFuncArgs{Box: receiver, NewStatus: receiver.Status.DeepCopy(), Reclaim: &claimengine.ReclaimPickResult{}}
+			args := EnsureFuncArgs{Box: receiver, NewStatus: receiver.Status.DeepCopy(), reclaim: &reclaimState{}}
 			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
 			receiver.Status = *args.NewStatus
 			require.NoError(t, cli.Status().Update(ctx, receiver))
