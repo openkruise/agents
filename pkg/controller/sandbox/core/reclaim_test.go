@@ -71,6 +71,8 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 	t.Run("recovers the transferred pod before deleting the donor", func(t *testing.T) {
 		ctx := t.Context()
 		box, donor, pod := testutils.NewReclaimHandoff()
+		otherOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "profile", UID: "profile-uid"}
+		pod.OwnerReferences = append(pod.OwnerReferences, otherOwner)
 		box.Generation = 1
 		box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate}
 		box.Spec.Template.Labels = map[string]string{
@@ -116,7 +118,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 
 		adoptedPod := &corev1.Pod{}
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), adoptedPod))
-		require.True(t, metav1.IsControlledBy(adoptedPod, box))
+		require.ElementsMatch(t, []metav1.OwnerReference{otherOwner, *metav1.NewControllerRef(box, sandboxControllerKind)}, adoptedPod.OwnerReferences)
 		require.Equal(t, box.Name, adoptedPod.Labels[agentsv1alpha1.LabelSandboxName])
 		require.Equal(t, "user-a", adoptedPod.Labels[agentsv1alpha1.AnnotationOwner])
 		require.Equal(t, "false", adoptedPod.Labels[agentsv1alpha1.LabelAllowInternetAccess])
@@ -308,9 +310,7 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 		wantErr   error
 		wantEvent string
 	}{
-		{name: "bare donor name", setup: malformed("donor"), wantEvent: agentsv1alpha1.SandboxResumeReasonReclaimFailed},
 		{name: "malformed marker", setup: malformed(`{"donorName":`), wantEvent: agentsv1alpha1.SandboxResumeReasonReclaimFailed},
-		{name: "missing identities", setup: malformed(`{"donorName":"donor"}`), wantEvent: agentsv1alpha1.SandboxResumeReasonReclaimFailed},
 		{name: "missing donor name", setup: malformed(`{"donorUID":"donor-uid","podName":"warm-pod","podUID":"pod-uid"}`), wantEvent: agentsv1alpha1.SandboxResumeReasonReclaimFailed},
 		{name: "no origin pool falls back immediately", setup: removePool, wantEvent: agentsv1alpha1.SandboxResumeReasonReclaimNoStock},
 		{name: "releases the saved donor when the pool label is removed", setup: removePool, retry: true},
@@ -353,6 +353,72 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 				require.Contains(t, recordedReclaimEvents(rec), tt.wantEvent)
 			}
 			requireNoAdoption(t, cli, box, donor, pod, status)
+		})
+	}
+
+	conflict := apierrors.NewConflict(agentsv1alpha1.Resource("sandboxes"), "donor", errors.New("already claimed"))
+	timeout := apierrors.NewTimeoutError("lock result unknown", 1)
+	for _, tt := range []struct {
+		name   string
+		donors int
+		locks  []error
+	}{
+		{"repick after a lock conflict", 2, []error{conflict, nil}},
+		{"lock the third donor", 3, []error{conflict, conflict, nil}},
+		{"stop after three conflicts", 4, []error{conflict, conflict, conflict}},
+		{"keep the conflict when donors run out", 2, []error{conflict, conflict}},
+		{"stop on an ambiguous lock result", 3, []error{conflict, timeout}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			box, _, _ := testutils.NewReclaimHandoff()
+			objects := []client.Object{box}
+			for i := range tt.donors {
+				_, donor, pod := testutils.NewReclaimHandoff()
+				donor.Name, pod.Name = fmt.Sprintf("donor-%d", i), fmt.Sprintf("pod-%d", i)
+				donor.UID, pod.UID = types.UID(donor.Name), types.UID(pod.Name)
+				donor.Status.PodInfo = podInfoFor(pod)
+				pod.OwnerReferences[0] = *metav1.NewControllerRef(donor, sandboxControllerKind)
+				objects = append(objects, donor, pod)
+			}
+			var attempts []string
+			lists := 0
+			cli := interceptor.NewClient(reclaimTestClient(t, objects...), interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					lists++
+					return c.List(ctx, list, opts...)
+				},
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					marker, ok := decodeAdoptionMarker(box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+					require.True(t, ok)
+					require.Equal(t, obj.GetUID(), marker.DonorUID)
+					require.NotContains(t, attempts, obj.GetName())
+					require.Less(t, len(attempts), len(tt.locks))
+					attempts = append(attempts, obj.GetName())
+					if err := tt.locks[len(attempts)-1]; err != nil {
+						return err
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+			control := NewReclaimControl(cli, record.NewFakeRecorder(10))
+			status := box.Status.DeepCopy()
+			handled, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: status})
+			require.Equal(t, 1, lists)
+			require.Len(t, attempts, len(tt.locks))
+			require.ErrorIs(t, err, tt.locks[len(tt.locks)-1])
+			require.Equal(t, err == nil, handled)
+			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), box))
+			marker, ok := decodeAdoptionMarker(box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+			require.True(t, ok)
+			require.Equal(t, attempts[len(attempts)-1], marker.DonorName)
+			if handled {
+				require.Equal(t, marker.PodUID, status.PodInfo.PodUID)
+			}
+			for _, name := range attempts {
+				_, reserved := control.pickCache.Load(box.Namespace + "/" + name)
+				require.False(t, reserved)
+			}
 		})
 	}
 

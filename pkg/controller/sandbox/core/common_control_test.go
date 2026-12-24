@@ -413,13 +413,6 @@ func TestCommonControl_EnsureSandboxRunning(t *testing.T) {
 				})
 			}
 
-			if pod := tt.args.Pod; pod != nil {
-				if len(pod.OwnerReferences) == 0 {
-					pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(tt.args.Box, sandboxControllerKind)}
-				} else {
-					pod.OwnerReferences[0].Controller = ptr.To(true)
-				}
-			}
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
 			rl := NewRateLimiter()
 			if tt.setupRL != nil {

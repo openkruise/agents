@@ -17,6 +17,7 @@ limitations under the License.
 package claim
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -88,7 +90,6 @@ func PickForReclaim(ctx context.Context, opts ReclaimPickOptions, pickCache *syn
 
 	log := klog.FromContext(ctx).V(logs.DebugLogLevel)
 
-	// Re-read the winner's Pod after pickFromCandidates reserves its cache slot.
 	var eligible []*v1alpha1.Sandbox
 	for i := range donors.Items {
 		if err := ctx.Err(); err != nil {
@@ -109,35 +110,43 @@ func PickForReclaim(ctx context.Context, opts ReclaimPickOptions, pickCache *syn
 		eligible = append(eligible, donor)
 	}
 
-	picked, err := pickFromCandidates(ctx, eligible, pickCache)
-	if err != nil {
-		if canceled := ctx.Err(); canceled != nil {
-			return nil, canceled
+	const maxLockAttempts = 3
+	var lastConflict error
+	for range maxLockAttempts {
+		picked, err := pickFromCandidates(ctx, eligible, pickCache)
+		if err != nil {
+			// After a conflict the receiver has a marker to recover. Do not cold-start.
+			return nil, cmp.Or(ctx.Err(), lastConflict, fmt.Errorf("%w: %v", ErrNoReclaimCandidate, err))
 		}
-		// Filtered and concurrently reserved donors are both unavailable.
-		return nil, fmt.Errorf("%w: %v", ErrNoReclaimCandidate, err)
-	}
-	defer pickCache.Delete(getPickKey(picked))
+		// Hold each slot until this round ends so we never retry the same donor.
+		defer pickCache.Delete(getPickKey(picked))
 
-	pod := &corev1.Pod{}
-	podKey := types.NamespacedName{Namespace: picked.Namespace, Name: v1alpha1.PodNameFor(picked)}
-	if err := cli.Get(ctx, podKey, pod); err != nil {
-		return nil, fmt.Errorf("failed to read selected donor pod %s: %w", podKey, err)
-	}
-	if opts.PodRejectReason(picked, pod) != "" {
-		return nil, fmt.Errorf("%w: donor pod %s changed", ErrNoReclaimCandidate, podKey)
-	}
-	result := &ReclaimPickResult{Donor: picked, Pod: pod}
-	if opts.BeforeLock != nil {
-		if err := opts.BeforeLock(ctx, result); err != nil {
+		pod := &corev1.Pod{}
+		podKey := types.NamespacedName{Namespace: picked.Namespace, Name: v1alpha1.PodNameFor(picked)}
+		if err := cli.Get(ctx, podKey, pod); err != nil {
+			return nil, fmt.Errorf("failed to read selected donor pod %s: %w", podKey, err)
+		}
+		if opts.PodRejectReason(picked, pod) != "" {
+			return nil, cmp.Or(lastConflict, fmt.Errorf("%w: donor pod %s changed", ErrNoReclaimCandidate, podKey))
+		}
+		result := &ReclaimPickResult{Donor: picked, Pod: pod}
+		if opts.BeforeLock != nil {
+			if err := opts.BeforeLock(ctx, result); err != nil {
+				return nil, err
+			}
+		}
+
+		err = LockReclaimDonor(ctx, cli, picked, receiver)
+		switch {
+		case err == nil:
+			return result, nil
+		case apierrors.IsConflict(err):
+			lastConflict = err
+		default:
 			return nil, err
 		}
 	}
-
-	if err := LockReclaimDonor(ctx, cli, picked, receiver); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return nil, lastConflict
 }
 
 // LockReclaimDonor uses the observed resource version to exclude competing
@@ -231,12 +240,11 @@ func (opts ReclaimPickOptions) DonorRejectReason(ctx context.Context, cli client
 }
 
 func (opts ReclaimPickOptions) probeUpdatesRejectReason(ctx context.Context, cli client.Client, nodeName string) (string, error) {
-	if err := checkCandidateProbeUpdates(ctx, nodeName, opts.ProbeUpdatesEnabled, cli); err != nil {
+	if skip := checkCandidateProbeUpdates(ctx, nodeName, opts.ProbeUpdatesEnabled, cli); skip != nil {
 		// A missing node disqualifies the donor. Other read failures must
 		// keep any saved transfer intact for retry.
-		var skip *probeUpdateSkipError
-		if !errors.As(err, &skip) || client.IgnoreNotFound(skip.cause) != nil {
-			return "", err
+		if client.IgnoreNotFound(skip.cause) != nil {
+			return "", skip
 		}
 		return ReclaimRejectProbesMismatch, nil
 	}
@@ -289,19 +297,14 @@ func (opts ReclaimPickOptions) podSpecRejectReason(pod *corev1.Pod) string {
 	return ""
 }
 
-// Runtimes are identified by name. A donor must provide the same sidecars
-// for runtime initialization and CSI mounts, regardless of their order.
+// The runtime order in a template does not affect compatibility.
 func runtimeConfigsEqual(a, b []v1alpha1.RuntimeConfig) bool {
-	if len(a) != len(b) {
-		return false
+	if slices.Equal(a, b) {
+		return true
 	}
-	names := func(in []v1alpha1.RuntimeConfig) []string {
-		out := make([]string, len(in))
-		for i := range in {
-			out[i] = in[i].Name
-		}
-		slices.Sort(out)
-		return out
-	}
-	return slices.Equal(names(a), names(b))
+	byName := func(x, y v1alpha1.RuntimeConfig) int { return cmp.Compare(x.Name, y.Name) }
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.SortFunc(a, byName)
+	slices.SortFunc(b, byName)
+	return slices.Equal(a, b)
 }

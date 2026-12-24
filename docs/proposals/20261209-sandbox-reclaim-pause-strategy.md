@@ -63,8 +63,8 @@ during selection and recovery. Both checks matter because Recycle restores
 pool ownership before incrementing the count. Recycle clears user metadata
 on the Sandbox but can leave it on the Pod and its template. Recycled donors
 can become eligible again once Recycle clears the previous claim's labels and
-annotations from both. If no eligible donor remains, cold creation starts
-immediately.
+annotations from both. If the initial selection finds no eligible donor, cold
+creation starts immediately.
 
 An eligible donor must be available, unclaimed and own a running, Ready Pod.
 The Pod must have no deletion timestamp and match the donor's observed revision.
@@ -78,10 +78,12 @@ at creation.
 ```mermaid
 flowchart TD
     A[Resume] -->|Saved marker| B[Recover by UID and owner]
-    A -->|No marker| C[Select a donor]
-    B -->|Cancelled| C
+    A -->|No marker| C[Select from eligible donors]
     C -->|Eligible| D[Lock donor and transfer Pod]
-    C -->|No usable donor, no pool or receiver PVCs| E[Create Pod from receiver template]
+    C -->|No initial candidate, no pool or receiver PVCs| E[Create Pod from receiver template]
+    B -->|Another claimant won| E
+    D -->|Initial lock conflict with another candidate and attempts left| C
+    D -->|Lock retries exhausted, next reconcile| B
     B -->|Transferred| F[Refresh receiver template and persist binding]
     D --> F
     F --> I[Clean up donor and check Pod readiness]
@@ -109,6 +111,11 @@ A direct wake can complete in one reconcile using the API server's write respons
    resume. An incompatible Pod triggers cold fallback. When the Pod is Ready,
    set `Resumed=True` and increment `status.reclaimCount` once in a version-checked
    write. A conflict leaves the receiver in `Resuming`. Cold starts never count.
+
+On initial selection, only a donor lock conflict (HTTP 409) triggers an immediate
+retry. Try up to three distinct donors from the same pool snapshot, updating
+the receiver marker before each lock. If candidates run out or all three locks
+conflict, return the last conflict and keep the marker for normal recovery.
 
 If the bound Pod loses readiness, keep the binding and wait for a Pod event.
 Resume on the same Pod when it becomes Ready.
@@ -146,10 +153,10 @@ An adopted Pod keeps its name. [PodNameFor](https://github.com/openkruise/agents
 uses `status.podInfo.name` with the Sandbox name as the default. Owner changes
 enqueue the receiver even if the template hash stays the same.
 
-If another live Sandbox occupies the default Pod name, the controller leaves
-`name` empty and sets `generateName` to the Sandbox prefix, deriving a prefix
-from the Sandbox name when necessary. The API server assigns the actual name.
-The controller records it in the create expectation and the Sandbox binding.
+If the default Pod name is taken by a non-terminating Pod whose controller
+reference names a different Sandbox, use `generateName` with the Sandbox prefix
+or a prefix derived from its name. Record the API server's assigned name in
+the create expectation and Sandbox binding. Normal Pod status sync fills in the UID.
 If the binding write fails, the next reconcile uses the expectation to find the
 Pod and verifies its owner. This recovery relies on the in-memory expectation
 and a successful Create response. A previous generation of the same Sandbox
@@ -189,7 +196,7 @@ kubectl get sandbox -A -o json \
 ## Test plan
 
 - Unit and admission tests cover strategy defaults, PVC restrictions,
-  donor exclusion during and after recycle, selection errors, competing locks,
+  donor exclusion during and after recycle, selection errors, bounded lock retries,
   single-reconcile delivery with a stale cache, interrupted transfers, name conflicts and binding retries,
   probe compatibility, idle timing, readiness recovery and immediate
   cold fallback. Verify CRD installation with envtest.
