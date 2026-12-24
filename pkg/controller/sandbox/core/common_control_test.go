@@ -298,40 +298,6 @@ func TestCommonControl_EnsureSandboxRunning(t *testing.T) {
 			wantErr:  false,
 		},
 		{
-			name: "pod is running but owned by previous sandbox generation, should stay pending",
-			args: EnsureFuncArgs{
-				Pod: &corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-sandbox",
-						Namespace: "default",
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion: agentsv1alpha1.SchemeGroupVersion.String(),
-								Kind:       "Sandbox",
-								Name:       "test-sandbox",
-								UID:        "old-uid",
-							},
-						},
-					},
-					Status: corev1.PodStatus{
-						Phase: corev1.PodRunning,
-					},
-				},
-				Box: &agentsv1alpha1.Sandbox{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-sandbox",
-						Namespace: "default",
-						UID:       "current-uid",
-					},
-				},
-				NewStatus: &agentsv1alpha1.SandboxStatus{
-					Phase: agentsv1alpha1.SandboxPending,
-				},
-			},
-			podExist: true,
-			wantErr:  false,
-		},
-		{
 			name:        "feature gate enabled, threshold exceeded, normal sandbox rate-limited",
 			featureGate: true,
 			setupRL: func(rl *RateLimiter) {
@@ -488,13 +454,6 @@ func TestCommonControl_EnsureSandboxRunning(t *testing.T) {
 
 			// If pod is running, verify status was updated
 			if tt.args.Pod != nil && tt.args.Pod.Status.Phase == corev1.PodRunning {
-				if _, stale := StaleSandboxPodOwner(tt.args.Pod, tt.args.Box); stale {
-					// A stale pod must not be adopted: phase stays Pending.
-					if tt.args.NewStatus.Phase != agentsv1alpha1.SandboxPending {
-						t.Errorf("Expected sandbox phase to stay Pending for stale pod, got %v", tt.args.NewStatus.Phase)
-					}
-					return
-				}
 				if tt.args.NewStatus.Phase != agentsv1alpha1.SandboxRunning {
 					t.Errorf("Expected sandbox phase to be Running, got %v", tt.args.NewStatus.Phase)
 				}
@@ -2809,8 +2768,6 @@ func TestEnsureSandboxTerminatedPreservesTransferredPod(t *testing.T) {
 	err := control.EnsureSandboxTerminated(ctx, EnsureFuncArgs{Box: oldOwner, Pod: observed})
 	require.True(t, apierrors.IsConflict(err), "got %v", err)
 	require.NoError(t, cli.Get(ctx, key, pod))
-	require.NoError(t, control.EnsureSandboxTerminated(ctx, EnsureFuncArgs{Box: oldOwner, Pod: pod}))
-	require.NoError(t, cli.Get(ctx, key, pod))
 	assert.True(t, metav1.IsControlledBy(pod, newOwner))
 }
 
@@ -3202,13 +3159,12 @@ func TestPodControl_CreatePod_AlreadyExists(t *testing.T) {
 		owner        *agentsv1alpha1.Sandbox
 		deleting     bool
 		wantExisting bool
-		wantFallback bool
 	}{
 		{name: "current Pod", owner: sandbox, wantExisting: true},
 		{name: "current Pod is deleting", owner: sandbox, deleting: true},
 		{name: "old generation", owner: old},
 		{name: "Pod without a Sandbox owner"},
-		{name: "Pod transferred to a live Sandbox", owner: recipient, wantFallback: true},
+		{name: "Pod transferred to a live Sandbox", owner: recipient},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			existingPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
@@ -3224,7 +3180,7 @@ func TestPodControl_CreatePod_AlreadyExists(t *testing.T) {
 			}
 			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sandbox, recipient, existingPod).Build()
 			control := NewPodControl(cli, record.NewFakeRecorder(10), GeneratePodFromSandbox)
-			status := &agentsv1alpha1.SandboxStatus{UpdateRevision: "rev1"}
+			status := &agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxPending, UpdateRevision: "rev1"}
 			pod, err := control.CreatePod(t.Context(), CreatePodArgs{Box: sandbox.DeepCopy(), NewStatus: status})
 			switch {
 			case tt.wantExisting:
@@ -3233,10 +3189,6 @@ func TestPodControl_CreatePod_AlreadyExists(t *testing.T) {
 				assert.Equal(t, existingPod.UID, pod.UID)
 				assert.Equal(t, existingPod.Name, pod.Name)
 				assert.Equal(t, existingPod.Name, status.PodInfo.Name)
-			case tt.wantFallback:
-				require.NoError(t, err)
-				assert.Nil(t, pod)
-				assert.Equal(t, fallbackPodName(sandbox), status.PodInfo.Name)
 			default:
 				require.True(t, apierrors.IsAlreadyExists(err), "got %v", err)
 				assert.Nil(t, pod)
@@ -5401,37 +5353,6 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(warm), warm))
 		require.True(t, utils.IsPodOwnedBySandbox(warm, donor))
 	})
-
-	for _, transferred := range []bool{false, true} {
-		t.Run(fmt.Sprintf("paused again before binding was persisted/transferred=%t", transferred), func(t *testing.T) {
-			ctx := t.Context()
-			box, donor, pod := testutils.NewReclaimHandoff()
-			box.Spec.Paused = true
-			box.Status.Phase = agentsv1alpha1.SandboxPaused
-			box.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue}}
-			seedReclaimAdoption(t, box, donor, pod)
-			lockReclaimDonor(box, donor)
-			if transferred {
-				pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}
-			}
-			control, cli, _ := newControl(t, box, donor, pod)
-			args := EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()}
-			require.NoError(t, control.EnsureSandboxPaused(ctx, args))
-			err := cli.Get(ctx, client.ObjectKeyFromObject(donor), donor)
-			if transferred {
-				require.True(t, apierrors.IsNotFound(err))
-				require.True(t, apierrors.IsNotFound(cli.Get(ctx, client.ObjectKeyFromObject(pod), pod)))
-				require.NoError(t, control.EnsureSandboxPaused(ctx, args))
-			} else {
-				require.NoError(t, err)
-				require.Empty(t, donor.Annotations[agentsv1alpha1.AnnotationLock])
-				require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), pod))
-				require.True(t, utils.IsPodOwnedBySandbox(pod, donor))
-			}
-			require.Empty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
-			require.Zero(t, args.NewStatus.ReclaimCount)
-		})
-	}
 
 	for _, tt := range []struct {
 		podPhase     corev1.PodPhase

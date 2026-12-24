@@ -44,9 +44,10 @@ import (
 
 // PodGenerateArgs holds the arguments for PodGenerateFunc.
 type PodGenerateArgs struct {
-	Client    client.Client
-	Box       *agentsv1alpha1.Sandbox
-	NewStatus *agentsv1alpha1.SandboxStatus
+	GenerateName string
+	Client       client.Client
+	Box          *agentsv1alpha1.Sandbox
+	NewStatus    *agentsv1alpha1.SandboxStatus
 	// IsResume indicates that this pod creation is a resume from a paused
 	// state (deep hibernation). The generator uses this to inject resume-only
 	// annotations (recover-from-instance-id, source-pod-uid, recreating)
@@ -72,6 +73,7 @@ type CreatePodArgs struct {
 	NewStatus        *agentsv1alpha1.SandboxStatus
 	PodTemplateDelta *runtime.RawExtension
 	CheckpointID     string
+	GenerateName     string
 	// AdvertiseRuntimeTLS opts this pod creation into the runtime HTTPS
 	// capability stamp (see stampRuntimeTLSAnnotation). Call sites that create
 	// a pod from the current template (first creation, recreate upgrade) set
@@ -169,7 +171,10 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		}
 	}
 
-	pod, err := c.generatePod(ctx, PodGenerateArgs{Client: c.Client, Box: box, NewStatus: args.NewStatus, IsResume: args.IsResume, ProbeManager: c.probeManager, RuntimeInjectionProfile: runtimeInjectionProfile})
+	pod, err := c.generatePod(ctx, PodGenerateArgs{
+		Client: c.Client, Box: box, NewStatus: args.NewStatus, IsResume: args.IsResume,
+		GenerateName: args.GenerateName, ProbeManager: c.probeManager, RuntimeInjectionProfile: runtimeInjectionProfile,
+	})
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "failed to generate pod", "sandbox", klog.KObj(box))
 		// Surface generation failures like creation failures: otherwise users
@@ -223,29 +228,23 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		}
 	}
 
-	// Keep using the fallback once the reconcile has recorded it. This makes
-	// retries use the same name even if the original name becomes free.
-	if box.Status.PodInfo.Name == fallbackPodName(box) {
-		pod.Name = box.Status.PodInfo.Name
-	}
-
-	// The expectation is keyed on the Pod's own name, which the informer will report
-	// back verbatim when the Pod arrives; deriving it from the Sandbox name would
-	// silently desynchronise the expectation for a Sandbox bound to a Pod it does not
-	// own by name.
-	ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Create, pod.Name)
-	// Trace the pod creation as a child span. No pod name attribute: the Reconcile
-	// span already identifies the Sandbox the Pod was created for.
+	// A generated name is known only after Create returns. The Pod watch
+	// enqueues the owning Sandbox, whose reconcile observes this expectation.
 	ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerCreatePod)
 	err = c.Create(ctx, pod)
-	if err != nil {
-		ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
-		if errors.IsAlreadyExists(err) {
-			pod, err = c.resolvePodCreateConflict(ctx, args, pod, err)
-			if err != nil {
-				tracing.EndSpan(ctx, span, err)
-				return nil, err
-			}
+	if err == nil {
+		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Create, pod.Name)
+	} else if errors.IsAlreadyExists(err) && pod.Name != "" {
+		existing := &corev1.Pod{}
+		key := client.ObjectKeyFromObject(pod)
+		if readErr := c.Get(ctx, key, existing); readErr != nil {
+			err = fmt.Errorf("read existing Pod %s after create conflict: %w", key, readErr)
+		} else if existing.DeletionTimestamp.IsZero() && utils.IsPodOwnedBySandbox(existing, box) {
+			pod, err = existing, nil
+		}
+		if err != nil {
+			tracing.EndSpan(ctx, span, err)
+			return nil, err
 		}
 	}
 	tracing.EndSpan(ctx, span, err)
@@ -267,12 +266,11 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		}
 		return nil, err
 	}
-	if pod == nil {
-		// Persist the selected name before creating under it on the next reconcile.
-		return nil, nil
-	}
 	if args.NewStatus != nil {
 		args.NewStatus.PodInfo.Name = pod.Name
+		if args.GenerateName != "" && args.NewStatus.Phase == agentsv1alpha1.SandboxPending {
+			args.NewStatus.PodInfo.PodUID = pod.UID
+		}
 	}
 	kvs := []any{"sandbox", klog.KObj(box), "pod", klog.KObj(pod)}
 	if klog.V(5).Enabled() {
@@ -280,52 +278,6 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 	}
 	klog.FromContext(ctx).Info("Create pod success", kvs...)
 	return pod, nil
-}
-
-func (c *PodControl) resolvePodCreateConflict(ctx context.Context, args CreatePodArgs, desired *corev1.Pod, createErr error) (*corev1.Pod, error) {
-	existing := &corev1.Pod{}
-	key := client.ObjectKeyFromObject(desired)
-	// Retry if the cache has not observed the conflicting Pod yet.
-	if err := c.Get(ctx, key, existing); err != nil {
-		return nil, fmt.Errorf("read existing Pod %s after create conflict: %w", key, err)
-	}
-	if existing.DeletionTimestamp.IsZero() && utils.IsPodOwnedBySandbox(existing, args.Box) {
-		return existing, nil
-	}
-	if selected, err := c.recordFallbackPodName(ctx, args.Box, args.NewStatus, existing); err != nil || selected {
-		return nil, err
-	}
-	return nil, fmt.Errorf("waiting for Pod name %s to become available: %w", key, createErr)
-}
-
-// recordFallbackPodName records a stable name when the default Pod still
-// belongs to another live Sandbox. A prior generation or a deleting Pod can
-// release the original name through normal deletion.
-func (c *PodControl) recordFallbackPodName(ctx context.Context, box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus, pod *corev1.Pod) (bool, error) {
-	if status == nil || pod.Name != box.Name || !pod.DeletionTimestamp.IsZero() {
-		return false, nil
-	}
-	ref := utils.GetSandboxControllerOwnerReference(pod)
-	if ref == nil || ref.Name == box.Name {
-		return false, nil
-	}
-	owner := &agentsv1alpha1.Sandbox{}
-	key := client.ObjectKey{Namespace: pod.Namespace, Name: ref.Name}
-	if err := c.Get(ctx, key, owner); err != nil {
-		if errors.IsNotFound(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("read owner of conflicting Pod %s: %w", klog.KObj(pod), err)
-	}
-	if owner.UID != ref.UID || !owner.DeletionTimestamp.IsZero() {
-		return false, nil
-	}
-	status.PodInfo.Name = fallbackPodName(box)
-	return true, nil
-}
-
-func fallbackPodName(box *agentsv1alpha1.Sandbox) string {
-	return "sbx-" + string(box.UID)
 }
 
 // stampSandboxPodIdentity replaces labels inherited from a template or donor.
@@ -449,10 +401,15 @@ func generateBasePodFromSandbox(ctx context.Context, args PodGenerateArgs) (*cor
 	}
 	// Pod generation and injection must not modify the current Sandbox template configuration.
 	podTemplate = podTemplate.DeepCopy()
+	name := box.Name
+	if args.GenerateName != "" {
+		name = ""
+	}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:       box.Namespace,
-			Name:            box.Name,
+			Name:            name,
+			GenerateName:    args.GenerateName,
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)},
 			Labels:          podTemplate.Labels,
 			Annotations:     podTemplate.Annotations,

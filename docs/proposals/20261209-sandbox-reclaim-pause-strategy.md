@@ -126,12 +126,12 @@ identities before selecting again. API errors and cancellation propagate.
 | State observed after interruption | Recovery |
 | --- | --- |
 | Pod still belongs to the recorded donor | Revalidate eligibility and acquire or resume the lock. Cancel if the receiver changed or another claimant won. |
-| Receiver owns the Pod but the template write failed | Recover the template from the locked donor. If the receiver changed or the template cannot be verified, preserve the binding for cold fallback. |
+| Receiver owns the Pod but the template write failed | Recover the template from the locked donor if the receiver is unchanged. Preserve a newer receiver spec and record the actual Pod revision. |
 | Template was refreshed but the status write failed | Recheck PVCs and probe compatibility against the transferred Pod before publishing the binding. Persist cold fallback if incompatible. |
 | Donor disappeared but the Pod cache still shows its old owner | Verify the Pod resource version before clearing an unbound transfer marker. On conflict, keep the marker and retry. |
-| Receiver already recorded the binding | On retry, recheck PVCs and probes before confirming resume. Persist cold fallback if they are incompatible or the template changed again. |
+| Receiver already recorded the binding | On retry, recheck PVCs and probes before confirming resume. Incompatible PVCs or probes trigger cold fallback. The regular upgrade flow handles later template edits after resume. |
 | A name resolves to a different UID | Leave the replacement untouched. |
-| Receiver pauses again or starts deleting | Release an untransferred donor or remove the transferred Pod. Keep an outstanding marker until that Pod disappears. |
+| Receiver pauses again or starts deleting | Release the donor lock or delete the transferred Pod before completing cancellation. Keep the marker until cleanup finishes. |
 | Malformed marker | Emit a warning and discard the marker. |
 
 The donor rechecks a matching lock after one minute because receiver events
@@ -143,9 +143,16 @@ Retire donors whose Pod is missing, terminating or transferred.
 
 An adopted Pod keeps its name. [PodNameFor](https://github.com/openkruise/agents/pull/1356)
 uses `status.podInfo.name` with the Sandbox name as the default. Owner changes
-enqueue the receiver even if the template hash stays the same. If another live
-Sandbox owns the default name, verify its UID and persist `sbx-<sandbox UID>`
-across retries. A prior generation of the same Sandbox still waits for GC.
+enqueue the receiver even if the template hash stays the same.
+
+If another live Sandbox occupies the default Pod name, the controller leaves
+`name` empty and sets `generateName` to the Sandbox prefix, deriving a prefix
+from the Sandbox name when necessary. The API server assigns the actual name.
+The controller records it in the create expectation and the Sandbox binding.
+If the binding write fails, the next reconcile uses the expectation to find the
+Pod and verifies its owner. This recovery relies on the in-memory expectation
+and a successful Create response. A previous generation of the same Sandbox
+still waits for GC.
 
 | Condition or event reason | Meaning |
 | --- | --- |
@@ -182,7 +189,7 @@ kubectl get sandbox -A -o json \
 
 - Unit and admission tests cover strategy defaults, PVC restrictions,
   donor exclusion during and after recycle, selection errors, competing locks,
-  single-reconcile delivery with a stale cache, interrupted transfers, name reuse,
+  single-reconcile delivery with a stale cache, interrupted transfers, name conflicts and binding retries,
   probe compatibility, idle timing, readiness recovery and immediate
   cold fallback. Verify CRD installation with envtest.
 - E2E cases cover pool rollouts, first adoption, marker recovery, PostResume

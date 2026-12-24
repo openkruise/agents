@@ -26,7 +26,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
@@ -42,12 +41,9 @@ type EnsureFuncArgs struct {
 	Pod       *corev1.Pod
 	Box       *agentsv1alpha1.Sandbox
 	NewStatus *agentsv1alpha1.SandboxStatus
-	// Reclaim carries the locked donor and transferred Pod only within this reconcile.
-	Reclaim *claimengine.ReclaimPickResult
-	// Reuse the marker lookup during recovery, including a missing or replaced Pod.
-	checkedMarker string
-	markerPod     *corev1.Pod
-	claimKeys     *agentsv1alpha1.UpdatedMetadataInClaim
+	// GenerateName is a Pod name prefix for a confirmed name collision.
+	GenerateName string
+	reclaim      *reclaimState
 }
 
 type SandboxControl interface {
