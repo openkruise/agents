@@ -83,6 +83,8 @@ func GetErrCode(err error) ErrorCode {
 type RetriableError struct {
 	Message string
 	cause   error
+	// WarmPoolConflict identifies a definite lock conflict on a ready pool member.
+	WarmPoolConflict bool
 }
 
 func (e RetriableError) Error() string {

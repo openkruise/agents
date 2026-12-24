@@ -1645,6 +1645,65 @@ func TestTryClaimSandbox_LockConflict(t *testing.T) {
 	}
 }
 
+func TestInfraClaimSandboxWarmPoolConflict(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		conflicts        int
+		cancelOnConflict bool
+		wantErr          string
+	}{
+		{name: "repick after five conflicts", conflicts: 5},
+		{name: "stop at the shared attempt limit", conflicts: 10, wantErr: "failed to lock sandbox"},
+		{name: "cancel before the next pick", conflicts: 1, cancelOnConflict: true, wantErr: "context canceled"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const template = "warm-pool"
+				testCache, fc, err := cachetest.NewTestCache(t)
+				require.NoError(t, err)
+				for n := 0; n <= tt.conflicts; n++ {
+					createAvailableSandboxForFailureRecord(t, fc, template, func(sbx *v1alpha1.Sandbox) {
+						sbx.Name = fmt.Sprintf("warm-%d", n)
+						t.Cleanup(func() { expectations.ResourceVersionExpectationDelete(sbx) })
+					})
+				}
+				claimCtx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				seen := make(map[string]bool)
+				// Use the real cached revision lookup without a SandboxSet.
+				pool := cachetest.InterceptClient(testCache.Cache, interceptor.Funcs{
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						require.False(t, seen[obj.GetName()], "must skip the stale version after a conflict")
+						seen[obj.GetName()] = true
+						if len(seen) <= tt.conflicts {
+							if tt.cancelOnConflict {
+								cancel()
+							}
+							return apierrors.NewConflict(v1alpha1.Resource("sandboxes"), obj.GetName(), errors.New("modified"))
+						}
+						return c.Update(ctx, obj, opts...)
+					},
+				})
+				backend := newInfraWithCache(t, pool, fc)
+				start := time.Now()
+				claimed, metrics, err := backend.ClaimSandbox(claimCtx, infra.ClaimSandboxOptions{
+					User: "test-user", Template: template, ClaimTimeout: time.Second,
+				})
+				assert.Zero(t, time.Since(start), "warm lock conflicts must not sleep")
+				assert.Equal(t, len(seen)-1, metrics.Retries)
+				if tt.wantErr != "" {
+					require.ErrorContains(t, err, tt.wantErr)
+					assert.Len(t, seen, tt.conflicts)
+					return
+				}
+				require.NoError(t, err)
+				assert.NotNil(t, claimed)
+				assert.Len(t, seen, tt.conflicts+1)
+			})
+		})
+	}
+}
+
 //goland:noinspection GoDeprecation
 func TestInfraClaimSandboxReturnsErrorWhenLockContextCanceled(t *testing.T) {
 	utestutils.InitLogOutput()

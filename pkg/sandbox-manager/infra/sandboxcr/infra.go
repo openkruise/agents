@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"golang.org/x/time/rate"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -174,17 +175,14 @@ func (i *Infra) ClaimSandbox(ctx context.Context, request infra.ClaimSandboxOpti
 	claimCtx, cancel := context.WithTimeout(ctx, opts.ClaimTimeout)
 	defer cancel()
 
-	// Start claiming sandbox
+	// All attempts share the claim deadline and creation budget.
 	log.V(logs.DebugLogLevel).Info("starting claim", "namespace", opts.Namespace, "template", opts.Template)
-	metrics.Retries = -1 // starts from 0
-	var claimedSandbox infra.Sandbox
-	// The create retry budget is intentionally bounded (CreateMaxRetrySteps) to
-	// cap how many sandbox creations a single claim may trigger. The backoff is
-	// context-aware: a sleep between attempts is interrupted as soon as claimCtx
-	// is cancelled or reaches ClaimTimeout.
-	var lastErr error
-	waitErr := wait.ExponentialBackoffWithContext(claimCtx, createRetryBackoff(), func(context.Context) (bool, error) {
-		metrics.Retries++
+	backoff := createRetryBackoff()
+	for round := 1; round <= CreateMaxRetrySteps; round++ {
+		if err = claimCtx.Err(); err != nil {
+			break
+		}
+		metrics.Retries = round - 1
 		log.Info("try to claim sandbox", "retries", metrics.Retries)
 		claimed, tryMetrics, claimErr := claim.TryClaimSandbox(claimCtx, opts, &i.pickCache, i.Cache, i.claimLockChannel, i.createLimiter)
 		metrics.Total += tryMetrics.Total
@@ -208,29 +206,30 @@ func (i *Infra) ClaimSandbox(ctx context.Context, request infra.ClaimSandboxOpti
 			// the transient traffic token that is never persisted to the CR.
 			wrapped := AsSandbox(claimed.Sandbox, i.Cache)
 			wrapped.trafficToken = claimed.TrafficToken()
-			claimedSandbox = wrapped
-			return true, nil
+			return wrapped, metrics, nil
 		}
 		metrics.RetryCost += tryMetrics.Total
-		lastErr = claimErr
-		if errors.As(claimErr, &claim.TerminalMutationError{}) || errors.As(claimErr, &claim.TerminalValidationError{}) {
-			return false, claimErr
+		err = claimErr
+		var retry claim.RetriableError
+		if round == CreateMaxRetrySteps || !errors.As(err, &retry) ||
+			errors.As(err, &claim.TerminalMutationError{}) || errors.As(err, &claim.TerminalValidationError{}) {
+			break
 		}
-		if errors.As(claimErr, &claim.RetriableError{}) {
-			return false, nil
+		// A competing claim can leave other warm sandboxes immediately available.
+		if retry.WarmPoolConflict {
+			continue
 		}
-		// Terminal error (e.g. classified BadRequest/Internal): stop retrying so
-		// buildClaimError can preserve its ErrorCode for HTTP status mapping.
-		return false, claimErr
-	})
-	// When the retry budget is exhausted (steps used up while claimCtx is still
-	// live), surface the last retriable attempt error instead of the generic
-	// wait sentinel. On context cancellation/timeout keep the context error.
-	finalErr := waitErr
-	if waitErr != nil && claimCtx.Err() == nil && lastErr != nil {
-		finalErr = lastErr
+		select {
+		case <-claimCtx.Done():
+			return nil, metrics, buildClaimError(claimCtx.Err(), metrics.LastError, metrics.PickSandboxFailures)
+		case <-time.After(backoff.Step()):
+		}
+		// Step exhausts the backoff when its next interval exceeds the cap.
+		if backoff.Steps == 0 {
+			break
+		}
 	}
-	return claimedSandbox, metrics, buildClaimError(finalErr, metrics.LastError, metrics.PickSandboxFailures)
+	return nil, metrics, buildClaimError(err, metrics.LastError, metrics.PickSandboxFailures)
 }
 
 func buildClaimError(err error, lastError error, failures []infra.PickSandboxFailure) error {
