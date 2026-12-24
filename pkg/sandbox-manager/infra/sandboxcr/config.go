@@ -18,6 +18,8 @@ package sandboxcr
 
 import (
 	"time"
+
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 )
 
 var (
@@ -27,5 +29,5 @@ var (
 	CreateRetryBackoffFactor = 2.0
 	CreateRetryJitter        = 0.3
 	CreateRetryIntervalCap   = 16 * time.Second
-	CreateMaxRetrySteps      = 10
+	CreateMaxRetrySteps      = claim.DefaultMaxClaimAttempts
 )
