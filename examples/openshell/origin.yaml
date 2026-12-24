@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: reports
+spec:
+  selector:
+    app.kubernetes.io/name: reports
+  ports:
+    - port: 8080
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: reports
+  labels:
+    app.kubernetes.io/name: reports
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: origin
+      image: docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+      command:
+        - sh
+        - -ec
+        - |
+          mkdir -p /tmp/www/reports
+          echo weekly > /tmp/www/reports/weekly
+          echo monthly > /tmp/www/reports/monthly
+          exec httpd -f -vv -p 8080 -h /tmp/www
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 65534
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
