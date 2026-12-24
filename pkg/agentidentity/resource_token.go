@@ -66,7 +66,6 @@ type githubProbe struct {
 
 type resourceAccess struct {
 	identityUID string
-	sandboxName string
 	providerUID string
 	config      string
 	callback    string
@@ -76,10 +75,6 @@ type resourceAccess struct {
 
 func (s *resourceService) access(ctx context.Context, binding jwtissuer.AgentBinding, userIssuer, providerName string, scopes []string) (resourceAccess, error) {
 	var access resourceAccess
-	sandbox, err := validateActiveWorkload(ctx, s.reader, binding)
-	if err != nil {
-		return access, err
-	}
 	var identity securityv1alpha1.AgentIdentity
 	if err := s.reader.Get(ctx, client.ObjectKey{Namespace: binding.Namespace, Name: binding.AgentIdentityName}, &identity); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -116,7 +111,7 @@ func (s *resourceService) access(ctx context.Context, binding jwtissuer.AgentBin
 		return access, err
 	}
 	access = resourceAccess{
-		identityUID: string(identity.UID), sandboxName: sandbox.Name, providerUID: uid,
+		identityUID: string(identity.UID), providerUID: uid,
 		config: config, callback: callback, provider: provider, scopes: requested,
 	}
 	return access, nil
@@ -210,7 +205,7 @@ func (s *resourceService) pendingResource(ctx context.Context, key delegation.De
 	}
 	return s.sessions.AcquirePending(ctx, delegation.Session{
 		Key:           delegation.SessionKey{Namespace: key.Namespace, StateDigest: string(stateDigest)},
-		AgentIdentity: key.AgentIdentity, AgentIdentityUID: access.identityUID, SandboxName: access.sandboxName, SandboxUID: p.Agent.SandboxUID,
+		AgentIdentity: key.AgentIdentity, AgentIdentityUID: access.identityUID, SandboxUID: p.Agent.SandboxUID,
 		UserIssuer: key.UserIssuer, UserSubject: key.UserSubject, PrincipalID: p.ID,
 		CredentialProvider: key.CredentialProvider, ProviderUID: access.providerUID, ProviderConfig: access.config,
 		Scopes: access.scopes, RedirectURI: access.callback, CreatedAt: now, ExpiresAt: expires, Verifier: string(verifier),
@@ -344,7 +339,7 @@ func (s *resourceService) probeGitHub(ctx context.Context, token string) (github
 
 func writeResourceError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, errInactiveWorkload), errors.Is(err, errIDTokenRejected):
+	case errors.Is(err, errIDTokenRejected):
 		writeError(w, http.StatusUnauthorized, "identity is no longer active")
 	case errors.Is(err, errResourceDenied):
 		writeError(w, http.StatusForbidden, "not permitted")

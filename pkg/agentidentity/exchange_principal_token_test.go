@@ -32,15 +32,12 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agentidentity/authorization"
-	agenttoken "github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/identity/aead"
 	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
@@ -106,18 +103,7 @@ func agentRoleBinding(name, roleName, identityName string) *securityv1alpha1.Age
 // manager's cache.
 func indexedClientBuilder() *fake.ClientBuilder {
 	return fake.NewClientBuilder().WithScheme(scheme).
-		WithIndex(&securityv1alpha1.AgentRoleBinding{}, authorization.IndexFieldAgentIdentityRef, authorization.AgentIdentityRefIndexFunc).
-		WithIndex(&agentsv1alpha1.Sandbox{}, sandboxUIDIndex, indexSandboxUID)
-}
-
-func exchangeTestSandbox() *agentsv1alpha1.Sandbox {
-	return &agentsv1alpha1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "checkout-sandbox", Namespace: testNamespace, UID: types.UID(exchangeTestSandboxUID),
-			Annotations: map[string]string{agenttoken.AnnotationAgentName: exchangeTestIdentity},
-		},
-		Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning},
-	}
+		WithIndex(&securityv1alpha1.AgentRoleBinding{}, authorization.IndexFieldAgentIdentityRef, authorization.AgentIdentityRefIndexFunc)
 }
 
 // userInfoKeyringForTest builds a fresh AEAD keyring for sealing a principal
@@ -167,7 +153,6 @@ type exchangeOptions struct {
 	// staleAuthConfig leaves the IdP's AgentAuthenticationConfig Ready only
 	// for an earlier generation.
 	staleAuthConfig bool
-	mutateSandbox   func(*agentsv1alpha1.Sandbox)
 }
 
 // newExchangeFixture builds the fixture with only extra objects varied.
@@ -236,11 +221,7 @@ func buildExchangeFixture(t *testing.T, identityObj *securityv1alpha1.AgentIdent
 	if opts.staleAuthConfig {
 		config = staleAuthConfig(config)
 	}
-	sbx := exchangeTestSandbox()
-	if opts.mutateSandbox != nil {
-		opts.mutateSandbox(sbx)
-	}
-	builder := indexedClientBuilder().WithObjects(append([]client.Object{identityObj, config, sbx}, opts.extra...)...)
+	builder := indexedClientBuilder().WithObjects(append([]client.Object{identityObj, config}, opts.extra...)...)
 	if opts.intercept != nil {
 		builder = builder.WithInterceptorFuncs(*opts.intercept)
 	}
@@ -365,7 +346,6 @@ func TestExchangePrincipalTokenInternalFailures(t *testing.T) {
 		objects := append([]client.Object{
 			readyIdentity(exchangeTestIdentity, "idp"),
 			resolvedAuthConfig("idp", exchangeTestIDPIssuer, jwksServer.URL, exchangeTestAudience),
-			exchangeTestSandbox(),
 		}, grantingObjects...)
 		fc := indexedClientBuilder().WithObjects(objects...).Build()
 		rawAgentToken, _, err := issuerWithoutKeyring.IssueAgentToken(jwtissuer.AgentBinding{
@@ -474,12 +454,18 @@ func testExchangePrincipalTokenSucceeds(t *testing.T, alg jose.SignatureAlgorith
 		t.Fatalf("status: got %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
 	}
 
-	var response identityapi.ExchangePrincipalTokenResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+	var response struct {
+		PrincipalToken identityapi.Sensitive `json:"accessToken"`
+		ExpiresAt      time.Time             `json:"accessTokenExpiration"`
+		RequestID      string                `json:"requestId"`
+	}
+	decoder := json.NewDecoder(rec.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&response); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
 	if response.PrincipalToken == "" {
-		t.Fatal("principal_token is empty")
+		t.Fatal("accessToken is empty")
 	}
 	if response.RequestID == "" || response.RequestID != rec.Header().Get("X-Request-ID") {
 		t.Error("missing or mismatched response request ID")
@@ -492,7 +478,7 @@ func testExchangePrincipalTokenSucceeds(t *testing.T, alg jose.SignatureAlgorith
 		t.Error("verified principal did not retain the user and sandbox binding")
 	}
 	if response.ExpiresAt.IsZero() {
-		t.Error("expires_at is zero")
+		t.Error("accessTokenExpiration is zero")
 	}
 
 	// The token must verify against the issuer's own published key set, the
@@ -555,17 +541,16 @@ func TestExchangePrincipalTokenFailurePaths(t *testing.T) {
 	}
 
 	tests := []struct {
-		name          string
-		identity      *securityv1alpha1.AgentIdentity
-		extra         []client.Object
-		method        string
-		bearer        func(fixture *exchangeFixture) string
-		body          func(fixture *exchangeFixture) string
-		jwksStatus    int
-		staleIdP      bool
-		mutateSandbox func(*agentsv1alpha1.Sandbox)
-		wantStatus    int
-		wantError     string
+		name       string
+		identity   *securityv1alpha1.AgentIdentity
+		extra      []client.Object
+		method     string
+		bearer     func(fixture *exchangeFixture) string
+		body       func(fixture *exchangeFixture) string
+		jwksStatus int
+		staleIdP   bool
+		wantStatus int
+		wantError  string
 		// wantNoJWKSFetch expects the request to be answered without the IdP
 		// being asked for anything.
 		wantNoJWKSFetch bool
@@ -714,46 +699,32 @@ func TestExchangePrincipalTokenFailurePaths(t *testing.T) {
 			wantError:  "malformed request body",
 		},
 		{
-			name: "a recreated sandbox has a different UID", identity: grantedIdentity(), extra: grantingObjects,
-			bearer: func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken }, body: idTokenRequestBody,
-			mutateSandbox: func(s *agentsv1alpha1.Sandbox) { s.UID = "replacement-uid" },
-			wantStatus:    http.StatusUnauthorized, wantError: "sandbox identity is no longer active", wantNoJWKSFetch: true,
-		},
-		{
-			name: "sandbox now belongs to another identity", identity: grantedIdentity(), extra: grantingObjects,
-			bearer: func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken }, body: idTokenRequestBody,
-			mutateSandbox: func(s *agentsv1alpha1.Sandbox) {
-				s.Annotations[agenttoken.AnnotationAgentName] = "replacement-identity"
-			},
-			wantStatus: http.StatusUnauthorized, wantError: "sandbox identity is no longer active", wantNoJWKSFetch: true,
-		},
-		{
-			name: "sandbox is paused", identity: grantedIdentity(), extra: grantingObjects,
-			bearer: func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken }, body: idTokenRequestBody,
-			mutateSandbox: func(s *agentsv1alpha1.Sandbox) { s.Spec.Paused = true },
-			wantStatus:    http.StatusUnauthorized, wantError: "sandbox identity is no longer active", wantNoJWKSFetch: true,
-		},
-		{
-			name: "duplicate ID token fields", identity: grantedIdentity(), extra: grantingObjects,
+			name: "duplicate userToken fields", identity: grantedIdentity(), extra: grantingObjects,
 			bearer:     func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken },
-			body:       func(*exchangeFixture) string { return `{"id_token":"first","id_token":"second"}` },
+			body:       func(*exchangeFixture) string { return `{"userToken":"first","userToken":"second"}` },
 			wantStatus: http.StatusBadRequest, wantError: "malformed request body", wantNoJWKSFetch: true,
 		},
 		{
-			name:       "missing id_token field",
+			name: "legacy id_token field rejected", identity: grantedIdentity(), extra: grantingObjects,
+			bearer:     func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken },
+			body:       func(f *exchangeFixture) string { return `{"id_token":"` + f.rawIDToken + `"}` },
+			wantStatus: http.StatusBadRequest, wantError: "malformed request body", wantNoJWKSFetch: true,
+		},
+		{
+			name:       "missing userToken field",
 			identity:   grantedIdentity(),
 			extra:      grantingObjects,
 			bearer:     func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken },
 			body:       func(*exchangeFixture) string { return "{}" },
 			wantStatus: http.StatusBadRequest,
-			wantError:  "id_token is required",
+			wantError:  "userToken is required",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fixture := buildExchangeFixture(t, tt.identity, exchangeOptions{
-				extra: tt.extra, jwksStatus: tt.jwksStatus, staleAuthConfig: tt.staleIdP, mutateSandbox: tt.mutateSandbox,
+				extra: tt.extra, jwksStatus: tt.jwksStatus, staleAuthConfig: tt.staleIdP,
 			})
 			method := tt.method
 			if method == "" {

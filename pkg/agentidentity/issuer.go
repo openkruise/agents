@@ -39,7 +39,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agentidentity/authorization"
 	"github.com/openkruise/agents/pkg/agentidentity/credential"
 	"github.com/openkruise/agents/pkg/identity/aead"
@@ -181,11 +180,6 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		return nil, fmt.Errorf("build issuer: %w", err)
 	}
 
-	if cfg.UserInfoKeyring != nil {
-		if err := mgr.GetFieldIndexer().IndexField(context.Background(), &agentsv1alpha1.Sandbox{}, sandboxUIDIndex, indexSandboxUID); err != nil {
-			return nil, fmt.Errorf("index Sandbox UID: %w", err)
-		}
-	}
 	var exchange *exchangePrincipalTokenHandler
 	if cfg.UserInfoKeyring == nil {
 		klog.InfoS("ExchangePrincipalToken is disabled: no userinfo key configured")

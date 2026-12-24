@@ -88,13 +88,13 @@ type AgentTokenErrorResponse struct {
 }
 
 type ExchangePrincipalTokenRequest struct {
-	IDToken Sensitive `json:"id_token"`
+	IDToken Sensitive `json:"userToken"`
 }
 
 type ExchangePrincipalTokenResponse struct {
-	PrincipalToken Sensitive `json:"principal_token"`
-	ExpiresAt      time.Time `json:"expires_at"`
-	RequestID      string    `json:"request_id"`
+	PrincipalToken Sensitive `json:"accessToken"`
+	ExpiresAt      time.Time `json:"accessTokenExpiration"`
+	RequestID      string    `json:"requestId"`
 }
 
 type GetResourceOAuth2TokenRequest struct {

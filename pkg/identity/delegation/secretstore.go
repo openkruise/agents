@@ -196,7 +196,6 @@ func providerAnnotations(namespace, name, uid string) map[string]string {
 type sessionPayload struct {
 	Verifier           string    `json:"verifier"`
 	AgentIdentity      string    `json:"agentIdentity"`
-	SandboxName        string    `json:"sandboxName"`
 	SandboxUID         string    `json:"sandboxUid"`
 	UserIssuer         string    `json:"userIssuer"`
 	UserSubject        string    `json:"userSubject"`
@@ -359,7 +358,6 @@ func sessionToPayload(session *Session) sessionPayload {
 	return sessionPayload{
 		Verifier:           session.Verifier,
 		AgentIdentity:      session.AgentIdentity,
-		SandboxName:        session.SandboxName,
 		SandboxUID:         session.SandboxUID,
 		UserIssuer:         session.UserIssuer,
 		UserSubject:        session.UserSubject,
@@ -723,7 +721,6 @@ func sessionFrom(key SessionKey, version string, payload sessionPayload) *Sessio
 		Key:                key,
 		Verifier:           payload.Verifier,
 		AgentIdentity:      payload.AgentIdentity,
-		SandboxName:        payload.SandboxName,
 		SandboxUID:         payload.SandboxUID,
 		UserIssuer:         payload.UserIssuer,
 		UserSubject:        payload.UserSubject,

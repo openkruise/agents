@@ -93,7 +93,6 @@ func testSession(now time.Time) *Session {
 		Key:                testSessionKey(),
 		Verifier:           "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
 		AgentIdentity:      "checkout-agent",
-		SandboxName:        "sbx-1",
 		SandboxUID:         "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
 		UserIssuer:         "https://idp.example.com",
 		UserSubject:        "alice@example.com",
@@ -153,7 +152,6 @@ func TestSessionRoundTrip(t *testing.T) {
 	for _, field := range []struct{ name, got, want string }{
 		{"verifier", got.Verifier, session.Verifier},
 		{"agentIdentity", got.AgentIdentity, session.AgentIdentity},
-		{"sandboxName", got.SandboxName, session.SandboxName},
 		{"sandboxUid", got.SandboxUID, session.SandboxUID},
 		{"userIssuer", got.UserIssuer, session.UserIssuer},
 		{"userSubject", got.UserSubject, session.UserSubject},

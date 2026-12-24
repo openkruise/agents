@@ -281,11 +281,8 @@ func TestAgentIdentityAdmission(t *testing.T) {
 	}
 }
 
-// TestAgentRoleAdmission covers §5.7 "actions and resources" for AgentRole
-// (§5.4): each action is pinned to the resource kind it is allowed to name,
-// CredentialProvider resources may never be a wildcard, and a rule naming
-// both actions together can never be satisfied because no resource value
-// matches both kind constraints at once.
+// TestAgentRoleAdmission checks that exchange requires the single wildcard and
+// credential access requires exact provider names. Each needs a separate rule.
 func TestAgentRoleAdmission(t *testing.T) {
 	ctx := context.Background()
 	c := admissionClient(t)
@@ -304,11 +301,12 @@ func TestAgentRoleAdmission(t *testing.T) {
 			}},
 		},
 		{
-			name: "ExchangePrincipalToken with a named AgentIdentity resource",
+			name: "ExchangePrincipalToken with a named AgentIdentity resource is rejected",
 			rules: []securityv1alpha1.AgentRoleRule{{
 				Actions:   []string{"ExchangePrincipalToken"},
 				Resources: []string{"AgentIdentity/checkout-agent"},
 			}},
+			wantErr: "Invalid value",
 		},
 		{
 			name: "GetResourceOAuth2Token with a named CredentialProvider resource",
@@ -323,7 +321,7 @@ func TestAgentRoleAdmission(t *testing.T) {
 				Actions:   []string{"GetResourceOAuth2Token"},
 				Resources: []string{"AgentIdentity/checkout-agent"},
 			}},
-			wantErr: "GetResourceOAuth2Token resources must be CredentialProvider/<name>",
+			wantErr: "Invalid value",
 		},
 		{
 			name: "GetResourceOAuth2Token with a wildcard resource is rejected",
@@ -339,7 +337,15 @@ func TestAgentRoleAdmission(t *testing.T) {
 				Actions:   []string{"ExchangePrincipalToken"},
 				Resources: []string{"CredentialProvider/github-3lo"},
 			}},
-			wantErr: "ExchangePrincipalToken resources must be * or AgentIdentity/<name>",
+			wantErr: "ExchangePrincipalToken resources must contain only *",
+		},
+		{
+			name: "ExchangePrincipalToken with a wildcard and another resource is rejected",
+			rules: []securityv1alpha1.AgentRoleRule{{
+				Actions:   []string{"ExchangePrincipalToken"},
+				Resources: []string{"*", "CredentialProvider/github-3lo"},
+			}},
+			wantErr: "ExchangePrincipalToken resources must contain only *",
 		},
 		{
 			name: "both actions in one rule can never be satisfied",

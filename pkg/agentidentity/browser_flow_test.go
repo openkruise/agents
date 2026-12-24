@@ -54,7 +54,7 @@ func TestGitHubCallbackCompletesDelegationForResourcePolling(t *testing.T) {
 	subject := readyIdentity(exchangeTestIdentity, "idp")
 	subject.UID = "identity-uid"
 	role := agentRole("delegates",
-		agentRoleRule(securityv1alpha1.ActionExchangePrincipalToken, "AgentIdentity/"+subject.Name),
+		agentRoleRule(securityv1alpha1.ActionExchangePrincipalToken, "*"),
 		agentRoleRule(securityv1alpha1.ActionGetResourceOAuth2Token, "CredentialProvider/"+provider.Name))
 	fixture := newExchangeFixture(t, subject, role, agentRoleBinding("delegates", role.Name, subject.Name), provider, clientSecret("fixture-secret"))
 	kube := interceptor.NewClient(fixture.handler.reader.(client.WithWatch), interceptor.Funcs{

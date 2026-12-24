@@ -87,12 +87,11 @@ func authorizerFor(objs ...client.Object) *Authorizer {
 	return New(fakeClientBuilder().WithObjects(objs...).Build())
 }
 
-func exchangeRequest(identity, resource string) Request {
+func exchangeRequest(identity string) Request {
 	return Request{
 		Namespace:     testNamespace,
 		AgentIdentity: identity,
 		Action:        securityv1alpha1.ActionExchangePrincipalToken,
-		Resource:      resource,
 	}
 }
 
@@ -114,39 +113,62 @@ func TestAuthorize(t *testing.T) {
 		wantReason string
 	}{
 		{
-			// §5.4's own example: ExchangePrincipalToken on "*".
-			name: "a wildcard grants exchange for any identity",
+			name: "a bound role grants exchange without a resource target",
 			objects: []client.Object{
 				role("r", rule(securityv1alpha1.ActionExchangePrincipalToken, "*")),
 				binding("b", "r", "sample-agent"),
 			},
-			request:    exchangeRequest("sample-agent", "AgentIdentity/sample-agent"),
+			request:    exchangeRequest("sample-agent"),
 			wantAllow:  true,
 			wantReason: ReasonAllowed,
 		},
 		{
-			name: "a named identity grants exchange for itself",
+			name: "the same role grants exchange to a second bound identity",
 			objects: []client.Object{
-				role("r", rule(securityv1alpha1.ActionExchangePrincipalToken, "AgentIdentity/sample-agent")),
-				binding("b", "r", "sample-agent"),
+				role("r", rule(securityv1alpha1.ActionExchangePrincipalToken, "*")),
+				binding("b1", "r", "sample-agent"),
+				binding("b2", "r", "other-agent"),
 			},
-			request:    exchangeRequest("sample-agent", "AgentIdentity/sample-agent"),
+			request:    exchangeRequest("other-agent"),
 			wantAllow:  true,
 			wantReason: ReasonAllowed,
 		},
 		{
-			name: "a named identity does not grant exchange for another",
+			name: "an old named identity rule does not grant exchange",
 			objects: []client.Object{
 				role("r", rule(securityv1alpha1.ActionExchangePrincipalToken, "AgentIdentity/sample-agent")),
 				binding("b", "r", "sample-agent"),
 			},
-			request:    exchangeRequest("sample-agent", "AgentIdentity/other-agent"),
+			request:    exchangeRequest("sample-agent"),
+			wantReason: ReasonNoMatchingRule,
+		},
+		{
+			name: "an exchange rule must list only the wildcard",
+			objects: []client.Object{
+				role("r", rule(securityv1alpha1.ActionExchangePrincipalToken, "*", "AgentIdentity/sample-agent")),
+				binding("b", "r", "sample-agent"),
+			},
+			request:    exchangeRequest("sample-agent"),
+			wantReason: ReasonNoMatchingRule,
+		},
+		{
+			name: "exchange does not accept a resource target",
+			objects: []client.Object{
+				role("r", rule(securityv1alpha1.ActionExchangePrincipalToken, "*")),
+				binding("b", "r", "sample-agent"),
+			},
+			request: Request{
+				Namespace:     testNamespace,
+				AgentIdentity: "sample-agent",
+				Action:        securityv1alpha1.ActionExchangePrincipalToken,
+				Resource:      "AgentIdentity/other-agent",
+			},
 			wantReason: ReasonNoMatchingRule,
 		},
 		{
 			name:       "nothing bound denies everything",
 			objects:    []client.Object{role("r", rule(securityv1alpha1.ActionExchangePrincipalToken, "*"))},
-			request:    exchangeRequest("sample-agent", "AgentIdentity/sample-agent"),
+			request:    exchangeRequest("sample-agent"),
 			wantReason: ReasonNoBindings,
 		},
 		{
@@ -155,7 +177,7 @@ func TestAuthorize(t *testing.T) {
 				role("r", rule(securityv1alpha1.ActionExchangePrincipalToken, "*")),
 				binding("b", "r", "other-agent"),
 			},
-			request:    exchangeRequest("sample-agent", "AgentIdentity/sample-agent"),
+			request:    exchangeRequest("sample-agent"),
 			wantReason: ReasonNoBindings,
 		},
 		{
@@ -166,7 +188,7 @@ func TestAuthorize(t *testing.T) {
 				role("r", rule(securityv1alpha1.ActionExchangePrincipalToken, "*")),
 				deleting(binding("b", "r", "sample-agent")),
 			},
-			request:    exchangeRequest("sample-agent", "AgentIdentity/sample-agent"),
+			request:    exchangeRequest("sample-agent"),
 			wantReason: ReasonNoBindings,
 		},
 		{
@@ -175,7 +197,7 @@ func TestAuthorize(t *testing.T) {
 				deleting(role("r", rule(securityv1alpha1.ActionExchangePrincipalToken, "*"))),
 				binding("b", "r", "sample-agent"),
 			},
-			request:    exchangeRequest("sample-agent", "AgentIdentity/sample-agent"),
+			request:    exchangeRequest("sample-agent"),
 			wantReason: ReasonNoMatchingRule,
 		},
 		{
@@ -183,7 +205,7 @@ func TestAuthorize(t *testing.T) {
 			// binding naming an absent role has to grant nothing.
 			name:       "a binding naming an absent role grants nothing",
 			objects:    []client.Object{binding("b", "missing-role", "sample-agent")},
-			request:    exchangeRequest("sample-agent", "AgentIdentity/sample-agent"),
+			request:    exchangeRequest("sample-agent"),
 			wantReason: ReasonNoMatchingRule,
 		},
 		{
@@ -207,7 +229,7 @@ func TestAuthorize(t *testing.T) {
 				binding("b1", "missing-role", "sample-agent"),
 				binding("b2", "present", "sample-agent"),
 			},
-			request:    exchangeRequest("sample-agent", "AgentIdentity/sample-agent"),
+			request:    exchangeRequest("sample-agent"),
 			wantAllow:  true,
 			wantReason: ReasonAllowed,
 		},
@@ -239,7 +261,6 @@ func TestAuthorize(t *testing.T) {
 				Namespace:     testNamespace,
 				AgentIdentity: "sample-agent",
 				Action:        "DeleteEverything",
-				Resource:      "AgentIdentity/sample-agent",
 			},
 			wantReason: ReasonUnknownAction,
 		},
@@ -292,7 +313,7 @@ func TestAuthorizeFailsClosedOnRolesThatPredateAdmission(t *testing.T) {
 		{
 			name:     "a provider entry does not grant an exchange",
 			resource: "CredentialProvider/github-3lo",
-			request:  exchangeRequest("sample-agent", "AgentIdentity/sample-agent"),
+			request:  exchangeRequest("sample-agent"),
 		},
 		{
 			name:     "an identity entry does not grant a credential action",
@@ -304,35 +325,15 @@ func TestAuthorizeFailsClosedOnRolesThatPredateAdmission(t *testing.T) {
 			resource: "CredentialProvider/*",
 			request:  credentialRequest("sample-agent", "CredentialProvider/github-3lo"),
 		},
-		// The cases above all vary the rule's entry while the request stays a
-		// well formed resource of the action's own kind. These vary the request
-		// instead, against the one entry that is not compared against it.
-		// A wildcard means every resource of one kind in the namespace, so it
-		// must not answer for a request naming anything else.
 		{
-			name:     "a wildcard exchange grant does not reach a credential provider",
-			resource: "*",
-			request:  exchangeRequest("sample-agent", "CredentialProvider/github-3lo"),
+			name:     "matching wildcard names do not grant a credential action",
+			resource: "CredentialProvider/*",
+			request:  credentialRequest("sample-agent", "CredentialProvider/*"),
 		},
 		{
-			name:     "a wildcard exchange grant does not reach an unrelated kind",
-			resource: "*",
-			request:  exchangeRequest("sample-agent", "Secret/github-oauth"),
-		},
-		{
-			name:     "a wildcard exchange grant does not reach a bare name",
-			resource: "*",
-			request:  exchangeRequest("sample-agent", "sample-agent"),
-		},
-		{
-			name:     "a wildcard exchange grant does not answer a wildcard request",
-			resource: "*",
-			request:  exchangeRequest("sample-agent", "*"),
-		},
-		{
-			name:     "a wildcard exchange grant does not answer a wildcard name",
-			resource: "*",
-			request:  exchangeRequest("sample-agent", "AgentIdentity/*"),
+			name:     "matching entries of the wrong kind do not grant a credential action",
+			resource: "Secret/github-oauth",
+			request:  credentialRequest("sample-agent", "Secret/github-oauth"),
 		},
 	}
 
@@ -364,7 +365,7 @@ func TestAuthorizeNeverCrossesNamespaces(t *testing.T) {
 	elsewhereBinding.Namespace = "team-b"
 
 	got, err := authorizerFor(elsewhere, elsewhereBinding).
-		Authorize(context.Background(), exchangeRequest("sample-agent", "AgentIdentity/sample-agent"))
+		Authorize(context.Background(), exchangeRequest("sample-agent"))
 	if err != nil {
 		t.Fatalf("Authorize: %v", err)
 	}
@@ -419,7 +420,7 @@ func TestAuthorizeSurfacesReadFailures(t *testing.T) {
 				WithInterceptorFuncs(tt.funcs).Build()
 
 			got, err := New(c).Authorize(context.Background(),
-				exchangeRequest("sample-agent", "AgentIdentity/sample-agent"))
+				exchangeRequest("sample-agent"))
 			if !errors.Is(err, errBoom) {
 				t.Fatalf("error: got %v, want %v", err, errBoom)
 			}
@@ -431,7 +432,7 @@ func TestAuthorizeSurfacesReadFailures(t *testing.T) {
 }
 
 func TestAuthorizeRejectsIncompleteRequests(t *testing.T) {
-	complete := exchangeRequest("sample-agent", "AgentIdentity/sample-agent")
+	complete := credentialRequest("sample-agent", "CredentialProvider/github-3lo")
 
 	tests := []struct {
 		name   string

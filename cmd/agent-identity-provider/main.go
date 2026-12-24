@@ -38,7 +38,6 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/client"
 	"github.com/openkruise/agents/pkg/agentidentity"
 	"github.com/openkruise/agents/pkg/identity/aead"
@@ -52,7 +51,6 @@ var (
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(securityv1alpha1.AddToScheme(scheme))
-	utilruntime.Must(agentsv1alpha1.AddToScheme(scheme))
 }
 
 func main() {

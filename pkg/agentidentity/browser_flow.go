@@ -182,7 +182,7 @@ func (s *resourceService) sessionAccess(ctx context.Context, session *delegation
 		return access, err
 	}
 	if access.identityUID != session.AgentIdentityUID || access.providerUID != session.ProviderUID || access.config != session.ProviderConfig ||
-		access.callback != session.RedirectURI || access.sandboxName != session.SandboxName || !slices.Equal(access.scopes, session.Scopes) {
+		access.callback != session.RedirectURI || !slices.Equal(access.scopes, session.Scopes) {
 		return access, errResourceDenied
 	}
 	return access, nil

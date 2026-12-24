@@ -16,10 +16,6 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
-  # Sandbox permissions remain for Principal Token exchange and delegation.
-  - apiGroups: ["agents.kruise.io"]
-    resources: ["sandboxes"]
-    verbs: ["get", "list", "watch"]
   # The AgentIdentity controller reads identities and the configs they
   # reference, and writes only the identity's status.
   - apiGroups: ["security.agents.kruise.io"]

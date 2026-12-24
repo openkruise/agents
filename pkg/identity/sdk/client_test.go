@@ -38,15 +38,20 @@ func TestSharedClientIsolatesUsersAndObservesFileRotation(t *testing.T) {
 	var exchanges atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+identityapi.ExchangePrincipalTokenPath, func(w http.ResponseWriter, r *http.Request) {
-		var req identityapi.ExchangePrincipalTokenRequest
+		var req map[string]string
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Errorf("decode exchange: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		if len(req) != 1 || req["userToken"] == "" {
+			t.Error("exchange must send only the userToken field")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		exchanges.Add(1)
 		workload := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		writeExchange(t, w, workload+":"+string(req.IDToken))
+		writeExchange(t, w, workload+":"+req["userToken"])
 	})
 	mux.HandleFunc("POST "+identityapi.GetResourceOAuth2TokenPath, func(w http.ResponseWriter, r *http.Request) {
 		writeResource(t, w, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
@@ -384,8 +389,10 @@ func newClient(t *testing.T, handler http.Handler) (*sdk.Client, string) {
 
 func writeExchange(t *testing.T, w http.ResponseWriter, token string) {
 	t.Helper()
-	if err := json.NewEncoder(w).Encode(identityapi.ExchangePrincipalTokenResponse{
-		PrincipalToken: identityapi.Sensitive(token), ExpiresAt: time.Now().Add(time.Hour),
+	if err := json.NewEncoder(w).Encode(map[string]any{
+		"accessToken":           token,
+		"accessTokenExpiration": time.Now().Add(time.Hour),
+		"requestId":             "exchange-request",
 	}); err != nil {
 		t.Errorf("write exchange reply: %v", err)
 	}

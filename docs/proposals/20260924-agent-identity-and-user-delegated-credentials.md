@@ -137,7 +137,7 @@ The Credential API must still read the latest AgentRoleBinding for every request
 
 A Principal Token lasts 72 hours by default and may outlive the ID Token it was exchanged from. The ID Token must be valid and unexpired at the moment of exchange, and the encrypted `userinfo` is a snapshot of that authentication rather than an extension of it: once issued, the Principal Token's own expiry governs, and the ID Token's expiry no longer does. This must not be read as prolonging the ID Token.
 
-Disabling a user at the IdP does not revoke an already-issued Principal Token by `jti`. The resource endpoint enforces the token's own expiry; other JWT verification may allow up to one minute of clock skew. Each credential request rechecks the Sandbox, current Agent permissions, and delegation. Changes to cluster authorization take effect once the serving replica's informer observes them. The service cannot revoke a GitHub token that it has already returned.
+Disabling a user at the IdP does not revoke an already-issued Principal Token by `jti`. The resource endpoint enforces the token's own expiry; other JWT verification may allow up to one minute of clock skew. Each credential request rechecks the current Agent permissions and delegation. Changes to cluster authorization take effect once the serving replica's informer observes them. Sandbox pause, deletion, and reassignment do not revoke an already-issued Agent or Principal Token. The service cannot revoke a GitHub token that it has already returned.
 
 Agent Tokens and Principal Tokens use asymmetric signatures, `kid`, and JSON Web Key Sets (JWKS). They may share a rotating key set, but `token_type` and distinct audiences must prevent interchangeability.
 
@@ -217,10 +217,12 @@ Supported actions:
 
 | Action | Resource | Meaning |
 |---|---|---|
-| `ExchangePrincipalToken` | `AgentIdentity/<name>` or `*` | Exchanges a Principal Token |
+| `ExchangePrincipalToken` | `*` only | Lets each bound AgentIdentity exchange a Principal Token using its own Agent Token |
 | `GetResourceOAuth2Token` | `CredentialProvider/<name>` | Gets a resource token or creates an authorization session |
 
-Rules have Allow semantics only. A request is denied when no rule matches. Actions on CredentialProvider resources must name the exact resource; wildcards are not allowed.
+Rules have Allow semantics only. A request is denied when no rule matches. For exchange, the AgentRoleBinding determines which AgentIdentity receives the permission. The action has no separate resource target; `resources: ["*"]` is required. For credential access, the rule must name each allowed CredentialProvider exactly; wildcards are not allowed.
+
+Named `AgentIdentity/<name>` exchange rules no longer grant permission. Before replacing one with `resources: ["*"]`, review its bindings so that only the intended identities receive the exchange permission.
 
 ```yaml
 apiVersion: security.agents.kruise.io/v1alpha1
@@ -328,7 +330,7 @@ When an external credential is first required:
 ```text
 Keycloak ID Token + Agent Token
   → ExchangePrincipalToken
-  → Validate user, Sandbox, AgentIdentity, and AgentRole
+  → Validate both tokens, AgentIdentity, and AgentRole
   → Principal Token
 ```
 
@@ -366,7 +368,7 @@ state digest and encrypted GitHub authorization URL
 PKCE verifier
 namespace and Principal jti
 AgentIdentity name and UID
-Sandbox name and UID
+Sandbox UID from the Principal Token
 exact userIssuer and userSubject
 CredentialProvider name, UID and configuration fingerprint
 requested scopes and redirect URI
@@ -392,7 +394,7 @@ Exchanging -- exchange and encrypted persistence succeed --> Completed
 Exchanging -- exchange or persistence fails --> Failed
 ```
 
-Only an unexpired `Pending` session created for the direct callback can transition to `Exchanging` through that callback. Rejected callbacks and replays do not redeem the code. Before exchange and again before persisting credentials, the service rechecks workload, Agent permissions, Provider identity and configuration, scopes, and pending-session expiry. Links issued under the previous callback contract must be requested again; existing delegations do not need migration.
+Only an unexpired `Pending` session created for the direct callback can transition to `Exchanging` through that callback. Rejected callbacks and replays do not redeem the code. Before exchange and again before persisting credentials, the service rechecks the AgentIdentity and its permissions, Provider identity and configuration, scopes, and pending-session expiry. Links issued under the previous callback contract must be requested again; existing delegations do not need migration.
 
 ### 6.5 Token refresh and invalidation
 
@@ -422,7 +424,7 @@ For the community listener, keep `--agent-token-issuer-url` set to the HTTPS ori
 
 Both actions return HTTP 200 with `requestId`, `accessToken`, `accessTokenExpiration`, `refreshToken`, `refreshTokenExpiration`, and `sandboxClientId`. Errors carry `requestId`, `code`, `message`, and optional `reason`. New Access Tokens bind a SPIFFE subject and authenticated, encrypted `envInfo` to the Sandbox and Pod instance; issuer and keys remain independent of the managed Provider.
 
-Only the Access Token is delivered through the TLS runtime API to `/var/opt/sandbox/agent-token`, and expiry is recorded only after a successful atomic replacement. Pod metadata is an informer snapshot, not an immediate revocation guarantee. Principal exchange and resource access retain their existing Sandbox checks. Upgrade the community control-plane caller and Provider together: the new Provider returns HTTP 404 for the old `POST /` endpoint, but previously issued Agent Tokens can still be verified for Principal exchange until expiry.
+Only the Access Token is delivered through the TLS runtime API to `/var/opt/sandbox/agent-token`, and expiry is recorded only after a successful atomic replacement. Pod metadata is an informer snapshot, not an immediate revocation guarantee. Principal exchange, resource access, and the OAuth callback do not read or watch Sandbox CRs. They use the issued identity binding and recheck current identity and authorization policy. Upgrade the community control-plane caller and Provider together: the new Provider returns HTTP 404 for the old `POST /` endpoint, but previously issued Agent Tokens can still be verified for Principal exchange until expiry.
 
 ### 7.3 ExchangePrincipalToken
 
@@ -461,7 +463,7 @@ Token endpoint errors return a non-sensitive `error`, a machine-readable `reason
 | HTTP status | Typical cause | Handling |
 |---|---|---|
 | `400` | Invalid JSON or disallowed scopes | Correct the request |
-| `401` | Missing or invalid bearer; identity no longer active | Ordinary resource calls may exchange again once; while waiting, stop |
+| `401` | Missing or invalid bearer; user issuer is not accepted | Ordinary resource calls may exchange again once; while waiting, stop |
 | `403` | Caller or Agent is not permitted | Do not retry automatically |
 | `404` | AgentIdentity or Provider not found | Check configuration |
 | `405` | Wrong method | Use the allowed method |
@@ -520,7 +522,7 @@ Large-scale deployments may provide a database or Vault Store adapter but must p
 
 ## 9. Authorization and security requirements
 
-Before returning a GitHub token, the service must confirm all of the following: the Principal Token is valid; the Agent and Sandbox match cluster state; the AgentIdentity exists; the AgentRoleBinding is current; the Role explicitly permits the target Provider; and the user delegation and scopes are valid. Failure of any check prevents token disclosure.
+Before returning a GitHub token, the service must confirm all of the following: the Principal Token is valid; the AgentIdentity is ready and still accepts the user issuer; the AgentRoleBinding is current; the Role explicitly permits the target Provider; and the user delegation and scopes are valid. Failure of any check prevents token disclosure.
 
 The implementation must satisfy these security requirements:
 
@@ -573,7 +575,7 @@ Tests cover at least:
 
 - CRD defaulting, validation, references, and Ready status.
 - OIDC and JWKS validation and rotation.
-- Agent and Principal claims, Sandbox UID mismatches, and permission denials.
+- Agent and Principal claims, Pod owner mismatches at Agent Token issuance, and permission denials. Principal exchange and resource access work without a Sandbox CR.
 - `IssueAgentToken → ExchangePrincipalToken → GetResourceOAuth2Token`.
 - Initial authorization, Pending Session reuse, background retries, user denial, expiration, and callback replay.
 - Token isolation under concurrent access by multiple users, AgentIdentities, and namespaces; one AgentIdentity must not reuse another AgentIdentity's delegation.
@@ -583,7 +585,7 @@ Tests cover at least:
 - Claim, Clone, Resume, token refresh, and runtime reconstruction.
 - Unchanged behavior for existing Sandboxes that do not enable identity features.
 
-For acceptance, the user only completes Keycloak login and the initial GitHub authorization. The Agent must automatically receive `TokenReady` in the background and resume the original tool call. Deleting a Binding, Provider, AgentIdentity, or Sandbox must stop new access once the serving replica observes the change. On detection of invalid GitHub authorization, the service must not return the invalid token. Validate runtime file permissions and checkpoint or restore behavior with the target envd and snapshot implementation before enabling identity-enabled checkpoint workloads.
+For acceptance, the user only completes Keycloak login and the initial GitHub authorization. The Agent must automatically receive `TokenReady` in the background and resume the original tool call. Deleting a Binding, Provider, or AgentIdentity must stop new access once the serving replica observes the change. On detection of invalid GitHub authorization, the service must not return the invalid token. Validate runtime file permissions and checkpoint or restore behavior with the target envd and snapshot implementation before enabling identity-enabled checkpoint workloads.
 
 ## 13. Related design
 

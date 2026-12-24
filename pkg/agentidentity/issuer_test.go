@@ -42,7 +42,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/identity/aead"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 )
@@ -249,7 +248,6 @@ func TestAddIssuer(t *testing.T) {
 			var mgr ctrl.Manager
 			if tt.withoutBindingCRD {
 				mapper := apiMeta.NewDefaultRESTMapper(nil)
-				mapper.Add(agentsv1alpha1.GroupVersion.WithKind("Sandbox"), apiMeta.RESTScopeNamespace)
 				mgr = newTestManagerWithMapper(t, mapper)
 			} else {
 				mgr = newTestManager(t)

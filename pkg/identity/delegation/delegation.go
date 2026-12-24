@@ -134,7 +134,6 @@ type Session struct {
 	// The address this session will produce a delegation for, restored from
 	// here on callback and never taken from the request.
 	AgentIdentity string
-	SandboxName   string
 	SandboxUID    string
 
 	// UserIssuer and UserSubject are the verified user identity, read from the

@@ -37,6 +37,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -54,7 +55,7 @@ const (
 	// ReasonNoBindings means nothing grants this identity anything at all.
 	ReasonNoBindings = "NoBindings"
 	// ReasonNoMatchingRule means the identity has roles, but none of their rules
-	// cover this action on this resource.
+	// cover this request.
 	ReasonNoMatchingRule = "NoMatchingRule"
 	// ReasonUnknownAction means the action is not one this release defines.
 	ReasonUnknownAction = "UnknownAction"
@@ -76,7 +77,8 @@ type Request struct {
 	// Action is one of the actions an AgentRole may permit.
 	Action string
 
-	// Resource is what the action applies to, as "<Kind>/<name>".
+	// Resource is "CredentialProvider/<name>" for GetResourceOAuth2Token.
+	// ExchangePrincipalToken has no resource target.
 	Resource string
 }
 
@@ -116,10 +118,17 @@ func (a *Authorizer) Authorize(ctx context.Context, req Request) (Decision, erro
 		return Decision{}, err
 	}
 
-	// An action this release does not define can never be granted, whatever the
-	// rules say, so it is refused before any lookup.
-	kind, wildcardAllowed, known := resourceKindFor(req.Action)
-	if !known {
+	switch req.Action {
+	case securityv1alpha1.ActionExchangePrincipalToken:
+		if req.Resource != "" {
+			return Decision{Reason: ReasonNoMatchingRule}, nil
+		}
+	case securityv1alpha1.ActionGetResourceOAuth2Token:
+		name, ok := strings.CutPrefix(req.Resource, "CredentialProvider/")
+		if !ok || name == "" || name == "*" || strings.Contains(name, "/") {
+			return Decision{Reason: ReasonNoMatchingRule}, nil
+		}
+	default:
 		return Decision{Reason: ReasonUnknownAction}, nil
 	}
 
@@ -156,7 +165,7 @@ func (a *Authorizer) Authorize(ctx context.Context, req Request) (Decision, erro
 			continue
 		}
 
-		if permits(role.Spec.Rules, req.Action, req.Resource, kind, wildcardAllowed) {
+		if permits(role.Spec.Rules, req) {
 			return Decision{Allowed: true, Reason: ReasonAllowed}, nil
 		}
 	}
@@ -195,91 +204,23 @@ func (a *Authorizer) rolesBoundTo(bindings *securityv1alpha1.AgentRoleBindingLis
 	return names
 }
 
-// permits reports whether any rule covers the action on the resource.
-func permits(rules []securityv1alpha1.AgentRoleRule,
-	action, resource, kind string, wildcardAllowed bool) bool {
+// permits evaluates rules in an already bound role against a validated request.
+func permits(rules []securityv1alpha1.AgentRoleRule, req Request) bool {
 	for _, rule := range rules {
-		if !contains(rule.Actions, action) {
+		if !slices.Contains(rule.Actions, req.Action) {
 			continue
 		}
-		for _, allowed := range rule.Resources {
-			if resourceMatches(allowed, resource, kind, wildcardAllowed) {
+		switch req.Action {
+		case securityv1alpha1.ActionExchangePrincipalToken:
+			// The binding selects the AgentIdentity. Do not reinterpret an old
+			// named resource rule as a grant to all identities bound to this role.
+			if len(rule.Resources) == 1 && rule.Resources[0] == "*" {
 				return true
 			}
-		}
-	}
-	return false
-}
-
-// resourceMatches reports whether a rule's resource entry covers the requested
-// one, for the action's kind.
-//
-// The kind and wildcard checks are enforced here as well as at admission, and
-// deliberately so. §5.4 pins each action to one kind, and admission now rejects
-// a role that pairs them wrongly, but a role created before that constraint
-// existed is still in the cluster and still readable. Trusting admission alone
-// would mean such a role granting, for example, every CredentialProvider in the
-// namespace through a single "*". The same reasoning applies as to an
-// AgentIdentity carrying an empty authenticationRefs: admission closes the door
-// going forward, and the consumer still fails closed for what came before.
-func resourceMatches(allowed, requested, kind string, wildcardAllowed bool) bool {
-	// The requested resource must name the kind this action acts on, and this is
-	// checked before anything else because "*" is not compared against it. A
-	// wildcard entry means every resource of that one kind in the namespace, so
-	// without this a rule granting ExchangePrincipalToken on "*" would permit
-	// the action against a CredentialProvider, a Secret, a bare name or "*"
-	// itself. Admission rejects a role pairing an action with the wrong kind, so
-	// that would also make the evaluator broader than any role that can exist.
-	if !namesKind(requested, kind) {
-		return false
-	}
-	if allowed == "*" {
-		return wildcardAllowed
-	}
-	// A rule entry naming a different kind than the action acts on cannot match,
-	// however closely the name happens to line up.
-	if !strings.HasPrefix(allowed, kind+"/") {
-		return false
-	}
-	return allowed == requested
-}
-
-// namesKind reports whether resource is "<kind>/<name>" with a single concrete
-// name.
-//
-// The name must not be "*". Admission rejects a wildcard in the name position
-// in a role's resources, and a request carrying one is asking about every
-// resource at once rather than about a resource, which nothing should answer in
-// the affirmative.
-func namesKind(resource, kind string) bool {
-	name, found := strings.CutPrefix(resource, kind+"/")
-	if !found {
-		return false
-	}
-	return name != "" && name != "*" && !strings.Contains(name, "/")
-}
-
-// resourceKindFor returns the kind an action's resources must name, and whether
-// "*" is a legitimate entry for it.
-//
-// §5.4: ExchangePrincipalToken acts on an AgentIdentity or "*";
-// GetResourceOAuth2Token must name one CredentialProvider exactly, because a
-// wildcard would also grant every provider added later.
-func resourceKindFor(action string) (kind string, wildcardAllowed bool, known bool) {
-	switch action {
-	case securityv1alpha1.ActionExchangePrincipalToken:
-		return "AgentIdentity", true, true
-	case securityv1alpha1.ActionGetResourceOAuth2Token:
-		return "CredentialProvider", false, true
-	default:
-		return "", false, false
-	}
-}
-
-func contains(values []string, want string) bool {
-	for _, value := range values {
-		if value == want {
-			return true
+		case securityv1alpha1.ActionGetResourceOAuth2Token:
+			if slices.Contains(rule.Resources, req.Resource) {
+				return true
+			}
 		}
 	}
 	return false
@@ -298,7 +239,7 @@ func (r Request) validate() error {
 		return errors.New("authorization: agent identity must not be empty")
 	case r.Action == "":
 		return errors.New("authorization: action must not be empty")
-	case r.Resource == "":
+	case r.Action == securityv1alpha1.ActionGetResourceOAuth2Token && r.Resource == "":
 		return errors.New("authorization: resource must not be empty")
 	}
 	return nil

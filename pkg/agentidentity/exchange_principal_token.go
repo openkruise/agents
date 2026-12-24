@@ -142,7 +142,7 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 	binding := jwtissuer.AgentBinding{Namespace: namespace, AgentIdentityName: agentIdentityName, SandboxUID: sandboxUID}
 
 	var body identityapi.ExchangePrincipalTokenRequest
-	if err := decodeJSONRequest(w, r, maxExchangeRequestBodySize, map[string]any{"id_token": &body.IDToken}); err != nil {
+	if err := decodeJSONRequest(w, r, maxExchangeRequestBodySize, map[string]any{"userToken": &body.IDToken}); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeError(w, http.StatusBadRequest, "request body too large")
@@ -152,17 +152,7 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 		return
 	}
 	if body.IDToken == "" {
-		writeError(w, http.StatusBadRequest, "id_token is required")
-		return
-	}
-
-	if _, err := validateActiveWorkload(ctx, h.reader, binding); err != nil {
-		if errors.Is(err, errInactiveWorkload) {
-			writePrincipalTokenUnauthorized(w, "sandbox identity is no longer active")
-		} else {
-			klog.ErrorS(err, "ExchangePrincipalToken: could not read workload", "requestID", requestID)
-			writeError(w, http.StatusInternalServerError, "internal error")
-		}
+		writeError(w, http.StatusBadRequest, "userToken is required")
 		return
 	}
 
@@ -191,7 +181,6 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 		Namespace:     namespace,
 		AgentIdentity: agentIdentityName,
 		Action:        securityv1alpha1.ActionExchangePrincipalToken,
-		Resource:      "AgentIdentity/" + agentIdentityName,
 	})
 	if err != nil {
 		klog.ErrorS(err, "ExchangePrincipalToken: authorization check failed",

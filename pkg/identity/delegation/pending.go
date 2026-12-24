@@ -56,7 +56,7 @@ func (s *SecretSessionStore) AcquirePending(ctx context.Context, candidate Sessi
 		(!candidate.DirectCallback && (candidate.LaunchDigest == "" || candidate.LaunchURL == "")) ||
 		(candidate.DirectCallback && (candidate.LaunchDigest != "" || candidate.LaunchURL != "")) ||
 		candidate.AgentIdentityUID == "" || candidate.ProviderUID == "" || candidate.ProviderConfig == "" ||
-		candidate.PrincipalID == "" || candidate.SandboxUID == "" || candidate.SandboxName == "" ||
+		candidate.PrincipalID == "" || candidate.SandboxUID == "" ||
 		candidate.RedirectURI == "" || !candidate.ExpiresAt.After(now) {
 		return nil, fmt.Errorf("delegation: incomplete pending session")
 	}

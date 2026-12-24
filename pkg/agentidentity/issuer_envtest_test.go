@@ -223,7 +223,8 @@ func TestRoleReadinessFollowsDependencyWatches(t *testing.T) {
 
 	// A role edit produces status for its new generation without changing the binding spec.
 	require(t, c.Get(ctx, client.ObjectKeyFromObject(role), role))
-	role.Spec.Rules[0].Resources = []string{"AgentIdentity/" + id.Name}
+	role.Spec.Rules = append(role.Spec.Rules,
+		agentRoleRule(securityv1alpha1.ActionGetResourceOAuth2Token, "CredentialProvider/github-3lo"))
 	require(t, c.Update(ctx, role))
 	require(t, wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
 		current := &securityv1alpha1.AgentRole{}
@@ -415,12 +416,14 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 	if err := securityv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatalf("register the security scheme: %v", err)
 	}
-	if err := agentsv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("register the sandbox scheme: %v", err)
-	}
-
+	crds := filepath.Join("..", "..", "config", "crd", "bases")
 	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths: []string{
+			filepath.Join(crds, "security.agents.kruise.io_agentauthenticationconfigs.yaml"),
+			filepath.Join(crds, "security.agents.kruise.io_agentidentities.yaml"),
+			filepath.Join(crds, "security.agents.kruise.io_agentrolebindings.yaml"),
+			filepath.Join(crds, "security.agents.kruise.io_agentroles.yaml"),
+		},
 		ErrorIfCRDPathMissing: true,
 		Scheme:                scheme,
 	}
@@ -482,18 +485,6 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNamespace}}); err != nil {
 		t.Fatalf("create namespace: %v", err)
 	}
-	sandbox := exchangeTestSandbox()
-	sandbox.UID = ""
-	sandbox.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-		Containers: []corev1.Container{{Name: "agent", Image: "agent:latest"}},
-	}}
-	if err := c.Create(ctx, sandbox); err != nil {
-		t.Fatalf("create sandbox: %v", err)
-	}
-	sandbox.Status.Phase = agentsv1alpha1.SandboxRunning
-	if err := c.Status().Update(ctx, sandbox); err != nil {
-		t.Fatalf("mark the sandbox running: %v", err)
-	}
 	identityObj := readyIdentity(exchangeTestIdentity, "idp")
 	identityStatus := identityObj.Status
 	config := resolvedAuthConfig("idp", exchangeTestIDPIssuer, jwksServer.URL, exchangeTestAudience)
@@ -526,7 +517,7 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 		IssuedAt: jwt.NewNumericDate(now), NotBefore: jwt.NewNumericDate(now), Expiry: jwt.NewNumericDate(now.Add(time.Hour)),
 	})
 	rawAgentToken, _, err := issuer.IssueAgentToken(jwtissuer.AgentBinding{
-		Namespace: testNamespace, AgentIdentityName: exchangeTestIdentity, SandboxUID: string(sandbox.UID),
+		Namespace: testNamespace, AgentIdentityName: exchangeTestIdentity, SandboxUID: exchangeTestSandboxUID,
 	}, 0)
 	if err != nil {
 		t.Fatalf("issue agent token: %v", err)
@@ -580,11 +571,6 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 		t.Fatalf("delete the binding: %v", err)
 	}
 	awaitExchangeStatus(http.StatusForbidden)
-
-	if err := c.Delete(ctx, sandbox); err != nil {
-		t.Fatalf("delete the sandbox: %v", err)
-	}
-	awaitExchangeStatus(http.StatusUnauthorized)
 }
 
 // leaderGatedRunnable signals when it starts and needs the lease to do so.
