@@ -516,9 +516,12 @@ func (r *Reconciler) groupAllSandboxes(ctx context.Context, sbs *agentsv1alpha1.
 		return GroupedSandboxes{}, err
 	}
 	groups := GroupedSandboxes{}
+	controllerKey := GetControllerKey(sbs)
+	observed := make(map[string]struct{}, len(sandboxList.Items))
 	for i := range sandboxList.Items {
 		sbx := &sandboxList.Items[i]
-		scaleUpExpectation.ObserveScale(GetControllerKey(sbs), expectations.Create, sbx.Name)
+		observed[sbx.Name] = struct{}{}
+		scaleUpExpectation.ObserveScale(controllerKey, expectations.Create, sbx.Name)
 		debugLog := log.V(logs.DebugLogLevel).WithValues("sandbox", sbx.Name)
 		state, reason := utils.GetSandboxState(sbx)
 		switch state {
@@ -540,6 +543,27 @@ func (r *Reconciler) groupAllSandboxes(ctx context.Context, sbs *agentsv1alpha1.
 			return GroupedSandboxes{}, fmt.Errorf("cannot find state for sandbox %s", sbx.Name)
 		}
 		debugLog.Info("sandbox is grouped", "state", state, "reason", reason)
+	}
+	// A fast claim can remove ownership before the List observes a successful create.
+	for _, name := range scaleUpExpectation.GetExpectations(controllerKey)[expectations.Create].List() {
+		if _, exists := observed[name]; exists {
+			continue
+		}
+		var sbx agentsv1alpha1.Sandbox
+		if err := r.Get(ctx, client.ObjectKey{Namespace: sbs.Namespace, Name: name}, &sbx); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return GroupedSandboxes{}, fmt.Errorf("get expected Sandbox %s/%s: %w", sbs.Namespace, name, err)
+		}
+		if owner := metav1.GetControllerOfNoCopy(&sbx); owner == nil || owner.UID != sbs.UID {
+			scaleUpExpectation.ObserveScale(controllerKey, expectations.Create, name)
+		}
+	}
+	for _, name := range scaleDownExpectation.GetExpectations(controllerKey)[expectations.Delete].List() {
+		if _, exists := observed[name]; !exists {
+			scaleDownExpectation.ObserveScale(controllerKey, expectations.Delete, name)
+		}
 	}
 	log.Info("sandbox group done", "total", len(sandboxList.Items), "creating", len(groups.Creating),
 		"available", len(groups.Available), "used", len(groups.Used), "failed", len(groups.Dead))
