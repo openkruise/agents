@@ -39,6 +39,8 @@ import (
 )
 
 func TestLocalSessionServiceAdmissionAndAllocation(t *testing.T) {
+	const validToken = "3ee91251-8813-4ae7-9888-793c72638c52"
+	const otherToken = "e6980b5d-4484-43de-90ce-c49401b6b829"
 	for _, tt := range []struct {
 		name                                         string
 		sessionID                                    string
@@ -51,16 +53,23 @@ func TestLocalSessionServiceAdmissionAndAllocation(t *testing.T) {
 		noMembers, duplicateBindings                 bool
 		notReady                                     bool
 		wantReason                                   string
-		auth, rotateToken                            bool
+		auth, noToken, rotateToken, rotateAfterWrite bool
 		storedToken                                  string
 		memberToken                                  string
 		legacyPeer                                   bool
 	}{
-		{name: "service token missing", auth: true, port: 8080, status: 503, wantReason: "ServiceCredentialUnavailable"},
-		{name: "service token malformed", auth: true, storedToken: "not-a-uuid", port: 8080, status: 503, wantReason: "ServiceCredentialUnavailable"},
-		{name: "token changed before binding", auth: true, storedToken: "3ee91251-8813-4ae7-9888-793c72638c52", rotateToken: true, port: 8080, status: 401, wantReason: "Unauthorized"},
-		{name: "wrong token before creation", auth: true, storedToken: "e6980b5d-4484-43de-90ce-c49401b6b829", port: 8080, status: 401, wantReason: "Unauthorized"},
-		{name: "port checked before token", auth: true, port: 8081, status: 403},
+		{name: "service token missing", auth: true, port: 8080, status: 401, wantReason: "Unauthorized"},
+		{name: "service token malformed", auth: true, storedToken: "not-a-uuid", port: 8080, status: 401, wantReason: "Unauthorized"},
+		{name: "token changed before binding", auth: true, storedToken: validToken, rotateToken: true, port: 8080, status: 401, wantReason: "Unauthorized"},
+		{name: "wrong token before creation", auth: true, storedToken: otherToken, port: 8080, status: 401, wantReason: "Unauthorized"},
+		{name: "unknown service with auth", auth: true, missing: true, port: 8080, status: 401, wantReason: "Unauthorized"},
+		{name: "deleting service with auth", auth: true, deleting: true, storedToken: validToken, port: 8080, status: 401, wantReason: "Unauthorized"},
+		{name: "cache failure with auth", auth: true, unavailable: true, port: 8080, status: 503, wantReason: "SessionManagerUnavailable"},
+		{name: "denied port without token", auth: true, noToken: true, storedToken: validToken, port: 8081, status: 401, wantReason: "Unauthorized"},
+		{name: "denied port with wrong token", auth: true, storedToken: otherToken, port: 8081, status: 401, wantReason: "Unauthorized"},
+		{name: "denied port after authentication", auth: true, storedToken: validToken, port: 8081, status: 403, wantReason: "PortNotAllowed"},
+		{name: "rotation after write with auth", auth: true, storedToken: validToken, memberToken: "member-token", rotateAfterWrite: true, port: 8080, status: 503, wantBinding: true},
+		{name: "rotation after write without auth", storedToken: validToken, rotateAfterWrite: true, port: 8080, wantBinding: true},
 		{name: "canceled", canceled: true, port: 8080, status: 503},
 		{name: "random identity unavailable", entropyFailure: true, port: 8080, status: 503},
 		{name: "duplicate bindings", sessionID: "Ab_9012345678901234567", seed: true, duplicateBindings: true, port: 8080, status: 503, wantBinding: true, wantReason: "SessionBindingConflict"},
@@ -83,10 +92,10 @@ func TestLocalSessionServiceAdmissionAndAllocation(t *testing.T) {
 		{name: "port removed after binding write", port: 8080, status: 503, changePortAfterWrite: true, wantBinding: true},
 		{name: "port denied", port: 9090, status: 403},
 		{name: "invalid member IP", port: 8080, status: 503, invalidRoute: true, wantBinding: true},
-		{name: "invalid authenticated member IP", auth: true, storedToken: "3ee91251-8813-4ae7-9888-793c72638c52", memberToken: "member-token", port: 8080, status: 502, invalidRoute: true, wantReason: "NoHealthySandbox"},
-		{name: "no member token leaves no binding", auth: true, storedToken: "3ee91251-8813-4ae7-9888-793c72638c52", port: 8080, status: 502, wantReason: "NoHealthySandbox"},
-		{name: "service token cannot be the member token", auth: true, storedToken: "3ee91251-8813-4ae7-9888-793c72638c52", memberToken: "3ee91251-8813-4ae7-9888-793c72638c52", port: 8080, status: 502, wantReason: "NoHealthySandbox"},
-		{name: "skip legacy member on rollout", auth: true, storedToken: "3ee91251-8813-4ae7-9888-793c72638c52", memberToken: "member-token", legacyPeer: true, port: 8080, wantBinding: true},
+		{name: "invalid authenticated member IP", auth: true, storedToken: validToken, memberToken: "member-token", port: 8080, status: 502, invalidRoute: true, wantReason: "NoHealthySandbox"},
+		{name: "no member token leaves no binding", auth: true, storedToken: validToken, port: 8080, status: 502, wantReason: "NoHealthySandbox"},
+		{name: "service token cannot be the member token", auth: true, storedToken: validToken, memberToken: validToken, port: 8080, status: 502, wantReason: "NoHealthySandbox"},
+		{name: "skip legacy member on rollout", auth: true, storedToken: validToken, memberToken: "member-token", legacyPeer: true, port: 8080, wantBinding: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()
@@ -155,12 +164,16 @@ func TestLocalSessionServiceAdmissionAndAllocation(t *testing.T) {
 					if tt.unknownWrite {
 						return context.DeadlineExceeded
 					}
-					if tt.changePortAfterWrite {
+					if tt.changePortAfterWrite || tt.rotateAfterWrite {
 						var updated agents.SessionService
 						if err := c.Get(ctx, client.ObjectKeyFromObject(parent), &updated); err != nil {
 							return err
 						}
-						updated.Spec.Ports = []int32{9090}
+						if tt.rotateAfterWrite {
+							updated.Annotations[sessionbinding.AccessTokenAnnotation] = otherToken
+						} else {
+							updated.Spec.Ports = []int32{9090}
+						}
 						return c.Update(ctx, &updated)
 					}
 					return nil
@@ -176,7 +189,7 @@ func TestLocalSessionServiceAdmissionAndAllocation(t *testing.T) {
 							return err
 						}
 						if tt.rotateToken {
-							updated.Annotations[sessionbinding.AccessTokenAnnotation] = "e6980b5d-4484-43de-90ce-c49401b6b829"
+							updated.Annotations[sessionbinding.AccessTokenAnnotation] = otherToken
 						} else if tt.changeLimit {
 							limit := int32(10)
 							updated.Spec.SessionPolicy.MaxSessionsPerSandbox = &limit
@@ -206,9 +219,13 @@ func TestLocalSessionServiceAdmissionAndAllocation(t *testing.T) {
 			if tt.canceled {
 				cancel()
 			}
+			token := validToken
+			if tt.noToken {
+				token = ""
+			}
 			route, err := service.ResolveRoute(ctx, Request{
 				UID: string(parent.UID), SessionID: tt.sessionID, Port: tt.port,
-				EnableAuth: tt.auth, AccessToken: "3ee91251-8813-4ae7-9888-793c72638c52",
+				EnableAuth: tt.auth, AccessToken: token,
 			})
 			if tt.status == 0 {
 				require.NoError(t, err)

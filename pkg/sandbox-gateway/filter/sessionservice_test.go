@@ -127,13 +127,14 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 		{name: "duplicate", supplied: known, present: true, duplicate: true, status: 400},
 		{name: "unknown cookie clears", cookies: []string{"kruise-agent-session-id=" + known}, status: 404, clearCookie: true},
 		{name: "unknown header preserves cookie", supplied: known, present: true, cookies: []string{"kruise-agent-session-id=" + known}, status: 404},
-		{name: "missing parent preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, missingParent: true, status: 404},
+		{name: "missing parent preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, missingParent: true, status: 401},
 		{name: "unavailable preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, unavailable: true, status: 503},
 		{name: "bound not ready preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, notReady: true, status: 502},
 		{name: "new session has no healthy member", notReady: true, status: 502},
 		{name: "missing runtime member preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "missing", status: 502},
 		{name: "replaced runtime member preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "replaced", status: 502},
 		{name: "runtime member read failure preserves cookie", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "failed", status: 503},
+		{name: "runtime credential changes after admission", supplied: known, present: true, seed: true, memberRead: "parent rotated", status: 503},
 		{name: "runtime credential parent disappears", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "parent missing", status: 404},
 		{name: "runtime credential parent read fails", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "parent failed", status: 503},
 		{name: "runtime credential parent is replaced", cookies: []string{"kruise-agent-session-id=" + known}, seed: true, memberRead: "parent replaced", status: 404},
@@ -196,6 +197,8 @@ func TestSessionServiceAsyncRouteAndResponse(t *testing.T) {
 						parentReads++
 						if parentReads == 2 { // The first keyed read is the allocation snapshot.
 							switch tt.memberRead {
+							case "parent rotated":
+								parent.Annotations[sessionbinding.AccessTokenAnnotation] = "70cfff2d-0360-467f-9f3c-e9f88be4a922"
 							case "parent missing":
 								return apierrors.NewNotFound(agents.GroupVersion.WithResource("sessionservices").GroupResource(), key.Name)
 							case "parent failed":
@@ -421,20 +424,29 @@ func TestSessionServiceForwardedAccessToken(t *testing.T) {
 		wantSet bool
 		missing bool
 		legacy  bool
+		rotate  bool
 	}{
 		{name: "business port keeps caller token", port: 8080, want: callerToken, wantSet: true},
+		{name: "runtime ignores service token rotation without auth", port: 49983, rotate: true, want: "runtime-secret", wantSet: true},
 		{name: "runtime replaces caller token", port: 49983, want: "runtime-secret", wantSet: true},
 		{name: "runtime without a credential drops caller token", port: 49983, missing: true},
 		{name: "runtime retains legacy envd fallback without auth", port: 49983, legacy: true, want: "legacy-envd-token", wantSet: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			hooks := interceptor.Funcs{}
-			if tt.missing || tt.legacy {
+			if tt.rotate || tt.missing || tt.legacy {
+				parentReads := 0
 				hooks.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if err := c.Get(ctx, key, obj, opts...); err != nil {
 						return err
 					}
-					if box, ok := obj.(*agents.Sandbox); ok {
+					if parent, ok := obj.(*agents.SessionService); ok && tt.rotate {
+						parentReads++
+						if parentReads == 2 {
+							parent.Annotations[sessionbinding.AccessTokenAnnotation] = "70cfff2d-0360-467f-9f3c-e9f88be4a922"
+						}
+					}
+					if box, ok := obj.(*agents.Sandbox); ok && (tt.missing || tt.legacy) {
 						delete(box.Annotations, agents.AnnotationRuntimeAccessToken)
 						if tt.legacy {
 							box.Annotations[agents.AnnotationEnvdAccessToken] = "legacy-envd-token"

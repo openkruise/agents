@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/google/uuid"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -114,13 +113,18 @@ func servingValue(parent *agents.SessionService) session.SessionService {
 		maxSessions = int(*limit)
 	}
 	value := session.SessionService{
-		Namespace: parent.Namespace, Name: parent.Name, UID: string(parent.UID), Version: parent.ResourceVersion,
-		Ports: append([]int32(nil), parent.Spec.Ports...), Deleting: !parent.DeletionTimestamp.IsZero(),
-		Affinity: parent.Spec.SessionPolicy.Affinity, MaxSessions: maxSessions,
+		Namespace:           parent.Namespace,
+		Name:                parent.Name,
+		UID:                 string(parent.UID),
+		Version:             parent.ResourceVersion,
+		Ports:               append([]int32(nil), parent.Spec.Ports...),
+		Deleting:            !parent.DeletionTimestamp.IsZero(),
+		Affinity:            parent.Spec.SessionPolicy.Affinity,
+		MaxSessions:         maxSessions,
 		ExpireAfterCreation: parent.Spec.SessionPolicy.ExpireAfterCreation,
 	}
 	token := parent.Annotations[sessionbinding.AccessTokenAnnotation]
-	if len(token) == 36 && uuid.Validate(token) == nil {
+	if sessionbinding.ValidAccessToken(token) {
 		value.AccessTokenHash = sha256.Sum256([]byte(token))
 	}
 	return value
@@ -166,7 +170,7 @@ func (s *Store) GetMemberRuntimeToken(ctx context.Context, parent session.Sessio
 	if current.UID != parent.UID {
 		return "", session.ErrSessionServiceNotFound
 	}
-	if current.Deleting || current.AccessTokenHash != parent.AccessTokenHash {
+	if current.Deleting || (!allowLegacyEnvd && current.AccessTokenHash != parent.AccessTokenHash) {
 		return "", session.ErrSessionServiceUnavailable
 	}
 	var box agents.Sandbox

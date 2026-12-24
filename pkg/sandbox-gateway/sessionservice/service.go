@@ -40,6 +40,7 @@ import (
 	"github.com/openkruise/agents/pkg/sessionservice/allocator"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/logs"
 )
 
 const SessionHeader = "x-kruise-agent-session-id"
@@ -182,18 +183,9 @@ func (s *Service) ResolveRoute(ctx context.Context, req Request) (Result, error)
 		if err := ctx.Err(); err != nil {
 			return Result{}, ErrSessionManagerUnavailable
 		}
-		parent, err := s.resolveSessionService(ctx, resources.servingStore, req.UID, req.Port)
+		parent, err := resolveSessionService(ctx, resources.servingStore, req)
 		if err != nil {
 			return Result{}, err
-		}
-		if req.EnableAuth {
-			if parent.AccessTokenHash == [sha256.Size]byte{} {
-				return Result{}, ErrServiceCredentialUnavailable
-			}
-			digest := sha256.Sum256([]byte(req.AccessToken))
-			if subtle.ConstantTimeCompare(digest[:], parent.AccessTokenHash[:]) != 1 {
-				return Result{}, ErrUnauthorized
-			}
 		}
 		if !req.ValidSession() {
 			return Result{}, ErrInvalidSessionID
@@ -244,17 +236,40 @@ func (s *Service) ResolveRoute(ctx context.Context, req Request) (Result, error)
 	}
 }
 
-// resolveSessionService checks the parent and its exposed ports before allocation.
-func (s *Service) resolveSessionService(ctx context.Context, store session.Store, uid string, port int) (session.SessionService, error) {
-	parent, err := store.GetSessionServiceByUID(ctx, uid)
+// resolveSessionService authenticates before disclosing the service's ports.
+// Keep a failed cache lookup distinguishable from a confirmed missing UID.
+func resolveSessionService(ctx context.Context, store session.Store, req Request) (session.SessionService, error) {
+	parent, err := store.GetSessionServiceByUID(ctx, req.UID)
 	if err != nil {
+		if req.EnableAuth && errors.Is(err, session.ErrSessionServiceNotFound) {
+			return session.SessionService{}, ErrUnauthorized
+		}
 		return session.SessionService{}, mapAllocationError(err)
 	}
-	if parent.Deleting {
-		return session.SessionService{}, ErrSessionManagerUnavailable
+	if req.EnableAuth {
+		if parent.Deleting {
+			return session.SessionService{}, ErrUnauthorized
+		}
+		log := klog.FromContext(ctx).WithValues("namespace", parent.Namespace, "sessionService", parent.Name, "port", req.Port)
+		if parent.AccessTokenHash == [sha256.Size]byte{} {
+			log.Error(nil, "SessionService access token is missing or malformed")
+			return session.SessionService{}, ErrUnauthorized
+		}
+		digest := sha256.Sum256([]byte(req.AccessToken))
+		if subtle.ConstantTimeCompare(digest[:], parent.AccessTokenHash[:]) != 1 {
+			log.V(logs.DebugLogLevel).Info("SessionService access token mismatch")
+			return session.SessionService{}, ErrUnauthorized
+		}
+	} else {
+		if parent.Deleting {
+			return session.SessionService{}, ErrSessionManagerUnavailable
+		}
+		// No service credential participated in admission. Issuance and rotation
+		// must not invalidate this request while the allocator confirms a write.
+		parent.AccessTokenHash = [sha256.Size]byte{}
 	}
 	for _, p := range parent.Ports {
-		if int(p) == port {
+		if int(p) == req.Port {
 			return parent, nil
 		}
 	}
