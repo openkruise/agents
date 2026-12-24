@@ -1198,9 +1198,7 @@ func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
 	}
 }
 
-func TestCommonControl_EnsureClaimClaiming_ClaimedGreaterThanZero(t *testing.T) {
-	// This test covers the `if claimed > 0` branch in EnsureClaimClaiming,
-	// ensuring sandboxset.IncSandboxesClaimedTotal is invoked.
+func newClaimablePool() (*agentsv1alpha1.SandboxClaim, *agentsv1alpha1.SandboxSet, *agentsv1alpha1.Sandbox) {
 	sbsName := "claimable-template"
 	sbsUID := types.UID("sbs-uid-claimable")
 	claimUID := types.UID("claim-uid-claimable")
@@ -1267,6 +1265,69 @@ func TestCommonControl_EnsureClaimClaiming_ClaimedGreaterThanZero(t *testing.T) 
 		},
 	}
 
+	return claim, sandboxSet, availableSandbox
+}
+
+func TestCommonControl_EnsureClaimClaiming_WarmPoolConflict(t *testing.T) {
+	conflict := apierrors.NewConflict(agentsv1alpha1.Resource("sandboxes"), "warm", fmt.Errorf("modified"))
+	for _, tt := range []struct {
+		name        string
+		writeErr    error
+		failures    int
+		wantUpdates int
+		wantClaimed int32
+		wantRequeue RequeueStrategy
+	}{
+		{"repick through the tenth attempt", conflict, 9, 10, 1, RequeueImmediately()},
+		{"stop after ten conflicts", conflict, 10, 10, 0, RequeueAfter(ClaimRetryInterval)},
+		{"unknown write outcome", apierrors.NewTimeoutError("unknown", 0), 1, 1, 0, RequeueAfter(ClaimRetryInterval)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				claim, set, ready := newClaimablePool()
+				candidate := func(i int) *agentsv1alpha1.Sandbox {
+					sbx := ready.DeepCopy()
+					sbx.Name = fmt.Sprintf("warm-%d", i)
+					sbx.UID = types.UID(sbx.Name)
+					t.Cleanup(func() { expectations.ResourceVersionExpectationDelete(sbx) })
+					return sbx
+				}
+				pool, fc, err := cachetest.NewTestCache(t, claim, set, candidate(0))
+				require.NoError(t, err)
+				updates := 0
+				intercepted := cachetest.InterceptClient(pool, interceptor.Funcs{
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						assert.Equal(t, fmt.Sprintf("warm-%d", updates), obj.GetName())
+						updates++
+						if updates <= tt.failures {
+							// Only a fresh pool lookup can see the next ready sandbox.
+							next := candidate(updates)
+							assert.NoError(t, c.Create(ctx, next))
+							next.Status = ready.Status
+							assert.NoError(t, c.Status().Update(ctx, next))
+							return tt.writeErr
+						}
+						return c.Update(ctx, obj, opts...)
+					},
+				})
+				control := NewCommonControl(fc, record.NewFakeRecorder(10), intercepted, nil)
+				status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
+				start := time.Now()
+				strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: set, NewStatus: status})
+				require.NoError(t, err)
+				assert.Zero(t, time.Since(start), "a warm lock conflict must not delay the next pick")
+				assert.Equal(t, tt.wantUpdates, updates)
+				assert.Equal(t, tt.wantClaimed, status.ClaimedReplicas)
+				assert.Equal(t, tt.wantRequeue, strategy)
+			})
+		})
+	}
+}
+
+func TestCommonControl_EnsureClaimClaiming_ClaimedGreaterThanZero(t *testing.T) {
+	// This test covers the `if claimed > 0` branch in EnsureClaimClaiming,
+	// ensuring sandboxset.IncSandboxesClaimedTotal is invoked.
+	claim, sandboxSet, availableSandbox := newClaimablePool()
 	cache, fakeClient, err := cachetest.NewTestCache(t, claim, sandboxSet, availableSandbox)
 	require.NoError(t, err, "Failed to create cache")
 

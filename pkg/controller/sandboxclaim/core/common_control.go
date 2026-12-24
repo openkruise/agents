@@ -336,22 +336,28 @@ func (c *commonControl) claimSandboxes(ctx context.Context, claim *agentsv1alpha
 	limiter := rate.NewLimiter(rate.Inf, batchSize)
 	// Attempt to claim sandboxes concurrently using DoItSlowly
 	claimedCount, err := utils.DoItSlowly(batchSize, InitialClaimBatchSize, func() error {
-		// Pass nil for rand so the engine uses global rand (concurrent-safe).
-		sbx, claimMetrics, claimErr := claimengine.TryClaimSandbox(ctx, opts, &c.pickCache, c.cache, claimLockChannel, limiter)
-		// Claim results exist as soon as an instance was bound, so record them on the
-		// failure path too: a post-binding failure is a claim outcome, not a no-op.
-		recordSandboxClaims(claimMetrics.ClaimResults)
-		if claimErr != nil {
+		// Repick within this replica's worker. Exhausted attempts follow the
+		// normal batch requeue policy, even when ClaimTimeout is unset.
+		for attempt := 1; ; attempt++ {
+			sbx, claimMetrics, claimErr := claimengine.TryClaimSandbox(ctx, opts, &c.pickCache, c.cache, claimLockChannel, limiter)
+			// Record bound instances even when post-processing failed.
+			recordSandboxClaims(claimMetrics.ClaimResults)
+			if claimErr == nil {
+				log.Info("Successfully claimed sandbox",
+					"sandbox", sbx.GetName(),
+					"totalCost", claimMetrics.Total,
+					"pickAndLock", claimMetrics.PickAndLock,
+					"initRuntime", claimMetrics.InitRuntime)
+				return nil
+			}
+			var retry claimengine.RetriableError
+			if attempt < claimengine.DefaultMaxClaimAttempts && ctx.Err() == nil &&
+				errors.As(claimErr, &retry) && retry.WarmPoolConflict {
+				continue
+			}
 			log.Error(claimErr, "Failed to claim sandbox")
 			return claimErr
 		}
-
-		log.Info("Successfully claimed sandbox",
-			"sandbox", sbx.GetName(),
-			"totalCost", claimMetrics.Total,
-			"pickAndLock", claimMetrics.PickAndLock,
-			"initRuntime", claimMetrics.InitRuntime)
-		return nil
 	})
 
 	if claimedCount > 0 {

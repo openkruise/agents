@@ -395,7 +395,11 @@ func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opt
 		return ClassifyCreateError(err, "failed to lock sandbox via create")
 	}
 	if conflict {
-		return RetriableError{Message: fmt.Sprintf("failed to lock sandbox: %s", err), cause: err}
+		return RetriableError{
+			Message:          fmt.Sprintf("failed to lock sandbox: %s", err),
+			cause:            err,
+			WarmPoolConflict: lockType == LockTypeUpdate,
+		}
 	}
 	// Non-conflict update errors: keep raw (already stops retry loop)
 	return err
@@ -664,9 +668,9 @@ func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.M
 		return nil, "", NoAvailableError(template, "no stock")
 	}
 
-	// Get the SandboxSet's current update revision to prefer matching sandboxes.
+	// Revision only affects ordering, so don't wait for it on the claim path.
 	var updateRevision string
-	if sbs, sErr := cache.PickSandboxSet(ctx, infracache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: template}); sErr == nil && sbs != nil {
+	if sbs, sErr := cache.PickSandboxSet(ctx, infracache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: template, NoWait: true}); sErr == nil && sbs != nil {
 		updateRevision = sbs.Status.UpdateRevision
 	}
 
