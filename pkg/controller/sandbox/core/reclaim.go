@@ -44,8 +44,6 @@ import (
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
 )
 
-const reclaimPodReadyTimeout = 15 * time.Second
-
 // ReclaimControl adopts a warm Pod from the Sandbox's original SandboxSet.
 // The donor Pod keeps its name, so consumers resolve it through PodNameFor.
 type ReclaimControl struct {
@@ -332,9 +330,6 @@ func (r *ReclaimControl) recordAdoptionBinding(receiver *agentsv1alpha1.Sandbox,
 		reason = agentsv1alpha1.SandboxResumeReasonReclaimDrift
 		message = fmt.Sprintf("adopted pod %s from a different pool revision", pod.Name)
 	}
-	// Start the readiness window with this binding. SetSandboxCondition
-	// otherwise keeps the timestamp of an earlier Resumed=False attempt.
-	utils.RemoveSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed))
 	setReclaimResumeCondition(status, reason, message)
 	r.recorder.Eventf(receiver, corev1.EventTypeNormal, reason, "%s", message)
 }
@@ -354,22 +349,8 @@ func (r *ReclaimControl) checkAdoptedPodForResume(ctx context.Context, args Ensu
 	if canceled, err := r.cancelIncompatibleTransfer(ctx, args, pod); err != nil || canceled {
 		return false, err
 	}
-	if deadline := ReclaimReadyDeadline(pod, resumed); !deadline.IsZero() {
-		if !time.Now().Before(deadline) {
-			r.fallbackToColdStart(args, fmt.Sprintf("adopted Pod %s was not ready within %s of binding", pod.Name, reclaimPodReadyTimeout))
-		}
-		return false, nil
-	}
-	return true, nil
-}
-
-// ReclaimReadyDeadline returns the persisted binding's deadline only while
-// the adopted Pod is waiting for readiness. A ready Pod always wins.
-func ReclaimReadyDeadline(pod *corev1.Pod, resumed *metav1.Condition) time.Time {
-	if !isReclaimAdoptionCondition(resumed) || resumed.Status != metav1.ConditionFalse || pod == nil || podIsReady(pod) {
-		return time.Time{}
-	}
-	return resumed.LastTransitionTime.Add(reclaimPodReadyTimeout)
+	// The Pod event handler wakes the receiver when readiness changes.
+	return podIsReady(pod), nil
 }
 
 func (r *ReclaimControl) removeAdoptedPod(ctx context.Context, receiver *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
