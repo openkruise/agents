@@ -926,14 +926,13 @@ func reconcileAndRead(t *testing.T, ctx context.Context, r *SandboxReconciler, b
 
 func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 	for _, tt := range []struct {
-		name                             string
-		prefix                           string
-		cacheMiss, failBinding, oldOwner bool
+		name                   string
+		prefix                 string
+		cacheMiss, failBinding bool
 	}{
 		{name: "use Sandbox prefix", prefix: "cold-pool-"},
 		{name: "default conflict not yet in cache", cacheMiss: true},
 		{name: "recover generated Pod after binding write fails", prefix: "cold-pool-", failBinding: true},
-		{name: "previous generation waits for GC", oldOwner: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -941,10 +940,10 @@ func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 			box.GenerateName, box.Spec.Template = tt.prefix, reclaimTestTemplate()
 			recipient := reclaimTestSandbox("recipient")
 			other := reclaimTestPod(recipient, box.Name)
-			if tt.oldOwner {
-				other.OwnerReferences[0].Name = box.Name
-				other.Status.Phase = corev1.PodRunning
-			}
+			// The controller reference can follow a non-controller owner.
+			other.OwnerReferences = append([]metav1.OwnerReference{
+				{APIVersion: "v1", Kind: "Node", Name: "worker", UID: "node-uid"},
+			}, other.OwnerReferences...)
 			key := client.ObjectKeyFromObject(box)
 			req := ctrl.Request{NamespacedName: key}
 			funcs := interceptor.Funcs{}
@@ -997,16 +996,60 @@ func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 				require.NoError(t, r.Get(ctx, key, other))
 				require.Equal(t, recipient.UID, metav1.GetControllerOf(other).UID)
 			}
-			if tt.oldOwner {
-				require.Empty(t, created)
-				require.Empty(t, box.Status.PodInfo.Name)
-				return
-			}
 			require.NotEmpty(t, created)
 			require.Equal(t, created, box.Status.PodInfo.Name)
 			require.EqualValues(t, "generated-uid", box.Status.PodInfo.PodUID)
 			require.Zero(t, reconcileAndRead(t, ctx, r, box).RequeueAfter)
 			require.Empty(t, core.ScaleExpectation.GetExpectations(utils.GetControllerKey(box)))
+		})
+	}
+
+	recipient := reclaimTestSandbox("recipient")
+	for _, tt := range []struct {
+		name      string
+		owner     *metav1.OwnerReference
+		waitForGC bool
+	}{
+		{name: "previous generation", owner: metav1.NewControllerRef(reclaimTestSandbox("cold-start"), agentsv1alpha1.SandboxControllerKind), waitForGC: true},
+		{name: "ownerless Pod"},
+		{name: "another API group", owner: metav1.NewControllerRef(recipient, schema.GroupVersionKind{Group: "other.io", Version: "v1", Kind: "Sandbox"})},
+		{name: "another controller", owner: metav1.NewControllerRef(recipient, schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "ReplicaSet"})},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			box := reclaimTestSandbox("cold-start")
+			box.UID, box.Spec.Template = "current-uid", reclaimTestTemplate()
+			box.Spec.ShutdownTime = ptr.To(metav1.NewTime(time.Now().Add(2 * time.Minute)))
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: box.Namespace, Name: box.Name, UID: "occupied"}}
+			pod.Status.Phase = corev1.PodRunning
+			if tt.owner != nil {
+				pod.OwnerReferences = []metav1.OwnerReference{*tt.owner}
+			}
+			r := newReclaimReconciler(t, box, interceptor.Funcs{}, pod, recipient.DeepCopy())
+			before := time.Now()
+			result := reconcileAndRead(t, ctx, r, box)
+			require.Equal(t, agentsv1alpha1.SandboxPending, box.Status.Phase)
+			require.Empty(t, box.Status.PodInfo.Name)
+			if tt.waitForGC {
+				require.LessOrEqual(t, result.RequeueAfter, box.Spec.ShutdownTime.Sub(before))
+				require.GreaterOrEqual(t, result.RequeueAfter, time.Until(box.Spec.ShutdownTime.Time))
+			} else {
+				require.Equal(t, time.Second, result.RequeueAfter)
+			}
+
+			// Both timers must still fire while the name is occupied.
+			box.Spec.PauseTime = ptr.To(metav1.NewTime(time.Now().Add(-time.Minute)))
+			require.NoError(t, r.Update(ctx, box))
+			reconcileAndRead(t, ctx, r, box)
+			require.True(t, box.Spec.Paused)
+			box.Spec.ShutdownTime = box.Spec.PauseTime
+			require.NoError(t, r.Update(ctx, box))
+			key := client.ObjectKeyFromObject(box)
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			require.True(t, apierrors.IsNotFound(r.Get(ctx, key, box)))
+			require.NoError(t, r.Get(ctx, key, pod))
+			require.EqualValues(t, "occupied", pod.UID)
 		})
 	}
 }
@@ -1122,6 +1165,9 @@ func TestReclaimTerminationDeletesTransferredPodBeforeStatusWrite(t *testing.T) 
 	require.NoError(t, reconciler.Get(t.Context(), req.NamespacedName, &retained))
 	require.NotEmpty(t, retained.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
 	require.Contains(t, retained.Finalizers, core.SandboxFinalizer)
+	// Clearing the template must not bypass cleanup of an interrupted transfer.
+	retained.Spec.Template = nil
+	require.NoError(t, reconciler.Update(t.Context(), &retained))
 	failDelete = false
 
 	for range 2 {
@@ -1168,6 +1214,7 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 		name                  string
 		marked                bool
 		failAt                int
+		failRetirement        bool
 		cancelAfterBinding    bool
 		pauseDuringBinding    bool
 		pvcDuringConfirmation bool
@@ -1178,6 +1225,7 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 		{name: "add PVC before resume confirmation", pvcDuringConfirmation: true},
 		{name: "retry binding", failAt: 1},
 		{name: "retry binding after saved marker", marked: true, failAt: 1},
+		{name: "retry donor cleanup after binding", failRetirement: true},
 		{name: "retry resume confirmation", failAt: 2},
 		{name: "retry ready", failAt: 3},
 	} {
@@ -1247,6 +1295,14 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 						cancel()
 					}
 					return nil
+				}
+			}
+			if tt.failRetirement {
+				funcs.Delete = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if first && obj.GetUID() == donor.UID {
+						return fmt.Errorf("donor cleanup failed")
+					}
+					return c.Delete(ctx, obj, opts...)
 				}
 			}
 			// The two informers can observe the transfer in either order.
@@ -1321,8 +1377,13 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 					require.Zero(t, box.Status.ReclaimCount)
 				}
 				return
-			case tt.failAt > 0:
-				require.ErrorContains(t, err, "status write failed")
+			case tt.failAt > 0, tt.failRetirement:
+				if tt.failRetirement {
+					require.ErrorContains(t, err, "donor cleanup failed")
+					require.NotEmpty(t, writes[0].Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+				} else {
+					require.ErrorContains(t, err, "status write failed")
+				}
 				if tt.failAt == 1 {
 					require.Equal(t, []string{"Locked Reclaim donor", "Transferred Reclaim Pod ownership"}, steps)
 					require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(donor), donor))
@@ -1343,8 +1404,8 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 				for step := range 3 {
 					podReads = 0
 					reconcileAndRead(t, ctx, r, box)
-					if tt.failAt == 1 && step == 0 {
-						require.Equal(t, 1, podReads, "reuse the marker Pod checked at the gate")
+					if (tt.failAt == 1 || tt.failRetirement) && step == 0 {
+						require.Equal(t, 1, podReads, "reuse the Pod checked at the gate")
 					}
 					if sandboxobservation.Ready(box) {
 						break
@@ -1383,7 +1444,7 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 				require.Equal(t, "alpha", meta.Labels["team"])
 				require.Equal(t, "from-claim", meta.Annotations["note"])
 			}
-			if tt.failAt == 0 {
+			if tt.failAt == 0 && !tt.failRetirement {
 				// A pause can arrive as soon as Ready is published, before the owner change is visible.
 				box.Spec.Paused = true
 				require.NoError(t, r.Update(ctx, box))
@@ -7264,6 +7325,7 @@ func TestReconcile_SandboxLifecycle_ClearSpecThenDelete(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:       sbxName,
 				Namespace:  ns,
+				UID:        "clear-template-uid",
 				Generation: 1,
 			},
 			Spec: agentsv1alpha1.SandboxSpec{
@@ -7307,6 +7369,7 @@ func TestReconcile_SandboxLifecycle_ClearSpecThenDelete(t *testing.T) {
 		}
 
 		sandbox.Spec.Template = nil
+		sandbox.Finalizers = []string{core.SandboxFinalizer}
 		if err := fakeClient.Update(ctx, sandbox); err != nil {
 			t.Fatalf("Failed to update sandbox: %v", err)
 		}
@@ -7344,8 +7407,16 @@ func TestReconcile_SandboxLifecycle_ClearSpecThenDelete(t *testing.T) {
 			t.Fatalf("Failed to delete sandbox: %v", err)
 		}
 
-		// Trigger reconcile to handle deletion
+		// Cleanup without a template or a pending transfer must not wait for a stale cache.
+		newer := sandbox.DeepCopy()
+		newer.ResourceVersion = "999999"
+		core.ResourceVersionExpectations.Expect(newer)
+		t.Cleanup(func() {
+			core.ResourceVersionExpectations.Delete(newer)
+			core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(newer))
+		})
 		result, err := reconciler.Reconcile(ctx, req)
+		require.Zero(t, result.RequeueAfter)
 		if err != nil {
 			t.Errorf("Reconcile() error = %v", err)
 		}

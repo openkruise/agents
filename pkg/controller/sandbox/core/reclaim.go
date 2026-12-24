@@ -73,7 +73,7 @@ type reclaimState struct {
 	donor     *agentsv1alpha1.Sandbox
 	pod       *corev1.Pod
 	marker    string
-	claimKeys *agentsv1alpha1.UpdatedMetadataInClaim
+	claimKeys agentsv1alpha1.UpdatedMetadataInClaim
 }
 
 func (args EnsureFuncArgs) isReclaimResume() bool {
@@ -87,65 +87,95 @@ func (r *commonControl) reclaimResume(ctx context.Context, args EnsureFuncArgs) 
 	box, pod, status := args.Box, args.Pod, args.NewStatus
 	resumed := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionResumed))
 	adopted := isReclaimAdoptionCondition(resumed)
+	cold := resumed != nil && resumed.Reason == agentsv1alpha1.SandboxResumeReasonReclaimColdStart
 	if adopted {
-		// Keep the bound revision until Running so the normal upgrade path
-		// can observe any template edit made during resume.
+		// Keep the bound revision for the normal upgrade path after resume.
 		status.UpdateRevision = box.Status.UpdateRevision
 	}
-	cold := resumed != nil && resumed.Reason == agentsv1alpha1.SandboxResumeReasonReclaimColdStart
-	if box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] != "" || (pod == nil && !adopted && !cold) {
+	fresh := args.freshTransfer()
+	switch {
+	case fresh:
+		// AdvanceReclaim already checked this binding against the write response.
+		if _, err := retireReclaimDonor(ctx, r.Client, args.reclaim.donor); err != nil {
+			return err
+		}
+		if err := r.reclaimControl.clearAdoptionMarker(ctx, box); err != nil {
+			return err
+		}
+	case box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] != "", pod == nil && !adopted && !cold:
 		if handled, err := r.reclaimControl.AdoptPooledPod(ctx, args); err != nil || handled {
 			return err
 		}
 	}
-	if cold && pod != nil && pod.UID == box.Status.PodInfo.PodUID {
-		return r.reclaimControl.removeAdoptedPod(ctx, box, pod)
-	}
-	if pod != nil && UpdateStatusIfPodCompleted(pod, status) {
+	switch {
+	case cold && pod != nil && pod.UID == box.Status.PodInfo.PodUID:
+		return deleteSandboxPod(ctx, r.Client, box, pod)
+	case pod != nil && UpdateStatusIfPodCompleted(pod, status):
 		setReclaimResumeCondition(status, agentsv1alpha1.SandboxResumeReasonReclaimFailed, status.Message)
 		utils.RemoveSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPaused))
 		return nil
-	}
-	if adopted {
-		if ready, err := r.reclaimControl.checkAdoptedPodForResume(ctx, args, resumed); err != nil || !ready {
-			return err
-		}
+	case adopted && !fresh && !matchesReclaimBinding(box, pod):
+		r.reclaimControl.fallbackToColdStart(args, "adopted Pod or its revision changed during resume")
+		return nil
 	}
 	pending := adopted && resumed.Status == metav1.ConditionFalse
-	if err := r.resumePod(ctx, args); err != nil {
+	if pending {
+		// PVCs and probes can change without a revision change. Check the actual
+		// Pod here for both fresh and recovered bindings before confirming resume.
+		probesMatch := pod.Annotations[agentsv1alpha1.AnnotationPodProbe] == buildPodProbeAnnotation(box, pod)
+		reason, err := reclaimPickOptions(box).TransferredPodRejectReason(ctx, r.Client, pod, probesMatch)
+		if err != nil {
+			return err
+		}
+		if reason != "" {
+			r.reclaimControl.fallbackToColdStart(args, "transferred Pod is incompatible with the receiver: "+reason)
+			return nil
+		}
+		if !podIsReady(pod) {
+			return nil
+		}
+	}
+	if done, err := r.resumePod(ctx, args); err != nil || !done {
 		return err
 	}
-	if cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionResumed)); cond != nil && cond.Status == metav1.ConditionTrue {
-		if pending {
-			status.ReclaimCount++
-		}
-		utils.RemoveSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
+	if pending {
+		status.ReclaimCount++
 	}
+	utils.RemoveSandboxCondition(status, string(agentsv1alpha1.SandboxConditionInplaceUpdate))
 	return nil
+}
+
+func (args EnsureFuncArgs) freshTransfer() bool {
+	return args.reclaim != nil && args.reclaim.donor != nil
+}
+
+func matchesReclaimBinding(box *agentsv1alpha1.Sandbox, pod *corev1.Pod) bool {
+	binding := box.Status.PodInfo
+	samePod := pod != nil && pod.UID == binding.PodUID && pod.Name == binding.Name
+	return samePod && pod.Labels[agentsv1alpha1.PodLabelTemplateHash] == box.Status.UpdateRevision
 }
 
 // AdvanceReclaim allows one cleanup pass after binding and one Running pass
 // after resume. Each must start from the receiver returned by the status write.
 func (args *EnsureFuncArgs) AdvanceReclaim(receiver *agentsv1alpha1.Sandbox) bool {
-	h := args.reclaim
-	if h == nil || h.donor == nil || receiver == nil || !receiver.DeletionTimestamp.IsZero() || receiver.Spec.Paused ||
-		receiver.Generation != args.NewStatus.ObservedGeneration {
+	switch {
+	case receiver == nil || !args.freshTransfer():
 		return false
-	}
-	if args.Pod == nil {
-		binding := receiver.Status.PodInfo
+	case stoppingReclaim(receiver) || receiver.Generation != args.NewStatus.ObservedGeneration:
+		return false
+	case args.Pod == nil:
 		marker := receiver.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]
-		if !isDirectReclaimResume(receiver, &receiver.Status) ||
-			marker != args.Box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] ||
-			binding.Name != h.pod.Name || binding.PodUID != h.pod.UID || !utils.IsPodOwnedBySandbox(h.pod, receiver) {
+		if !isDirectReclaimResume(receiver, &receiver.Status) || marker != args.Box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] {
 			return false
 		}
-		args.Pod = h.pod
-	} else {
-		if receiver.Status.Phase != agentsv1alpha1.SandboxRunning {
+		if !matchesReclaimBinding(receiver, args.reclaim.pod) || !utils.IsPodOwnedBySandbox(args.reclaim.pod, receiver) {
 			return false
 		}
+		args.Pod = args.reclaim.pod
+	case receiver.Status.Phase == agentsv1alpha1.SandboxRunning:
 		args.reclaim = nil
+	default:
+		return false
 	}
 	args.Box = receiver
 	args.NewStatus = receiver.Status.DeepCopy()
@@ -165,26 +195,23 @@ func (r *ReclaimControl) AdoptPooledPod(ctx context.Context, args EnsureFuncArgs
 			return false, fmt.Errorf("decode claim metadata keys for %s: %w", klog.KObj(receiver), err)
 		}
 	}
-	if marker := receiver.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]; marker != "" {
+	marker := receiver.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]
+	switch {
+	case marker != "":
 		return r.continueAdoption(ctx, args, marker)
-	}
-	if !isDirectReclaimResume(receiver, newStatus) {
+	case !isDirectReclaimResume(receiver, newStatus):
 		return false, nil
-	}
-	// Adoption cannot attach claims to the donor Pod's immutable volumes.
-	if utils.SandboxHasPVCVolumes(receiver) {
+	case utils.SandboxHasPVCVolumes(receiver):
+		// The running donor cannot attach new claims.
 		r.recorder.Eventf(receiver, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimFailed,
 			"reclaim cannot adopt a pooled pod with PVC volumes, creating a pod instead")
 		return false, nil
-	}
-
-	if receiver.Labels[agentsv1alpha1.LabelSandboxPool] == "" {
+	case receiver.Labels[agentsv1alpha1.LabelSandboxPool] == "":
 		r.recorder.Eventf(receiver, corev1.EventTypeWarning, agentsv1alpha1.SandboxResumeReasonReclaimNoStock,
 			"no pool configured for reclaim")
 		return false, nil
-	}
-	// Keep inventory available while the receiver cannot pass initialization.
-	if missingReclaimApprover(receiver) {
+	case missingReclaimApprover(receiver):
+		// Keep inventory available while the receiver cannot pass initialization.
 		setReclaimResumeCondition(newStatus, agentsv1alpha1.SandboxResumeReasonReclaimFailed, externalhook.ErrMisconfigured.Error())
 		return false, externalhook.ErrMisconfigured
 	}
@@ -272,17 +299,15 @@ func (r *ReclaimControl) patchReceiver(ctx context.Context, receiver, updated *a
 // for recreation. Untracked template metadata follows the pool revision.
 func (args EnsureFuncArgs) stampReclaimMetadata(meta *metav1.ObjectMeta) {
 	labels := claimengine.GetPodLabels(args.Box)
-	if keys := args.reclaim.claimKeys; keys != nil {
-		for _, key := range keys.Labels {
-			if value, ok := labels[key]; ok && !annotationutils.IsBlackListed(key) && key != agentsv1alpha1.PodLabelTemplateHash {
-				metav1.SetMetaDataLabel(meta, key, value)
-			}
+	for _, key := range args.reclaim.claimKeys.Labels {
+		if value, ok := labels[key]; ok && !annotationutils.IsBlackListed(key) && key != agentsv1alpha1.PodLabelTemplateHash {
+			metav1.SetMetaDataLabel(meta, key, value)
 		}
-		annotations := claimengine.GetPodAnnotations(args.Box)
-		for _, key := range keys.Annotations {
-			if value, ok := annotations[key]; ok && !annotationutils.IsBlackListed(key) && key != agentsv1alpha1.AnnotationPodProbe {
-				metav1.SetMetaDataAnnotation(meta, key, value)
-			}
+	}
+	annotations := claimengine.GetPodAnnotations(args.Box)
+	for _, key := range args.reclaim.claimKeys.Annotations {
+		if value, ok := annotations[key]; ok && !annotationutils.IsBlackListed(key) && key != agentsv1alpha1.AnnotationPodProbe {
+			metav1.SetMetaDataAnnotation(meta, key, value)
 		}
 	}
 	// Claim sets these independently of the user-supplied keys.
@@ -367,12 +392,12 @@ func logReclaimHandoff(ctx context.Context, message string, receiver *agentsv1al
 func LogReclaimBindingSaved(ctx context.Context, previous, saved *agentsv1alpha1.Sandbox) {
 	marker := saved.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]
 	pod := saved.Status.PodInfo
-	if marker == "" || (previous.Status.PodInfo.PodUID == pod.PodUID && previous.Status.PodInfo.Name == pod.Name) {
+	if marker == "" || previous.Status.PodInfo.PodUID == pod.PodUID {
 		return
 	}
 	adoption, ok := decodeAdoptionMarker(marker)
-	if ok && adoption.PodUID == pod.PodUID && adoption.PodName == pod.Name &&
-		isReclaimAdoptionCondition(sandboxobservation.Condition(&saved.Status, string(agentsv1alpha1.SandboxConditionResumed))) {
+	matches := ok && adoption.PodUID == pod.PodUID && adoption.PodName == pod.Name
+	if matches && isReclaimAdoptionCondition(sandboxobservation.Condition(&saved.Status, string(agentsv1alpha1.SandboxConditionResumed))) {
 		logReclaimHandoff(ctx, "Saved Reclaim Pod binding", saved, adoption.DonorName, pod)
 	}
 }
@@ -390,32 +415,6 @@ func (r *ReclaimControl) recordAdoptionBinding(receiver *agentsv1alpha1.Sandbox,
 	}
 	setReclaimResumeCondition(status, reason, message)
 	r.recorder.Eventf(receiver, corev1.EventTypeNormal, reason, "%s", message)
-}
-
-// checkAdoptedPodForResume verifies the binding and handles waiting or falling
-// back before the caller completes the resume.
-func (r *ReclaimControl) checkAdoptedPodForResume(ctx context.Context, args EnsureFuncArgs, resumed *metav1.Condition) (bool, error) {
-	pod := args.Pod
-	if pod == nil || pod.UID != args.Box.Status.PodInfo.PodUID || pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != args.NewStatus.UpdateRevision {
-		r.fallbackToColdStart(args, "adopted Pod or its revision changed during resume")
-		return false, nil
-	}
-	if resumed.Status != metav1.ConditionFalse {
-		return true, nil
-	}
-	// Check the actual probes for both fresh and recovered transfers.
-	if canceled, err := r.cancelIncompatibleTransfer(ctx, args, pod); err != nil || canceled {
-		return false, err
-	}
-	// The Pod event handler wakes the receiver when readiness changes.
-	return podIsReady(pod), nil
-}
-
-func (r *ReclaimControl) removeAdoptedPod(ctx context.Context, receiver *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
-	if !pod.DeletionTimestamp.IsZero() || !utils.IsPodOwnedBySandbox(pod, receiver) {
-		return nil
-	}
-	return deleteSandboxPod(ctx, r.Client, receiver, pod)
 }
 
 func (r *ReclaimControl) fallbackToColdStart(args EnsureFuncArgs, message string) {
@@ -481,41 +480,44 @@ func (r *ReclaimControl) continueAdoption(ctx context.Context, args EnsureFuncAr
 	}
 
 	stopping := stoppingReclaim(receiver)
-	changed := adoption.Generation != 0 && adoption.Generation != receiver.Generation
 	owned := utils.IsPodOwnedBySandbox(pod, receiver)
+	live := pod != nil && pod.DeletionTimestamp.IsZero()
 	binding := receiver.Status.PodInfo
 	bound := binding.Name == adoption.PodName && binding.PodUID == adoption.PodUID
-	if owned && !stopping && !bound && pod.DeletionTimestamp.IsZero() {
-		return r.recoverBinding(ctx, args, donor, pod, changed)
-	}
-	if !owned && !stopping && !changed && donor != nil {
-		if ok, err := r.revalidateAndLockDonor(ctx, args, donor, pod); err != nil {
-			return false, err
-		} else if ok {
-			return r.adoptDonorPod(ctx, args, donor, pod)
+	if live && !stopping {
+		changed := adoption.Generation != 0 && adoption.Generation != receiver.Generation
+		switch {
+		case owned && !bound:
+			return r.recoverBinding(ctx, args, donor, pod, changed)
+		case !owned && !changed && donor != nil:
+			if ok, err := r.revalidateAndLockDonor(ctx, args, donor, pod); err != nil {
+				return false, err
+			} else if ok {
+				return r.adoptDonorPod(ctx, args, donor, pod)
+			}
 		}
 	}
 
-	// A stale Pod owner is possible even after the donor is gone. Verify
-	// before clearing the only record of a transfer with no saved binding.
-	if holdsReclaimLock(donor, receiver) && donor.DeletionTimestamp.IsZero() {
-		if _, err := releaseReclaimDonor(ctx, r.Client, donor, pod); err != nil {
-			return false, err
-		}
-	} else if !bound && !owned && pod != nil && pod.DeletionTimestamp.IsZero() {
-		if _, err := verifyReclaimPodVersion(ctx, r.Client, pod); err != nil {
-			return false, err
-		}
+	// Verify stale ownership before removing the only record of an unbound transfer.
+	switch {
+	case holdsReclaimLock(donor, receiver) && donor.DeletionTimestamp.IsZero():
+		_, err = releaseReclaimDonor(ctx, r.Client, donor, pod)
+	case !bound && !owned && live:
+		_, err = verifyReclaimPodVersion(ctx, r.Client, pod)
+	}
+	if err != nil {
+		return false, err
 	}
 	if owned && stopping {
 		// The marker may be the only record of the transferred Pod until it is gone.
-		return true, r.removeAdoptedPod(ctx, receiver, pod)
+		return true, deleteSandboxPod(ctx, r.Client, receiver, pod)
 	}
 	if err := r.clearAdoptionMarker(ctx, receiver); err != nil {
 		return false, err
 	}
 	// Let the marker update trigger another pass if the first lookup missed the Pod.
-	return owned && pod.DeletionTimestamp.IsZero() && (args.Pod == nil || args.Pod.UID != pod.UID), nil
+	missed := args.Pod == nil || args.Pod.UID != adoption.PodUID
+	return owned && live && missed, nil
 }
 
 // recoverBinding finishes an ownership transfer whose status write failed.
@@ -534,29 +536,12 @@ func (r *ReclaimControl) recoverBinding(ctx context.Context, args EnsureFuncArgs
 		}
 		return r.adoptDonorPod(ctx, args, donor, pod)
 	}
-	if canceled, err := r.cancelIncompatibleTransfer(ctx, args, pod); err != nil || canceled {
-		return canceled, err
-	}
 	r.recordAdoptionBinding(receiver, args.NewStatus, pod)
 	return true, nil
 }
 
-// PVC templates and probes can change without changing the Pod hash, even
-// when the binding was saved concurrently with the receiver edit.
-func (r *ReclaimControl) cancelIncompatibleTransfer(ctx context.Context, args EnsureFuncArgs, pod *corev1.Pod) (bool, error) {
-	probesMatch := pod.Annotations[agentsv1alpha1.AnnotationPodProbe] == buildPodProbeAnnotation(args.Box, pod)
-	reason, err := reclaimPickOptions(args.Box).TransferredPodRejectReason(ctx, r.Client, pod, probesMatch)
-	if err != nil || reason == "" {
-		return false, err
-	}
-	return r.markTransferredPodColdStart(args, pod)
-}
-
 // Resolve both identities independently: the transferred Pod can outlive its donor.
 func (r *ReclaimControl) resolveAdoptionTargets(ctx context.Context, args EnsureFuncArgs, adoption reclaimAdoption) (*agentsv1alpha1.Sandbox, *corev1.Pod, error) {
-	if h := args.reclaim; h != nil && h.donor != nil {
-		return h.donor, h.pod, nil
-	}
 	receiver := args.Box
 	donor := &agentsv1alpha1.Sandbox{}
 	donorKey := client.ObjectKey{Namespace: receiver.Namespace, Name: adoption.DonorName}
@@ -566,7 +551,11 @@ func (r *ReclaimControl) resolveAdoptionTargets(ctx context.Context, args Ensure
 		donor = nil
 	}
 
-	if h := args.reclaim; h != nil && h.marker != "" && h.marker == receiver.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] {
+	// The controller already checked this exact Pod at the expectation gate.
+	if pod := args.Pod; pod != nil && pod.Name == adoption.PodName && pod.UID == adoption.PodUID {
+		return donor, pod, nil
+	}
+	if h := args.reclaim; h != nil && h.marker == receiver.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] {
 		return donor, h.pod, nil
 	}
 	pod, err := adoption.readPod(ctx, r.Client, receiver.Namespace)
@@ -637,12 +626,23 @@ func releaseReclaimDonor(ctx context.Context, cli client.Client, donor *agentsv1
 		// so its stale Ready condition cannot put it back in the pool.
 	}
 
+	return retireReclaimDonor(ctx, cli, donor)
+}
+
+func retireReclaimDonor(ctx context.Context, cli client.Client, donor *agentsv1alpha1.Sandbox) (bool, error) {
 	err := cli.Delete(ctx, donor, client.PropagationPolicy(metav1.DeletePropagationOrphan),
 		client.Preconditions{UID: &donor.UID, ResourceVersion: &donor.ResourceVersion})
 	if client.IgnoreNotFound(err) != nil {
 		return false, fmt.Errorf("failed to orphan-delete reclaim donor %s: %w", klog.KObj(donor), err)
 	}
 	return err == nil, nil
+}
+
+// IsReclaimDonor identifies a pool member reserved for a receiver.
+func IsReclaimDonor(box *agentsv1alpha1.Sandbox) bool {
+	return box.DeletionTimestamp.IsZero() && box.Annotations[agentsv1alpha1.AnnotationReclaimDonorOf] != "" &&
+		box.Annotations[agentsv1alpha1.AnnotationLock] != "" && sandboxobservation.ControlledBySandboxSet(box) &&
+		box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] != agentsv1alpha1.True
 }
 
 // ReconcileReclaimDonorLock schedules another check for an active transfer.
