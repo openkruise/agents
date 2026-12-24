@@ -201,17 +201,3 @@ func UpdateStatusIfPodCompleted(pod *corev1.Pod, status *agentsv1alpha1.SandboxS
 	}
 	return true
 }
-
-// StaleSandboxPodOwner returns the UID of the Sandbox owner reference on pod
-// when it does not match the current sandbox, i.e. the pod is a leftover from
-// a previous sandbox generation with the same name (see issue #756) or has been
-// adopted by another Sandbox.
-// Returns "", false when the pod is owned by the current sandbox or carries
-// no Sandbox owner reference.
-func StaleSandboxPodOwner(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) (types.UID, bool) {
-	ref := utils.GetSandboxOwnerReference(pod)
-	if ref == nil || ref.UID == box.UID {
-		return "", false
-	}
-	return ref.UID, true
-}

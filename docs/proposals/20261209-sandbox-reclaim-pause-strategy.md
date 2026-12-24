@@ -105,9 +105,10 @@ A direct wake can complete in one reconcile using the API server's write respons
 3. Update the receiver template and immutable hash. Save `status.updateRevision`
    and `status.podInfo` together before deleting the locked donor with orphan
    propagation and UID/version preconditions. Clear the transfer marker.
-4. When the Pod is Ready, set `Resumed=True` and increment `status.reclaimCount`
-   once in a version-checked write. A conflict leaves the receiver in `Resuming`.
-   A cold start never increments the count.
+4. Check the bound Pod against the receiver's PVCs and probes before confirming
+   resume. An incompatible Pod triggers cold fallback. When the Pod is Ready,
+   set `Resumed=True` and increment `status.reclaimCount` once in a version-checked
+   write. A conflict leaves the receiver in `Resuming`. Cold starts never count.
 
 If the bound Pod loses readiness, keep the binding and wait for a Pod event.
 Resume on the same Pod when it becomes Ready.
@@ -127,9 +128,9 @@ identities before selecting again. API errors and cancellation propagate.
 | --- | --- |
 | Pod still belongs to the recorded donor | Revalidate eligibility and acquire or resume the lock. Cancel if the receiver changed or another claimant won. |
 | Receiver owns the Pod but the template write failed | Recover the template from the locked donor if the receiver is unchanged. Preserve a newer receiver spec and record the actual Pod revision. |
-| Template was refreshed but the status write failed | Recheck PVCs and probe compatibility against the transferred Pod before publishing the binding. Persist cold fallback if incompatible. |
+| Template was refreshed but the status write failed | Restore the binding with `Resumed=False`. The next reconcile uses the same compatibility check as a fresh transfer. |
 | Donor disappeared but the Pod cache still shows its old owner | Verify the Pod resource version before clearing an unbound transfer marker. On conflict, keep the marker and retry. |
-| Receiver already recorded the binding | On retry, recheck PVCs and probes before confirming resume. Incompatible PVCs or probes trigger cold fallback. The regular upgrade flow handles later template edits after resume. |
+| Receiver already recorded the binding | Confirm resume on the bound Pod. The regular upgrade flow handles later template edits after resume. |
 | A name resolves to a different UID | Leave the replacement untouched. |
 | Receiver pauses again or starts deleting | Release the donor lock or delete the transferred Pod before completing cancellation. Keep the marker until cleanup finishes. |
 | Malformed marker | Emit a warning and discard the marker. |

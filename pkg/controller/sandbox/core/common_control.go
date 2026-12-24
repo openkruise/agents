@@ -363,22 +363,25 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 	if args.isReclaimResume() {
 		return r.reclaimResume(ctx, args)
 	}
-	return r.resumePod(ctx, args)
+	_, err := r.resumePod(ctx, args)
+	return err
 }
 
-func (r *commonControl) resumePod(ctx context.Context, args EnsureFuncArgs) error {
+// resumePod returns true when this call has confirmed Resumed.
+func (r *commonControl) resumePod(ctx context.Context, args EnsureFuncArgs) (bool, error) {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	if pod == nil {
 		_, err := r.podControl.CreatePod(ctx, CreatePodArgs{Box: box, NewStatus: newStatus, IsResume: true, GenerateName: args.GenerateName})
-		return err
+		return false, err
 	}
 	if !pod.DeletionTimestamp.IsZero() {
-		return fmt.Errorf("the pods created in the previous stage are still in the terminating state")
+		return false, fmt.Errorf("the pods created in the previous stage are still in the terminating state")
 	}
-	if pod.Status.Phase == corev1.PodRunning && isContainersConsistent(ctx, pod, box) {
-		markResumeSucceeded(box, newStatus)
+	if pod.Status.Phase != corev1.PodRunning || !isContainersConsistent(ctx, pod, box) {
+		return false, nil
 	}
-	return nil
+	markResumeSucceeded(box, newStatus)
+	return true, nil
 }
 
 // isContainersConsistent verifies that every init container's image in pod.Spec
@@ -460,15 +463,14 @@ func (r *commonControl) EnsureSandboxTerminated(ctx context.Context, args Ensure
 			klog.FromContext(ctx).Info("remove sandbox finalizer success", "sandbox", klog.KObj(box))
 		}
 		return nil
-	} else if !pod.DeletionTimestamp.IsZero() {
-		klog.FromContext(ctx).Info("Pod is deleting, and wait a moment", "sandbox", klog.KObj(box))
-		return nil
 	}
-
 	return deleteSandboxPod(ctx, r.Client, box, pod)
 }
 
 func deleteSandboxPod(ctx context.Context, cli client.Client, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
+	if !pod.DeletionTimestamp.IsZero() {
+		return nil
+	}
 	ctx, deleteSpan := tracing.StartControllerSpan(ctx, tracing.SpanControllerDeletePod)
 	err := client.IgnoreNotFound(cli.Delete(ctx, pod, podDeletePreconditions(pod)))
 	tracing.EndSpan(ctx, deleteSpan, err)

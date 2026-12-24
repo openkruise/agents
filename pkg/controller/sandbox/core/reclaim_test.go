@@ -195,12 +195,14 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 				handled, err := rc.AdoptPooledPod(t.Context(), EnsureFuncArgs{Box: receiver, NewStatus: status})
 				require.NoError(t, err)
 				require.True(t, handled)
-				require.Equal(t, tc.want, status.Conditions[0].Reason)
+				require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimDrift, status.Conditions[0].Reason)
+				require.Equal(t, metav1.ConditionFalse, status.Conditions[0].Status)
+				require.Zero(t, status.ReclaimCount)
 				require.Equal(t, live.UID, status.PodInfo.PodUID)
 				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(live), live), "preserve Pod until status is saved")
 
-				// The binding write may have succeeded concurrently with the same spec edit.
-				receiver.Status = *resynced.DeepCopy()
+				// Confirm the recovered binding against the current receiver and Pod.
+				receiver.Status = *status
 				require.NoError(t, c.Status().Update(t.Context(), receiver))
 				status = receiver.Status.DeepCopy()
 				status.ObservedGeneration = receiver.Generation
@@ -208,6 +210,8 @@ func TestReclaimControl_AdoptPooledPod(t *testing.T) {
 				require.NoError(t, ctrl.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: receiver, Pod: live, NewStatus: status}))
 				require.Equal(t, tc.want, status.Conditions[0].Reason)
 				if tc.want == agentsv1alpha1.SandboxResumeReasonReclaimColdStart {
+					require.Equal(t, metav1.ConditionFalse, status.Conditions[0].Status)
+					require.Equal(t, live.UID, status.PodInfo.PodUID)
 					require.Zero(t, status.ReclaimCount)
 				} else {
 					require.EqualValues(t, 1, status.ReclaimCount)
@@ -450,7 +454,7 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 		{name: "pool listing", fail: "list", message: "failed to list sandboxes in pool"},
 		{name: "initial lock", fail: "update", message: "failed to lock reclaim donor", marker: true},
 		{name: "recovery lock", stage: "marked", fail: "update", message: "failed to lock reclaim donor", marker: true},
-		{name: "transferred Pod probe node read", stage: "transferred", fail: "get node", message: "cannot determine probe update support", marker: true, locked: true},
+		{name: "bound Pod probe node read", stage: "bound", fail: "get node", message: "cannot determine probe update support", donorGone: true},
 		{name: "recovery probe node read", stage: "locked", fail: "get node", message: "cannot determine probe update support", marker: true, locked: true},
 		{name: "recovery donor read", stage: "marked", fail: "get donor", message: "read reclaim donor", marker: true},
 		{name: "recovery Pod read", stage: "marked", fail: "get pod", message: "read reclaim pod", marker: true},
@@ -465,6 +469,7 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 			if tt.stage != "" {
 				seedReclaimAdoption(t, box, donor, pod)
 			}
+			args := EnsureFuncArgs{Box: box}
 			switch tt.stage {
 			case "terminating", "bound":
 				lockReclaimDonor(box, donor)
@@ -474,22 +479,22 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 					box.DeletionTimestamp = &now
 					box.Finalizers = []string{SandboxFinalizer}
 				} else {
-					box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
+					args.Pod = pod
+					box.Status.PodInfo = podInfoFor(pod)
 					box.Status.ReclaimCount = 2 // Prior successful resumes.
+					setReclaimResumeCondition(&box.Status, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, "")
 				}
-			case "locked", "transferred":
-				enableProbeGate(t)
-				enableKruiseGate(t)
-				box.Spec.Probes = []agentsv1alpha1.Probe{{Name: "idle"}}
-				donor.Status.NodeName = "worker"
-				if tt.stage == "transferred" {
-					pod.Spec.NodeName = donor.Status.NodeName
-					pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}
-				}
+			case "locked":
 				lockReclaimDonor(box, donor)
 			case "cancelled":
 				lockReclaimDonor(box, donor)
 				box.Spec.PauseStrategy.Type = agentsv1alpha1.PauseStrategyStop
+			}
+			if tt.fail == "get node" {
+				enableProbeGate(t)
+				enableKruiseGate(t)
+				box.Spec.Probes = []agentsv1alpha1.Probe{{Name: "idle"}}
+				donor.Status.NodeName, pod.Spec.NodeName = "worker", "worker"
 			}
 
 			var fail interceptor.Funcs
@@ -519,18 +524,18 @@ func TestReclaimControl_AdoptPooledPod_APIFailures(t *testing.T) {
 			}
 			base := reclaimTestClient(t, box, donor, pod)
 			cli := interceptor.NewClient(base, fail)
-			control := NewReclaimControl(cli, record.NewFakeRecorder(20))
-			status := box.Status.DeepCopy()
-			handled, err := control.AdoptPooledPod(ctx, EnsureFuncArgs{Box: box, NewStatus: status})
+			control := NewCommonControl(SandboxControlArgs{Client: cli, Recorder: record.NewFakeRecorder(20)})
+			args.NewStatus = box.Status.DeepCopy()
+			err := control.EnsureSandboxResumed(ctx, args)
 			require.ErrorIs(t, err, errBoom)
 			require.ErrorContains(t, err, tt.message)
 			require.NotErrorIs(t, err, claimengine.ErrNoReclaimCandidate)
-			require.False(t, handled)
+			require.Equal(t, metav1.ConditionFalse, args.NewStatus.Conditions[0].Status)
 
 			stored := &agentsv1alpha1.Sandbox{}
 			require.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(box), stored))
-			require.Equal(t, stored.Status.PodInfo, status.PodInfo)
-			require.Equal(t, stored.Status.ReclaimCount, status.ReclaimCount)
+			require.Equal(t, stored.Status.PodInfo, args.NewStatus.PodInfo)
+			require.Equal(t, stored.Status.ReclaimCount, args.NewStatus.ReclaimCount)
 			raw := stored.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom]
 			require.Equal(t, raw, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
 			if tt.marker {
