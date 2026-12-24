@@ -164,25 +164,6 @@ func GetIndexFuncs() []IndexFunc {
 		},
 		{
 			Obj:       &corev1.PersistentVolumeClaim{},
-			FieldName: IndexUser,
-			Extract: func(obj client.Object) []string {
-				pvc, ok := obj.(*corev1.PersistentVolumeClaim)
-				if !ok {
-					return nil
-				}
-				// Only bound PVCs are volumes; pending claims must not be
-				// listed or resolved.
-				if pvc.Status.Phase != corev1.ClaimBound {
-					return nil
-				}
-				if user := pvc.GetAnnotations()[agentsv1alpha1.AnnotationOwner]; user != "" {
-					return []string{user}
-				}
-				return nil
-			},
-		},
-		{
-			Obj:       &corev1.PersistentVolumeClaim{},
 			FieldName: IndexVolumeName,
 			Extract: func(obj client.Object) []string {
 				pvc, ok := obj.(*corev1.PersistentVolumeClaim)

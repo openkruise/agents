@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -28,7 +29,6 @@ import (
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
@@ -36,7 +36,7 @@ import (
 	"github.com/openkruise/agents/pkg/utils/logs"
 )
 
-// CreateVolume creates a new PersistentVolumeClaim for the user
+// CreateVolume creates a new PersistentVolumeClaim for the team
 func (i *Infra) CreateVolume(ctx context.Context, opts infra.CreateVolumeOptions) (*infra.VolumeInfo, error) {
 	log := klog.FromContext(ctx)
 	log.V(logs.DebugLogLevel).Info("create volume options", "options", opts)
@@ -46,9 +46,6 @@ func (i *Infra) CreateVolume(ctx context.Context, opts infra.CreateVolumeOptions
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      opts.Name,
 			Namespace: opts.Namespace,
-			Annotations: map[string]string{
-				agentsv1alpha1.AnnotationOwner: opts.UserID,
-			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.PersistentVolumeAccessMode(opts.AccessMode)},
@@ -64,17 +61,31 @@ func (i *Infra) CreateVolume(ctx context.Context, opts infra.CreateVolumeOptions
 	err := i.Cache.GetClient().Create(ctx, pvc)
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			// PVC already exists — check ownership for idempotent handling
+			// A same-name PVC in the team namespace belongs to the team, so
+			// handle it idempotently.
 			existingPVC := &corev1.PersistentVolumeClaim{}
 			if getErr := i.Cache.GetClient().Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: opts.Name}, existingPVC); getErr != nil {
 				log.Error(getErr, "Failed to get existing PVC", "name", opts.Name, "namespace", opts.Namespace)
 				return nil, fmt.Errorf("failed to get existing PVC: %w", getErr)
 			}
-			if owner := existingPVC.GetAnnotations()[agentsv1alpha1.AnnotationOwner]; owner != opts.UserID {
-				log.Error(err, "PVC exists but belongs to another user", "name", opts.Name, "namespace", opts.Namespace, "owner", owner)
-				return nil, managererrors.NewError(managererrors.ErrorNotAllowed, "volume %s is owned by another user", opts.Name)
+			// A controller-owned claim (e.g. a Sandbox data claim) is not a user
+			// volume; reusing it would expose its binding through the create
+			// response or wait on a claim the caller does not own.
+			if metav1.GetControllerOfNoCopy(existingPVC) != nil {
+				return nil, managererrors.NewError(managererrors.ErrorConflict, "volume name %s is used by a controller-owned claim", opts.Name)
 			}
-			// Same user — if already bound, return idempotent response immediately
+			// Reuse is idempotent only for a matching specification; the claim
+			// may predate the API or have been created outside it.
+			existingSize := existingPVC.Spec.Resources.Requests[corev1.ResourceStorage]
+			existingClass := ""
+			if existingPVC.Spec.StorageClassName != nil {
+				existingClass = *existingPVC.Spec.StorageClassName
+			}
+			if existingSize.Cmp(opts.StorageSize) != 0 || existingClass != opts.StorageClass ||
+				!slices.Contains(existingPVC.Spec.AccessModes, corev1.PersistentVolumeAccessMode(opts.AccessMode)) {
+				return nil, managererrors.NewError(managererrors.ErrorConflict, "volume name %s already exists with a different size, storage class, or access mode", opts.Name)
+			}
+			// If already bound, return idempotent response immediately
 			if existingPVC.Spec.VolumeName != "" && existingPVC.Status.Phase == corev1.ClaimBound {
 				log.Info("PVC already exists and bound, returning existing volume", "name", opts.Name, "namespace", opts.Namespace)
 				return &infra.VolumeInfo{
@@ -119,24 +130,31 @@ func (i *Infra) CreateVolume(ctx context.Context, opts infra.CreateVolumeOptions
 	}, nil
 }
 
-// ListVolumes lists all volumes for a user in a namespace
+// ListVolumes lists the team's bound volumes in a namespace. PVCs controlled by
+// another object (e.g. a Sandbox's data claims) are not user volumes and are
+// excluded so they cannot be listed or deleted through the volume API.
 func (i *Infra) ListVolumes(ctx context.Context, opts infra.ListVolumesOptions) ([]*infra.VolumeInfo, error) {
 	log := klog.FromContext(ctx)
-	log.V(logs.DebugLogLevel).Info("list volumes", "userId", opts.UserID, "namespace", opts.Namespace)
+	log.V(logs.DebugLogLevel).Info("list volumes", "namespace", opts.Namespace)
 
-	// List PVCs using User index for efficient filtering
+	// An empty namespace must not widen visibility across teams.
+	if opts.Namespace == "" {
+		return []*infra.VolumeInfo{}, nil
+	}
+
 	pvcList := &corev1.PersistentVolumeClaimList{}
-	err := i.Cache.GetClient().List(ctx, pvcList,
-		client.InNamespace(opts.Namespace),
-		client.MatchingFields{cache.IndexUser: opts.UserID},
-	)
+	err := i.Cache.GetClient().List(ctx, pvcList, client.InNamespace(opts.Namespace))
 	if err != nil {
-		log.Error(err, "Failed to list PVCs", "namespace", opts.Namespace, "userId", opts.UserID)
+		log.Error(err, "Failed to list PVCs", "namespace", opts.Namespace)
 		return nil, fmt.Errorf("failed to list PVCs: %w", err)
 	}
 
 	volumes := make([]*infra.VolumeInfo, 0, len(pvcList.Items))
-	for _, pvc := range pvcList.Items {
+	for idx := range pvcList.Items {
+		pvc := &pvcList.Items[idx]
+		if !isUserVolume(pvc) {
+			continue
+		}
 		volumes = append(volumes, &infra.VolumeInfo{
 			Name:     pvc.Name,
 			VolumeID: pvc.Spec.VolumeName,
@@ -146,90 +164,147 @@ func (i *Infra) ListVolumes(ctx context.Context, opts infra.ListVolumesOptions) 
 	return volumes, nil
 }
 
-// getVolumePVC resolves the PVC bound to the PV named volumeID within the
-// caller's namespace through the PVC volume-name index. Volumes are
-// PVC-created; a PV without a bound PVC in the namespace is not a volume and
-// yields an ErrorNotFound domain error. Multiple bound PVCs naming the same PV
-// are ambiguous and yield an error instead of an order-dependent pick.
-func (i *Infra) getVolumePVC(ctx context.Context, namespace, volumeID string) (*corev1.PersistentVolumeClaim, error) {
+// isUserVolume reports whether a PVC is a standalone bound volume rather than a
+// pending claim or a PVC owned by another controller (e.g. a Sandbox).
+func isUserVolume(pvc *corev1.PersistentVolumeClaim) bool {
+	return pvc.Status.Phase == corev1.ClaimBound &&
+		pvc.Spec.VolumeName != "" &&
+		metav1.GetControllerOfNoCopy(pvc) == nil
+}
+
+// getVolumePVC resolves the team's user PVC bound to volumeID: first through
+// the volume-name index in the team namespace, then through the PV's ClaimRef
+// when the index misses. A returned PVC is always Bound, not controller-owned,
+// and bound to exactly volumeID. A raw PV (no claim), an inaccessible claim,
+// or an empty namespace is not a team volume and answers not found. The
+// returned PV is the cached PV observed during the ClaimRef fallback, or nil
+// when the fallback did not read one; callers may reuse it to avoid a second
+// read.
+func (i *Infra) getVolumePVC(ctx context.Context, namespace, volumeID string) (*corev1.PersistentVolumeClaim, *corev1.PersistentVolume, error) {
+	notFound := managererrors.NewError(managererrors.ErrorNotFound, "volume not found: %s", volumeID)
+	// An empty namespace must not widen visibility across teams.
+	if namespace == "" {
+		return nil, nil, notFound
+	}
 	pvcList := &corev1.PersistentVolumeClaimList{}
 	if err := i.Cache.GetClient().List(ctx, pvcList,
 		client.InNamespace(namespace),
 		client.MatchingFields{cache.IndexVolumeName: volumeID},
 	); err != nil {
-		return nil, fmt.Errorf("failed to list PVCs by volume name %s: %w", volumeID, err)
+		return nil, nil, fmt.Errorf("failed to list PVCs by volume name %s: %w", volumeID, err)
 	}
-	if len(pvcList.Items) == 0 {
-		return nil, managererrors.NewError(managererrors.ErrorNotFound, "volume not found: %s", volumeID)
+	var candidates []*corev1.PersistentVolumeClaim
+	for idx := range pvcList.Items {
+		if isUserVolume(&pvcList.Items[idx]) {
+			candidates = append(candidates, &pvcList.Items[idx])
+		}
 	}
-	if len(pvcList.Items) > 1 {
-		return nil, managererrors.NewError(managererrors.ErrorInternal, "volume %s is claimed by multiple bound PVCs; binding is ambiguous", volumeID)
+	if len(candidates) > 1 {
+		return nil, nil, managererrors.NewError(managererrors.ErrorInternal, "volume %s is claimed by multiple bound PVCs; binding is ambiguous", volumeID)
 	}
-	return &pvcList.Items[0], nil
+	if len(candidates) == 1 {
+		return candidates[0], nil, nil
+	}
+	pv := &corev1.PersistentVolume{}
+	if err := i.Cache.GetClient().Get(ctx, client.ObjectKey{Name: volumeID}, pv); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, notFound
+		}
+		return nil, nil, fmt.Errorf("failed to get persistent volume %s: %w", volumeID, err)
+	}
+	ref := pv.Spec.ClaimRef
+	if ref == nil || ref.Namespace != namespace {
+		return nil, pv, notFound
+	}
+	pvc := &corev1.PersistentVolumeClaim{}
+	// The index miss can mean namespace or label filters hid the claim.
+	if err := i.APIReader.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, pvc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, pv, notFound
+		}
+		return nil, pv, fmt.Errorf("failed to get volume claim: %w", err)
+	}
+	// A ClaimRef can name a claim rebound to another PV; only a claim bound
+	// to exactly this volume resolves.
+	if !isUserVolume(pvc) || pvc.Spec.VolumeName != volumeID {
+		return nil, pv, notFound
+	}
+	// The live Bound PVC is authoritative: the cached PV's ClaimRef UID can
+	// lag a rebinding, so it must not veto the claim. Delete safety comes
+	// from the UID/resourceVersion preconditions on the claim itself.
+	return pvc, pv, nil
 }
 
-// GetVolume retrieves a volume by volumeID (PV Name) through the PVC
-// volume-name index in the caller's namespace. The volume name is the PVC
-// name. opts.UserID is the caller: a volume owned by someone else yields a
-// nil result with no error, indistinguishable from missing to the caller,
-// and the denial is logged. A PVC without an owner annotation is unowned and
-// accessible to any caller.
 func (i *Infra) GetVolume(ctx context.Context, opts infra.GetVolumeOptions) (*infra.VolumeInfo, error) {
-	log := klog.FromContext(ctx)
-	log.V(logs.DebugLogLevel).Info("get volume", "volumeID", opts.VolumeID, "namespace", opts.Namespace, "userId", opts.UserID)
-
-	pvc, err := i.getVolumePVC(ctx, opts.Namespace, opts.VolumeID)
+	pvc, _, err := i.getVolumePVC(ctx, opts.Namespace, opts.VolumeID)
 	if err != nil {
-		if managererrors.GetErrCode(err) != managererrors.ErrorNotFound {
-			log.Error(err, "Failed to get volume", "volumeID", opts.VolumeID)
-		}
 		return nil, err
-	}
-	if owner := pvc.GetAnnotations()[agentsv1alpha1.AnnotationOwner]; owner != "" && owner != opts.UserID {
-		log.Info("volume access denied: owner mismatch", "volumeID", opts.VolumeID, "namespace", opts.Namespace, "owner", owner, "user", opts.UserID)
-		return nil, nil
 	}
 	return &infra.VolumeInfo{
 		Name:     pvc.Name,
-		VolumeID: pvc.Spec.VolumeName,
+		VolumeID: opts.VolumeID,
 	}, nil
 }
 
-// DeleteVolume deletes a volume by volumeID (PV Name), resolving the PVC
-// through the same volume-name index lookup as GetVolume within the caller's
-// namespace. Deletion requires an explicit owner match on the resolved PVC —
-// an unowned claim is not deletable through the API — and carries
-// UID/resourceVersion preconditions, so a claim replaced or re-owned after the
-// caller's authorization snapshot is never deleted.
+// authorizeMountVolumes checks each distinct volume ID against the caller's
+// team namespace as part of mount preparation. A team PVC bound to the ID or
+// a raw cluster PV (a shared volume) passes; anything else is a bad request
+// indistinguishable from a missing volume. Shared-volume classification
+// stays inside this implementation and never reaches the neutral contract.
+func (i *Infra) authorizeMountVolumes(ctx context.Context, callerNamespace string, volumeIDs []string) error {
+	seen := make(map[string]struct{}, len(volumeIDs))
+	for _, volumeID := range volumeIDs {
+		if _, ok := seen[volumeID]; ok {
+			continue
+		}
+		seen[volumeID] = struct{}{}
+		if err := i.authorizeMountVolume(ctx, callerNamespace, volumeID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (i *Infra) authorizeMountVolume(ctx context.Context, callerNamespace, volumeID string) error {
+	log := klog.FromContext(ctx)
+	if callerNamespace == "" {
+		return managererrors.NewError(managererrors.ErrorBadRequest, "volume %q not found", volumeID)
+	}
+	_, pv, err := i.getVolumePVC(ctx, callerNamespace, volumeID)
+	if err == nil {
+		return nil
+	}
+	if managererrors.GetErrCode(err) != managererrors.ErrorNotFound {
+		log.Error(err, "Failed to validate CSI volume ownership", "volumeID", volumeID)
+		return managererrors.WrapError(managererrors.ErrorInternal, err, "Failed to validate CSI volume ownership")
+	}
+	// Not-found with no observed PV means the resolver already looked and the
+	// PV is absent; no second read. An observed PV with no claim is a shared
+	// volume any team may mount; an observed PV whose claim is inaccessible is
+	// rejected. A conflicting binding is internal above, never shared.
+	if pv == nil {
+		return managererrors.NewError(managererrors.ErrorBadRequest, "volume %q not found", volumeID)
+	}
+	if pv.Spec.ClaimRef == nil {
+		return nil
+	}
+	return managererrors.NewError(managererrors.ErrorBadRequest, "volume %q not found", volumeID)
+}
+
 func (i *Infra) DeleteVolume(ctx context.Context, opts infra.DeleteVolumeOptions) error {
 	log := klog.FromContext(ctx)
-	log.V(logs.DebugLogLevel).Info("delete volume", "volumeID", opts.VolumeID, "namespace", opts.Namespace, "userId", opts.UserID)
-
-	pvc, err := i.getVolumePVC(ctx, opts.Namespace, opts.VolumeID)
+	pvc, _, err := i.getVolumePVC(ctx, opts.Namespace, opts.VolumeID)
 	if err != nil {
-		if managererrors.GetErrCode(err) != managererrors.ErrorNotFound {
-			log.Error(err, "Failed to resolve volume for deletion", "volumeID", opts.VolumeID, "namespace", opts.Namespace)
-		}
 		return err
 	}
 
-	// An explicit owner is required: deleting a pre-existing unowned PVC could
-	// destroy the backing volume and its data under a Delete reclaim policy.
-	if owner := pvc.GetAnnotations()[agentsv1alpha1.AnnotationOwner]; owner == "" || owner != opts.UserID {
-		log.Info("volume delete denied: owner mismatch", "volumeID", opts.VolumeID, "namespace", opts.Namespace, "owner", owner, "user", opts.UserID)
-		return managererrors.NewError(managererrors.ErrorNotAllowed, "volume %s is not owned by the caller", opts.VolumeID)
-	}
-
-	// Delete the resolved PVC with preconditions so a replacement or concurrent
-	// update since the lookup aborts the delete; ignore NotFound for races where
-	// the PVC is already gone.
+	// Preconditions prevent deleting a claim replaced or changed after this read.
 	uid, resourceVersion := pvc.UID, pvc.ResourceVersion
 	err = i.Cache.GetClient().Delete(ctx, pvc, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion})
 	if client.IgnoreNotFound(err) != nil {
 		log.Error(err, "Failed to delete PVC", "name", pvc.Name, "namespace", opts.Namespace)
 		return fmt.Errorf("failed to delete PVC: %w", err)
 	}
-
 	log.Info("Volume deleted", "name", pvc.Name, "namespace", opts.Namespace, "volumeID", opts.VolumeID)
 	return nil
 }

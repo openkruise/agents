@@ -160,6 +160,11 @@ type ClaimSandboxOptions struct {
 	MemoryPersistence *bool
 	// Mounts requests volume mounts. Nil means none.
 	Mounts []MountConfig `json:"-"`
+	// UserNamespace is the caller's team namespace, independent of Namespace
+	// (which may follow the template or checkpoint). It scopes caller-owned
+	// checks such as volume-mount authorization; an empty value fails closed
+	// for requested or restored mounts.
+	UserNamespace string
 	// ClaimTimeout bounds claim attempts and retries after request preparation.
 	ClaimTimeout time.Duration
 	// WaitReadyTimeout bounds the ready wait.
@@ -211,6 +216,9 @@ type CloneSandboxOptions struct {
 	Lifecycle LifecycleOptions
 	// Mounts requests volume mounts. Nil means none.
 	Mounts []MountConfig `json:"-"`
+	// UserNamespace mirrors ClaimSandboxOptions.UserNamespace; it also scopes
+	// mounts restored from the checkpoint.
+	UserNamespace string
 	// WaitReadyTimeout bounds the ready wait.
 	WaitReadyTimeout time.Duration
 	// CloneTimeout starts after request mount resolution and includes network policy preparation.

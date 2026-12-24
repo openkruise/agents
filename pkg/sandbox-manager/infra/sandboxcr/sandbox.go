@@ -27,7 +27,6 @@ import (
 	"k8s.io/klog/v2"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
@@ -57,9 +56,8 @@ type ModifierFunc = claim.ModifierFunc
 
 type Sandbox struct {
 	*agentsv1alpha1.Sandbox
-	Cache           cache.Provider
-	boundInfra      *Infra // bound by GetSandbox for scoped token revalidation
-	storageRegistry storages.VolumeMountProviderRegistry
+	Cache      cache.Provider
+	boundInfra *Infra // bound by GetSandbox for scoped token revalidation
 	// trafficToken holds the access token response minted for accessing this
 	// sandbox through the sandbox gateway. It is transient and per-operation: set
 	// in memory during claim or clone and never persisted to the CR, so
@@ -526,8 +524,7 @@ var _ claim.Handle = &Sandbox{}
 
 func AsSandbox(sbx *agentsv1alpha1.Sandbox, cache cache.Provider) *Sandbox {
 	return &Sandbox{
-		Cache:           cache,
-		Sandbox:         sbx,
-		storageRegistry: storages.NewStorageProvider(),
+		Cache:   cache,
+		Sandbox: sbx,
 	}
 }

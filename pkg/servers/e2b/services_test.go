@@ -358,7 +358,7 @@ func TestCreateSandbox(t *testing.T) {
 			},
 			expectError: &web.ApiError{
 				Code:    http.StatusBadRequest,
-				Message: "failed to get persistent volume object by name",
+				Message: `volume "non-existent-pv" not found`,
 			},
 		},
 		{
@@ -1431,7 +1431,7 @@ func TestCloneSandbox(t *testing.T) {
 			request: mountRequest("non-existent-pv"),
 			expectError: &web.ApiError{
 				Code:    http.StatusBadRequest,
-				Message: "failed to get persistent volume object by name",
+				Message: `volume "non-existent-pv" not found`,
 			},
 		},
 		{
@@ -1582,22 +1582,20 @@ func TestCloneSandboxWithCSIMountFromCheckpointAnnotation(t *testing.T) {
 		volumes               []string
 	}{
 		{
-			name:         "clone fail with csi mount config from checkpoint annotation - driver not supported in sandbox",
+			name:         "clone success with csi mount config restored from checkpoint annotation",
 			checkpointID: "cp-with-csi-mount",
 			checkpointAnnotations: map[string]string{
 				models.ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"pv-nas-001","mountPath":"/data","subPath":"subdir","readOnly":true}]`,
 			},
-			volumes:   []string{"pv-nas-001"},
-			wantError: "not supported in current environment",
+			volumes: []string{"pv-nas-001"},
 		},
 		{
-			name:         "clone fail with multiple csi mount configs from checkpoint annotation - driver not supported in sandbox",
+			name:         "clone success with multiple csi mount configs restored from checkpoint annotation",
 			checkpointID: "cp-with-multi-csi",
 			checkpointAnnotations: map[string]string{
 				models.ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"pv-multi-1","mountPath":"/data1"},{"pvName":"pv-multi-2","mountPath":"/data2","readOnly":true}]`,
 			},
-			volumes:   []string{"pv-multi-1", "pv-multi-2"},
-			wantError: "not supported in current environment",
+			volumes: []string{"pv-multi-1", "pv-multi-2"},
 		},
 		{
 			name:         "clone fail with invalid csi mount json in checkpoint annotation",

@@ -142,7 +142,24 @@ func (i *Infra) cloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	// an unparsable or unresolvable config fails fast before create.
 	csiMount := mounts.options
 	if csiMount == nil {
-		csiMount, err = runtime.ResolveCSIMountFromAnnotation(ctx, sbx.Sandbox, sbx.Cache.GetClient(), sbx.Cache, sbx.storageRegistry)
+		// Restored mounts are authorized against the caller's team namespace
+		// exactly like requested mounts, independent of the checkpoint
+		// location. The annotation's PvName is the volume identity; the
+		// generated publish VolumeId carries a random suffix and is not.
+		restoredConfigs, parseErr := runtime.GetCsiMountExtensionRequest(sbx.Sandbox)
+		if parseErr != nil {
+			return nil, metrics, fmt.Errorf("failed to parse csi mount config from annotation: %w", parseErr)
+		}
+		restoredIDs := make([]string, 0, len(restoredConfigs))
+		for _, cfg := range restoredConfigs {
+			restoredIDs = append(restoredIDs, cfg.PvName)
+		}
+		if authErr := i.authorizeMountVolumes(ctx, opts.UserNamespace, restoredIDs); authErr != nil {
+			return nil, metrics, authErr
+		}
+		// Restored mounts resolve drivers through the same infra registry as
+		// requested mounts.
+		csiMount, err = runtime.ResolveCSIMountFromAnnotation(ctx, sbx.Sandbox, sbx.Cache.GetClient(), sbx.Cache, i.StorageRegistry)
 		if err != nil {
 			return nil, metrics, err
 		}
