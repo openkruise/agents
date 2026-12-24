@@ -632,9 +632,6 @@ func (r *SandboxReconciler) ensurePhase(ctx context.Context, logger klog.Logger,
 		resumedCond := sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionResumed))
 		if resumeErr == nil && resumedCond != nil && resumedCond.Status == metav1.ConditionTrue {
 			r.finalizeResumePhase(ctx, args)
-		} else if deadline := core.ReclaimReadyDeadline(args.Pod, resumedCond); !deadline.IsZero() {
-			// A persistently unready Pod may produce no more events.
-			requeueAfter = earlierRequeue(requeueAfter, max(time.Until(deadline), time.Millisecond))
 		}
 		tracing.EndSpan(ctx, span, resumeErr)
 		return requeueAfter, nil, nil, resumeErr

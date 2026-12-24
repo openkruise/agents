@@ -1958,18 +1958,22 @@ func TestSandboxPodEventHandler_EnqueuesOwningSandbox(t *testing.T) {
 		assert.Equal(t, wantKey, item.NamespacedName)
 	})
 
-	for _, change := range []string{"phase", "owner only"} {
+	for _, change := range []string{"phase", "owner only", "readiness"} {
 		t.Run("Update/"+change, func(t *testing.T) {
 			q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
 			defer q.ShutDown()
 
 			oldPod := newDonorPod()
 			newPod := newDonorPod()
-			if change == "owner only" {
+			switch change {
+			case "owner only":
 				oldPod.OwnerReferences[0].Name = "donor"
 				oldPod.OwnerReferences[0].UID = "donor-uid"
-			} else {
+			case "phase":
 				newPod.Status.Phase = corev1.PodRunning
+			case "readiness":
+				oldPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+				newPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 			}
 
 			handler.Update(context.Background(), event.TypedUpdateEvent[client.Object]{ObjectOld: oldPod, ObjectNew: newPod}, q)

@@ -1420,61 +1420,45 @@ func TestReconcile_ReclaimInterruptedDelivery(t *testing.T) {
 	}
 }
 
-func TestReconcile_ReclaimPodReadyDeadline(t *testing.T) {
-	ctx := t.Context()
-	box, warm := pendingReclaimDelivery()
-	boundAt := time.Now().Truncate(time.Second).Add(-5 * time.Second)
-	resumed := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed))
-	resumed.LastTransitionTime = metav1.NewTime(boundAt)
-	deadline := boundAt.Add(15 * time.Second)
-	shutdown := deadline.Add(-4 * time.Second)
-	box.Spec.ShutdownTime = ptr.To(metav1.NewTime(shutdown))
-	warm.Status.Conditions[0].Status = corev1.ConditionFalse
-	r := newReclaimReconciler(t, box, interceptor.Funcs{}, warm)
-	// Respect an earlier shutdown timer. Removing it must not restart the budget.
-	for _, next := range []time.Time{shutdown, deadline} {
-		remaining := time.Until(next)
-		result := reconcileAndRead(t, ctx, r, box)
-		require.LessOrEqual(t, result.RequeueAfter, remaining)
-		require.GreaterOrEqual(t, result.RequeueAfter, time.Until(next))
-		require.Equal(t, agentsv1alpha1.SandboxResuming, box.Status.Phase)
-		require.Zero(t, box.Status.ReclaimCount)
-		if box.Spec.ShutdownTime != nil {
-			box.Spec.ShutdownTime = nil
-			require.NoError(t, r.Update(ctx, box))
-		}
-	}
-
-	warm.Status.Conditions[0].Status = corev1.ConditionTrue
-	require.NoError(t, r.Status().Update(ctx, warm))
-	require.Zero(t, reconcileAndRead(t, ctx, r, box).RequeueAfter)
-	require.Equal(t, agentsv1alpha1.SandboxRunning, box.Status.Phase)
-	require.EqualValues(t, 1, box.Status.ReclaimCount)
-}
-
-func TestReconcile_ReclaimColdFallback(t *testing.T) {
+func TestReconcile_ReclaimWaitsForPodReady(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		change func(*corev1.Pod)
 	}{
-		{"revision changed", func(p *corev1.Pod) { p.Labels[agentsv1alpha1.PodLabelTemplateHash] = "unexpected-revision" }},
-		{"readiness timed out", func(p *corev1.Pod) { p.Status.Conditions[0].Status = corev1.ConditionFalse }},
+		{"not ready", func(p *corev1.Pod) { p.Status.Conditions[0].Status = corev1.ConditionFalse }},
 		{"readiness missing", func(p *corev1.Pod) { p.Status.Conditions = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
 			box, warm := pendingReclaimDelivery()
-			box.Status.ReclaimCount = 1
 			resumed := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed))
-			resumed.LastTransitionTime = metav1.NewTime(time.Now().Add(-16 * time.Second))
+			resumed.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Minute))
+			ready := warm.Status.Conditions[0]
 			tc.change(warm)
-			requireReclaimColdFallback(t, box, warm)
+			r := newReclaimReconciler(t, box, interceptor.Funcs{}, warm)
+
+			require.Equal(t, ctrl.Result{}, reconcileAndRead(t, ctx, r, box))
+			require.Equal(t, agentsv1alpha1.SandboxResuming, box.Status.Phase)
+			require.Zero(t, box.Status.ReclaimCount)
+			require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimDrift,
+				sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed)).Reason)
+
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(warm), warm))
+			warm.Status.Conditions = []corev1.PodCondition{ready}
+			require.NoError(t, r.Status().Update(ctx, warm))
+			require.Zero(t, reconcileAndRead(t, ctx, r, box).RequeueAfter)
+			require.Equal(t, agentsv1alpha1.SandboxRunning, box.Status.Phase)
+			require.Equal(t, warm.UID, box.Status.PodInfo.PodUID)
+			require.EqualValues(t, 1, box.Status.ReclaimCount)
 		})
 	}
 }
 
-func requireReclaimColdFallback(t *testing.T, box *agentsv1alpha1.Sandbox, warm *corev1.Pod) {
-	t.Helper()
+func TestReconcile_ReclaimColdFallback(t *testing.T) {
 	ctx := t.Context()
+	box, warm := pendingReclaimDelivery()
+	box.Status.ReclaimCount = 1
+	warm.Labels[agentsv1alpha1.PodLabelTemplateHash] = "unexpected-revision"
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
 	funcs := failStatusWrite(1)
 	funcs.List = func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {

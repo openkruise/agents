@@ -5342,8 +5342,6 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 			box.Status.UpdateRevision, box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = revision.HashPodTemplate(box.Spec.Template)
 			box.Spec.Lifecycle = &agentsv1alpha1.SandboxLifecycle{PostResume: &agentsv1alpha1.LifecycleAction{Exec: &corev1.ExecAction{Command: []string{"restore"}}}}
 			control, cli, _ := newControl(t, box, donor, pod)
-			// Earlier resume attempts must not consume the new binding's readiness budget.
-			sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed)).LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Minute))
 			args := EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()}
 			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
 			require.Equal(t, pod.UID, args.NewStatus.PodInfo.PodUID)
@@ -5372,8 +5370,6 @@ func TestCommonControl_handleResume_Reclaim(t *testing.T) {
 			require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimDrift, resumed.Reason)
 			require.Nil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.RuntimeInitialized)))
 			require.Nil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook)))
-			// Readiness wins even if the controller observes the event after the deadline.
-			resumed.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Minute))
 			pod.Status.Conditions[0].Status = corev1.ConditionTrue
 			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
 			require.Equal(t, agentsv1alpha1.SandboxRunning, args.NewStatus.Phase)

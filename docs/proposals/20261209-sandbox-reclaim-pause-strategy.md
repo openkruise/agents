@@ -87,7 +87,9 @@ flowchart TD
     F --> I[Clean up donor and check Pod readiness]
     I -->|Ready| K[Persist Resumed and increment reclaimCount]
     K --> G[Initialize and restore mounts]
-    I -->|Binding changed, incompatible Pod or readiness timeout| J[Persist cold fallback and remove the adopted Pod]
+    I -->|Awaiting readiness| L[Wait for a Pod event]
+    L --> I
+    I -->|Binding changed or incompatible Pod| J[Persist cold fallback and remove the adopted Pod]
     J --> E
     E --> G
     G --> H[Run PostResume and publish readiness]
@@ -107,15 +109,13 @@ A direct wake can complete in one reconcile using the API server's write respons
    once in a version-checked write. A conflict leaves the receiver in `Resuming`.
    A cold start never increments the count.
 
-If the bound Pod loses readiness, requeue for 15 seconds after the binding
-timestamp saved with `Resumed=False`. Retries keep this deadline. A Ready Pod
-proceeds immediately, even on a late check. Otherwise, at expiry persist
-`ReclaimColdStart` before deleting the bound Pod by UID and creating a replacement.
+If the bound Pod loses readiness, keep the binding and wait for a Pod event.
+Resume on the same Pod when it becomes Ready.
 
 Both paths then initialize the runtime, wait for required approval, issue
 credentials, restore mounts from `e2b.agents.kruise.io/csi-volume-config` and run
-PostResume before publishing Ready. These steps have no Reclaim deadline. Idle
-time in the pool does not count toward auto-pause.
+PostResume before publishing Ready. Idle time in the pool does not count
+toward auto-pause.
 
 ### Recovery
 
@@ -151,7 +151,7 @@ across retries. A prior generation of the same Sandbox still waits for GC.
 | --- | --- |
 | `ReclaimAdopt` / `ReclaimDrift` | Adopted the same / a different template revision. |
 | `ReclaimNoStock` | No pool or eligible donor. Start cold creation in the same reconcile. |
-| `ReclaimColdStart` | Binding changed, Pod is incompatible or readiness timed out. Skip further pool picks. |
+| `ReclaimColdStart` | Binding changed or the Pod is incompatible. Skip further pool picks. |
 | `ReclaimFailed` | Receiver PVCs cause immediate cold creation. Missing approval configuration blocks adoption. A terminal Pod ends resume. |
 
 The controller logs each successful donor lock, Pod ownership transfer and
@@ -183,7 +183,7 @@ kubectl get sandbox -A -o json \
 - Unit and admission tests cover strategy defaults, PVC restrictions,
   donor exclusion during and after recycle, selection errors, competing locks,
   single-reconcile delivery with a stale cache, interrupted transfers, name reuse,
-  probe compatibility, idle timing, readiness recovery, timeout and immediate
+  probe compatibility, idle timing, readiness recovery and immediate
   cold fallback. Verify CRD installation with envtest.
 - E2E cases cover pool rollouts, first adoption, marker recovery, PostResume
   on the same container with restored claim variables, metadata across
