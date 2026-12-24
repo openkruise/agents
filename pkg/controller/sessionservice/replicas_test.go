@@ -244,13 +244,13 @@ func TestMemberCredentialsFromTemplate(t *testing.T) {
 	}{
 		{name: "business only"},
 		{name: "agent-runtime without exposed runtime port", withRuntime: true},
-		{name: "malformed init request is discarded", withRuntime: true, malformed: true},
+		{name: "malformed init request is preserved", withRuntime: true, malformed: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			parent := serving(1)
 			parent.Annotations = map[string]string{sessionbinding.AccessTokenAnnotation: "parent-token"}
 			parent.Spec.Template.Annotations = map[string]string{
-				sessionbinding.AccessTokenAnnotation: "parent-token",
+				sessionbinding.AccessTokenAnnotation: "template-token",
 				agents.AnnotationRuntimeAccessToken:  "shared-token",
 				agents.AnnotationEnvdAccessToken:     "legacy-token",
 				agents.AnnotationRuntimeURL:          "http://old.example.org",
@@ -268,15 +268,14 @@ func TestMemberCredentialsFromTemplate(t *testing.T) {
 			sbx := newMember(parent, "revision")
 			require.Equal(t, before, parent)
 			require.Equal(t, parent.Spec.Runtimes, sbx.Spec.Runtimes)
-			require.Empty(t, sbx.Spec.Template.Annotations)
-			require.NotContains(t, sbx.Annotations, agents.AnnotationInitRuntimeRequest)
-			require.NotContains(t, sbx.Annotations, sessionbinding.AccessTokenAnnotation)
-			require.NotContains(t, sbx.Annotations, agents.AnnotationEnvdAccessToken)
-			require.NotContains(t, sbx.Annotations, agents.AnnotationRuntimeURL)
-			require.NotContains(t, sbx.Annotations, agents.AnnotationEnvdURL)
-			require.NotContains(t, sbx.Annotations, agents.AnnotationRuntimeTLSPort)
+			require.Equal(t, parent.Spec.Template.Annotations, sbx.Spec.Template.Annotations)
 			token := sbx.Annotations[agents.AnnotationRuntimeAccessToken]
 			require.NoError(t, uuid.Validate(token))
+			require.NotEqual(t, parent.Spec.Template.Annotations[agents.AnnotationRuntimeAccessToken], token)
+			want := maps.Clone(parent.Spec.Template.Annotations)
+			want[sessionbinding.BindingsAnnotation] = "{}"
+			want[agents.AnnotationRuntimeAccessToken] = token
+			require.Equal(t, want, sbx.Annotations)
 		})
 	}
 }

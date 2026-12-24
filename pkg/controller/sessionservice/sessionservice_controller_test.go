@@ -39,6 +39,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	clientrecord "k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -172,6 +173,41 @@ func TestSessionServiceAccessTokenLifecycle(t *testing.T) {
 	reconcileRolling(t, r, recreated)
 	require.NoError(t, uuid.Validate(recreated.Annotations[sessionbinding.AccessTokenAnnotation]))
 	require.NotEqual(t, token, recreated.Annotations[sessionbinding.AccessTokenAnnotation])
+}
+
+func TestSessionServiceAccessTokenWarning(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		token       string
+		wantWarning bool
+	}{
+		{name: "valid", token: uuid.NewString()},
+		{name: "missing hyphens", token: strings.ReplaceAll(uuid.NewString(), "-", ""), wantWarning: true},
+		{name: "invalid UUID", token: strings.Repeat("x", 36), wantWarning: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := serving(1)
+			parent.Annotations = map[string]string{sessionbinding.AccessTokenAnnotation: tt.token}
+			c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent).Build()
+			r := NewReconciler(c)
+			recorder := clientrecord.NewFakeRecorder(10)
+			r.recorder = recorder
+			reconcileRolling(t, r, parent)
+			require.Equal(t, tt.token, parent.Annotations[sessionbinding.AccessTokenAnnotation])
+			var members agents.SandboxList
+			require.NoError(t, c.List(t.Context(), &members))
+			require.Len(t, members.Items, 1)
+			if !tt.wantWarning {
+				require.Empty(t, recorder.Events)
+				return
+			}
+			require.Len(t, recorder.Events, 1)
+			warning := <-recorder.Events
+			require.Contains(t, warning, "Warning InvalidAccessToken")
+			require.Contains(t, warning, sessionbinding.AccessTokenAnnotation)
+			require.NotContains(t, warning, tt.token)
+		})
+	}
 }
 
 func TestEffectiveMembers(t *testing.T) {
