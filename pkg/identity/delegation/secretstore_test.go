@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -699,7 +700,7 @@ func TestCreateRefusesADuplicateState(t *testing.T) {
 func TestRecordsAreSealedAtRest(t *testing.T) {
 	sessions, delegations, c := newStores(t)
 	ctx := context.Background()
-	now := time.Now()
+	now := time.Date(2026, time.December, 1, 10, 0, 0, 0, time.FixedZone("UTC+8", 8*60*60))
 
 	session := testSession(now)
 	if err := sessions.Create(ctx, session); err != nil {
@@ -711,9 +712,12 @@ func TestRecordsAreSealedAtRest(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		secret  string
-		secrets []string
+		name      string
+		secret    string
+		secrets   []string
+		userHash  string
+		agentHash string
+		metadata  map[string]string
 	}{
 		{
 			name:    "session",
@@ -724,7 +728,15 @@ func TestRecordsAreSealedAtRest(t *testing.T) {
 			name:   "delegation",
 			secret: DelegationSecretName(testDelegationKey()),
 			secrets: []string{
-				record.AccessToken, record.RefreshToken, record.ExternalAccountID,
+				record.AccessToken, record.RefreshToken, record.ExternalAccountID, record.Key.UserIssuer, record.Key.UserSubject,
+			},
+			userHash:  "h2i7rbk5uvpsfpfagwsiala7tokoaf72hd5an7264sdsy5db2m2a",
+			agentHash: "ahykhqotnr7yxui3yv7avoqq6wlh7oqdubd6gdt7svq2l6uc3fna",
+			metadata: map[string]string{
+				"expiresAt":   "2026-12-01T03:00:00Z",
+				"refreshedAt": "2026-12-01T02:00:00Z",
+				"scope":       "repo:status",
+				"grant":       "UserFederation",
 			},
 		},
 	}
@@ -753,6 +765,23 @@ func TestRecordsAreSealedAtRest(t *testing.T) {
 						t.Errorf("%q appears in label %s", secret, name)
 					}
 				}
+			}
+			if got := stored.Labels["identity.agents.kruise.io/user-id-hash"]; got != tt.userHash {
+				t.Error("unexpected user identity digest label")
+			}
+			if got := stored.Labels["identity.agents.kruise.io/workload-identity-hash"]; got != tt.agentHash {
+				t.Error("unexpected workload identity digest label")
+			}
+			raw, exists := stored.Data["metadata"]
+			if tt.metadata == nil {
+				if exists {
+					t.Error("session must not carry delegation diagnostics")
+				}
+				return
+			}
+			var metadata map[string]string
+			if err := json.Unmarshal(raw, &metadata); err != nil || !maps.Equal(metadata, tt.metadata) {
+				t.Error("delegation metadata does not contain exactly the expected diagnostics")
 			}
 		})
 	}
@@ -804,7 +833,7 @@ func TestARecordCannotBeMovedToAnotherAddress(t *testing.T) {
 // TestDelegationPutIsCompareAndSwap covers the §4.4 races: a callback
 // completing, a refresh rotating tokens and an invalidation clearing them.
 func TestDelegationPutIsCompareAndSwap(t *testing.T) {
-	_, delegations, _ := newStores(t)
+	_, delegations, c := newStores(t)
 	ctx := context.Background()
 	now := time.Now()
 
@@ -816,10 +845,26 @@ func TestDelegationPutIsCompareAndSwap(t *testing.T) {
 		t.Fatal("create did not record a version")
 	}
 
+	// Start the race from a legacy Secret at its original address.
+	secretKey := client.ObjectKey{Namespace: storeNamespace, Name: "user-delegation-xzjdpi5lh4bnaypy2mntzie-enqbcv1jolnwtfmo4rk"}
+	stored := &corev1.Secret{}
+	if err := c.Get(ctx, secretKey, stored); err != nil {
+		t.Fatalf("read the stored Secret at its legacy address: %v", err)
+	}
+	delete(stored.Labels, "identity.agents.kruise.io/user-id-hash")
+	delete(stored.Labels, "identity.agents.kruise.io/workload-identity-hash")
+	delete(stored.Data, "metadata")
+	if err := c.Update(ctx, stored); err != nil {
+		t.Fatalf("store the legacy Secret: %v", err)
+	}
+
 	// Two readers both see the same version.
 	first, err := delegations.Get(ctx, testDelegationKey())
 	if err != nil {
-		t.Fatalf("first read: %v", err)
+		t.Fatalf("read legacy delegation: %v", err)
+	}
+	if first.AccessToken != record.AccessToken || first.RefreshToken != record.RefreshToken {
+		t.Fatal("legacy delegation did not restore its credentials")
 	}
 	second, err := delegations.Get(ctx, testDelegationKey())
 	if err != nil {
@@ -848,6 +893,25 @@ func TestDelegationPutIsCompareAndSwap(t *testing.T) {
 	}
 	if got.State != DelegationActive {
 		t.Errorf("state is %q, want the losing writer not to have applied", got.State)
+	}
+
+	got.State = DelegationNeedsReauthorization
+	got.AccessToken, got.RefreshToken, got.AccessTokenExpiresAt = "", "", time.Time{}
+	got.UpdatedAt = now.Add(time.Minute)
+	if err := delegations.Put(ctx, got); err != nil {
+		t.Fatalf("invalidate the current delegation: %v", err)
+	}
+	if err := c.Get(ctx, secretKey, stored); err != nil {
+		t.Fatalf("read the invalidated Secret: %v", err)
+	}
+	if stored.Labels["identity.agents.kruise.io/user-id-hash"] == "" ||
+		stored.Labels["identity.agents.kruise.io/workload-identity-hash"] == "" {
+		t.Error("updating a legacy delegation did not add its identity digests")
+	}
+	var metadata map[string]string
+	want := map[string]string{"scope": "repo:status", "grant": "UserFederation"}
+	if err := json.Unmarshal(stored.Data["metadata"], &metadata); err != nil || !maps.Equal(metadata, want) {
+		t.Error("invalidated delegation must not report expiry or refresh timestamps")
 	}
 }
 

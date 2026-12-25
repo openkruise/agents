@@ -19,6 +19,7 @@ package delegation
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -50,11 +51,16 @@ const (
 // agent identity and a provider are resource names, a namespace is a
 // namespace, and a state digest is what section 6.4 stores in place of the
 // state precisely because it cannot complete a flow on its own. No label
-// carries a user identifier; those stay inside the sealed payload.
+// carries a raw user identifier.
 const (
 	LabelRecordKind         = "identity.agents.kruise.io/record"
 	LabelAgentIdentity      = "identity.agents.kruise.io/agent-identity"
 	LabelCredentialProvider = "identity.agents.kruise.io/credential-provider"
+
+	// These diagnostic labels belong only to final delegations. Workload
+	// identity here is the logical AgentIdentity, not a Sandbox instance.
+	userIDHashLabel           = "identity.agents.kruise.io/user-id-hash"
+	workloadIdentityHashLabel = "identity.agents.kruise.io/workload-identity-hash"
 
 	// LabelSessionNamespace and LabelStateDigest are carried on a session
 	// alone, not a delegation, and exist for one reason: ResolveStateDigest.
@@ -78,13 +84,16 @@ const (
 	launchDigestLabel = "identity.agents.kruise.io/launch-digest"
 )
 
-// payloadKey is the single Secret data key holding the sealed record.
+// payloadKey holds the entire sealed record.
 //
 // One opaque blob rather than a field per value, because the fields are sealed
 // together under associated data that binds them to this address. Splitting
 // them would invite sealing each on its own, and a record whose fields can be
 // mixed and matched from different records is not bound to anything.
 const payloadKey = "payload"
+
+// delegationMetadataKey holds plaintext diagnostics and is not read for authorization.
+const delegationMetadataKey = "metadata"
 
 // namePrefix keeps the two kinds apart in the namespace and makes a stray
 // record recognisable.
@@ -105,8 +114,8 @@ const (
 // secretStore is what the two stores share: a client, a keyring and the one
 // namespace every record lives in.
 //
-// Every record is sealed before it is written, so a reader of the Secret sees
-// ciphertext. The root key is held in a file mount and never in a Secret
+// Every record's credential payload is sealed before it is written. The root
+// key is held in a file mount and never in a Secret
 // alongside these, because a key reachable by the same RBAC grant as the
 // ciphertext protects nothing.
 //
@@ -263,8 +272,18 @@ func DelegationSecretName(key DelegationKey) string {
 		key.AgentIdentity, key.CredentialProvider)
 }
 
-// digestOf hashes length-prefixed parts into an unpadded base64url string.
+// digestOf encodes the hash of length-prefixed parts for an existing Secret name.
 func digestOf(parts ...string) string {
+	// Preserve the existing DNS-safe encoding: it is part of the record address.
+	return toDNS(base64.RawURLEncoding.EncodeToString(hashParts(parts...)))
+}
+
+// delegationDigestLabel keeps the full hash in a label-safe alphabet.
+func delegationDigestLabel(parts ...string) string {
+	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(hashParts(parts...)))
+}
+
+func hashParts(parts ...string) []byte {
 	digest := sha256.New()
 	for _, part := range parts {
 		var length [8]byte
@@ -272,10 +291,7 @@ func digestOf(parts ...string) string {
 		digest.Write(length[:])
 		digest.Write([]byte(part))
 	}
-	// Lowercased because a Secret name must be a DNS subdomain, and base64url
-	// is mixed case. Lowercasing folds two digests together only with
-	// probability far below the collision rate of the hash itself.
-	return toDNS(base64.RawURLEncoding.EncodeToString(digest.Sum(nil)))
+	return digest.Sum(nil)
 }
 
 // toDNS maps base64url output into the lowercase alphanumeric set a Secret
@@ -796,24 +812,48 @@ func (s *SecretDelegationStore) Put(ctx context.Context, record *Delegation) err
 		State:                string(record.State),
 		UpdatedAt:            record.UpdatedAt,
 	}
-	sealed, err := s.seal(payload, delegationContext(DelegationSecretName(record.Key))...)
+	name := DelegationSecretName(record.Key)
+	sealed, err := s.seal(payload, delegationContext(name)...)
 	if err != nil {
 		return err
 	}
 
+	var refreshedAt time.Time
+	// Active credentials are written on exchange or refresh. Invalidation
+	// also advances UpdatedAt, but must not report a successful refresh.
+	if record.State == DelegationActive && record.AccessToken != "" {
+		refreshedAt = record.UpdatedAt.UTC()
+	}
+	metadata, err := json.Marshal(struct {
+		ExpiresAt   time.Time `json:"expiresAt,omitzero"`
+		RefreshedAt time.Time `json:"refreshedAt,omitzero"`
+		Scope       string    `json:"scope"`
+		Grant       string    `json:"grant"`
+	}{
+		ExpiresAt:   record.AccessTokenExpiresAt.UTC(),
+		RefreshedAt: refreshedAt,
+		Scope:       strings.Join(record.Scopes, " "),
+		Grant:       "UserFederation",
+	})
+	if err != nil {
+		return fmt.Errorf("delegation: encode diagnostic metadata: %w", err)
+	}
+
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        DelegationSecretName(record.Key),
+			Name:        name,
 			Namespace:   s.namespace,
 			Annotations: providerAnnotations(record.Key.Namespace, record.Key.CredentialProvider, record.ProviderUID),
 			Labels: map[string]string{
-				LabelRecordKind:         delegationRecordKind,
-				LabelAgentIdentity:      safeLabelValue(record.Key.AgentIdentity),
-				LabelCredentialProvider: safeLabelValue(record.Key.CredentialProvider),
+				LabelRecordKind:           delegationRecordKind,
+				LabelAgentIdentity:        safeLabelValue(record.Key.AgentIdentity),
+				LabelCredentialProvider:   safeLabelValue(record.Key.CredentialProvider),
+				userIDHashLabel:           delegationDigestLabel("delegation-user-v1", record.Key.UserIssuer, record.Key.UserSubject),
+				workloadIdentityHashLabel: delegationDigestLabel("delegation-agent-v1", record.Key.Namespace, record.Key.AgentIdentity),
 			},
 		},
 		Type: DelegationSecretType,
-		Data: map[string][]byte{payloadKey: sealed},
+		Data: map[string][]byte{payloadKey: sealed, delegationMetadataKey: metadata},
 	}
 
 	if record.Version == "" {
