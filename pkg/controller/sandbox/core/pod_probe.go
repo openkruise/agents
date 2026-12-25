@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -45,6 +46,19 @@ import (
 )
 
 var podGVK = schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
+
+// annotationProbeUpdateBaselines snapshots the Pod condition of a probe whose
+// definition changed under the same name, keeping its old result pending.
+const annotationProbeUpdateBaselines = "agents.kruise.io/probe-update-baselines"
+
+type probeStaleBaseline struct {
+	UpdatedAt          time.Time              `json:"updatedAt"`
+	Status             corev1.ConditionStatus `json:"status"`
+	Reason             string                 `json:"reason,omitempty"`
+	Message            string                 `json:"message,omitempty"`
+	LastTransitionTime time.Time              `json:"lastTransitionTime"`
+	LastProbeTime      time.Time              `json:"lastProbeTime"`
+}
 
 // podProbeItem represents a single probe entry in the kruise.io/podprobe annotation.
 // This struct follows the PodProbeMarker Serverless protocol format.
@@ -292,10 +306,14 @@ func (m *PodProbeManager) EnsureProbe(ctx context.Context, box *agentsv1alpha1.S
 		return fmt.Errorf("failed to check node type: %w", err)
 	}
 
+	var staleBaselines map[string]probeStaleBaseline
+	var staleVirtualProbes map[string]bool
 	if virtual {
 		logPodProbeAnnotationDrift(ctx, box, pod)
+		staleVirtualProbes = driftedVirtualProbes(box, pod)
 	} else {
-		if err := m.ensurePodProbeMarker(ctx, box, pod); err != nil {
+		staleBaselines, err = m.ensurePodProbeMarker(ctx, box, pod)
+		if err != nil {
 			return err
 		}
 		// TODO: the creation-time annotation is inert on a real node — only the
@@ -311,7 +329,7 @@ func (m *PodProbeManager) EnsureProbe(ctx context.Context, box *agentsv1alpha1.S
 	}
 
 	// Sync probe conditions from Pod to Sandbox (handles add/update/remove).
-	m.syncConditions(box, pod, newStatus)
+	m.syncConditions(box, pod, newStatus, staleBaselines, staleVirtualProbes)
 	return nil
 }
 
@@ -331,6 +349,37 @@ func logPodProbeAnnotationDrift(ctx context.Context, box *agentsv1alpha1.Sandbox
 	klog.FromContext(ctx).Info("pod probe annotation does not match spec.probes and cannot be updated after pod creation; recreate the pod to apply the change")
 }
 
+// driftedVirtualProbes returns probes whose definition differs from the
+// same-named entry in the Pod's immutable creation-time podprobe annotation.
+func driftedVirtualProbes(box *agentsv1alpha1.Sandbox, pod *corev1.Pod) map[string]bool {
+	var items []podProbeItem
+	if err := json.Unmarshal([]byte(pod.Annotations[agentsv1alpha1.AnnotationPodProbe]), &items); err != nil {
+		return nil
+	}
+	defaultContainer := ""
+	if len(pod.Spec.Containers) > 0 {
+		defaultContainer = pod.Spec.Containers[0].Name
+	}
+	drifted := make(map[string]bool)
+	for i := range box.Spec.Probes {
+		probe := &box.Spec.Probes[i]
+		containerName := probe.ContainerName
+		if containerName == "" {
+			containerName = defaultContainer
+		}
+		for _, item := range items {
+			if item.Name != probe.Name {
+				continue
+			}
+			if item.ContainerName != containerName || !reflect.DeepEqual(item.Probe, probe.Probe) {
+				drifted[probe.Name] = true
+			}
+			break
+		}
+	}
+	return drifted
+}
+
 // reportKruiseCRDMissing logs and emits a Warning event for an unavailable
 // PodProbeMarker CRD, and still returns the error so the reconcile keeps
 // retrying. KruiseIntegrationGate is the operator's declaration that the cluster
@@ -347,54 +396,144 @@ func (m *PodProbeManager) reportKruiseCRDMissing(ctx context.Context, box *agent
 
 // ensurePodProbeMarker creates or updates the sandbox's PodProbeMarker, owned by
 // the pod so Kubernetes GC deletes it when the pod goes away (pause/terminate).
-// It is a no-op unless KruiseIntegrationGate is enabled.
-func (m *PodProbeManager) ensurePodProbeMarker(ctx context.Context, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
+// It is a no-op unless KruiseIntegrationGate is enabled. The returned baselines
+// mark Pod conditions that still carry a previous probe's result.
+func (m *PodProbeManager) ensurePodProbeMarker(ctx context.Context, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) (map[string]probeStaleBaseline, error) {
 	if !kruiseIntegrationEnabled() {
 		// No informer and no marker access: real-node probe conditions stay
 		// Unknown and the pause decision fails closed on them.
-		return nil
+		return nil, nil
 	}
 	if len(box.Spec.Probes) == 0 {
-		return m.deletePodProbeMarker(ctx, box)
+		return nil, m.deletePodProbeMarker(ctx, box)
 	}
 
 	desired := buildPodProbeMarker(box, pod)
 	existing := &kruiseappsv1alpha1.PodProbeMarker{}
 	err := m.Get(ctx, types.NamespacedName{Name: box.Name, Namespace: box.Namespace}, existing)
 	if meta.IsNoMatchError(err) {
-		return m.reportKruiseCRDMissing(ctx, box, err)
+		return nil, m.reportKruiseCRDMissing(ctx, box, err)
 	}
 	if errors.IsNotFound(err) {
 		if err := m.Create(ctx, desired); err != nil {
 			if !errors.IsAlreadyExists(err) {
-				return fmt.Errorf("failed to create PodProbeMarker: %w", err)
+				return nil, fmt.Errorf("failed to create PodProbeMarker: %w", err)
 			}
 			// The cached Get missed a marker that exists: the informer has not
 			// caught up with a just-created marker, or GC has not removed the old
 			// pod's marker yet. Fall through to the update path.
 			if gerr := m.Get(ctx, types.NamespacedName{Name: box.Name, Namespace: box.Namespace}, existing); gerr != nil {
-				return client.IgnoreNotFound(gerr)
+				return nil, client.IgnoreNotFound(gerr)
 			}
 		} else {
 			klog.FromContext(ctx).Info("created PodProbeMarker")
-			return nil
+			return nil, nil
 		}
 	} else if err != nil {
-		return fmt.Errorf("failed to get PodProbeMarker: %w", err)
+		return nil, fmt.Errorf("failed to get PodProbeMarker: %w", err)
 	}
 
+	baselines := parseProbeUpdateBaselines(existing.Annotations)
 	// Re-point the OwnerReference when the pod was recreated — same name, new UID
 	// — otherwise GC of the old pod deletes the surviving marker and probe
 	// delivery drops until a later reconcile recreates it.
-	if !podProbeMarkerSpecEqual(existing.Spec, desired.Spec) || !ownerReferencesEqual(existing.OwnerReferences, desired.OwnerReferences) {
+	ownerChanged := !ownerReferencesEqual(existing.OwnerReferences, desired.OwnerReferences)
+	specChanged := !podProbeMarkerSpecEqual(existing.Spec, desired.Spec)
+	if ownerChanged || specChanged {
+		if ownerChanged {
+			// A recreated pod must not inherit the previous pod's stale baselines.
+			baselines = nil
+		}
+		baselines = updateProbeStaleBaselines(baselines, existing.Spec.Probes, desired.Spec.Probes, pod)
+		if err := setProbeUpdateBaselines(existing, baselines); err != nil {
+			return nil, err
+		}
 		existing.Spec = desired.Spec
 		existing.OwnerReferences = desired.OwnerReferences
 		if err := m.Update(ctx, existing); err != nil {
-			return fmt.Errorf("failed to update PodProbeMarker: %w", err)
+			return nil, fmt.Errorf("failed to update PodProbeMarker: %w", err)
 		}
 		klog.FromContext(ctx).Info("updated PodProbeMarker")
 	}
+	return baselines, nil
+}
+
+// updateProbeStaleBaselines records the current Pod condition of every probe
+// whose definition changed under the same name, and drops removed probes.
+func updateProbeStaleBaselines(previous map[string]probeStaleBaseline, existingProbes, desiredProbes []kruiseappsv1alpha1.PodContainerProbe, pod *corev1.Pod) map[string]probeStaleBaseline {
+	existingByName := make(map[string]kruiseappsv1alpha1.PodContainerProbe, len(existingProbes))
+	for _, probe := range existingProbes {
+		existingByName[probe.Name] = probe
+	}
+	next := make(map[string]probeStaleBaseline)
+	for _, desired := range desiredProbes {
+		if existingProbe, ok := existingByName[desired.Name]; ok && !reflect.DeepEqual(existingProbe, desired) {
+			if podCond := findPodCondition(pod, desired.PodConditionType); podCond != nil {
+				next[desired.Name] = probeStaleBaseline{
+					UpdatedAt:          time.Now(),
+					Status:             podCond.Status,
+					Reason:             probeConditionReason(podCond),
+					Message:            podCond.Message,
+					LastTransitionTime: podCond.LastTransitionTime.Time,
+					LastProbeTime:      podCond.LastProbeTime.Time,
+				}
+			}
+			continue
+		}
+		if baseline, ok := previous[desired.Name]; ok {
+			next[desired.Name] = baseline
+		}
+	}
+	if len(next) == 0 {
+		return nil
+	}
+	return next
+}
+
+func parseProbeUpdateBaselines(annotations map[string]string) map[string]probeStaleBaseline {
+	raw := annotations[annotationProbeUpdateBaselines]
+	if raw == "" {
+		return nil
+	}
+	var baselines map[string]probeStaleBaseline
+	if err := json.Unmarshal([]byte(raw), &baselines); err != nil || len(baselines) == 0 {
+		return nil
+	}
+	return baselines
+}
+
+func setProbeUpdateBaselines(marker *kruiseappsv1alpha1.PodProbeMarker, baselines map[string]probeStaleBaseline) error {
+	if len(baselines) == 0 {
+		delete(marker.Annotations, annotationProbeUpdateBaselines)
+		if len(marker.Annotations) == 0 {
+			marker.Annotations = nil
+		}
+		return nil
+	}
+	data, err := json.Marshal(baselines)
+	if err != nil {
+		return fmt.Errorf("failed to marshal probe update baselines: %w", err)
+	}
+	if marker.Annotations == nil {
+		marker.Annotations = map[string]string{}
+	}
+	marker.Annotations[annotationProbeUpdateBaselines] = string(data)
 	return nil
+}
+
+// isPodConditionStale reports whether a Pod probe condition is still the
+// pre-update result captured in baseline.
+func isPodConditionStale(podCond *corev1.PodCondition, baseline probeStaleBaseline) bool {
+	if (!podCond.LastProbeTime.IsZero() &&
+		(podCond.LastProbeTime.Time.After(baseline.UpdatedAt) || !podCond.LastProbeTime.Time.Equal(baseline.LastProbeTime))) ||
+		(!podCond.LastTransitionTime.IsZero() &&
+			(podCond.LastTransitionTime.Time.After(baseline.UpdatedAt) || !podCond.LastTransitionTime.Time.Equal(baseline.LastTransitionTime))) ||
+		podCond.Status != baseline.Status ||
+		probeConditionReason(podCond) != baseline.Reason ||
+		podCond.Message != baseline.Message {
+		return false
+	}
+	return true
 }
 
 // ownerReferencesEqual compares owner identity, ignoring the controller and
@@ -447,12 +586,14 @@ func (m *PodProbeManager) isVirtualNode(ctx context.Context, nodeName string) (b
 }
 
 // syncConditions synchronizes probe-related Conditions between Pod and Sandbox.
-// Three cases are handled:
+// Four cases are handled:
 //  1. New probe added (or pod condition not yet available): set Unknown condition
 //     so consumers know the probe is pending.
 //  2. Probe removed from spec: remove the corresponding condition.
-//  3. Normal case: sync the pod condition (status/reason/message) to sandbox.
-func (m *PodProbeManager) syncConditions(box *agentsv1alpha1.Sandbox, pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus) {
+//  3. Stale probe result: a same-named probe definition changed and the Pod
+//     condition still holds the previous probe's result; keep it pending.
+//  4. Normal case: sync the pod condition (status/reason/message) to sandbox.
+func (m *PodProbeManager) syncConditions(box *agentsv1alpha1.Sandbox, pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus, staleBaselines map[string]probeStaleBaseline, staleVirtualProbes map[string]bool) {
 	expectedConds := make(map[string]bool)
 	for _, probe := range box.Spec.Probes {
 		condType := agentsv1alpha1.ProbeConditionType(probe.Name)
@@ -463,18 +604,23 @@ func (m *PodProbeManager) syncConditions(box *agentsv1alpha1.Sandbox, pod *corev
 			// Case 1: New probe — pod condition not yet available, set Unknown if not already set.
 			existing := sandboxobservation.Condition(newStatus, condType)
 			if existing == nil {
-				utils.SetSandboxCondition(newStatus, metav1.Condition{
-					Type:               condType,
-					Status:             metav1.ConditionUnknown,
-					Reason:             agentsv1alpha1.ProbeReasonPending,
-					Message:            "probe result not yet available",
-					LastTransitionTime: metav1.Now(),
-				})
+				setPendingProbeCondition(newStatus, condType)
 			}
 			continue
 		}
 
-		// Case 3: Normal sync from pod condition. For a claimed pool Sandbox,
+		stale := staleVirtualProbes[probe.Name]
+		if baseline, ok := staleBaselines[probe.Name]; ok && isPodConditionStale(podCond, baseline) {
+			stale = true
+		}
+		if stale {
+			// Case 3: The Pod condition still carries the previous probe's result.
+			// Keep the Sandbox condition pending so consumers fail closed.
+			setPendingProbeCondition(newStatus, condType)
+			continue
+		}
+
+		// Case 4: Normal sync from pod condition. For a claimed pool Sandbox,
 		// clamp the first effective transition to claim time so probe history
 		// accumulated while warming cannot consume the idle threshold.
 		existing := sandboxobservation.Condition(newStatus, condType)
@@ -508,6 +654,25 @@ func (m *PodProbeManager) syncConditions(box *agentsv1alpha1.Sandbox, pod *corev
 	for _, condType := range toRemove {
 		utils.RemoveSandboxCondition(newStatus, condType)
 	}
+}
+
+// setPendingProbeCondition marks a probe condition pending, preserving its
+// timestamp while pending and resetting it when leaving a prior result.
+func setPendingProbeCondition(newStatus *agentsv1alpha1.SandboxStatus, condType string) {
+	transition := metav1.Now()
+	if existing := sandboxobservation.Condition(newStatus, condType); existing != nil &&
+		existing.Status == metav1.ConditionUnknown &&
+		existing.Reason == agentsv1alpha1.ProbeReasonPending &&
+		!existing.LastTransitionTime.IsZero() {
+		transition = existing.LastTransitionTime
+	}
+	utils.SetSandboxCondition(newStatus, metav1.Condition{
+		Type:               condType,
+		Status:             metav1.ConditionUnknown,
+		Reason:             agentsv1alpha1.ProbeReasonPending,
+		Message:            "probe result not yet available",
+		LastTransitionTime: transition,
+	})
 }
 
 // probeTransitionTime resolves the LastTransitionTime to record for a probe

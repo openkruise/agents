@@ -70,6 +70,7 @@ import (
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
 	"github.com/openkruise/agents/pkg/utils/timeout"
+	kruiseappsv1alpha1 "github.com/openkruise/kruise-api/apps/v1alpha1"
 )
 
 type sandboxPatchBody struct {
@@ -3878,6 +3879,225 @@ func TestSandboxReconciler_AutoPauseBranch(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSandboxReconciler_AutoPauseIgnoresStaleProbeAfterSpecUpdate is the
+// reconcile-level regression test for issue #956: editing a same-named probe
+// and adding an immediate auto-pause rule in one spec update must not pause on
+// the previous probe's Pod condition, but a fresh result from the new probe
+// must still allow the pause.
+func TestSandboxReconciler_AutoPauseIgnoresStaleProbeAfterSpecUpdate(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.AutoPauseControllerGate, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.KruiseIntegrationGate, true)
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+	require.NoError(t, kruiseappsv1alpha1.AddToScheme(scheme))
+
+	const (
+		boxName   = "issue-956"
+		nodeName  = "real-node-1"
+		probeName = "Active"
+	)
+	condType := agentsv1alpha1.ProbeConditionType(probeName)
+	oldTransition := metav1.NewTime(time.Now().Add(-time.Hour))
+	makeProbe := func(command string) agentsv1alpha1.Probe {
+		return agentsv1alpha1.Probe{
+			Name: probeName,
+			Probe: corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"printf", command}},
+			}},
+		}
+	}
+
+	template := &corev1.PodTemplateSpec{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "nginx"}},
+		},
+	}
+	hash, immutable := revision.HashPodTemplate(template)
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        boxName,
+			Namespace:   "default",
+			UID:         types.UID("issue-956-sandbox"),
+			Finalizers:  []string{core.SandboxFinalizer},
+			Annotations: map[string]string{agentsv1alpha1.SandboxHashImmutablePart: immutable},
+		},
+		Spec: agentsv1alpha1.SandboxSpec{
+			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{Template: template},
+			Probes:                  []agentsv1alpha1.Probe{makeProbe("active")},
+			AutoPausePolicy: &agentsv1alpha1.AutoPausePolicy{
+				Pause: &agentsv1alpha1.PausePolicy{
+					WhenProbedIdleState: &agentsv1alpha1.ProbedIdleStateRule{
+						Probe:             probeName,
+						MessageRegex:      "^idle$",
+						ThresholdDuration: &metav1.Duration{Duration: 0},
+					},
+				},
+			},
+		},
+		Status: agentsv1alpha1.SandboxStatus{
+			Phase:          agentsv1alpha1.SandboxRunning,
+			UpdateRevision: hash,
+			PodInfo: agentsv1alpha1.PodInfo{
+				Name:   boxName,
+				PodUID: types.UID("issue-956-pod"),
+			},
+			Conditions: []metav1.Condition{
+				{
+					Type:               condType,
+					Status:             metav1.ConditionTrue,
+					Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+					Message:            "idle",
+					LastTransitionTime: oldTransition,
+				},
+				{
+					Type:               string(agentsv1alpha1.SandboxConditionReady),
+					Status:             metav1.ConditionTrue,
+					Reason:             agentsv1alpha1.SandboxReadyReasonPodReady,
+					LastTransitionTime: oldTransition,
+				},
+			},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      boxName,
+			Namespace: "default",
+			UID:       types.UID("issue-956-pod"),
+			Labels: map[string]string{
+				agentsv1alpha1.PodLabelTemplateHash: hash,
+				agentsv1alpha1.LabelSandboxUID:      string(box.UID),
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion:         agentsv1alpha1.GroupVersion.String(),
+				Kind:               agentsv1alpha1.SandboxControllerKind.Kind,
+				Name:               boxName,
+				UID:                box.UID,
+				Controller:         ptr.To(true),
+				BlockOwnerDeletion: ptr.To(true),
+			}},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:   nodeName,
+			Containers: []corev1.Container{{Name: "main", Image: "nginx"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{
+					Type:               corev1.PodReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: oldTransition,
+				},
+				{
+					Type:               corev1.PodConditionType(condType),
+					Status:             corev1.ConditionTrue,
+					Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+					Message:            "idle",
+					LastTransitionTime: oldTransition,
+					LastProbeTime:      oldTransition,
+				},
+			},
+		},
+	}
+	// The marker still carries the previous probe command, as it would on a
+	// running Sandbox whose spec.probes was just edited.
+	oldMarker := &kruiseappsv1alpha1.PodProbeMarker{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            boxName,
+			Namespace:       "default",
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pod, schema.GroupVersionKind{Version: "v1", Kind: "Pod"})},
+		},
+		Spec: kruiseappsv1alpha1.PodProbeMarkerSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{
+				agentsv1alpha1.LabelSandboxUID: string(box.UID),
+			}},
+			Probes: []kruiseappsv1alpha1.PodContainerProbe{{
+				Name:             probeName,
+				ContainerName:    "main",
+				Probe:            kruiseappsv1alpha1.ContainerProbeSpec{Probe: makeProbe("idle").Probe},
+				PodConditionType: condType,
+			}},
+		},
+	}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&agentsv1alpha1.Sandbox{}).
+		WithObjects(box, pod, oldMarker, node).
+		Build()
+	recorder := record.NewFakeRecorder(100)
+	rl := core.NewRateLimiter()
+	reconciler := &SandboxReconciler{
+		Client:   fakeClient,
+		Scheme:   scheme,
+		recorder: recorder,
+		controls: core.NewSandboxControl(core.SandboxControlArgs{
+			Client:      fakeClient,
+			Recorder:    recorder,
+			RateLimiter: rl,
+			PodControl:  core.NewPodControl(fakeClient, recorder, core.GeneratePodFromSandbox),
+		}),
+		checkpointControl: core.NewCheckpointControl(fakeClient, recorder),
+		rateLimiter:       rl,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: boxName, Namespace: "default"}}
+	core.ResourceVersionExpectations.Delete(box)
+	core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+	t.Cleanup(func() {
+		core.ResourceVersionExpectations.Delete(box)
+		core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+	})
+	getBox := func() *agentsv1alpha1.Sandbox {
+		updated := &agentsv1alpha1.Sandbox{}
+		require.NoError(t, fakeClient.Get(context.Background(), req.NamespacedName, updated))
+		return updated
+	}
+	assertPendingProbe := func(updated *agentsv1alpha1.Sandbox) {
+		cond := sandboxobservation.Condition(&updated.Status, condType)
+		require.NotNil(t, cond)
+		assert.Equal(t, metav1.ConditionUnknown, cond.Status)
+		assert.Equal(t, agentsv1alpha1.ProbeReasonPending, cond.Reason)
+	}
+
+	_, err := reconciler.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	updated := getBox()
+	assert.False(t, updated.Spec.Paused, "first reconcile must not pause on the stale probe result")
+	assertPendingProbe(updated)
+
+	_, err = reconciler.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	updated = getBox()
+	assert.False(t, updated.Spec.Paused, "second reconcile must still ignore the stale probe result")
+	assertPendingProbe(updated)
+
+	// The new probe reports with a fresh LastProbeTime while the message still
+	// matches the idle rule.
+	latestPod := &corev1.Pod{}
+	require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), latestPod))
+	freshProbeTime := metav1.NewTime(time.Now().Add(time.Second))
+	for i := range latestPod.Status.Conditions {
+		if latestPod.Status.Conditions[i].Type == corev1.PodConditionType(condType) {
+			latestPod.Status.Conditions[i].LastProbeTime = freshProbeTime
+		}
+	}
+	require.NoError(t, fakeClient.Status().Update(context.Background(), latestPod))
+
+	_, err = reconciler.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	updated = getBox()
+	assert.True(t, updated.Spec.Paused, "fresh probe result with thresholdDuration=0 must pause the sandbox")
+	cond := sandboxobservation.Condition(&updated.Status, condType)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, "idle", cond.Message)
+	assert.True(t, cond.LastTransitionTime.After(oldTransition.Time),
+		"fresh result must not reuse the pre-update transition timestamp")
 }
 
 func TestSandboxReconciler_AutoPauseReservePausedRetention(t *testing.T) {
