@@ -26,21 +26,22 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 )
 
-// TestClaimMetrics_String tests the String() method of ClaimMetrics
+// TestClaimMetrics_String tests the String() method of claim.Metrics
 func TestClaimMetrics_String(t *testing.T) {
 	tests := []struct {
 		name            string
-		metrics         ClaimMetrics
+		metrics         claim.Metrics
 		wantContains    []string
 		shouldNotHave   []string
 		checkSingleLine bool
 	}{
 		{
 			name: "normal metrics without error",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				Retries:     3,
 				Total:       5 * time.Second,
 				Wait:        1 * time.Second,
@@ -65,7 +66,7 @@ func TestClaimMetrics_String(t *testing.T) {
 		},
 		{
 			name: "metrics with simple error",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				Retries:   2,
 				Total:     3 * time.Second,
 				LastError: errors.New("simple error message"),
@@ -79,7 +80,7 @@ func TestClaimMetrics_String(t *testing.T) {
 		},
 		{
 			name: "metrics with error containing newline",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				Retries:   1,
 				Total:     2 * time.Second,
 				LastError: errors.New("error with\nnewline"),
@@ -95,7 +96,7 @@ func TestClaimMetrics_String(t *testing.T) {
 		},
 		{
 			name: "metrics with error containing multiple newlines",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				Retries:   2,
 				Total:     4 * time.Second,
 				LastError: errors.New("line1\nline2\nline3\nline4"),
@@ -111,7 +112,7 @@ func TestClaimMetrics_String(t *testing.T) {
 		},
 		{
 			name: "metrics with error containing carriage return",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				Retries:   1,
 				Total:     1 * time.Second,
 				LastError: errors.New("error with\rcarriage return"),
@@ -126,7 +127,7 @@ func TestClaimMetrics_String(t *testing.T) {
 		},
 		{
 			name: "metrics with error containing tab",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				Retries:   1,
 				Total:     1 * time.Second,
 				LastError: errors.New("error with\ttab"),
@@ -141,7 +142,7 @@ func TestClaimMetrics_String(t *testing.T) {
 		},
 		{
 			name: "metrics with error containing mixed control characters",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				Retries:   3,
 				Total:     5 * time.Second,
 				LastError: errors.New("error\nwith\rmixed\tcontrol\ncharacters"),
@@ -159,7 +160,7 @@ func TestClaimMetrics_String(t *testing.T) {
 		},
 		{
 			name: "metrics with error containing consecutive newlines",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				Retries:   1,
 				Total:     2 * time.Second,
 				LastError: errors.New("error\n\n\nwith\n\nconsecutive\nnewlines"),
@@ -174,7 +175,7 @@ func TestClaimMetrics_String(t *testing.T) {
 		},
 		{
 			name: "zero values",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				Retries:     0,
 				Total:       0,
 				Wait:        0,
@@ -193,7 +194,7 @@ func TestClaimMetrics_String(t *testing.T) {
 		},
 		{
 			name: "empty error message",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				Retries:   1,
 				Total:     1 * time.Second,
 				LastError: errors.New(""),
@@ -203,7 +204,7 @@ func TestClaimMetrics_String(t *testing.T) {
 		},
 		{
 			name: "very long multiline error stays single-line",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				Retries:   10,
 				Total:     30 * time.Second,
 				LastError: errors.New(strings.Repeat("error\nmessage\n", 100)),
@@ -213,13 +214,13 @@ func TestClaimMetrics_String(t *testing.T) {
 		},
 		{
 			name:            "zero security token duration",
-			metrics:         ClaimMetrics{},
+			metrics:         claim.Metrics{},
 			wantContains:    []string{"SecurityToken: 0s"},
 			checkSingleLine: true,
 		},
 		{
 			name: "non-zero security token duration",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				SecurityToken: 250 * time.Millisecond,
 			},
 			wantContains:    []string{"SecurityToken: 250ms"},
@@ -227,7 +228,7 @@ func TestClaimMetrics_String(t *testing.T) {
 		},
 		{
 			name: "realistic scenario with multiline k8s error",
-			metrics: ClaimMetrics{
+			metrics: claim.Metrics{
 				Retries:     5,
 				Total:       15 * time.Second,
 				Wait:        2 * time.Second,
@@ -296,12 +297,12 @@ func TestClaimMetrics_String(t *testing.T) {
 func TestClaimMetrics_RecordPickSandboxFailure(t *testing.T) {
 	tests := []struct {
 		name     string
-		record   func(metrics *ClaimMetrics)
+		record   func(metrics *claim.Metrics)
 		expected []PickSandboxFailure
 	}{
 		{
 			name: "records new failure with count one",
-			record: func(metrics *ClaimMetrics) {
+			record: func(metrics *claim.Metrics) {
 				metrics.RecordPickSandboxFailure("default/sbx-1", errors.New("failed to lock sandbox"))
 			},
 			expected: []PickSandboxFailure{
@@ -310,7 +311,7 @@ func TestClaimMetrics_RecordPickSandboxFailure(t *testing.T) {
 		},
 		{
 			name: "aggregates same key and reason",
-			record: func(metrics *ClaimMetrics) {
+			record: func(metrics *claim.Metrics) {
 				metrics.RecordPickSandboxFailure("default/sbx-1", errors.New("failed to lock sandbox"))
 				metrics.RecordPickSandboxFailure("default/sbx-1", errors.New("failed to lock sandbox"))
 			},
@@ -320,7 +321,7 @@ func TestClaimMetrics_RecordPickSandboxFailure(t *testing.T) {
 		},
 		{
 			name: "keeps different reasons separate and sanitizes control characters",
-			record: func(metrics *ClaimMetrics) {
+			record: func(metrics *claim.Metrics) {
 				metrics.RecordPickSandboxFailure("", errors.New("no available\nsandboxes"))
 				metrics.RecordPickSandboxFailure("", errors.New("all candidates\tpicked"))
 			},
@@ -331,7 +332,7 @@ func TestClaimMetrics_RecordPickSandboxFailure(t *testing.T) {
 		},
 		{
 			name: "ignores nil error",
-			record: func(metrics *ClaimMetrics) {
+			record: func(metrics *claim.Metrics) {
 				metrics.RecordPickSandboxFailure("default/sbx-1", nil)
 			},
 			expected: nil,
@@ -340,7 +341,7 @@ func TestClaimMetrics_RecordPickSandboxFailure(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			metrics := &ClaimMetrics{}
+			metrics := &claim.Metrics{}
 			tt.record(metrics)
 			if len(metrics.PickSandboxFailures) != len(tt.expected) {
 				t.Fatalf("expected %d failures, got %d: %#v", len(tt.expected), len(metrics.PickSandboxFailures), metrics.PickSandboxFailures)
@@ -355,7 +356,7 @@ func TestClaimMetrics_RecordPickSandboxFailure(t *testing.T) {
 }
 
 func TestClaimMetrics_MergePickSandboxFailures(t *testing.T) {
-	metrics := &ClaimMetrics{
+	metrics := &claim.Metrics{
 		PickSandboxFailures: []PickSandboxFailure{
 			{Key: "default/sbx-1", Reason: "failed to lock sandbox", Count: 2},
 		},

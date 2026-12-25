@@ -90,6 +90,7 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 	if opts.OpenKruise.Name != "" || opts.OpenKruise.GenerateName != "" {
 		return nil, managererrors.ErrUnsupportedName
 	}
+	trace.SpanFromContext(ctx).SetName(tracing.SpanManagerClaimSandbox)
 	if opts.build == nil {
 		// An ordinary template can disappear between source resolution and claim.
 		found, err := i.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: opts.Group, Name: opts.Source})
@@ -106,7 +107,6 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 	recordSandboxCreations(attempts.CreationResults)
 	sandboxmetrics.RecordSandboxClaims(attempts.ClaimResults, sandboxClaimTotal, sandboxClaimDuration)
 	err = finishCreation(ctx, opts, sandbox, err, "claim")
-	trace.SpanFromContext(ctx).SetName(tracing.SpanManagerClaimSandbox)
 	if err != nil {
 		incClaimRequestResult(opts.Group, "failure")
 		return nil, err

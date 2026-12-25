@@ -226,10 +226,15 @@ func simulateInplaceUpdateControllerForApiTest(ctx context.Context, c ctrlclient
 // exercise an inconclusive template lookup instead of a definitive miss.
 type erroringTemplateLookupCache struct {
 	infracache.Provider
-	err error
+	err         error
+	failRecheck bool
 }
 
-func (c *erroringTemplateLookupCache) PickSandboxSet(context.Context, infracache.PickSandboxSetOptions) (*agentsv1alpha1.SandboxSet, error) {
+func (c *erroringTemplateLookupCache) PickSandboxSet(ctx context.Context, opts infracache.PickSandboxSetOptions) (*agentsv1alpha1.SandboxSet, error) {
+	if c.failRecheck {
+		c.failRecheck = false
+		return c.Provider.PickSandboxSet(ctx, opts)
+	}
 	return nil, c.err
 }
 
@@ -269,20 +274,21 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 	testutils.InitLogOutput()
 	username := "test-user"
 	tests := []struct {
-		name              string
-		opts              infra.CreateSandboxOptions
-		managerOptions    config.SandboxManagerOptions
-		templateSetup     map[string]int
-		prepareSandbox    func(*agentsv1alpha1.Sandbox)
-		generatorError    error
-		templateLookupErr error
-		networkFailure    bool
-		postReadyFailure  bool
-		failFirstCreation bool
-		expectError       string
-		expectedErrorCode errors.ErrorCode
-		postCheck         func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx *SandboxView)
-		errorCheck        func(t *testing.T, client ctrlclient.Client)
+		name                string
+		opts                infra.CreateSandboxOptions
+		managerOptions      config.SandboxManagerOptions
+		templateSetup       map[string]int
+		prepareSandbox      func(*agentsv1alpha1.Sandbox)
+		generatorError      error
+		templateLookupErr   error
+		failTemplateRecheck bool
+		networkFailure      bool
+		postReadyFailure    bool
+		failFirstCreation   bool
+		expectError         string
+		expectedErrorCode   errors.ErrorCode
+		postCheck           func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx *SandboxView)
+		errorCheck          func(t *testing.T, client ctrlclient.Client)
 	}{
 		{
 			name: "network failure preserves successful creation and binding without a Manager delete",
@@ -294,6 +300,14 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			templateSetup:  map[string]int{"network-failure": 0},
 			networkFailure: true,
 			expectError:    "clean up sandbox: true", expectedErrorCode: errors.ErrorInternal,
+		},
+		{
+			name:                "template recheck failure retains the Claim span",
+			opts:                infra.CreateSandboxOptions{User: username, Group: "default", Source: "recheck-error"},
+			templateSetup:       map[string]int{"recheck-error": 0},
+			templateLookupErr:   apierrors.NewServiceUnavailable("injected template cache failure"),
+			failTemplateRecheck: true,
+			expectError:         "failed to check template recheck-error", expectedErrorCode: errors.ErrorInternal,
 		},
 		{
 			name:             "hot start final failure retains binding",
@@ -692,12 +706,14 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				infraInstance, ok := manager.infra.(*sandboxcr.Infra)
 				require.True(t, ok)
 				original := infraInstance.Cache
-				infraInstance.Cache = &erroringTemplateLookupCache{Provider: original, err: tt.templateLookupErr}
+				infraInstance.Cache = &erroringTemplateLookupCache{Provider: original, err: tt.templateLookupErr, failRecheck: tt.failTemplateRecheck}
 				t.Cleanup(func() { infraInstance.Cache = original })
 			}
 			var recorder *tracetest.SpanRecorder
-			if tt.networkFailure {
+			if tt.networkFailure || tt.failTemplateRecheck {
 				recorder = recordManagerSpans(t)
+			}
+			if tt.networkFailure {
 				backend := manager.infra.(*sandboxcr.Infra)
 				wrapped := interceptor.NewClient(client.(ctrlclient.WithWatch), interceptor.Funcs{
 					Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
@@ -771,7 +787,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 					}
 				}
 				after := readCreationSamples(t)
-				if tt.networkFailure {
+				if recorder != nil {
 					require.Nil(t, got)
 					var request sdktrace.ReadOnlySpan
 					for _, span := range recorder.Ended() {
@@ -782,6 +798,8 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 					}
 					require.NotNil(t, request)
 					require.Equal(t, codes.Error, request.Status().Code)
+				}
+				if tt.networkFailure {
 					require.Len(t, createdInstances, 1)
 					assert.Equal(t, before.counters["sandbox_delete_requests_total"], after.counters["sandbox_delete_requests_total"])
 				}

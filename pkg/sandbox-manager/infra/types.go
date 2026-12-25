@@ -30,7 +30,6 @@ import (
 // keep the established infra.* names for sandbox-manager callers.
 type (
 	SandboxAdmission      = claim.SandboxAdmission
-	ClaimMetrics          = claim.Metrics
 	PickSandboxFailure    = claim.PickSandboxFailure
 	LockType              = claim.LockType
 	SandboxCreationResult = claim.SandboxCreationResult
