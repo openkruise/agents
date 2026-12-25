@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,7 +37,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
@@ -1468,12 +1468,16 @@ func TestCleanupCheckpoints_DeleteErrorSettlesExpectation(t *testing.T) {
 	assert.True(t, satisfied, "expectation must be settled after a failed delete, unmet: %v", unmet)
 }
 
-// newSharedCheckpointTestCP returns a succeeded checkpoint of box on shared
-// storage, holding the node agent's finalizer plus the given ones.
-func newSharedCheckpointTestCP(name string, box *agentsv1alpha1.Sandbox, finalizers ...string) *agentsv1alpha1.Checkpoint {
+// newSharedCheckpointTestCP builds a succeeded shared-storage checkpoint. The
+// optional restorePod is the pod name recorded in the restore claim; omitting it
+// leaves the checkpoint unclaimed.
+func newSharedCheckpointTestCP(name string, box *agentsv1alpha1.Sandbox, restorePod ...string) *agentsv1alpha1.Checkpoint {
 	cp := newUpgradeCheckpointTestCP(name, box, agentsv1alpha1.CheckpointSucceeded)
 	cp.Spec.SandboxName = &box.Name
-	cp.Finalizers = append([]string{agentsv1alpha1.CheckpointFinalizer}, finalizers...)
+	cp.Finalizers = []string{agentsv1alpha1.CheckpointFinalizer}
+	if len(restorePod) > 0 {
+		cp.Annotations = map[string]string{agentsv1alpha1.AnnotationCheckpointRestorePod: restorePod[0]}
+	}
 	cp.Status.CheckpointId = name
 	cp.Status.CheckpointLocation = &agentsv1alpha1.CheckpointSource{
 		Type:   agentsv1alpha1.CheckpointSourceTypeRemote,
@@ -1493,43 +1497,47 @@ func newSharedCheckpointTestClient(funcs interceptor.Funcs, objs ...client.Objec
 		Build()
 }
 
-// TestMarkCheckpointInUse pins that the in-use mark never drops the node
-// agent's finalizer and never trusts a stale copy, including one that already
-// carries the mark: the release preceding the pod creation may have removed it
-// without the cache having caught up.
-func TestMarkCheckpointInUse(t *testing.T) {
+// TestMarkCheckpointRestorePod pins the resource-version fence that orders
+// artifact reclamation against pod creation: the claim is never written from a
+// stale copy, including one that already carries it, because the release
+// preceding the pod creation may have removed it without the cache having
+// caught up. The daemon's finalizer is the only finalizer on the object, and the
+// mark must leave it alone.
+func TestMarkCheckpointRestorePod(t *testing.T) {
 	box := newCheckpointTestSandbox()
+	const podName = "restored-pod"
 	tests := []struct {
 		name string
 		// stored is the checkpoint on the server; cached is the copy the
 		// controller works from.
 		stored, cached *agentsv1alpha1.Checkpoint
 		wantErr        bool
-		wantFinalizers []string
+		wantConflict   bool
+		wantClaim      string
 	}{
 		{
-			name:           "adds the mark next to the agent finalizer",
-			stored:         newSharedCheckpointTestCP("cp-1", box),
-			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointArtifactsFinalizer},
+			name:      "records the restore pod next to the daemon finalizer",
+			stored:    newSharedCheckpointTestCP("cp-1", box),
+			wantClaim: podName,
 		},
 		{
-			name:           "already marked checkpoint stays marked",
-			stored:         newSharedCheckpointTestCP("cp-1", box, agentsv1alpha1.CheckpointArtifactsFinalizer),
-			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointArtifactsFinalizer},
+			name:      "already claimed checkpoint is re-stamped",
+			stored:    newSharedCheckpointTestCP("cp-1", box, podName),
+			wantClaim: podName,
 		},
 		{
-			name:           "stale copy carrying the mark is a conflict",
-			stored:         newSharedCheckpointTestCP("cp-1", box),
-			cached:         newSharedCheckpointTestCP("cp-1", box, agentsv1alpha1.CheckpointArtifactsFinalizer),
-			wantErr:        true,
-			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer},
+			name:         "stale copy carrying the claim is a conflict",
+			stored:       newSharedCheckpointTestCP("cp-1", box),
+			cached:       newSharedCheckpointTestCP("cp-1", box, podName),
+			wantErr:      true,
+			wantConflict: true,
 		},
 		{
-			name:           "stale copy without the mark is a conflict",
-			stored:         newSharedCheckpointTestCP("cp-1", box),
-			cached:         newSharedCheckpointTestCP("cp-1", box),
-			wantErr:        true,
-			wantFinalizers: []string{agentsv1alpha1.CheckpointFinalizer},
+			name:         "stale copy without the claim is a conflict",
+			stored:       newSharedCheckpointTestCP("cp-1", box),
+			cached:       newSharedCheckpointTestCP("cp-1", box),
+			wantErr:      true,
+			wantConflict: true,
 		},
 	}
 	for _, tt := range tests {
@@ -1545,30 +1553,96 @@ func TestMarkCheckpointInUse(t *testing.T) {
 				cp.ResourceVersion = "1"
 			}
 
-			err := markCheckpointInUse(context.TODO(), cli, cp)
+			err := markCheckpointRestorePod(context.TODO(), cli, cp, podName)
 			if (err != nil) != tt.wantErr {
-				t.Fatalf("markCheckpointInUse() error = %v, wantErr %v", err, tt.wantErr)
+				t.Fatalf("markCheckpointRestorePod() error = %v, wantErr %v", err, tt.wantErr)
 			}
-			if tt.wantErr {
+			if tt.wantConflict {
 				assert.True(t, errors.IsConflict(err), "expected a conflict, got %v", err)
 			}
 			got := &agentsv1alpha1.Checkpoint{}
 			if err := cli.Get(context.TODO(), client.ObjectKeyFromObject(tt.stored), got); err != nil {
 				t.Fatalf("failed to get checkpoint: %v", err)
 			}
-			assert.Equal(t, tt.wantFinalizers, got.Finalizers)
+			assert.Equal(t, []string{agentsv1alpha1.CheckpointFinalizer}, got.Finalizers)
+			assert.Equal(t, tt.wantClaim, got.Annotations[agentsv1alpha1.AnnotationCheckpointRestorePod])
 		})
 	}
 }
 
-func TestReleaseCheckpointsInUse(t *testing.T) {
+// TestMarkCheckpointRestorePodRefusesEmptyPodName covers the empty-value guard.
+// An empty annotation value reads as "no claim" to the daemon, while the release
+// path keys off a non-empty value and would never clear the key, so the claim
+// must never be written empty.
+func TestMarkCheckpointRestorePodRefusesEmptyPodName(t *testing.T) {
+	box := newCheckpointTestSandbox()
+	stored := newSharedCheckpointTestCP("cp-1", box)
+	cli := newSharedCheckpointTestClient(interceptor.Funcs{}, stored)
+	current := &agentsv1alpha1.Checkpoint{}
+	require.NoError(t, cli.Get(context.TODO(), client.ObjectKeyFromObject(stored), current))
+	err := markCheckpointRestorePod(context.TODO(), cli, current, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "restore pod name is empty")
+	got := &agentsv1alpha1.Checkpoint{}
+	require.NoError(t, cli.Get(context.TODO(), client.ObjectKeyFromObject(stored), got))
+	assert.Empty(t, got.Annotations[agentsv1alpha1.AnnotationCheckpointRestorePod])
+}
+
+// TestMarkCheckpointRestorePodPreservesOtherAnnotations pins that the claim is
+// written into the existing map rather than replacing it.
+func TestMarkCheckpointRestorePodPreservesOtherAnnotations(t *testing.T) {
+	box := newCheckpointTestSandbox()
+	stored := newSharedCheckpointTestCP("cp-1", box)
+	stored.Annotations = map[string]string{"example.com/keep": "yes"}
+	cli := newSharedCheckpointTestClient(interceptor.Funcs{}, stored)
+	current := &agentsv1alpha1.Checkpoint{}
+	require.NoError(t, cli.Get(context.TODO(), client.ObjectKeyFromObject(stored), current))
+	require.NoError(t, markCheckpointRestorePod(context.TODO(), cli, current, "restored-pod"))
+	got := &agentsv1alpha1.Checkpoint{}
+	require.NoError(t, cli.Get(context.TODO(), client.ObjectKeyFromObject(stored), got))
+	assert.Equal(t, "yes", got.Annotations["example.com/keep"])
+	assert.Equal(t, "restored-pod", got.Annotations[agentsv1alpha1.AnnotationCheckpointRestorePod])
+}
+
+// TestMarkCheckpointRestorePodRefusesDeleting covers the precondition guard.
+// The production call graph cannot reach it, because the checkpoint handed to
+// pod creation comes from a list that filters deleting objects out; the guard is
+// here for future callers, not as the ordering guarantee.
+func TestMarkCheckpointRestorePodRefusesDeleting(t *testing.T) {
+	box := newCheckpointTestSandbox()
+	cp := newSharedCheckpointTestCP("cp-1", box)
+	cp.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
+	cli := newSharedCheckpointTestClient(interceptor.Funcs{})
+	err := markCheckpointRestorePod(context.TODO(), cli, cp, "restored-pod")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "being deleted")
+}
+
+// TestReleaseCheckpointRestorePodsPreservesOtherAnnotations pins that the
+// release deletes only its own key. Assigning a nil annotation map would drop
+// every other annotation on the checkpoint.
+func TestReleaseCheckpointRestorePodsPreservesOtherAnnotations(t *testing.T) {
+	box := newCheckpointTestSandbox()
+	cp := newSharedCheckpointTestCP("cp-live", box, "restored-pod")
+	cp.Annotations["example.com/keep"] = "yes"
+	cli := newSharedCheckpointTestClient(interceptor.Funcs{}, cp)
+	ctrl := NewCheckpointControl(cli, record.NewFakeRecorder(10))
+	require.NoError(t, ctrl.ReleaseCheckpointRestorePods(context.TODO(), box.Namespace, box.Name))
+	got := &agentsv1alpha1.Checkpoint{}
+	require.NoError(t, cli.Get(context.TODO(), client.ObjectKeyFromObject(cp), got))
+	assert.Empty(t, got.Annotations[agentsv1alpha1.AnnotationCheckpointRestorePod])
+	assert.Equal(t, "yes", got.Annotations["example.com/keep"])
+	assert.Equal(t, []string{agentsv1alpha1.CheckpointFinalizer}, got.Finalizers)
+}
+
+func TestReleaseCheckpointRestorePods(t *testing.T) {
 	box := newCheckpointTestSandbox()
 	other := newCheckpointTestSandbox()
 	other.Name, other.UID = "other-sandbox", "other-uid"
 
-	// deleting is a checkpoint the resume already deleted, which the in-use
-	// mark keeps around until the restored pod is gone.
-	deleting := newSharedCheckpointTestCP("cp-deleting", box, agentsv1alpha1.CheckpointArtifactsFinalizer)
+	// deleting is a checkpoint the resume already deleted, which the restore
+	// claim keeps around until the restored pod is gone.
+	deleting := newSharedCheckpointTestCP("cp-deleting", box, "restored-pod")
 	deleting.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
 
 	tests := []struct {
@@ -1580,23 +1654,23 @@ func TestReleaseCheckpointsInUse(t *testing.T) {
 		wantErr   bool
 	}{
 		{
-			name: "releases every marked checkpoint of the sandbox, deleting ones included",
+			name: "releases every claimed checkpoint of the sandbox, deleting ones included",
 			objs: []client.Object{
-				newSharedCheckpointTestCP("cp-live", box, agentsv1alpha1.CheckpointArtifactsFinalizer),
+				newSharedCheckpointTestCP("cp-live", box, "restored-pod"),
 				deleting,
-				newSharedCheckpointTestCP("cp-unmarked", box),
+				newSharedCheckpointTestCP("cp-unclaimed", box),
 			},
 		},
 		{
 			name: "leaves the checkpoints of other sandboxes alone",
 			objs: []client.Object{
-				newSharedCheckpointTestCP("cp-other", other, agentsv1alpha1.CheckpointArtifactsFinalizer),
+				newSharedCheckpointTestCP("cp-other", other, "restored-pod"),
 			},
 			wantInUse: []string{"cp-other"},
 		},
 		{
 			name: "checkpoint gone before the release is not an error",
-			objs: []client.Object{newSharedCheckpointTestCP("cp-live", box, agentsv1alpha1.CheckpointArtifactsFinalizer)},
+			objs: []client.Object{newSharedCheckpointTestCP("cp-live", box, "restored-pod")},
 			funcs: interceptor.Funcs{Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
 				return errors.NewNotFound(schema.GroupResource{Group: "agents.kruise.io", Resource: "checkpoints"}, obj.GetName())
 			}},
@@ -1604,7 +1678,7 @@ func TestReleaseCheckpointsInUse(t *testing.T) {
 		},
 		{
 			name: "patch error is returned",
-			objs: []client.Object{newSharedCheckpointTestCP("cp-live", box, agentsv1alpha1.CheckpointArtifactsFinalizer)},
+			objs: []client.Object{newSharedCheckpointTestCP("cp-live", box, "restored-pod")},
 			funcs: interceptor.Funcs{Patch: func(_ context.Context, _ client.WithWatch, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
 				return fmt.Errorf("patch forbidden")
 			}},
@@ -1624,9 +1698,9 @@ func TestReleaseCheckpointsInUse(t *testing.T) {
 			cli := newSharedCheckpointTestClient(tt.funcs, tt.objs...)
 			ctrl := NewCheckpointControl(cli, record.NewFakeRecorder(10))
 
-			err := ctrl.ReleaseCheckpointsInUse(context.TODO(), box.Namespace, box.Name)
+			err := ctrl.ReleaseCheckpointRestorePods(context.TODO(), box.Namespace, box.Name)
 			if (err != nil) != tt.wantErr {
-				t.Fatalf("ReleaseCheckpointsInUse() error = %v, wantErr %v", err, tt.wantErr)
+				t.Fatalf("ReleaseCheckpointRestorePods() error = %v, wantErr %v", err, tt.wantErr)
 			}
 			if tt.funcs.List != nil {
 				return
@@ -1643,7 +1717,7 @@ func TestReleaseCheckpointsInUse(t *testing.T) {
 				for _, name := range tt.wantInUse {
 					wantInUse = wantInUse || name == o.GetName()
 				}
-				assert.Equal(t, wantInUse, controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointArtifactsFinalizer), "checkpoint %s in use", o.GetName())
+				assert.Equal(t, wantInUse, got.Annotations[agentsv1alpha1.AnnotationCheckpointRestorePod] != "", "checkpoint %s holds a restore claim", o.GetName())
 			}
 		})
 	}

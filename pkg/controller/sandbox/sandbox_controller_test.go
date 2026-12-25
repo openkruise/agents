@@ -22,7 +22,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -9838,9 +9837,10 @@ func TestReconcile_ReleasesCheckpointsInUse(t *testing.T) {
 	newCheckpoint := func() *agentsv1alpha1.Checkpoint {
 		return &agentsv1alpha1.Checkpoint{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:       name + "-cp",
-				Namespace:  namespace,
-				Finalizers: []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointArtifactsFinalizer},
+				Name:        name + "-cp",
+				Namespace:   namespace,
+				Finalizers:  []string{agentsv1alpha1.CheckpointFinalizer},
+				Annotations: map[string]string{agentsv1alpha1.AnnotationCheckpointRestorePod: name},
 			},
 			Spec: agentsv1alpha1.CheckpointSpec{SandboxName: ptr.To(name)},
 		}
@@ -9902,7 +9902,7 @@ func TestReconcile_ReleasesCheckpointsInUse(t *testing.T) {
 			got := &agentsv1alpha1.Checkpoint{}
 			require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: name + "-cp"}, got))
 			assert.Contains(t, got.Finalizers, agentsv1alpha1.CheckpointFinalizer)
-			assert.Equal(t, tt.wantInUse, slices.Contains(got.Finalizers, agentsv1alpha1.CheckpointArtifactsFinalizer))
+			assert.Equal(t, tt.wantInUse, got.Annotations[agentsv1alpha1.AnnotationCheckpointRestorePod] != "")
 		})
 	}
 }

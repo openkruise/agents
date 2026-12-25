@@ -256,12 +256,14 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		}
 	}
 
-	// Mark the shared checkpoint in use last, right before the pod exists:
-	// any earlier failure would leave the mark without a pod to justify it
-	// until the next reconcile releases it.
+	// Record the restore claim last, right before the pod exists: any earlier
+	// failure would leave the claim without a pod to justify it until the next
+	// reconcile releases it. The write is resource-version fenced, so it also
+	// refuses to create a pod against a checkpoint that was deleted or
+	// reclaimed in the meantime.
 	if args.SharedCheckpoint != nil {
-		if err := markCheckpointInUse(ctx, c.Client, args.SharedCheckpoint); err != nil {
-			klog.FromContext(ctx).Error(err, "failed to mark checkpoint in use", "sandbox", klog.KObj(box))
+		if err := markCheckpointRestorePod(ctx, c.Client, args.SharedCheckpoint, pod.Name); err != nil {
+			klog.FromContext(ctx).Error(err, "failed to record checkpoint restore pod", "sandbox", klog.KObj(box))
 			return nil, err
 		}
 	}

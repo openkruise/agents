@@ -829,9 +829,12 @@ func TestReconcileSharedStorage(t *testing.T) {
 
 	// deleting returns a succeeded checkpoint on the given location that the
 	// Sandbox controller has deleted.
-	deleting := func(loc *agentsv1alpha1.CheckpointSource, finalizers ...string) *agentsv1alpha1.Checkpoint {
+	deleting := func(loc *agentsv1alpha1.CheckpointSource, restorePod ...string) *agentsv1alpha1.Checkpoint {
 		cp := newAgentTestCheckpoint(agentsv1alpha1.CheckpointPersistentContentMemory)
-		cp.Finalizers = append([]string{agentsv1alpha1.CheckpointFinalizer}, finalizers...)
+		cp.Finalizers = []string{agentsv1alpha1.CheckpointFinalizer}
+		if len(restorePod) > 0 {
+			cp.Annotations = map[string]string{agentsv1alpha1.AnnotationCheckpointRestorePod: restorePod[0]}
+		}
 		cp.Status.Phase = agentsv1alpha1.CheckpointSucceeded
 		cp.Status.CheckpointId = testCheckpointA
 		cp.Status.CheckpointLocation = loc
@@ -879,7 +882,7 @@ func TestReconcileSharedStorage(t *testing.T) {
 		},
 		{
 			name:          "shared checkpoint in use keeps its artifacts",
-			cp:            deleting(remoteSource(testSharedStorage, testCheckpointA), agentsv1alpha1.CheckpointArtifactsFinalizer),
+			cp:            deleting(remoteSource(testSharedStorage, testCheckpointA), "restored-pod"),
 			sharedStorage: testSharedStorage,
 			seedDir:       true,
 			wantPhase:     agentsv1alpha1.CheckpointSucceeded,
@@ -965,8 +968,8 @@ func TestReconcileSharedStorage(t *testing.T) {
 				if has := controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointFinalizer); has != tt.wantFinalizer {
 					t.Errorf("has finalizer = %v, want %v", has, tt.wantFinalizer)
 				}
-				if has := controllerutil.ContainsFinalizer(got, agentsv1alpha1.CheckpointArtifactsFinalizer); has != tt.wantInUse {
-					t.Errorf("has in-use finalizer = %v, want %v", has, tt.wantInUse)
+				if has := got.Annotations[agentsv1alpha1.AnnotationCheckpointRestorePod] != ""; has != tt.wantInUse {
+					t.Errorf("has restore claim = %v, want %v", has, tt.wantInUse)
 				}
 			}
 			if _, statErr := os.Stat(filepath.Join(root, testCheckpointA)); (statErr == nil) != tt.wantDirExists {

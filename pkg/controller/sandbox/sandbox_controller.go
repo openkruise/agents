@@ -279,7 +279,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 				case err == nil:
 					// The pod is still there; keep the mark until it is gone.
 				case errors.IsNotFound(err):
-					return reconcile.Result{}, r.checkpointControl.ReleaseCheckpointsInUse(ctx, req.Namespace, req.Name)
+					return reconcile.Result{}, r.checkpointControl.ReleaseCheckpointRestorePods(ctx, req.Namespace, req.Name)
 				default:
 					return reconcile.Result{}, err
 				}
@@ -1603,14 +1603,14 @@ func (r *SandboxReconciler) resolveRetentionAnnotationOrDefault(ctx context.Cont
 	return timeoututils.ForeverReservePausedSandboxDuration, true
 }
 
-// releaseCheckpointsAfterPodGone releases the in-use marks once both expectations
+// releaseCheckpointsAfterPodGone releases the restore claims once both expectations
 // are satisfied and the pod is really gone rather than not yet observed, so no pod
 // can still be reading the checkpoints it was restored from.
 func (r *SandboxReconciler) releaseCheckpointsAfterPodGone(ctx context.Context, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
 	if pod != nil || !r.releaseCheckpointsInUse {
 		return nil
 	}
-	if err := r.checkpointControl.ReleaseCheckpointsInUse(ctx, box.Namespace, box.Name); err != nil {
+	if err := r.checkpointControl.ReleaseCheckpointRestorePods(ctx, box.Namespace, box.Name); err != nil {
 		klog.FromContext(ctx).Error(err, "failed to release checkpoints in use", "sandbox", klog.KObj(box))
 		return err
 	}
