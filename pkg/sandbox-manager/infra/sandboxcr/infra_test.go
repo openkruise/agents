@@ -299,6 +299,23 @@ func TestInfra_GetSandbox(t *testing.T) {
 	}
 }
 
+func TestStandaloneRouteDoesNotSignalDelivery(t *testing.T) {
+	box := makeClaimedSandbox("team-a", "direct", "10.0.0.1")
+	delete(box.Labels, v1alpha1.LabelSandboxIsClaimed)
+	box.ResourceVersion = "10"
+	provider, _, err := cachetest.NewTestCache(t, box)
+	require.NoError(t, err)
+	route, err := AsSandbox(box, provider).GetRoute(t.Context())
+	require.NoError(t, err)
+	require.NotEmpty(t, box.Annotations[v1alpha1.AnnotationOwner])
+	require.Empty(t, route.Owner)
+	instance := &Infra{Cache: provider, Routes: stubRouteReader{route.ID: route}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err = instance.GetSandbox(ctx, infra.GetSandboxOptions{Namespace: box.Namespace, SandboxID: route.ID})
+	require.ErrorIs(t, err, infra.ErrSandboxNotFound)
+}
+
 func TestInfra_CheckpointClaimBecomesVisibleOnDelivery(t *testing.T) {
 	box := makeClaimedSandbox("team-a", "checkpoint-replica", "10.0.0.1")
 	box.ResourceVersion = "10"
@@ -309,7 +326,7 @@ func TestInfra_CheckpointClaimBecomesVisibleOnDelivery(t *testing.T) {
 	require.NoError(t, err)
 
 	id := sandboxid.Resolve(box)
-	instance := &Infra{Cache: provider, Routes: stubRouteReader{id: box.ResourceVersion}}
+	instance := &Infra{Cache: provider, Routes: stubRouteReader{id: {ResourceVersion: box.ResourceVersion, Owner: box.Annotations[v1alpha1.AnnotationOwner]}}}
 	lookup := infra.GetSandboxOptions{Namespace: box.Namespace, SandboxID: id}
 	owner := box.Annotations[v1alpha1.AnnotationOwner]
 	selection := infra.SelectSandboxesOptions{Namespace: box.Namespace, User: owner}
@@ -325,7 +342,7 @@ func TestInfra_CheckpointClaimBecomesVisibleOnDelivery(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, quota)
 	_, err = AsSandbox(box, provider).GetRoute(ctx)
-	require.ErrorContains(t, err, "undelivered sandbox")
+	require.ErrorContains(t, err, "not eligible")
 
 	box.Annotations[v1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
 	require.NoError(t, fakeClient.Update(ctx, box))
@@ -1319,18 +1336,15 @@ func (r *stubAPIReader) List(_ context.Context, _ client.ObjectList, _ ...client
 	panic("stubAPIReader.List: unexpected call from GetClaimedSandbox path")
 }
 
-type stubRouteReader map[string]string
+type stubRouteReader map[string]sandboxroute.Route
 
 func (r stubRouteReader) LoadRoute(sandboxID string) (sandboxroute.Route, bool) {
-	resourceVersion, ok := r[sandboxID]
-	if !ok {
-		return sandboxroute.Route{}, false
-	}
-	return sandboxroute.Route{ResourceVersion: resourceVersion}, true
+	route, ok := r[sandboxID]
+	return route, ok
 }
 
 func setRouteResourceVersion(infraInstance *Infra, sandboxID, resourceVersion string) {
-	infraInstance.Routes.(stubRouteReader)[sandboxID] = resourceVersion
+	infraInstance.Routes.(stubRouteReader)[sandboxID] = sandboxroute.Route{ResourceVersion: resourceVersion, Owner: "user"}
 }
 
 func newInfraWithRetryingCache(cache *retryingClaimedSandboxCache, apiObjects ...*v1alpha1.Sandbox) (*Infra, *stubAPIReader) {

@@ -190,7 +190,8 @@ func TestSandboxIssueTrafficAccessTokenRevalidationIsBounded(t *testing.T) {
 		}})
 		t.Cleanup(func() { identity.RegisterProvider(identity.NewDefaultIdentityProvider()) })
 		sandboxID := sandboxid.Resolve(sandbox)
-		return &Sandbox{Sandbox: sandbox, Cache: cached, boundInfra: &Infra{Cache: cached, Routes: stubRouteReader{sandboxID: "10"}}}
+		routes := stubRouteReader{sandboxID: {ResourceVersion: sandbox.ResourceVersion, Owner: sandbox.Annotations[v1alpha1.AnnotationOwner]}}
+		return &Sandbox{Sandbox: sandbox, Cache: cached, boundInfra: &Infra{Cache: cached, Routes: routes}}
 	}
 
 	t.Run("revalidation deadline fails the refresh", func(t *testing.T) {

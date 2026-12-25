@@ -943,7 +943,7 @@ func TestSandboxReconciler_updateSandboxStatus(t *testing.T) {
 		{name: "identical status does not patch", oldStatus: running, newStatus: running},
 		{name: "already paused spec does not sync", oldStatus: running, newStatus: status(agentsv1alpha1.SandboxPaused, "10.0.0.1", true), paused: true},
 		{name: "undelivered pool instance does not sync", oldStatus: pending, newStatus: running, pool: true},
-		{name: "unlabeled instance does not sync", oldStatus: pending, newStatus: running, unlabeled: true},
+		{name: "standalone instance syncs", oldStatus: pending, newStatus: running, unlabeled: true, wantSync: true},
 		{name: "build worker syncs its upload route", oldStatus: pending, newStatus: running, unlabeled: true, templateBuild: true, wantSync: true},
 		{name: "active sync disabled", oldStatus: pending, newStatus: running, disabled: true},
 		{name: "invalid projection preserves status write", oldStatus: pending, newStatus: running, invalidUID: true},
@@ -1400,7 +1400,7 @@ func TestSandboxReconciler_handleTerminatingRecordsEventOnlyWhenDeletingPod(t *t
 		{name: "sync failure does not roll back finalizer removal", expectFinalizerRemoved: true, syncErr: fmt.Errorf("peer unavailable")},
 		{name: "deletion is synced even when finalizer removal fails", terminationErr: fmt.Errorf("finalizer patch failed")},
 		{name: "disabled sync still removes finalizer", expectFinalizerRemoved: true, disabled: true},
-		{name: "unlabeled instance removes finalizer without syncing", expectFinalizerRemoved: true, unlabeled: true},
+		{name: "standalone route is withdrawn before removing the finalizer", expectFinalizerRemoved: true, unlabeled: true},
 	}
 
 	for _, tt := range tests {
@@ -1480,7 +1480,7 @@ func TestSandboxReconciler_handleTerminatingRecordsEventOnlyWhenDeletingPod(t *t
 			} else {
 				assert.NoError(t, err)
 			}
-			if tt.disabled || tt.unlabeled {
+			if tt.disabled {
 				assert.Zero(t, sent)
 			} else {
 				assert.Equal(t, 1, sent)
