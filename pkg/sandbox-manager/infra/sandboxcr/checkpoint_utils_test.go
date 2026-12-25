@@ -17,9 +17,11 @@ limitations under the License.
 package sandboxcr
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/openkruise/agents/api/v1alpha1"
@@ -468,4 +470,29 @@ func TestCopyPreservedAnnotations(t *testing.T) {
 			assert.Equal(t, tt.expected, got)
 		})
 	}
+}
+
+func TestPropagateAnnotationsToCheckpointMaterializesOndemandSpec(t *testing.T) {
+	mounts := []v1alpha1.CSIMountConfig{{PvName: "pv-a", MountPath: "/data/a"}}
+	sbx := &v1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "source",
+			Annotations: map[string]string{
+				v1alpha1.AnnotationCSIVolumeConfig: `[{"pvName":"legacy","mountPath":"/legacy"}]`,
+			},
+		},
+		Spec: v1alpha1.SandboxSpec{OndemandVolumesMount: mounts},
+	}
+	cp := &v1alpha1.Checkpoint{}
+	PropagateAnnotationsToCheckpoint(sbx, cp)
+	var got []v1alpha1.CSIMountConfig
+	require.NoError(t, json.Unmarshal([]byte(cp.Annotations[v1alpha1.AnnotationCSIVolumeConfig]), &got))
+	assert.Equal(t, mounts, got, "checkpoint must snapshot the authoritative spec mounts")
+	assert.Equal(t, `[{"pvName":"legacy","mountPath":"/legacy"}]`, sbx.Annotations[v1alpha1.AnnotationCSIVolumeConfig],
+		"source sandbox metadata must not be mutated")
+
+	restored := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "clone"}}
+	RestoreAnnotationsFromCheckpoint(cp, restored)
+	assert.Equal(t, cp.Annotations[v1alpha1.AnnotationCSIVolumeConfig],
+		restored.Annotations[v1alpha1.AnnotationCSIVolumeConfig])
 }

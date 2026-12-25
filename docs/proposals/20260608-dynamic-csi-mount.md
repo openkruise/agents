@@ -7,7 +7,7 @@ authors:
 reviewers:
   - "@TBD"
 creation-date: 2026-06-08
-last-updated: 2026-07-20
+last-updated: 2026-12-29
 status: provisional
 ---
 
@@ -18,7 +18,7 @@ status: provisional
 | **Authors** | jicheng.sk <jicheng.sk@alibaba-inc.com>, @mowangdk, @ZeroCoder-dot |
 | **Status** | Provisional |
 | **Created** | 2026-06-08 |
-| **Updated** | 2026-07-20 |
+| **Updated** | 2026-12-29 |
 | **Related Components** | sandbox-manager, agent-sandbox-controller, agent-runtime |
 
 ## Table of Contents
@@ -40,6 +40,7 @@ status: provisional
     - [6. Multi-Driver Support (NAS / OSS / Extensions)](#6-multi-driver-support-nas--oss--extensions)
     - [7. Sub-Path and Read-Only Controls](#7-sub-path-and-read-only-controls)
     - [8. Concurrency and Error Aggregation](#8-concurrency-and-error-aggregation)
+    - [9. Spec-Authoritative Runtime On-Demand Mount Reconciliation](#9-spec-authoritative-runtime-on-demand-mount-reconciliation)
 - [Security](#security)
 - [Observability](#observability)
 - [Compatibility and Upgrade Strategy](#compatibility-and-upgrade-strategy)
@@ -771,6 +772,88 @@ Design notes:
   `DefaultReserveFailedSandboxFor` policy (see `clearFailedSandbox`) to decide on cleanup.
 - Storage interface calls carry a 30-second timeout, combined with controller-runtime's `ctx`
   cancellation, to prevent hangs.
+
+### 9. Spec-Authoritative Runtime On-Demand Mount Reconciliation
+
+`Sandbox.spec.ondemandVolumesMount` is the complete desired mount list for runtime on-demand
+reconciliation once set. When the field is non-empty, readers use it instead of the legacy
+`e2b.agents.kruise.io/csi-volume-config` annotation; when the field is empty, the legacy annotation
+remains the fallback for claim/dynamic-mount compatibility. The controller never mirrors spec back
+into `csi-volume-config` and never writes the retired remount marker annotation.
+
+State tracking and failure semantics:
+
+- **Desired vs. settled hash.** The controller computes a stable, order-independent hash of the
+  spec mount list and stores the last settled hash in the
+  `e2b.agents.kruise.io/csi-mount-config-hash` annotation only after `Initialize` reaches a
+  terminal outcome (success or terminal rejection). A spec hash change refreshes derived
+  `security.agents.kruise.io/storage-auth` and opens `RuntimeInitialized=False/Pending` so the
+  existing Initialize path re-runs runtime reinit and CSI mounts on the live Pod. Legacy migration
+  paths may write the hash immediately because they migrate already-settled state.
+- **Webhook-terminal initialization.** When `RuntimeInitialized` is terminally rejected by the
+  external webhook (`ExternalWebhookRejected` / `ExternalWebhookInvalidMetadata`), a new
+  on-demand spec is settled on the applicable condition (`OndemandVolumesMount` or
+  `OndemandVolumesMountAppend`) as `Rejected` with a message explaining that the webhook outcome
+  must be cleared first; the controller emits a Warning event and does not arm
+  `RuntimeInitialized` or write a settled hash. Registered external approvers must tolerate
+  re-approval on live remounts; one-shot approvers would turn every remount into a terminal
+  rejection.
+- **Human-readable status conditions.** `OndemandVolumesMount` records the result of the first
+  mount through the existing initialization chain; `OndemandVolumesMountAppend` records state
+  changes caused by subsequent append mounts after the first mount succeeded and never overwrites
+  the initial result. Both conditions use `Pending`, `Succeeded`, `Rejected`, or `Failed` with
+  human-readable messages and no encoded hash: `Rejected` reports validation/config rejection
+  before mounting, while `Failed` reports runtime mount execution failures and carries the error
+  detail in the message. PV/Secret dependency validation reads only the informer cache, never the
+  API server; transient cache misses and read errors (NotFound, timeouts, API unavailability) are
+  retried a bounded number of times inside the same reconcile. If the retries still fail or
+  validation rejects the configuration, the applicable condition settles as `Rejected` with a
+  Warning event naming the error and stops; no retry count, retry-since timestamp, or soft-defer
+  requeue state is persisted. A runtime 4xx mount rejection (including terminal `sandbox-storage`
+  CLI exit codes preserved as `StorageCLIExitError`) is terminal and records `Failed`; transient
+  runtime failures also expose `Failed` until the next retry sets `Pending`. Patch failures return
+  an error so reconciliation stops with an error.
+- **Validation and limit accounting.** Before persisting mounts, the controller validates path
+  normalization (non-root, no traversal, outside protected roots, no ancestor/descendant overlap),
+  pvName/mountID/attribute/path/subPath bounds, and the annotation size budget. Validation also
+  rejects overlap with static Pod `volumeMounts` and requires `spec.ondemandVolumesMount` to cover
+  every still-mounted legacy `csi-volume-config` mounted path (otherwise reject naming the missing
+  paths); while legacy mounts remain mounted, API consumers must include them in the spec. The
+  per-sandbox mount count counts the union of spec entries and still-mounted legacy
+  `csi-volume-config` entries by distinct `mountPath`, preventing a spec update from bypassing the
+  runtime mount limit while legacy mounts coexist.
+- **Append-only runtime semantics.** The runtime storage API has no unmount endpoint; shrinking or
+  clearing the spec is state-only and does not unmount volumes already mounted in the runtime.
+  This phase tracks only the settled spec hash in `csi-mount-config-hash`: any hash change
+  re-evaluates and mounts the complete current spec list, and storage-auth is rebuilt from that
+  spec list. Tracking the actual cumulative mounted set for removals/unmount is deferred to the
+  future unmount work, which will record that state in status. Clearing the spec removes both
+  `OndemandVolumesMount` and `OndemandVolumesMountAppend` conditions but keeps
+  `csi-mount-config-hash` and existing storage-auth so recycle still writes the CSI reset signal
+  before returning the sandbox to the pool; recycle resets the spec, the legacy annotation,
+  `csi-mount-config-hash`, storage-auth, and both on-demand conditions.
+- **Partial batch failures.** Mounts are executed concurrently and reported via `errors.Join`.
+  Because there is no unmount/rollback API, a batch where some mounts succeed and another is
+  rejected records the failure on the applicable condition while successful mounts remain in the
+  runtime until the sandbox is recycled or recreated. A later spec change re-evaluates the complete desired
+  list; operators should use one atomic spec update and observe the condition/event before
+  shrinking or retrying the failed entry.
+- **Recovering from `Rejected` and alerting.** Re-applying the same spec does not retry a terminal
+  rejection because the settled hash is unchanged; operators can recover by deleting the
+  applicable on-demand status condition (which drops the settled short-circuit and re-arms
+  validation/remount) or by materially changing the spec. When a live append mount fails on an
+  already-initialized runtime, `RuntimeInitialized` intentionally stays `True/Succeeded` with the
+  failure in its message (keepInitialized); monitoring and alerts must key on the
+  `OndemandVolumesMount` / `OndemandVolumesMountAppend` conditions rather than
+  `RuntimeInitialized` alone. Resume/upgrade
+  initialization uses an explicit non-live mode and settles a 4xx mount failure as
+  `RuntimeInitialized=False/MountRejected`, even if a previous live generation was initialized.
+- **Migration compatibility.** Intermediate review builds wrote the retired
+  `e2b.agents.kruise.io/csi-volume-remount-requested` marker or an earlier `config=<hash>`
+  condition message on test clusters. Existing objects carrying those fields are migrated once
+  into `csi-mount-config-hash` plus a human-readable condition and the old metadata/message is
+  removed; this migration path is retained because those intermediate builds were deployed for
+  validation.
 
 ## Security
 

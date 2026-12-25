@@ -312,7 +312,7 @@ func (c *commonControl) initCheckpointClaimSandbox(ctx context.Context, box *age
 	if initRuntime != nil {
 		initRuntime.SkipRefresh = true
 	}
-	mounts, err := runtimeclient.ResolveCSIMountFromAnnotation(ctx, box, c.Client, c.cache, c.storageRegistry)
+	mounts, err := runtimeclient.ResolveCSIMounts(ctx, box, c.Client, c.cache, c.storageRegistry)
 	if err != nil {
 		return err
 	}

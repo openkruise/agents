@@ -190,9 +190,10 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	// If RuntimeInitialized is pending (set during resume), wait for Pod Ready then run Initialize.
 	initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 	if initCond != nil && initCond.Status != metav1.ConditionTrue {
-		if runtimeInitExternalWebhookTerminal(newStatus) {
-			// A terminal external webhook outcome is final for this initialization;
-			// do not hammer the external service or reopen Ready on every reconcile.
+		if runtimeInitTerminal(newStatus) {
+			// A terminal initialization outcome (webhook refusal/invalid metadata or
+			// a permanent mount rejection) is final for this initialization; do not
+			// retry it or reopen Ready on every reconcile.
 			return 0, nil
 		}
 		pCond := utils.GetPodCondition(&pod.Status, corev1.PodReady)
@@ -203,13 +204,17 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 		// Trace the initialization so its latency is observable in Jaeger;
 		// the writes it performs are tracked by the write-tracking client.
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerAgentRuntimeInit)
-		stopped, err := initializeRuntimeUnlessTerminal(ctx, r.initializer, box, newStatus)
+		stopped, err := initializeRuntimeUnlessTerminal(ctx, r.initializer, box, newStatus, args.LiveOndemandRemount)
 		tracing.EndSpan(ctx, span, err)
 		if err != nil {
 			return 0, err
 		}
 		if stopped {
-			return 0, nil
+			if cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized)); cond == nil || cond.Status != metav1.ConditionTrue {
+				return 0, nil
+			}
+			// A rejected on-demand remount kept an already-initialized runtime
+			// serving; continue normal Running maintenance below.
 		}
 	}
 

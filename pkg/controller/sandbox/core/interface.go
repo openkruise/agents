@@ -41,6 +41,9 @@ type EnsureFuncArgs struct {
 	Pod       *corev1.Pod
 	Box       *agentsv1alpha1.Sandbox
 	NewStatus *agentsv1alpha1.SandboxStatus
+	// LiveOndemandRemount is true for the current pass when an on-demand spec
+	// change armed initialization on an already-serving Running sandbox.
+	LiveOndemandRemount bool
 	// GenerateName is a Pod name prefix for a confirmed name collision.
 	GenerateName string
 	reclaim      *reclaimState
@@ -141,6 +144,7 @@ func NewSandboxControl(args SandboxControlArgs) map[string]SandboxControl {
 // When a sandbox pod becomes available again, runtime and dynamic CSI mounts need to be re-initialized.
 type SandboxInitializer interface {
 	Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) error
+	InitializeLiveRemount(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) error
 }
 
 // InPlaceUpdateHandler defines the interface for inplace update handlers

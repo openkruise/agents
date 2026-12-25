@@ -824,6 +824,19 @@ const (
 	// after resume/recreate/upgrade).
 	RuntimeInitialized SandboxConditionType = "RuntimeInitialized"
 
+	// SandboxConditionOndemandVolumesMount reports the result of the first
+	// spec.ondemandVolumesMount mount with a human-readable message. The
+	// settled configuration hash is recorded on the
+	// AnnotationCSIMountConfigHash annotation; legacy "config=<hash>" messages
+	// are migrated once and rewritten.
+	SandboxConditionOndemandVolumesMount SandboxConditionType = "OndemandVolumesMount"
+
+	// SandboxConditionOndemandVolumesMountAppend reports the state changes
+	// caused by subsequent append mounts after the first mount succeeded,
+	// including success/failure reasons and error details. The initial
+	// OndemandVolumesMount result is preserved.
+	SandboxConditionOndemandVolumesMountAppend SandboxConditionType = "OndemandVolumesMountAppend"
+
 	// SandboxConditionRecycling tracks recycling progress.
 	SandboxConditionRecycling SandboxConditionType = "Recycling"
 
@@ -968,8 +981,15 @@ const (
 	SandboxConditionRuntimeInitReasonPending                        = "Pending"
 	SandboxConditionRuntimeInitReasonSucceeded                      = "Succeeded"
 	SandboxConditionRuntimeInitReasonFailed                         = "Failed"
+	SandboxConditionRuntimeInitReasonMountRejected                  = "MountRejected"
 	SandboxConditionRuntimeInitReasonExternalWebhookRejected        = "ExternalWebhookRejected"
 	SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata = "ExternalWebhookInvalidMetadata"
+
+	// SandboxConditionOndemandVolumesMount Reason
+	SandboxOndemandVolumesMountReasonPending   = "Pending"
+	SandboxOndemandVolumesMountReasonSucceeded = "Succeeded"
+	SandboxOndemandVolumesMountReasonRejected  = "Rejected"
+	SandboxOndemandVolumesMountReasonFailed    = "Failed"
 
 	// SandboxConditionRecycling Reason
 	SandboxRecyclingReasonStarted   = "RecyclingStarted"

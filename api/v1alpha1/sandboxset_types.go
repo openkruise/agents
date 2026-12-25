@@ -39,6 +39,8 @@ var AnnotationsClearedOnRecycle = []string{
 	AnnotationCleanup,
 	AnnotationCleanupRetainOnFailure,
 	AnnotationCSIVolumeConfig,
+	AnnotationCSIMountConfigHash,
+	AnnotationStorageAuth,
 	SandboxAnnotationPriority,
 	AnnotationEnvdAccessToken,
 	AnnotationEnvdURL,

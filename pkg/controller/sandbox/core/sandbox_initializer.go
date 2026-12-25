@@ -52,17 +52,41 @@ type defaultSandboxInitializer struct {
 }
 
 func (d *defaultSandboxInitializer) Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) error {
-	err := d.doInitialize(ctx, box, newStatus)
+	return d.initialize(ctx, box, newStatus, false)
+}
+
+func (d *defaultSandboxInitializer) InitializeLiveRemount(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) error {
+	return d.initialize(ctx, box, newStatus, true)
+}
+
+func (d *defaultSandboxInitializer) initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus, liveRemount bool) error {
+	err := d.doInitialize(ctx, box, newStatus, liveRemount)
 	if err != nil {
-		klog.FromContext(ctx).Error(err, "post-resume/upgrade initialization failed", "sandbox", klog.KObj(box))
+		klog.FromContext(ctx).Error(err, "runtime initialization failed", "sandbox", klog.KObj(box))
 		d.recorder.Event(box, corev1.EventTypeWarning, string(agentsv1alpha1.RuntimeInitialized),
 			fmt.Sprintf("Failed to perform initialization: %v", err))
-		reason := agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed
-		switch {
-		case errors.Is(err, externalhook.ErrRejected):
-			reason = agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected
-		case errors.Is(err, externalhook.ErrInvalidMetadata):
-			reason = agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata
+		reason := runtimeInitFailureReason(err)
+		var terminalErr *terminalInitializationError
+		keepServing := (errors.As(err, &terminalErr) && terminalErr.keepInitialized) ||
+			(liveRemount && !isTerminalInitializationError(err) &&
+				!errors.Is(err, externalhook.ErrRejected) && !errors.Is(err, externalhook.ErrInvalidMetadata))
+		if keepServing {
+			detail := "on-demand volume mount failed"
+			if !isTerminalInitializationError(err) {
+				detail = "on-demand volume mount retry pending"
+			}
+			// A live remount failure must not undefine a serving runtime: keep
+			// RuntimeInitialized True so retries retain live-remount semantics
+			// and token refresh/Running maintenance continue.
+			utils.SetSandboxCondition(newStatus, metav1.Condition{
+				Type:   string(agentsv1alpha1.RuntimeInitialized),
+				Status: metav1.ConditionTrue,
+				Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonSucceeded,
+				Message: utils.TruncateConditionMessage(fmt.Sprintf(
+					"Runtime initialization completed; %s: %v", detail, err)),
+				LastTransitionTime: metav1.Now(),
+			})
+			return err
 		}
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type:               string(agentsv1alpha1.RuntimeInitialized),
@@ -92,18 +116,84 @@ func (d *defaultSandboxInitializer) Initialize(ctx context.Context, box *agentsv
 // both ride the resolved transport, silently downgrading a TLS-capable sandbox
 // to the plaintext paths would be a security regression, so the
 // misconfiguration must surface instead.
-func (d *defaultSandboxInitializer) doInitialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) error {
+func (d *defaultSandboxInitializer) doInitialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus, liveRemount bool) error {
 	rtOpts, err := utilruntime.TransportOptionsFor(box, d.tlsBundle)
 	if err != nil {
 		return fmt.Errorf("failed to resolve runtime transport: %w", err)
 	}
-	return Initialize(ctx, box, newStatus, d.client, d.apiReader, d.storageRegistry, rtOpts...)
+	return initializeWithMode(ctx, box, newStatus, d.client, d.apiReader, d.storageRegistry, liveRemount, rtOpts...)
 }
 
-// runtimeInitExternalWebhookTerminal reports whether initialization was
-// already stopped by a definitive external webhook outcome: an explicit
-// refusal or invalid tenant metadata.
-func runtimeInitExternalWebhookTerminal(status *agentsv1alpha1.SandboxStatus) bool {
+// runtimeInitFailureReason classifies an initialization failure into the
+// RuntimeInitialized condition reason.
+func runtimeInitFailureReason(err error) string {
+	switch {
+	case isTerminalInitializationError(err):
+		return agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected
+	case errors.Is(err, externalhook.ErrRejected):
+		return agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected
+	case errors.Is(err, externalhook.ErrInvalidMetadata):
+		return agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata
+	default:
+		return agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed
+	}
+}
+
+// terminalInitializationError marks an initialization failure that is permanent
+// for the current request and must not be retried (for example a runtime 4xx
+// rejection while mounting CSI volumes). keepInitialized marks a failed
+// on-demand remount on a runtime that was already initialized, which keeps
+// RuntimeInitialized True so maintenance and token refresh continue.
+type terminalInitializationError struct {
+	err             error
+	keepInitialized bool
+}
+
+func (e *terminalInitializationError) Error() string { return e.err.Error() }
+func (e *terminalInitializationError) Unwrap() error { return e.err }
+
+func isTerminalInitializationError(err error) bool {
+	var terminal *terminalInitializationError
+	return errors.As(err, &terminal)
+}
+
+// isRuntimeMountClientError reports whether every mount failure in err is a
+// permanent rejection: a runtime API 4xx or a terminal sandbox-storage CLI
+// exit code. Joined errors with any retryable child stay retryable so transient
+// failures in the same batch are not swallowed.
+func isRuntimeMountClientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		children := multi.Unwrap()
+		if len(children) == 0 {
+			return false
+		}
+		for _, child := range children {
+			if !isRuntimeMountClientError(child) {
+				return false
+			}
+		}
+		return true
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		if inner := single.Unwrap(); inner != nil {
+			return isRuntimeMountClientError(inner)
+		}
+	}
+	var cliErr *utilruntime.StorageCLIExitError
+	if errors.As(err, &cliErr) {
+		return cliErr.Terminal()
+	}
+	var apiErr *utilruntime.APIError
+	return errors.As(err, &apiErr) && apiErr.IsClientError()
+}
+
+// runtimeInitTerminal reports whether initialization already reached a terminal
+// outcome that must not be retried: an explicit webhook refusal/invalid tenant
+// metadata or a permanent runtime 4xx mount rejection.
+func runtimeInitTerminal(status *agentsv1alpha1.SandboxStatus) bool {
 	if status == nil {
 		return false
 	}
@@ -113,25 +203,32 @@ func runtimeInitExternalWebhookTerminal(status *agentsv1alpha1.SandboxStatus) bo
 	}
 	switch cond.Reason {
 	case agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected,
-		agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata:
+		agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata,
+		agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected:
 		return true
 	}
 	return false
 }
 
 // initializeRuntimeUnlessTerminal runs initializer unless the sandbox already
-// stopped initialization on a terminal external webhook outcome (refusal or
-// invalid metadata). Such an outcome returned by this call is converted to
-// stop=true so shared and upgrade paths do not keep retrying the external
-// service.
+// stopped initialization on a terminal outcome (webhook refusal/invalid
+// metadata or a permanent runtime 4xx mount rejection). Such an outcome
+// returned by this call is converted to stop=true so shared and upgrade paths
+// do not keep retrying it.
 func initializeRuntimeUnlessTerminal(ctx context.Context, initializer SandboxInitializer,
-	box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) (stopped bool, err error) {
-	if runtimeInitExternalWebhookTerminal(newStatus) {
+	box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus, liveRemount bool) (stopped bool, err error) {
+	if runtimeInitTerminal(newStatus) {
 		return true, nil
 	}
-	if err := initializer.Initialize(ctx, box, newStatus); err != nil {
-		if errors.Is(err, externalhook.ErrRejected) || errors.Is(err, externalhook.ErrInvalidMetadata) ||
-			runtimeInitExternalWebhookTerminal(newStatus) {
+	var initErr error
+	if liveRemount {
+		initErr = initializer.InitializeLiveRemount(ctx, box, newStatus)
+	} else {
+		initErr = initializer.Initialize(ctx, box, newStatus)
+	}
+	if err := initErr; err != nil {
+		if isTerminalInitializationError(err) || errors.Is(err, externalhook.ErrRejected) || errors.Is(err, externalhook.ErrInvalidMetadata) ||
+			runtimeInitTerminal(newStatus) {
 			return true, nil
 		}
 		return false, err
@@ -156,6 +253,12 @@ func initializeRuntimeUnlessTerminal(ctx context.Context, initializer SandboxIni
 func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus,
 	client client.Client, apiReader client.Reader, storageRegistry storages.VolumeMountProviderRegistry,
 	rtOpts ...utilruntime.Option) error {
+	return initializeWithMode(ctx, box, newStatus, client, apiReader, storageRegistry, false, rtOpts...)
+}
+
+func initializeWithMode(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus,
+	client client.Client, apiReader client.Reader, storageRegistry storages.VolumeMountProviderRegistry,
+	liveRemount bool, rtOpts ...utilruntime.Option) error {
 	if client == nil || apiReader == nil {
 		return nil
 	}
@@ -190,13 +293,16 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 	}
 
 	// Re-mount CSI storage (concurrent)
-	csiMountConfigRequests, err := utilruntime.GetCsiMountExtensionRequest(box)
+	csiMountConfigRequests, err := utilruntime.GetCSIMountConfigs(box)
 	if err != nil {
 		logger.Error(err, "failed to get csi mount request")
 		return fmt.Errorf("failed to get csi mount request: %w", err)
 	}
+	keepInitializedOnReject := liveRemount && len(csiMountConfigRequests) > 0 &&
+		len(box.Spec.OndemandVolumesMount) > 0
 
 	if len(csiMountConfigRequests) != 0 {
+		ondemandCondType := ondemandMountResultConditionType(newStatus, liveRemount)
 		logger.Info("will re-mount csi storage after resume or upgrade", "count", len(csiMountConfigRequests))
 		csiMountHandler := csimountutils.NewCSIMountHandler(client, apiReader, storageRegistry, utils.DefaultSandboxDeployNamespace)
 
@@ -205,7 +311,9 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 		for _, req := range csiMountConfigRequests {
 			driverName, publishRequest, genErr := csiMountHandler.GenerateNodePublishVolumeRequest(ctx, req)
 			if genErr != nil {
-				return fmt.Errorf("failed to generate csi mount options config for sandbox, err: %v", genErr)
+				wrapped := fmt.Errorf("failed to generate csi mount options config for sandbox, err: %v", genErr)
+				markOndemandMountResult(newStatus, box.Spec.OndemandVolumesMount, ondemandCondType, wrapped)
+				return wrapped
 			}
 			mountOptionList = append(mountOptionList, runtimeconfig.MountConfig{
 				Driver:         driverName,
@@ -218,11 +326,43 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 			MountOptionList: mountOptionList,
 		}, rtOpts...)
 		if mountErr != nil {
-			return fmt.Errorf("failed to perform ReCSIMount after resume: %w", mountErr)
+			wrapped := fmt.Errorf("failed to perform ReCSIMount after resume: %w", mountErr)
+			markOndemandMountResult(newStatus, box.Spec.OndemandVolumesMount, ondemandCondType, wrapped)
+			if isRuntimeMountClientError(mountErr) {
+				// A runtime 4xx rejection is permanent for this mount config:
+				// record it on the status condition and return a terminal error so
+				// callers surface the failure and stop retrying.
+				if hashErr := patchOndemandSettledHash(ctx, client, box, box.Spec.OndemandVolumesMount); hashErr != nil {
+					logger.Error(hashErr, "failed to persist rejected ondemand volume mount hash", "sandbox", klog.KObj(box))
+				}
+				return &terminalInitializationError{err: wrapped, keepInitialized: keepInitializedOnReject}
+			}
+			return wrapped
 		}
 		logger.Info("ReCSIMount completed after resume or upgrade", "costTime", duration)
 	}
+	// Record success only after every mount succeeded so a transient failure
+	// leaves the failure detail on the selected condition until the next retry.
+	markOndemandMountResult(newStatus, box.Spec.OndemandVolumesMount,
+		ondemandMountResultConditionType(newStatus, liveRemount), nil)
+	if err := patchOndemandSettledHash(ctx, client, box, box.Spec.OndemandVolumesMount); err != nil {
+		return fmt.Errorf("failed to persist settled ondemand volume mount state: %w", err)
+	}
 	return nil
+}
+
+// patchOndemandSettledHash writes the rejected terminal spec hash through the
+// shared annotation-state patch path.
+func patchOndemandSettledHash(ctx context.Context, cli client.Client, box *agentsv1alpha1.Sandbox, mounts []agentsv1alpha1.CSIMountConfig) error {
+	if cli == nil || box == nil || len(mounts) == 0 {
+		return nil
+	}
+	hash, err := OndemandMountConfigHash(mounts)
+	if err != nil {
+		return err
+	}
+	_, err = patchOndemandAnnotationState(ctx, cli, box, hash)
+	return err
 }
 
 // reinitRuntime performs runtime re-initialization after pod recreation.

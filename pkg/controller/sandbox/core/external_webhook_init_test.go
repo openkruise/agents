@@ -59,6 +59,19 @@ func TestInitializeRuntimeUnlessTerminal(t *testing.T) {
 			wantInitCalled: 0,
 		},
 		{
+			name:           "existing MountRejected condition skips initializer",
+			status:         terminalStatus(agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected),
+			wantStopped:    true,
+			wantInitCalled: 0,
+		},
+		{
+			name:           "returned terminal mount rejection stops",
+			status:         &agentsv1alpha1.SandboxStatus{},
+			initErr:        &terminalInitializationError{err: genericErr},
+			wantStopped:    true,
+			wantInitCalled: 1,
+		},
+		{
 			name:           "returned ErrRejected stops",
 			status:         &agentsv1alpha1.SandboxStatus{},
 			initErr:        fmt.Errorf("%w: declined", externalhook.ErrRejected),
@@ -84,7 +97,7 @@ func TestInitializeRuntimeUnlessTerminal(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			initializer := &mockSandboxInitializer{err: tt.initErr}
-			stopped, err := initializeRuntimeUnlessTerminal(t.Context(), initializer, &agentsv1alpha1.Sandbox{}, tt.status)
+			stopped, err := initializeRuntimeUnlessTerminal(t.Context(), initializer, &agentsv1alpha1.Sandbox{}, tt.status, false)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 			} else {

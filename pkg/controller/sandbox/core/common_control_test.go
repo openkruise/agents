@@ -4711,6 +4711,12 @@ func (m *mockSandboxInitializer) Initialize(_ context.Context, _ *agentsv1alpha1
 	return m.err
 }
 
+func (m *mockSandboxInitializer) InitializeLiveRemount(_ context.Context, _ *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) error {
+	m.called++
+	m.initializedStatus = newStatus.DeepCopy()
+	return m.err
+}
+
 func TestCommonControl_performRecreateUpgrade_InitializerPath(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)

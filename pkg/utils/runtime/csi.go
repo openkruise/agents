@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/agent-runtime/mountpath"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/utils"
@@ -43,6 +45,40 @@ import (
 )
 
 var MountCommand = "/mnt/envd/sandbox-runtime-storage"
+
+// Exit codes shared with the in-repo sandbox-storage CLI contract.
+const (
+	storageCLIExitPermanent   = 2
+	storageCLIExitPermission  = 4
+	storageCLIExitUnsupported = 5
+	storageCLIExitInvalidPath = 6
+)
+
+// StorageCLIExitError preserves the sandbox-storage CLI exit status so the
+// controller can classify terminal failures instead of retrying them forever.
+type StorageCLIExitError struct {
+	ExitCode int32
+	Stderr   []string
+}
+
+func (e *StorageCLIExitError) Error() string {
+	return fmt.Sprintf("command failed: [%d] %s", e.ExitCode, strings.Join(e.Stderr, "\n"))
+}
+
+// Terminal reports whether the mount CLI exited with a verdict that a retry
+// cannot change: permanent failure, permission, invalid path, unsupported
+// platform, or unsafe path.
+func (e *StorageCLIExitError) Terminal() bool {
+	switch e.ExitCode {
+	case storageCLIExitPermanent,
+		storageCLIExitPermission,
+		storageCLIExitInvalidPath,
+		storageCLIExitUnsupported,
+		mountpath.UnsafePathExitCode:
+		return true
+	}
+	return false
+}
 
 // CSIMount creates a dynamic mount point in Sandbox with `sandbox-storage` cli.
 // It accepts the raw Sandbox API object to avoid circular dependency on the sandboxcr package.
@@ -77,7 +113,7 @@ func CSIMount(ctx context.Context, sbx *agentsv1alpha1.Sandbox, driver string, r
 		return err
 	}
 	if result.ExitCode != 0 {
-		err = fmt.Errorf("command failed: [%d] %s", result.ExitCode, result.Stderr)
+		err = &StorageCLIExitError{ExitCode: result.ExitCode, Stderr: result.Stderr}
 		log.Error(err, "command failed", "exitCode", result.ExitCode)
 		return err
 	}
@@ -196,6 +232,24 @@ func encodePublishRequest(publishRequest *csi.NodePublishVolumeRequest) (string,
 	return base64.StdEncoding.EncodeToString(data), nil
 }
 
+// GetCSIMountConfigs returns the effective CSI mount configuration for a
+// sandbox. spec.ondemandVolumesMount takes precedence when non-empty; only a
+// sandbox without that field falls back to the legacy
+// e2b.agents.kruise.io/csi-volume-config annotation.
+func GetCSIMountConfigs(sbx *agentsv1alpha1.Sandbox) ([]agentsv1alpha1.CSIMountConfig, error) {
+	if sbx == nil {
+		return nil, nil
+	}
+	if len(sbx.Spec.OndemandVolumesMount) > 0 {
+		mounts := make([]agentsv1alpha1.CSIMountConfig, len(sbx.Spec.OndemandVolumesMount))
+		for i := range sbx.Spec.OndemandVolumesMount {
+			sbx.Spec.OndemandVolumesMount[i].DeepCopyInto(&mounts[i])
+		}
+		return mounts, nil
+	}
+	return GetCsiMountExtensionRequest(sbx)
+}
+
 // GetCsiMountExtensionRequest parses the CSI mount extension request from object annotations.
 func GetCsiMountExtensionRequest(s metav1.Object) ([]agentsv1alpha1.CSIMountConfig, error) {
 	var csiMountRequests []agentsv1alpha1.CSIMountConfig
@@ -209,14 +263,14 @@ func GetCsiMountExtensionRequest(s metav1.Object) ([]agentsv1alpha1.CSIMountConf
 	return csiMountRequests, nil
 }
 
-// ResolveCSIMountFromAnnotation parses CSI mount config from sandbox annotation and resolves it into MountOptionList.
-// Returns nil if no CSI mount annotation is present.
-func ResolveCSIMountFromAnnotation(ctx context.Context, obj metav1.Object, client client.Client, cache cache.Provider, storageRegistry storages.VolumeMountProviderRegistry) (*config.CSIMountOptions, error) {
+// ResolveCSIMounts resolves the effective CSI mount config for a sandbox into
+// MountOptionList. It returns nil when no mounts are configured.
+func ResolveCSIMounts(ctx context.Context, sbx *agentsv1alpha1.Sandbox, client client.Client, cache cache.Provider, storageRegistry storages.VolumeMountProviderRegistry) (*config.CSIMountOptions, error) {
 	log := klog.FromContext(ctx)
-	csiMountConfigs, err := GetCsiMountExtensionRequest(obj)
+	csiMountConfigs, err := GetCSIMountConfigs(sbx)
 	if err != nil {
-		log.Error(err, "failed to parse csi mount config from annotation")
-		return nil, fmt.Errorf("failed to parse csi mount config from annotation: %w", err)
+		log.Error(err, "failed to parse csi mount config")
+		return nil, fmt.Errorf("failed to parse csi mount config: %w", err)
 	}
 	if len(csiMountConfigs) == 0 {
 		return nil, nil

@@ -88,12 +88,13 @@ func testPublishRequest(targetPath string) *csi.NodePublishVolumeRequest {
 
 func TestCSIMount(t *testing.T) {
 	tests := []struct {
-		name        string
-		driver      string
-		request     string
-		startFn     func(ctx context.Context, req *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error
-		wantErr     bool
-		errContains string
+		name         string
+		driver       string
+		request      string
+		startFn      func(ctx context.Context, req *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error
+		wantErr      bool
+		errContains  string
+		wantExitCode int32
 	}{
 		{
 			name:    "successful mount with exit code 0",
@@ -151,8 +152,9 @@ func TestCSIMount(t *testing.T) {
 					},
 				})
 			},
-			wantErr:     true,
-			errContains: "command failed",
+			wantErr:      true,
+			errContains:  "command failed",
+			wantExitCode: 1,
 		},
 		{
 			name:    "runtime connection error (no runtime URL)",
@@ -205,8 +207,9 @@ func TestCSIMount(t *testing.T) {
 					},
 				})
 			},
-			wantErr:     true,
-			errContains: "permission denied",
+			wantErr:      true,
+			errContains:  "permission denied",
+			wantExitCode: 2,
 		},
 	}
 
@@ -241,6 +244,11 @@ func TestCSIMount(t *testing.T) {
 				require.Error(t, err)
 				if tt.errContains != "" {
 					assert.Contains(t, err.Error(), tt.errContains)
+				}
+				if tt.wantExitCode != 0 {
+					var cliErr *StorageCLIExitError
+					require.ErrorAs(t, err, &cliErr)
+					assert.Equal(t, tt.wantExitCode, cliErr.ExitCode)
 				}
 				return
 			}
@@ -808,5 +816,17 @@ func TestDoCSIMount_TransportDispatch(t *testing.T) {
 			// proving the transport switch stays lossless.
 			assert.True(t, protoEqual(publishRequest, gotReq.PublishRequest))
 		})
+	}
+}
+
+func TestStorageCLIExitError(t *testing.T) {
+	err := &StorageCLIExitError{ExitCode: 6, Stderr: []string{"bad path"}}
+	assert.Equal(t, "command failed: [6] bad path", err.Error())
+	assert.True(t, err.Terminal(), "invalid path exit code must be terminal")
+	for _, code := range []int32{2, 4, 5, 6, 64} {
+		assert.True(t, (&StorageCLIExitError{ExitCode: code}).Terminal(), "exit code %d", code)
+	}
+	for _, code := range []int32{1, 3, 7} {
+		assert.False(t, (&StorageCLIExitError{ExitCode: code}).Terminal(), "exit code %d", code)
 	}
 }

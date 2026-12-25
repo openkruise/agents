@@ -193,7 +193,17 @@ func (r *SandboxRecycleControl) doRecycle(ctx context.Context, args EnsureFuncAr
 // being reachable, not on any binary inside the sandbox. Transient failures are
 // retried a few times inline.
 func (r *SandboxRecycleControl) ensureCSIResetSignal(ctx context.Context, box *agentsv1alpha1.Sandbox) error {
-	if box.Annotations[agentsv1alpha1.AnnotationCSIVolumeConfig] == "" {
+	mounts, err := agentsruntime.GetCSIMountConfigs(box)
+	if err != nil {
+		return fmt.Errorf("failed to read csi mount config for recycle: %w", err)
+	}
+	// spec.ondemandVolumesMount clearing is state-only and does not unmount
+	// existing runtime volumes, so csi-mount-config-hash (or an un-migrated legacy
+	// marker) still requires the reset signal even when the effective config is
+	// now empty.
+	hasOndemandHistory := box.Annotations[agentsv1alpha1.AnnotationCSIMountConfigHash] != "" ||
+		box.Annotations[legacyOndemandRemountAnnotation] != ""
+	if len(mounts) == 0 && !hasOndemandHistory {
 		return nil
 	}
 	if r.config.CSIResetSignalDir == "" {
@@ -351,6 +361,11 @@ func (r *SandboxRecycleControl) handleRecycleGracePeriod(ctx context.Context, ar
 	newStatus.Phase = agentsv1alpha1.SandboxRunning
 	utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPrePauseHook))
 	utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook))
+	// A recycled sandbox is a fresh delivery: drop any terminal runtime-init
+	// outcome so token refresh and the next claim start from a clean state.
+	utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+	utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionOndemandVolumesMount))
+	utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionOndemandVolumesMountAppend))
 	recycleCond.Reason = agentsv1alpha1.SandboxRecyclingReasonSucceeded
 	recycleCond.Status = metav1.ConditionTrue
 	recycleCond.LastTransitionTime = metav1.Now()
@@ -443,6 +458,11 @@ func (r *SandboxRecycleControl) resetSandboxForPool(ctx context.Context, box *ag
 	// Part 1: Reset fixed claim metadata
 	box.Spec.ShutdownTime = nil
 	box.Spec.PauseTime = nil
+	// On-demand volumes are runtime state written by the previous tenant; the
+	// field is not part of the SandboxSet template, so clear it alongside the
+	// csi-volume-config annotation to keep the previous tenant's PVs out of the
+	// next claim.
+	box.Spec.OndemandVolumesMount = nil
 	// Restore creation-time memory overrides before another delivery claims
 	// this sandbox. Copy the slice to keep the SandboxSet cache immutable.
 	box.Spec.PersistentContents = slices.Clone(sbs.Spec.PersistentContents)
@@ -476,6 +496,7 @@ func (r *SandboxRecycleControl) resetSandboxForPool(ctx context.Context, box *ag
 	for _, ann := range agentsv1alpha1.AnnotationsClearedOnRecycle {
 		delete(box.Annotations, ann)
 	}
+	deleteLegacyOndemandRemountAnnotation(box.Annotations)
 	// Annotations from other packages not included in AnnotationsClearedOnRecycle:
 	delete(box.Annotations, identity.AgentKeyTokenRefreshStatus)
 
