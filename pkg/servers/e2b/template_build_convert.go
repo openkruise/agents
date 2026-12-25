@@ -78,6 +78,7 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 	converted := &convertedBuild{Image: image}
 	cursor := &buildCursor{env: map[string]string{}}
 	expandedBytes := 0
+	executed := 0 // steps up to the last RUN or COPY
 	for i, step := range req.Steps {
 		switch step.Type {
 		case "RUN":
@@ -102,6 +103,7 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 				return nil, badRequest("expanded build input exceeds the size limit")
 			}
 			converted.Steps = append(converted.Steps, templatebuild.Step{Command: ptr.To(cursor.command(step.Args[0], user))})
+			executed = len(converted.Steps)
 		case "COPY":
 			if len(step.Args) < 2 || len(step.Args) > 4 ||
 				!templatebuild.ValidCopySource(step.Args[0]) || step.Args[1] == "" {
@@ -134,11 +136,20 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 				return nil, badRequest("expanded build input exceeds the size limit")
 			}
 			converted.Steps = append(converted.Steps, templatebuild.Step{Copy: copy})
+			executed = len(converted.Steps)
 		case "WORKDIR":
 			if len(step.Args) != 1 || !path.IsAbs(step.Args[0]) {
 				return nil, badRequest("steps[%d].args must carry one absolute path", i)
 			}
-			cursor.cwd = step.Args[0]
+			cursor.cwd = path.Clean(step.Args[0])
+			if cursor.cwd == "/" {
+				continue
+			}
+			expandedBytes += len(createWorkdirCommand) + len(cursor.cwd) + len(cursor.user)
+			if expandedBytes > maxTemplateRequestBytes {
+				return nil, badRequest("expanded build input exceeds the size limit")
+			}
+			converted.Steps = append(converted.Steps, templatebuild.Step{Command: cursor.createWorkdir()})
 		case "USER":
 			if len(step.Args) != 1 || strings.TrimSpace(step.Args[0]) == "" {
 				return nil, badRequest("steps[%d].args must carry a non-empty user", i)
@@ -158,6 +169,12 @@ func convertBuildRecipe(req models.TemplateBuildStartV2) (*convertedBuild, *web.
 			return nil, badRequest("steps[%d].type %q is not supported", i, step.Type)
 		}
 	}
+
+	// Drop WORKDIR steps that no RUN or COPY uses. Any step makes the build
+	// require a snapshot, and SDK Dockerfile builds end with USER user and
+	// WORKDIR /home/user, which must not fail when the runtime hook could not
+	// create that user.
+	converted.Steps = converted.Steps[:executed]
 
 	data, err := json.Marshal(converted)
 	if err != nil {
@@ -180,6 +197,32 @@ func convertBuildBase(fromImage, fromTemplate *string) (string, *web.ApiError) {
 		return "", badRequest("fromImage must not be empty")
 	}
 	return *fromImage, nil
+}
+
+// createWorkdirCommand creates a missing WORKDIR and gives every directory it
+// adds to the owner, with the same group rules as copy_script.sh.
+const createWorkdirCommand = `[ -d "$WORKDIR" ] && exit 0
+owner="$WORKDIR_OWNER"
+[[ "$owner" == *:* ]] || owner="$owner:"
+[[ "$owner" =~ ^[0-9]+:$ ]] && owner="$owner${owner%:}"
+top="$WORKDIR"
+while parent="$(dirname -- "$top")" && [ ! -d "$parent" ]; do top="$parent"; done
+mkdir -p -- "$WORKDIR" && chown -R -- "$owner" "$top"`
+
+// createWorkdir runs as root because the build user may not be able to write
+// to the parent directory. Like COPY, it needs a build container that runs as
+// root: envd cannot switch users in a non-root container.
+func (c *buildCursor) createWorkdir() *templatebuild.Command {
+	owner := c.user
+	if owner == "" {
+		owner = "root"
+	}
+	return &templatebuild.Command{
+		Command: createWorkdirCommand,
+		User:    "root",
+		Cwd:     "/",
+		Env:     map[string]string{"WORKDIR": c.cwd, "WORKDIR_OWNER": owner},
+	}
 }
 
 func (c *buildCursor) command(command, user string) templatebuild.Command {

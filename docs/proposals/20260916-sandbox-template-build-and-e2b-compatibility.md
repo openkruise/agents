@@ -740,7 +740,7 @@ Content-Type: application/json
 | fromImage | Required and nonempty as a valid image reference. The caller's tag or digest is preserved without registry access. Only public, unauthenticated references are supported in this period. The business image must keep running. |
 | fromTemplate | Planned future work. Requests are rejected until it is implemented. |
 | fromImageRegistry | Unsupported. Private registries are not addressed through the submit request; the deferred extension path is `imagePullSecrets` on the Version Pod template. |
-| WORKDIR | Sets the working directory for subsequent steps. The path must be absolute. |
+| WORKDIR | Sets the working directory for subsequent steps. The path must be absolute. A missing directory and its missing parents are created and owned by the user in effect at that instruction. A WORKDIR with no later RUN or COPY creates nothing. Like COPY, this requires a build container that runs as root, even if the directory already exists. |
 | USER | Updates the execution user cursor. |
 | ENV | Updates the environment cursor. Expansion counts against the total recipe budget. |
 | RUN | Appends one command with the current user/cwd/env. |

@@ -20,6 +20,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -74,6 +78,7 @@ func TestConvertBuildRecipeSDK256WireFixture(t *testing.T) {
 			expected: &convertedBuild{
 				Image: "python:3.12-slim",
 				Steps: expectedBuildSteps(
+					workdirCommand("/app", "root"),
 					templatebuild.Command{
 						Command: "python -m pip install numpy && python -m pip install pandas",
 						User:    "agent",
@@ -160,6 +165,7 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
 				Steps: expectedBuildSteps(
+					workdirCommand("/workspace", "root"),
 					templatebuild.Command{Command: "echo default", User: "agent", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
 					templatebuild.Command{Command: "apt-get update", User: "root", Cwd: "/workspace", Env: map[string]string{"A": "1", "B": "2"}},
 				),
@@ -200,6 +206,84 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 				Steps: expectedBuildSteps(templatebuild.Command{Command: "prepare"}),
 			},
 		},
+		{
+			name: "SDK Dockerfile defaults add no step",
+			request: models.TemplateBuildStartV2{
+				FromImage: strPtr("example/runtime@sha256:abc"),
+				Steps: []models.TemplateStep{
+					{Type: "USER", Args: []string{"root"}},
+					{Type: "WORKDIR", Args: []string{"/"}},
+					runStep("prepare"),
+					{Type: "USER", Args: []string{"user"}},
+					{Type: "WORKDIR", Args: []string{"/home/user"}},
+				},
+			},
+			expected: &convertedBuild{
+				Image: "example/runtime@sha256:abc",
+				Steps: expectedBuildSteps(templatebuild.Command{Command: "prepare", User: "root", Cwd: "/"}),
+			},
+		},
+		{
+			name: "WORKDIR is created for a COPY without RUN",
+			request: models.TemplateBuildStartV2{
+				FromImage: strPtr("example/runtime@sha256:abc"),
+				Steps: []models.TemplateStep{
+					{Type: "WORKDIR", Args: []string{"/app"}},
+					{Type: "COPY", Args: []string{"app.py", "."}, FilesHash: strings.Repeat("a", 64)},
+				},
+			},
+			expected: &convertedBuild{
+				Image: "example/runtime@sha256:abc",
+				Steps: append(expectedBuildSteps(workdirCommand("/app", "root")),
+					templatebuild.Step{Copy: &templatebuild.Copy{Src: "app.py", Dest: "/app", FilesHash: strings.Repeat("a", 64)}}),
+			},
+		},
+		{
+			name: "WORKDIR without any RUN or COPY adds no step",
+			request: models.TemplateBuildStartV2{
+				FromImage: strPtr("example/runtime@sha256:abc"),
+				Steps:     []models.TemplateStep{{Type: "WORKDIR", Args: []string{"/srv"}}},
+			},
+			expected: &convertedBuild{Image: "example/runtime@sha256:abc", Steps: []templatebuild.Step{}},
+		},
+		{
+			name: "root WORKDIR adds no step and other paths are cleaned",
+			request: models.TemplateBuildStartV2{
+				FromImage: strPtr("example/runtime@sha256:abc"),
+				Steps: []models.TemplateStep{
+					{Type: "WORKDIR", Args: []string{"/"}},
+					{Type: "WORKDIR", Args: []string{"/missing/../app/"}},
+					runStep("first"),
+				},
+			},
+			expected: &convertedBuild{
+				Image: "example/runtime@sha256:abc",
+				Steps: expectedBuildSteps(workdirCommand("/app", "root"), templatebuild.Command{Command: "first", Cwd: "/app"}),
+			},
+		},
+		{
+			name: "each WORKDIR is created once for the user it was set under",
+			request: models.TemplateBuildStartV2{
+				FromImage: strPtr("example/runtime@sha256:abc"),
+				Steps: []models.TemplateStep{
+					{Type: "WORKDIR", Args: []string{"/srv"}},
+					{Type: "USER", Args: []string{"agent"}},
+					{Type: "WORKDIR", Args: []string{"/app"}},
+					{Type: "USER", Args: []string{"other"}},
+					runStep("first"),
+					runStep("second"),
+				},
+			},
+			expected: &convertedBuild{
+				Image: "example/runtime@sha256:abc",
+				Steps: expectedBuildSteps(
+					workdirCommand("/srv", "root"),
+					workdirCommand("/app", "agent"),
+					templatebuild.Command{Command: "first", User: "other", Cwd: "/app"},
+					templatebuild.Command{Command: "second", User: "other", Cwd: "/app"},
+				),
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -207,6 +291,49 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			converted, apiErr := convertBuildRecipe(tt.request)
 			require.Nil(t, apiErr)
 			assert.Equal(t, tt.expected, converted)
+		})
+	}
+}
+
+func TestCreateWorkdirCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires /bin/bash")
+	}
+	for _, tt := range []struct {
+		name, dir, owner string
+		wantOwner        string // empty when nothing may be chowned
+		wantTop          string
+		wantErr          bool
+	}{
+		{name: "missing parents are owned too", dir: "existing/a/b", owner: "agent", wantOwner: "agent:", wantTop: "existing/a"},
+		{name: "numeric user", dir: "app", owner: "1000", wantOwner: "1000:1000", wantTop: "app"},
+		{name: "numeric user with empty group", dir: "app", owner: "1000:", wantOwner: "1000:1000", wantTop: "app"},
+		{name: "explicit group", dir: "app", owner: "agent:staff", wantOwner: "agent:staff", wantTop: "app"},
+		{name: "quoted path", dir: "it's $HOME", owner: "agent", wantOwner: "agent:", wantTop: "it's $HOME"},
+		{name: "existing directory keeps its owner", dir: "existing", owner: "agent"},
+		{name: "path is a file", dir: "file", owner: "agent", wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.Mkdir(filepath.Join(root, "existing"), 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "file"), nil, 0600))
+			dir := filepath.Join(root, tt.dir)
+			// chown is stubbed so ownership is asserted without privileges.
+			cmd := exec.CommandContext(t.Context(), "/bin/bash", "-c", "chown() { printf 'CHOWN %s\\n' \"$*\"; }\n"+createWorkdirCommand)
+			cmd.Env = append(os.Environ(), "WORKDIR="+dir, "WORKDIR_OWNER="+tt.owner)
+			output, err := cmd.CombinedOutput()
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.NotContains(t, string(output), "CHOWN")
+				return
+			}
+			require.NoError(t, err, string(output))
+			assert.DirExists(t, dir)
+			want := ""
+			if tt.wantOwner != "" {
+				want = fmt.Sprintf("CHOWN -R -- %s %s\n", tt.wantOwner, filepath.Join(root, tt.wantTop))
+			}
+			assert.Equal(t, want, string(output))
 		})
 	}
 }
@@ -305,6 +432,19 @@ func TestConvertBuildRecipeRejects(t *testing.T) {
 			wantMessage: "absolute path",
 		},
 		{
+			// The unsupported last step proves the limit applies while folding,
+			// before the expanded steps are encoded.
+			name: "WORKDIR steps count against the expanded size limit",
+			request: valid(func(r *models.TemplateBuildStartV2) {
+				r.Steps = []models.TemplateStep{{Type: "USER", Args: []string{strings.Repeat("u", maxTemplateRequestBytes/4)}}}
+				for range 5 {
+					r.Steps = append(r.Steps, models.TemplateStep{Type: "WORKDIR", Args: []string{"/app"}})
+				}
+				r.Steps = append(r.Steps, models.TemplateStep{Type: "ADD"})
+			}),
+			wantMessage: "exceeds the size limit",
+		},
+		{
 			name: "USER without a value is rejected",
 			request: valid(func(r *models.TemplateBuildStartV2) {
 				r.Steps = []models.TemplateStep{{Type: "USER", Args: []string{" "}}}
@@ -381,6 +521,15 @@ func expectedBuildSteps(commands ...templatebuild.Command) []templatebuild.Step 
 	return steps
 }
 
+func workdirCommand(dir, owner string) templatebuild.Command {
+	return templatebuild.Command{
+		Command: createWorkdirCommand,
+		User:    "root",
+		Cwd:     "/",
+		Env:     map[string]string{"WORKDIR": dir, "WORKDIR_OWNER": owner},
+	}
+}
+
 func runStep(command string) models.TemplateStep {
 	return models.TemplateStep{Type: "RUN", Args: []string{command}}
 }
@@ -398,6 +547,7 @@ func TestBuildRecipeUploadCopy(t *testing.T) {
 		invalid        bool
 	}{
 		{name: "relative at root", args: []string{"src", "sub"}, dest: "/sub"},
+		{name: "current directory", args: []string{"src", "."}, cwd: "/app", dest: "/app"},
 		{name: "relative trailing slash", args: []string{"src", "sub/"}, cwd: "/app", dest: "/app/sub/"},
 		{name: "absolute trailing slash", args: []string{"src", "/app/"}, dest: "/app/"},
 		{name: "root destination", args: []string{"src", "/"}, dest: "/"},
@@ -434,9 +584,15 @@ func TestBuildRecipeUploadCopy(t *testing.T) {
 				return
 			}
 			require.Nil(t, apiErr)
-			require.Len(t, converted.Steps, 2)
-			assert.Equal(t, &templatebuild.Copy{Src: tt.args[0], Dest: tt.dest, User: tt.copyUser, FilesHash: hash, Mode: tt.mode}, converted.Steps[0].Copy)
-			assert.Equal(t, tt.user, converted.Steps[1].Command.User, "COPY override must not change the user cursor")
+			steps := converted.Steps
+			if tt.cwd != "" {
+				require.NotEmpty(t, steps)
+				assert.Equal(t, expectedBuildSteps(workdirCommand(tt.cwd, "root")), steps[:1])
+				steps = steps[1:]
+			}
+			require.Len(t, steps, 2)
+			assert.Equal(t, &templatebuild.Copy{Src: tt.args[0], Dest: tt.dest, User: tt.copyUser, FilesHash: hash, Mode: tt.mode}, steps[0].Copy)
+			assert.Equal(t, tt.user, steps[1].Command.User, "COPY override must not change the user cursor")
 		})
 	}
 }
