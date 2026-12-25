@@ -50,7 +50,6 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxstate"
-	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
@@ -780,30 +779,25 @@ func sandboxRouteDeletion(box *agentsv1alpha1.Sandbox) sandboxroute.Route {
 	return sandboxroute.Route{
 		Namespace:       box.Namespace,
 		Name:            box.Name,
+		UID:             box.UID,
 		ResourceVersion: box.ResourceVersion,
 		State:           sandboxstate.Dead,
 	}
 }
 
+// Status is already persisted. Informers ensure convergence if peer sync fails.
+func (r *SandboxReconciler) syncRoute(ctx context.Context, route sandboxroute.Route) {
+	ctx, cancel := context.WithTimeout(ctx, controllerRouteSyncTimeout)
+	defer cancel()
+	if err := r.syncRouteWithPeers(ctx, route); err != nil {
+		klog.FromContext(ctx).Error(err, "failed to sync Sandbox route with peers", "namespace", route.Namespace, "name", route.Name)
+	}
+}
+
 func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.EnsureFuncArgs) (ctrl.Result, error) {
 	pod, box, _ := args.Pod, args.Box, args.NewStatus
-	reservedFailed := sandboxobservation.IsReservedFailedSandbox(box.Labels)
-	if r.syncRouteWithPeers != nil && (reservedFailed || utils.IsSandboxDelivered(box) || sandboxtemplate.VersionOwnerReference(box) != nil) {
-		// Use the observed deleting object and its RV; NotFound carries no version evidence and must not fabricate a deletion fence.
-		route := sandboxRouteDeletion(box)
-		var err error
-		if !reservedFailed {
-			route, err = crroute.FromSandbox(box)
-			route.State = sandboxstate.Dead
-		}
-		if err == nil {
-			syncCtx, cancel := context.WithTimeout(ctx, controllerRouteSyncTimeout)
-			err = r.syncRouteWithPeers(syncCtx, route)
-			cancel()
-		}
-		if err != nil {
-			klog.FromContext(ctx).Error(err, "failed to sync terminating Sandbox route", "sandbox", klog.KObj(box))
-		}
+	if r.syncRouteWithPeers != nil && crroute.WithdrawOnTermination(box) {
+		r.syncRoute(ctx, sandboxRouteDeletion(box))
 	}
 	// A retained Sandbox may outlive its Pod. Start runtime cleanup even if
 	// looking up the SessionService or repairing retention metadata fails.
@@ -909,11 +903,6 @@ func (r *SandboxReconciler) updateSandboxStatus(ctx context.Context, newStatus a
 		return nil
 	}
 	oldPhase := box.Status.Phase
-	var oldRoute sandboxroute.Route
-	var oldRouteErr error
-	if r.syncRouteWithPeers != nil && (utils.IsSandboxDelivered(box) || sandboxtemplate.VersionOwnerReference(box) != nil) {
-		oldRoute, oldRouteErr = crroute.FromSandbox(box)
-	}
 
 	// phase.after records the phase this status patch writes. It has
 	// independent value on the shouldRequeue early-return path, where the
@@ -966,25 +955,12 @@ func (r *SandboxReconciler) updateSandboxStatus(ctx context.Context, newStatus a
 		return err
 	}
 	core.ResourceVersionExpectations.Expect(rcvObject)
-	reservedFailed := sandboxobservation.IsReservedFailedSandbox(rcvObject.Labels)
-	if r.syncRouteWithPeers != nil && (reservedFailed || utils.IsSandboxDelivered(rcvObject) || sandboxtemplate.VersionOwnerReference(rcvObject) != nil) {
-		newRoute := sandboxRouteDeletion(rcvObject)
-		var routeErr error
-		if !reservedFailed {
-			newRoute, routeErr = crroute.FromSandbox(rcvObject)
-			routeErr = cmp.Or(oldRouteErr, routeErr)
-		}
+	if r.syncRouteWithPeers != nil {
+		route, routeErr := crroute.StatusChange(box, rcvObject)
 		if routeErr != nil {
 			klog.FromContext(ctx).Error(routeErr, "failed to project Sandbox route, skipping peer sync", "sandbox", klog.KObj(box))
-		} else if reservedFailed ||
-			(newRoute.State != sandboxstate.Dead && (oldRoute.CanRouteTraffic() != newRoute.CanRouteTraffic() || oldRoute.IP != newRoute.IP)) {
-			// Status is already persisted; peer sync is best-effort acceleration, while informers ensure eventual convergence.
-			syncCtx, cancel := context.WithTimeout(ctx, controllerRouteSyncTimeout)
-			err := r.syncRouteWithPeers(syncCtx, newRoute)
-			cancel()
-			if err != nil {
-				klog.FromContext(ctx).Error(err, "failed to sync Sandbox route with peers", "sandbox", klog.KObj(box))
-			}
+		} else if route != nil {
+			r.syncRoute(ctx, *route)
 		}
 	}
 	recordSandboxLifecycleCompletions(box, rcvObject.Status, newStatus)

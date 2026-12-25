@@ -224,68 +224,36 @@ func RetryPatch(ctx context.Context, c cache.Provider, cur *v1alpha1.Sandbox, mo
 	return cr, updated, err
 }
 
-// retryWrite is the shared conflict-retry loop behind RetryUpdate and
-// RetryPatch. When usePatch is true it persists with an optimistic-lock merge
-// patch; otherwise it issues a full Update.
+// PatchObserved applies a single optimistic patch to cur without refreshing
+// or retrying. The caller owns the decision to retry with a new observation.
+func PatchObserved(ctx context.Context, c cache.Provider, cur *v1alpha1.Sandbox, modifier ModifierFunc) (*v1alpha1.Sandbox, bool, error) {
+	return writeObserved(ctx, c, cur, modifier, true)
+}
+
 func retryWrite(ctx context.Context, c cache.Provider, cur *v1alpha1.Sandbox, modifier ModifierFunc, usePatch bool) (*v1alpha1.Sandbox, bool, error) {
 	adopted := cur
-	objectKey := client.ObjectKeyFromObject(cur)
 	updated := false
-	first := true
+	refresh := RefreshFromInformer
 	var attemptErr error
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() (err error) {
 		defer func() { attemptErr = err }()
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		latest := &v1alpha1.Sandbox{}
-		readFromCache := first
-		if readFromCache {
-			err = c.GetClient().Get(ctx, objectKey, latest)
-		} else {
-			err = c.GetAPIReader().Get(ctx, objectKey, latest)
-		}
-		first = false
+		latest, err := refresh(ctx, c, cur)
+		refresh = RefreshFromAPIReader // A conflict requires a fresh version.
 		if err != nil {
 			return err
 		}
-		if err := VerifySandboxIdentity(cur, latest); err != nil {
-			return err
-		}
-		if readFromCache && expectations.IsResourceVersionStrictlyNewer(latest.ResourceVersion, cur.ResourceVersion) {
-			// A prior live read may already have observed a newer version.
-			latest = cur
-		}
-		copied := latest.DeepCopy()
-		shouldUpdate, err := modifier(copied)
+		next, changed, err := writeObserved(ctx, c, latest, modifier, usePatch)
 		if err != nil {
 			return err
 		}
-		if !shouldUpdate {
-			// The informer view may lag behind writes made earlier in the same
-			// operation; never roll the wrapper back to an older object.
-			if expectations.IsResourceVersionNewerOrEqual(adopted.ResourceVersion, latest.ResourceVersion) {
-				adopted = latest
-			}
-			updated = false
-			return nil
+		// On a no-op, never roll back to an older informer observation.
+		if changed || expectations.IsResourceVersionNewerOrEqual(adopted.ResourceVersion, next.ResourceVersion) {
+			adopted = next
 		}
-		// Inject trace context into annotations before writing so the
-		// sandbox-controller can establish parent-child span relationship.
-		copied.Annotations = tracing.InjectTraceContext(ctx, copied.Annotations)
-		if usePatch {
-			patch := client.MergeFromWithOptions(latest, client.MergeFromWithOptimisticLock{})
-			if err = c.GetClient().Patch(ctx, copied, patch); err != nil {
-				return err
-			}
-		} else {
-			if err = c.GetClient().Update(ctx, copied); err != nil {
-				return err
-			}
-		}
-		adopted = copied
-		expectations.ResourceVersionExpectationExpect(copied)
-		updated = true
+		updated = changed
 		return nil
 	})
 	if err == nil && attemptErr != nil {
@@ -298,6 +266,43 @@ func retryWrite(ctx context.Context, c cache.Provider, cur *v1alpha1.Sandbox, mo
 		return adopted, false, err
 	}
 	return adopted, updated, nil
+}
+
+func writeObserved(ctx context.Context, c cache.Provider, cur *v1alpha1.Sandbox, modifier ModifierFunc, usePatch bool) (*v1alpha1.Sandbox, bool, error) {
+	next := cur.DeepCopy()
+	changed, err := modifier(next)
+	if err != nil || !changed {
+		return cur, false, err
+	}
+	// Propagate the trace to the controller handling the write.
+	next.Annotations = tracing.InjectTraceContext(ctx, next.Annotations)
+	if usePatch {
+		patch := client.MergeFromWithOptions(cur, client.MergeFromWithOptimisticLock{})
+		err = c.GetClient().Patch(ctx, next, patch)
+	} else {
+		err = c.GetClient().Update(ctx, next)
+	}
+	if err != nil {
+		return cur, false, err
+	}
+	expectations.ResourceVersionExpectationExpect(next)
+	return next, true, nil
+}
+
+// RefreshFromInformer reads the same instance without a live fallback.
+// A prior API read or wait may already have observed a newer version.
+func RefreshFromInformer(ctx context.Context, c cache.Provider, cur *v1alpha1.Sandbox) (*v1alpha1.Sandbox, error) {
+	cached := &v1alpha1.Sandbox{}
+	if err := c.GetClient().Get(ctx, client.ObjectKeyFromObject(cur), cached); err != nil {
+		return cur, err
+	}
+	if err := VerifySandboxIdentity(cur, cached); err != nil {
+		return cur, err
+	}
+	if expectations.IsResourceVersionStrictlyNewer(cached.ResourceVersion, cur.ResourceVersion) {
+		return cur, nil
+	}
+	return cached, nil
 }
 
 // RefreshFromAPIReader reads the sandbox straight from the APIReader and

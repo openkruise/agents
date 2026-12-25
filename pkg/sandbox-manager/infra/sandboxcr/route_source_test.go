@@ -32,30 +32,19 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxroute"
 )
 
-func TestSandboxGetRouteRequiresDelivery(t *testing.T) {
-	sandbox := routeSourceSandbox()
-	adapter := AsSandbox(sandbox, nil)
-	_, err := adapter.GetRoute(t.Context())
+func TestSandboxGetRouteChecksRefreshedEligibility(t *testing.T) {
+	delivered := routeSourceSandbox()
+	newer := delivered.DeepCopy()
+	newer.ResourceVersion = "11"
+	newer.Labels[agentsv1alpha1.LabelSandboxReservedFailed] = agentsv1alpha1.True
+	provider, _, err := cachetest.NewTestCache(t, newer)
 	require.NoError(t, err)
-	delete(sandbox.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
+
+	adapter := AsSandbox(delivered, provider)
+	adapter.routeNeedsRefresh = true
 	_, err = adapter.GetRoute(t.Context())
-	require.ErrorContains(t, err, "undelivered sandbox")
-
-	t.Run("check the refreshed observation", func(t *testing.T) {
-		delivered := routeSourceSandbox()
-		newer := delivered.DeepCopy()
-		newer.ResourceVersion = "11"
-		delete(newer.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
-		newer.Labels[agentsv1alpha1.LabelSandboxReservedFailed] = agentsv1alpha1.True
-		provider, _, err := cachetest.NewTestCache(t, newer)
-		require.NoError(t, err)
-
-		adapter := AsSandbox(delivered, provider)
-		adapter.routeNeedsRefresh = true
-		_, err = adapter.GetRoute(t.Context())
-		require.ErrorContains(t, err, "undelivered sandbox")
-		assert.Equal(t, newer.ResourceVersion, adapter.ResourceVersion)
-	})
+	require.ErrorContains(t, err, "not eligible")
+	assert.Equal(t, newer.ResourceVersion, adapter.ResourceVersion)
 }
 
 func TestSandboxRouteSourceWithdrawsLegacyInventoryRoute(t *testing.T) {
@@ -94,12 +83,20 @@ func TestSandboxRouteSourceSubscribe(t *testing.T) {
 	require.NotNil(t, provider.handler)
 
 	sandbox := routeSourceSandbox()
+	direct := sandbox.DeepCopy()
+	direct.ResourceVersion = "8"
+	direct.Labels = nil
+	provider.handler.OnAdd(direct, true)
+	require.Len(t, events, 1)
+	require.NotNil(t, events[0].Upsert)
+	assert.Equal(t, "team-a--sandbox-a", events[0].Upsert.ID)
 	undelivered := sandbox.DeepCopy()
-	for _, labels := range []map[string]string{nil, {agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.False}} {
-		undelivered.Labels = labels
-		provider.handler.OnAdd(undelivered, false)
-	}
-	require.Empty(t, events)
+	undelivered.ResourceVersion = "9"
+	undelivered.Labels[agentsv1alpha1.LabelSandboxIsClaimed] = agentsv1alpha1.False
+	provider.handler.OnUpdate(direct, undelivered)
+	require.Len(t, events, 2)
+	assert.Equal(t, &sandboxroute.Route{Namespace: "team-a", Name: "sandbox-a", ResourceVersion: "9"}, events[1].Delete)
+	events = nil
 	provider.handler.OnUpdate(undelivered, sandbox)
 	require.Len(t, events, 1)
 	require.NotNil(t, events[0].Upsert)

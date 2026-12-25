@@ -39,6 +39,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-gateway/registry"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
@@ -59,89 +60,44 @@ func TestInitWakerAndGetWaker(t *testing.T) {
 	}
 }
 
-func TestWakeEnabled(t *testing.T) {
-	tests := []struct {
-		name        string
-		sandboxName string
-		sandboxNS   string
-		withRule    bool
-		createSbx   bool
-		wakerNil    bool
-		want        bool
-	}{
-		{
-			name:        "rule present",
-			sandboxName: "sbx-wake",
-			sandboxNS:   "default",
-			withRule:    true,
-			createSbx:   true,
-			want:        true,
+func TestCanWakeReadsSandboxOnce(t *testing.T) {
+	box := newPausedSandbox("sbx", "default", nil)
+	box.Spec.AutoPausePolicy.Resume.OnIngressTraffic.RequestMatches = []agentsv1alpha1.IngressTrafficRequestMatch{{
+		Headers: []agentsv1alpha1.IngressTrafficHeaderMatch{{Name: "X-Wake", Values: []string{"yes"}}},
+	}}
+	provider, client, err := cachetest.NewTestCache(t, box)
+	require.NoError(t, err)
+	counted := &wakeTestCache{Provider: provider, Client: client}
+	reads := 0
+	waker := &Waker{cache: cachetest.InterceptClient(counted, interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrl.WithWatch, key ctrl.ObjectKey, obj ctrl.Object, opts ...ctrl.GetOption) error {
+			reads++
+			return c.Get(ctx, key, obj, opts...)
 		},
-		{
-			name:        "rule absent",
-			sandboxName: "sbx-no-wake",
-			sandboxNS:   "default",
-			createSbx:   true,
-			want:        false,
-		},
-		{
-			name:        "sandbox not found",
-			sandboxName: "sbx-missing",
-			sandboxNS:   "default",
-			createSbx:   false,
-			want:        false,
-		},
-		{
-			name:     "nil waker returns false",
-			wakerNil: true,
-			want:     false,
-		},
-	}
+	})}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if tt.wakerNil {
-				var nilWaker *Waker
-				assert.False(t, nilWaker.WakeEnabled(context.Background(), "default", "sbx"))
-				return
-			}
-
-			var initObjs []ctrl.Object
-			if tt.createSbx {
-				sbx := &agentsv1alpha1.Sandbox{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      tt.sandboxName,
-						Namespace: tt.sandboxNS,
-					},
-				}
-				if tt.withRule {
-					sbx.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{
-						Resume: &agentsv1alpha1.ResumePolicy{
-							OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{},
-						},
-					}
-				}
-				initObjs = append(initObjs, sbx)
-			}
-
-			cacheProvider, _, err := cachetest.NewTestCache(t, initObjs...)
-			require.NoError(t, err)
-
-			waker := &Waker{cache: cacheProvider}
-			got := waker.WakeEnabled(context.Background(), tt.sandboxNS, tt.sandboxName)
-			assert.Equal(t, tt.want, got)
-		})
-	}
+	// Even when the route lacks the wake flag, the same read supplies the
+	// UID, the newly enabled rule and its request matchers.
+	route := sandboxroute.Route{Namespace: box.Namespace, Name: box.Name, UID: box.UID}
+	assert.True(t, waker.CanWake(t.Context(), route, func(string) []string { return []string{"yes"} }))
+	assert.Equal(t, 1, reads)
+	assert.Zero(t, counted.apiReads)
 }
 
 type wakeTestCache struct {
 	cachepkg.Provider
-	client ctrl.Client
+	ctrl.Client
+	apiReads int
 }
 
-func (c *wakeTestCache) GetClient() ctrl.Client { return c.client }
+func (c *wakeTestCache) GetClient() ctrl.Client { return c.Client }
 
-func (c *wakeTestCache) GetAPIReader() ctrl.Reader { return c.client }
+func (c *wakeTestCache) GetAPIReader() ctrl.Reader { return c }
+
+func (c *wakeTestCache) Get(ctx context.Context, key ctrl.ObjectKey, obj ctrl.Object, opts ...ctrl.GetOption) error {
+	c.apiReads++
+	return c.Client.Get(ctx, key, obj, opts...)
+}
 
 // newPausedSandbox creates a Sandbox CR in Paused state with Paused condition True.
 func newPausedSandbox(name, namespace string, shutdownTime *metav1.Time) *agentsv1alpha1.Sandbox {
@@ -155,8 +111,9 @@ func newPausedSandbox(name, namespace string, shutdownTime *metav1.Time) *agents
 			},
 		},
 		Spec: agentsv1alpha1.SandboxSpec{
-			Paused:       true,
-			ShutdownTime: shutdownTime,
+			Paused:          true,
+			AutoPausePolicy: &agentsv1alpha1.AutoPausePolicy{Resume: &agentsv1alpha1.ResumePolicy{OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{}}},
+			ShutdownTime:    shutdownTime,
 		},
 		Status: agentsv1alpha1.SandboxStatus{
 			Phase: agentsv1alpha1.SandboxPaused,
@@ -174,249 +131,301 @@ func newPausedSandbox(name, namespace string, shutdownTime *metav1.Time) *agents
 	return sbx
 }
 
-func TestWakeSkipsUndeliveredSandboxWithOldRoute(t *testing.T) {
-	sbx := newPausedSandbox("unlabeled", "default", nil)
-	delete(sbx.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
-	sbx.ResourceVersion = "10"
-	cacheProvider, fc, err := cachetest.NewTestCache(t, sbx)
-	require.NoError(t, err)
-
-	oldRoute, err := crroute.FromSandbox(sbx)
-	require.NoError(t, err)
+func useWakeRegistry(t *testing.T) *registry.Registry {
+	t.Helper()
 	routes := registry.NewRegistry()
-	require.Equal(t, sandboxroute.EventResultApplied, routes.Upsert(oldRoute).Result)
 	previousRegistry := registry.GetRegistry
 	registry.GetRegistry = func() *registry.Registry { return routes }
 	t.Cleanup(func() { registry.GetRegistry = previousRegistry })
-
-	waker := &Waker{cache: cacheProvider}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	require.ErrorContains(t, waker.Wake(ctx, sbx.Namespace, sbx.Name), "undelivered sandbox")
-	var observed agentsv1alpha1.Sandbox
-	require.NoError(t, fc.Get(t.Context(), ctrl.ObjectKeyFromObject(sbx), &observed))
-	assert.True(t, observed.Spec.Paused)
-	currentRoute, found := routes.Get(oldRoute.ID)
-	require.True(t, found)
-	assert.Equal(t, oldRoute, currentRoute)
+	return routes
 }
 
-func TestWake(t *testing.T) {
-	shutdownTime := time.Now().Add(2 * time.Hour)
-	pauseTime := time.Now().Add(1 * time.Hour)
-
-	tests := []struct {
-		name         string
-		sandboxName  string
-		sandboxNS    string
-		wakeRule     *agentsv1alpha1.IngressTrafficRule
-		shutdownTime *metav1.Time
-		pauseTime    *metav1.Time
-		// wantPauseSeconds, when > 0, asserts the fresh PauseTime written by
-		// the wake is now + wantPauseSeconds (i.e. the resume timeout floor
-		// has been applied to the effective value).
-		wantPauseSeconds int
-		// wantNoPauseTime asserts the wake left no PauseTime behind, i.e.
-		// auto-pause was not re-armed (and the stale PauseTime was cleared).
-		wantNoPauseTime bool
-		skipCreate      bool
-		simulateResume  bool
-		expectError     string
+func TestWakeStaleInformer(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		ready     bool
+		change    func(*agentsv1alpha1.Sandbox)
+		wantError string
 	}{
-		{
-			name:        "sandbox not found returns error",
-			sandboxName: "nonexistent",
-			sandboxNS:   "default",
-			skipCreate:  true,
-			expectError: "not found",
-		},
-		{
-			// The rule carries no PauseTimeout and none is defaulted: the wake
-			// must clear the stale PauseTime so the controller does not
-			// re-pause immediately.
-			name:            "wake without rule pause timeout does not re-arm auto-pause",
-			sandboxName:     "sbx-no-rearm",
-			sandboxNS:       "default",
-			wakeRule:        &agentsv1alpha1.IngressTrafficRule{},
-			shutdownTime:    &metav1.Time{Time: shutdownTime},
-			pauseTime:       &metav1.Time{Time: pauseTime},
-			wantNoPauseTime: true,
-			simulateResume:  true,
-		},
-		{
-			// A sandbox without any wake rule behaves the same way: the wake
-			// (driven by the registry flag) does not re-arm auto-pause.
-			name:            "wake without wake rule does not re-arm auto-pause",
-			sandboxName:     "sbx-no-rule",
-			sandboxNS:       "default",
-			shutdownTime:    &metav1.Time{Time: shutdownTime},
-			pauseTime:       &metav1.Time{Time: pauseTime},
-			wantNoPauseTime: true,
-			simulateResume:  true,
-		},
-		{
-			name:        "wake with rule pause timeout below resume floor is raised to floor",
-			sandboxName: "sbx-rule-below-floor",
-			sandboxNS:   "default",
-			wakeRule: &agentsv1alpha1.IngressTrafficRule{
-				// The create API allows wake timeouts as short as 30s; the
-				// written PauseTime must not expire mid-resume.
-				PauseTimeout: &metav1.Duration{Duration: 30 * time.Second},
-			},
-			shutdownTime:     &metav1.Time{Time: shutdownTime},
-			pauseTime:        &metav1.Time{Time: pauseTime},
-			wantPauseSeconds: 300,
-			simulateResume:   true,
-		},
-		{
-			name:        "wake with rule pause timeout above resume floor unchanged",
-			sandboxName: "sbx-rule-above-floor",
-			sandboxNS:   "default",
-			wakeRule: &agentsv1alpha1.IngressTrafficRule{
-				PauseTimeout: &metav1.Duration{Duration: 600 * time.Second},
-			},
-			shutdownTime:     &metav1.Time{Time: shutdownTime},
-			pauseTime:        &metav1.Time{Time: pauseTime},
-			wantPauseSeconds: 600,
-			simulateResume:   true,
-		},
-		{
-			name:        "non-positive rule pause timeout does not re-arm auto-pause",
-			sandboxName: "sbx-rule-non-positive",
-			sandboxNS:   "default",
-			wakeRule: &agentsv1alpha1.IngressTrafficRule{
-				PauseTimeout: &metav1.Duration{Duration: -5 * time.Second},
-			},
-			shutdownTime:    &metav1.Time{Time: shutdownTime},
-			pauseTime:       &metav1.Time{Time: pauseTime},
-			wantNoPauseTime: true,
-			simulateResume:  true,
-		},
-		{
-			name:           "wake preserves nil ShutdownTime",
-			sandboxName:    "sbx-nil-shutdown",
-			sandboxNS:      "default",
-			shutdownTime:   nil,
-			pauseTime:      nil,
-			simulateResume: true,
-		},
-		{
-			// Shutdown-only sandbox (no PauseTime): wake must not inject a
-			// PauseTime that would convert it into auto-pause mode.
-			name:            "wake shutdown-only sandbox preserves nil PauseTime",
-			sandboxName:     "sbx-shutdown-only",
-			sandboxNS:       "default",
-			shutdownTime:    &metav1.Time{Time: shutdownTime},
-			pauseTime:       nil,
-			wantNoPauseTime: true,
-			simulateResume:  true,
-		},
-	}
-
-	for _, tt := range tests {
+		{name: "missing sandbox", wantError: "not found"},
+		{name: "undelivered sandbox", wantError: "not eligible", change: func(box *agentsv1alpha1.Sandbox) {
+			box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] = agentsv1alpha1.False
+		}},
+		{name: "removed rule", wantError: ErrRuleMismatch.Error(), change: func(box *agentsv1alpha1.Sandbox) {
+			box.Spec.AutoPausePolicy = nil
+		}},
+		{name: "deletion after Ready", ready: true, wantError: "not eligible", change: func(box *agentsv1alpha1.Sandbox) {
+			now := metav1.Now()
+			box.DeletionTimestamp = &now
+			box.Finalizers = []string{"test"}
+		}},
+		{name: "another resume won", ready: true, change: func(box *agentsv1alpha1.Sandbox) {
+			// A lagging informer must not trigger another live read on Ready.
+			expectations.ResourceVersionExpectationExpect(box)
+		}},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.skipCreate {
-				// Test with no sandbox in the cluster
-				cacheProvider, _, err := cachetest.NewTestCache(t)
-				require.NoError(t, err)
-				require.NoError(t, cacheProvider.Run(t.Context()))
-				t.Cleanup(func() { cacheProvider.Stop(t.Context()) })
-
-				waker := &Waker{cache: cacheProvider}
-				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-				defer cancel()
-				err = waker.Wake(ctx, tt.sandboxNS, tt.sandboxName)
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.expectError)
-				return
-			}
-
-			sbx := newPausedSandbox(tt.sandboxName, tt.sandboxNS, tt.shutdownTime)
-			if tt.pauseTime != nil {
-				sbx.Spec.PauseTime = tt.pauseTime
-			}
-			if tt.wakeRule != nil {
-				sbx.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{
-					Resume: &agentsv1alpha1.ResumePolicy{
-						OnIngressTraffic: tt.wakeRule,
-					},
+			cached := newPausedSandbox("stale", "default", nil)
+			cached.ResourceVersion = "10"
+			original, err := crroute.OrdinaryRoute(cached)
+			require.NoError(t, err)
+			routes := useWakeRegistry(t)
+			require.Equal(t, sandboxroute.EventResultApplied, routes.Upsert(original).Result)
+			if tt.ready {
+				cached.ResourceVersion = "11"
+				cached.Spec.Paused = false
+				cached.Status.Phase = agentsv1alpha1.SandboxRunning
+				cached.Status.Conditions = []metav1.Condition{
+					{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue},
 				}
 			}
-
-			cacheProvider, fc, err := cachetest.NewTestCache(t)
-			require.NoError(t, err)
-			require.NoError(t, cacheProvider.Run(t.Context()))
-			t.Cleanup(func() { cacheProvider.Stop(t.Context()) })
-
-			// Create sandbox with status
-			require.NoError(t, fc.Create(t.Context(), sbx))
-			require.NoError(t, fc.Status().Update(t.Context(), sbx))
-			time.Sleep(10 * time.Millisecond)
-
-			waker := &Waker{cache: cacheProvider}
-
-			if tt.simulateResume {
-				mockMgr := cacheProvider.GetMockManager()
-				mockMgr.AddWaitReconcileKey(sbx)
-
-				modified := sbx.DeepCopy()
-				mergeFrom := ctrl.MergeFrom(sbx)
-				time.AfterFunc(20*time.Millisecond, func() {
-					modified.Status.Phase = agentsv1alpha1.SandboxRunning
-					modified.Status.Conditions = []metav1.Condition{
-						{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue, Reason: "Resume"},
-					}
-					_ = fc.Status().Patch(t.Context(), modified, mergeFrom)
-				})
+			var objects []ctrl.Object
+			if tt.change != nil {
+				latest := cached.DeepCopy()
+				latest.ResourceVersion = "12"
+				tt.change(latest)
+				t.Cleanup(func() { expectations.ResourceVersionExpectationDelete(latest) })
+				objects = append(objects, latest)
 			}
-
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			provider, client, err := cachetest.NewTestCache(t, objects...)
+			require.NoError(t, err)
+			counted := &wakeTestCache{Provider: provider, Client: client}
+			waker := &Waker{cache: cachetest.InterceptClient(counted, interceptor.Funcs{
+				Get: func(_ context.Context, _ ctrl.WithWatch, _ ctrl.ObjectKey, obj ctrl.Object, _ ...ctrl.GetOption) error {
+					cached.DeepCopyInto(obj.(*agentsv1alpha1.Sandbox))
+					return nil
+				},
+				Patch: func(context.Context, ctrl.WithWatch, ctrl.Object, ctrl.Patch, ...ctrl.PatchOption) error {
+					t.Fatal("unexpected resume write")
+					return nil
+				},
+			})}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-
-			err = waker.Wake(ctx, tt.sandboxNS, tt.sandboxName)
-			if tt.expectError != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.expectError)
+			route, err := waker.Wake(ctx, original, nil)
+			assert.Equal(t, 1, counted.apiReads)
+			if tt.wantError == "" {
+				require.NoError(t, err)
+				assert.True(t, route.CanRouteTraffic())
+				assert.Equal(t, "12", route.ResourceVersion)
 				return
 			}
+			require.ErrorContains(t, err, tt.wantError)
+			current, found := routes.Get(original.ID)
+			require.True(t, found)
+			assert.Equal(t, original, current)
+		})
+	}
+}
+
+func TestWakeRechecksConflictingWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantError string
+		change    func(*agentsv1alpha1.Sandbox)
+	}{
+		{"lost eligibility", "not eligible", func(box *agentsv1alpha1.Sandbox) {
+			box.Labels = map[string]string{agentsv1alpha1.LabelSandboxPool: "pool"}
+		}},
+		{"another resume won", "", func(box *agentsv1alpha1.Sandbox) {
+			box.Spec.Paused = false
+			box.Spec.AutoPausePolicy = nil
+			box.Status.Phase = agentsv1alpha1.SandboxRunning
+			box.Status.Conditions = []metav1.Condition{
+				{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue},
+			}
+		}},
+		{"same name replacement", "no longer authorized", func(box *agentsv1alpha1.Sandbox) {
+			box.UID = "replacement"
+		}},
+		{"rotated credential", "no longer authorized", func(box *agentsv1alpha1.Sandbox) {
+			box.Annotations = map[string]string{agentsv1alpha1.AnnotationRuntimeAccessToken: "rotated"}
+		}},
+		{"changed matcher", ErrRuleMismatch.Error(), func(box *agentsv1alpha1.Sandbox) {
+			box.Spec.AutoPausePolicy.Resume.OnIngressTraffic.RequestMatches = []agentsv1alpha1.IngressTrafficRequestMatch{{
+				Headers: []agentsv1alpha1.IngressTrafficHeaderMatch{{Name: "X-Wake", Values: []string{"yes"}}},
+			}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			box := newPausedSandbox("direct", "default", nil)
+			box.Labels = nil
+			box.ResourceVersion = "10"
+			original, err := crroute.OrdinaryRoute(box)
 			require.NoError(t, err)
+			provider, _, err := cachetest.NewTestCache(t, box)
+			require.NoError(t, err)
+			stored := fake.NewClientBuilder().WithScheme(provider.GetClient().Scheme()).WithObjects(box).Build()
+			writes := 0
+			concurrent := interceptor.NewClient(stored, interceptor.Funcs{
+				Patch: func(ctx context.Context, c ctrl.WithWatch, obj ctrl.Object, patch ctrl.Patch, opts ...ctrl.PatchOption) error {
+					writes++
+					if writes == 1 {
+						changed := box.DeepCopy()
+						tc.change(changed)
+						require.NoError(t, c.Update(ctx, changed))
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			})
+			counted := &wakeTestCache{Provider: provider, Client: concurrent}
+			waker := &Waker{cache: counted}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, err = waker.Wake(ctx, original, nil)
+			require.Equal(t, 2, counted.apiReads, "one initial read and one conflict retry")
+			require.Equal(t, 1, writes, "only the initial, conflicting patch should be attempted")
+			require.NoError(t, stored.Get(ctx, ctrl.ObjectKeyFromObject(box), box))
+			if tc.wantError == "" {
+				require.NoError(t, err)
+				assert.False(t, box.Spec.Paused)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantError)
+			assert.True(t, box.Spec.Paused)
+		})
+	}
+}
 
-			// Verify the sandbox was unpaused
+func TestWakeDeadlines(t *testing.T) {
+	for _, tt := range []struct {
+		name                   string
+		direct                 bool
+		pauseOnly              bool
+		retention              bool
+		shutdownOnly           bool
+		autoPause              bool
+		ruleTimeout            time.Duration
+		clearTimeoutOnConflict bool
+		updatedAfterRead       bool
+		delayedInformer        bool
+		staleReady             bool
+		wantPause              time.Duration
+	}{
+		{name: "auto-pause-clears-stale-deadline", autoPause: true},
+		{name: "direct-preserves-shutdown-on-conflict", direct: true, autoPause: true, ruleTimeout: 10 * time.Minute, clearTimeoutOnConflict: true},
+		{name: "direct-rearms-without-shutdown", direct: true, autoPause: true, pauseOnly: true, ruleTimeout: 10 * time.Minute, wantPause: 10 * time.Minute},
+		{name: "direct-with-paused-retention", direct: true, autoPause: true, retention: true},
+		{name: "direct-with-retention-keeps-no-shutdown", direct: true, autoPause: true, pauseOnly: true, retention: true},
+		{name: "unrelated-update-before-wake", delayedInformer: true},
+		{name: "informer-advances-before-patch", updatedAfterRead: true, autoPause: true, ruleTimeout: 10 * time.Minute},
+		{name: "peer-pause-before-informer", staleReady: true},
+		{name: "timeout-below-resume-floor", autoPause: true, ruleTimeout: 30 * time.Second, wantPause: 5 * time.Minute},
+		{name: "timeout-above-resume-floor", autoPause: true, ruleTimeout: 10 * time.Minute, wantPause: 10 * time.Minute},
+		{name: "negative-timeout-clears-stale-deadline", autoPause: true, ruleTimeout: -5 * time.Second},
+		{name: "unlimited"},
+		{name: "shutdown-only", shutdownOnly: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			useWakeRegistry(t)
+			sbx := newPausedSandbox(tt.name, "default", nil)
+			sbx.ResourceVersion = "10"
+			if (tt.autoPause && !tt.pauseOnly) || tt.shutdownOnly {
+				sbx.Spec.ShutdownTime = &metav1.Time{Time: time.Now().Add(2 * time.Hour)}
+			}
+			if tt.autoPause {
+				sbx.Spec.PauseTime = &metav1.Time{Time: time.Now().Add(time.Hour)}
+			}
+			if tt.ruleTimeout != 0 {
+				sbx.Spec.AutoPausePolicy.Resume.OnIngressTraffic.PauseTimeout = &metav1.Duration{Duration: tt.ruleTimeout}
+			}
+			if tt.direct {
+				sbx.Labels = nil
+			}
+			if tt.retention {
+				sbx.Annotations = map[string]string{agentsv1alpha1.AnnotationReservePausedSandboxDuration: "2h"}
+			}
+			original, err := crroute.OrdinaryRoute(sbx)
+			require.NoError(t, err)
+			provider, client, err := cachetest.NewTestCache(t, sbx)
+			require.NoError(t, err)
+			if tt.delayedInformer {
+				updated := sbx.DeepCopy()
+				updated.Annotations = map[string]string{"unrelated": "changed"}
+				require.NoError(t, client.Update(t.Context(), updated))
+			}
+			wantShutdown := timeout.GetTimeoutFromSandbox(sbx).ShutdownTime
+			attempts := 0
+			counted := &wakeTestCache{Provider: provider, Client: client}
+			waker := &Waker{cache: cachetest.InterceptClient(counted, interceptor.Funcs{
+				Get: func(ctx context.Context, c ctrl.WithWatch, key ctrl.ObjectKey, obj ctrl.Object, opts ...ctrl.GetOption) error {
+					if tt.updatedAfterRead && attempts == 0 {
+						updated := sbx.DeepCopy()
+						updated.Spec.AutoPausePolicy.Resume.OnIngressTraffic.PauseTimeout = nil
+						require.NoError(t, c.Update(ctx, updated))
+					}
+					if tt.staleReady {
+						// The peer already published Paused@10.
+						older := obj.(*agentsv1alpha1.Sandbox)
+						sbx.DeepCopyInto(older)
+						older.ResourceVersion = "9"
+						older.Spec.Paused = false
+						older.Status.Phase = agentsv1alpha1.SandboxRunning
+						older.Status.Conditions = []metav1.Condition{
+							{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue},
+						}
+						return nil
+					}
+					if tt.delayedInformer || tt.clearTimeoutOnConflict {
+						sbx.DeepCopyInto(obj.(*agentsv1alpha1.Sandbox))
+						return nil
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				Patch: func(ctx context.Context, c ctrl.WithWatch, obj ctrl.Object, patch ctrl.Patch, opts ...ctrl.PatchOption) error {
+					attempts++
+					if tt.clearTimeoutOnConflict && attempts == 1 {
+						changed := sbx.DeepCopy()
+						changed.Spec.AutoPausePolicy.Resume.OnIngressTraffic.PauseTimeout = nil
+						wantShutdown = wantShutdown.Add(time.Hour)
+						changed.Spec.ShutdownTime = &metav1.Time{Time: wantShutdown}
+						require.NoError(t, c.Update(ctx, changed))
+					}
+					// The controller cannot finish resume before the spec write wins.
+					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					running := obj.(*agentsv1alpha1.Sandbox).DeepCopy()
+					running.Status.Phase = agentsv1alpha1.SandboxRunning
+					running.Status.Conditions = []metav1.Condition{
+						{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue},
+					}
+					return c.Status().Update(ctx, running)
+				},
+			})}
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			start := timeout.NormalizeTime(time.Now())
+			confirmed, err := waker.Wake(ctx, original, nil)
+			end := timeout.NormalizeTime(time.Now())
+			require.NoError(t, err)
+			require.True(t, confirmed.CanRouteTraffic())
+			require.Equal(t, attempts, counted.apiReads, "one live read per write attempt")
+			if tt.clearTimeoutOnConflict {
+				require.Equal(t, 2, attempts)
+			} else {
+				require.Equal(t, 1, attempts)
+			}
 			var updated agentsv1alpha1.Sandbox
-			require.NoError(t, fc.Get(t.Context(), ctrl.ObjectKey{Namespace: tt.sandboxNS, Name: tt.sandboxName}, &updated))
-			assert.False(t, updated.Spec.Paused, "sandbox should be unpaused after wake")
+			require.NoError(t, client.Get(ctx, ctrl.ObjectKeyFromObject(sbx), &updated))
+			assert.False(t, updated.Spec.Paused)
 
-			// Auto-pause wakes overwrite ShutdownTime with the "forever"
-			// retention horizon (now + 100 years); other modes leave it
-			// untouched.
-			if tt.pauseTime != nil && tt.shutdownTime != nil {
-				require.NotNil(t, updated.Spec.ShutdownTime, "ShutdownTime should be set for auto-pause wakes")
-				wantShutdown := time.Now().Add(timeout.ForeverReservePausedSandboxDuration)
-				assert.WithinDuration(t, wantShutdown, updated.Spec.ShutdownTime.Time, 10*time.Second,
-					"auto-pause wake must set ShutdownTime to the forever retention horizon")
-			} else if tt.shutdownTime != nil {
-				require.NotNil(t, updated.Spec.ShutdownTime, "ShutdownTime should be preserved")
-				assert.WithinDuration(t, tt.shutdownTime.Time, updated.Spec.ShutdownTime.Time, time.Second)
+			if tt.autoPause && (!tt.direct || (tt.retention && !wantShutdown.IsZero())) {
+				require.NotNil(t, updated.Spec.ShutdownTime)
+				d := timeout.ForeverReservePausedSandboxDuration
+				assert.WithinRange(t, updated.Spec.ShutdownTime.Time, start.Add(d), end.Add(d))
+			} else if wantShutdown.IsZero() {
+				assert.Nil(t, updated.Spec.ShutdownTime)
+			} else {
+				require.NotNil(t, updated.Spec.ShutdownTime)
+				assert.Equal(t, wantShutdown, updated.Spec.ShutdownTime.Time.UTC())
 			}
-
-			// Verify PauseTime is not injected for never-timeout or shutdown-only sandboxes
-			if tt.pauseTime == nil {
-				assert.Nil(t, updated.Spec.PauseTime, "PauseTime should not be injected for non-auto-pause sandboxes")
-			}
-
-			// Without a positive rule PauseTimeout the wake must not leave a
-			// PauseTime behind, otherwise the controller would re-pause the
-			// sandbox immediately.
-			if tt.wantNoPauseTime {
-				assert.Nil(t, updated.Spec.PauseTime, "wake without PauseTimeout must clear the stale PauseTime")
-			}
-
-			// Verify the fresh PauseTime carries the floored effective timeout
-			if tt.wantPauseSeconds > 0 {
-				require.NotNil(t, updated.Spec.PauseTime, "PauseTime should be written for auto-pause sandboxes")
-				wantPauseTime := time.Now().Add(time.Duration(tt.wantPauseSeconds) * time.Second)
-				assert.WithinDuration(t, wantPauseTime, updated.Spec.PauseTime.Time, 10*time.Second,
-					"fresh PauseTime must reflect the effective (floored) wake timeout")
+			if tt.wantPause == 0 {
+				assert.Nil(t, updated.Spec.PauseTime)
+			} else {
+				require.NotNil(t, updated.Spec.PauseTime)
+				assert.WithinRange(t, updated.Spec.PauseTime.Time, start.Add(tt.wantPause), end.Add(tt.wantPause))
 			}
 		})
 	}
@@ -434,10 +443,7 @@ func TestWakeRouteConfirmationAfterResume(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			origGetRegistry := registry.GetRegistry
-			reg := registry.NewRegistry()
-			registry.GetRegistry = func() *registry.Registry { return reg }
-			t.Cleanup(func() { registry.GetRegistry = origGetRegistry })
+			reg := useWakeRegistry(t)
 
 			synctest.Test(t, func(t *testing.T) {
 				const requestTimeout = time.Second
@@ -469,9 +475,14 @@ func TestWakeRouteConfirmationAfterResume(t *testing.T) {
 				})
 				waitCache, err := cachepkg.NewCache(builder.WithClient(waitClient).Build(), false)
 				require.NoError(t, err)
-				waker := &Waker{cache: &wakeTestCache{Provider: waitCache, client: deadlineAware}}
+				waker := &Waker{cache: &wakeTestCache{Provider: waitCache, Client: deadlineAware}}
 				finished := make(chan error, 1)
-				go func() { finished <- waker.Wake(requestCtx, paused.Namespace, paused.Name) }()
+				original, err := crroute.FromSandbox(paused)
+				require.NoError(t, err)
+				go func() {
+					_, err := waker.Wake(requestCtx, original, nil)
+					finished <- err
+				}()
 				synctest.Wait()
 				select {
 				case <-waitReadStarted:

@@ -83,7 +83,14 @@ type PauseOptions struct {
 // timeout. Pass nil to skip the atomic write (the caller accepts that
 // PauseTime may remain stale until the next write).
 type ResumeOptions struct {
-	Timeout *timeout.Options
+	Timeout    *timeout.Options
+	OpenKruise OpenKruiseResumeOptions
+}
+
+type OpenKruiseResumeOptions struct {
+	// RequireObservedVersion binds the write to the Sandbox observation used
+	// to compute the options. The caller must re-evaluate them on conflict.
+	RequireObservedVersion bool
 }
 
 type HasTemplateOptions struct {

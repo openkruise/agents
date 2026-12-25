@@ -69,6 +69,12 @@ This file contains repository-wide rules.
   depend on API models, HTTP status codes, authentication semantics, or Manager
   business policy.
 
+### Sandbox Gateway
+
+- Sandbox Gateway is the data-plane entry point for Sandboxes. Creation
+  and delivery through sandbox-manager are only one source of Sandboxes.
+  Keep route eligibility separate from management visibility.
+
 ### Agent Sandbox Controller
 
 - `cmd/agent-sandbox-controller` and `pkg/controller/**` form an independent
