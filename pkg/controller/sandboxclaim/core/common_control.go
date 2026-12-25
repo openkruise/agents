@@ -441,9 +441,11 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 	if err := validateClaimReservedKeys(claim); err != nil {
 		return claimengine.Options{}, err
 	}
-	// applyClaimMetadata copies the claim name into a Sandbox label. A name
-	// that is not a valid label value would make every lock or create write
-	// fail at the API server, so reject it before any pool instance is picked.
+	// applyClaimMetadata copies the claim name into a Sandbox label. The API
+	// server rejects a lock or create write whose label value is invalid, so
+	// reject the name before any pool instance is picked. This also applies when
+	// spec.labels overrides the claim-name label, because that label must
+	// identify the real claim.
 	if errs := content.IsLabelValue(claim.Name); len(errs) > 0 {
 		return claimengine.Options{}, fmt.Errorf("%w: claim name cannot be used as a delivery label: %v", ErrInvalidClaimSpec, errs)
 	}
