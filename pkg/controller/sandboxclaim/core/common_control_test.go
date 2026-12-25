@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -921,6 +922,36 @@ func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
 				require.NotNil(t, condition)
 				assert.Equal(t, "InvalidClaimSpec", condition.Reason)
 				assert.Contains(t, condition.Message, "at least one of pause.whenProbedIdleState")
+			},
+		},
+		{
+			name: "claim name that is not a label value completes without claiming or retry",
+			claim: &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      strings.Repeat("a", 64),
+					Namespace: "default",
+					UID:       "test-uid-long-name",
+				},
+				Spec: agentsv1alpha1.SandboxClaimSpec{
+					TemplateName: "test-template",
+					Replicas:     int32Ptr(1),
+				},
+			},
+			sandboxSet: &agentsv1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
+			},
+			newStatus: &agentsv1alpha1.SandboxClaimStatus{
+				Phase: agentsv1alpha1.SandboxClaimPhaseClaiming,
+			},
+			expectedStrategy: NoRequeue(),
+			expectEvent:      "Warning InvalidClaimSpec",
+			checkStatus: func(t *testing.T, status *agentsv1alpha1.SandboxClaimStatus) {
+				assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+				assert.Zero(t, status.ClaimedReplicas)
+				condition := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+				require.NotNil(t, condition)
+				assert.Equal(t, "InvalidClaimSpec", condition.Reason)
+				assert.Contains(t, condition.Message, "claim name cannot be used as a delivery label")
 			},
 		},
 		{

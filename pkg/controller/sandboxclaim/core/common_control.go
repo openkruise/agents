@@ -28,6 +28,7 @@ import (
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
@@ -439,6 +440,12 @@ func (c *commonControl) validateExternalWebhookMetadata(claim *agentsv1alpha1.Sa
 func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1alpha1.SandboxClaim, sandboxSet *agentsv1alpha1.SandboxSet) (claimengine.Options, error) {
 	if err := validateClaimReservedKeys(claim); err != nil {
 		return claimengine.Options{}, err
+	}
+	// applyClaimMetadata copies the claim name into a Sandbox label. A name
+	// that is not a valid label value would make every lock or create write
+	// fail at the API server, so reject it before any pool instance is picked.
+	if errs := content.IsLabelValue(claim.Name); len(errs) > 0 {
+		return claimengine.Options{}, fmt.Errorf("%w: claim name cannot be used as a delivery label: %v", ErrInvalidClaimSpec, errs)
 	}
 	if err := c.validateExternalWebhookMetadata(claim); err != nil {
 		return claimengine.Options{}, err
