@@ -18,6 +18,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -1081,6 +1082,414 @@ func TestEnsureProbeMarker_RealNode_MarkerLifecycle(t *testing.T) {
 	}
 }
 
+// TestEnsureProbeMarker_BaselineCleanup covers pod recreation, probe removal,
+// and clearing the last baseline without storing an empty annotation.
+func TestEnsureProbeMarker_BaselineCleanup(t *testing.T) {
+	enableProbeGate(t)
+	enableKruiseGate(t)
+	scheme := testScheme(t)
+	ctx := context.Background()
+
+	const nodeName = "real-node-1"
+	makeProbe := func(name, command string) agentsv1alpha1.Probe {
+		return agentsv1alpha1.Probe{
+			Name: name,
+			Probe: corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"printf", command}},
+			}},
+		}
+	}
+	activeProbe := makeProbe("Active", "active")
+	otherProbe := makeProbe("Other", "healthy")
+	baseline := func(message string) probeStaleBaseline {
+		ts := time.Now().Add(-time.Hour)
+		return probeStaleBaseline{
+			UpdatedAt:          time.Now().Add(-time.Minute),
+			Status:             corev1.ConditionTrue,
+			Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+			Message:            message,
+			LastTransitionTime: ts,
+			LastProbeTime:      ts,
+		}
+	}
+
+	tests := []struct {
+		name           string
+		boxProbes      []agentsv1alpha1.Probe
+		existingProbes []agentsv1alpha1.Probe
+		markerPodUID   types.UID
+		baselines      map[string]probeStaleBaseline
+		wantBaselines  []string
+		wantKeyAbsent  bool
+	}{
+		{
+			name:           "pod recreated - old baselines cleared",
+			boxProbes:      []agentsv1alpha1.Probe{activeProbe},
+			existingProbes: []agentsv1alpha1.Probe{activeProbe},
+			markerPodUID:   "old-pod-uid",
+			baselines:      map[string]probeStaleBaseline{"Active": baseline("idle")},
+			wantKeyAbsent:  true,
+		},
+		{
+			name:           "probe removed - its baseline pruned",
+			boxProbes:      []agentsv1alpha1.Probe{activeProbe},
+			existingProbes: []agentsv1alpha1.Probe{activeProbe, otherProbe},
+			baselines: map[string]probeStaleBaseline{
+				"Active": baseline("idle"),
+				"Other":  baseline("healthy"),
+			},
+			wantBaselines: []string{"Active"},
+		},
+		{
+			name:           "last baseline dropped - annotation key removed",
+			boxProbes:      []agentsv1alpha1.Probe{activeProbe},
+			existingProbes: []agentsv1alpha1.Probe{makeProbe("Active", "idle")},
+			baselines:      map[string]probeStaleBaseline{"Active": baseline("idle")},
+			wantKeyAbsent:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "box", Namespace: "default"},
+				Spec:       agentsv1alpha1.SandboxSpec{Probes: tt.boxProbes},
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "box", Namespace: "default", UID: "new-pod-uid"},
+				Spec:       corev1.PodSpec{NodeName: nodeName, Containers: []corev1.Container{{Name: "main"}}},
+			}
+			markerPod := pod.DeepCopy()
+			if tt.markerPodUID != "" {
+				markerPod.UID = tt.markerPodUID
+			}
+			oldBox := box.DeepCopy()
+			oldBox.Spec.Probes = tt.existingProbes
+			marker := buildPodProbeMarker(oldBox, markerPod)
+			data, err := json.Marshal(tt.baselines)
+			require.NoError(t, err)
+			marker.Annotations = map[string]string{
+				annotationProbeUpdateBaselines: string(data),
+				"unrelated":                    "keep",
+			}
+
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(pod, realNode(nodeName), marker).
+				Build()
+			manager := NewPodProbeManager(fakeClient, record.NewFakeRecorder(10))
+			require.NoError(t, manager.EnsureProbe(ctx, box, pod, &agentsv1alpha1.SandboxStatus{}))
+
+			updated := &kruiseappsv1alpha1.PodProbeMarker{}
+			require.NoError(t, fakeClient.Get(ctx, client.ObjectKey{Name: "box", Namespace: "default"}, updated))
+			assert.Equal(t, "keep", updated.Annotations["unrelated"])
+			if tt.wantKeyAbsent {
+				assert.NotContains(t, updated.Annotations, annotationProbeUpdateBaselines)
+				return
+			}
+			raw, ok := updated.Annotations[annotationProbeUpdateBaselines]
+			require.True(t, ok)
+			var stored map[string]probeStaleBaseline
+			require.NoError(t, json.Unmarshal([]byte(raw), &stored))
+			gotNames := make([]string, 0, len(stored))
+			for name := range stored {
+				gotNames = append(gotNames, name)
+			}
+			assert.ElementsMatch(t, tt.wantBaselines, gotNames)
+		})
+	}
+}
+
+// TestEnsureProbe_RealNode_SameNameProbeUpdateMasksStaleResult covers issue
+// #956: after a same-named probe definition changes, the Pod condition still
+// holding the old probe's result must stay pending across reconciles until
+// kruise-daemon reports a fresh result.
+func TestEnsureProbe_RealNode_SameNameProbeUpdateMasksStaleResult(t *testing.T) {
+	enableProbeGate(t)
+	enableKruiseGate(t)
+	scheme := testScheme(t)
+	ctx := context.Background()
+
+	const nodeName = "real-node-1"
+	const probeName = "Active"
+	condType := agentsv1alpha1.ProbeConditionType(probeName)
+	oldTransition := metav1.NewTime(time.Now().Add(-time.Hour))
+	makeProbe := func(command string) agentsv1alpha1.Probe {
+		return agentsv1alpha1.Probe{
+			Name: probeName,
+			Probe: corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"printf", command}},
+			}},
+		}
+	}
+
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "box", Namespace: "default"},
+		Spec:       agentsv1alpha1.SandboxSpec{Probes: []agentsv1alpha1.Probe{makeProbe("active")}},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "box", Namespace: "default"},
+		Spec:       corev1.PodSpec{NodeName: nodeName, Containers: []corev1.Container{{Name: "main"}}},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{
+			Type:               corev1.PodConditionType(condType),
+			Status:             corev1.ConditionTrue,
+			Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+			Message:            "idle",
+			LastTransitionTime: oldTransition,
+			LastProbeTime:      oldTransition,
+		}}},
+	}
+	oldBox := box.DeepCopy()
+	oldBox.Spec.Probes[0] = makeProbe("idle")
+	marker := buildPodProbeMarker(oldBox, pod)
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod, realNode(nodeName), marker).
+		Build()
+	manager := NewPodProbeManager(fakeClient, record.NewFakeRecorder(10))
+	newStatus := &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{{
+		Type:               condType,
+		Status:             metav1.ConditionTrue,
+		Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+		Message:            "idle",
+		LastTransitionTime: oldTransition,
+	}}}
+
+	// Reconcile 1: the marker spec updates and the old Pod condition is masked.
+	require.NoError(t, manager.EnsureProbe(ctx, box, pod, newStatus))
+	cond := sandboxobservation.Condition(newStatus, condType)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionUnknown, cond.Status)
+	assert.Equal(t, agentsv1alpha1.ProbeReasonPending, cond.Reason)
+	assert.Equal(t, "probe result not yet available", cond.Message)
+	assert.True(t, cond.LastTransitionTime.After(oldTransition.Time),
+		"reset must not keep the pre-update transition timestamp")
+	resetTransition := cond.LastTransitionTime
+
+	updatedMarker := &kruiseappsv1alpha1.PodProbeMarker{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKey{Name: "box", Namespace: "default"}, updatedMarker))
+	assert.NotEmpty(t, updatedMarker.Annotations[annotationProbeUpdateBaselines])
+	markerRV := updatedMarker.ResourceVersion
+
+	// Reconcile 2: no Pod refresh yet, the pending state and timestamp stay
+	// stable, and the steady-state marker is not rewritten.
+	require.NoError(t, manager.EnsureProbe(ctx, box, pod, newStatus))
+	cond = sandboxobservation.Condition(newStatus, condType)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionUnknown, cond.Status)
+	assert.Equal(t, agentsv1alpha1.ProbeReasonPending, cond.Reason)
+	assert.Equal(t, "probe result not yet available", cond.Message)
+	assert.Equal(t, resetTransition, cond.LastTransitionTime)
+	updatedMarker = &kruiseappsv1alpha1.PodProbeMarker{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKey{Name: "box", Namespace: "default"}, updatedMarker))
+	assert.Equal(t, markerRV, updatedMarker.ResourceVersion, "steady-state reconcile must not rewrite the marker")
+
+	// Reconcile 3: the new probe reports. Keep the status-preserving old
+	// LastTransitionTime and advance LastProbeTime past the baseline.
+	pod.Status.Conditions[0].Message = "active"
+	pod.Status.Conditions[0].LastProbeTime = metav1.NewTime(time.Now().Add(time.Second))
+	require.NoError(t, manager.EnsureProbe(ctx, box, pod, newStatus))
+	cond = sandboxobservation.Condition(newStatus, condType)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, agentsv1alpha1.ProbeReasonSucceeded, cond.Reason)
+	assert.Equal(t, "active", cond.Message)
+	assert.True(t, cond.LastTransitionTime.After(oldTransition.Time),
+		"fresh result must not inherit the pre-update timestamp")
+	assert.False(t, cond.LastTransitionTime.Equal(&oldTransition))
+	activeTransition := cond.LastTransitionTime
+
+	// Reconcile 4: re-idle after the fresh active result must not be rejected as
+	// stale and must start its idle timer from the new transition time.
+	freshIdleTransition := metav1.NewTime(time.Now().Add(2 * time.Second))
+	pod.Status.Conditions[0].Message = "idle"
+	pod.Status.Conditions[0].LastTransitionTime = freshIdleTransition
+	pod.Status.Conditions[0].LastProbeTime = freshIdleTransition
+	require.NoError(t, manager.EnsureProbe(ctx, box, pod, newStatus))
+	cond = sandboxobservation.Condition(newStatus, condType)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, agentsv1alpha1.ProbeReasonSucceeded, cond.Reason)
+	assert.Equal(t, "idle", cond.Message)
+	assert.True(t, cond.LastTransitionTime.Equal(&freshIdleTransition))
+	assert.True(t, cond.LastTransitionTime.After(activeTransition.Time))
+}
+
+// TestEnsureProbe_RealNode_UnchangedSiblingProbeKeepsResult verifies recording
+// a stale baseline for one updated probe does not mask an unchanged sibling.
+func TestEnsureProbe_RealNode_UnchangedSiblingProbeKeepsResult(t *testing.T) {
+	enableProbeGate(t)
+	enableKruiseGate(t)
+	scheme := testScheme(t)
+	ctx := context.Background()
+
+	const nodeName = "real-node-1"
+	activeCondType := agentsv1alpha1.ProbeConditionType("Active")
+	otherCondType := agentsv1alpha1.ProbeConditionType("Other")
+	oldTransition := metav1.NewTime(time.Now().Add(-time.Hour))
+	siblingTransition := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	makeProbe := func(name, command string) agentsv1alpha1.Probe {
+		return agentsv1alpha1.Probe{
+			Name: name,
+			Probe: corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"printf", command}},
+			}},
+		}
+	}
+
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "box", Namespace: "default"},
+		Spec: agentsv1alpha1.SandboxSpec{Probes: []agentsv1alpha1.Probe{
+			makeProbe("Active", "active"),
+			makeProbe("Other", "healthy"),
+		}},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "box", Namespace: "default"},
+		Spec:       corev1.PodSpec{NodeName: nodeName, Containers: []corev1.Container{{Name: "main"}}},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{
+			{
+				Type:               corev1.PodConditionType(activeCondType),
+				Status:             corev1.ConditionTrue,
+				Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+				Message:            "idle",
+				LastTransitionTime: oldTransition,
+				LastProbeTime:      oldTransition,
+			},
+			{
+				Type:               corev1.PodConditionType(otherCondType),
+				Status:             corev1.ConditionTrue,
+				Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+				Message:            "healthy",
+				LastTransitionTime: siblingTransition,
+				LastProbeTime:      siblingTransition,
+			},
+		}},
+	}
+	oldBox := box.DeepCopy()
+	oldBox.Spec.Probes[0] = makeProbe("Active", "idle")
+	marker := buildPodProbeMarker(oldBox, pod)
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod, realNode(nodeName), marker).
+		Build()
+	manager := NewPodProbeManager(fakeClient, record.NewFakeRecorder(10))
+	newStatus := &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{
+		{
+			Type:               activeCondType,
+			Status:             metav1.ConditionTrue,
+			Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+			Message:            "idle",
+			LastTransitionTime: oldTransition,
+		},
+		{
+			Type:               otherCondType,
+			Status:             metav1.ConditionTrue,
+			Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+			Message:            "healthy",
+			LastTransitionTime: siblingTransition,
+		},
+	}}
+
+	require.NoError(t, manager.EnsureProbe(ctx, box, pod, newStatus))
+
+	activeCond := sandboxobservation.Condition(newStatus, activeCondType)
+	require.NotNil(t, activeCond)
+	assert.Equal(t, metav1.ConditionUnknown, activeCond.Status)
+	assert.Equal(t, agentsv1alpha1.ProbeReasonPending, activeCond.Reason)
+
+	otherCond := sandboxobservation.Condition(newStatus, otherCondType)
+	require.NotNil(t, otherCond)
+	assert.Equal(t, metav1.ConditionTrue, otherCond.Status)
+	assert.Equal(t, agentsv1alpha1.ProbeReasonSucceeded, otherCond.Reason)
+	assert.Equal(t, "healthy", otherCond.Message)
+	assert.Equal(t, siblingTransition, otherCond.LastTransitionTime)
+}
+
+// TestEnsureProbe_VirtualNode_SameNameProbeUpdateMasksStaleResult covers the
+// serverless path where the creation-time annotation still describes the old
+// probe definition and cannot be rewritten.
+func TestEnsureProbe_VirtualNode_SameNameProbeUpdateMasksStaleResult(t *testing.T) {
+	enableProbeGate(t)
+	scheme := testScheme(t)
+	ctx := context.Background()
+
+	const nodeName = "vk-node-1"
+	const probeName = "Active"
+	condType := agentsv1alpha1.ProbeConditionType(probeName)
+	oldTransition := metav1.NewTime(time.Now().Add(-time.Hour))
+	makeProbe := func(command string) agentsv1alpha1.Probe {
+		return agentsv1alpha1.Probe{
+			Name: probeName,
+			Probe: corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"printf", command}},
+			}},
+		}
+	}
+
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "box", Namespace: "default"},
+		Spec:       agentsv1alpha1.SandboxSpec{Probes: []agentsv1alpha1.Probe{makeProbe("active")}},
+	}
+	oldBox := box.DeepCopy()
+	oldBox.Spec.Probes[0] = makeProbe("idle")
+	oldAnnotation := buildPodProbeAnnotation(oldBox,
+		&corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}}})
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "box",
+			Namespace:   "default",
+			Annotations: map[string]string{agentsv1alpha1.AnnotationPodProbe: oldAnnotation},
+		},
+		Spec: corev1.PodSpec{NodeName: nodeName, Containers: []corev1.Container{{Name: "main"}}},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{
+			Type:               corev1.PodConditionType(condType),
+			Status:             corev1.ConditionTrue,
+			Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+			Message:            "idle",
+			LastTransitionTime: oldTransition,
+			LastProbeTime:      oldTransition,
+		}}},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pod, virtualNode(nodeName)).
+		Build()
+	manager := NewPodProbeManager(fakeClient, record.NewFakeRecorder(10))
+	newStatus := &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{{
+		Type:               condType,
+		Status:             metav1.ConditionTrue,
+		Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+		Message:            "idle",
+		LastTransitionTime: oldTransition,
+	}}}
+
+	require.NoError(t, manager.EnsureProbe(ctx, box, pod, newStatus))
+	cond := sandboxobservation.Condition(newStatus, condType)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionUnknown, cond.Status)
+	assert.Equal(t, agentsv1alpha1.ProbeReasonPending, cond.Reason)
+	assert.Equal(t, "probe result not yet available", cond.Message)
+	assert.True(t, cond.LastTransitionTime.After(oldTransition.Time))
+	resetTransition := cond.LastTransitionTime
+
+	// Drift is persistent because the annotation is never rewritten; subsequent
+	// reconciles must keep the condition pending without moving its timestamp.
+	require.NoError(t, manager.EnsureProbe(ctx, box, pod, newStatus))
+	cond = sandboxobservation.Condition(newStatus, condType)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionUnknown, cond.Status)
+	assert.Equal(t, agentsv1alpha1.ProbeReasonPending, cond.Reason)
+	assert.Equal(t, resetTransition, cond.LastTransitionTime)
+
+	updated := &corev1.Pod{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(pod), updated))
+	assert.Equal(t, oldAnnotation, updated.Annotations[agentsv1alpha1.AnnotationPodProbe])
+}
+
 // A policy left behind after spec.probes is removed is invalid, but the probes
 // are not: EnsureProbe must still run so the stale probe condition is cleared
 // instead of frozen with a timestamp that never moves again. The annotation
@@ -1393,6 +1802,105 @@ func TestFindPodCondition(t *testing.T) {
 				assert.NotNil(t, result)
 				assert.Equal(t, tt.condType, string(result.Type))
 			}
+		})
+	}
+}
+
+func TestIsPodConditionStale(t *testing.T) {
+	baselineTransition := time.Now().Add(-5 * time.Minute)
+	baseline := probeStaleBaseline{
+		UpdatedAt:          time.Now().Add(-4 * time.Minute),
+		Status:             corev1.ConditionTrue,
+		Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+		Message:            "idle",
+		LastTransitionTime: baselineTransition,
+		LastProbeTime:      baselineTransition,
+	}
+	makeCond := func() corev1.PodCondition {
+		return corev1.PodCondition{
+			Type:               corev1.PodConditionType(agentsv1alpha1.ProbeConditionType("Active")),
+			Status:             corev1.ConditionTrue,
+			Reason:             agentsv1alpha1.ProbeReasonSucceeded,
+			Message:            "idle",
+			LastTransitionTime: metav1.NewTime(baselineTransition),
+			LastProbeTime:      metav1.NewTime(baselineTransition),
+		}
+	}
+
+	tests := []struct {
+		name      string
+		mutate    func(*corev1.PodCondition)
+		wantStale bool
+	}{
+		{
+			name:      "condition matches baseline",
+			mutate:    func(*corev1.PodCondition) {},
+			wantStale: true,
+		},
+		{
+			name: "LastProbeTime advanced past baseline",
+			mutate: func(c *corev1.PodCondition) {
+				c.LastProbeTime = metav1.NewTime(baseline.UpdatedAt.Add(time.Second))
+			},
+		},
+		{
+			name: "LastTransitionTime advanced past baseline",
+			mutate: func(c *corev1.PodCondition) {
+				c.LastTransitionTime = metav1.NewTime(baseline.UpdatedAt.Add(time.Second))
+			},
+		},
+		{
+			name: "status changed",
+			mutate: func(c *corev1.PodCondition) {
+				c.Status = corev1.ConditionFalse
+			},
+		},
+		{
+			name: "reason changed",
+			mutate: func(c *corev1.PodCondition) {
+				c.Reason = agentsv1alpha1.ProbeReasonError
+			},
+		},
+		{
+			name: "message changed",
+			mutate: func(c *corev1.PodCondition) {
+				c.Message = "active"
+			},
+		},
+		{
+			name: "LastProbeTime differs from baseline",
+			mutate: func(c *corev1.PodCondition) {
+				c.LastProbeTime = metav1.NewTime(baselineTransition.Add(-time.Second))
+			},
+		},
+		{
+			name: "LastTransitionTime differs from baseline",
+			mutate: func(c *corev1.PodCondition) {
+				c.LastTransitionTime = metav1.NewTime(baselineTransition.Add(-time.Second))
+			},
+		},
+		{
+			name: "zero timestamps with matching result",
+			mutate: func(c *corev1.PodCondition) {
+				c.LastProbeTime = metav1.Time{}
+				c.LastTransitionTime = metav1.Time{}
+			},
+			wantStale: true,
+		},
+		{
+			name: "empty reason defaults to baseline reason",
+			mutate: func(c *corev1.PodCondition) {
+				c.Reason = ""
+			},
+			wantStale: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cond := makeCond()
+			tt.mutate(&cond)
+			assert.Equal(t, tt.wantStale, isPodConditionStale(&cond, baseline))
 		})
 	}
 }
@@ -1711,7 +2219,7 @@ func TestSyncConditions(t *testing.T) {
 				Conditions: tt.existingCond,
 			}
 			manager := &PodProbeManager{}
-			manager.syncConditions(tt.box, tt.pod, newStatus)
+			manager.syncConditions(tt.box, tt.pod, newStatus, nil, nil)
 
 			if tt.wantCondCnt == 0 {
 				if tt.wantCondAbsent != "" {
