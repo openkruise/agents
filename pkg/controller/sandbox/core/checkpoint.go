@@ -30,7 +30,6 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/tracing"
@@ -275,52 +274,80 @@ func (c *CheckpointControl) GetCheckpointResumeData(ctx context.Context, box *ag
 	return CheckpointResumeData{}
 }
 
-// markCheckpointInUse adds the in-use finalizer to a shared checkpoint before
-// a pod is restored from it, so its artifacts outlive the Checkpoint CR for as
-// long as that pod runs. The patch carries the resource version: a merge
-// patch replaces the whole finalizer list, and a stale list would drop the
-// node agent's finalizer. For the same reason the patch is sent even when the
-// cached checkpoint already carries the mark: the release that precedes every
-// pod creation may have removed it without the cache having caught up, and
-// only the resource version tells the two apart.
-func markCheckpointInUse(ctx context.Context, cli client.Client, cp *agentsv1alpha1.Checkpoint) error {
+// markCheckpointRestorePod records the restored pod's name on a shared
+// checkpoint before that pod is created, so its artifacts outlive the
+// Checkpoint CR for as long as the pod runs.
+//
+// The optimistic lock is the point of this function, not the annotation write.
+// It is the only ordering point between artifact reclamation and pod creation:
+// cp comes from a list that filters out deleting checkpoints, and the resource
+// version pins that exact snapshot, so a successful patch proves the live
+// object is still that non-deleting snapshot. A checkpoint already deleted
+// fails with NotFound; any concurrent write, including the one that sets
+// deletionTimestamp, bumps the resource version and conflicts. Either way the
+// caller does not create the pod, so a pod can never reference artifacts a
+// daemon has already reclaimed. Do not drop the lock: without it a stale cache
+// or a concurrent delete lets the pod be created against reclaimed artifacts.
+//
+// The patch is sent even when the cached checkpoint already carries the claim,
+// because the release that precedes every pod creation may have removed it
+// without the cache having caught up, and only the resource version tells the
+// two apart.
+func markCheckpointRestorePod(ctx context.Context, cli client.Client, cp *agentsv1alpha1.Checkpoint, podName string) error {
+	// Precondition guard for future callers. It is unreachable on the current
+	// call graph, where cp always comes from a list that already filtered out
+	// deleting checkpoints, so it is not what makes the ordering safe: the
+	// filter plus the resource version below are.
+	if !cp.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("checkpoint %s is being deleted, not restoring from it", cp.Name)
+	}
+	// An empty value would read as "no claim" to the daemon while the release
+	// path, which keys off a non-empty value, would never clear it.
+	if podName == "" {
+		return fmt.Errorf("checkpoint %s: restore pod name is empty", cp.Name)
+	}
 	patched := cp.DeepCopy()
-	controllerutil.AddFinalizer(patched, agentsv1alpha1.CheckpointArtifactsFinalizer)
+	if patched.Annotations == nil {
+		patched.Annotations = map[string]string{}
+	}
+	patched.Annotations[agentsv1alpha1.AnnotationCheckpointRestorePod] = podName
 	if err := cli.Patch(ctx, patched, client.MergeFromWithOptions(cp, client.MergeFromWithOptimisticLock{})); err != nil {
-		return fmt.Errorf("failed to mark checkpoint %s in use: %w", cp.Name, err)
+		return fmt.Errorf("failed to record restore pod on checkpoint %s: %w", cp.Name, err)
 	}
 	return nil
 }
 
-// ReleaseCheckpointsInUse removes the in-use finalizer from every checkpoint
-// of the named sandbox, letting the node agent reclaim their artifacts. The
+// ReleaseCheckpointRestorePods removes the restore claim from every checkpoint
+// of the named sandbox, letting the node daemon reclaim their artifacts. The
 // caller must have observed that the sandbox has no pod: the pod is named
 // after the sandbox, so it is the only one that can have been restored from
 // these checkpoints, and a pod is only ever created when none exists, so no
 // pod can still use them. Deleting checkpoints are included on purpose: the
-// resume deletes the checkpoint it consumed right away, and the in-use
-// finalizer is what keeps it until the restored pod is gone.
+// resume deletes the checkpoint it consumed right away, and the claim is what
+// keeps its artifacts until the restored pod is gone.
 //
 // The sandbox is identified by name rather than UID so the checkpoints of a
 // sandbox that is already gone are released too: a resumed sandbox carries no
 // finalizer, so its deletion leaves nothing to reconcile but its name.
-func (c *CheckpointControl) ReleaseCheckpointsInUse(ctx context.Context, namespace, sandboxName string) error {
+func (c *CheckpointControl) ReleaseCheckpointRestorePods(ctx context.Context, namespace, sandboxName string) error {
 	cpList := &agentsv1alpha1.CheckpointList{}
 	if err := c.List(ctx, cpList, client.InNamespace(namespace),
 		client.MatchingFields{fieldindex.IndexNameForCheckpointSandboxName: sandboxName}); err != nil {
-		return fmt.Errorf("failed to list checkpoints in use: %w", err)
+		return fmt.Errorf("failed to list checkpoints holding a restore claim: %w", err)
 	}
 	for i := range cpList.Items {
 		cp := &cpList.Items[i]
-		if !controllerutil.ContainsFinalizer(cp, agentsv1alpha1.CheckpointArtifactsFinalizer) {
+		if cp.Annotations[agentsv1alpha1.AnnotationCheckpointRestorePod] == "" {
 			continue
 		}
 		patched := cp.DeepCopy()
-		controllerutil.RemoveFinalizer(patched, agentsv1alpha1.CheckpointArtifactsFinalizer)
+		// Delete only this key. Assigning a nil map would drop every other
+		// annotation on the checkpoint, including tracing and CSI ones.
+		delete(patched.Annotations, agentsv1alpha1.AnnotationCheckpointRestorePod)
 		if err := c.Patch(ctx, patched, client.MergeFromWithOptions(cp, client.MergeFromWithOptimisticLock{})); client.IgnoreNotFound(err) != nil {
 			return fmt.Errorf("failed to release checkpoint %s: %w", cp.Name, err)
 		}
-		klog.FromContext(ctx).Info("Released checkpoint in use", "checkpoint", klog.KObj(cp), "sandbox", sandboxName)
+		klog.FromContext(ctx).Info("Released checkpoint restore claim", "checkpoint", klog.KObj(cp), "sandbox", sandboxName)
 	}
 	return nil
 }

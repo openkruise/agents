@@ -316,10 +316,13 @@ func (r *Reconciler) reconcileDeleting(ctx context.Context, cp *agentsv1alpha1.C
 	artifactID := cp.Status.CheckpointId
 	switch {
 	case r.isSharedCheckpoint(cp):
-		if controllerutil.ContainsFinalizer(cp, agentsv1alpha1.CheckpointArtifactsFinalizer) {
-			// Releasing the in-use finalizer is an update event, which
-			// brings the Checkpoint back here.
-			logf.FromContext(ctx).V(4).Info("shared checkpoint is still in use, keeping its artifacts", "checkpoint", klogName(cp))
+		if cp.Annotations[agentsv1alpha1.AnnotationCheckpointRestorePod] != "" {
+			// Deleting the restore claim is an update event, which brings the
+			// Checkpoint back here. The daemon trusts the controller's claim
+			// rather than looking for the restored pod itself: its pod cache is
+			// node-scoped, and a shared-storage restore can land on any
+			// checkpoint node.
+			logf.FromContext(ctx).V(4).Info("shared checkpoint still has a restore claim, keeping its artifacts", "checkpoint", klogName(cp))
 			return nil
 		}
 		artifactID = cp.Status.CheckpointLocation.Remote.Path

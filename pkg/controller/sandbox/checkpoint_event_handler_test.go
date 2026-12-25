@@ -34,7 +34,7 @@ import (
 
 // TestCheckpointEventHandlerUpdateObservesDeletion pins that the deletion of
 // a Checkpoint settles the delete expectation as soon as it starts: a shared
-// checkpoint marked in use stays around for the whole life of the pod
+// checkpoint holding a restore claim stays around for the whole life of the pod
 // restored from it, and waiting for its removal would stall the Sandbox.
 func TestCheckpointEventHandlerUpdateObservesDeletion(t *testing.T) {
 	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", UID: "sandbox-uid"}}
@@ -43,7 +43,8 @@ func TestCheckpointEventHandlerUpdateObservesDeletion(t *testing.T) {
 			Name:            "test-sandbox-cp",
 			Namespace:       box.Namespace,
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)},
-			Finalizers:      []string{agentsv1alpha1.CheckpointFinalizer, agentsv1alpha1.CheckpointArtifactsFinalizer},
+			Finalizers:      []string{agentsv1alpha1.CheckpointFinalizer},
+			Annotations:     map[string]string{agentsv1alpha1.AnnotationCheckpointRestorePod: "test-sandbox"},
 		}}
 		if deleting {
 			cp.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
