@@ -56,6 +56,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/revision"
@@ -9760,4 +9761,257 @@ func TestAnnotateReconcileSpan(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSandboxReconciler_OndemandVolumesMountArmsRemount(t *testing.T) {
+	const driver = "test.ondemand.reconcile.driver"
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	mount := agentsv1alpha1.CSIMountConfig{PvName: "pv-new", MountPath: "/data/new"}
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "ondemand-box", Namespace: "default", UID: "uid-1"},
+		Spec: agentsv1alpha1.SandboxSpec{
+			OndemandVolumesMount: []agentsv1alpha1.CSIMountConfig{mount},
+			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+				Template: &corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "nginx"}}},
+				},
+			},
+		},
+		Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning},
+	}
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-new"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: driver, VolumeHandle: "pv-new"},
+			},
+		},
+	}
+	// The pod is not Ready yet, so the pending RuntimeInitialized gate holds
+	// without invoking Initialize (and its runtime sidecar calls).
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: box.Name, Namespace: box.Namespace},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	fakeRecorder := record.NewFakeRecorder(100)
+	registry := storages.NewStorageProvider()
+	registry.RegisterProvider(driver, &storages.MountProvider{})
+	cli := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&agentsv1alpha1.Sandbox{}).
+		WithObjects(box, pv, pod).Build()
+	rl := core.NewRateLimiter()
+	reconciler := &SandboxReconciler{
+		Client: cli,
+		Scheme: scheme,
+		controls: core.NewSandboxControl(core.SandboxControlArgs{
+			Client:      cli,
+			Recorder:    fakeRecorder,
+			RateLimiter: rl,
+			PodControl:  core.NewPodControl(cli, fakeRecorder, core.GeneratePodFromSandbox),
+		}),
+		checkpointControl: core.NewCheckpointControl(cli, fakeRecorder),
+		rateLimiter:       rl,
+		recorder:          fakeRecorder,
+		storageRegistry:   registry,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: box.Name, Namespace: box.Namespace}}
+
+	_, err := reconciler.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+
+	latest := &agentsv1alpha1.Sandbox{}
+	require.NoError(t, cli.Get(t.Context(), req.NamespacedName, latest))
+	var got []agentsv1alpha1.CSIMountConfig
+	require.NoError(t, json.Unmarshal([]byte(latest.Annotations[agentsv1alpha1.AnnotationCSIVolumeConfig]), &got))
+	assert.Equal(t, []agentsv1alpha1.CSIMountConfig{mount}, got)
+	assert.Equal(t, "true", latest.Annotations[agentsv1alpha1.AnnotationCSIVolumeRemountRequested])
+
+	cond := sandboxobservation.Condition(&latest.Status, string(agentsv1alpha1.RuntimeInitialized))
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, cond.Reason)
+}
+
+func TestSandboxReconciler_OndemandRemountPreservesFailedInitCondition(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ondemand-failed-init",
+			Namespace: "default",
+			UID:       "uid-2",
+			Annotations: map[string]string{
+				agentsv1alpha1.AnnotationCSIVolumeConfig:           "[]",
+				agentsv1alpha1.AnnotationCSIVolumeRemountRequested: "true",
+			},
+		},
+		Spec: agentsv1alpha1.SandboxSpec{
+			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+				Template: &corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "nginx"}}},
+				},
+			},
+		},
+		Status: agentsv1alpha1.SandboxStatus{
+			Phase: agentsv1alpha1.SandboxRunning,
+			Conditions: []metav1.Condition{{
+				Type:    string(agentsv1alpha1.RuntimeInitialized),
+				Status:  metav1.ConditionFalse,
+				Reason:  agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed,
+				Message: "prior mount failure",
+			}},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: box.Name, Namespace: box.Namespace},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	fakeRecorder := record.NewFakeRecorder(100)
+	cli := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&agentsv1alpha1.Sandbox{}).
+		WithObjects(box, pod).Build()
+	rl := core.NewRateLimiter()
+	reconciler := &SandboxReconciler{
+		Client: cli,
+		Scheme: scheme,
+		controls: core.NewSandboxControl(core.SandboxControlArgs{
+			Client:      cli,
+			Recorder:    fakeRecorder,
+			RateLimiter: rl,
+			PodControl:  core.NewPodControl(cli, fakeRecorder, core.GeneratePodFromSandbox),
+		}),
+		checkpointControl: core.NewCheckpointControl(cli, fakeRecorder),
+		rateLimiter:       rl,
+		recorder:          fakeRecorder,
+		storageRegistry:   storages.NewStorageProvider(),
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: box.Name, Namespace: box.Namespace}}
+
+	_, err := reconciler.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+
+	latest := &agentsv1alpha1.Sandbox{}
+	require.NoError(t, cli.Get(t.Context(), req.NamespacedName, latest))
+	cond := sandboxobservation.Condition(&latest.Status, string(agentsv1alpha1.RuntimeInitialized))
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed, cond.Reason)
+	assert.Equal(t, "prior mount failure", cond.Message)
+}
+
+func TestSandboxReconciler_OndemandRemountResetsMountRejectedToPending(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ondemand-rejected-init",
+			Namespace: "default",
+			UID:       "uid-3",
+			Annotations: map[string]string{
+				agentsv1alpha1.AnnotationCSIVolumeConfig:           "[]",
+				agentsv1alpha1.AnnotationCSIVolumeRemountRequested: "true",
+			},
+		},
+		Spec: agentsv1alpha1.SandboxSpec{
+			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+				Template: &corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "nginx"}}},
+				},
+			},
+		},
+		Status: agentsv1alpha1.SandboxStatus{
+			Phase: agentsv1alpha1.SandboxRunning,
+			Conditions: []metav1.Condition{{
+				Type:    string(agentsv1alpha1.RuntimeInitialized),
+				Status:  metav1.ConditionFalse,
+				Reason:  agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected,
+				Message: "runtime rejected mount",
+			}},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: box.Name, Namespace: box.Namespace},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	fakeRecorder := record.NewFakeRecorder(100)
+	cli := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&agentsv1alpha1.Sandbox{}).
+		WithObjects(box, pod).Build()
+	rl := core.NewRateLimiter()
+	reconciler := &SandboxReconciler{
+		Client: cli,
+		Scheme: scheme,
+		controls: core.NewSandboxControl(core.SandboxControlArgs{
+			Client:      cli,
+			Recorder:    fakeRecorder,
+			RateLimiter: rl,
+			PodControl:  core.NewPodControl(cli, fakeRecorder, core.GeneratePodFromSandbox),
+		}),
+		checkpointControl: core.NewCheckpointControl(cli, fakeRecorder),
+		rateLimiter:       rl,
+		recorder:          fakeRecorder,
+		storageRegistry:   storages.NewStorageProvider(),
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: box.Name, Namespace: box.Namespace}}
+
+	_, err := reconciler.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+
+	latest := &agentsv1alpha1.Sandbox{}
+	require.NoError(t, cli.Get(t.Context(), req.NamespacedName, latest))
+	cond := sandboxobservation.Condition(&latest.Status, string(agentsv1alpha1.RuntimeInitialized))
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, cond.Reason)
+	assert.Equal(t, "Waiting for on-demand volume mount initialization", cond.Message)
+}
+
+func TestSandboxReconciler_OndemandVolumeMountErrorPropagates(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "ondemand-missing-pv", Namespace: "default", UID: "uid-4"},
+		Spec: agentsv1alpha1.SandboxSpec{
+			OndemandVolumesMount: []agentsv1alpha1.CSIMountConfig{{PvName: "missing-pv", MountPath: "/data/missing"}},
+			EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+				Template: &corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "nginx"}}},
+				},
+			},
+		},
+		Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning},
+	}
+	fakeRecorder := record.NewFakeRecorder(100)
+	cli := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&agentsv1alpha1.Sandbox{}).
+		WithObjects(box).Build()
+	rl := core.NewRateLimiter()
+	reconciler := &SandboxReconciler{
+		Client: cli,
+		Scheme: scheme,
+		controls: core.NewSandboxControl(core.SandboxControlArgs{
+			Client:      cli,
+			Recorder:    fakeRecorder,
+			RateLimiter: rl,
+			PodControl:  core.NewPodControl(cli, fakeRecorder, core.GeneratePodFromSandbox),
+		}),
+		checkpointControl: core.NewCheckpointControl(cli, fakeRecorder),
+		rateLimiter:       rl,
+		recorder:          fakeRecorder,
+		storageRegistry:   storages.NewStorageProvider(),
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: box.Name, Namespace: box.Namespace}}
+
+	_, err := reconciler.Reconcile(t.Context(), req)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to get persistent volume")
 }

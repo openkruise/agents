@@ -59,6 +59,19 @@ func TestInitializeRuntimeUnlessTerminal(t *testing.T) {
 			wantInitCalled: 0,
 		},
 		{
+			name:           "existing MountRejected condition skips initializer",
+			status:         terminalStatus(agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected),
+			wantStopped:    true,
+			wantInitCalled: 0,
+		},
+		{
+			name:           "returned terminal mount rejection stops",
+			status:         &agentsv1alpha1.SandboxStatus{},
+			initErr:        &terminalInitializationError{err: genericErr},
+			wantStopped:    true,
+			wantInitCalled: 1,
+		},
+		{
 			name:           "returned ErrRejected stops",
 			status:         &agentsv1alpha1.SandboxStatus{},
 			initErr:        fmt.Errorf("%w: declined", externalhook.ErrRejected),

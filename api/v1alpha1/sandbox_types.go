@@ -919,6 +919,7 @@ const (
 	SandboxConditionRuntimeInitReasonPending                        = "Pending"
 	SandboxConditionRuntimeInitReasonSucceeded                      = "Succeeded"
 	SandboxConditionRuntimeInitReasonFailed                         = "Failed"
+	SandboxConditionRuntimeInitReasonMountRejected                  = "MountRejected"
 	SandboxConditionRuntimeInitReasonExternalWebhookRejected        = "ExternalWebhookRejected"
 	SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata = "ExternalWebhookInvalidMetadata"
 

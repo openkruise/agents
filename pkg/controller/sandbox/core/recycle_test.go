@@ -1770,6 +1770,52 @@ func TestResetSandboxForPool(t *testing.T) {
 	}
 }
 
+func TestResetSandboxForPoolClearsOndemandVolumesMount(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = agentsv1alpha1.AddToScheme(scheme)
+
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-sandbox",
+			Namespace: "default",
+			Labels: map[string]string{
+				agentsv1alpha1.LabelSandboxPool:      "test-pool",
+				agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True,
+			},
+			Annotations: map[string]string{
+				agentsv1alpha1.AnnotationCSIVolumeConfig:           `[{"pvName":"pv-old","mountPath":"/data/old"}]`,
+				agentsv1alpha1.AnnotationCSIVolumeRemountRequested: "true",
+				agentsv1alpha1.AnnotationStorageAuth:               `[{"credentialProviderName":"cp-old"}]`,
+			},
+		},
+		Spec: agentsv1alpha1.SandboxSpec{
+			OndemandVolumesMount: []agentsv1alpha1.CSIMountConfig{{PvName: "pv-old", MountPath: "/data/old"}},
+		},
+	}
+	sbs := &agentsv1alpha1.SandboxSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pool",
+			Namespace: "default",
+			UID:       types.UID("test-uid"),
+		},
+		Spec: agentsv1alpha1.SandboxSetSpec{Replicas: 1},
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box, sbs).Build()
+	control := NewSandboxRecycleControl(fakeClient, record.NewFakeRecorder(10), SandboxRecycleConfig{})
+
+	require.NoError(t, control.resetSandboxForPool(context.TODO(), box, sbs))
+
+	updated := &agentsv1alpha1.Sandbox{}
+	require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{Name: box.Name, Namespace: box.Namespace}, updated))
+	assert.Nil(t, updated.Spec.OndemandVolumesMount, "previous tenant's on-demand mounts must not survive recycle")
+	assert.NotContains(t, updated.Annotations, agentsv1alpha1.AnnotationCSIVolumeConfig)
+	assert.NotContains(t, updated.Annotations, agentsv1alpha1.AnnotationCSIVolumeRemountRequested)
+	assert.NotContains(t, updated.Annotations, agentsv1alpha1.AnnotationStorageAuth, "previous tenant's storage authorization must not survive recycle")
+	assert.Contains(t, agentsv1alpha1.AnnotationsClearedOnRecycle, agentsv1alpha1.AnnotationCSIVolumeRemountRequested)
+	assert.Contains(t, agentsv1alpha1.AnnotationsClearedOnRecycle, agentsv1alpha1.AnnotationStorageAuth)
+}
+
 func TestResetSandboxForPool_PatchError(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
