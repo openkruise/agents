@@ -319,14 +319,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	var cooldownRemaining time.Duration
 	if result.source != sourceCron {
 		var blocked bool
+		scaleUp := desiredReplicas > specReplicas
 		desiredReplicas, blocked, cooldownRemaining = r.applyStabilizationWindow(pa, specReplicas, desiredReplicas)
 		if blocked {
 			// The bound-limited value was discarded in favor of the current spec.
 			limited, limitReason = false, ""
 			reason = fmt.Sprintf("scaling blocked by stabilization window (cooldown remaining: %s)", cooldownRemaining.Round(time.Second))
-			r.recorder.Eventf(pa, "Normal", "ScaleBlocked",
-				"Scaling %s/%s blocked by stabilization window (cooldown remaining: %s)",
-				pa.Namespace, pa.Spec.ScaleTargetRef.Name, cooldownRemaining.Round(time.Second))
+			if monitor.shouldReportCooldownBlock(scaleUp) {
+				r.recorder.Eventf(pa, "Normal", "ScaleBlocked",
+					"Scaling %s/%s blocked by stabilization window (cooldown remaining: %s)",
+					pa.Namespace, pa.Spec.ScaleTargetRef.Name, cooldownRemaining.Round(time.Second))
+			}
 		}
 	}
 

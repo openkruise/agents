@@ -93,9 +93,15 @@ type capacityMonitor struct {
 	// (no cooldown — first scale is immediate).
 	lastScaleUpAt   time.Time
 	lastScaleDownAt time.Time
+
+	// Whether a cooldown block was already reported in each direction since the
+	// last scale operation.
+	scaleUpBlockReported   bool
+	scaleDownBlockReported bool
 }
 
-// recordScale sets the cooldown timestamp for the given direction.
+// recordScale sets the cooldown timestamp for the given direction and makes
+// cooldown blocks reportable again in both directions.
 // Called after a scale operation completes. Does NOT clear samples —
 // the observation window is continuously maintained.
 func (m *capacityMonitor) recordScale(scaleUp bool, now time.Time) {
@@ -106,6 +112,25 @@ func (m *capacityMonitor) recordScale(scaleUp bool, now time.Time) {
 	} else {
 		m.lastScaleDownAt = now
 	}
+	m.scaleUpBlockReported, m.scaleDownBlockReported = false, false
+}
+
+// shouldReportCooldownBlock returns true only for the first blocked reconcile in
+// the given direction since the last scale operation. Reconcile runs every
+// sampling interval, so an event per pass can exhaust the per-object event
+// budget and get later ScaledUp/ScaledDown events dropped.
+func (m *capacityMonitor) shouldReportCooldownBlock(scaleUp bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	reported := &m.scaleDownBlockReported
+	if scaleUp {
+		reported = &m.scaleUpBlockReported
+	}
+	if *reported {
+		return false
+	}
+	*reported = true
+	return true
 }
 
 // addSampleIfDue adds a new sample if the sampling interval has elapsed.
