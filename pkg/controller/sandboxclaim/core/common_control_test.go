@@ -925,36 +925,6 @@ func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
 			},
 		},
 		{
-			name: "claim name that is not a label value completes without claiming or retry",
-			claim: &agentsv1alpha1.SandboxClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      strings.Repeat("a", 64),
-					Namespace: "default",
-					UID:       "test-uid-long-name",
-				},
-				Spec: agentsv1alpha1.SandboxClaimSpec{
-					TemplateName: "test-template",
-					Replicas:     int32Ptr(1),
-				},
-			},
-			sandboxSet: &agentsv1alpha1.SandboxSet{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
-			},
-			newStatus: &agentsv1alpha1.SandboxClaimStatus{
-				Phase: agentsv1alpha1.SandboxClaimPhaseClaiming,
-			},
-			expectedStrategy: NoRequeue(),
-			expectEvent:      "Warning InvalidClaimSpec",
-			checkStatus: func(t *testing.T, status *agentsv1alpha1.SandboxClaimStatus) {
-				assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
-				assert.Zero(t, status.ClaimedReplicas)
-				condition := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
-				require.NotNil(t, condition)
-				assert.Equal(t, "InvalidClaimSpec", condition.Reason)
-				assert.Contains(t, condition.Message, "claim name cannot be used as a delivery label")
-			},
-		},
-		{
 			name: "replicas already met - should transition to completed",
 			claim: &agentsv1alpha1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{
@@ -1392,6 +1362,66 @@ func TestCommonControl_EnsureClaimClaiming_ClaimedGreaterThanZero(t *testing.T) 
 	require.NoError(t, json.Unmarshal([]byte(claimed.Annotations[agentsv1alpha1.AnnotationUpdatedMetadataInClaim]), &updated))
 	assert.Contains(t, updated.Labels, "user-label")
 	assert.NotContains(t, updated.Labels, agentsv1alpha1.LabelSandboxClaimMethod, "system claim method must not enter recycle metadata")
+}
+
+func TestCommonControl_EnsureClaimClaiming_ClaimNameNotLabelValue(t *testing.T) {
+	longName := strings.Repeat("a", 64)
+	for _, tt := range []struct {
+		name   string
+		mutate func(*agentsv1alpha1.SandboxClaim)
+	}{
+		{
+			name:   "long claim name",
+			mutate: func(claim *agentsv1alpha1.SandboxClaim) { claim.Name = longName },
+		},
+		{
+			// applyClaimMetadata copies spec.labels over the claim-name label,
+			// but that label must still identify the real claim.
+			name: "long claim name with claim-name label override",
+			mutate: func(claim *agentsv1alpha1.SandboxClaim) {
+				claim.Name = longName
+				claim.Spec.Labels[agentsv1alpha1.LabelSandboxClaimName] = "short-name"
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			claim, sandboxSet, availableSandbox := newClaimablePool()
+			tt.mutate(claim)
+			pool, fakeClient, err := cachetest.NewTestCache(t, claim, sandboxSet, availableSandbox)
+			require.NoError(t, err)
+			writes := 0
+			intercepted := cachetest.InterceptClient(pool, interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					writes++
+					return c.Create(ctx, obj, opts...)
+				},
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					writes++
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+			recorder := record.NewFakeRecorder(10)
+			control := NewCommonControl(fakeClient, recorder, intercepted, nil)
+			status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
+
+			strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: sandboxSet, NewStatus: status})
+			require.NoError(t, err)
+			assert.Equal(t, NoRequeue(), strategy)
+			assert.Zero(t, writes, "no pool instance may be locked or created")
+			assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+			assert.Zero(t, status.ClaimedReplicas)
+			condition := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+			require.NotNil(t, condition)
+			assert.Equal(t, "InvalidClaimSpec", condition.Reason)
+			assert.Contains(t, condition.Message, "claim name cannot be used as a delivery label")
+			require.Len(t, recorder.Events, 1)
+			assert.Contains(t, <-recorder.Events, "Warning InvalidClaimSpec")
+
+			unclaimed := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(availableSandbox), unclaimed))
+			assert.NotContains(t, unclaimed.Labels, agentsv1alpha1.LabelSandboxClaimName)
+		})
+	}
 }
 
 func TestCommonControl_EnsureClaimClaiming_ResourceResizeFeatureGatePrecondition(t *testing.T) {
