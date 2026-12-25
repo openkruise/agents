@@ -229,6 +229,18 @@ func TestSandboxEventHandler_Update(t *testing.T) {
 			shouldEnqueue: true,
 		},
 		{
+			name:          "sandbox enters pending while it remains creating",
+			oldSandbox:    newSandbox("", nil),
+			newSandbox:    newSandbox(agentsv1alpha1.SandboxPending, readyPending),
+			shouldEnqueue: true,
+		},
+		{
+			name:          "sandbox leaves pending while it remains creating",
+			oldSandbox:    newSandbox(agentsv1alpha1.SandboxPending, readyPending),
+			newSandbox:    newSandbox(agentsv1alpha1.SandboxRunning, readyPending),
+			shouldEnqueue: true,
+		},
+		{
 			name:       "unrelated pending update is ignored",
 			oldSandbox: newSandbox(agentsv1alpha1.SandboxPending, readyPending),
 			newSandbox: newSandbox(agentsv1alpha1.SandboxPending, readyPending),
