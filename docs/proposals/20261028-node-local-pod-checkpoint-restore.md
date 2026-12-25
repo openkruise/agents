@@ -268,37 +268,54 @@ shared instead of reporting a node. Pod creation then:
 2. ANDs `agents.kruise.io/checkpoint In [true]` into every required node
    selector term, so the pod only lands on a node that runs the daemon and,
    by the deployment contract, mounts the shared filesystem.
-3. Adds the `agents.kruise.io/checkpoint-artifacts` finalizer to the checkpoint
-   before creating the pod.
+3. Records the restored pod's name in the
+   `agents.kruise.io/checkpoint-restore-pod` annotation on the checkpoint before
+   creating the pod.
 
-**The artifacts finalizer.** A Kata VM restored from a dump maps the guest memory
+**The in-use claim.** A Kata VM restored from a dump maps the guest memory
 file for its whole life. On a network filesystem a file unlinked from another
 node does not survive through that mapping, so the artifacts must outlive the
-pod restored from them, not just the Checkpoint object. The finalizer carries
-that lifetime:
+pod restored from them, not just the Checkpoint object. A Checkpoint carries a
+single finalizer, `agents.kruise.io/checkpoint`, held by the node daemon that
+owns the artifacts; the controller's claim is the
+`agents.kruise.io/checkpoint-restore-pod` annotation, whose value is the
+restored pod's name:
 
-- It is added with an optimistic-lock patch, even when the cached checkpoint
-  already shows it. The release described below precedes every pod creation
-  in the same reconcile, so the cache may still show a finalizer that has just
-  been removed; the resource version is the only reliable signal, and a
-  conflict simply retries the reconcile.
-- It is released by the Sandbox controller whenever the Sandbox has no pod and
+- It is written with an optimistic-lock patch, even when the cached checkpoint
+  already shows it. **That patch is the only ordering point between artifact
+  reclamation and pod creation, and it must not be removed.** The checkpoint
+  handed to pod creation comes from a list that filters out deleting objects,
+  and the resource version pins that exact snapshot: a successful patch proves
+  the live object is still that non-deleting snapshot. A checkpoint already
+  deleted makes the patch fail with NotFound, and any concurrent write —
+  including the one that sets `deletionTimestamp` — bumps the resource version
+  and makes it conflict. Either way the pod is not created, so a pod can never
+  reference artifacts that a daemon has already reclaimed. The release
+  described below precedes every pod creation in the same reconcile, so the
+  cache may also still show a claim that has just been removed; the resource
+  version is the only reliable signal, and a conflict simply retries the
+  reconcile.
+- It is deleted by the Sandbox controller whenever the Sandbox has no pod and
   no pending pod expectations, including after the Sandbox itself is gone. The
   release lists the Sandbox's checkpoints through the sandbox-name index, so a
-  checkpoint already being deleted is released as well.
-- While it is held, the daemons leave the artifacts and the
+  checkpoint already being deleted is released as well. Only this annotation's
+  key is removed; the rest of the annotation map is left untouched.
+- While it is set, the daemons leave the artifacts and the
   `agents.kruise.io/checkpoint` finalizer alone. Once it is gone, whichever
   daemon sharing the same `--shared-storage` value sees the deletion first
   removes the directory and drops the finalizer. Agents with another value, or
-  without the flag, ignore the checkpoint.
+  without the flag, ignore the checkpoint. The daemon trusts this claim: it does
+  not enumerate restored pods itself, because its pod cache is node-scoped and a
+  shared-storage restore can land on any checkpoint node.
 - A deleting Checkpoint can stay around for as long as its restored pod runs.
   The Sandbox controller therefore settles a checkpoint delete expectation as
   soon as the deletion starts, rather than when the object disappears.
 
 The release only runs on a controller started with
-`--checkpoint-id-annotation-key`, since only such a controller can have marked a
-checkpoint in use. Removing that flag while restored pods exist leaks their
-artifacts finalizers, and the checkpoints have to be released by hand.
+`--checkpoint-id-annotation-key`, since only such a controller can have recorded
+a restore claim. Removing that flag while restored pods exist leaks their
+`checkpoint-restore-pod` annotations, and the checkpoints have to be released by
+hand.
 
 **Known issue.** Kata currently writes its restore working directory,
 `.kata-restore`, next to the dump, so it ends up on the shared filesystem. This
@@ -379,7 +396,7 @@ it by selecting `PauseStrategy: Hibernate`.
 The shared storage mode additionally requires mounting the shared filesystem on
 every labelled node, setting `--shared-storage` on the daemon, switching the
 artifact root's `hostPath` type to `Directory`, and granting the controller
-`patch` on Checkpoints for the artifacts finalizer. Turning the mode off again
+`patch` on Checkpoints for the `checkpoint-restore-pod` annotation. Turning the mode off again
 leaves the existing `Remote` checkpoints of that filesystem without an daemon to
 reclaim them, so they should be deleted while the mode is still on.
 

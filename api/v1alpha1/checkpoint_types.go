@@ -23,16 +23,18 @@ import (
 )
 
 const (
-	// CheckpointFinalizer is checkpoint finalizer
+	// CheckpointFinalizer is held by the node daemon that owns a checkpoint's
+	// artifacts, and it carries their whole lifetime: the daemon removes the
+	// directory and then drops this finalizer. It is the only finalizer on a
+	// Checkpoint, and only the daemon removes it.
+	//
+	// A restored VM keeps the memory file mapped for its whole life, and on a
+	// network filesystem a file removed by another node is not kept alive by
+	// that mapping. While a Pod restored from the checkpoint may still read its
+	// artifacts, the Sandbox controller records that claim in
+	// AnnotationCheckpointRestorePod, and the daemon leaves both the artifacts
+	// and this finalizer alone.
 	CheckpointFinalizer = "agents.kruise.io/checkpoint"
-
-	// CheckpointArtifactsFinalizer is held by the Sandbox controller on a
-	// shared-storage checkpoint while a Pod restored from it may still read
-	// its artifacts. A restored VM keeps the memory file mapped for its whole
-	// lifetime, and on a network filesystem a file removed by another node is
-	// not kept alive by that mapping, so the node daemon must not remove the
-	// artifacts until this finalizer is gone.
-	CheckpointArtifactsFinalizer = "agents.kruise.io/checkpoint-artifacts"
 
 	// CheckpointNodeLabel marks the nodes that run the sandbox daemon. In
 	// shared storage mode it also asserts that the node mounts the shared
