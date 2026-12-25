@@ -67,7 +67,7 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 	getCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	sbx, err := sc.manager.GetSandbox(getCtx, user.ID.String(), expectedStates, infra.GetSandboxOptions{
-		Namespace: sc.getNamespaceOfUser(user),
+		Namespace: sc.getGroupOfUser(user),
 		SandboxID: sandboxID,
 	})
 	if err != nil {
@@ -101,7 +101,7 @@ func getSandboxErrorCode(err error) int {
 	}
 }
 
-func (sc *Controller) getNamespaceOfUser(user *models.CreatedTeamAPIKey) string {
+func (sc *Controller) getGroupOfUser(user *models.CreatedTeamAPIKey) string {
 	team := keys.TeamForKey(user)
 	// Keys in the admin team can access resources in cluster scope
 	if team.Name == models.AdminTeamName {
@@ -161,14 +161,8 @@ func e2bSandboxState(state string) string {
 // step here is truncating milli-CPU to whole cores.
 func e2bResource(resource infra.SandboxResource) (int64, int64, int64) {
 	effective := resource.Effective()
-	return e2bCPUCount(effective.CPUMilli), effective.MemoryMB, effective.DiskSizeMB
-}
-
-// e2bCPUCount renders milli-CPU as the whole-core count E2B reports;
-// sub-core values truncate toward zero. Both the sandbox and template
-// responses share this rule, so it has exactly one definition.
-func e2bCPUCount(milliCPU int64) int64 {
-	return milliCPU / 1000
+	// Instance responses retain the existing whole-core truncation.
+	return effective.CPUMilli / 1000, effective.MemoryMB, effective.DiskSizeMB
 }
 
 func ValidateMetadataKey(key string) bool {

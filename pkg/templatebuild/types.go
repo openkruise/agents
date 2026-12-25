@@ -26,6 +26,16 @@ import (
 // IDPrefix starts every generated template Build ID.
 const IDPrefix = "st-"
 
+// IDSuffixLength is the length of the random portion of a Build ID.
+const IDSuffixLength = 20
+
+var idPattern = regexp.MustCompile("^" + IDPrefix + "[a-z0-9]{20}$")
+
+// ValidID reports whether the value has the generated Build ID format.
+func ValidID(value string) bool {
+	return idPattern.MatchString(value)
+}
+
 // State describes progress. A Ready Build may still be ineligible for delivery.
 type State uint8
 

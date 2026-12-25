@@ -233,57 +233,124 @@ func (c *erroringTemplateLookupCache) PickSandboxSet(context.Context, infracache
 	return nil, c.err
 }
 
+func setCreationFailureFixture(sbx *agentsv1alpha1.Sandbox, failed bool) {
+	sbx.Annotations[agentsv1alpha1.AnnotationRuntimeTLSPort] = "49984"
+	if failed {
+		sbx.Status = agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxFailed, Conditions: []metav1.Condition{{
+			Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse,
+			Reason: agentsv1alpha1.SandboxReadyReasonStartContainerFailed,
+		}}}
+	}
+}
+
+func useFastCreationRetries(t *testing.T) {
+	t.Helper()
+	interval, jitter := sandboxcr.CreateRetryInterval, sandboxcr.CreateRetryJitter
+	sandboxcr.CreateRetryInterval, sandboxcr.CreateRetryJitter = time.Millisecond, 0
+	t.Cleanup(func() {
+		sandboxcr.CreateRetryInterval, sandboxcr.CreateRetryJitter = interval, jitter
+	})
+}
+
+func recordManagerSpans(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		assert.NoError(t, tp.Shutdown(context.Background()))
+	})
+	return recorder
+}
+
 func TestSandboxManager_ClaimSandbox(t *testing.T) {
 	testutils.InitLogOutput()
-	// The deprecated request-result metric only increments while its gate is on.
-	// Keep it enabled here so this table continues to protect that wiring.
-	deprecatedEnabled := deprecatedResponseMetricsEnabled.Swap(true)
-	t.Cleanup(func() { deprecatedResponseMetricsEnabled.Store(deprecatedEnabled) })
 	username := "test-user"
 	tests := []struct {
 		name              string
-		opts              infra.ClaimSandboxOptions
-		coldStart         bool
+		opts              infra.CreateSandboxOptions
 		managerOptions    config.SandboxManagerOptions
 		templateSetup     map[string]int
 		prepareSandbox    func(*agentsv1alpha1.Sandbox)
 		generatorError    error
 		templateLookupErr error
+		networkFailure    bool
+		postReadyFailure  bool
+		failFirstCreation bool
 		expectError       string
 		expectedErrorCode errors.ErrorCode
 		postCheck         func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx *SandboxView)
 		errorCheck        func(t *testing.T, client ctrlclient.Client)
 	}{
 		{
-			name:          "cold start counts one Claim and one new instance",
-			coldStart:     true,
-			opts:          infra.ClaimSandboxOptions{User: username, Template: "cold-start"},
+			name: "network failure preserves successful creation and binding without a Manager delete",
+			opts: infra.CreateSandboxOptions{
+				User: username, Source: "network-failure",
+				Network:    &infra.SandboxNetworkConfig{AllowOut: []string{"example.org"}},
+				OpenKruise: infra.OpenKruiseCreateOptions{CreateOnNoStock: ptr.To(true)},
+			},
+			templateSetup:  map[string]int{"network-failure": 0},
+			networkFailure: true,
+			expectError:    "clean up sandbox: true", expectedErrorCode: errors.ErrorInternal,
+		},
+		{
+			name:             "hot start final failure retains binding",
+			opts:             infra.CreateSandboxOptions{User: username, Source: "hot-failure"},
+			templateSetup:    map[string]int{"hot-failure": 1},
+			postReadyFailure: true,
+			expectError:      "no client TLS bundle", expectedErrorCode: errors.ErrorInternal,
+		},
+		{
+			name: "cold start final failure retains Ready creation and binding",
+			opts: infra.CreateSandboxOptions{User: username, Source: "cold-ready-failure",
+				OpenKruise: infra.OpenKruiseCreateOptions{CreateOnNoStock: ptr.To(true)}},
+			templateSetup:    map[string]int{"cold-ready-failure": 0},
+			postReadyFailure: true,
+			expectError:      "no client TLS bundle", expectedErrorCode: errors.ErrorInternal,
+		},
+		{
+			name: "cold start final failure retains Failed and Ready attempts",
+			opts: infra.CreateSandboxOptions{User: username, Source: "cold-retry-failure",
+				OpenKruise: infra.OpenKruiseCreateOptions{CreateOnNoStock: ptr.To(true)}},
+			templateSetup:    map[string]int{"cold-retry-failure": 0},
+			postReadyFailure: true, failFirstCreation: true,
+			expectError: "no client TLS bundle", expectedErrorCode: errors.ErrorInternal,
+		},
+		{
+			name: "cold start counts one Claim and one new instance",
+			opts: infra.CreateSandboxOptions{
+				User:       username,
+				Source:     "cold-start",
+				OpenKruise: infra.OpenKruiseCreateOptions{CreateOnNoStock: ptr.To(true)},
+			},
 			templateSetup: map[string]int{"cold-start": 0},
 		},
 		{
 			name: "Non-existent template should return error",
-			opts: infra.ClaimSandboxOptions{
-				User:     username,
-				Template: "non-existent-template",
+			opts: infra.CreateSandboxOptions{
+				User:   username,
+				Source: "non-existent-template",
 			},
-			expectError:       "non-existent-template not found",
+			expectError:       "sandbox source not found",
 			expectedErrorCode: errors.ErrorNotFound,
 		},
 		{
 			name: "Template lookup failure should return internal error without claiming",
-			opts: infra.ClaimSandboxOptions{
-				User:      username,
-				Namespace: "team-a",
-				Template:  "lookup-error-template",
+			opts: infra.CreateSandboxOptions{
+				User:   username,
+				Group:  "team-a",
+				Source: "lookup-error-template",
 			},
 			templateLookupErr: apierrors.NewServiceUnavailable("injected template cache failure"),
-			expectError:       "failed to check template",
+			expectError:       "template lookup failed",
 			expectedErrorCode: errors.ErrorInternal,
 		},
 		{
 			name: "No user",
-			opts: infra.ClaimSandboxOptions{
-				Template: "exist-1",
+			opts: infra.CreateSandboxOptions{
+				Source: "exist-1",
 			},
 			templateSetup: map[string]int{
 				"exist-1": 1,
@@ -293,9 +360,9 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Claim with timeout",
-			opts: infra.ClaimSandboxOptions{
-				User:     username,
-				Template: "exist-1",
+			opts: infra.CreateSandboxOptions{
+				User:   username,
+				Source: "exist-1",
 				Lifecycle: infra.LifecycleOptions{RelativeTimeout: &infra.SandboxTimeoutOffsets{
 					PauseAfter:    ptr.To(time.Minute),
 					ShutdownAfter: ptr.To(10 * time.Minute),
@@ -312,10 +379,12 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Claim failed with no stock",
-			opts: infra.ClaimSandboxOptions{
-				OpenKruise: infra.OpenKruiseClaimOptions{CreateOnNoStock: ptr.To(false)},
-				User:       username,
-				Template:   "exist-1",
+			opts: infra.CreateSandboxOptions{
+				User:   username,
+				Source: "exist-1",
+				OpenKruise: infra.OpenKruiseCreateOptions{
+					CreateOnNoStock: ptr.To(false),
+				},
 			},
 			templateSetup: map[string]int{
 				"exist-1": 0,
@@ -325,10 +394,10 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Claim with inplace update",
-			opts: infra.ClaimSandboxOptions{
-				User:     username,
-				Template: "exist-1",
-				OpenKruise: infra.OpenKruiseClaimOptions{
+			opts: infra.CreateSandboxOptions{
+				User:   username,
+				Source: "exist-1",
+				OpenKruise: infra.OpenKruiseCreateOptions{
 					InplaceUpdate: &infra.InplaceUpdateOptions{Image: "new-image"},
 				},
 			},
@@ -342,32 +411,33 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Inplace resize request exceeding limit is BadRequest",
-			opts: infra.ClaimSandboxOptions{
-				User:     username,
-				Template: "exist-1",
-				OpenKruise: infra.OpenKruiseClaimOptions{
+			opts: infra.CreateSandboxOptions{
+				User:   username,
+				Source: "exist-1",
+				OpenKruise: infra.OpenKruiseCreateOptions{
 					InplaceUpdate: &infra.InplaceUpdateOptions{
 						Requests: map[string]string{"cpu": "2"},
 						Limits:   map[string]string{"cpu": "1"},
 					},
 				},
 			},
-			templateSetup: map[string]int{
-				"exist-1": 1,
-			},
+			templateSetup:     map[string]int{"exist-1": 1},
 			expectError:       "must not exceed limit",
 			expectedErrorCode: errors.ErrorBadRequest,
 		},
 		{
-			// Metadata-only change: sandboxcr propagates labels to the pod,
+			// Metadata-only change: user labels are propagated by the backend,
 			// without InplaceUpdate. The controller patches pod metadata directly
 			// without setting the InplaceUpdate condition, so no simulation goroutine
 			// is needed and the claim should succeed quickly.
 			name: "Claim with metadata-only labels (no inplace update)",
-			opts: infra.ClaimSandboxOptions{
-				User:       username,
-				Template:   "exist-1",
-				OpenKruise: infra.OpenKruiseClaimOptions{Labels: map[string]string{"app": "test-app", "env": "prod"}},
+			opts: infra.CreateSandboxOptions{
+				User:   username,
+				Source: "exist-1",
+				OpenKruise: infra.OpenKruiseCreateOptions{Labels: map[string]string{
+					"app": "test-app",
+					"env": "prod",
+				}},
 			},
 			templateSetup: map[string]int{
 				"exist-1": 1,
@@ -381,9 +451,9 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Assignment disabled keeps unmarked pooled sandbox legacy",
-			opts: infra.ClaimSandboxOptions{
-				User:     username,
-				Template: "legacy-pool",
+			opts: infra.CreateSandboxOptions{
+				User:   username,
+				Source: "legacy-pool",
 			},
 			templateSetup: map[string]int{"legacy-pool": 1},
 			postCheck: func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx *SandboxView) {
@@ -396,9 +466,9 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name: "Assignment disabled clears a pre-existing sandbox ID label",
-			opts: infra.ClaimSandboxOptions{
-				User:     username,
-				Template: "prelabeled-pool",
+			opts: infra.CreateSandboxOptions{
+				User:   username,
+				Source: "prelabeled-pool",
 			},
 			templateSetup: map[string]int{"prelabeled-pool": 1},
 			prepareSandbox: func(sandbox *agentsv1alpha1.Sandbox) {
@@ -422,10 +492,10 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				EnableShortSandboxID: true,
 				ShortSandboxIDPrefix: "claim-",
 			},
-			opts: infra.ClaimSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:       username,
-				Template:   "short-id-pool",
-				OpenKruise: infra.OpenKruiseClaimOptions{Labels: map[string]string{"test.example/label": "requested"}},
+				Source:     "short-id-pool",
+				OpenKruise: infra.OpenKruiseCreateOptions{Labels: map[string]string{"test.example/label": "requested"}},
 			},
 			templateSetup: map[string]int{"short-id-pool": 1},
 			prepareSandbox: func(sandbox *agentsv1alpha1.Sandbox) {
@@ -456,9 +526,9 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		{
 			name:           "generator failure prevents any pooled sandbox write",
 			managerOptions: config.SandboxManagerOptions{EnableShortSandboxID: true},
-			opts: infra.ClaimSandboxOptions{
-				User:     username,
-				Template: "failed-generator-pool",
+			opts: infra.CreateSandboxOptions{
+				User:   username,
+				Source: "failed-generator-pool",
 			},
 			generatorError:    fmt.Errorf("generator rejected claim"),
 			templateSetup:     map[string]int{"failed-generator-pool": 1},
@@ -476,20 +546,38 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			tt.managerOptions.EnableDeprecatedResponseMetrics = true
 			manager, client := setupTestManager(t, tt.managerOptions)
 			if tt.generatorError != nil {
 				manager.generateSandboxID = func() (string, error) { return "", tt.generatorError }
 			}
-			if tt.coldStart {
+			coldStart := ptr.Deref(tt.opts.OpenKruise.CreateOnNoStock, false)
+			var createdInstances []*agentsv1alpha1.Sandbox
+			t.Cleanup(func() {
+				for _, instance := range createdInstances {
+					expectations.ResourceVersionExpectationDelete(instance)
+				}
+			})
+			if tt.failFirstCreation {
+				useFastCreationRetries(t)
+			}
+			if coldStart {
 				originalCreate := claim.DefaultCreateSandbox
 				claim.DefaultCreateSandbox = func(ctx context.Context, sbx *agentsv1alpha1.Sandbox, c ctrlclient.Client) (*agentsv1alpha1.Sandbox, error) {
 					sbx.Name = "cold-start-" + uuid.NewString()
 					sbx.UID = types.UID(uuid.NewString())
+					if tt.postReadyFailure {
+						sbx.Annotations[agentsv1alpha1.AnnotationRuntimeTLSPort] = "49984"
+					}
 					created, err := originalCreate(ctx, sbx, c)
 					if err != nil {
 						return nil, err
 					}
 					created.Status = agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning, PodInfo: agentsv1alpha1.PodInfo{PodIP: "1.2.3.4"}, Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}}
+					if tt.postReadyFailure {
+						setCreationFailureFixture(created, tt.failFirstCreation && len(createdInstances) == 0)
+					}
+					createdInstances = append(createdInstances, created.DeepCopy())
 					if err := c.Status().Update(ctx, created); err != nil {
 						return nil, err
 					}
@@ -506,7 +594,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 						Namespace: "default",
 					},
 				}
-				if tt.coldStart {
+				if coldStart {
 					sbs.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "test-image"}}}}
 				}
 				err := client.Create(t.Context(), sbs)
@@ -518,7 +606,8 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 							Namespace: "default",
 							UID:       types.UID(uuid.NewString()),
 							Labels: map[string]string{
-								agentsv1alpha1.LabelSandboxTemplate: template,
+								agentsv1alpha1.LabelSandboxTemplate:  template,
+								agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.False,
 							},
 							CreationTimestamp: createAt,
 							Annotations:       map[string]string{},
@@ -563,14 +652,17 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 					if tt.prepareSandbox != nil {
 						tt.prepareSandbox(testSbx)
 					}
-					// A fixed UID would leave a process-wide resourceVersion expectation behind for repeated runs.
+					if tt.postReadyFailure {
+						setCreationFailureFixture(testSbx, false)
+					}
+					// Release the process-wide expectation when this fixture is done.
 					t.Cleanup(func() {
 						expectations.ResourceVersionExpectationDelete(testSbx)
 					})
 					CreateSandboxWithStatus(t, client, testSbx)
 				}
 				require.Eventually(t, func() bool {
-					list, err := manager.GetInfra().GetCache().ListSandboxesInPool(t.Context(), infracache.ListSandboxesInPoolOptions{
+					list, err := manager.infra.(*sandboxcr.Infra).Cache.ListSandboxesInPool(t.Context(), infracache.ListSandboxesInPoolOptions{
 						Pool: template,
 					})
 					if err != nil {
@@ -591,21 +683,35 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				}
 			}
 			if tt.opts.OpenKruise.InplaceUpdate != nil && hasAvailable {
-				tt.opts.ClaimTimeout = 2 * time.Second
+				tt.opts.CreateTimeout = 2 * time.Second
 				simulateInplaceUpdateControllerForApiTest(t.Context(), client)
 			} else {
-				tt.opts.ClaimTimeout = 100 * time.Millisecond
+				tt.opts.CreateTimeout = 100 * time.Millisecond
 			}
 			if tt.templateLookupErr != nil {
-				infraInstance, ok := manager.GetInfra().(*sandboxcr.Infra)
+				infraInstance, ok := manager.infra.(*sandboxcr.Infra)
 				require.True(t, ok)
 				original := infraInstance.Cache
 				infraInstance.Cache = &erroringTemplateLookupCache{Provider: original, err: tt.templateLookupErr}
 				t.Cleanup(func() { infraInstance.Cache = original })
 			}
+			var recorder *tracetest.SpanRecorder
+			if tt.networkFailure {
+				recorder = recordManagerSpans(t)
+				backend := manager.infra.(*sandboxcr.Infra)
+				wrapped := interceptor.NewClient(client.(ctrlclient.WithWatch), interceptor.Funcs{
+					Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
+						if _, ok := obj.(*agentsv1alpha1.TrafficPolicy); ok {
+							return assert.AnError
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+				})
+				backend.Cache = deleteTestCache{Provider: backend.Cache, client: wrapped}
+			}
 			var claimed *SandboxView
 			var claimErr error
-			namespace := tt.opts.Namespace
+			namespace := tt.opts.Group
 			if namespace == "" {
 				namespace = "default"
 			}
@@ -616,40 +722,86 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			}, func(err error) bool {
 				return strings.Contains(err.Error(), "no stock")
 			}, func() error {
-				successBefore := resultCounterSum(t, sandboxClaimTotal, namespace, "success")
-				failureBefore := resultCounterSum(t, sandboxClaimTotal, namespace, "failure")
-				creationBefore := resultCounterSum(t, sandboxCreateTotal, namespace, "success")
+				before := readCreationSamples(t)
+				successBefore := before.count("sandbox_claim_total", namespace, "success")
+				failureBefore := before.count("sandbox_claim_total", namespace, "failure")
+				creationBefore := before.count("sandbox_create_total", namespace, "success")
+				failedCreationBefore := before.count("sandbox_create_total", namespace, "failure")
 				claimType := agentsv1alpha1.ClaimMethodHotStart
-				if tt.coldStart {
+				if coldStart {
 					claimType = agentsv1alpha1.ClaimMethodColdStart
 				}
-				histogramBefore := managerHistogram(t, sandboxClaimDuration, namespace, "success", claimType).GetSampleCount()
-				wantRequestCounts := resultCounterSums(t, sandboxClaimCreationResponses)
-				got, err := manager.ClaimSandbox(t.Context(), ClaimSandboxOptions{
-					Infra: tt.opts,
-				})
+				histogramBefore := before.claims[[3]string{namespace, "success", claimType}]
+				failedHistogramBefore := before.claims[[3]string{namespace, "failure", claimType}]
+				wantRequestCounts := before.counters["sandbox_claim_creation_responses"]
+				var got *SandboxView
+				var err error
+				create := func(t *testing.T) {
+					got, err = manager.CreateSandbox(t.Context(), CreateSandboxOptions{Infra: tt.opts})
+				}
+				if len(tt.templateSetup) == 0 {
+					synctest.Test(t, create)
+				} else {
+					create(t)
+				}
 				wantSuccess, wantFailure, wantCreation := successBefore, failureBefore, creationBefore
-				if err == nil {
+				if err == nil || tt.networkFailure {
 					wantSuccess++
-					if tt.coldStart {
+					if coldStart {
 						wantCreation++
 					}
 				}
-				assert.Equal(t, wantSuccess, resultCounterSum(t, sandboxClaimTotal, namespace, "success"))
-				assert.Equal(t, wantFailure, resultCounterSum(t, sandboxClaimTotal, namespace, "failure"), "every error in this table happens before an instance is bound")
-				assert.Equal(t, wantCreation, resultCounterSum(t, sandboxCreateTotal, namespace, "success"))
+				wantFailedCreation := failedCreationBefore
+				wantFailedHistogram := failedHistogramBefore
+				if tt.postReadyFailure {
+					bindings := 1
+					if tt.failFirstCreation {
+						bindings++
+						wantFailedCreation++
+					}
+					wantFailure += float64(bindings)
+					wantFailedHistogram += uint64(bindings)
+					if coldStart {
+						wantCreation++
+						require.Len(t, createdInstances, bindings)
+						if bindings == 2 {
+							assert.NotEqual(t, createdInstances[0].UID, createdInstances[1].UID)
+							assert.NotEqual(t, createdInstances[0].Annotations[agentsv1alpha1.AnnotationLock], createdInstances[1].Annotations[agentsv1alpha1.AnnotationLock])
+						}
+					}
+				}
+				after := readCreationSamples(t)
+				if tt.networkFailure {
+					require.Nil(t, got)
+					var request sdktrace.ReadOnlySpan
+					for _, span := range recorder.Ended() {
+						require.NotEqual(t, tracing.SpanManagerDeleteSandbox, span.Name())
+						if span.Name() == tracing.SpanManagerClaimSandbox {
+							request = span
+						}
+					}
+					require.NotNil(t, request)
+					require.Equal(t, codes.Error, request.Status().Code)
+					require.Len(t, createdInstances, 1)
+					assert.Equal(t, before.counters["sandbox_delete_requests_total"], after.counters["sandbox_delete_requests_total"])
+				}
+				assert.Equal(t, wantSuccess, after.count("sandbox_claim_total", namespace, "success"))
+				assert.Equal(t, wantFailure, after.count("sandbox_claim_total", namespace, "failure"), "count each actual binding, even on final failure")
+				assert.Equal(t, wantCreation, after.count("sandbox_create_total", namespace, "success"))
+				assert.Equal(t, wantFailedCreation, after.count("sandbox_create_total", namespace, "failure"))
+				assert.Equal(t, wantFailedHistogram, after.claims[[3]string{namespace, "failure", claimType}])
 				// Successful calls use the Sandbox namespace; failed calls use the request namespace.
-				if err != nil {
-					wantRequestCounts[resultCounterLabels{namespace: tt.opts.Namespace, result: "failure"}]++
-				} else {
+				if err != nil && len(tt.templateSetup) > 0 {
+					wantRequestCounts[resultCounterLabels{namespace: tt.opts.Group, result: "failure"}]++
+				} else if err == nil {
 					wantRequestCounts[resultCounterLabels{namespace: namespace, result: "success"}]++
 				}
-				assert.Equal(t, wantRequestCounts, resultCounterSums(t, sandboxClaimCreationResponses), "each call increments only its expected request counter")
+				assert.Equal(t, wantRequestCounts, after.counters["sandbox_claim_creation_responses"], "each call increments only its expected request counter")
 				wantHistogram := histogramBefore
-				if err == nil {
+				if err == nil || tt.networkFailure {
 					wantHistogram++
 				}
-				assert.Equal(t, wantHistogram, managerHistogram(t, sandboxClaimDuration, namespace, "success", claimType).GetSampleCount())
+				assert.Equal(t, wantHistogram, after.claims[[3]string{namespace, "success", claimType}])
 				if err == nil {
 					claimed = got
 				}
@@ -666,6 +818,12 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				require.Error(t, err)
 				assert.Equal(t, tt.expectedErrorCode, errors.GetErrCode(err))
 				assert.Contains(t, err.Error(), tt.expectError)
+				assert.Nil(t, claimed)
+				for _, instance := range createdInstances {
+					lock := instance.Annotations[agentsv1alpha1.AnnotationLock]
+					_, parseErr := uuid.Parse(lock)
+					assert.NoError(t, parseErr)
+				}
 				if tt.templateLookupErr != nil {
 					assert.ErrorIs(t, err, tt.templateLookupErr)
 				}
@@ -1375,13 +1533,15 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 
 	tests := []struct {
 		name                   string
-		opts                   infra.CloneSandboxOptions
+		opts                   infra.CreateSandboxOptions
 		managerOptions         config.SandboxManagerOptions
 		sbxOverride            sbxOverride
 		createdUID             types.UID
 		generatorError         error
 		setupResources         bool
 		preexistingSandboxName string
+		postReadyFailure       bool
+		failFirstCreation      bool
 		expectError            string
 		expectedErrorCode      errors.ErrorCode
 		postCheck              func(t *testing.T, manager *SandboxManager, sbx *SandboxView, persisted *agentsv1alpha1.Sandbox)
@@ -1389,14 +1549,26 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 		useSynctest            bool
 	}{
 		{
+			name:           "clone final failure retains Ready creation",
+			opts:           infra.CreateSandboxOptions{User: user, Source: checkpointID},
+			setupResources: true, postReadyFailure: true,
+			expectError: "no client TLS bundle", expectedErrorCode: errors.ErrorInternal,
+		},
+		{
+			name:           "clone final failure retains Failed and Ready attempts",
+			opts:           infra.CreateSandboxOptions{User: user, Source: checkpointID},
+			setupResources: true, postReadyFailure: true, failFirstCreation: true,
+			expectError: "no client TLS bundle", expectedErrorCode: errors.ErrorInternal,
+		},
+		{
 			name: "successful clone assigns identity from clone UID",
 			managerOptions: config.SandboxManagerOptions{
 				EnableShortSandboxID: true,
 				ShortSandboxIDPrefix: "clone-",
 			},
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			sbxOverride:    sbxOverride{Name: "test-sandbox-clone-success"},
@@ -1416,24 +1588,24 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 		},
 		{
 			name: "clone with non-existent checkpoint",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     "non-existent-checkpoint",
-				CloneTimeout:     10 * time.Second,
+				Source:           "non-existent-checkpoint",
+				CreateTimeout:    10 * time.Second,
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			setupResources:    false,
-			expectError:       "checkpoint",
+			expectError:       "sandbox source not found",
 			expectedErrorCode: errors.ErrorNotFound,
 			useSynctest:       true,
 		},
 		{
 			name: "explicit name collision returns conflict",
-			opts: infra.CloneSandboxOptions{
-				Namespace:        "default",
+			opts: infra.CreateSandboxOptions{
+				Group:            "default",
 				User:             user,
-				CheckPointID:     checkpointID,
-				OpenKruise:       infra.OpenKruiseCloneOptions{Name: "existing-sandbox"},
+				Source:           checkpointID,
+				OpenKruise:       infra.OpenKruiseCreateOptions{Name: "existing-sandbox"},
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			setupResources:         true,
@@ -1444,11 +1616,13 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 		{
 			name:           "short ID generation failure happens before clone create",
 			managerOptions: config.SandboxManagerOptions{EnableShortSandboxID: true},
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
-				OpenKruise:       infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
+				OpenKruise: infra.OpenKruiseCreateOptions{
+					ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever),
+				},
 			},
 			generatorError:    fmt.Errorf("generate clone ID"),
 			sbxOverride:       sbxOverride{Name: "failed-short-id-clone"},
@@ -1470,6 +1644,15 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 				manager.generateSandboxID = func() (string, error) { return "", tt.generatorError }
 			}
 
+			var createdInstances []*agentsv1alpha1.Sandbox
+			t.Cleanup(func() {
+				for _, instance := range createdInstances {
+					expectations.ResourceVersionExpectationDelete(instance)
+				}
+			})
+			if tt.failFirstCreation {
+				useFastCreationRetries(t)
+			}
 			// Decorator: DefaultCreateSandbox - set sandbox ready after creation
 			origCreateSandbox := sandboxcr.DefaultCreateSandbox
 			sandboxcr.DefaultCreateSandbox = func(ctx context.Context, sbx *agentsv1alpha1.Sandbox, c ctrlclient.Client) (*agentsv1alpha1.Sandbox, error) {
@@ -1480,6 +1663,11 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 				}
 				if tt.createdUID != "" {
 					sbx.UID = tt.createdUID
+				}
+				if tt.postReadyFailure {
+					sbx.Name = "clone-failure-" + uuid.NewString()
+					sbx.UID = types.UID(uuid.NewString())
+					sbx.Annotations[agentsv1alpha1.AnnotationRuntimeTLSPort] = "49984"
 				}
 				created, err := origCreateSandbox(ctx, sbx, c)
 				if err != nil {
@@ -1500,6 +1688,10 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 						PodIP: "1.2.3.4",
 					},
 				}
+				if tt.postReadyFailure {
+					setCreationFailureFixture(created, tt.failFirstCreation && len(createdInstances) == 0)
+				}
+				createdInstances = append(createdInstances, created.DeepCopy())
 				if err = c.Status().Update(ctx, created); err != nil {
 					return nil, err
 				}
@@ -1565,33 +1757,60 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 				ctx = context.WithValue(ctx, sbxOverrideKey{}, tt.sbxOverride)
 			}
 
-			if tt.opts.CloneTimeout == 0 {
-				tt.opts.CloneTimeout = 100 * time.Millisecond
+			if tt.opts.CreateTimeout == 0 {
+				tt.opts.CreateTimeout = 100 * time.Millisecond
 			}
-			// Call CloneSandbox
-			claimBefore := resultCounterSum(t, sandboxClaimTotal, "default", "success") + resultCounterSum(t, sandboxClaimTotal, "", "failure") + resultCounterSum(t, sandboxClaimTotal, "default", "failure")
-			creationBefore := resultCounterSum(t, sandboxCreateTotal, "default", "success")
+			before := readCreationSamples(t)
+			creationBefore := before.count("sandbox_create_total", "default", "success")
+			failedCreationBefore := before.count("sandbox_create_total", "default", "failure")
+			cloneFailuresBefore := before.count("sandbox_clone_total", tt.opts.Group, "failure")
 			var sbx *SandboxView
 			var err error
 			if tt.useSynctest {
 				synctest.Test(t, func(t *testing.T) {
-					sbx, err = manager.CloneSandbox(ctx, CloneSandboxOptions{Infra: tt.opts})
+					sbx, err = manager.CreateSandbox(t.Context(), CreateSandboxOptions{Infra: tt.opts})
 				})
 			} else {
-				sbx, err = manager.CloneSandbox(ctx, CloneSandboxOptions{Infra: tt.opts})
+				sbx, err = manager.CreateSandbox(ctx, CreateSandboxOptions{Infra: tt.opts})
 			}
-			creationWant := creationBefore
-			if tt.expectError == "" {
+			after := readCreationSamples(t)
+			creationWant, failedCreationWant := creationBefore, failedCreationBefore
+			if tt.expectError == "" || tt.postReadyFailure {
 				creationWant++
 			}
-			assert.Equal(t, creationWant, resultCounterSum(t, sandboxCreateTotal, "default", "success"))
-			assert.Equal(t, claimBefore, resultCounterSum(t, sandboxClaimTotal, "default", "success")+resultCounterSum(t, sandboxClaimTotal, "", "failure")+resultCounterSum(t, sandboxClaimTotal, "default", "failure"), "Clone does not increase instance claims")
+			if tt.failFirstCreation {
+				failedCreationWant++
+			}
+			if tt.postReadyFailure {
+				attempts := 1
+				if tt.failFirstCreation {
+					attempts++
+				}
+				require.Len(t, createdInstances, attempts)
+				if attempts == 2 {
+					assert.NotEqual(t, createdInstances[0].UID, createdInstances[1].UID)
+					assert.NotEqual(t, createdInstances[0].Annotations[agentsv1alpha1.AnnotationLock], createdInstances[1].Annotations[agentsv1alpha1.AnnotationLock])
+				}
+			}
+			if !tt.setupResources {
+				assert.Equal(t, cloneFailuresBefore, after.count("sandbox_clone_total", tt.opts.Group, "failure"))
+			} else if tt.expectError != "" {
+				assert.Equal(t, cloneFailuresBefore+1, after.count("sandbox_clone_total", tt.opts.Group, "failure"), "one final failure per Clone call")
+			}
+			assert.Equal(t, creationWant, after.count("sandbox_create_total", "default", "success"))
+			assert.Equal(t, failedCreationWant, after.count("sandbox_create_total", "default", "failure"))
+			assert.Equal(t, before.counters["sandbox_claim_total"], after.counters["sandbox_claim_total"], "Clone does not increase instance claims")
 
 			if tt.expectError != "" {
 				require.Error(t, err)
 				assert.Equal(t, tt.expectedErrorCode, errors.GetErrCode(err))
 				assert.Contains(t, err.Error(), tt.expectError)
 				assert.Nil(t, sbx)
+				for _, instance := range createdInstances {
+					lock := instance.Annotations[agentsv1alpha1.AnnotationLock]
+					_, parseErr := uuid.Parse(lock)
+					assert.NoError(t, parseErr)
+				}
 				if tt.errorCheck != nil {
 					tt.errorCheck(t, client)
 				}
@@ -2337,53 +2556,6 @@ func TestSandboxManager_DeleteCheckpoint(t *testing.T) {
 	}
 }
 
-func TestPreserveTypedError(t *testing.T) {
-	tests := []struct {
-		name            string
-		err             error
-		contextMsg      string
-		expectErrorCode errors.ErrorCode
-		expectContains  string
-	}{
-		{
-			name:            "BadRequest classification is preserved as-is",
-			err:             errors.NewError(errors.ErrorBadRequest, "quota exceeded"),
-			contextMsg:      "failed to claim sandbox",
-			expectErrorCode: errors.ErrorBadRequest,
-			// Preserved verbatim, not re-wrapped with contextMsg.
-			expectContains: "quota exceeded",
-		},
-		{
-			name:            "Internal classification is preserved as-is",
-			err:             errors.NewError(errors.ErrorInternal, "platform issue"),
-			contextMsg:      "failed to claim sandbox",
-			expectErrorCode: errors.ErrorInternal,
-			expectContains:  "platform issue",
-		},
-		{
-			name:            "NotFound classification is preserved as-is",
-			err:             errors.NewError(errors.ErrorNotFound, "template missing"),
-			contextMsg:      "failed to claim sandbox",
-			expectErrorCode: errors.ErrorNotFound,
-			expectContains:  "template missing",
-		},
-		{
-			name:            "untyped error is wrapped as Internal with context",
-			err:             fmt.Errorf("retry exhausted"),
-			contextMsg:      "failed to claim sandbox",
-			expectErrorCode: errors.ErrorInternal,
-			expectContains:  "failed to claim sandbox: retry exhausted",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := preserveTypedError(tt.err, tt.contextMsg)
-			assert.Equal(t, tt.expectErrorCode, errors.GetErrCode(result))
-			assert.Contains(t, result.Error(), tt.expectContains)
-		})
-	}
-}
-
 func TestSandboxManager_deleteRouteAndSync(t *testing.T) {
 	testutils.InitLogOutput()
 
@@ -2460,150 +2632,6 @@ func (f *fakeManagerQuota) Release(_ context.Context, req quota.ReleaseRequest) 
 
 func (f *fakeManagerQuota) Cleanup(_ context.Context, _ string) error {
 	return nil
-}
-
-// Return the observation from the create write while the informer already
-// holds a newer status. Policy installation reads the real Sandbox backend.
-type createdSandboxInfra struct {
-	infra.Infrastructure
-	created infra.Sandbox
-}
-
-func (createdSandboxInfra) HasTemplate(context.Context, infra.HasTemplateOptions) (bool, error) {
-	return true, nil
-}
-
-func (i createdSandboxInfra) ClaimSandbox(context.Context, infra.ClaimSandboxOptions) (infra.Sandbox, infra.ClaimMetrics, error) {
-	return i.created, infra.ClaimMetrics{}, nil
-}
-
-func (i createdSandboxInfra) CloneSandbox(context.Context, infra.CloneSandboxOptions) (infra.Sandbox, infra.CloneMetrics, error) {
-	return i.created, infra.CloneMetrics{}, nil
-}
-
-func TestCreateViewMatchesRouteAfterNetworkRefresh(t *testing.T) {
-	for _, operation := range []string{"claim", "clone"} {
-		t.Run(operation, func(t *testing.T) {
-			manager, client := setupTestManager(t)
-			sbx := getSandboxForApiTest(operation)
-			CreateSandboxWithStatus(t, client, sbx)
-			created := sandboxcr.AsSandbox(sbx.DeepCopy(), manager.infra.(*sandboxcr.Infra).Cache)
-			manager.infra = createdSandboxInfra{Infrastructure: manager.infra, created: created}
-			sbx.Status.PodInfo.PodIP = "10.0.0.42"
-			require.NoError(t, client.Status().Update(t.Context(), sbx))
-
-			network := &infra.SandboxNetworkConfig{AllowOut: []string{"example.org"}}
-			var view *SandboxView
-			var err error
-			if operation == "claim" {
-				view, err = manager.ClaimSandbox(t.Context(), ClaimSandboxOptions{Infra: infra.ClaimSandboxOptions{User: testUser, Network: network}})
-			} else {
-				view, err = manager.CloneSandbox(t.Context(), CloneSandboxOptions{Infra: infra.CloneSandboxOptions{User: testUser, Network: network}})
-			}
-			require.NoError(t, err)
-			route, ok := manager.proxy.LoadRoute(view.GetSandboxID())
-			require.True(t, ok)
-			require.Equal(t, sbx.ResourceVersion, route.ResourceVersion)
-			require.Equal(t, sbx.Status.PodInfo.PodIP, route.IP)
-			require.Equal(t, route.IP, view.Info().IP)
-		})
-	}
-}
-
-type failedNetworkPolicySandbox struct {
-	infra.Sandbox
-	installErr error
-}
-
-func (s failedNetworkPolicySandbox) CreateNetworkPolicy(context.Context, infra.SandboxNetworkConfig) error {
-	return s.installErr
-}
-
-func (failedNetworkPolicySandbox) Describe() infra.SandboxInfo {
-	panic("failed creation must not capture a view")
-}
-
-func (failedNetworkPolicySandbox) Credentials() infra.SandboxCredentials {
-	panic("failed creation must not read credentials")
-}
-
-func TestNetworkPolicyFailureDeletesSandboxAndReleasesQuota(t *testing.T) {
-	for _, tc := range []struct {
-		name, operation string
-		noWithdrawal    bool
-		rejectDelete    bool
-	}{
-		{name: "claim withdraws route", operation: "claim"},
-		{name: "clone releases quota without withdrawal", operation: "clone", noWithdrawal: true},
-		{name: "clone with rejected delete retains route and quota", operation: "clone", rejectDelete: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mgr, client := setupTestManager(t)
-			q := &fakeManagerQuota{}
-			mgr.quota = q
-			sbx := getSandboxForApiTest("policy-failure", func(s *agentsv1alpha1.Sandbox) {
-				s.Annotations[agentsv1alpha1.AnnotationLock] = "reserved"
-			})
-			CreateSandboxWithStatus(t, client, sbx)
-			provider := mgr.infra.(*sandboxcr.Infra).Cache
-			bound := sbx.DeepCopy()
-			if tc.noWithdrawal {
-				bound.ResourceVersion = ""
-			}
-			deleteCalls := 0
-			wrapped := interceptor.NewClient(client.(ctrlclient.WithWatch), interceptor.Funcs{
-				Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
-					deleteCalls++
-					require.NoError(t, ctx.Err(), "cleanup should outlive the canceled request")
-					deadline, ok := ctx.Deadline()
-					require.True(t, ok)
-					require.LessOrEqual(t, time.Until(deadline), 30*time.Second)
-					if tc.rejectDelete {
-						return assert.AnError
-					}
-					return c.Delete(ctx, obj, opts...)
-				},
-			})
-			if !tc.noWithdrawal {
-				route, err := sandboxcr.AsSandbox(sbx, provider).GetRoute(t.Context())
-				require.NoError(t, err)
-				mgr.proxy.SetRoute(route)
-			}
-			installErr := fmt.Errorf("policy write failed")
-			sandbox := failedNetworkPolicySandbox{sandboxcr.AsSandbox(bound, deleteTestCache{Provider: provider, client: wrapped}), installErr}
-			mgr.infra = createdSandboxInfra{Infrastructure: mgr.infra, created: sandbox}
-			spec := &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{{Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeRunning, Limit: 1}}}
-			ctx, cancel := context.WithCancel(t.Context())
-			cancel()
-			network := &infra.SandboxNetworkConfig{}
-			var view *SandboxView
-			var err error
-			if tc.operation == "claim" {
-				view, err = mgr.ClaimSandbox(ctx, ClaimSandboxOptions{Infra: infra.ClaimSandboxOptions{User: testUser, Network: network}, Quota: spec})
-			} else {
-				view, err = mgr.CloneSandbox(ctx, CloneSandboxOptions{Infra: infra.CloneSandboxOptions{User: testUser, Network: network}, Quota: spec})
-			}
-			require.Nil(t, view)
-			require.ErrorIs(t, err, installErr)
-			require.Equal(t, errors.ErrorInternal, errors.GetErrCode(err))
-			var networkErr *errors.SandboxNetworkInstallError
-			require.ErrorAs(t, err, &networkErr)
-			require.Equal(t, sbx.Namespace, networkErr.Group)
-			require.Equal(t, sbx.Name, networkErr.Name)
-			require.ErrorContains(t, err, fmt.Sprintf("policy write failed; clean up sandbox: %t", !tc.rejectDelete))
-			require.Equal(t, 1, deleteCalls)
-			_, routePresent := mgr.proxy.LoadRoute(sandboxid.Resolve(sbx))
-			require.Equal(t, tc.rejectDelete, routePresent)
-			getErr := client.Get(t.Context(), ctrlclient.ObjectKeyFromObject(sbx), &agentsv1alpha1.Sandbox{})
-			if tc.rejectDelete {
-				require.NoError(t, getErr)
-				require.Empty(t, q.lastRelease)
-			} else {
-				require.True(t, apierrors.IsNotFound(getErr), "sandbox lookup after cleanup: %v", getErr)
-				require.Equal(t, quota.ReleaseRequest{User: testUser, LockString: "reserved"}, q.lastRelease)
-			}
-		})
-	}
 }
 
 func TestSandboxManagerQuotaAdmission(t *testing.T) {
@@ -2977,14 +3005,7 @@ func TestSandboxManagerSyncRouteErrors(t *testing.T) {
 
 	t.Run("projection error is returned", func(t *testing.T) {
 		manager, _ := setupTestManager(t)
-		recorder := tracetest.NewSpanRecorder()
-		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-		previous := otel.GetTracerProvider()
-		otel.SetTracerProvider(tp)
-		t.Cleanup(func() {
-			otel.SetTracerProvider(previous)
-			assert.NoError(t, tp.Shutdown(context.Background()))
-		})
+		recorder := recordManagerSpans(t)
 		invalid := getSandboxForApiTest("sync-invalid")
 
 		err := manager.syncRoute(t.Context(), sandboxcr.AsSandbox(invalid, nil))

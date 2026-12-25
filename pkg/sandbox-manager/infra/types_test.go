@@ -379,26 +379,42 @@ func TestClaimMetrics_MergePickSandboxFailures(t *testing.T) {
 	}
 }
 
+func TestCreateSandboxOptionsJSON(t *testing.T) {
+	opts := CreateSandboxOptions{
+		Source:      "app",
+		GenerateID:  func() (string, error) { return "id", nil },
+		Admission:   &SandboxAdmission{},
+		AccessToken: "secret-token",
+		Metadata:    map[string]string{"key": "secret-metadata"},
+		InitRuntime: &InitRuntimeOptions{EnvVars: map[string]string{"key": "secret-env"}},
+		Mounts:      []MountConfig{{Attributes: map[string]string{"key": "secret-mount"}}},
+	}
+	data, err := json.Marshal(opts)
+	require.NoError(t, err)
+	require.Contains(t, string(data), "app")
+	require.NotContains(t, string(data), "secret-")
+}
+
 func TestReserveFailedSandboxFor_JSON(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		options any
 		want    string
 	}{
-		{name: "claim unset", options: OpenKruiseClaimOptions{}, want: "null"},
+		{name: "claim unset", options: OpenKruiseCreateOptions{}, want: "null"},
 		{
 			name:    "claim forever",
-			options: OpenKruiseClaimOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxForever)},
+			options: OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxForever)},
 			want:    "-1",
 		},
 		{
 			name:    "claim duration in nanoseconds",
-			options: OpenKruiseClaimOptions{ReserveFailedSandboxFor: ptr.To(90 * time.Second)},
+			options: OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(90 * time.Second)},
 			want:    "90000000000",
 		},
 		{
 			name:    "clone never",
-			options: OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
+			options: OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
 			want:    "0",
 		},
 	} {

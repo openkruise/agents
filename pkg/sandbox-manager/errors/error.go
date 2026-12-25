@@ -40,6 +40,15 @@ var ErrTemplateCacheUnavailable = NewError(ErrorUnavailable, "template cache una
 // ErrTemplateBuildUnsupported distinguishes a missing backend capability from a failed lookup.
 var ErrTemplateBuildUnsupported = NewError(ErrorBadRequest, "template builds are not supported by this backend")
 
+// Creation errors whose protocol messages differ from the backend diagnostic.
+var (
+	ErrSourceNotFound           = NewError(ErrorNotFound, "sandbox source not found")
+	ErrTemplateLookup           = NewError(ErrorInternal, "template lookup failed")
+	ErrCheckpointLookup         = NewError(ErrorInternal, "checkpoint lookup failed")
+	ErrUnsupportedName          = NewError(ErrorBadRequest, "source does not support explicit naming")
+	ErrUnsupportedInplaceUpdate = NewError(ErrorBadRequest, "source does not support in-place updates")
+)
+
 type Error struct {
 	Code    ErrorCode
 	Message string

@@ -19,6 +19,7 @@ package e2b
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -106,43 +107,128 @@ func TestTemplateCatalogListAndDetails(t *testing.T) {
 
 func TestTemplateCatalogProjection(t *testing.T) {
 	for _, tt := range []struct {
-		name   string
-		mutate func(*v1alpha1.SandboxTemplate)
+		name              string
+		containers        []corev1.Container
+		cpu, memory, disk int
 	}{
-		{name: "multiple business containers", mutate: func(v *v1alpha1.SandboxTemplate) {
-			v.Spec.Template.Spec.Containers = append(v.Spec.Template.Spec.Containers, v.Spec.Template.Spec.Containers[0])
-		}},
-		{name: "fractional CPU", mutate: func(v *v1alpha1.SandboxTemplate) {
-			for _, r := range []corev1.ResourceList{v.Spec.Template.Spec.Containers[0].Resources.Requests, v.Spec.Template.Spec.Containers[0].Resources.Limits} {
-				r[corev1.ResourceCPU] = resource.MustParse("500m")
-			}
-		}},
-		{name: "fractional MiB", mutate: func(v *v1alpha1.SandboxTemplate) {
-			for _, r := range []corev1.ResourceList{v.Spec.Template.Spec.Containers[0].Resources.Requests, v.Spec.Template.Spec.Containers[0].Resources.Limits} {
-				r[corev1.ResourceMemory] = resource.MustParse("12345")
-			}
-		}},
-		{name: "unequal limits", mutate: func(v *v1alpha1.SandboxTemplate) {
-			v.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("1Gi")
-		}},
+		{
+			name: "resolve per unit and dimension before rounding totals",
+			containers: []corev1.Container{
+				{Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:              resource.MustParse("200m"),
+						corev1.ResourceMemory:           resource.MustParse("256.5Mi"),
+						corev1.ResourceEphemeralStorage: resource.MustParse("512Ki"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU:      resource.MustParse("800m"),
+						"test.example/resource": resource.MustParse("1"),
+					},
+				}},
+				{Name: "worker", Image: "busybox", Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1200m")},
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory:           resource.MustParse("256.5Mi"),
+						corev1.ResourceEphemeralStorage: resource.MustParse("512Ki"),
+					},
+				}},
+			},
+			cpu: 2, memory: 513, disk: 1,
+		},
+		{
+			name: "request only and fractional sizes",
+			containers: []corev1.Container{{Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:              resource.MustParse("1100m"),
+					corev1.ResourceMemory:           resource.MustParse("512.25Mi"),
+					corev1.ResourceEphemeralStorage: resource.MustParse("1"),
+				},
+			}}},
+			cpu: 2, memory: 513, disk: 1,
+		},
+		{
+			name:       "no declarations",
+			containers: []corev1.Container{{}},
+			cpu:        1, memory: 128,
+		},
+		{
+			name: "limit only below minimum",
+			containers: []corev1.Container{{Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("300m"), corev1.ResourceMemory: resource.MustParse("64Mi")},
+			}}},
+			cpu: 1, memory: 128,
+		},
+		{
+			name: "round each native amount up to millicores and bytes before summing",
+			containers: []corev1.Container{
+				{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("1725200u"),
+					corev1.ResourceMemory: resource.MustParse("512.1Mi"),
+				}}},
+				{Name: "worker", Image: "busybox", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("108900u"),
+					corev1.ResourceMemory: resource.MustParse("512.9Mi"),
+				}}},
+				{Name: "helper", Image: "busybox", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("165900u"),
+				}}},
+			},
+			// 1726 + 109 + 166 = 2001m. The two memory amounts sum to 1025 MiB plus one byte.
+			cpu: 3, memory: 1026,
+		},
+		{
+			name: "native conversion and multi-unit totals exceeding int64",
+			containers: []corev1.Container{
+				{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceCPU:              resource.MustParse("10P"),
+					corev1.ResourceEphemeralStorage: resource.MustParse("4Ei"),
+				}}},
+				{Name: "worker", Image: "busybox", Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("4Ei")},
+				}},
+			},
+			cpu: math.MaxInt32, memory: 128, disk: math.MaxInt32,
+		},
+		{
+			name: "int32 ceiling",
+			containers: []corev1.Container{{Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10000000000"), corev1.ResourceMemory: resource.MustParse("2Pi")},
+			}}},
+			cpu: math.MaxInt32, memory: math.MaxInt32,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			sc, c := setupTemplateAPI(t)
-			newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100, tt.mutate)
-			defer CreateSandboxPool(t, sc, "legacy-pool", 0)()
-			newCatalogFixture(t, c, "sandbox-system", "valid", "st-11111111111111111111", v1alpha1.SandboxTemplatePhaseReady, 200, nil)
+			newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100, func(v *v1alpha1.SandboxTemplate) {
+				business := v.Spec.Template.Spec.Containers[0]
+				business.Resources = tt.containers[0].Resources
+				v.Spec.Template.Spec.Containers = append([]corev1.Container{business}, tt.containers[1:]...)
+			})
+			check := func(cpu, memory, disk int) {
+				t.Helper()
+				assert.Equal(t, tt.cpu, cpu)
+				assert.Equal(t, tt.memory, memory)
+				assert.Equal(t, tt.disk, disk)
+			}
 			for _, v2 := range []bool{false, true} {
 				resp, err := sc.listTemplates(NewRequest(t, nil, nil, nil, adminTestUser()), v2)
 				require.Nil(t, err)
-				require.Len(t, resp.Body, 2)
-				assert.ElementsMatch(t, []string{"legacy-pool", "valid"}, []string{resp.Body[0].TemplateID, resp.Body[1].TemplateID})
+				require.Len(t, resp.Body, 1)
+				info := resp.Body[0]
+				check(info.CPUCount, info.MemoryMB, info.DiskSizeMB)
 			}
-			_, err := sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app"}, adminTestUser()))
-			assertTemplateError(t, err, 400)
-			_, err = sc.GetTemplateV2(NewRequest(t, nil, nil, map[string]string{"templateID": "app"}, adminTestUser()))
-			assertTemplateError(t, err, http.StatusBadRequest)
+			detail, err := sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app"}, adminTestUser()))
+			require.Nil(t, err)
+			require.Len(t, detail.Body.Builds, 1)
+			build := detail.Body.Builds[0]
+			check(build.CPUCount, build.MemoryMB, build.DiskSizeMB)
+			v2, err := sc.GetTemplateV2(NewRequest(t, nil, nil, map[string]string{"templateID": "app"}, adminTestUser()))
+			require.Nil(t, err)
+			current := v2.Body.DefaultBuild
+			require.NotNil(t, current)
+			check(current.CPUCount, current.MemoryMB, current.DiskSizeMB)
 			_, err = sc.GetTemplateAlias(NewRequest(t, nil, nil, map[string]string{"alias": "app"}, adminTestUser()))
-			assert.Nil(t, err, "existence does not require a consumable resource projection")
+			assert.Nil(t, err)
 		})
 	}
 }
@@ -245,6 +331,9 @@ func TestTemplateV2DetailAndList(t *testing.T) {
 	newCatalogFixture(t, c, "sandbox-system", "app", newer, v1alpha1.SandboxTemplatePhaseBuilding, 200, nil)
 	newCatalogFixture(t, c, "sandbox-system", "draft", "st-22222222222222222222", v1alpha1.SandboxTemplatePhasePending, 300, nil)
 	newCatalogFixture(t, c, "team-b", "app", "st-33333333333333333333", v1alpha1.SandboxTemplatePhaseReady, 400, nil)
+	newCatalogFixture(t, c, "sandbox-system", "custom", "st-55555555555555555555", v1alpha1.SandboxTemplatePhaseReady, 450, func(v *v1alpha1.SandboxTemplate) {
+		v.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("4")
+	})
 	req := func(id string, query map[string]string) *http.Request {
 		return NewRequest(t, query, nil, map[string]string{"templateID": id}, adminTestUser())
 	}
@@ -275,6 +364,13 @@ func TestTemplateV2DetailAndList(t *testing.T) {
 	assert.Equal(t, older, list.Body[0].BuildID)
 	assert.Equal(t, "building", list.Body[0].BuildStatus)
 	token := list.Headers["X-Next-Token"]
+	require.NotEmpty(t, token)
+	list, err = sc.ListTemplatesV2(req("", map[string]string{"limit": "1", "nextToken": token}))
+	require.Nil(t, err)
+	require.Len(t, list.Body, 1)
+	assert.Equal(t, "custom", list.Body[0].TemplateID)
+	assert.Equal(t, 4, list.Body[0].CPUCount)
+	token = list.Headers["X-Next-Token"]
 	require.NotEmpty(t, token)
 	list, err = sc.ListTemplatesV2(req("", map[string]string{"limit": "1", "nextToken": token}))
 	require.Nil(t, err)

@@ -127,15 +127,15 @@ func TestCloneSandbox_ResolvesTransportAfterWaitReady(t *testing.T) {
 				return preStamp, nil
 			}
 
-			opts, err := ValidateAndInitCloneOptions(infra.CloneSandboxOptions{
+			opts, err := ValidateAndInitCloneOptions(infra.CreateSandboxOptions{
 				User:             "test-user",
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 5 * time.Second,
-				CloneTimeout:     30 * time.Second,
+				CreateTimeout:    30 * time.Second,
 			})
 			require.NoError(t, err)
 
-			cloned, _, err := testInfra.CloneSandbox(t.Context(), opts)
+			cloned, _, err := testInfra.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 
 			if tt.wantErrPart != "" {
 				require.Error(t, err, "resolution must run after the refresh and reject the unusable stamp")
@@ -144,7 +144,7 @@ func TestCloneSandbox_ResolvesTransportAfterWaitReady(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NotNil(t, cloned)
-			assert.Empty(t, cloned.(*Sandbox).Annotations[v1alpha1.AnnotationRuntimeTLSPort])
+			assert.Empty(t, cloned.Annotations[v1alpha1.AnnotationRuntimeTLSPort])
 		})
 	}
 }

@@ -102,7 +102,7 @@ func TestGetNamespaceOfUser(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.namespace, controller.getNamespaceOfUser(tt.user))
+			assert.Equal(t, tt.namespace, controller.getGroupOfUser(tt.user))
 		})
 	}
 }

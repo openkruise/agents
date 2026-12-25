@@ -18,9 +18,12 @@ package proxy
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +42,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxroute/refresh"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
+	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/network"
 )
 
@@ -716,6 +720,35 @@ func TestServer_Process(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServer_ProcessRejectsBuildUpload(t *testing.T) {
+	server := NewServer(config.SandboxManagerOptions{ExtProcMaxConcurrency: 1000})
+	server.SetRequestAdapter(adapters.NewE2BAdapter(8080, ""))
+	route := sandboxroute.Route{
+		Namespace: "ns", Name: "worker", UID: "worker-uid", ResourceVersion: "1",
+		ID: "build", IP: "192.168.1.10", State: sandboxstate.Running,
+		AccessToken: "test-runtime-token", TemplateBuild: true,
+	}
+	require.Equal(t, sandboxroute.EventResultApplied, server.SetRoute(route).Result)
+	headers := []*corev3.HeaderValue{
+		{Key: ":scheme", RawValue: []byte("https")},
+		{Key: ":authority", RawValue: []byte("example.com:8080")},
+		{Key: ":method", RawValue: []byte(http.MethodPut)},
+		{Key: ":path", RawValue: []byte(fmt.Sprintf("%s/%s/%d/files?build-upload=%s", adapters.CustomPrefix, route.ID, utils.RuntimePort, strings.Repeat("a", 64)))},
+		{Key: "x-access-token", RawValue: []byte(route.AccessToken)},
+	}
+	stream := &mockProcessServer{reqs: []*extProcPb.ProcessingRequest{{
+		Request: &extProcPb.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extProcPb.HttpHeaders{Headers: &corev3.HeaderMap{Headers: headers}},
+		},
+	}}}
+	require.NoError(t, server.Process(stream))
+	require.Len(t, stream.resp, 1)
+	response := stream.resp[0].GetImmediateResponse()
+	require.NotNil(t, response)
+	assert.EqualValues(t, http.StatusBadGateway, response.GetStatus().GetCode())
+	assert.Contains(t, string(response.Body), "healthy sandbox build not found")
 }
 
 // TestServer_RunLifecycle binds the fixed route-refresh and ext-proc ports;

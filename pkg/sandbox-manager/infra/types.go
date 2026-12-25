@@ -43,14 +43,90 @@ const (
 	LockTypeSpeculate              = claim.LockTypeSpeculate
 )
 
-// TemplateInfo is the neutral template view used by the management API. It
-// carries business values only; backend objects stay inside the implementation.
-type TemplateInfo struct {
-	Namespace   string
-	Name        string
+type TemplateBuild struct {
+	Group   string
+	Name    string
+	BuildID string
+	// Revision is the opaque identity used for conditional deletion.
+	Revision string
+	State    templatebuild.State
+	// Deliverable reflects the backend's published-build eligibility check.
+	Deliverable bool
+	Message     string
+	// LastTransitionTime is the timestamp of the observed build condition.
+	LastTransitionTime time.Time
+	// Deleting reports that deletion has been requested.
+	Deleting  bool
+	CreatedAt time.Time
+	// FinishedAt is the terminal BuildReady condition transition time;
+	// nil while the Build is unfinished or no transition is recorded.
+	FinishedAt *time.Time
+	Resources  []ResourceUnit
+}
+
+type OpenKruiseTemplateBuildOptions struct {
+	Runtimes            []string
+	AccelerateArtifacts bool
+}
+
+type CreateTemplateBuildOptions struct {
+	Group      string
+	Name       string
+	BuildID    string
+	CPUCount   int64
+	MemoryMB   int64
+	OpenKruise OpenKruiseTemplateBuildOptions
+	// BuildSandboxID identifies the temporary worker when short IDs are enabled.
+	BuildSandboxID string
+}
+
+type GetTemplateBuildOptions struct {
+	Group string
+	// Name, when set, must match the Build's template name.
+	Name    string
+	BuildID string
+}
+
+type SubmitTemplateBuildOptions struct {
+	Group string
+	// Name, when set, must match the Build's template name.
+	Name       string
+	BuildID    string
+	Image      string
+	Steps      []templatebuild.Step
+	OpenKruise OpenKruiseTemplateBuildOptions
+}
+
+// TemplateEntry describes one logical template. Build is the default deliverable
+// version, or the latest version if none are deliverable. LatestBuild tracks
+// the most recent progress and CreatedAt is the oldest visible Build time.
+type TemplateEntry struct {
+	Build       TemplateBuild
+	LatestBuild TemplateBuild
+	CreatedAt   time.Time
+	BuildCount  int
+}
+
+// ResourceUnit describes an independently sized part of a template.
+// Name is optional. Requests and limits may be specified independently.
+type ResourceUnit struct {
+	Name     string
+	Requests ResourceAmounts
+	Limits   ResourceAmounts
+}
+
+// ResourceAmounts holds non-negative template quantities. Zero means unspecified.
+type ResourceAmounts struct {
 	CPUMilli    int64
-	MemoryMB    int64
-	DiskSizeMB  int64
+	MemoryBytes int64
+	DiskBytes   int64
+}
+
+// TemplateInfo describes a template without exposing the backend workload.
+type TemplateInfo struct {
+	Group       string
+	Name        string
+	Resources   []ResourceUnit
 	CreatedAt   time.Time
 	Terminating bool
 }
@@ -106,13 +182,18 @@ type LifecycleOptions struct {
 	WakeOnIngressTraffic bool
 }
 
-// OpenKruiseClaimOptions carries published OpenKruise-specific claim choices.
+// OpenKruiseCreateOptions carries OpenKruise-specific creation choices.
 // Only the OpenKruise implementation reads them.
-type OpenKruiseClaimOptions struct {
+type OpenKruiseCreateOptions struct {
+	// Only checkpoint restores support explicit names.
+	Name          string
+	GenerateName  string
 	InplaceUpdate *InplaceUpdateOptions
 	// CreateOnNoStock creates an instance from the template when no stock is
 	// available. Nil means enabled, matching the published default.
 	CreateOnNoStock *bool
+	// ReturnSandboxIP opts the new instance into returning its IP.
+	ReturnSandboxIP bool
 	// ReserveFailedSandboxFor controls OpenKruise failed-instance handling for
 	// this attempt. Nil adopts the backend default.
 	//   nil                         — backend default
@@ -127,19 +208,14 @@ type OpenKruiseClaimOptions struct {
 	SecurityProfile *SecurityProfileOptions `json:"-"`
 }
 
-// ClaimSandboxOptions is the declarative claim input. It describes goals and
-// constraints only; the backend never passes a candidate to the caller.
-type ClaimSandboxOptions struct {
-	Namespace string
-	// ControlPlaneSource identifies the control plane handling this claim for
-	// operation metrics. The caller that owns the operation sets this value.
+// CreateSandboxOptions describes one creation request. The backend resolves
+// Source within the caller's scope and keeps the selected version private.
+type CreateSandboxOptions struct {
+	Group  string
+	User   string
+	Source string
+	// ControlPlaneSource identifies the caller for operation metrics.
 	ControlPlaneSource string
-	// User specifies the owner of the sandbox. Required.
-	User string
-	// Template specifies the template name to claim from. Required.
-	Template string
-	// TemplateBuild cold-starts a resolved static Build instead of using a pool.
-	TemplateBuild *TemplateBuild `json:"-"`
 	// Admission optionally reserves quota before persistence.
 	Admission *SandboxAdmission `json:"-"`
 	// Metadata carries user-visible key/value data propagated to the instance.
@@ -148,11 +224,9 @@ type ClaimSandboxOptions struct {
 	// are rejected by the implementation.
 	Metadata map[string]string     `json:"-"`
 	Network  *SandboxNetworkConfig `json:"-"`
-	// ReturnSandboxIP asks the backend to record that the caller wants the new instance's IP.
-	ReturnSandboxIP bool
 	// Lifecycle carries timeout, retention and wake policy for this request.
 	Lifecycle LifecycleOptions
-	// InitRuntime initializes the agent runtime. Nil skips initialization.
+	// InitRuntime initializes the agent runtime. Nil skips initialization for templates. User snapshots restore their own settings.
 	InitRuntime *InitRuntimeOptions `json:"-"`
 	// AccessToken is persisted even when runtime initialization is skipped.
 	AccessToken string `json:"-"`
@@ -160,140 +234,17 @@ type ClaimSandboxOptions struct {
 	MemoryPersistence *bool
 	// Mounts requests volume mounts. Nil means none.
 	Mounts []MountConfig `json:"-"`
-	// ClaimTimeout bounds claim attempts and retries after request preparation.
-	ClaimTimeout time.Duration
+	// CreateTimeout bounds delivery after source resolution.
+	CreateTimeout time.Duration
 	// WaitReadyTimeout bounds the ready wait.
 	WaitReadyTimeout time.Duration
 	// GenerateID supplies a fresh public ID for each persistence attempt.
 	// When nil, the backend determines the final ID.
 	GenerateID func() (string, error) `json:"-"`
 	// OpenKruise carries OpenKruise-specific choices.
-	OpenKruise OpenKruiseClaimOptions
+	OpenKruise OpenKruiseCreateOptions
 	// TrafficAccessTokenValidity is Manager-owned issuance policy.
 	TrafficAccessTokenValidity time.Duration
-}
-
-// OpenKruiseCloneOptions carries published OpenKruise-specific clone choices.
-// Name and GenerateName remain mutually exclusive; only Clone accepts them.
-type OpenKruiseCloneOptions struct {
-	Name         string
-	GenerateName string
-	// ReserveFailedSandboxFor mirrors OpenKruiseClaimOptions.
-	ReserveFailedSandboxFor *time.Duration `json:"reserveFailedSandboxFor"`
-	// Labels mirrors OpenKruiseClaimOptions.Labels.
-	Labels          map[string]string
-	SecurityProfile *SecurityProfileOptions `json:"-"`
-}
-
-// CloneSandboxOptions is the declarative clone input.
-type CloneSandboxOptions struct {
-	Namespace    string
-	User         string
-	CheckPointID string
-	// TemplateBuild restores a captured Build using its resolved Version.
-	TemplateBuild *TemplateBuild `json:"-"`
-	// InitRuntime replaces the runtime initialization recorded by the checkpoint.
-	InitRuntime *InitRuntimeOptions `json:"-"`
-	// AccessToken is the token to persist with explicit runtime initialization.
-	AccessToken string            `json:"-"`
-	Admission   *SandboxAdmission `json:"-"`
-	// ControlPlaneSource identifies the control plane handling this clone.
-	ControlPlaneSource string
-	// Metadata carries user-visible key/value data propagated to the instance.
-	// The implementation maps it onto its own backend storage; callers never
-	// receive a mutable backend object. Protected identity and credential keys
-	// are rejected by the implementation.
-	Metadata map[string]string     `json:"-"`
-	Network  *SandboxNetworkConfig `json:"-"`
-	// ReturnSandboxIP mirrors ClaimSandboxOptions.ReturnSandboxIP.
-	ReturnSandboxIP bool
-	// Lifecycle carries timeout, retention and wake policy for this request.
-	Lifecycle LifecycleOptions
-	// Mounts requests volume mounts. Nil means none.
-	Mounts []MountConfig `json:"-"`
-	// WaitReadyTimeout bounds the ready wait.
-	WaitReadyTimeout time.Duration
-	// CloneTimeout starts after request mount resolution and includes network policy preparation.
-	CloneTimeout time.Duration
-	// MemoryPersistence overrides memory persistence; nil inherits the
-	// checkpoint/template value.
-	MemoryPersistence *bool
-	// GenerateID supplies a fresh public ID for each persistence attempt.
-	// When nil, the backend determines the final ID.
-	GenerateID func() (string, error) `json:"-"`
-	// OpenKruise carries OpenKruise-specific choices.
-	OpenKruise OpenKruiseCloneOptions
-	// TrafficAccessTokenValidity is Manager-owned issuance policy.
-	TrafficAccessTokenValidity time.Duration
-}
-
-// TemplateBuild identifies a resolved build without backend clients or callbacks.
-type TemplateBuild struct {
-	Namespace string
-	// Name is the logical template name shared by independent Builds.
-	Name    string
-	BuildID string
-	// UID distinguishes a Build from a later Build that reuses its ID.
-	UID   string
-	State templatebuild.State
-	// Deliverable reflects the backend's published-build eligibility check.
-	Deliverable bool
-	Message     string
-	// LastTransitionTime is the timestamp of the observed build condition.
-	LastTransitionTime time.Time
-	// CheckpointID restores a captured Build and is empty for a static definition.
-	CheckpointID string
-	// Deleting reports that deletion has been requested.
-	Deleting bool
-	// CreatedAt orders Build projections for catalogs.
-	CreatedAt time.Time
-	// FinishedAt is the terminal BuildReady condition transition time;
-	// nil while the Build is unfinished or no transition is recorded.
-	FinishedAt *time.Time
-	// Resources is the build's declared envelope, projected by catalogs.
-	Resources SandboxResource
-	// ProjectionValid marks a Build whose Version can back a catalog entry.
-	ProjectionValid bool
-}
-
-type CreateTemplateBuildOptions struct {
-	Namespace string
-	Name      string
-	BuildID   string
-	CPUCount  int64
-	MemoryMB  int64
-	Runtimes  []string
-	// BuildSandboxID identifies the temporary worker when short IDs are enabled.
-	BuildSandboxID string
-}
-
-type GetTemplateBuildOptions struct {
-	Namespace string
-	// Name, when set, must match the Build's template name.
-	Name    string
-	BuildID string
-}
-
-type SubmitTemplateBuildOptions struct {
-	Namespace string
-	// Name, when set, must match the Build's template name.
-	Name                string
-	BuildID             string
-	Image               string
-	Runtimes            []string
-	Steps               []templatebuild.Step
-	CaptureFilesystem   bool
-	AccelerateArtifacts bool
-}
-
-// TemplateBuildCandidate carries the ordering and identity of a Build for delivery.
-type TemplateBuildCandidate struct {
-	BuildID     string
-	UID         string
-	CreatedAt   time.Time
-	Deliverable bool
-	// CheckpointID is set for deliverable captured Builds.
-	CheckpointID string
 }
 
 type CreateCheckpointOptions struct {
@@ -301,11 +252,4 @@ type CreateCheckpointOptions struct {
 	TTL                *string       `json:"TTL,omitempty"`
 	PersistentContents []string      `json:"persistentMemory"`
 	WaitSuccessTimeout time.Duration `json:"waitSuccessTimeout"`
-}
-
-// CloneMetrics returns observed creation outcomes, including attempts that
-// failed after creation, and the total request duration.
-type CloneMetrics struct {
-	CreationResults []SandboxCreationResult
-	Total           time.Duration
 }

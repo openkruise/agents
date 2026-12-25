@@ -380,7 +380,7 @@ func (f *sandboxFilter) wakeAndContinue(
 
 	// Wake succeeded — verify the sandbox can receive traffic.
 	route, ok := registry.GetRegistry().Get(sandboxID)
-	if !ok || !route.CanRouteTraffic() {
+	if !ok || route.TemplateBuild || !route.CanRouteTraffic() {
 		log.Warn("Sandbox not ready for traffic after wake")
 		f.sendLocalReplyOnce(502, "healthy sandbox not found: "+sandboxID, "sandbox_not_running")
 		return

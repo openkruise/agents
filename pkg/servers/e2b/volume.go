@@ -53,7 +53,7 @@ func (sc *Controller) CreateVolume(r *http.Request) (web.ApiResponse[*models.Vol
 			Message: "User is empty",
 		}
 	}
-	namespace := sc.getNamespaceOfUser(user)
+	namespace := sc.getGroupOfUser(user)
 	if namespace == "" {
 		namespace = sc.mgrOpts.SystemNamespace
 	}
@@ -247,7 +247,7 @@ func (sc *Controller) ListVolumes(r *http.Request) (web.ApiResponse[[]*models.Vo
 			Message: "User is empty",
 		}
 	}
-	namespace := sc.getNamespaceOfUser(user)
+	namespace := sc.getGroupOfUser(user)
 	if namespace == "" {
 		namespace = sc.mgrOpts.SystemNamespace
 	}
@@ -287,7 +287,7 @@ func (sc *Controller) GetVolume(r *http.Request) (web.ApiResponse[*models.Volume
 			Message: "User is empty",
 		}
 	}
-	namespace := sc.getNamespaceOfUser(user)
+	namespace := sc.getGroupOfUser(user)
 	if namespace == "" {
 		namespace = sc.mgrOpts.SystemNamespace
 	}
@@ -344,7 +344,7 @@ func (sc *Controller) DeleteVolume(r *http.Request) (web.ApiResponse[struct{}], 
 			Message: "User is empty",
 		}
 	}
-	namespace := sc.getNamespaceOfUser(user)
+	namespace := sc.getGroupOfUser(user)
 	if namespace == "" {
 		namespace = sc.mgrOpts.SystemNamespace
 	}

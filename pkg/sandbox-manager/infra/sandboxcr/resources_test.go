@@ -20,74 +20,61 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
 
-func TestTemplateResourceFromSandboxSet(t *testing.T) {
-	claim := func(size string) corev1.PersistentVolumeClaim {
-		pvc := corev1.PersistentVolumeClaim{}
-		pvc.Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)}
-		return pvc
-	}
-
-	tests := []struct {
-		name       string
-		containers []corev1.Container
-		claims     []corev1.PersistentVolumeClaim
-		want       infra.ResourceList
-	}{
-		{
-			name: "cpu limits with memory and ephemeral storage requests exclude PVC capacity",
-			containers: []corev1.Container{
-				{Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:              resource.MustParse("250m"),
-						corev1.ResourceMemory:           resource.MustParse("512Mi"),
-						corev1.ResourceEphemeralStorage: resource.MustParse("4Gi"),
-					},
-					Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
-				}},
-				{Resources: corev1.ResourceRequirements{
-					Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
-				}},
+func TestTemplateResourceUnits(t *testing.T) {
+	i, c := NewTestInfra(t)
+	pod := &corev1.PodTemplateSpec{}
+	pod.Spec.Containers = []corev1.Container{
+		{Name: "app", Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:              resource.MustParse("250m"),
+				corev1.ResourceMemory:           resource.MustParse("256.5Mi"),
+				corev1.ResourceEphemeralStorage: resource.MustParse("4Gi"),
 			},
-			claims: []corev1.PersistentVolumeClaim{claim("1Gi"), {}, claim("2Gi")},
-			want:   infra.ResourceList{CPUMilli: 1500, MemoryMB: 512, DiskSizeMB: 4096},
-		},
-		{
-			name: "cpu request with memory and disk limits",
-			containers: []corev1.Container{{Resources: corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:              resource.MustParse("500m"),
-					corev1.ResourceMemory:           resource.MustParse("256Mi"),
-					corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
-				},
-				Limits: corev1.ResourceList{
-					corev1.ResourceMemory:           resource.MustParse("512Mi"),
-					corev1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
-				},
-			}}},
-			want: infra.ResourceList{CPUMilli: 500, MemoryMB: 512, DiskSizeMB: 2048},
-		},
-		{
-			name:   "nil pod template skips claims",
-			claims: []corev1.PersistentVolumeClaim{claim("1Gi")},
-			want:   infra.ResourceList{},
-		},
+			Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+		}},
+		{Name: "worker", Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
+		}},
 	}
+	check := func(units []infra.ResourceUnit) {
+		t.Helper()
+		require.Len(t, units, 2)
+		app, worker := units[0], units[1]
+		assert.Equal(t, "app", app.Name)
+		assert.Equal(t, int64(250), app.Requests.CPUMilli)
+		assert.Equal(t, int64(513<<19), app.Requests.MemoryBytes)
+		assert.Equal(t, int64(4<<30), app.Requests.DiskBytes, "PVC storage is not local disk")
+		assert.Equal(t, int64(500), app.Limits.CPUMilli)
+		assert.Zero(t, app.Limits.MemoryBytes)
+		assert.Equal(t, "worker", worker.Name)
+		assert.Empty(t, worker.Requests)
+		assert.Equal(t, int64(512<<20), worker.Limits.MemoryBytes)
+	}
+	version := &v1alpha1.SandboxTemplate{}
+	version.Namespace, version.Name = "team-a", "version"
+	version.Spec.Template = pod
+	require.NoError(t, c.Create(t.Context(), version))
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			set := &agentsv1alpha1.SandboxSet{}
-			if tt.containers != nil {
-				set.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: tt.containers}}
-			}
-			set.Spec.VolumeClaimTemplates = tt.claims
-			assert.Equal(t, tt.want, templateResourceFromSandboxSet(set))
-		})
-	}
+	pool := &v1alpha1.SandboxSet{}
+	pool.Namespace, pool.Name = version.Namespace, "pool"
+	pool.Spec.Template = pod
+	pool.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{}}
+	pool.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}
+	check(i.templateInfoOf(t.Context(), pool).Resources)
+
+	pool.Spec.Template = nil
+	pool.Spec.TemplateRef = &v1alpha1.SandboxTemplateRef{Name: version.Name}
+	check(i.templateInfoOf(t.Context(), pool).Resources)
+	pool.Namespace = "team-b"
+	missing := i.templateInfoOf(t.Context(), pool)
+	assert.Equal(t, "pool", missing.Name)
+	assert.Empty(t, missing.Resources, "never read a workload from another group")
 }

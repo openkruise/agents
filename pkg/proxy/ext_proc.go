@@ -80,7 +80,7 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) error {
 			resp = s.handleRequestHeaders(h, log)
 
 		default:
-			log.Info("Unknown Request type", "type", v)
+			log.Info("Unknown Request type", "type", fmt.Sprintf("%T", v))
 
 		}
 
@@ -103,7 +103,7 @@ func (s *Server) handleRequestHeaders(requestHeaders *extProcPb.ProcessingReques
 	scheme, authority, path := parsed.Scheme, parsed.Authority, parsed.Path
 
 	log = log.WithValues("requestID", headers["x-request-id"])
-	log.Info("envoy ext processor parsed request", "scheme", scheme, "authority", authority, "path", path, "port", parsed.Port, "headers", headers)
+	log.Info("envoy ext processor parsed request", "scheme", scheme, "authority", authority, "path", path, "port", parsed.Port)
 	if !s.adapter.IsSandboxRequest(authority, path, parsed.Port) {
 		return s.logAndCreateDstResponse(requestHeaders.RequestHeaders, map[string]string{
 			OrigDstHeader: s.LBEntry,
@@ -120,16 +120,16 @@ func (s *Server) handleRequestHeaders(requestHeaders *extProcPb.ProcessingReques
 		errorMsg := fmt.Sprintf("invalid sandbox port: %d", sandboxPort)
 		return s.logAndCreateErrorResponse(http.StatusBadRequest, errorMsg, log)
 	}
-	log.Info("request mapped", "sandboxID", sandboxID, "sandboxPort", sandboxPort, "extraHeaders", extraHeaders)
+	log.Info("request mapped", "sandboxID", sandboxID, "sandboxPort", sandboxPort)
 
 	errorMsg := fmt.Sprintf("healthy sandbox %s not found", sandboxID)
 	route, ok := s.LoadRoute(sandboxID)
-	if !ok {
+	if !ok || route.TemplateBuild {
 		log.Info("route not found", "sandboxID", sandboxID)
 		return s.logAndCreateErrorResponse(http.StatusBadGateway, errorMsg, log)
 	}
 	if !route.CanRouteTraffic() {
-		log.Info("sandbox is not ready for traffic", "sandboxID", sandboxID, "route", route)
+		log.Info("sandbox is not ready for traffic", "sandboxID", sandboxID, "state", route.State)
 		return s.logAndCreateErrorResponse(http.StatusBadGateway, errorMsg, log)
 	}
 	if extraHeaders == nil {
@@ -145,7 +145,6 @@ func (s *Server) handleRequestHeaders(requestHeaders *extProcPb.ProcessingReques
 
 func (s *Server) logAndCreateDstResponse(requestHeaders *extProcPb.HttpHeaders,
 	extraHeaders map[string]string, log logr.Logger) *extProcPb.ProcessingResponse {
-	log.Info("will modify request headers", "headers", extraHeaders)
 	setHeaders := make([]*configPb.HeaderValueOption, 0, len(extraHeaders))
 	for k, v := range extraHeaders {
 		setHeaders = append(setHeaders, &configPb.HeaderValueOption{
@@ -209,7 +208,7 @@ func headerModifiers(key string, in *extProcPb.HttpHeaders, log logr.Logger) []*
 	if value != "" {
 		unmarshalled := map[string]string{}
 		if err := json.Unmarshal([]byte(value), &unmarshalled); err != nil {
-			log.Error(err, "failed to unmarshall header-modifier", "value", value)
+			log.Error(err, "failed to unmarshall header-modifier")
 			return modifiers
 		}
 		for k, v := range unmarshalled {

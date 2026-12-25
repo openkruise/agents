@@ -33,7 +33,6 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/pausedretention"
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
-	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
@@ -49,11 +48,6 @@ import (
 // unchanged. ~100 years is indistinguishable from unlimited for any real
 // request and stays well within time.Duration's int64 range (max ~292 years).
 const noServerTimeout = 100 * 365 * 24 * time.Hour
-
-const (
-	createSourceTemplate   = "template"
-	createSourceCheckpoint = "checkpoint"
-)
 
 // mapInfraErrorToApiError converts an infra-layer error to an ApiError with the
 // appropriate HTTP status code based on managererrors.ErrorCode.
@@ -76,6 +70,18 @@ func mapInfraErrorToApiError(err error) *web.ApiError {
 }
 
 func mapSandboxCreateError(err error) *web.ApiError {
+	switch {
+	case errors.Is(err, managererrors.ErrSourceNotFound):
+		return badRequest("Template or Checkpoint not found")
+	case errors.Is(err, managererrors.ErrTemplateLookup):
+		return &web.ApiError{Code: http.StatusInternalServerError, Message: "Failed to check template"}
+	case errors.Is(err, managererrors.ErrCheckpointLookup):
+		return &web.ApiError{Code: http.StatusInternalServerError, Message: "Failed to check checkpoint"}
+	case errors.Is(err, managererrors.ErrUnsupportedName):
+		return badRequest("sandbox-name and sandbox-generate-name are only supported for clone")
+	case errors.Is(err, managererrors.ErrUnsupportedInplaceUpdate):
+		return badRequest("InplaceUpdate is not supported for clone")
+	}
 	apiErr := mapInfraErrorToApiError(err)
 	var installErr *managererrors.SandboxNetworkInstallError
 	if errors.As(err, &installErr) {
@@ -116,131 +122,26 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	if apiErr != nil {
 		return web.ApiResponse[*models.Sandbox]{}, apiErr
 	}
-	templateID := request.TemplateID
-	source, build, apiErr := sc.resolveCreateSource(ctx, user, templateID)
-	if apiErr != nil {
-		return web.ApiResponse[*models.Sandbox]{}, apiErr
-	}
-	switch source {
-	case createSourceTemplate:
-		log.Info("creating sandbox with claim", "templateID", templateID)
-		return sc.createSandboxWithClaim(ctx, request, user, domain, build)
-	case createSourceCheckpoint:
-		log.Info("creating sandbox with clone", "templateID", templateID)
-		return sc.createSandboxWithClone(ctx, request, user, domain, build)
-	}
-	return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
-		Code:    http.StatusBadRequest,
-		Message: "Template or Checkpoint not found",
-	}
-}
-
-func (sc *Controller) resolveCreateSource(ctx context.Context, user *models.CreatedTeamAPIKey, templateID string) (string, *infra.TemplateBuild, *web.ApiError) {
-	if err := ctx.Err(); err != nil {
-		return "", nil, &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
-	}
-	namespace := sc.getNamespaceOfUser(user)
-	log := klog.FromContext(ctx)
-	log.Info("create sandbox request received", "templateID", templateID, "namespace", namespace)
-	build, err := sc.manager.ResolveTemplateBuild(ctx, sc.templateNamespace(user), strings.TrimSuffix(templateID, ":default"))
-	if err != nil {
-		return "", nil, mapInfraErrorToApiError(err)
-	}
-	if build == nil {
-		source, apiErr := sc.resolveLegacyCreateSource(ctx, namespace, templateID)
-		return source, nil, apiErr
-	}
-	log.Info("resolved template build for sandbox creation", "namespace", build.Namespace, "template", build.Name, "buildID", build.BuildID, "captured", build.CheckpointID != "")
-	if build.CheckpointID != "" {
-		return createSourceCheckpoint, build, nil
-	}
-	return createSourceTemplate, build, nil
-}
-
-func (sc *Controller) resolveLegacyCreateSource(ctx context.Context, namespace, templateID string) (string, *web.ApiError) {
-	lookupCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	// Leave room for the final probe after the cache's five-second visibility window.
-	timer := time.NewTimer(6 * time.Second)
-	defer timer.Stop()
-	type lookupResult struct {
-		kind  string
-		found bool
-		err   error
-	}
-	// Each lookup sends once, even when the request has already returned.
-	results := make(chan lookupResult, 2)
-	go func() {
-		found, err := sc.manager.HasTemplate(lookupCtx, infra.HasTemplateOptions{Namespace: namespace, Name: templateID})
-		results <- lookupResult{kind: createSourceTemplate, found: found, err: err}
-	}()
-	go func() {
-		found, err := sc.manager.HasCheckpoint(lookupCtx, infra.HasCheckpointOptions{Namespace: namespace, CheckpointID: templateID})
-		results <- lookupResult{kind: createSourceCheckpoint, found: found, err: err}
-	}()
-	var lookupErr *web.ApiError
-	for remaining := 2; remaining > 0; remaining-- {
-		select {
-		case result := <-results:
-			if err := ctx.Err(); err != nil {
-				return "", &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
-			}
-			if result.err == nil && result.found {
-				return result.kind, nil
-			}
-			if result.err != nil {
-				klog.FromContext(ctx).Error(result.err, "failed to check create source", "source", result.kind, "templateID", templateID)
-				if lookupErr == nil {
-					lookupErr = &web.ApiError{Code: http.StatusInternalServerError, Message: "Failed to check " + result.kind}
-				}
-			}
-		case <-ctx.Done():
-			return "", &web.ApiError{Code: http.StatusInternalServerError, Message: ctx.Err().Error()}
-		case <-timer.C:
-			if err := ctx.Err(); err != nil {
-				return "", &web.ApiError{Code: http.StatusInternalServerError, Message: err.Error()}
-			}
-			// The deadline bounds the API's wait. Either Infra lookup may still
-			// be running. With no observed read error, an unresolved source
-			// maps to the API's 400 not-found response.
-			return "", lookupErr
-		}
-	}
-	return "", lookupErr
-}
-
-func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models.NewSandboxRequest, user *models.CreatedTeamAPIKey, domain string, build *infra.TemplateBuild) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
-	if request.Extensions.Name != "" || request.Extensions.GenerateName != "" {
-		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
-			Code:    http.StatusBadRequest,
-			Message: "sandbox-name and sandbox-generate-name are only supported for clone",
-		}
-	}
-	log := klog.FromContext(ctx)
-	claimStart := time.Now()
-
-	infraOpts := infra.ClaimSandboxOptions{
-		Namespace:         sc.getNamespaceOfUser(user),
-		Template:          request.TemplateID,
+	start := time.Now()
+	infraOpts := infra.CreateSandboxOptions{
+		Group:             sc.getGroupOfUser(user),
+		Source:            strings.TrimSuffix(request.TemplateID, ":default"),
 		User:              user.ID.String(),
-		AccessToken:       config.NewDefaultAccessToken(),
-		ClaimTimeout:      resolveServerTimeout(request.Extensions.TimeoutSeconds),
+		CreateTimeout:     resolveServerTimeout(request.Extensions.TimeoutSeconds),
 		MemoryPersistence: request.AutoPauseMemory,
 		Metadata:          request.Metadata,
 		Network:           buildCreateNetworkOptions(request),
-		ReturnSandboxIP:   request.Extensions.ReturnPodIP,
 		Lifecycle:         buildLifecycleOptions(request),
 		Mounts:            buildMountOptions(request),
-		OpenKruise: infra.OpenKruiseClaimOptions{
+		OpenKruise: infra.OpenKruiseCreateOptions{
+			Name:                    request.Extensions.Name,
+			GenerateName:            request.Extensions.GenerateName,
+			ReturnSandboxIP:         request.Extensions.ReturnPodIP,
 			CreateOnNoStock:         request.Extensions.CreateOnNoStock,
 			ReserveFailedSandboxFor: request.Extensions.ReserveFailedSandboxFor,
 			Labels:                  request.Extensions.Labels,
 			SecurityProfile:         buildSecurityProfileOptions(request),
 		},
-		TemplateBuild: build,
-	}
-	if build != nil {
-		infraOpts.Namespace = build.Namespace
 	}
 
 	if !request.Extensions.SkipInitRuntime {
@@ -258,83 +159,22 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 
 	infraOpts.WaitReadyTimeout = resolveServerTimeout(request.Extensions.WaitReadySeconds)
 
-	opts := sandboxmanager.ClaimSandboxOptions{
+	opts := sandboxmanager.CreateSandboxOptions{
 		Infra: infraOpts,
 		Quota: user.QuotaSpec.DeepCopy(),
 	}
 
-	sbx, err := sc.manager.ClaimSandbox(ctx, opts)
+	sbx, err := sc.manager.CreateSandbox(ctx, opts)
 	if err != nil {
 		log.Error(err, "sandbox creation failed")
 		return web.ApiResponse[*models.Sandbox]{}, mapSandboxCreateError(err)
 	}
 	log.Info("sandbox created", "id", sbx.GetSandboxID(), "group", sbx.GetGroup(), "name", sbx.GetName(),
-		"totalCost", time.Since(claimStart))
+		"totalCost", time.Since(start))
 
 	return web.ApiResponse[*models.Sandbox]{
 		Code: http.StatusCreated,
 		Body: sc.convertToE2BSandbox(sbx.Info(), sbx.Credentials(), domain),
-	}, nil
-}
-
-func (sc *Controller) createSandboxWithClone(ctx context.Context, request models.NewSandboxRequest, user *models.CreatedTeamAPIKey, domain string, build *infra.TemplateBuild) (web.ApiResponse[*models.Sandbox], *web.ApiError) {
-	log := klog.FromContext(ctx)
-	start := time.Now()
-
-	if request.Extensions.InplaceUpdate.Image != "" || request.Extensions.InplaceUpdate.Resources != nil {
-		return web.ApiResponse[*models.Sandbox]{}, &web.ApiError{
-			Code:    http.StatusBadRequest,
-			Message: "InplaceUpdate is not supported for clone",
-		}
-	}
-
-	infraOpts := infra.CloneSandboxOptions{
-		Namespace:         sc.getNamespaceOfUser(user),
-		User:              user.ID.String(),
-		CheckPointID:      request.TemplateID,
-		TemplateBuild:     build,
-		CloneTimeout:      resolveServerTimeout(request.Extensions.TimeoutSeconds),
-		MemoryPersistence: request.AutoPauseMemory,
-		Metadata:          request.Metadata,
-		Network:           buildCreateNetworkOptions(request),
-		ReturnSandboxIP:   request.Extensions.ReturnPodIP,
-		Lifecycle:         buildLifecycleOptions(request),
-		Mounts:            buildMountOptions(request),
-		OpenKruise: infra.OpenKruiseCloneOptions{
-			Name:                    request.Extensions.Name,
-			GenerateName:            request.Extensions.GenerateName,
-			ReserveFailedSandboxFor: request.Extensions.ReserveFailedSandboxFor,
-			Labels:                  request.Extensions.Labels,
-			SecurityProfile:         buildSecurityProfileOptions(request),
-		},
-	}
-	infraOpts.WaitReadyTimeout = resolveServerTimeout(request.Extensions.WaitReadySeconds)
-
-	if build != nil {
-		infraOpts.Namespace = build.Namespace
-		infraOpts.CheckPointID = build.CheckpointID
-		if !request.Extensions.SkipInitRuntime {
-			infraOpts.InitRuntime = &infra.InitRuntimeOptions{EnvVars: request.EnvVars}
-			infraOpts.AccessToken = config.NewDefaultAccessToken()
-		}
-	}
-	opts := sandboxmanager.CloneSandboxOptions{
-		Infra: infraOpts,
-		Quota: user.QuotaSpec.DeepCopy(),
-	}
-
-	sbx, err := sc.manager.CloneSandbox(ctx, opts)
-	if err != nil {
-		log.Error(err, "sandbox clone failed")
-		return web.ApiResponse[*models.Sandbox]{}, mapSandboxCreateError(err)
-	}
-	log.Info("sandbox cloned", "id", sbx.GetSandboxID(), "group", sbx.GetGroup(), "name", sbx.GetName(),
-		"totalCost", time.Since(start))
-	info := sbx.Info()
-
-	return web.ApiResponse[*models.Sandbox]{
-		Code: http.StatusCreated,
-		Body: sc.convertToE2BSandbox(info, sbx.Credentials(), domain),
 	}, nil
 }
 
@@ -519,7 +359,7 @@ func (sc *Controller) mergeVolumeMounts(ctx context.Context, request *models.New
 		return nil
 	}
 	log := klog.FromContext(ctx)
-	namespace := sc.getNamespaceOfUser(user)
+	namespace := sc.getGroupOfUser(user)
 	if namespace == "" {
 		namespace = sc.mgrOpts.SystemNamespace
 	}

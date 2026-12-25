@@ -34,7 +34,7 @@ import (
 
 // claimOptions resolves request-scoped inputs once. Only the native engine
 // sees the modifier, which runs on each hot or cold candidate before binding.
-func (i *Infra) claimOptions(ctx context.Context, opts infra.ClaimSandboxOptions) (claim.Options, error) {
+func (i *Infra) claimOptions(ctx context.Context, opts infra.CreateSandboxOptions) (claim.Options, error) {
 	if err := validateLifecycleTimeout(opts.Lifecycle.RelativeTimeout); err != nil {
 		return claim.Options{}, err
 	}
@@ -59,9 +59,9 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.ClaimSandboxOptions
 	native, err := claim.ValidateAndInitClaimOptions(claim.Options{
 		RuntimeTLSBundle:           i.RuntimeTLSBundle,
 		CSIMount:                   mounts.options,
-		Namespace:                  opts.Namespace,
+		Namespace:                  opts.Group,
 		User:                       opts.User,
-		Template:                   opts.Template,
+		Template:                   opts.Source,
 		ControlPlaneSource:         opts.ControlPlaneSource,
 		Admission:                  opts.Admission,
 		ReserveFailedSandboxFor:    opts.OpenKruise.ReserveFailedSandboxFor,
@@ -69,7 +69,7 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.ClaimSandboxOptions
 		InitRuntime:                initRuntime,
 		AccessToken:                opts.AccessToken,
 		MemoryPersistence:          opts.MemoryPersistence,
-		ClaimTimeout:               opts.ClaimTimeout,
+		ClaimTimeout:               opts.CreateTimeout,
 		WaitReadyTimeout:           opts.WaitReadyTimeout,
 		CreateOnNoStock:            ptr.Deref(opts.OpenKruise.CreateOnNoStock, true),
 		TrafficAccessTokenValidity: opts.TrafficAccessTokenValidity,
@@ -84,7 +84,7 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.ClaimSandboxOptions
 	inputs := createInputs{
 		metadata:        opts.Metadata,
 		labels:          opts.OpenKruise.Labels,
-		returnSandboxIP: opts.ReturnSandboxIP,
+		returnSandboxIP: opts.OpenKruise.ReturnSandboxIP,
 		lifecycle:       opts.Lifecycle,
 		generateID:      opts.GenerateID,
 	}
@@ -139,7 +139,7 @@ var DefaultCreateSandbox = claim.CreateSandbox
 
 // waitForSandboxReady delegates to the neutral engine and copies the refreshed
 // CR back onto the sandboxcr wrapper so subsequent clone steps observe the
-// ready pod's capabilities (see the transport-resolution ordering in CloneSandbox).
+// ready pod's capabilities (see the transport-resolution ordering in tryCloneSandbox).
 func waitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout time.Duration, cache infracache.Provider, observeCreation bool) (time.Duration, *infra.SandboxCreationResult, error) {
 	view := claim.NewSandbox(sbx.Sandbox, sbx.Cache)
 	cost, creation, err := claim.WaitForSandboxReady(ctx, view, waitReadyTimeout, cache, observeCreation)

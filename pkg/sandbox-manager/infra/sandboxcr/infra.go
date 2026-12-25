@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/time/rate"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,6 +44,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 
 	"github.com/openkruise/agents/pkg/utils/expectations"
@@ -68,12 +71,16 @@ type InfraBuilder struct {
 var _ infra.Builder = (*InfraBuilder)(nil)
 
 func NewInfraBuilder(opts config.SandboxManagerOptions) *InfraBuilder {
+	if opts.EnableDeprecatedResponseMetrics {
+		enableLegacyClaimMetrics()
+	}
 	return &InfraBuilder{
 		instance: &Infra{
 			networkPolicyAnnotations: opts.NetworkPolicyAnnotations,
 			StorageRegistry:          storages.NewStorageProvider(),
 			claimLockChannel:         make(chan struct{}, opts.MaxClaimWorkers),
 			createLimiter:            rate.NewLimiter(rate.Limit(opts.MaxCreateQPS), opts.MaxCreateQPS),
+			systemNamespace:          opts.SystemNamespace,
 			sandboxNamespace:         opts.SandboxNamespace,
 			sandboxLabelSelector:     opts.SandboxLabelSelector,
 		},
@@ -128,6 +135,7 @@ type Infra struct {
 	createLimiter    *rate.Limiter
 
 	// Cache scope that Manager-created template Build resources must match.
+	systemNamespace      string
 	sandboxNamespace     string
 	sandboxLabelSelector string
 }
@@ -141,7 +149,7 @@ func (i *Infra) Stop(ctx context.Context) {
 }
 
 // createRetryBackoff returns the bounded, context-aware exponential backoff
-// shared by the ClaimSandbox and CloneSandbox create-retry loops. The step
+// shared by the claim and clone retry loops. The step
 // count caps how many sandbox creations a single operation may trigger.
 func createRetryBackoff() wait.Backoff {
 	return wait.Backoff{
@@ -153,11 +161,18 @@ func createRetryBackoff() wait.Backoff {
 	}
 }
 
-func (i *Infra) ClaimSandbox(ctx context.Context, request infra.ClaimSandboxOptions) (infra.Sandbox, infra.ClaimMetrics, error) {
+func (i *Infra) claimSandbox(ctx context.Context, request createOptions) (*Sandbox, claim.Metrics, error) {
 	log := klog.FromContext(ctx)
-	metrics := infra.ClaimMetrics{}
+	metrics := claim.Metrics{}
+	defer func() {
+		trace.SpanFromContext(ctx).SetAttributes(
+			attribute.String(tracing.AttrClaimLockType, string(metrics.LockType)),
+			attribute.Int(tracing.AttrClaimRetries, metrics.Retries),
+			attribute.Float64(tracing.AttrClaimDuration, metrics.Total.Seconds()),
+		)
+	}()
 
-	opts, err := i.claimOptions(ctx, request)
+	opts, err := i.claimOptions(ctx, request.CreateSandboxOptions)
 	if err != nil {
 		log.Error(err, "invalid claim options")
 		// Convert at the Infra boundary so a typed *claim.Error (e.g. resize
@@ -165,10 +180,9 @@ func (i *Infra) ClaimSandbox(ctx context.Context, request infra.ClaimSandboxOpti
 		// than escaping unclassified and being re-wrapped as Internal upstream.
 		return nil, metrics, buildClaimError(err, nil, nil)
 	}
-	if request.TemplateBuild != nil {
-		build, source := *request.TemplateBuild, opts.ControlPlaneSource
+	if request.build != nil {
 		opts.PrepareNewSandbox = func(ctx context.Context) (*claim.Sandbox, error) {
-			return newSandboxFromTemplateBuild(ctx, &build, source, i.Cache)
+			return newSandboxFromTemplateBuild(ctx, request.build, i.Cache)
 		}
 	}
 
@@ -265,35 +279,36 @@ func buildClaimError(err error, lastError error, failures []infra.PickSandboxFai
 	return managererrors.WrapError(managererrors.ErrorInternal, err, "%s", base)
 }
 
-func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions) (infra.Sandbox, infra.CloneMetrics, error) {
+func (i *Infra) cloneSandbox(ctx context.Context, opts createOptions) (*Sandbox, CloneAttemptMetrics, error) {
 	log := klog.FromContext(ctx)
 	metrics := CloneAttemptMetrics{}
-	opts, err := ValidateAndInitCloneOptions(opts)
+	var err error
+	opts.CreateSandboxOptions, err = ValidateAndInitCloneOptions(opts.CreateSandboxOptions)
 	if err != nil {
 		log.Error(err, "invalid clone options")
-		return nil, metrics.Summary(), err
+		return nil, metrics, err
 	}
-	log.V(logs.DebugLogLevel).Info("starting clone", "namespace", opts.Namespace, "checkpointID", opts.CheckPointID)
+	log.V(logs.DebugLogLevel).Info("starting clone", "namespace", opts.Group, "checkpointID", opts.Source)
 	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts)
 	if err != nil {
-		return nil, metrics.Summary(), err
+		return nil, metrics, err
 	}
 
-	cloneCtx, cancel := context.WithTimeout(ctx, opts.CloneTimeout)
+	cloneCtx, cancel := context.WithTimeout(ctx, opts.CreateTimeout)
 	defer cancel()
 
 	network, err := i.prepareNetworkPolicy(opts.Network, opts.OpenKruise.SecurityProfile)
 	if err != nil {
-		return nil, metrics.Summary(), err
+		return nil, metrics, err
 	}
 
 	metrics.Retries = -1 // starts from 0
-	var clonedSandbox infra.Sandbox
-	// Bounded, context-aware create retry (see ClaimSandbox for the rationale).
+	var clonedSandbox *Sandbox
+	// Bounded, context-aware create retry (see claimSandbox for the rationale).
 	var lastErr error
 	waitErr := wait.ExponentialBackoffWithContext(cloneCtx, createRetryBackoff(), func(context.Context) (bool, error) {
 		metrics.Retries++
-		cloned, tryMetrics, cloneErr := i.cloneSandbox(cloneCtx, opts, mounts, network)
+		cloned, tryMetrics, cloneErr := i.tryCloneSandbox(cloneCtx, opts, mounts, network)
 		metrics.Merge(tryMetrics)
 		if cloneErr == nil {
 			clonedSandbox = cloned
@@ -318,10 +333,10 @@ func (i *Infra) CloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 			finalErr = lastErr
 		}
 		log.Error(finalErr, "failed to clone sandbox", "metrics", metrics.String())
-		return nil, metrics.Summary(), buildCloneError(finalErr)
+		return nil, metrics, buildCloneError(finalErr)
 	}
 	log.Info("sandbox cloned", "sandbox", klog.KRef(clonedSandbox.GetGroup(), clonedSandbox.GetName()), "metrics", metrics.String())
-	return clonedSandbox, metrics.Summary(), nil
+	return clonedSandbox, metrics, nil
 }
 
 // buildCloneError keeps an already-classified manager error (so its
@@ -416,7 +431,7 @@ func (i *Infra) ListTemplates(ctx context.Context, namespace string) ([]infra.Te
 	}
 	out := make([]infra.TemplateInfo, 0, len(sandboxSets))
 	for _, sandboxSet := range sandboxSets {
-		out = append(out, templateInfoOf(sandboxSet))
+		out = append(out, i.templateInfoOf(ctx, sandboxSet))
 	}
 	return out, nil
 }
@@ -432,17 +447,25 @@ func (i *Infra) GetTemplate(ctx context.Context, namespace, name string) (infra.
 		}
 		return infra.TemplateInfo{}, managererrors.WrapError(managererrors.ErrorInternal, err, "failed to get template %s: %v", name, err)
 	}
-	return templateInfoOf(template), nil
+	return i.templateInfoOf(ctx, template), nil
 }
 
-func templateInfoOf(tmpl *v1alpha1.SandboxSet) infra.TemplateInfo {
-	resource := templateResourceFromSandboxSet(tmpl)
+func (i *Infra) templateInfoOf(ctx context.Context, tmpl *v1alpha1.SandboxSet) infra.TemplateInfo {
+	template := tmpl.Spec.Template
+	if ref := tmpl.Spec.TemplateRef; template == nil && ref != nil {
+		// A missing workload does not remove the pool from the catalog.
+		key := client.ObjectKey{Namespace: tmpl.Namespace, Name: ref.Name}
+		var version v1alpha1.SandboxTemplate
+		if err := i.Cache.GetClient().Get(ctx, key, &version); err != nil {
+			klog.FromContext(ctx).V(2).Info("template resources unavailable", "template", key, "err", err)
+		} else {
+			template = version.Spec.Template
+		}
+	}
 	return infra.TemplateInfo{
-		Namespace:   tmpl.Namespace,
+		Group:       tmpl.Namespace,
 		Name:        tmpl.Name,
-		CPUMilli:    resource.CPUMilli,
-		MemoryMB:    resource.MemoryMB,
-		DiskSizeMB:  resource.DiskSizeMB,
+		Resources:   templateResources(template),
 		CreatedAt:   tmpl.CreationTimestamp.Time,
 		Terminating: !tmpl.DeletionTimestamp.IsZero(),
 	}
@@ -585,7 +608,7 @@ func (l *claimedSandboxLookup) observeRoute(reader sandboxroute.Reader, sandboxI
 		return l.hasRoute
 	}
 	route, ok := reader.LoadRoute(sandboxID)
-	if !ok {
+	if !ok || (l.sandbox == nil && route.TemplateBuild) {
 		return l.hasRoute
 	}
 	if !l.hasRoute || expectations.IsResourceVersionStrictlyNewer(l.routeResourceVersion, route.ResourceVersion) {
