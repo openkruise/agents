@@ -32,11 +32,6 @@ var cronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month 
 // ReasonNoCronTriggered is the reason returned when no cron policy has triggered.
 const ReasonNoCronTriggered = "no cron policy has triggered yet"
 
-// maxCronScanIterations caps the number of schedule evaluations in
-// findTriggerSince, preventing an unbounded scan when a very old baseline
-// is combined with a high-frequency schedule.
-const maxCronScanIterations = 1000
-
 // cronPolicyResult holds the evaluation result of a single cron policy.
 type cronPolicyResult struct {
 	name           string
@@ -137,28 +132,36 @@ func evaluateCronPolicies(
 // findTriggerSince finds the most recent time the schedule fired in the window (since, now].
 // Returns zero time if no trigger occurred in that window.
 //
+// For schedules that fire at least once every five years (the search limit of
+// robfig/cron's Next), schedule.Next(t) never decreases as t grows, so the
+// latest trigger is found by a binary search for the last point whose next
+// trigger is not after now.
+// This takes about 40 schedule evaluations however old since is, so a stale
+// baseline (for example after a long controller outage) yields the latest
+// trigger, not one from early in the gap.
+//
 // Defensive limits:
-//   - A zero 'next' from the schedule means it can never fire (e.g. Feb 31) — stop.
-//   - The scan is capped at maxCronScanIterations; when the cap is hit, the most
-//     recent trigger found so far is returned (still a valid trigger in the window).
-//   - The context is checked each iteration so cancellation exits promptly.
+//   - A zero 'next' from the schedule means it can never fire (e.g. Feb 31) — no trigger.
+//   - The context is checked each step; cancellation returns zero time so the
+//     caller keeps the previously recorded schedule time.
 func findTriggerSince(ctx context.Context, schedule cron.Schedule, since, now time.Time) time.Time {
-	var lastTrigger time.Time
-	candidate := since
-	for i := 0; i < maxCronScanIterations; i++ {
-		select {
-		case <-ctx.Done():
-			return lastTrigger
-		default:
-		}
-		next := schedule.Next(candidate)
-		if next.IsZero() || next.After(now) {
-			break
-		}
-		lastTrigger = next
-		candidate = next
+	if first := schedule.Next(since); first.IsZero() || first.After(now) {
+		return time.Time{}
 	}
-	return lastTrigger
+	// Invariant: Next(lo) is a trigger in (since, now]; Next(hi) is not.
+	lo, hi := since, now
+	for hi.Sub(lo) > time.Second {
+		if ctx.Err() != nil {
+			return time.Time{}
+		}
+		mid := lo.Add(hi.Sub(lo) / 2) // Sub saturates, so mid stays inside (lo, hi)
+		if next := schedule.Next(mid); next.IsZero() || next.After(now) {
+			hi = mid
+		} else {
+			lo = mid
+		}
+	}
+	return schedule.Next(lo)
 }
 
 // findExistingScheduleTime looks up a policy's last schedule time from existing status.
