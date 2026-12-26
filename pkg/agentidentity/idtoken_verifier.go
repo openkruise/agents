@@ -89,7 +89,7 @@ type verifiedIDToken struct {
 // verify, which is backwards: the token itself says which issuer signed it,
 // in its (unverified) iss claim, and that is what has to pick the one config
 // to check against. Reading iss without verifying the signature first is safe
-// here only because iss then has to match the resolved Status.Issuer of the
+// here only because iss then has to match the resolved Status.JWT.Issuer of the
 // config it picked, and the signature is still checked against that issuer's
 // own JWKS before anything else about the token is trusted - mirroring the
 // same pattern jwtissuer's checkIDTokenMatchesBinding uses to cross-check a
@@ -98,7 +98,7 @@ type verifiedIDToken struct {
 // Every failure wraps one of errIDTokenRejected, errAuthConfigNotReady or
 // errIdentityProviderUnavailable, or is an internal error.
 func verifyIDToken(ctx context.Context, reader client.Reader, keys *jwksCache, namespace string,
-	identity *securityv1alpha1.AgentIdentity, rawIDToken string) (verifiedIDToken, error) {
+	identity *securityv1alpha1.AgentIdentity, rawIDToken string, browser map[string]*browserClient) (verifiedIDToken, error) {
 	token, err := jwt.ParseSigned(rawIDToken, oidc.SignatureAlgorithms)
 	if err != nil {
 		return verifiedIDToken{}, fmt.Errorf("%w: parse ID token: %w", errIDTokenRejected, err)
@@ -113,7 +113,10 @@ func verifyIDToken(ctx context.Context, reader client.Reader, keys *jwksCache, n
 		return verifiedIDToken{}, err
 	}
 
-	key, err := keys.keyFor(ctx, config.Status.JWKSURI, token.Headers[0])
+	if approved := browser[config.Status.JWT.Issuer]; approved != nil {
+		keys = approved.keys
+	}
+	key, err := keys.keyFor(ctx, config.Status.JWT.JWKSURI, token.Headers[0])
 	if err != nil {
 		return verifiedIDToken{}, err
 	}
@@ -127,12 +130,12 @@ func verifyIDToken(ctx context.Context, reader client.Reader, keys *jwksCache, n
 	if claims.Expiry == nil {
 		return verifiedIDToken{}, fmt.Errorf("%w: ID token is missing exp claim", errIDTokenRejected)
 	}
-	if claims.Issuer != config.Status.Issuer {
+	if claims.Issuer != config.Status.JWT.Issuer {
 		// The unverified peek already picked this config by matching iss, so
 		// this only fires if the signed claims disagree with the unverified
 		// ones presented for that peek - a forged or corrupted token.
 		return verifiedIDToken{}, fmt.Errorf("%w: ID token issuer %q does not match verified issuer %q",
-			errIDTokenRejected, claims.Issuer, config.Status.Issuer)
+			errIDTokenRejected, claims.Issuer, config.Status.JWT.Issuer)
 	}
 	if claims.Subject == "" {
 		return verifiedIDToken{}, fmt.Errorf("%w: ID token is missing sub claim", errIDTokenRejected)
@@ -142,7 +145,7 @@ func verifyIDToken(ctx context.Context, reader client.Reader, keys *jwksCache, n
 			errIDTokenRejected, claims.Audience, config.Spec.JWT.AllowedAudience)
 	}
 	if err := claims.ValidateWithLeeway(
-		jwt.Expected{Issuer: config.Status.Issuer, Time: time.Now()}, oidc.DefaultClockSkew); err != nil {
+		jwt.Expected{Issuer: config.Status.JWT.Issuer, Time: time.Now()}, oidc.DefaultClockSkew); err != nil {
 		return verifiedIDToken{}, fmt.Errorf("%w: validate ID token claims: %w", errIDTokenRejected, err)
 	}
 
@@ -169,7 +172,7 @@ func unverifiedIDTokenIssuer(token *jwt.JSONWebToken) (string, error) {
 }
 
 // authConfigForIssuer finds the AgentAuthenticationConfig among identity's
-// AuthenticationRefs whose resolved Status.Issuer matches issuer, and
+// AuthenticationRefs whose resolved Status.JWT.Issuer matches issuer, and
 // confirms it is Ready.
 //
 // A ref naming a config that no longer exists is skipped rather than failing
@@ -187,7 +190,7 @@ func authConfigForIssuer(ctx context.Context, reader client.Reader, namespace st
 			}
 			return nil, fmt.Errorf("get AgentAuthenticationConfig %s/%s: %w", namespace, ref.Name, err)
 		}
-		if config.Status.Issuer != issuer {
+		if config.Status.JWT == nil || config.Status.JWT.Issuer != issuer {
 			continue
 		}
 		if !isAuthConfigReady(config) {
@@ -218,7 +221,7 @@ func authConfigForIssuer(ctx context.Context, reader client.Reader, namespace st
 // about whether the current spec - the one this request is about to trust -
 // is usable.
 func isAuthConfigReady(config *securityv1alpha1.AgentAuthenticationConfig) bool {
-	if config.Status.ObservedGeneration != config.Generation {
+	if !config.DeletionTimestamp.IsZero() || config.Status.ObservedGeneration != config.Generation {
 		return false
 	}
 	ready := apiMeta.FindStatusCondition(config.Status.Conditions, securityv1alpha1.ConditionReady)
@@ -233,10 +236,8 @@ func isAuthConfigReady(config *securityv1alpha1.AgentAuthenticationConfig) bool 
 // fail them all. The sets are loaded and validated by oidc.LoadKeySet, the
 // same policy the gateway's verifier applies.
 //
-// Status.JWKSURI is only ever written from a discovery document that
-// oidc.Discover validated as absolute HTTPS, so the URI is not re-validated
-// here. The system trust store applies: these are ordinary IdPs with publicly
-// trusted certificates.
+// The controller resolves the URI from discovery; the outbound transport
+// independently enforces HTTPS and the allowed address policy at fetch time.
 type jwksCache struct {
 	httpClient *http.Client
 	flights    singleflight.Group
@@ -252,17 +253,8 @@ type jwksEntry struct {
 
 func newJWKSCache() *jwksCache {
 	return &jwksCache{
-		httpClient: &http.Client{
-			Timeout: oidc.DefaultHTTPTimeout,
-			// An HTTPS JWKS URI says nothing about where a redirect leads,
-			// including back to plaintext, where anyone on the path could
-			// substitute the keys. oidc.NewVerifier refuses them for the same
-			// reason.
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		entries: map[string]jwksEntry{},
+		httpClient: oauthOutbound(nil, nil),
+		entries:    map[string]jwksEntry{},
 	}
 }
 

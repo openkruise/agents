@@ -39,6 +39,7 @@ import (
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	"github.com/openkruise/agents/pkg/agentidentity/authorization"
 	"github.com/openkruise/agents/pkg/identity/aead"
+	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 )
 
@@ -235,8 +236,10 @@ func buildExchangeFixture(t *testing.T, identityObj *securityv1alpha1.AgentIdent
 		t.Fatalf("issue agent token: %v", err)
 	}
 
+	handler := newExchangePrincipalTokenHandler(fc, issuer)
+	handler.keys = localJWKSCache()
 	return &exchangeFixture{
-		handler:       newExchangePrincipalTokenHandler(fc, issuer),
+		handler:       handler,
 		issuer:        issuer,
 		userInfoKeys:  userInfoKeys,
 		rawAgentToken: rawAgentToken,
@@ -352,8 +355,9 @@ func TestExchangePrincipalTokenInternalFailures(t *testing.T) {
 			t.Fatalf("issue agent token: %v", err)
 		}
 		handler := newExchangePrincipalTokenHandler(fc, issuerWithoutKeyring)
+		handler.keys = localJWKSCache()
 
-		body, err := json.Marshal(exchangePrincipalTokenRequestBody{IDToken: rawIDToken})
+		body, err := json.Marshal(identityapi.ExchangePrincipalTokenRequest{IDToken: identityapi.Sensitive(rawIDToken)})
 		if err != nil {
 			t.Fatalf("marshal request body: %v", err)
 		}
@@ -380,9 +384,12 @@ func postExchange(handler http.Handler, bearer, body string) *httptest.ResponseR
 
 func decodeErrorBody(t *testing.T, rec *httptest.ResponseRecorder) string {
 	t.Helper()
-	var body errorResponseBody
+	var body identityapi.ErrorResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode error body %q: %v", rec.Body.String(), err)
+	}
+	if body.RequestID == "" || body.RequestID != rec.Header().Get("X-Request-ID") || body.Reason == "" {
+		t.Error("error response is missing its audit correlation ID or reason")
 	}
 	return body.Error
 }
@@ -437,7 +444,7 @@ func testExchangePrincipalTokenSucceeds(t *testing.T, alg jose.SignatureAlgorith
 		},
 	})
 
-	body, err := json.Marshal(exchangePrincipalTokenRequestBody{IDToken: fixture.rawIDToken})
+	body, err := json.Marshal(identityapi.ExchangePrincipalTokenRequest{IDToken: identityapi.Sensitive(fixture.rawIDToken)})
 	if err != nil {
 		t.Fatalf("marshal request body: %v", err)
 	}
@@ -447,15 +454,31 @@ func testExchangePrincipalTokenSucceeds(t *testing.T, alg jose.SignatureAlgorith
 		t.Fatalf("status: got %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
 	}
 
-	var response exchangePrincipalTokenResponseBody
-	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+	var response struct {
+		PrincipalToken identityapi.Sensitive `json:"accessToken"`
+		ExpiresAt      time.Time             `json:"accessTokenExpiration"`
+		RequestID      string                `json:"requestId"`
+	}
+	decoder := json.NewDecoder(rec.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&response); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
 	if response.PrincipalToken == "" {
-		t.Fatal("principal_token is empty")
+		t.Fatal("accessToken is empty")
+	}
+	if response.RequestID == "" || response.RequestID != rec.Header().Get("X-Request-ID") {
+		t.Error("missing or mismatched response request ID")
+	}
+	verified, err := fixture.issuer.VerifyPrincipalToken(string(response.PrincipalToken))
+	if err != nil {
+		t.Fatalf("verify principal token: %v", err)
+	}
+	if verified.UserIssuer != exchangeTestIDPIssuer || verified.UserSubject != exchangeTestSubject || verified.Agent.SandboxUID != exchangeTestSandboxUID {
+		t.Error("verified principal did not retain the user and sandbox binding")
 	}
 	if response.ExpiresAt.IsZero() {
-		t.Error("expires_at is zero")
+		t.Error("accessTokenExpiration is zero")
 	}
 
 	// The token must verify against the issuer's own published key set, the
@@ -464,7 +487,7 @@ func testExchangePrincipalTokenSucceeds(t *testing.T, alg jose.SignatureAlgorith
 	if err != nil {
 		t.Fatalf("PublicKeySet: %v", err)
 	}
-	parsed, err := jwt.ParseSigned(response.PrincipalToken, []jose.SignatureAlgorithm{jose.ES256})
+	parsed, err := jwt.ParseSigned(string(response.PrincipalToken), []jose.SignatureAlgorithm{jose.ES256})
 	if err != nil {
 		t.Fatalf("parse principal token: %v", err)
 	}
@@ -574,7 +597,7 @@ func TestExchangePrincipalTokenFailurePaths(t *testing.T) {
 			extra:    grantingObjects,
 			bearer:   func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken },
 			body: func(*exchangeFixture) string {
-				body, _ := json.Marshal(exchangePrincipalTokenRequestBody{IDToken: "not-a-real-id-token"})
+				body, _ := json.Marshal(identityapi.ExchangePrincipalTokenRequest{IDToken: "not-a-real-id-token"})
 				return string(body)
 			},
 			wantStatus: http.StatusUnauthorized,
@@ -659,7 +682,7 @@ func TestExchangePrincipalTokenFailurePaths(t *testing.T) {
 			extra:    grantingObjects,
 			bearer:   func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken },
 			body: func(*exchangeFixture) string {
-				body, _ := json.Marshal(exchangePrincipalTokenRequestBody{IDToken: strings.Repeat("a", 32<<10)})
+				body, _ := json.Marshal(identityapi.ExchangePrincipalTokenRequest{IDToken: identityapi.Sensitive(strings.Repeat("a", 32<<10))})
 				return string(body)
 			},
 			wantStatus: http.StatusBadRequest,
@@ -676,13 +699,25 @@ func TestExchangePrincipalTokenFailurePaths(t *testing.T) {
 			wantError:  "malformed request body",
 		},
 		{
-			name:       "missing id_token field",
+			name: "duplicate userToken fields", identity: grantedIdentity(), extra: grantingObjects,
+			bearer:     func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken },
+			body:       func(*exchangeFixture) string { return `{"userToken":"first","userToken":"second"}` },
+			wantStatus: http.StatusBadRequest, wantError: "malformed request body", wantNoJWKSFetch: true,
+		},
+		{
+			name: "legacy id_token field rejected", identity: grantedIdentity(), extra: grantingObjects,
+			bearer:     func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken },
+			body:       func(f *exchangeFixture) string { return `{"id_token":"` + f.rawIDToken + `"}` },
+			wantStatus: http.StatusBadRequest, wantError: "malformed request body", wantNoJWKSFetch: true,
+		},
+		{
+			name:       "missing userToken field",
 			identity:   grantedIdentity(),
 			extra:      grantingObjects,
 			bearer:     func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken },
 			body:       func(*exchangeFixture) string { return "{}" },
 			wantStatus: http.StatusBadRequest,
-			wantError:  "id_token is required",
+			wantError:  "userToken is required",
 		},
 	}
 
@@ -697,6 +732,7 @@ func TestExchangePrincipalTokenFailurePaths(t *testing.T) {
 			}
 
 			req := httptest.NewRequest(method, ExchangePrincipalTokenPath, strings.NewReader(tt.body(fixture)))
+			req.Header.Set("Content-Type", "application/json")
 			if bearer := tt.bearer(fixture); bearer != "" {
 				req.Header.Set("Authorization", bearer)
 			}
@@ -717,6 +753,6 @@ func TestExchangePrincipalTokenFailurePaths(t *testing.T) {
 }
 
 func idTokenRequestBody(f *exchangeFixture) string {
-	body, _ := json.Marshal(exchangePrincipalTokenRequestBody{IDToken: f.rawIDToken})
+	body, _ := json.Marshal(identityapi.ExchangePrincipalTokenRequest{IDToken: identityapi.Sensitive(f.rawIDToken)})
 	return string(body)
 }

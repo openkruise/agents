@@ -414,6 +414,14 @@ func TestToken(t *testing.T) {
 			wantUntouched: true,
 		},
 		{
+			name:          "an unrecognized OAuth error is not echoed",
+			seed:          activeDelegation(time.Minute, oldRefresh),
+			respond:       rejectedWith(http.StatusBadRequest, oldRefresh),
+			wantCalls:     1,
+			wantErrText:   "400 Bad Request",
+			wantUntouched: true,
+		},
+		{
 			name: "a success response with no access token is refused",
 			seed: activeDelegation(time.Minute, oldRefresh),
 			respond: func(*refreshFixture, url.Values) (int, map[string]any) {
@@ -466,7 +474,7 @@ func TestToken(t *testing.T) {
 			if err != nil {
 				for _, secret := range []string{oldRefresh, newRefresh, testClientSecret} {
 					if strings.Contains(err.Error(), secret) {
-						t.Errorf("error %q carries a secret", err)
+						t.Error("refresh error carries a secret")
 					}
 				}
 			}

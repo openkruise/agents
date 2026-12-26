@@ -19,19 +19,31 @@ package agentidentity
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"sync/atomic"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/apimachinery/pkg/util/wait"
+	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
+	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	"github.com/openkruise/agents/pkg/agentidentity/authorization"
+	"github.com/openkruise/agents/pkg/agentidentity/credential"
 	"github.com/openkruise/agents/pkg/identity/aead"
+	"github.com/openkruise/agents/pkg/identity/delegation"
+	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 )
 
@@ -75,6 +87,18 @@ type IssuerConfig struct {
 	// than issue a token whose userinfo claim would be absent or unsealed, so
 	// serving the endpoint without one would fail every exchange.
 	UserInfoKeyring *aead.Keyring
+
+	// ControlPlaneBindAddress opts into a separate listener for issuance.
+	ControlPlaneBindAddress  string
+	ControlPlaneTLSCertFile  string
+	ControlPlaneTLSKeyFile   string
+	ControlPlaneClientCAFile string
+	AgentEnvKeyring          *aead.Keyring
+
+	// BrowserOIDCConfigFile supplies the private OIDC issuer network policy.
+	BrowserOIDCConfigFile      string
+	CredentialStorageNamespace string
+	CredentialKeyring          *aead.Keyring
 }
 
 // AddIssuer builds an Issuer from cfg and registers a listener serving its
@@ -94,6 +118,25 @@ type IssuerConfig struct {
 // ExchangePrincipalToken is opt-in the same way, on UserInfoKeyring: without
 // it discovery and JWKS are served and the exchange path is not.
 func AddIssuer(mgr ctrl.Manager, cfg IssuerConfig) (*jwtissuer.Issuer, error) {
+	return addIssuer(mgr, cfg, newJWKSCache())
+}
+
+func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwtissuer.Issuer, error) {
+	controlPlane := cfg.ControlPlaneBindAddress != "" || cfg.ControlPlaneTLSCertFile != "" ||
+		cfg.ControlPlaneTLSKeyFile != "" || cfg.ControlPlaneClientCAFile != ""
+	if controlPlane {
+		if cfg.SigningKeyFile == "" || cfg.ControlPlaneBindAddress == "" || cfg.ControlPlaneTLSCertFile == "" ||
+			cfg.ControlPlaneTLSKeyFile == "" || cfg.ControlPlaneClientCAFile == "" {
+			return nil, errors.New("control plane issuance requires a signing key, bind address, server certificate/key and client CA")
+		}
+		if cfg.AgentEnvKeyring == nil {
+			return nil, errors.New("control plane issuance requires an envInfo keyring")
+		}
+	}
+	resources := cfg.CredentialStorageNamespace != ""
+	if resources && (cfg.CredentialKeyring == nil || cfg.UserInfoKeyring == nil || cfg.SigningKeyFile == "") {
+		return nil, errors.New("GitHub delegation requires credential keys and principal token issuance")
+	}
 	if cfg.SigningKeyFile == "" {
 		klog.InfoS("Token issuance is disabled: no signing key configured")
 		return nil, nil
@@ -129,12 +172,15 @@ func AddIssuer(mgr ctrl.Manager, cfg IssuerConfig) (*jwtissuer.Issuer, error) {
 	if cfg.UserInfoKeyring != nil {
 		opts = append(opts, jwtissuer.WithUserInfoKeyring(cfg.UserInfoKeyring))
 	}
+	if cfg.AgentEnvKeyring != nil {
+		opts = append(opts, jwtissuer.WithAgentEnvKeyring(cfg.AgentEnvKeyring))
+	}
 	issuer, err := jwtissuer.New(cfg.IssuerURL, signingKey, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("build issuer: %w", err)
 	}
 
-	var exchange http.Handler
+	var exchange *exchangePrincipalTokenHandler
 	if cfg.UserInfoKeyring == nil {
 		klog.InfoS("ExchangePrincipalToken is disabled: no userinfo key configured")
 	} else {
@@ -147,17 +193,102 @@ func AddIssuer(mgr ctrl.Manager, cfg IssuerConfig) (*jwtissuer.Issuer, error) {
 			return nil, err
 		}
 		exchange = newExchangePrincipalTokenHandler(mgr.GetClient(), issuer)
+		exchange.keys = publicKeys
 	}
 
-	handler, err := issuerMux(issuer, exchange)
+	var resource *resourceService
+	if resources {
+		resource, err = addResourceService(mgr, cfg, issuer)
+		if err != nil {
+			return nil, fmt.Errorf("configure resource delegation: %w", err)
+		}
+	}
+	if exchange != nil && cfg.BrowserOIDCConfigFile != "" {
+		exchange.browser, err = loadOIDCVerificationClients(cfg.BrowserOIDCConfigFile)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var exchangeHandler http.Handler
+	if exchange != nil {
+		exchangeHandler = exchange
+	}
+	handler, err := issuerMux(issuer, exchangeHandler, resource)
 	if err != nil {
 		return nil, fmt.Errorf("build issuer endpoints: %w", err)
 	}
 
+	if controlPlane || cfg.UserInfoKeyring != nil {
+		objects := []client.Object{&securityv1alpha1.AgentIdentity{}}
+		if controlPlane {
+			objects = append(objects, issuingPodMetadata())
+		}
+		if cfg.UserInfoKeyring != nil {
+			objects = append(objects, &securityv1alpha1.AgentRole{}, &securityv1alpha1.AgentAuthenticationConfig{})
+		}
+		if resources {
+			objects = append(objects, &securityv1alpha1.CredentialProvider{}, &corev1.Secret{})
+		}
+		for _, obj := range objects {
+			if _, err := mgr.GetCache().GetInformer(context.Background(), obj); err != nil {
+				return nil, fmt.Errorf("register issuer informer for %T: %w", obj, err)
+			}
+		}
+		var ready atomic.Bool
+		if err := mgr.AddReadyzCheck("identity-cache", func(*http.Request) error {
+			if !ready.Load() {
+				return errors.New("identity cache is not synchronized")
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if err := mgr.Add(everyReplica(func(ctx context.Context) error {
+			if mgr.GetCache().WaitForCacheSync(ctx) {
+				ready.Store(true)
+				<-ctx.Done()
+				ready.Store(false)
+			}
+			return nil
+		})); err != nil {
+			return nil, err
+		}
+	}
+
+	var closeControlPlane func(error) error
+	if controlPlane {
+		ca, err := os.ReadFile(cfg.ControlPlaneClientCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read control plane client CA: %w", err)
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(ca) {
+			return nil, errors.New("control plane client CA contains no PEM certificates")
+		}
+		controlPlaneHandler := agentTokenHandler{client: mgr.GetClient(), issuer: issuer}
+		closeControlPlane, err = addIssuerListener(mgr, cfg.ControlPlaneBindAddress, cfg.ControlPlaneTLSCertFile,
+			cfg.ControlPlaneTLSKeyFile, controlPlaneHandler, roots)
+		if err != nil {
+			return nil, fmt.Errorf("configure control plane issuer: %w", err)
+		}
+	}
+	if _, err := addIssuerListener(mgr, cfg.BindAddress, cfg.TLSCertFile, cfg.TLSKeyFile, handler, nil); err != nil {
+		if closeControlPlane != nil {
+			err = closeControlPlane(err)
+		}
+		return nil, err
+	}
+	klog.InfoS("Token issuance is enabled", "issuerURL", cfg.IssuerURL,
+		"keyID", signingKey.KeyID, "retainedKeyIDs", retainedIDs, "bindAddress", cfg.BindAddress,
+		"exchangePrincipalToken", exchange != nil, "controlPlane", controlPlane)
+	return issuer, nil
+}
+
+func addIssuerListener(mgr ctrl.Manager, address, certFile, keyFile string, handler http.Handler, clientCAs *x509.CertPool) (func(error) error, error) {
 	// certwatcher caches the parsed pair and refreshes it from fsnotify events
 	// plus a poll, so a cert-manager renewal is still picked up without a
 	// restart but a handshake does not read the files.
-	watcher, err := certwatcher.New(cfg.TLSCertFile, cfg.TLSKeyFile)
+	watcher, err := certwatcher.New(certFile, keyFile)
 	if err != nil {
 		return nil, fmt.Errorf("watch issuer serving certificate: %w", err)
 	}
@@ -169,13 +300,21 @@ func AddIssuer(mgr ctrl.Manager, cfg IssuerConfig) (*jwtissuer.Issuer, error) {
 			GetCertificate: watcher.GetCertificate,
 		},
 		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      45 * time.Second,
+		IdleTimeout:       time.Minute,
+		MaxHeaderBytes:    128 << 10,
+	}
+	if clientCAs != nil {
+		server.TLSConfig.ClientAuth = tls.RequireAndVerifyClientCert
+		server.TLSConfig.ClientCAs = clientCAs
 	}
 
 	// Bound here rather than inside the Runnable so a port already in use fails
 	// startup, instead of surfacing later from a goroutine nobody is watching.
-	listener, err := net.Listen("tcp", cfg.BindAddress)
+	listener, err := net.Listen("tcp", address)
 	if err != nil {
-		return nil, fmt.Errorf("listen for issuer endpoints on %s: %w", cfg.BindAddress, err)
+		return nil, fmt.Errorf("listen for issuer endpoints on %s: %w", address, err)
 	}
 	closeListener := func(err error) error {
 		if closeErr := listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
@@ -198,11 +337,7 @@ func AddIssuer(mgr ctrl.Manager, cfg IssuerConfig) (*jwtissuer.Issuer, error) {
 	})); err != nil {
 		return nil, closeListener(fmt.Errorf("register issuer endpoints: %w", err))
 	}
-
-	klog.InfoS("Token issuance is enabled", "issuerURL", cfg.IssuerURL,
-		"keyID", signingKey.KeyID, "retainedKeyIDs", retainedIDs, "bindAddress", cfg.BindAddress,
-		"exchangePrincipalToken", exchange != nil)
-	return issuer, nil
+	return closeListener, nil
 }
 
 // issuerMux combines issuer's own discovery and JWKS endpoints with
@@ -215,7 +350,7 @@ func AddIssuer(mgr ctrl.Manager, cfg IssuerConfig) (*jwtissuer.Issuer, error) {
 // decides what those are. ExchangePrincipalToken is mounted at its own exact
 // path instead, since - unlike discovery and JWKS - it is not something an
 // external OIDC consumer needs to find relative to the issuer URL.
-func issuerMux(issuer *jwtissuer.Issuer, exchange http.Handler) (http.Handler, error) {
+func issuerMux(issuer *jwtissuer.Issuer, exchange http.Handler, resources ...*resourceService) (http.Handler, error) {
 	discoveryHandler, err := issuer.Handler()
 	if err != nil {
 		return nil, err
@@ -226,7 +361,106 @@ func issuerMux(issuer *jwtissuer.Issuer, exchange http.Handler) (http.Handler, e
 	if exchange != nil {
 		mux.Handle(ExchangePrincipalTokenPath, exchange)
 	}
+	if len(resources) != 0 && resources[0] != nil {
+		s := resources[0]
+		mux.HandleFunc(identityapi.GetResourceOAuth2TokenPath, s.getResource)
+		mux.HandleFunc(securityv1alpha1.CallbackPath, s.githubCallback)
+	}
 	return mux, nil
+}
+
+func addResourceService(mgr ctrl.Manager, cfg IssuerConfig, issuer *jwtissuer.Issuer) (*resourceService, error) {
+	u, err := parseOAuthURL(cfg.IssuerURL)
+	if err != nil || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
+		return nil, errors.New("GitHub delegation requires an HTTPS origin as the public issuer URL")
+	}
+	origin := u.Scheme + "://" + u.Host
+	c := mgr.GetClient()
+	sessions, err := delegation.NewSecretSessionStore(c, cfg.CredentialKeyring, cfg.CredentialStorageNamespace)
+	if err != nil {
+		return nil, err
+	}
+	records, err := delegation.NewSecretDelegationStore(c, cfg.CredentialKeyring, cfg.CredentialStorageNamespace)
+	if err != nil {
+		return nil, err
+	}
+	github := oauthOutbound([]string{"github.com:443", "api.github.com:443"}, nil)
+	service := &resourceService{
+		reader: c, issuer: issuer, authorizer: authorization.New(c), sessions: sessions, delegations: records,
+		publicURL: origin, github: github, probes: make(map[[32]byte]githubProbe),
+		refresher: credential.NewGitHubRefresher(c, records, github),
+	}
+	providerChanged := make(chan struct{}, 1)
+	notifyProviderChange := func() {
+		service.clearProbes()
+		select {
+		case providerChanged <- struct{}{}:
+		default:
+		}
+	}
+	informer, err := mgr.GetCache().GetInformer(context.Background(), &securityv1alpha1.CredentialProvider{})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := informer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		DeleteFunc: func(any) { notifyProviderChange() },
+		UpdateFunc: func(old, current any) {
+			before, oldOK := old.(*securityv1alpha1.CredentialProvider)
+			after, newOK := current.(*securityv1alpha1.CredentialProvider)
+			if oldOK && newOK && (before.UID != after.UID || before.DeletionTimestamp == nil && after.DeletionTimestamp != nil) {
+				notifyProviderChange()
+			}
+		},
+	}); err != nil {
+		return nil, err
+	}
+	maintain := manager.RunnableFunc(func(ctx context.Context) error {
+		if !mgr.GetCache().WaitForCacheSync(ctx) {
+			return nil
+		}
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			func() {
+				cycle, cancel := context.WithTimeout(ctx, time.Minute)
+				defer cancel()
+				logger := klog.Background().WithValues("requestID", string(uuid.NewUUID()))
+				if _, err := sessions.SweepExpiredSessions(cycle, time.Now()); err != nil {
+					logger.Error(err, "Could not sweep expired OAuth sessions")
+				}
+				removed, err := service.sweepProviderRecords(cycle, mgr.GetAPIReader())
+				if removed > 0 {
+					logger.Info("Provider delegation invalidation", "result", "orphan_records_removed", "records", removed)
+				}
+				if err != nil {
+					logger.Error(err, "Could not sweep orphaned Provider records")
+				}
+			}()
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+			case <-providerChanged:
+			}
+		}
+		return nil
+	})
+	if err := mgr.Add(maintain); err != nil {
+		return nil, err
+	}
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		wait.UntilWithContext(ctx, func(ctx context.Context) {
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			defer cancel()
+			if _, err := records.ResealDelegations(ctx); err != nil {
+				klog.ErrorS(err, "Could not re-seal delegation records")
+			}
+		}, time.Hour)
+		return nil
+	})); err != nil {
+		return nil, err
+	}
+	return service, nil
 }
 
 // unconditionalRunnable is a Runnable that runs whether or not this replica

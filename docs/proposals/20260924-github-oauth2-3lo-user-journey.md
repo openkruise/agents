@@ -2,7 +2,7 @@
 
 This document is intended for developers who understand the basic concepts of OAuth2, OpenID Connect (OIDC), and JSON Web Tokens (JWTs). It follows a real user journey for Alice to explain how Agent Sandbox identifies a user, proves an Agent identity, and securely accesses the GitHub API after user authorization.
 
-Alice experiences only three actions: opening the Agent, signing in, and clicking **Authorize** the first time the Agent accesses GitHub. Behind those actions, the system establishes three independent trust relationships. A Keycloak ID Token proves that the current user is Alice. An Agent Token in the Sandbox proves which Agent the current program represents. The identity provider exchanges both tokens for a short-lived Principal Token that proves Alice is delegating authority to that Agent. Finally, the credential provider uses the delegation proof to obtain Alice's GitHub Access Token so the tool can call the GitHub API.
+Alice opens the Agent and signs in. The first time the Agent needs GitHub access, it offers a direct GitHub authorization link. After Alice authorizes, the popup follows GitHub's redirect to the credential provider, which exchanges the code and stores the delegation. The original Agent page stays open and resumes its pending request. Behind those actions, the system establishes three independent trust relationships. A Keycloak ID Token proves that the current user is Alice. An Agent Token in the Sandbox proves which Agent the current program represents. The identity provider exchanges both tokens for a lifetime-bounded Principal Token (72 hours by default) that proves Alice is delegating authority to that Agent. Finally, the credential provider uses the delegation proof to obtain Alice's GitHub Access Token so the tool can call the GitHub API.
 
 ```text
 Alice signs in to Keycloak
@@ -30,23 +30,14 @@ Alice does not create an OAuth client or need to understand issuers, callbacks, 
 
 1. Deploy Keycloak, create a Realm for Agent user identities, and select a user source. Users can be created directly in Keycloak or synchronized from LDAP, an enterprise directory, or an external identity provider (IdP).
 2. Register the Agent application as a Keycloak client. Configure its `clientId`, `clientSecret`, allowed Redirect URI, and Authorization Code Flow. The Agent uses this client for user login and obtains an ID Token.
-3. Create a platform-level GitHub OAuth App and register the callback URL used after GitHub authorization. The callback must point to the public credential provider endpoint, not to an ephemeral Sandbox.
-4. Create `CredentialProvider/github-3lo`. Configure the issuer, authorization endpoint, token endpoint, OAuth App Client ID and Client Secret, callback base URL, and scopes. The credential provider uses the user-defined endpoints for the GitHub OAuth flow.
-5. Use `AgentRole` and `AgentRoleBinding` to grant the target Agent permission to exchange Principal Tokens and use `CredentialProvider/github-3lo`.
-6. Provide public configuration such as the Keycloak issuer, Agent login callback, and identity service endpoint to the Agent. In the initial release, the Client Secret must remain in a Kubernetes Secret and must not be sent to the browser. External key systems can integrate through future adapters.
+3. Enable delegation storage on the identity service and configure the credential and Principal userinfo keyrings. No separate Keycloak client is needed: use `--browser-oidc-config-file` only if private OIDC discovery or JWKS access needs an issuer and `privateCIDRs` allowlist. The legacy `clientId` and `clientSecretFile` fields are ignored and the old secret mount can be removed.
+4. Create a platform-level GitHub OAuth App with the public identity service's `/oauth2/callback`, not an ephemeral Sandbox endpoint.
+5. Create `CredentialProvider/github-3lo` with the fixed GitHub endpoints, OAuth App Client ID, a same-namespace Secret reference, the public callback origin, and the allowed default scopes.
+6. Use `AgentRole` and `AgentRoleBinding` to grant the target Agent permission to exchange Principal Tokens and use `CredentialProvider/github-3lo`. Configure sandbox-manager and the controller with dedicated client certificates and the control-plane issuance endpoint. Give the Agent only the public HTTPS endpoint and its own login configuration; never send Client Secrets to the browser.
 
-The platform ultimately maintains two independent OAuth client configurations:
+The platform has two independent OAuth clients: the Agent's Keycloak client for login, and the GitHub OAuth App for delegated GitHub access. Keep their credentials, callbacks, and `state` values separate.
 
-```text
-Agent client in Keycloak
-Purpose: Alice signs in to the Agent, and the Agent obtains Alice's ID Token
-
-GitHub OAuth App
-Purpose: Alice authorizes platform access to GitHub, and the credential provider
-         obtains a GitHub Access Token and Refresh Token
-```
-
-Both configurations contain a Client ID, Client Secret, and callback, but they have different issuers, token purposes, and callback handlers. They must not be mixed.
+On upgrade, remove `--authorization-completion-url` from the identity-service deployment. Existing GitHub delegations remain usable, but request a fresh authorization link after all replicas are upgraded if authorization was already in progress. When rebuilding the Agent app with the new SDK, remove its old completion handler and keep its login and resource polling unchanged.
 
 ## Participants and responsibilities
 
@@ -65,7 +56,7 @@ The initial release uses a web-based Agent application running in a Sandbox as i
 
 ## Phase 1: The Sandbox obtains an Agent Token
 
-When a Sandbox with identity enabled is created or claimed, the controller-side issuance path requests an Agent Token from the identity provider and propagates it to the Sandbox runtime through a controlled mechanism. After startup, the Agent reads the token from an agreed Token Source instead of storing long-lived static credentials in the image or application configuration.
+When an opted-in Sandbox is delivered, the control plane authenticates to the dedicated mTLS listener, requests a token bound to that Sandbox UID, and writes it through the TLS runtime API. The Agent reads `/var/opt/sandbox/agent-token` via its Token Source; it does not store static credentials in the image or application configuration.
 
 ```text
 Create or claim Sandbox
@@ -229,35 +220,41 @@ For the Agent Token:
 3. Find the bound `AgentRole` through `AgentRoleBinding`.
 4. Confirm that a rule permits `ExchangePrincipalToken`.
 
-After validation, the identity provider issues a short-lived Principal Token. Conceptually, it states:
+After validation, the identity provider issues a Principal Token with a default lifetime of 72 hours. Conceptually, it states:
 
 ```text
 Alice delegates authority to sample-agent
 ```
 
-A conceptual payload follows. The final protocol defines the exact claim names:
+The following payload illustrates the implemented claims. Angle-bracketed values are placeholders, not a usable token:
 
 ```json
 {
   "iss": "https://identity.example.com",
-  "sub": "principal:<opaque-stable-id>",
+  "sub": "<random-per-token-base64url-subject>",
+  "jti": "<independent-random-base64url-token-id>",
   "aud": "credential-provider",
-  "namespace": "team-a",
+  "token_type": "principal",
+  "userinfo": "<base64url-encoded-AEAD-envelope>",
   "act": {
-    "sub": "system:agent:team-a:sample-agent",
+    "sub": "agent:team-a:sample-agent",
+    "namespace": "team-a",
+    "agent_identity_name": "sample-agent",
     "sandbox_uid": "<kubernetes-sandbox-uid>"
   },
   "iat": 1790120000,
-  "exp": 1790120900
+  "nbf": 1790120000,
+  "exp": 1790379200
 }
 ```
 
 In this payload:
 
-- `sub` is an opaque Principal ID derived consistently from Alice's Keycloak `issuer + subject`. The Principal Token does not contain original external identity fields.
-- `act.sub` identifies the Agent acting for Alice.
-- `aud` restricts the token to a specific downstream service.
-- `exp` limits the delegation to a short lifetime.
+- `sub` and `jti` are independent random 128-bit values encoded as unpadded base64url, fresh for every issuance. Neither locates a standing delegation.
+- `userinfo` contains the verified original ID Token and Alice's exact `iss + sub` under authenticated encryption. Its associated data binds it to `jti`; its keyring is separate from JWT signing and credential storage keys. External user identity fields never appear in cleartext.
+- `act.namespace`, `act.agent_identity_name`, and `act.sandbox_uid` bind the verified workload. `act.sub` must agree with the structured Agent fields.
+- `aud=credential-provider` and `token_type=principal` prevent use as an Agent Token or GitHub Access Token.
+- `exp` is 72 hours after `iat` in this example. The original ID Token must be valid at exchange; once issued, the Principal Token's own expiry governs. Disabling Alice at Keycloak does not revoke an already-issued Principal Token.
 
 ### Why not always send the ID Token and Agent Token
 
@@ -266,7 +263,7 @@ Submitting both original tokens to every downstream service could express the sa
 1. The Keycloak ID Token has the Agent application as its `aud` and is unsuitable for broad propagation across internal services.
 2. Downstream services do not need separate integrations with Keycloak and the Agent Token issuer.
 3. The identity provider validates the original identities once and centralizes delegation and RBAC decisions.
-4. Downstream services trust only the identity provider and validate a short-lived JWT issued for them.
+4. Downstream services trust only the identity provider and validate a lifetime-bounded JWT issued for them; every credential request still checks current workload, permissions, and delegation.
 5. A fixed `aud=credential-provider` prevents a Principal Token from being reused by another service.
 
 In the initial release, the identity provider sets `aud` to `credential-provider`; the caller cannot select another audience.
@@ -281,7 +278,7 @@ A tool ultimately makes a call similar to:
 result, err := identityClient.GetResourceOAuth2Token(ctx, "github-3lo")
 ```
 
-`GetResourceOAuth2Token` is a high-level credential API defined by the platform, not a standard OAuth2 or OIDC interface. Standard protocols define primitives such as Authorization Endpoints, Token Endpoints, Authorization Codes, and Refresh Tokens. They do not define an operation that looks up user authorization by `github-3lo`, initiates authorization when needed, and returns a usable token. The platform therefore provides an explicit API contract and SDKs for languages such as Go and Python.
+`GetResourceOAuth2Token` is a high-level credential API defined by the platform, not a standard OAuth2 or OIDC interface. Standard protocols define primitives such as Authorization Endpoints, Token Endpoints, Authorization Codes, and Refresh Tokens. They do not define an operation that looks up user authorization by `github-3lo`, initiates authorization when needed, and returns a usable token. The initial platform release exposes an HTTPS JSON contract and a Go SDK.
 
 The SDK performs these operations internally:
 
@@ -293,7 +290,7 @@ The SDK performs these operations internally:
 5. Request github-3lo credentials with the Principal Token
 6. Return one of two mutually exclusive results:
    TokenReady: includes a usable Access Token
-   AuthorizationRequired: includes authorizationUrl and expiresAt
+   AuthorizationRequired: includes authorization_url and expires_at
 ```
 
 `AuthorizationRequired` is a normal business result, not `401` or a general service error. The SDK returns this result to the application layer but does not open a browser.
@@ -329,12 +326,12 @@ It then queries the delegation record by:
 
 ```text
 Namespace
-Alice's opaque, stable Principal ID
+Alice's exact Keycloak issuer and subject
 AgentIdentity: sample-agent
 CredentialProvider: github-3lo
 ```
 
-AgentIdentity is part of the delegation storage key and is restored from the current Principal Token rather than supplied by the caller. Sandbox identity is not part of the key, so replicas and replacement Sandboxes for `sample-agent` may reuse its delegation. A different AgentIdentity must establish its own delegation even when it runs in the same namespace for Alice and uses `github-3lo`. Every read is authorized against the latest AgentRoleBinding.
+AgentIdentity is part of the delegation storage key and is restored from the current Principal Token rather than supplied by the caller. Sandbox identity is not part of the key, so replicas and replacement Sandboxes for `sample-agent` may reuse its delegation. A different AgentIdentity must establish its own delegation even when it runs in the same namespace for Alice and uses `github-3lo`. Every read is authorized against AgentRoleBindings as observed by the serving replica.
 
 The query returns one of two mutually exclusive typed-result branches:
 
@@ -346,7 +343,7 @@ Valid credentials exist
 No valid credentials exist
   → Create a single-use OAuth authorization session
   → AuthorizationRequired
-  → Return authorizationUrl and expiresAt
+  → Return authorization_url and expires_at
 ```
 
 ## Phase 7: Complete GitHub authorization on first use
@@ -354,18 +351,16 @@ No valid credentials exist
 On the first call, the credential provider creates a short-lived OAuth session for Alice and stores:
 
 ```text
-digest of a random and unpredictable state
-Alice's opaque, stable Principal ID
-requesting AgentIdentity
+digest of random GitHub state
+Alice's exact Keycloak issuer and subject, plus the original Principal jti
+requesting AgentIdentity name and UID
 Sandbox name and immutable UID
-CredentialProvider/github-3lo
-requested scopes
-GitHub Callback URL
-creation and expiration times
-PKCE code_verifier
+CredentialProvider name, UID and configuration fingerprint
+requested scopes, GitHub callback URI, creation and expiration times
+PKCE code_verifier and GitHub authorization URL, sealed at rest
 ```
 
-It then builds a GitHub Authorization URL from `CredentialProvider/github-3lo` and returns it to the Agent frontend. The browser opens the URL, and Alice clicks **Authorize** on GitHub.
+The Agent frontend can open the GitHub URL returned in `authorization_required.authorization_url` in a popup, with a manual link if the browser blocks it. Alice can select any GitHub account she controls; the Principal Token identifies the platform user and Agent, not a GitHub account. There is no separate Keycloak confirmation and no identity-service authorization cookie. Alice must not share the link: the callback does not check the browser's Agent login, so someone else authorizing through the link would bind their GitHub account to Alice's pending delegation.
 
 ### Which service receives the GitHub callback
 
@@ -383,59 +378,43 @@ A GitHub callback resembles:
 GET /oauth2/callback?code=<authorization-code>&state=<state>
 ```
 
-The credential provider must:
+1. The identity service hashes the callback `state`, finds the unexpired attempt, and rechecks the workload, permissions, Provider configuration, and scopes.
+2. The identity service claims the attempt with compare-and-swap and exchanges the code with the stored PKCE verifier. Duplicate callbacks cannot exchange again.
+3. The identity service verifies the GitHub account and grants, rechecks current authorization and expiry, and stores the delegation.
+4. On success, the identity service shows a confirmation page in the popup, tries to remove the OAuth query from the address bar, and attempts to close the window. If it stays open, Alice can close it manually. On failure, the popup shows an error and remains open. Neither result redirects to the app.
 
-1. Hash the callback `state` and find the previously created OAuth session.
-2. Verify that `state` matches and is unused and unexpired.
-3. Restore Alice, AgentIdentity, Sandbox UID, and the `github-3lo` binding from the session. Recheck `GetResourceOAuth2Token` permission against current cluster state and the latest AgentRoleBinding.
-4. Send the Authorization Code and matching PKCE `code_verifier` to the GitHub Token Endpoint.
-
-GitHub returns:
-
-```text
-Access Token
-Refresh Token
-Access Token expiration time
-Refresh Token expiration time
-Granted scopes
-```
-
-This behavior requires the GitHub OAuth App to enable the token-lifetime capability that returns Refresh Tokens.
+GitHub returns an Access Token and may return an expiry and Refresh Token. The service does not assume either is present. It checks the account and actual grants using GitHub's `/user` endpoint, and does not return a token with grants broader than the request.
 
 The credential provider stores the complete credential set in encrypted form:
 
 ```text
-Namespace + Alice's opaque, stable Principal ID + sample-agent + github-3lo
+Namespace + Alice's exact Keycloak issuer and subject + sample-agent + github-3lo
   → GitHub Access Token
-  → GitHub Refresh Token
-  → Access Token expiration time
-  → Refresh Token expiration time
-  → Scopes and authorization state
+  → Optional GitHub Refresh Token and Access Token expiry
+  → GitHub account, scopes, Provider and AgentIdentity UIDs, and authorization state
 ```
 
 A delegation record belongs only to the AgentIdentity in its storage key. Each read restores the current AgentIdentity and Sandbox from the Principal Token, requires the AgentIdentity to match the record, and reauthorizes the request against the latest AgentRoleBinding.
 
-A Refresh Token is a sensitive, long-lived renewal credential. Cache an Access Token with its expiration to avoid refreshing it on every GitHub call. No token may be written to logs, and Base64 encoding is not encryption.
+A Refresh Token is a sensitive renewal credential and stays in the identity service. No token may be written to logs, and Base64 encoding is not encryption.
 
 ### Do not confuse the two callbacks
-
-The complete flow contains two different callbacks:
 
 | Callback | Source | Recipient | Purpose |
 |---|---|---|---|
 | Keycloak login callback | Keycloak | Web-based Agent application in the initial release | Exchanges a code for Alice's ID Token and establishes a login session |
-| GitHub OAuth callback | GitHub | Stable public endpoint of the credential provider | Exchanges a code for Alice's GitHub Access Token and Refresh Token and stores the delegation |
+| GitHub OAuth callback | GitHub, via the browser | `/oauth2/callback` on the identity service | Exchanges the code and stores the verified delegation |
 
-After the GitHub OAuth callback completes, the credential provider displays a short result page without redirecting to the Agent. The success page states only that authorization is complete and the page can be closed. It does not include the Authorization Code, GitHub token, `state`, or internal error details. Agent retries continue independently in the background and require no further action from Alice.
+The GitHub callback does not return to the Agent or alter its login session. Proxies and applications must not log callback queries, redirect locations, authorization headers, cookies, or request bodies carrying OAuth material.
 
 ## Phase 8: The Agent retries and resumes the tool call
 
-After receiving `AuthorizationRequired` for the first time and opening the authorization page, the Agent starts background retries with a deadline. After the GitHub callback completes, the next retry obtains the GitHub token:
+When the Agent first receives `AuthorizationRequired`, it starts bounded background retries using the same `POST /oauth2/get-resource-oauth2-token` and request body. If authorization fails, the popup shows the failure; the polling API has no separate failure result, so the original turn may wait until its deadline. After the callback saves the delegation, a subsequent retry obtains the GitHub token:
 
 ```text
-Agent retries GetResourceOAuth2Token(ctx, "github-3lo") in the background
+Agent calls WaitForResourceOAuth2Token(ctx, "github-3lo", result)
         ↓
-SDK ensures that the Principal Token is valid
+SDK polls the resource endpoint with the original Principal Token
         ↓
 credential provider checks Alice's GitHub delegation
         ↓
@@ -445,7 +424,7 @@ Callback complete: return TokenReady(GitHub Access Token)
 Agent automatically resumes the original tool call
 ```
 
-Background retries must reuse the same unexpired Pending Session only when the Principal, AgentIdentity, Provider, and scopes match; use backoff with jitter; and stop at the earlier of `expiresAt` and the request context deadline. They stop immediately after `TokenReady`, request cancellation, authorization timeout, or a non-retryable error. They must not continue indefinitely.
+Background retries use the original Principal, user session, Provider, and scopes. The SDK uses backoff with jitter and stops at the earlier of `expires_at` and the context deadline. It also stops for `TokenReady`, cancellation, a missing or replaced original Principal, or a non-retryable error, including `401`; it does not exchange a different Principal while waiting.
 
 The tool calls the resource API with the GitHub Access Token:
 
@@ -484,33 +463,35 @@ Later requests from Alice normally do not show another authorization page:
 ```text
 1. SDK obtains or renews a Principal Token
 2. credential provider finds Alice's sample-agent + github-3lo record
-3. Access Token is unexpired: return it directly
-4. Access Token is expired: refresh it with the Refresh Token
-5. Save the new Access Token and any rotated Refresh Token returned by GitHub
-6. Return a usable Access Token
+3. If necessary, refresh the Access Token and save the result with CAS
+4. Confirm the GitHub account and actual scope grants with a bounded probe cache
+5. Recheck workload, permissions and Provider configuration
+6. Return the usable Access Token
 7. Tool calls the GitHub API
 ```
 
-Alice clicks **Authorize** again only when the Refresh Token expires or is revoked, the granted scopes are insufficient, or the GitHub user revokes application authorization.
+Alice must authorize again if the Access Token cannot be renewed, GitHub revokes the grant, the requested scopes do not match the grant, or the Provider identity or configuration changes. GitHub `/user` returning `401` clears the old credential; `403`, `429`, and network failures do not.
+
+Deleting a Provider invalidates its old authorization once observed; recreating the same name does not restore it. Background maintenance confirms orphaned Provider UIDs and reclaims their sessions and delegations with Secret UID and version preconditions. Each replica clears its short-lived GitHub probe cache when it observes the deletion. Legacy records without ownership metadata are retained rather than assigned to an inferred Provider.
 
 ### Expiration handling for five token types
 
 | Token | Recommended lifetime | Handler after expiration | Handling method |
 |---|---:|---|---|
 | Keycloak ID Token | Defined by Keycloak client policy | Agent login session | Renew through the login Refresh Token or single sign-on (SSO) session; require login again on failure |
-| Agent Token | Short-lived; defined by workload identity policy | Agent Token Source | Renew through the identity system; business tools do not handle it directly |
-| Principal Token | Recommended 5–15 minutes | identity SDK | Exchange another token with a valid ID Token and Agent Token; generally no Refresh Token |
+| Agent Token | One hour by default | Agent Token Source | Renew through the identity system; business tools do not handle it directly |
+| Principal Token | 72 hours by default | identity SDK | Exchange another token with a valid ID Token and Agent Token; generally no Refresh Token |
 | GitHub Access Token | Defined by GitHub policy | credential provider | Return while valid; refresh with the GitHub Refresh Token after expiration |
 | GitHub Refresh Token | Longer-lived than the Access Token | credential provider | Store securely and handle rotation; require reauthorization after invalidation |
 
-The SDK can read `exp` from the Principal Token JWT and exchange a replacement shortly before expiration, such as within a 30-second safety window. If a downstream service returns an explicit token-expiration `401`, clear the cache, exchange a new token, and retry only once to prevent an infinite loop.
+For ordinary resource calls, the SDK uses the service's `expires_at` and can replace a Principal before expiration. On `401`, it clears the affected cache entry and exchanges at most once. The background wait does not do this.
 
 ## Recommended identity SDK design
 
 An Agent maintains sessions but normally does not create a separate low-level client for each session. One concurrency-safe `identityClient` is shared by the Agent process, and the current session is passed through `context.Context` for each call:
 
 ```text
-identityClient := identity.NewClient(
+identityClient, err := identity.NewClient(
     identity.WithEndpoint(identityEndpoint),
     identity.WithAgentTokenSource(agentTokenSource),
 )
@@ -558,14 +539,7 @@ Tool code
   → Uses the returned GitHub Access Token to call GitHub
 ```
 
-A Principal Token cache key includes at least:
-
-```text
-User: iss + sub
-Agent identity
-```
-
-It may also include the Session ID so Alice's logout immediately clears the current session cache. The current user must never be stored in an ordinary mutable field on the shared client. Otherwise, concurrent requests from Alice and Bob could use the wrong identity.
+The Principal cache is keyed by digests of the application session ID, ID Token, and Agent Token. On logout, the application stops using the session and calls `ClearUserSession`; this removes only that session's process-local entries and detaches its in-flight exchanges. Later requests cannot join those old exchanges, and old results cannot refill the cleared cache or overwrite a newer entry. Other sessions are unaffected. An already-started call may still complete; clearing the cache does not cancel it or revoke issued JWTs. Background waits stop when their original Principal is no longer cached and never exchange a replacement. The current user must never be stored in a mutable field on the shared client.
 
 When multiple Agent instances share sessions or require horizontal scaling, sessions and authorization state belong in shared storage that provides consistency and encryption, not only in the memory of one process.
 
@@ -607,17 +581,19 @@ sequenceDiagram
     Credential->>Credential: Query Alice + sample-agent authorization record
 
     alt Alice authorizes for the first time
-        Credential-->>Agent: AuthorizationRequired(URL, expiry)
-        Agent-->>Browser: Open GitHub authorization page
-        Note over Agent,Credential: Agent starts bounded background retries
-        Browser->>GitHubAuth: Alice clicks Authorize
-        GitHubAuth-->>Browser: Redirect to credential provider with code + state
-        Browser->>Credential: GET /oauth2/callback?code=...&state=...
-        Credential->>GitHubAuth: Exchange code for tokens
-        GitHubAuth-->>Credential: Access Token + Refresh Token
-        Credential->>Credential: Encrypt and store Alice's delegation for sample-agent
-        Credential-->>Browser: HTTP 200 authorization-complete page; may close
-        Agent->>Credential: Retry Principal Token + github-3lo in background
+        Credential-->>Agent: AuthorizationRequired(GitHub URL, expiry)
+        Agent-->>Browser: Open GitHub authorization link in a popup
+        Note over Agent,Credential: Agent polls with the original Principal
+        Browser->>GitHubAuth: Alice selects a GitHub account and authorizes
+        GitHubAuth-->>Browser: Redirect with code and state
+        Browser->>Credential: GET /oauth2/callback with code and state
+        Credential->>Credential: Claim pending authorization once
+        Credential->>GitHubAuth: Exchange code with PKCE
+        GitHubAuth-->>Credential: Access Token and optional Refresh Token
+        Credential->>GitHubAPI: Verify account and grants with /user
+        Credential->>Credential: Recheck access and store Alice's encrypted delegation
+        Credential-->>Browser: Show success and attempt to close popup
+        Agent->>Credential: Retry the original resource request
     else Alice has already authorized
         Credential->>Credential: Check or refresh Access Token
     end
@@ -630,16 +606,16 @@ sequenceDiagram
 
 ## Trust boundaries and security requirements
 
-1. Only the Agent login endpoint needs to understand the Keycloak ID Token. Downstream components must not independently reimplement Keycloak login semantics.
+1. The Agent handles its own Keycloak login and keeps resource polling in the original application session. The identity service verifies the login ID Token at Principal exchange. GitHub and tool calls do not receive the Keycloak ID Token.
 2. The identity provider is the sole issuer of internal Principal Tokens. Downstream services validate signatures against its fixed issuer and JWKS.
 3. The credential provider must require `aud=credential-provider`; signature and expiration validation alone are insufficient.
 4. ID Tokens, Agent Tokens, Principal Tokens, and GitHub tokens must travel over Transport Layer Security (TLS).
 5. Client Secrets, Access Tokens, and Refresh Tokens must not appear in logs, events, or ordinary CR fields.
 6. OAuth `state` must have high entropy, single-use semantics, a short lifetime, and binding to the original request. OIDC login must also validate `nonce` and use PKCE when supported.
-7. The Redirect URI must exactly match the value registered with the GitHub OAuth App. The callback result page must not redirect to a client-provided address.
+7. The Redirect URI must exactly match the value registered with the GitHub OAuth App. The identity service responds on that callback URL and does not redirect the browser.
 8. GitHub credentials must be encrypted at rest. Key Management Service (KMS) envelope encryption or an equivalent key-management scheme is recommended.
 9. Sessions, Principal Token caches, and credential queries must be isolated by user. Delegations and delegation caches must also be isolated by AgentIdentity so that one AgentIdentity cannot reuse another AgentIdentity's authorization.
-10. User logout must clear related Principal Token caches. AgentRole changes must invalidate authorization caches. GitHub authorization revocation, when detected, must invalidate the delegation.
+10. User logout must stop use of that session and clear related Principal cache entries. Cluster-side permission changes take effect when observed by the serving replica. GitHub revocation is detected on a fresh probe; successful probes may be cached for up to 60 seconds.
 
 ## Common misconceptions
 
@@ -690,10 +666,10 @@ The platform must define and implement:
 - Authorization rules for `ExchangePrincipalToken`.
 - The `GetResourceOAuth2Token("github-3lo")` API and SDK.
 - `CredentialProvider` configuration parsing.
-- OAuth session handling, callback routing, and a safe result page.
+- OAuth session handling, one-time code exchange in the callback, and browser result pages.
 - Encryption, storage, refresh, invalidation, and auditing for third-party credentials.
 
-The repository already provides identity issuance abstractions, JWT validation, Gateway Tokens, and related foundations. It does not yet implement a complete third-party OAuth delegation API. Calls in this document explain the user journey. The companion proposal defines normative service contracts, CRDs, error semantics, and security constraints.
+Calls in this document explain the user journey. The companion proposal defines normative service contracts, CRDs, error semantics, and security constraints.
 
 ## Flow summary
 
@@ -707,8 +683,9 @@ The complete flow can be condensed into nine steps:
 4. The LLM selects a tool that requires GitHub
 5. The SDK exchanges Alice's ID Token + Agent Token for a Principal Token
 6. The SDK requests CredentialProvider/github-3lo with the Principal Token
-7. On first use, Alice authorizes on GitHub; the credential provider stores
-   the Access Token and Refresh Token
+7. On first use, Alice opens GitHub directly and authorizes. The popup
+   follows GitHub's redirect to the identity service, which exchanges the code,
+   saves the delegation, and shows the result.
 8. Background retries obtain a valid GitHub Access Token and resume the
    original tool call
 9. The tool calls the GitHub API with the GitHub Access Token; the credential

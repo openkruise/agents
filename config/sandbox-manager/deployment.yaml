@@ -47,6 +47,12 @@ spec:
             # - --quota-redis-operation-timeout=50ms
             # - --quota-anti-drift-interval=5m
             # - --quota-anti-drift-grace=10m
+            # Optional identity issuer. Use a dedicated client certificate with
+            # URI SAN spiffe://agents.kruise.io/control-plane/sandbox-manager.
+            # - --agent-token-issuer-url=https://agent-identity-provider-control-plane.sandbox-system.svc:9444
+            # - --agent-token-issuer-ca-file=/etc/agent-token-issuer/server-ca.crt
+            # - --agent-token-issuer-client-cert-file=/etc/agent-token-issuer/tls.crt
+            # - --agent-token-issuer-client-key-file=/etc/agent-token-issuer/tls.key
             # OpenTelemetry tracing (uncomment and configure to enable).
             # The bundled demo Collector (config/otel-collector) serves plaintext
             # gRPC without TLS, hence insecure=true; switch to false only after
@@ -54,6 +60,10 @@ spec:
             # - --tracing-mode=otel
             # - --tracing-endpoint=otel-collector:4317
             # - --tracing-insecure=true
+          # volumeMounts:
+          #   - name: agent-token-issuer
+          #     mountPath: /etc/agent-token-issuer
+          #     readOnly: true
           ports:
             - containerPort: 8080
               name: http-manager
@@ -149,3 +159,9 @@ spec:
         - name: envoy-config
           configMap:
             name: sandbox-manager-envoy-config
+        # - name: agent-token-issuer
+        #   csi:
+        #     driver: secrets-store.csi.k8s.io
+        #     readOnly: true
+        #     volumeAttributes:
+        #       secretProviderClass: agent-token-issuer-manager-client

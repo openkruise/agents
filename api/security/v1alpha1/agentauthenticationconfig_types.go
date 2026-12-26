@@ -71,14 +71,10 @@ type AgentAuthenticationConfigStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Issuer is the issuer identifier read from the discovery document. It is
-	// resolved rather than configured, and an ID token must match it exactly.
+	// JWT holds the discovery results for a JWT issuer. It is unset when
+	// discovery has not succeeded for the observed generation.
 	// +optional
-	Issuer string `json:"issuer,omitempty"`
-
-	// JWKSURI is the key set location read from the discovery document.
-	// +optional
-	JWKSURI string `json:"jwksUri,omitempty"`
+	JWT *JWTAuthenticationStatus `json:"jwt,omitempty"`
 
 	// Conditions holds the observations of the config's state. Ready is True
 	// when the current generation validated and discovery succeeded.
@@ -88,10 +84,22 @@ type AgentAuthenticationConfigStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
+// JWTAuthenticationStatus holds the resolved OIDC discovery metadata.
+type JWTAuthenticationStatus struct {
+	// Issuer is the issuer identifier read from the discovery document. It is
+	// resolved rather than configured, and an ID token must match it exactly.
+	// +optional
+	Issuer string `json:"issuer,omitempty"`
+
+	// JWKSURI is the key set location read from the discovery document.
+	// +optional
+	JWKSURI string `json:"jwksUri,omitempty"`
+}
+
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=aac,categories=agents
-// +kubebuilder:printcolumn:name="Issuer",type=string,JSONPath=`.status.issuer`
+// +kubebuilder:printcolumn:name="Issuer",type=string,JSONPath=`.status.jwt.issuer`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 

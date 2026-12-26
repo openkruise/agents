@@ -15,12 +15,13 @@ RUN go mod download
 # IMPORTANT: copy the whole cmd/agent-identity-provider/ directory and build by
 # package path. A single-file build silently drops sibling files.
 #
-# proto/ and test/ are deliberately absent: nothing in this binary's dependency
-# closure reaches them, unlike the controller image.
+# Agent Token 投递通过 pkg/identity 依赖 runtime 和生成的 envd 客户端，
+# 因此需要复制 proto/；生产构建仍不需要 test/。
 COPY ../cmd/agent-identity-provider/ cmd/agent-identity-provider/
 COPY ../api api/
 COPY ../pkg pkg/
 COPY ../client client/
+COPY ../proto proto/
 
 # Build
 # the GOARCH has not a default value to allow the binary be built according to the host where the command

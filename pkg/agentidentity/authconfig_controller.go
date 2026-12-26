@@ -18,9 +18,12 @@ package agentidentity
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"reflect"
+	"strings"
 	"time"
 
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
@@ -91,14 +94,62 @@ type AuthConfigReconciler struct {
 // Like the AgentIdentity controller, this is a no-op when the CRD is not
 // installed, so a cluster that has not opted into the identity path does not
 // run it.
-func AddAuthConfig(mgr ctrl.Manager) error {
+func AddAuthConfig(mgr ctrl.Manager, browserOIDCConfigFile string) error {
 	if !discovery.DiscoverGVK(authConfigKind) {
 		return nil
 	}
+	discoverOIDC, err := authConfigDiscovery(browserOIDCConfigFile)
+	if err != nil {
+		return err
+	}
 	return (&AuthConfigReconciler{
 		Client:   mgr.GetClient(),
-		discover: oidc.Discover,
+		discover: discoverOIDC,
 	}).SetupWithManager(mgr)
+}
+
+func authConfigDiscovery(browserOIDCConfigFile string) (func(context.Context, string, oidc.Options) (oidc.Discovered, error), error) {
+	type discoveryPolicy struct {
+		issuer, address string
+		client          *http.Client
+	}
+	trusted := map[string]discoveryPolicy{}
+	if browserOIDCConfigFile != "" {
+		configs, err := readBrowserClientConfigs(browserOIDCConfigFile)
+		if err != nil {
+			return nil, err
+		}
+		for _, cfg := range configs {
+			outbound, address, err := cfg.outbound()
+			if err != nil {
+				return nil, err
+			}
+			url := cfg.discoveryURL()
+			if _, exists := trusted[url]; exists {
+				return nil, errors.New("duplicate browser OIDC discovery URL")
+			}
+			trusted[url] = discoveryPolicy{issuer: cfg.Issuer, address: address, client: outbound}
+		}
+	}
+	public := oauthOutbound(nil, nil)
+	return func(ctx context.Context, discoveryURL string, opts oidc.Options) (oidc.Discovered, error) {
+		policy, allowed := trusted[strings.TrimSuffix(discoveryURL, "/")]
+		if !allowed {
+			return oidc.DiscoverWithClient(ctx, public, discoveryURL, opts)
+		}
+		resolved, err := oidc.DiscoverWithClient(ctx, policy.client, discoveryURL, opts)
+		if err != nil {
+			return oidc.Discovered{}, err
+		}
+		if resolved.Issuer != policy.issuer {
+			return oidc.Discovered{}, oidc.ErrIssuerMismatch
+		}
+		jwks, err := parseOAuthURL(resolved.JWKSURI)
+		if err != nil || oauthAddress(jwks) != policy.address {
+			return oidc.Discovered{}, errors.New("configured OIDC issuer advertises a JWKS URI outside its HTTPS origin")
+		}
+		return resolved, nil
+	}, nil
 }
 
 func (r *AuthConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -125,11 +176,14 @@ func (r *AuthConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	original := config.DeepCopy()
 	config.Status.ObservedGeneration = config.Generation
-	// Status is only overwritten on success. Keeping the last good values
-	// through a transient outage would be misleading, so they are cleared
-	// whenever the current generation is not resolved.
-	config.Status.Issuer = resolved.Issuer
-	config.Status.JWKSURI = resolved.JWKSURI
+	// Clear any previous resolution when the current generation cannot be resolved.
+	config.Status.JWT = nil
+	if ready.Status == metav1.ConditionTrue {
+		config.Status.JWT = &securityv1alpha1.JWTAuthenticationStatus{
+			Issuer:  resolved.Issuer,
+			JWKSURI: resolved.JWKSURI,
+		}
+	}
 	apiMeta.SetStatusCondition(&config.Status.Conditions, ready)
 
 	if !reflect.DeepEqual(original.Status, config.Status) {
@@ -159,11 +213,10 @@ func (r *AuthConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 // successfully, so discovery can be skipped.
 //
 // Every part of the recorded state has to agree with the spec in front of us:
-// the status generation, the condition's own generation, a True status, and a
-// non-empty issuer. A mismatch in any of them means what is recorded describes
-// a different spec, or a failure, and discovery runs again.
+// the status generation, the condition's own generation, a True status, and
+// a non-empty issuer in the JWT status.
 func alreadyResolved(config *securityv1alpha1.AgentAuthenticationConfig) bool {
-	if config.Status.ObservedGeneration != config.Generation || config.Status.Issuer == "" {
+	if config.Status.ObservedGeneration != config.Generation || config.Status.JWT == nil || config.Status.JWT.Issuer == "" {
 		return false
 	}
 	ready := apiMeta.FindStatusCondition(config.Status.Conditions, securityv1alpha1.ConditionReady)

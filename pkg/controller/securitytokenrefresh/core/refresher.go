@@ -35,7 +35,7 @@ import (
 // Refresher performs the actual security-token refresh on a single sandbox.
 //
 // Implementations must guarantee the following ordering invariants:
-//  1. Issue a new token via identity.IssueSandboxToken.
+//  1. Issue a new token via identity.RenewSandboxToken.
 //  2. Propagate the new token to the runtime via identity.PropagateSandboxToken,
 //     over the transport resolved for the sandbox.
 //  3. Only after a successful propagation, patch the sandbox annotation
@@ -89,7 +89,7 @@ func (r *defaultRefresher) Refresh(ctx context.Context, sbx *agentsv1alpha1.Sand
 		return nil, fmt.Errorf("resolve runtime transport: %w", err)
 	}
 
-	tokenResp, err := identity.IssueSandboxToken(ctx, sbx)
+	tokenResp, err := identity.RenewSandboxToken(ctx, sbx)
 	if err != nil {
 		return nil, fmt.Errorf("issue token: %w", err)
 	}

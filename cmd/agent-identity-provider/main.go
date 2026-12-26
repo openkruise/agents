@@ -57,7 +57,7 @@ func main() {
 	var metricsAddr, probeAddr string
 	var enableLeaderElection bool
 	var issuerCfg agentidentity.IssuerConfig
-	var encryptionKeyDir, userInfoKeyDir string
+	var encryptionKeyDir, userInfoKeyDir, agentEnvKeyDir string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
@@ -82,12 +82,20 @@ func main() {
 		"Private key for --tls-cert-file. Required with --signing-key-file.")
 	flag.StringVar(&issuerCfg.BindAddress, "issuer-bind-address", ":8443",
 		"The address the discovery and JWKS endpoints bind to.")
+	flag.StringVar(&issuerCfg.ControlPlaneBindAddress, "controlplane-bind-address", "",
+		"Bind address for the dedicated mTLS token issuer, for example :9444. Empty disables it.")
+	flag.StringVar(&issuerCfg.ControlPlaneTLSCertFile, "controlplane-tls-cert-file", "", "Serving certificate for control plane issuance.")
+	flag.StringVar(&issuerCfg.ControlPlaneTLSKeyFile, "controlplane-tls-key-file", "", "Serving private key for control plane issuance.")
+	flag.StringVar(&issuerCfg.ControlPlaneClientCAFile, "controlplane-client-ca-file", "", "Dedicated CA for control plane client certificates.")
+	flag.StringVar(&agentEnvKeyDir, "agent-envinfo-key-dir", "", "Separate keyring directory for the encrypted Agent Token envInfo claim.")
 	flag.StringVar(&encryptionKeyDir, "encryption-key-dir", "",
 		"Directory of root keys sealing persisted credential records, one file per key ID "+
 			"alongside an \"active\" file naming which of them seals. Empty disables credential storage.")
 	flag.StringVar(&userInfoKeyDir, "userinfo-key-dir", "",
 		"Directory of root keys sealing the userinfo claim of a principal token, laid out like "+
 			"--encryption-key-dir. Empty disables ExchangePrincipalToken.")
+	flag.StringVar(&issuerCfg.CredentialStorageNamespace, "credential-storage-namespace", "", "Namespace for encrypted OAuth sessions and delegations.")
+	flag.StringVar(&issuerCfg.BrowserOIDCConfigFile, "browser-oidc-config-file", "", "JSON network policy for trusted private OIDC issuers used to verify user ID tokens.")
 
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
@@ -124,8 +132,13 @@ func main() {
 	// Without this nothing ever sets an AgentAuthenticationConfig Ready, and
 	// since authenticationRefs is required and every reference must be Ready, no
 	// AgentIdentity could reach Ready either.
-	if err := agentidentity.AddAuthConfig(mgr); err != nil {
+	if err := agentidentity.AddAuthConfig(mgr, issuerCfg.BrowserOIDCConfigFile); err != nil {
 		setupLog.Error(err, "unable to add the AgentAuthenticationConfig controller")
+		os.Exit(1)
+	}
+
+	if err := agentidentity.AddRoleReadiness(mgr); err != nil {
+		setupLog.Error(err, "unable to add AgentRole and AgentRoleBinding readiness controllers")
 		os.Exit(1)
 	}
 
@@ -146,28 +159,24 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Serves discovery, JWKS, and ExchangePrincipalToken. The returned Issuer
-	// is not otherwise used here: AddIssuer already wires it into that last
-	// endpoint, and nothing else in this process mints or verifies tokens.
-	if _, err := agentidentity.AddIssuer(mgr, issuerCfg); err != nil {
-		setupLog.Error(err, "unable to add the token issuer")
-		os.Exit(1)
-	}
-
-	// Loaded at startup so a missing or malformed key directory stops the
-	// process here, rather than surfacing on the first delegation a user tries
-	// to establish. Like the Issuer above, this is what will seal credential
-	// records once the credential API exists; nothing consumes it yet.
-	credentialKeys, err := loadEncryptionKeys(encryptionKeyDir)
+	issuerCfg.CredentialKeyring, err = loadEncryptionKeys(encryptionKeyDir)
 	if err != nil {
 		setupLog.Error(err, "unable to load the credential encryption keys")
 		os.Exit(1)
 	}
-	if credentialKeys != nil {
-		// The active key ID, never key material. It is the same value a sealed
-		// record carries, so an operator can tell which key sealed what.
-		setupLog.Info("credential record encryption is enabled",
-			"activeKeyID", credentialKeys.ActiveKeyID())
+	if issuerCfg.CredentialKeyring != nil {
+		setupLog.Info("credential encryption keys loaded", "activeKeyID", issuerCfg.CredentialKeyring.ActiveKeyID())
+	}
+	if agentEnvKeyDir != "" {
+		issuerCfg.AgentEnvKeyring, err = aead.LoadKeyringFromDir(agentEnvKeyDir)
+		if err != nil {
+			setupLog.Error(err, "unable to load the Agent Token envInfo keys")
+			os.Exit(1)
+		}
+	}
+	if _, err := agentidentity.AddIssuer(mgr, issuerCfg); err != nil {
+		setupLog.Error(err, "unable to add the token issuer")
+		os.Exit(1)
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

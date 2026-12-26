@@ -79,6 +79,12 @@ spec:
           - --leader-elect
           - --health-probe-bind-address=:8081
           - --webhook-cert-path=/home/nonroot/sandbox-controller-webhook-certs
+          # Optional identity issuer. Use a dedicated client certificate with
+          # URI SAN spiffe://agents.kruise.io/control-plane/agent-sandbox-controller.
+          # - --agent-token-issuer-url=https://agent-identity-provider-control-plane.sandbox-system.svc:9444
+          # - --agent-token-issuer-ca-file=/etc/agent-token-issuer/server-ca.crt
+          # - --agent-token-issuer-client-cert-file=/etc/agent-token-issuer/tls.crt
+          # - --agent-token-issuer-client-key-file=/etc/agent-token-issuer/tls.key
           # OpenTelemetry tracing (uncomment to enable).
           # The bundled demo Collector (config/otel-collector) serves plaintext
           # gRPC without TLS, hence insecure=true; switch to false only after
@@ -95,6 +101,10 @@ spec:
           - name: CLUSTER_ID
             value: "e2e-cluster"
         ports: []
+        # volumeMounts:
+        #   - name: agent-token-issuer
+        #     mountPath: /etc/agent-token-issuer
+        #     readOnly: true
         securityContext:
           readOnlyRootFilesystem: false
           allowPrivilegeEscalation: false
@@ -123,4 +133,11 @@ spec:
             cpu: 10m
             memory: 64Mi
       serviceAccountName: controller-manager
+      # volumes:
+      #   - name: agent-token-issuer
+      #     csi:
+      #       driver: secrets-store.csi.k8s.io
+      #       readOnly: true
+      #       volumeAttributes:
+      #         secretProviderClass: agent-token-issuer-controller-client
       terminationGracePeriodSeconds: 10

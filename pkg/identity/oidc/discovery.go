@@ -76,6 +76,12 @@ func Discover(ctx context.Context, discoveryURL string, opts Options) (Discovere
 	return discoverWith(ctx, httpClient, discoveryURL, opts)
 }
 
+// DiscoverWithClient resolves the same OIDC metadata using the caller's
+// outbound policy. The client must enforce timeouts, TLS and redirect policy.
+func DiscoverWithClient(ctx context.Context, httpClient *http.Client, discoveryURL string, opts Options) (Discovered, error) {
+	return discoverWith(ctx, httpClient, discoveryURL, withDefaults(opts))
+}
+
 // discoverWith is Discover once the HTTP client is decided.
 //
 // Split out so tests can supply a client that trusts a local test server's
