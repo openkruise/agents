@@ -18,9 +18,12 @@ package sandboxset
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -82,6 +85,38 @@ func calculateSandboxSetStatusFromGroup(ctx context.Context, newStatus *agentsv1
 	newStatus.Replicas = int32(len(groups.Creating)) + int32(len(groups.Available)) + int32(len(dirtyScaleUp[expectations.Create])) // #nosec G115 -- K8s object count
 	log.Info("new status calculated", "replicas", newStatus.Replicas, "available", newStatus.AvailableReplicas,
 		"creating", len(groups.Creating), "dirtyCreating", len(dirtyScaleUp[expectations.Create]))
+}
+
+// addUnlistedCreates adds to the dirty creates every create that was pending
+// before the list but is neither listed nor still dirty, so the replicas count
+// each sandbox exactly once. Such a create was observed by the event handler
+// after the list, so it also returns the added names: when there are any, the
+// listed groups are incomplete.
+func addUnlistedCreates(dirty map[expectations.ScaleAction][]string, pending sets.String, groups GroupedSandboxes) (map[expectations.ScaleAction][]string, []string) {
+	if pending.Len() == 0 {
+		return dirty, nil
+	}
+	known := sets.New(dirty[expectations.Create]...)
+	for _, group := range [][]*agentsv1alpha1.Sandbox{groups.Creating, groups.Available, groups.Used, groups.Dead} {
+		for _, sbx := range group {
+			known.Insert(sbx.Name)
+		}
+	}
+	var missed []string
+	for _, name := range pending.List() {
+		if !known.Has(name) {
+			missed = append(missed, name)
+		}
+	}
+	if len(missed) == 0 {
+		return dirty, nil
+	}
+	out := maps.Clone(dirty)
+	if out == nil {
+		out = map[expectations.ScaleAction][]string{}
+	}
+	out[expectations.Create] = append(slices.Clone(dirty[expectations.Create]), missed...)
+	return out, missed
 }
 
 // scaleExpectationSatisfied logic:
