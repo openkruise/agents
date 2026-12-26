@@ -101,6 +101,54 @@ func TestWaitForApproval(t *testing.T) {
 	})
 }
 
+type reservingApprover struct {
+	fakeApprover
+	reserveCtx context.Context
+	released   int
+	reserveErr error
+}
+
+func (r *reservingApprover) Reserve(ctx context.Context) (context.Context, func(), error) {
+	if r.reserveErr != nil {
+		return ctx, nil, r.reserveErr
+	}
+	r.reserveCtx = context.WithValue(ctx, "reserved", true)
+	return r.reserveCtx, func() { r.released++ }, nil
+}
+
+func TestReserve(t *testing.T) {
+	Register(nil)
+	t.Cleanup(func() { Register(nil) })
+
+	t.Run("non-reservist returns ctx and no-op release", func(t *testing.T) {
+		Register(&fakeApprover{})
+		ctx := t.Context()
+		got, release, err := Reserve(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ctx, got)
+		require.NotNil(t, release)
+		release()
+	})
+
+	t.Run("reservist reserves context and returns release", func(t *testing.T) {
+		ra := &reservingApprover{}
+		Register(ra)
+		got, release, err := Reserve(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, true, got.Value("reserved"))
+		release()
+		assert.Equal(t, 1, ra.released)
+	})
+
+	t.Run("reservation error propagates", func(t *testing.T) {
+		boom := errors.New("busy")
+		Register(&reservingApprover{reserveErr: boom})
+		_, release, err := Reserve(t.Context())
+		require.ErrorIs(t, err, boom)
+		assert.Nil(t, release)
+	})
+}
+
 func TestMetadataValidator(t *testing.T) {
 	RegisterMetadataValidator(nil)
 	t.Cleanup(func() { RegisterMetadataValidator(nil) })
