@@ -377,6 +377,7 @@ func TestMySQLReloadDrainsOperationsBeforePublication(t *testing.T) {
 				return err
 			}},
 			{name: "DeleteKey", call: func(ctx context.Context) error { return st.DeleteKey(ctx, cached) }},
+			{name: "RenameKey", call: func(ctx context.Context) error { return st.RenameKey(ctx, cached, "queued") }},
 			{name: "ListByOwnerTeam", defaultTimeout: true, call: func(ctx context.Context) error {
 				_, err := st.ListByOwnerTeam(ctx, cached)
 				return err

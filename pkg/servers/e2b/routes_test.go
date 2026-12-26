@@ -62,6 +62,8 @@ func TestReadyBeforeConfigRoutes(t *testing.T) {
 		{auth, http.MethodPost, "/kruise/api/sandboxes/test/traffic-access-token"},
 		{auth, http.MethodGet, "/api-keys"},
 		{auth, http.MethodGet, "/kruise/api/api-keys"},
+		{auth, http.MethodPatch, "/api-keys/test"},
+		{auth, http.MethodPatch, "/kruise/api/api-keys/test"},
 	} {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
 			controller := NewController(ControllerOptions{ReadyBeforeConfig: true, KeyConfig: tt.keyConfig})
@@ -109,6 +111,10 @@ func (s *lookupKeyStorage) CreateKey(context.Context, *models.CreatedTeamAPIKey,
 }
 
 func (s *lookupKeyStorage) DeleteKey(context.Context, *models.CreatedTeamAPIKey) error {
+	return nil
+}
+
+func (s *lookupKeyStorage) RenameKey(context.Context, *models.CreatedTeamAPIKey, string) error {
 	return nil
 }
 
