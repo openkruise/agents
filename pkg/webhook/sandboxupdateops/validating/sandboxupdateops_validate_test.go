@@ -104,6 +104,29 @@ func TestCreate_ValidOps(t *testing.T) {
 	require.True(t, resp.Allowed, "expected allowed, got: %s", resp.Result)
 }
 
+func TestCreate_NameMustBeLabelValue(t *testing.T) {
+	tests := []struct {
+		name    string
+		opsName string
+		allowed bool
+	}{
+		{name: "63 characters", opsName: strings.Repeat("a", 63), allowed: true},
+		{name: "64 characters", opsName: strings.Repeat("a", 64), allowed: false},
+		{name: "253-character DNS subdomain", opsName: strings.Repeat("a.", 126) + "a", allowed: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			obj := validOps()
+			obj.Name = tt.opsName
+			resp := newTestHandler().Handle(context.TODO(), makeCreateRequest(t, obj))
+			require.Equal(t, tt.allowed, resp.Allowed, "response: %s", resp.Result)
+			if !tt.allowed {
+				require.Contains(t, resp.Result.Message, "metadata.name")
+			}
+		})
+	}
+}
+
 func TestCreate_SelectorNil(t *testing.T) {
 	obj := validOps()
 	obj.Spec.Selector = nil

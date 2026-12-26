@@ -73,6 +73,13 @@ func (h *SandboxUpdateOpsValidatingHandler) handleCreate(ctx context.Context, ob
 	var errList field.ErrorList
 	specPath := field.NewPath("spec")
 
+	// 0. The controller copies the ops name into a label on every Sandbox it
+	// claims, so the name must be a valid label value. Names are immutable,
+	// so checking on create is sufficient.
+	for _, msg := range validation.IsValidLabelValue(obj.Name) {
+		errList = append(errList, field.Invalid(field.NewPath("metadata", "name"), obj.Name, msg))
+	}
+
 	// 1. Validate Selector is non-empty and valid
 	if obj.Spec.Selector == nil {
 		errList = append(errList, field.Required(specPath.Child("selector"), "selector is required"))
