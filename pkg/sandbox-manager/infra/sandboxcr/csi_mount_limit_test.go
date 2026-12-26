@@ -181,6 +181,7 @@ func TestCloneSandbox_CSIMountLimit(t *testing.T) {
 				WaitReadyTimeout: 20 * time.Millisecond,
 				CloneTimeout:     time.Second,
 				Mounts:           cloneTestMounts(t, testInfra, tt.requestCount),
+				UserNamespace:    "sandbox-system",
 			})
 			require.Error(t, err)
 			assert.Nil(t, sbx)
@@ -195,6 +196,80 @@ func TestCloneSandbox_CSIMountLimit(t *testing.T) {
 				assert.Equal(t, tt.wantCode, managererrors.GetErrCode(err))
 			}
 			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
+func TestCloneSandboxRestoredMountAuthorization(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		foreign     bool
+		wantErr     string
+		wantCode    managererrors.ErrorCode
+		wantCreated bool
+	}{
+		{name: "restored shared volume passes", wantErr: "sandbox create rejected", wantCreated: true},
+		{name: "restored foreign volume is rejected before create", foreign: true, wantErr: `volume "pv-foreign" not found`, wantCode: managererrors.ErrorBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testInfra, fc := NewTestInfra(t, config.SandboxManagerOptions{
+				MaxClaimWorkers: 1,
+				MaxCreateQPS:    1000,
+			})
+			const checkpointID = "restored-mount-auth"
+			volumeID := "test-volume"
+			createTestMountVolume(t, testInfra)
+			if tt.foreign {
+				volumeID = "pv-foreign"
+				require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{Name: "pvc-foreign", Namespace: "other-team"},
+					Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-foreign"},
+					Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+				}))
+				require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolume{
+					ObjectMeta: metav1.ObjectMeta{Name: "pv-foreign"},
+					Spec: corev1.PersistentVolumeSpec{
+						PersistentVolumeSource: corev1.PersistentVolumeSource{
+							CSI: &corev1.CSIPersistentVolumeSource{Driver: "test-driver", VolumeHandle: "pv-foreign"},
+						},
+						ClaimRef: &corev1.ObjectReference{Namespace: "other-team", Name: "pvc-foreign"},
+					},
+				}))
+			}
+			raw, err := json.Marshal([]v1alpha1.CSIMountConfig{{PvName: volumeID, MountPath: "/mnt/0"}})
+			require.NoError(t, err)
+			createCloneTestSource(t, fc, testInfra.Cache, newCloneTestTemplate(checkpointID), map[string]string{
+				v1alpha1.AnnotationCSIVolumeConfig: string(raw),
+			})
+
+			var created atomic.Int32
+			origCreateSandbox := DefaultCreateSandbox
+			DefaultCreateSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, c client.Client) (*v1alpha1.Sandbox, error) {
+				created.Add(1)
+				return nil, apierrors.NewBadRequest("sandbox create rejected")
+			}
+			t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
+
+			// No request mounts: the effective set is restored from the
+			// checkpoint annotation and must be authorized against the caller's
+			// team namespace before any create.
+			_, _, err = testInfra.CloneSandbox(t.Context(), infra.CloneSandboxOptions{
+				User:             "test-user",
+				CheckPointID:     checkpointID,
+				WaitReadyTimeout: 20 * time.Millisecond,
+				CloneTimeout:     time.Second,
+				UserNamespace:    "sandbox-system",
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			if tt.wantCode != "" {
+				assert.Equal(t, tt.wantCode, managererrors.GetErrCode(err))
+			}
+			if tt.wantCreated {
+				assert.Equal(t, int32(1), created.Load(), "authorized restore must reach create")
+			} else {
+				assert.Zero(t, created.Load(), "denied restore must not reach create")
+			}
 		})
 	}
 }

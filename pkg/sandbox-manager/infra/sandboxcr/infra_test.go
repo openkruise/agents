@@ -1126,6 +1126,7 @@ func TestInfra_CloneSandboxDoesNotRetryCSIMountFailure(t *testing.T) {
 		WaitReadyTimeout: 30 * time.Second,
 		CloneTimeout:     300 * time.Millisecond,
 		Mounts:           cloneTestMounts(t, infraInstance, 1),
+		UserNamespace:    "sandbox-system",
 	}
 	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
 	require.Error(t, err)

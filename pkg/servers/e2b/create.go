@@ -231,6 +231,7 @@ func (sc *Controller) createSandboxWithClaim(ctx context.Context, request models
 		ReturnSandboxIP:   request.Extensions.ReturnPodIP,
 		Lifecycle:         buildLifecycleOptions(request),
 		Mounts:            buildMountOptions(request),
+		UserNamespace:     sc.volumeNamespaceOfUser(user),
 		OpenKruise: infra.OpenKruiseClaimOptions{
 			CreateOnNoStock:         request.Extensions.CreateOnNoStock,
 			ReserveFailedSandboxFor: request.Extensions.ReserveFailedSandboxFor,
@@ -300,6 +301,7 @@ func (sc *Controller) createSandboxWithClone(ctx context.Context, request models
 		ReturnSandboxIP:   request.Extensions.ReturnPodIP,
 		Lifecycle:         buildLifecycleOptions(request),
 		Mounts:            buildMountOptions(request),
+		UserNamespace:     sc.volumeNamespaceOfUser(user),
 		OpenKruise: infra.OpenKruiseCloneOptions{
 			Name:                    request.Extensions.Name,
 			GenerateName:            request.Extensions.GenerateName,
@@ -519,12 +521,9 @@ func (sc *Controller) mergeVolumeMounts(ctx context.Context, request *models.New
 		return nil
 	}
 	log := klog.FromContext(ctx)
-	namespace := sc.getNamespaceOfUser(user)
-	if namespace == "" {
-		namespace = sc.mgrOpts.SystemNamespace
-	}
+	namespace := sc.volumeNamespaceOfUser(user)
 
-	volumes, err := sc.manager.ListVolumes(ctx, namespace, user.ID.String())
+	volumes, err := sc.manager.ListVolumes(ctx, namespace)
 	if err != nil {
 		log.Error(err, "Failed to list volumes for volumeMounts resolution", "namespace", namespace)
 		return &web.ApiError{Code: http.StatusInternalServerError, Message: "Failed to list volumes"}

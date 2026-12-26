@@ -146,9 +146,19 @@ func (mounts requestMounts) applyStorageAuth(annotations map[string]string) {
 	}
 }
 
-func (i *Infra) resolveRequestMounts(ctx context.Context, mounts []infra.MountConfig) (requestMounts, error) {
+// resolveRequestMounts authorizes and prepares the requested mounts against
+// the caller's team namespace; authorization runs once per request before any
+// mount is prepared.
+func (i *Infra) resolveRequestMounts(ctx context.Context, callerNamespace string, mounts []infra.MountConfig) (requestMounts, error) {
 	if len(mounts) == 0 {
 		return requestMounts{}, nil
+	}
+	volumeIDs := make([]string, 0, len(mounts))
+	for _, mount := range mounts {
+		volumeIDs = append(volumeIDs, mount.VolumeID)
+	}
+	if err := i.authorizeMountVolumes(ctx, callerNamespace, volumeIDs); err != nil {
+		return requestMounts{}, err
 	}
 	configs := make([]v1alpha1.CSIMountConfig, 0, len(mounts))
 	for _, mount := range mounts {

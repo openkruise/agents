@@ -608,11 +608,12 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 			name:      "claim with csi mount",
 			available: 1,
 			options: infra.ClaimSandboxOptions{
-				User:         user,
-				Template:     existTemplate,
-				ClaimTimeout: 500 * time.Millisecond,
-				InitRuntime:  &infra.InitRuntimeOptions{},
-				Mounts:       []infra.MountConfig{{VolumeID: "test-volume", MountPath: "/mnt/data"}},
+				User:          user,
+				Template:      existTemplate,
+				ClaimTimeout:  500 * time.Millisecond,
+				InitRuntime:   &infra.InitRuntimeOptions{},
+				Mounts:        []infra.MountConfig{{VolumeID: "test-volume", MountPath: "/mnt/data"}},
+				UserNamespace: "sandbox-system",
 			},
 			preProcess: createTestMountVolume,
 			preModifier: func(sbx *v1alpha1.Sandbox, infra *Infra) {

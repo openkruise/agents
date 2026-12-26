@@ -202,6 +202,84 @@ func TestCreateVolume(t *testing.T) {
 			errorCode:   http.StatusBadRequest,
 		},
 		{
+			name: "same-name bound team volume is returned idempotently",
+			setupReq: func(t *testing.T) *http.Request {
+				storageClass := "standard"
+				require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "test-volume-existing", Namespace: "sandbox-system",
+					},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						VolumeName:       "pv-test-volume-existing",
+						AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+						StorageClassName: &storageClass,
+						Resources: corev1.VolumeResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+						},
+					},
+					Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+				}))
+				req := NewRequest(t, nil, models.NewVolumeRequest{Name: "test-volume-existing"}, nil, user)
+				req.Header.Set(models.ExtensionHeaderVolumeSize, "1Gi")
+				req.Header.Set(models.ExtensionHeaderVolumeStorageClass, "standard")
+				req.Header.Set(models.ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
+				return req
+			},
+		},
+		{
+			name: "same-name volume with different size is rejected with conflict",
+			setupReq: func(t *testing.T) *http.Request {
+				storageClass := "standard"
+				require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "test-volume-mismatch", Namespace: "sandbox-system",
+					},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						VolumeName:       "pv-test-volume-mismatch",
+						StorageClassName: &storageClass,
+						Resources: corev1.VolumeResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("2Gi")},
+						},
+					},
+					Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+				}))
+				req := NewRequest(t, nil, models.NewVolumeRequest{Name: "test-volume-mismatch"}, nil, user)
+				req.Header.Set(models.ExtensionHeaderVolumeSize, "1Gi")
+				req.Header.Set(models.ExtensionHeaderVolumeStorageClass, "standard")
+				req.Header.Set(models.ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
+				return req
+			},
+			expectError: "different size, storage class, or access mode",
+			errorCode:   http.StatusConflict,
+		},
+		{
+			name: "same-name controller-owned claim is rejected with conflict",
+			setupReq: func(t *testing.T) *http.Request {
+				isController := true
+				require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "test-volume-controlled", Namespace: "sandbox-system",
+						OwnerReferences: []metav1.OwnerReference{{
+							APIVersion: "agents.kruise.io/v1alpha1",
+							Kind:       "Sandbox",
+							Name:       "sbx",
+							UID:        "sbx-uid",
+							Controller: &isController,
+						}},
+					},
+					Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-test-volume-controlled"},
+					Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+				}))
+				req := NewRequest(t, nil, models.NewVolumeRequest{Name: "test-volume-controlled"}, nil, user)
+				req.Header.Set(models.ExtensionHeaderVolumeSize, "1Gi")
+				req.Header.Set(models.ExtensionHeaderVolumeStorageClass, "standard")
+				req.Header.Set(models.ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
+				return req
+			},
+			expectError: "controller-owned claim",
+			errorCode:   http.StatusConflict,
+		},
+		{
 			name: "invalid volume name too long",
 			setupReq: func(t *testing.T) *http.Request {
 				req := NewRequest(t, nil, models.NewVolumeRequest{
@@ -227,7 +305,11 @@ func TestCreateVolume(t *testing.T) {
 				if tt.errorCode != 0 {
 					assert.Equal(t, tt.errorCode, apiErr.Code)
 				}
-				assert.Contains(t, apiErr.Message, tt.expectError)
+				if tt.errorCode == http.StatusNotFound {
+					assert.Equal(t, tt.expectError, apiErr.Message)
+				} else {
+					assert.Contains(t, apiErr.Message, tt.expectError)
+				}
 			} else {
 				require.Nil(t, apiErr, "unexpected error: %v", apiErr)
 				require.NotNil(t, resp.Body, "response body should not be nil")
@@ -397,7 +479,11 @@ func TestListVolumes(t *testing.T) {
 				if tt.errorCode != 0 {
 					assert.Equal(t, tt.errorCode, apiErr.Code)
 				}
-				assert.Contains(t, apiErr.Message, tt.expectError)
+				if tt.errorCode == http.StatusNotFound {
+					assert.Equal(t, tt.expectError, apiErr.Message)
+				} else {
+					assert.Contains(t, apiErr.Message, tt.expectError)
+				}
 			} else {
 				require.Nil(t, apiErr, "unexpected error: %v", apiErr)
 				assert.NotNil(t, resp.Body, "response body should not be nil")
@@ -421,9 +507,6 @@ func TestGetVolume(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pvc-get-bound",
 			Namespace: "sandbox-system",
-			Annotations: map[string]string{
-				v1alpha1.AnnotationOwner: user.ID.String(),
-			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			VolumeName: "pv-get-bound",
@@ -431,6 +514,21 @@ func TestGetVolume(t *testing.T) {
 		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	require.NoError(t, fc.Create(t.Context(), pvcGetBound))
+	// A foreign owner annotation must not hide a volume in the caller's team
+	// namespace; ownership is the team (namespace), not the individual key.
+	pvcGetAnnotated := pvcGetBound.DeepCopy()
+	pvcGetAnnotated.Name = "pvc-get-annotated"
+	pvcGetAnnotated.ResourceVersion = ""
+	pvcGetAnnotated.Annotations = map[string]string{v1alpha1.AnnotationOwner: "other-user"}
+	pvcGetAnnotated.Spec.VolumeName = "pv-get-annotated"
+	require.NoError(t, fc.Create(t.Context(), pvcGetAnnotated))
+	// A volume in another team namespace is not accessible to this caller.
+	pvcGetOtherNS := pvcGetBound.DeepCopy()
+	pvcGetOtherNS.Name = "pvc-get-other-ns"
+	pvcGetOtherNS.Namespace = "other-team"
+	pvcGetOtherNS.ResourceVersion = ""
+	pvcGetOtherNS.Spec.VolumeName = "pv-get-other-ns"
+	require.NoError(t, fc.Create(t.Context(), pvcGetOtherNS))
 	pvGetBound := &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "pv-get-bound"},
 		Spec: corev1.PersistentVolumeSpec{
@@ -440,7 +538,13 @@ func TestGetVolume(t *testing.T) {
 	pvGetNoClaim := &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "pv-get-no-claim"},
 	}
-	for _, pv := range []*corev1.PersistentVolume{pvGetBound, pvGetNoClaim} {
+	pvGetOtherNS := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-get-other-ns"},
+		Spec: corev1.PersistentVolumeSpec{
+			ClaimRef: &corev1.ObjectReference{Namespace: "other-team", Name: "pvc-get-other-ns"},
+		},
+	}
+	for _, pv := range []*corev1.PersistentVolume{pvGetBound, pvGetNoClaim, pvGetOtherNS} {
 		require.NoError(t, fc.Create(t.Context(), pv))
 	}
 
@@ -483,6 +587,22 @@ func TestGetVolume(t *testing.T) {
 			errorCode:   http.StatusNotFound,
 		},
 		{
+			name: "volume in another team namespace is hidden",
+			setupReq: func(t *testing.T) *http.Request {
+				return NewRequest(t, nil, nil, map[string]string{"volumeID": "pv-get-other-ns"}, user)
+			},
+			expectError: "Volume not found",
+			errorCode:   http.StatusNotFound,
+		},
+		{
+			name: "foreign owner annotation is ignored within the team namespace",
+			setupReq: func(t *testing.T) *http.Request {
+				return NewRequest(t, nil, nil, map[string]string{"volumeID": "pv-get-annotated"}, user)
+			},
+			wantName:     "pvc-get-annotated",
+			wantVolumeID: "pv-get-annotated",
+		},
+		{
 			name: "bound PVC returns its name",
 			setupReq: func(t *testing.T) *http.Request {
 				return NewRequest(t, nil, nil, map[string]string{
@@ -514,7 +634,11 @@ func TestGetVolume(t *testing.T) {
 				if tt.errorCode != 0 {
 					assert.Equal(t, tt.errorCode, apiErr.Code)
 				}
-				assert.Contains(t, apiErr.Message, tt.expectError)
+				if tt.errorCode == http.StatusNotFound {
+					assert.Equal(t, tt.expectError, apiErr.Message)
+				} else {
+					assert.Contains(t, apiErr.Message, tt.expectError)
+				}
 			} else {
 				require.Nil(t, apiErr, "unexpected error: %v", apiErr)
 				require.NotNil(t, resp.Body, "response body should not be nil")
@@ -572,29 +696,32 @@ func TestDeleteVolume(t *testing.T) {
 			errorCode:   http.StatusNotFound,
 		},
 		{
-			name: "foreign-owned volume answers like missing",
+			name: "volume in another team namespace answers like missing",
 			setupReq: func(t *testing.T) *http.Request {
 				fc := getTestCRClient(controller)
 				require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:      "pvc-del-foreign",
-						Namespace: "sandbox-system",
-						Annotations: map[string]string{
-							v1alpha1.AnnotationOwner: "other-user",
-						},
+						Name:      "pvc-del-other-ns",
+						Namespace: "other-team",
 					},
-					Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-del-foreign"},
+					Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-del-other-ns"},
 					Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 				}))
+				require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolume{
+					ObjectMeta: metav1.ObjectMeta{Name: "pv-del-other-ns"},
+					Spec: corev1.PersistentVolumeSpec{
+						ClaimRef: &corev1.ObjectReference{Namespace: "other-team", Name: "pvc-del-other-ns"},
+					},
+				}))
 				return NewRequest(t, nil, nil, map[string]string{
-					"volumeID": "pv-del-foreign",
+					"volumeID": "pv-del-other-ns",
 				}, user)
 			},
 			expectError: "Volume not found",
 			errorCode:   http.StatusNotFound,
 		},
 		{
-			name: "unowned volume answers like missing",
+			name: "bound team volume can be deleted",
 			setupReq: func(t *testing.T) *http.Request {
 				fc := getTestCRClient(controller)
 				require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
@@ -609,8 +736,6 @@ func TestDeleteVolume(t *testing.T) {
 					"volumeID": "pv-del-unowned",
 				}, user)
 			},
-			expectError: "Volume not found",
-			errorCode:   http.StatusNotFound,
 		},
 	}
 
@@ -624,7 +749,11 @@ func TestDeleteVolume(t *testing.T) {
 				if tt.errorCode != 0 {
 					assert.Equal(t, tt.errorCode, apiErr.Code)
 				}
-				assert.Contains(t, apiErr.Message, tt.expectError)
+				if tt.errorCode == http.StatusNotFound {
+					assert.Equal(t, tt.expectError, apiErr.Message)
+				} else {
+					assert.Contains(t, apiErr.Message, tt.expectError)
+				}
 			} else {
 				require.Nil(t, apiErr, "unexpected error: %v", apiErr)
 				assert.Equal(t, http.StatusNoContent, resp.Code)
@@ -633,12 +762,10 @@ func TestDeleteVolume(t *testing.T) {
 	}
 }
 
-// An unowned PVC is readable through GetVolume (unowned volumes are
-// accessible to any authenticated caller), but its name is not in the
-// owner-indexed volume list, so at sandbox creation it cannot be resolved
-// as a volume name. Only API-created volumes owned by the caller resolve
-// their names to volume IDs.
-func TestMergeVolumeMountsUnownedVolume(t *testing.T) {
+// A bound standalone PVC in the caller's team namespace resolves by name at
+// sandbox creation regardless of any owner annotation: volumes belong to the
+// team (namespace), not an individual API key.
+func TestMergeVolumeMountsTeamVolume(t *testing.T) {
 	controller, _, teardown := Setup(t)
 	defer teardown()
 
@@ -649,30 +776,24 @@ func TestMergeVolumeMountsUnownedVolume(t *testing.T) {
 	}
 
 	fc := getTestCRClient(controller)
-	pvcUnowned := &corev1.PersistentVolumeClaim{
+	pvcTeam := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pvc-merge-unowned",
+			Name:      "pvc-merge-team",
 			Namespace: "sandbox-system",
 		},
-		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-merge-unowned"},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-merge-team"},
 		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
-	require.NoError(t, fc.Create(t.Context(), pvcUnowned))
-	pvUnowned := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "pv-merge-unowned"},
-		Spec: corev1.PersistentVolumeSpec{
-			ClaimRef: &corev1.ObjectReference{Namespace: "sandbox-system", Name: "pvc-merge-unowned"},
-		},
-	}
-	require.NoError(t, fc.Create(t.Context(), pvUnowned))
+	require.NoError(t, fc.Create(t.Context(), pvcTeam))
 
 	request := &models.NewSandboxRequest{
-		VolumeMounts: []models.VolumeMount{{Name: "pvc-merge-unowned", Path: "/data"}},
+		VolumeMounts: []models.VolumeMount{{Name: "pvc-merge-team", Path: "/data"}},
 	}
 	apiErr := controller.mergeVolumeMounts(t.Context(), request, user)
-	require.NotNil(t, apiErr)
-	assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-	assert.Contains(t, apiErr.Message, `volume "pvc-merge-unowned" not found`)
+	require.Nil(t, apiErr)
+	assert.Equal(t, []v1alpha1.CSIMountConfig{
+		{PvName: "pv-merge-team", MountPath: "/data"},
+	}, request.Extensions.CSIMount.MountConfigs)
 }
 
 func TestValidateVolumeRequest_DefaultWaitBoundSeconds(t *testing.T) {

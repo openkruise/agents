@@ -156,6 +156,74 @@ func setupTestManager(t *testing.T, opts ...config.SandboxManagerOptions) (*Sand
 	return manager, fc
 }
 
+func TestSandboxManagerVolumeLookupAndBinding(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		pvcNamespace string
+		prebound     bool
+		controlled   bool
+		wantError    errors.ErrorCode
+	}{
+		{name: "team volume", pvcNamespace: "sandbox-system"},
+		{name: "pending claim", pvcNamespace: "sandbox-system", prebound: true, wantError: errors.ErrorBadRequest},
+		{name: "other team namespace", pvcNamespace: "other-team", wantError: errors.ErrorBadRequest},
+		{name: "sandbox-controlled claim", pvcNamespace: "sandbox-system", controlled: true, wantError: errors.ErrorBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			manager, fc := setupTestManager(t)
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "volume", Namespace: tt.pvcNamespace,
+				},
+				Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-volume"},
+				Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+			}
+			if tt.prebound {
+				pvc.Spec.VolumeName = ""
+				pvc.Status.Phase = corev1.ClaimPending
+			}
+			if tt.controlled {
+				pvc.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: "agents.kruise.io/v1alpha1",
+					Kind:       "Sandbox",
+					Name:       "sbx",
+					UID:        "sbx-uid",
+					Controller: ptr.To(true),
+				}}
+			}
+			require.NoError(t, fc.Create(t.Context(), pvc))
+			require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pv-volume"},
+				Spec: corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{
+					Namespace: pvc.Namespace, Name: pvc.Name, UID: pvc.UID,
+				}},
+			}))
+			const callerNamespace = "sandbox-system"
+			volume, err := manager.GetVolume(t.Context(), callerNamespace, "pv-volume")
+			if tt.wantError != "" {
+				assert.Nil(t, volume)
+				require.Error(t, err)
+				assert.Equal(t, errors.ErrorNotFound, errors.GetErrCode(err))
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, volume)
+				assert.Equal(t, "volume", volume.Name)
+			}
+			missing, missingErr := manager.GetVolume(t.Context(), callerNamespace, "pv-missing")
+			assert.Nil(t, missing)
+			assert.Equal(t, errors.ErrorNotFound, errors.GetErrCode(missingErr))
+			err = manager.DeleteVolume(t.Context(), callerNamespace, "pv-volume")
+			if tt.wantError != "" {
+				require.Error(t, err)
+				require.NoError(t, fc.Get(t.Context(), ctrlclient.ObjectKeyFromObject(pvc), &corev1.PersistentVolumeClaim{}))
+			} else {
+				require.NoError(t, err)
+				assert.True(t, apierrors.IsNotFound(fc.Get(t.Context(), ctrlclient.ObjectKeyFromObject(pvc), &corev1.PersistentVolumeClaim{})))
+			}
+		})
+	}
+}
+
 func CreateSandboxWithStatus(t *testing.T, client ctrlclient.Client, sbx *agentsv1alpha1.Sandbox) {
 	t.Helper()
 	ctx := t.Context()

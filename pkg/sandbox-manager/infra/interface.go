@@ -141,7 +141,6 @@ type DeleteCheckpointOptions struct {
 type CreateVolumeOptions struct {
 	Namespace        string
 	Name             string
-	UserID           string
 	StorageSize      resource.Quantity
 	StorageClass     string
 	AccessMode       string
@@ -150,19 +149,16 @@ type CreateVolumeOptions struct {
 
 type ListVolumesOptions struct {
 	Namespace string
-	UserID    string
 }
 
 type GetVolumeOptions struct {
 	Namespace string
 	VolumeID  string
-	UserID    string
 }
 
 type DeleteVolumeOptions struct {
 	Namespace string
 	VolumeID  string
-	UserID    string
 }
 
 type VolumeInfo struct {
@@ -267,11 +263,8 @@ type Infrastructure interface {
 	DeleteCheckpoint(ctx context.Context, opts DeleteCheckpointOptions) error
 	CreateVolume(ctx context.Context, opts CreateVolumeOptions) (*VolumeInfo, error)
 	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]*VolumeInfo, error)
-	// GetVolume resolves a volume by its ID in the given namespace. UserID is
-	// the caller: a volume owned by someone else yields a nil result with no
-	// error and the denial is logged; an unowned volume is accessible to any
-	// caller. A missing volume (including a PV without a bound PVC in the
-	// namespace) is reported as an ErrorNotFound domain error.
+	// GetVolume resolves a PVC-backed volume within the caller's team namespace.
+	// A raw cluster PV or an inaccessible claim is reported as ErrorNotFound.
 	GetVolume(ctx context.Context, opts GetVolumeOptions) (*VolumeInfo, error)
 	DeleteVolume(ctx context.Context, opts DeleteVolumeOptions) error
 	// GetStorageClass reads a cluster StorageClass by name through the cache.
