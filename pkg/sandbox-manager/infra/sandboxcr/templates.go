@@ -42,6 +42,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/templatebuild"
 )
 
@@ -100,6 +101,8 @@ func (i *Infra) templateScopeLabels(namespace, name, buildSandboxID string) (map
 		}
 	}
 	scope[v1alpha1.LabelTemplateName] = name
+	// A SessionService member cannot publish a build upload route.
+	delete(scope, sessionbinding.SessionServiceUIDLabel)
 	// Only Manager can assign the worker's ID, even when the selector references it.
 	if buildSandboxID != "" {
 		scope[sandboxid.LabelKey] = buildSandboxID

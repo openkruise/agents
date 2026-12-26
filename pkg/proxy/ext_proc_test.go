@@ -27,6 +27,7 @@ import (
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	types "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -110,6 +111,23 @@ func (m *mockProcessServer) Recv() (*extProcPb.ProcessingRequest, error) {
 	req := m.reqs[0]
 	m.reqs = m.reqs[1:]
 	return req, nil
+}
+
+func TestExtProcRejectsBuildUploadRoute(t *testing.T) {
+	server := NewServer(config.SandboxManagerOptions{ExtProcMaxConcurrency: 1})
+	server.SetRequestAdapter(&testRequestAdapter{
+		isSandboxRequest: true,
+		mapResult:        mapResult{sandboxID: "build", sandboxPort: 8080},
+	})
+	server.SetRoute(sandboxroute.Route{
+		ID: "build", Namespace: "ns", Name: "build", UID: "uid", ResourceVersion: "1",
+		IP: "10.0.0.1", State: sandboxstate.Running, TemplateBuild: true,
+	})
+	_, found := server.LoadRoute("build")
+	require.True(t, found)
+	req := &extProcPb.ProcessingRequest_RequestHeaders{RequestHeaders: &extProcPb.HttpHeaders{Headers: &corev3.HeaderMap{}}}
+	resp := server.handleRequestHeaders(req, logr.Discard())
+	require.Equal(t, types.StatusCode_BadGateway, resp.GetImmediateResponse().GetStatus().GetCode())
 }
 
 func TestServer_Process(t *testing.T) {

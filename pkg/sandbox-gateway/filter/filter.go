@@ -147,6 +147,8 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 	if !route.CanRouteTraffic() {
 		waker := wake.GetWaker()
 		if f.shouldWakeSandbox(route, waker, header) {
+			// Keep the same header values for rule checks on resume retries.
+			headers := header.GetAllHeaders()
 			// Apply extra headers before returning Running so they
 			// are visible to subsequent filter phases.
 			for k, v := range extraHeaders {
@@ -163,7 +165,7 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 			f.mu.Lock()
 			f.cancel = cancel
 			f.mu.Unlock()
-			go f.wakeAndContinue(ctx, waker, route.Namespace, route.Name, sandboxID, sandboxPort)
+			go f.wakeAndContinue(ctx, waker, route, headers, sandboxPort)
 			return api.Running
 		}
 		// Not running and not wakeable -> 502 (existing behavior)
@@ -181,7 +183,7 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 }
 
 func (f *sandboxFilter) rejectSandboxNotRunning(sandboxID string) api.StatusType {
-	f.callbacks.DecoderFilterCallbacks().SendLocalReply(502, "healthy sandbox not found: "+sandboxID, nil, -1, "sandbox_not_running")
+	f.sendLocalReplyOnce(502, "healthy sandbox not found: "+sandboxID, "sandbox_not_running")
 	return api.LocalReply
 }
 
@@ -289,57 +291,11 @@ func (f *sandboxFilter) verifierUnavailable(sandboxID string) api.StatusType {
 	return api.LocalReply
 }
 
-// shouldWakeSandbox determines whether a non-Running sandbox should be woken
-// by traffic. Returns true only when wake-on-traffic is enabled, the sandbox
-// is Paused, the waker is initialized, the route carries a full ObjectKey,
-// the informer still holds a sandbox with the route's UID (stale-route
-// fence), either the route registry already has WakeOnTraffic set or
-// WakeEnabled reads the spec directly from the informer cache (covering the
-// window between a spec patch and the gateway controller reconciling the
-// change into the route registry), and the request satisfies the rule's
-// request matchers.
 func (f *sandboxFilter) shouldWakeSandbox(route sandboxroute.Route, waker *wake.Waker, header api.RequestHeaderMap) bool {
-	if route.State != sandboxstate.Paused {
+	if route.State != sandboxstate.Paused || !f.config.EnableWakeOnTraffic || waker == nil {
 		return false
 	}
-	if !f.config.EnableWakeOnTraffic {
-		return false
-	}
-	if waker == nil {
-		return false
-	}
-	key, ok := route.ObjectKey()
-	if !ok {
-		return false
-	}
-	// UID fence: the route registry can lag behind deletions, so the route
-	// may reference a sandbox that was deleted and recreated under the same
-	// name. The request was authenticated against the route's identity, so a
-	// stale route must neither wake the new object nor inherit its wake
-	// configuration. Verify the informer still holds the exact object.
-	if !waker.SandboxUIDMatches(context.Background(), key.Namespace, key.Name, route.UID) {
-		logger.Warn("Stale wake route: sandbox UID mismatch or object gone",
-			zap.String("sandboxID", route.ID),
-			zap.String("namespace", key.Namespace),
-			zap.String("name", key.Name),
-			zap.String("routeUID", string(route.UID)))
-		return false
-	}
-	// route.WakeOnTraffic is the primary check (fast, from registry).
-	// WakeEnabled is a fallback that reads the informer cache directly,
-	// covering the window between a spec patch and the gateway controller
-	// reconciling the change into the route registry.
-	if !route.WakeOnTraffic && !waker.WakeEnabled(context.Background(), key.Namespace, key.Name) {
-		return false
-	}
-	// Request matchers are not projected into the route registry, so they
-	// are always read from the informer cache.
-	if !waker.RequestMatches(context.Background(), key.Namespace, key.Name, header.Values) {
-		logger.Debug("Request does not match wake rule, not waking sandbox",
-			zap.String("sandboxID", route.ID))
-		return false
-	}
-	return true
+	return waker.CanWake(context.Background(), route, header.Values)
 }
 
 // wakeAndContinue runs the wake operation asynchronously. On success it sets
@@ -349,9 +305,11 @@ func (f *sandboxFilter) shouldWakeSandbox(route sandboxroute.Route, waker *wake.
 func (f *sandboxFilter) wakeAndContinue(
 	ctx context.Context,
 	waker *wake.Waker,
-	namespace, name, sandboxID string,
+	original sandboxroute.Route,
+	headers map[string][]string,
 	sandboxPort int,
 ) {
+	sandboxID := original.ID
 	log := logger.With(zap.String("sandboxID", sandboxID))
 
 	defer func() {
@@ -364,10 +322,14 @@ func (f *sandboxFilter) wakeAndContinue(
 		}
 	}()
 
-	err := waker.Wake(ctx, namespace, name)
+	confirmed, err := waker.Wake(ctx, original, headers)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			// Filter was destroyed; do nothing.
+			return
+		}
+		if errors.Is(err, wake.ErrRuleMismatch) || errors.Is(err, wake.ErrRouteNotReady) {
+			f.rejectSandboxNotRunning(sandboxID)
 			return
 		}
 		log.Warn("Sandbox wake failed", zap.Error(err))
@@ -378,11 +340,13 @@ func (f *sandboxFilter) wakeAndContinue(
 		return
 	}
 
-	// Wake succeeded — verify the sandbox can receive traffic.
+	// The registry can still show Running when confirmation observes expiry
+	// without a version change. Both observations must allow forwarding.
 	route, ok := registry.GetRegistry().Get(sandboxID)
-	if !ok || !route.CanRouteTraffic() {
+	if !confirmed.CanRouteTraffic() || !ok || route.TemplateBuild ||
+		!route.CanRouteTraffic() || !wake.MatchesTarget(original, route) {
 		log.Warn("Sandbox not ready for traffic after wake")
-		f.sendLocalReplyOnce(502, "healthy sandbox not found: "+sandboxID, "sandbox_not_running")
+		f.rejectSandboxNotRunning(sandboxID)
 		return
 	}
 

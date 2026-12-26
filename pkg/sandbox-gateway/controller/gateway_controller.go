@@ -37,11 +37,8 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-gateway/registry"
 	serving "github.com/openkruise/agents/pkg/sandbox-gateway/sessionservice"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/wake"
-	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
-	"github.com/openkruise/agents/pkg/sandboxtemplate"
-	"github.com/openkruise/agents/pkg/utils"
 )
 
 // ManagerOptions supplies gateway composition dependencies.
@@ -70,19 +67,16 @@ func (h *routeEventHandler) onObject(ctx context.Context, obj any) {
 		return
 	}
 
-	if sandbox.DeletionTimestamp != nil || sandboxobservation.IsReservedFailedSandbox(sandbox.Labels) {
-		h.onDelete(ctx, sandbox)
-		return
-	}
-	if !utils.IsSandboxDelivered(sandbox) && sandboxtemplate.VersionOwnerReference(sandbox) == nil {
-		return
-	}
-	route, err := crroute.FromSandbox(sandbox)
+	event, err := crroute.Project(sandbox)
 	if err != nil {
 		logger.Error(err, "failed to project gateway route", "namespace", sandbox.Namespace, "name", sandbox.Name)
 		return
 	}
-	sandboxroute.LogMutation(logger, "upsert", route, h.registry.Upsert(route))
+	if event.Delete != nil {
+		sandboxroute.LogMutation(logger, "delete", *event.Delete, h.registry.Delete(*event.Delete))
+		return
+	}
+	sandboxroute.LogMutation(logger, "upsert", *event.Upsert, h.registry.Upsert(*event.Upsert))
 }
 
 func (h *routeEventHandler) onDelete(ctx context.Context, obj any) {
@@ -153,8 +147,7 @@ func StartManager(ctx context.Context, options ManagerOptions) error {
 	// cache.NewCache calls SetupCacheControllersWithManager which registers
 	// the WaitReconciler on the manager — the same reconciler that processes
 	// wait hooks in the sandbox-manager connect path. This enables
-	// sandboxcr.Sandbox.Resume() to use NewSandboxResumeTask().Wait() from
-	// within the gateway process.
+	// sandboxcr.Sandbox.Resume to wait for readiness in the gateway process.
 	cacheProvider, err := cache.NewCache(mgr, true)
 	if err != nil {
 		return fmt.Errorf("unable to create cache provider: %w", err)

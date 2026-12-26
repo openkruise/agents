@@ -26,11 +26,8 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
-	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
-	"github.com/openkruise/agents/pkg/sandboxtemplate"
-	"github.com/openkruise/agents/pkg/utils"
 )
 
 type sandboxRouteSource struct {
@@ -85,19 +82,12 @@ func (s *sandboxRouteSource) handleObjectEvent(
 		)
 		return
 	}
-	if sandbox.DeletionTimestamp != nil || sandboxobservation.IsReservedFailedSandbox(sandbox.Labels) {
-		s.handleDeleteEvent(ctx, handler, sandbox)
-		return
-	}
-	if !utils.IsSandboxDelivered(sandbox) && sandboxtemplate.VersionOwnerReference(sandbox) == nil {
-		return
-	}
-	route, err := crroute.FromSandbox(sandbox)
+	event, err := crroute.Project(sandbox)
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "failed to project manager route", "sandbox", klog.KObj(sandbox))
 		return
 	}
-	handler(ctx, sandboxroute.Event{Upsert: &route})
+	handler(ctx, event)
 }
 
 func (s *sandboxRouteSource) handleDeleteEvent(

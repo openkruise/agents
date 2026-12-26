@@ -166,14 +166,18 @@ func (s *templateUploadSandbox) uploadTarget(ctx context.Context, token string) 
 	if err != nil {
 		return nil, templateError(err, "revalidate build sandbox %s", s.key.Name)
 	}
-	route, err := crroute.FromSandbox(current)
+	event, err := crroute.Project(current)
 	if err != nil {
 		return nil, managererrors.WrapError(managererrors.ErrorUnavailable, err, "prepare build upload route")
+	}
+	route := event.Upsert
+	if route == nil || !route.TemplateBuild {
+		return nil, managererrors.NewError(managererrors.ErrorConflict, "sandbox of build %s is not eligible for upload", s.key.Name)
 	}
 	if route.AccessToken != token {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "runtime token of build %s has not converged", s.key.Name)
 	}
-	return &route, nil
+	return route, nil
 }
 
 // templateUploadSandbox tracks the identity of a build's Sandbox and Pod

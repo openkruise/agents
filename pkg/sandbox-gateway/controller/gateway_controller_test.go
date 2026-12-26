@@ -110,10 +110,15 @@ func TestRouteEventHandlerObjectLifecycle(t *testing.T) {
 	sandbox := testSandbox("ns", "sandbox", "uid", "10", id)
 	sandbox.Annotations[identity.AnnotationEnableJwtAuth] = agentsv1alpha1.True
 	undelivered := sandbox.DeepCopy()
+	undelivered.ResourceVersion = "8"
 	delete(undelivered.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
 	handler.onObject(ctx, undelivered)
-	_, found := routeRegistry.Get(id)
-	require.False(t, found, "an unlabeled sandbox must not publish a route")
+	direct, found := routeRegistry.Get(id)
+	require.True(t, found)
+	assert.Empty(t, direct.Owner)
+	assert.True(t, direct.RequireTrafficAuth)
+	assert.Equal(t, "token", direct.AccessToken)
+	undelivered.ResourceVersion = "9"
 
 	undelivered.Labels[agentsv1alpha1.LabelSandboxIsClaimed] = agentsv1alpha1.False
 	handler.onObject(ctx, undelivered)

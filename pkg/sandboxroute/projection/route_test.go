@@ -28,6 +28,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
+	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 )
 
 func TestFromSandboxDerivation(t *testing.T) {
@@ -112,6 +113,45 @@ func TestFromSandboxDerivation(t *testing.T) {
 		assert.Equal(t, "10.0.0.1", route.IP)
 		assert.False(t, route.CanRouteTraffic())
 	})
+}
+
+func TestRoutePublication(t *testing.T) {
+	const claimed = agentsv1alpha1.LabelSandboxIsClaimed
+	for _, tt := range []struct {
+		name       string
+		labels     map[string]string
+		controller string
+		publish    bool
+	}{
+		{name: "direct", publish: true},
+		{name: "empty claim", labels: map[string]string{claimed: ""}},
+		{name: "invalid claim", labels: map[string]string{claimed: "yes"}},
+		{name: "pool", labels: map[string]string{agentsv1alpha1.LabelSandboxPool: ""}},
+		{name: "claimed pool", labels: map[string]string{claimed: "true", agentsv1alpha1.LabelSandboxPool: "pool"}, publish: true},
+		{name: "claim", labels: map[string]string{agentsv1alpha1.LabelSandboxClaimName: "claim"}},
+		{name: "method", labels: map[string]string{agentsv1alpha1.LabelSandboxClaimMethod: "Checkpoint"}},
+		{name: "other controller", controller: "Worker"},
+		{name: "member label", labels: map[string]string{claimed: "true", sessionbinding.SessionServiceUIDLabel: "member"}},
+		{name: "member during label repair", labels: map[string]string{claimed: "true"}, controller: "SessionService"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "ns", Name: "sandbox", UID: "uid", ResourceVersion: "7", Labels: tt.labels,
+			}}
+			if tt.controller != "" {
+				box.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.GroupVersion.WithKind(tt.controller))}
+			}
+			box.Status.Phase = agentsv1alpha1.SandboxPaused
+			event, err := Project(box)
+			require.NoError(t, err)
+			if tt.publish {
+				require.NotNil(t, event.Upsert)
+				assert.Equal(t, sandboxstate.Paused, event.Upsert.State)
+			} else {
+				assert.Equal(t, &sandboxroute.Route{Namespace: "ns", Name: "sandbox", ResourceVersion: "7"}, event.Delete)
+			}
+		})
+	}
 }
 
 func TestFromSandboxRejectsInvalidInput(t *testing.T) {

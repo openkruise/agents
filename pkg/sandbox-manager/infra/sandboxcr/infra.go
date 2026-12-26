@@ -588,6 +588,11 @@ func (l *claimedSandboxLookup) observeRoute(reader sandboxroute.Reader, sandboxI
 	if !ok {
 		return l.hasRoute
 	}
+	// An ownerless route cannot signal pending delivery. On a cache hit its
+	// version still matters for detecting stale observations.
+	if l.sandbox == nil && route.Owner == "" {
+		return false
+	}
 	if !l.hasRoute || expectations.IsResourceVersionStrictlyNewer(l.routeResourceVersion, route.ResourceVersion) {
 		l.routeResourceVersion = route.ResourceVersion
 		l.hasRoute = true
