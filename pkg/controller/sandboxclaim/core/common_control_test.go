@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1361,6 +1362,76 @@ func TestCommonControl_EnsureClaimClaiming_ClaimedGreaterThanZero(t *testing.T) 
 	require.NoError(t, json.Unmarshal([]byte(claimed.Annotations[agentsv1alpha1.AnnotationUpdatedMetadataInClaim]), &updated))
 	assert.Contains(t, updated.Labels, "user-label")
 	assert.NotContains(t, updated.Labels, agentsv1alpha1.LabelSandboxClaimMethod, "system claim method must not enter recycle metadata")
+}
+
+func TestCommonControl_EnsureClaimClaiming_ClaimNameLabelValue(t *testing.T) {
+	longName := strings.Repeat("a", 64)
+	for _, tt := range []struct {
+		name string
+		// claimName and override set the claim name and, when override is not
+		// empty, a spec.labels value for the claim-name label.
+		claimName string
+		override  string
+		// wantLabel is the claim-name label value written to the claimed
+		// Sandbox. Empty means the claim is rejected before any write.
+		wantLabel string
+	}{
+		{name: "long claim name is rejected", claimName: longName},
+		{name: "invalid claim-name label override is rejected", claimName: "claimable-claim", override: longName},
+		{name: "valid override of a long claim name is claimed", claimName: longName, override: "short-name", wantLabel: "short-name"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			claim, sandboxSet, availableSandbox := newClaimablePool()
+			claim.Name = tt.claimName
+			if tt.override != "" {
+				claim.Spec.Labels[agentsv1alpha1.LabelSandboxClaimName] = tt.override
+			}
+			pool, fakeClient, err := cachetest.NewTestCache(t, claim, sandboxSet, availableSandbox)
+			require.NoError(t, err)
+			writes := 0
+			intercepted := cachetest.InterceptClient(pool, interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					writes++
+					return c.Create(ctx, obj, opts...)
+				},
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					writes++
+					return c.Update(ctx, obj, opts...)
+				},
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					writes++
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			})
+			recorder := record.NewFakeRecorder(10)
+			control := NewCommonControl(fakeClient, recorder, intercepted, nil)
+			status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
+
+			strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: sandboxSet, NewStatus: status})
+			require.NoError(t, err)
+			sbx := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(availableSandbox), sbx))
+
+			if tt.wantLabel != "" {
+				assert.Equal(t, RequeueImmediately(), strategy)
+				assert.Equal(t, int32(1), status.ClaimedReplicas)
+				assert.Equal(t, tt.wantLabel, sbx.Labels[agentsv1alpha1.LabelSandboxClaimName])
+				return
+			}
+			assert.Equal(t, NoRequeue(), strategy)
+			assert.Zero(t, writes, "no pool instance may be locked or created")
+			assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+			assert.Zero(t, status.ClaimedReplicas)
+			condition := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+			require.NotNil(t, condition)
+			assert.Equal(t, "InvalidClaimSpec", condition.Reason)
+			assert.Contains(t, condition.Message, "cannot be used for label")
+			assert.Contains(t, condition.Message, agentsv1alpha1.LabelSandboxClaimName)
+			require.Len(t, recorder.Events, 1)
+			assert.Contains(t, <-recorder.Events, "Warning InvalidClaimSpec")
+			assert.NotContains(t, sbx.Labels, agentsv1alpha1.LabelSandboxClaimName)
+		})
+	}
 }
 
 func TestCommonControl_EnsureClaimClaiming_ResourceResizeFeatureGatePrecondition(t *testing.T) {

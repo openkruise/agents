@@ -28,6 +28,7 @@ import (
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
@@ -439,6 +440,18 @@ func (c *commonControl) validateExternalWebhookMetadata(claim *agentsv1alpha1.Sa
 func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1alpha1.SandboxClaim, sandboxSet *agentsv1alpha1.SandboxSet) (claimengine.Options, error) {
 	if err := validateClaimReservedKeys(claim); err != nil {
 		return claimengine.Options{}, err
+	}
+	// applyClaimMetadata writes this value to the claim-name label, and
+	// spec.labels takes precedence over the claim name. The API server rejects
+	// a lock or create write whose label value is invalid, so reject the value
+	// before any pool instance is picked.
+	claimNameLabel := claim.Name
+	if override, ok := claim.Spec.Labels[agentsv1alpha1.LabelSandboxClaimName]; ok {
+		claimNameLabel = override
+	}
+	if errs := content.IsLabelValue(claimNameLabel); len(errs) > 0 {
+		return claimengine.Options{}, fmt.Errorf("%w: value %q cannot be used for label %q: %v",
+			ErrInvalidClaimSpec, claimNameLabel, agentsv1alpha1.LabelSandboxClaimName, errs)
 	}
 	if err := c.validateExternalWebhookMetadata(claim); err != nil {
 		return claimengine.Options{}, err
