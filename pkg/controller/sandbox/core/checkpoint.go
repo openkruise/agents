@@ -212,42 +212,148 @@ func (c *CheckpointControl) ensureCheckpointCR(ctx context.Context, box *agentsv
 	return &cpList[0], cpList[0].Name, nil
 }
 
-// GetCheckpointResumeData retrieves the pod template delta and the checkpoint
-// ID from the sandbox's checkpoints in a single list operation. Both fields
-// come from the same checkpoint: the first one that recorded resume data, a
-// non-empty pod template delta or a checkpoint ID. The delta may legitimately
-// be empty when the pod carries no resource drift and no injected containers,
-// so the checkpoint ID alone still qualifies the checkpoint. The delta rebuilds
-// the pod on resume or a CheckpointRestore upgrade, and the checkpoint ID
-// restores the pod's writable layer. A sandbox holds at most one active
-// checkpoint at a time (created by the pause or the upgrade flow and cleaned
-// up afterwards), so both fields always belong to a single checkpoint.
+// CheckpointResumeData carries everything the resume path needs from the
+// checkpoint that recorded the sandbox before its pod was deleted.
+type CheckpointResumeData struct {
+	// PodTemplateDelta rebuilds the pod spec on resume. It is nil when the
+	// checkpoint recorded no delta.
+	PodTemplateDelta *runtime.RawExtension
+	// CheckpointID identifies the checkpoint artifacts to restore from.
+	CheckpointID string
+	// RestoreNodeName is set only for a node-local checkpoint, whose
+	// artifacts exist on that single node. The restored pod has to land back
+	// there, so the pod creation pins it to this node.
+	RestoreNodeName string
+	// SharedCheckpoint is set only for a checkpoint on shared storage, which
+	// every checkpoint node mounts. The pod creation restricts the restored
+	// pod to those nodes and marks this checkpoint in use before creating it.
+	SharedCheckpoint *agentsv1alpha1.Checkpoint
+}
+
+// GetCheckpointResumeData retrieves the resume data from the sandbox's
+// checkpoints in a single list operation. All fields come from the same
+// checkpoint: the first one that recorded resume data, a non-empty pod
+// template delta or a checkpoint ID. The delta may legitimately be empty when
+// the pod carries no resource drift and no injected containers, so the
+// checkpoint ID alone still qualifies the checkpoint. The delta rebuilds the
+// pod on resume or a CheckpointRestore upgrade, and the checkpoint ID restores
+// the pod's writable layer. A sandbox holds at most one active checkpoint at a
+// time (created by the pause or the upgrade flow and cleaned up afterwards),
+// so the fields always belong to a single checkpoint.
 //
 // Unlike the checkpoint creation path, reading here needs no feature gate
 // check: a checkpoint only exists if the creation path created it in the
 // first place.
-func (c *CheckpointControl) GetCheckpointResumeData(ctx context.Context, box *agentsv1alpha1.Sandbox) (*runtime.RawExtension, string) {
+func (c *CheckpointControl) GetCheckpointResumeData(ctx context.Context, box *agentsv1alpha1.Sandbox) CheckpointResumeData {
 	cpList, cpErr := listCheckpointsForSandbox(ctx, c.Client, box, "")
 	if cpErr != nil {
 		klog.FromContext(ctx).Error(cpErr, "Failed to list checkpoints for resume", "sandbox", klog.KObj(box))
-		return nil, ""
+		return CheckpointResumeData{}
 	}
 	for i := range cpList {
 		hasDelta := len(cpList[i].Status.PodTemplateDelta.Raw) > 0
 		hasID := cpList[i].Status.CheckpointId != ""
 		if hasDelta || hasID {
-			var delta *runtime.RawExtension
+			data := CheckpointResumeData{CheckpointID: cpList[i].Status.CheckpointId}
 			if hasDelta {
-				delta = &cpList[i].Status.PodTemplateDelta
+				data.PodTemplateDelta = &cpList[i].Status.PodTemplateDelta
 			}
-			return delta, cpList[i].Status.CheckpointId
+			if loc := cpList[i].Status.CheckpointLocation; loc != nil {
+				switch {
+				case loc.Type == agentsv1alpha1.CheckpointSourceTypeNodeLocal && loc.NodeLocal != nil:
+					data.RestoreNodeName = cpList[i].Status.NodeName
+				case loc.Type == agentsv1alpha1.CheckpointSourceTypeRemote && loc.Remote != nil:
+					// The list does not deep copy, and the pod creation
+					// patches this object.
+					data.SharedCheckpoint = cpList[i].DeepCopy()
+				}
+			}
+			return data
 		}
 	}
-	return nil, ""
+	return CheckpointResumeData{}
+}
+
+// markCheckpointRestorePod records the restored pod's name on a shared
+// checkpoint before that pod is created, so its artifacts outlive the
+// Checkpoint CR for as long as the pod runs.
+//
+// The optimistic lock is the point of this function, not the annotation write.
+// It is the only ordering point between artifact reclamation and pod creation:
+// cp comes from a list that filters out deleting checkpoints, and the resource
+// version pins that exact snapshot, so a successful patch proves the live
+// object is still that non-deleting snapshot. A checkpoint already deleted
+// fails with NotFound; any concurrent write, including the one that sets
+// deletionTimestamp, bumps the resource version and conflicts. Either way the
+// caller does not create the pod, so a pod can never reference artifacts a
+// daemon has already reclaimed. Do not drop the lock: without it a stale cache
+// or a concurrent delete lets the pod be created against reclaimed artifacts.
+//
+// The patch is sent even when the cached checkpoint already carries the claim,
+// because the release that precedes every pod creation may have removed it
+// without the cache having caught up, and only the resource version tells the
+// two apart.
+func markCheckpointRestorePod(ctx context.Context, cli client.Client, cp *agentsv1alpha1.Checkpoint, podName string) error {
+	// Precondition guard for future callers. It is unreachable on the current
+	// call graph, where cp always comes from a list that already filtered out
+	// deleting checkpoints, so it is not what makes the ordering safe: the
+	// filter plus the resource version below are.
+	if !cp.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("checkpoint %s is being deleted, not restoring from it", cp.Name)
+	}
+	// An empty value would read as "no claim" to the daemon while the release
+	// path, which keys off a non-empty value, would never clear it.
+	if podName == "" {
+		return fmt.Errorf("checkpoint %s: restore pod name is empty", cp.Name)
+	}
+	patched := cp.DeepCopy()
+	if patched.Annotations == nil {
+		patched.Annotations = map[string]string{}
+	}
+	patched.Annotations[agentsv1alpha1.AnnotationCheckpointRestorePod] = podName
+	if err := cli.Patch(ctx, patched, client.MergeFromWithOptions(cp, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("failed to record restore pod on checkpoint %s: %w", cp.Name, err)
+	}
+	return nil
+}
+
+// ReleaseCheckpointRestorePods removes the restore claim from every checkpoint
+// of the named sandbox, letting the node daemon reclaim their artifacts. The
+// caller must have observed that the sandbox has no pod: the pod is named
+// after the sandbox, so it is the only one that can have been restored from
+// these checkpoints, and a pod is only ever created when none exists, so no
+// pod can still use them. Deleting checkpoints are included on purpose: the
+// resume deletes the checkpoint it consumed right away, and the claim is what
+// keeps its artifacts until the restored pod is gone.
+//
+// The sandbox is identified by name rather than UID so the checkpoints of a
+// sandbox that is already gone are released too: a resumed sandbox carries no
+// finalizer, so its deletion leaves nothing to reconcile but its name.
+func (c *CheckpointControl) ReleaseCheckpointRestorePods(ctx context.Context, namespace, sandboxName string) error {
+	cpList := &agentsv1alpha1.CheckpointList{}
+	if err := c.List(ctx, cpList, client.InNamespace(namespace),
+		client.MatchingFields{fieldindex.IndexNameForCheckpointSandboxName: sandboxName}); err != nil {
+		return fmt.Errorf("failed to list checkpoints holding a restore claim: %w", err)
+	}
+	for i := range cpList.Items {
+		cp := &cpList.Items[i]
+		if cp.Annotations[agentsv1alpha1.AnnotationCheckpointRestorePod] == "" {
+			continue
+		}
+		patched := cp.DeepCopy()
+		// Delete only this key. Assigning a nil map would drop every other
+		// annotation on the checkpoint, including tracing and CSI ones.
+		delete(patched.Annotations, agentsv1alpha1.AnnotationCheckpointRestorePod)
+		if err := c.Patch(ctx, patched, client.MergeFromWithOptions(cp, client.MergeFromWithOptimisticLock{})); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("failed to release checkpoint %s: %w", cp.Name, err)
+		}
+		klog.FromContext(ctx).Info("Released checkpoint restore claim", "checkpoint", klog.KObj(cp), "sandbox", sandboxName)
+	}
+	return nil
 }
 
 // CleanupCheckpoints deletes all Checkpoint CRs for the given sandbox.
-func (c *CheckpointControl) CleanupCheckpoints(ctx context.Context, box *agentsv1alpha1.Sandbox) {
+func (c *CheckpointControl) CleanupCheckpoints(ctx context.Context, box *agentsv1alpha1.Sandbox) error {
 	// Trace the cleanup so its latency is observable in Jaeger. Cleanup has
 	// several exit points, so the span is closed once from a deferred closure.
 	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
@@ -262,7 +368,7 @@ func (c *CheckpointControl) CleanupCheckpoints(ctx context.Context, box *agentsv
 	if cpErr != nil {
 		err = cpErr
 		log.Error(cpErr, "Failed to list checkpoints for cleanup")
-		return
+		return cpErr
 	}
 	for i := range cpList {
 		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Delete, cpList[i].Name)
@@ -290,6 +396,10 @@ func (c *CheckpointControl) CleanupCheckpoints(ctx context.Context, box *agentsv
 		}
 		log.Info("Deleted checkpoint after successful resume", "checkpoint", cpList[i].Name)
 	}
+	// Retirement is reported so the caller can retry: a resume that finishes while
+	// an old Succeeded checkpoint survives would restore that stale state on the
+	// next pause.
+	return err
 }
 
 // createCheckpoint creates a Checkpoint CR. The checkpoint controller is

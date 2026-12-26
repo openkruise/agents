@@ -206,6 +206,9 @@ func Add(mgr manager.Manager, metricsCleanup Enqueuer, runtimeTLSBundle *runtime
 		lifecycleHooks: lifecycleHooks,
 		metricsCleanup: metricsCleanup,
 		recorder:       recorder,
+		// Only a controller that writes the checkpoint ID annotation restores
+		// shared checkpoints, so only it can have marked one in use.
+		releaseCheckpointsInUse: checkpointIDAnnotationKey != "",
 
 		syncRouteWithPeers: syncRouteWithPeers,
 	}).SetupWithManager(mgr)
@@ -227,13 +230,16 @@ type SandboxReconciler struct {
 	metricsCleanup    Enqueuer
 	recorder          record.EventRecorder
 	messageRegexCache compiledMessageRegexCache
+	// releaseCheckpointsInUse enables releasing the shared checkpoints a
+	// sandbox's pod was restored from once that pod is gone.
+	releaseCheckpointsInUse bool
 
 	syncRouteWithPeers func(context.Context, sandboxroute.Route) error
 }
 
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxtemplates,verbs=get;list;watch
-// +kubebuilder:rbac:groups=agents.kruise.io,resources=checkpoints,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=agents.kruise.io,resources=checkpoints,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=trafficpolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes/finalizers,verbs=update
@@ -261,6 +267,23 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 			forgetSandboxCreationResult(req.Namespace, req.Name)
 			r.rateLimiter.Forget(req.Namespace, req.Name)
 			r.metricsCleanup.Enqueue(req.NamespacedName.Namespace, req.NamespacedName.Name)
+			// A resumed sandbox has no finalizer, so the checkpoint its pod
+			// was restored from may still be marked in use when the sandbox
+			// is gone. The pod's deletion event brings its name back here.
+			// The Sandbox is fetched first, so the pod has to be looked up
+			// here: a pod that outlived its Sandbox still maps the artifacts.
+			if r.releaseCheckpointsInUse {
+				orphan := &corev1.Pod{}
+				key := types.NamespacedName{Namespace: req.Namespace, Name: agentsv1alpha1.PodNameFor(box)}
+				switch err := r.Get(ctx, key, orphan); {
+				case err == nil:
+					// The pod is still there; keep the mark until it is gone.
+				case errors.IsNotFound(err):
+					return reconcile.Result{}, r.checkpointControl.ReleaseCheckpointRestorePods(ctx, req.Namespace, req.Name)
+				default:
+					return reconcile.Result{}, err
+				}
+			}
 		}
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
@@ -324,6 +347,10 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// direct defer tracing.EndSpan(ctx, reconcileSpan, err) would evaluate err
 	// while still nil and record every failed Reconcile as successful.
 	defer func() { tracing.EndSpan(ctx, reconcileSpan, err) }()
+
+	if err := r.releaseCheckpointsAfterPodGone(ctx, box, pod); err != nil {
+		return reconcile.Result{}, err
+	}
 
 	args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus}
 
@@ -560,7 +587,13 @@ func (r *SandboxReconciler) ensurePhase(ctx context.Context, logger klog.Logger,
 		resumeErr := r.getControl(args.Pod).EnsureSandboxResumed(ctx, args)
 		resumedCond := sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionResumed))
 		if resumeErr == nil && resumedCond != nil && resumedCond.Status == metav1.ConditionTrue {
-			r.finalizeResumePhase(ctx, args)
+			// Retirement must succeed before the resume is finalised: finishing
+			// here with an old Succeeded checkpoint still present would restore
+			// that stale state on the next pause.
+			if finErr := r.finalizeResumePhase(ctx, args); finErr != nil {
+				tracing.EndSpan(ctx, span, finErr)
+				return requeueAfter, nil, nil, finErr
+			}
 		}
 		tracing.EndSpan(ctx, span, resumeErr)
 		return requeueAfter, nil, nil, resumeErr
@@ -755,23 +788,45 @@ func (r *SandboxReconciler) waitForExistingCheckpoint(ctx context.Context, args 
 // mirroring preparePausedPhase on the pause side: it drops the Paused
 // condition, which was kept through Resuming, and the probe state left behind
 // by the pod the pause deleted, so the next pause cycle starts fresh. It also
-// removes the finalizer added when the sandbox entered the paused phase.
+// reclaims the checkpoint the resume just consumed and removes the finalizer
+// added when the sandbox entered the paused phase.
 //
-// Finalizer removal is best-effort: a failure is logged but does not block
-// the resume, because EnsureSandboxTerminated removes the finalizer as a
-// fallback when the sandbox is deleted.
-func (r *SandboxReconciler) finalizeResumePhase(ctx context.Context, args core.EnsureFuncArgs) {
+// Reclaiming the checkpoint is what keeps "a sandbox holds at most one active
+// checkpoint at a time" true for the next pause: ensureCheckpointCR treats any
+// checkpoint the sandbox still owns as the current round's, so a spent one
+// left behind makes the next pause skip its own dump and the following resume
+// restore the state captured by the previous pause. Deleting the CR is what
+// releases the artifacts too - the node agent reclaims them through its
+// finalizer - so the disk is never freed without the CR going first.
+//
+// Checkpoint cleanup and finalizer removal are both best-effort: a failure is
+// logged but does not block the resume, because EnsureSandboxTerminated
+// removes the finalizer as a fallback when the sandbox is deleted, and a
+// checkpoint left behind is reclaimed by the sandbox's owner reference.
+func (r *SandboxReconciler) finalizeResumePhase(ctx context.Context, args core.EnsureFuncArgs) error {
 	box, newStatus := args.Box, args.NewStatus
 	utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 	resetProbeDrivenState(newStatus)
+	// Only a Hibernate pause records a checkpoint, so only it has one to
+	// reclaim here. Scoping the cleanup to that strategy keeps checkpoints a
+	// sandbox owns for any other reason out of the resume path.
+	if box.Spec.PauseStrategy != nil && box.Spec.PauseStrategy.Type == agentsv1alpha1.PauseStrategyHibernate {
+		// Retirement must succeed before the resume is finalised: finishing here
+		// with an old Succeeded checkpoint still present would restore that stale
+		// state on the next pause. Returning the error requeues the reconcile.
+		if err := r.checkpointControl.CleanupCheckpoints(ctx, box); err != nil {
+			return err
+		}
+	}
 	if !controllerutil.ContainsFinalizer(box, core.SandboxFinalizer) {
-		return
+		return nil
 	}
 	if _, err := utils.PatchFinalizer(ctx, r.Client, box, utils.RemoveFinalizerOpType, core.SandboxFinalizer); err != nil {
 		klog.FromContext(ctx).Error(err, "failed to remove finalizer after resume, proceeding anyway", "sandbox", klog.KObj(box))
-		return
+		return nil
 	}
 	klog.FromContext(ctx).Info("Removed finalizer after resume", "sandbox", klog.KObj(box))
+	return nil
 }
 
 func sandboxRouteDeletion(box *agentsv1alpha1.Sandbox) sandboxroute.Route {
@@ -1558,4 +1613,18 @@ func (r *SandboxReconciler) resolveRetentionAnnotationOrDefault(ctx context.Cont
 		"annotation", agentsv1alpha1.AnnotationReservePausedSandboxDuration,
 		"value", raw)
 	return timeoututils.ForeverReservePausedSandboxDuration, true
+}
+
+// releaseCheckpointsAfterPodGone releases the restore claims once both expectations
+// are satisfied and the pod is really gone rather than not yet observed, so no pod
+// can still be reading the checkpoints it was restored from.
+func (r *SandboxReconciler) releaseCheckpointsAfterPodGone(ctx context.Context, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
+	if pod != nil || !r.releaseCheckpointsInUse {
+		return nil
+	}
+	if err := r.checkpointControl.ReleaseCheckpointRestorePods(ctx, box.Namespace, box.Name); err != nil {
+		klog.FromContext(ctx).Error(err, "failed to release checkpoints in use", "sandbox", klog.KObj(box))
+		return err
+	}
+	return nil
 }
