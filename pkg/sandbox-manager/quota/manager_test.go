@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -28,6 +29,7 @@ import (
 )
 
 type managerTestBackend struct {
+	beforeAcquire func()
 	acquireCalls  int
 	releaseCalls  int
 	cleanupCalls  int
@@ -42,6 +44,9 @@ type managerTestBackend struct {
 func (b *managerTestBackend) Acquire(_ context.Context, p AcquireParams) error {
 	b.acquireCalls++
 	b.acquireParams = append(b.acquireParams, p)
+	if b.beforeAcquire != nil {
+		b.beforeAcquire()
+	}
 	return b.acquireErr
 }
 
@@ -76,6 +81,9 @@ func TestManagerAcquire(t *testing.T) {
 		name                string
 		req                 AcquireRequest
 		acquireErr          error
+		cancelBefore        bool
+		cancelDuring        bool
+		deadline            bool
 		expectError         string
 		expectMetric        string
 		expectBackendCalls  int
@@ -155,6 +163,39 @@ func TestManagerAcquire(t *testing.T) {
 			expectBackendErrors: 1,
 		},
 		{
+			name:         "canceled caller skips backend",
+			req:          AcquireRequest{User: "K", LockString: "l1", Quota: quota},
+			cancelBefore: true,
+			expectError:  context.Canceled.Error(),
+			expectMetric: "error",
+		},
+		{
+			name:               "caller cancellation during acquire does not fail open",
+			req:                AcquireRequest{User: "K", LockString: "l1", Quota: quota},
+			acquireErr:         ErrBackendUnavailable,
+			cancelDuring:       true,
+			expectError:        context.Canceled.Error(),
+			expectMetric:       "error",
+			expectBackendCalls: 1,
+		},
+		{
+			name:               "caller deadline during acquire does not fail open",
+			req:                AcquireRequest{User: "K", LockString: "l1", Quota: quota},
+			acquireErr:         ErrBackendUnavailable,
+			deadline:           true,
+			expectError:        context.DeadlineExceeded.Error(),
+			expectMetric:       "error",
+			expectBackendCalls: 1,
+		},
+		{
+			name:                "backend deadline with live caller fails open",
+			req:                 AcquireRequest{User: "K", LockString: "l1", Quota: quota},
+			acquireErr:          context.DeadlineExceeded,
+			expectMetric:        "fail_open",
+			expectBackendCalls:  1,
+			expectBackendErrors: 1,
+		},
+		{
 			name: "limited missing identity returns error before backend io",
 			req: AcquireRequest{
 				LockString: "l1",
@@ -169,10 +210,27 @@ func TestManagerAcquire(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := &managerTestBackend{acquireErr: tt.acquireErr}
 			manager := NewManager(backend)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.cancelBefore {
+				cancel()
+			}
+			if tt.cancelDuring {
+				backend.beforeAcquire = cancel
+			}
+			if tt.deadline {
+				cancel()
+				ctx, cancel = context.WithTimeout(t.Context(), 50*time.Millisecond)
+				defer cancel()
+				backend.beforeAcquire = func() { <-ctx.Done() }
+			}
 			beforeMetric := testutil.ToFloat64(acquireTotal.WithLabelValues(tt.expectMetric))
 			beforeBackendErrors := testutil.ToFloat64(backendErrorsTotal.WithLabelValues("acquire"))
 
-			err := manager.Acquire(context.Background(), tt.req)
+			err := manager.Acquire(ctx, tt.req)
+			if tt.cancelBefore || tt.cancelDuring || tt.deadline {
+				require.ErrorIs(t, err, ctx.Err())
+			}
 			if tt.expectError != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.expectError)
@@ -181,7 +239,11 @@ func TestManagerAcquire(t *testing.T) {
 			}
 
 			assert.Equal(t, tt.expectBackendCalls, backend.acquireCalls)
-			assert.Equal(t, beforeMetric+1, testutil.ToFloat64(acquireTotal.WithLabelValues(tt.expectMetric)))
+			wantMetric := beforeMetric + 1
+			if tt.cancelBefore || tt.cancelDuring || tt.deadline {
+				wantMetric = beforeMetric
+			}
+			assert.Equal(t, wantMetric, testutil.ToFloat64(acquireTotal.WithLabelValues(tt.expectMetric)))
 			assert.Equal(t, beforeBackendErrors+float64(tt.expectBackendErrors), testutil.ToFloat64(backendErrorsTotal.WithLabelValues("acquire")))
 			if tt.wantParams != nil {
 				require.Len(t, backend.acquireParams, 1)
@@ -189,6 +251,32 @@ func TestManagerAcquire(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestManagerAcquireCancellationKeepsQuotaEnforced(t *testing.T) {
+	backend, redisClient := newTestRedisBackend(t)
+	manager := NewManager(NewBreakerBackend(backend, 3, 30*time.Second))
+	req := AcquireRequest{
+		User:       "limited",
+		LockString: "first",
+		Quota: &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{{
+			Dimension: quotaspec.DimSandboxCount,
+			Scope:     quotaspec.ScopeAll,
+			Limit:     1,
+		}}},
+	}
+	require.NoError(t, manager.Acquire(t.Context(), req))
+	req.LockString = "second"
+	require.ErrorIs(t, manager.Acquire(t.Context(), req), ErrQuotaExceeded)
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		canceled := req
+		canceled.User = "disconnected"
+		require.ErrorIs(t, manager.Acquire(ctx, canceled), context.Canceled)
+	}
+	require.NoError(t, redisClient.Ping(t.Context()).Err())
+	require.ErrorIs(t, manager.Acquire(t.Context(), req), ErrQuotaExceeded)
 }
 
 func TestManagerRelease(t *testing.T) {

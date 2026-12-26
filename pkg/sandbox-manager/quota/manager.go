@@ -36,6 +36,9 @@ func NewManager(backend Backend) *Manager {
 }
 
 func (m *Manager) Acquire(ctx context.Context, req AcquireRequest) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if req.Quota == nil || !req.Quota.IsLimited() {
 		acquireTotal.WithLabelValues("unlimited").Inc()
 		return nil
@@ -57,6 +60,9 @@ func (m *Manager) Acquire(ctx context.Context, req AcquireRequest) error {
 	if err == nil {
 		acquireTotal.WithLabelValues("allowed").Inc()
 		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
 	if errors.Is(err, ErrQuotaExceeded) {
 		acquireTotal.WithLabelValues("rejected").Inc()
