@@ -137,4 +137,10 @@ type TokenResponse struct {
 type TokenRefreshStatus struct {
 	// AccessTokenExpiration is the expiration time of the refreshed access token in RFC3339 format
 	AccessTokenExpiration string `json:"accessTokenExpiration,omitempty"`
+
+	// AccessTokenIssuedAt is the time the access token was recorded in RFC3339
+	// format. Together with AccessTokenExpiration it gives the token lifetime,
+	// which the refresh schedule needs for tokens that live shorter than the
+	// refresh lead time. It is empty in statuses written by older versions.
+	AccessTokenIssuedAt string `json:"accessTokenIssuedAt,omitempty"`
 }
