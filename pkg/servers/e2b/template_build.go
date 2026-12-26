@@ -82,7 +82,7 @@ func (sc *Controller) ReserveTemplate(r *http.Request) (web.ApiResponse[models.T
 		return response, badRequest("cpuCount and memoryMB must be positive integers")
 	}
 	buildID, err := sc.manager.CreateTemplateBuild(r.Context(), infra.CreateTemplateBuildOptions{
-		Namespace: namespace, Name: name, CPUCount: int64(cpu), MemoryMB: int64(memory), Runtimes: runtimes,
+		Group: namespace, Name: name, CPUCount: int64(cpu), MemoryMB: int64(memory), OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: runtimes},
 	})
 	if err != nil {
 		return response, templateAPIError(r, namespace, name, err)
@@ -157,8 +157,8 @@ func (sc *Controller) SubmitTemplate(r *http.Request) (web.ApiResponse[struct{}]
 		return response, apiErr
 	}
 	if err := sc.manager.SubmitTemplateBuild(r.Context(), infra.SubmitTemplateBuildOptions{
-		Namespace: namespace, Name: name, BuildID: r.PathValue("buildID"),
-		Image: recipe.Image, Steps: recipe.Steps, AccelerateArtifacts: acceleration, Runtimes: runtimes,
+		Group: namespace, Name: name, BuildID: r.PathValue("buildID"),
+		Image: recipe.Image, Steps: recipe.Steps, OpenKruise: infra.OpenKruiseTemplateBuildOptions{AccelerateArtifacts: acceleration, Runtimes: runtimes},
 	}); err != nil {
 		return response, templateAPIError(r, namespace, name, err)
 	}
@@ -180,7 +180,7 @@ func (sc *Controller) GetTemplateBuildStatus(r *http.Request) (web.ApiResponse[m
 		return response, apiErr
 	}
 	build, err := sc.manager.GetTemplateBuild(r.Context(), infra.GetTemplateBuildOptions{
-		Namespace: namespace, Name: name, BuildID: r.PathValue("buildID"),
+		Group: namespace, Name: name, BuildID: r.PathValue("buildID"),
 	})
 	if err != nil {
 		return response, templateAPIError(r, namespace, name, err)
@@ -206,7 +206,7 @@ func (sc *Controller) templateBuildRequest(r *http.Request) (namespace string, r
 }
 
 func (sc *Controller) templateNamespace(user *models.CreatedTeamAPIKey) string {
-	return cmp.Or(sc.getNamespaceOfUser(user), sc.mgrOpts.SystemNamespace, utils.DefaultSandboxDeployNamespace)
+	return cmp.Or(sc.getGroupOfUser(user), sc.mgrOpts.SystemNamespace, utils.DefaultSandboxDeployNamespace)
 }
 
 // templateName accepts a non-reserved DNS label with an optional default tag.

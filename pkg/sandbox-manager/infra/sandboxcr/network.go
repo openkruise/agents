@@ -219,9 +219,34 @@ func checkNetworkUpdateState(sbx *agentsv1alpha1.Sandbox) error {
 	}
 }
 
-// CreateNetworkPolicy installs the policy for a sandbox using the legacy backend.
+// Legacy TrafficPolicy installation runs once after delivery, outside the retry loop.
+func (s *Sandbox) installNetworkPolicy(ctx context.Context, opts infra.CreateSandboxOptions) error {
+	if opts.Network == nil {
+		return nil
+	}
+	err := s.createNetworkPolicy(ctx, *opts.Network)
+	if err == nil {
+		return nil
+	}
+
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claim.DefaultCleanupTimeout)
+	defer cancel()
+	cleanupErr := claim.Kill(cleanupCtx, s.Cache, s.Sandbox)
+	if cleanupErr != nil {
+		klog.FromContext(ctx).Error(cleanupErr, "failed to delete sandbox after network policy installation failed", "sandboxID", s.GetSandboxID())
+	} else if s.GetOwner() == opts.User {
+		claim.ReleaseAdmission(cleanupCtx, opts.Admission, s.GetQuotaAllocationID())
+	}
+	return &managererrors.SandboxNetworkInstallError{
+		Group: s.GetGroup(),
+		Name:  s.GetName(),
+		Err:   managererrors.WrapError(managererrors.ErrorInternal, err, "failed to create network policy: %v; clean up sandbox: %v", err, cleanupErr == nil),
+	}
+}
+
+// createNetworkPolicy installs the policy for a sandbox using the legacy backend.
 // Annotation-backed policies are already persisted when the sandbox is delivered.
-func (s *Sandbox) CreateNetworkPolicy(ctx context.Context, netConfig infra.SandboxNetworkConfig) error {
+func (s *Sandbox) createNetworkPolicy(ctx context.Context, netConfig infra.SandboxNetworkConfig) error {
 	if _, annotated := s.GetAnnotations()[agentsv1alpha1.AnnotationE2BNetwork]; annotated {
 		return nil
 	}

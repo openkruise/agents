@@ -58,19 +58,19 @@ func TestCatalogBuildList(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, other)
 
-	candidates, err := i.ListTemplateBuildCandidates(t.Context(), v.Namespace, "app")
+	resolved, err := i.resolveTemplateBuild(t.Context(), v.Namespace, "app")
 	require.NoError(t, err)
-	assert.Equal(t, []infra.TemplateBuildCandidate{{
-		BuildID: v.Name, UID: string(v.UID), CreatedAt: v.CreationTimestamp.Time, Deliverable: true, CheckpointID: "checkpoint-id",
-	}}, candidates)
+	assert.Equal(t, &buildRef{
+		Group: v.Namespace, Name: "app", BuildID: v.Name, UID: string(v.UID), CheckpointID: "checkpoint-id",
+	}, resolved)
 	for _, name := range []string{"missing", ""} {
-		missing, err := i.ListTemplateBuildCandidates(t.Context(), v.Namespace, name)
+		missing, err := i.resolveTemplateBuild(t.Context(), v.Namespace, name)
 		require.NoError(t, err)
-		assert.Empty(t, missing, "an empty candidate name must not list all Builds")
+		assert.Nil(t, missing, "an empty source must not select a Build")
 	}
 }
 
-func TestGetAndFindReadyTemplateBuild(t *testing.T) {
+func TestGetAndResolveTemplateBuild(t *testing.T) {
 	for _, tt := range []struct {
 		name              string
 		missing, ordinary bool
@@ -86,8 +86,8 @@ func TestGetAndFindReadyTemplateBuild(t *testing.T) {
 			if !tt.missing {
 				createBuildObject(t, c, v)
 			}
-			build, err := i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, Name: "app", BuildID: v.Name})
-			resolved, findErr := i.FindReadyTemplateBuild(t.Context(), v.Namespace, v.Name)
+			build, err := i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Group: v.Namespace, Name: "app", BuildID: v.Name})
+			resolved, findErr := i.ResolveTemplateBuild(t.Context(), v.Namespace, v.Name)
 			require.NoError(t, findErr)
 			if tt.missing || tt.ordinary {
 				assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
@@ -161,10 +161,10 @@ func TestTemplateBuildReadiness(t *testing.T) {
 			}
 			b := templateBuildFromVersion(v)
 			assert.Equal(t, tt.state, b.State)
-			assert.Equal(t, tt.checkpoint, b.CheckpointID)
+			assert.Equal(t, tt.checkpoint, buildRefFromVersion(v).CheckpointID)
 			assert.Equal(t, tt.ready, b.Deliverable)
 			assert.Equal(t, "app", b.Name)
-			assert.Equal(t, string(v.UID), b.UID)
+			assert.Equal(t, string(v.UID), b.Revision)
 			if v.Generation != v.Status.ObservedGeneration {
 				assert.Empty(t, b.Message)
 			} else {
@@ -184,17 +184,14 @@ func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, builds, 1)
 	assert.True(t, builds[0].Deleting)
-	_, err = i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name})
+	_, err = i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Group: v.Namespace, BuildID: v.Name})
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	err = i.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name, Image: "busybox:1.37"})
+	err = i.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Group: v.Namespace, BuildID: v.Name, Image: "busybox:1.37"})
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	_, err = i.FindReadyTemplateBuild(t.Context(), v.Namespace, v.Name)
+	_, err = i.ResolveTemplateBuild(t.Context(), v.Namespace, v.Name)
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	candidates, err := i.ListTemplateBuildCandidates(t.Context(), v.Namespace, "app")
-	require.NoError(t, err)
-	assert.Equal(t, []infra.TemplateBuildCandidate{{
-		BuildID: v.Name, UID: string(v.UID), CreatedAt: v.CreationTimestamp.Time,
-	}}, candidates)
+	_, err = i.resolveTemplateBuild(t.Context(), v.Namespace, "app")
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
 	assert.NotNil(t, v.DeletionTimestamp)
 }
@@ -202,17 +199,17 @@ func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
 func TestTemplateBuildCheckpoint(t *testing.T) {
 	tests := []struct {
 		name   string
-		mutate func(*v1alpha1.Checkpoint, *infra.TemplateBuild)
+		mutate func(*v1alpha1.Checkpoint, *buildRef)
 	}{
-		{name: "valid"}, {name: "empty id", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { b.CheckpointID = "" }}, {name: "checkpoint id", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { cp.Status.CheckpointId = "other" }}, {name: "missing owner", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { cp.OwnerReferences = nil }}, {name: "owner uid", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { cp.OwnerReferences[0].UID = "other" }}, {name: "deleting", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) {
+		{name: "valid"}, {name: "empty id", mutate: func(cp *v1alpha1.Checkpoint, b *buildRef) { b.CheckpointID = "" }}, {name: "checkpoint id", mutate: func(cp *v1alpha1.Checkpoint, b *buildRef) { cp.Status.CheckpointId = "other" }}, {name: "missing owner", mutate: func(cp *v1alpha1.Checkpoint, b *buildRef) { cp.OwnerReferences = nil }}, {name: "owner uid", mutate: func(cp *v1alpha1.Checkpoint, b *buildRef) { cp.OwnerReferences[0].UID = "other" }}, {name: "deleting", mutate: func(cp *v1alpha1.Checkpoint, b *buildRef) {
 			now := metav1.Now()
 			cp.DeletionTimestamp = &now
-		}}, {name: "pending", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { cp.Status.Phase = v1alpha1.CheckpointPending }},
+		}}, {name: "pending", mutate: func(cp *v1alpha1.Checkpoint, b *buildRef) { cp.Status.Phase = v1alpha1.CheckpointPending }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			v, cp := capturedBuildFixture()
-			b := templateBuildFromVersion(v)
+			b := buildRefFromVersion(v)
 			if tt.mutate != nil {
 				tt.mutate(cp, &b)
 			}
@@ -230,22 +227,21 @@ func TestCapturedTemplateCheckpointLookup(t *testing.T) {
 	i, c := NewTestInfra(t)
 	v, cp := capturedBuildFixture()
 	createBuildObject(t, c, v)
-	b := templateBuildFromVersion(v)
+	b := buildRefFromVersion(v)
 	cp.Name = "other"
 	createBuildObject(t, c, cp)
-	opts := infra.CloneSandboxOptions{Namespace: v.Namespace, CheckPointID: b.CheckpointID, TemplateBuild: &b}
-	_, _, _, err := findCheckpointAndTemplateById(t.Context(), opts, i.Cache, CloneAttemptMetrics{})
+	_, _, err := getTemplateBuildCheckpoint(t.Context(), i.Cache, &b)
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err), "a different object with the same backend ID is not the published artifact")
 	cp = cp.DeepCopy()
 	cp.Name, cp.ResourceVersion, cp.UID = "artifact", "", ""
 	createBuildObject(t, c, cp)
-	template, got, _, err := findCheckpointAndTemplateById(t.Context(), opts, i.Cache, CloneAttemptMetrics{})
+	template, got, err := getTemplateBuildCheckpoint(t.Context(), i.Cache, &b)
 	require.NoError(t, err)
 	assert.Equal(t, v.Name, template.Name)
 	assert.Equal(t, "artifact", got.Name)
 
 	v.Status.Artifacts[0].Name = ""
 	require.NoError(t, c.Status().Update(t.Context(), v))
-	_, _, _, err = findCheckpointAndTemplateById(t.Context(), opts, i.Cache, CloneAttemptMetrics{})
+	_, _, err = getTemplateBuildCheckpoint(t.Context(), i.Cache, &b)
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 }

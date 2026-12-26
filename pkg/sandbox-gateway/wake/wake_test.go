@@ -177,12 +177,25 @@ func newPausedSandbox(name, namespace string, shutdownTime *metav1.Time) *agents
 func TestWakeSkipsUndeliveredSandboxWithOldRoute(t *testing.T) {
 	sbx := newPausedSandbox("unlabeled", "default", nil)
 	delete(sbx.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
+	assertWakeRejectedWithOldRoute(t, sbx, "undelivered sandbox")
+}
+
+func TestWakeSkipsBuildSandboxWithOldRoute(t *testing.T) {
+	sbx := newPausedSandbox("build-worker", "default", nil)
+	version := &agentsv1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Name: "build-version", UID: "build-uid"}}
+	sbx.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(version, agentsv1alpha1.SandboxTemplateControllerKind)}
+	assertWakeRejectedWithOldRoute(t, sbx, "template build sandbox")
+}
+
+func assertWakeRejectedWithOldRoute(t *testing.T, sbx *agentsv1alpha1.Sandbox, message string) {
+	t.Helper()
 	sbx.ResourceVersion = "10"
 	cacheProvider, fc, err := cachetest.NewTestCache(t, sbx)
 	require.NoError(t, err)
 
 	oldRoute, err := crroute.FromSandbox(sbx)
 	require.NoError(t, err)
+	oldRoute.TemplateBuild = false
 	routes := registry.NewRegistry()
 	require.Equal(t, sandboxroute.EventResultApplied, routes.Upsert(oldRoute).Result)
 	previousRegistry := registry.GetRegistry
@@ -192,7 +205,7 @@ func TestWakeSkipsUndeliveredSandboxWithOldRoute(t *testing.T) {
 	waker := &Waker{cache: cacheProvider}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	require.ErrorContains(t, waker.Wake(ctx, sbx.Namespace, sbx.Name), "undelivered sandbox")
+	require.ErrorContains(t, waker.Wake(ctx, sbx.Namespace, sbx.Name), message)
 	var observed agentsv1alpha1.Sandbox
 	require.NoError(t, fc.Get(t.Context(), ctrl.ObjectKeyFromObject(sbx), &observed))
 	assert.True(t, observed.Spec.Paused)

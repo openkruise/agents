@@ -20,7 +20,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -30,8 +29,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
-	"github.com/openkruise/agents/pkg/sandboxmetrics"
 )
 
 func newTestCounterVec(name string) *prometheus.CounterVec {
@@ -47,7 +44,6 @@ func TestRegisterCollectors(t *testing.T) {
 		counter    *prometheus.CounterVec
 		metricName string
 		labels     []string
-		deprecated bool
 		migration  string
 	}{
 		{
@@ -58,18 +54,6 @@ func TestRegisterCollectors(t *testing.T) {
 			name:       "duplicate collector is rejected",
 			collectors: []prometheus.Collector{dup, dup},
 			expectErr:  true,
-		},
-		{
-			name: "production Claim collector name and labels", collectors: []prometheus.Collector{sandboxClaimTotal},
-			counter: sandboxClaimTotal, metricName: "sandbox_claim_total", labels: []string{"register-test", "success", "cold-start"},
-		},
-		{
-			name: "production Creation collector name and labels", collectors: []prometheus.Collector{sandboxCreateTotal},
-			counter: sandboxCreateTotal, metricName: "sandbox_create_total", labels: []string{"register-test", "success"},
-		},
-		{
-			name: "production legacy Claim collector migration guidance", collectors: []prometheus.Collector{sandboxClaimCreationResponses},
-			counter: sandboxClaimCreationResponses, metricName: "sandbox_claim_creation_responses", labels: []string{"register-test", "success"}, deprecated: true,
 		},
 		{
 			name: "production Pause request counter", collectors: []prometheus.Collector{sandboxPauseTotal},
@@ -125,18 +109,11 @@ func TestRegisterCollectors(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, families, 1)
 			assert.Equal(t, tt.metricName, families[0].GetName())
-			if tt.deprecated {
-				assert.Contains(t, families[0].GetHelp(), "Deprecated request-level claim results")
-			}
 			if tt.migration != "" {
 				assert.Contains(t, families[0].GetHelp(), "Deprecated: use "+tt.migration)
 			}
 			if strings.HasSuffix(tt.metricName, "_requests_total") {
 				assert.Contains(t, families[0].GetHelp(), "including failures and no-ops")
-			}
-			if tt.metricName == "sandbox_claim_total" {
-				assert.NotContains(t, families[0].GetHelp(), "lock_type")
-				assert.Contains(t, families[0].GetHelp(), "each actual binding result")
 			}
 			found := false
 			for _, metric := range families[0].Metric {
@@ -148,9 +125,6 @@ func TestRegisterCollectors(t *testing.T) {
 					continue
 				}
 				want := map[string]string{"namespace": "register-test", "result": "success", "source": "e2b"}
-				if len(tt.labels) == 3 {
-					want["type"] = "cold-start"
-				}
 				assert.Equal(t, want, labels)
 				require.NotNil(t, metric.Counter)
 				assert.Equal(t, float64(1), metric.GetCounter().GetValue())
@@ -161,51 +135,23 @@ func TestRegisterCollectors(t *testing.T) {
 	}
 }
 
-// isolateClaimMetrics isolates process-wide registration and compatibility state from subtest order.
-func isolateClaimMetrics(t *testing.T) {
+func isolateResponseMetrics(t *testing.T) {
 	t.Helper()
 	oldRegistry, oldEnabled := metrics.Registry, deprecatedResponseMetricsEnabled.Load()
-	oldClaim, oldCreation, oldDelete := sandboxClaimTotal, sandboxCreateTotal, sandboxDeleteTotal
-	oldClaimDuration, oldCreateDuration := sandboxClaimDuration, sandboxCreateDuration
-	oldClaimLegacy, oldPause, oldResume, oldDeleteLegacy := sandboxClaimCreationResponses, sandboxPauseResponses, sandboxResumeResponses, sandboxDeleteResponses
-	oldCollectors := deprecatedResponseCounters
+	metrics.Registry = prometheus.NewRegistry()
+	metrics.Registry.MustRegister(sandboxDeleteTotal)
+	registerDeprecatedOnce = sync.Once{}
+	deprecatedResponseMetricsEnabled.Store(false)
 	t.Cleanup(func() {
 		metrics.Registry = oldRegistry
-		sandboxClaimTotal, sandboxCreateTotal, sandboxDeleteTotal = oldClaim, oldCreation, oldDelete
-		sandboxClaimDuration, sandboxCreateDuration = oldClaimDuration, oldCreateDuration
-		sandboxClaimCreationResponses, sandboxPauseResponses, sandboxResumeResponses, sandboxDeleteResponses = oldClaimLegacy, oldPause, oldResume, oldDeleteLegacy
-		deprecatedResponseCounters = oldCollectors
 		deprecatedResponseMetricsEnabled.Store(oldEnabled)
 		registerDeprecatedOnce = sync.Once{}
 		if oldEnabled {
 			registerDeprecatedOnce.Do(func() {})
 		}
+		sandboxDeleteTotal.DeleteLabelValues("metrics-test", "success")
+		sandboxDeleteResponses.DeleteLabelValues("metrics-test", "success")
 	})
-	newCounter := func(name string, labels ...string) *prometheus.CounterVec {
-		return prometheus.NewCounterVec(prometheus.CounterOpts{Name: name, ConstLabels: prometheus.Labels{"source": "e2b"}}, labels)
-	}
-	sandboxClaimTotal = newCounter("sandbox_claim_total", "namespace", "result", "type")
-	sandboxClaimDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Name: "sandbox_claim_duration_seconds", ConstLabels: prometheus.Labels{"source": "e2b"},
-		Buckets: append(prometheus.ExponentialBuckets(0.01, 2, 16), 600, 1200),
-	}, []string{"namespace", "result", "type"})
-	sandboxCreateDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Name: "sandbox_create_duration_seconds", ConstLabels: prometheus.Labels{"source": "e2b"},
-		Buckets: prometheus.ExponentialBuckets(0.02, 2, 12),
-	}, []string{"namespace"})
-	sandboxCreateTotal = newCounter("sandbox_create_total", "namespace", "result")
-	sandboxDeleteTotal = newCounter("sandbox_delete_requests_total", "namespace", "result")
-	sandboxClaimCreationResponses = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "sandbox_claim_creation_responses", Help: "Deprecated request-level claim results", ConstLabels: prometheus.Labels{"source": "e2b"},
-	}, []string{"namespace", "result"})
-	sandboxPauseResponses = newCounter("sandbox_pause_responses", "namespace", "result")
-	sandboxResumeResponses = newCounter("sandbox_resume_responses", "namespace", "result")
-	sandboxDeleteResponses = newCounter("sandbox_delete_responses", "namespace", "result")
-	deprecatedResponseCounters = []prometheus.Collector{sandboxClaimCreationResponses, sandboxPauseResponses, sandboxResumeResponses, sandboxDeleteResponses}
-	metrics.Registry = prometheus.NewRegistry()
-	metrics.Registry.MustRegister(sandboxClaimTotal, sandboxClaimDuration, sandboxCreateTotal, sandboxCreateDuration, sandboxDeleteTotal)
-	registerDeprecatedOnce = sync.Once{}
-	deprecatedResponseMetricsEnabled.Store(false)
 }
 
 type resultCounterLabels struct {
@@ -213,135 +159,55 @@ type resultCounterLabels struct {
 	result    string
 }
 
-func resultCounterSum(t *testing.T, collector prometheus.Collector, namespace, result string) float64 {
-	t.Helper()
-	return resultCounterSums(t, collector)[resultCounterLabels{namespace: namespace, result: result}]
+// Observe backend collectors through the same registry exposed by the Manager.
+type creationSamples struct {
+	counters map[string]map[resultCounterLabels]float64
+	claims   map[[3]string]uint64
 }
 
-func resultCounterSums(t *testing.T, collector prometheus.Collector) map[resultCounterLabels]float64 {
+func readCreationSamples(t *testing.T) creationSamples {
 	t.Helper()
-	reg := prometheus.NewRegistry()
-	reg.MustRegister(collector)
-	families, err := reg.Gather()
+	families, err := metrics.Registry.Gather()
 	require.NoError(t, err)
-	sums := make(map[resultCounterLabels]float64)
+	samples := creationSamples{counters: map[string]map[resultCounterLabels]float64{}, claims: map[[3]string]uint64{}}
+	samples.counters["sandbox_claim_creation_responses"] = map[resultCounterLabels]float64{}
 	for _, family := range families {
+		name := family.GetName()
+		switch name {
+		case "sandbox_claim_creation_responses", "sandbox_claim_total", "sandbox_create_total", "sandbox_clone_total", "sandbox_delete_requests_total", "sandbox_claim_duration_seconds":
+		default:
+			continue
+		}
+		sums := map[resultCounterLabels]float64{}
 		for _, metric := range family.Metric {
-			var ns, outcome string
+			labels := map[string]string{}
 			for _, label := range metric.Label {
-				switch label.GetName() {
-				case "namespace":
-					ns = label.GetValue()
-				case "result":
-					outcome = label.GetValue()
-				}
+				labels[label.GetName()] = label.GetValue()
 			}
-			if value := metric.GetCounter().GetValue(); value != 0 {
-				sums[resultCounterLabels{namespace: ns, result: outcome}] += value
+			require.Equal(t, "e2b", labels["source"])
+			key := resultCounterLabels{labels["namespace"], labels["result"]}
+			if metric.Histogram != nil {
+				samples.claims[[3]string{key.namespace, key.result, labels["type"]}] = metric.GetHistogram().GetSampleCount()
+			} else if count := metric.GetCounter().GetValue(); count != 0 {
+				sums[key] += count
 			}
 		}
+		samples.counters[name] = sums
 	}
-	return sums
+	return samples
 }
 
-func TestRecordSandboxCreations(t *testing.T) {
-	duration, negative, zero := 2*time.Second, -time.Second, time.Duration(0)
-	tests := []struct {
-		name             string
-		results          []infra.SandboxCreationResult
-		success, failure float64
-		count            uint64
-		sum              float64
-	}{
-		{name: "pool hit or no observed terminal outcome", results: nil},
-		{name: "first Ready", results: []infra.SandboxCreationResult{{UID: "a", Ready: true}}, success: 1},
-		{name: "startup Failed", results: []infra.SandboxCreationResult{{UID: "a"}}, failure: 1},
-		{name: "retries preserve multiple UIDs", results: []infra.SandboxCreationResult{{UID: "a"}, {UID: "b", Ready: true}, {UID: "c", Ready: true}}, success: 2, failure: 1},
-		{name: "mutually exclusive outcomes for the same UID", results: []infra.SandboxCreationResult{{UID: "a", Ready: true}, {UID: "a"}, {UID: "a", Ready: true}}, success: 1},
-		{name: "duplicate UID after failure is not counted again", results: []infra.SandboxCreationResult{{UID: "a"}, {UID: "a", Ready: true}}, failure: 1},
-		{name: "unknown UID is not attributed", results: []infra.SandboxCreationResult{{Ready: true}}},
-		{name: "credible first Ready duration is recorded once", results: []infra.SandboxCreationResult{{UID: "a", Ready: true, Duration: &duration}, {UID: "a", Ready: true, Duration: &duration}}, success: 1, count: 1, sum: 2},
-		{name: "real zero duration is not missing", results: []infra.SandboxCreationResult{{UID: "a", Ready: true, Duration: &zero}}, success: 1, count: 1},
-		{name: "negative duration keeps counter only", results: []infra.SandboxCreationResult{{UID: "a", Ready: true, Duration: &negative}}, success: 1},
-		{name: "Failed never records a success duration", results: []infra.SandboxCreationResult{{UID: "a", Duration: &duration}}, failure: 1},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			isolateClaimMetrics(t)
-			for i := range tt.results {
-				tt.results[i].Namespace = "creation-test"
-			}
-			recordSandboxCreations(tt.results)
-			assert.Equal(t, tt.success, resultCounterSum(t, sandboxCreateTotal, "creation-test", "success"))
-			assert.Equal(t, tt.failure, resultCounterSum(t, sandboxCreateTotal, "creation-test", "failure"))
-			hist := managerHistogram(t, sandboxCreateDuration, "creation-test")
-			assert.Equal(t, tt.count, hist.GetSampleCount())
-			assert.Equal(t, tt.sum, hist.GetSampleSum())
-			assert.Zero(t, testutil.CollectAndCount(sandboxClaimTotal), "creation facts do not increase instance claims")
-		})
-	}
+func (s creationSamples) count(name, namespace, result string) float64 {
+	return s.counters[name][resultCounterLabels{namespace, result}]
 }
 
-func managerHistogram(t *testing.T, histogram *prometheus.HistogramVec, labels ...string) *dto.Histogram {
-	t.Helper()
-	metric := &dto.Metric{}
-	require.NoError(t, histogram.WithLabelValues(labels...).(prometheus.Metric).Write(metric))
-	return metric.GetHistogram()
-}
-
-func TestRecordSandboxClaims(t *testing.T) {
-	claim := func(uid, method, result string) sandboxmetrics.SandboxClaimResult {
-		return sandboxmetrics.SandboxClaimResult{UID: uid, Namespace: "claim-test", Method: method, Result: result, Duration: 250 * time.Millisecond}
-	}
-	hot := claim("a", "hot-start", sandboxmetrics.ClaimResultSuccess)
-	anotherHot := claim("b", "hot-start", sandboxmetrics.ClaimResultSuccess)
-	cold := claim("c", "cold-start", sandboxmetrics.ClaimResultSuccess)
-	failed := claim("d", "cold-start", sandboxmetrics.ClaimResultFailure)
-	invalid := hot
-	invalid.Duration = -time.Second
-	tests := []struct {
-		name                                 string
-		results                              []sandboxmetrics.SandboxClaimResult
-		hotSuccess, coldSuccess, coldFailure float64
-	}{
-		{name: "a failure before binding produces no instance fact"},
-		{name: "two hot claims and one cold claim", results: []sandboxmetrics.SandboxClaimResult{hot, anotherHot, cold}, hotSuccess: 2, coldSuccess: 1},
-		{name: "failure after binding plus a successful retry on another instance", results: []sandboxmetrics.SandboxClaimResult{failed, cold}, coldSuccess: 1, coldFailure: 1},
-		{name: "each actual binding result counts even for the same UID", results: []sandboxmetrics.SandboxClaimResult{hot, hot}, hotSuccess: 2},
-		{name: "failed and successful bindings of the same UID both count", results: []sandboxmetrics.SandboxClaimResult{failed, claim("d", "cold-start", sandboxmetrics.ClaimResultSuccess)}, coldSuccess: 1, coldFailure: 1},
-		{name: "missing identity or invalid result is not attributed", results: []sandboxmetrics.SandboxClaimResult{claim("", "hot-start", sandboxmetrics.ClaimResultSuccess), claim("a", "", sandboxmetrics.ClaimResultSuccess), claim("a", "hot-start", "unknown"), invalid}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			isolateClaimMetrics(t)
-			recordSandboxClaims(tt.results)
-			for _, outcome := range []struct {
-				method, result string
-				count          float64
-			}{
-				{"hot-start", "success", tt.hotSuccess}, {"cold-start", "success", tt.coldSuccess}, {"cold-start", "failure", tt.coldFailure},
-			} {
-				counter := testutil.ToFloat64(sandboxClaimTotal.WithLabelValues("claim-test", outcome.result, outcome.method))
-				assert.Equal(t, outcome.count, counter)
-				hist := managerHistogram(t, sandboxClaimDuration, "claim-test", outcome.result, outcome.method)
-				assert.Equal(t, uint64(outcome.count), hist.GetSampleCount())
-				assert.Equal(t, outcome.count*0.25, hist.GetSampleSum())
-			}
-			assert.Zero(t, testutil.CollectAndCount(sandboxCreateTotal))
-			assert.Zero(t, testutil.CollectAndCount(sandboxClaimCreationResponses))
-		})
-	}
-}
-
-func TestClaimCreateHistogramContract(t *testing.T) {
+func TestRequestHistogramContract(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
 		histogram *prometheus.HistogramVec
 		labels    []string
 		buckets   []float64
 	}{
-		{"sandbox_claim_duration_seconds", sandboxClaimDuration, []string{"hist-contract", "failure", "hot-start"}, append(prometheus.ExponentialBuckets(0.01, 2, 16), 600, 1200)},
-		{"sandbox_create_duration_seconds", sandboxCreateDuration, []string{"hist-contract"}, prometheus.ExponentialBuckets(0.02, 2, 12)},
 		{"sandbox_pause_request_duration_seconds", sandboxPauseDuration, []string{"hist-contract"}, prometheus.ExponentialBuckets(0.02, 2, 12)},
 		{"sandbox_resume_request_duration_seconds", sandboxResumeDuration, []string{"hist-contract"}, prometheus.ExponentialBuckets(0.02, 2, 12)},
 		{"sandbox_delete_request_duration_seconds", sandboxDeleteDuration, []string{"hist-contract"}, prometheus.ExponentialBuckets(0.02, 2, 12)},
@@ -365,14 +231,13 @@ func TestClaimCreateHistogramContract(t *testing.T) {
 					continue
 				}
 				want := map[string]string{"namespace": "hist-contract", "source": "e2b"}
-				if tt.name == "sandbox_claim_duration_seconds" {
-					want["result"], want["type"] = "failure", "hot-start"
-				}
 				assert.Equal(t, want, labels)
 				found = true
 			}
 			assert.True(t, found, "the Histogram must export the full set of test labels")
-			hist := managerHistogram(t, tt.histogram, tt.labels...)
+			metric := &dto.Metric{}
+			require.NoError(t, tt.histogram.WithLabelValues(tt.labels...).(prometheus.Metric).Write(metric))
+			hist := metric.GetHistogram()
 			var bounds []float64
 			for _, bucket := range hist.Bucket {
 				bounds = append(bounds, bucket.GetUpperBound())
@@ -392,40 +257,18 @@ func TestBuildExposesDeprecatedResponseMetrics(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			isolateClaimMetrics(t)
+			isolateResponseMetrics(t)
 			opts := config.SandboxManagerOptions{EnableDeprecatedResponseMetrics: tt.enabled}
 			// Build twice to confirm the registration is not repeated.
 			for range 2 {
-				_, err := NewSandboxManagerBuilder(opts).WithCustomInfra(withTestInfra(t, opts)).Build()
+				_, err := NewSandboxManagerBuilder(opts).WithCustomInfra(withTestInfra(t, config.SandboxManagerOptions{})).Build()
 				require.NoError(t, err)
 			}
 
-			recordSandboxClaims([]sandboxmetrics.SandboxClaimResult{
-				{UID: "hot", Namespace: "metrics-test", Method: "hot-start", Result: sandboxmetrics.ClaimResultSuccess},
-				{UID: "cold", Namespace: "metrics-test", Method: "cold-start", Result: sandboxmetrics.ClaimResultSuccess},
-			})
-			incClaimRequestResult("metrics-test", "success")
-			incClaimRequestResult("metrics-test", "success")
-			incClaimRequestResult("metrics-test", "failure")
 			incResult(sandboxDeleteTotal, sandboxDeleteResponses, "metrics-test", "success")
-			recordSandboxCreations([]infra.SandboxCreationResult{{UID: "new-instance", Namespace: "metrics-test", Ready: true}})
-
-			assert.Equal(t, float64(2), resultCounterSum(t, sandboxClaimTotal, "metrics-test", "success"))
-			assert.Zero(t, resultCounterSum(t, sandboxClaimTotal, "metrics-test", "failure"), "a failure before binding only feeds the legacy request counter")
-			assert.Equal(t, float64(1), resultCounterSum(t, sandboxCreateTotal, "metrics-test", "success"))
-			for _, legacy := range []*prometheus.CounterVec{sandboxClaimCreationResponses, sandboxDeleteResponses} {
-				count := testutil.CollectAndCount(legacy)
-				if tt.enabled {
-					assert.Positive(t, count)
-				} else {
-					assert.Zero(t, count, "disabled legacy metrics must not create child series")
-				}
-			}
 			if tt.enabled {
-				assert.Equal(t, float64(2), resultCounterSum(t, sandboxClaimCreationResponses, "metrics-test", "success"))
-				assert.Equal(t, float64(1), resultCounterSum(t, sandboxClaimCreationResponses, "metrics-test", "failure"))
+				assert.Equal(t, float64(1), testutil.ToFloat64(sandboxDeleteResponses.WithLabelValues("metrics-test", "success")))
 			}
-
 			families, err := metrics.Registry.Gather()
 			require.NoError(t, err)
 			exported := map[string]bool{}
@@ -441,17 +284,8 @@ func TestBuildExposesDeprecatedResponseMetrics(t *testing.T) {
 					}
 					assert.True(t, foundSource)
 				}
-				if family.GetName() == "sandbox_claim_creation_responses" {
-					assert.True(t, strings.Contains(family.GetHelp(), "Deprecated request-level claim results"))
-				}
 			}
-			assert.True(t, exported["sandbox_claim_total"])
-			assert.True(t, exported["sandbox_create_total"])
-			assert.True(t, exported["sandbox_claim_duration_seconds"])
-			assert.False(t, exported["sandbox_creation_total"])
-			assert.False(t, exported["sandbox_creation_duration_seconds"])
 			assert.True(t, exported["sandbox_delete_requests_total"])
-			assert.Equal(t, tt.enabled, exported["sandbox_claim_creation_responses"])
 			assert.Equal(t, tt.enabled, exported["sandbox_delete_responses"])
 		})
 	}

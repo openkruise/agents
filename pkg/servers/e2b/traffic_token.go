@@ -35,7 +35,7 @@ func (sc *Controller) RefreshTrafficAccessToken(r *http.Request) (web.ApiRespons
 		)
 	}
 	result, err := sc.manager.RefreshTrafficAccessToken(r.Context(), sandboxmanager.RefreshTrafficAccessTokenOptions{
-		Namespace:    sc.getNamespaceOfUser(user),
+		Namespace:    sc.getGroupOfUser(user),
 		SandboxID:    r.PathValue("sandboxID"),
 		User:         user.ID.String(),
 		RegisterTask: sc.activity.registerTask,

@@ -55,7 +55,6 @@ import (
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
-	"github.com/openkruise/agents/pkg/servers/web"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
@@ -270,94 +269,30 @@ func TestCreateSandboxStorageAuthFailureClassification(t *testing.T) {
 	}
 }
 
-func TestCreateSandboxWithClaim_NamingExtensionRejected(t *testing.T) {
-	user := &models.CreatedTeamAPIKey{ID: uuid.New(), Name: "test-user"}
-	tests := []struct {
-		name      string
-		extension models.NewSandboxRequestExtension
-	}{
-		{
-			name: "sandbox name",
-			extension: models.NewSandboxRequestExtension{
-				Name: "test-sandbox",
-			},
-		},
-		{
-			name: "sandbox generate name",
-			extension: models.NewSandboxRequestExtension{
-				GenerateName: "test-sandbox-",
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctrl := &Controller{}
-			request := models.NewSandboxRequest{
-				TemplateID: "test-template",
-				Extensions: tt.extension,
-			}
-
-			var apiErr *web.ApiError
-			require.NotPanics(t, func() {
-				_, apiErr = ctrl.createSandboxWithClaim(context.Background(), request, user, "", nil)
-			})
+func TestCreateSandboxSourceRestrictions(t *testing.T) {
+	ctrl, _, teardown := Setup(t)
+	defer teardown()
+	defer CreateSandboxPool(t, ctrl, "test-template", 1)()
+	defer CreateCheckpointAndTemplate(t, ctrl, "test-checkpoint")()
+	for _, tt := range []struct{ source, key, value, want string }{
+		{"test-template:default", models.ExtensionKeySandboxName, "test-sandbox", "sandbox-name and sandbox-generate-name are only supported for clone"},
+		{"test-template", models.ExtensionKeySandboxGenerateName, "test-sandbox-", "sandbox-name and sandbox-generate-name are only supported for clone"},
+		{"test-checkpoint:default", models.ExtensionKeyClaimWithImage, "nginx:latest", "InplaceUpdate is not supported for clone"},
+		{"test-checkpoint", models.ExtensionKeyClaimWithMemoryRequest, "512Mi", "InplaceUpdate is not supported for clone"},
+	} {
+		t.Run(tt.key, func(t *testing.T) {
+			request := models.NewSandboxRequest{TemplateID: tt.source, Metadata: map[string]string{tt.key: tt.value}}
+			_, apiErr := ctrl.CreateSandbox(NewRequest(t, nil, request, nil, adminTestUser()))
 			require.NotNil(t, apiErr)
-			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-			assert.Contains(t, apiErr.Message, "only supported for clone")
-		})
-	}
-}
-
-func TestCreateSandboxWithClone_InplaceUpdateRejected(t *testing.T) {
-	tests := []struct {
-		name        string
-		inplace     models.InplaceUpdateExtension
-		expectError string
-	}{
-		{
-			name: "image update rejected",
-			inplace: models.InplaceUpdateExtension{
-				Image: "nginx:latest",
-			},
-			expectError: "InplaceUpdate is not supported for clone",
-		},
-		{
-			name: "memory resize rejected",
-			inplace: models.InplaceUpdateExtension{
-				Resources: &models.InplaceUpdateResourcesExtension{
-					Requests: corev1.ResourceList{
-						corev1.ResourceMemory: resource.MustParse("512Mi"),
-					},
-				},
-			},
-			expectError: "InplaceUpdate is not supported for clone",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctrl := &Controller{}
-			request := models.NewSandboxRequest{
-				TemplateID: "test-checkpoint",
-				Extensions: models.NewSandboxRequestExtension{
-					InplaceUpdate: tt.inplace,
-					CSIMount:      models.CSIMountExtension{MountConfigs: []v1alpha1.CSIMountConfig{{PvName: "test-pv", MountPath: "/data"}}},
-				},
-			}
-			user := &models.CreatedTeamAPIKey{ID: uuid.New(), Name: "test-user"}
-
-			_, apiErr := ctrl.createSandboxWithClone(context.Background(), request, user, "", nil)
-			require.NotNil(t, apiErr)
-			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-			assert.Contains(t, apiErr.Message, tt.expectError)
+			require.Equal(t, http.StatusBadRequest, apiErr.Code)
+			require.Equal(t, tt.want, apiErr.Message)
 		})
 	}
 }
 
 // TestCreateSandboxWithClone_Naming asserts that Extensions.Name and
 // Extensions.GenerateName flow through the controller into the
-// CloneSandboxOptions and onto the resulting Sandbox ObjectMeta.
+// CreateSandboxOptions and onto the resulting Sandbox ObjectMeta.
 func TestCreateSandboxWithClone_Naming(t *testing.T) {
 	controller, _, teardown := setupWithQuota(t, nil, true)
 	defer teardown()
@@ -440,9 +375,14 @@ func TestCreateSandboxWithClone_Naming(t *testing.T) {
 			request := models.NewSandboxRequest{
 				TemplateID: "cp-id",
 				Timeout:    600,
-				Extensions: tt.ext,
+				Metadata:   map[string]string{},
 			}
-			_, apiErr := controller.createSandboxWithClone(t.Context(), request, user, "", nil)
+			if tt.ext.Name != "" {
+				request.Metadata[models.ExtensionKeySandboxName] = tt.ext.Name
+			} else {
+				request.Metadata[models.ExtensionKeySandboxGenerateName] = tt.ext.GenerateName
+			}
+			_, apiErr := controller.CreateSandbox(NewRequest(t, nil, request, nil, user))
 			require.Nil(t, apiErr)
 			assert.Equal(t, tt.expectName, capturedName, "ObjectMeta.Name should reflect Extensions.Name")
 			assert.Equal(t, tt.expectGenerateName, capturedGenerateName, "ObjectMeta.GenerateName should reflect Extensions.GenerateName")
@@ -452,7 +392,7 @@ func TestCreateSandboxWithClone_Naming(t *testing.T) {
 	t.Run("clone persists network and native profile annotations", func(t *testing.T) {
 		const profile = `{"tcpRules":[{"name":"deny-ssh","match":[{"ports":[22]}],"action":"Deny"}]}`
 		_, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
-			TemplateID:          "cp-id",
+			TemplateID:          "cp-id:default",
 			AllowInternetAccess: ptr.To(false),
 			Metadata:            map[string]string{securityProfileMetadataKey: profile},
 		}, nil, user))
@@ -1280,10 +1220,12 @@ func TestCreateSandbox_TopLevelLookupErrors(t *testing.T) {
 			controller, client, teardown := SetupWithQuota(t, fakeQuota)
 			defer teardown()
 			instance := controller.manager.GetInfra().(*sandboxcr.Infra)
+			original := instance.Cache
 			lookupCache := &templateLookupTestCache{
-				Provider: instance.Cache, templateErr: tt.templateErr, checkpointErr: tt.checkpointErr,
+				Provider: original, templateErr: tt.templateErr, checkpointErr: tt.checkpointErr,
 			}
 			instance.Cache = lookupCache
+			t.Cleanup(func() { instance.Cache = original })
 			user := quotaLimitedUser([]quotaspec.QuotaLimit{{
 				Dimension: quotaspec.DimLimitsCPU,
 				Scope:     quotaspec.ScopeRunning,

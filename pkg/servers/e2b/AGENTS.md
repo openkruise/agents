@@ -3,9 +3,6 @@
 This directory implements the E2B-compatible API layer. It owns protocol
 behavior and delegates protocol-independent use cases to Manager.
 
-- Translate Build requests and responses here. Let Manager select the Build
-  and delivery path. Never infer it from a backend Checkpoint ID.
-
 ## Protocol Contract
 
 - Before changing endpoints, status codes, request/response fields, or

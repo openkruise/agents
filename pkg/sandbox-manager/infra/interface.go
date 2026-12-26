@@ -224,18 +224,17 @@ type TemplateBuildProvider interface {
 	CreateTemplateBuild(ctx context.Context, opts CreateTemplateBuildOptions) error
 	GetTemplateBuild(ctx context.Context, opts GetTemplateBuildOptions) (TemplateBuild, error)
 	SubmitTemplateBuild(ctx context.Context, opts SubmitTemplateBuildOptions) error
-	// FindReadyTemplateBuild looks up one Build by ID. It returns nil for an
-	// absent Build and a not-found error for an existing, undeliverable Build.
-	FindReadyTemplateBuild(ctx context.Context, namespace, buildID string) (*TemplateBuild, error)
-	// ListTemplateBuildCandidates returns lightweight observations for all Builds
-	// of the named template, including Builds that cannot be delivered.
-	ListTemplateBuildCandidates(ctx context.Context, namespace, name string) ([]TemplateBuildCandidate, error)
+	// ResolveTemplateBuild selects by exact ID first, then by logical name.
+	// A missing ID and name return nil. An existing but unavailable selection returns an error.
+	ResolveTemplateBuild(ctx context.Context, group, source string) (*TemplateBuild, error)
+	// ListTemplateCatalog summarizes visible groups, optionally restricted to a logical name.
+	ListTemplateCatalog(ctx context.Context, group, name string) ([]TemplateEntry, error)
 	// PrepareBuildSandboxForUpload returns the active Draft's verified route,
 	// including the runtime token that authorizes uploads.
-	PrepareBuildSandboxForUpload(ctx context.Context, namespace, name, token string) (*sandboxroute.Route, error)
+	PrepareBuildSandboxForUpload(ctx context.Context, group, name string) (*sandboxroute.Route, error)
 	// ListTemplateBuilds enumerates Build Versions, optionally restricted to a logical template name.
-	ListTemplateBuilds(ctx context.Context, namespace, name string) ([]TemplateBuild, error)
-	// DeleteTemplateBuild requests deletion of the selected Build UID.
+	ListTemplateBuilds(ctx context.Context, group, name string) ([]TemplateBuild, error)
+	// DeleteTemplateBuild requests deletion of the selected Build revision.
 	DeleteTemplateBuild(ctx context.Context, build TemplateBuild) error
 }
 
@@ -262,8 +261,9 @@ type Infrastructure interface {
 	// GetTemplate reports ErrorNotFound only when the backend determines the template is absent.
 	GetTemplate(ctx context.Context, namespace, name string) (TemplateInfo, error)
 	SelectSucceededCheckpoints(ctx context.Context, opts SelectSucceededCheckpointsOptions) ([]CheckpointInfo, error)
-	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions) (Sandbox, ClaimMetrics, error)
-	CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (Sandbox, CloneMetrics, error)
+	// CreateSandbox installs the requested network policy before returning a
+	// sandbox. The backend handles failed attempts and returns nil on error.
+	CreateSandbox(ctx context.Context, opts CreateSandboxOptions) (Sandbox, error)
 	DeleteCheckpoint(ctx context.Context, opts DeleteCheckpointOptions) error
 	CreateVolume(ctx context.Context, opts CreateVolumeOptions) (*VolumeInfo, error)
 	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]*VolumeInfo, error)
@@ -330,8 +330,6 @@ type Sandbox interface {
 	Kill(ctx context.Context) (*sandboxroute.Route, error)
 	// CreateCheckpoint creates a checkpoint of the bound instance and returns its ID.
 	CreateCheckpoint(ctx context.Context, opts CreateCheckpointOptions) (string, error)
-	// CreateNetworkPolicy completes network policy installation for a new sandbox.
-	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
 	// UpdateNetworkPolicy replaces destination lists and updates header rules when supplied.
 	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
 	// SelectNetworkPolicy returns the sandbox's current outbound destinations.

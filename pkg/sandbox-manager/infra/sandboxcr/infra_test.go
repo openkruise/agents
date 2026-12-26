@@ -961,17 +961,17 @@ func TestInfra_CloneSandbox(t *testing.T) {
 	})
 
 	// Call CloneSandbox
-	opts := infra.CloneSandboxOptions{
+	opts := infra.CreateSandboxOptions{
 		User:             user,
-		CheckPointID:     checkpointID,
+		Source:           checkpointID,
 		WaitReadyTimeout: 30 * time.Second,
 	}
-	sbx, metrics, err := infraInstance.CloneSandbox(ctx, opts)
+	sbx, metrics, err := infraInstance.cloneSandbox(ctx, createOptions{CreateSandboxOptions: opts})
 
 	// Verify results
 	require.NoError(t, err)
 	require.NotNil(t, sbx)
-	native := sbx.(*Sandbox)
+	native := sbx
 	assert.Equal(t, user, native.Annotations[v1alpha1.AnnotationOwner])
 	assert.Equal(t, checkpointID, native.Labels[v1alpha1.LabelSandboxTemplate])
 	assert.Equal(t, "true", native.Labels[v1alpha1.LabelSandboxIsClaimed])
@@ -1005,17 +1005,17 @@ func TestInfra_CloneSandboxRetriesWaitReadyFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
-	opts := infra.CloneSandboxOptions{
+	opts := infra.CreateSandboxOptions{
 		User:             "test-user",
-		CheckPointID:     checkpointID,
+		Source:           checkpointID,
 		WaitReadyTimeout: 20 * time.Millisecond,
 		// 5s allows the second attempt to run after the 1s exponential
 		// backoff initial wait, while the first attempt fails fast on
 		// WaitReady (20ms).
-		CloneTimeout: 5 * time.Second,
-		OpenKruise:   infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
+		CreateTimeout: 5 * time.Second,
+		OpenKruise:    infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
 	}
-	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
+	sbx, metrics, err := infraInstance.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 	require.NoError(t, err)
 	require.NotNil(t, sbx)
 	assert.Equal(t, 2, attempts)
@@ -1063,17 +1063,17 @@ func TestInfra_CloneSandboxDoesNotRetryCreateFailure(t *testing.T) {
 			}
 			t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
-			opts := infra.CloneSandboxOptions{
+			opts := infra.CreateSandboxOptions{
 				User:             "test-user",
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 				// 8s accommodates exponential backoff (1s, 2s, 4s) so
 				// transient retries succeed and the always-failing case
 				// still hits the deadline after multiple attempts.
-				CloneTimeout: 8 * time.Second,
-				OpenKruise:   infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
+				CreateTimeout: 8 * time.Second,
+				OpenKruise:    infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
 			}
-			sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
+			sbx, metrics, err := infraInstance.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.expectError)
 			assert.Nil(t, sbx)
@@ -1120,14 +1120,14 @@ func TestInfra_CloneSandboxDoesNotRetryCSIMountFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
-	opts := infra.CloneSandboxOptions{
+	opts := infra.CreateSandboxOptions{
 		User:             "test-user",
-		CheckPointID:     checkpointID,
+		Source:           checkpointID,
 		WaitReadyTimeout: 30 * time.Second,
-		CloneTimeout:     300 * time.Millisecond,
+		CreateTimeout:    300 * time.Millisecond,
 		Mounts:           cloneTestMounts(t, infraInstance, 1),
 	}
-	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
+	sbx, metrics, err := infraInstance.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 	require.Error(t, err)
 	assert.Nil(t, sbx)
 	assert.Contains(t, err.Error(), "failed to perform csi mount")
@@ -1140,11 +1140,11 @@ func TestInfra_CloneSandboxTinyTimeoutStillAttempts(t *testing.T) {
 	lookup := &checkpointLookupTestCache{Provider: infraInstance.Cache}
 	infraInstance.Cache = lookup
 
-	sbx, _, err := infraInstance.CloneSandbox(t.Context(), infra.CloneSandboxOptions{
-		User:         "test-user",
-		CheckPointID: "missing-checkpoint",
-		CloneTimeout: RetryInterval / 2,
-	})
+	sbx, _, err := infraInstance.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
+		User:          "test-user",
+		Source:        "missing-checkpoint",
+		CreateTimeout: RetryInterval / 2,
+	}})
 
 	assert.Nil(t, sbx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -1928,6 +1928,53 @@ func TestBuildCloneError(t *testing.T) {
 			if tt.expectSame {
 				assert.Same(t, tt.err, result)
 			}
+		})
+	}
+}
+
+func TestFinishCreationError(t *testing.T) {
+	tests := []struct {
+		name            string
+		err             error
+		operation       string
+		expectErrorCode managererrors.ErrorCode
+		expectContains  string
+	}{
+		{
+			name:            "BadRequest classification is preserved as-is",
+			err:             managererrors.NewError(managererrors.ErrorBadRequest, "quota exceeded"),
+			operation:       "claim",
+			expectErrorCode: managererrors.ErrorBadRequest,
+			// Preserved verbatim, not re-wrapped with operation.
+			expectContains: "quota exceeded",
+		},
+		{
+			name:            "Internal classification is preserved as-is",
+			err:             managererrors.NewError(managererrors.ErrorInternal, "platform issue"),
+			operation:       "claim",
+			expectErrorCode: managererrors.ErrorInternal,
+			expectContains:  "platform issue",
+		},
+		{
+			name:            "NotFound classification is preserved as-is",
+			err:             managererrors.NewError(managererrors.ErrorNotFound, "template missing"),
+			operation:       "claim",
+			expectErrorCode: managererrors.ErrorNotFound,
+			expectContains:  "template missing",
+		},
+		{
+			name:            "untyped error is wrapped as Internal with context",
+			err:             fmt.Errorf("retry exhausted"),
+			operation:       "claim",
+			expectErrorCode: managererrors.ErrorInternal,
+			expectContains:  "failed to claim sandbox: retry exhausted",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := finishCreation(t.Context(), createOptions{}, nil, tt.err, tt.operation)
+			assert.Equal(t, tt.expectErrorCode, managererrors.GetErrCode(result))
+			assert.Contains(t, result.Error(), tt.expectContains)
 		})
 	}
 }

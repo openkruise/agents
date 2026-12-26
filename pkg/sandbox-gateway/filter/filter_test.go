@@ -1745,10 +1745,17 @@ func TestOnDestroyCancelsContext(t *testing.T) {
 	filter.mu.Unlock()
 }
 
-// TestWakeAndContinueSuccess verifies the async wake success path:
-// wake succeeds, route becomes Running, Continue is called with upstream
-// metadata set.
-func TestWakeAndContinueSuccess(t *testing.T) {
+func TestWakeAndContinue(t *testing.T) {
+	t.Run("continues to a running sandbox", func(t *testing.T) {
+		testWakeAndContinue(t, false)
+	})
+	t.Run("rejects a build route found after wake", func(t *testing.T) {
+		testWakeAndContinue(t, true)
+	})
+}
+
+func testWakeAndContinue(t *testing.T, templateBuild bool) {
+	t.Helper()
 	r := useTestRegistry(t)
 
 	// Add paused route to registry (wake-on-traffic enabled). The explicit
@@ -1812,15 +1819,16 @@ func TestWakeAndContinueSuccess(t *testing.T) {
 		modified.Status.Conditions = []metav1.Condition{
 			{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue, Reason: "Resume"},
 		}
-		_ = fc.Status().Patch(t.Context(), modified, mergeFrom)
-		// Also update registry to Running (simulating controller reconciliation)
+		// Simulate a new route observation arriving before wake completes.
 		putTestRoute(t, r, "default--async-success", sandboxroute.Route{
 			IP:              "10.0.0.1",
 			Namespace:       "default",
 			Name:            "async-success",
 			State:           sandboxstate.Running,
-			ResourceVersion: "2",
+			ResourceVersion: "100",
+			TemplateBuild:   templateBuild,
 		})
+		_ = fc.Status().Patch(t.Context(), modified, mergeFrom)
 	})
 
 	wake.InitWaker(cacheProvider)
@@ -1853,6 +1861,15 @@ func TestWakeAndContinueSuccess(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for async wake completion")
+	}
+
+	if templateBuild {
+		require.True(t, mockCallbacks.decoderCallbacks.sendLocalReplyCalled)
+		assert.Equal(t, 502, mockCallbacks.decoderCallbacks.replyStatusCode)
+		assert.Equal(t, "sandbox_not_running", mockCallbacks.decoderCallbacks.replyDetails)
+		assert.False(t, mockCallbacks.decoderCallbacks.continueCalled)
+		assert.Empty(t, mockCallbacks.streamInfo.dynamicMetadata.data)
+		return
 	}
 
 	// Verify Continue was called (not SendLocalReply)

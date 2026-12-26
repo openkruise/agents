@@ -364,7 +364,7 @@ func TestCreateSelectNetworkPolicy_RoundTrip(t *testing.T) {
 			}, time.Second, 10*time.Millisecond)
 
 			// Create network CRs
-			require.NoError(t, sandbox.CreateNetworkPolicy(t.Context(), tt.network))
+			require.NoError(t, sandbox.(*Sandbox).createNetworkPolicy(t.Context(), tt.network))
 
 			// Read back
 			result, err := sandbox.SelectNetworkPolicy(t.Context())
@@ -399,7 +399,7 @@ func TestUpdateSelectNetworkPolicy_RoundTrip(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 
 	// Step 1: Create with allowOut only
-	require.NoError(t, sandbox.CreateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{
+	require.NoError(t, sandbox.(*Sandbox).createNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{
 		AllowOut: []string{"1.2.3.4"},
 	}))
 
@@ -952,7 +952,7 @@ func TestUpdateNetworkPolicy_PreservesExternalAnnotations(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 
 	// Step 1: Create initial TrafficPolicy.
-	require.NoError(t, sandbox.CreateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{
+	require.NoError(t, sandbox.(*Sandbox).createNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{
 		AllowOut: []string{"1.2.3.4"},
 	}))
 
@@ -1081,7 +1081,7 @@ func TestNetworkPolicyRejectsForeignObjects(t *testing.T) {
 				tp.OwnerReferences = []metav1.OwnerReference{foreign}
 				require.NoError(t, fc.Create(t.Context(), tp))
 			} else {
-				require.ErrorIs(t, s.CreateNetworkPolicy(t.Context(), policy), claim.ErrSandboxIdentityChanged)
+				require.ErrorIs(t, s.createNetworkPolicy(t.Context(), policy), claim.ErrSandboxIdentityChanged)
 			}
 			require.ErrorIs(t, s.UpdateNetworkPolicy(t.Context(), policy), claim.ErrSandboxIdentityChanged)
 			if kind != "Pod" {
@@ -1295,7 +1295,7 @@ func TestTrafficPolicySelectorIgnoresStalePodUID(t *testing.T) {
 		OwnerReferences: []metav1.OwnerReference{old},
 		Labels:          map[string]string{agentsv1alpha1.LabelSandboxUID: string(old.UID)},
 	}}))
-	require.NoError(t, AsSandbox(sbx, backend.Cache).CreateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{AllowOut: []string{"example.com"}}))
+	require.NoError(t, AsSandbox(sbx, backend.Cache).createNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{AllowOut: []string{"example.com"}}))
 	var policies agentsv1alpha1.TrafficPolicyList
 	require.NoError(t, fc.List(t.Context(), &policies))
 	require.Len(t, policies.Items, 1)
@@ -1335,7 +1335,7 @@ func TestUpdateNetworkPolicy_RecomputesStaleSelector(t *testing.T) {
 		return err == nil
 	}, time.Second, 10*time.Millisecond)
 
-	require.NoError(t, sandbox.CreateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{
+	require.NoError(t, sandbox.(*Sandbox).createNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{
 		AllowOut: []string{"1.2.3.4"},
 	}))
 
@@ -1466,10 +1466,14 @@ func TestCreateNetworkPolicyRefreshesBeforeSelector(t *testing.T) {
 	}).Build()
 	s := &Sandbox{Sandbox: original, Cache: staticClientProvider{client: fc}}
 
-	require.NoError(t, s.CreateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{AllowOut: []string{"1.2.3.4"}}))
+	require.NoError(t, s.createNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{AllowOut: []string{"1.2.3.4"}}))
 	require.NotNil(t, created)
 	assert.Equal(t, map[string]string{agentsv1alpha1.LabelSandboxUID: string(original.UID)}, created.Spec.Selector.MatchLabels)
 	assert.Equal(t, "2", s.ResourceVersion)
+	route, err := s.GetRoute(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, latest.ResourceVersion, route.ResourceVersion)
+	require.Equal(t, s.Describe().IP, route.IP)
 }
 
 // TestTrafficPolicySelector_PodGetError covers the non-NotFound branch: a pod
@@ -1483,20 +1487,73 @@ func TestTrafficPolicySelector_PodGetError(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to get pod")
 }
 
-// TestCreateNetworkPolicy_PodGetError covers CreateNetworkPolicy aborting when
-// the selector's pod read fails: the error propagates and no TrafficPolicy write
-// is attempted.
-func TestCreateNetworkPolicy_PodGetError(t *testing.T) {
-	sbx := &Sandbox{
-		Sandbox: createTestSandbox("create-err-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true),
-		Cache:   staticClientProvider{client: newPodGetErrClient(t)},
+// Cleanup must survive request cancellation, and only an accepted deletion releases quota.
+func TestInstallNetworkPolicyFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		rejectDelete bool
+	}{
+		{name: "accepted"},
+		{name: "rejected", rejectDelete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := createTestSandbox("create-err-sandbox", "test-user", agentsv1alpha1.SandboxRunning, true)
+			obj.UID = "sandbox-uid"
+			obj.Annotations[agentsv1alpha1.AnnotationLock] = "reserved"
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			deletes := 0
+			client := interceptor.NewClient(newPodGetErrClient(t).(ctrlclient.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, target ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+					err := c.Get(ctx, key, target, opts...)
+					if err != nil {
+						cancel()
+					}
+					return err
+				},
+				Delete: func(cleanup context.Context, c ctrlclient.WithWatch, target ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+					deletes++
+					require.ErrorIs(t, ctx.Err(), context.Canceled)
+					require.NoError(t, cleanup.Err())
+					deadline, ok := cleanup.Deadline()
+					require.True(t, ok)
+					require.LessOrEqual(t, time.Until(deadline), claim.DefaultCleanupTimeout)
+					if tc.rejectDelete {
+						return assert.AnError
+					}
+					return c.Delete(cleanup, target, opts...)
+				},
+			})
+			require.NoError(t, client.Create(ctx, obj))
+			sbx := AsSandbox(obj, staticClientProvider{client: client})
+			var released []string
+			err := sbx.installNetworkPolicy(ctx, infra.CreateSandboxOptions{
+				User:    "test-user",
+				Network: &infra.SandboxNetworkConfig{AllowOut: []string{"1.2.3.4"}},
+				Admission: &infra.SandboxAdmission{
+					Acquire: func(context.Context, string, infra.SandboxResource) error { return nil },
+					Release: func(ctx context.Context, lock string) error {
+						require.NoError(t, ctx.Err())
+						released = append(released, lock)
+						return nil
+					},
+				},
+			})
+			var installErr *managererrors.SandboxNetworkInstallError
+			require.ErrorAs(t, err, &installErr)
+			require.Equal(t, obj.Namespace, installErr.Group)
+			require.Equal(t, obj.Name, installErr.Name)
+			require.Equal(t, managererrors.ErrorInternal, managererrors.GetErrCode(err))
+			require.ErrorContains(t, err, "failed to get pod")
+			require.ErrorContains(t, err, fmt.Sprintf("clean up sandbox: %t", !tc.rejectDelete))
+			require.Equal(t, 1, deletes)
+			if tc.rejectDelete {
+				require.Empty(t, released)
+			} else {
+				require.Equal(t, []string{"reserved"}, released)
+			}
+		})
 	}
-	sbx.UID = "sandbox-uid"
-	require.NoError(t, sbx.Cache.GetClient().Create(t.Context(), sbx.Sandbox))
-
-	err := sbx.CreateNetworkPolicy(t.Context(), infra.SandboxNetworkConfig{AllowOut: []string{"1.2.3.4"}})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to get pod")
 }
 
 // TestUpdateNetworkPolicy_PodGetError covers UpdateNetworkPolicy aborting when

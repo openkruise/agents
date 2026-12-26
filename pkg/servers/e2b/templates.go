@@ -17,7 +17,9 @@ limitations under the License.
 package e2b
 
 import (
+	"cmp"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -79,7 +81,7 @@ func (sc *Controller) listTemplates(r *http.Request, v2 bool) (web.ApiResponse[[
 	if user == nil {
 		return response, &web.ApiError{Code: http.StatusInternalServerError, Message: msgUserNotFound}
 	}
-	namespace := sc.getNamespaceOfUser(user)
+	namespace := sc.getGroupOfUser(user)
 	log.Info("will list templates", "user", user.Name, "userID", user.ID, "namespace", namespace)
 
 	templates, err := sc.manager.ListTemplates(r.Context(), namespace)
@@ -101,13 +103,9 @@ func (sc *Controller) listTemplates(r *http.Request, v2 bool) (web.ApiResponse[[
 		response.Body = append(response.Body, legacyTemplateInfo(template, v2))
 	}
 	for _, entry := range entries {
-		if !entry.Build.ProjectionValid {
-			log.Info("skipping template that cannot be represented in E2B", "namespace", entry.Build.Namespace, "template", entry.Build.Name, "buildID", entry.Build.BuildID)
-			continue
-		}
 		info := catalogTemplateInfo(entry.Build, entry.BuildCount)
 		if v2 {
-			info.Namespace = entry.Build.Namespace
+			info.Namespace = entry.Build.Group
 			info.BuildStatus = catalogBuildStatus(entry.LatestBuild)
 			info.CreatedAt = entry.CreatedAt
 			info.UpdatedAt = catalogBuildUpdatedAt(entry.LatestBuild)
@@ -127,7 +125,7 @@ func (sc *Controller) GetTemplate(r *http.Request) (web.ApiResponse[*models.Temp
 	}
 
 	templateID := r.PathValue("templateID")
-	namespace := sc.getNamespaceOfUser(user)
+	namespace := sc.getGroupOfUser(user)
 	log.Info("will get template", "user", user.Name, "userID", user.ID, "templateID", templateID, "namespace", namespace)
 	// Legacy pool names that are not template names keep the existing lookup.
 	if catalogName, apiErr := templateName(templateID); apiErr == nil {
@@ -140,9 +138,6 @@ func (sc *Controller) GetTemplate(r *http.Request) (web.ApiResponse[*models.Temp
 			return response, templateAPIError(r, buildNamespace, catalogName, err)
 		}
 		if build != nil {
-			if !build.ProjectionValid {
-				return response, badRequest("template build %s cannot be represented: one business container with whole CPU and MiB requests equal to limits is required", build.BuildID)
-			}
 			return web.ApiResponse[*models.Template]{Code: http.StatusOK, Body: templateDetail(catalogTemplateInfo(*build, 1), time.Time{})}, nil
 		}
 	}
@@ -177,7 +172,7 @@ func (sc *Controller) GetTemplateV2(r *http.Request) (web.ApiResponse[models.Tem
 	if name == "" || strings.Contains(name, ":") {
 		return response, badRequest("template ID must not contain a tag")
 	}
-	namespace := sc.getNamespaceOfUser(user)
+	namespace := sc.getGroupOfUser(user)
 	var entry *sandboxmanager.TemplateEntry
 	if _, apiErr := templateName(name); apiErr == nil {
 		var err error
@@ -208,9 +203,6 @@ func (sc *Controller) GetTemplateV2(r *http.Request) (web.ApiResponse[models.Tem
 			BuildStatus: catalogBuildStatus(entry.LatestBuild),
 		}
 		if entry.Build.Deliverable {
-			if !entry.Build.ProjectionValid {
-				return response, badRequest("template build %s cannot be represented", entry.Build.BuildID)
-			}
 			body.DefaultBuild = templateBuildV2(catalogTemplateInfo(entry.Build, entry.BuildCount), entry.Build.FinishedAt)
 		}
 	}
@@ -236,7 +228,7 @@ func (sc *Controller) GetTemplateAlias(r *http.Request) (web.ApiResponse[models.
 		}
 	}
 	if !exists {
-		exists, err = sc.manager.HasTemplate(r.Context(), infra.HasTemplateOptions{Namespace: sc.getNamespaceOfUser(user), Name: alias})
+		exists, err = sc.manager.HasTemplate(r.Context(), infra.HasTemplateOptions{Namespace: sc.getGroupOfUser(user), Name: alias})
 		if err != nil {
 			return response, &web.ApiError{Code: http.StatusInternalServerError, Message: "Failed to check template"}
 		}
@@ -260,7 +252,7 @@ func (sc *Controller) DeleteTemplate(r *http.Request) (web.ApiResponse[struct{}]
 		return response, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
 	}
 
-	namespace := sc.getNamespaceOfUser(user)
+	namespace := sc.getGroupOfUser(user)
 	// Only untagged references and :default can delete catalog entries.
 	// Keep other references intact for legacy checkpoint lookup.
 	if catalogID, apiErr := templateName(templateID); apiErr == nil {
@@ -302,16 +294,16 @@ func (sc *Controller) DeleteTemplate(r *http.Request) (web.ApiResponse[struct{}]
 
 // A shared pool advertises one build and no spawn accounting. V1 exposes
 // deletion directly, while V2 uses the SDK's waiting status.
-func legacyTemplateInfo(tmpl infra.TemplateInfo, v2 bool) *models.TemplateInfo {
-	info := &models.TemplateInfo{
-		TemplateID: tmpl.Name, BuildID: tmpl.Name, Public: true,
-		Aliases: []string{tmpl.Name}, Names: []string{tmpl.Name}, BuildCount: 1,
-		CPUCount: int(e2bCPUCount(tmpl.CPUMilli)), MemoryMB: int(tmpl.MemoryMB), DiskSizeMB: int(tmpl.DiskSizeMB),
-		CreatedAt: tmpl.CreatedAt, UpdatedAt: tmpl.CreatedAt,
-		EnvdVersion: legacyTemplateEnvdVersion, BuildStatus: buildStatusReady,
-	}
+func legacyTemplateInfo(tmpl sandboxmanager.Template, v2 bool) *models.TemplateInfo {
+	info := newTemplateInfo(tmpl)
+	info.BuildID = tmpl.Name
+	info.Public = true
+	info.Aliases = []string{tmpl.Name}
+	info.BuildCount = 1
+	info.EnvdVersion = legacyTemplateEnvdVersion
+	info.BuildStatus = buildStatusReady
 	if v2 {
-		info.Namespace = tmpl.Namespace
+		info.Namespace = tmpl.Group
 	}
 	if tmpl.Terminating {
 		info.BuildStatus = "deleting"
@@ -348,15 +340,42 @@ func templateBuildV2(info *models.TemplateInfo, finishedAt *time.Time) *models.T
 }
 
 func catalogTemplateInfo(build infra.TemplateBuild, count int) *models.TemplateInfo {
-	cpu, memory, disk := e2bResource(build.Resources)
-	// Built templates are never published, so public stays false.
-	return &models.TemplateInfo{
-		TemplateID: build.Name, BuildID: build.BuildID, Public: false,
-		Aliases: []string{}, Names: []string{build.Name}, BuildCount: count,
-		CPUCount: int(cpu), MemoryMB: int(memory), DiskSizeMB: int(disk),
-		CreatedAt: build.CreatedAt, UpdatedAt: build.CreatedAt,
-		BuildStatus: catalogBuildStatus(build), EnvdVersion: envdVersion,
+	info := newTemplateInfo(sandboxmanager.TemplateFromBuild(build))
+	info.BuildID = build.BuildID
+	info.Aliases = []string{}
+	info.BuildCount = count
+	info.EnvdVersion = envdVersion
+	info.BuildStatus = catalogBuildStatus(build)
+	return info
+}
+
+// E2B reports one size per template. Resolve each unit independently before
+// summing, then round once and apply the bounds of the response fields.
+func newTemplateInfo(tmpl sandboxmanager.Template) *models.TemplateInfo {
+	var cpuMilli, memoryBytes, diskBytes int64
+	for _, unit := range tmpl.Resources {
+		cpuMilli = addTemplateAmount(cpuMilli, unit.Limits.CPUMilli, unit.Requests.CPUMilli)
+		memoryBytes = addTemplateAmount(memoryBytes, unit.Limits.MemoryBytes, unit.Requests.MemoryBytes)
+		diskBytes = addTemplateAmount(diskBytes, unit.Limits.DiskBytes, unit.Requests.DiskBytes)
 	}
+	return &models.TemplateInfo{
+		TemplateID: tmpl.Name, Names: []string{tmpl.Name},
+		CreatedAt: tmpl.CreatedAt, UpdatedAt: tmpl.CreatedAt,
+		CPUCount:   templateSize(cpuMilli, 1000, 1),
+		MemoryMB:   templateSize(memoryBytes, 1<<20, 128),
+		DiskSizeMB: templateSize(diskBytes, 1<<20, 0),
+	}
+}
+
+func addTemplateAmount(total, limit, request int64) int64 {
+	amount := cmp.Or(limit, request)
+	return total + min(amount, math.MaxInt64-total)
+}
+
+func templateSize(total, unit, minimum int64) int {
+	// Clamp before rounding so adding the partial unit cannot overflow.
+	total = min(total, math.MaxInt32*unit)
+	return int(max((total+unit-1)/unit, minimum))
 }
 
 func catalogBuildStatus(build infra.TemplateBuild) string {

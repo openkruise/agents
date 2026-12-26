@@ -30,6 +30,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
@@ -41,16 +42,9 @@ import (
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
-// ClaimSandboxOptions wraps infra-level claim options with an optional quota spec.
-// The manager builds the admission internally from Quota and the infra User field.
-type ClaimSandboxOptions struct {
-	Infra infra.ClaimSandboxOptions
-	Quota *quotaspec.QuotaSpec
-}
-
-// CloneSandboxOptions wraps infra-level clone options with an optional quota spec.
-type CloneSandboxOptions struct {
-	Infra infra.CloneSandboxOptions
+// CreateSandboxOptions combines the request with the caller's quota policy.
+type CreateSandboxOptions struct {
+	Infra infra.CreateSandboxOptions
 	Quota *quotaspec.QuotaSpec
 }
 
@@ -107,145 +101,28 @@ func (m *SandboxManager) releaseQuotaAfterDelete(ctx context.Context, sbx infra.
 	}
 }
 
-// preserveTypedError keeps an already-classified manager error (e.g. the
-// ErrorBadRequest / ErrorInternal produced by the infra create-error classifier)
-// so its ErrorCode survives up to the HTTP layer and maps to the right status.
-// Only untyped errors are wrapped as ErrorInternal with the given context.
-func preserveTypedError(err error, contextMsg string) error {
-	if managererrors.GetErrCode(err) != managererrors.ErrorUnknown {
-		return err
-	}
-	return managererrors.NewError(managererrors.ErrorInternal, "%s: %v", contextMsg, err)
-}
-
-// ClaimSandbox assigns a sandbox to the caller and returns a view only after delivery succeeds.
-//
-// Each bound attempt contributes to sandboxClaimTotal. The legacy response
-// counter records only the final result of this request.
-func (m *SandboxManager) ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions) (_ *SandboxView, err error) {
-	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanManagerClaimSandbox)
-	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
-	// evaluate err while still nil and record every failure as success.
+// CreateSandbox delegates source resolution and delivery to the selected backend.
+func (m *SandboxManager) CreateSandbox(ctx context.Context, opts CreateSandboxOptions) (_ *SandboxView, err error) {
+	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanManagerCreateSandbox)
 	defer func() { tracing.EndSpan(ctx, span, err) }()
-	log := klog.FromContext(ctx)
-	infraOpts := opts.Infra
-	infraOpts.Admission = m.quotaAdmission(infraOpts.User, opts.Quota)
-	infraOpts.GenerateID = m.identityGenerator()
-	infraOpts.TrafficAccessTokenValidity = m.trafficTokenOptions.RequestedValidity
-	// sandbox-manager handles every instance it claims, so it owns their metrics.
-	infraOpts.ControlPlaneSource = v1alpha1.SandboxSourceE2B
 
-	if infraOpts.TemplateBuild == nil {
-		hasTemplate, err := m.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: infraOpts.Namespace, Name: infraOpts.Template})
-		if err != nil {
-			log.Error(err, "failed to check template existence", "template", infraOpts.Template)
-			incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
-			return nil, managererrors.WrapError(managererrors.ErrorInternal, err, "failed to check template %s", infraOpts.Template)
-		}
-		if !hasTemplate {
-			// A failure before binding only feeds the legacy request metric; it produces no
-			// instance claim event.
-			incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
-			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", infraOpts.Template)
-		}
-	}
-	sandbox, claimMetrics, err := m.infra.ClaimSandbox(ctx, infraOpts)
-	recordSandboxCreations(claimMetrics.CreationResults)
-	recordSandboxClaims(claimMetrics.ClaimResults)
-	span.SetAttributes(
-		attribute.String(tracing.AttrClaimLockType, string(claimMetrics.LockType)),
-		attribute.Int(tracing.AttrClaimRetries, claimMetrics.Retries),
-		attribute.Float64(tracing.AttrClaimDuration, claimMetrics.Total.Seconds()),
-	)
+	request := opts.Infra
+	request.Admission = m.quotaAdmission(request.User, opts.Quota)
+	request.GenerateID = m.identityGenerator()
+	request.AccessToken = config.NewDefaultAccessToken()
+	request.TrafficAccessTokenValidity = m.trafficTokenOptions.RequestedValidity
+	request.ControlPlaneSource = v1alpha1.SandboxSourceE2B
+
+	sandbox, err := m.infra.CreateSandbox(ctx, request)
 	if err != nil {
-		log.Error(err, "failed to claim sandbox", "metrics", claimMetrics.String())
-		incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
-		return nil, preserveTypedError(err, "failed to claim sandbox")
-	}
-
-	if err = m.installNetworkPolicy(ctx, sandbox, infraOpts.Network, infraOpts.User, opts.Quota); err != nil {
-		incClaimRequestResult(infraOpts.Namespace, metricResultFailure)
 		return nil, err
 	}
 
-	// Success: Record metrics
-	incClaimRequestResult(sandbox.GetGroup(), metricResultSuccess)
-
-	// Claim-specific metrics
-	sandboxClaimRetries.WithLabelValues(sandbox.GetGroup()).Observe(float64(claimMetrics.Retries))
-
-	state, reason := sandbox.GetState()
-	log.Info("sandbox claimed", "sandbox", klog.KRef(sandbox.GetGroup(), sandbox.GetName()), "metrics", claimMetrics.String(), "state", state, "reason", reason)
-
-	if err = m.syncRoute(ctx, sandbox); err != nil {
-		log.Error(err, "failed to sync route with peers after claim")
+	// Sync can refresh the observation. Capture the response afterwards.
+	if syncErr := m.syncRoute(ctx, sandbox); syncErr != nil {
+		klog.FromContext(ctx).Error(syncErr, "failed to sync route with peers after creation")
 	}
 	return m.newSandboxView(sandbox), nil
-}
-
-func (m *SandboxManager) CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (_ *SandboxView, err error) {
-	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanManagerCloneSandbox)
-	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
-	// evaluate err while still nil and record every failure as success.
-	defer func() { tracing.EndSpan(ctx, span, err) }()
-	log := klog.FromContext(ctx)
-	infraOpts := opts.Infra
-	infraOpts.Admission = m.quotaAdmission(infraOpts.User, opts.Quota)
-	infraOpts.GenerateID = m.identityGenerator()
-	infraOpts.TrafficAccessTokenValidity = m.trafficTokenOptions.RequestedValidity
-	// sandbox-manager handles every instance it clones, so it owns their metrics.
-	infraOpts.ControlPlaneSource = v1alpha1.SandboxSourceE2B
-
-	sandbox, cloneMetrics, err := m.infra.CloneSandbox(ctx, infraOpts)
-	recordSandboxCreations(cloneMetrics.CreationResults)
-	if err != nil {
-		log.Error(err, "failed to clone sandbox", "totalCost", cloneMetrics.Total)
-		sandboxCloneTotal.WithLabelValues(infraOpts.Namespace, metricResultFailure).Inc()
-		return nil, preserveTypedError(err, "failed to clone sandbox")
-	}
-
-	if err = m.installNetworkPolicy(ctx, sandbox, infraOpts.Network, infraOpts.User, opts.Quota); err != nil {
-		sandboxCloneTotal.WithLabelValues(infraOpts.Namespace, metricResultFailure).Inc()
-		return nil, err
-	}
-
-	// Clone-specific metrics
-	sandboxCloneDuration.WithLabelValues(sandbox.GetGroup()).Observe(cloneMetrics.Total.Seconds())
-	sandboxCloneTotal.WithLabelValues(sandbox.GetGroup(), metricResultSuccess).Inc()
-
-	state, reason := sandbox.GetState()
-	log.Info("sandbox cloned", "sandbox", klog.KRef(sandbox.GetGroup(), sandbox.GetName()), "totalCost", cloneMetrics.Total, "state", state, "reason", reason)
-
-	if err = m.syncRoute(ctx, sandbox); err != nil {
-		log.Error(err, "failed to sync route with peers after clone")
-	}
-	return m.newSandboxView(sandbox), nil
-}
-
-// Install the policy before capturing a view: installation can refresh the bound
-// observation used for both the response and proactive route.
-func (m *SandboxManager) installNetworkPolicy(ctx context.Context, sandbox infra.Sandbox, network *infra.SandboxNetworkConfig,
-	user string, spec *quotaspec.QuotaSpec) error {
-	if network == nil {
-		return nil
-	}
-	err := sandbox.CreateNetworkPolicy(ctx, *network)
-	if err == nil {
-		return nil
-	}
-
-	group, name := sandbox.GetGroup(), sandbox.GetName()
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	cleanupErr := m.deleteSandbox(cleanupCtx, sandbox, user, spec)
-	if cleanupErr != nil {
-		klog.FromContext(ctx).Error(cleanupErr, "failed to delete sandbox after network policy installation failed", "sandboxID", sandbox.GetSandboxID())
-	}
-	return &managererrors.SandboxNetworkInstallError{
-		Group: group,
-		Name:  name,
-		Err:   managererrors.WrapError(managererrors.ErrorInternal, err, "failed to create network policy: %v; clean up sandbox: %v", err, cleanupErr == nil),
-	}
 }
 
 // GetSandbox returns a sandbox owned by user and optionally filters it by state.
@@ -574,15 +451,11 @@ func (m *SandboxManager) deleteRouteAndSync(ctx context.Context, withdrawal sand
 
 // DeleteSandbox deletes a sandbox and syncs route with peers.
 // Quota is released after the deletion is accepted.
-func (m *SandboxManager) DeleteSandbox(ctx context.Context, opts DeleteSandboxOptions) error {
+func (m *SandboxManager) DeleteSandbox(ctx context.Context, opts DeleteSandboxOptions) (err error) {
 	sbx, err := m.boundHandle(opts.Sandbox)
 	if err != nil {
 		return err
 	}
-	return m.deleteSandbox(ctx, sbx, opts.User, opts.Quota)
-}
-
-func (m *SandboxManager) deleteSandbox(ctx context.Context, sbx infra.Sandbox, user string, spec *quotaspec.QuotaSpec) (err error) {
 	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanManagerDeleteSandbox)
 	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
 	// evaluate err while still nil and record every failure as success.
@@ -603,6 +476,6 @@ func (m *SandboxManager) deleteSandbox(ctx context.Context, sbx infra.Sandbox, u
 	if withdrawal != nil {
 		m.deleteRouteAndSync(ctx, *withdrawal)
 	}
-	m.releaseQuotaAfterDelete(ctx, sbx, user, spec)
+	m.releaseQuotaAfterDelete(ctx, sbx, opts.User, opts.Quota)
 	return nil
 }

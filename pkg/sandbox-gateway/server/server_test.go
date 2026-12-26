@@ -161,6 +161,7 @@ func TestRefreshWritesInjectedRegistry(t *testing.T) {
 		ResourceVersion: "1",
 		State:           sandboxstate.Paused,
 		IP:              "10.0.0.1",
+		TemplateBuild:   true,
 	}
 	body, err := json.Marshal(route)
 	require.NoError(t, err)

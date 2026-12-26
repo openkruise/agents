@@ -66,7 +66,7 @@ func (sc *Controller) ListSandboxes(r *http.Request) (web.ApiResponse[[]*models.
 
 	sandboxes, nextToken, err := sc.manager.ListSandboxes(r.Context(), sandboxmanager.ListSandboxesOptions{
 		Scope: infra.SelectSandboxesOptions{
-			Namespace: sc.getNamespaceOfUser(user),
+			Namespace: sc.getGroupOfUser(user),
 			User:      user.ID.String(),
 		},
 		Limit:     request.Limit,
@@ -263,7 +263,7 @@ func (sc *Controller) ListSnapshots(r *http.Request) (web.ApiResponse[[]*models.
 
 func (sc *Controller) listCheckpointsForUser(ctx context.Context, user *models.CreatedTeamAPIKey, limit int, nextTokenParam string, filter func(cp infra.CheckpointInfo) bool) ([]infra.CheckpointInfo, string, error) {
 	return sc.manager.ListCheckpoints(ctx, infra.SelectSucceededCheckpointsOptions{
-		Namespace: sc.getNamespaceOfUser(user),
+		Namespace: sc.getGroupOfUser(user),
 		User:      user.ID.String(),
 	}, &pagination.Paginator[infra.CheckpointInfo]{
 		Limit:     limit,

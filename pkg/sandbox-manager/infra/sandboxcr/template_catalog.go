@@ -18,16 +18,15 @@ package sandboxcr
 
 import (
 	"context"
+	"sort"
+	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	infracache "github.com/openkruise/agents/pkg/cache"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
@@ -76,8 +75,58 @@ func (i *Infra) ListTemplateBuilds(ctx context.Context, namespace, name string) 
 	return builds, nil
 }
 
+func (i *Infra) ListTemplateCatalog(ctx context.Context, namespace, name string) ([]infra.TemplateEntry, error) {
+	builds, err := i.ListTemplateBuilds(ctx, namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]infra.TemplateEntry, 0)
+	groups := make(map[[2]string]int)
+	for _, build := range builds {
+		if build.Deleting {
+			continue
+		}
+		key := [2]string{build.Group, build.Name}
+		index, ok := groups[key]
+		if !ok {
+			index = len(entries)
+			groups[key] = index
+			entries = append(entries, infra.TemplateEntry{})
+		}
+		entry := &entries[index]
+		if entry.BuildCount == 0 || catalogBuildPreferred(build, entry.Build) {
+			entry.Build = build
+		}
+		if entry.BuildCount == 0 || newerTemplateBuild(build.CreatedAt, build.BuildID, entry.LatestBuild.CreatedAt, entry.LatestBuild.BuildID) {
+			entry.LatestBuild = build
+		}
+		if entry.BuildCount == 0 || build.CreatedAt.Before(entry.CreatedAt) {
+			entry.CreatedAt = build.CreatedAt
+		}
+		entry.BuildCount++
+	}
+	sort.Slice(entries, func(a, b int) bool {
+		if entries[a].Build.Name != entries[b].Build.Name {
+			return entries[a].Build.Name < entries[b].Build.Name
+		}
+		return entries[a].Build.Group < entries[b].Build.Group
+	})
+	return entries, nil
+}
+
+func newerTemplateBuild(createdAt time.Time, id string, currentCreatedAt time.Time, currentID string) bool {
+	return createdAt.After(currentCreatedAt) || createdAt.Equal(currentCreatedAt) && id > currentID
+}
+
+func catalogBuildPreferred(candidate, current infra.TemplateBuild) bool {
+	if candidate.Deliverable != current.Deliverable {
+		return candidate.Deliverable
+	}
+	return newerTemplateBuild(candidate.CreatedAt, candidate.BuildID, current.CreatedAt, current.BuildID)
+}
+
 func (i *Infra) GetTemplateBuild(ctx context.Context, opts infra.GetTemplateBuildOptions) (infra.TemplateBuild, error) {
-	version, err := i.getBuildVersion(ctx, opts.Namespace, opts.Name, opts.BuildID)
+	version, err := i.getBuildVersion(ctx, opts.Group, opts.Name, opts.BuildID)
 	if err != nil {
 		return infra.TemplateBuild{}, err
 	}
@@ -98,47 +147,62 @@ func (i *Infra) getBuildVersion(ctx context.Context, namespace, name, buildID st
 	return version, nil
 }
 
-func (i *Infra) FindReadyTemplateBuild(ctx context.Context, namespace, buildID string) (*infra.TemplateBuild, error) {
-	if i.outsideBuildCache(namespace) {
-		return nil, nil
-	}
-	version := &v1alpha1.SandboxTemplate{}
-	if err := i.Cache.GetClient().Get(ctx, client.ObjectKey{Namespace: namespace, Name: buildID}, version); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, nil
-		}
-		return nil, templateError(err, "get template build %s", buildID)
-	}
-	if !sandboxtemplate.IsBuildVersion(version) {
-		return nil, nil
+// ResolveTemplateBuild projects the selected version for a detail lookup.
+func (i *Infra) ResolveTemplateBuild(ctx context.Context, namespace, source string) (*infra.TemplateBuild, error) {
+	version, err := i.selectReadyTemplateBuild(ctx, namespace, source)
+	if err != nil || version == nil {
+		return nil, err
 	}
 	build := templateBuildFromVersion(version)
-	if !build.Deliverable {
-		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s is not Ready", buildID)
-	}
 	return &build, nil
 }
 
-func (i *Infra) ListTemplateBuildCandidates(ctx context.Context, namespace, name string) ([]infra.TemplateBuildCandidate, error) {
-	if name == "" || i.outsideBuildCache(namespace) {
-		return nil, nil
-	}
-	versions, err := i.listTemplateBuilds(ctx, namespace, name)
-	if err != nil {
+func (i *Infra) resolveTemplateBuild(ctx context.Context, namespace, source string) (*buildRef, error) {
+	version, err := i.selectReadyTemplateBuild(ctx, namespace, source)
+	if err != nil || version == nil {
 		return nil, err
 	}
-	candidates := make([]infra.TemplateBuildCandidate, len(versions))
-	for index := range versions {
-		version := &versions[index]
-		candidate := &candidates[index]
-		candidate.BuildID, candidate.UID = version.Name, string(version.UID)
-		candidate.CreatedAt = version.CreationTimestamp.Time
-		_, candidate.Deliverable = buildReadiness(version)
-		if candidate.Deliverable {
-			candidate.CheckpointID = templateCheckpointID(version)
+	build := buildRefFromVersion(version)
+	return &build, nil
+}
+
+// selectReadyTemplateBuild keeps lookup independent of the template resource projection.
+func (i *Infra) selectReadyTemplateBuild(ctx context.Context, namespace, source string) (*v1alpha1.SandboxTemplate, error) {
+	if source == "" || i.outsideBuildCache(namespace) {
+		return nil, nil
+	}
+	if templatebuild.ValidID(source) {
+		version := &v1alpha1.SandboxTemplate{}
+		err := i.Cache.GetClient().Get(ctx, client.ObjectKey{Namespace: namespace, Name: source}, version)
+		switch {
+		case err == nil && sandboxtemplate.IsBuildVersion(version):
+			if _, ready := buildReadiness(version); !ready {
+				return nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s is not Ready", source)
+			}
+			return version, nil
+		case err != nil && !apierrors.IsNotFound(err):
+			return nil, templateError(err, "get template build %s", source)
 		}
 	}
-	return candidates, nil
+	versions, err := i.listTemplateBuilds(ctx, namespace, source)
+	if err != nil || len(versions) == 0 {
+		return nil, err
+	}
+	var selected *v1alpha1.SandboxTemplate
+	for index := range versions {
+		version := &versions[index]
+		if _, ready := buildReadiness(version); !ready {
+			continue
+		}
+		if selected == nil || newerTemplateBuild(version.CreationTimestamp.Time, version.Name, selected.CreationTimestamp.Time, selected.Name) {
+			selected = version
+		}
+	}
+	if selected == nil {
+		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build", source)
+	}
+	build := buildRefFromVersion(selected)
+	return getPinnedReadyVersion(ctx, i.Cache.GetClient(), &build)
 }
 
 // buildReadiness keeps progress separate from the eligibility of the published artifacts.
@@ -165,22 +229,36 @@ func buildReadiness(version *v1alpha1.SandboxTemplate) (templatebuild.State, boo
 	return templatebuild.Ready, len(artifacts) == 1 && artifacts[0].Type == v1alpha1.SandboxTemplateArtifactCheckpoint && artifacts[0].Value != ""
 }
 
-func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateBuild {
-	build := infra.TemplateBuild{
-		Namespace:    version.Namespace,
+// buildRef pins the native Version and its published capture for one creation.
+type buildRef struct {
+	Group        string
+	Name         string
+	BuildID      string
+	UID          string
+	CheckpointID string
+}
+
+func buildRefFromVersion(version *v1alpha1.SandboxTemplate) buildRef {
+	return buildRef{
+		Group:        version.Namespace,
 		Name:         version.Labels[v1alpha1.LabelTemplateName],
 		BuildID:      version.Name,
 		UID:          string(version.UID),
 		CheckpointID: templateCheckpointID(version),
-		Deleting:     version.DeletionTimestamp != nil,
-		CreatedAt:    version.CreationTimestamp.Time,
+	}
+}
+
+func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateBuild {
+	build := infra.TemplateBuild{
+		Group:     version.Namespace,
+		Name:      version.Labels[v1alpha1.LabelTemplateName],
+		BuildID:   version.Name,
+		Revision:  string(version.UID),
+		Deleting:  version.DeletionTimestamp != nil,
+		CreatedAt: version.CreationTimestamp.Time,
 	}
 	build.State, build.Deliverable = buildReadiness(version)
-	if version.Spec.Template != nil {
-		containers := version.Spec.Template.Spec.Containers
-		build.Resources = claim.CalculateResourceFromContainers(containers)
-		build.ProjectionValid = supportsCatalogResources(containers)
-	}
+	build.Resources = templateResources(version.Spec.Template)
 	if version.Status.ObservedGeneration != version.Generation {
 		return build
 	}
@@ -195,18 +273,6 @@ func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateB
 	return build
 }
 
-// Catalog resource fields describe one container in whole CPUs and MiB.
-func supportsCatalogResources(containers []corev1.Container) bool {
-	if len(containers) != 1 {
-		return false
-	}
-	resources := containers[0].Resources
-	cpu, cpuExact := resources.Requests.Cpu().AsInt64()
-	memory, memoryExact := resources.Requests.Memory().AsInt64()
-	return equality.Semantic.DeepEqual(resources.Requests, resources.Limits) &&
-		cpuExact && cpu > 0 && memoryExact && memory > 0 && memory%(1024*1024) == 0
-}
-
 func templateCheckpointID(version *v1alpha1.SandboxTemplate) string {
 	var id string
 	for _, artifact := range version.Status.Artifacts {
@@ -218,26 +284,22 @@ func templateCheckpointID(version *v1alpha1.SandboxTemplate) string {
 }
 
 // getPinnedReadyVersion checks the pinned Version without writing to it.
-func getPinnedReadyVersion(ctx context.Context, c client.Client, build *infra.TemplateBuild) (*v1alpha1.SandboxTemplate, error) {
+func getPinnedReadyVersion(ctx context.Context, c client.Client, build *buildRef) (*v1alpha1.SandboxTemplate, error) {
 	version := &v1alpha1.SandboxTemplate{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: build.Namespace, Name: build.BuildID}, version); err != nil {
+	if err := c.Get(ctx, client.ObjectKey{Namespace: build.Group, Name: build.BuildID}, version); err != nil {
 		return nil, templateError(err, "get template build %s", build.BuildID)
 	}
 	if _, ready := buildReadiness(version); !ready {
 		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s build %s is no longer Ready", build.Name, build.BuildID)
 	}
-	if string(version.UID) != build.UID || version.Labels[v1alpha1.LabelTemplateName] != build.Name || templateCheckpointID(version) != build.CheckpointID {
+	if buildRefFromVersion(version) != *build {
 		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s build %s identity changed", build.Name, build.BuildID)
 	}
 	return version, nil
 }
 
-func getTemplateBuildCheckpoint(ctx context.Context, cache infracache.Provider, opts infra.CloneSandboxOptions) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
+func getTemplateBuildCheckpoint(ctx context.Context, cache infracache.Provider, build *buildRef) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, error) {
 	// Ready Versions publish the exact Checkpoint resource name.
-	build := opts.TemplateBuild
-	if opts.Namespace != build.Namespace || opts.CheckPointID != build.CheckpointID || build.CheckpointID == "" {
-		return nil, nil, managererrors.NewError(managererrors.ErrorBadRequest, "clone options do not match the resolved template Build")
-	}
 	version, err := getPinnedReadyVersion(ctx, cache.GetClient(), build)
 	if err != nil {
 		return nil, nil, err
@@ -261,7 +323,7 @@ func getTemplateBuildCheckpoint(ctx context.Context, cache infracache.Provider, 
 // already matched the fresh Version against the build (getPinnedReadyVersion)
 // and fetched the CR at the published artifact's key, so only the checkpoint's
 // own identity and usability remain to check here.
-func validateTemplateBuildCheckpoint(version *v1alpha1.SandboxTemplate, build *infra.TemplateBuild, checkpoint *v1alpha1.Checkpoint) error {
+func validateTemplateBuildCheckpoint(version *v1alpha1.SandboxTemplate, build *buildRef, checkpoint *v1alpha1.Checkpoint) error {
 	if owner := sandboxtemplate.VersionOwnerReference(checkpoint); owner == nil || owner.UID != version.UID ||
 		checkpoint.Status.CheckpointId != build.CheckpointID {
 		return managererrors.NewError(managererrors.ErrorNotFound, "checkpoint of build %s is not this Version's capture", build.BuildID)

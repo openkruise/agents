@@ -17,14 +17,42 @@ limitations under the License.
 package sandboxcr
 
 import (
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	"math"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 )
 
-func templateResourceFromSandboxSet(tmpl *agentsv1alpha1.SandboxSet) infra.ResourceList {
-	if tmpl == nil || tmpl.Spec.Template == nil {
-		return infra.ResourceList{}
+func templateResources(template *corev1.PodTemplateSpec) []infra.ResourceUnit {
+	if template == nil {
+		return nil
 	}
-	return claim.CalculateResourceFromContainers(tmpl.Spec.Template.Spec.Containers).Effective()
+	units := make([]infra.ResourceUnit, len(template.Spec.Containers))
+	for i := range template.Spec.Containers {
+		container := &template.Spec.Containers[i]
+		units[i] = infra.ResourceUnit{
+			Name:     container.Name,
+			Requests: templateAmounts(container.Resources.Requests),
+			Limits:   templateAmounts(container.Resources.Limits),
+		}
+	}
+	return units
+}
+
+func templateAmounts(resources corev1.ResourceList) infra.ResourceAmounts {
+	return infra.ResourceAmounts{
+		CPUMilli:    templateAmount(resources.Cpu(), resource.Milli),
+		MemoryBytes: templateAmount(resources.Memory(), 0),
+		DiskBytes:   templateAmount(resources.StorageEphemeral(), 0),
+	}
+}
+
+// ScaledValue rounds up to the requested unit but can overflow int64.
+func templateAmount(q *resource.Quantity, scale resource.Scale) int64 {
+	if q.Cmp(*resource.NewScaledQuantity(math.MaxInt64, scale)) >= 0 {
+		return math.MaxInt64
+	}
+	return q.ScaledValue(scale)
 }

@@ -143,6 +143,23 @@ func TestRouteEventHandlerObjectLifecycle(t *testing.T) {
 	uploadRoute, found := routeRegistry.Get("opaque-build-id")
 	require.True(t, found, "the informer must restore an upload route for a build worker")
 	assert.True(t, uploadRoute.TemplateBuild)
+
+	build = build.DeepCopy()
+	build.ResourceVersion = "13"
+	handler.onObject(ctx, build)
+	uploadRoute, found = routeRegistry.Get("opaque-build-id")
+	require.True(t, found)
+	assert.True(t, uploadRoute.TemplateBuild)
+	assert.Equal(t, "13", uploadRoute.ResourceVersion)
+
+	deletedBuild := build.DeepCopy()
+	deletedBuild.ResourceVersion = "14"
+	now := metav1.Now()
+	deletedBuild.DeletionTimestamp = &now
+	handler.onObject(ctx, deletedBuild)
+	handler.onObject(ctx, build)
+	_, found = routeRegistry.Get("opaque-build-id")
+	assert.False(t, found, "a stale build observation must not restore the deleted upload route")
 }
 
 func TestRouteEventHandlerDeletionSignals(t *testing.T) {
