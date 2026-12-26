@@ -21,15 +21,41 @@ limitations under the License.
 package pool
 
 import (
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
 	"maps"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/rand"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
 )
+
+// RevisionHash uses the SandboxSet revision fields for both pool and Build
+// lookups. Their JSON encoding is a persisted contract. Build settings and
+// defaulted fields such as StartupMode must not change existing revisions.
+func RevisionHash(spec *agentsv1alpha1.SandboxTemplateSpec) (string, error) {
+	data, err := json.Marshal(agentsv1alpha1.SandboxTemplateSpec{
+		Template:             spec.Template,
+		VolumeClaimTemplates: spec.VolumeClaimTemplates,
+		PersistentContents:   spec.PersistentContents,
+		Runtimes:             spec.Runtimes,
+		PauseStrategy:        spec.PauseStrategy,
+		Probes:               spec.Probes,
+		AutoPausePolicy:      spec.AutoPausePolicy,
+		Lifecycle:            spec.Lifecycle,
+	})
+	if err != nil {
+		return "", err
+	}
+	hf := fnv.New32()
+	hf.Write(data) // #nosec G104 -- hash.Write never returns error
+	return rand.SafeEncodeString(fmt.Sprint(hf.Sum32())), nil
+}
 
 // NewSandboxFromSandboxSet builds a privately owned Sandbox from the SandboxSet. When
 // spec.templateRef is used, refTemplate must be the resolved SandboxTemplate.
@@ -87,7 +113,12 @@ func NewSandboxFromSandboxSet(sbs *agentsv1alpha1.SandboxSet, refTemplate *agent
 	sbx.Labels[agentsv1alpha1.LabelSandboxIsClaimed] = "false"
 	// The caller sets the inline template's baseline name from the existing template record.
 	if spec.Template == nil && refTemplate != nil {
+		// Keep the exact source Version for diagnostics. The pool index pairs
+		// the shared template name with the revision to find equivalent Builds.
 		sbx.Annotations[agentsv1alpha1.AnnotationSandboxTemplate] = refTemplate.Name
+		if name := refTemplate.Labels[agentsv1alpha1.LabelTemplateName]; name != "" {
+			sbx.Annotations[agentsv1alpha1.AnnotationTemplateName] = name
+		}
 	}
 	if sbx.Spec.Template != nil {
 		delete(sbx.Spec.Template.Annotations, agentsv1alpha1.AnnotationSandboxTemplate)

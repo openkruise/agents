@@ -18,13 +18,29 @@ limitations under the License.
 package templatebuild
 
 import (
+	"errors"
 	"path"
 	"regexp"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
-// IDPrefix starts every generated template Build ID.
-const IDPrefix = "st-"
+// ValidID identifies UUIDs reserved for build references.
+func ValidID(id string) bool {
+	return uuid.Validate(id) == nil
+}
+
+var namePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9_]*[a-z0-9])?$`)
+
+// ValidateName checks the template name stored as a label value.
+// Kubernetes resource names such as the Build ID have their own validation.
+func ValidateName(name string) error {
+	if len(name) > 63 || !namePattern.MatchString(name) {
+		return errors.New("template name must be 1-63 lowercase letters or digits with optional internal hyphens or underscores")
+	}
+	return nil
+}
 
 // State describes progress. A Ready Build may still be ineligible for delivery.
 type State uint8

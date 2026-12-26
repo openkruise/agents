@@ -40,19 +40,19 @@ import (
 func TestTemplatesWithoutBuildSupport(t *testing.T) {
 	m, c := setupTestManager(t)
 	ctx := t.Context()
-	const id = "st-01234567890123456789"
+	id := testutils.TemplateBuildID(7)
 	createCatalogVersion(t, c, testutils.NewTemplateVersion("default", "app", id, v1alpha1.SandboxTemplatePhaseReady, 100))
 	// Expose only ordinary Sandbox operations, even though the underlying store has a Build.
 	m.infra = struct{ infra.Infrastructure }{m.infra}
 	for _, ref := range []string{"app", id} {
-		build, err := m.ResolveTemplateBuild(ctx, "default", ref)
+		build, err := m.ResolveTemplateBuild(ctx, "default", ref, "")
 		require.NoError(t, err)
 		assert.Nil(t, build)
 	}
 	entries, err := m.ListTemplateCatalog(ctx, "default")
 	require.NoError(t, err)
 	assert.Empty(t, entries)
-	entry, err := m.GetCatalogEntry(ctx, "default", "default", "app")
+	entry, _, err := m.GetCatalogHistory(ctx, "default", "default", "app")
 	require.NoError(t, err)
 	assert.Nil(t, entry)
 	exists, err := m.TemplateExists(ctx, "default", "app")
@@ -69,6 +69,12 @@ func TestTemplatesWithoutBuildSupport(t *testing.T) {
 	_, err = m.GetTemplateBuild(ctx, infra.GetTemplateBuildOptions{BuildID: id})
 	assert.ErrorIs(t, err, managererrors.ErrTemplateBuildUnsupported)
 	_, _, err = m.PrepareTemplateUpload(ctx, "default", "app")
+	assert.ErrorIs(t, err, managererrors.ErrTemplateBuildUnsupported)
+	_, err = m.ListTemplateTags(ctx, "default", "app")
+	assert.ErrorIs(t, err, managererrors.ErrTemplateBuildUnsupported)
+	_, err = m.AssignTemplateTags(ctx, "default", "app", "", []string{"prod"})
+	assert.ErrorIs(t, err, managererrors.ErrTemplateBuildUnsupported)
+	err = m.RemoveTemplateTags(ctx, "default", "app", []string{"prod"})
 	assert.ErrorIs(t, err, managererrors.ErrTemplateBuildUnsupported)
 }
 
@@ -108,11 +114,11 @@ func TestCreateTemplateBuild(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, first, second)
 	for _, id := range []string{first, second} {
-		assert.Regexp(t, templateBuildIDPattern, id)
+		assert.True(t, templatebuild.ValidID(id))
 		var v v1alpha1.SandboxTemplate
-		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: id}, &v))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: "st-" + id}, &v))
 		assert.Equal(t, []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom"}}, v.Spec.Runtimes)
-		assert.NotContains(t, v.Labels, v1alpha1.LabelSandboxID)
+		assert.Equal(t, id, v.Labels[v1alpha1.LabelSandboxID])
 		assert.Nil(t, v.DeletionTimestamp)
 		assert.Empty(t, v.Status.Phase)
 	}
@@ -129,9 +135,9 @@ func TestPrepareTemplateUpload(t *testing.T) {
 
 	runtimeURL, _ := testutils.NewInitRecorder(t, nil)
 	// A newer reservation in another namespace must not influence selection.
-	require.NoError(t, c.Create(t.Context(), testutils.NewTemplateVersion("other", "app", "st-aaaaaaaaaaaaaaaaaaaa", "", 300)))
+	require.NoError(t, c.Create(t.Context(), testutils.NewTemplateVersion("other", "app", testutils.TemplateBuildID(10), "", 300)))
 	var previous string
-	for index, buildID := range []string{"st-aaaaaaaaaaaaaaaaaaaa", "st-bbbbbbbbbbbbbbbbbbbb"} {
+	for index, buildID := range []string{testutils.TemplateBuildID(10), testutils.TemplateBuildID(11)} {
 		v := testutils.NewTemplateVersion("default", "app", buildID, "", int64(100+index))
 		v.Spec.Template.Spec.Containers[0].Image = ""
 		require.NoError(t, c.Create(t.Context(), v))
@@ -154,7 +160,7 @@ func TestBuildSandboxShortID(t *testing.T) {
 	id, err := m.CreateTemplateBuild(ctx, opts)
 	require.NoError(t, err)
 	var version v1alpha1.SandboxTemplate
-	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: id}, &version))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: "st-" + id}, &version))
 	const shortID = "prod-aaaaaaaaaaaac"
 	require.Equal(t, shortID, version.Labels[v1alpha1.LabelSandboxID])
 	runtimeURL, _ := testutils.NewInitRecorder(t, nil)
@@ -168,7 +174,7 @@ func TestBuildSandboxShortID(t *testing.T) {
 	}
 	route, ok := m.proxy.LoadRoute(shortID)
 	require.True(t, ok)
-	assert.Equal(t, id, route.Name)
+	assert.Equal(t, version.Name, route.Name)
 	_, err = m.CreateTemplateBuild(ctx, opts)
 	assert.ErrorIs(t, err, generateErr)
 }
@@ -202,7 +208,7 @@ func TestSubmitTemplateBuild(t *testing.T) {
 		}
 		require.NoError(t, m.SubmitTemplateBuild(t.Context(), submit))
 		var v v1alpha1.SandboxTemplate
-		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: id}, &v))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: "st-" + id}, &v))
 		assert.Equal(t, capture, v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable, "Manager derives capture from steps")
 	}
 }
@@ -212,13 +218,14 @@ func TestTemplateBuildValidationBeforeRead(t *testing.T) {
 	// A cache lookup with this context would fail; malformed inputs must still get their validation errors.
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	const validID = "st-01234567890123456789"
+	// Reservation generates UUIDv4. Lookup accepts other UUID versions too.
+	const validID = "0192d399-0496-7a43-bf08-0c0e78650d27"
 	err := m.SubmitTemplateBuild(ctx, infra.SubmitTemplateBuildOptions{BuildID: validID, Image: "INVALID IMAGE"})
 	assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err))
 	err = m.SubmitTemplateBuild(ctx, infra.SubmitTemplateBuildOptions{BuildID: validID, Image: "busybox:1.37"})
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
-	const invalidID = "st-short"
+	invalidID := "st-" + validID
 	err = m.SubmitTemplateBuild(ctx, infra.SubmitTemplateBuildOptions{BuildID: invalidID, Image: "busybox:1.37"})
 	assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err))
 	_, err = m.GetTemplateBuild(ctx, infra.GetTemplateBuildOptions{BuildID: invalidID})

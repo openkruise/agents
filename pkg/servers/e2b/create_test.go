@@ -1174,7 +1174,7 @@ func TestCreateSandboxWaitsForEitherSource(t *testing.T) {
 				block: tt.block,
 			}
 			if tt.build {
-				newCatalogFixture(t, client, controller.templateNamespace(adminTestUser()), templateID, "st-01234567890123456789", v1alpha1.SandboxTemplatePhaseReady, 100, nil)
+				newCatalogFixture(t, client, controller.templateNamespace(adminTestUser()), templateID, uuid.NewString(), v1alpha1.SandboxTemplatePhaseReady, 100, nil)
 			}
 			synctest.Test(t, func(t *testing.T) {
 				publish := func() {

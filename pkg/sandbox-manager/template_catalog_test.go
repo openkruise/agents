@@ -38,6 +38,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	testutils "github.com/openkruise/agents/test/utils"
 )
 
@@ -53,18 +54,18 @@ func interceptCatalogClient(m *SandboxManager, funcs interceptor.Funcs) {
 }
 
 func TestCatalogSelectionListScope(t *testing.T) {
-	const pin, shaped = "st-00000000000000000000", "st-aaaaaaaaaaaaaaaaaaaa"
+	pin, shaped := testutils.TemplateBuildID(0), testutils.TemplateBuildID(10)
 	for _, tt := range []struct {
 		name, id, selector string
 	}{
-		{"logical name", "app", "app"},
+		{"template name", "app", "app"},
 		{"exact ID shadows group", pin, ""},
 		{"absent ID falls back to group", shaped, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			m, c := setupTestManager(t)
 			// The exact ID and a same-named group must be resolved from one snapshot.
-			for name, id := range map[string]string{"app": pin, pin: "st-11111111111111111111", shaped: "st-22222222222222222222"} {
+			for name, id := range map[string]string{"app": pin, pin: testutils.TemplateBuildID(1), shaped: testutils.TemplateBuildID(2)} {
 				createCatalogVersion(t, c, testutils.NewTemplateVersion("team-a", name, id, v1alpha1.SandboxTemplatePhaseReady, 100))
 			}
 			lists := 0
@@ -97,7 +98,7 @@ func TestCatalogSelectionListScope(t *testing.T) {
 			assert.False(t, exists, "a deleting pin must not fall through to the group")
 			if tt.id == pin {
 				var sibling v1alpha1.SandboxTemplate
-				require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "team-a", Name: "st-11111111111111111111"}, &sibling))
+				require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "team-a", Name: "st-" + testutils.TemplateBuildID(1)}, &sibling))
 				assert.Nil(t, sibling.DeletionTimestamp)
 			}
 		})
@@ -114,12 +115,12 @@ func TestDeleteCatalogTemplateDecisionAndUIDGuard(t *testing.T) {
 		assert.False(t, handled)
 	}
 
-	v := testutils.NewTemplateVersion("team-a", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhasePending, 100)
+	v := testutils.NewTemplateVersion("team-a", "app", testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhasePending, 100)
 	createCatalogVersion(t, c, v)
 	// An unready group blocks fallback. Deletion still checks for conflicts.
 	pool := &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Namespace: "pools", Name: "app"}}
 	require.NoError(t, c.Create(t.Context(), pool))
-	_, err = m.ResolveTemplateBuild(t.Context(), v.Namespace, pool.Name)
+	_, err = m.ResolveTemplateBuild(t.Context(), v.Namespace, pool.Name, "")
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	handled, err := m.DeleteCatalogTemplate(t.Context(), pool.Namespace, v.Namespace, pool.Name)
 	assert.True(t, handled)
@@ -136,7 +137,7 @@ func TestDeleteCatalogTemplateDecisionAndUIDGuard(t *testing.T) {
 	handled, err = m.DeleteCatalogTemplate(t.Context(), "pools", v.Namespace, "app")
 	assert.True(t, handled)
 	assert.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
-	assert.ErrorContains(t, err, v.Name)
+	assert.ErrorContains(t, err, testutils.TemplateBuildID(0))
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
 	assert.Nil(t, v.DeletionTimestamp)
 }
@@ -172,29 +173,32 @@ func TestTemplateCatalogReadErrors(t *testing.T) {
 	entries, err := m.ListTemplateCatalog(ctx, "sandbox-system")
 	require.NoError(t, err)
 	assert.Empty(t, entries)
-	for _, name := range []string{"app", "st-01234567890123456789"} {
-		build, err := m.ResolveTemplateBuild(ctx, "sandbox-system", name)
+	for _, name := range []string{"app", testutils.TemplateBuildID(7)} {
+		build, err := m.ResolveTemplateBuild(ctx, "sandbox-system", name, "")
 		require.NoError(t, err)
 		assert.Nil(t, build)
 		assert.Zero(t, reads)
-		_, err = m.ResolveTemplateBuild(ctx, "builds", name)
+		_, err = m.ResolveTemplateBuild(ctx, "builds", name, "")
 		check(err)
 	}
 	_, err = m.ListTemplateCatalog(ctx, "builds")
 	check(err)
+	_, err = m.ListTemplateTags(ctx, "builds", "app")
+	check(err)
+	_, err = m.AssignTemplateTags(ctx, "builds", "app", testutils.TemplateBuildID(7), []string{"prod"})
+	check(err)
+	check(m.RemoveTemplateTags(ctx, "builds", "app", []string{"prod"}))
 	_, err = m.TemplateExists(ctx, "builds", "app")
 	check(err)
-	_, err = m.GetCatalogEntry(ctx, "pools", "builds", "app")
+	_, _, err = m.GetCatalogHistory(ctx, "pools", "builds", "app")
 	check(err)
 	_, err = m.DeleteCatalogTemplate(ctx, "pools", "builds", "app")
 	check(err)
 }
 
 func TestTemplateCatalogSelection(t *testing.T) {
-	const (
-		olderID, newerID       = "st-00000000000000000000", "st-11111111111111111111"
-		ready, pending, failed = v1alpha1.SandboxTemplatePhaseReady, v1alpha1.SandboxTemplatePhasePending, v1alpha1.SandboxTemplatePhaseFailed
-	)
+	olderID, newerID := testutils.TemplateBuildID(0), testutils.TemplateBuildID(1)
+	const ready, pending, failed = v1alpha1.SandboxTemplatePhaseReady, v1alpha1.SandboxTemplatePhasePending, v1alpha1.SandboxTemplatePhaseFailed
 	for _, tt := range []struct {
 		name                          string
 		older, newer                  v1alpha1.SandboxTemplateBuildPhase
@@ -235,11 +239,11 @@ func TestTemplateCatalogSelection(t *testing.T) {
 			require.Len(t, entries, 1)
 			assert.Equal(t, tt.want, entries[0].Build.BuildID)
 			assert.Equal(t, tt.count, entries[0].BuildCount)
-			detail, err := m.GetCatalogEntry(t.Context(), "pools", "team-a", "app")
+			detail, _, err := m.GetCatalogHistory(t.Context(), "pools", "team-a", "app")
 			require.NoError(t, err)
 			assert.Equal(t, &entries[0], detail, "list and detail must pick the same default and latest Build")
 			if tt.older == ready || (tt.newer == ready && !tt.deleting) {
-				build, err := m.ResolveTemplateBuild(t.Context(), "team-a", "app")
+				build, err := m.ResolveTemplateBuild(t.Context(), "team-a", "app", "")
 				require.NoError(t, err)
 				require.NotNil(t, build)
 				assert.Equal(t, tt.want, build.BuildID)
@@ -252,7 +256,7 @@ func TestTemplateCatalogSelection(t *testing.T) {
 }
 
 func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
-	const pin = "st-11111111111111111111"
+	pin := testutils.TemplateBuildID(1)
 	pending := func(v *v1alpha1.SandboxTemplate) { v.Status.Phase = v1alpha1.SandboxTemplatePhasePending }
 	for _, tt := range []struct {
 		name, template string
@@ -274,7 +278,7 @@ func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
 			winner := testutils.NewTemplateVersion("team-a", "app", pin, v1alpha1.SandboxTemplatePhaseReady, 200)
 			winner.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "checkpoint"}}
 			createCatalogVersion(t, c, winner)
-			createCatalogVersion(t, c, testutils.NewTemplateVersion(winner.Namespace, tt.template, "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100))
+			createCatalogVersion(t, c, testutils.NewTemplateVersion(winner.Namespace, tt.template, testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhaseReady, 100))
 
 			gets, lists := 0, 0
 			interceptCatalogClient(m, interceptor.Funcs{
@@ -298,7 +302,7 @@ func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
 					return err
 				},
 			})
-			build, err := m.ResolveTemplateBuild(t.Context(), winner.Namespace, tt.template)
+			build, err := m.ResolveTemplateBuild(t.Context(), winner.Namespace, tt.template, "")
 			assert.Equal(t, 1, gets)
 			if tt.template == pin {
 				assert.Zero(t, lists)
@@ -320,19 +324,19 @@ func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
 
 func TestTemplateCatalogExistenceAndDetails(t *testing.T) {
 	m, c := setupTestManager(t)
-	const name = "st-aaaaaaaaaaaaaaaaaaaa"
+	name := testutils.TemplateBuildID(10)
 	for _, ns := range []string{"team-a", "team-b"} {
-		createCatalogVersion(t, c, testutils.NewTemplateVersion(ns, name, "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100))
+		createCatalogVersion(t, c, testutils.NewTemplateVersion(ns, name, testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhaseReady, 100))
 	}
 	all, err := m.ListTemplateCatalog(t.Context(), "")
 	require.NoError(t, err)
-	assert.Len(t, all, 2, "same logical name in different namespaces must not merge")
-	// An absent exact ID falls through to the logical name.
-	build, err := m.ResolveTemplateBuild(t.Context(), "team-a", name)
+	assert.Len(t, all, 2, "same template name in different namespaces must not merge")
+	// An absent exact ID falls through to the template name.
+	build, err := m.ResolveTemplateBuild(t.Context(), "team-a", name, "")
 	require.NoError(t, err)
 	require.NotNil(t, build)
-	assert.Equal(t, "st-00000000000000000000", build.BuildID)
-	detail, err := m.GetCatalogEntry(t.Context(), "pools", "team-c", name)
+	assert.Equal(t, testutils.TemplateBuildID(0), build.BuildID)
+	detail, _, err := m.GetCatalogHistory(t.Context(), "pools", "team-c", name)
 	require.NoError(t, err)
 	assert.Nil(t, detail)
 }
@@ -347,8 +351,8 @@ func TestDeleteCatalogSnapshotAndPartialFailure(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			m, c := setupTestManager(t)
-			v := testutils.NewTemplateVersion("team-a", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100)
-			captured := testutils.NewTemplateVersion(v.Namespace, "app", "st-11111111111111111111", v1alpha1.SandboxTemplatePhaseReady, 200)
+			v := testutils.NewTemplateVersion("team-a", "app", testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhaseReady, 100)
+			captured := testutils.NewTemplateVersion(v.Namespace, "app", testutils.TemplateBuildID(1), v1alpha1.SandboxTemplatePhaseReady, 200)
 			captured.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "cp-id"}}
 			createCatalogVersion(t, c, v)
 			createCatalogVersion(t, c, captured)
@@ -359,7 +363,7 @@ func TestDeleteCatalogSnapshotAndPartialFailure(t *testing.T) {
 			box := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: "delivered", Annotations: map[string]string{v1alpha1.AnnotationRestoreFrom: "cp-id"}}}
 			require.NoError(t, c.Create(t.Context(), pool))
 			require.NoError(t, c.Create(t.Context(), box))
-			newBuild := testutils.NewTemplateVersion(v.Namespace, "app", "st-22222222222222222222", v1alpha1.SandboxTemplatePhasePending, 300)
+			newBuild := testutils.NewTemplateVersion(v.Namespace, "app", testutils.TemplateBuildID(2), v1alpha1.SandboxTemplatePhasePending, 300)
 			deletes := 0
 			// A catalog delete must not enumerate consumers or patch deletion intent.
 			interceptCatalogClient(m, interceptor.Funcs{
@@ -406,7 +410,7 @@ func TestDeleteCatalogSnapshotAndPartialFailure(t *testing.T) {
 			checkDeletion(newBuild, false)
 			// Retry just the failed pin. Repeating the accepted deletion must be safe.
 			for range 2 {
-				handled, err = m.DeleteCatalogTemplate(t.Context(), "pools", v.Namespace, captured.Name)
+				handled, err = m.DeleteCatalogTemplate(t.Context(), "pools", v.Namespace, testutils.TemplateBuildID(1))
 				require.NoError(t, err)
 				assert.True(t, handled)
 			}
@@ -416,4 +420,58 @@ func TestDeleteCatalogSnapshotAndPartialFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The latest assignment wins for listing. Only Ready holders can be delivered.
+func TestManagerTemplateTags(t *testing.T) {
+	m, c := setupTestManager(t)
+	ctx := t.Context()
+	const namespace, name = "builds", "app"
+	for _, tt := range []struct {
+		id      string
+		created int64
+		phase   v1alpha1.SandboxTemplateBuildPhase
+		tags    string
+	}{
+		{"old", 50, v1alpha1.SandboxTemplatePhaseReady, `{"v1":"2026-12-08T12:00:00Z"}`},
+		{"first", 100, v1alpha1.SandboxTemplatePhaseReady, `{"v1":"2026-12-08T10:00:00Z"}`},
+		{"latest", 200, v1alpha1.SandboxTemplatePhaseReady, `{"v2":"2026-12-08T11:00:00Z"}`},
+		{"draft", 300, v1alpha1.SandboxTemplatePhasePending, `{"v1":"2026-12-08T13:00:00Z","pending":"2026-12-08T13:00:00Z"}`},
+	} {
+		v := testutils.NewTemplateVersion(namespace, name, tt.id, tt.phase, tt.created)
+		v.Annotations = map[string]string{sandboxtemplate.TemplateTagsAnnotation: tt.tags}
+		createCatalogVersion(t, c, v)
+	}
+	entries, err := m.ListTemplateTags(ctx, namespace, name)
+	require.NoError(t, err)
+	require.Len(t, entries, 4)
+	assert.Equal(t, "default", entries[0].Tag)
+	assert.Equal(t, "draft", entries[0].BuildID)
+	assert.Equal(t, "draft", entries[2].BuildID)
+	assert.Equal(t, "v1", entries[2].Tag)
+	groups, err := m.ListTemplateTagGroups(ctx, namespace, name)
+	require.NoError(t, err)
+	require.Len(t, groups, 3)
+	count, err := m.CountTemplateTags(ctx, namespace, name)
+	require.NoError(t, err)
+	assert.Equal(t, len(groups), count)
+	require.Len(t, groups["default"], 3)
+	assert.Equal(t, "latest", groups["default"][0].BuildID)
+	assignments, err := m.ListTemplateTagAssignments(ctx, namespace, name, "v1")
+	require.NoError(t, err)
+	require.Len(t, assignments, 2)
+	assert.Equal(t, groups["v1"], assignments)
+	assert.Equal(t, "old", assignments[0].BuildID)
+	assert.Equal(t, "first", assignments[1].BuildID)
+	_, err = m.ResolveTemplateBuild(ctx, namespace, name, "pending")
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+	for tag, want := range map[string]string{"v1": "old", "": "latest"} {
+		id, err := m.AssignTemplateTags(ctx, namespace, name, tag, []string{"prod"})
+		require.NoError(t, err)
+		assert.Equal(t, want, id)
+	}
+	require.NoError(t, m.RemoveTemplateTags(ctx, namespace, name, []string{"prod"}))
+	exists, err := m.TemplateTagExists(ctx, namespace, name, "prod")
+	require.NoError(t, err)
+	assert.False(t, exists)
 }

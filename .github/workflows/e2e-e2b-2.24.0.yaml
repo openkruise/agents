@@ -170,6 +170,7 @@ jobs:
 
       - name: Install Kruise Agents
         run: |
+          sed -i "s|code-interpreter:latest|${CODE_INTERPRETER_IMG}|" config/default/image_patch.yaml
           make deploy-agent-sandbox-controller
           make deploy-sandbox-manager
           bash hack/wait-agent-sandbox-controller.sh

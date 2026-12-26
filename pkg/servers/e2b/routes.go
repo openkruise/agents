@@ -75,6 +75,17 @@ func (sc *Controller) registerRoutes() {
 	registerE2BRoute(sc, http.MethodGet, "/templates/{templateID}", sc.GetTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodDelete, "/templates/{templateID}", sc.DeleteTemplate, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodGet, "/templates/aliases/{alias}", sc.GetTemplateAlias, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodPost, "/templates/tags", sc.AssignTemplateTags, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodDelete, "/templates/tags", sc.RemoveTemplateTags, sc.CheckBusinessReady, sc.CheckApiKey)
+	// /templates/{templateID}/tags and /builds cannot be registered beside
+	// /templates/aliases/{alias}: the ServeMux patterns tie on specificity.
+	// The alias route stays specific and GetTemplateCollection dispatches every
+	// other three-segment qualifier, including "tags" and "builds".
+	registerE2BRoute(sc, http.MethodGet, "/templates/{templateID}/{qualifier}", sc.GetTemplateCollection, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/templates/{templateID}/tags/groups", sc.ListTemplateTagGroups, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/templates/{templateID}/tags/count", sc.CountTemplateTags, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/templates/{templateID}/tags/exists", sc.TemplateTagExists, sc.CheckBusinessReady, sc.CheckApiKey)
+	registerE2BRoute(sc, http.MethodGet, "/templates/{templateID}/tags/{tag}/assignments", sc.ListTemplateTagAssignments, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodGet, "/browser/{sandboxID}/json/version", sc.BrowserUse, sc.CheckBusinessReady, sc.CheckApiKey)
 
 	// Volume management endpoints, opt-in via --e2b-enable-volume-api.

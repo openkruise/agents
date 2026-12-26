@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 )
 
@@ -506,6 +507,10 @@ func TestComputeRevisionHash_InlineAndTemplateRefConsistency(t *testing.T) {
 				template.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
 				template.Spec.ArtifactsAcceleration = &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}
 			}
+			template.Spec.PersistentContents = ref.Spec.PersistentContents
+			buildHash, err := pool.RevisionHash(&template.Spec)
+			require.NoError(t, err)
+			assert.Equal(t, compatibilityHash, buildHash)
 			r := newRevisionTestReconciler(template)
 
 			for _, mode := range []struct {

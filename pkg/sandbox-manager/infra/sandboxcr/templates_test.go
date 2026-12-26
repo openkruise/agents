@@ -52,9 +52,11 @@ func createBuildObject(t *testing.T, c client.Client, obj client.Object) {
 	require.NoError(t, c.Status().Update(t.Context(), obj))
 }
 
+const readyBuildID = "01234567-89ab-4cde-8fab-0123456789ab"
+
 func readyBuildVersion() *v1alpha1.SandboxTemplate {
 	return &v1alpha1.SandboxTemplate{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "st-01234567890123456789", UID: types.UID("version-uid"), Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(100, 0)), Labels: map[string]string{v1alpha1.LabelTemplateName: "app", "scope": "manager"}},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "st-" + readyBuildID, UID: types.UID("version-uid"), Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(100, 0)), Labels: map[string]string{v1alpha1.LabelTemplateName: "app", "scope": "manager"}},
 		Spec:       v1alpha1.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: sandboxtemplate.BuildContainerName, Image: "busybox:1.37"}}}}},
 		Status:     v1alpha1.SandboxTemplateStatus{Phase: v1alpha1.SandboxTemplatePhaseReady, ObservedGeneration: 1},
 	}
@@ -84,12 +86,13 @@ func TestTemplateScopeLabels(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			i := &Infra{sandboxNamespace: tt.namespace, sandboxLabelSelector: tt.selector}
-			got, err := i.templateScopeLabels("default", "app", "")
+			got, err := i.templateScopeLabels("default", "app", readyBuildID)
 			if tt.invalid {
 				assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 			} else {
 				require.NoError(t, err)
 				tt.want[v1alpha1.LabelTemplateName] = "app"
+				tt.want[v1alpha1.LabelSandboxID] = readyBuildID
 				assert.Equal(t, tt.want, got)
 			}
 		})
@@ -100,15 +103,19 @@ func TestCreateTemplateBuild(t *testing.T) {
 	i, c := NewTestInfra(t)
 	i.sandboxLabelSelector = "scope=manager"
 	opts := infra.CreateTemplateBuildOptions{
-		Namespace: "default", Name: "app", BuildID: "st-reserved",
-		CPUCount: 2, MemoryMB: 1536, Runtimes: []string{"agent-runtime"},
+		Namespace: "default", Name: "app", BuildID: readyBuildID, BuildSandboxID: readyBuildID,
+		CPUCount: 2, MemoryMB: 1536, Runtimes: []string{"agent-runtime"}, Tags: []string{"v1", "latest"},
 	}
 	ctx := t.Context()
 	require.NoError(t, i.CreateTemplateBuild(ctx, opts))
 	var v v1alpha1.SandboxTemplate
-	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: opts.BuildID}, &v))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: "st-" + opts.BuildID}, &v))
 	assert.Equal(t, "manager", v.Labels["scope"])
 	assert.Equal(t, opts.Name, v.Labels[v1alpha1.LabelTemplateName])
+	tags := templateTags(&v)
+	require.Len(t, tags, 2)
+	assert.WithinDuration(t, time.Now(), tags["v1"], time.Minute)
+	assert.Equal(t, tags["v1"], tags["latest"], "reservation stamps all tags together")
 	assert.Equal(t, v1alpha1.SandboxTemplateBackendKubernetes, v.Spec.Backend)
 	require.Len(t, v.Spec.Template.Spec.Containers, 1)
 	container := v.Spec.Template.Spec.Containers[0]
@@ -185,10 +192,10 @@ func TestSubmitTemplateBuild(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			i, c := NewTestInfra(t)
-			v := draftVersion("st-01234567890123456789", 100)
+			v := draftVersion("st-"+readyBuildID, 100)
 			v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
 			o := infra.SubmitTemplateBuildOptions{
-				Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: "busybox:1.37",
+				Namespace: v.Namespace, Name: "app", BuildID: readyBuildID, Image: "busybox:1.37",
 				Steps: []templatebuild.Step{
 					{Command: &templatebuild.Command{Command: "echo ready", User: "worker", Cwd: "/work", Env: map[string]string{"A": "1"}}},
 					{Copy: &templatebuild.Copy{Src: "src", Dest: "/work/", User: "worker", Mode: ptr.To(int32(0755)), FilesHash: strings.Repeat("a", 64)}},
@@ -437,7 +444,12 @@ func TestTemplateBuildMaterialization(t *testing.T) {
 	v, cp := capturedBuildFixture()
 	v.Labels[v1alpha1.LabelSandboxID] = "build-aaaaaaaaaaaac"
 	b := templateBuildFromVersion(v)
-	_, err := newSandboxFromTemplateBuild(t.Context(), &b, "", i.Cache)
+	candidate := materializeTemplate(v, &b)
+	assert.NotContains(t, candidate.Labels, v1alpha1.LabelSandboxIsClaimed)
+	assert.NotContains(t, candidate.Annotations, v1alpha1.AnnotationOwner)
+	assert.NotContains(t, candidate.Annotations, v1alpha1.AnnotationClaimTime)
+
+	_, err := templateBuildSource(t.Context(), &b, i.Cache)
 	assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err), "captured Builds require clone")
 	buildInit := config.InitRuntimeOptions{AccessToken: "build-runtime-token", EnvVars: map[string]string{"BUILD": "1"}}
 	raw, err := json.Marshal(buildInit)

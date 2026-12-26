@@ -135,6 +135,14 @@ const (
 	LockTypeSpeculate = LockType("speculate")
 )
 
+// Source describes the inventory and optional on-demand creation for a claim attempt.
+type Source struct {
+	Candidates   []*v1alpha1.Sandbox
+	NewCandidate func() *v1alpha1.Sandbox
+	// Labels are applied to a privately owned copy before the request modifier.
+	Labels map[string]string
+}
+
 // Options drives native claim execution for sandboxcr and the SandboxClaim controller.
 type Options struct {
 	Namespace string `json:"namespace,omitempty"`
@@ -142,8 +150,9 @@ type Options struct {
 	User string `json:"user"`
 	// Template specifies the pool to claim sandbox from, Required
 	Template string `json:"template"`
-	// PrepareNewSandbox supplies a new sandbox instead of selecting from a pool.
-	PrepareNewSandbox func(context.Context) (*Sandbox, error) `json:"-"`
+	// PrepareSource supplies candidates and a cold fallback pinned to the same
+	// source for one attempt. By default the engine uses the named SandboxSet.
+	PrepareSource func(context.Context) (Source, error) `json:"-"`
 	// CandidateCounts is the maximum number of available sandboxes to select from the cache
 	CandidateCounts int               `json:"candidateCounts"`
 	Admission       *SandboxAdmission `json:"-"`

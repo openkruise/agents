@@ -82,7 +82,7 @@ func selectTemplateUploadDraft(versions []api.SandboxTemplate, name string) (sel
 	if len(versions) == 0 {
 		return nil, true, managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", name)
 	}
-	latest := latestReservationTime(versions)
+	latest := sandboxtemplate.LatestReservationTime(versions)
 	retryAfterCacheSync = true
 	for index := range versions {
 		v := &versions[index]
@@ -93,7 +93,7 @@ func selectTemplateUploadDraft(versions []api.SandboxTemplate, name string) (sel
 			continue
 		}
 		retryAfterCacheSync = false
-		if v.DeletionTimestamp != nil || !isActiveDraftPhase(v.Status.Phase) {
+		if v.DeletionTimestamp != nil || !sandboxtemplate.IsActiveDraftPhase(v.Status.Phase) {
 			continue
 		}
 		if selected != nil {
@@ -113,7 +113,7 @@ func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTem
 		infra: i, key: client.ObjectKeyFromObject(draft),
 		templateName: draft.Labels[api.LabelTemplateName], buildUID: draft.UID,
 	}
-	ctx = logs.Extend(ctx, "namespace", state.key.Namespace, "template", state.templateName, "buildID", state.key.Name)
+	ctx = logs.Extend(ctx, "namespace", state.key.Namespace, "template", state.templateName, "buildID", buildIDFromVersion(draft))
 	if err := state.waitForReadySandbox(ctx); err != nil {
 		return nil, templateError(err, "wait for build sandbox %s", state.key.Name)
 	}
@@ -310,7 +310,7 @@ func (s *templateUploadSandbox) pinnedDraft(ctx context.Context) (*api.SandboxTe
 	if version.Labels[api.LabelTemplateName] != s.templateName || version.DeletionTimestamp != nil {
 		return nil, nil, managererrors.NewError(managererrors.ErrorNotFound, "template build %s not found", s.key.Name)
 	}
-	if version.UID != s.buildUID || sandboxtemplate.IsSubmitted(version) || !isActiveDraftPhase(version.Status.Phase) {
+	if version.UID != s.buildUID || sandboxtemplate.IsSubmitted(version) || !sandboxtemplate.IsActiveDraftPhase(version.Status.Phase) {
 		return nil, nil, managererrors.NewError(managererrors.ErrorConflict, "build %s is no longer the reserved upload Draft", s.key.Name)
 	}
 	identity, err := parseUploadIdentity(version)

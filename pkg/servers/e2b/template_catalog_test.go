@@ -66,9 +66,9 @@ func TestTemplateCatalogListAndDetails(t *testing.T) {
 		})
 	})
 	defer cleanup()
-	ready := newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100, nil)
-	pending := newCatalogFixture(t, c, ready.Namespace, "app", "st-11111111111111111111", v1alpha1.SandboxTemplatePhasePending, 200, nil)
-	newCatalogFixture(t, c, "team-b", "hidden", "st-22222222222222222222", v1alpha1.SandboxTemplatePhaseReady, 300, nil)
+	ready := newCatalogFixture(t, c, "sandbox-system", "app", testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhaseReady, 100, nil)
+	newCatalogFixture(t, c, ready.Namespace, "app", testutils.TemplateBuildID(1), v1alpha1.SandboxTemplatePhasePending, 200, nil)
+	newCatalogFixture(t, c, "team-b", "hidden", testutils.TemplateBuildID(2), v1alpha1.SandboxTemplatePhaseReady, 300, nil)
 	defer CreateSandboxPool(t, sc, "legacy-pool", 0, CreateSandboxPoolOptions{Namespace: "team-b"})()
 	resp, err := sc.ListTemplates(NewRequest(t, nil, nil, nil, adminTestUser()))
 	require.Nil(t, err)
@@ -79,9 +79,14 @@ func TestTemplateCatalogListAndDetails(t *testing.T) {
 	}
 	require.Contains(t, byName, "legacy-pool")
 	assert.True(t, byName["legacy-pool"].Public)
+	legacy, apiErr := sc.GetTemplateV2(NewRequest(t, nil, nil, map[string]string{"templateID": "legacy-pool"}, adminTestUser()))
+	require.Nil(t, apiErr)
+	require.NotNil(t, legacy.Body.DefaultBuild)
+	require.NoError(t, uuid.Validate(legacy.Body.DefaultBuild.BuildID))
+	assert.Equal(t, byName["legacy-pool"].BuildID, legacy.Body.DefaultBuild.BuildID)
 	info := byName["app"]
 	require.NotNil(t, info)
-	assert.Equal(t, ready.Name, info.BuildID)
+	assert.Equal(t, testutils.TemplateBuildID(0), info.BuildID)
 	assert.Equal(t, "ready", info.BuildStatus)
 	assert.Equal(t, 2, info.BuildCount)
 	assert.Equal(t, 2, info.CPUCount)
@@ -91,16 +96,24 @@ func TestTemplateCatalogListAndDetails(t *testing.T) {
 	assert.Equal(t, []string{"app"}, info.Names)
 	assert.Equal(t, envdVersion, info.EnvdVersion)
 	lists = 0
-	for _, id := range []string{"app:default", ready.Name} {
+	for _, id := range []string{"app:default", testutils.TemplateBuildID(0)} {
 		detail, err := sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": id}, adminTestUser()))
 		require.Nil(t, err)
-		require.Len(t, detail.Body.Builds, 1)
+		want := 1
+		if id == "app:default" {
+			want = 2
+			assert.Equal(t, "waiting", detail.Body.BuildStatus)
+			assert.Equal(t, testutils.TemplateBuildID(1), detail.Body.Builds[0].BuildID)
+		}
+		require.Len(t, detail.Body.Builds, want)
+		assert.Equal(t, want, detail.Body.BuildCount)
 		assert.Equal(t, "app", detail.Body.TemplateID)
-		assert.Equal(t, ready.Name, detail.Body.Builds[0].BuildID)
-		assert.True(t, detail.Body.Builds[0].FinishedAt.IsZero(), "unknown finish time must not be fabricated")
+		assert.Equal(t, testutils.TemplateBuildID(0), detail.Body.BuildID)
+		assert.Equal(t, detail.Body.BuildID, detail.Body.Builds[want-1].BuildID)
+		assert.Nil(t, detail.Body.Builds[want-1].FinishedAt, "unknown finish time must not be fabricated")
 	}
 	assert.Equal(t, 1, lists, "one group read for the name and none for an exact pin")
-	_, err = sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": pending.Name}, adminTestUser()))
+	_, err = sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": testutils.TemplateBuildID(1)}, adminTestUser()))
 	assertTemplateError(t, err, 404) // An exact pin cannot fall back to another Ready Build.
 }
 
@@ -128,9 +141,9 @@ func TestTemplateCatalogProjection(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			sc, c := setupTemplateAPI(t)
-			newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100, tt.mutate)
+			newCatalogFixture(t, c, "sandbox-system", "app", testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhaseReady, 100, tt.mutate)
 			defer CreateSandboxPool(t, sc, "legacy-pool", 0)()
-			newCatalogFixture(t, c, "sandbox-system", "valid", "st-11111111111111111111", v1alpha1.SandboxTemplatePhaseReady, 200, nil)
+			newCatalogFixture(t, c, "sandbox-system", "valid", testutils.TemplateBuildID(1), v1alpha1.SandboxTemplatePhaseReady, 200, nil)
 			for _, v2 := range []bool{false, true} {
 				resp, err := sc.listTemplates(NewRequest(t, nil, nil, nil, adminTestUser()), v2)
 				require.Nil(t, err)
@@ -143,6 +156,15 @@ func TestTemplateCatalogProjection(t *testing.T) {
 			assertTemplateError(t, err, http.StatusBadRequest)
 			_, err = sc.GetTemplateAlias(NewRequest(t, nil, nil, map[string]string{"alias": "app"}, adminTestUser()))
 			assert.Nil(t, err, "existence does not require a consumable resource projection")
+
+			// A bad projection must not hide an older Build or consume a page slot.
+			newCatalogFixture(t, c, "sandbox-system", "app", testutils.TemplateBuildID(2), v1alpha1.SandboxTemplatePhaseReady, 50, nil)
+			history, err := sc.ListTemplateBuilds(NewRequest(t, map[string]string{"limit": "1"}, nil, map[string]string{"templateID": "app"}, adminTestUser()))
+			require.Nil(t, err)
+			require.Len(t, history.Body, 1)
+			assert.Equal(t, testutils.TemplateBuildID(2), history.Body[0].BuildID)
+			assert.Empty(t, history.Body[0].Tags, "skipping a Build must not move its default tag")
+			assert.Empty(t, history.Headers["X-Next-Token"])
 		})
 	}
 }
@@ -150,13 +172,13 @@ func TestTemplateCatalogProjection(t *testing.T) {
 func TestTemplateCatalogScopeAndAliasFallback(t *testing.T) {
 	sc, c := setupTemplateAPI(t)
 	user := &models.CreatedTeamAPIKey{ID: uuid.New(), Team: &models.Team{Name: "team-a"}}
-	v := newCatalogFixture(t, c, "team-a", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhasePending, 100, nil)
-	newCatalogFixture(t, c, "team-b", "other", "st-22222222222222222222", v1alpha1.SandboxTemplatePhaseReady, 300, nil)
+	v := newCatalogFixture(t, c, "team-a", "app", testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhasePending, 100, nil)
+	newCatalogFixture(t, c, "team-b", "other", testutils.TemplateBuildID(2), v1alpha1.SandboxTemplatePhaseReady, 300, nil)
 	resp, err := sc.ListTemplates(NewRequest(t, map[string]string{"teamID": "team-b"}, nil, nil, user))
 	require.Nil(t, err)
 	require.Len(t, resp.Body, 1)
 	assert.Equal(t, "waiting", resp.Body[0].BuildStatus)
-	assert.Equal(t, v.Name, resp.Body[0].BuildID)
+	assert.Equal(t, testutils.TemplateBuildID(0), resp.Body[0].BuildID)
 	_, err = sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app"}, user))
 	assertTemplateError(t, err, 404)
 	for _, pool := range []string{"legacy-pool", "legacy.pool", "tags"} {
@@ -166,14 +188,17 @@ func TestTemplateCatalogScopeAndAliasFallback(t *testing.T) {
 	alias := func(name string) *http.Request {
 		return NewRequest(t, nil, nil, map[string]string{"alias": name}, user)
 	}
-	for _, name := range []string{"app", "app:default", v.Name, "legacy-pool", "legacy.pool", "tags"} {
+	normalized, apiErr := sc.GetTemplateAlias(alias(" App "))
+	require.Nil(t, apiErr)
+	assert.Equal(t, "app", normalized.Body.TemplateID)
+	for _, name := range []string{"app", "app:default", testutils.TemplateBuildID(0), "legacy-pool", "legacy.pool", "tags"} {
 		got, err := sc.GetTemplateAlias(alias(name))
 		require.Nil(t, err, name)
 		assert.Equal(t, strings.TrimSuffix(name, ":default"), got.Body.TemplateID)
 		assert.False(t, got.Body.Public)
 	}
 	require.NoError(t, c.Delete(t.Context(), v))
-	for _, name := range []string{"app", v.Name, "other", "foreign", "", "app:other", "missing", "legacy.name"} {
+	for _, name := range []string{"app", testutils.TemplateBuildID(0), "other", "foreign", "", "app:other", "missing", "legacy.name"} {
 		_, err := sc.GetTemplateAlias(alias(name))
 		assertTemplateError(t, err, 404)
 	}
@@ -186,7 +211,7 @@ func TestTemplateCatalogLegacyAmbiguity(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			sc, c := setupTemplateAPI(t)
 			// V1 resolves only Ready Builds. V2 details and deletion still check for conflicts.
-			v := newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhasePending, 100, nil)
+			v := newCatalogFixture(t, c, "sandbox-system", "app", testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhasePending, 100, nil)
 			if kind == "pool" {
 				defer CreateSandboxPool(t, sc, "app", 0)()
 			} else {
@@ -206,10 +231,10 @@ func TestTemplateCatalogLegacyAmbiguity(t *testing.T) {
 
 func TestTemplateCatalogRoutes(t *testing.T) {
 	sc, c := setupTemplateAPI(t)
-	v := newCatalogFixture(t, c, "sandbox-system", "app", "st-00000000000000000000", v1alpha1.SandboxTemplatePhaseReady, 100, nil)
+	v := newCatalogFixture(t, c, "sandbox-system", "app", testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhaseReady, 100, nil)
 	for _, prefix := range []string{"", adapters.CustomPrefix + "/api"} {
 		for _, suffix := range []string{"", "/"} {
-			for _, path := range []string{"/templates", "/v2/templates", "/templates/app", "/templates/aliases/app", "/v2/templates/app"} {
+			for _, path := range []string{"/templates", "/v2/templates", "/templates/app", "/templates/aliases/app", "/v2/templates/app", "/templates/app/builds"} {
 				rec := serveTemplateRequest(sc.mux, http.MethodGet, prefix+path+suffix, "")
 				require.Equal(t, http.StatusOK, rec.Code, "%s: %s", prefix+path+suffix, rec.Body.String())
 				assert.True(t, json.Valid(rec.Body.Bytes()))
@@ -228,7 +253,7 @@ func TestTemplateCatalogRoutes(t *testing.T) {
 	})
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
 	assert.Nil(t, v.DeletionTimestamp)
-	for _, path := range []string{"/templates/app:default", adapters.CustomPrefix + "/api/templates/app"} {
+	for _, path := range []string{"/templates/%20APP%20:default", adapters.CustomPrefix + "/api/templates/app"} {
 		rec := serveTemplateRequest(sc.mux, http.MethodDelete, path, "")
 		require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
 		assert.Empty(t, rec.Body.String(), "accepted and duplicate DELETE must have no body")
@@ -237,22 +262,26 @@ func TestTemplateCatalogRoutes(t *testing.T) {
 	assertTemplateError(t, err, http.StatusNotFound)
 }
 
-func TestTemplateV2DetailAndList(t *testing.T) {
+func TestTemplateV2DetailAndHistory(t *testing.T) {
 	sc, c := setupTemplateAPI(t)
-	const older = "st-00000000000000000000"
-	const newer = "st-11111111111111111111"
-	ready := newCatalogFixture(t, c, "sandbox-system", "app", older, v1alpha1.SandboxTemplatePhaseReady, 100, nil)
-	newCatalogFixture(t, c, "sandbox-system", "app", newer, v1alpha1.SandboxTemplatePhaseBuilding, 200, nil)
-	newCatalogFixture(t, c, "sandbox-system", "draft", "st-22222222222222222222", v1alpha1.SandboxTemplatePhasePending, 300, nil)
-	newCatalogFixture(t, c, "team-b", "app", "st-33333333333333333333", v1alpha1.SandboxTemplatePhaseReady, 400, nil)
+	older, newer := testutils.TemplateBuildID(0), testutils.TemplateBuildID(1)
+	ready := newCatalogFixture(t, c, "sandbox-system", "app", older, v1alpha1.SandboxTemplatePhaseReady, 100, withTagAnnotation(`{"v1":"2026-12-08T10:00:00Z"}`))
+	newCatalogFixture(t, c, "sandbox-system", "app", newer, v1alpha1.SandboxTemplatePhaseBuilding, 200, withTagAnnotation(`{"v1":"2026-12-08T11:00:00Z"}`))
+	newCatalogFixture(t, c, "sandbox-system", "draft", testutils.TemplateBuildID(2), v1alpha1.SandboxTemplatePhasePending, 300, nil)
+	newCatalogFixture(t, c, "team-b", "app", testutils.TemplateBuildID(3), v1alpha1.SandboxTemplatePhaseReady, 400, nil)
 	req := func(id string, query map[string]string) *http.Request {
 		return NewRequest(t, query, nil, map[string]string{"templateID": id}, adminTestUser())
 	}
-	detail, err := sc.GetTemplateV2(req("app", nil))
+	detail, err := sc.GetTemplateV2(req(" App ", nil))
 	require.Nil(t, err)
 	require.Equal(t, "building", detail.Body.BuildStatus)
 	require.NotNil(t, detail.Body.DefaultBuild)
 	assert.Equal(t, older, detail.Body.DefaultBuild.BuildID)
+	status, err := sc.GetTemplateBuildStatus(NewRequest(t, nil, nil, map[string]string{
+		"templateID": "app", "buildID": detail.Body.DefaultBuild.BuildID,
+	}, adminTestUser()))
+	require.Nil(t, err)
+	assert.Equal(t, older, status.Body.BuildID)
 	assert.Equal(t, "ready", detail.Body.DefaultBuild.Status)
 	assert.Equal(t, envdVersion, detail.Body.DefaultBuild.EnvdVersion)
 	assert.Equal(t, 2, detail.Body.BuildCount)
@@ -272,24 +301,51 @@ func TestTemplateV2DetailAndList(t *testing.T) {
 	list, err := sc.ListTemplatesV2(req("", map[string]string{"limit": "1"}))
 	require.Nil(t, err)
 	require.Len(t, list.Body, 1)
-	assert.Equal(t, older, list.Body[0].BuildID)
-	assert.Equal(t, "building", list.Body[0].BuildStatus)
+	assert.Equal(t, "draft", list.Body[0].TemplateID)
 	token := list.Headers["X-Next-Token"]
 	require.NotEmpty(t, token)
 	list, err = sc.ListTemplatesV2(req("", map[string]string{"limit": "1", "nextToken": token}))
 	require.Nil(t, err)
 	require.Len(t, list.Body, 1)
-	assert.Equal(t, "draft", list.Body[0].TemplateID)
+	assert.Equal(t, older, list.Body[0].BuildID)
+	assert.Equal(t, "building", list.Body[0].BuildStatus)
 	assert.Empty(t, list.Headers["X-Next-Token"])
 
-	for _, raw := range []string{"limit=0", "limit=101", "limit=", "limit=1&limit=2", "unknown=1", "nextToken=garbage"} {
-		_, _, err := parseTemplatePage(raw)
+	page, err := sc.ListTemplateBuilds(req(" APP ", map[string]string{"limit": "1"}))
+	require.Nil(t, err)
+	require.Len(t, page.Body, 1)
+	assert.Equal(t, newer, page.Body[0].BuildID)
+	assert.Empty(t, page.Body[0].Tags)
+	token = page.Headers["X-Next-Token"]
+	require.NotEmpty(t, token)
+	page, err = sc.ListTemplateBuilds(req("app", map[string]string{"limit": "1", "nextToken": token}))
+	require.Nil(t, err)
+	require.Len(t, page.Body, 1)
+	assert.Equal(t, older, page.Body[0].BuildID)
+	assert.Equal(t, []string{"default", "v1"}, page.Body[0].Tags)
+	assert.Empty(t, page.Headers["X-Next-Token"])
+	for _, query := range []map[string]string{{"statuses": "ready"}, {"tags": "v1"}, {"tags": "default"}} {
+		page, err := sc.ListTemplateBuilds(req("app", query))
+		require.Nil(t, err)
+		require.Len(t, page.Body, 1)
+		assert.Equal(t, older, page.Body[0].BuildID)
+	}
+	page, err = sc.ListTemplateBuilds(req("app", map[string]string{"statuses": "building", "tags": "v1"}))
+	require.Nil(t, err)
+	assert.Empty(t, page.Body)
+	_, err = sc.ListTemplateBuilds(req("missing", nil))
+	assertTemplateError(t, err, 404)
+	for _, raw := range []string{"statuses=invalid", "tags=v1,", "limit=0", "limit=101", "limit=", "limit=1&limit=2", "unknown=1", "nextToken=garbage"} {
+		r := req("app", nil)
+		r.URL.RawQuery = raw
+		_, err := sc.ListTemplateBuilds(r)
 		assertTemplateError(t, err, 400)
 	}
 
 	// A Ready phase with a missing artifact cannot become the default.
-	newCatalogFixture(t, c, ready.Namespace, "app", "st-44444444444444444444", v1alpha1.SandboxTemplatePhaseReady, 500, func(v *v1alpha1.SandboxTemplate) {
+	newCatalogFixture(t, c, ready.Namespace, "app", testutils.TemplateBuildID(4), v1alpha1.SandboxTemplatePhaseReady, 500, func(v *v1alpha1.SandboxTemplate) {
 		v.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
+		withTagAnnotation(`{"v1":"2026-12-08T11:00:00Z"}`)(v)
 	})
 	detail, err = sc.GetTemplateV2(req("app", nil))
 	require.Nil(t, err)
@@ -299,4 +355,75 @@ func TestTemplateV2DetailAndList(t *testing.T) {
 	detail, err = sc.GetTemplateV2(req("app", nil))
 	require.Nil(t, err)
 	assert.Nil(t, detail.Body.DefaultBuild)
+	page, err = sc.ListTemplateBuilds(req("app", map[string]string{"tags": "default,v1"}))
+	require.Nil(t, err)
+	assert.Empty(t, page.Body)
+}
+
+func TestTemplateListCreationOrder(t *testing.T) {
+	sc, c := setupTemplateAPI(t)
+	for i, name := range []string{"alpha", "zulu", "beta", "alpha"} {
+		// A later rebuild of alpha must not move the template to the front.
+		newCatalogFixture(t, c, "sandbox-system", name, testutils.TemplateBuildID(i),
+			v1alpha1.SandboxTemplatePhaseReady, []int64{100, 200, 200, 300}[i], nil)
+	}
+	for _, version := range []string{"", "/v2"} {
+		var ids []string
+		path := version + "/templates"
+		if version != "" {
+			path += "?limit=1"
+		}
+		for {
+			w := serveTemplateRequest(sc.mux, http.MethodGet, path, "")
+			require.Equal(t, http.StatusOK, w.Code)
+			var page []models.TemplateInfo
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &page))
+			for _, tmpl := range page {
+				ids = append(ids, tmpl.TemplateID)
+			}
+			token := w.Header().Get("X-Next-Token")
+			if token == "" {
+				break
+			}
+			require.Less(t, len(ids), 3)
+			path = version + "/templates?limit=1&nextToken=" + token
+		}
+		assert.Equal(t, []string{"beta", "zulu", "alpha"}, ids)
+	}
+}
+
+func TestTemplateBuildHistoryCursorTies(t *testing.T) {
+	sc, c := setupTemplateAPI(t)
+	want := []string{testutils.TemplateBuildID(0), testutils.TemplateBuildID(1)}
+	for _, id := range want {
+		newCatalogFixture(t, c, "sandbox-system", "app", id, v1alpha1.SandboxTemplatePhaseReady, 100, nil)
+	}
+	for _, prefix := range []string{"", adapters.CustomPrefix + "/api"} {
+		for _, suffix := range []string{"", "/builds"} {
+			path := prefix + "/templates/app" + suffix + "?limit=1"
+			for page, expected := range want {
+				w := serveTemplateRequest(sc.mux, http.MethodGet, path, "")
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				var builds []models.TemplateBuildV2
+				if suffix == "" {
+					var detail models.Template
+					require.NoError(t, json.Unmarshal(w.Body.Bytes(), &detail))
+					assert.Equal(t, 2, detail.BuildCount)
+					assert.Equal(t, want[1], detail.BuildID)
+					builds = detail.Builds
+				} else {
+					require.NoError(t, json.Unmarshal(w.Body.Bytes(), &builds))
+				}
+				require.Len(t, builds, 1)
+				assert.Equal(t, expected, builds[0].BuildID)
+				token := w.Header().Get("X-Next-Token")
+				if page == 0 {
+					require.NotEmpty(t, token)
+					path += "&nextToken=" + token
+				} else {
+					assert.Empty(t, token)
+				}
+			}
+		}
+	}
 }

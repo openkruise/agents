@@ -86,9 +86,9 @@ const (
 	AutoPauseControllerGate featuregate.Feature = "AutoPauseController"
 
 	// KruiseIntegrationGate enables the controller's access to OpenKruise
-	// cluster resources — today the PodProbeMarker CRD that delivers Spec.Probes
-	// to pods on real (non virtual-kubelet) nodes, where kruise-daemon executes
-	// them. It only matters while AutoPauseControllerGate is enabled.
+	// resources. PodProbeMarker delivers Spec.Probes to real nodes when
+	// AutoPauseControllerGate is enabled. ImagePullJob pre-pulls static
+	// template images when a Build requests acceleration.
 	//
 	// Enabled, it declares that the cluster runs OpenKruise: a missing
 	// PodProbeMarker CRD is logged and reported with a Warning event and keeps

@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -67,28 +68,35 @@ func (sc *Controller) ReserveTemplate(r *http.Request) (web.ApiResponse[models.T
 	if apiErr := decodeTemplateRequest(r, &request); apiErr != nil {
 		return response, apiErr
 	}
-	name, apiErr := templateName(request.Name)
+	name, tag, apiErr := templateRef(request.Name)
 	if apiErr != nil {
 		return response, apiErr
 	}
 	if request.Alias != "" || request.TeamID != "" || request.MinFreeDiskMB != nil {
 		return response, badRequest("alias, teamID, and minFreeDiskMb are not supported")
 	}
-	if len(request.Tags) > 1 || len(request.Tags) == 1 && request.Tags[0] != defaultTag {
-		return response, badRequest("only the default tag is supported")
+	if tag != "" {
+		request.Tags = append(request.Tags, tag)
+	}
+	tags, apiErr := templateRequestTags(request.Tags)
+	if apiErr != nil {
+		return response, apiErr
 	}
 	cpu, memory := ptr.Deref(request.CPUCount, 1), ptr.Deref(request.MemoryMB, 1024)
-	if cpu <= 0 || memory <= 0 {
-		return response, badRequest("cpuCount and memoryMB must be positive integers")
+	if cpu <= 0 {
+		return response, badRequest("cpuCount must be positive")
+	}
+	if memory < 128 {
+		return response, badRequest("memoryMB must be at least 128 MiB")
 	}
 	buildID, err := sc.manager.CreateTemplateBuild(r.Context(), infra.CreateTemplateBuildOptions{
-		Namespace: namespace, Name: name, CPUCount: int64(cpu), MemoryMB: int64(memory), Runtimes: runtimes,
+		Namespace: namespace, Name: name, CPUCount: int64(cpu), MemoryMB: int64(memory), Runtimes: runtimes, Tags: tags,
 	})
 	if err != nil {
 		return response, templateAPIError(r, namespace, name, err)
 	}
 	return web.ApiResponse[models.TemplateRequestResponseV3]{Code: http.StatusAccepted, Body: models.TemplateRequestResponseV3{
-		TemplateID: name, BuildID: buildID, Public: false, Names: []string{name}, Tags: []string{defaultTag}, Aliases: []string{},
+		TemplateID: name, BuildID: buildID, Public: false, Names: []string{name}, Tags: append([]string{defaultTag}, tags...), Aliases: []string{},
 	}}, nil
 }
 
@@ -98,7 +106,7 @@ func (sc *Controller) GetTemplateFileUpload(r *http.Request) (web.ApiResponse[mo
 	if apiErr != nil {
 		return response, apiErr
 	}
-	name, apiErr := templateName(r.PathValue("templateID"))
+	name, _, apiErr := templateRef(r.PathValue("templateID"))
 	if apiErr != nil {
 		return response, apiErr
 	}
@@ -144,7 +152,7 @@ func (sc *Controller) SubmitTemplate(r *http.Request) (web.ApiResponse[struct{}]
 	if apiErr != nil {
 		return response, apiErr
 	}
-	name, apiErr := templateName(r.PathValue("templateID"))
+	name, _, apiErr := templateRef(r.PathValue("templateID"))
 	if apiErr != nil {
 		return response, apiErr
 	}
@@ -175,7 +183,7 @@ func (sc *Controller) GetTemplateBuildStatus(r *http.Request) (web.ApiResponse[m
 	if apiErr != nil {
 		return response, apiErr
 	}
-	name, apiErr := templateName(r.PathValue("templateID"))
+	name, _, apiErr := templateRef(r.PathValue("templateID"))
 	if apiErr != nil {
 		return response, apiErr
 	}
@@ -209,18 +217,38 @@ func (sc *Controller) templateNamespace(user *models.CreatedTeamAPIKey) string {
 	return cmp.Or(sc.getNamespaceOfUser(user), sc.mgrOpts.SystemNamespace, utils.DefaultSandboxDeployNamespace)
 }
 
-// templateName accepts a non-reserved DNS label with an optional default tag.
-func templateName(value string) (string, *web.ApiError) {
+// templateRef normalizes the template name and preserves the optional tag or build ID.
+func templateRef(value string) (name, tag string, apiErr *web.ApiError) {
 	name, tag, hasTag := strings.Cut(value, ":")
-	switch {
-	case hasTag && tag == "":
-		return "", badRequest("template tag must not be empty")
-	case name == "tags" || name == "aliases" || len(validation.IsDNS1123Label(name)) > 0:
-		return "", badRequest("template name must be a DNS label other than tags and aliases")
-	case hasTag && tag != defaultTag:
-		return "", badRequest("only the default tag is supported")
+	name = strings.ToLower(strings.TrimSpace(name))
+	if hasTag && tag == "" {
+		return "", "", badRequest("template tag must not be empty")
 	}
-	return name, nil
+	if tag == defaultTag {
+		tag = ""
+	}
+	if name == "tags" || name == "aliases" {
+		return "", "", badRequest("template name %q is reserved", name)
+	}
+	if err := templatebuild.ValidateName(name); err != nil {
+		return "", "", badRequest("%s", err)
+	}
+	return name, tag, nil
+}
+
+// templateRequestTags validates tag writes. A UUID in name:UUID pins a build.
+func templateRequestTags(requested []string) ([]string, *web.ApiError) {
+	for _, tag := range requested {
+		if tag == "" {
+			return nil, badRequest("template tags must not be empty")
+		}
+		if templatebuild.ValidID(strings.TrimSpace(tag)) {
+			return nil, badRequest("template tag cannot be a UUID")
+		}
+	}
+	tags := slices.DeleteFunc(requested, func(tag string) bool { return tag == defaultTag })
+	slices.Sort(tags)
+	return slices.Compact(tags), nil
 }
 
 func templateBuildHeaders(r *http.Request) ([]string, bool, *web.ApiError) {
@@ -240,10 +268,10 @@ func templateBuildHeaders(r *http.Request) ([]string, bool, *web.ApiError) {
 				return nil, false, badRequest("x-e2b-kruise-runtime must name a runtime")
 			}
 			runtimes = []string{values[0]}
-		case "x-e2b-kruise-image-acceleration":
+		case "x-e2b-kruise-artifacts-acceleration":
 			acceleration = values[0] == "true"
 			if !acceleration && values[0] != "false" {
-				return nil, false, badRequest("x-e2b-kruise-image-acceleration must be true or false")
+				return nil, false, badRequest("%s must be true or false", name)
 			}
 		default:
 			return nil, false, badRequest("header %s is not supported", name)

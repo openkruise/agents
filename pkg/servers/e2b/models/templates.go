@@ -23,15 +23,8 @@ import (
 
 // Template represents an E2B template
 type Template struct {
-	TemplateID    string     `json:"templateID"`
-	Public        bool       `json:"public"`
-	Aliases       []string   `json:"aliases"`
-	Names         []string   `json:"names"`
-	CreatedAt     time.Time  `json:"createdAt"`
-	UpdatedAt     time.Time  `json:"updatedAt"`
-	LastSpawnedAt *time.Time `json:"lastSpawnedAt"`
-	SpawnCount    int64      `json:"spawnCount"`
-	Builds        []Build    `json:"builds"`
+	TemplateInfo
+	Builds []TemplateBuildV2 `json:"builds"`
 }
 
 // TemplateInfo represents simplified template information for list response
@@ -83,17 +76,9 @@ type TemplateBuildV2 struct {
 	EnvdVersion string     `json:"envdVersion,omitempty"`
 }
 
-// Build represents a build of a template
-type Build struct {
-	BuildID     string    `json:"buildID"`
-	Status      string    `json:"status"`
-	CreatedAt   time.Time `json:"createdAt"`
-	UpdatedAt   time.Time `json:"updatedAt"`
-	CPUCount    int       `json:"cpuCount"`
-	MemoryMB    int       `json:"memoryMB"`
-	FinishedAt  time.Time `json:"finishedAt"`
-	DiskSizeMB  int       `json:"diskSizeMB"`
-	EnvdVersion string    `json:"envdVersion"`
+type TemplateBuildWithTags struct {
+	TemplateBuildV2
+	Tags []string `json:"tags"`
 }
 
 // TemplateBuildRequestV3 is the reserve request of the E2B v3 Template Build
@@ -177,4 +162,73 @@ type TemplateBuildFileUpload struct {
 type TemplateAliasResponse struct {
 	TemplateID string `json:"templateID"`
 	Public     bool   `json:"public"`
+}
+
+// AssignTemplateTagsRequest is the assign request of POST /templates/tags;
+// Target is written "name:tag" or a plain template name.
+type AssignTemplateTagsRequest struct {
+	Target string   `json:"target"`
+	Tags   []string `json:"tags"`
+}
+
+// AssignedTemplateTags reports the tags the target Build holds after the
+// assignment and the Build that holds them.
+type AssignedTemplateTags struct {
+	Tags    []string `json:"tags"`
+	BuildID string   `json:"buildID"`
+}
+
+// DeleteTemplateTagsRequest is the remove request of DELETE /templates/tags.
+type DeleteTemplateTagsRequest struct {
+	Name string   `json:"name"`
+	Tags []string `json:"tags"`
+}
+
+// TemplateTag is one held tag of one Build in the tag listing.
+type TemplateTag struct {
+	Tag       string    `json:"tag"`
+	BuildID   string    `json:"buildID"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+// TemplateTagAssignment is one ready assignment event of a tag. The wire
+// field casing matches the E2B schema (buildId here, buildID elsewhere).
+type TemplateTagAssignment struct {
+	AssignmentID    string     `json:"assignmentId"`
+	BuildID         string     `json:"buildId"`
+	AssignedAt      time.Time  `json:"assignedAt"`
+	BuildCreatedAt  time.Time  `json:"buildCreatedAt"`
+	BuildFinishedAt *time.Time `json:"buildFinishedAt"`
+}
+
+// TemplateTagGroup collects one ready tag's most recent ready assignments.
+type TemplateTagGroup struct {
+	Tag         string                  `json:"tag"`
+	Assignments []TemplateTagAssignment `json:"assignments"`
+	HasMore     bool                    `json:"hasMore"`
+}
+
+// TemplateTagGroupsResponse is the paginated tag-group listing.
+type TemplateTagGroupsResponse struct {
+	Tags       []TemplateTagGroup `json:"tags"`
+	NextCursor *string            `json:"nextCursor"`
+}
+
+// TemplateTagAssignmentsResponse is the paginated assignment listing of one
+// tag.
+type TemplateTagAssignmentsResponse struct {
+	Data       []TemplateTagAssignment `json:"data"`
+	NextCursor *string                 `json:"nextCursor"`
+}
+
+// TemplateTagsCountResponse reports the number of distinct ready tags.
+type TemplateTagsCountResponse struct {
+	Total int `json:"total"`
+}
+
+// TemplateTagExistsResponse answers whether a tag has at least one ready
+// assignment.
+type TemplateTagExistsResponse struct {
+	Exists        bool   `json:"exists"`
+	NormalizedTag string `json:"normalizedTag"`
 }

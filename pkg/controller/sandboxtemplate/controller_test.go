@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,6 +42,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	api "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/utils/fieldindex"
+	kruise "github.com/openkruise/kruise-api/apps/v1alpha1"
 )
 
 func modelFixtures() *api.SandboxTemplate {
@@ -59,8 +62,10 @@ func modelReconciler(t *testing.T, objects ...client.Object) *Reconciler {
 	s := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(s))
 	require.NoError(t, api.AddToScheme(s))
+	require.NoError(t, kruise.AddToScheme(s))
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(objects...).
-		WithStatusSubresource(&api.SandboxTemplate{}, &api.Sandbox{}, &corev1.Pod{}, &api.Checkpoint{}).Build()
+		WithIndex(&api.SandboxTemplate{}, fieldindex.IndexNameForTemplateName, fieldindex.TemplateNameIndexFunc).
+		WithStatusSubresource(&api.SandboxTemplate{}, &api.Sandbox{}, &corev1.Pod{}, &api.Checkpoint{}, &kruise.ImagePullJob{}).Build()
 	return &Reconciler{Client: c, Options: Options{Timeout: time.Minute}, Recorder: record.NewFakeRecorder(64)}
 }
 
@@ -90,19 +95,156 @@ func TestParseExecutionIdentity(t *testing.T) {
 	}
 }
 
+func checkAcceleration(t *testing.T, r *Reconciler, name string, status metav1.ConditionStatus, reason string, wait time.Duration) *api.SandboxTemplate {
+	t.Helper()
+	key := client.ObjectKey{Namespace: "default", Name: name}
+	result, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err, name)
+	v := &api.SandboxTemplate{}
+	require.NoError(t, r.Get(t.Context(), key, v))
+	condition := meta.FindStatusCondition(v.Status.Conditions, api.SandboxTemplateConditionArtifactsAccelerationSucceeded)
+	if reason == "" {
+		require.Nil(t, condition, name)
+		return v
+	}
+	require.Equal(t, api.SandboxTemplatePhaseReady, v.Status.Phase, name)
+	require.Equal(t, wait, result.RequeueAfter, name)
+	require.NotNil(t, condition, name)
+	require.Equal(t, v.Generation, condition.ObservedGeneration, name)
+	require.Equal(t, status, condition.Status, name)
+	require.Equal(t, reason, condition.Reason, name)
+	return v
+}
+
+func TestCommunityTemplateArtifactsAcceleration(t *testing.T) {
+	ctx := t.Context()
+	r := modelReconciler(t)
+	r.Options.ArtifactsAccelerator = imagePullJobAccelerator{client: r.Client}
+	for _, tt := range []struct {
+		name, pool       string
+		enabled, capture bool
+	}{
+		{name: "all-nodes", enabled: true},
+		{name: "selected-nodes", pool: "sandbox", enabled: true},
+		{name: "same-nodes", pool: "sandbox", enabled: true},
+		{name: "opted-out", pool: "unused"},
+		{name: "checkpoint", pool: "unused", enabled: true, capture: true},
+	} {
+		version := modelFixtures()
+		version.Name, version.UID = tt.name, types.UID(tt.name)
+		version.Spec.Template.Spec.Containers[0].Image = "business:v1"
+		if tt.pool != "" {
+			version.Spec.Template.Spec.NodeSelector = map[string]string{"pool": tt.pool}
+		}
+		version.Spec.ArtifactsAcceleration = &api.ArtifactsAccelerationStrategy{Enable: tt.enabled}
+		version.Spec.Checkpoint = &api.CheckpointStrategy{Enable: tt.capture}
+		require.NoError(t, r.Create(ctx, version))
+		if !tt.enabled || tt.capture {
+			checkAcceleration(t, r, tt.name, "", "", 0)
+			continue
+		}
+		current := checkAcceleration(t, r, tt.name, metav1.ConditionFalse, "InProgress", 30*time.Second)
+		again := checkAcceleration(t, r, tt.name, metav1.ConditionFalse, "InProgress", 30*time.Second)
+		require.Equal(t, current.ResourceVersion, again.ResourceVersion)
+	}
+
+	jobs := &kruise.ImagePullJobList{}
+	require.NoError(t, r.List(ctx, jobs, client.InNamespace("default")))
+	var selectors []*kruise.ImagePullJobNodeSelector
+	for _, job := range jobs.Items {
+		selectors = append(selectors, job.Spec.Selector)
+		require.Equal(t, "business:v1", job.Spec.Image)
+		require.Empty(t, job.OwnerReferences)
+		require.Equal(t, ptr.To[int32](3600), job.Spec.CompletionPolicy.TTLSecondsAfterFinished)
+		require.Nil(t, job.Spec.CompletionPolicy.ActiveDeadlineSeconds)
+		job.Status = kruise.ImagePullJobStatus{CompletionTime: ptr.To(metav1.Now()), Desired: 2, Succeeded: 2}
+		if job.Spec.Selector == nil {
+			job.Status.Succeeded, job.Status.Failed = 1, 1
+		}
+		require.NoError(t, r.Status().Update(ctx, &job))
+	}
+	scoped := &kruise.ImagePullJobNodeSelector{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"pool": "sandbox"}}}
+	require.ElementsMatch(t, []*kruise.ImagePullJobNodeSelector{nil, scoped}, selectors)
+	checkAcceleration(t, r, "selected-nodes", metav1.ConditionTrue, "Succeeded", 0)
+	checkAcceleration(t, r, "same-nodes", metav1.ConditionTrue, "Succeeded", 0)
+	events := r.Recorder.(*record.FakeRecorder).Events
+	require.Empty(t, events)
+	for range 2 {
+		checkAcceleration(t, r, "all-nodes", metav1.ConditionFalse, "Failed", 0)
+	}
+	require.Len(t, events, 1)
+	require.Contains(t, <-events, "Warning ArtifactsAccelerationFailed ImagePullJob")
+
+	// Ready re-entry after job expiry retains the recorded result.
+	require.NoError(t, r.DeleteAllOf(ctx, &kruise.ImagePullJob{}, client.InNamespace("default")))
+	checkAcceleration(t, r, "selected-nodes", metav1.ConditionTrue, "Succeeded", 0)
+	require.NoError(t, r.List(ctx, jobs))
+	require.Empty(t, jobs.Items)
+}
+
+func TestAccelerationWithoutResult(t *testing.T) {
+	ctx := t.Context()
+	v := modelFixtures()
+	v.Spec.Template.Spec.Containers[0].Image = "business:v1"
+	v.Spec.ArtifactsAcceleration = &api.ArtifactsAccelerationStrategy{Enable: true}
+	disabled := modelReconciler(t, v)
+	checkAcceleration(t, disabled, v.Name, metav1.ConditionFalse, "Unavailable", 0)
+	require.Len(t, disabled.Recorder.(*record.FakeRecorder).Events, 1)
+
+	r := modelReconciler(t, v)
+	r.Options.ArtifactsAccelerator = imagePullJobAccelerator{client: r.Client}
+	pending := checkAcceleration(t, r, v.Name, metav1.ConditionFalse, "InProgress", 30*time.Second)
+
+	// A completed Job with no matching nodes did not accelerate the template.
+	jobs := &kruise.ImagePullJobList{}
+	require.NoError(t, r.List(ctx, jobs))
+	require.Len(t, jobs.Items, 1)
+	job := &jobs.Items[0]
+	job.Status.CompletionTime = ptr.To(metav1.Now())
+	require.NoError(t, r.Status().Update(ctx, job))
+	failed := checkAcceleration(t, r, v.Name, metav1.ConditionFalse, "Failed", 0)
+	require.Contains(t, meta.FindStatusCondition(failed.Status.Conditions, api.SandboxTemplateConditionArtifactsAccelerationSucceeded).Message, job.Name)
+
+	// A worker event can arrive before the Job is visible in the cache.
+	lagging := modelReconciler(t, pending)
+	lagging.Options.ArtifactsAccelerator = imagePullJobAccelerator{client: lagging.Client}
+	current := checkAcceleration(t, lagging, v.Name, metav1.ConditionFalse, "InProgress", 30*time.Second)
+	condition := meta.FindStatusCondition(current.Status.Conditions, api.SandboxTemplateConditionArtifactsAccelerationSucceeded)
+	events := lagging.Recorder.(*record.FakeRecorder).Events
+	require.Empty(t, events)
+	condition.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Minute))
+	require.NoError(t, lagging.Status().Update(ctx, current))
+	checkAcceleration(t, lagging, v.Name, metav1.ConditionFalse, "Unavailable", 0)
+	require.Len(t, events, 1)
+}
+
 func TestStaticReadyReleasesBuildSandbox(t *testing.T) {
 	version := modelFixtures()
 	version.Spec.Template.Spec.Containers[0].Image = "test/image"
-	box := &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: version.Name, Namespace: version.Namespace, UID: "box-uid", OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "SandboxTemplate", Name: version.Name, UID: version.UID, Controller: ptr.To(true)}}}}
+	box := buildSandboxFor(version)
+	box.UID = "box-uid"
+	version.Spec.ArtifactsAcceleration = &api.ArtifactsAccelerationStrategy{Enable: true}
+	ctx := t.Context()
 	r := modelReconciler(t, version, box)
-	_, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)})
-	require.NoError(t, err)
-	current := &api.SandboxTemplate{}
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
-	require.Equal(t, api.SandboxTemplatePhaseReady, current.Status.Phase)
-	// The Ready write chains the cleanup of the sandbox materialized
-	// during the Draft phase into the same reconcile.
-	require.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(box), &api.Sandbox{})))
+	writer := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			require.IsType(t, &kruise.ImagePullJob{}, obj)
+			current := &api.SandboxTemplate{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(version), current))
+			require.Equal(t, api.SandboxTemplatePhaseReady, current.Status.Phase)
+			return apierrors.NewForbidden(kruise.Resource("imagepulljobs"), "test", errors.New("private admission detail"))
+		},
+	})
+	r.Options.ArtifactsAccelerator = imagePullJobAccelerator{client: writer}
+	current := checkAcceleration(t, r, version.Name, metav1.ConditionFalse, "SubmissionFailed", 0)
+	message := meta.FindStatusCondition(current.Status.Conditions, api.SandboxTemplateConditionArtifactsAccelerationSucceeded).Message
+	require.Contains(t, message, "controller logs")
+	require.NotContains(t, message, "private")
+	events := r.Recorder.(*record.FakeRecorder).Events
+	require.Len(t, events, 1)
+	require.Equal(t, "Warning ArtifactsAccelerationFailed "+message, <-events)
+	// Submission failure must not delay cleanup of the Draft's worker.
+	require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(box), &api.Sandbox{})))
 }
 
 func TestVersionPhases(t *testing.T) {
@@ -155,7 +297,7 @@ func TestVersionPhases(t *testing.T) {
 			v.Spec.Checkpoint = &api.CheckpointStrategy{Enable: true}
 		}},
 		{name: "unmanaged template untouched", mutate: func(v *api.SandboxTemplate) { v.Labels = nil }},
-		{name: "empty logical name blocks processing", mutate: func(v *api.SandboxTemplate) { v.Labels[api.LabelTemplateName] = "" }},
+		{name: "empty template name blocks processing", mutate: func(v *api.SandboxTemplate) { v.Labels[api.LabelTemplateName] = "" }},
 		{name: "unrelated label does not manage template", mutate: func(v *api.SandboxTemplate) { v.Labels = map[string]string{"editor": "metadata"} }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -212,7 +354,7 @@ func TestVersionPhases(t *testing.T) {
 	}
 }
 
-func TestLogicalNameRetainsIndependentVersions(t *testing.T) {
+func TestTemplateNameRetainsIndependentVersions(t *testing.T) {
 	for _, count := range []int{0, 2, 5000} {
 		t.Run(strconv.Itoa(count), func(t *testing.T) {
 			first := modelFixtures()
@@ -249,6 +391,68 @@ func TestLogicalNameRetainsIndependentVersions(t *testing.T) {
 				} else {
 					require.Equal(t, original.Status, current.Status)
 				}
+			}
+		})
+	}
+}
+
+func TestSupersededDraftCleanup(t *testing.T) {
+	withPlaceholderImage(t)
+	for _, submitted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("submitted-before-first-reconcile=%t", submitted), func(t *testing.T) {
+			ctx := t.Context()
+			newest := modelFixtures()
+			older := func(name string) *api.SandboxTemplate {
+				v := newest.DeepCopy()
+				v.Name, v.UID = name, types.UID(name)
+				v.CreationTimestamp = metav1.NewTime(newest.CreationTimestamp.Add(-time.Second))
+				return v
+			}
+			draft, pending, initializing := older("draft"), older("pending"), older("initializing")
+			pending.Status.Phase = api.SandboxTemplatePhasePending
+			initializing.Status.Phase = api.SandboxTemplatePhaseInitializing
+			accepted, building, ready, failed := older("accepted"), older("building"), older("ready"), older("failed")
+			accepted.Spec.Template.Spec.Containers[0].Image = "test/image"
+			building.Status.Phase = api.SandboxTemplatePhaseBuilding
+			ready.Status.Phase = api.SandboxTemplatePhaseReady
+			failed.Status.Phase = api.SandboxTemplatePhaseFailed
+			tie, other, foreign := older("tie"), older("other"), older("foreign")
+			tie.CreationTimestamp = newest.CreationTimestamp
+			other.Labels[api.LabelTemplateName] = "another"
+			foreign.Namespace = "another"
+			if submitted {
+				newest.Spec.Template.Spec.Containers[0].Image = "test/image"
+			}
+			r := modelReconciler(t, newest, draft, pending, initializing, accepted, building, ready, failed, tie, other, foreign)
+			_, err := r.ReconcileVersion(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(newest)})
+			require.NoError(t, err)
+			events := r.Recorder.(*record.FakeRecorder).Events
+			require.Empty(t, events, "the newer version must not delete its siblings")
+
+			q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+			defer q.ShutDown()
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(newest), newest))
+			r.enqueueOlderDrafts(ctx, event.CreateEvent{Object: newest, IsInInitialList: true}, q)
+			require.Zero(t, q.Len())
+			r.enqueueOlderDrafts(ctx, event.CreateEvent{Object: newest}, q)
+			require.Equal(t, 3, q.Len())
+			for q.Len() > 0 {
+				req, _ := q.Get()
+				_, err := r.ReconcileVersion(ctx, req)
+				q.Done(req)
+				require.NoError(t, err)
+			}
+			require.Len(t, events, 3)
+			for _, v := range []*api.SandboxTemplate{draft, pending, initializing} {
+				key := client.ObjectKeyFromObject(v)
+				require.True(t, apierrors.IsNotFound(r.Get(ctx, key, &api.SandboxTemplate{})), v.Name)
+				require.True(t, apierrors.IsNotFound(r.Get(ctx, key, &api.Sandbox{})), "superseded draft %s recreated its worker", v.Name)
+				require.Contains(t, <-events, "Normal DraftSuperseded")
+			}
+			for _, v := range []*api.SandboxTemplate{newest, accepted, building, ready, failed, tie, other, foreign} {
+				current := &api.SandboxTemplate{}
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(v), current), v.Name)
+				require.Nil(t, current.DeletionTimestamp, v.Name)
 			}
 		})
 	}
@@ -294,13 +498,32 @@ func TestDraftExpiryIsolatedFromSibling(t *testing.T) {
 	require.Nil(t, currentSiblingCheckpoint.DeletionTimestamp)
 }
 
-func TestSubmissionWinningExpiryKeepsBuildSandbox(t *testing.T) {
+func TestSubmissionWinningDraftDeletionKeepsBuildSandbox(t *testing.T) {
+	t.Run("expiry", func(t *testing.T) { checkSubmissionWinsDraftDeletion(t, false) })
+	t.Run("supersession", func(t *testing.T) { checkSubmissionWinsDraftDeletion(t, true) })
+}
+
+func checkSubmissionWinsDraftDeletion(t *testing.T, superseded bool) {
 	version := modelFixtures()
-	version.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
-	box := &api.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: version.Name, Namespace: version.Namespace, UID: "box-uid", OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "SandboxTemplate", Name: version.Name, UID: version.UID, Controller: ptr.To(true)}}}}
-	r := modelReconciler(t, version, box)
+	box := buildSandboxFor(version)
+	box.UID = "box-uid"
+	objects := []client.Object{version, box}
+	if superseded {
+		newer := modelFixtures()
+		newer.Name, newer.UID = "newer", "newer-uid"
+		version.CreationTimestamp = metav1.NewTime(newer.CreationTimestamp.Add(-time.Second))
+		objects = append(objects, newer)
+	} else {
+		version.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	}
+	r := modelReconciler(t, objects...)
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 		if _, ok := obj.(*api.SandboxTemplate); ok {
+			require.Equal(t, version.Name, obj.GetName())
+			pre := (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions
+			require.NotNil(t, pre)
+			require.Equal(t, &version.UID, pre.UID)
+			require.Equal(t, ptr.To(obj.GetResourceVersion()), pre.ResourceVersion)
 			current := &api.SandboxTemplate{}
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), current))
 			current.Spec.Template.Spec.Containers[0].Image = "test/image"
@@ -308,15 +531,22 @@ func TestSubmissionWinningExpiryKeepsBuildSandbox(t *testing.T) {
 		}
 		return c.Delete(ctx, obj, opts...)
 	}})
-	_, err := r.ReconcileVersion(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)})
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(version)}
+	_, err := r.ReconcileVersion(t.Context(), req)
 	require.True(t, apierrors.IsConflict(err), "%v", err)
 	current := &api.SandboxTemplate{}
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(version), current))
 	require.Nil(t, current.DeletionTimestamp)
 	require.NotEmpty(t, current.Spec.Template.Spec.Containers[0].Image)
-	currentBox := &api.Sandbox{}
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(box), currentBox))
-	require.Nil(t, currentBox.DeletionTimestamp)
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, box))
+	require.Nil(t, box.DeletionTimestamp)
+	if superseded {
+		require.Empty(t, r.Recorder.(*record.FakeRecorder).Events, "a rejected delete must not report supersession")
+		_, err = r.ReconcileVersion(t.Context(), req)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(t.Context(), req.NamespacedName, current))
+		require.Nil(t, current.DeletionTimestamp)
+	}
 }
 
 func TestDeletingVersionIgnoresRestoredSandboxReferences(t *testing.T) {
