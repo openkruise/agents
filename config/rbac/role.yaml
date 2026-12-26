@@ -62,11 +62,13 @@ rules:
   - agents.kruise.io
   resources:
   - checkpoints
+  - sandboxtemplates
   verbs:
   - create
   - delete
   - get
   - list
+  - patch
   - watch
 - apiGroups:
   - agents.kruise.io
@@ -115,17 +117,6 @@ rules:
   resources:
   - sandboxclaims
   verbs:
-  - delete
-  - get
-  - list
-  - patch
-  - watch
-- apiGroups:
-  - agents.kruise.io
-  resources:
-  - sandboxtemplates
-  verbs:
-  - create
   - delete
   - get
   - list
@@ -187,6 +178,12 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - node.k8s.io
+  resources:
+  - runtimeclasses
+  verbs:
+  - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
