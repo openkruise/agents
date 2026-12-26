@@ -19,6 +19,7 @@ package job
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -49,7 +50,8 @@ func MakeJobName(commitName string) string {
 	const maxPrefix = 50
 	name := commitName
 	if len(name) > maxPrefix {
-		name = name[:maxPrefix]
+		// A trailing dot would produce ".-", which is not a valid object name.
+		name = strings.TrimSuffix(name[:maxPrefix], ".")
 	}
 	return fmt.Sprintf("commit-%s-", name)
 }

@@ -20,6 +20,9 @@ const (
 	// AnnotationModeKey is the annotation key for commit mode selection.
 	AnnotationModeKey = "agents.kruise.io/commit-mode"
 
+	// LabelCommitName is the Commit name, written only when it fits the
+	// 63-character label-value limit. Select by LabelCommitUID instead, which is
+	// always present.
 	LabelCommitName = "agents.kruise.io/commit-name"
 	LabelCommitUID  = "agents.kruise.io/commit-uid"
 

@@ -35,6 +35,8 @@ func TestMakeJobName(t *testing.T) {
 		{"my-snapshot", "commit-my-snapshot-"},
 		{"", "commit--"},
 		{strings.Repeat("a", 100), "commit-" + strings.Repeat("a", 50) + "-"},
+		// A cut right after a dot must not leave ".-", which is not a valid name.
+		{strings.Repeat("a", 49) + ".snapshot", "commit-" + strings.Repeat("a", 49) + "-"},
 	}
 	for _, c := range cases {
 		if got := MakeJobName(c.name); got != c.expected {
