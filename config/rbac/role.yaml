@@ -62,11 +62,13 @@ rules:
   - agents.kruise.io
   resources:
   - checkpoints
+  - sandboxtemplates
   verbs:
   - create
   - delete
   - get
   - list
+  - patch
   - watch
 - apiGroups:
   - agents.kruise.io
@@ -115,17 +117,6 @@ rules:
   resources:
   - sandboxclaims
   verbs:
-  - delete
-  - get
-  - list
-  - patch
-  - watch
-- apiGroups:
-  - agents.kruise.io
-  resources:
-  - sandboxtemplates
-  verbs:
-  - create
   - delete
   - get
   - list

@@ -27,6 +27,18 @@ const (
 	AnnotationInitRuntimeRequest = InternalPrefix + "init-runtime-request"
 	// AnnotationCheckpointName records the source Checkpoint name on the Sandbox for its initial creation.
 	AnnotationCheckpointName = InternalPrefix + "checkpoint-name"
+	// AnnotationCheckpointRestorePod records, on a shared-storage Checkpoint, the
+	// name of the Pod restored from it. The Sandbox controller writes it before
+	// creating that Pod and deletes it once the Pod is gone; the node daemon keeps
+	// the artifacts while it is set.
+	//
+	// It is not a finalizer: CheckpointFinalizer is the only finalizer on a
+	// Checkpoint and only the daemon removes it. Deleting this annotation
+	// authorises artifact reclamation, so it is a safety-critical claim rather than
+	// descriptive metadata. It deliberately does not take part in the
+	// Sandbox-to-Checkpoint annotation propagation: a copied claim would keep
+	// artifacts alive for a Pod that never restored from this checkpoint.
+	AnnotationCheckpointRestorePod = InternalPrefix + "checkpoint-restore-pod"
 	// AnnotationSandboxID records the referenced Sandbox ID on associated resources,
 	// such as Checkpoints and TrafficPolicies; LabelSandboxID is the authoritative
 	// identity for the Sandbox itself.
