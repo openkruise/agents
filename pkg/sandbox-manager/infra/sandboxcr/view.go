@@ -62,6 +62,7 @@ func (s *Sandbox) Describe() infra.SandboxInfo {
 		ClaimTime:       claimedAt,
 		Metadata:        metadata,
 		PausedRetention: s.Annotations[agentsv1alpha1.AnnotationReservePausedSandboxDuration],
+		Lifecycle:       s.observeLifecycle(),
 		OpenKruise: &infra.OpenKruiseSandboxInfo{
 			ReturnSandboxIP: s.Annotations[agentsv1alpha1.AnnotationReturnSandboxIP] == agentsv1alpha1.True,
 			ClaimMethod:     s.Labels[agentsv1alpha1.LabelSandboxClaimMethod],

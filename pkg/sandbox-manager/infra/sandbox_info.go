@@ -51,6 +51,8 @@ type SandboxInfo struct {
 	// PausedRetention is the raw persisted setting, such as "30m" or "forever".
 	// An empty value means the setting is unset.
 	PausedRetention string
+	// Lifecycle contains the effective retention and lifecycle policy.
+	Lifecycle LifecycleObservation
 	// OpenKruise contains backend-specific results and is nil for other backends.
 	OpenKruise *OpenKruiseSandboxInfo
 }

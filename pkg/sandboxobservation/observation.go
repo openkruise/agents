@@ -23,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/lifecycle/policy"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 )
 
@@ -45,61 +46,56 @@ func RequiresTrafficAuth(sbx *agentsv1alpha1.Sandbox) bool {
 	return sbx.GetAnnotations()[AnnotationEnableJWTAuth] == agentsv1alpha1.True
 }
 
-const (
-	sandboxStateReasonResourceDeleted = "ResourceDeleted"
-	// ReasonShutdownTimeReached is shared with lifecycle transition checks.
-	ReasonShutdownTimeReached             = "ShutdownTimeReached"
-	sandboxStateReasonResourcePending     = "ResourcePending"
-	sandboxStateReasonResourceSucceeded   = "ResourceSucceeded"
-	sandboxStateReasonResourceFailed      = "ResourceFailed"
-	sandboxStateReasonResourceTerminating = "ResourceTerminating"
-	sandboxStateReasonSbsReady            = "ResourceControlledBySbsAndReady"
-	sandboxStateReasonSbsNotReady         = "ResourceControlledBySbsButNotReady"
-	sandboxStateReasonClaimedAndPaused    = "RunningResourceClaimedAndPaused"
-	sandboxStateReasonClaimedAndReady     = "RunningResourceClaimedAndReady"
-	sandboxStateReasonClaimedButNotReady  = "RunningResourceClaimedButNotReady"
-	sandboxStateReasonNotRunningClaimed   = "NotRunningResourceClaimed"
-)
+// ExpirationReason reports which effective deletion deadline has been reached.
+func ExpirationReason(sbx *agentsv1alpha1.Sandbox, now time.Time) string {
+	// The controller reports invalid policy data and still honors an independent
+	// shutdown deadline. An invalid pause policy cannot expire an object.
+	deadline, reason, _ := policy.DeletionDeadline(sbx)
+	if !deadline.IsZero() && !deadline.After(now) {
+		return reason
+	}
+	return ""
+}
 
 // LifecycleState maps a native observation to a lifecycle state and diagnostic reason.
 func LifecycleState(sbx *agentsv1alpha1.Sandbox, now time.Time) (state string, reason string) {
 	if sbx.DeletionTimestamp != nil {
-		return sandboxstate.Dead, sandboxStateReasonResourceDeleted
+		return sandboxstate.Dead, sandboxstate.ReasonResourceDeleted
 	}
-	if sbx.Spec.ShutdownTime != nil && now.After(sbx.Spec.ShutdownTime.Time) {
-		return sandboxstate.Expired, ReasonShutdownTimeReached
+	if reason := ExpirationReason(sbx, now); reason != "" {
+		return sandboxstate.Expired, reason
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxPending {
-		return sandboxstate.Creating, sandboxStateReasonResourcePending
+		return sandboxstate.Creating, sandboxstate.ReasonResourcePending
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxSucceeded {
-		return sandboxstate.Dead, sandboxStateReasonResourceSucceeded
+		return sandboxstate.Dead, sandboxstate.ReasonResourceSucceeded
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxFailed {
-		return sandboxstate.Dead, sandboxStateReasonResourceFailed
+		return sandboxstate.Dead, sandboxstate.ReasonResourceFailed
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxTerminating {
-		return sandboxstate.Dead, sandboxStateReasonResourceTerminating
+		return sandboxstate.Dead, sandboxstate.ReasonResourceTerminating
 	}
 
 	sandboxReady := Ready(sbx)
 	if ControlledBySandboxSet(sbx) {
 		if sandboxReady {
-			return sandboxstate.Available, sandboxStateReasonSbsReady
+			return sandboxstate.Available, sandboxstate.ReasonResourceControlledBySbsAndReady
 		}
-		return sandboxstate.Creating, sandboxStateReasonSbsNotReady
+		return sandboxstate.Creating, sandboxstate.ReasonResourceControlledBySbsButNotReady
 	}
 	if sbx.Status.Phase != agentsv1alpha1.SandboxRunning {
 		// Paused and Resuming phases are both treated as paused state
-		return sandboxstate.Paused, sandboxStateReasonNotRunningClaimed
+		return sandboxstate.Paused, sandboxstate.ReasonNotRunningResourceClaimed
 	}
 	if sbx.Spec.Paused {
-		return sandboxstate.Paused, sandboxStateReasonClaimedAndPaused
+		return sandboxstate.Paused, sandboxstate.ReasonRunningResourceClaimedAndPaused
 	}
 	if sandboxReady {
-		return sandboxstate.Running, sandboxStateReasonClaimedAndReady
+		return sandboxstate.Running, sandboxstate.ReasonRunningResourceClaimedAndReady
 	}
-	return sandboxstate.Provisioning, sandboxStateReasonClaimedButNotReady
+	return sandboxstate.Provisioning, sandboxstate.ReasonRunningResourceClaimedButNotReady
 }
 
 // Condition finds the first condition with the given type in a Sandbox status.

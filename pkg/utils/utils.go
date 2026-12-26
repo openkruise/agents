@@ -237,11 +237,7 @@ func SetNowFuncForTesting(fn func() time.Time) func() {
 	return func() { nowFunc = prev }
 }
 
-// GetSandboxState maps one Sandbox observation to the neutral lifecycle state
-// and the backend diagnostic reason that produced it. The mapping from CR
-// phases, conditions and reasons to the neutral vocabulary stays here; callers
-// classify on the state only.
-// NOTE: the reason is unique and hard-coded, so we can easily search the conditions of some reason when debugging.
+// GetSandboxState reports the observed lifecycle state and its diagnostic reason.
 func GetSandboxState(sbx *agentsv1alpha1.Sandbox) (state string, reason string) {
 	return sandboxobservation.LifecycleState(sbx, nowFunc())
 }
@@ -269,12 +265,9 @@ func IsLiveForQuota(sbx *agentsv1alpha1.Sandbox) bool {
 // pauseResumeConflict reports lifecycle conditions that rule out either transition.
 func pauseResumeConflict(sbx *agentsv1alpha1.Sandbox) string {
 	if sbx.DeletionTimestamp != nil {
-		return "SandboxIsTerminating"
+		return sandboxstate.ReasonSandboxIsTerminating
 	}
-	if sbx.Spec.ShutdownTime != nil && nowFunc().After(sbx.Spec.ShutdownTime.Time) {
-		return sandboxobservation.ReasonShutdownTimeReached
-	}
-	return ""
+	return sandboxobservation.ExpirationReason(sbx, nowFunc())
 }
 
 // IsSandboxPausable returns true when the pausing operation will not cause any conflict.
@@ -286,21 +279,21 @@ func IsSandboxPausable(sbx *agentsv1alpha1.Sandbox) (bool, string) {
 		state, _ := GetSandboxState(sbx)
 		switch state {
 		case sandboxstate.Available, sandboxstate.Creating:
-			return false, "SandboxStateNotAllowed"
+			return false, sandboxstate.ReasonSandboxStateNotAllowed
 		}
 	}
 	switch sbx.Status.Phase {
 	case agentsv1alpha1.SandboxPaused:
-		return true, "SandboxIsPaused"
+		return true, sandboxstate.ReasonSandboxIsPaused
 	case agentsv1alpha1.SandboxRunning:
 		if sandboxobservation.Ready(sbx) {
-			return true, "SandboxIsRunningAndReady"
+			return true, sandboxstate.ReasonSandboxIsRunningAndReady
 		}
 		// Running-but-not-ready claimed sandboxes are reported as provisioning by
 		// GetSandboxState; pause only accepts a ready instance.
-		return false, "SandboxIsRunningButNotReady"
+		return false, sandboxstate.ReasonSandboxIsRunningButNotReady
 	default:
-		return false, "SandboxPhaseNotAllowed"
+		return false, sandboxstate.ReasonSandboxPhaseNotAllowed
 	}
 }
 
@@ -313,22 +306,22 @@ func IsSandboxResumable(sbx *agentsv1alpha1.Sandbox) (bool, string) {
 	switch sbx.Status.Phase {
 	case agentsv1alpha1.SandboxRunning:
 		if sbx.Spec.Paused {
-			return false, "SandboxIsPausing"
+			return false, sandboxstate.ReasonSandboxIsPausing
 		}
-		return true, "SandboxIsRunning"
+		return true, sandboxstate.ReasonSandboxIsRunning
 	case agentsv1alpha1.SandboxResuming:
-		return true, "SandboxIsResuming"
+		return true, sandboxstate.ReasonSandboxIsResuming
 	default:
 	}
 	if sbx.Status.Phase == agentsv1alpha1.SandboxPaused {
 		pauseCond := sandboxobservation.Condition(&sbx.Status, string(agentsv1alpha1.SandboxConditionPaused))
 		paused := pauseCond != nil && pauseCond.Status == metav1.ConditionTrue
 		if paused {
-			return true, "SandboxIsPaused"
+			return true, sandboxstate.ReasonSandboxIsPaused
 		}
-		return false, "SandboxIsPausing"
+		return false, sandboxstate.ReasonSandboxIsPausing
 	}
-	return false, "SandboxPhaseNotAllowed"
+	return false, sandboxstate.ReasonSandboxPhaseNotAllowed
 }
 
 // WakeOnIngressTrafficPauseTimeout returns the auto-pause timeout to re-arm
