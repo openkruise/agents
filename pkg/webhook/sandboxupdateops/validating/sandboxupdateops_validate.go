@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"regexp"
+	"strconv"
 	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -82,15 +84,7 @@ func (h *SandboxUpdateOpsValidatingHandler) handleCreate(ctx context.Context, ob
 		}
 	}
 
-	// 2. Validate MaxUnavailable if specified
-	if obj.Spec.UpdateStrategy.MaxUnavailable != nil {
-		if _, err := intstrutil.GetScaledValueFromIntOrPercent(
-			intstrutil.ValueOrDefault(obj.Spec.UpdateStrategy.MaxUnavailable, intstrutil.FromInt(0)), 100, true); err != nil {
-			errList = append(errList, field.Invalid(specPath.Child("updateStrategy", "maxUnavailable"), obj.Spec.UpdateStrategy.MaxUnavailable, "maxUnavailable is invalid"))
-		}
-	}
-
-	// 3. Validate Lifecycle configuration
+	// 2. Validate Lifecycle configuration
 	if obj.Spec.Lifecycle != nil {
 		lifecyclePath := specPath.Child("lifecycle")
 		if obj.Spec.Lifecycle.PrePause != nil && obj.Spec.Lifecycle.PrePause.Exec == nil {
@@ -107,11 +101,11 @@ func (h *SandboxUpdateOpsValidatingHandler) handleCreate(ctx context.Context, ob
 		}
 	}
 
-	// 4. Validate the update strategy: installer presence and the
+	// 3. Validate the update strategy: maxUnavailable, installer presence, and the
 	// no-image-change rule for strategies that preserve the writable layer.
 	errList = append(errList, h.validateUpdateStrategy(obj, specPath)...)
 
-	// 5. Check for active (non-terminal) SandboxUpdateOps in the same namespace
+	// 4. Check for active (non-terminal) SandboxUpdateOps in the same namespace
 	opsList := &agentsv1alpha1.SandboxUpdateOpsList{}
 	if err := h.Client.List(ctx, opsList, client.InNamespace(obj.Namespace)); err != nil {
 		return admission.Errored(http.StatusInternalServerError, err)
@@ -134,11 +128,17 @@ func (h *SandboxUpdateOpsValidatingHandler) handleCreate(ctx context.Context, ob
 	return admission.Allowed("")
 }
 
-// validateUpdateStrategy validates the installer configuration and strategy-specific patch restrictions.
+// maxUnavailablePercentPattern matches unsigned integer percentage strings such as "50%".
+// Leading signs, decimals, and whitespace are rejected so values stay within [0%, 100%].
+var maxUnavailablePercentPattern = regexp.MustCompile(`^([0-9]+)%$`)
+
+// validateUpdateStrategy validates maxUnavailable, installer configuration, and strategy-specific patch restrictions.
 func (h *SandboxUpdateOpsValidatingHandler) validateUpdateStrategy(obj *agentsv1alpha1.SandboxUpdateOps, specPath *field.Path) field.ErrorList {
 	var errList field.ErrorList
 	strategy := obj.Spec.UpdateStrategy
 	strategyPath := specPath.Child("updateStrategy")
+
+	errList = append(errList, validateMaxUnavailable(strategy.MaxUnavailable, strategyPath.Child("maxUnavailable"))...)
 
 	if strategy.PatchVersion != "" {
 		for _, msg := range validation.IsValidLabelValue(strategy.PatchVersion) {
@@ -170,6 +170,36 @@ func (h *SandboxUpdateOpsValidatingHandler) validateUpdateStrategy(obj *agentsv1
 		}
 	}
 
+	return errList
+}
+
+// validateMaxUnavailable ensures maxUnavailable is a non-negative integer or a
+// percentage within [0%, 100%]. Zero remains valid for compatibility with
+// controller fallback semantics in calculateMaxUnavailable.
+func validateMaxUnavailable(v *intstrutil.IntOrString, fldPath *field.Path) field.ErrorList {
+	if v == nil {
+		return nil
+	}
+	var errList field.ErrorList
+	switch v.Type {
+	case intstrutil.Int:
+		if v.IntVal < 0 {
+			errList = append(errList, field.Invalid(fldPath, v.IntVal, "maxUnavailable is invalid: must be >= 0"))
+		}
+	case intstrutil.String:
+		matches := maxUnavailablePercentPattern.FindStringSubmatch(v.StrVal)
+		if matches == nil {
+			errList = append(errList, field.Invalid(fldPath, v.StrVal,
+				`maxUnavailable is invalid: must be a percentage in the form "<number>%" (e.g. "20%")`))
+			return errList
+		}
+		percent, err := strconv.Atoi(matches[1])
+		if err != nil || percent > 100 {
+			errList = append(errList, field.Invalid(fldPath, v.StrVal, "maxUnavailable is invalid: percentage must be within [0%, 100%]"))
+		}
+	default:
+		errList = append(errList, field.Invalid(fldPath, v, "maxUnavailable is invalid: unsupported IntOrString type"))
+	}
 	return errList
 }
 
