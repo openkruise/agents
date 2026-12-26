@@ -307,6 +307,19 @@ func (r *NewSandboxRequest) parseExtensionResources() error {
 }
 
 func (r *NewSandboxRequest) parseExtensionCSIMount() error {
+	// The multi mount config and the single mount keys both set the full mount
+	// list, so a request with both would silently lose one of them.
+	_, multiExists := r.Metadata[ExtensionKeyClaimWithCSIMount_MountConfig]
+	_, volumeNameExists := r.Metadata[ExtensionKeyClaimWithCSIMount_VolumeName]
+	_, mountPointExists := r.Metadata[ExtensionKeyClaimWithCSIMount_MountPoint]
+	_, subPathExists := r.Metadata[ExtensionKeyClaimWithCSIMount_SubPath]
+	if multiExists && (volumeNameExists || mountPointExists || subPathExists) {
+		return fmt.Errorf("%s is mutually exclusive with %s, %s and %s",
+			ExtensionKeyClaimWithCSIMount_MountConfig,
+			ExtensionKeyClaimWithCSIMount_VolumeName,
+			ExtensionKeyClaimWithCSIMount_MountPoint,
+			ExtensionKeyClaimWithCSIMount_SubPath)
+	}
 	// parse multi csi mount config
 	if err := r.parseExtensionForMultiCSIMount(); err != nil {
 		return err
