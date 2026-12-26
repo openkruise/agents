@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -162,41 +163,101 @@ func RunCommandWithRuntime(ctx context.Context, args RunCmdFuncArgs, rtOpts ...O
 func (p *processAPI) Run(ctx context.Context, req RunCommandRequest) (RunCommandResult, error) {
 	sbx, processConfig, timeout := p.r.sbx, req.ProcessConfig, req.Timeout
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(sbx)).V(logs.DebugLogLevel)
-	// The process RPC shares the transport decision with every other capability
-	// group; runtimeGRPCHTTPClient stays the plaintext client so the existing
-	// test seam keeps working.
-	base, httpClient, err := p.r.resolveTransport(sbx, runtimeGRPCHTTPClient)
-	if err != nil {
-		return RunCommandResult{}, err
+	// A TLS-config construction failure is permanent: report it before refresh
+	// or retry so a broken certificate bundle cannot be mistaken for a transient
+	// runtime startup condition.
+	if p.r.tlsEnabled && p.r.tlsConfigErr != nil {
+		return RunCommandResult{}, fmt.Errorf("invalid runtime TLS configuration: %w", p.r.tlsConfigErr)
 	}
-	client := processconnect.NewProcessClient(
-		httpClient,
-		base,
-		connect.WithGRPC(),
-	)
-
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	clientContext, callInfo := connect.NewClientContext(ctxWithTimeout)
-	callInfo.RequestHeader().Set(accessTokenHeader, sandboxobservation.AccessToken(sbx))
-	// The Basic user credential is caller-supplied: it is sent only when
-	// req.AuthUser expresses a user identity for the runtime to resolve.
-	if req.AuthUser != "" {
-		callInfo.RequestHeader().Set("Authorization", basicAuthHeader(req.AuthUser))
-	}
-	if req.ProcessTimeout > 0 {
-		callInfo.RequestHeader().Set("Connect-Timeout-Ms", strconv.FormatInt(req.ProcessTimeout.Milliseconds(), 10))
-	}
+	// The process RPC shares the transport decision with every other capability
+	// group; runtimeGRPCHTTPClient stays the plaintext client so the existing
+	// test seam keeps working. Endpoint preparation is retried against refreshed
+	// sandbox snapshots until the overall call timeout expires. The process Start
+	// RPC is never replayed: it has no idempotency key, so even a transport error
+	// can mean the remote process already exists.
+	var (
+		firstEvent *process.ProcessEvent
+		stream     *connect.ServerStreamForClient[process.StartResponse]
+		attempt    int
+		lastErr    error
+	)
+	shouldRetry := retriableProcessPreparationError(ctxWithTimeout)
+	err := wait.ExponentialBackoffWithContext(ctxWithTimeout, p.r.backoff, func(attemptCtx context.Context) (bool, error) {
+		attempt++
+		if p.r.refreshFn != nil {
+			updated, err := p.r.refreshFn(attemptCtx)
+			if err != nil {
+				err = fmt.Errorf("failed to refresh sandbox before starting runtime process: %w", err)
+				if shouldRetry(err) {
+					lastErr = err
+					return false, nil
+				}
+				return false, err
+			}
+			if updated != nil {
+				sbx = updated
+			}
+		}
 
-	startReq := connect.NewRequest(&process.StartRequest{
-		Process: processConfig,
-		Tag:     nil,
-		Pty:     nil,
-		Stdin:   nil,
+		base, httpClient, err := p.r.resolveTransport(sbx, runtimeGRPCHTTPClient)
+		if err != nil {
+			if p.r.refreshFn != nil && shouldRetry(err) {
+				lastErr = err
+				return false, nil
+			}
+			return false, err
+		}
+		client := processconnect.NewProcessClient(httpClient, base, connect.WithGRPC())
+
+		clientContext, callInfo := connect.NewClientContext(attemptCtx)
+		callInfo.RequestHeader().Set(accessTokenHeader, sandboxobservation.AccessToken(sbx))
+		// The Basic user credential is caller-supplied: it is sent only when
+		// req.AuthUser expresses a user identity for the runtime to resolve.
+		if req.AuthUser != "" {
+			callInfo.RequestHeader().Set("Authorization", basicAuthHeader(req.AuthUser))
+		}
+		if req.ProcessTimeout > 0 {
+			callInfo.RequestHeader().Set("Connect-Timeout-Ms", strconv.FormatInt(req.ProcessTimeout.Milliseconds(), 10))
+		}
+
+		startReq := connect.NewRequest(&process.StartRequest{
+			Process: processConfig,
+			Tag:     nil,
+			Pty:     nil,
+			Stdin:   nil,
+		})
+		streamCandidate, err := client.Start(clientContext, startReq)
+		if err != nil {
+			log.Info("runtime process start attempt failed",
+				append(p.r.transportLogValues(sbx), "attempt", attempt, "err", err.Error())...)
+			return false, err
+		}
+		if !streamCandidate.Receive() {
+			err = streamCandidate.Err()
+			if err != nil {
+				log.Info("runtime process start attempt failed",
+					append(p.r.transportLogValues(sbx), "attempt", attempt, "err", err.Error())...)
+				if closeErr := streamCandidate.Close(); closeErr != nil {
+					log.Error(closeErr, "failed to close stream after start failure")
+				}
+				return false, err
+			}
+		} else {
+			firstEvent = streamCandidate.Msg().Event
+		}
+		stream = streamCandidate
+		return true, nil
 	})
-	stream, err := client.Start(clientContext, startReq)
+	if errors.Is(err, wait.ErrWaitTimeout) && lastErr != nil {
+		err = lastErr
+	}
 	if err != nil {
 		return RunCommandResult{}, err
+	}
+	if stream == nil {
+		return RunCommandResult{}, fmt.Errorf("runtime process start returned no stream")
 	}
 	defer func() {
 		if err := stream.Close(); err != nil {
@@ -210,30 +271,9 @@ func (p *processAPI) Run(ctx context.Context, req RunCommandRequest) (RunCommand
 	capturedBytes := 0
 	start := time.Now()
 	log.Info("receiving messages", "timeout", timeout, "processTimeout", req.ProcessTimeout)
+	applyProcessEvent(&result, firstEvent, req.OutputOptions, &capturedBytes)
 	for stream.Receive() {
-		event := stream.Msg().Event
-		switch evt := event.Event.(type) {
-		case *process.ProcessEvent_Start:
-			pid := evt.Start.Pid
-			result.PID = pid
-		case *process.ProcessEvent_Data:
-			switch data := evt.Data.Output.(type) {
-			case *process.ProcessEvent_DataEvent_Stdout:
-				captureProcessOutput(&result.Stdout, data.Stdout, req.OutputOptions, &capturedBytes)
-			case *process.ProcessEvent_DataEvent_Stderr:
-				captureProcessOutput(&result.Stderr, data.Stderr, req.OutputOptions, &capturedBytes)
-			}
-
-		case *process.ProcessEvent_End:
-			result.ExitCode = evt.End.ExitCode
-			result.Exited = evt.End.Exited
-			if evt.End.Error != nil {
-				result.Error = fmt.Errorf("process error: %s", *evt.End.Error)
-			}
-
-		default: // ProcessEvent_Keepalive
-			continue
-		}
+		applyProcessEvent(&result, stream.Msg().Event, req.OutputOptions, &capturedBytes)
 	}
 	if req.OutputOptions.SuppressResultLog {
 		log.Info("all messages are received", "cost", time.Since(start), "pid", result.PID,
@@ -242,6 +282,29 @@ func (p *processAPI) Run(ctx context.Context, req RunCommandRequest) (RunCommand
 		log.Info("all messages are received", "cost", time.Since(start), "result", result)
 	}
 	return result, errors.Join(result.Error, stream.Err())
+}
+
+func applyProcessEvent(result *RunCommandResult, event *process.ProcessEvent, opts ProcessOutputOptions, capturedBytes *int) {
+	if result == nil || event == nil {
+		return
+	}
+	switch evt := event.Event.(type) {
+	case *process.ProcessEvent_Start:
+		result.PID = evt.Start.Pid
+	case *process.ProcessEvent_Data:
+		switch data := evt.Data.Output.(type) {
+		case *process.ProcessEvent_DataEvent_Stdout:
+			captureProcessOutput(&result.Stdout, data.Stdout, opts, capturedBytes)
+		case *process.ProcessEvent_DataEvent_Stderr:
+			captureProcessOutput(&result.Stderr, data.Stderr, opts, capturedBytes)
+		}
+	case *process.ProcessEvent_End:
+		result.ExitCode = evt.End.ExitCode
+		result.Exited = evt.End.Exited
+		if evt.End.Error != nil {
+			result.Error = fmt.Errorf("process error: %s", *evt.End.Error)
+		}
+	}
 }
 
 // captureProcessOutput appends one output chunk to dst while the combined
@@ -261,6 +324,38 @@ func captureProcessOutput(dst *[]string, data []byte, opts ProcessOutputOptions,
 	}
 	*dst = append(*dst, string(data))
 	*capturedBytes += len(data)
+}
+
+// retriableProcessPreparationError mirrors the JSON runtime helper policy for
+// pre-dispatch work: stop on caller cancellation, treat clear client-side
+// connect codes as permanent, and retry everything else (unresolved endpoint
+// and refresh failure). Start itself is intentionally not retried because it
+// could have created a remote process before returning an error.
+func retriableProcessPreparationError(ctx context.Context) func(error) bool {
+	return func(err error) bool {
+		if err == nil {
+			return false
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		var connectErr *connect.Error
+		if errors.As(err, &connectErr) {
+			switch connectErr.Code() {
+			case connect.CodeCanceled,
+				connect.CodeInvalidArgument,
+				connect.CodeNotFound,
+				connect.CodeAlreadyExists,
+				connect.CodePermissionDenied,
+				connect.CodeFailedPrecondition,
+				connect.CodeUnauthenticated,
+				connect.CodeOutOfRange,
+				connect.CodeUnimplemented:
+				return false
+			}
+		}
+		return true
+	}
 }
 
 // ChmodFileOnRuntime executes `chmod <mode> <filePath>` inside the sandbox runtime
