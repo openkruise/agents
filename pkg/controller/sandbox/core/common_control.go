@@ -206,7 +206,7 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	// If RuntimeInitialized is pending (set during resume), wait for Pod Ready then run Initialize.
 	initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
 	if initCond != nil && initCond.Status != metav1.ConditionTrue {
-		if runtimeInitExternalWebhookTerminal(newStatus) {
+		if runtimeInitTerminal(newStatus) {
 			// A terminal external webhook outcome is final for this initialization;
 			// do not hammer the external service or reopen Ready on every reconcile.
 			return 0, nil

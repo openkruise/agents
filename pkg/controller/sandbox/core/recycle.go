@@ -443,6 +443,11 @@ func (r *SandboxRecycleControl) resetSandboxForPool(ctx context.Context, box *ag
 	// Part 1: Reset fixed claim metadata
 	box.Spec.ShutdownTime = nil
 	box.Spec.PauseTime = nil
+	// On-demand volumes are runtime state written by the previous tenant; the
+	// field is not part of the SandboxSet template, so clear it alongside the
+	// csi-volume-config annotation to keep the previous tenant's PVs out of the
+	// next claim.
+	box.Spec.OndemandVolumesMount = nil
 	// Restore creation-time memory overrides before another delivery claims
 	// this sandbox. Copy the slice to keep the SandboxSet cache immutable.
 	box.Spec.PersistentContents = slices.Clone(sbs.Spec.PersistentContents)

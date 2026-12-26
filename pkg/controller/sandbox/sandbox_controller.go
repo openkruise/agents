@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	"github.com/openkruise/agents/pkg/discovery"
 	"github.com/openkruise/agents/pkg/features"
@@ -202,10 +203,12 @@ func Add(mgr manager.Manager, metricsCleanup Enqueuer, runtimeTLSBundle *runtime
 				CSIResetSignalFileName: csiResetSignalFileName,
 			},
 		}),
-		rateLimiter:    rateLimiter,
-		lifecycleHooks: lifecycleHooks,
-		metricsCleanup: metricsCleanup,
-		recorder:       recorder,
+		rateLimiter:     rateLimiter,
+		lifecycleHooks:  lifecycleHooks,
+		metricsCleanup:  metricsCleanup,
+		recorder:        recorder,
+		storageRegistry: storages.NewStorageProvider(),
+		apiReader:       mgr.GetAPIReader(),
 
 		syncRouteWithPeers: syncRouteWithPeers,
 	}).SetupWithManager(mgr)
@@ -226,6 +229,8 @@ type SandboxReconciler struct {
 	checkpointControl *core.CheckpointControl
 	metricsCleanup    Enqueuer
 	recorder          record.EventRecorder
+	storageRegistry   storages.VolumeMountProviderRegistry
+	apiReader         client.Reader
 	messageRegexCache compiledMessageRegexCache
 
 	syncRouteWithPeers func(context.Context, sandboxroute.Route) error
@@ -347,6 +352,20 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	if box, err = r.addSandboxHashAnnotation(ctx, box); err != nil {
 		return reconcile.Result{}, err
 	}
+	args.Box = box
+
+	// Merge spec.ondemandVolumesMount into the persisted csi-volume-config
+	// annotation and arm a remount for the running sandbox. Validation reads
+	// PVs through the informer-backed client; apiReader is only the existing
+	// GetFromInformerOrApiServer fallback for publish secrets.
+	apiReader := r.apiReader
+	if apiReader == nil {
+		apiReader = r.Client
+	}
+	if box, err = core.ReconcileOndemandVolumesMount(ctx, r.Client, apiReader, r.recorder, box, r.storageRegistry); err != nil {
+		return reconcile.Result{}, err
+	}
+	args.Box = box
 
 	// Check ShutdownTime and PauseTime.
 	result, done, timerErr := r.checkTimers(ctx, box, metav1.Now())
@@ -369,6 +388,26 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	// Refresh the phase attribute now that calculateStatus determined the
 	// phase this iteration actually handles.
 	reconcileSpan.SetAttributes(attribute.String(tracing.AttrSandboxPhase, string(newStatus.Phase)))
+
+	// An armed remount reuses the RuntimeInitialized gate: the Running-phase
+	// EnsureSandboxUpdated path runs Initialize on the live pod once it is
+	// ready, which re-mounts the merged CSI volumes and clears the marker.
+	if newStatus.Phase == agentsv1alpha1.SandboxRunning &&
+		box.Annotations[agentsv1alpha1.AnnotationCSIVolumeRemountRequested] != "" {
+		initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+		// A new remount request may retry a previous terminal mount rejection
+		// (4xx) after the spec was corrected.
+		if initCond == nil || initCond.Status == metav1.ConditionTrue ||
+			(initCond.Status == metav1.ConditionFalse && initCond.Reason == agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected) {
+			utils.SetSandboxCondition(newStatus, metav1.Condition{
+				Type:               string(agentsv1alpha1.RuntimeInitialized),
+				Status:             metav1.ConditionFalse,
+				Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+				Message:            "Waiting for on-demand volume mount initialization",
+				LastTransitionTime: metav1.Now(),
+			})
+		}
+	}
 
 	phaseBefore := newStatus.Phase
 

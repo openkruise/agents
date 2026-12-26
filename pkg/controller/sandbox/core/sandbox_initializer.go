@@ -57,13 +57,7 @@ func (d *defaultSandboxInitializer) Initialize(ctx context.Context, box *agentsv
 		klog.FromContext(ctx).Error(err, "post-resume/upgrade initialization failed", "sandbox", klog.KObj(box))
 		d.recorder.Event(box, corev1.EventTypeWarning, string(agentsv1alpha1.RuntimeInitialized),
 			fmt.Sprintf("Failed to perform initialization: %v", err))
-		reason := agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed
-		switch {
-		case errors.Is(err, externalhook.ErrRejected):
-			reason = agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected
-		case errors.Is(err, externalhook.ErrInvalidMetadata):
-			reason = agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata
-		}
+		reason := runtimeInitFailureReason(err)
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type:               string(agentsv1alpha1.RuntimeInitialized),
 			Status:             metav1.ConditionFalse,
@@ -100,10 +94,50 @@ func (d *defaultSandboxInitializer) doInitialize(ctx context.Context, box *agent
 	return Initialize(ctx, box, newStatus, d.client, d.apiReader, d.storageRegistry, rtOpts...)
 }
 
-// runtimeInitExternalWebhookTerminal reports whether initialization was
-// already stopped by a definitive external webhook outcome: an explicit
-// refusal or invalid tenant metadata.
-func runtimeInitExternalWebhookTerminal(status *agentsv1alpha1.SandboxStatus) bool {
+// runtimeInitFailureReason classifies an initialization failure into the
+// RuntimeInitialized condition reason.
+func runtimeInitFailureReason(err error) string {
+	switch {
+	case isTerminalInitializationError(err):
+		return agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected
+	case errors.Is(err, externalhook.ErrRejected):
+		return agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected
+	case errors.Is(err, externalhook.ErrInvalidMetadata):
+		return agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata
+	default:
+		return agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed
+	}
+}
+
+// terminalInitializationError marks an initialization failure that is permanent
+// for the current request and must not be retried (for example a runtime 4xx
+// rejection while mounting CSI volumes).
+type terminalInitializationError struct {
+	err error
+}
+
+func (e *terminalInitializationError) Error() string { return e.err.Error() }
+func (e *terminalInitializationError) Unwrap() error { return e.err }
+
+func isTerminalInitializationError(err error) bool {
+	var terminal *terminalInitializationError
+	return errors.As(err, &terminal)
+}
+
+// isRuntimeMountClientError reports whether a mount failure contains a
+// permanent runtime 4xx API rejection.
+func isRuntimeMountClientError(err error) bool {
+	var apiErr *utilruntime.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.IsClientError()
+}
+
+// runtimeInitTerminal reports whether initialization already reached a terminal
+// outcome that must not be retried: an explicit webhook refusal/invalid tenant
+// metadata or a permanent runtime 4xx mount rejection.
+func runtimeInitTerminal(status *agentsv1alpha1.SandboxStatus) bool {
 	if status == nil {
 		return false
 	}
@@ -113,25 +147,26 @@ func runtimeInitExternalWebhookTerminal(status *agentsv1alpha1.SandboxStatus) bo
 	}
 	switch cond.Reason {
 	case agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected,
-		agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata:
+		agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata,
+		agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected:
 		return true
 	}
 	return false
 }
 
 // initializeRuntimeUnlessTerminal runs initializer unless the sandbox already
-// stopped initialization on a terminal external webhook outcome (refusal or
-// invalid metadata). Such an outcome returned by this call is converted to
-// stop=true so shared and upgrade paths do not keep retrying the external
-// service.
+// stopped initialization on a terminal outcome (webhook refusal/invalid
+// metadata or a permanent runtime 4xx mount rejection). Such an outcome
+// returned by this call is converted to stop=true so shared and upgrade paths
+// do not keep retrying it.
 func initializeRuntimeUnlessTerminal(ctx context.Context, initializer SandboxInitializer,
 	box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) (stopped bool, err error) {
-	if runtimeInitExternalWebhookTerminal(newStatus) {
+	if runtimeInitTerminal(newStatus) {
 		return true, nil
 	}
 	if err := initializer.Initialize(ctx, box, newStatus); err != nil {
-		if errors.Is(err, externalhook.ErrRejected) || errors.Is(err, externalhook.ErrInvalidMetadata) ||
-			runtimeInitExternalWebhookTerminal(newStatus) {
+		if isTerminalInitializationError(err) || errors.Is(err, externalhook.ErrRejected) || errors.Is(err, externalhook.ErrInvalidMetadata) ||
+			runtimeInitTerminal(newStatus) {
 			return true, nil
 		}
 		return false, err
@@ -218,9 +253,24 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 			MountOptionList: mountOptionList,
 		}, rtOpts...)
 		if mountErr != nil {
-			return fmt.Errorf("failed to perform ReCSIMount after resume: %w", mountErr)
+			wrapped := fmt.Errorf("failed to perform ReCSIMount after resume: %w", mountErr)
+			if isRuntimeMountClientError(mountErr) {
+				// A runtime 4xx rejection is permanent for this mount config:
+				// clear the remount marker and return a terminal error so callers
+				// record Failed/Warning and stop retrying this request.
+				if clearErr := clearCSIVolumeRemountRequested(ctx, client, box); clearErr != nil {
+					return clearErr
+				}
+				return &terminalInitializationError{err: wrapped}
+			}
+			return wrapped
 		}
 		logger.Info("ReCSIMount completed after resume or upgrade", "costTime", duration)
+	}
+	// The remount marker is cleared only after every mount succeeded so a
+	// failed initialization leaves it armed for retry.
+	if err := clearCSIVolumeRemountRequested(ctx, client, box); err != nil {
+		return err
 	}
 	return nil
 }

@@ -40,6 +40,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
@@ -558,6 +559,200 @@ func TestInitialize_InitTransportDispatch(t *testing.T) {
 			assert.Equal(t, map[string]string{"VAR1": "val1"}, gotInit.EnvVars)
 		})
 	}
+}
+
+func TestInitialize_RuntimeMountClientErrorIsTerminal(t *testing.T) {
+	tests := []struct {
+		name              string
+		mountStatus       int
+		patchFailure      bool
+		wantTerminal      bool
+		wantMarkerCleared bool
+		wantErrContains   string
+	}{
+		{
+			name:              "runtime 4xx mount rejection is terminal and clears the remount marker",
+			mountStatus:       http.StatusBadRequest,
+			wantTerminal:      true,
+			wantMarkerCleared: true,
+		},
+		{
+			name:              "runtime 5xx mount failure stays retryable and keeps the marker",
+			mountStatus:       http.StatusInternalServerError,
+			wantTerminal:      false,
+			wantMarkerCleared: false,
+		},
+		{
+			name:              "runtime 4xx with marker clear failure propagates the patch error",
+			mountStatus:       http.StatusBadRequest,
+			patchFailure:      true,
+			wantTerminal:      false,
+			wantMarkerCleared: false,
+			wantErrContains:   "failed to clear",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mountHits atomic.Int32
+			mountSvr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, http.MethodPost, r.Method)
+				require.Equal(t, "/v1/storage/mounts", r.URL.Path)
+				mountHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tt.mountStatus)
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"success":false,"message":"mount status %d"}`, tt.mountStatus)))
+			}))
+			defer mountSvr.Close()
+
+			caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: mountSvr.Certificate().Raw})
+			podIP, portStr, err := net.SplitHostPort(mountSvr.Listener.Addr().String())
+			require.NoError(t, err)
+			tlsPort, err := strconv.Atoi(portStr)
+			require.NoError(t, err)
+
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox-mount-4xx",
+					Namespace: "default",
+					Annotations: map[string]string{
+						agentsv1alpha1.AnnotationCSIVolumeConfig:           `[{"pvName":"pv-mount","mountPath":"/data/mount"}]`,
+						agentsv1alpha1.AnnotationCSIVolumeRemountRequested: "true",
+					},
+				},
+			}
+			box.Status.PodInfo.PodIP = podIP
+			pv := &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pv-mount"},
+				Spec: corev1.PersistentVolumeSpec{
+					PersistentVolumeSource: corev1.PersistentVolumeSource{
+						CSI: &corev1.CSIPersistentVolumeSource{Driver: "test-mount-driver", VolumeHandle: "pv-mount"},
+					},
+				},
+			}
+			registry := storages.NewStorageProvider()
+			registry.RegisterProvider("test-mount-driver", &storages.MountProvider{})
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box, pv)
+			if tt.patchFailure {
+				builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+						return fmt.Errorf("patch rejected")
+					},
+				})
+			}
+			fc := builder.Build()
+
+			err = Initialize(t.Context(), box, &box.Status, fc, fc, registry,
+				utilruntime.WithTLS(utilruntime.TLSBundle{CABundle: caPEM}),
+				utilruntime.WithAuthority("example.com"),
+				utilruntime.WithTLSPort(tlsPort),
+				utilruntime.WithRetry(wait.Backoff{Duration: time.Millisecond, Steps: 1}))
+			require.Error(t, err)
+			assert.Equal(t, tt.wantTerminal, isTerminalInitializationError(err), "unexpected terminal classification: %v", err)
+			if tt.wantErrContains != "" {
+				assert.Contains(t, err.Error(), tt.wantErrContains)
+			}
+			assert.GreaterOrEqual(t, mountHits.Load(), int32(1))
+
+			updated := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: box.Name}, updated))
+			if tt.wantMarkerCleared {
+				assert.NotContains(t, updated.Annotations, agentsv1alpha1.AnnotationCSIVolumeRemountRequested)
+			} else {
+				assert.Equal(t, "true", updated.Annotations[agentsv1alpha1.AnnotationCSIVolumeRemountRequested])
+			}
+		})
+	}
+}
+
+func TestRuntimeInitFailureReason(t *testing.T) {
+	baseErr := errors.New("boom")
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "terminal mount rejection", err: &terminalInitializationError{err: baseErr}, want: agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected},
+		{name: "external webhook rejected", err: fmt.Errorf("%w: no", externalhook.ErrRejected), want: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected},
+		{name: "external webhook invalid metadata", err: fmt.Errorf("%w: bad", externalhook.ErrInvalidMetadata), want: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata},
+		{name: "generic error", err: baseErr, want: agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, runtimeInitFailureReason(tt.err))
+		})
+	}
+}
+
+func TestTerminalInitializationErrorWrapping(t *testing.T) {
+	baseErr := errors.New("mount rejected")
+	err := &terminalInitializationError{err: baseErr}
+	assert.Equal(t, baseErr.Error(), err.Error())
+	assert.ErrorIs(t, err, baseErr)
+	assert.True(t, isTerminalInitializationError(fmt.Errorf("wrapped: %w", err)))
+	assert.False(t, isTerminalInitializationError(baseErr))
+}
+
+func TestRuntimeInitTerminal(t *testing.T) {
+	tests := []struct {
+		name   string
+		status *agentsv1alpha1.SandboxStatus
+		want   bool
+	}{
+		{name: "nil status", status: nil, want: false},
+		{name: "no condition", status: &agentsv1alpha1.SandboxStatus{}, want: false},
+		{
+			name: "succeeded condition",
+			status: &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{{
+				Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionTrue,
+				Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonSucceeded,
+			}}},
+			want: false,
+		},
+		{
+			name: "generic failed condition",
+			status: &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{{
+				Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
+				Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed,
+			}}},
+			want: false,
+		},
+		{
+			name: "mount rejected condition",
+			status: &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{{
+				Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
+				Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected,
+			}}},
+			want: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, runtimeInitTerminal(tt.status))
+		})
+	}
+}
+
+func TestInitialize_ClearRemountMarkerFailure(t *testing.T) {
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-sandbox-clear-marker-fail",
+			Namespace: "default",
+			Annotations: map[string]string{
+				agentsv1alpha1.AnnotationCSIVolumeRemountRequested: "true",
+			},
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+				return fmt.Errorf("patch rejected")
+			},
+		}).Build()
+
+	err := Initialize(t.Context(), box, &box.Status, fc, fc, storages.NewStorageProvider(),
+		utilruntime.WithRetry(wait.Backoff{Duration: time.Millisecond, Steps: 1}))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to clear")
 }
 
 type fakeGateApprover struct {

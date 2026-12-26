@@ -134,6 +134,13 @@ const (
 	AnnotationReturnSandboxIP = E2BPrefix + "return-sandbox-ip"
 	// AnnotationCSIVolumeConfig is the annotation key for CSI mount configuration.
 	AnnotationCSIVolumeConfig = E2BPrefix + "csi-volume-config"
+	// AnnotationCSIVolumeRemountRequested marks that AnnotationCSIVolumeConfig
+	// changed at runtime and the sandbox must re-run initialization (runtime
+	// re-init, security token re-issue, CSI mount) on the live pod. The sandbox
+	// controller sets it together with AnnotationCSIVolumeConfig when
+	// spec.ondemandVolumesMount is merged, and Initialize clears it after the
+	// mounts succeed.
+	AnnotationCSIVolumeRemountRequested = E2BPrefix + "csi-volume-remount-requested"
 	// MetadataKeySecurityRules is the reserved E2B metadata key for the legacy
 	// JSON array of inline security rules. The E2B API reads this key, and
 	// sandboxcr validates and writes the rules to AnnotationSecurityRules.
