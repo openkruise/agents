@@ -374,8 +374,8 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 		sbs          *agentsv1alpha1.SandboxSet
 		sandboxes    []*agentsv1alpha1.Sandbox
 		pods         []*corev1.Pod
-		expectSkip   bool
 		expectOutput string
+		wantReported string
 	}{
 		{
 			name: "update complete, skip diagnosis",
@@ -384,10 +384,10 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 				Spec:       agentsv1alpha1.SandboxSetSpec{Replicas: 3},
 				Status:     agentsv1alpha1.SandboxSetStatus{UpdatedReplicas: 3, AvailableReplicas: 3, UpdatedAvailableReplicas: 3},
 			},
-			expectSkip: true,
 		},
 		{
-			name: "sandbox in Pending state with message",
+			name:         "sandbox in Pending state with message",
+			wantReported: "sbx-1",
 			sbs: &agentsv1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
 				Spec:       agentsv1alpha1.SandboxSetSpec{Replicas: 3},
@@ -398,7 +398,7 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "sbx-1",
 						Namespace: "default",
-						Labels:    map[string]string{agentsv1alpha1.LabelSandboxTemplate: "test-sbs"},
+						Labels:    map[string]string{agentsv1alpha1.LabelSandboxPool: "test-sbs"},
 					},
 					Status: agentsv1alpha1.SandboxStatus{
 						Phase:   agentsv1alpha1.SandboxPending,
@@ -408,7 +408,8 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 			},
 		},
 		{
-			name: "sandbox in Failed state",
+			name:         "sandbox in Failed state",
+			wantReported: "sbx-failed",
 			sbs: &agentsv1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
 				Spec:       agentsv1alpha1.SandboxSetSpec{Replicas: 3},
@@ -419,7 +420,7 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "sbx-failed",
 						Namespace: "default",
-						Labels:    map[string]string{agentsv1alpha1.LabelSandboxTemplate: "test-sbs"},
+						Labels:    map[string]string{agentsv1alpha1.LabelSandboxPool: "test-sbs"},
 					},
 					Status: agentsv1alpha1.SandboxStatus{
 						Phase:   agentsv1alpha1.SandboxFailed,
@@ -429,22 +430,56 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 			},
 		},
 		{
-			name: "sandbox Pending without message, pod has scheduling failure",
+			name:         "referenced template, pod has scheduling failure",
+			wantReported: "sbx-sched",
 			sbs: &agentsv1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
-				Spec:       agentsv1alpha1.SandboxSetSpec{Replicas: 3},
-				Status:     agentsv1alpha1.SandboxSetStatus{UpdatedReplicas: 1, AvailableReplicas: 1},
+				Spec: agentsv1alpha1.SandboxSetSpec{
+					Replicas:    1,
+					TemplateRef: &agentsv1alpha1.SandboxTemplateRef{Name: "shared-config"},
+				},
+				Status: agentsv1alpha1.SandboxSetStatus{UpdatedReplicas: 1},
 			},
 			sandboxes: []*agentsv1alpha1.Sandbox{
 				{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "sbx-sched",
 						Namespace: "default",
-						Labels:    map[string]string{agentsv1alpha1.LabelSandboxTemplate: "test-sbs"},
+						Labels: map[string]string{
+							agentsv1alpha1.LabelSandboxPool:      "test-sbs",
+							agentsv1alpha1.LabelSandboxTemplate:  "shared-config",
+							agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.False,
+						},
 					},
 					Status: agentsv1alpha1.SandboxStatus{
-						Phase:   agentsv1alpha1.SandboxPending,
-						Message: "",
+						Phase: agentsv1alpha1.SandboxPending,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "sbx-other-pool",
+						Namespace: "default",
+						Labels: map[string]string{
+							agentsv1alpha1.LabelSandboxPool:      "other-pool",
+							agentsv1alpha1.LabelSandboxTemplate:  "shared-config",
+							agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.False,
+						},
+					},
+					Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxPending},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "sbx-claimed",
+						Namespace: "default",
+						Labels: map[string]string{
+							agentsv1alpha1.LabelSandboxPool:      "test-sbs",
+							agentsv1alpha1.LabelSandboxTemplate:  "shared-config",
+							agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True,
+						},
+					},
+					Status: agentsv1alpha1.SandboxStatus{
+						Phase:   agentsv1alpha1.SandboxFailed,
+						Message: "OOMKilled",
 					},
 				},
 			},
@@ -464,7 +499,8 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 			},
 		},
 		{
-			name: "sandbox Pending without message, pod has ImagePullBackOff",
+			name:         "sandbox Pending without message, pod has ImagePullBackOff",
+			wantReported: "sbx-pull",
 			sbs: &agentsv1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
 				Spec:       agentsv1alpha1.SandboxSetSpec{Replicas: 3},
@@ -475,7 +511,7 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "sbx-pull",
 						Namespace: "default",
-						Labels:    map[string]string{agentsv1alpha1.LabelSandboxTemplate: "test-sbs"},
+						Labels:    map[string]string{agentsv1alpha1.LabelSandboxPool: "test-sbs"},
 					},
 					Status: agentsv1alpha1.SandboxStatus{
 						Phase:   agentsv1alpha1.SandboxPending,
@@ -513,7 +549,7 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "sbx-bound",
 						Namespace: "default",
-						Labels:    map[string]string{agentsv1alpha1.LabelSandboxTemplate: "test-sbs"},
+						Labels:    map[string]string{agentsv1alpha1.LabelSandboxPool: "test-sbs"},
 					},
 					Status: agentsv1alpha1.SandboxStatus{
 						Phase:   agentsv1alpha1.SandboxPending,
@@ -535,9 +571,11 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 				},
 			},
 			expectOutput: "0/3 nodes are available: bound pod unschedulable",
+			wantReported: "sbx-bound",
 		},
 		{
-			name: "sandbox Pending without message, no pod found",
+			name:         "sandbox Pending without message, no pod found",
+			wantReported: "sbx-nopod",
 			sbs: &agentsv1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
 				Spec:       agentsv1alpha1.SandboxSetSpec{Replicas: 3},
@@ -548,7 +586,7 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "sbx-nopod",
 						Namespace: "default",
-						Labels:    map[string]string{agentsv1alpha1.LabelSandboxTemplate: "test-sbs"},
+						Labels:    map[string]string{agentsv1alpha1.LabelSandboxPool: "test-sbs"},
 					},
 					Status: agentsv1alpha1.SandboxStatus{
 						Phase:   agentsv1alpha1.SandboxPending,
@@ -570,7 +608,7 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "sbx-running",
 						Namespace: "default",
-						Labels:    map[string]string{agentsv1alpha1.LabelSandboxTemplate: "test-sbs"},
+						Labels:    map[string]string{agentsv1alpha1.LabelSandboxPool: "test-sbs"},
 					},
 					Status: agentsv1alpha1.SandboxStatus{
 						Phase: agentsv1alpha1.SandboxRunning,
@@ -617,19 +655,11 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 				assert.Contains(t, string(output), tt.expectOutput)
 			}
 
-			if tt.expectSkip {
-				// When update is complete, the function returns early
+			if tt.wantReported == "" {
 				assert.Empty(t, reported)
 				return
 			}
-
-			// For non-skip cases, verify the function ran without panic
-			// and reported maps problem sandboxes correctly
-			for _, sbx := range tt.sandboxes {
-				if sbx.Status.Phase == agentsv1alpha1.SandboxPending || sbx.Status.Phase == agentsv1alpha1.SandboxFailed {
-					assert.True(t, reported[sbx.Name], "sandbox %q should be reported", sbx.Name)
-				}
-			}
+			assert.Equal(t, map[string]bool{tt.wantReported: true}, reported)
 		})
 	}
 }
