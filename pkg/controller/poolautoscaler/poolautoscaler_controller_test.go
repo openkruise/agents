@@ -551,6 +551,51 @@ func TestReportScaleBlockedDeduplicatesEvents(t *testing.T) {
 	}
 }
 
+// TestReconcile_CooldownBlockReportedOnce asserts that a cooldown emits one
+// ScaleBlocked event rather than one per reconcile, and that the next scale
+// operation makes a new cooldown reportable again.
+func TestReconcile_CooldownBlockReportedOnce(t *testing.T) {
+	tests := []struct {
+		name     string
+		replicas int32
+		scaleUp  bool
+	}{
+		{name: "scale up", replicas: 5, scaleUp: true},
+		{name: "scale down", replicas: 20, scaleUp: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pa := newPoolAutoscaler("test-pa", "default", "test-sbs", 50, &agentsv1alpha1.CapacityPolicy{
+				TargetAvailable: intstr.FromInt32(10),
+				Tolerance:       intOrStrPtr(intstr.FromInt32(2)),
+			})
+			r := newTestReconciler(pa, newSandboxSet("test-sbs", "default", tt.replicas, tt.replicas, tt.replicas))
+			key := types.NamespacedName{Namespace: "default", Name: "test-pa"}
+			now := time.Now()
+			monitor := &capacityMonitor{targetRef: "test-sbs", lastSampleAt: now}
+			for i := observationWindowSeconds / samplingIntervalSeconds; i > 0; i-- {
+				monitor.samples = append(monitor.samples, sample{
+					timestamp:      now.Add(-time.Duration((i-1)*samplingIntervalSeconds) * time.Second),
+					available:      tt.replicas,
+					statusReplicas: tt.replicas,
+				})
+			}
+			r.monitors[key] = monitor
+			recorder := r.recorder.(*record.FakeRecorder)
+
+			for cooldown := 0; cooldown < 2; cooldown++ {
+				r.recordScaleAction(key, tt.scaleUp)
+				for pass := 0; pass < 3; pass++ {
+					_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+					require.NoError(t, err)
+				}
+				require.Len(t, recorder.Events, 1, "cooldown %d", cooldown)
+				assert.Contains(t, <-recorder.Events, "ScaleBlocked")
+			}
+		})
+	}
+}
+
 // TestReportScaleBlocked_NoConditionNoEvent guards the "fail-open" policy:
 // when SandboxSet does not expose a ScalingLimited condition at all, the
 // reporter must stay silent so upgrades and first-time reconciles do not

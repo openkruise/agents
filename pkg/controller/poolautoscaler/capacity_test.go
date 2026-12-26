@@ -1778,3 +1778,17 @@ func TestComputeCronDesiredReplicas(t *testing.T) {
 		})
 	}
 }
+
+// TestShouldReportCooldownBlock_DirectionsAreIndependent asserts that a block
+// reported in one direction does not hide a block in the other, and that a
+// scale operation in either direction makes both reportable again.
+func TestShouldReportCooldownBlock_DirectionsAreIndependent(t *testing.T) {
+	m := &capacityMonitor{}
+	for _, scaledUp := range []bool{false, true} {
+		m.recordScale(scaledUp, time.Now())
+		assert.True(t, m.shouldReportCooldownBlock(false))
+		assert.True(t, m.shouldReportCooldownBlock(true))
+		assert.False(t, m.shouldReportCooldownBlock(false))
+		assert.False(t, m.shouldReportCooldownBlock(true))
+	}
+}
