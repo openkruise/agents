@@ -29,7 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	jobutil "github.com/openkruise/agents/pkg/controller/commit/job"
+	jobutil "github.com/openkruise/agents/pkg/job"
 )
 
 var _ handler.TypedEventHandler[client.Object, reconcile.Request] = &enqueueRequestForJob{}
