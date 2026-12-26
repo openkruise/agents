@@ -501,12 +501,14 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 			name:      "claim with metadata",
 			available: 2,
 			options: infra.ClaimSandboxOptions{
-				User:     user,
-				Template: existTemplate,
-				Metadata: map[string]string{"test-annotation": "test-value"},
+				User:       user,
+				Template:   existTemplate,
+				Metadata:   map[string]string{"test-annotation": "test-value"},
+				OpenKruise: infra.OpenKruiseClaimOptions{Labels: map[string]string{"team": "alpha"}},
 			},
 			postCheck: func(t *testing.T, sbx *Sandbox) {
 				assert.Equal(t, "test-value", sbx.GetAnnotations()["test-annotation"])
+				assert.JSONEq(t, `{"labels":["team"]}`, sbx.GetAnnotations()[v1alpha1.AnnotationUpdatedMetadataInClaim])
 			},
 		},
 		{

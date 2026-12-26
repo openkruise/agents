@@ -926,6 +926,13 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 }
 
 func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
+	withPVC := func(v *v1alpha1.SandboxTemplate) {
+		v.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+			Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "existing"}},
+		}}}}
+	}
+	reclaim := &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyReclaim}
+	stop := &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyStop}
 	for _, tt := range []struct {
 		name         string
 		mutate       func(*v1alpha1.SandboxTemplate)
@@ -936,10 +943,24 @@ func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
 		listError    error
 		operation    admissionv1.Operation
 		oldRef       *v1alpha1.SandboxTemplateRef
+		strategy     *v1alpha1.PauseStrategy
+		oldStrategy  *v1alpha1.PauseStrategy
 		code         int32
 		message      string
 	}{
 		{name: "Ready static Version"},
+		{name: "Reclaim allows a template without PVCs", strategy: reclaim},
+		{name: "Stop allows a template with PVCs", strategy: stop, mutate: withPVC},
+		{name: "Reclaim rejects a template with PVCs", strategy: reclaim, mutate: withPVC, code: 422, message: "spec.templateRef"},
+		{name: "switching a Reclaim pool to a PVC template", operation: admissionv1.Update, strategy: reclaim, oldStrategy: reclaim,
+			oldRef: &v1alpha1.SandboxTemplateRef{Name: "old"}, mutate: withPVC, code: 422, message: "spec.templateRef"},
+		{name: "enabling Reclaim on an existing PVC reference", operation: admissionv1.Update, oldStrategy: stop,
+			strategy: reclaim, mutate: withPVC, code: 422, message: "spec.templateRef"},
+		{name: "enabling Reclaim from the default strategy", operation: admissionv1.Update, strategy: reclaim,
+			mutate: withPVC, code: 422, message: "spec.templateRef"},
+		{name: "enabling Reclaim on an unchanged reference skips readiness checks", operation: admissionv1.Update, strategy: reclaim,
+			mutate: func(v *v1alpha1.SandboxTemplate) { v.Status.Phase = v1alpha1.SandboxTemplatePhasePending }},
+		{name: "an unrelated Reclaim update skips the template read", operation: admissionv1.Update, strategy: reclaim, oldStrategy: reclaim, getError: true},
 		{name: "malformed request", malformed: true, code: 400, message: "unexpected"},
 		{name: "name occupied by template group", code: 409, message: "occupied", mutate: func(v *v1alpha1.SandboxTemplate) { v.Labels[v1alpha1.LabelTemplateName] = "pool" }},
 		{name: "name lookup unavailable", listError: apierrors.NewServiceUnavailable("cache unavailable"), code: 503, message: "check pool name"},
@@ -1019,15 +1040,19 @@ func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
 				},
 			})
 			pool := &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: version.Namespace}, Spec: v1alpha1.SandboxSetSpec{TemplateRef: &v1alpha1.SandboxTemplateRef{Name: version.Name}}}
+			pool.Spec.PauseStrategy = tt.strategy
 			raw, err := json.Marshal(pool)
 			require.NoError(t, err)
 			if tt.malformed {
 				raw = []byte("{")
 			}
 			oldRaw := raw
-			if tt.oldRef != nil {
+			if tt.operation == admissionv1.Update {
 				oldPool := pool.DeepCopy()
-				oldPool.Spec.TemplateRef = tt.oldRef
+				oldPool.Spec.PauseStrategy = tt.oldStrategy
+				if tt.oldRef != nil {
+					oldPool.Spec.TemplateRef = tt.oldRef
+				}
 				oldRaw, err = json.Marshal(oldPool)
 				require.NoError(t, err)
 			}

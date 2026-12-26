@@ -19,11 +19,20 @@ package v1alpha1
 const (
 	InternalPrefix = "agents.kruise.io/"
 
-	AnnotationLock               = InternalPrefix + "lock"
-	AnnotationOwner              = InternalPrefix + "owner"
-	AnnotationClaimTime          = InternalPrefix + "claim-timestamp"
-	AnnotationRestoreFrom        = InternalPrefix + "restore-from"
-	AnnotationSandboxTemplate    = InternalPrefix + "sandbox-template"
+	AnnotationLock            = InternalPrefix + "lock"
+	AnnotationOwner           = InternalPrefix + "owner"
+	AnnotationClaimTime       = InternalPrefix + "claim-timestamp"
+	AnnotationRestoreFrom     = InternalPrefix + "restore-from"
+	AnnotationSandboxTemplate = InternalPrefix + "sandbox-template"
+	// AnnotationReclaimAdoptedFrom is stamped on the resuming Sandbox before its
+	// donor Pod is patched, and removed once the donor Sandbox object is deleted.
+	// Its JSON value records donor and Pod names and UIDs plus the receiver's
+	// generation so retries can detect replacements and finish or unwind the transfer.
+	AnnotationReclaimAdoptedFrom = InternalPrefix + "reclaim-adopted-from"
+	// AnnotationReclaimDonorOf is stamped on the donor Sandbox at lock time so a
+	// concurrent pool reconcile can tell a Pod that is mid-adoption apart from an
+	// ordinary claimed one. Its value is the resuming Sandbox name.
+	AnnotationReclaimDonorOf     = InternalPrefix + "reclaim-donor-of"
 	AnnotationInitRuntimeRequest = InternalPrefix + "init-runtime-request"
 	// AnnotationCheckpointName records the source Checkpoint name on the Sandbox for its initial creation.
 	AnnotationCheckpointName = InternalPrefix + "checkpoint-name"

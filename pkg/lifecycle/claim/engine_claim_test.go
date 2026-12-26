@@ -1981,6 +1981,8 @@ func TestNewSandboxFromSandboxSet_TemplateRef(t *testing.T) {
 	tests := []struct {
 		name       string
 		createSBT  bool
+		reclaim    bool
+		volumes    []corev1.Volume
 		policy     *v1alpha1.AutoPausePolicy
 		poolProbes []v1alpha1.Probe
 		probes     []v1alpha1.Probe
@@ -2002,6 +2004,14 @@ func TestNewSandboxFromSandboxSet_TemplateRef(t *testing.T) {
 				v1alpha1.SandboxAnnotationPriority: "100",
 				v1alpha1.AnnotationSandboxTemplate: refName,
 			},
+		},
+		{
+			name:      "Reclaim cannot cold-create from a template that gained a PVC",
+			createSBT: true, reclaim: true,
+			volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"},
+			}}},
+			wantErr: "PVC",
 		},
 		{
 			name:      "templateRef not found returns NoAvailable error",
@@ -2050,6 +2060,9 @@ func TestNewSandboxFromSandboxSet_TemplateRef(t *testing.T) {
 					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: refName},
 				},
 			}
+			if tt.reclaim {
+				sbs.Spec.PauseStrategy = &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyReclaim}
+			}
 			require.NoError(t, fc.Create(t.Context(), sbs))
 
 			if tt.createSBT {
@@ -2063,6 +2076,7 @@ func TestNewSandboxFromSandboxSet_TemplateRef(t *testing.T) {
 							},
 							Spec: corev1.PodSpec{
 								Containers: []corev1.Container{{Name: "main", Image: "img:v1"}},
+								Volumes:    tt.volumes,
 							},
 						},
 					},

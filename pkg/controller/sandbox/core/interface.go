@@ -41,6 +41,9 @@ type EnsureFuncArgs struct {
 	Pod       *corev1.Pod
 	Box       *agentsv1alpha1.Sandbox
 	NewStatus *agentsv1alpha1.SandboxStatus
+	// GenerateName is a Pod name prefix for a confirmed name collision.
+	GenerateName string
+	reclaim      *reclaimState
 }
 
 type SandboxControl interface {

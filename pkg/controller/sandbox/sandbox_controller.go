@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -264,71 +265,53 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		}
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
-	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
-
-	// fetch pod
-	pod := &corev1.Pod{}
-	podKey := types.NamespacedName{Namespace: box.Namespace, Name: agentsv1alpha1.PodNameFor(box)}
-	switch err = r.Get(ctx, podKey, pod); {
-	case client.IgnoreNotFound(err) != nil:
-		return reconcile.Result{}, err
-	case errors.IsNotFound(err):
-		// A missing Pod is a normal steady state (paused, terminated, not yet
-		// created), not an error to surface to the workqueue.
-		pod, err = nil, nil
+	logger := logf.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
+	if core.IsReclaimDonor(box) {
+		after, err := core.ReconcileReclaimDonorLock(ctx, r.Client, r.recorder, box)
+		return reconcile.Result{RequeueAfter: after}, err
 	}
-	if pod != nil && box.Status.PodInfo.Name != "" && !utils.IsPodOwnedBySandbox(pod, box) {
-		logger.Error(
-			fmt.Errorf("pod %s/%s is not owned by sandbox %s/%s", pod.Namespace, pod.Name, box.Namespace, box.Name),
-			"Sandbox status bound pod owner reference no longer belongs to sandbox",
-			"sandboxUID", box.UID,
-			"pod", klog.KObj(pod), "podOwner", metav1.GetControllerOf(pod))
-		return reconcile.Result{}, nil
-	}
-	// Record sandbox lifecycle metrics on every reconcile
-	recordSandboxMetrics(box, pod)
 
-	if box.Spec.Template == nil {
-		if !box.DeletionTimestamp.IsZero() {
-			newStatus := box.Status.DeepCopy()
-			args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus}
-			return r.handleTerminating(ctx, args)
+	args := core.EnsureFuncArgs{Box: box}
+	observed, blocked, err := r.resolveSandboxPod(ctx, &args)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	recordSandboxMetrics(box, args.Pod)
+	if box.Spec.Template == nil && box.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
+	// A cleared template can finalize immediately unless a transfer still needs cleanup.
+	if box.Spec.Template != nil || box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] != "" {
+		if after, err := r.waitForExpectations(ctx, logger, &args, observed); err != nil || after > 0 {
+			return ctrl.Result{RequeueAfter: after}, err
 		}
-		logger.Info("sandbox template is nil, and ignore")
-		return reconcile.Result{}, nil
 	}
-
-	logger.Info("Began to process Sandbox for reconcile")
-	if result, wait := r.waitForExpectations(ctx, logger, box, pod); wait {
-		return result, nil
+	if blocked != nil && box.Status.Phase != "" && box.Status.Phase != agentsv1alpha1.SandboxPending {
+		logger.Info("Ignoring Pod with unexpected owner", "pod", klog.KObj(observed), "owner", metav1.GetControllerOfNoCopy(observed))
+		return *blocked, nil
 	}
 
 	defer func() { r.applyCreationRateLimitRequeue(ctx, box, &crl, err) }()
 
-	newStatus := box.Status.DeepCopy()
 	if box.Annotations == nil {
 		box.Annotations = map[string]string{}
 	}
 
-	// Create the Reconcile span before the first operation that may write
-	// resources or fail (PVC ensure, hash annotation, timers, status update),
-	// so those operations are covered by the trace. Iterations that turn out
-	// to be pure reads are dropped by FilteringSpanProcessor, so starting the
-	// span this early does not produce noise.
+	// Trace all writes, including transfer cleanup. FilteringSpanProcessor drops read-only passes.
 	ctx, reconcileSpan := tracing.StartReconcileSpan(ctx, box)
 	reconcileSpan.SetAttributes(attribute.String(tracing.AttrSandboxPhase, string(box.Status.Phase)))
 	ctx, logger = annotateReconcileSpan(ctx, logger, box, reconcileSpan)
-	// End the Reconcile span with the final Reconcile error via defer: a
-	// failing iteration is marked failed and always retained even when the
-	// error path is not wrapped in its own child span. Keep the closure: a
-	// direct defer tracing.EndSpan(ctx, reconcileSpan, err) would evaluate err
-	// while still nil and record every failed Reconcile as successful.
+	// The closure reads the final error at return, including failures outside child spans.
 	defer func() { tracing.EndSpan(ctx, reconcileSpan, err) }()
 
-	args := core.EnsureFuncArgs{Pod: pod, Box: box, NewStatus: newStatus}
+	if pending, err := args.CancelInterruptedReclaim(ctx, r.Client, r.recorder); err != nil || pending {
+		return ctrl.Result{}, err
+	}
 
 	// ensure sandbox terminating
 	if !box.DeletionTimestamp.IsZero() {
+		args.NewStatus = box.Status.DeepCopy()
 		return r.reconcileTerminating(ctx, logger, args)
 	}
 
@@ -348,18 +331,41 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 		return reconcile.Result{}, err
 	}
 
+	args.Box, args.NewStatus = box, box.Status.DeepCopy()
+	// Expectations protect reads from the informer. Only a fresh Reclaim
+	// transfer can continue here, using the objects returned by our writes.
+	for {
+		result, saved, phaseErr := r.reconcilePhase(ctx, logger, args, reconcileSpan, blocked)
+		if phaseErr != nil {
+			return result, phaseErr
+		}
+		result.RequeueAfter = earlierRequeue(crl.RequeueAfter, result.RequeueAfter)
+		if !args.AdvanceReclaim(saved) {
+			return result, nil
+		}
+		crl, box = result, saved
+		if err := ctx.Err(); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+}
+
+func (r *SandboxReconciler) reconcilePhase(ctx context.Context, logger klog.Logger, args core.EnsureFuncArgs,
+	reconcileSpan trace.Span, blocked *ctrl.Result) (result ctrl.Result, saved *agentsv1alpha1.Sandbox, err error) {
+	box := args.Box
 	// Check ShutdownTime and PauseTime.
 	result, done, timerErr := r.checkTimers(ctx, box, metav1.Now())
 	if done {
-		return result, timerErr
+		return result, nil, timerErr
 	}
-	requeueAfter := result.RequeueAfter
-
-	// calculate sandbox status
-	var shouldRequeue bool
-	newStatus, shouldRequeue = r.calculateStatus(ctx, args)
+	newStatus, shouldRequeue := r.calculateStatus(ctx, args)
+	// A name conflict blocks creation only. Publish Pending and keep the earliest timer.
+	if blocked != nil {
+		result.RequeueAfter = earlierRequeue(result.RequeueAfter, blocked.RequeueAfter)
+		shouldRequeue = true
+	}
 	if shouldRequeue {
-		return reconcile.Result{RequeueAfter: requeueAfter}, r.updateSandboxStatus(ctx, *newStatus, box)
+		return result, nil, r.updateSandboxStatus(ctx, *newStatus, box)
 	}
 
 	if box.Status.Phase != newStatus.Phase {
@@ -372,22 +378,20 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 
 	phaseBefore := newStatus.Phase
 
-	var earlyResult *reconcile.Result
-	var endPhaseSpan func(error)
-	requeueAfter, earlyResult, endPhaseSpan, err = r.ensurePhase(ctx, logger, args, newStatus.Phase, requeueAfter)
+	requeueAfter, earlyResult, endPhaseSpan, err := r.ensurePhase(ctx, logger, args, newStatus.Phase, result.RequeueAfter)
 	if endPhaseSpan != nil {
 		// The closure captures err via the named return variable so every exit
 		// path ends the Paused span exactly once with the final error.
 		defer func() { endPhaseSpan(err) }()
 	}
 	if earlyResult != nil {
-		return *earlyResult, err
+		return *earlyResult, nil, err
 	}
 	if err != nil {
 		if retErr := r.updateSandboxStatus(ctx, *newStatus, box); retErr != nil {
 			logger.Error(retErr, "failed to persist upgrade status on error")
 		}
-		return reconcile.Result{}, err
+		return reconcile.Result{}, nil, err
 	}
 	if newStatus.Phase != phaseBefore {
 		logger.Info("Sandbox phase finished", "phase", string(phaseBefore), "nextPhase", string(newStatus.Phase))
@@ -400,61 +404,64 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	if autoPauseTakesOver(box) {
 		autoPauseRequeue, err := r.handleAutoPause(ctx, box, newStatus)
 		if err != nil {
-			return ctrl.Result{}, err
+			return ctrl.Result{}, nil, err
 		}
-		if autoPauseRequeue > 0 {
-			requeueAfter = earlierRequeue(requeueAfter, autoPauseRequeue)
-		}
+		requeueAfter = earlierRequeue(requeueAfter, autoPauseRequeue)
 	}
 
-	return ctrl.Result{RequeueAfter: requeueAfter}, r.updateSandboxStatus(ctx, *newStatus, box)
+	saved, err = r.patchSandboxStatus(ctx, *newStatus, box)
+	return ctrl.Result{RequeueAfter: requeueAfter}, saved, err
 }
 
-// waitForExpectations gates the reconcile on scale and resourceVersion
-// expectations. A true wait return means the caller must return the result
-// and wait for cache events (or a short retry when the cache is known stale).
-func (r *SandboxReconciler) waitForExpectations(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) (reconcile.Result, bool) {
-	if pod != nil {
-		core.ScaleExpectation.ObserveScale(utils.GetControllerKey(box), expectations.Create, pod.Name)
+// waitForExpectations returns the retry delay for a stale cache observation.
+func (r *SandboxReconciler) waitForExpectations(ctx context.Context, logger klog.Logger, args *core.EnsureFuncArgs, observed *corev1.Pod) (time.Duration, error) {
+	box, pod := args.Box, args.Pod
+	key := utils.GetControllerKey(box)
+	// Keep the assigned name across repeated status failures until the informer
+	// observes the binding. A recovered Pod can proceed with that write.
+	recovering := pod != nil && pod.Name != agentsv1alpha1.PodNameFor(box) && pod.GenerateName != ""
+	if pod != nil && !recovering {
+		core.ScaleExpectation.ObserveScale(key, expectations.Create, pod.Name)
 	}
-	if isSatisfied, unsatisfiedDuration, _ := core.ScaleExpectation.SatisfiedExpectations(utils.GetControllerKey(box)); !isSatisfied {
+	if isSatisfied, unsatisfiedDuration, pending := core.ScaleExpectation.SatisfiedExpectations(key); !isSatisfied &&
+		!(recovering && slices.Contains(pending[expectations.Create], pod.Name)) {
 		if unsatisfiedDuration < expectations.ExpectationTimeout {
 			logger.Info("Not satisfied ScaleExpectation for Sandbox, wait for cache event")
-			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, true
+			return expectations.ExpectationTimeout - unsatisfiedDuration, nil
 		}
 		logger.Info("ScaleExpectation unsatisfied overtime for Sandbox, wait for cache event timeout", "timeout", unsatisfiedDuration)
-		core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+		core.ScaleExpectation.DeleteExpectations(key)
 	}
-	// If resourceVersion expectations have not satisfied yet, just skip this reconcile
-	core.ResourceVersionExpectations.Observe(box)
-	if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(box); !isSatisfied {
-		if unsatisfiedDuration < expectations.ExpectationTimeout {
-			logger.Info("Not satisfied resourceVersion for Sandbox, wait for cache event")
-			return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, true
+	if after := waitForResourceVersion(logger, box); after > 0 {
+		return after, nil
+	}
+	if observed != nil {
+		if after := waitForResourceVersion(logger, observed); after > 0 {
+			return after, nil
 		}
-		logger.Info("ResourceVersionExpectations unsatisfied overtime for Sandbox, wait for cache event timeout", "timeout", unsatisfiedDuration)
-		core.ResourceVersionExpectations.Delete(box)
-		// The cache is known to be stale relative to our last write. Rather than
-		// reconcile against it (which can compute a no-op transition and then
-		// return a far-future requeueAfter, deferring a pending wake to the next
-		// informer resync), retry shortly so the cache has time to catch up.
-		return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, true
 	}
+	markerPod, err := args.PrepareReclaim(ctx, r.Client)
+	if err != nil || markerPod == nil {
+		return 0, err
+	}
+	return waitForResourceVersion(logger, markerPod), nil
+}
 
-	if pod != nil {
-		core.ResourceVersionExpectations.Observe(pod)
-		if isSatisfied, unsatisfiedDuration := core.ResourceVersionExpectations.IsSatisfied(pod); !isSatisfied {
-			if unsatisfiedDuration < expectations.ExpectationTimeout {
-				klog.FromContext(ctx).Info("Not satisfied resourceVersion for Pod, wait for cache event", "pod", klog.KObj(pod))
-				return reconcile.Result{RequeueAfter: expectations.ExpectationTimeout - unsatisfiedDuration}, true
-			}
-			klog.FromContext(ctx).Info("ResourceVersionExpectations unsatisfied overtime for Pod, wait for cache event timeout", "pod", klog.KObj(pod), "timeout", unsatisfiedDuration)
-			core.ResourceVersionExpectations.Delete(pod)
-			// Do not continue with a known-stale cached Pod; requeue briefly before reading it again.
-			return reconcile.Result{RequeueAfter: staleCacheRequeueInterval}, true
-		}
+func waitForResourceVersion(logger klog.Logger, obj client.Object) time.Duration {
+	// IsSatisfied also clears the expectation once the informer catches up.
+	satisfied, elapsed := core.ResourceVersionExpectations.IsSatisfied(obj)
+	if satisfied {
+		return 0
 	}
-	return reconcile.Result{}, false
+	if remaining := expectations.ExpectationTimeout - elapsed; remaining > 0 {
+		logger.Info("Waiting for cached resource version", "object", klog.KObj(obj), "remaining", remaining)
+		return remaining
+	}
+	// A timeout still leaves a stale object. Retry soon so a no-op transition
+	// cannot defer a pending wake until a distant timer or informer resync.
+	logger.Info("Timed out waiting for cached resource version", "object", klog.KObj(obj), "elapsed", elapsed)
+	core.ResourceVersionExpectations.Delete(obj)
+	return staleCacheRequeueInterval
 }
 
 // applyCreationRateLimitRequeue extends the requeue for high-priority sandboxes
@@ -554,6 +561,17 @@ func (r *SandboxReconciler) ensurePhase(ctx context.Context, logger klog.Logger,
 		// idempotent once pause finishes.
 		return requeueAfter, nil, endSpan, r.getControl(args.Pod).EnsureSandboxPaused(ctx, args)
 	case agentsv1alpha1.SandboxResuming:
+		if args.Box.Spec.Paused && agentsv1alpha1.PauseStrategyTypeFor(args.Box) == agentsv1alpha1.PauseStrategyReclaim {
+			// Persist cancellation before cleanup so an immediate wake still waits for deletion.
+			newStatus := args.NewStatus
+			newStatus.Phase = agentsv1alpha1.SandboxPaused
+			utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+			utils.SetSandboxCondition(newStatus, metav1.Condition{
+				Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionFalse,
+				Reason: agentsv1alpha1.SandboxPausedReasonPending, LastTransitionTime: metav1.Now(),
+			})
+			return requeueAfter, nil, nil, nil
+		}
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxResumed)
 		// Once the resume succeeds, run the common resume finalization: drop
 		// the Paused condition and remove the pause finalizer.
@@ -767,9 +785,15 @@ func (r *SandboxReconciler) finalizeResumePhase(ctx context.Context, args core.E
 	if !controllerutil.ContainsFinalizer(box, core.SandboxFinalizer) {
 		return
 	}
-	if _, err := utils.PatchFinalizer(ctx, r.Client, box, utils.RemoveFinalizerOpType, core.SandboxFinalizer); err != nil {
+	updated, err := utils.PatchFinalizer(ctx, r.Client, box, utils.RemoveFinalizerOpType, core.SandboxFinalizer)
+	if err != nil {
 		klog.FromContext(ctx).Error(err, "failed to remove finalizer after resume, proceeding anyway", "sandbox", klog.KObj(box))
 		return
+	}
+	// Only carry our own finalizer write into the Reclaim confirmation if
+	// the receiver spec is still the one checked during resume.
+	if newStatus.ReclaimCount > box.Status.ReclaimCount && updated.GetGeneration() == box.Generation {
+		box.ResourceVersion = updated.GetResourceVersion()
 	}
 	klog.FromContext(ctx).Info("Removed finalizer after resume", "sandbox", klog.KObj(box))
 }
@@ -905,8 +929,14 @@ func (r *SandboxReconciler) addSandboxHashAnnotation(ctx context.Context, box *a
 }
 
 func (r *SandboxReconciler) updateSandboxStatus(ctx context.Context, newStatus agentsv1alpha1.SandboxStatus, box *agentsv1alpha1.Sandbox) error {
+	_, err := r.patchSandboxStatus(ctx, newStatus, box)
+	return err
+}
+
+// patchSandboxStatus returns the API server response only when the write succeeded.
+func (r *SandboxReconciler) patchSandboxStatus(ctx context.Context, newStatus agentsv1alpha1.SandboxStatus, box *agentsv1alpha1.Sandbox) (*agentsv1alpha1.Sandbox, error) {
 	if reflect.DeepEqual(box.Status, newStatus) {
-		return nil
+		return nil, nil
 	}
 	oldPhase := box.Status.Phase
 	var oldRoute sandboxroute.Route
@@ -934,11 +964,14 @@ func (r *SandboxReconciler) updateSandboxStatus(ctx context.Context, newStatus a
 		agentsv1alpha1.PodInfo
 		PodIP string `json:"podIP"`
 	}
-	// The UID precondition keeps a same-name replacement from receiving this
-	// status or reporting its completion. Completion counting is best-effort
-	// under concurrent writers because the cached old status is not CAS-guarded.
+	// Fence name reuse on every write. Confirm a warm handoff only against
+	// the checked version so a concurrent spec edit retries from Resuming.
+	metadata := map[string]interface{}{"uid": box.UID}
+	if newStatus.ReclaimCount > box.Status.ReclaimCount {
+		metadata["resourceVersion"] = box.ResourceVersion
+	}
 	patchBytes, err := json.Marshal(map[string]interface{}{
-		"metadata": map[string]interface{}{"uid": box.UID},
+		"metadata": metadata,
 		"status": struct {
 			agentsv1alpha1.SandboxStatus
 			// Explicit null removes abandoned conditions despite omitempty on SandboxStatus.
@@ -952,20 +985,21 @@ func (r *SandboxReconciler) updateSandboxStatus(ctx context.Context, newStatus a
 	})
 	if err != nil {
 		tracing.EndSpan(ctx, span, err)
-		return fmt.Errorf("marshal sandbox status patch: %w", err)
+		return nil, fmt.Errorf("marshal sandbox status patch: %w", err)
 	}
 	rcvObject := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: box.Namespace, Name: box.Name}}
 	err = r.Status().Patch(ctx, rcvObject, client.RawPatch(types.MergePatchType, patchBytes))
 	tracing.EndSpan(ctx, span, client.IgnoreNotFound(err))
 	if errors.IsNotFound(err) {
 		// No status write occurred: leave expectations, metrics and box untouched.
-		return nil
+		return nil, nil
 	}
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "update sandbox status failed", "sandbox", klog.KObj(box), "patchStatus", string(patchBytes))
-		return err
+		return nil, err
 	}
 	core.ResourceVersionExpectations.Expect(rcvObject)
+	core.LogReclaimBindingSaved(ctx, box, rcvObject)
 	reservedFailed := sandboxobservation.IsReservedFailedSandbox(rcvObject.Labels)
 	if r.syncRouteWithPeers != nil && (reservedFailed || utils.IsSandboxDelivered(rcvObject) || sandboxtemplate.VersionOwnerReference(rcvObject) != nil) {
 		newRoute := sandboxRouteDeletion(rcvObject)
@@ -994,7 +1028,7 @@ func (r *SandboxReconciler) updateSandboxStatus(ctx context.Context, newStatus a
 	r.recordSandboxPhaseEvent(box, oldPhase, newStatus)
 	// Update metrics after status change (pod=nil: container metrics already recorded in Reconcile)
 	recordSandboxMetrics(box, nil)
-	return nil
+	return rcvObject, nil
 }
 
 func (r *SandboxReconciler) recordSandboxPhaseEvent(box *agentsv1alpha1.Sandbox, oldPhase agentsv1alpha1.SandboxPhase, newStatus agentsv1alpha1.SandboxStatus) {
@@ -1058,16 +1092,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 
 	switch newStatus.Phase {
 	case agentsv1alpha1.SandboxPending:
-		// A leftover pod from a previous sandbox generation with the same name
-		// (issue #756) must not drive status: treat it as absent so its terminal
-		// phase cannot complete the new sandbox.
-		if pod != nil {
-			if _, stale := core.StaleSandboxPodOwner(pod, box); stale {
-				pod = nil
-			}
-		}
-		updateStatusIfPodCompleted(pod, newStatus)
-		if isSandboxCompletedPhase(newStatus.Phase) {
+		if core.UpdateStatusIfPodCompleted(pod, newStatus) {
 			return newStatus, true
 		}
 	case agentsv1alpha1.SandboxRunning:
@@ -1078,7 +1103,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 		// This prevents the sandbox from getting stuck in Failed with dirty
 		// claim metadata when the Pod dies between claim-release and the next reconcile.
 		if isRecycleTriggered(box) {
-			if hasPVCVolumes(box) {
+			if utils.SandboxHasPVCVolumes(box) {
 				r.rejectRecycle(ctx, box, newStatus, "recycle is not supported for sandboxes with persistent volume claims")
 			} else {
 				logger.Info("Detected recycle trigger")
@@ -1092,10 +1117,9 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 		if pod == nil || !pod.DeletionTimestamp.IsZero() {
 			newStatus.Phase = agentsv1alpha1.SandboxFailed
 			newStatus.Message = "Pod Not Found"
-		} else {
-			updateStatusIfPodCompleted(pod, newStatus)
+			return newStatus, true
 		}
-		if isSandboxCompletedPhase(newStatus.Phase) {
+		if core.UpdateStatusIfPodCompleted(pod, newStatus) {
 			return newStatus, true
 		}
 
@@ -1246,22 +1270,6 @@ func isRecycleTriggered(box *agentsv1alpha1.Sandbox) bool {
 		box.Annotations[agentsv1alpha1.AnnotationCleanupEnabled] == agentsv1alpha1.True
 }
 
-// hasPVCVolumes returns true if the sandbox has VolumeClaimTemplates or its pod
-// template references any PersistentVolumeClaim volumes.
-func hasPVCVolumes(box *agentsv1alpha1.Sandbox) bool {
-	if len(box.Spec.VolumeClaimTemplates) > 0 {
-		return true
-	}
-	if box.Spec.Template != nil {
-		for _, vol := range box.Spec.Template.Spec.Volumes {
-			if vol.PersistentVolumeClaim != nil {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // rejectRecycle sets a Recycling condition with reason RecycleRejected and records a
 // Warning event. The sandbox stays in its current phase (Running or Paused).
 // The msg parameter provides the specific rejection reason.
@@ -1315,19 +1323,6 @@ func determineUpgradeResumeReason(
 		return agentsv1alpha1.SandboxUpgradingReasonUpgradePod
 	default:
 		return agentsv1alpha1.SandboxUpgradingReasonPreUpgrade
-	}
-}
-
-func updateStatusIfPodCompleted(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus) {
-	if pod == nil || !pod.DeletionTimestamp.IsZero() {
-		return
-	}
-	if pod.Status.Phase == corev1.PodSucceeded {
-		newStatus.Phase = agentsv1alpha1.SandboxSucceeded
-		newStatus.Message = "Pod status phase is Succeeded"
-	} else if pod.Status.Phase == corev1.PodFailed {
-		newStatus.Phase = agentsv1alpha1.SandboxFailed
-		newStatus.Message = "Pod status phase is Failed"
 	}
 }
 

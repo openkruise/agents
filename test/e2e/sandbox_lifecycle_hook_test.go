@@ -19,6 +19,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -264,6 +265,55 @@ var _ = Describe("Sandbox Pause/Resume Lifecycle Hooks", func() {
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Reason).To(Equal(agentsv1alpha1.SandboxLifecycleHookReasonSucceeded))
 	})
+
+	DescribeTable("Reclaim runs postResume on the delivered Pod", func(changeReceiverImage bool) {
+		const marker = "/tmp/reclaim-post-resume"
+		// PostResume runs through envd after /init has restored the claim's envVars.
+		sandbox := newHookSandbox("", `echo "$RECLAIM_MESSAGE" > `+marker)
+		pool, _ := claimAndPauseForReclaim(ctx, sandbox, 1)
+		sandboxUID := sandbox.UID
+		donor, donorPod := waitForReclaimDonor(ctx, pool, "")
+
+		By("Resuming on the already running donor Pod")
+		if changeReceiverImage {
+			sandbox.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate}
+			sandbox.Spec.Template.Spec.Containers[0].Image = "centos:8"
+		}
+		sandbox.Spec.Paused = false
+		Expect(updateSandboxSpec(ctx, sandbox)).To(Succeed())
+		adopted := waitForBoundSandboxPod(ctx, sandbox)
+		expectReclaimMetadata(sandbox, adopted)
+		Expect(sandbox.Spec.Template.Spec.Containers[0].Image).To(Equal(donor.Spec.Template.Spec.Containers[0].Image))
+		var original corev1.ContainerStatus
+		Expect(donorPod.Status.ContainerStatuses).To(ContainElement(HaveField("Name", "test-container"), &original))
+		Expect(original.ContainerID).NotTo(BeEmpty())
+		Expect(adopted.Status.ContainerStatuses).To(ContainElement(And(
+			HaveField("Name", original.Name), HaveField("ContainerID", original.ContainerID),
+			HaveField("RestartCount", original.RestartCount),
+		)))
+		Expect(sandbox.UID).To(Equal(sandboxUID))
+		Expect(adopted.Name).To(Equal(donorPod.Name))
+		Expect(adopted.Name).NotTo(Equal(sandbox.Name))
+		Expect(adopted.UID).To(Equal(donorPod.UID))
+		Expect(sandbox.Status.ReclaimCount).To(Equal(int32(1)))
+		Expect(sandbox.Annotations).NotTo(HaveKey(agentsv1alpha1.AnnotationReclaimAdoptedFrom))
+		condition := hookCondition(sandbox, agentsv1alpha1.SandboxConditionPostResumeHook)
+		Expect(condition).NotTo(BeNil())
+		Expect(condition.Status).To(Equal(metav1.ConditionTrue))
+		Expect(condition.Reason).To(Equal(agentsv1alpha1.SandboxLifecycleHookReasonSucceeded))
+		output, err := exec.CommandContext(ctx, "kubectl", "exec", "-n", adopted.Namespace, adopted.Name,
+			"-c", "test-container", "--", "cat", marker).CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), "%s", output)
+		Expect(string(output)).To(ContainSubstring("reclaim-ready"))
+
+		By("Removing the donor Sandbox and replenishing the pool")
+		waitForSandboxResourceDeletion(ctx, donor)
+		_, replenished := waitForReclaimDonor(ctx, pool, donor.UID)
+		Expect(replenished.UID).NotTo(Equal(adopted.UID))
+	},
+		Entry("with the original image", false),
+		Entry("with a different receiver image and InplaceUpdate policy", true),
+	)
 
 	It("should publish Ready after a failed postResume (completion-gated, not success-gated)", func() {
 		sandbox := newHookSandbox("", "exit 1")

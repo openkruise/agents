@@ -39,6 +39,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
@@ -46,6 +47,7 @@ import (
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	"github.com/openkruise/agents/pkg/utils/inplaceupdate"
 	"github.com/openkruise/agents/pkg/utils/sidecarutils"
+	testutils "github.com/openkruise/agents/test/utils"
 )
 
 func defaultCommonSyncStatusFromPod(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus, syncReadyCondition bool) {
@@ -296,40 +298,6 @@ func TestCommonControl_EnsureSandboxRunning(t *testing.T) {
 			wantErr:  false,
 		},
 		{
-			name: "pod is running but owned by previous sandbox generation, should stay pending",
-			args: EnsureFuncArgs{
-				Pod: &corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-sandbox",
-						Namespace: "default",
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion: agentsv1alpha1.SchemeGroupVersion.String(),
-								Kind:       "Sandbox",
-								Name:       "test-sandbox",
-								UID:        "old-uid",
-							},
-						},
-					},
-					Status: corev1.PodStatus{
-						Phase: corev1.PodRunning,
-					},
-				},
-				Box: &agentsv1alpha1.Sandbox{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-sandbox",
-						Namespace: "default",
-						UID:       "current-uid",
-					},
-				},
-				NewStatus: &agentsv1alpha1.SandboxStatus{
-					Phase: agentsv1alpha1.SandboxPending,
-				},
-			},
-			podExist: true,
-			wantErr:  false,
-		},
-		{
 			name:        "feature gate enabled, threshold exceeded, normal sandbox rate-limited",
 			featureGate: true,
 			setupRL: func(rl *RateLimiter) {
@@ -479,13 +447,6 @@ func TestCommonControl_EnsureSandboxRunning(t *testing.T) {
 
 			// If pod is running, verify status was updated
 			if tt.args.Pod != nil && tt.args.Pod.Status.Phase == corev1.PodRunning {
-				if _, stale := StaleSandboxPodOwner(tt.args.Pod, tt.args.Box); stale {
-					// A stale pod must not be adopted: phase stays Pending.
-					if tt.args.NewStatus.Phase != agentsv1alpha1.SandboxPending {
-						t.Errorf("Expected sandbox phase to stay Pending for stale pod, got %v", tt.args.NewStatus.Phase)
-					}
-					return
-				}
 				if tt.args.NewStatus.Phase != agentsv1alpha1.SandboxRunning {
 					t.Errorf("Expected sandbox phase to be Running, got %v", tt.args.NewStatus.Phase)
 				}
@@ -1895,13 +1856,15 @@ func TestCommonControl_EnsureSandboxPaused(t *testing.T) {
 	_ = agentsv1alpha1.AddToScheme(scheme)
 
 	tests := []struct {
-		name      string
-		args      EnsureFuncArgs
-		podExists bool
-		wantErr   bool
+		name       string
+		args       EnsureFuncArgs
+		podExists  bool
+		wantErr    bool
+		wantReason string
 	}{
 		{
-			name: "pod does not exist, should mark paused",
+			name:       "pod does not exist, should mark paused",
+			wantReason: agentsv1alpha1.SandboxPausedReasonStopPauseSucceed,
 			args: EnsureFuncArgs{
 				Pod: nil,
 				Box: &agentsv1alpha1.Sandbox{
@@ -2087,6 +2050,19 @@ func TestCommonControl_EnsureSandboxPaused(t *testing.T) {
 			podExists: false,
 			wantErr:   false,
 		},
+		{
+			name: "Reclaim completes after the Pod is gone",
+			args: EnsureFuncArgs{
+				Box: &agentsv1alpha1.Sandbox{
+					ObjectMeta: metav1.ObjectMeta{Name: "reclaim", Namespace: "default", Finalizers: []string{SandboxFinalizer}},
+					Spec:       agentsv1alpha1.SandboxSpec{PauseStrategy: &agentsv1alpha1.PauseStrategy{Type: agentsv1alpha1.PauseStrategyReclaim}},
+				},
+				NewStatus: &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{{
+					Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionFalse,
+				}}},
+			},
+			wantReason: agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed,
+		},
 	}
 
 	for _, tt := range tests {
@@ -2110,6 +2086,13 @@ func TestCommonControl_EnsureSandboxPaused(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Errorf("EnsureSandboxPaused() error = %v, wantErr %v", err, tt.wantErr)
 				return
+			}
+
+			if tt.wantReason != "" {
+				cond := sandboxobservation.Condition(tt.args.NewStatus, string(agentsv1alpha1.SandboxConditionPaused))
+				require.NotNil(t, cond)
+				assert.Equal(t, metav1.ConditionTrue, cond.Status)
+				assert.Equal(t, tt.wantReason, cond.Reason)
 			}
 
 			// Verify finalizer is present (added by preparePausedPhase before EnsureSandboxPaused)
@@ -2783,6 +2766,25 @@ func TestCommonControl_EnsureSandboxTerminated(t *testing.T) {
 	}
 }
 
+func TestEnsureSandboxTerminatedPreservesTransferredPod(t *testing.T) {
+	ctx := t.Context()
+	newOwner, oldOwner, pod := testutils.NewReclaimHandoff()
+	pod.Name = oldOwner.Name
+	cli := reclaimTestClient(t, pod)
+	key := client.ObjectKeyFromObject(pod)
+	observed := &corev1.Pod{}
+	require.NoError(t, cli.Get(ctx, key, observed))
+	pod = observed.DeepCopy()
+	pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(newOwner, sandboxControllerKind)}
+	require.NoError(t, cli.Update(ctx, pod))
+
+	control := &commonControl{Client: cli}
+	err := control.EnsureSandboxTerminated(ctx, EnsureFuncArgs{Box: oldOwner, Pod: observed})
+	require.True(t, apierrors.IsConflict(err), "got %v", err)
+	require.NoError(t, cli.Get(ctx, key, pod))
+	assert.True(t, metav1.IsControlledBy(pod, newOwner))
+}
+
 func TestPodControl_CreatePod(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
@@ -3160,33 +3162,54 @@ func TestPodControl_CreatePod_AlreadyExists(t *testing.T) {
 			},
 		},
 	}
-	existingPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "test-sandbox",
-			Namespace:       "default",
-			UID:             types.UID("existing-pod-uid"),
-			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sandbox, sandboxControllerKind)},
-		},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "main", Image: "nginx:latest"}},
-		},
+	old := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: sandbox.Name, Namespace: sandbox.Namespace, UID: "old-uid"},
 	}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existingPod).Build()
-	control := NewPodControl(cli, record.NewFakeRecorder(10), GeneratePodFromSandbox)
-
-	newStatus := &agentsv1alpha1.SandboxStatus{UpdateRevision: "rev1"}
-	pod, err := control.CreatePod(context.TODO(), CreatePodArgs{
-		Box:       sandbox,
-		NewStatus: newStatus,
-	})
-	if err != nil {
-		t.Fatalf("CreatePod() should succeed on AlreadyExists, got error = %v", err)
+	recipient := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "recipient", Namespace: sandbox.Namespace, UID: "recipient-uid"},
 	}
-	if pod == nil {
-		t.Fatal("expected non-nil pod")
+	for _, tt := range []struct {
+		name         string
+		owner        *agentsv1alpha1.Sandbox
+		deleting     bool
+		wantExisting bool
+	}{
+		{name: "current Pod", owner: sandbox, wantExisting: true},
+		{name: "current Pod is deleting", owner: sandbox, deleting: true},
+		{name: "old generation", owner: old},
+		{name: "Pod without a Sandbox owner"},
+		{name: "Pod transferred to a live Sandbox", owner: recipient},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			existingPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: sandbox.Name, Namespace: sandbox.Namespace, UID: "existing-pod-uid",
+			}}
+			if tt.owner != nil {
+				existingPod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(tt.owner, sandboxControllerKind)}
+			}
+			if tt.deleting {
+				now := metav1.Now()
+				existingPod.DeletionTimestamp = &now
+				existingPod.Finalizers = []string{"test/finalizer"}
+			}
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sandbox, recipient, existingPod).Build()
+			control := NewPodControl(cli, record.NewFakeRecorder(10), GeneratePodFromSandbox)
+			status := &agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxPending, UpdateRevision: "rev1"}
+			pod, err := control.CreatePod(t.Context(), CreatePodArgs{Box: sandbox.DeepCopy(), NewStatus: status})
+			switch {
+			case tt.wantExisting:
+				require.NoError(t, err)
+				require.NotNil(t, pod)
+				assert.Equal(t, existingPod.UID, pod.UID)
+				assert.Equal(t, existingPod.Name, pod.Name)
+				assert.Equal(t, existingPod.Name, status.PodInfo.Name)
+			default:
+				require.True(t, apierrors.IsAlreadyExists(err), "got %v", err)
+				assert.Nil(t, pod)
+				assert.Empty(t, status.PodInfo.Name)
+			}
+		})
 	}
-	assert.Equal(t, existingPod.Name, pod.Name)
-	assert.Equal(t, existingPod.Name, newStatus.PodInfo.Name)
 }
 
 func TestPodControl_CreatePod_WithSidecarInjection(t *testing.T) {
@@ -5189,6 +5212,186 @@ func TestCommonControlEnsureSandboxUpgradedClearsPostResumeMarkerOnSuccess(t *te
 				require.NotNil(t, marker)
 				assert.Equal(t, tt.markerReason, marker.Reason)
 			}
+		})
+	}
+}
+
+func TestCommonControl_handleResume_Reclaim(t *testing.T) {
+	newControl := func(t *testing.T, objs ...client.Object) (SandboxControl, client.Client, *record.FakeRecorder) {
+		t.Helper()
+		cli := reclaimTestClient(t, objs...)
+		recorder := record.NewFakeRecorder(20)
+		return NewCommonControl(SandboxControlArgs{
+			Client: cli, APIReader: cli, Recorder: recorder,
+			PodControl: NewPodControl(cli, recorder, GeneratePodFromSandbox),
+		}), cli, recorder
+	}
+
+	t.Run("adopts a warm pod instead of creating one", func(t *testing.T) {
+		box, donor, pod := testutils.NewReclaimHandoff()
+		box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate}
+		// The previous Pod failed delivery at the same template revision.
+		box.Status.Conditions = append(box.Status.Conditions, metav1.Condition{
+			Type: string(agentsv1alpha1.SandboxConditionInplaceUpdate), Status: metav1.ConditionFalse,
+			Reason: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdateRejected,
+		})
+		box.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = "true"
+		metav1.SetMetaDataAnnotation(&donor.ObjectMeta, agentsv1alpha1.AnnotationExternalSandboxWebhook, "true")
+		approver := &fakeGateApprover{err: fmt.Errorf("approval pending")}
+		externalhook.Register(approver)
+		t.Cleanup(func() { externalhook.Register(nil) })
+		control, cli, _ := newControl(t, box, donor, pod)
+		newStatus := box.Status.DeepCopy()
+
+		require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: box, NewStatus: newStatus}))
+		require.Equal(t, pod.Name, newStatus.PodInfo.Name)
+		cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+		require.NotNil(t, cond)
+		require.Equal(t, metav1.ConditionFalse, cond.Status)
+		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
+		require.Zero(t, newStatus.ReclaimCount)
+		box.Status = *newStatus
+		require.NoError(t, cli.Status().Update(t.Context(), box))
+		boundPod := &corev1.Pod{}
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(pod), boundPod))
+		newStatus = box.Status.DeepCopy()
+		require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Pod: boundPod, Box: box, NewStatus: newStatus}))
+		require.Equal(t, agentsv1alpha1.SandboxRunning, newStatus.Phase)
+		cond = sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
+		require.NotNil(t, cond)
+		require.Equal(t, metav1.ConditionTrue, cond.Status)
+		require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, cond.Reason)
+		require.NotNil(t, sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized)))
+		require.True(t, apierrors.IsNotFound(cli.Get(t.Context(), client.ObjectKeyFromObject(box), &corev1.Pod{})))
+
+		// Approval runs during initialization, with the new binding on the receiver.
+		require.Zero(t, approver.called)
+		box.Status = *newStatus
+		args := EnsureFuncArgs{Pod: boundPod, Box: box, NewStatus: box.Status.DeepCopy()}
+		_, err := control.EnsureSandboxUpdated(t.Context(), args)
+		require.ErrorIs(t, err, approver.err)
+		require.NotNil(t, approver.got)
+		require.Equal(t, box.UID, approver.got.UID)
+		require.Equal(t, pod.UID, approver.got.Status.PodInfo.PodUID)
+		box.Status = *args.NewStatus
+		require.False(t, sandboxobservation.Ready(box))
+
+		approver.err = nil
+		args.NewStatus = box.Status.DeepCopy()
+		_, err = control.EnsureSandboxUpdated(t.Context(), args)
+		require.NoError(t, err)
+		box.Status = *args.NewStatus
+		require.True(t, sandboxobservation.Ready(box))
+		require.EqualValues(t, 1, box.Status.ReclaimCount)
+	})
+
+	for _, policy := range []agentsv1alpha1.SandboxUpgradePolicyType{
+		"", agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate, agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate,
+		agentsv1alpha1.SandboxUpgradePolicyRecreate, agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore,
+	} {
+		t.Run("uses the donor template without upgrading the Pod/policy="+string(policy), func(t *testing.T) {
+			ctx := t.Context()
+			box, donor, pod := testutils.NewReclaimHandoff()
+			if policy != "" {
+				box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: policy}
+			}
+			if policy == agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate {
+				box.Spec.UpgradePolicy.Installer = &agentsv1alpha1.InstallerSpec{Image: "installer:v1"}
+				box.Spec.UpgradePolicy.PatchVersion = "v1"
+				box.Status.InstalledPatchVersion = "v1"
+			}
+			box.Status.ReclaimCount = 2
+			box.Spec.Template.Spec.Containers[0].Image = "app:old"
+			box.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "OLD", Value: "true"}}
+			box.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+			box.Annotations = map[string]string{}
+			box.Status.UpdateRevision, box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = revision.HashPodTemplate(box.Spec.Template)
+			box.Spec.Lifecycle = &agentsv1alpha1.SandboxLifecycle{PostResume: &agentsv1alpha1.LifecycleAction{Exec: &corev1.ExecAction{Command: []string{"restore"}}}}
+			control, cli, _ := newControl(t, box, donor, pod)
+			args := EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()}
+			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
+			require.Equal(t, pod.UID, args.NewStatus.PodInfo.PodUID)
+			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), box))
+			require.Equal(t, donor.Spec.Template, box.Spec.Template)
+			hash, immutable := revision.HashPodTemplate(box.Spec.Template)
+			require.Equal(t, hash, args.NewStatus.UpdateRevision)
+			require.Equal(t, immutable, box.Annotations[agentsv1alpha1.SandboxHashImmutablePart])
+			require.NotNil(t, box.Spec.Lifecycle.PostResume)
+			if policy != "" {
+				require.Equal(t, policy, box.Spec.UpgradePolicy.Type)
+			}
+			box.Status = *args.NewStatus
+			require.NoError(t, cli.Status().Update(ctx, box))
+			require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+			require.Equal(t, donor.Spec.Template.Spec, pod.Spec)
+			require.Equal(t, hash, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+			require.NotContains(t, pod.Annotations, inplaceupdate.PodAnnotationInPlaceUpdateStateKey)
+
+			args.Pod, args.NewStatus = pod, box.Status.DeepCopy()
+			pod.Status.Conditions[0].Status = corev1.ConditionFalse
+			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
+			require.Equal(t, agentsv1alpha1.SandboxResuming, args.NewStatus.Phase)
+			require.EqualValues(t, 2, args.NewStatus.ReclaimCount)
+			resumed := sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionResumed))
+			require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimDrift, resumed.Reason)
+			require.Nil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.RuntimeInitialized)))
+			require.Nil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook)))
+			pod.Status.Conditions[0].Status = corev1.ConditionTrue
+			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
+			require.Equal(t, agentsv1alpha1.SandboxRunning, args.NewStatus.Phase)
+			require.NotNil(t, sandboxobservation.Condition(args.NewStatus, string(agentsv1alpha1.SandboxConditionPostResumeHook)))
+			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
+			require.EqualValues(t, 3, args.NewStatus.ReclaimCount)
+		})
+	}
+
+	t.Run("upgrade trigger resumes the previous template before applying the update", func(t *testing.T) {
+		ctx := t.Context()
+		box, donor, warm := testutils.NewReclaimHandoff()
+		box.Spec.Runtimes, donor.Spec.Runtimes = nil, nil
+		t.Cleanup(func() { ScaleExpectation.DeleteExpectations(GetControllerKey(box)) })
+		box.Spec.Paused = true
+		box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate}
+		box.Annotations = map[string]string{agentsv1alpha1.AnnotationUpgradeResumeTrigger: agentsv1alpha1.True}
+		box.Spec.Template.Spec.Containers[0].Image = "app:old"
+		box.Status.UpdateRevision, _ = revision.HashPodTemplate(box.Spec.Template)
+		box.Status.Phase = agentsv1alpha1.SandboxUpgrading
+		box.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue}}
+		control, cli, _ := newControl(t, box, donor, warm)
+		status := box.Status.DeepCopy()
+		require.NoError(t, control.EnsureSandboxUpgraded(ctx, EnsureFuncArgs{Box: box, NewStatus: status}))
+		require.Equal(t, "app:old", box.Spec.Template.Spec.Containers[0].Image)
+		cold := &corev1.Pod{}
+		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(box), cold))
+		require.Equal(t, "app:old", cold.Spec.Containers[0].Image)
+		require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(warm), warm))
+		require.True(t, utils.IsPodOwnedBySandbox(warm, donor))
+	})
+
+	for _, tt := range []struct {
+		podPhase     corev1.PodPhase
+		sandboxPhase agentsv1alpha1.SandboxPhase
+	}{
+		{corev1.PodFailed, agentsv1alpha1.SandboxFailed},
+		{corev1.PodSucceeded, agentsv1alpha1.SandboxSucceeded},
+	} {
+		t.Run(string(tt.podPhase)+" Pod ends the resume after donor cleanup", func(t *testing.T) {
+			box, donor, pod := testutils.NewReclaimHandoff()
+			seedReclaimAdoption(t, box, donor, pod)
+			lockReclaimDonor(box, donor)
+			pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)}
+			pod.Status.Phase = tt.podPhase
+			box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
+			control, cli, _ := newControl(t, box, donor, pod)
+			status := box.Status.DeepCopy()
+			require.NoError(t, control.EnsureSandboxResumed(t.Context(), EnsureFuncArgs{Box: box, NewStatus: status, Pod: pod}))
+			require.Equal(t, tt.sandboxPhase, status.Phase)
+			cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionResumed))
+			require.NotNil(t, cond)
+			require.Equal(t, metav1.ConditionFalse, cond.Status)
+			require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimFailed, cond.Reason)
+			require.Empty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+			require.True(t, apierrors.IsNotFound(cli.Get(t.Context(), client.ObjectKeyFromObject(donor), &agentsv1alpha1.Sandbox{})))
 		})
 	}
 }

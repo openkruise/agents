@@ -25,7 +25,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -69,9 +68,7 @@ func ensureStopPaused(
 			// cannot adopt the terminating pod.
 			ScaleExpectation.ExpectScale(key, expectations.Delete, pod.Name)
 			// Keep the pause incomplete if deletion fails so a subsequent reconcile can retry.
-			err := cli.Delete(ctx, pod,
-				client.Preconditions{UID: &pod.UID},
-				&client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))})
+			err := cli.Delete(ctx, pod, client.GracePeriodSeconds(5), podDeletePreconditions(pod))
 			if err != nil {
 				ScaleExpectation.ObserveScale(key, expectations.Delete, pod.Name)
 				if !errors.IsNotFound(err) {
@@ -104,6 +101,14 @@ func ensureStopPaused(
 	})
 	klog.FromContext(ctx).Info("Pod deletion requirement satisfied, pause phase completed", "sandbox", klog.KObj(box))
 	return nil
+}
+
+func podDeletePreconditions(pod *corev1.Pod) client.Preconditions {
+	preconditions := client.Preconditions{UID: &pod.UID}
+	if pod.ResourceVersion != "" {
+		preconditions.ResourceVersion = &pod.ResourceVersion
+	}
+	return preconditions
 }
 
 // ensureCheckpointPaused handles the Checkpoint pause strategy:
@@ -142,10 +147,15 @@ func ensureCheckpointPaused(
 // Pending when a postResume hook is configured, absent otherwise. The marker
 // is the hand-off signal EnsureSandboxUpdated reacts to.
 func markResumeSucceeded(box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) {
+	reason, message := agentsv1alpha1.SandboxResumeReasonResumePod, ""
+	if cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed)); isReclaimAdoptionCondition(cond) {
+		reason, message = cond.Reason, cond.Message
+	}
 	utils.SetSandboxCondition(newStatus, metav1.Condition{
 		Type:               string(agentsv1alpha1.SandboxConditionResumed),
 		Status:             metav1.ConditionTrue,
-		Reason:             agentsv1alpha1.SandboxResumeReasonResumePod,
+		Reason:             reason,
+		Message:            message,
 		LastTransitionTime: metav1.Now(),
 	})
 	utils.SetSandboxCondition(newStatus, metav1.Condition{
@@ -169,16 +179,25 @@ func markResumeSucceeded(box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.
 	}
 }
 
-// StaleSandboxPodOwner returns the UID of the Sandbox owner reference on pod
-// when it does not match the current sandbox, i.e. the pod is a leftover from
-// a previous sandbox generation with the same name (see issue #756) or has been
-// adopted by another Sandbox.
-// Returns "", false when the pod is owned by the current sandbox or carries
-// no Sandbox owner reference.
-func StaleSandboxPodOwner(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) (types.UID, bool) {
-	ref := utils.GetSandboxOwnerReference(pod)
-	if ref == nil || ref.UID == box.UID {
-		return "", false
+func isReclaimAdoptionCondition(cond *metav1.Condition) bool {
+	return cond != nil && (cond.Reason == agentsv1alpha1.SandboxResumeReasonReclaimAdopt ||
+		cond.Reason == agentsv1alpha1.SandboxResumeReasonReclaimDrift)
+}
+
+// UpdateStatusIfPodCompleted records the outcome of an observed, non-terminating Pod.
+func UpdateStatusIfPodCompleted(pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) bool {
+	if pod == nil || !pod.DeletionTimestamp.IsZero() {
+		return false
 	}
-	return ref.UID, true
+	switch pod.Status.Phase {
+	case corev1.PodSucceeded:
+		status.Phase = agentsv1alpha1.SandboxSucceeded
+		status.Message = "Pod status phase is Succeeded"
+	case corev1.PodFailed:
+		status.Phase = agentsv1alpha1.SandboxFailed
+		status.Message = "Pod status phase is Failed"
+	default:
+		return false
+	}
+	return true
 }

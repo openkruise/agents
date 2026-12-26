@@ -1665,6 +1665,18 @@ func TestSyncConditions(t *testing.T) {
 			wantTransition: &claimTime,
 		},
 		{
+			name: "reclaimed Pod - pre-resume idle time does not count",
+			box:  makeClaimedBox([]agentsv1alpha1.Probe{validProbe}, claimTime.Format(time.RFC3339)),
+			pod:  podWithConditionAt(condType, corev1.ConditionTrue, "", "inactive", lastTransition),
+			existingCond: []metav1.Condition{{
+				Type: string(agentsv1alpha1.SandboxConditionResumed), Status: metav1.ConditionTrue,
+				Reason: agentsv1alpha1.SandboxResumeReasonReclaimDrift, LastTransitionTime: newerTransition,
+			}},
+			wantCondCnt: 2, wantStatus: metav1.ConditionTrue,
+			wantReason: agentsv1alpha1.ProbeReasonSucceeded, wantMessage: "inactive",
+			wantTransition: &newerTransition,
+		},
+		{
 			name:           "claimed pool sandbox - post-claim transition kept",
 			box:            makeClaimedBox([]agentsv1alpha1.Probe{validProbe}, claimTime.Format(time.RFC3339)),
 			pod:            podWithConditionAt(condType, corev1.ConditionTrue, "", "active", newerTransition),

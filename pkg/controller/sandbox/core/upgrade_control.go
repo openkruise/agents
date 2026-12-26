@@ -591,7 +591,7 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 		if r.deletePodForUpgrade != nil {
 			err = r.deletePodForUpgrade(ctx, box, pod)
 		} else {
-			err = r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID})
+			err = r.Delete(ctx, pod, podDeletePreconditions(pod))
 		}
 		if err != nil {
 			ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Delete, pod.Name)
@@ -615,7 +615,7 @@ func (r *UpgradeControl) performRecreateUpgrade(ctx context.Context, args Ensure
 		// Both Recreate and CheckpointRestore render the new pod from the current
 		// template, so the runtime HTTPS capability of the new pod matches the
 		// current injection configuration and the stamp is accurate.
-		createArgs := CreatePodArgs{Box: box, NewStatus: newStatus, AdvertiseRuntimeTLS: true}
+		createArgs := CreatePodArgs{Box: box, NewStatus: newStatus, AdvertiseRuntimeTLS: true, GenerateName: args.GenerateName}
 		// For CheckpointRestore, set the checkpoint ID annotation so the
 		// checkpoint controller can restore the pod's writable layer.
 		if isCheckpointRestore {

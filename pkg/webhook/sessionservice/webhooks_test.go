@@ -73,6 +73,11 @@ func TestValidation(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, agents.AddToScheme(scheme))
 	handler := &ValidatingHandler{Decoder: admission.NewDecoder(scheme)}
+	reclaim := func(o *agents.SessionService) {
+		o.Spec.PauseStrategy = &agents.PauseStrategy{Type: agents.PauseStrategyReclaim}
+		o.Spec.VolumeClaimTemplates = nil
+		o.Spec.Template.Spec.Containers[0].VolumeMounts = nil
+	}
 	for _, tc := range []struct {
 		name    string
 		oldEdit func(*agents.SessionService)
@@ -82,6 +87,20 @@ func TestValidation(t *testing.T) {
 		message string
 	}{
 		{name: "create", allowed: true},
+		{name: "Reclaim without persistent state", edit: reclaim, allowed: true},
+		{name: "Reclaim with memory", edit: func(o *agents.SessionService) {
+			reclaim(o)
+			o.Spec.PersistentContents = []string{"memory"}
+		}, message: "spec.persistentContents"},
+		{name: "add ip persistence to Reclaim", update: true, oldEdit: reclaim, edit: func(o *agents.SessionService) {
+			o.Spec.PersistentContents = []string{"ip"}
+		}, message: "spec.persistentContents"},
+		{name: "enable Reclaim with PVC", update: true, edit: func(o *agents.SessionService) {
+			o.Spec.PauseStrategy = &agents.PauseStrategy{Type: agents.PauseStrategyReclaim}
+		}, message: "spec.volumeClaimTemplates"},
+		{name: "metadata update on legacy Reclaim spec", update: true, allowed: true, oldEdit: func(o *agents.SessionService) {
+			o.Spec.PauseStrategy = &agents.PauseStrategy{Type: agents.PauseStrategyReclaim}
+		}, edit: func(o *agents.SessionService) { o.Finalizers = []string{"example.com/cleanup"} }},
 		{name: "longest service DNS name", edit: func(p *agents.SessionService) { p.Name = strings.Repeat("a", 63) }, allowed: true},
 		{name: "service DNS name too long", edit: func(p *agents.SessionService) { p.Name = strings.Repeat("a", 64) }},
 		{name: "dotted service name", edit: func(p *agents.SessionService) { p.Name = "service.example" }},

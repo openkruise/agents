@@ -46,10 +46,6 @@ import (
 
 const CommonControlName = "common"
 
-// eventReasonPodOwnerMismatch is the event reason emitted when an existing
-// pod is owned by a previous sandbox generation with the same name.
-const eventReasonPodOwnerMismatch = "PodOwnerMismatch"
-
 // Container waiting reasons defined by kubelet (not exported as public constants in K8s API).
 const (
 	// WaitingReasonPodInitializing indicates init containers are still running.
@@ -81,6 +77,7 @@ type commonControl struct {
 	initializer          SandboxInitializer
 	recycleControl       *SandboxRecycleControl
 	upgradeControl       *UpgradeControl
+	reclaimControl       *ReclaimControl
 	syncStatusFromPod    func(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus, syncReadyCondition bool)
 }
 
@@ -119,6 +116,7 @@ func NewCommonControl(args SandboxControlArgs) SandboxControl {
 		lifecycleHooks:       lifecycleHooks,
 		initializer:          initializer,
 		recycleControl:       NewSandboxRecycleControl(args.Client, args.Recorder, args.RecycleConfig),
+		reclaimControl:       NewReclaimControl(args.Client, args.Recorder),
 		syncStatusFromPod: func(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus, syncReadyCondition bool) {
 			defaultSyncStatusFromPod(pod, newStatus, syncReadyCondition, classifyStartupFailure)
 		},
@@ -158,7 +156,7 @@ func (r *commonControl) EnsureSandboxRunning(ctx context.Context, args EnsureFun
 		if requeueAfter, shouldReturn := r.rateLimiter.getRateLimitDuration(ctx, pod, box); shouldReturn {
 			return requeueAfter, nil
 		}
-		podArgs := CreatePodArgs{Box: box, NewStatus: newStatus, AdvertiseRuntimeTLS: true}
+		podArgs := CreatePodArgs{Box: box, NewStatus: newStatus, AdvertiseRuntimeTLS: true, GenerateName: args.GenerateName}
 		if isCheckpointClaimSandbox(box) {
 			cp, err := getCloneCheckpoint(ctx, r.Client, box)
 			if err != nil {
@@ -169,20 +167,6 @@ func (r *commonControl) EnsureSandboxRunning(ctx context.Context, args EnsureFun
 		}
 		_, err := r.podControl.CreatePod(ctx, podArgs)
 		return 0, err
-	}
-
-	// A pod owned by a previous sandbox generation with the same name must not
-	// be adopted (issue #756): stay Pending, surface an event, and wait for the
-	// GC controller to reclaim it. The pod watch retriggers the reconcile once
-	// it is gone, then a fresh pod is created.
-	if staleOwner, stale := StaleSandboxPodOwner(pod, box); stale {
-		klog.FromContext(ctx).Info("existing pod is owned by a previous sandbox generation, waiting for GC to delete it",
-			"sandbox", klog.KObj(box), "pod", klog.KObj(pod),
-			"podOwnerUID", string(staleOwner), "sandboxUID", string(box.UID))
-		r.recorder.Eventf(box, corev1.EventTypeWarning, eventReasonPodOwnerMismatch,
-			"pod %s is owned by sandbox uid %s, not the current sandbox uid %s; waiting for GC to delete it",
-			pod.Name, staleOwner, box.UID)
-		return 0, nil
 	}
 
 	r.syncStatusFromPod(pod, newStatus, true)
@@ -280,6 +264,14 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 	return 0, nil
 }
 
+// An adopted Pod retains its name. Always publish the actual binding.
+func podInfoFor(pod *corev1.Pod) agentsv1alpha1.PodInfo {
+	return agentsv1alpha1.PodInfo{
+		Name: pod.Name, PodUID: pod.UID,
+		PodIP: pod.Status.PodIP, NodeName: pod.Spec.NodeName,
+	}
+}
+
 // defaultSyncStatusFromPod is the default implementation of syncStatusFromPod.
 // It synchronizes Pod identity and, when requested, normalizes Ready failures
 // through the controller-specific startup failure normalizer.
@@ -291,15 +283,7 @@ func defaultSyncStatusFromPod(
 ) {
 	newStatus.NodeName = pod.Spec.NodeName
 	newStatus.SandboxIp = pod.Status.PodIP
-	newStatus.PodInfo = agentsv1alpha1.PodInfo{
-		// Recorded from the Pod rather than derived from the Sandbox name so that
-		// PodNameFor stays correct for a Sandbox bound to a Pod it does not own by
-		// name. For controller-created Pods the two are the same value.
-		Name:     pod.Name,
-		PodIP:    pod.Status.PodIP,
-		NodeName: pod.Spec.NodeName,
-		PodUID:   pod.UID,
-	}
+	newStatus.PodInfo = podInfoFor(pod)
 	if !syncReadyCondition {
 		return
 	}
@@ -357,8 +341,11 @@ func defaultSyncStatusFromPod(
 }
 
 func (r *commonControl) EnsureSandboxPaused(ctx context.Context, args EnsureFuncArgs) error {
-	// commonControl only supports the Stop pause strategy.
-	return ensureStopPaused(ctx, r.Client, args, agentsv1alpha1.SandboxPausedReasonStopPauseSucceed, true)
+	reason := agentsv1alpha1.SandboxPausedReasonStopPauseSucceed
+	if agentsv1alpha1.PauseStrategyTypeFor(args.Box) == agentsv1alpha1.PauseStrategyReclaim {
+		reason = agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed
+	}
+	return ensureStopPaused(ctx, r.Client, args, reason, true)
 }
 
 func (r *commonControl) EnsureSandboxResumed(ctx context.Context, args EnsureFuncArgs) error {
@@ -374,13 +361,16 @@ func (r *commonControl) EnsureSandboxResumed(ctx context.Context, args EnsureFun
 	return nil
 }
 
-// handleResume handles the core resume logic: creating the pod if missing and
-// setting conditions for resume completion and runtime re-initialization. It
-// does not change the sandbox phase — that is the caller's responsibility.
-// commonControl only supports the Stop pause strategy, so no checkpoint data
-// is involved. Paused-condition and finalizer cleanup happen in the
-// controller's finalizeResumePhase once Resumed=True.
+// handleResume obtains a Pod and prepares ordinary runtime initialization.
+// The caller transitions to Running once Resumed becomes True.
 func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) error {
+	if args.isReclaimResume() {
+		return r.reclaimResume(ctx, args)
+	}
+	return r.resumePod(ctx, args)
+}
+
+func (r *commonControl) resumePod(ctx context.Context, args EnsureFuncArgs) error {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	// Consider the scenario where a pod is paused and immediately resumed,
 	// pod phase may be Running, but the actual state could be Terminating.
@@ -390,7 +380,7 @@ func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) e
 
 	// first create pod
 	if pod == nil {
-		_, err := r.podControl.CreatePod(ctx, CreatePodArgs{Box: box, NewStatus: newStatus, IsResume: true})
+		_, err := r.podControl.CreatePod(ctx, CreatePodArgs{Box: box, NewStatus: newStatus, IsResume: true, GenerateName: args.GenerateName})
 		return err
 	}
 
@@ -483,13 +473,16 @@ func (r *commonControl) EnsureSandboxTerminated(ctx context.Context, args Ensure
 			klog.FromContext(ctx).Info("remove sandbox finalizer success", "sandbox", klog.KObj(box))
 		}
 		return nil
-	} else if !pod.DeletionTimestamp.IsZero() {
-		klog.FromContext(ctx).Info("Pod is deleting, and wait a moment", "sandbox", klog.KObj(box))
+	}
+	return deleteSandboxPod(ctx, r.Client, box, pod)
+}
+
+func deleteSandboxPod(ctx context.Context, cli client.Client, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
+	if !pod.DeletionTimestamp.IsZero() {
 		return nil
 	}
-
 	ctx, deleteSpan := tracing.StartControllerSpan(ctx, tracing.SpanControllerDeletePod)
-	err = client.IgnoreNotFound(r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}))
+	err := client.IgnoreNotFound(cli.Delete(ctx, pod, podDeletePreconditions(pod)))
 	tracing.EndSpan(ctx, deleteSpan, err)
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "delete pod failed", "sandbox", klog.KObj(box))

@@ -21,6 +21,7 @@ limitations under the License.
 package pool
 
 import (
+	"fmt"
 	"maps"
 	"strings"
 
@@ -30,6 +31,19 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
 )
+
+// ValidateResolvedTemplate checks the current reference at rollout and
+// creation time. A template edit can bypass SandboxSet admission.
+func ValidateResolvedTemplate(sbs *agentsv1alpha1.SandboxSet, tpl *agentsv1alpha1.SandboxTemplate) error {
+	if tpl.Spec.Template == nil {
+		return fmt.Errorf("sandbox template %s/%s has no pod template", tpl.Namespace, tpl.Name)
+	}
+	if strategy := sbs.Spec.PauseStrategy; strategy != nil && strategy.Type == agentsv1alpha1.PauseStrategyReclaim &&
+		utils.PodTemplateHasPVC(tpl.Spec.Template) {
+		return fmt.Errorf("Reclaim cannot use sandbox template %s/%s with PVC volumes", tpl.Namespace, tpl.Name)
+	}
+	return nil
+}
 
 // NewSandboxFromSandboxSet builds a privately owned Sandbox from the SandboxSet. When
 // spec.templateRef is used, refTemplate must be the resolved SandboxTemplate.

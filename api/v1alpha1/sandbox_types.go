@@ -56,6 +56,10 @@ const (
 // SandboxSpec defines the desired state of Sandbox
 // Only Sandbox requires an inline template; the shared field remains optional to support SandboxSet templateRef.
 // +kubebuilder:validation:XValidation:rule="has(self.template)",message="spec.template is required"
+//
+// CEL cannot validate Reclaim's PVC restriction because volumeClaimTemplates is
+// untyped. The SandboxSet and SandboxTemplate validating webhooks enforce it.
+// +kubebuilder:validation:XValidation:rule="!has(self.pauseStrategy) || !has(self.pauseStrategy.type) || self.pauseStrategy.type != 'Reclaim' || !has(self.persistentContents) || !self.persistentContents.exists(c, c == 'memory' || c == 'ip')",message="pauseStrategy.type=Reclaim cannot preserve memory or ip: the Pod is dropped on pause and a donor Pod from the pool has neither the original memory image nor the original IP"
 type SandboxSpec struct {
 	// Paused indicates whether pause the sandbox pod.
 	// +optional
@@ -285,7 +289,7 @@ type InstallerSpec struct {
 }
 
 // PauseStrategyType enumerates the supported pause strategies.
-// +kubebuilder:validation:Enum=Stop;Hibernate
+// +kubebuilder:validation:Enum=Stop;Hibernate;Reclaim
 type PauseStrategyType string
 
 const (
@@ -296,6 +300,20 @@ const (
 	// as defined by persistentContents) before deleting the Pod.
 	// The storage medium is configured by hibernateStrategy (snapshot).
 	PauseStrategyHibernate PauseStrategyType = "Hibernate"
+	// PauseStrategyReclaim deletes the Pod immediately, like Stop, but keeps the
+	// Sandbox object. Resume tries a warm Pod from the original SandboxSet
+	// and falls back to cold creation if stock is unavailable. Warm adoption
+	// replaces spec.template with the selected donor's template, keeping
+	// the receiver's owner and internet-access labels. The adopted Pod keeps
+	// its name, recorded in status.podInfo.name.
+	//
+	// Because adoption reuses an existing Pod spec, a Reclaim sandbox cannot
+	// carry PVC-backed volumes: pod.spec.volumes is immutable, so the volume
+	// bindings created for the original Pod can never be replayed onto a
+	// donor Pod. On-demand CSI mounts are unaffected — they are published by
+	// the runtime initializer from the Sandbox annotation, not from the Pod
+	// spec, and therefore re-mount at their original paths.
+	PauseStrategyReclaim PauseStrategyType = "Reclaim"
 )
 
 // HibernateStrategyType enumerates the storage media for hibernate state.
@@ -307,6 +325,9 @@ const (
 )
 
 // PauseStrategy configures how a sandbox is paused when spec.paused is true.
+//
+// Guard the optional type so an untyped strategy still defaults to Stop.
+// +kubebuilder:validation:XValidation:rule="!has(self.type) || self.type != 'Reclaim' || !has(self.hibernateStrategy)",message="hibernateStrategy is not valid with pauseStrategy.type=Reclaim"
 type PauseStrategy struct {
 	// Type selects the pause mechanism.
 	// +optional
@@ -316,6 +337,16 @@ type PauseStrategy struct {
 	// Only effective when Type is Hibernate.
 	// +optional
 	HibernateStrategy *HibernateStrategy `json:"hibernateStrategy,omitempty"`
+}
+
+// PauseStrategyTypeFor returns the effective pause strategy type of a sandbox.
+// An absent or untyped strategy behaves as Stop, matching the historical
+// default of deleting the Pod on pause.
+func PauseStrategyTypeFor(box *Sandbox) PauseStrategyType {
+	if box == nil || box.Spec.PauseStrategy == nil || box.Spec.PauseStrategy.Type == "" {
+		return PauseStrategyStop
+	}
+	return box.Spec.PauseStrategy.Type
 }
 
 // HibernateStrategy configures the storage medium for hibernate state.
@@ -677,6 +708,11 @@ type SandboxStatus struct {
 	// +optional
 	RecycledCount int32 `json:"recycledCount,omitempty"`
 
+	// ReclaimCount records the number of times this sandbox resumed by adopting
+	// a warm Pod from the pool under the Reclaim pause strategy.
+	// +optional
+	ReclaimCount int32 `json:"reclaimCount,omitempty"`
+
 	// Schedules contains upcoming scheduled pause/resume events.
 	// Only populated when Spec.AutoPausePolicy.Pause/Resume is configured.
 	// +optional
@@ -910,10 +946,23 @@ const (
 	SandboxPausedReasonCheckpointFailed     = "CheckpointFailed"
 	SandboxPausedReasonSnapshotPauseSucceed = "SnapshotPauseSucceed"
 	SandboxPausedReasonStopPauseSucceed     = "StopPauseSucceed"
+	// SandboxPausedReasonReclaimPauseSucceed marks a Reclaim pause whose Pod is gone.
+	SandboxPausedReasonReclaimPauseSucceed = "ReclaimPauseSucceed"
 
 	// SandboxConditionResumed Reason
 	SandboxResumeReasonCreatePod = "CreatePod"
 	SandboxResumeReasonResumePod = "ResumePod"
+	// SandboxResumeReasonReclaimAdopt marks a resume that adopted a pooled Pod.
+	SandboxResumeReasonReclaimAdopt = "ReclaimAdopt"
+	// SandboxResumeReasonReclaimNoStock marks a resume whose pool had no usable candidate.
+	SandboxResumeReasonReclaimNoStock = "ReclaimNoStock"
+	// SandboxResumeReasonReclaimFailed marks a resume whose adoption failed for a non-stock reason.
+	SandboxResumeReasonReclaimFailed = "ReclaimFailed"
+	// SandboxResumeReasonReclaimColdStart skips further pool picks after an adopted Pod cannot be delivered.
+	SandboxResumeReasonReclaimColdStart = "ReclaimColdStart"
+	// SandboxResumeReasonReclaimDrift marks a successful adoption from a donor Pod
+	// whose revision, image or resources differ from the sandbox's own spec.
+	SandboxResumeReasonReclaimDrift = "ReclaimDrift"
 
 	// RuntimeInitialized Reason
 	SandboxConditionRuntimeInitReasonPending                        = "Pending"
