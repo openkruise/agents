@@ -19,6 +19,7 @@ package validating
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,9 +76,11 @@ func TestSandboxTemplateValidatingHandler_Handle(t *testing.T) {
 	tests := []struct {
 		name            string
 		sandboxTemplate *v1alpha1.SandboxTemplate
-		expectAllow     bool
-		expectError     bool
-		errorMessage    string
+		// operation defaults to Create when empty.
+		operation    admissionv1.Operation
+		expectAllow  bool
+		expectError  bool
+		errorMessage string
 	}{
 		{
 			name: "Valid SandboxSet",
@@ -345,6 +348,56 @@ func TestSandboxTemplateValidatingHandler_Handle(t *testing.T) {
 			expectError:  true,
 			errorMessage: "exec command is required",
 		},
+		{
+			name: "Name exceeds label value length",
+			sandboxTemplate: &v1alpha1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      strings.Repeat("a", 64),
+					Namespace: "default",
+				},
+				Spec: v1alpha1.SandboxTemplateSpec{Template: minimalPodTemplate()},
+			},
+			expectAllow:  false,
+			expectError:  true,
+			errorMessage: "must be no more than 63 bytes",
+		},
+		{
+			name: "Name at label value limit",
+			sandboxTemplate: &v1alpha1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      strings.Repeat("a", 63),
+					Namespace: "default",
+				},
+				Spec: v1alpha1.SandboxTemplateSpec{Template: minimalPodTemplate()},
+			},
+			expectAllow: true,
+		},
+		{
+			// The apiserver generates the name from generateName before
+			// validating admission: a 58-char prefix plus the 5-char suffix.
+			name: "Generated name at label value limit",
+			sandboxTemplate: &v1alpha1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{
+					GenerateName: strings.Repeat("a", 58),
+					Name:         strings.Repeat("a", 58) + "abcde",
+					Namespace:    "default",
+				},
+				Spec: v1alpha1.SandboxTemplateSpec{Template: minimalPodTemplate()},
+			},
+			expectAllow: true,
+		},
+		{
+			name:      "Existing long name stays updatable",
+			operation: admissionv1.Update,
+			sandboxTemplate: &v1alpha1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      strings.Repeat("a", 64),
+					Namespace: "default",
+				},
+				Spec: v1alpha1.SandboxTemplateSpec{Template: minimalPodTemplate()},
+			},
+			expectAllow: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -368,10 +421,17 @@ func TestSandboxTemplateValidatingHandler_Handle(t *testing.T) {
 			sbsRaw, err := json.Marshal(tt.sandboxTemplate)
 			require.NoError(t, err)
 
+			operation := tt.operation
+			if operation == "" {
+				operation = admissionv1.Create
+			}
 			req := admission.Request{
 				AdmissionRequest: admissionv1.AdmissionRequest{
-					Operation: admissionv1.Create,
+					Operation: operation,
 					Object: runtime.RawExtension{
+						Raw: sbsRaw,
+					},
+					OldObject: runtime.RawExtension{
 						Raw: sbsRaw,
 					},
 				},

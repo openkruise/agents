@@ -19,6 +19,7 @@ package validating
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -68,6 +69,9 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 		return admission.Errored(http.StatusBadRequest, err)
 	}
 	var errList field.ErrorList
+	if req.Operation == admissionv1.Create {
+		errList = append(errList, validateSandboxSetName(obj.Name, obj.Spec.Template != nil, field.NewPath("metadata", "name"))...)
+	}
 	errList = append(errList, validateSandboxSetMetadata(obj.ObjectMeta, field.NewPath("metadata"))...)
 	errList = append(errList, validateSandboxSetSpec(obj.Spec, field.NewPath("spec"))...)
 	if len(errList) > 0 {
@@ -75,10 +79,8 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 	}
 	// Occupancy is a creation-time concern: names are immutable, so re-checking
 	// an acknowledged pool on UPDATE would turn the create-time name race into
-	// a permanent 409 lockout. Names that are not valid label values can never
-	// equal the template-name label (DNS1123 label, <=63 chars), so the List is
-	// skipped for them entirely.
-	if req.Operation == admissionv1.Create && len(utilvalidation.IsValidLabelValue(obj.Name)) == 0 {
+	// a permanent 409 lockout.
+	if req.Operation == admissionv1.Create {
 		versions := &agentsv1alpha1.SandboxTemplateList{}
 		if err := h.Client.List(ctx, versions, client.InNamespace(obj.Namespace), client.MatchingFields{fieldindex.IndexNameForTemplateName: obj.Name}); err != nil {
 			if !meta.IsNoMatchError(err) {
@@ -116,6 +118,27 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 		}
 	}
 	return admission.Allowed("")
+}
+
+// maxInlineTemplateNameLength reserves the longest "-<revision>" suffix the
+// controller appends when materializing an inline template: computeRevisionHash
+// (pkg/controller/sandboxset) SafeEncodes an FNV-32 sum, whose decimal form is
+// at most 10 characters and SafeEncodeString preserves length.
+var maxInlineTemplateNameLength = utilvalidation.LabelValueMaxLength - 1 - len(strconv.FormatUint(math.MaxUint32, 10))
+
+// validateSandboxSetName ensures the name fits a label value: pool sandboxes
+// carry it as LabelSandboxPool (inline pools also as LabelSandboxTemplate).
+// Create-only since names are immutable; generateName requests already carry
+// the final name, which the apiserver generates before validating admission.
+func validateSandboxSetName(name string, inlineTemplate bool, fldPath *field.Path) field.ErrorList {
+	var errs field.ErrorList
+	for _, msg := range utilvalidation.IsValidLabelValue(name) {
+		errs = append(errs, field.Invalid(fldPath, name, msg+"; the name is used as the value of the "+agentsv1alpha1.LabelSandboxPool+" label on pool sandboxes"))
+	}
+	if inlineTemplate && len(name) > maxInlineTemplateNameLength {
+		errs = append(errs, field.Invalid(fldPath, name, fmt.Sprintf("must be at most %d characters with an inline template so the materialized SandboxTemplate name <name>-<revision> stays a valid label value", maxInlineTemplateNameLength)))
+	}
+	return errs
 }
 
 func validateSandboxSetMetadata(metadata metav1.ObjectMeta, fldPath *field.Path) field.ErrorList {

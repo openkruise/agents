@@ -66,6 +66,9 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 		return admission.Errored(http.StatusBadRequest, err)
 	}
 	var errs field.ErrorList
+	if req.Operation == admissionv1.Create {
+		errs = append(errs, validateTemplateName(obj.Name, field.NewPath("metadata", "name"))...)
+	}
 	if req.Operation == admissionv1.Update {
 		old := &agentsv1alpha1.SandboxTemplate{}
 		if err := h.Decoder.DecodeRaw(req.OldObject, old); err != nil {
@@ -253,6 +256,19 @@ func validateCopyStep(copy *agentsv1alpha1.TemplateBuildCopy, stepPath *field.Pa
 		errs = append(errs, field.Required(stepPath.Child("copy", "filesHash"), "filesHash is required"))
 	} else if !templatebuild.ValidFilesHash(copy.FilesHash) {
 		errs = append(errs, field.Invalid(stepPath.Child("copy", "filesHash"), copy.FilesHash, "must be a 64-character lowercase hex digest"))
+	}
+	return errs
+}
+
+// validateTemplateName ensures the name fits a label value, because sandbox
+// delivery copies it into the LabelSandboxTemplate label. Create-only: names
+// are immutable, so existing longer-named templates stay updatable.
+// generateName requests arrive with the final name already populated: the
+// apiserver generates it before validating admission.
+func validateTemplateName(name string, fldPath *field.Path) field.ErrorList {
+	var errs field.ErrorList
+	for _, msg := range utilvalidation.IsValidLabelValue(name) {
+		errs = append(errs, field.Invalid(fldPath, name, msg+"; the name is used as the value of the "+agentsv1alpha1.LabelSandboxTemplate+" label on sandboxes"))
 	}
 	return errs
 }
