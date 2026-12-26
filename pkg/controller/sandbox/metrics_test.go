@@ -2542,6 +2542,10 @@ func TestSandboxDeleteDuration(t *testing.T) {
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ns := fmt.Sprintf("del-dur-ns-%d", i)
+			// The series are namespace scoped and outlive DeleteSandboxMetrics; reset
+			// them so repeated runs (-count) start from zero.
+			sandboxDeleteTotal.Reset()
+			sandboxDeleteDuration.Reset()
 			sbName := "del-dur-" + tt.name
 			// Clean global state
 			deletionStartTimes.Delete(ns + "/" + sbName)
@@ -3558,6 +3562,10 @@ func TestRecycleDurationMetrics(t *testing.T) {
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ns := fmt.Sprintf("recycle-dur-ns-%d", i)
+			// The series are namespace scoped and outlive DeleteSandboxMetrics; reset
+			// them so repeated runs (-count) start from zero.
+			sandboxRecycleTotal.Reset()
+			sandboxRecycleDuration.Reset()
 			sbName := "recycle-sandbox"
 			sb := &agentsv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{
