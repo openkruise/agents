@@ -18,6 +18,7 @@ package poolautoscaler
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -728,6 +729,112 @@ func TestReconcile_ConflictingAutoscaler(t *testing.T) {
 			sbs := &agentsv1alpha1.SandboxSet{}
 			require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "test-sbs", Namespace: "default"}, sbs))
 			assert.Equal(t, tt.expectSBSReplicas, sbs.Spec.Replicas)
+		})
+	}
+}
+
+// TestReconcile_CronSpecEditIsNotRetroactive edits a PoolAutoscaler whose cron
+// policy last ran five hours ago and checks that a run the new spec places in
+// the past is never applied, including on the reconciles after the first one.
+func TestReconcile_CronSpecEditIsNotRetroactive(t *testing.T) {
+	now := time.Now().UTC()
+	lastRun := metav1.NewTime(now.Add(-5 * time.Hour).Truncate(time.Minute))
+	missedRun := now.Add(-2 * time.Hour)
+	daily := func(at time.Time) string {
+		return fmt.Sprintf("%d %d * * *", at.Minute(), at.Hour())
+	}
+
+	tests := []struct {
+		name string
+		// missedBeforeEdit makes the unedited schedule have an overdue run, as
+		// after a controller outage. The edit is then the first thing reconciled.
+		missedBeforeEdit bool
+		edit             func(pa *agentsv1alpha1.PoolAutoscaler)
+		expectLastRun    *metav1.Time
+	}{
+		{
+			name: "schedule moved to an earlier time today",
+			edit: func(pa *agentsv1alpha1.PoolAutoscaler) {
+				pa.Spec.CronPolicies[0].Schedule = daily(missedRun)
+			},
+		},
+		{
+			name: "earlier time today added to the schedule",
+			edit: func(pa *agentsv1alpha1.PoolAutoscaler) {
+				pa.Spec.CronPolicies[0].Schedule = fmt.Sprintf("%d %d,%d * * *", lastRun.Minute(), lastRun.Hour(), missedRun.Hour())
+			},
+		},
+		{
+			name: "time zone change moves the run to earlier today",
+			edit: func(pa *agentsv1alpha1.PoolAutoscaler) {
+				pa.Spec.CronPolicies[0].TimeZone = strPtr("Etc/GMT+3") // UTC-3
+			},
+		},
+		{
+			name: "schedule moved to later today keeps the last run",
+			edit: func(pa *agentsv1alpha1.PoolAutoscaler) {
+				pa.Spec.CronPolicies[0].Schedule = daily(now.Add(2 * time.Hour))
+			},
+			expectLastRun: &lastRun,
+		},
+		{
+			name: "unrelated edit without an overdue run keeps the last run",
+			edit: func(pa *agentsv1alpha1.PoolAutoscaler) {
+				pa.Spec.MaxReplicas = 30
+			},
+			expectLastRun: &lastRun,
+		},
+		{
+			name:             "unrelated edit discards a run that was really missed",
+			missedBeforeEdit: true,
+			edit: func(pa *agentsv1alpha1.PoolAutoscaler) {
+				pa.Spec.MaxReplicas = 30
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			schedule := daily(lastRun.Time)
+			if tt.missedBeforeEdit {
+				schedule = daily(missedRun)
+			}
+			pa := newPoolAutoscaler("test-pa", "default", "test-sbs", 20, nil)
+			pa.Generation = 1
+			pa.Spec.CronPolicies = []agentsv1alpha1.CronScalingPolicy{{
+				Name: "daily", Schedule: schedule, TimeZone: strPtr("UTC"), TargetReplicas: 10,
+			}}
+			pa.Status.ObservedGeneration = 1
+			pa.Status.AppliedCronPolicies = []agentsv1alpha1.CronScalingPolicyStatus{{
+				Name: "daily", LastScheduleTime: &lastRun,
+			}}
+			sbs := newSandboxSet("test-sbs", "default", 2, 2, 2)
+			r := newTestReconciler(pa, sbs)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pa)}
+
+			if !tt.missedBeforeEdit {
+				_, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, r.Get(ctx, req.NamespacedName, pa))
+			tt.edit(pa)
+			pa.Generation = 2
+			require.NoError(t, r.Update(ctx, pa))
+
+			for i := range 3 {
+				_, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sbs), sbs))
+				assert.Equal(t, int32(2), sbs.Spec.Replicas, "reconcile %d after the edit", i+1)
+			}
+
+			require.NoError(t, r.Get(ctx, req.NamespacedName, pa))
+			require.Equal(t, int64(2), pa.Status.ObservedGeneration)
+			require.Len(t, pa.Status.AppliedCronPolicies, 1)
+			got := pa.Status.AppliedCronPolicies[0].LastScheduleTime
+			assert.True(t, tt.expectLastRun.Equal(got), "lastScheduleTime: want %v, got %v", tt.expectLastRun, got)
 		})
 	}
 }
