@@ -118,9 +118,7 @@ func setCSIMountContainer(ctx context.Context, podSpec *corev1.PodSpec, config S
 	if podSpec.InitContainers == nil {
 		podSpec.InitContainers = make([]corev1.Container, 0, 1)
 	}
-	for _, csiSidecar := range config.Sidecars {
-		podSpec.InitContainers = append(podSpec.InitContainers, csiSidecar)
-	}
+	podSpec.InitContainers = append(podSpec.InitContainers, config.Sidecars...)
 
 	// set share volume
 	if len(config.Volumes) > 0 {

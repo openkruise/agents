@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	KEY_CSI_INJECTION_CONFIG           = "csi"
-	KEY_TRAFFIC_PROXY_INJECTION_CONFIG = "traffic-proxy"
-	KEY_RUNTIME_INJECTION_CONFIG       = "agent-runtime"
+	KEY_CSI_INJECTION_CONFIG            = "csi"
+	KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG = "csi-customfuse"
+	KEY_TRAFFIC_PROXY_INJECTION_CONFIG  = "traffic-proxy"
+	KEY_RUNTIME_INJECTION_CONFIG        = "agent-runtime"
 
 	// SandboxInjectionConfigName is the default ConfigMap for injection templates.
 	SandboxInjectionConfigName = "sandbox-injection-config"

@@ -41,7 +41,7 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.ClaimSandboxOptions
 	if err := validateUserMetadata(opts.Metadata, opts.OpenKruise.Labels); err != nil {
 		return claim.Options{}, err
 	}
-	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts)
+	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts, opts.Metadata)
 	if err != nil {
 		return claim.Options{}, err
 	}
