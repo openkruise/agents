@@ -39,12 +39,13 @@ func FromSandbox(sandbox *agentsv1alpha1.Sandbox) (sandboxroute.Route, error) {
 
 	ip := sandbox.Status.PodInfo.PodIP
 	// known-limit: Legacy peers route any Running payload. The legacy Route
-	// projects addressless observations as Creating until the Record/peer
-	// migration can publish lifecycle and address eligibility separately.
+	// projects addressless observations as Creating. A paused standalone
+	// Sandbox can lose its Pod IP and still needs a non-serving wake route.
 	state := sandboxstate.Creating
 	if sandboxobservation.IsReservedFailedSandbox(sandbox.Labels) {
 		state = sandboxstate.Dead
-	} else if ip != "" {
+	} else if ip != "" || (sandbox.Status.Phase == agentsv1alpha1.SandboxPaused &&
+		sandboxobservation.StandaloneWakeEnabled(sandbox)) {
 		state, _ = sandboxobservation.LifecycleState(sandbox, time.Now())
 	}
 	annotations := sandbox.GetAnnotations()

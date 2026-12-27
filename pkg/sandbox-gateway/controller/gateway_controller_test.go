@@ -111,11 +111,13 @@ func TestRouteEventHandlerObjectLifecycle(t *testing.T) {
 	sandbox.Annotations[identity.AnnotationEnableJwtAuth] = agentsv1alpha1.True
 	undelivered := sandbox.DeepCopy()
 	delete(undelivered.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
+	undelivered.ResourceVersion = "8"
 	handler.onObject(ctx, undelivered)
 	_, found := routeRegistry.Get(id)
 	require.False(t, found, "an unlabeled sandbox must not publish a route")
 
 	undelivered.Labels[agentsv1alpha1.LabelSandboxIsClaimed] = agentsv1alpha1.False
+	undelivered.ResourceVersion = "9"
 	handler.onObject(ctx, undelivered)
 	_, found = routeRegistry.Get(id)
 	require.False(t, found, "a pool sandbox must not publish a route")
@@ -137,12 +139,90 @@ func TestRouteEventHandlerObjectLifecycle(t *testing.T) {
 
 	build := testSandbox("ns", "build", "worker-uid", "12", "opaque-build-id")
 	delete(build.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
+	build.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{
+		Resume: &agentsv1alpha1.ResumePolicy{OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{}},
+	}
 	version := &agentsv1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Name: "version", UID: "version-uid"}}
 	build.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(version, agentsv1alpha1.SandboxTemplateControllerKind)}
 	handler.onObject(ctx, build)
 	uploadRoute, found := routeRegistry.Get("opaque-build-id")
 	require.True(t, found, "the informer must restore an upload route for a build worker")
 	assert.True(t, uploadRoute.TemplateBuild)
+}
+
+func TestRouteEventHandlerTrafficRule(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		labels     map[string]string
+		controller string
+		routed     bool
+		delivered  bool
+	}{
+		{name: "direct", routed: true},
+		{name: "delivered", labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: "true"}, routed: true, delivered: true},
+		{name: "inventory", labels: map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: "false"}},
+		{name: "pool label", labels: map[string]string{agentsv1alpha1.LabelSandboxPool: "pool"}},
+		{name: "checkpoint label", labels: map[string]string{agentsv1alpha1.LabelSandboxClaimMethod: agentsv1alpha1.ClaimMethodCheckpoint}},
+		{name: "pool", controller: "SandboxSet"},
+		{name: "service member", controller: "SessionService"},
+		{name: "checkpoint initializing", labels: map[string]string{
+			agentsv1alpha1.LabelSandboxIsClaimed:   "true",
+			agentsv1alpha1.LabelSandboxClaimMethod: agentsv1alpha1.ClaimMethodCheckpoint,
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			handler, routes := newHandler()
+			const id = "ns--sandbox"
+			box := testSandbox("ns", "sandbox", "uid", "10", "")
+			box.Labels = tt.labels
+			if tt.controller != "" {
+				owner := &metav1.ObjectMeta{Name: "owner", UID: "parent"}
+				box.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(owner, agentsv1alpha1.GroupVersion.WithKind(tt.controller))}
+			}
+			box.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{
+				Resume: &agentsv1alpha1.ResumePolicy{OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{}},
+			}
+			handler.onObject(t.Context(), box)
+			route, ok := routes.Get(id)
+			require.Equal(t, tt.routed, ok)
+			if !tt.routed {
+				return
+			}
+			require.True(t, route.CanRouteTraffic())
+			require.True(t, route.WakeOnTraffic)
+
+			disabled := box.DeepCopy()
+			disabled.ResourceVersion = "11"
+			disabled.Spec.AutoPausePolicy = nil
+			handler.onObject(t.Context(), disabled)
+			handler.onObject(t.Context(), box) // late replay
+			route, ok = routes.Get(id)
+			require.Equal(t, tt.delivered, ok)
+			if tt.delivered {
+				require.True(t, route.CanRouteTraffic())
+				require.False(t, route.WakeOnTraffic)
+			}
+
+			box.ResourceVersion = "12"
+			box.Status.Phase = agentsv1alpha1.SandboxPaused
+			box.Spec.Paused = true
+			handler.onObject(t.Context(), box)
+			handler.onObject(t.Context(), disabled) // stale withdrawal
+			route, ok = routes.Get(id)
+			require.True(t, ok)
+			require.Equal(t, sandboxstate.Paused, route.State)
+			require.True(t, route.WakeOnTraffic)
+			require.False(t, route.CanRouteTraffic())
+
+			disabled = box.DeepCopy()
+			disabled.ResourceVersion = "13"
+			disabled.Spec.AutoPausePolicy.Resume.OnIngressTraffic = nil
+			handler.onObject(t.Context(), disabled)
+			route, ok = routes.Get(id)
+			require.Equal(t, tt.delivered, ok)
+			require.False(t, route.WakeOnTraffic)
+		})
+	}
 }
 
 func TestRouteEventHandlerDeletionSignals(t *testing.T) {
@@ -299,6 +379,14 @@ func TestRouteEventHandlerDiscardsInvalidEvents(t *testing.T) {
 			name: "onObject discards sandbox that fails projection",
 			event: func(handler *routeEventHandler, ctx context.Context) {
 				invalid := testSandbox("ns", "sandbox", "", "11", "")
+				handler.onObject(ctx, invalid)
+			},
+		},
+		{
+			name: "invalid standalone withdrawal without UID",
+			event: func(handler *routeEventHandler, ctx context.Context) {
+				invalid := testSandbox("ns", "sandbox", "", "11", "")
+				invalid.Labels = nil
 				handler.onObject(ctx, invalid)
 			},
 		},

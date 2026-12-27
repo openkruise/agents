@@ -38,6 +38,7 @@ import (
 	serving "github.com/openkruise/agents/pkg/sandbox-gateway/sessionservice"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/wake"
 	"github.com/openkruise/agents/pkg/sandboxroute"
+	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 )
@@ -1745,6 +1746,99 @@ func TestOnDestroyCancelsContext(t *testing.T) {
 	filter.mu.Unlock()
 }
 
+func TestStandaloneTrafficWake(t *testing.T) {
+	routes := useTestRegistry(t)
+	provider, cli, err := cachetest.NewTestCacheWithSandboxStatusNotifications(t)
+	require.NoError(t, err)
+	wake.InitWaker(provider)
+	t.Cleanup(func() { wake.InitWaker(nil) })
+
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "direct", UID: "direct-uid",
+			Annotations: map[string]string{agentsv1alpha1.AnnotationRuntimeAccessToken: "test-token"},
+		},
+		Spec: agentsv1alpha1.SandboxSpec{
+			Paused: true,
+			AutoPausePolicy: &agentsv1alpha1.AutoPausePolicy{
+				Resume: &agentsv1alpha1.ResumePolicy{OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{
+					RequestMatches: []agentsv1alpha1.IngressTrafficRequestMatch{{
+						Headers: []agentsv1alpha1.IngressTrafficHeaderMatch{{Name: "x-wake", Values: []string{"yes"}}},
+					}},
+				}},
+			},
+		},
+		Status: agentsv1alpha1.SandboxStatus{
+			Phase:      agentsv1alpha1.SandboxPaused,
+			Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue}},
+		},
+	}
+	require.NoError(t, cli.Create(t.Context(), box))
+	require.NoError(t, cli.Status().Update(t.Context(), box))
+	paused, err := crroute.FromSandbox(box)
+	require.NoError(t, err)
+	putTestRoute(t, routes, paused.ID, paused)
+
+	cfg := DefaultConfig()
+	cfg.EnableWakeOnTraffic = true
+	cfg.EnableAuth = true
+	header := newMockRequestHeaderMap()
+	header.Set(DefaultSandboxHeaderName, paused.ID)
+	header.Set(DefaultSandboxPortHeader, "8080")
+	header.Set("x-wake", "yes")
+	request := func() (*mockFilterCallbackHandler, api.StatusType) {
+		callbacks := newMockFilterCallbackHandler()
+		callbacks.decoderCallbacks.done = make(chan struct{}, 1)
+		filter := &sandboxFilter{callbacks: callbacks, config: cfg, adapter: defaultTestAdapter()}
+		t.Cleanup(func() { filter.OnDestroy(0) })
+		return callbacks, filter.DecodeHeaders(header, true)
+	}
+
+	unauthorized, status := request()
+	require.Equal(t, api.LocalReply, status)
+	require.Equal(t, http.StatusUnauthorized, unauthorized.decoderCallbacks.replyStatusCode)
+	header.Set(accessTokenHeader, "test-token")
+	header.Del("x-wake")
+	unmatched, status := request()
+	require.Equal(t, api.LocalReply, status)
+	require.Equal(t, http.StatusBadGateway, unmatched.decoderCallbacks.replyStatusCode)
+	key := ctrl.ObjectKeyFromObject(box)
+	require.NoError(t, cli.Get(t.Context(), key, box))
+	require.True(t, box.Spec.Paused)
+
+	// Observe the first request's write before simulating readiness or retrying.
+	header.Set("x-wake", "yes")
+	first, status := request()
+	require.Equal(t, api.Running, status)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.NoError(c, cli.Get(t.Context(), key, box))
+		require.False(c, box.Spec.Paused)
+	}, 5*time.Second, time.Millisecond)
+	require.Equal(t, paused.UID, box.UID)
+	require.NotContains(t, box.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
+	box.Status.Phase = agentsv1alpha1.SandboxRunning
+	box.Status.PodInfo.PodIP = "10.0.0.2"
+	box.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}
+	require.NoError(t, cli.Status().Update(t.Context(), box))
+	// Deliberately delay the route event. Resume must not turn a standalone
+	// object into a delivered route or continue to an unready upstream.
+	select {
+	case <-first.decoderCallbacks.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wake did not complete")
+	}
+	require.Equal(t, http.StatusBadGateway, first.decoderCallbacks.replyStatusCode)
+	require.False(t, first.decoderCallbacks.continueCalled)
+
+	running, err := crroute.FromSandbox(box)
+	require.NoError(t, err)
+	putTestRoute(t, routes, running.ID, running)
+	header.Del("x-wake") // request matching applies only to wake
+	retry, status := request()
+	require.Equal(t, api.Continue, status)
+	require.Equal(t, "10.0.0.2:8080", retry.streamInfo.dynamicMetadata.data["envoy.lb.original_dst"]["host"])
+}
+
 // TestWakeAndContinueSuccess verifies the async wake success path:
 // wake succeeds, route becomes Running, Continue is called with upstream
 // metadata set.
@@ -1813,14 +1907,6 @@ func TestWakeAndContinueSuccess(t *testing.T) {
 			{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue, Reason: "Resume"},
 		}
 		_ = fc.Status().Patch(t.Context(), modified, mergeFrom)
-		// Also update registry to Running (simulating controller reconciliation)
-		putTestRoute(t, r, "default--async-success", sandboxroute.Route{
-			IP:              "10.0.0.1",
-			Namespace:       "default",
-			Name:            "async-success",
-			State:           sandboxstate.Running,
-			ResourceVersion: "2",
-		})
 	})
 
 	wake.InitWaker(cacheProvider)

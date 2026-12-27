@@ -192,13 +192,32 @@ func TestWakeSkipsUndeliveredSandboxWithOldRoute(t *testing.T) {
 	waker := &Waker{cache: cacheProvider}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	require.ErrorContains(t, waker.Wake(ctx, sbx.Namespace, sbx.Name), "undelivered sandbox")
+	require.ErrorContains(t, waker.Wake(ctx, sbx.Namespace, sbx.Name, sbx.UID), "undelivered sandbox")
 	var observed agentsv1alpha1.Sandbox
 	require.NoError(t, fc.Get(t.Context(), ctrl.ObjectKeyFromObject(sbx), &observed))
 	assert.True(t, observed.Spec.Paused)
 	currentRoute, found := routes.Get(oldRoute.ID)
 	require.True(t, found)
 	assert.Equal(t, oldRoute, currentRoute)
+}
+
+func TestWakeRejectsStaleStandaloneRoute(t *testing.T) {
+	box := newPausedSandbox("direct", "default", nil)
+	box.Labels = nil
+	box.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{
+		Resume: &agentsv1alpha1.ResumePolicy{OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{}},
+	}
+	provider, cli, err := cachetest.NewTestCache(t, box)
+	require.NoError(t, err)
+	waker := &Waker{cache: provider}
+	require.ErrorContains(t, waker.Wake(t.Context(), box.Namespace, box.Name, "old-uid"), "no longer eligible")
+	require.NoError(t, cli.Get(t.Context(), ctrl.ObjectKeyFromObject(box), box))
+	require.True(t, box.Spec.Paused)
+	box.Spec.AutoPausePolicy = nil
+	require.NoError(t, cli.Update(t.Context(), box))
+	require.ErrorContains(t, waker.Wake(t.Context(), box.Namespace, box.Name, box.UID), "undelivered")
+	require.NoError(t, cli.Get(t.Context(), ctrl.ObjectKeyFromObject(box), box))
+	require.True(t, box.Spec.Paused)
 }
 
 func TestWake(t *testing.T) {
@@ -325,7 +344,7 @@ func TestWake(t *testing.T) {
 				waker := &Waker{cache: cacheProvider}
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
-				err = waker.Wake(ctx, tt.sandboxNS, tt.sandboxName)
+				err = waker.Wake(ctx, tt.sandboxNS, tt.sandboxName, "missing")
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.expectError)
 				return
@@ -373,7 +392,7 @@ func TestWake(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 
-			err = waker.Wake(ctx, tt.sandboxNS, tt.sandboxName)
+			err = waker.Wake(ctx, tt.sandboxNS, tt.sandboxName, sbx.UID)
 			if tt.expectError != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.expectError)
@@ -471,7 +490,7 @@ func TestWakeRouteConfirmationAfterResume(t *testing.T) {
 				require.NoError(t, err)
 				waker := &Waker{cache: &wakeTestCache{Provider: waitCache, client: deadlineAware}}
 				finished := make(chan error, 1)
-				go func() { finished <- waker.Wake(requestCtx, paused.Namespace, paused.Name) }()
+				go func() { finished <- waker.Wake(requestCtx, paused.Namespace, paused.Name, paused.UID) }()
 				synctest.Wait()
 				select {
 				case <-waitReadStarted:

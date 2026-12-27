@@ -41,8 +41,8 @@ import (
 )
 
 // Waker resumes paused sandboxes by reusing the existing sandbox-manager
-// connect Resume implementation (sandboxcr.Sandbox.Resume), then syncs the
-// route locally and to peer gateways.
+// connect Resume implementation (sandboxcr.Sandbox.Resume). Only delivered
+// instances participate in peer route synchronization.
 type Waker struct {
 	cache cache.Provider
 }
@@ -131,13 +131,13 @@ func (w *Waker) RequestMatches(ctx context.Context, namespace, name string, head
 // Wake resumes a paused sandbox by delegating to sandboxcr.Sandbox.Resume().
 // The caller's context is used directly so that cancellation stops the wait
 // for this caller only, without affecting other concurrent or future callers.
-// Resume itself provides first-writer-wins dedup via retryUpdate.
+// Resume itself provides first-writer-wins dedup via retryPatch.
 //
 // The caller derives the wake deadline itself (the filter wraps a detached
 // context with Config.GetWakeTimeoutSeconds()). Resume uses ctx directly; if
 // the deadline expires before Resume returns an observed success, route
-// confirmation gets a bounded fresh context instead.
-func (w *Waker) Wake(ctx context.Context, namespace, name string) error {
+// confirmation for a delivered instance gets a bounded fresh context instead.
+func (w *Waker) Wake(ctx context.Context, namespace, name string, uid types.UID) error {
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KRef(namespace, name))
 
 	cli := w.cache.GetClient()
@@ -147,7 +147,13 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string) error {
 	if err := cli.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &sbx); err != nil {
 		return err
 	}
-	if !utils.IsSandboxDelivered(&sbx) {
+	// The goroutine can start after the object authenticated by the filter
+	// was replaced. Pin Resume and its optimistic retries to that same UID.
+	if uid == "" || sbx.UID != uid || sandboxobservation.IsReservedFailedSandbox(sbx.Labels) {
+		return fmt.Errorf("sandbox is no longer eligible for wake")
+	}
+	standalone := sandboxobservation.StandaloneWakeEnabled(&sbx)
+	if !standalone && !utils.IsSandboxDelivered(&sbx) {
 		return fmt.Errorf("cannot wake an undelivered sandbox")
 	}
 
@@ -207,6 +213,13 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string) error {
 		return err
 	}
 	log.Info("sandbox resumed successfully")
+
+	// The gateway informer alone owns standalone routes. It observes both
+	// readiness and rule removal. Never publish a standalone route via the
+	// delivered-instance GetRoute path or send it to Manager peers.
+	if standalone {
+		return nil
+	}
 
 	route, err := getRouteAfterResume(ctx, sandbox)
 	if err != nil {

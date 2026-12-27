@@ -163,7 +163,7 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 			f.mu.Lock()
 			f.cancel = cancel
 			f.mu.Unlock()
-			go f.wakeAndContinue(ctx, waker, route.Namespace, route.Name, sandboxID, sandboxPort)
+			go f.wakeAndContinue(ctx, waker, route, sandboxPort)
 			return api.Running
 		}
 		// Not running and not wakeable -> 502 (existing behavior)
@@ -349,9 +349,10 @@ func (f *sandboxFilter) shouldWakeSandbox(route sandboxroute.Route, waker *wake.
 func (f *sandboxFilter) wakeAndContinue(
 	ctx context.Context,
 	waker *wake.Waker,
-	namespace, name, sandboxID string,
+	paused sandboxroute.Route,
 	sandboxPort int,
 ) {
+	sandboxID := paused.ID
 	log := logger.With(zap.String("sandboxID", sandboxID))
 
 	defer func() {
@@ -364,7 +365,7 @@ func (f *sandboxFilter) wakeAndContinue(
 		}
 	}()
 
-	err := waker.Wake(ctx, namespace, name)
+	err := waker.Wake(ctx, paused.Namespace, paused.Name, paused.UID)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			// Filter was destroyed; do nothing.
@@ -378,9 +379,9 @@ func (f *sandboxFilter) wakeAndContinue(
 		return
 	}
 
-	// Wake succeeded — verify the sandbox can receive traffic.
+	// A replacement may inherit a legacy ID while the request is suspended.
 	route, ok := registry.GetRegistry().Get(sandboxID)
-	if !ok || !route.CanRouteTraffic() {
+	if !ok || route.UID != paused.UID || !route.CanRouteTraffic() {
 		log.Warn("Sandbox not ready for traffic after wake")
 		f.sendLocalReplyOnce(502, "healthy sandbox not found: "+sandboxID, "sandbox_not_running")
 		return

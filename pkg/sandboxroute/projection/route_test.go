@@ -90,6 +90,17 @@ func TestFromSandboxDerivation(t *testing.T) {
 		assert.Empty(t, route.IP)
 		assert.False(t, route.CanRouteTraffic())
 	})
+	t.Run("paused standalone sandbox can wake without a pod IP", func(t *testing.T) {
+		paused := sandbox.DeepCopy()
+		paused.Status.PodInfo.PodIP = ""
+		paused.Status.Phase = agentsv1alpha1.SandboxPaused
+		paused.Spec.Paused = true
+		route, err := FromSandbox(paused)
+		require.NoError(t, err)
+		assert.Equal(t, sandboxstate.Paused, route.State)
+		assert.True(t, route.WakeOnTraffic)
+		assert.False(t, route.CanRouteTraffic())
+	})
 	t.Run("retained failure projects dead with or without an address", func(t *testing.T) {
 		for _, ip := range []string{"10.0.0.1", ""} {
 			retained := sandbox.DeepCopy()
