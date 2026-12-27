@@ -1106,18 +1106,30 @@ func TestGenerateSandboxName(t *testing.T) {
 			expectedGenerateName: "test-sbs-",
 		},
 		{
-			name:               "generateName exceeds 58 chars - truncated",
+			name:               "long name keeps the cluster hash",
 			featureGateEnabled: true,
 			clusterID:          "my-cluster",
 			baseName:           strings.Repeat("a", 60),
-			expectedGenerateName: func() string {
-				name := fmt.Sprintf("%s-%s-", strings.Repeat("a", 60),
-					fmt.Sprintf("%x", md5.Sum([]byte("my-cluster")))[:4])
-				if len(name) > 58 {
-					name = name[:58]
-				}
-				return name
-			}(),
+			expectedGenerateName: fmt.Sprintf("%s-%s-", strings.Repeat("a", 52),
+				fmt.Sprintf("%x", md5.Sum([]byte("my-cluster")))[:4]),
+		},
+		{
+			name:                 "long name keeps the trailing dash",
+			featureGateEnabled:   false,
+			baseName:             strings.Repeat("a", 60),
+			expectedGenerateName: strings.Repeat("a", 57) + "-",
+		},
+		{
+			name:                 "longest name that is not truncated",
+			featureGateEnabled:   false,
+			baseName:             strings.Repeat("a", 57),
+			expectedGenerateName: strings.Repeat("a", 57) + "-",
+		},
+		{
+			name:                 "long name cut at a dot",
+			featureGateEnabled:   false,
+			baseName:             strings.Repeat("a", 56) + ".bcd",
+			expectedGenerateName: strings.Repeat("a", 56) + "-",
 		},
 	}
 
