@@ -147,6 +147,9 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 	if !route.CanRouteTraffic() {
 		waker := wake.GetWaker()
 		if f.shouldWakeSandbox(route, waker, header) {
+			// A rule edit can introduce matches on different headers. Snapshot
+			// all values before rewrites, while Envoy still owns this callback.
+			wakeHeaders := header.GetAllHeaders()
 			// Apply extra headers before returning Running so they
 			// are visible to subsequent filter phases.
 			for k, v := range extraHeaders {
@@ -163,7 +166,7 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 			f.mu.Lock()
 			f.cancel = cancel
 			f.mu.Unlock()
-			go f.wakeAndContinue(ctx, waker, route, sandboxPort)
+			go f.wakeAndContinue(ctx, waker, route, sandboxPort, wakeHeaders)
 			return api.Running
 		}
 		// Not running and not wakeable -> 502 (existing behavior)
@@ -351,6 +354,7 @@ func (f *sandboxFilter) wakeAndContinue(
 	waker *wake.Waker,
 	paused sandboxroute.Route,
 	sandboxPort int,
+	wakeHeaders map[string][]string,
 ) {
 	sandboxID := paused.ID
 	log := logger.With(zap.String("sandboxID", sandboxID))
@@ -365,7 +369,7 @@ func (f *sandboxFilter) wakeAndContinue(
 		}
 	}()
 
-	err := waker.Wake(ctx, paused.Namespace, paused.Name, paused.UID)
+	err := waker.WakeWithHeaders(ctx, paused.Namespace, paused.Name, paused.UID, wakeHeaders)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			// Filter was destroyed; do nothing.

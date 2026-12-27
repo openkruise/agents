@@ -411,14 +411,23 @@ const pauseWaitMaxTimeout = 10 * time.Minute
 // callers that pass a ctx without a deadline so Resume cannot block forever.
 const resumeWaitMaxTimeout = 10 * time.Minute
 
-func validateResume(sbx *agentsv1alpha1.Sandbox) error {
+func validateResume(sbx *agentsv1alpha1.Sandbox, precondition func(*agentsv1alpha1.Sandbox) error) error {
 	if resumable, reason := utils.IsSandboxResumable(sbx); !resumable {
 		return managererrors.NewError(managererrors.ErrorConflict, "sandbox is not resumable, reason: %s", reason)
+	}
+	if precondition != nil {
+		return precondition(sbx)
 	}
 	return nil
 }
 
-func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) (err error) {
+func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) error {
+	return s.ResumeWithPrecondition(ctx, opts, nil)
+}
+
+// ResumeWithPrecondition checks a caller's read-only constraint on the refreshed
+// object and on the exact version used for each optimistic patch attempt.
+func (s *Sandbox) ResumeWithPrecondition(ctx context.Context, opts infra.ResumeOptions, precondition func(*agentsv1alpha1.Sandbox) error) (err error) {
 	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanInfraResume)
 	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
 	// evaluate err while still nil and record every failure as success.
@@ -429,7 +438,7 @@ func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) (err err
 		return err
 	}
 
-	if err := validateResume(s.Sandbox); err != nil {
+	if err := validateResume(s.Sandbox, precondition); err != nil {
 		return err
 	}
 	resumeTask, err := s.Cache.NewSandboxResumeTask(ctx, s.Sandbox)
@@ -448,7 +457,7 @@ func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) (err err
 	state, reason := s.GetState()
 	log.Info("try to resume sandbox", "state", state, "reason", reason)
 	resumeModifier := func(sbx *agentsv1alpha1.Sandbox) (bool, error) {
-		if err := validateResume(sbx); err != nil {
+		if err := validateResume(sbx, precondition); err != nil {
 			return false, err
 		}
 		if !sbx.Spec.Paused {

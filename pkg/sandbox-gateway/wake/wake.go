@@ -128,7 +128,13 @@ func (w *Waker) RequestMatches(ctx context.Context, namespace, name string, head
 	return utils.WakeOnIngressTrafficRequestMatches(&sbx, headerValues)
 }
 
-// Wake resumes a paused sandbox by delegating to sandboxcr.Sandbox.Resume().
+// Wake resumes a paused sandbox for a request without headers.
+func (w *Waker) Wake(ctx context.Context, namespace, name string, uid types.UID) error {
+	return w.WakeWithHeaders(ctx, namespace, name, uid, nil)
+}
+
+// WakeWithHeaders rechecks the original request against the current wake rule.
+// The header snapshot uses lower-case keys and includes repeated values.
 // The caller's context is used directly so that cancellation stops the wait
 // for this caller only, without affecting other concurrent or future callers.
 // Resume itself provides first-writer-wins dedup via retryPatch.
@@ -137,7 +143,7 @@ func (w *Waker) RequestMatches(ctx context.Context, namespace, name string, head
 // context with Config.GetWakeTimeoutSeconds()). Resume uses ctx directly; if
 // the deadline expires before Resume returns an observed success, route
 // confirmation for a delivered instance gets a bounded fresh context instead.
-func (w *Waker) Wake(ctx context.Context, namespace, name string, uid types.UID) error {
+func (w *Waker) WakeWithHeaders(ctx context.Context, namespace, name string, uid types.UID, headers map[string][]string) error {
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KRef(namespace, name))
 
 	cli := w.cache.GetClient()
@@ -155,6 +161,27 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string, uid types.UID)
 	standalone := sandboxobservation.StandaloneWakeEnabled(&sbx)
 	if !standalone && !utils.IsSandboxDelivered(&sbx) {
 		return fmt.Errorf("cannot wake an undelivered sandbox")
+	}
+
+	// A stable UID does not imply stable ownership or wake policy. Keep the
+	// original admission path and re-evaluate the request on every write target.
+	// Delivered routes can carry a wake flag ahead of the informer observation.
+	hadRule := sandboxobservation.WakeOnIngressTrafficEnabled(&sbx)
+	validateWake := func(current *agentsv1alpha1.Sandbox) error {
+		if sandboxobservation.IsReservedFailedSandbox(current.Labels) {
+			return fmt.Errorf("cannot wake a retained failed sandbox")
+		}
+		if standalone {
+			if !sandboxobservation.StandaloneWakeEnabled(current) {
+				return fmt.Errorf("sandbox no longer allows standalone wake")
+			}
+		} else if !utils.IsSandboxDelivered(current) || (hadRule && !sandboxobservation.WakeOnIngressTrafficEnabled(current)) {
+			return fmt.Errorf("delivered sandbox is no longer eligible for wake")
+		}
+		if !utils.WakeOnIngressTrafficRequestMatches(current, func(name string) []string { return headers[name] }) {
+			return fmt.Errorf("request no longer matches the wake rule")
+		}
+		return nil
 	}
 
 	// Reuse the existing sandbox-manager connect Resume implementation.
@@ -209,7 +236,7 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string, uid types.UID)
 	// auto-pause mode.
 	log.Info("waking sandbox via traffic", "autoPause", autoPause,
 		"hasDeadline", hasDeadline, "rearmPauseTime", opts.Timeout != nil && !opts.Timeout.PauseTime.IsZero())
-	if err := sandbox.Resume(ctx, opts); err != nil {
+	if err := sandbox.ResumeWithPrecondition(ctx, opts, validateWake); err != nil {
 		return err
 	}
 	log.Info("sandbox resumed successfully")

@@ -18,6 +18,7 @@ package wake
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -218,6 +219,144 @@ func TestWakeRejectsStaleStandaloneRoute(t *testing.T) {
 	require.ErrorContains(t, waker.Wake(t.Context(), box.Namespace, box.Name, box.UID), "undelivered")
 	require.NoError(t, cli.Get(t.Context(), ctrl.ObjectKeyFromObject(box), box))
 	require.True(t, box.Spec.Paused)
+}
+
+func TestStandaloneWakeChecksWriteTarget(t *testing.T) {
+	removeRule := func(box *agentsv1alpha1.Sandbox) { box.Spec.AutoPausePolicy = nil }
+	requireHeader := func(box *agentsv1alpha1.Sandbox) {
+		box.Spec.AutoPausePolicy.Resume.OnIngressTraffic.RequestMatches = []agentsv1alpha1.IngressTrafficRequestMatch{{
+			Headers: []agentsv1alpha1.IngressTrafficHeaderMatch{{Name: "x-wake", Values: []string{"yes"}}},
+		}}
+	}
+	for _, tt := range []struct {
+		name    string
+		change  func(*agentsv1alpha1.Sandbox)
+		inCache bool
+		atPatch bool
+	}{
+		{name: "adopted", change: func(box *agentsv1alpha1.Sandbox) {
+			parent := &metav1.ObjectMeta{Name: "service", UID: "parent"}
+			box.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(parent, agentsv1alpha1.GroupVersion.WithKind("SessionService"))}
+		}},
+		{name: "retained failure", change: func(box *agentsv1alpha1.Sandbox) {
+			box.Labels = map[string]string{agentsv1alpha1.LabelSandboxReservedFailed: agentsv1alpha1.True}
+		}},
+		{name: "rule removed", change: removeRule},
+		{name: "rule removed during patch", change: removeRule, atPatch: true},
+		{name: "rule removal already observed", change: removeRule, inCache: true},
+		{name: "expired", change: func(box *agentsv1alpha1.Sandbox) {
+			past := metav1.NewTime(time.Now().Add(-time.Hour))
+			box.Spec.ShutdownTime = &past
+		}},
+		{name: "new matcher rejects request", change: requireHeader},
+		{name: "new matcher rejects request during patch", change: requireHeader, atPatch: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			observed := newPausedSandbox("standalone", "default", nil)
+			observed.ResourceVersion = "10"
+			observed.Labels = nil
+			observed.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{
+				Resume: &agentsv1alpha1.ResumePolicy{OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{}},
+			}
+			provider, cli, err := cachetest.NewTestCache(t, observed)
+			require.NoError(t, err)
+			changed := observed.DeepCopy()
+			tt.change(changed)
+			if !tt.atPatch {
+				require.NoError(t, cli.Update(t.Context(), changed))
+			}
+			// Keep the informer behind the API reader. A concurrent edit at
+			// Patch must conflict with the optimistic resourceVersion.
+			attempts, writes := 0, 0
+			cache := cachetest.InterceptClient(provider, interceptor.Funcs{
+				Get: func(ctx context.Context, c ctrl.WithWatch, key ctrl.ObjectKey, obj ctrl.Object, opts ...ctrl.GetOption) error {
+					if tt.inCache {
+						return c.Get(ctx, key, obj, opts...)
+					}
+					observed.DeepCopyInto(obj.(*agentsv1alpha1.Sandbox))
+					return nil
+				},
+				Patch: func(ctx context.Context, c ctrl.WithWatch, obj ctrl.Object, patch ctrl.Patch, opts ...ctrl.PatchOption) error {
+					attempts++
+					if tt.atPatch && attempts == 1 {
+						require.NoError(t, cli.Update(ctx, changed))
+					}
+					err := c.Patch(ctx, obj, patch, opts...)
+					if err == nil {
+						writes++
+					}
+					return err
+				},
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err = (&Waker{cache: cache}).Wake(ctx, observed.Namespace, observed.Name, observed.UID)
+			var stored agentsv1alpha1.Sandbox
+			require.NoError(t, cli.Get(t.Context(), ctrl.ObjectKeyFromObject(observed), &stored))
+			require.Equal(t, observed.UID, stored.UID)
+			t.Logf("attempts=%d writes=%d rv=%s paused=%t", attempts, writes, stored.ResourceVersion, stored.Spec.Paused)
+			assert.True(t, stored.Spec.Paused)
+			assert.Equal(t, changed.ResourceVersion, stored.ResourceVersion)
+			assert.Zero(t, writes)
+			if tt.atPatch {
+				assert.Equal(t, 1, attempts)
+			} else {
+				assert.Zero(t, attempts)
+			}
+			assert.Error(t, err)
+			assert.NoError(t, ctx.Err(), "rejection must precede the readiness wait")
+		})
+	}
+}
+
+func TestConcurrentStandaloneWake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		box := newPausedSandbox("concurrent", "default", nil)
+		box.Labels = nil
+		box.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{
+			Resume: &agentsv1alpha1.ResumePolicy{OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{}},
+		}
+		provider, cli, err := cachetest.NewTestCacheWithSandboxStatusNotifications(t)
+		require.NoError(t, err)
+		require.NoError(t, cli.Create(t.Context(), box))
+		require.NoError(t, cli.Status().Update(t.Context(), box))
+
+		// Both callers must reach the same version before either can write.
+		var attempts, writes atomic.Int32
+		start := make(chan struct{})
+		cache := cachetest.InterceptClient(provider, interceptor.Funcs{
+			Patch: func(ctx context.Context, c ctrl.WithWatch, obj ctrl.Object, patch ctrl.Patch, opts ...ctrl.PatchOption) error {
+				attempts.Add(1)
+				<-start
+				err := c.Patch(ctx, obj, patch, opts...)
+				if err == nil {
+					writes.Add(1)
+				}
+				return err
+			},
+		})
+		waker := &Waker{cache: cache}
+		results := make(chan error, 2)
+		for range 2 {
+			go func() { results <- waker.Wake(t.Context(), box.Namespace, box.Name, box.UID) }()
+		}
+		synctest.Wait()
+		close(start)
+		synctest.Wait()
+		var stored agentsv1alpha1.Sandbox
+		require.NoError(t, cli.Get(t.Context(), ctrl.ObjectKeyFromObject(box), &stored))
+		require.Equal(t, box.UID, stored.UID)
+		require.False(t, stored.Spec.Paused)
+		require.Empty(t, results, "both calls must wait for readiness")
+		stored.Status.Phase = agentsv1alpha1.SandboxRunning
+		stored.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}
+		require.NoError(t, cli.Status().Update(t.Context(), &stored))
+		for range 2 {
+			require.NoError(t, <-results)
+		}
+		require.EqualValues(t, 2, attempts.Load())
+		require.EqualValues(t, 1, writes.Load())
+	})
 }
 
 func TestWake(t *testing.T) {

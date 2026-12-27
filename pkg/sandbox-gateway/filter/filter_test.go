@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
@@ -1750,8 +1751,6 @@ func TestStandaloneTrafficWake(t *testing.T) {
 	routes := useTestRegistry(t)
 	provider, cli, err := cachetest.NewTestCacheWithSandboxStatusNotifications(t)
 	require.NoError(t, err)
-	wake.InitWaker(provider)
-	t.Cleanup(func() { wake.InitWaker(nil) })
 
 	box := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1778,6 +1777,22 @@ func TestStandaloneTrafficWake(t *testing.T) {
 	paused, err := crroute.FromSandbox(box)
 	require.NoError(t, err)
 	putTestRoute(t, routes, paused.ID, paused)
+
+	// Race the first patch with a matcher change. The original request still
+	// qualifies through the second value of a different header.
+	changed := box.DeepCopy()
+	changed.Spec.AutoPausePolicy.Resume.OnIngressTraffic.RequestMatches[0].Headers[0].Name = "X-Alternative"
+	wake.InitWaker(cachetest.InterceptClient(provider, interceptor.Funcs{
+		Patch: func(ctx context.Context, c ctrl.WithWatch, obj ctrl.Object, patch ctrl.Patch, opts ...ctrl.PatchOption) error {
+			if obj.GetResourceVersion() == paused.ResourceVersion {
+				if err := cli.Update(ctx, changed); err != nil {
+					return err
+				}
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}))
+	t.Cleanup(func() { wake.InitWaker(nil) })
 
 	cfg := DefaultConfig()
 	cfg.EnableWakeOnTraffic = true
@@ -1808,6 +1823,8 @@ func TestStandaloneTrafficWake(t *testing.T) {
 
 	// Observe the first request's write before simulating readiness or retrying.
 	header.Set("x-wake", "yes")
+	header.Add("x-alternative", "no")
+	header.Add("x-alternative", "yes")
 	first, status := request()
 	require.Equal(t, api.Running, status)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -1815,6 +1832,7 @@ func TestStandaloneTrafficWake(t *testing.T) {
 		require.False(c, box.Spec.Paused)
 	}, 5*time.Second, time.Millisecond)
 	require.Equal(t, paused.UID, box.UID)
+	require.Equal(t, "X-Alternative", box.Spec.AutoPausePolicy.Resume.OnIngressTraffic.RequestMatches[0].Headers[0].Name)
 	require.NotContains(t, box.Labels, agentsv1alpha1.LabelSandboxIsClaimed)
 	box.Status.Phase = agentsv1alpha1.SandboxRunning
 	box.Status.PodInfo.PodIP = "10.0.0.2"
@@ -1834,6 +1852,7 @@ func TestStandaloneTrafficWake(t *testing.T) {
 	require.NoError(t, err)
 	putTestRoute(t, routes, running.ID, running)
 	header.Del("x-wake") // request matching applies only to wake
+	header.Del("x-alternative")
 	retry, status := request()
 	require.Equal(t, api.Continue, status)
 	require.Equal(t, "10.0.0.2:8080", retry.streamInfo.dynamicMetadata.data["envoy.lb.original_dst"]["host"])
