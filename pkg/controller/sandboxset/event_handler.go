@@ -74,8 +74,12 @@ func (e *SandboxEventHandler) Update(ctx context.Context, evt event.TypedUpdateE
 	}
 	oldState, _ := utils.GetSandboxState(oldSbx)
 	newState, _ := utils.GetSandboxState(newSbx)
+	// A sandbox can stay creating while it enters or leaves Pending. Entering
+	// Pending starts its pending deadline, and leaving Pending frees the startup
+	// slot it occupies after a timeout.
+	pendingChanged := (oldSbx.Status.Phase == agentsv1alpha1.SandboxPending) != (newSbx.Status.Phase == agentsv1alpha1.SandboxPending)
 	if oldOwned && newOwned && oldReq == newReq &&
-		(oldState != newState || isStartupFailure(oldSbx) != isStartupFailure(newSbx)) {
+		(oldState != newState || pendingChanged || isStartupFailure(oldSbx) != isStartupFailure(newSbx)) {
 		w.Add(oldReq)
 	}
 	if oldState == sandboxstate.Creating && newState == sandboxstate.Available {
