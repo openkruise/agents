@@ -200,6 +200,12 @@ func TestSandboxTemplateDelta(t *testing.T) {
 			tpl.Spec.Template.Spec.Containers[0].TerminationMessagePath = "/tmp/custom-termination-log"
 			tpl.Spec.Template.Spec.Containers[0].TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
 		}},
+		{name: "preserve an explicit default grace period over an unset baseline", wantTemplatePatch: `{"spec":{"terminationGracePeriodSeconds":30}}`, mutate: func(box *api.Sandbox) {
+			box.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To[int64](corev1.DefaultTerminationGracePeriodSeconds)
+		}},
+		{name: "restore an unset grace period over an explicit default baseline", wantTemplatePatch: `{"spec":{"terminationGracePeriodSeconds":null}}`, prepare: func(tpl *api.SandboxTemplate, _ *api.Sandbox) {
+			tpl.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To[int64](corev1.DefaultTerminationGracePeriodSeconds)
+		}},
 		{name: "preserve image and resource changes alongside omitted defaults", prepare: func(tpl *api.SandboxTemplate, box *api.Sandbox) {
 			defaults.SetDefaultPodSpec(&tpl.Spec.Template.Spec)
 			box.Spec.Template.Spec.Containers[0].Image = "app:v2"

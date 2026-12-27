@@ -28,16 +28,19 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
+	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 )
 
 func TestHashPodTemplate(t *testing.T) {
@@ -811,15 +814,21 @@ func TestEnsureStopPaused(t *testing.T) {
 		}
 		return pod
 	}
+	// The API server sets this on every Pod that leaves the field unset.
+	withPodDefaultGracePeriod := func(p *corev1.Pod) {
+		p.Spec.TerminationGracePeriodSeconds = ptr.To[int64](corev1.DefaultTerminationGracePeriodSeconds)
+	}
 
 	tests := []struct {
 		name                  string
 		pod                   *corev1.Pod
+		sandboxGracePeriod    *int64
 		seedPod               bool
 		deleteErr             error
 		wantErr               bool
 		wantDeleteCalls       int
 		wantDeleteUID         types.UID
+		wantDeleteGracePeriod int64
 		wantPodGone           bool
 		waitForPodDeletion    bool
 		wantPaused            bool
@@ -866,6 +875,7 @@ func TestEnsureStopPaused(t *testing.T) {
 			seedPod:               true,
 			wantDeleteCalls:       1,
 			wantDeleteUID:         podUID,
+			wantDeleteGracePeriod: 5,
 			wantPodGone:           true,
 			wantDeleteExpectation: true,
 			validate: func(t *testing.T, status *agentsv1alpha1.SandboxStatus) {
@@ -876,21 +886,58 @@ func TestEnsureStopPaused(t *testing.T) {
 			},
 		},
 		{
-			name:               "pod missing from cluster - NotFound treated as success",
-			waitForPodDeletion: true,
-			pod:                ownedPod(nil),
-			wantDeleteCalls:    1,
-			wantDeleteUID:      podUID,
+			name:                  "sandbox sets a grace period - used instead of the pod default",
+			waitForPodDeletion:    true,
+			pod:                   ownedPod(withPodDefaultGracePeriod),
+			sandboxGracePeriod:    ptr.To[int64](60),
+			seedPod:               true,
+			wantDeleteCalls:       1,
+			wantDeleteUID:         podUID,
+			wantDeleteGracePeriod: 60,
+			wantPodGone:           true,
+			wantDeleteExpectation: true,
 		},
 		{
-			name:               "delete fails - error returned",
-			waitForPodDeletion: true,
-			pod:                ownedPod(nil),
-			seedPod:            true,
-			deleteErr:          fmt.Errorf("injected delete failure"),
-			wantErr:            true,
-			wantDeleteCalls:    1,
-			wantDeleteUID:      podUID,
+			name:                  "sandbox leaves the grace period unset - pod default ignored",
+			waitForPodDeletion:    true,
+			pod:                   ownedPod(withPodDefaultGracePeriod),
+			seedPod:               true,
+			wantDeleteCalls:       1,
+			wantDeleteUID:         podUID,
+			wantDeleteGracePeriod: 5,
+			wantPodGone:           true,
+			wantDeleteExpectation: true,
+		},
+		{
+			name:                  "legacy sandbox stores the pod default - treated as unset by default",
+			waitForPodDeletion:    true,
+			pod:                   ownedPod(withPodDefaultGracePeriod),
+			sandboxGracePeriod:    ptr.To[int64](corev1.DefaultTerminationGracePeriodSeconds),
+			seedPod:               true,
+			wantDeleteCalls:       1,
+			wantDeleteUID:         podUID,
+			wantDeleteGracePeriod: 5,
+			wantPodGone:           true,
+			wantDeleteExpectation: true,
+		},
+		{
+			name:                  "pod missing from cluster - NotFound treated as success",
+			waitForPodDeletion:    true,
+			pod:                   ownedPod(nil),
+			wantDeleteCalls:       1,
+			wantDeleteUID:         podUID,
+			wantDeleteGracePeriod: 5,
+		},
+		{
+			name:                  "delete fails - error returned",
+			waitForPodDeletion:    true,
+			pod:                   ownedPod(nil),
+			seedPod:               true,
+			deleteErr:             fmt.Errorf("injected delete failure"),
+			wantErr:               true,
+			wantDeleteCalls:       1,
+			wantDeleteUID:         podUID,
+			wantDeleteGracePeriod: 5,
 		},
 		{
 			name: "delete accepted with pod still present - pause completes without waiting",
@@ -900,6 +947,7 @@ func TestEnsureStopPaused(t *testing.T) {
 			seedPod:               true,
 			wantDeleteCalls:       1,
 			wantDeleteUID:         podUID,
+			wantDeleteGracePeriod: 5,
 			wantPaused:            true,
 			wantDeleteExpectation: true,
 		},
@@ -913,20 +961,22 @@ func TestEnsureStopPaused(t *testing.T) {
 			wantPaused: true,
 		},
 		{
-			name:            "delete fails - pause does not complete",
-			pod:             ownedPod(nil),
-			seedPod:         true,
-			deleteErr:       fmt.Errorf("injected delete failure"),
-			wantErr:         true,
-			wantDeleteCalls: 1,
-			wantDeleteUID:   podUID,
+			name:                  "delete fails - pause does not complete",
+			pod:                   ownedPod(nil),
+			seedPod:               true,
+			deleteErr:             fmt.Errorf("injected delete failure"),
+			wantErr:               true,
+			wantDeleteCalls:       1,
+			wantDeleteUID:         podUID,
+			wantDeleteGracePeriod: 5,
 		},
 		{
-			name:            "delete returns NotFound - pause completes",
-			pod:             ownedPod(nil),
-			wantDeleteCalls: 1,
-			wantDeleteUID:   podUID,
-			wantPaused:      true,
+			name:                  "delete returns NotFound - pause completes",
+			pod:                   ownedPod(nil),
+			wantDeleteCalls:       1,
+			wantDeleteUID:         podUID,
+			wantDeleteGracePeriod: 5,
+			wantPaused:            true,
 		},
 	}
 
@@ -934,6 +984,7 @@ func TestEnsureStopPaused(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			deleteCalls := 0
 			var deleteUID *types.UID
+			var deleteGracePeriod *int64
 			builder := fake.NewClientBuilder().WithScheme(scheme).
 				WithInterceptorFuncs(interceptor.Funcs{
 					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
@@ -946,6 +997,7 @@ func TestEnsureStopPaused(t *testing.T) {
 						if deleteOpts.Preconditions != nil {
 							deleteUID = deleteOpts.Preconditions.UID
 						}
+						deleteGracePeriod = deleteOpts.GracePeriodSeconds
 						if tt.deleteErr != nil {
 							return tt.deleteErr
 						}
@@ -959,6 +1011,9 @@ func TestEnsureStopPaused(t *testing.T) {
 
 			box := &agentsv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default", UID: sandboxUID},
+			}
+			box.Spec.Template = &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{TerminationGracePeriodSeconds: tt.sandboxGracePeriod},
 			}
 			key := GetControllerKey(box)
 			ScaleExpectation.DeleteExpectations(key)
@@ -988,6 +1043,9 @@ func TestEnsureStopPaused(t *testing.T) {
 			}
 			if tt.wantDeleteUID != "" && (deleteUID == nil || *deleteUID != tt.wantDeleteUID) {
 				t.Errorf("Delete precondition UID = %v, want %s", deleteUID, tt.wantDeleteUID)
+			}
+			if got := ptr.Deref(deleteGracePeriod, 0); got != tt.wantDeleteGracePeriod {
+				t.Errorf("Delete grace period = %d, want %d", got, tt.wantDeleteGracePeriod)
 			}
 			cond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 			if cond == nil {
@@ -1023,6 +1081,40 @@ func TestEnsureStopPaused(t *testing.T) {
 				tt.validate(t, newStatus)
 			}
 		})
+	}
+}
+
+func TestPauseGracePeriodSeconds(t *testing.T) {
+	template := func(gracePeriod *int64) *corev1.PodTemplateSpec {
+		return &corev1.PodTemplateSpec{Spec: corev1.PodSpec{TerminationGracePeriodSeconds: gracePeriod}}
+	}
+	tests := []struct {
+		name        string
+		template    *corev1.PodTemplateSpec
+		wantGateOn  int64
+		wantGateOff int64
+	}{
+		{name: "no template", wantGateOn: 5, wantGateOff: 5},
+		{name: "unset", template: template(nil), wantGateOn: 5, wantGateOff: 5},
+		{name: "negative", template: template(ptr.To[int64](-1)), wantGateOn: 5, wantGateOff: 5},
+		{name: "zero", template: template(ptr.To[int64](0)), wantGateOn: 5, wantGateOff: 5},
+		{name: "below the minimum", template: template(ptr.To[int64](1)), wantGateOn: 5, wantGateOff: 5},
+		{name: "equal to the minimum", template: template(ptr.To[int64](5)), wantGateOn: 5, wantGateOff: 5},
+		{name: "just below the Kubernetes default", template: template(ptr.To[int64](29)), wantGateOn: 29, wantGateOff: 29},
+		{name: "equal to the Kubernetes default", template: template(ptr.To[int64](30)), wantGateOn: 5, wantGateOff: 30},
+		{name: "above the Kubernetes default", template: template(ptr.To[int64](60)), wantGateOn: 60, wantGateOff: 60},
+	}
+	for _, tt := range tests {
+		for enabled, want := range map[bool]int64{true: tt.wantGateOn, false: tt.wantGateOff} {
+			t.Run(fmt.Sprintf("%s, legacy gate %t", tt.name, enabled), func(t *testing.T) {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SandboxPauseLegacyGracePeriodGate, enabled)
+				box := &agentsv1alpha1.Sandbox{}
+				box.Spec.Template = tt.template
+				if got := pauseGracePeriodSeconds(box); got != want {
+					t.Errorf("pauseGracePeriodSeconds() = %d, want %d", got, want)
+				}
+			})
+		}
 	}
 }
 

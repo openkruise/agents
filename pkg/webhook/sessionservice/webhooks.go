@@ -131,6 +131,7 @@ func (h *ValidatingHandler) Handle(_ context.Context, req admission.Request) adm
 	}
 	if obj.Spec.Template != nil {
 		template := obj.Spec.Template.DeepCopy()
+		webhookutils.SetDefaultTerminationGracePeriod(template)
 		webhookutils.AppendVolumeClaimTemplateVolumes(template, obj.Spec.VolumeClaimTemplates)
 		internal := &core.PodTemplateSpec{}
 		if err := corev1.Convert_v1_PodTemplateSpec_To_core_PodTemplateSpec(template, internal, nil); err != nil {

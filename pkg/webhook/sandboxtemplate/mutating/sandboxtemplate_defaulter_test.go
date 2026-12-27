@@ -321,6 +321,20 @@ func TestSetDefaultPodTemplate(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "explicit termination grace period",
+			template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					TerminationGracePeriodSeconds: ptr.To[int64](corev1.DefaultTerminationGracePeriodSeconds),
+				},
+			},
+			expected: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					AutomountServiceAccountToken:  ptr.To(false),
+					TerminationGracePeriodSeconds: ptr.To[int64](corev1.DefaultTerminationGracePeriodSeconds),
+				},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -342,6 +356,13 @@ func TestSetDefaultPodTemplate(t *testing.T) {
 					(ptr.Deref(original.Spec.AutomountServiceAccountToken, true)) &&
 					!ptr.Deref(tt.template.Spec.AutomountServiceAccountToken, true) {
 					// This is expected behavior - the function should set it to false
+				}
+
+				// The termination grace period stays unset unless the user set it
+				if !ptr.Equal(tt.template.Spec.TerminationGracePeriodSeconds, tt.expected.Spec.TerminationGracePeriodSeconds) {
+					t.Errorf("Expected TerminationGracePeriodSeconds to be %v, got %v",
+						ptr.Deref(tt.expected.Spec.TerminationGracePeriodSeconds, -1),
+						ptr.Deref(tt.template.Spec.TerminationGracePeriodSeconds, -1))
 				}
 			}
 

@@ -16,7 +16,11 @@ limitations under the License.
 
 package util
 
-import corevalidation "k8s.io/kubernetes/pkg/apis/core/validation"
+import (
+	corev1 "k8s.io/api/core/v1"
+	corevalidation "k8s.io/kubernetes/pkg/apis/core/validation"
+	"k8s.io/utils/ptr"
+)
 
 var (
 	DefaultPodValidationOptions = corevalidation.PodValidationOptions{
@@ -27,3 +31,13 @@ var (
 		ResourceIsPod: false,
 	}
 )
+
+// SetDefaultTerminationGracePeriod sets the Kubernetes default on template if
+// terminationGracePeriodSeconds is unset. The mutating webhooks leave the field
+// unset, but the core Pod validation requires it. Pass a copy of the admitted
+// template, because a validating webhook must not change the object.
+func SetDefaultTerminationGracePeriod(template *corev1.PodTemplateSpec) {
+	if template.Spec.TerminationGracePeriodSeconds == nil {
+		template.Spec.TerminationGracePeriodSeconds = ptr.To(int64(corev1.DefaultTerminationGracePeriodSeconds))
+	}
+}

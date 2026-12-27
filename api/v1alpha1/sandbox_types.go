@@ -289,7 +289,11 @@ type InstallerSpec struct {
 type PauseStrategyType string
 
 const (
-	// PauseStrategyStop deletes the Pod immediately.
+	// PauseStrategyStop deletes the Pod without preserving state first.
+	// The grace period of the deletion is terminationGracePeriodSeconds of the
+	// Pod template, but at least 5 seconds. It is 5 seconds if the field is unset,
+	// and also if it is 30 while the SandboxPauseLegacyGracePeriod feature gate is
+	// on (the default).
 	// Only PVC-backed data survives; rootfs and in-memory state are lost.
 	PauseStrategyStop PauseStrategyType = "Stop"
 	// PauseStrategyHibernate preserves sandbox state (e.g., rootfs and memory,

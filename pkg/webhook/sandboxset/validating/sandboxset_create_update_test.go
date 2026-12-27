@@ -106,6 +106,36 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 			expectError: false,
 		},
 		{
+			name: "Valid SandboxSet without terminationGracePeriodSeconds",
+			sandboxSet: &v1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sbs",
+					Namespace: "default",
+				},
+				Spec: v1alpha1.SandboxSetSpec{
+					Replicas: 3,
+					EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
+						Template: &corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								RestartPolicy: corev1.RestartPolicyAlways,
+								DNSPolicy:     corev1.DNSClusterFirst,
+								Containers: []corev1.Container{
+									{
+										Name:                     "test",
+										Image:                    "nginx:latest",
+										ImagePullPolicy:          corev1.PullAlways,
+										TerminationMessagePolicy: corev1.TerminationMessageReadFile,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectAllow: true,
+			expectError: false,
+		},
+		{
 			name: "Valid SandboxSet With VolumeClaimTemplate",
 			sandboxSet: &v1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{
