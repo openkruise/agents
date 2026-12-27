@@ -1,5 +1,11 @@
 #!/bin/sh
 
+# This script is PID 1 of its container, and PID 1 ignores SIGTERM unless it has
+# a handler. Without one, this container would hold every Pod deletion, such as
+# a Sandbox pause, until the grace period ends. There is nothing to shut down
+# here: envd runs in the business container.
+trap 'exit 0' TERM
+
 # Check if ENVD_DIR environment variable is defined
 if [ -z "$ENVD_DIR" ]; then
     echo "Error: ENVD_DIR environment variable is not defined" >&2
@@ -131,4 +137,7 @@ rmdir "$STAGING_DIR" || {
 trap - EXIT
 
 echo "Runtime artifacts prepared in $ENVD_DIR"
-sleep inf
+# The shell runs a handler only after the current foreground command returns, so
+# sleep in the background and wait: wait returns as soon as SIGTERM arrives.
+sleep inf &
+wait $!
