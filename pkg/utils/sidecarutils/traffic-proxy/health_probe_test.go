@@ -18,6 +18,7 @@ package trafficproxy
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -245,50 +246,8 @@ func TestConvertAppProber(t *testing.T) {
 	})
 }
 
-func TestConvertAppLifecycleHandler(t *testing.T) {
-	t.Run("nil handler returns nil", func(t *testing.T) {
-		if result := convertAppLifecycleHandler(nil, "/prestopz", 15020); result != nil {
-			t.Errorf("expected nil, got %v", result)
-		}
-	})
-
-	t.Run("HTTPGet handler converted", func(t *testing.T) {
-		h := &corev1.LifecycleHandler{
-			HTTPGet: &corev1.HTTPGetAction{Path: "/shutdown", Port: intstr.FromInt32(8080)},
-		}
-		result := convertAppLifecycleHandler(h, "/prestopz", 15020)
-		if result == nil || result.HTTPGet == nil {
-			t.Fatal("expected HTTPGet to be converted")
-		}
-		if result.HTTPGet.Path != "/prestopz" {
-			t.Errorf("expected path /prestopz, got %s", result.HTTPGet.Path)
-		}
-	})
-
-	t.Run("TCPSocket handler converted to HTTP", func(t *testing.T) {
-		h := &corev1.LifecycleHandler{
-			TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)},
-		}
-		result := convertAppLifecycleHandler(h, "/prestopz", 15020)
-		if result == nil || result.HTTPGet == nil {
-			t.Fatal("expected TCPSocket to be converted to HTTPGet")
-		}
-		if result.TCPSocket != nil {
-			t.Error("expected TCPSocket to be nil after conversion")
-		}
-	})
-
-	t.Run("unsupported handler returns nil", func(t *testing.T) {
-		h := &corev1.LifecycleHandler{}
-		result := convertAppLifecycleHandler(h, "/prestopz", 15020)
-		if result != nil {
-			t.Errorf("expected nil for unsupported handler, got %v", result)
-		}
-	})
-}
-
 func TestFormatProberURL(t *testing.T) {
-	readyz, livez, startupz, prestopz, poststartz := formatProberURL("my-app")
+	readyz, livez, startupz := formatProberURL("my-app")
 
 	expected := []struct {
 		name string
@@ -297,16 +256,11 @@ func TestFormatProberURL(t *testing.T) {
 		{"readyz", readyz},
 		{"livez", livez},
 		{"startupz", startupz},
-		{"prestopz", prestopz},
-		{"poststartz", poststartz},
 	}
 
 	for _, e := range expected {
 		t.Run(e.name, func(t *testing.T) {
 			expectedPath := "/app-health/my-app/" + e.name
-			if e.name == "prestopz" || e.name == "poststartz" {
-				expectedPath = "/app-lifecycle/my-app/" + e.name
-			}
 			if e.got != expectedPath {
 				t.Errorf("expected %q, got %q", expectedPath, e.got)
 			}
@@ -475,7 +429,7 @@ func TestDumpAppProbers(t *testing.T) {
 		}
 	})
 
-	t.Run("lifecycle preStop and postStart included", func(t *testing.T) {
+	t.Run("lifecycle hooks alone produce no probers", func(t *testing.T) {
 		pod := &corev1.Pod{
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{
@@ -493,20 +447,8 @@ func TestDumpAppProbers(t *testing.T) {
 				},
 			},
 		}
-		result := dumpAppProbers(pod, 15020, ProxyContainerName)
-		if result == "" {
-			t.Fatal("expected non-empty probers JSON")
-		}
-
-		var probers KubeAppProbers
-		if err := json.Unmarshal([]byte(result), &probers); err != nil {
-			t.Fatalf("invalid JSON: %v", err)
-		}
-
-		for _, key := range []string{"/app-lifecycle/app/prestopz", "/app-lifecycle/app/poststartz"} {
-			if _, ok := probers[key]; !ok {
-				t.Errorf("expected prober key %q, got keys: %v", key, probers)
-			}
+		if got := dumpAppProbers(pod, 15020, ProxyContainerName); got != "" {
+			t.Errorf("unexpected probers for lifecycle hooks: %s", got)
 		}
 	})
 
@@ -752,42 +694,60 @@ func TestPatchRewriteProbe(t *testing.T) {
 			t.Errorf("init readiness path: expected /app-health/init/readyz, got %s", c.ReadinessProbe.HTTPGet.Path)
 		}
 	})
-
-	t.Run("lifecycle handlers converted", func(t *testing.T) {
-		pod := &corev1.Pod{
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{
-					{
-						Name: "app",
-						Lifecycle: &corev1.Lifecycle{
-							PreStop: &corev1.LifecycleHandler{
-								TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)},
-							},
-							PostStart: &corev1.LifecycleHandler{
-								HTTPGet: &corev1.HTTPGetAction{Path: "/start", Port: intstr.FromInt32(8080)},
-							},
-						},
-					},
-				},
-			},
-		}
-
-		patchRewriteProbe(pod, 15020, ProxyContainerName)
-
-		c := pod.Spec.Containers[0]
-		if c.Lifecycle.PreStop.HTTPGet == nil {
-			t.Error("expected PreStop TCPSocket converted to HTTPGet")
-		}
-		if c.Lifecycle.PreStop.TCPSocket != nil {
-			t.Error("expected PreStop TCPSocket nil after conversion")
-		}
-		if c.Lifecycle.PostStart.HTTPGet.Path != "/app-lifecycle/app/poststartz" {
-			t.Errorf("PostStart path: expected /app-lifecycle/app/poststartz, got %s", c.Lifecycle.PostStart.HTTPGet.Path)
-		}
-	})
 }
 
 func TestApplyHealthProbeRewrite(t *testing.T) {
+	t.Run("traffic-proxy rewrites readiness but preserves HTTP lifecycle hooks", func(t *testing.T) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+				HealthProbeRewriteAnnotation: "true",
+				SidecarProxyAnnotation:       "traffic-proxy",
+			}},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "traffic-proxy"}},
+				Containers: []corev1.Container{{
+					Name:  "app",
+					Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}},
+					Lifecycle: &corev1.Lifecycle{
+						PostStart: &corev1.LifecycleHandler{
+							HTTPGet: &corev1.HTTPGetAction{Path: "/start", Port: intstr.FromString("http")},
+						},
+						PreStop: &corev1.LifecycleHandler{
+							HTTPGet: &corev1.HTTPGetAction{Path: "/stop", Port: intstr.FromInt32(8080)},
+						},
+					},
+					ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+						HTTPGet: &corev1.HTTPGetAction{Path: "/ready", Port: intstr.FromInt32(8080)},
+					}},
+				}},
+			},
+		}
+		original := pod.Spec.Containers[0].DeepCopy()
+		if err := ApplyHealthProbeRewrite(pod); err != nil {
+			t.Fatal(err)
+		}
+		app := pod.Spec.Containers[0]
+		if !reflect.DeepEqual(app.Lifecycle, original.Lifecycle) {
+			t.Error("expected kubelet lifecycle hooks to remain unchanged")
+		}
+		const path = "/app-health/app/readyz"
+		if got := app.ReadinessProbe.HTTPGet; got.Path != path || got.Port.IntVal != 15020 {
+			t.Errorf("unexpected readiness probe: %+v", got)
+		}
+		env := pod.Spec.InitContainers[0].Env
+		if len(env) != 1 || env[0].Name != KubeAppProberEnv {
+			t.Fatalf("unexpected traffic-proxy environment: %v", env)
+		}
+		var probers KubeAppProbers
+		if err := json.Unmarshal([]byte(env[0].Value), &probers); err != nil {
+			t.Fatal(err)
+		}
+		want := KubeAppProbers{path: {HTTPGet: original.ReadinessProbe.HTTPGet}}
+		if !reflect.DeepEqual(probers, want) {
+			t.Errorf("expected only the original readiness probe, got %s", env[0].Value)
+		}
+	})
+
 	t.Run("no sidecar - no changes", func(t *testing.T) {
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1056,42 +1016,6 @@ func TestKubeProbeToInternalProber(t *testing.T) {
 		}
 		if p.TimeoutSeconds != 10 {
 			t.Errorf("expected timeout 10, got %d", p.TimeoutSeconds)
-		}
-	})
-}
-
-func TestKubeLifecycleHandlerToInternalProber(t *testing.T) {
-	t.Run("nil handler", func(t *testing.T) {
-		if p := kubeLifecycleHandlerToInternalProber(nil); p != nil {
-			t.Errorf("expected nil, got %v", p)
-		}
-	})
-
-	t.Run("HTTPGet handler", func(t *testing.T) {
-		h := &corev1.LifecycleHandler{
-			HTTPGet: &corev1.HTTPGetAction{Path: "/shutdown", Port: intstr.FromInt32(8080)},
-		}
-		p := kubeLifecycleHandlerToInternalProber(h)
-		if p == nil || p.HTTPGet == nil {
-			t.Fatal("expected HTTPGet prober")
-		}
-	})
-
-	t.Run("TCPSocket handler", func(t *testing.T) {
-		h := &corev1.LifecycleHandler{
-			TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)},
-		}
-		p := kubeLifecycleHandlerToInternalProber(h)
-		if p == nil || p.TCPSocket == nil {
-			t.Fatal("expected TCPSocket prober")
-		}
-	})
-
-	t.Run("empty handler", func(t *testing.T) {
-		h := &corev1.LifecycleHandler{}
-		p := kubeLifecycleHandlerToInternalProber(h)
-		if p != nil {
-			t.Errorf("expected nil for empty handler, got %v", p)
 		}
 	})
 }

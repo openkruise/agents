@@ -74,37 +74,6 @@ func rewriteHTTPGetAction(action *corev1.HTTPGetAction, url string, port int) {
 	}
 }
 
-// convertAppLifecycleHandler returns an overwritten `LifecycleHandler` for pilot agent to take over.
-func convertAppLifecycleHandler(lifecycleHandler *corev1.LifecycleHandler, newURL string, statusPort int) *corev1.LifecycleHandler {
-	if lifecycleHandler == nil {
-		return nil
-	}
-	if lifecycleHandler.HTTPGet != nil {
-		return convertAppLifecycleHandlerHTTPGet(lifecycleHandler, newURL, statusPort)
-	}
-	if lifecycleHandler.TCPSocket != nil {
-		return convertAppLifecycleHandlerTCPSocket(lifecycleHandler, newURL, statusPort)
-	}
-	return nil
-}
-
-// convertAppLifecycleHandlerHTTPGet returns an overwritten `LifecycleHandler` with HTTPGet for pilot agent to take over.
-func convertAppLifecycleHandlerHTTPGet(lifecycleHandler *corev1.LifecycleHandler, newURL string, statusPort int) *corev1.LifecycleHandler {
-	lh := lifecycleHandler.DeepCopy()
-	rewriteHTTPGetAction(lh.HTTPGet, newURL, statusPort)
-	return lh
-}
-
-// convertAppLifecycleHandlerTCPSocket returns an overwritten `LifecycleHandler` with TCPSocket for pilot agent to take over.
-func convertAppLifecycleHandlerTCPSocket(lifecycleHandler *corev1.LifecycleHandler, newURL string, statusPort int) *corev1.LifecycleHandler {
-	lh := lifecycleHandler.DeepCopy()
-	// the sidecar intercepts all tcp connections, so we change it to a HTTP probe and the sidecar will check tcp
-	lh.HTTPGet = &corev1.HTTPGetAction{}
-	rewriteHTTPGetAction(lh.HTTPGet, newURL, statusPort)
-	lh.TCPSocket = nil
-	return lh
-}
-
 // convertAppProberHTTPGet returns an overwritten `Probe` (HTTPGet) for pilot agent to take over.
 func convertAppProberHTTPGet(probe *corev1.Probe, newURL string, statusPort int) *corev1.Probe {
 	p := probe.DeepCopy()
@@ -184,7 +153,7 @@ func dumpAppProbers(pod *corev1.Pod, targetPort int32, proxyContainerName string
 		if c.Name == proxyContainerName {
 			continue
 		}
-		readyz, livez, startupz, prestopz, poststartz := formatProberURL(c.Name)
+		readyz, livez, startupz := formatProberURL(c.Name)
 		portMap := map[string]int32{}
 		for _, p := range c.Ports {
 			if p.Name != "" {
@@ -199,14 +168,6 @@ func dumpAppProbers(pod *corev1.Pod, targetPort int32, proxyContainerName string
 		}
 		if h := updateNamedPort(kubeProbeToInternalProber(c.StartupProbe), portMap); h != nil {
 			out[startupz] = h
-		}
-		if c.Lifecycle != nil {
-			if h := updateNamedPort(kubeLifecycleHandlerToInternalProber(c.Lifecycle.PreStop), portMap); h != nil {
-				out[prestopz] = h
-			}
-			if h := updateNamedPort(kubeLifecycleHandlerToInternalProber(c.Lifecycle.PostStart), portMap); h != nil {
-				out[poststartz] = h
-			}
 		}
 	}
 	// prevent generate '{}'
@@ -246,7 +207,7 @@ func patchRewriteProbe(pod *corev1.Pod, defaultPort int32, proxyContainerName st
 }
 
 func convertProbe(c *corev1.Container, statusPort int) {
-	readyz, livez, startupz, prestopz, poststartz := formatProberURL(c.Name)
+	readyz, livez, startupz := formatProberURL(c.Name)
 	if probePatch := convertAppProber(c.ReadinessProbe, readyz, statusPort); probePatch != nil {
 		c.ReadinessProbe = probePatch
 	}
@@ -255,14 +216,6 @@ func convertProbe(c *corev1.Container, statusPort int) {
 	}
 	if probePatch := convertAppProber(c.StartupProbe, startupz, statusPort); probePatch != nil {
 		c.StartupProbe = probePatch
-	}
-	if c.Lifecycle != nil {
-		if lifecycleHandlerPatch := convertAppLifecycleHandler(c.Lifecycle.PreStop, prestopz, statusPort); lifecycleHandlerPatch != nil {
-			c.Lifecycle.PreStop = lifecycleHandlerPatch
-		}
-		if lifecycleHandlerPatch := convertAppLifecycleHandler(c.Lifecycle.PostStart, poststartz, statusPort); lifecycleHandlerPatch != nil {
-			c.Lifecycle.PostStart = lifecycleHandlerPatch
-		}
 	}
 }
 
@@ -296,33 +249,11 @@ func kubeProbeToInternalProber(probe *corev1.Probe) *Prober {
 	return nil
 }
 
-// kubeLifecycleHandlerToInternalProber converts a Kubernetes LifecycleHandler to an Istio internal Prober
-func kubeLifecycleHandlerToInternalProber(lifecycleHandler *corev1.LifecycleHandler) *Prober {
-	if lifecycleHandler == nil {
-		return nil
-	}
-	if lifecycleHandler.HTTPGet != nil {
-		return &Prober{
-			HTTPGet: lifecycleHandler.HTTPGet,
-		}
-	}
-	if lifecycleHandler.TCPSocket != nil {
-		return &Prober{
-			TCPSocket: lifecycleHandler.TCPSocket,
-		}
-	}
-
-	return nil
-}
-
-// formatProberURL returns a set of HTTP URLs that pilot agent will serve to take over Kubernetes
-// app probers.
-func formatProberURL(container string) (string, string, string, string, string) {
+// ztunnel only serves health probes. Leave lifecycle hooks to the kubelet.
+func formatProberURL(container string) (string, string, string) {
 	return fmt.Sprintf("/app-health/%v/readyz", container),
 		fmt.Sprintf("/app-health/%v/livez", container),
-		fmt.Sprintf("/app-health/%v/startupz", container),
-		fmt.Sprintf("/app-lifecycle/%v/prestopz", container),
-		fmt.Sprintf("/app-lifecycle/%v/poststartz", container)
+		fmt.Sprintf("/app-health/%v/startupz", container)
 }
 
 func ApplyHealthProbeRewrite(pod *corev1.Pod) error {
