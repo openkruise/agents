@@ -26,13 +26,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
-	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/klog/v2"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	infraid "github.com/openkruise/agents/pkg/sandbox-manager/infra/id"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
 	"github.com/openkruise/agents/pkg/sandboxroute"
@@ -129,9 +129,6 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, opts CreateSandboxOp
 // When expectedStates is empty, ownership is still checked but any claimed state
 // is accepted. When expectedStates is non-empty, the sandbox state must match one
 // of the provided values.
-//
-// The infra lookup may wait while ctx is live, so pass a context with a
-// deadline (e.g. context.WithTimeout).
 func (m *SandboxManager) GetSandbox(ctx context.Context, user string, expectedStates []string, opts infra.GetSandboxOptions) (*SandboxView, error) {
 	sbx, err := m.getSandbox(ctx, user, expectedStates, opts)
 	if err != nil {
@@ -146,7 +143,19 @@ func (m *SandboxManager) getSandbox(ctx context.Context, user string, expectedSt
 		return nil, managererrors.NewError(managererrors.ErrorBadRequest, "user is required")
 	}
 	log.Info("try to get claimed sandbox")
-	sbx, err := m.infra.GetSandbox(ctx, opts)
+	// A matching route can outlive the Sandbox in the informer cache.
+	// Cap the initial lookup at two seconds even for token refreshes with
+	// a longer caller deadline. Issuance and post-issuance checks have
+	// independent timeouts.
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	opts.User = user
+	sbx, err := m.infra.GetSandbox(lookupCtx, opts)
+	// Cache reads can finish late. Apply the deadline before interpreting
+	// either a hit or a miss so a timeout cannot reveal ownership.
+	if lookupErr := lookupCtx.Err(); lookupErr != nil {
+		err = lookupErr
+	}
 	if err != nil {
 		// A definitive miss is a normal client outcome. Inconclusive reads and
 		// detected identity conflicts are backend faults.
@@ -158,17 +167,12 @@ func (m *SandboxManager) getSandbox(ctx context.Context, user string, expectedSt
 			log.Error(err, "sandbox ID is ambiguous")
 			return nil, managererrors.WrapError(managererrors.ErrorInternal, err, "sandbox %s has conflicting identities", opts.SandboxID)
 		}
-		log.Error(err, "failed to get sandbox from cache")
-		return nil, managererrors.NewError(managererrors.ErrorInternal, "failed to get sandbox %s: %v", opts.SandboxID, err)
+		// Ownership is still unknown. Keep backend coordinates out of the public message.
+		log.Error(err, "failed to get sandbox")
+		return nil, managererrors.WrapError(managererrors.ErrorInternal, err, "failed to get sandbox %s", opts.SandboxID)
 	}
 
 	state, reason := sbx.GetState()
-
-	if sbx.GetOwner() != user {
-		log.Error(nil, "sandbox is not owned by user")
-		return nil, managererrors.NewError(managererrors.ErrorNotAllowed, "sandbox %s is not owned", opts.SandboxID)
-	}
-
 	if len(expectedStates) == 0 || slices.Contains(expectedStates, state) {
 		return sbx, nil
 	}
@@ -253,11 +257,6 @@ func (m *SandboxManager) GetTemplate(ctx context.Context, namespace, name string
 	return m.infra.GetTemplate(ctx, namespace, name)
 }
 
-func (m *SandboxManager) GetOwnerOfSandbox(sandboxID string) (string, bool) {
-	route, ok := m.proxy.LoadRoute(sandboxID)
-	return route.Owner, ok
-}
-
 func (m *SandboxManager) HasTemplate(ctx context.Context, opts infra.HasTemplateOptions) (bool, error) {
 	return m.infra.HasTemplate(ctx, opts)
 }
@@ -266,14 +265,12 @@ func (m *SandboxManager) HasCheckpoint(ctx context.Context, opts infra.HasCheckp
 	return m.infra.HasCheckpoint(ctx, opts)
 }
 
-// GetStorageClass reads a cluster StorageClass by name through Infra.
-func (m *SandboxManager) GetStorageClass(ctx context.Context, name string) (*storagev1.StorageClass, error) {
-	return m.infra.GetStorageClass(ctx, name)
-}
-
-// ListStorageClasses lists cluster StorageClasses through Infra.
-func (m *SandboxManager) ListStorageClasses(ctx context.Context) (*storagev1.StorageClassList, error) {
-	return m.infra.ListStorageClasses(ctx)
+// NamespaceExists resolves the namespace on the explicitly named Infra.
+func (m *SandboxManager) NamespaceExists(ctx context.Context, backend infraid.ID, namespace string) (bool, error) {
+	if backend == "" || backend != m.infraID {
+		return false, fmt.Errorf("infra %q is not configured", backend)
+	}
+	return m.infra.NamespaceExists(ctx, namespace)
 }
 
 func (m *SandboxManager) syncRoute(ctx context.Context, sbx infra.Sandbox) (err error) {

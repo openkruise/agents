@@ -53,6 +53,21 @@ import (
 	testutils "github.com/openkruise/agents/test/utils"
 )
 
+func TestNamespaceExistsKeepsLookupError(t *testing.T) {
+	_, fc, err := cachetest.NewTestCache(t)
+	require.NoError(t, err)
+	lookupErr := apierrors.NewInternalError(errors.New("namespace lookup unavailable"))
+	failing := interceptor.NewClient(fc.(client.WithWatch), interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return lookupErr
+		},
+	})
+	backend := &Infra{Cache: staticClientProvider{client: failing}}
+	exists, err := backend.NamespaceExists(t.Context(), "team-a")
+	require.ErrorIs(t, err, lookupErr)
+	assert.False(t, exists)
+}
+
 func createTestSandbox(name, user string, phase v1alpha1.SandboxPhase, ready bool) *v1alpha1.Sandbox {
 	sbx := &v1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
@@ -470,11 +485,11 @@ func TestInfra_GetSandbox_CacheMissWithRoutePollsUntilCacheHit(t *testing.T) {
 	id := sandboxid.Resolve(sbx)
 	retryCache := &retryingClaimedSandboxCache{sandbox: sbx, succeedAfter: 3}
 	infraInstance, stub := newInfraWithRetryingCache(retryCache)
-	setRouteResourceVersion(infraInstance, id, "")
+	infraInstance.Routes.(stubRouteReader)[id] = sandboxroute.Route{Namespace: sbx.Namespace, Owner: "user-x"}
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 
-	got, err := infraInstance.GetSandbox(ctx, infra.GetSandboxOptions{Namespace: "team-a", SandboxID: id})
+	got, err := infraInstance.GetSandbox(ctx, infra.GetSandboxOptions{Namespace: "team-a", SandboxID: id, User: "user-x"})
 
 	require.NoError(t, err)
 	require.NotNil(t, got)
@@ -513,6 +528,23 @@ func TestInfra_GetSandbox_CanceledContextIsNotConvertedToNotFound(t *testing.T) 
 	assert.Equal(t, int64(0), stub.getCalls.Load())
 }
 
+func TestInfra_GetSandbox_StopsWaitingOnStandaloneRoute(t *testing.T) {
+	retryCache := &retryingClaimedSandboxCache{}
+	instance, _ := newInfraWithRetryingCache(retryCache)
+	opts := infra.GetSandboxOptions{Namespace: "team-a", SandboxID: "team-a--example", User: "user"}
+	setRouteResourceVersion(instance, opts.SandboxID, "20")
+	retryCache.afterCall = func(call int64) {
+		if call == 2 {
+			instance.Routes.(stubRouteReader)[opts.SandboxID] = sandboxroute.Route{Namespace: opts.Namespace, ResourceVersion: "21"}
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := instance.GetSandbox(ctx, opts)
+	require.ErrorIs(t, err, infra.ErrSandboxNotFound)
+	assert.Equal(t, int64(2), retryCache.getCalls.Load())
+}
+
 func TestInfra_GetSandbox_RetainsRouteRVObservedBeforePoll(t *testing.T) {
 	apiSbx := makeClaimedSandbox("team-a", "route-disappears", "10.0.0.10")
 	apiSbx.ResourceVersion = "20"
@@ -546,6 +578,7 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 		expectRV       bool
 		expectAPICalls int64
 		replaced       bool
+		foreign        bool
 		checkpoint     bool
 	}{
 		{
@@ -582,6 +615,13 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			expectAPICalls: 0,
 		},
 		{
+			name:           "refreshed owner is outside the requested scope",
+			cacheRV:        "10",
+			routeRV:        "20",
+			expectAPICalls: 1,
+			foreign:        true,
+		},
+		{
 			name:           "newer route cannot redirect lookup to a different UID",
 			cacheRV:        "10",
 			routeRV:        "20",
@@ -599,6 +639,9 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			}
 			cacheSbx := apiSbx.DeepCopy()
 			cacheSbx.ResourceVersion = tt.cacheRV
+			if tt.foreign {
+				apiSbx.Annotations[v1alpha1.AnnotationOwner] = "other"
+			}
 			if tt.checkpoint {
 				cacheSbx.Labels[v1alpha1.LabelSandboxClaimMethod] = v1alpha1.ClaimMethodCheckpoint
 				apiSbx.Labels[v1alpha1.LabelSandboxClaimMethod] = v1alpha1.ClaimMethodCheckpoint
@@ -625,8 +668,14 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			got, err := infraInstance.GetSandbox(t.Context(), infra.GetSandboxOptions{
 				Namespace: "team-a",
 				SandboxID: id,
+				User:      "user-x",
 			})
 			assert.Equal(t, tt.expectAPICalls, stub.getCalls.Load())
+			if tt.foreign {
+				require.ErrorIs(t, err, infra.ErrSandboxNotFound)
+				require.Nil(t, got)
+				return
+			}
 			if tt.replaced {
 				require.ErrorIs(t, err, infra.ErrSandboxNotFound)
 				require.ErrorIs(t, err, claim.ErrSandboxIdentityChanged)
@@ -1344,7 +1393,7 @@ func (r stubRouteReader) LoadRoute(sandboxID string) (sandboxroute.Route, bool) 
 }
 
 func setRouteResourceVersion(infraInstance *Infra, sandboxID, resourceVersion string) {
-	infraInstance.Routes.(stubRouteReader)[sandboxID] = sandboxroute.Route{ResourceVersion: resourceVersion, Owner: "user"}
+	infraInstance.Routes.(stubRouteReader)[sandboxID] = sandboxroute.Route{Namespace: "team-a", ResourceVersion: resourceVersion, Owner: "user"}
 }
 
 func newInfraWithRetryingCache(cache *retryingClaimedSandboxCache, apiObjects ...*v1alpha1.Sandbox) (*Infra, *stubAPIReader) {

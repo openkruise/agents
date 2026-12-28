@@ -595,7 +595,7 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	_, apiErr = ctrl.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{"rules":{"example.com":[{"transform":{"headers":{"X-Test":"value"}}}]}}`), params, user))
 	require.Nil(t, apiErr)
 	require.Equal(t, map[string]map[string]string{"example.com": {"x-test": "value"}}, backend.sandbox.policy.HeaderRules)
-	require.Equal(t, []infra.GetSandboxOptions{{SandboxID: created.Body.SandboxID}}, backend.lookups)
+	require.Equal(t, []infra.GetSandboxOptions{{SandboxID: created.Body.SandboxID, User: user.ID.String()}}, backend.lookups)
 	described, apiErr := ctrl.DescribeSandbox(NewRequest(t, nil, nil, params, user))
 	require.Nil(t, apiErr)
 	require.Nil(t, described.Body.Network)
@@ -627,7 +627,8 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	_, apiErr = ctrl.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{}`), params, user))
 	require.NotNil(t, apiErr)
 	require.Equal(t, http.StatusNotFound, apiErr.Code)
-	require.Equal(t, "Cannot get sandbox "+created.Body.SandboxID+": sandbox not found", apiErr.Message)
+	require.Contains(t, apiErr.Message, "policy update: sandbox not found")
+	require.Contains(t, apiErr.Message, "sandboxResource="+resourceName)
 
 	_, apiErr = ctrl.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
 		TemplateID: template, Metadata: map[string]string{securityProfileMetadataKey: "{}"},

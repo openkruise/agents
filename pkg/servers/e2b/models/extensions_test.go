@@ -1673,151 +1673,61 @@ func TestNewSnapshotRequest_ParseExtensions(t *testing.T) {
 
 // --- NewVolumeRequest.ParseExtensions tests ---
 func TestNewVolumeRequest_ParseExtensions(t *testing.T) {
-	tests := []struct {
-		name          string
-		setupHeaders  func(h http.Header)
-		expectError   string
-		expectSize    string
-		expectSC      string
-		expectAM      string
-		expectWaitSec time.Duration
+	for _, tt := range []struct {
+		name, size, class, mode, wait string
+		wantBytes                     int64
+		wantWait                      time.Duration
+		wantError                     string
 	}{
 		{
-			name: "valid full headers",
-			setupHeaders: func(h http.Header) {
-				h.Set(ExtensionHeaderVolumeSize, "1Gi")
-				h.Set(ExtensionHeaderVolumeStorageClass, "standard")
-				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
-				h.Set(ExtensionHeaderVolumeWaitSuccessSeconds, "30")
-			},
-			expectSize:    "1Gi",
-			expectSC:      "standard",
-			expectAM:      "ReadWriteOnce",
-			expectWaitSec: 30 * time.Second,
+			name: "valid full headers", size: "1Gi", class: "standard", mode: "ReadWriteOnce", wait: "30",
+			wantBytes: 1 << 30, wantWait: 30 * time.Second,
 		},
+		{name: "omitted wait", size: "5Gi", class: "ssd", mode: "ReadWriteMany", wantBytes: 5 << 30},
+		{name: "zero wait", wait: "0"},
+		{name: "omitted size leaves zero for the storage class default", class: "standard", mode: "ReadWriteOnce"},
+		{name: "tiny scientific size rounds up to one byte", size: "1e-4294967295", wantBytes: 1},
+		{name: "decimal exponent cannot wrap to zero", size: "1e4294967296", wantError: "invalid storage size"},
+		{name: "binary size exceeds int64", size: "8Ei", wantError: "exceeds"},
+		{name: "binary size exactly equals int64 maximum", size: "9007199254740991.9990234375Ki", wantBytes: 1<<63 - 1},
+		{name: "binary size just above int64 maximum", size: "9007199254740991.9991Ki", wantError: "exceeds"},
+		{name: "largest whole byte size", size: "9223372036854775807", wantBytes: 1<<63 - 1},
+		{name: "zero size rejected", size: "0", wantError: "positive value"},
+		{name: "negative size rejected", size: "-1Gi", wantError: "positive value"},
 		{
-			name: "valid without WaitBoundSeconds",
-			setupHeaders: func(h http.Header) {
-				h.Set(ExtensionHeaderVolumeSize, "5Gi")
-				h.Set(ExtensionHeaderVolumeStorageClass, "ssd")
-				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteMany")
-			},
-			expectSize: "5Gi",
-			expectSC:   "ssd",
-			expectAM:   "ReadWriteMany",
+			name: "invalid mantissa preserves original size and parse error", size: "x1e-20",
+			wantError: `invalid storage size "x1e-20": ` + resource.ErrFormatWrong.Error(),
 		},
-		{
-			name: "zero WaitBoundSeconds",
-			setupHeaders: func(h http.Header) {
-				h.Set(ExtensionHeaderVolumeSize, "1Gi")
-				h.Set(ExtensionHeaderVolumeStorageClass, "standard")
-				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
-				h.Set(ExtensionHeaderVolumeWaitSuccessSeconds, "0")
-			},
-			expectSize:    "1Gi",
-			expectSC:      "standard",
-			expectAM:      "ReadWriteOnce",
-			expectWaitSec: 0,
-		},
-		{
-			name: "missing size header leaves zero for the storage class default",
-			setupHeaders: func(h http.Header) {
-				h.Set(ExtensionHeaderVolumeStorageClass, "standard")
-				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
-			},
-			expectSize: "0",
-			expectSC:   "standard",
-			expectAM:   "ReadWriteOnce",
-		},
-		{
-			name: "zero size rejected",
-			setupHeaders: func(h http.Header) {
-				h.Set(ExtensionHeaderVolumeSize, "0")
-				h.Set(ExtensionHeaderVolumeStorageClass, "standard")
-				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
-			},
-			expectError: "positive value",
-		},
-		{
-			name: "negative size rejected",
-			setupHeaders: func(h http.Header) {
-				h.Set(ExtensionHeaderVolumeSize, "-1Gi")
-				h.Set(ExtensionHeaderVolumeStorageClass, "standard")
-				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
-			},
-			expectError: "positive value",
-		},
-		{
-			name: "invalid size format",
-			setupHeaders: func(h http.Header) {
-				h.Set(ExtensionHeaderVolumeSize, "not-a-size")
-				h.Set(ExtensionHeaderVolumeStorageClass, "standard")
-				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
-			},
-			expectError: "invalid storage size",
-		},
-		{
-			name: "invalid waitBoundSeconds format",
-			setupHeaders: func(h http.Header) {
-				h.Set(ExtensionHeaderVolumeSize, "1Gi")
-				h.Set(ExtensionHeaderVolumeStorageClass, "standard")
-				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
-				h.Set(ExtensionHeaderVolumeWaitSuccessSeconds, "abc")
-			},
-			expectError: "invalid waitBoundSeconds format",
-		},
-		{
-			name: "empty storage class defaults to empty string",
-			setupHeaders: func(h http.Header) {
-				h.Set(ExtensionHeaderVolumeSize, "1Gi")
-				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
-			},
-			expectSize: "1Gi",
-			expectSC:   "",
-			expectAM:   "ReadWriteOnce",
-		},
-		{
-			name: "empty access mode defaults to empty string",
-			setupHeaders: func(h http.Header) {
-				h.Set(ExtensionHeaderVolumeSize, "1Gi")
-				h.Set(ExtensionHeaderVolumeStorageClass, "standard")
-			},
-			expectSize: "1Gi",
-			expectSC:   "standard",
-			expectAM:   "",
-		},
-		{
-			name: "large storage size",
-			setupHeaders: func(h http.Header) {
-				h.Set(ExtensionHeaderVolumeSize, "100Ti")
-				h.Set(ExtensionHeaderVolumeStorageClass, "standard")
-				h.Set(ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
-			},
-			expectSize: "100Ti",
-			expectSC:   "standard",
-			expectAM:   "ReadWriteOnce",
-		},
-	}
-
-	for _, tt := range tests {
+		{name: "invalid wait format", wait: "abc", wantError: "invalid waitBoundSeconds format"},
+		{name: "omitted storage class", size: "1Gi", mode: "ReadWriteOnce", wantBytes: 1 << 30},
+		{name: "omitted access mode", size: "1Gi", class: "standard", wantBytes: 1 << 30},
+		{name: "large storage size", size: "100Ti", wantBytes: 100 << 40},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := make(http.Header)
-			tt.setupHeaders(h)
-			r := &NewVolumeRequest{}
+			for key, value := range map[string]string{
+				ExtensionHeaderVolumeSize:               tt.size,
+				ExtensionHeaderVolumeStorageClass:       tt.class,
+				ExtensionHeaderVolumeAccessMode:         tt.mode,
+				ExtensionHeaderVolumeWaitSuccessSeconds: tt.wait,
+			} {
+				if value != "" {
+					h.Set(key, value)
+				}
+			}
+			var r NewVolumeRequest
 			err := r.ParseExtensions(h)
-			if tt.expectError != "" {
-				assert.Error(t, err)
-				assert.Contains(t, err.Error(), tt.expectError)
+			if tt.wantError != "" {
+				require.ErrorContains(t, err, tt.wantError)
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tt.expectSC, r.Extensions.StorageClass)
-			assert.Equal(t, tt.expectAM, r.Extensions.AccessMode)
-			assert.Equal(t, tt.expectWaitSec, r.Extensions.WaitBoundSeconds)
-			if tt.expectSize != "" {
-				expectedQty := resource.MustParse(tt.expectSize)
-				assert.True(t, r.Extensions.StorageSize.Equal(expectedQty), "expected %s, got %s", tt.expectSize, r.Extensions.StorageSize.String())
-			}
+			assert.Equal(t, VolumeExtensions{
+				ByteSize:         tt.wantBytes,
+				StorageClass:     tt.class,
+				AccessMode:       tt.mode,
+				WaitBoundSeconds: tt.wantWait,
+			}, r.Extensions)
 		})
 	}
 }

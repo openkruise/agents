@@ -1800,7 +1800,7 @@ func TestDeleteSandbox(t *testing.T) {
 		},
 		{
 			name:         "delete sandbox with lookup error",
-			mockGetErr:   fmt.Errorf("mock get error"),
+			mockGetErr:   fmt.Errorf("failed to read /namespaces/private-team/sandboxes/internal-name"),
 			expectStatus: http.StatusInternalServerError,
 		},
 		{
@@ -1851,9 +1851,11 @@ func TestDeleteSandbox(t *testing.T) {
 
 			if tt.expectStatus >= 300 {
 				require.NotNil(t, apiErr)
-				// The delete path leaves Code unset and relies on the web
-				// framework default; the lookup path must carry an explicit
-				// status, so it is asserted as returned.
+				if tt.mockGetErr != nil {
+					assert.NotContains(t, apiErr.Message, "private-team")
+					assert.NotContains(t, apiErr.Message, "internal-name")
+				}
+				// Only the delete path relies on the framework's default status.
 				if tt.mockDeleteErr != nil && apiErr.Code == 0 {
 					apiErr.Code = http.StatusInternalServerError
 				}

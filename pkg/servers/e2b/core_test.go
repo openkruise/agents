@@ -46,7 +46,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -194,28 +193,22 @@ func TestInitKeyStorageValidatesSystemDependencies(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
 		cfg         *keys.Config
-		kube        sandboxmanager.SystemKubernetes
 		want        string
 		wantObjects []ctrlclient.Object
 	}{
 		{name: "authentication disabled"},
 		{
 			name: "Secret storage requires Kubernetes dependencies", cfg: &keys.Config{},
-			want: "secret key storage requires", wantObjects: []ctrlclient.Object{&corev1.Namespace{}, &corev1.Secret{}},
+			want: "secret key storage requires", wantObjects: []ctrlclient.Object{&corev1.Secret{}},
 		},
 		{
-			name: "MySQL requires team namespace reader", cfg: &keys.Config{Mode: keys.StorageModeMySQL},
-			want: "team namespace validation requires", wantObjects: []ctrlclient.Object{&corev1.Namespace{}},
-		},
-		{
-			name: "MySQL accepts cached team reads without Secret dependencies", cfg: &keys.Config{Mode: keys.StorageModeMySQL},
-			kube: sandboxmanager.SystemKubernetes{Client: fake.NewClientBuilder().Build()}, wantObjects: []ctrlclient.Object{&corev1.Namespace{}},
+			name: "MySQL requires no Kubernetes dependencies", cfg: &keys.Config{Mode: keys.StorageModeMySQL},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			sc := &Controller{keyCfg: tt.cfg}
 			assert.Equal(t, tt.wantObjects, sc.systemCacheObjects())
-			err := sc.initKeyStorage(tt.kube)
+			err := sc.initKeyStorage(sandboxmanager.SystemKubernetes{})
 			if tt.want != "" {
 				require.ErrorContains(t, err, tt.want)
 				require.Nil(t, sc.keys)
@@ -223,7 +216,6 @@ func TestInitKeyStorageValidatesSystemDependencies(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.cfg != nil, sc.keys != nil)
-			assert.Equal(t, tt.kube.Client, sc.teamNamespaceReader)
 		})
 	}
 }

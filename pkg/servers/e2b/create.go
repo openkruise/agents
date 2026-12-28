@@ -377,7 +377,7 @@ func (sc *Controller) mergeVolumeMounts(ctx context.Context, request *models.New
 	}
 	resolve := func(name string) (string, *web.ApiError) {
 		id, ok := volumeIDs[name]
-		if !ok {
+		if !ok || id == "" {
 			return "", &web.ApiError{Code: http.StatusBadRequest, Message: fmt.Sprintf("volume %q not found", name)}
 		}
 		return id, nil

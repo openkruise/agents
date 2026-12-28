@@ -55,6 +55,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	"github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	infraid "github.com/openkruise/agents/pkg/sandbox-manager/infra/id"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
@@ -1107,7 +1108,7 @@ func TestSandboxManager_GetSandbox(t *testing.T) {
 			name:              "Get available pod should return error",
 			sandboxID:         "default--available-pod",
 			expectError:       true,
-			expectedErrorCode: errors.ErrorNotAllowed,
+			expectedErrorCode: errors.ErrorNotFound,
 			expectedState:     "",
 		},
 		{
@@ -1231,8 +1232,8 @@ func TestSandboxManager_GetSandboxExpectedStates(t *testing.T) {
 			name:              "non-owner is rejected",
 			user:              "other-user",
 			sandboxID:         sandboxid.Resolve(notReadySbx),
-			expectError:       "not owned",
-			expectedErrorCode: errors.ErrorNotAllowed,
+			expectError:       "not found",
+			expectedErrorCode: errors.ErrorNotFound,
 		},
 		{
 			name:              "missing sandbox is not found",
@@ -1246,7 +1247,7 @@ func TestSandboxManager_GetSandboxExpectedStates(t *testing.T) {
 			user:              testUser,
 			sandboxID:         sandboxid.Resolve(notReadySbx),
 			injectCacheErr:    fmt.Errorf("cache unavailable"),
-			expectError:       "cache unavailable",
+			expectError:       "failed to get sandbox",
 			expectedErrorCode: errors.ErrorInternal,
 		},
 	}
@@ -1269,6 +1270,9 @@ func TestSandboxManager_GetSandboxExpectedStates(t *testing.T) {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.expectError)
 				assert.Equal(t, tt.expectedErrorCode, errors.GetErrCode(err))
+				if tt.injectCacheErr != nil {
+					assert.ErrorIs(t, err, tt.injectCacheErr)
+				}
 				return
 			}
 
@@ -1843,91 +1847,6 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 					tt.postCheck(t, manager, sbx, persisted)
 				}
 			}
-		})
-	}
-}
-
-func parseSandboxID(sandboxID string) (string, string, bool) {
-	namespace, name, ok := strings.Cut(sandboxID, "--")
-	if !ok || namespace == "" || name == "" {
-		return "", "", false
-	}
-	return namespace, name, true
-}
-
-func TestSandboxManager_GetOwnerOfSandbox(t *testing.T) {
-	tests := []struct {
-		name          string
-		sandboxID     string
-		setupRoute    bool
-		expectedOwner string
-		expectedOk    bool
-	}{
-		{
-			name:          "non-existent sandbox returns empty owner and false",
-			sandboxID:     "non-existent-sandbox",
-			setupRoute:    false,
-			expectedOwner: "",
-			expectedOk:    false,
-		},
-		{
-			name:          "existing sandbox returns owner and true",
-			sandboxID:     "default--test-sandbox",
-			setupRoute:    true,
-			expectedOwner: testUser,
-			expectedOk:    true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			manager, client := setupTestManager(t)
-
-			if tt.setupRoute {
-				namespace, name, ok := parseSandboxID(tt.sandboxID)
-				require.True(t, ok)
-
-				sandbox := &agentsv1alpha1.Sandbox{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      name,
-						Namespace: namespace,
-						Annotations: map[string]string{
-							agentsv1alpha1.AnnotationOwner: testUser,
-						},
-						Labels: map[string]string{
-							agentsv1alpha1.LabelSandboxIsClaimed: "true",
-						},
-					},
-					Status: agentsv1alpha1.SandboxStatus{
-						Phase: agentsv1alpha1.SandboxRunning,
-						Conditions: []metav1.Condition{
-							{
-								Type:   string(agentsv1alpha1.SandboxConditionReady),
-								Status: metav1.ConditionTrue,
-							},
-						},
-						PodInfo: agentsv1alpha1.PodInfo{
-							PodIP: "10.0.0.1",
-						},
-					},
-				}
-				CreateSandboxWithStatus(t, client, sandbox)
-				manager.proxy.SetRoute(sandboxroute.Route{
-					ID:              tt.sandboxID,
-					IP:              "10.0.0.1",
-					Namespace:       sandbox.GetNamespace(),
-					Name:            sandbox.GetName(),
-					UID:             sandbox.GetUID(),
-					Owner:           testUser,
-					State:           sandboxstate.Running,
-					ResourceVersion: sandbox.GetResourceVersion(),
-				})
-			}
-
-			owner, ok := manager.GetOwnerOfSandbox(tt.sandboxID)
-
-			assert.Equal(t, tt.expectedOk, ok)
-			assert.Equal(t, tt.expectedOwner, owner)
 		})
 	}
 }
@@ -2628,6 +2547,31 @@ func TestSandboxManager_deleteRouteAndSync(t *testing.T) {
 			assert.False(t, ok, "route should not exist after deleteRouteAndSync")
 		})
 	}
+}
+
+type namespaceLookupInfra struct {
+	infra.Infrastructure
+	name string
+}
+
+func (i *namespaceLookupInfra) NamespaceExists(_ context.Context, name string) (bool, error) {
+	i.name = name
+	return true, nil
+}
+
+func TestNamespaceExistsUsesNamedInfra(t *testing.T) {
+	backend := &namespaceLookupInfra{}
+	manager := &SandboxManager{infra: backend, infraID: "another-infra"}
+
+	exists, err := manager.NamespaceExists(t.Context(), infraid.OpenKruise, "shared-team")
+	require.Error(t, err)
+	assert.False(t, exists)
+	assert.Empty(t, backend.name)
+
+	exists, err = manager.NamespaceExists(t.Context(), "another-infra", "shared-team")
+	require.NoError(t, err)
+	assert.True(t, exists)
+	assert.Equal(t, "shared-team", backend.name)
 }
 
 // fakeManagerQuota is a minimal QuotaEnforcer for tests.
