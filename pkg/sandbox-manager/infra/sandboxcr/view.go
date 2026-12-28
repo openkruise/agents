@@ -26,8 +26,6 @@ import (
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
 )
 
-func (s *Sandbox) GetGroup() string { return s.Namespace }
-
 func (s *Sandbox) Describe() infra.SandboxInfo {
 	state, reason := s.GetState()
 	timeout := s.GetTimeout()
@@ -50,7 +48,7 @@ func (s *Sandbox) Describe() infra.SandboxInfo {
 
 	return infra.SandboxInfo{
 		ID:              s.GetSandboxID(),
-		Group:           s.GetGroup(),
+		Namespace:       s.GetNamespace(),
 		Name:            s.Name,
 		State:           state,
 		Reason:          reason,

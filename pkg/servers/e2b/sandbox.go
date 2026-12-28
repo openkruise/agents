@@ -67,7 +67,7 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 	getCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	sbx, err := sc.manager.GetSandbox(getCtx, user.ID.String(), expectedStates, infra.GetSandboxOptions{
-		Namespace: sc.getGroupOfUser(user),
+		Namespace: sc.getNamespaceOfUser(user),
 		SandboxID: sandboxID,
 	})
 	if err != nil {
@@ -77,7 +77,7 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 			Message: fmt.Sprintf("Cannot get sandbox %s: %v", sandboxID, err),
 		}
 	}
-	log.Info("sandbox found", "sandbox", klog.KRef(sbx.GetGroup(), sbx.GetName()))
+	log.Info("sandbox found", "sandbox", klog.KRef(sbx.GetNamespace(), sbx.GetName()))
 	return sbx, nil
 }
 
@@ -101,7 +101,7 @@ func getSandboxErrorCode(err error) int {
 	}
 }
 
-func (sc *Controller) getGroupOfUser(user *models.CreatedTeamAPIKey) string {
+func (sc *Controller) getNamespaceOfUser(user *models.CreatedTeamAPIKey) string {
 	team := keys.TeamForKey(user)
 	// Keys in the admin team can access resources in cluster scope
 	if team.Name == models.AdminTeamName {
@@ -134,7 +134,7 @@ func (sc *Controller) convertToE2BSandbox(info infra.SandboxInfo, credentials in
 		}
 	}
 	// Write protected resource context last so persisted metadata cannot spoof it.
-	sandbox.Metadata[models.MetadataKeySandboxResource] = fmt.Sprintf("%s/%s", info.Group, info.Name)
+	sandbox.Metadata[models.MetadataKeySandboxResource] = fmt.Sprintf("%s/%s", info.Namespace, info.Name)
 
 	sandbox.StartedAt = "<unknown>"
 	if !info.ClaimTime.IsZero() {

@@ -63,7 +63,7 @@ func (m *SandboxManager) CreateTemplateBuild(ctx context.Context, opts infra.Cre
 	}
 	// TODO: Have the SandboxTemplate controller reclaim superseded Drafts
 	// before their normal expiry. Reservation only creates the new Build.
-	klog.FromContext(ctx).Info("template build reserved", "namespace", opts.Group, "template", opts.Name, "buildID", opts.BuildID)
+	klog.FromContext(ctx).Info("template build reserved", "namespace", opts.Namespace, "template", opts.Name, "buildID", opts.BuildID)
 	return opts.BuildID, nil
 }
 
@@ -126,7 +126,7 @@ func (m *SandboxManager) GetTemplateBuild(ctx context.Context, opts infra.GetTem
 // TemplateFromBuild describes the selected version, which may differ from the latest Build.
 func TemplateFromBuild(build infra.TemplateBuild) infra.TemplateInfo {
 	return infra.TemplateInfo{
-		Group: build.Group, Name: build.Name, Resources: build.Resources,
+		Namespace: build.Namespace, Name: build.Name, Resources: build.Resources,
 		CreatedAt: build.CreatedAt, Terminating: build.Deleting,
 	}
 }

@@ -338,15 +338,15 @@ func (m *SandboxManager) runPauseResume(ctx context.Context, sbx infra.Sandbox, 
 	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
 	// evaluate err while still nil and record every failure as success.
 	defer func() { tracing.EndSpan(ctx, span, err) }()
-	log := klog.FromContext(ctx).WithValues("sandbox", klog.KRef(sbx.GetGroup(), sbx.GetName()))
+	log := klog.FromContext(ctx).WithValues("sandbox", klog.KRef(sbx.GetNamespace(), sbx.GetName()))
 	start := time.Now()
 	if err := cfg.op(ctx); err != nil {
 		log.Error(err, fmt.Sprintf("failed to %s sandbox", cfg.opName))
-		incResult(cfg.total, cfg.responses, sbx.GetGroup(), metricResultFailure)
+		incResult(cfg.total, cfg.responses, sbx.GetNamespace(), metricResultFailure)
 		return err
 	}
-	incResult(cfg.total, cfg.responses, sbx.GetGroup(), metricResultSuccess)
-	cfg.duration.WithLabelValues(sbx.GetGroup()).Observe(time.Since(start).Seconds())
+	incResult(cfg.total, cfg.responses, sbx.GetNamespace(), metricResultSuccess)
+	cfg.duration.WithLabelValues(sbx.GetNamespace()).Observe(time.Since(start).Seconds())
 	routeCtx := ctx
 	if ctx.Err() != nil {
 		var cancel context.CancelFunc
@@ -460,17 +460,17 @@ func (m *SandboxManager) DeleteSandbox(ctx context.Context, opts DeleteSandboxOp
 	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
 	// evaluate err while still nil and record every failure as success.
 	defer func() { tracing.EndSpan(ctx, span, err) }()
-	log := klog.FromContext(ctx).WithValues("sandbox", klog.KRef(sbx.GetGroup(), sbx.GetName()))
+	log := klog.FromContext(ctx).WithValues("sandbox", klog.KRef(sbx.GetNamespace(), sbx.GetName()))
 
 	start := time.Now()
 	withdrawal, err := sbx.Kill(ctx)
 	if err != nil {
 		log.Error(err, "failed to delete sandbox")
-		incResult(sandboxDeleteTotal, sandboxDeleteResponses, sbx.GetGroup(), metricResultFailure)
+		incResult(sandboxDeleteTotal, sandboxDeleteResponses, sbx.GetNamespace(), metricResultFailure)
 		return err
 	}
-	incResult(sandboxDeleteTotal, sandboxDeleteResponses, sbx.GetGroup(), metricResultSuccess)
-	sandboxDeleteDuration.WithLabelValues(sbx.GetGroup()).Observe(time.Since(start).Seconds())
+	incResult(sandboxDeleteTotal, sandboxDeleteResponses, sbx.GetNamespace(), metricResultSuccess)
+	sandboxDeleteDuration.WithLabelValues(sbx.GetNamespace()).Observe(time.Since(start).Seconds())
 	log.Info("sandbox deleted")
 
 	if withdrawal != nil {

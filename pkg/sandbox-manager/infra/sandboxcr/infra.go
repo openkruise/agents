@@ -288,7 +288,7 @@ func (i *Infra) cloneSandbox(ctx context.Context, opts createOptions) (*Sandbox,
 		log.Error(err, "invalid clone options")
 		return nil, metrics, err
 	}
-	log.V(logs.DebugLogLevel).Info("starting clone", "namespace", opts.Group, "checkpointID", opts.Source)
+	log.V(logs.DebugLogLevel).Info("starting clone", "namespace", opts.Namespace, "checkpointID", opts.Source)
 	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts)
 	if err != nil {
 		return nil, metrics, err
@@ -335,7 +335,7 @@ func (i *Infra) cloneSandbox(ctx context.Context, opts createOptions) (*Sandbox,
 		log.Error(finalErr, "failed to clone sandbox", "metrics", metrics.String())
 		return nil, metrics, buildCloneError(finalErr)
 	}
-	log.Info("sandbox cloned", "sandbox", klog.KRef(clonedSandbox.GetGroup(), clonedSandbox.GetName()), "metrics", metrics.String())
+	log.Info("sandbox cloned", "sandbox", klog.KRef(clonedSandbox.GetNamespace(), clonedSandbox.GetName()), "metrics", metrics.String())
 	return clonedSandbox, metrics, nil
 }
 
@@ -468,7 +468,7 @@ func (i *Infra) templateInfoOf(ctx context.Context, tmpl *v1alpha1.SandboxSet) i
 		}
 	}
 	return infra.TemplateInfo{
-		Group:       tmpl.Namespace,
+		Namespace:   tmpl.Namespace,
 		Name:        tmpl.Name,
 		Resources:   templateResources(template),
 		CreatedAt:   tmpl.CreationTimestamp.Time,

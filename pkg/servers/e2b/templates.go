@@ -81,7 +81,7 @@ func (sc *Controller) listTemplates(r *http.Request, v2 bool) (web.ApiResponse[[
 	if user == nil {
 		return response, &web.ApiError{Code: http.StatusInternalServerError, Message: msgUserNotFound}
 	}
-	namespace := sc.getGroupOfUser(user)
+	namespace := sc.getNamespaceOfUser(user)
 	log.Info("will list templates", "user", user.Name, "userID", user.ID, "namespace", namespace)
 
 	templates, err := sc.manager.ListTemplates(r.Context(), namespace)
@@ -105,7 +105,7 @@ func (sc *Controller) listTemplates(r *http.Request, v2 bool) (web.ApiResponse[[
 	for _, entry := range entries {
 		info := catalogTemplateInfo(entry.Build, entry.BuildCount)
 		if v2 {
-			info.Namespace = entry.Build.Group
+			info.Namespace = entry.Build.Namespace
 			info.BuildStatus = catalogBuildStatus(entry.LatestBuild)
 			info.CreatedAt = entry.CreatedAt
 			info.UpdatedAt = catalogBuildUpdatedAt(entry.LatestBuild)
@@ -125,7 +125,7 @@ func (sc *Controller) GetTemplate(r *http.Request) (web.ApiResponse[*models.Temp
 	}
 
 	templateID := r.PathValue("templateID")
-	namespace := sc.getGroupOfUser(user)
+	namespace := sc.getNamespaceOfUser(user)
 	log.Info("will get template", "user", user.Name, "userID", user.ID, "templateID", templateID, "namespace", namespace)
 	// Legacy pool names that are not template names keep the existing lookup.
 	if catalogName, apiErr := templateName(templateID); apiErr == nil {
@@ -172,7 +172,7 @@ func (sc *Controller) GetTemplateV2(r *http.Request) (web.ApiResponse[models.Tem
 	if name == "" || strings.Contains(name, ":") {
 		return response, badRequest("template ID must not contain a tag")
 	}
-	namespace := sc.getGroupOfUser(user)
+	namespace := sc.getNamespaceOfUser(user)
 	var entry *infra.TemplateEntry
 	if _, apiErr := templateName(name); apiErr == nil {
 		var err error
@@ -228,7 +228,7 @@ func (sc *Controller) GetTemplateAlias(r *http.Request) (web.ApiResponse[models.
 		}
 	}
 	if !exists {
-		exists, err = sc.manager.HasTemplate(r.Context(), infra.HasTemplateOptions{Namespace: sc.getGroupOfUser(user), Name: alias})
+		exists, err = sc.manager.HasTemplate(r.Context(), infra.HasTemplateOptions{Namespace: sc.getNamespaceOfUser(user), Name: alias})
 		if err != nil {
 			return response, &web.ApiError{Code: http.StatusInternalServerError, Message: templateLookupErrorMessage}
 		}
@@ -252,7 +252,7 @@ func (sc *Controller) DeleteTemplate(r *http.Request) (web.ApiResponse[struct{}]
 		return response, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
 	}
 
-	namespace := sc.getGroupOfUser(user)
+	namespace := sc.getNamespaceOfUser(user)
 	// Only untagged references and :default can delete catalog entries.
 	// Keep other references intact for legacy checkpoint lookup.
 	if catalogID, apiErr := templateName(templateID); apiErr == nil {
@@ -303,7 +303,7 @@ func legacyTemplateInfo(tmpl infra.TemplateInfo, v2 bool) *models.TemplateInfo {
 	info.EnvdVersion = legacyTemplateEnvdVersion
 	info.BuildStatus = buildStatusReady
 	if v2 {
-		info.Namespace = tmpl.Group
+		info.Namespace = tmpl.Namespace
 	}
 	if tmpl.Terminating {
 		info.BuildStatus = "deleting"

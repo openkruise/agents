@@ -61,7 +61,7 @@ func TestCatalogBuildList(t *testing.T) {
 	resolved, err := i.resolveBuildRef(t.Context(), v.Namespace, "app")
 	require.NoError(t, err)
 	assert.Equal(t, &buildRef{
-		Group: v.Namespace, Name: "app", BuildID: v.Name, UID: string(v.UID), CheckpointID: "checkpoint-id",
+		Namespace: v.Namespace, Name: "app", BuildID: v.Name, UID: string(v.UID), CheckpointID: "checkpoint-id",
 	}, resolved)
 	for _, name := range []string{"missing", ""} {
 		missing, err := i.resolveBuildRef(t.Context(), v.Namespace, name)
@@ -86,7 +86,7 @@ func TestGetAndResolveTemplateBuild(t *testing.T) {
 			if !tt.missing {
 				createBuildObject(t, c, v)
 			}
-			build, err := i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Group: v.Namespace, Name: "app", BuildID: v.Name})
+			build, err := i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, Name: "app", BuildID: v.Name})
 			resolved, findErr := i.ResolveTemplateBuild(t.Context(), v.Namespace, v.Name)
 			require.NoError(t, findErr)
 			if tt.missing || tt.ordinary {
@@ -184,9 +184,9 @@ func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, builds, 1)
 	assert.True(t, builds[0].Deleting)
-	_, err = i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Group: v.Namespace, BuildID: v.Name})
+	_, err = i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name})
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	err = i.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Group: v.Namespace, BuildID: v.Name, Image: "busybox:1.37"})
+	err = i.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name, Image: "busybox:1.37"})
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	_, err = i.ResolveTemplateBuild(t.Context(), v.Namespace, v.Name)
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))

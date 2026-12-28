@@ -76,5 +76,5 @@ func TestTemplateResourceUnits(t *testing.T) {
 	pool.Namespace = "team-b"
 	missing := i.templateInfoOf(t.Context(), pool)
 	assert.Equal(t, "pool", missing.Name)
-	assert.Empty(t, missing.Resources, "never read a workload from another group")
+	assert.Empty(t, missing.Resources, "never read a workload from another namespace")
 }

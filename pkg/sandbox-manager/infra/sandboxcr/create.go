@@ -41,10 +41,10 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Admins see system Builds but may also use ordinary sources across groups.
-	templateBuildGroup := cmp.Or(request.Group, i.systemNamespace)
+	// Admins see system Builds but may also use ordinary sources across namespaces.
+	templateBuildNamespace := cmp.Or(request.Namespace, i.systemNamespace)
 	lookupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	templateBuild, err := i.resolveBuildRef(lookupCtx, templateBuildGroup, request.Source)
+	templateBuild, err := i.resolveBuildRef(lookupCtx, templateBuildNamespace, request.Source)
 	cancel()
 	if err != nil {
 		return nil, err
@@ -53,13 +53,13 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 	opts := createOptions{CreateSandboxOptions: request, build: templateBuild}
 	var restore bool
 	if templateBuild != nil {
-		opts.Group = templateBuild.Group
+		opts.Namespace = templateBuild.Namespace
 		restore = templateBuild.CheckpointID != ""
 		if restore {
 			opts.Source = templateBuild.CheckpointID
 		}
 	} else {
-		restore, err = i.resolvePoolOrSnapshotSource(ctx, request.Group, request.Source)
+		restore, err = i.resolvePoolOrSnapshotSource(ctx, request.Namespace, request.Source)
 		if err != nil {
 			return nil, err
 		}
@@ -80,11 +80,11 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 		recordSandboxCreations(metrics.CreationResults)
 		err = finishCreation(ctx, opts, sandbox, err, "clone")
 		if err != nil {
-			sandboxCloneTotal.WithLabelValues(opts.Group, "failure").Inc()
+			sandboxCloneTotal.WithLabelValues(opts.Namespace, "failure").Inc()
 			return nil, err
 		}
-		sandboxCloneTotal.WithLabelValues(sandbox.GetGroup(), "success").Inc()
-		sandboxCloneDuration.WithLabelValues(sandbox.GetGroup()).Observe(metrics.Total.Seconds())
+		sandboxCloneTotal.WithLabelValues(sandbox.GetNamespace(), "success").Inc()
+		sandboxCloneDuration.WithLabelValues(sandbox.GetNamespace()).Observe(metrics.Total.Seconds())
 		return sandbox, nil
 	}
 
@@ -96,13 +96,13 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 		// Report a missing or unreadable pool before delivery. The warm claim
 		// path only uses its pool lookup to order candidates and can still
 		// claim cached stock when that lookup fails.
-		found, err := i.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: opts.Group, Name: opts.Source})
+		found, err := i.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: opts.Namespace, Name: opts.Source})
 		if err != nil {
-			incClaimRequestResult(opts.Group, "failure")
+			incClaimRequestResult(opts.Namespace, "failure")
 			return nil, managererrors.WrapError(managererrors.ErrorInternal, err, "failed to check template %s", opts.Source)
 		}
 		if !found {
-			incClaimRequestResult(opts.Group, "failure")
+			incClaimRequestResult(opts.Namespace, "failure")
 			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", opts.Source)
 		}
 	}
@@ -111,11 +111,11 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 	sandboxmetrics.RecordSandboxClaims(metrics.ClaimResults, sandboxClaimTotal, sandboxClaimDuration)
 	err = finishCreation(ctx, opts, sandbox, err, "claim")
 	if err != nil {
-		incClaimRequestResult(opts.Group, "failure")
+		incClaimRequestResult(opts.Namespace, "failure")
 		return nil, err
 	}
-	incClaimRequestResult(sandbox.GetGroup(), "success")
-	sandboxClaimRetries.WithLabelValues(sandbox.GetGroup()).Observe(float64(metrics.Retries))
+	incClaimRequestResult(sandbox.GetNamespace(), "success")
+	sandboxClaimRetries.WithLabelValues(sandbox.GetNamespace()).Observe(float64(metrics.Retries))
 	return sandbox, nil
 }
 
@@ -131,7 +131,7 @@ func finishCreation(ctx context.Context, opts createOptions, sandbox *Sandbox, e
 
 // resolvePoolOrSnapshotSource reports whether the first visible match is a snapshot.
 // A failed probe cannot hide a successful match from the other cache.
-func (i *Infra) resolvePoolOrSnapshotSource(ctx context.Context, group, source string) (bool, error) {
+func (i *Infra) resolvePoolOrSnapshotSource(ctx context.Context, namespace, source string) (bool, error) {
 	// Allow the final probe after the caches' five-second visibility window.
 	lookupCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
@@ -142,11 +142,11 @@ func (i *Infra) resolvePoolOrSnapshotSource(ctx context.Context, group, source s
 	}
 	results := make(chan result, 2)
 	go func() {
-		found, err := i.HasTemplate(lookupCtx, infra.HasTemplateOptions{Namespace: group, Name: source})
+		found, err := i.HasTemplate(lookupCtx, infra.HasTemplateOptions{Namespace: namespace, Name: source})
 		results <- result{found: found, err: err}
 	}()
 	go func() {
-		found, err := i.HasCheckpoint(lookupCtx, infra.HasCheckpointOptions{Namespace: group, CheckpointID: source})
+		found, err := i.HasCheckpoint(lookupCtx, infra.HasCheckpointOptions{Namespace: namespace, CheckpointID: source})
 		results <- result{snapshot: true, found: found, err: err}
 	}()
 	var failure error

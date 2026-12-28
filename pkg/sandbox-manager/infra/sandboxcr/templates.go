@@ -60,7 +60,7 @@ func templateRuntimes(names []string) []string {
 }
 
 func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTemplateBuildOptions) error {
-	scope, err := i.templateScopeLabels(opts.Group, opts.Name, opts.BuildSandboxID)
+	scope, err := i.templateScopeLabels(opts.Namespace, opts.Name, opts.BuildSandboxID)
 	if err != nil {
 		return err
 	}
@@ -75,7 +75,7 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 		runtimes = append(runtimes, v1alpha1.RuntimeConfig{Name: name})
 	}
 	version := &v1alpha1.SandboxTemplate{
-		ObjectMeta: metav1.ObjectMeta{Namespace: opts.Group, Name: opts.BuildID, Labels: scope},
+		ObjectMeta: metav1.ObjectMeta{Namespace: opts.Namespace, Name: opts.BuildID, Labels: scope},
 		Spec: v1alpha1.SandboxTemplateSpec{
 			Backend: v1alpha1.SandboxTemplateBackendKubernetes,
 			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
@@ -147,7 +147,7 @@ func isActiveDraftPhase(phase v1alpha1.SandboxTemplateBuildPhase) bool {
 
 func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTemplateBuildOptions) error {
 	err := retryBuildConflict(ctx, retry.DefaultBackoff, func(ctx context.Context) error {
-		version, err := i.getBuildVersion(ctx, opts.Group, opts.Name, opts.BuildID)
+		version, err := i.getBuildVersion(ctx, opts.Namespace, opts.Name, opts.BuildID)
 		if err != nil {
 			return err
 		}
@@ -253,7 +253,7 @@ func (i *Infra) DeleteTemplateBuild(ctx context.Context, build infra.TemplateBui
 	if build.Deleting {
 		return nil // Deletion of this UID was already accepted.
 	}
-	version := &v1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: build.Group, Name: build.BuildID}}
+	version := &v1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: build.Namespace, Name: build.BuildID}}
 	uid := types.UID(build.Revision)
 	err := i.Cache.GetClient().Delete(ctx, version, client.Preconditions{UID: &uid}, client.PropagationPolicy(metav1.DeletePropagationForeground))
 	if err != nil {
@@ -265,7 +265,7 @@ func (i *Infra) DeleteTemplateBuild(ctx context.Context, build infra.TemplateBui
 		}
 		return templateError(err, "delete template build %s", build.BuildID)
 	}
-	klog.FromContext(ctx).Info("template build deletion accepted", "operation", "delete", "namespace", build.Group, "template", build.Name, "buildID", build.BuildID)
+	klog.FromContext(ctx).Info("template build deletion accepted", "operation", "delete", "namespace", build.Namespace, "template", build.Name, "buildID", build.BuildID)
 	return nil
 }
 

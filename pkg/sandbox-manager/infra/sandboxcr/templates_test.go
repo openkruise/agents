@@ -100,13 +100,13 @@ func TestCreateTemplateBuild(t *testing.T) {
 	i, c := NewTestInfra(t)
 	i.sandboxLabelSelector = "scope=manager"
 	opts := infra.CreateTemplateBuildOptions{
-		Group: "default", Name: "app", BuildID: "st-reserved",
+		Namespace: "default", Name: "app", BuildID: "st-reserved",
 		CPUCount: 2, MemoryMB: 1536,
 	}
 	ctx := t.Context()
 	require.NoError(t, i.CreateTemplateBuild(ctx, opts))
 	var v v1alpha1.SandboxTemplate
-	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Group, Name: opts.BuildID}, &v))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: opts.BuildID}, &v))
 	assert.Equal(t, "manager", v.Labels["scope"])
 	assert.Equal(t, opts.Name, v.Labels[v1alpha1.LabelTemplateName])
 	assert.Equal(t, v1alpha1.SandboxTemplateBackendKubernetes, v.Spec.Backend)
@@ -190,7 +190,7 @@ func TestSubmitTemplateBuild(t *testing.T) {
 			v := draftVersion("st-01234567890123456789", 100)
 			v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
 			o := infra.SubmitTemplateBuildOptions{
-				Group: v.Namespace, Name: "app", BuildID: v.Name, Image: "busybox:1.37",
+				Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: "busybox:1.37",
 				Steps: []templatebuild.Step{
 					{Command: &templatebuild.Command{Command: "echo ready", User: "worker", Cwd: "/work", Env: map[string]string{"A": "1"}}},
 					{Copy: &templatebuild.Copy{Src: "src", Dest: "/work/", User: "worker", Mode: ptr.To(int32(0755)), FilesHash: strings.Repeat("a", 64)}},
@@ -452,7 +452,7 @@ func TestTemplateBuildMaterialization(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			opts := createOptions{
-				CreateSandboxOptions: infra.CreateSandboxOptions{Source: b.CheckpointID, Group: b.Group},
+				CreateSandboxOptions: infra.CreateSandboxOptions{Source: b.CheckpointID, Namespace: b.Namespace},
 				build:                &b,
 			}
 			if tt.init != nil {

@@ -193,7 +193,7 @@ func TestInfra_SelectSandboxesWithOptions_NamespaceScoped(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	assert.Equal(t, "sandbox-a", result[0].GetName())
-	assert.Equal(t, "team-a", result[0].GetGroup())
+	assert.Equal(t, "team-a", result[0].GetNamespace())
 }
 
 func TestInfra_SelectSandboxesWithOptions_WithoutUserReturnsNamespaceScopedResults(t *testing.T) {
@@ -367,7 +367,7 @@ func TestInfra_GetClaimedSandboxWithOptions_NamespaceScoped(t *testing.T) {
 		SandboxID: sandboxID,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "team-a", got.GetGroup())
+	assert.Equal(t, "team-a", got.GetNamespace())
 	assert.Equal(t, "sandbox-a", got.GetName())
 
 	got, err = infraInstance.GetSandbox(t.Context(), infra.GetSandboxOptions{

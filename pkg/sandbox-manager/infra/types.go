@@ -43,9 +43,9 @@ const (
 )
 
 type TemplateBuild struct {
-	Group   string
-	Name    string
-	BuildID string
+	Namespace string
+	Name      string
+	BuildID   string
 	// Revision is the opaque identity used for conditional deletion.
 	Revision string
 	State    templatebuild.State
@@ -69,7 +69,7 @@ type OpenKruiseTemplateBuildOptions struct {
 }
 
 type CreateTemplateBuildOptions struct {
-	Group      string
+	Namespace  string
 	Name       string
 	BuildID    string
 	CPUCount   int64
@@ -80,14 +80,14 @@ type CreateTemplateBuildOptions struct {
 }
 
 type GetTemplateBuildOptions struct {
-	Group string
+	Namespace string
 	// Name, when set, must match the Build's template name.
 	Name    string
 	BuildID string
 }
 
 type SubmitTemplateBuildOptions struct {
-	Group string
+	Namespace string
 	// Name, when set, must match the Build's template name.
 	Name       string
 	BuildID    string
@@ -123,7 +123,7 @@ type ResourceAmounts struct {
 
 // TemplateInfo describes a template without exposing the backend workload.
 type TemplateInfo struct {
-	Group       string
+	Namespace   string
 	Name        string
 	Resources   []ResourceUnit
 	CreatedAt   time.Time
@@ -210,10 +210,10 @@ type OpenKruiseCreateOptions struct {
 // CreateSandboxOptions describes one creation request. The backend resolves
 // Source within the caller's scope and keeps the selected version private.
 type CreateSandboxOptions struct {
-	// Group scopes source lookup in the selected backend.
-	Group  string
-	User   string
-	Source string
+	// Namespace scopes source lookup in the selected backend.
+	Namespace string
+	User      string
+	Source    string
 	// ControlPlaneSource identifies the caller for operation metrics.
 	ControlPlaneSource string
 	// Admission optionally reserves quota before persistence.

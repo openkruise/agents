@@ -238,9 +238,9 @@ func (s *Sandbox) installNetworkPolicy(ctx context.Context, opts infra.CreateSan
 		claim.ReleaseAdmission(cleanupCtx, opts.Admission, s.GetQuotaAllocationID())
 	}
 	return &managererrors.SandboxNetworkInstallError{
-		Group: s.GetGroup(),
-		Name:  s.GetName(),
-		Err:   managererrors.WrapError(managererrors.ErrorInternal, err, "failed to create network policy: %v; clean up sandbox: %v", err, cleanupErr == nil),
+		Namespace: s.GetNamespace(),
+		Name:      s.GetName(),
+		Err:       managererrors.WrapError(managererrors.ErrorInternal, err, "failed to create network policy: %v; clean up sandbox: %v", err, cleanupErr == nil),
 	}
 }
 

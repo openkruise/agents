@@ -86,7 +86,7 @@ func (i *Infra) ListTemplateCatalog(ctx context.Context, namespace, name string)
 		if build.Deleting {
 			continue
 		}
-		key := [2]string{build.Group, build.Name}
+		key := [2]string{build.Namespace, build.Name}
 		index, ok := groups[key]
 		if !ok {
 			groups[key] = len(entries)
@@ -114,7 +114,7 @@ func (i *Infra) ListTemplateCatalog(ctx context.Context, namespace, name string)
 		if entries[a].Build.Name != entries[b].Build.Name {
 			return entries[a].Build.Name < entries[b].Build.Name
 		}
-		return entries[a].Build.Group < entries[b].Build.Group
+		return entries[a].Build.Namespace < entries[b].Build.Namespace
 	})
 	return entries, nil
 }
@@ -131,7 +131,7 @@ func catalogBuildPreferred(candidate, current infra.TemplateBuild) bool {
 }
 
 func (i *Infra) GetTemplateBuild(ctx context.Context, opts infra.GetTemplateBuildOptions) (infra.TemplateBuild, error) {
-	version, err := i.getBuildVersion(ctx, opts.Group, opts.Name, opts.BuildID)
+	version, err := i.getBuildVersion(ctx, opts.Namespace, opts.Name, opts.BuildID)
 	if err != nil {
 		return infra.TemplateBuild{}, err
 	}
@@ -239,7 +239,7 @@ func buildReadiness(version *v1alpha1.SandboxTemplate) (templatebuild.State, boo
 
 // buildRef pins the native Version and its published capture for one creation.
 type buildRef struct {
-	Group        string
+	Namespace    string
 	Name         string
 	BuildID      string
 	UID          string
@@ -248,7 +248,7 @@ type buildRef struct {
 
 func buildRefFromVersion(version *v1alpha1.SandboxTemplate) buildRef {
 	return buildRef{
-		Group:        version.Namespace,
+		Namespace:    version.Namespace,
 		Name:         version.Labels[v1alpha1.LabelTemplateName],
 		BuildID:      version.Name,
 		UID:          string(version.UID),
@@ -258,7 +258,7 @@ func buildRefFromVersion(version *v1alpha1.SandboxTemplate) buildRef {
 
 func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateBuild {
 	build := infra.TemplateBuild{
-		Group:     version.Namespace,
+		Namespace: version.Namespace,
 		Name:      version.Labels[v1alpha1.LabelTemplateName],
 		BuildID:   version.Name,
 		Revision:  string(version.UID),
@@ -294,7 +294,7 @@ func templateCheckpointID(version *v1alpha1.SandboxTemplate) string {
 // getPinnedReadyVersion checks the pinned Version without writing to it.
 func getPinnedReadyVersion(ctx context.Context, c client.Client, build *buildRef) (*v1alpha1.SandboxTemplate, error) {
 	version := &v1alpha1.SandboxTemplate{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: build.Group, Name: build.BuildID}, version); err != nil {
+	if err := c.Get(ctx, client.ObjectKey{Namespace: build.Namespace, Name: build.BuildID}, version); err != nil {
 		return nil, templateError(err, "get template build %s", build.BuildID)
 	}
 	if _, ready := buildReadiness(version); !ready {

@@ -294,7 +294,7 @@ func findCheckpointAndTemplateById(ctx context.Context, opts createOptions, cach
 		log = log.WithValues("buildID", build.BuildID)
 		template, checkpoint, err = getTemplateBuildCheckpoint(ctx, cache, build)
 	} else {
-		template, checkpoint, err = getLegacyTemplateAndCheckpoint(ctx, cache, opts.Group, opts.Source)
+		template, checkpoint, err = getLegacyTemplateAndCheckpoint(ctx, cache, opts.Namespace, opts.Source)
 		// A checkpoint can disappear between the initial lookup and clone.
 		// Preserve NotFound regardless of when it disappears.
 		if errors.Is(err, infracache.ErrCheckpointNotFound) {

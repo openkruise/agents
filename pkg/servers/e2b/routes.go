@@ -212,7 +212,7 @@ func (sc *Controller) CheckApiKey(ctx context.Context, r *http.Request) (context
 	}
 	if volumeID := r.PathValue("volumeID"); volumeID != "" {
 		middleWareLog = middleWareLog.WithValues("volumeID", volumeID)
-		namespace := sc.getGroupOfUser(user)
+		namespace := sc.getNamespaceOfUser(user)
 		if namespace == "" {
 			namespace = sc.mgrOpts.SystemNamespace
 		}

@@ -80,9 +80,9 @@ func (t *Error) Unwrap() error {
 
 // SandboxNetworkInstallError identifies the delivered instance whose network setup failed.
 type SandboxNetworkInstallError struct {
-	Group string
-	Name  string
-	Err   *Error
+	Namespace string
+	Name      string
+	Err       *Error
 }
 
 func (e *SandboxNetworkInstallError) Error() string { return e.Err.Error() }

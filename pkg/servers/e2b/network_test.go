@@ -588,7 +588,7 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	}, backend.sandbox.policy)
 	require.NotNil(t, backend.network)
 	require.Equal(t, backend.sandbox.policy, *backend.network)
-	resourceName := backend.sandbox.GetGroup() + "/" + backend.sandbox.GetName()
+	resourceName := backend.sandbox.GetNamespace() + "/" + backend.sandbox.GetName()
 	require.Equal(t, resourceName, created.Body.Metadata[models.MetadataKeySandboxResource])
 	params := map[string]string{"sandboxID": created.Body.SandboxID}
 
@@ -644,7 +644,7 @@ func TestE2BCreateNetworkFailureResourceContext(t *testing.T) {
 		wantMessage string
 	}{
 		{"network failure", &managererrors.SandboxNetworkInstallError{
-			Group: Namespace, Name: "bound",
+			Namespace: Namespace, Name: "bound",
 			Err: managererrors.NewError(managererrors.ErrorInternal, "policy store unavailable"),
 		}, "Internal: policy store unavailable; sandboxResource=" + Namespace + "/bound"},
 		{"failure before delivery", managererrors.NewError(managererrors.ErrorInternal, "allocation failed"), "Internal: allocation failed"},

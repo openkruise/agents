@@ -735,8 +735,8 @@ func TestFindCheckpointAndTemplateById_NamespaceScoped(t *testing.T) {
 	require.NoError(t, err)
 
 	tmpl, cp, _, err := findCheckpointAndTemplateById(t.Context(), createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
-		Group:  "team-b",
-		Source: "shared-checkpoint-id",
+		Namespace: "team-b",
+		Source:    "shared-checkpoint-id",
 	}}, cache, CloneAttemptMetrics{})
 	require.NoError(t, err)
 	assert.Equal(t, "team-b", cp.Namespace)
@@ -1454,7 +1454,7 @@ func TestCloneSandbox_GeneratesLockStringPerAttemptWithoutQuota(t *testing.T) {
 		cloned, _, err := testInfra.tryCloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts}, requestMounts{}, nil)
 		require.NoError(t, err)
 		persisted := &v1alpha1.Sandbox{}
-		require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: cloned.GetGroup(), Name: cloned.GetName()}, persisted))
+		require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: cloned.GetNamespace(), Name: cloned.GetName()}, persisted))
 		lock := persisted.Annotations[v1alpha1.AnnotationLock]
 		_, parseErr := uuid.Parse(lock)
 		require.NoError(t, parseErr)

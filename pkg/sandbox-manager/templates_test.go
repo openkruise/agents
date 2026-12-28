@@ -76,7 +76,7 @@ func TestTemplatesWithoutBuildSupport(t *testing.T) {
 
 func TestCreateTemplateBuild(t *testing.T) {
 	m, c := setupTestManager(t)
-	opts := infra.CreateTemplateBuildOptions{Group: "default", Name: "app", CPUCount: 1, MemoryMB: 1024, OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: []string{"custom", "agent-runtime", "custom"}}}
+	opts := infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 1024, OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: []string{"custom", "agent-runtime", "custom"}}}
 	for _, invalid := range []struct{ cpu, memory int64 }{{0, 1024}, {-1, 1024}, {1, 0}, {1, math.MaxInt64/(1024*1024) + 1}} {
 		bad := opts
 		bad.CPUCount, bad.MemoryMB = invalid.cpu, invalid.memory
@@ -112,7 +112,7 @@ func TestCreateTemplateBuild(t *testing.T) {
 	for _, id := range []string{first, second} {
 		assert.True(t, templatebuild.ValidID(id), id)
 		var v v1alpha1.SandboxTemplate
-		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Group, Name: id}, &v))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: id}, &v))
 		assert.Equal(t, []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom"}}, v.Spec.Runtimes)
 		assert.NotContains(t, v.Labels, v1alpha1.LabelSandboxID)
 		assert.Nil(t, v.DeletionTimestamp)
@@ -152,11 +152,11 @@ func TestPrepareTemplateUpload(t *testing.T) {
 func TestBuildSandboxShortID(t *testing.T) {
 	m, c := setupTestManager(t, config.SandboxManagerOptions{EnableShortSandboxID: true, ShortSandboxIDPrefix: "prod-"})
 	ctx := t.Context()
-	opts := infra.CreateTemplateBuildOptions{Group: "default", Name: "app", CPUCount: 1, MemoryMB: 768}
+	opts := infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 768}
 	id, err := m.CreateTemplateBuild(ctx, opts)
 	require.NoError(t, err)
 	var version v1alpha1.SandboxTemplate
-	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Group, Name: id}, &version))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: id}, &version))
 	const shortID = "prod-aaaaaaaaaaaac"
 	require.Equal(t, shortID, version.Labels[v1alpha1.LabelSandboxID])
 	runtimeURL, _ := testutils.NewInitRecorder(t, nil)
@@ -164,7 +164,7 @@ func TestBuildSandboxShortID(t *testing.T) {
 	generateErr := errors.New("generator unavailable")
 	m.generateSandboxID = func() (string, error) { return "", generateErr }
 	for range 2 {
-		workerID, _, err := m.PrepareTemplateUpload(ctx, opts.Group, opts.Name)
+		workerID, _, err := m.PrepareTemplateUpload(ctx, opts.Namespace, opts.Name)
 		require.NoError(t, err)
 		require.Equal(t, shortID, workerID)
 	}
@@ -179,7 +179,7 @@ func TestPrepareTemplateUploadTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, _ := setupTestManager(t)
 		_, err := m.CreateTemplateBuild(t.Context(), infra.CreateTemplateBuildOptions{
-			Group: "default", Name: "app", CPUCount: 1, MemoryMB: 768,
+			Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 768,
 		})
 		require.NoError(t, err)
 
@@ -193,18 +193,18 @@ func TestPrepareTemplateUploadTimeout(t *testing.T) {
 
 func TestSubmitTemplateBuild(t *testing.T) {
 	m, c := setupTestManager(t)
-	opts := infra.CreateTemplateBuildOptions{Group: "default", Name: "app", CPUCount: 1, MemoryMB: 1024, OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: []string{"custom"}}}
+	opts := infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 1024, OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: []string{"custom"}}}
 	for _, capture := range []bool{false, true} {
 		id, err := m.CreateTemplateBuild(t.Context(), opts)
 		require.NoError(t, err)
-		submit := infra.SubmitTemplateBuildOptions{Group: opts.Group, Name: opts.Name, BuildID: id,
+		submit := infra.SubmitTemplateBuildOptions{Namespace: opts.Namespace, Name: opts.Name, BuildID: id,
 			Image: "busybox:1.37", OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: []string{"custom", "custom"}}}
 		if capture {
 			submit.Steps = []templatebuild.Step{{Command: &templatebuild.Command{Command: "echo ready"}}}
 		}
 		require.NoError(t, m.SubmitTemplateBuild(t.Context(), submit))
 		var v v1alpha1.SandboxTemplate
-		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Group, Name: id}, &v))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: id}, &v))
 		assert.Equal(t, capture, v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable, "OpenKruise derives capture from steps")
 	}
 }
@@ -248,9 +248,9 @@ func TestCreateStaticBuildSkipsPoolLookup(t *testing.T) {
 		},
 	})
 	_, err := m.CreateSandbox(t.Context(), CreateSandboxOptions{Infra: infra.CreateSandboxOptions{
-		Source: id,
-		Group:  build.Namespace,
-		User:   "user",
+		Source:    id,
+		Namespace: build.Namespace,
+		User:      "user",
 	}})
 	require.Error(t, err)
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))

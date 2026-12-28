@@ -850,7 +850,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 			assert.Contains(t, attrs, attribute.Int(tracing.AttrClaimRetries, metrics.Retries))
 			assert.Contains(t, attrs, attribute.Float64(tracing.AttrClaimDuration, metrics.Total.Seconds()))
 			if err == nil && tt.available == 0 {
-				require.Equal(t, []infra.SandboxCreationResult{{UID: string(sbx.UID), Namespace: sbx.GetGroup(), Ready: true}}, metrics.CreationResults)
+				require.Equal(t, []infra.SandboxCreationResult{{UID: string(sbx.UID), Namespace: sbx.GetNamespace(), Ready: true}}, metrics.CreationResults)
 			} else {
 				assert.Empty(t, metrics.CreationResults, "pool hits and pre-create failures produce no creation outcomes")
 			}
@@ -875,10 +875,10 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 				assert.Equal(t, string(sbx.UID), result.UID)
 				assert.Equal(t, sandboxmetrics.ClaimResultSuccess, result.Result)
 				assert.Equal(t, sbx.Describe().OpenKruise.ClaimMethod, result.Method)
-				assert.Equal(t, sbx.GetGroup(), result.Namespace)
+				assert.Equal(t, sbx.GetNamespace(), result.Namespace)
 				assert.GreaterOrEqual(t, result.Duration, time.Duration(0))
 				persisted := &v1alpha1.Sandbox{}
-				require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: sbx.GetGroup(), Name: sbx.GetName()}, persisted))
+				require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: sbx.GetNamespace(), Name: sbx.GetName()}, persisted))
 				assert.Equal(t, ControlPlaneSourceOrDefault(tt.options.ControlPlaneSource), persisted.Labels[v1alpha1.LabelSandboxSource])
 				native := sbx
 				annotations := native.GetAnnotations()
@@ -2969,13 +2969,13 @@ func TestInfra_ClaimSandboxWithNamespace(t *testing.T) {
 				}
 			},
 			options: infra.CreateSandboxOptions{
-				Group:         "team-a",
+				Namespace:     "team-a",
 				User:          "test-user",
 				Source:        "shared-template",
 				CreateTimeout: 100 * time.Millisecond,
 			},
 			postCheck: func(t *testing.T, sbx *Sandbox) {
-				assert.Equal(t, "team-a", sbx.GetGroup())
+				assert.Equal(t, "team-a", sbx.GetNamespace())
 				assert.Equal(t, "team-a-sandbox", sbx.GetName())
 			},
 		},
@@ -3002,13 +3002,13 @@ func TestInfra_ClaimSandboxWithNamespace(t *testing.T) {
 				}
 			},
 			options: infra.CreateSandboxOptions{
-				Group:         "team-b",
+				Namespace:     "team-b",
 				User:          "test-user",
 				Source:        "shared-template",
 				CreateTimeout: 500 * time.Millisecond,
 			},
 			postCheck: func(t *testing.T, sbx *Sandbox) {
-				assert.Equal(t, "team-b", sbx.GetGroup())
+				assert.Equal(t, "team-b", sbx.GetNamespace())
 				assert.Equal(t, "team-b-image", sbx.Spec.Template.Spec.Containers[0].Image)
 			},
 		},

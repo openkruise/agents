@@ -86,7 +86,7 @@ func GetSbsOwnerReference() []metav1.OwnerReference {
 func readSandboxForView(t *testing.T, client ctrlclient.Client, view *SandboxView) *agentsv1alpha1.Sandbox {
 	t.Helper()
 	var stored agentsv1alpha1.Sandbox
-	key := ctrlclient.ObjectKey{Namespace: view.GetGroup(), Name: view.GetName()}
+	key := ctrlclient.ObjectKey{Namespace: view.GetNamespace(), Name: view.GetName()}
 	require.NoError(t, client.Get(t.Context(), key, &stored), "read Sandbox %s", key)
 	return &stored
 }
@@ -303,7 +303,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		},
 		{
 			name:                "template recheck failure retains the Claim span",
-			opts:                infra.CreateSandboxOptions{User: username, Group: "default", Source: "recheck-error"},
+			opts:                infra.CreateSandboxOptions{User: username, Namespace: "default", Source: "recheck-error"},
 			templateSetup:       map[string]int{"recheck-error": 0},
 			templateLookupErr:   apierrors.NewServiceUnavailable("injected template cache failure"),
 			failTemplateRecheck: true,
@@ -353,9 +353,9 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 		{
 			name: "Template lookup failure should return internal error without claiming",
 			opts: infra.CreateSandboxOptions{
-				User:   username,
-				Group:  "team-a",
-				Source: "lookup-error-template",
+				User:      username,
+				Namespace: "team-a",
+				Source:    "lookup-error-template",
 			},
 			templateLookupErr: apierrors.NewServiceUnavailable("injected template cache failure"),
 			expectError:       "template lookup failed",
@@ -471,7 +471,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			},
 			templateSetup: map[string]int{"legacy-pool": 1},
 			postCheck: func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx *SandboxView) {
-				legacyID := sandboxid.Legacy(sbx.GetGroup(), sbx.GetName())
+				legacyID := sandboxid.Legacy(sbx.GetNamespace(), sbx.GetName())
 				assert.Equal(t, legacyID, sbx.GetSandboxID())
 
 				persisted := readSandboxForView(t, client, sbx)
@@ -489,7 +489,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				sandbox.Labels[agentsv1alpha1.LabelSandboxID] = "existing-short-id"
 			},
 			postCheck: func(t *testing.T, manager *SandboxManager, client ctrlclient.Client, sbx *SandboxView) {
-				legacyID := sandboxid.Legacy(sbx.GetGroup(), sbx.GetName())
+				legacyID := sandboxid.Legacy(sbx.GetNamespace(), sbx.GetName())
 				assert.Equal(t, legacyID, sbx.GetSandboxID())
 				persisted := readSandboxForView(t, client, sbx)
 				assert.Empty(t, persisted.Labels[agentsv1alpha1.LabelSandboxID])
@@ -530,7 +530,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				require.True(t, ok)
 				assert.Equal(t, expectedID, route.ID)
 				assert.Equal(t, persisted.UID, route.UID)
-				legacyID := sandboxid.Legacy(sbx.GetGroup(), sbx.GetName())
+				legacyID := sandboxid.Legacy(sbx.GetNamespace(), sbx.GetName())
 				_, legacyPresent := manager.proxy.LoadRoute(legacyID)
 				assert.False(t, legacyPresent)
 				_, callerIDPresent := manager.proxy.LoadRoute("caller-supplied-id")
@@ -727,7 +727,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			}
 			var claimed *SandboxView
 			var claimErr error
-			namespace := tt.opts.Group
+			namespace := tt.opts.Namespace
 			if namespace == "" {
 				namespace = "default"
 			}
@@ -810,7 +810,7 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 				assert.Equal(t, wantFailedHistogram, after.claims[[3]string{namespace, "failure", claimType}])
 				// Successful calls use the Sandbox namespace; failed calls use the request namespace.
 				if err != nil && len(tt.templateSetup) > 0 {
-					wantRequestCounts[resultCounterLabels{namespace: tt.opts.Group, result: "failure"}]++
+					wantRequestCounts[resultCounterLabels{namespace: tt.opts.Namespace, result: "failure"}]++
 				} else if err == nil {
 					wantRequestCounts[resultCounterLabels{namespace: namespace, result: "success"}]++
 				}
@@ -916,7 +916,7 @@ func TestSandboxManager_NamespaceAwareSandboxOptions(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, list, 1)
-	assert.Equal(t, "team-a", list[0].Group)
+	assert.Equal(t, "team-a", list[0].Namespace)
 	assert.Equal(t, "sandbox-a", list[0].Name)
 
 	got, err := manager.GetSandbox(t.Context(), testUser, []string{sandboxstate.Running, sandboxstate.Paused}, infra.GetSandboxOptions{
@@ -924,7 +924,7 @@ func TestSandboxManager_NamespaceAwareSandboxOptions(t *testing.T) {
 		SandboxID: sandboxid.Resolve(sandboxes[1]),
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "team-b", got.GetGroup())
+	assert.Equal(t, "team-b", got.GetNamespace())
 	assert.Equal(t, "sandbox-b", got.GetName())
 
 	getCtx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
@@ -1600,7 +1600,7 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 				require.True(t, ok)
 				assert.Equal(t, expectedID, route.ID)
 				assert.Equal(t, persisted.UID, route.UID)
-				_, legacyPresent := manager.proxy.LoadRoute(sandboxid.Legacy(sbx.GetGroup(), sbx.GetName()))
+				_, legacyPresent := manager.proxy.LoadRoute(sandboxid.Legacy(sbx.GetNamespace(), sbx.GetName()))
 				assert.False(t, legacyPresent)
 			},
 		},
@@ -1620,7 +1620,7 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 		{
 			name: "explicit name collision returns conflict",
 			opts: infra.CreateSandboxOptions{
-				Group:            "default",
+				Namespace:        "default",
 				User:             user,
 				Source:           checkpointID,
 				OpenKruise:       infra.OpenKruiseCreateOptions{Name: "existing-sandbox"},
@@ -1781,7 +1781,7 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 			before := readCreationSamples(t)
 			creationBefore := before.count("sandbox_create_total", "default", "success")
 			failedCreationBefore := before.count("sandbox_create_total", "default", "failure")
-			cloneFailuresBefore := before.count("sandbox_clone_total", tt.opts.Group, "failure")
+			cloneFailuresBefore := before.count("sandbox_clone_total", tt.opts.Namespace, "failure")
 			var sbx *SandboxView
 			var err error
 			if tt.useSynctest {
@@ -1811,9 +1811,9 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 				}
 			}
 			if !tt.setupResources {
-				assert.Equal(t, cloneFailuresBefore, after.count("sandbox_clone_total", tt.opts.Group, "failure"))
+				assert.Equal(t, cloneFailuresBefore, after.count("sandbox_clone_total", tt.opts.Namespace, "failure"))
 			} else if tt.expectError != "" {
-				assert.Equal(t, cloneFailuresBefore+1, after.count("sandbox_clone_total", tt.opts.Group, "failure"), "one final failure per Clone call")
+				assert.Equal(t, cloneFailuresBefore+1, after.count("sandbox_clone_total", tt.opts.Namespace, "failure"), "one final failure per Clone call")
 			}
 			assert.Equal(t, creationWant, after.count("sandbox_create_total", "default", "success"))
 			assert.Equal(t, failedCreationWant, after.count("sandbox_create_total", "default", "failure"))

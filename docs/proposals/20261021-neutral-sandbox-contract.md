@@ -4,10 +4,13 @@
 
 E2B removes one trailing `:default` from `templateID` and calls
 `CreateSandbox` with a single `Source`. Manager passes that value and
-the caller's scope to Infra, together with the requested metadata,
+the caller's `Namespace` to Infra, together with the requested metadata,
 lifecycle, runtime, mounts and network configuration. Manager supplies
 quota admission, credentials and, when enabled, a short ID generator.
 Neither callback receives a candidate Sandbox.
+
+`Namespace` names the resource scope within the selected backend. E2B
+derives it from the caller's Team. OpenKruise uses the Kubernetes namespace.
 
 Each backend resolves the source and chooses how to deliver the instance.
 OpenKruise checks [Builds](20260916-sandbox-template-build-and-e2b-compatibility.md#instance-creation)

@@ -59,7 +59,7 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.CreateSandboxOption
 	native, err := claim.ValidateAndInitClaimOptions(claim.Options{
 		RuntimeTLSBundle:           i.RuntimeTLSBundle,
 		CSIMount:                   mounts.options,
-		Namespace:                  opts.Group,
+		Namespace:                  opts.Namespace,
 		User:                       opts.User,
 		Template:                   opts.Source,
 		ControlPlaneSource:         opts.ControlPlaneSource,

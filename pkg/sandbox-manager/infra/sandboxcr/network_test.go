@@ -1541,7 +1541,7 @@ func TestInstallNetworkPolicyFailure(t *testing.T) {
 			})
 			var installErr *managererrors.SandboxNetworkInstallError
 			require.ErrorAs(t, err, &installErr)
-			require.Equal(t, obj.Namespace, installErr.Group)
+			require.Equal(t, obj.Namespace, installErr.Namespace)
 			require.Equal(t, obj.Name, installErr.Name)
 			require.Equal(t, managererrors.ErrorInternal, managererrors.GetErrCode(err))
 			require.ErrorContains(t, err, "failed to get pod")

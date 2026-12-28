@@ -87,7 +87,7 @@ func mapSandboxCreateError(err error) *web.ApiError {
 	apiErr := mapInfraErrorToApiError(err)
 	var installErr *managererrors.SandboxNetworkInstallError
 	if errors.As(err, &installErr) {
-		return appendSandboxResource(apiErr, installErr.Group, installErr.Name)
+		return appendSandboxResource(apiErr, installErr.Namespace, installErr.Name)
 	}
 	return apiErr
 }
@@ -126,7 +126,7 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 	}
 	start := time.Now()
 	infraOpts := infra.CreateSandboxOptions{
-		Group:             sc.getGroupOfUser(user),
+		Namespace:         sc.getNamespaceOfUser(user),
 		Source:            strings.TrimSuffix(request.TemplateID, ":default"),
 		User:              user.ID.String(),
 		CreateTimeout:     resolveServerTimeout(request.Extensions.TimeoutSeconds),
@@ -171,7 +171,7 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 		log.Error(err, "sandbox creation failed")
 		return web.ApiResponse[*models.Sandbox]{}, mapSandboxCreateError(err)
 	}
-	log.Info("sandbox created", "id", sbx.GetSandboxID(), "group", sbx.GetGroup(), "name", sbx.GetName(),
+	log.Info("sandbox created", "id", sbx.GetSandboxID(), "namespace", sbx.GetNamespace(), "name", sbx.GetName(),
 		"totalCost", time.Since(start))
 
 	return web.ApiResponse[*models.Sandbox]{
@@ -361,7 +361,7 @@ func (sc *Controller) mergeVolumeMounts(ctx context.Context, request *models.New
 		return nil
 	}
 	log := klog.FromContext(ctx)
-	namespace := sc.getGroupOfUser(user)
+	namespace := sc.getNamespaceOfUser(user)
 	if namespace == "" {
 		namespace = sc.mgrOpts.SystemNamespace
 	}
