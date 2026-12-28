@@ -502,6 +502,70 @@ func TestDiagnoseSandboxSetUpdate(t *testing.T) {
 			},
 		},
 		{
+			name: "sandbox Pending without message, init container has ImagePullBackOff",
+			sbs: &agentsv1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
+				Spec:       agentsv1alpha1.SandboxSetSpec{Replicas: 3},
+				Status:     agentsv1alpha1.SandboxSetStatus{UpdatedReplicas: 1, AvailableReplicas: 1},
+			},
+			sandboxes: []*agentsv1alpha1.Sandbox{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "sbx-init-pull",
+						Namespace: "default",
+						Labels:    map[string]string{agentsv1alpha1.LabelSandboxTemplate: "test-sbs"},
+					},
+					Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxPending},
+				},
+			},
+			pods: []*corev1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "sbx-init-pull", Namespace: "default"},
+					Status: corev1.PodStatus{
+						InitContainerStatuses: []corev1.ContainerStatus{
+							{Name: "init", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}},
+						},
+						ContainerStatuses: []corev1.ContainerStatus{
+							{Name: "main", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}},
+						},
+					},
+				},
+			},
+			expectOutput: "Sandbox sbx-init-pull is Pending: init: ImagePullBackOff",
+		},
+		{
+			name: "sandbox Pending without message, completed init container is skipped",
+			sbs: &agentsv1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
+				Spec:       agentsv1alpha1.SandboxSetSpec{Replicas: 3},
+				Status:     agentsv1alpha1.SandboxSetStatus{UpdatedReplicas: 1, AvailableReplicas: 1},
+			},
+			sandboxes: []*agentsv1alpha1.Sandbox{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "sbx-init-done",
+						Namespace: "default",
+						Labels:    map[string]string{agentsv1alpha1.LabelSandboxTemplate: "test-sbs"},
+					},
+					Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxPending},
+				},
+			},
+			pods: []*corev1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "sbx-init-done", Namespace: "default"},
+					Status: corev1.PodStatus{
+						InitContainerStatuses: []corev1.ContainerStatus{
+							{Name: "init", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Completed"}}},
+						},
+						ContainerStatuses: []corev1.ContainerStatus{
+							{Name: "main", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}},
+						},
+					},
+				},
+			},
+			expectOutput: "Sandbox sbx-init-done is Pending: main: ImagePullBackOff",
+		},
+		{
 			name: "sandbox Pending without message reads the bound pod",
 			sbs: &agentsv1alpha1.SandboxSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
