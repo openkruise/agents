@@ -44,7 +44,7 @@ jobs:
   sandbox-gateway-security:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 70
     strategy:
       fail-fast: false
       matrix:
@@ -287,44 +287,58 @@ jobs:
 
       - name: Run SessionService routing E2E Tests
         if: matrix.profile == 'uuid-auth'
-        timeout-minutes: 25
+        timeout-minutes: 45
         run: |
           set -euo pipefail
           export KUBECONFIG=/home/runner/.kube/config
           export SESSION_SERVICE_GATEWAY_URL=http://127.0.0.1:17788
           export SESSION_SERVICE_DOMAIN=example.test
-          export SESSION_SERVICE_ROUTING_RUN_ID="routing-${{ github.run_id }}-${{ github.run_attempt }}"
           report_dir="${RUNNER_TEMP}/sessionservice-routing"
           mkdir -p "${report_dir}"
           kubectl set env deployment/sandbox-gateway -n sandbox-system ENABLE_SESSION_SERVICE=true
           kubectl rollout status deployment/sandbox-gateway -n sandbox-system --timeout=5m
-          kubectl port-forward --address=127.0.0.1 -n sandbox-system \
-            svc/sandbox-gateway 17788:7788 >"${report_dir}/port-forward.log" 2>&1 &
-          forward_pid=$!
+          forward_pid=""
           cleanup() {
-            kill "${forward_pid}" 2>/dev/null || true
-            wait "${forward_pid}" 2>/dev/null || true
+            if [ -n "${forward_pid}" ]; then
+              kill "${forward_pid}" 2>/dev/null || true
+              wait "${forward_pid}" 2>/dev/null || true
+              forward_pid=""
+            fi
           }
           trap cleanup EXIT
-          for attempt in $(seq 1 30); do
-            if grep -q 'Forwarding from' "${report_dir}/port-forward.log"; then
-              break
-            fi
-            if ! kill -0 "${forward_pid}" 2>/dev/null; then
-              cat "${report_dir}/port-forward.log"
+          # The suite carries the controller-issued service token, so it must
+          # pass with gateway auth disabled and enabled. End on enabled so the
+          # focused UUID-auth security tests below keep their baseline.
+          for auth in false true; do
+            kubectl get configmap envoy-config -n sandbox-system -o json \
+              | jq --arg v "${auth}" '.data["envoy.yaml"] |= sub("enable-auth: (true|false)"; "enable-auth: " + $v)' \
+              | kubectl replace -f -
+            kubectl rollout restart deployment/sandbox-gateway -n sandbox-system
+            kubectl rollout status deployment/sandbox-gateway -n sandbox-system --timeout=5m
+            cleanup
+            kubectl port-forward --address=127.0.0.1 -n sandbox-system \
+              svc/sandbox-gateway 17788:7788 >"${report_dir}/port-forward-auth-${auth}.log" 2>&1 &
+            forward_pid=$!
+            for attempt in $(seq 1 30); do
+              if grep -q 'Forwarding from' "${report_dir}/port-forward-auth-${auth}.log"; then
+                break
+              fi
+              if ! kill -0 "${forward_pid}" 2>/dev/null; then
+                cat "${report_dir}/port-forward-auth-${auth}.log"
+                exit 1
+              fi
+              sleep 1
+            done
+            if ! grep -q 'Forwarding from' "${report_dir}/port-forward-auth-${auth}.log"; then
+              cat "${report_dir}/port-forward-auth-${auth}.log"
+              echo >&2 "SessionService Gateway port-forward did not become ready"
               exit 1
             fi
-            sleep 1
-          done
-          if ! grep -q 'Forwarding from' "${report_dir}/port-forward.log"; then
-            cat "${report_dir}/port-forward.log"
-            echo >&2 "SessionService Gateway port-forward did not become ready"
-            exit 1
-          fi
-          go test ./test/e2e -run '^TestE2E$' -count=1 -timeout=20m -v -args \
-            -ginkgo.label-filter=sessionservice-routing -ginkgo.no-color \
-            -ginkgo.json-report="${report_dir}/report.json"
-          python3 - "${report_dir}/report.json" <<'PY'
+            SESSION_SERVICE_ROUTING_RUN_ID="routing-${{ github.run_id }}-${{ github.run_attempt }}-${auth}" \
+              go test ./test/e2e -run '^TestE2E$' -count=1 -timeout=20m -v -args \
+              -ginkgo.label-filter=sessionservice-routing -ginkgo.no-color \
+              -ginkgo.json-report="${report_dir}/report-auth-${auth}.json"
+            python3 - "${report_dir}/report-auth-${auth}.json" <<'PY'
           import json
           import sys
 
@@ -335,6 +349,7 @@ jobs:
           assert passed == 6, f"Expected 6 passed SessionService routing specs, got {passed}"
           print("SessionService routing: 6/6 passed")
           PY
+          done
 
       - name: Upload SessionService routing E2E artifacts
         if: always() && matrix.profile == 'uuid-auth'
