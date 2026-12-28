@@ -94,6 +94,7 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 	// temporarily not Ready. The /scale subresource bypasses this webhook, so
 	// the controller-side validateTemplateRef is the steady-state backstop.
 	templateRefChanged := true
+	requireTemplate := req.Operation == admissionv1.Create
 	reclaimNewlyEnabled := false
 	reclaim := obj.Spec.PauseStrategy != nil && obj.Spec.PauseStrategy.Type == agentsv1alpha1.PauseStrategyReclaim
 	if req.Operation == admissionv1.Update {
@@ -102,9 +103,15 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 			return admission.Errored(http.StatusBadRequest, err)
 		}
 		templateRefChanged = !equality.Semantic.DeepEqual(old.Spec.TemplateRef, obj.Spec.TemplateRef)
+		// Keep older pools editable if they already lack both template fields.
+		requireTemplate = old.Spec.Template != nil || old.Spec.TemplateRef != nil
 		// Enabling Reclaim also changes volume compatibility for an existing reference.
 		reclaimNewlyEnabled = reclaim && (old.Spec.PauseStrategy == nil ||
 			old.Spec.PauseStrategy.Type != agentsv1alpha1.PauseStrategyReclaim)
+	}
+	if requireTemplate && obj.Spec.Template == nil && obj.Spec.TemplateRef == nil {
+		return admission.Errored(http.StatusUnprocessableEntity, field.Required(field.NewPath("spec"),
+			"either spec.template or spec.templateRef is required"))
 	}
 	if obj.Spec.TemplateRef != nil && (templateRefChanged || reclaimNewlyEnabled) {
 		template := &agentsv1alpha1.SandboxTemplate{}

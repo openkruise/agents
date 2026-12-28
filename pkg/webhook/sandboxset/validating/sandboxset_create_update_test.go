@@ -61,8 +61,9 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 	require.NoError(t, err)
 
 	tests := []struct {
-		name       string
-		sandboxSet *v1alpha1.SandboxSet
+		name          string
+		sandboxSet    *v1alpha1.SandboxSet
+		oldSandboxSet *v1alpha1.SandboxSet
 		// operation defaults to Create when empty.
 		operation    admissionv1.Operation
 		expectAllow  bool
@@ -386,6 +387,49 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 			expectAllow:  false,
 			expectError:  true,
 			errorMessage: "label cannot start with " + v1alpha1.E2BPrefix,
+		},
+		{
+			name: "reject creation without a template",
+			sandboxSet: &v1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
+				Spec:       v1alpha1.SandboxSetSpec{Replicas: 1},
+			},
+			expectError:  true,
+			errorMessage: "either spec.template or spec.templateRef is required",
+		},
+		{
+			name:      "reject removal of the only template on update",
+			operation: admissionv1.Update,
+			oldSandboxSet: &v1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
+				Spec: v1alpha1.SandboxSetSpec{
+					Replicas:    1,
+					TemplateRef: &v1alpha1.SandboxTemplateRef{Name: "test-template"},
+				},
+			},
+			sandboxSet: &v1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
+				Spec:       v1alpha1.SandboxSetSpec{Replicas: 1},
+			},
+			expectError:  true,
+			errorMessage: "either spec.template or spec.templateRef is required",
+		},
+		{
+			name:      "allow relabeling an existing pool already missing a template",
+			operation: admissionv1.Update,
+			oldSandboxSet: &v1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-sbs", Namespace: "default"},
+				Spec:       v1alpha1.SandboxSetSpec{Replicas: 1},
+			},
+			sandboxSet: &v1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sbs",
+					Namespace: "default",
+					Labels:    map[string]string{"team": "demo"},
+				},
+				Spec: v1alpha1.SandboxSetSpec{Replicas: 1},
+			},
+			expectAllow: true,
 		},
 		{
 			name: "SandboxSet with both templateRef and podTemplate",
@@ -890,6 +934,11 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 			// Construct admission request
 			sbsRaw, err := json.Marshal(tt.sandboxSet)
 			require.NoError(t, err)
+			oldRaw := sbsRaw
+			if tt.oldSandboxSet != nil {
+				oldRaw, err = json.Marshal(tt.oldSandboxSet)
+				require.NoError(t, err)
+			}
 
 			operation := tt.operation
 			if operation == "" {
@@ -902,7 +951,7 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 						Raw: sbsRaw,
 					},
 					OldObject: runtime.RawExtension{
-						Raw: sbsRaw,
+						Raw: oldRaw,
 					},
 				},
 			}
