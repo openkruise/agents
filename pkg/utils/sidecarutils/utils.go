@@ -142,12 +142,8 @@ func injectRuntimeSidecars(ctx context.Context, sandbox *agentsv1alpha1.Sandbox,
 				setCSIMountContainer(ctx, &pod.Spec, runtimeInjectConfig)
 			}
 		case agentsv1alpha1.RuntimeConfigForInjectCsiCustomFuse:
-			// Reject duplicate container names instead of silently skipping part of
-			// the template. Templates sharing a CSI plugin should define it once;
-			// separate plugins require distinct container names. This check does
-			// not detect driver overlap or shared socket conflicts.
-			if isContainersExists(pod.Spec.InitContainers, runtimeInjectConfig.Sidecars) || isContainersExists(pod.Spec.Containers, runtimeInjectConfig.Sidecars) {
-				return injectedRuntimes, fmt.Errorf("csi-customfuse sidecar name conflicts with an already-injected container; if csi is also declared, remove csi-sidecar from the csi-customfuse config and rely on the csi runtime to provide it")
+			if err := validateCustomFuseTemplate(pod, runtimeInjectConfig); err != nil {
+				return injectedRuntimes, fmt.Errorf("%s: %w", runtime, err)
 			}
 			setCSIMountContainer(ctx, &pod.Spec, runtimeInjectConfig)
 		}
@@ -210,5 +206,22 @@ func finalizeRuntimeInjection(ctx context.Context, sandbox *agentsv1alpha1.Sandb
 		identity.InjectAllCAIntoContainers(ctx, sandbox, pod)
 	}
 
+	return nil
+}
+
+// The CSI injector consumes only the workload mounts, sidecars and volumes.
+// Reject misplaced generic fields before a template can silently inject nothing.
+func validateCustomFuseTemplate(pod *corev1.Pod, config SidecarInjectConfig) error {
+	if len(config.InitContainers) > 0 || len(config.Containers) > 0 || len(config.Labels) > 0 || len(config.Annotations) > 0 {
+		return fmt.Errorf("initContainers, containers, labels and annotations are unsupported; use csiSidecar for sidecars")
+	}
+	// A shared plugin must be declared once. Names cannot establish driver or socket ownership.
+	seen := sets.New[string]()
+	for _, sidecar := range config.Sidecars {
+		if seen.Has(sidecar.Name) || utils.FindContainer(sidecar.Name, pod.Spec.InitContainers) != nil || utils.FindContainer(sidecar.Name, pod.Spec.Containers) != nil {
+			return fmt.Errorf("sidecar %q conflicts with another container", sidecar.Name)
+		}
+		seen.Insert(sidecar.Name)
+	}
 	return nil
 }

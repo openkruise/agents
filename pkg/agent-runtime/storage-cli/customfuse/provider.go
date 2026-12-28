@@ -23,7 +23,8 @@ import (
 	"github.com/openkruise/agents/pkg/agent-runtime/storage-cli/storage"
 )
 
-const driverName = "customfuseplugin.csi.alibabacloud.com"
+// TODO: Provide a matching Custom FUSE CSI sidecar and deployment example.
+const driverName = "customfuseplugin.csi.openkruise.io"
 
 func init() { storage.Register(&provider{}) }
 
@@ -45,7 +46,7 @@ func (p *provider) Validate(req *csi.NodePublishVolumeRequest) error {
 	return err
 }
 
-func (p *provider) Mount(ctx context.Context, req *csi.NodePublishVolumeRequest, debug bool) error {
+func (p *provider) Mount(ctx context.Context, req *csi.NodePublishVolumeRequest) error {
 	if resolveIdentity != nil {
 		sandboxID, err := resolveIdentity(req)
 		if err != nil {
@@ -55,7 +56,7 @@ func (p *provider) Mount(ctx context.Context, req *csi.NodePublishVolumeRequest,
 			req.VolumeContext["sandboxId"] = sandboxID
 		}
 	}
-	return storage.RunNodePublishVolume(ctx, driverName, req, debug)
+	return storage.RunNodePublishVolume(ctx, driverName, req)
 }
 
 func (p *provider) Unmount(_ context.Context, _ *csi.NodePublishVolumeRequest) error { return nil }

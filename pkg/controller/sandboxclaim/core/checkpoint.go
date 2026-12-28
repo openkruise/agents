@@ -401,7 +401,7 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 			return nil, fmt.Errorf("%w: %v", ErrInvalidClaimSpec, err)
 		}
 		annotations[agentsv1alpha1.AnnotationCSIVolumeConfig] = options.MountOptionListRaw
-		if authKey != "" {
+		if authKey != "" && authValue != "" {
 			annotations[authKey] = authValue
 		}
 	}

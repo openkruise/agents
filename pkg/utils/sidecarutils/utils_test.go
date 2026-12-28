@@ -2670,9 +2670,24 @@ func TestInjectCsiCustomFuseRuntime(t *testing.T) {
 				KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: csiCustomfuseConfigWithCsiSidecar,
 			},
 			expectError:   true,
-			errorContains: "conflicts",
+			errorContains: `sidecar "csi-sidecar" conflicts`,
 		},
 		{
+			name:           "misplaced init container",
+			runtimes:       []agentsv1alpha1.RuntimeConfig{{Name: agentsv1alpha1.RuntimeConfigForInjectCsiCustomFuse}},
+			userConfigData: map[string]string{KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: `{"initContainers":[{"name":"client"}]}`},
+			expectError:    true, errorContains: `use csiSidecar`,
+		}, {
+			name:           "duplicate sidecars",
+			runtimes:       []agentsv1alpha1.RuntimeConfig{{Name: agentsv1alpha1.RuntimeConfigForInjectCsiCustomFuse}},
+			userConfigData: map[string]string{KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: `{"csiSidecar":[{"name":"client"},{"name":"client"}]}`},
+			expectError:    true, errorContains: `sidecar "client" conflicts`,
+		}, {
+			name:           "conflicts with workload",
+			runtimes:       []agentsv1alpha1.RuntimeConfig{{Name: agentsv1alpha1.RuntimeConfigForInjectCsiCustomFuse}},
+			userConfigData: map[string]string{KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: `{"csiSidecar":[{"name":"main"}]}`},
+			expectError:    true, errorContains: `sidecar "main" conflicts`,
+		}, {
 			name: "only csi-customfuse, no user config → error",
 			runtimes: []agentsv1alpha1.RuntimeConfig{
 				{Name: agentsv1alpha1.RuntimeConfigForInjectCsiCustomFuse},

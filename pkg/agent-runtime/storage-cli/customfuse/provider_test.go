@@ -24,6 +24,8 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/openkruise/agents/pkg/agent-runtime/storage-cli/storage"
@@ -92,12 +94,12 @@ func TestProviderIdentityAndMountCancellation(t *testing.T) {
 			// socket or mount is needed, and cancellation must reach the caller.
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			err = p.Mount(ctx, req, false)
+			err = p.Mount(ctx, req)
 			if tc.identityErr != nil {
 				require.ErrorIs(t, err, sentinel)
 			} else {
 				require.ErrorContains(t, err, "NodePublishVolume failed")
-				require.ErrorContains(t, err, "context canceled")
+				require.Equal(t, codes.Canceled, status.Code(err))
 			}
 			assert.Equal(t, tc.wantIdentity, req.VolumeContext["sandboxId"])
 			assert.Equal(t, "value", req.VolumeContext["client-option"])

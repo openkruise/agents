@@ -17,7 +17,7 @@ see-also:
 ## Summary
 
 Add a `csi-customfuse` runtime with an independent injection template and a
-storage CLI provider for `customfuseplugin.csi.alibabacloud.com`. This extends the
+storage CLI provider for `customfuseplugin.csi.openkruise.io`. This extends the
 existing dynamic CSI design without changing the CSI publish request format.
 
 ## Motivation
@@ -47,8 +47,45 @@ ConfigMap override. A missing template produces an error.
 
 Injection orders `csi`, `csi-customfuse`, then `agent-runtime`, independently of
 declaration order. The custom runtime reuses CSI volume and workload-mount
-handling. Duplicate container names are rejected instead of silently omitting
-part of the custom template. Injection order does not guarantee service readiness.
+handling. A conflicting sidecar name fails `csi-customfuse` injection and the
+error names the container. For compatibility, `csi` and `agent-runtime` still
+log the conflict and skip their own template. Injection order does not
+guarantee service readiness.
+
+The following JSON is the value of the `csi-customfuse` ConfigMap key for a
+client sharing an existing CSI plugin. Replace the example image with a
+compatible client and configure its plugin connection for your deployment.
+
+```json
+{
+  "mainContainer": {
+    "volumeMounts": [
+      {"name": "mount-root", "mountPath": "/run/csi/mount-root", "mountPropagation": "HostToContainer"}
+    ]
+  },
+  "csiSidecar": [
+    {
+      "name": "fuse-client",
+      "image": "registry.example.com/fuse-client:v1",
+      "restartPolicy": "Always",
+      "securityContext": {"privileged": true},
+      "volumeMounts": [
+        {"name": "mount-root", "mountPath": "/run/csi/mount-root", "mountPropagation": "Bidirectional"}
+      ]
+    }
+  ],
+  "volume": [{"name": "mount-root", "emptyDir": {}}]
+}
+```
+
+Only `mainContainer.env` and `mainContainer.volumeMounts` extend the first
+workload container. Put sidecars under `csiSidecar` even though they appear
+in the resulting Pod's init containers. Non-empty top-level `initContainers`,
+`containers`, `labels` and `annotations` are rejected. Every referenced volume
+must exist in the final Pod. If the Pod template or another injected runtime
+such as `csi` already supplies the shared volumes, omit `volume` or use `[]`.
+Bidirectional mount propagation requires a privileged container. Use only
+trusted client images and grant privileges according to the client's needs.
 
 The custom template remains independently injected when built-in services use
 AIO. A deployment reusing a plugin defines it once; a deployment supplying a
@@ -57,13 +94,14 @@ Container-name checks do not establish unique driver/socket ownership.
 
 ### Storage CLI
 
-The provider registers `customfuseplugin.csi.alibabacloud.com` and forwards the
+The provider registers `customfuseplugin.csi.openkruise.io` and forwards the
 publish request through the existing CSI client. It does not require `url`,
 `source`, or other object-storage-specific fields. PV and per-mount attributes
 continue to use the existing passthrough contract.
 
-The deployment supplies a compatible CSI Node service and exposes its socket to
-the caller at `/var/run/csi/sockets/customfuseplugin.csi.alibabacloud.com/csi.sock`.
+A matching CSI sidecar is planned but not included in this change. Deployments
+must supply a compatible CSI Node service and expose its socket to
+the caller at `/var/run/csi/sockets/customfuseplugin.csi.openkruise.io/csi.sock`.
 This does not introduce discovery of arbitrary driver names or socket layouts.
 An optional identity resolver validates without mutating the request and may
 supply the identity during Mount; no resolver is installed by default.
@@ -75,7 +113,8 @@ authorization metadata, consistently for E2B Claim/Clone and SandboxClaim.
 Only the annotation key returned by the existing build hook is considered.
 With no build hook, no authorization metadata is generated; with no merge hook,
 the existing generated value is retained. Hook failures propagate through the
-existing caller error paths.
+existing caller error paths. An empty generated value leaves explicit request
+authorization intact, including during Checkpoint restoration.
 
 Formats and precedence remain extension-owned. This proposal does not change
 checkpoint authorization inheritance or introduce authorization input limits.

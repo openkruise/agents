@@ -219,6 +219,7 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 		configurationDelta bool
 		podDelta           string
 		mounts             []agentsv1alpha1.CSIMountConfig
+		emptyGeneratedAuth bool
 		memory             bool
 		withRuntime        bool
 		disableProbes      bool
@@ -267,6 +268,7 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 		{name: "apply configuration differences only to the Sandbox CR", configurationDelta: true, podDelta: `{"spec":{"containers":[{"name":"injected","image":"runtime:v1"}]}}`},
 		{name: "Claim does not decode or apply Pod patches", configurationDelta: true, podDelta: `{"spec":{"containers":"invalid"}}`},
 		{name: "empty mount list does not inherit Checkpoint annotations", mounts: []agentsv1alpha1.CSIMountConfig{}},
+		{name: "empty generated authorization preserves explicit Claim authorization", mounts: requestedMounts, emptyGeneratedAuth: true},
 		{name: "use explicit dynamic mounts from the Claim", mounts: requestedMounts},
 		{name: "memory snapshot uses explicit dynamic mounts from the Claim", mounts: requestedMounts, memory: true},
 		{name: "template-armed external webhook copied to sandbox metadata", wantWebhookTrigger: true, mutate: func(_ *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, spec *agentsv1alpha1.SandboxSpec) {
@@ -363,6 +365,15 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 				tt.mutate(claim, cp, spec)
 			}
 			before := spec.DeepCopy()
+			if tt.emptyGeneratedAuth {
+				original := csiutils.BuildStorageAuthAnnotation
+				called := false
+				t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = original; assert.True(t, called) })
+				csiutils.BuildStorageAuthAnnotation = func(context.Context, client.Client, []agentsv1alpha1.CSIMountConfig) (string, string, error) {
+					called = true
+					return agentsv1alpha1.AnnotationStorageAuth, "", nil
+				}
+			}
 			box, err := control.buildCheckpointClaimSandbox(context.Background(), claim, cp, spec)
 			assert.Equal(t, before, spec, "creating replicas must not modify the shared restore configuration")
 			if tt.wantInvalid {

@@ -39,22 +39,23 @@ func TestBuildRequestStorageAuthAnnotation(t *testing.T) {
 	origBuild, origMerge := BuildStorageAuthAnnotation, MergeStorageAuthAnnotation
 	t.Cleanup(func() { BuildStorageAuthAnnotation, MergeStorageAuthAnnotation = origBuild, origMerge })
 	for _, tt := range []struct {
-		name           string
-		build, merge   bool
-		explicit, want string
-		mergeError     bool
+		name                      string
+		build, merge              bool
+		explicit, generated, want string
+		mergeError                bool
 	}{
-		{"community default", false, false, "explicit", "", false},
-		{"nil merge retains generated", true, false, "explicit", "generated", false},
-		{"no explicit retains generated", true, true, "", "generated", false},
-		{"request metadata is merged", true, true, "explicit", "merged", false},
-		{"merge failure propagates", true, true, "explicit", "", true},
+		{"community default", false, false, "explicit", "", "", false},
+		{"nil merge retains generated", true, false, "explicit", "generated", "generated", false},
+		{"no explicit retains generated", true, true, "", "generated", "generated", false},
+		{"request metadata is merged", true, true, "explicit", "generated", "merged", false},
+		{"merge failure propagates", true, true, "explicit", "generated", "", true},
+		{"empty generated skips merge", true, true, "explicit", "", "", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			BuildStorageAuthAnnotation, MergeStorageAuthAnnotation = nil, nil
 			if tt.build {
 				BuildStorageAuthAnnotation = func(context.Context, client.Client, []v1alpha1.CSIMountConfig) (string, string, error) {
-					return "auth", "generated", nil
+					return "auth", tt.generated, nil
 				}
 			}
 			if tt.merge {
@@ -1109,7 +1110,7 @@ func TestGenerateNodePublishVolumeRequest_Attributes(t *testing.T) {
 	}{
 		{
 			name:              "customfuse combines opaque PV and mount attributes",
-			driver:            "customfuseplugin.csi.alibabacloud.com",
+			driver:            "customfuseplugin.csi.openkruise.io",
 			pvAttributes:      map[string]string{"backend": "sshfs", "remote": "default-host:/data", "pv-only": "preserved"},
 			claimAttributes:   map[string]string{"remote": "tenant-host:/data", "custom-option": "value", "optional": ""},
 			wantVolumeContext: map[string]string{"backend": "sshfs", "remote": "tenant-host:/data", "pv-only": "preserved", "custom-option": "value", "optional": ""},
