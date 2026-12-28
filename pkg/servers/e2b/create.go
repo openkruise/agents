@@ -49,6 +49,8 @@ import (
 // request and stays well within time.Duration's int64 range (max ~292 years).
 const noServerTimeout = 100 * 365 * 24 * time.Hour
 
+const templateLookupErrorMessage = "Failed to check template"
+
 // mapInfraErrorToApiError converts an infra-layer error to an ApiError with the
 // appropriate HTTP status code based on managererrors.ErrorCode.
 func mapInfraErrorToApiError(err error) *web.ApiError {
@@ -74,7 +76,7 @@ func mapSandboxCreateError(err error) *web.ApiError {
 	case errors.Is(err, managererrors.ErrSourceNotFound):
 		return badRequest("Template or Checkpoint not found")
 	case errors.Is(err, managererrors.ErrTemplateLookup):
-		return &web.ApiError{Code: http.StatusInternalServerError, Message: "Failed to check template"}
+		return &web.ApiError{Code: http.StatusInternalServerError, Message: templateLookupErrorMessage}
 	case errors.Is(err, managererrors.ErrCheckpointLookup):
 		return &web.ApiError{Code: http.StatusInternalServerError, Message: "Failed to check checkpoint"}
 	case errors.Is(err, managererrors.ErrUnsupportedName):

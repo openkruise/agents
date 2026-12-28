@@ -456,10 +456,15 @@ func (i *Infra) templateInfoOf(ctx context.Context, tmpl *v1alpha1.SandboxSet) i
 		// A missing workload does not remove the pool from the catalog.
 		key := client.ObjectKey{Namespace: tmpl.Namespace, Name: ref.Name}
 		var version v1alpha1.SandboxTemplate
-		if err := i.Cache.GetClient().Get(ctx, key, &version); err != nil {
-			klog.FromContext(ctx).V(2).Info("template resources unavailable", "template", key, "err", err)
-		} else {
+		err := i.Cache.GetClient().Get(ctx, key, &version)
+		log := klog.FromContext(ctx)
+		switch {
+		case err == nil:
 			template = version.Spec.Template
+		case apierrors.IsNotFound(err):
+			log.V(2).Info("template resources unavailable", "template", key, "err", err)
+		default:
+			log.Error(err, "failed to read template resources", "template", key)
 		}
 	}
 	return infra.TemplateInfo{

@@ -210,6 +210,7 @@ type OpenKruiseCreateOptions struct {
 // CreateSandboxOptions describes one creation request. The backend resolves
 // Source within the caller's scope and keeps the selected version private.
 type CreateSandboxOptions struct {
+	// Group scopes source lookup in the selected backend.
 	Group  string
 	User   string
 	Source string

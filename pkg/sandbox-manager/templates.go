@@ -123,18 +123,13 @@ func (m *SandboxManager) GetTemplateBuild(ctx context.Context, opts infra.GetTem
 	return provider.GetTemplateBuild(ctx, opts)
 }
 
-// Template is the common catalog view of a pool or a selected Build.
-type Template = infra.TemplateInfo
-
 // TemplateFromBuild describes the selected version, which may differ from the latest Build.
-func TemplateFromBuild(build infra.TemplateBuild) Template {
-	return Template{
+func TemplateFromBuild(build infra.TemplateBuild) infra.TemplateInfo {
+	return infra.TemplateInfo{
 		Group: build.Group, Name: build.Name, Resources: build.Resources,
 		CreatedAt: build.CreatedAt, Terminating: build.Deleting,
 	}
 }
-
-type TemplateEntry = infra.TemplateEntry
 
 // ResolveTemplateBuild pins a Build ID or selects the latest-created Ready Build of a template name.
 // A nil result without an error lets the caller fall back to a legacy source.
@@ -149,7 +144,7 @@ func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, re
 }
 
 // ListTemplateCatalog includes groups that have not yet produced a Ready Build.
-func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace string) ([]TemplateEntry, error) {
+func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace string) ([]infra.TemplateEntry, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return nil, nil
@@ -160,7 +155,7 @@ func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace stri
 }
 
 // GetCatalogEntry summarizes the visible Builds of a template, including unready Builds.
-func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, namespace, name string) (*TemplateEntry, error) {
+func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, namespace, name string) (*infra.TemplateEntry, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return nil, nil

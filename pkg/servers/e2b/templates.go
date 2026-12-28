@@ -173,7 +173,7 @@ func (sc *Controller) GetTemplateV2(r *http.Request) (web.ApiResponse[models.Tem
 		return response, badRequest("template ID must not contain a tag")
 	}
 	namespace := sc.getGroupOfUser(user)
-	var entry *sandboxmanager.TemplateEntry
+	var entry *infra.TemplateEntry
 	if _, apiErr := templateName(name); apiErr == nil {
 		var err error
 		buildNamespace := sc.templateNamespace(user)
@@ -230,7 +230,7 @@ func (sc *Controller) GetTemplateAlias(r *http.Request) (web.ApiResponse[models.
 	if !exists {
 		exists, err = sc.manager.HasTemplate(r.Context(), infra.HasTemplateOptions{Namespace: sc.getGroupOfUser(user), Name: alias})
 		if err != nil {
-			return response, &web.ApiError{Code: http.StatusInternalServerError, Message: "Failed to check template"}
+			return response, &web.ApiError{Code: http.StatusInternalServerError, Message: templateLookupErrorMessage}
 		}
 	}
 	if !exists {
@@ -271,7 +271,7 @@ func (sc *Controller) DeleteTemplate(r *http.Request) (web.ApiResponse[struct{}]
 	})
 	if err != nil {
 		log.Error(err, "failed to check template existence", "templateID", templateID)
-		return response, &web.ApiError{Code: http.StatusInternalServerError, Message: "Failed to check template"}
+		return response, &web.ApiError{Code: http.StatusInternalServerError, Message: templateLookupErrorMessage}
 	}
 	if isSandboxSetTemplate {
 		return response, &web.ApiError{Code: http.StatusUnauthorized, Message: "Deleting SandboxSet-backed templates through the E2B API is not supported"}
@@ -294,7 +294,7 @@ func (sc *Controller) DeleteTemplate(r *http.Request) (web.ApiResponse[struct{}]
 
 // A shared pool advertises one build and no spawn accounting. V1 exposes
 // deletion directly, while V2 uses the SDK's waiting status.
-func legacyTemplateInfo(tmpl sandboxmanager.Template, v2 bool) *models.TemplateInfo {
+func legacyTemplateInfo(tmpl infra.TemplateInfo, v2 bool) *models.TemplateInfo {
 	info := newTemplateInfo(tmpl)
 	info.BuildID = tmpl.Name
 	info.Public = true
@@ -351,7 +351,7 @@ func catalogTemplateInfo(build infra.TemplateBuild, count int) *models.TemplateI
 
 // E2B reports one size per template. Resolve each unit independently before
 // summing, then round once and apply the bounds of the response fields.
-func newTemplateInfo(tmpl sandboxmanager.Template) *models.TemplateInfo {
+func newTemplateInfo(tmpl infra.TemplateInfo) *models.TemplateInfo {
 	var cpuMilli, memoryBytes, diskBytes int64
 	for _, unit := range tmpl.Resources {
 		cpuMilli = addTemplateAmount(cpuMilli, unit.Limits.CPUMilli, unit.Requests.CPUMilli)

@@ -58,13 +58,13 @@ func TestCatalogBuildList(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, other)
 
-	resolved, err := i.resolveTemplateBuild(t.Context(), v.Namespace, "app")
+	resolved, err := i.resolveBuildRef(t.Context(), v.Namespace, "app")
 	require.NoError(t, err)
 	assert.Equal(t, &buildRef{
 		Group: v.Namespace, Name: "app", BuildID: v.Name, UID: string(v.UID), CheckpointID: "checkpoint-id",
 	}, resolved)
 	for _, name := range []string{"missing", ""} {
-		missing, err := i.resolveTemplateBuild(t.Context(), v.Namespace, name)
+		missing, err := i.resolveBuildRef(t.Context(), v.Namespace, name)
 		require.NoError(t, err)
 		assert.Nil(t, missing, "an empty source must not select a Build")
 	}
@@ -190,7 +190,7 @@ func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	_, err = i.ResolveTemplateBuild(t.Context(), v.Namespace, v.Name)
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	_, err = i.resolveTemplateBuild(t.Context(), v.Namespace, "app")
+	_, err = i.resolveBuildRef(t.Context(), v.Namespace, "app")
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
 	assert.NotNil(t, v.DeletionTimestamp)

@@ -44,7 +44,7 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 	// Admins see system Builds but may also use ordinary sources across groups.
 	templateBuildGroup := cmp.Or(request.Group, i.systemNamespace)
 	lookupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	templateBuild, err := i.resolveTemplateBuild(lookupCtx, templateBuildGroup, request.Source)
+	templateBuild, err := i.resolveBuildRef(lookupCtx, templateBuildGroup, request.Source)
 	cancel()
 	if err != nil {
 		return nil, err
@@ -59,7 +59,7 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 			opts.Source = templateBuild.CheckpointID
 		}
 	} else {
-		restore, err = i.resolveOrdinarySource(ctx, request.Group, request.Source)
+		restore, err = i.resolvePoolOrSnapshotSource(ctx, request.Group, request.Source)
 		if err != nil {
 			return nil, err
 		}
@@ -74,16 +74,17 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 		if opts.OpenKruise.InplaceUpdate != nil {
 			return nil, managererrors.ErrUnsupportedInplaceUpdate
 		}
-		sandbox, attempts, err := i.cloneSandbox(ctx, opts)
-		recordSandboxCreations(attempts.CreationResults)
-		err = finishCreation(ctx, opts, sandbox, err, "clone")
 		trace.SpanFromContext(ctx).SetName(tracing.SpanManagerCloneSandbox)
+		sandbox, metrics, err := i.cloneSandbox(ctx, opts)
+		// Failed deliveries can still have created instances to record.
+		recordSandboxCreations(metrics.CreationResults)
+		err = finishCreation(ctx, opts, sandbox, err, "clone")
 		if err != nil {
 			sandboxCloneTotal.WithLabelValues(opts.Group, "failure").Inc()
 			return nil, err
 		}
 		sandboxCloneTotal.WithLabelValues(sandbox.GetGroup(), "success").Inc()
-		sandboxCloneDuration.WithLabelValues(sandbox.GetGroup()).Observe(attempts.Total.Seconds())
+		sandboxCloneDuration.WithLabelValues(sandbox.GetGroup()).Observe(metrics.Total.Seconds())
 		return sandbox, nil
 	}
 
@@ -92,7 +93,9 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 	}
 	trace.SpanFromContext(ctx).SetName(tracing.SpanManagerClaimSandbox)
 	if opts.build == nil {
-		// An ordinary template can disappear between source resolution and claim.
+		// Report a missing or unreadable pool before delivery. The warm claim
+		// path only uses its pool lookup to order candidates and can still
+		// claim cached stock when that lookup fails.
 		found, err := i.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: opts.Group, Name: opts.Source})
 		if err != nil {
 			incClaimRequestResult(opts.Group, "failure")
@@ -103,16 +106,16 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", opts.Source)
 		}
 	}
-	sandbox, attempts, err := i.claimSandbox(ctx, opts)
-	recordSandboxCreations(attempts.CreationResults)
-	sandboxmetrics.RecordSandboxClaims(attempts.ClaimResults, sandboxClaimTotal, sandboxClaimDuration)
+	sandbox, metrics, err := i.claimSandbox(ctx, opts)
+	recordSandboxCreations(metrics.CreationResults)
+	sandboxmetrics.RecordSandboxClaims(metrics.ClaimResults, sandboxClaimTotal, sandboxClaimDuration)
 	err = finishCreation(ctx, opts, sandbox, err, "claim")
 	if err != nil {
 		incClaimRequestResult(opts.Group, "failure")
 		return nil, err
 	}
 	incClaimRequestResult(sandbox.GetGroup(), "success")
-	sandboxClaimRetries.WithLabelValues(sandbox.GetGroup()).Observe(float64(attempts.Retries))
+	sandboxClaimRetries.WithLabelValues(sandbox.GetGroup()).Observe(float64(metrics.Retries))
 	return sandbox, nil
 }
 
@@ -126,14 +129,12 @@ func finishCreation(ctx context.Context, opts createOptions, sandbox *Sandbox, e
 	return managererrors.WrapError(managererrors.ErrorInternal, err, "failed to %s sandbox: %v", operation, err)
 }
 
-// resolveOrdinarySource reports whether the first visible match is a snapshot.
+// resolvePoolOrSnapshotSource reports whether the first visible match is a snapshot.
 // A failed probe cannot hide a successful match from the other cache.
-func (i *Infra) resolveOrdinarySource(ctx context.Context, group, source string) (bool, error) {
-	lookupCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+func (i *Infra) resolvePoolOrSnapshotSource(ctx context.Context, group, source string) (bool, error) {
 	// Allow the final probe after the caches' five-second visibility window.
-	timer := time.NewTimer(6 * time.Second)
-	defer timer.Stop()
+	lookupCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
 	type result struct {
 		snapshot bool
 		found    bool
@@ -155,6 +156,10 @@ func (i *Infra) resolveOrdinarySource(ctx context.Context, group, source string)
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
+			// A probe canceled by our deadline is not a cache read failure.
+			if lookupCtx.Err() != nil {
+				return false, cmp.Or[error](ctx.Err(), failure, managererrors.ErrSourceNotFound)
+			}
 			if r.err == nil && r.found {
 				return r.snapshot, nil
 			}
@@ -168,9 +173,7 @@ func (i *Infra) resolveOrdinarySource(ctx context.Context, group, source string)
 					failure = fmt.Errorf("%w: %w", kind, r.err)
 				}
 			}
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-timer.C:
+		case <-lookupCtx.Done():
 			return false, cmp.Or[error](ctx.Err(), failure, managererrors.ErrSourceNotFound)
 		}
 	}

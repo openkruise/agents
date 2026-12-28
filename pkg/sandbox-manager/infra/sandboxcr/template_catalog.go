@@ -89,18 +89,23 @@ func (i *Infra) ListTemplateCatalog(ctx context.Context, namespace, name string)
 		key := [2]string{build.Group, build.Name}
 		index, ok := groups[key]
 		if !ok {
-			index = len(entries)
-			groups[key] = index
-			entries = append(entries, infra.TemplateEntry{})
+			groups[key] = len(entries)
+			entries = append(entries, infra.TemplateEntry{
+				Build:       build,
+				LatestBuild: build,
+				CreatedAt:   build.CreatedAt,
+				BuildCount:  1,
+			})
+			continue
 		}
 		entry := &entries[index]
-		if entry.BuildCount == 0 || catalogBuildPreferred(build, entry.Build) {
+		if catalogBuildPreferred(build, entry.Build) {
 			entry.Build = build
 		}
-		if entry.BuildCount == 0 || newerTemplateBuild(build.CreatedAt, build.BuildID, entry.LatestBuild.CreatedAt, entry.LatestBuild.BuildID) {
+		if newerTemplateBuild(build.CreatedAt, build.BuildID, entry.LatestBuild.CreatedAt, entry.LatestBuild.BuildID) {
 			entry.LatestBuild = build
 		}
-		if entry.BuildCount == 0 || build.CreatedAt.Before(entry.CreatedAt) {
+		if build.CreatedAt.Before(entry.CreatedAt) {
 			entry.CreatedAt = build.CreatedAt
 		}
 		entry.BuildCount++
@@ -157,7 +162,7 @@ func (i *Infra) ResolveTemplateBuild(ctx context.Context, namespace, source stri
 	return &build, nil
 }
 
-func (i *Infra) resolveTemplateBuild(ctx context.Context, namespace, source string) (*buildRef, error) {
+func (i *Infra) resolveBuildRef(ctx context.Context, namespace, source string) (*buildRef, error) {
 	version, err := i.selectReadyTemplateBuild(ctx, namespace, source)
 	if err != nil || version == nil {
 		return nil, err
@@ -183,6 +188,7 @@ func (i *Infra) selectReadyTemplateBuild(ctx context.Context, namespace, source 
 		case err != nil && !apierrors.IsNotFound(err):
 			return nil, templateError(err, "get template build %s", source)
 		}
+		// With no exact Build match, the source can still be a template name.
 	}
 	versions, err := i.listTemplateBuilds(ctx, namespace, source)
 	if err != nil || len(versions) == 0 {
@@ -201,6 +207,8 @@ func (i *Infra) selectReadyTemplateBuild(ctx context.Context, namespace, source 
 	if selected == nil {
 		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build", source)
 	}
+	// A detail lookup also uses this selection. Report an observed change
+	// to the selected Build instead of returning its stale catalog entry.
 	build := buildRefFromVersion(selected)
 	return getPinnedReadyVersion(ctx, i.Cache.GetClient(), &build)
 }

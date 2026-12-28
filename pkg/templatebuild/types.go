@@ -20,6 +20,7 @@ package templatebuild
 import (
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -29,7 +30,7 @@ const IDPrefix = "st-"
 // IDSuffixLength is the length of the random portion of a Build ID.
 const IDSuffixLength = 20
 
-var idPattern = regexp.MustCompile("^" + IDPrefix + "[a-z0-9]{20}$")
+var idPattern = regexp.MustCompile("^" + IDPrefix + "[a-z0-9]{" + strconv.Itoa(IDSuffixLength) + "}$")
 
 // ValidID reports whether the value has the generated Build ID format.
 func ValidID(value string) bool {
