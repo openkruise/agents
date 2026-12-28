@@ -28,7 +28,7 @@ import (
 // rules through placeholders. Only metadata is ever returned.
 const (
 	// SecretPlaceholderFormat resolves a secret by its canonical name.
-	SecretPlaceholderFormat = "${e2b.secrets.%s}"
+	SecretPlaceholderFormat = "${e2b.secrets.%s}" // #nosec G101 -- placeholder format, not a credential
 	// RandomizedPlaceholderFormat resolves a secret only through the random
 	// part generated at creation. Treat the placeholder like a credential.
 	RandomizedPlaceholderFormat = "${e2b.secrets.v2.%s}"

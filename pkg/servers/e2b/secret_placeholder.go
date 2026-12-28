@@ -35,7 +35,7 @@ const (
 	placeholderNamespacePrefix = "${e2b."
 	// secretPlaceholderStart and identityPlaceholderStart open the placeholders
 	// E2B parses.
-	secretPlaceholderStart   = "${e2b.secrets."
+	secretPlaceholderStart   = "${e2b.secrets." // #nosec G101 -- placeholder start, not a credential
 	identityPlaceholderStart = "${e2b.identity.tokens."
 	// randomizedPlaceholderNamespace is the part of a name that selects the
 	// randomized form; the name after it is the random part.

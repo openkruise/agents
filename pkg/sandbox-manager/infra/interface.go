@@ -237,7 +237,7 @@ type SandboxNetworkConfig struct {
 	Team string
 }
 
-const SecretPlaceholderPrefix = "${e2b.secrets."
+const SecretPlaceholderPrefix = "${e2b.secrets." // #nosec G101 -- placeholder prefix, not a credential
 
 func HasSecretPlaceholders(rules map[string]map[string]string) bool {
 	for _, headers := range rules {
