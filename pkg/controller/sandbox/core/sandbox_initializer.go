@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
@@ -51,8 +52,62 @@ type defaultSandboxInitializer struct {
 	tlsBundle *utilruntime.TLSBundle
 }
 
+// startInit sends only /init to the Pod returned by the ownership patch.
+// Keep the request independent of the receiver writes on the reconcile thread.
+func (s *reclaimState) startInit(ctx context.Context, box *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
+	d := s.control.initializer
+	if d == nil || d.client == nil || d.apiReader == nil {
+		return
+	}
+	snapshot := &agentsv1alpha1.Sandbox{ObjectMeta: *box.ObjectMeta.DeepCopy()}
+	snapshot.Status.PodInfo = podInfoFor(pod)
+	opts, err := utilruntime.TransportOptionsFor(snapshot, d.tlsBundle)
+	if err != nil {
+		// The serial initializer reports transport errors after binding.
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	s.initDone, s.cancelInit, s.rtOpts = done, cancel, opts
+	go func() {
+		done <- reinitRuntime(ctx, snapshot, false, opts...)
+		close(done)
+	}()
+}
+
+// CancelReclaimInit joins an unfinished handshake on every reconcile exit,
+// including a failed template patch, a lost binding write or cancellation.
+func (args EnsureFuncArgs) CancelReclaimInit(ctx context.Context) {
+	if s := args.reclaim; s != nil && s.cancelInit != nil {
+		s.cancelInit()
+		if err := <-s.initDone; err != nil && !errors.Is(err, context.Canceled) {
+			logf.FromContext(ctx).Error(err, "Discarding /init after interrupted Reclaim", "sandbox", klog.KObj(args.Box))
+		}
+	}
+}
+
+func (args EnsureFuncArgs) initializeRuntime(ctx context.Context, initializer SandboxInitializer) (bool, error) {
+	s := args.reclaim
+	if s == nil || s.initDone == nil {
+		return initializeRuntimeUnlessTerminal(ctx, initializer, args.Box, args.NewStatus)
+	}
+	// Only the handshake ran early. Use the saved binding for credentials and
+	// mounts, and publish the ordinary initialization result exactly once.
+	d := s.control.initializer
+	err := <-s.initDone
+	if err == nil {
+		bound := &agentsv1alpha1.Sandbox{ObjectMeta: args.Box.ObjectMeta, Status: *args.NewStatus}
+		err = restoreRuntime(ctx, args.Box, bound, d.client, d.apiReader, d.storageRegistry, s.rtOpts...)
+	}
+	return false, d.recordResult(ctx, args.Box, args.NewStatus, err)
+}
+
 func (d *defaultSandboxInitializer) Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) error {
 	err := d.doInitialize(ctx, box, newStatus)
+	return d.recordResult(ctx, box, newStatus, err)
+}
+
+func (d *defaultSandboxInitializer) recordResult(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus, err error) error {
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "post-resume/upgrade initialization failed", "sandbox", klog.KObj(box))
 		d.recorder.Event(box, corev1.EventTypeWarning, string(agentsv1alpha1.RuntimeInitialized),
@@ -142,7 +197,8 @@ func initializeRuntimeUnlessTerminal(ctx context.Context, initializer SandboxIni
 // Initialize performs post-recreation initialization for a sandbox.
 // It sequentially executes:
 //  1. Re-init runtime (if initRuntimeRequest annotation is set)
-//  2. Re-mount CSI storage concurrently (if CSI mount annotations are set)
+//  2. Re-issue and propagate the security token if requested
+//  3. Re-mount CSI storage concurrently (if CSI mount annotations are set)
 //
 // This is the unified initialization logic for all sandboxes after resume or recreate upgrade.
 // Both E2B and SandboxClaim paths rely on this to re-initialize runtime and CSI mounts.
@@ -159,8 +215,6 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 	if client == nil || apiReader == nil {
 		return nil
 	}
-	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
-
 	// build a lightweight sandbox object with the latest status for runtime operations
 	sbxForInit := &agentsv1alpha1.Sandbox{
 		ObjectMeta: box.ObjectMeta,
@@ -175,22 +229,26 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
 	}
 
-	// Re-init runtime
-	// TODO: check whether agent-runtime is available in sandbox, if not, we should just return and skip the initialization
-	if err := reinitRuntime(ctx, logger, box, sbxForInit, rtOpts...); err != nil {
+	if err := reinitRuntime(ctx, sbxForInit, !reclaimInitPending(box), rtOpts...); err != nil {
 		return err
 	}
+	return restoreRuntime(ctx, box, sbxForInit, client, apiReader, storageRegistry, rtOpts...)
+}
+
+func restoreRuntime(ctx context.Context, box, sbxForInit *agentsv1alpha1.Sandbox, client client.Client, apiReader client.Reader,
+	storageRegistry storages.VolumeMountProviderRegistry, rtOpts ...utilruntime.Option) error {
+	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(sbxForInit))
 
 	// Re-issue and propagate the security token before re-mounting CSI storage.
 	// Ordering mirrors the claim flow (InitRuntime -> SecurityToken -> CSIMount):
 	// the freshly recreated runtime holds no token, so the credential must be
 	// delivered before agent-identity CSI mounts below rely on it.
-	if err := reinitSecurityToken(ctx, client, sbxForInit, rtOpts...); err != nil {
+	if err := reinitSecurityToken(ctx, client, box, sbxForInit, rtOpts...); err != nil {
 		return err
 	}
 
 	// Re-mount CSI storage (concurrent)
-	csiMountConfigRequests, err := utilruntime.GetCsiMountExtensionRequest(box)
+	csiMountConfigRequests, err := utilruntime.GetCsiMountExtensionRequest(sbxForInit)
 	if err != nil {
 		logger.Error(err, "failed to get csi mount request")
 		return fmt.Errorf("failed to get csi mount request: %w", err)
@@ -230,7 +288,8 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 // rtOpts is forwarded to InitRuntime so a TLS-capable sandbox performs the
 // /init handshake against the agent-runtime HTTPS endpoint; empty rtOpts keeps
 // the legacy plaintext transport.
-func reinitRuntime(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.Sandbox, sbxForInit *agentsv1alpha1.Sandbox, rtOpts ...utilruntime.Option) error {
+func reinitRuntime(ctx context.Context, box *agentsv1alpha1.Sandbox, reInit bool, rtOpts ...utilruntime.Option) error {
+	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
 	logger.Info("start to decode init runtime request...")
 	initRuntimeOpts, err := utilruntime.GetInitRuntimeRequest(box)
 	if err != nil {
@@ -239,12 +298,11 @@ func reinitRuntime(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.
 	}
 	if initRuntimeOpts != nil {
 		initRuntimeOpts.SkipRefresh = true
-		// Resume/recreate restores the same token the annotation records, so a
-		// 401 means envd already holds it (e.g. older envd builds reject any
-		// re-init): the desired end state is already reached.
-		initRuntimeOpts.ReInit = true
+		// Ordinary resume restores the same token. A transferred Pod can
+		// still hold an older request, so a 401 cannot confirm this init.
+		initRuntimeOpts.ReInit = reInit
 		logger.Info("will re-init runtime after resume")
-		if _, err = utilruntime.InitRuntime(ctx, sbxForInit, *initRuntimeOpts, nil, rtOpts...); err != nil {
+		if _, err = utilruntime.InitRuntime(ctx, box, *initRuntimeOpts, nil, rtOpts...); err != nil {
 			logger.Error(err, "failed to perform ReInit after resume")
 			return err
 		}
@@ -253,22 +311,22 @@ func reinitRuntime(ctx context.Context, logger klog.Logger, box *agentsv1alpha1.
 	return nil
 }
 
-// reinitSecurityToken re-issues and propagates the sandbox security token during
-// post-resume/recreate initialization: a recreated runtime sidecar starts without the
-// token file, and a long hibernation may have expired it. It runs before any CSI
-// re-mount so agent-identity mounts observe a valid credential.
-//
-// It checks IsIDTokenRequested and then delegates to identity.ProcessSandboxToken, so
-// all three call sites share the same gating and lifecycle. sbxForInit carries the
-// fresh runtime status but the original ObjectMeta; rtOpts supplies the transport.
-func reinitSecurityToken(ctx context.Context, c client.Client, sbxForInit *agentsv1alpha1.Sandbox,
+// reinitSecurityToken refreshes missing or expired credentials before CSI mounts.
+// Use the current Pod binding for delivery and the original Sandbox for version checks.
+func reinitSecurityToken(ctx context.Context, c client.Client, box, sbxForInit *agentsv1alpha1.Sandbox,
 	rtOpts ...utilruntime.Option) error {
 	if !identity.IsIDTokenRequested(sbxForInit) {
 		return nil
 	}
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(sbxForInit))
-	if _, err := identity.ProcessSandboxToken(ctx, c, sbxForInit, rtOpts...); err != nil {
+	versioned := ReclaimInitNeedsVersion(box)
+	if _, err := identity.ProcessSandboxTokenWithVersionCheck(ctx, c, sbxForInit, versioned, rtOpts...); err != nil {
 		return fmt.Errorf("failed to reinitialize security token after resume: %w", err)
+	}
+	if versioned {
+		// The next status write also needs this version if a CSI mount fails.
+		box.ResourceVersion = sbxForInit.ResourceVersion
+		ResourceVersionExpectations.Expect(box)
 	}
 	logger.Info("security token re-issued after resume or upgrade")
 	return nil

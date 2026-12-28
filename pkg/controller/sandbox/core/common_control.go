@@ -121,6 +121,7 @@ func NewCommonControl(args SandboxControlArgs) SandboxControl {
 			defaultSyncStatusFromPod(pod, newStatus, syncReadyCondition, classifyStartupFailure)
 		},
 	}
+	control.reclaimControl.initializer = initializer
 	control.upgradeControl = NewUpgradeControl(args.Client, args.CheckpointControl, args.PodControl, args.Recorder, lifecycleHookFunc, initializer, control.syncStatusFromPod, control.handleResume, control.inplaceUpdateControl)
 	return control
 }
@@ -203,7 +204,7 @@ func (r *commonControl) EnsureSandboxUpdated(ctx context.Context, args EnsureFun
 		// Trace the initialization so its latency is observable in Jaeger;
 		// the writes it performs are tracked by the write-tracking client.
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerAgentRuntimeInit)
-		stopped, err := initializeRuntimeUnlessTerminal(ctx, r.initializer, box, newStatus)
+		stopped, err := args.initializeRuntime(ctx, r.initializer)
 		tracing.EndSpan(ctx, span, err)
 		if err != nil {
 			return 0, err
@@ -352,7 +353,10 @@ func (r *commonControl) EnsureSandboxResumed(ctx context.Context, args EnsureFun
 	if err := r.handleResume(ctx, args); err != nil {
 		return err
 	}
-	pod, _, newStatus := args.Pod, args.Box, args.NewStatus
+	if args.freshTransfer() && reclaimConfirmed(args.NewStatus) {
+		args.Pod = args.reclaim.pod
+	}
+	pod, newStatus := args.Pod, args.NewStatus
 	resumedCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 	if pod != nil && resumedCond != nil && resumedCond.Status == metav1.ConditionTrue {
 		newStatus.Phase = agentsv1alpha1.SandboxRunning

@@ -62,7 +62,8 @@ func ShouldExtendTimeout(current, requested Options) bool {
 	if currentEndAt.IsZero() || requestedEndAt.IsZero() {
 		return false
 	}
-	return requestedEndAt.After(currentEndAt)
+	// A sub-second extension cannot advance the persisted metav1.Time.
+	return NormalizeTime(requestedEndAt).After(NormalizeTime(currentEndAt))
 }
 
 // NormalizeTime converts timeout values to the precision Kubernetes persists and

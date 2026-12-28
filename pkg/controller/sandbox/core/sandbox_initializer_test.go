@@ -479,9 +479,10 @@ func TestInitialize_InitTransportDispatch(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		initStatus  int
-		expectError string
+		name           string
+		initStatus     int
+		adoptedUpgrade agentsv1alpha1.SandboxUpgradePolicyType
+		expectError    string
 	}{
 		{
 			name:       "init routed to rtOpts endpoint",
@@ -492,6 +493,17 @@ func TestInitialize_InitTransportDispatch(t *testing.T) {
 			// endpoint is classified as "already initialized".
 			name:       "init 401 treated as success on re-init",
 			initStatus: http.StatusUnauthorized,
+		},
+		{
+			name:           "in-place upgrade still initializes the transferred Pod",
+			initStatus:     http.StatusUnauthorized,
+			adoptedUpgrade: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate,
+			expectError:    "returned status 401",
+		},
+		{
+			name:           "replacement upgrade keeps ordinary re-init behavior",
+			initStatus:     http.StatusUnauthorized,
+			adoptedUpgrade: agentsv1alpha1.SandboxUpgradePolicyRecreate,
 		},
 		{
 			name:        "init server error propagates",
@@ -538,6 +550,12 @@ func TestInitialize_InitTransportDispatch(t *testing.T) {
 			box := newBox("test-sandbox-init-dispatch")
 			box.Annotations[agentsv1alpha1.AnnotationRuntimeURL] = legacySvr.URL
 			box.Status.PodInfo.PodIP = podIP
+			if tt.adoptedUpgrade != "" {
+				box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: tt.adoptedUpgrade}
+				box.Status.Phase = agentsv1alpha1.SandboxUpgrading
+				setReclaimResumeCondition(&box.Status, agentsv1alpha1.SandboxResumeReasonReclaimAdopt, "")
+				markResumeSucceeded(box, &box.Status)
+			}
 
 			fc := fake.NewClientBuilder().WithScheme(scheme).Build()
 			err = Initialize(t.Context(), box, &box.Status, fc, fc, storages.NewStorageProvider(),

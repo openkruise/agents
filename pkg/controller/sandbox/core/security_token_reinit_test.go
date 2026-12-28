@@ -138,7 +138,7 @@ func TestReinitSecurityToken(t *testing.T) {
 			sch := newReinitScheme(t)
 			c := fakeclient.NewClientBuilder().WithScheme(sch).WithObjects(box.DeepCopy()).Build()
 
-			err := reinitSecurityToken(context.Background(), c, sbxForInit)
+			err := reinitSecurityToken(context.Background(), c, box, sbxForInit)
 
 			if tt.expectError != "" {
 				require.Error(t, err)

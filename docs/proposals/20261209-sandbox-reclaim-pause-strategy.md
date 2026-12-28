@@ -85,16 +85,19 @@ flowchart TD
     D -->|Initial lock conflict with another candidate and attempts left| C
     D -->|Lock retries exhausted, next reconcile| B
     B -->|Transferred| F[Refresh receiver template and persist binding]
-    D --> F
-    F --> I[Clean up donor and check Pod readiness]
-    I -->|Ready| K[Persist Resumed and increment reclaimCount]
-    K --> G[Initialize and restore mounts]
+    D -->|First transfer and immediately resumable| N[Start eligible /init alongside template refresh]
+    N --> K
+    D -->|Otherwise| F
+    F --> I[Check the bound Pod]
+    I -->|Ready| K[Save binding, confirm resume and increment reclaimCount]
+    K --> M[Retire donor, clear marker and finish initialization]
+    M --> H
     I -->|Awaiting readiness| L[Wait for a Pod event]
     L --> I
     I -->|Binding changed or incompatible Pod| J[Persist cold fallback and remove the adopted Pod]
     J --> E
-    E --> G
-    G --> H[Run PostResume and publish readiness]
+    E --> G[Initialize and restore mounts]
+    G --> H[Run PostResume and any pending installer before Ready]
 ```
 
 A direct wake can complete in one reconcile using the API server's write responses.
@@ -104,13 +107,23 @@ A direct wake can complete in one reconcile using the API server's write respons
 2. Lock the donor with the receiver UID and record its name in
    `agents.kruise.io/reclaim-donor-of`. Transfer Pod ownership, identity labels,
    access settings and template hash in one metadata patch. Keep the Pod spec intact.
-3. Update the receiver template and immutable hash. Save `status.updateRevision`
-   and `status.podInfo` together before deleting the locked donor with orphan
-   propagation and UID/version preconditions. Clear the transfer marker.
-4. Check the bound Pod against the receiver's PVCs and probes before confirming
-   resume. An incompatible Pod triggers cold fallback. When the Pod is Ready,
-   set `Resumed=True` and increment `status.reclaimCount` once in a version-checked
-   write. A conflict leaves the receiver in `Resuming`. Cold starts never count.
+3. Check the transferred Pod against the target template, PVCs, probes and
+   init containers. On a first transfer with an immediately resumable Pod,
+   start the runtime handshake using its actual address and a snapshot of the
+   receiver metadata. Approval, PostResume, installer and cleanup hooks keep
+   initialization serialized. Token issuance and CSI mounts always wait.
+4. In order, refresh the receiver template and immutable hash if needed, then
+   save the binding. An immediately resumable first transfer, including a
+   revision change, records `Running`, `Resumed=True` and one `reclaimCount`
+   increment in the same version-checked status write. Keep Ready false.
+   Waiting and recovery paths persist `Resuming` first. Cold fallback never
+   increments the count.
+5. After saving the binding, delete the locked donor with orphan propagation
+   and UID/version preconditions. Clear the marker and, on success, the pause
+   finalizer in one patch. Join the handshake before issuing credentials or
+   restoring mounts. On this path and its retries, check the Sandbox version
+   when recording token expiration and use the returned version for Ready.
+   Publish Ready only after all required work succeeds.
 
 On initial selection, only a donor lock conflict (HTTP 409) triggers an immediate
 retry. Try up to three distinct donors from the same pool snapshot, updating
@@ -120,14 +133,22 @@ conflict, return the last conflict and keep the marker for normal recovery.
 If the bound Pod loses readiness, keep the binding and wait for a Pod event.
 Resume on the same Pod when it becomes Ready.
 
-Both paths then initialize the runtime, wait for required approval, issue
+Both paths wait for required approval, initialize the runtime, issue
 credentials, restore mounts from `e2b.agents.kruise.io/csi-volume-config` and run
-PostResume before publishing Ready. Idle time in the pool does not count
-toward auto-pause.
+PostResume before publishing Ready. A transferred Pod may hold an older token.
+An HTTP 401 from `/init` therefore leaves it unready. If an installer patch is
+pending on the transferred Pod, finish initialization and PostResume before
+starting the installer. Keep Ready false through PostUpgrade. The original
+resume request waits for Ready or a terminal installer failure. Idle time
+in the pool does not count toward auto-pause.
 
 ### Recovery
 
 A failed write, new generation, pause or deletion interrupts inline progress.
+Cancel and join any outstanding handshake before leaving the reconcile. The
+runtime may already have accepted the request. Recovery rechecks ownership
+and binding before retrying initialization on the same Pod. A transferred Pod
+is never returned to inventory, even if the binding write failed.
 Retries wait for cached receiver and Pod versions to catch up and resolve saved
 identities before selecting again. API errors and cancellation propagate.
 
@@ -141,6 +162,7 @@ identities before selecting again. API errors and cancellation propagate.
 | A name resolves to a different UID | Leave the replacement untouched. |
 | Receiver pauses again or starts deleting | Release the donor lock or delete the transferred Pod before completing cancellation. Keep the marker until cleanup finishes. |
 | Malformed marker | Emit a warning and discard the marker. |
+| Resume confirmed but marker still present | Retry donor deletion and marker cleanup without incrementing the count again. Leave any foreign replacement Pod untouched. A new pause or deletion runs its usual lifecycle. |
 
 The donor rechecks a matching lock after one minute because receiver events
 do not enqueue it. If the receiver disappears or moves on, verify the Pod's

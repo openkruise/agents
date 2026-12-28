@@ -656,7 +656,9 @@ func TestReclaimDonorEligibility(t *testing.T) {
 			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
 			receiver.Status = *args.NewStatus
 			require.NoError(t, cli.Status().Update(ctx, receiver))
-			require.True(t, args.AdvanceReclaim(receiver))
+			advance, err := args.AdvanceReclaim(ctx, receiver)
+			require.NoError(t, err)
+			require.True(t, advance)
 			require.NoError(t, control.EnsureSandboxResumed(ctx, args))
 			if injected {
 				require.EqualValues(t, 1, args.NewStatus.ReclaimCount)

@@ -22,7 +22,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -40,6 +42,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -61,6 +64,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/revision"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
@@ -72,6 +76,7 @@ import (
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 	testutils "github.com/openkruise/agents/test/utils"
 )
@@ -1055,6 +1060,43 @@ func TestReconcile_ColdStartPodNameConflict(t *testing.T) {
 			require.EqualValues(t, "occupied", pod.UID)
 		})
 	}
+
+	t.Run("external Pod policies respect Sandbox ownership", func(t *testing.T) {
+		accept, ignore := acceptExternalSandboxPod, ignoreSandboxPodCompletion
+		t.Cleanup(func() { acceptExternalSandboxPod, ignoreSandboxPodCompletion = accept, ignore })
+		acceptExternalSandboxPod = func(*agentsv1alpha1.Sandbox, *corev1.Pod) bool { return true }
+		ignoreSandboxPodCompletion = func(*corev1.Pod) bool { return true }
+
+		box := reclaimTestSandbox("cold-start")
+		box.Spec.Template = reclaimTestTemplate()
+		pod := reclaimTestPod(recipient, box.Name)
+		pod.Status.Phase = corev1.PodFailed
+		r := newReclaimReconciler(t, box, interceptor.Funcs{}, pod)
+		args := core.EnsureFuncArgs{Box: box}
+		_, _, err := r.resolveSandboxPod(t.Context(), &args)
+		require.NoError(t, err)
+		require.Nil(t, args.Pod, "another Sandbox owns the Pod")
+
+		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+		pod.OwnerReferences = nil
+		require.NoError(t, r.Update(t.Context(), pod))
+		args = core.EnsureFuncArgs{Box: box, NewStatus: box.Status.DeepCopy()}
+		_, blocked, err := r.resolveSandboxPod(t.Context(), &args)
+		require.NoError(t, err)
+		require.Nil(t, blocked)
+		require.NotNil(t, args.Pod)
+		require.Equal(t, pod.UID, args.Pod.UID)
+		status, _ := r.calculateStatus(t.Context(), args)
+		require.Equal(t, agentsv1alpha1.SandboxPending, status.Phase)
+		status.Phase = agentsv1alpha1.SandboxRunning
+		status, _ = r.calculateStatus(t.Context(), args)
+		require.Equal(t, agentsv1alpha1.SandboxRunning, status.Phase)
+
+		args.Pod = reclaimTestPod(box, box.Name)
+		args.Pod.Status.Phase = corev1.PodFailed
+		status, _ = r.calculateStatus(t.Context(), args)
+		require.Equal(t, agentsv1alpha1.SandboxFailed, status.Phase)
+	})
 }
 
 func TestReconcile_ReclaimDonorLock(t *testing.T) {
@@ -1164,6 +1206,8 @@ func TestReclaimTerminationDeletesTransferredPodBeforeStatusWrite(t *testing.T) 
 
 	_, err = reconciler.Reconcile(t.Context(), req)
 	require.ErrorIs(t, err, deleteErr)
+	recorder := reconciler.recorder.(*record.FakeRecorder)
+	assertNoSandboxRecorderEvent(t, recorder)
 	var retained agentsv1alpha1.Sandbox
 	require.NoError(t, reconciler.Get(t.Context(), req.NamespacedName, &retained))
 	require.NotEmpty(t, retained.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
@@ -1178,6 +1222,9 @@ func TestReclaimTerminationDeletesTransferredPodBeforeStatusWrite(t *testing.T) 
 		require.NoError(t, err)
 	}
 	require.NoError(t, reconciler.Get(t.Context(), req.NamespacedName, &retained))
+	assertSandboxRecorderEvent(t, recorder, corev1.EventTypeNormal+" "+eventReasonSandboxTerminating, "from phase Resuming")
+	assertNoSandboxRecorderEvent(t, recorder)
+	require.NotContains(t, retained.Finalizers, core.SandboxFinalizer)
 	require.Contains(t, retained.Finalizers, sessionbinding.SessionRetentionFinalizer)
 	require.Empty(t, retained.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
 	var remaining corev1.Pod
@@ -1223,14 +1270,14 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 		pvcDuringConfirmation bool
 	}{
 		{name: "ready in one reconcile"},
-		{name: "pause during binding", pauseDuringBinding: true},
+		{name: "pause during binding", marked: true, pauseDuringBinding: true},
 		{name: "cancel after binding", cancelAfterBinding: true},
-		{name: "add PVC before resume confirmation", pvcDuringConfirmation: true},
+		{name: "add PVC before resume confirmation", marked: true, pvcDuringConfirmation: true},
 		{name: "retry binding", failAt: 1},
 		{name: "retry binding after saved marker", marked: true, failAt: 1},
 		{name: "retry donor cleanup after binding", failRetirement: true},
-		{name: "retry resume confirmation", failAt: 2},
-		{name: "retry ready", failAt: 3},
+		{name: "retry resume confirmation", marked: true, failAt: 2},
+		{name: "retry ready", marked: true, failAt: 3},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			box := pausedReclaimSandbox()
@@ -1348,13 +1395,18 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 			if tt.failAt == 0 {
 				require.NotEmpty(t, writes)
 				require.Equal(t, pod.UID, writes[0].Status.PodInfo.PodUID)
-				require.Zero(t, writes[0].Status.ReclaimCount)
+				if tt.marked {
+					require.Equal(t, agentsv1alpha1.SandboxResuming, writes[0].Status.Phase)
+					require.Zero(t, writes[0].Status.ReclaimCount)
+					require.Empty(t, inits())
+				}
 			}
 			switch {
 			case tt.pvcDuringConfirmation:
 				require.True(t, apierrors.IsConflict(err), "expected a conflict on resume confirmation, got %v", err)
 				require.NoError(t, r.Get(ctx, req.NamespacedName, box))
 				require.Equal(t, agentsv1alpha1.SandboxResuming, box.Status.Phase)
+				require.Contains(t, box.Finalizers, core.SandboxFinalizer)
 				reconcileAndRead(t, ctx, r, box)
 				require.Zero(t, box.Status.ReclaimCount)
 				require.Equal(t, agentsv1alpha1.SandboxResumeReasonReclaimColdStart, sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed)).Reason)
@@ -1416,12 +1468,12 @@ func TestReconcile_ReclaimHandoff(t *testing.T) {
 				}
 			default:
 				require.NoError(t, err)
-				require.Len(t, writes, 3)
+				require.Len(t, writes, 2)
 				require.Greater(t, result.RequeueAfter, time.Minute, "a successful handoff should keep only the shutdown timer")
-				satisfied, _ := core.ResourceVersionExpectations.IsSatisfied(writes[1])
+				satisfied, _ := core.ResourceVersionExpectations.IsSatisfied(writes[0])
 				require.False(t, satisfied, "a cached intermediate status must still wait for the last write")
-				require.EqualValues(t, 1, writes[1].Status.ReclaimCount)
-				require.Equal(t, metav1.ConditionFalse, sandboxobservation.Condition(&writes[1].Status, string(agentsv1alpha1.RuntimeInitialized)).Status)
+				require.EqualValues(t, 1, writes[0].Status.ReclaimCount)
+				require.Equal(t, metav1.ConditionFalse, sandboxobservation.Condition(&writes[0].Status, string(agentsv1alpha1.RuntimeInitialized)).Status)
 			}
 			require.Equal(t, []string{"Locked Reclaim donor", "Transferred Reclaim Pod ownership", "Saved Reclaim Pod binding"}, steps)
 			require.NoError(t, r.Get(ctx, req.NamespacedName, box))
@@ -1494,6 +1546,467 @@ func pendingReclaimDelivery() (*agentsv1alpha1.Sandbox, *corev1.Pod) {
 	warm.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.SandboxControllerKind)}
 	box.Status.PodInfo = donor.Status.PodInfo
 	return box, warm
+}
+
+type reclaimCleanupCase struct {
+	name                             string
+	path                             string // Empty for a ready Pod on the same revision.
+	conflictAt                       string
+	editInit, pause, inPlace         bool
+	overlap                          bool
+	failDelete, failInit, rejectEdit bool
+	wantInits                        int
+}
+
+func TestReclaimHandoffCleanup(t *testing.T) {
+	for _, tc := range []reclaimCleanupCase{
+		{name: "ordinary same revision wake", wantInits: 1},
+		{name: "refresh template and bind during init", path: "drift", overlap: true, wantInits: 1},
+		{name: "bind and clean up during init with CSI", path: "CSI", overlap: true, wantInits: 1},
+		{name: "missing CSI volume blocks Ready after token refresh", path: "missingPV", overlap: true, wantInits: 1},
+		{name: "delete during init before binding", conflictAt: "delete", overlap: true, wantInits: 1},
+		{name: "delete during init after binding", path: "CSI", conflictAt: "deleteAfterBinding", overlap: true, wantInits: 1},
+		{name: "delete before recording token expiration", path: "CSI", conflictAt: "deleteAfterCleanup", overlap: true, wantInits: 1},
+		{name: "pause after token refresh", path: "CSI", conflictAt: "ready", pause: true, wantInits: 1},
+		{name: "configuration change after token refresh on retry", path: "CSI", failInit: true, conflictAt: "ready", editInit: true, wantInits: 3},
+		{name: "donor deletion failure blocks Ready", failDelete: true, wantInits: 2},
+		{name: "retry failed runtime init", failInit: true, wantInits: 2},
+		{name: "retry rejected handshake before CSI credentials", path: "CSI", failInit: true, wantInits: 2},
+		{name: "retry token refresh during in-place upgrade", path: "CSI", failInit: true, inPlace: true, wantInits: 2},
+		{name: "retry interrupted template refresh", path: "drift", conflictAt: "template", wantInits: 2},
+		{name: "configuration change during init retry", failInit: true, conflictAt: "ready", editInit: true, wantInits: 3},
+		{name: "pause during init retry", failInit: true, conflictAt: "ready", pause: true, wantInits: 2},
+		{name: "CSI retries after cleanup conflict", path: "CSI", conflictAt: "cleanup", wantInits: 2},
+		{name: "cleanup before installer upgrade takes over", path: "installer", wantInits: 1},
+		{name: "Pod loses readiness during transfer", path: "waitForPodReady", wantInits: 1},
+		{name: "retry cleanup while waiting for Pod readiness", path: "waitForPodReady", conflictAt: "cleanup", wantInits: 1},
+		{name: "init container status still pending", path: "waitForInitContainer", wantInits: 1},
+		{name: "concurrent metadata write", conflictAt: "cleanup", wantInits: 2},
+		{name: "initialization request changes during cleanup", conflictAt: "cleanup", editInit: true, wantInits: 2},
+		{name: "runtime rejects updated init request", conflictAt: "cleanup", editInit: true, rejectEdit: true, wantInits: 2},
+		{name: "initialization request changes after cleanup", conflictAt: "ready", editInit: true, wantInits: 2},
+		{name: "pause after cleanup", conflictAt: "ready", pause: true, wantInits: 1},
+		{name: "retry cleanup after revision change", path: "drift", conflictAt: "cleanup", wantInits: 2},
+		{name: "retry combined status write", conflictAt: "binding", wantInits: 2},
+		{name: "pause after confirmation before cleanup", conflictAt: "cleanup", pause: true, wantInits: 1},
+	} {
+		t.Run(tc.name, tc.run)
+	}
+}
+
+func (tc reclaimCleanupCase) waitsForPod() bool {
+	return tc.path == "waitForPodReady" || tc.path == "waitForInitContainer"
+}
+
+func (tc reclaimCleanupCase) confirmed() bool {
+	return !tc.waitsForPod() && tc.conflictAt != "binding" && tc.conflictAt != "template"
+}
+
+func (tc reclaimCleanupCase) run(t *testing.T) {
+	run, r := tc.setup(t)
+	ctx, box := t.Context(), run.box
+	before := histogramSampleCount(t, sandboxResumeDuration, box.Namespace)
+	reconcile := func() error {
+		key := client.ObjectKeyFromObject(box)
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+		require.NoError(t, r.Get(ctx, key, box))
+		return err
+	}
+	err := reconcile()
+	if strings.HasPrefix(tc.conflictAt, "delete") {
+		require.True(t, apierrors.IsConflict(err))
+		require.NotNil(t, box.DeletionTimestamp)
+		markerCleared := box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] == ""
+		require.Equal(t, tc.conflictAt == "deleteAfterCleanup", markerCleared)
+		require.Empty(t, box.Annotations[identity.AgentKeyTokenRefreshStatus])
+		if tc.conflictAt == "delete" {
+			require.Empty(t, run.phases)
+		} else {
+			require.Equal(t, []agentsv1alpha1.SandboxPhase{agentsv1alpha1.SandboxRunning}, run.phases)
+		}
+		for range 2 {
+			require.NoError(t, reconcile())
+		}
+		require.True(t, run.retired)
+		require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(run.pod), run.pod)))
+		require.NotContains(t, box.Finalizers, core.SandboxFinalizer)
+		require.False(t, sandboxobservation.Ready(box))
+		require.EqualValues(t, len(run.phases), box.Status.ReclaimCount)
+		require.Len(t, run.inits(), tc.wantInits)
+		return
+	}
+	if tc.failInit || tc.path == "missingPV" {
+		require.False(t, sandboxobservation.Ready(box))
+		initialized := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
+		require.NotNil(t, initialized)
+		require.Equal(t, metav1.ConditionFalse, initialized.Status)
+		require.Equal(t, agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed, initialized.Reason)
+		switch tc.path {
+		case "missingPV":
+			require.ErrorContains(t, err, "failed to generate csi mount options config")
+			require.NotEmpty(t, box.Annotations[identity.AgentKeyTokenRefreshStatus])
+			require.Len(t, run.inits(), tc.wantInits)
+			return
+		case "CSI":
+			require.ErrorContains(t, err, "/init returned status 401")
+			require.Empty(t, box.Annotations[identity.AgentKeyTokenRefreshStatus])
+		default:
+			require.ErrorContains(t, err, "/init returned status 400")
+		}
+		if tc.inPlace {
+			// The transferred Pod has reached its target revision while /init is pending.
+			box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate}
+			require.NoError(t, r.Update(ctx, box))
+			box.Status.Phase = agentsv1alpha1.SandboxUpgrading
+			utils.SetSandboxCondition(&box.Status, metav1.Condition{
+				Type: string(agentsv1alpha1.SandboxConditionUpgrading), Status: metav1.ConditionFalse,
+				Reason: agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
+			})
+			require.NoError(t, r.Status().Update(ctx, box))
+		}
+		err = reconcile()
+	}
+	if tc.conflictAt != "" || tc.failDelete {
+		run.checkInterruption(t, err, before)
+		if tc.rejectEdit {
+			require.ErrorContains(t, reconcile(), "/init returned status 401")
+			require.False(t, sandboxobservation.Ready(box))
+			require.Len(t, run.inits(), tc.wantInits)
+			require.Equal(t, "updated", run.inits()[1].EnvVars["REV"])
+			return
+		}
+		if !tc.waitsForPod() {
+			require.NoError(t, reconcile())
+		}
+		if !tc.failDelete {
+			require.Equal(t, "keep", box.Labels["concurrent"])
+		}
+	} else {
+		require.NoError(t, err)
+		require.Equal(t, 1, run.writes)
+	}
+
+	if tc.pause {
+		require.Empty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+		require.Equal(t, agentsv1alpha1.SandboxPaused, box.Status.Phase)
+		require.Contains(t, box.Finalizers, core.SandboxFinalizer)
+		require.Len(t, run.inits(), tc.wantInits)
+		return
+	}
+	if tc.confirmed() {
+		expected := []agentsv1alpha1.SandboxPhase{agentsv1alpha1.SandboxRunning, agentsv1alpha1.SandboxRunning}
+		if tc.failInit {
+			expected = append(expected, agentsv1alpha1.SandboxRunning)
+		}
+		require.Equal(t, expected, run.phases)
+		require.Equal(t, before, histogramSampleCount(t, sandboxResumeDuration, box.Namespace))
+	} else {
+		run.finishResuming(t, r)
+	}
+	require.Empty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+	require.Equal(t, tc.path != "installer", sandboxobservation.Ready(box))
+	require.Equal(t, []string{"example.com/keep"}, box.Finalizers)
+	require.EqualValues(t, 1, box.Status.ReclaimCount)
+	require.Len(t, run.inits(), tc.wantInits)
+	if tc.editInit {
+		require.Equal(t, "updated", run.inits()[tc.wantInits-1].EnvVars["REV"])
+	}
+	if tc.path == "CSI" {
+		require.NotEmpty(t, box.Annotations[identity.AgentKeyTokenRefreshStatus])
+	}
+	if tc.path == "installer" {
+		require.True(t, meta.IsStatusConditionTrue(box.Status.Conditions, string(agentsv1alpha1.RuntimeInitialized)))
+		reconcileAndRead(t, ctx, r, box)
+		require.Equal(t, agentsv1alpha1.SandboxUpgrading, box.Status.Phase)
+		require.Equal(t, "v2", box.Status.UpgradingPatchVersion)
+		require.False(t, sandboxobservation.Ready(box))
+	}
+}
+
+type reclaimCleanupRun struct {
+	reclaimCleanupCase
+	box                      *agentsv1alpha1.Sandbox
+	pod                      *corev1.Pod
+	inits                    func() []runtimeconfig.InitRuntimeOptions
+	phases                   []agentsv1alpha1.SandboxPhase
+	writes                   int
+	initStarted, cleanupDone chan struct{}
+	retired                  bool
+}
+
+func (tc reclaimCleanupCase) setup(t *testing.T) (*reclaimCleanupRun, *SandboxReconciler) {
+	t.Helper()
+	box := pausedReclaimSandbox()
+	box.Finalizers = []string{core.SandboxFinalizer, "example.com/keep"}
+	_, donor, pod := testutils.NewReclaimHandoff()
+	t.Cleanup(func() { core.ResourceVersionExpectations.Delete(pod) })
+	donor.Spec.Runtimes = nil
+	box.Status.UpdateRevision = donor.Status.UpdateRevision
+	box.Annotations = map[string]string{agentsv1alpha1.AnnotationInitRuntimeRequest: "{}"}
+	switch tc.path {
+	case "CSI", "missingPV":
+		box.Annotations[agentsv1alpha1.AnnotationCSIVolumeConfig] = "[]"
+		if tc.path == "missingPV" {
+			box.Annotations[agentsv1alpha1.AnnotationCSIVolumeConfig] = `[{"pvName":"missing","mountPath":"/data"}]`
+		}
+		box.Annotations[identity.AnnotationAgentName] = "reclaim-test"
+	case "installer":
+		box.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{
+			Type: agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate, PatchVersion: "v2",
+			Installer: &agentsv1alpha1.InstallerSpec{Image: "installer:v2"},
+		}
+	case "drift":
+		box.Spec.Template.Spec.Containers[0].Image = "busybox:old"
+		box.Status.UpdateRevision, _ = revision.HashPodTemplate(box.Spec.Template)
+	case "waitForInitContainer":
+		pod.Spec.InitContainers = []corev1.Container{{Name: "setup", Image: "busybox"}}
+	case "", "waitForPodReady": // Readiness can change during the Pod patch.
+	default:
+		t.Fatalf("unrecognized handoff path %q", tc.path)
+	}
+
+	run := &reclaimCleanupRun{
+		reclaimCleanupCase: tc, box: box, pod: pod,
+		initStarted: make(chan struct{}), cleanupDone: make(chan struct{}),
+	}
+	box.Annotations[agentsv1alpha1.AnnotationRuntimeURL], run.inits = testutils.NewInitRecorder(t, run.onInit)
+	failDelete := tc.failDelete
+	r := newReclaimReconciler(t, box, interceptor.Funcs{
+		Patch: run.patch,
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if obj.GetUID() != donor.UID {
+				return c.Delete(ctx, obj, opts...)
+			}
+			if failDelete {
+				failDelete = false
+				return errors.New("donor delete failed")
+			}
+			if err := c.Delete(ctx, obj, opts...); err != nil {
+				return err
+			}
+			run.retired = true
+			return nil
+		},
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if len(run.phases) == 0 && !tc.waitsForPod() && tc.path != "installer" {
+				if err := run.waitForInit(); err != nil {
+					return err
+				}
+				if tc.conflictAt == "delete" {
+					if err := c.Delete(ctx, box); err != nil {
+						return err
+					}
+				}
+			}
+			beforeBinding := tc.conflictAt == "binding" && len(run.phases) == 0
+			beforeReady := tc.conflictAt == "ready" && len(run.phases) == run.initAttempt()
+			if (beforeBinding || beforeReady) && box.Labels["concurrent"] == "" {
+				if err := run.interfere(ctx, c); err != nil {
+					return err
+				}
+			}
+			if err := c.SubResource(sub).Patch(ctx, obj, patch, opts...); err != nil {
+				return err
+			}
+			run.recordStatus(t, obj.(*agentsv1alpha1.Sandbox))
+			if tc.conflictAt == "deleteAfterBinding" && len(run.phases) == 1 {
+				return c.Delete(ctx, box)
+			}
+			return nil
+		},
+	}, donor, pod)
+	return run, r
+}
+
+func (run *reclaimCleanupRun) checkInterruption(t *testing.T, err error, before uint64) {
+	t.Helper()
+	box := run.box
+	if run.failDelete {
+		require.ErrorContains(t, err, "donor delete failed")
+		require.Zero(t, run.writes)
+	} else {
+		require.True(t, apierrors.IsConflict(err), "expected conflict, got %v", err)
+	}
+	cleaned := run.conflictAt == "ready"
+	require.Equal(t, cleaned, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] == "")
+	require.Equal(t, !cleaned, slices.Contains(box.Finalizers, core.SandboxFinalizer))
+	require.False(t, sandboxobservation.Ready(box))
+	if !run.waitsForPod() {
+		require.Len(t, run.inits(), run.initAttempt())
+		require.False(t, meta.IsStatusConditionTrue(box.Status.Conditions, string(agentsv1alpha1.RuntimeInitialized)))
+	} else {
+		require.Empty(t, run.inits())
+	}
+	if run.conflictAt == "binding" || run.conflictAt == "template" {
+		require.Zero(t, run.writes)
+		require.Zero(t, box.Status.ReclaimCount)
+		require.Empty(t, box.Status.PodInfo.PodUID)
+		require.Equal(t, before, histogramSampleCount(t, sandboxResumeDuration, box.Namespace))
+	} else if run.confirmed() {
+		require.EqualValues(t, 1, box.Status.ReclaimCount)
+	}
+}
+
+func (run *reclaimCleanupRun) finishResuming(t *testing.T, r *SandboxReconciler) {
+	t.Helper()
+	ctx, box, pod := t.Context(), run.box, run.pod
+	require.Equal(t, agentsv1alpha1.SandboxResuming, box.Status.Phase)
+	require.Contains(t, box.Finalizers, core.SandboxFinalizer)
+	require.Zero(t, box.Status.ReclaimCount)
+	if run.waitsForPod() {
+		require.Empty(t, run.inits())
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+		pod.Status.Conditions[0].Status = corev1.ConditionTrue
+		if run.path == "waitForInitContainer" {
+			pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "setup", Image: "busybox"}}
+		}
+		require.NoError(t, r.Status().Update(ctx, pod))
+	}
+	reconcileAndRead(t, ctx, r, box)
+	reconcileAndRead(t, ctx, r, box)
+}
+
+func (run *reclaimCleanupRun) initAttempt() int {
+	if run.failInit {
+		return 2
+	}
+	return 1
+}
+
+func (run *reclaimCleanupRun) waitForInit() error {
+	select {
+	case <-run.initStarted:
+		return nil
+	case <-time.After(2 * time.Second):
+		return errors.New("handoff write did not overlap /init")
+	}
+}
+
+func (run *reclaimCleanupRun) onInit(ctx context.Context) int {
+	first := len(run.inits()) == 1
+	if first {
+		close(run.initStarted)
+	}
+	if first && run.overlap {
+		select {
+		case <-run.cleanupDone:
+		case <-ctx.Done():
+			return http.StatusRequestTimeout
+		}
+	}
+	switch {
+	case run.rejectEdit && !first, run.failInit && first && run.path == "CSI":
+		return http.StatusUnauthorized
+	case run.failInit && first:
+		return http.StatusBadRequest
+	default:
+		return http.StatusNoContent
+	}
+}
+
+func (run *reclaimCleanupRun) interfere(ctx context.Context, c client.Client) error {
+	box := run.box
+	if err := c.Get(ctx, client.ObjectKeyFromObject(box), box); err != nil {
+		return err
+	}
+	box.Labels["concurrent"] = "keep"
+	box.Spec.Paused = run.pause
+	if run.editInit {
+		box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = `{"envVars":{"REV":"updated"}}`
+	}
+	return c.Update(ctx, box)
+}
+
+func (run *reclaimCleanupRun) patch(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	sb, ok := obj.(*agentsv1alpha1.Sandbox)
+	receiver := ok && sb.UID == run.box.UID
+	switch {
+	case receiver && run.conflictAt == "deleteAfterCleanup" && sb.Annotations[identity.AgentKeyTokenRefreshStatus] != "":
+		if err := c.Delete(ctx, run.box); err != nil {
+			return err
+		}
+	case receiver && run.path == "drift" && run.box.Labels["concurrent"] == "" &&
+		sb.Spec.Template.Spec.Containers[0].Image == run.pod.Spec.Containers[0].Image && sb.Status.PodInfo.PodUID == "":
+		if err := run.waitForInit(); err != nil {
+			return err
+		}
+		if run.conflictAt == "template" {
+			if err := run.interfere(ctx, c); err != nil {
+				return err
+			}
+		}
+	case receiver && sb.Status.PodInfo.PodUID == run.pod.UID && sb.Annotations[identity.AgentKeyTokenRefreshStatus] == "":
+		if !run.retired {
+			return errors.New("receiver cleanup preceded donor deletion")
+		}
+		run.writes++
+		switch {
+		case run.writes > 1:
+			return c.Patch(ctx, obj, patch, opts...)
+		case run.overlap && run.conflictAt != "deleteAfterBinding":
+			defer close(run.cleanupDone)
+		case run.conflictAt == "cleanup":
+			if err := run.interfere(ctx, c); err != nil {
+				return err
+			}
+		}
+	}
+	if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+		return err
+	}
+	if p, ok := obj.(*corev1.Pod); ok && run.path == "waitForPodReady" && p.UID == run.pod.UID {
+		p.Status.Conditions[0].Status = corev1.ConditionFalse
+		return c.Status().Update(ctx, p)
+	}
+	return nil
+}
+
+func (run *reclaimCleanupRun) recordStatus(t *testing.T, saved *agentsv1alpha1.Sandbox) {
+	t.Helper()
+	run.phases = append(run.phases, saved.Status.Phase)
+	if sandboxobservation.Ready(saved) {
+		require.NotEqual(t, "installer", run.path, "must not deliver a Pod before installing v2")
+		require.Empty(t, saved.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+		require.NotContains(t, saved.Finalizers, core.SandboxFinalizer)
+		require.True(t, meta.IsStatusConditionTrue(saved.Status.Conditions, string(agentsv1alpha1.RuntimeInitialized)))
+	}
+	if len(run.phases) == 1 && run.confirmed() {
+		require.Equal(t, agentsv1alpha1.SandboxRunning, saved.Status.Phase)
+		require.True(t, meta.IsStatusConditionTrue(saved.Status.Conditions, string(agentsv1alpha1.SandboxConditionResumed)))
+		require.Nil(t, sandboxobservation.Condition(&saved.Status, string(agentsv1alpha1.SandboxConditionPaused)))
+		require.True(t, meta.IsStatusConditionFalse(saved.Status.Conditions, string(agentsv1alpha1.RuntimeInitialized)))
+		require.Equal(t, run.pod.UID, saved.Status.PodInfo.PodUID)
+		require.EqualValues(t, 1, saved.Status.ReclaimCount)
+		require.False(t, sandboxobservation.Ready(saved))
+		require.Contains(t, saved.Finalizers, core.SandboxFinalizer)
+		require.NotEmpty(t, saved.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+		if run.path == "installer" {
+			require.Empty(t, run.inits())
+		}
+	}
+}
+
+// A failed delete leaves a confirmed binding and a locked donor. The
+// replacement blocks Pod actions, but must not block transfer cleanup.
+func TestReclaimHandoffCleanupWithForeignPod(t *testing.T) {
+	run, r := (reclaimCleanupCase{failDelete: true}).setup(t)
+	ctx, box := t.Context(), run.box
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)})
+	require.ErrorContains(t, err, "donor delete failed")
+	require.NoError(t, r.Delete(ctx, run.pod))
+	other := reclaimTestPod(reclaimTestSandbox("other"), run.pod.Name)
+	other.UID = "replacement"
+	require.NoError(t, r.Create(ctx, other))
+
+	reconcileAndRead(t, ctx, r, box)
+	require.Empty(t, box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom])
+	require.Equal(t, []string{"example.com/keep"}, box.Finalizers)
+	require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: "donor"}, &agentsv1alpha1.Sandbox{})))
+	require.False(t, sandboxobservation.Ready(box))
+	require.Len(t, run.inits(), 1)
+	got := &corev1.Pod{}
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(other), got))
+	require.Equal(t, other, got)
 }
 
 func TestReconcile_ReclaimInterruptedDelivery(t *testing.T) {
@@ -2728,13 +3241,16 @@ func TestSandboxReconciler_preparePausedPhase(t *testing.T) {
 		age   time.Duration
 	}
 
-	tests := []struct {
+	type pauseCase struct {
 		name                            string
 		finalizers                      []string
 		conditions                      []metav1.Condition
 		checkpointPhase                 *agentsv1alpha1.CheckpointPhase
 		checkpointAge                   time.Duration
-		checkpointPodName               bool
+		boundPod                        string
+		checkpointPodName               string
+		checkpointSandboxName           string
+		checkpointUID                   string
 		checkpointDeleting              bool
 		checkpointZeroCreationTimestamp bool
 		additionalCheckpoints           []additionalCheckpoint
@@ -2748,7 +3264,8 @@ func TestSandboxReconciler_preparePausedPhase(t *testing.T) {
 		wantPaused                      metav1.Condition
 		wantMessage                     string
 		wantReady                       *metav1.Condition
-	}{
+	}
+	tests := []pauseCase{
 		{
 			name:          "initializes paused condition and adds finalizer",
 			wantFinalizer: true,
@@ -2759,7 +3276,7 @@ func TestSandboxReconciler_preparePausedPhase(t *testing.T) {
 			finalizers:        []string{core.SandboxFinalizer},
 			checkpointPhase:   ptr.To(agentsv1alpha1.CheckpointPending),
 			checkpointAge:     time.Minute,
-			checkpointPodName: true,
+			checkpointPodName: "paused-sandbox",
 			wantWait:          true,
 			wantEvent:         true,
 			wantFinalizer:     true,
@@ -2768,6 +3285,7 @@ func TestSandboxReconciler_preparePausedPhase(t *testing.T) {
 		},
 		{
 			name:            "waits for recent creating checkpoint by sandbox name",
+			boundPod:        "warm-pod",
 			finalizers:      []string{core.SandboxFinalizer},
 			checkpointPhase: ptr.To(agentsv1alpha1.CheckpointCreating),
 			checkpointAge:   time.Minute,
@@ -2914,6 +3432,10 @@ func TestSandboxReconciler_preparePausedPhase(t *testing.T) {
 			wantErr:       true,
 		},
 		{
+			name:     "bound Pod checkpoint list error propagates with Pod context",
+			boundPod: "warm-pod", injectListErr: true, wantErr: true,
+		},
+		{
 			name:       "existing finalizer skips patch and flips ready to false",
 			finalizers: []string{core.SandboxFinalizer},
 			conditions: []metav1.Condition{
@@ -2960,17 +3482,40 @@ func TestSandboxReconciler_preparePausedPhase(t *testing.T) {
 		},
 	}
 
+	// Same checkpoint phase, different identities after a Pod transfer.
+	for _, tc := range []pauseCase{
+		{name: "waits for a Pod-only checkpoint of the bound Pod", checkpointPodName: "warm-pod", wantWait: true},
+		{name: "waits when both checkpoint names match", checkpointPodName: "warm-pod", checkpointSandboxName: "paused-sandbox", wantWait: true},
+		{name: "ignores a Pod-only checkpoint from the previous owner", checkpointPodName: "warm-pod", checkpointUID: "donor-uid"},
+		{name: "ignores a checkpoint for the previous Pod", checkpointPodName: "paused-sandbox"},
+		{name: "ignores another Sandbox named like the bound Pod", checkpointSandboxName: "warm-pod"},
+		{name: "ignores a previous Sandbox with the same name", checkpointUID: "previous-uid"},
+	} {
+		tc.boundPod = "warm-pod"
+		tc.checkpointPhase = ptr.To(agentsv1alpha1.CheckpointCreating)
+		tc.wantFinalizer = true
+		tc.wantPaused = pausedPending
+		if tc.wantWait {
+			tc.wantEvent = true
+			tc.wantPaused = pausedWaitingForExistingCheckpoint
+			tc.wantMessage = "Pause is waiting for existing checkpoint existing-checkpoint to complete (phase: Creating)"
+		}
+		tests = append(tests, tc)
+	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			box := &agentsv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:       "paused-sandbox",
 					Namespace:  "default",
+					UID:        "current-uid",
 					Finalizers: tt.finalizers,
 				},
 				Status: agentsv1alpha1.SandboxStatus{
 					Phase:      agentsv1alpha1.SandboxRunning,
 					Conditions: tt.conditions,
+					PodInfo:    agentsv1alpha1.PodInfo{Name: tt.boundPod},
 				},
 			}
 			testObjects := []client.Object{box}
@@ -2990,10 +3535,14 @@ func TestSandboxReconciler_preparePausedPhase(t *testing.T) {
 					checkpoint.DeletionTimestamp = ptr.To(metav1.Now())
 					checkpoint.Finalizers = []string{"test-finalizer"}
 				}
-				if tt.checkpointPodName {
-					checkpoint.Spec.PodName = &box.Name
-				} else {
-					checkpoint.Spec.SandboxName = &box.Name
+				if tt.checkpointUID != "" {
+					checkpoint.Labels = map[string]string{agentsv1alpha1.CheckpointLabelSandboxUID: tt.checkpointUID}
+				}
+				if tt.checkpointPodName != "" {
+					checkpoint.Spec.PodName = &tt.checkpointPodName
+				}
+				if tt.checkpointPodName == "" || tt.checkpointSandboxName != "" {
+					checkpoint.Spec.SandboxName = ptr.To(cmp.Or(tt.checkpointSandboxName, box.Name))
 				}
 				testObjects = append(testObjects, checkpoint)
 				for _, additional := range tt.additionalCheckpoints {
@@ -3023,6 +3572,12 @@ func TestSandboxReconciler_preparePausedPhase(t *testing.T) {
 			}
 			if tt.injectListErr {
 				interceptorFuncs.List = func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if tt.boundPod != "" {
+						selector := (&client.ListOptions{}).ApplyOptions(opts).FieldSelector
+						if key, _ := selector.RequiresExactMatch(fieldindex.IndexNameForCheckpointSandboxName); key != tt.boundPod {
+							return c.List(ctx, list, opts...)
+						}
+					}
 					return fmt.Errorf("injected list failure")
 				}
 			}
@@ -3041,7 +3596,11 @@ func TestSandboxReconciler_preparePausedPhase(t *testing.T) {
 			if tt.wantErr {
 				require.Error(t, err)
 				if tt.injectListErr {
-					assert.ErrorContains(t, err, "failed to list checkpoints for sandbox default/paused-sandbox")
+					if tt.boundPod == "" {
+						assert.ErrorContains(t, err, "failed to list checkpoints for sandbox default/paused-sandbox")
+					} else {
+						assert.ErrorContains(t, err, "failed to list checkpoints for pod default/"+tt.boundPod)
+					}
 					assert.ErrorContains(t, err, "injected list failure")
 				}
 				return
@@ -6597,6 +7156,13 @@ func TestCalculateStatus_InstallerUpdateTrigger(t *testing.T) {
 		}
 	}
 
+	postResume := newInstallerBox("v2", "v1")
+	postResume.Status.Conditions = []metav1.Condition{
+		{Type: string(agentsv1alpha1.SandboxConditionResumed), Status: metav1.ConditionTrue, Reason: agentsv1alpha1.SandboxResumeReasonReclaimAdopt},
+		{Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionTrue},
+		{Type: string(agentsv1alpha1.SandboxConditionPostResumeHook), Status: metav1.ConditionFalse, Reason: agentsv1alpha1.SandboxLifecycleHookReasonPending},
+	}
+
 	pausedBox := newInstallerBox("v1", "")
 	pausedBox.Spec.Paused = true
 	pausedBox.Annotations = map[string]string{agentsv1alpha1.AnnotationUpgradeResumeTrigger: agentsv1alpha1.True}
@@ -6634,6 +7200,10 @@ func TestCalculateStatus_InstallerUpdateTrigger(t *testing.T) {
 			name: "completed metadata upgrade remains paused after policy cleanup",
 			box:  cleanedUpBox, expectedPhase: agentsv1alpha1.SandboxPaused,
 			expectedUpgradingVersion: "v1", expectPauseStable: true,
+		},
+		{
+			name: "Reclaim waits for the pending PostResume hook before installing",
+			box:  postResume, expectedPhase: agentsv1alpha1.SandboxRunning, expectedUpgradingVersion: "v1",
 		},
 		{
 			name:                     "pending patch version triggers Upgrading",

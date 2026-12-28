@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -286,10 +287,6 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 			return ctrl.Result{RequeueAfter: after}, err
 		}
 	}
-	if blocked != nil && box.Status.Phase != "" && box.Status.Phase != agentsv1alpha1.SandboxPending {
-		logger.Info("Ignoring Pod with unexpected owner", "pod", klog.KObj(observed), "owner", metav1.GetControllerOfNoCopy(observed))
-		return *blocked, nil
-	}
 
 	defer func() { r.applyCreationRateLimitRequeue(ctx, box, &crl, err) }()
 
@@ -306,6 +303,12 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 
 	if pending, err := args.CancelInterruptedReclaim(ctx, r.Client, r.recorder); err != nil || pending {
 		return ctrl.Result{}, err
+	}
+
+	// A foreign Pod blocks lifecycle actions, not cleanup of a confirmed transfer.
+	if blocked != nil && box.Status.Phase != "" && box.Status.Phase != agentsv1alpha1.SandboxPending {
+		logger.Info("Ignoring Pod with unexpected owner", "pod", klog.KObj(observed), "owner", metav1.GetControllerOfNoCopy(observed))
+		return *blocked, nil
 	}
 
 	// ensure sandbox terminating
@@ -331,6 +334,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 	}
 
 	args.Box, args.NewStatus = box, box.Status.DeepCopy()
+	defer args.CancelReclaimInit(ctx)
 	// Expectations protect reads from the informer. Only a fresh Reclaim
 	// transfer can continue here, using the objects returned by our writes.
 	for {
@@ -339,8 +343,8 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (cr
 			return result, phaseErr
 		}
 		result.RequeueAfter = earlierRequeue(crl.RequeueAfter, result.RequeueAfter)
-		if !args.AdvanceReclaim(saved) {
-			return result, nil
+		if advance, err := args.AdvanceReclaim(ctx, saved); err != nil || !advance {
+			return result, err
 		}
 		crl, box = result, saved
 		if err := ctx.Err(); err != nil {
@@ -536,6 +540,11 @@ func (r *SandboxReconciler) ensurePhase(ctx context.Context, logger klog.Logger,
 	case agentsv1alpha1.SandboxRunning:
 		ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerEnsureSandboxUpdated)
 		updatedRequeue, updateErr := r.getControl(args.Pod).EnsureSandboxUpdated(ctx, args)
+		// The last Running pass can finish PostResume. Keep Ready false
+		// until the pending installer also completes.
+		if pendingInstallerUpgrade(args.Box) && core.ReclaimResumePending(args.Box) {
+			core.MarkUpgradePending(args.NewStatus)
+		}
 		tracing.EndSpan(ctx, span, updateErr)
 		return earlierRequeue(requeueAfter, updatedRequeue), nil, nil, updateErr
 	case agentsv1alpha1.SandboxPaused:
@@ -693,6 +702,61 @@ func (r *SandboxReconciler) preparePausedPhase(ctx context.Context, args core.En
 	return 0, nil
 }
 
+// Pod-only checkpoints are indexed by the bound Pod's name, which can
+// differ from the Sandbox name after adoption.
+func (r *SandboxReconciler) blockingCheckpoint(ctx context.Context, box *agentsv1alpha1.Sandbox) (*agentsv1alpha1.Checkpoint, error) {
+	podName := agentsv1alpha1.PodNameFor(box)
+	now := time.Now()
+	var active []*agentsv1alpha1.Checkpoint
+	for _, name := range slices.Compact([]string{box.Name, podName}) {
+		checkpoints := &agentsv1alpha1.CheckpointList{}
+		if err := r.List(ctx, checkpoints, client.InNamespace(box.Namespace),
+			client.MatchingFields{fieldindex.IndexNameForCheckpointSandboxName: name}, client.UnsafeDisableDeepCopy); err != nil {
+			kind := "sandbox"
+			if name != box.Name {
+				kind = "pod"
+			}
+			return nil, fmt.Errorf("failed to list checkpoints for %s %s/%s: %w", kind, box.Namespace, name, err)
+		}
+		for i := range checkpoints.Items {
+			checkpoint := &checkpoints.Items[i]
+			if !pendingCheckpointFor(checkpoint, box, podName) {
+				continue
+			}
+			if age := now.Sub(checkpoint.CreationTimestamp.Time); !checkpoint.CreationTimestamp.IsZero() && age > checkpointCreationWaitTimeout {
+				logf.FromContext(ctx).Info("Ignore timed-out in-progress checkpoint before pause",
+					"sandbox", klog.KObj(box), "checkpoint", klog.KObj(checkpoint), "phase", checkpoint.Status.Phase, "age", age)
+				continue
+			}
+			active = append(active, checkpoint)
+		}
+	}
+	if len(active) == 0 {
+		return nil, nil
+	}
+	return slices.MaxFunc(active, func(a, b *agentsv1alpha1.Checkpoint) int {
+		return cmp.Or(a.CreationTimestamp.Time.Compare(b.CreationTimestamp.Time), cmp.Compare(b.Name, a.Name))
+	}), nil
+}
+
+// An index hit is only a candidate. Every supplied identity must match.
+func pendingCheckpointFor(checkpoint *agentsv1alpha1.Checkpoint, box *agentsv1alpha1.Sandbox, podName string) bool {
+	if !checkpoint.DeletionTimestamp.IsZero() {
+		return false
+	}
+	if uid := checkpoint.Labels[agentsv1alpha1.CheckpointLabelSandboxUID]; uid != "" && uid != string(box.UID) {
+		return false
+	}
+	if name := ptr.Deref(checkpoint.Spec.SandboxName, ""); name != "" && name != box.Name {
+		return false
+	}
+	if name := ptr.Deref(checkpoint.Spec.PodName, ""); name != "" && name != podName {
+		return false
+	}
+	phase := checkpoint.Status.Phase
+	return phase == "" || phase == agentsv1alpha1.CheckpointPending || phase == agentsv1alpha1.CheckpointCreating
+}
+
 // waitForExistingCheckpoint gates the pause on Checkpoints created outside the
 // pause flow: while one is pending or creating, the pause must wait. Only the
 // initial pause entry is gated; once this controller starts its own
@@ -705,41 +769,9 @@ func (r *SandboxReconciler) waitForExistingCheckpoint(ctx context.Context, args 
 			cond.Reason != agentsv1alpha1.SandboxPausedReasonWaitingForExistingCheckpoint) {
 		return false, nil
 	}
-	checkpoints := &agentsv1alpha1.CheckpointList{}
-	if err := r.List(ctx, checkpoints,
-		client.InNamespace(box.Namespace),
-		client.MatchingFields{fieldindex.IndexNameForCheckpointSandboxName: box.Name},
-		client.UnsafeDisableDeepCopy,
-	); err != nil {
-		return false, fmt.Errorf("failed to list checkpoints for sandbox %s/%s: %w", box.Namespace, box.Name, err)
-	}
-	now := time.Now()
-	activeCheckpoints := make([]*agentsv1alpha1.Checkpoint, 0, len(checkpoints.Items))
-	for i := range checkpoints.Items {
-		checkpoint := &checkpoints.Items[i]
-		if !checkpoint.DeletionTimestamp.IsZero() ||
-			(checkpoint.Status.Phase != "" &&
-				checkpoint.Status.Phase != agentsv1alpha1.CheckpointPending &&
-				checkpoint.Status.Phase != agentsv1alpha1.CheckpointCreating) {
-			continue
-		}
-		if !checkpoint.CreationTimestamp.IsZero() && now.Sub(checkpoint.CreationTimestamp.Time) > checkpointCreationWaitTimeout {
-			logger.Info("Ignore timed-out in-progress checkpoint before pause",
-				"checkpoint", klog.KObj(checkpoint), "phase", checkpoint.Status.Phase,
-				"age", now.Sub(checkpoint.CreationTimestamp.Time))
-			continue
-		}
-		activeCheckpoints = append(activeCheckpoints, checkpoint)
-	}
-
-	var blockingCheckpoint *agentsv1alpha1.Checkpoint
-	if len(activeCheckpoints) > 0 {
-		blockingCheckpoint = slices.MaxFunc(activeCheckpoints, func(a, b *agentsv1alpha1.Checkpoint) int {
-			return cmp.Or(
-				a.CreationTimestamp.Time.Compare(b.CreationTimestamp.Time),
-				cmp.Compare(b.Name, a.Name),
-			)
-		})
+	blockingCheckpoint, err := r.blockingCheckpoint(ctx, box)
+	if err != nil {
+		return false, err
 	}
 	if blockingCheckpoint != nil {
 		phase := string(blockingCheckpoint.Status.Phase)
@@ -781,6 +813,10 @@ func (r *SandboxReconciler) finalizeResumePhase(ctx context.Context, args core.E
 	box, newStatus := args.Box, args.NewStatus
 	utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
 	resetProbeDrivenState(newStatus)
+	if newStatus.ReclaimCount > box.Status.ReclaimCount && box.Annotations[agentsv1alpha1.AnnotationReclaimAdoptedFrom] != "" {
+		// Keep the finalizer until the binding is durable, then remove it with the marker.
+		return
+	}
 	if !controllerutil.ContainsFinalizer(box, core.SandboxFinalizer) {
 		return
 	}
@@ -954,9 +990,10 @@ func (r *SandboxReconciler) patchSandboxStatus(ctx context.Context, newStatus ag
 		PodIP string `json:"podIP"`
 	}
 	// Fence name reuse on every write. Confirm a warm handoff only against
-	// the checked version so a concurrent spec edit retries from Resuming.
+	// the checked version. Also fence /init against concurrent edits or pauses.
 	metadata := map[string]interface{}{"uid": box.UID}
-	if newStatus.ReclaimCount > box.Status.ReclaimCount {
+	publishingInit := newStatus.Phase == agentsv1alpha1.SandboxRunning && core.ReclaimInitNeedsVersion(box)
+	if newStatus.ReclaimCount > box.Status.ReclaimCount || publishingInit {
 		metadata["resourceVersion"] = box.ResourceVersion
 	}
 	patchBytes, err := json.Marshal(map[string]interface{}{
@@ -1055,6 +1092,38 @@ func phaseForEvent(phase agentsv1alpha1.SandboxPhase) string {
 	return string(phase)
 }
 
+func pendingInstallerUpgrade(box *agentsv1alpha1.Sandbox) bool {
+	return core.RequiresInstallerUpgrade(box) && box.Spec.UpgradePolicy.PatchVersion != "" &&
+		box.Spec.UpgradePolicy.PatchVersion != box.Status.InstalledPatchVersion
+}
+
+// transitionFromRunning gives upgrades priority over a pause. An installer
+// must persist its attempt version before any hook or container is started.
+func transitionFromRunning(logger klog.Logger, box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus) (persistFirst bool) {
+	install := pendingInstallerUpgrade(box) && !core.ReclaimResumePending(box)
+	templateChanged := status.UpdateRevision != box.Status.UpdateRevision &&
+		(core.RequiresPodReplacementUpgrade(box) || core.RequiresInplaceUpgrade(box))
+	if !install && !templateChanged {
+		if box.Spec.Paused {
+			utils.RemoveSandboxCondition(status, string(agentsv1alpha1.SandboxConditionResumed))
+			status.Phase = agentsv1alpha1.SandboxPaused
+		}
+		return false
+	}
+
+	status.Phase = agentsv1alpha1.SandboxUpgrading
+	utils.RemoveSandboxCondition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
+	utils.RemoveSandboxCondition(status, string(agentsv1alpha1.SandboxConditionPaused))
+	if install {
+		status.UpgradingPatchVersion = box.Spec.UpgradePolicy.PatchVersion
+		logger.Info("Detected installer upgrade trigger", "patchVersion", status.UpgradingPatchVersion,
+			"installedPatchVersion", box.Status.InstalledPatchVersion)
+	} else {
+		logger.Info("Detected upgrade trigger", "oldRevision", box.Status.UpdateRevision, "newRevision", status.UpdateRevision)
+	}
+	return install
+}
+
 func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.EnsureFuncArgs) (*agentsv1alpha1.SandboxStatus, bool) {
 	pod, box, newStatus := args.Pod, args.Box, args.NewStatus
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
@@ -1068,7 +1137,7 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 
 	switch newStatus.Phase {
 	case agentsv1alpha1.SandboxPending:
-		if core.UpdateStatusIfPodCompleted(pod, newStatus) {
+		if updateStatusIfPodCompleted(pod, newStatus) {
 			return newStatus, true
 		}
 	case agentsv1alpha1.SandboxRunning:
@@ -1095,45 +1164,12 @@ func (r *SandboxReconciler) calculateStatus(ctx context.Context, args core.Ensur
 			newStatus.Message = "Pod Not Found"
 			return newStatus, true
 		}
-		if core.UpdateStatusIfPodCompleted(pod, newStatus) {
+		if updateStatusIfPodCompleted(pod, newStatus) {
 			return newStatus, true
 		}
 
-		// If a pod template change requires the upgrade lifecycle, transition to Upgrading
-		// first; otherwise, if the sandbox is paused, transition to Paused.
-		// To prevent loss of state information, the state immediately before Paused must currently be Running.
-		// Note: upgrade detection takes priority over spec.paused for all sandboxes. A user
-		// pausing a running sandbox with a pending template change will see it upgrade first
-		// and pause afterwards. This is intentional — upgrading from Running is safer than
-		// upgrading from Paused (which requires a resume-then-upgrade detour).
-		requiresInstall := core.RequiresInstallerUpgrade(box) &&
-			box.Spec.UpgradePolicy.PatchVersion != "" &&
-			box.Spec.UpgradePolicy.PatchVersion != box.Status.InstalledPatchVersion
-		if requiresInstall ||
-			(newStatus.UpdateRevision != box.Status.UpdateRevision &&
-				(core.RequiresPodReplacementUpgrade(box) || core.RequiresInplaceUpgrade(box))) {
-			if requiresInstall {
-				logger.Info("Detected installer upgrade trigger",
-					"patchVersion", box.Spec.UpgradePolicy.PatchVersion,
-					"installedPatchVersion", box.Status.InstalledPatchVersion)
-			} else {
-				logger.Info("Detected upgrade trigger",
-					"oldRevision", box.Status.UpdateRevision,
-					"newRevision", newStatus.UpdateRevision)
-			}
-			newStatus.Phase = agentsv1alpha1.SandboxUpgrading
-			utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
-			// Entering Upgrading from Running must not carry a Paused condition.
-			utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionPaused))
-			if requiresInstall {
-				newStatus.UpgradingPatchVersion = box.Spec.UpgradePolicy.PatchVersion
-				// Persist the attempt token before executing hooks or injecting an installer.
-				return newStatus, true
-			}
-		} else if box.Spec.Paused {
-			// The paused and resumed condition are exclusive
-			utils.RemoveSandboxCondition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
-			newStatus.Phase = agentsv1alpha1.SandboxPaused
+		if transitionFromRunning(logger, box, newStatus) {
+			return newStatus, true
 		}
 
 	case agentsv1alpha1.SandboxPaused:
