@@ -916,9 +916,11 @@ const (
 	SandboxResumeReasonResumePod = "ResumePod"
 
 	// RuntimeInitialized Reason
-	SandboxConditionRuntimeInitReasonPending   = "Pending"
-	SandboxConditionRuntimeInitReasonSucceeded = "Succeeded"
-	SandboxConditionRuntimeInitReasonFailed    = "Failed"
+	SandboxConditionRuntimeInitReasonPending                        = "Pending"
+	SandboxConditionRuntimeInitReasonSucceeded                      = "Succeeded"
+	SandboxConditionRuntimeInitReasonFailed                         = "Failed"
+	SandboxConditionRuntimeInitReasonExternalWebhookRejected        = "ExternalWebhookRejected"
+	SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata = "ExternalWebhookInvalidMetadata"
 
 	// SandboxConditionRecycling Reason
 	SandboxRecyclingReasonStarted   = "RecyclingStarted"

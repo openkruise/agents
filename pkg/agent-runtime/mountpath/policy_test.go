@@ -160,12 +160,15 @@ func TestValidateWithPolicyToleratesAttachRootSubdirs(t *testing.T) {
 }
 
 func TestValidateWithPolicyHomeIsRemovable(t *testing.T) {
-	// /home stays protected by default but removable: an image that keeps its
-	// working data there needs a way to mount over it.
-	assert.ErrorIs(t, ValidateWithPolicy("/home/user/data", "", nil), ErrUnsafeMountPath)
+	// /home tolerates descendants by default, so the workload can mount its
+	// working data beneath it while a mount on /home itself stays refused. The
+	// allow list removes the remaining protection, including that refusal.
+	assert.NoError(t, ValidateWithPolicy("/home/user/data", "", nil))
+	assert.ErrorIs(t, ValidateWithPolicy("/home", "", nil), ErrUnsafeMountPath)
 
 	policy, err := NewPolicy(nil, []string{"/home"})
 	require.NoError(t, err)
+	assert.NoError(t, ValidateWithPolicy("/home", "", policy))
 	assert.NoError(t, ValidateWithPolicy("/home/user/data", "", policy))
 }
 
@@ -345,7 +348,7 @@ func TestToleratesDescendants(t *testing.T) {
 		{name: "kernel interface stays strict", path: "/sys", want: false},
 		{name: "configuration directory stays strict", path: "/etc", want: false},
 		{name: "executable directory stays strict", path: "/usr/local/sbin", want: false},
-		{name: "removable protected directory stays strict", path: "/home", want: false},
+		{name: "user data root /home", path: "/home", want: true},
 		{name: "deployment-added core directory keeps strict coverage", path: "/opt/vendor", want: false},
 	}
 

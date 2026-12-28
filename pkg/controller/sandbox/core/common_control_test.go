@@ -1770,6 +1770,27 @@ func TestCommonControl_EnsureSandboxUpdated_InitializePath(t *testing.T) {
 			expectInitDone: true,
 		},
 		{
+			name:        "RuntimeInitialized ExternalWebhookRejected stops retrying",
+			pod:         readyPod,
+			initializer: &mockSandboxInitializer{},
+			conditions: []metav1.Condition{
+				{
+					Type:               string(agentsv1alpha1.SandboxConditionReady),
+					Status:             metav1.ConditionFalse,
+					LastTransitionTime: now,
+					Reason:             agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+				{
+					Type:               string(agentsv1alpha1.RuntimeInitialized),
+					Status:             metav1.ConditionFalse,
+					LastTransitionTime: now,
+					Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected,
+				},
+			},
+			expectReady:    metav1.ConditionFalse,
+			expectInitDone: false,
+		},
+		{
 			name:        "no RuntimeInitialized condition, skips init block entirely",
 			pod:         readyPod,
 			initializer: &mockSandboxInitializer{},

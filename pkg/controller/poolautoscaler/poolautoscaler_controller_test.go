@@ -356,6 +356,31 @@ func TestReconcile(t *testing.T) {
 			expectDesired:     int32Ptr(10),
 		},
 		{
+			name: "recreated SandboxSet starts a fresh observation window",
+			objs: []client.Object{
+				newPoolAutoscaler("test-pa", "default", "test-sbs", 30,
+					&agentsv1alpha1.CapacityPolicy{TargetAvailable: intstr.FromInt32(5)}),
+				func() *agentsv1alpha1.SandboxSet {
+					sbs := newSandboxSet("test-sbs", "default", 5, 5, 5)
+					sbs.UID = "new-pool"
+					return sbs
+				}(),
+			},
+			setupMonitors: func(r *Reconciler) {
+				// The previous pool had no available sandboxes for three samples.
+				monitor := &capacityMonitor{targetRef: "test-sbs", targetUID: "old-pool"}
+				now := time.Now()
+				for i := 3; i > 0; i-- {
+					monitor.addSampleIfDue(0, 5, now.Add(-time.Duration(i*samplingIntervalSeconds)*time.Second))
+				}
+				r.monitors[types.NamespacedName{Namespace: "default", Name: "test-pa"}] = monitor
+			},
+			req:                       ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pa", Namespace: "default"}},
+			expectSBSReplicas:         int32Ptr(5),
+			expectDesired:             int32Ptr(5),
+			expectScalingActiveReason: "InsufficientObservationWindow",
+		},
+		{
 			name: "capacity scaling blocked during observation window warm-up",
 			objs: []client.Object{
 				newPoolAutoscaler("test-pa", "default", "test-sbs", 20,
@@ -1317,6 +1342,20 @@ func TestValidateObservationParameters(t *testing.T) {
 			interval:       15,
 			expectedWindow: defaultObservationWindowSeconds,
 			expectedInt:    defaultSamplingIntervalSeconds,
+		},
+		{
+			name:           "window equal to interval falls back to defaults",
+			window:         30,
+			interval:       30,
+			expectedWindow: defaultObservationWindowSeconds,
+			expectedInt:    defaultSamplingIntervalSeconds,
+		},
+		{
+			name:           "window one second longer than interval is valid",
+			window:         31,
+			interval:       30,
+			expectedWindow: 31,
+			expectedInt:    30,
 		},
 	}
 

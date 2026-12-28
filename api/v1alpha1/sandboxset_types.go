@@ -59,10 +59,11 @@ var AnnotationsClearedOnRecycle = []string{
 var InternalKeysPreservedOnCreation = map[string]struct{}{
 	AnnotationCleanupEnabled:         {},
 	AnnotationCleanupRetainOnFailure: {},
-	// AnnotationExternalSandboxWebhook is stamped on the template's Pod template and
-	// must reach every pool sandbox: the claim engine reads it from the
-	// claimed sandbox to gate the first CSI mount. It is platform-owned (the
-	// SandboxClaim spec rejects the key), so preserving it cannot leak
+	// AnnotationExternalSandboxWebhook is stamped on the template's Pod template
+	// (or set by a SandboxClaim only to "true") and must reach every pool
+	// sandbox: the claim engine reads it from the claimed sandbox to gate the
+	// first CSI mount. SandboxClaim specs reject false/other values so a claim
+	// cannot disable the gate; preserving the boolean trigger cannot leak
 	// tenant data across claims.
 	AnnotationExternalSandboxWebhook: {},
 }

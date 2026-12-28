@@ -153,11 +153,10 @@ func TestSandboxEventHandler_Create(t *testing.T) {
 			satisfied, _, _ := scaleUpExpectation.SatisfiedExpectations(controllerKey)
 			if tt.shouldAddToQueue {
 				assert.Equal(t, controllerKey, queue.request.String())
-				assert.True(t, satisfied)
 			} else {
 				assert.Equal(t, "/", queue.request.String())
-				assert.NotEqual(t, tt.hasExpectation, satisfied)
 			}
+			assert.Equal(t, !tt.hasExpectation, satisfied)
 		})
 	}
 }
@@ -227,6 +226,18 @@ func TestSandboxEventHandler_Update(t *testing.T) {
 			name:          "startup failure clears while sandbox remains creating",
 			oldSandbox:    newSandbox(agentsv1alpha1.SandboxPending, readyFailure),
 			newSandbox:    newSandbox(agentsv1alpha1.SandboxPending, readyPending),
+			shouldEnqueue: true,
+		},
+		{
+			name:          "sandbox enters pending while it remains creating",
+			oldSandbox:    newSandbox("", nil),
+			newSandbox:    newSandbox(agentsv1alpha1.SandboxPending, readyPending),
+			shouldEnqueue: true,
+		},
+		{
+			name:          "sandbox leaves pending while it remains creating",
+			oldSandbox:    newSandbox(agentsv1alpha1.SandboxPending, readyPending),
+			newSandbox:    newSandbox(agentsv1alpha1.SandboxRunning, readyPending),
 			shouldEnqueue: true,
 		},
 		{
@@ -380,11 +391,10 @@ func TestSandboxEventHandler_Delete(t *testing.T) {
 			satisfied, _, _ := scaleDownExpectation.SatisfiedExpectations(controllerKey)
 			if tt.shouldAddToQueue {
 				assert.Equal(t, controllerKey, queue.request.String())
-				assert.True(t, satisfied)
 			} else {
 				assert.Equal(t, "/", queue.request.String())
-				assert.NotEqual(t, tt.hasExpectation, satisfied)
 			}
+			assert.Equal(t, !tt.hasExpectation, satisfied)
 		})
 	}
 }

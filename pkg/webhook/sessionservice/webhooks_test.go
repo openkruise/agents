@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	agents "github.com/openkruise/agents/api/v1alpha1"
+	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils/defaults"
 )
 
@@ -212,6 +213,18 @@ func TestDefaulting(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, agents.AddToScheme(scheme))
 	handler := &Defaulter{Decoder: admission.NewDecoder(scheme)}
+	t.Run("discard copied credentials only on creation", func(t *testing.T) {
+		obj := fixture()
+		obj.Annotations = map[string]string{sessionbinding.AccessTokenAnnotation: "previous", "example.org/note": "keep"}
+		response := handler.Handle(t.Context(), request(t, obj, nil))
+		require.True(t, response.Allowed)
+		require.Len(t, response.Patches, 1)
+		require.Equal(t, "remove", response.Patches[0].Operation)
+		require.Equal(t, "/metadata/annotations/agents.kruise.io~1access-token", response.Patches[0].Path)
+		response = handler.Handle(t.Context(), request(t, obj, fixture()))
+		require.True(t, response.Allowed)
+		require.Empty(t, response.Patches)
+	})
 	for _, token := range []*bool{nil, ptr.To(false), ptr.To(true)} {
 		obj := fixture()
 		obj.Spec.Template.Spec.AutomountServiceAccountToken = token

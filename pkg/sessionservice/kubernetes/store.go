@@ -20,6 +20,7 @@ package kubernetes
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"time"
 
@@ -111,7 +112,22 @@ func servingValue(parent *agents.SessionService) session.SessionService {
 	if limit := parent.Spec.SessionPolicy.MaxSessionsPerSandbox; limit != nil {
 		maxSessions = int(*limit)
 	}
-	return session.SessionService{Namespace: parent.Namespace, Name: parent.Name, UID: string(parent.UID), Version: parent.ResourceVersion, Ports: append([]int32(nil), parent.Spec.Ports...), Deleting: !parent.DeletionTimestamp.IsZero(), Affinity: parent.Spec.SessionPolicy.Affinity, MaxSessions: maxSessions, ExpireAfterCreation: parent.Spec.SessionPolicy.ExpireAfterCreation}
+	value := session.SessionService{
+		Namespace:           parent.Namespace,
+		Name:                parent.Name,
+		UID:                 string(parent.UID),
+		Version:             parent.ResourceVersion,
+		Ports:               append([]int32(nil), parent.Spec.Ports...),
+		Deleting:            !parent.DeletionTimestamp.IsZero(),
+		Affinity:            parent.Spec.SessionPolicy.Affinity,
+		MaxSessions:         maxSessions,
+		ExpireAfterCreation: parent.Spec.SessionPolicy.ExpireAfterCreation,
+	}
+	token := parent.Annotations[sessionbinding.AccessTokenAnnotation]
+	if sessionbinding.ValidAccessToken(token) {
+		value.AccessTokenHash = sha256.Sum256([]byte(token))
+	}
+	return value
 }
 
 func (s *Store) GetSessionService(ctx context.Context, namespace, name string) (session.SessionService, error) {
@@ -146,7 +162,7 @@ func (s *Store) GetSessionServiceByUID(ctx context.Context, uid string) (session
 }
 
 // GetMemberRuntimeToken reads credentials only for the same eligible member that was allocated.
-func (s *Store) GetMemberRuntimeToken(ctx context.Context, parent session.SessionService, route sandboxroute.Route) (string, error) {
+func (s *Store) GetMemberRuntimeToken(ctx context.Context, parent session.SessionService, route sandboxroute.Route, allowLegacyEnvd bool) (string, error) {
 	current, err := s.GetSessionService(ctx, parent.Namespace, parent.Name)
 	if err != nil {
 		return "", err
@@ -154,7 +170,7 @@ func (s *Store) GetMemberRuntimeToken(ctx context.Context, parent session.Sessio
 	if current.UID != parent.UID {
 		return "", session.ErrSessionServiceNotFound
 	}
-	if current.Deleting {
+	if current.Deleting || (!allowLegacyEnvd && current.AccessTokenHash != parent.AccessTokenHash) {
 		return "", session.ErrSessionServiceUnavailable
 	}
 	var box agents.Sandbox
@@ -171,7 +187,10 @@ func (s *Store) GetMemberRuntimeToken(ctx context.Context, parent session.Sessio
 		state != sandboxstate.Running {
 		return "", &session.Error{Reason: "BoundSandboxUnavailable"}
 	}
-	return sandboxobservation.AccessToken(&box), nil
+	if allowLegacyEnvd {
+		return sandboxobservation.AccessToken(&box), nil
+	}
+	return box.Annotations[agents.AnnotationRuntimeAccessToken], nil
 }
 
 func ownedMember(parent session.SessionService, box *agents.Sandbox) bool {

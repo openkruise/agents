@@ -115,7 +115,7 @@ func (m *SandboxManager) issueTrafficAccessToken(ctx context.Context, opts Refre
 				}()
 
 				result, issueErr = sandbox.IssueTrafficAccessToken(issueCtx, infra.IssueTrafficAccessTokenOptions{
-					Group:             opts.Namespace,
+					Namespace:         opts.Namespace,
 					RequestedValidity: m.trafficTokenOptions.RequestedValidity,
 					Validate: func(observed infra.Sandbox) error {
 						return validateTrafficTokenSandbox(observed, opts.User)

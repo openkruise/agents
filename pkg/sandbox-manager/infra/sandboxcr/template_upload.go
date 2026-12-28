@@ -49,7 +49,7 @@ import (
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
-func (i *Infra) PrepareBuildSandboxForUpload(ctx context.Context, namespace, name, token string) (*sandboxroute.Route, error) {
+func (i *Infra) PrepareBuildSandboxForUpload(ctx context.Context, namespace, name string) (*sandboxroute.Route, error) {
 	if namespace == "" || name == "" {
 		return nil, managererrors.NewError(managererrors.ErrorBadRequest, "template namespace and name are required")
 	}
@@ -72,7 +72,7 @@ func (i *Infra) PrepareBuildSandboxForUpload(ctx context.Context, namespace, nam
 	if err != nil {
 		return nil, templateError(cmp.Or(ctx.Err(), lastSelectionErr, err), "find upload Draft for template %s", name)
 	}
-	return i.initializeBuildUpload(ctx, draft, token)
+	return i.initializeBuildUpload(ctx, draft, runtimeconfig.NewDefaultAccessToken())
 }
 
 // Select the single active Draft at the newest reservation time. On error,

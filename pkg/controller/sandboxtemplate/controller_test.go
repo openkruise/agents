@@ -114,6 +114,9 @@ func TestVersionPhases(t *testing.T) {
 		timeout   time.Duration
 		expired   bool
 		condition string
+		// createErr refuses the build Sandbox create, as a quota or an
+		// admission webhook does.
+		createErr error
 	}{
 		{name: "Draft waits", phase: api.SandboxTemplatePhasePending},
 		{name: "Draft default timeout waits", age: 20 * time.Minute, phase: api.SandboxTemplatePhasePending},
@@ -122,6 +125,7 @@ func TestVersionPhases(t *testing.T) {
 		{name: "Draft shorter timeout expires", age: 10 * time.Minute, timeout: 5 * time.Minute, expired: true},
 		{name: "Draft longer timeout waits", age: 90 * time.Minute, timeout: 2 * time.Hour, phase: api.SandboxTemplatePhasePending},
 		{name: "Draft longer timeout expires", age: 3 * time.Hour, timeout: 2 * time.Hour, expired: true},
+		{name: "Draft expires while its build sandbox cannot be created", age: 40 * time.Minute, createErr: errors.New("quota exceeded"), expired: true},
 		{name: "unsubmitted Ready record is retained", age: 2 * time.Hour, phase: api.SandboxTemplatePhaseReady, mutate: func(v *api.SandboxTemplate) {
 			v.Status.Phase, v.Status.ObservedGeneration = api.SandboxTemplatePhaseReady, v.Generation
 		}},
@@ -161,6 +165,12 @@ func TestVersionPhases(t *testing.T) {
 				tt.mutate(version)
 			}
 			r := modelReconciler(t, version)
+			if tt.createErr != nil {
+				withPlaceholderImage(t)
+				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+					return tt.createErr
+				}})
+			}
 			r.Options.Timeout = DefaultBuildTimeout
 			if tt.timeout > 0 {
 				r.Options.Timeout = tt.timeout

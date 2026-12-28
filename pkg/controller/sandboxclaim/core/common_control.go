@@ -21,10 +21,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
@@ -174,23 +176,43 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	remaining := desiredReplicas - currentCount
 	batchSize := min(int(remaining), MaxClaimBatchSize)
 
-	// Step 8: Perform claim
-	claimed, err := c.claimSandboxes(ctx, claim, sandboxSet, batchSize)
+	// Step 8: Perform claim, bounded by an explicit ClaimTimeout so a slow
+	// external approval cannot hold a reconcile worker and locked sandbox past
+	// the user-configured deadline. A nil ClaimTimeout keeps the established
+	// contract of waiting for pool stock indefinitely.
+	hasClaimDeadline := claim.Spec.ClaimTimeout != nil && claim.Spec.ClaimTimeout.Duration > 0 &&
+		args.NewStatus.ClaimStartTime != nil && !args.NewStatus.ClaimStartTime.IsZero()
+	claimStart := time.Now()
+	claimCtx := ctx
+	cancel := func() {}
+	if hasClaimDeadline {
+		claimStart = args.NewStatus.ClaimStartTime.Time
+		claimCtx, cancel = context.WithDeadline(ctx, claimStart.Add(claim.Spec.ClaimTimeout.Duration))
+	}
+	claimed, err := c.claimSandboxes(claimCtx, claim, sandboxSet, batchSize)
+	cancel()
+	args.NewStatus.ClaimedReplicas = currentCount + int32(claimed) // #nosec G115 -- K8s object count
 	if err != nil {
-		if errors.Is(err, externalhook.ErrMisconfigured) {
-			// Terminal configuration error: retrying only burns pool instances
-			// until ClaimTimeout. Complete with the real reason, retaining any
-			// instances this batch already claimed.
+		if reason := externalWebhookTerminalReason(err); reason != "" {
+			// Terminal configuration error, invalid gate metadata, or definitive
+			// external refusal: retrying only burns pool instances until ClaimTimeout.
+			// Complete with the real reason, retaining any instances this batch
+			// already claimed.
 			msg := err.Error()
-			log.Info("External webhook misconfigured, completing claim without retry", "err", err)
-			c.recorder.Event(claim, "Warning", "ExternalWebhookMisconfigured", msg)
-			args.NewStatus.ClaimedReplicas = currentCount + int32(claimed) // #nosec G115 -- K8s object count
-			TransitionToCompleted(args.NewStatus, "ExternalWebhookMisconfigured", msg)
+			log.Info("External webhook terminal failure, completing claim without retry", "reason", reason, "err", err)
+			c.recorder.Event(claim, "Warning", reason, msg)
+			TransitionToCompleted(args.NewStatus, reason, msg)
+			if claimed > 0 {
+				sandboxset.IncSandboxesClaimedTotal(sandboxSet.Namespace, sandboxSet.Name, claimed)
+			}
+			sandboxSetClaimsTotal.WithLabelValues(claim.Namespace, "failed").Inc()
 			return NoRequeue(), nil
 		}
 		if errors.Is(err, ErrInvalidClaimSpec) {
 			// Strip the generic "failed to build claim options" wrapper so users
-			// see the actual validation reason in status and events.
+			// see the actual validation reason in status and events. This must be
+			// checked before the timeout branch: an already-expired deadline must
+			// not mask invalid input as ClaimTimeoutReached.
 			msg := err.Error()
 			if inner := errors.Unwrap(err); inner != nil {
 				msg = inner.Error()
@@ -200,13 +222,18 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 			TransitionToCompleted(args.NewStatus, "InvalidClaimSpec", msg)
 			return NoRequeue(), nil
 		}
+		if hasClaimDeadline && errors.Is(claimCtx.Err(), context.DeadlineExceeded) {
+			elapsed := time.Since(claimStart)
+			log.Info("Claim timeout reached while claiming sandboxes", "elapsed", elapsed, "err", err)
+			transitionToCompletedWithTimeout(args.NewStatus, elapsed, claim)
+			return RequeueImmediately(), nil
+		}
 		log.Error(err, "Claim attempts completed with errors",
 			"claimed", claimed, "attempted", batchSize)
 	}
 
 	// Step 9: Update final count and status
-	finalCount := currentCount + int32(claimed) // #nosec G115 -- K8s object count
-	args.NewStatus.ClaimedReplicas = finalCount
+	finalCount := args.NewStatus.ClaimedReplicas
 	args.NewStatus.Message = fmt.Sprintf("Claiming sandboxes: %d/%d claimed", finalCount, desiredReplicas)
 
 	// Step 10: Record results and determine requeue strategy
@@ -309,22 +336,28 @@ func (c *commonControl) claimSandboxes(ctx context.Context, claim *agentsv1alpha
 	limiter := rate.NewLimiter(rate.Inf, batchSize)
 	// Attempt to claim sandboxes concurrently using DoItSlowly
 	claimedCount, err := utils.DoItSlowly(batchSize, InitialClaimBatchSize, func() error {
-		// Pass nil for rand so the engine uses global rand (concurrent-safe).
-		sbx, claimMetrics, claimErr := claimengine.TryClaimSandbox(ctx, opts, &c.pickCache, c.cache, claimLockChannel, limiter)
-		// Claim results exist as soon as an instance was bound, so record them on the
-		// failure path too: a post-binding failure is a claim outcome, not a no-op.
-		recordSandboxClaims(claimMetrics.ClaimResults)
-		if claimErr != nil {
+		// Repick within this replica's worker. Exhausted attempts follow the
+		// normal batch requeue policy, even when ClaimTimeout is unset.
+		for attempt := 1; ; attempt++ {
+			sbx, claimMetrics, claimErr := claimengine.TryClaimSandbox(ctx, opts, &c.pickCache, c.cache, claimLockChannel, limiter)
+			// Record bound instances even when post-processing failed.
+			recordSandboxClaims(claimMetrics.ClaimResults)
+			if claimErr == nil {
+				log.Info("Successfully claimed sandbox",
+					"sandbox", sbx.GetName(),
+					"totalCost", claimMetrics.Total,
+					"pickAndLock", claimMetrics.PickAndLock,
+					"initRuntime", claimMetrics.InitRuntime)
+				return nil
+			}
+			var retry claimengine.RetriableError
+			if attempt < claimengine.DefaultMaxClaimAttempts && ctx.Err() == nil &&
+				errors.As(claimErr, &retry) && retry.WarmPoolConflict {
+				continue
+			}
 			log.Error(claimErr, "Failed to claim sandbox")
 			return claimErr
 		}
-
-		log.Info("Successfully claimed sandbox",
-			"sandbox", sbx.GetName(),
-			"totalCost", claimMetrics.Total,
-			"pickAndLock", claimMetrics.PickAndLock,
-			"initRuntime", claimMetrics.InitRuntime)
-		return nil
 	})
 
 	if claimedCount > 0 {
@@ -334,9 +367,23 @@ func (c *commonControl) claimSandboxes(ctx context.Context, claim *agentsv1alpha
 	return claimedCount, err
 }
 
-// validateClaimReservedIdentityKeys rejects claim specs that set system-owned
-// sandbox identity keys.
-func validateClaimReservedIdentityKeys(claim *agentsv1alpha1.SandboxClaim) error {
+// externalWebhookTerminalReason maps the external gate terminal errors onto
+// their claim completion reasons.
+func externalWebhookTerminalReason(err error) string {
+	switch {
+	case errors.Is(err, externalhook.ErrInvalidMetadata):
+		return "ExternalWebhookInvalidMetadata"
+	case errors.Is(err, externalhook.ErrRejected):
+		return "ExternalWebhookRejected"
+	case errors.Is(err, externalhook.ErrMisconfigured):
+		return "ExternalWebhookMisconfigured"
+	}
+	return ""
+}
+
+// validateClaimReservedKeys rejects claim specs that set system-owned
+// sandbox identity keys or try to disable the external webhook trigger.
+func validateClaimReservedKeys(claim *agentsv1alpha1.SandboxClaim) error {
 	if _, exists := claim.Spec.Annotations[agentsv1alpha1.AnnotationSandboxTemplate]; exists {
 		return fmt.Errorf("%w: baseline template annotation is system-owned", ErrInvalidClaimSpec)
 	}
@@ -346,12 +393,54 @@ func validateClaimReservedIdentityKeys(claim *agentsv1alpha1.SandboxClaim) error
 	if _, exists := claim.Spec.Annotations[agentsv1alpha1.AnnotationSandboxID]; exists {
 		return fmt.Errorf("%w: annotation %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.AnnotationSandboxID)
 	}
+	// A claim may arm the gate by setting the external webhook trigger to
+	// "true", but any other value (including false) is rejected so a claim
+	// cannot disable a template-armed gate.
+	for _, metadata := range []struct {
+		kind   string
+		values map[string]string
+	}{
+		{kind: "annotation", values: claim.Spec.Annotations},
+		{kind: "label", values: claim.Spec.Labels},
+	} {
+		if value, exists := metadata.values[agentsv1alpha1.AnnotationExternalSandboxWebhook]; exists && !strings.EqualFold(value, "true") {
+			return fmt.Errorf("%w: %s %q may only be set to \"true\" by SandboxClaim", ErrInvalidClaimSpec, metadata.kind, agentsv1alpha1.AnnotationExternalSandboxWebhook)
+		}
+	}
+	return nil
+}
+
+// resolveTemplate resolves an inline or referenced SandboxTemplate for the
+// pool, returning nil when the SandboxSet carries neither.
+func (c *commonControl) resolveTemplate(ctx context.Context, sandboxSet *agentsv1alpha1.SandboxSet) (*corev1.PodTemplateSpec, error) {
+	if sandboxSet == nil {
+		return nil, nil
+	}
+	if sandboxSet.Spec.TemplateRef != nil && c.Client == nil {
+		return nil, fmt.Errorf("cannot resolve sandbox template %q: client is not configured", sandboxSet.Spec.TemplateRef.Name)
+	}
+	return utils.GetTemplateSpec(ctx, c.Client, sandboxSet.Namespace, &sandboxSet.Spec)
+}
+
+// validateExternalWebhookMetadata validates claim-armed gate metadata before
+// option construction. Template-armed candidates are validated per candidate in
+// the claim engine once the candidate's own metadata is known.
+func (c *commonControl) validateExternalWebhookMetadata(claim *agentsv1alpha1.SandboxClaim) error {
+	if !externalhook.HasMetadataValidator() || !externalhook.Enabled(claim.Spec.Annotations, claim.Spec.Labels) {
+		return nil
+	}
+	if err := externalhook.ValidateMetadata(claim.Spec.Annotations, claim.Spec.Labels); err != nil {
+		return fmt.Errorf("%w: %w: %v", ErrInvalidClaimSpec, externalhook.ErrInvalidMetadata, err)
+	}
 	return nil
 }
 
 // buildClaimOptions constructs claim.Options for TryClaimSandbox
 func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1alpha1.SandboxClaim, sandboxSet *agentsv1alpha1.SandboxSet) (claimengine.Options, error) {
-	if err := validateClaimReservedIdentityKeys(claim); err != nil {
+	if err := validateClaimReservedKeys(claim); err != nil {
+		return claimengine.Options{}, err
+	}
+	if err := c.validateExternalWebhookMetadata(claim); err != nil {
 		return claimengine.Options{}, err
 	}
 	// finalProbes is the effective probe set the policy is validated against:
@@ -528,7 +617,7 @@ func (c *commonControl) applyInitRuntimeOptions(ctx context.Context, opts *claim
 	// templates name it "runtime", while the injected runtime sidecar is named
 	// "agent-runtime".
 	if !hasAgentRuntime {
-		podTemplateSpec, err := utils.GetTemplateSpec(ctx, c.Client, sandboxSet.Namespace, &sandboxSet.Spec)
+		podTemplateSpec, err := c.resolveTemplate(ctx, sandboxSet)
 		if err != nil {
 			if sandboxSet.Spec.TemplateRef != nil {
 				logger.Error(err, "failed to get sandbox template for checking agent runtime", "template", sandboxSet.Spec.TemplateRef.Name)

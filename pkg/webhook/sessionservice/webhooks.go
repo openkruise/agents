@@ -35,6 +35,7 @@ import (
 
 	agents "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/discovery"
+	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/defaults"
 	"github.com/openkruise/agents/pkg/webhook/types"
@@ -66,6 +67,10 @@ func (h *Defaulter) Handle(_ context.Context, req admission.Request) admission.R
 		return admission.Errored(http.StatusBadRequest, err)
 	}
 	original := obj.DeepCopy()
+	if req.Operation == admissionv1.Create {
+		// A manifest copied from a deleted service must not reactivate its token.
+		delete(obj.Annotations, sessionbinding.AccessTokenAnnotation)
+	}
 	if obj.Spec.Template != nil {
 		defaults.SetDefaultPodSpec(&obj.Spec.Template.Spec)
 	}

@@ -175,13 +175,13 @@ func TestCloneSandbox_CSIMountLimit(t *testing.T) {
 			}
 			t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
-			sbx, _, err := testInfra.CloneSandbox(t.Context(), infra.CloneSandboxOptions{
+			sbx, _, err := testInfra.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
 				User:             "test-user",
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 20 * time.Millisecond,
-				CloneTimeout:     time.Second,
+				CreateTimeout:    time.Second,
 				Mounts:           cloneTestMounts(t, testInfra, tt.requestCount),
-			})
+			}})
 			require.Error(t, err)
 			assert.Nil(t, sbx)
 			if tt.wantCreate {

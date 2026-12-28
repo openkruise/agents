@@ -25,6 +25,7 @@ import (
 // ShutdownTimeout) stay in pkg/sandbox-manager/consts.
 const (
 	DefaultPoolingCandidateCounts = 100
+	DefaultMaxClaimAttempts       = 10
 	DefaultWaitReadyTimeout       = 60 * time.Second
 	DefaultClaimWorkers           = 500
 	DefaultCreateQPS              = 49

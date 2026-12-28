@@ -196,17 +196,17 @@ func TestTemplateCatalogSelection(t *testing.T) {
 		ready, pending, failed = v1alpha1.SandboxTemplatePhaseReady, v1alpha1.SandboxTemplatePhasePending, v1alpha1.SandboxTemplatePhaseFailed
 	)
 	for _, tt := range []struct {
-		name                          string
-		older, newer                  v1alpha1.SandboxTemplateBuildPhase
-		tie, invalid, deleting, stale bool
-		want                          string
-		count                         int
+		name                                  string
+		older, newer                          v1alpha1.SandboxTemplateBuildPhase
+		tie, differentLimits, deleting, stale bool
+		want                                  string
+		count                                 int
 	}{
 		{name: "ready beats newer pending", older: ready, newer: pending, want: olderID, count: 2},
 		{name: "ready beats newer failed", older: ready, newer: failed, want: olderID, count: 2},
 		{name: "unready group newest", older: pending, newer: failed, want: newerID, count: 2},
 		{name: "tie uses build name", older: ready, newer: ready, tie: true, want: newerID, count: 2},
-		{name: "projection does not impose manager policy", older: pending, newer: ready, invalid: true, want: newerID, count: 2},
+		{name: "different requests and limits", older: pending, newer: ready, differentLimits: true, want: newerID, count: 2},
 		{name: "cleanup excluded", older: pending, newer: ready, deleting: true, want: olderID, count: 1},
 		{name: "latest created ready", older: ready, newer: ready, want: newerID, count: 2},
 		{name: "unready tie uses build name", older: pending, newer: failed, tie: true, want: newerID, count: 2},
@@ -219,7 +219,7 @@ func TestTemplateCatalogSelection(t *testing.T) {
 			if tt.tie {
 				newer.CreationTimestamp = older.CreationTimestamp
 			}
-			if tt.invalid {
+			if tt.differentLimits {
 				newer.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("500m")
 			}
 			if tt.stale {
@@ -244,8 +244,11 @@ func TestTemplateCatalogSelection(t *testing.T) {
 				require.NotNil(t, build)
 				assert.Equal(t, tt.want, build.BuildID)
 			}
-			if tt.invalid {
-				assert.False(t, entries[0].Build.ProjectionValid)
+			if tt.differentLimits {
+				require.Len(t, entries[0].Build.Resources, 1)
+				unit := entries[0].Build.Resources[0]
+				assert.Equal(t, int64(2000), unit.Requests.CPUMilli)
+				assert.Equal(t, int64(500), unit.Limits.CPUMilli)
 			}
 		})
 	}
@@ -313,7 +316,7 @@ func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, build)
 			assert.Equal(t, pin, build.BuildID)
-			assert.Equal(t, "checkpoint", build.CheckpointID)
+			assert.Equal(t, string(winner.UID), build.Revision)
 		})
 	}
 }

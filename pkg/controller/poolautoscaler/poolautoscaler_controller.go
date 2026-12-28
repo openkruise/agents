@@ -48,6 +48,7 @@ func init() {
 		"Max concurrent workers for PoolAutoscaler controller.")
 	flag.IntVar(&observationWindowSeconds, "poolautoscaler-observation-window-seconds", observationWindowSeconds,
 		"Observation window in seconds for PoolAutoscaler capacity monitoring. "+
+			"The window must be longer than the sampling interval. "+
 			"Samples within this window are averaged before making scaling decisions.")
 	flag.IntVar(&samplingIntervalSeconds, "poolautoscaler-sampling-interval-seconds", samplingIntervalSeconds,
 		"Sampling interval in seconds for PoolAutoscaler capacity monitoring. "+
@@ -80,14 +81,15 @@ const scaleTargetRefNameIndex = "spec.scaleTargetRef.name"
 const conflictRequeueInterval = 30 * time.Second
 
 // validateObservationParameters guards the observation window flags against
-// values that would break the controller: a zero sampling interval causes an
-// integer divide-by-zero panic and a zero requeueAfter busy loop; a negative
-// window or a window smaller than the interval silently breaks the scale-down
-// warm-up guard. Invalid values fall back to the defaults instead of returning
-// an error, because Add runs in the shared controller-manager process and an
-// error here would take down all other controllers.
+// values that would break the controller. A zero sampling interval causes an
+// integer divide-by-zero panic and a zero requeueAfter busy loop. Warm-up
+// requires at least two samples. If the window equals the interval, even a
+// slight delay causes the previous sample to expire before the next arrives.
+// Invalid values fall back to the defaults instead of returning an error,
+// because Add runs in the shared controller-manager process and an error
+// here would take down all other controllers.
 func validateObservationParameters() {
-	if samplingIntervalSeconds <= 0 || observationWindowSeconds <= 0 || observationWindowSeconds < samplingIntervalSeconds {
+	if samplingIntervalSeconds <= 0 || observationWindowSeconds <= 0 || observationWindowSeconds <= samplingIntervalSeconds {
 		klog.Warningf("Invalid PoolAutoscaler observation parameters (poolautoscaler-observation-window-seconds=%d, poolautoscaler-sampling-interval-seconds=%d); "+
 			"falling back to defaults (poolautoscaler-observation-window-seconds=%d, poolautoscaler-sampling-interval-seconds=%d)",
 			observationWindowSeconds, samplingIntervalSeconds,
@@ -271,11 +273,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	statusReplicas := sbs.Status.Replicas
 	statusAvailable := sbs.Status.AvailableReplicas
 
-	avgAvailable, avgReplicas, _ := r.observeAndAggregate(ctx, pa, statusAvailable, statusReplicas)
-
-	// Retrieve the monitor early — needed for the warm-up check and requeue logic.
-	key := types.NamespacedName{Namespace: pa.Namespace, Name: pa.Name}
-	monitor := r.getOrCreateMonitorFor(key, pa.UID, pa.Spec.ScaleTargetRef.Name)
+	monitor := r.getOrCreateMonitorFor(req.NamespacedName, pa.UID, sbs.Name, sbs.UID)
+	avgAvailable, avgReplicas, _ := monitor.observeAndAggregate(ctx, statusAvailable, statusReplicas)
 
 	result, err := r.computeDesiredReplicas(ctx, pa, specReplicas, avgReplicas, avgAvailable)
 	if err != nil {
@@ -319,7 +318,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	var cooldownRemaining time.Duration
 	if result.source != sourceCron {
 		var blocked bool
-		desiredReplicas, blocked, cooldownRemaining = r.applyStabilizationWindow(pa, specReplicas, desiredReplicas)
+		desiredReplicas, blocked, cooldownRemaining = r.applyStabilizationWindow(pa, monitor, specReplicas, desiredReplicas)
 		if blocked {
 			// The bound-limited value was discarded in favor of the current spec.
 			limited, limitReason = false, ""

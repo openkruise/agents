@@ -54,7 +54,7 @@ func (v *SandboxView) Info() infra.SandboxInfo {
 
 func (v *SandboxView) Credentials() infra.SandboxCredentials { return v.credentials }
 
-func (v *SandboxView) GetGroup() string           { return v.info.Group }
+func (v *SandboxView) GetNamespace() string       { return v.info.Namespace }
 func (v *SandboxView) GetName() string            { return v.info.Name }
 func (v *SandboxView) GetSandboxID() string       { return v.info.ID }
 func (v *SandboxView) GetState() (string, string) { return v.info.State, v.info.Reason }

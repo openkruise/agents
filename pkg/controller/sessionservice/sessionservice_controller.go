@@ -45,6 +45,7 @@ import (
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
 var controllerKind = agents.GroupVersion.WithKind("SessionService")
@@ -150,6 +151,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	log := logf.FromContext(ctx).WithValues("sessionService", req.NamespacedName, "sessionServiceUID", parent.UID)
 	ctx = logf.IntoContext(ctx, log)
+	// Only absence requests issuance. Replacing a nonempty value during
+	// reconciliation would silently rotate a credential distributed to clients.
+	// The Gateway rejects malformed values until an administrator corrects
+	// the annotation or removes it to request a new token.
+	if token := parent.Annotations[sessionbinding.AccessTokenAnnotation]; token == "" {
+		// Fence competing issuers and stale observations of a recreated service.
+		// The patch response also supplies the resource version for status updates.
+		base := parent.DeepCopy()
+		if parent.Annotations == nil {
+			parent.Annotations = make(map[string]string)
+		}
+		parent.Annotations[sessionbinding.AccessTokenAnnotation] = runtimeconfig.NewDefaultAccessToken()
+		if err := r.Patch(ctx, parent, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, fmt.Errorf("issue SessionService access token: %w", err)
+		}
+		log.Info("Issued SessionService access token")
+	} else if r.recorder != nil && !sessionbinding.ValidAccessToken(token) {
+		r.recorder.Eventf(parent, corev1.EventTypeWarning, "InvalidAccessToken",
+			"Invalid access token format. Correct the %s annotation or remove it to issue a new token.", sessionbinding.AccessTokenAnnotation)
+	}
 	var snapshot agents.SandboxList
 	if err := r.List(ctx, &snapshot, client.InNamespace(parent.Namespace),
 		client.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(parent.UID)},

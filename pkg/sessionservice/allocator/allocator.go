@@ -18,6 +18,7 @@ package allocator
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"slices"
 	"sort"
@@ -133,19 +134,19 @@ func allocationRoute(member session.SessionServiceMember) sandboxroute.Route {
 	return route
 }
 
-// Create applies affinity and capacity to a newly generated Session identity.
-// Any uncertain write pins this operation to verifying the original target.
-func (a *Allocator) Create(ctx context.Context, parent session.SessionService, sessionID string) (sandboxroute.Route, error) {
-	return a.allocate(ctx, parent, sessionID, true)
+// CreateWithRouteFilter checks route eligibility on each fresh snapshot before
+// committing a new binding. Existing bindings are never moved by this filter.
+func (a *Allocator) CreateWithRouteFilter(ctx context.Context, parent session.SessionService, sessionID string, eligible func(sandboxroute.Route) bool) (sandboxroute.Route, error) {
+	return a.allocate(ctx, parent, sessionID, true, eligible)
 }
 
 // Resolve never creates a missing binding or initiates migration. It waits for
 // an already Moving binding within the caller's allocation budget.
 func (a *Allocator) Resolve(ctx context.Context, parent session.SessionService, sessionID string) (sandboxroute.Route, error) {
-	return a.allocate(ctx, parent, sessionID, false)
+	return a.allocate(ctx, parent, sessionID, false, nil)
 }
 
-func (a *Allocator) allocate(ctx context.Context, parent session.SessionService, sessionID string, mayCreate bool) (sandboxroute.Route, error) {
+func (a *Allocator) allocate(ctx context.Context, parent session.SessionService, sessionID string, mayCreate bool, routeEligible func(sandboxroute.Route) bool) (sandboxroute.Route, error) {
 	if !sessionbinding.ValidSessionID(sessionID) {
 		return sandboxroute.Route{}, session.ErrInvalidSession
 	}
@@ -205,7 +206,7 @@ func (a *Allocator) allocate(ctx context.Context, parent session.SessionService,
 			}
 			// A capacity rejection retries another observed member. Success or an
 			// unknown result pins subsequent observations to the selected target.
-			target, err := selectAllocationMember(snapshot, storageFull)
+			target, err := selectAllocationMember(snapshot, storageFull, routeEligible)
 			if err != nil {
 				return sandboxroute.Route{}, err
 			}
@@ -343,7 +344,7 @@ func validateAllocationSessionService(current, admitted session.SessionService, 
 
 // Least-session selection counts every durable record. Lowering the user
 // limit never evicts existing Sessions; encoding enforces platform budgets.
-func selectAllocationMember(snapshot session.SessionServiceSnapshot, storageFull map[string]string) (session.SessionServiceMember, error) {
+func selectAllocationMember(snapshot session.SessionServiceSnapshot, storageFull map[string]string, routeEligible func(sandboxroute.Route) bool) (session.SessionServiceMember, error) {
 	eligible := []session.SessionServiceMember{}
 	hasHealthyMember := false
 	limit := snapshot.SessionService.MaxSessions
@@ -352,6 +353,9 @@ func selectAllocationMember(snapshot session.SessionServiceSnapshot, storageFull
 	}
 	for _, member := range snapshot.Members {
 		if member.Draining || !servingMemberAvailable(member) {
+			continue
+		}
+		if routeEligible != nil && !routeEligible(member.Route) {
 			continue
 		}
 		hasHealthyMember = true
@@ -374,7 +378,11 @@ func selectAllocationMember(snapshot session.SessionServiceSnapshot, storageFull
 	return eligible[0], nil
 }
 
-// Controller status and unrelated metadata updates do not change admission.
+// A zero admitted hash means the caller did not require a service credential.
+// Authenticated requests must retain the exact credential used at admission.
 func sameAdmissionPolicy(current, admitted session.SessionService) bool {
-	return current.UID == admitted.UID && current.Namespace == admitted.Namespace && current.Name == admitted.Name && current.Affinity == admitted.Affinity && current.MaxSessions == admitted.MaxSessions && current.ExpireAfterCreation == admitted.ExpireAfterCreation && slices.Equal(current.Ports, admitted.Ports)
+	return current.UID == admitted.UID && current.Namespace == admitted.Namespace && current.Name == admitted.Name &&
+		current.Affinity == admitted.Affinity && current.MaxSessions == admitted.MaxSessions &&
+		current.ExpireAfterCreation == admitted.ExpireAfterCreation && slices.Equal(current.Ports, admitted.Ports) &&
+		(admitted.AccessTokenHash == [sha256.Size]byte{} || current.AccessTokenHash == admitted.AccessTokenHash)
 }

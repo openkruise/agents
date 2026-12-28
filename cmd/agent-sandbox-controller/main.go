@@ -468,6 +468,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Execute all registered controller setup hooks. Unlike per-controller
+	// SetupHook extension points, these run unconditionally regardless of
+	// feature gates or CRD discovery; distributions register them in
+	// inner_*.go files.
+	if err := executeControllerSetupHooks(mgr); err != nil {
+		setupLog.Error(err, "unable to execute controller setup hooks")
+		os.Exit(1)
+	}
+
 	// Execute all registered CA binding callbacks. Community bindings are
 	// registered in ca_binding.go; enterprise bindings in inner_ca_binding.go.
 	// This keeps main.go free of binding details and avoids merge conflicts

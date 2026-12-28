@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -625,6 +626,86 @@ func TestInitialize_ExternalWebhookGate(t *testing.T) {
 		assert.Equal(t, 1, fa.called)
 		assert.Same(t, box, fa.got)
 	})
+
+	t.Run("approval blocks runtime re-init before access token delivery", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer srv.Close()
+
+		decline := errors.New("denied before runtime re-init")
+		fa := &fakeGateApprover{err: decline}
+		externalhook.Register(fa)
+		t.Cleanup(func() { externalhook.Register(nil) })
+
+		fc := newClient()
+		box := newArmedBox()
+		initJSON, err := json.Marshal(runtimeconfig.InitRuntimeOptions{AccessToken: "secret-token"})
+		require.NoError(t, err)
+		box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = string(initJSON)
+		box.Annotations[agentsv1alpha1.AnnotationRuntimeURL] = srv.URL
+		box.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken] = "secret-token"
+
+		err = Initialize(t.Context(), box, &agentsv1alpha1.SandboxStatus{}, fc, fc, storages.NewStorageProvider())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, decline)
+		assert.Equal(t, 1, fa.called)
+		assert.Zero(t, hits.Load(), "runtime /init must not be called before approval")
+	})
+}
+
+func TestDefaultSandboxInitializer_ExternalWebhookFailures(t *testing.T) {
+	tests := []struct {
+		name       string
+		initErr    error
+		wantReason string
+	}{
+		{
+			name:       "explicit rejection",
+			initErr:    fmt.Errorf("%w: declined", externalhook.ErrRejected),
+			wantReason: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected,
+		},
+		{
+			name:       "invalid metadata",
+			initErr:    fmt.Errorf("%w: too many parameters", externalhook.ErrInvalidMetadata),
+			wantReason: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata,
+		},
+		{
+			name:       "generic error",
+			initErr:    errors.New("initialization failed"),
+			wantReason: agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			externalhook.Register(&fakeGateApprover{err: tt.initErr})
+			t.Cleanup(func() { externalhook.Register(nil) })
+
+			fc := fake.NewClientBuilder().WithScheme(scheme).Build()
+			recorder := record.NewFakeRecorder(10)
+			initializer := &defaultSandboxInitializer{
+				client:          fc,
+				apiReader:       fc,
+				storageRegistry: storages.NewStorageProvider(),
+				recorder:        recorder,
+			}
+			box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+				Name:        "test-sandbox-webhook-failure",
+				Namespace:   "default",
+				Annotations: map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"},
+			}}
+			newStatus := &agentsv1alpha1.SandboxStatus{}
+			err := initializer.Initialize(t.Context(), box, newStatus)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, tt.initErr)
+			initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+			require.NotNil(t, initCond)
+			assert.Equal(t, metav1.ConditionFalse, initCond.Status)
+			assert.Equal(t, tt.wantReason, initCond.Reason)
+		})
+	}
 }
 
 func TestDefaultSandboxInitializer(t *testing.T) {

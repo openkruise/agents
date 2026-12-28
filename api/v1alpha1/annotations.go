@@ -50,7 +50,8 @@ const (
 	// "true" on a sandbox (via the SandboxTemplate pod template or the
 	// SandboxClaim labels/annotations), the controller synchronously asks the
 	// registered external component for approval before delivering mounts
-	// after pod recreation and during claim post-processing. Absent by
+	// after pod recreation and during claim post-processing. A SandboxClaim may
+	// set this key only to "true"; false/other values are rejected. Absent by
 	// default: sandboxes without it keep the legacy behavior unchanged.
 	AnnotationExternalSandboxWebhook = InternalPrefix + "external-sandbox-webhook"
 

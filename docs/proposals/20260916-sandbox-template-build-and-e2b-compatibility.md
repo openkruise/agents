@@ -771,7 +771,6 @@ Content-Type: application/json
 | No Ready Version during creation | The same create-path not-found response as a missing template. |
 | Name conflict during admission, V2 detail lookup or deletion, or a changed submission | 409. |
 | Malformed Build ID | Submission returns 400. Status returns 404. Neither operation waits for the cache. |
-| Unsupported workload projection | Both template lists skip the affected group before pagination. Detail requests that need the unsupported projection return 400. |
 | Other bad protocol input | 400. |
 | Temporary resource-creation, cache, or runtime failure | An unavailable response, never a fabricated success. |
 
@@ -789,9 +788,18 @@ its transition time. A nonzero `logsOffset`, a zero `limit`, or a `warn` or
 Failed Builds keep their diagnostic in `reason.message`. BuildInfo carries T/B, name/alias, and
 default tags — never CR status, artifact identifiers, or runtime
 credentials. Pool and legacy Checkpoint responses keep their existing
-`envdVersion` of `0.1.1`. Build groups advertise `0.2.10`. List entries
-and projected Build details require one business container with matching requests
-and limits in whole CPUs and MiB. Spawn counters are not introduced.
+`envdVersion` of `0.1.1`. Build groups advertise `0.2.10`. Spawn counters are not introduced.
+
+Manager describes both pools and selected Builds as Templates with independently
+sized resource units. OpenKruise reports one unit per business container, with
+optional requests and limits. Each amount is rounded up to an integer number
+of millicores for CPU or bytes for memory and disk. Zero means unspecified.
+For each resource, E2B uses the unit's limit when set, falling back to its
+request and then zero. Lists and details sum the units before rounding up
+to whole cores and MiB. Values fit the signed 32-bit
+response fields, with minima of 1 CPU, 128 MiB of memory and 0 MiB of disk.
+Resource declarations never hide a template or cause a detail request to fail.
+This conversion affects only template display.
 
 ## Build Execution
 
@@ -1007,10 +1015,14 @@ status:
 ```
 
 `name` locates the Version-owned Checkpoint for validation and cleanup.
-`value` is passed to the existing clone lookup indexed by
-`status.checkpointId`. Neither identifier is an OCI image.
+`value` must match its `status.checkpointId` and identifies the capture
+to restore. Neither identifier is an OCI image.
 
 ### Instance Creation
+
+For creation, E2B strips one trailing `:default` from `templateID` for all
+sources. Manager forwards this single source to the backend. Templates
+and snapshots retain their separate management operations.
 
 Sandbox creation and V1 template details share the same Build lookup.
 They consult legacy sources only when no Build or group matches. A group
@@ -1022,22 +1034,22 @@ without a Ready Build returns 400 on creation and 404 on V1 detail lookup.
 | Group with a default Ready captured Version | Checkpoint clone using the artifact value and the accepted Version workload. The namespace/label, Version identity, and artifact ownership are validated before materialization. |
 | Group with a default Ready static Version | Inline cold-start Sandbox from the Version workload. No companion pool is required or created. |
 | Build ID B of a Ready Version | The same static or captured delivery, pinned to that Build. A name shaped like a Build ID resolves as B first, then as T. |
-| Existing legacy checkpoint ID | Existing clone behavior through its Checkpoint-owned recovery template, when no pool or group resolves the name. |
+| Existing legacy checkpoint ID | Restore the Checkpoint-owned recovery template. After a Build miss, the first matching pool or snapshot lookup wins. |
 | Group without an eligible Ready Version | Rejected. A cleanup-marked Version is never consumed, and a captured Build never falls back to its original image. |
 
-Manager uses the same creation-time and Build ID ordering for the catalog
-and named delivery. Infra lists lightweight candidates from the template's
-namespace and reports which Builds are deliverable. Manager selects the
-newest deliverable candidate, then reads its full Build from the cache and
-checks that the name, Version UID, and checkpoint ID still match. An exact
-Build ID needs one cached Version lookup. If that lookup finds no Build, a
-Build-shaped reference falls back to the logical name.
+OpenKruise uses the same ordering for the catalog and named delivery.
+The newest deliverable Build wins, with larger Build IDs breaking ties.
+The catalog also reports the newest Build's progress independently.
+An exact Build ID needs one cached Version lookup. If the ID is absent,
+the backend tries the logical name.
 
-Infra carries the resolved Build in its claim and clone options. For static
-Builds, `sandboxcr` supplies the `PrepareNewSandbox` callback to the
-shared claim engine. Both delivery paths validate the pinned Version
-against the informer during preparation. If deletion races with creation
-after this check, the in-flight request may still deliver its Sandbox.
+The backend pins the selected Version across retries and rechecks its
+readiness, template name, UID and checkpoint ID during preparation.
+For static Builds, `sandboxcr` supplies the `PrepareNewSandbox` callback
+to the shared claim engine. For captured Builds, it fetches the Checkpoint
+by its published name and verifies ownership, ID and successful completion
+before restoring it. If deletion races with creation after these checks,
+the in-flight request may still deliver its Sandbox.
 
 1. Request-level initialization, environment variables, identity, dynamic
    mounts, resource overrides, and quota/admission stay in their existing
