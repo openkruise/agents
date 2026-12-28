@@ -47,7 +47,7 @@ func withTagAnnotation(tags string, conditions ...metav1.Condition) func(*v1alph
 func TestTemplateTagRoutes(t *testing.T) {
 	sc, c := setupTemplateAPI(t)
 	// The Draft contributes tags to the listing before a Ready Build exists.
-	w := serveTemplateRequest(sc.mux, http.MethodPost, "/v3/templates", `{"name":" APP :draft","memoryMB":128,"tags":["v2","default","v2"]}`)
+	w := serveTemplateRequest(sc.mux, http.MethodPost, "/v3/templates", `{"name":" APP : Draft ","memoryMB":128,"tags":[" V2 "," DEFAULT ","v2"]}`)
 	require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
 	var draft models.TemplateRequestResponseV3
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &draft))
@@ -74,7 +74,7 @@ func TestTemplateTagRoutes(t *testing.T) {
 			}
 		}
 		var assigned models.AssignedTemplateTags
-		request(http.MethodPost, "tags", `{"target":" App :v1","tags":["prod","prod"]}`, 201, &assigned)
+		request(http.MethodPost, "tags", `{"target":" App : V1 ","tags":[" PROD ","prod"]}`, 201, &assigned)
 		assert.Equal(t, testutils.TemplateBuildID(0), assigned.BuildID)
 		assert.Equal(t, []string{"prod"}, assigned.Tags)
 		var tags []models.TemplateTag
@@ -92,6 +92,9 @@ func TestTemplateTagRoutes(t *testing.T) {
 		assert.Equal(t, testutils.TemplateBuildID(0), assignment.BuildID)
 		require.NotNil(t, assignment.BuildFinishedAt)
 		assert.True(t, finished.Time.Equal(*assignment.BuildFinishedAt))
+		request(http.MethodGet, "app/tags/groups?search=%20PRO%20", "", 200, &groups)
+		require.Len(t, groups.Tags, 1)
+		assert.Equal(t, "prod", groups.Tags[0].Tag)
 		var count models.TemplateTagsCountResponse
 		request(http.MethodGet, "app/tags/count", "", 200, &count)
 		assert.Equal(t, 3, count.Total)
@@ -105,14 +108,15 @@ func TestTemplateTagRoutes(t *testing.T) {
 		request(http.MethodGet, "app/tags/exists?tag=draft", "", 200, &exists)
 		assert.Equal(t, "draft", exists.NormalizedTag)
 		assert.False(t, exists.Exists)
-		request(http.MethodGet, "app/tags/exists?tag=prod", "", 200, &exists)
+		request(http.MethodGet, "app/tags/exists?tag=%20PROD%20", "", 200, &exists)
 		assert.True(t, exists.Exists)
+		assert.Equal(t, "prod", exists.NormalizedTag)
 		var page models.TemplateTagAssignmentsResponse
-		request(http.MethodGet, "app/tags/prod/assignments", "", 200, &page)
+		request(http.MethodGet, "app/tags/%20PROD%20/assignments", "", 200, &page)
 		require.Len(t, page.Data, 1)
 		assert.NotEmpty(t, page.Data[0].AssignmentID)
 		assert.Equal(t, assignment, page.Data[0])
-		request(http.MethodDelete, "tags", `{"name":" APP ","tags":["prod"]}`, 204, nil)
+		request(http.MethodDelete, "tags", `{"name":" APP ","tags":[" PROD "]}`, 204, nil)
 		request(http.MethodGet, "app/tags/exists?tag=prod", "", 200, &exists)
 		assert.False(t, exists.Exists)
 	}
@@ -171,7 +175,8 @@ func TestTemplateTagErrors(t *testing.T) {
 		{"POST", "tags", `{"target":"tags:v1","tags":["prod"]}`, 400},
 		{"DELETE", "tags", `{"name":"app:v1","tags":["prod"]}`, 400},
 		{"DELETE", "tags", `{"name":"app","tags":["default"]}`, 400},
-		{"DELETE", "tags", `{"name":"app","tags":["stable","default"]}`, 400},
+		{"DELETE", "tags", `{"name":"app","tags":["stable"," DeFaUlT "]}`, 400},
+		{"POST", "tags", `{"target":"app","tags":["re lease"]}`, 400},
 		{"DELETE", "tags", `{"name":"app","tags":["v1"]}`, 404},
 		{"POST", "tags", `{"target":"app:missing","tags":["prod"]}`, 404},
 		{"GET", "app/extra", "", 404},
@@ -234,13 +239,21 @@ func TestTemplateTagGroupsPaging(t *testing.T) {
 }
 
 func TestTemplateTagQueryValidation(t *testing.T) {
-	sc, _ := setupTemplateAPI(t)
+	sc, c := setupTemplateAPI(t)
+	newCatalogFixture(t, c, "sandbox-system", "app", testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhaseReady, 100, nil)
+	search := "/templates/app/tags/groups?search=%20" + strings.Repeat("A", 64)
+	w := serveTemplateRequest(sc.mux, http.MethodGet, search+"%20", "")
+	assert.Equal(t, http.StatusOK, w.Code)
+	w = serveTemplateRequest(sc.mux, http.MethodGet, search+"A", "")
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "64 characters")
+
 	for path, queries := range map[string][]string{
-		"groups": {"sort=unknown", "search=UPPER", "search=" + strings.Repeat("a", 65), "tagsLimit=0", "tagsLimit=101", "tagsLimit=no",
+		"groups": {"sort=unknown", "search=bad%2B", "tagsLimit=0", "tagsLimit=101", "tagsLimit=no",
 			"assignmentLimit=0", "assignmentLimit=26", "tagsCursor=latest_desc|notatime|v1", "tagsCursor=name_asc|2026-12-08T10:00:00Z|v1",
 			"tagsCursor=latest_desc|2026-12-08T10:00:00Z|", "other=1", "tagsLimit=1&tagsLimit=2"},
 		"v1/assignments": {"limit=0", "limit=101", "limit=no", "cursor=notatime|id", "cursor=2026-12-08T10:00:00Z|", "other=1", "cursor=a|b&cursor=c|d"},
-		"exists":         {"", "tag=", "tag=v1&tag=v1", "other=1"},
+		"exists":         {"", "tag=", "tag=%20", "tag=bad%2B", "tag=v1&tag=v1", "other=1"},
 	} {
 		for _, q := range queries {
 			w := serveTemplateRequest(sc.mux, http.MethodGet, "/templates/app/tags/"+path+"?"+q, "")
@@ -283,7 +296,8 @@ func TestGetTemplateByTag(t *testing.T) {
 	require.NotNil(t, apiErr)
 	assert.Contains(t, apiErr.Message, "InplaceUpdate is not supported for clone")
 
-	newCatalogFixture(t, c, "sandbox-system", "app", testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhaseReady, 100, withTagAnnotation(`{"v1":"2026-12-08T10:00:00Z"}`))
+	taggedID := testutils.TemplateBuildID(0xabcdef)
+	newCatalogFixture(t, c, "sandbox-system", "app", taggedID, v1alpha1.SandboxTemplatePhaseReady, 100, withTagAnnotation(`{"v1":"2026-12-08T10:00:00Z"}`))
 	newCatalogFixture(t, c, "sandbox-system", "app", testutils.TemplateBuildID(1), v1alpha1.SandboxTemplatePhaseReady, 200, nil)
 
 	// Once the group exists, a missing tag must not silently restore the old checkpoint.
@@ -291,16 +305,16 @@ func TestGetTemplateByTag(t *testing.T) {
 	assertTemplateError(t, apiErr, http.StatusBadRequest)
 	assert.Contains(t, apiErr.Message, "tag dev has no Ready build")
 
-	details, err := sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app:v1"}, user))
+	details, err := sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app: V1 "}, user))
 	require.Nil(t, err)
 	require.Len(t, details.Body.Builds, 1)
-	assert.Equal(t, testutils.TemplateBuildID(0), details.Body.Builds[0].BuildID)
+	assert.Equal(t, taggedID, details.Body.Builds[0].BuildID)
 	assert.Equal(t, "app", details.Body.TemplateID)
 
 	_, err = sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app:missing"}, user))
 	assertTemplateError(t, err, http.StatusNotFound)
 
-	for _, tag := range []string{"v1", details.Body.Builds[0].BuildID} {
+	for _, tag := range []string{" V1 ", strings.ToUpper(taggedID)} {
 		existence, err := sc.GetTemplateAlias(NewRequest(t, nil, nil, map[string]string{"alias": "app:" + tag}, user))
 		require.Nil(t, err)
 		assert.Equal(t, 200, existence.Code)

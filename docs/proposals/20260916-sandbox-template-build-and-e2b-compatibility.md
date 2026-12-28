@@ -419,7 +419,7 @@ of this state lives on the Version itself; nothing is kept elsewhere.
 | --- | --- |
 | Version name and Spec | The Version name, reserved CPU/memory envelope and runtime declarations. |
 | Version `LabelTemplateName` label | The immutable T, used with the namespace for grouping and for recognizing managed Versions. |
-| Version `e2b.agents.kruise.io/template-tags` annotation | The tags this Build holds, as a JSON object mapping each free-form tag to its assignment time. Written at reservation; lives outside the frozen Spec. |
+| Version `e2b.agents.kruise.io/template-tags` annotation | The tags this Build holds, as a JSON object mapping each tag to its assignment time. Written at reservation; lives outside the frozen Spec. |
 | Build Sandbox Spec | Derived by the build controller from the Version envelope and the configured placeholder image reference, without tag resolution. |
 | Version `e2b.agents.kruise.io/template-execution-identity` annotation | Only this Build's Sandbox UID, Pod UID, and container ID. The Version UID comes from its metadata. |
 
@@ -521,15 +521,17 @@ mismatched pin fails. A bare Build ID remains supported for creation.
 
 A tag is a movable pointer to one Build of a template name. It is not
 part of the immutable build definition. The E2B SDK passes `name:tag`
-as the templateID. The API trims surrounding whitespace from the name,
-lowercases it, then validates the resulting label value. Tags retain their case.
+as the templateID. The API trims surrounding whitespace and lowercases both
+the name and the tag. It validates the template name as a label value.
 
 | Question | Answer |
 | --- | --- |
 | Storage | The Version annotation `e2b.agents.kruise.io/template-tags`, a JSON object mapping each tag to its RFC3339 assignment time. |
-| Charset | Tags are nonempty and case-sensitive. A UUID after `:` pins a Build. Reserving, assigning or removing a UUID as a tag returns 400, including uppercase or unhyphenated UUIDs. |
+| Charset | After normalization, tags contain only lowercase letters, digits, dots, underscores and hyphens. Empty tags are rejected. A UUID after `:` pins a Build. Reserving, assigning or removing a UUID as a tag returns 400. |
+| Size | Kubernetes limits all annotation keys and values on each Version to 256 KiB in total. There is no separate limit on tag length or the number of tags written. |
+| Search | The tag group search trims surrounding whitespace and lowercases the query before matching a substring. The normalized query can be up to 64 characters and uses the same character set as tags. |
 | Indexing | Use the existing template-name index and check tag membership within that group. |
-| Resolution | The Ready holder with the latest assignment time. Build ID breaks ties. |
+| Resolution | The Ready holder with the latest assignment time. Build ID breaks ties. When writes land on replicas with different clocks, close assignments can sort differently from their request order. |
 | `default` | Every Build implicitly receives `default` at creation. It is included in reads and never stored in the tag annotation. `name:default` is identical to `name`. Deletion requests containing `default` are rejected in full. |
 
 1. Reserve writes the requested tags into the annotation when the Version

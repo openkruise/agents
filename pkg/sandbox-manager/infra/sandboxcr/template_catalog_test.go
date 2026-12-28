@@ -165,7 +165,7 @@ func TestTemplateBuildReadiness(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(v)
 			}
-			b := templateBuildFromVersion(v)
+			b := templateBuildFromVersion(t.Context(), v)
 			assert.Equal(t, tt.state, b.State)
 			assert.Equal(t, tt.checkpoint, buildRefFromVersion(v).CheckpointID)
 			assert.Equal(t, tt.ready, b.Deliverable)
@@ -285,10 +285,10 @@ func TestAssignTemplateBuildTags(t *testing.T) {
 		i, c := NewTestInfra(t)
 		v := tagFixture("app", "a", 100, v1alpha1.SandboxTemplatePhaseReady, `{"v1":"2026-12-08T10:00:00Z"}`)
 		createBuildObject(t, c, v)
-		require.NoError(t, i.AssignTemplateBuildTags(t.Context(), templateBuildFromVersion(v), []string{"v1", "prod"}))
+		require.NoError(t, i.AssignTemplateBuildTags(t.Context(), templateBuildFromVersion(t.Context(), v), []string{"v1", "prod"}))
 		updated := &v1alpha1.SandboxTemplate{}
 		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "st-a"}, updated))
-		tags := templateTags(updated)
+		tags := templateTags(t.Context(), updated)
 		assert.WithinDuration(t, time.Now(), tags["prod"], time.Minute)
 		assert.Equal(t, tags["prod"], tags["v1"])
 
@@ -297,7 +297,7 @@ func TestAssignTemplateBuildTags(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, changed)
 		require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), updated))
-		assert.Equal(t, map[string]time.Time{"prod": tags["prod"]}, templateTags(updated))
+		assert.Equal(t, map[string]time.Time{"prod": tags["prod"]}, templateTags(t.Context(), updated))
 		changed, err = i.updateBuildTags(t.Context(), updated, nil, []string{"v1"})
 		require.NoError(t, err)
 		require.False(t, changed)

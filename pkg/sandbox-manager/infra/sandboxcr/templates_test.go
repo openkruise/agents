@@ -114,7 +114,7 @@ func TestCreateTemplateBuild(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: "st-" + opts.BuildID}, &v))
 	assert.Equal(t, "manager", v.Labels["scope"])
 	assert.Equal(t, opts.Name, v.Labels[v1alpha1.LabelTemplateName])
-	tags := templateTags(&v)
+	tags := templateTags(t.Context(), &v)
 	require.Len(t, tags, 2)
 	assert.WithinDuration(t, time.Now(), tags["v1"], time.Minute)
 	assert.Equal(t, tags["v1"], tags["latest"], "reservation stamps all tags together")
@@ -279,7 +279,7 @@ func TestCatalogDeletePreconditions(t *testing.T) {
 			i, c := NewTestInfra(t)
 			v := readyBuildVersion()
 			v.Finalizers = []string{"keep"}
-			build := templateBuildFromVersion(v)
+			build := templateBuildFromVersion(t.Context(), v)
 			if tt.replaced {
 				v.UID = "replacement"
 			}
@@ -291,7 +291,7 @@ func TestCatalogDeletePreconditions(t *testing.T) {
 					require.NoError(t, c.Delete(t.Context(), v))
 					if tt.observedDeleting {
 						require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
-						build = templateBuildFromVersion(v)
+						build = templateBuildFromVersion(t.Context(), v)
 					}
 				}
 			}

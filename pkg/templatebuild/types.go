@@ -32,6 +32,13 @@ func ValidID(id string) bool {
 	return uuid.Validate(id) == nil
 }
 
+var tagPattern = regexp.MustCompile(`^[a-z0-9._-]+$`)
+
+// ValidTag checks the syntax of a normalized tag or Build ID in a reference.
+func ValidTag(tag string) bool {
+	return tagPattern.MatchString(tag)
+}
+
 var namePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9_]*[a-z0-9])?$`)
 
 // ValidateName checks the template name stored as a label value.

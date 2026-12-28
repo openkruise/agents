@@ -131,7 +131,8 @@ func TemplateFromBuild(build infra.TemplateBuild) infra.TemplateInfo {
 }
 
 // ResolveTemplateBuild pins a Build or selects the latest Ready Build by creation or tag assignment time.
-// A nil result without an error lets the caller fall back to a legacy source.
+// Pass an empty tag for the default selection. A nil result without an error
+// lets the caller fall back to a legacy source.
 func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, ref, tag string) (*infra.TemplateBuild, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {

@@ -129,6 +129,17 @@ func TestTemplateBuildValidation(t *testing.T) {
 			})
 		}
 	})
+	t.Run("tag write sizes", func(t *testing.T) {
+		longTag := strings.Repeat("x", 65)
+		tags := []string{longTag}
+		for index := range 100 {
+			tags = append(tags, fmt.Sprintf("v%d", index))
+		}
+		got, err := templateWriteTags(tags, false)
+		require.Nil(t, err)
+		assert.Len(t, got, 101)
+		assert.Contains(t, got, longTag)
+	})
 	t.Run("queries", func(t *testing.T) {
 		for _, raw := range []string{"level=trace", "limit=101", "limit=-1", "limit=no", "logsOffset=-1", "other=1", "limit=1&limit=2", "x=%zz", "limit=9223372036854775808"} {
 			t.Run(raw, func(t *testing.T) {
@@ -456,8 +467,8 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 		{name: "capture skip init", ref: "app", captured: true, skip: true},
 		{name: "not ready", ref: "app", pending: true},
 		{name: "static build with existing pool", ref: "app", withPool: true},
-		{name: "tag takes warm build", ref: "app:prod", warm: "tagged", wantHot: true},
-		{name: "default skips the older tagged image", ref: "app:default", warm: "tagged"},
+		{name: "tag takes warm build", ref: " APP : PrOd ", warm: "tagged", wantHot: true},
+		{name: "default skips the older tagged image", ref: "app: DeFaUlT ", warm: "tagged"},
 		{name: "pinned takes warm build", ref: pinned, warm: "ready", wantHot: true},
 		{name: "locked stock falls back to build", ref: "app", warm: "locked"},
 		{name: "pending stock falls back to build", ref: "app", warm: "pending"},

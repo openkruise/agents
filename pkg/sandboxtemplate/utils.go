@@ -47,7 +47,7 @@ func BusinessContainer(template *corev1.PodTemplateSpec) *corev1.Container {
 const ExecutionIdentityAnnotation = api.E2BPrefix + "template-execution-identity"
 
 // TemplateTagsAnnotation stores the tags a Build holds, as a JSON object
-// mapping each free-form tag to its assignment time. Tags live outside the
+// mapping each tag to its assignment time. Tags live outside the
 // frozen Spec: moving a tag only patches this annotation.
 const TemplateTagsAnnotation = api.E2BPrefix + "template-tags"
 

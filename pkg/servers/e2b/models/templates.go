@@ -171,8 +171,8 @@ type AssignTemplateTagsRequest struct {
 	Tags   []string `json:"tags"`
 }
 
-// AssignedTemplateTags reports the tags the target Build holds after the
-// assignment and the Build that holds them.
+// AssignedTemplateTags reports the tags assigned by this request and the
+// Build that received them.
 type AssignedTemplateTags struct {
 	Tags    []string `json:"tags"`
 	BuildID string   `json:"buildID"`

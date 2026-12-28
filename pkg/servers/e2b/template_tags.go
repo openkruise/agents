@@ -20,7 +20,6 @@ import (
 	"cmp"
 	"fmt"
 	"net/http"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -29,6 +28,7 @@ import (
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
+	"github.com/openkruise/agents/pkg/templatebuild"
 )
 
 const (
@@ -37,9 +37,41 @@ const (
 	tagGroupsAssignmentLimitMax     = 25
 	tagGroupsLimitDefault           = 25
 	tagGroupsLimitMax               = 100
+	tagGroupsSearchMaxLength        = 64
 	tagAssignmentsLimitDefault      = 50
 	tagAssignmentsLimitMax          = 100
 )
+
+func normalizeTemplateTag(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
+func parseTemplateTag(value string, allowBuildID bool) (string, *web.ApiError) {
+	tag := normalizeTemplateTag(value)
+	if !templatebuild.ValidTag(tag) {
+		return "", badRequest("template tag must contain only letters, digits, dots, underscores, and hyphens")
+	}
+	if !allowBuildID && templatebuild.ValidID(tag) {
+		return "", badRequest("template tag cannot be a UUID")
+	}
+	return tag, nil
+}
+
+func templateWriteTags(requested []string, removing bool) ([]string, *web.ApiError) {
+	for index, value := range requested {
+		tag, apiErr := parseTemplateTag(value, false)
+		if apiErr != nil {
+			return nil, apiErr
+		}
+		if removing && tag == defaultTag {
+			return nil, badRequest("cannot delete the default tag")
+		}
+		requested[index] = tag
+	}
+	tags := slices.DeleteFunc(requested, func(tag string) bool { return tag == defaultTag })
+	slices.Sort(tags)
+	return slices.Compact(tags), nil
+}
 
 // AssignTemplateTags accepts the same named, tagged or pinned reference as creation.
 func (sc *Controller) AssignTemplateTags(r *http.Request) (web.ApiResponse[models.AssignedTemplateTags], *web.ApiError) {
@@ -56,7 +88,7 @@ func (sc *Controller) AssignTemplateTags(r *http.Request) (web.ApiResponse[model
 	if apiErr != nil {
 		return response, apiErr
 	}
-	tags, apiErr := templateRequestTags(request.Tags)
+	tags, apiErr := templateWriteTags(request.Tags, false)
 	if apiErr != nil {
 		return response, apiErr
 	}
@@ -89,10 +121,7 @@ func (sc *Controller) RemoveTemplateTags(r *http.Request) (web.ApiResponse[struc
 	if tag != "" {
 		return response, badRequest("remove request name must not carry a tag")
 	}
-	if slices.Contains(request.Tags, defaultTag) {
-		return response, badRequest("cannot delete the default tag")
-	}
-	tags, apiErr := templateRequestTags(request.Tags)
+	tags, apiErr := templateWriteTags(request.Tags, true)
 	if apiErr != nil {
 		return response, apiErr
 	}
@@ -179,9 +208,12 @@ func (sc *Controller) ListTemplateTagGroups(r *http.Request) (web.ApiResponse[mo
 	if apiErr != nil {
 		return response, apiErr
 	}
-	search := values.Get("search")
-	if !tagSearchPattern.MatchString(search) {
-		return response, badRequest("search must be a substring filter of lowercase letters, digits, dots, underscores, and hyphens")
+	search := normalizeTemplateTag(values.Get("search"))
+	if len(search) > tagGroupsSearchMaxLength {
+		return response, badRequest("search must be at most %d characters", tagGroupsSearchMaxLength)
+	}
+	if search != "" && !templatebuild.ValidTag(search) {
+		return response, badRequest("search must contain only letters, digits, dots, underscores, and hyphens")
 	}
 	order := cmp.Or(values.Get("sort"), tagGroupsSortLatestDesc)
 	if !slices.Contains([]string{tagGroupsSortLatestDesc, "latest_asc", "name_desc", "name_asc"}, order) {
@@ -248,9 +280,9 @@ func (sc *Controller) TemplateTagExists(r *http.Request) (web.ApiResponse[models
 	if apiErr != nil {
 		return response, apiErr
 	}
-	tag := values.Get("tag")
-	if tag == "" {
-		return response, badRequest("query tag must not be empty")
+	tag, apiErr := parseTemplateTag(values.Get("tag"), false)
+	if apiErr != nil {
+		return response, apiErr
 	}
 	exists, err := sc.manager.TemplateTagExists(r.Context(), namespace, name, tag)
 	if err != nil {
@@ -279,7 +311,11 @@ func (sc *Controller) ListTemplateTagAssignments(r *http.Request) (web.ApiRespon
 	if apiErr != nil {
 		return response, apiErr
 	}
-	assignments, err := sc.manager.ListTemplateTagAssignments(r.Context(), namespace, name, r.PathValue("tag"))
+	tag, apiErr := parseTemplateTag(r.PathValue("tag"), false)
+	if apiErr != nil {
+		return response, apiErr
+	}
+	assignments, err := sc.manager.ListTemplateTagAssignments(r.Context(), namespace, name, tag)
 	if err != nil {
 		return response, templateAPIError(r, namespace, name, err)
 	}
@@ -307,8 +343,6 @@ func convertTagAssignments(assignments []sandboxmanager.TemplateTagAssignment, l
 	}
 	return converted
 }
-
-var tagSearchPattern = regexp.MustCompile(`^[a-z0-9._-]{0,64}$`)
 
 type tagCursor struct {
 	assignedAt time.Time

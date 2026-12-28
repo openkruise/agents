@@ -24,7 +24,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -78,7 +77,7 @@ func (sc *Controller) ReserveTemplate(r *http.Request) (web.ApiResponse[models.T
 	if tag != "" {
 		request.Tags = append(request.Tags, tag)
 	}
-	tags, apiErr := templateRequestTags(request.Tags)
+	tags, apiErr := templateWriteTags(request.Tags, false)
 	if apiErr != nil {
 		return response, apiErr
 	}
@@ -222,8 +221,11 @@ func (sc *Controller) templateNamespace(user *models.CreatedTeamAPIKey) string {
 func templateRef(value string) (name, tag string, apiErr *web.ApiError) {
 	name, tag, hasTag := strings.Cut(value, ":")
 	name = strings.ToLower(strings.TrimSpace(name))
-	if hasTag && tag == "" {
-		return "", "", badRequest("template tag must not be empty")
+	if hasTag {
+		tag, apiErr = parseTemplateTag(tag, true)
+		if apiErr != nil {
+			return "", "", apiErr
+		}
 	}
 	if tag == defaultTag {
 		tag = ""
@@ -235,21 +237,6 @@ func templateRef(value string) (name, tag string, apiErr *web.ApiError) {
 		return "", "", badRequest("%s", err)
 	}
 	return name, tag, nil
-}
-
-// templateRequestTags validates tag writes. A UUID in name:UUID pins a build.
-func templateRequestTags(requested []string) ([]string, *web.ApiError) {
-	for _, tag := range requested {
-		if tag == "" {
-			return nil, badRequest("template tags must not be empty")
-		}
-		if templatebuild.ValidID(strings.TrimSpace(tag)) {
-			return nil, badRequest("template tag cannot be a UUID")
-		}
-	}
-	tags := slices.DeleteFunc(requested, func(tag string) bool { return tag == defaultTag })
-	slices.Sort(tags)
-	return slices.Compact(tags), nil
 }
 
 func templateBuildHeaders(r *http.Request) ([]string, bool, *web.ApiError) {

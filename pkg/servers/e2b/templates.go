@@ -432,8 +432,15 @@ func parseBuildHistoryFilter(values url.Values) (func(models.TemplateBuildWithTa
 	}
 	if values.Has("tags") {
 		tags = strings.Split(values.Get("tags"), ",")
-		if len(tags) > 100 || slices.Contains(tags, "") {
-			return nil, badRequest("tags must contain 1 to 100 non-empty values")
+		if len(tags) > 100 {
+			return nil, badRequest("tags filter accepts at most 100 values")
+		}
+		for index, value := range tags {
+			tag, apiErr := parseTemplateTag(value, false)
+			if apiErr != nil {
+				return nil, apiErr
+			}
+			tags[index] = tag
 		}
 	}
 	return func(build models.TemplateBuildWithTags) bool {

@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -85,7 +86,7 @@ func (i *Infra) ListTemplateBuilds(ctx context.Context, namespace, name string) 
 	builds := make([]infra.TemplateBuild, 0, len(versions))
 	for index := range versions {
 		if version := &versions[index]; sandboxtemplate.IsBuildVersion(version) {
-			builds = append(builds, templateBuildFromVersion(version))
+			builds = append(builds, templateBuildFromVersion(ctx, version))
 		}
 	}
 	return builds, nil
@@ -151,7 +152,7 @@ func (i *Infra) GetTemplateBuild(ctx context.Context, opts infra.GetTemplateBuil
 	if err != nil {
 		return infra.TemplateBuild{}, err
 	}
-	return templateBuildFromVersion(version), nil
+	return templateBuildFromVersion(ctx, version), nil
 }
 
 // getBuildVersion reads a non-deleting Build Version, of the named template when name is set.
@@ -174,7 +175,7 @@ func (i *Infra) ResolveTemplateBuild(ctx context.Context, namespace, name, tag s
 	if err != nil || version == nil {
 		return nil, err
 	}
-	build := templateBuildFromVersion(version)
+	build := templateBuildFromVersion(ctx, version)
 	return &build, nil
 }
 
@@ -182,7 +183,8 @@ func (i *Infra) resolveBuildRef(ctx context.Context, namespace, source string) (
 	// Keep the original source intact for the pool and snapshot lookups on a miss.
 	name, tag, tagged := strings.Cut(source, ":")
 	name = strings.ToLower(strings.TrimSpace(name))
-	if tagged && tag == "" {
+	tag = strings.ToLower(strings.TrimSpace(tag))
+	if tagged && !templatebuild.ValidTag(tag) {
 		return nil, nil
 	}
 	version, err := i.selectReadyTemplateBuild(ctx, namespace, name, tag)
@@ -228,7 +230,7 @@ func (i *Infra) selectReadyTemplateBuild(ctx context.Context, namespace, name, t
 		at := version.CreationTimestamp.Time
 		if tag != "" {
 			var held bool
-			if at, held = templateTags(version)[tag]; !held {
+			if at, held = templateTags(ctx, version)[tag]; !held {
 				continue
 			}
 		}
@@ -249,7 +251,7 @@ func (i *Infra) selectReadyTemplateBuild(ctx context.Context, namespace, name, t
 		return nil, err
 	}
 	if tag != "" {
-		if _, held := templateTags(version)[tag]; !held {
+		if _, held := templateTags(ctx, version)[tag]; !held {
 			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s tag %s changed during selection", name, tag)
 		}
 	}
@@ -316,12 +318,12 @@ func buildRefFromVersion(version *v1alpha1.SandboxTemplate) buildRef {
 	}
 }
 
-func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateBuild {
+func templateBuildFromVersion(ctx context.Context, version *v1alpha1.SandboxTemplate) infra.TemplateBuild {
 	build := infra.TemplateBuild{
 		Namespace: version.Namespace,
 		Name:      version.Labels[v1alpha1.LabelTemplateName],
 		BuildID:   buildIDFromVersion(version),
-		Tags:      templateTags(version),
+		Tags:      templateTags(ctx, version),
 		Revision:  string(version.UID),
 		Deleting:  version.DeletionTimestamp != nil,
 		CreatedAt: version.CreationTimestamp.Time,
@@ -418,7 +420,7 @@ func (i *Infra) AssignTemplateBuildTags(ctx context.Context, build infra.Templat
 
 func tagChangeLogger(ctx context.Context, namespace, name string, tags []string) klog.Logger {
 	log := klog.FromContext(ctx).WithValues("namespace", namespace, "template", name, "tagCount", len(tags))
-	// Tags are free-form. Only include the name for a single short tag.
+	// Only include the name for a single short tag.
 	if len(tags) == 1 && len(tags[0]) <= 64 {
 		log = log.WithValues("tag", logs.SanitizeValue(tags[0]))
 	}
@@ -427,13 +429,16 @@ func tagChangeLogger(ctx context.Context, namespace, name string, tags []string)
 
 // templateTags parses the tag annotation of a Build Version. A missing or
 // malformed annotation reads as no tags; only Manager-side paths write it.
-func templateTags(v *v1alpha1.SandboxTemplate) map[string]time.Time {
+func templateTags(ctx context.Context, v *v1alpha1.SandboxTemplate) map[string]time.Time {
 	raw := v.Annotations[sandboxtemplate.TemplateTagsAnnotation]
 	if raw == "" {
 		return nil
 	}
 	var tags map[string]time.Time
 	if err := json.Unmarshal([]byte(raw), &tags); err != nil {
+		// A parse error can include the annotation value.
+		klog.FromContext(ctx).V(logs.DebugLogLevel).Info("ignoring malformed template tag annotation",
+			"namespace", v.Namespace, "template", v.Labels[v1alpha1.LabelTemplateName], "buildID", buildIDFromVersion(v), "errorType", fmt.Sprintf("%T", err))
 		return nil
 	}
 	return tags
@@ -515,7 +520,7 @@ func (i *Infra) updateBuildTags(ctx context.Context, initial *v1alpha1.SandboxTe
 				return managererrors.NewError(managererrors.ErrorNotFound, "template build %s no longer exists", initial.Name)
 			}
 		}
-		held := templateTags(v)
+		held := templateTags(ctx, v)
 		before := len(held)
 		for _, tag := range remove {
 			delete(held, tag)

@@ -405,7 +405,7 @@ func TestTemplateV2DetailAndHistory(t *testing.T) {
 	assert.Equal(t, older, page.Body[0].BuildID)
 	assert.Equal(t, []string{"default", "v1"}, page.Body[0].Tags)
 	assert.Empty(t, page.Headers["X-Next-Token"])
-	for _, query := range []map[string]string{{"statuses": "ready"}, {"tags": "v1"}, {"tags": "default"}} {
+	for _, query := range []map[string]string{{"statuses": "ready"}, {"tags": " V1 "}, {"tags": " DEFAULT "}} {
 		page, err := sc.ListTemplateBuilds(req("app", query))
 		require.Nil(t, err)
 		require.Len(t, page.Body, 1)
