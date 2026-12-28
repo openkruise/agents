@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/envoyproxy/envoy/contrib/golang/common/go/api"
@@ -30,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
@@ -38,8 +40,10 @@ import (
 	serving "github.com/openkruise/agents/pkg/sandbox-gateway/sessionservice"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/wake"
 	"github.com/openkruise/agents/pkg/sandboxroute"
+	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
 type fakeJWTVerifier struct {
@@ -1745,38 +1749,64 @@ func TestOnDestroyCancelsContext(t *testing.T) {
 	filter.mu.Unlock()
 }
 
-// TestWakeAndContinueSuccess verifies the async wake success path:
-// wake succeeds, route becomes Running, Continue is called with upstream
-// metadata set.
-func TestWakeAndContinueSuccess(t *testing.T) {
+type wakeCase struct {
+	name         string
+	unauthorized bool
+	ruleChanged  bool
+	peerUID      types.UID
+	terminating  bool
+	staleReady   bool
+	expired      bool
+	update       func(*agentsv1alpha1.Sandbox)
+	wantHost     string
+}
+
+func TestWakeAndContinue(t *testing.T) {
+	for _, tt := range []wakeCase{
+		{name: "running", wantHost: "10.0.0.1:49983"},
+		{name: "unauthorized", unauthorized: true},
+		{name: "rule changed after preflight", ruleChanged: true},
+		{name: "newer peer address", peerUID: "uid-async-wake", wantHost: "10.0.0.2:49983"},
+		{name: "replaced", peerUID: "replacement"},
+		{name: "terminating at confirmation", terminating: true},
+		{name: "ready version lags known local write", staleReady: true},
+		{name: "expired at confirmation with the same version", expired: true},
+		{name: "local expiry stops this request even if a peer saw an extension", expired: true, update: func(box *agentsv1alpha1.Sandbox) {
+			box.Spec.ShutdownTime = &metav1.Time{Time: time.Now().Add(time.Hour)}
+		}},
+		{name: "newer peer route retains the expired deadline", expired: true, update: func(box *agentsv1alpha1.Sandbox) {
+			box.Annotations["unrelated"] = "changed"
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testWakeAndContinue(t, tt)
+			})
+		})
+	}
+}
+
+func testWakeAndContinue(t *testing.T, tt wakeCase) {
 	r := useTestRegistry(t)
 
-	// Add paused route to registry (wake-on-traffic enabled). The explicit
-	// UID matches the sandbox below so the stale-route fence passes.
-	putTestRoute(t, r, "default--async-success", sandboxroute.Route{
-		IP:            "10.0.0.1",
-		Namespace:     "default",
-		Name:          "async-success",
-		UID:           types.UID("uid-async-success"),
-		State:         sandboxstate.Paused,
-		WakeOnTraffic: true,
-	})
-
-	// Create a paused sandbox that will be woken
+	const sandboxID = "default--async-wake"
 	sbx := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "async-success",
-			Namespace: "default",
-			UID:       "uid-async-success",
-			Labels: map[string]string{
-				agentsv1alpha1.LabelSandboxIsClaimed: "true",
-			},
+			Name:            "async-wake",
+			Namespace:       "default",
+			UID:             "uid-async-wake",
+			Annotations:     map[string]string{agentsv1alpha1.AnnotationRuntimeAccessToken: "token"},
+			ResourceVersion: "10",
 		},
 		Spec: agentsv1alpha1.SandboxSpec{
 			Paused: true,
 			AutoPausePolicy: &agentsv1alpha1.AutoPausePolicy{
 				Resume: &agentsv1alpha1.ResumePolicy{
-					OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{},
+					OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{
+						RequestMatches: []agentsv1alpha1.IngressTrafficRequestMatch{{Headers: []agentsv1alpha1.IngressTrafficHeaderMatch{
+							{Name: "X-Wake", Values: []string{"yes"}},
+						}}},
+					},
 				},
 			},
 		},
@@ -1785,48 +1815,94 @@ func TestWakeAndContinueSuccess(t *testing.T) {
 			Conditions: []metav1.Condition{
 				{Type: string(agentsv1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue},
 			},
-			PodInfo: agentsv1alpha1.PodInfo{PodIP: "10.0.0.1"},
 		},
 	}
-
-	cacheProvider, fc, err := cachetest.NewTestCache(t)
-	if err != nil {
-		t.Fatalf("failed to create test cache: %v", err)
+	t.Cleanup(func() { expectations.ResourceVersionExpectationDelete(sbx) })
+	if tt.expired {
+		sbx.Spec.ShutdownTime = &metav1.Time{Time: time.Now().Add(time.Second)}
 	}
-	require.NoError(t, cacheProvider.Run(t.Context()))
-	t.Cleanup(func() { cacheProvider.Stop(t.Context()) })
+	paused, err := crroute.OrdinaryRoute(sbx)
+	require.NoError(t, err)
+	putTestRoute(t, r, sandboxID, paused)
 
-	require.NoError(t, fc.Create(t.Context(), sbx))
-	require.NoError(t, fc.Status().Update(t.Context(), sbx))
-	time.Sleep(10 * time.Millisecond)
-
-	// Set up mock to simulate successful resume
-	mockMgr := cacheProvider.GetMockManager()
-	mockMgr.AddWaitReconcileKey(sbx)
-
-	// Delay the status update to simulate async resume
-	modified := sbx.DeepCopy()
-	mergeFrom := ctrl.MergeFrom(sbx)
-	time.AfterFunc(50*time.Millisecond, func() {
-		modified.Status.Phase = agentsv1alpha1.SandboxRunning
-		modified.Status.Conditions = []metav1.Condition{
-			{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue, Reason: "Resume"},
-		}
-		_ = fc.Status().Patch(t.Context(), modified, mergeFrom)
-		// Also update registry to Running (simulating controller reconciliation)
-		putTestRoute(t, r, "default--async-success", sandboxroute.Route{
-			IP:              "10.0.0.1",
-			Namespace:       "default",
-			Name:            "async-success",
-			State:           sandboxstate.Running,
-			ResourceVersion: "2",
-		})
-	})
-
-	wake.InitWaker(cacheProvider)
+	provider, _, err := cachetest.NewTestCache(t, sbx)
+	require.NoError(t, err)
+	writes := 0
+	expired := tt.expired
+	wake.InitWaker(cachetest.InterceptClient(provider, interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrl.WithWatch, key ctrl.ObjectKey, obj ctrl.Object, opts ...ctrl.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			box := obj.(*agentsv1alpha1.Sandbox)
+			if tt.ruleChanged && box.ResourceVersion == sbx.ResourceVersion {
+				// The preflight read still returns the original matcher.
+				changed := box.DeepCopy()
+				changed.Spec.AutoPausePolicy.Resume.OnIngressTraffic.RequestMatches[0].Headers[0].Values = []string{"other"}
+				return c.Update(ctx, changed)
+			}
+			if box.Status.Phase == agentsv1alpha1.SandboxRunning {
+				if tt.terminating {
+					now := metav1.Now()
+					box.DeletionTimestamp = &now
+				}
+				if tt.staleReady {
+					newer := box.DeepCopy()
+					newer.ResourceVersion = "1000"
+					expectations.ResourceVersionExpectationExpect(newer)
+				}
+			}
+			if expired && box.Status.Phase == agentsv1alpha1.SandboxRunning {
+				expired = false
+				// The registry sees Running before the local confirmation
+				// crosses ShutdownTime, possibly with a newer deadline.
+				published := box.DeepCopy()
+				if tt.update != nil {
+					tt.update(published)
+					if err := c.Update(ctx, published); err != nil {
+						return err
+					}
+					published.Status.PodInfo.PodIP = "10.0.0.2"
+					if err := c.Status().Update(ctx, published); err != nil {
+						return err
+					}
+				}
+				route, err := crroute.OrdinaryRoute(published)
+				if err != nil {
+					return err
+				}
+				assert.True(t, route.CanRouteTraffic())
+				assert.Equal(t, sandboxroute.EventResultApplied, r.Upsert(route).Result)
+				time.Sleep(2 * time.Second)
+			}
+			return nil
+		},
+		Patch: func(ctx context.Context, c ctrl.WithWatch, obj ctrl.Object, patch ctrl.Patch, opts ...ctrl.PatchOption) error {
+			writes++
+			if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+				return err
+			}
+			if tt.peerUID != "" {
+				// A newer registry observation wins over the original wake result.
+				result := r.Upsert(sandboxroute.Route{
+					ID: sandboxID, Namespace: sbx.Namespace, Name: sbx.Name, UID: tt.peerUID, IP: "10.0.0.2", AccessToken: paused.AccessToken,
+					State: sandboxstate.Running, ResourceVersion: "1000",
+				})
+				assert.Equal(t, sandboxroute.EventResultApplied, result.Result)
+			}
+			running := obj.(*agentsv1alpha1.Sandbox).DeepCopy()
+			running.Status.Phase = agentsv1alpha1.SandboxRunning
+			running.Status.PodInfo.PodIP = "10.0.0.1"
+			running.Status.Conditions = []metav1.Condition{
+				{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue},
+			}
+			return c.Status().Update(ctx, running)
+		},
+	}))
 	t.Cleanup(func() { wake.InitWaker(nil) })
 
 	cfg := DefaultConfig()
+	cfg.EnableAuth = true
 	cfg.EnableWakeOnTraffic = true
 	cfg.WakeTimeoutSeconds = 30
 	// The wake request targets the runtime port, so with runtime mTLS
@@ -1843,10 +1919,19 @@ func TestWakeAndContinueSuccess(t *testing.T) {
 
 	// Launch async wake
 	header := newMockRequestHeaderMap()
-	header.Set(DefaultSandboxHeaderName, "default--async-success")
+	header.Set(DefaultSandboxHeaderName, sandboxID)
+	header.Add("x-wake", "no")
+	header.Add("x-wake", "yes")
 
-	status := filter.DecodeHeaders(header, true)
-	assert.Equal(t, api.Running, status)
+	if tt.unauthorized {
+		require.Equal(t, api.LocalReply, filter.DecodeHeaders(header, true))
+		synctest.Wait()
+		assert.Equal(t, 401, mockCallbacks.decoderCallbacks.replyStatusCode)
+		assert.Zero(t, writes)
+		return
+	}
+	header.Set(accessTokenHeader, "token")
+	require.Equal(t, api.Running, filter.DecodeHeaders(header, true))
 
 	// Wait for async completion
 	select {
@@ -1855,6 +1940,28 @@ func TestWakeAndContinueSuccess(t *testing.T) {
 		t.Fatal("timed out waiting for async wake completion")
 	}
 
+	if tt.ruleChanged {
+		assert.Zero(t, writes)
+	}
+	if tt.wantHost == "" {
+		assert.Equal(t, 502, mockCallbacks.decoderCallbacks.replyStatusCode)
+		assert.Equal(t, "sandbox_not_running", mockCallbacks.decoderCallbacks.replyDetails)
+		assert.False(t, mockCallbacks.decoderCallbacks.continueCalled)
+		assert.True(t, mockCallbacks.decoderCallbacks.sendLocalReplyCalled)
+		assert.Empty(t, mockCallbacks.streamInfo.dynamicMetadata.data["envoy.lb.original_dst"])
+		if tt.terminating || tt.staleReady {
+			current, ok := r.Get(sandboxID)
+			require.True(t, ok)
+			assert.Equal(t, paused, current)
+		}
+		if tt.update != nil {
+			// The old confirmation must not overwrite the newer peer route.
+			current, ok := r.Get(sandboxID)
+			require.True(t, ok)
+			assert.Equal(t, "10.0.0.2", current.IP)
+		}
+		return
+	}
 	// Verify Continue was called (not SendLocalReply)
 	assert.True(t, mockCallbacks.decoderCallbacks.continueCalled,
 		"Continue should be called on successful wake")
@@ -1865,7 +1972,7 @@ func TestWakeAndContinueSuccess(t *testing.T) {
 	// Verify upstream metadata was set
 	metadata := mockCallbacks.streamInfo.dynamicMetadata.data["envoy.lb.original_dst"]
 	assert.NotNil(t, metadata)
-	assert.Equal(t, "10.0.0.1:49983", metadata["host"])
+	assert.Equal(t, tt.wantHost, metadata["host"])
 
 	// Verify the resumed request takes the runtime mTLS path like a
 	// normal Running request: mTLS dynamic metadata set and route cache
@@ -2088,8 +2195,7 @@ func TestShouldWakeSandbox(t *testing.T) {
 	}
 }
 
-// TestShouldWakeSandboxSpecFallback tests the WakeEnabled fallback path in
-// shouldWakeSandbox using a real informer cache.
+// TestShouldWakeSandboxSpecFallback covers wake rules not yet reflected in the route registry.
 func TestShouldWakeSandboxSpecFallback(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.EnableWakeOnTraffic = true

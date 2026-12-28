@@ -43,6 +43,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/templatebuild"
 )
 
@@ -75,6 +76,7 @@ func TestTemplateScopeLabels(t *testing.T) {
 		{name: "syntax", selector: "scope in (", invalid: true},
 		{name: "unsatisfiable", selector: "scope=a,scope=b", invalid: true},
 		{name: "claimed", selector: v1alpha1.LabelSandboxIsClaimed + "=true", invalid: true},
+		{name: "session member", selector: sessionbinding.SessionServiceUIDLabel, invalid: true},
 		{name: "selector cannot assign worker identity", selector: v1alpha1.LabelSandboxID + "=other", invalid: true},
 		{name: "selector matches template name", selector: v1alpha1.LabelTemplateName + "=app", want: map[string]string{}},
 		{name: "selector requires a different template", selector: v1alpha1.LabelTemplateName + "=other", invalid: true},
