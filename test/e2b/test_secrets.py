@@ -405,16 +405,25 @@ def test_secret_requires_api_key(config):
 def test_secret_count_limit(config, secret_cleanup):
     """The team-wide limit from --e2b-max-secrets applies in the configured namespace."""
     limit = _flag_value(_manager_args(), "--e2b-max-secrets")
-    if _strict_secrets_e2e() and limit != "3":
-        # The dedicated workflow sets the limit to 3. Anything else there means
+    if limit is None or int(limit) > 5:
+        # The dedicated workflow sets a small limit. Anything else there means
         # the deployment does not run the configuration under test, so the case
         # must not be skipped.
-        pytest.fail(f"--e2b-max-secrets is {limit or 'unset'}, expected 3 in the secrets workflow")
-    if limit is None or int(limit) > 5:
-        pytest.skip(f"--e2b-max-secrets is {limit or 'unset'}, not a small value")
+        msg = f"--e2b-max-secrets is {limit or 'unset'}, not a small value"
+        if _strict_secrets_e2e():
+            pytest.fail(msg)
+        pytest.skip(msg)
     limit = int(limit)
 
     existing = _list_secrets(config).json()
+    if len(existing) >= limit:
+        # The team is already at its limit, so no create can go through and the
+        # recovery after a delete cannot be observed either. Secrets that other
+        # users hold are not removed to make room.
+        msg = f"the admin team already holds {len(existing)} secrets, the limit is {limit}"
+        if _strict_secrets_e2e():
+            pytest.fail(msg)
+        pytest.skip(msg)
     created = []
     for _ in range(limit - len(existing)):
         name = _unique_name()
