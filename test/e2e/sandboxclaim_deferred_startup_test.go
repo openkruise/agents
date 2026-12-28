@@ -1142,24 +1142,29 @@ SCRIPT`)
 		box := waitForClaim(newClaim(pool, map[string]string{"VALUE": "completion-value"}, command, false))
 		checkApplication(box, "completion-command", "completion-value")
 		oldPod := readyPod(Default, box)
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
-		original := box.DeepCopy()
-		conditions := make([]metav1.Condition, 0, len(box.Status.Conditions))
-		for _, condition := range box.Status.Conditions {
-			if condition.Type != string(agentsv1alpha1.RuntimeInitialized) {
-				conditions = append(conditions, condition)
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
+			original := box.DeepCopy()
+			conditions := make([]metav1.Condition, 0, len(box.Status.Conditions))
+			for _, condition := range box.Status.Conditions {
+				if condition.Type != string(agentsv1alpha1.RuntimeInitialized) {
+					conditions = append(conditions, condition)
+				}
 			}
-		}
-		box.Status.Conditions = conditions
-		Expect(k8sClient.Status().Patch(ctx, box, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))).To(Succeed())
-		original = box.DeepCopy()
-		request, err := runtimeclient.GetInitRuntimeRequest(box)
-		Expect(err).NotTo(HaveOccurred())
-		request.StartupDelivered = false
-		raw, err := json.Marshal(request)
-		Expect(err).NotTo(HaveOccurred())
-		box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = string(raw)
-		Expect(k8sClient.Patch(ctx, box, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+			box.Status.Conditions = conditions
+			g.Expect(k8sClient.Status().Patch(ctx, box, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+		}, waitTimeout, pollInterval).Should(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
+			original := box.DeepCopy()
+			request, err := runtimeclient.GetInitRuntimeRequest(box)
+			g.Expect(err).NotTo(HaveOccurred())
+			request.StartupDelivered = false
+			raw, err := json.Marshal(request)
+			g.Expect(err).NotTo(HaveOccurred())
+			box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = string(raw)
+			g.Expect(k8sClient.Patch(ctx, box, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+		}, waitTimeout, pollInterval).Should(Succeed())
 		Eventually(func(g Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
 			pod := readyPod(g, box)
@@ -1207,18 +1212,24 @@ SCRIPT`)
 		Eventually(func(g Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
 			g.Expect(box.Status.Phase).To(Equal(agentsv1alpha1.SandboxPaused))
+			paused := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionPaused))
+			g.Expect(paused).NotTo(BeNil())
+			g.Expect(paused.Status).To(Equal(metav1.ConditionTrue))
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), &corev1.Pod{}))).To(BeTrue())
 		}, waitTimeout, pollInterval).Should(Succeed())
 		By("Marking the old delivery unfinished only after its publication signal is no longer present")
-		request, err := runtimeclient.GetInitRuntimeRequest(box)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(request.StartupPodUID).To(Equal(string(oldPod.UID)))
-		original := box.DeepCopy()
-		request.StartupDelivered = false
-		raw, err := json.Marshal(request)
-		Expect(err).NotTo(HaveOccurred())
-		box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = string(raw)
-		Expect(k8sClient.Patch(ctx, box, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
+			request, err := runtimeclient.GetInitRuntimeRequest(box)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(request.StartupPodUID).To(Equal(string(oldPod.UID)))
+			original := box.DeepCopy()
+			request.StartupDelivered = false
+			raw, err := json.Marshal(request)
+			g.Expect(err).NotTo(HaveOccurred())
+			box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = string(raw)
+			g.Expect(k8sClient.Patch(ctx, box, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+		}, waitTimeout, pollInterval).Should(Succeed())
 		box.Spec.Paused = false
 		Expect(updateSandboxSpec(ctx, box)).To(Succeed())
 		var newUID types.UID
@@ -1252,16 +1263,18 @@ SCRIPT`)
 			g.Expect(err).NotTo(HaveOccurred(), got)
 		}, 6*time.Second, pollInterval).Should(Succeed())
 		By("Completing the old delivery without changing its UID, then waiting for controller replay")
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
-		original = box.DeepCopy()
-		request, err = runtimeclient.GetInitRuntimeRequest(box)
-		Expect(err).NotTo(HaveOccurred())
-		request.StartupDelivered = true
-		Expect(request.StartupPodUID).To(Equal(string(oldPod.UID)))
-		raw, err = json.Marshal(request)
-		Expect(err).NotTo(HaveOccurred())
-		box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = string(raw)
-		Expect(k8sClient.Patch(ctx, box, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
+			original := box.DeepCopy()
+			request, err := runtimeclient.GetInitRuntimeRequest(box)
+			g.Expect(err).NotTo(HaveOccurred())
+			request.StartupDelivered = true
+			g.Expect(request.StartupPodUID).To(Equal(string(oldPod.UID)))
+			raw, err := json.Marshal(request)
+			g.Expect(err).NotTo(HaveOccurred())
+			box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = string(raw)
+			g.Expect(k8sClient.Patch(ctx, box, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+		}, waitTimeout, pollInterval).Should(Succeed())
 		Eventually(func(g Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
 			pod := readyPod(g, box)
