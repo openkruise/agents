@@ -77,7 +77,7 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 			Message: fmt.Sprintf("Cannot get sandbox %s: %v", sandboxID, err),
 		}
 	}
-	log.Info("sandbox found", "sandbox", klog.KRef(sbx.GetGroup(), sbx.GetName()))
+	log.Info("sandbox found", "sandbox", klog.KRef(sbx.GetNamespace(), sbx.GetName()))
 	return sbx, nil
 }
 
@@ -134,7 +134,7 @@ func (sc *Controller) convertToE2BSandbox(info infra.SandboxInfo, credentials in
 		}
 	}
 	// Write protected resource context last so persisted metadata cannot spoof it.
-	sandbox.Metadata[models.MetadataKeySandboxResource] = fmt.Sprintf("%s/%s", info.Group, info.Name)
+	sandbox.Metadata[models.MetadataKeySandboxResource] = fmt.Sprintf("%s/%s", info.Namespace, info.Name)
 
 	sandbox.StartedAt = "<unknown>"
 	if !info.ClaimTime.IsZero() {
@@ -161,14 +161,8 @@ func e2bSandboxState(state string) string {
 // step here is truncating milli-CPU to whole cores.
 func e2bResource(resource infra.SandboxResource) (int64, int64, int64) {
 	effective := resource.Effective()
-	return e2bCPUCount(effective.CPUMilli), effective.MemoryMB, effective.DiskSizeMB
-}
-
-// e2bCPUCount renders milli-CPU as the whole-core count E2B reports;
-// sub-core values truncate toward zero. Both the sandbox and template
-// responses share this rule, so it has exactly one definition.
-func e2bCPUCount(milliCPU int64) int64 {
-	return milliCPU / 1000
+	// Instance responses retain the existing whole-core truncation.
+	return effective.CPUMilli / 1000, effective.MemoryMB, effective.DiskSizeMB
 }
 
 func ValidateMetadataKey(key string) bool {

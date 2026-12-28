@@ -120,7 +120,7 @@ func TestTemplateUploadAfterReadyBuild(t *testing.T) {
 	previous.CreationTimestamp.Time = draft.CreationTimestamp.Add(-time.Minute)
 	createBuildObject(t, c, previous)
 
-	_, err := i.PrepareBuildSandboxForUpload(t.Context(), previous.Namespace, "app", "test-token")
+	_, err := i.PrepareBuildSandboxForUpload(t.Context(), previous.Namespace, "app")
 	require.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
 
 	box.Annotations[api.AnnotationRuntimeURL], _ = testutils.NewInitRecorder(t, nil)
@@ -134,7 +134,7 @@ func TestTemplateUploadAfterReadyBuild(t *testing.T) {
 		}
 		return c.List(ctx, list, opts...)
 	}})
-	route, err := i.PrepareBuildSandboxForUpload(t.Context(), draft.Namespace, "app", "test-token")
+	route, err := i.PrepareBuildSandboxForUpload(t.Context(), draft.Namespace, "app")
 	require.NoError(t, err)
 	require.Equal(t, draft.Name, route.Name)
 }
@@ -159,7 +159,7 @@ func TestTemplateUploadWithStaleCache(t *testing.T) {
 			return c.Get(ctx, key, obj, opts...)
 		},
 	})
-	route, err := i.PrepareBuildSandboxForUpload(t.Context(), draft.Namespace, "app", "test-token")
+	route, err := i.PrepareBuildSandboxForUpload(t.Context(), draft.Namespace, "app")
 	require.NoError(t, err)
 	var saved api.Sandbox
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), &saved))

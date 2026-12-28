@@ -23,9 +23,9 @@ type SandboxInfo struct {
 	// ID is the opaque public Sandbox ID. Its contract requires global uniqueness
 	// and immutability from first publication.
 	ID string
-	// Group is the backend's tenant scope. OpenKruise uses the Kubernetes namespace.
-	Group string
-	// Name is the backend instance name within Group.
+	// Namespace is the backend's tenant scope. OpenKruise uses the Kubernetes namespace.
+	Namespace string
+	// Name is the backend instance name within Namespace.
 	Name string
 	// State is a value from pkg/sandboxstate.
 	State string

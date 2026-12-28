@@ -1,12 +1,23 @@
 # Neutral Sandbox contract
 
-## Declarative Claim and Clone
+## Declarative Sandbox creation
 
-For template and checkpoint creation, E2B sends the requested metadata, lifecycle,
-runtime, mounts and network configuration through Manager. OpenKruise
-claim options carry image and resource overrides alongside pool fallback
-and security profiles. Manager supplies quota admission and, when enabled, a
-short ID generator. Neither callback receives a candidate Sandbox.
+E2B removes one trailing `:default` from `templateID` and calls
+`CreateSandbox` with a single `Source`. Manager passes that value and
+the caller's `Namespace` to Infra, together with the requested metadata,
+lifecycle, runtime, mounts and network configuration. Manager supplies
+quota admission, credentials and, when enabled, a short ID generator.
+Neither callback receives a candidate Sandbox.
+
+`Namespace` names the resource scope within the selected backend. E2B
+derives it from the caller's Team. OpenKruise uses the Kubernetes namespace.
+
+Each backend resolves the source and chooses how to deliver the instance.
+OpenKruise checks [Builds](20260916-sandbox-template-build-and-e2b-compatibility.md#instance-creation)
+first. Only a miss allows the parallel SandboxSet and snapshot lookups.
+The first match wins. Claim handles pool delivery and static Builds.
+Clone handles captured Builds and user snapshots. The backend checks
+naming and in-place overrides before attempting delivery.
 
 The OpenKruise adapter resolves CSI requests and storage authorization
 metadata once before entering the retry loop. It translates the request into native
@@ -30,11 +41,16 @@ Manager returns a `SandboxView` for each authorized Sandbox. Its `Info()`
 method returns a copy of one observation. `Credentials()` reads the runtime
 and traffic credentials from that observation without issuing tokens.
 The API passes the view back to the same Manager for lifecycle operations.
-Resume and timeout updates return a new view. If network policy installation
-fails after Claim or Clone, Manager attempts to delete the bound instance and
-returns its resource location with the error, not a view. Cleanup shares the
-normal deletion path. After an accepted deletion, the backend may return a
-versioned route withdrawal. Missing route data does not prevent quota release.
+Resume and timeout updates return a new view.
+
+Creation succeeds only after the backend has installed the network policy.
+OpenKruise records Claim and Clone metrics and annotates the Manager span.
+If legacy policy installation fails, it deletes the bound instance outside
+the retry loop and returns the resource location and cleanup outcome with
+the error. Only an accepted deletion permits release of the original
+reservation. Existing route events withdraw the route. This internal cleanup
+does not count as a Manager delete request or start a Manager delete span.
+Explicit deletion retains proactive route withdrawal and peer sync.
 
 For E2B List, the API maps protocol states to internal states and passes the
 query criteria to Manager. The backend checks for conflicting public IDs in
@@ -162,9 +178,10 @@ member is gone or no longer eligible, Gateway returns
 `502 BoundSandboxUnavailable` and preserves the session binding. Service
 unavailability or a failed backend read returns `503 SessionManagerUnavailable`.
 
-Sandboxes controlled by a SandboxTemplate Version still publish the template
-build route for authenticated context uploads. They stay outside service lists
-and quota accounting.
+Sandboxes controlled by a SandboxTemplate Version use ordinary routes and
+stay outside service lists and quota accounting. Gateway identifies context
+uploads on the runtime port and applies the template upload token check and
+multipart conversion.
 
 The OpenKruise adapter projects delivered observations into the existing
 `sandboxroute.Route` model before publishing them to Manager. Manager wires the

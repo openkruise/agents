@@ -110,7 +110,7 @@ func ExtractSecurityMetadataFromMap(in map[string]string) map[string]string {
 // The function is intentionally side-effect free: it does NOT mutate the
 // sandbox object or persist the response. Callers are responsible for
 // persisting the returned TokenResponse into the appropriate place
-// (e.g. ClaimSandboxOptions, sandbox annotations, or runtime credentials).
+// (e.g. sandbox annotations or runtime credentials).
 func IssueSandboxToken(ctx context.Context, sbx *agentsv1alpha1.Sandbox) (*TokenResponse, error) {
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(sbx), "action", "IssueSandboxToken")
 	start := time.Now()

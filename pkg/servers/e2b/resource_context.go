@@ -29,7 +29,7 @@ func withSandboxResourceContext(apiErr *web.ApiError, sandbox *sandboxmanager.Sa
 	if sandbox == nil {
 		return apiErr
 	}
-	return appendSandboxResource(apiErr, sandbox.GetGroup(), sandbox.GetName())
+	return appendSandboxResource(apiErr, sandbox.GetNamespace(), sandbox.GetName())
 }
 
 func appendSandboxResource(apiErr *web.ApiError, namespace, name string) *web.ApiError {

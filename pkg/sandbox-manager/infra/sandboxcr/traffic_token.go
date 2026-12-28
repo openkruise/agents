@@ -47,7 +47,7 @@ func (s *Sandbox) IssueTrafficAccessToken(ctx context.Context, opts infra.IssueT
 	if uid == "" {
 		return infra.TrafficAccessToken{}, managererrors.NewError(managererrors.ErrorUnavailable, "sandbox %s has no instance ID", sandboxID)
 	}
-	lookupOpts := infra.GetSandboxOptions{Namespace: opts.Group, SandboxID: sandboxID}
+	lookupOpts := infra.GetSandboxOptions{Namespace: opts.Namespace, SandboxID: sandboxID}
 	lookupValidated := func(ctx context.Context) (*v1alpha1.Sandbox, error) {
 		observed, err := s.boundInfra.getSandboxObservation(ctx, lookupOpts)
 		if err != nil {

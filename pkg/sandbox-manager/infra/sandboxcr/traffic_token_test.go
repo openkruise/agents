@@ -42,7 +42,7 @@ func TestSandboxIssueTrafficAccessToken(t *testing.T) {
 	rootErr := errors.New("provider unavailable")
 	tests := []struct {
 		name                string
-		group               string
+		namespace           string
 		providerError       error
 		validateError       error
 		missingSandbox      bool
@@ -52,8 +52,8 @@ func TestSandboxIssueTrafficAccessToken(t *testing.T) {
 		expectProviderCalls int
 		expectValidateCalls int
 	}{
-		{name: "success", group: "default", expectProviderCalls: 1, expectValidateCalls: 2},
-		{name: "other group does not see the sandbox", group: "other", expectError: infra.ErrSandboxNotFound.Error(), expectErrorIs: infra.ErrSandboxNotFound},
+		{name: "success", namespace: "default", expectProviderCalls: 1, expectValidateCalls: 2},
+		{name: "other namespace does not see the sandbox", namespace: "other", expectError: infra.ErrSandboxNotFound.Error(), expectErrorIs: infra.ErrSandboxNotFound},
 		{name: "provider failure is returned", providerError: rootErr, expectError: rootErr.Error(), expectProviderCalls: 1, expectValidateCalls: 1},
 		{name: "policy rejection prevents issuance", validateError: errors.New("not authorized"), expectError: "not authorized", expectValidateCalls: 1},
 		{name: "replacement before signing is rejected", replacedSandbox: true, expectError: "changed during traffic access token issuance"},
@@ -96,7 +96,7 @@ func TestSandboxIssueTrafficAccessToken(t *testing.T) {
 			validateCalls := 0
 			bound := &Sandbox{Sandbox: sandbox, Cache: infraInstance.Cache, boundInfra: infraInstance}
 			result, err := bound.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
-				Group:             tt.group,
+				Namespace:         tt.namespace,
 				RequestedValidity: time.Hour,
 				Validate: func(infra.Sandbox) error {
 					validateCalls++

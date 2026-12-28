@@ -82,7 +82,7 @@ func (sc *Controller) ReserveTemplate(r *http.Request) (web.ApiResponse[models.T
 		return response, badRequest("cpuCount and memoryMB must be positive integers")
 	}
 	buildID, err := sc.manager.CreateTemplateBuild(r.Context(), infra.CreateTemplateBuildOptions{
-		Namespace: namespace, Name: name, CPUCount: int64(cpu), MemoryMB: int64(memory), Runtimes: runtimes,
+		Namespace: namespace, Name: name, CPUCount: int64(cpu), MemoryMB: int64(memory), OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: runtimes},
 	})
 	if err != nil {
 		return response, templateAPIError(r, namespace, name, err)
@@ -158,7 +158,7 @@ func (sc *Controller) SubmitTemplate(r *http.Request) (web.ApiResponse[struct{}]
 	}
 	if err := sc.manager.SubmitTemplateBuild(r.Context(), infra.SubmitTemplateBuildOptions{
 		Namespace: namespace, Name: name, BuildID: r.PathValue("buildID"),
-		Image: recipe.Image, Steps: recipe.Steps, AccelerateArtifacts: acceleration, Runtimes: runtimes,
+		Image: recipe.Image, Steps: recipe.Steps, OpenKruise: infra.OpenKruiseTemplateBuildOptions{AccelerateArtifacts: acceleration, Runtimes: runtimes},
 	}); err != nil {
 		return response, templateAPIError(r, namespace, name, err)
 	}

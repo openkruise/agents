@@ -76,13 +76,13 @@ func (sc *Controller) CreateSnapshot(r *http.Request) (web.ApiResponse[*models.S
 	})
 	if err != nil {
 		log.Error(err, "failed to create checkpoint")
-		snapshotTotal.WithLabelValues(sbx.GetGroup(), "failure").Inc()
+		snapshotTotal.WithLabelValues(sbx.GetNamespace(), "failure").Inc()
 		return web.ApiResponse[*models.Snapshot]{}, withSandboxResourceContext(&web.ApiError{
 			Message: err.Error(),
 		}, sbx)
 	}
-	snapshotDuration.WithLabelValues(sbx.GetGroup()).Observe(time.Since(start).Seconds())
-	snapshotTotal.WithLabelValues(sbx.GetGroup(), "success").Inc()
+	snapshotDuration.WithLabelValues(sbx.GetNamespace()).Observe(time.Since(start).Seconds())
+	snapshotTotal.WithLabelValues(sbx.GetNamespace(), "success").Inc()
 	return web.ApiResponse[*models.Snapshot]{
 		Code: http.StatusCreated,
 		Body: &models.Snapshot{

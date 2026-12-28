@@ -578,7 +578,12 @@ func TestListTemplatesUsesCacheProvider(t *testing.T) {
 		corev1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
 	}
 	template.Spec.Template = &corev1.PodTemplateSpec{}
-	template.Spec.Template.Spec.Containers = []corev1.Container{{Resources: corev1.ResourceRequirements{Limits: limits}}}
+	template.Spec.Template.Spec.Containers = []corev1.Container{
+		{Resources: corev1.ResourceRequirements{Limits: limits}},
+		{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("500000001n"),
+		}}},
+	}
 	spyCache := &templateViewCacheSpy{
 		Provider: baseCache,
 		result:   []*v1alpha1.SandboxSet{template},
@@ -619,7 +624,7 @@ func TestListTemplatesUsesCacheProvider(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.Code)
 	require.Len(t, resp.Body, 1)
 	assert.Equal(t, "spy-template", resp.Body[0].TemplateID)
-	assert.Equal(t, 1, resp.Body[0].CPUCount)
+	assert.Equal(t, 3, resp.Body[0].CPUCount)
 	assert.Equal(t, 512, resp.Body[0].MemoryMB)
 	assert.Equal(t, 2048, resp.Body[0].DiskSizeMB)
 	assert.Equal(t, "deleting", resp.Body[0].BuildStatus)

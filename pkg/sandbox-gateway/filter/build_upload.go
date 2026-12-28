@@ -24,7 +24,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"strings"
 
 	"github.com/envoyproxy/envoy/contrib/golang/common/go/api"
 
@@ -41,13 +40,9 @@ type buildUpload struct {
 
 const buildUploadAPIKeyHeader = "x-api-key"
 
-func (f *sandboxFilter) startBuildUpload(header api.RequestHeaderMap, route sandboxroute.Route, port int, requestPath string, endStream bool) api.StatusType {
-	if port != utils.RuntimePort || header.Method() != http.MethodPut {
-		return f.rejectBuildUpload(http.StatusForbidden, "method_or_port")
-	}
-	hash, ok := strings.CutPrefix(requestPath, "/files?build-upload=")
-	if !ok {
-		return f.rejectBuildUpload(http.StatusForbidden, "path")
+func (f *sandboxFilter) startBuildUpload(header api.RequestHeaderMap, route sandboxroute.Route, hash string, endStream bool) api.StatusType {
+	if header.Method() != http.MethodPut {
+		return f.rejectBuildUpload(http.StatusForbidden, "method")
 	}
 	if !templatebuild.ValidFilesHash(hash) {
 		return f.rejectBuildUpload(http.StatusForbidden, "hash")
@@ -86,7 +81,7 @@ func (f *sandboxFilter) startBuildUpload(header api.RequestHeaderMap, route sand
 	f.clearBuildUploadHeaders(header)
 	header.Set("authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("root:")))
 	f.callbacks.ClearRouteCache()
-	f.applyUpstreamOverrides(route, port)
+	f.applyUpstreamOverrides(route, utils.RuntimePort)
 	if endStream {
 		f.finishBuildUpload()
 	}

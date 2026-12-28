@@ -167,10 +167,7 @@ func TestCloneAttemptMetrics_Merge(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.initial.Merge(tt.src)
-			assert.Equal(t, infra.CloneMetrics{
-				Total:           tt.expected.Total,
-				CreationResults: tt.expected.CreationResults,
-			}, tt.initial.Summary())
+			assert.Equal(t, tt.expected.CreationResults, tt.initial.CreationResults)
 			if tt.initial.Retries != tt.expected.Retries {
 				t.Fatalf("Retries = %d, want %d", tt.initial.Retries, tt.expected.Retries)
 			}

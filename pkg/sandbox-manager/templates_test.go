@@ -26,6 +26,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -74,7 +76,7 @@ func TestTemplatesWithoutBuildSupport(t *testing.T) {
 
 func TestCreateTemplateBuild(t *testing.T) {
 	m, c := setupTestManager(t)
-	opts := infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 1024, Runtimes: []string{"custom", "agent-runtime", "custom"}}
+	opts := infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 1024, OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: []string{"custom", "agent-runtime", "custom"}}}
 	for _, invalid := range []struct{ cpu, memory int64 }{{0, 1024}, {-1, 1024}, {1, 0}, {1, math.MaxInt64/(1024*1024) + 1}} {
 		bad := opts
 		bad.CPUCount, bad.MemoryMB = invalid.cpu, invalid.memory
@@ -108,7 +110,7 @@ func TestCreateTemplateBuild(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, first, second)
 	for _, id := range []string{first, second} {
-		assert.Regexp(t, templateBuildIDPattern, id)
+		assert.True(t, templatebuild.ValidID(id), id)
 		var v v1alpha1.SandboxTemplate
 		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: id}, &v))
 		assert.Equal(t, []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom"}}, v.Spec.Runtimes)
@@ -191,19 +193,19 @@ func TestPrepareTemplateUploadTimeout(t *testing.T) {
 
 func TestSubmitTemplateBuild(t *testing.T) {
 	m, c := setupTestManager(t)
-	opts := infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 1024, Runtimes: []string{"custom"}}
+	opts := infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 1024, OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: []string{"custom"}}}
 	for _, capture := range []bool{false, true} {
 		id, err := m.CreateTemplateBuild(t.Context(), opts)
 		require.NoError(t, err)
 		submit := infra.SubmitTemplateBuildOptions{Namespace: opts.Namespace, Name: opts.Name, BuildID: id,
-			Image: "busybox:1.37", Runtimes: []string{"custom", "custom"}, CaptureFilesystem: !capture}
+			Image: "busybox:1.37", OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: []string{"custom", "custom"}}}
 		if capture {
 			submit.Steps = []templatebuild.Step{{Command: &templatebuild.Command{Command: "echo ready"}}}
 		}
 		require.NoError(t, m.SubmitTemplateBuild(t.Context(), submit))
 		var v v1alpha1.SandboxTemplate
 		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: id}, &v))
-		assert.Equal(t, capture, v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable, "Manager derives capture from steps")
+		assert.Equal(t, capture, v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable, "OpenKruise derives capture from steps")
 	}
 }
 
@@ -228,15 +230,30 @@ func TestTemplateBuildValidationBeforeRead(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
-func TestClaimTemplateBuildSkipsPoolLookup(t *testing.T) {
-	m, _ := setupTestManager(t)
-	_, err := m.ClaimSandbox(t.Context(), ClaimSandboxOptions{Infra: infra.ClaimSandboxOptions{
-		Namespace:     "default",
-		Template:      "app",
-		User:          "user",
-		TemplateBuild: &infra.TemplateBuild{Namespace: "default", BuildID: "missing", Name: "app"},
+func TestCreateStaticBuildSkipsPoolLookup(t *testing.T) {
+	m, c := setupTestManager(t)
+	const id = "st-01234567890123456789"
+	build := testutils.NewTemplateVersion("default", "app", id, v1alpha1.SandboxTemplatePhaseReady, 100)
+	createCatalogVersion(t, c, build)
+	buildReads := 0
+	interceptCatalogClient(m, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isBuild := obj.(*v1alpha1.SandboxTemplate); isBuild && key == client.ObjectKeyFromObject(build) {
+				buildReads++
+				if buildReads > 1 {
+					return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxtemplates"}, key.Name)
+				}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	_, err := m.CreateSandbox(t.Context(), CreateSandboxOptions{Infra: infra.CreateSandboxOptions{
+		Source:    id,
+		Namespace: build.Namespace,
+		User:      "user",
 	}})
 	require.Error(t, err)
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	assert.Contains(t, err.Error(), "template build missing")
+	assert.ErrorContains(t, err, "template build "+id)
+	assert.Equal(t, 2, buildReads, "creation must attempt the selected version without a pool")
 }
