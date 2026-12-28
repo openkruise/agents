@@ -2,22 +2,21 @@ name: E2E for sandbox-gateway security
 
 on:
   push:
-    # Release branches keep post-merge coverage; schedules fire only from master.
     branches:
+      - master
       - release-*
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
       - 'examples/**'
-  schedule:
-    # Nightly at 04:30 UTC, staggered after the E2B-latest suite (02:00).
-    - cron: '30 4 * * *'
+      - '.agents/**'
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
       - 'examples/**'
+      - '.agents/**'
   workflow_dispatch: { }
 
 permissions: read-all
@@ -43,9 +42,7 @@ env:
 
 jobs:
   sandbox-gateway-security:
-    # Per-PR runs are opt-in via the test/e2e-full label, which also overrides
-    # draft status; nightly and manual runs always execute.
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'test/e2e-full')
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -290,7 +287,7 @@ jobs:
 
       - name: Run SessionService routing E2E Tests
         if: matrix.profile == 'uuid-auth'
-        timeout-minutes: 25
+        timeout-minutes: 30
         run: |
           set -euo pipefail
           export KUBECONFIG=/home/runner/.kube/config
@@ -299,6 +296,8 @@ jobs:
           export SESSION_SERVICE_ROUTING_RUN_ID="routing-${{ github.run_id }}-${{ github.run_attempt }}"
           report_dir="${RUNNER_TEMP}/sessionservice-routing"
           mkdir -p "${report_dir}"
+          # The deploy step already enabled UUID auth for this profile; the
+          # suite authenticates with the controller-issued service token.
           kubectl set env deployment/sandbox-gateway -n sandbox-system ENABLE_SESSION_SERVICE=true
           kubectl rollout status deployment/sandbox-gateway -n sandbox-system --timeout=5m
           kubectl port-forward --address=127.0.0.1 -n sandbox-system \

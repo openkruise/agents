@@ -55,7 +55,7 @@ var _ = Describe("SessionService Gateway routing", Label("sessionservice-routing
 	ctx := context.Background()
 	var service *agents.SessionService
 	var browser, headerClient *http.Client
-	var requestURL, routingScheme, routingDomain string
+	var requestURL, routingScheme, routingDomain, accessToken string
 
 	BeforeEach(func() {
 		origin, domain := os.Getenv("SESSION_SERVICE_GATEWAY_URL"), os.Getenv("SESSION_SERVICE_DOMAIN")
@@ -144,6 +144,12 @@ exec nginx -g 'daemon off;'
 		Expect(k8sClient.Create(ctx, service.DeepCopy(), client.DryRunAll)).To(Succeed())
 		Expect(k8sClient.Create(ctx, service)).To(Succeed())
 		Expect(service.UID).NotTo(BeEmpty())
+		Eventually(func(g Gomega) {
+			var current agents.SessionService
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(service), &current)).To(Succeed())
+			accessToken = current.Annotations[sessionbinding.AccessTokenAnnotation]
+			g.Expect(sessionbinding.ValidAccessToken(accessToken)).To(BeTrue())
+		}, 30*time.Second, time.Second).Should(Succeed())
 		requestURL = fmt.Sprintf("%s://svc-8080-%s.%s/", routingScheme, service.UID, routingDomain)
 		Eventually(func(g Gomega) {
 			var list agents.SandboxList
@@ -160,6 +166,10 @@ exec nginx -g 'daemon off;'
 		defer cancel()
 		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, requestURL, nil)
 		Expect(err).NotTo(HaveOccurred())
+		// The controller-issued service credential authenticates svc-* authorities
+		// when gateway auth is enabled; the gateway swaps in the member's runtime
+		// token for upstream forwarding. Disabled auth ignores the header.
+		req.Header.Set("x-access-token", accessToken)
 		if sessionID != "" {
 			req.Header.Set(sessionHeader, sessionID)
 		}
