@@ -76,11 +76,11 @@ type sample struct {
 type capacityMonitor struct {
 	mu sync.Mutex
 
-	// Identity of the PoolAutoscaler this monitor belongs to. When the PA is
-	// recreated (UID change) or retargeted (targetRef change), the accumulated
-	// samples and cooldown timestamps are stale and the monitor is discarded.
+	// Samples and local cooldowns belong to one PoolAutoscaler and SandboxSet.
+	// The target name alone cannot distinguish a deleted pool from its replacement.
 	paUID     types.UID
 	targetRef string
+	targetUID types.UID
 
 	// Observation window samples. Continuously maintained — NOT cleared
 	// after scaling. Each sample captures (available, statusReplicas)
@@ -353,13 +353,11 @@ func cooldownExpired(lastScaleAt time.Time, window time.Duration, now time.Time)
 // applyStabilizationWindow checks whether the cooldown period has elapsed since
 // the last scale operation. It returns the replicas to apply, whether the scale
 // was blocked by the cooldown, and the remaining cooldown duration when blocked.
-func (r *Reconciler) applyStabilizationWindow(pa *agentsv1alpha1.PoolAutoscaler, specReplicas, desiredReplicas int32) (int32, bool, time.Duration) {
+func (r *Reconciler) applyStabilizationWindow(pa *agentsv1alpha1.PoolAutoscaler, monitor *capacityMonitor, specReplicas, desiredReplicas int32) (int32, bool, time.Duration) {
 	if desiredReplicas == specReplicas {
 		return desiredReplicas, false, 0
 	}
 
-	key := types.NamespacedName{Namespace: pa.Namespace, Name: pa.Name}
-	monitor := r.getOrCreateMonitorFor(key, pa.UID, pa.Spec.ScaleTargetRef.Name)
 	now := time.Now()
 
 	monitor.mu.Lock()
@@ -407,21 +405,18 @@ func (r *Reconciler) applyStabilizationWindow(pa *agentsv1alpha1.PoolAutoscaler,
 //
 // The aggregated values are passed to computeDesiredReplicas as if they were
 // instantaneous values.
-func (r *Reconciler) observeAndAggregate(
+func (m *capacityMonitor) observeAndAggregate(
 	ctx context.Context,
-	pa *agentsv1alpha1.PoolAutoscaler,
 	rawAvailable, rawStatusReplicas int32,
 ) (avgAvailable, avgReplicas int32, sampleCount int) {
 	logger := klog.FromContext(ctx)
 
-	key := types.NamespacedName{Namespace: pa.Namespace, Name: pa.Name}
-	monitor := r.getOrCreateMonitorFor(key, pa.UID, pa.Spec.ScaleTargetRef.Name)
 	now := time.Now()
 
-	monitor.addSampleIfDue(rawAvailable, rawStatusReplicas, now)
-	monitor.pruneSamples(now)
+	m.addSampleIfDue(rawAvailable, rawStatusReplicas, now)
+	m.pruneSamples(now)
 
-	avgAvail, avgStatus, count, ok := monitor.aggregatedValues()
+	avgAvail, avgStatus, count, ok := m.aggregatedValues()
 	if !ok {
 		// Warm-up fallback: no samples, use raw values
 		return rawAvailable, rawStatusReplicas, 0
@@ -437,18 +432,15 @@ func (r *Reconciler) observeAndAggregate(
 	return avgAvail, avgStatus, count
 }
 
-// getOrCreateMonitorFor returns the capacity monitor bound to the given
-// PoolAutoscaler identity, creating it when absent. An existing monitor whose
-// UID or targetRef no longer matches (PA recreated or retargeted) is discarded
-// and replaced by a fresh one, so stale samples and cooldowns never leak
-// across object lifecycles.
-func (r *Reconciler) getOrCreateMonitorFor(key types.NamespacedName, uid types.UID, targetRef string) *capacityMonitor {
+// getOrCreateMonitorFor starts a fresh monitor when the autoscaler is
+// retargeted or either the autoscaler or its target is recreated.
+func (r *Reconciler) getOrCreateMonitorFor(key types.NamespacedName, paUID types.UID, targetRef string, targetUID types.UID) *capacityMonitor {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if m, ok := r.monitors[key]; ok && m.paUID == uid && m.targetRef == targetRef {
+	if m, ok := r.monitors[key]; ok && m.paUID == paUID && m.targetRef == targetRef && m.targetUID == targetUID {
 		return m
 	}
-	m := &capacityMonitor{paUID: uid, targetRef: targetRef}
+	m := &capacityMonitor{paUID: paUID, targetRef: targetRef, targetUID: targetUID}
 	r.monitors[key] = m
 	return m
 }

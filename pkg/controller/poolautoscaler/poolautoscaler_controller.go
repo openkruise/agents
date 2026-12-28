@@ -271,11 +271,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	statusReplicas := sbs.Status.Replicas
 	statusAvailable := sbs.Status.AvailableReplicas
 
-	avgAvailable, avgReplicas, _ := r.observeAndAggregate(ctx, pa, statusAvailable, statusReplicas)
-
-	// Retrieve the monitor early — needed for the warm-up check and requeue logic.
-	key := types.NamespacedName{Namespace: pa.Namespace, Name: pa.Name}
-	monitor := r.getOrCreateMonitorFor(key, pa.UID, pa.Spec.ScaleTargetRef.Name)
+	monitor := r.getOrCreateMonitorFor(req.NamespacedName, pa.UID, sbs.Name, sbs.UID)
+	avgAvailable, avgReplicas, _ := monitor.observeAndAggregate(ctx, statusAvailable, statusReplicas)
 
 	result, err := r.computeDesiredReplicas(ctx, pa, specReplicas, avgReplicas, avgAvailable)
 	if err != nil {
@@ -319,7 +316,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	var cooldownRemaining time.Duration
 	if result.source != sourceCron {
 		var blocked bool
-		desiredReplicas, blocked, cooldownRemaining = r.applyStabilizationWindow(pa, specReplicas, desiredReplicas)
+		desiredReplicas, blocked, cooldownRemaining = r.applyStabilizationWindow(pa, monitor, specReplicas, desiredReplicas)
 		if blocked {
 			// The bound-limited value was discarded in favor of the current spec.
 			limited, limitReason = false, ""

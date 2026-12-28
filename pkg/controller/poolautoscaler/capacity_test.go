@@ -1169,25 +1169,16 @@ func TestObserveAndAggregate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := &Reconciler{
-				monitors: make(map[types.NamespacedName]*capacityMonitor),
-			}
-			pa := &agentsv1alpha1.PoolAutoscaler{}
-			pa.Name = "test-pa"
-			pa.Namespace = "default"
-			key := types.NamespacedName{Namespace: pa.Namespace, Name: pa.Name}
-
 			monitor := &capacityMonitor{}
 			tt.setupMonitor(monitor)
-			r.monitors[key] = monitor
 
-			avail, status, _ := r.observeAndAggregate(
-				context.Background(), pa, tt.rawAvailable, tt.rawStatusReplicas,
+			avail, status, _ := monitor.observeAndAggregate(
+				context.Background(), tt.rawAvailable, tt.rawStatusReplicas,
 			)
 
 			if tt.hasSecondCall {
-				avail, status, _ = r.observeAndAggregate(
-					context.Background(), pa, tt.secondAvailable, tt.secondStatus,
+				avail, status, _ = monitor.observeAndAggregate(
+					context.Background(), tt.secondAvailable, tt.secondStatus,
 				)
 			}
 
@@ -1381,9 +1372,7 @@ func TestApplyStabilizationWindow_Cooldown(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := &Reconciler{
-				monitors: make(map[types.NamespacedName]*capacityMonitor),
-			}
+			r := &Reconciler{}
 			pa := &agentsv1alpha1.PoolAutoscaler{
 				Spec: agentsv1alpha1.PoolAutoscalerSpec{
 					CapacityPolicy: &agentsv1alpha1.CapacityPolicy{
@@ -1396,20 +1385,16 @@ func TestApplyStabilizationWindow_Cooldown(t *testing.T) {
 					},
 				},
 			}
-			pa.Name = "test-pa"
-			pa.Namespace = "default"
 			if tt.lastScaleTimeAgo > 0 {
 				t := metav1.NewTime(time.Now().Add(-tt.lastScaleTimeAgo))
 				pa.Status.LastScaleTime = &t
 			}
 
-			key := types.NamespacedName{Namespace: pa.Namespace, Name: pa.Name}
 			monitor := &capacityMonitor{}
 			tt.setupMonitor(monitor)
-			r.monitors[key] = monitor
 
 			result, blocked, _ := r.applyStabilizationWindow(
-				pa, tt.specReplicas, tt.desiredReplicas,
+				pa, monitor, tt.specReplicas, tt.desiredReplicas,
 			)
 			assert.Equal(t, tt.expected, result)
 			assert.Equal(t, tt.expected != tt.desiredReplicas, blocked)
@@ -1512,25 +1497,18 @@ func TestApplyStabilizationWindow_DefaultWindow(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := &Reconciler{
-				monitors: make(map[types.NamespacedName]*capacityMonitor),
-			}
+			r := &Reconciler{}
 			// CapacityPolicy with nil ScaleUp/ScaleDown - triggers default fallback logic
 			pa := &agentsv1alpha1.PoolAutoscaler{
 				Spec: agentsv1alpha1.PoolAutoscalerSpec{
 					CapacityPolicy: &agentsv1alpha1.CapacityPolicy{},
 				},
 			}
-			pa.Name = "test-pa"
-			pa.Namespace = "default"
-
-			key := types.NamespacedName{Namespace: pa.Namespace, Name: pa.Name}
 			monitor := &capacityMonitor{}
 			tt.setupMonitor(monitor)
-			r.monitors[key] = monitor
 
 			result, blocked, _ := r.applyStabilizationWindow(
-				pa, tt.specReplicas, tt.desiredReplicas,
+				pa, monitor, tt.specReplicas, tt.desiredReplicas,
 			)
 			assert.Equal(t, tt.expected, result)
 			assert.Equal(t, tt.expected != tt.desiredReplicas, blocked)
@@ -1538,21 +1516,17 @@ func TestApplyStabilizationWindow_DefaultWindow(t *testing.T) {
 	}
 }
 
-// TestGetOrCreateMonitor_CreationPath verifies that observeAndAggregate
-// creates a capacityMonitor when none exists for the given PoolAutoscaler.
+// TestGetOrCreateMonitor_CreationPath verifies the first observation on a new monitor.
 func TestGetOrCreateMonitor_CreationPath(t *testing.T) {
 	r := &Reconciler{monitors: make(map[types.NamespacedName]*capacityMonitor)}
-	pa := &agentsv1alpha1.PoolAutoscaler{}
-	pa.Name = "test-pa"
-	pa.Namespace = "default"
-	key := types.NamespacedName{Namespace: pa.Namespace, Name: pa.Name}
+	key := types.NamespacedName{Namespace: "default", Name: "test-pa"}
 
 	// Ensure no monitor exists before the call
 	_, exists := r.monitors[key]
 	assert.False(t, exists)
 
-	// Call observeAndAggregate - should create monitor internally
-	avgAvail, avgStatus, sampleCount := r.observeAndAggregate(context.Background(), pa, 10, 20)
+	monitor := r.getOrCreateMonitorFor(key, "pa-1", "test-sbs", "pool-1")
+	avgAvail, avgStatus, sampleCount := monitor.observeAndAggregate(context.Background(), 10, 20)
 
 	// With a single sample added, aggregated values equal the raw values
 	assert.Equal(t, int32(10), avgAvail)
@@ -1567,7 +1541,7 @@ func TestGetOrCreateMonitor_CreationPath(t *testing.T) {
 }
 
 // TestGetOrCreateMonitorFor_IdentityChange verifies that a monitor is
-// discarded and recreated when the PoolAutoscaler UID or targetRef changes,
+// discarded and recreated when the PoolAutoscaler or target identity changes,
 // so stale samples and cooldowns never leak across object lifecycles.
 func TestGetOrCreateMonitorFor_IdentityChange(t *testing.T) {
 	tests := []struct {
@@ -1576,6 +1550,7 @@ func TestGetOrCreateMonitorFor_IdentityChange(t *testing.T) {
 		existingTarget  string
 		requestUID      types.UID
 		requestTarget   string
+		requestPoolUID  types.UID
 		expectSameMonit bool
 	}{
 		{
@@ -1584,6 +1559,7 @@ func TestGetOrCreateMonitorFor_IdentityChange(t *testing.T) {
 			existingTarget:  "sbs-1",
 			requestUID:      "uid-1",
 			requestTarget:   "sbs-1",
+			requestPoolUID:  "pool-1",
 			expectSameMonit: true,
 		},
 		{
@@ -1592,6 +1568,7 @@ func TestGetOrCreateMonitorFor_IdentityChange(t *testing.T) {
 			existingTarget:  "sbs-1",
 			requestUID:      "uid-2",
 			requestTarget:   "sbs-1",
+			requestPoolUID:  "pool-1",
 			expectSameMonit: false,
 		},
 		{
@@ -1600,6 +1577,16 @@ func TestGetOrCreateMonitorFor_IdentityChange(t *testing.T) {
 			existingTarget:  "sbs-1",
 			requestUID:      "uid-1",
 			requestTarget:   "sbs-2",
+			requestPoolUID:  "pool-1",
+			expectSameMonit: false,
+		},
+		{
+			name:            "same target name with a new SandboxSet UID - monitor discarded",
+			existingUID:     "uid-1",
+			existingTarget:  "sbs-1",
+			requestUID:      "uid-1",
+			requestTarget:   "sbs-1",
+			requestPoolUID:  "pool-2",
 			expectSameMonit: false,
 		},
 	}
@@ -1611,6 +1598,7 @@ func TestGetOrCreateMonitorFor_IdentityChange(t *testing.T) {
 			existing := &capacityMonitor{
 				paUID:     tt.existingUID,
 				targetRef: tt.existingTarget,
+				targetUID: "pool-1",
 				samples: []sample{
 					{timestamp: time.Now(), available: 5, statusReplicas: 10},
 				},
@@ -1618,7 +1606,7 @@ func TestGetOrCreateMonitorFor_IdentityChange(t *testing.T) {
 			}
 			r.monitors[key] = existing
 
-			got := r.getOrCreateMonitorFor(key, tt.requestUID, tt.requestTarget)
+			got := r.getOrCreateMonitorFor(key, tt.requestUID, tt.requestTarget, tt.requestPoolUID)
 
 			if tt.expectSameMonit {
 				assert.Same(t, existing, got)
@@ -1629,6 +1617,7 @@ func TestGetOrCreateMonitorFor_IdentityChange(t *testing.T) {
 				assert.True(t, got.lastScaleUpAt.IsZero(), "stale cooldowns must not leak into the new monitor")
 				assert.Equal(t, tt.requestUID, got.paUID)
 				assert.Equal(t, tt.requestTarget, got.targetRef)
+				assert.Equal(t, tt.requestPoolUID, got.targetUID)
 				assert.Same(t, got, r.monitors[key], "new monitor must replace the stale one")
 			}
 		})
