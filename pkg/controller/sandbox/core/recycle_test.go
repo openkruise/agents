@@ -18,9 +18,20 @@ package core
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,6 +89,65 @@ func newTestRecycleControl(t *testing.T, objs []client.Object, recycler SandboxR
 		GracePeriod: gracePeriod,
 	})
 	return control, fakeClient
+}
+
+func TestEnsureCSIResetSignalUsesRuntimeTLS(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	certTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true,
+		KeyUsage:    x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		DNSNames:    []string{agentsruntime.RuntimeServerSNI},
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, certTemplate, certTemplate, &key.PublicKey, key)
+	require.NoError(t, err)
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	require.NoError(t, err)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	certificate, err := tls.X509KeyPair(certPEM, keyPEM)
+	require.NoError(t, err)
+	clientCAs := x509.NewCertPool()
+	require.True(t, clientCAs.AppendCertsFromPEM(certPEM))
+	var plainCalls, tlsCalls atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plainCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer plain.Close()
+	tlsServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && r.Method == http.MethodPost && r.URL.Path == "/files" && r.URL.Query().Get("path") == "/var/run/reset/signal" {
+			tlsCalls.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	tlsServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: clientCAs}
+	tlsServer.StartTLS()
+	defer tlsServer.Close()
+	ip, port, err := net.SplitHostPort(tlsServer.Listener.Addr().String())
+	require.NoError(t, err)
+	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		agentsv1alpha1.AnnotationCSIVolumeConfig: "[]",
+		agentsv1alpha1.AnnotationRuntimeURL:      plain.URL,
+		agentsv1alpha1.AnnotationRuntimeTLSPort:  port,
+	}}}
+	box.Status.PodInfo.PodIP = ip
+	control := &SandboxRecycleControl{config: SandboxRecycleConfig{
+		CSIResetSignalDir: "/var/run/reset", CSIResetSignalFileName: "signal",
+		RuntimeTLSBundle: &agentsruntime.TLSBundle{CABundle: certPEM, ClientCertPEM: certPEM, ClientKeyPEM: keyPEM},
+	}}
+	require.NoError(t, control.ensureCSIResetSignal(context.Background(), box))
+	assert.EqualValues(t, 1, tlsCalls.Load())
+	assert.Zero(t, plainCalls.Load())
+
+	control.config.RuntimeTLSBundle = &agentsruntime.TLSBundle{CABundle: certPEM}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	require.Error(t, control.ensureCSIResetSignal(ctx, box))
+	assert.EqualValues(t, 1, tlsCalls.Load())
+	assert.Zero(t, plainCalls.Load())
 }
 
 func TestEnsureSandboxRecycled(t *testing.T) {
@@ -2613,7 +2683,9 @@ func TestEnsureCSIResetSignal(t *testing.T) {
 		cancelCtx    bool
 		failTimes    int // number of leading write attempts that fail before succeeding
 		writeErr     error
+		runtimeTLS   *agentsruntime.TLSBundle
 		wantCalls    int
+		wantOptCount int
 		wantFilePath string
 		expectError  string
 	}{
@@ -2638,6 +2710,7 @@ func TestEnsureCSIResetSignal(t *testing.T) {
 			fileName:     "reset",
 			box:          sandboxWithCSI(),
 			wantCalls:    1,
+			wantOptCount: 0,
 			wantFilePath: "/var/run/csi-reset/reset",
 		},
 		{
@@ -2646,7 +2719,32 @@ func TestEnsureCSIResetSignal(t *testing.T) {
 			fileName:     "unmount",
 			box:          sandboxWithCSI(),
 			wantCalls:    1,
+			wantOptCount: 0,
 			wantFilePath: "/var/run/csi-reset/unmount",
+		},
+		{
+			name:         "plaintext sandbox ignores configured runtime TLS bundle",
+			dir:          "/var/run/csi-reset",
+			fileName:     "reset",
+			box:          sandboxWithCSI(),
+			runtimeTLS:   &agentsruntime.TLSBundle{CABundle: []byte("ca")},
+			wantCalls:    1,
+			wantOptCount: 0,
+			wantFilePath: "/var/run/csi-reset/reset",
+		},
+		{
+			name:     "runtime TLS sandbox forwards transport opts to write path",
+			dir:      "/var/run/csi-reset",
+			fileName: "reset",
+			box: func() *agentsv1alpha1.Sandbox {
+				sbx := sandboxWithCSI()
+				sbx.Annotations[agentsv1alpha1.AnnotationRuntimeTLSPort] = "49984"
+				return sbx
+			}(),
+			runtimeTLS:   &agentsruntime.TLSBundle{CABundle: []byte("ca")},
+			wantCalls:    1,
+			wantOptCount: 2,
+			wantFilePath: "/var/run/csi-reset/reset",
 		},
 		{
 			name:         "success after retries",
@@ -2656,16 +2754,18 @@ func TestEnsureCSIResetSignal(t *testing.T) {
 			failTimes:    2,
 			writeErr:     fmt.Errorf("runtime unavailable"),
 			wantCalls:    3,
+			wantOptCount: 0,
 			wantFilePath: "/var/run/csi-reset/reset",
 		},
 		{
-			name:        "failure after exhausting retries",
-			dir:         "/var/run/csi-reset",
-			box:         sandboxWithCSI(),
-			failTimes:   csiResetSignalMaxRetries,
-			writeErr:    fmt.Errorf("runtime unavailable"),
-			wantCalls:   csiResetSignalMaxRetries,
-			expectError: "runtime unavailable",
+			name:         "failure after exhausting retries",
+			dir:          "/var/run/csi-reset",
+			box:          sandboxWithCSI(),
+			failTimes:    csiResetSignalMaxRetries,
+			writeErr:     fmt.Errorf("runtime unavailable"),
+			wantCalls:    csiResetSignalMaxRetries,
+			wantOptCount: 0,
+			expectError:  "runtime unavailable",
 		},
 		{
 			name:        "canceled context returns before writing",
@@ -2675,6 +2775,17 @@ func TestEnsureCSIResetSignal(t *testing.T) {
 			wantCalls:   0,
 			expectError: "context canceled",
 		},
+		{
+			name: "runtime TLS sandbox without client bundle fails before plaintext write",
+			dir:  "/var/run/csi-reset",
+			box: func() *agentsv1alpha1.Sandbox {
+				sbx := sandboxWithCSI()
+				sbx.Annotations[agentsv1alpha1.AnnotationRuntimeTLSPort] = "49984"
+				return sbx
+			}(),
+			wantCalls:   0,
+			expectError: "no client TLS bundle is configured",
+		},
 	}
 
 	for _, tt := range tests {
@@ -2682,11 +2793,13 @@ func TestEnsureCSIResetSignal(t *testing.T) {
 			var calls int
 			var gotPath string
 			var gotContent []byte
+			var gotOptCount int
 			writeRuntimeFileFunc = func(_ context.Context, args agentsruntime.WriteFileArgs,
-				_ ...agentsruntime.Option) (agentsruntime.WriteFileResult, error) {
+				opts ...agentsruntime.Option) (agentsruntime.WriteFileResult, error) {
 				calls++
 				gotPath = args.FilePath
 				gotContent = args.Content
+				gotOptCount = len(opts)
 				if calls <= tt.failTimes {
 					return agentsruntime.WriteFileResult{}, tt.writeErr
 				}
@@ -2700,10 +2813,15 @@ func TestEnsureCSIResetSignal(t *testing.T) {
 				cancel()
 			}
 
-			control := &SandboxRecycleControl{config: SandboxRecycleConfig{CSIResetSignalDir: tt.dir, CSIResetSignalFileName: tt.fileName}}
+			control := &SandboxRecycleControl{config: SandboxRecycleConfig{
+				RuntimeTLSBundle:       tt.runtimeTLS,
+				CSIResetSignalDir:      tt.dir,
+				CSIResetSignalFileName: tt.fileName,
+			}}
 			err := control.ensureCSIResetSignal(ctx, tt.box)
 
 			assert.Equal(t, tt.wantCalls, calls)
+			assert.Equal(t, tt.wantOptCount, gotOptCount)
 			if tt.wantFilePath != "" {
 				assert.Equal(t, tt.wantFilePath, gotPath)
 				assert.Empty(t, gotContent, "reset signal file must be an empty marker")

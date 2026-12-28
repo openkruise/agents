@@ -99,6 +99,10 @@ func NewCommonControl(args SandboxControlArgs) SandboxControl {
 	if lifecycleHooks == nil {
 		lifecycleHooks = NewLifecycleHookManager(1, NewPauseResumeLifecycleHookFunc(args.RuntimeTLSBundle), args.Recorder)
 	}
+	recycleConfig := args.RecycleConfig
+	if recycleConfig.RuntimeTLSBundle == nil {
+		recycleConfig.RuntimeTLSBundle = args.RuntimeTLSBundle
+	}
 
 	initializer := &defaultSandboxInitializer{
 		client:          args.Client,
@@ -118,7 +122,7 @@ func NewCommonControl(args SandboxControlArgs) SandboxControl {
 		lifecycleHookFunc:    lifecycleHookFunc,
 		lifecycleHooks:       lifecycleHooks,
 		initializer:          initializer,
-		recycleControl:       NewSandboxRecycleControl(args.Client, args.Recorder, args.RecycleConfig),
+		recycleControl:       NewSandboxRecycleControl(args.Client, args.Recorder, recycleConfig),
 		syncStatusFromPod: func(pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus, syncReadyCondition bool) {
 			defaultSyncStatusFromPod(pod, newStatus, syncReadyCondition, classifyStartupFailure)
 		},
