@@ -170,8 +170,8 @@ The OpenKruise adapter projects delivered observations into the existing
 `sandboxroute.Route` model before publishing them to Manager. Manager wires the
 route source separately from the Sandbox business interfaces. Peer refresh
 continues to use the existing route format and deletion watermarks.
-Traffic-triggered wake checks delivery before resuming and again before
-projecting the refreshed route.
+For delivered instances, traffic-triggered wake checks delivery before
+resuming and again before projecting the refreshed route.
 
 Upgrade the Controller first, then Manager and Gateway. Once the last old
 route publisher has stopped and its in-flight peer refresh requests have
@@ -179,6 +179,23 @@ drained, roll any Manager and Gateway receivers that ran during the overlap
 to rebuild their in-memory routes. Wait for initial informer synchronization
 before verifying visibility. Active entries do not expire when the deletion
 fence retention period elapses.
+
+## Directly created Sandboxes
+
+An independent Sandbox can opt into Gateway routing without a claim by
+setting `spec.autoPausePolicy.resume.onIngressTraffic: {}`. The Gateway
+informer publishes the route locally and withdraws it at the observed
+resource version when the rule is removed. Pool inventory, incomplete
+Checkpoint claims and controller-owned objects cannot opt in this way.
+This does not grant Manager visibility, consume Manager quota or publish
+the route to peers.
+
+With traffic wake enabled, an authenticated, matching request can resume
+a paused Sandbox even after its Pod IP has disappeared. The Gateway only
+forwards to a Running route with an address. If the informer has not yet
+published that route when the wake completes, the caller can retry after
+readiness. Removing the rule from a delivered Sandbox disables wake but
+keeps its ordinary route.
 
 ## Legacy route projection
 

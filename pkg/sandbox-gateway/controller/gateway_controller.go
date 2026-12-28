@@ -40,7 +40,6 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
-	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -74,12 +73,15 @@ func (h *routeEventHandler) onObject(ctx context.Context, obj any) {
 		h.onDelete(ctx, sandbox)
 		return
 	}
-	if !utils.IsSandboxDelivered(sandbox) && sandboxtemplate.VersionOwnerReference(sandbox) == nil {
-		return
-	}
 	route, err := crroute.FromSandbox(sandbox)
 	if err != nil {
 		logger.Error(err, "failed to project gateway route", "namespace", sandbox.Namespace, "name", sandbox.Name)
+		return
+	}
+	if !route.TemplateBuild && !utils.IsSandboxDelivered(sandbox) && !sandboxobservation.StandaloneWakeEnabled(sandbox) {
+		// Losing the rule or becoming controller-owned withdraws a standalone
+		// route. Fence this version even if the older add is still in flight.
+		h.onDelete(ctx, sandbox)
 		return
 	}
 	sandboxroute.LogMutation(logger, "upsert", route, h.registry.Upsert(route))

@@ -148,3 +148,15 @@ func WakeOnIngressTrafficEnabled(sbx *agentsv1alpha1.Sandbox) bool {
 		sbx.Spec.AutoPausePolicy.Resume != nil &&
 		sbx.Spec.AutoPausePolicy.Resume.OnIngressTraffic != nil
 }
+
+// StandaloneWakeEnabled identifies an explicit traffic rule on an independent
+// Sandbox. A false claimed label denotes pool inventory, not a direct create.
+// Checkpoint claims carry a claim method even before delivery completes.
+func StandaloneWakeEnabled(sbx *agentsv1alpha1.Sandbox) bool {
+	if !WakeOnIngressTrafficEnabled(sbx) || metav1.GetControllerOfNoCopy(sbx) != nil {
+		return false
+	}
+	_, claimed := sbx.Labels[agentsv1alpha1.LabelSandboxIsClaimed]
+	return !claimed && sbx.Labels[agentsv1alpha1.LabelSandboxClaimMethod] == "" &&
+		sbx.Labels[agentsv1alpha1.LabelSandboxPool] == ""
+}

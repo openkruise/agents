@@ -41,8 +41,8 @@ import (
 )
 
 // Waker resumes paused sandboxes by reusing the existing sandbox-manager
-// connect Resume implementation (sandboxcr.Sandbox.Resume), then syncs the
-// route locally and to peer gateways.
+// connect Resume implementation (sandboxcr.Sandbox.Resume). Only delivered
+// instances participate in peer route synchronization.
 type Waker struct {
 	cache cache.Provider
 }
@@ -128,16 +128,22 @@ func (w *Waker) RequestMatches(ctx context.Context, namespace, name string, head
 	return utils.WakeOnIngressTrafficRequestMatches(&sbx, headerValues)
 }
 
-// Wake resumes a paused sandbox by delegating to sandboxcr.Sandbox.Resume().
+// Wake resumes a paused sandbox for a request without headers.
+func (w *Waker) Wake(ctx context.Context, namespace, name string, uid types.UID) error {
+	return w.WakeWithHeaders(ctx, namespace, name, uid, nil)
+}
+
+// WakeWithHeaders rechecks the original request against the current wake rule.
+// The header snapshot uses lower-case keys and includes repeated values.
 // The caller's context is used directly so that cancellation stops the wait
 // for this caller only, without affecting other concurrent or future callers.
-// Resume itself provides first-writer-wins dedup via retryUpdate.
+// Resume itself provides first-writer-wins dedup via retryPatch.
 //
 // The caller derives the wake deadline itself (the filter wraps a detached
 // context with Config.GetWakeTimeoutSeconds()). Resume uses ctx directly; if
 // the deadline expires before Resume returns an observed success, route
-// confirmation gets a bounded fresh context instead.
-func (w *Waker) Wake(ctx context.Context, namespace, name string) error {
+// confirmation for a delivered instance gets a bounded fresh context instead.
+func (w *Waker) WakeWithHeaders(ctx context.Context, namespace, name string, uid types.UID, headers map[string][]string) error {
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KRef(namespace, name))
 
 	cli := w.cache.GetClient()
@@ -147,40 +153,54 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string) error {
 	if err := cli.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &sbx); err != nil {
 		return err
 	}
-	if !utils.IsSandboxDelivered(&sbx) {
+	// The goroutine can start after the object authenticated by the filter
+	// was replaced. Pin Resume and its optimistic retries to that same UID.
+	if uid == "" || sbx.UID != uid || sandboxobservation.IsReservedFailedSandbox(sbx.Labels) {
+		return fmt.Errorf("sandbox is no longer eligible for wake")
+	}
+	standalone := sandboxobservation.StandaloneWakeEnabled(&sbx)
+	if !standalone && !utils.IsSandboxDelivered(&sbx) {
 		return fmt.Errorf("cannot wake an undelivered sandbox")
 	}
 
-	// Reuse the existing sandbox-manager connect Resume implementation.
-	// AsSandbox wraps the sandbox with the cache provider + storage registry.
-	// Resume refreshes from API reader, so the sandbox object is re-fetched
-	// with the latest state before patching.
-	sandbox := sandboxcr.AsSandbox(&sbx, w.cache)
-
-	// Determine the sandbox timeout mode, mirroring ParseTimeout in the
-	// E2B connect path. This ensures we only touch deadlines of auto-pause
-	// sandboxes and never convert never-timeout or shutdown-only sandboxes
-	// into auto-pause mode.
-	autoPause := sbx.Spec.PauseTime != nil
-	hasDeadline := autoPause || sbx.Spec.ShutdownTime != nil
-
-	var opts infra.ResumeOptions
-	if hasDeadline && autoPause {
-		// Auto-pause sandbox: ShutdownTime is set directly to the "forever"
-		// retention horizon (now + 100 years): traffic woke the sandbox, so
-		// it must not be auto-deleted by a stale or soon-to-expire retained
-		// ShutdownTime; the next pause recomputes ShutdownTime from the
-		// paused-retention policy. Without a ShutdownTime here, setTimeout()
-		// inside Resume would nil it out.
-		opts.Timeout = &timeout.Options{
-			ShutdownTime: time.Now().Add(timeout.ForeverReservePausedSandboxDuration),
+	// A stable UID does not imply stable ownership or wake policy. Keep the
+	// original admission path and re-evaluate the request on every write target.
+	// Delivered routes can carry a wake flag ahead of the informer observation.
+	hadRule := sandboxobservation.WakeOnIngressTrafficEnabled(&sbx)
+	validateWake := func(current *agentsv1alpha1.Sandbox) error {
+		if sandboxobservation.IsReservedFailedSandbox(current.Labels) {
+			return fmt.Errorf("cannot wake a retained failed sandbox")
 		}
+		if standalone {
+			if !sandboxobservation.StandaloneWakeEnabled(current) {
+				return fmt.Errorf("sandbox no longer allows standalone wake")
+			}
+		} else if !utils.IsSandboxDelivered(current) || (hadRule && !sandboxobservation.WakeOnIngressTrafficEnabled(current)) {
+			return fmt.Errorf("delivered sandbox is no longer eligible for wake")
+		}
+		if !utils.WakeOnIngressTrafficRequestMatches(current, func(name string) []string { return headers[name] }) {
+			return fmt.Errorf("request no longer matches the wake rule")
+		}
+		return nil
+	}
+
+	// The timeout mode and rule can change between the informer read and
+	// any optimistic retry. Derive both from the version about to be patched.
+	timeoutFor := func(current *agentsv1alpha1.Sandbox) *timeout.Options {
+		if current.Spec.PauseTime == nil {
+			// Preserve shutdown-only and never-timeout sandboxes.
+			return nil
+		}
+		// Replace the paused retention deadline so it cannot delete a running
+		// sandbox. The next pause recomputes it from the retention policy.
+		now := time.Now()
+		deadlines := &timeout.Options{ShutdownTime: now.Add(timeout.ForeverReservePausedSandboxDuration)}
 		// Re-arm auto-pause only when the wake rule carries a positive
 		// PauseTimeout; the rule is never defaulted. Without it the stale
 		// PauseTime is cleared so the controller does not re-pause
 		// immediately, and the sandbox keeps running until it is paused or
 		// deleted again.
-		if pauseTimeout := utils.WakeOnIngressTrafficPauseTimeout(&sbx); pauseTimeout > 0 {
+		if pauseTimeout := utils.WakeOnIngressTrafficPauseTimeout(current); pauseTimeout > 0 {
 			// The create API allows wake timeouts as short as 30s; reuse the
 			// same Resume timeout floor the E2B Connect/Resume paths apply so
 			// the fresh PauseTime cannot expire while the sandbox is still
@@ -193,20 +213,24 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string) error {
 					"requestedSeconds", requestedSeconds,
 					"effectiveSeconds", effectiveSeconds)
 			}
-			opts.Timeout.PauseTime = time.Now().Add(time.Duration(effectiveSeconds) * time.Second)
+			deadlines.PauseTime = now.Add(time.Duration(effectiveSeconds) * time.Second)
 		}
+		return deadlines
 	}
-	// For never-timeout sandboxes (no PauseTime, no ShutdownTime) and
-	// non-auto-pause sandboxes (ShutdownTime only, no PauseTime), we skip
-	// setting a timeout. This preserves never-timeout semantics and avoids
-	// injecting a PauseTime that would convert a shutdown-only sandbox into
-	// auto-pause mode.
-	log.Info("waking sandbox via traffic", "autoPause", autoPause,
-		"hasDeadline", hasDeadline, "rearmPauseTime", opts.Timeout != nil && !opts.Timeout.PauseTime.IsZero())
-	if err := sandbox.Resume(ctx, opts); err != nil {
+
+	log.Info("waking sandbox via traffic")
+	sandbox := sandboxcr.AsSandbox(&sbx, w.cache)
+	if err := sandbox.ResumeWithPrecondition(ctx, validateWake, timeoutFor); err != nil {
 		return err
 	}
 	log.Info("sandbox resumed successfully")
+
+	// The gateway informer alone owns standalone routes. It observes both
+	// readiness and rule removal. Never publish a standalone route via the
+	// delivered-instance GetRoute path or send it to Manager peers.
+	if standalone {
+		return nil
+	}
 
 	route, err := getRouteAfterResume(ctx, sandbox)
 	if err != nil {
