@@ -30,7 +30,6 @@ import (
 
 	"k8s.io/klog/v2"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
@@ -240,8 +239,8 @@ func (sc *Controller) GetSecret(r *http.Request) (web.ApiResponse[*models.Secret
 	include := true
 	if values.Has(includePlaceholderQuery) {
 		switch values.Get(includePlaceholderQuery) {
-		case agentsv1alpha1.True:
-		case agentsv1alpha1.False:
+		case models.IncludePlaceholderTrue:
+		case models.IncludePlaceholderFalse:
 			include = false
 		default:
 			return web.ApiResponse[*models.Secret]{}, badRequest("includePlaceholder must be true or false")

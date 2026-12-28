@@ -34,6 +34,10 @@ const (
 	RandomizedPlaceholderFormat = "${e2b.secrets.v2.%s}"
 	// SecretIDPrefix introduces a public secret ID.
 	SecretIDPrefix = "sec_"
+	// IncludePlaceholderTrue and IncludePlaceholderFalse are the only values the
+	// includePlaceholder query parameter accepts.
+	IncludePlaceholderTrue  = "true"
+	IncludePlaceholderFalse = "false"
 
 	maxSecretNameLength     = 128
 	maxSecretValueBytes     = 16 * 1024
