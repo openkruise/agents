@@ -225,7 +225,7 @@ func TestWakeRechecksConflictingWrite(t *testing.T) {
 		change    func(*agentsv1alpha1.Sandbox)
 	}{
 		{"lost eligibility", "not eligible", func(box *agentsv1alpha1.Sandbox) {
-			box.Labels = map[string]string{agentsv1alpha1.LabelSandboxPool: "pool"}
+			box.Labels = map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: "false"}
 		}},
 		{"another resume won", "", func(box *agentsv1alpha1.Sandbox) {
 			box.Spec.Paused = false

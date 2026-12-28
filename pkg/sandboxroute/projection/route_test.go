@@ -124,12 +124,13 @@ func TestRoutePublication(t *testing.T) {
 		publish    bool
 	}{
 		{name: "direct", publish: true},
+		{name: "inventory", labels: map[string]string{claimed: "false", agentsv1alpha1.LabelSandboxPool: "pool"}},
 		{name: "empty claim", labels: map[string]string{claimed: ""}},
 		{name: "invalid claim", labels: map[string]string{claimed: "yes"}},
-		{name: "pool", labels: map[string]string{agentsv1alpha1.LabelSandboxPool: ""}},
+		{name: "pool label alone", labels: map[string]string{agentsv1alpha1.LabelSandboxPool: "pool"}, publish: true},
 		{name: "claimed pool", labels: map[string]string{claimed: "true", agentsv1alpha1.LabelSandboxPool: "pool"}, publish: true},
-		{name: "claim", labels: map[string]string{agentsv1alpha1.LabelSandboxClaimName: "claim"}},
-		{name: "method", labels: map[string]string{agentsv1alpha1.LabelSandboxClaimMethod: "Checkpoint"}},
+		{name: "undelivered checkpoint replica", labels: map[string]string{claimed: "true", agentsv1alpha1.LabelSandboxClaimMethod: agentsv1alpha1.ClaimMethodCheckpoint}},
+		{name: "template build", controller: "SandboxTemplate", publish: true},
 		{name: "other controller", controller: "Worker"},
 		{name: "member label", labels: map[string]string{claimed: "true", sessionbinding.SessionServiceUIDLabel: "member"}},
 		{name: "member during label repair", labels: map[string]string{claimed: "true"}, controller: "SessionService"},
@@ -137,6 +138,7 @@ func TestRoutePublication(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
 				Namespace: "ns", Name: "sandbox", UID: "uid", ResourceVersion: "7", Labels: tt.labels,
+				Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: "owner"},
 			}}
 			if tt.controller != "" {
 				box.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.GroupVersion.WithKind(tt.controller))}
@@ -147,6 +149,15 @@ func TestRoutePublication(t *testing.T) {
 			if tt.publish {
 				require.NotNil(t, event.Upsert)
 				assert.Equal(t, sandboxstate.Paused, event.Upsert.State)
+				route, err := OrdinaryRoute(box)
+				require.NoError(t, err)
+				assert.Equal(t, *event.Upsert, route)
+				assert.Equal(t, tt.controller == "SandboxTemplate", route.TemplateBuild)
+				if tt.labels[claimed] == "true" {
+					assert.Equal(t, "owner", route.Owner)
+				} else {
+					assert.Empty(t, route.Owner)
+				}
 			} else {
 				assert.Equal(t, &sandboxroute.Route{Namespace: "ns", Name: "sandbox", ResourceVersion: "7"}, event.Delete)
 			}

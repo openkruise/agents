@@ -344,7 +344,7 @@ func (f *sandboxFilter) wakeAndContinue(
 	// The registry can still show Running when confirmation observes expiry
 	// without a version change. Both observations must allow forwarding.
 	route, ok := registry.GetRegistry().Get(sandboxID)
-	if !confirmed.CanRouteTraffic() || !ok || route.TemplateBuild ||
+	if !confirmed.CanRouteTraffic() || !ok ||
 		!route.CanRouteTraffic() || !wake.MatchesTarget(original, route) {
 		log.Warn("Sandbox not ready for traffic after wake")
 		f.rejectSandboxNotRunning(sandboxID)

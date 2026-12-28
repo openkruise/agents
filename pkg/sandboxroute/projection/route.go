@@ -52,8 +52,8 @@ func Project(box *agentsv1alpha1.Sandbox) (sandboxroute.Event, error) {
 	if err != nil {
 		return sandboxroute.Event{}, err
 	}
-	if !route.TemplateBuild && !utils.IsSandboxDelivered(box) {
-		// Direct creation carries no evidence of manager ownership or cache lag.
+	if !utils.IsSandboxDelivered(box) {
+		// Undelivered routes carry no evidence of a pending Manager cache update.
 		route.Owner = ""
 	}
 	return sandboxroute.Event{Upsert: &route}, nil
@@ -70,28 +70,12 @@ func publishable(box *agentsv1alpha1.Sandbox) bool {
 		(controller != nil && controller.APIVersion == agentsv1alpha1.GroupVersion.String() && controller.Kind == "SessionService") {
 		return false
 	}
-	// Delivered instances and template build workers publish routes; build
-	// workers only ever serve upload traffic (see OrdinaryRoute).
 	if utils.IsSandboxDelivered(box) || sandboxtemplate.VersionOwnerReference(box) != nil {
 		return true
 	}
-	// Standalone objects have their final identity at creation. Any other
-	// controller owns the instance, so it cannot use the standalone fallback.
-	if controller != nil {
-		return false
-	}
-	// Even empty or malformed claim markers disqualify inventory from this
-	// fallback; undelivered pool inventory must never publish.
-	for _, key := range []string{
-		agentsv1alpha1.LabelSandboxIsClaimed, agentsv1alpha1.LabelSandboxPool,
-		agentsv1alpha1.LabelSandboxClaimName, agentsv1alpha1.LabelSandboxClaimMethod,
-	} {
-		if _, found := box.Labels[key]; found {
-			return false
-		}
-	}
-	// No controller and no claim or pool markers: a standalone direct creation.
-	return true
+	// Pool inventory and native checkpoint replicas carry this label from creation.
+	_, hasClaimLabel := box.Labels[agentsv1alpha1.LabelSandboxIsClaimed]
+	return controller == nil && !hasClaimLabel
 }
 
 // WithdrawOnTermination also covers routes published by older controllers
@@ -131,13 +115,13 @@ func StatusChange(before, after *agentsv1alpha1.Sandbox) (*sandboxroute.Route, e
 	return nil, nil
 }
 
-// OrdinaryRoute excludes private members and build uploads from traffic wake.
+// OrdinaryRoute returns the route for a sandbox that qualifies for publication.
 func OrdinaryRoute(box *agentsv1alpha1.Sandbox) (sandboxroute.Route, error) {
 	event, err := Project(box)
 	if err != nil {
 		return sandboxroute.Route{}, err
 	}
-	if event.Upsert == nil || event.Upsert.TemplateBuild {
+	if event.Upsert == nil {
 		return sandboxroute.Route{}, errors.New("sandbox is not eligible for ordinary routing")
 	}
 	return *event.Upsert, nil

@@ -171,7 +171,7 @@ func (s *templateUploadSandbox) uploadTarget(ctx context.Context, token string) 
 		return nil, managererrors.WrapError(managererrors.ErrorUnavailable, err, "prepare build upload route")
 	}
 	route := event.Upsert
-	if route == nil || !route.TemplateBuild {
+	if route == nil {
 		return nil, managererrors.NewError(managererrors.ErrorConflict, "sandbox of build %s is not eligible for upload", s.key.Name)
 	}
 	if route.AccessToken != token {
