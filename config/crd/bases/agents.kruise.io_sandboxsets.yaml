@@ -413,8 +413,12 @@ spec:
                     enum:
                     - Stop
                     - Hibernate
+                    - Reclaim
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: hibernateStrategy is not valid with pauseStrategy.type=Reclaim
+                  rule: '!has(self.type) || self.type != ''Reclaim'' || !has(self.hibernateStrategy)'
               persistentContents:
                 description: 'PersistentContents indicates resume pod with persistent
                   content, Enum: ip, memory, filesystem'

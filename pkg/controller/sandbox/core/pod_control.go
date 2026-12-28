@@ -44,9 +44,10 @@ import (
 
 // PodGenerateArgs holds the arguments for PodGenerateFunc.
 type PodGenerateArgs struct {
-	Client    client.Client
-	Box       *agentsv1alpha1.Sandbox
-	NewStatus *agentsv1alpha1.SandboxStatus
+	GenerateName string
+	Client       client.Client
+	Box          *agentsv1alpha1.Sandbox
+	NewStatus    *agentsv1alpha1.SandboxStatus
 	// IsResume indicates that this pod creation is a resume from a paused
 	// state (deep hibernation). The generator uses this to inject resume-only
 	// annotations (recover-from-instance-id, source-pod-uid, recreating)
@@ -72,6 +73,7 @@ type CreatePodArgs struct {
 	NewStatus        *agentsv1alpha1.SandboxStatus
 	PodTemplateDelta *runtime.RawExtension
 	CheckpointID     string
+	GenerateName     string
 	// AdvertiseRuntimeTLS opts this pod creation into the runtime HTTPS
 	// capability stamp (see stampRuntimeTLSAnnotation). Call sites that create
 	// a pod from the current template (first creation, recreate upgrade) set
@@ -169,7 +171,10 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		}
 	}
 
-	pod, err := c.generatePod(ctx, PodGenerateArgs{Client: c.Client, Box: box, NewStatus: args.NewStatus, IsResume: args.IsResume, ProbeManager: c.probeManager, RuntimeInjectionProfile: runtimeInjectionProfile})
+	pod, err := c.generatePod(ctx, PodGenerateArgs{
+		Client: c.Client, Box: box, NewStatus: args.NewStatus, IsResume: args.IsResume,
+		GenerateName: args.GenerateName, ProbeManager: c.probeManager, RuntimeInjectionProfile: runtimeInjectionProfile,
+	})
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "failed to generate pod", "sandbox", klog.KObj(box))
 		// Surface generation failures like creation failures: otherwise users
@@ -223,22 +228,23 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 		}
 	}
 
-	// The expectation is keyed on the Pod's own name, which the informer will report
-	// back verbatim when the Pod arrives; deriving it from the Sandbox name would
-	// silently desynchronise the expectation for a Sandbox bound to a Pod it does not
-	// own by name.
-	ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Create, pod.Name)
-	// Trace the pod creation as a child span. No pod name attribute: the Reconcile
-	// span already identifies the Sandbox the Pod was created for.
+	// A generated name is known only after Create returns. The Pod watch
+	// enqueues the owning Sandbox, whose reconcile observes this expectation.
 	ctx, span := tracing.StartControllerSpan(ctx, tracing.SpanControllerCreatePod)
 	err = c.Create(ctx, pod)
-	if err != nil {
-		ScaleExpectation.ObserveScale(GetControllerKey(box), expectations.Create, pod.Name)
-		if errors.IsAlreadyExists(err) {
-			// TODO: Handle same-name Pod creation conflicts. For now, temporarily
-			// treat AlreadyExists as idempotent success and ignore collisions with
-			// Pods owned by another Sandbox or a previous Sandbox generation.
-			err = nil
+	if err == nil {
+		ScaleExpectation.ExpectScale(GetControllerKey(box), expectations.Create, pod.Name)
+	} else if errors.IsAlreadyExists(err) && pod.Name != "" {
+		existing := &corev1.Pod{}
+		key := client.ObjectKeyFromObject(pod)
+		if readErr := c.Get(ctx, key, existing); readErr != nil {
+			err = fmt.Errorf("read existing Pod %s after create conflict: %w", key, readErr)
+		} else if existing.DeletionTimestamp.IsZero() && utils.IsPodOwnedBySandbox(existing, box) {
+			pod, err = existing, nil
+		}
+		if err != nil {
+			tracing.EndSpan(ctx, span, err)
+			return nil, err
 		}
 	}
 	tracing.EndSpan(ctx, span, err)
@@ -269,6 +275,17 @@ func (c *PodControl) CreatePod(ctx context.Context, args CreatePodArgs) (*corev1
 	}
 	klog.FromContext(ctx).Info("Create pod success", kvs...)
 	return pod, nil
+}
+
+// stampSandboxPodIdentity replaces labels inherited from a template or donor.
+// A Sandbox name may exceed the label-value limit, while its UID always fits.
+func stampSandboxPodIdentity(pod *corev1.Pod, box *agentsv1alpha1.Sandbox) {
+	metav1.SetMetaDataLabel(&pod.ObjectMeta, agentsv1alpha1.LabelSandboxUID, string(box.UID))
+	if len(validation.IsValidLabelValue(box.Name)) == 0 {
+		pod.Labels[agentsv1alpha1.LabelSandboxName] = box.Name
+	} else {
+		delete(pod.Labels, agentsv1alpha1.LabelSandboxName)
+	}
 }
 
 // stampRuntimeTLSAnnotation advertises the runtime HTTPS capability by
@@ -381,10 +398,15 @@ func generateBasePodFromSandbox(ctx context.Context, args PodGenerateArgs) (*cor
 	}
 	// Pod generation and injection must not modify the current Sandbox template configuration.
 	podTemplate = podTemplate.DeepCopy()
+	name := box.Name
+	if args.GenerateName != "" {
+		name = ""
+	}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:       box.Namespace,
-			Name:            box.Name,
+			Name:            name,
+			GenerateName:    args.GenerateName,
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, sandboxControllerKind)},
 			Labels:          podTemplate.Labels,
 			Annotations:     podTemplate.Annotations,
@@ -401,17 +423,7 @@ func generateBasePodFromSandbox(ctx context.Context, args PodGenerateArgs) (*cor
 	pod.Labels[utils.PodLabelCreatedBy] = utils.CreatedBySandbox
 	// todo, when resume, create Pod based on the revision from the paused state.
 	pod.Labels[agentsv1alpha1.PodLabelTemplateHash] = revision
-	// Stamped here rather than carried in the pod template, so a template-supplied
-	// value cannot spoof either label. The name is written only when it fits the
-	// 63-character label-value limit. pod.Labels is the template's own map, so an
-	// over-long name has to delete the key rather than merely skip it for that
-	// guarantee to hold.
-	pod.Labels[agentsv1alpha1.LabelSandboxUID] = string(box.UID)
-	if len(validation.IsValidLabelValue(box.Name)) == 0 {
-		pod.Labels[agentsv1alpha1.LabelSandboxName] = box.Name
-	} else {
-		delete(pod.Labels, agentsv1alpha1.LabelSandboxName)
-	}
+	stampSandboxPodIdentity(pod, box)
 
 	volumes := make([]corev1.Volume, 0, len(box.Spec.VolumeClaimTemplates))
 	for _, template := range box.Spec.VolumeClaimTemplates {
