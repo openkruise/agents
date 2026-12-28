@@ -36,6 +36,7 @@ func TestEvaluateCronPolicies(t *testing.T) {
 		policies        []agentsv1alpha1.CronScalingPolicy
 		now             time.Time
 		existingStatus  []agentsv1alpha1.CronScalingPolicyStatus
+		resuming        bool
 		expectedTarget  int32
 		expectedReason  string
 		expectNoTrigger bool
@@ -60,6 +61,19 @@ func TestEvaluateCronPolicies(t *testing.T) {
 			},
 			expectedTarget: 100,
 			expectedReason: "cron policy \"scale-up\" triggered",
+		},
+		{
+			name: "resume skips earlier runs but applies the run due this minute",
+			policies: []agentsv1alpha1.CronScalingPolicy{
+				{Name: "hourly", Schedule: "0 * * * *", TargetReplicas: 10, TimeZone: &utc},
+			},
+			now: time.Date(2026, 7, 3, 10, 0, 30, 0, time.UTC),
+			existingStatus: []agentsv1alpha1.CronScalingPolicyStatus{
+				{Name: "hourly", LastScheduleTime: timePtr(2026, 7, 3, 8, 0, 0)},
+			},
+			resuming:       true,
+			expectedTarget: 10,
+			expectedReason: "cron policy \"hourly\" triggered at 2026-07-03T10:00:00Z",
 		},
 		{
 			name: "two policies — only the one that fired since last check wins",
@@ -131,7 +145,7 @@ func TestEvaluateCronPolicies(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			target, reason, statuses, err := evaluateCronPolicies(
-				context.Background(), tt.policies, tt.now, tt.existingStatus,
+				context.Background(), tt.policies, tt.now, tt.existingStatus, tt.resuming,
 			)
 
 			if tt.expectError != "" {

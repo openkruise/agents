@@ -51,14 +51,13 @@ type cronPolicyResult struct {
 // fired AFTER the last recorded execution time. This matches CronJob semantics:
 // creating or editing a PoolAutoscaler does not retroactively change replicas.
 //
-// The baseline for each policy is its lastScheduleTime in status. For a newly created
-// policy (no status yet), the PoolAutoscaler's creationTimestamp is used as baseline,
-// so past schedules before creation are ignored.
+// A policy without a recorded run considers only the current minute.
 func evaluateCronPolicies(
 	ctx context.Context,
 	policies []agentsv1alpha1.CronScalingPolicy,
 	now time.Time,
 	existingStatus []agentsv1alpha1.CronScalingPolicyStatus,
+	resuming bool,
 ) (int32, string, []agentsv1alpha1.CronScalingPolicyStatus, error) {
 	if len(policies) == 0 {
 		return 0, "", nil, fmt.Errorf("no cron policies configured")
@@ -96,6 +95,14 @@ func evaluateCronPolicies(
 		// status.LastScheduleTime.
 		lastScheduleTime := findExistingScheduleTime(policy.Name, existingStatus)
 		baseline := now.Add(-time.Minute)
+		if resuming && lastScheduleTime != nil {
+			// Skip runs missed during suspension. Drop the old baseline too,
+			// otherwise the next reconcile would replay them.
+			next := schedule.Next(lastScheduleTime.Time.In(loc))
+			if !next.IsZero() && !next.After(baseline) {
+				lastScheduleTime = nil
+			}
+		}
 		if lastScheduleTime != nil {
 			baseline = lastScheduleTime.Time
 		}
