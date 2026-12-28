@@ -21,7 +21,13 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 )
@@ -69,6 +75,41 @@ func TestRecordSandboxSetMetrics(t *testing.T) {
 
 		})
 	}
+}
+
+func TestReconcile_ReplicaGaugesAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	k8sClient := NewClient()
+	sbs := getSandboxSet(2)
+	sbs.Name = "gauges-after-restart"
+	require.NoError(t, k8sClient.Create(ctx, sbs))
+	r := &Reconciler{
+		Client:   k8sClient,
+		Scheme:   testScheme,
+		Recorder: record.NewFakeRecorder(10),
+		Codec:    serializer.NewCodecFactory(testScheme).LegacyCodec(agentsv1alpha1.SchemeGroupVersion),
+	}
+	prepared, err := r.initNewStatus(ctx, sbs)
+	require.NoError(t, err)
+	sbs.Status = *prepared.status
+	CreateSandboxes(t, createSandboxRequest{createAvailableSandboxes: 2}, sbs, k8sClient)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sbs)}
+	for range 2 {
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+
+	// A restarted controller has no gauges, and the saved status is already up to date.
+	deleteSandboxSetMetrics(sbs.Namespace, sbs.Name)
+	t.Cleanup(func() { deleteSandboxSetMetrics(sbs.Namespace, sbs.Name) })
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	assert.Equal(t, 2.0, testutil.ToFloat64(sandboxSetReplicas.WithLabelValues(sbs.Namespace, sbs.Name)))
+	assert.Equal(t, 2.0, testutil.ToFloat64(sandboxSetAvailableReplicas.WithLabelValues(sbs.Namespace, sbs.Name)))
+	assert.Equal(t, 2.0, testutil.ToFloat64(sandboxSetDesiredReplicas.WithLabelValues(sbs.Namespace, sbs.Name)))
+	assert.Equal(t, 2.0, testutil.ToFloat64(sandboxSetUpdatedReplicas.WithLabelValues(sbs.Namespace, sbs.Name)))
+	assert.Equal(t, 2.0, testutil.ToFloat64(sandboxSetUpdatedAvailableReplicas.WithLabelValues(sbs.Namespace, sbs.Name)))
 }
 
 func TestSandboxSetSandboxesCreatedTotal(t *testing.T) {

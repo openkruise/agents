@@ -485,6 +485,12 @@ func (r *Reconciler) updateSandboxSetStatus(ctx context.Context, newStatus agent
 		log.Error(err, "failed to get updated sandboxset from client")
 		return client.IgnoreNotFound(err)
 	}
+	// Set the gauges even if the status is unchanged: they start empty after a controller restart.
+	sandboxSetReplicas.WithLabelValues(sbs.Namespace, sbs.Name).Set(float64(newStatus.Replicas))
+	sandboxSetAvailableReplicas.WithLabelValues(sbs.Namespace, sbs.Name).Set(float64(newStatus.AvailableReplicas))
+	sandboxSetDesiredReplicas.WithLabelValues(sbs.Namespace, sbs.Name).Set(float64(sbs.Spec.Replicas))
+	sandboxSetUpdatedReplicas.WithLabelValues(sbs.Namespace, sbs.Name).Set(float64(newStatus.UpdatedReplicas))
+	sandboxSetUpdatedAvailableReplicas.WithLabelValues(sbs.Namespace, sbs.Name).Set(float64(newStatus.UpdatedAvailableReplicas))
 	if reflect.DeepEqual(clone.Status, newStatus) {
 		return nil
 	}
@@ -492,12 +498,6 @@ func (r *Reconciler) updateSandboxSetStatus(ctx context.Context, newStatus agent
 	err := r.Status().Update(ctx, clone)
 	if err == nil {
 		log.Info("update sandboxset status success", "status", utils.DumpJson(newStatus))
-		// Update metrics for availableReplicas and replicas
-		sandboxSetReplicas.WithLabelValues(sbs.Namespace, sbs.Name).Set(float64(newStatus.Replicas))
-		sandboxSetAvailableReplicas.WithLabelValues(sbs.Namespace, sbs.Name).Set(float64(newStatus.AvailableReplicas))
-		sandboxSetDesiredReplicas.WithLabelValues(sbs.Namespace, sbs.Name).Set(float64(sbs.Spec.Replicas))
-		sandboxSetUpdatedReplicas.WithLabelValues(sbs.Namespace, sbs.Name).Set(float64(newStatus.UpdatedReplicas))
-		sandboxSetUpdatedAvailableReplicas.WithLabelValues(sbs.Namespace, sbs.Name).Set(float64(newStatus.UpdatedAvailableReplicas))
 	} else {
 		log.Error(err, "update sandboxset status failed")
 	}
