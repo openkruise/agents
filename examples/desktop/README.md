@@ -20,7 +20,7 @@ Specify the E2B backend address:
 
 ```shell
 export E2B_DOMAIN=your.domain
-export E2B_API_TOKEN=your-token
+export E2B_API_KEY=your-token
 ```
 
 You can install the E2B desktop Python SDK with the following command:

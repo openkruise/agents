@@ -51,7 +51,7 @@ OpenKruise Agents 提供了兼容 E2B 协议的后端管控组件 `sandbox-manag
 
 ```shell
 export E2B_DOMAIN=your.domain
-export E2B_API_TOKEN=your-token
+export E2B_API_KEY=your-token
 ```
 
 您可以通过以下命令安装 E2B code interpreter Python SDK:
@@ -149,7 +149,6 @@ OpenKruise Agents 支持通过 `Sandbox.create` 创建沙箱时动态挂载 CSI 
 
 ```python
 from e2b_code_interpreter import Sandbox
-from kruise_agents.csi import AlibabaCloudNAS
 
 sbx = Sandbox.create(template="some-template", timeout=300, metadata={
     "e2b.agents.kruise.io/csi-volume-name": "oss-pv-test",

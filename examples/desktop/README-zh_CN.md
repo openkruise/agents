@@ -19,7 +19,7 @@ kubectl apply -f examples/desktop/sandboxset.yaml
 
 ```shell
 export E2B_DOMAIN=your.domain
-export E2B_API_TOKEN=your-token
+export E2B_API_KEY=your-token
 ```
 
 您可以通过以下命令安装 E2B desktop Python SDK:
