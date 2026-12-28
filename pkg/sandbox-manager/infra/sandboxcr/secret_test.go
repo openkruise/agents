@@ -200,7 +200,10 @@ func TestCreateSecret(t *testing.T) {
 			assert.Equal(t, tt.opts.Name, info.Name)
 			assert.Equal(t, int64(1), info.CurrentVersion)
 			assert.Equal(t, tt.opts.RandomizedPlaceholder, info.RandomizedPlaceholder)
-			assert.Equal(t, obj.CreationTimestamp.Time, info.CreatedAt)
+			// Compare the instants: the stored object comes back through a JSON round
+			// trip, which leaves its timestamp in the local zone, while the created
+			// object carries UTC.
+			assert.Equal(t, obj.CreationTimestamp.Time.UTC(), info.CreatedAt.UTC())
 			assert.False(t, info.UpdatedAt.Before(info.CreatedAt))
 			if tt.opts.Metadata == nil {
 				assert.Equal(t, map[string]string{}, info.Metadata)
