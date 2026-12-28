@@ -309,12 +309,123 @@ func TestStandaloneWakeChecksWriteTarget(t *testing.T) {
 	}
 }
 
+func TestStandaloneWakeTimeout(t *testing.T) {
+	disableAutoPause := func(box *agentsv1alpha1.Sandbox) { box.Spec.PauseTime = nil }
+	changeTimeout := func(d time.Duration) func(*agentsv1alpha1.Sandbox) {
+		return func(box *agentsv1alpha1.Sandbox) {
+			box.Spec.AutoPausePolicy.Resume.OnIngressTraffic.PauseTimeout = &metav1.Duration{Duration: d}
+		}
+	}
+	const forever = timeout.ForeverReservePausedSandboxDuration
+	for _, tt := range []struct {
+		name              string
+		startShutdownOnly bool
+		change            func(*agentsv1alpha1.Sandbox)
+		atPatch           bool
+		wantPause         time.Duration
+		wantShutdown      time.Duration
+	}{
+		{name: "auto-pause", wantPause: 10 * time.Minute, wantShutdown: forever},
+		{name: "shutdown only with current cache", startShutdownOnly: true, wantShutdown: time.Hour},
+		{name: "shutdown only with stale cache", change: disableAutoPause, wantShutdown: time.Hour},
+		{name: "shutdown only after conflict", change: disableAutoPause, atPatch: true, wantShutdown: time.Hour},
+		{
+			name: "auto-pause enabled after conflict", startShutdownOnly: true, atPatch: true,
+			change: func(box *agentsv1alpha1.Sandbox) {
+				box.Spec.PauseTime = &metav1.Time{Time: time.Now().Add(-time.Minute)}
+			},
+			wantPause: 10 * time.Minute, wantShutdown: forever,
+		},
+		{name: "no deadlines after conflict", atPatch: true, change: func(box *agentsv1alpha1.Sandbox) {
+			box.Spec.PauseTime, box.Spec.ShutdownTime = nil, nil
+		}},
+		{name: "new interval with stale cache", change: changeTimeout(20 * time.Minute), wantPause: 20 * time.Minute, wantShutdown: forever},
+		{name: "new interval below floor after conflict", change: changeTimeout(30 * time.Second), atPatch: true, wantPause: 5 * time.Minute, wantShutdown: forever},
+		{name: "no rearm after conflict", change: changeTimeout(0), atPatch: true, wantShutdown: forever},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Now()
+				deadline := func(offset time.Duration) *metav1.Time {
+					if offset == 0 {
+						return nil
+					}
+					return &metav1.Time{Time: now.Add(offset)}
+				}
+				box := newPausedSandbox("timeout", "default", deadline(time.Hour))
+				box.Labels = nil
+				if !tt.startShutdownOnly {
+					box.Spec.PauseTime = deadline(-time.Minute)
+				}
+				box.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{
+					Resume: &agentsv1alpha1.ResumePolicy{OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{
+						PauseTimeout: &metav1.Duration{Duration: 10 * time.Minute},
+					}},
+				}
+				provider, cli, err := cachetest.NewTestCacheWithSandboxStatusNotifications(t)
+				require.NoError(t, err)
+				require.NoError(t, cli.Create(t.Context(), box))
+				require.NoError(t, cli.Status().Update(t.Context(), box))
+				latest := box.DeepCopy()
+				if tt.change != nil {
+					tt.change(latest)
+					if !tt.atPatch {
+						require.NoError(t, cli.Update(t.Context(), latest))
+					}
+				}
+
+				attempts, writes := 0, 0
+				cache := cachetest.InterceptClient(provider, interceptor.Funcs{
+					// Keep the informer at the initial version throughout the wake.
+					Get: func(ctx context.Context, c ctrl.WithWatch, key ctrl.ObjectKey, obj ctrl.Object, opts ...ctrl.GetOption) error {
+						box.DeepCopyInto(obj.(*agentsv1alpha1.Sandbox))
+						return nil
+					},
+					Patch: func(ctx context.Context, c ctrl.WithWatch, obj ctrl.Object, patch ctrl.Patch, opts ...ctrl.PatchOption) error {
+						attempts++
+						if tt.atPatch && attempts == 1 {
+							if err := cli.Update(ctx, latest); err != nil {
+								return err
+							}
+						}
+						if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+							return err
+						}
+						writes++
+						// Only notify readiness after a successful resume write.
+						ready := obj.(*agentsv1alpha1.Sandbox).DeepCopy()
+						ready.Status.Phase = agentsv1alpha1.SandboxRunning
+						ready.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}
+						return cli.Status().Update(ctx, ready)
+					},
+				})
+				require.NoError(t, (&Waker{cache: cache}).Wake(t.Context(), box.Namespace, box.Name, box.UID))
+				var stored agentsv1alpha1.Sandbox
+				require.NoError(t, cli.Get(t.Context(), ctrl.ObjectKeyFromObject(box), &stored))
+				require.Equal(t, box.UID, stored.UID)
+				require.False(t, stored.Spec.Paused)
+				require.Equal(t, 1, writes)
+				if tt.atPatch {
+					require.Equal(t, 2, attempts)
+				} else {
+					require.Equal(t, 1, attempts)
+				}
+				assert.Equal(t, deadline(tt.wantPause), stored.Spec.PauseTime)
+				assert.Equal(t, deadline(tt.wantShutdown), stored.Spec.ShutdownTime)
+			})
+		})
+	}
+}
+
 func TestConcurrentStandaloneWake(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		box := newPausedSandbox("concurrent", "default", nil)
 		box.Labels = nil
+		box.Spec.PauseTime = &metav1.Time{Time: time.Now().Add(-time.Minute)}
 		box.Spec.AutoPausePolicy = &agentsv1alpha1.AutoPausePolicy{
-			Resume: &agentsv1alpha1.ResumePolicy{OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{}},
+			Resume: &agentsv1alpha1.ResumePolicy{OnIngressTraffic: &agentsv1alpha1.IngressTrafficRule{
+				PauseTimeout: &metav1.Duration{Duration: 10 * time.Minute},
+			}},
 		}
 		provider, cli, err := cachetest.NewTestCacheWithSandboxStatusNotifications(t)
 		require.NoError(t, err)
@@ -356,6 +467,12 @@ func TestConcurrentStandaloneWake(t *testing.T) {
 		}
 		require.EqualValues(t, 2, attempts.Load())
 		require.EqualValues(t, 1, writes.Load())
+		var final agentsv1alpha1.Sandbox
+		require.NoError(t, cli.Get(t.Context(), ctrl.ObjectKeyFromObject(box), &final))
+		require.NotNil(t, stored.Spec.PauseTime)
+		require.NotNil(t, stored.Spec.ShutdownTime)
+		require.Equal(t, stored.Spec.PauseTime, final.Spec.PauseTime)
+		require.Equal(t, stored.Spec.ShutdownTime, final.Spec.ShutdownTime)
 	})
 }
 

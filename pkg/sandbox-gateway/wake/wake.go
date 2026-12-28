@@ -184,36 +184,23 @@ func (w *Waker) WakeWithHeaders(ctx context.Context, namespace, name string, uid
 		return nil
 	}
 
-	// Reuse the existing sandbox-manager connect Resume implementation.
-	// AsSandbox wraps the sandbox with the cache provider + storage registry.
-	// Resume refreshes from API reader, so the sandbox object is re-fetched
-	// with the latest state before patching.
-	sandbox := sandboxcr.AsSandbox(&sbx, w.cache)
-
-	// Determine the sandbox timeout mode, mirroring ParseTimeout in the
-	// E2B connect path. This ensures we only touch deadlines of auto-pause
-	// sandboxes and never convert never-timeout or shutdown-only sandboxes
-	// into auto-pause mode.
-	autoPause := sbx.Spec.PauseTime != nil
-	hasDeadline := autoPause || sbx.Spec.ShutdownTime != nil
-
-	var opts infra.ResumeOptions
-	if hasDeadline && autoPause {
-		// Auto-pause sandbox: ShutdownTime is set directly to the "forever"
-		// retention horizon (now + 100 years): traffic woke the sandbox, so
-		// it must not be auto-deleted by a stale or soon-to-expire retained
-		// ShutdownTime; the next pause recomputes ShutdownTime from the
-		// paused-retention policy. Without a ShutdownTime here, setTimeout()
-		// inside Resume would nil it out.
-		opts.Timeout = &timeout.Options{
-			ShutdownTime: time.Now().Add(timeout.ForeverReservePausedSandboxDuration),
+	// The timeout mode and rule can change between the informer read and
+	// any optimistic retry. Derive both from the version about to be patched.
+	timeoutFor := func(current *agentsv1alpha1.Sandbox) *timeout.Options {
+		if current.Spec.PauseTime == nil {
+			// Preserve shutdown-only and never-timeout sandboxes.
+			return nil
 		}
+		// Replace the paused retention deadline so it cannot delete a running
+		// sandbox. The next pause recomputes it from the retention policy.
+		now := time.Now()
+		deadlines := &timeout.Options{ShutdownTime: now.Add(timeout.ForeverReservePausedSandboxDuration)}
 		// Re-arm auto-pause only when the wake rule carries a positive
 		// PauseTimeout; the rule is never defaulted. Without it the stale
 		// PauseTime is cleared so the controller does not re-pause
 		// immediately, and the sandbox keeps running until it is paused or
 		// deleted again.
-		if pauseTimeout := utils.WakeOnIngressTrafficPauseTimeout(&sbx); pauseTimeout > 0 {
+		if pauseTimeout := utils.WakeOnIngressTrafficPauseTimeout(current); pauseTimeout > 0 {
 			// The create API allows wake timeouts as short as 30s; reuse the
 			// same Resume timeout floor the E2B Connect/Resume paths apply so
 			// the fresh PauseTime cannot expire while the sandbox is still
@@ -226,17 +213,14 @@ func (w *Waker) WakeWithHeaders(ctx context.Context, namespace, name string, uid
 					"requestedSeconds", requestedSeconds,
 					"effectiveSeconds", effectiveSeconds)
 			}
-			opts.Timeout.PauseTime = time.Now().Add(time.Duration(effectiveSeconds) * time.Second)
+			deadlines.PauseTime = now.Add(time.Duration(effectiveSeconds) * time.Second)
 		}
+		return deadlines
 	}
-	// For never-timeout sandboxes (no PauseTime, no ShutdownTime) and
-	// non-auto-pause sandboxes (ShutdownTime only, no PauseTime), we skip
-	// setting a timeout. This preserves never-timeout semantics and avoids
-	// injecting a PauseTime that would convert a shutdown-only sandbox into
-	// auto-pause mode.
-	log.Info("waking sandbox via traffic", "autoPause", autoPause,
-		"hasDeadline", hasDeadline, "rearmPauseTime", opts.Timeout != nil && !opts.Timeout.PauseTime.IsZero())
-	if err := sandbox.ResumeWithPrecondition(ctx, opts, validateWake); err != nil {
+
+	log.Info("waking sandbox via traffic")
+	sandbox := sandboxcr.AsSandbox(&sbx, w.cache)
+	if err := sandbox.ResumeWithPrecondition(ctx, validateWake, timeoutFor); err != nil {
 		return err
 	}
 	log.Info("sandbox resumed successfully")

@@ -422,12 +422,20 @@ func validateResume(sbx *agentsv1alpha1.Sandbox, precondition func(*agentsv1alph
 }
 
 func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) error {
-	return s.ResumeWithPrecondition(ctx, opts, nil)
+	return s.ResumeWithPrecondition(ctx, nil, func(*agentsv1alpha1.Sandbox) *timeout.Options {
+		return opts.Timeout
+	})
 }
 
 // ResumeWithPrecondition checks a caller's read-only constraint on the refreshed
 // object and on the exact version used for each optimistic patch attempt.
-func (s *Sandbox) ResumeWithPrecondition(ctx context.Context, opts infra.ResumeOptions, precondition func(*agentsv1alpha1.Sandbox) error) (err error) {
+// timeoutFor derives deadlines from that same version only when it still needs
+// to be resumed. A nil callback or result preserves both deadlines.
+func (s *Sandbox) ResumeWithPrecondition(
+	ctx context.Context,
+	precondition func(*agentsv1alpha1.Sandbox) error,
+	timeoutFor func(*agentsv1alpha1.Sandbox) *timeout.Options,
+) (err error) {
 	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanInfraResume)
 	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
 	// evaluate err while still nil and record every failure as success.
@@ -465,10 +473,12 @@ func (s *Sandbox) ResumeWithPrecondition(ctx context.Context, opts infra.ResumeO
 			// fresh PauseTime, otherwise the controller would auto-pause.
 			return false, nil
 		}
-		sbx.Spec.Paused = false
-		if opts.Timeout != nil {
-			setTimeout(sbx, *opts.Timeout)
+		if timeoutFor != nil {
+			if deadlines := timeoutFor(sbx); deadlines != nil {
+				setTimeout(sbx, *deadlines)
+			}
 		}
+		sbx.Spec.Paused = false
 		return true, nil
 	}
 	if _, err := s.retryPatch(ctx, resumeModifier); err != nil {
