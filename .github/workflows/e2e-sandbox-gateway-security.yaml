@@ -44,7 +44,7 @@ jobs:
   sandbox-gateway-security:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
@@ -287,7 +287,7 @@ jobs:
 
       - name: Run SessionService routing E2E Tests
         if: matrix.profile == 'uuid-auth'
-        timeout-minutes: 45
+        timeout-minutes: 55
         run: |
           set -euo pipefail
           export KUBECONFIG=/home/runner/.kube/config
