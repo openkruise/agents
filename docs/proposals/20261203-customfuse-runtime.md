@@ -94,7 +94,8 @@ Container-name checks do not establish unique driver/socket ownership.
 
 ### Storage CLI
 
-The provider registers `customfuseplugin.csi.openkruise.io` and forwards the
+The community CLI previously shipped with an empty registry. Its only built-in
+provider now registers `customfuseplugin.csi.openkruise.io` and forwards the
 publish request through the existing CSI client. It does not require `url`,
 `source`, or other object-storage-specific fields. PV and per-mount attributes
 continue to use the existing passthrough contract.
