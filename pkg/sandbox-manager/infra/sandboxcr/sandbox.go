@@ -402,8 +402,9 @@ func (s *Sandbox) Pause(ctx context.Context, opts infra.PauseOptions) (err error
 // pauseWaitMaxTimeout is a defensive upper bound for callers without a
 // deadline. A PrePause hook adds up to its timeout (60 seconds by default)
 // to the pause wait, so the previous one-minute limit could expire before
-// an accepted pause completed. Request context cancellation remains the normal
-// deadline for API callers.
+// an accepted pause completed. The Pod deletion then adds up to the grace
+// period of the pause, which the Sandbox can set. Request context cancellation
+// remains the normal deadline for API callers.
 const pauseWaitMaxTimeout = 10 * time.Minute
 
 // resumeWaitMaxTimeout is a defensive upper bound for resumeTask.Wait. The real

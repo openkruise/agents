@@ -250,6 +250,9 @@ func TestDefaulting(t *testing.T) {
 		actual := &agents.SessionService{}
 		require.NoError(t, json.Unmarshal(mutated, actual))
 		require.Equal(t, token, actual.Spec.Template.Spec.AutomountServiceAccountToken)
+		require.Equal(t, corev1.RestartPolicyAlways, actual.Spec.Template.Spec.RestartPolicy)
+		// The field stays unset, so that a pause can tell that the user did not set it.
+		require.Nil(t, actual.Spec.Template.Spec.TerminationGracePeriodSeconds)
 		require.Equal(t, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, actual.Spec.VolumeClaimTemplates[0].Spec.AccessModes)
 		require.Equal(t, corev1.PersistentVolumeFilesystem, *actual.Spec.VolumeClaimTemplates[0].Spec.VolumeMode)
 		require.Empty(t, handler.Handle(context.Background(), request(t, actual, nil)).Patches)

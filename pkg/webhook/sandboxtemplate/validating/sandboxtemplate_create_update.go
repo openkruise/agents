@@ -304,6 +304,7 @@ func validateSandboxTemplateSpec(spec agentsv1alpha1.SandboxTemplateSpec, fldPat
 func validateSandboxPodTemplateSpec(spec agentsv1alpha1.SandboxTemplateSpec, fldPath *field.Path) field.ErrorList {
 	errList := field.ErrorList{}
 	template := spec.Template.DeepCopy()
+	webhookutils.SetDefaultTerminationGracePeriod(template)
 	coreTemplate := &core.PodTemplateSpec{}
 	if len(spec.VolumeClaimTemplates) != 0 {
 		errList = append(errList, webhookutils.ValidateVolumeClaimTemplateMounts(spec.Template, spec.VolumeClaimTemplates, fldPath)...)

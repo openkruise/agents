@@ -68,6 +68,21 @@ const (
 	// --feature-gates configurations referencing it do not fail validation.
 	SandboxPauseCheckpointGate featuregate.Feature = "SandboxPauseCheckpoint"
 
+	// SandboxPauseLegacyGracePeriodGate makes a pause treat a
+	// terminationGracePeriodSeconds of 30 in the Sandbox spec as unset, so the
+	// pause keeps the default grace period of 5 seconds.
+	//
+	// Decision: the SandboxSet, SandboxTemplate and SessionService webhooks used
+	// to store the Kubernetes default of 30 in every template that left the field
+	// unset. In those legacy objects, an unset field and an explicit 30 look the
+	// same. Honoring the 30 would let their pauses take up to 30 seconds instead
+	// of 5 after a controller upgrade. The gate is therefore on by default, and an
+	// explicit 30 is ignored too. Any other value of at least 5 works with the
+	// gate on. To use 30, disable the gate when no legacy object is left. Applying
+	// the same manifest again keeps the stored 30 in a template. A JSON patch can
+	// remove it.
+	SandboxPauseLegacyGracePeriodGate featuregate.Feature = "SandboxPauseLegacyGracePeriod"
+
 	// CommitGate enables the Commit controller to commit container images from Sandbox pods.
 	CommitGate featuregate.Feature = "Commit"
 
@@ -122,6 +137,7 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
 	SandboxUpgradeResumeFromFailedStepGate: {Default: true, PreRelease: featuregate.Alpha},
 	SecurityIdentityProviderGate:           {Default: false, PreRelease: featuregate.Alpha},
 	SandboxPauseCheckpointGate:             {Default: false, PreRelease: featuregate.Alpha},
+	SandboxPauseLegacyGracePeriodGate:      {Default: true, PreRelease: featuregate.Alpha},
 	CommitGate:                             {Default: false, PreRelease: featuregate.Alpha},
 	PoolAutoscalerGate:                     {Default: true, PreRelease: featuregate.Alpha},
 	AutoPauseControllerGate:                {Default: true, PreRelease: featuregate.Alpha},

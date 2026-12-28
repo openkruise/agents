@@ -206,6 +206,7 @@ func validateMaxUnavailable(v *intstrutil.IntOrString, fldPath *field.Path) fiel
 func validateSandboxSetPodTemplateSpec(spec agentsv1alpha1.SandboxSetSpec, fldPath *field.Path) field.ErrorList {
 	errList := field.ErrorList{}
 	template := spec.Template.DeepCopy()
+	webhookutils.SetDefaultTerminationGracePeriod(template)
 	coreTemplate := &core.PodTemplateSpec{}
 
 	if len(spec.VolumeClaimTemplates) != 0 {

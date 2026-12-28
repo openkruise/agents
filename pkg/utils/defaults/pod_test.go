@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 )
 
 func TestSetDefaultPodVolumes(t *testing.T) {
@@ -374,6 +375,12 @@ func TestSetDefaultPodSpec(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "pod spec with an explicit termination grace period",
+			spec: &corev1.PodSpec{
+				TerminationGracePeriodSeconds: ptr.To[int64](corev1.DefaultTerminationGracePeriodSeconds),
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -384,6 +391,10 @@ func TestSetDefaultPodSpec(t *testing.T) {
 
 			// Verify that defaults were applied
 			assert.NotNil(t, specCopy)
+			assert.Equal(t, corev1.RestartPolicyAlways, specCopy.RestartPolicy)
+
+			// Verify that the termination grace period is not defaulted
+			assert.Equal(t, tt.spec.TerminationGracePeriodSeconds, specCopy.TerminationGracePeriodSeconds)
 
 			// Verify container ports have protocol defaulted
 			for i := range specCopy.Containers {

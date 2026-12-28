@@ -18,9 +18,14 @@ import (
 	v1 "k8s.io/kubernetes/pkg/apis/core/v1"
 )
 
-// SetDefaultPodSpec sets default pod spec
+// SetDefaultPodSpec sets default pod spec, except terminationGracePeriodSeconds.
+// That field stays unset if the user did not set it, so that the Sandbox
+// controller can tell whether the user chose the grace period of a pause. The
+// API server still sets the Kubernetes default on the Pod.
 func SetDefaultPodSpec(in *corev1.PodSpec) {
+	terminationGracePeriodSeconds := in.TerminationGracePeriodSeconds
 	v1.SetDefaults_PodSpec(in)
+	in.TerminationGracePeriodSeconds = terminationGracePeriodSeconds
 	// default pod volumes
 	setDefaultPodVolumes(in.Volumes)
 

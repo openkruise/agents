@@ -29,9 +29,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
+	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 )
 
 // GeneratePVCName generates a persistent volume claim name from template name and sandbox name
@@ -49,7 +51,35 @@ func GetControllerKey(obj client.Object) string {
 	return types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}.String()
 }
 
+// minPauseGracePeriodSeconds is the grace period of a pause when the Sandbox
+// does not set one, and the minimum when it does. A Sandbox with a lower value,
+// such as the 1 second in the examples, gets the minimum. This also keeps a
+// value of 0 from removing the Pod object while its containers may still run.
+const minPauseGracePeriodSeconds int64 = 5
+
+// pauseGracePeriodSeconds returns the grace period for deleting the Pod of a
+// pausing Sandbox. It is the terminationGracePeriodSeconds of the Pod template
+// in the Sandbox spec, but at least minPauseGracePeriodSeconds.
+//
+// The value comes from the Sandbox spec and not from the Pod, because the API
+// server sets the field to 30 on every Pod that leaves it unset. Only the
+// Sandbox spec shows whether the user set it.
+func pauseGracePeriodSeconds(box *agentsv1alpha1.Sandbox) int64 {
+	if box.Spec.Template == nil {
+		return minPauseGracePeriodSeconds
+	}
+	seconds := ptr.Deref(box.Spec.Template.Spec.TerminationGracePeriodSeconds, minPauseGracePeriodSeconds)
+	// A legacy Sandbox can carry the 30 that a webhook stored for an unset field.
+	// See the gate for why an explicit 30 is ignored as well.
+	if seconds == corev1.DefaultTerminationGracePeriodSeconds &&
+		utilfeature.DefaultFeatureGate.Enabled(features.SandboxPauseLegacyGracePeriodGate) {
+		return minPauseGracePeriodSeconds
+	}
+	return max(seconds, minPauseGracePeriodSeconds)
+}
+
 // ensureStopPaused handles the Stop pause strategy: directly delete the pod.
+// The deletion uses the grace period from pauseGracePeriodSeconds.
 // waitForPodDeletion controls whether to wait until the Pod object is gone;
 // otherwise, a successful deletion request completes the pause.
 // successReason is recorded in the Paused condition when the pause completes.
@@ -68,10 +98,11 @@ func ensureStopPaused(
 			// Hold further reconciles until the deletion is observed so a resume
 			// cannot adopt the terminating pod.
 			ScaleExpectation.ExpectScale(key, expectations.Delete, pod.Name)
+			gracePeriodSeconds := pauseGracePeriodSeconds(box)
 			// Keep the pause incomplete if deletion fails so a subsequent reconcile can retry.
 			err := cli.Delete(ctx, pod,
 				client.Preconditions{UID: &pod.UID},
-				&client.DeleteOptions{GracePeriodSeconds: ptr.To(int64(5))})
+				&client.DeleteOptions{GracePeriodSeconds: ptr.To(gracePeriodSeconds)})
 			if err != nil {
 				ScaleExpectation.ObserveScale(key, expectations.Delete, pod.Name)
 				if !errors.IsNotFound(err) {
@@ -79,7 +110,7 @@ func ensureStopPaused(
 					return err
 				}
 			}
-			klog.FromContext(ctx).Info("Delete pod success", "sandbox", klog.KObj(box))
+			klog.FromContext(ctx).Info("Delete pod success", "sandbox", klog.KObj(box), "gracePeriodSeconds", gracePeriodSeconds)
 		}
 		if waitForPodDeletion {
 			klog.FromContext(ctx).Info("Sandbox wait pod paused", "sandbox", klog.KObj(box))

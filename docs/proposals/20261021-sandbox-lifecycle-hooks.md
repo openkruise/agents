@@ -126,7 +126,7 @@ Upgrade hooks execute inside the Sandbox through agent-runtime/envd, support exe
 
 Users can also configure native Kubernetes `postStart` / `preStop` hooks in the PodTemplate, but these belong to the Pod lifecycle:
 
-- `preStop` runs only when the Pod terminates and is constrained by the termination grace period. Stop Pause currently explicitly sets the deletion grace period to 5 seconds, which is unsuitable for a longer flush operation.
+- `preStop` runs only when the Pod terminates and is constrained by the termination grace period. Stop Pause deletes the Pod with the `terminationGracePeriodSeconds` of the Pod template, but at least 5 seconds. If the field is unset, or 30 while the `SandboxPauseLegacyGracePeriod` feature gate is on, the grace period is 5 seconds, which is unsuitable for a longer flush operation.
 - `postStart` runs both on initial creation and whenever a Pod is created during resume, so it cannot distinguish initial startup from Resume.
 - Under memory-persistent pause/resume (checkpoint/restore), containers are neither terminated nor restarted: the container processes are frozen and dumped on pause and restored from the checkpoint on resume, so neither preStop nor postStart executes at all.
 - They are not explicit steps in the Sandbox state machine, and their failures cannot be directly represented in Pause/Resume Conditions.
