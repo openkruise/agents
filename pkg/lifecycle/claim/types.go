@@ -17,10 +17,11 @@ limitations under the License.
 package claim
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
@@ -38,12 +39,12 @@ const (
 	LockTypeSpeculate = LockType("speculate")
 )
 
-// Source describes the inventory and optional on-demand creation for a claim attempt.
-type Source struct {
-	Candidates   []*v1alpha1.Sandbox
-	NewCandidate func() *v1alpha1.Sandbox
-	// Labels are applied to a privately owned copy before the request modifier.
-	Labels map[string]string
+// PinnedPool identifies a template revision, not a snapshot of available stock.
+type PinnedPool struct {
+	Version  *v1alpha1.SandboxTemplate
+	Revision string
+	// Metadata supplies the delivery labels and cold-start identity for this attempt.
+	Metadata metav1.ObjectMeta
 }
 
 // Options drives native claim execution for sandboxcr and the SandboxClaim controller.
@@ -53,9 +54,8 @@ type Options struct {
 	User string `json:"user"`
 	// Template specifies the pool to claim sandbox from, Required
 	Template string `json:"template"`
-	// PrepareSource supplies candidates and a cold fallback pinned to the same
-	// source for one attempt. By default the engine uses the named SandboxSet.
-	PrepareSource func(context.Context) (Source, error) `json:"-"`
+	// PinnedPool replaces the named SandboxSet for this attempt.
+	PinnedPool *PinnedPool `json:"-"`
 	// CandidateCounts is the maximum number of available sandboxes to select from the cache
 	CandidateCounts int                               `json:"candidateCounts"`
 	Admission       *sandboxresource.SandboxAdmission `json:"-"`

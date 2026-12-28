@@ -233,14 +233,13 @@ func (sc *Controller) GetTemplateAlias(r *http.Request) (web.ApiResponse[models.
 	if name, tag, apiErr := templateRef(alias); apiErr == nil {
 		alias = name
 		namespace := sc.templateNamespace(user)
-		if templatebuild.ValidID(tag) {
+		if tag == "" {
+			exists, err = sc.manager.TemplateExists(r.Context(), namespace, name)
+		} else {
+			// Both explicit tags and Build IDs must resolve to a Ready Build.
 			var entry *infra.TemplateEntry
 			entry, err = sc.manager.ResolveTemplateBuild(r.Context(), namespace, name, tag)
 			exists = entry != nil
-		} else if tag == "" {
-			exists, err = sc.manager.TemplateExists(r.Context(), namespace, name)
-		} else {
-			exists, err = sc.manager.TemplateTagExists(r.Context(), namespace, name, tag)
 			if err == nil && !exists {
 				return response, &web.ApiError{Code: http.StatusNotFound, Message: "Template tag not found"}
 			}
@@ -335,8 +334,7 @@ func legacyTemplateInfo(tmpl infra.TemplateInfo, v2 bool) *models.TemplateInfo {
 }
 
 func templateDetail(info *models.TemplateInfo, builds []infra.TemplateBuild, limit int, token string) web.ApiResponse[*models.Template] {
-	all := func(models.TemplateBuildWithTags) bool { return true }
-	page, next := templateBuildPage(builds, info, nil, all, limit, token)
+	page, next := templateBuildPage(builds, info, nil, buildHistoryFilter{}, limit, token)
 	detail := &models.Template{TemplateInfo: *info, Builds: make([]models.TemplateBuildV2, len(page))}
 	for i := range page {
 		detail.Builds[i] = page[i].TemplateBuildV2
@@ -420,33 +418,47 @@ func catalogBuildStatus(build infra.TemplateBuild) string {
 	}
 }
 
-func parseBuildHistoryFilter(values url.Values) (func(models.TemplateBuildWithTags) bool, *web.ApiError) {
-	var statuses, tags []string
+type buildHistoryFilter struct {
+	statuses []string
+	tags     []string
+}
+
+func parseBuildHistoryFilter(values url.Values) (buildHistoryFilter, *web.ApiError) {
+	var filter buildHistoryFilter
 	if values.Has("statuses") {
-		statuses = strings.Split(values.Get("statuses"), ",")
-		for _, status := range statuses {
+		filter.statuses = strings.Split(values.Get("statuses"), ",")
+		for _, status := range filter.statuses {
 			if !slices.Contains([]string{"building", buildStatusWaiting, buildStatusReady, buildStatusError}, status) {
-				return nil, badRequest("invalid build status %q", status)
+				return buildHistoryFilter{}, badRequest("invalid build status %q", status)
 			}
 		}
 	}
 	if values.Has("tags") {
-		tags = strings.Split(values.Get("tags"), ",")
-		if len(tags) > 100 {
-			return nil, badRequest("tags filter accepts at most 100 values")
+		filter.tags = strings.Split(values.Get("tags"), ",")
+		if len(filter.tags) > 100 {
+			return buildHistoryFilter{}, badRequest("tags filter accepts at most 100 values")
 		}
-		for index, value := range tags {
+		for index, value := range filter.tags {
 			tag, apiErr := parseTemplateTag(value)
 			if apiErr != nil {
-				return nil, apiErr
+				return buildHistoryFilter{}, apiErr
 			}
-			tags[index] = tag
+			filter.tags[index] = tag
 		}
 	}
-	return func(build models.TemplateBuildWithTags) bool {
-		return (len(statuses) == 0 || slices.Contains(statuses, build.Status)) &&
-			(len(tags) == 0 || slices.ContainsFunc(tags, func(tag string) bool { return slices.Contains(build.Tags, tag) }))
-	}, nil
+	return filter, nil
+}
+
+func (f buildHistoryFilter) matches(build models.TemplateBuildWithTags) bool {
+	if len(f.statuses) > 0 && !slices.Contains(f.statuses, build.Status) {
+		return false
+	}
+	for _, tag := range f.tags {
+		if slices.Contains(build.Tags, tag) {
+			return true
+		}
+	}
+	return len(f.tags) == 0
 }
 
 func (sc *Controller) ListTemplateBuilds(r *http.Request) (web.ApiResponse[[]models.TemplateBuildWithTags], *web.ApiError) {
@@ -474,7 +486,7 @@ func (sc *Controller) ListTemplateBuilds(r *http.Request) (web.ApiResponse[[]mod
 }
 
 func templateBuildPage(builds []infra.TemplateBuild, fallback *models.TemplateInfo,
-	tagsByBuild map[string][]string, filter func(models.TemplateBuildWithTags) bool, limit int, token string,
+	tagsByBuild map[string][]string, filter buildHistoryFilter, limit int, token string,
 ) ([]models.TemplateBuildWithTags, string) {
 	items := make([]models.TemplateBuildWithTags, 0, len(builds))
 	// Only legacy pools have no Build records. Their summary supplies one synthetic Build.
@@ -498,7 +510,7 @@ func templateBuildPage(builds []infra.TemplateBuild, fallback *models.TemplateIn
 		Limit: limit, NextToken: token,
 		GetKey:       func(build models.TemplateBuildWithTags) string { return newestFirstKey(build.CreatedAt) },
 		GetUniqueKey: func(build models.TemplateBuildWithTags) string { return build.BuildID },
-		Filter:       filter,
+		Filter:       filter.matches,
 	}
 	return p.Apply(items)
 }

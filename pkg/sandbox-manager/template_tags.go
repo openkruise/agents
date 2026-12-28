@@ -19,7 +19,6 @@ package sandbox_manager
 import (
 	"cmp"
 	"context"
-	"iter"
 	"maps"
 	"slices"
 	"time"
@@ -54,22 +53,12 @@ func CompareTemplateTagAssignments(a, b TemplateTagAssignment) int {
 	return cmp.Or(b.AssignedAt.Compare(a.AssignedAt), cmp.Compare(b.AssignmentID, a.AssignmentID))
 }
 
-// Every Build implicitly receives default at creation. Read it alongside the
-// explicit assignments without copying or modifying the Build's tags.
-func buildTags(build *infra.TemplateBuild) iter.Seq2[string, time.Time] {
-	return func(yield func(string, time.Time) bool) {
-		if yield("default", build.CreatedAt) {
-			maps.All(build.Tags)(yield)
-		}
-	}
-}
-
-func buildTagTime(build *infra.TemplateBuild, tag string) (time.Time, bool) {
-	if tag == "default" {
-		return build.CreatedAt, true
-	}
-	at, ok := build.Tags[tag]
-	return at, ok
+// The implicit default belongs only to the read view, never to the stored tags.
+func buildTags(build *infra.TemplateBuild) map[string]time.Time {
+	tags := make(map[string]time.Time, len(build.Tags)+1)
+	maps.Copy(tags, build.Tags)
+	tags["default"] = build.CreatedAt
+	return tags
 }
 
 // latestTagAssignments selects one target per tag. History and delivery use
@@ -148,10 +137,12 @@ func (m *SandboxManager) TemplateTagExists(ctx context.Context, namespace, name,
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(builds, func(build infra.TemplateBuild) bool {
-		_, held := buildTagTime(&build, tag)
-		return held
-	}), nil
+	for i := range builds {
+		if _, held := buildTags(&builds[i])[tag]; held {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ListTemplateTagAssignments returns the tag's ready assignments, latest
@@ -163,7 +154,7 @@ func (m *SandboxManager) ListTemplateTagAssignments(ctx context.Context, namespa
 	}
 	var assignments []TemplateTagAssignment
 	for _, build := range builds {
-		if assignedAt, held := buildTagTime(&build, tag); held {
+		if assignedAt, held := buildTags(&build)[tag]; held {
 			assignments = append(assignments, tagAssignment(build, tag, assignedAt))
 		}
 	}

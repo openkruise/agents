@@ -22,12 +22,14 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -38,13 +40,16 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/lifecycle/pool"
+	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/templatebuild"
-	"github.com/openkruise/agents/pkg/utils/runtime/config"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
 func createBuildObject(t *testing.T, c client.Client, obj client.Object) {
@@ -443,26 +448,93 @@ func TestTemplateBuildSandboxExclusions(t *testing.T) {
 	assert.True(t, ok)
 }
 
+func TestTemplateBuildClaimInventory(t *testing.T) {
+	for _, stock := range []string{"empty", "locked", "ready while queued"} {
+		t.Run(stock, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				i, c := NewTestInfra(t, config.SandboxManagerOptions{MaxClaimWorkers: 1})
+				v := readyBuildVersion()
+				createBuildObject(t, c, v)
+				b := buildRefFromVersion(v)
+				recorder := &resourceRecordingAdmission{}
+				opts := createOptions{build: &b, CreateSandboxOptions: infra.CreateSandboxOptions{
+					Namespace: v.Namespace, Source: b.Name, User: "test-user", CreateTimeout: time.Second,
+					OpenKruise: infra.OpenKruiseCreateOptions{CreateOnNoStock: ptr.To(false)},
+					Admission:  recorder.admission(),
+				}}
+
+				// Hold the only worker until the request is queued and the pool is populated.
+				i.claimLockChannel <- struct{}{}
+				done := make(chan struct{})
+				var delivered *Sandbox
+				var metrics claim.Metrics
+				var err error
+				go func() {
+					defer close(done)
+					delivered, metrics, err = i.claimSandbox(t.Context(), opts)
+				}()
+				synctest.Wait()
+				if stock != "empty" {
+					hash, hashErr := pool.RevisionHash(&v.Spec)
+					require.NoError(t, hashErr)
+					owner := GetSbsOwnerReference()[0]
+					createBuildObject(t, c, &v1alpha1.SandboxSet{
+						ObjectMeta: metav1.ObjectMeta{Name: owner.Name, UID: owner.UID, Namespace: v.Namespace},
+						Spec:       v1alpha1.SandboxSetSpec{TemplateRef: &v1alpha1.SandboxTemplateRef{Name: v.Name}},
+						Status:     v1alpha1.SandboxSetStatus{UpdateRevision: hash},
+					})
+					createAvailableSandboxForFailureRecord(t, c, v.Name, func(sbx *v1alpha1.Sandbox) {
+						sbx.Spec.Template.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("750m")}
+						sbx.Labels[v1alpha1.LabelTemplateHash] = hash
+						sbx.Annotations[v1alpha1.AnnotationTemplateName] = b.Name
+						if stock == "locked" {
+							sbx.Annotations[v1alpha1.AnnotationLock] = "other"
+						}
+					})
+				}
+				<-i.claimLockChannel
+				<-done
+				assert.Empty(t, metrics.CreationResults)
+				if stock == "ready while queued" {
+					require.NoError(t, err)
+					assert.Equal(t, claim.LockTypeUpdate, metrics.LockType)
+					assert.Zero(t, metrics.Retries)
+					snapshot, ok := quotaSnapshotFromSandbox(delivered.Sandbox)
+					require.True(t, ok)
+					require.Len(t, recorder.attempts, 1)
+					require.Len(t, snapshot.Resources, 1)
+					assert.Equal(t, int64(750), snapshot.Resources[0].Limits.CPUMilli)
+					assert.Equal(t, snapshot.Resources, recorder.attempts[0])
+				} else {
+					assert.Empty(t, recorder.attempts)
+					require.ErrorContains(t, err, "no available sandboxes")
+					assert.Empty(t, metrics.LockType)
+				}
+			})
+		})
+	}
+}
+
 func TestTemplateBuildMaterialization(t *testing.T) {
 	i, _ := NewTestInfra(t)
 	v, cp := capturedBuildFixture()
 	v.Labels[v1alpha1.LabelSandboxID] = "build-aaaaaaaaaaaac"
 	b := buildRefFromVersion(v)
-	candidate := materializeTemplate(v, &b)
+	candidate := pool.NewSandboxFromTemplate(v, templateMetadata(v, &b))
 	assert.NotContains(t, candidate.Labels, v1alpha1.LabelSandboxIsClaimed)
 	assert.NotContains(t, candidate.Annotations, v1alpha1.AnnotationOwner)
 	assert.NotContains(t, candidate.Annotations, v1alpha1.AnnotationClaimTime)
 
-	buildInit := config.InitRuntimeOptions{AccessToken: "build-runtime-token", EnvVars: map[string]string{"BUILD": "1"}}
+	buildInit := runtimeconfig.InitRuntimeOptions{AccessToken: "build-runtime-token", EnvVars: map[string]string{"BUILD": "1"}}
 	raw, err := json.Marshal(buildInit)
 	require.NoError(t, err)
 	cp.Annotations = map[string]string{v1alpha1.AnnotationInitRuntimeRequest: string(raw)}
 	for _, tt := range []struct {
 		name string
-		init *config.InitRuntimeOptions
+		init *runtimeconfig.InitRuntimeOptions
 	}{
 		{"skip init", nil},
-		{"fresh init", &config.InitRuntimeOptions{AccessToken: "fresh", EnvVars: map[string]string{"NEW": "2"}}},
+		{"fresh init", &runtimeconfig.InitRuntimeOptions{AccessToken: "fresh", EnvVars: map[string]string{"NEW": "2"}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			opts := createOptions{
@@ -485,7 +557,7 @@ func TestTemplateBuildMaterialization(t *testing.T) {
 				assert.NotContains(t, sbx.Annotations, v1alpha1.AnnotationInitRuntimeRequest)
 				return
 			}
-			var saved config.InitRuntimeOptions
+			var saved runtimeconfig.InitRuntimeOptions
 			require.NoError(t, json.Unmarshal([]byte(sbx.Annotations[v1alpha1.AnnotationInitRuntimeRequest]), &saved))
 			assert.Equal(t, *tt.init, saved)
 			assert.Equal(t, tt.init.AccessToken, token)

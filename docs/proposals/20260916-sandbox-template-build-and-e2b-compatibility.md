@@ -1019,8 +1019,11 @@ time and verify that the selected Version still holds the tag.
 
 The backend pins the selected Version across retries and rechecks its
 readiness, template name, UID and checkpoint ID during preparation.
-For static Builds, `sandboxcr` supplies warm candidates and a cold-start fallback
-to the shared claim engine through `PrepareSource`. For captured Builds, it fetches the Checkpoint
+For a static Build, `sandboxcr` supplies the pinned Version and its workload
+revision. The shared claim engine reads the current pool inventory after a
+claim worker becomes available. It prepares a new Sandbox from that Version
+only if no candidate can be claimed and `CreateOnNoStock` allows it.
+For captured Builds, `sandboxcr` fetches the Checkpoint
 by its published name and verifies ownership, ID and successful completion
 before restoring it. If deletion races with creation after these checks,
 the in-flight request may still deliver its Sandbox.

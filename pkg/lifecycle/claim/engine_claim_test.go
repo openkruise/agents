@@ -1268,27 +1268,6 @@ func TestPickAnAvailableSandbox_CandidateCompatibilityUsesCandidateSpec(t *testi
 		}, 200*time.Millisecond, 5*time.Millisecond)
 	}
 
-	t.Run("pinned fallback respects create on no stock", func(t *testing.T) {
-		warm := newCandidate("warm", newRevision, "1Gi")
-		cold := newCandidate("cold", newRevision, "1Gi")
-		var picks sync.Map
-		picks.Store(getPickKey(warm), struct{}{})
-		source := Source{NewCandidate: func() *v1alpha1.Sandbox { return cold }}
-		opts := Options{Template: template, CandidateCounts: 1}
-		opts.PrepareSource = func(context.Context) (Source, error) { return source, nil }
-		for _, candidates := range [][]*v1alpha1.Sandbox{nil, {warm}} {
-			source.Candidates = candidates
-			opts.CreateOnNoStock = false
-			_, _, err := pickAnAvailableSandbox(t.Context(), opts, &picks, nil)
-			require.ErrorAs(t, err, new(RetriableError))
-			opts.CreateOnNoStock = true
-			sbx, lock, err := pickAnAvailableSandbox(t.Context(), opts, &picks, nil)
-			require.NoError(t, err)
-			assert.Equal(t, LockTypeCreate, lock)
-			assert.Same(t, cold, sbx.Sandbox)
-		}
-	})
-
 	t.Run("old revision candidate below new template memory stays claimable", func(t *testing.T) {
 		testInfra, c := setup(t)
 		CreateSandboxWithStatus(t, c, newCandidate("old-512mi", oldRevision, "512Mi"))
@@ -1975,7 +1954,7 @@ func TestModifyPickedSandbox_Probes(t *testing.T) {
 }
 
 // TestNewSandboxFromSandboxSet_TemplateRef covers the SandboxTemplate
-// resolution branch in newSandboxFromSandboxSet: when the SandboxSet uses
+// resolution branch in newSandboxForClaim: when the SandboxSet uses
 // spec.templateRef, the referenced SandboxTemplate must be fetched from the
 // cache and its pod template labels/annotations propagated to the new
 // Sandbox; if the SandboxTemplate cannot be resolved the function must
@@ -2128,7 +2107,7 @@ func TestNewSandboxFromSandboxSet_TemplateRef(t *testing.T) {
 				AutoPausePolicy: tt.policy,
 				Probes:          tt.probes,
 			}
-			sbx, _, err := newSandboxFromSandboxSet(t.Context(), opts, testInfra.Cache)
+			sbx, _, err := newSandboxForClaim(t.Context(), opts, testInfra.Cache)
 
 			if tt.wantErr != "" {
 				require.Error(t, err)

@@ -292,6 +292,14 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	}()
 	log.Info("sandbox picked", "sandbox", klog.KObj(sbx.Sandbox), "lockType", lockType)
 
+	// Apply the pinned template's labels on a private copy before webhook validation.
+	if lockType != LockTypeCreate {
+		sbx.Sandbox = sbx.Sandbox.DeepCopy()
+		if opts.PinnedPool != nil {
+			maps.Copy(sbx.Labels, opts.PinnedPool.Metadata.Labels)
+		}
+	}
+
 	// External webhook feasibility: an armed sandbox needs a registered
 	// approver and valid parameters. Gate enforcement follows the candidate's
 	// own metadata (plus claim overrides), matching the SandboxSet revision
@@ -656,53 +664,60 @@ func getPickFailureKey(sbx *v1alpha1.Sandbox) string {
 	return getPickKey(sbx)
 }
 
+func listClaimCandidates(ctx context.Context, opts Options, cache infracache.Provider) ([]*v1alpha1.Sandbox, string, error) {
+	key := opts.Template
+	pin := opts.PinnedPool
+	if pin != nil {
+		key = infracache.BuildPoolKey(pin.Version.Labels[v1alpha1.LabelTemplateName], pin.Revision)
+	}
+	objects, err := cache.ListSandboxesInPool(ctx, infracache.ListSandboxesInPoolOptions{Namespace: opts.Namespace, Pool: key})
+	if pin != nil {
+		indexed := len(objects)
+		if err == nil {
+			objects, err = pool.CandidatesForVersion(ctx, cache.GetClient(), objects, pin.Version, pin.Revision)
+		}
+		if err != nil {
+			return nil, "", WrapError(CodeUnavailable, err, "list warm sandboxes for version %s: %v", pin.Version.Name, err)
+		}
+		klog.FromContext(ctx).V(logs.DebugLogLevel).Info("warm build candidates", "namespace", opts.Namespace,
+			"version", pin.Version.Name, "revision", pin.Revision, "indexed", indexed, "eligible", len(objects))
+		return objects, "", nil
+	}
+	if err != nil || len(objects) == 0 {
+		return nil, "", err
+	}
+	// Revision only affects ordering, so don't wait for it on the claim path.
+	sbs, err := cache.PickSandboxSet(ctx, infracache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: opts.Template, NoWait: true})
+	if err != nil || sbs == nil {
+		return objects, "", nil
+	}
+	return objects, sbs.Status.UpdateRevision, nil
+}
+
 func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cache infracache.Provider) (*Sandbox, LockType, error) {
+	template := opts.Template
+	ctx = logs.Extend(ctx, "action", "pickAnAvailableSandbox")
+	log := klog.FromContext(ctx).WithValues("template", template).V(logs.DebugLogLevel)
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	ctx = logs.Extend(ctx, "action", "pickAnAvailableSandbox")
-	var source Source
-	var err error
-	if opts.PrepareSource != nil {
-		source, err = opts.PrepareSource(ctx)
-	} else {
-		source.Candidates, err = cache.ListSandboxesInPool(ctx, infracache.ListSandboxesInPoolOptions{Namespace: opts.Namespace, Pool: opts.Template})
-	}
+	objects, updateRevision, err := listClaimCandidates(ctx, opts, cache)
 	if err != nil {
 		return nil, "", err
 	}
-	template := opts.Template
-	log := klog.FromContext(ctx).WithValues("template", template).V(logs.DebugLogLevel)
-	create := func(reason string) (*Sandbox, LockType, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, "", err
-		}
-		log.Info("will create a new sandbox", "reason", reason)
-		if source.NewCandidate != nil {
-			return NewSandbox(source.NewCandidate(), cache), LockTypeCreate, nil
-		}
-		return newSandboxFromSandboxSet(ctx, opts, cache)
-	}
-	if len(source.Candidates) == 0 {
+	if len(objects) == 0 {
 		if opts.CreateOnNoStock {
-			return create("NoStock")
+			log.Info("will create a new sandbox", "reason", "NoStock")
+			return newSandboxForClaim(ctx, opts, cache)
 		}
 		return nil, "", NoAvailableError(template, "no stock")
-	}
-
-	// Only a named SandboxSet can span revisions. A pinned source has already selected its version.
-	var updateRevision string
-	if opts.PrepareSource == nil {
-		if sbs, err := cache.PickSandboxSet(ctx, infracache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: template, NoWait: true}); err == nil && sbs != nil {
-			updateRevision = sbs.Status.UpdateRevision
-		}
 	}
 
 	// The claim-required probes derive from the claim's auto-pause policy minus
 	// the probes the claim itself carries: candidates do not need to pre-declare
 	// those, they are merged onto the picked sandbox at claim time.
 	requiredProbeNames := autopause.RequiredProbeNames(opts.AutoPausePolicy, opts.Probes)
-	sel, err := collectCandidates(ctx, opts, source.Candidates, requiredProbeNames, cache, log)
+	sel, err := collectCandidates(ctx, opts, objects, requiredProbeNames, cache, log)
 	if err != nil {
 		return nil, "", err
 	}
@@ -720,22 +735,27 @@ func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.M
 		log.Info("falling back to old available candidates")
 		sbx, pickErr = pickFromCandidates(ctx, oldCandidates, pickCache)
 	}
+	if pickErr == nil {
+		return NewSandbox(sbx, cache), LockTypeUpdate, nil
+	}
+	log.Error(pickErr, "failed to pick from available candidates")
+
 	// Step 2: select from speculated candidates
-	lock := LockTypeUpdate
-	if pickErr != nil && opts.SpeculateCreatingDuration > 0 {
+	if opts.SpeculateCreatingDuration > 0 {
 		log.Info("picking from speculated candidates")
 		sbx, pickErr = pickFromCandidates(ctx, sel.speculating, pickCache)
-		lock = LockTypeSpeculate
-	}
-	if pickErr != nil {
-		if opts.CreateOnNoStock {
-			return create("NoPickableCandidate")
+		if pickErr == nil {
+			log.Info("will speculate creating sandbox", "sandbox", klog.KObj(sbx))
+			return NewSandbox(sbx, cache), LockTypeSpeculate, nil
 		}
-		return nil, "", sel.pickFailureError(log, template, requiredProbeNames, pickErr)
 	}
-	sbx = sbx.DeepCopy()
-	maps.Copy(sbx.Labels, source.Labels)
-	return NewSandbox(sbx, cache), lock, nil
+
+	// Step 3: create new sandbox
+	if opts.CreateOnNoStock {
+		log.Info("will create a new sandbox")
+		return newSandboxForClaim(ctx, opts, cache)
+	}
+	return nil, "", sel.pickFailureError(log, template, requiredProbeNames, pickErr)
 }
 
 // candidateSelection holds the classified pool candidates plus the skip
@@ -1032,7 +1052,14 @@ func pickFromCandidates(ctx context.Context, candidates []*v1alpha1.Sandbox, pic
 	return nil, errors.New("all candidates are picked")
 }
 
-func newSandboxFromSandboxSet(ctx context.Context, opts Options, cache infracache.Provider) (*Sandbox, LockType, error) {
+func newSandboxForClaim(ctx context.Context, opts Options, cache infracache.Provider) (*Sandbox, LockType, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if pin := opts.PinnedPool; pin != nil {
+		return NewSandbox(pool.NewSandboxFromTemplate(pin.Version, pin.Metadata), cache), LockTypeCreate, nil
+	}
+
 	sbs, err := cache.PickSandboxSet(ctx, infracache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: opts.Template})
 	if err != nil {
 		return nil, "", NoAvailableError(opts.Template, "cannot create new sandbox: "+err.Error())

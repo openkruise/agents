@@ -37,7 +37,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/api/v1alpha1"
-	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
@@ -46,7 +45,6 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/templatebuild"
-	"github.com/openkruise/agents/pkg/utils/logs"
 )
 
 // templateCacheBackoff bridges informer lag for a Build queried right after its creation.
@@ -275,78 +273,17 @@ func patchBuild(ctx context.Context, c client.Client, before, desired client.Obj
 	return c.Patch(ctx, desired, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
-// templateBuildSource pins both the pool lookup and cold fallback to the same Ready Version.
-func templateBuildSource(ctx context.Context, build *buildRef, cache infracache.Provider) (claim.Source, error) {
-	c := cache.GetClient()
-	version, err := getPinnedReadyVersion(ctx, c, build)
+// Pin the version for one attempt. The claim worker reads the pool when it can pick.
+func (i *Infra) templateBuildPool(ctx context.Context, build *buildRef) (*claim.PinnedPool, error) {
+	version, err := getPinnedReadyVersion(ctx, i.Cache.GetClient(), build)
 	if err != nil {
-		return claim.Source{}, err
+		return nil, err
 	}
 	revision, err := pool.RevisionHash(&version.Spec)
 	if err != nil {
-		return claim.Source{}, templateError(err, "compute revision for build %s", version.Name)
+		return nil, templateError(err, "compute revision for build %s", version.Name)
 	}
-	stock, err := cache.ListSandboxesInPool(ctx, infracache.ListSandboxesInPoolOptions{
-		Namespace: version.Namespace, Pool: infracache.BuildPoolKey(build.Name, revision),
-	})
-	if err != nil {
-		return claim.Source{}, templateError(err, "list warm sandboxes for build %s", version.Name)
-	}
-
-	source := claim.Source{
-		NewCandidate: func() *v1alpha1.Sandbox { return materializeTemplate(version, build) },
-	}
-	// A pool can switch templates while its old Sandboxes remain indexed.
-	// Check the current reference once per pool, even during a rollout.
-	eligible := make(map[types.UID]bool)
-	for _, sbx := range stock {
-		owner := metav1.GetControllerOfNoCopy(sbx)
-		matches, checked := eligible[owner.UID]
-		if !checked {
-			matches, err = poolMatchesBuild(ctx, c, owner, version, revision)
-			if err != nil {
-				return claim.Source{}, templateError(err, "check pool %s for build %s", owner.Name, version.Name)
-			}
-			eligible[owner.UID] = matches
-		}
-		if matches {
-			source.Candidates = append(source.Candidates, sbx)
-		}
-	}
-	klog.FromContext(ctx).V(logs.DebugLogLevel).Info("warm build candidates", "namespace", version.Namespace,
-		"template", build.Name, "buildID", build.BuildID, "revision", revision, "indexed", len(stock), "eligible", len(source.Candidates))
-	if len(source.Candidates) > 0 {
-		source.Labels = buildDeliveryLabels(version)
-	}
-	return source, nil
-}
-
-func poolMatchesBuild(ctx context.Context, c client.Reader, owner *metav1.OwnerReference, version *v1alpha1.SandboxTemplate, revision string) (bool, error) {
-	set := &v1alpha1.SandboxSet{}
-	key := client.ObjectKey{Namespace: version.Namespace, Name: owner.Name}
-	if err := c.Get(ctx, key, set); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	if set.UID != owner.UID || set.DeletionTimestamp != nil {
-		return false, nil
-	}
-
-	// UpdateRevision identifies the workload. CurrentRevision holds the
-	// referenced Version name and can lag a switch to an equivalent Build.
-	ref := set.Spec.TemplateRef
-	if ref == nil || set.Status.UpdateRevision != revision {
-		return false, nil
-	}
-	if ref.Name == version.Name {
-		return true, nil
-	}
-
-	// A pool can switch templates without changing the workload revision.
-	target := &v1alpha1.SandboxTemplate{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: version.Namespace, Name: ref.Name}, target); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	return target.Labels[v1alpha1.LabelTemplateName] == version.Labels[v1alpha1.LabelTemplateName], nil
+	return &claim.PinnedPool{Version: version, Revision: revision, Metadata: templateMetadata(version, build)}, nil
 }
 
 // templateError classifies a Kubernetes failure of a template Build operation.

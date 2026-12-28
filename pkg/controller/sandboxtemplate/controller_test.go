@@ -540,8 +540,8 @@ func checkSubmissionWinsDraftDeletion(t *testing.T, superseded bool) {
 	require.NotEmpty(t, current.Spec.Template.Spec.Containers[0].Image)
 	require.NoError(t, r.Get(t.Context(), req.NamespacedName, box))
 	require.Nil(t, box.DeletionTimestamp)
+	require.Empty(t, r.Recorder.(*record.FakeRecorder).Events, "a rejected delete must not emit a Draft event")
 	if superseded {
-		require.Empty(t, r.Recorder.(*record.FakeRecorder).Events, "a rejected delete must not report supersession")
 		_, err = r.ReconcileVersion(t.Context(), req)
 		require.NoError(t, err)
 		require.NoError(t, r.Get(t.Context(), req.NamespacedName, current))

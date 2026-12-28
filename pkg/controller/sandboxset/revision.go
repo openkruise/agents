@@ -95,11 +95,6 @@ func (r *Reconciler) validateTemplateRef(ctx context.Context, tpl *agentsv1alpha
 	return nil
 }
 
-// computeRevisionHash keeps SandboxSet revisions and warm Build lookups in sync.
-func computeRevisionHash(spec *agentsv1alpha1.SandboxTemplateSpec) (string, error) {
-	return pool.RevisionHash(spec)
-}
-
 // computeLegacyRevisionHash replicates the release-v0.3 hash algorithm so that
 // existing sandboxes carrying the old-format hash are not incorrectly flagged
 // as outdated after an in-place controller upgrade.

@@ -26,7 +26,6 @@ import (
 	"strings"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -42,6 +41,7 @@ import (
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/lifecycle"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
@@ -122,9 +122,8 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 	log = log.WithValues("template", klog.KObj(tmpl), "checkpoint", klog.KObj(cp))
 
 	// Step 2: block on the create rate limiter so a single Infra.createLimiter
-	// gates both claim and clone create traffic. Unlike newSandboxFromSandboxSet
-	// (which uses Allow() and fails fast with a retriable error), clone blocks
-	// here because the lookup above already proved this attempt is worth doing.
+	// gates both claim and clone create traffic. Clone waits because the
+	// checkpoint lookup already confirmed this attempt is worth doing.
 	if metrics, err = i.waitCloneCreateLimiter(ctx, opts.Source, metrics); err != nil {
 		return nil, metrics, err
 	}
@@ -336,10 +335,8 @@ func findCheckpointForDelete(ctx context.Context, cache infracache.Provider, nam
 
 // waitCloneCreateLimiter blocks on i.createLimiter (when set) and records
 // the wait cost in metrics so callers see it under metrics.Wait / metrics.Total.
-// The limiter itself is the same Infra.createLimiter used by
-// newSandboxFromSandboxSet, so claim and clone share one rate-limit choke
-// point; the gating style differs (blocking Wait here vs non-blocking Allow
-// there) and callers should not assume identical back-pressure semantics.
+// TryClaimSandbox uses the same limiter with a non-blocking Allow and retries
+// when the budget is exhausted.
 func (i *Infra) waitCloneCreateLimiter(ctx context.Context, checkpointID string, metrics CloneAttemptMetrics) (CloneAttemptMetrics, error) {
 	if i.createLimiter == nil {
 		return metrics, nil
@@ -516,69 +513,27 @@ func pauseResumeLifecycle(lifecycle *v1alpha1.SandboxLifecycle) *v1alpha1.Sandbo
 	}
 }
 
-// stripPodIdentityLabels drops controller-owned pod identity labels from a pod
-// template. They describe the sandbox a template was captured from, so neither a
-// checkpoint nor a clone may carry them: the sandbox controller stamps the
-// target's own identity when it creates the Pod. A nil template is a no-op.
-func stripPodIdentityLabels(tmpl *corev1.PodTemplateSpec) {
-	if tmpl == nil {
-		return
-	}
-	for k := range tmpl.Labels {
-		if v1alpha1.IsPodIdentityLabel(k) {
-			delete(tmpl.Labels, k)
-		}
-	}
-}
-
-// Keep the Build's scope labels without inheriting its group label or worker ID.
-func buildDeliveryLabels(version *v1alpha1.SandboxTemplate) map[string]string {
-	labels := maps.Clone(version.Labels)
-	labels[v1alpha1.LabelSandboxTemplate] = labels[v1alpha1.LabelTemplateName]
-	delete(labels, v1alpha1.LabelTemplateName)
-	delete(labels, sandboxid.LabelKey)
-	return labels
-}
-
-// materializeTemplate copies only the source workload and identity. Claim and
-// Clone each apply their own request inputs before persisting the Sandbox.
-func materializeTemplate(tmpl *v1alpha1.SandboxTemplate, build *buildRef) *v1alpha1.Sandbox {
+// Build deliveries keep the manager scope but never inherit the worker ID.
+func templateMetadata(tmpl *v1alpha1.SandboxTemplate, build *buildRef) metav1.ObjectMeta {
 	meta := metav1.ObjectMeta{
 		Namespace:   tmpl.Namespace,
 		Annotations: map[string]string{v1alpha1.AnnotationSandboxTemplate: tmpl.Name},
 	}
-	if build != nil {
-		meta.Labels = buildDeliveryLabels(tmpl)
-		// Leave room for the namespace and port in native Sandbox hostnames.
-		meta.GenerateName = fmt.Sprintf("sbx-%.20s-", strings.ReplaceAll(build.BuildID, "-", ""))
-	} else {
+	if build == nil {
 		meta.Labels = map[string]string{v1alpha1.LabelSandboxTemplate: tmpl.Name}
+		return meta
 	}
-	spec := tmpl.Spec.DeepCopy()
-	// The Sandbox controller stamps the new Pod's identity at creation.
-	stripPodIdentityLabels(spec.Template)
-	return &v1alpha1.Sandbox{
-		ObjectMeta: meta,
-		Spec: v1alpha1.SandboxSpec{
-			PersistentContents: spec.PersistentContents,
-			Runtimes:           spec.Runtimes,
-			// Pause behavior travels with the template. A clone that dropped these
-			// would keep running forever while its source sandbox auto-pauses, so
-			// every field the template carries about pausing is copied here.
-			PauseStrategy:   spec.PauseStrategy,
-			Probes:          spec.Probes,
-			AutoPausePolicy: spec.AutoPausePolicy,
-			Lifecycle:       spec.Lifecycle,
-			EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-				Template:             spec.Template,
-				VolumeClaimTemplates: spec.VolumeClaimTemplates,
-			},
-		},
-	}
+	meta.Labels = maps.Clone(tmpl.Labels)
+	meta.Labels[v1alpha1.LabelSandboxTemplate] = build.Name
+	delete(meta.Labels, v1alpha1.LabelTemplateName)
+	delete(meta.Labels, sandboxid.LabelKey)
+	// Leave room for the namespace and port in native Sandbox hostnames.
+	meta.GenerateName = fmt.Sprintf("sbx-%.20s-", strings.ReplaceAll(build.BuildID, "-", ""))
+	return meta
 }
 
 func newSandboxFromTemplate(opts createOptions, tmpl *v1alpha1.SandboxTemplate, cache infracache.Provider) (*Sandbox, error) {
-	sbx := AsSandbox(materializeTemplate(tmpl, opts.build), cache)
+	sbx := AsSandbox(pool.NewSandboxFromTemplate(tmpl, templateMetadata(tmpl, opts.build)), cache)
 	switch {
 	case opts.OpenKruise.Name != "":
 		sbx.Name, sbx.GenerateName = opts.OpenKruise.Name, ""
@@ -713,7 +668,7 @@ func CreateCheckpoint(ctx context.Context, sbx *v1alpha1.Sandbox, cache infracac
 	// sbx usually comes from an informer cache that may be read without deep
 	// copying.
 	podTemplate := sbx.Spec.Template.DeepCopy()
-	stripPodIdentityLabels(podTemplate)
+	pool.StripPodIdentityLabels(podTemplate)
 	tmpl := &v1alpha1.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      cp.Name,

@@ -411,11 +411,11 @@ func TestComputeRevisionHash(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			hashA, err := computeRevisionHash(tt.specA)
+			hashA, err := pool.RevisionHash(tt.specA)
 			require.NoError(t, err)
 			require.NotEmpty(t, hashA)
 
-			hashB, err := computeRevisionHash(tt.specB)
+			hashB, err := pool.RevisionHash(tt.specB)
 			require.NoError(t, err)
 			require.NotEmpty(t, hashB)
 
@@ -527,7 +527,7 @@ func TestComputeRevisionHash_InlineAndTemplateRefConsistency(t *testing.T) {
 					require.NoError(t, err)
 					assert.Equal(t, compatibilityJSON, string(data),
 						"new API fields must not implicitly extend the persisted revision input")
-					hash, err := computeRevisionHash(spec)
+					hash, err := pool.RevisionHash(spec)
 					require.NoError(t, err)
 					assert.Equal(t, compatibilityHash, hash,
 						"revision must remain compatible with the historical input, not just match the other path")
@@ -627,7 +627,7 @@ func TestLegacyHashDiffersFromNewHash(t *testing.T) {
 	// New hash
 	spec, err := r.buildSandboxTemplateSpec(context.Background(), sbs)
 	require.NoError(t, err)
-	newHash, err := computeRevisionHash(spec)
+	newHash, err := pool.RevisionHash(spec)
 	require.NoError(t, err)
 
 	assert.NotEqual(t, legacyHash, newHash,
@@ -676,12 +676,12 @@ func TestLegacyHashChangesWhenTemplateModified(t *testing.T) {
 	// Both new-algorithm hashes
 	specOrig, err := r.buildSandboxTemplateSpec(context.Background(), sbsOriginal)
 	require.NoError(t, err)
-	newHashOriginal, err := computeRevisionHash(specOrig)
+	newHashOriginal, err := pool.RevisionHash(specOrig)
 	require.NoError(t, err)
 
 	specMod, err := r.buildSandboxTemplateSpec(context.Background(), sbsModified)
 	require.NoError(t, err)
-	newHashModified, err := computeRevisionHash(specMod)
+	newHashModified, err := pool.RevisionHash(specMod)
 	require.NoError(t, err)
 
 	// Legacy hash must change when template is modified
@@ -886,7 +886,7 @@ func TestTemplateModificationTriggersRollingUpdateEndToEnd(t *testing.T) {
 	// Step 2: After modification, compute new updateRevision and new legacy hash
 	newSpec, err := r.buildSandboxTemplateSpec(context.Background(), sbsModified)
 	require.NoError(t, err)
-	newUpdateRevision, err := computeRevisionHash(newSpec)
+	newUpdateRevision, err := pool.RevisionHash(newSpec)
 	require.NoError(t, err)
 
 	newLegacyHash, err := r.computeLegacyRevisionHash(context.Background(), sbsModified)
@@ -1012,9 +1012,9 @@ func TestLifecycleParticipatesInSandboxSetRevision(t *testing.T) {
 	require.NoError(t, err)
 	hookSpec, err := reconciler.buildSandboxTemplateSpec(t.Context(), withHook)
 	require.NoError(t, err)
-	baseHash, err := computeRevisionHash(baseSpec)
+	baseHash, err := pool.RevisionHash(baseSpec)
 	require.NoError(t, err)
-	hookHash, err := computeRevisionHash(hookSpec)
+	hookHash, err := pool.RevisionHash(hookSpec)
 	require.NoError(t, err)
 	assert.NotEqual(t, baseHash, hookHash)
 	require.NotNil(t, hookSpec.Lifecycle)

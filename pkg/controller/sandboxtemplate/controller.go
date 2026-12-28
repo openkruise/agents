@@ -81,9 +81,6 @@ type Options struct {
 	ArtifactsAccelerator ArtifactsAccelerator
 }
 
-// SetupHook is nil in community builds; internal registrations supply optional capabilities.
-var SetupHook func(manager.Manager, *Options) error
-
 type Reconciler struct {
 	client.Client
 	Options Options
@@ -102,11 +99,6 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 
 func Add(m manager.Manager, options Options) error {
-	if SetupHook != nil {
-		if err := SetupHook(m, &options); err != nil {
-			return err
-		}
-	}
 	if !discovery.DiscoverGVK(api.SandboxTemplateControllerKind) {
 		return nil
 	}
@@ -231,29 +223,7 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 		return r.finishBuild(ctx, v)
 	}
 	if !template.IsSubmitted(v) {
-		// The lifetime is checked before the Build Sandbox is materialized, so a
-		// Draft whose sandbox cannot be created still expires.
-		remaining := time.Until(v.CreationTimestamp.Add(r.Options.Timeout))
-		if remaining <= 0 {
-			r.Recorder.Eventf(v, corev1.EventTypeNormal, eventDraftExpired, "The draft was not submitted within the Version lifetime and is being deleted.")
-			// Deletion events requeue the reconcile while the request is pending.
-			_, err := r.requestDeletion(ctx, v, metav1.DeletePropagationForeground)
-			return ctrl.Result{}, err
-		}
-		if superseded, err := r.reclaimSupersededDraft(ctx, v); err != nil || superseded {
-			return ctrl.Result{}, err
-		}
-		// Materialize the Build Sandbox before the client uploads the build
-		// context: the upload address points at this same-named sandbox.
-		sandboxPresent, err := r.ensureBuildSandbox(ctx, v)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		phase := api.SandboxTemplatePhasePending
-		if sandboxPresent {
-			phase = api.SandboxTemplatePhaseInitializing
-		}
-		return requeueAfter(remaining, r.setPhase(ctx, v, phase))
+		return r.reconcileDraft(ctx, v)
 	}
 	if (v.Spec.BuildOptions != nil && len(v.Spec.BuildOptions.Steps) > 0) || (v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable) {
 		return r.reconcileBuild(ctx, v)
@@ -264,10 +234,34 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 	return r.finishBuild(ctx, v)
 }
 
+func (r *Reconciler) reconcileDraft(ctx context.Context, v *api.SandboxTemplate) (ctrl.Result, error) {
+	// Check expiry first so a Draft still expires if its Sandbox cannot be created.
+	remaining := time.Until(v.CreationTimestamp.Add(r.Options.Timeout))
+	if remaining <= 0 {
+		return ctrl.Result{}, r.deleteDraft(ctx, v, eventDraftExpired, "The draft was not submitted within the Version lifetime and is being deleted.")
+	}
+	if superseded, err := r.cleanupSupersededDraft(ctx, v); err != nil || superseded {
+		return ctrl.Result{}, err
+	}
+
+	// The upload address targets the same-named Build Sandbox.
+	sandboxPresent, err := r.ensureBuildSandbox(ctx, v)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	phase := api.SandboxTemplatePhasePending
+	if sandboxPresent {
+		phase = api.SandboxTemplatePhaseInitializing
+	}
+	return requeueAfter(remaining, r.setPhase(ctx, v, phase))
+}
+
+// The returned Versions share data with the informer cache and must stay read-only.
 func (r *Reconciler) listTemplateVersions(ctx context.Context, v *api.SandboxTemplate) ([]api.SandboxTemplate, error) {
 	name := v.Labels[api.LabelTemplateName]
 	group := &api.SandboxTemplateList{}
-	if err := r.List(ctx, group, client.InNamespace(v.Namespace), client.MatchingFields{fieldindex.IndexNameForTemplateName: name}); err != nil {
+	if err := r.List(ctx, group, client.InNamespace(v.Namespace),
+		client.MatchingFields{fieldindex.IndexNameForTemplateName: name}, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, fmt.Errorf("list builds of template %s: %w", name, err)
 	}
 	return group.Items, nil
@@ -296,16 +290,20 @@ func (r *Reconciler) enqueueOlderDrafts(ctx context.Context, e event.CreateEvent
 
 // Recheck the group before creating a worker, including on restart.
 // Equal timestamps cannot establish which reservation came first.
-func (r *Reconciler) reclaimSupersededDraft(ctx context.Context, v *api.SandboxTemplate) (bool, error) {
+func (r *Reconciler) cleanupSupersededDraft(ctx context.Context, v *api.SandboxTemplate) (bool, error) {
 	versions, err := r.listTemplateVersions(ctx, v)
 	if err != nil || !v.CreationTimestamp.Time.Before(template.LatestReservationTime(versions)) {
 		return false, err
 	}
+	return true, r.deleteDraft(ctx, v, eventDraftSuperseded, "A newer reservation for the same template superseded this draft.")
+}
+
+func (r *Reconciler) deleteDraft(ctx context.Context, v *api.SandboxTemplate, reason, message string) error {
 	accepted, err := r.requestDeletion(ctx, v, metav1.DeletePropagationForeground)
 	if accepted {
-		r.Recorder.Event(v, corev1.EventTypeNormal, eventDraftSuperseded, "A newer reservation for the same template superseded this draft.")
+		r.Recorder.Event(v, corev1.EventTypeNormal, reason, message)
 	}
-	return true, err
+	return err
 }
 
 func (r *Reconciler) setPhase(ctx context.Context, v *api.SandboxTemplate, phase api.SandboxTemplateBuildPhase) error {
