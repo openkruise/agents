@@ -82,7 +82,7 @@ func (s *sandboxRouteSource) handleObjectEvent(
 		)
 		return
 	}
-	event, err := crroute.Project(sandbox)
+	event, err := crroute.PublicationEvent(sandbox)
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "failed to project manager route", "sandbox", klog.KObj(sandbox))
 		return

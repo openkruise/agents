@@ -166,7 +166,7 @@ func (s *templateUploadSandbox) uploadTarget(ctx context.Context, token string) 
 	if err != nil {
 		return nil, templateError(err, "revalidate build sandbox %s", s.key.Name)
 	}
-	event, err := crroute.Project(current)
+	event, err := crroute.PublicationEvent(current)
 	if err != nil {
 		return nil, managererrors.WrapError(managererrors.ErrorUnavailable, err, "prepare build upload route")
 	}

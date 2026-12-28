@@ -67,7 +67,7 @@ func (h *routeEventHandler) onObject(ctx context.Context, obj any) {
 		return
 	}
 
-	event, err := crroute.Project(sandbox)
+	event, err := crroute.PublicationEvent(sandbox)
 	if err != nil {
 		logger.Error(err, "failed to project gateway route", "namespace", sandbox.Namespace, "name", sandbox.Name)
 		return

@@ -33,9 +33,9 @@ import (
 	"github.com/openkruise/agents/pkg/utils"
 )
 
-// Project decides publication for every OpenKruise producer. Losing eligibility
-// must withdraw an existing route at the observed version, even during replay.
-func Project(box *agentsv1alpha1.Sandbox) (sandboxroute.Event, error) {
+// PublicationEvent decides publication for every OpenKruise producer. Losing
+// eligibility must withdraw an existing route at the observed version, even during replay.
+func PublicationEvent(box *agentsv1alpha1.Sandbox) (sandboxroute.Event, error) {
 	if box == nil {
 		return sandboxroute.Event{}, errors.New("project route: sandbox is nil")
 	}
@@ -78,16 +78,17 @@ func publishable(box *agentsv1alpha1.Sandbox) bool {
 	return controller == nil && !hasClaimLabel
 }
 
-// WithdrawOnTermination also covers routes published by older controllers
-// for delivered SessionService members. Never broadcast idle pool inventory.
-func WithdrawOnTermination(box *agentsv1alpha1.Sandbox) bool {
+// ShouldWithdrawOnTermination reports whether to broadcast a route withdrawal.
+// It covers routes published by older controllers for delivered SessionService
+// members and excludes idle pool inventory.
+func ShouldWithdrawOnTermination(box *agentsv1alpha1.Sandbox) bool {
 	return sandboxobservation.IsReservedFailedSandbox(box.Labels) || utils.IsSandboxDelivered(box) || publishable(box)
 }
 
-// StatusChange selects best-effort peer updates after a status patch. Avoid
-// broadcasting every inventory update while still withdrawing a lost route.
-func StatusChange(before, after *agentsv1alpha1.Sandbox) (*sandboxroute.Route, error) {
-	event, err := Project(after)
+// RouteForStatusChange selects a route for best-effort peer updates after a status
+// patch. Avoid broadcasting every inventory update while still withdrawing a lost route.
+func RouteForStatusChange(before, after *agentsv1alpha1.Sandbox) (*sandboxroute.Route, error) {
+	event, err := PublicationEvent(after)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +106,7 @@ func StatusChange(before, after *agentsv1alpha1.Sandbox) (*sandboxroute.Route, e
 	if next.State == sandboxstate.Dead {
 		return nil, nil
 	}
-	old, err := Project(before)
+	old, err := PublicationEvent(before)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +118,7 @@ func StatusChange(before, after *agentsv1alpha1.Sandbox) (*sandboxroute.Route, e
 
 // OrdinaryRoute returns the route for a sandbox that qualifies for publication.
 func OrdinaryRoute(box *agentsv1alpha1.Sandbox) (sandboxroute.Route, error) {
-	event, err := Project(box)
+	event, err := PublicationEvent(box)
 	if err != nil {
 		return sandboxroute.Route{}, err
 	}
@@ -128,7 +129,7 @@ func OrdinaryRoute(box *agentsv1alpha1.Sandbox) (sandboxroute.Route, error) {
 }
 
 // FromSandbox extracts identity and traffic credentials, including for
-// verified private access. Use Project to decide route publication.
+// verified private access. Use PublicationEvent to decide route publication.
 func FromSandbox(sandbox *agentsv1alpha1.Sandbox) (sandboxroute.Route, error) {
 	if sandbox == nil {
 		return sandboxroute.Route{}, errors.New("project route: sandbox is nil")

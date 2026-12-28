@@ -144,7 +144,7 @@ func TestRoutePublication(t *testing.T) {
 				box.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.GroupVersion.WithKind(tt.controller))}
 			}
 			box.Status.Phase = agentsv1alpha1.SandboxPaused
-			event, err := Project(box)
+			event, err := PublicationEvent(box)
 			require.NoError(t, err)
 			if tt.publish {
 				require.NotNil(t, event.Upsert)

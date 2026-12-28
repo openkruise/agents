@@ -796,7 +796,7 @@ func (r *SandboxReconciler) syncRoute(ctx context.Context, route sandboxroute.Ro
 
 func (r *SandboxReconciler) handleTerminating(ctx context.Context, args core.EnsureFuncArgs) (ctrl.Result, error) {
 	pod, box, _ := args.Pod, args.Box, args.NewStatus
-	if r.syncRouteWithPeers != nil && crroute.WithdrawOnTermination(box) {
+	if r.syncRouteWithPeers != nil && crroute.ShouldWithdrawOnTermination(box) {
 		r.syncRoute(ctx, sandboxRouteDeletion(box))
 	}
 	// A retained Sandbox may outlive its Pod. Start runtime cleanup even if
@@ -956,7 +956,7 @@ func (r *SandboxReconciler) updateSandboxStatus(ctx context.Context, newStatus a
 	}
 	core.ResourceVersionExpectations.Expect(rcvObject)
 	if r.syncRouteWithPeers != nil {
-		route, routeErr := crroute.StatusChange(box, rcvObject)
+		route, routeErr := crroute.RouteForStatusChange(box, rcvObject)
 		if routeErr != nil {
 			klog.FromContext(ctx).Error(routeErr, "failed to project Sandbox route, skipping peer sync", "sandbox", klog.KObj(box))
 		} else if route != nil {
