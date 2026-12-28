@@ -131,15 +131,16 @@ func (f *sandboxFilter) DecodeHeaders(header api.RequestHeaderMap, endStream boo
 		return api.LocalReply
 	}
 
-	// Authenticate the request before any state/wake handling so that
-	// paused sandboxes are not woken by unauthorized requests.
-	requestPath := parsed.Path
-	if rewritten, ok := extraHeaders[":path"]; ok {
-		requestPath = rewritten
+	if route.TemplateBuild && sandboxPort == utils.RuntimePort {
+		requestPath := parsed.Path
+		if rewritten, ok := extraHeaders[":path"]; ok {
+			requestPath = rewritten
+		}
+		if hash, ok := strings.CutPrefix(requestPath, "/files?build-upload="); ok {
+			return f.startBuildUpload(header, route, hash, endStream)
+		}
 	}
-	if route.TemplateBuild {
-		return f.startBuildUpload(header, route, sandboxPort, requestPath, endStream)
-	}
+	// Authenticate before state handling so that unauthorized requests cannot wake sandboxes.
 	if status := f.authenticate(header, route); status != api.Continue {
 		return status
 	}
@@ -380,7 +381,7 @@ func (f *sandboxFilter) wakeAndContinue(
 
 	// Wake succeeded — verify the sandbox can receive traffic.
 	route, ok := registry.GetRegistry().Get(sandboxID)
-	if !ok || route.TemplateBuild || !route.CanRouteTraffic() {
+	if !ok || !route.CanRouteTraffic() {
 		log.Warn("Sandbox not ready for traffic after wake")
 		f.sendLocalReplyOnce(502, "healthy sandbox not found: "+sandboxID, "sandbox_not_running")
 		return

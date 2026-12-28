@@ -36,7 +36,6 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
-	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
@@ -150,9 +149,6 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string) error {
 	}
 	if !utils.IsSandboxDelivered(&sbx) {
 		return fmt.Errorf("cannot wake an undelivered sandbox")
-	}
-	if sandboxtemplate.VersionOwnerReference(&sbx) != nil {
-		return fmt.Errorf("cannot wake a template build sandbox")
 	}
 
 	// Reuse the existing sandbox-manager connect Resume implementation.

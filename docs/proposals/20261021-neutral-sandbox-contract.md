@@ -175,9 +175,10 @@ member is gone or no longer eligible, Gateway returns
 `502 BoundSandboxUnavailable` and preserves the session binding. Service
 unavailability or a failed backend read returns `503 SessionManagerUnavailable`.
 
-Sandboxes controlled by a SandboxTemplate Version still publish the template
-build route for authenticated context uploads. They stay outside service lists
-and quota accounting.
+Sandboxes controlled by a SandboxTemplate Version use ordinary routes and
+stay outside service lists and quota accounting. Gateway identifies context
+uploads on the runtime port and applies the template upload token check and
+multipart conversion.
 
 The OpenKruise adapter projects delivered observations into the existing
 `sandboxroute.Route` model before publishing them to Manager. Manager wires the

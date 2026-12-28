@@ -18,18 +18,16 @@ package proxy
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"sort"
-	"strings"
 	"testing"
 	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	types "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -42,7 +40,6 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxroute/refresh"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
-	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/network"
 )
 
@@ -114,6 +111,27 @@ func (m *mockProcessServer) Recv() (*extProcPb.ProcessingRequest, error) {
 	req := m.reqs[0]
 	m.reqs = m.reqs[1:]
 	return req, nil
+}
+
+func TestExtProcRoutesBuildWorker(t *testing.T) {
+	server := NewServer(config.SandboxManagerOptions{ExtProcMaxConcurrency: 1})
+	server.SetRequestAdapter(&testRequestAdapter{
+		isSandboxRequest: true,
+		mapResult:        mapResult{sandboxID: "build", sandboxPort: 8080},
+	})
+	server.SetRoute(sandboxroute.Route{
+		ID: "build", Namespace: "ns", Name: "build", UID: "uid", ResourceVersion: "1",
+		IP: "10.0.0.1", State: sandboxstate.Running, TemplateBuild: true,
+	})
+	_, found := server.LoadRoute("build")
+	require.True(t, found)
+	req := &extProcPb.ProcessingRequest_RequestHeaders{RequestHeaders: &extProcPb.HttpHeaders{Headers: &corev3.HeaderMap{}}}
+	resp := server.handleRequestHeaders(req, logr.Discard())
+	require.Nil(t, resp.GetImmediateResponse())
+	headers := resp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders()
+	require.Len(t, headers, 1)
+	require.Equal(t, OrigDstHeader, headers[0].GetHeader().GetKey())
+	require.Equal(t, []byte("10.0.0.1:8080"), headers[0].GetHeader().GetRawValue())
 }
 
 func TestServer_Process(t *testing.T) {
@@ -720,35 +738,6 @@ func TestServer_Process(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestServer_ProcessRejectsBuildUpload(t *testing.T) {
-	server := NewServer(config.SandboxManagerOptions{ExtProcMaxConcurrency: 1000})
-	server.SetRequestAdapter(adapters.NewE2BAdapter(8080, ""))
-	route := sandboxroute.Route{
-		Namespace: "ns", Name: "worker", UID: "worker-uid", ResourceVersion: "1",
-		ID: "build", IP: "192.168.1.10", State: sandboxstate.Running,
-		AccessToken: "test-runtime-token", TemplateBuild: true,
-	}
-	require.Equal(t, sandboxroute.EventResultApplied, server.SetRoute(route).Result)
-	headers := []*corev3.HeaderValue{
-		{Key: ":scheme", RawValue: []byte("https")},
-		{Key: ":authority", RawValue: []byte("example.com:8080")},
-		{Key: ":method", RawValue: []byte(http.MethodPut)},
-		{Key: ":path", RawValue: []byte(fmt.Sprintf("%s/%s/%d/files?build-upload=%s", adapters.CustomPrefix, route.ID, utils.RuntimePort, strings.Repeat("a", 64)))},
-		{Key: "x-access-token", RawValue: []byte(route.AccessToken)},
-	}
-	stream := &mockProcessServer{reqs: []*extProcPb.ProcessingRequest{{
-		Request: &extProcPb.ProcessingRequest_RequestHeaders{
-			RequestHeaders: &extProcPb.HttpHeaders{Headers: &corev3.HeaderMap{Headers: headers}},
-		},
-	}}}
-	require.NoError(t, server.Process(stream))
-	require.Len(t, stream.resp, 1)
-	response := stream.resp[0].GetImmediateResponse()
-	require.NotNil(t, response)
-	assert.EqualValues(t, http.StatusBadGateway, response.GetStatus().GetCode())
-	assert.Contains(t, string(response.Body), "healthy sandbox build not found")
 }
 
 // TestServer_RunLifecycle binds the fixed route-refresh and ext-proc ports;

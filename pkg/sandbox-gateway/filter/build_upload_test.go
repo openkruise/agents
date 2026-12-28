@@ -108,13 +108,8 @@ func TestBuildUploadAuthorization(t *testing.T) {
 		{name: "creating", state: sandboxstate.Creating, code: http.StatusBadGateway},
 		{name: "paused", state: sandboxstate.Paused, code: http.StatusBadGateway},
 		{name: "dead", state: sandboxstate.Dead, code: http.StatusBadGateway},
-		{name: "customized wrong runtime port", reason: "method_or_port", path: adapters.CustomPrefix + "/" + uploadRouteID + "/8080" + path},
-		{name: "wrong method", reason: "method_or_port", method: http.MethodPost},
-		{name: "wrong path", reason: "path", path: "/other?" + query},
-		{name: "escaped path", reason: "path", path: "/%66iles?" + query},
-		{name: "absolute URI", reason: "path", path: "http://example.com" + path},
+		{name: "wrong method", reason: "method", method: http.MethodPost},
 		{name: "missing runtime token", reason: "token", code: http.StatusUnauthorized, noRuntimeToken: true},
-		{name: "missing query", reason: "path", path: "/files"},
 		{name: "invalid hash", reason: "hash", path: "/files?build-upload=..%2Fescape"},
 		{name: "percent-encoded hash", reason: "hash", path: "/files?build-upload=%61" + strings.Repeat("a", 63)},
 		{name: "arbitrary path", reason: "hash", path: path + "&path=%2Fescape"},
@@ -162,6 +157,37 @@ func TestBuildUploadAuthorization(t *testing.T) {
 			require.Zero(t, cb.clearRouteCalls)
 			require.NotContains(t, cb.decoderCallbacks.replyBody, "test-caller-key")
 			require.NotContains(t, cb.decoderCallbacks.replyBody, uploadRuntimeToken)
+		})
+	}
+}
+
+func TestBuildWorkerOrdinaryRouting(t *testing.T) {
+	for _, tt := range []struct {
+		name, path, token string
+		port              int
+	}{
+		{name: "ordinary runtime request", path: "/files?path=/tmp/file", port: utils.RuntimePort, token: uploadRuntimeToken},
+		{name: "upload path on application port", path: "/files?build-upload=" + strings.Repeat("a", 64), port: 8080, token: uploadRuntimeToken},
+		{name: "ordinary request with invalid token", path: "/health", port: 8080, token: "invalid"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f, h, cb, route := uploadFilterFixture(t, true)
+			f.config.EnableAuth = true
+			h.pathValue = adapters.CustomPrefix + "/" + route.ID + "/" + strconv.Itoa(tt.port) + tt.path
+			h.SetMethod(http.MethodPost)
+			h.Set(accessTokenHeader, tt.token)
+			status := f.DecodeHeaders(h, false)
+			require.Nil(t, f.upload)
+			if tt.token != uploadRuntimeToken {
+				require.Equal(t, api.LocalReply, status)
+				require.Equal(t, http.StatusUnauthorized, cb.decoderCallbacks.replyStatusCode)
+				require.Empty(t, cb.streamInfo.dynamicMetadata.data)
+				return
+			}
+			require.Equal(t, api.Continue, status)
+			require.Equal(t, http.MethodPost, h.Method())
+			require.Equal(t, tt.path, h.Path())
+			require.Equal(t, route.IP+":"+strconv.Itoa(tt.port), cb.streamInfo.dynamicMetadata.data["envoy.lb.original_dst"]["host"])
 		})
 	}
 }
