@@ -1343,6 +1343,20 @@ func TestValidateObservationParameters(t *testing.T) {
 			expectedWindow: defaultObservationWindowSeconds,
 			expectedInt:    defaultSamplingIntervalSeconds,
 		},
+		{
+			name:           "window equal to interval falls back to defaults",
+			window:         30,
+			interval:       30,
+			expectedWindow: defaultObservationWindowSeconds,
+			expectedInt:    defaultSamplingIntervalSeconds,
+		},
+		{
+			name:           "window one second longer than interval is valid",
+			window:         31,
+			interval:       30,
+			expectedWindow: 31,
+			expectedInt:    30,
+		},
 	}
 
 	for _, tt := range tests {
