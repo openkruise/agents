@@ -871,6 +871,8 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 				}
 			} else {
 				require.NoError(t, err)
+				assert.NoError(t, metrics.LastError,
+					"a successful claim must not carry an error recorded by an earlier attempt")
 				require.NotNil(t, sbx)
 				require.Len(t, metrics.ClaimResults, 1)
 				result := metrics.ClaimResults[0]

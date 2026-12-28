@@ -428,3 +428,24 @@ func TestReserveFailedSandboxFor_JSON(t *testing.T) {
 		})
 	}
 }
+
+// TestClaimMetricsJSONRoundTrip pins that a metrics snapshot persists and reads
+// back. LastError is an error and would marshal as an empty object, which makes
+// the whole snapshot unreadable, so it is excluded from JSON; the timings are
+// what a snapshot needs, and failures reach callers through the returned error.
+func TestClaimMetricsJSONRoundTrip(t *testing.T) {
+	original := claim.Metrics{
+		Retries:   2,
+		WaitReady: time.Second,
+		LastError: errors.New("transient conflict"),
+	}
+	data, err := json.Marshal(original)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "transient conflict")
+
+	var restored claim.Metrics
+	require.NoError(t, json.Unmarshal(data, &restored))
+	require.NoError(t, restored.LastError)
+	require.Equal(t, original.Retries, restored.Retries)
+	require.Equal(t, original.WaitReady, restored.WaitReady)
+}
