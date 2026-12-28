@@ -1268,21 +1268,25 @@ func TestPickAnAvailableSandbox_CandidateCompatibilityUsesCandidateSpec(t *testi
 		}, 200*time.Millisecond, 5*time.Millisecond)
 	}
 
-	t.Run("last candidate already picked uses the pinned fallback", func(t *testing.T) {
+	t.Run("pinned fallback respects create on no stock", func(t *testing.T) {
 		warm := newCandidate("warm", newRevision, "1Gi")
 		cold := newCandidate("cold", newRevision, "1Gi")
 		var picks sync.Map
 		picks.Store(getPickKey(warm), struct{}{})
-		source := Source{
-			Candidates:   []*v1alpha1.Sandbox{warm},
-			NewCandidate: func() *v1alpha1.Sandbox { return cold },
-		}
+		source := Source{NewCandidate: func() *v1alpha1.Sandbox { return cold }}
 		opts := Options{Template: template, CandidateCounts: 1}
 		opts.PrepareSource = func(context.Context) (Source, error) { return source, nil }
-		sbx, lock, err := pickAnAvailableSandbox(t.Context(), opts, &picks, nil)
-		require.NoError(t, err)
-		assert.Equal(t, LockTypeCreate, lock)
-		assert.Same(t, cold, sbx.Sandbox)
+		for _, candidates := range [][]*v1alpha1.Sandbox{nil, {warm}} {
+			source.Candidates = candidates
+			opts.CreateOnNoStock = false
+			_, _, err := pickAnAvailableSandbox(t.Context(), opts, &picks, nil)
+			require.ErrorAs(t, err, new(RetriableError))
+			opts.CreateOnNoStock = true
+			sbx, lock, err := pickAnAvailableSandbox(t.Context(), opts, &picks, nil)
+			require.NoError(t, err)
+			assert.Equal(t, LockTypeCreate, lock)
+			assert.Same(t, cold, sbx.Sandbox)
+		}
 	})
 
 	t.Run("old revision candidate below new template memory stays claimable", func(t *testing.T) {

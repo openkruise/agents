@@ -135,7 +135,7 @@ func (sc *Controller) GetTemplate(r *http.Request) (web.ApiResponse[*models.Temp
 	// Legacy pool names that are not template names keep the existing lookup.
 	if catalogName, tag, apiErr := templateRef(templateID); apiErr == nil {
 		buildNamespace := sc.templateNamespace(user)
-		entry, err := sc.manager.ReadyTemplateHistory(r.Context(), buildNamespace, catalogName, tag)
+		entry, err := sc.manager.ResolveTemplateBuild(r.Context(), buildNamespace, catalogName, tag)
 		if err != nil {
 			if errors.GetErrCode(err) == errors.ErrorUnavailable {
 				return response, &web.ApiError{Code: http.StatusInternalServerError, Message: msgTemplateCacheUnavailable}
@@ -165,14 +165,14 @@ func (sc *Controller) GetTemplate(r *http.Request) (web.ApiResponse[*models.Temp
 }
 
 // V2 queries use the template name alone, without a tag or a :default suffix.
-func (sc *Controller) templateHistory(r *http.Request) (*infra.TemplateEntry, []infra.TemplateBuild, *models.TemplateInfo, *web.ApiError) {
+func (sc *Controller) templateHistory(r *http.Request) (*infra.TemplateEntry, *models.TemplateInfo, *web.ApiError) {
 	user := GetUserFromContext(r.Context())
 	if user == nil {
-		return nil, nil, nil, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
+		return nil, nil, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
 	}
 	name := r.PathValue("templateID")
 	if name == "" || strings.Contains(name, ":") {
-		return nil, nil, nil, badRequest("template ID must not contain a tag")
+		return nil, nil, badRequest("template ID must not contain a tag")
 	}
 	namespace := sc.getNamespaceOfUser(user)
 	if normalized, _, apiErr := templateRef(name); apiErr == nil {
@@ -180,21 +180,21 @@ func (sc *Controller) templateHistory(r *http.Request) (*infra.TemplateEntry, []
 		buildNamespace := sc.templateNamespace(user)
 		entry, err := sc.manager.GetCatalogEntry(r.Context(), namespace, buildNamespace, name)
 		if err != nil {
-			return nil, nil, nil, templateAPIError(r, buildNamespace, name, err)
+			return nil, nil, templateAPIError(r, buildNamespace, name, err)
 		}
 		if entry != nil {
-			return entry, entry.Builds, nil, nil
+			return entry, nil, nil
 		}
 	}
 	legacy, err := sc.manager.GetTemplate(r.Context(), namespace, name)
 	if err != nil {
-		return nil, nil, nil, templateAPIError(r, namespace, name, err)
+		return nil, nil, templateAPIError(r, namespace, name, err)
 	}
-	return nil, nil, legacyTemplateInfo(legacy, true), nil
+	return nil, legacyTemplateInfo(legacy, true), nil
 }
 
 func (sc *Controller) GetTemplateV2(r *http.Request) (web.ApiResponse[models.TemplateV2], *web.ApiError) {
-	entry, _, info, apiErr := sc.templateHistory(r)
+	entry, info, apiErr := sc.templateHistory(r)
 	if apiErr != nil {
 		return web.ApiResponse[models.TemplateV2]{}, apiErr
 	}
@@ -234,9 +234,9 @@ func (sc *Controller) GetTemplateAlias(r *http.Request) (web.ApiResponse[models.
 		alias = name
 		namespace := sc.templateNamespace(user)
 		if templatebuild.ValidID(tag) {
-			var build *infra.TemplateBuild
-			build, err = sc.manager.ResolveTemplateBuild(r.Context(), namespace, name, tag)
-			exists = build != nil
+			var entry *infra.TemplateEntry
+			entry, err = sc.manager.ResolveTemplateBuild(r.Context(), namespace, name, tag)
+			exists = entry != nil
 		} else if tag == "" {
 			exists, err = sc.manager.TemplateExists(r.Context(), namespace, name)
 		} else {
@@ -436,7 +436,7 @@ func parseBuildHistoryFilter(values url.Values) (func(models.TemplateBuildWithTa
 			return nil, badRequest("tags filter accepts at most 100 values")
 		}
 		for index, value := range tags {
-			tag, apiErr := parseTemplateTag(value, false)
+			tag, apiErr := parseTemplateTag(value)
 			if apiErr != nil {
 				return nil, apiErr
 			}
@@ -459,9 +459,13 @@ func (sc *Controller) ListTemplateBuilds(r *http.Request) (web.ApiResponse[[]mod
 	if apiErr != nil {
 		return response, apiErr
 	}
-	_, builds, legacy, apiErr := sc.templateHistory(r)
+	entry, legacy, apiErr := sc.templateHistory(r)
 	if apiErr != nil {
 		return response, apiErr
+	}
+	var builds []infra.TemplateBuild
+	if entry != nil {
+		builds = entry.Builds
 	}
 	// Resolve tag ownership across the entire group before filtering or paging.
 	tagsByBuild := sandboxmanager.EffectiveTemplateTags(builds)

@@ -101,7 +101,8 @@ func TestGetAndResolveTemplateBuild(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				assert.Equal(t, readyBuildID, build.BuildID)
-				assert.Equal(t, &build, resolved)
+				require.NotNil(t, resolved)
+				assert.Equal(t, build, resolved.Build)
 			}
 		})
 	}
@@ -196,6 +197,8 @@ func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	_, err = i.ResolveTemplateBuild(t.Context(), v.Namespace, readyBuildID, "")
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+	_, err = i.ResolveTemplateBuild(t.Context(), v.Namespace, "app", "")
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	_, err = i.resolveBuildRef(t.Context(), v.Namespace, "app")
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
@@ -271,10 +274,11 @@ func TestResolveTemplateBuildByTag(t *testing.T) {
 		createBuildObject(t, c, v)
 	}
 	for _, tag := range []string{"v1", "v2"} {
-		build, err := i.ResolveTemplateBuild(t.Context(), "default", "app", tag)
+		entry, err := i.ResolveTemplateBuild(t.Context(), "default", "app", tag)
 		require.NoError(t, err)
-		require.NotNil(t, build)
-		assert.Equal(t, "b", build.BuildID)
+		require.NotNil(t, entry)
+		assert.Equal(t, "b", entry.Build.BuildID)
+		assert.Len(t, entry.Builds, 1)
 	}
 	_, err := i.ResolveTemplateBuild(t.Context(), "default", "app", "missing")
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
@@ -285,7 +289,9 @@ func TestAssignTemplateBuildTags(t *testing.T) {
 		i, c := NewTestInfra(t)
 		v := tagFixture("app", "a", 100, v1alpha1.SandboxTemplatePhaseReady, `{"v1":"2026-12-08T10:00:00Z"}`)
 		createBuildObject(t, c, v)
-		require.NoError(t, i.AssignTemplateBuildTags(t.Context(), templateBuildFromVersion(t.Context(), v), []string{"v1", "prod"}))
+		id, err := i.AssignTemplateBuildTags(t.Context(), v.Namespace, "app", "v1", []string{"v1", "prod"})
+		require.NoError(t, err)
+		assert.Equal(t, "a", id)
 		updated := &v1alpha1.SandboxTemplate{}
 		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "st-a"}, updated))
 		tags := templateTags(t.Context(), updated)
@@ -309,8 +315,7 @@ func TestAssignTemplateBuildTags(t *testing.T) {
 		createBuildObject(t, c, v)
 		assign := func(name, id string) {
 			t.Helper()
-			build := infra.TemplateBuild{Namespace: v.Namespace, Name: name, BuildID: id}
-			err := i.AssignTemplateBuildTags(t.Context(), build, []string{"v1"})
+			_, err := i.AssignTemplateBuildTags(t.Context(), v.Namespace, name, id, []string{"v1"})
 			assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 		}
 		assign("app", "missing")

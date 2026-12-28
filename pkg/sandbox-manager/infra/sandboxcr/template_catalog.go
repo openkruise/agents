@@ -107,25 +107,14 @@ func (i *Infra) ListTemplateCatalog(ctx context.Context, namespace, name string)
 		index, ok := groups[key]
 		if !ok {
 			groups[key] = len(entries)
-			entries = append(entries, infra.TemplateEntry{
-				Build:       build,
-				LatestBuild: build,
-				CreatedAt:   build.CreatedAt,
-				BuildCount:  1,
-			})
+			entries = append(entries, newCatalogEntry(build))
 			continue
 		}
 		entry := &entries[index]
 		if catalogBuildPreferred(build, entry.Build) {
 			entry.Build = build
 		}
-		if templatebuild.Newer(build.CreatedAt, build.BuildID, entry.LatestBuild.CreatedAt, entry.LatestBuild.BuildID) {
-			entry.LatestBuild = build
-		}
-		if build.CreatedAt.Before(entry.CreatedAt) {
-			entry.CreatedAt = build.CreatedAt
-		}
-		entry.BuildCount++
+		includeBuild(entry, build)
 	}
 	if name != "" && len(entries) == 1 {
 		// The detail response and its history must reflect the same cache read.
@@ -138,6 +127,20 @@ func (i *Infra) ListTemplateCatalog(ctx context.Context, namespace, name string)
 		return entries[a].Build.Namespace < entries[b].Build.Namespace
 	})
 	return entries, nil
+}
+
+func newCatalogEntry(build infra.TemplateBuild) infra.TemplateEntry {
+	return infra.TemplateEntry{Build: build, LatestBuild: build, CreatedAt: build.CreatedAt, BuildCount: 1}
+}
+
+func includeBuild(entry *infra.TemplateEntry, build infra.TemplateBuild) {
+	if templatebuild.Newer(build.CreatedAt, build.BuildID, entry.LatestBuild.CreatedAt, entry.LatestBuild.BuildID) {
+		entry.LatestBuild = build
+	}
+	if build.CreatedAt.Before(entry.CreatedAt) {
+		entry.CreatedAt = build.CreatedAt
+	}
+	entry.BuildCount++
 }
 
 func catalogBuildPreferred(candidate, current infra.TemplateBuild) bool {
@@ -169,25 +172,35 @@ func (i *Infra) getBuildVersion(ctx context.Context, namespace, name, buildID st
 	return version, nil
 }
 
-// ResolveTemplateBuild projects only the selected Version for a detail lookup or tag assignment.
-func (i *Infra) ResolveTemplateBuild(ctx context.Context, namespace, name, tag string) (*infra.TemplateBuild, error) {
-	version, err := i.selectReadyTemplateBuild(ctx, namespace, name, tag)
-	if err != nil || version == nil {
+// ResolveTemplateBuild reuses the selection's cache list for history without
+// projecting every Version on the delivery or tag assignment paths.
+func (i *Infra) ResolveTemplateBuild(ctx context.Context, namespace, name, tag string) (*infra.TemplateEntry, error) {
+	selected, versions, err := i.selectReadyTemplateBuild(ctx, namespace, name, tag)
+	if err != nil || selected == nil {
 		return nil, err
 	}
-	build := templateBuildFromVersion(ctx, version)
-	return &build, nil
+	entry := newCatalogEntry(templateBuildFromVersion(ctx, selected))
+	entry.Builds = make([]infra.TemplateBuild, 1, max(1, len(versions)))
+	entry.Builds[0] = entry.Build
+	for idx := range versions {
+		v := &versions[idx]
+		if v.DeletionTimestamp != nil || v.Name == selected.Name {
+			continue
+		}
+		build := templateBuildFromVersion(ctx, v)
+		includeBuild(&entry, build)
+		entry.Builds = append(entry.Builds, build)
+	}
+	return &entry, nil
 }
 
 func (i *Infra) resolveBuildRef(ctx context.Context, namespace, source string) (*buildRef, error) {
-	// Keep the original source intact for the pool and snapshot lookups on a miss.
-	name, tag, tagged := strings.Cut(source, ":")
-	name = strings.ToLower(strings.TrimSpace(name))
-	tag = strings.ToLower(strings.TrimSpace(tag))
-	if tagged && !templatebuild.ValidTag(tag) {
+	// Non-Build sources retain their original pool or snapshot identifier.
+	name, tag, err := templatebuild.ParseReference(source)
+	if err != nil {
 		return nil, nil
 	}
-	version, err := i.selectReadyTemplateBuild(ctx, namespace, name, tag)
+	version, _, err := i.selectReadyTemplateBuild(ctx, namespace, name, tag)
 	if err != nil || version == nil {
 		return nil, err
 	}
@@ -195,30 +208,31 @@ func (i *Infra) resolveBuildRef(ctx context.Context, namespace, source string) (
 	return &build, nil
 }
 
+// Only a name lookup returns the group alongside the pinned Version.
 // A bare UUID can also name a template. A qualified pin must match its template.
-func (i *Infra) selectReadyTemplateBuild(ctx context.Context, namespace, name, tag string) (*v1alpha1.SandboxTemplate, error) {
+func (i *Infra) selectReadyTemplateBuild(ctx context.Context, namespace, name, tag string) (*v1alpha1.SandboxTemplate, []v1alpha1.SandboxTemplate, error) {
 	if name == "" || i.outsideBuildCache(namespace) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if templatebuild.ValidID(tag) {
 		version, err := i.readyBuildByID(ctx, namespace, tag)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if version == nil || version.Labels[v1alpha1.LabelTemplateName] != name {
-			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build %s", name, tag)
+			return nil, nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build %s", name, tag)
 		}
-		return version, nil
+		return version, nil, nil
 	}
 	if tag == "" && templatebuild.ValidID(name) {
 		version, err := i.readyBuildByID(ctx, namespace, name)
 		if version != nil || err != nil {
-			return version, err
+			return version, nil, err
 		}
 	}
 	versions, err := i.listTemplateBuilds(ctx, namespace, name)
 	if err != nil || len(versions) == 0 {
-		return nil, err
+		return nil, nil, err
 	}
 	var selected *v1alpha1.SandboxTemplate
 	var latest time.Time
@@ -240,22 +254,23 @@ func (i *Infra) selectReadyTemplateBuild(ctx context.Context, namespace, name, t
 	}
 	if selected == nil {
 		if tag != "" {
-			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s tag %s has no Ready build", name, tag)
+			return nil, nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s tag %s has no Ready build", name, tag)
 		}
-		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build", name)
+		return nil, nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build", name)
 	}
 	// Recheck the selected Version before pinning it across delivery retries.
 	build := buildRefFromVersion(selected)
 	version, err := getPinnedReadyVersion(ctx, i.Cache.GetClient(), &build)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if tag != "" {
 		if _, held := templateTags(ctx, version)[tag]; !held {
-			return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s tag %s changed during selection", name, tag)
+			return nil, nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s tag %s changed during selection", name, tag)
 		}
+		return version, nil, nil
 	}
-	return version, nil
+	return version, versions, nil
 }
 
 func (i *Infra) readyBuildByID(ctx context.Context, namespace, id string) (*v1alpha1.SandboxTemplate, error) {
@@ -406,16 +421,20 @@ func validateTemplateBuildCheckpoint(version *v1alpha1.SandboxTemplate, build *b
 }
 
 // Reassigning a tag to a previous holder moves it back to that Build.
-func (i *Infra) AssignTemplateBuildTags(ctx context.Context, build infra.TemplateBuild, tags []string) error {
-	v, err := i.getBuildVersion(ctx, build.Namespace, build.Name, build.BuildID)
+func (i *Infra) AssignTemplateBuildTags(ctx context.Context, namespace, name, targetTag string, tags []string) (string, error) {
+	v, _, err := i.selectReadyTemplateBuild(ctx, namespace, name, targetTag)
 	if err != nil {
-		return err
+		return "", err
 	}
-	changed, err := i.updateBuildTags(ctx, v, tags, nil)
-	if changed {
-		tagChangeLogger(ctx, build.Namespace, build.Name, tags).Info("template tags assigned", "buildID", build.BuildID)
+	if v == nil {
+		return "", managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build", name)
 	}
-	return err
+	if _, err := i.updateBuildTags(ctx, v, tags, nil); err != nil {
+		return "", err
+	}
+	id := buildIDFromVersion(v)
+	tagChangeLogger(ctx, namespace, v.Labels[v1alpha1.LabelTemplateName], tags).Info("template tags assigned", "buildID", id)
+	return id, nil
 }
 
 func tagChangeLogger(ctx context.Context, namespace, name string, tags []string) klog.Logger {

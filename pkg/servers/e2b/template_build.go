@@ -219,22 +219,15 @@ func (sc *Controller) templateNamespace(user *models.CreatedTeamAPIKey) string {
 
 // templateRef normalizes the template name and preserves the optional tag or build ID.
 func templateRef(value string) (name, tag string, apiErr *web.ApiError) {
-	name, tag, hasTag := strings.Cut(value, ":")
-	name = strings.ToLower(strings.TrimSpace(name))
-	if hasTag {
-		tag, apiErr = parseTemplateTag(tag, true)
-		if apiErr != nil {
-			return "", "", apiErr
-		}
+	name, tag, err := templatebuild.ParseReference(value)
+	if err != nil {
+		return "", "", badRequest("%s", err)
 	}
 	if tag == defaultTag {
 		tag = ""
 	}
 	if name == "tags" || name == "aliases" {
 		return "", "", badRequest("template name %q is reserved", name)
-	}
-	if err := templatebuild.ValidateName(name); err != nil {
-		return "", "", badRequest("%s", err)
 	}
 	return name, tag, nil
 }

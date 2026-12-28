@@ -232,14 +232,14 @@ type TemplateBuildProvider interface {
 	CreateTemplateBuild(ctx context.Context, opts CreateTemplateBuildOptions) error
 	GetTemplateBuild(ctx context.Context, opts GetTemplateBuildOptions) (TemplateBuild, error)
 	SubmitTemplateBuild(ctx context.Context, opts SubmitTemplateBuildOptions) error
-	// ResolveTemplateBuild selects a Ready Build by name, tag or exact Build ID.
-	// A missing ID and name return nil. An existing but unavailable selection returns an error.
-	ResolveTemplateBuild(ctx context.Context, namespace, source, tag string) (*TemplateBuild, error)
+	// ResolveTemplateBuild selects the same Ready Build as creation. A name includes
+	// its visible history. Tags and exact IDs return only the selected Build.
+	// A missing group returns nil. An unavailable selection returns an error.
+	ResolveTemplateBuild(ctx context.Context, namespace, name, tag string) (*TemplateEntry, error)
 	// ListTemplateCatalog summarizes visible groups. A named lookup includes its Build history.
 	ListTemplateCatalog(ctx context.Context, namespace, name string) ([]TemplateEntry, error)
-	// AssignTemplateBuildTags refreshes each requested tag's assignment time,
-	// including when the target previously held that tag.
-	AssignTemplateBuildTags(ctx context.Context, build TemplateBuild, tags []string) error
+	// AssignTemplateBuildTags refreshes assignments on the selected Ready Build and returns its ID.
+	AssignTemplateBuildTags(ctx context.Context, namespace, name, targetTag string, tags []string) (string, error)
 	// RemoveTemplateBuildTags deletes the named tags from every non-deleting
 	// Build of the template name.
 	RemoveTemplateBuildTags(ctx context.Context, namespace, name string, tags []string) error

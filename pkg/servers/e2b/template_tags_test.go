@@ -305,6 +305,13 @@ func TestGetTemplateByTag(t *testing.T) {
 	assertTemplateError(t, apiErr, http.StatusBadRequest)
 	assert.Contains(t, apiErr.Message, "tag dev has no Ready build")
 
+	// A second colon belongs to a legacy ID. Do not turn it into a tagged Build.
+	request.TemplateID = "app:v1:default"
+	defer CreateCheckpointAndTemplateInNamespace(t, sc, Namespace, "legacy-v1", request.TemplateID, user.ID.String(), "box", "2026-11-21T00:00:00Z")()
+	_, apiErr = sc.CreateSandbox(NewRequest(t, nil, request, nil, user))
+	require.NotNil(t, apiErr)
+	assert.Contains(t, apiErr.Message, "InplaceUpdate is not supported for clone")
+
 	details, err := sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app: V1 "}, user))
 	require.Nil(t, err)
 	require.Len(t, details.Body.Builds, 1)

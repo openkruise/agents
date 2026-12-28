@@ -42,16 +42,12 @@ const (
 	tagAssignmentsLimitMax          = 100
 )
 
-func normalizeTemplateTag(value string) string {
-	return strings.ToLower(strings.TrimSpace(value))
-}
-
-func parseTemplateTag(value string, allowBuildID bool) (string, *web.ApiError) {
-	tag := normalizeTemplateTag(value)
-	if !templatebuild.ValidTag(tag) {
-		return "", badRequest("template tag must contain only letters, digits, dots, underscores, and hyphens")
+func parseTemplateTag(value string) (string, *web.ApiError) {
+	tag := templatebuild.Normalize(value)
+	if err := templatebuild.ValidateTag(tag); err != nil {
+		return "", badRequest("%s", err)
 	}
-	if !allowBuildID && templatebuild.ValidID(tag) {
+	if templatebuild.ValidID(tag) {
 		return "", badRequest("template tag cannot be a UUID")
 	}
 	return tag, nil
@@ -59,7 +55,7 @@ func parseTemplateTag(value string, allowBuildID bool) (string, *web.ApiError) {
 
 func templateWriteTags(requested []string, removing bool) ([]string, *web.ApiError) {
 	for index, value := range requested {
-		tag, apiErr := parseTemplateTag(value, false)
+		tag, apiErr := parseTemplateTag(value)
 		if apiErr != nil {
 			return nil, apiErr
 		}
@@ -208,11 +204,11 @@ func (sc *Controller) ListTemplateTagGroups(r *http.Request) (web.ApiResponse[mo
 	if apiErr != nil {
 		return response, apiErr
 	}
-	search := normalizeTemplateTag(values.Get("search"))
+	search := templatebuild.Normalize(values.Get("search"))
 	if len(search) > tagGroupsSearchMaxLength {
 		return response, badRequest("search must be at most %d characters", tagGroupsSearchMaxLength)
 	}
-	if search != "" && !templatebuild.ValidTag(search) {
+	if search != "" && templatebuild.ValidateTag(search) != nil {
 		return response, badRequest("search must contain only letters, digits, dots, underscores, and hyphens")
 	}
 	order := cmp.Or(values.Get("sort"), tagGroupsSortLatestDesc)
@@ -280,7 +276,7 @@ func (sc *Controller) TemplateTagExists(r *http.Request) (web.ApiResponse[models
 	if apiErr != nil {
 		return response, apiErr
 	}
-	tag, apiErr := parseTemplateTag(values.Get("tag"), false)
+	tag, apiErr := parseTemplateTag(values.Get("tag"))
 	if apiErr != nil {
 		return response, apiErr
 	}
@@ -311,7 +307,7 @@ func (sc *Controller) ListTemplateTagAssignments(r *http.Request) (web.ApiRespon
 	if apiErr != nil {
 		return response, apiErr
 	}
-	tag, apiErr := parseTemplateTag(r.PathValue("tag"), false)
+	tag, apiErr := parseTemplateTag(r.PathValue("tag"))
 	if apiErr != nil {
 		return response, apiErr
 	}

@@ -40,7 +40,7 @@ type TemplateTagEntry struct {
 }
 
 // TemplateTagAssignment projects one ready tag assignment. The
-// AssignmentID is deterministic for its (Build UID, tag) pair.
+// AssignmentID is deterministic for its (Build ID, tag) pair.
 type TemplateTagAssignment struct {
 	AssignmentID    string
 	BuildID         string
@@ -173,7 +173,7 @@ func (m *SandboxManager) ListTemplateTagAssignments(ctx context.Context, namespa
 
 func tagAssignment(build infra.TemplateBuild, tag string, assignedAt time.Time) TemplateTagAssignment {
 	return TemplateTagAssignment{
-		AssignmentID: uuid.NewSHA1(uuid.NameSpaceDNS, []byte(build.Revision+"\x00"+tag)).String(),
+		AssignmentID: uuid.NewSHA1(uuid.NameSpaceDNS, []byte(build.BuildID+"\x00"+tag)).String(),
 		BuildID:      build.BuildID, AssignedAt: assignedAt,
 		BuildCreatedAt: build.CreatedAt, BuildFinishedAt: build.FinishedAt,
 	}
@@ -190,17 +190,7 @@ func (m *SandboxManager) AssignTemplateTags(ctx context.Context, namespace, name
 	if !ok {
 		return "", managererrors.ErrTemplateBuildUnsupported
 	}
-	build, err := provider.ResolveTemplateBuild(ctx, namespace, name, tag)
-	if err != nil {
-		return "", err
-	}
-	if build == nil {
-		return "", managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build", name)
-	}
-	if err := provider.AssignTemplateBuildTags(ctx, *build, tags); err != nil {
-		return "", err
-	}
-	return build.BuildID, nil
+	return provider.AssignTemplateBuildTags(ctx, namespace, name, tag, tags)
 }
 
 // RemoveTemplateTags deletes the named tags from every non-deleting Build

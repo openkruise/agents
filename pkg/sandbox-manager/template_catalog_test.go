@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -245,10 +246,11 @@ func TestTemplateCatalogSelection(t *testing.T) {
 			assert.Equal(t, entries[0].Build, detail.Build)
 			assert.Equal(t, entries[0].LatestBuild, detail.LatestBuild)
 			if tt.older == ready || (tt.newer == ready && !tt.deleting) {
-				build, err := m.ResolveTemplateBuild(t.Context(), "team-a", "app", "")
+				entry, err := m.ResolveTemplateBuild(t.Context(), "team-a", "app", "")
 				require.NoError(t, err)
-				require.NotNil(t, build)
-				assert.Equal(t, tt.want, build.BuildID)
+				require.NotNil(t, entry)
+				assert.Equal(t, detail.Build, entry.Build)
+				assert.ElementsMatch(t, detail.Builds, entry.Builds)
 			}
 			if tt.differentLimits {
 				require.Len(t, entries[0].Build.Resources, 1)
@@ -307,7 +309,7 @@ func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
 					return err
 				},
 			})
-			build, err := m.ResolveTemplateBuild(t.Context(), winner.Namespace, tt.template, "")
+			entry, err := m.ResolveTemplateBuild(t.Context(), winner.Namespace, tt.template, "")
 			assert.Equal(t, 1, gets)
 			if tt.template == pin {
 				assert.Zero(t, lists)
@@ -316,13 +318,13 @@ func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
 			}
 			if tt.vanished || tt.mutate != nil {
 				assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-				assert.Nil(t, build)
+				assert.Nil(t, entry)
 				return
 			}
 			require.NoError(t, err)
-			require.NotNil(t, build)
-			assert.Equal(t, pin, build.BuildID)
-			assert.Equal(t, string(winner.UID), build.Revision)
+			require.NotNil(t, entry)
+			assert.Equal(t, pin, entry.Build.BuildID)
+			assert.Equal(t, string(winner.UID), entry.Build.Revision)
 		})
 	}
 }
@@ -337,10 +339,10 @@ func TestTemplateCatalogExistenceAndDetails(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, all, 2, "same template name in different namespaces must not merge")
 	// An absent exact ID falls through to the template name.
-	build, err := m.ResolveTemplateBuild(t.Context(), "team-a", name, "")
+	entry, err := m.ResolveTemplateBuild(t.Context(), "team-a", name, "")
 	require.NoError(t, err)
-	require.NotNil(t, build)
-	assert.Equal(t, testutils.TemplateBuildID(0), build.BuildID)
+	require.NotNil(t, entry)
+	assert.Equal(t, testutils.TemplateBuildID(0), entry.Build.BuildID)
 	detail, err := m.GetCatalogEntry(t.Context(), "pools", "team-c", name)
 	require.NoError(t, err)
 	assert.Nil(t, detail)
@@ -467,6 +469,7 @@ func TestManagerTemplateTags(t *testing.T) {
 	require.Len(t, assignments, 2)
 	assert.Equal(t, groups["v1"], assignments)
 	assert.Equal(t, "old", assignments[0].BuildID)
+	assert.Equal(t, uuid.NewSHA1(uuid.NameSpaceDNS, []byte("old\x00v1")).String(), assignments[0].AssignmentID)
 	assert.Equal(t, "first", assignments[1].BuildID)
 	_, err = m.ResolveTemplateBuild(ctx, namespace, name, "pending")
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))

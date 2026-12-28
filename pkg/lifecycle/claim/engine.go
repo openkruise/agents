@@ -673,7 +673,6 @@ func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.M
 	}
 	template := opts.Template
 	log := klog.FromContext(ctx).WithValues("template", template).V(logs.DebugLogLevel)
-	canCreate := source.NewCandidate != nil || opts.CreateOnNoStock
 	create := func(reason string) (*Sandbox, LockType, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, "", err
@@ -685,7 +684,7 @@ func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.M
 		return newSandboxFromSandboxSet(ctx, opts, cache)
 	}
 	if len(source.Candidates) == 0 {
-		if canCreate {
+		if opts.CreateOnNoStock {
 			return create("NoStock")
 		}
 		return nil, "", NoAvailableError(template, "no stock")
@@ -729,7 +728,7 @@ func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.M
 		lock = LockTypeSpeculate
 	}
 	if pickErr != nil {
-		if canCreate {
+		if opts.CreateOnNoStock {
 			return create("NoPickableCandidate")
 		}
 		return nil, "", sel.pickFailureError(log, template, requiredProbeNames, pickErr)

@@ -553,7 +553,7 @@ the name and the tag. It validates the template name as a label value.
    the group. Both are Manager-side annotation patches; neither touches
    the frozen Spec.
 5. Assignment listings are derived, not stored. Each entry carries a
-   deterministic `assignmentId` (a UUID derived from the Version UID and
+   deterministic `assignmentId` (a UUID derived from the Build ID and
    the tag), the Build ID, the assignment time, the Build's creation time,
    and its finish time when known. Only READY holders appear, newest
    first, then by descending assignment ID. Removal leaves no tombstone.
@@ -992,9 +992,10 @@ to restore. Neither identifier is an OCI image.
 
 ### Instance Creation
 
-For creation, E2B strips one trailing `:default` from `templateID` for all
-sources. Manager forwards this single source to the backend. Templates
-and snapshots retain their separate management operations.
+For creation, E2B treats a single `:default` qualifier as an untagged
+source, including for legacy pools and snapshots. Manager forwards one
+source to the backend. Templates and snapshots retain their separate
+management operations.
 
 Sandbox creation and V1 template details share the same Build lookup.
 They consult legacy sources only when no Build or group matches. A group
@@ -1035,7 +1036,9 @@ A Ready instance can serve another Build of the same template and workload
 revision. Infra checks that the pool still owns the instance and references
 the same template. Switching templates stops reuse even if the revision
 matches. Use image digests for immutable content. If no instance is available,
-the same claim cold-starts from the pinned Build without creating a pool.
+the claim cold-starts from the pinned Build by default. With
+`e2b.agents.kruise.io/create-on-no-stock=false`, the claim waits for
+available stock until its deadline.
 
 1. Request-level initialization, environment variables, identity, dynamic
    mounts, resource overrides, and quota/admission stay in their existing

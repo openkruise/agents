@@ -130,10 +130,11 @@ func TemplateFromBuild(build infra.TemplateBuild) infra.TemplateInfo {
 	}
 }
 
-// ResolveTemplateBuild pins a Build or selects the latest Ready Build by creation or tag assignment time.
+// ResolveTemplateBuild selects a Ready Build and returns its visible history.
+// Tagged and pinned references include only the selected Build.
 // Pass an empty tag for the default selection. A nil result without an error
 // lets the caller fall back to a legacy source.
-func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, ref, tag string) (*infra.TemplateBuild, error) {
+func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, ref, tag string) (*infra.TemplateEntry, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return nil, nil
@@ -156,49 +157,20 @@ func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace stri
 
 // GetCatalogEntry returns a template and its visible history from one observation.
 func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, namespace, name string) (*infra.TemplateEntry, error) {
-	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
-	defer cancel()
-	entry, err := m.templateHistory(ctx, namespace, name)
-	if err != nil || entry == nil {
-		return nil, err
-	}
-	if _, err := m.checkTemplateNameConflict(ctx, poolNamespace, name); err != nil {
-		return nil, err
-	}
-	return entry, nil
-}
-
-// ReadyTemplateHistory returns only the selected Build for a tagged or pinned lookup.
-func (m *SandboxManager) ReadyTemplateHistory(ctx context.Context, namespace, name, tag string) (*infra.TemplateEntry, error) {
-	if tag != "" || templatebuild.ValidID(name) {
-		build, err := m.ResolveTemplateBuild(ctx, namespace, name, tag)
-		if err != nil || build == nil {
-			return nil, err
-		}
-		return &infra.TemplateEntry{
-			Build: *build, LatestBuild: *build, CreatedAt: build.CreatedAt,
-			BuildCount: 1, Builds: []infra.TemplateBuild{*build},
-		}, nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
-	defer cancel()
-	entry, err := m.templateHistory(ctx, namespace, name)
-	if entry != nil && !entry.Build.Deliverable {
-		return nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build", name)
-	}
-	return entry, err
-}
-
-func (m *SandboxManager) templateHistory(ctx context.Context, namespace, name string) (*infra.TemplateEntry, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return nil, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
+	defer cancel()
 	if namespace == "" || name == "" {
 		return nil, managererrors.NewError(managererrors.ErrorBadRequest, "template history requires a namespace and name")
 	}
 	entries, err := provider.ListTemplateCatalog(ctx, namespace, name)
 	if err != nil || len(entries) == 0 {
+		return nil, err
+	}
+	if _, err := m.checkTemplateNameConflict(ctx, poolNamespace, name); err != nil {
 		return nil, err
 	}
 	return &entries[0], nil

@@ -36,6 +36,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
 )
 
@@ -124,8 +125,9 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 		return web.ApiResponse[*models.Sandbox]{}, apiErr
 	}
 	source := request.TemplateID
-	if sep := strings.LastIndexByte(source, ':'); sep >= 0 && normalizeTemplateTag(source[sep+1:]) == defaultTag {
-		source = source[:sep]
+	// Keep legacy identifiers intact. Only a single default qualifier is implicit.
+	if base, tag, _ := strings.Cut(source, ":"); templatebuild.Normalize(tag) == defaultTag {
+		source = base
 	}
 	start := time.Now()
 	infraOpts := infra.CreateSandboxOptions{
