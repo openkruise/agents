@@ -92,6 +92,7 @@ const (
 	ExtensionHeaderVolumeAccessMode             = ExtensionHeaderPrefix + "volume-access-mode"
 	ExtensionHeaderVolumeWaitSuccessSeconds     = ExtensionHeaderPrefix + "volume-wait-success-seconds"
 	ExtensionHeaderReservePausedSandboxDuration = ExtensionHeaderPrefix + "reserve-paused-sandbox-duration"
+	ExtensionHeaderPauseStrategy                = ExtensionHeaderPrefix + "pause-strategy"
 )
 
 // StorageClass annotations: the default marker selects the class used when
