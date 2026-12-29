@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
@@ -332,8 +333,11 @@ func catalogBuildUpdatedAt(build infra.TemplateBuild) time.Time {
 }
 
 func templateBuildV2(info *models.TemplateInfo, finishedAt *time.Time) *models.TemplateBuildV2 {
+	// E2B requires a UUID here, while build operations use the original ID.
+	const prefix = "https://github.com/openkruise/agents/e2b/template-build/"
+	buildID := uuid.NewSHA1(uuid.NameSpaceURL, []byte(prefix+info.BuildID))
 	return &models.TemplateBuildV2{
-		BuildID: info.BuildID, Status: info.BuildStatus, EnvdVersion: info.EnvdVersion,
+		BuildID: buildID.String(), Status: info.BuildStatus, EnvdVersion: info.EnvdVersion,
 		CPUCount: info.CPUCount, MemoryMB: info.MemoryMB, DiskSizeMB: info.DiskSizeMB,
 		CreatedAt: info.CreatedAt, UpdatedAt: ptr.Deref(finishedAt, info.UpdatedAt), FinishedAt: finishedAt,
 	}

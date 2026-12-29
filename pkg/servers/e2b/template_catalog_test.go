@@ -341,7 +341,8 @@ func TestTemplateV2DetailAndList(t *testing.T) {
 	require.Nil(t, err)
 	require.Equal(t, "building", detail.Body.BuildStatus)
 	require.NotNil(t, detail.Body.DefaultBuild)
-	assert.Equal(t, older, detail.Body.DefaultBuild.BuildID)
+	buildID := detail.Body.DefaultBuild.BuildID
+	assert.NoError(t, uuid.Validate(buildID))
 	assert.Equal(t, "ready", detail.Body.DefaultBuild.Status)
 	assert.Equal(t, envdVersion, detail.Body.DefaultBuild.EnvdVersion)
 	assert.Equal(t, 2, detail.Body.BuildCount)
@@ -383,6 +384,14 @@ func TestTemplateV2DetailAndList(t *testing.T) {
 		assertTemplateError(t, err, 400)
 	}
 
+	defer CreateSandboxPool(t, sc, "legacy-pool", 1)()
+	legacy, err := sc.GetTemplateV2(req("legacy-pool", nil))
+	require.Nil(t, err)
+	require.NotNil(t, legacy.Body.DefaultBuild)
+	assert.NoError(t, uuid.Validate(legacy.Body.DefaultBuild.BuildID))
+
+	assert.NotEqual(t, legacy.Body.DefaultBuild.BuildID, buildID)
+
 	// A Ready phase with a missing artifact cannot become the default.
 	newCatalogFixture(t, c, ready.Namespace, "app", "st-44444444444444444444", v1alpha1.SandboxTemplatePhaseReady, 500, func(v *v1alpha1.SandboxTemplate) {
 		v.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
@@ -390,7 +399,7 @@ func TestTemplateV2DetailAndList(t *testing.T) {
 	detail, err = sc.GetTemplateV2(req("app", nil))
 	require.Nil(t, err)
 	require.NotNil(t, detail.Body.DefaultBuild)
-	assert.Equal(t, older, detail.Body.DefaultBuild.BuildID)
+	assert.Equal(t, buildID, detail.Body.DefaultBuild.BuildID)
 	require.NoError(t, c.Delete(t.Context(), ready))
 	detail, err = sc.GetTemplateV2(req("app", nil))
 	require.Nil(t, err)
