@@ -442,6 +442,9 @@ func prepareSandboxFromCheckpoint(ctx context.Context, opts createOptions,
 			initRuntimeOpts.StartupPodUID = ""
 		}
 		if sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred {
+			if err := runtime.ValidateStartupData(runtimeconfig.StartupData{EnvVars: initRuntimeOpts.EnvVars, Command: initRuntimeOpts.Command}); err != nil {
+				return nil, nil, fmt.Errorf("invalid Deferred startup data: %w", err)
+			}
 			initRuntimeOpts.StartupAttempt = &runtimeconfig.StartupAttempt{}
 		}
 		sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken] = initRuntimeOpts.AccessToken

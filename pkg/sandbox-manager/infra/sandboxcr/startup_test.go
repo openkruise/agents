@@ -308,6 +308,15 @@ func TestWaitForSandboxReadyDeferredStartup(t *testing.T) {
 			pod.Annotations = map[string]string{inplaceupdate.PodAnnotationInPlaceUpdateStateKey: `{"revision":"app-v2","updateImages":true,"lastContainerStatuses":{"main":{"imageID":"v1-id"}}}`}
 			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", ImageID: "v2-id"}}
 		}},
+		{name: "differently named bound Pod is observed", mutate: func(box *v1alpha1.Sandbox, pod *corev1.Pod) {
+			box.Status.PodInfo.Name = "claimed-gen-1"
+			pod.Name = "claimed-gen-1"
+		}},
+		{name: "differently named bound Pod with wrong owner waits", wantErr: true, mutate: func(box *v1alpha1.Sandbox, pod *corev1.Pod) {
+			box.Status.PodInfo.Name = "claimed-gen-1"
+			pod.Name = "claimed-gen-1"
+			pod.OwnerReferences[0].UID = "other-sandbox"
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			box := &v1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "claimed", Namespace: "default", UID: "sandbox-uid", Generation: 2,
@@ -347,6 +356,7 @@ func TestWaitForSandboxReadyDeferredStartup(t *testing.T) {
 			assert.Nil(t, creation, "native Pod readiness must not record application readiness")
 			assert.Equal(t, int64(2), sbx.Generation)
 			assert.Equal(t, sbx.Generation, sbx.Status.ObservedGeneration)
+			assert.Equal(t, pod.Name, sbx.Status.PodInfo.Name)
 			assert.Equal(t, pod.UID, sbx.Status.PodInfo.PodUID)
 			assert.Equal(t, pod.Status.PodIP, sbx.Status.PodInfo.PodIP)
 			assert.Equal(t, pod.Spec.NodeName, sbx.Status.PodInfo.NodeName)

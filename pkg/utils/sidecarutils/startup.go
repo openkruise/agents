@@ -59,6 +59,7 @@ func ValidateDeferredStartup(mode agentsv1alpha1.StartupMode, runtimes []agentsv
 			errs = append(errs, field.Invalid(fld.Child("template", "spec", "initContainers"), c.Name, "container name is reserved for startup staging"))
 		}
 	}
+	readinessInvalid := false
 	for _, probe := range []struct {
 		name  string
 		value *corev1.Probe
@@ -83,7 +84,14 @@ func ValidateDeferredStartup(mode agentsv1alpha1.StartupMode, runtimes []agentsv
 		}
 		if port.Type != intstr.Int || port.IntVal != utils.RuntimePort {
 			errs = append(errs, field.Invalid(mainPath.Child(probe.name), nil, "Deferred startup requires an exec probe or a probe on the runtime port"))
+			if probe.name == "readinessProbe" {
+				readinessInvalid = true
+			}
 		}
+	}
+	if main.StartupProbe != nil && main.StartupProbe.Exec != nil && main.ReadinessProbe != nil && main.ReadinessProbe.Exec == nil && !readinessInvalid {
+		errs = append(errs, field.Invalid(mainPath.Child("readinessProbe"), nil,
+			"Deferred startup with an exec startupProbe requires an exec readinessProbe or no readinessProbe"))
 	}
 	return errs
 }

@@ -869,6 +869,80 @@ func TestCommonControl_EnsureCheckpointClaim(t *testing.T) {
 	}
 }
 
+func TestEnsureCheckpointClaimRejectsInvalidDeferredStartupData(t *testing.T) {
+	var runtimeCalls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		runtimeCalls++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+
+	start := metav1.Now()
+	replicas := int32(2)
+	claim := &agentsv1alpha1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default", UID: "claim-uid"},
+		Spec: agentsv1alpha1.SandboxClaimSpec{
+			CheckpointName:   "snapshot",
+			Replicas:         &replicas,
+			EnvVars:          map[string]string{"PATH": "/custom"},
+			ClaimTimeout:     &metav1.Duration{Duration: time.Minute},
+			WaitReadyTimeout: &metav1.Duration{Duration: time.Minute},
+		},
+	}
+	status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
+	tpl := &agentsv1alpha1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "baseline", Namespace: claim.Namespace, UID: "template-uid"},
+		Spec: agentsv1alpha1.SandboxTemplateSpec{
+			StartupMode: agentsv1alpha1.StartupModeDeferred,
+			Runtimes:    []agentsv1alpha1.RuntimeConfig{{Name: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime}},
+			Template: &corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{agentsv1alpha1.AnnotationRuntimeURL: server.URL}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}},
+			},
+		},
+	}
+	cp := &agentsv1alpha1.Checkpoint{
+		ObjectMeta: metav1.ObjectMeta{Name: claim.Spec.CheckpointName, Namespace: claim.Namespace},
+		Status: agentsv1alpha1.CheckpointStatus{
+			Phase:               agentsv1alpha1.CheckpointSucceeded,
+			CheckpointId:        "snapshot-id",
+			SandboxTemplateName: tpl.Name,
+			SandboxTemplateUID:  tpl.UID,
+		},
+	}
+	testCache, cli, err := cachetest.NewTestCache(t, cp, tpl)
+	require.NoError(t, err)
+	watchedClient, ok := cli.(client.WithWatch)
+	require.True(t, ok)
+	creates := 0
+	countingClient := interceptor.NewClient(watchedClient, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			creates++
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	recorder := record.NewFakeRecorder(10)
+	control := NewCommonControl(countingClient, recorder, testCache, nil).(*commonControl)
+	t.Cleanup(func() { checkpointClaimCreateExpectations.DeleteExpectations(string(claim.UID)) })
+
+	_, err = control.ensureCheckpointClaim(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
+	require.NoError(t, err)
+	assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+	assert.Zero(t, status.ClaimedReplicas)
+	assert.Contains(t, status.Message, "PATH")
+	assert.Contains(t, status.Message, "reserved")
+	cond := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+	require.NotNil(t, cond)
+	assert.Equal(t, "InvalidClaimSpec", cond.Reason)
+	assert.Contains(t, cond.Message, "PATH")
+	assert.Contains(t, cond.Message, "reserved")
+	assert.Zero(t, creates)
+	assert.Zero(t, runtimeCalls)
+	list := &agentsv1alpha1.SandboxList{}
+	require.NoError(t, cli.List(t.Context(), list, client.InNamespace(claim.Namespace)))
+	assert.Empty(t, list.Items)
+}
+
 func TestCommonControl_CheckpointClaimCreation(t *testing.T) {
 	for _, tt := range []struct {
 		name         string

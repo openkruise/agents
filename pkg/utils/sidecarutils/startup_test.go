@@ -240,6 +240,21 @@ func TestValidateDeferredStartup(t *testing.T) {
 		{name: "runtime TCP probe", change: func(p *corev1.PodTemplateSpec) {
 			p.Spec.Containers[0].LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(49983)}}}
 		}},
+		{name: "exec startupProbe with runtime TCP readinessProbe rejected", wantErr: true, change: func(p *corev1.PodTemplateSpec) {
+			p.Spec.Containers[0].StartupProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}
+			p.Spec.Containers[0].ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(49983)}}}
+		}},
+		{name: "exec startupProbe with runtime HTTP readinessProbe rejected", wantErr: true, change: func(p *corev1.PodTemplateSpec) {
+			p.Spec.Containers[0].StartupProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}
+			p.Spec.Containers[0].ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(49983)}}}
+		}},
+		{name: "exec startupProbe alone allowed for startup fallback", change: func(p *corev1.PodTemplateSpec) {
+			p.Spec.Containers[0].StartupProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}
+		}},
+		{name: "exec startupProbe with exec readinessProbe allowed", change: func(p *corev1.PodTemplateSpec) {
+			p.Spec.Containers[0].StartupProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}
+			p.Spec.Containers[0].ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p := &corev1.PodTemplateSpec{Spec: deferredTestPod().Spec}

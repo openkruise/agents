@@ -430,6 +430,11 @@ func (c *commonControl) buildCheckpointClaimSandbox(ctx context.Context, claim *
 	if hasRuntime && request.SkipInitRuntime {
 		return nil, fmt.Errorf("%w: checkpoint clones with a runtime cannot skip new identity initialization", ErrInvalidClaimSpec)
 	}
+	if spec.StartupMode == agentsv1alpha1.StartupModeDeferred {
+		if err := runtimeclient.ValidateStartupData(runtimeconfig.StartupData{EnvVars: request.EnvVars, Command: request.Command}); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidClaimSpec, err)
+		}
+	}
 	if hasRuntime {
 		init := runtimeconfig.InitRuntimeOptions{EnvVars: request.EnvVars, AccessToken: token}
 		if spec.StartupMode == agentsv1alpha1.StartupModeDeferred {

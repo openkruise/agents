@@ -214,8 +214,9 @@ func observeDeferredStartupPod(ctx context.Context, sbx *Sandbox, expected *v1al
 		return false, fmt.Errorf("sandbox in-place update failed: %s", inplace.Message)
 	}
 
+	podKey := client.ObjectKey{Namespace: fresh.Namespace, Name: v1alpha1.PodNameFor(fresh)}
 	pod := &corev1.Pod{}
-	if err := cache.GetClient().Get(ctx, key, pod); err != nil {
+	if err := cache.GetClient().Get(ctx, podKey, pod); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
 	if !deferredStartupPodReady(fresh, pod, allowUnready) || pod.Labels[v1alpha1.PodLabelTemplateHash] != fresh.Status.UpdateRevision {
@@ -229,7 +230,7 @@ func observeDeferredStartupPod(ctx context.Context, sbx *Sandbox, expected *v1al
 	if err != nil || !completed {
 		return false, err
 	}
-	sbx.Status.PodInfo = v1alpha1.PodInfo{PodUID: pod.UID, PodIP: pod.Status.PodIP, NodeName: pod.Spec.NodeName}
+	sbx.Status.PodInfo = v1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID, PodIP: pod.Status.PodIP, NodeName: pod.Spec.NodeName}
 	sbx.Status.SandboxIp = pod.Status.PodIP
 	sbx.Status.NodeName = pod.Spec.NodeName
 	return true, nil
