@@ -46,6 +46,10 @@ import (
 
 const CommonControlName = "common"
 
+// dockerPullablePrefix is prepended to repo digests in status.ImageID by
+// Docker / cri-dockerd runtimes.
+const dockerPullablePrefix = "docker-pullable://"
+
 // Container waiting reasons defined by kubelet (not exported as public constants in K8s API).
 const (
 	// WaitingReasonPodInitializing indicates init containers are still running.
@@ -395,35 +399,79 @@ func (r *commonControl) resumePod(ctx context.Context, args EnsureFuncArgs) erro
 }
 
 // isContainersConsistent verifies that every init container's image in pod.Spec
-// matches the corresponding image reported in pod.Status. Returns false if any mismatch or
-// missing status is found, indicating the caller should wait for the status to converge.
+// matches the corresponding status reported in pod.Status. Returns false if any
+// mismatch or missing status is found, indicating the caller should wait for
+// the status to converge.
 func isContainersConsistent(ctx context.Context, pod *corev1.Pod, box *agentsv1alpha1.Sandbox) bool {
-	initStatusImages := make(map[string]string, len(pod.Status.InitContainerStatuses))
-	for _, initStatus := range pod.Status.InitContainerStatuses {
-		initStatusImages[initStatus.Name] = initStatus.Image
+	statuses := pod.Status.InitContainerStatuses
+	initStatuses := make(map[string]*corev1.ContainerStatus, len(statuses))
+	for i := range statuses {
+		initStatuses[statuses[i].Name] = &statuses[i]
 	}
+	logger := logf.FromContext(ctx)
 	for _, initContainer := range pod.Spec.InitContainers {
-		statusImage, found := initStatusImages[initContainer.Name]
+		status, found := initStatuses[initContainer.Name]
 		if !found {
-			klog.FromContext(ctx).Info("init container status not found, waiting",
+			logger.Info("init container status not found, waiting",
 				"sandbox", klog.KObj(box),
 				"container", initContainer.Name)
 			return false
 		}
-		if !imageRefsEqual(initContainer.Image, statusImage) {
-			klog.FromContext(ctx).Info("init container image mismatch between spec and status, waiting",
+		if !initContainerImageMatches(initContainer.Image, status.Image, status.ImageID) {
+			logger.Info("init container image mismatch between spec and status, waiting",
 				"sandbox", klog.KObj(box),
 				"container", initContainer.Name,
 				"specImage", initContainer.Image,
-				"statusImage", statusImage)
+				"statusImage", status.Image,
+				"statusImageID", status.ImageID)
 			return false
 		}
 	}
 	return true
 }
 
-// imageRefsEqual compares two image references accounting for registry normalization.
-// Container runtimes may expand short names (e.g. "img:latest" → "docker.io/library/img:latest").
+// initContainerImageMatches reports whether a reported init container status
+// matches specImage.
+//
+// For digest-pinned images (repo@sha256:... or repo:tag@sha256:...), container
+// runtimes may report a config digest or a digest-stripped tag in statusImage
+// while recording a repository digest in statusImageID (optionally prefixed
+// with "docker-pullable://" under cri-dockerd). A matching normalized digest
+// in either statusImage or statusImageID is sufficient; runtimes may report
+// different references for the same local image, so a conflicting reference in
+// the other field does not veto a match.
+//
+// Tag-only spec images are matched only against statusImage and never fall
+// back to statusImageID.
+func initContainerImageMatches(specImage, statusImage, statusImageID string) bool {
+	if imageRefsEqual(specImage, statusImage) {
+		return true
+	}
+	if statusImageID == "" {
+		return false
+	}
+	specRef, err := reference.ParseDockerRef(specImage)
+	if err != nil {
+		return false
+	}
+	if _, ok := specRef.(reference.Digested); !ok {
+		return false
+	}
+	statusID := strings.TrimPrefix(statusImageID, dockerPullablePrefix)
+	statusIDRef, err := reference.ParseDockerRef(statusID)
+	if err != nil {
+		return false
+	}
+	if _, ok := statusIDRef.(reference.Digested); !ok {
+		return false
+	}
+	return specRef.String() == statusIDRef.String()
+}
+
+// imageRefsEqual compares two image references accounting for registry,
+// default-tag, and tag+digest normalization.
+// Container runtimes may expand short names (e.g. "img:latest" -> "docker.io/library/img:latest")
+// or omit the tag when a digest is present.
 func imageRefsEqual(a, b string) bool {
 	if a == b {
 		return true
@@ -432,11 +480,11 @@ func imageRefsEqual(a, b string) bool {
 }
 
 func normalizeImageRef(img string) string {
-	named, err := reference.ParseNormalizedNamed(img)
+	named, err := reference.ParseDockerRef(img)
 	if err != nil {
 		return img
 	}
-	return reference.TagNameOnly(named).String()
+	return named.String()
 }
 
 // EnsureSandboxUpgraded delegates to UpgradeControl which manages the full upgrade

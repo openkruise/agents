@@ -753,12 +753,12 @@ func TestIsActivePodUpdate(t *testing.T) {
 			description: "should return true when init container status count changes",
 		},
 		{
-			name: "InitContainerStatuses - unchanged does not trigger",
+			name: "InitContainerStatuses - imageID changed triggers update",
 			oldPod: &corev1.Pod{
 				Status: corev1.PodStatus{
 					Phase: corev1.PodRunning,
 					InitContainerStatuses: []corev1.ContainerStatus{
-						{Name: "init-a", Image: "busybox:1.0"},
+						{Name: "init-a", Image: "busybox:1.0", ImageID: ""},
 					},
 				},
 			},
@@ -766,7 +766,61 @@ func TestIsActivePodUpdate(t *testing.T) {
 				Status: corev1.PodStatus{
 					Phase: corev1.PodRunning,
 					InitContainerStatuses: []corev1.ContainerStatus{
-						{Name: "init-a", Image: "busybox:1.0"},
+						{
+							Name:    "init-a",
+							Image:   "busybox:1.0",
+							ImageID: "docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+						},
+					},
+				},
+			},
+			expected:    true,
+			description: "should return true when init container status imageID changes",
+		},
+		{
+			name: "InitContainerStatuses - container name changed with empty image triggers update",
+			oldPod: &corev1.Pod{
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					InitContainerStatuses: []corev1.ContainerStatus{
+						{Name: "init-a"},
+					},
+				},
+			},
+			newPod: &corev1.Pod{
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					InitContainerStatuses: []corev1.ContainerStatus{
+						{Name: "init-b"},
+					},
+				},
+			},
+			expected:    true,
+			description: "should return true when init container name changes even with empty image fields",
+		},
+		{
+			name: "InitContainerStatuses - unchanged does not trigger",
+			oldPod: &corev1.Pod{
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					InitContainerStatuses: []corev1.ContainerStatus{
+						{
+							Name:    "init-a",
+							Image:   "busybox:1.0",
+							ImageID: "docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+						},
+					},
+				},
+			},
+			newPod: &corev1.Pod{
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					InitContainerStatuses: []corev1.ContainerStatus{
+						{
+							Name:    "init-a",
+							Image:   "busybox:1.0",
+							ImageID: "docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+						},
 					},
 				},
 			},
@@ -1294,6 +1348,64 @@ func TestIsContainerStatusImageEqual(t *testing.T) {
 			old:      []corev1.ContainerStatus{{Name: "init-a", Image: "busybox:1.0"}},
 			new:      []corev1.ContainerStatus{{Name: "init-b", Image: "busybox:1.0"}},
 			expected: false,
+		},
+		{
+			name:     "same count and empty image fields but different names",
+			old:      []corev1.ContainerStatus{{Name: "init-a"}},
+			new:      []corev1.ContainerStatus{{Name: "init-b"}},
+			expected: false,
+		},
+		{
+			name: "single container - same image but imageID populated",
+			old:  []corev1.ContainerStatus{{Name: "init-a", Image: "busybox:1.0", ImageID: ""}},
+			new: []corev1.ContainerStatus{{
+				Name:    "init-a",
+				Image:   "busybox:1.0",
+				ImageID: "docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			}},
+			expected: false,
+		},
+		{
+			name: "single container - same image but imageID changed",
+			old: []corev1.ContainerStatus{{
+				Name:    "init-a",
+				Image:   "busybox:1.0",
+				ImageID: "docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			}},
+			new: []corev1.ContainerStatus{{
+				Name:    "init-a",
+				Image:   "busybox:1.0",
+				ImageID: "docker.io/library/busybox@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			}},
+			expected: false,
+		},
+		{
+			name: "different order with matching image and imageID - still equal",
+			old: []corev1.ContainerStatus{
+				{
+					Name:    "init-b",
+					Image:   "alpine:3.18",
+					ImageID: "docker.io/library/alpine@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+				},
+				{
+					Name:    "init-a",
+					Image:   "busybox:1.0",
+					ImageID: "docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				},
+			},
+			new: []corev1.ContainerStatus{
+				{
+					Name:    "init-a",
+					Image:   "busybox:1.0",
+					ImageID: "docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				},
+				{
+					Name:    "init-b",
+					Image:   "alpine:3.18",
+					ImageID: "docker.io/library/alpine@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+				},
+			},
+			expected: true,
 		},
 	}
 

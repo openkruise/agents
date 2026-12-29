@@ -201,19 +201,27 @@ func isPodConditionEqual(a, b *corev1.PodCondition) bool {
 	return a.Status == b.Status && a.Reason == b.Reason && a.Message == b.Message
 }
 
-// isContainerStatusImageEqual checks whether the Image field of each
-// init container status is the same between old and new. It matches by
-// container name so that ordering differences are tolerated.
-func isContainerStatusImageEqual(old, new []corev1.ContainerStatus) bool {
-	if len(old) != len(new) {
+// isContainerStatusImageEqual checks whether the Image and ImageID fields of
+// each init container status are the same between oldStatuses and newStatuses.
+// It matches by container name so that ordering differences are tolerated.
+func isContainerStatusImageEqual(oldStatuses, newStatuses []corev1.ContainerStatus) bool {
+	if len(oldStatuses) != len(newStatuses) {
 		return false
 	}
-	oldImages := make(map[string]string, len(old))
-	for _, cs := range old {
-		oldImages[cs.Name] = cs.Image
+	type containerImageStatus struct {
+		image   string
+		imageID string
 	}
-	for _, cs := range new {
-		if oldImages[cs.Name] != cs.Image {
+	oldImages := make(map[string]containerImageStatus, len(oldStatuses))
+	for _, cs := range oldStatuses {
+		oldImages[cs.Name] = containerImageStatus{
+			image:   cs.Image,
+			imageID: cs.ImageID,
+		}
+	}
+	for _, cs := range newStatuses {
+		oldStatus, exists := oldImages[cs.Name]
+		if !exists || oldStatus.image != cs.Image || oldStatus.imageID != cs.ImageID {
 			return false
 		}
 	}
