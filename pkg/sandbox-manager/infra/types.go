@@ -199,6 +199,11 @@ type CreateSandboxOptions struct {
 	MemoryPersistence *bool
 	// Mounts requests volume mounts. Nil means none.
 	Mounts []MountConfig `json:"-"`
+	// UserNamespace is the caller's team namespace, independent of Namespace
+	// (which scopes source lookup and may follow the template or checkpoint).
+	// It scopes caller-owned checks such as volume-mount authorization; an
+	// empty value fails closed for requested or restored mounts.
+	UserNamespace string
 	// CreateTimeout bounds delivery after source resolution.
 	CreateTimeout time.Duration
 	// WaitReadyTimeout bounds the ready wait.

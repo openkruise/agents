@@ -32,22 +32,37 @@ import (
 	"github.com/openkruise/agents/pkg/servers/web"
 )
 
+// volumeNamespaceOfUser resolves the caller's team namespace for volume
+// operations. The cluster-scoped admin team falls back to the system namespace.
+func (sc *Controller) volumeNamespaceOfUser(user *models.CreatedTeamAPIKey) string {
+	namespace := sc.getNamespaceOfUser(user)
+	if namespace == "" {
+		namespace = sc.mgrOpts.SystemNamespace
+	}
+	return namespace
+}
+
+// volumeNamespace resolves the caller's team namespace for volume operations.
+// The cluster-scoped admin team falls back to the system namespace.
+func (sc *Controller) volumeNamespace(r *http.Request) (string, *models.CreatedTeamAPIKey, *web.ApiError) {
+	user := GetUserFromContext(r.Context())
+	if user == nil {
+		return "", nil, &web.ApiError{
+			Code:    http.StatusUnauthorized,
+			Message: "User is empty",
+		}
+	}
+	return sc.volumeNamespaceOfUser(user), user, nil
+}
+
 // CreateVolume creates a new persistent volume for the user.
 func (sc *Controller) CreateVolume(r *http.Request) (web.ApiResponse[*models.Volume], *web.ApiError) {
 	ctx := r.Context()
 	log := klog.FromContext(ctx)
 
-	// Get authenticated user & determine namespace
-	user := GetUserFromContext(ctx)
-	if user == nil {
-		return web.ApiResponse[*models.Volume]{}, &web.ApiError{
-			Code:    http.StatusUnauthorized,
-			Message: "User is empty",
-		}
-	}
-	namespace := sc.getNamespaceOfUser(user)
-	if namespace == "" {
-		namespace = sc.mgrOpts.SystemNamespace
+	namespace, _, apiErr := sc.volumeNamespace(r)
+	if apiErr != nil {
+		return web.ApiResponse[*models.Volume]{}, apiErr
 	}
 
 	// Parse request body and headers
@@ -63,7 +78,6 @@ func (sc *Controller) CreateVolume(r *http.Request) (web.ApiResponse[*models.Vol
 	volumeInfo, err := sc.manager.CreateVolume(ctx, sandboxmanager.CreateVolumeOptions{
 		Namespace: namespace,
 		Name:      req.Name,
-		UserID:    user.ID.String(),
 		ByteSize:  req.Extensions.ByteSize,
 		OpenKruise: sandboxmanager.OpenKruiseCreateVolumeOptions{
 			StorageClass:     req.Extensions.StorageClass,
@@ -87,10 +101,10 @@ func (sc *Controller) CreateVolume(r *http.Request) (web.ApiResponse[*models.Vol
 					Code:    http.StatusBadRequest,
 					Message: domainErr.Message,
 				}
-			case managererrors.ErrorNotAllowed:
+			case managererrors.ErrorConflict:
 				return web.ApiResponse[*models.Volume]{}, &web.ApiError{
-					Code:    http.StatusForbidden,
-					Message: "Permission denied",
+					Code:    http.StatusConflict,
+					Message: domainErr.Message,
 				}
 			}
 		}
@@ -131,19 +145,12 @@ func (sc *Controller) ListVolumes(r *http.Request) (web.ApiResponse[[]*models.Vo
 	ctx := r.Context()
 	log := klog.FromContext(ctx)
 
-	user := GetUserFromContext(ctx)
-	if user == nil {
-		return web.ApiResponse[[]*models.Volume]{}, &web.ApiError{
-			Code:    http.StatusUnauthorized,
-			Message: "User is empty",
-		}
-	}
-	namespace := sc.getNamespaceOfUser(user)
-	if namespace == "" {
-		namespace = sc.mgrOpts.SystemNamespace
+	namespace, user, apiErr := sc.volumeNamespace(r)
+	if apiErr != nil {
+		return web.ApiResponse[[]*models.Volume]{}, apiErr
 	}
 
-	volumes, err := sc.manager.ListVolumes(ctx, namespace, user.ID.String())
+	volumes, err := sc.manager.ListVolumes(ctx, namespace)
 	if err != nil {
 		log.Error(err, "Failed to list volumes", "namespace", namespace, "user", user.ID)
 		return web.ApiResponse[[]*models.Volume]{}, &web.ApiError{
@@ -171,16 +178,9 @@ func (sc *Controller) GetVolume(r *http.Request) (web.ApiResponse[*models.Volume
 	ctx := r.Context()
 	log := klog.FromContext(ctx)
 
-	user := GetUserFromContext(ctx)
-	if user == nil {
-		return web.ApiResponse[*models.Volume]{}, &web.ApiError{
-			Code:    http.StatusUnauthorized,
-			Message: "User is empty",
-		}
-	}
-	namespace := sc.getNamespaceOfUser(user)
-	if namespace == "" {
-		namespace = sc.mgrOpts.SystemNamespace
+	namespace, _, apiErr := sc.volumeNamespace(r)
+	if apiErr != nil {
+		return web.ApiResponse[*models.Volume]{}, apiErr
 	}
 
 	volumeID := r.PathValue("volumeID")
@@ -191,7 +191,7 @@ func (sc *Controller) GetVolume(r *http.Request) (web.ApiResponse[*models.Volume
 		}
 	}
 
-	volumeInfo, err := sc.manager.GetVolume(ctx, namespace, volumeID, user.ID.String())
+	volumeInfo, err := sc.manager.GetVolume(ctx, namespace, volumeID)
 	if err != nil {
 		log.Error(err, "Failed to get volume", "volumeID", volumeID, "namespace", namespace)
 		if managererrors.GetErrCode(err) == managererrors.ErrorNotFound {
@@ -203,14 +203,6 @@ func (sc *Controller) GetVolume(r *http.Request) (web.ApiResponse[*models.Volume
 		return web.ApiResponse[*models.Volume]{}, &web.ApiError{
 			Code:    http.StatusInternalServerError,
 			Message: "Failed to get volume",
-		}
-	}
-	// Infra.GetVolume enforces ownership: a foreign-owned volume yields a nil
-	// result, indistinguishable from missing so callers cannot probe volume IDs.
-	if volumeInfo == nil {
-		return web.ApiResponse[*models.Volume]{}, &web.ApiError{
-			Code:    http.StatusNotFound,
-			Message: "Volume not found",
 		}
 	}
 
@@ -228,16 +220,9 @@ func (sc *Controller) DeleteVolume(r *http.Request) (web.ApiResponse[struct{}], 
 	ctx := r.Context()
 	log := klog.FromContext(ctx)
 
-	user := GetUserFromContext(ctx)
-	if user == nil {
-		return web.ApiResponse[struct{}]{}, &web.ApiError{
-			Code:    http.StatusUnauthorized,
-			Message: "User is empty",
-		}
-	}
-	namespace := sc.getNamespaceOfUser(user)
-	if namespace == "" {
-		namespace = sc.mgrOpts.SystemNamespace
+	namespace, _, apiErr := sc.volumeNamespace(r)
+	if apiErr != nil {
+		return web.ApiResponse[struct{}]{}, apiErr
 	}
 
 	volumeID := r.PathValue("volumeID")
@@ -248,12 +233,9 @@ func (sc *Controller) DeleteVolume(r *http.Request) (web.ApiResponse[struct{}], 
 		}
 	}
 
-	if err := sc.manager.DeleteVolume(ctx, namespace, volumeID, user.ID.String()); err != nil {
+	if err := sc.manager.DeleteVolume(ctx, namespace, volumeID); err != nil {
 		log.Error(err, "Failed to delete volume", "volumeID", volumeID, "namespace", namespace)
-		switch managererrors.GetErrCode(err) {
-		case managererrors.ErrorNotFound, managererrors.ErrorNotAllowed:
-			// Foreign-owned volumes answer like missing ones so deletion
-			// cannot probe other users' volumes.
+		if managererrors.GetErrCode(err) == managererrors.ErrorNotFound {
 			return web.ApiResponse[struct{}]{}, &web.ApiError{
 				Code:    http.StatusNotFound,
 				Message: "Volume not found",

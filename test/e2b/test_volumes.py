@@ -38,8 +38,6 @@ NAMESPACE = "sandbox-system"
 STORAGE_CLASS = "e2e-hostpath"
 DEFAULTS_STORAGE_CLASS = "e2e-hostpath-defaults"
 OWNER_ANNOTATION = "agents.kruise.io/owner"
-# Canonical ID of the bootstrap admin key (pkg/servers/e2b/keys/secret.go).
-ADMIN_KEY_ID = "550e8400-e29b-41d4-a716-446655440000"
 
 HEADER_SIZE = "x-e2b-kruise-volume-size"
 HEADER_STORAGE_CLASS = "x-e2b-kruise-volume-storage-class"
@@ -217,10 +215,11 @@ def test_volume_lifecycle(config, volume_cleanup):
     volume_id = volume["volumeID"]
     assert volume_id, "create response must carry the backing PV name"
 
-    # PVC state: Bound, bound to the returned PV, owned by the admin key ID.
+    # PVC state: Bound, bound to the returned PV. Ownership is the team
+    # namespace; no per-key owner annotation is written.
     pvc = _wait_pvc_bound(name)
     assert pvc["spec"]["volumeName"] == volume_id
-    assert pvc["metadata"]["annotations"][OWNER_ANNOTATION] == ADMIN_KEY_ID
+    assert OWNER_ANNOTATION not in pvc["metadata"].get("annotations", {})
     assert pvc["spec"]["storageClassName"] == STORAGE_CLASS
     assert pvc["spec"]["accessModes"] == ["ReadWriteOnce"]
     assert pvc["spec"]["resources"]["requests"]["storage"] == "1Gi"
@@ -248,10 +247,15 @@ def test_volume_lifecycle(config, volume_cleanup):
     assert resp.status_code == 200, resp.text
     assert {"name": name, "volumeID": volume_id, "token": ""} in resp.json()
 
-    # Re-creating the same name for the same owner is idempotent.
+    # Re-creating the same name with the same specification is idempotent.
     resp = _create_volume(config, name)
     assert resp.status_code == 201, resp.text
     assert resp.json()["volumeID"] == volume_id
+
+    # A differing specification conflicts instead of returning the binding.
+    resp = _create_volume(config, name, size="2Gi")
+    assert resp.status_code == 409, resp.text
+    assert "different size, storage class, or access mode" in resp.json()["message"]
 
     # DELETE removes the PVC, and Delete reclaim removes the PV.
     resp = _delete_volume(config, volume_id)
@@ -412,9 +416,9 @@ def test_volume_not_found_semantics(config):
     assert resp.status_code == 404, resp.text
 
 
-def test_volume_unowned_pvc(config, volume_cleanup):
-    """A pre-existing PVC without an owner annotation is readable by anyone
-    but not deletable through the API (deletion requires an explicit owner)."""
+def test_volume_preexisting_team_pvc(config, volume_cleanup):
+    """A pre-existing standalone bound PVC in the team namespace is a team
+    volume: readable, listed, and deletable without any owner annotation."""
     name = _unique_name()
     volume_cleanup(name)
     manifest = {
@@ -435,20 +439,20 @@ def test_volume_unowned_pvc(config, volume_cleanup):
     assert resp.status_code == 200, resp.text
     assert resp.json() == {"name": name, "volumeID": volume_id, "token": ""}
 
-    # Unowned volumes are not listed: list only returns the caller's volumes.
+    # Team volumes are listed regardless of how the claim was created.
     resp = _list_volumes(config)
     assert resp.status_code == 200
-    assert all(v["name"] != name for v in resp.json())
+    assert {"name": name, "volumeID": volume_id, "token": ""} in resp.json()
 
-    # An unowned claim answers like missing on delete and stays intact; the
-    # kubectl cleanup fixture removes it (Delete reclaim policy drops the PV).
+    # Delete reclaim policy drops the PV together with the claim.
     resp = _delete_volume(config, volume_id)
-    assert resp.status_code == 404, resp.text
-    assert _get_pvc(name) is not None, "denied delete must leave the PVC intact"
+    assert resp.status_code == 204, resp.text
+    _wait_gone(_get_pvc, name)
+    _wait_gone(_get_pv, volume_id)
 
 
-def test_volume_cross_user_isolation(config, volume_cleanup):
-    """A foreign-owned volume is indistinguishable from a missing one (404)."""
+def test_volume_team_sharing_and_cross_team_isolation(config, volume_cleanup):
+    """Same-team keys share volumes; a foreign-team key sees them as missing."""
     name = _unique_name()
     volume_cleanup(name)
     resp = _create_volume(config, name)
@@ -456,38 +460,70 @@ def test_volume_cross_user_isolation(config, volume_cleanup):
     volume_id = resp.json()["volumeID"]
     _wait_pvc_bound(name)
 
-    # Mint a second admin-team key; its user ID differs from the bootstrap key.
-    resp = requests.post(
-        f"{config.api_url}/api-keys",
-        headers={"X-API-KEY": config.api_key, "Content-Type": "application/json"},
-        json={"name": f"e2e-vol-{uuid.uuid4().hex[:8]}"},
-        timeout=30,
-    )
-    assert resp.status_code == 201, resp.text
-    key = resp.json()
-    other_key, key_id = key["key"], key["id"]
-    try:
+    minted_key_ids = []
+
+    def mint_key(team_name=None):
+        body = {"name": f"e2e-vol-{uuid.uuid4().hex[:8]}"}
+        if team_name:
+            body["teamName"] = team_name
+
+        def create():
+            resp = requests.post(
+                f"{config.api_url}/api-keys",
+                headers={"X-API-KEY": config.api_key, "Content-Type": "application/json"},
+                json=body,
+                timeout=30,
+            )
+            # The namespace informer can lag kubectl create; retry until visible.
+            if resp.status_code == 400 and "does not exist" in resp.text:
+                return None
+            assert resp.status_code == 201, resp.text
+            key = resp.json()
+            # Register immediately so a later wait failure still cleans up.
+            minted_key_ids.append(key["id"])
+            return key
+
+        key = _wait_until(create, timeout=120, desc="API key created")
         # Wait until the new key authenticates (key cache propagation).
         _wait_until(
-            lambda: _list_volumes(config, api_key=other_key).status_code == 200,
+            lambda: _list_volumes(config, api_key=key["key"]).status_code == 200,
             timeout=120, desc="new API key accepted",
         )
+        return key["key"], key["id"]
 
-        assert _get_volume(config, volume_id, api_key=other_key).status_code == 404
-        assert _delete_volume(config, volume_id, api_key=other_key).status_code == 404
+    foreign_ns = f"e2e-team-{uuid.uuid4().hex[:8]}"
+    try:
+        # A second admin-team key shares the team's volumes.
+        other_key, _ = mint_key()
+        assert _get_volume(config, volume_id, api_key=other_key).status_code == 200
         resp = _list_volumes(config, api_key=other_key)
         assert resp.status_code == 200
-        assert all(v["volumeID"] != volume_id for v in resp.json())
+        assert any(v["volumeID"] == volume_id for v in resp.json())
 
-        # The owner still sees the volume, and it survived the denied delete.
-        assert _get_volume(config, volume_id).status_code == 200
-        assert _get_pvc(name) is not None
+        # A foreign-team key resolves to its own namespace: the team volume
+        # is indistinguishable from a missing one (404) and stays intact.
+        _kubectl(["create", "namespace", foreign_ns])
+        foreign_key, _ = mint_key(team_name=foreign_ns)
+        assert _get_volume(config, volume_id, api_key=foreign_key).status_code == 404
+        assert _delete_volume(config, volume_id, api_key=foreign_key).status_code == 404
+        resp = _list_volumes(config, api_key=foreign_key)
+        assert resp.status_code == 200
+        assert all(v["volumeID"] != volume_id for v in resp.json())
+        assert _get_pvc(name) is not None, "denied delete must leave the PVC intact"
+
+        # Delete authorization is team-scoped: any same-team key may delete.
+        assert _delete_volume(config, volume_id, api_key=other_key).status_code == 204
+        _wait_gone(_get_pvc, name)
+        _wait_gone(_get_pv, volume_id)
     finally:
-        requests.delete(
-            f"{config.api_url}/api-keys/{key_id}",
-            headers={"X-API-KEY": config.api_key},
-            timeout=30,
-        )
+        for key_id in minted_key_ids:
+            requests.delete(
+                f"{config.api_url}/api-keys/{key_id}",
+                headers={"X-API-KEY": config.api_key},
+                timeout=30,
+            )
+        _kubectl(["delete", "namespace", foreign_ns, "--ignore-not-found",
+                  "--wait=false"], check=False)
 
 
 def test_volume_flag_gating(config):

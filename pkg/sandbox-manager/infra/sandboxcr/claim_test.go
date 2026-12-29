@@ -623,6 +623,7 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 				CreateTimeout: 500 * time.Millisecond,
 				InitRuntime:   &infra.InitRuntimeOptions{},
 				Mounts:        []infra.MountConfig{{VolumeID: "test-volume", MountPath: "/mnt/data"}},
+				UserNamespace: "sandbox-system",
 			},
 			preProcess: createTestMountVolume,
 			preModifier: func(sbx *v1alpha1.Sandbox, infra *Infra) {
