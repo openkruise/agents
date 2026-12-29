@@ -200,12 +200,14 @@ func TestBuildMountOptions(t *testing.T) {
 
 func TestCreateSandboxStorageAuthFailureClassification(t *testing.T) {
 	for _, tt := range []struct {
-		name                                 string
-		hasVolume, skipInit, providerFailure bool
-		wantCode                             int
+		name                                        string
+		clone, hasVolume, skipInit, providerFailure bool
+		wantCode                                    int
 	}{
 		{name: "claim missing volume", wantCode: http.StatusBadRequest},
+		{name: "clone missing volume", clone: true, wantCode: http.StatusBadRequest},
 		{name: "claim provider error", hasVolume: true, providerFailure: true, wantCode: http.StatusInternalServerError},
+		{name: "clone provider error", clone: true, hasVolume: true, providerFailure: true, wantCode: http.StatusInternalServerError},
 		{name: "missing volume before skip init", skipInit: true, wantCode: http.StatusBadRequest},
 		{name: "provider error before skip init", skipInit: true, hasVolume: true, providerFailure: true, wantCode: http.StatusInternalServerError},
 		{name: "resolved mount requires init", skipInit: true, hasVolume: true, wantCode: http.StatusInternalServerError},
@@ -217,7 +219,11 @@ func TestCreateSandboxStorageAuthFailureClassification(t *testing.T) {
 			user := adminTestUser()
 			user.QuotaSpec = quotaSpecForAPIKeyTest(2)
 			const template = "storage-auth-template"
-			defer CreateSandboxPool(t, controller, template, 1)()
+			if tt.clone {
+				defer CreateCheckpointAndTemplateInNamespace(t, controller, Namespace, template, template, user.ID.String(), "source", "2024-07-01T00:00:01Z")()
+			} else {
+				defer CreateSandboxPool(t, controller, template, 1)()
+			}
 			if tt.hasVolume {
 				createTestCSIVolumes(t, controller, "storage-auth-test-pv")
 			}
@@ -231,6 +237,8 @@ func TestCreateSandboxStorageAuthFailureClassification(t *testing.T) {
 				return v1alpha1.AnnotationStorageAuth, secret, errors.New("storage provider unavailable")
 			})
 
+			before := &v1alpha1.SandboxList{}
+			require.NoError(t, fc.List(t.Context(), before))
 			metadata := map[string]string{
 				models.ExtensionKeyClaimWithCSIMount_VolumeName: "storage-auth-test-pv",
 				models.ExtensionKeyClaimWithCSIMount_MountPoint: "/data",
@@ -259,12 +267,12 @@ func TestCreateSandboxStorageAuthFailureClassification(t *testing.T) {
 			assert.Zero(t, quotaManager.acquireCalls.Load())
 			after := &v1alpha1.SandboxList{}
 			require.NoError(t, fc.List(t.Context(), after))
-			require.Len(t, after.Items, 1, "failure must leave the original pool unclaimed")
-			sbx := after.Items[0]
-			assert.Equal(t, v1alpha1.False, sbx.Labels[v1alpha1.LabelSandboxIsClaimed])
-			assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationOwner])
-			assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationLock])
-
+			assert.Len(t, after.Items, len(before.Items), "failure must precede persistence")
+			for _, sbx := range after.Items {
+				assert.Equal(t, v1alpha1.False, sbx.Labels[v1alpha1.LabelSandboxIsClaimed])
+				assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationOwner])
+				assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationLock])
+			}
 		})
 	}
 }

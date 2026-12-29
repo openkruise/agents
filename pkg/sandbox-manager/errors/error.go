@@ -42,6 +42,7 @@ var ErrTemplateBuildUnsupported = NewError(ErrorBadRequest, "template builds are
 
 // Creation errors whose protocol messages differ from the backend diagnostic.
 var (
+	ErrVolumeConfigLookup       = NewError(ErrorInternal, "volume configuration lookup failed")
 	ErrSourceNotFound           = NewError(ErrorNotFound, "sandbox source not found")
 	ErrTemplateLookup           = NewError(ErrorInternal, "template lookup failed")
 	ErrCheckpointLookup         = NewError(ErrorInternal, "checkpoint lookup failed")

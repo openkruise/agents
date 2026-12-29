@@ -35,6 +35,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxroute"
 )
 
 func TestSandboxIssueTrafficAccessToken(t *testing.T) {
@@ -193,6 +194,21 @@ func TestSandboxIssueTrafficAccessTokenRevalidationIsBounded(t *testing.T) {
 		routes := stubRouteReader{sandboxID: {ResourceVersion: sandbox.ResourceVersion, Owner: sandbox.Annotations[v1alpha1.AnnotationOwner]}}
 		return &Sandbox{Sandbox: sandbox, Cache: cached, boundInfra: &Infra{Cache: cached, Routes: routes}}
 	}
+
+	t.Run("another owner's route cannot prolong revalidation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sandbox := newVanishingSandbox(t)
+			sandbox.boundInfra.Routes.(stubRouteReader)[sandbox.GetSandboxID()] = sandboxroute.Route{
+				Namespace: sandbox.Namespace, Owner: "other", ResourceVersion: sandbox.ResourceVersion,
+			}
+			result, err := sandbox.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
+				Namespace: sandbox.Namespace,
+				Validate:  func(infra.Sandbox) error { return nil },
+			})
+			require.ErrorIs(t, err, infra.ErrSandboxNotFound)
+			assert.Empty(t, result)
+		})
+	})
 
 	t.Run("revalidation deadline fails the refresh", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {

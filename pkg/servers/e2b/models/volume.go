@@ -16,11 +16,7 @@ limitations under the License.
 
 package models
 
-import (
-	"time"
-
-	"k8s.io/apimachinery/pkg/api/resource"
-)
+import "time"
 
 // Volume represents an E2B-compatible volume.
 type Volume struct {
@@ -38,7 +34,7 @@ type NewVolumeRequest struct {
 
 // VolumeExtensions holds parsed extension parameters from headers.
 type VolumeExtensions struct {
-	StorageSize      resource.Quantity
+	ByteSize         int64
 	StorageClass     string
 	AccessMode       string
 	WaitBoundSeconds time.Duration

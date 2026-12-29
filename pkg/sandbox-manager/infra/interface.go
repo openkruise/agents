@@ -21,9 +21,6 @@ import (
 	"errors"
 	"time"
 
-	storagev1 "k8s.io/api/storage/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
-
 	"github.com/openkruise/agents/pkg/cache"
 	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandboxroute"
@@ -108,6 +105,7 @@ type HasCheckpointOptions struct {
 type GetSandboxOptions struct {
 	Namespace string
 	SandboxID string
+	User      string // Restrict the final observation to this owner when set.
 }
 
 // IssueTrafficAccessTokenOptions provides the original lookup scope and the
@@ -146,10 +144,15 @@ type DeleteCheckpointOptions struct {
 }
 
 type CreateVolumeOptions struct {
-	Namespace        string
-	Name             string
-	UserID           string
-	StorageSize      resource.Quantity
+	Namespace  string
+	Name       string
+	UserID     string
+	ByteSize   int64 // Zero requests the backend default.
+	OpenKruise OpenKruiseCreateVolumeOptions
+}
+
+// OpenKruiseCreateVolumeOptions carries the storage settings read by sandboxcr.
+type OpenKruiseCreateVolumeOptions struct {
 	StorageClass     string
 	AccessMode       string
 	WaitBoundTimeout time.Duration
@@ -248,6 +251,8 @@ type TemplateBuildProvider interface {
 type Infrastructure interface {
 	Run(ctx context.Context) error // Starts the infrastructure
 	Stop(ctx context.Context)      // Stops the infrastructure
+	// NamespaceExists returns (false, nil) only for a definitive miss.
+	NamespaceExists(ctx context.Context, namespace string) (bool, error)
 	// HasTemplate may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
 	HasTemplate(ctx context.Context, opts HasTemplateOptions) (bool, error)
 	// HasCheckpoint may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
@@ -261,8 +266,8 @@ type Infrastructure interface {
 	SelectSandboxes(ctx context.Context, opts SelectSandboxesOptions) ([]Sandbox, error)
 	// GetSandbox looks up a claimed sandbox. Implementations may poll or fall
 	// back while ctx is live; callers must pass a context with a deadline.
-	// A definitive miss must be reported as ErrSandboxNotFound; any other
-	// failure keeps its own error so callers can tell "absent" from "unknown".
+	// A missing sandbox or one outside the requested scope returns
+	// ErrSandboxNotFound. Preserve other failures, including ID conflicts.
 	GetSandbox(ctx context.Context, opts GetSandboxOptions) (Sandbox, error)
 	ListTemplates(ctx context.Context, namespace string) ([]TemplateInfo, error)
 	// GetTemplate reports ErrorNotFound only when the backend determines the template is absent.
@@ -273,7 +278,7 @@ type Infrastructure interface {
 	CreateSandbox(ctx context.Context, opts CreateSandboxOptions) (Sandbox, error)
 	DeleteCheckpoint(ctx context.Context, opts DeleteCheckpointOptions) error
 	CreateVolume(ctx context.Context, opts CreateVolumeOptions) (*VolumeInfo, error)
-	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]*VolumeInfo, error)
+	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]VolumeInfo, error)
 	// GetVolume resolves a volume by its ID in the given namespace. UserID is
 	// the caller: a volume owned by someone else yields a nil result with no
 	// error and the denial is logged; an unowned volume is accessible to any
@@ -281,10 +286,6 @@ type Infrastructure interface {
 	// namespace) is reported as an ErrorNotFound domain error.
 	GetVolume(ctx context.Context, opts GetVolumeOptions) (*VolumeInfo, error)
 	DeleteVolume(ctx context.Context, opts DeleteVolumeOptions) error
-	// GetStorageClass reads a cluster StorageClass by name through the cache.
-	GetStorageClass(ctx context.Context, name string) (*storagev1.StorageClass, error)
-	// ListStorageClasses lists cluster StorageClasses through the cache.
-	ListStorageClasses(ctx context.Context) (*storagev1.StorageClassList, error)
 }
 
 // Sandbox exposes reads and operations of a bound instance to Manager.
