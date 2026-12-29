@@ -22,10 +22,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
@@ -34,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -593,6 +597,7 @@ func TestReconciler_Reconcile_Timeout(t *testing.T) {
 		},
 	}
 
+	successBefore := successfulClaims(t, claim.Namespace)
 	result, err := reconciler.Reconcile(context.Background(), req)
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
@@ -622,6 +627,10 @@ func TestReconciler_Reconcile_Timeout(t *testing.T) {
 	if result.Requeue || result.RequeueAfter > 0 {
 		t.Errorf("Should not requeue after completion, got %v", result)
 	}
+
+	// Should not be reported as a success
+	assert.Equal(t, successBefore, successfulClaims(t, claim.Namespace))
+	assert.Empty(t, fakeRecorder.Events)
 }
 
 func TestReconciler_GetControl(t *testing.T) {
@@ -757,7 +766,7 @@ func TestReconciler_Reconcile_StaleClaim(t *testing.T) {
 						return nil
 					},
 				}).Build()
-			r := &Reconciler{Client: fakeClient, Scheme: scheme}
+			r := &Reconciler{Client: fakeClient, Scheme: scheme, recorder: record.NewFakeRecorder(10)}
 			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
 
 			result, err := r.Reconcile(ctx, req)
@@ -796,7 +805,110 @@ func TestReconciler_Reconcile_StaleClaim(t *testing.T) {
 	}
 }
 
+func TestReconciler_Reconcile_ReportsSuccessOnce(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		failStatusPatch int
+		deleted         bool
+	}{
+		{name: "claim completes"},
+		{name: "saving the claimed count fails once", failStatusPatch: 1},
+		{name: "saving the completed status fails once", failStatusPatch: 2},
+		{name: "claim is deleted before completion but still cached", deleted: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			sandboxSet := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pool", UID: "pool-uid"}}
+			sandbox := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default", Name: "warm-1", UID: uuid.NewUUID(), CreationTimestamp: metav1.Now(),
+					Labels:          map[string]string{agentsv1alpha1.LabelSandboxTemplate: "pool", agentsv1alpha1.LabelSandboxIsClaimed: "false"},
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sandboxSet, agentsv1alpha1.SandboxSetControllerKind)},
+				},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase:      agentsv1alpha1.SandboxRunning,
+					Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}},
+					PodInfo:    agentsv1alpha1.PodInfo{PodIP: "10.0.0.1"},
+				},
+			}
+			claim := &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "success-once", UID: uuid.NewUUID()},
+				Spec:       agentsv1alpha1.SandboxClaimSpec{TemplateName: "pool", Replicas: int32Ptr(1), SkipInitRuntime: true},
+			}
+			provider, _, err := cachetest.NewTestCache(t, claim, sandboxSet, sandbox)
+			require.NoError(t, err)
+			statusPatches := 0
+			intercepted := cachetest.InterceptClient(provider, interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if _, ok := obj.(*agentsv1alpha1.SandboxClaim); ok {
+						statusPatches++
+						if statusPatches == tt.failStatusPatch {
+							return apierrors.NewInternalError(assert.AnError)
+						}
+						if tt.deleted && statusPatches > 1 {
+							return apierrors.NewNotFound(agentsv1alpha1.GroupVersion.WithResource("sandboxclaims").GroupResource(), claim.Name)
+						}
+					}
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				},
+			})
+			c := intercepted.GetClient()
+			recorder := record.NewFakeRecorder(20)
+			r := &Reconciler{Client: c, Scheme: c.Scheme(), recorder: recorder, controls: core.NewClaimControl(c, recorder, intercepted, nil)}
+			before := successfulClaims(t, claim.Namespace)
+
+			wantFailed, failed := min(tt.failStatusPatch, 1), 0
+			for range 5 {
+				if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}); err != nil {
+					failed++
+				}
+			}
+
+			assert.Equal(t, wantFailed, failed, "failed reconciles")
+			wantReports := 1
+			if tt.deleted {
+				wantReports = 0
+				require.Greater(t, statusPatches, 2, "completion must be tried more than once")
+			} else {
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(claim), claim))
+				require.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, claim.Status.Phase)
+			}
+			assert.Equal(t, float64(wantReports), successfulClaims(t, claim.Namespace)-before)
+			completedEvents := 0
+			for len(recorder.Events) > 0 {
+				if strings.Contains(<-recorder.Events, "ClaimCompleted") {
+					completedEvents++
+				}
+			}
+			assert.Equal(t, wantReports, completedEvents)
+		})
+	}
+}
+
 // Helper functions
+
+// successfulClaims returns sandboxset_claims_total{result="success"} for the namespace.
+func successfulClaims(t *testing.T, namespace string) float64 {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "sandboxset_claims_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, label := range metric.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if labels["namespace"] == namespace && labels["result"] == "success" {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
 func int32Ptr(i int32) *int32 {
 	return &i
 }

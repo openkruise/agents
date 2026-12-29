@@ -40,4 +40,8 @@ const (
 const (
 	// CommonControlName identifies the common control implementation
 	CommonControlName = "common"
+
+	// ReasonAllReplicasClaimed is the Completed condition reason of a claim that got all its replicas,
+	// from a SandboxSet or from a checkpoint.
+	ReasonAllReplicasClaimed = "AllReplicasClaimed"
 )

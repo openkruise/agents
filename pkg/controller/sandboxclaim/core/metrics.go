@@ -85,6 +85,12 @@ func init() {
 	)
 }
 
+// RecordClaimSuccess counts a SandboxClaim that got all its replicas from a SandboxSet.
+// Checkpoint claims are not counted.
+func RecordClaimSuccess(namespace string) {
+	sandboxSetClaimsTotal.WithLabelValues(namespace, "success").Inc()
+}
+
 // recordSandboxClaims records every bound-attempt result using the shared recorder.
 func recordSandboxClaims(results []sandboxmetrics.SandboxClaimResult) {
 	sandboxmetrics.RecordSandboxClaims(results, sandboxClaimTotal, sandboxClaimDuration)

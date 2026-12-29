@@ -134,10 +134,7 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 		log.Info("All replicas claimed",
 			"claimed", currentCount,
 			"desired", desiredReplicas)
-		c.recorder.Event(claim, "Normal", "ClaimCompleted",
-			fmt.Sprintf("Successfully claimed %d/%d sandboxes", currentCount, desiredReplicas))
 		args.NewStatus.Message = fmt.Sprintf("Completed: %d/%d claimed", currentCount, desiredReplicas)
-		sandboxSetClaimsTotal.WithLabelValues(claim.Namespace, "success").Inc()
 		// Requeue immediately to transition to Completed phase
 		return RequeueImmediately(), nil
 	}

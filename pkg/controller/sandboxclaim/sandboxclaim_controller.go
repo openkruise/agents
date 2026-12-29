@@ -161,7 +161,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				logger.Info("SandboxSet not found, marking claim as completed")
 				core.TransitionToCompleted(newStatus, "SandboxSetNotFound",
 					fmt.Sprintf("SandboxSet %s not found", claim.Spec.TemplateName))
-				return ctrl.Result{}, r.updateClaimStatus(ctx, *newStatus, claim)
+				_, err := r.updateClaimStatus(ctx, *newStatus, claim)
+				return ctrl.Result{}, err
 			}
 			return reconcile.Result{}, err
 		}
@@ -177,12 +178,25 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// Calculate status
 	newStatus, shouldRequeue := core.CalculateClaimStatus(args)
 	if shouldRequeue {
-		return reconcile.Result{}, r.updateClaimStatus(ctx, *newStatus, claim)
+		written, err := r.updateClaimStatus(ctx, *newStatus, claim)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		// Report success only once Completed is written, so a failed write or a deleted claim
+		// that is still in the cache is not counted twice.
+		// Successful checkpoint claims complete in EnsureClaimClaiming and do not get here.
+		cond := core.GetClaimCondition(newStatus, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+		if written && cond != nil && cond.Reason == core.ReasonAllReplicasClaimed {
+			r.recorder.Event(claim, "Normal", "ClaimCompleted", newStatus.Message)
+			core.RecordClaimSuccess(claim.Namespace)
+		}
+		return reconcile.Result{}, nil
 	}
 
 	if claim.Spec.CheckpointName != "" && claim.Status.Phase == "" {
 		// Persist the start time first; restarts and external read failures must not reset the clone timeout.
-		return ctrl.Result{Requeue: true}, r.updateClaimStatus(ctx, *newStatus, claim)
+		_, err := r.updateClaimStatus(ctx, *newStatus, claim)
+		return ctrl.Result{Requeue: true}, err
 	}
 
 	// Execute business logic and get requeue strategy
@@ -212,7 +226,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// Update status after successful execution
 	// If update fails, return error to trigger retry (but lose calculated strategy)
-	if err := r.updateClaimStatus(ctx, *newStatus, claim); err != nil {
+	if _, err := r.updateClaimStatus(ctx, *newStatus, claim); err != nil {
 		logger.Error(err, "Failed to update status, will retry")
 		return ctrl.Result{}, err
 	}
@@ -238,11 +252,13 @@ func (r *Reconciler) getControl() core.ClaimControl {
 	return r.controls[core.CommonControlName]
 }
 
-func (r *Reconciler) updateClaimStatus(ctx context.Context, newStatus agentsv1alpha1.SandboxClaimStatus, claim *agentsv1alpha1.SandboxClaim) error {
+// updateClaimStatus reports whether the status was written. It is not written if it is unchanged
+// or if the claim no longer exists.
+func (r *Reconciler) updateClaimStatus(ctx context.Context, newStatus agentsv1alpha1.SandboxClaimStatus, claim *agentsv1alpha1.SandboxClaim) (bool, error) {
 	logger := logf.FromContext(ctx).WithValues("sandboxclaim", klog.KObj(claim))
 
 	if reflect.DeepEqual(claim.Status, newStatus) {
-		return nil
+		return false, nil
 	}
 
 	// Reject stale writes, including writes to a claim recreated under the same name.
@@ -251,7 +267,7 @@ func (r *Reconciler) updateClaimStatus(ctx context.Context, newStatus agentsv1al
 		"status":   newStatus,
 	})
 	if err != nil {
-		return fmt.Errorf("marshal SandboxClaim status patch: %w", err)
+		return false, fmt.Errorf("marshal SandboxClaim status patch: %w", err)
 	}
 	rcvObject := &agentsv1alpha1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -262,17 +278,17 @@ func (r *Reconciler) updateClaimStatus(ctx context.Context, newStatus agentsv1al
 
 	if err := r.Status().Patch(ctx, rcvObject, client.RawPatch(types.MergePatchType, patchStatus)); err != nil {
 		if errors.IsNotFound(err) {
-			return nil
+			return false, nil
 		}
 		logger.Error(err, "update sandboxclaim status failed", "patchStatus", string(patchStatus))
-		return err
+		return false, err
 	}
 
 	// Set expectation for resource version
 	core.ResourceVersionExpectations.Expect(rcvObject)
 
 	logger.Info("update sandboxclaim status success", "status", utils.DumpJson(newStatus))
-	return nil
+	return true, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
