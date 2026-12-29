@@ -33,8 +33,6 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/openkruise/agents/pkg/configreload"
-	"github.com/openkruise/agents/pkg/proxy"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
@@ -511,7 +509,7 @@ func TestSandboxResourceAuthorization(t *testing.T) {
 	assert.Zero(t, quota.releaseCalls.Load())
 
 	// A global route must not turn an out-of-scope cache miss into a timeout.
-	routes := sc.manager.GetInfra().(*sandboxcr.Infra).Routes.(*proxy.Server)
+	routes := getTestInfraRoutes(sc)
 	for _, tc := range []struct {
 		name, namespace, routeOwner string
 		build                       bool

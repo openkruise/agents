@@ -959,6 +959,10 @@ func getTestCache(controller *Controller) infracache.Provider {
 	return controller.manager.GetInfra().GetCache()
 }
 
+func getTestInfraRoutes(controller *Controller) *proxy.Server {
+	return controller.manager.GetInfra().(*sandboxcr.Infra).Routes.(*proxy.Server)
+}
+
 func getTestCRClient(controller *Controller) ctrlclient.Client {
 	return getTestCache(controller).GetClient()
 }
