@@ -27,7 +27,7 @@ import (
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	infraid "github.com/openkruise/agents/pkg/sandbox-manager/infra/id"
+	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
@@ -313,9 +313,9 @@ func (sc *Controller) validateTeamNamespace(ctx context.Context, teamName string
 			),
 		}
 	}
-	exists, err := sc.manager.NamespaceExists(ctx, infraid.OpenKruise, teamName)
+	exists, err := sc.manager.NamespaceExists(ctx, sandboxmanager.InfraOpenKruise, teamName)
 	if err != nil {
-		klog.FromContext(ctx).Error(err, "Failed to validate team namespace", "team", teamName, "infra", infraid.OpenKruise)
+		klog.FromContext(ctx).Error(err, "Failed to validate team namespace", "team", teamName, "infra", sandboxmanager.InfraOpenKruise)
 		return &web.ApiError{
 			Code:    http.StatusInternalServerError,
 			Message: fmt.Sprintf("Failed to validate Kubernetes namespace %q: %v", teamName, err),

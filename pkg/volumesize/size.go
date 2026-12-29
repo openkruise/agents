@@ -53,7 +53,7 @@ func Parse(raw string) (int64, error) {
 		return 0, fmt.Errorf("invalid storage size: must be a positive value")
 	}
 	cmp := q.CmpInt64(math.MaxInt64)
-	if cmp > 0 || (cmp == 0 && q.Format == resource.BinarySI && exceedsBinaryLimit(raw)) {
+	if cmp > 0 || (cmp == 0 && strings.HasSuffix(raw, "i") && exceedsBinaryLimit(raw)) {
 		return 0, fmt.Errorf("invalid storage size %q: exceeds %d bytes", raw, int64(math.MaxInt64))
 	}
 	return q.Value(), nil

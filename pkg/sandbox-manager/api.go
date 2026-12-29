@@ -151,8 +151,8 @@ func (m *SandboxManager) getSandbox(ctx context.Context, user string, expectedSt
 	defer cancel()
 	opts.User = user
 	sbx, err := m.infra.GetSandbox(lookupCtx, opts)
-	// Cache reads can finish late. Apply the deadline before interpreting
-	// either a hit or a miss so a timeout cannot reveal ownership.
+	// A late cache hit must not start token issuance after the lookup deadline.
+	// Treat late misses the same way so a timeout cannot reveal ownership.
 	if lookupErr := lookupCtx.Err(); lookupErr != nil {
 		err = lookupErr
 	}
@@ -264,6 +264,9 @@ func (m *SandboxManager) HasTemplate(ctx context.Context, opts infra.HasTemplate
 func (m *SandboxManager) HasCheckpoint(ctx context.Context, opts infra.HasCheckpointOptions) (bool, error) {
 	return m.infra.HasCheckpoint(ctx, opts)
 }
+
+// InfraOpenKruise identifies the OpenKruise backend for namespace lookups.
+const InfraOpenKruise = infraid.OpenKruise
 
 // NamespaceExists resolves the namespace on the explicitly named Infra.
 func (m *SandboxManager) NamespaceExists(ctx context.Context, backend infraid.ID, namespace string) (bool, error) {
