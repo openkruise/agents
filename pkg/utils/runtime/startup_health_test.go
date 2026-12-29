@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
@@ -156,4 +157,109 @@ func TestWaitForDeferredStartupHealth(t *testing.T) {
 			require.Equal(t, tt.probe && !tt.pass, initRequest.StartupHealthPending)
 		})
 	}
+}
+
+func TestWaitForStartupHealthRejectsReceiptAfterContainerRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	const podUID = "pod-uid"
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "sandbox", UID: "sandbox-id", Generation: 1,
+			Annotations: map[string]string{
+				agentsv1alpha1.AnnotationInitRuntimeRequest: `{"skipInit":true,"startupDelivered":true,"startupPodUID":"pod-uid","startupHealthPending":true}`,
+			},
+		},
+		Spec: agentsv1alpha1.SandboxSpec{StartupMode: agentsv1alpha1.StartupModeDeferred},
+		Status: agentsv1alpha1.SandboxStatus{
+			ObservedGeneration: 1, UpdateRevision: "r1", PodInfo: agentsv1alpha1.PodInfo{PodUID: podUID},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: box.Namespace, Name: box.Name, UID: podUID,
+			Labels:          map[string]string{agentsv1alpha1.PodLabelTemplateHash: "r1"},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.GroupVersion.WithKind("Sandbox"))},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "app",
+			ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{
+				Command: []string{"/bin/bash", utils.RunWithEnvsScript, "--probe", utils.StartupHealthReportArg, "--", "/app-health"},
+			}}},
+		}}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "app", ContainerID: "old-container",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}},
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	var mu sync.Mutex
+	var challenge string
+	var apiClient client.WithWatch
+	var updateError error
+	restarted := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodPost {
+			f, _, err := r.FormFile("file")
+			if err != nil {
+				http.Error(w, "missing challenge", http.StatusBadRequest)
+				return
+			}
+			defer f.Close()
+			data, err := io.ReadAll(f)
+			if err != nil {
+				http.Error(w, "failed read", http.StatusBadRequest)
+				return
+			}
+			challenge = string(data)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// The old container wrote a valid receipt, then restarted. The receipt
+		// remains in emptyDir while the informer has not observed the status event.
+		if !restarted {
+			p := &corev1.Pod{}
+			updateError = apiClient.Get(ctx, client.ObjectKeyFromObject(pod), p)
+			if updateError == nil {
+				p.Status.ContainerStatuses[0].ContainerID = "new-container"
+				updateError = apiClient.Status().Update(ctx, p)
+			}
+			if updateError != nil {
+				http.Error(w, "failed fixture update", http.StatusInternalServerError)
+				return
+			}
+			restarted = true
+		}
+		_, _ = io.WriteString(w, challenge)
+	}))
+	defer server.Close()
+	box.Annotations[agentsv1alpha1.AnnotationRuntimeURL] = server.URL
+	apiClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(box, pod).Build()
+	stale := pod.DeepCopy()
+	cached := interceptor.NewClient(apiClient, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if p, ok := obj.(*corev1.Pod); ok && key == client.ObjectKeyFromObject(stale) {
+			stale.DeepCopyInto(p)
+			return nil
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}})
+	healthErr := WaitForStartupHealth(ctx, box, cached, apiClient)
+	mu.Lock()
+	restartObserved, fixtureErr := restarted, updateError
+	mu.Unlock()
+	require.NoError(t, fixtureErr)
+	require.True(t, restartObserved)
+	current := &agentsv1alpha1.Sandbox{}
+	require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(box), current))
+	req, err := GetInitRuntimeRequest(current)
+	require.NoError(t, err)
+	require.True(t, req.StartupHealthPending, "the old receipt must not clear health on the restarted container")
+	p := &corev1.Pod{}
+	require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(pod), p))
+	require.Equal(t, "new-container", p.Status.ContainerStatuses[0].ContainerID)
+	require.Error(t, healthErr)
 }

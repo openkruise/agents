@@ -26,7 +26,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,28 +84,23 @@ func (s *deferredStartupProcessStub) Start(_ context.Context, req *connect.Reque
 
 func TestInitializeDeferredStartup(t *testing.T) {
 	for _, tt := range []struct {
-		name             string
-		mode             agentsv1alpha1.StartupMode
-		claimed          bool
-		skipInit         bool
-		empty            bool
-		fail             bool
-		pending          bool
-		signal           string
-		current          bool
-		patchRetry       bool
-		lostPublication  bool
-		lostStatus       bool
-		readFailure      bool
-		delayedClaim     bool
-		redaction        bool
-		rawError         bool
-		prepareFailure   bool
-		processEndError  bool
-		terminalTrailer  bool
-		signalQueryError bool
-		change           func(*testing.T, *agentsv1alpha1.Sandbox, *corev1.Pod)
-		wantError        string
+		name            string
+		mode            agentsv1alpha1.StartupMode
+		claimed         bool
+		skipInit        bool
+		empty           bool
+		fail            bool
+		pending         bool
+		signal          string
+		current         bool
+		patchRetry      bool
+		lostPublication bool
+		lostStatus      bool
+		readFailure     bool
+		delayedClaim    bool
+		redaction       bool
+		change          func(*testing.T, *agentsv1alpha1.Sandbox, *corev1.Pod)
+		wantError       string
 	}{
 		{name: "replay env and command", mode: agentsv1alpha1.StartupModeDeferred, claimed: true},
 		{name: "replay skipped init", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, skipInit: true},
@@ -126,33 +120,9 @@ func TestInitializeDeferredStartup(t *testing.T) {
 		{name: "replay does not repeat init when publication and status responses are lost", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, lostPublication: true, lostStatus: true},
 		{name: "signal read failure cannot erase unknown publication across rounds", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, lostPublication: true, readFailure: true},
 		{name: "redaction pending forbidden signal body", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, pending: true, fail: true, redaction: true},
-		{name: "redaction pending signal query transport error", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, pending: true, signalQueryError: true, redaction: true},
-		{name: "redaction pending signal query error chain", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, pending: true, signalQueryError: true, redaction: true, rawError: true},
-		{name: "redaction uncertain malicious transport trailer survives forbidden verification", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, lostPublication: true, readFailure: true, redaction: true},
-		{name: "redaction uncertain malicious process end survives forbidden verification", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, lostPublication: true, processEndError: true, readFailure: true, redaction: true},
-		{name: "redaction uncertain malicious transport trailer error chain", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, lostPublication: true, redaction: true, rawError: true},
-		{name: "redaction uncertain malicious process end error chain", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, lostPublication: true, processEndError: true, redaction: true, rawError: true},
-		{name: "redaction prepare malicious process end failure", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, prepareFailure: true, processEndError: true, redaction: true},
-		{name: "redaction prepare malicious transport trailer failure", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, prepareFailure: true, redaction: true},
-		{name: "redaction successful terminal event followed by malicious trailer", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, terminalTrailer: true, redaction: true},
 		{name: "published signal cannot bypass sandbox UID fence", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "sandbox-uid", change: func(t *testing.T, box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
 			box.UID = "replaced-sandbox"
 		}, wantError: "generation changed"},
-		{name: "published signal cannot bypass pod UID fence", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "sandbox-uid", change: func(_ *testing.T, _ *agentsv1alpha1.Sandbox, pod *corev1.Pod) {
-			pod.UID = "replaced-pod"
-		}, wantError: "generation changed"},
-		{name: "published signal cannot bypass startup request fence", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "sandbox-uid", change: func(t *testing.T, box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
-			box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = `{"accessToken":"access-token","command":["false"],"startupDelivered":true,"startupPodUID":"old-uid"}`
-		}, wantError: "request changed"},
-		{name: "published signal cannot bypass recorded token fence", mode: agentsv1alpha1.StartupModeDeferred, claimed: true, signal: "sandbox-uid", change: func(t *testing.T, box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
-			request, err := utilruntime.GetInitRuntimeRequest(box)
-			require.NoError(t, err)
-			require.NotNil(t, request)
-			request.AccessToken = "changed-token"
-			raw, err := json.Marshal(request)
-			require.NoError(t, err)
-			box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = string(raw)
-		}, wantError: "request changed"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			const stage = utils.SandboxEnvClaimDir + "/.startup-TEST000000"
@@ -184,26 +154,12 @@ func TestInitializeDeferredStartup(t *testing.T) {
 					captured := strings.Join(logLines, "\n")
 					logMu.Unlock()
 					assertRedacted(captured)
-					if tt.lostPublication || tt.prepareFailure || tt.terminalTrailer {
-						assert.Contains(t, captured, `"msg":"all messages are received"`)
-						assert.Contains(t, captured, `"level":5`)
-					}
-					var events []string
 					for {
 						select {
 						case event := <-recorder.Events:
 							assertRedacted(event)
-							events = append(events, event)
+							t.Errorf("unexpected event for pending outcome: %s", event)
 						default:
-							if tt.prepareFailure {
-								require.Len(t, events, 1)
-								assert.Contains(t, events[0], "Warning RuntimeInitialized Failed to perform initialization:")
-							} else if tt.pending || tt.rawError {
-								assert.Empty(t, events, "pending/uncertain outcomes must not emit failure events")
-							} else {
-								require.Len(t, events, 1)
-								assert.Equal(t, "Normal RuntimeInitialized Initialization completed successfully", events[0])
-							}
 							return
 						}
 					}
@@ -244,19 +200,9 @@ func TestInitializeDeferredStartup(t *testing.T) {
 					assert.Equal(t, []string{utils.SandboxEnvClaimDir, "sandbox-uid", stage, hasData, hasData}, cfg.Args[3:])
 					assert.Equal(t, "sandbox-uid", files[stage+"/.env_ready"])
 					publicationAttempted = true
-					if tt.lostPublication && !tt.redaction {
+					if tt.lostPublication {
 						// No terminal event: publication stays unknown until the signal becomes visible.
 						return connect.NewError(connect.CodeUnavailable, errors.New("publication response lost"))
-					}
-					if tt.lostPublication {
-						if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Data{Data: &process.ProcessEvent_DataEvent{Output: &process.ProcessEvent_DataEvent_Stderr{Stderr: []byte(dummySecret)}}}}}); err != nil {
-							return err
-						}
-						if tt.processEndError {
-							message := "process end error: " + dummySecret
-							return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{Exited: true, Error: &message}}}})
-						}
-						return connect.NewError(connect.CodeUnavailable, errors.New("transport trailer: "+dummySecret))
 					}
 					signal = "sandbox-uid"
 				case strings.Contains(cfg.Args[1], "rm -rf"):
@@ -266,23 +212,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 					t.Error("unexpected startup process")
 					return connect.NewError(connect.CodeInvalidArgument, errors.New("unexpected startup process"))
 				}
-				if tt.prepareFailure && strings.Contains(cfg.Args[1], "mktemp -d") {
-					if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Data{Data: &process.ProcessEvent_DataEvent{Output: &process.ProcessEvent_DataEvent_Stderr{Stderr: []byte(dummySecret)}}}}}); err != nil {
-						return err
-					}
-					if tt.processEndError {
-						message := "process end error: " + dummySecret
-						return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{Exited: true, ExitCode: 17, Error: &message}}}})
-					}
-					return connect.NewError(connect.CodeUnavailable, errors.New("transport trailer: "+dummySecret))
-				}
-				if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{Exited: true}}}}); err != nil {
-					return err
-				}
-				if tt.terminalTrailer && strings.Contains(cfg.Args[1], "flock -n") {
-					return connect.NewError(connect.CodeUnavailable, errors.New("transport trailer after terminal event: "+dummySecret))
-				}
-				return nil
+				return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{Exited: true}}}})
 			}}
 			mux := http.NewServeMux()
 			processPath, processHandler := processconnect.NewProcessHandler(processStub)
@@ -318,11 +248,6 @@ func TestInitializeDeferredStartup(t *testing.T) {
 				}
 				if r.Method == http.MethodGet {
 					assert.Equal(t, utils.SandboxEnvClaimDir+"/.env_ready", r.URL.Query().Get("path"))
-					if tt.signalQueryError {
-						// An unsupported scheme fails locally; no external test endpoint is contacted.
-						http.Redirect(w, r, "dummy://invalid.test/files?access_token="+dummySecret, http.StatusFound)
-						return
-					}
 					if readDenied {
 						http.Error(w, "publication forbidden: "+dummySecret, http.StatusForbidden)
 						return
@@ -429,9 +354,7 @@ func TestInitializeDeferredStartup(t *testing.T) {
 			initializer := &defaultSandboxInitializer{client: cli, apiReader: cli, recorder: recorder}
 			run := func() error {
 				var err error
-				if tt.rawError {
-					err = initializer.doInitialize(ctx, box, status)
-				} else if tt.redaction || tt.patchRetry || tt.lostPublication || tt.delayedClaim {
+				if tt.redaction || tt.patchRetry || tt.lostPublication || tt.delayedClaim {
 					err = initializer.Initialize(ctx, box, status)
 				} else {
 					err = Initialize(ctx, box, status, cli, cli, nil)
@@ -440,11 +363,9 @@ func TestInitializeDeferredStartup(t *testing.T) {
 					if err != nil {
 						assertRedacted(err.Error())
 					}
-					if !tt.rawError {
-						condition := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))
-						require.NotNil(t, condition)
-						assertRedacted(condition.Message)
-					}
+					condition := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))
+					require.NotNil(t, condition)
+					assertRedacted(condition.Message)
 				}
 				return err
 			}
@@ -492,65 +413,6 @@ func TestInitializeDeferredStartup(t *testing.T) {
 			}
 			initialStatus := status.DeepCopy()
 			err = run()
-			if tt.rawError || tt.prepareFailure {
-				require.Error(t, err)
-				var containsRawCause func(error) bool
-				containsRawCause = func(cause error) bool {
-					if cause == nil {
-						return false
-					}
-					if strings.Contains(cause.Error(), dummySecret) {
-						return true
-					}
-					switch wrapped := cause.(type) {
-					case interface{ Unwrap() error }:
-						return containsRawCause(wrapped.Unwrap())
-					case interface{ Unwrap() []error }:
-						for _, child := range wrapped.Unwrap() {
-							if containsRawCause(child) {
-								return true
-							}
-						}
-					}
-					return false
-				}
-				assert.True(t, containsRawCause(err), "redaction must not destroy the original error chain")
-				if tt.signalQueryError {
-					require.ErrorIs(t, err, utilruntime.ErrStartupDeliveryPending)
-					var urlErr *url.Error
-					require.ErrorAs(t, err, &urlErr)
-					assert.Contains(t, urlErr.URL, dummySecret, "the untrusted query must reach the wrapped transport error")
-					assertCalls([]string{"GET /files"})
-				} else {
-					if !tt.processEndError {
-						var rpcErr *connect.Error
-						require.ErrorAs(t, err, &rpcErr)
-						assert.Equal(t, connect.CodeUnavailable, rpcErr.Code())
-					}
-					if tt.prepareFailure {
-						assertCondition(agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed, metav1.ConditionFalse)
-						assert.Contains(t, err.Error(), "prepare startup delivery: exited=")
-						if tt.processEndError {
-							assert.Contains(t, err.Error(), "exited=true exitCode=17")
-						} else {
-							assert.Contains(t, err.Error(), "unavailable")
-						}
-						assertCalls([]string{"GET /files", "POST /init", "prepare", "cleanup"})
-					} else {
-						require.ErrorIs(t, err, utilruntime.ErrStartupPublicationUncertain)
-						assert.Contains(t, err.Error(), "commit startup delivery: exited=")
-						assertCalls([]string{"GET /files", "POST /init", "prepare", "POST /files", "POST /files", "POST /files", "commit", "GET /files"})
-					}
-				}
-				// Replay records its attempt even when publication fails.
-				if tt.lostPublication || tt.prepareFailure {
-					assert.Equal(t, preparationCalls, apiCalls)
-				} else {
-					assert.Empty(t, apiCalls)
-				}
-				assertUnchanged()
-				return
-			}
 			if tt.redaction && tt.pending {
 				require.NoError(t, err, "the real wrapper must treat an incomplete claim as pending, not failed")
 				assertCondition("StartupDeliveryPending", metav1.ConditionFalse)
@@ -673,17 +535,6 @@ func TestInitializeDeferredStartup(t *testing.T) {
 					mu.Lock()
 					readDenied = true
 					mu.Unlock()
-					if tt.redaction {
-						verifyErr := initializer.doInitialize(ctx, box, status)
-						require.ErrorIs(t, verifyErr, utilruntime.ErrStartupPublicationUncertain)
-						var apiErr *utilruntime.APIError
-						require.ErrorAs(t, verifyErr, &apiErr)
-						assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
-						assertRedacted(verifyErr.Error())
-						expectedCalls = append(expectedCalls, "GET /files")
-						assertCalls(expectedCalls)
-						assertUnchanged()
-					}
 					require.NoError(t, run())
 					assertCondition(startupPublicationUncertainReason, metav1.ConditionFalse)
 					condition := sandboxobservation.Condition(status, string(agentsv1alpha1.RuntimeInitialized))

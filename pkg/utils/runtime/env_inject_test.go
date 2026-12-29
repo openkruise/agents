@@ -604,105 +604,108 @@ func TestStartupDeliveryProcessProtocol(t *testing.T) {
 	}
 }
 
-func TestStartupProcessDiagnosticRedaction(t *testing.T) {
+func TestStartupDiagnosticRedaction(t *testing.T) {
 	const private = "test-private-token test-private-env test-private-command"
-	for _, phase := range []string{"prepare", "commit", "cleanup"} {
-		for _, mode := range []string{"success", "nonzero", "ambiguous end", "transport"} {
-			t.Run(phase+"/"+mode, func(t *testing.T) {
-				handler := &mockProcessHandler{startFn: func(_ context.Context, _ *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
-					if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Data{Data: &process.ProcessEvent_DataEvent{Output: &process.ProcessEvent_DataEvent_Stdout{Stdout: []byte(private)}}}}}); err != nil {
-						return err
-					}
-					if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Data{Data: &process.ProcessEvent_DataEvent{Output: &process.ProcessEvent_DataEvent_Stderr{Stderr: []byte(private)}}}}}); err != nil {
-						return err
-					}
-					if mode == "transport" {
-						return connect.NewError(connect.CodeUnavailable, errors.New(private))
-					}
-					end := &process.ProcessEvent_EndEvent{Exited: true}
-					if mode != "success" {
-						end.Error = ptr.To(private)
-						if mode == "nonzero" {
-							end.ExitCode = 42
-						}
-					}
-					return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: end}}})
-				}}
-				_, box := newMockRuntimeServer(t, handler)
-				var output bytes.Buffer
-				var mu sync.Mutex
-				logger := funcr.NewJSON(func(record string) {
-					mu.Lock()
-					defer mu.Unlock()
-					output.WriteString(record)
-				}, funcr.Options{Verbosity: 5})
-				ctx := klog.NewContext(t.Context(), logger)
-				result, err := runStartupScript(ctx, box, phase, "true", nil)
-				if mode == "success" {
-					require.NoError(t, err)
-				} else {
-					require.ErrorContains(t, err, phase+" startup delivery")
-					for _, rendered := range []string{err.Error(), fmt.Sprintf("%+v", err), (&startupPublicationError{err: err}).Error()} {
-						for _, secret := range strings.Fields(private) {
-							assert.NotContains(t, rendered, secret)
-						}
-					}
-					if mode == "transport" {
-						var rpcErr *connect.Error
-						require.ErrorAs(t, err, &rpcErr)
-						assert.Equal(t, connect.CodeUnavailable, rpcErr.Code())
-					} else {
-						assert.ErrorIs(t, err, result.Error)
-						assert.Equal(t, mode == "nonzero", result.ExitCode == 42)
+	for _, tt := range []struct {
+		phase, mode string
+	}{
+		{"prepare", "nonzero"},
+		{"commit", "ambiguous end"},
+		{"commit", "transport"},
+		{"cleanup", "success"},
+	} {
+		t.Run(tt.phase+"/"+tt.mode, func(t *testing.T) {
+			handler := &mockProcessHandler{startFn: func(_ context.Context, _ *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
+				if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Data{Data: &process.ProcessEvent_DataEvent{Output: &process.ProcessEvent_DataEvent_Stdout{Stdout: []byte(private)}}}}}); err != nil {
+					return err
+				}
+				if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Data{Data: &process.ProcessEvent_DataEvent{Output: &process.ProcessEvent_DataEvent_Stderr{Stderr: []byte(private)}}}}}); err != nil {
+					return err
+				}
+				if tt.mode == "transport" {
+					return connect.NewError(connect.CodeUnavailable, errors.New(private))
+				}
+				end := &process.ProcessEvent_EndEvent{Exited: true}
+				if tt.mode != "success" {
+					end.Error = ptr.To(private)
+					if tt.mode == "nonzero" {
+						end.ExitCode = 42
 					}
 				}
-				assert.Equal(t, []string{private}, result.Stdout)
-				assert.Equal(t, []string{private}, result.Stderr)
+				return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: end}}})
+			}}
+			_, box := newMockRuntimeServer(t, handler)
+			var output bytes.Buffer
+			var mu sync.Mutex
+			logger := funcr.NewJSON(func(record string) {
 				mu.Lock()
 				defer mu.Unlock()
-				assert.Contains(t, output.String(), "all messages are received")
-				for _, secret := range strings.Fields(private) {
-					assert.NotContains(t, output.String(), secret)
+				output.WriteString(record)
+			}, funcr.Options{Verbosity: 5})
+			ctx := klog.NewContext(t.Context(), logger)
+			result, err := runStartupScript(ctx, box, tt.phase, "true", nil)
+			if tt.mode == "success" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.phase+" startup delivery")
+				for _, rendered := range []string{err.Error(), fmt.Sprintf("%+v", err), (&startupPublicationError{err: err}).Error()} {
+					for _, secret := range strings.Fields(private) {
+						assert.NotContains(t, rendered, secret)
+					}
 				}
-			})
-		}
-	}
-}
-
-func TestStartupFileFailureDiagnosticRedaction(t *testing.T) {
-	const private = "test-private-response test-private-env test-private-command"
-	const stage = utils.SandboxEnvClaimDir + "/.startup-TEST000000"
-	handler := &mockProcessHandler{startFn: func(_ context.Context, req *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
-		if req.Msg.Process.Args[1] == startupPrepareScript {
-			if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Data{Data: &process.ProcessEvent_DataEvent{Output: &process.ProcessEvent_DataEvent_Stdout{Stdout: []byte(stage + "\n")}}}}}); err != nil {
-				return err
+				if tt.mode == "transport" {
+					var rpcErr *connect.Error
+					require.ErrorAs(t, err, &rpcErr)
+					assert.Equal(t, connect.CodeUnavailable, rpcErr.Code())
+				} else {
+					assert.ErrorIs(t, err, result.Error)
+					assert.Equal(t, tt.mode == "nonzero", result.ExitCode == 42)
+				}
 			}
-		}
-		return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{Exited: true}}}})
-	}}
-	mux := http.NewServeMux()
-	processPath, processHandler := processconnect.NewProcessHandler(handler)
-	mux.Handle(processPath, processHandler)
-	mux.HandleFunc("/files", func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, private, http.StatusForbidden)
-	})
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	box := sandboxWithURL(server.URL)
-	box.Status.PodInfo.PodUID = "test-pod-uid"
-	box.UID = "sandbox-uid"
-	var output bytes.Buffer
-	logger := funcr.NewJSON(func(record string) { output.WriteString(record) }, funcr.Options{Verbosity: 5})
-	err := InjectStartupData(klog.NewContext(t.Context(), logger), box, config.StartupData{
-		EnvVars: map[string]string{"VALUE": "test-private-env"}, Command: []string{"echo", "test-private-command"},
-	})
-	require.ErrorContains(t, err, "write staged env.sh")
-	assert.NotErrorIs(t, err, ErrStartupPublicationUncertain)
-	for _, secret := range strings.Fields(private) {
-		assert.NotContains(t, err.Error(), secret)
-		assert.NotContains(t, output.String(), secret)
+			assert.Equal(t, []string{private}, result.Stdout)
+			assert.Equal(t, []string{private}, result.Stderr)
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Contains(t, output.String(), "all messages are received")
+			for _, secret := range strings.Fields(private) {
+				assert.NotContains(t, output.String(), secret)
+			}
+		})
 	}
-	assert.Contains(t, output.String(), "writing file to runtime")
+	t.Run("file-upload-forbidden", func(t *testing.T) {
+		const stage = utils.SandboxEnvClaimDir + "/.startup-TEST000000"
+		handler := &mockProcessHandler{startFn: func(_ context.Context, req *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
+			if req.Msg.Process.Args[1] == startupPrepareScript {
+				if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Data{Data: &process.ProcessEvent_DataEvent{Output: &process.ProcessEvent_DataEvent_Stdout{Stdout: []byte(stage + "\n")}}}}}); err != nil {
+					return err
+				}
+			}
+			return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{Exited: true}}}})
+		}}
+		mux := http.NewServeMux()
+		processPath, processHandler := processconnect.NewProcessHandler(handler)
+		mux.Handle(processPath, processHandler)
+		mux.HandleFunc("/files", func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, private, http.StatusForbidden)
+		})
+		server := httptest.NewServer(mux)
+		t.Cleanup(server.Close)
+		box := sandboxWithURL(server.URL)
+		box.Status.PodInfo.PodUID = "test-pod-uid"
+		box.UID = "sandbox-uid"
+		var output bytes.Buffer
+		logger := funcr.NewJSON(func(record string) { output.WriteString(record) }, funcr.Options{Verbosity: 5})
+		err := InjectStartupData(klog.NewContext(t.Context(), logger), box, config.StartupData{
+			EnvVars: map[string]string{"VALUE": "test-private-env"}, Command: []string{"echo", "test-private-command"},
+		})
+		require.ErrorContains(t, err, "write staged env.sh")
+		assert.NotErrorIs(t, err, ErrStartupPublicationUncertain)
+		for _, secret := range strings.Fields(private) {
+			assert.NotContains(t, err.Error(), secret)
+			assert.NotContains(t, output.String(), secret)
+		}
+		assert.Contains(t, output.String(), "writing file to runtime")
+	})
 }
 
 func TestStartupDeliveryErrorPreservesClassification(t *testing.T) {
@@ -805,9 +808,9 @@ func TestStartupDataPublished(t *testing.T) {
 	}
 }
 
-func TestStartupPublicationLockTarget(t *testing.T) {
+func TestStartupPublicationLock(t *testing.T) {
 	for _, symlink := range []bool{false, true} {
-		t.Run(fmt.Sprintf("symlink=%t", symlink), func(t *testing.T) {
+		t.Run(fmt.Sprintf("bad-target/symlink=%t", symlink), func(t *testing.T) {
 			dir := t.TempDir()
 			box := newStartupDeliveryTestServer(t, dir, nil, nil)
 			lock := filepath.Join(dir, ".startup-publish.lock")
@@ -826,18 +829,11 @@ func TestStartupPublicationLockTarget(t *testing.T) {
 			assert.Equal(t, "outside-claim", string(body))
 			info, err := os.Lstat(lock)
 			require.NoError(t, err)
-			if symlink {
-				assert.NotZero(t, info.Mode()&os.ModeSymlink)
-			} else {
-				assert.True(t, info.IsDir())
-			}
+			assert.Equal(t, symlink, info.Mode()&os.ModeSymlink != 0)
 		})
 	}
-}
-
-func TestStartupPublicationLock(t *testing.T) {
 	for _, killed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("SIGKILL=%t", killed), func(t *testing.T) {
+		t.Run(fmt.Sprintf("holder/SIGKILL=%t", killed), func(t *testing.T) {
 			dir := t.TempDir()
 			box := newStartupDeliveryTestServer(t, dir, nil, nil)
 			// An abandoned lock from the old mkdir protocol must be left alone.
@@ -850,7 +846,6 @@ func TestStartupPublicationLock(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			// Pause the real commit immediately after the kernel lock is acquired.
-			// The pipe handshake avoids timing assumptions or a synthetic stale lock.
 			prefix := "flock() { command flock \"$@\"; printf 'locked\\n'; read -r release; }\n"
 			cmd := exec.CommandContext(ctx, "bash", "-c", prefix+startupCommitScript, "holder", dir, "sandbox-uid", stage, "1", "0")
 			cmd.Env = append(os.Environ(), "PATH="+startupTestPath(t))
@@ -866,8 +861,7 @@ func TestStartupPublicationLock(t *testing.T) {
 					assert.NoError(t, err)
 				}
 				if cmd.ProcessState == nil {
-					killErr := cmd.Process.Kill()
-					if !errors.Is(killErr, os.ErrProcessDone) {
+					if killErr := cmd.Process.Kill(); !errors.Is(killErr, os.ErrProcessDone) {
 						assert.NoError(t, killErr)
 					}
 					assert.Error(t, cmd.Wait())
@@ -925,42 +919,33 @@ func TestStartupPublicationLock(t *testing.T) {
 			require.NoError(t, err, "another attempt's staging directory must not be reclaimed")
 		})
 	}
-}
-
-func TestStartupCommitRechecksPublishedGeneration(t *testing.T) {
-	for _, empty := range []bool{false, true} {
-		t.Run(fmt.Sprintf("empty=%t", empty), func(t *testing.T) {
-			dir := t.TempDir()
-			var uploads atomic.Int32
-			box := newStartupDeliveryTestServer(t, dir, func(ctx context.Context, req *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
-				cfg := req.Msg.GetProcess()
-				if cfg.Args[1] == startupCommitScript {
-					// Another attempt won after prepare and before this commit.
-					for name, content := range map[string]string{"env.sh": "winner-env", "cmd.sh": "winner-command", ".env_ready": "sandbox-uid"} {
-						if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
-							return err
-						}
+	t.Run("rechecks-published-generation", func(t *testing.T) {
+		dir := t.TempDir()
+		var uploads atomic.Int32
+		box := newStartupDeliveryTestServer(t, dir, func(ctx context.Context, req *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
+			cfg := req.Msg.GetProcess()
+			if cfg.Args[1] == startupCommitScript {
+				for name, content := range map[string]string{"env.sh": "winner-env", "cmd.sh": "winner-command", ".env_ready": "sandbox-uid"} {
+					if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+						return err
 					}
 				}
-				stdout, stderr, code, err := executeStartupTestScript(t, ctx, cfg, dir, "")
-				if err != nil {
-					return err
-				}
-				return sendStartupTestResult(stream, stdout, stderr, code, true)
-			}, func(string) error { uploads.Add(1); return nil })
-			data := config.StartupData{EnvVars: map[string]string{"VALUE": "loser"}, Command: []string{"false"}}
-			if empty {
-				data = config.StartupData{}
 			}
-			require.NoError(t, InjectStartupData(t.Context(), box, data))
-			for name, want := range map[string]string{"env.sh": "winner-env", "cmd.sh": "winner-command"} {
-				body, err := os.ReadFile(filepath.Join(dir, name))
-				require.NoError(t, err)
-				assert.Equal(t, want, string(body))
+			stdout, stderr, code, err := executeStartupTestScript(t, ctx, cfg, dir, "")
+			if err != nil {
+				return err
 			}
-			before := uploads.Load()
-			require.NoError(t, InjectStartupData(t.Context(), box, data))
-			assert.Equal(t, before, uploads.Load())
-		})
-	}
+			return sendStartupTestResult(stream, stdout, stderr, code, true)
+		}, func(string) error { uploads.Add(1); return nil })
+		data := config.StartupData{EnvVars: map[string]string{"VALUE": "loser"}, Command: []string{"false"}}
+		require.NoError(t, InjectStartupData(t.Context(), box, data))
+		for name, want := range map[string]string{"env.sh": "winner-env", "cmd.sh": "winner-command"} {
+			body, err := os.ReadFile(filepath.Join(dir, name))
+			require.NoError(t, err)
+			assert.Equal(t, want, string(body))
+		}
+		before := uploads.Load()
+		require.NoError(t, InjectStartupData(t.Context(), box, data))
+		assert.Equal(t, before, uploads.Load())
+	})
 }

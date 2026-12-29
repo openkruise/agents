@@ -215,3 +215,44 @@ func TestRecordStartupDelivered(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordStartupDeliveredRejectsLateRevision(t *testing.T) {
+	ctx := t.Context()
+	const podUID = "pod-uid"
+	old := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "sandbox", UID: "sandbox-id", Generation: 1,
+			Annotations: map[string]string{
+				agentsv1alpha1.AnnotationInitRuntimeRequest: `{"skipInit":true,"startupAttempt":{"podUID":"pod-uid","revision":"r1","prepared":true}}`,
+			},
+		},
+		Spec: agentsv1alpha1.SandboxSpec{StartupMode: agentsv1alpha1.StartupModeDeferred},
+		Status: agentsv1alpha1.SandboxStatus{
+			ObservedGeneration: 1, UpdateRevision: "r1", PodInfo: agentsv1alpha1.PodInfo{PodUID: podUID},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: old.Namespace, Name: old.Name, UID: podUID,
+			Labels:          map[string]string{agentsv1alpha1.PodLabelTemplateHash: "r2"},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(old, agentsv1alpha1.GroupVersion.WithKind("Sandbox"))},
+		},
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	// The same Pod has reached r2 after r1's preparation, before the r1 publisher records completion.
+	current := old.DeepCopy()
+	current.Generation = 2
+	current.Status.ObservedGeneration = 2
+	current.Status.UpdateRevision = "r2"
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(current, pod).Build()
+	require.Error(t, RecordStartupDelivered(ctx, old, cli), "late publication for r1 must not record delivery at r2")
+	require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(old), current))
+	req, err := GetInitRuntimeRequest(current)
+	require.NoError(t, err)
+	require.Equal(t, "r2", current.Status.UpdateRevision)
+	require.False(t, req.StartupDelivered)
+	require.NotNil(t, req.StartupAttempt)
+	require.Equal(t, "r1", req.StartupAttempt.Revision)
+}

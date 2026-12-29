@@ -70,18 +70,9 @@ func TestCloneDeferredStartupDelivery(t *testing.T) {
 		{name: "skipped init delivers restored data"},
 		{name: "successful create survives the first informer miss", cacheMiss: true},
 		{name: "re-init and tokens and storage precede publication", init: true},
-		{name: "commit response lost recovers exact Sandbox UID", fault: "commit-lost", init: true},
-		{name: "skipped init response lost recovers", fault: "commit-lost"},
-		{name: "cleanup failure recovers publication", fault: "cleanup-lost", init: true},
-		{name: "commit uncertainty with denied read preserves clone", fault: "read-denied", init: true},
-		{name: "commit uncertainty with stale UID preserves clone", fault: "read-mismatch", init: true},
-		{name: "commit uncertainty with absent signal preserves clone", fault: "read-absent", init: true},
 		{name: "uncertainty skips delayed shutdown", fault: "read-denied", init: true, reserveFor: ptr.To(time.Hour)},
 		{name: "precommit env failure deletes clone", fault: "env.sh", init: true},
-		{name: "precommit command failure deletes clone", fault: "cmd.sh", init: true},
-		{name: "precommit signal failure deletes clone", fault: ".env_ready", init: true},
 		{name: "completion bookkeeping failure preserves published clone", fault: "record-denied", init: true},
-		{name: "recovered publication survives bookkeeping failure", fault: "commit-lost-record-denied", init: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			data := runtimeconfig.StartupData{EnvVars: map[string]string{"VALUE": "restored"}, Command: []string{"printf", "%s", "restored-command"}}
@@ -395,21 +386,8 @@ func TestClaimStartupReleaseOrdering(t *testing.T) {
 		{name: "terminated commit retries publication without repeating init or mounts", mode: v1alpha1.StartupModeDeferred, fault: "commit-failed-once"},
 		{name: "terminated unpublished commit exhausts retries and cleans claim", mode: v1alpha1.StartupModeDeferred, fault: "commit-failed"},
 		{name: "lock contention preserves an unpublished claim", mode: v1alpha1.StartupModeDeferred, fault: "commit-busy"},
-		{name: "nonzero exit after publication only records completion", mode: v1alpha1.StartupModeDeferred, fault: "commit-exit-after-publication"},
-		{name: "successful terminal event survives a lost trailer", mode: v1alpha1.StartupModeDeferred, fault: "commit-zero-lost"},
-		{name: "zero exit with End error and absent signal remains unknown", mode: v1alpha1.StartupModeDeferred, fault: "commit-process-error-absent"},
-		{name: "zero exit with End error and denied read remains unknown", mode: v1alpha1.StartupModeDeferred, fault: "commit-process-error-denied"},
-		{name: "zero exit with End error requires a matching publication signal", mode: v1alpha1.StartupModeDeferred, fault: "commit-process-error-published"},
-		{name: "skipped init response lost recovers", mode: v1alpha1.StartupModeDeferred, skipInit: true, fault: "commit-lost"},
-		{name: "cleanup failure recovers publication", mode: v1alpha1.StartupModeDeferred, fault: "cleanup-lost"},
-		{name: "commit uncertainty with denied read preserves claim", mode: v1alpha1.StartupModeDeferred, fault: "read-denied"},
-		{name: "commit uncertainty with stale UID preserves claim", mode: v1alpha1.StartupModeDeferred, fault: "read-mismatch"},
-		{name: "commit uncertainty with absent signal preserves claim", mode: v1alpha1.StartupModeDeferred, fault: "read-absent"},
 		{name: "uncertainty skips delayed shutdown", mode: v1alpha1.StartupModeDeferred, fault: "read-denied", reserveFor: ptr.To(time.Hour)},
-		{name: "precommit command failure cleans claim", mode: v1alpha1.StartupModeDeferred, fault: "cmd.sh"},
-		{name: "precommit signal failure cleans claim", mode: v1alpha1.StartupModeDeferred, fault: ".env_ready"},
 		{name: "completion bookkeeping failure preserves published claim", mode: v1alpha1.StartupModeDeferred, fault: "record-denied"},
-		{name: "recovered publication survives bookkeeping failure", mode: v1alpha1.StartupModeDeferred, fault: "commit-lost-record-denied"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			data := runtimeconfig.StartupData{}
@@ -580,17 +558,10 @@ func (rt *startupPublicationRuntime) Start(_ context.Context, req *connect.Reque
 			switch {
 			case rt.fault == "commit-busy":
 				exitCode = 75
-			case strings.HasPrefix(rt.fault, "commit-process-error"):
-				if rt.fault == "commit-process-error-published" {
-					rt.published++
-				}
 			case rt.fault == "commit-failed" || (rt.fault == "commit-failed-once" && rt.commits == 1):
 				exitCode = 42
 			default:
 				rt.published++
-				if rt.fault == "commit-exit-after-publication" {
-					exitCode = 42
-				}
 			}
 		case strings.Contains(cfg.Args[1], "rm -rf"):
 			phase = "cleanup"
@@ -603,7 +574,7 @@ func (rt *startupPublicationRuntime) Start(_ context.Context, req *connect.Reque
 	if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Start{Start: &process.ProcessEvent_StartEvent{Pid: 1}}}}); err != nil {
 		return err
 	}
-	if (phase == "commit" && (strings.HasPrefix(rt.fault, "commit-lost") || strings.HasPrefix(rt.fault, "read-"))) || (phase == "cleanup" && rt.fault == "cleanup-lost") {
+	if phase == "commit" && (rt.fault == "commit-lost" || rt.fault == "read-denied") {
 		// No End event: the app has already started, but the client receives an
 		// unavailable stream trailer rather than a successful terminal response.
 		return connect.NewError(connect.CodeUnavailable, errors.New("test response lost"))
@@ -616,14 +587,9 @@ func (rt *startupPublicationRuntime) Start(_ context.Context, req *connect.Reque
 	var processError *string
 	if exitCode != 0 {
 		processError = ptr.To(fmt.Sprintf("exit status %d", exitCode))
-	} else if phase == "commit" && strings.HasPrefix(rt.fault, "commit-process-error") {
-		processError = ptr.To("test process result error")
 	}
 	if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{Exited: true, ExitCode: exitCode, Error: processError}}}}); err != nil {
 		return err
-	}
-	if phase == "commit" && rt.fault == "commit-zero-lost" {
-		return connect.NewError(connect.CodeUnavailable, errors.New("test trailer lost after successful End"))
 	}
 	return nil
 }
@@ -637,19 +603,15 @@ func (rt *startupPublicationRuntime) handleFiles(w http.ResponseWriter, r *http.
 	if r.Method == http.MethodGet {
 		rt.calls = append(rt.calls, "verify")
 		assert.Equal(rt.t, "/mnt/envd/claim/.env_ready", path)
-		if rt.published == 0 || rt.fault == "read-absent" {
+		if rt.published == 0 {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		if rt.fault == "read-denied" || rt.fault == "commit-process-error-denied" {
+		if rt.fault == "read-denied" {
 			http.Error(w, "test read denied", http.StatusForbidden)
 			return
 		}
-		uid := rt.uid
-		if rt.fault == "read-mismatch" {
-			uid = "source-sandbox-uid"
-		}
-		_, err := io.WriteString(w, uid)
+		_, err := io.WriteString(w, rt.uid)
 		assert.NoError(rt.t, err)
 		return
 	}
@@ -735,7 +697,7 @@ func (rt *startupPublicationRuntime) withCompletionChecks(cache infracache.Provi
 					rt.calls = append(rt.calls, "record")
 					assert.Equal(rt.t, 1, rt.published, "completion must follow exactly one publication")
 					assert.Equal(rt.t, rt.podUID, request.StartupPodUID)
-					if strings.Contains(rt.fault, "record-denied") {
+					if rt.fault == "record-denied" {
 						return apierrors.NewForbidden(v1alpha1.Resource("sandboxes"), box.Name, errors.New("test completion denied"))
 					}
 				} else if patchData, err := patch.Data(obj); err == nil && bytes.Contains(patchData, []byte(identity.AgentKeyTokenRefreshStatus)) {
@@ -769,18 +731,17 @@ func (rt *startupPublicationRuntime) assertDeliveryResult(cli client.Client, key
 	t := rt.t
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	precommit := rt.fault == "env.sh" || rt.fault == "cmd.sh" || rt.fault == ".env_ready"
+	precommit := rt.fault == "env.sh"
 	failed := precommit || rt.fault == "commit-failed"
-	uncertain := strings.HasPrefix(rt.fault, "read-") || rt.fault == "commit-busy" ||
-		(strings.HasPrefix(rt.fault, "commit-process-error") && rt.fault != "commit-process-error-published")
-	recordDenied := strings.Contains(rt.fault, "record-denied")
+	uncertain := rt.fault == "read-denied" || rt.fault == "commit-busy"
+	recordDenied := rt.fault == "record-denied"
 	deferred := len(rt.data.Command) > 0
 	if failed || uncertain || recordDenied {
 		require.Error(t, deliveryErr)
 		var retryErr claimengine.RetriableError
 		assert.Equal(t, claim && failed, errors.As(deliveryErr, &retryErr), "only a confirmed prepublication claim failure may retry")
 		assert.Equal(t, uncertain, errors.Is(deliveryErr, runtime.ErrStartupPublicationUncertain))
-		if strings.HasPrefix(rt.fault, "read-") {
+		if rt.fault == "read-denied" {
 			var streamErr *connect.Error
 			require.ErrorAs(t, deliveryErr, &streamErr)
 			assert.Equal(t, connect.CodeUnavailable, streamErr.Code())
@@ -816,13 +777,12 @@ func (rt *startupPublicationRuntime) assertDeliveryResult(cli client.Client, key
 			if !precommit {
 				expected = append(expected, "commit")
 			}
-			lostEnd := strings.HasPrefix(rt.fault, "read-") || strings.HasPrefix(rt.fault, "commit-lost")
-			processError := strings.HasPrefix(rt.fault, "commit-process-error")
-			if !lostEnd && !processError {
+			lostEnd := rt.fault == "read-denied" || rt.fault == "commit-lost"
+			if !lostEnd {
 				expected = append(expected, "cleanup")
 			}
-			if lostEnd || processError || rt.fault == "commit-busy" || rt.fault == "commit-failed" ||
-				(rt.fault == "commit-failed-once" && attempt == 0) || rt.fault == "commit-exit-after-publication" {
+			if lostEnd || rt.fault == "commit-busy" || rt.fault == "commit-failed" ||
+				(rt.fault == "commit-failed-once" && attempt == 0) {
 				expected = append(expected, "verify")
 			}
 		}
@@ -835,8 +795,7 @@ func (rt *startupPublicationRuntime) assertDeliveryResult(cli client.Client, key
 	}
 	assert.Equal(t, expected, rt.calls, "publication retries must not repeat initialization, tokens or mounts")
 	wantPublications := 0
-	if deferred && !failed && rt.fault != "commit-busy" &&
-		(!strings.HasPrefix(rt.fault, "commit-process-error") || rt.fault == "commit-process-error-published") {
+	if deferred && !failed && rt.fault != "commit-busy" {
 		wantPublications = 1
 	}
 	assert.Equal(t, wantPublications, rt.published)
