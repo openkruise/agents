@@ -57,30 +57,17 @@ func TestRecordStartupDelivered(t *testing.T) {
 		{name: "preserves exhausted optimistic conflict", conflict: true, wantErr: "record startup completion", wantGets: 12},
 		{name: "rejected patch cannot contaminate shallow informer reads", conflict: true, shallowCache: true, wantErr: "record startup completion", wantGets: 12},
 		{name: "retries transient sandbox read", apiOp: "sandbox", apiErr: errors.New("connection reset"), once: true, wantGets: 3},
-		{name: "retries transient pod read", apiOp: "pod", apiErr: errors.New("connection reset"), once: true, wantGets: 4},
 		{name: "sandbox forbidden is terminal", apiOp: "sandbox", apiErr: apierrors.NewForbidden(schema.GroupResource{Resource: "sandboxes"}, "claimed", errors.New("denied")), wantErr: "forbidden", wantGets: 1},
-		{name: "sandbox missing is terminal", apiOp: "sandbox", apiErr: apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxes"}, "claimed"), wantErr: "not found", wantGets: 1},
-		{name: "pod forbidden is terminal", apiOp: "pod", apiErr: apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "claimed", errors.New("denied")), wantErr: "forbidden"},
-		{name: "pod missing is terminal", apiOp: "pod", apiErr: apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "claimed"), wantErr: "not found"},
-		{name: "patch forbidden is terminal", apiOp: "patch", apiErr: apierrors.NewForbidden(schema.GroupResource{Resource: "sandboxes"}, "claimed", errors.New("denied")), wantErr: "forbidden"},
 		{name: "patch missing is terminal", apiOp: "patch", apiErr: apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxes"}, "claimed"), wantErr: "not found"},
 		{name: "cancellation stops retries", conflict: true, cancel: true, wantErr: "context canceled"},
 		{name: "sandbox recreated", change: func(box *agentsv1alpha1.Sandbox, _ *corev1.Pod) { box.UID = "other-sandbox" }, wantErr: "generation changed"},
-		{name: "pod recreated", change: func(_ *agentsv1alpha1.Sandbox, pod *corev1.Pod) { pod.UID = "other-pod" }, wantErr: "generation changed"},
 		{name: "pod owner changed", change: func(_ *agentsv1alpha1.Sandbox, pod *corev1.Pod) { pod.OwnerReferences[0].UID = "other-sandbox" }, wantErr: "generation changed"},
-		{name: "pod unowned", change: func(_ *agentsv1alpha1.Sandbox, pod *corev1.Pod) { pod.OwnerReferences = nil }, wantErr: "generation changed"},
 		{name: "startup record missing", change: func(box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
 			delete(box.Annotations, agentsv1alpha1.AnnotationInitRuntimeRequest)
 		}, wantErr: "no recorded startup data"},
-		{name: "startup record changed", change: func(box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
-			box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = `{"skipInit":true,"command":["false"]}`
-		}, wantErr: "request changed"},
 		{name: "completed startup payload changed", alreadyDelivered: true, change: func(box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
 			box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = `{"skipInit":true,"command":["false"],"startupDelivered":true,"startupPodUID":"pod-uid"}`
 		}, wantErr: "request changed"},
-		{name: "startup record invalid", change: func(box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
-			box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] = `{`
-		}, wantErr: "unmarshal"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()

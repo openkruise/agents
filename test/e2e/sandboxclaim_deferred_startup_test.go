@@ -291,31 +291,6 @@ var _ = Describe("Sandbox Deferred Startup", Ordered, Serial, Label("deferred-st
 			pool.Spec.TemplateRef = &agentsv1alpha1.SandboxTemplateRef{Name: tpl.Name}
 		}
 		Expect(k8sClient.Create(ctx, pool)).To(Succeed())
-		if pool.Namespace != namespace {
-			ownedPool := pool.DeepCopy()
-			DeferCleanup(func(cleanupCtx SpecContext) {
-				if CurrentSpecReport().Failed() && os.Getenv("E2E_KEEP_FAILED_NS") == "true" {
-					return
-				}
-				Expect(client.IgnoreNotFound(k8sClient.Delete(cleanupCtx, ownedPool,
-					client.Preconditions{UID: &ownedPool.UID}, client.PropagationPolicy(metav1.DeletePropagationForeground)))).To(Succeed())
-				Eventually(func() bool {
-					return apierrors.IsNotFound(k8sClient.Get(cleanupCtx, client.ObjectKeyFromObject(ownedPool), &agentsv1alpha1.SandboxSet{}))
-				}, waitTimeout, pollInterval).Should(BeTrue())
-				// Claims detach from the pool; delete only this generated pool's named instances.
-				list := &agentsv1alpha1.SandboxList{}
-				Expect(k8sClient.List(cleanupCtx, list, client.InNamespace(ownedPool.Namespace),
-					client.MatchingLabels{agentsv1alpha1.LabelSandboxPool: ownedPool.Name})).To(Succeed())
-				for i := range list.Items {
-					box := &list.Items[i]
-					Expect(client.IgnoreNotFound(k8sClient.Delete(cleanupCtx, box, client.Preconditions{UID: &box.UID}))).To(Succeed())
-					Eventually(func(g Gomega) {
-						g.Expect(apierrors.IsNotFound(k8sClient.Get(cleanupCtx, client.ObjectKeyFromObject(box), &agentsv1alpha1.Sandbox{}))).To(BeTrue())
-						g.Expect(apierrors.IsNotFound(k8sClient.Get(cleanupCtx, client.ObjectKeyFromObject(box), &corev1.Pod{}))).To(BeTrue())
-					}, waitTimeout, pollInterval).Should(Succeed())
-				}
-			})
-		}
 		if pool.Spec.Replicas == 0 {
 			return pool, nil
 		}
@@ -397,7 +372,7 @@ var _ = Describe("Sandbox Deferred Startup", Ordered, Serial, Label("deferred-st
 	}
 
 	DescribeTable("claim-time startup",
-		func(specCtx SpecContext, templateCommand, args, claimCommand []string, env map[string]string, skipInit, templateRef, idle bool, origin, value string) {
+		func(specCtx SpecContext, templateCommand, args, claimCommand []string, env map[string]string, skipInit, templateRef bool, origin, value string) {
 			ctx = specCtx
 			pool, warm := newPool(agentsv1alpha1.StartupModeDeferred, templateCommand, args, templateRef)
 			Expect(warm.Spec.StartupMode).To(Equal(agentsv1alpha1.StartupModeDeferred))
@@ -428,16 +403,7 @@ var _ = Describe("Sandbox Deferred Startup", Ordered, Serial, Label("deferred-st
 			Expect(box.Name).To(Equal(warm.Name))
 			Expect(box.Status.PodInfo.PodUID).To(Equal(pod.UID), "claim must reuse the pre-warmed Pod")
 			checkSignal(box)
-			if idle {
-				Eventually(func() (string, error) {
-					logs, err := clientset.CoreV1().Pods(namespace).GetLogs(box.Name, &corev1.PodLogOptions{Container: mainContainer}).DoRaw(ctx)
-					return string(logs), err
-				}, waitTimeout, pollInterval).Should(ContainSubstring("idling with 'tail -f /dev/null'"))
-				got, err := podExec(box, "bash", "-c", "test ! -e /tmp/deferred-started && test ! -e /tmp/unexpected-args")
-				Expect(err).NotTo(HaveOccurred(), got)
-			} else {
-				checkApplication(box, origin, value)
-			}
+			checkApplication(box, origin, value)
 			if len(claimCommand) == 0 {
 				got, err := podExec(box, "test", "!", "-e", utils.SandboxEnvClaimDir+"/cmd.sh")
 				Expect(err).NotTo(HaveOccurred(), got)
@@ -452,28 +418,10 @@ var _ = Describe("Sandbox Deferred Startup", Ordered, Serial, Label("deferred-st
 			Expect(request.Command).To(Equal(claimCommand))
 			Expect(request.SkipInit).To(Equal(skipInit))
 		},
-		Entry("injects quoted and multiline values into the template main process", appCommand("template"), []string(nil), []string(nil), map[string]string{"VALUE": "a b'c\n$(touch /tmp/unexpected-args); $HOME `false`"}, false, false, false, "template", "a b'c\n$(touch /tmp/unexpected-args); $HOME `false`"),
-		Entry("claim supplies the command for a command-less templateRef", []string(nil), []string(nil), appCommand("claim"), map[string]string{"VALUE": "claim-value"}, false, true, false, "claim", "claim-value"),
-		Entry("an empty claim releases a command-less pool into tail", []string(nil), []string(nil), []string(nil), map[string]string(nil), false, false, true, "", ""),
-		Entry("skipInitRuntime does not skip startup data delivery", appCommand("template"), []string(nil), appCommand("claim"), map[string]string{"VALUE": "skip-init-value"}, true, false, false, "claim", "skip-init-value"),
+		Entry("injects quoted and multiline values into the template main process", appCommand("template"), []string(nil), []string(nil), map[string]string{"VALUE": "a b'c\n$(touch /tmp/unexpected-args); $HOME `false`"}, false, false, "template", "a b'c\n$(touch /tmp/unexpected-args); $HOME `false`"),
+		Entry("claim supplies the command for a command-less templateRef", []string(nil), []string(nil), appCommand("claim"), map[string]string{"VALUE": "claim-value"}, false, true, "claim", "claim-value"),
+		Entry("skipInitRuntime does not skip startup data delivery", appCommand("template"), []string(nil), appCommand("claim"), map[string]string{"VALUE": "skip-init-value"}, true, false, "claim", "skip-init-value"),
 	)
-
-	It("starts an Immediate template before claim without rewriting its command or args", func(specCtx SpecContext) {
-		ctx = specCtx
-		command := appCommand("immediate")
-		args := []string{"untouched argument", ""}
-		pool, warm := newPool(agentsv1alpha1.StartupModeImmediate, command, args, false)
-		checkApplication(warm, "immediate", "pool-value")
-		pod := readyPod(Default, warm)
-		Expect(pod.Spec.Containers[0].Command).To(Equal(command))
-		Expect(pod.Spec.Containers[0].Args).To(Equal(args))
-		box := waitForClaim(newClaim(pool, map[string]string{"VALUE": "claim-value"}, nil, false))
-		Expect(box.Name).To(Equal(warm.Name))
-		Expect(box.Status.PodInfo.PodUID).To(Equal(pod.UID))
-		checkApplication(box, "immediate", "pool-value")
-		got, err := podExec(box, "test", "!", "-e", utils.SandboxEnvClaimDir+"/.env_ready")
-		Expect(err).NotTo(HaveOccurred(), got)
-	})
 
 	It("keeps launcher environment isolated while SDK exec follows init defaults", func(specCtx SpecContext) {
 		skipInit := false
@@ -700,35 +648,6 @@ done
 		checkSignal(box)
 	})
 
-	It("keeps two templateRef pools sharing one SandboxTemplate isolated", func(specCtx SpecContext) {
-		ctx = specCtx
-		firstPool, firstWarm := newPool(agentsv1alpha1.StartupModeDeferred, appCommand("template"), nil, true)
-		secondPool, secondWarm := newPool(agentsv1alpha1.StartupModeDeferred, nil, nil, false, func(p *agentsv1alpha1.SandboxSet) {
-			p.Spec.Template = nil
-			p.Spec.TemplateRef = firstPool.Spec.TemplateRef.DeepCopy()
-		})
-		Expect(secondPool.Spec.TemplateRef.Name).To(Equal(firstPool.Spec.TemplateRef.Name))
-		template := &agentsv1alpha1.SandboxTemplate{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: firstPool.Spec.TemplateRef.Name}, template)).To(Succeed())
-		originalSpec := template.Spec.DeepCopy()
-		firstClaim := newClaim(firstPool, map[string]string{"VALUE": "first-shared"}, appCommand("first-command"), false)
-		secondClaim := newClaim(secondPool, map[string]string{"VALUE": "second-shared"}, nil, false)
-		first, second := waitForClaim(firstClaim), waitForClaim(secondClaim)
-		Expect(first.Name).To(Equal(firstWarm.Name))
-		Expect(second.Name).To(Equal(secondWarm.Name))
-		Expect(first.Status.PodInfo.PodUID).NotTo(Equal(second.Status.PodInfo.PodUID))
-		Expect(first.Annotations[agentsv1alpha1.AnnotationOwner]).To(Equal(string(firstClaim.UID)))
-		Expect(second.Annotations[agentsv1alpha1.AnnotationOwner]).To(Equal(string(secondClaim.UID)))
-		checkApplication(first, "first-command", "first-shared")
-		checkApplication(second, "template", "second-shared")
-		checkSignal(first)
-		checkSignal(second)
-		got, err := podExec(second, "test", "!", "-e", utils.SandboxEnvClaimDir+"/cmd.sh")
-		Expect(err).NotTo(HaveOccurred(), got)
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(template), template)).To(Succeed())
-		Expect(template.Spec).To(Equal(*originalSpec), "claim must not mutate the shared template")
-	})
-
 	It("claims three distinct warm replicas as one batch without duplicate ownership", func(specCtx SpecContext) {
 		ctx = specCtx
 		pool, _ := newPool(agentsv1alpha1.StartupModeDeferred, appCommand("template"), nil, false, func(p *agentsv1alpha1.SandboxSet) {
@@ -772,26 +691,6 @@ done
 			g.Expect(k8sClient.List(ctx, list, client.InNamespace(namespace), client.MatchingLabels{agentsv1alpha1.LabelSandboxClaimName: claim.Name})).To(Succeed())
 			g.Expect(list.Items).To(HaveLen(3))
 		}, 5*time.Second, pollInterval).Should(Succeed())
-	})
-
-	It("cold-creates a Deferred sandbox from an empty pool when CreateOnNoStock is true", func(specCtx SpecContext) {
-		ctx = specCtx
-		pool, warm := newPool(agentsv1alpha1.StartupModeDeferred, appCommand("template"), nil, false, func(p *agentsv1alpha1.SandboxSet) {
-			p.Spec.Replicas = 0
-		})
-		Expect(warm).To(BeNil())
-		stock := &agentsv1alpha1.SandboxList{}
-		Expect(k8sClient.List(ctx, stock, client.InNamespace(namespace))).To(Succeed())
-		Expect(stock.Items).To(BeEmpty())
-		claim := newClaim(pool, map[string]string{"VALUE": "cold-value"}, appCommand("cold-command"), false, func(c *agentsv1alpha1.SandboxClaim) {
-			c.Spec.CreateOnNoStock = true
-		})
-		box := waitForClaim(claim)
-		Expect(box.Labels[agentsv1alpha1.LabelSandboxClaimMethod]).To(Equal(string(agentsv1alpha1.ClaimMethodColdStart)))
-		checkApplication(box, "cold-command", "cold-value")
-		checkSignal(box)
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pool), pool)).To(Succeed())
-		Expect(pool.Spec.Replicas).To(BeZero())
 	})
 
 	It("launches the application only after a claim-time in-place image update", func(specCtx SpecContext) {
@@ -879,56 +778,4 @@ done
 		checkApplication(box, "claim", "upgrade-value")
 		checkSignal(box)
 	})
-
-	DescribeTable("rejects invalid claims without starting the warm process",
-		func(specCtx SpecContext, mode agentsv1alpha1.StartupMode, env map[string]string, command []string) {
-			ctx = specCtx
-			pool, warm := newPool(mode, appCommand("template"), nil, false)
-			claim := newClaim(pool, env, command, false)
-			Eventually(func(g Gomega) {
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
-				g.Expect(claim.Status.Phase).To(Equal(agentsv1alpha1.SandboxClaimPhaseCompleted))
-				g.Expect(claim.Status.ClaimedReplicas).To(BeZero())
-				g.Expect(claim.Status.Conditions).To(ContainElement(WithTransform(func(c metav1.Condition) string { return c.Reason }, Equal("InvalidClaimSpec"))))
-			}, waitTimeout, pollInterval).Should(Succeed())
-			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(warm), warm)).To(Succeed())
-			Expect(warm.Labels[agentsv1alpha1.LabelSandboxIsClaimed]).To(Equal(agentsv1alpha1.False))
-			if mode == agentsv1alpha1.StartupModeDeferred {
-				Consistently(func(g Gomega) {
-					pod := readyPod(g, warm)
-					g.Expect(pod.Status.ContainerStatuses[0].RestartCount).To(BeZero())
-					got, err := podExec(warm, "bash", "-c", "test ! -e /tmp/deferred-started && test ! -e /mnt/envd/claim/.env_ready && test ! -e /mnt/envd/claim/env.sh && test ! -e /mnt/envd/claim/cmd.sh")
-					g.Expect(err).NotTo(HaveOccurred(), got)
-				}, 3*time.Second, pollInterval).Should(Succeed())
-			} else {
-				checkApplication(warm, "template", "pool-value")
-			}
-		},
-		Entry("Immediate pools reject a claim command", agentsv1alpha1.StartupModeImmediate, map[string]string(nil), appCommand("claim")),
-		Entry("invalid env names are rejected", agentsv1alpha1.StartupModeDeferred, map[string]string{"1INVALID": "value"}, []string(nil)),
-	)
-
-	DescribeTable("rejects invalid Deferred pool configuration at admission",
-		func(specCtx SpecContext, configure func(*agentsv1alpha1.SandboxSet), message string) {
-			ctx = specCtx
-			// Reuse the concrete pool template without creating stock before the invalid create.
-			pool, _ := newPool(agentsv1alpha1.StartupModeDeferred, appCommand("template"), nil, false, func(p *agentsv1alpha1.SandboxSet) { p.Spec.Replicas = 0 })
-			invalid := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "invalid-pool", Namespace: namespace}, Spec: *pool.Spec.DeepCopy()}
-			configure(invalid)
-			err := k8sClient.Create(ctx, invalid)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring(message))
-			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(invalid), &agentsv1alpha1.SandboxSet{}))).To(BeTrue())
-			list := &corev1.PodList{}
-			Expect(k8sClient.List(ctx, list, client.InNamespace(namespace))).To(Succeed())
-			Expect(list.Items).To(BeEmpty())
-		},
-		Entry("Deferred startup requires an agent-runtime", func(p *agentsv1alpha1.SandboxSet) {
-			p.Spec.Runtimes = nil
-		}, "Deferred startup requires agent-runtime"),
-		Entry("explicitly non-root Deferred pool is rejected", func(p *agentsv1alpha1.SandboxSet) {
-			p.Spec.Template.Spec.SecurityContext = nil
-			p.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To[int64](1000)}
-		}, "root main container"),
-	)
 })

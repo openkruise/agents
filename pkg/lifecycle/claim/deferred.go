@@ -38,6 +38,17 @@ import (
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
+func deferredStartupRequest(box *v1alpha1.Sandbox) (*runtimeconfig.InitRuntimeOptions, bool, error) {
+	request, err := runtime.GetInitRuntimeRequest(box)
+	if err != nil {
+		return nil, false, err
+	}
+	if request == nil {
+		return nil, false, fmt.Errorf("claimed Deferred sandbox has no recorded startup data")
+	}
+	return request, request.StartupDelivered && !request.StartupHealthPending, nil
+}
+
 // ResumeDeferredClaim completes the recorded post-processing of a claimed
 // Deferred sandbox without picking or locking another instance. Resolve CSI
 // lazily: a confirmed publication needs neither initialization nor mounts.
@@ -46,15 +57,9 @@ func ResumeDeferredClaim(ctx context.Context, box *v1alpha1.Sandbox, opts Option
 	if box.Spec.StartupMode != v1alpha1.StartupModeDeferred {
 		return nil
 	}
-	request, err := runtime.GetInitRuntimeRequest(box)
-	if err != nil {
+	_, complete, err := deferredStartupRequest(box)
+	if err != nil || complete {
 		return err
-	}
-	if request == nil {
-		return fmt.Errorf("claimed Deferred sandbox has no recorded startup data")
-	}
-	if request.StartupDelivered && !request.StartupHealthPending {
-		return nil
 	}
 	if opts.WaitReadyTimeout <= 0 {
 		opts.WaitReadyTimeout = DefaultWaitReadyTimeout
@@ -72,22 +77,19 @@ func ResumeDeferredClaim(ctx context.Context, box *v1alpha1.Sandbox, opts Option
 
 func resumeDeferredStartupOnPod(ctx context.Context, sbx *Sandbox, opts Options, cache infracache.Provider,
 	resolveMounts func(context.Context, *v1alpha1.Sandbox) (*runtimeconfig.CSIMountOptions, error)) error {
-	request, err := runtime.GetInitRuntimeRequest(sbx.Sandbox)
-	if err != nil {
+	request, complete, err := deferredStartupRequest(sbx.Sandbox)
+	if err != nil || complete {
 		return err
-	}
-	if request == nil {
-		return fmt.Errorf("claimed Deferred sandbox has no recorded startup data")
-	}
-	if request.StartupDelivered && !request.StartupHealthPending {
-		return nil
 	}
 	rtOpts, err := runtime.TransportOptionsFor(sbx.Sandbox, opts.RuntimeTLSBundle)
 	if err != nil {
 		return err
 	}
-	if request.StartupDelivered && request.StartupPodUID == string(sbx.Status.PodInfo.PodUID) {
+	waitHealth := func() error {
 		return runtime.WaitForStartupHealth(ctx, sbx.Sandbox, cache.GetClient(), cache.GetAPIReader(), rtOpts...)
+	}
+	if request.StartupDelivered && request.StartupPodUID == string(sbx.Status.PodInfo.PodUID) {
+		return waitHealth()
 	}
 	attempt := request.StartupAttempt
 	if request.StartupDelivered || attempt == nil || attempt.PodUID != "" {
@@ -99,7 +101,7 @@ func resumeDeferredStartupOnPod(ctx context.Context, sbx *Sandbox, opts Options,
 			if err := runtime.RecordStartupDelivered(ctx, sbx.Sandbox, cache.GetClient()); err != nil {
 				return err
 			}
-			return runtime.WaitForStartupHealth(ctx, sbx.Sandbox, cache.GetClient(), cache.GetAPIReader(), rtOpts...)
+			return waitHealth()
 		}
 	}
 	if attempt != nil && attempt.PodUID != "" && !request.StartupDelivered {
@@ -109,7 +111,7 @@ func resumeDeferredStartupOnPod(ctx context.Context, sbx *Sandbox, opts Options,
 		if _, err := runtime.DeliverStartupData(ctx, sbx.Sandbox, cache.GetClient(), rtOpts...); err != nil {
 			return err
 		}
-		return runtime.WaitForStartupHealth(ctx, sbx.Sandbox, cache.GetClient(), cache.GetAPIReader(), rtOpts...)
+		return waitHealth()
 	}
 	if request.StartupDelivered || GetSandboxCondition(sbx.Sandbox, v1alpha1.RuntimeInitialized).Reason == "StartupPublicationUncertain" {
 		return runtime.ErrStartupPublicationUncertain

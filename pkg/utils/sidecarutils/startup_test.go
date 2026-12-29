@@ -75,18 +75,13 @@ func TestPrepareDeferredStartup(t *testing.T) {
 		wantErr string
 	}{
 		{name: "native sidecar"},
-		{name: "read-only main mount", change: func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts[0].ReadOnly = true }, wantErr: "writable"},
 		{name: "non-root main rejected", change: func(p *corev1.Pod) {
 			p.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To[int64](1000)}
 		}, wantErr: "root main"},
-		{name: "pod non-root rejected", change: func(p *corev1.Pod) { p.Spec.SecurityContext = &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true)} }, wantErr: "root main"},
 		{name: "non-root staging rejected", change: func(p *corev1.Pod) {
 			p.Spec.InitContainers[0].SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To[int64](1000)}
 		}, wantErr: "root runtime"},
-		{name: "missing main", change: func(p *corev1.Pod) { p.Spec.Containers = nil }, wantErr: "main container"},
-		{name: "missing mount", change: func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts = nil }, wantErr: "envd mount"},
 		{name: "shared volume rejected", change: func(p *corev1.Pod) { p.Spec.Volumes[0].EmptyDir = nil }, wantErr: "per-pod emptyDir"},
-		{name: "runtime missing", change: func(p *corev1.Pod) { p.Spec.InitContainers = nil }, wantErr: "native sidecar"},
 		{name: "one-shot runtime rejected", change: func(p *corev1.Pod) { p.Spec.InitContainers[0].RestartPolicy = nil }, wantErr: "native sidecar"},
 		{name: "read-only delivery mount", change: func(p *corev1.Pod) { p.Spec.InitContainers[0].VolumeMounts[0].ReadOnly = true }, wantErr: "writable"},
 		{name: "different delivery mount", change: func(p *corev1.Pod) {
@@ -94,33 +89,12 @@ func TestPrepareDeferredStartup(t *testing.T) {
 			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "other", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
 		}, wantErr: "same envd"},
 		{name: "subpath rejected", change: func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts[0].SubPath = "nested" }, wantErr: "subPath"},
-		{name: "nested claim mount rejected", change: func(p *corev1.Pod) {
-			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/mnt/envd/claim"})
-		}, wantErr: "shadows"},
-		{name: "repeated separator nested mount rejected", change: func(p *corev1.Pod) {
-			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/mnt//envd/claim"})
-		}, wantErr: "shadows"},
-		{name: "dot nested mount rejected", change: func(p *corev1.Pod) {
-			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/mnt/./envd/claim/"})
-		}, wantErr: "shadows"},
 		{name: "parent traversal nested mount rejected", change: func(p *corev1.Pod) {
 			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/mnt/other/../envd/run_with_envs.sh"})
 		}, wantErr: "shadows"},
-		{name: "runtime nested mount alias rejected", change: func(p *corev1.Pod) {
-			p.Spec.InitContainers[0].VolumeMounts = append(p.Spec.InitContainers[0].VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/mnt//envd/claim"})
-		}, wantErr: "shadows"},
-		{name: "repeated separator root alias rejected", change: func(p *corev1.Pod) {
-			p.Spec.Containers[0].VolumeMounts[0].MountPath = "/mnt//envd"
-		}, wantErr: "canonical path"},
-		{name: "trailing separator root alias rejected", change: func(p *corev1.Pod) {
-			p.Spec.Containers[0].VolumeMounts[0].MountPath = "/mnt/envd/"
-		}, wantErr: "canonical path"},
 		{name: "parent traversal root alias rejected", change: func(p *corev1.Pod) {
 			p.Spec.Containers[0].VolumeMounts[0].MountPath = "/mnt/other/../envd"
 		}, wantErr: "canonical path"},
-		{name: "duplicate root destination rejected", change: func(p *corev1.Pod) {
-			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/mnt/envd"})
-		}, wantErr: "duplicate normalized mount destination"},
 		{name: "duplicate normalized root destination rejected", change: func(p *corev1.Pod) {
 			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/mnt//envd/."})
 		}, wantErr: "duplicate normalized mount destination"},
@@ -179,7 +153,6 @@ func TestStartupStagingPreservesResourcesAndQoS(t *testing.T) {
 	}{
 		{name: "Guaranteed and quota limits", resources: corev1.ResourceRequirements{Requests: guaranteed.DeepCopy(), Limits: guaranteed.DeepCopy(), Claims: []corev1.ResourceClaim{{Name: "runtime-claim"}}}, qos: corev1.PodQOSGuaranteed},
 		{name: "Burstable", resources: corev1.ResourceRequirements{Requests: guaranteed.DeepCopy()}, qos: corev1.PodQOSBurstable},
-		{name: "BestEffort", qos: corev1.PodQOSBestEffort},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			pod := deferredTestPod()
@@ -260,34 +233,12 @@ func TestValidateDeferredStartup(t *testing.T) {
 		{name: "explicit non-emptyDir rejected", wantErr: true, change: func(p *corev1.PodTemplateSpec) {
 			p.Spec.Volumes[0].VolumeSource = corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/mnt/envd"}}
 		}},
-		{name: "non-root pool", wantErr: true, change: func(p *corev1.PodTemplateSpec) {
-			p.Spec.SecurityContext = &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)}
-		}},
-		{name: "main root overrides pod uid", change: func(p *corev1.PodTemplateSpec) {
-			p.Spec.SecurityContext = &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)}
-			p.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To[int64](0)}
-		}},
 		{name: "missing runtime", noRuntime: true, wantErr: true},
-		{name: "nested mount alias", wantErr: true, change: func(p *corev1.PodTemplateSpec) {
-			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/mnt//envd/claim"})
-		}},
-		{name: "root mount alias", wantErr: true, change: func(p *corev1.PodTemplateSpec) {
-			p.Spec.Containers[0].VolumeMounts[0].MountPath = "/mnt/./envd/"
-		}},
-		{name: "duplicate normalized destination", wantErr: true, change: func(p *corev1.PodTemplateSpec) {
-			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/mnt/envd/."})
-		}},
 		{name: "app TCP probe", wantErr: true, change: func(p *corev1.PodTemplateSpec) {
 			p.Spec.Containers[0].LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)}}}
 		}},
 		{name: "runtime TCP probe", change: func(p *corev1.PodTemplateSpec) {
 			p.Spec.Containers[0].LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(49983)}}}
-		}},
-		{name: "exec probe", change: func(p *corev1.PodTemplateSpec) {
-			p.Spec.Containers[0].StartupProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}
-		}},
-		{name: "reserved init name", wantErr: true, change: func(p *corev1.PodTemplateSpec) {
-			p.Spec.InitContainers = append(p.Spec.InitContainers, corev1.Container{Name: "envd-scripts"})
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

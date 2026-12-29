@@ -88,6 +88,12 @@ func PublishStartupAndWaitForHealth(ctx context.Context, box *agentsv1alpha1.San
 	return true, WaitForStartupHealth(healthCtx, box, cli, live, rtOpts...)
 }
 
+func startupTargetPodMatches(box *agentsv1alpha1.Sandbox, pod *corev1.Pod) bool {
+	owner := metav1.GetControllerOfNoCopy(pod)
+	return owner != nil && owner.UID == box.UID && pod.UID == box.Status.PodInfo.PodUID &&
+		pod.DeletionTimestamp.IsZero() && pod.Labels[agentsv1alpha1.PodLabelTemplateHash] == box.Status.UpdateRevision
+}
+
 // WaitForStartupHealth consumes a fresh kubelet probe receipt for committed
 // startup data. It runs no initialization and does not use Pod Ready as proof.
 // live reads bypass the informer before a receipt is accepted.
@@ -101,21 +107,11 @@ func WaitForStartupHealth(ctx context.Context, box *agentsv1alpha1.Sandbox, cli 
 	}
 	key := startupPodKey(box)
 	pod := &corev1.Pod{}
-	if err := cli.Get(ctx, key, pod); err != nil {
-		return fmt.Errorf("read Pod for startup health: %w", err)
-	}
-	owner := metav1.GetControllerOfNoCopy(pod)
-	if owner == nil || owner.UID != box.UID || pod.UID != box.Status.PodInfo.PodUID || !pod.DeletionTimestamp.IsZero() || pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != box.Status.UpdateRevision {
-		return fmt.Errorf("startup health target changed")
-	}
-	if _, instrumented := startupHealthProbe(pod); !instrumented {
-		return fmt.Errorf("configured Deferred application probe cannot report post-publication health; recreate the Pod with health instrumentation")
-	}
-
 	// The request is created after publication. The wrapper captures it before
 	// checking the application, so past (including prewarm) checks cannot match.
 	fs := NewRuntime(box, rtOpts...).Filesystem()
 	var challenge, containerID string
+	probeChecked := false
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -125,8 +121,14 @@ func WaitForStartupHealth(ctx context.Context, box *agentsv1alpha1.Sandbox, cli 
 		if err := cli.Get(ctx, key, pod); err != nil {
 			return fmt.Errorf("read current startup health target: %w", err)
 		}
-		if pod.UID != box.Status.PodInfo.PodUID || !pod.DeletionTimestamp.IsZero() || pod.Labels[agentsv1alpha1.PodLabelTemplateHash] != box.Status.UpdateRevision {
+		if !startupTargetPodMatches(box, pod) {
 			return fmt.Errorf("startup health target changed")
+		}
+		if !probeChecked {
+			if _, instrumented := startupHealthProbe(pod); !instrumented {
+				return fmt.Errorf("configured Deferred application probe cannot report post-publication health; recreate the Pod with health instrumentation")
+			}
+			probeChecked = true
 		}
 		if currentID := startupHealthContainerID(pod); currentID == "" {
 			containerID, challenge = "", ""

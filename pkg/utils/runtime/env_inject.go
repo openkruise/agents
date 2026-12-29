@@ -35,18 +35,27 @@ import (
 	"github.com/openkruise/agents/proto/envd/process"
 )
 
-var startupEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var (
+	startupEnvName             = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	errStartupDataBudget       = errors.New("startup data exceeds 32768 serialized script bytes")
+	reservedStartupEnvPrefixes = []string{"SANDBOX_", "ENVD_", "KRUISE_", "KUBERNETES_", "BASH", "_rwe_"}
+	reservedStartupEnvNames    = map[string]struct{}{
+		"PATH": {}, "HOME": {}, "HOSTNAME": {}, "PWD": {}, "SHELL": {}, "USER": {}, "LOGNAME": {},
+		"TERM": {}, "UID": {}, "EUID": {}, "PPID": {}, "SHELLOPTS": {}, "IFS": {}, "ENV": {},
+		"DIRSTACK": {}, "GROUPS": {}, "FUNCNAME": {}, "PIPESTATUS": {}, "LINENO": {}, "SECONDS": {},
+		"RANDOM": {}, "SRANDOM": {},
+	}
+)
 
 func ValidateStartupData(data config.StartupData) error {
 	if len(data.EnvVars) > 32 {
 		return fmt.Errorf("at most 32 startup environment variables are allowed")
 	}
 	const budget = 32 * 1024
-	budgetError := func() error { return fmt.Errorf("startup data exceeds 32768 serialized script bytes") }
 	// Even an empty argument needs a space and two quotes. Bound the count
 	// before scanning arguments or allocating the generated script.
 	if len(data.Command) > (budget-len("exec --\n"))/3 {
-		return budgetError()
+		return errStartupDataBudget
 	}
 	total := 0
 	if len(data.Command) > 0 {
@@ -54,18 +63,17 @@ func ValidateStartupData(data config.StartupData) error {
 	}
 	for name, value := range data.EnvVars {
 		if len(name) > budget-total-len("export =''\n") {
-			return budgetError()
+			return errStartupDataBudget
 		}
 		if !startupEnvName.MatchString(name) {
 			return fmt.Errorf("invalid startup environment variable name %q", name)
 		}
-		for _, prefix := range []string{"SANDBOX_", "ENVD_", "KRUISE_", "KUBERNETES_", "BASH", "_rwe_"} {
+		for _, prefix := range reservedStartupEnvPrefixes {
 			if strings.HasPrefix(name, prefix) {
 				return fmt.Errorf("startup environment variable %q is reserved", name)
 			}
 		}
-		switch name {
-		case "PATH", "HOME", "HOSTNAME", "PWD", "SHELL", "USER", "LOGNAME", "TERM", "UID", "EUID", "PPID", "SHELLOPTS", "IFS", "ENV", "DIRSTACK", "GROUPS", "FUNCNAME", "PIPESTATUS", "LINENO", "SECONDS", "RANDOM", "SRANDOM":
+		if _, reserved := reservedStartupEnvNames[name]; reserved {
 			return fmt.Errorf("startup environment variable %q is reserved", name)
 		}
 		if len(value) > 4*1024 || strings.ContainsRune(value, '\x00') {
@@ -74,7 +82,7 @@ func ValidateStartupData(data config.StartupData) error {
 		// A single quote expands from one byte to four in a shell literal.
 		total += len("export =''\n") + len(name) + len(value) + 3*strings.Count(value, "'")
 		if total > budget {
-			return budgetError()
+			return errStartupDataBudget
 		}
 	}
 	if len(data.Command) > 0 && data.Command[0] == "" {
@@ -82,14 +90,14 @@ func ValidateStartupData(data config.StartupData) error {
 	}
 	for _, arg := range data.Command {
 		if len(arg) > budget-total-3 {
-			return budgetError()
+			return errStartupDataBudget
 		}
 		if strings.ContainsRune(arg, '\x00') {
 			return fmt.Errorf("startup command contains NUL")
 		}
 		total += 3 + len(arg) + 3*strings.Count(arg, "'")
 		if total > budget {
-			return budgetError()
+			return errStartupDataBudget
 		}
 	}
 	return nil

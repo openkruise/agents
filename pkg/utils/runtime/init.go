@@ -132,6 +132,42 @@ func RecordStartupDelivered(ctx context.Context, box *agentsv1alpha1.Sandbox, c 
 	return recordStartupState(ctx, box, c, nil, nil)
 }
 
+// SetStartupPreparation records intent before opaque preparation and records
+// completion only after all its operations succeed. A stale executor cannot
+// acquire preparation or move another Pod's attempt forward.
+func SetStartupPreparation(ctx context.Context, box *agentsv1alpha1.Sandbox, cli client.Client, prepared bool) error {
+	err := patchStartupAnnotation(ctx, box, cli, nil, nil, func(current *agentsv1alpha1.Sandbox, pod *corev1.Pod) (*config.InitRuntimeOptions, error) {
+		// box carries the status this reconcile derived; current is the persisted
+		// object, whose observed generation may trail by one reconcile.
+		if box.Status.ObservedGeneration != current.Generation || !current.DeletionTimestamp.IsZero() || !pod.DeletionTimestamp.IsZero() ||
+			current.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] != box.Annotations[agentsv1alpha1.AnnotationInitRuntimeRequest] {
+			return nil, fmt.Errorf("Deferred preparation target or request changed")
+		}
+		request, err := GetInitRuntimeRequest(current)
+		if err != nil {
+			return nil, err
+		}
+		// Delivery recorded on a previous Pod still needs a fenced replay here.
+		if request == nil || (request.StartupDelivered && request.StartupPodUID == string(pod.UID)) {
+			return nil, fmt.Errorf("Deferred startup request is missing or already delivered")
+		}
+		if prepared {
+			attempt := request.StartupAttempt
+			if attempt == nil || attempt.PodUID != string(pod.UID) || attempt.Revision != box.Status.UpdateRevision {
+				return nil, fmt.Errorf("Deferred startup attempt changed")
+			}
+		} else if request.StartupAttempt != nil && request.StartupAttempt.PodUID != "" {
+			return nil, fmt.Errorf("Deferred preparation may already have run")
+		}
+		request.StartupAttempt = &config.StartupAttempt{PodUID: string(pod.UID), Revision: box.Status.UpdateRevision, Prepared: prepared}
+		return request, nil
+	})
+	if err != nil {
+		return errors.Join(ErrStartupPublicationUncertain, fmt.Errorf("record Deferred preparation: %w", err))
+	}
+	return nil
+}
+
 // startupPodKey resolves the bound Pod; the Pod may not be named after the Sandbox.
 func startupPodKey(box *agentsv1alpha1.Sandbox) client.ObjectKey {
 	return client.ObjectKey{Namespace: box.Namespace, Name: agentsv1alpha1.PodNameFor(box)}
@@ -143,6 +179,12 @@ func startupPodKey(box *agentsv1alpha1.Sandbox) client.ObjectKey {
 // still reports the container that produced it, since a restarted container
 // can answer for a challenge issued to the previous one.
 func recordStartupState(ctx context.Context, box *agentsv1alpha1.Sandbox, c client.Client, healthyContainerID *string, live client.Reader) error {
+	return patchStartupAnnotation(ctx, box, c, live, healthyContainerID, func(current *agentsv1alpha1.Sandbox, pod *corev1.Pod) (*config.InitRuntimeOptions, error) {
+		return nextStartupRecord(box, current, pod, healthyContainerID)
+	})
+}
+
+func patchStartupAnnotation(ctx context.Context, box *agentsv1alpha1.Sandbox, c client.Client, live client.Reader, healthyContainerID *string, mutate func(current *agentsv1alpha1.Sandbox, pod *corev1.Pod) (*config.InitRuntimeOptions, error)) error {
 	if box == nil || box.Status.PodInfo.PodUID == "" {
 		return fmt.Errorf("sandbox has no pod UID for startup completion")
 	}
@@ -193,7 +235,7 @@ func recordStartupState(ctx context.Context, box *agentsv1alpha1.Sandbox, c clie
 				return false, fmt.Errorf("startup health target changed before recording success")
 			}
 		}
-		request, err := nextStartupRecord(box, current, pod, healthyContainerID)
+		request, err := mutate(current, pod)
 		if err != nil {
 			return false, err
 		}

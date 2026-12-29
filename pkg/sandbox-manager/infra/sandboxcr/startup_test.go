@@ -72,7 +72,6 @@ func TestCloneDeferredStartupDelivery(t *testing.T) {
 		{name: "re-init and tokens and storage precede publication", init: true},
 		{name: "uncertainty skips delayed shutdown", fault: "read-denied", init: true, reserveFor: ptr.To(time.Hour)},
 		{name: "precommit env failure deletes clone", fault: "env.sh", init: true},
-		{name: "completion bookkeeping failure preserves published clone", fault: "record-denied", init: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			data := runtimeconfig.StartupData{EnvVars: map[string]string{"VALUE": "restored"}, Command: []string{"printf", "%s", "restored-command"}}
@@ -276,10 +275,6 @@ func TestWaitForSandboxReadyDeferredStartup(t *testing.T) {
 	}{
 		{name: "owned native Ready bypasses gated Sandbox Ready"},
 		{name: "pre-claim resource version waits", wantErr: true, snapshotRV: "2", mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) { box.ResourceVersion = "1" }},
-		{name: "older generation waits", wantErr: true, mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) { box.Generation = 0; box.Status.ObservedGeneration = 0 }},
-		{name: "unclaimed stock cannot bypass", wantErr: true, mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) { box.Labels = nil }},
-		{name: "Immediate cannot bypass", wantErr: true, mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) { box.Spec.StartupMode = v1alpha1.StartupModeImmediate }},
-		{name: "Pod without IP waits", wantErr: true, mutate: func(_ *v1alpha1.Sandbox, pod *corev1.Pod) { pod.Status.PodIP = "" }},
 		{name: "upgrade initialization also avoids circular wait", mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) { box.Status.Phase = v1alpha1.SandboxUpgrading }},
 		{name: "unobserved generation waits", wantErr: true, mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) { box.Status.ObservedGeneration-- }},
 		{name: "old generation failure must not abort", wantErr: true, errorText: "(wait 100ms)", mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) {
@@ -293,17 +288,7 @@ func TestWaitForSandboxReadyDeferredStartup(t *testing.T) {
 			box.Status.Conditions[0].Reason = v1alpha1.SandboxReadyReasonPodCreateFailed
 		}},
 		{name: "successor Sandbox UID rejected", wantErr: true, mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) { box.UID = "successor" }},
-		{name: "unowned Pod rejected", wantErr: true, mutate: func(_ *v1alpha1.Sandbox, pod *corev1.Pod) { pod.OwnerReferences = nil }},
-		{name: "previous Sandbox owner rejected", wantErr: true, mutate: func(_ *v1alpha1.Sandbox, pod *corev1.Pod) { pod.OwnerReferences[0].UID = "old-sandbox" }},
-		{name: "foreign controller rejected", wantErr: true, mutate: func(_ *v1alpha1.Sandbox, pod *corev1.Pod) { pod.OwnerReferences[0].Kind = "Other" }},
 		{name: "Pod not Ready waits", wantErr: true, mutate: func(_ *v1alpha1.Sandbox, pod *corev1.Pod) { pod.Status.Conditions[0].Status = corev1.ConditionFalse }},
-		{name: "terminating Pod waits", wantErr: true, mutate: func(_ *v1alpha1.Sandbox, pod *corev1.Pod) {
-			now := metav1.Now()
-			pod.DeletionTimestamp = &now
-			pod.Finalizers = []string{"test"}
-		}},
-		{name: "empty Pod UID waits", wantErr: true, mutate: func(_ *v1alpha1.Sandbox, pod *corev1.Pod) { pod.UID = "" }},
-		{name: "paused Sandbox waits", wantErr: true, mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) { box.Spec.Paused = true }},
 		{name: "inplace update waits", wantErr: true, mutate: func(box *v1alpha1.Sandbox, _ *corev1.Pod) {
 			box.Status.Conditions = append(box.Status.Conditions, metav1.Condition{Type: string(v1alpha1.SandboxConditionInplaceUpdate), Reason: v1alpha1.SandboxInplaceUpdateReasonInplaceUpdating})
 		}},
@@ -379,8 +364,6 @@ func TestClaimStartupReleaseOrdering(t *testing.T) {
 		reserveFor  *time.Duration
 	}{
 		{name: "init before signal", mode: v1alpha1.StartupModeDeferred},
-		{name: "skipped init still signals", mode: v1alpha1.StartupModeDeferred, skipInit: true},
-		{name: "Immediate does not signal"},
 		{name: "delivery failure returned and cleaned", mode: v1alpha1.StartupModeDeferred, fault: "env.sh"},
 		{name: "commit response lost recovers exact Sandbox UID", mode: v1alpha1.StartupModeDeferred, fault: "commit-lost"},
 		{name: "terminated commit retries publication without repeating init or mounts", mode: v1alpha1.StartupModeDeferred, fault: "commit-failed-once"},

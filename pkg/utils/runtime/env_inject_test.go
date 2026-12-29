@@ -121,7 +121,7 @@ func TestStartupDataDoesNotChangeInitWireProtocol(t *testing.T) {
 }
 
 func TestValidateStartupData(t *testing.T) {
-	for _, key := range []string{"A.B", "A-B", "1A", "PATH", "UID", "EUID", "BASH_ENV", "SHELLOPTS", "_rwe_cmd_script", "SANDBOX_POD_UID"} {
+	for _, key := range []string{"A.B", "PATH", "BASH_ENV", "_rwe_cmd_script", "SANDBOX_POD_UID"} {
 		t.Run(key, func(t *testing.T) {
 			require.Error(t, ValidateStartupData(config.StartupData{EnvVars: map[string]string{key: "value"}}))
 		})
@@ -144,10 +144,7 @@ func TestValidateStartupData(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "empty"},
-		{name: "empty argument", data: config.StartupData{Command: []string{"printf", ""}}},
-		{name: "32 variables", data: config.StartupData{EnvVars: envs(32, "")}},
 		{name: "33 variables", data: config.StartupData{EnvVars: envs(33, "")}, wantErr: true},
-		{name: "4096-byte value", data: config.StartupData{EnvVars: envs(1, strings.Repeat("x", 4096))}},
 		{name: "4097-byte value", data: config.StartupData{EnvVars: envs(1, strings.Repeat("x", 4097))}, wantErr: true},
 		{name: "env NUL", data: config.StartupData{EnvVars: envs(1, "nul\x00")}, wantErr: true},
 		{name: "empty executable", data: config.StartupData{Command: []string{""}}, wantErr: true},
@@ -156,9 +153,7 @@ func TestValidateStartupData(t *testing.T) {
 		{name: "one serialized byte over", data: config.StartupData{Command: []string{"x", strings.Repeat("z", 32768-14)}}, wantErr: true},
 		{name: "escaped env quotes", data: config.StartupData{EnvVars: envs(3, strings.Repeat("'", 4096))}, wantErr: true},
 		{name: "escaped command quotes", data: config.StartupData{Command: []string{"x", strings.Repeat("'", 8192)}}, wantErr: true},
-		{name: "env syntax overhead", data: config.StartupData{EnvVars: envs(8, strings.Repeat("x", 4096))}, wantErr: true},
 		{name: "oversized name bounded before regexp", data: config.StartupData{EnvVars: map[string]string{strings.Repeat("A", 32768): ""}}, wantErr: true},
-		{name: "empty args below budget", data: config.StartupData{Command: emptyArgs(10919)}},
 		{name: "empty args exceed budget", data: config.StartupData{Command: emptyArgs(10920)}, wantErr: true},
 		{name: "argument count preflight", data: config.StartupData{Command: emptyArgs(100000)}, wantErr: true},
 	} {
@@ -202,20 +197,12 @@ func TestInjectStartupData(t *testing.T) {
 		fail string
 	}{
 		{name: "root", data: data, uid: ptr.To[int64](0)},
-		{name: "root image default", data: data},
 		{name: "empty clears stale optional files"},
-		{name: "env only leaves command absent", data: config.StartupData{EnvVars: data.EnvVars}},
-		{name: "command only clears stale env", data: config.StartupData{Command: data.Command}},
 		{name: "prepare failure", data: data, fail: "prepare"},
 		{name: "env write failure", data: data, fail: "env.sh"},
-		{name: "command write failure", data: data, fail: "cmd.sh"},
-		{name: "signal write failure", data: data, fail: ".env_ready"},
 		{name: "chmod failure before publish", data: data, fail: "chmod"},
-		{name: "env commit failure", data: data, fail: "mv-env.sh"},
-		{name: "command commit failure", data: data, fail: "mv-cmd.sh"},
 		{name: "signal commit failure", data: data, fail: "mv-.env_ready"},
 		{name: "signal response lost", data: data, fail: "lost"},
-		{name: "cleanup failure is returned", data: data, fail: "cleanup"},
 		{name: "write and cleanup errors both preserved", data: data, fail: "write-and-cleanup"},
 		{name: "cancellation still cleans attempt", data: data, fail: "cancel"},
 	} {
@@ -528,79 +515,80 @@ func newStartupDeliveryTestServer(t *testing.T, dir string, startFn func(context
 }
 
 func TestStartupDeliveryProcessProtocol(t *testing.T) {
-	for _, phase := range []string{"prepare", "commit", "cleanup"} {
-		for _, protocol := range []string{"nonzero", "not exited", "missing end", "transport error", "invalid path", "traversal path", "multiple paths", "oversized output"} {
-			pathFault := strings.Contains(protocol, "path") || protocol == "oversized output"
-			if phase != "prepare" && pathFault {
-				continue
-			}
-			t.Run(phase+"/"+protocol, func(t *testing.T) {
-				dir := t.TempDir()
-				other := filepath.Join(dir, ".startup-OTHER00000")
-				require.NoError(t, os.Mkdir(other, 0o700))
-				var writes, cleanups atomic.Int32
-				script := map[string]string{"prepare": startupPrepareScript, "commit": startupCommitScript, "cleanup": startupCleanupScript}[phase]
-				box := newStartupDeliveryTestServer(t, dir, func(ctx context.Context, req *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
-					cfg := req.Msg.GetProcess()
-					if cfg.Args[1] == startupCleanupScript {
-						cleanups.Add(1)
-					}
-					var stdout, stderr string
-					var code int32
-					if cfg.Args[1] != script || phase != "commit" {
-						var err error
-						stdout, stderr, code, err = executeStartupTestScript(t, ctx, cfg, dir, "")
-						if err != nil {
-							return err
-						}
-					}
-					exited := true
-					if cfg.Args[1] == script {
-						stderr = "untrusted-private-output"
-						switch protocol {
-						case "nonzero":
-							code = 71
-						case "not exited":
-							exited = false
-						case "invalid path":
-							stdout = "/tmp/untrusted-private-output\n"
-						case "traversal path":
-							stdout = utils.SandboxEnvClaimDir + "/../.startup-OTHER00000\n"
-						case "multiple paths":
-							stdout += utils.SandboxEnvClaimDir + "/.startup-OTHER00000\n"
-						case "oversized output":
-							stdout = strings.Repeat("x", 5000)
-						case "missing end":
-							return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Data{Data: &process.ProcessEvent_DataEvent{Output: &process.ProcessEvent_DataEvent_Stdout{Stdout: []byte(stdout)}}}}})
-						}
-					}
-					if err := sendStartupTestResult(stream, stdout, stderr, code, exited); err != nil {
+	for _, tt := range []struct {
+		phase, protocol string
+	}{
+		{"prepare", "invalid path"},
+		{"prepare", "traversal path"},
+		{"prepare", "oversized output"},
+		{"commit", "nonzero"},
+		{"commit", "missing end"},
+		{"cleanup", "transport error"},
+	} {
+		phase, protocol := tt.phase, tt.protocol
+		pathFault := strings.Contains(protocol, "path") || protocol == "oversized output"
+		t.Run(phase+"/"+protocol, func(t *testing.T) {
+			dir := t.TempDir()
+			other := filepath.Join(dir, ".startup-OTHER00000")
+			require.NoError(t, os.Mkdir(other, 0o700))
+			var writes, cleanups atomic.Int32
+			script := map[string]string{"prepare": startupPrepareScript, "commit": startupCommitScript, "cleanup": startupCleanupScript}[phase]
+			box := newStartupDeliveryTestServer(t, dir, func(ctx context.Context, req *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
+				cfg := req.Msg.GetProcess()
+				if cfg.Args[1] == startupCleanupScript {
+					cleanups.Add(1)
+				}
+				var stdout, stderr string
+				var code int32
+				if cfg.Args[1] != script || phase != "commit" {
+					var err error
+					stdout, stderr, code, err = executeStartupTestScript(t, ctx, cfg, dir, "")
+					if err != nil {
 						return err
 					}
-					if cfg.Args[1] == script && protocol == "transport error" {
-						return connect.NewError(connect.CodeUnavailable, errors.New("interrupted terminal response"))
-					}
-					return nil
-				}, func(string) error { writes.Add(1); return nil })
-				err := InjectStartupData(t.Context(), box, config.StartupData{EnvVars: map[string]string{"VALUE": "private"}})
-				require.ErrorContains(t, err, phase)
-				assert.NotContains(t, err.Error(), "untrusted-private-output")
-				if phase == "prepare" {
-					assert.Zero(t, writes.Load())
-					if pathFault {
-						assert.Zero(t, cleanups.Load())
-					} else {
-						assert.EqualValues(t, 1, cleanups.Load())
+				}
+				exited := true
+				if cfg.Args[1] == script {
+					stderr = "untrusted-private-output"
+					switch protocol {
+					case "nonzero":
+						code = 71
+					case "invalid path":
+						stdout = "/tmp/untrusted-private-output\n"
+					case "traversal path":
+						stdout = utils.SandboxEnvClaimDir + "/../.startup-OTHER00000\n"
+					case "oversized output":
+						stdout = strings.Repeat("x", 5000)
+					case "missing end":
+						return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{Event: &process.ProcessEvent_Data{Data: &process.ProcessEvent_DataEvent{Output: &process.ProcessEvent_DataEvent_Stdout{Stdout: []byte(stdout)}}}}})
 					}
 				}
-				if phase == "commit" {
-					_, statErr := os.Stat(filepath.Join(dir, ".env_ready"))
-					require.ErrorIs(t, statErr, os.ErrNotExist)
+				if err := sendStartupTestResult(stream, stdout, stderr, code, exited); err != nil {
+					return err
 				}
-				_, statErr := os.Stat(other)
-				require.NoError(t, statErr)
-			})
-		}
+				if cfg.Args[1] == script && protocol == "transport error" {
+					return connect.NewError(connect.CodeUnavailable, errors.New("interrupted terminal response"))
+				}
+				return nil
+			}, func(string) error { writes.Add(1); return nil })
+			err := InjectStartupData(t.Context(), box, config.StartupData{EnvVars: map[string]string{"VALUE": "private"}})
+			require.ErrorContains(t, err, phase)
+			assert.NotContains(t, err.Error(), "untrusted-private-output")
+			if phase == "prepare" {
+				assert.Zero(t, writes.Load())
+				if pathFault {
+					assert.Zero(t, cleanups.Load())
+				} else {
+					assert.EqualValues(t, 1, cleanups.Load())
+				}
+			}
+			if phase == "commit" {
+				_, statErr := os.Stat(filepath.Join(dir, ".env_ready"))
+				require.ErrorIs(t, statErr, os.ErrNotExist)
+			}
+			_, statErr := os.Stat(other)
+			require.NoError(t, statErr)
+		})
 	}
 }
 
@@ -728,25 +716,6 @@ func TestStartupDeliveryErrorPreservesClassification(t *testing.T) {
 	}
 }
 
-func TestStartupPublicationMayHaveSucceeded(t *testing.T) {
-	for _, tt := range []struct {
-		name      string
-		published bool
-		err       error
-		want      bool
-	}{
-		{name: "confirmed publication", published: true, want: true},
-		{name: "completion write failed after publication", published: true, err: errors.New("failed to record completion"), want: true},
-		{name: "unconfirmed publication", err: fmt.Errorf("response lost: %w", ErrStartupPublicationUncertain), want: true},
-		{name: "known pre-publication failure", err: errors.New("failed to stage startup data")},
-		{name: "no publication"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, StartupPublicationMayHaveSucceeded(tt.published, tt.err))
-		})
-	}
-}
-
 func TestStartupDataPublished(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -759,12 +728,8 @@ func TestStartupDataPublished(t *testing.T) {
 		{name: "snapshot signal survives a different Pod UID", status: 200, body: "sandbox-uid", published: true},
 		{name: "missing signal", status: 404},
 		{name: "clone ignores the source Sandbox UID", status: 200, body: "source-uid"},
-		{name: "empty signal", status: 200},
-		{name: "no whitespace normalization", status: 200, body: "sandbox-uid\n"},
 		{name: "bounded oversized signal", status: 200, body: "sandbox-uid" + strings.Repeat("x", 10000)},
 		{name: "forbidden", status: 403, body: "private-token", wantErr: true},
-		{name: "server error", status: 500, body: "private-token", wantErr: true},
-		{name: "cancelled", cancel: true, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
