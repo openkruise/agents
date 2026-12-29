@@ -55,6 +55,7 @@ jobs:
           kubectl apply -f "$RUNNER_TEMP/kwok.yaml"
           kubectl wait --for=condition=Established crd/stages.kwok.x-k8s.io --timeout=90s
           kubectl apply -f "$RUNNER_TEMP/stage-fast.yaml"
+          # KWOK v0.8.0 uses jitterDurationMilliseconds as the upper bound. Equal bounds fix the delay at 15 s.
           kubectl patch stage pod-ready --type=merge -p '{"spec":{"delay":{"durationMilliseconds":15000,"jitterDurationMilliseconds":15000}}}'
           kubectl apply -f test/kwok_loadtest/manifests/fake-node.yaml
           kubectl rollout status -n kube-system deployment/kwok-controller --timeout=120s
@@ -88,4 +89,5 @@ jobs:
             ${{ runner.temp }}/manager-disruption/report.json
             ${{ runner.temp }}/manager-disruption/*.jsonl
             ${{ runner.temp }}/manager-disruption/*.drain.json
+            ${{ runner.temp }}/manager-disruption/*.stderr
           if-no-files-found: warn

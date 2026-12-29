@@ -377,8 +377,9 @@ class Drill:
             self.k("-n", name, "wait", "sandboxset/" + TEMPLATE, "--for=jsonpath={.status.observedGeneration}=1",
                    "--timeout=30s", timeout=35)
         manager_ips = [pod["ip"] for pod in self.wait_ready(None, None, set())]
+        # Allow for key propagation (up to 60 s of sleeps), parallel Creates and List visibility.
         output = subprocess.run(self.probe_command("seed", json.dumps(manager_ips)), input=Path(__file__).read_text(),
-                                text=True, capture_output=True, timeout=110)
+                                text=True, capture_output=True, timeout=150)
         if output.returncode:
             raise RuntimeError("Fixture creation failed: " + output.stderr[-500:])
         self.expected = json.loads(output.stdout)
@@ -529,6 +530,7 @@ class Drill:
                       duplicate_creates=sorted(duplicates), transition_creates=crossed, drained_creates=drained)
         if failures or duplicates:
             raise RuntimeError(f"{name}: request failures or duplicate Create writes")
+        # Even one missed slot leaves a gap in the offered load, so the drill cannot establish zero loss.
         if result["probe_exit_code"] != 0 or missed or sorted(schedules) != list(range(LIST_WORKERS)):
             raise RuntimeError(f"{name}: incomplete probe schedule")
         if len(switch) < 2 or len(recovery) < STEADY * LIST_QPS // 2 or not new_uids or set(covered) != new_uids:
