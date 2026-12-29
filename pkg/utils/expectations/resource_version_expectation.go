@@ -26,6 +26,7 @@ import (
 )
 
 type ResourceVersionExpectation interface {
+	ExpectedVersion(obj metav1.Object) string
 	Expect(obj metav1.Object)
 	Observe(obj metav1.Object)
 	IsSatisfied(obj metav1.Object) (bool, time.Duration)
@@ -44,6 +45,15 @@ type realResourceVersionExpectation struct {
 type objectCacheVersions struct {
 	version                   string
 	firstUnsatisfiedTimestamp time.Time
+}
+
+func (r *realResourceVersionExpectation) ExpectedVersion(obj metav1.Object) string {
+	r.Lock()
+	defer r.Unlock()
+	if expected := r.objectVersions[obj.GetUID()]; expected != nil {
+		return expected.version
+	}
+	return ""
 }
 
 func (r *realResourceVersionExpectation) Expect(obj metav1.Object) {

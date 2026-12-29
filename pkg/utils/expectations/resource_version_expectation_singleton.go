@@ -27,6 +27,10 @@ import (
 // 4. Use functions like ResourceVersionExpectationSatisfied, don't call IsSatisfied directly.
 var resourceVersionExpectation = NewResourceVersionExpectation()
 
+func ExpectedResourceVersion(obj metav1.Object) string {
+	return resourceVersionExpectation.ExpectedVersion(obj)
+}
+
 func ResourceVersionExpectationObserve(obj metav1.Object) {
 	resourceVersionExpectation.Observe(obj)
 }
