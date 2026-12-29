@@ -1179,11 +1179,11 @@ func TestGenerateNodePublishVolumeRequest_Attributes(t *testing.T) {
 			wantError:       `attribute "path" is reserved`,
 		},
 		{
-			name:            "rejects reserved identity key  AuthType ",
+			name:            "rejects mixed-case authType with surrounding whitespace",
 			claimAttributes: map[string]string{" AuthType ": "caller"},
 			wantError:       `attribute " AuthType " is reserved`,
 		}, {
-			name:            "rejects reserved identity key  SANDBOXID ",
+			name:            "rejects uppercase sandboxId with surrounding whitespace",
 			claimAttributes: map[string]string{" SANDBOXID ": "caller"},
 			wantError:       `attribute " SANDBOXID " is reserved`,
 		}, {

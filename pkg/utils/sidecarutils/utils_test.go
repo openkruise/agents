@@ -2582,7 +2582,7 @@ func TestDoSidecarInjection_CAInjection(t *testing.T) {
 }
 
 func TestInjectCsiCustomFuseRuntime(t *testing.T) {
-	csiCustomfuseConfig := `{
+	csiCustomFuseConfig := `{
 		"mainContainer": {
 			"name": "",
 			"volumeMounts": [{"name": "mount-root", "mountPath": "/run/csi/mount-root", "mountPropagation": "HostToContainer"}]
@@ -2605,7 +2605,7 @@ func TestInjectCsiCustomFuseRuntime(t *testing.T) {
 		"volume": [{"name": "mount-root", "emptyDir": {}}]
 	}`
 
-	csiCustomfuseConfigWithCsiSidecar := `{
+	csiCustomFuseConfigWithCsiSidecar := `{
 		"mainContainer": {"name": "", "volumeMounts": [{"name": "mount-root", "mountPath": "/run/csi/mount-root", "mountPropagation": "HostToContainer"}]},
 		"csiSidecar": [
 			{"name": "csi-sidecar", "image": "customfuse-csi:v1", "args": ["--driver=customfuse"], "restartPolicy": "Always"},
@@ -2633,7 +2633,7 @@ func TestInjectCsiCustomFuseRuntime(t *testing.T) {
 				KEY_RUNTIME_INJECTION_CONFIG: `{"mainContainer":{"name":"","volumeMounts":[]},"csiSidecar":[{"name":"agent-runtime","image":"runtime:v1"}],"volume":[]}`,
 			},
 			userConfigData: map[string]string{
-				KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: csiCustomfuseConfigWithCsiSidecar,
+				KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: csiCustomFuseConfigWithCsiSidecar,
 			},
 			expectError:          false,
 			expectInitContainers: []string{"csi-sidecar", "csi-customfuse-agent-sidecar", "agent-runtime"},
@@ -2650,7 +2650,7 @@ func TestInjectCsiCustomFuseRuntime(t *testing.T) {
 				KEY_RUNTIME_INJECTION_CONFIG: `{"mainContainer":{"name":"","volumeMounts":[]},"csiSidecar":[{"name":"agent-runtime","image":"runtime:v1"}],"volume":[]}`,
 			},
 			userConfigData: map[string]string{
-				KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: csiCustomfuseConfig,
+				KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: csiCustomFuseConfig,
 			},
 			expectError:          false,
 			expectInitContainers: []string{"csi-sidecar", "csi-agent-sidecar", "csi-customfuse-agent-sidecar", "agent-runtime"},
@@ -2667,7 +2667,7 @@ func TestInjectCsiCustomFuseRuntime(t *testing.T) {
 				KEY_RUNTIME_INJECTION_CONFIG: `{"mainContainer":{"name":"","volumeMounts":[]},"csiSidecar":[{"name":"agent-runtime","image":"runtime:v1"}],"volume":[]}`,
 			},
 			userConfigData: map[string]string{
-				KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: csiCustomfuseConfigWithCsiSidecar,
+				KEY_CSI_CUSTOMFUSE_INJECTION_CONFIG: csiCustomFuseConfigWithCsiSidecar,
 			},
 			expectError:   true,
 			errorContains: `sidecar "csi-sidecar" conflicts`,

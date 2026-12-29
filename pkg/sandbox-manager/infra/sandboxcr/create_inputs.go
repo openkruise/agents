@@ -175,11 +175,9 @@ func (i *Infra) resolveRequestMounts(ctx context.Context, mounts []infra.MountCo
 		options.MountOptionList = append(options.MountOptionList, config.MountConfig{Driver: driver, PublishRequest: request})
 	}
 	resolved := requestMounts{options: options}
-	if csiutils.BuildStorageAuthAnnotation != nil {
-		resolved.authKey, resolved.authValue, err = csiutils.BuildRequestStorageAuthAnnotation(ctx, i.Cache.GetClient(), configs, metadata)
-		if err != nil {
-			return requestMounts{}, managererrors.WrapError(managererrors.ErrorInternal, err, "%s", err)
-		}
+	resolved.authKey, resolved.authValue, err = csiutils.BuildRequestStorageAuthAnnotation(ctx, i.Cache.GetClient(), configs, metadata)
+	if err != nil {
+		return requestMounts{}, managererrors.WrapError(managererrors.ErrorInternal, err, "%s", err)
 	}
 	return resolved, nil
 }

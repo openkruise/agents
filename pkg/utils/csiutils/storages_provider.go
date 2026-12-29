@@ -36,6 +36,7 @@ import (
 const (
 	volumeAttributePath          = "path"
 	volumeAttributeAuthType      = "authType"
+	volumeAttributeSandboxID     = "sandboxId"
 	csiStorageAttributeKeyPrefix = "csi.storage.k8s.io/"
 )
 
@@ -213,9 +214,9 @@ func validateMountAttributes(attributes map[string]string) error {
 	for key := range attributes {
 		// Some CSI plugins trim and case-fold identity keys. Reject aliases
 		// before merging, without normalizing opaque client attributes.
-		identityKey := strings.TrimSpace(key)
+		trimmedKey := strings.TrimSpace(key)
 		if key == volumeAttributePath || strings.HasPrefix(key, csiStorageAttributeKeyPrefix) ||
-			strings.EqualFold(identityKey, volumeAttributeAuthType) || strings.EqualFold(identityKey, "sandboxId") {
+			strings.EqualFold(trimmedKey, volumeAttributeAuthType) || strings.EqualFold(trimmedKey, volumeAttributeSandboxID) {
 			return fmt.Errorf("attribute %q is reserved and cannot be set in dynamicVolumesMount.attributes", key)
 		}
 	}

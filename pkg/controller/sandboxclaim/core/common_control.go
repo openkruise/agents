@@ -682,15 +682,10 @@ func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agent
 	}
 	opts.MountOptionListRaw = string(csiMountOptionsRaw)
 
-	// Build storage-auth annotation via hook when enterprise agent-identity
-	// storage authentication is enabled.
-	var storageAuthKey, storageAuthValue string
-	if csiutils.BuildStorageAuthAnnotation != nil {
-		storageAuthKey, storageAuthValue, err = csiutils.BuildRequestStorageAuthAnnotation(ctx, c.cache.GetClient(), mounts, annotations)
-		if err != nil {
-			logger.Error(err, "failed to build storage auth annotation")
-			return nil, "", "", fmt.Errorf("failed to build storage auth annotation: %v", err)
-		}
+	storageAuthKey, storageAuthValue, err := csiutils.BuildRequestStorageAuthAnnotation(ctx, c.cache.GetClient(), mounts, annotations)
+	if err != nil {
+		logger.Error(err, "failed to build storage auth annotation")
+		return nil, "", "", fmt.Errorf("failed to build storage auth annotation: %v", err)
 	}
 
 	return opts, storageAuthKey, storageAuthValue, nil
