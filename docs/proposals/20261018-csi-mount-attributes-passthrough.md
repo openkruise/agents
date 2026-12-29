@@ -110,9 +110,12 @@ The following Claim keys are reserved:
 
 - `path`, because it is derived from the PV base path and validated `subPath`;
 - `authType`, because it controls the platform credential-loading path;
+- `sandboxId`, because the runtime owns the sandbox identity;
 - every key beginning with `csi.storage.k8s.io/`, because this namespace carries
   Kubernetes-managed CSI metadata such as the Pod UID.
 
+The identity keys `authType` and `sandboxId` are compared case-insensitively
+after trimming surrounding whitespace. Other client keys pass through unchanged.
 A request containing a reserved key is rejected. It is not silently ignored,
 which prevents a caller from assuming that a security-sensitive override took
 effect.

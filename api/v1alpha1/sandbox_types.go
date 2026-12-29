@@ -32,6 +32,9 @@ const (
 	// RuntimeConfigForInjectTrafficProxy is a valid value for RuntimeConfig.Name.
 	// When set, enables traffic proxy sidecar injection for the sandbox.
 	RuntimeConfigForInjectTrafficProxy = "traffic-proxy"
+	// RuntimeConfigForInjectCsiCustomFuse is a valid value for RuntimeConfig.Name.
+	// When set, enables CustomFuse mount-proxy sidecar injection for the sandbox.
+	RuntimeConfigForInjectCsiCustomFuse = "csi-customfuse"
 )
 
 type RuntimeConfig struct {

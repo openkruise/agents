@@ -2011,7 +2011,7 @@ func TestCloneSandbox(t *testing.T) {
 			if tt.requestMount {
 				backend.StorageRegistry = storages.NewStorageProvider()
 				tt.opts.Mounts = cloneTestMounts(t, backend, 1)
-				mounts, err = backend.resolveRequestMounts(ctx, tt.opts.Mounts)
+				mounts, err = backend.resolveRequestMounts(ctx, tt.opts.Mounts, tt.opts.Metadata)
 				require.NoError(t, err)
 				require.Len(t, mounts.options.MountOptionList, 1)
 				mount := mounts.options.MountOptionList[0]
