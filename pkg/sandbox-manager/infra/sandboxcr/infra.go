@@ -215,6 +215,11 @@ func (i *Infra) claimSandbox(ctx context.Context, request createOptions) (*Sandb
 			metrics.LastError = managerErrorFromClaim(tryMetrics.LastError)
 		}
 		if claimErr == nil {
+			// A successful retry is this claim's outcome: an error recorded by an
+			// earlier attempt no longer describes the result, and it cannot be
+			// serialized into a metrics snapshot anyway. Failures stay visible
+			// through PickSandboxFailures and the returned error.
+			metrics.LastError = nil
 			// The neutral engine returns a *claim.Sandbox; wrap it back into the
 			// fat sandboxcr.Sandbox the Manager/API layers consume, carrying over
 			// the transient traffic token that is never persisted to the CR.

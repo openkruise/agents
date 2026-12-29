@@ -216,20 +216,24 @@ type Options struct {
 // (no in-memory token), so the traffic access token is returned out-of-band on
 // the claimed Handle instead.
 type Metrics struct {
-	ClaimResults        []sandboxmetrics.SandboxClaimResult
-	CreationResults     []SandboxCreationResult
-	Retries             int
-	Total               time.Duration
-	Wait                time.Duration
-	RetryCost           time.Duration
-	PickAndLock         time.Duration
-	WaitReady           time.Duration
-	InitRuntime         time.Duration
-	CSIMount            time.Duration
-	SecurityToken       time.Duration
-	TrafficToken        time.Duration
-	LockType            LockType
-	LastError           error
+	ClaimResults    []sandboxmetrics.SandboxClaimResult
+	CreationResults []SandboxCreationResult
+	Retries         int
+	Total           time.Duration
+	Wait            time.Duration
+	RetryCost       time.Duration
+	PickAndLock     time.Duration
+	WaitReady       time.Duration
+	InitRuntime     time.Duration
+	CSIMount        time.Duration
+	SecurityToken   time.Duration
+	TrafficToken    time.Duration
+	LockType        LockType
+	// LastError is the most recent attempt error. It is excluded from JSON
+	// because error values do not round-trip: they marshal as an empty object,
+	// and a persisted snapshot that cannot be read back is worse than one
+	// without the error text. Failures reach callers through the returned error.
+	LastError           error `json:"-"`
 	PickSandboxFailures []PickSandboxFailure
 }
 
