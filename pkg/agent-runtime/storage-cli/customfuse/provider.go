@@ -28,34 +28,16 @@ const driverName = "customfuseplugin.csi.openkruise.io"
 
 func init() { storage.Register(&provider{}) }
 
-// resolveIdentity optionally supplies a trusted identity for authenticated mounts.
-// Extensions may install the resolver; ordinary mounts need no identity hook.
-var resolveIdentity func(*csi.NodePublishVolumeRequest) (string, error)
-
 type provider struct{}
 
 func (p *provider) Driver() string { return driverName }
 
 func (p *provider) SubDir() string { return "customfuse" }
 
-func (p *provider) Validate(req *csi.NodePublishVolumeRequest) error {
-	if resolveIdentity == nil {
-		return nil
-	}
-	_, err := resolveIdentity(req)
-	return err
-}
+// Custom FUSE attributes are opaque to the CLI. The plugin validates them.
+func (p *provider) Validate(*csi.NodePublishVolumeRequest) error { return nil }
 
 func (p *provider) Mount(ctx context.Context, req *csi.NodePublishVolumeRequest) error {
-	if resolveIdentity != nil {
-		sandboxID, err := resolveIdentity(req)
-		if err != nil {
-			return err
-		}
-		if sandboxID != "" {
-			req.VolumeContext["sandboxId"] = sandboxID
-		}
-	}
 	return storage.RunNodePublishVolume(ctx, driverName, req)
 }
 

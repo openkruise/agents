@@ -187,7 +187,8 @@ var MergeStorageAuthAnnotation func(explicit, generated string) (string, error)
 // only this request's annotations, never metadata inherited from another delivery.
 // The annotations provide explicit authorization that mount-derived metadata must
 // not silently replace when a request combines mounts with different providers.
-// Only the key returned by the build hook is read; unrelated metadata is ignored.
+// Only the key returned by the build hook is read. Each caller's existing
+// metadata restrictions apply before merging. A reserved key can still be generated.
 func BuildRequestStorageAuthAnnotation(ctx context.Context, client ctrlclient.Client, mounts []v1alpha1.CSIMountConfig, annotations map[string]string) (string, string, error) {
 	if BuildStorageAuthAnnotation == nil {
 		return "", "", nil
@@ -210,7 +211,11 @@ func BuildRequestStorageAuthAnnotation(ctx context.Context, client ctrlclient.Cl
 // provider-specific and pass through without interpretation.
 func validateMountAttributes(attributes map[string]string) error {
 	for key := range attributes {
-		if key == volumeAttributePath || key == volumeAttributeAuthType || strings.HasPrefix(key, csiStorageAttributeKeyPrefix) {
+		// Some CSI plugins trim and case-fold identity keys. Reject aliases
+		// before merging, without normalizing opaque client attributes.
+		identityKey := strings.TrimSpace(key)
+		if key == volumeAttributePath || strings.HasPrefix(key, csiStorageAttributeKeyPrefix) ||
+			strings.EqualFold(identityKey, volumeAttributeAuthType) || strings.EqualFold(identityKey, "sandboxId") {
 			return fmt.Errorf("attribute %q is reserved and cannot be set in dynamicVolumesMount.attributes", key)
 		}
 	}

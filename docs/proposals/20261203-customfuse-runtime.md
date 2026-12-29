@@ -32,7 +32,7 @@ to reuse a CSI plugin or provide a separate one.
 
 - Support standalone customfuse templates and coexistence with `csi`.
 - Preserve opaque client parameters rather than requiring object-storage fields.
-- Provide optional hooks for request authorization and identity extensions.
+- Allow extensions to merge authorized request metadata with generated metadata.
 - Do not install a default client image, implement a FUSE filesystem, or define
   an identity backend or provider-specific authorization policy.
 - Do not merge user containers into AIO or add driver/socket conflict detection.
@@ -104,13 +104,17 @@ A matching CSI sidecar is planned but not included in this change. Deployments
 must supply a compatible CSI Node service and expose its socket to
 the caller at `/var/run/csi/sockets/customfuseplugin.csi.openkruise.io/csi.sock`.
 This does not introduce discovery of arbitrary driver names or socket layouts.
-An optional identity resolver validates without mutating the request and may
-supply the identity during Mount; no resolver is installed by default.
+Dynamic mount attributes cannot supply `sandboxId` or `authType`, including
+case and whitespace variants. The community CLI does not issue identities.
 
 ### Authorization extension
 
-An optional merge hook receives explicit request metadata alongside generated
-authorization metadata, consistently for E2B Claim/Clone and SandboxClaim.
+The merge hook only sees metadata accepted by the entry point. E2B Claim and
+Clone reject caller-supplied `security.agents.kruise.io/storage-auth` with HTTP
+400 before mount resolution. The build hook may still generate this reserved
+key. For E2B, merging explicit input requires an allowed provider key.
+A Kubernetes SandboxClaim can carry an explicit storage-auth annotation in
+`spec.annotations`, subject to cluster admission policy.
 Only the annotation key returned by the existing build hook is considered.
 With no build hook, no authorization metadata is generated; with no merge hook,
 the existing generated value is retained. Hook failures propagate through the
@@ -140,6 +144,6 @@ ordering relative to a shared CSI plugin explicit.
 Unit tests cover standalone and coexisting templates, duplicate container names,
 missing templates, user ConfigMap merging, mount configuration preservation,
 opaque PV/request attributes, nil-hook behavior and request metadata forwarding.
-A provider test verifies that validation without an identity resolver accepts
+A provider test verifies that validation accepts
 non-object-storage parameters and leaves the request unchanged. These tests do
 not establish compatibility with every third-party CSI implementation.
