@@ -235,9 +235,9 @@ type TemplateBuildProvider interface {
 	// ResolveTemplateBuild selects the same Ready Build as creation. A name includes
 	// its visible history. Tags and exact IDs return only the selected Build.
 	// A missing group returns nil. An unavailable selection returns an error.
-	ResolveTemplateBuild(ctx context.Context, namespace, name, tag string) (*TemplateEntry, error)
+	ResolveTemplateBuild(ctx context.Context, namespace, name, tag string) (*TemplateBuildGroup, error)
 	// ListTemplateCatalog summarizes visible groups. A named lookup includes its Build history.
-	ListTemplateCatalog(ctx context.Context, namespace, name string) ([]TemplateEntry, error)
+	ListTemplateCatalog(ctx context.Context, namespace, name string) ([]TemplateBuildGroup, error)
 	// AssignTemplateBuildTags refreshes assignments on the selected Ready Build and returns its ID.
 	AssignTemplateBuildTags(ctx context.Context, namespace, name, targetTag string, tags []string) (string, error)
 	// RemoveTemplateBuildTags deletes the named tags from every non-deleting
@@ -246,9 +246,9 @@ type TemplateBuildProvider interface {
 	// PrepareBuildSandboxForUpload returns the active Draft's verified route,
 	// including the runtime token that authorizes uploads.
 	PrepareBuildSandboxForUpload(ctx context.Context, namespace, name string) (*sandboxroute.Route, error)
-	// ListTemplateBuilds enumerates Build Versions, optionally restricted to a logical template name.
+	// ListTemplateBuilds lists Builds, optionally restricted to a template name.
 	ListTemplateBuilds(ctx context.Context, namespace, name string) ([]TemplateBuild, error)
-	// DeleteTemplateBuild requests deletion of the selected Build revision.
+	// DeleteTemplateBuild requests deletion only if the selected Build still has the same UID.
 	DeleteTemplateBuild(ctx context.Context, build TemplateBuild) error
 }
 

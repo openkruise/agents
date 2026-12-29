@@ -284,7 +284,7 @@ func TestCatalogDeletePreconditions(t *testing.T) {
 			i, c := NewTestInfra(t)
 			v := readyBuildVersion()
 			v.Finalizers = []string{"keep"}
-			build := templateBuildFromVersion(t.Context(), v)
+			build := toTemplateBuild(t.Context(), v)
 			if tt.replaced {
 				v.UID = "replacement"
 			}
@@ -296,7 +296,7 @@ func TestCatalogDeletePreconditions(t *testing.T) {
 					require.NoError(t, c.Delete(t.Context(), v))
 					if tt.observedDeleting {
 						require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
-						build = templateBuildFromVersion(t.Context(), v)
+						build = toTemplateBuild(t.Context(), v)
 					}
 				}
 			}
@@ -309,7 +309,7 @@ func TestCatalogDeletePreconditions(t *testing.T) {
 					calls++
 					options := (&client.DeleteOptions{}).ApplyOptions(opts)
 					require.Equal(t, client.ObjectKeyFromObject(v), client.ObjectKeyFromObject(obj))
-					require.Equal(t, &metav1.Preconditions{UID: ptr.To(types.UID(build.Revision))}, options.Preconditions)
+					require.Equal(t, &metav1.Preconditions{UID: ptr.To(types.UID(build.UID))}, options.Preconditions)
 					require.Equal(t, ptr.To(metav1.DeletePropagationForeground), options.PropagationPolicy)
 					// The fake client only implements RV preconditions; simulate the API server's UID check.
 					if *options.Preconditions.UID != v.UID {
@@ -390,14 +390,14 @@ func TestPinnedTemplateBuildValidation(t *testing.T) {
 			i, c := NewTestInfra(t)
 			v := readyBuildVersion()
 			createBuildObject(t, c, v)
-			b := buildRefFromVersion(v)
+			b := toBuildRef(v)
 			if tt.mutate != nil {
 				tt.mutate(&b)
 			} else {
 				v.Generation++
 				require.NoError(t, c.Update(t.Context(), v))
 			}
-			_, err := getPinnedReadyVersion(t.Context(), i.Cache.GetClient(), &b)
+			_, err := getPinnedReadyBuild(t.Context(), i.Cache.GetClient(), &b)
 			assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 		})
 	}
@@ -455,7 +455,7 @@ func TestTemplateBuildClaimInventory(t *testing.T) {
 				i, c := NewTestInfra(t, config.SandboxManagerOptions{MaxClaimWorkers: 1})
 				v := readyBuildVersion()
 				createBuildObject(t, c, v)
-				b := buildRefFromVersion(v)
+				b := toBuildRef(v)
 				recorder := &resourceRecordingAdmission{}
 				opts := createOptions{build: &b, CreateSandboxOptions: infra.CreateSandboxOptions{
 					Namespace: v.Namespace, Source: b.Name, User: "test-user", CreateTimeout: time.Second,
@@ -519,7 +519,7 @@ func TestTemplateBuildMaterialization(t *testing.T) {
 	i, _ := NewTestInfra(t)
 	v, cp := capturedBuildFixture()
 	v.Labels[v1alpha1.LabelSandboxID] = "build-aaaaaaaaaaaac"
-	b := buildRefFromVersion(v)
+	b := toBuildRef(v)
 	candidate := pool.NewSandboxFromTemplate(v, templateMetadata(v, &b))
 	assert.NotContains(t, candidate.Labels, v1alpha1.LabelSandboxIsClaimed)
 	assert.NotContains(t, candidate.Annotations, v1alpha1.AnnotationOwner)

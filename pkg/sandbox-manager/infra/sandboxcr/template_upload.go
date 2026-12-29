@@ -113,7 +113,7 @@ func (i *Infra) initializeBuildUpload(ctx context.Context, draft *api.SandboxTem
 		infra: i, key: client.ObjectKeyFromObject(draft),
 		templateName: draft.Labels[api.LabelTemplateName], buildUID: draft.UID,
 	}
-	ctx = logs.Extend(ctx, "namespace", state.key.Namespace, "template", state.templateName, "buildID", buildIDFromVersion(draft))
+	ctx = logs.Extend(ctx, "namespace", state.key.Namespace, "template", state.templateName, "buildID", templateBuildID(draft))
 	if err := state.waitForReadySandbox(ctx); err != nil {
 		return nil, templateError(err, "wait for build sandbox %s", state.key.Name)
 	}

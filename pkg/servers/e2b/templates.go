@@ -165,7 +165,7 @@ func (sc *Controller) GetTemplate(r *http.Request) (web.ApiResponse[*models.Temp
 }
 
 // V2 queries use the template name alone, without a tag or a :default suffix.
-func (sc *Controller) templateHistory(r *http.Request) (*infra.TemplateEntry, *models.TemplateInfo, *web.ApiError) {
+func (sc *Controller) templateHistory(r *http.Request) (*infra.TemplateBuildGroup, *models.TemplateInfo, *web.ApiError) {
 	user := GetUserFromContext(r.Context())
 	if user == nil {
 		return nil, nil, &web.ApiError{Code: http.StatusUnauthorized, Message: msgUserNotFound}
@@ -237,7 +237,7 @@ func (sc *Controller) GetTemplateAlias(r *http.Request) (web.ApiResponse[models.
 			exists, err = sc.manager.TemplateExists(r.Context(), namespace, name)
 		} else {
 			// Both explicit tags and Build IDs must resolve to a Ready Build.
-			var entry *infra.TemplateEntry
+			var entry *infra.TemplateBuildGroup
 			entry, err = sc.manager.ResolveTemplateBuild(r.Context(), namespace, name, tag)
 			exists = entry != nil
 			if err == nil && !exists {
@@ -345,7 +345,7 @@ func templateDetail(info *models.TemplateInfo, builds []infra.TemplateBuild, lim
 	return web.ApiResponse[*models.Template]{Code: http.StatusOK, Body: detail, Headers: templatePageHeaders(next)}
 }
 
-func catalogEntryInfo(entry infra.TemplateEntry) *models.TemplateInfo {
+func catalogEntryInfo(entry infra.TemplateBuildGroup) *models.TemplateInfo {
 	info := catalogTemplateInfo(entry.Build, entry.BuildCount)
 	info.Namespace = entry.Build.Namespace
 	info.BuildStatus = catalogBuildStatus(entry.LatestBuild)

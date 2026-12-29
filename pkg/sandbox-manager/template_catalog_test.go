@@ -324,7 +324,7 @@ func TestResolveTemplateBuildReadsSelectedVersion(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, entry)
 			assert.Equal(t, pin, entry.Build.BuildID)
-			assert.Equal(t, string(winner.UID), entry.Build.Revision)
+			assert.Equal(t, string(winner.UID), entry.Build.UID)
 		})
 	}
 }

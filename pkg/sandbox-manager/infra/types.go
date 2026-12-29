@@ -28,9 +28,9 @@ type TemplateBuild struct {
 	Namespace string
 	Name      string
 	BuildID   string
-	// Revision is the opaque identity used for conditional deletion.
-	Revision string
-	State    templatebuild.State
+	// UID identifies this Build instance for conditional deletion.
+	UID   string
+	State templatebuild.State
 	// Deliverable reflects the backend's published-build eligibility check.
 	Deliverable bool
 	Message     string
@@ -81,10 +81,11 @@ type SubmitTemplateBuildOptions struct {
 	OpenKruise OpenKruiseTemplateBuildOptions
 }
 
-// TemplateEntry describes one logical template. Build is the default deliverable
-// version, or the latest version if none are deliverable. LatestBuild tracks
-// the most recent progress and CreatedAt is the oldest visible Build time.
-type TemplateEntry struct {
+// TemplateBuildGroup summarizes visible Builds for one namespace and template name.
+// Build holds the selection, which defaults to the newest deliverable Build
+// or the latest attempt if none are deliverable. LatestBuild tracks progress
+// and CreatedAt records the earliest visible Build time.
+type TemplateBuildGroup struct {
 	Build       TemplateBuild
 	LatestBuild TemplateBuild
 	CreatedAt   time.Time
@@ -180,7 +181,7 @@ type OpenKruiseCreateOptions struct {
 }
 
 // CreateSandboxOptions describes one creation request. The backend resolves
-// Source within the caller's scope and keeps the selected version private.
+// Source within the caller's scope and keeps the selected Build private.
 type CreateSandboxOptions struct {
 	// Namespace scopes source lookup in the selected backend.
 	Namespace string

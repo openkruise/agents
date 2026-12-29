@@ -236,7 +236,7 @@ func (i *Infra) DeleteTemplateBuild(ctx context.Context, build infra.TemplateBui
 		return nil // Deletion of this UID was already accepted.
 	}
 	version := &v1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: build.Namespace, Name: buildVersionPrefix + build.BuildID}}
-	uid := types.UID(build.Revision)
+	uid := types.UID(build.UID)
 	err := i.Cache.GetClient().Delete(ctx, version, client.Preconditions{UID: &uid}, client.PropagationPolicy(metav1.DeletePropagationForeground))
 	if err != nil {
 		if apierrors.IsNotFound(err) {
@@ -273,9 +273,9 @@ func patchBuild(ctx context.Context, c client.Client, before, desired client.Obj
 	return c.Patch(ctx, desired, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
-// Pin the version for one attempt. The claim worker reads the pool when it can pick.
-func (i *Infra) templateBuildPool(ctx context.Context, build *buildRef) (*claim.PinnedPool, error) {
-	version, err := getPinnedReadyVersion(ctx, i.Cache.GetClient(), build)
+// pinTemplateBuild rechecks the selected Build before each claim attempt.
+func (i *Infra) pinTemplateBuild(ctx context.Context, build *buildRef) (*claim.PinnedBuild, error) {
+	version, err := getPinnedReadyBuild(ctx, i.Cache.GetClient(), build)
 	if err != nil {
 		return nil, err
 	}
@@ -283,7 +283,7 @@ func (i *Infra) templateBuildPool(ctx context.Context, build *buildRef) (*claim.
 	if err != nil {
 		return nil, templateError(err, "compute revision for build %s", version.Name)
 	}
-	return &claim.PinnedPool{Version: version, Revision: revision, Metadata: templateMetadata(version, build)}, nil
+	return &claim.PinnedBuild{Version: version, Revision: revision, Metadata: templateMetadata(version, build)}, nil
 }
 
 // templateError classifies a Kubernetes failure of a template Build operation.

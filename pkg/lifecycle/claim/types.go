@@ -39,10 +39,10 @@ const (
 	LockTypeSpeculate = LockType("speculate")
 )
 
-// PinnedPool identifies a template revision, not a snapshot of available stock.
-type PinnedPool struct {
+// PinnedBuild binds a claim to one Build. Each attempt reads the current warm stock.
+type PinnedBuild struct {
 	Version  *v1alpha1.SandboxTemplate
-	Revision string
+	Revision string // Workload hash shared by equivalent Builds.
 	// Metadata supplies the delivery labels and cold-start identity for this attempt.
 	Metadata metav1.ObjectMeta
 }
@@ -54,8 +54,8 @@ type Options struct {
 	User string `json:"user"`
 	// Template specifies the pool to claim sandbox from, Required
 	Template string `json:"template"`
-	// PinnedPool replaces the named SandboxSet for this attempt.
-	PinnedPool *PinnedPool `json:"-"`
+	// PinnedBuild selects warm stock and the cold-start template for this attempt.
+	PinnedBuild *PinnedBuild `json:"-"`
 	// CandidateCounts is the maximum number of available sandboxes to select from the cache
 	CandidateCounts int                               `json:"candidateCounts"`
 	Admission       *sandboxresource.SandboxAdmission `json:"-"`

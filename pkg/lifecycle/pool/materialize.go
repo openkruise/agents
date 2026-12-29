@@ -72,9 +72,9 @@ func RevisionHash(spec *agentsv1alpha1.SandboxTemplateSpec) (string, error) {
 	return rand.SafeEncodeString(fmt.Sprint(hf.Sum32())), nil
 }
 
-// CandidatesForVersion keeps only pools still serving the indexed template
-// and revision. A rollout can leave old members in the index.
-func CandidatesForVersion(ctx context.Context, reader client.Reader, stock []*agentsv1alpha1.Sandbox, version *agentsv1alpha1.SandboxTemplate, revision string) ([]*agentsv1alpha1.Sandbox, error) {
+// CandidatesForBuild keeps Sandboxes whose pool still serves the Build's
+// template name and workload revision. A rollout can leave old members in the index.
+func CandidatesForBuild(ctx context.Context, reader client.Reader, stock []*agentsv1alpha1.Sandbox, version *agentsv1alpha1.SandboxTemplate, revision string) ([]*agentsv1alpha1.Sandbox, error) {
 	var candidates []*agentsv1alpha1.Sandbox
 	// Check the current reference once per pool, without modifying shared cache slices.
 	eligible := make(map[types.UID]bool)

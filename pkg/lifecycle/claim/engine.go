@@ -295,8 +295,8 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	// Apply the pinned template's labels on a private copy before webhook validation.
 	if lockType != LockTypeCreate {
 		sbx.Sandbox = sbx.Sandbox.DeepCopy()
-		if opts.PinnedPool != nil {
-			maps.Copy(sbx.Labels, opts.PinnedPool.Metadata.Labels)
+		if opts.PinnedBuild != nil {
+			maps.Copy(sbx.Labels, opts.PinnedBuild.Metadata.Labels)
 		}
 	}
 
@@ -666,7 +666,7 @@ func getPickFailureKey(sbx *v1alpha1.Sandbox) string {
 
 func listClaimCandidates(ctx context.Context, opts Options, cache infracache.Provider) ([]*v1alpha1.Sandbox, string, error) {
 	key := opts.Template
-	pin := opts.PinnedPool
+	pin := opts.PinnedBuild
 	if pin != nil {
 		key = infracache.BuildPoolKey(pin.Version.Labels[v1alpha1.LabelTemplateName], pin.Revision)
 	}
@@ -674,7 +674,7 @@ func listClaimCandidates(ctx context.Context, opts Options, cache infracache.Pro
 	if pin != nil {
 		indexed := len(objects)
 		if err == nil {
-			objects, err = pool.CandidatesForVersion(ctx, cache.GetClient(), objects, pin.Version, pin.Revision)
+			objects, err = pool.CandidatesForBuild(ctx, cache.GetClient(), objects, pin.Version, pin.Revision)
 		}
 		if err != nil {
 			return nil, "", WrapError(CodeUnavailable, err, "list warm sandboxes for version %s: %v", pin.Version.Name, err)
@@ -1056,7 +1056,7 @@ func newSandboxForClaim(ctx context.Context, opts Options, cache infracache.Prov
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	if pin := opts.PinnedPool; pin != nil {
+	if pin := opts.PinnedBuild; pin != nil {
 		return NewSandbox(pool.NewSandboxFromTemplate(pin.Version, pin.Metadata), cache), LockTypeCreate, nil
 	}
 

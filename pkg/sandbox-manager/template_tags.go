@@ -70,7 +70,7 @@ func latestTagAssignments(builds []infra.TemplateBuild, readyOnly bool) map[stri
 			continue
 		}
 		for tag, at := range buildTags(&build) {
-			if current, ok := latest[tag]; !ok || templatebuild.Newer(at, build.BuildID, current.AssignedAt, current.BuildID) {
+			if current, ok := latest[tag]; !ok || templatebuild.IsNewer(at, build.BuildID, current.AssignedAt, current.BuildID) {
 				latest[tag] = TemplateTagEntry{Tag: tag, BuildID: build.BuildID, AssignedAt: at}
 			}
 		}

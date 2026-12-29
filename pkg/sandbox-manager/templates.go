@@ -122,7 +122,7 @@ func (m *SandboxManager) GetTemplateBuild(ctx context.Context, opts infra.GetTem
 	return provider.GetTemplateBuild(ctx, opts)
 }
 
-// TemplateFromBuild describes the selected version, which may differ from the latest Build.
+// TemplateFromBuild describes the selected Build, which may differ from the latest attempt.
 func TemplateFromBuild(build infra.TemplateBuild) infra.TemplateInfo {
 	return infra.TemplateInfo{
 		Namespace: build.Namespace, Name: build.Name, Resources: build.Resources,
@@ -134,7 +134,7 @@ func TemplateFromBuild(build infra.TemplateBuild) infra.TemplateInfo {
 // Tagged and pinned references include only the selected Build.
 // Pass an empty tag for the default selection. A nil result without an error
 // lets the caller fall back to a legacy source.
-func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, ref, tag string) (*infra.TemplateEntry, error) {
+func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, ref, tag string) (*infra.TemplateBuildGroup, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return nil, nil
@@ -145,7 +145,7 @@ func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, re
 }
 
 // ListTemplateCatalog includes groups that have not yet produced a Ready Build.
-func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace string) ([]infra.TemplateEntry, error) {
+func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace string) ([]infra.TemplateBuildGroup, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return nil, nil
@@ -156,7 +156,7 @@ func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace stri
 }
 
 // GetCatalogEntry returns a template and its visible history from one observation.
-func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, namespace, name string) (*infra.TemplateEntry, error) {
+func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, namespace, name string) (*infra.TemplateBuildGroup, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return nil, nil
@@ -211,7 +211,7 @@ func (m *SandboxManager) TemplateExists(ctx context.Context, namespace, id strin
 	return slices.ContainsFunc(builds, func(build infra.TemplateBuild) bool { return !build.Deleting }), nil
 }
 
-// DeleteCatalogTemplate deletes a fixed request-time set of Build revisions. A later failure
+// DeleteCatalogTemplate deletes the Builds selected at request time. A later failure
 // never rolls back an accepted deletion or affects subsequently reserved Builds.
 func (m *SandboxManager) DeleteCatalogTemplate(ctx context.Context, poolNamespace, namespace, id string) (bool, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)

@@ -166,12 +166,12 @@ func TestTemplateBuildReadiness(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(v)
 			}
-			b := templateBuildFromVersion(t.Context(), v)
+			b := toTemplateBuild(t.Context(), v)
 			assert.Equal(t, tt.state, b.State)
-			assert.Equal(t, tt.checkpoint, buildRefFromVersion(v).CheckpointID)
+			assert.Equal(t, tt.checkpoint, toBuildRef(v).CheckpointID)
 			assert.Equal(t, tt.ready, b.Deliverable)
 			assert.Equal(t, "app", b.Name)
-			assert.Equal(t, string(v.UID), b.Revision)
+			assert.Equal(t, string(v.UID), b.UID)
 			if v.Generation != v.Status.ObservedGeneration {
 				assert.Empty(t, b.Message)
 			} else {
@@ -218,7 +218,7 @@ func TestTemplateBuildCheckpoint(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			v, cp := capturedBuildFixture()
-			b := buildRefFromVersion(v)
+			b := toBuildRef(v)
 			if tt.mutate != nil {
 				tt.mutate(cp, &b)
 			}
@@ -236,7 +236,7 @@ func TestCapturedTemplateCheckpointLookup(t *testing.T) {
 	i, c := NewTestInfra(t)
 	v, cp := capturedBuildFixture()
 	createBuildObject(t, c, v)
-	b := buildRefFromVersion(v)
+	b := toBuildRef(v)
 	cp.Name = "other"
 	createBuildObject(t, c, cp)
 	_, _, err := getTemplateBuildCheckpoint(t.Context(), i.Cache, &b)

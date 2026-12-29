@@ -68,9 +68,9 @@ func ValidateName(name string) error {
 	return nil
 }
 
-// Newer breaks ties between Build creation or tag assignment times by Build ID.
-func Newer(at time.Time, id string, current time.Time, currentID string) bool {
-	return at.After(current) || at.Equal(current) && id > currentID
+// IsNewer compares Build creation or tag assignment times and breaks ties by Build ID.
+func IsNewer(candidateTime time.Time, candidateID string, currentTime time.Time, currentID string) bool {
+	return candidateTime.After(currentTime) || candidateTime.Equal(currentTime) && candidateID > currentID
 }
 
 // State describes progress. A Ready Build may still be ineligible for delivery.

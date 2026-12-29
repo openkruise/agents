@@ -196,7 +196,7 @@ func (i *Infra) claimSandbox(ctx context.Context, request createOptions) (*Sandb
 		log.Info("try to claim sandbox", "retries", metrics.Retries)
 		if request.build != nil {
 			// Recheck the pinned Build without resolving the name or tag again.
-			opts.PinnedPool, err = i.templateBuildPool(claimCtx, request.build)
+			opts.PinnedBuild, err = i.pinTemplateBuild(claimCtx, request.build)
 			if err != nil {
 				metrics.LastError = err
 				metrics.RecordPickSandboxFailure("", err)
