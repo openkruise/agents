@@ -18,6 +18,7 @@ package sessionservice
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -221,6 +222,7 @@ func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.Ses
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].UID < sources[j].UID })
 	staleMembers := make(map[*agents.Sandbox]bool)
+	preferredRevision := migrationTargetRevision(ctx, parent)
 	for _, original := range sources {
 		if ctx.Err() != nil {
 			return changed, errors.Join(err, ctx.Err())
@@ -230,7 +232,7 @@ func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.Ses
 			waits[source.Name] = "waiting for a fresh source observation"
 			continue
 		}
-		taskChanged, taskErr := r.reconcileSourceBindings(ctx, parent, source, view, staleMembers, waits)
+		taskChanged, taskErr := r.reconcileSourceBindings(ctx, parent, source, view, staleMembers, waits, preferredRevision)
 		if taskErr == nil && len(view[source]) == 0 {
 			waits[source.Name] = ""
 		}
@@ -440,8 +442,31 @@ func movingSources(bindings map[*agents.Sandbox]sessionbinding.Bindings) []*agen
 	return sources
 }
 
+// Sessions run before replica reconciliation. A second template change can leave
+// status pointing at a superseded rollout, so verify the target without waiting
+// for a ControllerRevision read or write.
+func migrationTargetRevision(ctx context.Context, parent *agents.SessionService) string {
+	current, update := parent.Status.CurrentRevision, parent.Status.UpdateRevision
+	if current == "" || update == "" || current == update {
+		return ""
+	}
+	data, err := json.Marshal(parent.Spec.SandboxTemplateSpec)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Cannot verify rollout revision, using load-based migration order")
+		return ""
+	}
+	if provisionRevisionName(parent, data) != update {
+		return ""
+	}
+	return update
+}
+
 // reconcileSourceBindings drains batches using the service's shared private view.
-func (r *Reconciler) reconcileSourceBindings(ctx context.Context, parent *agents.SessionService, source *agents.Sandbox, bindings map[*agents.Sandbox]sessionbinding.Bindings, staleMembers map[*agents.Sandbox]bool, waits map[string]string) (changed bool, err error) {
+func (r *Reconciler) reconcileSourceBindings(
+	ctx context.Context, parent *agents.SessionService, source *agents.Sandbox,
+	bindings map[*agents.Sandbox]sessionbinding.Bindings, staleMembers map[*agents.Sandbox]bool,
+	waits map[string]string, preferredRevision string,
+) (changed bool, err error) {
 	ids := make([]string, 0, len(bindings[source]))
 	for id, record := range bindings[source] {
 		if isRetiring(source) || record.Phase == sessionbinding.Moving {
@@ -453,6 +478,7 @@ func (r *Reconciler) reconcileSourceBindings(ctx context.Context, parent *agents
 		migration := bindingMigration{
 			reconciler: r, parent: parent, source: source,
 			bindings: bindings, staleMembers: staleMembers,
+			preferredRevision: preferredRevision,
 		}
 		if err := migration.planBatch(ctx, ids); err != nil {
 			return changed, err
@@ -485,16 +511,17 @@ func (r *Reconciler) reconcileSourceBindings(ctx context.Context, parent *agents
 
 // bindingMigration journals all records that fit from one source to one target.
 type bindingMigration struct {
-	reconciler     *Reconciler
-	parent         *agents.SessionService
-	source, target *agents.Sandbox
-	records        sessionbinding.Bindings
-	sourceJournal  sessionbinding.Bindings
-	bindings       map[*agents.Sandbox]sessionbinding.Bindings
-	staleMembers   map[*agents.Sandbox]bool
-	changed        bool
-	sourceGone     bool
-	waitCounts     map[string]int
+	reconciler        *Reconciler
+	parent            *agents.SessionService
+	source, target    *agents.Sandbox
+	preferredRevision string
+	records           sessionbinding.Bindings
+	sourceJournal     sessionbinding.Bindings
+	bindings          map[*agents.Sandbox]sessionbinding.Bindings
+	staleMembers      map[*agents.Sandbox]bool
+	changed           bool
+	sourceGone        bool
+	waitCounts        map[string]int
 }
 
 func (m *bindingMigration) planBatch(ctx context.Context, ids []string) error {
@@ -693,7 +720,7 @@ func (m *bindingMigration) selectNewTarget(id string, record sessionbinding.Reco
 		}
 		candidates = append(candidates, box)
 	}
-	sortMigrationTargets(candidates, m.bindings)
+	sortMigrationTargets(candidates, m.bindings, m.preferredRevision)
 	// Encoding checks the whole journal. Try candidates in preference order
 	// and stop as soon as one has enough annotation space.
 	for _, box := range candidates {
@@ -787,10 +814,18 @@ func targetFits(box *agents.Sandbox, records sessionbinding.Bindings, id string,
 	return err == nil
 }
 
-// sortMigrationTargets prefers more free slots, then the lowest UID for ties.
+// Prefer updated members to avoid migrating again when old members drain.
+// Within each group, prefer more free slots, then the lowest UID for ties.
 // All targets share the service's session limit, so fewer bindings means more free slots.
-func sortMigrationTargets(candidates []*agents.Sandbox, bindings map[*agents.Sandbox]sessionbinding.Bindings) {
+func sortMigrationTargets(candidates []*agents.Sandbox, bindings map[*agents.Sandbox]sessionbinding.Bindings, preferredRevision string) {
 	sort.Slice(candidates, func(i, j int) bool {
+		if preferredRevision != "" {
+			iUpdated := candidates[i].Labels[sessionbinding.SessionServiceRevisionLabel] == preferredRevision
+			jUpdated := candidates[j].Labels[sessionbinding.SessionServiceRevisionLabel] == preferredRevision
+			if iUpdated != jUpdated {
+				return iUpdated
+			}
+		}
 		if len(bindings[candidates[i]]) != len(bindings[candidates[j]]) {
 			return len(bindings[candidates[i]]) < len(bindings[candidates[j]])
 		}
