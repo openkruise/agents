@@ -364,7 +364,7 @@ func TestInPlaceUpdateControl_Update_ConsecutiveRounds(t *testing.T) {
 				{name: "image delivered", target: setImage("test:v2"), wantImages: true},
 				{name: "resize delivered", target: setResources, wantImages: true, wantResources: true,
 					check: func(t *testing.T, state *InPlaceUpdateState) {
-						require.Equal(t, InPlaceUpdateContainerStatus{ImageID: "old-id", TargetImage: "test:v2"}, state.LastContainerStatuses["main"])
+						require.Equal(t, InPlaceUpdateContainerStatus{Image: "test:v1", ImageID: "old-id", TargetImage: "test:v2"}, state.LastContainerStatuses["main"])
 					}},
 				{name: "resources applied but old image running", kubelet: applyResources, wantImages: true, wantResources: true},
 				{name: "image running", kubelet: runImage, wantImages: true, wantResources: true, wantCompleted: true},
@@ -401,8 +401,8 @@ func TestInPlaceUpdateControl_Update_ConsecutiveRounds(t *testing.T) {
 				}, wantImages: true, wantResources: true,
 					check: func(t *testing.T, state *InPlaceUpdateState) {
 						require.Equal(t, map[string]InPlaceUpdateContainerStatus{
-							"main":    {ImageID: "old-id", TargetImage: "test:v3"},
-							"sidecar": {ImageID: "sidecar-old-id", TargetImage: "sidecar:v2"},
+							"main":    {Image: "test:v1", ImageID: "old-id", TargetImage: "test:v3"},
+							"sidecar": {Image: "sidecar:v1", ImageID: "sidecar-old-id", TargetImage: "sidecar:v2"},
 						}, state.LastContainerStatuses)
 					}},
 				{name: "only intermediate main image runs", kubelet: func(pod *corev1.Pod) {
@@ -2872,6 +2872,138 @@ func TestIsInplaceUpdateCompleted(t *testing.T) {
 			if !tt.expectTerminalErr && terminalErr != nil {
 				t.Errorf("Unexpected terminal error: %v", terminalErr)
 			}
+		})
+	}
+}
+
+func TestIsContainerImageUpdateCompleted(t *testing.T) {
+	const (
+		targetDigest = "sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a"
+		targetID     = "registry.k8s.io/pause@" + targetDigest
+		oldDigest    = "sha256:7031c1b283388d2c2e09b57badb803c05ebed362dc88d84b480cc47f72a21097"
+		oldID        = "registry.k8s.io/pause@" + oldDigest
+	)
+	running := corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	waiting := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}
+
+	tests := []struct {
+		name       string
+		previous   InPlaceUpdateContainerStatus
+		superseded bool
+		image      string
+		imageID    string
+		state      corev1.ContainerState
+		sameID     bool
+		want       bool
+	}{
+		{
+			name:     "digest target reported as a tag",
+			previous: InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", ImageID: oldID, TargetImage: "registry.k8s.io/pause@" + targetDigest},
+			image:    "registry.k8s.io/pause:3.10", imageID: targetID, state: running, want: true,
+		},
+		{
+			name:     "tag and digest target reported as a tag",
+			previous: InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", ImageID: oldID, TargetImage: "registry.k8s.io/pause:3.10@" + targetDigest},
+			image:    "registry.k8s.io/pause:3.10", imageID: targetID, state: running, want: true,
+		},
+		{
+			name:       "digest target after a superseded update",
+			previous:   InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", ImageID: oldID, TargetImage: "registry.k8s.io/pause@" + targetDigest},
+			superseded: true,
+			image:      "registry.k8s.io/pause:3.10", imageID: targetID, state: running, want: true,
+		},
+		{
+			name:     "digest target but the old image is running",
+			previous: InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", ImageID: oldID, TargetImage: "registry.k8s.io/pause@" + targetDigest},
+			image:    "registry.k8s.io/pause:3.9", imageID: oldID, state: running,
+		},
+		{
+			name:     "digest target but the container is not running",
+			previous: InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", ImageID: oldID, TargetImage: "registry.k8s.io/pause@" + targetDigest},
+			image:    "registry.k8s.io/pause:3.10", imageID: targetID, state: waiting,
+		},
+		{
+			name:     "tag target reported as another tag of the image",
+			previous: InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", ImageID: oldID, TargetImage: "registry.k8s.io/pause:3.10"},
+			image:    "registry.k8s.io/pause:latest", imageID: targetID, state: running, want: true,
+		},
+		{
+			name:       "changed image ID may belong to a superseded image",
+			previous:   InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", ImageID: oldID, TargetImage: "registry.k8s.io/pause:3.10"},
+			superseded: true,
+			image:      "registry.k8s.io/pause:latest", imageID: targetID, state: running,
+		},
+		{
+			name:     "old container restarted on a moved tag",
+			previous: InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", ImageID: oldID, TargetImage: "registry.k8s.io/pause:3.10"},
+			image:    "registry.k8s.io/pause:3.9", imageID: targetID, state: running,
+		},
+		{
+			name:     "old image reported under another repository",
+			previous: InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", ImageID: oldID, TargetImage: "registry.k8s.io/pause:3.10"},
+			image:    "mirror.test/pause:3.9", imageID: "mirror.test/pause@" + oldDigest, state: running,
+		},
+		{
+			name:     "old container reported with another name and image ID",
+			previous: InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", ImageID: oldID, TargetImage: "registry.k8s.io/pause:3.10"},
+			image:    "mirror.test/pause:3.9", imageID: "mirror.test/pause@" + targetDigest, state: running, sameID: true,
+		},
+		{
+			name:     "no image ID reported",
+			previous: InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", ImageID: oldID, TargetImage: "registry.k8s.io/pause:3.10"},
+			image:    "registry.k8s.io/pause:latest", state: running,
+		},
+		{
+			name:     "image ID unchanged",
+			previous: InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", ImageID: oldID, TargetImage: "registry.k8s.io/pause:3.10"},
+			image:    "registry.k8s.io/pause:latest", imageID: oldID, state: running,
+		},
+		{
+			name:     "no previous image recorded",
+			previous: InPlaceUpdateContainerStatus{ImageID: oldID, TargetImage: "registry.k8s.io/pause:3.10"},
+			image:    "registry.k8s.io/pause:latest", imageID: targetID, state: running,
+		},
+		{
+			name:     "no previous image ID recorded",
+			previous: InPlaceUpdateContainerStatus{Image: "registry.k8s.io/pause:3.9", TargetImage: "registry.k8s.io/pause:3.10"},
+			image:    "registry.k8s.io/pause:latest", imageID: targetID, state: running,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.previous.ContainerID = "containerd://old"
+			current := corev1.ContainerStatus{ContainerID: "containerd://new", Image: tt.image, ImageID: tt.imageID, State: tt.state}
+			if tt.sameID {
+				current.ContainerID = tt.previous.ContainerID
+			}
+			require.Equal(t, tt.want, isContainerImageUpdateCompleted(current, tt.previous, tt.superseded))
+		})
+	}
+}
+
+func TestRetainPendingUpdateObservations_ImageSuperseded(t *testing.T) {
+	current := map[string]corev1.ContainerStatus{"main": {
+		Name: "main", Image: "test:v1", ImageID: "v1-id",
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}}
+	tests := []struct {
+		name   string
+		before InPlaceUpdateContainerStatus
+		want   bool
+	}{
+		{name: "finished update", before: InPlaceUpdateContainerStatus{Image: "test:v0", ImageID: "v0-id", TargetImage: "test:v1"}},
+		{name: "unfinished update", before: InPlaceUpdateContainerStatus{Image: "test:v1", ImageID: "v1-id", TargetImage: "test:v2"}, want: true},
+		{name: "finished update recorded without the previous image", before: InPlaceUpdateContainerStatus{ImageID: "v0-id", TargetImage: "test:v1"}, want: true},
+		{name: "finished update recorded without a target", before: InPlaceUpdateContainerStatus{ImageID: "v0-id"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			previous := &InPlaceUpdateState{UpdateImages: true, LastContainerStatuses: map[string]InPlaceUpdateContainerStatus{"main": tt.before}}
+			next := InPlaceUpdateContainerStatus{Image: "test:v1", ImageID: "v1-id", TargetImage: "test:v3"}
+			state := &InPlaceUpdateState{UpdateImages: true, LastContainerStatuses: map[string]InPlaceUpdateContainerStatus{"main": next}}
+			retainPendingUpdateObservations(state, previous, &corev1.Pod{}, current)
+			require.Equal(t, tt.want, state.ImageSuperseded)
+			require.Equal(t, next, state.LastContainerStatuses["main"])
 		})
 	}
 }
