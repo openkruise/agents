@@ -151,13 +151,18 @@ def test_template_static_build_and_delivery(config, template_image, template, sa
 
 
 @pytest.mark.timeout(300)
-def test_template_static_warm_pool(template_image, template, sandbox_context):
-    """An equivalent Build can take the original Pod and cold-start independently."""
+@pytest.mark.parametrize("switch_pool", [False, True], ids=["equivalent-build", "different-template"])
+def test_template_static_warm_pool(template_image, template, sandbox_context, template_api, request, switch_pool):
+    """Reuse equivalent stock only while the pool serves the requested template."""
     name, opts, check_default = template
     first = Template.build(Template().from_image(template_image), name, **BUILD_RESOURCES, **opts)
     check_default(first)
     version = _only_version(name)
-    build = Template.build(Template().from_image(template_image), name, tags=["warm"], **BUILD_RESOURCES, **opts)
+    target, ref = name, f"{name}:warm"
+    if switch_pool:
+        target, ref = f"{name}-other", f"{name}:{first.build_id}"
+        request.addfinalizer(lambda: template_api("DELETE", f"/templates/{target}", 204))
+    build = Template.build(Template().from_image(template_image), target, tags=["warm"], **BUILD_RESOURCES, **opts)
     assert build.build_id != first.build_id
     namespace = version["metadata"]["namespace"]
     source = version["metadata"]["name"]
@@ -176,23 +181,34 @@ def test_template_static_warm_pool(template_image, template, sandbox_context):
                                       "-l", f"agents.kruise.io/sandbox-pool={pool}"))["items"]
         assert warm["metadata"]["labels"]["agents.kruise.io/sandbox-template"] == source
         assert warm["metadata"]["annotations"]["agents.kruise.io/template-name"] == name
-        sandbox = sandbox_context.add(Sandbox.create(template=f"{name}:warm", timeout=300, **opts))
+        if switch_pool:
+            # The old Pod still matches the workload hash after the pool changes templates.
+            new_source = f"st-{build.build_id}"
+            _kubectl("patch", "sandboxset", pool, "-n", namespace, "--type=merge", "-p",
+                     json.dumps({"spec": {"templateRef": {"name": new_source}}}))
+            switched = _kubectl("wait", "sandboxset", pool, "-n", namespace, "-o", "json",
+                                f"--for=jsonpath={{.status.currentRevision}}={new_source}", "--timeout=60s")
+            status = json.loads(switched)["status"]
+            assert status["updateRevision"] == warm["metadata"]["labels"]["agents.kruise.io/template-hash"]
+            assert status["availableReplicas"] == 1
+
+        sandbox = sandbox_context.add(Sandbox.create(template=ref, timeout=300, **opts))
         cr = get_sandbox_cr(sandbox)
-        assert cr["metadata"]["uid"] == warm["metadata"]["uid"]
-        assert cr["status"]["podInfo"]["podUID"] == warm["status"]["podInfo"]["podUID"]
-        assert cr["metadata"]["labels"]["agents.kruise.io/claim-method"] == "hot-start"
-        assert cr["metadata"]["annotations"]["agents.kruise.io/sandbox-template"] == source
-        assert not cr["metadata"].get("ownerReferences")
+        meta = cr["metadata"]
+        assert meta["annotations"]["agents.kruise.io/sandbox-template"] == source
+        assert not meta.get("ownerReferences")
+        if switch_pool:
+            assert meta["uid"] != warm["metadata"]["uid"]
+            assert meta["labels"]["agents.kruise.io/claim-method"] == "cold-start"
+            assert meta["annotations"]["agents.kruise.io/sandbox-priority"] == "100"
+        else:
+            assert meta["uid"] == warm["metadata"]["uid"]
+            assert cr["status"]["podInfo"]["podUID"] == warm["status"]["podInfo"]["podUID"]
+            assert meta["labels"]["agents.kruise.io/claim-method"] == "hot-start"
     finally:
         _kubectl("delete", "sandboxset", pool, "-n", namespace, "--cascade=foreground", "--timeout=60s")
 
-    assert sandbox.commands.run("echo warm").stdout.strip() == "warm"
-    sandbox_context.cleanup()
-    _kubectl("wait", "--for=delete", "pod", cr["status"]["podInfo"]["name"], "-n", namespace, "--timeout=60s")
-    cold = sandbox_context.add(Sandbox.create(template=f"{name}:{build.build_id}", timeout=300, **opts))
-    meta = get_sandbox_cr(cold)["metadata"]
-    assert meta["labels"]["agents.kruise.io/claim-method"] == "cold-start"
-    assert meta["annotations"]["agents.kruise.io/sandbox-template"] == f"st-{build.build_id}"
+    assert sandbox.commands.run("echo delivered").stdout.strip() == "delivered"
 
 
 def _check_build_history(api, name, first, second, opts):
@@ -244,23 +260,26 @@ def _check_build_history(api, name, first, second, opts):
     assert [tag.build_id for tag in Template.get_tags(name, **opts) if tag.tag == "default"] == [second]
     assert api("GET", f"/templates/{name}/tags/exists", params={"tag": "default"}).json()["exists"]
     assert api("GET", f"/templates/{name}/tags/count").json()["total"] == 5
-    groups = api("GET", f"/templates/{name}/tags/groups", params={
-        "sort": "name_asc", "tagsLimit": 1, "assignmentLimit": 1,
-    }).json()
+    groups_path = f"/templates/{name}/tags/groups"
+    params = {"sort": "name_asc", "tagsLimit": 1, "assignmentLimit": 1}
+    groups = api("GET", groups_path, params=params).json()
     assert [group["tag"] for group in groups["tags"]] == ["default"]
     assert groups["tags"][0]["hasMore"] is True
     assert groups["tags"][0]["assignments"][0]["buildId"] == second
-    assert groups["nextCursor"]
+    params["tagsCursor"] = groups["nextCursor"]
+    page = api("GET", groups_path, params=params).json()
+    assert [group["tag"] for group in page["tags"]] == ["release"]
 
 
 def _wait_missing(api, path):
     eventually(lambda: api("GET", path, (200, 404)).status_code, lambda code: code == 404, f"{path} no longer visible")
 
 
-def _reserve(template_api, name, opts, tags=()):
-    body = {"name": name, "cpuCount": BUILD_RESOURCES["cpu_count"], "memoryMB": BUILD_RESOURCES["memory_mb"], "tags": list(tags)}
+def _reserve(template_api, ref, opts, expected_tags=()):
+    body = {"name": ref, "cpuCount": BUILD_RESOURCES["cpu_count"], "memoryMB": BUILD_RESOURCES["memory_mb"]}
     draft = template_api("POST", "/v3/templates", 202, json=body).json()
-    assert draft["templateID"] == name and set(draft["tags"]) == {"default", *tags}
+    name = ref.partition(":")[0]
+    assert draft["templateID"] == name and set(draft["tags"]) == {"default", *expected_tags}
     build = BuildInfo(template_id=name, build_id=draft["buildID"], name=name, alias=name)
     assert Template.get_build_status(build, **opts).status == "waiting"
     return build
@@ -274,7 +293,7 @@ def _wait_draft_deleted(api, draft, meta):
 
 def test_template_draft_deletion(template, template_api):
     name, opts, _ = template
-    draft = _reserve(template_api, name, opts, tags=["draft"])
+    draft = _reserve(template_api, f"{name}: DrAfT ", opts, expected_tags=["draft"])
     detail = template_api("GET", f"/v2/templates/{name}").json()
     assert detail["buildStatus"] == "waiting" and detail["buildCount"] == 1
     assert "defaultBuild" not in detail
@@ -390,7 +409,8 @@ def _mock_checkpoint(cp, worker, expected_content, capture_succeeds):
 @pytest.mark.skipif(not os.environ.get("TEMPLATE_BUILD_PLACEHOLDER_IMAGE"),
                     reason="requires the Build Sandbox placeholder image and standalone gateway")
 @pytest.mark.parametrize("capture_succeeds", [True, False], ids=["capture-success", "capture-failure"])
-def test_template_copy_run_with_mock_checkpoint(config, template, tmp_path, template_image, template_api, capture_succeeds):
+def test_template_copy_run_with_mock_checkpoint(config, template, tmp_path, template_image, template_api,
+                                                sandbox_context, capture_succeeds):
     """A submitted build can finish after a newer build without reclaiming the default."""
     name, opts, check_default = template
     assert config.images.inplace_update != os.environ["TEMPLATE_BUILD_PLACEHOLDER_IMAGE"]
@@ -429,21 +449,28 @@ def test_template_copy_run_with_mock_checkpoint(config, template, tmp_path, temp
         newer = Template.build(Template().from_image(template_image), name, **BUILD_RESOURCES, **opts)
         check_default(newer)
     checkpoint_id = _mock_checkpoint(_get(namespace, "checkpoint", checkpoint), worker, name, capture_succeeds)
-    if capture_succeeds:
-        _wait_ready(build, opts)
-        ready = _get(namespace, "sandboxtemplate", worker_name)
-        assert ready["status"]["observedGeneration"] == ready["metadata"]["generation"]
-        assert next(c for c in ready["status"]["conditions"] if c["type"] == "BuildReady")["reason"] == "Captured"
-        assert ready["status"]["artifacts"] == [{"type": "checkpoint", "name": checkpoint, "value": checkpoint_id}]
-        check_default(newer)
-    else:
-        status = eventually(lambda: Template.get_build_status(build, **opts),
-                            lambda value: value.status == "error", "provider failure published")
-        assert "simulated E2E provider failure" in status.reason.message
-        failed = _get(namespace, "sandboxtemplate", worker_name)
-        assert next(c for c in failed["status"]["conditions"] if c["type"] == "BuildReady")["reason"] == "CaptureFailed"
-        assert not failed["status"].get("artifacts")
-        assert "defaultBuild" not in template_api("GET", f"/v2/templates/{name}").json()
-        _kubectl("wait", "--for=delete", "checkpoint", checkpoint, "-n", namespace, "--timeout=60s")
     for kind, resource in (("sandbox", worker_name), ("pod", worker[2]["name"])):
         _kubectl("wait", "--for=delete", kind, resource, "-n", namespace, "--timeout=60s")
+
+    version = _get(namespace, "sandboxtemplate", worker_name)
+    status = version["status"]
+    reason = next(c["reason"] for c in status["conditions"] if c["type"] == "BuildReady")
+    if capture_succeeds:
+        _wait_ready(build, opts)
+        assert status["observedGeneration"] == version["metadata"]["generation"]
+        assert reason == "Captured"
+        assert status["artifacts"] == [{"type": "checkpoint", "name": checkpoint, "value": checkpoint_id}]
+        check_default(newer)
+        # Pin the older captured Build. Kind can verify the restore request, but has no snapshot data.
+        sandbox = sandbox_context.add(Sandbox.create(template=f"{name}:{build.build_id}", timeout=300, **opts))
+        annotations = get_sandbox_cr(sandbox)["metadata"]["annotations"]
+        assert annotations["agents.kruise.io/sandbox-template"] == worker_name
+        assert annotations["agents.kruise.io/restore-from"] == checkpoint_id
+    else:
+        result = eventually(lambda: Template.get_build_status(build, **opts),
+                            lambda value: value.status == "error", "provider failure published")
+        assert "simulated E2E provider failure" in result.reason.message
+        assert reason == "CaptureFailed"
+        assert not status.get("artifacts")
+        assert "defaultBuild" not in template_api("GET", f"/v2/templates/{name}").json()
+        _kubectl("wait", "--for=delete", "checkpoint", checkpoint, "-n", namespace, "--timeout=60s")

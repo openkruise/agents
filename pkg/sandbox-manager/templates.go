@@ -155,8 +155,8 @@ func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace stri
 	return provider.ListTemplateCatalog(ctx, namespace, "")
 }
 
-// GetCatalogEntry returns a template and its visible history from one observation.
-func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, namespace, name string) (*infra.TemplateBuildGroup, error) {
+// GetTemplateBuildGroup returns a template and its visible history from one observation.
+func (m *SandboxManager) GetTemplateBuildGroup(ctx context.Context, poolNamespace, namespace, name string) (*infra.TemplateBuildGroup, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return nil, nil
@@ -166,14 +166,14 @@ func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, nam
 	if namespace == "" || name == "" {
 		return nil, managererrors.NewError(managererrors.ErrorBadRequest, "template history requires a namespace and name")
 	}
-	entries, err := provider.ListTemplateCatalog(ctx, namespace, name)
-	if err != nil || len(entries) == 0 {
+	groups, err := provider.ListTemplateCatalog(ctx, namespace, name)
+	if err != nil || len(groups) == 0 {
 		return nil, err
 	}
 	if _, err := m.checkTemplateNameConflict(ctx, poolNamespace, name); err != nil {
 		return nil, err
 	}
-	return &entries[0], nil
+	return &groups[0], nil
 }
 
 func (m *SandboxManager) TemplateExists(ctx context.Context, namespace, name string) (bool, error) {

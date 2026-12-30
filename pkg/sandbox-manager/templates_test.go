@@ -54,7 +54,7 @@ func TestTemplatesWithoutBuildSupport(t *testing.T) {
 	entries, err := m.ListTemplateCatalog(ctx, "default")
 	require.NoError(t, err)
 	assert.Empty(t, entries)
-	entry, err := m.GetCatalogEntry(ctx, "default", "default", "app")
+	entry, err := m.GetTemplateBuildGroup(ctx, "default", "default", "app")
 	require.NoError(t, err)
 	assert.Nil(t, entry)
 	exists, err := m.TemplateExists(ctx, "default", "app")

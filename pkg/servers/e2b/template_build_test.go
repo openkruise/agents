@@ -426,7 +426,7 @@ func createWarmBuildSandbox(t *testing.T, c client.Client, version *v1alpha1.San
 	require.NoError(t, err)
 	warm.Labels[v1alpha1.LabelTemplateHash] = revision
 
-	// The pool reference can change before the controller updates status.
+	// The pool can change while its old stock remains in the index.
 	set.Status = v1alpha1.SandboxSetStatus{CurrentRevision: ref.Name, UpdateRevision: revision}
 	switch scenario {
 	case "switched":
@@ -437,12 +437,21 @@ func createWarmBuildSandbox(t *testing.T, c client.Client, version *v1alpha1.San
 		set.Spec.TemplateRef.Name = other.Name
 	case "missing":
 		set.Spec.TemplateRef.Name = "st-" + siblingID
+	case "revision":
+		set.Status.UpdateRevision = "new-revision"
+	case "deleting":
+		set.Finalizers = []string{"test.kruise.io/hold"}
 	}
 	require.NoError(t, c.Create(ctx, set))
 	require.NoError(t, c.Status().Update(ctx, set))
 	warm.CreationTimestamp = metav1.Now()
 	warm.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(set, v1alpha1.SandboxSetControllerKind)}
-	if scenario == "locked" {
+	switch scenario {
+	case "replaced":
+		warm.OwnerReferences[0].UID = "old-pool-uid"
+	case "deleting":
+		require.NoError(t, c.Delete(ctx, set))
+	case "locked":
 		warm.Annotations[v1alpha1.AnnotationLock] = "other"
 	}
 	require.NoError(t, c.Create(ctx, warm))
@@ -476,6 +485,9 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 		{name: "pending stock falls back to build", ref: "app", warm: "pending"},
 		{name: "incompatible pool falls back to build", ref: "app", warm: "runtime"},
 		{name: "missing pool target falls back", ref: "app", warm: "missing"},
+		{name: "recreated pool rejects stock owned by the old UID", ref: "app", warm: "replaced"},
+		{name: "deleting pool rejects warm stock", ref: "app", warm: "deleting"},
+		{name: "pool update revision no longer matches stock", ref: "app", warm: "revision"},
 		{name: "pool switched to another template with the same revision", ref: "app", warm: "cross-name"},
 		{name: "pinned build shares stock with a sibling", ref: "app:" + pinned, warm: "sibling", wantHot: true},
 		{name: "pool switched to equivalent build before status sync", ref: "app", warm: "switched", wantHot: true},

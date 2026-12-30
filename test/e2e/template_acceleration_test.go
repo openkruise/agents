@@ -33,7 +33,7 @@ import (
 )
 
 var _ = Describe("SandboxTemplate image pre-pull", func() {
-	It("pulls the business image onto the selected worker after a static build becomes Ready", func(ctx SpecContext) {
+	DescribeTable("keeps the static Build Ready", func(ctx SpecContext, nodes int32, wantStatus metav1.ConditionStatus, wantReason string) {
 		worker := os.Getenv("TEMPLATE_PREPULL_NODE")
 		if worker == "" {
 			Skip("KruiseIntegration supplies a fresh Kind worker via TEMPLATE_PREPULL_NODE")
@@ -47,13 +47,17 @@ var _ = Describe("SandboxTemplate image pre-pull", func() {
 			return node.Status.Images, err
 		}
 		cached := ContainElement(HaveField("Names", ContainElement(image)))
-		Expect(nodeImages()).NotTo(cached)
+		selector := map[string]string{corev1.LabelHostname: worker}
+		if nodes == 0 {
+			selector[corev1.LabelHostname] = "missing-" + uuid.NewString()
+		} else {
+			Expect(nodeImages()).NotTo(cached)
+		}
 
 		ns := createNamespace(ctx)
 		DeferCleanup(func(ctx SpecContext) error {
 			return k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
 		})
-		selector := map[string]string{corev1.LabelHostname: worker}
 		version := &api.SandboxTemplate{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: ns, Name: "st-" + uuid.NewString(),
@@ -69,7 +73,7 @@ var _ = Describe("SandboxTemplate image pre-pull", func() {
 		}
 		Expect(k8sClient.Create(ctx, version)).To(Succeed())
 
-		By("Waiting for the Ready version and its ImagePullJob on exactly one node")
+		By("Checking the Ready version and its completed ImagePullJob")
 		Eventually(ctx, func(g Gomega) {
 			current := &api.SandboxTemplate{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(version), current)).To(Succeed())
@@ -83,15 +87,24 @@ var _ = Describe("SandboxTemplate image pre-pull", func() {
 			g.Expect(job.Spec.Selector.MatchLabels).To(Equal(selector))
 			g.Expect(job.Spec.CompletionPolicy.TTLSecondsAfterFinished).To(HaveValue(Equal(int32(3600))))
 			g.Expect(job.Status.Failed).To(BeZero(), job.Status.Message)
-			g.Expect(job.Status.Desired).To(Equal(int32(1)))
+			g.Expect(job.Status.CompletionTime).NotTo(BeNil())
+			g.Expect(job.Status.Desired).To(Equal(nodes))
 			g.Expect(job.Status.Succeeded).To(Equal(job.Status.Desired), job.Status.Message)
 			condition := meta.FindStatusCondition(current.Status.Conditions, api.SandboxTemplateConditionArtifactsAccelerationSucceeded)
 			g.Expect(condition).NotTo(BeNil())
-			g.Expect(condition.Status).To(Equal(metav1.ConditionTrue), condition.Message)
-			g.Expect(condition.Reason).To(Equal("Succeeded"))
+			g.Expect(condition.Status).To(Equal(wantStatus), condition.Message)
+			g.Expect(condition.Reason).To(Equal(wantReason))
+			if nodes == 0 {
+				g.Expect(condition.Message).To(ContainSubstring("targeted 0 nodes"))
+			}
 		}, 2*time.Minute, time.Second).Should(Succeed())
 
-		By("Confirming the kubelet reports the image in the worker cache")
-		Eventually(ctx, nodeImages, time.Minute, 2*time.Second).Should(cached)
-	})
+		if nodes > 0 {
+			By("Confirming the kubelet reports the image in the worker cache")
+			Eventually(ctx, nodeImages, time.Minute, 2*time.Second).Should(cached)
+		}
+	},
+		Entry("when the selected worker pulls the image", int32(1), metav1.ConditionTrue, "Succeeded"),
+		Entry("when pre-pull fails because no node matches", int32(0), metav1.ConditionFalse, "Failed"),
+	)
 })

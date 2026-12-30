@@ -94,7 +94,7 @@ func (sc *Controller) listTemplates(r *http.Request, v2 bool) (web.ApiResponse[[
 		response.Body = append(response.Body, legacyTemplateInfo(template, v2))
 	}
 	for _, entry := range entries {
-		info := catalogEntryInfo(entry)
+		info := catalogGroupInfo(entry)
 		if !v2 {
 			info.BuildStatus = catalogBuildStatus(entry.Build)
 		}
@@ -143,7 +143,7 @@ func (sc *Controller) GetTemplate(r *http.Request) (web.ApiResponse[*models.Temp
 			return response, templateAPIError(r, buildNamespace, catalogName, err)
 		}
 		if entry != nil {
-			info := catalogEntryInfo(*entry)
+			info := catalogGroupInfo(*entry)
 			return templateDetail(info, entry.Builds, limit, values.Get(nextTokenQuery)), nil
 		}
 	}
@@ -178,7 +178,7 @@ func (sc *Controller) templateHistory(r *http.Request) (*infra.TemplateBuildGrou
 	if normalized, _, apiErr := templateRef(name); apiErr == nil {
 		name = normalized
 		buildNamespace := sc.templateNamespace(user)
-		entry, err := sc.manager.GetCatalogEntry(r.Context(), namespace, buildNamespace, name)
+		entry, err := sc.manager.GetTemplateBuildGroup(r.Context(), namespace, buildNamespace, name)
 		if err != nil {
 			return nil, nil, templateAPIError(r, buildNamespace, name, err)
 		}
@@ -345,12 +345,12 @@ func templateDetail(info *models.TemplateInfo, builds []infra.TemplateBuild, lim
 	return web.ApiResponse[*models.Template]{Code: http.StatusOK, Body: detail, Headers: templatePageHeaders(next)}
 }
 
-func catalogEntryInfo(entry infra.TemplateBuildGroup) *models.TemplateInfo {
-	info := catalogTemplateInfo(entry.Build, entry.BuildCount)
-	info.Namespace = entry.Build.Namespace
-	info.BuildStatus = catalogBuildStatus(entry.LatestBuild)
-	info.CreatedAt = entry.CreatedAt
-	info.UpdatedAt = catalogBuildUpdatedAt(entry.LatestBuild)
+func catalogGroupInfo(group infra.TemplateBuildGroup) *models.TemplateInfo {
+	info := catalogTemplateInfo(group.Build, group.BuildCount)
+	info.Namespace = group.Build.Namespace
+	info.BuildStatus = catalogBuildStatus(group.LatestBuild)
+	info.CreatedAt = group.CreatedAt
+	info.UpdatedAt = catalogBuildUpdatedAt(group.LatestBuild)
 	return info
 }
 
