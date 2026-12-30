@@ -18,7 +18,6 @@ package sessionservice
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -450,12 +449,12 @@ func migrationTargetRevision(ctx context.Context, parent *agents.SessionService)
 	if current == "" || update == "" || current == update {
 		return ""
 	}
-	data, err := json.Marshal(parent.Spec.SandboxTemplateSpec)
+	name, _, err := templateRevision(parent)
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "Cannot verify rollout revision, using load-based migration order")
 		return ""
 	}
-	if provisionRevisionName(parent, data) != update {
+	if name != update {
 		return ""
 	}
 	return update
@@ -814,7 +813,10 @@ func targetFits(box *agents.Sandbox, records sessionbinding.Bindings, id string,
 	return err == nil
 }
 
-// Prefer updated members to avoid migrating again when old members drain.
+// Before ranking new targets, selectTarget keeps an existing Active binding
+// or a usable Moving target, even if it was chosen before the rollout.
+// Preferring updated members reduces repeat migrations, but a concurrent
+// scale-down can still drain an updated member.
 // Within each group, prefer more free slots, then the lowest UID for ties.
 // All targets share the service's session limit, so fewer bindings means more free slots.
 func sortMigrationTargets(candidates []*agents.Sandbox, bindings map[*agents.Sandbox]sessionbinding.Bindings, preferredRevision string) {
