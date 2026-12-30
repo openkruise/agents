@@ -134,14 +134,14 @@ func TemplateFromBuild(build infra.TemplateBuild) infra.TemplateInfo {
 // Tagged and pinned references include only the selected Build.
 // Pass an empty tag for the default selection. A nil result without an error
 // lets the caller fall back to a legacy source.
-func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, ref, tag string) (*infra.TemplateBuildGroup, error) {
+func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, name, tag string) (*infra.TemplateBuildGroup, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
-	return provider.ResolveTemplateBuild(ctx, namespace, ref, tag)
+	return provider.ResolveTemplateBuild(ctx, namespace, name, tag)
 }
 
 // ListTemplateCatalog includes groups that have not yet produced a Ready Build.
@@ -176,46 +176,25 @@ func (m *SandboxManager) GetCatalogEntry(ctx context.Context, poolNamespace, nam
 	return &entries[0], nil
 }
 
-// selectCatalogBuilds scopes ordinary names to their group. Build-shaped names
-// need a namespace snapshot so even a deleting exact ID shadows the group.
-func selectCatalogBuilds(ctx context.Context, provider infra.TemplateBuildProvider, namespace, id string) ([]infra.TemplateBuild, error) {
-	if id == "" {
-		return nil, nil
-	}
-	if !templatebuild.ValidID(id) {
-		return provider.ListTemplateBuilds(ctx, namespace, id)
-	}
-	builds, err := provider.ListTemplateBuilds(ctx, namespace, "")
-	if err != nil {
-		return nil, err
-	}
-	for i := range builds {
-		if builds[i].BuildID == id {
-			return builds[i : i+1], nil
-		}
-	}
-	return slices.DeleteFunc(builds, func(build infra.TemplateBuild) bool { return build.Name != id }), nil
-}
-
-func (m *SandboxManager) TemplateExists(ctx context.Context, namespace, id string) (bool, error) {
+func (m *SandboxManager) TemplateExists(ctx context.Context, namespace, name string) (bool, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
-	if !ok {
+	if !ok || name == "" {
 		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
-	builds, err := selectCatalogBuilds(ctx, provider, namespace, id)
+	builds, err := provider.ListTemplateBuilds(ctx, namespace, name)
 	if err != nil {
 		return false, err
 	}
 	return slices.ContainsFunc(builds, func(build infra.TemplateBuild) bool { return !build.Deleting }), nil
 }
 
-// DeleteCatalogTemplate deletes the Builds selected at request time. A later failure
-// never rolls back an accepted deletion or affects subsequently reserved Builds.
-func (m *SandboxManager) DeleteCatalogTemplate(ctx context.Context, poolNamespace, namespace, id string) (bool, error) {
+// DeleteCatalogTemplate snapshots the named template's Versions once per request.
+// Each delete is conditional on the UID observed in that snapshot.
+func (m *SandboxManager) DeleteCatalogTemplate(ctx context.Context, poolNamespace, namespace, name string) (bool, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
-	if !ok {
+	if !ok || name == "" {
 		return false, nil
 	}
 	if namespace == "" {
@@ -223,11 +202,11 @@ func (m *SandboxManager) DeleteCatalogTemplate(ctx context.Context, poolNamespac
 	}
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
-	selected, err := selectCatalogBuilds(ctx, provider, namespace, id)
+	selected, err := provider.ListTemplateBuilds(ctx, namespace, name)
 	if err != nil || len(selected) == 0 {
 		return false, err
 	}
-	if conflict, err := m.checkTemplateNameConflict(ctx, poolNamespace, id); err != nil {
+	if conflict, err := m.checkTemplateNameConflict(ctx, poolNamespace, name); err != nil {
 		return conflict, err
 	}
 	sort.Slice(selected, func(a, b int) bool { return selected[a].BuildID < selected[b].BuildID })

@@ -123,6 +123,7 @@ def test_template_static_build_and_delivery(config, template_image, template, sa
     _check_build_history(template_api, name, first.build_id, second.build_id, opts)
     pin = f"{name}:{first.build_id}"
     assert Template.exists(pin, **opts)
+    assert not Template.exists(first.build_id, **opts)
     template_api("POST", "/sandboxes", 400, json={"templateID": f"other:{first.build_id}", "timeout": 60})
     for ref, image in [(name, updated_image), (f"{name}:stable", template_image), (pin, template_image)]:
         sandbox = sandbox_context.add(Sandbox.create(template=ref, timeout=300, **opts))
@@ -137,14 +138,10 @@ def test_template_static_build_and_delivery(config, template_image, template, sa
             Template.remove_tags(name, ["stable"], **opts)
             eventually(lambda: template_api("GET", f"/templates/{name}/tags/exists", params={"tag": "stable"}).json(),
                        lambda value: not value["exists"], "stable tag removed")
-            template_api("DELETE", f"/templates/{second.build_id}", 204)
-            eventually(lambda: template_api("GET", f"/v2/templates/{name}").json(),
-                       lambda value: value["buildCount"] == 1 and value["defaultBuild"]["buildID"] == first.build_id,
-                       "default falls back to the surviving Ready Build")
-            template_api("POST", "/sandboxes", 400, json={"templateID": f"{name}:{second.build_id}", "timeout": 60})
             template_api("DELETE", f"/templates/{name}", 204)
             _wait_missing(template_api, f"/templates/aliases/{name}")
-            template_api("POST", "/sandboxes", 400, json={"templateID": name, "timeout": 60})
+            for deleted in (name, pin):
+                template_api("POST", "/sandboxes", 400, json={"templateID": deleted, "timeout": 60})
             assert sandbox.commands.run("echo still-running").stdout.strip() == "still-running"
 
         # SDK deletion is asynchronous. Free the kind worker's CPU before the next cold start.
@@ -192,7 +189,7 @@ def test_template_static_warm_pool(template_image, template, sandbox_context):
     assert sandbox.commands.run("echo warm").stdout.strip() == "warm"
     sandbox_context.cleanup()
     _kubectl("wait", "--for=delete", "pod", cr["status"]["podInfo"]["name"], "-n", namespace, "--timeout=60s")
-    cold = sandbox_context.add(Sandbox.create(template=build.build_id, timeout=300, **opts))
+    cold = sandbox_context.add(Sandbox.create(template=f"{name}:{build.build_id}", timeout=300, **opts))
     meta = get_sandbox_cr(cold)["metadata"]
     assert meta["labels"]["agents.kruise.io/claim-method"] == "cold-start"
     assert meta["annotations"]["agents.kruise.io/sandbox-template"] == f"st-{build.build_id}"

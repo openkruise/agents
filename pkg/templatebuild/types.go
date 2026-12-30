@@ -27,7 +27,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// ValidID identifies UUIDs reserved for build references.
+// ValidID recognizes Build UUIDs. Template names can also be UUIDs.
 func ValidID(id string) bool {
 	return uuid.Validate(id) == nil
 }

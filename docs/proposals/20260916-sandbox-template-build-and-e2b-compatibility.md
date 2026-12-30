@@ -68,7 +68,7 @@ does:
    produced. For a recipe without steps, she can use a warm Sandbox
    from a matching Build or start one from the image. No step runs
    again. She can ask by name (the newest successful attempt), by tag
-   (`python-agent:v1.1`), or pinned to one buildID.
+   (`python-agent:v1.1`), or by exact Build (`python-agent:<buildID>`).
 
 One way to picture it: the template name is the name of a dish, and each
 build is one attempt to cook that dish. Many attempts can run at the same
@@ -491,9 +491,15 @@ This section lists every HTTP route and the exact contract of each.
 Native and customized E2B entries use the same handlers and models. The
 customized entry keeps its existing `/kruise/api` prefix and
 Sandbox-address adaptation. Build IDs in E2B responses are UUIDs.
-Sandbox creation and tag assignment accept `name:buildID` to pin a
-Ready Build of that template in the caller's namespace. A missing or
-mismatched pin fails. A bare Build ID remains supported for creation.
+
+A bare reference always identifies a logical template by name, including
+UUID-shaped names. Use `name:buildID` to select a specific Ready Build.
+UUIDs are reserved for Build references in the tag position.
+
+Sandbox creation, V1 details, alias checks and tag assignment reject an
+explicit Build that is missing, belongs to another template or is not Ready.
+They never substitute another Build. Submission and status keep their
+explicit `buildID` path parameter.
 [Tags](#tags) describes resolution of `name:tag`.
 
 | Operation | HTTP route | Successful response |
@@ -502,7 +508,7 @@ mismatched pin fails. A bare Build ID remains supported for creation.
 | Probe COPY input | GET `/templates/{T}/files/{hash}` | 201 with `present: false`, the upload `url`, and the Build Sandbox runtime token in `headers.X-Access-Token`. |
 | Submit | POST `/v2/templates/{T}/builds/{buildID}` | Empty 202. |
 | Build status | GET `/templates/{T}/builds/{buildID}/status` | 200 with status, the requested templateID, Build UUID, the current progress entry when available, and a sanitized failure reason when applicable. |
-| Alias/existence | GET `/templates/aliases/{alias}` | 200 for a nonempty namespace-scoped Version group, or 404 when empty. Existence does not imply Ready. |
+| Alias/existence | GET `/templates/aliases/{alias}` | 200 for a nonempty group when checking `name` or `name:default`. Other tags and Build IDs require a matching Ready Build. A miss returns 404. |
 | Assign tags | POST `/templates/tags` | 201 with only the tags assigned by this request and the target Build UUID. |
 | Remove tags | DELETE `/templates/tags` | 204 after removing the named tags from every holder. |
 | List tags | GET `/templates/{T}/tags` | 200 with the latest assignment of each tag, including `default`, regardless of Build status. |
@@ -514,7 +520,7 @@ mismatched pin fails. A bare Build ID remains supported for creation.
 | Details (v1) | GET `/templates/{T}` | Template summary and visible Builds, newest first. Supports limit, nextToken and X-Next-Token. Pinned or tagged references return one matching Build. |
 | Details (v2) | GET `/v2/templates/{T}` | Template identity and latest buildStatus, plus defaultBuild only when a Ready Version exists. Use the template name without a tag. |
 | Build history | GET `/templates/{T}/builds` | Visible Builds newest first, including pending and failed Builds; supports statuses, tags, limit and nextToken. Explicit tags follow the most recent assignment to a Ready Build. The implicit default follows Build creation time. |
-| Delete | DELETE `/templates/{T}` | 204 after accepting cleanup of the request-time Version UID set. Delivered Sandboxes and referencing SandboxSets do not block deletion or get deleted. New Builds after the selection are unaffected. Non-default tag references use the full legacy Checkpoint ID and leave the Build group untouched. A missing Checkpoint also returns 204. |
+| Delete | DELETE `/templates/{T}` | 204 after accepting deletion of the Versions found under that name at request time. Delivered Sandboxes and referencing SandboxSets do not block deletion or get deleted. New Builds after the selection are unaffected. Non-default tag references use the full legacy Checkpoint ID and leave the Build group untouched. A missing Checkpoint also returns 204. |
 | Create instance | POST `/sandboxes` | 201 after existing delivery, runtime initialization, and request-level configuration. |
 
 ### Tags
@@ -998,24 +1004,26 @@ source to the backend. Templates and snapshots retain their separate
 management operations.
 
 Sandbox creation and V1 template details share the same Build lookup.
-They consult legacy sources only when no Build or group matches. A group
-without a Ready Build returns 400 on creation and 404 on V1 detail lookup.
+For a name or tag, they consult legacy sources only if the template group
+is absent. An exact Build reference never falls back. A group without a
+Ready Build returns 400 on creation and 404 on V1 detail lookup.
 
 | Resolved input | Delivery |
 | --- | --- |
 | Existing SandboxSet | The existing pool claim or on-demand creation policy. |
 | Group with a default Ready captured Version | Checkpoint clone using the artifact value and the accepted Version workload. The namespace/label, Version identity, and artifact ownership are validated before materialization. |
 | Group with a default Ready static Version | Claim a warm Sandbox with the same template name and workload revision, or cold-start from the selected Version. |
-| `name:buildID` or a bare Build ID | Static or captured delivery pinned to a Ready Build. A qualified pin must belong to that name. |
+| `name:buildID` | Static or captured delivery pinned to the specified Ready Build of that template. |
 | Existing legacy checkpoint ID | Restore the Checkpoint-owned recovery template. After a Build miss, the first matching pool or snapshot lookup wins. |
 | Group without an eligible Ready Version | Rejected. A cleanup-marked Version is never consumed, and a captured Build never falls back to its original image. |
 
 OpenKruise uses the same ordering for the catalog and named delivery.
 The newest deliverable Build wins, with larger Build IDs breaking ties.
 The catalog also reports the newest Build's progress independently.
-An exact Build ID needs one cached Version lookup. If a bare UUID is absent,
-the backend tries it as a template name. Tagged lookups use assignment
-time and verify that the selected Version still holds the tag.
+Name lookups use the template-name index, including for UUID-shaped names.
+For `name:buildID`, one cached Version lookup checks ownership and readiness.
+Tagged lookups use assignment time and verify that the selected Version
+still holds the tag.
 
 The backend pins the selected Version across retries and rechecks its
 readiness, template name, UID and checkpoint ID during preparation.
@@ -1126,8 +1134,9 @@ replay. New same-name Builds reserved after the selection remain usable.
 Repeated deletion is idempotent. If an individual delete fails after
 other deletes were accepted, completed deletions are not rolled back, and
 undeleted Versions remain eligible for a later deletion request. A new
-request selects its own current UID set; retry an individual Build ID to
-avoid including newer siblings. There is no group-wide deletion lock.
+request selects the current UIDs under the same name, including any Builds
+reserved since the previous request. The API has no per-Build delete
+operation or group-wide deletion lock.
 Existing SandboxSet and ordinary Checkpoint deletion behavior is unchanged.
 
 ## Security and Deployment
@@ -1229,7 +1238,8 @@ images are approved before the actual-environment run.
   fields; native and customized entries.
 - Namespace/label grouping and T/B matching.
 - Submit and status require a Build belonging to the named template.
-- Use the UUIDv4 returned by reservation for submission, status and delivery. Verify that template details, tag queries and history return the same ID.
+- Use the reservation UUID for submission and status, and `name:buildID` for pinned delivery. Verify that template details, tag queries and history return the same ID.
+- Create a template named after another template's Build UUID. Check that creation, detail, alias, tag assignment and deletion target the named group.
 - Reject UUID tags on reservation, assignment and removal.
 - Exercise A → B → A tag rollback, pinned creation and cross-template rejection.
 - Check V1 required summary fields and Build history pagination.

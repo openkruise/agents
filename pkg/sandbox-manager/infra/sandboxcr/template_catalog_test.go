@@ -93,16 +93,20 @@ func TestGetAndResolveTemplateBuild(t *testing.T) {
 				createBuildObject(t, c, v)
 			}
 			build, err := i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, Name: "app", BuildID: readyBuildID})
-			resolved, findErr := i.ResolveTemplateBuild(t.Context(), v.Namespace, readyBuildID, "")
-			require.NoError(t, findErr)
+			resolved, findErr := i.ResolveTemplateBuild(t.Context(), v.Namespace, "app", readyBuildID)
 			if tt.missing || tt.ordinary {
+				assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(findErr))
 				assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 				assert.Nil(t, resolved)
 			} else {
 				require.NoError(t, err)
+				require.NoError(t, findErr)
 				assert.Equal(t, readyBuildID, build.BuildID)
 				require.NotNil(t, resolved)
 				assert.Equal(t, build, resolved.Build)
+				bare, err := i.resolveBuildRef(t.Context(), v.Namespace, readyBuildID)
+				require.NoError(t, err)
+				assert.Nil(t, bare, "a bare UUID must not select a Build by ID")
 			}
 		})
 	}
@@ -195,7 +199,7 @@ func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	err = i.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Namespace: v.Namespace, BuildID: readyBuildID, Image: "busybox:1.37"})
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	_, err = i.ResolveTemplateBuild(t.Context(), v.Namespace, readyBuildID, "")
+	_, err = i.ResolveTemplateBuild(t.Context(), v.Namespace, "app", readyBuildID)
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	_, err = i.ResolveTemplateBuild(t.Context(), v.Namespace, "app", "")
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))

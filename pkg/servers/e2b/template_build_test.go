@@ -455,27 +455,29 @@ func createWarmBuildSandbox(t *testing.T, c client.Client, version *v1alpha1.San
 
 func TestTemplateBuildCreateDispatch(t *testing.T) {
 	runtimeURL, snapshotInit := testutils.NewInitRecorder(t, nil)
-	pinned := testutils.TemplateBuildID(7)
+	pinned, uuidName := testutils.TemplateBuildID(7), testutils.TemplateBuildID(8)
 	tests := []struct {
-		name, ref, warm                   string
+		name, ref, group, warm            string
 		captured, pending, withPool, skip bool
 		wantHot                           bool
 	}{
 		{name: "static latest", ref: "app"},
-		{name: "static pinned", ref: pinned},
+		{name: "static pinned", ref: "app:" + pinned},
+		{name: "UUID name matches another Build ID", ref: uuidName, group: uuidName},
+		{name: "pinned under UUID name", ref: uuidName + ":" + pinned, group: uuidName},
 		{name: "capture", ref: "app", captured: true},
 		{name: "capture skip init", ref: "app", captured: true, skip: true},
 		{name: "not ready", ref: "app", pending: true},
 		{name: "static build with existing pool", ref: "app", withPool: true},
 		{name: "tag takes warm build", ref: " APP : PrOd ", warm: "tagged", wantHot: true},
 		{name: "default skips the older tagged image", ref: "app: DeFaUlT ", warm: "tagged"},
-		{name: "pinned takes warm build", ref: pinned, warm: "ready", wantHot: true},
+		{name: "pinned takes warm build", ref: "app:" + pinned, warm: "ready", wantHot: true},
 		{name: "locked stock falls back to build", ref: "app", warm: "locked"},
 		{name: "pending stock falls back to build", ref: "app", warm: "pending"},
 		{name: "incompatible pool falls back to build", ref: "app", warm: "runtime"},
 		{name: "missing pool target falls back", ref: "app", warm: "missing"},
 		{name: "pool switched to another template with the same revision", ref: "app", warm: "cross-name"},
-		{name: "pinned build shares stock with a sibling", ref: pinned, warm: "sibling", wantHot: true},
+		{name: "pinned build shares stock with a sibling", ref: "app:" + pinned, warm: "sibling", wantHot: true},
 		{name: "pool switched to equivalent build before status sync", ref: "app", warm: "switched", wantHot: true},
 		{name: "different group falls back", ref: "app", warm: "group"},
 		{name: "deferred startup falls back", ref: "app", warm: "deferred"},
@@ -509,7 +511,11 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 				})
 			})
 			t.Cleanup(cleanup)
-			v := newCatalogFixture(t, c, "sandbox-system", "app", pinned, v1alpha1.SandboxTemplatePhaseReady, 100, func(v *v1alpha1.SandboxTemplate) {
+			group := cmp.Or(tt.group, "app")
+			if group == uuidName {
+				newCatalogFixture(t, c, "sandbox-system", "other", uuidName, v1alpha1.SandboxTemplatePhaseReady, 200, nil)
+			}
+			v := newCatalogFixture(t, c, "sandbox-system", group, pinned, v1alpha1.SandboxTemplatePhaseReady, 100, func(v *v1alpha1.SandboxTemplate) {
 				v.Labels["scope"] = "manager"
 				v.Spec.Backend = v1alpha1.SandboxTemplateBackendKubernetes
 				v.Spec.StartupMode = v1alpha1.StartupModeImmediate
@@ -550,10 +556,10 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 			}
 			require.Nil(t, e)
 			require.Equal(t, 201, resp.Code)
-			assert.Equal(t, "app", resp.Body.TemplateID)
+			assert.Equal(t, group, resp.Body.TemplateID)
 			stored := GetSandbox(t, resp.Body.SandboxID, c)
 			assert.Equal(t, "sandbox-system", stored.Namespace)
-			assert.Equal(t, "app", stored.Labels[v1alpha1.LabelSandboxTemplate])
+			assert.Equal(t, group, stored.Labels[v1alpha1.LabelSandboxTemplate])
 			assert.Equal(t, v1alpha1.False, stored.Labels[v1alpha1.LabelAllowInternetAccess])
 			assert.Equal(t, "manager", stored.Labels["scope"])
 			assert.Equal(t, v1alpha1.SandboxSourceE2B, stored.Labels[v1alpha1.LabelSandboxSource])
@@ -564,7 +570,7 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 			assert.NotContains(t, stored.Labels, v1alpha1.LabelTemplateName)
 			if tt.wantHot {
 				assert.Equal(t, warm.UID, stored.UID)
-				assert.Equal(t, "app", stored.Annotations[v1alpha1.AnnotationTemplateName])
+				assert.Equal(t, group, stored.Annotations[v1alpha1.AnnotationTemplateName])
 				assert.Equal(t, warm.Labels[v1alpha1.LabelSandboxTemplate], stored.Annotations[v1alpha1.AnnotationSandboxTemplate])
 				assert.Equal(t, v1alpha1.ClaimMethodHotStart, stored.Labels[v1alpha1.LabelSandboxClaimMethod])
 			} else {

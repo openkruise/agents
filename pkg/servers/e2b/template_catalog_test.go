@@ -97,7 +97,7 @@ func TestTemplateCatalogListAndDetails(t *testing.T) {
 	assert.Equal(t, []string{"app"}, info.Names)
 	assert.Equal(t, envdVersion, info.EnvdVersion)
 	lists = 0
-	for _, id := range []string{"app:default", testutils.TemplateBuildID(0)} {
+	for _, id := range []string{"app:default", "app:" + testutils.TemplateBuildID(0)} {
 		detail, err := sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": id}, adminTestUser()))
 		require.Nil(t, err)
 		want := 1
@@ -114,8 +114,57 @@ func TestTemplateCatalogListAndDetails(t *testing.T) {
 		assert.Nil(t, detail.Body.Builds[want-1].FinishedAt, "unknown finish time must not be fabricated")
 	}
 	assert.Equal(t, 1, lists, "one group read for the name and none for an exact pin")
-	_, err = sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": testutils.TemplateBuildID(1)}, adminTestUser()))
+	_, err = sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "app:" + testutils.TemplateBuildID(1)}, adminTestUser()))
 	assertTemplateError(t, err, 404) // An exact pin cannot fall back to another Ready Build.
+}
+
+func TestTemplateUUIDNameCollidesWithBuildID(t *testing.T) {
+	sc, c := setupTemplateAPI(t)
+	user := adminTestUser()
+	name, id := testutils.TemplateBuildID(0), testutils.TemplateBuildID(1)
+	newCatalogFixture(t, c, "sandbox-system", "app", name, v1alpha1.SandboxTemplatePhaseReady, 100, nil)
+	req := func(ref string) *http.Request {
+		return NewRequest(t, nil, nil, map[string]string{"templateID": ref}, user)
+	}
+	alias := func() *http.Request {
+		return NewRequest(t, nil, nil, map[string]string{"alias": name}, user)
+	}
+	_, err := sc.GetTemplate(req(name))
+	assertTemplateError(t, err, http.StatusNotFound)
+	_, err = sc.GetTemplateAlias(alias())
+	assertTemplateError(t, err, http.StatusNotFound)
+
+	draft, err := sc.ReserveTemplate(NewRequest(t, nil, map[string]string{"name": name}, nil, user))
+	require.Nil(t, err)
+	assert.Equal(t, name, draft.Body.TemplateID)
+	newCatalogFixture(t, c, "sandbox-system", name, id, v1alpha1.SandboxTemplatePhaseReady, 200, nil)
+	for _, pin := range []string{name, draft.Body.BuildID} {
+		_, err = sc.GetTemplate(req(name + ":" + pin))
+		assertTemplateError(t, err, http.StatusNotFound)
+	}
+	for _, ref := range []string{name, name + ":default", name + ":" + id} {
+		detail, err := sc.GetTemplate(req(ref))
+		require.Nil(t, err, ref)
+		assert.Equal(t, id, detail.Body.BuildID, ref)
+	}
+	v2, err := sc.GetTemplateV2(req(name))
+	require.Nil(t, err)
+	require.NotNil(t, v2.Body.DefaultBuild)
+	assert.Equal(t, id, v2.Body.DefaultBuild.BuildID)
+	found, err := sc.GetTemplateAlias(alias())
+	require.Nil(t, err)
+	assert.Equal(t, name, found.Body.TemplateID)
+	assigned, err := sc.AssignTemplateTags(NewRequest(t, nil, map[string]any{"target": name, "tags": []string{"stable"}}, nil, user))
+	require.Nil(t, err)
+	assert.Equal(t, id, assigned.Body.BuildID)
+
+	_, err = sc.DeleteTemplate(req(name))
+	require.Nil(t, err)
+	_, err = sc.GetTemplateAlias(alias())
+	assertTemplateError(t, err, http.StatusNotFound)
+	original, err := sc.GetTemplate(req("app:" + name))
+	require.Nil(t, err)
+	assert.Equal(t, name, original.Body.BuildID)
 }
 
 func TestTemplateCatalogProjection(t *testing.T) {
@@ -272,7 +321,7 @@ func TestTemplateCatalogScopeAndAliasFallback(t *testing.T) {
 	normalized, apiErr := sc.GetTemplateAlias(alias(" App "))
 	require.Nil(t, apiErr)
 	assert.Equal(t, "app", normalized.Body.TemplateID)
-	for _, name := range []string{"app", "app:default", testutils.TemplateBuildID(0), "legacy-pool", "legacy.pool", "tags"} {
+	for _, name := range []string{"app", "app:default", "legacy-pool", "legacy.pool", "tags"} {
 		got, err := sc.GetTemplateAlias(alias(name))
 		require.Nil(t, err, name)
 		assert.Equal(t, strings.TrimSuffix(name, ":default"), got.Body.TemplateID)

@@ -210,7 +210,7 @@ func (i *Infra) resolveBuildRef(ctx context.Context, namespace, source string) (
 }
 
 // Only a name lookup returns the group alongside the pinned Version.
-// A bare UUID can also name a template. A qualified pin must match its template.
+// A UUID selects a Build only after the colon. A bare UUID is a template name.
 func (i *Infra) selectReadyTemplateBuild(ctx context.Context, namespace, name, tag string) (*v1alpha1.SandboxTemplate, []v1alpha1.SandboxTemplate, error) {
 	if name == "" || i.outsideBuildCache(namespace) {
 		return nil, nil, nil
@@ -224,12 +224,6 @@ func (i *Infra) selectReadyTemplateBuild(ctx context.Context, namespace, name, t
 			return nil, nil, managererrors.NewError(managererrors.ErrorNotFound, "template %s has no Ready build %s", name, tag)
 		}
 		return version, nil, nil
-	}
-	if tag == "" && templatebuild.ValidID(name) {
-		version, err := i.readyBuildByID(ctx, namespace, name)
-		if version != nil || err != nil {
-			return version, nil, err
-		}
 	}
 	versions, err := i.listTemplateBuilds(ctx, namespace, name)
 	if err != nil || len(versions) == 0 {

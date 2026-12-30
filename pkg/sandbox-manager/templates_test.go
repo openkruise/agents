@@ -46,8 +46,8 @@ func TestTemplatesWithoutBuildSupport(t *testing.T) {
 	createCatalogVersion(t, c, testutils.NewTemplateVersion("default", "app", id, v1alpha1.SandboxTemplatePhaseReady, 100))
 	// Expose only ordinary Sandbox operations, even though the underlying store has a Build.
 	m.infra = struct{ infra.Infrastructure }{m.infra}
-	for _, ref := range []string{"app", id} {
-		build, err := m.ResolveTemplateBuild(ctx, "default", ref, "")
+	for _, tag := range []string{"", id} {
+		build, err := m.ResolveTemplateBuild(ctx, "default", "app", tag)
 		require.NoError(t, err)
 		assert.Nil(t, build)
 	}
@@ -255,7 +255,7 @@ func TestCreateStaticBuildSkipsPoolLookup(t *testing.T) {
 		},
 	})
 	_, err := m.CreateSandbox(t.Context(), CreateSandboxOptions{Infra: infra.CreateSandboxOptions{
-		Source:    id,
+		Source:    "app:" + id,
 		Namespace: build.Namespace,
 		User:      "user",
 	}})

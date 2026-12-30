@@ -138,7 +138,7 @@ func TestTemplateTagRollback(t *testing.T) {
 		assert.Equal(t, "default", tagList.Body[0].Tag)
 		assert.Equal(t, testutils.TemplateBuildID(1), tagList.Body[0].BuildID)
 		assert.Equal(t, id, tagList.Body[1].BuildID)
-		for _, ref := range []string{"app:stable", "app:" + id, id} {
+		for _, ref := range []string{"app:stable", "app:" + id} {
 			details, err := sc.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": ref}, user))
 			require.Nil(t, err)
 			assert.Equal(t, id, details.Body.BuildID, ref)

@@ -116,7 +116,7 @@ func (sc *Controller) listTemplates(r *http.Request, v2 bool) (web.ApiResponse[[
 	return response, nil
 }
 
-// GetTemplate returns a specific template by ID
+// GetTemplate looks up a template by name, optionally qualified by a tag or Build ID.
 func (sc *Controller) GetTemplate(r *http.Request) (web.ApiResponse[*models.Template], *web.ApiError) {
 	var response web.ApiResponse[*models.Template]
 	log := klog.FromContext(r.Context())
@@ -260,7 +260,7 @@ func (sc *Controller) GetTemplateAlias(r *http.Request) (web.ApiResponse[models.
 	return web.ApiResponse[models.TemplateAliasResponse]{Code: http.StatusOK, Body: models.TemplateAliasResponse{TemplateID: alias, Public: false}}, nil
 }
 
-// DeleteTemplate deletes a template (checkpoint and its associated sandbox template)
+// DeleteTemplate deletes a named template group or a legacy checkpoint.
 func (sc *Controller) DeleteTemplate(r *http.Request) (web.ApiResponse[struct{}], *web.ApiError) {
 	var response web.ApiResponse[struct{}]
 	templateID := r.PathValue("templateID")
@@ -276,11 +276,11 @@ func (sc *Controller) DeleteTemplate(r *http.Request) (web.ApiResponse[struct{}]
 	namespace := sc.getNamespaceOfUser(user)
 	// Only untagged references and :default can delete catalog entries.
 	// Keep other references intact for legacy checkpoint lookup.
-	if catalogID, tag, apiErr := templateRef(templateID); apiErr == nil && tag == "" {
+	if catalogName, tag, apiErr := templateRef(templateID); apiErr == nil && tag == "" {
 		buildNamespace := sc.templateNamespace(user)
-		handled, err := sc.manager.DeleteCatalogTemplate(ctx, namespace, buildNamespace, catalogID)
+		handled, err := sc.manager.DeleteCatalogTemplate(ctx, namespace, buildNamespace, catalogName)
 		if err != nil {
-			return response, templateAPIError(r, buildNamespace, catalogID, err)
+			return response, templateAPIError(r, buildNamespace, catalogName, err)
 		}
 		if handled {
 			return web.ApiResponse[struct{}]{Code: http.StatusNoContent, EmptyBody: true}, nil
