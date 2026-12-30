@@ -17,12 +17,18 @@ limitations under the License.
 package sandbox
 
 import (
+	"net/http"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -45,6 +51,12 @@ func newSandboxTestManager(t *testing.T) ctrl.Manager {
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
+		MapperProvider: func(_ *rest.Config, _ *http.Client) (meta.RESTMapper, error) {
+			mapper := meta.NewDefaultRESTMapper(scheme.PrioritizedVersionsAllGroups())
+			mapper.Add(corev1.SchemeGroupVersion.WithKind("PersistentVolumeClaim"), meta.RESTScopeNamespace)
+			return mapper, nil
+		},
+		Cache: ctrlcache.Options{ReaderFailOnMissingInformer: true},
 	})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -78,4 +90,7 @@ func TestSandboxReconciler_SetupWithManager(t *testing.T) {
 	if err := r.SetupWithManager(mgr); err != nil {
 		t.Fatalf("SandboxReconciler.SetupWithManager: unexpected error: %v", err)
 	}
+	// A read can reach the not-started cache only if setup registered the informer.
+	err := mgr.GetCache().Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "volume"}, &corev1.PersistentVolumeClaim{})
+	require.ErrorAs(t, err, new(*ctrlcache.ErrCacheNotStarted))
 }
