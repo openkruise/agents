@@ -37,7 +37,26 @@ import (
 
 const templateRequestTimeout = 30 * time.Second
 
-func (m *SandboxManager) CreateTemplateBuild(ctx context.Context, opts infra.CreateTemplateBuildOptions) (string, error) {
+type TemplateDefinition = infra.TemplateDefinition
+
+func (m *SandboxManager) CreateTemplate(ctx context.Context, poolNamespace, namespace, name string, definition TemplateDefinition) (TemplateInfo, error) {
+	if namespace == "" || name == "" {
+		return TemplateInfo{}, managererrors.NewError(managererrors.ErrorBadRequest, "template creation requires a namespace and name")
+	}
+	if key := templatebuild.ReservedMetadataKey(definition.Labels, definition.Annotations); key != "" {
+		return TemplateInfo{}, managererrors.NewError(managererrors.ErrorBadRequest, "reserved template metadata key %q", key)
+	}
+	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
+	defer cancel()
+	if err := m.checkTemplateCreation(ctx, poolNamespace, name); err != nil {
+		return TemplateInfo{}, err
+	}
+	return m.infra.CreateTemplate(ctx, infra.CreateTemplateOptions{
+		Namespace: namespace, Name: name, BuildID: uuid.NewString(), Definition: definition,
+	})
+}
+
+func (m *SandboxManager) CreateTemplateBuild(ctx context.Context, poolNamespace string, opts infra.CreateTemplateBuildOptions) (string, error) {
 	provider, ok := m.infra.(infra.TemplateBuildProvider)
 	if !ok {
 		return "", managererrors.ErrTemplateBuildUnsupported
@@ -46,6 +65,9 @@ func (m *SandboxManager) CreateTemplateBuild(ctx context.Context, opts infra.Cre
 	defer cancel()
 	if opts.CPUCount <= 0 || opts.MemoryMB <= 0 || opts.MemoryMB > math.MaxInt64/(1024*1024) {
 		return "", managererrors.NewError(managererrors.ErrorBadRequest, "template build CPU and memory must be positive")
+	}
+	if err := m.checkTemplateCreation(ctx, poolNamespace, opts.Name); err != nil {
+		return "", err
 	}
 	opts.BuildID = uuid.NewString()
 	// The worker's upload route uses a short ID when enabled. Otherwise reuse
@@ -144,15 +166,44 @@ func (m *SandboxManager) ResolveTemplateBuild(ctx context.Context, namespace, na
 	return provider.ResolveTemplateBuild(ctx, namespace, name, tag)
 }
 
-// ListTemplateCatalog includes groups that have not yet produced a Ready Build.
-func (m *SandboxManager) ListTemplateCatalog(ctx context.Context, namespace string) ([]infra.TemplateBuildGroup, error) {
-	provider, ok := m.infra.(infra.TemplateBuildProvider)
-	if !ok {
-		return nil, nil
-	}
+// TemplateInfo is the template summary exposed to protocol adapters.
+type TemplateInfo = infra.TemplateInfo
+
+// ListTemplates includes templates that are still being prepared.
+func (m *SandboxManager) ListTemplates(ctx context.Context, namespace string) ([]TemplateInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
 	defer cancel()
-	return provider.ListTemplateCatalog(ctx, namespace, "")
+	return m.infra.ListTemplates(ctx, namespace)
+}
+
+// GetTemplate looks up a logical name, regardless of readiness.
+func (m *SandboxManager) GetTemplate(ctx context.Context, namespace, name string) (TemplateInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
+	defer cancel()
+	return m.getTemplate(ctx, infra.GetTemplateOptions{Namespace: namespace, Name: name})
+}
+
+func (m *SandboxManager) getTemplate(ctx context.Context, opts infra.GetTemplateOptions) (TemplateInfo, error) {
+	if opts.Namespace == "" || opts.Name == "" {
+		return TemplateInfo{}, managererrors.NewError(managererrors.ErrorBadRequest, "template lookup requires a namespace and name")
+	}
+	return m.infra.GetTemplate(ctx, opts)
+}
+
+// DeleteTemplate takes a single snapshot, even when no revisions are visible.
+func (m *SandboxManager) DeleteTemplate(ctx context.Context, namespace, name string) error {
+	ctx, cancel := context.WithTimeout(ctx, templateRequestTimeout)
+	defer cancel()
+	selected, err := m.getTemplate(ctx, infra.GetTemplateOptions{Namespace: namespace, Name: name, NoWait: true})
+	if err != nil {
+		if managererrors.GetErrCode(err) == managererrors.ErrorNotFound {
+			return nil
+		}
+		return err
+	}
+	return m.infra.DeleteTemplate(ctx, infra.DeleteTemplateOptions{
+		Namespace: namespace, Name: name, Revisions: selected.Revisions,
+	})
 }
 
 // GetTemplateBuildGroup returns a template and its visible history from one observation.
@@ -222,11 +273,20 @@ func (m *SandboxManager) DeleteCatalogTemplate(ctx context.Context, poolNamespac
 	return true, nil
 }
 
-// A Build already exists. Check for visible name collisions without waiting
-// for an unrelated pool or checkpoint to appear.
+// A failed lookup cannot establish that a template name is available.
+func (m *SandboxManager) checkTemplateCreation(ctx context.Context, poolNamespace, name string) error {
+	conflict, err := m.checkTemplateNameConflict(ctx, poolNamespace, name)
+	if err != nil && !conflict {
+		return managererrors.WrapError(managererrors.ErrorUnavailable, err, "check template name %q: %v", name, err)
+	}
+	return err
+}
+
+// Check the same pool names and checkpoint IDs that Sandbox creation can
+// resolve. For admins this scope extends beyond the template namespace.
 // Deletion needs to distinguish a confirmed conflict from a lookup failure.
 func (m *SandboxManager) checkTemplateNameConflict(ctx context.Context, namespace, name string) (bool, error) {
-	found, err := m.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: namespace, Name: name, NoWait: true})
+	found, err := m.HasPool(ctx, infra.HasPoolOptions{Namespace: namespace, Name: name, NoWait: true})
 	if err == nil && !found {
 		found, err = m.HasCheckpoint(ctx, infra.HasCheckpointOptions{Namespace: namespace, CheckpointID: name, NoWait: true})
 	}

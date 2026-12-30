@@ -432,7 +432,9 @@ func (i *Infra) NamespaceExists(ctx context.Context, namespace string) (bool, er
 	return err == nil, err
 }
 
-func (i *Infra) HasTemplate(ctx context.Context, opts infra.HasTemplateOptions) (bool, error) {
+var _ infra.PoolProvider = (*Infra)(nil)
+
+func (i *Infra) HasPool(ctx context.Context, opts infra.HasPoolOptions) (bool, error) {
 	_, err := i.Cache.PickSandboxSet(ctx, cache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: opts.Name, NoWait: opts.NoWait})
 	if errors.Is(err, cache.ErrSandboxSetNotFound) {
 		return false, nil
@@ -448,7 +450,7 @@ func (i *Infra) HasCheckpoint(ctx context.Context, opts infra.HasCheckpointOptio
 	return err == nil, err
 }
 
-func (i *Infra) ListTemplates(ctx context.Context, namespace string) ([]infra.TemplateInfo, error) {
+func (i *Infra) ListPools(ctx context.Context, namespace string) ([]infra.TemplateInfo, error) {
 	if i.Cache == nil {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "template cache unavailable")
 	}
@@ -463,7 +465,7 @@ func (i *Infra) ListTemplates(ctx context.Context, namespace string) ([]infra.Te
 	return out, nil
 }
 
-func (i *Infra) GetTemplate(ctx context.Context, namespace, name string) (infra.TemplateInfo, error) {
+func (i *Infra) GetPool(ctx context.Context, namespace, name string) (infra.TemplateInfo, error) {
 	if i.Cache == nil {
 		return infra.TemplateInfo{}, managererrors.NewError(managererrors.ErrorUnavailable, "template cache unavailable")
 	}

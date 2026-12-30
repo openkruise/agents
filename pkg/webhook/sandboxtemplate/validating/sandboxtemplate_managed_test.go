@@ -125,6 +125,20 @@ func TestManagedTemplateAdmission(t *testing.T) {
 			v.Spec.Template.Spec.Containers[1].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("0")
 			v.Spec.Template.Spec.Containers[1].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("0")
 		}},
+		{name: "Pod validation requires containers", object: draft, mutate: func(v *api.SandboxTemplate) {
+			v.Spec.Template.Spec.Containers = nil
+		}},
+		{name: "Pod validation requires a container name", object: submitted, mutate: func(v *api.SandboxTemplate) {
+			v.Spec.Template.Spec.Containers[0].Name = ""
+		}},
+		{name: "Pod validation rejects ephemeral containers", object: submitted, mutate: func(v *api.SandboxTemplate) {
+			v.Spec.Template.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+				EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+					Name: "debug", Image: "debug:latest",
+					ImagePullPolicy: corev1.PullAlways, TerminationMessagePolicy: corev1.TerminationMessageReadFile,
+				},
+			}}
+		}},
 		{name: "Pod validation rejects duplicate Draft container names", object: multiDraft, mutate: func(v *api.SandboxTemplate) {
 			v.Spec.Template.Spec.Containers[1].Name = v.Spec.Template.Spec.Containers[0].Name
 		}},

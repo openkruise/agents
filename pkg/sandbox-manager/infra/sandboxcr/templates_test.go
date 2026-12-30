@@ -93,7 +93,7 @@ func TestTemplateScopeLabels(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			i := &Infra{sandboxNamespace: tt.namespace, sandboxLabelSelector: tt.selector}
-			got, err := i.templateScopeLabels("default", "app", readyBuildID)
+			got, err := i.templateScopeLabels("default", "app", readyBuildID, nil)
 			if tt.invalid {
 				assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 			} else {
@@ -583,4 +583,125 @@ func TestTemplateError(t *testing.T) {
 			assert.Contains(t, err.Error(), "operation v")
 		})
 	}
+}
+
+func TestCreateStaticTemplate(t *testing.T) {
+	i, c := NewTestInfra(t)
+	i.sandboxLabelSelector = "scope=manager"
+	ctx := t.Context()
+	opts := infra.CreateTemplateOptions{
+		Namespace: "team-a", Name: "app", BuildID: readyBuildID,
+		Definition: infra.TemplateDefinition{
+			Labels: map[string]string{"env": "dev"}, Annotations: map[string]string{"note": "app"},
+			PodWorkloadV1: []byte(`{
+				"containers":[{"name":"main","image":"app","volumeMounts":[{"name":"data","mountPath":"/data"},{"name":"scratch","mountPath":"/scratch"}]},{"name":"side","image":"busybox"}],
+				"volumes":[{"name":"scratch","ephemeral":{"volumeClaimTemplate":{
+					"metadata":{"labels":{"env":"dev"},"annotations":{"example.com/note":"cache"}},
+					"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}}
+				}}}],
+				"volumeClaimTemplates":[{"metadata":{"name":"data"},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}}}],
+				"persistentContents":["ip","memory","filesystem"],"pauseStrategy":{"type":"Hibernate"},
+				"runtimes":[{"name":"agent-runtime"},{"name":"traffic-proxy"}],"checkpoint":{"enable":false}
+			}`),
+		},
+	}
+	info, err := i.CreateTemplate(ctx, opts)
+	require.NoError(t, err)
+	assert.Equal(t, templatebuild.Pending, info.State)
+	assert.False(t, info.Deliverable)
+	var v v1alpha1.SandboxTemplate
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: "st-" + opts.BuildID}, &v))
+	assert.Equal(t, v1alpha1.SandboxTemplateBackendKubernetes, v.Spec.Backend)
+	assert.Equal(t, "manager", v.Labels["scope"])
+	assert.Equal(t, "dev", v.Labels["env"])
+	assert.Equal(t, "app", v.Annotations["note"])
+	assert.NotContains(t, v.Labels, sandboxid.LabelKey)
+	assert.True(t, sandboxtemplate.IsSubmitted(&v))
+	assert.Nil(t, v.Spec.BuildOptions)
+	assert.Equal(t, []string{"ip", "memory", "filesystem"}, v.Spec.PersistentContents)
+	assert.Equal(t, &v1alpha1.CheckpointStrategy{Enable: false}, v.Spec.Checkpoint)
+	assert.Equal(t, []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "traffic-proxy"}}, v.Spec.Runtimes)
+	var boxes v1alpha1.SandboxList
+	require.NoError(t, c.List(ctx, &boxes))
+	assert.Empty(t, boxes.Items)
+
+	// Only the controller can publish readiness. Delivery reuses the selected Version.
+	v.Status.Phase = v1alpha1.SandboxTemplatePhaseReady
+	v.Status.ObservedGeneration = v.Generation
+	require.NoError(t, c.Status().Update(ctx, &v))
+	ref, err := i.resolveBuildRef(ctx, opts.Namespace, opts.Name)
+	require.NoError(t, err)
+	require.NotNil(t, ref)
+	pinned, err := i.pinTemplateBuild(ctx, ref)
+	require.NoError(t, err)
+	box := pinned.Version
+	assert.Equal(t, v.Name, box.Name)
+	assert.Len(t, box.Spec.Template.Spec.Containers, 2)
+	assert.Len(t, box.Spec.VolumeClaimTemplates, 1)
+	require.Len(t, box.Spec.Template.Spec.Volumes, 1)
+	claim := box.Spec.Template.Spec.Volumes[0].Ephemeral.VolumeClaimTemplate
+	assert.Equal(t, "dev", claim.Labels["env"])
+	assert.Equal(t, "cache", claim.Annotations["example.com/note"])
+	assert.Equal(t, v.Spec.PersistentContents, box.Spec.PersistentContents)
+	assert.Equal(t, v.Spec.PauseStrategy, box.Spec.PauseStrategy)
+}
+
+func TestCreateStaticTemplateErrors(t *testing.T) {
+	resource := schema.GroupResource{Resource: "sandboxtemplates"}
+	for _, tt := range []struct {
+		name  string
+		cause error
+		code  managererrors.ErrorCode
+	}{
+		{"policy denied", apierrors.NewForbidden(resource, "app", errors.New("denied by policy")), managererrors.ErrorInternal},
+		{"invalid", apierrors.NewBadRequest("invalid template"), managererrors.ErrorBadRequest},
+		{"unavailable", apierrors.NewServiceUnavailable("offline"), managererrors.ErrorUnavailable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			i, _ := NewTestInfra(t)
+			i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
+				Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+					return tt.cause
+				},
+			})
+			_, err := i.CreateTemplate(t.Context(), infra.CreateTemplateOptions{
+				Namespace: "team-a", Name: "app", BuildID: readyBuildID,
+				Definition: infra.TemplateDefinition{PodWorkloadV1: []byte(`{"containers":[{"name":"app","image":"a"}]}`)},
+			})
+			assert.Equal(t, tt.code, managererrors.GetErrCode(err))
+			assert.ErrorIs(t, err, tt.cause)
+		})
+	}
+}
+
+func TestRejectStaticTemplate(t *testing.T) {
+	i, c := NewTestInfra(t)
+	i.sandboxLabelSelector = "scope=manager"
+	for _, tt := range []struct{ spec, field string }{
+		{`{"containers":[{"name":"app"}]}`, "image"},
+		{`{"containers":[{"name":"app","image":" "}]}`, "image"},
+		{`{"containers":[{"name":"app","image":"a"},{"name":"side"}]}`, "image"},
+		{`{"containers":[{"name":"app","image":"a"}],"checkpoint":{"enable":true}}`, "checkpoint"},
+		{`{"backend":"k8s"}`, "backend"},
+		{`{"containers":[{"name":"app","image":"a"}],"persistentContents":["memory","unsupported"]}`, "persistentContents[1]"},
+		{`{"containers":[{"name":"app","image":"a"}],"runtimes":[{}]}`, "runtimes[0].name"},
+		{`{"containers":[{"name":"app","image":"a"}],"runtimes":[{"name":"agent-runtime"},{"name":"bad_name"}]}`, "runtimes[1].name"},
+		{`{"containers":[{"name":"app","image":"a","securityContext":{"privileged":true}}]}`, "privileged"},
+		{`{"containers":[{"name":"app","image":"a"}],"hostNetwork":true}`, "host"},
+		{`{"containers":[{"name":"app","image":"a"}],"volumes":[{"name":"tmp","ephemeral":{"volumeClaimTemplate":{"metadata":{"annotations":{"agents.kruise.io/owner":"user"}}}}}]}`, "agents.kruise.io/owner"},
+		{`{"containers":[{"name":"app","image":"a"}],"volumes":[{"name":"tmp","ephemeral":{"volumeClaimTemplate":{"metadata":{"labels":{"e2b.agents.kruise.io/template-name":"other"}}}}}]}`, "e2b.agents.kruise.io/template-name"},
+		{`{"containers":[{"name":"app","image":"a"}],"volumes":[{"name":"host","hostPath":{"path":"/"}}]}`, "hostPath"},
+	} {
+		t.Run(tt.field, func(t *testing.T) {
+			_, err := i.CreateTemplate(t.Context(), infra.CreateTemplateOptions{
+				Namespace: "default", Name: "app", BuildID: readyBuildID,
+				Definition: infra.TemplateDefinition{PodWorkloadV1: []byte(tt.spec)},
+			})
+			assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err))
+			assert.ErrorContains(t, err, tt.field)
+		})
+	}
+	var versions v1alpha1.SandboxTemplateList
+	require.NoError(t, c.List(t.Context(), &versions))
+	assert.Empty(t, versions.Items)
 }

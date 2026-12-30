@@ -563,12 +563,13 @@ func newStopProbeManager(t *testing.T, stop func()) *sandboxmanager.SandboxManag
 }
 
 func TestControllerRunStartsDedicatedObservabilityListener(t *testing.T) {
-	sc := NewController(ControllerOptions{Port: 8080, MetricsPort: 9090})
+	sc := NewController(ControllerOptions{Port: 8080, MetricsPort: 9090, CustomPort: 8081, KeyConfig: &keys.Config{}})
 	sc.registerRoutes()
 	sc.manager = newStopProbeManager(t, func() {})
 
 	apiAddr := make(chan string, 1)
 	metricsAddr := make(chan string, 1)
+	templateAddr := make(chan string, 1)
 	sc.server.Addr = "127.0.0.1:0"
 	sc.server.BaseContext = func(listener net.Listener) context.Context {
 		apiAddr <- listener.Addr().String()
@@ -577,6 +578,14 @@ func TestControllerRunStartsDedicatedObservabilityListener(t *testing.T) {
 	sc.metricsServer.Addr = "127.0.0.1:0"
 	sc.metricsServer.BaseContext = func(listener net.Listener) context.Context {
 		metricsAddr <- listener.Addr().String()
+		return context.Background()
+	}
+
+	require.NotNil(t, sc.customServer)
+	assert.Equal(t, network.ListenAddress(sc.mgrOpts.BindAddress, 8081), sc.customServer.Addr)
+	sc.customServer.Addr = "127.0.0.1:0"
+	sc.customServer.BaseContext = func(listener net.Listener) context.Context {
+		templateAddr <- listener.Addr().String()
 		return context.Background()
 	}
 
@@ -607,6 +616,7 @@ func TestControllerRunStartsDedicatedObservabilityListener(t *testing.T) {
 	}
 	controlAddr := waitAddr("control API", apiAddr)
 	observabilityAddr := waitAddr("observability", metricsAddr)
+	customAddr := waitAddr("custom template", templateAddr)
 
 	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	t.Cleanup(client.CloseIdleConnections)
@@ -640,6 +650,14 @@ func TestControllerRunStartsDedicatedObservabilityListener(t *testing.T) {
 	assert.Equal(t, http.StatusMethodNotAllowed, code)
 	code, _ = fetch(observabilityAddr, "/sandboxes")
 	assert.Equal(t, http.StatusNotFound, code)
+	code, _ = fetch(customAddr, "/v1/templates")
+	assert.Equal(t, http.StatusUnauthorized, code)
+	code, _ = fetch(customAddr, "/health")
+	assert.Equal(t, http.StatusNotFound, code)
+	for _, addr := range []string{controlAddr, observabilityAddr} {
+		code, _ = fetch(addr, "/v1/templates")
+		assert.Equal(t, http.StatusNotFound, code)
+	}
 }
 
 func TestControllerShutdownStopsManagerAfterHTTPShutdown(t *testing.T) {

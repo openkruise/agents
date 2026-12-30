@@ -3108,9 +3108,9 @@ func TestPickAnAvailableSandbox_PrefersMatchingRevision(t *testing.T) {
 			require.NoError(t, err)
 			err = c.Status().Update(t.Context(), sbs)
 			require.NoError(t, err)
-			hasTemplate, err := testInfra.HasTemplate(t.Context(), infra.HasTemplateOptions{Name: template})
+			hasPool, err := testInfra.HasPool(t.Context(), infra.HasPoolOptions{Name: template})
 			require.NoError(t, err)
-			require.True(t, hasTemplate)
+			require.True(t, hasPool)
 
 			now := metav1.Now()
 			ownerRefs := []metav1.OwnerReference{*metav1.NewControllerRef(sbs, v1alpha1.SandboxSetControllerKind)}

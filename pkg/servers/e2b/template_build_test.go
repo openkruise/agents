@@ -468,12 +468,13 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 	runtimeURL, snapshotInit := testutils.NewInitRecorder(t, nil)
 	pinned, uuidName := testutils.TemplateBuildID(7), testutils.TemplateBuildID(8)
 	tests := []struct {
-		name, ref, group, warm, wantVersion string
-		captured, pending, withPool, skip   bool
-		mode                                v1alpha1.StartupMode
-		wantHot                             bool
+		name, ref, group, warm, wantVersion       string
+		captured, pending, withPool, skip, custom bool
+		mode                                      v1alpha1.StartupMode
+		wantHot                                   bool
 	}{
 		{name: "static latest", ref: "app"},
+		{name: "custom multi-container", ref: "app", custom: true},
 		{name: "static pinned", ref: "app:" + pinned},
 		{name: "UUID name matches another Build ID", ref: uuidName, group: uuidName},
 		{name: "pinned under UUID name", ref: uuidName + ":" + pinned, group: uuidName},
@@ -532,20 +533,38 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 			if group == uuidName {
 				newCatalogFixture(t, c, "sandbox-system", "other", uuidName, v1alpha1.SandboxTemplatePhaseReady, 200, nil)
 			}
-			v := newCatalogFixture(t, c, "sandbox-system", group, pinned, v1alpha1.SandboxTemplatePhaseReady, 100, func(v *v1alpha1.SandboxTemplate) {
-				v.Labels["scope"] = "manager"
-				v.Spec.Backend = v1alpha1.SandboxTemplateBackendKubernetes
-				v.Spec.StartupMode = cmp.Or(tt.mode, v1alpha1.StartupModeImmediate)
-				v.Spec.Template.Labels = map[string]string{"app": "python", "scope": "pod"}
-				v.Spec.Template.Annotations = map[string]string{"source": "recipe"}
-				v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
-				if tt.pending {
-					v.Status.Phase = v1alpha1.SandboxTemplatePhasePending
-				}
-				if tt.captured {
-					v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "cp-id"}}
-				}
-			})
+			var v *v1alpha1.SandboxTemplate
+			if tt.custom {
+				response, apiErr := sc.createCustomTemplate(NewRequest(t, nil, map[string]any{
+					"name": "app", "backend": "k8s",
+					"metadata": map[string]any{"labels": map[string]string{"scope": "manager"}},
+					"spec":     corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:v1"}, {Name: "side", Image: "side:v1"}}},
+				}, nil, adminTestUser()))
+				require.Nil(t, apiErr)
+				require.Equal(t, tt.ref, response.Body.TemplateID)
+				var versions v1alpha1.SandboxTemplateList
+				require.NoError(t, c.List(t.Context(), &versions))
+				require.Len(t, versions.Items, 1)
+				v = &versions.Items[0]
+				v.Status.Phase = v1alpha1.SandboxTemplatePhaseReady
+				v.Status.ObservedGeneration = v.Generation
+				require.NoError(t, c.Status().Update(t.Context(), v))
+			} else {
+				v = newCatalogFixture(t, c, "sandbox-system", group, pinned, v1alpha1.SandboxTemplatePhaseReady, 100, func(v *v1alpha1.SandboxTemplate) {
+					v.Labels["scope"] = "manager"
+					v.Spec.Backend = v1alpha1.SandboxTemplateBackendKubernetes
+					v.Spec.StartupMode = cmp.Or(tt.mode, v1alpha1.StartupModeImmediate)
+					v.Spec.Template.Labels = map[string]string{"app": "python", "scope": "pod"}
+					v.Spec.Template.Annotations = map[string]string{"source": "recipe"}
+					v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
+					if tt.pending {
+						v.Status.Phase = v1alpha1.SandboxTemplatePhasePending
+					}
+					if tt.captured {
+						v.Status.Artifacts = []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint, Name: "artifact", Value: "cp-id"}}
+					}
+				})
+			}
 			if tt.captured {
 				cp := &v1alpha1.Checkpoint{ObjectMeta: metav1.ObjectMeta{Namespace: v.Namespace, Name: "artifact", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(v, v1alpha1.SandboxTemplateControllerKind)}}, Status: v1alpha1.CheckpointStatus{Phase: v1alpha1.CheckpointSucceeded, CheckpointId: "cp-id"}}
 				require.NoError(t, c.Create(t.Context(), cp))
@@ -582,8 +601,13 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 			assert.Equal(t, v1alpha1.False, stored.Labels[v1alpha1.LabelAllowInternetAccess])
 			assert.Equal(t, v.Spec.StartupMode, stored.Spec.StartupMode)
 			assert.Equal(t, "manager", stored.Labels["scope"])
-			assert.Equal(t, "python", stored.Labels["app"])
-			assert.Equal(t, "recipe", stored.Annotations["source"])
+			if tt.custom {
+				require.Len(t, stored.Spec.Template.Spec.Containers, 2)
+				assert.Equal(t, "side:v1", stored.Spec.Template.Spec.Containers[1].Image)
+			} else {
+				assert.Equal(t, "python", stored.Labels["app"])
+				assert.Equal(t, "recipe", stored.Annotations["source"])
+			}
 			assert.Equal(t, group, stored.Annotations[v1alpha1.AnnotationTemplateName])
 			assert.Equal(t, cmp.Or(tt.wantVersion, v.Name), stored.Annotations[v1alpha1.AnnotationSandboxTemplate])
 			assert.Equal(t, v1alpha1.SandboxSourceE2B, stored.Labels[v1alpha1.LabelSandboxSource])
@@ -600,7 +624,8 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 				assert.Equal(t, v.Name, stored.Spec.Template.Labels[v1alpha1.LabelSandboxTemplate])
 				assert.NotContains(t, stored.Labels, v1alpha1.LabelSandboxPool)
 				assert.NotContains(t, stored.Spec.Template.Labels, v1alpha1.LabelSandboxPool)
-				assert.True(t, strings.HasPrefix(stored.Name, "sbx-00000007000040008000-"))
+				prefix := strings.ReplaceAll(strings.TrimPrefix(v.Name, "st-"), "-", "")[:20]
+				assert.True(t, strings.HasPrefix(stored.Name, "sbx-"+prefix+"-"))
 				assert.LessOrEqual(t, len("49983-"+stored.Namespace+"--"+stored.Name), 63)
 				if !tt.captured {
 					assert.Equal(t, v1alpha1.ClaimMethodColdStart, stored.Labels[v1alpha1.LabelSandboxClaimMethod])

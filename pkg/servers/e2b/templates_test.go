@@ -664,6 +664,8 @@ func TestTemplatesCacheUnavailable(t *testing.T) {
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
 		assert.Equal(t, "Cache not available", apiErr.Message)
+		_, apiErr = controller.listCustomTemplates(NewRequest(t, nil, nil, nil, user))
+		assertTemplateError(t, apiErr, http.StatusServiceUnavailable)
 	})
 	t.Run("get", func(t *testing.T) {
 		_, apiErr := controller.GetTemplate(NewRequest(t, nil, nil, map[string]string{"templateID": "test-template"}, user))

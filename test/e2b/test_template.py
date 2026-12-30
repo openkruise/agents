@@ -4,6 +4,7 @@ import os
 import subprocess
 import time
 import uuid
+from functools import partial
 
 import pytest
 import requests
@@ -51,8 +52,8 @@ def template_api(config, sandbox_context):
     # The SDK combines reservation and submission and cannot submit an existing Draft.
     headers = {"X-API-Key": config.api_key, "x-request-id": sandbox_context.request_id}
 
-    def send(method, path, expected=200, **kwargs):
-        response = requests.request(method, config.api_url.rstrip("/") + path, headers=headers,
+    def send(method, path, expected=200, *, api_url=config.api_url, **kwargs):
+        response = requests.request(method, api_url.rstrip("/") + path, headers=headers,
                                     timeout=SDK_REQUEST_TIMEOUT_SECONDS, **kwargs)
         allowed = expected if isinstance(expected, tuple) else (expected,)
         assert response.status_code in allowed, response.text if not response.ok else path
@@ -87,7 +88,11 @@ def template(config, sandbox_context, request, template_image, template_api):
         template_api("DELETE", f"/templates/{name}", 204)
     if os.environ.get("TEMPLATE_BUILD_PLACEHOLDER_IMAGE"):
         # Foreground deletion also releases the unsubmitted Draft's worker.
-        _kubectl("wait", "--for=delete", "sandboxtemplates", "-A", "-l", f"{TEMPLATE_NAME_LABEL}={name}", "--timeout=60s")
+        _wait_template_deleted(name)
+
+
+def _wait_template_deleted(name):
+    _kubectl("wait", "--for=delete", "sandboxtemplates", "-A", "-l", f"{TEMPLATE_NAME_LABEL}={name}", "--timeout=60s")
 
 
 def eventually(read, predicate, description, timeout=60):
@@ -355,9 +360,13 @@ def _check_owner(meta, version):
     assert any(ref.get("controller") and ref["uid"] == version["uid"] for ref in meta["ownerReferences"])
 
 
-def _only_version(name):
+def _versions(name):
     selector = f"{TEMPLATE_NAME_LABEL}={name}"
-    (version,) = json.loads(_kubectl("get", "sandboxtemplates", "-A", "-l", selector, "-o", "json"))["items"]
+    return json.loads(_kubectl("get", "sandboxtemplates", "-A", "-l", selector, "-o", "json"))["items"]
+
+
+def _only_version(name):
+    (version,) = _versions(name)
     return version
 
 
@@ -477,3 +486,70 @@ def test_template_copy_run_with_mock_checkpoint(config, template, tmp_path, temp
         assert not status.get("artifacts")
         assert "defaultBuild" not in template_api("GET", f"/v2/templates/{name}").json()
         _kubectl("wait", "--for=delete", "checkpoint", checkpoint, "-n", namespace, "--timeout=60s")
+
+
+requires_custom_templates = pytest.mark.skipif(
+    not os.environ.get("CUSTOM_TEMPLATE_API_URL"), reason="requires the Custom Template listener")
+
+
+@pytest.fixture
+def custom_template(template_api, sandbox_context):
+    name = f"e2e-custom-{uuid.uuid4().hex[:16]}"
+    sandbox_context.add_log_grep(name)
+    return name, partial(template_api, api_url=os.environ["CUSTOM_TEMPLATE_API_URL"])
+
+
+def _wait_custom_template(api, path, expected):
+    def read():
+        response = api("GET", path, (200, 404))
+        if response.status_code == 404:
+            return None
+        detail = response.json()
+        assert detail["status"] != "Failed", detail
+        return detail
+
+    return eventually(read, lambda detail: (detail["status"] if detail else "Deleted") == expected,
+                      f"{path} did not reach {expected}")
+
+
+@requires_custom_templates
+@pytest.mark.timeout(300)
+def test_custom_template_lifecycle(custom_template, template_image, sandbox_context):
+    """A Sandbox delivered through E2B remains usable after its source template is deleted."""
+    name, api = custom_template
+    containers = [
+        {"name": "business", "image": template_image},
+        {"name": "sidecar", "image": template_image, "command": ["sleep", "3600"]},
+    ]
+    created = api("POST", "/v1/templates", 201, json={"name": name, "spec": {"containers": containers}})
+    path = created.headers["Location"]
+    try:
+        ready = _wait_custom_template(api, path, "Ready")
+        template_id = created.json()["templateId"]
+        assert ready["name"] == name and ready["templateId"] == template_id
+        assert ready in api("GET", "/v1/templates", 200).json()
+
+        sandbox = sandbox_context.add(Sandbox.create(
+            template=template_id, timeout=300, request_timeout=SDK_REQUEST_TIMEOUT_SECONDS,
+            headers={"x-request-id": sandbox_context.request_id}))
+        cr = get_sandbox_cr(sandbox)
+        pod = _get(cr["metadata"]["namespace"], "pod", cr["status"]["podInfo"]["name"])
+        delivered = {c["name"]: c for c in pod["spec"]["containers"]}
+        assert delivered["business"]["image"] == template_image
+        assert delivered["sidecar"]["command"] == containers[1]["command"]
+    finally:
+        api("DELETE", path, 204)
+
+    _wait_custom_template(api, path, "Deleted")
+    _wait_template_deleted(name)
+    assert sandbox.commands.run("echo template-ok").stdout.strip() == "template-ok"
+
+
+@requires_custom_templates
+def test_custom_template_invalid_spec(custom_template, template_image):
+    """Pod validation rejects an unnamed container before a SandboxTemplate is stored."""
+    name, api = custom_template
+    body = {"name": name, "spec": {"containers": [{"image": template_image}]}}
+    rejected = api("POST", "/v1/templates", 400, json=body)
+    assert "containers[0].name" in rejected.text
+    assert not _versions(name)

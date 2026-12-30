@@ -96,7 +96,7 @@ func (i *Infra) CreateSandbox(ctx context.Context, request infra.CreateSandboxOp
 		// Report a missing or unreadable pool before delivery. The warm claim
 		// path only uses its pool lookup to order candidates and can still
 		// claim cached stock when that lookup fails.
-		found, err := i.HasTemplate(ctx, infra.HasTemplateOptions{Namespace: opts.Namespace, Name: opts.Source})
+		found, err := i.HasPool(ctx, infra.HasPoolOptions{Namespace: opts.Namespace, Name: opts.Source})
 		if err != nil {
 			incClaimRequestResult(opts.Namespace, "failure")
 			return nil, managererrors.WrapError(managererrors.ErrorInternal, err, "failed to check template %s", opts.Source)
@@ -142,7 +142,7 @@ func (i *Infra) resolvePoolOrSnapshotSource(ctx context.Context, namespace, sour
 	}
 	results := make(chan result, 2)
 	go func() {
-		found, err := i.HasTemplate(lookupCtx, infra.HasTemplateOptions{Namespace: namespace, Name: source})
+		found, err := i.HasPool(lookupCtx, infra.HasPoolOptions{Namespace: namespace, Name: source})
 		results <- result{found: found, err: err}
 	}()
 	go func() {

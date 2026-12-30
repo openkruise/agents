@@ -38,8 +38,10 @@ import (
 	"github.com/openkruise/agents/api/v1alpha1"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
+	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
+	"github.com/openkruise/agents/pkg/templatebuild"
 	testutils "github.com/openkruise/agents/test/utils"
 )
 
@@ -73,6 +75,7 @@ func TestTemplateCatalogListAndDetails(t *testing.T) {
 	defer CreateSandboxPool(t, sc, "legacy-pool", 0, CreateSandboxPoolOptions{Namespace: "team-b"})()
 	resp, err := sc.ListTemplates(NewRequest(t, nil, nil, nil, adminTestUser()))
 	require.Nil(t, err)
+	assert.Equal(t, 1, lists, "a list reads the template catalog once")
 	require.Len(t, resp.Body, 2, "admin pools have cluster scope but Builds use the reservation namespace")
 	byName := map[string]*models.TemplateInfo{}
 	for _, info := range resp.Body {
@@ -165,6 +168,13 @@ func TestTemplateUUIDNameCollidesWithBuildID(t *testing.T) {
 	original, err := sc.GetTemplate(req("app:" + name))
 	require.Nil(t, err)
 	assert.Equal(t, name, original.Body.BuildID)
+}
+
+func TestE2BListSkipsTemplatesWithoutCatalog(t *testing.T) {
+	tmpl := sandboxmanager.TemplateInfo{Name: "app", State: templatebuild.Running}
+	for _, v2 := range []bool{false, true} {
+		assert.Nil(t, listedTemplateInfo(tmpl, v2))
+	}
 }
 
 func TestTemplateCatalogProjection(t *testing.T) {
@@ -334,6 +344,57 @@ func TestTemplateCatalogScopeAndAliasFallback(t *testing.T) {
 	}
 	_, err = sc.GetTemplateAlias(NewRequest(t, nil, nil, map[string]string{"alias": "app"}, nil))
 	assertTemplateError(t, err, 401)
+}
+
+func TestTemplateCreationNameConflicts(t *testing.T) {
+	sc, c := setupTemplateAPI(t)
+	defer CreateSandboxPool(t, sc, "pool", 0, CreateSandboxPoolOptions{Namespace: "team-a"})()
+	defer CreateCheckpointAndTemplateInNamespace(t, sc, "team-a", "legacy", "snapshot", adminTestUser().ID.String(), "box", "2026-11-21T00:00:00Z")()
+
+	team := &models.CreatedTeamAPIKey{Team: &models.Team{Name: "team-a"}}
+	other := &models.CreatedTeamAPIKey{Team: &models.Team{Name: "team-b"}}
+	// A bare UUID is a logical name even if another group already owns that Build ID.
+	id := testutils.TemplateBuildID(7)
+	newCatalogFixture(t, c, "team-a", "existing", id, v1alpha1.SandboxTemplatePhaseReady, 100, nil)
+	spec := json.RawMessage(`{"containers":[{"name":"app","image":"busybox"}]}`)
+	created, apiErr := sc.createCustomTemplate(NewRequest(t, nil, map[string]any{"name": id, "spec": spec}, nil, team))
+	require.Nil(t, apiErr)
+	assert.Equal(t, id, created.Body.TemplateID)
+
+	for _, name := range []string{"pool", "snapshot"} {
+		custom := map[string]any{"name": name, "spec": spec}
+		build := map[string]string{"name": name + ":default"}
+		for _, caller := range []*models.CreatedTeamAPIKey{adminTestUser(), team} {
+			_, apiErr := sc.createCustomTemplate(NewRequest(t, nil, custom, nil, caller))
+			assertTemplateError(t, apiErr, http.StatusConflict)
+			_, apiErr = sc.ReserveTemplate(NewRequest(t, nil, build, nil, caller))
+			assertTemplateError(t, apiErr, http.StatusConflict)
+		}
+		var versions v1alpha1.SandboxTemplateList
+		require.NoError(t, c.List(t.Context(), &versions, client.MatchingLabels{v1alpha1.LabelTemplateName: name}))
+		assert.Empty(t, versions.Items)
+
+		// Another team can use the name and add a Build to the same group.
+		_, apiErr = sc.createCustomTemplate(NewRequest(t, nil, custom, nil, other))
+		require.Nil(t, apiErr)
+		_, apiErr = sc.ReserveTemplate(NewRequest(t, nil, build, nil, other))
+		require.Nil(t, apiErr)
+	}
+}
+
+func TestTemplateCreationLookupFailure(t *testing.T) {
+	sc, c, cleanup := setupWithInfraCache(t, nil, false, func(p infracache.Provider) infracache.Provider {
+		return &templateViewCacheSpy{Provider: p, pickErr: context.DeadlineExceeded}
+	})
+	defer cleanup()
+	custom := map[string]any{"name": "app", "spec": json.RawMessage(`{"containers":[{"name":"app","image":"busybox"}]}`)}
+	_, apiErr := sc.createCustomTemplate(NewRequest(t, nil, custom, nil, adminTestUser()))
+	assertTemplateError(t, apiErr, http.StatusServiceUnavailable)
+	_, apiErr = sc.ReserveTemplate(NewRequest(t, nil, map[string]string{"name": "app"}, nil, adminTestUser()))
+	assertTemplateError(t, apiErr, http.StatusServiceUnavailable)
+	var versions v1alpha1.SandboxTemplateList
+	require.NoError(t, c.List(t.Context(), &versions))
+	assert.Empty(t, versions.Items)
 }
 
 func TestTemplateCatalogLegacyAmbiguity(t *testing.T) {

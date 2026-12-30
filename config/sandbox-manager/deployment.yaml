@@ -43,6 +43,7 @@ spec:
             - --e2b-admin-key=some-api-key
             - --e2b-enable-auth=true
             - --e2b-max-timeout=2592000
+            - --custom-template-port=8081
             # - --quota-redis-addr=redis.sandbox-system.svc:6379
             # - --quota-redis-operation-timeout=50ms
             # - --quota-anti-drift-interval=5m
@@ -59,6 +60,8 @@ spec:
               name: http-manager
             - containerPort: 9002
               name: grpc-ext-proc
+            - containerPort: 8081
+              name: custom-template
           livenessProbe:
             tcpSocket:
               port: 8080

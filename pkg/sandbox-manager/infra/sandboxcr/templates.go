@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -60,8 +61,16 @@ func templateRuntimes(names []string) []string {
 	return runtimes
 }
 
+func templateRuntimeConfigs(names []string) []v1alpha1.RuntimeConfig {
+	runtimes := make([]v1alpha1.RuntimeConfig, 0, len(names)+1)
+	for _, name := range templateRuntimes(names) {
+		runtimes = append(runtimes, v1alpha1.RuntimeConfig{Name: name})
+	}
+	return runtimes
+}
+
 func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTemplateBuildOptions) error {
-	scope, err := i.templateScopeLabels(opts.Namespace, opts.Name, opts.BuildSandboxID)
+	scope, err := i.templateScopeLabels(opts.Namespace, opts.Name, opts.BuildSandboxID, nil)
 	if err != nil {
 		return err
 	}
@@ -70,11 +79,6 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 		corev1.ResourceMemory: *resource.NewQuantity(opts.MemoryMB*1024*1024, resource.BinarySI),
 	}
 	envelope := corev1.ResourceRequirements{Requests: resources, Limits: resources.DeepCopy()}
-	names := templateRuntimes(opts.OpenKruise.Runtimes)
-	runtimes := make([]v1alpha1.RuntimeConfig, 0, len(names))
-	for _, name := range names {
-		runtimes = append(runtimes, v1alpha1.RuntimeConfig{Name: name})
-	}
 	version := &v1alpha1.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{Namespace: opts.Namespace, Name: buildVersionPrefix + opts.BuildID, Labels: scope},
 		Spec: v1alpha1.SandboxTemplateSpec{
@@ -82,7 +86,7 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 				Containers: []corev1.Container{{Name: sandboxtemplate.BuildContainerName, Resources: envelope}},
 			}},
-			Runtimes: runtimes,
+			Runtimes: templateRuntimeConfigs(opts.OpenKruise.Runtimes),
 		},
 	}
 	if err := setTemplateTags(version, nil, opts.Tags); err != nil {
@@ -95,7 +99,7 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 }
 
 // templateScopeLabels returns labels for a new Version in the manager's cache scope.
-func (i *Infra) templateScopeLabels(namespace, name, buildSandboxID string) (map[string]string, error) {
+func (i *Infra) templateScopeLabels(namespace, name, buildSandboxID string, business map[string]string) (map[string]string, error) {
 	if i.sandboxNamespace != "" && i.sandboxNamespace != namespace {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "template namespace %s is outside the Sandbox cache scope", namespace)
 	}
@@ -106,6 +110,9 @@ func (i *Infra) templateScopeLabels(namespace, name, buildSandboxID string) (map
 	scope := map[string]string{}
 	requirements, _ := selector.Requirements()
 	for _, requirement := range requirements {
+		if _, ok := business[requirement.Key()]; ok {
+			return nil, managererrors.NewError(managererrors.ErrorBadRequest, "metadata.labels key %q is reserved by the Sandbox selector", requirement.Key())
+		}
 		switch requirement.Operator() {
 		case selection.Equals, selection.DoubleEquals, selection.In:
 			scope[requirement.Key()] = requirement.Values().List()[0]
@@ -119,10 +126,15 @@ func (i *Infra) templateScopeLabels(namespace, name, buildSandboxID string) (map
 	// A SessionService member cannot publish a build upload route.
 	delete(scope, sessionbinding.SessionServiceUIDLabel)
 	// Only Manager can assign the worker's ID, even when the selector references it.
-	scope[sandboxid.LabelKey] = buildSandboxID
+	if buildSandboxID != "" {
+		scope[sandboxid.LabelKey] = buildSandboxID
+	} else {
+		delete(scope, sandboxid.LabelKey)
+	}
 	if !selector.Matches(labels.Set(scope)) || scope[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "Sandbox label selector cannot select template build resources")
 	}
+	maps.Copy(scope, business)
 	return scope, nil
 }
 
