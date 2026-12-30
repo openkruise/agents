@@ -113,11 +113,10 @@ func (r *Reconciler) reconcileReplicas(ctx context.Context, parent *agents.Sessi
 }
 
 func (r *Reconciler) ensureRevision(ctx context.Context, parent *agents.SessionService) (string, error) {
-	data, err := json.Marshal(parent.Spec.SandboxTemplateSpec)
+	name, data, err := templateRevision(parent)
 	if err != nil {
 		return "", fmt.Errorf("encode SessionService creation input: %w", err)
 	}
-	name := provisionRevisionName(parent, data)
 	var revisions appsv1.ControllerRevisionList
 	if err := r.List(ctx, &revisions, client.InNamespace(parent.Namespace), client.MatchingFields{revisionUIDIndex: string(parent.UID)}); err != nil {
 		return "", fmt.Errorf("list SessionService revisions: %w", err)
@@ -170,6 +169,14 @@ func (r *Reconciler) ensureRevision(ctx context.Context, parent *agents.SessionS
 		}
 	}
 	return name, nil
+}
+
+func templateRevision(parent *agents.SessionService) (string, []byte, error) {
+	data, err := json.Marshal(parent.Spec.SandboxTemplateSpec)
+	if err != nil {
+		return "", nil, err
+	}
+	return provisionRevisionName(parent, data), data, nil
 }
 
 func provisionRevisionName(parent *agents.SessionService, data []byte) string {

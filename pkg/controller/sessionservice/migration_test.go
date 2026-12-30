@@ -561,32 +561,84 @@ func TestRebindingSourcesShareTargetView(t *testing.T) {
 }
 
 func TestRebindingTargetOrder(t *testing.T) {
+	// Target a is on the old revision. Targets b and (when present) c are updated.
+	steady := func(parent *agents.SessionService, _, _ *agents.Sandbox) {
+		parent.Status.CurrentRevision = parent.Status.UpdateRevision
+	}
 	for _, tc := range []struct {
 		name           string
-		bindings       [2]int
+		bindings       []int
 		byteFullTarget string
+		setup          func(parent *agents.SessionService, old, updated *agents.Sandbox)
 		wantTargets    []string
 	}{
-		{name: "more free slots first", bindings: [2]int{2, 0}, wantTargets: []string{"b"}},
-		{name: "emptiest target has no annotation space", bindings: [2]int{0, 1}, byteFullTarget: "a", wantTargets: []string{"b"}},
-		{name: "equal free slots ordered by UID", bindings: [2]int{0, 0}, wantTargets: []string{"a"}},
-		{name: "retain source when targets fill", bindings: [2]int{3, 2}, wantTargets: []string{"b", "source"}},
+		{name: "more free slots first", bindings: []int{2, 5}, setup: steady, wantTargets: []string{"a"}},
+		{name: "emptiest target has no annotation space", bindings: []int{0, 1}, setup: steady, byteFullTarget: "a", wantTargets: []string{"b"}},
+		{name: "equal free slots ordered by UID", bindings: []int{0, 0}, setup: steady, wantTargets: []string{"a"}},
+		{name: "retain source when targets fill", bindings: []int{6, 5}, setup: steady, wantTargets: []string{"b", "source"}},
+		{name: "updated target created last", bindings: []int{2, 5}, wantTargets: []string{"b"}},
+		{name: "updated target created first", bindings: []int{2, 5}, wantTargets: []string{"b"},
+			setup: func(_ *agents.SessionService, old, updated *agents.Sandbox) {
+				old.CreationTimestamp, updated.CreationTimestamp = updated.CreationTimestamp, old.CreationTimestamp
+			}},
+		{name: "updated targets by load", bindings: []int{0, 5, 4}, wantTargets: []string{"c"}},
+		{name: "updated targets by UID", bindings: []int{0, 4, 4}, wantTargets: []string{"c"},
+			setup: func(_ *agents.SessionService, _, updated *agents.Sandbox) { updated.UID = "z-uid" }},
+		{name: "next updated target has annotation space", bindings: []int{0, 1, 2}, byteFullTarget: "b", wantTargets: []string{"c"}},
+		{name: "updated target lacks annotation space", bindings: []int{2, 1}, byteFullTarget: "b", wantTargets: []string{"a"}},
+		{name: "last updated slot then old target", bindings: []int{2, 5}, wantTargets: []string{"b", "a"}},
+		{name: "all targets full during rollout", bindings: []int{6, 6}, wantTargets: []string{"source"}},
+		{name: "updated target not ready", bindings: []int{2, 0}, wantTargets: []string{"a"},
+			setup: func(_ *agents.SessionService, _, updated *agents.Sandbox) { updated.Status.Conditions = nil }},
+		{name: "updated target draining", bindings: []int{2, 0}, wantTargets: []string{"a"},
+			setup: func(_ *agents.SessionService, _, updated *agents.Sandbox) {
+				updated.Annotations[sessionbinding.StateAnnotation] = stateDraining
+			}},
+		{name: "missing member revision", bindings: []int{2, 5}, wantTargets: []string{"b"},
+			setup: func(_ *agents.SessionService, old, _ *agents.Sandbox) {
+				delete(old.Labels, sessionbinding.SessionServiceRevisionLabel)
+			}},
+		{name: "missing current revision", bindings: []int{2, 5}, wantTargets: []string{"a"},
+			setup: func(parent *agents.SessionService, _, _ *agents.Sandbox) { parent.Status.CurrentRevision = "" }},
+		{name: "missing update revision", bindings: []int{2, 5}, wantTargets: []string{"a"},
+			setup: func(parent *agents.SessionService, _, updated *agents.Sandbox) {
+				parent.Status.UpdateRevision = ""
+				delete(updated.Labels, sessionbinding.SessionServiceRevisionLabel)
+			}},
+		{name: "template changed before revision status", bindings: []int{2, 5}, wantTargets: []string{"a"},
+			setup: func(parent *agents.SessionService, _, _ *agents.Sandbox) {
+				parent.Spec.Template.Spec.Containers[0].Image = "app:v3"
+				parent.Status.ObservedGeneration = parent.Generation
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			parent := serving(3)
-			limit := int32(3)
+			parent := serving(2)
+			limit := int32(6)
 			parent.Spec.SessionPolicy.MaxSessionsPerSandbox = &limit
 			source := member(parent, "source")
-			targets := []*agents.Sandbox{member(parent, "a"), member(parent, "b")}
+			old := member(parent, "a")
+			parent.Status.CurrentRevision = old.Labels[sessionbinding.SessionServiceRevisionLabel]
+			parent.Spec.Template.Spec.Containers[0].Image = "app:v2"
+			updated := member(parent, "b")
+			parent.Status.UpdateRevision = updated.Labels[sessionbinding.SessionServiceRevisionLabel]
+			old.CreationTimestamp = metav1.NewTime(time.Unix(1, 0))
+			updated.CreationTimestamp = metav1.NewTime(time.Unix(2, 0))
+			targets := []*agents.Sandbox{old, updated}
+			if len(tc.bindings) == 3 {
+				targets = append(targets, member(parent, "c"))
+			}
 			const createdAt = "2026-11-18T10:00:00Z"
 			records := sessionbinding.Bindings{}
 			for i := range tc.wantTargets {
-				records[fmt.Sprintf("%022d", i)] = sessionbinding.Record{CreatedAt: createdAt, Phase: sessionbinding.Moving}
+				records[fmt.Sprintf("%022d", i)] = sessionbinding.Record{CreatedAt: createdAt}
 			}
 			var err error
-			source.Annotations, err = sessionbinding.Encode(nil, records)
+			source.Annotations, err = sessionbinding.Encode(map[string]string{sessionbinding.StateAnnotation: stateDraining}, records)
 			require.NoError(t, err)
+			objects := []client.Object{source}
+			wantBindings := map[string]sessionbinding.Bindings{source.Name: {}}
 			for i, target := range targets {
+				objects = append(objects, target)
 				readyRetentionMember(target)
 				records := sessionbinding.Bindings{}
 				for j := range tc.bindings[i] {
@@ -594,37 +646,37 @@ func TestRebindingTargetOrder(t *testing.T) {
 				}
 				target.Annotations, err = sessionbinding.Encode(nil, records)
 				require.NoError(t, err)
+				wantBindings[target.Name] = records
 				if target.Name == tc.byteFullTarget {
 					const key = "example.com/padding"
 					free := sessionbinding.MaxAnnotationBytes - len(key) - len(sessionbinding.BindingsAnnotation) - len(target.Annotations[sessionbinding.BindingsAnnotation])
 					target.Annotations[key] = strings.Repeat("x", free)
 				}
 			}
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(source, targets[0], targets[1]).Build()
+			if tc.setup != nil {
+				tc.setup(parent, old, updated)
+			}
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build()
 			var snapshot agents.SandboxList
 			require.NoError(t, c.List(t.Context(), &snapshot))
-			changed, err := NewReconciler(c).reconcileRebindings(t.Context(), parent, collectOwnedBindings(t.Context(), parent, snapshot.Items), map[string]string{})
+			_, changed, err := NewReconciler(c).reconcileSessions(t.Context(), parent, snapshot.Items, &parent.Status)
 			require.NoError(t, err)
 			require.True(t, changed)
 			require.NoError(t, c.List(t.Context(), &snapshot))
 			for i, wantTarget := range tc.wantTargets {
-				id := fmt.Sprintf("%022d", i)
-				var owners []string
-				for _, box := range snapshot.Items {
-					records, err := sessionbinding.Decode(box.Annotations)
-					require.NoError(t, err)
-					if record, exists := records[id]; exists {
-						owners = append(owners, box.Name)
-						require.Equal(t, createdAt, record.CreatedAt)
-						wantPhase := ""
-						if wantTarget == source.Name {
-							wantPhase = sessionbinding.Moving
-						}
-						require.Equal(t, wantPhase, record.Phase)
-					}
+				record := sessionbinding.Record{CreatedAt: createdAt}
+				if wantTarget == source.Name {
+					record.Phase = sessionbinding.Moving
 				}
-				require.Equal(t, []string{wantTarget}, owners, "session %s must have exactly one expected owner", id)
+				wantBindings[wantTarget][fmt.Sprintf("%022d", i)] = record
 			}
+			for _, box := range snapshot.Items {
+				records, err := sessionbinding.Decode(box.Annotations)
+				require.NoError(t, err)
+				require.Equal(t, wantBindings[box.Name], records, "bindings on %s", box.Name)
+				delete(wantBindings, box.Name)
+			}
+			require.Empty(t, wantBindings)
 		})
 	}
 }
@@ -636,7 +688,12 @@ func TestRebindingTargetFailure(t *testing.T) {
 			parent := serving(3)
 			limit := int32(1)
 			parent.Spec.SessionPolicy.MaxSessionsPerSandbox = &limit
-			source, target, next := member(parent, "source"), member(parent, "target"), member(parent, "next")
+			source, target := member(parent, "source"), member(parent, "target")
+			// A valid journal target or Active copy wins even when a newer member is available.
+			parent.Status.CurrentRevision = target.Labels[sessionbinding.SessionServiceRevisionLabel]
+			parent.Spec.Template.Spec.Containers[0].Image = "app:v2"
+			next := member(parent, "next")
+			parent.Status.UpdateRevision = next.Labels[sessionbinding.SessionServiceRevisionLabel]
 			for _, box := range []*agents.Sandbox{target, next} {
 				box.Status.Phase = agents.SandboxRunning
 				box.Status.PodInfo.PodIP = "10.0.0.2"
@@ -1558,7 +1615,7 @@ func TestRebindingCleanupResult(t *testing.T) {
 			if len(sources) != 1 {
 				t.Fatalf("sources=%v", sources)
 			}
-			changed, err := NewReconciler(c).reconcileSourceBindings(t.Context(), parent, sources[0], bindings, make(map[*agents.Sandbox]bool), map[string]string{})
+			changed, err := NewReconciler(c).reconcileSourceBindings(t.Context(), parent, sources[0], bindings, make(map[*agents.Sandbox]bool), map[string]string{}, "")
 			if !changed || targetCalls != 1 {
 				t.Fatalf("changed=%v target calls=%d err=%v", changed, targetCalls, err)
 			}
