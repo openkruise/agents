@@ -1,0 +1,92 @@
+name: E2E for E2B and sandbox-gateway
+
+on:
+  push:
+    branches:
+      - master
+      - release-*
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'examples/**'
+      - '.agents/**'
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'examples/**'
+      - '.agents/**'
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Test suite
+        type: choice
+        options: [all, e2b, gateway]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ inputs.suite || 'all' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.image }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: controller
+            image: agent-sandbox-controller
+          - target: manager
+            image: sandbox-manager
+          - target: runtime
+            image: agent-runtime
+          - target: sandbox-gateway
+            image: sandbox-gateway
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Build image
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        env:
+          TARGET: ${{ matrix.target }}
+        with:
+          timeout_minutes: 15
+          max_attempts: 3
+          retry_wait_seconds: 60
+          retry_on: error
+          shell: bash
+          command: make "docker-build-$TARGET"
+      - name: Export image
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: docker save -o "$RUNNER_TEMP/$IMAGE.tar" "$IMAGE:latest"
+      - name: Upload image for this run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Stable names let a failed test job reuse successful builds on rerun.
+          name: e2e-image-${{ matrix.image }}
+          path: ${{ runner.temp }}/${{ matrix.image }}.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+          compression-level: 1
+
+  e2b:
+    needs: build
+    if: inputs.suite != 'gateway'
+    uses: $/.github/workflows/e2e-e2b-2.51.0.yaml
+
+  gateway:
+    needs: build
+    if: inputs.suite != 'e2b'
+    uses: $/.github/workflows/e2e-sandbox-gateway-security.yaml

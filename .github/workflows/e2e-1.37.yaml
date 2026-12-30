@@ -40,6 +40,10 @@ env:
 jobs:
   sandbox:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [lifecycle, inplace]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -92,6 +96,14 @@ jobs:
         run: |
           KIND_CLUSTER=${{ env.KIND_CLUSTER_NAME }} bash hack/setup-local-registry.sh
       - name: Run E2E Tests
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
           export KUBECONFIG=/home/runner/.kube/config
-          hack/run-agents-e2e-test.sh --print-info --skip 'Sandbox Upgrade Lifecycle|SandboxUpdateOps E2E|okactl CLI'
+          # Keep the same exclusions in both shards of the feature-enabled cluster.
+          skip='Sandbox Upgrade Lifecycle|SandboxUpdateOps E2E|okactl CLI'
+          if [[ "$SUITE" == inplace ]]; then
+            hack/run-agents-e2e-test.sh --print-info --skip "$skip" --focus InplaceUpdate
+          else
+            hack/run-agents-e2e-test.sh --print-info --skip "$skip" --skip InplaceUpdate
+          fi

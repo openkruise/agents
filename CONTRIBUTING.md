@@ -125,6 +125,15 @@ mTLS). Documentation-only changes skip the E2E workflows, and draft PRs skip the
 marked ready for review. Pushing a new commit cancels the PR's superseded runs. The volume
 API suite runs only when volume-related code or test paths change.
 
+The Kubernetes 1.37 lifecycle and upgrade suites each split their tests across
+two isolated Kind clusters. The pinned E2B suite also runs in two clusters,
+one for `test_sandbox.py` and one for the remaining tests. Both E2B jobs and
+the four gateway security jobs use images built once per workflow run.
+To run either suite manually, select **E2E for E2B and sandbox-gateway** and
+choose `e2b`, `gateway`, or `all` under **Run workflow**.
+Image artifacts expire after one day. To retry after that, re-run all jobs
+so the workflow rebuilds the images.
+
 Heavier suites are opt-in per PR via the **`test/e2e-full`** label (currently the E2B SDK
 suite with MySQL key storage): adding the label triggers them immediately, they keep
 running on subsequent pushes while the label is present, and the label also runs them on
