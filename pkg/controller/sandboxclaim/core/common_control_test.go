@@ -935,6 +935,67 @@ func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
 			},
 		},
 		{
+			name: "empty inplace update completes without claiming or retry",
+			claim: &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-claim-empty-update",
+					Namespace: "default",
+					UID:       "test-uid-empty-update",
+				},
+				Spec: agentsv1alpha1.SandboxClaimSpec{
+					TemplateName:  "test-template",
+					Replicas:      int32Ptr(1),
+					InplaceUpdate: &agentsv1alpha1.SandboxClaimInplaceUpdateOptions{},
+				},
+			},
+			sandboxSet: &agentsv1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
+			},
+			newStatus: &agentsv1alpha1.SandboxClaimStatus{
+				Phase: agentsv1alpha1.SandboxClaimPhaseClaiming,
+			},
+			expectedStrategy: NoRequeue(),
+			expectEvent:      "Warning InvalidClaimSpec",
+			checkStatus: func(t *testing.T, status *agentsv1alpha1.SandboxClaimStatus) {
+				assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+				condition := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+				require.NotNil(t, condition)
+				assert.Equal(t, "InvalidClaimSpec", condition.Reason)
+				assert.Contains(t, condition.Message, "spec.inplaceUpdate requires image or resources")
+			},
+		},
+		{
+			name: "dynamic mounts with skipInitRuntime complete without claiming or retry",
+			claim: &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-claim-skip-runtime-mount",
+					Namespace: "default",
+					UID:       "test-uid-skip-runtime-mount",
+				},
+				Spec: agentsv1alpha1.SandboxClaimSpec{
+					TemplateName:        "test-template",
+					Replicas:            int32Ptr(1),
+					SkipInitRuntime:     true,
+					DynamicVolumesMount: []agentsv1alpha1.CSIMountConfig{{PvName: "test-pv", MountPath: "/data"}},
+				},
+			},
+			sandboxSet: &agentsv1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
+			},
+			newStatus: &agentsv1alpha1.SandboxClaimStatus{
+				Phase: agentsv1alpha1.SandboxClaimPhaseClaiming,
+			},
+			expectedStrategy: NoRequeue(),
+			expectEvent:      "Warning InvalidClaimSpec",
+			checkStatus: func(t *testing.T, status *agentsv1alpha1.SandboxClaimStatus) {
+				assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+				condition := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+				require.NotNil(t, condition)
+				assert.Equal(t, "InvalidClaimSpec", condition.Reason)
+				assert.Contains(t, condition.Message, "spec.dynamicVolumesMount cannot be used with spec.skipInitRuntime")
+			},
+		},
+		{
 			name: "replicas already met - should transition to completed",
 			claim: &agentsv1alpha1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{
@@ -5487,6 +5548,26 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 					Name:      "test-template",
 					Namespace: "default",
 				},
+			},
+			expectError:   true,
+			errorContains: "spec.dynamicVolumesMount cannot be used with spec.skipInitRuntime",
+		},
+		{
+			// Not an ErrInvalidClaimSpec: the SandboxSet can still get a runtime.
+			name: "CSI mount with a pool that has no agent runtime should fail with a retriable error",
+			claim: &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-claim-no-runtime-csi",
+					Namespace: "default",
+					UID:       "test-uid-no-runtime-csi",
+				},
+				Spec: agentsv1alpha1.SandboxClaimSpec{
+					TemplateName:        "test-template",
+					DynamicVolumesMount: []agentsv1alpha1.CSIMountConfig{{PvName: "test-pv-nas", MountPath: "/data"}},
+				},
+			},
+			sandboxSet: &agentsv1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
 			},
 			expectError:   true,
 			errorContains: "init runtime is required when csi mount is specified",
